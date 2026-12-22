@@ -1201,6 +1201,21 @@ struct Sizing {
     ratio: [f64; 2],
     max: f64,
     edgeuses: [EdgeuseId; 2],
+    /// Not upstream (T-7073): a chamfer whose equal setback is held at every station, that
+    /// setback. Its ball through a boundary point is sized by the setback it holds there
+    /// ([`held_setback`]) over this one: a [`FitKind::Scale`] factor.
+    station: Option<f64>,
+}
+
+/// Not upstream (T-7073): the setback a chamfer held at every station takes where its ball
+/// of radius `rho` touches both faces with its feet `chord` apart. The feet's normals turn
+/// by the wedge's supplement, so `chord = 2 rho cos(w / 2)` and the setback in both tangent
+/// planes is `rho / tan(w / 2)` (`ChamferDefinition::station_offsets` inverted). `None` where
+/// the chord is not shorter than the ball's diameter (no wedge).
+fn held_setback(rho: f64, chord: f64) -> Option<f64> {
+    let c = chord / (2.0 * rho);
+    let s2 = 1.0 - c * c;
+    (rho > 0.0 && c > 0.0 && s2 > 0.0).then(|| rho * c / s2.sqrt())
 }
 
 /// The [`Sizing`] of `solver`'s blend (the head of `SmFilletSolver::LargestSizeOnItsFaces`):
@@ -1227,6 +1242,7 @@ fn sizing_of(solver: &SolverObject) -> Result<Option<Sizing>> {
     let mut ratio = [1.0, 1.0];
     // the bound is looked for up to twice the blend's own size (5e8c9c1)
     let mut max = 2.0 * off[0];
+    let mut station = None;
     let solver_type = solver.solver_type()?;
     let (rolls, on_edge) = rolls_a_ball(solver);
     if rolls {
@@ -1235,6 +1251,18 @@ fn sizing_of(solver: &SolverObject) -> Result<Option<Sizing>> {
         }
     } else if solver_type == FilletSolverType::ConstDist && base.station_setbacks().is_none() {
         kind = FitKind::Chord; // a ball of any radius, sized by its chord
+        max = 20.0 * smos_max(off[0], off[1]);
+    } else if let (FilletSolverType::ConstDist, Some([a, b])) =
+        (solver_type, base.station_setbacks())
+    {
+        // (T-7073) an equal setback held at every station: sized by the setback its ball
+        // holds where it touches the boundary, as a factor of its own. Two setbacks that
+        // differ are not sized here yet (their ratio of offsets follows the wedge).
+        if a != b || !(a > 0.0) {
+            return Ok(None);
+        }
+        kind = FitKind::Scale;
+        station = Some(a);
         max = 20.0 * smos_max(off[0], off[1]);
     } else if solver_type == FilletSolverType::ConstRadius && off[0] > 0.0 && off[1] > 0.0 {
         kind = FitKind::Scale; // both offsets scaled together
@@ -1255,6 +1283,7 @@ fn sizing_of(solver: &SolverObject) -> Result<Option<Sizing>> {
         ratio,
         max,
         edgeuses: [eu0, eu1],
+        station,
     }))
 }
 
@@ -1281,6 +1310,7 @@ pub fn size_reaching(
         ratio,
         max,
         edgeuses,
+        station,
     }) = sizing_of(solver)?
     else {
         return Ok(None);
@@ -1298,11 +1328,13 @@ pub fn size_reaching(
         return Ok(None);
     };
     Ok(
-        ball_touching(k, solver, lk, q, max, Some(ratio))?.map(|(rho, chord, _)| {
-            if kind == FitKind::Chord {
-                (chord, kind)
+        ball_touching(k, solver, lk, q, max, Some(ratio))?.and_then(|(rho, chord, _)| {
+            if let Some(own) = station {
+                held_setback(rho, chord).map(|d| (d / own, kind))
+            } else if kind == FitKind::Chord {
+                Some((chord, kind))
             } else {
-                (rho, kind)
+                Some((rho, kind))
             }
         }),
     )
@@ -1392,6 +1424,7 @@ pub fn largest_size_on_its_faces(
         ratio,
         max,
         edgeuses: [eu0, eu1],
+        station,
     }) = sizing_of(solver)?
     else {
         return Ok(None);
@@ -1481,13 +1514,12 @@ pub fn largest_size_on_its_faces(
                 }
                 Ok(
                     match search.ball_through(k, &*target, solver, rail, q, max, Some(ratio))? {
-                        Some((rho, chord)) => {
-                            if kind == FitKind::Chord {
-                                chord
-                            } else {
-                                rho
-                            }
-                        }
+                        Some((rho, chord)) => match station {
+                            // (T-7073) the factor of its own setback it holds there
+                            Some(own) => held_setback(rho, chord).map_or(BIG_DOUBLE, |d| d / own),
+                            None if kind == FitKind::Chord => chord,
+                            None => rho,
+                        },
                         None => BIG_DOUBLE,
                     },
                 )
@@ -3404,7 +3436,7 @@ mod tests {
             .into();
         let ivl = Extent1d::from_min_max(0.0, 360.0);
         // Fan from +radial (cylinder wall) to +Z (top cap): [0 deg, 90 deg].
-        let sup = edge_support(&k, &circle, ivl, [Vec3::X, Vec3::Z], 0.0, 50.0)
+        let sup = edge_support(&k, &circle, ivl, [Vec3::X, Vec3::Z], 0.0, 50.0, 1e-9)
             .unwrap()
             .unwrap();
         assert_eq!(sup.fan, FanParameter::V);
@@ -3487,7 +3519,7 @@ mod tests {
         let line: Curve =
             Line::from_points(Point3::new(0.0, 0.0, 0.0), Point3::new(0.0, 0.0, 20.0), 3).into();
         let ivl = line.natural_interval();
-        let sup = edge_support(&k, &line, ivl, [Vec3::X, Vec3::Y], ivl.min(), 10.0)
+        let sup = edge_support(&k, &line, ivl, [Vec3::X, Vec3::Y], ivl.min(), 10.0, 1e-9)
             .unwrap()
             .unwrap();
         assert_eq!(sup.fan, FanParameter::U);
