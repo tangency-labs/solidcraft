@@ -2280,6 +2280,7 @@ mod import_component;
 mod join_copies_saved;
 mod kernel_pool;
 mod kicad_import;
+mod leaning_loft_shell_saved;
 mod large_step_import;
 mod loft_ring;
 mod loft_spacing;
