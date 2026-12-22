@@ -15019,6 +15019,42 @@ fn a_hem_beside_an_edge_flange_warns_without_changing_the_body() {
     assert!(volumes.windows(2).all(|v| (v[0] - v[1]).abs() < 1e-6));
 }
 
+/// A path flange's first bend is an edge flange's: made after the hem, it warns too.
+#[test]
+fn a_path_flange_beside_a_hem_warns() {
+    let mut s = Session::default();
+    run(&mut s, "sheet.manage_rules", json!({"name": "R", "thickness": "1 mm", "active": true}));
+    base(&mut s, 40.0, 30.0);
+    run(&mut s, "sheet.hem", json!({"edges": [[0, 20, 0]], "length": 4, "gap": 0.1}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [20, 0, 0], "x_dir": [0, -1, 0], "y_dir": [0, 0, 1]}, "name": "Path"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [0, 10]], "ids": ["p1"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    assert!(no_errors_or_warnings(&s), "{:?}", s.model.results);
+    run(&mut s, "sheet.path_flange", json!({"edge": [20, 0, 0], "sketch": "Path", "curves": ["p1"], "radius": "3 mm"}));
+    let last = s.model.results.last().unwrap();
+    assert!(last.error.is_none(), "{last:?}");
+    assert!(last.warning.as_deref().is_some_and(|w| w.contains("past where the bend beside it starts")), "{last:?}");
+}
+
+/// A hem on the side of a path flange's first wall runs into the bends at both its ends: the
+/// second is a path flange's bend past its first.
+#[test]
+fn a_hem_on_a_path_flanges_wall_warns_at_both_bends() {
+    let mut s = Session::default();
+    run(&mut s, "sheet.manage_rules", json!({"name": "R", "thickness": "1 mm", "active": true}));
+    base(&mut s, 40.0, 30.0);
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [20, 0, 0], "x_dir": [0, -1, 0], "y_dir": [0, 0, 1]}, "name": "Path"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [0, 20], [20, 20]], "ids": ["p1", "p2"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.path_flange", json!({"edge": [20, 0, 0], "sketch": "Path", "curves": ["p1", "p2"], "radius": "3 mm"}));
+    assert!(no_errors_or_warnings(&s), "{:?}", s.model.results);
+    run(&mut s, "sheet.hem", json!({"edges": [[0, 0, 10]], "length": 4, "gap": 0.1}));
+    let last = s.model.results.last().unwrap();
+    assert!(last.error.is_none(), "{last:?}");
+    let warning = last.warning.as_deref().unwrap_or_default();
+    assert_eq!(warning.matches("past where the bend beside it starts").count(), 2, "{warning}");
+}
+
 #[test]
 fn a_hem_clear_of_an_edge_bend_or_on_a_folds_flat_does_not_warn() {
     for fold in [false, true] {
