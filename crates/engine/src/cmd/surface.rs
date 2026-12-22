@@ -3440,6 +3440,72 @@ mod tests {
         assert!((volume(&s, "Walls") - 180.0).abs() < 1e-9);
     }
 
+    /// Walls extruded to a parameter's height and their top rim patched (#33103). The patch kept
+    /// only the four points picked on the rim, so a taller wall left them on no edge ("no edge at
+    /// [5, 0, 3]"). It keeps the edges' names now and finds them where they are.
+    #[test]
+    fn a_patch_on_picked_edges_follows_them_through_a_parameter_change() {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "C", "expression": "3 mm"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "R"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 6]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({"sketch": "R", "distance": "C", "body_name": "Walls"}));
+        run(&mut s, "surface.patch", json!({"edges": [[5, 0, 3], [10, 3, 3], [5, 6, 3], [0, 3, 3]], "body": "Walls", "body_name": "Top"}));
+        // The heights the patch lies between.
+        let top_at = |s: &mut Session| {
+            let m = run(s, "inspect.measure", json!({}));
+            let top = m["bodies"].as_array().unwrap().iter().find(|b| b["name"] == "Top").unwrap().clone();
+            (top["bbox"]["min"][2].as_f64().unwrap(), top["bbox"]["max"][2].as_f64().unwrap())
+        };
+        assert_eq!(top_at(&mut s), (3.0, 3.0));
+        for (c, z) in [("20 mm", 20.0), ("5 mm", 5.0), ("3 mm", 3.0)] {
+            let r = run(&mut s, "parameters.change", json!({"name": "C", "expression": c}));
+            assert_eq!(r["errors"], json!([]), "C = {c}: {r}");
+            assert_eq!(top_at(&mut s), (z, z), "C = {c}");
+            assert!((area(&s, "Top") - 60.0).abs() < 1e-9, "C = {c}: {}", area(&s, "Top"));
+        }
+        // Saved and opened again, it still follows.
+        let mut again = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        let r = run(&mut again, "parameters.change", json!({"name": "C", "expression": "12 mm"}));
+        assert_eq!(r["errors"], json!([]), "{r}");
+        assert_eq!(top_at(&mut again), (12.0, 12.0));
+        // A design saved before the names were kept has only the points, as before.
+        let mut old: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+        for feature in old["features"].as_array_mut().unwrap() {
+            feature.as_object_mut().unwrap().remove("edge_names");
+        }
+        let mut old = Session::new(solidcraft_doc::Document::from_json(&old.to_string()).unwrap());
+        let r = run(&mut old, "parameters.change", json!({"name": "C", "expression": "12 mm"}));
+        assert!(r["errors"].to_string().contains("no edge at [5, 0, 3]"), "{r}");
+        let patch = s.doc.features.iter().find(|f| f.name == "Patch1").unwrap().id;
+        // An edit that leaves the loop alone keeps its names, though its points are where the
+        // edges were: one edge given a continuity of its own, picked where it is now.
+        run(&mut s, "parameters.change", json!({"name": "C", "expression": "20 mm"}));
+        let names = |s: &Session| s.doc.features.iter().find(|f| f.name == "Patch1").unwrap().edge_names.clone();
+        let before = names(&s);
+        run(&mut s, "timeline.edit", json!({"feature": patch, "set": {"continuity": {"edges": [{"edge": [5, 0, 20], "g": "g0"}]}}}));
+        let after = names(&s);
+        assert_eq!((after.len(), &after[..4], &after[4]), (5, &before[..], &before[0]), "the loop's names stay; the new pick is the first edge");
+        assert_eq!(top_at(&mut s), (20.0, 20.0));
+        let r = run(&mut s, "parameters.change", json!({"name": "C", "expression": "7 mm"}));
+        assert_eq!(r["errors"], json!([]), "{r}");
+        assert_eq!(top_at(&mut s), (7.0, 7.0));
+        run(&mut s, "timeline.edit", json!({"feature": patch, "set": {"continuity": {}}}));
+        run(&mut s, "parameters.change", json!({"name": "C", "expression": "3 mm"}));
+        // A design saved before the names were kept gets them when its picks are sent again.
+        let legacy = old.doc.features.iter().find(|f| f.name == "Patch1").unwrap().id;
+        run(&mut old, "parameters.change", json!({"name": "C", "expression": "3 mm"}));
+        run(&mut old, "timeline.edit", json!({"feature": legacy, "set": {"edges": [[5, 0, 3], [10, 3, 3], [5, 6, 3], [0, 3, 3]]}}));
+        let r = run(&mut old, "parameters.change", json!({"name": "C", "expression": "12 mm"}));
+        assert_eq!(r["errors"], json!([]), "{r}");
+        // Edges picked anew are named anew: the bottom rim, wherever the top goes after.
+        run(&mut s, "timeline.edit", json!({"feature": patch, "set": {"edges": [[5, 0, 0], [10, 3, 0], [5, 6, 0], [0, 3, 0]]}}));
+        let r = run(&mut s, "parameters.change", json!({"name": "C", "expression": "9 mm"}));
+        assert_eq!(r["errors"], json!([]), "{r}");
+        assert_eq!(top_at(&mut s), (0.0, 0.0));
+    }
+
     /// Surface Extrude with a taper (#10129): the walls of a closed profile lean by the angle and
     /// have no caps, the side walls of the solid Extrude with the same taper. A square of side
     /// a over a height h at α: four trapezoids, 4 (a + h tan α) h / cos α. A circle of radius r:
@@ -10175,6 +10241,68 @@ mod tests {
         assert!(bbox(&s, "Body1").min.x.abs() < 1e-6, "shown as saved: {}", bbox(&s, "Body1").min.x);
         let said = s.settle_recheck(true).join(" ");
         assert!(said.contains("came out differently") && said.contains("Undo shows the rebuilt one"), "{said}");
+    }
+
+    /// #28775: `offset-revolved-spline-0.65.0.sc`, written by the 0.65.0 release CLI: a spline
+    /// (control points `(-10, 2) (-10, 4) (-5, 6) (5, 6) (10, 4) (10, 2)` on XY) surface-revolved
+    /// 60° about x, and its face offset by 0.5 mm. 0.65.0 offset the face as a fitted general net; it
+    /// now offsets as the profile's offset turned. Both are within tolerance of `S + d n`, so the
+    /// design opens showing what it saved, the rebuild beside the window refuses nothing, and the
+    /// offset it keeps (and the one Undo shows, where it came out differently) lies where the
+    /// saved one does.
+    #[test]
+    fn an_offset_of_a_revolved_spline_saved_by_0_65_0_opens_the_same() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/offset-revolved-spline-0.65.0.sc");
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+        let saved = bbox(&s, "Offset");
+        let near = |a: &solidcraft_geom::Aabb3, b: &solidcraft_geom::Aabb3| (a.min - b.min).length().max((a.max - b.max).length());
+        // the profile is symmetric about x = 0, so at its widest point (on the y axis, where the
+        // turn starts) the face's normal is radial: the offset's widest point is 0.5 farther from
+        // the axis or nearer to it
+        let turned = bbox(&s, "Turned");
+        assert!(((saved.max.y - turned.max.y).abs() - 0.5).abs() < 1e-3, "shown as saved: {saved:?} over {turned:?}");
+        let said = s.settle_recheck(true).join(" ");
+        assert!(!said.contains("failed") && !said.contains("refused"), "{said}");
+        assert!(near(&bbox(&s, "Offset"), &saved) < 1e-4, "kept as saved: {:?} vs {saved:?}", bbox(&s, "Offset"));
+        if said.contains("came out differently") {
+            run(&mut s, "edit.undo", json!({}));
+            assert!(near(&bbox(&s, "Offset"), &saved) < 1e-4, "rebuilt: {:?} vs {saved:?}", bbox(&s, "Offset"));
+        }
+    }
+
+    #[cfg(feature = "solidcore")]
+    /// #28777: `spline-shell-0.69.0.sc`, written by the 0.69.0 release CLI with "Certify geometry"
+    /// on: a closed spline outline extruded 10 mm and shelled 1 mm, whose offset walls are stored
+    /// with their definition and the bound 0.69.0 proved, which left the certificate's rounding
+    /// out. The certificate counts it now and proves a larger bound for the same walls: the file
+    /// still opens with them read as they were saved, and the rebuild keeps the solid.
+    #[test]
+    fn a_certified_spline_shell_saved_by_0_69_0_opens_the_same() {
+        use solidcraft_kernel::api::record::brep::{Surface, blend::BlendDefinition};
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/spline-shell-0.69.0.sc");
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+        assert!(s.doc.certify_geometry);
+        let shell = |s: &Session| s.world_state().unwrap().body("Wall").unwrap().body.clone();
+        let saved = shell(&s);
+        let offset =
+            |surface: &Surface| matches!(surface, Surface::Blend { definition } if matches!(definition.as_ref(), BlendDefinition::Offset(_)));
+        assert!(saved.record().faces.iter().any(|face| offset(&face.surface)), "an offset wall is stored by its definition");
+        // the kernel's own form of the body: every wall's definition read, its bound proved
+        assert!(saved.is_manifold_solid().unwrap(), "{:?}", saved.is_manifold_solid());
+        let was = volume(&s, "Wall");
+        let said = s.settle_recheck(true).join(" ");
+        assert!(!said.contains("failed") && !said.contains("refused"), "{said}");
+        // where the rebuild came out differently the saved solid is shown again: Undo gives the rebuilt
+        // one, so what is checked below is always the rebuild
+        if said.contains("came out differently") {
+            run(&mut s, "edit.undo", json!({}));
+        }
+        let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+        assert!(errors.is_empty(), "the rebuild fails: {errors:?}");
+        assert!((volume(&s, "Wall") - was).abs() < 1e-6 * was, "{} vs {was}", volume(&s, "Wall"));
+        assert!(shell(&s).is_manifold_solid().unwrap());
     }
 
     /// `thicken-cut-moved-part-0.62.0.sc`: the cut of

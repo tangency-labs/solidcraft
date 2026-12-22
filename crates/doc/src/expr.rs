@@ -1412,6 +1412,14 @@ fn quarter_turns(a: f64) -> Option<i64> {
     (n != 0.0 && n.abs() < 1e12 && (q - n).abs() <= 4.0 * f64::EPSILON * n.abs()).then_some(n as i64)
 }
 
+/// `x`, or 1 or -1 when it is one of them up to rounding. A ratio of equal lengths written in two
+/// units (`76.2 mm / 3 in`) comes out an ulp or two off 1, and `asin` or `acos` of it was refused
+/// as outside -1 to 1, or gave an angle of 1e-6 degrees for 0. Within 4 ulps of 1, as the
+/// quarter-turn and rounding checks count it; an angle that small is below what a design holds.
+fn snap_to_one(x: f64) -> f64 {
+    if (x.abs() - 1.0).abs() <= 4.0 * f64::EPSILON { x.signum() } else { x }
+}
+
 fn call(f: &str, args: &[Value], d: Defaults) -> Result<Value, DocError> {
     let one = || match args {
         [a] => Ok(*a),
@@ -1458,7 +1466,7 @@ fn call(f: &str, args: &[Value], d: Defaults) -> Result<Value, DocError> {
             })
         }
         "asin" | "acos" => {
-            let x = num(one()?)?;
+            let x = snap_to_one(num(one()?)?);
             if !(-1.0..=1.0).contains(&x) {
                 return Err(DocError::Expr(format!("`{f}` needs a number between -1 and 1")));
             }
@@ -1517,7 +1525,7 @@ fn call(f: &str, args: &[Value], d: Defaults) -> Result<Value, DocError> {
         "tanh" => Value::num(num(one()?)?.det_tanh()),
         "asinh" => Value::num(num(one()?)?.det_asinh()),
         "acosh" => {
-            let x = num(one()?)?;
+            let x = snap_to_one(num(one()?)?);
             if !(x >= 1.0) {
                 return Err(DocError::Expr("`acosh` needs a number of at least 1".into()));
             }
@@ -2987,6 +2995,26 @@ mod tests {
         assert_eq!(reported_value(Value::length(50.8)), 50.8);
         assert_eq!(round_reported(reported_value(Value::angle(30f64.to_radians()))), 30.0);
         assert_eq!(reported_value(Value::num(4.0)), 4.0);
+    }
+
+    #[test]
+    fn inverse_trig_of_a_ratio_that_is_one_up_to_rounding_is_the_edge() {
+        let look = |_: &str| Err(DocError::Expr("no parameters".into()));
+        let deg = |e: &str| eval_with(e, &look).unwrap().v.to_degrees();
+        let near = |e: &str, want: f64| assert!((deg(e) - want).abs() < 1e-9, "{e} gave {} degrees", deg(e));
+        // 3 in is 76.19999999999999 mm: each ratio is an ulp or two off 1.
+        near("asin(76.2 mm / 3 in)", 90.0);
+        near("asin(3 in / 76.2 mm)", 90.0);
+        near("asin(-76.2 mm / 3 in)", -90.0);
+        near("acos(76.2 mm / 3 in)", 0.0);
+        near("acos(3 in / 76.2 mm)", 0.0);
+        near("acos(-76.2 mm / 3 in)", 180.0);
+        assert_eq!(eval_with("acosh(3 in / 76.2 mm)", &look).unwrap().v, 0.0);
+        // A real step outside, or a small one inside, is still what it was.
+        for e in ["asin(1.000000001)", "acos(-1.000000001)", "acosh(0.999999999)"] {
+            assert!(eval_with(e, &look).is_err(), "{e}");
+        }
+        assert!(deg("acos(0.999999)") > 0.0);
     }
 
     /// `sin`, `cos` and `tan` at a whole number of quarter turns are exact: a quarter turn as radians

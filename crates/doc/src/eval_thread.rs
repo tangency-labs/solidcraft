@@ -115,7 +115,7 @@ pub const THREAD_CLEARANCE_COSMETIC: &str = "a clearance moves a modelled thread
 /// A clearance on a taper pipe thread, whose fit is made by its taper, not a clearance.
 pub const THREAD_CLEARANCE_TAPER: &str = "a taper pipe thread takes no clearance: it seals along its taper, which a clearance would open";
 /// Why a Thread's `offset` is refused with a chamfered tip at its start, by the command and by evaluation.
-pub const THREAD_OFFSET_WITH_TIP: &str = "a chamfered tip at the start needs the thread to start at a free end, and with an offset it starts inside the face: leave out the offset, or chamfer only the far end with `tip: both`";
+pub const THREAD_OFFSET_WITH_TIP: &str = "a chamfered tip at the start needs the thread to start at a free end, and with an offset it starts inside the face: leave out the offset, or chamfer only the far end with `tip: end`";
 
 /// How far a thread runs along its face.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -2125,8 +2125,8 @@ fn legacy_chamfer_ends(mut input: Traced, t: &ThreadInfo, groove: &ThreadGroove,
     Ok(input)
 }
 
-/// The chamfered ends of a thread at the free ends `tip` names (`Start`: the end of the axis
-/// `from`, which must be free; `Both`: each free end), each the chamfer of the end's rim
+/// The chamfered ends of a thread at the free ends `tip` names (`Start` at `from`,
+/// `End` opposite it, `Both` at each free end), each the chamfer of the end's rim
 /// ([`chamfer_ends`]) with its cone `angle` to the axis (default 45°). On a shaft (ISO 4753, chamfered end CH): the material
 /// outside the cone that reaches the diameter d_f = d - 2 `depth` at the face's end, so the last
 /// teeth taper into it. In a hole: the entry's countersink, the material inside the cone that
@@ -2208,7 +2208,7 @@ fn tip_ends(
         return Err(DocError::Invalid("the end the thread starts from is not a free end (material goes on past it, or the thread stops inside the face): chamfer it with `tip: both`, or start the thread from its free end".into()));
     }
     for (side, at, out_dir) in [(0usize, t.start, -k), (1, t.end, k)] {
-        if !free(side) || (tip == ThreadTip::Start && side != from) {
+        if !free(side) || (tip == ThreadTip::Start && side != from) || (tip == ThreadTip::End && side == from) {
             continue;
         }
         any_free = true;
@@ -2231,6 +2231,11 @@ fn tip_ends(
         });
     }
     if !any_free {
+        if tip == ThreadTip::End {
+            return Err(DocError::Invalid(
+                "the far end of the thread is not a free end: the thread stops inside the face or meets material beyond it".into(),
+            ));
+        }
         return Err(DocError::Invalid("a chamfered tip needs a free end of the thread (one with no material past it)".into()));
     }
     Ok(out)
