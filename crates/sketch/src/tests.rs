@@ -2,7 +2,7 @@ use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use std::f64::consts::{FRAC_PI_2, PI};
 
-use cad_values::{Plane, Seg2, Vec2, Vec3};
+use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 
 use crate::*;
 
@@ -6451,4 +6451,122 @@ fn crossing_loops_of_a_large_simple_polygon_search_for_no_curve() {
     ID_SEARCHES.with(|c| c.set(0));
     assert_eq!(crossing_loops(&sk), Vec::new());
     assert_eq!(ID_SEARCHES.with(std::cell::Cell::get), 0, "id searches in the crossing check");
+}
+
+/// Merging the selected profiles must not omit a separate small boundary merely
+/// because two other profiles share an edge (the list-selection path in #31446).
+#[test]
+fn merge_regions_keeps_small_selected_component() {
+    let rectangle = |x: f64| Region2 {
+        outer: Loop2 {
+            segs: vec![
+                Seg2::Line { a: v(x, 0.0), b: v(x + 1.0, 0.0) },
+                Seg2::Line { a: v(x + 1.0, 0.0), b: v(x + 1.0, 1.0) },
+                Seg2::Line { a: v(x + 1.0, 1.0), b: v(x, 1.0) },
+                Seg2::Line { a: v(x, 1.0), b: v(x, 0.0) },
+            ],
+        },
+        holes: Vec::new(),
+    };
+    let small = Region2 { outer: Loop2::circle(v(10.0, 0.0), 1e-5), holes: Vec::new() };
+    let selected = vec![rectangle(0.0), rectangle(1.0), small];
+    let merged = merge_regions(&selected);
+    // Two unit squares unite to area 2; the separate disc has area pi*r^2.
+    // Both reconstructed boundaries must survive, rather than returning the
+    // three unmerged inputs or silently discarding the disc.
+    assert_eq!(merged.len(), 2);
+    assert!((merged[0].area() - 2.0).abs() < 1e-12);
+    assert!((merged[1].area() - PI * 1e-10).abs() < 1e-16);
+}
+
+/// Two strokes whose lower sides run almost along each other where the strokes overlap, as the
+/// outlines of joined letters do on their baseline (#31446). The first stands on 0 <= x <= 2.4
+/// under y = 0.6, the second on 2 <= x <= 4 under y = 0.61. Every lower side is a parabola whose
+/// apex is over the middle of its span, so its height is the quadratic with these Bernstein
+/// heights: `[0, h[0], h[1]]` over the first stroke, `[h[2], h[3], h[4]]` over 2..2.2 and
+/// `[h[4], h[5], 0]` over 2.2..4 under the second.
+fn near_parallel_strokes(h: [f64; 6]) -> Sketch {
+    let mut sk = Sketch::new();
+    let mut p = |x: f64, y: f64| sk.add_point(v(x, y), None).unwrap();
+    let first = [p(0.0, 0.0), p(1.2, h[0]), p(2.4, h[1]), p(2.4, 0.6), p(0.0, 0.6)];
+    let second = [p(2.0, h[2]), p(2.1, h[3]), p(2.2, h[4]), p(3.1, h[5]), p(4.0, 0.0), p(4.0, 0.61), p(2.0, 0.61)];
+    for [a, apex, b] in [[first[0], first[1], first[2]], [second[0], second[1], second[2]], [second[2], second[3], second[4]]] {
+        sk.add_curve(CurveKind::Conic { a, b, apex, rho: 0.5 }, None).unwrap();
+    }
+    for [a, b] in
+        [[first[2], first[3]], [first[3], first[4]], [first[4], first[0]], [second[4], second[5]], [second[5], second[6]], [second[6], second[0]]]
+    {
+        sk.add_line_pts(a, b, None).unwrap();
+    }
+    sk
+}
+
+/// Each region of near-parallel strokes is bounded by the curves themselves, and picked together
+/// they are one outline of exactly the strokes' joint area. The lower sides stay within 0.002 of
+/// each other, nearer than the chords profile finding samples curves with stray from them: those
+/// chords crossed where the curves do not, stayed in the regions' boundaries, and the regions
+/// then no longer shared the sides they are joined along (#31446).
+#[test]
+fn near_parallel_outlines_are_cut_where_the_curves_cross() {
+    for (h, crossings) in [
+        ([-0.0018, 0.0009, -0.0001, 0.0018, -0.0004, 0.0017], 2),
+        ([0.0009, -0.0002, 0.0002, -0.0006, 0.0008, 0.0008], 2),
+        ([-0.0013, 0.0039, 0.0032, -0.0009, 0.0032, -0.0017], 3),
+    ] {
+        let height = |x: f64, (x0, x1): (f64, f64), c: [f64; 3]| {
+            let t = (x - x0) / (x1 - x0);
+            (1.0 - t) * (1.0 - t) * c[0] + 2.0 * t * (1.0 - t) * c[1] + t * t * c[2]
+        };
+        let first = |x: f64| height(x, (0.0, 2.4), [0.0, h[0], h[1]]);
+        // The strokes overlap over 2..2.4, under y = 0.6 and over the higher of the lower sides.
+        // Between two crossings that is one quadratic, whose integral Simpson's rule gives exactly.
+        let mut overlap = 0.0;
+        let mut first_is_lower = Vec::new();
+        for (x0, x1, span, c) in [(2.0, 2.2, (2.0, 2.2), [h[2], h[3], h[4]]), (2.2, 2.4, (2.2, 4.0), [h[4], h[5], 0.0])] {
+            let gap = |x: f64| first(x) - height(x, span, c);
+            // gap = q2 u^2 + q1 u + q0 over u in -1..1.
+            let (mid, half) = (0.5 * (x0 + x1), 0.5 * (x1 - x0));
+            let (g0, q0, g1) = (gap(x0), gap(mid), gap(x1));
+            let (q2, q1) = (0.5 * (g0 + g1) - q0, 0.5 * (g1 - g0));
+            let mut cuts = vec![x0, x1];
+            let disc = q1 * q1 - 4.0 * q2 * q0;
+            if disc > 0.0 {
+                cuts.extend(
+                    [-1.0_f64, 1.0].map(|s| (-q1 + s * disc.sqrt()) / (2.0 * q2)).into_iter().filter(|u| u.abs() < 1.0).map(|u| mid + half * u),
+                );
+            }
+            cuts.sort_by(f64::total_cmp);
+            for w in cuts.windows(2) {
+                let m = 0.5 * (w[0] + w[1]);
+                let lower = gap(m) < 0.0;
+                let top = |x: f64| if lower { height(x, span, c) } else { first(x) };
+                overlap += (w[1] - w[0]) * (0.6 - (top(w[0]) + 4.0 * top(m) + top(w[1])) / 6.0);
+                first_is_lower.push(lower);
+            }
+        }
+        // Where the second span's curves carry on the same side, that is no crossing.
+        first_is_lower.dedup();
+        assert_eq!(first_is_lower.len(), crossings + 1, "{h:?}");
+        // A parabola's mean height is the mean of its Bernstein heights.
+        let areas = 2.4 * (0.6 - (h[0] + h[1]) / 3.0) + 0.2 * (0.61 - (h[2] + h[3] + h[4]) / 3.0) + 1.8 * (0.61 - (h[4] + h[5]) / 3.0);
+        let joint = areas - overlap;
+
+        let profiles = find_profiles(&near_parallel_strokes(h));
+        // The first stroke alone, the overlap and the second alone, and one more for each strip
+        // between the lower sides that neither the first alone (at the left end, where it is the
+        // lower) nor the second alone (at the right end, where it is) runs into.
+        let strips = crossings - 1 + usize::from(!first_is_lower[0]) + usize::from(first_is_lower[crossings]);
+        assert_eq!(profiles.len(), 3 + strips, "{h:?}: {:?}", profiles.iter().map(|p| p.area).collect::<Vec<_>>());
+        let sum: f64 = profiles.iter().map(|p| p.region.area()).sum();
+        assert!((sum - joint).abs() < 1e-8, "{h:?}: the regions cover {sum}, not {joint}");
+        for s in profiles.iter().flat_map(|p| &p.region.outer.segs) {
+            // Every line drawn is upright or level; a chord of a lower side is neither.
+            if let Seg2::Line { a, b } = s {
+                assert!((a.x - b.x).abs().min((a.y - b.y).abs()) < 1e-9, "{h:?}: a chord from {a:?} to {b:?}");
+            }
+        }
+        let merged = merge_regions(&profiles.iter().map(|p| p.region.clone()).collect::<Vec<_>>());
+        assert_eq!(merged.len(), 1, "{h:?}");
+        assert!((merged[0].area() - joint).abs() < 1e-8, "{h:?}: together {}, not {joint}", merged[0].area());
+    }
 }

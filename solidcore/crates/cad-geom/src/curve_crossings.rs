@@ -1,0 +1,260 @@
+//! Where two planar curve segments cross, found on the curves themselves. Two outlines a few
+//! micrometres apart (the joined letters of a cursive word) lie nearer to each other than the
+//! chords drawn for them do to either, so their chords cross where they do not, and miss where
+//! they do.
+
+use crate::prelude::*;
+use cad_values::{MAX_BEZIER_CTRL, Seg2, Vec2};
+
+/// Pairs of pieces looked at before two segments are left undecided. Segments that cross at
+/// 0.001 rad are settled within a few dozen; a touch or a shared stretch never is.
+const MAX_PAIRS: usize = 256;
+
+/// The control points of a segment whose curve lies within their hull: any but an arc, and a
+/// conic of a weight that is not positive.
+#[derive(Clone, Copy)]
+struct Hull {
+    points: [Vec2; MAX_BEZIER_CTRL],
+    len: usize,
+}
+
+impl Hull {
+    fn of(seg: &Seg2) -> Option<Hull> {
+        let filled = |from: &[Vec2]| {
+            let mut points = [Vec2::ZERO; MAX_BEZIER_CTRL];
+            for (to, p) in points.iter_mut().zip(from) {
+                *to = *p;
+            }
+            Hull {
+                points,
+                len: from.len(),
+            }
+        };
+        let hull = match *seg {
+            Seg2::Line { a, b } => filled(&[a, b]),
+            Seg2::Cubic { p0, p1, p2, p3 } => filled(&[p0, p1, p2, p3]),
+            Seg2::Conic { a, apex, b, w } if w > 0.0 && w.is_finite() => filled(&[a, apex, b]),
+            Seg2::Bezier { n, ref p } => filled(p.get(..=usize::from(n))?),
+            Seg2::Conic { .. } | Seg2::Arc { .. } => return None,
+        };
+        hull.iter().all(Vec2::is_finite).then_some(hull)
+    }
+
+    fn iter(&self) -> impl Iterator<Item = Vec2> + Clone + '_ {
+        self.points.iter().take(self.len).copied()
+    }
+
+    /// The sides of the control polygon: every tangent of the curve is a positive combination
+    /// of them.
+    fn sides(&self) -> impl Iterator<Item = Vec2> + Clone + '_ {
+        self.iter().zip(self.iter().skip(1)).map(|(p, q)| q - p)
+    }
+
+    /// The direction from the first control point to the last (x where they coincide).
+    fn along(&self) -> Vec2 {
+        let mut ends = self.iter();
+        let first = ends.next().unwrap_or(Vec2::ZERO);
+        let last = ends.last().unwrap_or(first);
+        (last - first).normalized().unwrap_or(Vec2::new(1.0, 0.0))
+    }
+
+    /// The largest coordinate, for the size of the rounding.
+    fn size(&self) -> f64 {
+        self.iter()
+            .fold(0.0, |m: f64, p| m.max(p.x.abs()).max(p.y.abs()))
+    }
+
+    fn extent(&self, axis: Vec2) -> (f64, f64) {
+        self.iter()
+            .map(|p| p.dot(axis))
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), d| {
+                (lo.min(d), hi.max(d))
+            })
+    }
+}
+
+/// Whether a line along or square to either curve's ends separates the two hulls by more than
+/// `round`.
+fn apart(a: &Hull, b: &Hull, round: f64) -> bool {
+    [a.along(), b.along()]
+        .into_iter()
+        .flat_map(|d| [d, d.perp()])
+        .any(|axis| {
+            let ((a0, a1), (b0, b1)) = (a.extent(axis), b.extent(axis));
+            a1 + round < b0 || b1 + round < a0
+        })
+}
+
+/// Whether every tangent of one curve turns the same way to every tangent of the other. Two
+/// such curves cross once at most: the chords between two crossings would be one vector, and
+/// each is a positive combination of its curve's tangents.
+fn cross_once_at_most(a: &Hull, b: &Hull) -> bool {
+    let mut turn = 0.0;
+    for d in a.sides().filter(|d| d.len2() > 0.0) {
+        for e in b.sides().filter(|e| e.len2() > 0.0) {
+            let c = d.cross(e);
+            // Not told from parallel (or not a number).
+            if !(c.abs() > 1e-12 * d.len() * e.len()) || c * turn < 0.0 {
+                return false;
+            }
+            turn = c;
+        }
+    }
+    turn != 0.0
+}
+
+/// The point both segments pass through, by Newton's method from their middles: within both,
+/// and met to within `round`.
+fn meeting(a: &Seg2, b: &Seg2, round: f64) -> Option<Vec2> {
+    let (mut t, mut s) = (0.5, 0.5);
+    for _ in 0..30 {
+        let (p, q) = (a.point_at(t), b.point_at(s));
+        let gap = p - q;
+        let (da, db) = (a.derivative(t), b.derivative(s));
+        let turn = da.cross(db);
+        let (dt, ds) = (-gap.cross(db) / turn, -gap.cross(da) / turn);
+        if !(dt.is_finite() && ds.is_finite()) {
+            return None;
+        }
+        if gap.len() <= round {
+            // How far rounding moves the crossing along each curve, by the angle they meet at.
+            let within = |x: f64, other: Vec2| {
+                let slack = (round * other.len() / turn.abs()).max(1e-9);
+                (-slack..=1.0 + slack).contains(&x)
+            };
+            return (within(t, db) && within(s, da)).then_some(p);
+        }
+        t += dt;
+        s += ds;
+        // Far outside both: the pieces are cut smaller instead.
+        if !(t.abs() < 8.0 && s.abs() < 8.0) {
+            return None;
+        }
+    }
+    None
+}
+
+/// Every point where `a` and `b` cross or one ends on the other. `None` where that is not
+/// settled: they touch, run along each other, or one of them is an arc.
+#[must_use]
+pub fn curve_crossings(a: &Seg2, b: &Seg2) -> Option<Vec<Vec2>> {
+    let (whole_a, whole_b) = (Hull::of(a)?, Hull::of(b)?);
+    let round = 64.0 * f64::EPSILON * whole_a.size().max(whole_b.size());
+    let mut found: Vec<Vec2> = Vec::new();
+    let mut pairs = vec![(*a, *b)];
+    let mut looked_at = 0;
+    while let Some((x, y)) = pairs.pop() {
+        looked_at += 1;
+        if looked_at > MAX_PAIRS {
+            return None;
+        }
+        let (hx, hy) = (Hull::of(&x)?, Hull::of(&y)?);
+        if apart(&hx, &hy, round) {
+            continue;
+        }
+        let met = if cross_once_at_most(&hx, &hy) {
+            meeting(&x, &y, round)
+        } else {
+            None
+        };
+        if let Some(p) = met {
+            // A crossing where the pieces were cut belongs to the pieces on both sides.
+            if found.iter().all(|q| q.dist(p) > 1e-9) {
+                found.push(p);
+            }
+            continue;
+        }
+        let ((x0, x1), (y0, y1)) = (x.split_half(), y.split_half());
+        pairs.extend([(x1, y1), (x1, y0), (x0, y1), (x0, y0)]);
+    }
+    Some(found)
+}
+
+/// The box round the control points of `seg`, which holds the curve and every chord of it.
+/// `None` where [`curve_crossings`] takes no such segment.
+#[must_use]
+pub fn control_box(seg: &Seg2) -> Option<crate::Aabb2> {
+    Hull::of(seg).map(|h| h.iter().collect())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+mod tests {
+    use super::*;
+
+    /// The parabola over `x0..x1` with these control heights: x is linear in its parameter.
+    fn parabola(x0: f64, x1: f64, h: [f64; 3]) -> Seg2 {
+        Seg2::Conic {
+            a: Vec2::new(x0, h[0]),
+            apex: Vec2::new(0.5 * (x0 + x1), h[1]),
+            b: Vec2::new(x1, h[2]),
+            w: 1.0,
+        }
+    }
+
+    /// Two parabolas over 0..2 whose heights differ by k (x - 0.5)(x - 0.51): the crossings are
+    /// at 0.5 and 0.51 by construction, and between them the curves are k * 2.5e-5 apart.
+    #[test]
+    fn curve_crossings_of_near_parallel_parabolas_are_the_roots_of_their_difference() {
+        for k in [1.0, 0.1] {
+            // The Bernstein heights over 0..2 of k (x² - 1.01 x + 0.255).
+            let base = parabola(0.0, 2.0, [0.0, 0.03, 0.01]);
+            let c = 0.255 * k;
+            let other = parabola(
+                0.0,
+                2.0,
+                [c, 0.03 + c - 1.01 * k, 0.01 + c + (4.0 - 2.02) * k],
+            );
+            let mut at: Vec<f64> = curve_crossings(&base, &other)
+                .unwrap()
+                .iter()
+                .map(|p| p.x)
+                .collect();
+            at.sort_by(f64::total_cmp);
+            assert_eq!(at.len(), 2, "{at:?}");
+            assert!(
+                (at[0] - 0.5).abs() < 1e-9 && (at[1] - 0.51).abs() < 1e-9,
+                "{at:?}"
+            );
+        }
+    }
+
+    /// A curve and its copy raised by 0.001 keep that gap all along, as near as chords of
+    /// sketch curves stray from them: they do not cross.
+    #[test]
+    fn curve_crossings_of_curves_that_keep_apart_are_none() {
+        let low = parabola(0.0, 2.0, [0.0, 0.05, 0.0]);
+        let high = parabola(0.0, 2.0, [0.001, 0.051, 0.001]);
+        assert_eq!(curve_crossings(&low, &high), Some(Vec::new()));
+    }
+
+    /// A line meets each kind of segment where its height says; a touch, a shared stretch and an
+    /// arc are not settled.
+    #[test]
+    fn curve_crossings_with_a_line_and_what_is_not_settled() {
+        // y = x (2 - x) / 2 is 0.375 at x = 0.5 and 1.5.
+        let conic = parabola(0.0, 2.0, [0.0, 1.0, 0.0]);
+        let level = |y: f64| Seg2::Line {
+            a: Vec2::new(-1.0, y),
+            b: Vec2::new(3.0, y),
+        };
+        let mut at = curve_crossings(&conic, &level(0.375)).unwrap();
+        at.sort_by(|p, q| p.x.total_cmp(&q.x));
+        assert_eq!(at.len(), 2);
+        assert!(at[0].dist(Vec2::new(0.5, 0.375)) < 1e-12);
+        assert!(at[1].dist(Vec2::new(1.5, 0.375)) < 1e-12);
+        assert_eq!(curve_crossings(&conic, &level(0.6)), Some(Vec::new()));
+        // Its top is at 0.5.
+        assert_eq!(curve_crossings(&conic, &level(0.5)), None);
+        assert_eq!(curve_crossings(&conic, &conic), None);
+        let arc = Seg2::Arc {
+            center: Vec2::ZERO,
+            radius: 1.0,
+            start: 0.0,
+            sweep: 1.0,
+        };
+        assert_eq!(curve_crossings(&conic, &arc), None);
+        let hostile = parabola(0.0, f64::NAN, [0.0, 1.0, 0.0]);
+        assert_eq!(curve_crossings(&conic, &hostile), None);
+    }
+}

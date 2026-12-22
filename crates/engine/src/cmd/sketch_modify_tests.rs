@@ -12077,3 +12077,43 @@ fn offset_names_owning_sketch_when_given_curve_ids_from_another_sketch() {
     assert!(both.contains("unknown curve `l1`"), "{both}");
     assert!(both.contains("BaseSketch") && both.contains("EmptySketch"), "{both}");
 }
+
+/// Two strokes drawn as closed outlines that overlap, their lower sides a few micrometres apart
+/// there and crossing two or three times, as joined letters of a cursive word lie on their
+/// baseline (#31446). Picked as "all" or one by one they extrude into the one solid the outlines
+/// show. The first was refused ("SMLib failed"), the second came out as two bodies of 2.94 mm³ in
+/// all with no warning, the fourth as three of 6.54 mm³, the others a little out.
+#[test]
+fn near_parallel_outlines_extrude_as_drawn() {
+    // The control heights of the lower sides, and three times the outlines' joint area: the area
+    // under y = 0.6 over 0..2.4 and under y = 0.61 over 2..4, less the overlap. Each lower side is
+    // a quadratic in x, so the overlap is integrated in closed form between the crossings
+    // (`near_parallel_outlines_are_cut_where_the_curves_cross` in crates/sketch works it out).
+    for (h, volume) in [
+        ([-0.0018, 0.0009, -0.0001, 0.0018, -0.0004, 0.0017], 7.260291563),
+        ([0.0009, -0.0002, 0.0002, -0.0006, 0.0008, 0.0008], 7.255951110),
+        ([-0.0013, 0.0039, 0.0032, -0.0009, 0.0032, -0.0017], 7.253701429),
+        // Two crossings 0.0013 apart, then 0.0024: pieces as short as the issue's.
+        ([-0.0001, -0.0001, -0.0001, 0.0002, -0.0001, 0.0005], 7.259737289),
+        ([-0.0002, -0.0002, -0.0004, 0.0002, -0.0002, 0.0004], 7.260529345),
+    ] {
+        for each in [false, true] {
+            let mut s = new_sketch();
+            run(&mut s, "sketch.conic", json!({"start": [0, 0], "apex": [1.2, h[0]], "end": [2.4, h[1]]}));
+            run(&mut s, "sketch.line", json!({"points": [[2.4, h[1]], [2.4, 0.6], [0, 0.6], [0, 0]]}));
+            run(&mut s, "sketch.conic", json!({"start": [2, h[2]], "apex": [2.1, h[3]], "end": [2.2, h[4]]}));
+            run(&mut s, "sketch.conic", json!({"start": [2.2, h[4]], "apex": [3.1, h[5]], "end": [4, 0]}));
+            run(&mut s, "sketch.line", json!({"points": [[4, 0], [4, 0.61], [2, 0.61], [2, h[2]]]}));
+            let count = solidcraft_sketch::find_profiles(&sketch(&s)).len();
+            run(&mut s, "sketch.finish", json!({}));
+            let profiles = if each { json!((0..count).collect::<Vec<_>>()) } else { json!("all") };
+            run(&mut s, "solid.extrude", json!({"profiles": profiles, "distance": 3, "operation": "new"}));
+            let state = s.model.state();
+            assert_eq!(state.bodies.len(), 1, "{h:?}, each {each}");
+            let body = &state.bodies[0].body;
+            assert!(body.is_manifold_solid().unwrap(), "{h:?}, each {each}");
+            let got = solidcraft_kernel::measure(body).unwrap().volume;
+            assert!((got - volume).abs() < 1e-6, "{h:?}, each {each}: {got}, not {volume}");
+        }
+    }
+}
