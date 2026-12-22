@@ -10,7 +10,6 @@
 use std::collections::BTreeSet;
 
 use solidcore_record::brep as b;
-use solidcraft_geom::Aabb3;
 
 use crate::body::Body;
 use crate::history::{Change, FaceOrigin};
@@ -131,16 +130,8 @@ fn crosses(body: &Body, face: usize, sheet: &Body, near: &BTreeSet<usize>, out: 
     let mut skip: Vec<usize> = newly.iter().filter_map(|g| origins.get(*g).copied()).collect();
     let tol = 10.0 * body.tolerance().max(sheet.tolerance());
     if let (Some(faces), Some(own)) = (body.face_boxes(), sheet.face_boxes()) {
-        let clear = |a: &Aabb3, b: &Aabb3| {
-            let apart = |lo: f64, hi: f64| lo > hi + tol;
-            apart(a.min.x, b.max.x)
-                || apart(b.min.x, a.max.x)
-                || apart(a.min.y, b.max.y)
-                || apart(b.min.y, a.max.y)
-                || apart(a.min.z, b.max.z)
-                || apart(b.min.z, a.max.z)
-        };
-        skip.extend(faces.iter().enumerate().filter(|(_, b)| own.iter().all(|a| clear(a, b))).map(|(f, _)| f));
+        // Boxes at least `tol` apart: a negative depth allowed, which solidcore's test takes.
+        skip.extend(faces.iter().enumerate().filter(|(_, b)| own.iter().all(|a| !a.may_penetrate(b, -tol))).map(|(f, _)| f));
     }
     if crossed_face(body, r, face, sheet, &skip)?.is_some() {
         return Ok(true);
@@ -207,7 +198,7 @@ fn parted(body: &Body, face: usize, near: &BTreeSet<usize>, out: &Body, origins:
         }
         for &g in of.intersection(near).filter(|g| !open.contains(*g)).collect::<Vec<_>>() {
             let shared = shared_edges(r, face, g);
-            if ops.curve_on_edges(order, &shared, e.parameters(), e.interval, tol).map_err(|e| KernelError::Failed(e.to_string()))? {
+            if ops.curve_on_edges(order, &shared, e.parameters(), e.interval, tol).map_err(|e| crate::body::ops_failure("shared edge", e))? {
                 open.insert(g);
             }
         }

@@ -1075,7 +1075,9 @@ fn meets_off_shared(piece: &Body, body: &Body, g: usize, shared: &[usize]) -> Re
     for (cut, indices) in met.into_iter().flatten() {
         for i in indices {
             let e = cut.record().edges.get(i).ok_or_else(|| failed("crossing", "the imprint edge is missing"))?;
-            let on = ops.curve_on_edges(order, shared, e.parameters(), e.interval, tol).map_err(|err| failed("crossing", err.to_string()))?;
+            let on = ops
+                .curve_on_edges(order, shared, e.parameters(), e.interval, tol)
+                .map_err(|err| crate::body::ops_failure("SMLib extend: crossing", err))?;
             if !on {
                 return Ok(true);
             }

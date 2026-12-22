@@ -361,3 +361,44 @@ fn a_strip_of_many_faces_keeps_them_all() {
     assert!((rebuilt - 2.0).abs() < 1e-6, "{rebuilt}");
     assert_eq!(shared_count(&out), 199);
 }
+
+/// A match on a sheet of several faces cancelled at any of its polls either ends in the cancellation
+/// or was past its last poll and is the whole answer: a stop is never read as "could not be
+/// checked", nor as a sewing refused. The polls tried are spread over the run, the last ones each.
+#[test]
+fn a_cancelled_match_is_an_error_not_a_warning() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CancelAt {
+        polls: AtomicUsize,
+        limit: usize,
+    }
+    impl crate::watch::Watch for CancelAt {
+        fn cancelled(&self) -> bool {
+            self.polls.fetch_add(1, Ordering::Relaxed) >= self.limit
+        }
+        fn progress(&self, _: &'static str, _: usize, _: usize) {}
+    }
+
+    let sheet = sewn_up(&[&floor(), &face(Vec3::ZERO, Y, Z, 10.0, 10.0)], 1);
+    let run = |limit: usize| {
+        let watch = Arc::new(CancelAt { polls: AtomicUsize::new(0), limit });
+        let out = crate::watch::watching(watch.clone(), || {
+            match_surface_with_warning(&sheet, &[v(5.0, 5.0, 0.0)], &target_from(15.0), &[v(15.0, 5.0, 0.0)], Continuity::G1)
+        });
+        (out, watch.polls.load(Ordering::Relaxed))
+    };
+    let (whole, polls) = run(usize::MAX);
+    assert_eq!(whole.unwrap().1, None);
+    assert!(polls > 0, "the match polls its watch");
+    let tried = (0..16).map(|k| polls * k / 16).chain(polls.saturating_sub(8)..polls);
+    for limit in tried {
+        match run(limit).0 {
+            Err(e) => assert!(stops(&e) || e.to_string().contains("cancelled"), "poll {limit} of {polls}: {e}"),
+            Ok((out, warning)) => {
+                assert_eq!((out.face_count(), warning), (2, None), "poll {limit} of {polls}");
+            }
+        }
+    }
+}
