@@ -435,6 +435,28 @@ impl FilletSurfaceGenerator {
         if let Self::GnSection(g) = self {
             let center =
                 center_line.ok_or_else(|| SolidError::invalid_input(OP, "NULL centre line"))?;
+            if solver_type == FilletSolverType::VariableRadius {
+                let ball = ball.ok_or_else(|| {
+                    SolidError::invalid_input(OP, "a variable section needs a radius law")
+                })?;
+                let surface = CircularCrossSectionFsg::section_surface(
+                    k,
+                    approx_tol_3d,
+                    solver_type,
+                    center,
+                    [rail1, rail2],
+                    points,
+                    surfaces,
+                    uv,
+                    ball,
+                    *g,
+                )?
+                .ok_or(SolidError::Unsupported {
+                    operation: "variable fillet",
+                    reason: "the smooth section could not be certified on both supports",
+                })?;
+                return Ok((surface, None));
+            }
             return g
                 .create_surface(k, approx_tol_3d, center, [rail1, rail2], surfaces, uv)
                 .map(|s| (s, None));

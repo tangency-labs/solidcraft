@@ -30495,7 +30495,9 @@ fn issue_31695_boss_foot_runs_out_over_round_disc_rim() {
                 }
                 sum * dt / 3.0
             }
-            Blend::Curvature | Blend::Chord => unreachable!(),
+            Blend::Curvature | Blend::Chord | Blend::SmoothRadius(_) | Blend::SmoothChord(_) => {
+                unreachable!()
+            }
         }
     };
 
@@ -30761,7 +30763,10 @@ fn issue_31695_boss_foot_runs_out_over_round_disc_rim() {
                     }
                     sum * dth / 3.0
                 }
-                Blend::Curvature | Blend::Chord => unreachable!(),
+                Blend::Curvature
+                | Blend::Chord
+                | Blend::SmoothRadius(_)
+                | Blend::SmoothChord(_) => unreachable!(),
             }
         };
         for (kind, sizes) in [
@@ -33234,4 +33239,136 @@ fn a_cancel_during_the_chamfer_through_a_bore_stands() {
     assert_eq!(r, Err(Error::Cancelled));
     assert_eq!(token.polls(), Some(m + 1), "polled after the cancel");
     assert_eq!(volume(&b), before, "cancelled, yet changed");
+}
+
+#[test]
+fn higher_order_fillets_match_both_supports_for_each_size_law() {
+    use solidcore::topology::face::p2 as face;
+    use solidcore_ops::blend::{
+        fillet_two_distances_with_order, fillet_variable_smooth, SmoothOrder,
+    };
+    use solidcore_ops::continuity::ContinuityTolerances;
+    all_fixes();
+    for g in [SmoothOrder::G2, SmoothOrder::G3, SmoothOrder::G4] {
+        for size in [
+            "radius",
+            "chord",
+            "setbacks",
+            "law",
+            "mid",
+            "spline",
+            "sheet radius",
+            "sheet chord",
+        ] {
+            let sheet = size.starts_with("sheet");
+            let b = if sheet { tube_sheet(false) } else { block() };
+            let e = if sheet {
+                edge_at(&b, [0., 0., 5.])
+            } else {
+                top_front(&b)
+            };
+            let result = match size {
+                "radius" | "sheet radius" => blend(
+                    &b,
+                    Blend::SmoothRadius(g),
+                    &[e],
+                    &[2.],
+                    &[],
+                    Corners::Filled,
+                )
+                .map(|_| ()),
+                "chord" | "sheet chord" => {
+                    blend(&b, Blend::SmoothChord(g), &[e], &[2.], &[], Corners::Filled).map(|_| ())
+                }
+                "setbacks" => fillet_two_distances_with_order(&b, &[e], [2., 3.], false, Some(g)),
+                "mid" => fillet_variable_smooth(
+                    &b,
+                    &[e],
+                    [0., 0., 10.],
+                    1,
+                    &[0., 0., 0.5, 1., 1.],
+                    &[1., 2., 1.5],
+                    g,
+                ),
+                "spline" => fillet_variable_smooth(
+                    &b,
+                    &[e],
+                    [0., 0., 10.],
+                    2,
+                    &[0., 0., 0., 1., 1., 1.],
+                    &[1., 2., 1.5],
+                    g,
+                ),
+                _ => fillet_variable_smooth(
+                    &b,
+                    &[e],
+                    [0., 0., 10.],
+                    1,
+                    &[0., 0., 1., 1.],
+                    &[1., 2.],
+                    g,
+                ),
+            };
+            result.unwrap_or_else(|e| panic!("{g:?} {size} {e:?}"));
+            // A slope change splits the blend into two faces that each meet both supports.
+            let pieces = if size == "mid" { 2 } else { 1 };
+            let check = b.check(CheckLevel::All).unwrap();
+            assert!(check.is_valid(), "{g:?} {size}: {}", check.text);
+            // A flat support can happen to meet a lower-order section to a higher
+            // order at a station. Also check which section was actually constructed.
+            {
+                let brep = b.kernel();
+                let orders: Vec<_> = brep
+                    .face_list()
+                    .iter()
+                    .filter_map(|&f| {
+                        let s = face::surface(&brep, f).unwrap().unwrap();
+                        s.procedural_blend().map(|section| section.order())
+                    })
+                    .collect();
+                assert_eq!(orders, vec![g as u32; pieces], "{size}");
+            }
+            // In a right-angle wedge the width is sqrt(2) times the setback.
+            // At t = 1/2 the quadratic law's value is (1 + 2 * 2 + 1.5) / 4.
+            let (top, front) = match size {
+                "setbacks" => (2., 3.),
+                "chord" | "sheet chord" => (2f64.sqrt(), 2f64.sqrt()),
+                "law" => (1.5, 1.5),
+                "spline" => (1.625, 1.625),
+                _ => (2., 2.),
+            };
+            if sheet {
+                edge_at(&b, [top, 0., 5.]);
+                edge_at(&b, [0., front, 5.]);
+            } else {
+                edge_at(&b, [15., top, 10.]);
+                edge_at(&b, [15., 0., 10. - front]);
+            }
+            let (_, order) = b.to_record().unwrap();
+            let report = b
+                .continuity_report(
+                    &order,
+                    &[],
+                    9,
+                    ContinuityTolerances {
+                        gap_mm: 1e-5,
+                        angle_rad: 1e-5,
+                        curvature_per_mm: 1e-5,
+                        curvature_change_per_mm2: 1e-5,
+                        curvature_change_rate_per_mm3: 1e-5,
+                    },
+                )
+                .unwrap();
+            let grades: Vec<_> = report
+                .seams
+                .iter()
+                .filter_map(|s| s.order_at_stations)
+                .collect();
+            assert_eq!(
+                grades.iter().filter(|&&grade| grade >= g as usize).count(),
+                2 * pieces,
+                "{g:?} {size}: {grades:?}"
+            );
+        }
+    }
 }

@@ -150,8 +150,8 @@ pub const GN_THUMBWEIGHT_EQUAL_AREA: f64 = 2.0;
 pub const GN_DEFAULT_THUMBWEIGHT: f64 = GN_THUMBWEIGHT_EQUAL_AREA;
 
 /// `SmGnSectionFSG`: a blend's cross-section of contact order n with its faces along the
-/// rails, `n = 2..=GN_MAX_ORDER`, with thumbweight w. It needs a ball of one radius
-/// (constant offsets).
+/// rails, `n = 2..=GN_MAX_ORDER`, with thumbweight w. A radius law takes a fixed
+/// section weight so the section and its certificate use the same form throughout.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GnSectionFsg {
     /// `m_lOrder`: n.
@@ -1646,13 +1646,18 @@ impl GnSectionFsg {
         law_round: Option<&GnLawRound<'_>>,
         chamfer: Option<ChamferDefinition>,
     ) -> Result<Option<Built>> {
-        // a ball whose radius varies (the ball's circle only): its law r(t) and the curve
-        // whose planes square to it at t hold the ball's centre (the solver's), t the
-        // stations' parameter (0d43b4c)
-        if law_round.is_some() && self.order != 1 {
+        // The per-station equal-area formula divides by the two constant offsets.
+        // A law has no such pair. Use the same fixed form as a right-angle round
+        // (cosine zero), independent of the direction and range of the radius law.
+        if law_round.is_some() && self.order >= 2 && self.thumbweight == GN_THUMBWEIGHT_EQUAL_AREA {
+            self.thumbweight = self.thumbweight_at(k, 0.0)?;
+        }
+        // The radius law fixes the contacts independently of the section between them.
+        // Its leader supplies the station parameter for the feet and the support jets.
+        if law_round.is_some() && self.order == 0 {
             return Err(SolidError::invalid_input(
                 OP,
-                "a radius law is for the ball's circle",
+                "a chord does not take a radius law",
             ));
         }
         let leader: &BSplineCurve = law_round.map_or(center, |l| l.leader);

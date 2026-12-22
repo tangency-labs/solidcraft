@@ -3789,12 +3789,48 @@ impl CircularCrossSectionFsg {
         uv: [&mut BSplineCurve; 2],
         ball: &CircleBall,
     ) -> Result<Option<Surface>> {
+        use crate::blend::fillet_section::section::{ArcSection, GnSectionFsg};
+        let arcs = ArcSection {
+            approximate_arcs: self.approximate_arcs,
+            tol_percent_radius: self.tol_percent_radius,
+            mirror: self.mirror,
+            complement: self.complement,
+        };
+        if !arcs.is_exact_circle() {
+            return Ok(None);
+        }
+        Self::section_surface(
+            k,
+            approx_tol_3d,
+            solver_type,
+            center_line,
+            rails,
+            points,
+            surfaces,
+            uv,
+            ball,
+            GnSectionFsg::circle(arcs),
+        )
+    }
+
+    /// The same rolling-ball contacts and law, with the requested section between them.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn section_surface(
+        k: &Kernel,
+        approx_tol_3d: f64,
+        solver_type: FilletSolverType,
+        center_line: &mut BSplineCurve,
+        rails: [&mut BSplineCurve; 2],
+        points: &[TsectPnt],
+        surfaces: [&Surface; 2],
+        uv: [&mut BSplineCurve; 2],
+        ball: &CircleBall,
+        mut gn: crate::blend::fillet_section::section::GnSectionFsg,
+    ) -> Result<Option<Surface>> {
         use crate::blend::fillet_section::certificate::{curve_derivs_over, NurbsCurve};
         use crate::blend::fillet_section::definition_box::definition_enclosable;
         use crate::blend::fillet_section::interval::Ivl;
-        use crate::blend::fillet_section::section::{
-            rolled_on, ArcSection, GnLawRound, GnSectionFsg,
-        };
+        use crate::blend::fillet_section::section::{rolled_on, GnLawRound};
         use crate::blend::fillet_section::shared_profile::SharedProfile;
         use crate::blend::fillet_standard_solver::touch_circle::{
             corner_angle, fillet_curve_corners,
@@ -3808,24 +3844,17 @@ impl CircularCrossSectionFsg {
         let [rail1, rail2] = rails;
         let corners =
             fillet_curve_corners(center_line, rail1, rail2, corner_angle(ball.ang_tol_rad))?;
-        if !corners.is_empty() {
+        // The circular envelope splits at a change of slope in the law. A smooth
+        // section uses support jets at the law's knots, with one-sided derivatives.
+        if gn.order == 1 && !corners.is_empty() {
             return Ok(None);
         }
-        let arcs = ArcSection {
-            approximate_arcs: self.approximate_arcs,
-            tol_percent_radius: self.tol_percent_radius,
-            mirror: self.mirror,
-            complement: self.complement,
-        };
         let [s1, s2] = surfaces;
         let (SurfaceKind::OffsetSurface(o1), SurfaceKind::OffsetSurface(o2)) =
             (s1.kind(), s2.kind())
         else {
             return Ok(None);
         };
-        if !arcs.is_exact_circle() {
-            return Ok(None);
-        }
         let rolled = [rolled_on(o1), rolled_on(o2)];
         let bases = [rolled[0].as_ref(), rolled[1].as_ref()];
         // (a face that is itself a blend by its definition takes a ball of one radius, on a
@@ -3950,7 +3979,9 @@ impl CircularCrossSectionFsg {
                             .and_then(|r| r.first().map(|r0| r0.x.lo > approx_tol_3d))
                             .unwrap_or(false)
                 };
-                if lb.span.is_none() {
+                // Bound smooth sections span by span. Extrapolation beyond an end
+                // face may cross zero even when the law is positive on the edge.
+                if lb.span.is_none() && gn.order == 1 {
                     // a whole round, the fork's (0d43b4c): its law above the tolerance over
                     // all the solver's stations
                     let (Some(&a), Some(&b)) = (by_t.first(), by_t.last()) else {
@@ -4063,7 +4094,7 @@ impl CircularCrossSectionFsg {
             let end2 = rail2.evaluate_point(t)?;
             meet |= end1.distance(end2) < approx_tol_3d;
         }
-        if sweep || revolve {
+        if gn.order == 1 && (sweep || revolve) {
             return Ok(None);
         }
         // where the rails meet the supports' normals agree, and the general station is
@@ -4119,7 +4150,6 @@ impl CircularCrossSectionFsg {
             }
         }
         let uv = [uv_a, uv_b];
-        let mut gn = GnSectionFsg::circle(arcs);
         let law_round = law_curves
             .as_ref()
             .map(|(leader, law, kept, range)| GnLawRound {

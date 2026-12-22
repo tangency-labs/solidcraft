@@ -107,8 +107,8 @@ pub(super) struct RadiusCornerSurface {
     /// The knots `(u, v)` it turns at: a round's law corners (#22141) or (#16651) a
     /// chamfer's creases.
     knots: (Vec<f64>, Vec<f64>),
-    /// A chamfer noted at its creases (#16651), found again by its definition too.
-    chord_creases: bool,
+    /// A blend split at a crease, found again by its definition too.
+    by_definition: bool,
 }
 
 impl FilletSession<'_> {
@@ -125,12 +125,13 @@ impl FilletSession<'_> {
         let mut noted = Vec::new();
         for index in 0..self.objects.solvers.len() {
             // `GetRadiusCornerParameters` (virtual): the variable radius solver's
-            let geoms = match self.objects.solvers.get(index).and_then(Option::as_ref) {
+            let (geoms, turns) = match self.objects.solvers.get(index).and_then(Option::as_ref) {
                 Some(SolverObject::VariableRadius(vr)) => {
-                    if vr.radius_corner_parameters()?.is_empty() {
+                    let turns = vr.radius_corner_parameters()?;
+                    if turns.is_empty() {
                         continue;
                     }
-                    vr.curve_based.solver.fillet_geoms()
+                    (vr.curve_based.solver.fillet_geoms(), turns)
                 }
                 _ => continue,
             };
@@ -139,6 +140,33 @@ impl FilletSession<'_> {
                 let Some(surface) = self.objects.fillet_surface(geom)? else {
                     continue;
                 };
+                // A higher-order section meets the same two contacts from either
+                // side of a law corner. Split its definition at the leader parameter
+                // where the slope changes, keeping both one-sided derivatives.
+                if let SurfaceKind::ProceduralBlend(pb) = surface.kind() {
+                    if pb.order() >= 2 && pb.law().is_some() {
+                        let ([a, _], [scale, _], swapped) = pb.definition_map();
+                        let mut knots: Vec<_> = turns.iter().map(|t| (t - a) / scale).collect();
+                        if !knots.iter().all(|x| x.is_finite()) {
+                            return Err(SolidError::invalid_input(
+                                "variable fillet",
+                                "invalid radius corner parameter",
+                            ));
+                        }
+                        knots.sort_by(f64::total_cmp);
+                        noted.push(RadiusCornerSurface {
+                            surface: surface.clone(),
+                            pieces: None,
+                            knots: if swapped {
+                                (Vec::new(), knots)
+                            } else {
+                                (knots, Vec::new())
+                            },
+                            by_definition: true,
+                        });
+                        continue;
+                    }
+                }
                 let copy = surface.clone();
                 // the pieces kept with the same corners: the surface turns at their joints
                 let base = self
@@ -165,7 +193,7 @@ impl FilletSession<'_> {
                     knots: (kept.corner_knots(), Vec::new()),
                     // the exact round where a law corner dips or peaks
                     pieces: kept.has_dip_or_peak().then(|| kept.clone()),
-                    chord_creases: false,
+                    by_definition: false,
                 });
             }
         }
@@ -193,7 +221,7 @@ impl FilletSession<'_> {
                     surface: surface.clone(),
                     pieces: None,
                     knots: creases,
-                    chord_creases: true,
+                    by_definition: true,
                 });
             }
         }
@@ -255,7 +283,7 @@ impl FilletSession<'_> {
                 // (a chamfer noted at its creases, #16651, by its net and definition: only
                 // those, a round by its definition is matched as before)
                 if entry.surface.approx_eq(k, surface)?
-                    || (entry.chord_creases && same_procedural_blend(k, &entry.surface, surface)?)
+                    || (entry.by_definition && same_procedural_blend(k, &entry.surface, surface)?)
                 {
                     fillet = Some(index);
                     break;
@@ -363,9 +391,9 @@ impl FilletSession<'_> {
         // its crease inside one face: the split stage failed (a typed cause), not left for
         // the check to find
         for (entry, found) in noted.iter().zip(&found) {
-            if entry.chord_creases && !found {
+            if entry.by_definition && !found {
                 return Err(defect(
-                    "a chamfer noted at its creases is not found again after the merge, so \
+                    "a blend noted at its creases is not found again after the merge, so \
                      the split would leave its crease inside one face: the merge gives the \
                      target an exact copy of each fillet surface",
                     SM_ERR,

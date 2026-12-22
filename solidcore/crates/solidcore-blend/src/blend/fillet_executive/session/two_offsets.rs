@@ -908,7 +908,10 @@ impl FilletSession<'_> {
                 None => self.add_surface_generator(value(OP, generators, index)?)?,
             };
             self.set_solver_generator(solver, generator)?;
-            if value(OP, generators, index)? == FilletSurfaceGenerator::Conic {
+            if matches!(
+                value(OP, generators, index)?,
+                FilletSurfaceGenerator::Conic | FilletSurfaceGenerator::GnSection(_)
+            ) {
                 self.check_conic_room(k, id, solver, r1.abs())?;
             }
             // (T-7073) a chamfer held at every station is checked before its trace: its band
@@ -1431,6 +1434,31 @@ impl FilletSession<'_> {
             .map(|_| ())
     }
 
+    /// Use a blend curve between the two independent setback rails.
+    ///
+    /// # Errors
+    /// The same as [`Self::prepare_conics_along`], or an invalid section order.
+    pub fn prepare_smooth_offsets(
+        &mut self,
+        k: &Kernel,
+        edges: &[EdgeId],
+        sizes: &[ChamferSize],
+        along: &[crate::topology::FaceId],
+        order: usize,
+    ) -> Result<()> {
+        use crate::blend::fillet_section::section::{GnSectionFsg, GN_DEFAULT_THUMBWEIGHT};
+        if !GnSectionFsg::is_valid(order, GN_DEFAULT_THUMBWEIGHT) {
+            return Err(SolidError::invalid_input(
+                OP_ALONG,
+                "invalid fillet section order",
+            ));
+        }
+        let section =
+            FilletSurfaceGenerator::GnSection(GnSectionFsg::new(order, GN_DEFAULT_THUMBWEIGHT));
+        self.prepare_sized_offsets(k, edges, sizes, along, section)
+            .map(|_| ())
+    }
+
     fn prepare_sized_offsets(
         &mut self,
         k: &Kernel,
@@ -1439,7 +1467,10 @@ impl FilletSession<'_> {
         along: &[crate::topology::FaceId],
         generator: FilletSurfaceGenerator,
     ) -> Result<Vec<[f64; 2]>> {
-        let conic = generator == FilletSurfaceGenerator::Conic;
+        let conic = matches!(
+            generator,
+            FilletSurfaceGenerator::Conic | FilletSurfaceGenerator::GnSection(_)
+        );
         check_lists(OP_ALONG, edges.len(), &[(sizes.len(), false)])?;
         if !(along.is_empty() || along.len() == edges.len()) {
             return Err(SolidError::blend(
