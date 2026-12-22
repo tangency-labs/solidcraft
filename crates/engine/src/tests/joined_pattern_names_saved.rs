@@ -229,3 +229,46 @@ fn pieces_of_a_joined_pattern_have_their_names_again_after_the_copies_touched() 
     assert_eq!(again(&mut s, json!([]), 100), back);
     assert_eq!(again(&mut s, json!([2]), 100), apart);
 }
+
+/// The copies are moved together until they touch, and the piece `Plate (2)` is renamed to End.
+/// Apart again, the name is on the first copy made and stays there with the skip off and on: it is
+/// stored in that copy's place, not in the skipped one's. The other copies have the names they had,
+/// also after another body is renamed while they touch. With copy 2 skipped the piece is copies 3
+/// to 5 and is raised by 1, and the step stays with the name. With copy 3 skipped it is copies 4 and
+/// 5, as copy 2 touches the plate itself, and the name goes to copy 2, as in 0.69.0.
+#[test]
+fn a_piece_renamed_while_the_copies_touch_keeps_its_name_when_they_are_apart() {
+    let row = |skip: Value, spacing: u32| json!({"features": ["PlateBox"], "dir1": [1, 0, 0], "count1": 5, "spacing1": spacing, "join": true, "skip": skip, "name": "Row"});
+    // The skipped copy, where the piece renamed lies while the copies touch, and where it lies apart.
+    for (skip, touching, apart) in [(2, 80, 200), (3, 120, 100)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 5, "corner": [0, 0, 0], "name": "PlateBox", "body_name": "Plate"}));
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 200, 0], "name": "OtherBox", "body_name": "Other"}));
+        run(&mut s, "solid.pattern.rectangular", row(json!([skip]), 100));
+        let again = |s: &mut Session, skip: Value, spacing: u32| {
+            run(s, "timeline.redefine", json!({"feature": "Row", "command": "solid.pattern.rectangular", "params": row(skip, spacing)}));
+            assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+        };
+        let copies = |s: &mut Session| pieces(s).into_iter().filter(|p| p.0 != "Plate" && !p.0.starts_with("Other")).collect::<Vec<_>>();
+        let before = copies(&mut s);
+        again(&mut s, json!([skip]), 40);
+        run(&mut s, "body.rename", json!({"body": "Plate (2)", "name": "End"}));
+        // How many copies the piece is, and what each of them holds.
+        let (touch, each) = if skip == 2 { (3, 9600) } else { (2, 8000) };
+        if skip == 2 {
+            run(&mut s, "solid.offset_face", json!({"body": "End", "faces": [[touching + 5, 5, 5]], "distance": 1, "name": "Raise"}));
+        }
+        run(&mut s, "body.rename", json!({"body": "Other", "name": "Other one"}));
+        assert_eq!(copies(&mut s), [("End".to_string(), touching, touch * each)], "copy {skip} skipped, touching");
+        again(&mut s, json!([skip]), 100);
+        let mut want = before;
+        want[0] = ("End".to_string(), apart, each);
+        assert_eq!(copies(&mut s), want, "copy {skip} skipped, apart");
+        let mut all = want.clone();
+        all.insert(skip - 2, ("Plate (5)".to_string(), 100 * (skip as i64 - 1), 8000));
+        for (skipped, want) in [(json!([]), &all), (json!([skip]), &want)] {
+            again(&mut s, skipped.clone(), 100);
+            assert_eq!(&copies(&mut s), want, "copy {skip}, then {skipped} skipped");
+        }
+    }
+}

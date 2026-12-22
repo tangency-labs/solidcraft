@@ -3787,6 +3787,16 @@ fn apply_feature_body_renames(
                 *stored = target.to_string();
             }
         }
+    } else if let Some(places) = f.pin_touching_names(&siblings, own_layout.as_ref()) {
+        // While some of a Join's copies touch, a piece has the place of one of them, and the names
+        // of the others wait in theirs.
+        for &(_, k, target) in &indexed {
+            let Some(place) = places.get(k) else { continue };
+            f.set_requested_body_name(*place, target);
+            if let Some(stored) = f.body_names.get_mut(*place) {
+                *stored = target.to_string();
+            }
+        }
     } else {
         // An Import keeps its names by the file's body index, its skipped bodies' too (#2175).
         let slots = f.body_name_slots_left_out(siblings.len().max(max_k + 1), &own_left_out);

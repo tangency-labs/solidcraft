@@ -14591,7 +14591,8 @@ fn join_pattern_copies(
 /// Where in `f.body_names` the names of the `made` separate pieces a pattern's Join leaves are
 /// stored, for a pattern of `sources` picked bodies: the places the session stored them at
 /// (`Feature::pattern_pins`, marked `pattern_names_by_place`), past those of skipped copies
-/// (#36370). A piece with no place there gets a new name. Empty when they are read one after
+/// (#36370). While copies touch, a piece has the place of one of them
+/// (`Feature::touching_places`). A piece with no place there gets a new name. Empty when they are read one after
 /// another: the join left another number of pieces, or an older build stored them so, which shows
 /// as a different name in every place up to the last.
 fn joined_name_places(st: &ModelState, f: &Feature, sources: usize, made: usize) -> Vec<usize> {
@@ -14599,6 +14600,9 @@ fn joined_name_places(st: &ModelState, f: &Feature, sources: usize, made: usize)
     // With no copy skipped the places are the pieces' own order.
     if layout.is_none() && f.pattern_names_by_place {
         return (0..made).collect();
+    }
+    if let Some(places) = f.touching_places(made, st.pattern_body_layout(f.id)) {
+        return places.to_vec();
     }
     let Some(layout) = layout.filter(|layout| layout.made_slots.len() == made && !f.pattern_names_in_order) else {
         return Vec::new();

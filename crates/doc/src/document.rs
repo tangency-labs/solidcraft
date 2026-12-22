@@ -7222,6 +7222,9 @@ impl Feature {
             }
             return;
         }
+        if self.pin_touching_names(made, layout).is_some() {
+            return;
+        }
         if self.stores_by_place(made.len(), layout) {
             self.pattern_names_by_place = true;
         }
@@ -7289,6 +7292,31 @@ impl Feature {
         self.pattern_names_by_place
             && matches!(&self.kind, FeatureKind::Pattern { join: true, bodies, .. } if bodies.len() < 2)
             && layout.is_some_and(|layout| made < layout.made_slots.len())
+    }
+
+    /// The places the names of the `made` pieces take while some of the copies touch
+    /// ([`Self::pieces_touch`]): piece k has that of the k-th copy made, and the names of the other
+    /// copies wait in theirs. `None` while none touch.
+    pub fn touching_places<'a>(&self, made: usize, layout: Option<&'a crate::PatternBodyLayout>) -> Option<&'a [usize]> {
+        if !self.pieces_touch(made, layout) {
+            return None;
+        }
+        layout?.made_slots.get(..made)
+    }
+
+    /// Store the names `made` of pieces some of whose copies touch in those of their places that
+    /// hold no name yet, and give their places. `None` while none touch.
+    pub fn pin_touching_names(&mut self, made: &[String], layout: Option<&crate::PatternBodyLayout>) -> Option<Vec<usize>> {
+        let places = self.touching_places(made.len(), layout)?.to_vec();
+        if let Some(end) = places.iter().max().map(|last| last.saturating_add(1)).filter(|end| self.body_names.len() < *end) {
+            self.body_names.resize(end, String::new());
+        }
+        for (place, name) in places.iter().zip(made) {
+            if let Some(stored) = self.body_names.get_mut(*place).filter(|stored| stored.trim().is_empty()) {
+                stored.clone_from(name);
+            }
+        }
+        Some(places)
     }
 
     /// The names a Pattern stores when it made the copies `made` (in the
