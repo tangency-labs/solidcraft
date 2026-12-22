@@ -137,6 +137,7 @@ impl Walk for crate::document::PatternDistance {}
 // A sheet pick names a sheet metal joint, not a body, sketch or feature, and holds no expression.
 impl Walk for crate::document::SheetPick {}
 impl Walk for crate::document::CellGridMode {}
+impl Walk for crate::document::SolidSweepMotion {}
 impl Walk for solidcraft_feature_cell_grid::data::CellShape {}
 impl Walk for solidcraft_feature_cell_grid::data::DotGrid {}
 impl Walk for solidcraft_feature_cell_grid::data::Clip {}
@@ -145,6 +146,7 @@ impl Walk for crate::document::FilletFit {}
 impl Walk for crate::document::FilletCorner {}
 impl Walk for crate::document::FilletTurn {}
 impl Walk for crate::document::FilletOverflow {}
+impl Walk for crate::document::ChamferCorner {}
 impl Walk for crate::document::ChamferMeasure {}
 impl Walk for crate::dogbone::DogboneStyle {}
 impl Walk for crate::dogbone::DogboneSide {}
@@ -166,6 +168,9 @@ impl Walk for crate::document::PickedPlacement {}
 impl Walk for crate::document::ExtendMode {}
 impl Walk for crate::document::NetCounts {}
 impl Walk for crate::document::NetContinuity {}
+// A given net is data, not expressions, references or picks; a frame change maps its points
+// (`FeatureKind::transform_geometry`).
+impl Walk for crate::document::SharedNet {}
 // Its displacement vectors are [f64; 3], not walked: `FeatureKind::transform_geometry` turns them.
 impl Walk for crate::document::EditField {}
 impl Walk for crate::document::EditFaceBase {}

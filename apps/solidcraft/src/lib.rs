@@ -87,7 +87,8 @@ fn fit_window_to_work_area(ctx: &egui::Context, window: &dyn raw_window_handle::
     }
     let work = Area::new(x as f32 / scale, y as f32 / scale, w as f32 / scale, h as f32 / scale);
     let now = Area::new(outer.min.x, outer.min.y, outer.width(), outer.height());
-    let fitted = window_fit::fit(now, work, (960.0, 600.0));
+    let [min_w, min_h] = solidcraft_ui_egui::window_chrome::MIN_INNER_SIZE;
+    let fitted = window_fit::fit(now, work, (min_w, min_h));
     if fitted != now {
         // The frame (title bar, borders) keeps its size; only the inner size follows.
         let inner_size = egui::vec2((inner.width() - (now.w - fitted.w)).max(1.0), (inner.height() - (now.h - fitted.h)).max(1.0));
@@ -2416,6 +2417,12 @@ pub fn run() -> eframe::Result {
     // The control channel's wake (#743): the event loop's waker, handed over when the loop
     // starts, so the control server serves requests without waiting for a GUI frame.
     let wake = control_server::Wake::default();
+    if solidcraft_engine::geom::env::var_os("WINDOW_RUNNER").is_some() {
+        let note = "SOLIDCRAFT_WINDOW_RUNNER is no longer used and is ignored: every start runs on the app's own window runner";
+        // The log file, and stderr for a start from a terminal.
+        log::warn!("{note}");
+        solidcraft_engine::note!("SolidCraft: {note}");
+    }
     let options = own_runner::Options {
         viewport: app_viewport(custom_titlebar)?,
         // Kept with the other settings, not in a folder named after the app id. Safe mode reads
