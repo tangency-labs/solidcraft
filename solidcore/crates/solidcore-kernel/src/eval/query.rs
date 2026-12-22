@@ -419,20 +419,7 @@ impl Query {
         out
     }
 
-    /// The faces that face against the curves `samples` lie on, ascending: those
-    /// [`Query::faces_judged`] says `true` of.
-    #[must_use]
-    pub fn faces_against(&self, normal: Vec3, samples: &[(Vec3, Vec3)], accept: f64) -> Vec<usize> {
-        self.faces_judged(normal, samples, accept)
-            .iter()
-            .enumerate()
-            .filter(|(_, against)| **against == Some(true))
-            .map(|(f, _)| f)
-            .collect()
-    }
-
-    /// Whether each face faces against the curves `samples` lie on; `None` for a face they say
-    /// nothing about. A sample is a point on
+    /// The faces that face against the curves `samples` lie on, ascending. A sample is a point on
     /// a curve and the curve's direction there; a face through it is meant to face along that
     /// direction crossed with `normal`, as an extruded sheet's walls face (out of a region whose
     /// outer loop runs counter-clockwise about `normal`). Each face `p` lies on ([`Query::faces_at`]
@@ -441,12 +428,7 @@ impl Query {
     /// lies on, a sample whose direction is along `normal` and a face with no normal there say
     /// nothing.
     #[must_use]
-    pub fn faces_judged(
-        &self,
-        normal: Vec3,
-        samples: &[(Vec3, Vec3)],
-        accept: f64,
-    ) -> Vec<Option<bool>> {
+    pub fn faces_against(&self, normal: Vec3, samples: &[(Vec3, Vec3)], accept: f64) -> Vec<usize> {
         let mut votes = vec![0.0f64; self.record.faces.len()];
         for (p, d) in samples {
             let Some(want) = d.cross(normal).normalized() else {
@@ -466,11 +448,9 @@ impl Query {
         }
         votes
             .iter()
-            .map(|&v| match v {
-                v if v < 0.0 => Some(true),
-                v if v > 0.0 => Some(false),
-                _ => None,
-            })
+            .enumerate()
+            .filter(|(_, v)| **v < 0.0)
+            .map(|(f, _)| f)
             .collect()
     }
 

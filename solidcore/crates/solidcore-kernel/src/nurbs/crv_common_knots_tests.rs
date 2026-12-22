@@ -149,6 +149,65 @@ fn a_knot_one_row_needs_stays_for_every_row() {
     assert!(made.bound <= 1e-6, "{}", made.bound);
 }
 
+/// Rows given as Bezier pieces, as a sketch spline is (every inner knot three times over), come
+/// out on simple knots: the B-spline of the test before, its own knot 0.5 and a cut at 0.2 both
+/// full, beside the arc cut full at 0.3 and 0.6. Both are C2 throughout, so each knot thins to
+/// one. Of the union 0.2, 0.3, 0.5, 0.6 the first and last are kept, once each, 0.3 goes (inside
+/// a polynomial piece of both rows) and 0.5 stays (the B-spline's own): `0⁴, 0.2, 0.5, 0.6, 1⁴`,
+/// seven points a row, C2 by its knots, so no face built on the rows is cut inside
+/// (tangency-labs/solidcraft#35144: a kept knot left full was a crease once a point beside it
+/// moved). The ends are the full union's, bit for bit.
+#[test]
+fn rows_of_bezier_pieces_come_out_on_simple_knots() {
+    let spline = curve(
+        &[
+            [0.0, 1.0, 1.0],
+            [1.0, 3.0, 1.0],
+            [2.0, 0.0, 1.0],
+            [3.0, 3.0, 1.0],
+            [4.0, 1.0, 1.0],
+        ],
+        3,
+        &[0.0, 0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0, 1.0],
+    );
+    let given = [
+        inserted(&spline, &[0.2, 0.2, 0.2, 0.5, 0.5]),
+        inserted(&arc(), &[0.3, 0.3, 0.3, 0.6, 0.6, 0.6]),
+    ];
+    let made = common_knots_within(&given, 1e-6).unwrap().unwrap();
+    for (c, ends) in made.curves.iter().zip(union_ends(&given)) {
+        assert_eq!(
+            c.knots(),
+            [0.0, 0.0, 0.0, 0.0, 0.2, 0.5, 0.6, 1.0, 1.0, 1.0, 1.0]
+        );
+        let p = c.cpts();
+        assert_eq!(vec![p[0], p[1], p[5], p[6]], ends);
+    }
+    assert!(made.bound <= 1e-6, "{}", made.bound);
+}
+
+/// A row with a crease inside gives no result: two cubic pieces that meet at (1, 1) going up by
+/// 45° and coming down by 45° (0.5 three times over, no removal of it within any small
+/// tolerance). A point moved beside that knot would turn the crease.
+#[test]
+fn a_row_with_a_crease_gives_no_result() {
+    let creased = curve(
+        &[
+            [0.0, 0.0, 0.0],
+            [0.3, 0.3, 0.0],
+            [0.6, 0.6, 0.0],
+            [1.0, 1.0, 0.0],
+            [1.4, 0.6, 0.0],
+            [1.7, 0.3, 0.0],
+            [2.0, 0.0, 0.0],
+        ],
+        3,
+        &[0.0, 0.0, 0.0, 0.0, 0.5, 0.5, 0.5, 1.0, 1.0, 1.0, 1.0],
+    );
+    let given = [creased, inserted(&arc(), &[0.25, 0.5, 0.75])];
+    assert_eq!(common_knots_within(&given, 1e-6).unwrap(), None);
+}
+
 /// Nothing to gain or nothing proved gives no result: two rows whose union has only the two
 /// kept knots (0.3 and 0.6), and a rational row. Fewer than two rows and a tolerance that is
 /// not a positive number are refused.

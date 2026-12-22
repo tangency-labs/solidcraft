@@ -97,12 +97,6 @@ pub use solidcore::eval::agreement::{Mismatch, Problem, Record, AREA_SAMPLES};
 /// both on one face (a seam), says nothing.
 #[must_use]
 pub fn faces_facing_apart(b: &Brep) -> Option<[u32; 2]> {
-    sheet_neighbours(b).find_map(|([x, y], apart)| apart.then(|| [x.min(y), x.max(y)]))
-}
-
-/// The edges [`faces_facing_apart`] judges, in record order: the two faces of open shells each
-/// joins, and whether those face different ways across it.
-fn sheet_neighbours(b: &Brep) -> impl Iterator<Item = ([u32; 2], bool)> + '_ {
     use solidcore_record::brep::Shell;
     let mut side: Vec<Option<bool>> = vec![None; b.faces.len()];
     for (i, shell) in b.shells.iter().enumerate() {
@@ -123,53 +117,19 @@ fn sheet_neighbours(b: &Brep) -> impl Iterator<Item = ([u32; 2], bool)> + '_ {
             }
         }
     }
-    b.edges.iter().filter_map(move |e| {
-        let along = |u: &solidcore_record::brep::EdgeUseRef| {
-            side.get(u.face as usize)
-                .copied()
-                .flatten()
-                .map(|forward| u.upper != forward)
-        };
-        match e.uses.as_slice() {
-            [x, y] if x.face != y.face => Some(([x.face, y.face], along(x)? == along(y)?)),
-            _ => None,
+    let along = |u: &solidcore_record::brep::EdgeUseRef| {
+        side.get(u.face as usize)
+            .copied()
+            .flatten()
+            .map(|forward| u.upper != forward)
+    };
+    b.edges.iter().find_map(|e| match e.uses.as_slice() {
+        [x, y] if x.face != y.face => {
+            let (a, z) = (along(x)?, along(y)?);
+            (a == z).then(|| [x.face.min(y.face), x.face.max(y.face)])
         }
+        _ => None,
     })
-}
-
-/// Whether to turn each face of the sheet `b` over, given `judged`: whether to turn each face
-/// that something was found out about (`None` for the others). A judged face keeps its answer; a
-/// face not judged is turned where that leaves it facing the way its neighbour does, the
-/// neighbour nearest a judged face over the edges [`faces_facing_apart`] reads. A face no judged
-/// face is joined to is not turned.
-#[must_use]
-pub fn turns_across_sheet(b: &Brep, judged: &[Option<bool>]) -> Vec<bool> {
-    let mut joined: Vec<Vec<(usize, bool)>> = vec![Vec::new(); b.faces.len()];
-    for ([x, y], apart) in sheet_neighbours(b) {
-        let (x, y) = (x as usize, y as usize);
-        for (from, to) in [(x, y), (y, x)] {
-            if let Some(list) = joined.get_mut(from) {
-                list.push((to, apart));
-            }
-        }
-    }
-    let mut turn: Vec<Option<bool>> = (0..b.faces.len())
-        .map(|f| judged.get(f).copied().flatten())
-        .collect();
-    let mut next: std::collections::VecDeque<(usize, bool)> = turn
-        .iter()
-        .enumerate()
-        .filter_map(|(f, t)| t.map(|t| (f, t)))
-        .collect();
-    while let Some((f, turned)) = next.pop_front() {
-        for &(g, apart) in joined.get(f).into_iter().flatten() {
-            if let Some(slot @ None) = turn.get_mut(g) {
-                *slot = Some(turned != apart);
-                next.push_back((g, turned != apart));
-            }
-        }
-    }
-    turn.into_iter().map(|t| t == Some(true)).collect()
 }
 
 /// That the record's geometry agrees with its topology, within its tolerances

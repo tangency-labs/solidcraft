@@ -15,9 +15,11 @@
 //! loft between a 201-point and a 151-point fit spline: 350 control points a row, where 114
 //! keep both within 5e-6 mm).
 //!
-//! [`common_knots_within`] starts from that union and removes the knots every curve lets go of
-//! within a tolerance. The curves, each on `[0, 1]`, are the rows of one surface of degree 1
-//! across them, and the kernel removes the surface's knots along the rows
+//! [`common_knots_within`] first puts each curve on the smoothness it has ([`on_its_smoothness`]):
+//! a curve given as Bezier pieces, every inner knot full, comes down to simple knots where its
+//! pieces run on smoothly. It then makes the union of those and removes the knots every curve
+//! lets go of within the tolerance. The curves, each on `[0, 1]`, are the rows of one surface of
+//! degree 1 across them, and the kernel removes the surface's knots along the rows
 //! ([`remove_knots_constrained`], The NURBS Book's A5.8 with Tiller's running bound, the
 //! smallest error first). Between two rows that surface is a convex combination of them, so
 //! the surface moves no farther anywhere than its rows move: a knot it removes within the
@@ -26,10 +28,16 @@
 //! ([`crate::nurbs::crv_deviation::certified_distance`]): the result is taken only when every
 //! bound is within the tolerance.
 //!
+//! A knot still as full as the degree is only `C0` by its knots: moving a point beside it, by
+//! however little, turns the tangent there, and a face built on the curves would be cut at it
+//! (a loft main made as one face came out as 43). So a curve that keeps such a knot, a crease or
+//! a jump of speed of its own, gives no result; every other result is `C1` by its knots alone.
+//!
 //! The first and last distinct interior knots of the union are kept. Removing a knot of
 //! multiplicity `s` at index `r` moves only the control points `r - p` to `r - s`, so with the
 //! first interior knot kept every other removal starts at index 2 or later, and with the last
-//! kept every one ends two before the last point: each curve keeps its first two and last two
+//! kept every one ends two before the last point (and so does taking either from full to
+//! simple: `s` is 2 or more for each removal): each curve keeps its first two and last two
 //! control points as the union has them, bit for bit, so its ends, and its first derivative
 //! there, are the union's (checked, not only argued). Curves that meet end to end, or run on
 //! from each other at a speed, still do.
@@ -67,9 +75,10 @@ pub struct CommonKnots {
 /// Each result lies within `tol` of its own curve (certified), and its first two and last two
 /// control points are the exact union's, bit for bit.
 ///
-/// `None` where nothing is gained or nothing is proved: a rational or 2D curve, a union with no
-/// knot that can go, a certified bound past `tol`, or a curve whose first two or last two
-/// points moved. The caller then keeps the exact union.
+/// `None` where nothing is gained or nothing is proved: a rational or 2D curve, a curve with a
+/// crease or a jump of speed inside (a knot as full as its degree that cannot be thinned), a
+/// union with no knot that can go, a certified bound past `tol`, or a curve whose first two or
+/// last two points moved. The caller then keeps the exact union.
 ///
 /// # Errors
 ///
@@ -106,11 +115,34 @@ pub fn common_knots_within(curves: &[Curve], tol: f64) -> Result<Option<CommonKn
     for c in &mut given {
         c.reparam_to_interval(Interval::new(0.0, 1.0))?;
     }
-    let mut union = given.clone();
+    let mut union = Vec::new();
+    let mut left = tol;
+    for c in &given {
+        let Some(smooth) = on_its_smoothness(c, SMOOTH_SHARE * tol)? else {
+            return Ok(None);
+        };
+        // (what thinning took of the tolerance is not left for the removal below; a NaN bound
+        // proves nothing)
+        let moved = certified_distance(c, &smooth)?;
+        if moved.is_nan() || moved >= tol {
+            return Ok(None);
+        }
+        left = left.min(tol - moved);
+        union.push(smooth);
+    }
     make_compatible_exact(&mut union)?;
     let (q, v) = match union.first() {
         Some(c) => (c.degree(), c.knots().to_vec()),
         None => return Err(SolidError::invalid_input(OP, "fewer than two curves")),
+    };
+    // the size of the exact union of the curves as given: what a result has to come under
+    let full = {
+        let mut exact = given.clone();
+        make_compatible_exact(&mut exact)?;
+        exact
+            .first()
+            .map_or(0, |c| c.cpts().len())
+            .saturating_sub(1)
     };
     // the distinct interior knots: the first and last are kept
     let interior = v
@@ -135,8 +167,8 @@ pub fn common_knots_within(curves: &[Curve], tol: f64) -> Result<Option<CommonKn
     }
     u.push(at - 1.0);
     let net = Surface::new(rows, 1, q, u, v)?;
-    let reduced = remove_knots_constrained(&net, None, Some(&keep), tol, Direction::V)?;
-    if reduced.m() >= net.m() {
+    let reduced = remove_knots_constrained(&net, None, Some(&keep), left, Direction::V)?;
+    if reduced.m() >= full {
         return Ok(None);
     }
     let mut made = Vec::new();
@@ -161,6 +193,39 @@ pub fn common_knots_within(curves: &[Curve], tol: f64) -> Result<Option<CommonKn
         curves: made,
         bound,
     }))
+}
+
+/// The share of the tolerance one step of [`on_its_smoothness`] may move a curve by.
+const SMOOTH_SHARE: f64 = 0.01;
+
+/// `c` (non-rational, clamped) with each interior knot thinned to the multiplicity its
+/// smoothness there needs, one at the least, each removal moving it by no more than `tol`
+/// ([`Curve::remove_knot`], A5.8). `None` where a knot stays as full as the degree: the curve
+/// is creased there or its speed jumps.
+fn on_its_smoothness(c: &Curve, tol: f64) -> Result<Option<Curve>> {
+    let p = c.degree();
+    let times = |c: &Curve, t: f64| c.knots().iter().filter(|&&u| u == t).count();
+    let inside = p.saturating_add(1)..c.knots().len().saturating_sub(p.saturating_add(1));
+    let mut knots = c.knots().get(inside).unwrap_or(&[]).to_vec();
+    knots.dedup();
+    let mut out = c.clone();
+    for t in knots {
+        let s = times(&out, t);
+        if s > 1 {
+            let removal = out.remove_knot(t, s.saturating_sub(1), tol)?;
+            if removal.removed > 0 {
+                out = Curve::new(
+                    removal.curve.cpts().to_vec(),
+                    p,
+                    removal.curve.knots().to_vec(),
+                )?;
+            }
+        }
+        if times(&out, t) >= p {
+            return Ok(None);
+        }
+    }
+    Ok(Some(out))
 }
 
 /// Whether `c`'s knots are a clamped, non-decreasing vector of `points + degree + 1` finite

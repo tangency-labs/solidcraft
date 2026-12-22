@@ -175,7 +175,7 @@ fn a_dense_loft_rebuilds_lighter_within_its_tolerance_and_is_refused_past_it() {
 /// union: the window shows it as saved, the rebuild beside it finds nothing that came out
 /// differently, and the sheet keeps its 2 x 129 net, its 8 faces and its area (the same skin of
 /// the same rows). A new loft of the same sections is skinned on the knots they need, 2 x 112 as
-/// `a_dense_loft_rebuilds_lighter_within_its_tolerance_and_is_refused_past_it` has it, in 5 faces,
+/// `a_dense_loft_rebuilds_lighter_within_its_tolerance_and_is_refused_past_it` has it, in one face,
 /// with the area within 1e-6 of the saved one (each section still on the face within the kernel's
 /// approximation tolerance).
 ///
@@ -183,7 +183,7 @@ fn a_dense_loft_rebuilds_lighter_within_its_tolerance_and_is_refused_past_it() {
 /// face at the lower curve's middle (x = 50) and turned the one face there, so the face from
 /// x = 24.5 to 61.3 faces the other way from its seven neighbours. That one is the right one: a
 /// sheet faces its first curve's direction crossed with its plane's normal, here +x turned by
-/// dy/dx crossed with +z, whose y is always negative. A new loft faces that way on every face.
+/// dy/dx crossed with +z, whose y is always negative. A new loft is one face, facing that way.
 #[test]
 fn a_dense_loft_saved_by_0_69_0_reopens_on_the_knots_it_needs() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/dense-wave-loft-0.69.0.sc");
@@ -206,14 +206,14 @@ fn a_dense_loft_saved_by_0_69_0_reopens_on_the_knots_it_needs() {
     let mut fresh = Session::default();
     dense_loft(&mut fresh);
     assert_eq!(count(&mut fresh, "Wave", on), (2, 112), "a new loft of the same sections");
-    assert_eq!(face_count(&fresh, "Wave"), 5);
+    assert_eq!(face_count(&fresh, "Wave"), 1);
     assert!((area(&fresh, "Wave") - saved).abs() < 1e-6 * saved, "{} vs {saved}", area(&fresh, "Wave"));
     assert!(outward(&mut fresh, "Wave", on)[1] < 0.0, "a new loft faces the way the saved one does at x = 50");
     let sides = senses(&mut fresh, "Wave");
     assert!(sides.iter().all(|forward| *forward == sides[0]), "every face of a new loft faces one way: {sides:?}");
 }
 
-/// A new dense loft thickens: its 5 faces, cut from one column, all face one way (a thicken
+/// A new dense loft thickens: its one column is one face (a thicken
 /// refuses a sheet whose faces face different ways, as 0.69.0's own loft of these sections has
 /// them). By 1 mm to one side, every plane section of the wave wall gains
 /// length · 1 ± θ/2 · 1², θ the angle its tangent turns between its ends: within atan(6π/19) to
@@ -231,6 +231,31 @@ fn a_new_dense_loft_faces_one_way_and_thickens() {
     assert!((solid - sheet).abs() <= 15.7, "{solid} vs {sheet}");
 }
 
+/// A loft 0.69.0 makes as one face stays one face, facing as it did, and thickens. The sections
+/// are y = 5 sin(2πx/60) over x = 0…100 through 61 and 41 fit points, 20 apart: the 0.69.0
+/// release CLI gives one face. Their splines come as Bezier pieces; with a knot left full where a
+/// point beside it moved, the sheet was cut at x = 95 into two faces, of which only the one at
+/// the lower curve's middle was turned to the section's side (+x crossed with +z: −y).
+#[test]
+fn a_loft_of_one_face_is_not_cut_where_its_net_gets_lighter() {
+    let mut s = Session::default();
+    let points = |n: usize| -> Value {
+        (0..=n)
+            .map(|i| {
+                let x = 100.0 * i as f64 / n as f64;
+                json!([x, 5.0 * cad_geom::det::sin(2.0 * std::f64::consts::PI * x / 60.0)])
+            })
+            .collect()
+    };
+    run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 20, "name": "Upper"}));
+    let a = spline(&mut s, json!("XY"), "Low", points(60), false);
+    let b = spline(&mut s, json!("Upper"), "High", points(40), false);
+    run(&mut s, "surface.loft", json!({"sections": [{"sketch": "Low", "curves": [a]}, {"sketch": "High", "curves": [b]}], "body_name": "Wave"}));
+    assert_eq!(face_count(&s, "Wave"), 1);
+    assert!(outward(&mut s, "Wave", [15.0, 5.0, 0.0])[1] < 0.0);
+    run(&mut s, "surface.thicken", json!({"bodies": ["Wave"], "thickness": 0.2}));
+}
+
 /// The dense loft as SolidCraft 0.69.0 saved it, with an Edit Face that drags its lower edge
 /// (`dense-wave-loft-edit-face-0.69.0.sc`: that release's `solidcraft-cli run --save` of
 /// [`dense_loft`]'s commands, the waves' points computed with `math.sin`, then `surface.edit_face`
@@ -239,10 +264,8 @@ fn a_new_dense_loft_faces_one_way_and_thickens() {
 /// loft is marked `union_knots` (`format/pending/surface-loft-union-knots.rs`): it is built on
 /// the same union, so the window shows the design as saved, the rebuild beside it finds nothing
 /// different, and every feature builds. Without the mark the loft is skinned on the knots its
-/// sections need, 2 × 112 (T3's count), in 5 faces where 0.69.0 made 8, and the face under the
-/// Edit Face's pick is no longer the surface its field was made on: it runs the other way
-/// (`same_sense` true where the edit recorded false), so the Edit Face fails before it reaches
-/// the net, which is why saved lofts keep the union. A new loft gets the lighter net.
+/// sections need, a lighter net, and the Edit Face, which moves a side, fails on it
+/// (`net_changed`), which is why saved lofts keep the union. A new loft gets the lighter net.
 #[test]
 fn a_dense_loft_with_an_edit_face_saved_by_0_69_0_opens_as_saved_and_a_new_loft_is_lighter() {
     fn loft(f: &&mut Value) -> bool {
@@ -271,7 +294,7 @@ fn a_dense_loft_with_an_edit_face_saved_by_0_69_0_opens_as_saved_and_a_new_loft_
     }
     let unmarked = Session::new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
     let failed: Vec<String> = unmarked.model.results.iter().filter_map(|r| r.error.clone()).collect();
-    assert!(failed.len() == 1 && failed[0].contains("Edit Face can't follow its face: it was reversed"), "{failed:?}");
+    assert!(failed.len() == 1 && failed[0].contains("net_changed"), "{failed:?}");
 
     let mut fresh = Session::default();
     dense_loft(&mut fresh);

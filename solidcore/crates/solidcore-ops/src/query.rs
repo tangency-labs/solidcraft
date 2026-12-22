@@ -218,19 +218,6 @@ impl<'a> Query<'a> {
         self.inner.faces_against(vec3(normal), &samples, accept)
     }
 
-    /// Whether each face faces against the curves `samples` lie on, as [`Query::faces_against`]
-    /// takes them; `None` for a face they say nothing about ([`k::Query::faces_judged`]).
-    #[must_use]
-    pub fn faces_judged(
-        &self,
-        normal: Vec3,
-        samples: &[(Vec3, Vec3)],
-        accept: f64,
-    ) -> Vec<Option<bool>> {
-        let samples: Vec<_> = samples.iter().map(|(p, d)| (vec3(*p), vec3(*d))).collect();
-        self.inner.faces_judged(vec3(normal), &samples, accept)
-    }
-
     /// Where the ray from `o` along `d` meets the faces ahead of `o`, no further than `reach`
     /// (`f64::INFINITY` for the whole ray): each meeting's distance, face and point, nearest first.
     /// A face the ray cannot meet exactly (a torus, a spline, a revolution or a blend) is left out

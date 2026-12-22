@@ -107,7 +107,7 @@ type Out<T> = std::result::Result<T, Error>;
 pub mod birail;
 pub mod centerline;
 mod common_knots;
-pub use common_knots::{knots_united, on_united_knots};
+pub use common_knots::on_united_knots;
 pub mod controlled;
 pub mod railed;
 mod record;
