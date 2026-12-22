@@ -5742,9 +5742,11 @@ fn revolve_near_axis_profile_stays_valid_solid() {
         );
     }
 
-    // The sub-tolerance collapse also keeps the revolved solid valid without opt-in fixes.
+    // The sub-tolerance collapse also keeps the revolved solid valid without opt-in fixes, and
+    // the natural sides kept as trims do at r = 1e-3 (#31024), where the trims fitted again had
+    // zero length.
     session::set_thread_fixes([]).unwrap();
-    for r in [1.7e-6, 1e-6, 5e-7, 0.0] {
+    for r in [1e-3, 1.7e-6, 1e-6, 5e-7, 0.0] {
         let body = revolve(&four_line_profile(r), [0.0; 3], Z, TAU, true)
             .unwrap_or_else(|e| panic!("no-fixes revolve failed for r={r:e}: {e:?}"));
         let rep = body.check(CheckLevel::All).unwrap();
