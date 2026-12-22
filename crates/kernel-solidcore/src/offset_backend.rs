@@ -438,6 +438,12 @@ fn shell_refusal_cause(failure: &SmError) -> String {
             Why::NarrowerThanWall { .. } => "a flat face (a ledge or a strip between two walls) is narrower than the wall, so its \
                                              offset closes up, and the walls beside it do not meet across it"
                 .into(),
+            // exactly half: the two insets meet on one plane, which only that wall does
+            Why::WallsMeetAcross { distance, largest } if (distance.abs() - largest).abs() <= 1e-3 => format!(
+                "the wall is exactly half the width between two opposite faces (of a boss, for example), so their insets meet there; use a \
+                 wall slightly thinner or slightly thicker than {} mm",
+                mm(*largest)
+            ),
             Why::WallsMeetAcross { largest, .. } => format!(
                 "the wall reaches half the width between two opposite faces (of a boss, for example); a wall there must be thinner than {} mm",
                 mm(*largest)
