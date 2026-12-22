@@ -2273,6 +2273,7 @@ mod curved_seam_round;
 mod delete_face_cone_saved;
 mod drafted_off_xy_saved;
 mod fillet_cone_run_out_saved;
+mod fillet_inside_out_saved;
 mod flush_join_loft;
 mod g2_setback_corner_saved;
 mod gltf_import;
@@ -2290,6 +2291,7 @@ mod mirror_planes;
 #[cfg(not(target_arch = "wasm32"))]
 mod native_cad_import;
 mod nudge_slivers;
+mod offset_two_bosses_saved;
 #[cfg(not(target_arch = "wasm32"))]
 mod openusd;
 mod path_scope;

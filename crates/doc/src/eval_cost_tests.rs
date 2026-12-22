@@ -695,6 +695,26 @@ fn face_measurements_are_made_once_per_body_and_tolerance() {
     assert_eq!(work.faces_at, 1, "only the replaced body is measured, and the snapshot keeps its own: {work:?}");
 }
 
+#[test]
+fn stopped_face_measurements_can_be_retried() {
+    struct StopNow;
+    impl kernel::watch::Watch for StopNow {
+        fn cancelled(&self) -> bool {
+            true
+        }
+
+        fn progress(&self, _: &'static str, _: usize, _: usize) {}
+    }
+
+    let body = ModelBody::new("Block".into(), kernel::box_solid(Vec3::ZERO, Vec3::new(2.0, 3.0, 4.0)).unwrap(), 0);
+    kernel::watch::watching(std::sync::Arc::new(StopNow), || {
+        assert!(body.joint_faces().is_err());
+        assert!(matches!(body.faces_at(0.01), Err(kernel::KernelError::Stopped(_))));
+    });
+    assert_eq!(body.joint_faces().unwrap().len(), 6);
+    assert!((measured_area(&body, 0.01) - 52.0).abs() < 1e-8);
+}
+
 /// Face measurements take any tolerance and stay bounded: a hostile tolerance answers as the
 /// uncached measurement does, a body keeps [`super::FACES_KEPT`] measurements however many
 /// tolerances it is asked at, and a dropped one is made again with the same answer.
@@ -8334,7 +8354,10 @@ fn multi_target_join_batches_same_target_apart_tools_and_keeps_sheet_identity() 
 /// Snapshot of a model's evaluated state for verifying cached incremental replay matches a cold
 /// `no_cache` evaluation identically (bodies, volume, exact bounds via `m.bbox`, face counts, face
 /// names, cosmetic threads, body counter, and resolved named face points).
-fn full_eval_snapshot(model: &Model) -> (Vec<(String, u64, i64, [i64; 6], usize, Vec<String>)>, Vec<ThreadInfo>, usize, Vec<(u64, Vec<[u64; 3]>)>) {
+/// What [`full_eval_snapshot`] compares of a model.
+type EvalSnapshot = (Vec<(String, u64, i64, [i64; 6], usize, Vec<String>)>, Vec<ThreadInfo>, usize, Vec<(u64, Vec<[u64; 3]>)>);
+
+fn full_eval_snapshot(model: &Model) -> EvalSnapshot {
     let st = model.state();
     let bodies = st
         .bodies
@@ -21224,23 +21247,40 @@ fn twin_edit(g: &TwinScene, what: &str) -> Document {
     d
 }
 
-/// The model takes `d` and is the one a fresh evaluation of `d` makes, notes and errors included.
-fn twin_step(label: &str, d: &Document, model: &mut Model) {
-    model.evaluate(d);
-    twin_same(label, d, model);
+/// The errors and warnings of a model's features: name, error, warning.
+type TwinNotes = Vec<(String, Option<String>, Option<String>)>;
+
+fn twin_notes(model: &Model) -> TwinNotes {
+    model.results.iter().filter(|r| r.error.is_some() || r.warning.is_some()).map(|r| (r.name.clone(), r.error.clone(), r.warning.clone())).collect()
+}
+
+/// What a fresh evaluation of a document makes. A test that comes back to a document it had
+/// before keeps this: the screws' modelled threads take seconds to evaluate.
+struct TwinFresh {
+    notes: TwinNotes,
+    snapshot: EvalSnapshot,
+}
+
+impl TwinFresh {
+    fn of(d: &Document) -> TwinFresh {
+        let cold = cold_model(d);
+        TwinFresh { notes: twin_notes(&cold), snapshot: full_eval_snapshot(&cold) }
+    }
+
+    /// The face names of the body `body`.
+    fn names(&self, body: &str) -> &[String] {
+        self.snapshot.0.iter().find(|b| b.0 == body).map(|b| b.5.as_slice()).unwrap_or_default()
+    }
+
+    /// `model` is the one the fresh evaluation made, notes and errors included.
+    fn same(&self, label: &str, model: &Model) {
+        assert_eq!(twin_notes(model), self.notes, "{label}: notes");
+        assert!(full_eval_snapshot(model) == self.snapshot, "{label}: the kept model differs from a fresh evaluation");
+    }
 }
 
 fn twin_same(label: &str, d: &Document, model: &Model) {
-    let cold = cold_model(d);
-    let notes = |m: &Model| {
-        m.results
-            .iter()
-            .filter(|r| r.error.is_some() || r.warning.is_some())
-            .map(|r| (r.name.clone(), r.error.clone(), r.warning.clone()))
-            .collect::<Vec<_>>()
-    };
-    assert_eq!(notes(model), notes(&cold), "{label}: notes");
-    assert!(full_eval_snapshot(model) == full_eval_snapshot(&cold), "{label}: the kept model differs from a fresh evaluation");
+    TwinFresh::of(d).same(label, model);
 }
 
 /// Twin screws with the same thread in the same place, before the screw and the tube it stands in,
@@ -21251,28 +21291,38 @@ fn twin_same(label: &str, d: &Document, model: &Model) {
 #[test]
 fn a_thread_named_beside_twin_screws_matches_a_fresh_evaluation_after_each_change() {
     let g = twin_scene(2);
-    let names = |d: &Document| twin_names(d, "Screw");
+    let start = TwinFresh::of(&g.doc);
+    let swapped_doc = twin_edit(&g, "twins swapped");
+    let swapped = TwinFresh::of(&swapped_doc);
     // The neighbours do take part: other names without them, other names in the other order.
     let mut bare = g.doc.clone();
     for (screw, thread) in &g.twins {
         bare.feature_mut(*screw).unwrap().suppressed = true;
         bare.feature_mut(*thread).unwrap().suppressed = true;
     }
-    assert_ne!(names(&g.doc), names(&bare), "the twins name the thread's faces");
-    assert_ne!(names(&g.doc), names(&twin_edit(&g, "twins swapped")), "the order of the twins is what names them");
+    assert!(!start.names("Screw").is_empty(), "the screw has named faces");
+    assert_ne!(start.names("Screw"), twin_names(&bare, "Screw"), "the twins name the thread's faces");
+    assert_ne!(start.names("Screw"), swapped.names("Screw"), "the order of the twins is what names them");
 
     let mut model = Model::new();
-    twin_step("first evaluation", &g.doc, &mut model);
+    let step = |label: &str, d: &Document, fresh: &TwinFresh, model: &mut Model| {
+        model.evaluate(d);
+        fresh.same(label, model);
+    };
+    step("first evaluation", &g.doc, &start, &mut model);
     assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results.iter().find(|r| r.error.is_some()));
-    for what in ["twins swapped", "first twin thread changed", "first twin suppressed", "screw first", "tube suppressed"] {
-        twin_step(what, &twin_edit(&g, what), &mut model);
-        twin_step(&format!("{what}, and back"), &g.doc, &mut model);
+    step("twins swapped", &swapped_doc, &swapped, &mut model);
+    step("twins swapped, and back", &g.doc, &start, &mut model);
+    for what in ["first twin thread changed", "first twin suppressed", "screw first", "tube suppressed"] {
+        let d = twin_edit(&g, what);
+        step(what, &d, &TwinFresh::of(&d), &mut model);
+        step(&format!("{what}, and back"), &g.doc, &start, &mut model);
     }
     // Saved, opened, then changed.
     let saved = model.saved(&g.doc).unwrap();
     let mut reopened = Model::adopt(&g.doc, &saved).unwrap();
-    twin_step("opened", &g.doc, &mut reopened);
-    twin_step("opened, twins swapped", &twin_edit(&g, "twins swapped"), &mut reopened);
+    step("opened", &g.doc, &start, &mut reopened);
+    step("opened, twins swapped", &swapped_doc, &swapped, &mut reopened);
 }
 
 /// The same with the screw and its neighbours in different parts, on several cores: a first
