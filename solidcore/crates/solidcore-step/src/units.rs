@@ -124,7 +124,11 @@ fn factor(ex: &Exchange, id: u64, depth: usize, strict: bool) -> Option<(UnitKin
         // whichever record a complex factor lists first. Geometry reads the first record, so a
         // complex factor that lists an empty record first is not read and the context keeps
         // 1 mm per unit, as it always has: reading it would change the size of existing imports.
-        let mp = match m.records.iter().find(|r| strict && r.name.ends_with("MEASURE_WITH_UNIT") && r.params.len() >= 2) {
+        let mp = match m
+            .records
+            .iter()
+            .find(|r| strict && r.name.ends_with("MEASURE_WITH_UNIT") && r.params.len() >= 2)
+        {
             Some(r) => &r.params[..],
             None => m.params(),
         };
@@ -155,7 +159,11 @@ fn grams_at(ex: &Exchange, id: u64, depth: usize) -> Option<f64> {
     }
     let cb = e.record("CONVERSION_BASED_UNIT")?;
     let factor = ex.get(cb.get(1)?.as_ref_id()?)?;
-    let mp = &factor.records.iter().find(|r| r.name.ends_with("MEASURE_WITH_UNIT") && r.params.len() >= 2)?.params;
+    let mp = &factor
+        .records
+        .iter()
+        .find(|r| r.name.ends_with("MEASURE_WITH_UNIT") && r.params.len() >= 2)?
+        .params;
     let g = mp.first()?.as_f64()? * grams_at(ex, mp.get(1)?.as_ref_id()?, depth + 1)?;
     (g.is_finite() && g > 0.0).then_some(g)
 }
@@ -164,7 +172,11 @@ fn grams_at(ex: &Exchange, id: u64, depth: usize) -> Option<f64> {
 pub fn context(ex: &Exchange, id: u64) -> Context {
     let mut c = Context::default();
     let Some(e) = ex.get(id) else { return c };
-    if let Some(units) = e.record("GLOBAL_UNIT_ASSIGNED_CONTEXT").and_then(|r| r.first()).and_then(Param::as_list) {
+    if let Some(units) = e
+        .record("GLOBAL_UNIT_ASSIGNED_CONTEXT")
+        .and_then(|r| r.first())
+        .and_then(Param::as_list)
+    {
         for uid in units.iter().filter_map(Param::as_ref_id) {
             match unit_factor(ex, uid) {
                 Some((UnitKind::Length, f)) if f.is_finite() && f > 0.0 => c.units.len = f,
@@ -173,12 +185,21 @@ pub fn context(ex: &Exchange, id: u64) -> Context {
             }
         }
     }
-    if let Some(unc) = e.record("GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT").and_then(|r| r.first()).and_then(Param::as_list) {
+    if let Some(unc) = e
+        .record("GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT")
+        .and_then(|r| r.first())
+        .and_then(Param::as_list)
+    {
         for uid in unc.iter().filter_map(Param::as_ref_id) {
             if let Some(m) = ex.get(uid)
                 && let Some(v) = m.params().first().and_then(Param::as_f64)
             {
-                let f = match m.params().get(1).and_then(Param::as_ref_id).and_then(|x| unit_factor(ex, x)) {
+                let f = match m
+                    .params()
+                    .get(1)
+                    .and_then(Param::as_ref_id)
+                    .and_then(|x| unit_factor(ex, x))
+                {
                     Some((UnitKind::Length, factor)) => factor,
                     // Other dimensions cannot describe a distance tolerance.
                     Some(_) => continue,
@@ -198,7 +219,12 @@ pub fn context(ex: &Exchange, id: u64) -> Context {
 /// or unreadable unit as millimetres, an unknown prefix as none); this only says so.
 pub fn length_unit_note(ex: &Exchange, id: u64) -> Option<String> {
     let c = context(ex, id);
-    let Some(e) = ex.get(id) else { return Some(format!("it is missing, so lengths are read as {} mm per unit", c.units.len)) };
+    let Some(e) = ex.get(id) else {
+        return Some(format!(
+            "it is missing, so lengths are read as {} mm per unit",
+            c.units.len
+        ));
+    };
     let units: Vec<u64> = e
         .record("GLOBAL_UNIT_ASSIGNED_CONTEXT")
         .and_then(|r| r.first())
@@ -206,13 +232,27 @@ pub fn length_unit_note(ex: &Exchange, id: u64) -> Option<String> {
         .map(|l| l.iter().filter_map(Param::as_ref_id).collect())
         .unwrap_or_default();
     // The unit geometry takes: the last length unit the context lists.
-    let Some(unit) = units.iter().rev().copied().find(|u| ex.get(*u).is_some_and(|e| e.has("LENGTH_UNIT"))) else {
-        return Some(format!("it names no length unit, so lengths are read as {} mm per unit", c.units.len));
+    let Some(unit) = units
+        .iter()
+        .rev()
+        .copied()
+        .find(|u| ex.get(*u).is_some_and(|e| e.has("LENGTH_UNIT")))
+    else {
+        return Some(format!(
+            "it names no length unit, so lengths are read as {} mm per unit",
+            c.units.len
+        ));
     };
-    if let Some(prefix) = ex.get(unit).and_then(|e| e.record("SI_UNIT")).and_then(|si| si.first()).filter(|p| !matches!(p, Param::Null))
+    if let Some(prefix) = ex
+        .get(unit)
+        .and_then(|e| e.record("SI_UNIT"))
+        .and_then(|si| si.first())
+        .filter(|p| !matches!(p, Param::Null))
         && !is_si_prefix(prefix)
     {
-        let shown = prefix.as_enum().map_or_else(|| "that is not a name".to_string(), |n| format!(".{n}."));
+        let shown = prefix
+            .as_enum()
+            .map_or_else(|| "that is not a name".to_string(), |n| format!(".{n}."));
         return Some(format!(
             "length unit #{unit} has the SI prefix {shown}, which STEP does not define, so it is read as no prefix ({} mm per unit)",
             c.units.len
@@ -328,13 +368,25 @@ mod tests {
             .unwrap();
             length_unit_note(&ex, 9)
         };
-        assert_eq!(note("(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))"), None);
+        assert_eq!(
+            note("(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))"),
+            None
+        );
         assert_eq!(note("(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT($,.METRE.))"), None);
         let prefix = note("(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.WIBBLE.,.METRE.))").unwrap();
-        assert!(prefix.contains(".WIBBLE.") && prefix.contains("1000 mm per unit"), "{prefix}");
+        assert!(
+            prefix.contains(".WIBBLE.") && prefix.contains("1000 mm per unit"),
+            "{prefix}"
+        );
         let radian = note("(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT($,.RADIAN.))").unwrap();
-        assert!(radian.contains("length unit #1") && radian.contains("1 mm per unit"), "{radian}");
+        assert!(
+            radian.contains("length unit #1") && radian.contains("1 mm per unit"),
+            "{radian}"
+        );
         let none = note("(NAMED_UNIT(*)PLANE_ANGLE_UNIT()SI_UNIT($,.RADIAN.))").unwrap();
-        assert!(none.contains("names no length unit") && none.contains("1 mm per unit"), "{none}");
+        assert!(
+            none.contains("names no length unit") && none.contains("1 mm per unit"),
+            "{none}"
+        );
     }
 }

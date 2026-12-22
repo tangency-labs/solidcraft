@@ -797,7 +797,9 @@ impl Lexer<'_> {
 /// `COMPOSITE_CURVE_SEGMENT`, and `COMPOSITE_CURVE` is `CMPCRV`.
 fn long_name(name: String) -> String {
     match SHORT_NAMES.binary_search_by(|(short, _)| (*short).cmp(name.as_str())) {
-        Ok(i) => SHORT_NAMES.get(i).map_or(name, |(_, long)| (*long).to_string()),
+        Ok(i) => SHORT_NAMES
+            .get(i)
+            .map_or(name, |(_, long)| (*long).to_string()),
         Err(_) => name,
     }
 }
@@ -1421,9 +1423,17 @@ FILE_NAME('a');junk').;ENDSEC;DATA;ENDSEC;END-ISO-10303-21;"
     /// once, which the binary search in [`long_name`] needs.
     #[test]
     fn the_short_names_are_sorted_and_each_name_is_once() {
-        assert!(SHORT_NAMES.windows(2).all(|w| w[0].0 < w[1].0), "sorted by short name, no repeats");
-        let longs: std::collections::BTreeSet<_> = SHORT_NAMES.iter().map(|(_, long)| *long).collect();
-        assert_eq!(longs.len(), SHORT_NAMES.len(), "a long name given two short names");
+        assert!(
+            SHORT_NAMES.windows(2).all(|w| w[0].0 < w[1].0),
+            "sorted by short name, no repeats"
+        );
+        let longs: std::collections::BTreeSet<_> =
+            SHORT_NAMES.iter().map(|(_, long)| *long).collect();
+        assert_eq!(
+            longs.len(),
+            SHORT_NAMES.len(),
+            "a long name given two short names"
+        );
         for (short, long) in SHORT_NAMES {
             assert_eq!(long_name(short.to_string()), long);
         }
@@ -1439,16 +1449,33 @@ FILE_NAME('a');junk').;ENDSEC;DATA;ENDSEC;END-ISO-10303-21;"
         ))
         .unwrap();
         let name = |id: u64| ex.get(id).map(|e| e.name().to_string());
-        assert_eq!(name(1).as_deref(), Some("ADVANCED_BREP_SHAPE_REPRESENTATION"));
+        assert_eq!(
+            name(1).as_deref(),
+            Some("ADVANCED_BREP_SHAPE_REPRESENTATION")
+        );
         assert_eq!(name(2).as_deref(), Some("CYLINDRICAL_SURFACE"));
         let parts = |id: u64| {
             let e = ex.get(id).unwrap();
-            ["GEOMETRIC_REPRESENTATION_CONTEXT", "GLOBAL_UNIT_ASSIGNED_CONTEXT", "REPRESENTATION_CONTEXT", "LENGTH_UNIT", "NAMED_UNIT", "SI_UNIT"]
-                .into_iter()
-                .filter(|n| e.has(n))
-                .collect::<Vec<_>>()
+            [
+                "GEOMETRIC_REPRESENTATION_CONTEXT",
+                "GLOBAL_UNIT_ASSIGNED_CONTEXT",
+                "REPRESENTATION_CONTEXT",
+                "LENGTH_UNIT",
+                "NAMED_UNIT",
+                "SI_UNIT",
+            ]
+            .into_iter()
+            .filter(|n| e.has(n))
+            .collect::<Vec<_>>()
         };
-        assert_eq!(parts(3), ["GEOMETRIC_REPRESENTATION_CONTEXT", "GLOBAL_UNIT_ASSIGNED_CONTEXT", "REPRESENTATION_CONTEXT"]);
+        assert_eq!(
+            parts(3),
+            [
+                "GEOMETRIC_REPRESENTATION_CONTEXT",
+                "GLOBAL_UNIT_ASSIGNED_CONTEXT",
+                "REPRESENTATION_CONTEXT"
+            ]
+        );
         assert_eq!(parts(5), ["LENGTH_UNIT", "NAMED_UNIT", "SI_UNIT"]);
     }
 
