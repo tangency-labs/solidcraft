@@ -120,30 +120,98 @@ fn swept_from_cut(cut: &Body, motion: &Motion) -> Result<Body> {
         let kept: Vec<bool> = sorted.front.iter().map(|f| !f).collect();
         return assemble(&sorted, motion, &kept, false, &sorted.front, false);
     }
-    // otherwise the solid united with the prism of each front face
-    let mut bodies = vec![cut.copy()?];
-    for (fi, &is_front) in sorted.front.iter().enumerate() {
-        if !is_front {
-            continue;
+    // otherwise the solid united with the prism of each front face, those side by side on one
+    // surface as one prism where the motion allows it
+    let one_each: Vec<Vec<usize>> = sorted
+        .front
+        .iter()
+        .enumerate()
+        .filter_map(|(fi, &front)| front.then(|| vec![fi]))
+        .collect();
+    let together = fronts_together(&sorted, motion);
+    if together.len() < one_each.len() {
+        match united_with_prisms(cut, &sorted, motion, &together) {
+            Ok(swept) => return Ok(swept),
+            Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+            // each face's own prism may still be built and joined
+            Err(_) => {}
         }
-        let face = sorted.record.faces.get(fi).ok_or(Error::Exception)?;
-        let surface = surface_of(&face.surface)?;
-        let edges = face_curves(&sorted.record, face)?;
-        // the prism's certificate holds for faces cut where the closed forms say
-        if let Err(why) = kernel::characteristic(&surface, motion, NO_REACH) {
+    }
+    united_with_prisms(cut, &sorted, motion, &one_each)
+}
+
+/// The front faces of `s` in groups that each sweep one prism: under a slide, the faces on one
+/// surface joined edge to edge (as the seams of a torus and the cuts of its characteristic leave
+/// them); under any other motion, each face alone.
+///
+/// A slide's prism is embedded where every line along the slide leaves its faces at most once.
+/// A line leaves a plane, a cylinder, a cone or a sphere at most once, so all the front faces on
+/// it together are left at most once. A torus slid along or square to its axis is left at most
+/// once on each piece its characteristic cuts it into ([`kernel::prism_embeds`]), and two front
+/// faces with an edge between them lie on one such piece: across an edge between two pieces the
+/// side changes.
+fn fronts_together(s: &Sorted, motion: &Motion) -> Vec<Vec<usize>> {
+    let faces = &s.record.faces;
+    let front = |f: usize| s.front.get(f) == Some(&true);
+    let mut group: Vec<usize> = (0..faces.len()).collect();
+    if matches!(motion, Motion::Slide { .. }) {
+        for edge in &s.record.edges {
+            let [a, b] = edge.uses.as_slice() else {
+                continue;
+            };
+            let (a, b) = (a.face as usize, b.face as usize);
+            let on_one = matches!((faces.get(a), faces.get(b)), (Some(x), Some(y)) if x.surface == y.surface);
+            if a == b || !front(a) || !front(b) || !on_one {
+                continue;
+            }
+            let (Some(&from), Some(&to)) = (group.get(a), group.get(b)) else {
+                continue;
+            };
+            for g in &mut group {
+                if *g == from {
+                    *g = to;
+                }
+            }
+        }
+    }
+    let mut out: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for (f, &g) in group.iter().enumerate() {
+        if front(f) {
+            out.entry(g).or_default().push(f);
+        }
+    }
+    out.into_values().collect()
+}
+
+/// The cut body united with one prism for each of `groups` of its front faces.
+fn united_with_prisms(
+    cut: &Body,
+    sorted: &Sorted,
+    motion: &Motion,
+    groups: &[Vec<usize>],
+) -> Result<Body> {
+    let mut bodies = vec![cut.copy()?];
+    for group in groups {
+        let mut mark = vec![false; sorted.front.len()];
+        for &fi in group {
+            let face = sorted.record.faces.get(fi).ok_or(Error::Exception)?;
+            let surface = surface_of(&face.surface)?;
+            let edges = face_curves(&sorted.record, face)?;
+            // the prism's certificate holds for faces cut where the closed forms say
+            if let Err(why) = kernel::characteristic(&surface, motion, NO_REACH) {
+                if !kernel::prism_embeds(&surface, motion, &edges) {
+                    return Err(Error::Unsupported(ACROSS_ITSELF));
+                }
+                return Err(refused(why));
+            }
             if !kernel::prism_embeds(&surface, motion, &edges) {
                 return Err(Error::Unsupported(ACROSS_ITSELF));
             }
-            return Err(refused(why));
+            if let Some(m) = mark.get_mut(fi) {
+                *m = true;
+            }
         }
-        if !kernel::prism_embeds(&surface, motion, &edges) {
-            return Err(Error::Unsupported(ACROSS_ITSELF));
-        }
-        let mut mark = vec![false; sorted.front.len()];
-        if let Some(m) = mark.get_mut(fi) {
-            *m = true;
-        }
-        bodies.push(assemble(&sorted, motion, &mark, true, &mark, true)?);
+        bodies.push(assemble(sorted, motion, &mark, true, &mark, true)?);
     }
     crate::boolean::union_all(bodies)
 }
