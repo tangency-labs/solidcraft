@@ -577,6 +577,7 @@ fn assert_test_face39(b: &Brep, f: FaceId) -> Result<bool> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::{edge, AssertArray, CheckLevel, NamingScheme, NetGapCache, Rep};
     use super::*;
     use crate::math::{Point3, Vec3};
     use crate::primitive::api_primitives::{create_cone, create_sphere};
@@ -651,5 +652,70 @@ mod tests {
             "{:?}",
             left.1
         );
+    }
+
+    /// [`face`]'s own reports of test 24 on each face of `b`: whether each pole passed.
+    fn test_24(k: &mut Kernel, b: &mut Brep) -> Vec<bool> {
+        let mut reports = AssertArray::new();
+        let keys = |e: EntityRef| crate::topology::owner_identity_of(NamingScheme::Notify, None, e);
+        let index = base::Index::new(b);
+        let mut cx = Cx {
+            rep: Rep {
+                array: Some(&mut reports),
+                level: CheckLevel::Level2.code(),
+                stitched: false,
+            },
+            keys: &keys,
+            given: &std::collections::BTreeSet::new(),
+            index,
+            edge_sets: edge::EdgeSets::default(),
+            net_gaps: NetGapCache::default(),
+        };
+        for f in b.face_list().to_vec() {
+            face(k, b, &mut cx, f).unwrap();
+        }
+        reports
+            .reports()
+            .iter()
+            .filter(|r| r.test_index == 24 && r.name == "Face missing PoleVertex")
+            .map(|r| r.ok)
+            .collect()
+    }
+
+    /// Test 24 itself, not only its shortcut: a sound sphere and cone report no missing pole
+    /// vertex, and each with a pole's vertex moved 100 times its tolerance off it reports one.
+    #[test]
+    fn a_face_whose_pole_lost_its_vertex_fails_test_24() {
+        let mut k = Kernel::default();
+        let p = Point3::new(3.0, -2.0, 5.0);
+        let sphere = create_sphere(&mut k, p, 4.0).unwrap();
+        let cone = create_cone(&mut k, p, 5.0, 0.0, 7.0).unwrap();
+        for (mut b, poles) in [(sphere, 2), (cone, 1)] {
+            let sound = test_24(&mut k, &mut b);
+            assert!(sound.iter().all(|&ok| ok), "{poles} poles: {sound:?}");
+            let pole = b
+                .face_list()
+                .iter()
+                .flat_map(|&f| {
+                    let s = b.face(f).unwrap().surface.as_ref().unwrap();
+                    let found = s.get_singularities(&k, true, false).unwrap();
+                    found.pole_points.into_iter().flatten()
+                })
+                .find(|q| !q.is_undef())
+                .unwrap();
+            let v = *b
+                .vertex_list()
+                .iter()
+                .find(|&&v| b.vertex(v).unwrap().point.closer_than(1e-9, pole))
+                .unwrap();
+            let vertex = b.vertex_mut(v).unwrap();
+            vertex.point += Vec3::new(100.0 * vertex.tolerance.max(1e-4), 0.0, 0.0);
+            let moved = test_24(&mut k, &mut b);
+            assert_eq!(
+                moved.iter().filter(|&&ok| !ok).count(),
+                1,
+                "{poles} poles: {moved:?}"
+            );
+        }
     }
 }

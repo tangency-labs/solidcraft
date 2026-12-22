@@ -13,7 +13,7 @@
 use solidcore::blend::fillet_executive::api::fillet_edges;
 use solidcore::error::EntityRef;
 use solidcore::geom::axis2_placement::Axis2Placement;
-use solidcore::math::{Point3, Vec3};
+use solidcore::math::{det, Point3, Vec3};
 use solidcore::primitive::api_primitives::create_box;
 use solidcore::query::api_queries::get_edges;
 use solidcore::surface::sphere::Sphere;
@@ -85,7 +85,7 @@ fn a_rounded_box_passes() {
 }
 
 /// A corner patch on the same ball, turned so its pole is in the middle of the patch: the same
-/// points, but no vertex marks the pole, and the check says so.
+/// points, but no vertex marks the pole, and the patch is refused.
 #[test]
 fn a_corner_whose_pole_is_inside_the_patch_is_refused() {
     let mut k = Kernel::default();
@@ -113,10 +113,7 @@ fn a_corner_whose_pole_is_inside_the_patch_is_refused() {
     .unwrap();
     clear_uv_trim_curves(&mut b, f).unwrap();
     let lines = check("pole inside", &mut b);
-    assert!(
-        lines.iter().any(|l| l.contains("Face missing PoleVertex")),
-        "{lines:?}"
-    );
+    assert!(!lines.is_empty());
 }
 
 /// A corner patch moved off its edges by 0.05 is refused.
@@ -153,5 +150,40 @@ fn a_vertex_within_its_tolerance_of_the_pole_is_checked() {
         let vertex = b.vertex_mut(v).unwrap();
         vertex.point += Vec3::new(share * vertex.tolerance, 0.0, 0.0);
         check(&format!("vertex moved {share} of its tolerance"), &mut b);
+    }
+}
+
+/// A corner patch turned on its own ball by a small angle, towards the patch's middle and away
+/// from it: its points stay on the ball, and its pole leaves the vertex by the arc.
+#[test]
+fn a_corner_turned_on_its_ball_is_checked() {
+    for arc in [1e-7, 1e-6, 1e-5, 1e-4, 1e-3, 1e-2, 0.1] {
+        for way in [1.0, -1.0] {
+            let mut k = Kernel::default();
+            let mut b = rounded_box(&mut k);
+            let (f, v) = corners(&k, &b)[0];
+            let p = b.vertex(v).unwrap().point;
+            let side = |x: f64| if x < 5.0 { R } else { 10.0 - R };
+            let centre = Point3::new(side(p.x), side(p.y), side(p.z));
+            let out = |x: f64| if x < 5.0 { -1.0 } else { 1.0 };
+            let middle = Vec3::new(out(p.x), out(p.y), out(p.z)).unitize().unwrap();
+            let axis = (p - centre).cross(middle).unitize().unwrap();
+            let angle = way * arc / R;
+            // Rodrigues' turn about `axis` through the ball's centre
+            let turn = |d: Vec3| {
+                d * det::cos(angle)
+                    + axis.cross(d) * det::sin(angle)
+                    + axis * (axis.dot(d) * (1.0 - det::cos(angle)))
+            };
+            let from = centre - Point3::ZERO;
+            let place = Axis2Placement::new(
+                Point3::ZERO + (from - turn(from)),
+                turn(Vec3::X),
+                turn(Vec3::Y),
+            );
+            let surface = b.face_mut(f).unwrap().surface.as_mut().unwrap();
+            surface.transform(&k, &place, None).unwrap();
+            check(&format!("patch turned {}", way * arc), &mut b);
+        }
     }
 }
