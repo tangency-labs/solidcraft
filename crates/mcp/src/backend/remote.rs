@@ -3,7 +3,7 @@
 //! app through the page instead.
 
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{Shutdown, TcpStream, ToSocketAddrs};
+use std::net::{Shutdown, TcpStream};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -24,9 +24,6 @@ const OPTIONS_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// How long the app may take to answer `document.revision` when observing design changes.
 const REVISION_TIMEOUT: Duration = Duration::from_secs(2);
-
-/// How long connecting a `control.subscribe` stream may take (matches `solidcraft_control::client`).
-const SUBSCRIBE_CONNECT_TIMEOUT: Duration = Duration::from_millis(800);
 
 /// Default `assistant.wait` duration when `timeout_ms` is omitted.
 const DEFAULT_ASSISTANT_WAIT_MS: u64 = 30_000;
@@ -144,6 +141,12 @@ impl Remote {
     #[cfg(test)]
     pub(crate) fn set_waits(&mut self, waits: Waits) {
         self.conn.set_waits(waits);
+    }
+
+    /// Look the app's address up with `resolve` (tests: a remapped `localhost`).
+    #[cfg(test)]
+    pub(crate) fn set_resolver(&mut self, resolve: fn(&str) -> std::io::Result<Vec<std::net::SocketAddr>>) {
+        self.conn.set_resolver(resolve);
     }
 
     /// Shorter progress interval for tests verifying `control.pending` progress notifications.
@@ -513,21 +516,6 @@ impl Drop for SubscriptionGuard {
     }
 }
 
-fn connect_control_stream(addr: &str) -> std::io::Result<TcpStream> {
-    let not_connected = |e: std::io::Error| std::io::Error::new(std::io::ErrorKind::NotConnected, e);
-    let mut last = std::io::Error::new(std::io::ErrorKind::NotFound, format!("cannot resolve {addr}"));
-    for sa in addr.to_socket_addrs().map_err(not_connected)? {
-        match TcpStream::connect_timeout(&sa, SUBSCRIBE_CONNECT_TIMEOUT) {
-            Ok(stream) => {
-                let _ = stream.set_nodelay(true);
-                return Ok(stream);
-            }
-            Err(e) => last = e,
-        }
-    }
-    Err(not_connected(last))
-}
-
 fn parse_subscription_event(msg: &Value) -> Option<ChangeEvent> {
     let event = msg.get("event").and_then(Value::as_str)?;
     match event {
@@ -587,7 +575,7 @@ fn format_idle_seconds(secs: u64) -> String {
 /// Open a dedicated `control.subscribe` push connection alongside `conn` so idle MCP servers wait
 /// on kernel socket I/O instead of waking the app every 500 ms with `document.revision` polls.
 fn subscribe_control_stream(conn: &Connection, mut on_event: Box<dyn FnMut(ChangeEvent) + Send>) -> SubscribeOutcome {
-    let Ok(mut stream) = connect_control_stream(conn.addr()) else {
+    let Ok(mut stream) = conn.open_stream() else {
         return SubscribeOutcome::Unavailable;
     };
     let _ = stream.set_read_timeout(Some(REVISION_TIMEOUT));

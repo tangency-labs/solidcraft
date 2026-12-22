@@ -17296,6 +17296,232 @@ fn a_short_ridge_end_rounds_and_chamfers_past_twice_its_length() {
     }
 }
 
+/// #14073's tray: the 100 x 70 rectangle about the origin extruded 10 up with its walls
+/// leaning out by `draft` degrees, its four upright edges rounded R10, then its bottom loop
+/// chamfered 3. With a draft the chamfer's flat and curved pieces meet along a seam that is
+/// tangent at its foot and creased at its top (the curved piece's top rail turns where it
+/// crosses the wall's seam onto the upright round). Also the chamfer's top chain, the eight
+/// edges at the issue's points.
+fn chamfered_drafted_tray(draft: f64) -> (Body, Vec<usize>) {
+    let p = [[-50.0, -35.0], [50.0, -35.0], [50.0, 35.0], [-50.0, 35.0]];
+    let profile: Vec<Curve> = (0..4)
+        .map(|i| {
+            let (a, b) = (p[i], p[(i + 1) % 4]);
+            Curve::Line {
+                start: [a[0], a[1], 0.0],
+                end: [b[0], b[1], 0.0],
+            }
+        })
+        .collect();
+    let body = extrude(
+        &profile,
+        [0.0, 0.0, 1.0],
+        10.0,
+        -draft.to_radians(),
+        DraftCorner::default(),
+        true,
+    )
+    .unwrap();
+    let run = 5.0 * det::tan(draft.to_radians());
+    let uprights: Vec<usize> = [[1.0, 1.0], [1.0, -1.0], [-1.0, 1.0], [-1.0, -1.0]]
+        .iter()
+        .map(|s| edge_at(&body, [s[0] * (50.0 + run), s[1] * (35.0 + run), 5.0]))
+        .collect();
+    blend(
+        &body,
+        Blend::Round,
+        &uprights,
+        &[10.0],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    let corner = 40.0 + 10.0 * std::f64::consts::FRAC_1_SQRT_2;
+    let bottom: Vec<usize> = [
+        [0.0, -35.0],
+        [0.0, 35.0],
+        [50.0, 0.0],
+        [-50.0, 0.0],
+        [corner, 25.0 + 10.0 * std::f64::consts::FRAC_1_SQRT_2],
+        [corner, -25.0 - 10.0 * std::f64::consts::FRAC_1_SQRT_2],
+        [-corner, 25.0 + 10.0 * std::f64::consts::FRAC_1_SQRT_2],
+        [-corner, -25.0 - 10.0 * std::f64::consts::FRAC_1_SQRT_2],
+    ]
+    .iter()
+    .map(|q| nearest_edge(&body, [q[0], q[1], 0.0]))
+    .collect();
+    blend(&body, Blend::Chamfer, &bottom, &[3.0], &[], Corners::Filled).unwrap();
+    let top = [
+        [0.0, -35.26146722824297, 2.9885840942752364],
+        [47.33804777698794, -32.338047776988994, 2.8719157819437218],
+        [-47.3380477769896, -32.33804777698916, 2.87191578194367],
+        [-50.26146722824297, 0.0, 2.9885840942752364],
+        [-47.33804777698805, 32.33804777698896, 2.87191578194372],
+        [0.0, 35.26146722824297, 2.9885840942752364],
+        [47.338047776989626, 32.338047776989185, 2.8719157819436676],
+        [50.26146722824297, 0.0, 2.9885840942752364],
+    ];
+    let chain: Vec<usize> = top.iter().map(|&q| nearest_edge(&body, q)).collect();
+    let mut distinct = chain.clone();
+    distinct.sort_unstable();
+    distinct.dedup();
+    assert_eq!(
+        distinct.len(),
+        8,
+        "draft {draft}: the top chain's picks {chain:?}"
+    );
+    (body, chain)
+}
+
+/// #14073: a round of 1 or 0.5 along the top chain of a 3 mm chamfer round a tray whose walls
+/// lean out 5 degrees and whose upright edges are rounded R10. At each of the chain's eight
+/// joints the two rounds turn over the chamfer's seam, creased 1.1 degrees at its top, while
+/// across the wall's seam onto the upright round their rails run on smoothly, a few
+/// thousandths apart. Refused with status 1001 ("failure to calculate intersection of fillet
+/// surface with side face" at 1, "Vertex Computation Failure" at 0.5). Without the draft the
+/// same rounds build, joined at every joint.
+///
+/// The body before: 18 faces, 40 edges, 24 vertices. Each round adds its face and its two
+/// rails in place of its edge (8 faces, 8 edges). Without the draft each joint is a Join: its
+/// vertex becomes the two ends of one section edge (8 edges, 8 vertices), 26 faces, 56 edges
+/// and 32 vertices. With the draft each joint is a Turn. The straight run's rail on
+/// the chamfer meets the mitre within the seam's zone: the two chamfer rails and the
+/// mitre end at that seam. On the wall the mitre ends inside the upright round, so
+/// a side cut joins it to the wall seam. Each old joint becomes three vertices with
+/// two edges between them (26 faces, 64 edges, 40 vertices). Check all eight four-way
+/// vertices against the straight runs below. The rounds between the planes are
+/// exact cylinders; those round the corners are exact tori without the draft and carry their
+/// round's definition with it.
+///
+/// Without the draft the volume removed is exact: the straight runs (two of 80, two of 50)
+/// each take the round's section, r^2 (tan(a/2) - a/2) with the faces' normals a = 45
+/// degrees apart, and the four quarter turns round the R10 corners sweep it about their axes
+/// (Pappus), at the radius of its centroid, 10 less its depth inside the wall.
+#[test]
+fn a_round_along_a_chamfer_round_a_drafted_rounded_tray_builds() {
+    all_fixes();
+    // the removed section in the plane square to a straight run: the edge at the origin, the
+    // wall up along u1 and the chamfer down and in along u2 (h outward, z up); its area and
+    // the first moment of h
+    let section = |r: f64| {
+        let a = PI / 4.0;
+        let (u1, u2) = ([0.0, 1.0], [-std::f64::consts::FRAC_1_SQRT_2; 2]);
+        let t = r * det::tan(a / 2.0);
+        let bisector = [u1[0] + u2[0], u1[1] + u2[1]];
+        let n = det::hypot(bisector[0], bisector[1]);
+        let b = [bisector[0] / n, bisector[1] / n];
+        let c = [r / det::cos(a / 2.0) * b[0], r / det::cos(a / 2.0) * b[1]];
+        let triangle = |p: [f64; 2], q: [f64; 2], s: [f64; 2]| {
+            let area = ((q[0] - p[0]) * (s[1] - p[1]) - (s[0] - p[0]) * (q[1] - p[1])).abs() / 2.0;
+            (area, area * (p[0] + q[0] + s[0]) / 3.0)
+        };
+        let (a1, m1) = triangle([0.0; 2], [t * u1[0], t * u1[1]], c);
+        let (a2, m2) = triangle([0.0; 2], [t * u2[0], t * u2[1]], c);
+        let sector = r * r * a / 2.0;
+        let centroid = c[0] - b[0] * 2.0 * r * det::sin(a / 2.0) / (3.0 * a / 2.0);
+        (a1 + a2 - sector, m1 + m2 - sector * centroid)
+    };
+    for draft in [0.0, 5.0] {
+        for r in [1.0, 0.5] {
+            let (body, chain) = chamfered_drafted_tray(draft);
+            assert_eq!(body.counts().unwrap(), [18, 40, 24], "draft {draft}");
+            let before = volume(&body);
+            let case = format!("draft {draft}, round {r}");
+            let made = blend(&body, Blend::Round, &chain, &[r], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("{case}: {e:?}"));
+            assert!(body.check(CheckLevel::All).unwrap().is_valid(), "{case}");
+            let counts = if draft == 0.0 {
+                [26, 56, 32]
+            } else {
+                [26, 64, 40]
+            };
+            assert_eq!(body.counts().unwrap(), counts, "{case}");
+            assert_eq!(made.made.len(), 8, "{case}");
+            // each round on a straight run, between two planes, is its exact cylinder (a
+            // cone's kind); one round an R10 corner without the draft is its exact torus (a
+            // surface of revolution), with it a round between the chamfer's curved piece and
+            // the upright cone, which carries its definition
+            let (_, brep) = kernel_copy(&body);
+            let faces = brep.face_list();
+            let round_faces: Vec<_> = made.made.iter().map(|&f| faces[f]).collect();
+            let mut kinds: Vec<&str> = round_faces
+                .iter()
+                .map(|&f| {
+                    let surface = brep.face(f).unwrap().surface.as_ref().unwrap();
+                    if let SurfaceKind::Cone(cone) = surface.kind() {
+                        assert!(cone.is_cylinder(), "{case}: face {f:?} is not cylindrical");
+                        assert!(
+                            (cone.radius(0.0) - r).abs() <= brep.tolerance(),
+                            "{case}: face {f:?} has the wrong radius"
+                        );
+                    }
+                    match surface.procedural_blend() {
+                        Some(_) => "definition",
+                        None => surface_kind_name(surface),
+                    }
+                })
+                .collect();
+            kinds.sort_unstable();
+            let corners = if draft == 0.0 {
+                "surface-of-revolution"
+            } else {
+                "definition"
+            };
+            let mut want = vec!["cone"; 4];
+            want.extend([corners; 4]);
+            want.sort_unstable();
+            assert_eq!(kinds, want, "{case}");
+            let removed = before - volume(&body);
+            if draft == 0.0 {
+                let (area, moment) = section(r);
+                let expected = area * 260.0 + 2.0 * PI * (10.0 * area + moment);
+                assert!(
+                    rel(removed, expected) < 1e-9,
+                    "{case}: {removed} {expected}"
+                );
+            } else {
+                // The upright R10 axis leans with the walls. Its tangent line is
+                // 10 cos(draft) in from the corner. The chamfer climbs 3 along
+                // the wall, then the round sets back r tan(a/2) along the
+                // chamfer, whose slope and angle to the wall are both a.
+                let d = draft.to_radians();
+                let a = (PI / 2.0 - d) / 2.0;
+                let setback = r * det::tan(a / 2.0);
+                let along = 3.0 * det::sin(d) - 10.0 * det::cos(d);
+                let across = 3.0 * det::sin(d) - setback * det::cos(a);
+                let z = 3.0 * det::cos(d) - setback * det::sin(a);
+                for (u, v) in [(along, across), (across, along)] {
+                    for (sx, sy) in [(1.0, 1.0), (-1.0, 1.0), (1.0, -1.0), (-1.0, -1.0)] {
+                        let p = Vec3::new(sx * (50.0 + u), sy * (35.0 + v), z);
+                        let corner = brep
+                            .vertex_list()
+                            .iter()
+                            .copied()
+                            .find(|&id| {
+                                brep.vertex(id).unwrap().point.distance(p) <= brep.tolerance()
+                            })
+                            .unwrap_or_else(|| panic!("{case}: missing chamfer joint at {p:?}"));
+                        let edges =
+                            solidcore::topology::vertex::edges(&brep, corner, None).unwrap();
+                        assert_eq!(edges.len(), 4, "{case}: chamfer joint at {p:?}");
+                        let mitres = edges
+                            .iter()
+                            .filter(|&&edge| {
+                                let incident = edge::faces(&brep, edge, None).unwrap();
+                                matches!(incident.as_slice(), [a, b]
+                                    if round_faces.contains(a) && round_faces.contains(b))
+                            })
+                            .count();
+                        assert_eq!(mitres, 1, "{case}: round-to-round mitre at {p:?}");
+                    }
+                }
+                assert!(removed > 0.0, "{case}: {removed}");
+            }
+            assert_eq!(body.to_record().unwrap().0.shells.len(), 1, "{case}");
+        }
+    }
+}
+
 /// An ellipse of half-axes `a` along x and `b` along y about the z axis at z = `height`,
 /// four rational quadratic quarters (the middle weight cos 45 degrees), extruded `height`
 /// down with every wall leaning out by `taper` degrees: the top is the ellipse, the wall
