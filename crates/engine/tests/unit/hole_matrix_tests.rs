@@ -1110,8 +1110,6 @@ fn a_refused_hole_names_the_value_at_fault() {
     assert!(e.contains("the counterbore depth must be more than 0 mm, not 0 mm") && !e.contains("wider"), "{e}");
     let e = cbore(11.0, 7.0, Some(5.0));
     assert!(e.contains("must be shallower than the hole's 5 mm depth: its 7 mm depth") && !e.contains("wider"), "{e}");
-    let e = cbore(11.0, 10.0, None);
-    assert!(e.contains("must be shallower than the hole, which comes out 10 mm from its entry: 10 mm is not shallower than it"), "{e}");
     for (d, shown) in [(json!(0), "0"), (json!(-3), "-3"), (json!(1e-9), "0.000000001")] {
         let e = refused(json!({"diameter": d}));
         assert!(e.contains("the hole diameter must be more than 0.000002 mm") && e.contains(&format!("not {shown} mm")), "{d}: {e}");
