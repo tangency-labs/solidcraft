@@ -123,7 +123,9 @@ pub fn repair_mesh(
 }
 
 /// What the repair's [`RepairError::Limit`] means for a mesh of `triangles` (#36058): more
-/// triangles than [`repair::MOST_TRIANGLES`], with the size conversion takes after it; under that
+/// triangles than [`repair::MOST_TRIANGLES`], with the size conversion takes after it (counted on
+/// the repaired mesh, which gains triangles where holes are filled, so the source must stay under
+/// it with room to spare: "fewer than", not "or fewer", #36110 review); under that
 /// size, more work than the repair allows in one of the stages that share its work limit
 /// (splitting edges where corners meet them part way, pairing the triangles of edges that more
 /// than two share, filling holes, turning each closed shell by the shells it lies inside), or,
@@ -133,7 +135,7 @@ pub fn repair_mesh(
 fn limit_refusal(triangles: usize) -> String {
     if triangles > repair::MOST_TRIANGLES {
         format!(
-            "the mesh has {triangles} triangles, more than the {} the repair can take; reduce the mesh to {MAX_TRIANGLES} triangles or fewer, what conversion takes, before converting",
+            "the mesh has {triangles} triangles, more than the {} the repair can take; reduce the mesh to fewer than {MAX_TRIANGLES} triangles before converting: conversion takes at most {MAX_TRIANGLES} after the repair, which adds triangles where it fills holes",
             repair::MOST_TRIANGLES
         )
     } else {
@@ -310,8 +312,10 @@ mod tests {
     }
 
     /// #36058: a mesh past the repair's size is refused with its count, the repair's limit and
-    /// the size to reduce it to (conversion's, the smaller), not "the mesh is too large to
-    /// repair".
+    /// the size to reduce it under (conversion's, the smaller), not "the mesh is too large to
+    /// repair". Conversion counts the repaired mesh, which gains triangles where holes are
+    /// filled, so the words ask for fewer than that size and say why (#36110 review): a source
+    /// of exactly that size could still be refused after the repair.
     #[test]
     fn a_mesh_too_large_to_repair_is_refused_with_its_size_the_limit_and_the_route() {
         let most = repair::MOST_TRIANGLES;
@@ -327,7 +331,9 @@ mod tests {
         for words in [
             format!("{} triangles", most + 1),
             format!("more than the {most} the repair can take"),
-            format!("reduce the mesh to {MAX_TRIANGLES} triangles or fewer"),
+            format!("reduce the mesh to fewer than {MAX_TRIANGLES} triangles"),
+            format!("conversion takes at most {MAX_TRIANGLES} after the repair"),
+            "adds triangles where it fills holes".to_string(),
         ] {
             assert!(refused.contains(&words), "{refused}");
         }
