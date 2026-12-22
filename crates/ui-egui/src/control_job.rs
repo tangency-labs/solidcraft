@@ -211,6 +211,8 @@ const READ_ON_A_COPY: &[&str] = &[
     // Reads the links of every design under a folder, never the design open here: 14 to 21 s
     // on a large folder.
     "inspect.where_used",
+    // The exact cut of bodies by planes, read from the session and the kernel only.
+    "inspect.section_curves",
     // Meshes two bodies finely and cuts one from the other for each region that differs. Asked
     // to colour the faces it changes the design, and runs here ([`copy_read_for`]).
     "inspect.compare",
