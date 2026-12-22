@@ -35,3 +35,36 @@ fn a_tube_measures_the_same_after_a_step_round_trip() {
         assert!(off < 1e-6 * len, "read back at {base:?}: centre {:?} against {:?}", back.centroid, built.centroid);
     }
 }
+
+#[test]
+fn tiny_ellipsoid_step_round_trip_far_from_origin() {
+    use solidcraft_kernel::{sphere, transform_matrix};
+    let expected = 4.0 / 3.0 * std::f64::consts::PI * 0.001 * 1.25;
+    // The issue's own turn and move (#29923: its `solid.move` rows, here as columns), the same
+    // turn kept at the origin, and a second turn 100 m out along every axis.
+    let issue = [[0.6, 0.8, 0.0, 0.0], [-0.224, 0.168, 0.96, 0.0], [0.768, -0.576, 0.28, 0.0], [100_000.0, -200_000.0, 50_000.0, 1.0]];
+    let at_origin = [issue[0], issue[1], issue[2], [0.0, 0.0, 0.0, 1.0]];
+    let other = [[0.6, 0.8, 0.0, 0.0], [-0.48, 0.36, 0.8, 0.0], [0.64, -0.48, 0.6, 0.0], [100_000.0, 100_000.0, 100_000.0, 1.0]];
+    for placed in [issue, at_origin, other] {
+        let ball = sphere(Vec3::new(0.0, 0.0, 0.0), 0.1).unwrap();
+        let scaled = transform_matrix(&ball, [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.25, 0.0], [0.0, 0.0, 0.0, 1.0]]).unwrap();
+        let body = transform_matrix(&scaled, placed).unwrap();
+        let read = step_import(&step_export(&[&body], "ellipsoid").unwrap()).unwrap();
+        assert_eq!(read.bodies.len(), 1);
+        let mass = measure_mass(&read.bodies[0].body).unwrap();
+        eprintln!("at {:?}: volume={}, expected={expected}", placed[3], mass.volume);
+        assert!((mass.volume - expected).abs() <= expected * 1e-9);
+    }
+}
+
+#[test]
+fn touches_within_finds_a_shared_box_face_and_rejects_a_one_mm_gap() {
+    use solidcraft_kernel::box_solid;
+
+    let a = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+    let touching = box_solid(Vec3::new(10.0, 0.0, 0.0), Vec3::new(20.0, 10.0, 10.0)).unwrap();
+    let apart = box_solid(Vec3::new(11.0, 0.0, 0.0), Vec3::new(21.0, 10.0, 10.0)).unwrap();
+    let tol = a.tolerance().max(touching.tolerance());
+    assert_eq!(a.touches_within(&touching, tol).unwrap(), Some(true));
+    assert_eq!(a.touches_within(&apart, tol).unwrap(), Some(false));
+}

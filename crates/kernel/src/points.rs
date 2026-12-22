@@ -12,7 +12,6 @@ use solidcraft_kernel_api::record::{Plane, Vec3};
 
 pub use solidcraft_kernel_api::points::{ClassifiedPoint, Distance, EdgeEnd, PointNormalFace, PointSetSummary, PointsRefused, UnitNormal};
 
-#[cfg(feature = "solidcore")]
 use crate::Body;
 #[cfg(not(feature = "solidcore"))]
 use crate::stub::{NO_KERNEL, unanswered};
@@ -122,23 +121,43 @@ pub fn segment_band_contact(trace: [[f64; 2]; 2], axis: [[f64; 2]; 2], radii: [f
     }
 }
 
-/// Whether `point` still lies on face `face` of `record`, on its surface and within its trims,
-/// to a thousandth of the body's box diagonal.
-pub fn stored_face(record: &Brep, face: usize, point: [f64; 3]) -> Result<bool, PointsRefused> {
+/// Whether `point` still lies on face `face` of `body`, on its surface and within its trims,
+/// to a thousandth of the body's box diagonal: a stored face pick still names that face. A mesh
+/// body has no exact faces: `false`. A body another kernel holds is answered by that kernel (its
+/// point on the face, within the same allowance of the box it gives); its record is read
+/// (counted) only when that kernel gives no answer.
+#[track_caller]
+pub fn stored_face(body: &Body, face: usize, point: [f64; 3]) -> Result<bool, PointsRefused> {
+    if body.is_mesh() {
+        return Ok(false);
+    }
     match which(OpKind::Points) {
         #[cfg(feature = "solidcore")]
-        Which::Solidcore => Solidcore.stored_face(record, face, point),
+        Which::Solidcore => match body.held_stored_face(face, point) {
+            Some(held) => held.map_err(|e| PointsRefused(e.to_string())),
+            None => Solidcore.stored_face(body.record(), face, point),
+        },
         #[cfg(not(feature = "solidcore"))]
         Which::Stub => Err(PointsRefused(NO_KERNEL.into())),
     }
 }
 
-/// Whether `point` still lies on edge `edge` of `record`, its closest-point distance within a
-/// thousandth of the body's box diagonal.
-pub fn stored_edge(record: &Brep, edge: usize, point: [f64; 3]) -> Result<bool, PointsRefused> {
+/// Whether `point` still lies on edge `edge` of `body`, its closest-point distance within a
+/// thousandth of the body's box diagonal: a stored edge pick still names that edge. A mesh body
+/// has no exact edges: `false`. A body another kernel holds is answered by that kernel (the
+/// distance to the edge's closest point, within the same allowance of the box it gives); its
+/// record is read (counted) only when that kernel gives no answer.
+#[track_caller]
+pub fn stored_edge(body: &Body, edge: usize, point: [f64; 3]) -> Result<bool, PointsRefused> {
+    if body.is_mesh() {
+        return Ok(false);
+    }
     match which(OpKind::Points) {
         #[cfg(feature = "solidcore")]
-        Which::Solidcore => Solidcore.stored_edge(record, edge, point),
+        Which::Solidcore => match body.held_stored_edge(edge, point) {
+            Some(held) => held.map_err(|e| PointsRefused(e.to_string())),
+            None => Solidcore.stored_edge(body.record(), edge, point),
+        },
         #[cfg(not(feature = "solidcore"))]
         Which::Stub => Err(PointsRefused(NO_KERNEL.into())),
     }
@@ -161,12 +180,32 @@ pub fn edge_end(record: &Brep, point: [f64; 3], direction: [f64; 3], tolerance: 
 }
 
 /// Centroids of `tool`'s planar faces that lie back to back on a planar face of `target`; `None`
-/// where either record doesn't convert or the kernel fails. Bodies are a kernel's, so the stub
-/// build, which has none, has no such call.
-#[cfg(feature = "solidcore")]
+/// where either record doesn't convert or the kernel fails, and in the stub build, which has no
+/// kernel to find them.
 pub fn flush_contact_points(target: &Body, tool: &Body) -> Option<Vec<[f64; 3]>> {
     match which(OpKind::Points) {
+        #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.flush_contact_points(target.record(), tool.record()),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => {
+            let _ = (target, tool);
+            unanswered("points::flush_contact_points", None)
+        }
+    }
+}
+
+/// Whether `a` and `b` touch along a tangent generator line on analytic faces (parallel cylinders,
+/// or a cylinder and a plane) within `tol`; `None` where either record doesn't convert or the
+/// kernel fails, and in the stub build.
+pub fn bodies_touch_along_line(a: &Body, b: &Body, tol: f64) -> Option<bool> {
+    match which(OpKind::Points) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.bodies_touch_along_line(a.record(), b.record(), tol),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => {
+            let _ = (a, b, tol);
+            unanswered("points::bodies_touch_along_line", None)
+        }
     }
 }
 
@@ -206,5 +245,43 @@ mod tests {
         assert!(!same_direction([0.0, 0.0, 1.0], [0.3, 0.0, 1.0]));
         assert!(!same_direction([0.0, 0.0, 1.0], [0.0, 0.0, -1.0]));
         assert!(!same_direction([0.0; 3], [0.0; 3]));
+    }
+
+    /// A stored face or edge pick on a body a kernel outside the tree holds is checked by that
+    /// kernel, within the allowance solidcore gives a pick on its own record (a thousandth of the
+    /// box diagonal, here 0.0374): on, near and off a face, an edge and a corner, and just past a
+    /// face's side (the face no longer keeps it, the edge does), as many faces and edges keep the
+    /// pick as on solidcore's box of the same corners, and the probe is never asked for a record.
+    #[test]
+    fn a_stored_pick_on_a_probe_box_is_checked_by_its_kernel() {
+        use solidcraft_kernel_probe::ProbeBox;
+        let (lo, hi) = ([0.0, 0.0, 0.0], [10.0, 20.0, 30.0]);
+        let held = Body::held(std::sync::Arc::new(ProbeBox::new(lo, hi).unwrap()));
+        let solid = crate::box_solid(Vec3::from(lo), Vec3::from(hi)).unwrap();
+        let kept = |b: &Body, p: [f64; 3]| {
+            let faces = (0..6).filter(|&f| stored_face(b, f, p).unwrap()).count();
+            let edges = (0..12).filter(|&e| stored_edge(b, e, p).unwrap()).count();
+            (faces, edges)
+        };
+        let cases = [
+            ([5.0, 10.0, 30.0], (1, 0)),
+            ([5.0, 10.0, 30.03], (1, 0)),
+            ([5.0, 10.0, 30.05], (0, 0)),
+            ([0.0, 0.0, 15.0], (2, 1)),
+            ([0.02, 0.02, 15.0], (2, 1)),
+            ([0.0, 0.0, 0.0], (3, 3)),
+            // Off the top face's side by 0.02: the side face and the edge keep it, the top does not.
+            ([-0.02, 10.0, 30.0], (1, 1)),
+            ([5.0, -0.03, 30.0], (1, 1)),
+            ([5.0, 10.0, 15.0], (0, 0)),
+        ];
+        for (p, want) in cases {
+            assert_eq!(kept(&held, p), want, "the probe's answer at {p:?}");
+            assert_eq!(kept(&solid, p), want, "solidcore's answer at {p:?}");
+        }
+        assert!(stored_face(&held, 6, [5.0, 10.0, 30.0]).is_err(), "a face past the body's is refused");
+        assert!(stored_edge(&held, 0, [f64::NAN, 0.0, 0.0]).is_err(), "a point that is not finite is refused");
+        let probe = held.held_body().and_then(|b| b.as_any().downcast_ref::<ProbeBox>()).unwrap();
+        assert_eq!(probe.exports(), 0, "the router asked the probe for a record");
     }
 }

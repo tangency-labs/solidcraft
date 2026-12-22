@@ -146,6 +146,21 @@ pub(crate) fn picked_edges(body: &Body, picks: &[Vec3]) -> Result<(Vec<usize>, V
     Ok((picked.edges, picked.hidden))
 }
 
+/// The edges `picks` select, as [`picked_edges`], and the point halfway along each, on its curve:
+/// the point a blend picks it by.
+pub(crate) fn picked_middles(body: &Body, picks: &[Vec3]) -> Result<(Vec<usize>, Vec<Vec3>)> {
+    let picked = imp::resolve(body, picks)?;
+    Ok((picked.edges, picked.points.iter().map(|p| Vec3::new(p[0], p[1], p[2])).collect()))
+}
+
+/// Whether the edge a pick at `at` selects on `body` runs through `at`, within a millionth of
+/// the body's size: an edge picked by its middle on an earlier body is still there, where it was.
+pub(crate) fn edge_still_at(body: &Body, at: Vec3) -> bool {
+    let Ok(picked) = imp::resolve(body, &[at]) else { return false };
+    let tol = (body.size() * 1e-6).max(1e-6);
+    picked.edges.first().and_then(|&i| imp::exact_distance(body, i, at)).is_some_and(|d| d <= tol)
+}
+
 #[derive(Clone, Copy)]
 enum Kind {
     /// Constant-radius rounds, turning at side edges as the [`FilletTurn`] says.
@@ -166,7 +181,7 @@ mod imp {
     use crate::blend_variable::RadiusSpline;
     use crate::body::Body;
     use crate::history::{BodyHistory, Change, EdgeOrigin, FaceOrigin, History};
-    use crate::native::{body_from_smlib_ordered, smlib_body_ordered};
+    use crate::native::{body_from_smlib_ordered, smlib_operand_ordered, smlib_round_shaft_copy_ordered};
     use crate::{KernelError, Result, guard, record};
 
     fn failed(what: &str, step: &str, e: impl crate::Cause) -> KernelError {
@@ -188,11 +203,19 @@ mod imp {
             return Err(KernelError::Invalid("edge picks must be finite points".into()));
         }
         let chord = (body.size() * 2e-3).max(1e-3);
-        let mesh = body.mesh(&crate::MeshTolerance::chord(chord))?;
+        let tolerance = crate::MeshTolerance::chord(chord);
+        // A body another kernel holds and meshes: its edges are flagged as its kernel flags them,
+        // and no record of it is made to measure them again.
+        let held = body.held_mesh(&tolerance);
+        let flagged = held.is_some() || body.mesh_flagged_for_itself();
+        let mesh = match held {
+            Some(mesh) => mesh?,
+            None => body.mesh(&tolerance)?,
+        };
         // A B-rep body's mesh comes with its edges flagged for this body ([`Body::flag_mesh_edges`]):
         // the same seams and smooth joins, which measured every edge of the body again on each of
         // the five resolves a fillet makes.
-        let (seams, smooth) = if body.mesh_flagged_for_itself() {
+        let (seams, smooth) = if flagged {
             (mesh.seams.clone(), mesh.smooth_edges.clone())
         } else {
             (crate::topo::seam_flags(body, &mesh), crate::smooth_edges::flags(body, &mesh).0)
@@ -240,10 +263,7 @@ mod imp {
     /// curve to sample.
     pub(super) fn exact_distance(body: &Body, i: usize, p: Vec3) -> Option<f64> {
         const SAMPLES: usize = 512;
-        let record = body.kernel_record();
-        let e = record.edges.get(i)?;
-        let eval = solidcore_ops::eval_curve::ExactCurve::read(e.nurbs.as_ref().unwrap_or(&e.curve)).ok()?;
-        let [t0, t1] = e.interval;
+        let (eval, [t0, t1]) = edge_curve(body, i)?;
         let at = |k: usize| eval.point(t0 + (t1 - t0) * k as f64 / SAMPLES as f64);
         let mut best = f64::INFINITY;
         let mut last = at(0)?;
@@ -260,15 +280,38 @@ mod imp {
     /// stands off the edge by up to the mesh's chord, and can lie nearer another edge than its
     /// own: on a 1000 mm plate hollowed to a 0.24 mm wall (#24999), the 2 mm chord's middle of the
     /// top rim at the plate's tip lay nearer the rim of the cavity 0.24 mm in and down, and SMLib
-    /// chamfered that. `None` for an edge with no curve to evaluate: the caller keeps the
-    /// polyline's middle.
-    fn exact_middle(body: &Body, i: usize) -> Option<Vec3> {
-        // SMLib's own form of the body: the record it blends (an op internal, as for the picks).
+    /// chamfered that. `None` for an edge with no curve to evaluate: [`resolve`] keeps the
+    /// polyline's middle, [`reblend`] the middle of its kernel's points ([`sampled_middle`]).
+    pub(super) fn exact_middle(body: &Body, i: usize) -> Option<Vec3> {
+        let (eval, [t0, t1]) = edge_curve(body, i)?;
+        eval.point(t0 + (t1 - t0) * 0.5)
+    }
+
+    /// The middle of the points the kernel holding `body` samples along edge `i` within `chord`
+    /// ([`crate::held_query::HeldQuery::edge_points`]), for an edge with no curve to evaluate
+    /// ([`exact_middle`]): a polyline's middle, as [`reblend`] took from the body's mesh before,
+    /// read from its kernel without meshing the body. `None` for a body no other kernel holds:
+    /// its polylines ([`Body::edge_polylines`]) and its mesh's edges are sampled on the same curve
+    /// [`exact_middle`] reads, so an edge with no curve has none. `None` too for an edge its
+    /// kernel gives no points for.
+    pub(super) fn sampled_middle(body: &Body, i: usize, chord: f64) -> Option<Vec3> {
+        let points: Vec<Vec3> = body.held_query()?.edge_points(i, chord)?.into_iter().map(|(_, p)| p).collect();
+        (!points.is_empty()).then(|| crate::body::polyline_mid(&points).0)
+    }
+
+    /// Edge `i`'s curve to evaluate (its B-spline form where it has one) and its interval in that
+    /// curve's parameter: from the record SMLib blends, or for a body another kernel holds, the
+    /// exact curve its kernel gives ([`Body::edge_exact`]), so no record of it is made.
+    fn edge_curve(body: &Body, i: usize) -> Option<(solidcore_ops::eval_curve::ExactCurve, [f64; 2])> {
+        if body.held_body().is_some() {
+            let e = body.edge_exact(i)?;
+            let eval = solidcore_ops::eval_curve::ExactCurve::read(e.form.as_ref().unwrap_or(&e.curve)).ok()?;
+            return Some((eval, e.interval));
+        }
         let record = body.kernel_record();
         let e = record.edges.get(i)?;
         let eval = solidcore_ops::eval_curve::ExactCurve::read(e.nurbs.as_ref().unwrap_or(&e.curve)).ok()?;
-        let [t0, t1] = e.interval;
-        eval.point(t0 + (t1 - t0) * 0.5)
+        Some((eval, e.interval))
     }
 
     pub(super) struct Picked {
@@ -330,7 +373,7 @@ mod imp {
         let tol = pick_tolerance(body);
         let Kind::Round(turn) = kind else {
             let kind = blend_kind(kind);
-            return run_with(body, what, &picked.edges, &[], |b, edge_ids| match edge_ids {
+            return run_with(body, what, &picked.edges, BlendInput::Edges, |b, edge_ids| match edge_ids {
                 Some(edge_ids) => b.blend_dropping_edges(kind, Turn::Mitre, edge_ids, sizes),
                 None => b.blend_dropping(kind, Turn::Mitre, &picked.points, sizes, tol),
             })
@@ -351,7 +394,7 @@ mod imp {
                     .collect();
                 (b.with_rounds(body, new, fillet_turn), dropped)
             }),
-            None => run_with(body, what, &picked.edges, &[], |b, edge_ids| match edge_ids {
+            None => run_with(body, what, &picked.edges, BlendInput::Round, |b, edge_ids| match edge_ids {
                 Some(edge_ids) => b.blend_dropping_edges(Blend::Round, turn, edge_ids, sizes),
                 None => b.blend_dropping(Blend::Round, turn, &picked.points, sizes, tol),
             })
@@ -423,28 +466,44 @@ mod imp {
     /// corners on and the new edges in one, with its history over `body`, the body the later
     /// round was given ([`crate::blend_corner::rebase`]), and whether each new edge (in
     /// `later`'s order) was removed whole by a larger, overflowing round. Each Turn corner keeps
-    /// the turn choice of the feature that formed or completed it.
+    /// the turn choice of the feature that formed or completed it. The edges are `base`'s by
+    /// index; where SMLib's edges are not numbered as `base`'s, each is picked by the point
+    /// halfway along its curve ([`exact_middle`]), or for an edge with no curve to evaluate, the
+    /// middle of its kernel's points ([`sampled_middle`]); an edge with neither is refused.
     fn reblend(body: &Body, what: &str, later: &crate::blend_corner::Later, turn: Turn) -> Result<(Body, Vec<bool>)> {
         let base = &later.base;
-        let mesh = base.mesh(&crate::MeshTolerance::chord((base.size() * 2e-3).max(1e-3)))?;
+        let count = base.edge_count();
         let mut indices = Vec::with_capacity(later.edges.len());
-        let mut points = Vec::with_capacity(later.edges.len());
         let mut radii = Vec::with_capacity(later.edges.len());
         let mut edge_turns = Vec::with_capacity(later.edges.len());
         for (e, r, edge_turn, group) in &later.edges {
-            let line = mesh.edges.get(*e).ok_or_else(|| failed(what, "corner", "an earlier round's edge is not in the body it was made on"))?;
-            let mid = exact_middle(base, *e).unwrap_or_else(|| crate::body::polyline_mid(line).0);
+            if *e >= count {
+                return Err(failed(what, "corner", "an earlier round's edge is not in the body it was made on"));
+            }
             indices.push(*e);
-            points.push([mid.x, mid.y, mid.z]);
             radii.push(*r);
             edge_turns.push(solidcraft_smlib::EdgeTurn { turn: smlib_turn(*edge_turn), group: *group });
         }
         sizes_ok(what, &radii)?;
         let tol = pick_tolerance(base);
-        let (out, dropped, _) = run_with(base, what, &indices, &[], |b, edge_ids| match edge_ids {
+        let chord = (base.size() * 2e-3).max(1e-3);
+        let mut no_point = false;
+        let (out, dropped, _) = run_with(base, what, &indices, BlendInput::Edges, |b, edge_ids| match edge_ids {
             Some(edge_ids) => b.blend_dropping_turns_edges(Blend::Round, turn, &edge_turns, edge_ids, &radii),
-            None => b.blend_dropping_turns(Blend::Round, turn, &edge_turns, &points, &radii, tol),
-        })?;
+            // The points only where SMLib's edges are not numbered as `base`'s.
+            None => {
+                let mut points = Vec::with_capacity(indices.len());
+                for (point, &e) in indices.iter().enumerate() {
+                    let Some(mid) = exact_middle(base, e).or_else(|| sampled_middle(base, e, chord)) else {
+                        no_point = true;
+                        return Err(SmError::NoMatch { point });
+                    };
+                    points.push([mid.x, mid.y, mid.z]);
+                }
+                b.blend_dropping_turns(Blend::Round, turn, &edge_turns, &points, &radii, tol)
+            }
+        })
+        .map_err(|e| if no_point { failed(what, "corner", "an earlier round's edge has no curve or points to pick it by") } else { e })?;
         // The new edges are the last of `later.edges`.
         let dropped_new = dropped.get(dropped.len().saturating_sub(later.new_count())..).map(<[bool]>::to_vec).unwrap_or_default();
         let history = out.history().and_then(|h| crate::blend_corner::rebase(h, later, body));
@@ -468,7 +527,7 @@ mod imp {
         let distances: Vec<f64> = setbacks.iter().map(|(_, d)| *d).collect();
         let tol = pick_tolerance(body);
         let at: Vec<Vec3> = setbacks.iter().map(|(p, _)| *p).collect();
-        run_with(body, what, &picked.edges, &at, |b, edge_ids| {
+        run_with(body, what, &picked.edges, BlendInput::Corners(&at), |b, edge_ids| {
             match edge_ids {
                 Some(edge_ids) => b.blend_setback_edges(Blend::Round, edge_ids, sizes, &corners, &distances, tol),
                 None => b.blend_setback(Blend::Round, &picked.points, sizes, &corners, &distances, tol),
@@ -491,7 +550,7 @@ mod imp {
         let tol = pick_tolerance(body);
         let sizes = vec![radius; picked.points.len()];
         let distances = [radius * 1e-3];
-        let (sb, order) = smlib_body_ordered(body)?;
+        let (sb, order) = smlib_operand_ordered(body)?;
         let edge_ids = smlib_edges_for_blend(&picked.edges, order.as_ref());
         let tagged = sb.tagged(0).map_err(|e| failed(what, "tag", e))?;
         let made = match edge_ids {
@@ -520,7 +579,7 @@ mod imp {
         let distances: Vec<f64> = setbacks.iter().map(|(_, d)| *d).collect();
         let at: Vec<Vec3> = setbacks.iter().map(|(p, _)| *p).collect();
         let tol = pick_tolerance(body);
-        let (sheet, holes, order) = run_with(body, what, &picked.edges, &at, |b, edge_ids| match edge_ids {
+        let (sheet, holes, order) = run_with(body, what, &picked.edges, BlendInput::Corners(&at), |b, edge_ids| match edge_ids {
             Some(edge_ids) => b.blend_setback_open_edges(blend_kind(kind), edge_ids, sizes, &corners, &distances, tol),
             None => b.blend_setback_open(blend_kind(kind), &picked.points, sizes, &corners, &distances, tol),
         })
@@ -545,14 +604,20 @@ mod imp {
         Ok(super::OpenCorners { sheet, holes })
     }
 
-    /// The body's vertex nearest each point, within the pick tolerance: the ends of its edges.
-    fn corner_vertices(body: &Body, picks: impl Iterator<Item = Vec3>) -> Result<Vec<[f64; 3]>> {
-        let mesh = body.mesh(&crate::MeshTolerance::chord((body.size() * 2e-3).max(1e-3)))?;
-        let ends: Vec<Vec3> = mesh.edges.iter().flat_map(|l| l.first().into_iter().chain(l.last())).copied().collect();
+    /// The body's vertex nearest each point, within the pick tolerance: of the vertices that end
+    /// its edges (one held alone in a face's one-vertex loop names no corner), at its own
+    /// position in the B-rep ([`Body::vertex_point`], which asks the kernel holding a held body).
+    /// These are the points solidcore's mesh puts at its edges' ends; no mesh is made to find
+    /// them.
+    pub(super) fn corner_vertices(body: &Body, picks: impl Iterator<Item = Vec3>) -> Result<Vec<[f64; 3]>> {
+        let topology = body.topology();
+        let ends: BTreeSet<usize> = (0..topology.edge_count()).filter_map(|e| topology.edge_vertices(e)).flatten().map(|v| v as usize).collect();
+        let vertices: Vec<Vec3> = ends.into_iter().filter_map(|v| body.vertex_point(v)).collect();
         let reach = pick_tolerance(body);
         picks
             .map(|p| {
-                ends.iter()
+                vertices
+                    .iter()
                     .map(|v| (v.dist(p), *v))
                     .filter(|(d, _)| *d <= reach)
                     .min_by(|a, b| a.0.total_cmp(&b.0))
@@ -676,25 +741,65 @@ mod imp {
 
     /// `op` on `body` in SMLib, tagged as operand 0, checked, decoded, with its history.
     fn run(body: &Body, what: &str, edges: &[usize], op: impl FnOnce(&Brep, Option<&[usize]>) -> solidcraft_smlib::Result<Brep>) -> Result<Body> {
-        run_with(body, what, edges, &[], |b, edge_ids| op(b, edge_ids).map(|r| (r, ()))).map(|(out, (), _)| out)
+        run_with(body, what, edges, BlendInput::Edges, |b, edge_ids| op(b, edge_ids).map(|r| (r, ()))).map(|(out, (), _)| out)
+    }
+
+    enum BlendInput<'a> {
+        Edges,
+        Round,
+        Corners(&'a [Vec3]),
+    }
+
+    /// The full circular rims of a native cylinder. Keep the written cylinder
+    /// through the round so a later screw cut uses the same axis as its support.
+    fn native_cylinder_rims(body: &Body, edges: &[usize]) -> bool {
+        use solidcore_record::brep::Curve;
+
+        let record = body.kernel_record();
+        record.faces.len() == 3
+            && body
+                .face_sources()
+                .is_some_and(|sources| sources.iter().any(|source| matches!(source, Some(crate::FaceSource::ExtrudeSide { plane: None, .. }))))
+            && !edges.is_empty()
+            && edges.iter().all(|&index| {
+                record.edges.get(index).is_some_and(|edge| {
+                    let [start, end] = edge.vertices;
+                    start == end && matches!(edge.curve, Curve::Circle { .. })
+                })
+            })
     }
 
     /// [`run`] for an `op` that also gives something of its own, with where SMLib's faces and
     /// edges of the result are in the body's orders.
-    /// `corners`: the corner points of a blend with setbacks, in the order `op` gives them to
-    /// SMLib, so a refused corner is named by its place.
     fn run_with<T>(
         body: &Body,
         what: &str,
         edges: &[usize],
-        corners: &[Vec3],
+        input: BlendInput<'_>,
         op: impl FnOnce(&Brep, Option<&[usize]>) -> solidcraft_smlib::Result<(Brep, T)>,
     ) -> Result<(Body, T, Option<solidcraft_smlib::history::Order>)> {
         guard(what, || {
-            let (sb, order) = smlib_body_ordered(body)?;
+            let shaft =
+                if matches!(input, BlendInput::Round) && native_cylinder_rims(body, edges) { smlib_round_shaft_copy_ordered(body)? } else { None };
+            let own_form = shaft.is_none();
+            let (sb, order) = match shaft {
+                Some((shaft, order)) => (std::sync::Arc::new(shaft), order),
+                None => smlib_operand_ordered(body)?,
+            };
+            let corners = match input {
+                BlendInput::Corners(corners) => corners,
+                _ => &[],
+            };
             let edge_ids = smlib_edges_for_blend(edges, order.as_ref());
             let tagged = sb.tagged(0).map_err(|e| failed(what, "tag", e))?;
-            let (r, extra) = op(&tagged, edge_ids.as_deref()).map_err(|e| crate::failure::translated(e, |e| match e {
+            // The body's own SMLib form passed its whole check (its feature's end check, kept with
+            // its record), or is valid by construction (a straight prism over a region proven
+            // simple, whose step skipped the check): the blend takes it as checked rather than
+            // checking it again. Only a pass is told, and only of the form the check was of (not a
+            // shaft's copy).
+            let checked = own_form && (crate::validation::known_now(body).is_some_and(|c| c.is_valid()) || crate::validation::constructed_now(body));
+            let blended = if checked { tagged.with_input_checked(|| op(&tagged, edge_ids.as_deref())) } else { op(&tagged, edge_ids.as_deref()) };
+            let (r, extra) = blended.map_err(|e| crate::failure::translated(e, |e| match e {
                 SmError::Unsupported => super::unsupported(&format!("this {what}, which SMLib cannot build exactly")),
                 SmError::Refused(solidcore_ops::Error::EdgeNotBlendable { reason: solidcore_ops::Unblendable::NotTwoFaces, .. }) => {
                     KernelError::Invalid("This open rim belongs to only one face. Pick an edge shared by two faces, or thicken the surface first.".into())
@@ -757,7 +862,7 @@ mod imp {
                     let at = at.map(|[x, y, z]| format!(" at ({x:.3}, {y:.3}, {z:.3})")).unwrap_or_default();
                     KernelError::Invalid(format!("the {what}'s swept corner{at} is not built: {why}"))
                 }
-                SmError::TooLarge { size, kind, at, face, why, builds } => {
+                SmError::TooLarge { size, kind, at, face, why, builds, below } => {
                     let mut beside = match at {
                         Some([x, y, z]) => format!(", at the edge at ({x:.3}, {y:.3}, {z:.3})"),
                         None => String::new(),
@@ -768,12 +873,13 @@ mod imp {
                     if let Some(why) = why {
                         beside = format!("{beside}: {}", why.words_for(kind));
                     }
-                    // A size solidcore built at is named as one it builds at; else its estimate of
-                    // the largest that fits.
-                    // A size solidcore built at is named as one it builds at; else its estimate of
-                    // the largest that fits, or none where that estimate was built and refused (0).
+                    // A refused estimate is only a geometric bound. Keep it out of the fit
+                    // wording parsed by the app, which offers named fits as usable sizes.
                     let fits = match kind {
-                        _ if !(size > 0.0) => String::new(),
+                        _ if !(size > 0.0) => below.filter(|v| v.is_finite() && *v > 0.0).map(|limit| format!(
+                            "; the geometry limits the {} to {} mm; a smaller size may still fail at corners",
+                            kind.word(), crate::blend::trimmed_mm(limit)
+                        )).unwrap_or_default(),
                         solidcraft_smlib::FitKind::Scale => format!("; {}", crate::blend::scale_fit_note(size)),
                         kind if builds => format!("; {}", crate::blend::built_fit_note(kind.word(), size)),
                         kind => format!("; {}", crate::blend::largest_fit_note(kind.word(), size)),
@@ -830,7 +936,8 @@ mod imp {
             if step == crate::validation::Step::Check
                 && let crate::validation::DecodedCheck::Refused(detail) = crate::validation::check_decoded(&format!("SMLib {what}"), out.record())?
             {
-                let input = [sb.check(CheckLevel::All)];
+                // on a copy, as the boolean checks its operands: `sb` may be the body's kept form, which later operations share
+                let input = [sb.try_clone().and_then(|c| c.check(CheckLevel::All))];
                 if !crate::validation::accepts_inherited(Some(&out), &detail, &input, &[body]) {
                     return Err(failed(what, &crate::validation::refuses(input.into_iter()), detail));
                 }
@@ -944,7 +1051,7 @@ mod imp {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use cad_geom::det::DetMath;
-    use solidcore_record::Vec3;
+    use solidcore_record::{Loop2, Plane, Region2, Vec2, Vec3};
 
     use super::*;
     use crate::history::{Change, FaceOrigin};
@@ -954,6 +1061,38 @@ mod tests {
 
     fn cube() -> Body {
         box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(20.0, 20.0, 20.0)).unwrap()
+    }
+
+    /// An earlier round's edge with no curve to evaluate is picked, where SMLib's edges are not
+    /// numbered as the body's, by the middle of the points its kernel samples along it
+    /// (`sampled_middle`), without a mesh. No kernel here holds an edge without a curve, so this
+    /// reads the points the loopback kernel gives for the 20 mm cube's 12 edges: each runs
+    /// between two corners along one axis, so its middle has that coordinate 10 and the other two
+    /// 0 or 20, and the 12 middles are the 12 such points. A body no other kernel holds samples
+    /// its edges on the same curve the exact middle reads, so it gives none.
+    #[cfg(feature = "backend-loopback")]
+    #[test]
+    fn an_edge_without_a_curve_is_picked_by_its_kernels_points() {
+        use solidcraft_geom::prelude::*;
+        let held = crate::loopback::hold(cube());
+        assert!(held.held_body().is_some(), "the loopback kernel holds the cube");
+        assert_eq!(held.edge_count(), 12);
+        let mut middles: Vec<[f64; 3]> = (0..12)
+            .map(|e| {
+                let m = imp::sampled_middle(&held, e, 0.04).expect("the loopback kernel gives the edge's points");
+                assert!(imp::exact_middle(&held, e).is_some_and(|x| x.dist(m) < 1e-12), "edge {e}: its curve's middle is the same point");
+                [m.x, m.y, m.z]
+            })
+            .collect();
+        for m in &middles {
+            let tens = m.iter().filter(|c| (*c - 10.0).abs() < 1e-12).count();
+            let ends = m.iter().filter(|c| c.abs() < 1e-12 || (*c - 20.0).abs() < 1e-12).count();
+            assert_eq!((tens, ends), (1, 2), "{m:?} is the middle of a cube edge");
+        }
+        middles.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        middles.dedup_by(|a, b| a.iter().zip(b.iter()).all(|(x, y)| (x - y).abs() < 1e-9));
+        assert_eq!(middles.len(), 12, "each edge its own middle");
+        assert_eq!(imp::sampled_middle(&cube(), 0, 0.04), None, "a body no other kernel holds");
     }
 
     fn volume(b: &Body) -> f64 {
@@ -1054,11 +1193,18 @@ mod tests {
         }
     }
 
-    /// The reporter's case of #12128: a chamfer wider than the rounds at the corners of a block's
-    /// top edge is refused, naming the largest distance that fits (the rounds' radius), in a
-    /// chamfer's words: no rolling ball, which a chamfer has not.
+    /// #12128: a chamfer too large for a block's top edge is refused in a chamfer's words, with
+    /// no rolling ball, which a chamfer does not have, and names a distance that builds. The
+    /// reporter's 3 mm on the 2.5 mm rounds was the refused case until #12127 made a chamfer
+    /// past its corner rounds build (a sharp inner corner, with a cone at each round). So 3 mm
+    /// now builds, and the refusal is checked at 12 mm, more than the 10 mm sides of the block.
+    ///
+    /// The 3 mm volume in closed form, as in #12127's tests: the 60 x 30 x 10 block, less
+    /// 10 r^2 (1 - pi/4) at each of the four rounds (r = 2.5), less the chamfer past r:
+    /// L d^2/2 + (2/3) pi r^2 d - (4/3) d (d - r)(d - 2r) with L = 160, the four straight runs.
+    /// At d = 3 that is 18000 - 250 + 62.5 pi - (720 + 12.5 pi + 4) = 17026 + 50 pi.
     #[test]
-    fn a_chamfer_too_wide_for_the_rounded_corners_is_refused_in_its_own_words() {
+    fn a_chamfer_past_the_rounded_corners_builds_and_one_taller_than_the_block_is_refused_in_its_own_words() {
         let block = box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(60.0, 30.0, 10.0)).unwrap();
         let uprights = [Vec3::new(0.0, 0.0, 5.0), Vec3::new(60.0, 0.0, 5.0), Vec3::new(60.0, 30.0, 5.0), Vec3::new(0.0, 30.0, 5.0)];
         let rounded = crate::fillet(&block, &uprights, 2.5).unwrap();
@@ -1075,37 +1221,133 @@ mod tests {
             Vec3::new(c, 30.0 - c, 10.0),
         ];
         assert!(imp::blend(&rounded, "chamfer", Kind::Chamfer, &top, &[2.0; 8]).is_ok(), "a 2 mm chamfer fits the 2.5 mm rounds");
-        let e = imp::blend(&rounded, "chamfer", Kind::Chamfer, &top, &[3.0; 8]).unwrap_err();
+        // #12127: past the rounds' radius the chamfer builds.
+        let past = imp::blend(&rounded, "chamfer", Kind::Chamfer, &top, &[3.0; 8]).unwrap();
+        let v = crate::validity(&past);
+        assert!(v.record.is_ok(), "{:?}", v.record);
+        assert!(matches!(v.smlib, Some(crate::SmlibCheck::Valid)), "{:?}", v.smlib);
+        assert_eq!(past.face_count(), 18);
+        let expected = 17026.0 + 50.0 * std::f64::consts::PI;
+        let volume = past.volume_at(1e-6).unwrap();
+        assert!((volume - expected).abs() <= 1e-9 * expected, "3 mm: {volume} mm^3, closed form {expected} mm^3");
+        // Wider than the block's 10 mm sides: still too large, in a chamfer's words.
+        let e = imp::blend(&rounded, "chamfer", Kind::Chamfer, &top, &[12.0; 8]).unwrap_err();
         let KernelError::TooLarge(text) = &e else { panic!("{e:?}") };
-        // 2.5, the rounds' radius, as a distance solidcore built the chamfer at
-        assert!(text.contains("it builds at a distance of 2.5 mm"), "{text}");
+        assert!(text.starts_with("the chamfer is larger than the faces beside its edges allow"), "{text}");
+        assert!(text.contains("the chamfer's offset does not fit a face it runs along; it builds at a distance of "), "{text}");
         assert!(!text.contains("ball") && !text.contains("roll"), "{text}");
+        // The distance it names builds and is below the one asked. Which distance (today 2.5, the
+        // rounds' radius) is #12127's known limit, so it is not pinned here.
+        let Some(crate::BlendFit::Distance(fits)) = crate::named_blend_fit(text) else { panic!("{text}") };
+        assert!(fits < 12.0, "{text}");
+        assert!(imp::blend(&rounded, "chamfer", Kind::Chamfer, &top, &[fits; 8]).is_ok(), "{text}");
     }
 
     /// #16404: a 35 mm boss on a 50 mm base, 7.5 mm off its centre, so the boss's base circle
     /// touches the base's rim at (0, -25, 15) and the top face between them narrows to a point
-    /// there. A round of the boss's base circle is refused at any radius, naming that point; with
-    /// the boss 1 mm clear of the rim it is too large, with the largest radius that fits.
+    /// there. This was refused at any radius, naming that point; since
+    /// tangency-labs/solidcore#3466 (T-7053) it builds, as the boss 1 mm clear of the rim does
+    /// (#31695): the round keeps its radius and the base's cylindrical wall, continued up past
+    /// the rim, trims it, so it dies out at the touch. Both are measured against the same slice
+    /// integral: at the height `w` of the round's section above the top face the round reaches
+    /// out to the circle of radius `17.5 + w` about the boss's axis, kept within the disc's
+    /// circle of radius 25 (`circle_inter_area`), with `w = r (1 - cos(theta))` so the
+    /// integrand has no endpoint singularity (Simpson, 128 intervals, within 1e-3).
     #[test]
-    fn a_round_beside_a_face_that_narrows_to_a_point_is_refused_naming_it() {
+    fn a_round_beside_a_face_that_narrows_to_a_point_builds_trimmed_by_the_rim() {
         let on_base = |offset: f64| {
             let base = crate::cylinder(Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0), 25.0, 15.0).unwrap();
             let boss = crate::cylinder(Vec3::new(0.0, -offset, 15.0), Vec3::new(0.0, 0.0, 1.0), 17.5, 25.0).unwrap();
             crate::boolean(&base, &boss, crate::BoolOp::Union).unwrap().unwrap()
         };
-        let touching = on_base(7.5);
-        let joint = Vec3::new(17.5, -7.5, 15.0);
-        for radius in [2.0, 0.5] {
-            let e = imp::blend(&touching, "fillet", Kind::Round(FilletTurn::Mitre), &[joint], &[radius]).unwrap_err();
-            let KernelError::Invalid(text) = &e else { panic!("r{radius}: {e:?}") };
-            assert!(text.contains("the fillet cannot be built: a face beside its edge narrows to a point at ("), "r{radius}: {text}");
-            assert!(text.contains("-25.000, 15.000), where the edge touches another edge of that face tangentially"), "r{radius}: {text}");
+        let circle_inter_area = |r1: f64, r2: f64, d: f64| -> f64 {
+            if d >= r1 + r2 {
+                return 0.0;
+            }
+            if d <= (r1 - r2).abs() {
+                let small = r1.min(r2);
+                return std::f64::consts::PI * small * small;
+            }
+            let a1 = cad_geom::det::acos(((d * d + r1 * r1 - r2 * r2) / (2.0 * d * r1)).clamp(-1.0, 1.0));
+            let a2 = cad_geom::det::acos(((d * d + r2 * r2 - r1 * r1) / (2.0 * d * r2)).clamp(-1.0, 1.0));
+            let t = ((-d + r1 + r2) * (d + r1 - r2) * (d - r1 + r2) * (d + r1 + r2)).max(0.0).sqrt();
+            r1 * r1 * a1 + r2 * r2 * a2 - 0.5 * t
+        };
+        let expected_added = |offset: f64, r: f64| {
+            let (r_disc, r_boss) = (25.0, 17.5);
+            let boss_area = std::f64::consts::PI * r_boss * r_boss;
+            let n = 128_u32;
+            let dth = std::f64::consts::FRAC_PI_2 / f64::from(n);
+            let mut sum = 0.0;
+            for i in 0..=n {
+                let th = f64::from(i) * dth;
+                let w = r * (1.0 - cad_geom::det::cos(th));
+                let extra = circle_inter_area(r_disc, r_boss + w, offset) - boss_area;
+                let wt = if i == 0 || i == n {
+                    1.0
+                } else if i % 2 == 1 {
+                    4.0
+                } else {
+                    2.0
+                };
+                sum += wt * extra * r * cad_geom::det::cos(th);
+            }
+            sum * dth / 3.0
+        };
+        for (offset, radius) in [(7.5, 2.0), (7.5, 0.5), (6.5, 2.0)] {
+            let part = on_base(offset);
+            let before = volume(&part);
+            let joint = Vec3::new(17.5, -offset, 15.0);
+            let built = imp::blend(&part, "fillet", Kind::Round(FilletTurn::Mitre), &[joint], &[radius])
+                .unwrap_or_else(|e| panic!("offset {offset} r{radius}: {e:?}"));
+            assert!(built.validity().is_empty(), "offset {offset} r{radius}: {:?}", built.validity());
+            let added = volume(&built) - before;
+            let expected = expected_added(offset, radius);
+            assert!((added - expected).abs() < 1e-3, "offset {offset} r{radius}: added={added:.6} vs expected={expected:.6}");
+            // past the rim, over the trimmed round: outside
+            assert_eq!(built.classify_point(Vec3::new(0.0, -25.05, 15.0 + 0.5 * radius)).unwrap(), crate::PointClass::Outside);
         }
-        let clear = on_base(6.5);
-        let e = imp::blend(&clear, "fillet", Kind::Round(FilletTurn::Mitre), &[Vec3::new(17.5, -6.5, 15.0)], &[2.0]).unwrap_err();
-        let KernelError::TooLarge(text) = &e else { panic!("{e:?}") };
-        // 0.99, solidcore's estimate, as a radius it built the round at
-        assert!(text.contains("it builds at a radius of 0.99 mm"), "{text}");
+    }
+
+    /// #31899: the same boss on a truncated cone, top radius 25, base radius 30 (its wall leans in
+    /// over the top) or 22 (out). A blend of its foot wider than the 1 mm to the rim is trimmed by
+    /// the cone continued past the rim. Each volume is the cone's and the boss's plus, over the
+    /// height `u`, the integral of the circle the blend reaches to as far as it lies over the
+    /// continued cone, less the boss's circle (by quadrature).
+    #[test]
+    fn a_boss_foot_blend_wider_than_the_room_to_a_cones_rim_is_trimmed_by_the_cone() {
+        let on_cone = |radius: f64| {
+            let section = [Vec2::ZERO, Vec2::new(radius, 0.0), Vec2::new(25.0, 15.0), Vec2::new(0.0, 15.0)];
+            let region = Region2 { outer: Loop2::polygon(&section), holes: vec![] };
+            let plane = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z };
+            let cone = crate::revolve(&plane, &[region], Vec2::ZERO, Vec2::Y, std::f64::consts::TAU).unwrap().pop().unwrap();
+            let boss = crate::cylinder(Vec3::new(0.0, -6.5, 15.0), Vec3::new(0.0, 0.0, 1.0), 17.5, 25.0).unwrap();
+            crate::boolean(&cone, &boss, crate::BoolOp::Union).unwrap().unwrap()
+        };
+        let foot = [Vec3::new(17.5, -6.5, 15.0)];
+        // the cone's base radius, the size, the volume with a chamfer and with a round (none: the
+        // round that passes this cone's rim by so little is still refused)
+        let rows = [
+            (30.0, 1.2, 59869.2416, None),
+            (30.0, 1.5, 59913.9686, None),
+            (30.0, 2.0, 60007.0212, Some(59884.1369)),
+            (30.0, 3.0, 60255.7005, Some(59999.5833)),
+            (22.0, 1.2, 50193.2122, Some(50146.8242)),
+            (22.0, 1.5, 50238.6151, Some(50166.3340)),
+            (22.0, 2.0, 50335.1806, Some(50208.2325)),
+            (22.0, 3.0, 50603.8585, Some(50325.9537)),
+        ];
+        for (radius, size, chamfered, rounded) in rows {
+            let body = on_cone(radius);
+            let kinds = [("chamfer", Kind::Chamfer, Some(chamfered)), ("fillet", Kind::Round(FilletTurn::Mitre), rounded)];
+            for (name, kind, want) in kinds {
+                let Some(want) = want else { continue };
+                let built = imp::blend(&body, name, kind, &foot, &[size]).unwrap_or_else(|e| panic!("{name} {size} on {radius}: {e:?}"));
+                assert!(built.validity().is_empty(), "{name} {size} on {radius}: {:?}", built.validity());
+                let got = volume(&built);
+                assert!((got - want).abs() < 1e-3, "{name} {size} on {radius}: {got} vs {want}");
+            }
+        }
     }
 
     /// A fixed-angle chamfer's refusal identifies the edge, limiting top face and first
@@ -1177,6 +1419,110 @@ mod tests {
         }
         let r = imp::sides(&b, &[at], 5.0, crate::ChamferSide::Angle(45f64.to_radians()), false).unwrap();
         assert!(near(volume(&r), 8000.0 - 12.5 * 20.0), "{}", volume(&r));
+    }
+
+    /// The setback corner a point names ([`imp::corner_vertices`]) is the body's vertex nearest
+    /// it, within the pick tolerance, handed on at the vertex's own position in the B-rep; a
+    /// point near no vertex is refused. On a 60 × 40 × 20 box as it is and turned (by the
+    /// rotation of the quaternion (1, 2, 3, 4), whose matrix is 1/30 of integers) and moved, and
+    /// on both held by a kernel that cannot mesh them: the corners come from the B-rep, which
+    /// that kernel's bodies have, not from a mesh, which they do not.
+    #[test]
+    fn a_setback_corner_is_the_nearest_vertex_of_the_brep_at_its_own_position() {
+        use solidcraft_geom::prelude::*;
+        use solidcraft_kernel_api::{BackendError, BackendId, Exported, HeldBody, HeldMesh};
+        #[derive(Debug)]
+        struct Unmeshed(solidcore_record::brep::Brep);
+        impl HeldBody for Unmeshed {
+            fn backend(&self) -> BackendId {
+                BackendId("unmeshed")
+            }
+            fn export(&self) -> std::result::Result<Exported, BackendError> {
+                Ok(Exported { record: self.0.clone(), history: None })
+            }
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+            fn tessellate(&self, _chord: f64, _angle: Option<f64>) -> Option<std::result::Result<HeldMesh, BackendError>> {
+                Some(Err(BackendError::Invalid("this kernel makes no meshes".into())))
+            }
+        }
+        let r = [[-20.0, 4.0, 22.0], [20.0, -10.0, 20.0], [10.0, 28.0, 4.0]].map(|row| row.map(|x| x / 30.0));
+        let t = Vec3::new(5.0, -7.0, 11.0);
+        let turn = |p: Vec3| {
+            let row = |k: usize| r[k][0] * p.x + r[k][1] * p.y + r[k][2] * p.z;
+            Vec3::new(row(0), row(1), row(2)) + t
+        };
+        // Column-major, as `transform_matrix` takes it.
+        let m = [[r[0][0], r[1][0], r[2][0], 0.0], [r[0][1], r[1][1], r[2][1], 0.0], [r[0][2], r[1][2], r[2][2], 0.0], [t.x, t.y, t.z, 1.0]];
+        let plain = box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(60.0, 40.0, 20.0)).unwrap();
+        let turned = crate::transform_matrix(&plain, m).unwrap();
+        let held = |b: &Body| Body::held(std::sync::Arc::new(Unmeshed(b.record().clone())));
+        let unmeshed = held(&plain);
+        assert!(unmeshed.mesh(&crate::MeshTolerance::chord(0.1)).is_err(), "the held box has no mesh");
+        let corners: Vec<Vec3> =
+            [0.0, 60.0].into_iter().flat_map(|x| [0.0, 40.0].into_iter().flat_map(move |y| [0.0, 20.0].map(move |z| Vec3::new(x, y, z)))).collect();
+        let middle = Vec3::new(30.0, 20.0, 10.0);
+        for (what, body, turned) in [
+            ("as it is", plain.clone(), false),
+            ("turned", turned.clone(), true),
+            ("held, as it is", unmeshed, false),
+            ("held, turned", held(&turned), true),
+        ] {
+            let place = |p: Vec3| if turned { turn(p) } else { p };
+            assert_eq!((body.face_count(), body.edge_count(), body.vertex_count()), (6, 12, 8), "{what}");
+            let vertices: Vec<Vec3> = (0..8).map(|v| body.vertex_point(v).unwrap()).collect();
+            // Each corner's own vertex, where the box puts it, and a pick 0.935 mm in from it
+            // (a fortieth of the way to the middle).
+            let want: Vec<[f64; 3]> = corners
+                .iter()
+                .map(|c| {
+                    let v = vertices.iter().copied().min_by(|a, b| a.dist(place(*c)).total_cmp(&b.dist(place(*c)))).unwrap();
+                    assert!(v.dist(place(*c)) < 1e-9, "{what}: the vertex at {c:?} is at {v:?}");
+                    [v.x, v.y, v.z]
+                })
+                .collect();
+            let picks = corners.iter().map(|c| place(*c + (middle - *c) * 0.025));
+            let got = imp::corner_vertices(&body, picks).unwrap_or_else(|e| panic!("{what}: {e}"));
+            let bits = |ps: &[[f64; 3]]| ps.iter().map(|p| p.map(f64::to_bits)).collect::<Vec<_>>();
+            assert_eq!(bits(&got), bits(&want), "{what}: each corner at its vertex's own position");
+            let far = imp::corner_vertices(&body, std::iter::once(place(middle)));
+            assert!(far.as_ref().is_err_and(|e| e.to_string().contains("no corner near the setback point")), "{what}: {far:?}");
+        }
+    }
+
+    /// A vertex that ends no edge names no setback corner ([`imp::corner_vertices`] takes the
+    /// vertices its edges end at, as the mesh it replaced had nodes only there): a box whose top
+    /// face holds a one-vertex loop (as a pole is held) at its middle, (30, 20, 20). A pick there
+    /// is refused, as no edge ends within the pick tolerance; a pick by a corner names it.
+    #[test]
+    fn a_vertex_that_ends_no_edge_names_no_setback_corner() {
+        use solidcore_record::brep::{Loop, Vertex};
+        let mut record = box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(60.0, 40.0, 20.0)).unwrap().record().clone();
+        let on_top = |e: u32| {
+            record
+                .edges
+                .get(e as usize)
+                .is_some_and(|e| e.vertices.iter().all(|&v| record.vertices.get(v as usize).is_some_and(|v| v.point[2] == 20.0)))
+        };
+        let top = (0..record.faces.len())
+            .find(|&f| {
+                record.faces[f].loops.iter().all(|l| match l {
+                    Loop::Edges { edges } => edges.iter().all(|u| on_top(u.edge)),
+                    Loop::Vertex { .. } => false,
+                })
+            })
+            .unwrap();
+        let lone = u32::try_from(record.vertices.len()).unwrap();
+        record.vertices.push(Vertex { point: [30.0, 20.0, 20.0], tolerance: 1e-7 });
+        record.faces[top].loops.push(Loop::Vertex { vertex: lone });
+        let body = Body::from_record(record).unwrap();
+        assert_eq!((body.face_count(), body.edge_count(), body.vertex_count()), (6, 12, 9));
+        assert_eq!(body.vertex_point(lone as usize), Some(Vec3::new(30.0, 20.0, 20.0)));
+        let middle = imp::corner_vertices(&body, std::iter::once(Vec3::new(30.0, 20.0, 20.5)));
+        assert!(middle.as_ref().is_err_and(|e| e.to_string().contains("no corner near the setback point")), "{middle:?}");
+        let corner = imp::corner_vertices(&body, std::iter::once(Vec3::new(59.5, 39.5, 19.5))).unwrap();
+        assert_eq!(corner, [[60.0, 40.0, 20.0]]);
     }
 
     /// The ladder's 08/006: a 2 mm chamfer of a cylinder's top rim. SMLib's cone and rail lie some

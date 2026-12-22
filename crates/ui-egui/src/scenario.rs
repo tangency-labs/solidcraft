@@ -86,8 +86,8 @@ fn scratch_dir() -> PathBuf {
     d
 }
 
-/// Buttons pinned around a scrolling page (Preferences, a dialog, the sketch palette): a step
-/// clicks them where they are, without scrolling the page under them.
+/// Buttons pinned around a scrolling page (Preferences, a dialog, the sketch palette, the drawing
+/// panel): a step clicks them where they are, without scrolling the page under them.
 const PAGE_CHROME: &[&str] = &[
     "prefs:ok",
     "prefs:apply",
@@ -100,16 +100,29 @@ const PAGE_CHROME: &[&str] = &[
     "sketch_palette:cancel",
     "sketch_palette:look_at",
     "sketch_palette:slice",
+    "drawing:settings:close",
+    "drawing:settings:resize",
 ];
+
+/// Handles drawn inside a scrolling area, by the start of their name, with the area's published
+/// name: a click on one scrolled out of its area scrolls it into view first.
+const SCROLLED_HANDLES: &[(&str, &str)] = &[("sketch_palette:", PALETTE_OPTIONS), ("drawing:settings:", "drawing:panel:body")];
+const PALETTE_OPTIONS: &str = "sketch_palette:options";
 
 /// The sketch palette's options area, when `at` lies in the options content scrolled out of it
 /// (under its pinned footer, or above the area). A point within the scrolled-out content's height
 /// above or below the visible area is taken for an option; accessibility bounds and handles are
 /// not clipped, so such an option may lie outside the palette's card.
 fn palette_options_hiding(at: egui::Pos2) -> Option<egui::Rect> {
-    rect_of("sketch_palette:options").filter(|body| {
-        let scroll = count_of("sketch_palette:options:scroll_y").unwrap_or(0.0);
-        let below = count_of("sketch_palette:options:content_height").unwrap_or(0.0) - scroll - f64::from(body.height());
+    scrolled_out_of(PALETTE_OPTIONS, at)
+}
+
+/// The scrolling area published as `area` (its rect, `:scroll_y` and `:content_height`), when `at`
+/// lies in the content scrolled out of it: within the scrolled-out height above or below what shows.
+fn scrolled_out_of(area: &str, at: egui::Pos2) -> Option<egui::Rect> {
+    rect_of(area).filter(|body| {
+        let scroll = count_of(&format!("{area}:scroll_y")).unwrap_or(0.0);
+        let below = count_of(&format!("{area}:content_height")).unwrap_or(0.0) - scroll - f64::from(body.height());
         let (y, top, bottom) = (f64::from(at.y), f64::from(body.top()), f64::from(body.bottom()));
         (y < top && scroll > 0.5 && y >= top - scroll) || (y > bottom && below > 0.5 && y <= bottom + below)
     })
@@ -170,10 +183,16 @@ pub struct Harness {
     pub output: egui::PlatformOutput,
     /// Every URL a frame asked the platform to open, until [`Harness::take_opened`].
     pub opened: Vec<String>,
+    /// How long the last frame lets the window rest before the next one.
+    #[cfg(test)]
+    repaint_delay: std::time::Duration,
     /// The last frame's painted shapes.
     pub shapes: Vec<egui::epaint::ClippedShape>,
     /// The last frame's `raw.events` as seen inside the pass before `end_pass` clears them.
     pub last_raw_events: Vec<egui::Event>,
+    /// Every texture the frames have uploaded (the font atlas, icons), for [`Harness::picture`].
+    #[cfg(test)]
+    textures: std::collections::HashMap<egui::TextureId, egui::ColorImage>,
     /// Files the scenario saves and opens live here; file pickers answer from it.
     pub dir: PathBuf,
     /// The file the next Open picker returns (a `choose_file` step).
@@ -181,6 +200,8 @@ pub struct Harness {
     /// The app's request queue, opened by the first queued request.
     queue: Option<std::sync::mpsc::Sender<ControlRequest>>,
     time: f64,
+    /// How long each frame takes, in seconds: 1/60, or more to stand for a slow window.
+    pub frame_seconds: f64,
     size: egui::Vec2,
     /// The pixels per point of the screen the window is on, as the platform reports it for each
     /// screen (none: not reported, and egui takes 1).
@@ -212,13 +233,28 @@ impl Drop for Harness {
     }
 }
 
+/// A new app as the harness runs one, at its start and after a restart: test-owned like the import
+/// cache, so no frame reads the developer's own My Library folder. Boxed, as the harness holds it.
+fn new_app() -> Box<SolveApp> {
+    let mut app = Box::new(SolveApp::new(Session::default(), Services::default()));
+    app.preferences.my_library_folder.clear();
+    // Nor does a frame read the developer's own opt-out: a scenario starts with statistics as a
+    // user who set nothing has them (#34469).
+    #[cfg(feature = "usage-stats")]
+    #[cfg(feature = "usage-stats")]
+    {
+        app.usage.env_off = false;
+    }
+    app
+}
+
 impl Harness {
     pub fn new() -> Harness {
         // Test-owned reuse store: never the developer's per-user data folder.
         solidcraft_engine::use_import_cache_dir(std::env::temp_dir().join(format!("solidcraft-scenario-imports-{}", std::process::id())));
         solidcraft_ui_text::pin_system_language();
         let mut h = Harness {
-            app: Box::new(SolveApp::new(Session::default(), Services::default())),
+            app: new_app(),
             ctx: {
                 let ctx = egui::Context::default();
                 crate::fonts::setup_bundled_fonts(&ctx);
@@ -226,12 +262,17 @@ impl Harness {
             },
             output: Default::default(),
             opened: Vec::new(),
+            #[cfg(test)]
+            repaint_delay: std::time::Duration::MAX,
             shapes: Vec::new(),
             last_raw_events: Vec::new(),
+            #[cfg(test)]
+            textures: std::collections::HashMap::new(),
             dir: scratch_dir(),
             next_file: Rc::new(RefCell::new(None)),
             queue: None,
             time: 0.0,
+            frame_seconds: 1.0 / 60.0,
             size: egui::vec2(1600.0, 1000.0),
             screen_scale: None,
             window_unfocused: false,
@@ -244,6 +285,10 @@ impl Harness {
         // do. No test here is about the time limit; the engine's and the runtime's tests are.
         #[cfg(test)]
         h.app.session.plugin_state.set_time_limit_clock_stopped(true);
+        // Test-owned plugins folder, empty until a test fills it: never the plugins the developer
+        // has installed, which would join every test's Plugins menu, ribbon and panels. A test
+        // with plugins of its own names their folder (`use_plugins_dir`).
+        h.app.session.plugin_state.plugins_dir = Some(h.dir.join("plugins"));
         WIDTHS.with(|m| m.borrow_mut().clear());
         h.install();
         h.ctx.enable_accesskit();
@@ -281,7 +326,7 @@ impl Harness {
     /// frames can take longer than the message's six seconds, and the message a step posted would
     /// be gone before the next step checks it. On the harness clock it lasts 360 frames.
     fn tick(&mut self) {
-        self.time = self.time.max(self.ctx.input(|i| i.time)) + 1.0 / 60.0;
+        self.time = self.time.max(self.ctx.input(|i| i.time)) + self.frame_seconds;
         self.stamp_status_clock();
     }
 
@@ -331,7 +376,8 @@ impl Harness {
         self.run_raw(raw);
     }
 
-    /// Run one frame of prepared input.
+    /// Lay out and draw one frame from `raw`, and keep what it gives: its output, the URLs it
+    /// opened, and its shapes and textures for [`Harness::picture`].
     fn run_raw(&mut self, raw: egui::RawInput) {
         let app = &mut self.app;
         let mut last_raw_events = Vec::new();
@@ -341,14 +387,29 @@ impl Harness {
             last_raw_events = ui.ctx().input(|i| i.raw.events.clone());
         });
         self.last_raw_events = last_raw_events;
-        // Nothing is painted: drop the frame's texture changes.
+        // Nothing is painted: drop the frame's texture changes, which tests keep for pictures.
+        #[cfg(test)]
+        crate::ui_kit::test_textures_update(&mut self.textures, &out.textures_delta);
         out.textures_delta.clear();
         self.opened.extend(out.platform_output.commands.iter().filter_map(|c| match c {
             egui::OutputCommand::OpenUrl(u) => Some(u.url.clone()),
             _ => None,
         }));
         self.output = out.platform_output;
+        #[cfg(test)]
+        {
+            self.repaint_delay = out.viewport_output.get(&egui::ViewportId::ROOT).map_or(std::time::Duration::MAX, |v| v.repaint_delay);
+        }
         self.shapes = out.shapes;
+    }
+
+    /// The last frame as a picture of the whole window, drawn on the CPU: the rect egui laid it
+    /// out in, in UI points, at its pixels per point. The 3D view is drawn on the GPU, so it shows
+    /// as its backdrop.
+    #[cfg(test)]
+    pub fn picture(&self) -> image::RgbaImage {
+        let window = self.ctx.input(|i| i.viewport_rect());
+        crate::ui_kit::test_raster(&self.ctx, self.shapes.clone(), self.ctx.pixels_per_point(), window, &self.textures)
     }
 
     /// The URLs opened since the last call.
@@ -390,8 +451,13 @@ impl Harness {
             || self.app.stand_up_later.is_some()
             || self.app.op_check.busy()
             || crate::pattern_skip::busy(&self.app)
+            // The face names the pointer's or a pick's light waits for.
+            || crate::timeline::naming_at_work()
             || !crate::drawing_jobs::idle(&self.app)
             || crate::drawing_workspace::drawing_settings::looking(&self.app)
+            // The Form's workers: an answer (the source curves' "Updating preview…" line, a tool's
+            // preview) moves the card's rows under a click.
+            || crate::forms_prototype::workers_busy(&self.app)
             // A step solving, unless the study plays on (a looping study never ends).
             || (crate::motion_study_job::solving(&self.app).is_some() && !crate::dialogs_motion::playing(&self.app))
     }
@@ -400,6 +466,20 @@ impl Harness {
         for _ in 0..n {
             self.frame();
         }
+    }
+
+    /// Leaves the window alone for `seconds` after a frame: draws the frames it asks for when they
+    /// are due, as the event loop does, each taking `draw` seconds. Returns how many it drew.
+    #[cfg(test)]
+    pub fn frames_at_rest(&mut self, seconds: f64, draw: f64) -> usize {
+        let until = self.time + seconds;
+        let mut drawn = 0;
+        while self.time < until {
+            self.frame();
+            drawn += 1;
+            self.time = (self.time + draw + self.repaint_delay.as_secs_f64()).min(until);
+        }
+        drawn
     }
 
     /// `n` frames, each drawn once the dialog's preview worker has answered: what they show does
@@ -439,13 +519,7 @@ impl Harness {
     /// last seen at `at`.
     pub fn drag_files(&mut self, at: egui::Pos2, hovered: Vec<egui::HoveredFile>, dropped: Vec<egui::DroppedFileHandle>) {
         let raw = egui::RawInput { hovered_files: hovered, dropped_files: dropped, ..self.input(vec![egui::Event::PointerMoved(at)]) };
-        let app = &mut self.app;
-        let mut out = self.ctx.run_ui(raw, |ui| {
-            app.logic(ui.ctx());
-            app.ui(ui);
-        });
-        out.textures_delta.clear();
-        self.output = out.platform_output;
+        self.run_raw(raw);
     }
 
     /// Frames until the queued input is used up (and the view has settled).
@@ -556,6 +630,9 @@ impl Harness {
             // The sketch palette's options scroll the same way (see `palette_options_hiding`). Any
             // other widget in that band (the card's own header, or another card) only scrolls the
             // options to their end before it is clicked.
+            if self.ctx.layer_id_at(at).is_some_and(|layer| matches!(layer.order, egui::Order::Foreground | egui::Order::Tooltip)) {
+                return Ok(point);
+            }
             let palette = || palette_options_hiding(at);
             let page = if self.app.prefs_window.shell.open {
                 rect_of("prefs:page_body")
@@ -590,19 +667,64 @@ impl Harness {
         Err(format!("widget `{text}` could not be revealed in its page"))
     }
 
+    /// A `dialog:` handle's point, scrolled into the card's body first, as a person scrolls to
+    /// a row below what the card shows (the unclipped centre of a choice or button handle, or a
+    /// field's rect when its handle is not published while it is scrolled out). A point in a
+    /// popup layer (a menu, a choice's list) is the popup's and is not scrolled to.
+    fn reveal_dialog_handle(&mut self, v: &Value) -> Result<[f64; 2], String> {
+        let Some(name) = v.get("handle").and_then(Value::as_str).filter(|name| name.starts_with("dialog:")) else {
+            return self.reveal_scrolled_handle(v);
+        };
+        let own = name.strip_prefix("dialog:").unwrap_or_default();
+        if PAGE_CHROME.contains(&name) || own.starts_with("widget:") || own.starts_with("body:") || self.app.dialog.is_none() {
+            return self.reveal_scrolled_handle(v);
+        }
+        for _ in 0..32 {
+            let field = rect_of(&format!("dialog:widget:{own}")).map(|rect| rect.center());
+            let at = match (self.at(v), field) {
+                (Ok(point), _) => egui::pos2(point[0] as f32, point[1] as f32),
+                (Err(_), Some(centre)) => centre,
+                (Err(e), None) => return Err(e),
+            };
+            let shown = self.at(v).ok();
+            let Some(body) = rect_of("dialog:body:viewport").filter(|body| body.x_range().contains(at.x)) else {
+                return shown.ok_or_else(|| format!("handle `{name}` is not shown"));
+            };
+            let popup = self.ctx.layer_id_at(at).is_some_and(|layer| matches!(layer.order, egui::Order::Foreground | egui::Order::Tooltip));
+            let chrome = PAGE_CHROME.iter().any(|key| handle_at(key) == Some(at));
+            let (scroll, content) = (count_of("dialog:body:scroll_y").unwrap_or(0.0), count_of("dialog:body:content_height").unwrap_or(0.0));
+            let more_above = scroll > 0.5;
+            let more_below = scroll + f64::from(body.height()) < content - 0.5;
+            let hidden = (at.y < body.top() && more_above) || (at.y > body.bottom() && more_below);
+            if popup || chrome || !hidden {
+                return shown.ok_or_else(|| format!("handle `{name}` is not shown"));
+            }
+            self.call("ui.scroll", json!({"x":body.center().x,"y":body.center().y,"delta":if at.y < body.top() {100} else {-100}}));
+            for _ in 0..120 {
+                if self.ctx.input(|input| !input.is_scrolling()) {
+                    break;
+                }
+                self.frame();
+            }
+        }
+        Err(format!("handle `{name}` could not be scrolled into the dialog's body"))
+    }
+
     /// A step's point; a sketch palette handle scrolled out of the palette's options
     /// area (below the navigator the column is shorter, so its last options sit under the pinned
     /// footer) is first scrolled into view with wheel input, as a person scrolls to an option
-    /// before clicking it, like a `widget` step does.
-    fn reveal_palette_handle(&mut self, v: &Value) -> Result<[f64; 2], String> {
-        let Some(name) = v.get("handle").and_then(Value::as_str).filter(|name| name.starts_with("sketch_palette:")) else { return self.at(v) };
-        if PAGE_CHROME.contains(&name) {
-            return self.at(v);
-        }
+    /// before clicking it, like a `widget` step does. So is a Sheet Settings handle scrolled out of
+    /// the drawing panel's body (its last rows lie below what a small window shows); an option in
+    /// a menu open over that panel is clicked where it is.
+    fn reveal_scrolled_handle(&mut self, v: &Value) -> Result<[f64; 2], String> {
+        let named = v.get("handle").and_then(Value::as_str);
+        let scrolled = named.and_then(|name| SCROLLED_HANDLES.iter().find(|(start, _)| name.starts_with(start)).map(|(_, area)| (name, *area)));
+        let Some((name, area)) = scrolled.filter(|(name, _)| !PAGE_CHROME.contains(name)) else { return self.at(v) };
         for _ in 0..32 {
             let point = self.at(v)?;
             let at = egui::pos2(point[0] as f32, point[1] as f32);
-            let Some(body) = palette_options_hiding(at).filter(|body| body.x_range().contains(at.x)) else { return Ok(point) };
+            let in_menu = area != PALETTE_OPTIONS && crate::ui_kit::Menu::contains_point(&self.ctx, at);
+            let Some(body) = scrolled_out_of(area, at).filter(|body| !in_menu && body.x_range().contains(at.x)) else { return Ok(point) };
             self.call("ui.scroll", json!({"x":body.center().x,"y":body.center().y,"delta":if at.y < body.top() {100} else {-100}}));
             // Follow the wheel's actual smoothing, rather than clicking its moving content.
             for _ in 0..120 {
@@ -612,7 +734,7 @@ impl Harness {
                 self.frame();
             }
         }
-        Err(format!("handle `{name}` could not be scrolled into the sketch palette's options"))
+        Err(format!("handle `{name}` could not be scrolled into view in `{area}`"))
     }
 
     /// Centres of the visible widgets whose label or value is `text`, with click targets first.
@@ -710,9 +832,14 @@ impl Harness {
             } else if let Some(t) = s.get("text").and_then(Value::as_str) {
                 self.call("ui.text", json!({ "text": t }))
             } else if let Some(at) = s.get("click") {
-                let [x, y] = self.reveal_palette_handle(at)?;
+                let [x, y] = self.reveal_dialog_handle(at)?;
                 // Hover first, as a hand does.
                 self.call("ui.move", json!({"x": x, "y": y}));
+                let [x, y] = if at.get("handle").and_then(Value::as_str).is_some_and(|name| name.starts_with("dialog:")) {
+                    self.reveal_dialog_handle(at).unwrap_or([x, y])
+                } else {
+                    [x, y]
+                };
                 let mut p = json!({"x": x, "y": y, "double": flag("double"), "shift": flag("shift"), "ctrl": flag("ctrl"), "alt": flag("alt")});
                 if let Some(b) = s.get("button") {
                     p["button"] = b.clone();
@@ -833,7 +960,7 @@ impl Harness {
                         self.frames(1);
                     }
                 }
-                let mut old = std::mem::replace(&mut *self.app, SolveApp::new(Session::default(), Services::default()));
+                let mut old = std::mem::replace(&mut self.app, new_app());
                 if how == "close" {
                     crate::recovery_ui::close(&mut old);
                     // The desktop saves its settings on close and loads them on the next start.
@@ -1436,14 +1563,45 @@ pub fn check(h: &mut Harness, e: &Value) -> Result<(), String> {
 #[path = "scenario_publication_tests.rs"]
 mod publication_tests;
 
-/// Writes `bytes` to an image file of its own for a test and returns its path: an image is given
-/// to `canvas.insert` and `canvas.decal` as a file, never as text.
+/// Writes `bytes` to an image file for a test and returns its path: an image is given to
+/// `canvas.insert` and `canvas.decal` as a file, never as text. The file is named for its bytes, in
+/// one folder every test process shares: the same picture is one file however many tests use it,
+/// and a test run no longer leaves a folder of its own per test process in the temporary folder.
 #[cfg(test)]
 pub(crate) fn image_file(bytes: &[u8]) -> String {
+    use std::hash::{Hash, Hasher};
     static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    let dir = std::env::temp_dir().join(format!("solidcraft-ui-test-images-{}", std::process::id()));
+    let mut hasher = std::hash::DefaultHasher::new();
+    bytes.hash(&mut hasher);
+    let name = format!("{:016x}-{}", hasher.finish(), bytes.len());
+    // Long names (`vfs::temp_dir`), which a path scope takes where a short (8.3) one is refused.
+    let dir = solidcraft_engine::io::vfs::temp_dir().join("solidcraft-ui-test-images");
     std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join(format!("{}.img", NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
-    std::fs::write(&path, bytes).unwrap();
+    let path = dir.join(format!("{name}.img"));
+    let in_place = || std::fs::read(&path).is_ok_and(|kept| kept == bytes);
+    if !in_place() {
+        // Written beside it and moved into place, so a test in another process reading the same
+        // picture never sees half a file; one put in place by another process meanwhile stays. A
+        // virus scanner can hold the new file for a moment: a few tries before giving up.
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let part = dir.join(format!("{name}.{}-{n}.part", std::process::id()));
+        std::fs::write(&part, bytes).unwrap();
+        let mut failed = None;
+        for _ in 0..20 {
+            failed = match std::fs::rename(&part, &path) {
+                Ok(()) => None,
+                Err(_) if in_place() => None,
+                Err(e) => Some(e),
+            };
+            if failed.is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let _ = std::fs::remove_file(&part);
+        if let Some(e) = failed {
+            panic!("test image {}: {e}", path.display());
+        }
+    }
     path.to_string_lossy().into_owned()
 }

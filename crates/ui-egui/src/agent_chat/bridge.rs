@@ -31,7 +31,7 @@ use super::agents;
 use super::backend::ToolStatus;
 use super::context::Context as Chips;
 use super::{
-    AgentChat, Item, MAX_PENDING, MAX_PROMPT, Pending, State, cancel, cancel_on, configured_allow_paths, decline_all, decline_all_on, end_turn,
+    AgentChat, Item, MAX_PENDING, MAX_PROMPT, Pending, State, bridge_allow_paths, cancel, cancel_on, decline_all, decline_all_on, end_turn,
     end_turn_on, shown, start_turn_with_on,
 };
 use crate::SolveApp;
@@ -618,6 +618,7 @@ pub(crate) fn send(app: &mut SolveApp, ctx: &egui::Context, q: AssistantSend) ->
     };
     let connect = matches!(planned, Plan::Connect);
     let target_tab = (tab.active || shared).then_some(tab.tab_id);
+    super::sync_all_instructions(app);
     let at = with_chat(app, tab, shared, |chat, session| place(chat, session, target_tab, &planned, prompt)).ok_or_else(gone)?;
     if connect {
         if tab.active || shared {
@@ -749,6 +750,7 @@ fn clear_conversation(
         chat.state = Some(State::Starting);
         if let Some(b) = chat.backend.as_mut() {
             b.set_instructions(instructions);
+            chat.synced_instructions = Some(instructions.to_owned());
             b.set_allow_paths(allow_paths);
             b.new_session();
         }
@@ -774,7 +776,7 @@ pub(crate) fn reset(app: &mut SolveApp, q: AssistantReset) -> Result<Value, Stri
         Some(wanted) => Some(resolve_agent(&entries, wanted)?.id.clone()),
         None => None,
     };
-    let allow_paths = configured_allow_paths(&app.preferences.agent_allowed_paths);
+    let allow_paths = bridge_allow_paths(&app.preferences.agent_allowed_paths);
     let instructions = app.preferences.agent_instructions.clone();
     let default_agent = app.preferences.agent_default.clone();
     if tab.active || shared {
@@ -1141,7 +1143,7 @@ mod tests {
     }
 
     fn scratch(name: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("solidcraft-bridge-{name}-{}", std::process::id()));
+        let dir = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-bridge-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("the scratch folder is made");
         dir

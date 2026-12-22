@@ -87,12 +87,31 @@ body's colour and each face's own colour, but without the bodies' names, and IGE
 named and in its colour, as cadmpeg's IGES writer writes no assemblies. The reply's warnings say what
 the file leaves out.
 
+When you insert a STEP assembly with `file.insert_step`, the file becomes a component in the
+design. Exporting the whole design adds a level above that component. To keep the same assembly
+depth across repeated imports and exports, call `file.export_step` with
+`{"path": "assembly.step", "structure": "component"}`. This writes the component as the root,
+keeping the placements and shared parts inside it. The design must have just one top-level
+occurrence, with no rotation or translation, and no bodies outside it. Omit `bodies`, face names,
+named selections and PMI for this export. It writes every body of the component, so with
+`visible_only` it is refused while a body is hidden.
+
+To let another CAD program pick each body as a separate part, call `file.export_step` with
+`{"path": "parts.step", "structure": "products"}`. Each placed body becomes a product with
+the body's name and colour, directly under one assembly. Add `"bodies": ["Alpha", "Gamma"]`
+to include only those bodies. This also works for designs with no components, which normally
+export as a single product. For face names or semantic PMI, omit `structure` and use a flat export.
+
 To export a [sketch](sketching.md) with real circles, arcs, and lines, right-click the sketch
 in the **Browser** and choose **Export DXF…** (`sketch.export_dxf`). These become DXF
 `CIRCLE`, `ARC`, and `LINE` entities; a rectangle is four `LINE` entities. Other curves, such as
 splines, are written as short straight `LINE` segments, and construction curves are left out.
 A sketch with nothing else to write is not saved: the export says so instead of making an
 empty file.
+To export one flat face of a body, for laser cutting for example, right-click the face in the
+canvas and choose **Export Face as DXF…** (`file.export_face_dxf`). The file holds the face's
+outline and its holes at real size in millimetres, seen from outside the body, and no sketch is
+added to the design. Curved faces, surface bodies and mesh bodies do not offer it.
 **File → Export Current View as DXF…** instead writes a projected drawing made of straight
 segments, so circles and arcs become segmented curves. See
 [view DXF export](https://github.com/tangency-labs/solidcraft/blob/main/docs/view-dxf.md)
@@ -137,6 +156,16 @@ on a layer named after the folder's path: a body in the folder Rails inside the 
 on the layer `Frame/Rails`. A body in no folder is on no layer. When you insert or open a STEP
 file, each body on a layer goes into a folder of that name in its component's Bodies folder, and
 a `/` in the name nests the folders, so an exported design comes back with the same folders.
+
+Physical materials travel through STEP too, as the CAx Implementor Forum's recommended practice
+for material identification and density writes them: a STEP export states each body's material
+by name and density, unless it is the Default material. When you insert or open a STEP file that
+states a body's material this way, the body gets it: the built-in material when the name and
+density are a built-in's, otherwise a material of this design with the file's name and density
+(made once; when the name is taken by a material of another density, it is followed by
+`(imported 1)`). A file that names a material without a density gets it only if the design has
+a material of that name. A file that gives the material in another way (for example as a product
+the part is made from) comes in with the Default material, as before.
 
 A glTF file (`.glb`, or `.gltf` with the `.bin` files it names in the same folder) comes in the
 same way: its nodes become nested components, a mesh placed several times is one component with
@@ -207,6 +236,13 @@ known slicers only, found in the usual program folders and on `PATH`. It falls b
 with a `slicer`, which sends without a dialog. They can start only the slicers in the
 list and programs you added under **Custom…**; any other program path is refused, and an AI agent's
 request to save a mesh or send it to a slicer asks first and names the slicer.
+
+**The Linux Flatpak can't open slicers installed on your computer.** It runs in a sandbox, and a
+program added with **Custom…** is started inside that sandbox too. An AppImage slicer doesn't open
+there, because the sandbox has no FUSE, even though SolidCraft says the file was sent
+([#30786](https://github.com/tangency-labs/solidcraft/issues/30786)). Save the file with
+**File → Export 3MF…** instead, and open it from your slicer. Export 3MF saves each body as it
+lies, not turned onto its print face (below), so orient those bodies in the slicer.
 
 A body can have a **print face**: the flat face it should lie on in the slicer. Select the face
 and press **Ctrl+B** (or **Print Face** in the face's right-click menu); press it again to clear
@@ -293,9 +329,22 @@ Scripts and agents use `file.apps` (the apps you added, and whether each program
 milliseconds). The optional `name` sets the file name without extension, with the same validation
 as Send to Slicer. Design copies still add a fresh `-v<N>`; `copy_to` uses the design name instead.
 They can start only an app you added: there is no command that adds a program, and a
-program path is refused as `target`. The reply carries the `command` that was started with its
-real values, and with `wait` the app's `exit_code`. An agent's request asks first and shows the
-command the app would start.
+program path is refused as `target`. An agent's request asks first and shows the command the app
+would start. The reply can include the full `command` even if the program failed to start.
+
+For example, if you added an STL checker called **Plate check**, select the bodies and call
+`file.send_to_app` with `{"target":"Plate check","format":"stl","wait":3000}`. SolidCraft waits up
+to three seconds. The default is `0` (return immediately) and the most you can ask for is `10000` ms.
+
+Check `app_error` first. It reports a failure to start, a non-zero exit code or a program stopped
+without an exit code. If the wait runs out, SolidCraft leaves the program running and omits
+`exited` and `exit_code`.
+
+These fields describe the process SolidCraft started. If you selected the checker executable
+itself and it returns zero on success, proceed only with `exited: true` and `exit_code: 0`.
+On macOS, selecting an `.app` bundle starts `open -a`. Its exit code tells you whether the
+launcher succeeded. The checker may still be running. Read the result for this export from
+the checker or select its executable directly.
 
 Closed meshes can be rebuilt as solids with the `mesh.convert` command (command palette,
 scripts and the control channel): a mesh with a constant cross-section as analytic planar and
@@ -476,6 +525,11 @@ file as a `.sc`, byte for byte: any of them may hold bodies, components, links t
 `.scprt` or `.scasm` files, and drawings, and renaming one to another loses nothing. **Save As**
 offers all three; it starts on the type of the file open.
 
+Each kind opens at its own starting point, and so do **New Part** and **New Assembly**: a `.scasm`
+opens in Assemble mode, a `.scprt` in modelling on the Model tab, each with the Browser in front,
+and a `.scdwg` on its drawing's sheet. A `.sc` opens as it always has. The starting point locks
+nothing: **Finish** leaves Assemble mode as usual, and every command works in every kind of file.
+
 A `.scdwg` drawing file keeps one drawing beside the part or assembly it draws, and names that file
 relative to its own folder. Opening it (File > Open, a double-click, dragging it in, `solidcraft
 bracket.scdwg` or `doc.open`) opens the design it draws, in the tab that already has it open if there
@@ -575,6 +629,36 @@ selections apart, such as `Bracket-71b989e9a18bb966.3mf`. The control channel se
 `ui.prefs {"slicer_file_name": "{design}-{body}"}`. A script names the file itself, with the
 `name` of `file.send_to_slicer`; the preference does not apply to it.
 
+## Also save as STL, 3MF or STEP
+
+Each design can keep STL, 3MF or STEP copies of itself next to its file. **File → Design
+Properties…** has three checkboxes, **Also save as STL**, **Also save as 3MF** and **Also save as
+STEP**. The choice is per design: it is saved in the design file, so it travels with the design
+and other designs are not affected. A design starts with all three off, and designs saved before
+this option existed open with them off.
+
+With one ticked, each time that design is saved to its file (Save, Save As or Save All) SolidCraft
+also exports the whole design in that format to the same folder with the same name: saving
+`Bracket.sc` also writes `Bracket.stl`, `Bracket.3mf` or `Bracket.step`. Each file is what **File →
+Export** writes with nothing selected and its default options; STEP uses the cadmpeg writer while
+**Export STEP and IGES with cadmpeg** is on.
+
+- **A file already there with that name is overwritten.** Each is written to a temporary file
+  first and then replaces the old one in one step, so a failed export never leaves a half-written
+  file in its place.
+- **The save never waits for the exports.** They are written after the design file, in the
+  background. If one fails, the design is still saved, and the status line and Messages name the
+  format and the reason.
+- **Only explicit saves write them.** A design that has never been saved has no file to put them
+  beside, and autosave keeps only its recovery copy, so neither writes any. A design with no
+  bodies writes none either. Files go only to the design's own folder on this computer, never to
+  a network location.
+
+Scripts and agents set the choice with `document.metadata.set {"key": "also_export", "value":
+["stl", "step"]}` (an empty list turns it off). `file.save` and `file.save_as` follow it, and take
+`also_export` to choose for one save (`[]` for none); the reply's `also_exported` lists each file
+and any error.
+
 ## Default folders
 
 **Preferences → Design → Folders** sets where the save dialogs open. Both settings are empty by
@@ -591,6 +675,9 @@ Type a folder or choose one with **Browse…**. **Clear** empties the setting. A
 exists is ignored, and the dialog opens in the folder you used last. The web app saves through the
 browser, so it has no folder settings. The control channel sets them with
 `ui.prefs {"designs_folder": "/home/sam/Designs", "exports_folder": "/home/sam/Prints"}`.
+
+When **Save As** can't write to the folder you chose, the message names another one to try: your
+Designs folder, or your home folder. SolidCraft doesn't remember the folder that refused the save.
 
 ## Design properties
 
@@ -649,9 +736,22 @@ none, and is saved exactly as before:
   or nested more than 32 levels deep, and more than 256 keys or 256 KiB in all. Binary data
   belongs in a file next to the design.
 
-Design properties are first saved in format 21. Inserting or linking another design doesn't
-copy its properties; Save As keeps them. A command script of the design
+Design properties are first saved in format 21. A command script of the design
 (`timeline.export_script`) sets them in one step.
+
+Properties go with the design, other tools' keys included, so a PDM or PLM that keeps its link to
+a design under its own key can find it again:
+
+- **Save As** keeps them all.
+- **Inserting a design as a linked component** gives the component the design's properties, and
+  **Update Links** refreshes them when the design changes. A value typed for the component in the
+  assembly stays while it differs from the design's. Once the design has the same value, the
+  component follows the design again.
+- **Package** keeps the assembly's properties and each component's, with history and without it.
+
+Files a plugin keeps in the design (`storage@0.1`, see the plugins guide) work differently: Save
+As and Package with history keep the assembly's own, Package without history leaves them out and
+says so in its reply, and a linked design's files stay in that design's file.
 
 ## Designs in shared or synced folders
 
@@ -672,13 +772,21 @@ Drive) can be open on two computers at once. The desktop app watches for two wri
   opens. `file.locks {folder, prune_stale?}` lists the lock files directly in a folder with their
   owner and status (`live`, `stale` with its reason, or `unknown` for another computer's or
   user's); with `prune_stale: true` it deletes the stale ones only.
+- **Read-only on disk.** A design whose file is read-only on disk (a PDM marks a checked-in file
+  that way: no write permission on Linux and macOS, the read-only attribute on Windows) opens
+  read-only, the same as **Open Read-Only** and `solidcraft --read-only`, and SolidCraft says
+  why. Save asks for a new file, and nothing replaces the read-only one. If the file becomes
+  read-only after you opened it, Save stops before writing anything and says so: use **Save As**
+  to keep your changes in another file.
 - **Changed on disk.** If a sync service changes only the file's modification time, SolidCraft
   checks the contents and saves normally when they match. If another program edits the file,
   Save offers **Save a Copy** (the default), **Overwrite** and **Cancel**.
 
 Scripts, the CLI and the control channel never get these questions. `doc.open` opens the design
-and reports `open_elsewhere` in its result (`read_only: true` opens it read-only), and `file.save`
-over a file that changed on disk fails with an error until it is given `overwrite: true`.
+and reports `open_elsewhere` in its result (`read_only: true` opens it read-only; a file that is
+read-only on disk opens read-only too, with `read_only_on_disk: true` in the result), and
+`file.save` over a file that changed on disk fails with an error until it is given
+`overwrite: true`. `file.save` and `file.save_as` never replace a file that is read-only on disk.
 
 `solidcraft-cli run SCRIPT --save FILE` still saves when a fresh lock shows the design is open
 in another SolidCraft window. It prints a warning to standard error, even with `--quiet`.
@@ -799,10 +907,16 @@ unselected region or removes a selected one without making a duplicate row.
 Shift-click follows the shared selection setting: when Shift is set to add only,
 it adds an unselected region and leaves a selected region in the list.
 
-The tolerance slider adjusts all selected regions together. Newly added
+By default, the tolerance slider adjusts all selected regions together. Newly added
 regions inherit the current tolerance. Selecting a row or its numbered marker in the card highlights that
 region without changing the tolerance or the slider's shared scope.
-To adjust the shared tolerance from the image, tick **Adjust tolerance with
+
+Turn on **Set tolerance per region** to adjust one region at a time. Select a row
+and check the region number next to the slider. Each additional region starts
+at 20%. Turn the option off to apply the active region's value to all selected
+regions. The next time you open the card, the slider is shared again.
+
+To adjust the same value as the slider from the image, tick **Adjust tolerance with
 Alt/Option + wheel** in Trace Region. With a region selected, turn the wheel
 slowly for 0.01 percentage-point steps, or faster for larger changes. The
 setting is remembered. It starts off, so Alt/Option + wheel zooms as usual.

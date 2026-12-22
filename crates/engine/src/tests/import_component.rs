@@ -37,12 +37,16 @@ fn rig_file(dir: &std::path::Path) -> String {
     let beam = box_solid(Vec3::ZERO, Vec3::new(20.0, 4.0, 4.0)).unwrap();
     let pin = box_solid(Vec3::ZERO, Vec3::new(2.0, 2.0, 10.0)).unwrap();
     let part = |name: &str, body| ExportProduct {
+        part_number: String::new(),
+        revision: String::new(),
         name: name.into(),
         bodies: vec![ExportBody { name: name.into(), body, color: None }],
         children: Vec::new(),
     };
     let products = vec![
         ExportProduct {
+            part_number: String::new(),
+            revision: String::new(),
             name: "Rig".into(),
             bodies: Vec::new(),
             children: vec![
@@ -54,6 +58,8 @@ fn rig_file(dir: &std::path::Path) -> String {
         },
         part("Base", &plate),
         ExportProduct {
+            part_number: String::new(),
+            revision: String::new(),
             name: "Arm".into(),
             bodies: Vec::new(),
             children: vec![(3, at(0.0, 0.0, 0.0), "Beam-1".into()), (4, at(18.0, 1.0, 4.0), "Pin-1".into())],
@@ -209,6 +215,174 @@ fn body_folders_go_out_as_step_layers_and_come_back_as_folders() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A numbered copy is made for one material name and is reused for that name alone (#25169
+/// review): two names that begin with the same 64 characters stay two materials. The first name
+/// at 7 and then at 8 g/cm³ makes the name and its copy `<name> (imported 1)`; the second name at
+/// 8 g/cm³ is free and comes in under its own name, and the first name at 8 g/cm³ again reuses its
+/// copy.
+#[test]
+fn a_numbered_material_copy_is_reused_for_its_own_name_only() {
+    let dir = temp_dir("material-copies");
+    let mut one = Session::default();
+    run(&mut one, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Plate"}));
+    run(&mut one, "material.assign", json!({"bodies": ["Plate"], "material": "Steel"}));
+    let single = dir.join("single.step").to_string_lossy().to_string();
+    run(&mut one, "file.export_step", json!({"path": single}));
+    let single = std::fs::read_to_string(&single).unwrap();
+    let stem = "x".repeat(64);
+    let (first, second) = (format!("{stem} first"), format!("{stem} second"));
+    let mut n = Session::default();
+    let mut material_of = |name: &str, density: &str, k: usize| {
+        let text = single
+            .replace("DESCRIPTIVE_REPRESENTATION_ITEM('Steel','Steel')", &format!("DESCRIPTIVE_REPRESENTATION_ITEM('{name}','{name}')"))
+            .replace("POSITIVE_RATIO_MEASURE(7.85)", &format!("POSITIVE_RATIO_MEASURE({density})"));
+        let path = dir.join(format!("{k}.step")).to_string_lossy().to_string();
+        std::fs::write(&path, text).unwrap();
+        run(&mut n, "file.insert_step", json!({"path": path}));
+        let last = n.model.state().bodies.last().map(|b| b.name.clone()).unwrap();
+        n.doc.body_material(&last)
+    };
+    let made = [material_of(&first, "7.0", 1), material_of(&first, "8.0", 2), material_of(&second, "8.0", 3), material_of(&first, "8.0", 4)];
+    // The second name is free: it is its own material, not the first name's copy.
+    assert_eq!(made[2], second);
+    assert_eq!(made, [first.clone(), format!("{first} (imported 1)"), second.clone(), format!("{first} (imported 1)")]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A body a STEP file gives a colour and a material shows the file's colour, as it did before
+/// imports brought materials; a material the user assigns after the import shows its look over
+/// that colour, as it always has (#25169 review, raised by CodeRabbit). Saved and opened again, a
+/// Paste New copy of its component, and the body after a cut still show the file's colour.
+#[test]
+fn a_material_assigned_after_import_shows_over_the_files_colour() {
+    let dir = temp_dir("material-after-import");
+    let mut one = Session::default();
+    run(&mut one, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Plate"}));
+    run(&mut one, "material.assign", json!({"bodies": ["Plate"], "material": "Steel"}));
+    run(&mut one, "appearance.assign", json!({"bodies": ["Plate"], "color": "#ff0000"}));
+    let path = dir.join("red-steel.step").to_string_lossy().to_string();
+    run(&mut one, "file.export_step", json!({"path": path}));
+    let mut n = Session::default();
+    let component = run(&mut n, "file.insert_step", json!({"path": path}))["component"].as_u64().unwrap();
+    let names = |n: &Session| n.model.state().bodies.iter().map(|b| b.name.clone()).collect::<Vec<_>>();
+    let shown = |n: &Session, name: &str| n.doc.body_color(n.model.state().body(name).unwrap());
+    let red = Some([1.0, 0.0, 0.0]);
+    let [body] = <[String; 1]>::try_from(names(&n)).unwrap();
+    assert_eq!(n.doc.body_material(&body), "Steel");
+    assert_eq!(shown(&n, &body), red, "the file's red, not Steel's look");
+    let back = solidcraft_doc::Document::from_json(&n.doc.to_json()).unwrap();
+    assert_eq!(back.body_color(n.model.state().body(&body).unwrap()), red);
+    // A Paste New copy of the component.
+    run(&mut n, "component.paste_new", json!({"component": component, "translate": [0, 50, 0]}));
+    let copies: Vec<String> = names(&n).into_iter().filter(|b| *b != body).collect();
+    assert_eq!(copies.len(), 1, "{copies:?}");
+    assert_eq!((n.doc.body_material(&copies[0]), shown(&n, &copies[0])), ("Steel".to_string(), red));
+    // The piece of a cut that keeps the body's name keeps its colour and its material from the
+    // file, and shows the colour. (A piece split off it has no colour from the file, so it shows
+    // its inherited Steel's look, as it would without this.)
+    let before = names(&n);
+    run(&mut n, "solid.box", json!({"corner": [4, -1, -1], "length": 2, "width": 12, "height": 12, "body_name": "Gap"}));
+    run(&mut n, "solid.combine", json!({"target": body, "tools": ["Gap"], "operation": "cut"}));
+    let pieces: Vec<String> = names(&n).into_iter().filter(|b| *b == body || !before.contains(b)).collect();
+    assert_eq!(pieces.len(), 2, "{pieces:?}");
+    assert!(pieces.iter().all(|p| n.doc.body_material(p) == "Steel"), "{pieces:?}");
+    assert_eq!(shown(&n, &body), red);
+    // The user's Brass, after the import, shows its look.
+    run(&mut n, "material.assign", json!({"bodies": [body.clone()], "material": "Brass"}));
+    let brass = solidcraft_doc::appearance::material_look("Brass").unwrap().rgb();
+    assert_eq!(shown(&n, &body), Some(brass), "the Brass the user picked");
+    assert_eq!(shown(&n, &copies[0]), red, "the copy keeps the file's");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A material name the 128-character cut leaves ending in a space is trimmed after the cut (#25169
+/// review, raised by CodeRabbit): 127 `a`s and ` b` come in as the 127 `a`s, a design material
+/// the design finds again by name, so the body weighs with the file's 7 g/cm³, not the default's.
+#[test]
+fn a_material_name_cut_before_a_space_is_trimmed() {
+    let dir = temp_dir("material-cut");
+    let mut one = Session::default();
+    run(&mut one, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Plate"}));
+    run(&mut one, "material.assign", json!({"bodies": ["Plate"], "material": "Steel"}));
+    let path = dir.join("single.step").to_string_lossy().to_string();
+    run(&mut one, "file.export_step", json!({"path": path}));
+    let long = format!("{} b", "a".repeat(127));
+    let text = std::fs::read_to_string(&path)
+        .unwrap()
+        .replace("DESCRIPTIVE_REPRESENTATION_ITEM('Steel','Steel')", &format!("DESCRIPTIVE_REPRESENTATION_ITEM('{long}','{long}')"))
+        .replace("POSITIVE_RATIO_MEASURE(7.85)", "POSITIVE_RATIO_MEASURE(7.0)");
+    std::fs::write(&path, text).unwrap();
+    let mut n = Session::default();
+    run(&mut n, "file.insert_step", json!({"path": path}));
+    let body = n.model.state().bodies.last().map(|b| b.name.clone()).unwrap();
+    let name = "a".repeat(127);
+    assert_eq!(n.doc.user_materials.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), [name.as_str()]);
+    assert_eq!((n.doc.body_material(&body), n.doc.density(&body)), (name, 7.0));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Physical materials go out as STEP material properties and come back (#25169): a Steel plate
+/// comes in as built-in Steel (7.85 g/cm³), a body of a design material as that material with its
+/// density, made in the new design (once, however often the file is inserted), and a body of the
+/// default material writes and gets no material. A built-in name with another density in the file
+/// comes in as a design material of its own, the name followed by ` (imported 1)`.
+#[test]
+fn physical_materials_go_out_in_step_and_come_back() {
+    let dir = temp_dir("materials");
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 200, "width": 150, "height": 20, "body_name": "Plate"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [300, 0, 0], "body_name": "Spacer"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [400, 0, 0], "body_name": "Block"}));
+    run(&mut s, "material.create", json!({"name": "Tool steel", "density_g_cm3": 7.8}));
+    run(&mut s, "material.assign", json!({"bodies": ["Plate"], "material": "Steel"}));
+    run(&mut s, "material.assign", json!({"bodies": ["Spacer"], "material": "Tool steel"}));
+    let path = dir.join("materials.step").to_string_lossy().to_string();
+    run(&mut s, "file.export_step", json!({"path": path}));
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains("DESCRIPTIVE_REPRESENTATION_ITEM('Steel','Steel')") && text.contains("POSITIVE_RATIO_MEASURE(7.85)"), "{text}");
+    assert!(text.contains("DESCRIPTIVE_REPRESENTATION_ITEM('Tool steel','Tool steel')") && text.contains("POSITIVE_RATIO_MEASURE(7.8)"), "{text}");
+    assert_eq!(text.matches("'material name'").count(), 4, "two bodies with a material, two entities each: {text}");
+
+    let mut n = Session::default();
+    for _ in 0..2 {
+        run(&mut n, "file.insert_step", json!({"path": path}));
+    }
+    // Each body by where its box starts.
+    let state = n.model.state();
+    let material_at = |x: i64| -> Vec<String> {
+        let mut found: Vec<String> = state
+            .bodies
+            .iter()
+            .filter(|b| solidcraft_kernel::measure(&b.body).unwrap().bbox.min.x.round() as i64 == x)
+            .map(|b| n.doc.body_material(&b.name))
+            .collect();
+        found.dedup();
+        found
+    };
+    assert_eq!(material_at(0), vec!["Steel".to_string()]);
+    assert_eq!(material_at(300), vec!["Tool steel".to_string()]);
+    assert_eq!(material_at(400), vec![solidcraft_doc::DEFAULT_MATERIAL.to_string()]);
+    let made: Vec<(&str, f64)> = n.doc.user_materials.iter().map(|m| (m.name.as_str(), m.density)).collect();
+    assert_eq!(made, vec![("Tool steel", 7.8)]);
+    let plate = state.bodies.iter().find(|b| solidcraft_kernel::measure(&b.body).unwrap().bbox.min.x.round() as i64 == 0).unwrap();
+    assert_eq!(n.doc.density(&plate.name), 7.85);
+
+    let other = dir.join("other.step").to_string_lossy().to_string();
+    let mut one = Session::default();
+    run(&mut one, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Plate"}));
+    run(&mut one, "material.assign", json!({"bodies": ["Plate"], "material": "Steel"}));
+    let single = dir.join("single.step").to_string_lossy().to_string();
+    run(&mut one, "file.export_step", json!({"path": single}));
+    let single = std::fs::read_to_string(&single).unwrap();
+    assert_eq!(single.matches("POSITIVE_RATIO_MEASURE(7.85)").count(), 1, "{single}");
+    std::fs::write(&other, single.replace("POSITIVE_RATIO_MEASURE(7.85)", "POSITIVE_RATIO_MEASURE(7.8)")).unwrap();
+    run(&mut n, "file.insert_step", json!({"path": other}));
+    let last = n.model.state().bodies.last().map(|b| b.name.clone()).unwrap();
+    assert_eq!(n.doc.body_material(&last), "Steel (imported 1)");
+    assert_eq!(n.doc.density(&last), 7.8);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn a_step_assembly_comes_in_as_nested_components_with_its_instances() {
     let dir = temp_dir("assembly");
@@ -247,6 +421,137 @@ fn a_step_assembly_comes_in_as_nested_components_with_its_instances() {
     assert_eq!(shown_boxes(&again), file_boxes(&path));
     assert_eq!(again.doc.components.len(), 5);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #30858: the design contains Asm, Asm uses Mid twice and Mid holds Leaf. Import adds a
+/// component for the file. Exporting that component should skip exactly the new design root.
+#[test]
+fn step_component_export_keeps_shared_parts_and_placements_across_round_trips() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut source = Session::default();
+    for name in ["Asm", "Mid", "Leaf"] {
+        run(&mut source, "component.create", json!({"name": name}));
+    }
+    run(&mut source, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [2, 3, 4]}));
+    run(&mut source, "component.activate", json!({"component": "Asm"}));
+    run(&mut source, "occurrence.copy", json!({"component": "Mid", "translate": [30, 0, 0]}));
+    let mut path = dir.path().join("original.step");
+    run(&mut source, "file.export_step", json!({"path": path}));
+
+    let check = |path: &std::path::Path, count| {
+        let text = std::fs::read_to_string(path).unwrap();
+        assert_eq!(text.matches("PRODUCT(").count(), count, "{path:?}");
+        assert_eq!(text.matches("NEXT_ASSEMBLY_USAGE_OCCURRENCE(").count(), count, "{path:?}");
+        assert_eq!(text.matches("MANIFOLD_SOLID_BREP(").count(), 1, "{path:?}");
+    };
+    check(&path, 4);
+    // The box and its copy 30 mm along X, in thousandths of a millimetre.
+    let boxes = [[2000, 3000, 4000, 12000, 13000, 14000], [32000, 3000, 4000, 42000, 13000, 14000]];
+    for round in 1..=4 {
+        let mut s = Session::default();
+        run(&mut s, "file.insert_step", json!({"path": path}));
+        assert_eq!(shown_boxes(&s), boxes, "round {round}");
+        assert_eq!(s.doc.components.len(), 4);
+        let mid = s.doc.components.iter().find(|c| c.name == "Mid").unwrap();
+        assert_eq!(s.doc.occurrences.iter().filter(|o| o.component == mid.id).count(), 2);
+        if round == 1 {
+            let default = dir.path().join("default.step");
+            run(&mut s, "file.export_step", json!({"path": default}));
+            check(&default, 5);
+        }
+        path = dir.path().join(format!("round-{round}.step"));
+        let reply = run(&mut s, "file.export_step", json!({"path": path, "structure": "component", "stamp": true}));
+        assert!(reply["stamp"]["design_hash"].is_string());
+        check(&path, 4);
+        if round == 1 {
+            // #31153's `instance_suffix: false` applies to this export too: no occurrence name
+            // keeps its `:n` index.
+            let indexed = |path: &std::path::Path| {
+                let text = std::fs::read_to_string(path).unwrap();
+                let index = |name: &str| name.rsplit_once(':').is_some_and(|(_, n)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+                text.split("NEXT_ASSEMBLY_USAGE_OCCURRENCE('").skip(1).filter(|rest| rest.split('\'').next().is_some_and(index)).count()
+            };
+            let clean = dir.path().join("clean.step");
+            run(&mut s, "file.export_step", json!({"path": clean, "structure": "component", "instance_suffix": false}));
+            check(&clean, 4);
+            assert!(indexed(&path) > 0, "the default keeps the index");
+            assert_eq!(indexed(&clean), 0);
+        }
+    }
+    assert_eq!(file_boxes(&path.to_string_lossy()), boxes);
+}
+
+#[test]
+fn step_component_export_refuses_to_drop_bodies_placements_or_flat_options() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("keep.step");
+    std::fs::write(&path, "previous export").unwrap();
+    let refuse = |s: &mut Session, mut params: Value| {
+        params["path"] = json!(path);
+        params["structure"] = json!("component");
+        let error = s.execute("file.export_step", &params).unwrap_err().to_string();
+        assert!(error.contains("structure"), "{params}: {error}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "previous export");
+    };
+    let mut s = Session::default();
+    refuse(&mut s, json!({}));
+    let part = run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let body = s.world_state().unwrap().bodies[0].name.clone();
+    refuse(&mut s, json!({"bodies": [body]}));
+    refuse(&mut s, json!({"pmi": true}));
+    refuse(&mut s, json!({"persistent_face_names": true}));
+    refuse(&mut s, json!({"face_names": {(body.as_str()): {"F2:top": "inlet"}}}));
+    refuse(&mut s, json!({"named_selections": true}));
+    for mut params in [json!({"translate": [1, 0, 0]}), json!({"axis": [0, 0, 1], "angle": "90 deg"})] {
+        params["occurrence"] = part["occurrence"].clone();
+        run(&mut s, "occurrence.move", params);
+        refuse(&mut s, json!({}));
+        run(&mut s, "edit.undo", json!({}));
+    }
+    run(&mut s, "occurrence.copy", json!({"component": "Part", "translate": [30, 0, 0]}));
+    refuse(&mut s, json!({}));
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "solid.box", json!({"length": 2, "width": 2, "height": 2, "corner": [20, 0, 0]}));
+    refuse(&mut s, json!({}));
+}
+
+/// #26619 with #30858: `structure: component` writes the component's whole tree, so with a hidden
+/// body `visible_only` is refused instead of writing that body. With nothing hidden it changes
+/// nothing, and the default export still goes flat when a body is hidden.
+#[test]
+fn step_component_export_with_visible_only_refuses_a_hidden_body() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = |name: &str| dir.path().join(name).to_string_lossy().to_string();
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "operation": "new", "body_name": "Shown"}));
+    let corner = json!([30, 0, 0]);
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": corner, "operation": "new", "body_name": "Hidden"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let read = |path: &str| {
+        let text = std::fs::read_to_string(path).unwrap();
+        (text.matches("NEXT_ASSEMBLY_USAGE_OCCURRENCE(").count(), text.matches("MANIFOLD_SOLID_BREP(").count())
+    };
+    let component = |visible_only| json!({"path": at("part.step"), "structure": "component", "visible_only": visible_only});
+    run(&mut s, "file.export_step", component(false));
+    let whole = read(&at("part.step"));
+    assert_eq!(whole.1, 2);
+    run(&mut s, "file.export_step", component(true));
+    assert_eq!(read(&at("part.step")), whole, "nothing hidden: the same file");
+
+    let hidden = s.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).find(|n| n.contains("Hidden")).unwrap();
+    run(&mut s, "browser.visibility", json!({"visible": false, "items": [hidden]}));
+    assert!(!s.body_visible(&hidden));
+    // The default export follows #26619: flat, without the hidden body.
+    run(&mut s, "file.export_step", json!({"path": at("flat.step"), "visible_only": true}));
+    assert_eq!(read(&at("flat.step")), (0, 1));
+    let error = s.execute("file.export_step", &component(true)).unwrap_err().to_string();
+    assert!(error.contains("`structure: component`") && error.contains("hidden"), "{error}");
+    assert_eq!(read(&at("part.step")), whole, "the refused export leaves the file as it was");
+    run(&mut s, "file.export_step", component(false));
+    assert_eq!(read(&at("part.step")), whole, "without the option, the hidden body too");
 }
 
 /// A board: a `resistor` component placed three times, its placements renamed `R1`, `R2` and
@@ -305,11 +610,153 @@ fn a_step_assemblys_placements_keep_the_names_the_file_gives_them() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// #30170: a subassembly whose only part was already read for another one still gets its file,
+/// with that part linked in it.
+#[test]
+fn split_to_files_writes_a_subassembly_that_shares_all_its_parts() {
+    let dir = temp_dir("split-shared-part");
+    let p = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+    let q = box_solid(Vec3::ZERO, Vec3::new(5.0, 5.0, 5.0)).unwrap();
+    let part = |name: &str, body| ExportProduct {
+        part_number: String::new(),
+        revision: String::new(),
+        name: name.into(),
+        bodies: vec![ExportBody { name: name.into(), body, color: None }],
+        children: Vec::new(),
+    };
+    let products = vec![
+        ExportProduct {
+            part_number: String::new(),
+            revision: String::new(),
+            name: "TOP".into(),
+            bodies: Vec::new(),
+            children: vec![(1, at(0.0, 0.0, 0.0), "A-1".into()), (4, at(0.0, 40.0, 0.0), "S1-1".into())],
+        },
+        ExportProduct {
+            part_number: String::new(),
+            revision: String::new(),
+            name: "A".into(),
+            bodies: Vec::new(),
+            children: vec![(2, at(0.0, 0.0, 0.0), "P-1".into()), (3, at(20.0, 0.0, 0.0), "Q-1".into())],
+        },
+        part("P", &p),
+        part("Q", &q),
+        ExportProduct {
+            part_number: String::new(),
+            revision: String::new(),
+            name: "S1".into(),
+            bodies: Vec::new(),
+            children: vec![(2, at(0.0, 0.0, 0.0), "P-2".into())],
+        },
+    ];
+    let path = dir.join("shared.step");
+    std::fs::write(&path, step_export_products(&products, 0, &StepHeader::default()).unwrap()).unwrap();
+    let out = dir.join("parts");
+    std::fs::create_dir_all(&out).unwrap();
+    let mut s = Session::default();
+    let r = run(&mut s, "file.insert_step", json!({"path": path.to_string_lossy(), "split_to_files": true, "split_folder": out.to_string_lossy()}));
+    assert_eq!(r["split_files"].as_array().map(Vec::len), Some(5), "{r}");
+    let mut sub = Session::default();
+    run(&mut sub, "doc.open", json!({"path": out.join("S1.sc").to_string_lossy()}));
+    assert_eq!(sub.world_state().unwrap().bodies.len(), 1, "S1 links P");
+    assert_eq!(s.world_state().unwrap().bodies.len(), 3, "P twice and Q");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #30206: Open CASCADE's name for a part it has no name for is not taken as the body's name:
+/// with no named product it is the file's name, flattened or not.
+#[test]
+fn a_translators_made_up_name_gives_way_to_the_files() {
+    let dir = temp_dir("translator-name");
+    let path = bracket_step(&dir, StepHeader::default());
+    let text = std::fs::read_to_string(&path).unwrap();
+    let made_up = "'Open CASCADE STEP translator 7.8 1'";
+    let text = text.replace("'Bracket'", made_up).replace("'Wspornik'", "''");
+    std::fs::write(&path, text).unwrap();
+    for flatten in [false, true] {
+        let mut s = Session::default();
+        run(&mut s, "file.insert_step", json!({"path": path, "flatten": flatten}));
+        assert_eq!(body_names(&s), ["bracket"], "flatten: {flatten}");
+        assert!(s.doc.components.iter().all(|c| !c.name.contains("translator")), "{:?}", s.doc.components);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The import's bodies by name, sorted.
 fn body_names(s: &Session) -> Vec<String> {
     let mut names: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
     names.sort();
     names
+}
+
+/// A placement the file names as SolidCraft names placements (`resistor:1`, which its export
+/// writes for a design whose placements keep their usual names) comes back with that name, not
+/// `resistor:1 (2)`: the name the import gave it first is its own, not another placement's. A name
+/// a placement gave up for the file's is free for a later placement.
+#[test]
+fn placements_named_as_solidcraft_names_them_keep_those_names() {
+    let dir = temp_dir("usual-names");
+    let text = std::fs::read_to_string(board_file(&dir)).unwrap();
+    let named = |names: [&str; 3]| {
+        let mut t = text.clone();
+        for (old, new) in ["R1", "R2", "C7"].iter().zip(names) {
+            t = t.replace(&format!("NEXT_ASSEMBLY_USAGE_OCCURRENCE('{old}','{old}',"), &format!("NEXT_ASSEMBLY_USAGE_OCCURRENCE('{new}','{new}',"));
+        }
+        t
+    };
+    for names in [["resistor:1", "resistor:2", "resistor:3"], ["R1", "resistor:1", "resistor:2"]] {
+        let path = dir.join("named.step");
+        std::fs::write(&path, named(names)).unwrap();
+        let mut s = Session::default();
+        run(&mut s, "file.insert_step", json!({"path": path.to_string_lossy()}));
+        assert_eq!(placement_names(&mut s, "resistor"), names);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Two sub-assemblies alike in everything but the names of their placements (each footprint of
+/// a board its own product, all named `Module`, placing the same part as `R1` in one and `R2` in
+/// the other) are two components, so each keeps its placement's name.
+#[test]
+fn alike_subassemblies_keep_the_names_of_their_own_placements() {
+    let dir = temp_dir("alike-modules");
+    let res = box_solid(Vec3::ZERO, Vec3::new(2.0, 1.0, 1.0)).unwrap();
+    let module = |name: &str, placement: &str| ExportProduct {
+        part_number: String::new(),
+        revision: String::new(),
+        name: name.into(),
+        bodies: Vec::new(),
+        children: vec![(3, at(0.0, 0.0, 0.0), placement.into())],
+    };
+    let products = vec![
+        ExportProduct {
+            part_number: String::new(),
+            revision: String::new(),
+            name: "Board".into(),
+            bodies: Vec::new(),
+            children: vec![(1, at(0.0, 0.0, 0.0), "Module-1".into()), (2, at(10.0, 0.0, 0.0), "Module-2".into())],
+        },
+        module("Module", "R1"),
+        // Written under another name, then renamed in the text: the writer keeps one product per
+        // name.
+        module("Twin", "R2"),
+        ExportProduct {
+            part_number: String::new(),
+            revision: String::new(),
+            name: "resistor".into(),
+            bodies: vec![ExportBody { name: "Res".into(), body: &res, color: None }],
+            children: Vec::new(),
+        },
+    ];
+    let text = step_export_products(&products, 0, &StepHeader::default()).unwrap().replace("'Twin'", "'Module'");
+    assert!(!text.contains("Twin"), "{text}");
+    let path = dir.join("modules.step");
+    std::fs::write(&path, text).unwrap();
+    let mut s = Session::default();
+    run(&mut s, "file.insert_step", json!({"path": path.to_string_lossy()}));
+    assert_eq!(placement_names(&mut s, "resistor"), ["R1", "R2"]);
+    assert_eq!(shown_boxes(&s), file_boxes(&path.to_string_lossy()));
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// `flatten` brings an assembly in as bodies of the import's one component: no subcomponents,
@@ -380,12 +827,22 @@ fn a_flattened_step_assembly_is_one_component_of_bodies_where_the_file_places_th
     let pin = box_solid(Vec3::ZERO, Vec3::new(2.0, 2.0, 10.0)).unwrap();
     let products = vec![
         ExportProduct {
+            part_number: String::new(),
+            revision: String::new(),
             name: "Board".into(),
             bodies: Vec::new(),
             children: vec![(1, at(0.0, 0.0, 0.0), "U1".into()), (1, at(5.0, 0.0, 0.0), "U2".into())],
         },
-        ExportProduct { name: "U1".into(), bodies: Vec::new(), children: vec![(2, at(0.0, 0.0, 0.0), "Shape".into())] },
         ExportProduct {
+            part_number: String::new(),
+            revision: String::new(),
+            name: "U1".into(),
+            bodies: Vec::new(),
+            children: vec![(2, at(0.0, 0.0, 0.0), "Shape".into())],
+        },
+        ExportProduct {
+            part_number: String::new(),
+            revision: String::new(),
             name: "Open CASCADE STEP translator 7.5 1.1".into(),
             bodies: vec![ExportBody { name: String::new(), body: &pin, color: None }],
             children: Vec::new(),
@@ -395,10 +852,127 @@ fn a_flattened_step_assembly_is_one_component_of_bodies_where_the_file_places_th
     std::fs::write(&board, step_export_products(&products, 0, &StepHeader::default()).unwrap()).unwrap();
     let mut s = Session::default();
     let plain = run(&mut s, "file.insert_step", json!({"path": board.to_string_lossy()}));
-    assert!(plain["bodies"].to_string().contains("translator"), "nested, the reader's name stays: {plain}");
+    assert_eq!(plain["bodies"], json!(["U1"]), "nested, the part's name too (#30206): {plain}");
     let mut s = Session::default();
     run(&mut s, "file.insert_step", json!({"path": board.to_string_lossy(), "flatten": true}));
     assert_eq!(body_names(&s), ["U1", "U1 (2)"]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A file inserted again, flattened, after the bodies of its earlier nested import were removed:
+/// bodies whose names still carry `body_components` / `body_offsets` entries from the earlier
+/// import take fresh names (`Base (2)`, `Pin (2)`), so all 6 go in the new import's own component
+/// where the file places them while the shared entries — and earlier features that depend on them,
+/// such as component envelopes of `Base` and `Pin` — stay unchanged across full rebuilds.
+#[test]
+fn a_flattened_import_keeps_its_bodies_when_an_earlier_part_had_their_names() {
+    let dir = temp_dir("flatten-again");
+    let path = rig_file(&dir);
+    let mut s = Session::default();
+    run(&mut s, "file.insert_step", json!({"path": path}));
+    let earlier = body_names(&s);
+    // Earlier features that read the first import's bodies through `body_components` and
+    // `body_offsets`: envelopes of the `Base` and `Pin` subcomponents.
+    let base_env_feat = run(&mut s, "solid.bounding_solid", json!({"component": "Base", "body_name": "BaseEnvelope"}))["feature"].as_u64().unwrap();
+    let pin_env_feat = run(&mut s, "solid.bounding_solid", json!({"component": "Pin", "body_name": "PinEnvelope"}))["feature"].as_u64().unwrap();
+    let body_box = |s: &Session, name: &str| key(solidcraft_kernel::measure(&s.model.state().body(name).unwrap().body).unwrap().bbox);
+    let base_env_before = body_box(&s, "BaseEnvelope");
+    let pin_env_before = body_box(&s, "PinEnvelope");
+    let old_components = s.doc.body_components.clone();
+    let old_offsets = s.doc.body_offsets.clone();
+    assert!(old_components.contains_key("Base") && old_components.contains_key("Pin"), "{old_components:?}");
+    assert!(!old_offsets.is_empty(), "nested import records offsets");
+
+    run(&mut s, "solid.remove", json!({"bodies": earlier}));
+    assert_eq!(body_names(&s), ["BaseEnvelope", "PinEnvelope"]);
+
+    let r = run(&mut s, "file.insert_step", json!({"path": path, "flatten": true}));
+    let (top, feature) = (r["component"].as_u64().unwrap(), r["feature"].as_u64().unwrap());
+    let state = s.model.state();
+    let built: Vec<&solidcraft_doc::ModelBody> = state.bodies.iter().filter(|b| b.feature == feature).collect();
+    assert_eq!(built.len(), 6, "{r}");
+    for b in &built {
+        assert!(!old_components.contains_key(&b.name) && !old_offsets.contains_key(&b.name), "{} must not reuse a stale entry", b.name);
+        assert_eq!(s.doc.model_body_component(b), top, "{} is in the import's component", b.name);
+        assert!(s.doc.model_body_offset(b).is_none(), "{} keeps the file's frame", b.name);
+    }
+    let mut built_names: Vec<String> = built.iter().map(|b| b.name.clone()).collect();
+    built_names.sort();
+    assert_eq!(built_names, ["Arm: Beam", "Arm: Beam (2)", "Arm: Pin", "Arm: Pin (2)", "Base (2)", "Pin (2)"]);
+    // Shared ownership/offset entries for earlier timeline states are untouched.
+    assert_eq!(s.doc.body_components, old_components);
+    assert_eq!(s.doc.body_offsets, old_offsets);
+    let list = components(&mut s);
+    let own = list.iter().find(|c| c["id"] == top).unwrap()["bodies"].as_array().unwrap().len();
+    assert_eq!(own, 6, "{list:?}");
+    // Each body of the new import once, where the file puts it.
+    let mut import_boxes: Vec<[i64; 6]> = s
+        .world_state()
+        .unwrap()
+        .bodies
+        .iter()
+        .filter(|b| b.feature == feature)
+        .map(|b| key(solidcraft_kernel::measure(&b.body).unwrap().bbox))
+        .collect();
+    import_boxes.sort();
+    assert_eq!(import_boxes, file_boxes(&path));
+
+    // Rebuilding the whole timeline keeps both earlier envelopes valid and unchanged.
+    run(&mut s, "timeline.compute_all", json!({}));
+    assert!(s.model.result(base_env_feat).and_then(|r| r.error.as_deref()).is_none(), "{:?}", s.model.result(base_env_feat));
+    assert!(s.model.result(pin_env_feat).and_then(|r| r.error.as_deref()).is_none(), "{:?}", s.model.result(pin_env_feat));
+    assert_eq!(body_box(&s, "BaseEnvelope"), base_env_before);
+    assert_eq!(body_box(&s, "PinEnvelope"), pin_env_before);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Inserting the same STEP assembly again (nested, not flattened) after removing the earlier
+/// import's bodies also leaves the earlier entries in `body_components` / `body_offsets` untouched
+/// by giving the new bodies fresh names, so earlier component envelopes stay unchanged.
+#[test]
+fn a_nested_reimport_keeps_earlier_component_envelopes_unchanged() {
+    let dir = temp_dir("nested-again");
+    let path = rig_file(&dir);
+    let mut s = Session::default();
+    run(&mut s, "file.insert_step", json!({"path": path}));
+    let earlier = body_names(&s);
+    let base_env_feat = run(&mut s, "solid.bounding_solid", json!({"component": "Base", "body_name": "BaseEnvelope"}))["feature"].as_u64().unwrap();
+    let pin_env_feat = run(&mut s, "solid.bounding_solid", json!({"component": "Pin", "body_name": "PinEnvelope"}))["feature"].as_u64().unwrap();
+    let body_box = |s: &Session, name: &str| key(solidcraft_kernel::measure(&s.model.state().body(name).unwrap().body).unwrap().bbox);
+    let base_env_before = body_box(&s, "BaseEnvelope");
+    let pin_env_before = body_box(&s, "PinEnvelope");
+    let old_components = s.doc.body_components.clone();
+    let old_offsets = s.doc.body_offsets.clone();
+
+    run(&mut s, "solid.remove", json!({"bodies": earlier}));
+    let r = run(&mut s, "file.insert_step", json!({"path": path}));
+    let feature = r["feature"].as_u64().unwrap();
+    let mut built_names: Vec<String> = s.model.state().bodies.iter().filter(|b| b.feature == feature).map(|b| b.name.clone()).collect();
+    built_names.sort();
+    assert_eq!(built_names, ["Base (2)", "Beam (2)", "Pin (2)"]);
+    // Every earlier mapping still points to the first import's component and offset.
+    for (name, comp) in &old_components {
+        assert_eq!(s.doc.body_components.get(name), Some(comp), "{name}");
+    }
+    for (name, mat) in &old_offsets {
+        assert_eq!(s.doc.body_offsets.get(name), Some(mat), "{name}");
+    }
+    let mut import_boxes: Vec<[i64; 6]> = s
+        .world_state()
+        .unwrap()
+        .bodies
+        .iter()
+        .filter(|b| b.feature == feature)
+        .map(|b| key(solidcraft_kernel::measure(&b.body).unwrap().bbox))
+        .collect();
+    import_boxes.sort();
+    assert_eq!(import_boxes, file_boxes(&path));
+
+    run(&mut s, "timeline.compute_all", json!({}));
+    assert!(s.model.result(base_env_feat).and_then(|r| r.error.as_deref()).is_none(), "{:?}", s.model.result(base_env_feat));
+    assert!(s.model.result(pin_env_feat).and_then(|r| r.error.as_deref()).is_none(), "{:?}", s.model.result(pin_env_feat));
+    assert_eq!(body_box(&s, "BaseEnvelope"), base_env_before);
+    assert_eq!(body_box(&s, "PinEnvelope"), pin_env_before);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -883,7 +1457,8 @@ fn a_multi_object_step_insert_is_one_history_folder() {
     let path = rig_file(&dir);
     run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [200, 0, 0], "operation": "new_body", "name": "Later"}));
     let all: Vec<u64> = s.doc.features.iter().map(|f| f.id).collect();
-    let outer = run(&mut s, "timeline.group", json!({"name": "Everything", "features": all}))["group"].as_u64().unwrap();
+    let outer =
+        solidcraft_doc::ids::ObjectId::from_json(&run(&mut s, "timeline.group", json!({"name": "Everything", "features": all}))["group"]).unwrap();
     run(&mut s, "timeline.roll_to", json!({"feature": "Mine"}));
     let r = run(&mut s, "file.insert_step", json!({"path": path, "folder": true}));
     let folder = s.doc.timeline_groups.iter().find(|f| json!(f.id) == r["group"]).unwrap();
@@ -961,12 +1536,16 @@ fn a_joint_on_an_imported_part_takes_its_own_hole() {
     };
     let (a, b) = (plate(28.0, 20.0), plate(10.0, 10.0));
     let part = |name: &str, body| ExportProduct {
+        part_number: String::new(),
+        revision: String::new(),
         name: name.into(),
         bodies: vec![ExportBody { name: name.into(), body, color: None }],
         children: Vec::new(),
     };
     let products = vec![
         ExportProduct {
+            part_number: String::new(),
+            revision: String::new(),
             name: "Pair".into(),
             bodies: Vec::new(),
             children: vec![(1, at(0.0, 0.0, 0.0), "A-1".into()), (2, at(60.0, 0.0, 0.0), "B-1".into())],
@@ -1238,12 +1817,16 @@ fn deleting_a_component_of_an_imported_assembly_deletes_its_bodies() {
     let plate = box_solid(Vec3::ZERO, Vec3::new(20.0, 20.0, 10.0)).unwrap();
     let pin = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 20.0)).unwrap();
     let part = |name: &str, body| ExportProduct {
+        part_number: String::new(),
+        revision: String::new(),
         name: name.into(),
         bodies: vec![ExportBody { name: "Part".into(), body, color: None }],
         children: Vec::new(),
     };
     let products = vec![
         ExportProduct {
+            part_number: String::new(),
+            revision: String::new(),
             name: "TwoParts".into(),
             bodies: Vec::new(),
             children: vec![(1, at(0.0, 0.0, 0.0), "Plate-1".into()), (2, at(40.0, 0.0, 0.0), "Pin-1".into())],
@@ -1294,6 +1877,137 @@ fn deleting_a_component_of_an_imported_assembly_deletes_its_bodies() {
     run(&mut again, "doc.open", json!({"path": design}));
     assert_eq!(holding(&mut again), expected, "reopened");
     assert_eq!(shown_boxes(&again), [pin_box]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A STEP assembly `FourParts` of four parts in a row, Plate, Pin, Peg and Cap, each with a body
+/// named "Part".
+fn four_parts_file(dir: &std::path::Path) -> String {
+    // Four parts in a row, each with a body named "Part".
+    let plate = box_solid(Vec3::ZERO, Vec3::new(20.0, 20.0, 10.0)).unwrap();
+    let pin = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 20.0)).unwrap();
+    let peg = box_solid(Vec3::ZERO, Vec3::new(5.0, 5.0, 8.0)).unwrap();
+    let cap = box_solid(Vec3::ZERO, Vec3::new(6.0, 6.0, 5.0)).unwrap();
+    let part = |name: &str, body| ExportProduct {
+        part_number: String::new(),
+        revision: String::new(),
+        name: name.into(),
+        bodies: vec![ExportBody { name: "Part".into(), body, color: None }],
+        children: Vec::new(),
+    };
+    let products = vec![
+        ExportProduct {
+            part_number: String::new(),
+            revision: String::new(),
+            name: "FourParts".into(),
+            bodies: Vec::new(),
+            children: vec![
+                (1, at(0.0, 0.0, 0.0), "Plate-1".into()),
+                (2, at(40.0, 0.0, 0.0), "Pin-1".into()),
+                (3, at(80.0, 0.0, 0.0), "Peg-1".into()),
+                (4, at(120.0, 0.0, 0.0), "Cap-1".into()),
+            ],
+        },
+        part("Plate", &plate),
+        part("Pin", &pin),
+        part("Peg", &peg),
+        part("Cap", &cap),
+    ];
+    let path = dir.join("four_parts.step").to_string_lossy().to_string();
+    std::fs::write(&path, step_export_products(&products, 0, &StepHeader::default()).unwrap()).unwrap();
+    path
+}
+
+/// Parts of an imported assembly deleted together (`selection.delete` of their components) go
+/// with one evaluation of the model, as one part does, not one each, and leave the design as
+/// deleting them one at a time does: the Import skips both, and the parts left keep their bodies'
+/// names and places, also rebuilt.
+#[test]
+fn deleting_components_of_an_imported_assembly_together_evaluates_the_model_once() {
+    let dir = temp_dir("delete-subcomponents-together");
+    let path = four_parts_file(&dir);
+    let inserted = || {
+        let mut s = Session::default();
+        run(&mut s, "file.insert_step", json!({"path": path}));
+        // The import's check of its parts runs beside the session, and settling what it found
+        // evaluates the design again: settled here, so each delete below counts its own
+        // evaluations alone, however long the check takes.
+        for (_, checks) in s.model.running_import_checks() {
+            checks.wait();
+        }
+        s.settle_import_checks();
+        s
+    };
+    let holding = |s: &mut Session| -> Vec<(String, Vec<String>)> { bodies_by_component(s).into_iter().filter(|(_, b)| !b.is_empty()).collect() };
+    let deleting = |s: &mut Session, components: Value| {
+        let before = s.evaluation_count();
+        run(s, "selection.delete", json!({"components": components}));
+        s.evaluation_count() - before
+    };
+
+    // What is left: the plate and the peg, with the names and places they had.
+    let mut all = inserted();
+    let kept = |name: &str| !matches!(name, "Pin" | "Cap");
+    let expected: Vec<(String, Vec<String>)> = holding(&mut all).into_iter().filter(|(c, _)| kept(c)).collect();
+    assert_eq!(expected.len(), 2, "{expected:?}");
+    let boxes: Vec<[i64; 6]> = shown_boxes(&all).into_iter().filter(|b| b[0] == 0 || b[0] == 80_000).collect();
+    assert_eq!(boxes.len(), 2, "{boxes:?}");
+
+    let for_one = deleting(&mut inserted(), json!(["Pin"]));
+    let mut together = inserted();
+    assert_eq!(deleting(&mut together, json!(["Pin", "Cap"])), for_one, "two parts, one evaluation");
+    let mut apart = inserted();
+    run(&mut apart, "component.delete", json!({"component": "Pin"}));
+    run(&mut apart, "component.delete", json!({"component": "Cap"}));
+    assert!(*together.doc == *apart.doc, "the same design as deleting them one at a time");
+    for s in [&mut together, &mut apart] {
+        assert_eq!(holding(s), expected);
+        assert_eq!(shown_boxes(s), boxes);
+        run(s, "timeline.compute_all", json!({}));
+        assert_eq!(holding(s), expected, "rebuilt");
+        assert_eq!(shown_boxes(s), boxes, "rebuilt");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A part deleted together with a component that holds a placement of its assembly, where that
+/// assembly stays for a placement outside it, goes as when they are deleted one at a time: the
+/// Import of the assembly left skips the part's body, though the component the Import sits in was
+/// inside the tree of the other one deleted. So too when the part was moved out of the assembly
+/// first (CodeRabbit's sequence on #27117).
+#[test]
+fn a_part_deleted_with_a_component_its_assembly_outlives_loses_its_body() {
+    let dir = temp_dir("delete-part-with-holder");
+    let path = four_parts_file(&dir);
+    for moved_out in [false, true] {
+        let made = || {
+            let mut s = Session::default();
+            run(&mut s, "component.create", json!({"name": "Holder"}));
+            let assembly = run(&mut s, "file.insert_step", json!({"path": path, "link": false}))["component"].as_u64().unwrap();
+            for (_, checks) in s.model.running_import_checks() {
+                checks.wait();
+            }
+            s.settle_import_checks();
+            run(&mut s, "component.activate", json!({"component": "root"}));
+            if moved_out {
+                run(&mut s, "component.unlock", json!({"component": assembly}));
+                let pin = occurrence_named(&s, "Pin-1");
+                run(&mut s, "occurrence.reparent", json!({"occurrence": pin, "parent": "root"}));
+            }
+            run(&mut s, "occurrence.copy", json!({"component": assembly, "parent": "root", "translate": [0, 100, 0]}));
+            s
+        };
+        let mut together = made();
+        run(&mut together, "selection.delete", json!({"components": ["Holder", "Pin"]}));
+        let mut apart = made();
+        run(&mut apart, "component.delete", json!({"component": "Holder"}));
+        run(&mut apart, "component.delete", json!({"component": "Pin"}));
+        let pin_gone = |s: &mut Session| !bodies_by_component(s).iter().any(|(c, _)| c == "Pin");
+        assert!(pin_gone(&mut apart) && pin_gone(&mut together), "moved out: {moved_out}");
+        assert_eq!(apart.model.state().bodies.len(), 3, "moved out: {moved_out}: {:?}", bodies_by_component(&mut apart));
+        assert_eq!(together.model.state().bodies.len(), 3, "moved out: {moved_out}: the Pin's body goes: {:?}", bodies_by_component(&mut together));
+        assert!(*together.doc == *apart.doc, "moved out: {moved_out}: the same design as deleting them one at a time");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1454,6 +2168,8 @@ fn split_to_files_structure_false_flattens_a_linked_subassembly() {
 fn bracket_step(dir: &std::path::Path, header: StepHeader) -> String {
     let body = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
     let products = vec![ExportProduct {
+        part_number: String::new(),
+        revision: String::new(),
         name: "Bracket".into(),
         bodies: vec![ExportBody { name: "Bracket".into(), body: &body, color: None }],
         children: Vec::new(),
@@ -1469,7 +2185,8 @@ fn bracket_step(dir: &std::path::Path, header: StepHeader) -> String {
 fn patch_product(path: &str, product: &str, definition: &str, formation: &str, properties: &str) {
     let text = std::fs::read_to_string(path).unwrap();
     let text = text
-        .replace("PRODUCT('Bracket','Bracket','',", &format!("PRODUCT('{product}','{product}','',"))
+        // With no part number, the export leaves PRODUCT.id empty (it no longer repeats the name).
+        .replace("PRODUCT('','Bracket','',", &format!("PRODUCT('{definition}','{product}','',"))
         .replace("PRODUCT_DEFINITION_FORMATION('','',", &format!("PRODUCT_DEFINITION_FORMATION('{formation}','',"))
         .replace("PRODUCT_DEFINITION('design','',", &format!("PRODUCT_DEFINITION('{definition}','Wspornik',"));
     let pds = text
@@ -1501,6 +2218,8 @@ fn split_to_files_writes_metadata_from_step() {
     let path = bracket_step(
         &dir,
         StepHeader {
+            part_number: String::new(),
+            revision: String::new(),
             file_name: "bracket.step".into(),
             time_stamp: "2026-12-03T10:00:00".into(),
             author: "Jane Doe".into(),
@@ -1637,6 +2356,8 @@ fn split_to_files_keeps_a_multi_body_part_as_one_file() {
     let a = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
     let b = box_solid(Vec3::new(20.0, 0.0, 0.0), Vec3::new(5.0, 5.0, 5.0)).unwrap();
     let products = vec![ExportProduct {
+        part_number: String::new(),
+        revision: String::new(),
         name: "Block".into(),
         bodies: vec![ExportBody { name: "A".into(), body: &a, color: None }, ExportBody { name: "B".into(), body: &b, color: None }],
         children: Vec::new(),
@@ -1673,17 +2394,27 @@ fn split_to_files_keeps_bodies_owned_by_an_assembly_with_children() {
     let bracket = box_solid(Vec3::ZERO, Vec3::new(10.0, 6.0, 4.0)).unwrap();
     let products = vec![
         ExportProduct {
+            part_number: String::new(),
+            revision: String::new(),
             name: "Frame".into(),
             bodies: vec![ExportBody { name: "Deck".into(), body: &deck, color: None }],
             // Indices into `products`: 1 = Arm, 2 = Pin.
             children: vec![(1, at(5.0, 5.0, 3.0), "Arm-1".into()), (2, at(30.0, 5.0, 3.0), "Pin-2".into())],
         },
         ExportProduct {
+            part_number: String::new(),
+            revision: String::new(),
             name: "Arm".into(),
             bodies: vec![ExportBody { name: "Bracket".into(), body: &bracket, color: None }],
             children: vec![(2, at(0.0, 0.0, 0.0), "Pin-1".into())],
         },
-        ExportProduct { name: "Pin".into(), bodies: vec![ExportBody { name: "Pin".into(), body: &pin, color: None }], children: Vec::new() },
+        ExportProduct {
+            part_number: String::new(),
+            revision: String::new(),
+            name: "Pin".into(),
+            bodies: vec![ExportBody { name: "Pin".into(), body: &pin, color: None }],
+            children: Vec::new(),
+        },
     ];
     let text = step_export_products(&products, 0, &StepHeader::default()).unwrap();
     let path = dir.join("frame.step");
@@ -1784,12 +2515,26 @@ fn split_to_files_keeps_pin_and_pin_distinct() {
     let b = box_solid(Vec3::ZERO, Vec3::new(4.0, 4.0, 4.0)).unwrap();
     let products = vec![
         ExportProduct {
+            part_number: String::new(),
+            revision: String::new(),
             name: "Asm".into(),
             bodies: Vec::new(),
             children: vec![(1, at(0.0, 0.0, 0.0), "p1".into()), (2, at(10.0, 0.0, 0.0), "p2".into())],
         },
-        ExportProduct { name: "Pin".into(), bodies: vec![ExportBody { name: "Pin".into(), body: &a, color: None }], children: Vec::new() },
-        ExportProduct { name: "PIN".into(), bodies: vec![ExportBody { name: "PIN".into(), body: &b, color: None }], children: Vec::new() },
+        ExportProduct {
+            part_number: String::new(),
+            revision: String::new(),
+            name: "Pin".into(),
+            bodies: vec![ExportBody { name: "Pin".into(), body: &a, color: None }],
+            children: Vec::new(),
+        },
+        ExportProduct {
+            part_number: String::new(),
+            revision: String::new(),
+            name: "PIN".into(),
+            bodies: vec![ExportBody { name: "PIN".into(), body: &b, color: None }],
+            children: Vec::new(),
+        },
     ];
     let text = step_export_products(&products, 0, &StepHeader::default()).unwrap();
     let path = dir.join("case.step");
@@ -1833,13 +2578,110 @@ fn split_to_files_keeps_pin_and_pin_distinct() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Names that differ by the case of a non-ASCII letter, or by Unicode form, are one file on a disk
+/// that ignores both (Windows, macOS): each part takes its own file, as `Pin` and `PIN` do. On a
+/// case-sensitive disk the names are told apart as well, so the result is the same on every system.
+#[test]
+fn split_to_files_keeps_names_that_differ_by_accent_case_or_form_distinct() {
+    let dir = temp_dir("split-accent-batch");
+    let sizes = [3.0, 4.0, 5.0];
+    let boxes: Vec<_> = sizes.iter().map(|&n| box_solid(Vec3::ZERO, Vec3::new(n, n, n)).unwrap()).collect();
+    // Composed capital, composed small, and the small letter as `e` plus an accent mark.
+    let names = ["\u{c9}tag\u{e8}re", "\u{e9}tag\u{e8}re", "e\u{301}tag\u{e8}re"];
+    let mut products = vec![ExportProduct {
+        part_number: String::new(),
+        revision: String::new(),
+        name: "Asm".into(),
+        bodies: Vec::new(),
+        children: vec![(1, at(0.0, 0.0, 0.0), "p1".into()), (2, at(10.0, 0.0, 0.0), "p2".into()), (3, at(20.0, 0.0, 0.0), "p3".into())],
+    }];
+    for (name, body) in names.iter().zip(&boxes) {
+        products.push(ExportProduct {
+            part_number: String::new(),
+            revision: String::new(),
+            name: (*name).into(),
+            bodies: vec![ExportBody { name: (*name).into(), body, color: None }],
+            children: Vec::new(),
+        });
+    }
+    let text = step_export_products(&products, 0, &StepHeader::default()).unwrap();
+    let path = dir.join("shelf.step");
+    std::fs::write(&path, text).unwrap();
+    let out = dir.join("parts");
+    std::fs::create_dir_all(&out).unwrap();
+    let mut s = Session::default();
+    let r = run(&mut s, "file.insert_step", json!({"path": path.to_string_lossy(), "split_to_files": true, "split_folder": out.to_string_lossy()}));
+    let parts: Vec<std::path::PathBuf> = r["split_files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|f| f.as_str())
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| solidcraft_io::vfs::name_key(n).starts_with("\u{e9}tag\u{e8}re")))
+        .collect();
+    assert_eq!(parts.len(), 3, "{parts:?}; {r}");
+    let keys: std::collections::HashSet<_> = parts.iter().map(|p| solidcraft_io::vfs::name_key(&p.file_name().unwrap().to_string_lossy())).collect();
+    assert_eq!(keys.len(), 3, "names a case-insensitive disk takes for one file: {parts:?}");
+    let mut found = Vec::new();
+    for p in &parts {
+        let mut part = Session::default();
+        run(&mut part, "doc.open", json!({"path": p.to_string_lossy()}));
+        let boxes = shown_boxes(&part);
+        assert_eq!(boxes.len(), 1, "{}: {boxes:?}", p.display());
+        found.push(boxes[0]);
+    }
+    found.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    found.dedup();
+    assert_eq!(found.len(), 3, "each part keeps its own body: {found:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A file already in the folder that differs only by a non-ASCII letter's case, or by Unicode form,
+/// is not replaced: with `overwrite` the new part takes `_1`; without it the split is refused.
+#[test]
+fn split_to_files_does_not_replace_a_file_that_differs_by_accent_case_or_form() {
+    for (stale, step_name) in [("\u{c9}TAG\u{c8}RE.sc", "\u{e9}tag\u{e8}re.step"), ("cafe\u{301}.sc", "caf\u{e9}.step")] {
+        let dir = temp_dir("split-accent-disk");
+        let pin = box_solid(Vec3::ZERO, Vec3::new(2.0, 2.0, 8.0)).unwrap();
+        let products = vec![ExportProduct {
+            part_number: String::new(),
+            revision: String::new(),
+            name: "Pin".into(),
+            bodies: vec![ExportBody { name: "Pin".into(), body: &pin, color: None }],
+            children: Vec::new(),
+        }];
+        let path = dir.join(step_name);
+        std::fs::write(&path, step_export_products(&products, 0, &StepHeader::default()).unwrap()).unwrap();
+        let out = dir.join("parts");
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::write(out.join(stale), b"do-not-touch").unwrap();
+        let split = json!({"path": path.to_string_lossy(), "split_to_files": true, "split_folder": out.to_string_lossy()});
+        let mut s = Session::default();
+        let err = s.execute("file.insert_step", &split).unwrap_err().to_string();
+        assert!(err.contains("collides"), "{stale}: {err}");
+        let mut with = split.clone();
+        with["overwrite"] = json!(true);
+        let r = run(&mut s, "file.insert_step", with);
+        let written = std::path::Path::new(r["split_files"][0].as_str().unwrap());
+        let stem = step_name.trim_end_matches(".step");
+        assert_eq!(written.file_name().and_then(|n| n.to_str()), Some(format!("{stem}_1.sc").as_str()), "{stale}: {r}");
+        assert_eq!(std::fs::read(out.join(stale)).unwrap(), b"do-not-touch", "{stale} must stay");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 /// A pre-existing other-case file is not overwritten: with `overwrite` the new part takes `_1`.
 #[test]
 fn split_to_files_case_clash_on_disk_takes_suffix_with_overwrite() {
     let dir = temp_dir("split-case-disk");
     let pin = box_solid(Vec3::ZERO, Vec3::new(2.0, 2.0, 8.0)).unwrap();
-    let products =
-        vec![ExportProduct { name: "Pin".into(), bodies: vec![ExportBody { name: "Pin".into(), body: &pin, color: None }], children: Vec::new() }];
+    let products = vec![ExportProduct {
+        part_number: String::new(),
+        revision: String::new(),
+        name: "Pin".into(),
+        bodies: vec![ExportBody { name: "Pin".into(), body: &pin, color: None }],
+        children: Vec::new(),
+    }];
     let text = step_export_products(&products, 0, &StepHeader::default()).unwrap();
     let path = dir.join("pin.step");
     std::fs::write(&path, text).unwrap();
@@ -1869,8 +2711,13 @@ fn split_to_files_case_clash_on_disk_takes_suffix_with_overwrite() {
 fn split_to_files_refuses_case_clash_on_disk_without_overwrite() {
     let dir = temp_dir("split-case-refuse");
     let pin = box_solid(Vec3::ZERO, Vec3::new(2.0, 2.0, 8.0)).unwrap();
-    let products =
-        vec![ExportProduct { name: "Pin".into(), bodies: vec![ExportBody { name: "Pin".into(), body: &pin, color: None }], children: Vec::new() }];
+    let products = vec![ExportProduct {
+        part_number: String::new(),
+        revision: String::new(),
+        name: "Pin".into(),
+        bodies: vec![ExportBody { name: "Pin".into(), body: &pin, color: None }],
+        children: Vec::new(),
+    }];
     let text = step_export_products(&products, 0, &StepHeader::default()).unwrap();
     let path = dir.join("pin.step");
     std::fs::write(&path, text).unwrap();
@@ -1905,12 +2752,16 @@ fn split_to_files_hostile_names_stay_in_the_folder() {
     let hostile = ["../../x", "a/b", "a\\b", "C:\\x", "\\\\host\\share\\x", "CON", "nul", "bellx", long.as_str(), "name.", "...", "Pin", "PIN"];
     let bodies: Vec<_> = hostile.iter().enumerate().map(|(i, _)| box_solid(Vec3::ZERO, Vec3::new(1.0 + i as f64, 1.0, 1.0)).unwrap()).collect();
     let mut products = vec![ExportProduct {
+        part_number: String::new(),
+        revision: String::new(),
         name: "Hostile".into(),
         bodies: Vec::new(),
         children: hostile.iter().enumerate().map(|(i, _)| (i + 1, at(i as f64 * 2.0, 0.0, 0.0), format!("c{i}"))).collect(),
     }];
     for (i, name) in hostile.iter().enumerate() {
         products.push(ExportProduct {
+            part_number: String::new(),
+            revision: String::new(),
             name: (*name).into(),
             bodies: vec![ExportBody { name: (*name).into(), body: &bodies[i], color: None }],
             children: Vec::new(),
@@ -1997,8 +2848,13 @@ fn split_to_files_refuses_a_dangling_symlink_target() {
     assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
 
     let gear = box_solid(Vec3::ZERO, Vec3::new(5.0, 5.0, 5.0)).unwrap();
-    let products =
-        vec![ExportProduct { name: "Gear".into(), bodies: vec![ExportBody { name: "Gear".into(), body: &gear, color: None }], children: Vec::new() }];
+    let products = vec![ExportProduct {
+        part_number: String::new(),
+        revision: String::new(),
+        name: "Gear".into(),
+        bodies: vec![ExportBody { name: "Gear".into(), body: &gear, color: None }],
+        children: Vec::new(),
+    }];
     let text = step_export_products(&products, 0, &StepHeader::default()).unwrap();
     // File stem `Gear` so the planned path is exactly the dangling link.
     let path = dir.join("Gear.step");
@@ -2040,6 +2896,8 @@ fn split_to_files_refuses_a_dangling_symlink_target() {
 fn block_file(dir: &std::path::Path) -> String {
     let block = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
     let products = vec![ExportProduct {
+        part_number: String::new(),
+        revision: String::new(),
         name: "Block".into(),
         bodies: vec![ExportBody { name: "Block".into(), body: &block, color: None }],
         children: Vec::new(),
@@ -2112,4 +2970,130 @@ fn an_older_insert_mark_records_the_component_it_is_in_and_still_deletes_it() {
     assert_eq!(old.doc.occurrences, [kept_placement]);
     assert!(old.model.state().bodies.is_empty());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn step_metadata_roundtrip_split_parts_and_assemblies() {
+    let dir = temp_dir("step-metadata-roundtrip");
+    let body = box_solid(Vec3::ZERO, Vec3::new(20.0, 10.0, 5.0)).unwrap();
+    let names = ["TOP", "A", "S1", "P", "Q"];
+    let children = [vec![1, 2], vec![3, 4], vec![3], vec![], vec![]];
+    let products: Vec<_> = names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| ExportProduct {
+            name: (*name).into(),
+            part_number: format!("PN-{name}-001"),
+            revision: "B".into(),
+            bodies: if i >= 3 { vec![ExportBody { name: (*name).into(), body: &body, color: None }] } else { vec![] },
+            children: children[i].iter().map(|c| (*c, at(0.0, 0.0, 0.0), names[*c].into())).collect(),
+        })
+        .collect();
+    let text = step_export_products(&products, 0, &StepHeader::default()).unwrap();
+    let path = dir.join("roundtrip.step");
+    std::fs::write(&path, text).unwrap();
+    let out = dir.join("parts");
+    std::fs::create_dir_all(&out).unwrap();
+    let mut s = Session::default();
+    let result = run(&mut s, "doc.open", json!({"path": path.to_string_lossy(), "split_to_files": true, "split_folder": out.to_string_lossy()}));
+    let mut found = std::collections::BTreeSet::new();
+    for file in result["split_files"].as_array().unwrap() {
+        let mut part = Session::default();
+        run(&mut part, "doc.open", json!({"path": file.as_str().unwrap()}));
+        let pn = part.doc.metadata.part_number().unwrap().to_string();
+        assert_eq!(part.doc.metadata.revision(), Some("B"));
+        found.insert(pn);
+    }
+    for name in names {
+        assert!(found.contains(&format!("PN-{name}-001")), "{found:?}");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// #31156: a STEP assembly holds the captured places, so a move not captured yet is said.
+#[test]
+fn step_export_says_a_move_not_captured_yet() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "PartA"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10}));
+    let id = s.doc.occurrences[0].id;
+    let mut moved = s.doc.occurrences[0].transform;
+    moved[0][3] += 50.0;
+    s.pending_moves.insert(id, moved);
+    let path = dir.path().join("moved.step");
+    let out = run(&mut s, "file.export", json!({"path": path.to_string_lossy()}));
+    assert!(out["warnings"].to_string().contains("capture_position"), "{out}");
+}
+
+/// #32276: a fresh insert of a 12,000-body STEP assembly imports all 12,000 placements with no
+/// warning, while a design saved under the earlier 10,000-body cap keeps a feature warning on open
+/// and re-save saying the import was cut at insert and to insert it again to bring the rest.
+#[test]
+fn old_design_cut_at_ten_thousand_step_bodies_keeps_cut_warning_on_open_and_resave() {
+    use solidcraft_kernel::{ExportBody, ExportProduct, StepHeader, box_solid, step_export_products};
+
+    let dir = tempfile::tempdir().unwrap();
+    let cube = box_solid(Vec3::ZERO, Vec3::new(5.0, 5.0, 5.0)).unwrap();
+    let mut children = Vec::with_capacity(12_000);
+    for k in 0..12_000usize {
+        let (x, y) = ((k % 120) as f64 * 10.0, (k / 120) as f64 * 10.0);
+        let m = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [x, y, 0.0, 1.0]];
+        children.push((1, m, format!("P:{k}")));
+    }
+    let products = vec![
+        ExportProduct { part_number: String::new(), revision: String::new(), name: "Assembly".into(), bodies: Vec::new(), children },
+        ExportProduct {
+            part_number: String::new(),
+            revision: String::new(),
+            name: "Block".into(),
+            bodies: vec![ExportBody { name: "Block".into(), body: &cube, color: None }],
+            children: Vec::new(),
+        },
+    ];
+    let step_path = dir.path().join("twelve-thousand.step");
+    std::fs::write(&step_path, step_export_products(&products, 0, &StepHeader::default()).unwrap()).unwrap();
+
+    // Fresh insert under the raised cap: all 12,000 placed bodies, no warning.
+    let mut fresh = Session::default();
+    let inserted = run(&mut fresh, "file.insert_step", json!({"path": step_path.to_string_lossy()}));
+    let feat_id = inserted["feature"].as_u64().unwrap();
+    assert_eq!(fresh.world_state().unwrap().bodies.len(), 12_000);
+    assert_eq!(fresh.model.result(feat_id).and_then(|r| r.warning.as_deref()), None);
+
+    // Simulate a 0.64.0 design saved when the STEP reader stopped at 10,000 bodies: only the top
+    // occurrence + the first 10,000 part occurrences were created, the feature stored 10,000 body
+    // slots, and the remaining assembly tree children had empty bodies/items.
+    let mut old_doc = (*fresh.doc).clone();
+    old_doc.occurrences.truncate(10_001);
+    let f = old_doc.feature_mut(feat_id).unwrap();
+    f.body_names.truncate(10_000);
+    if let solidcraft_doc::FeatureKind::Import { components, skip, .. } = &mut f.kind {
+        if let Some(root) = components.first_mut() {
+            for child in root.children.iter_mut().skip(10_000) {
+                child.bodies.clear();
+                child.items.clear();
+            }
+        }
+        skip.retain(|&idx| idx < 10_000);
+    }
+    let old_path = dir.path().join("cut-at-10000.sc");
+    std::fs::write(&old_path, solidcraft_io::write_design(&old_doc).unwrap()).unwrap();
+
+    // Opening the 0.64.0 design re-reads the STEP text (12,000 bodies) while placements stay at
+    // 10,000; the feature must carry an explicit warning instead of looking silently complete.
+    let mut reopened = Session::default();
+    run(&mut reopened, "doc.open", json!({"path": old_path.to_string_lossy()}));
+    assert_eq!(reopened.world_state().unwrap().bodies.len(), 10_000);
+    let warn = reopened.model.result(feat_id).and_then(|r| r.warning.clone()).expect("cut warning must remain on open");
+    assert!(warn.contains("cut at 10000 bodies") && warn.contains("insert it again"), "{warn}");
+
+    // Re-saving and reopening must keep the warning intact as well.
+    let resaved_path = dir.path().join("resaved.sc");
+    run(&mut reopened, "file.save_as", json!({"path": resaved_path.to_string_lossy()}));
+    let mut reopened_again = Session::default();
+    run(&mut reopened_again, "doc.open", json!({"path": resaved_path.to_string_lossy()}));
+    assert_eq!(reopened_again.world_state().unwrap().bodies.len(), 10_000);
+    let warn2 = reopened_again.model.result(feat_id).and_then(|r| r.warning.clone()).expect("cut warning must survive re-save");
+    assert!(warn2.contains("cut at 10000 bodies") && warn2.contains("insert it again"), "{warn2}");
 }

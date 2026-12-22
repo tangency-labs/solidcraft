@@ -1,6 +1,7 @@
 //! Local Weld form; the dialog adapter saves its settings and supported symbol through commands.
 //! The hidden public module is solely the native preview's entry point.
 
+use cad_geom::det::DetMath;
 use egui::{Rect, Ui};
 use solidcraft_theme::Tokens;
 
@@ -33,36 +34,70 @@ pub struct TypeInfo {
     pub family: usize,
 }
 
-// One source of type metadata; the four quick choices and the family picker share it.
+// One source of type metadata; the four quick choices and the family picker share it. The icons
+// are the welds' elementary symbols (ISO 2553) on a reference line; a groove weld's follows its
+// groove ([`groove_icon`]).
 macro_rules! types {
     ($( $variant:ident, $id:literal, $icon:literal, $kind:ident, $visible:literal, $soon:literal, $tbd:literal, $family:literal; )*) => {
         #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
         pub enum WeldType { #[default] Fillet, $($variant,)* }
         pub const TYPES: &[TypeInfo] = &[
-            TypeInfo { weld_type: WeldType::Fillet, label: "ui.weld.type.fillet", icon: "weld_type_fillet", kind: WhereKind::Line, visible: true, soon: false, look_tbd: false, family: 0 },
+            TypeInfo { weld_type: WeldType::Fillet, label: "ui.weld.type.fillet", icon: "weld_symbol_fillet", kind: WhereKind::Line, visible: true, soon: false, look_tbd: false, family: 0 },
             $(TypeInfo { weld_type: WeldType::$variant, label: concat!("ui.weld.type.", $id), icon: $icon, kind: WhereKind::$kind, visible: $visible, soon: $soon, look_tbd: $tbd, family: $family },)*
         ];
     }
 }
 types! {
-    Butt, "butt", "weld_type_groove", Line, true, false, false, 0;
-    Edge, "edge", "weld_type_edge", Line, false, true, false, 0;
-    Plug, "plug", "weld_type_plug_slot", Hole, false, true, false, 1;
-    Spot, "spot", "weld_type_spot", Point, true, false, false, 2;
-    Seam, "seam", "weld_type_resistance_seam", Line, false, true, false, 0;
-    Stud, "stud", "weld_type_stud", Ring, false, true, false, 3;
-    Surfacing, "surfacing", "weld_type_overlay", Area, false, true, false, 4;
-    Tack, "tack", "weld_flag_tack", Line, true, true, false, 0;
+    Butt, "butt", "weld_symbol_v", Line, true, false, false, 0;
+    Edge, "edge", "weld_symbol_edge", Line, false, false, false, 0;
+    Plug, "plug", "weld_symbol_plug", Hole, false, false, false, 1;
+    Spot, "spot", "weld_symbol_spot", Point, true, false, false, 2;
+    Seam, "seam", "weld_symbol_seam", Line, false, false, false, 0;
+    Stud, "stud", "weld_symbol_stud", Ring, false, false, false, 3;
+    Surfacing, "surfacing", "weld_symbol_surfacing", Area, false, false, false, 4;
+    Tack, "tack", "weld_symbol_tack", Line, true, false, false, 0;
 }
 
 impl WeldType {
+    /// Whether the type floats on sketch curves with no part (T79): spot and seam welds join
+    /// sheets and plug and stud welds stand on a part, so a sketch only guides them.
+    pub fn floats(self) -> bool {
+        matches!(self, WeldType::Fillet | WeldType::Butt | WeldType::Edge | WeldType::Tack | WeldType::Surfacing)
+    }
+
     pub fn info(self) -> &'static TypeInfo {
         // Exhaustive table above; use a safe fallback if a future variant omits its row.
         TYPES.iter().find(|t| t.weld_type == self).unwrap_or(&TYPES[0])
     }
 }
 
-pub use solidcraft_panel_layout::form::weld::Face;
+/// The icon of a groove weld made with the groove at `groove` in the document's list
+/// (`solidcraft_engine::doc::weld::ALL_GROOVES`): that groove's elementary symbol.
+fn groove_icon(groove: usize) -> &'static str {
+    const ICONS: &[&str] = &[
+        "weld_symbol_square",
+        "weld_symbol_v",
+        "weld_symbol_bevel",
+        "weld_symbol_u",
+        "weld_symbol_j",
+        "weld_symbol_y",
+        "weld_symbol_hy",
+        "weld_symbol_x",
+        "weld_symbol_k",
+        "weld_symbol_uu",
+        "weld_symbol_jj",
+        "weld_symbol_flare_bevel",
+        "weld_symbol_flare_v",
+    ];
+    ICONS.get(groove).copied().unwrap_or("weld_symbol_v")
+}
+
+pub use solidcraft_ui_intent::form::weld::Face;
+
+/// A face with a height to give: flat has none, nor has the standard one, which is built flat.
+pub(crate) fn curved(face: Face) -> bool {
+    matches!(face, Face::Convex | Face::Concave)
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct Picks {
@@ -74,6 +109,10 @@ pub struct Picks {
     pub area: Vec<String>,
 }
 
+/// A half's face height when none is typed, with "Different shape per half" on (design owner,
+/// #29353).
+pub const HALF_HEIGHT: &str = "0.5";
+
 #[derive(Clone, Debug)]
 pub struct SizeValues {
     pub a: String,
@@ -81,6 +120,12 @@ pub struct SizeValues {
     pub z1: String,
     pub z2: String,
     pub h: String,
+    /// The first half's face height (fillet, "Different shape per half"), as typed in this panel:
+    /// empty is [`HALF_HEIGHT`].
+    pub h1: String,
+    /// The second half's face height (fillet, "Different shape per half"), as typed: empty takes
+    /// the first half's.
+    pub h2: String,
     pub s: String,
     pub d: String,
     pub n: String,
@@ -97,6 +142,8 @@ impl Default for SizeValues {
             z1: String::new(),
             z2: String::new(),
             h: "1.0".into(),
+            h1: String::new(),
+            h2: String::new(),
             s: String::new(),
             d: "5.0".into(),
             n: "4".into(),
@@ -129,28 +176,32 @@ pub struct WeldNotice {
     pub kind: NoticeKind,
     /// A catalog id, never an untranslated sentence.
     pub message: &'static str,
+    /// `message` already worded with its numbers in the app's language (a built weld's notice,
+    /// #24180 W19); none: `message`'s own words.
+    pub text: Option<String>,
     pub action: Option<NoticeAction>,
 }
 
 impl WeldNotice {
     pub fn fillet_samples() -> Vec<Self> {
         vec![
-            Self { kind: NoticeKind::Warn, message: "ui.weld.notice.tight", action: None },
-            Self { kind: NoticeKind::Refusal, message: "ui.weld.notice.fit", action: Some(NoticeAction::UseFit("6.2".into())) },
+            Self { kind: NoticeKind::Warn, message: "ui.weld.notice.tight", text: None, action: None },
+            Self { kind: NoticeKind::Refusal, message: "ui.weld.notice.fit", text: None, action: Some(NoticeAction::UseFit("6.2".into())) },
         ]
     }
     pub fn all_samples() -> Vec<Self> {
         let mut items = Self::fillet_samples();
         items.extend([
-            Self { kind: NoticeKind::Clash, message: "ui.weld.notice.clash", action: None },
+            Self { kind: NoticeKind::Clash, message: "ui.weld.notice.clash", text: None, action: None },
             Self {
                 kind: NoticeKind::Refusal,
                 message: "ui.weld.notice.section",
+                text: None,
                 action: Some(NoticeAction::Stretches(vec!["ui.weld.stretch.first".into(), "ui.weld.stretch.second".into()])),
             },
-            Self { kind: NoticeKind::Warn, message: "ui.weld.notice.iso", action: None },
-            Self { kind: NoticeKind::Lost, message: "ui.weld.notice.lost", action: Some(NoticeAction::PickAgain) },
-            Self { kind: NoticeKind::Info, message: "ui.weld.notice.depth", action: None },
+            Self { kind: NoticeKind::Warn, message: "ui.weld.notice.iso", text: None, action: None },
+            Self { kind: NoticeKind::Lost, message: "ui.weld.notice.lost", text: None, action: Some(NoticeAction::PickAgain) },
+            Self { kind: NoticeKind::Info, message: "ui.weld.notice.depth", text: None, action: None },
         ]);
         items
     }
@@ -162,8 +213,21 @@ pub struct WeldTypeDraft {
     kind: WeldType,
     size: SizeValues,
     face: Face,
+    blend_toes: bool,
     process: String,
     overlap: String,
+}
+
+/// A length of an intermittent row on its run (6d): `start` mm from the run's first end and
+/// `length` long, between `room` (the previous length's end, or the run's first end, and the next
+/// one's start, or the run's last end); `of` lengths on its side.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SectionSpan {
+    pub run: [[f64; 3]; 2],
+    pub start: f64,
+    pub length: f64,
+    pub room: [f64; 2],
+    pub of: usize,
 }
 
 /// The command adapter consumes the active draft.
@@ -180,32 +244,134 @@ pub struct WeldPanelState {
     pub add_fillet: bool,
     pub focus_dimension: Option<&'static str>,
     pub picks: Picks,
-    pub picks_expanded: bool,
+    /// The box each pick of the list the type shows is in (0: the joint; a butt weld's backing
+    /// strip or a stud's plate: 1), in the same order. The dialog fills it.
+    pub pick_roles: Vec<usize>,
+    /// The pick whose row is under the pointer, lit in the view.
+    pub pick_hovered: Option<usize>,
+    /// Size up to's box was clicked: the next pick in the view is what the weld reaches.
+    pub size_target_active: bool,
     pub size: SizeValues,
     pub size_by_leg: bool,
+    /// A fillet sized by its two legs z1 and z2 (the a or z box is then hidden, its value kept).
+    pub unequal_legs: bool,
+    /// 0: arrow side, 1: other side. Both sides is `both_sides`, with the arrow side here.
     pub side: usize,
     pub face: Face,
+    /// The second half's face, with `different_halves` on a fillet.
+    pub face2: Face,
+    /// A groove weld's convex cap running out smoothly over the plates (`face` is then convex).
     pub blend_toes: bool,
+    /// A surfacing layer laid as separate rows of width w (else one smooth layer: no w, no overlap).
+    pub surfacing_rows: bool,
     pub sheet_picked: bool,
     pub tangent_chain: bool,
+    /// Intermittent lengths (6b): how many (empty: as many as fit along the path), each
+    /// `span_length` long, `span_pitch` apart centre to centre or `span_gap` apart end to start
+    /// (`span_by_gap`).
     pub span_count: String,
     pub span_pitch: String,
     pub span_length: String,
+    pub span_gap: String,
+    pub span_by_gap: usize,
     pub spans: bool,
+    /// From/To (6a): the weld covers part of its path, `extent_length` long from `extent_start`
+    /// (mm, expressions) after the path's start.
+    pub extent: bool,
+    pub extent_start: String,
+    pub extent_length: String,
+    /// The length of the weld's path (mm), as its preview's builder tells it; none before a
+    /// preview, or where the builder does not tell it.
+    pub path_length: Option<f64>,
+    /// The straight run From/To is laid along, from the end its start is measured from, as the
+    /// preview's builder tells it: the drag arrows for the start and the length stand on it.
+    pub path_run: Option<[[f64; 3]; 2]>,
+    /// The same for a sketch path that turns (arcs, corners): points along it, each with how far
+    /// along it is (mm); empty for the others.
+    pub path_course: Vec<(f64, [f64; 3])>,
+    /// The lengths of an intermittent row in space, per side built, with the run they are laid
+    /// along from the end they are measured from, as the preview's builder tells them (6d).
+    pub section_runs: Vec<([[f64; 3]; 2], Vec<solidcraft_engine::doc::weld_fillet::PlacedSection>)>,
+    /// The lengths set on their own (6d), saved with the weld.
+    pub sections: Vec<solidcraft_engine::doc::weld::WeldSection>,
+    /// The length picked in the view, as (other side, number): its drag arrows are shown.
+    pub section_picked: Option<(bool, u32)>,
+    /// The Instances to skip field is active: each length has a checkbox in the view.
+    pub skipping: bool,
     pub both_sides: bool,
+    /// With `both_sides`: the other side's own weld where it differs from the arrow side (set in
+    /// the symbol editor: its type, groove, finish and sizes are read from here, the rest is this
+    /// panel's). None: the same weld on both sides.
+    pub other: Option<Box<WeldPanelState>>,
     pub staggered: bool,
+    /// The start end's shape and the last end's (6c): square, tapered, rounded.
     pub ends: usize,
+    pub last_end: usize,
     pub sharp_mitre: bool,
-    /// An edge weld's cap wrapped round its path's corners instead of following the material.
-    pub wrap_corners: bool,
+    /// How an edge weld's cap turns its path's corners, by its place in
+    /// [`solidcraft_engine::doc::weld::CORNERS`]: mitred (the default), rounded, wrapped.
+    pub corners: usize,
+    /// How a fillet's beads meet round an outside corner of its path: wrapped (0, the default)
+    /// or mitred (1). Rounded is wrapped on a fillet, whose root runs on the corner.
+    pub fillet_corners: usize,
+    /// Corners clicked in the view to turn on their own, against the Corners choice (pg2 W2),
+    /// saved with the weld.
+    pub corners_at: Vec<solidcraft_engine::doc::weld::CornerAt>,
+    /// The path's corners as the preview's builder tells them: each one's point, how it turns
+    /// (mitred, rounded or wrapped), and whether it can turn another way. Drawn in the view to be
+    /// clicked.
+    pub preview_corners: Vec<([f64; 3], &'static str, bool)>,
     pub merge_crossing: bool,
     pub different_halves: bool,
     pub field_weld: bool,
     pub all_around: bool,
+    /// A fillet's run is closed round its joint, as read from the parts (a ring round a stud, a
+    /// rod or a tube): all around by itself, so no ends and no other side are offered.
+    pub closed_run: bool,
+    /// A seam weld is a stake weld, as read from the parts (its pick on a skin with a web
+    /// standing under it): its own size sketch and its depth into the web.
+    pub stake: bool,
+    /// A stake weld's width at the faying surface, as read from the parts: the size its symbol
+    /// carries (ISO 2553:2019 5.13). None for any other weld, or no width yet.
+    pub stake_size: Option<f64>,
+    /// Why the parts give this weld no other side, as read from them (a fillet with no corner
+    /// behind its standing part, an edge weld all around): Other side and Both are greyed with it.
+    pub no_other_side: Option<&'static str>,
+    /// A butt weld joins a T whose stem is cut from one face only, as read from the parts: its
+    /// side is offered (the bead stays in the cut, the other side is where the arrow points), and
+    /// Both is greyed (that is a K).
+    pub t_one_face: bool,
+    /// A point of a sketch is among the picks: "All points of this sketch" is offered.
+    pub sketch_points: bool,
     pub process: String,
     pub process_search: String,
     pub spot_look: usize,
+    /// The spots labelled once, d ○ n (e), where they lie evenly in a row; else one symbol each.
+    pub spots_grouped: bool,
+    /// Where the picked spots are, in pick order (set with the picks), for the symbol of a row.
+    pub spot_points: Vec<[f64; 3]>,
+    /// The 3D symbol's own font, size and line width (W79); unset parts take the design's.
+    pub symbol_look: solidcraft_engine::doc::weld_symbol_place::Look,
+    /// The 3D symbol's own colour as typed, #RRGGBB; empty: the design's.
+    pub symbol_colour: String,
+    /// What is typed to find a font for the 3D symbol.
+    pub symbol_font_search: String,
+    /// The colour of beads without one of their own, from the settings; none: weld blue. Not the
+    /// weld's: nothing of it is saved.
+    pub standard_bead: Option<[u8; 3]>,
+    /// The beads' own colour as typed, #RRGGBB (W68); empty: weld blue.
+    pub bead_colour: String,
+    /// The beads without their process's texture (W73).
+    pub plain_texture: bool,
     pub passes_shown: bool,
+    /// Passes per layer, root first, as typed ("1, 2, 3"); empty: one pass.
+    pub passes_layout: String,
+    /// Each layer of passes no taller than this, as typed (mm); empty: from the standard.
+    pub pass_height: String,
+    /// How the layers lie: 0 stacked up out of the joint, 1 side by side across it.
+    pub passes_vertical: usize,
+    /// The Multiple passes section's rows are shown.
+    pub passes_open: bool,
     pub penetration_shown: bool,
     pub advanced_open: bool,
     pub density: String,
@@ -214,6 +380,62 @@ pub struct WeldPanelState {
     pub notices: Vec<WeldNotice>,
     pub type_picker_open: bool,
     pub tack_mode: usize,
+    /// A stud weld's stud is picked by its own part (its foot edge or side), which gives its size.
+    pub stud_picked: bool,
+    /// A butt weld's picks are two cut faces touching on a mitre (B18): its toes' width `w` is
+    /// asked for and Concave is not offered.
+    pub mitre_joint: bool,
+    /// The Symbol section's rows are shown.
+    pub symbol_open: bool,
+    /// Set by a click on the pinned symbol, which only reads the panel: the next pass opens the
+    /// Symbol section and gives its size box the keyboard.
+    pub symbol_requested: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Quality level kept with the weld, `<standard>-<B|C|D>` ("ISO 5817-C"); empty: none.
+    pub quality: String,
+    /// ISO 6947 welding position (PA..PK); empty: none.
+    pub position: String,
+    /// Filler metal designation; empty: none.
+    pub filler: String,
+    /// Welding procedure specification reference; empty: none.
+    pub wps: String,
+    /// Free text for the symbol's tail; empty: none.
+    pub tail_text: String,
+    /// The testing note; empty: none.
+    pub ndt_note: String,
+    /// A saved weld's testing methods with their extents, kept as they are when it is edited.
+    pub ndt_methods: std::collections::BTreeMap<String, f64>,
+    /// The welds placed with this panel while it is open, listed in it: id, name ("W2 Fillet")
+    /// and whether it is the one edited now. The dialog fills it.
+    pub made: Vec<(u64, String, bool)>,
+    /// A saved weld is edited (its 3D symbol can be reset, W17). The dialog fills it.
+    pub editing: bool,
+    /// Picks of several types (#24180 W7): the welds one OK makes, each row's text ("W5 Fillet ·
+    /// …") and whether it is the one shown; empty for picks of one type. The dialog fills it.
+    pub will_create: Vec<(String, bool)>,
+    /// The picks of those that no weld takes, each with why.
+    pub left_out: Vec<String>,
+    /// The picks are sketch curves: a floating weld along them (T79). The dialog fills it.
+    pub floating: bool,
+    /// A floating weld's angle as typed, degrees: a fillet's between its legs, a groove's α or β;
+    /// empty: 90 for a fillet, ISO 9692-1's for a groove.
+    pub float_angle: String,
+    /// A floating weld's second leg, or its groove, below the sketch's plane.
+    pub flip_up: bool,
+    /// Tangent Chain while sketch curves are picked: whether a curve picked brings every curve that
+    /// carries it on smoothly. None: no curve is picked. The dialog fills it.
+    pub sketch_chain: Option<bool>,
+    /// A floating groove's root face c and root radius R as typed, mm; empty: ISO 9692-1's.
+    pub root_face: String,
+    pub root_radius: String,
+    /// How wide a floating groove opens at the top, W, mm: what its other sizes give, or as typed,
+    /// which sets its angle; with the sizes it was last worked out from.
+    pub groove_width: String,
+    pub width_from: String,
+    /// The groove was read from the plates picked. The dialog fills it.
+    pub groove_read: bool,
+    /// The design's length unit when the panel opened, its name and its length in mm (item 18):
+    /// the boxes show and send bare lengths in it, as weld.create reads them.
+    pub unit: (String, f64),
 }
 
 impl Default for WeldPanelState {
@@ -230,31 +452,73 @@ impl Default for WeldPanelState {
             add_fillet: false,
             focus_dimension: None,
             picks: Picks::default(),
-            picks_expanded: false,
+            pick_roles: Vec::new(),
+            pick_hovered: None,
+            size_target_active: false,
             size: SizeValues::default(),
             size_by_leg: false,
+            unequal_legs: false,
             side: 0,
-            face: Face::Convex,
+            face: Face::Standard,
+            face2: Face::Convex,
             blend_toes: false,
+            // separate rows, as a surfacing job lays them (pg2 group 5, 12 Dec)
+            surfacing_rows: true,
             sheet_picked: false,
             tangent_chain: false,
-            span_count: "4".into(),
+            span_count: String::new(),
             span_pitch: "40".into(),
             span_length: "10".into(),
+            span_gap: "30".into(),
+            // as ISO 2553:2019 writes them, n × l (e): the space between two lengths
+            span_by_gap: 1,
             spans: false,
+            extent: false,
+            extent_start: "0".into(),
+            extent_length: "100".into(),
+            path_length: None,
+            path_run: None,
+            path_course: Vec::new(),
+            section_runs: Vec::new(),
+            sections: Vec::new(),
+            section_picked: None,
+            skipping: false,
             both_sides: false,
+            other: None,
             staggered: false,
             ends: 0,
+            last_end: 0,
             sharp_mitre: false,
-            wrap_corners: false,
+            corners: 0,
+            fillet_corners: 0,
+            corners_at: Vec::new(),
+            preview_corners: Vec::new(),
             merge_crossing: true,
             different_halves: false,
             field_weld: false,
             all_around: false,
+            closed_run: false,
+            stake: false,
+            stake_size: None,
+            no_other_side: None,
+            t_one_face: false,
+            sketch_points: false,
             process: "135".into(),
             process_search: String::new(),
             spot_look: 0,
+            spots_grouped: false,
+            spot_points: Vec::new(),
+            symbol_look: Default::default(),
+            symbol_colour: String::new(),
+            symbol_font_search: String::new(),
+            standard_bead: None,
+            bead_colour: String::new(),
+            plain_texture: false,
             passes_shown: false,
+            passes_layout: String::new(),
+            pass_height: String::new(),
+            passes_vertical: 0,
+            passes_open: false,
             penetration_shown: false,
             advanced_open: false,
             density: String::new(),
@@ -263,13 +527,504 @@ impl Default for WeldPanelState {
             notices: Vec::new(),
             type_picker_open: false,
             tack_mode: 0,
+            stud_picked: false,
+            mitre_joint: false,
+            symbol_open: false,
+            symbol_requested: std::sync::Arc::default(),
+            quality: String::new(),
+            position: String::new(),
+            filler: String::new(),
+            wps: String::new(),
+            tail_text: String::new(),
+            ndt_note: String::new(),
+            ndt_methods: std::collections::BTreeMap::new(),
+            made: Vec::new(),
+            editing: false,
+            will_create: Vec::new(),
+            left_out: Vec::new(),
+            floating: false,
+            float_angle: String::new(),
+            flip_up: false,
+            sketch_chain: None,
+            root_face: String::new(),
+            root_radius: String::new(),
+            groove_width: String::new(),
+            width_from: String::new(),
+            groove_read: false,
+            unit: ("mm".into(), 1.0),
         }
     }
 }
 
+/// The colour of a box of picks in the panel and of its picks in the view: the joint's in the
+/// selection colour, a second part's (a backing strip, a stud's plate) and Size up to's each in
+/// a colour of its own (theme tokens, no new ones).
+pub(crate) fn pick_colour(role: usize) -> egui::Color32 {
+    crate::tool_form::pick_colour(pick_ink(role))
+}
+
+/// The view colour of a box's picks by its role: the first box's, the second's, any later one's.
+pub(crate) fn pick_ink(role: usize) -> solidcraft_ui_intent::form::PickColour {
+    use solidcraft_ui_intent::form::PickColour;
+    match role {
+        0 => PickColour::Selection,
+        1 => PickColour::FirstAxis,
+        _ => PickColour::ThirdAxis,
+    }
+}
+
 impl WeldPanelState {
+    /// The list of picks (chips) the weld type shows.
+    pub(crate) fn pick_list(&mut self) -> &mut Vec<String> {
+        sections::picks(self)
+    }
+
+    /// A length box's text in mm: a bare number in the panel's unit, or a number with its unit
+    /// written (the view's drag arrows write one). None for anything else.
+    pub fn mm(&self, text: &str) -> Option<f64> {
+        let text = text.trim();
+        if let Some(v) = crate::ui_kit::parse_number(text) {
+            return Some(v * self.unit.1);
+        }
+        let (number, unit) = text.rsplit_once(' ')?;
+        let (_, scale) = solidcraft_engine::doc::expr::unit_info(unit.trim())?;
+        crate::ui_kit::parse_number(number).map(|v| v * scale)
+    }
+
+    /// A length in mm as a box shows it: a bare number in the panel's unit, to a millionth of it.
+    pub fn shown(&self, mm: f64) -> String {
+        format!("{}", (mm / self.unit.1 * 1e6).round() / 1e6)
+    }
+
+    /// A box's text for a key read in mm whatever the design (the spans' `length_mm`,
+    /// `pitch_mm`): a bare number gets the panel's unit written; anything else goes as typed.
+    pub fn sent(&self, text: &str) -> String {
+        if self.unit.0 != "mm" && crate::ui_kit::parse_number(text).is_some() { format!("{} {}", text.trim(), self.unit.0) } else { text.to_owned() }
+    }
+
+    /// The panel set to the design's unit `unit` (name, mm per unit) on a new weld: its starting
+    /// lengths (mm) become round numbers of that unit, as other dialogs' defaults do.
+    pub fn in_unit(&mut self, unit: (String, f64), round: impl Fn(&str) -> String) {
+        if unit.0 == "mm" {
+            return;
+        }
+        self.unit = unit;
+        let s = &mut self.size;
+        for text in [
+            &mut s.a,
+            &mut s.z,
+            &mut s.h,
+            &mut s.d,
+            &mut s.t,
+            &mut s.w,
+            &mut self.span_pitch,
+            &mut self.span_length,
+            &mut self.span_gap,
+            &mut self.extent_length,
+        ] {
+            if !text.trim().is_empty() {
+                *text = round(text);
+            }
+        }
+        // the pitch from the round length and gap, which the panel shows (Gap is the default)
+        if let (Some(length), Some(gap)) = (crate::ui_kit::parse_number(&self.span_length), crate::ui_kit::parse_number(&self.span_gap)) {
+            self.span_pitch = format!("{}", ((length + gap) * 1e6).round() / 1e6);
+        }
+    }
+
+    /// The groove's name in the document's list.
+    pub fn groove_name(&self) -> &'static str {
+        solidcraft_engine::doc::weld::ALL_GROOVES.get(self.groove).copied().unwrap_or("v")
+    }
+
+    /// A floating groove's depth: its plates' thickness (the one its empty box stands for where
+    /// none is typed), or how deep a partial one goes. None while its box holds no number.
+    pub fn float_depth(&self) -> Option<f64> {
+        let (text, basic) = if self.partial_penetration {
+            (&self.size.s, 3.0)
+        } else {
+            (&self.size.t, solidcraft_engine::doc::weld_float::basic_depth(self.groove_name()))
+        };
+        if text.trim().is_empty() { Some(basic) } else { self.mm(text) }
+    }
+
+    /// A floating groove's preparation as typed (mm, the angle in degrees), an empty or unread
+    /// box left out.
+    pub fn groove_asked(&self) -> solidcraft_engine::doc::weld_float::GrooveAsked {
+        solidcraft_engine::doc::weld_float::GrooveAsked {
+            gap: self.mm(&self.root_gap),
+            angle: crate::ui_kit::parse_number(&self.float_angle),
+            root_face: self.mm(&self.root_face),
+            radius: self.mm(&self.root_radius),
+        }
+    }
+
+    /// A floating groove's dimensions, its empty boxes filled in; None for another weld, or a
+    /// groove that cannot be cut so.
+    pub fn groove_dims(&self) -> Option<solidcraft_engine::doc::weld_float::GrooveDims> {
+        if !(self.floating && self.weld_type == WeldType::Butt) {
+            return None;
+        }
+        solidcraft_engine::doc::weld_float::groove_dims(self.groove_name(), self.float_depth()?, &self.groove_asked()).ok()
+    }
+
     pub fn where_kind(&self) -> WhereKind {
         if self.weld_type == WeldType::Tack && self.tack_mode == 2 { WhereKind::Point } else { self.weld_type.info().kind }
+    }
+
+    /// The weld types whose bead From/To cuts (6a); a fillet closed round its joint too, laid
+    /// from where its ring starts (#24180 W10).
+    pub fn extent_built(&self) -> bool {
+        matches!(self.weld_type, WeldType::Fillet | WeldType::Butt | WeldType::Edge | WeldType::Seam)
+    }
+
+    /// The weld types whose tacks or spots are numbered for Instances to skip, with no row of
+    /// lengths (pg2-4).
+    pub fn instances_built(&self) -> bool {
+        matches!(self.weld_type, WeldType::Tack | WeldType::Spot)
+    }
+
+    /// The length `number` of a side's row as set on its own (6d), added with nothing set when it
+    /// has no edit yet.
+    pub fn section_mut(&mut self, other_side: bool, number: u32) -> &mut solidcraft_engine::doc::weld::WeldSection {
+        let at = match self.sections.iter().position(|s| s.number == number && s.other_side == other_side) {
+            Some(at) => at,
+            None => {
+                self.sections.push(solidcraft_engine::doc::weld::WeldSection { number, other_side, ..Default::default() });
+                self.sections.len() - 1
+            }
+        };
+        &mut self.sections[at]
+    }
+
+    /// How a corner not clicked turns: the Corners choice of the weld type shown.
+    pub fn corner_default(&self) -> &'static str {
+        if self.weld_type == WeldType::Edge {
+            solidcraft_engine::doc::weld::CORNERS.get(self.corners).copied().unwrap_or("mitred")
+        } else if self.fillet_corners == 1 {
+            "mitred"
+        } else {
+            "wrapped"
+        }
+    }
+
+    /// How a click turns a corner that turns `now` (pg2 W2): a fillet's swaps between mitred and
+    /// wrapped, an edge weld's goes on through mitred, rounded and wrapped.
+    pub fn corner_next(&self, now: &str) -> &'static str {
+        let shapes = solidcraft_engine::doc::weld::CORNERS;
+        if self.weld_type == WeldType::Edge {
+            let k = shapes.iter().position(|c| *c == now).unwrap_or(0);
+            shapes.get((k + 1) % shapes.len()).copied().unwrap_or("mitred")
+        } else if now == "mitred" {
+            "wrapped"
+        } else {
+            "mitred"
+        }
+    }
+
+    /// A click on the corner at `at`, which turns `now`: it turns the next way from then on. A
+    /// corner turned back to the Corners choice is no longer kept on its own.
+    pub fn turn_corner(&mut self, at: [f64; 3], now: &str) {
+        let same = |c: &solidcraft_engine::doc::weld::CornerAt| {
+            (0..3).all(|k| (c.at[k] - at[k]).abs() <= solidcraft_engine::doc::weld_build::CORNER_SAME_MM)
+        };
+        let next = self.corner_next(now);
+        self.corners_at.retain(|c| !same(c));
+        if next != self.corner_default() {
+            self.corners_at.push(solidcraft_engine::doc::weld::CornerAt { at, corners: next.to_owned() });
+        }
+    }
+
+    /// "Wrap all corners": the clicked corners forgotten and the Corners choice set to wrapped.
+    pub fn wrap_all_corners(&mut self) {
+        self.corners_at.clear();
+        if self.weld_type == WeldType::Edge {
+            self.corners = 2;
+        } else {
+            self.fillet_corners = 0;
+        }
+    }
+
+    /// Where the length `number` of a side's row stands on its run (6d), its own start and length
+    /// where set: see [`SectionSpan`].
+    pub fn section_span(&self, other_side: bool, number: u32) -> Option<SectionSpan> {
+        let (run, row) = self.section_runs.iter().find(|(_, row)| row.first().is_some_and(|s| s.other_side == other_side))?;
+        let mut spans: Vec<(u32, [f64; 2])> = row
+            .iter()
+            .map(|s| {
+                let edit = self.sections.iter().find(|e| e.number == s.number && e.other_side == other_side);
+                let start = edit.and_then(|e| e.start).unwrap_or(s.along[0]);
+                let length = edit.and_then(|e| e.length).unwrap_or(s.along[1] - s.along[0]);
+                (s.number, [start, length])
+            })
+            .collect();
+        spans.sort_by(|a, b| a.1[0].total_cmp(&b.1[0]));
+        let k = spans.iter().position(|(n, _)| *n == number)?;
+        let [start, length] = spans[k].1;
+        let low = k.checked_sub(1).map_or(0.0, |j| spans[j].1[0] + spans[j].1[1]);
+        // the last one's room ends at the path's end (a row over corners: its whole length)
+        let run_end = || self.path_length.unwrap_or_else(|| (0..3).map(|k| (run[1][k] - run[0][k]).det_powi(2)).sum::<f64>().sqrt());
+        let high = spans.get(k + 1).map_or_else(run_end, |(_, s)| s[0]);
+        Some(SectionSpan { run: *run, start, length, room: [low, high], of: row.len() })
+    }
+
+    /// The Multiple passes section is offered: fillet and butt welds.
+    pub fn passes_shown_for(&self) -> bool {
+        matches!(self.weld_type, WeldType::Fillet | WeldType::Butt)
+    }
+
+    /// Staggered is offered: a fillet's intermittent lengths on both sides (6b).
+    pub fn staggered_shown(&self) -> bool {
+        self.spans && self.both_sides && self.weld_type == WeldType::Fillet && self.extent_built()
+    }
+
+    /// Where From/To starts on the path, mm; 0 with no From/To, or while its box holds no number.
+    fn extent_from(&self) -> f64 {
+        if self.extent { self.mm(&self.extent_start).filter(|v| *v > 0.0).unwrap_or(0.0) } else { 0.0 }
+    }
+
+    /// How much of its path, `path` mm long, the weld covers: all of it, or its From/To.
+    pub fn covered_length(&self, path: f64) -> f64 {
+        let length = self.mm(&self.extent_length).filter(|v| self.extent && *v > 0.0);
+        length.map_or(path, |l| l.min(path - self.extent_from()).max(path.min(0.1)))
+    }
+
+    /// Cover `length` mm of the path, `path` mm long, from where the weld starts now: the From/To
+    /// moves toward the path's start where it would run past its end, and the whole path is none.
+    pub fn cover_length(&mut self, path: f64, length: f64) {
+        let from = self.extent_from().min((path - length).max(0.0));
+        // (an open From/To stays open at the whole path: its boxes do not come and go)
+        self.extent |= length < path - 1e-9;
+        if self.extent {
+            (self.extent_start, self.extent_length) = (self.shown(from), self.shown(length));
+        }
+    }
+
+    /// The spacing chosen the other way (pitch or gap): the same lengths, its box filled in to say
+    /// so, as far as the boxes hold numbers.
+    pub fn respaced(&mut self) {
+        let number = crate::ui_kit::parse_number;
+        let text = |v: f64| format!("{}", (v * 1e6).round() / 1e6);
+        let Some(length) = number(&self.span_length) else { return };
+        if self.span_by_gap == 1 {
+            if let Some(gap) = number(&self.span_pitch).map(|pitch| pitch - length).filter(|gap| *gap > 0.0) {
+                self.span_gap = text(gap);
+            }
+        } else if let Some(gap) = number(&self.span_gap) {
+            self.span_pitch = text(length + gap);
+        }
+    }
+
+    /// Why the intermittent lengths typed leave no gap between them, in words; none where they do,
+    /// or a box holds no number.
+    pub fn spans_problem(&self) -> Option<String> {
+        if !(self.spans && self.extent_built()) || self.span_count.trim() == "1" {
+            return None;
+        }
+        let length = self.mm(&self.span_length)?;
+        if self.span_pitch_value()? > length {
+            return None;
+        }
+        Some(if self.span_by_gap == 1 {
+            "The gap between two lengths must be more than 0.".to_owned()
+        } else {
+            format!(
+                "A pitch is from centre to centre: make it more than the weld length ({} {}), or choose Gap and type the space between them.",
+                self.shown(length),
+                self.unit.0
+            )
+        })
+    }
+
+    /// The intermittent lengths' pitch as saved (an expression): typed, or the length plus the
+    /// gap (6b), each bare number with the panel's unit written, as `pitch_mm` reads it.
+    pub fn span_pitch_text(&self) -> String {
+        if self.span_by_gap == 1 {
+            format!("({}) + ({})", self.sent(self.span_length.trim()), self.sent(self.span_gap.trim()))
+        } else {
+            self.sent(&self.span_pitch)
+        }
+    }
+
+    /// The intermittent lengths' pitch in mm, where the boxes hold numbers.
+    pub fn span_pitch_value(&self) -> Option<f64> {
+        if self.span_by_gap == 1 { Some(self.mm(&self.span_length)? + self.mm(&self.span_gap)?) } else { self.mm(&self.span_pitch) }
+    }
+
+    /// How much of the path the intermittent lengths have (mm): all of it, or its From/To.
+    fn spans_room(&self) -> Option<f64> {
+        let path = self.path_length?;
+        if !self.extent {
+            return Some(path);
+        }
+        let start = if self.extent_start.trim().is_empty() { 0.0 } else { self.mm(&self.extent_start)? };
+        Some(self.mm(&self.extent_length)?.min(path - start))
+    }
+
+    /// The count typed, two or more, with the length of each and the pitches its row takes: one
+    /// fewer than the count, and half of one more where the other side is staggered.
+    fn spans_counted(&self) -> Option<(u32, f64, f64)> {
+        let count: u32 = self.span_count.trim().parse().ok().filter(|n| *n >= 2)?;
+        let length = self.mm(&self.span_length).filter(|l| *l > 0.0)?;
+        let half = if self.staggered && self.staggered_shown() { 0.5 } else { 0.0 };
+        Some((count, length, f64::from(count - 1) + half))
+    }
+
+    /// Make the gap between the intermittent lengths small enough for the count typed, where it is
+    /// too wide for the path: as many are built as are asked for.
+    pub fn fit_spans(&mut self) {
+        let (Some((_, length, pitches)), Some(room), Some(pitch)) = (self.spans_counted(), self.spans_room(), self.span_pitch_value()) else {
+            return;
+        };
+        // (down to a micrometre, so the last one never runs past the end)
+        let widest = ((room - length) / pitches * 1e3).floor() / 1e3;
+        if pitch <= widest || widest <= length {
+            return;
+        }
+        (self.span_pitch, self.span_gap) = (self.shown(widest), self.shown(widest - length));
+    }
+
+    /// That fewer intermittent lengths are built than the count typed, in words, and what would
+    /// build them all; none where they all fit.
+    pub fn spans_short(&self) -> Option<String> {
+        let ((count, length, pitches), room, pitch) = (self.spans_counted()?, self.spans_room()?, self.span_pitch_value()?);
+        if !self.spans || pitch <= length || pitches * pitch + length <= room + 1e-6 {
+            return None;
+        }
+        let widest = (room - length) / pitches - length;
+        // in the panel's unit, to a tenth of a millimetre or a thousandth of an inch
+        let unit = &self.unit.0;
+        let places = if self.unit.1 > 1.0 { 3 } else { 1 };
+        let at = |mm: f64| format!("{:.places$}", mm / self.unit.1);
+        Some(if widest > 0.0 {
+            let (what, most) = if self.span_by_gap == 1 { ("gap", widest) } else { ("pitch", widest + length) };
+            format!("{count} do not fit in {} {unit}: the {what} can be at most {} {unit}.", at(room), at(most))
+        } else {
+            format!("{count} lengths of {} {unit} do not fit in {} {unit}.", self.shown(length), at(room))
+        })
+    }
+
+    /// How many intermittent lengths: the count typed, else as many whole ones as fit along the
+    /// path (within From/To), as long as the preview has told the path's length (6b).
+    pub fn span_count_value(&self) -> Option<u32> {
+        if !self.span_count.trim().is_empty() {
+            return self.span_count.trim().parse().ok();
+        }
+        let (length, pitch, room) = (self.mm(&self.span_length)?, self.span_pitch_value()?, self.spans_room()?);
+        if !(length > 0.0 && pitch > 0.0 && room.is_finite()) {
+            return None;
+        }
+        // a length ending within a hair of the path's end fits
+        let more = ((room - length) / pitch + 1e-9).floor().clamp(0.0, 9999.0);
+        Some(more as u32 + 1)
+    }
+
+    /// A fillet sized by two legs: chosen in the panel, or a leg has a value (a saved weld's).
+    pub fn legs_unequal(&self) -> bool {
+        self.weld_type == WeldType::Fillet && (self.unequal_legs || !self.size.z1.trim().is_empty() || !self.size.z2.trim().is_empty())
+    }
+
+    /// A surfacing layer laid as separate rows (else one smooth layer).
+    pub fn rows_separate(&self) -> bool {
+        self.weld_type == WeldType::Surfacing && self.surfacing_rows
+    }
+
+    /// The sizes the Size section has a box for as the weld is set now, by letter, in the order
+    /// they are listed. The sketch dimensions exactly these.
+    pub fn size_letters(&self) -> Vec<&'static str> {
+        let curved = curved(self.face);
+        let mut letters = Vec::new();
+        match self.weld_type {
+            WeldType::Fillet => {
+                if self.legs_unequal() {
+                    letters.extend(["z1", "z2"]);
+                } else {
+                    letters.push(if self.size_by_leg { "z" } else { "a" });
+                }
+                // a face set on each half has its heights under Advanced
+                if curved && !self.different_halves {
+                    letters.push("h");
+                }
+                if self.blend_toes {
+                    letters.push("o");
+                }
+            }
+            WeldType::Butt => {
+                if curved || self.blend_toes {
+                    letters.push("h");
+                }
+                // a touching mitre's toes stand w apart (B18)
+                if self.mitre_joint && (curved || self.blend_toes) {
+                    letters.push("w");
+                }
+                if self.blend_toes {
+                    letters.push("o");
+                }
+                if self.partial_penetration {
+                    letters.push("s");
+                } else if self.floating {
+                    // a floating groove has no plates: their thickness is its depth
+                    letters.push("t");
+                }
+            }
+            WeldType::Spot | WeldType::Stud => {
+                // a stud picked by its own part has that part's size
+                if self.weld_type == WeldType::Spot || !self.stud_picked {
+                    letters.push("d");
+                }
+            }
+            // a plug's width comes from its hole; only a curved face has a size to give
+            WeldType::Plug => {
+                if curved {
+                    letters.push("h");
+                }
+            }
+            WeldType::Surfacing => {
+                letters.extend(["t", "n"]);
+                if self.rows_separate() {
+                    letters.extend(["w", "o"]);
+                }
+            }
+            WeldType::Tack => {
+                letters.push("l");
+                match self.tack_mode {
+                    0 => letters.push("e"),
+                    1 => letters.push("n"),
+                    _ => {}
+                }
+            }
+            // an edge weld's width: empty, each plate edge melted at most 2 mm (EDGE_MELT)
+            WeldType::Edge => {
+                letters.push("w");
+                if curved {
+                    letters.push("h");
+                }
+            }
+            WeldType::Seam => {
+                letters.push("w");
+                // a stake weld's depth into the web
+                if self.stake {
+                    letters.push("s");
+                }
+            }
+        }
+        letters
+    }
+
+    /// The first half's height: the one typed (the last used in this panel), else [`HALF_HEIGHT`].
+    pub fn first_height(&self) -> &str {
+        Some(self.size.h1.trim()).filter(|v| !v.is_empty()).unwrap_or(HALF_HEIGHT)
+    }
+    /// The second half's height: the one typed (the last used in this panel), else
+    /// [`Self::second_height_default`].
+    pub fn second_height(&self) -> &str {
+        Some(self.size.h2.trim()).filter(|v| !v.is_empty()).unwrap_or_else(|| self.second_height_default())
+    }
+    /// The second half's height before one is typed: the first half's where that half has a
+    /// height (not flat), else [`HALF_HEIGHT`], so a flat first half's leftover draft is not
+    /// carried over.
+    pub fn second_height_default(&self) -> &str {
+        if curved(self.face) { self.first_height() } else { HALF_HEIGHT }
     }
     pub fn pick_type(&mut self, weld_type: WeldType) {
         if self.weld_type == weld_type {
@@ -279,9 +1034,16 @@ impl WeldPanelState {
             kind: self.weld_type,
             size: std::mem::take(&mut self.size),
             face: self.face,
+            blend_toes: std::mem::take(&mut self.blend_toes),
             process: std::mem::take(&mut self.process),
             overlap: std::mem::take(&mut self.overlap),
         });
+        // tacks and spots are numbered on their own, not as a row's lengths: no skip carries
+        // over to or from them (pg2-4)
+        if self.instances_built() || matches!(weld_type, WeldType::Tack | WeldType::Spot) {
+            self.sections.clear();
+            self.skipping = false;
+        }
         self.weld_type = weld_type;
         self.focus_dimension = None;
         self.process_search.clear();
@@ -289,6 +1051,7 @@ impl WeldPanelState {
             let draft = self.type_drafts.swap_remove(i);
             self.size = draft.size;
             self.face = draft.face;
+            self.blend_toes = draft.blend_toes;
             self.process = draft.process;
             self.overlap = draft.overlap;
             return;
@@ -296,6 +1059,11 @@ impl WeldPanelState {
         // An edge weld's width is asked only when typed: left empty, the cap spans the stack.
         if weld_type == WeldType::Edge {
             self.size.w.clear();
+        }
+        // A floating groove's plates: empty, their box stands for what its shape is made for; the
+        // 2 mm the sizes open with is a layer's.
+        if weld_type == WeldType::Butt {
+            self.size.t.clear();
         }
         if weld_type == WeldType::Tack {
             if self.size.l.trim().is_empty() {
@@ -305,10 +1073,9 @@ impl WeldPanelState {
                 self.size.e = "40".into();
             }
         }
-        self.face = match weld_type {
-            WeldType::Butt | WeldType::Plug => Face::Flat,
-            _ => Face::Convex,
-        };
+        // "Standard" (no surface finish given) is every type's default (30 Nov, weld playground);
+        // an edge weld's is flat, flush with the plates (7 Dec).
+        self.face = if weld_type == WeldType::Edge { Face::Flat } else { Face::Standard };
         self.process = match weld_type {
             WeldType::Edge => "141",
             WeldType::Spot => "21",
@@ -344,12 +1111,15 @@ impl WeldPanelState {
                     WeldNotice {
                         kind: NoticeKind::Refusal,
                         message: "ui.weld.notice.section",
+                        text: None,
                         action: Some(NoticeAction::Stretches(vec!["ui.weld.stretch.first".into(), "ui.weld.stretch.second".into()])),
                     },
-                    WeldNotice { kind: NoticeKind::Info, message: "ui.weld.notice.depth", action: None },
+                    WeldNotice { kind: NoticeKind::Info, message: "ui.weld.notice.depth", text: None, action: None },
                 ];
             }
-            WeldType::Spot => state.notices.push(WeldNotice { kind: NoticeKind::Refusal, message: "ui.weld.notice.sheets", action: None }),
+            WeldType::Spot => {
+                state.notices.push(WeldNotice { kind: NoticeKind::Refusal, message: "ui.weld.notice.sheets", text: None, action: None })
+            }
             _ => {}
         }
         state
@@ -367,10 +1137,22 @@ pub enum WeldPanelEvent {
     TypePicked(WeldType),
     Pick(WhereKind),
     PicksChanged,
+    /// Tangent Chain ticked or unticked, for the sketch curves picked.
+    SketchChain(bool),
     UseFit(usize),
     PickAgain(usize),
     InspectNotice(usize),
     WeldStretch(usize, usize),
+    /// The fillet's size measured up to the last pick.
+    SizeUpTo,
+    /// Every lone point of the sketch a point was picked from, as places of their own.
+    AllSketchPoints,
+    /// A weld of the "Welds made" list (its id) opened in the panel to be edited.
+    EditMade(u64),
+    /// The weld's 3D symbol back to its default place, as dragging left it (W17).
+    SymbolPlaceReset,
+    /// A row of the "Will create" list (its place) shown in the panel to be edited (#24180 W7).
+    EditRow(usize),
 }
 
 pub(super) fn tr(id: &str) -> &str {
@@ -403,8 +1185,6 @@ pub(super) struct Measurements {
     pub notice_actions: Vec<(usize, Rect)>,
     #[cfg(test)]
     pub type_choices: Vec<ChoiceMeasurements>,
-    #[cfg(test)]
-    pub more_button: Option<Rect>,
     pub header: Option<Rect>,
     pub body: Option<Rect>,
     pub preview: Option<Rect>,
@@ -417,7 +1197,7 @@ pub(super) struct Measurements {
 
 /// Scrollable content only; the host supplies the shared tool-panel chrome.
 pub(crate) fn show_body(host: &mut impl crate::dialogs::tool_body::ToolBody, state: &mut WeldPanelState) -> WeldPanelEvent {
-    sections::fields(host, state, false)
+    sections::fields(host, state, true)
 }
 
 /// Bounded tool card, 344 points wide in the standard app metrics.
@@ -426,10 +1206,30 @@ pub fn show(ui: &mut Ui, state: &mut WeldPanelState, tokens: &Tokens) -> WeldPan
 }
 
 /// Height and renderer of the welding symbol shown by the feature panel's fixed diagram slot.
+/// The weld symbol's editor, a window of its own next to the panel: open after a click on the
+/// pinned symbol, until it is closed. Gives what the user did in it. `found`: what the preview
+/// found the parts cannot build, said in the editor's corner.
+pub(crate) fn symbol_window(ctx: &egui::Context, state: &mut WeldPanelState, found: &[String]) -> WeldPanelEvent {
+    if state.symbol_requested.swap(false, std::sync::atomic::Ordering::Relaxed) {
+        state.symbol_open = true;
+    }
+    if !state.symbol_open {
+        return WeldPanelEvent::None;
+    }
+    sections::symbol_window(ctx, state, found)
+}
+
 pub(crate) fn diagram_height(t: &Tokens) -> f32 {
     sections::chrome::symbol_band_height(t)
 }
 
+/// The pinned symbol. A click on it opens the panel's Symbol section on the next pass (this
+/// drawing only reads the panel). True when its Reset position button was clicked (W17).
 pub(crate) fn diagram(ui: &mut Ui, state: &WeldPanelState, t: &Tokens) -> bool {
-    sections::chrome::symbol_band(ui, diagram_height(t), state, t, &mut Measurements::default())
+    let (open, reset) = sections::chrome::symbol_band(ui, diagram_height(t), state, t, &mut Measurements::default());
+    if open {
+        state.symbol_requested.store(true, std::sync::atomic::Ordering::Relaxed);
+        ui.ctx().request_repaint();
+    }
+    reset
 }

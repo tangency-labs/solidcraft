@@ -2374,12 +2374,27 @@ fn gaps_under(h: &crate::scenario::Harness, y: f64) -> Vec<bool> {
         .collect()
 }
 
+/// The frame's own Coped box: the topmost box labelled Coped, as the Corner Overrides rows (each with a Coped of its
+/// own) come under the frame's rows. Its centre, and whether it is greyed.
+fn frame_coped(h: &crate::scenario::Harness) -> ([f64; 2], bool) {
+    let tree = h.output.accesskit_update.as_ref().unwrap();
+    let mut boxes: Vec<_> = tree
+        .nodes
+        .iter()
+        .filter(|(_, n)| n.role() == egui::accesskit::Role::CheckBox && n.label() == Some("Coped"))
+        .filter_map(|(_, n)| Some((n.bounds()?, n.is_disabled())))
+        .collect();
+    boxes.sort_by(|a, b| a.0.y0.total_cmp(&b.0.y0));
+    let (b, disabled) = *boxes.first().unwrap_or_else(|| panic!("no Coped box"));
+    ([f64::midpoint(b.x0, b.x1), f64::midpoint(b.y0, b.y1)], disabled)
+}
+
 /// Gap (#17854) is a row of its own under Fit Ends and Coped: typed, it goes into the command as `gap`; 0 or empty
 /// sends nothing; under None it is greyed and sends nothing. An edit brings it back.
 #[test]
 fn the_gap_field_is_sent() {
     let (mut h, _) = overrides_dialog("butt");
-    let [_, cy] = h.widget("Coped").unwrap();
+    let ([_, cy], _) = frame_coped(&h);
     assert_eq!(gaps_under(&h, cy), [false], "one enabled Gap under Coped");
     let sent = |h: &crate::scenario::Harness| apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap()[0].1.get("gap").cloned();
     assert_eq!(sent(&h), None, "Gap starts empty: nothing sent");
@@ -2390,7 +2405,7 @@ fn the_gap_field_is_sent() {
     member(h.app.dialog.as_mut().unwrap()).gap = "3 mm".into();
     member(h.app.dialog.as_mut().unwrap()).corner = corner_type("none");
     h.frames(2);
-    let [_, cy] = h.widget("Coped").unwrap();
+    let ([_, cy], _) = frame_coped(&h);
     assert_eq!(gaps_under(&h, cy), [true], "Gap is greyed under None");
     assert_eq!(sent(&h), None, "under None no gap is sent");
     member(h.app.dialog.as_mut().unwrap()).corner = corner_type("butt");
@@ -2444,6 +2459,55 @@ fn an_override_row_sends_its_gap_and_kind() {
     h.frames(2);
     let [_, y] = h.widget("Corner 1").unwrap();
     assert!(gaps_under(&h, y).is_empty(), "the overlap row has no Gap");
+}
+
+/// A Corner Overrides row's Coped copes that one butt: a row with a Coped of its own sends it, even one equal to
+/// the frame's (a design saved so keeps that corner as it is when the frame's Coped changes), a row left alone sends
+/// nothing and follows the frame, and Edit Feature shows each again.
+#[test]
+fn an_override_row_copes_its_own_butt() {
+    let (mut h, _) = overrides_dialog("butt");
+    let m = member(h.app.dialog.as_mut().unwrap());
+    assert!(!m.coped);
+    m.overrides[0].coped = Some(true);
+    m.overrides[1].coped = Some(false);
+    let c = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(c[0].1["corners"][0]["coped"], json!(true), "{}", c[0].1);
+    assert_eq!(c[0].1["corners"][1]["coped"], json!(false), "its own, though the frame's too: {}", c[0].1);
+    h.app.dialog = None;
+    run_all(&mut h.app, c);
+    let f = h.app.session.doc.features.last().unwrap().id;
+    let FeatureKind::FrameMember { corners, .. } = &h.app.session.doc.feature(f).unwrap().kind else { panic!() };
+    assert_eq!(corners.iter().map(|c| c.coped).collect::<Vec<_>>(), [Some(true), Some(false)]);
+    let mut e = edit_dialog(&h.app, f, None).unwrap();
+    assert_eq!(member(&mut e).overrides.iter().map(|o| o.coped).collect::<Vec<_>>(), [Some(true), Some(false)]);
+}
+
+/// A corner's Coped ticked on a frame that isn't coped is its own; ticked off again it is the frame's once more, so
+/// it follows the frame when the frame's Coped is ticked, and OK sends no Coped for it.
+#[test]
+fn a_corner_ticked_back_to_the_frames_coped_follows_the_frame() {
+    let (mut h, _) = overrides_dialog("butt");
+    let ([x, y], _) = frame_coped(&h);
+    let corner = |h: &crate::scenario::Harness| {
+        let [_, card] = h.widget("Corner 1").unwrap();
+        let mut boxes: Vec<[f64; 2]> = h.widgets("Coped").into_iter().filter(|&[bx, by]| by > card && [bx, by] != [x, y]).collect();
+        boxes.sort_by(|a, b| a[1].total_cmp(&b[1]));
+        *boxes.first().unwrap_or_else(|| panic!("no Coped under Corner 1"))
+    };
+    let click = |h: &mut crate::scenario::Harness, [cx, cy]: [f64; 2]| {
+        h.call("ui.click", json!({"x": cx, "y": cy}));
+        h.frames(2);
+    };
+    let at = corner(&h);
+    click(&mut h, at);
+    assert_eq!(member(h.app.dialog.as_mut().unwrap()).overrides[0].coped, Some(true), "ticked: its own");
+    let at = corner(&h);
+    click(&mut h, at);
+    assert_eq!(member(h.app.dialog.as_mut().unwrap()).overrides[0].coped, None, "ticked off: the frame's again");
+    member(h.app.dialog.as_mut().unwrap()).coped = true;
+    let c = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert!(c[0].1["corners"][0].get("coped").is_none(), "{}", c[0].1);
 }
 
 /// The Butt frame on the rectangle with an override at (0, 0) saved in today's order and one at (600, 400) saved
@@ -2756,28 +2820,23 @@ fn removing_an_earlier_corner_preserves_the_surviving_cards_disclosure() {
 
 /// Corner Type offers Auto, None, Mitre and Butt, and an override row None, Mitre and Butt: Coped (#17854) is a tick
 /// box of its own on the Fit Ends to Earlier Frames row, to the right of that box, unticked at the start and greyed
-/// under None.
+/// under None. Each override row has a Coped row of its own, under its Gap.
 #[test]
 fn coped_is_a_tick_box_beside_fit_ends() {
     assert_eq!(CORNER_TYPES.map(|c| c.0)[..], ["auto", "none", "mitre", "butt"]);
     let (mut h, _) = overrides_dialog("butt");
     assert!(!member(h.app.dialog.as_mut().unwrap()).coped);
     h.frames(2);
-    // The Coped box: its centre, and whether it is greyed.
-    let coped = |h: &crate::scenario::Harness| {
-        let tree = h.output.accesskit_update.as_ref().unwrap();
-        let boxes: Vec<_> =
-            tree.nodes.iter().filter(|(_, n)| n.label() == Some("Coped")).filter_map(|(_, n)| Some((n.bounds()?, n.is_disabled()))).collect();
-        assert_eq!(boxes.len(), 1, "one Coped: {boxes:?}");
-        let (b, disabled) = boxes[0];
-        ([f64::midpoint(b.x0, b.x1), f64::midpoint(b.y0, b.y1)], disabled)
-    };
+    let coped = frame_coped;
     let fit = h.widgets("Fit Ends to Earlier Frames");
     let ([x, y], disabled) = coped(&h);
     assert!(!disabled, "Coped is enabled under Butt");
     assert!(fit.len() >= 2 && fit.iter().all(|f| (f[1] - y).abs() < 2.0 && f[0] < x), "Coped at {x}, {y}: Fit Ends at {fit:?}");
-    // No override row offers Coped.
-    assert!(h.widget_near("Coped", "Corner 1").is_none_or(|[cx, cy]| (cx, cy) == (x, y)));
+    // Each override card offers its own Coped, under the card's header.
+    let boxes = h.widgets("Coped");
+    let [_, card] = h.widget("Corner 1").unwrap();
+    assert_eq!(boxes.len(), 3, "the frame's Coped and one per corner: {boxes:?}");
+    assert!(boxes.iter().any(|&[bx, by]| by > card && [bx, by] != [x, y]), "Corner 1's own Coped under {card}: {boxes:?}");
     member(h.app.dialog.as_mut().unwrap()).corner = corner_type("none");
     h.frames(2);
     assert!(coped(&h).1, "Coped is greyed under None");
@@ -3127,6 +3186,33 @@ fn groups_send_the_frames_corners_and_finishing_once() {
     assert_eq!(p["fit_ends"], true);
     run_all(&mut app, commands);
     assert_eq!(body_names(&app).len(), 2);
+}
+
+/// A corner where a line of each group ends is taken as an override under Auto, as OK reads it
+/// over every group's lines, though only one group's lines are shown.
+#[test]
+fn a_corner_between_two_groups_is_taken_while_one_group_is_shown() {
+    let mut app = frame_app();
+    let lines = frame_lines(&app);
+    let frame = sketch_id(&app, "Frame");
+    // The rectangle's corner where its first two lines meet: the one a frame of just those two takes.
+    let both = dialog_on(&mut app, &lines[..2]);
+    let mut flat = both.clone();
+    let Kind::Frame(m) = &mut flat.kind else { panic!("not a frame member") };
+    m.corner = corner_type("auto");
+    let m = m.clone();
+    let corner = [(0.0, 0.0), (600.0, 0.0), (600.0, 400.0), (0.0, 400.0)]
+        .into_iter()
+        .map(|(x, y)| Sel::ExternalSketchPoint { sketch: frame, id: point_at(&app, x, y) })
+        .find(|c| refused_corner(&app.session, &m, &flat.inputs, c).is_none())
+        .expect("the two lines meet at a corner");
+    let mut d = dialog_on(&mut app, &lines[..1]);
+    let Kind::Frame(m) = &mut d.kind else { panic!("not a frame member") };
+    m.corner = corner_type("auto");
+    m.add_group(&mut d.inputs);
+    d.inputs[0].items = vec![Sel::ExternalSketchCurve { sketch: frame, id: lines[1].clone() }];
+    let Kind::Frame(m) = &d.kind else { panic!("not a frame member") };
+    assert_eq!(refused_corner(&app.session, m, &d.inputs, &corner), None, "the corner of a line of each group");
 }
 
 fn trim(d: &mut Dialog) -> &mut Trim {
@@ -3713,4 +3799,227 @@ fn mounting_plate_dialog_requires_a_face_and_whole_hole_count() {
     plate.pattern = 2;
     plate.count = "4.5".into();
     assert!(apply_commands(&app, &dialog).unwrap_err().contains("whole number"));
+}
+
+/// A ladder of fourteen 300 mm lines along Y on XY, 60 mm apart, framed with the tube, and the
+/// Frame Member open for editing, its preview done; seen from straight above, and the Path's
+/// fourteen picks.
+fn ladder() -> (crate::scenario::Harness, Vec<Sel>) {
+    let mut h = tall_harness();
+    h.app.run("sketch.create", json!({"plane": "XY", "name": "Ladder"})).unwrap();
+    for i in 0..14 {
+        h.app.run("sketch.line", json!({"points": [[60 * i, 0], [60 * i, 300]]})).unwrap();
+    }
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("frame.member", json!({"sketch": "Ladder", "profile": tube()})).unwrap();
+    let f = h.app.session.doc.features.last().unwrap().id;
+    h.app.cam = solidcraft_viewport::Camera {
+        target: Vec3::new(390.0, 150.0, 0.0),
+        yaw: 0.0,
+        pitch: std::f64::consts::FRAC_PI_2,
+        roll: 0.0,
+        distance: 1600.0,
+        fov: 0.0,
+        up: Default::default(),
+        ..h.app.cam
+    };
+    h.app.edit_feature(f);
+    h.frames_after_preview(30);
+    let items = path(h.app.dialog.as_ref().unwrap()).to_vec();
+    assert_eq!(items.len(), 14, "{items:?}");
+    (h, items)
+}
+
+/// The body the preview built for the line `item` picks, with its mesh.
+fn member_of(h: &crate::scenario::Harness, item: &Sel) -> (String, std::sync::Arc<solidcraft_engine::geom::Mesh>) {
+    let line = line_id(Some(item)).unwrap();
+    let (_, body, mesh) = h.app.preview.members.iter().find(|(id, ..)| id == line).unwrap_or_else(|| panic!("{:?}", h.app.preview.members));
+    (body.clone(), mesh.clone())
+}
+
+/// The lit triangles: the Path's sketch lines are picked, so the highlight is drawn as projected
+/// sketch feedback, in the scene's own triangles.
+fn opaque(h: &crate::scenario::Harness) -> usize {
+    crate::viewport::build_highlight(&h.app).tris.len()
+}
+
+/// Hovering a Path row lights its line's member in the view, as the preview built it: the row's
+/// hover lights the tube, not only the sketch line under it.
+#[test]
+fn hovering_a_path_row_lights_its_member() {
+    let (mut h, items) = ladder();
+    let (body, _) = member_of(&h, &items[3]);
+    let unlit = opaque(&h);
+    h.app.dialog.as_mut().unwrap().list_hover = Some((0, items[3].clone()));
+    assert_eq!(super::hovered_members(&h.app), [body.as_str()]);
+    let lit = opaque(&h);
+    assert!(lit > unlit, "the hovered row's member lights: {lit} > {unlit}");
+    h.app.preview.members.retain(|(_, b, _)| *b != body);
+    assert!(opaque(&h) < lit, "what lit is the member's mesh");
+}
+
+/// The pointer over a member in the view lights its Path row, the list scrolled to show it: the
+/// last of fourteen, below the ten rows in view. The member lights as the row's hover lights it.
+#[test]
+fn a_member_under_the_pointer_lights_and_reveals_its_row() {
+    let (mut h, items) = ladder();
+    h.step(&json!({"click": {"handle": "dialog:list_toggle:Path"}})).unwrap();
+    h.frames(2);
+    let (body, mesh) = member_of(&h, &items[13]);
+    let c = solidcraft_engine::geom::MeshGeom::bounds(&*mesh).center();
+    h.step(&json!({"move": {"world": [c.x, c.y, c.z]}})).unwrap();
+    h.frames(3);
+    assert_eq!(h.app.dialog.as_ref().unwrap().view_hover, Some((0, items[13].clone())));
+    assert_eq!(h.app.viewport.hover_preview_body.as_deref(), Some(body.as_str()));
+    let row = crate::scenario::rect_of("dialog:lit:Path:13").expect("its row is lit");
+    let view = crate::scenario::rect_of("dialog:list_view:Path").expect("the list's view");
+    assert!(row.top() >= view.top() - 0.5 && row.bottom() <= view.bottom() + 0.5, "scrolled into view: {row:?} in {view:?}");
+    let lit = opaque(&h);
+    h.app.preview.members.retain(|(_, b, _)| *b != body);
+    assert!(opaque(&h) < lit, "the member under the pointer is lit");
+}
+
+/// A plain click on a picked member keeps it picked and marks its Path row, the list opened and
+/// scrolled to it, until the pointer is on another row or item; Ctrl+click takes it out.
+#[test]
+fn a_click_on_a_picked_member_marks_its_row_and_ctrl_click_takes_it_out() {
+    let (mut h, items) = ladder();
+    let (_, mesh) = member_of(&h, &items[13]);
+    // Off the line's middle, where a click would take its midpoint.
+    let c = solidcraft_engine::geom::MeshGeom::bounds(&*mesh).center() - Vec3::new(0.0, 70.0, 0.0);
+    h.step(&json!({"click": {"world": [c.x, c.y, c.z]}})).unwrap();
+    h.frames(3);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!(path(d), items.as_slice(), "still picked");
+    assert_eq!(d.marked, Some((0, items[13].clone())));
+    let row = crate::scenario::rect_of("dialog:lit:Path:13").expect("its row is marked");
+    let view = crate::scenario::rect_of("dialog:list_view:Path").expect("the list is open");
+    assert!(row.top() >= view.top() - 0.5 && row.bottom() <= view.bottom() + 0.5, "scrolled into view: {row:?} in {view:?}");
+    // Off the ladder the row stays marked.
+    h.step(&json!({"move": {"world": [390.0, 450.0, 0.0]}})).unwrap();
+    h.frames(3);
+    assert!(crate::scenario::rect_of("dialog:lit:Path:13").is_some(), "marked until another row or item is under the pointer");
+    h.step(&json!({"click": {"world": [c.x, c.y, c.z]}, "ctrl": true})).unwrap();
+    h.frames(3);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!(path(d), &items[..13], "Ctrl+click takes it out");
+}
+
+/// The box's top diagonal from (0, 0) to (600, 400), as a pair.
+fn diagonal_pair() -> Value {
+    json!({"a": vertex(0., 0., 400.), "b": vertex(600., 400., 400.)})
+}
+
+/// Tubes between the points of `pairs` on the box's top, their Frame Member open for editing and
+/// seen from straight above; its Path's points, and a point over the [`diagonal_pair`] tube's body
+/// off its centreline (a click there is on the body, not on the centreline Remove Tube picks).
+fn pair_tubes(pairs: Value) -> (crate::scenario::Harness, Vec<Sel>, Vec3) {
+    let mut h = tall_harness();
+    for (id, p) in [
+        ("sketch.create", json!({"plane": "XY", "name": "Base"})),
+        ("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [600, 400]})),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"distance": 400, "name": "Box", "body_name": "Box"})),
+        ("frame.member", json!({"profile": tube(), "pairs": pairs})),
+    ] {
+        h.app.run(id, p).unwrap();
+    }
+    let f = h.app.session.doc.features.last().unwrap().id;
+    h.app.cam = solidcraft_viewport::Camera {
+        target: Vec3::new(300.0, 200.0, 400.0),
+        yaw: 0.0,
+        pitch: std::f64::consts::FRAC_PI_2,
+        roll: 0.0,
+        distance: 500.0,
+        fov: 0.0,
+        up: Default::default(),
+        ..h.app.cam
+    };
+    h.app.edit_feature(f);
+    h.frames_after_preview(30);
+    let items = path(h.app.dialog.as_ref().unwrap()).to_vec();
+    assert!(h.app.preview.members.iter().any(|(id, ..)| id == "pair1"), "{:?}", h.app.preview.members);
+    // 12 mm across the diagonal from its middle.
+    (h, items, Vec3::new(300.0 - 6.66, 200.0 + 9.98, 400.0))
+}
+
+/// A click on a picked point-to-point tube's body stands for its whole row: a plain click marks
+/// the row and adds no point, Shift+click (a toggle by default) takes the row out; with Corner
+/// Overrides active the click offers it nothing.
+#[test]
+fn a_click_on_a_pair_tube_marks_its_row_and_shift_click_takes_it_out() {
+    let (mut h, items, at) = pair_tubes(json!([diagonal_pair()]));
+    assert_eq!(items.len(), 2, "{items:?}");
+    let click = |h: &mut crate::scenario::Harness, chord: Option<&str>| {
+        let mut step = json!({"click": {"world": [at.x, at.y, at.z]}});
+        if let Some(key) = chord {
+            step[key] = json!(true);
+        }
+        h.step(&step).unwrap();
+        h.frames(3);
+    };
+    h.app.dialog.as_mut().unwrap().active = 2;
+    click(&mut h, None);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!((path(d), d.inputs[2].items.len(), d.marked.clone()), (items.as_slice(), 0, None), "Corner Overrides is offered nothing");
+    h.app.dialog.as_mut().unwrap().active = 0;
+    click(&mut h, None);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!(path(d), items.as_slice(), "no point is added");
+    assert_eq!(d.error, None, "nothing waits for a second point");
+    assert_eq!(d.marked, Some((0, items[0].clone())), "the tube's row is marked");
+    assert!(crate::scenario::rect_of("dialog:lit:Path:0").is_some(), "and lit");
+    click(&mut h, Some("shift"));
+    assert!(path(h.app.dialog.as_ref().unwrap()).is_empty(), "Shift+click takes the tube's row out");
+}
+
+/// Two tubes from one point, the second along the box's top diagonal: Shift+click on the second's
+/// body takes out its own row, not the first, which starts at the same point.
+#[test]
+fn shift_click_on_the_second_of_two_tubes_from_one_point_takes_out_that_tube() {
+    let edge = json!({"a": vertex(0., 0., 400.), "b": vertex(600., 0., 400.)});
+    let (mut h, items, at) = pair_tubes(json!([edge, diagonal_pair()]));
+    assert_eq!(items, [corner(0., 0., 400.), corner(600., 0., 400.), corner(0., 0., 400.), corner(600., 400., 400.)]);
+    h.step(&json!({"move": {"world": [at.x, at.y, at.z]}})).unwrap();
+    h.frames(3);
+    h.step(&json!({"click": {"world": [at.x, at.y, at.z]}, "shift": true})).unwrap();
+    h.frames(3);
+    assert_eq!(path(h.app.dialog.as_ref().unwrap()), &items[..2], "the first tube stays");
+}
+
+/// A trim coped to a member's real shape (`{"body": ..}`) is not the butt joint a picked member makes:
+/// Edit Feature keeps it as stored.
+#[test]
+fn editing_a_trim_coped_to_a_members_body_keeps_the_cope() {
+    let mut app = post_and_rail();
+    let id = app.run("frame.trim", json!({"members": ["Rail"], "to": {"body": "Post"}})).unwrap()["feature"].as_u64().unwrap();
+    let before = app.session.doc.feature(id).unwrap().kind.clone();
+    let d = edit_dialog(&app, id, None).unwrap();
+    let c = apply_commands(&app, &d).unwrap();
+    run_all(&mut app, c);
+    assert_eq!(app.session.doc.feature(id).unwrap().kind, before);
+}
+
+/// Owner, 2026-12-17: changing a tool's mode keeps the value typed. A Width typed for the
+/// Rectangular Tube stays when the Profile becomes an L-Angle, which has a Width too; the angle's
+/// Height and Thickness, never typed, keep the angle's own sizes, and the member is built at them.
+#[test]
+fn a_profile_switch_keeps_a_dimension_typed_that_both_profiles_have() {
+    let mut h = crate::scenario::Harness::new();
+    for (id, p) in frame_commands() {
+        h.app.run(id, p).unwrap();
+    }
+    let lines = frame_lines(&h.app);
+    h.app.session.selection = lines[..1].iter().map(|id| Sel::SketchCurve { id: id.clone(), sketch: None }).collect();
+    h.step(&json!({"start": "frame.member"})).unwrap();
+    h.frames(4);
+    h.step(&json!({"click": {"handle": "dialog:Width"}})).unwrap();
+    h.step(&json!({"key": "A", "cmd": true})).unwrap();
+    h.step(&json!({"text": "60 mm"})).unwrap();
+    h.frames(2);
+    h.step(&json!({"click": {"handle": "dialog:Profile"}})).unwrap();
+    h.step(&json!({"click": {"handle": "dialog:Profile:L-Angle"}})).unwrap();
+    h.frames(2);
+    let c = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(c[0].1["profile"], json!({"kind": "angle", "width": "60 mm", "height": "50 mm", "thickness": "5 mm"}), "{:?}", c[0].1);
 }

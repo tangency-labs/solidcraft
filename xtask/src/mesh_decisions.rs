@@ -28,7 +28,7 @@ pub const LIST: &str = "xtask/mesh-decisions";
 pub const CRATES: &[&str] = &["crates/doc", "crates/engine", "crates/feature-drawing", "crates/feature-plastic", "crates/kernel-solidcore"];
 
 /// The crates where `ModelBody::mesh()` (no argument) is a display mesh. In the kernel, the
-/// one argument-less `mesh()` is a T-spline's control net (`geom::tspline::TSpline::mesh`),
+/// one argument-less `mesh()` is a T-spline's control net (`solidcore_nurbs::tspline::TSpline::mesh`),
 /// which is exact geometry, and `ModelBody` does not exist there.
 const MODEL_BODY_CRATES: &[&str] = &["crates/doc", "crates/engine"];
 
@@ -89,6 +89,7 @@ pub const SKIPPED_FUNCTIONS: &[(&str, &str)] = &[
     ("crates/doc/src/eval.rs:ModelBody::plan_mesh_in_place_at", "the display plan's mesh where the body stands"),
     ("crates/doc/src/eval.rs:ModelBody::plan_mesh_soon", "the display plan's mesh, made ahead"),
     ("crates/doc/src/eval.rs:ModelBody::refined_display", "the display plan at a finer quality"),
+    ("crates/doc/src/eval.rs:ModelBody::warm_plan_in_place", "the display plan, made ahead"),
     ("crates/doc/src/eval.rs:ModelState::warm_display", "display meshes made ahead"),
     ("crates/doc/src/eval.rs:ModelState::warm_display_at", "display meshes made ahead"),
     ("crates/doc/src/eval.rs:ModelState::warm_meshes", "display meshes made ahead"),
@@ -99,8 +100,11 @@ pub const SKIPPED_FUNCTIONS: &[(&str, &str)] = &[
     ("crates/doc/src/forms/profile.rs:Profile::display_with_body", "the fitted CAD surface's display mesh and editable guide drawing"),
     ("crates/doc/src/forms/profile.rs:Profile::preview", "the editable Surface guide grid's preview mesh and picking index"),
     ("crates/doc/src/forms/profile/partition.rs:display_mesh", "the Surface display's skin triangles and logical guide drawing"),
+    ("crates/doc/src/name_lookup.rs:mesh_body_edges", "mesh bodies: an imported mesh body's edges, which are its mesh's, for finding one by name"),
     ("crates/doc/src/placement_reuse.rs:same_feature", "mesh bodies: compares imported mesh source-array identities"),
+    ("crates/doc/src/project.rs:section_segments", "mesh bodies only: B-rep sections use the exact trimmed-face query"),
     ("crates/doc/src/project3d.rs:flat_outline", "mesh bodies: the flat patch of an imported mesh's triangles that a face pick on it means"),
+    ("crates/doc/src/project3d.rs:iso_curve", "mesh bodies only: B-rep iso curves use exact surface parameters and trims"),
     ("crates/engine/src/cmd/file.rs:mesh_data", "mesh bodies: copies a linked mesh body's data"),
     ("crates/engine/src/cmd/file.rs:saved_preview", "the preview picture saved in a design"),
     ("crates/engine/src/cmd/forms_prototype/blend/surface.rs:bodies", "Blender surface export's triangle meshes of evaluated CAD bodies"),
@@ -109,8 +113,13 @@ pub const SKIPPED_FUNCTIONS: &[(&str, &str)] = &[
         "mesh bodies: File > Package without history keeps a body the user chose as a mesh, as the mesh exports write it",
     ),
     ("crates/engine/src/cmd/plugin.rs:mesh", "a plugin's model.mesh export: a bounded copy of a body's display tessellation"),
+    (
+        "crates/engine/src/cmd/sketch_inspect.rs:mesh_body_minimum_radii",
+        "mesh bodies: normal-turn radius estimates for imported meshes; B-rep faces use exact surfaces",
+    ),
     ("crates/kernel-solidcore/src/body.rs:Body::classify_point", "mesh bodies: its mesh-body branch (a B-rep is classified by SMLib)"),
     ("crates/kernel-solidcore/src/body.rs:Body::display_plan", "the display plan the viewport draws, the router's or the held kernel's"),
+    ("crates/kernel-solidcore/src/body.rs:Body::mesh_with_plan", "the display mesh of a display plan made already"),
     ("crates/kernel-solidcore/src/body.rs:Body::retained_bytes", "the evaluation cache's memory estimate"),
     ("crates/kernel-solidcore/src/loopback.rs:Loopback::tessellate", "the loopback kernel's display tessellation of a body it holds"),
     ("crates/kernel-solidcore/src/step_in/records.rs:mesh_part", "mesh bodies: an imported part given as triangles, checked and made a mesh body"),

@@ -273,6 +273,61 @@ fn physical_material_panel_reviews_saved_si_card_without_changing_the_design() {
     assert_eq!(h.app.run("component.properties", json!({})).unwrap(), mass);
 }
 
+/// A schema 2 card, which the panel can't draft yet, shows every value and is kept whole: a
+/// density edit and Duplicate save it as it is.
+#[test]
+fn physical_material_panel_keeps_a_version_2_card_whole() {
+    let mut h = fixture();
+    let card = json!({"schema_version":2,"designation":"Original synthetic printed card","family":"polymer",
+        "description":"Invented values for tests.","similar_to":["Generic PLA"],
+        "sources":[{"id":"test","title":"Original illustrative source","kind":"illustrative"}],
+        "properties":[
+            {"source_id":"test","basis":"typical","conditions":{"direction":"xy","method":"Synthetic method A"},"data":{"kind":"tensile_strength","pa":5e7}},
+            {"source_id":"test","conditions":{"direction":"z"},"data":{"kind":"tensile_strength","pa":3.5e7}},
+            {"source_id":"test","basis":"typical","data":{"kind":"hardness","scale":"shore_d","value":80.0}}]});
+    h.app.run("material.create", json!({"name":"Printed","density_g_cm3":1.24,"physical_card":card})).unwrap();
+    let saved = h.app.session.doc.user_material("Printed").unwrap().physical_card.clone();
+    h.app.start("material.assign");
+    let selected = h.app.session.doc.material_names().iter().position(|name| name == "Printed").unwrap();
+    let dialogs::Kind::Material { index, .. } = &mut h.app.dialog.as_mut().unwrap().kind else { panic!("physical-material panel missing") };
+    *index = selected;
+    h.frames(3);
+    h.step(&json!({"click":{"handle":"dialog:section:Properties"}})).unwrap();
+    h.frames(2);
+    for shown in [
+        "Description: Invented values for tests.",
+        "Similar to: Generic PLA",
+        "Tensile strength (xy, typical)",
+        "Tensile strength (z)",
+        "Hardness (shore_d, typical)",
+        "method: Synthetic method A ",
+        "basis: Unknown ",
+    ] {
+        assert!(h.widget(shown).is_some(), "{shown}");
+    }
+
+    h.step(&json!({"click":{"handle":"material:edit"}})).unwrap();
+    h.frames(2);
+    assert!(h.widget(solidcraft_ui_text::tr_by_id("material.editor.card_kept")).is_some());
+    physical_type(&mut h, "density", "1.3");
+    let draft = physical_editor(&mut h).draft.as_ref().unwrap().clone();
+    let command = draft.command(&h.app.session.doc).unwrap().unwrap();
+    assert_eq!(command, ("material.edit", json!({"material":"Printed","density_g_cm3":1.3})), "the card is not sent");
+    // The kept card makes the form scroll; Save runs the same operation as the button.
+    let mut dialog = h.app.dialog.take().unwrap();
+    let dialogs::Kind::Material { index, editor } = &mut dialog.kind else { panic!("physical material") };
+    editor.save(&mut h.app, index).unwrap();
+    let edited = h.app.session.doc.user_material("Printed").unwrap();
+    assert_eq!((edited.density, &edited.physical_card), (1.3, &saved));
+
+    editor.begin(&h.app.session.doc, Some("Printed"), true);
+    editor.draft.as_mut().unwrap().name = "Printed copy".into();
+    editor.save(&mut h.app, index).unwrap();
+    h.app.dialog = Some(dialog);
+    dialogs::cancel(&mut h.app);
+    assert_eq!(h.app.session.doc.user_material("Printed copy").unwrap().physical_card, saved);
+}
+
 #[test]
 fn appearance_is_dense_and_preserves_color_opacity_and_targets() {
     form("appearance.assign", &["Bodies", "Apply To", "Colour", "Opacity", "Library", "Search"]);
@@ -538,6 +593,42 @@ fn configuration_inventory_keeps_library_rules_preview_and_inline_row_lifecycle(
     h.step(&json!({"click":{"handle":"dialog:collapse"}})).unwrap();
     h.step(&json!({"click":{"handle":"dialog:button:Actions:Delete"}})).unwrap();
     assert_eq!(h.app.session.doc.configs.rows.len(), 1, "bin retains immediate deletion");
+}
+
+#[test]
+fn a_configuration_that_fails_to_rebuild_says_so_under_its_activate_button_until_it_builds() {
+    // #28994: the switch goes ahead; the configuration names what failed, and keeps saying so
+    // after another is activated, until it builds (Rebuild All, or switching to it again).
+    let mut h = fixture();
+    h.app.run("parameters.change", json!({"name":"radius","expression":"10 mm"})).unwrap();
+    h.app.run("solid.sphere", json!({"radius":"radius","name":"Ball","center":[30,0,0]})).unwrap();
+    h.app.run("config.configure", json!({"params":["radius"]})).unwrap();
+    h.app.run("config.row", json!({"name":"Inside out","values":{"radius":"-1 mm"}})).unwrap();
+    h.app.start("config.table");
+    h.frames(4);
+    let warning = crate::tr!("config.fails_to_rebuild", features = "Ball");
+    assert!(h.widget(&warning).is_none());
+    h.step(&json!({"click":{"handle":"config:activate:Inside out"}})).unwrap();
+    h.frames(3);
+    assert_eq!(h.app.session.doc.configs.active.as_deref(), Some("Inside out"));
+    assert!(h.widget(&warning).is_some(), "the configuration names the feature it fails on: {warning}");
+    assert!(scenario::rect_of("dialog:report:config_error").is_none(), "a switch that went ahead is not an error");
+    // Under its Activate button.
+    let (button, line) = (scenario::handle_at("config:activate:Default").unwrap(), scenario::rect_of("config:problem:Inside out:failures").unwrap());
+    assert!(line.top() > button.y, "the line is under the Inside out row");
+    // Remembered after leaving it.
+    h.step(&json!({"click":{"handle":"config:activate:Default"}})).unwrap();
+    h.frames(3);
+    assert_eq!(h.app.session.doc.configs.active.as_deref(), Some("Default"));
+    assert!(h.widget(&warning).is_some(), "still failing: it has not been rebuilt");
+    // Its value fixed, it is still marked until it is rebuilt; Rebuild All does that.
+    h.app.run("config.row", json!({"name":"Inside out","values":{"radius":"4 mm"}})).unwrap();
+    h.frames(3);
+    assert!(h.widget(&warning).is_some());
+    h.step(&json!({"click":{"handle":"config:rebuild_all"}})).unwrap();
+    h.frames(3);
+    assert!(h.widget(&warning).is_none(), "it builds now");
+    assert_eq!(h.app.session.doc.configs.active.as_deref(), Some("Default"), "Rebuild All changes nothing");
 }
 
 #[test]
@@ -1653,10 +1744,113 @@ fn configuration_joint_suppression_columns_add_toggle_activate_and_remove() {
 }
 
 #[test]
+fn configuration_occurrence_suppression_targets_the_picked_copy() {
+    use solidcraft_engine::doc::config::Column;
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.call("ui.resize", json!({"width":1600,"height":1200}));
+    let part = h.app.run("component.create", json!({"name":"Support"})).unwrap();
+    let first = part["occurrence"].as_u64().unwrap();
+    h.app.run("solid.box", json!({"length":10,"width":10,"height":10})).unwrap();
+    h.app.run("component.activate", json!({"component":0})).unwrap();
+    let copy = h.app.run("occurrence.copy", json!({"component":part["component"],"translate":[20,0,0]})).unwrap()["occurrence"].as_u64().unwrap();
+    // Two placements may share a display name. The picker and headers distinguish
+    // them by the same ids that the configuration retains.
+    for o in &mut h.app.session.doc_mut().occurrences {
+        o.name = "Support".into();
+    }
+    h.app.start("config.table");
+    h.frames(4);
+    for id in [copy, first] {
+        h.step(&json!({"click":{"handle":"dialog:menu:Add Column"}})).unwrap();
+        h.frames(2);
+        let pick = h.widget(&format!("Suppress occurrence Support (#{id})")).unwrap();
+        h.step(&json!({"click":pick})).unwrap();
+        h.frames(4);
+        assert!(scenario::rect_of(&format!("dialog:column:configuration_table:Suppress Occurrence: Support (#{id})")).is_some());
+    }
+    assert_eq!(h.app.session.doc.configs.columns, [Column::SuppressOccurrence(copy), Column::SuppressOccurrence(first)]);
+    h.app.run("config.row", json!({"name":"Single"})).unwrap();
+    h.frames(3);
+    h.step(&json!({"click":{"handle":format!("config:cell:Single:suppress_occurrence:{copy}")}})).unwrap();
+    h.frames(3);
+    assert_eq!(config_cell(&h, "Single", 0), "true");
+    assert_eq!(config_cell(&h, "Single", 1), "false");
+    h.step(&json!({"click":{"handle":"config:activate:Single"}})).unwrap();
+    h.frames(3);
+    assert_eq!(h.app.session.doc.active_occurrences().map(|o| o.id).collect::<Vec<_>>(), [first]);
+    h.step(&json!({"click":{"handle":"config:activate:Default"}})).unwrap();
+    h.frames(3);
+    assert_eq!(h.app.session.doc.active_occurrences().count(), 2);
+
+    let label = format!("Suppress Occurrence: Support (#{copy})");
+    let header = scenario::rect_of(&format!("dialog:column:configuration_table:{label}")).unwrap();
+    h.step(&json!({"move":[header.center().x,header.center().y]})).unwrap();
+    h.frames(2);
+    let remove = scenario::rect_of(&format!("dialog:button:{label}:×")).unwrap();
+    h.step(&json!({"click":[remove.center().x,remove.center().y]})).unwrap();
+    h.frames(3);
+    assert_eq!(h.app.session.doc.configs.columns, [Column::SuppressOccurrence(first)]);
+}
+
+/// Two placements named `Support` are listed with their ids. A third whose own name reads like
+/// the label of one of them (`Support (#<its id>)`, as an imported assembly can name it) takes
+/// its id too: each entry of the Add Column menu names one placement. Before, two entries read
+/// the same.
+#[test]
+fn configuration_occurrence_labels_each_name_one_placement() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.call("ui.resize", json!({"width":1600,"height":1200}));
+    let part = h.app.run("component.create", json!({"name":"Support"})).unwrap();
+    let first = part["occurrence"].as_u64().unwrap();
+    h.app.run("component.activate", json!({"component":0})).unwrap();
+    let copy = |h: &mut Harness| h.app.run("occurrence.copy", json!({"component":part["component"]})).unwrap()["occurrence"].as_u64().unwrap();
+    let (second, third) = (copy(&mut h), copy(&mut h));
+    for o in &mut h.app.session.doc_mut().occurrences {
+        o.name = if o.id == third { format!("Support (#{first})") } else { "Support".into() };
+    }
+    h.app.start("config.table");
+    h.frames(4);
+    h.step(&json!({"click":{"handle":"dialog:menu:Add Column"}})).unwrap();
+    h.frames(2);
+    for label in [format!("Support (#{first})"), format!("Support (#{second})"), format!("Support (#{first}) (#{third})")] {
+        assert_eq!(h.widgets(&format!("Suppress occurrence {label}")).len(), 1, "{label}");
+    }
+}
+
+/// A projection of a part's sketch names the placement that sketch is drawn at: the part's first,
+/// and the second while a row suppresses the first. Before, it went on naming the suppressed
+/// placement, which the command refuses as no placement of the part.
+#[test]
+fn configuration_suppressed_placement_is_not_the_one_a_sketch_projection_names() {
+    let mut h = Harness::new();
+    let part = h.app.run("component.create", json!({"name":"Support"})).unwrap();
+    let first = part["occurrence"].as_u64().unwrap();
+    h.app.run("sketch.create", json!({"plane":"XY","name":"S"})).unwrap();
+    h.app.run("sketch.point", json!({"point":[0,0]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("component.activate", json!({"component":0})).unwrap();
+    let copy = h.app.run("occurrence.copy", json!({"component":part["component"],"translate":[20,0,0]})).unwrap();
+    let second = copy["occurrence"].as_u64().unwrap();
+    h.app.run("config.configure", json!({"occurrences":[first]})).unwrap();
+    h.app.run("config.row", json!({"name":"Without first","values":{format!("suppress_occurrence:{first}"):true}})).unwrap();
+    let named = |h: &Harness| {
+        let mut params = json!({"refs":[{"sketch":"S","point":"p1"}]});
+        crate::sketch_tools::projection_paths(&h.app, &mut params);
+        params["refs"][0]["path"].clone()
+    };
+    assert_eq!(named(&h), json!([first]));
+    h.app.run("config.activate", json!({"row":"Without first"})).unwrap();
+    assert_eq!(named(&h), json!([second]));
+}
+
+#[test]
 fn configuration_folder_suppression_columns_add_toggle_activate_and_remove() {
     let mut h = fixture();
     h.app.run("solid.box", json!({"corner":[20,0,0],"length":10,"width":10,"height":10,"name":"ExtraBox"})).unwrap();
-    let folder = h.app.run("timeline.group", json!({"name":"ExtraGroup","features":["ExtraBox"]})).unwrap()["group"].as_u64().unwrap();
+    let reply = h.app.run("timeline.group", json!({"name":"ExtraGroup","features":["ExtraBox"]})).unwrap();
+    let folder = solidcraft_engine::doc::ids::ObjectId::from_json(&reply["group"]).unwrap();
     h.app.run("config.configure", json!({"params":["width"]})).unwrap();
     h.app.start("config.table");
     h.frames(4);

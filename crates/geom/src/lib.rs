@@ -2,7 +2,7 @@
 //! triangle meshes with their measures (volume, area, centroid), and freeform surface maths
 //! (B-spline basis and NURBS surfaces in [`bspline`], spline spaces and the operators that make
 //! splines compatible in [`spline_space`], one-surface fills of closed loops in [`fill`],
-//! surfaces through curve networks in [`network`], T-splines in [`tspline`]). Units are millimetres.
+//! surfaces through curve networks in [`network`]). Units are millimetres.
 //!
 //! This crate has no knowledge of sketches, documents or a modelling backend; every other crate
 //! builds on it.
@@ -25,13 +25,16 @@ pub mod drawing_detail;
 pub mod drawing_sheet;
 pub mod drawing_view;
 pub mod env;
-pub mod fill;
+/// The one-surface fill of a closed loop: `solidcore_nurbs::fill`, moved there from here, under its
+/// old path while callers move.
+pub mod fill {
+    pub use solidcore_nurbs::fill::*;
+}
 pub mod fill_general;
 pub mod fill_iso;
 pub mod fill_matched;
 mod fill_solve;
 pub mod gdt;
-mod grid;
 pub mod ids;
 pub mod inertia;
 pub mod linkage;
@@ -48,32 +51,18 @@ pub mod stderr;
 pub mod step_text;
 pub mod surface_texture;
 pub mod table;
-/// The kernel services' Form maths (cages, stencils, Match, pipes, guide curves), for
-/// `solidcraft-feature-forms`, which sits beside the kernel adapter and takes kernel services only
-/// through geom. Each module goes as its maths moves out of solidcore into that crate
-/// (docs/design/kernel-layer.md §12).
-pub mod form_services {
-    pub use solidcraft_kernel_services::{form_cage, form_curves, form_match, form_pipe, form_subdivision};
-}
-/// The plan evaluator and the display plan, solidcore-tess's (RFC 0003, items 1.1 and 1.8;
-/// `solidcore_tess::eval`), under their old path: the kernel services' plan glue
-/// (`solidcraft_kernel_services::plan_glue`, docs/design/kernel-layer.md §12 step 6).
+/// The plan evaluator (RFC 0003, item 1.1), solidcore-nurbs' (`solidcore_nurbs::plan`, an open
+/// maths crate on the plain value vector), under its old path.
 pub mod tess {
-    pub use solidcraft_kernel_services::plan_glue::*;
+    pub use solidcore_nurbs::plan::{
+        EvalCurve, EvalSurface, MAX_EVAL_KNOTS, MAX_EVAL_POINTS, MAX_SPLINE_DEGREE, SurfaceJet, basis, basis_ders, nurbs_derivs, partials, span_of,
+        uv,
+    };
 
     /// The plan representation of a fitted, nonperiodic spline patch.
-    pub fn nurbs_surface(surface: &crate::bspline::NurbsSurface) -> EvalSurface {
-        EvalSurface::Nurbs {
-            degree: surface.degree(),
-            knots: surface.knots().clone(),
-            count: surface.count(),
-            ctrl: surface.homogeneous().iter().map(|p| [p.x, p.y, p.z, p.w]).collect(),
-            closed: [false, false],
-        }
-    }
+    pub use solidcore_nurbs::spline::nurbs_surface;
 }
 pub mod title_block;
-pub mod tspline;
 
 pub use arcfit::Loop2ArcFit;
 pub use arcfit::MAX_FIT_PIECES;
@@ -86,7 +75,6 @@ pub use bvh::MeshIndex;
 pub use bvh::MeshIndexWire;
 pub use bvh::NearestBoxes;
 pub use bvh::PointCloudIndex;
-pub use grid::Grid;
 pub use mesh::Aabb3;
 pub use mesh::BoxedTriangle;
 pub use mesh::InsideIndex;
@@ -98,6 +86,7 @@ pub use mesh::MeshMeasure;
 pub use mesh::TANGENT_CHAIN;
 pub use mesh::find_close_pair;
 pub use mesh::weld_distance;
+pub use solidcore_nurbs::Grid;
 pub use solidcraft_math::Aabb2;
 pub use solidcraft_math::ArcMap;
 pub use solidcraft_math::Chain;
@@ -117,6 +106,8 @@ pub use solidcraft_math::UnitVec3;
 pub use solidcraft_math::Vec2Geom;
 pub use solidcraft_math::Vec3Geom;
 pub use solidcraft_math::bezier;
+pub use solidcraft_math::chord_step;
+pub use solidcraft_math::cubic_cleanup_chord;
 pub use solidcraft_math::regions_apart;
 
 /// The geometry traits of the record's plain data ([`cad_values::Vec3`],

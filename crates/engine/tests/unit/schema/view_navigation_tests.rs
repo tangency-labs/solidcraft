@@ -470,7 +470,8 @@ fn replies_are_todays_json() {
     assert_eq!(run("view.perspective", json!({"enabled": true})), json!({"enabled": true}));
     let cam: solidcraft_viewport::Camera = serde_json::from_value(nav_camera()).unwrap();
     let turned = run("view.navigate", json!({"camera": nav_camera(), "action": "fit"}));
-    assert_eq!(turned, json!({"camera": cam, "fit": true}));
+    // Test change: a reply's camera always says its frame, null for none (#6455).
+    assert_eq!(turned, json!({"camera": cam.captured(), "fit": true}));
     let moved = run("view.navigate", json!({"camera": nav_camera(), "motion": "zoom", "factor": 2}));
     assert_eq!(moved["fit"], false);
     assert_eq!(moved["continuous"], true);
@@ -1040,4 +1041,13 @@ fn the_render_stage_takes_one_of_the_four_stages() {
     let e = crate::schema::tests::session_at(ParamCheck::Strict).execute("view.render_stage", &hostile);
     let e = e.err().unwrap_or_else(|| panic!("{hostile} runs in strict"));
     assert_eq!(e.to_string(), "invalid parameters for `view.render_stage`: unknown key `off`", "{hostile}");
+}
+
+#[test]
+fn every_navigation_action_the_handler_takes_passes_the_strict_check() {
+    let mut s = crate::schema::tests::session_at(ParamCheck::Strict);
+    for action in ["left", "right", "up", "down", "clockwise", "counterclockwise", "turn_around", "level", "home", "fit"] {
+        let p = json!({"camera": camera(json!({"roll": 0.4})), "action": action});
+        s.execute("view.navigate", &p).unwrap_or_else(|e| panic!("{action}: {e}"));
+    }
 }

@@ -351,6 +351,23 @@ pub trait CurveEvaluate {
         non_zero_tangents: bool,
     ) -> Result<Vec<Vec3>>;
 
+    /// Not upstream: [`CurveEvaluate::evaluate`] written into `out` without an allocation,
+    /// for the curves that can (each entry to `num_derivs` that fits is written; the rest
+    /// are left as they are). `false` when this curve cannot, and the caller evaluates.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`CurveEvaluate::evaluate`].
+    fn evaluate_into(
+        &self,
+        _k: &Kernel,
+        _t: f64,
+        _num_derivs: usize,
+        _out: &mut [Vec3],
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
     /// The point at `t` (`EvaluatePoint`).
     fn evaluate_point(&self, k: &Kernel, t: f64) -> Result<Point3>;
 
@@ -541,6 +558,23 @@ impl CurveEvaluate for Curve {
         non_zero_tangents: bool,
     ) -> Result<Vec<Vec3>> {
         Self::evaluate(self, k, t, num_derivs, from_left, non_zero_tangents)
+    }
+
+    fn evaluate_into(
+        &self,
+        k: &Kernel,
+        t: f64,
+        num_derivs: usize,
+        out: &mut [Vec3],
+    ) -> Result<bool> {
+        let CurveKind::Line(c) = &self.kind else {
+            return Ok(false);
+        };
+        // as [`Curve::evaluate`] does for a line (a line reads neither flag)
+        self.charge_query_evaluation(k, num_derivs, false)?;
+        crate::curve::check_eval_derivs(num_derivs, OP_EVAL)?;
+        c.evaluate_into(t, num_derivs, out);
+        Ok(true)
     }
 
     fn evaluate_point(&self, k: &Kernel, t: f64) -> Result<Point3> {

@@ -84,6 +84,62 @@ fn reduction_reports_actual_count_for_a_noisy_mesh() {
 }
 
 #[test]
+fn reduction_reports_zero_area_cleanup_without_editing_the_source() {
+    let mut s = subdivided_box();
+    let FeatureKind::MeshImport { meshes, .. } = &mut s.doc_mut().features[0].kind else { panic!("mesh") };
+    let m = &mut meshes[0];
+    let mut positions = m.positions.to_vec();
+    let extra = (positions.len() / 3) as u32;
+    positions.extend([20., 0., 0., 21., 0., 0., 22., 0., 0.]);
+    m.positions = positions.into();
+    let mut triangles = m.triangles.to_vec();
+    triangles.extend([extra, extra + 1, extra + 2]);
+    m.triangles = triangles.into();
+    s.refresh();
+    let reply = run(&mut s, "mesh.reduce", json!({"body":"Mesh","percentage":40}));
+    assert!(reply["warning"].as_str().unwrap().contains("removed 1 zero-area triangle"));
+    let state = s.model.state();
+    let original = state.body("Mesh").unwrap().body.triangle_mesh().unwrap().1.len();
+    assert_eq!(original, 6 * 32 + 1);
+    assert_eq!(reply["original_triangles"], original);
+    let reduced = &state.body(reply["created_bodies"][0].as_str().unwrap()).unwrap().body;
+    assert!(reduced.is_closed_mesh());
+}
+
+#[test]
+fn reduction_refusal_identifies_the_original_uncertain_triangle() {
+    let mut s = subdivided_box();
+    let FeatureKind::MeshImport { meshes, .. } = &mut s.doc_mut().features[0].kind else { panic!("mesh") };
+    let m = &mut meshes[0];
+    let mut positions = m.positions.to_vec();
+    let extra = (positions.len() / 3) as u32;
+    positions.extend([20., 0., 0., 21., 0., 0., 22., 0., 0.]);
+    positions.extend([0., 0., 30., 1e-170, 0., 30., 0., 1e-170, 30.]);
+    m.positions = positions.into();
+    let mut triangles = m.triangles.to_vec();
+    triangles.extend([extra, extra + 1, extra + 2]);
+    let original_index = triangles.len() / 3;
+    let vertices = [extra + 3, extra + 4, extra + 5];
+    triangles.extend(vertices);
+    m.triangles = triangles.into();
+    s.refresh();
+    // Mesh import can weld and renumber vertices. Check against the indexed
+    // mesh on the body, which is what Reduce Mesh actually receives.
+    let state_before = s.model.state();
+    let (_, original_triangles) = state_before.body("Mesh").unwrap().body.triangle_mesh().unwrap();
+    let original_triangles = original_triangles.to_vec();
+    assert_eq!(original_triangles.len(), original_index + 1);
+    let original_vertices = original_triangles[original_index];
+    let error = s.execute("mesh.reduce", &json!({"body":"Mesh","percentage":40})).unwrap_err();
+    let expected = format!("numerically uncertain triangle at input index {original_index} (zero-based), vertices {original_vertices:?}");
+    assert!(error.to_string().contains(&expected), "expected {expected}; got {error}");
+    let state = s.model.state();
+    let triangles_after = state.body("Mesh").unwrap().body.triangle_mesh().unwrap().1;
+    assert_eq!(triangles_after, original_triangles.as_slice());
+    assert!(state.body("Mesh Reduced").is_none());
+}
+
+#[test]
 fn reduction_uses_source_component_and_its_placements() {
     let path = std::env::temp_dir().join(format!("solidcraft-reduce-placed-{}.stl", std::process::id()));
     let mut source = subdivided_box();
@@ -223,6 +279,95 @@ fn mesh_conversion_is_parametric_undoable_and_editable_after_cold_reopen() {
     run(&mut cold, "solid.fillet", json!({"body":"Mesh","edges":[[0,20,60]],"radius":2}));
     assert!(volume(&mut cold) < 48000.);
     assert!(cold.model.results.iter().all(|r| r.error.is_none()));
+}
+
+fn body_names(s: &Session) -> Vec<String> {
+    s.model.state().bodies.iter().map(|b| b.name.clone()).collect()
+}
+
+fn assert_no_errors(s: &Session) {
+    let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+/// Features before the conversion keep the mesh's name, features after it take the solid's (#31973).
+#[test]
+fn a_converted_solid_takes_its_new_name_and_every_feature_still_builds() {
+    let mut s = imported_box();
+    run(&mut s, "solid.scale", json!({"bodies":["Mesh"],"factor":2}));
+    run(&mut s, "mesh.convert", json!({"body":"Mesh"}));
+    run(&mut s, "solid.fillet", json!({"body":"Mesh","edges":[[0,20,60]],"radius":2}));
+    let before = volume(&mut s);
+    let renamed = run(&mut s, "body.rename", json!({"body":"Mesh","name":"block"}));
+    assert_eq!(renamed["name"], "block");
+    let check = |s: &mut Session, name: &str| {
+        assert_no_errors(s);
+        assert_eq!(body_names(s), [name]);
+        assert!((volume(s) - before).abs() < 1e-6);
+    };
+    check(&mut s, "block");
+    let mut reopened = Session::new(Document::from_json(&s.doc.to_json()).unwrap());
+    check(&mut reopened, "block");
+    run(&mut reopened, "solid.fillet", json!({"body":"block","edges":[[20,20,60]],"radius":2}));
+    assert_no_errors(&reopened);
+    run(&mut s, "edit.undo", json!({}));
+    check(&mut s, "Mesh");
+    run(&mut s, "edit.redo", json!({}));
+    check(&mut s, "block");
+    run(&mut s, "body.rename", json!({"body":"block","name":"lid"}));
+    check(&mut s, "lid");
+    run(&mut s, "body.rename", json!({"body":"lid","name":"Mesh"}));
+    check(&mut s, "Mesh");
+}
+
+/// With the history rolled back to the mesh, a new mesh name reaches a solid still named after
+/// it, and leaves a solid with a name of its own alone (#31973).
+#[test]
+fn a_converted_solid_follows_its_meshs_new_name_until_it_has_its_own() {
+    for own in [false, true] {
+        let mut s = imported_box();
+        run(&mut s, "mesh.convert", json!({"body":"Mesh"}));
+        run(&mut s, "solid.fillet", json!({"body":"Mesh","edges":[[0,10,30]],"radius":2}));
+        if own {
+            run(&mut s, "body.rename", json!({"body":"Mesh","name":"lid"}));
+        }
+        run(&mut s, "timeline.rollback", json!({"position":1}));
+        assert!(s.model.state().body("Mesh").unwrap().body.is_mesh());
+        run(&mut s, "body.rename", json!({"body":"Mesh","name":"block"}));
+        run(&mut s, "timeline.roll_to_end", json!({}));
+        assert_no_errors(&s);
+        assert_eq!(body_names(&s), [if own { "lid" } else { "block" }]);
+    }
+}
+
+#[test]
+fn a_solid_converted_in_a_component_takes_its_new_name_there() {
+    let mut s = Session::default();
+    let (body, owner) = insert_box_mesh(&mut s, "rename");
+    run(&mut s, "mesh.convert", json!({"body":body}));
+    run(&mut s, "body.rename", json!({"body":body,"name":"block"}));
+    for s in [&s, &Session::new(Document::from_json(&s.doc.to_json()).unwrap())] {
+        assert_no_errors(s);
+        let state = s.model.state();
+        assert_eq!(s.doc.model_body_component(state.body("block").expect("the new name")), owner);
+    }
+}
+
+/// Up to 0.64.0 the solid always had its mesh's name and a stored one was ignored: such a design
+/// opens as it was, with the features that use the shown name (#31973).
+#[test]
+fn an_older_design_keeps_its_converted_solids_shown_name() {
+    let mut s = imported_box();
+    run(&mut s, "mesh.convert", json!({"body":"Mesh"}));
+    run(&mut s, "solid.fillet", json!({"body":"Mesh","edges":[[0,10,30]],"radius":2}));
+    let mut file: serde_json::Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    file["features"][1]["body_names"] = json!(["block"]);
+    let open = |file: &serde_json::Value| Session::new(Document::from_json(&file.to_string()).unwrap());
+    assert_eq!(body_names(&open(&file)), ["block"], "a design of this format uses the stored name");
+    crate::format_test_util::saved_without(&mut file, "mesh-convert-body-name");
+    let older = open(&file);
+    assert_no_errors(&older);
+    assert_eq!(body_names(&older), ["Mesh"]);
 }
 
 #[test]
@@ -466,6 +611,41 @@ fn convert_without_body_or_selection_is_refused() {
     assert!(s.execute("mesh.convert", &json!({"tolerance":"0.01 mm"})).is_err());
     assert_eq!(s.doc.to_json(), before);
     assert!(s.model.state().body("Mesh").unwrap().body.is_mesh());
+}
+
+/// #34127: Convert Mesh on a body that is not a mesh names it and what it is, and changes
+/// nothing: a body it has already converted (which keeps the mesh body's name), a solid, a
+/// surface, and a full turn of a closed profile, which closes and is still a surface. Reduce Mesh
+/// names it the same way.
+#[test]
+fn convert_of_a_body_that_is_not_a_mesh_names_it_and_what_it_is() {
+    let mut s = imported_box();
+    run(&mut s, "mesh.convert", json!({"body": "Mesh", "tolerance": "0.01 mm"}));
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [50, 0, 0], "body_name": "Block"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Sheet sketch"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [100, 0], "p1": [110, 10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.patch", json!({"sketch": "Sheet sketch", "body_name": "Sheet"}));
+    // A full turn of a closed profile: its shells close, and it is still a surface body.
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Ring sketch"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [200, 0], "p1": [210, 10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.revolve", json!({"sketch": "Ring sketch", "axis": "Z", "body_name": "Ring"}));
+    assert!(s.model.state().body("Ring").is_some_and(|b| b.is_closed_sheet()), "the full turn is a closed surface body");
+    let before = s.doc.to_json();
+    for (command, body, says) in [
+        ("mesh.convert", "Mesh", "`Mesh` is already a solid body: there is nothing to convert"),
+        ("mesh.convert", "Block", "`Block` is already a solid body: there is nothing to convert"),
+        ("mesh.convert", "Sheet", "`Sheet` is already a surface body: there is nothing to convert"),
+        ("mesh.convert", "Ring", "`Ring` is already a surface body: there is nothing to convert"),
+        ("mesh.reduce", "Block", "`Block` is a solid body, not a mesh body"),
+        ("mesh.reduce", "Ring", "`Ring` is a surface body, not a mesh body"),
+    ] {
+        let params = if command == "mesh.reduce" { json!({"body": body, "percentage": 50}) } else { json!({"body": body}) };
+        let error = s.execute(command, &params).unwrap_err().to_string();
+        assert!(error.contains(says), "{command} {body}: {error}");
+        assert_eq!(s.doc.to_json(), before, "{command} {body}");
+    }
 }
 
 #[test]
@@ -1264,6 +1444,7 @@ fn a_second_placements_mesh_body_converts_by_the_name_the_world_shows() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[cfg(feature = "solidcore")]
 /// Preserve perpendicular analytic bores and attached sketches through moves, undo and cache-free reopen.
 #[test]
 fn perpendicular_bores_survive_conversion_undo_and_cold_reopen() {
@@ -1500,6 +1681,51 @@ fn open_names_the_design_a_lock_file_belongs_to() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// #34300: opening the material library an OBJ export writes beside the mesh says what it is and
+/// that the `.obj` is the file to open, naming the one beside it, not to export STEP elsewhere.
+#[test]
+fn open_points_a_material_library_at_its_obj() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-open-mtl-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mtl = dir.join("plane.MTL");
+    std::fs::write(&mtl, b"# material library\nnewmtl Body1\nKd 0.8 0.2 0.2\n").unwrap();
+    let open = || {
+        let error = Session::default().execute("doc.open", &json!({"path": mtl.to_string_lossy()})).unwrap_err().to_string();
+        assert!(error.contains("material library") && error.contains("OBJ model"), "{error}");
+        assert!(!error.contains("export STEP") && !error.contains("importer plugin"), "{error}");
+        error
+    };
+    let error = open();
+    assert!(error.contains("Open the .obj file it goes with instead"), "{error}");
+    // A folder named like the model is not it.
+    let folder = dir.join("plane.obj");
+    std::fs::create_dir_all(&folder).unwrap();
+    let error = open();
+    assert!(error.contains("Open the .obj file it goes with instead"), "{error}");
+    // Past such a folder, the model under the other case is found (where the file system tells
+    // the two names apart).
+    let upper = dir.join("plane.OBJ");
+    if !upper.exists() {
+        std::fs::write(&upper, b"mtllib plane.MTL\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n").unwrap();
+        let error = open();
+        assert!(error.contains("Open plane.OBJ beside it instead"), "{error}");
+        std::fs::remove_file(&upper).unwrap();
+    }
+    std::fs::remove_dir_all(&folder).unwrap();
+    let obj = dir.join("plane.obj");
+    std::fs::write(&obj, b"mtllib plane.MTL\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n").unwrap();
+    let error = open();
+    assert!(error.contains("Open plane.obj beside it instead"), "{error}");
+    // Outside the folders the caller may use, the scope's refusal stands and nothing is said of
+    // what lies beside it.
+    let refused = solidcraft_io::vfs::scoped(Some(Default::default()), || {
+        Session::default().execute("doc.open", &json!({"path": mtl.to_string_lossy()})).unwrap_err().to_string()
+    });
+    assert!(refused.contains("outside the folders this agent may use") && refused.contains("--allow-path"), "{refused}");
+    assert!(!refused.contains("plane.obj") && !refused.contains("material library"), "{refused}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// #18465: a file of another CAD program (a zip as a `.f3d`, text as a `.x_t`) is not a design;
 /// Open says it does not open that kind of file, not what the design reader made of it. A design
 /// under its own extension keeps the reader's words, and a design under an odd name still opens.
@@ -1519,6 +1745,24 @@ fn open_names_an_unsupported_file_instead_of_the_design_readers_complaint() {
         assert!(error.contains(&format!("can't open .{ext} files")), "{error}");
         assert!(error.contains("export STEP") && error.contains("importer plugin") && error.contains("Preferences › Plugins"), "{error}");
     }
+    // #33751: of a file that is no design at all, the message ends at the advice, without what the
+    // design reader's first check (of embedded HDR images) made of it.
+    let html = &b"<!DOCTYPE html><html><body>x</body></html>"[..];
+    for (name, bytes) in [
+        ("page.html", html),
+        ("bom.html", b"\xef\xbb\xbf<html></html>"),
+        ("note.rtf", b"{\\rtf1 x}"),
+        ("empty.dat", b""),
+        ("binary.dat", b"\xff\xfe\x00\x01"),
+    ] {
+        let error = s.execute("doc.open", &json!({"path": write(name, bytes)})).unwrap_err().to_string();
+        assert!(error.contains("can't open .") && error.ends_with("(Preferences › Plugins)"), "{name}: {error}");
+    }
+    // A damaged design under another name still says what is wrong with it, and a DWG what to do.
+    let cut = s.execute("doc.open", &json!({"path": write("cut.bak", b"{\"format\": \"solidcraft/1\", ")})).unwrap_err().to_string();
+    assert!(cut.contains("can't open .bak files") && cut.contains("EOF while parsing"), "{cut}");
+    let dwg = s.execute("doc.open", &json!({"path": write("plan.bak2", b"AC1032\0\0\0\0")})).unwrap_err().to_string();
+    assert!(dwg.contains("this is a DWG file"), "{dwg}");
     let broken = s.execute("doc.open", &json!({"path": write("broken.sc", b"PK\x03\x04not a design")})).unwrap_err().to_string();
     assert!(!broken.contains("can't open"), "{broken}");
     for missing_native in ["missing.scprt", "missing.scasm", "missing.scdwg"] {
@@ -1722,4 +1966,32 @@ fn a_needle_flat_with_its_neighbour_converts_to_a_solid_that_takes_a_hole() {
         let drilled = std::f64::consts::PI * 0.25 * 2.;
         assert!((removed - drilled).abs() < 1e-6, "{name}: removed {removed}, a 1 x 2 mm hole is {drilled}");
     }
+}
+
+/// #31200: a Hole placed on a mesh body names it and Convert Mesh, rather than ask for a
+/// `direction` that does not help.
+#[test]
+fn a_hole_on_a_mesh_body_is_refused_naming_convert_mesh() {
+    let mut s = imported_box();
+    let error = s.execute("solid.hole", &json!({"diameter": "4 mm", "depth": "5 mm", "position": [5, 10, 30]})).unwrap_err().to_string();
+    assert!(error.contains("`Mesh` is a mesh body") && error.contains("Convert Mesh"), "{error}");
+}
+
+/// #33734: Transform Face on a mesh body names it and Convert Mesh, with the body given or not,
+/// rather than blame the picked point. A pick that misses a solid's faces still says so.
+#[test]
+fn transform_face_on_a_mesh_body_is_refused_naming_convert_mesh() {
+    let mut s = imported_box();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [50, 0, 0], "operation": "new", "body_name": "Block"}));
+    let before = s.doc.to_json();
+    let mut refusal = |params: Value| s.execute("solid.transform_face", &params).unwrap_err().to_string();
+    for params in [json!({"body": "Mesh", "face": [5, 10, 30], "translate": [0, 0, 5]}), json!({"face": [5, 10, 30], "translate": [0, 0, 5]})] {
+        let error = refusal(params);
+        assert!(error.contains("`Mesh` is a mesh body, which has no faces; use Convert Mesh to make it a solid first"), "{error}");
+    }
+    let error = refusal(json!({"body": "Block", "face": [5, 10, 30], "translate": [0, 0, 5]}));
+    assert!(error.contains("the picked point is not on a face of `Block`"), "{error}");
+    let error = refusal(json!({"face": [200, 0, 0], "translate": [0, 0, 5]}));
+    assert!(error.contains("the picked point is not on a body face"), "{error}");
+    assert_eq!(s.doc.to_json(), before);
 }

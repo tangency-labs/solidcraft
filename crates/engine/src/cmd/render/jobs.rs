@@ -51,7 +51,7 @@ struct SceneSourceKey {
     session_uid: u64,
     revision: u64,
     doc_ptr: usize,
-    doc_stamp: [u64; 6],
+    doc_stamp: [u64; 7],
     marker: Option<usize>,
     next_component_color_index: u64,
     appearances: solidcraft_doc::appearance::Appearances,
@@ -743,7 +743,13 @@ pub(crate) fn prepare_with_metadata(
     }
     // Reject unavailable execution before capturing authoritative product meshes.
     // Runtime services are independent of the document and can be checked cold.
-    let host = s.render_job_host().ok_or_else(|| bad(command, "no image host is installed"))?;
+    let host = s.render_job_host().ok_or_else(|| {
+        crate::EngineError::Disabled(
+            command.into(),
+            "no image host is installed; this command requires an image host, which solidcraft-cli run and exec do not install; use a headless MCP session or solidcraft-cli render"
+                .into(),
+        )
+    })?;
     if !host.is_available() {
         return Err(bad(command, "image host is unavailable"));
     }
@@ -1347,6 +1353,8 @@ fn prepare_progressive(
     options.caustics = input.caustics;
     options.adaptive = input.adaptive;
     options.transmission_samples = input.transmission_samples.unwrap_or(1);
+    options.live_preview = s.render_jobs.live_preview;
+    options.no_previews = s.render_jobs.no_previews;
     options.validate().map_err(job_error)?;
     solidcraft_render::job::supersampled_dimensions(settings.width, settings.height, options.supersampling).map_err(job_error)?;
     if let Some(super::environment::Input::BuiltinHdr { id, .. }) = &input.environment
@@ -1590,7 +1598,7 @@ pub(crate) fn started(command: &str, status: &solidcraft_render::job::JobStatus,
     };
     // The job is queued already, so this never fails: should the status ever not read as a
     // `JobState`, the reply is the status as the render crate gives it, as before the reply type.
-    let typed = retyped(command, status).and_then(|state| {
+    let typed = job_state(command, status).and_then(|state| {
         super::typed_reply(
             command,
             RenderStarted { state, replaced: replaced.iter().copied().map(Job).collect(), ignored_controls: ignored_controls.clone() },
@@ -1599,6 +1607,9 @@ pub(crate) fn started(command: &str, status: &solidcraft_render::job::JobStatus,
     typed.unwrap_or_else(|_| {
         let mut reply = json!(status);
         if let Some(out) = reply.as_object_mut() {
+            if !status.options_apply {
+                out.remove("options");
+            }
             if let Some(ignored) = ignored_controls {
                 out.insert("ignored_controls".into(), json!(ignored));
             }
@@ -1622,7 +1633,17 @@ pub(super) fn regrade(s: &mut Session, params: &Value) -> Result<Value> {
     input.presentation.validate().map_err(job_error)?;
     let job = result_source(s, input.job, cmd)?;
     let status = s.render_jobs.regrade(job, input.presentation).map_err(job_error)?;
-    super::typed_reply(cmd, retyped::<JobState>(cmd, &status)?)
+    super::typed_reply(cmd, job_state(cmd, &status)?)
+}
+
+/// `status` as the reply type, without the options of a job that takes none (#30303): they
+/// would be the GPU path tracer's defaults, not what the job runs.
+fn job_state(cmd: &str, status: &solidcraft_render::job::JobStatus) -> Result<JobState> {
+    let mut state: JobState = retyped(cmd, status)?;
+    if !status.options_apply {
+        state.options = None;
+    }
+    Ok(state)
 }
 
 /// `value`, a render crate type without a schema, as the reply type `T` that describes the same
@@ -1675,7 +1696,7 @@ pub(super) fn status(s: &mut Session, params: &Value) -> Result<Value> {
         return super::typed_reply(cmd, RenderProgress::Queue(QueueReply { queue: s.render_queue_state(), param_warnings: Vec::new() }));
     };
     // The job's status first: reading it collects finished jobs, which the queue then counts.
-    let state = retyped(cmd, &s.render_jobs.status(job).map_err(job_error)?)?;
+    let state = job_state(cmd, &s.render_jobs.status(job).map_err(job_error)?)?;
     super::typed_reply(cmd, RenderProgress::Job(Box::new(JobProgressReply { state, queue: s.render_queue_state() })))
 }
 
@@ -1732,7 +1753,7 @@ pub(super) fn cancel(s: &mut Session, params: &Value) -> Result<Value> {
     let status = s.render_jobs.status(job).map_err(job_error)?;
     s.cancel_render_batch(job);
     let status = if status.progress.phase.terminal() { status } else { s.render_jobs.handle(job).map_err(job_error)?.cancel().map_err(job_error)? };
-    super::typed_reply(cmd, RenderCancelled::Job(Box::new(retyped(cmd, &status)?)))
+    super::typed_reply(cmd, RenderCancelled::Job(Box::new(job_state(cmd, &status)?)))
 }
 
 #[derive(Deserialize)]

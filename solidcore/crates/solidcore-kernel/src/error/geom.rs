@@ -226,6 +226,17 @@ pub enum GeomFailure {
     /// reports (for the goldens only) and where it was built. The form not yet reviewed:
     /// new code builds [`GeomFailure::Defect`], a named cause or a refusal instead.
     StageFailed,
+    /// A construction's measured gap exceeds the bound its inputs certify (validity §8):
+    /// the two stored entities stand for the same exact entity, each within its own
+    /// tolerance, so their distance is at most the sum. Growing a tolerance past the sum
+    /// would turn a wrong construction into a claim the body makes about itself.
+    /// [`ErrorKind::Failed`].
+    ToleranceGrowthPastBound {
+        /// The measured gap that is past the bound.
+        needed: f64,
+        /// The bound the inputs certify: the two entities' tolerances, summed.
+        bound: f64,
+    },
     /// The tolerance to set is below the smallest tolerance the kernel tells apart from
     /// zero.
     ToleranceTooSmall {
@@ -329,14 +340,15 @@ impl GeomFailure {
             | Self::JacobiDidNotConverge { .. }
             | Self::StageFailed => ErrorKind::StageFailed,
             Self::CallFailed { class } => *class,
-            Self::CoincidentPoints
-            | Self::Disjoint { .. }
+            Self::Disjoint { .. }
             | Self::Failed(_)
-            | Self::NearlySingular
             | Self::NoNodeToSubdivide { .. }
             | Self::PointOutsideExtent { .. }
+            | Self::ToleranceGrowthPastBound { .. }
             | Self::ZeroDifferenceStep { .. } => ErrorKind::Failed,
-            Self::CollinearPoints { .. }
+            Self::CoincidentPoints
+            | Self::CollinearPoints { .. }
+            | Self::NearlySingular
             | Self::NoPerpendicular
             | Self::Parallel { .. }
             | Self::ShortChord { .. }
@@ -460,6 +472,10 @@ impl core::fmt::Display for GeomFailure {
                 "the span from {from} to {to} does not lie in the period [0, {period}]"
             ),
             Self::StageFailed => write!(f, "{}", ErrorKind::StageFailed),
+            Self::ToleranceGrowthPastBound { needed, bound } => write!(
+                f,
+                "the measured gap needs the tolerance {needed:e}, past the {bound:e} the inputs certify"
+            ),
             Self::ToleranceTooSmall { tolerance } => write!(
                 f,
                 "the tolerance {tolerance} is too small to tell apart from zero"
@@ -558,11 +574,13 @@ mod tests {
     /// recorded with (#21871).
     #[test]
     fn geom_causes_have_their_class_whatever_their_status() {
+        crate::error::tests::assert_reviewed_class(&[
+            (GeomFailure::CoincidentPoints, ErrorKind::Degenerate),
+            (GeomFailure::NearlySingular, ErrorKind::Degenerate),
+        ]);
         crate::error::tests::assert_kind_of_cause(&[
-            (GeomFailure::CoincidentPoints, ErrorKind::Failed),
             (GeomFailure::Failed("x"), ErrorKind::Failed),
             (GeomFailure::Missing("x"), ErrorKind::Missing),
-            (GeomFailure::NearlySingular, ErrorKind::Failed),
             (
                 GeomFailure::NoNodeToSubdivide { trees: 2 },
                 ErrorKind::Failed,
@@ -592,7 +610,7 @@ mod tests {
             assert_eq!(typed.sm_status(), before.sm_status(), "{failure:?}");
             assert_eq!(typed.upstream_status(), Some(code), "{failure:?}");
             assert_eq!(super::super::upstream_status(&typed), Some(code));
-            assert_eq!(typed.kind(), before.kind(), "{failure:?}");
+            assert_eq!(typed.kind(), failure.kind(), "{failure:?}");
             assert_eq!(typed.operation(), before.operation(), "{failure:?}");
             assert_eq!(typed.entity(), before.entity(), "{failure:?}");
             assert_eq!(typed.is_port_failure(), before.is_port_failure());
@@ -687,6 +705,7 @@ mod tests {
             "form_match",
             "form_pipe",
             "form_subdivision",
+            "form_symmetry",
         ] {
             assert_eq!(
                 super::super::query::tests::bare_statuses_in(area, 1),

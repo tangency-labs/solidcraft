@@ -31,8 +31,8 @@ fn a_finished_sketch_on_a_face_draws_a_halo_under_its_own_curves_only() {
                 let projection = super::projection(&app, rect);
                 let enabled_key = super::sketch_scene_key(&app, &projection);
                 let scene = super::build_sketch_scene(&app, &projection);
-                // The sketch being edited draws on top; a finished one is depth-tested.
-                let bytes = if finished { &scene.lines } else { &scene.overlay };
+                // The sketch being edited and a shown finished one both draw on top (x-ray).
+                let bytes = &scene.overlay;
                 let (lines, remainder) = bytes.as_chunks::<{ crate::gpu::LINE_SIZE }>();
                 assert!(remainder.is_empty());
                 let halo = super::c4(tokens.sketch_halo);
@@ -40,7 +40,7 @@ fn a_finished_sketch_on_a_face_draws_a_halo_under_its_own_curves_only() {
                 crate::prefs::set(&mut app, &json!({"sketch_halo": false, "dimension_rim": false})).unwrap();
                 assert_ne!(super::sketch_scene_key(&app, &projection), enabled_key, "changing the preference rebuilds the sketch scene");
                 let disabled = super::build_sketch_scene(&app, &projection);
-                let disabled_bytes = if finished { &disabled.lines } else { &disabled.overlay };
+                let disabled_bytes = &disabled.overlay;
                 let (without_halos, _) = disabled_bytes.as_chunks::<{ crate::gpu::LINE_SIZE }>();
                 let cores_only: Vec<&[u8]> = lines.iter().filter(|line| line_color(&scene, *line) != halo).map(|line| &line[..]).collect();
                 assert_eq!(cores_only.len(), without_halos.len(), "off draws only the original curves");
@@ -108,7 +108,7 @@ fn sketches_of_other_components_fade_while_a_component_is_active() {
     // Lines in the finished colour and in the faded one.
     let counts = |app: &SolveApp| {
         let scene = super::build_sketch_scene(app, &super::projection(app, rect));
-        let (lines, _) = scene.lines.as_chunks::<{ crate::gpu::LINE_SIZE }>();
+        let (lines, _) = scene.overlay.as_chunks::<{ crate::gpu::LINE_SIZE }>();
         let count = |c: [u8; 4]| lines.iter().filter(|line| line_color(&scene, *line) == c).count();
         (count(finished), count(greyed))
     };
@@ -466,11 +466,36 @@ fn an_appearance_edit_resolves_only_the_bodies_it_changes() {
     app.run("solid.box", json!({"length": 20, "width": 15, "height": 10, "body_name": "A"})).unwrap();
     app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [40, 0, 0], "body_name": "B"})).unwrap();
     let _ = build_scene(&app);
-    let before = app.viewport.appearance.lock().unwrap().resolved;
+    let before = app.viewport.appearance_resolves.load(std::sync::atomic::Ordering::Relaxed);
     app.run("appearance.assign", json!({"bodies": ["A"], "color": "#336699"})).unwrap();
     let _ = build_scene(&app);
-    let after = app.viewport.appearance.lock().unwrap().resolved;
+    let after = app.viewport.appearance_resolves.load(std::sync::atomic::Ordering::Relaxed);
     assert_eq!(after.saturating_sub(before), 1, "only the body whose look changed is resolved again");
+}
+
+#[test]
+fn hovering_and_clearing_selection_reuses_the_cached_face_appearances() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    app.ui.ground_shadow = false;
+    app.set_origin_shown(false);
+    app.run("solid.box", json!({"length": 20, "width": 15, "height": 10, "body_name": "Part"})).unwrap();
+    app.run("appearance.assign", json!({"faces": [[10, 7.5, 10]], "color": "#cc3344"})).unwrap();
+    let _ = build_scene(&app);
+    let resolved = app.viewport.appearance_resolves.load(std::sync::atomic::Ordering::Relaxed);
+    for index in 0..6 {
+        app.viewport.hover = Some(super::Hit::Face { body: "Part".into(), index, point: Vec3::new(10.0, 7.5, 10.0) });
+        let _ = super::build_highlight(&app);
+    }
+    app.run("select.set", json!({"items": [{"type": "face", "body": "Part", "index": 0}]})).unwrap();
+    let _ = super::build_highlight(&app);
+    app.run("select.clear", json!({})).unwrap();
+    app.viewport.hover = None;
+    let _ = super::build_highlight(&app);
+    assert_eq!(
+        app.viewport.appearance_resolves.load(std::sync::atomic::Ordering::Relaxed),
+        resolved,
+        "hovering faces and clearing selection must not resolve appearances again",
+    );
 }
 
 #[test]
@@ -1037,7 +1062,8 @@ fn vertex_markers_follow_the_edges_display_mode() {
 /// #18508: a ball cut through by a slot with walls at x = ±7 and its roof at z = 4.5 is marked at
 /// the roof's four corners alone, two on each wall: not where the ball's seam ends on the +7
 /// wall's rim, which is one edge to the user though the record holds it in two pieces, nor where
-/// the roof's rims run on through a vertex of their own.
+/// the roof's rims run on through a vertex of their own. The ball's pole, where its seam ends,
+/// is a vertex too.
 #[test]
 fn vertex_markers_leave_out_where_a_seam_splits_a_rim() {
     let mut app = SolveApp::new(Session::default(), Services::default());
@@ -1051,7 +1077,8 @@ fn vertex_markers_leave_out_where_a_seam_splits_a_rim() {
     let (records, _) = scene.lines.as_chunks::<{ crate::gpu::LINE_SIZE }>();
     let xs: Vec<f32> =
         records.iter().filter(|r| r[..12] == r[12..24] && r[31] & 0x80 != 0).map(|r| f32::from_le_bytes([r[0], r[1], r[2], r[3]])).collect();
-    assert_eq!(xs.len(), 4, "{xs:?}");
+    assert_eq!(xs.len(), 5, "{xs:?}");
+    assert_eq!(xs.iter().filter(|m| m.abs() < 1e-4).count(), 1, "the pole: {xs:?}");
     for x in [7.0f32, -7.0] {
         assert_eq!(xs.iter().filter(|m| (**m - x).abs() < 1e-4).count(), 2, "x = {x}: {xs:?}");
     }
@@ -1108,6 +1135,22 @@ fn a_pbr_appearance_reaches_the_model_palette_and_the_finish_preference_the_shad
     assert_eq!(sky(&app), [0.0, 0.0, 1.0, 2.0]);
     crate::prefs::set(&mut app, &json!({"viewport_material_finish": false})).unwrap();
     assert_eq!(sky(&app), [0.0, 0.0, 1.0, 0.0], "off: shaded flat, as before");
+}
+
+/// #29067: a satin sphere has a turn axis like a cylinder or cone does. Without one the shader
+/// picks a world axis for the grooves per pixel, and they jump along curves of the sphere.
+#[test]
+fn a_satin_sphere_is_brushed_about_an_axis() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    app.run("solid.sphere", json!({"center": [0, 0, 0], "diameter": 40, "body_name": "Ball"})).unwrap();
+    app.run("appearance.assign", json!({"bodies": ["Ball"], "appearance": "Steel - Satin PBR"})).unwrap();
+    let scene = build_scene(&app);
+    let slot = app.viewport.palette.lock().unwrap().slots("Ball").unwrap().face(0);
+    let m = scene.palette.materials().get(slot.0 as usize).copied().unwrap_or_default();
+    assert!(m.pbr, "the sphere has the satin finish: {m:?}");
+    let [centre, _] = m.turn.expect("a brushed sphere has a turn axis");
+    assert!(centre.iter().all(|c| c.abs() < 1e-3), "about the sphere's centre: {centre:?}");
+    assert!(m.sphere, "the shader runs its grooves as latitudes, not a cylinder's or a flat face's rule");
 }
 
 /// A part holding 40 x 20 x 10 blocks `Block` (from rectangle `Base`) and `Block2` (at x = 60),
@@ -1207,6 +1250,40 @@ fn a_lost_projection_marks_where_its_face_was_on_the_model() {
     h.frames(2);
     assert_eq!(h.app.session.active_sketch, Some(outline));
     check(&marked(&h), Vec3::new(20.0, 0.0, 55.0));
+}
+
+/// A lost projection is seen as the red ring where its source was: in the sketch open for editing
+/// a click on the ring selects the projection, and Delete removes it, so the sketch no longer
+/// fails (#27398). Before, the click went through to the face under the ring.
+#[test]
+fn a_click_on_a_lost_projections_ring_selects_it_for_delete() {
+    let (mut h, sketches) = lost_without_components(30.0, 1);
+    let outline = sketches[0];
+    h.app.edit_sketch(outline);
+    h.app.fit_view();
+    h.frames(3);
+    let [source] = &super::lost_sources(&h.app)[..] else { panic!("one lost projection marked") };
+    let at = source.at;
+    let projected = |h: &crate::scenario::Harness| -> Vec<String> {
+        let sk = h.app.session.doc.sketch(outline).unwrap();
+        sk.curves.iter().filter(|c| c.link.is_some()).map(|c| c.id.clone()).collect()
+    };
+    let before = projected(&h);
+    h.step(&json!({"click": {"world": [at.x, at.y, at.z]}})).unwrap();
+    h.frames(2);
+    let picked = match &h.app.session.selection[..] {
+        [solidcraft_engine::Sel::SketchCurve { id, .. }] => id.clone(),
+        other => panic!("the ring picks the lost projection, not what is under it: {other:?}"),
+    };
+    assert!(before.contains(&picked), "{picked} is one of {before:?}");
+    h.step(&json!({"key": "Delete"})).unwrap();
+    h.frames(4);
+    assert!(projected(&h).is_empty(), "the lost projection is gone: {:?}", projected(&h));
+    assert!(h.app.session.doc.sketch(outline).unwrap().links.iter().all(|l| l.kind == solidcraft_engine::sketch::LinkKind::Text));
+    h.app.finish_sketch();
+    h.frames(3);
+    assert_eq!(h.app.session.model.result(outline).and_then(|r| r.error.clone()), None, "the sketch builds again");
+    assert!(super::lost_sources(&h.app).is_empty());
 }
 
 /// A 40 x 20 x 10 block and, in the same design (no components), `copies` sketches (Outline,
@@ -1421,26 +1498,25 @@ fn editing_a_sketch_fades_other_sketch_geometry_on_the_same_plane() {
         solidcraft_theme::set_dark(dark);
         let t = solidcraft_theme::Tokens::get();
         let scene = super::build_sketch_scene(&app, &super::projection(&app, rect));
-        let (lines, rest) = scene.lines.as_chunks::<{ crate::gpu::LINE_SIZE }>();
+        // Both sketches are shown, so both are drawn on top (x-ray); told apart by their rows.
+        let (lines, rest) = scene.overlay.as_chunks::<{ crate::gpu::LINE_SIZE }>();
         assert!(rest.is_empty());
+        let on_row = |line: &[u8], y: f32| {
+            let a = f32::from_le_bytes(line[4..8].try_into().unwrap());
+            let b = f32::from_le_bytes(line[16..20].try_into().unwrap());
+            (a - y).abs() < 1e-5 && (b - y).abs() < 1e-5
+        };
         for (y, colour) in [(0.0, t.sketch_fixed), (10.0, t.sketch_construction), (20.0, t.sketch_centerline)] {
-            let row: Vec<_> = lines
-                .iter()
-                .filter(|line| {
-                    let a = f32::from_le_bytes(line[4..8].try_into().unwrap());
-                    let b = f32::from_le_bytes(line[16..20].try_into().unwrap());
-                    (a - y).abs() < 1e-5 && (b - y).abs() < 1e-5
-                })
-                .collect();
+            let row: Vec<_> = lines.iter().filter(|line| on_row(&line[..], y)).collect();
             assert!(!row.is_empty(), "the reference line at y={y} is actually drawn");
             assert!(
                 row.iter().all(|line| line_color(&scene, *line) == super::faded_colour(super::c4(colour))),
                 "reference line at y={y} stays in its line-type colour, faded"
             );
         }
-        let (active, _) = scene.overlay.as_chunks::<{ crate::gpu::LINE_SIZE }>();
+        let active: Vec<_> = lines.iter().filter(|line| on_row(&line[..], 40.0)).collect();
         assert!(!active.is_empty(), "the working sketch is drawn on top");
-        assert!(active.iter().all(|line| line_color(&scene, line) == super::c4(t.sketch)), "the working sketch stays in its own colour");
+        assert!(active.iter().all(|line| line_color(&scene, *line) == super::c4(t.sketch)), "the working sketch stays in its own colour");
         assert_eq!(super::standalone_point_colour(&app, reference), super::faded_colour(super::c4(t.sketch)));
         assert_eq!(super::standalone_point_colour(&app, working), super::c4(t.sketch));
         assert_eq!(serde_json::to_value(&app.session.doc).unwrap(), saved, "display does not edit either sketch");
@@ -1724,6 +1800,37 @@ fn rectangle_snap_to_an_inactive_line_marks_the_actual_reference_point() {
     }
 }
 
+/// A moving camera keeps the thin-edge mask until it has rested: a body crossing the thin-edge
+/// size mid-orbit would otherwise change the scene key, and the whole model scene would be built
+/// again on every frame of the orbit.
+#[test]
+fn a_moving_camera_keeps_the_thin_edge_mask_until_it_rests() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    app.set_origin_shown(false);
+    app.ui.ground_shadow = false;
+    app.run("solid.box", json!({"length": 55, "width": 25, "height": 1.6, "body_name": "Board", "operation": "new"})).unwrap();
+    app.run("solid.box", json!({"length": 20, "width": 0.1, "height": 0.01, "corner": [15,12,1.6], "body_name": "Ink", "operation": "new"})).unwrap();
+    app.viewport.rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0)));
+    app.cam.target = Vec3::new(25.0, 12.05, 1.61);
+    app.cam.pitch = std::f64::consts::FRAC_PI_2;
+    app.cam.roll = std::f64::consts::FRAC_PI_4;
+    app.cam.distance = 75.0;
+    let world = crate::open_meshing::shown_world(&app);
+    let (far, masked) = super::thin_edges(&app, &world);
+    assert!(masked.contains("Ink"), "far off, the stroke is too thin for edges");
+    // The camera comes close while it moves (as the refinement notes each frame's camera).
+    app.viewport.lod_rest.moved_at = crate::now_ms();
+    app.cam.distance = 7.5;
+    let (moving, masked) = super::thin_edges(&app, &world);
+    assert_eq!(moving, far, "the mask, and with it the scene key, stays while the camera moves");
+    assert!(masked.contains("Ink"));
+    // It has stood still long enough: the mask follows the view.
+    app.viewport.lod_rest.moved_at -= super::REFINE_STILL_MS + 1.0;
+    let (rested, masked) = super::thin_edges(&app, &world);
+    assert_ne!(rested, far, "the rested view has its own mask");
+    assert!(!masked.contains("Ink"), "up close the stroke has its edges");
+}
+
 /// The edge overlay leaves a 1.2-pixel white stroke shaded at board scale.
 /// The same stroke still draws lines up close and in explicit wireframe.
 #[test]
@@ -1787,12 +1894,54 @@ fn a_thin_stroke_keeps_its_shaded_colour_at_board_scale() {
     assert!(masked.contains("Ink"), "a model-space turn keeps the stroke thin");
     assert!(!masked.contains("Board"), "the board keeps its edges");
 
+    app.viewport.lod_rest.moved_at = crate::now_ms();
     let before_rename = super::base_scene_key(&app, &world);
     app.run("body.rename", json!({"body": "Ink", "name": "Lettering"})).unwrap();
     let previous_names = std::collections::BTreeMap::from([("Lettering", "Ink")]);
     let renamed = crate::open_meshing::shown_world(&app);
     assert!(super::thin_edges(&app, &renamed).1.contains("Lettering"));
     assert_eq!(super::base_scene_key_with_names(&app, &renamed, Some(&previous_names)), before_rename);
+
+    // A different world invalidated the held mask. Within that world an orbit or zoom
+    // can keep the uploaded blocks until the camera settles.
+    let held = super::base_scene_key(&app, &renamed);
+    app.viewport.lod_rest.moved_at = crate::now_ms();
+    app.cam.distance = 7.5;
+    assert_eq!(super::base_scene_key(&app, &renamed), held);
+    app.viewport.lod_rest.moved_at -= super::REFINE_STILL_MS + 1.0;
+    assert!(!super::thin_edges(&app, &renamed).1.contains("Lettering"));
+    assert_ne!(super::base_scene_key(&app, &renamed), held);
+}
+
+#[test]
+fn thin_edges_rebuilds_when_a_cold_hidden_body_becomes_shown() {
+    let mut setup = SolveApp::new(Session::default(), Services::default());
+    setup.run("solid.box", json!({"length": 55, "width": 25, "height": 1.6, "body_name": "Board", "operation": "new"})).unwrap();
+    setup
+        .run("solid.box", json!({"length": 20, "width": 0.1, "height": 0.01, "corner": [15, 12, 1.6], "body_name": "Ink", "operation": "new"}))
+        .unwrap();
+    setup.run("solid.move", json!({"bodies": ["Ink"], "axis": [0, 0, 1], "origin": [25, 12.05, 0], "angle": "45 deg"})).unwrap();
+
+    // Fresh session clone leaves `Ink` cold while hidden.
+    let mut app = SolveApp::new(Session::new((*setup.session.doc).clone()), Services::default());
+    // What is hidden belongs to the session, not to the document it was made from.
+    app.session.visibility.hidden_bodies = vec!["Ink".into()];
+    app.viewport.rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0)));
+    app.cam.target = Vec3::new(25.0, 12.05, 1.61);
+    app.cam.pitch = std::f64::consts::FRAC_PI_2;
+    app.cam.distance = 75.0;
+
+    let world = crate::open_meshing::session_world(&app.session);
+    assert!(!app.body_drawn("Ink"));
+    assert!(!world.bodies.iter().find(|b| b.name == "Ink").unwrap().mesh_in_place_made());
+    let _ = super::thin_edges(&app, &world);
+
+    // Showing `Ink` does not change the `ModelState` Arc, so `thin_edges` must invalidate the outline entry.
+    app.run("browser.visibility", json!({"items": ["Ink"], "visible": true})).unwrap();
+    let shown = crate::open_meshing::session_world(&app.session);
+    assert!(std::sync::Arc::ptr_eq(&world, &shown), "visibility does not allocate a new world");
+    let (_, masked) = super::thin_edges(&app, &shown);
+    assert!(masked.contains("Ink"), "rotated thin stroke must be masked once shown");
 }
 
 /// A curve that blends into the coloured part its sketch is drawn on gets the halo and keeps its
@@ -1822,7 +1971,7 @@ fn a_sketch_curve_blending_into_its_coloured_host_gets_a_halo_and_keeps_its_colo
             app.run("sketch.finish", json!({})).unwrap();
             crate::prefs::set(&mut app, &json!({"sketch_halo": false, "dimension_rim": false})).unwrap();
             let scene = super::build_sketch_scene(&app, &super::projection(&app, rect));
-            let (lines, _) = scene.lines.as_chunks::<{ crate::gpu::LINE_SIZE }>();
+            let (lines, _) = scene.overlay.as_chunks::<{ crate::gpu::LINE_SIZE }>();
             let count = |c: [u8; 4]| lines.iter().filter(|line| line_color(&scene, *line) == c).count();
             (count(halo), count(ink))
         };

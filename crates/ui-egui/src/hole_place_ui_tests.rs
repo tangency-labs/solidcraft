@@ -445,12 +445,12 @@ fn the_dialog_shows_the_sizes_beside_a_section_of_the_hole() {
     h.frames(3);
     let (cb, cbd, depth, dia) = (at("Counterbore Ø"), at("Counterbore depth"), at("Depth"), at("Diameter"));
     assert!(cb.y < cbd.y && cbd.y < depth.y && depth.y < dia.y, "{cb:?} {cbd:?} {depth:?} {dia:?}");
-    assert!(handle_at("dialog:Tip Angle").is_some(), "a counterbore retains the selected angled bottom");
+    assert!(rect_of("dialog:widget:Tip Angle").is_some(), "a counterbore retains the selected angled bottom");
     if let Some(Kind::Hole { opts, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
         opts.angled = false;
     }
     h.frames(3);
-    assert!(handle_at("dialog:Tip Angle").is_none(), "a flat bottom needs no tip angle");
+    assert!(rect_of("dialog:widget:Tip Angle").is_none(), "a flat bottom needs no tip angle");
     // Through all: no depth.
     if let Some(Kind::Hole { opts, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
         opts.all = true;
@@ -666,7 +666,8 @@ fn edit_holes_on_a_folder_changes_what_was_edited_in_every_hole_and_keeps_the_re
     // Bore is through; the others are 4 and 6 mm deep.
     h.app.run("solid.hole", json!({"position": [30, 8, 20], "diameter": 6, "depth": 4, "name": "A"})).unwrap();
     h.app.run("solid.hole", json!({"position": [30, 22, 20], "diameter": 6, "depth": 6, "name": "B"})).unwrap();
-    let folder = h.app.run("timeline.group", json!({"name": "Holes", "features": ["Bore", "A", "B"]})).unwrap()["group"].as_u64().unwrap();
+    let reply = h.app.run("timeline.group", json!({"name": "Holes", "features": ["Bore", "A", "B"]})).unwrap();
+    let folder = solidcraft_engine::doc::ids::ObjectId::from_json(&reply["group"]).unwrap();
     let before = hole_fields(&h);
     h.step(&json!({"call": "ui.editFolder", "params": {"folder": "Holes"}})).unwrap();
     h.frames(3);
@@ -1043,6 +1044,32 @@ fn a_hole_to_a_construction_point_ends_at_its_depth() {
     h.settle();
     assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().map(|d| &d.error));
     assert!(!solid_at(&h, Vec3::new(MIDDLE.x, MIDDLE.y, 7.0)) && solid_at(&h, Vec3::new(MIDDLE.x, MIDDLE.y, 3.0)), "the hole ends at z 6");
+}
+
+/// To Object takes a part's origin plane, as the view names it (`o:<ids>/origin/XY`) (#8527): the
+/// hole ends where the part puts the plane, and Edit Feature shows the plane again.
+#[test]
+fn a_hole_to_a_parts_origin_plane_ends_on_it_and_shows_it_again() {
+    let mut h = block_as_installed();
+    let created = h.app.run("component.create", json!({"name": "Gauge", "grounded": false})).unwrap();
+    let occurrence = created["occurrence"].as_u64().unwrap();
+    h.app.run("occurrence.move", json!({"occurrence": occurrence, "translate": [0, 0, 8]})).unwrap();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    h.settle();
+    let key = solidcraft_engine::origins::key(&[occurrence], "XY");
+    let plane = Sel::Plane { name: key.clone(), feature: None };
+    let (picked, to) = hole_to(&mut h, Hit::Plane { name: key.clone(), point: Vec3::new(MIDDLE.x, MIDDLE.y, 8.0), feature: None });
+    assert_eq!(picked.as_ref(), Some(&plane));
+    assert_eq!(to, json!({"plane": key}));
+    h.step(&json!({"click": {"handle": "dialog:ok"}})).unwrap();
+    h.settle();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().map(|d| &d.error));
+    assert!(!solid_at(&h, Vec3::new(MIDDLE.x, MIDDLE.y, 9.0)) && solid_at(&h, Vec3::new(MIDDLE.x, MIDDLE.y, 5.0)), "the hole ends at z 8");
+    let (id, _) = last_hole(&h);
+    h.step(&json!({"call": "ui.editFeature", "params": {"feature": id}})).unwrap();
+    h.frames(3);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!(d.inputs.iter().find(|i| i.label == "To Object").and_then(|i| i.items.first()), Some(&plane));
 }
 
 /// `face_sel_on` measures the triangles only of bodies whose box lies within reach of the point,

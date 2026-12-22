@@ -52,6 +52,25 @@ pub struct DescribeResult {
     pub param_warnings: Vec<String>,
 }
 
+/// Which commands' TypeScript declarations to write.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct ScriptTypesParams {
+    /// Command ids or families (`solid.box`, `sketch`); the declarations of these only, with the
+    /// runtime's own. Left out: every command a script can call (large: over a megabyte).
+    #[serde(default)]
+    pub commands: Option<Vec<String>>,
+}
+
+/// What `engine.script_types` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ScriptTypesResult {
+    /// The `.d.ts` text: the globals of a TypeScript code-mode script.
+    pub declarations: String,
+    /// How many commands it declares.
+    pub commands: usize,
+}
+
 /// List a body's edges or faces, with what picks each one.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
@@ -60,10 +79,12 @@ pub struct BodyListParams {
     pub body: String,
 }
 
-/// Maximum points in one exact classification request.
+/// Maximum points in one exact classification or distance request.
 pub const MAX_CLASSIFY_POINTS: usize = 256;
 
-/// Classify world-space points against an exact body at its modelling tolerance.
+/// Classify world-space points against an exact body. In the interior of a face the gap may
+/// reach the sum of the body and face tolerances (0.00002 mm if each is 0.00001 mm).
+/// At a vertex the combined body and vertex tolerances apply separately along each axis.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ClassifyPointsParams {
@@ -71,7 +92,7 @@ pub struct ClassifyPointsParams {
     #[schemars(length(min = 1, max = 512))]
     pub body: String,
     /// One to 256 world-space points in mm. Coordinates must be finite and below 1e9 in size.
-    #[serde(deserialize_with = "classification_points")]
+    #[serde(deserialize_with = "body_points")]
     #[schemars(length(min = 1, max = 256))]
     pub points: Vec<super::types::Point3>,
     /// A face name from model.faces or a point on the face, in world coordinates.
@@ -82,13 +103,49 @@ pub struct ClassifyPointsParams {
     pub face: Option<super::types::FaceRef>,
 }
 
-fn classification_points<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<super::types::Point3>, D::Error> {
+fn body_points<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<super::types::Point3>, D::Error> {
     let value = Value::deserialize(d)?;
     let points = value.as_array().ok_or_else(|| D::Error::custom("must be a list of points"))?;
     if points.is_empty() || points.len() > MAX_CLASSIFY_POINTS {
         return Err(D::Error::custom("must contain 1 to 256 points"));
     }
     points.iter().map(|p| serde_json::from_value(p.clone()).map_err(D::Error::custom)).collect()
+}
+
+/// Measure signed distances from world-space points to a closed, exact body.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct DistanceToBodyParams {
+    /// The body's name (1–512 UTF-8 bytes), including a placed copy's name for an occurrence.
+    #[schemars(length(min = 1, max = 512))]
+    pub body: String,
+    /// One to 256 world-space points in mm. Coordinates must be finite and below 1e9 in size.
+    #[serde(deserialize_with = "body_points")]
+    #[schemars(length(min = 1, max = 256))]
+    pub points: Vec<super::types::Point3>,
+}
+
+/// Exact distances to the body's trimmed faces, in input order.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct DistanceToBodyResult {
+    /// The body's world-space name.
+    pub body: String,
+    /// One answer per input point.
+    pub results: Vec<BodyDistance>,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// Signed distance to the material boundary and a point attaining it.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct BodyDistance {
+    /// Negative in material, positive outside (including cavities), zero on the boundary at modelling tolerance.
+    pub distance_mm: f64,
+    /// Closest point on the trimmed surface, in world-space mm.
+    pub closest: [f64; 3],
+    /// Persistent name from model.faces of a face containing the closest point.
+    pub face: String,
 }
 
 /// Exact point classes, in input order.
@@ -111,7 +168,8 @@ pub enum ClassifiedPoint {
     Inside,
     /// Outside the body or in a hole or cavity.
     Outside,
-    /// On a trimmed boundary face within the body's modelling tolerance.
+    /// On a face, edge or vertex. At a vertex the per-axis test can accept a point farther
+    /// from the reported face than the combined body and face tolerances.
     On {
         /// Persistent face name, as model.faces lists it.
         face: String,
@@ -675,8 +733,11 @@ fn require_keys(schema: &mut Schema, keys: &[&str]) {
     schema.insert("required".into(), Value::Array(required));
 }
 
+/// `material.assign` takes its bodies and one of `material` and `entry`.
 fn bodies_and_material_required(schema: &mut Schema) {
-    require_keys(schema, &["bodies", "material"]);
+    require_keys(schema, &["bodies"]);
+    schema.insert("anyOf".into(), json!([{"required": ["material"]}, {"required": ["entry"]}]));
+    schema.insert("not".into(), json!({"required": ["material", "entry"]}));
 }
 
 /// The message of a handler's parameter error, for a reader the contract shares.
@@ -696,6 +757,39 @@ fn body_names<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Vec<String>>, D:
 
 fn body_names_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({"anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}, "maxItems": params::MAX_STRING_LIST}, {"type": "null"}]})
+}
+
+/// `inspect.measure` counts and pages bodies, not `items`.
+pub(crate) const MEASURE_ITEMS_NO_PAGING: &str = "`count_only`, `limit` and `offset` cannot be combined with `items`";
+
+/// `limit`: a positive whole number (at least 1); absent or `null` means all entries.
+pub(crate) fn read_limit(v: Option<&Value>) -> std::result::Result<Option<usize>, &'static str> {
+    match v {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(n)) => {
+            n.as_u64().filter(|&k| k >= 1).and_then(|k| usize::try_from(k).ok()).map(Some).ok_or("`limit` must be a whole number of at least 1")
+        }
+        Some(_) => Err("`limit` must be a whole number of at least 1"),
+    }
+}
+
+/// `offset`: a non-negative whole number (at least 0); absent or `null` means 0.
+pub(crate) fn read_offset(v: Option<&Value>) -> std::result::Result<Option<usize>, &'static str> {
+    match v {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(n)) => n.as_u64().and_then(|k| usize::try_from(k).ok()).map(Some).ok_or("`offset` must be a whole number of at least 0"),
+        Some(_) => Err("`offset` must be a whole number of at least 0"),
+    }
+}
+
+fn page_limit<'de, D: Deserializer<'de>>(d: D) -> Result<Option<usize>, D::Error> {
+    let v = Value::deserialize(d)?;
+    read_limit(Some(&v)).map_err(|e| D::Error::custom(whole(e)))
+}
+
+fn page_offset<'de, D: Deserializer<'de>>(d: D) -> Result<Option<usize>, D::Error> {
+    let v = Value::deserialize(d)?;
+    read_offset(Some(&v)).map_err(|e| D::Error::custom(whole(e)))
 }
 
 /// Read the design: its name, units, properties, parameters, timeline, bodies and sketches, the
@@ -720,6 +814,14 @@ pub struct DocumentInspectParams {
     /// names, nothing measured; false leaves `bodies` out.
     #[serde(default)]
     pub bodies: Option<BodiesDetail>,
+    /// At most this many entries in `bodies` and in `timeline`. Default: all.
+    #[serde(default, deserialize_with = "page_limit")]
+    #[schemars(range(min = 1))]
+    pub limit: Option<usize>,
+    /// Skip this many entries first in `bodies` and in `timeline` (default 0). With `limit` or
+    /// `offset`, the reply adds totals and truncation flags for the included lists.
+    #[serde(default, deserialize_with = "page_offset")]
+    pub offset: Option<usize>,
 }
 
 /// `document.inspect`'s `timeline`: the whole timeline, a summary of it, or none.
@@ -829,12 +931,36 @@ pub struct DocumentInspectResult {
     /// `timeline: false`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timeline: Option<Vec<TimelineRow>>,
+    /// Total features in the timeline; present only when `limit` or `offset` is given and
+    /// `timeline` is included.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeline_total: Option<usize>,
+    /// Whether more timeline features follow this page; present only when `limit` or `offset` is
+    /// given and `timeline` is included.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeline_truncated: Option<bool>,
     /// Its timeline folders, including empty folders. Left out with `timeline: false`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timeline_folders: Option<Vec<TimelineFolder>>,
     /// Its bodies (only their names with `bodies: "names"`); left out with `bodies: false`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bodies: Option<DocumentBodies>,
+    /// Total bodies in the design; present only when `limit` or `offset` is given and `bodies` is
+    /// included.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bodies_total: Option<usize>,
+    /// Whether more bodies follow this page; present only when `limit` or `offset` is given and
+    /// `bodies` is included.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bodies_truncated: Option<bool>,
+    /// Starting index applied to `bodies` and `timeline`; present only when `limit` or `offset`
+    /// is given and at least one of those lists is included.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<usize>,
+    /// Whether either `bodies` or `timeline` has more entries after this page; present only when
+    /// `limit` or `offset` is given and at least one of those lists is included.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub truncated: Option<bool>,
     /// Its sketches.
     pub sketches: Vec<DocumentSketch>,
     /// What is selected, each as the selection commands take it.
@@ -859,10 +985,12 @@ pub struct DocumentInspectResult {
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct TimelineFolder {
     /// The folder id, as `timeline.inspect {group}` takes it.
-    pub id: u64,
+    #[schemars(with = "u64")]
+    pub id: solidcraft_doc::ids::ObjectId,
     pub name: String,
     /// The parent folder id, or `null` at the top level.
-    pub parent: Option<u64>,
+    #[schemars(with = "Option<u64>")]
+    pub parent: Option<solidcraft_doc::ids::ObjectId>,
     /// The feature ids directly in this folder.
     pub features: Vec<u64>,
     /// The joint ids directly in this folder.
@@ -948,6 +1076,9 @@ pub struct TimelineEntry {
     /// An informational message when a hole's start moved to the first face.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// A notice when a join kept touching bodies separate, with the edit to make one body.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notice: Option<super::features::FeatureNotice>,
     /// How long it took to evaluate (ms); `null` when it has no result.
     pub ms: Option<f64>,
 }
@@ -980,6 +1111,9 @@ pub struct TimelineSummary {
     /// An informational message when a hole's start moved to the first face.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// A notice when a join kept touching bodies separate, with the edit to make one body.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notice: Option<super::features::FeatureNotice>,
     /// Present, and true, only when it is suppressed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub suppressed: Option<bool>,
@@ -1192,6 +1326,9 @@ pub struct DocInfoResult {
     pub disk: Option<DiskStamp>,
     /// This open design's id, as `document.revision` gives it.
     pub document_id: String,
+    /// The SolidCraft version that answers this, from its running build. A plug-in records it with
+    /// what it writes, to say which SolidCraft made it.
+    pub version: String,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -1227,6 +1364,20 @@ pub struct MeasureKeys {
     /// with `items`.
     #[serde(default)]
     pub names_only: Option<bool>,
+    /// Return only `body_count` (matching `bodies` and `within`/`mode`), without listing or
+    /// measuring bodies. Default: false. Refused with `items`.
+    #[serde(default)]
+    pub count_only: Option<bool>,
+    /// At most this many bodies in the reply; adds `offset` and `truncated`, while `body_count`
+    /// keeps the total matching count and `total` sums the returned page. Default: all. Refused
+    /// with `items`, not read with `count_only`.
+    #[serde(default, deserialize_with = "page_limit")]
+    #[schemars(range(min = 1))]
+    pub limit: Option<usize>,
+    /// Skip this many matching bodies first (default 0); adds `offset` and `truncated`. Refused
+    /// with `items`, not read with `count_only`.
+    #[serde(default, deserialize_with = "page_offset")]
+    pub offset: Option<usize>,
     /// Limit the bodies to a world-coordinate box (mm), inclusive of its boundary.
     #[serde(default, deserialize_with = "super::types::present")]
     #[schemars(with = "MeasureRegion")]
@@ -1274,7 +1425,19 @@ impl<'de> Deserialize<'de> for MeasureParams {
             if value.get("within").is_some() || value.get("mode").is_some() {
                 return Err(D::Error::custom(whole("`within` and `mode` cannot be combined with `items`")));
             }
-            return Ok(MeasureParams(MeasureKeys { bodies: None, names_only: None, within: None, mode: None, items: Some(list.clone()) }));
+            if ["count_only", "limit", "offset"].iter().any(|k| value.get(k).is_some()) {
+                return Err(D::Error::custom(whole(MEASURE_ITEMS_NO_PAGING)));
+            }
+            return Ok(MeasureParams(MeasureKeys {
+                bodies: None,
+                names_only: None,
+                count_only: None,
+                limit: None,
+                offset: None,
+                within: None,
+                mode: None,
+                items: Some(list.clone()),
+            }));
         }
         serde_path_to_error::deserialize(&value).map(MeasureParams).map_err(|e| D::Error::custom(located(&e)))
     }
@@ -1305,10 +1468,22 @@ pub struct MeasureResult {
 pub enum Measured {
     /// With `items`.
     Items(Box<MeasuredItems>),
+    /// With `count_only`.
+    Count(BodyCount),
     /// With `names_only`.
     Names(BodyNames),
     /// Bodies.
     Bodies(MeasuredBodies),
+}
+
+/// How many world bodies matched (`count_only: true`).
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct BodyCount {
+    pub body_count: usize,
+    /// What the reply says of itself, such as bodies of an assembly too large to walk whole left
+    /// out of the count. Omitted when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 /// Each world body's name and its definition's.
@@ -1316,6 +1491,16 @@ pub enum Measured {
 pub struct BodyNames {
     pub body_count: usize,
     pub bodies: Vec<BodyName>,
+    /// Starting index applied to `bodies`; present only when `limit` or `offset` is given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<usize>,
+    /// Whether more bodies follow this page; present only when `limit` or `offset` is given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub truncated: Option<bool>,
+    /// What the reply says of itself, such as bodies of an assembly too large to walk whole left
+    /// out of the list. Omitted when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 /// A body by its name and its definition's.
@@ -1330,6 +1515,12 @@ pub struct BodyName {
 pub struct MeasuredBodies {
     pub body_count: usize,
     pub bodies: Vec<MeasuredBody>,
+    /// Starting index applied to `bodies`; present only when `limit` or `offset` is given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<usize>,
+    /// Whether more bodies follow this page; present only when `limit` or `offset` is given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub truncated: Option<bool>,
     pub total: MeasureTotal,
     /// The bodies that could not be measured at all, with why. They are in none of the totals
     /// (not in `open_bodies_skipped` either, which counts bodies that enclose no volume).
@@ -1360,7 +1551,8 @@ pub struct MeasuredBody {
     /// The material's density; only for a body with a volume.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub density_g_cm3: Option<f64>,
-    /// Its mass (g); only for a body with a volume.
+    /// Its mass (g); only for a body with a volume, and 0 for one left out of the mass
+    /// (`body.mass`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mass_g: Option<f64>,
     /// True for a sheet metal body, whose counts are its own, with round holes as the design
@@ -1532,7 +1724,7 @@ pub enum MeasureKind {
     Min,
 }
 
-/// List every command: its id, label, place on the toolbar, icon, shortcut, parameter prose and
+/// List every command: its id, label, category, ribbon placements, icon, shortcut, parameter prose and
 /// whether it can run now.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
@@ -1543,11 +1735,14 @@ pub struct CommandsParams {}
 pub struct CommandEntry {
     /// The command's id, such as `solid.extrude`.
     pub id: String,
+    /// The command’s own label, not its ribbon caption.
     pub label: String,
-    /// The toolbar tab it is on; empty when it is on none.
+    /// The command’s legacy tab category, not its ribbon placement.
     pub tab: String,
-    /// The panel of that tab.
+    /// The command’s own category, not its ribbon placement.
     pub panel: String,
+    /// Default built-in ribbon placements, in English; empty when absent.
+    pub ribbon: Vec<crate::ribbon::Placement>,
     pub icon: String,
     pub shortcut: Option<String>,
     /// The parameter documentation, as prose (`engine.describe` has the schemas).
@@ -1569,6 +1764,7 @@ impl From<crate::cmd::CommandInfo> for CommandEntry {
             label: c.label.into(),
             tab: c.tab.into(),
             panel: c.panel.into(),
+            ribbon: c.ribbon,
             icon: c.icon.into(),
             shortcut: c.shortcut.map(Into::into),
             params: c.params.into(),
@@ -1634,6 +1830,11 @@ pub struct MaterialAssignParams {
     #[serde(default, deserialize_with = "material_name", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "material_schema")]
     pub material: Option<String>,
+    /// A library material entry's id (`library.entry.list`), in place of `material`: it is copied
+    /// into the design with a receipt (`library.entry.status`) and assigned in the same undo step.
+    /// One of SolidCraft's old built-in materials (Steel, ...) is named, not copied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry: Option<String>,
 }
 
 fn material_bodies_schema(_: &mut SchemaGenerator) -> Schema {
@@ -1651,6 +1852,13 @@ pub struct MaterialAssignResult {
     pub bodies: Vec<String>,
     /// The material's name as the design has it.
     pub material: String,
+    /// The library entry given, when `entry` named the material.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry: Option<String>,
+    /// Whether an earlier copy of the entry was used; absent when nothing was copied (an old
+    /// built-in material is named, not copied).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reused: Option<bool>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,

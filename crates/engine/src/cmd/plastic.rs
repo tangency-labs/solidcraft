@@ -34,36 +34,40 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("boss")
         .contract(&BOSS_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params(
+        .params(concat!(
             "position: [x,y,z] on a face; direction? (default: out of the face); diameter, height; hole_diameter?, hole_depth? (default: to the face); \
              draft? (angle), fillet? (root radius); ribs? (count), rib_thickness?, rib_length? (out from the wall), rib_offset? (below the top); body?",
-        ),
+            feature_common_doc!(),
+        )),
     CommandSpec::new("plastic.lip", "Lip", crate::checked!("plastic.lip", lip)).begins_edit()
         .at("PLASTIC", "CREATE")
         .icon("lip")
         .contract(&LIP_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params(
+        .params(concat!(
             "face: [x,y,z] on the rim face of a shelled body; width, height; type?: lip|groove; gap? (groove clearance); side?: inside|outside (which rim edge); body?",
-        ),
+            feature_common_doc!(),
+        )),
     CommandSpec::new("plastic.snap_fit", "Snap Fit", crate::checked!("plastic.snap_fit", snap_fit)).begins_edit()
         .at("PLASTIC", "CREATE")
         .icon("snap_fit")
         .contract(&SNAP_FIT_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params(
+        .params(concat!(
             "position: [x,y,z] on a face; direction? (default: out of the face); hook: [x,y,z] (the catch's direction); length, thickness, width, catch_depth, catch_length; \
              base_height? (extends the base below the face); new_body?: bool (make a separate body instead of joining); body?",
-        ),
+            feature_common_doc!(),
+        )),
     CommandSpec::new("plastic.rest", "Rest", crate::checked!("plastic.rest", rest)).begins_edit()
         .at("PLASTIC", "CREATE")
         .icon("rest")
         .contract(&REST_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params(
+        .params(concat!(
             "position: [x,y,z] on a face (the rest's centre); direction? (default: out of the face); width (round: the diameter); length? (a rectangle, along `along`); along?: [x,y,z]; \
              height; draft? (angle; default: the body's plastic rule); thickness? (wall of a hollow rest); body?",
-        ),
+            feature_common_doc!(),
+        )),
     CommandSpec::new("plastic.manage_rules", "Manage Plastic Rules", crate::checked!("plastic.manage_rules", manage_rules))
         .at("PLASTIC", "SETUP")
         .icon("plastic_rule")
@@ -134,6 +138,7 @@ fn manage_rules(s: &mut Session, p: &Value) -> Result<Value> {
             PlasticRule { name: name.clone(), ..base }
         }
     };
+    let before: Vec<(&'static str, String)> = rule.fields().into_iter().map(|(k, e, _)| (k, e.clone())).collect();
     if let Some(m) = str_(p, "material") {
         rule.material = m.chars().take(128).collect();
     }
@@ -142,9 +147,17 @@ fn manage_rules(s: &mut Session, p: &Value) -> Result<Value> {
             // `Thickness` is the rule's own: check the others with it standing in.
             let probe = e.replace("Thickness", "(1 mm)");
             check_expr(s, &probe, kind, cmd, k)?;
+            // A bare length is in the design's unit: `0.1` is `0.1 in` in an inch design.
             if let Some(slot) = rule.field_mut(k) {
-                *slot = e.into();
+                *slot = s.doc.with_design_unit(&e, kind);
             }
+        }
+    }
+    let (units, written) = super::sheet::typed_rule_units(s, p, rule.fields(), &before, &rule.units).map_err(|why| bad(cmd, why))?;
+    rule.units = units;
+    for (k, e) in written {
+        if let Some(slot) = rule.field_mut(k) {
+            *slot = e;
         }
     }
     let (vals, _) = s.doc.param_values();
@@ -405,6 +418,46 @@ mod tests {
         assert!(u.execute("plastic.boss", &json!({"position": [30, 30, 3], "diameter": 10, "height": 12, "hole_diameter": 20})).is_err());
     }
 
+    /// A drafted boss's ribs meet the post all the way up. They started half the post's radius
+    /// at the face out from its axis, so where the draft narrows the post past that, near the top
+    /// of a tall thin boss, each rib stood apart from it with a slot between.
+    #[test]
+    fn a_drafted_bosss_ribs_meet_the_post_up_to_its_top() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 60, "width": 60, "height": 3}));
+        run(
+            &mut s,
+            "plastic.boss",
+            json!({"position": [30, 30, 3], "diameter": 5, "height": 30, "draft": "3 deg", "ribs": 4, "rib_thickness": 1, "rib_length": 3}),
+        );
+        // 0.5 below the top the post's radius is 2.5 − 29.5·tan 3° = 0.954; the ribs started at 1.25.
+        let (z, wall) = (3.0 + 29.5, 2.5 - 29.5 * 3f64.to_radians().det_tan());
+        let between = 0.5 * (wall + 1.25);
+        let st = s.model.state();
+        let mesh = st.bodies[0].mesh();
+        let ribs = [Vec3::X, Vec3::Y, -Vec3::X, -Vec3::Y];
+        // The ribs stand along the axes: material 2 from the axis, past the post.
+        assert!(ribs.iter().all(|d| mesh.contains(Vec3::new(30.0, 30.0, z) + *d * 2.0)), "the ribs stand along the axes");
+        let filled: Vec<Vec3> = ribs.into_iter().map(|d| Vec3::new(30.0, 30.0, z) + d * between).filter(|p| !mesh.contains(*p)).collect();
+        assert!(filled.is_empty(), "no material between the post and its ribs at {filled:?}");
+        // A post that doesn't narrow past half its radius keeps its ribs' start: a rib wider than
+        // the post gains no material at its end. Height 10: the top's radius 2.5 − 10·tan 3°
+        // = 1.98 > 1.25; at 9.5, (1.1, 1.9) from the axis is outside the post (2.0) and the rib.
+        let mut w = Session::default();
+        run(&mut w, "solid.box", json!({"length": 60, "width": 60, "height": 3}));
+        run(
+            &mut w,
+            "plastic.boss",
+            json!({"position": [30, 30, 3], "diameter": 5, "height": 10, "draft": "3 deg", "ribs": 1, "rib_thickness": 4, "rib_length": 3}),
+        );
+        let st = w.model.state();
+        let mesh = st.bodies[0].mesh();
+        let at = |along: Vec3, out: f64| Vec3::new(30.0, 30.0, 12.5) + along * out + Vec3::Z.cross(along) * 1.9;
+        let rib = ribs.into_iter().find(|d| mesh.contains(at(*d, 2.0)));
+        let rib = rib.unwrap_or_else(|| panic!("the rib stands along an axis"));
+        assert!(!mesh.contains(at(rib, 1.1)), "the rib's end stays where it was");
+    }
+
     /// A boss with ribs rounds its root between the ribs: its fillet was picked at angle 0, where
     /// the first rib stands, and rounded that rib's foot instead (one more cylinder face, 0.33 mm³).
     #[test]
@@ -439,6 +492,26 @@ mod tests {
         }
     }
 
+    /// A flared boss (a negative draft) is narrowest at its foot: a hole wider than the foot is
+    /// refused, as on a drafted one, instead of cutting the post off the face. It was checked
+    /// against the top only: a 10.4 mm hole in a post 10 mm at the face, 10.84 at the top, left
+    /// the plate and a 23 mm³ ring apart.
+    #[test]
+    fn a_hole_wider_than_a_flared_bosss_foot_is_refused() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 60, "width": 60, "height": 3}));
+        let v0 = volume(&mut s);
+        let flared = json!({"position": [30, 30, 3], "diameter": 10, "height": 12, "draft": "-2 deg", "hole_diameter": 10.4});
+        let e = s.execute("plastic.boss", &flared).unwrap_err().to_string();
+        assert!(e.contains("the boss hole must fit inside the boss"), "{e}");
+        assert!(rel(volume(&mut s), v0) < 1e-12, "the refused boss changed nothing");
+        // 5 deep, the hole ends 7 up, where the post is 5 + 7·tan 2° = 5.24 wide: it fits.
+        let mut p = flared;
+        p["hole_depth"] = json!(5);
+        run(&mut s, "plastic.boss", p);
+        assert_eq!(run(&mut s, "inspect.measure", json!({}))["body_count"], 1);
+    }
+
     #[test]
     fn lip_and_groove_on_a_shelled_box() {
         let shelled = || {
@@ -457,6 +530,20 @@ mod tests {
         // Outside band along the outer edge (80 x 50): 80·50 − 78·48 = 256, 2 deep.
         assert!(rel(v0 - volume(&mut g), 256.0 * 2.0) < 1e-6, "{}", v0 - volume(&mut g));
         assert!(g.execute("plastic.lip", &json!({"face": [40, 25, 0], "width": 1, "height": 2})).is_err(), "a face without an inner edge");
+    }
+
+    #[test]
+    fn plastic_lip_on_a_shallow_rim_ignores_nearby_bottom_faces() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 80, "width": 50, "height": 0.05}));
+        run(&mut s, "solid.shell", json!({"faces": [[40, 25, 0.05]], "thickness": 0.02}));
+        let before = volume(&mut s);
+        run(&mut s, "plastic.lip", json!({"face": [0.01, 25, 0.05], "width": 0.01, "height": 1}));
+        // Inner rectangle: (80 - 2*0.02) by (50 - 2*0.02).
+        // A 0.01 wide band adds (79.98*49.98 - 79.96*49.96)*1 = 2.5988 mm³.
+        // The former slice tolerance exceeds the entire 0.05 mm body height: it
+        // includes the bottom and side triangles, hiding the rim's boundary loops.
+        assert!(rel(volume(&mut s) - before, 2.5988) < 1e-6);
     }
 
     #[test]
@@ -674,7 +761,10 @@ mod tests {
             assert!(e.contains(&format!("snap fit's {key} must be at least 0.01 mm")), "{key}={tiny}: {e}");
         }
         let boss = json!({"position": [20, 20, 4], "diameter": 6, "height": 5});
-        for (key, tiny) in [("diameter", 1e-9), ("height", 1e-9), ("hole_diameter", 1e-9), ("rib_thickness", 1e-9)] {
+        // A negative root fillet was dropped without a word, a tiny one left to the kernel.
+        for (key, tiny) in
+            [("diameter", 1e-9), ("height", 1e-9), ("hole_diameter", 1e-9), ("rib_thickness", 1e-9), ("fillet", -2.0), ("fillet", 1e-6)]
+        {
             let mut p = boss.clone();
             p[key] = json!(tiny);
             if key == "rib_thickness" {
@@ -690,6 +780,13 @@ mod tests {
         let mut p = snap.clone();
         p["thickness"] = json!(0.01);
         run(&mut s, "plastic.snap_fit", p);
+        // A root fillet of 0 is none: the plain post, π·3²·5.
+        let mut b = Session::default();
+        run(&mut b, "solid.box", json!({"length": 40, "width": 40, "height": 4}));
+        let mut p = boss;
+        p["fillet"] = json!(0);
+        run(&mut b, "plastic.boss", p);
+        assert!(rel(volume(&mut b) - 6400.0, PI * 9.0 * 5.0) < 1e-3, "{}", volume(&mut b));
     }
 
     #[test]
@@ -819,6 +916,78 @@ mod tests {
         assert!(rel(v0 - volume(&mut g), want) < 1e-6, "{} {want}", v0 - volume(&mut g));
     }
 
+    /// A rule reads a bare number beside a parameter in the design's unit, as a feature does
+    /// (#9015): in an inch design with `w` at 0.2 in, a clearance of `w - 0.19` is 0.01 in
+    /// (0.254 mm), not 5.08 mm less 0.19 mm, and a groove widens by it.
+    #[test]
+    fn a_rule_reads_a_bare_number_beside_a_parameter_in_the_designs_unit() {
+        let grooved = |thickness: &str, clearance: &str| {
+            let mut s = Session::default();
+            run(&mut s, "document.units", json!({"units": "in"}));
+            run(&mut s, "parameters.add", json!({"name": "w", "expression": "0.2"}));
+            let reply = run(&mut s, "plastic.manage_rules", json!({"name": "P", "thickness": thickness, "clearance": clearance, "active": true}));
+            run(&mut s, "solid.box", json!({"length": "80 mm", "width": "50 mm", "height": "30 mm", "corner": [0, 0, 0]}));
+            run(&mut s, "solid.shell", json!({"faces": [[40, 25, 30]], "thickness": "2 mm"}));
+            let v0 = volume(&mut s);
+            run(&mut s, "plastic.lip", json!({"face": [1, 25, 30], "width": "1 mm", "height": "2 mm", "type": "groove", "side": "outside"}));
+            let values = &reply["rule"]["values"];
+            (values["thickness"].as_f64().unwrap_or(f64::NAN), values["clearance"].as_f64().unwrap_or(f64::NAN), v0 - volume(&mut s))
+        };
+        let (thickness, clearance, cut) = grooved("w - 0.1", "w - 0.19");
+        assert!((thickness - 2.54).abs() < 1e-9 && (clearance - 0.254).abs() < 1e-9, "{thickness} mm thick, clearance {clearance} mm");
+        // Width and depth grow by the clearance: (80·50 − (78 − 2·0.254)(48 − 2·0.254))·(2 + 0.254).
+        let want = (4000.0 - 77.492 * 47.492) * 2.254;
+        assert!(rel(cut, want) < 1e-6, "{cut} {want}");
+        let (_, _, explicit) = grooved("0.1 in", "0.01 in");
+        assert!(rel(cut, explicit) < 1e-9, "{cut} {explicit}");
+    }
+
+    /// The Plastic Rules dialog sends every field on OK. An OK that changes only the material
+    /// restates a 0.62 inch design's thickness `w - 0.15` as it was: it stays 4.93 mm.
+    #[test]
+    fn restating_an_old_rules_fields_while_changing_its_material_keeps_its_thickness() {
+        let mut s = Session::default();
+        run(&mut s, "document.units", json!({"units": "in"}));
+        run(&mut s, "parameters.add", json!({"name": "w", "expression": "0.2 in"}));
+        run(&mut s, "plastic.manage_rules", json!({"name": "P", "thickness": "w - 0.15", "active": true}));
+        let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+        for rule in saved["plastic"]["rules"].as_array_mut().unwrap() {
+            rule.as_object_mut().unwrap().remove("units");
+        }
+        let mut old = Session::new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
+        let mut p = serde_json::Map::new();
+        p.insert("name".into(), json!("P"));
+        for (k, text, _) in old.doc.plastic_rule("P").unwrap().fields() {
+            if !text.is_empty() {
+                p.insert(k.into(), json!(text));
+            }
+        }
+        p.insert("material".into(), json!("Nylon 6"));
+        let reply = run(&mut old, "plastic.manage_rules", Value::Object(p));
+        let thickness = reply["rule"]["values"]["thickness"].as_f64().unwrap_or(f64::NAN);
+        assert!((thickness - 4.93).abs() < 1e-9, "{thickness} mm: {reply}");
+        let rule = old.doc.plastic_rule("P").unwrap();
+        assert_eq!((rule.material.as_str(), rule.units.as_str()), ("Nylon 6", ""));
+    }
+
+    /// What is typed into a rule reads in the design's unit, even when the rule was typed in
+    /// another one: the thickness `w - 0.15` keeps its inches, now written, and a clearance of
+    /// `w - 4` typed in millimetres is 1.08 mm.
+    #[test]
+    fn what_is_typed_into_a_rule_after_a_units_switch_reads_in_the_new_unit() {
+        let mut s = Session::default();
+        run(&mut s, "document.units", json!({"units": "in"}));
+        run(&mut s, "parameters.add", json!({"name": "w", "expression": "0.2 in"}));
+        run(&mut s, "plastic.manage_rules", json!({"name": "P", "thickness": "w - 0.15", "active": true}));
+        run(&mut s, "document.units", json!({"units": "mm"}));
+        let reply = run(&mut s, "plastic.manage_rules", json!({"name": "P", "thickness": "w - 0.15", "clearance": "w - 4"}));
+        let values = &reply["rule"]["values"];
+        let (thickness, clearance) = (values["thickness"].as_f64().unwrap_or(f64::NAN), values["clearance"].as_f64().unwrap_or(f64::NAN));
+        assert!((thickness - 1.27).abs() < 1e-9 && (clearance - 1.08).abs() < 1e-9, "{reply}");
+        let rule = s.doc.plastic_rule("P").unwrap();
+        assert_eq!((rule.thickness.as_str(), rule.units.as_str()), ("w - 0.15 in", ""));
+    }
+
     /// When two bodies touch flush, `plastic.boss`, `plastic.snap_fit`, and `plastic.rest` with
     /// `body` and no explicit `direction` must read the outward face normal from the named body,
     /// not an earlier touching body whose face normal points the opposite way.
@@ -876,5 +1045,19 @@ mod tests {
             }
             other => panic!("expected Rest, got {other:?}"),
         }
+    }
+
+    /// A rule's bare lengths are in the design's unit, as the Plastic Rules dialog saves them: in an
+    /// inch design a thickness of 0.1 is 0.1 in (2.54 mm), not 0.1 mm. An angle keeps degrees.
+    #[test]
+    fn a_rules_bare_lengths_are_in_the_designs_unit() {
+        let mut s = Session::default();
+        run(&mut s, "document.units", json!({"units": "in"}));
+        let reply = run(&mut s, "plastic.manage_rules", json!({"name": "Housing", "thickness": 0.1, "clearance": "0.02", "draft": 2}));
+        let rule = &reply["rule"];
+        assert_eq!((&rule["expressions"]["thickness"], &rule["expressions"]["clearance"]), (&json!("0.1 in"), &json!("0.02 in")), "{reply}");
+        assert!((rule["values"]["thickness"].as_f64().unwrap_or(f64::NAN) - 2.54).abs() < 1e-9, "{reply}");
+        assert!((rule["values"]["clearance"].as_f64().unwrap_or(f64::NAN) - 0.508).abs() < 1e-9, "{reply}");
+        assert!((rule["values"]["draft_deg"].as_f64().unwrap_or(f64::NAN) - 2.0).abs() < 1e-9, "{reply}");
     }
 }

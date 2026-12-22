@@ -15,7 +15,8 @@ use solidcraft_doc::point_cloud::{MAX_POINTS, UNITS};
 use solidcraft_io::Format;
 
 use super::check::whole;
-use super::types::{StringList, not_blank_pattern};
+use super::sketch_import::{AngleDegrees, DrawingAlign};
+use super::types::{Point2, StringList, not_blank_pattern};
 
 /// How closely an exported mesh follows curved faces.
 #[derive(Clone, Copy, Debug, Deserialize, JsonSchema)]
@@ -27,6 +28,31 @@ pub enum MeshQualityParam {
     Fine,
     /// 1e-5 of each body's size.
     Finest,
+}
+
+/// How a mesh export meshes the faces that lie on a plane (#24520).
+#[derive(Clone, Copy, Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum FlatFacesParam {
+    /// As every curved face: points a set side apart, shaped to a smallest angle of 25 degrees.
+    Shaped,
+    /// From the face's boundary alone, as few triangles as it allows: a box is 12. Curved faces
+    /// are meshed as `curved_faces` says, and the mesh stays closed.
+    Compact,
+}
+
+/// How a mesh export meshes the faces that do not lie on a plane (#25950).
+#[derive(Clone, Copy, Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum CurvedFacesParam {
+    /// Points a set side apart, refined to the chord, then shaped to a smallest angle of 25
+    /// degrees.
+    Shaped,
+    /// Refined to the chord and the side alone, with no shaping to an angle: within the chord
+    /// asked of the surface, in far fewer triangles on a narrow or long face (a 0.75 mm sheet 900 mm long,
+    /// bent 60 degrees: 934 instead of 4,714). For 3D printing, where the count matters more
+    /// than the triangles' shape.
+    Chord,
 }
 
 /// What each 3MF object holds.
@@ -94,19 +120,41 @@ pub(crate) fn export_writer(value: Option<&Value>, format: Format) -> Result<Opt
     Ok(Some(writer))
 }
 
-/// Export bodies as a STEP file. With no `bodies`, a design with components exports as a STEP
-/// assembly, otherwise its bodies as placed. The file is STEP whatever the path's extension.
+/// How to group the bodies of a STEP export.
+#[derive(Clone, Copy, Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum StepStructureParam {
+    /// Use the sole, untransformed top-level occurrence as the root, keeping its assembly tree.
+    Component,
+    /// One product per placed body under a single assembly.
+    Products,
+}
+
+/// Export bodies as a STEP file. By default a design with components and no `bodies` selection
+/// exports as an assembly, otherwise as one product. The file is STEP whatever the path's extension.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ExportStepParams {
     /// Per-export names by placed body and persistent face reference. Each name can appear on several faces.
     #[serde(default)]
     pub face_names: solidcraft_io::StepFaceNames,
+    /// Use the names of saved face-only selections as STEP face names in a flat export.
+    /// Default: false. A face cannot have two different names.
+    #[serde(default)]
+    pub named_selections: Option<bool>,
     /// The file to write.
     pub path: String,
+    /// Name every exported face that `face_names` leaves out by its persistent name, the one
+    /// `model.faces` lists. Default: false.
+    #[serde(default)]
+    pub persistent_face_names: Option<bool>,
     /// The bodies to export, by name. Default: every body.
     #[serde(default)]
     pub bodies: Option<StringList>,
+    /// True writes only the bodies the view shows, leaving hidden bodies out. Refused with a
+    /// non-empty `bodies`, and when no body is visible. Default: false, every body.
+    #[serde(default)]
+    pub visible_only: Option<bool>,
     /// Add the design's provenance stamp to the header's FILE_DESCRIPTION, for
     /// `file.verify_export`. Default: false, the header as before.
     #[serde(default)]
@@ -116,6 +164,18 @@ pub struct ExportStepParams {
     /// listed in the reply's `pmi.not_written`. Default: false, no PMI.
     #[serde(default)]
     pub pmi: Option<bool>,
+    /// `products` writes each placed body as a separate product named after it under one assembly.
+    /// `component` exports the only top-level occurrence as the root. It must have no rotation
+    /// or translation, the design must have no root bodies, no bodies may be selected, and with
+    /// `visible_only` no body may be hidden. Face names, named selections and PMI need a flat
+    /// export, so omit them with either choice.
+    /// `instance_suffix: false` is refused with `products`.
+    #[serde(default)]
+    pub structure: Option<StepStructureParam>,
+    /// Keep the `:1`, `:2`, ... occurrence index suffix on exported STEP assembly occurrence names.
+    /// `false` strips the trailing `:n` suffix to preserve clean base names (#31153). Default: true.
+    #[serde(default)]
+    pub instance_suffix: Option<bool>,
 }
 
 /// What `file.export_step` with `pmi: true` wrote as semantic PMI.
@@ -127,7 +187,8 @@ pub struct PmiWritten {
     pub tolerances: usize,
     /// Dimensions written, with their ± tolerances.
     pub dimensions: usize,
-    /// Each datum, frame or dimension not written, with why.
+    /// Each datum, frame or dimension not written, with why, and one line with how many notes
+    /// were left out (notes are not written to STEP).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub not_written: Vec<String>,
 }
@@ -142,6 +203,10 @@ pub struct ExportMeshParams {
     /// The bodies to export, by name. Default: every body.
     #[serde(default)]
     pub bodies: Option<StringList>,
+    /// True writes only the bodies the view shows, leaving hidden bodies out. Refused with a
+    /// non-empty `bodies`, and when no body is visible. Default: false, every body.
+    #[serde(default)]
+    pub visible_only: Option<bool>,
     /// How closely the mesh follows curved faces. Default: standard.
     #[serde(default)]
     pub quality: Option<MeshQualityParam>,
@@ -151,6 +216,15 @@ pub struct ExportMeshParams {
     #[serde(default, deserialize_with = "chord_mm")]
     #[schemars(schema_with = "chord_schema")]
     pub chord: Option<f64>,
+    /// How the faces on a plane are meshed: shaped (as every curved face) or compact (from the
+    /// face's boundary alone; a box is 12 triangles). Default: shaped.
+    #[serde(default)]
+    pub flat_faces: Option<FlatFacesParam>,
+    /// How the curved faces are meshed: shaped (refined to the chord, then shaped to a smallest
+    /// angle of 25 degrees) or chord (refined to the chord alone; far fewer triangles on narrow
+    /// or long faces, within the chord asked). Default: shaped.
+    #[serde(default)]
+    pub curved_faces: Option<CurvedFacesParam>,
 }
 
 /// Export bodies as a binary STL file (`file.export_stl`), whatever the path's extension.
@@ -162,6 +236,10 @@ pub struct ExportStlParams {
     /// The bodies to export, by name. Default: every body.
     #[serde(default)]
     pub bodies: Option<StringList>,
+    /// True writes only the bodies the view shows, leaving hidden bodies out. Refused with a
+    /// non-empty `bodies`, and when no body is visible. Default: false, every body.
+    #[serde(default)]
+    pub visible_only: Option<bool>,
     /// How closely the mesh follows curved faces. Default: standard.
     #[serde(default)]
     pub quality: Option<MeshQualityParam>,
@@ -171,6 +249,15 @@ pub struct ExportStlParams {
     #[serde(default, deserialize_with = "chord_mm")]
     #[schemars(schema_with = "chord_schema")]
     pub chord: Option<f64>,
+    /// How the faces on a plane are meshed: shaped (as every curved face) or compact (from the
+    /// face's boundary alone; a box is 12 triangles). Default: shaped.
+    #[serde(default)]
+    pub flat_faces: Option<FlatFacesParam>,
+    /// How the curved faces are meshed: shaped (refined to the chord, then shaped to a smallest
+    /// angle of 25 degrees) or chord (refined to the chord alone; far fewer triangles on narrow
+    /// or long faces, within the chord asked). Default: shaped.
+    #[serde(default)]
+    pub curved_faces: Option<CurvedFacesParam>,
     /// True writes each body with a print face (`body.print_face`) laid on it, as a slicer export
     /// lays it: turned so the face points down at Z = 0, its centre of mass over the origin. Each
     /// body is laid on its own, so several land on the origin together. Default: false, every body
@@ -206,6 +293,10 @@ pub struct Export3mfParams {
     /// The bodies to export, by name. Default: every body.
     #[serde(default)]
     pub bodies: Option<StringList>,
+    /// True writes only the bodies the view shows, leaving hidden bodies out. Refused with a
+    /// non-empty `bodies`, and when no body is visible. Default: false, every body.
+    #[serde(default)]
+    pub visible_only: Option<bool>,
     /// How closely the mesh follows curved faces. Default: standard.
     #[serde(default)]
     pub quality: Option<MeshQualityParam>,
@@ -215,6 +306,15 @@ pub struct Export3mfParams {
     #[serde(default, deserialize_with = "chord_mm")]
     #[schemars(schema_with = "chord_schema")]
     pub chord: Option<f64>,
+    /// How the faces on a plane are meshed: shaped (as every curved face) or compact (from the
+    /// face's boundary alone; a box is 12 triangles). Default: shaped.
+    #[serde(default)]
+    pub flat_faces: Option<FlatFacesParam>,
+    /// How the curved faces are meshed: shaped (refined to the chord, then shaped to a smallest
+    /// angle of 25 degrees) or chord (refined to the chord alone; far fewer triangles on narrow
+    /// or long faces, within the chord asked). Default: shaped.
+    #[serde(default)]
+    pub curved_faces: Option<CurvedFacesParam>,
     /// What each object in the file holds. Default: body.
     #[serde(default)]
     pub objects: Option<ObjectsParam>,
@@ -443,6 +543,19 @@ pub struct ExportMjcfParams {
     /// applied). Default: current.
     #[serde(default)]
     pub pose: Option<RobotPose>,
+    /// The cable routes written as spatial tendons through a site at each anchor: true for every
+    /// route, or a list of route names. Default: none.
+    #[serde(default)]
+    #[schemars(schema_with = "tendons_schema")]
+    pub tendons: Option<Value>,
+}
+
+fn tendons_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({"anyOf": [
+        {"type": "null"},
+        {"type": "boolean"},
+        {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1, "pattern": not_blank_pattern()}}
+    ]})
 }
 
 /// Export bodies, or the whole design, to a file. `format` names the format; without it the
@@ -477,6 +590,12 @@ pub struct ExportParams {
     /// complete design, so they refuse a list.
     #[serde(default)]
     pub bodies: Option<StringList>,
+    /// True writes only the bodies the view shows, leaving hidden bodies out; when a body is
+    /// hidden, a design with components is written flat, as with `bodies`. Refused with a
+    /// non-empty `bodies`, when no body is visible, for an exporter plugin, and for design JSON,
+    /// URDF, MJCF and SDF. Default: false, every body.
+    #[serde(default)]
+    pub visible_only: Option<bool>,
     /// How closely the mesh follows curved faces (STL, OBJ, 3MF, GLB, OpenUSD, Rhino, URDF and
     /// SDF). Default: standard.
     #[serde(default)]
@@ -507,6 +626,16 @@ pub struct ExportParams {
     /// `file.export_stl` has it; refused for the other formats. Default: false. Not read for URDF.
     #[serde(default)]
     pub lay_on_print_faces: Option<bool>,
+    /// STL, 3MF and OBJ only: how the faces on a plane are meshed, shaped (as every curved
+    /// face) or compact (from the face's boundary alone; a box is 12 triangles); refused for the
+    /// other formats. Default: shaped.
+    #[serde(default)]
+    pub flat_faces: Option<FlatFacesParam>,
+    /// STL, 3MF and OBJ only: how the curved faces are meshed, shaped (refined to the chord,
+    /// then shaped to a smallest angle of 25 degrees) or chord (refined to the chord alone; far
+    /// fewer triangles on narrow or long faces); refused for the other formats. Default: shaped.
+    #[serde(default)]
+    pub curved_faces: Option<CurvedFacesParam>,
     /// URDF only: write motion links as `<mimic>`. Default: false, each joint free.
     #[serde(default)]
     pub mimic: Option<bool>,
@@ -520,6 +649,11 @@ pub struct ExportParams {
     /// SolidCraft 0.40 did). Default: true. Not read for the other formats.
     #[serde(default)]
     pub hierarchy: Option<bool>,
+    /// STEP assembly only: true, the default, keeps the `:1`, `:2`, ... occurrence index suffix on
+    /// exported occurrence names; false strips the trailing `:n` suffix to preserve clean base
+    /// names (#31153). Not read for the other formats.
+    #[serde(default)]
+    pub instance_suffix: Option<bool>,
     /// ASCII STL (`stla`) only: `face` writes one named solid for each B-rep face, as
     /// `file.export_stl` has it; refused for the other formats. Default: body.
     #[serde(default)]
@@ -573,11 +707,60 @@ pub struct ExportParams {
     /// (every joint at its zero, moved into its limits). Default: current.
     #[serde(default)]
     pub pose: Option<RobotPose>,
+    /// MJCF only: the cable routes written as spatial tendons through a site at each anchor: true
+    /// for every route, or a list of route names. Default: none.
+    #[serde(default)]
+    #[schemars(schema_with = "tendons_schema")]
+    pub tendons: Option<Value>,
     /// STEP (SolidCraft's own writer) only: add the design's provenance stamp to the header's
     /// FILE_DESCRIPTION, for `file.verify_export`. Default: false, the header as before; refused
     /// for the other formats.
     #[serde(default)]
     pub stamp: Option<bool>,
+    /// The cosmetic threads to write as modelled threads in the file only (#24613): `none`, `all`,
+    /// or a list of thread and hole feature names. The design keeps them cosmetic; a thread that
+    /// cannot be modelled stays cosmetic in the file, with a warning. Refused for design JSON,
+    /// which writes the design as it is. Default: none.
+    #[serde(default)]
+    #[schemars(schema_with = "model_threads_schema")]
+    pub model_threads: Option<ModelThreads>,
+}
+
+/// Which cosmetic threads `file.export` writes modelled ([`ExportParams::model_threads`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModelThreads {
+    /// Every cosmetic thread and tapped hole.
+    All,
+    /// The thread and hole features of these names.
+    Named(Vec<String>),
+}
+
+fn model_threads_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({"anyOf": [{"type": "null"}, {"enum": ["none", "all"]}, {"type": "array", "items": {"type": "string", "minLength": 1}}]})
+}
+
+/// `model_threads` as `file.export` reads it: `null` and `none` are left out.
+pub(crate) fn model_threads(value: Option<&Value>, format: Option<Format>) -> Result<Option<ModelThreads>, String> {
+    let which = match value {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::String(v)) if v == "none" => return Ok(None),
+        Some(Value::String(v)) if v == "all" => ModelThreads::All,
+        Some(Value::Array(items)) => {
+            let mut names = Vec::new();
+            for item in items {
+                match item.as_str().map(str::trim) {
+                    Some(n) if !n.is_empty() => names.push(n.to_string()),
+                    _ => return Err("`model_threads` lists thread or hole feature names, each a non-empty string".into()),
+                }
+            }
+            ModelThreads::Named(names)
+        }
+        Some(v) => return Err(format!("`model_threads` must be none, all or a list of thread feature names, not {v}")),
+    };
+    if format == Some(Format::Design) {
+        return Err("`model_threads` writes threads into a mesh or shape file; design JSON keeps the design as it is".into());
+    }
+    Ok(Some(which))
 }
 
 /// `expand_linked` and `pose` as the handler reads them, for the formats that take them: `null` is
@@ -595,6 +778,18 @@ fn robot_keys<E: serde::de::Error>(m: &Map<String, Value>) -> Result<(Option<boo
         Some(_) => return Err(refuse("`expand_linked` must be true or false")),
     };
     Ok((expand, pose))
+}
+
+/// The refusal of `visible_only` with a list of `bodies` (#26619).
+pub(crate) const VISIBLE_ONLY_WITH_BODIES: &str = "`visible_only` and `bodies` both choose the bodies; give one of them";
+
+/// The refusal of `visible_only` for a format that does not take it.
+pub(crate) const VISIBLE_ONLY_NOT_AVAILABLE: &str = "`visible_only` is not available for design JSON, URDF, MJCF and SDF: leave it out";
+
+/// The formats `file.export` refuses `visible_only` for: design JSON, URDF and MJCF write the
+/// complete design, and SDF its own model folder.
+pub(crate) fn refuses_visible_only(format: Format) -> bool {
+    matches!(format, Format::Design | Format::Urdf | Format::Mjcf | Format::Sdf)
 }
 
 fn export_required(schema: &mut Schema) {
@@ -709,6 +904,7 @@ impl<'de> Deserialize<'de> for ExportParams {
             options: None,
             overwrite: None,
             bodies: None,
+            visible_only: None,
             quality: None,
             chord: None,
             objects: None,
@@ -717,7 +913,10 @@ impl<'de> Deserialize<'de> for ExportParams {
             velocity: None,
             images: None,
             lay_on_print_faces: None,
+            flat_faces: None,
+            curved_faces: None,
             hierarchy: None,
+            instance_suffix: None,
             solids: None,
             physics: None,
             render_setup: None,
@@ -733,7 +932,9 @@ impl<'de> Deserialize<'de> for ExportParams {
             kinematics: None,
             expand_linked: None,
             pose: None,
+            tendons: None,
             stamp: None,
+            model_threads: None,
         };
         // The handler reads `path` first and refuses anything but a name it can write to; the
         // other keys are read only once it has one, and the format is known.
@@ -754,6 +955,19 @@ impl<'de> Deserialize<'de> for ExportParams {
             return Ok(out);
         };
         out.bodies = names::<D::Error>(&m)?;
+        out.visible_only = flag::<D::Error>(&m, "visible_only")?;
+        if out.visible_only == Some(true) {
+            if out.bodies.as_ref().is_some_and(|b| !b.0.is_empty()) {
+                return Err(refuse(VISIBLE_ONLY_WITH_BODIES));
+            }
+            if refuses_visible_only(format) {
+                return Err(refuse(VISIBLE_ONLY_NOT_AVAILABLE));
+            }
+        }
+        // a dotted `format` may name an installed exporter (`smp.json`), which the handler resolves
+        // first; only it can tell that from a design JSON, so the restriction is left to it
+        let dotted = out.format.as_deref().is_some_and(|f| f.contains('.'));
+        out.model_threads = model_threads(m.get("model_threads"), (!dotted).then_some(format)).map_err(refuse::<D::Error>)?;
         // `solids` is checked for every format, so URDF and SDF refuse `face` as binary STL does.
         out.solids = match m.get("solids") {
             None | Some(Value::Null) => None,
@@ -793,9 +1007,25 @@ impl<'de> Deserialize<'de> for ExportParams {
         };
         out.writer = export_writer(m.get("writer"), format).map_err(refuse::<D::Error>)?;
         out.stamp = step_stamp(m.get("stamp"), format, out.writer).map_err(refuse::<D::Error>)?;
+        // Read before MJCF, URDF and SDF return, so none of them takes `chord` silently, as the
+        // handler refuses it for them.
+        out.curved_faces = match m.get("curved_faces") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(v)) if v == "shaped" => Some(CurvedFacesParam::Shaped),
+            Some(Value::String(v))
+                if v == "chord" && matches!(format, Format::StlBinary | Format::StlAscii | Format::ThreeMf | Format::ThreeMfTagged | Format::Obj) =>
+            {
+                Some(CurvedFacesParam::Chord)
+            }
+            Some(Value::String(v)) if v == "chord" => {
+                return Err(refuse("`curved_faces: chord` is for STL, 3MF and OBJ: the other formats do not write this mesh"));
+            }
+            Some(v) => return Err(refuse(format!("`curved_faces` must be shaped or chord, not {v}"))),
+        };
         if format == Format::Mjcf {
-            // MJCF reads the robot keys alone; `quality` and `objects` are not read.
+            // MJCF reads the robot keys and `tendons` alone; `quality` and `objects` are not read.
             (out.expand_linked, out.pose) = robot_keys::<D::Error>(&m)?;
+            out.tendons = m.get("tendons").filter(|v| !v.is_null()).cloned();
             return Ok(out);
         }
         if format == Format::Urdf {
@@ -865,11 +1095,31 @@ impl<'de> Deserialize<'de> for ExportParams {
             Some(Value::Bool(true)) => return Err(refuse("`lay_on_print_faces` is for STL and 3MF: other formats are not printed")),
             Some(_) => return Err(refuse("`lay_on_print_faces` must be true or false")),
         };
+        out.flat_faces = match m.get("flat_faces") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(v)) if v == "shaped" => Some(FlatFacesParam::Shaped),
+            Some(Value::String(v))
+                if v == "compact"
+                    && matches!(format, Format::StlBinary | Format::StlAscii | Format::ThreeMf | Format::ThreeMfTagged | Format::Obj) =>
+            {
+                Some(FlatFacesParam::Compact)
+            }
+            Some(Value::String(v)) if v == "compact" => {
+                return Err(refuse("`flat_faces: compact` is for STL, 3MF and OBJ: the other formats do not write this mesh"));
+            }
+            Some(v) => return Err(refuse(format!("`flat_faces` must be shaped or compact, not {v}"))),
+        };
         out.hierarchy = match m.get("hierarchy") {
             _ if format != Format::Glb => None,
             None | Some(Value::Null) => None,
             Some(Value::Bool(b)) => Some(*b),
             Some(_) => return Err(refuse("`hierarchy` must be true or false")),
+        };
+        out.instance_suffix = match m.get("instance_suffix") {
+            _ if format != Format::Step => None,
+            None | Some(Value::Null) => None,
+            Some(Value::Bool(b)) => Some(*b),
+            Some(_) => return Err(refuse("`instance_suffix` must be true or false")),
         };
         Ok(out)
     }
@@ -907,6 +1157,11 @@ pub struct ExportResult {
     /// STEP with `pmi: true`: the semantic PMI written and what was not.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pmi: Option<PmiWritten>,
+    /// `file.export` with `model_threads`: how many thread features were modelled in the copy the
+    /// file is written from, those on bodies `bodies` leaves out included (a thread does not always
+    /// record its body).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modelled_threads: Option<usize>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -932,6 +1187,10 @@ pub struct UrdfExportResult {
     /// `expand_linked` or `pose`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub report: Option<RobotExportReport>,
+    /// `file.export` with `model_threads`: how many thread features were modelled in the copy the
+    /// files are written from (the same count as the other formats' replies).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modelled_threads: Option<usize>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -957,6 +1216,10 @@ pub struct MjcfExportResult {
     /// welded block. Only when the call gave `expand_linked` or `pose`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub report: Option<RobotExportReport>,
+    /// `file.export` with `model_threads`: how many thread features were modelled in the copy the
+    /// files are written from (the same count as the other formats' replies).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modelled_threads: Option<usize>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -988,6 +1251,10 @@ pub struct SdfExportResult {
     /// With `kinematics` or `expand_linked`: how many joints the model has.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub joints: Option<usize>,
+    /// `file.export` with `model_threads`: how many thread features were modelled in the copy the
+    /// files are written from (the same count as the other formats' replies).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modelled_threads: Option<usize>,
     /// With `kinematics` or `expand_linked`: the joints that came out of expanded linked designs,
     /// the joints left out with their reasons, and the components held as one welded block.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1173,7 +1440,8 @@ fn linked_bodies_schema(_: &mut SchemaGenerator) -> Schema {
 
 /// The names of the KiCad board options `doc.open` takes (for a `.kicad_pcb` or `.kicad_pro`
 /// file), in the order [`kicad_open_properties`] lists them.
-pub const KICAD_OPEN_OPTIONS: &[&str] = &["thickness", "components", "copper", "silkscreen", "holes", "color", "representation"];
+pub const KICAD_OPEN_OPTIONS: &[&str] =
+    &["thickness", "components", "copper", "silkscreen", "holes", "color", "representation", "component_bodies", "solder_mask"];
 
 /// The KiCad board options of `doc.open` as JSON Schema properties. `OpenParams` publishes these
 /// and the MCP `open` tool lists the same ones, so the two cannot name or describe them apart.
@@ -1185,7 +1453,13 @@ pub fn kicad_open_properties() -> Map<String, Value> {
             "anyOf": [{"type": "string", "enum": ["none", "overlay", "mesh"]}, {"type": "boolean"}],
             "description": "KiCad board only: overlay (default: flat copper just above the board), none (leave the traces out) or mesh (modelled with thickness; true also means mesh, false none). Pads are included whenever copper is enabled",
         },
+        "solder_mask": {
+            "type": "string",
+            "enum": ["none", "mesh"],
+            "description": "KiCad board only: none (default) or mesh (front and back solder mask with pad, via and graphic openings)",
+        },
         "silkscreen": {"type": "boolean", "description": "KiCad board only: the silkscreen shapes and text (default true)"},
+        "component_bodies": {"type": "string", "enum": ["mesh", "solid"], "description": "KiCad STEP component models: mesh (default) or exact solid bodies; VRML stays mesh"},
         "holes": {
             "type": "string",
             "enum": ["none", "mounting", "pads", "all"],
@@ -1218,8 +1492,14 @@ fn kicad_components_schema(_: &mut SchemaGenerator) -> Schema {
 fn kicad_copper_schema(_: &mut SchemaGenerator) -> Schema {
     kicad_option_schema("copper")
 }
+fn kicad_solder_mask_schema(_: &mut SchemaGenerator) -> Schema {
+    kicad_option_schema("solder_mask")
+}
 fn kicad_silkscreen_schema(_: &mut SchemaGenerator) -> Schema {
     kicad_option_schema("silkscreen")
+}
+fn kicad_component_bodies_schema(_: &mut SchemaGenerator) -> Schema {
+    kicad_option_schema("component_bodies")
 }
 fn kicad_holes_schema(_: &mut SchemaGenerator) -> Schema {
     kicad_option_schema("holes")
@@ -1238,12 +1518,17 @@ fn kicad_representation_schema(_: &mut SchemaGenerator) -> Schema {
 /// named after it, as `file.insert_step` and `file.insert_mesh` make), or a `.ply`, `.pcd`,
 /// `.e57`, `.xyz`, `.pts` or `.asc` point cloud (a new design holding it, as `pointcloud.insert`
 /// makes). The open design is replaced, unless it is not empty: the window opens the file in a
-/// tab of its own then, and with `new_tab` it always does.
+/// tab of its own then, and `new_tab` requests one even for an empty design. When the
+/// window reuses an existing tab the reply says `already_open: true`, `reloaded: false`,
+/// and whether the tab has unsaved changes (`dirty`).
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct OpenParams {
     /// The file to open; the kind of file is read from its extension.
     pub path: OpenPath,
+    /// For an SVG opened with SolidCraft's reader: placement in the new XY sketch.
+    #[serde(default)]
+    pub svg_placement: Option<SvgPlacement>,
     /// true opens the file in a tab of its own, after the active one, and shows it, even when the
     /// active design is empty: the design that was open stays open, as it was. A design that is
     /// already open in a tab is shown instead, as the same file opened twice is. A person at the
@@ -1356,6 +1641,10 @@ pub struct OpenParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "kicad_copper_schema")]
     pub copper: Option<Value>,
+    /// For a KiCad board only: `none` (default) or `mesh`, front and back solder mask with openings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "kicad_solder_mask_schema")]
+    pub solder_mask: Option<String>,
     /// For a KiCad board only (ignored for other files): the silkscreen. Default: true.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "kicad_silkscreen_schema")]
@@ -1365,6 +1654,10 @@ pub struct OpenParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "kicad_holes_schema")]
     pub holes: Option<String>,
+    /// For a KiCad board only: mesh (default) or solid STEP component models.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "kicad_component_bodies_schema")]
+    pub component_bodies: Option<String>,
     /// For a KiCad board only (ignored for other files): the substrate colour.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "kicad_color_schema")]
@@ -1380,6 +1673,24 @@ pub struct OpenParams {
     pub tab: Option<u64>,
 }
 
+/// The placement and reading options shared with `sketch.insert_svg`.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct SvgPlacement {
+    /// Where the anchor goes, in millimetres. Default: [0, 0].
+    pub at: Option<Point2>,
+    /// Size factor. Default: 1.
+    pub scale: Option<f64>,
+    /// Counter-clockwise rotation about the anchor, in degrees. Default: 0.
+    pub angle: Option<AngleDegrees>,
+    /// The anchor: the file's origin or the drawing's middle. Default: origin.
+    pub align: Option<DrawingAlign>,
+    /// The resolution used to interpret SVG pixels. Default: 96 dpi.
+    pub dpi: Option<f64>,
+    /// How far in millimetres simplification may deviate from the outline. Default: 0.
+    pub simplify: Option<f64>,
+}
+
 /// Another SolidCraft that has the design open, from its lock file.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct OpenElsewhere {
@@ -1393,7 +1704,33 @@ pub struct OpenElsewhere {
     pub opened: u64,
 }
 
-/// What `doc.open` returns for a design.
+/// The desktop window reused an open tab. The counts describe the design in memory.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ReusedDesign {
+    /// The file the tab has open.
+    pub path: String,
+    /// How many features the tab holds, including unsaved edits.
+    pub features: usize,
+    /// How many of them failed to evaluate.
+    pub errors: usize,
+    /// The design's name in the tab.
+    pub name: String,
+    /// True when the window found the design in an existing tab.
+    pub already_open: bool,
+    /// False when the window kept the tab's design without loading the file again.
+    pub reloaded: bool,
+    /// Whether this tab has unsaved changes. A clean tab can still differ from a file changed on disk.
+    pub dirty: bool,
+    /// True when the tab is read-only. Left out otherwise.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_only: bool,
+    /// True when the tab is read-only because its file is read-only on disk, not because the open
+    /// asked for it. Left out otherwise.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_only_on_disk: bool,
+}
+
+/// What `doc.open` returns when it loads a design from its file.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct OpenedDesign {
     /// The file opened.
@@ -1404,9 +1741,13 @@ pub struct OpenedDesign {
     pub errors: usize,
     /// The design's name.
     pub name: String,
-    /// Only with `read_only`: true.
+    /// Only with `read_only`, or when the file is read-only on disk: true.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read_only: Option<bool>,
+    /// Only when the design opened read-only because its file is read-only on disk (a file a PDM
+    /// checked in, mode 444, or the read-only attribute on Windows): true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_only_on_disk: Option<bool>,
     /// Only when another SolidCraft has the design open (its lock file is fresh).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub open_elsewhere: Option<OpenElsewhere>,
@@ -1424,6 +1765,11 @@ pub struct OpenedDesign {
     /// The component dependency check's warning, also included in `warnings`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub link_warning: Option<String>,
+    /// The bodies the opened design shows, by their shown names (each placement of a component
+    /// by its own), whose print faces (`body.print_face`) the file held and the design opened
+    /// without, because print faces are not kept (#11512). Empty when there were none or they
+    /// are kept.
+    pub print_faces_left_out: Vec<String>,
     /// With `verify: true`, when the file carries a signature: what verification found.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signature: Option<SignatureReport>,
@@ -1568,7 +1914,8 @@ pub struct OpenedPointCloud {
     /// Always 0.
     pub errors: usize,
     /// The cloud's id.
-    pub cloud: u64,
+    #[schemars(with = "u64")]
+    pub cloud: solidcraft_doc::ids::ObjectId,
     /// How many points were kept.
     pub points: usize,
     /// How many points the file has.
@@ -1657,6 +2004,8 @@ pub struct OpenedFile {
 pub enum OpenResult {
     /// A SolidCraft design.
     Design(OpenedDesign),
+    /// The desktop window reused the design already open in a tab.
+    Reused(ReusedDesign),
     /// A `.dxf` or `.svg` drawing.
     Drawing(OpenedDrawing),
     /// A point cloud.
@@ -1665,6 +2014,22 @@ pub enum OpenResult {
     File(OpenedFile),
     /// A file an importer plugin made into a new, unsaved design, with its loss report.
     Imported(crate::schema::plugin::ImportedDesign),
+}
+
+/// What `doc.open` replies: what it opened and, in the desktop window, whether the design opened
+/// behind the one shown. The engine never adds `background` or `note`.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct OpenReply {
+    #[serde(flatten)]
+    pub opened: OpenResult,
+    /// True when the window opened the design behind the one shown: the in-app Assistant, with
+    /// Follow tabs opened by the Assistant off, goes on with it in its background tab, where
+    /// commands that need the design on screen are refused. Left out when the design is shown.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub background: bool,
+    /// With `background`: why the design is not shown and what that means for the next commands.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 /// List the designs that apps which crashed, or closed with unsaved changes, autosaved. Nothing is

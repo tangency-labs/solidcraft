@@ -5,14 +5,20 @@ local settings. **OK** saves one graphic and closes the panel; **New weld bead**
 saves it and keeps the settings for the next number. **Cancel** or Esc discards
 the current form. Undo removes the last saved graphic.
 
-Welds are saved separately from timeline features. A weld whose picks place it
-builds its bead as a body of the design, after every feature: `W1 bead` (or the
-weld's label followed by `bead`; a weld built as several bodies adds `(2)`,
-`(3)`…). Beads are shown in a bronze colour unless the body is given a look of its
-own, and they count in mass properties and go into exports like any
-other body. No feature is built on a bead. A weld that does not build (its part or
-face is gone, or the size does not fit) adds no bead; `weld.status` says why. A
-weld is built again only when its settings or the parts its picks name change.
+Welds are saved separately from timeline features and bodies. A weld whose picks
+place it builds its bead after every feature, display only, for the Welds folder:
+`W1 bead` (or the weld's label followed by `bead`; a weld built as several bodies
+adds `(2)`, `(3)`…), in a bronze colour. A bead is not a body: it is not listed
+under Bodies, does not count in mass properties and is not exported. Most welds
+need no real body. Beads become bodies only through "Convert welds to bodies",
+which is not built yet. A weld that does not build when the design is opened, or
+that never built in this session, has no bead; `weld.status` says why. A weld that
+built earlier in the session and then stops building (its part or face is gone, or
+the size does not fit) keeps its last good shape: the bead it last built stays in
+the Welds folder, `weld.status` marks it `last_good_shape: true`, and the folder
+shows the bead in the theme's error colour, the app's one error red in both themes.
+The keeping lasts only for the session: nothing new is saved. A weld is built again
+only when its settings or the parts its picks name change.
 The panel builds the symbol from the same settings for fillet and butt welds.
 Other types save a null symbol until #14654 supports more symbol kinds.
 
@@ -64,6 +70,9 @@ groove/area/backing groups and an edge in the other groups. References must
 identify existing exact topology; these are saved references, with no automatic
 reattachment after topology changes in this first step. The `symbol` is a validated `geom::weld::Weld`, built by the panel on every save.
 Butt keeps face, side and process even when penetration `s` is empty.
+A weld on both sides may give its other side a weld of its own in `other_side` (type, groove,
+penetration, face and sizes; ISO 2553:2019 4.4.3 and 5.4.2): each side is built on its own, and
+where the parts cannot take the other side the arrow side is built with a notice saying why.
 
 **Preferences → Design → Weld symbol standard** selects `iso2553_2019_a`
 (default), `iso2553_2019_b` or `aws_a2_4_2020`. JIS, GB and GOST are listed
@@ -151,6 +160,17 @@ weldment: `weld.execution_class` with `class` (`EXC1` to `EXC4`) sets it,
 `clear: true` removes it, and without either it is read. Only the class name is
 saved; the app derives no requirements from it.
 
+A design can save the order its welds are made in: `weld.sequence` with `order`
+(weld identities, first made first) sets it, `[]` or `clear: true` removes it,
+and without either it is read as `[{step, id, weld}]`. Welds left out have no
+place in it, and a deleted weld leaves it.
+
+`weld.edit` sets or clears these fields (`process`, `position`, `quality`,
+`wps`, `filler`, `tail_text`, `ndt`) on several welds at once: `ids`, then `set`
+(a null removes a field) and `clear` (field names). Every weld is checked as
+`weld.create` checks it, and they all change or none does, in one undo step. A
+symbol built from a weld's settings follows them; one given its own stays.
+
 Welds are numbered W1, W2, … in creation order. A weld may carry a `label`
 (at most 16 bytes, unique, never `W<number>`) shown in place of its number;
 renumbering gives W1…Wn in creation order and keeps labels.
@@ -183,7 +203,7 @@ carry the same `id`, and `side_count` says how many rows the weld has.
 - `status` and `status_reason` are `null` / empty unless `"with_status": true` or `statuses` is
   given. Then each listed weld is found again on its parts and built on a copy of the design, as
   `weld.status` does, which takes longer: `status` is weld.status's `status` (`built`,
-  `no_longer_fits`, `lost`, `ambiguous`, `failed`, `suppressed`) and `status_reason` its `why`.
+  `no_longer_fits`, `lost`, `ambiguous`, `failed`, `suppressed`, `converted`) and `status_reason` its `why`.
   `statuses: ["built"]` lists only the welds that build. Nothing is saved.
 - `execution_class` is reserved and always `null` / empty: no record holds an execution class.
 - Both sides of a two-sided weld share one set of settings today, so its two sides are equal.

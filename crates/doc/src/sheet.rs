@@ -11,7 +11,7 @@
 //! keep ([`sheet_face_name`]) are read here too; no sheet names a face so now.
 
 use cad_geom::det::DetMath;
-use cad_values::{Loop2, Region2, Seg2, Vec2, Vec3};
+use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::{Aabb2, Ring};
@@ -134,6 +134,12 @@ pub struct SheetRule {
     /// is `deduction` or `allowance`. Saved only when it isn't empty.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub unfold_value: String,
+    /// The unit a bare number beside a parameter or `Thickness` is read in (#9015): the design's
+    /// unit when the rule's expressions were typed, so switching the design's units or pasting
+    /// into another design keeps what the rule makes. Saved only when it isn't mm. A rule saved
+    /// before has none and reads such a number in mm, as it was built.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub units: String,
 }
 
 impl SheetRule {
@@ -233,11 +239,15 @@ fn is_k_factor_unfold(s: &str) -> bool {
     UnfoldMethod::parse(s) == Some(UnfoldMethod::KFactor)
 }
 
+/// The built-in steel rule's name. A feature may name it (`sheet.flange`'s `rule`) in a design
+/// that does not hold it.
+pub const STEEL_RULE_NAME: &str = "Steel (mm)";
+
 impl SheetRule {
     /// Default: Steel (mm), 2.5 mm, K 0.44, bend radius = Thickness.
     pub fn steel() -> SheetRule {
         SheetRule {
-            name: "Steel (mm)".into(),
+            name: STEEL_RULE_NAME.into(),
             thickness: "2.5 mm".into(),
             k_factor: "0.44".into(),
             bend_radius: "Thickness".into(),
@@ -252,6 +262,7 @@ impl SheetRule {
             material: String::new(),
             unfold_method: rule_unfold_method(),
             unfold_value: String::new(),
+            units: String::new(),
         }
     }
 
@@ -355,6 +366,76 @@ impl BendReliefShape {
     pub fn is_rectangular(&self) -> bool {
         *self == BendReliefShape::Rectangular
     }
+}
+
+/// The narrowest bend relief that is cut: a narrower one would leave hairline edges.
+pub const MIN_BEND_RELIEF: f64 = 0.01;
+
+/// The shape of the relief a segment of an edge flange asks for at the junction after it
+/// (`sheet.flange`'s `segments[].relief.shape`). It is not a [`ReliefShape`]: a corner relief has
+/// no `straight` or `obround`, and a junction has no `round`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum JunctionShape {
+    /// No relief: the two bends butt, and only stretches that bend to opposite sides are parted.
+    #[default]
+    Notch,
+    /// A notch with straight sides running along the junction and a straight inner end square to
+    /// them.
+    Straight,
+    /// The same rectangle as [`JunctionShape::Straight`]: the junction's frame makes both so.
+    Rectangular,
+    /// A notch with straight sides closed by a half round of half its width, open at the far edge.
+    Obround,
+    /// Nothing cut out: the junction's own zero-width slit, started `depth` deeper into the parent
+    /// panel and made whichever sides the two stretches bend to.
+    Tear,
+}
+
+impl JunctionShape {
+    /// The names a junction relief takes, in the order its refusals list them.
+    pub const NAMES: &[&str] = &["straight", "rectangular", "obround", "tear", "notch"];
+
+    /// The shape named `s` (any case, spaces round it); none for a name a junction does not take.
+    pub fn parse(s: &str) -> Option<JunctionShape> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "notch" => Some(JunctionShape::Notch),
+            "straight" => Some(JunctionShape::Straight),
+            "rectangular" => Some(JunctionShape::Rectangular),
+            "obround" => Some(JunctionShape::Obround),
+            "tear" => Some(JunctionShape::Tear),
+            _ => None,
+        }
+    }
+
+    /// Its name, as `parse` reads it.
+    pub fn name(self) -> &'static str {
+        match self {
+            JunctionShape::Notch => "notch",
+            JunctionShape::Straight => "straight",
+            JunctionShape::Rectangular => "rectangular",
+            JunctionShape::Obround => "obround",
+            JunctionShape::Tear => "tear",
+        }
+    }
+
+    /// Whether the relief takes material out of the flat (a notch of some width).
+    pub fn cuts_material(self) -> bool {
+        matches!(self, JunctionShape::Straight | JunctionShape::Rectangular | JunctionShape::Obround)
+    }
+}
+
+/// The bend relief a segment asks for at the junction after it, as the build takes it: `width`
+/// across the junction, centred on it, `depth` before the deeper of the two bend lines out to the
+/// nearer far edge (`sheet.flange`'s `segments[].relief`, with the rule's values where the
+/// segment gave none).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct JunctionRelief {
+    /// Its shape.
+    pub shape: JunctionShape,
+    /// How far across the junction the notch is (mm).
+    pub width: f64,
+    /// How far past the deeper bend line the notch reaches into the parent panel (mm).
+    pub depth: f64,
 }
 
 /// How a rule's bend angles read in the DXF bend notes (a rule's `angle_display`). The bend
@@ -485,13 +566,36 @@ const MAX_SHEET_THICKNESS: f64 = 1e4;
 pub(crate) const MIN_CORNER_GAP: f64 = 0.01;
 
 impl Document {
-    /// A rule by name, the active one, or the default steel rule.
+    /// A rule by name, the active one, or the default steel rule. The built-in steel rule's name
+    /// is that rule even where the design has rules of its own, unless one of them has its name.
     pub fn sheet_rule(&self, name: Option<&str>) -> SheetRule {
         let want = name.or(self.sheet.active.as_deref());
-        want.and_then(|n| self.sheet.rules.iter().find(|r| r.name == n))
-            .or_else(|| self.sheet.rules.first())
-            .cloned()
-            .unwrap_or_else(SheetRule::steel)
+        if let Some(rule) = want.and_then(|n| self.sheet.rules.iter().find(|r| r.name == n)) {
+            return rule.clone();
+        }
+        if want == Some(STEEL_RULE_NAME) {
+            return SheetRule::steel();
+        }
+        self.sheet.rules.first().cloned().unwrap_or_else(SheetRule::steel)
+    }
+
+    /// The names of the sheet metal features whose rule `sheet_rule` finds is `name`: those that
+    /// name it, and those that name none while it is the rule they fall back to.
+    pub fn sheet_rule_users(&self, name: &str) -> Vec<String> {
+        self.features
+            .iter()
+            .filter_map(|f| {
+                let rule = match &f.kind {
+                    crate::FeatureKind::SheetBase { rule, .. }
+                    | crate::FeatureKind::SheetContour { rule, .. }
+                    | crate::FeatureKind::SheetConvert { rule, .. }
+                    | crate::FeatureKind::SheetSurfaceConvert { rule, .. }
+                    | crate::FeatureKind::SheetRecognize { rule, .. } => rule,
+                    _ => return None,
+                };
+                (self.sheet_rule(rule.as_deref()).name == name).then(|| f.name.clone())
+            })
+            .collect()
     }
 
     /// Evaluate a rule: `Thickness` in its expressions is the rule's thickness, even where the
@@ -506,14 +610,14 @@ impl Document {
         let look = |n: &str| vals.get(n).copied().ok_or_else(|| DocError::Expr(format!("unknown parameter `{n}`")));
         let t = match thickness {
             Some(t) => t,
-            None => expr::eval_with(&r.thickness, &look)?.to_kind(Kind::Length)?,
+            None => Document::rule_expr(&r.units, &r.thickness, &look, Kind::Length)?,
         };
         if !(t > 0.0 && t < MAX_SHEET_THICKNESS) {
             return Err(DocError::Invalid("the sheet thickness must be more than 0 and less than 10000 mm".into()));
         }
         let with_t = |e: &str, k: Kind| -> Result<f64> {
             let f = |n: &str| if n == "Thickness" { Ok(Value::length(t)) } else { look(n) };
-            expr::eval_with(e, &f)?.to_kind(k)
+            Document::rule_expr(&r.units, e, &f, k)
         };
         let method = UnfoldMethod::parse(&r.unfold_method)
             .ok_or_else(|| DocError::Invalid(format!("unknown unfold method `{}` (k_factor, deduction or allowance)", r.unfold_method)))?;
@@ -747,6 +851,8 @@ pub struct BendInfo {
     pub radius: f64,
     pub up: bool,
     pub allowance: f64,
+    /// The bend's own K-factor, where it unfolds by another than the sheet's (#32315).
+    pub k_factor: Option<f64>,
     pub length: f64,
     /// Center line in flat coordinates, from `start` to `end`. A bend row runs along the bend with
     /// the material of the panel the bend was made on (the joint's `a` panel) on the left of its
@@ -820,8 +926,8 @@ pub fn loop_lies_on(lp: &Loop2, curves: &[Seg2]) -> bool {
 /// holds it: a cut of many holes beside a long text tests each hole against the few curves near
 /// it, not against every curve of the text.
 pub fn letters_among(regions: &[Region2], curves: &[Seg2], max: usize) -> Vec<Region2> {
-    // A curve's box is read off its polyline within a thousandth: grown well past that and the
-    // loop's own tolerance, no curve a point of the region lies on is left out.
+    // A curve's box is its own, to round-off: grown well past that and the loop's own
+    // tolerance, no curve a point of the region lies on is left out.
     let boxes: Vec<Aabb2> = curves.iter().map(|c| c.bounds().inflated(0.01)).collect();
     regions
         .iter()
@@ -882,6 +988,15 @@ pub fn not_sheet_metal(body: &str) -> String {
     format!("`{body}` is not a sheet metal body; a solid of even thickness becomes one with Recognize Sheet Metal (sheet.recognize)")
 }
 
+/// Why Refold is refused with no unfolded sheet to fold back: it only folds back a sheet that
+/// Unfold laid flat, and this design has none, so the refusal says what Refold is for and what
+/// bends an edge instead (#34334) — someone who wants to bend an edge can take Refold for the
+/// bending tool, the more so where the command's translated title reads as "bend again".
+pub fn no_unfolded_sheet() -> String {
+    "Refold folds back a sheet that Unfold laid flat, and this design has none: to bend an edge, start a sheet with Flange, then add an edge flange"
+        .into()
+}
+
 pub fn sheet_face_name(body: &str, face: &str) -> String {
     format!("sheet:{body}:{face}")
 }
@@ -897,6 +1012,30 @@ pub fn plane_sheet_face(plane: &crate::PlaneRef) -> Option<&str> {
         | crate::PlaneRef::Flipped { base, .. } => plane_sheet_face(base),
         _ => None,
     }
+}
+
+/// Recover an obsolete sheet attachment only when its saved geometry identifies exactly one
+/// current, history-verified face. Panel numbers are not face indices and must never be used
+/// as such. Keeping the saved axes also keeps sketch coordinates unchanged.
+pub(crate) fn recover_face_plane(st: &crate::ModelState, name: &str, picked: &Plane, at: Vec3) -> Option<Plane> {
+    let (body, _) = split_sheet_face_name(name)?;
+    if !at.is_finite() || !st.surface_sheets.iter().any(|sheet| sheet.body == body) {
+        return None;
+    }
+    let mut bodies = st.bodies.iter().filter(|b| b.name == body);
+    let (Some(body), None) = (bodies.next(), bodies.next()) else { return None };
+    if body.body.is_mesh() {
+        return None;
+    }
+    let names = crate::naming::names(body);
+    let tolerance = (body.body.size() * 1e-9).max(1e-7);
+    let mut candidates = (0..body.body.face_count()).filter(|&index| {
+        names.info.get(index).is_some_and(|info| info.verified)
+            && body.body.planar_face(index).is_some_and(|face| picked.matches_oriented_face(face.origin, face.normal(), 1.0 - 1e-9, tolerance))
+            && body.body.point_lies_on_face(index, at, tolerance).ok().flatten().is_some()
+    });
+    let (Some(_), None) = (candidates.next(), candidates.next()) else { return None };
+    Plane::new(picked.origin, picked.x, picked.y)
 }
 
 /// The body and the `<panel>:<side>` of a [`sheet_face_name`].
@@ -936,7 +1075,9 @@ fn sheet_edge_names_in(st: &crate::ModelState, pts: &[Vec3], allowed: impl Fn(&c
                 .iter()
                 .filter(|s| !s.unfolded && allowed(s))
                 .find_map(|s| {
-                    s.free_edge_at(*p).ok().flatten()?;
+                    // A free edge of the outline, or one a cut across a joint left inside a
+                    // panel, which the flange takes into the outline (#25042).
+                    (matches!(s.free_edge_at(*p), Ok(Some(_))) || s.clone().take_cuts_into_panel_at(*p).is_some()).then_some(())?;
                     let b = st.body(&s.body)?;
                     crate::naming::edge_names_at(b, std::slice::from_ref(p)).into_iter().next().filter(|n| !n.is_empty())
                 })
@@ -1327,6 +1468,7 @@ mod tests {
                 radius: 2.5,
                 up: true,
                 allowance: 0.0,
+                k_factor: None,
                 length: 100.0,
                 start: Vec2::ZERO,
                 end: Vec2::new(100.0, 0.0),

@@ -110,7 +110,7 @@ the frozen truck-geometry PRs, a `kernel-paused` PR), for the report's coverage 
 | `valid` | Default `true`: every body is one closed shell (or `shells` in all) that passes the record's structure and geometry checks and SMLib's `check(All)`. `false` only where the result is legitimately not a solid (a sheet). Where SMLib can't take the record yet (a surface kind its conversion lacks), its check gives no verdict and is not graded. |
 | `shells` | The total number of shells, where it isn't one per body: a body with a sealed void (2), several lumps kept in one body. |
 | `body_count`, `faces`, `edges`, `vertices` | Exact counts, where the geometry fixes them. Faces and edges count whole analytic surfaces and curves once (a full cylinder side is one face). |
-| `volume_mm3`, `area_mm2`, `center_of_mass`, `bbox` | As in `tests/oracle`: totals over every body, relative tolerance 1e-3 for volume and area, 1e-3 of the box diagonal for positions. |
+| `volume_mm3`, `area_mm2`, `center_of_mass`, `bbox` | As in `tests/oracle`: totals over every body, relative tolerance 1e-3 for volume and area (`tolerance.rel`, plus the 1e-8 they are measured to; `abs_mm` is for positions), 1e-3 of the box diagonal for positions. The volume and area rule is cad-geom's `expected_measure`, which solidcore's replay of the exported case grades its area with too. |
 | `faces`, `edges`, `vertices`, `shells`, `body_count` as `[min, max]` | An inclusive range, where the geometry only bounds a count (a modelled thread's faces). |
 | `volume_mm3`, `area_mm2` as `[min, max]` | An inclusive range, where analysis only bounds the measure: a cut removes at most its tool's volume, a join adds at most the tool's. `method` derives both ends. |
 | `continuity` | `{order, edges}`: every seam `edges` names reaches `order` (`g0` … `g4`), as Continuity Analysis (`inspect.continuity`) measures it: from the faces' exact surfaces, at its default 33 stations a seam and its default tolerances (1 µm, 1°, 0.01 / mm, 0.001 / mm², 0.0001 / mm³), never loosened per case. A failure names the worst seam (lowest order; of those, the one furthest past the next order's tolerance), its faces, the order it reaches and that next order's worst value. `edges`: `blend` (default), every seam of a face a fillet or chamfer made (a round, a chamfer face or a corner patch) with the faces either side of the edge it replaced, and every seam of a corner patch with the rounds it joins: what the blend is built to meet (not where a round runs into an end face, nor where two rounds meet without a patch: that seam is the input's, tangent only where the rounded edges were); `corner`, those of them on a corner patch (a blend made from several replaced edges); or a list of points `[[x,y,z], …]`, the edges nearest them, as Continuity Analysis picks them. `exact: true`: every seam reaches `order` and not the next (a case built to an order proves the measurement reads that order, no more and no less). A constant round meets its faces G1 (curvature jumps by 1 / r), a `curvature` round G2, a chamfer G0; a `corner: g2` patch is built G2 to the rounds and faces round it. |
@@ -242,6 +242,23 @@ Every failure says where the time or the calls went, what it means and what to d
 numbers go to `perf.json` beside `results.json`. Nightly, the verdict goes to the shard's job summary
 and the issue.
 
+**Red means failed, yellow means shown** (#28168). When a check does not block, because the run
+only reports (`warn`, as the nightly does), the report opens with why, a case is marked "shown (not
+blocking)" instead of FAIL, and its annotation is a yellow warning titled "(not blocking)" that says
+why first. A red error annotation always means the check failed. A pull request compared with an
+older main run (`KERNEL_PERF_GATE=older`) is blocked like any other: main's changes since passed
+this check in the merge queue, which would fail the same finding, and the report's note says which
+run it compared with. Every finding ends with the
+command that checks its case on your machine, in its annotation and in the job summary:
+
+- **A pull request's finding:** `cargo xtask perf --area <area>` (or `--ladder`) before you push
+  again. It compares your branch with its merge-base, while CI compares with main as it is now:
+  merge the current upstream/main into your branch first, so both use the same main.
+- **A nightly finding:** check out that run's main commit and run the command its annotation
+  names, `cargo xtask perf --base-commit <last night's main> --area <area>` (or `--ladder`). The nightly
+  compared tonight's main with last night's; the pull-request command would compare tonight's
+  main with itself and show nothing.
+
 The thresholds are far outside the noise. The gate on one build against itself, on a quiet
 machine, saw the ladder's cases of 0.25 s or more differ by at most 1.07× (median 1.006×), and
 by at most 1.45× on a machine busy with other work (170 cases, #26304). A slow machine only adds
@@ -264,10 +281,10 @@ accepted that day; once on main for a night, the line stays as the slowdown's re
 line for a case the change does not make slower or worse fails, as does one naming no case.
 
 **Result numbers.** A saved design keeps each feature's result, tagged with the number of every
-kernel family the feature called (make, boolean, blend, offset, split, exchange:
-`RESULT_VERSIONS` in `crates/kernel/src/result_versions.rs`). Another build opens it with those
-results up to the first feature whose fingerprint (its inputs) or tag numbers differ, and evaluates
-the rest. So the rig also compares each case's features, on pull requests and merge groups too, (`features` in `results.json`: name,
+kernel family the feature called (make, boolean, blend, offset, split, exchange, and sketch for a
+sketch's solve: `RESULT_VERSIONS` in `crates/kernel/src/result_versions.rs`). Another build opens
+it with those results up to the first feature whose fingerprint (its inputs) or tag numbers differ,
+and evaluates the rest. So the rig also compares each case's features, on pull requests and merge groups too, (`features` in `results.json`: name,
 fingerprint, tag and a digest of the bodies after the feature, read from what the commands already
 computed) with main's: up to the first feature whose fingerprint or numbers differ, a feature whose
 bodies changed fails, and no acceptance covers it. The message names the families the feature
@@ -284,7 +301,8 @@ is on main, so this is where you see it first:
 cargo xtask perf --area fillets       # one area against main (upstream/main, else origin/main)
 cargo xtask perf --ladder             # the ladder
 cargo xtask perf                      # the areas this change reaches (CI's plan) and the ladder
-cargo xtask perf --all                # every area; --base REF for another base
+cargo xtask perf --all                # every area; --base REF for another base (its merge-base),
+                                      # --base-commit REF for that commit itself
 cargo xtask perf --cli A --base-cli B # two builds you already have
 ```
 

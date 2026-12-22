@@ -148,19 +148,22 @@ fn materials_carry_density_and_card_properties() {
             .unwrap();
     }
     let card = serde_json::json!({
-        "schema_version": 1,
+        "schema_version": 2,
         "designation": "Test alloy",
         "family": "metal",
         "sources": [{"id": "s1", "title": "Made up for a test", "kind": "illustrative", "license": null, "reference": null}],
         "properties": [
             {"data": {"kind": "elasticity", "model": {"symmetry": "isotropic", "young_modulus_pa": 2.0e11, "poisson_ratio": 0.3}}, "source_id": "s1",
              "conditions": {"temperature_k": 293.15, "moisture_dry_basis_kg_kg": null, "strain_rate_per_s": null, "state": "annealed"}},
-            {"data": {"kind": "thermal_conductivity", "w_m_k": [40.0, 41.0, 42.0], "axes": "material123"}, "source_id": "s1"}
+            {"data": {"kind": "thermal_conductivity", "w_m_k": [40.0, 41.0, 42.0], "axes": "material123"}, "source_id": "s1"},
+            {"data": {"kind": "tensile_strength", "pa": 5.0e7}, "source_id": "s1", "conditions": {"direction": "z"}},
+            {"data": {"kind": "elongation_break", "ratio": 0.1}, "source_id": "s1"}
         ]
     });
     doc.user_materials.push(UserMaterial {
         name: "Alloy X".into(),
         density: 7.5,
+        origin: None,
         appearance: None,
         physical_card: Some(solidcraft_doc::physical_material::ValidatedCard::from_value(&card).unwrap()),
     });
@@ -182,10 +185,114 @@ fn materials_carry_density_and_card_properties() {
     );
     let k = alloy.properties.iter().find(|p| matches!(p.property, Property::ThermalConductivity { .. })).unwrap();
     assert_eq!(k.property, Property::ThermalConductivity { w_m_k: [40.0, 41.0, 42.0], axes: MaterialAxes::Material123 });
+    // A card schema 2 kind, and a value measured in one direction, are kinds this snapshot doesn't
+    // know: never a tensile strength without its direction.
+    assert_eq!(alloy.properties[2..].iter().map(|p| &p.property).collect::<Vec<_>>(), [&Property::Other, &Property::Other]);
     // A body filter keeps only the bodies, and the materials, asked for.
     let one = open(&bytes(&doc)).unwrap().snapshot(&Options::default().with_bodies(vec![BodyName::from("Body1")])).unwrap();
     assert_eq!(one.bodies.len(), 1);
     assert_eq!(one.materials.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), ["Steel"]);
+
+    // Pattern copies without their own doc.materials entry inherit their seed's material in exchange snapshots.
+    let mut pat_doc = Document::new("pattern-material");
+    let box_id = pat_doc
+        .add_feature(
+            FeatureKind::Box {
+                corner: point_expr(Vec3::ZERO),
+                length: "10".into(),
+                width: "10".into(),
+                height: "10".into(),
+                operation: Operation::NewBody,
+                centred: false,
+                turn: None,
+            },
+            None,
+        )
+        .unwrap();
+    pat_doc.feature_mut(box_id).unwrap().body_names = vec!["Seed".into()];
+    let pat_id = pat_doc
+        .add_feature(
+            FeatureKind::Pattern {
+                faces: Vec::new(),
+                faces_body: None,
+                features: Vec::new(),
+                pattern: solidcraft_doc::PatternKind::Rectangular {
+                    dir1: solidcraft_doc::Dir(Vec3::X),
+                    count1: "3".into(),
+                    spacing1: "25".into(),
+                    dir2: None,
+                    count2: None,
+                    spacing2: None,
+                    reference1: None,
+                    reference2: None,
+                    extent1: None,
+                    extent2: None,
+                    skip: Vec::new(),
+                    skip_members: Vec::new(),
+                    alignment: Default::default(),
+                    alignment2: Default::default(),
+                    reversed: false,
+                    reversed2: false,
+                    copy_at_end1: false,
+                    copy_at_end2: false,
+                    distance1: Default::default(),
+                    distance2: Default::default(),
+                    spacing_list1: Vec::new(),
+                    spacing_list2: Vec::new(),
+                },
+                bodies: vec![solidcraft_doc::BodyName("Seed".into())],
+                placements: Vec::new(),
+                components: Vec::new(),
+                occurrences: Vec::new(),
+                seeds: Vec::new(),
+                join: false,
+                blend_copies_together: false,
+                body_name_template: None,
+                body_name_start: None,
+            },
+            None,
+        )
+        .unwrap();
+    pat_doc.feature_mut(pat_id).unwrap().body_names = vec!["Seed (2)".into(), "Seed (3)".into()];
+    pat_doc.materials.insert("Seed".into(), "Copper".into());
+    let pat_snap = snap(&pat_doc);
+    let pat_by_name: BTreeMap<&str, Option<&str>> =
+        pat_snap.bodies.iter().map(|b| (b.name.as_str(), b.material.as_ref().map(|m| m.as_str()))).collect();
+    assert_eq!(pat_by_name, BTreeMap::from([("Seed", Some("Copper")), ("Seed (2)", Some("Copper")), ("Seed (3)", Some("Copper"))]));
+}
+
+/// A card schema 3 value that holds for one product form or thickness range exports as a kind the
+/// snapshot doesn't know, never as a strength that seems to hold for every form and thickness
+/// (#27576). An unqualified value of the same card keeps its typed kind.
+#[test]
+fn schema_3_values_for_one_form_or_thickness_export_as_other() {
+    let mut doc = box_doc("20 mm");
+    let card = serde_json::json!({
+        "schema_version": 3,
+        "designation": "Test sheet",
+        "family": "metal",
+        "sources": [{"id": "s1", "title": "Made up for a test", "kind": "illustrative", "license": null, "reference": null}],
+        "properties": [
+            {"data": {"kind": "density", "kg_m3": 2700.0}, "source_id": "s1"},
+            {"data": {"kind": "yield_strength", "pa": 2.4e8}, "source_id": "s1", "conditions": {"product_form": "sheet"}},
+            {"data": {"kind": "tensile_strength", "pa": 2.9e8}, "source_id": "s1", "conditions": {"thickness_max_m": 0.0063}},
+            {"data": {"kind": "bearing_yield_strength", "pa": 3.4e8, "edge_distance_ratio": 1.5}, "source_id": "s1"}
+        ]
+    });
+    doc.user_materials.push(UserMaterial {
+        name: "Sheet X".into(),
+        density: 2.7,
+        origin: None,
+        appearance: None,
+        physical_card: Some(solidcraft_doc::physical_material::ValidatedCard::from_value(&card).unwrap()),
+    });
+    doc.materials.insert("Body1".into(), "Sheet X".into());
+    let s = snap(&doc);
+    let sheet = s.materials.iter().find(|m| m.name.as_str() == "Sheet X").unwrap();
+    assert_eq!(
+        sheet.properties.iter().map(|p| &p.property).collect::<Vec<_>>(),
+        [&Property::Density { kg_m3: 2700.0 }, &Property::Other, &Property::Other, &Property::Other]
+    );
 }
 
 #[test]

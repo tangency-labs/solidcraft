@@ -11,6 +11,9 @@ license.workspace = true
 workspace = true
 
 [features]
+# The hand-run weld timing probe `weld_timing_probe`, which reads the app's span profiler and
+# solidcore's own.
+weld-timing = ["solidcraft-profile/enabled", "solidcraft-kernel/solidcore-profile"]
 default = ["mesh-convert", "solidcore"]
 # solidcore, the kernel we ship (crates/kernel's `solidcore`); off in the kernel stub build
 # (`cargo xtask kernel-stub`, docs/design/kernel-layer.md §3).
@@ -53,6 +56,16 @@ thiserror = { workspace = true }
 log = { workspace = true }
 sha2 = { workspace = true }
 web-time = { workspace = true }
+# New object ids (#1017): 128 bits from the operating system's random source; `js` is the
+# browser's source in the wasm build.
+getrandom = { workspace = true, features = ["js"] }
+
+[dev-dependencies]
+# CpuClock: a test that bounds how long work takes counts the thread's CPU time, which a busy
+# machine doesn't stretch.
+solidcraft-testkit = { workspace = true }
+# Counts what reading a saved model back allocates (tests/saved_model_decode.rs).
+dhat = { workspace = true }
 
 # Lists the format change files (build.rs).
 [build-dependencies]

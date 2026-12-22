@@ -78,13 +78,54 @@ pub struct RouteAnchorParam {
     /// spans can slide. Read only for a route with `lengths`. Default: tied.
     #[serde(default)]
     pub slides: bool,
+    /// A flat cable's face normal at this anchor, as a world direction where the anchor's point
+    /// is read, any length above 0 and not along the route there. It turns with the part. Read
+    /// only on a saved route with a ribbon `section`: the ribbon's face looks this way here, and
+    /// twists evenly to the next anchor that holds it. Default: held elsewhere (a rounded corner
+    /// without one lies flat around its bend).
+    #[serde(default)]
+    pub normal: Option<[f64; 3]>,
 }
 
-/// Check a cable, hose or wire route along a motion, on a copy: the design is not changed.
+/// A planar wall the cable leans on, anchored to a part.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields, transform = wall_occurrence_and_plane)]
+pub struct RouteWallParam {
+    // `occurrence`, `point` and `normal` are optional in the type and required in the schema,
+    // as an anchor's are: left out, the handler refuses the call with its own message.
+    #[serde(default, deserialize_with = "some_occurrence", skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "anchor_occurrence_schema")]
+    pub occurrence: Option<Value>,
+    #[serde(default, deserialize_with = "some_point", skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "point_schema")]
+    pub point: Option<Value>,
+    /// The plane's normal, `[x, y, z]` of any length above 0, naming the cable's own side of
+    /// the wall. Read where `point` is.
+    #[serde(default)]
+    pub normal: Option<[f64; 3]>,
+    /// A rounded wall: the cylinder of this radius (mm, above 0) about the axis `normal`
+    /// through `point`, the cable outside it — the cylinder runs its whole axis, so keep the
+    /// cable near the corner's plane. Without it the wall is a plane. A rounded wall props the
+    /// cable's bend open where it touches: the cable's centreline keeps at least the wall's
+    /// radius there, plus the cable's own.
+    #[serde(default)]
+    pub radius: Option<f64>,
+}
+
+fn wall_occurrence_and_plane(schema: &mut Schema) {
+    require(schema, "occurrence");
+    require(schema, "point");
+    require(schema, "normal");
+}
+
+/// The motion inputs that cannot accompany a single sample in the current pose.
+pub(crate) const MOTION_KEYS: [&str; 6] = ["study", "joint", "from", "to", "index", "samples"];
+
+/// Check a cable, hose or wire route in its current pose or along a motion, without changing the design.
 /// The route is either `anchors` given here, or a saved `route` by id or name — exactly one
 /// of the two.
 #[derive(Debug, Deserialize, JsonSchema)]
-#[schemars(deny_unknown_fields, transform = anchors_or_route)]
+#[schemars(deny_unknown_fields, transform = route_and_sampling)]
 pub struct RouteCheckParams {
     /// The route's anchors, in order along it: 2 to 64. Give these, or a saved `route` —
     /// not both, and not neither.
@@ -110,12 +151,26 @@ pub struct RouteCheckParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Vec<PartRef>")]
     pub against: Option<Vec<PartRef>>,
+    /// A wall the cable leans on: a plane through `point` with `normal` (any length above 0),
+    /// or with `radius` a rounded one — a cylinder of that radius about the axis `normal`
+    /// through `point`, the cable outside it. Both are read where the part `occurrence` places
+    /// them and turn with it; the cable's own side of a plane is the one `normal` names. The
+    /// solve at each pose the motion reaches finds the cable's equilibrium leaning on the wall:
+    /// one touch, pushed and never pulled. Where the cable would take the wall along a stretch
+    /// (a contact interval), the pose says so and is never passed off as clear. A rounded wall
+    /// props the cable's bend open where it touches: the cable's centreline keeps at least the
+    /// wall's radius there, plus the cable's own. Needs the route's `lengths` and an `od`; the
+    /// bends, the self-contact and `solved_against` all read the leaned shape.
+    #[serde(default)]
+    pub wall: Option<RouteWallParam>,
     /// Check the solved cable's body for overlap against these parts and their descendants, at
     /// each pose the motion reaches: the same shape `shape` reports, swept into a solid. Needs
     /// the route's `lengths` and an `od`, and cannot be given with `against` (call twice to
     /// compare the sketch clearance with the solved cable's overlap). Poses the motion never
     /// reached, shapes that did not solve and bodies that did not build are reported as not
-    /// checked, never as clear. Leave `solved_against` out to skip the check.
+    /// checked, never as clear. Every body under the parts listed is checked, up to 256 bodies
+    /// in all; a body whose exact box stays apart from the cable's at a pose is cleared without
+    /// a kernel query. Leave `solved_against` out to skip the check.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Vec<PartRef>")]
     pub solved_against: Option<Vec<PartRef>>,
@@ -132,17 +187,31 @@ pub struct RouteCheckParams {
     /// lengths takes at every pose and reports its bends (`shape`). A saved route uses its own.
     #[serde(default)]
     pub lengths: Option<Vec<f64>>,
+    /// Take one sample where the parts are placed, ignoring uncaptured moves and exploded views.
+    /// Leave out `study`, `joint`, `from`, `to`, `index` and `samples`. Otherwise give a study
+    /// or a joint with both endpoints.
+    #[serde(default)]
+    pub current_pose: bool,
     #[serde(flatten)]
     pub motion: TraceMotionParams,
 }
 
-fn anchors_or_route(schema: &mut Schema) {
+fn route_and_sampling(schema: &mut Schema) {
     // `anchors: null` is treated as omitted for compatibility with existing callers.
     schema.insert(
         "oneOf".into(),
         json!([
             {"required": ["anchors"], "properties": {"anchors": {"type": "array"}}},
             {"required": ["route"]}
+        ]),
+    );
+    let motion = MOTION_KEYS.map(|key| json!({"required": [key]}));
+    schema.insert(
+        "anyOf".into(),
+        json!([
+            {"required": ["current_pose"], "properties": {"current_pose": {"enum": [true]}}, "not": {"anyOf": motion}},
+            {"required": ["study"], "properties": {"current_pose": {"enum": [false]}}, "not": {"required": ["joint"]}},
+            {"required": ["joint", "from", "to"], "properties": {"current_pose": {"enum": [false]}}, "not": {"required": ["study"]}}
         ]),
     );
 }
@@ -188,6 +257,11 @@ pub struct RouteTurn {
     /// much the bend cuts inside the polyline corner — or `null` with it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bulge_mm: Option<f64>,
+    /// Present, and `true`, when `radius_mm` is less than half the cable's outside diameter (the
+    /// call's `od` or the saved route's own): the cable cannot bend that tight without folding its
+    /// inner side on itself (#32658).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub folds: bool,
 }
 
 /// The deepest slack loop the spare length of a `cut_length` cable can form.
@@ -228,6 +302,18 @@ pub enum RouteRoundedSample {
         sample: usize,
         /// The centreline length with the rounded corners, in mm.
         length_mm: f64,
+    },
+    /// The arcs fit, but a rounded corner's radius is less than half the cable's outside
+    /// diameter (the call's `od` or the saved route's own): the cable cannot bend that tight
+    /// without folding its inner side on itself, so the pose has no length (#32658).
+    Folds {
+        sample: usize,
+        /// The corner, by its place in `anchors`.
+        corner: usize,
+        /// The corner's radius, in mm.
+        radius_mm: f64,
+        /// Half the cable's outside diameter: the least radius it bends to, in mm.
+        min_radius_mm: f64,
     },
     /// A span is short of the straight the arcs take from its two ends.
     ShortSpan {
@@ -312,10 +398,17 @@ pub struct RouteClearance {
 pub struct RouteChecked {
     /// How many anchors the route lists.
     pub anchors: usize,
-    /// How many samples were taken.
+    /// How many samples were taken. One for `current_pose`, at sample 0.
     pub samples: usize,
-    /// The route's length at every sample, in mm.
+    /// The straight polyline's length through the anchors at every sample, in mm: the anchors'
+    /// reach, not the cable along its bends (`routed_mm` is that). `length`, `worst`,
+    /// `shortest`, `excess_mm` and `slack_loop` read it.
     pub lengths_mm: Vec<f64>,
+    /// The cable's length along the path the route lays at every sample, in mm, bends included:
+    /// with lengths, the shape solved at the pose (`null` where it did not solve); with corners
+    /// marked `round`, the centreline with them rounded (`null` where the arcs do not fit); with
+    /// neither, the polyline, which is then the route's own path.
+    pub routed_mm: Vec<Option<f64>>,
     /// The route's length envelope over the motion.
     pub length: RouteLength,
     /// The pose where the route is longest.
@@ -348,6 +441,7 @@ pub struct RouteChecked {
     pub clearance: Option<RouteClearance>,
     /// With lengths (the call's or the saved route's): the shape the cable takes at every pose
     /// — the curve of least bending through the anchors that holds the lengths — and its bends.
+    /// With a `wall`: the shape leans on it, and `shape.wall` says what the cable did.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub shape: Option<RouteShape>,
     /// With `solved_against`: the solved cable's body against the parts listed, at every pose
@@ -355,9 +449,82 @@ pub struct RouteChecked {
     /// reported as not checked, never as clear.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub solved_interference: Option<RouteSolvedInterference>,
+    /// With a saved route whose `section` is a ribbon: how the flat cable lies along the route
+    /// as laid along its anchors at every pose the motion reached: each rounded corner's bend
+    /// (edgewise or over its face) and the twist between the anchors that hold its face.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ribbon: Option<RouteRibbon>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
+}
+
+/// A flat cable along its route over the motion. Its face is held at the anchors with a
+/// `normal`, and at each rounded corner along the whole bend (flat around it without a normal);
+/// between those it twists evenly, the shorter way round.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct RouteRibbon {
+    /// The ribbon's width, mm.
+    pub width_mm: f64,
+    /// The ribbon's thickness, mm.
+    pub thickness_mm: f64,
+    /// Each rounded corner's bend, at the pose it leans most from a flat bend.
+    pub bends: Vec<RouteRibbonBend>,
+    /// The twist between each two neighbouring anchors that hold the face, at the pose it
+    /// twists fastest.
+    pub twists: Vec<RouteRibbonTwist>,
+    /// Whether any corner bends the ribbon edgewise at any pose laid.
+    pub edgewise: bool,
+    /// The fastest twist anywhere at any pose laid, degrees a mm, or `null`: no pose was laid.
+    pub max_deg_per_mm: Option<f64>,
+    /// The poses where the ribbon could not be laid, with why: not checked, never clear.
+    pub unlaid: Vec<RouteRibbonUnlaid>,
+}
+
+/// How one rounded corner bends a flat cable.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct RouteRibbonBend {
+    /// The corner's anchor (0 first).
+    pub anchor: usize,
+    /// The bend's radius, mm.
+    pub radius_mm: f64,
+    /// How far the ribbon's face leans from a flat bend, degrees: 0 bends it over its face (about
+    /// its width), 90 wholly in its own plane.
+    pub edgewise_deg: f64,
+    /// Whether the bend is edgewise: the face leans more than 1 degree from a flat bend, which a
+    /// flat cable takes only by creasing.
+    pub edgewise: bool,
+    /// Whether the radius is under half the ribbon's thickness, which folds it.
+    pub folds: bool,
+    /// The pose where it leans most.
+    pub at_sample: usize,
+}
+
+/// A flat cable's twist between two anchors that hold its face.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct RouteRibbonTwist {
+    /// The anchor it twists from (0 first).
+    pub from_anchor: usize,
+    /// The anchor it twists to.
+    pub to_anchor: usize,
+    /// The twist, degrees, right hand about the direction of travel (from the first anchor to the
+    /// last), in (-180, 180].
+    pub twist_deg: f64,
+    /// The ribbon's length between them, mm.
+    pub length_mm: f64,
+    /// The twist over that length, degrees a mm, unsigned.
+    pub deg_per_mm: f64,
+    /// The pose where it twists fastest.
+    pub at_sample: usize,
+}
+
+/// A pose where a flat cable could not be laid along its route.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct RouteRibbonUnlaid {
+    /// The pose.
+    pub sample: usize,
+    /// Why.
+    pub reason: String,
 }
 
 /// The shape a cable of set lengths takes along the motion: the curve of least bending through
@@ -386,6 +553,34 @@ pub struct RouteShape {
     /// it), so the solve started cold; `null`: the route holds no acceptance.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub followed_accepted: Option<bool>,
+    /// With a `wall`: what the cable did at every pose the motion reached.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wall: Option<Vec<RouteWallSample>>,
+}
+
+/// One pose's wall, when `route.check` was given one.
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(tag = "result", rename_all = "snake_case")]
+pub enum RouteWallSample {
+    /// The cable stands clear of the wall: nothing to lean on.
+    Free { sample: usize },
+    /// The cable leans on the wall: the touch, in world mm at that pose — the cable's
+    /// centreline where it rests, a cable radius off the wall's own surface — and the cable's
+    /// bend radius there (mm) — a rounded wall props it open, the cable keeping at least the
+    /// wall's own radius plus the cable's. `null` where the cable is straight at the touch (no
+    /// bend to read).
+    Contact {
+        sample: usize,
+        at: [f64; 3],
+        #[serde(skip_serializing_if = "Option::is_none")]
+        bend_mm: Option<f64>,
+    },
+    /// The wall cannot be held as asked: the reason. The pose has no solved shape, and is
+    /// never passed off as clear.
+    Unsupported { sample: usize, reason: String },
+    /// The pose's shape itself did not solve (too short, unsettled, straightened): read it in
+    /// `shape.samples`.
+    NotSolved { sample: usize },
 }
 
 /// One pose's shape.
@@ -402,6 +597,9 @@ pub enum RouteShapeSample {
     /// Span `span` is pulled straight, so the cable cannot leave anchor `anchor` along that
     /// anchor's direction: it needs more length to turn there.
     Straightened { sample: usize, span: usize, anchor: usize },
+    /// The wall the cable would lean on cannot be held as asked: the reason. The pose has no
+    /// solved shape — the wall block says the same.
+    WallRefused { sample: usize, reason: String },
 }
 
 /// A bend of the solved cable.

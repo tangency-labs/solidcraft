@@ -62,10 +62,11 @@ pub enum Kind {
     ExportMesh,
     /// Export a sheet of the open drawing to a file or a control-channel reply.
     ExportSheet,
-    /// File › Export and a body's right-click Export… (`file.export`, `file_load::export`). With
+    /// File › Export and a body's right-click Export… (`file.export`, or `file.export_step`
+    /// when writing saved selections as face names). With
     /// `status_error`, a failure is said again on the status line after the command's own
     /// message, as File › Export always said it; the right-click one leaves the command's.
-    Export { status_error: bool },
+    Export { command: &'static str, status_error: bool },
     /// Read the active design's linked designs again (`component.update_links`, with the
     /// request's options: `component` or `components` reads only those links).
     UpdateLinks,
@@ -84,6 +85,8 @@ impl Kind {
 pub struct Request {
     /// The file, or for a recovery the design's name.
     pub path: String,
+    /// Name of a web copy whose path is only a temporary download.
+    pub(crate) linked_name: Option<String>,
     pub kind: Kind,
     /// A control-channel caller waiting for the command's reply.
     pub reply: Option<Sender<ControlResponse>>,
@@ -139,6 +142,8 @@ pub struct Request {
     /// An export written to be printed: once written it opens in the system's PDF viewer
     /// ([`crate::drawing_workspace::print::written`]).
     pub print: bool,
+    /// A single worker operation writing the selected drawing sheets in order.
+    sheet_batch: Option<Arc<SheetBatch>>,
     /// An open (`doc.open` with `new_tab`) that gets a tab of its own, even where a blank design
     /// would be replaced.
     pub new_tab: bool,
@@ -164,6 +169,7 @@ impl Request {
     pub fn new(path: &str, kind: Kind) -> Self {
         Request {
             path: path.into(),
+            linked_name: None,
             kind,
             reply: None,
             scope: solidcraft_engine::io::vfs::current_scope(),
@@ -185,6 +191,7 @@ impl Request {
             from_home: false,
             plugin_folders: None,
             print: false,
+            sheet_batch: None,
             new_tab: false,
             choose_configuration: false,
             configuration_document: None,
@@ -194,6 +201,18 @@ impl Request {
     }
     fn request_cancelled(&self) -> bool {
         self.ticket.as_ref().is_some_and(|t| t.is_cancelled())
+    }
+    pub(crate) fn sheet_batch(
+        folder: &str,
+        drawing: u64,
+        format: &'static str,
+        files: Vec<(u64, String)>,
+        stamp: Option<bool>,
+        lines: serde_json::Map<String, Value>,
+    ) -> Self {
+        let mut request = Self::new(folder, Kind::ExportSheet);
+        request.sheet_batch = Some(Arc::new(SheetBatch { drawing, format, files, stamp, lines }));
+        request
     }
     /// It adds what it reads to the active design.
     fn insert(&self) -> bool {
@@ -254,7 +273,7 @@ impl Request {
             // Printing writes the whole drawing's PDF that asks for actual size.
             Kind::ExportSheet if self.print => ("drawing.print", Value::Object(self.options.clone())),
             Kind::ExportSheet => ("drawing.export", Value::Object(self.options.clone())),
-            Kind::Export { .. } => ("file.export", self.params()),
+            Kind::Export { command, .. } => (command, self.params()),
             Kind::UpdateLinks => ("component.update_links", Value::Object(self.options.clone())),
             Kind::ReloadCloud => ("pointcloud.reload", Value::Object(self.options.clone())),
         }
@@ -267,6 +286,9 @@ impl Request {
     }
     fn answer_failure(&self, failure: &LoadFailure) {
         let mut response = json!({"ok": false, "error": failure.text});
+        if let Some(partial) = &failure.partial_result {
+            response["partial_result"] = partial.clone();
+        }
         if let Some(refusal) = &failure.refusal
             && let solidcraft_engine::plugin::HostError::Unsupported { reason } = &refusal.error
         {
@@ -287,6 +309,16 @@ impl Request {
             let _ = reply.send(response);
         }
     }
+}
+
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+struct SheetBatch {
+    drawing: u64,
+    format: &'static str,
+    stamp: Option<bool>,
+    /// The line choices each sheet's export takes, as one file's would: `lines` and `line_colours`.
+    lines: serde_json::Map<String, Value>,
+    files: Vec<(u64, String)>,
 }
 
 /// Route drawing files to the same commands as the sketch's Insert DXF and Insert SVG.
@@ -311,11 +343,13 @@ struct Made {
 struct LoadFailure {
     text: String,
     refusal: Option<Box<solidcraft_engine::plugin::PluginFailure>>,
+    /// Completed sheet-export replies only; a failed batch must not imply a complete export.
+    partial_result: Option<Value>,
 }
 
 impl From<String> for LoadFailure {
     fn from(text: String) -> Self {
-        Self { text, refusal: None }
+        Self { text, refusal: None, partial_result: None }
     }
 }
 
@@ -330,7 +364,7 @@ impl From<solidcraft_engine::EngineError> for LoadFailure {
         // Format here, within the worker's language scope, as before.
         let text = error.to_string();
         let refusal = if let solidcraft_engine::EngineError::PluginFailed(failure) = error { Some(failure) } else { None };
-        Self { text, refusal }
+        Self { text, refusal, partial_result: None }
     }
 }
 
@@ -406,6 +440,7 @@ struct Staged {
     ran: Option<Value>,
     /// Bodies meshed so far, and their triangles.
     warmed: usize,
+    browser: Option<BrowserProgress>,
     triangles: usize,
     /// The overlay has been drawn once (the first frame does no work, so it shows at once).
     shown: bool,
@@ -520,6 +555,7 @@ fn update_running_summary(file_load: &FileLoad) {
 
 pub struct FileLoad {
     summary_id: u64,
+    cancelled_preview: Option<u64>,
     import_questions: Option<Receiver<solidcraft_engine::plugin::import_consent::Question>>,
     import_question: Option<solidcraft_engine::plugin::import_consent::Question>,
     /// Home was showing when Open started; read by the next request that begins.
@@ -553,6 +589,7 @@ impl Default for FileLoad {
             summary_id: SUMMARY_IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             import_questions: None,
             import_question: None,
+            cancelled_preview: None,
             home_at_start: false,
             refusals: VecDeque::new(),
             queued: VecDeque::new(),
@@ -574,7 +611,61 @@ impl Drop for FileLoad {
     }
 }
 
+struct BrowserProgress {
+    done: usize,
+    total: usize,
+    cached: bool,
+    finished: bool,
+}
+
+impl BrowserProgress {
+    fn label(&self) -> String {
+        let done = self.done.to_string();
+        let total = self.total.to_string();
+        if self.cached {
+            tr!("file_load.mesh_cache", done = &done, total = &total)
+        } else {
+            tr!("file_load.mesh_generate", done = &done, total = &total)
+        }
+    }
+}
+
+fn browser_progress(r: &Running) -> Option<&BrowserProgress> {
+    r.staged.as_ref()?.browser.as_ref()
+}
+
 impl FileLoad {
+    /// The shell claims only the meshing phase of a staged design open. The
+    /// scratch session owns every mesh cell until the matching request lands.
+    pub fn browser_mesh_work(&mut self) -> Option<(u64, Arc<solidcraft_engine::doc::ModelState>)> {
+        let r = self.running.as_mut()?;
+        if r.cancelled() || r.request.kind != Kind::Open {
+            return None;
+        }
+        let stage = r.staged.as_mut()?;
+        stage.ran.as_ref()?;
+        if stage.command != "doc.open" || stage.browser.as_ref().is_some_and(|p| p.finished) {
+            return None;
+        }
+        let world = crate::open_meshing::session_world(stage.session.as_ref()?);
+        if world.bodies.len() < 16 {
+            return None;
+        }
+        stage.browser.get_or_insert(BrowserProgress { done: 0, total: world.bodies.len(), cached: false, finished: false });
+        Some((r.request.serial, world))
+    }
+
+    /// A failed or unavailable worker releases the normal sliced fallback. It
+    /// covers unsupported bodies too, skipping any sources already populated.
+    pub fn browser_mesh_progress(&mut self, serial: u64, done: usize, cached: bool, finished: bool) {
+        if let Some(p) = self.running.as_mut().filter(|r| r.request.serial == serial).and_then(|r| r.staged.as_mut()).and_then(|s| s.browser.as_mut())
+        {
+            p.done = done.min(p.total);
+            p.cached = cached;
+            p.finished = finished;
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn current_request(&self) -> Option<&Request> {
         self.running.as_ref().map(|running| &running.request).or_else(|| self.queued.front())
@@ -615,6 +706,10 @@ impl FileLoad {
     /// The running load's progress: (features rebuilt, timeline length).
     pub fn features(&self) -> Option<(usize, usize)> {
         self.running.as_ref().map(Running::features)
+    }
+    /// An importer's refusal waits to be acknowledged in its window.
+    pub(crate) fn has_refusal(&self) -> bool {
+        !self.refusals.is_empty()
     }
     /// No active or queued request; cancelled import workers may still be unwinding.
     pub fn idle(&self) -> bool {
@@ -660,6 +755,9 @@ impl FileLoad {
         if self.running.as_ref().is_some_and(|r| !r.request.kind.exports())
             && let Some(r) = self.running.take()
         {
+            if r.provisional.tab.is_some() {
+                self.cancelled_preview = r.provisional.tab;
+            }
             r.request.answer(Err("file operation cancelled".into()));
         }
     }
@@ -754,7 +852,10 @@ fn work(r: &Running) -> Option<(&'static str, usize, usize)> {
 }
 
 fn steps(r: &Running) -> Option<(usize, usize)> {
-    if r.request.kind == Kind::UpdateLinks
+    if let Some(p) = browser_progress(r) {
+        return Some((p.done, p.total));
+    }
+    if (r.request.kind == Kind::UpdateLinks || r.request.sheet_batch.is_some())
         && let Some((_, i, n)) = r.progress.item()
     {
         return Some((i, n));
@@ -778,6 +879,9 @@ fn steps(r: &Running) -> Option<(usize, usize)> {
 /// how far it is through the STEP file it reads ([`crate::operations::overall_text`]). Exports,
 /// Update Links and the steps after the rebuild say theirs as before.
 fn open_text(r: &Running) -> Option<String> {
+    if let Some(p) = browser_progress(r) {
+        return Some(p.label());
+    }
     if r.cancelled() || r.request.kind.exports() || r.request.kind == Kind::UpdateLinks || r.phase.load(Ordering::Relaxed) != 0 {
         return None;
     }
@@ -806,12 +910,18 @@ pub fn begin(app: &mut SolveApp, path: &str, insert: bool) {
     if crate::import_options::ask(app, path, insert) {
         return;
     }
-    let mut request = Request::new(path, if insert { Kind::Insert } else { Kind::Open });
-    if !insert && app.preferences.verify_opened_designs && solidcraft_engine::io::is_design_path(path) {
+    let request = if insert { Request::new(path, Kind::Insert) } else { open_request(app, path) };
+    let _ = begin_request(app, request);
+}
+
+/// The request that opens `path` as a person's own open does: a design with the Verify preference.
+pub(crate) fn open_request(app: &SolveApp, path: &str) -> Request {
+    let mut request = Request::new(path, Kind::Open);
+    if app.preferences.verify_opened_designs && solidcraft_engine::io::is_design_path(path) {
         request.options.insert("verify".into(), json!(true));
         request.auto_verify = true;
     }
-    let _ = begin_request(app, request);
+    request
 }
 
 /// Insert PCB: insert the board the picked `path` is, or belongs to, beside the window. A KiCad
@@ -989,6 +1099,9 @@ pub fn begin_request(app: &mut SolveApp, mut request: Request) -> Result<(), Str
                 r
             }
             Kind::ExportDxf | Kind::ExportMesh | Kind::ExportSheet => {
+                if request.sheet_batch.is_some() {
+                    return Err(tr!("drawing_export.batch_requires_folder").into());
+                }
                 let (command, params) = request.command();
                 let r = app.run(command, params);
                 if let Ok(reply) = &r {
@@ -1044,8 +1157,12 @@ fn report_export(app: &mut SolveApp, request: &Request, result: &Value) {
 /// was: with a save under way, a file operation holding the design ("Wait for files to open"), or
 /// a tab showing its saved model while it rebuilds, it goes through `run`.
 pub(crate) fn export(app: &mut SolveApp, path: &str, params: Value, status_error: bool) {
+    export_command(app, path, "file.export", params, status_error);
+}
+
+pub(crate) fn export_command(app: &mut SolveApp, path: &str, command: &'static str, params: Value, status_error: bool) {
     let Value::Object(options) = params else { return };
-    let mut request = Request::new(path, Kind::Export { status_error });
+    let mut request = Request::new(path, Kind::Export { command, status_error });
     request.options = options;
     if app.saving.is_some() || crate::edit_in_place::saving_finish_host(app) || app.file_load_holds() || app.session.provisional {
         let (command, params) = request.command();
@@ -1062,10 +1179,10 @@ pub(crate) fn export(app: &mut SolveApp, path: &str, params: Value, status_error
     let _ = begin_request(app, request);
 }
 
-/// What File › Export and the right-click Export… say once `file.export` has run: where the file
+/// What File › Export and the right-click Export… say once the export has run: where the file
 /// went with its warnings ([`crate::toolbar::exported`]), and for File › Export a failure again.
 fn say_export(app: &mut SolveApp, request: &Request, r: &Result<Value, String>) {
-    let Kind::Export { status_error } = request.kind else { return };
+    let Kind::Export { status_error, .. } = request.kind else { return };
     match r {
         Ok(result) => crate::toolbar::exported(app, &request.path, result),
         Err(e) if status_error => app.set_status(e.clone(), true),
@@ -1185,11 +1302,15 @@ fn reuse_open(app: &mut SolveApp, request: &Request) -> Option<Result<(), String
                 None
             };
             let s = crate::documents::session_at(app, &design).unwrap_or(&app.session);
-            let mut reply = json!({"path": s.path.clone().unwrap_or_else(|| request.path.clone()), "features": s.doc.features.len(),
-                "errors": s.model.results.iter().filter(|r| r.error.is_some()).count(), "name": s.doc.name});
-            if s.read_only {
-                reply["read_only"] = json!(true);
-            }
+            let path = s.path.as_deref().unwrap_or(&request.path);
+            let asked = request.options.get("read_only").and_then(Value::as_bool) == Some(true);
+            let mut reply = match crate::documents::reused_open_reply(s, path, asked) {
+                Ok(reply) => reply,
+                Err(e) => {
+                    request.answer(Err(e.clone()));
+                    return Some(Err(e));
+                }
+            };
             if let Some(joined) = drawing_file {
                 reply["drawing_file"] = joined;
             }
@@ -1285,6 +1406,7 @@ pub fn control(app: &mut SolveApp, req: crate::control::ControlRequest) -> Optio
     let confined_active_design = !opens_own_tab && crate::control::confined_request_scope(&app.session, &req).is_some();
     let request = Request {
         path: path.into(),
+        linked_name: None,
         kind,
         reply: Some(req.reply.clone()),
         scope,
@@ -1306,6 +1428,7 @@ pub fn control(app: &mut SolveApp, req: crate::control::ControlRequest) -> Optio
         from_home: false,
         plugin_folders: None,
         print: false,
+        sheet_batch: None,
         new_tab,
         choose_configuration: false,
         configuration_document: None,
@@ -1513,9 +1636,16 @@ fn start(app: &mut SolveApp) {
 
     scratch.disabled_plugins = app.session.disabled_plugins.clone();
     scratch.plugin_limits = app.session.plugin_limits;
+    scratch.libraries = std::sync::Arc::clone(&app.session.libraries);
     crate::print_face_ui::sync(&mut scratch, &app.preferences);
     if insert {
         scratch.selection = app.session.selection.clone();
+    }
+    // An agent's insert answers with the parts SMLib's check finds need repair, as its other
+    // requests answer with every feature checked (`control::agent_background_checks`); the
+    // window's own insert shows at the speed of the read.
+    if insert && request.reply.is_some() && !crate::control::agent_background_checks() {
+        scratch.set_answers_import_checks(true);
     }
     // Link paths are kept relative to the design's own file: a design JSON writes its links so, and
     // a URDF or MJCF reads its linked designs from there, as `file.export` does on the window.
@@ -1541,6 +1671,7 @@ fn start(app: &mut SolveApp) {
     let thumbnail = request.kind == Kind::Open;
     let choose_configuration = request.choose_configuration;
     let export = request.kind.exports();
+    let sheet_batch = request.sheet_batch.clone();
     // While a design rebuilds, a picture of what is built so far (a large design takes a while).
     let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let partial_rx = (command == "doc.open" || command == "doc.recover").then(|| {
@@ -1617,7 +1748,11 @@ fn start(app: &mut SolveApp) {
         // Servers allowed once hold for this request only, on this worker thread.
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             solidcraft_engine::io::vfs::allowing_hosts(&allow_hosts, || {
-                compute(scratch, command, &params, scope, thumbnail, export, choose_configuration, &worker_phase, &worker_progress)
+                if let Some(batch) = sheet_batch {
+                    compute_sheet_batch(scratch, &batch, scope, &worker_progress)
+                } else {
+                    compute(scratch, command, &params, scope, thumbnail, export, choose_configuration, &worker_phase, &worker_progress)
+                }
             })
         }))
         .unwrap_or_else(|_| Err("the file operation failed; the current design is unchanged".into()));
@@ -1735,6 +1870,7 @@ fn start_staged(app: &mut SolveApp) {
             held: None,
             ran: None,
             warmed: 0,
+            browser: None,
             triangles: 0,
             shown: false,
         }),
@@ -1774,15 +1910,24 @@ fn step_staged(running: &mut Running) {
     let began = web_time::Instant::now();
     let in_budget = || began.elapsed().as_secs_f64() * 1000.0 < STAGED_FRAME_MS;
     if staged.ran.is_some() {
+        if staged.browser.as_ref().is_some_and(|p| !p.finished) {
+            return;
+        }
         let Some(session) = staged.session.as_ref() else { return };
         let world = crate::open_meshing::session_world(session);
         while staged.warmed < world.bodies.len() && in_budget() {
             if let Some(body) = world.bodies.get(staged.warmed) {
-                staged.triangles += body.mesh().triangles.len();
+                // A rigid placement has the same triangle count as its source. Warm the
+                // mesh the renderer shares without allocating transformed vertices per copy.
+                staged.triangles = staged.triangles.saturating_add(body.mesh_in_place().0.triangle_count());
             }
             staged.warmed += 1;
         }
         if staged.warmed < world.bodies.len() {
+            if let Some(progress) = &mut staged.browser {
+                progress.done = progress.done.max(staged.warmed);
+                progress.cached = false;
+            }
             return;
         }
         let (Some(session), Some(result)) = (staged.session.take(), staged.ran.take()) else { return };
@@ -2132,6 +2277,86 @@ fn compute_file(
     Ok(result)
 }
 
+/// Each sheet uses the existing command on one snapshot. Cancel and errors stop the series.
+#[cfg(not(target_arch = "wasm32"))]
+fn compute_sheet_batch(
+    mut session: Session,
+    batch: &SheetBatch,
+    scope: Option<solidcraft_engine::io::vfs::PathScope>,
+    progress: &Arc<Progress>,
+) -> Job {
+    use solidcraft_engine::{doc::progress, io::vfs};
+
+    let total = batch.files.len().to_string();
+    let cancelled = |done: usize| tr!("drawing_export.batch_cancelled", done = &done.to_string(), total = &total);
+    let failed = |done: usize, path: &str, reason: &str| {
+        tr!("drawing_export.batch_failed", done = &done.to_string(), total = &total, path = path, reason = reason)
+    };
+    session.plugin_state.defer_user_settings();
+    let mut exports = Vec::new();
+    let completed = vfs::scoped(scope, || {
+        progress::watch(progress.clone(), || -> Result<(), LoadFailure> {
+            if progress.is_cancelled() {
+                return Err(cancelled(0).into());
+            }
+            if !session.drawing("drawing.export").is_ok_and(|drawing| {
+                drawing.id == batch.drawing && batch.files.iter().all(|(id, _)| drawing.sheets.iter().any(|sheet| sheet.id == *id))
+            }) {
+                return Err(tr!("drawing_export.batch_changed").into());
+            }
+            // A conflict we can see up front should leave the whole destination alone. The
+            // writer still refuses an existing name at publication, including a late collision.
+            for (_, path) in &batch.files {
+                if progress.is_cancelled() {
+                    return Err(cancelled(0).into());
+                }
+                if let Err(error) = vfs::check(path) {
+                    return Err(failed(0, path, &error.to_string()).into());
+                }
+                match std::fs::symlink_metadata(path) {
+                    Ok(_) => {
+                        return Err(failed(0, path, tr!("drawing_export.batch_exists")).into());
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(failed(0, path, &error.to_string()).into()),
+                }
+            }
+            for (done, (sheet, path)) in batch.files.iter().enumerate() {
+                if progress.is_cancelled() {
+                    return Err(cancelled(done).into());
+                }
+                progress::item(Some((path, done, batch.files.len())));
+                let mut params =
+                    json!({"format": batch.format, "sheet": solidcraft_engine::doc::ids::encode(*sheet), "path": path, "new_file": true});
+                if let Some(stamp) = batch.stamp {
+                    params["stamp"] = json!(stamp);
+                }
+                for (key, value) in &batch.lines {
+                    params[key.as_str()] = value.clone();
+                }
+                match session.execute("drawing.export", &params) {
+                    Ok(reply) => exports.push(reply),
+                    Err(error) => {
+                        let message = if progress.is_cancelled() { cancelled(done) } else { failed(done, path, &error.to_string()) };
+                        return Err(message.into());
+                    }
+                }
+            }
+            progress::item(None);
+            Ok(())
+        })
+    });
+    let outside_sheet: Vec<Value> = exports.iter().filter_map(|reply| reply["outside_sheet"].as_array()).flatten().cloned().collect();
+    // Keep each actual command reply, in commit order. Unselected or uncommitted sheets
+    // contribute neither a reply nor a finding. A late Cancel after the final commit stays success.
+    let result = json!({"exports": exports, "outside_sheet": outside_sheet});
+    if let Err(mut failure) = completed {
+        failure.partial_result = Some(result);
+        return Err(failure);
+    }
+    Ok(Made { session, result, thumbnail: false, configurations: None })
+}
+
 /// A sheet export's line on the card: the PNG's rows drawn so far, once its band loop reports them.
 fn sheet_progress_text(work: Option<(&str, usize, usize)>) -> String {
     let label = solidcraft_ui_text::tr_label("drawing_export.progress.rows");
@@ -2142,6 +2367,12 @@ fn sheet_progress_text(work: Option<(&str, usize, usize)>) -> String {
 }
 
 pub fn tick(app: &mut SolveApp, ctx: &egui::Context) {
+    if let Some(tab) = app.file_load.cancelled_preview.take() {
+        close_provisional(app, Some(tab));
+    }
+    if app.file_load.running.as_ref().is_some_and(|r| browser_progress(r).is_some() && r.provisional.tab.is_some_and(|tab| !app.docs.tab_open(tab))) {
+        app.file_load.cancel_running();
+    }
     // Stop must release the waiting slot even if the worker has not reached its next check.
     let chat_cancelled = app.file_load.running.as_ref().is_some_and(|r| crate::control::chat_turn_cancelled(r.request.chat_turn.as_deref()));
     if chat_cancelled && let Some(running) = &app.file_load.running {
@@ -2175,12 +2406,22 @@ pub fn tick(app: &mut SolveApp, ctx: &egui::Context) {
             running.preview = None;
         }
     }
+    preview_meshes(app);
     show_provisional(app);
     if let Some(r) = app.file_load.running.as_mut()
         && r.ready.is_none()
     {
         r.ready = match r.rx.try_recv() {
-            Ok(job) => Some(job),
+            Ok(mut job) => {
+                // Establish the loaded baseline on the incoming session, before either
+                // tab can release commands queued during its provisional preview.
+                if let Ok(made) = &mut job
+                    && let Some(name) = r.request.linked_name.take()
+                {
+                    adopt_linked_design(&mut made.session, name);
+                }
+                Some(job)
+            }
             Err(TryRecvError::Empty) => None,
             Err(TryRecvError::Disconnected) => Some(Err("the file operation stopped; the current design is unchanged".into())),
         };
@@ -2288,6 +2529,40 @@ pub(crate) fn run_after_rebuild(app: &mut SolveApp) {
     }
 }
 
+/// A design just opened from a link is a clean copy under the link's name: its saved state is
+/// the loaded state, so the tab shows no unsaved mark and the autosave (kept only while the
+/// design is dirty) records nothing until the first edit (#17519).
+fn adopt_linked_design(session: &mut solidcraft_engine::Session, name: String) {
+    session.path = None;
+    session.doc_mut().name = name;
+    session.mark_saved();
+}
+
+/// A linked open is answered only when complete. Until then its preview
+/// shares the evaluated world's immutable cells and accepts camera changes.
+fn preview_meshes(app: &mut SolveApp) {
+    let Some(r) = app.file_load.running.as_ref() else { return };
+    if app.preferences.file_operations_wait
+        || r.request.linked_name.is_none()
+        || r.provisional.tab.is_some()
+        || r.cancelled()
+        || !quiet(app, r)
+        || !browser_progress(r).is_some_and(|p| p.done > 0 && !p.finished)
+    {
+        return;
+    }
+    let Some(session) = r.staged.as_ref().and_then(|s| s.session.as_ref()) else { return };
+    let mut preview = session.scratch_as_shown();
+    preview.provisional = true;
+    preview.read_only = true;
+    adopt_preview(app, preview);
+}
+
+pub(crate) fn browser_preview(app: &SolveApp) -> bool {
+    app.session.provisional
+        && app.file_load.running.as_ref().is_some_and(|r| r.provisional.tab == Some(app.docs.current_tab()) && browser_progress(r).is_some())
+}
+
 /// The design as the file's model cache from another build has it, shown the moment the file is
 /// read, while the open rebuilds it ([`Session::provisional`]): what is asked of it meanwhile
 /// runs once the rebuilt design takes its tab ([`land_now`], [`run_after_rebuild`]). Only when it
@@ -2300,6 +2575,12 @@ fn show_provisional(app: &mut SolveApp) {
     if r.cancelled() || r.ready.is_some() || app.preferences.file_operations_wait || !quiet(app, r) || !session.provisional {
         return;
     }
+    adopt_preview(app, session);
+}
+
+fn adopt_preview(app: &mut SolveApp, session: Session) {
+    let Some(r) = app.file_load.running.as_ref() else { return };
+    let progressive = browser_progress(r).is_some();
     let name = solidcraft_ui_text::Locale::for_language(&app.preferences.language).given_name(&session.doc.name);
     // The rebuilt design takes this one's place and keeps its folders (`replace_provisional`).
     let scope = r.request.link_scope();
@@ -2312,12 +2593,17 @@ fn show_provisional(app: &mut SolveApp) {
         return;
     }
     app.home.open = false;
-    crate::open_meshing::start(app, None);
     let tab = app.docs.active_tab();
     if let Some(r) = app.file_load.running.as_mut() {
         r.provisional.tab = Some(tab);
     }
-    app.set_localized_status(tr!("file_load.provisional_waits", name = &name), false);
+    crate::open_meshing::start(app, None);
+    // Shown at its own Home view, as the rebuilt design that keeps this camera would be (#28968).
+    crate::documents::show_opened_home(app);
+    // The progressive open already has a live progress card.
+    if !progressive {
+        app.set_localized_status(tr!("file_load.provisional_waits", name = &name), false);
+    }
 }
 
 /// Close the tab `tab` while it still shows a provisional design: its open did not finish.
@@ -2452,6 +2738,7 @@ fn landing(app: &SolveApp, r: &Running) -> Land {
         || job.is_err()
         || matches!(r.request.kind, Kind::ExportDxf | Kind::ExportMesh | Kind::Export { .. })
         || r.request.sheet_in_reply()
+        || r.request.sheet_batch.is_some()
     {
         return Land::Now;
     }
@@ -2509,6 +2796,22 @@ fn again(app: &mut SolveApp, mut running: Running) {
     app.file_load.queued.push_front(request);
 }
 
+/// The `note` of a `doc.open` the Assistant sent while Follow tabs opened by the Assistant is off:
+/// the design opened behind the one shown, and the turn goes on with it there.
+const OPENED_IN_BACKGROUND: &str = "Opened behind the shown design: Follow tabs opened by the Assistant is off, so the window \
+     keeps showing the design the person is on. Your next commands act on this design in its background tab, where commands \
+     that need it on screen (component.insert_design, inserting a file, picking in the viewport, ui.screenshot) are \
+     refused. Ask the person to show this tab, or to turn that setting on, before such a command.";
+
+/// Add `background: true` and its `note` to a `doc.open` reply whose design the Assistant's turn
+/// goes on with behind the shown one. A reply that is not an object is left as it is.
+fn mark_opened_behind(result: &mut Value) {
+    if let Some(reply) = result.as_object_mut() {
+        reply.insert("background".into(), Value::Bool(true));
+        reply.insert("note".into(), Value::String(OPENED_IN_BACKGROUND.into()));
+    }
+}
+
 /// A design opened while the person is busy goes in a new tab behind the one shown.
 fn behind(app: &mut SolveApp, mut running: Running) {
     if running.cancelled() {
@@ -2531,11 +2834,13 @@ fn behind(app: &mut SolveApp, mut running: Running) {
         && !app.edit_in_place.pending_matches(&request.path)
         && request.chat_turn.is_some();
     let opened_turn = request.chat_turn.clone();
+    let mut result = made.result;
     match opened {
         Ok(()) => {
             crate::operations::ended(app, &key, Outcome::Done);
             if request.kind == Kind::Open {
                 app.home.add_recent(&request.path);
+                crate::documents::opened_behind(app, uid);
                 crate::documents::design_opened(app, &request.path);
             }
             if rebind_agent_tab
@@ -2543,6 +2848,8 @@ fn behind(app: &mut SolveApp, mut running: Running) {
                 && let Some(tab_id) = crate::documents::tab_for_uid(app, uid)
             {
                 crate::agent_chat::rebind_turn_to_background_tab_for(app, turn, tab_id);
+                // Not shown: the reply says so, so the next refused command is no surprise.
+                mark_opened_behind(&mut result);
             }
             // A recovered design takes its entry with it into the background tab: saved there
             // first, so the old entry can go without the design being lost to a crash.
@@ -2551,8 +2858,8 @@ fn behind(app: &mut SolveApp, mut running: Running) {
             }
             let name = std::path::Path::new(&request.path).file_name().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
             app.set_localized_status(tr!("file_load.opened_behind", name = &name), false);
-            app.say_link_open_warning(&made.result);
-            request.answer(Ok(made.result));
+            app.say_link_open_warning(&result);
+            request.answer(Ok(result));
         }
         Err(e) => {
             crate::operations::ended(app, &key, Outcome::Failed(e.clone()));
@@ -2593,6 +2900,7 @@ pub(crate) fn cancel_waiting(app: &mut SolveApp, serial: u64) {
     let Some(at) = app.file_load.waiting.iter().position(|r| r.request.serial == serial) else { return };
     let running = app.file_load.waiting.remove(at);
     app.file_load.drop_warm(serial);
+    close_provisional(app, running.provisional.tab);
     crate::operations::ended(app, &format!("file:{serial}"), Outcome::Cancelled);
     app.set_status(tr!("file_load.cancelled"), false);
     running.request.answer(Err("file operation cancelled".into()));
@@ -2668,6 +2976,18 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                     report_export(app, request, &made.result);
                     request.answer(Ok(made.result));
                 }
+                Err(failure) if request.sheet_batch.is_some() => {
+                    outcome = if running.cancelled() { Outcome::Cancelled } else { Outcome::Failed(failure.text.clone()) };
+                    let count =
+                        failure.partial_result.as_ref().map_or(0, |reply| crate::drawing_workspace::export::outside_count(&reply["outside_sheet"]));
+                    let status = if count == 0 {
+                        failure.text.clone()
+                    } else {
+                        tr!("drawing_export.batch_outside", status = &failure.text, count = &count.to_string())
+                    };
+                    app.set_status(status, !running.cancelled());
+                    request.answer_failure(&failure);
+                }
                 _ if running.cancelled() => {
                     outcome = Outcome::Cancelled;
                     request.answer(Err("file operation cancelled".into()));
@@ -2691,6 +3011,7 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                     }
                     let r = Ok(made.result);
                     app.finish_command(id, &r);
+                    crate::open_meshing::resume_if_cold(app, true);
                     // The reload is its own undo step: the open card folds only what comes after it.
                     if request.kind == Kind::ReloadCloud
                         && let Some(panel) = app.tree.cloud_panel.as_mut()
@@ -2801,7 +3122,12 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                     // In place of the saved model the person may have turned around: their view stays.
                     if provisional.is_some() {
                         app.cam = camera;
+                        // Nor framed again once the layout is known: the meshing above asked for it.
+                        app.pending_fit = None;
                         crate::open_meshing::keep_camera(app);
+                    } else if request.kind == Kind::Open {
+                        // A design with a Home view of its own comes up at it (#28968).
+                        crate::documents::show_opened_home(app);
                     }
                     crate::frame_watch::step(app, "start meshing and frame");
                     // A caller that said which way is up has been answered: no offer to stand the part up.
@@ -2812,10 +3138,25 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                     if let Kind::Recover { .. } = request.kind {
                         recovered(app, request);
                     } else {
+                        // Print faces the open left out (#30189) replace only the plain opened
+                        // status; any other notice keeps the status line.
+                        let left_out = crate::print_face_ui::left_out_names(app, &made.result)
+                            .map(|bodies| tr!(app, "file_load.print_faces_left_out", bodies = &bodies));
                         if made.result.get("read_only").and_then(Value::as_bool) == Some(true) {
-                            app.set_status(tr!("document.opened_read_only").to_string(), false);
+                            let said = if made.result.get("read_only_on_disk").and_then(Value::as_bool) == Some(true) {
+                                tr!("document.opened_read_only_on_disk")
+                            } else {
+                                tr!("document.opened_read_only")
+                            };
+                            app.set_status(said.to_string(), false);
+                            if let Some(text) = left_out {
+                                crate::print_face_ui::say_left_out(app, text, false);
+                            }
                         } else if let Some(summary) = crate::timeline::import_warning_status(app, &made.result) {
                             app.set_status(summary, false);
+                            if let Some(text) = left_out {
+                                crate::print_face_ui::say_left_out(app, text, false);
+                            }
                         } else {
                             // Built here, outside the window's language scope: in the language
                             // chosen, as the other statuses of this file are.
@@ -2840,6 +3181,9 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                                 "file_load.opened"
                             };
                             app.set_localized_status(language.format(key, &[("name", &name)]), false);
+                            if let Some(text) = left_out {
+                                crate::print_face_ui::say_left_out(app, text, true);
+                            }
                         }
                         if !request.insert() {
                             app.say_newer_file();
@@ -2904,6 +3248,10 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                         reoffer(app, id, dir.as_deref());
                         let shown = crate::i18n::tr_diagnostic(&e);
                         app.set_localized_status(format!("could not recover {}: {shown}. Discard it or choose Later", request.path), true);
+                    } else if interactive_import_prompt(request) {
+                        // Opening a launch file can fail behind the splash. Keep the refusal
+                        // visible until dismissed, as well as in the run's messages.
+                        app.set_status_sticky(e);
                     } else {
                         app.set_status(e, true);
                     }
@@ -3019,6 +3367,36 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     // `panel_drew` says whether it had room (true until the first frame: the default panel fits).
     let panel_shows = !app.home.open && app.preferences.operations_panel && app.operations.panel_drew;
     app.file_load.card_shown = app.preferences.file_operations_wait || !panel_shows;
+    if browser_preview(app) && !app.preferences.file_operations_wait {
+        app.file_load.card_shown = false;
+        if let Some(p) = app.file_load.running.as_ref().and_then(browser_progress) {
+            let label = p.label();
+            let mut stop = false;
+            Container::new(ctx, Surface::Toast)
+                .area(egui::Id::unique("mesh_progress"))
+                .order(egui::Order::Foreground)
+                .anchor(egui::Align2::CENTER_BOTTOM, [0., -60.])
+                .show(ctx, |ui| {
+                    let frame = Container::popup_frame(ui.style());
+                    Container::show_backing(ui, frame, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.vertical(|ui| {
+                                ui.strong(tr!("file_load.mesh_preview"));
+                                ui.label(label);
+                            });
+                            if !panel_shows {
+                                stop = ui_kit::button(ui, tr!("ui.cancel"), ui_kit::Button::Normal).clicked();
+                            }
+                        });
+                    });
+                });
+            if stop {
+                app.file_load.cancel_running();
+            }
+        }
+        return;
+    }
     if !app.file_load.card_shown {
         return;
     }
@@ -3136,7 +3514,8 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                     && (solidcraft_engine::io::is_step_path(&r.request.path) || solidcraft_engine::io::is_iges_path(&r.request.path));
                 let (labels, current, detail) = load_steps(cad, phase, r.progress.work(), (done, total));
                 let labels = labels.map(solidcraft_ui_text::tr_by_id);
-                ui_kit::steps(ui, "file_load", &labels, current, detail.as_deref());
+                let mesh = browser_progress(r).map(BrowserProgress::label);
+                ui_kit::steps(ui, "file_load", &labels, current, mesh.as_deref().or(detail.as_deref()));
             } else if !matches!(r.request.kind, Kind::ExportMesh | Kind::Export { .. }) || cancelled || work.is_some() {
                 let status = if cancelled && export {
                     solidcraft_ui_text::tr_label("dxf.cancel_wait").to_string()
@@ -3145,6 +3524,13 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                 } else {
                     match (phase, work) {
                         (_, work) if r.request.kind == Kind::ExportDxf => crate::dialogs_view_dxf::progress_text(work),
+                        (_, _) if r.request.sheet_batch.is_some() => {
+                            if let Some((_, done, total)) = r.progress.item() {
+                                tr!("drawing_export.batch_progress", sheet = &(done + 1).to_string(), total = &total.to_string())
+                            } else {
+                                tr!("drawing_export.batch_preparing").to_string()
+                            }
+                        }
                         (_, work) if r.request.kind == Kind::ExportSheet => sheet_progress_text(work),
                         (_, Some(("mesh_export", done, total))) => {
                             tr!("file_load.converting", done = &(done + 1).min(total).to_string(), total = &total.to_string())
@@ -3162,6 +3548,8 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             // Always there, so the card keeps its height as the phases change.
             let fraction = if cancelled {
                 0.0
+            } else if let Some(p) = browser_progress(r) {
+                p.done as f32 / p.total.max(1) as f32
             } else if let Some((d, t)) = (!export && r.request.kind != Kind::UpdateLinks && phase == 0)
                 .then(|| crate::operations::overall_steps((done, total), work))
                 .flatten()
@@ -3235,6 +3623,7 @@ mod tests {
             },
             requested_limits: None,
             fixed_budget: false,
+            messages: Vec::new(),
         };
         let failure = LoadFailure::from(solidcraft_engine::EngineError::PluginFailed(Box::new(failure)));
         let refusal = failure.refusal.expect("the refusal keeps the plugin's message for the window");
@@ -3508,6 +3897,40 @@ mod tests {
         assert!(reply.try_recv().is_ok_and(|r| r["ok"] == json!(false)), "the caller hears it failed");
     }
 
+    #[test]
+    fn a_refused_launch_design_keeps_its_warning_after_the_splash() {
+        use std::io::Write;
+
+        let mut h = crate::scenario::Harness::new();
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        for name in ["blobs/a.mesh", "blobs/b.mesh"] {
+            zip.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+            zip.write_all(&[0]).unwrap();
+        }
+        let mut bytes = zip.finish().unwrap().into_inner();
+        let headers: Vec<_> = bytes.windows(4).enumerate().filter_map(|(i, v)| (v == b"PK\x01\x02").then_some(i)).collect();
+        assert_eq!(headers.len(), 2);
+        for header in headers {
+            bytes[header + 24..header + 28].copy_from_slice(&(500_u32 * 1024 * 1024).to_le_bytes());
+        }
+        let path = h.dir.join("too-big-total.sc");
+        std::fs::write(&path, bytes).unwrap();
+        // The launch sequence calls this same entry point, without a programmatic reply.
+        h.app.open_chosen_file(path.to_str().unwrap());
+        h.settle();
+        let (text, at, error) = h.app.status.clone().expect("the refused open says why");
+        assert!(error);
+        assert!(text.contains("design container: expanded package too large"), "{text}");
+        assert_eq!(h.app.docs.count(), 1);
+        assert_eq!(h.app.session.doc.name, "Untitled");
+        let later = h.ctx.input(|i| i.time) + 15.0;
+        h.ctx.run_ui(egui::RawInput { time: Some(later), ..Default::default() }, |_| {}).drop_without_applying_deltas();
+        h.frames(1);
+        assert!(h.app.status_now_ms() >= at + 15_000.0);
+        assert_eq!(h.app.status_sticky_at, Some(at), "the warning survives the 15-second startup observation");
+        assert!(h.app.messages.iter().any(|message| message.text == text));
+    }
+
     /// Insert PCB inserts the board the picked file belongs to straight away, beside the window:
     /// each file's layer is found from what it says, and one undo removes the board (#12797).
     #[test]
@@ -3771,8 +4194,19 @@ M30
         assert_eq!(app.docs.count(), 1);
         assert!(Arc::ptr_eq(&dirty, &app.session.doc));
         assert!(app.session.is_dirty());
-        for rx in replies {
-            assert_eq!(rx.try_recv().unwrap()["ok"], true);
+        for (i, rx) in replies.into_iter().enumerate() {
+            let reply = rx.try_recv().unwrap();
+            assert_eq!(reply["ok"], true, "{reply}");
+            let result = &reply["result"];
+            if i == 0 {
+                assert!(result.get("already_open").is_none(), "{reply}");
+            } else {
+                // The first queued open runs before the edit. The others reuse the edited tab.
+                assert_eq!(result["already_open"], true, "{reply}");
+                assert_eq!(result["reloaded"], false, "{reply}");
+                assert_eq!(result["dirty"], i > 1, "{reply}");
+                assert_eq!(result["features"], usize::from(i > 1), "{reply}");
+            }
             assert!(rx.try_recv().is_err());
         }
     }
@@ -3815,6 +4249,53 @@ M30
         }
         assert_eq!(app.session.path.as_deref(), Some(path.as_str()));
         assert!(app.session.read_only);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A design whose file is read-only on disk (a PDM's checked-in file) opens read-only from a
+    /// plain Open and says why; Save then asks for a new file and the read-only file stays byte
+    /// for byte (#35308).
+    #[test]
+    fn a_design_read_only_on_disk_opens_read_only_and_save_asks_for_a_new_file() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-read-only-on-disk-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("checked-in.sc");
+        let mut part = solidcraft_engine_app::session();
+        part.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        part.execute("file.save", &json!({"path": path, "cache": false})).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&path, permissions.clone()).unwrap();
+
+        let mut app = SolveApp::new(Session::default(), Default::default());
+        app.open_chosen_file(&path.to_string_lossy());
+        let ctx = crate::fonts::test_context();
+        for _ in 0..5000 {
+            if app.file_load.running.is_none() && app.file_load.queued.is_empty() {
+                break;
+            }
+            tick(&mut app, &ctx);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(app.session.read_only, "{:?}", app.status);
+        let said = tr!("document.opened_read_only_on_disk").to_string();
+        assert!(app.status.as_ref().is_some_and(|(text, _, error)| *text == said && !error), "{:?}", app.status);
+
+        app.run("solid.sphere", json!({"diameter": 4})).unwrap();
+        let copy = dir.join("checked-in copy.sc");
+        let chosen = copy.to_string_lossy().into_owned();
+        app.services.pick_save = Some(Box::new(move |_, _| Box::pin(std::future::ready(Some(chosen.clone())))));
+        crate::toolbar::save(&mut app);
+        // The picker's answer, then the save it starts, written on a worker.
+        crate::file_picker::tick(&mut app, &ctx);
+        crate::save_job::tick(&mut app, true);
+        assert!(copy.is_file(), "Save went to a new file: {:?}", app.status);
+        assert_eq!(std::fs::read(&path).unwrap(), before, "the read-only file is untouched");
+
+        #[allow(clippy::permissions_set_readonly_false)]
+        permissions.set_readonly(false);
+        std::fs::set_permissions(&path, permissions).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3901,6 +4382,48 @@ M30
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Measure the lock pass of a frame in which designs open (the same writes as the refresh
+    /// every minute): how long the window thread spends in it, and how many lock files are already
+    /// there when it returns. Every lock is then checked to be this app's, and closing removes them
+    /// all. `cargo test -p solidcraft-ui-egui --lib -- file_load::tests::locks_tick_bench --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn locks_tick_bench() {
+        use solidcraft_engine::io::design_lock;
+        const DESIGNS: usize = 16;
+        const ROUNDS: usize = 5;
+        let ctx = egui::Context::default();
+        let (mut tick_ns, mut at_return, mut settled) = (0u128, 0usize, 0usize);
+        for round in 0..ROUNDS {
+            let dir = std::env::temp_dir().join(format!("solidcraft-locks-bench-{}-{round}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let files: Vec<_> = (0..DESIGNS).map(|i| dir.join(format!("design-{i}.sc"))).collect();
+            let mut app = SolveApp::new(Session::default(), Default::default());
+            crate::open_elsewhere::start(&mut app);
+            app.session.path = Some(files[0].to_string_lossy().into_owned());
+            for file in &files[1..] {
+                let mut session = Session::default();
+                session.path = Some(file.to_string_lossy().into_owned());
+                crate::documents::open_tab_behind(&mut app, session).unwrap();
+            }
+            let start = std::time::Instant::now();
+            crate::open_elsewhere::tick(&mut app, &ctx);
+            tick_ns += start.elapsed().as_nanos();
+            at_return += files.iter().filter(|f| design_lock::read(f).is_some()).count();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while files.iter().any(|f| design_lock::read(f).is_none()) && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            settled += files.iter().filter(|f| design_lock::read(f).is_some_and(|l| l.is_mine())).count();
+            crate::open_elsewhere::close(&mut app);
+            assert!(files.iter().all(|f| !design_lock::lock_path(f).exists()), "closing removes every lock");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        assert_eq!(settled, DESIGNS * ROUNDS, "every open design gets this app's lock");
+        println!("LOCKS_TICK designs={DESIGNS} rounds={ROUNDS} settled={settled} written_at_return={at_return} tick_us={}", tick_ns / 1000);
+    }
+
     #[test]
     fn finished_open_reuses_existing_dirty_tab_and_scope_still_applies() {
         let mut app = SolveApp::new(Session::default(), Default::default());
@@ -3967,6 +4490,9 @@ M30
         let reply = rx.try_recv().unwrap();
         assert_eq!(reply["ok"], true, "{reply}");
         assert_eq!(reply["result"]["read_only"], true, "{reply}");
+        assert_eq!(reply["result"]["already_open"], true, "{reply}");
+        assert_eq!(reply["result"]["reloaded"], false, "{reply}");
+        assert_eq!(reply["result"]["dirty"], false, "{reply}");
         assert_eq!((app.docs.count(), app.docs.active), (2, 0), "must reuse clean open tab without creating a duplicate");
         assert!(app.session.read_only, "reusing a clean open tab with read_only: true sets it read-only");
         assert!(app.run("file.save", json!({})).is_err());
@@ -4000,6 +4526,46 @@ M30
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A clean tab whose file became read-only on disk after it opened turns read-only when the
+    /// design is opened again, and the reply says the disk is why; asked for read-only, it doesn't
+    /// (#35308).
+    #[test]
+    fn doc_open_of_a_tab_whose_file_became_read_only_reuses_it_read_only() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-read-only-on-disk-reuse-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("checked-in.sc").to_string_lossy().into_owned();
+        let mut part = solidcraft_engine_app::session();
+        part.execute("solid.box", &json!({"length": 3, "width": 4, "height": 5})).unwrap();
+        part.execute("file.save_as", &json!({"path": file})).unwrap();
+        let mut permissions = std::fs::metadata(&file).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&file, permissions.clone()).unwrap();
+
+        for (asked, on_disk) in [(json!(null), json!(true)), (json!(true), json!(null))] {
+            let mut app = SolveApp::new(Session::default(), Default::default());
+            app.session.path = Some(file.clone());
+            crate::documents::new_tab(&mut app);
+            let (req, rx) = crate::control::ControlRequest::new(
+                "engine.execute",
+                json!({"command": "doc.open", "params": {"path": file, "new_tab": false, "read_only": asked}}),
+            );
+            assert!(control(&mut app, req).is_none());
+            tick(&mut app, &egui::Context::default());
+            let reply = rx.try_recv().unwrap();
+            assert_eq!(reply["result"]["already_open"], true, "{reply}");
+            assert_eq!(reply["result"]["read_only"], true, "{reply}");
+            assert_eq!(reply["result"].get("read_only_on_disk").cloned().unwrap_or(Value::Null), on_disk, "{reply}");
+            assert_eq!((app.docs.count(), app.docs.active), (2, 0));
+            assert!(app.session.read_only);
+        }
+
+        #[allow(clippy::permissions_set_readonly_false)]
+        permissions.set_readonly(false);
+        std::fs::set_permissions(&file, permissions).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn drawing_insert_and_drop_reuse_the_active_sketch_or_create_xy() {
         let mut h = crate::scenario::Harness::new();
@@ -4009,6 +4575,10 @@ M30
         ]);
         let svg = r#"<svg xmlns="http://www.w3.org/2000/svg"><path d="M0 0 L10 0 L10 10"/></svg>"#;
         for (file, text) in [("outline.DXF", dxf.as_str()), ("outline.SVG", svg)] {
+            // A dropped SVG asks for its placement while import options are asked
+            // (`a_dropped_svg_is_placed_as_insert_svg_or_file_open_places_it`); here it goes in as
+            // drawn, as a DXF does.
+            h.app.preferences.ask_import_options = !file.ends_with("SVG");
             h.app.run("file.new", json!({})).unwrap();
             h.app.run("sketch.create", json!({"plane":"YZ"})).unwrap();
             h.app.run("sketch.finish", json!({})).unwrap();
@@ -4046,6 +4616,266 @@ M30
             h.app.insert_path(&path);
             assert_eq!(h.app.session.doc.sketch(new_id).unwrap().curves.len(), 4);
         }
+    }
+
+    /// A dropped SVG shows the SVG placement window first (#34522): File Open's into an empty
+    /// design and over Home, and Insert SVG's into a design it joins, the sketch being edited
+    /// included (its drawing tool ended, as the command ends it). The design is unchanged before
+    /// OK, and Cancel leaves it unchanged. The host's Open dialog never shows for a drop, and the
+    /// next Insert SVG shows it again. An SVG dropped with another file goes in as drawn, as
+    /// before: two placements at once would replace each other.
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn a_dropped_svg_is_placed_as_insert_svg_or_file_open_places_it() {
+        use crate::dialogs::Kind;
+        use crate::dialogs_insert_drawing::{Align, Destination, Place};
+        use crate::scenario::Harness;
+
+        #[derive(Debug)]
+        struct Dropped(std::path::PathBuf);
+        impl egui::DroppedFile for Dropped {
+            fn path(&self) -> &std::path::Path {
+                &self.0
+            }
+            fn bytes(&self) -> Result<Vec<u8>, String> {
+                std::fs::read(&self.0).map_err(|e| e.to_string())
+            }
+        }
+
+        let mut h = Harness::new();
+        let asked = std::rc::Rc::new(std::cell::Cell::new(0));
+        let seen = asked.clone();
+        h.app.services.pick_open = Some(Box::new(move |_| {
+            seen.set(seen.get() + 1);
+            Box::pin(std::future::ready(None))
+        }));
+        assert!(h.app.preferences.ask_import_options, "asked by default");
+        // A rectangle (4 lines) and a triangle (3 lines), so each file's curves can be told apart.
+        let path = h.dir.join("plate.SvG").to_string_lossy().into_owned();
+        let other = h.dir.join("wedge.svg").to_string_lossy().into_owned();
+        std::fs::write(
+            &path,
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="20mm" height="10mm" viewBox="0 0 20 10"><rect width="20" height="10"/></svg>"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &other,
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="20mm" height="10mm" viewBox="0 0 20 10"><path d="M0 0 L10 0 L5 8 Z"/></svg>"#,
+        )
+        .unwrap();
+        let placed = |h: &mut Harness, file: &str| -> Place {
+            h.step(&json!({"until": {"dialog": "InsertDrawing"}})).unwrap();
+            let Some(Kind::InsertDrawing(p)) = h.app.dialog.as_ref().map(|d| &d.kind) else { panic!("the SVG placement window is open") };
+            assert_eq!(p.path, file);
+            p.clone()
+        };
+        let curves = |h: &Harness| h.app.session.active_sketch.and_then(|id| h.app.session.doc.sketch(id).ok()).map_or(0, |s| s.curves.len());
+
+        // An empty design, the file dropped on the window: File Open's placement, at the file's
+        // own origin.
+        h.app.home.open = false;
+        let (before, design) = (h.app.session.doc.to_json(), h.app.session.document_id.clone());
+        h.drop_files(egui::pos2(600.0, 400.0), vec![std::sync::Arc::new(Dropped(path.clone().into())) as egui::DroppedFileHandle]);
+        let p = placed(&mut h, &path);
+        assert_eq!((p.destination, p.align), (Destination::Open { from_home: false }, Align::Origin));
+        assert_eq!((h.app.session.doc.to_json(), h.app.docs.count()), (before.clone(), 1), "the design is unchanged before OK");
+        h.step(&json!({"key": "Escape"})).unwrap();
+        h.settle();
+        assert!(h.app.dialog.is_none() && h.app.file_load.idle());
+        assert_eq!((h.app.session.doc.to_json(), h.app.session.document_id.clone()), (before, design), "Cancel leaves it unchanged");
+        h.app.drop_path(&path);
+        placed(&mut h, &path);
+        h.step(&json!({"key": "Enter"})).unwrap();
+        h.settle();
+        assert_eq!(h.app.session.doc.name, "plate");
+        assert!(h.app.session.path.is_none() && h.app.session.is_dirty(), "a new, unsaved design");
+        assert_eq!(h.app.session.world_state().unwrap().sketches[0].sketch.curves.len(), 4);
+
+        // Home over an empty design: Cancel goes back to Home.
+        h.app.run("file.new", json!({})).unwrap();
+        h.app.home.open = true;
+        h.app.drop_path(&path);
+        let p = placed(&mut h, &path);
+        assert_eq!(p.destination, Destination::Open { from_home: true });
+        assert!(!h.app.home.open, "the window shows over the design area");
+        h.step(&json!({"click": {"handle": "dialog:cancel"}})).unwrap();
+        h.settle();
+        assert!(h.app.dialog.is_none() && h.app.home.open, "Cancel goes back to Home");
+
+        // Home over a design with a body: File Open's placement too, not an insert into the design
+        // Home hides; Cancel goes back to Home and leaves the design unchanged.
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length": 5, "width": 5, "height": 5})).unwrap();
+        h.settle();
+        let before = h.app.session.doc.to_json();
+        h.app.home.open = true;
+        h.app.drop_path(&path);
+        assert_eq!(placed(&mut h, &path).destination, Destination::Open { from_home: true });
+        h.step(&json!({"click": {"handle": "dialog:cancel"}})).unwrap();
+        h.settle();
+        assert!(h.app.dialog.is_none() && h.app.home.open, "Cancel goes back to Home");
+        assert_eq!(h.app.session.doc.to_json(), before, "the design Home hides is unchanged");
+
+        // A design with a body and no sketch: Insert SVG's placement, about the drawing's middle;
+        // OK puts the drawing in a new sketch on XY, as Insert SVG does.
+        h.app.home.open = false;
+        let features = h.app.session.doc.features.len();
+        h.app.drop_path(&path);
+        let p = placed(&mut h, &path);
+        assert_eq!((p.destination, p.align), (Destination::Insert, Align::Middle));
+        assert_eq!(h.app.session.doc.to_json(), before, "the design is unchanged before OK");
+        h.step(&json!({"key": "Enter"})).unwrap();
+        h.settle();
+        assert_eq!(h.app.session.doc.features.len(), features + 1);
+        let id = h.app.session.active_sketch.expect("the drawing's sketch is being edited");
+        assert_eq!(h.app.session.model.state().sketch(id).unwrap().plane, cad_values::Plane::XY);
+        assert_eq!(curves(&h), 4);
+
+        // The sketch being edited, with a drawing tool on: the tool ends and the drawing goes into
+        // that sketch.
+        h.app.start("sketch.line");
+        assert!(h.app.tool.is_some());
+        h.app.drop_path(&other);
+        let p = placed(&mut h, &other);
+        assert_eq!(p.destination, Destination::Insert);
+        assert!(h.app.tool.is_none(), "the drop ends the drawing tool, as Insert SVG does");
+        h.step(&json!({"key": "Enter"})).unwrap();
+        h.settle();
+        assert_eq!((h.app.session.active_sketch, curves(&h)), (Some(id), 7));
+
+        // Two files in one drop: each goes in as drawn, into the sketch being edited.
+        h.app.drop_paths(&[path.clone(), other.clone()]);
+        h.settle();
+        assert!(h.app.dialog.is_none() && h.app.insert_read.is_none(), "no placement for a drop of several files");
+        assert_eq!((h.app.session.active_sketch, curves(&h)), (Some(id), 14));
+
+        // The host's Open dialog was never shown for a drop; Insert SVG shows it again.
+        assert_eq!(asked.get(), 0);
+        h.app.start("sketch.insert_svg");
+        assert_eq!(asked.get(), 1, "a later Insert SVG asks for its file");
+    }
+
+    /// A file dropped while an earlier dropped SVG is read for its placement window, or placed in
+    /// it, is refused with a message naming that SVG: going in, it could open a design or start a
+    /// sketch and so cancel the placement. Once the SVG is placed or cancelled, a drop goes in
+    /// again, here as a placement of its own, as it does once its read is cancelled. A feature
+    /// editor still opening keeps the drop's direct import (#34522).
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn a_drop_is_refused_while_a_dropped_svg_is_placed() {
+        use crate::dialogs::Kind;
+        use crate::dialogs_insert_drawing::Destination;
+        use crate::scenario::Harness;
+
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        let path = h.dir.join("plate.svg").to_string_lossy().into_owned();
+        let other = h.dir.join("wedge.svg").to_string_lossy().into_owned();
+        std::fs::write(
+            &path,
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="20mm" height="10mm" viewBox="0 0 20 10"><rect width="20" height="10"/></svg>"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &other,
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="20mm" height="10mm" viewBox="0 0 20 10"><path d="M0 0 L10 0 L5 8 Z"/></svg>"#,
+        )
+        .unwrap();
+        let placed = |h: &mut Harness, file: &str| -> Destination {
+            h.step(&json!({"until": {"dialog": "InsertDrawing"}})).unwrap();
+            let Some(Kind::InsertDrawing(p)) = h.app.dialog.as_ref().map(|d| &d.kind) else { panic!("the SVG placement window is open") };
+            assert_eq!(p.path, file);
+            p.destination
+        };
+        let refused = |h: &mut Harness| {
+            h.app.status = None;
+            let before = h.app.session.doc.to_json();
+            h.app.drop_path(&other);
+            let expected = tr!("ui.drop_finish_svg_placement", placing = "plate.svg");
+            assert!(h.app.status.as_ref().is_some_and(|(text, _, error)| *text == expected && *error), "{:?}", h.app.status);
+            assert!(h.app.file_load.idle(), "the refused file is not read");
+            assert_eq!(h.app.session.doc.to_json(), before);
+        };
+        let curves = |h: &Harness| h.app.session.active_sketch.and_then(|id| h.app.session.doc.sketch(id).ok()).map_or(0, |s| s.curves.len());
+
+        // An empty design: refused while the first file is read; once it is cancelled, the second
+        // gets its own window.
+        h.app.drop_path(&path);
+        assert!(h.app.insert_read.is_some(), "the first file is being read for its placement");
+        refused(&mut h);
+        assert_eq!(placed(&mut h, &path), Destination::Open { from_home: false });
+        h.step(&json!({"key": "Escape"})).unwrap();
+        h.settle();
+        h.app.drop_path(&other);
+        assert_eq!(placed(&mut h, &other), Destination::Open { from_home: false });
+        h.step(&json!({"key": "Enter"})).unwrap();
+        h.settle();
+        assert_eq!(h.app.session.doc.name, "wedge");
+        assert_eq!(h.app.session.world_state().unwrap().sketches[0].sketch.curves.len(), 3);
+
+        // A design with a body and no sketch: refused while the first window is open; after its OK
+        // made a sketch, the second goes into that sketch.
+        h.app.run("file.new", json!({})).unwrap();
+        h.app.run("solid.box", json!({"length": 5, "width": 5, "height": 5})).unwrap();
+        h.settle();
+        h.app.drop_path(&path);
+        assert_eq!(placed(&mut h, &path), Destination::Insert);
+        refused(&mut h);
+        assert_eq!(h.app.session.active_sketch, None);
+        h.step(&json!({"key": "Enter"})).unwrap();
+        h.settle();
+        let id = h.app.session.active_sketch;
+        assert!(id.is_some());
+        h.app.drop_path(&other);
+        assert_eq!(placed(&mut h, &other), Destination::Insert);
+        h.step(&json!({"key": "Enter"})).unwrap();
+        h.settle();
+        assert_eq!((h.app.session.active_sketch, curves(&h)), (id, 7));
+
+        // With "Keep work when switching designs" on, the window put aside with its design is
+        // still the dropped one when that design is shown again.
+        h.app.preferences.keep_work_on_tab_switch = true;
+        h.app.drop_path(&path);
+        placed(&mut h, &path);
+        crate::documents::open_tab(&mut h.app, solidcraft_engine_app::session()).unwrap();
+        h.frames(2);
+        assert!(h.app.dialog.is_none() && crate::dialogs_insert_drawing::dropped_placing(&h.app).is_none(), "the other design has none");
+        crate::documents::switch(&mut h.app, 0);
+        h.frames(2);
+        assert_eq!(placed(&mut h, &path), Destination::Insert, "the window is back with its design");
+        refused(&mut h);
+        h.step(&json!({"key": "Escape"})).unwrap();
+        h.settle();
+
+        // A placement started from the menu is not a dropped one: no drop is refused for it.
+        h.step(&json!({"choose_file": other})).unwrap();
+        h.app.start("sketch.insert_svg");
+        assert_eq!(placed(&mut h, &other), Destination::Insert);
+        assert_eq!(crate::dialogs_insert_drawing::dropped_placing(&h.app), None);
+        h.step(&json!({"key": "Escape"})).unwrap();
+        h.settle();
+
+        // A dropped read cancelled from the operations panel refuses nothing while its worker
+        // finishes: the next drop replaces it with a placement of its own.
+        h.app.run("file.new", json!({})).unwrap();
+        h.app.drop_path(&path);
+        h.app.insert_read.as_mut().expect("the first file is being read").cancel();
+        assert_eq!(crate::dialogs_insert_drawing::dropped_placing(&h.app), None);
+        h.app.drop_path(&other);
+        assert_eq!(placed(&mut h, &other), Destination::Open { from_home: false });
+        h.step(&json!({"key": "Escape"})).unwrap();
+        h.settle();
+
+        // A feature editor still opening: the drop does not start a placement it could replace.
+        h.app.run("solid.box", json!({"length": 5, "width": 5, "height": 5})).unwrap();
+        h.settle();
+        let feature = h.app.session.doc.features[0].id;
+        h.app.prepare_feature_edit(feature, 0, None);
+        assert!(h.app.pending_feature_edit.is_some());
+        h.app.drop_path(&path);
+        assert!(h.app.insert_read.is_none() && h.app.dialog.is_none(), "no placement while the editor opens");
+        assert!(!h.app.file_load.idle(), "the file goes in directly, as before");
+        assert_eq!(crate::dialogs_insert_drawing::dropped_placing(&h.app), None);
     }
 
     #[test]
@@ -4116,6 +4946,182 @@ M30
         assert_eq!(clock(7), "0:07");
         assert_eq!(clock(754), "12:34");
         assert_eq!(clock(3723), "1:02:03");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn sheet_batch_fixture(folder: &std::path::Path, format: &'static str) -> (Session, SheetBatch) {
+        let mut session = Session::default();
+        session.execute("solid.box", &json!({"length": 40, "width": 20, "height": 3})).unwrap();
+        session.execute("drawing.create", &json!({})).unwrap();
+        for n in 2..=3 {
+            session
+                .execute("drawing.sheet.add", &json!({"name": format!("Sheet {n}"), "size": {"standard": "a4"}, "orientation": "landscape"}))
+                .unwrap();
+        }
+        session.execute("drawing.sheet.set", &json!({"sheet": "Sheet 2", "dpi": 50})).unwrap();
+        session.execute("drawing.sheet.set", &json!({"sheet": "Sheet 3", "dpi": 75})).unwrap();
+        let drawing = session.drawing("test").unwrap();
+        let files = drawing
+            .sheets
+            .iter()
+            .enumerate()
+            .map(|(i, sheet)| (sheet.id, folder.join(format!("{}.{}", i + 1, format)).to_string_lossy().into_owned()))
+            .collect();
+        let batch = SheetBatch { drawing: drawing.id, format, files, stamp: None, lines: Default::default() };
+        (session, batch)
+    }
+
+    /// Independent check command gives the findings for every sheet, including the unselected one.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn batch_outside_findings(session: &mut Session, batch: &SheetBatch) -> std::collections::BTreeMap<u64, Vec<Value>> {
+        for (sheet, _) in &batch.files {
+            let view = session
+                .execute(
+                    "drawing.view.base",
+                    &json!({"sheet": solidcraft_engine::doc::ids::encode(*sheet), "scale": "1:2", "position_mm": [100, 100]}),
+                )
+                .unwrap()["view"]
+                .clone();
+            session.execute("drawing.view.edit", &json!({"view": view, "set": {"place": {"at": [-500, 150]}}})).unwrap();
+        }
+        batch
+            .files
+            .iter()
+            .map(|(sheet, _)| {
+                let checked = session.execute("drawing.check", &json!({"sheet": solidcraft_engine::doc::ids::encode(*sheet)})).unwrap();
+                let findings: Vec<_> =
+                    checked["findings"].as_array().unwrap().iter().filter(|finding| finding["kind"] == "outside_sheet").cloned().collect();
+                assert!(!findings.is_empty());
+                (*sheet, findings)
+            })
+            .collect()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn assert_batch_replies(reply: &Value, batch: &SheetBatch, expected: &std::collections::BTreeMap<u64, Vec<Value>>) {
+        let exports = reply["exports"].as_array().unwrap();
+        assert_eq!(exports.len(), batch.files.len());
+        let mut all = Vec::new();
+        for (export, (sheet, path)) in exports.iter().zip(&batch.files) {
+            assert_eq!(export["sheet"], solidcraft_engine::doc::ids::encode(*sheet));
+            assert_eq!(export["path"], *path);
+            let bytes = std::fs::read(path).unwrap();
+            assert_eq!(export["bytes"], bytes.len());
+            match batch.format {
+                "svg" => assert!(std::str::from_utf8(&bytes).unwrap().trim_end().ends_with("</svg>")),
+                "png" => assert!(bytes.ends_with(&[0, 0, 0, 0, b'I', b'E', b'N', b'D', 0xae, 0x42, 0x60, 0x82])),
+                _ => panic!("fixture uses SVG or PNG"),
+            }
+            assert_eq!(export["outside_sheet"], json!(expected[sheet]));
+            all.extend(expected[sheet].clone());
+        }
+        assert_eq!(reply["outside_sheet"], json!(all));
+    }
+
+    /// Exercise the real response and status landing without starting another worker.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn land_batch_for_test(h: &mut crate::scenario::Harness, batch: &SheetBatch, job: Job, progress: Arc<Progress>) -> Value {
+        let mut request =
+            Request::sheet_batch(&h.dir.to_string_lossy(), batch.drawing, batch.format, batch.files.clone(), batch.stamp, batch.lines.clone());
+        let (sender, response) = std::sync::mpsc::channel();
+        request.reply = Some(sender);
+        let before = h.app.session.doc.clone();
+        let running = Running {
+            request,
+            base: before.clone(),
+            base_revision: h.app.session.revision,
+            before: Vec::new(),
+            rx: std::sync::mpsc::channel().1,
+            phase: Arc::new(AtomicU8::new(0)),
+            progress,
+            preview_rx: None,
+            preview: None,
+            partial_rx: None,
+            built: None,
+            provisional: Provisional::default(),
+            staged: None,
+            ready: Some(job),
+            sketch: None,
+        };
+        land_now(&mut h.app, running);
+        assert!(Arc::ptr_eq(&before, &h.app.session.doc));
+        response.try_recv().unwrap()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn selected_sheet_pngs_keep_their_own_resolutions_and_preflight_file_conflicts() {
+        let mut h = crate::scenario::Harness::new();
+        let (mut session, mut batch) = sheet_batch_fixture(&h.dir, "png");
+        let findings = batch_outside_findings(&mut session, &batch);
+        batch.files.remove(0);
+        let kept = h.dir.join("3.png");
+        std::fs::write(&kept, b"existing file").unwrap();
+        let progress = Arc::new(Progress::default());
+        let failure = compute_sheet_batch(session.scratch_as_shown(), &batch, None, &progress).err().unwrap();
+        assert!(failure.text.contains("0 of 2") && failure.text.contains("destination already exists"), "{}", failure.text);
+        assert_eq!(failure.partial_result, Some(json!({"exports": [], "outside_sheet": []})), "no sheet was committed");
+        assert!(!h.dir.join("2.png").exists(), "a known conflict stops the batch before the first file");
+        assert_eq!(std::fs::read(&kept).unwrap(), b"existing file");
+        std::fs::remove_file(&kept).unwrap();
+        let made = compute_sheet_batch(session, &batch, None, &progress).unwrap();
+        assert_batch_replies(&made.result, &batch, &findings);
+        assert_eq!(crate::drawing_workspace::export::outside_count(&made.result["outside_sheet"]), 2);
+        let response = land_batch_for_test(&mut h, &batch, Ok(made), progress);
+        assert_eq!(response["ok"], true);
+        assert_batch_replies(&response["result"], &batch, &findings);
+        let status = &h.app.status.as_ref().unwrap().0;
+        assert!(status.ends_with("2 objects lie outside the sheet."), "{status}");
+        // A4 landscape at 50 and 75 dpi. The grid rounds up each size to cover the paper.
+        for (name, size) in [("2.png", [585, 414]), ("3.png", [877, 621])] {
+            let png = std::fs::read(h.dir.join(name)).unwrap();
+            assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+            assert_eq!([16, 20].map(|i| u32::from_be_bytes(png[i..i + 4].try_into().unwrap())), size);
+        }
+        assert!(!h.dir.join("1.png").exists());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_selected_sheet_batch_keeps_completed_files_when_a_later_export_fails_or_is_cancelled() {
+        for cancel in [false, true] {
+            let mut h = crate::scenario::Harness::new();
+            let (mut session, batch) = sheet_batch_fixture(&h.dir, "svg");
+            let findings = batch_outside_findings(&mut session, &batch);
+            let progress = Arc::new(Progress::default());
+            let stop = progress.clone();
+            let second = batch.files[1].1.clone();
+            session.set_command_check(Some(Arc::new(move |id, params, _| {
+                if id == "drawing.export" && params["path"].as_str() == Some(second.as_str()) {
+                    if cancel {
+                        stop.cancel();
+                    }
+                    return Err("synthetic export refusal".into());
+                }
+                Ok(())
+            })));
+            let failure = compute_sheet_batch(session, &batch, None, &progress).err().unwrap();
+            let expected = if cancel { "Export canceled" } else { "synthetic export refusal" };
+            assert!(failure.text.contains("1 of 3") && failure.text.contains(expected), "{}", failure.text);
+            assert!(std::fs::read_to_string(h.dir.join("1.svg")).unwrap().contains("<svg"));
+            assert!(!h.dir.join("2.svg").exists());
+            assert!(!h.dir.join("3.svg").exists());
+            let written = SheetBatch {
+                drawing: batch.drawing,
+                format: batch.format,
+                files: batch.files[..1].to_vec(),
+                stamp: batch.stamp,
+                lines: batch.lines.clone(),
+            };
+            assert_batch_replies(failure.partial_result.as_ref().unwrap(), &written, &findings);
+            let original_error = failure.text.clone();
+            let response = land_batch_for_test(&mut h, &batch, Err(failure), progress);
+            assert_eq!(response["ok"], false, "a partial batch is not a successful complete export");
+            assert_eq!(response["error"], original_error);
+            assert!(response.get("result").is_none());
+            assert_batch_replies(&response["partial_result"], &written, &findings);
+            assert_eq!(h.app.status.as_ref().unwrap().0, format!("{original_error} Objects outside the sheet: 1."));
+        }
     }
 
     #[test]
@@ -4438,6 +5444,9 @@ M30
             assert_eq!(app.session.model.state().bodies.len(), 2, "the edit that waited ran on the rebuilt design");
             assert_eq!(app.session.path.as_deref(), Some("part.sc"));
             assert_eq!(app.cam, turned, "the view the person turned stays");
+            if !behind {
+                assert!(app.pending_fit.is_none(), "the next layout must keep the preview camera");
+            }
             assert!(app.run("solid.box", json!({"length": 1, "width": 1, "height": 1, "operation": "new_body"})).is_ok());
         }
     }
@@ -4519,10 +5528,11 @@ M30
                 corner_normals: Default::default(),
                 fan_diagonals: Default::default(),
             }],
+            ..Default::default()
         };
         let picture = saved_picture(preview).unwrap().picture;
-        assert_eq!(picture.size, solidcraft_engine::thumbnail::SIZE);
-        assert!(picture.pixels.iter().any(|p| u16::from(p.r()) > u16::from(p.g()) * 2));
+        assert_eq!(picture.resolution(), solidcraft_engine::thumbnail::SIZE);
+        assert!(picture.pixels().iter().any(|p| u16::from(p.r()) > u16::from(p.g()) * 2));
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -4537,6 +5547,7 @@ M30
                 corner_normals: Default::default(),
                 fan_diagonals: Default::default(),
             }],
+            ..Default::default()
         };
         assert!(saved_picture(preview).is_none());
     }
@@ -4838,6 +5849,119 @@ M30
         assert!(app.status.as_ref().is_some_and(|s| s.2 && s.0.contains("junk.sc")), "{:?}", app.status);
         assert!(Arc::ptr_eq(&before, &app.session.doc));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_design_opened_from_a_link_is_clean_until_edited() {
+        let mut session = solidcraft_engine::Session::default();
+        adopt_linked_design(&mut session, "arm".into());
+        assert_eq!(session.doc.name, "arm");
+        assert!(!session.is_dirty(), "a linked design is not unsaved work, so nothing is autosaved for it");
+        session.doc_mut().name = "arm 2".into();
+        assert!(session.is_dirty(), "an edit makes it unsaved");
+    }
+
+    fn linked_preview(app: &mut SolveApp, ctx: &egui::Context) -> (u64, Arc<solidcraft_engine::doc::ModelState>) {
+        let mut next = solidcraft_engine_app::session();
+        for i in 0..16 {
+            next.execute("solid.box", &json!({"length":1,"width":1,"height":1,"corner":[i*4,0,0],"operation":"new_body"})).unwrap();
+        }
+        next.path = Some("/linked/many.sc".into());
+        let mut request = Request::new("/linked/many.sc", Kind::Open);
+        request.linked_name = Some("many".into());
+        app.file_load.queued.push_back(request);
+        start_staged(app);
+        let stage = app.file_load.running.as_mut().unwrap().staged.as_mut().unwrap();
+        stage.session = Some(next);
+        stage.ran = Some(json!({}));
+        stage.shown = true;
+        let (serial, world) = app.file_load.browser_mesh_work().unwrap();
+        app.file_load.browser_mesh_progress(serial + 1, 16, true, true);
+        assert!(app.file_load.browser_mesh_work().is_some());
+        world.bodies[0].mesh_in_place();
+        let ready = world.bodies.iter().filter(|b| b.reference_ready()).count();
+        assert!(ready > 0 && ready < 16);
+        app.file_load.browser_mesh_progress(serial, ready, true, false);
+        crate::open_meshing::without_threads(|| tick(app, ctx));
+        assert!(browser_preview(app));
+        crate::open_meshing::refresh(app, 1.);
+        let shown = crate::open_meshing::shown_world(app);
+        assert_eq!(shown.bodies.len(), ready);
+        assert!(shown.bodies.iter().all(|b| b.reference_ready()));
+        (serial, world)
+    }
+
+    #[test]
+    fn linked_preview_keeps_a_queued_edit_unsaved() {
+        let ctx = crate::fonts::test_context();
+        let mut app = SolveApp::new(solidcraft_engine_app::session(), Default::default());
+        let (serial, world) = linked_preview(&mut app, &ctx);
+        let waits = app.run("solid.box", json!({"length":1,"width":1,"height":1,"corner":[100,0,0],"operation":"new_body"})).unwrap();
+        assert_eq!(waits["waiting_for_rebuild"], true);
+        for body in &world.bodies {
+            body.mesh_in_place();
+        }
+        app.file_load.browser_mesh_progress(serial, world.bodies.len(), false, true);
+        crate::open_meshing::without_threads(|| {
+            for _ in 0..4 {
+                tick(&mut app, &ctx);
+            }
+        });
+        assert!(!app.session.provisional);
+        assert_eq!(app.session.doc.name, "many");
+        assert!(app.session.path.is_none());
+        assert_eq!(crate::open_meshing::session_world(&app.session).bodies.len(), 17);
+        assert!(app.session.is_dirty());
+    }
+
+    #[test]
+    fn linked_preview_filters_unmeshed_parts_after_a_tab_round_trip() {
+        let ctx = crate::fonts::test_context();
+        let mut original = solidcraft_engine_app::session();
+        original.execute("solid.box", &json!({"length":1,"width":1,"height":1})).unwrap();
+        let mut app = SolveApp::new(original, Default::default());
+        let first = app.docs.active_tab();
+        let (_, world) = linked_preview(&mut app, &ctx);
+        let tab = app.docs.current_tab();
+        app.cam.yaw += 0.5;
+        let camera = app.cam;
+        let ready = world.bodies.iter().filter(|b| b.reference_ready()).count();
+        crate::open_meshing::without_threads(|| {
+            assert!(crate::documents::select_tab(&mut app, first));
+            crate::open_meshing::start(&mut app, None);
+            crate::open_meshing::refresh(&mut app, 2.);
+            crate::open_meshing::tick(&mut app, &ctx);
+            assert!(crate::open_meshing::progress(&app).is_none());
+            assert!(crate::documents::select_tab(&mut app, tab));
+            assert!(browser_preview(&app));
+            for missing in [false, true] {
+                if missing {
+                    app.open_meshing = None;
+                }
+                assert!(crate::open_meshing::shown_world(&app).bodies.iter().all(|b| b.reference_ready()));
+                crate::open_meshing::tick(&mut app, &ctx);
+                crate::open_meshing::refresh(&mut app, 3.);
+                let shown = crate::open_meshing::shown_world(&app);
+                assert_eq!(shown.bodies.len(), ready);
+                assert!(shown.bodies.iter().all(|b| b.reference_ready()));
+                assert_eq!(app.cam, camera);
+            }
+        });
+    }
+
+    #[test]
+    fn linked_preview_shows_only_ready_parts_and_cancels_without_landing() {
+        let ctx = crate::fonts::test_context();
+        let mut original = solidcraft_engine_app::session();
+        original.execute("solid.box", &json!({"length":1,"width":1,"height":1})).unwrap();
+        let mut app = SolveApp::new(original, Default::default());
+        let before = app.session.doc.clone();
+        linked_preview(&mut app, &ctx);
+        app.file_load.cancel_running();
+        tick(&mut app, &ctx);
+        assert!(!app.session.provisional);
+        assert!(Arc::ptr_eq(&before, &app.session.doc));
+        assert!(app.file_load.browser_mesh_work().is_none());
     }
 
     /// #10198: while a design opens in stages, the card shows an import's progress only while

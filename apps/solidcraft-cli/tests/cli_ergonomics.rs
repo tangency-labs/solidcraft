@@ -88,6 +88,65 @@ fn mcp_rejects_unknown_flags_and_missing_values() {
     assert!(structured.status.success(), "{}", String::from_utf8_lossy(&structured.stderr));
 }
 
+/// `exec` and a script step take their parameters as an object: text or a list is refused, not
+/// run as no parameters.
+#[test]
+fn parameters_that_are_not_an_object_are_refused_by_exec_and_run() {
+    let dir = Scratch::new("params-not-object");
+    let saved = dir.0.join("sketch.sc");
+    let output = cli().args(["exec", "sketch.create", r#""{\"plane\": \"XZ\"}""#, "--save"]).arg(&saved).output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("params must be a JSON object"), "{stderr}");
+    assert!(!saved.exists());
+    let script = dir.0.join("listed.json");
+    std::fs::write(&script, json!([{"command": "sketch.create", "params": [{"plane": "XZ"}]}]).to_string()).unwrap();
+    let output = cli().arg("run").arg(&script).arg("--save").arg(&saved).output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("step 1 (sketch.create): `params` must be an object"), "{stderr}");
+    assert!(!saved.exists());
+}
+
+/// An option that names one file or one value is refused when given twice: all but the first
+/// were left out without a word.
+#[test]
+fn an_option_given_twice_is_refused_instead_of_using_the_first() {
+    let dir = Scratch::new("option-twice");
+    let design = parametric_design(&dir);
+    let (design, a, b) = (design.to_str().unwrap(), dir.0.join("a.sc"), dir.0.join("b.sc"));
+    let (a, b) = (a.to_str().unwrap(), b.to_str().unwrap());
+    let cases: [(&[&str], &str); 16] = [
+        (&["run", "--in", design, "--save", a, "--save", b], "run: --save may be given only once"),
+        (&["run", "--in", design, "--in", b], "run: --in may be given only once"),
+        (&["run", "--in", design, "--json-out", a, "--json-out", b], "run: --json-out may be given only once"),
+        (&["run", "--in", design, "--profile-out", a, "--profile-out", b], "--profile-out may be given only once"),
+        (&["eval", design, "--profile-out", a, "--profile-out", b], "--profile-out may be given only once"),
+        (&["eval", "--in", design, "--in", b], "eval: --in may be given only once"),
+        (&["eval", design, "--json-out", a, "--json-out", b], "eval: --json-out may be given only once"),
+        (&["script", design, "--out", a, "--out", b], "script: --out may be given only once"),
+        (&["export-snapshot", design, "--out", a, "--out", b], "export-snapshot: --out may be given only once"),
+        (&["check", design, "--json-out", a, "--json-out", b], "check: --json-out may be given only once"),
+        (&["snapshot", design, "--out", a, "--out", b], "snapshot: --out may be given only once"),
+        (&["snapshot", design, "--out", a, "--view", "top", "--view", "front"], "snapshot: --view may be given only once"),
+        (&["plugin", "test", design, "--out", a, "--out", b], "plugin test: --out may be given only once"),
+        (&["fuzz", "--count", "0", "--out", a, "--out", b], "fuzz: --out may be given only once"),
+        (&["fuzz", "--count", "0", "--count", "1"], "fuzz: --count may be given only once"),
+        (&["fuzz-one", "1", "--steps", "0", "--steps", "1"], "fuzz-one: --steps may be given only once"),
+    ];
+    for (args, expected) in cases {
+        let output = cli().args(args).output().unwrap();
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(expected), "{args:?}: {stderr}");
+        assert!(!Path::new(a).exists() && !Path::new(b).exists(), "{args:?}: wrote a file");
+    }
+    let output = cli().args(["mcp", "--headless", "--in", design, "--in", b]).stdin(Stdio::null()).output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("mcp: --in may be given only once"), "{stderr}");
+}
+
 #[test]
 fn mcp_render_gpu_bridges_to_auto_discovered_running_app_with_note() {
     let dir = Scratch::new("mcp-render-gpu");
@@ -225,6 +284,69 @@ fn a_script_named_as_a_design_runs_none_of_its_commands() {
 }
 
 #[test]
+fn run_flat_and_curved_faces_control_mesh_export_and_reject_invalid_values() {
+    // #25950's strip: a 120 x 3 mm rectangle at a radius of 5.88 m revolved through 45 degrees.
+    let dir = Scratch::new("run-face-modes");
+    let script = dir.0.join("strip.json");
+    let commands = json!({"commands": [
+        {"command": "sketch.create", "params": {"plane": {"origin": [0, 0, 0], "x_dir": [-1, 0, 0], "y_dir": [0, -1, 0]}, "name": "S"}},
+        {"command": "sketch.line", "params": {"points": [[60, 5880], [-60, 5880], [-60, 5883], [60, 5883]], "closed": true}},
+        {"command": "sketch.finish", "params": {}},
+        {"command": "solid.revolve", "params": {"sketch": "S", "axis": "x", "angle": "45 deg", "name": "R", "body_name": "R"}}
+    ]});
+    std::fs::write(&script, commands.to_string()).unwrap();
+
+    let export = |name: &str, extra: &[&str]| {
+        let stl = dir.0.join(name);
+        let output = cli().arg("run").arg(&script).args(["--quiet", "--out"]).arg(&stl).args(extra).output().unwrap();
+        assert!(output.status.success(), "{extra:?}: {}", String::from_utf8_lossy(&output.stderr));
+        stl_triangles(&stl)
+    };
+    let default = export("default.stl", &[]);
+    assert_eq!(export("shaped.stl", &["--flat-faces", "shaped", "--curved-faces", "shaped"]), default, "shaped is the default");
+    let chord = export("chord.stl", &["--curved-faces", "chord"]);
+    let compact = export("compact.stl", &["--flat-faces", "compact"]);
+    let both = export("both.stl", &["--flat-faces", "compact", "--curved-faces", "chord"]);
+    assert!(chord < default, "chord {chord}, default {default}");
+    assert!(compact < chord && both <= compact, "compact {compact}, both {both}, chord {chord}");
+
+    // A STEP --out beside the mesh is written as before: the modes go to the mesh alone.
+    let step = dir.0.join("strip.step");
+    let mixed = dir.0.join("mixed.stl");
+    let output = cli()
+        .arg("run")
+        .arg(&script)
+        .arg("--quiet")
+        .arg("--out")
+        .arg(&step)
+        .arg("--out")
+        .arg(&mixed)
+        .args(["--flat-faces", "compact"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(step.exists(), "the STEP --out is written");
+    assert_eq!(stl_triangles(&mixed), compact);
+
+    let never = dir.0.join("never.stl");
+    let never_step = dir.0.join("never.step");
+    let cases: [(&std::path::Path, &[&str], &str); 5] = [
+        (&never, &["--flat-faces"], "--flat-faces needs a value"),
+        (&never, &["--flat-faces", "chord"], "--flat-faces must be shaped or compact"),
+        (&never, &["--curved-faces", "compact"], "--curved-faces must be shaped or chord"),
+        (&never, &["--curved-faces", "chord", "--curved-faces", "shaped"], "--curved-faces may be given only once"),
+        (&never_step, &["--curved-faces", "chord"], "no --out here writes one"),
+    ];
+    for (out, extra, expected) in cases {
+        let output = cli().arg("run").arg(&script).arg("--out").arg(out).args(extra).output().unwrap();
+        assert_eq!(output.status.code(), Some(1), "{extra:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(expected), "{extra:?}: {stderr}");
+        assert!(!out.exists(), "{extra:?} wrote a file");
+    }
+}
+
+#[test]
 fn run_chord_controls_mesh_export_and_rejects_invalid_values() {
     let dir = Scratch::new("run-chord");
     let script = dir.0.join("cylinder.json");
@@ -339,4 +461,56 @@ fn exec_supports_optional_in_and_save() {
     let unknown = cli().args(["exec", "--unknown", "file.new"]).output().unwrap();
     assert_eq!(unknown.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&unknown.stderr).contains("exec doesn't take --unknown"));
+}
+
+/// A run of a design that holds a STEP file keeps the import it converted before it ends, so the
+/// next run of it reads the kept import: the import is written on a thread of its own, which the
+/// end of the run used to cut short on a large file.
+#[test]
+fn a_run_leaves_the_step_import_it_converted_for_the_next_one() {
+    let dir = Scratch::new("kept-import");
+    let run = |name: &str, cache: &str, commands: Value, rest: &[&str]| {
+        let script = dir.0.join(name);
+        std::fs::write(&script, json!({ "commands": commands }).to_string()).unwrap();
+        let output =
+            cli().arg("run").arg(&script).args(["--quiet"]).args(rest).env("SOLIDCRAFT_IMPORT_CACHE_DIR", dir.0.join(cache)).output().unwrap();
+        assert!(output.status.success(), "{name}: {}", String::from_utf8_lossy(&output.stderr));
+    };
+    let part = dir.0.join("part.step");
+    let design = dir.0.join("design.sc");
+    let part_path = part.to_string_lossy().into_owned();
+    let plates = json!([
+        {"command": "solid.box", "params": {"length": 20, "width": 10, "height": 4, "body_name": "Plate"}},
+        {"command": "solid.pattern.rectangular", "params": {"bodies": ["Plate"], "dir1": [1, 0, 0], "count1": 6, "spacing1": 30, "dir2": [0, 1, 0], "count2": 5, "spacing2": 20}},
+    ]);
+    run("plates.json", "building", plates, &["--out", &part_path]);
+    // The design holds the STEP file and no model of it, so opening it imports the file.
+    let import = json!([
+        {"command": "doc.open", "params": {"path": &part_path}},
+        {"command": "file.save_as", "params": {"path": &design, "cache": false}},
+    ]);
+    run("import.json", "building", import, &[]);
+
+    let cache = dir.0.join("opening");
+    let output = cli().args(["run", "--in"]).arg(&design).arg("--quiet").env("SOLIDCRAFT_IMPORT_CACHE_DIR", &cache).output().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let kept = std::fs::read_dir(&cache).unwrap().flatten().filter(|e| e.path().extension().is_some_and(|x| x == "step-import")).count();
+    assert_eq!(kept, 1, "the import is kept when the run has ended");
+}
+
+#[test]
+fn icon_size_that_is_not_a_whole_number_in_range_is_refused_instead_of_replaced() {
+    let scratch = Scratch::new("icon-size");
+    let png = scratch.0.join("icon.png");
+    for size in ["abc", "99999", "7", "-5", "1.5", ""] {
+        let output = cli().arg("icon").arg("--out").arg(&png).args(["--size", size]).output().unwrap();
+        assert!(!output.status.success(), "--size `{size}` was accepted");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("--size must be a whole number of pixels from 8 to 2048"), "--size `{size}`: {stderr}");
+        assert!(!png.exists(), "--size `{size}` still wrote a file");
+    }
+    let output = cli().arg("icon").arg("--out").arg(&png).args(["--size", "64"]).output().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let bytes = std::fs::read(&png).unwrap();
+    assert_eq!(u32::from_be_bytes(bytes[16..20].try_into().unwrap()), 64);
 }

@@ -18,6 +18,9 @@ impl Folder {
     pub(crate) fn new(name: &str) -> Folder {
         let dir = solidcraft_io::vfs::temp_dir().join(format!("solidcraft-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
+        // The folder's real path: macOS's temporary folder is a link (`/var` for `/private/var`), and
+        // the app names a file by its real path, so a test compares against that one.
+        let dir = dir.canonicalize().unwrap_or(dir);
         Folder(dir)
     }
     pub(crate) fn path(&self, file: &str) -> String {
@@ -31,14 +34,44 @@ impl Drop for Folder {
     }
 }
 
-/// Writes `bytes` to an image file of its own for a test and returns its path: an image is given
-/// to `canvas.insert` and `canvas.decal` as a file, never as text.
+/// Writes `bytes` to an image file for a test and returns its path: an image is given to
+/// `canvas.insert` and `canvas.decal` as a file, never as text. The file is named for its bytes, in
+/// one folder every test process shares: the same picture is one file however many tests use it,
+/// and a test run no longer leaves a folder of its own per test process in the temporary folder.
 pub(crate) fn image_file(bytes: &[u8]) -> String {
+    use std::hash::{Hash, Hasher};
     static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    let dir = solidcraft_io::vfs::temp_dir().join(format!("solidcraft-test-images-{}", std::process::id()));
+    let mut hasher = std::hash::DefaultHasher::new();
+    bytes.hash(&mut hasher);
+    let name = format!("{:016x}-{}", hasher.finish(), bytes.len());
+    let dir = solidcraft_io::vfs::temp_dir().join("solidcraft-test-images");
     std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join(format!("{}.img", NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
-    std::fs::write(&path, bytes).unwrap();
+    let path = dir.join(format!("{name}.img"));
+    let in_place = || std::fs::read(&path).is_ok_and(|kept| kept == bytes);
+    if !in_place() {
+        // Written beside it and moved into place, so a test in another process reading the same
+        // picture never sees half a file; one put in place by another process meanwhile stays. A
+        // virus scanner can hold the new file for a moment: a few tries before giving up.
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let part = dir.join(format!("{name}.{}-{n}.part", std::process::id()));
+        std::fs::write(&part, bytes).unwrap();
+        let mut failed = None;
+        for _ in 0..20 {
+            failed = match std::fs::rename(&part, &path) {
+                Ok(()) => None,
+                Err(_) if in_place() => None,
+                Err(e) => Some(e),
+            };
+            if failed.is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let _ = std::fs::remove_file(&part);
+        if let Some(e) = failed {
+            panic!("test image {}: {e}", path.display());
+        }
+    }
     path.to_string_lossy().into_owned()
 }
 
@@ -159,4 +192,35 @@ pub(crate) fn subdivided_box() -> Session {
     mesh.triangles = triangles.into();
     s.refresh();
     s
+}
+
+/// A copy of the saved design `path`, written into `dir`, with each feature's result numbers set to
+/// this build's. A file another build saved is evaluated again on open; this copy opens the way
+/// one this build saved does, so only a salt in a feature's fingerprint rebuilds it. A saved-design
+/// test for a salt opens the file as saved and this copy.
+pub(crate) fn retagged(path: &std::path::Path, dir: &std::path::Path) -> std::path::PathBuf {
+    use std::io::{Read as _, Write as _};
+    let to = dir.join("retagged.sc");
+    let mut archive = zip::ZipArchive::new(std::fs::File::open(path).unwrap()).unwrap();
+    let mut out = zip::ZipWriter::new(std::fs::File::create(&to).unwrap());
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i).unwrap();
+        let name = entry.name().unwrap().to_string();
+        let mut data = Vec::new();
+        entry.read_to_end(&mut data).unwrap();
+        if name == "cache/model.json" {
+            let mut cache: Value = serde_json::from_slice(&data).unwrap();
+            for feature in cache["model"]["features"].as_array_mut().unwrap() {
+                for (family, number) in feature["results"].as_object_mut().unwrap() {
+                    let family = solidcraft_kernel::result_versions::Family::named(family).unwrap();
+                    *number = json!(solidcraft_kernel::result_versions::version(family));
+                }
+            }
+            data = serde_json::to_vec(&cache).unwrap();
+        }
+        out.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+        out.write_all(&data).unwrap();
+    }
+    out.finish().unwrap();
+    to
 }

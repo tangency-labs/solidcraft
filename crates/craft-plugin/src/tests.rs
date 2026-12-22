@@ -353,6 +353,32 @@ fn ribbon_groups_parse_in_declared_order_and_are_opt_in() {
     assert_eq!(parse(&value).unwrap().runtime.unwrap().ribbon_groups, runtime.ribbon_groups);
 }
 
+/// #29501: a `-` in a group's entries is a separator line between two of its entries.
+#[test]
+fn ribbon_group_separators_parse_between_entries_and_are_not_entries() {
+    let mut value = manifest();
+    value["runtime"]["entries"] = json!(["make", "inspect", "other"]);
+    value["runtime"]["ribbon_groups"] = json!([{"label":"Gears","entries":["inspect","-","make","-","other"]}]);
+    let runtime = parse(&value).unwrap().runtime.unwrap();
+    let group = &runtime.ribbon_groups[0];
+    assert_eq!(group.entries, ["inspect", "-", "make", "-", "other"], "the declared order keeps its separators");
+    assert_eq!(group.entry_names().collect::<Vec<_>>(), ["inspect", "make", "other"]);
+    assert_eq!(serde_json::to_value(&runtime).unwrap()["ribbon_groups"], value["runtime"]["ribbon_groups"]);
+    for (entries, message) in [
+        (json!(["-", "make"]), "a separator `-` goes between two entry names"),
+        (json!(["make", "-"]), "a separator `-` goes between two entry names"),
+        (json!(["make", "-", "-", "inspect"]), "a separator `-` goes between two entry names"),
+        (json!(["-"]), "1..32 distinct entry names"),
+    ] {
+        value["runtime"]["ribbon_groups"] = json!([{"label":"Gears","entries":entries}]);
+        let error = parse(&value).unwrap_err();
+        assert!(
+            matches!(&error, HostError::InvalidManifest { field, reason } if field == "runtime.ribbon_groups.0.entries" && reason.contains(message)),
+            "{error}"
+        );
+    }
+}
+
 #[test]
 fn ribbon_groups_refuse_unknown_entries_empty_groups_and_duplicates() {
     for (groups, field, message) in [
@@ -657,6 +683,21 @@ fn field_order_annotation_only_accepts_declared() {
 }
 
 #[test]
+fn command_submit_label_is_optional_and_validated() {
+    let mut value = manifest();
+    value["runtime"]["entries"] = json!([{"name":"make","input_schema":{"type":"object"}}]);
+    assert_eq!(parse(&value).unwrap().runtime.unwrap().entries[0].submit_label(), None);
+    value["runtime"]["entries"][0]["input_schema"]["x-solidcraft-submit-label"] = json!("Create Sign");
+    assert_eq!(parse(&value).unwrap().runtime.unwrap().entries[0].submit_label(), Some("Create Sign"));
+
+    for label in [json!("  "), json!("Create\nSign"), json!(true), json!("x".repeat(61))] {
+        value["runtime"]["entries"][0]["input_schema"]["x-solidcraft-submit-label"] = label;
+        assert!(matches!(parse(&value), Err(HostError::InvalidManifest { field, .. })
+            if field == "runtime.entries.make.input_schema.x-solidcraft-submit-label"));
+    }
+}
+
+#[test]
 fn preview_annotation_only_accepts_false() {
     let mut value = manifest();
     value["runtime"]["entries"] = json!([{"name":"make","input_schema":{"type":"object"}}]);
@@ -881,15 +922,34 @@ fn dialog_layout_annotations_are_checked_at_load() {
         value["runtime"]["entries"] = json!([{"name":"make","input_schema":schema}]);
         parse(&value)
     };
-    let ok = json!({"x-solidcraft-section":"Size","x-solidcraft-unit-from":"units","x-solidcraft-help":"https://example.com/size"});
+    let ok = json!({"x-solidcraft-section":"Size","x-solidcraft-section-open":false,"x-solidcraft-unit-from":"units","x-solidcraft-help":"https://example.com/size"});
     let entry = with(json!({"x-solidcraft-sections":"collapsible"}), ok).unwrap().runtime.unwrap().entries.remove(0);
     assert_eq!(entry.input_schema["properties"]["width"]["x-solidcraft-unit-from"], "units", "annotations reach the dialog unchanged");
+    assert_eq!(entry.input_schema["properties"]["width"]["x-solidcraft-section-open"], false);
+    assert!(with(json!({"x-solidcraft-sections":"collapsible"}), json!({"x-solidcraft-section":"Size","x-solidcraft-section-open":true})).is_ok());
     assert!(with(json!({}), json!({"x-solidcraft-section":""})).is_ok(), "an empty heading is a divider");
     let refused =
         |root: Value, extra: Value, key: &str| matches!(with(root, extra), Err(HostError::InvalidManifest { field, .. }) if field.ends_with(key));
     assert!(refused(json!({"x-solidcraft-sections":"tabs"}), json!({}), "x-solidcraft-sections"));
     assert!(refused(json!({}), json!({"x-solidcraft-section":7}), "x-solidcraft-section"));
     assert!(refused(json!({}), json!({"x-solidcraft-section":"x".repeat(81)}), "x-solidcraft-section"));
+    assert!(refused(
+        json!({"x-solidcraft-sections":"collapsible"}),
+        json!({"x-solidcraft-section":"Size","x-solidcraft-section-open":"false"}),
+        "x-solidcraft-section-open"
+    ));
+    assert!(refused(json!({}), json!({"x-solidcraft-section":"Size","x-solidcraft-section-open":false}), "x-solidcraft-section-open"));
+    assert!(refused(json!({"x-solidcraft-sections":"collapsible"}), json!({"x-solidcraft-section-open":false}), "x-solidcraft-section-open"));
+    assert!(refused(
+        json!({"x-solidcraft-sections":"collapsible"}),
+        json!({"x-solidcraft-section":"","x-solidcraft-section-open":false}),
+        "x-solidcraft-section-open"
+    ));
+    assert!(refused(
+        json!({"x-solidcraft-sections":"collapsible"}),
+        json!({"x-solidcraft-section":"   ","x-solidcraft-section-open":false}),
+        "x-solidcraft-section-open"
+    ));
     for source in [json!("missing"), json!("width"), json!(1)] {
         assert!(refused(json!({}), json!({"x-solidcraft-unit-from":source}), "x-solidcraft-unit-from"), "{source}");
     }
@@ -1745,6 +1805,74 @@ fn a_loss_report_is_bounded_printable_text() {
 }
 
 #[test]
+fn hook_choices_annotation_is_a_plain_string_and_does_not_restrict_input() {
+    let mut value = manifest();
+    value["runtime"]["entries"] =
+        json!([{"name":"make","input_schema":{"type":"object","properties":{"tool":{"type":"string","x-solidcraft-choices":"hook"}}}}]);
+    let entry = parse(&value).unwrap().runtime.unwrap().entries.remove(0);
+    assert_eq!(strict_input_schema(&entry.input_schema)["properties"]["tool"][HOOK_CHOICES_KEY], "hook");
+    for tool in ["T7", "Unknown tool", ""] {
+        assert_eq!(check_input(&entry.input_schema, &json!({"tool":tool})), Ok(()), "scripts send any string, as before");
+    }
+    for property in [
+        json!({"type":"number","x-solidcraft-choices":"hook"}),
+        json!({"type":"string","x-solidcraft-choices":true}),
+        json!({"type":"string","x-solidcraft-choices":"panel"}),
+        json!({"type":"string","x-solidcraft-choices":"hook","enum":["a"]}),
+        json!({"type":"string","x-solidcraft-choices":"hook","oneOf":[{"const":"a"}]}),
+        // A dropdown of titles would hide the folder granted, or replace the font picker.
+        json!({"type":"string","x-solidcraft-choices":"hook","format":"directory","x-solidcraft-grant":"read"}),
+        json!({"type":"string","x-solidcraft-choices":"hook","format":"directory"}),
+        json!({"type":"string","x-solidcraft-choices":"hook","x-solidcraft-font":true}),
+    ] {
+        value["runtime"]["entries"][0]["input_schema"]["properties"]["tool"] = property.clone();
+        assert!(parse(&value).is_err(), "{property} must be rejected");
+    }
+}
+
+#[test]
+fn dialog_hook_lists_titled_choices_for_an_annotated_string() {
+    let schema = json!({"type":"object","properties":{
+        "tool":{"type":"string","maxLength":8,"x-solidcraft-choices":"hook"},
+        "size":{"type":"string","oneOf":[{"const":"small"},{"const":"large"}]}
+    }});
+    let reply = r#"{"tool":{"choices":[{"const":"T2","title":"T2 1/4 in end mill"},"T5"],"default":"T5"}}"#;
+    let update = dialog::apply(&schema, &json!({}), &BTreeSet::new(), Some(reply), true).unwrap();
+    assert!(update.warning.is_none());
+    assert_eq!(update.values["tool"], "T5");
+    assert_eq!(update.fields["tool"]["choices"][0]["title"], "T2 1/4 in end mill");
+    // A run checks the value against the listed values, as it does narrowed consts.
+    let edited = BTreeSet::from(["tool".into()]);
+    let error = dialog::apply(&schema, &json!({"tool":"T9"}), &edited, Some(reply), true).unwrap_err();
+    assert!(matches!(error, HostError::InvalidInput { field, .. } if field == "params.tool"));
+    assert_eq!(dialog::apply(&schema, &json!({"tool":"T2"}), &edited, Some(reply), true).unwrap().values["tool"], "T2");
+    // No list: the field takes any string, as without a hook.
+    assert_eq!(dialog::apply(&schema, &json!({"tool":"T9"}), &edited, Some(r#"{"tool":{"choices":[]}}"#), true).unwrap().values["tool"], "T9");
+    // ... and the hook may set it to any string.
+    let update = dialog::apply(&schema, &json!({}), &BTreeSet::new(), Some(r#"{"tool":{"choices":[],"default":"T2"}}"#), true).unwrap();
+    assert!(update.warning.is_none(), "{:?}", update.warning);
+    assert_eq!(update.values["tool"], "T2");
+    let long = (0..=dialog::MAX_LISTED_CHOICES).map(|i| json!(format!("T{i}"))).collect::<Vec<_>>();
+    for patch in [
+        json!({"tool":{"choices":[{"const":"T2","title":"T2"},{"const":"T2","title":"again"}]}}),
+        json!({"tool":{"choices":[{"const":2,"title":"T2"}]}}),
+        json!({"tool":{"choices":[{"const":"T2","title":"T2","icon":"x.png"}]}}),
+        json!({"tool":{"choices":[{"const":"T2","title":"line\nbreak"}]}}),
+        json!({"tool":{"choices":[{"const":"T2","title":"  "}]}}),
+        json!({"tool":{"choices":[{"const":"T2","title":"t".repeat(dialog::MAX_CHOICE_TITLE_CHARS + 1)}]}}),
+        json!({"tool":{"choices":[{"const":"too long a value"}]}}),
+        json!({"tool":{"choices":[null]}}),
+        json!({"tool":{"choices":long}}),
+        json!({"tool":{"choices":["T2"],"default":"T5"}}),
+        json!({"size":{"choices":[{"const":"large","title":"Large"}]}}),
+    ] {
+        let update = dialog::apply(&schema, &json!({}), &BTreeSet::new(), Some(&patch.to_string()), false).unwrap();
+        assert!(update.warning.is_some(), "{patch}");
+        assert!(update.fields.is_empty(), "no partial patch: {patch}");
+    }
+}
+
+#[test]
 fn font_annotation_is_a_string_hint_and_does_not_restrict_input() {
     let property = json!({"type":"string","x-solidcraft-font":true});
     let mut value = manifest();
@@ -2286,6 +2414,30 @@ fn slot_declarations_support_custom_labels_and_model_group_flags() {
 }
 
 #[test]
+fn host_ui_false_declares_an_entry_with_no_menu_or_ribbon_item() {
+    let mut value = manifest();
+    value["runtime"]["entries"] = json!([
+        {"name": "run", "effect": "edit", "host_ui": false},
+        {"name": "form", "effect": "edit"},
+        {"name": "shown", "effect": "edit", "host_ui": true}
+    ]);
+    let parsed = parse(&value).expect("valid manifest");
+    let entries = &parsed.runtime.unwrap().entries;
+    assert_eq!(entries.iter().map(|e| e.host_ui).collect::<Vec<_>>(), [Some(false), None, Some(true)]);
+    assert_eq!(serde_json::to_value(&entries[0]).unwrap()["host_ui"], json!(false));
+    assert!(serde_json::to_value(&entries[1]).unwrap().get("host_ui").is_none(), "an unset field is not written back");
+
+    let mut value = manifest();
+    value["runtime"]["entries"] = json!([{"name": "run", "effect": "edit", "host_ui": false, "slots": [{"kind": "menu", "name": "File"}]}]);
+    assert!(parse(&value).is_err(), "an entry with no host UI cannot also name a slot");
+
+    let mut value = manifest();
+    value["runtime"]["entries"] = json!([{"name": "run", "effect": "edit", "host_ui": false}]);
+    value["runtime"]["ribbon_groups"] = json!([{"label": "Tools", "entries": ["run"]}]);
+    assert!(parse(&value).is_err(), "nor sit in a ribbon group");
+}
+
+#[test]
 fn file_conditions_are_typed_host_facts_and_cannot_be_spoofed_by_options() {
     let schema = json!({"type":"object","required":["parts"],"properties":{
         "extension":{"type":"string"},
@@ -2615,4 +2767,97 @@ fn a_screen_frame_is_at_most_the_declared_size_with_four_bytes_a_pixel() {
     assert!(screen::Frame { width: 321, height: 200, rgba: vec![0; 321 * 200 * 4] }.check(&spec).is_err());
     assert!(screen::Frame { width: 2, height: 2, rgba: vec![0; 15] }.check(&spec).is_err());
     assert!(screen::Frame { width: 0, height: 2, rgba: Vec::new() }.check(&spec).is_err());
+}
+
+#[test]
+fn panel_toolbar_enabled_flags_validate_and_round_trip() {
+    for enabled in [json!(true), json!(false), json!({"bind": "/picked"}), json!({"bind": "bad"})] {
+        let mut value = panel_manifest();
+        value["runtime"]["ui"]["panels"][0]["layout"]["nodes"][0]["widget"] =
+            json!({"toolbar": [{"label": "Make", "entry": "make", "enabled": enabled}]});
+        let parsed = parse(&value).unwrap();
+        let ui = parsed.runtime.unwrap().ui.unwrap();
+        let encoded = serde_json::to_value(&ui).unwrap();
+        assert_eq!(encoded["panels"][0]["layout"]["nodes"][0]["widget"]["toolbar"][0]["enabled"], enabled);
+        assert_eq!(serde_json::from_value::<ui::Declarations>(encoded).unwrap(), ui);
+    }
+    let old = parse(&panel_manifest()).unwrap().runtime.unwrap().ui.unwrap();
+    let encoded = serde_json::to_value(old).unwrap();
+    assert!(encoded["panels"][0]["layout"]["nodes"][0]["widget"]["button"].get("enabled").is_none());
+}
+
+#[test]
+fn panel_icons_collect_svg_paths_and_allow_up_to_package_path_limit() {
+    let long_svg = format!("icons/{}.svg", "a".repeat(118));
+    assert_eq!(long_svg.len(), 128);
+    let mut value = manifest();
+    value["capabilities"] = json!(["commands@0.2", "ui@0.1"]);
+    value["runtime"]["entries"] = json!(["make"]);
+    value["runtime"]["ui"] = json!({
+        "ui_version": 1,
+        "panels": [{
+            "id": "ops",
+            "title": "Operations",
+            "zones": ["right"],
+            "layout": {
+                "root": 0,
+                "nodes": [
+                    {"widget": {"group": [1, 2]}},
+                    {"widget": {"toolbar": [
+                        {"label": "Up", "icon": "icons/up.svg", "entry": "make"},
+                        {"label": "Stock", "icon": "box", "entry": "make"},
+                        {"label": "Plain", "icon": null, "entry": "make"}
+                    ]}},
+                    {"widget": {"button": {"label": "Long", "icon": long_svg, "entry": "make"}}}
+                ]
+            }
+        }]
+    });
+    let ui = parse(&value).unwrap().runtime.unwrap().ui.unwrap();
+    assert_eq!(
+        ui.panel_icons(),
+        vec![
+            ("runtime.ui.panels.ops.layout.nodes.1.widget.toolbar.0.icon".into(), "icons/up.svg".into()),
+            ("runtime.ui.panels.ops.layout.nodes.2.widget.button.icon".into(), long_svg),
+        ]
+    );
+}
+
+#[test]
+fn entry_review_metadata_is_optional_bounded_and_round_trips() {
+    let mut value = manifest();
+    let legacy = parse(&value).unwrap().runtime.unwrap().entries.remove(0);
+    assert!(legacy.title.is_none());
+    assert!(legacy.description.is_none());
+    for (field, cap) in [("title", 80), ("description", 240)] {
+        value["runtime"]["entries"] = json!([{"name":"make"}]);
+        value["runtime"]["entries"][0][field] = json!("é".repeat(cap));
+        let entry = parse(&value).unwrap().runtime.unwrap().entries.remove(0);
+        let encoded = serde_json::to_value(&entry).unwrap();
+        assert_eq!(encoded[field], "é".repeat(cap));
+        let decoded: Entry = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded.title, entry.title);
+        assert_eq!(decoded.description, entry.description);
+        for bad in ["a".repeat(cap + 1), "bad\u{0000}text".into(), "bad\ntext".into()] {
+            value["runtime"]["entries"][0][field] = json!(bad);
+            assert!(parse(&value).is_err(), "{field}");
+        }
+    }
+    value["runtime"]["entries"] = json!([{"name":"make","title":"  Make a part  ","description":" Summary "}]);
+    let entry = parse(&value).unwrap().runtime.unwrap().entries.remove(0);
+    assert_eq!(entry.title.as_deref(), Some("Make a part"));
+    assert_eq!(entry.description.as_deref(), Some("Summary"));
+    value["runtime"]["entries"][0]["title"] = json!("   ");
+    assert!(parse(&value).is_err());
+    // Only invisible characters: the review would show a blank label instead of the id.
+    for invisible in ["\u{200B}", "\u{200D}\u{FEFF}", "\u{00AD}\u{2060}", "\u{3164}"] {
+        value["runtime"]["entries"][0]["title"] = json!(invisible);
+        assert!(parse(&value).is_err(), "{invisible:?} has no visible text");
+    }
+    value["runtime"]["entries"][0]["title"] = json!("\u{200B}Make");
+    assert!(parse(&value).is_ok(), "an invisible character beside visible text is kept");
+    let schema = schemars::schema_for!(Manifest).to_value();
+    let declared = &schema["$defs"]["DeclaredEntry"]["properties"];
+    assert!(declared.get("title").is_some());
+    assert!(declared.get("description").is_some());
 }

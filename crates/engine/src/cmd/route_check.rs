@@ -1,4 +1,4 @@
-//! `route.check`: what a motion asks of a cable, hose or wire route, on a copy (the design is
+//! `route.check`: a cable, hose or wire route in the current pose or over a motion (the design is
 //! not changed). The route is its anchors, points on parts as Motion Trace's; the motion is
 //! walked once, as a trace walks it, and every anchor is read at each pose: the length between
 //! the anchors at every pose (the cut length a cable must cover, and the swing, which is what
@@ -8,40 +8,60 @@
 //! corners marked `round` are judged instead of passed through: whether their tangent arcs
 //! fit on the spans at each pose, and the centreline length with them rounded (part of #3719).
 
+use std::collections::HashMap;
+
 use cad_geom::det::DetMath;
 use serde_json::{Value, json};
-use solidcraft_doc::routes::{CableRoute, RouteAnchor};
-use solidcraft_feature_route::shape::{Hold, SWEEP_ARC_TURN, Shape, ShapeAnchor, ShapeError, ShapeOptions, shape};
-use solidcraft_feature_route::{RoundedOutcome, RoundedSample, Unresolved, Unrounded, measure, rounded, tube, tube_chord_error};
+use solidcraft_doc::routes::{CableRoute, RouteAnchor, RouteSection};
+use solidcraft_feature_route::shape::{
+    Hold, SWEEP_ARC_TURN, Shape, ShapeAnchor, ShapeError, ShapeOptions, Wall, WallContact, WallError, shape, shape_with_wall,
+};
+use solidcraft_feature_route::{
+    LaidError, RibbonLaidError, RoundedOutcome, RoundedSample, Unresolved, Unrounded, measure, rounded, tube, tube_chord_error,
+};
 use solidcraft_geom::mesh_distance::TriangleSet;
 
 use crate::params::bad;
 use crate::schema::motion_play::{ContactStop, LoopStop};
 use crate::schema::route_check::{
-    MAX_ANCHORS, RouteAnchorParam, RouteBend, RouteCheckParams, RouteChecked, RouteClearance, RouteJointValues, RouteLength, RouteOverlap, RoutePose,
-    RouteRounded, RouteRoundedSample, RouteSelfContact, RouteShape, RouteShapeSample, RouteSlackLoop, RouteSolvedInterference, RouteSolvedSample,
-    RouteSolvedVerdict, RouteTurn, RouteUnresolved, RouteUnrounded,
+    MAX_ANCHORS, MOTION_KEYS, RouteAnchorParam, RouteBend, RouteCheckParams, RouteChecked, RouteClearance, RouteJointValues, RouteLength,
+    RouteOverlap, RoutePose, RouteRibbon, RouteRibbonBend, RouteRibbonTwist, RouteRibbonUnlaid, RouteRounded, RouteRoundedSample, RouteSelfContact,
+    RouteShape, RouteShapeSample, RouteSlackLoop, RouteSolvedInterference, RouteSolvedSample, RouteSolvedVerdict, RouteTurn, RouteUnresolved,
+    RouteUnrounded, RouteWallSample,
 };
 use crate::{Result, Session, Vec3};
 
 pub(crate) const DOC: &str = "route: a saved route, by id or name — or anchors: [{occurrence: id|name or occurrence path, point: [x,y,z] world point on it, radius?: mm, round?: true: the \
      cable may round past this corner at its radius, instead of passing through it (only a corner between two spans, and it needs a radius: the \
      anchor's own or the call's)}…] (2…64, in order along the route) — one of the two, not both; radius?: the bend radius every anchor \
-     without its own allows (mm, above 0); saved rounded corners keep their own radii; od?: the cable's outside diameter (mm, above 0), \
-     only with against: [parts] the tube around the route is checked against, or solved_against: [parts] the solved cable's body is \
-     checked for overlap. With either, a saved route's own diameter stands in \
+     without its own allows (mm, above 0); saved rounded corners keep their own radii; od?: the cable's outside diameter (mm, above 0): \
+     it sizes the fold check of the turns and the rounded corners (a radius under half of it folds the cable), and with \
+     against: [parts] the tube around the route is checked against, or solved_against: [parts] the solved cable's body is \
+     checked for overlap. A saved route's own diameter stands in \
      when `od` is left out (the parts the anchors sit \
      on usually stay out: the cable passes through their glands); against: [parts] the tube around the anchor polyline is checked \
      against (a sampled surface gap, not a collision certificate); solved_against: [parts] the body the route's lengths solve at \
-     each reached pose is checked for overlap against (needs the lengths; poses not reached, shapes not solved and bodies not built \
-     are reported as not checked, never as clear; not with `against` — call twice to compare); cut_length?: the length the cable is cut to (mm, above 0): the \
+     each reached pose is checked for overlap against (every body under them, up to 256; needs the lengths; poses not reached, shapes not solved and bodies not built \
+     are reported as not checked, never as clear; not with `against` — call twice to compare); wall?: {occurrence: id|name or occurrence path, \
+     point: [x,y,z] on the plane, normal: [x,y,z] naming the cable's own side} — a planar wall the \
+     cable leans on, read where the part places it and turning with it: the solve at each reached \
+     pose finds the cable's equilibrium leaning on it (one touch, pushed and never pulled; a dip \
+     the cable would take along a stretch is refused with the reason, never passed off as clear); \
+     the bends, the self-contact and `solved_against` all read the leaned shape (shape.wall says \
+     what the cable did at each pose: free | contact {at} | unsupported {reason} | not_solved); \
+     cut_length?: the length the cable is cut to (mm, above 0): the \
      spare length at every pose, and the deepest slack loop a span forms with it; budget_s?: seconds the clearance and overlap checks run for \
-     (above 0, at most 86400; past them they stop with what they found); study: id|name, or joint: id|name with from and to (degrees for \
+     (above 0, at most 86400; past them they stop with what they found); current_pose: true for one sample where the parts are placed, \
+     ignoring uncaptured moves and exploded views (omit study, joint, from, to, index and samples). Otherwise give \
+     study: id|name, or joint: id|name with from and to (degrees for \
      angles, mm for distances, or expressions) and index? (which value, default 0); samples? (2…500, default the study's steps + 1, \
-     or 100) → anchors, samples, lengths_mm, length {min_mm, max_mm, swing_mm}, worst {sample, length_mm}, shortest {sample, \
-     length_mm}, turns [{anchor, max_deg, at_sample, radius_mm?, arc_mm?, bulge_mm?}], stopped_at, stopped_by_loop, \
+     or 100) → anchors, samples, lengths_mm (each sample's straight polyline through the anchors, not the cable along its \
+     bends), routed_mm (each sample's cable along the path the route lays, bends included: the solved shape with lengths, the \
+     rounded centreline with `round` corners, else the polyline; null where the shape does not solve or the arcs do not fit), \
+     length {min_mm, max_mm, swing_mm}, worst {sample, length_mm}, shortest {sample, \
+     length_mm}, turns [{anchor, max_deg, at_sample, radius_mm?, arc_mm?, bulge_mm?, folds?: true when the anchor's radius is less than half the cable's outside diameter (the call's `od` or the saved route's own), so the cable cannot bend there without folding its inner side}], stopped_at, stopped_by_loop, \
      stopped_by_contact, excess_mm?, slack_loop? {span, at_sample, depth_mm}?, rounded? {corners: [the anchors marked `round`], \
-     samples: [{result: fits, sample, length_mm: the centreline with the corners rounded, at their radii} | {result: short_span, sample, span, \
+     samples: [{result: fits, sample, length_mm: the centreline with the corners rounded, at their radii} | {result: folds, sample, corner, radius_mm, min_radius_mm: the arcs fit but this corner's radius is under half the cable's outside diameter (min_radius_mm), so the cable would fold there} | {result: short_span, sample, span, \
      deficit_mm} | {result: unrounded_corner, sample, corner, reason: fold_back|coincident} | {result: unresolved_span, sample, span, within_mm: \
      the span's straight is within this of what the arcs need} | {result: unresolved_corner, sample, corner, reason: reversal|coincident}] (each pose the motion \
      reached; an arc takes its straight off each span it joins, and a span between two rounded corners holds both), length? {min_mm, max_mm, \
@@ -54,16 +74,23 @@ pub(crate) const DOC: &str = "route: a saved route, by id or name — or anchors
      od: {sample, distance_mm, at} or null)}, solved_interference? (with `solved_against`) {samples: [{sample, requested: [{joint, \
      values}], reached: [{joint, values}], unbuilt?: why no cable body stands at the pose, parts: [{part, body, result: overlap|no_overlap|\
      uncertain|unchecked, reason?, volume_mm3?}]}] (every pose the motion reached; past `stopped_at` none were visited), decided, \
-     undecided} (the design is not changed)";
+     undecided}, ribbon? (a saved route with a ribbon `section`, laid along its anchors) {width_mm, thickness_mm, bends: [{anchor, \
+     radius_mm, edgewise_deg: how far the face leans from a flat bend (0 over its face, 90 in its own plane), edgewise: over 1°, \
+     folds: radius under half the thickness, at_sample}], twists: [{from_anchor, to_anchor, twist_deg, length_mm, deg_per_mm, \
+     at_sample}] (between neighbouring anchors that hold the face; each at its fastest pose), edgewise, max_deg_per_mm, unlaid: \
+     [{sample, reason}]} (the design is not changed)";
 
 /// The sides of the tube's cross-section polygon; its chord comes off every clearance gap.
 const TUBE_SIDES: usize = 16;
-/// The most bodies `solved_against` lists, expanded to everything under its parts.
-const MAX_SOLVED_TARGETS: usize = 32;
-/// The most pose-and-part overlap queries the solved-cable check starts: one a body a pose
-/// checks. Past it the pairs left are reported as unchecked, and any overlap already found
-/// stands.
-const MAX_SOLVED_QUERIES: usize = 512;
+/// The pose-and-part overlap queries the solved-cable check starts, at least: one a body a
+/// pose checks that its exact box does not already clear. Past its budget the pairs left are
+/// reported as unchecked, and any overlap already found stands.
+const MIN_SOLVED_QUERIES: usize = 512;
+/// The queries the budget grows by for each body `solved_against` expands to, so a part that
+/// gains small bodies (fasteners, inserts) does not spread a fixed budget thinner: 512 for the
+/// 32 bodies the check once stopped at. The body count itself is bounded where the bodies are
+/// gathered, as the clearance check's is.
+const SOLVED_QUERIES_PER_BODY: usize = 16;
 /// Vertices the clearance check places over the whole motion, the tube's and the checked
 /// parts', before it stops with what it found: a work budget, as a contact sweep's.
 const MAX_PLACED: usize = 500_000_000;
@@ -151,15 +178,31 @@ struct Clearance {
     deadline: Option<web_time::Instant>,
 }
 
+/// A wall the cable leans on, anchored to a part: the plane or the rounded surface, in the
+/// part's own frame, the centreline's own clearance already counted (a plane offset by the
+/// cable's radius, a cylinder's radius grown by it).
+enum WallAnchor {
+    Plane { path: Vec<u64>, point: Vec3, normal: Vec3 },
+    Cylinder { path: Vec<u64>, origin: Vec3, axis: Vec3, radius: f64 },
+}
+
 pub(super) fn check(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "route.check";
     let params: RouteCheckParams = serde_json::from_value(p.clone()).map_err(|e| bad(cmd, e.to_string()))?;
+    if params.current_pose
+        && let Some(key) = MOTION_KEYS.into_iter().find(|key| p.get(*key).is_some())
+    {
+        return Err(bad(cmd, format!("leave out `{key}` when checking the `current_pose`")));
+    }
     let default_radius = radius(params.radius, cmd, "`radius`")?;
     // The route to check: its anchors given here, or a saved route by id or name — not both,
     // and not neither. A saved route's anchors are already resolved to the parts they sit
     // on; ad-hoc ones are resolved below.
     let (saved, anchors, Bends { radii, corners }) = match (params.anchors, params.route) {
         (Some(anchors), None) => {
+            if anchors.iter().any(|anchor| anchor.normal.is_some()) {
+                return Err(bad(cmd, "an anchor's `normal` holds a flat cable's face: check a saved route with a ribbon `section`"));
+            }
             let bends = Bends::given(&anchors, default_radius, cmd)?;
             (None, anchors, bends)
         }
@@ -208,6 +251,13 @@ pub(super) fn check(s: &mut Session, p: &Value) -> Result<Value> {
             super::routes::saved_anchor_at(&t, route, i, anchor, cmd)?;
         }
     }
+    // The clearance checks sweep a round tube or body of `od`: a flat cable's width would go
+    // unchecked, and a part it crosses could pass as clear.
+    if saved.is_some_and(|route| route.section.is_some())
+        && let Some(key) = ["against", "solved_against"].into_iter().find(|key| p.get(*key).is_some())
+    {
+        return Err(bad(cmd, format!("`{key}` checks a round cable: a flat (ribbon) route's clearance is not checked yet")));
+    }
 
     let model_keys = params.motion.study.is_some()
         && params.motion.joint.is_none()
@@ -244,11 +294,65 @@ pub(super) fn check(s: &mut Session, p: &Value) -> Result<Value> {
                 budget_s.and_then(|v| std::time::Duration::try_from_secs_f64(v).ok()).and_then(|d| web_time::Instant::now().checked_add(d));
             Some(Clearance { radius, chord, bodies, sets, verts, deadline })
         }
-        None if explicit_od.is_some() && p.get("solved_against").is_none() => {
-            return Err(bad(cmd, "give `od` and `against` or `solved_against` together: the check's size, and the parts it is checked against"));
+        // `od` alone sizes the fold check of the turns and rounded corners (#32658).
+        None => None,
+    };
+    // A wall the cable leans on: its plane read where its part places it now, kept in that
+    // part's own frame so it turns with the part through the motion.
+    let wall_anchor = match &params.wall {
+        Some(given) => {
+            if lengths.is_none() {
+                return Err(bad(
+                    cmd,
+                    "a `wall` is leaned on by the cable its route's `lengths` solve: give `lengths`, or check a saved route that holds them",
+                ));
+            }
+            if model_keys {
+                return Err(bad(
+                    cmd,
+                    "a `wall` does not follow a study that rebuilds parts: give a study without model keys, or drive a `joint` from `from` to `to`",
+                ));
+            }
+            let call = json!({
+                "occurrence": given.occurrence.clone().unwrap_or(Value::Null),
+                "point": given.point.clone().unwrap_or(Value::Null),
+            });
+            let (path, local) = super::traced_point(s, &call, cmd)?;
+            let Some(normal) = given.normal else {
+                return Err(bad(cmd, "a `wall` needs its `normal`"));
+            };
+            let normal = Vec3::new(normal[0], normal[1], normal[2]);
+            let unit = solidcraft_feature_route::shape::unit_direction(normal)
+                .ok_or_else(|| bad(cmd, "a `wall`'s `normal` must be [x, y, z] of some length"))?;
+            let od = explicit_od.or(saved.and_then(|route| route.od));
+            let Some(od) = radius(od, cmd, "`od`")? else {
+                return Err(bad(cmd, "a `wall` is where the cable's surface rests: give `od`, so the solve holds the centreline a radius off it"));
+            };
+            // The normal is read where the point is, as the anchors' directions are: into the
+            // part's own frame, out again at each pose.
+            let mut placed = s.scratch();
+            placed.clear_pending_moves();
+            let inverse = solidcraft_doc::mat_inverse(&super::path_world(&placed, &path, cmd)?)
+                .ok_or_else(|| bad(cmd, "the wall's occurrence placement is not invertible"))?;
+            let local_unit = super::routes::turned(&inverse, unit);
+            match given.radius {
+                // A plane: the surface the cable rests on, the centreline's solve held a
+                // radius above it — the offset in the part's own frame, along the normal
+                // there, not the world's: a part turned carries its wall with it.
+                None => Some(WallAnchor::Plane { path, point: local + local_unit * (od / 2.0), normal: local_unit }),
+                // A rounded wall: the cylinder's radius grown by the cable's own, the surface
+                // the cable rests on.
+                Some(round) => {
+                    if !round.is_finite() || !(0.0..=1e6).contains(&round) {
+                        return Err(bad(cmd, "a rounded `wall`'s `radius` must be a mm above 0"));
+                    }
+                    Some(WallAnchor::Cylinder { path, origin: local, axis: local_unit, radius: round + od / 2.0 })
+                }
+            }
         }
         None => None,
     };
+
     // The solved cable's body, checked for overlap against these parts at every pose the motion
     // reaches. The bodies and their exact boxes are read now, where the design places them; each
     // pose then places them by its own frame.
@@ -274,9 +378,6 @@ pub(super) fn check(s: &mut Session, p: &Value) -> Result<Value> {
             let bodies = super::contact_sweep::against_bodies(s, &ids)?;
             if bodies.is_empty() {
                 return Err(bad(cmd, "`solved_against` lists no parts with bodies"));
-            }
-            if bodies.len() > MAX_SOLVED_TARGETS {
-                return Err(bad(cmd, format!("`solved_against` lists {} bodies; at most {MAX_SOLVED_TARGETS}", bodies.len())));
             }
             let deadline =
                 budget_s.and_then(|v| std::time::Duration::try_from_secs_f64(v).ok()).and_then(|d| web_time::Instant::now().checked_add(d));
@@ -320,9 +421,17 @@ pub(super) fn check(s: &mut Session, p: &Value) -> Result<Value> {
         }
     };
     let mut sampled_directions: Vec<Vec<Option<Vec3>>> = Vec::new();
+    // A flat cable's face normals at every pose, where its anchors' parts turn them.
+    let ribbon = saved.and_then(|route| route.section.map(|section| (route, section)));
+    let mut sampled_normals: Vec<Vec<Option<Vec3>>> = Vec::new();
     let count = saved.map_or(anchored.len(), |route| route.anchors.len());
-    let (default, given, mut plan) = super::motion_plan(s, p, cmd)?;
-    let n = super::sample_count(p, default.min(super::MAX_TRACE), super::MAX_TRACE, cmd)?;
+    let (n, mut motion) = if params.current_pose {
+        (1, None)
+    } else {
+        let (default, given, plan) = super::motion_plan(s, p, cmd)?;
+        let n = super::sample_count(p, default.min(super::MAX_TRACE), super::MAX_TRACE, cmd)?;
+        (n, Some((given, plan)))
+    };
     let mut sampled = Vec::with_capacity(n);
     let mut stop = (None, Value::Null, Value::Null);
     let mut clearance_best: Option<(usize, String, [f64; 3], f64)> = None;
@@ -335,20 +444,60 @@ pub(super) fn check(s: &mut Session, p: &Value) -> Result<Value> {
     let mut solved_frames: Vec<Vec<solidcraft_doc::Mat>> = Vec::new();
     let mut solved_requested: Vec<Vec<(u64, Vec<f64>)>> = Vec::new();
     let mut solved_reached: Vec<Vec<(u64, Vec<f64>)>> = Vec::new();
+    // The wall where each reached pose leaves its part, when one was given.
+    let mut wall_poses: Vec<Option<Wall>> = Vec::new();
     for k in 0..n {
-        let want = plan(&mut t, k, n)?;
-        let (r, _) = super::drive_with_contact(&mut t, &want, &given)?;
+        // A current-pose check reads the placed parts directly. Even an empty drive
+        // would solve the joints again and could move them before the measurement.
+        let (want, r) = if let Some((given, plan)) = &mut motion {
+            let want = plan(&mut t, k, n)?;
+            let (r, _) = super::drive_with_contact(&mut t, &want, given)?;
+            (want, r)
+        } else {
+            (Vec::new(), Value::Null)
+        };
         if let Some((targets, _, _)) = &solved_targets {
             solved_requested.push(want.iter().map(|(joint, values)| (*joint, values.clone())).collect());
             let placed = crate::cmd::joints::active_joint_values(&t.doc);
             solved_reached.push(want.iter().map(|(joint, _)| (*joint, placed.get(joint).cloned().unwrap_or_default())).collect());
-            solved_frames.push(targets.iter().map(|b| super::contact_sweep::path_frame(&t.doc, &b.path, &b.offset)).collect::<Result<Vec<_>>>()?);
+            // One walk down each occurrence path a pose: the bodies of a part share it, and only
+            // their offsets differ.
+            let mut walked: HashMap<&[u64], solidcraft_doc::Mat> = HashMap::new();
+            let mut frames = Vec::with_capacity(targets.len());
+            for b in targets {
+                let placed = match walked.get(b.path.as_slice()) {
+                    Some(m) => *m,
+                    None => {
+                        let m = super::contact_sweep::path_frame(&t.doc, &b.path, &solidcraft_doc::IDENTITY)?;
+                        walked.insert(b.path.as_slice(), m);
+                        m
+                    }
+                };
+                frames.push(solidcraft_doc::mat_mul(&placed, &b.offset));
+            }
+            solved_frames.push(frames);
         }
         let at = match saved {
             Some(route) if model_keys => saved_points(&t, route)?,
             Some(route) => route.anchors.iter().map(|a| world_point(&t, &a.occurrence, a.point, cmd)).collect::<Result<Vec<_>>>()?,
             None => anchored.iter().map(|(path, local)| world_point(&t, path, *local, cmd)).collect::<Result<Vec<_>>>()?,
         };
+        match &wall_anchor {
+            Some(WallAnchor::Plane { path, point, normal }) => {
+                let m = super::path_world(&t, path, cmd)?;
+                wall_poses.push(Some(Wall::Plane { point: solidcraft_doc::apply_point(&m, *point), normal: super::routes::turned(&m, *normal) }));
+            }
+            Some(WallAnchor::Cylinder { path, origin, axis, radius }) => {
+                let m = super::path_world(&t, path, cmd)?;
+                let axis = super::routes::turned(&m, *axis);
+                wall_poses.push(Some(Wall::Cylinder {
+                    origin: solidcraft_doc::apply_point(&m, *origin),
+                    axis: solidcraft_feature_route::shape::unit_direction(axis).unwrap_or(Vec3::new(0.0, 0.0, 1.0)),
+                    radius: *radius,
+                }));
+            }
+            None => {}
+        }
         if let Some(clearance) = &clearance
             && clearance_stop.is_none()
         {
@@ -382,6 +531,14 @@ pub(super) fn check(s: &mut Session, p: &Value) -> Result<Value> {
                 .collect::<Result<Vec<_>>>()?;
             sampled_directions.push(directions);
         }
+        if let Some((route, _)) = ribbon {
+            let normals = route
+                .anchors
+                .iter()
+                .map(|a| a.normal.map(|n| super::path_world(&t, &a.occurrence, cmd).map(|m| super::routes::turned(&m, n))).transpose())
+                .collect::<Result<Vec<_>>>()?;
+            sampled_normals.push(normals);
+        }
         sampled.push(at);
         if r["stopped_by_loop"].is_object() || r["stopped_by_contact"].is_object() {
             stop = (Some(k), r["stopped_by_loop"].clone(), r["stopped_by_contact"].clone());
@@ -392,10 +549,17 @@ pub(super) fn check(s: &mut Session, p: &Value) -> Result<Value> {
     let stopped_by_loop: Option<LoopStop> = serde_json::from_value(stop.1).map_err(|e| bad(cmd, e.to_string()))?;
     let stopped_by_contact: Option<ContactStop> = serde_json::from_value(stop.2).map_err(|e| bad(cmd, e.to_string()))?;
     let measured = measure(&sampled, &radii, cut_length).ok_or_else(|| bad(cmd, "the motion took no samples"))?;
-    let turns = measured
+    // A bend tighter than half the cable's outside diameter would fold its inner side on itself
+    // (#32658): flagged wherever the diameter is known, the call's or the saved route's. A turn
+    // whose arc at the anchor's radius is shorter than this is straight: anchors in line give a
+    // turn of rounding noise, not a bend (mm).
+    const STRAIGHT_ARC_MM: f64 = 1e-6;
+    let half_od = explicit_od.or(saved.and_then(|route| route.od)).map(|od| od / 2.0);
+    let turns: Vec<RouteTurn> = measured
         .turns
         .into_iter()
         .map(|turn| RouteTurn {
+            folds: turn.arc_mm.is_some_and(|arc| arc > STRAIGHT_ARC_MM) && matches!((turn.radius_mm, half_od), (Some(r), Some(half)) if r < half),
             anchor: turn.anchor,
             max_deg: turn.max_deg,
             at_sample: turn.at_sample,
@@ -404,6 +568,7 @@ pub(super) fn check(s: &mut Session, p: &Value) -> Result<Value> {
             bulge_mm: turn.bulge_mm,
         })
         .collect();
+    let folding: Vec<usize> = turns.iter().filter(|t| t.folds).map(|t| t.anchor).collect();
 
     // The shapes the motion's poses solve: the reply's `shape` block, and the same solved shapes
     // for the overlap check, so both speak about one cable a pose.
@@ -424,11 +589,33 @@ pub(super) fn check(s: &mut Session, p: &Value) -> Result<Value> {
                 explicit_od.or(saved.and_then(|r| r.od)),
                 accepted_seed.as_ref(),
                 followed_accepted,
+                &wall_poses,
                 cmd,
             )?;
             (Some(shape), Some(solved))
         }
         None => (None, None),
+    };
+    let rounded_samples =
+        (!corners.is_empty()).then(|| rounded(&sampled, &corners).ok_or_else(|| bad(cmd, "the motion took no samples"))).transpose()?;
+    // The cable along the path the route lays at each pose: the solved shape with lengths, the
+    // rounded centreline with `round` corners, or else the polyline, which is then the path.
+    let routed_mm: Vec<Option<f64>> = match (solved_at.as_deref(), rounded_samples.as_deref()) {
+        (Some(solved), _) => solved
+            .iter()
+            .map(|pose| match pose {
+                PoseSolved::Leaned { shape, .. } => Some(shape.length_mm()),
+                PoseSolved::Failed(_) | PoseSolved::Refused(_) => None,
+            })
+            .collect(),
+        (None, Some(samples)) => samples
+            .iter()
+            .map(|sample| match sample.outcome {
+                RoundedOutcome::Fits(length_mm) => Some(length_mm),
+                _ => None,
+            })
+            .collect(),
+        (None, None) => measured.lengths_mm.iter().copied().map(Some).collect(),
     };
     let solved_interference = match (&solved_targets, solved_at.as_deref()) {
         (Some((targets, od, deadline)), Some(solved)) => {
@@ -443,6 +630,7 @@ pub(super) fn check(s: &mut Session, p: &Value) -> Result<Value> {
             anchors: count,
             samples: sampled.len(),
             lengths_mm: measured.lengths_mm,
+            routed_mm,
             length: RouteLength { min_mm: measured.min_mm, max_mm: measured.max_mm, swing_mm: measured.swing_mm },
             worst: RoutePose { sample: measured.longest_sample, length_mm: measured.max_mm },
             shortest: RoutePose { sample: measured.shortest_sample, length_mm: measured.min_mm },
@@ -452,12 +640,7 @@ pub(super) fn check(s: &mut Session, p: &Value) -> Result<Value> {
             stopped_by_contact,
             excess_mm: measured.excess_mm,
             slack_loop: measured.slack_loop.map(|slack| RouteSlackLoop { span: slack.span, at_sample: slack.at_sample, depth_mm: slack.depth_mm }),
-            rounded: (!corners.is_empty())
-                .then(|| {
-                    let samples = rounded(&sampled, &corners).ok_or_else(|| bad(cmd, "the motion took no samples"))?;
-                    rounded_reply(samples, &corners)
-                })
-                .transpose()?,
+            rounded: rounded_samples.map(|samples| rounded_reply(samples, &corners, &folding, half_od)).transpose()?,
             clearance: clearance.is_some().then(|| RouteClearance {
                 min_mm: clearance_best.as_ref().map(|&(_, _, _, gap)| gap),
                 at_sample: clearance_best.as_ref().map(|&(sample, _, _, _)| sample),
@@ -467,13 +650,24 @@ pub(super) fn check(s: &mut Session, p: &Value) -> Result<Value> {
             }),
             shape,
             solved_interference,
+            ribbon: ribbon.map(|(_, section)| ribbon_reply(section, &sampled, &sampled_normals, &corners)),
             param_warnings: Vec::new(),
         },
     )
 }
 
+/// One pose's solve: the shape (free, or leaning on the wall), why it failed, or why the wall
+/// could not be held.
+enum PoseSolved {
+    Leaned { shape: Shape, contact: Option<WallContact> },
+    Failed(ShapeError),
+    Refused(&'static str),
+}
+
 /// The cable's shape at every sampled pose, each solved from the one before, and what its
-/// bends come to over the motion.
+/// bends come to over the motion. With a wall, each pose solves leaning on it where the pose
+/// leaves the wall's part.
+#[allow(clippy::too_many_arguments)]
 fn shapes(
     sampled: &[Vec<Vec3>],
     directions: &[Vec<Option<Vec3>>],
@@ -483,8 +677,9 @@ fn shapes(
     od: Option<f64>,
     initial: Option<&Shape>,
     followed_accepted: Option<bool>,
+    walls: &[Option<Wall>],
     cmd: &str,
-) -> Result<(RouteShape, Vec<std::result::Result<Shape, ShapeError>>)> {
+) -> Result<(RouteShape, Vec<PoseSolved>)> {
     let world = |v: Vec3| [v.x, v.y, v.z];
     // The last pose that solved: the next pose is seeded from it, over any that failed between,
     // as the loop follows one cable. The chain starts from the accepted installation where the
@@ -495,6 +690,7 @@ fn shapes(
     let mut tightest: Option<RouteBend> = None;
     let mut below = 0;
     let mut contact: Option<RouteSelfContact> = None;
+    let mut wall_samples: Option<Vec<RouteWallSample>> = walls.first().is_some_and(Option::is_some).then(Vec::new);
     for (sample, (points, dirs)) in sampled.iter().zip(directions).enumerate() {
         let anchors: Vec<ShapeAnchor> = points
             .iter()
@@ -502,8 +698,20 @@ fn shapes(
             .zip(flags)
             .map(|((&point, &direction), &(_, slides))| ShapeAnchor { point, hold: if slides { Hold::Sliding } else { Hold::Tied }, direction })
             .collect();
-        match shape(&anchors, lengths, seed.as_ref(), ShapeOptions::default()) {
-            Ok(solved) => {
+        let solved = match walls.get(sample).filter(|w| w.is_some()) {
+            Some(Some(wall)) => match shape_with_wall(&anchors, lengths, seed.as_ref(), wall, ShapeOptions::default()) {
+                Ok(leaned) => PoseSolved::Leaned { shape: leaned.shape, contact: leaned.contact },
+                Err(WallError::Free(e)) => PoseSolved::Failed(e),
+                Err(WallError::Unsupported(why)) => PoseSolved::Refused(why),
+                Err(WallError::Unsettled { iterations, residual_mm }) => PoseSolved::Failed(ShapeError::Unsettled { iterations, residual_mm }),
+            },
+            _ => match shape(&anchors, lengths, seed.as_ref(), ShapeOptions::default()) {
+                Ok(shape) => PoseSolved::Leaned { shape, contact: None },
+                Err(e) => PoseSolved::Failed(e),
+            },
+        };
+        match solved {
+            PoseSolved::Leaned { shape: solved, contact: touch } => {
                 let bend = solved.tightest();
                 if let Some(bend) = &bend {
                     if radius.is_some_and(|r| bend.radius_mm < r) {
@@ -519,10 +727,19 @@ fn shapes(
                     contact = Some(RouteSelfContact { sample, distance_mm: touch.distance_mm, at: world(touch.at) });
                 }
                 samples.push(RouteShapeSample::Solved { sample, tightest_mm: bend.map(|b| b.radius_mm) });
+                if let Some(wall_samples) = &mut wall_samples {
+                    wall_samples.push(match touch {
+                        Some(touch) => {
+                            let bend = solved.bends().into_iter().find(|b| b.span == touch.span && b.node == touch.node).map(|b| b.radius_mm);
+                            RouteWallSample::Contact { sample, at: world(touch.at), bend_mm: bend }
+                        }
+                        None => RouteWallSample::Free { sample },
+                    });
+                }
                 seed = Some(solved.clone());
-                solved_at.push(Ok(solved));
+                solved_at.push(PoseSolved::Leaned { shape: solved, contact: touch });
             }
-            Err(e) => {
+            PoseSolved::Failed(e) => {
                 let entry = match &e {
                     ShapeError::TooShort { first, last, deficit_mm } => {
                         RouteShapeSample::TooShort { sample, first: *first, last: *last, deficit_mm: *deficit_mm }
@@ -532,11 +749,31 @@ fn shapes(
                     ShapeError::Invalid(why) => return Err(bad(cmd, *why)),
                 };
                 samples.push(entry);
-                solved_at.push(Err(e));
+                if let Some(wall_samples) = &mut wall_samples {
+                    wall_samples.push(RouteWallSample::NotSolved { sample });
+                }
+                solved_at.push(PoseSolved::Failed(e));
+            }
+            PoseSolved::Refused(why) => {
+                samples.push(RouteShapeSample::WallRefused { sample, reason: why.into() });
+                if let Some(wall_samples) = &mut wall_samples {
+                    wall_samples.push(RouteWallSample::Unsupported { sample, reason: why.into() });
+                }
+                solved_at.push(PoseSolved::Refused(why));
             }
         }
     }
-    Ok((RouteShape { samples, tightest, poses_below_radius: radius.map(|_| below), self_contact: od.map(|_| contact), followed_accepted }, solved_at))
+    Ok((
+        RouteShape {
+            samples,
+            tightest,
+            poses_below_radius: radius.map(|_| below),
+            self_contact: od.map(|_| contact),
+            followed_accepted,
+            wall: wall_samples,
+        },
+        solved_at,
+    ))
 }
 
 /// Why no cable body stands at a pose, from the shape that did not solve. The same failure is in
@@ -569,7 +806,7 @@ fn unbuilt_reason(e: &ShapeError) -> String {
 /// when the budget runs out.
 #[allow(clippy::too_many_arguments)]
 fn solved_interference(
-    solved_at: &[std::result::Result<Shape, ShapeError>],
+    solved_at: &[PoseSolved],
     targets: &[super::contact_sweep::AgainstBody],
     frames: &[Vec<solidcraft_doc::Mat>],
     requested: &[Vec<(u64, Vec<f64>)>],
@@ -585,6 +822,7 @@ fn solved_interference(
     let mut decided = 0usize;
     let mut undecided = 0usize;
     let mut queries = 0usize;
+    let max_queries = MIN_SOLVED_QUERIES.max(targets.len().saturating_mul(SOLVED_QUERIES_PER_BODY));
     for (sample, solved) in solved_at.iter().enumerate() {
         let as_values = |list: &[Vec<(u64, Vec<f64>)>]| {
             list.get(sample)
@@ -595,14 +833,14 @@ fn solved_interference(
         let reached = as_values(reached);
         // The budget is looked at before the body is built: past it, no pose pays for a sweep
         // whose pairs cannot be queried anyway.
-        let budget_out = queries >= MAX_SOLVED_QUERIES || deadline.is_some_and(|d| web_time::Instant::now() >= d);
+        let budget_out = queries >= max_queries || deadline.is_some_and(|d| web_time::Instant::now() >= d);
         // One swept body a pose: every part's verdict reads the same cable `shape` reports.
         let mut unbuilt = None;
         let body = if budget_out {
             None
         } else {
             match solved {
-                Ok(shape) => match shape.arcs(SWEEP_ARC_TURN) {
+                PoseSolved::Leaned { shape, .. } => match shape.arcs(SWEEP_ARC_TURN) {
                     Some(segs) => match solidcraft_doc::swept_cable_body(od / 2.0, &segs) {
                         Ok(body) => Some(body),
                         Err(e) => {
@@ -615,8 +853,12 @@ fn solved_interference(
                         None
                     }
                 },
-                Err(e) => {
+                PoseSolved::Failed(e) => {
                     unbuilt = Some(unbuilt_reason(e));
+                    None
+                }
+                PoseSolved::Refused(why) => {
+                    unbuilt = Some((*why).into());
                     None
                 }
             }
@@ -668,7 +910,7 @@ fn solved_interference(
                 decided += 1;
                 continue;
             }
-            if queries >= MAX_SOLVED_QUERIES || deadline.is_some_and(|d| web_time::Instant::now() >= d) {
+            if queries >= max_queries || deadline.is_some_and(|d| web_time::Instant::now() >= d) {
                 parts.push(RouteSolvedVerdict {
                     part: target.name.clone(),
                     body: target.body_name.clone(),
@@ -762,14 +1004,90 @@ fn world_point(t: &Session, path: &[u64], local: Vec3, cmd: &str) -> Result<Vec3
     point.is_finite().then_some(point).ok_or_else(|| bad(cmd, "an anchor's world point is not finite"))
 }
 
+/// A flat cable's face may lean this far from a corner's bend plane, degrees, before the bend is
+/// called edgewise: a ribbon takes that much by flexing, not creasing.
+const EDGEWISE_DEG: f64 = 1.0;
+
+/// How a flat cable lies along its route at every pose sampled: each rounded corner's bend at the
+/// pose it leans most from a flat one, each twist at the pose it is fastest, and the poses where
+/// it could not be laid.
+fn ribbon_reply(section: RouteSection, sampled: &[Vec<Vec3>], normals: &[Vec<Option<Vec3>>], corners: &[(usize, f64)]) -> RouteRibbon {
+    let RouteSection::Ribbon { width, thickness } = section;
+    let mut bends: Vec<RouteRibbonBend> = Vec::new();
+    let mut twists: Vec<RouteRibbonTwist> = Vec::new();
+    let mut unlaid = Vec::new();
+    for (sample, (pose, normals)) in sampled.iter().zip(normals).enumerate() {
+        let laid = match solidcraft_feature_route::laid_ribbon(pose, corners, normals) {
+            Ok(laid) => laid,
+            Err(e) => {
+                let reason = match e {
+                    RibbonLaidError::Laid(LaidError::Sharp { corner }) => format!("the route turns at anchor {corner} without rounding it"),
+                    RibbonLaidError::Laid(_) => "the route's rounded corners do not fit on its spans".to_string(),
+                    RibbonLaidError::Unheld => "nothing holds the ribbon's face: give an anchor its `normal`, or round a corner".to_string(),
+                    RibbonLaidError::AlongPath { anchor } => format!("anchor {anchor}'s `normal` runs along the route"),
+                    RibbonLaidError::Conflicting { anchor } => {
+                        format!("anchor {anchor}'s `normal` holds the face another way than the anchor at the same place before it")
+                    }
+                };
+                unlaid.push(RouteRibbonUnlaid { sample, reason });
+                continue;
+            }
+        };
+        for bend in &laid.lay.bends {
+            let Some(&(_, anchor)) = laid.arcs.iter().find(|&&(span, _)| span == bend.span) else { continue };
+            let edgewise_deg = bend.edgewise.to_degrees();
+            let at = RouteRibbonBend {
+                anchor,
+                radius_mm: bend.radius,
+                edgewise_deg,
+                edgewise: edgewise_deg > EDGEWISE_DEG,
+                folds: bend.radius < thickness / 2.0,
+                at_sample: sample,
+            };
+            match bends.iter_mut().find(|b| b.anchor == anchor) {
+                Some(worst) if worst.edgewise_deg >= edgewise_deg => {}
+                Some(worst) => *worst = at,
+                None => bends.push(at),
+            }
+        }
+        for twist in &laid.lay.twists {
+            let (Some(&from_anchor), Some(&to_anchor)) = (laid.holds.get(twist.from), laid.holds.get(twist.to)) else { continue };
+            let twist_deg = twist.angle.to_degrees();
+            let deg_per_mm = if twist.length > 0.0 { twist_deg.abs() / twist.length } else { 0.0 };
+            let at = RouteRibbonTwist { from_anchor, to_anchor, twist_deg, length_mm: twist.length, deg_per_mm, at_sample: sample };
+            match twists.iter_mut().find(|t| t.from_anchor == from_anchor && t.to_anchor == to_anchor) {
+                Some(worst) if worst.deg_per_mm >= deg_per_mm => {}
+                Some(worst) => *worst = at,
+                None => twists.push(at),
+            }
+        }
+    }
+    bends.sort_by_key(|b| b.anchor);
+    RouteRibbon {
+        width_mm: width,
+        thickness_mm: thickness,
+        edgewise: bends.iter().any(|b| b.edgewise),
+        max_deg_per_mm: (unlaid.len() < sampled.len()).then(|| twists.iter().map(|t| t.deg_per_mm).fold(0.0, f64::max)),
+        bends,
+        twists,
+        unlaid,
+    }
+}
+
 /// The reply's `rounded` block: the feature crate's per-pose outcomes in the schema's words,
-/// and the length envelope over the poses where the arcs fit.
-fn rounded_reply(samples: Vec<RoundedSample>, corners: &[(usize, f64)]) -> Result<RouteRounded> {
+/// and the length envelope over the poses where the arcs fit. Where the arcs fit but a rounded
+/// corner is one of `folding` (its turn folds the cable: tighter than half its outside diameter,
+/// `half_od`, #32658), the pose is `folds`, not `fits`, and has no length.
+fn rounded_reply(samples: Vec<RoundedSample>, corners: &[(usize, f64)], folding: &[usize], half_od: Option<f64>) -> Result<RouteRounded> {
+    let folds = corners.iter().find(|(anchor, _)| folding.contains(anchor)).copied().zip(half_od);
     let mut out = Vec::with_capacity(samples.len());
     let mut lengths = Vec::with_capacity(samples.len());
     for sample in samples {
         let at = sample.sample;
         match sample.outcome {
+            RoundedOutcome::Fits(_) if let Some(((corner, radius_mm), half)) = folds => {
+                out.push(RouteRoundedSample::Folds { sample: at, corner, radius_mm, min_radius_mm: half });
+            }
             RoundedOutcome::Fits(length_mm) => {
                 lengths.push(length_mm);
                 out.push(RouteRoundedSample::Fits { sample: at, length_mm });

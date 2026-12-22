@@ -8,11 +8,19 @@ use super::{WeldStatus, follow_document, follow_picks, follow_weld, size_that_fi
 use crate::weld::{WeldPick, WeldRecord, WeldSettings};
 use crate::weld_build::WeldBuildRefusal;
 use crate::weld_fusion::FusionRefusal;
-use crate::weld_motion_tests::{UP, face_at};
 use crate::weld_seam::SeamRefusal;
 use crate::weld_spot::SpotRefusal;
 use crate::weld_stake::StakeRefusal;
 use crate::{Model, ModelBody, ModelState};
+
+const UP: [f64; 3] = [0.0, 0.0, 1.0];
+
+/// The record face of `b` that is a plane square to `n` through `p`.
+fn face_at(b: &solidcraft_kernel::Body, n: [f64; 3], p: [f64; 3]) -> usize {
+    (0..b.face_count())
+        .find(|&f| b.face_square_level(f, n.into(), p.into()).unwrap().is_some_and(|l| l.level.abs() < 1e-9))
+        .unwrap_or_else(|| panic!("no face square to {n:?} through {p:?}"))
+}
 
 /// The design of `features`, evaluated.
 fn evaluated(features: Vec<Value>) -> Model {
@@ -52,7 +60,8 @@ fn face(part: &ModelBody, index: usize, p: [f64; 3]) -> WeldPick {
 
 /// `s` saved as a weld and read back.
 fn saved(s: WeldSettings) -> WeldSettings {
-    let record = WeldRecord { id: 1, number: 1, label: None, settings: s, symbol: None, symbol_place: None };
+    let record =
+        WeldRecord { id: 1, number: 1, label: None, settings: s, symbol: None, symbol_place: None, suppressed: false, symbol_deleted: false };
     serde_json::from_value::<WeldRecord>(serde_json::to_value(&record).unwrap()).unwrap().settings
 }
 
@@ -465,6 +474,8 @@ fn a_face_or_layer_refused_names_the_height_or_thickness_that_fits() {
     assert_eq!(size_that_fits(&WeldBuildRefusal::Groove(groove(None))), None);
     // surfacing laid as one layer: the thickness of all the layers is the weld's `t`
     assert_eq!(size_that_fits(&WeldBuildRefusal::Surfacing(SurfacingRefusal::TooThick { fits: 2.5 })), Some(("t", 2.5)));
+    // a fillet's leg or throat running off its face (FG11): that size's own key
+    assert_eq!(size_that_fits(&WeldBuildRefusal::TooLarge { key: "z", asked: 15.0, fits: 7.8 }), Some(("z", 7.8)));
 }
 
 /// A design of `features`, rolled back at `marker`, with a weld of each of `welds` (ids 1, 2, …),
@@ -473,7 +484,16 @@ fn design(features: Vec<Value>, marker: Option<usize>, welds: Vec<WeldSettings>)
     let welds = welds
         .into_iter()
         .zip(1u32..)
-        .map(|(settings, n)| WeldRecord { id: u64::from(n), number: n, label: None, settings, symbol: None, symbol_place: None })
+        .map(|(settings, n)| WeldRecord {
+            id: u64::from(n),
+            number: n,
+            label: None,
+            settings,
+            symbol: None,
+            symbol_place: None,
+            suppressed: false,
+            symbol_deleted: false,
+        })
         .collect();
     let doc = crate::Document { features: serde_json::from_value(Value::Array(features)).unwrap(), marker, welds, ..crate::Document::default() };
     let doc = crate::format::read(&doc.to_json()).unwrap();
@@ -716,51 +736,4 @@ fn a_butt_weld_round_two_tubes_whose_face_is_too_high_names_the_height_that_fits
     // and that height builds
     let (_, bodies) = built(&butt(fits), &st);
     assert!(!bodies.is_empty());
-}
-
-#[test]
-fn a_built_weld_s_beads_are_bodies_of_the_final_state() {
-    // #15131: the tee's fillet weld is a body of the model after every feature, in the bead colour,
-    // named after the weld; a weld that does not build adds nothing, and an unchanged weld is
-    // not built again
-    let features = tee(0.0, 60.0);
-    let mut doc = crate::Document { features: serde_json::from_value(Value::Array(features)).unwrap(), ..crate::Document::default() };
-    doc = crate::format::read(&doc.to_json()).unwrap();
-    let mut model = Model::new();
-    model.evaluate(&doc);
-    let st = model.state();
-    assert_eq!(st.bodies.len(), 2);
-    let weld = fillet(&st, 0.0);
-    doc.welds = vec![WeldRecord { id: 3, number: 1, label: None, settings: weld.clone(), symbol: None, symbol_place: None }];
-    model.lay_weld_beads(&doc);
-    let welded = model.state();
-    assert_eq!(welded.bodies.len(), 3);
-    let bead = &welded.bodies[2];
-    assert_eq!((bead.name.as_str(), bead.feature), ("W1 bead", 3));
-    assert_eq!(bead.body.color(), Some(crate::weld_beads::BEAD_COLOR));
-    // the bead is the weld's own body: the builder's, as weld.status builds it
-    let (_, built) = built(&weld, &st);
-    let volume = |b: &solidcraft_kernel::Body| b.volume_at(1e-6).unwrap();
-    assert!((volume(&bead.body) - volume(&built[0])).abs() < 1e-6 * volume(&built[0]));
-    // the timeline's own state is left as it was: no feature reads a bead
-    assert_eq!(model.results.last().unwrap().state.bodies.len(), 2);
-    // laid again on the same model and welds: the same state, nothing built
-    model.lay_weld_beads(&doc);
-    assert!(std::sync::Arc::ptr_eq(&welded, &model.state()));
-    // evaluated again with the timeline unchanged: the weld's parts are the same, its bead kept
-    model.evaluate(&doc);
-    let again = model.state();
-    assert_eq!(again.bodies[2].body.solid_id(), bead.body.solid_id());
-    // a label names the bead
-    doc.welds[0].label = Some("Rail".into());
-    model.lay_weld_beads(&doc);
-    assert_eq!(model.state().bodies[2].name, "Rail bead");
-    // a weld too large for its joint builds nothing: no bead
-    doc.welds[0].settings.size.insert("z".into(), 500.0);
-    model.lay_weld_beads(&doc);
-    assert_eq!(model.state().bodies.len(), 2);
-    // no welds: the timeline's state itself
-    doc.welds.clear();
-    model.lay_weld_beads(&doc);
-    assert!(std::sync::Arc::ptr_eq(&model.state(), &model.results.last().unwrap().state));
 }

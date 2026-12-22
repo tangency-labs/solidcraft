@@ -138,7 +138,7 @@ use crate::geom::vector3d::{Point3, Vec3};
 use crate::math::{min2, EFF_ZERO, EFF_ZERO_SQ, EFF_ZERO_SQRT, PI};
 use crate::nurbs::basis_basic::reparam;
 use crate::nurbs::crv_basic::{ConicType, Curve};
-use crate::nurbs::crv_common::{circ_arc, quadratic_arc_min_arcs, Arc, DEFAULT_ANGLE_TOL};
+use crate::nurbs::crv_common::{circ_arc_tol, quadratic_arc_min_arcs, Arc, DEFAULT_ANGLE_TOL};
 use crate::nurbs::crv_nurb::{line_from_pt_and_vector, Projection};
 use crate::nurbs::geom::Interval;
 use crate::nurbs::iges::{iges_126_curve, Entity126};
@@ -1276,9 +1276,17 @@ impl BSplineCurve {
     /// The point and derivatives `0..=num_derivs` at `t` (`Evaluate`), from the left
     /// (`from_left`) or right at a knot. Outside the natural interval `t` is clamped
     /// unless out-of-bounds evaluation is enabled. With `non_zero_tangents` (default
-    /// `FALSE` in `SmBSplineCurve.h`, `TRUE` in `SmCurve.h`) a first derivative shorter than `1.1 * SM_EFF_ZERO * (1 +
-    /// max|P|)` is replaced by the second derivative scaled to that length (negated
-    /// past the middle of the interval).
+    /// `FALSE` in `SmBSplineCurve.h`, `TRUE` in `SmCurve.h`) a first derivative shorter than
+    /// `1.1 * SM_EFF_ZERO * (1 + max|P|)` is replaced by the direction the curve has there,
+    /// scaled to that length: its first longer derivative, of order `k`, where the curve
+    /// leaves the point, and that with the sign `(-1)^(k + 1)` where it arrives. Which of
+    /// the two goes by the piece the derivatives are of: the one ending at `t`
+    /// ([`Side::Right`], `from_left == false`) arrives, the one starting there
+    /// ([`Side::Left`], `from_left == true`) leaves; the start of the curve always leaves
+    /// and its end always arrives. Derivatives past order `GW_MAX_DERIV` (5) are not read,
+    /// so a curve whose first five are all zero there keeps its zero. Upstream took the
+    /// second derivative only, negated past the middle of the interval, and only when two
+    /// derivatives were asked for (#33566).
     ///
     /// # Errors
     ///
@@ -1348,38 +1356,49 @@ impl BSplineCurve {
         let side = if from_left { Side::Left } else { Side::Right };
         crv_derivs_into(cur, t, side, out).map_err(SolidError::nurbs_routine(OP_EVAL))?;
 
-        // When asked, find a direction for zero-length first derivatives from the
-        // 2nd derivative value.
+        // When asked, find a direction for a zero-length first derivative from the first
+        // derivative after it that is not zero.
         if non_zero_tangents {
             let p0 = out.first().copied().unwrap_or(Vec3::UNDEF);
             let scaled_zero = EFF_ZERO * (1.0 + p0.max_dimension());
             let new_len = 1.1 * scaled_zero;
 
             let d1 = out.get(1).copied().unwrap_or(Vec3::UNDEF);
-            if num_derivs >= 1 && d1.length_squared() < new_len * new_len {
-                if num_derivs < 2 {
-                    // recurse so the next section sets the 1st derivative; the call
-                    // takes the `SmBSplineCurve.h` default `bNonZeroTangents = FALSE`,
-                    // so it returns the exact (zero) first derivative
-                    let vals = self
-                        .evaluate(t, 2, from_left, false)
-                        .unwrap_or_else(|_| vec![Vec3::UNDEF; 3]);
-                    if let (Some(slot), Some(&v)) = (out.get_mut(1), vals.get(1)) {
-                        *slot = v;
-                    }
+            if d1.length_squared() < new_len * new_len {
+                // The exact derivatives past those asked for: a polynomial piece has none
+                // after its degree. Without them the first derivative stays as it is.
+                let top = if cur.is_rational() {
+                    MAX_DERIV
                 } else {
-                    let d2 = out.get(2).copied().unwrap_or(Vec3::UNDEF);
-                    let len = d2.length();
-                    if len > new_len {
-                        let mut d1 = (new_len / len) * d2;
-                        // at the 'top' of the domain the degenerate derivative is
-                        // shrinking, so it points against the 2nd derivative
-                        if t > self.natural_interval().mid() {
-                            d1 *= -1.0;
-                        }
-                        if let Some(slot) = out.get_mut(1) {
-                            *slot = d1;
-                        }
+                    cur.degree().min(MAX_DERIV)
+                };
+                let mut more = [Vec3::ZERO; MAX_DERIV + 1];
+                let exact: &[Vec3] = if num_derivs >= top {
+                    out
+                } else {
+                    let filled = more
+                        .get_mut(..=top)
+                        .is_some_and(|slots| crv_derivs_into(cur, t, side, slots).is_ok());
+                    more.get(..=top).filter(|_| filled).unwrap_or(&[])
+                };
+                // Near the point the curve runs along its first non-zero derivative, of
+                // order k, times (u - t)^k: it leaves along it, and arrives along it for
+                // an odd k, against it for an even one. The direction is that of the piece
+                // the derivatives are of: at a knot `Side::Right` is the piece ending
+                // there (arriving) and `Side::Left` the one starting there (leaving); off
+                // a knot the two are one piece and the side says which way is asked. An
+                // end of the curve has one side only.
+                let arriving = t >= um || (side == Side::Right && t > u0);
+                let found = exact
+                    .iter()
+                    .enumerate()
+                    .skip(2)
+                    .map(|(k, d)| (k, *d, d.length()))
+                    .find(|(_, _, len)| *len > new_len);
+                if let Some((k, d, len)) = found {
+                    let sign = if arriving && k % 2 == 0 { -1.0 } else { 1.0 };
+                    if let Some(slot) = out.get_mut(1) {
+                        *slot = (sign * new_len / len) * d;
                     }
                 }
             }
@@ -1913,6 +1932,36 @@ impl BSplineCurve {
         Self::create_circle_segment_min_arcs(dim, frame, radius, start_deg, end_deg, param, 0)
     }
 
+    /// [`BSplineCurve::create_circle_segment`] with an explicit closure angle tolerance in
+    /// degrees (passed to [`circ_arc_tol`]). Upstream's [`DEFAULT_ANGLE_TOL`] (`0.01` degrees)
+    /// snaps any sweep past `359.99` degrees closed onto its start control point; callers
+    /// building an explicit partial revolution pass [`crate::nurbs::crv_basic::CONIC_ANGLE_TOL_DEG`]
+    /// so near-full turns stay open (#30054).
+    ///
+    /// # Errors
+    ///
+    /// As [`BSplineCurve::create_circle_segment`].
+    pub(crate) fn create_circle_segment_tol(
+        dim: u64,
+        frame: &Axis2Placement,
+        radius: f64,
+        start_deg: f64,
+        end_deg: f64,
+        param: NurbCircleParam,
+        angle_tol_deg: f64,
+    ) -> Result<Self> {
+        Self::create_circle_segment_with(
+            dim,
+            frame,
+            radius,
+            start_deg,
+            end_deg,
+            param,
+            0,
+            angle_tol_deg,
+        )
+    }
+
     /// [`BSplineCurve::create_circle_segment`] whose quadratic form is split into at
     /// least `min_arcs` equal arcs (at most four; `0` is upstream's count from the
     /// sweep). Not upstream: an exact circular fillet's sections take one arc count
@@ -1929,6 +1978,29 @@ impl BSplineCurve {
         end_deg: f64,
         param: NurbCircleParam,
         min_arcs: usize,
+    ) -> Result<Self> {
+        Self::create_circle_segment_with(
+            dim,
+            frame,
+            radius,
+            start_deg,
+            end_deg,
+            param,
+            min_arcs,
+            DEFAULT_ANGLE_TOL,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn create_circle_segment_with(
+        dim: u64,
+        frame: &Axis2Placement,
+        radius: f64,
+        start_deg: f64,
+        end_deg: f64,
+        param: NurbCircleParam,
+        min_arcs: usize,
+        angle_tol_deg: f64,
     ) -> Result<Self> {
         // check input
         check(radius >= EFF_ZERO, OP_CIRCLE, "radius below SM_EFF_ZERO")?;
@@ -1962,9 +2034,9 @@ impl BSplineCurve {
             end: end_deg,
         };
         let made = if min_arcs > 0 && ctp == ConicType::Quadratic {
-            quadratic_arc_min_arcs(&arc, DEFAULT_ANGLE_TOL, min_arcs)
+            quadratic_arc_min_arcs(&arc, angle_tol_deg, min_arcs)
         } else {
-            circ_arc(&arc, ctp)
+            circ_arc_tol(&arc, angle_tol_deg, ctp)
         };
         let mut cur = made.map_err(SolidError::nurbs_routine(OP_CIRCLE))?;
         if dim == 2 {
@@ -2476,11 +2548,67 @@ mod tests {
         );
         let exact = c.evaluate(0.0, 1, false, false).unwrap();
         assert_eq!(exact[1], Vec3::ZERO);
-        // One derivative: the recursion binds bNonZeroTangents = FALSE (as upstream).
-        let one = c.evaluate(0.0, 1, false, true).unwrap();
-        assert_eq!(one[1], Vec3::ZERO);
+        // The direction is the same however many derivatives are asked for (upstream gave
+        // zero with one), and from either side: only the right one exists at the start.
         let fixed = c.evaluate(0.0, 2, false, true).unwrap();
         assert!(fixed[1].length() > 0.0);
+        assert!(
+            fixed[1].x > 0.0 && fixed[1].x == fixed[1].y,
+            "{:?}",
+            fixed[1]
+        );
+        for from_left in [false, true] {
+            let one = c.evaluate(0.0, 1, from_left, true).unwrap();
+            assert_eq!(one[1], fixed[1]);
+        }
+    }
+
+    /// #33566: the cubic through (0,0) (1,1) (2,0) (2,0) (3,1) (4,0) with a double knot at
+    /// `k` has a cusp there (the repeated point), a zero first derivative from both sides.
+    /// With non-zero tangents asked it came back zero when one derivative was asked for, and
+    /// with two its sign went by the half of the interval `k` is in. The curve arrives along
+    /// (1, -1) and leaves along (1, 1), wherever the knot is and however many derivatives
+    /// are asked for. The direction goes with the piece the derivatives are of: `from_left`
+    /// is `Side::Left`, the span starting at the knot, so it is the leaving one.
+    #[test]
+    fn tangent_at_an_interior_cusp_is_the_way_the_curve_runs_on_each_side() {
+        let h = std::f64::consts::FRAC_1_SQRT_2;
+        for k in [0.25, 0.75] {
+            let pw = [
+                [0.0, 0.0],
+                [1.0, 1.0],
+                [2.0, 0.0],
+                [2.0, 0.0],
+                [3.0, 1.0],
+                [4.0, 0.0],
+            ]
+            .map(|[x, y]| CPoint::new(x, y, 0.0, NOW))
+            .to_vec();
+            let u = vec![0.0, 0.0, 0.0, 0.0, k, k, 1.0, 1.0, 1.0, 1.0];
+            let c = BSplineCurve::from_nurb(Curve::new(pw, 3, u).unwrap(), 3, false);
+            for num_derivs in 1..=3 {
+                for (from_left, want) in [(false, [h, -h]), (true, [h, h])] {
+                    let exact = c.evaluate(k, num_derivs, from_left, false).unwrap();
+                    assert_eq!(exact[1], Vec3::ZERO);
+                    let got = c.evaluate(k, num_derivs, from_left, true).unwrap();
+                    let dir = got[1] / got[1].length();
+                    assert!(
+                        (dir.x - want[0]).abs() < 1e-12
+                            && (dir.y - want[1]).abs() < 1e-12
+                            && dir.z == 0.0,
+                        "k {k}, {num_derivs} derivatives, from_left {from_left}: {:?}",
+                        got[1]
+                    );
+                    // the other derivatives are the exact ones
+                    assert_eq!(got[0], exact[0]);
+                    assert_eq!(got.get(2..), exact.get(2..));
+                    // and the curve does run that way just off the point
+                    let step = if from_left { 1e-3 } else { -1e-3 };
+                    let near = c.evaluate(k + step, 1, from_left, false).unwrap()[1];
+                    assert!(near.dot(got[1]) > 0.0, "{near:?} against {:?}", got[1]);
+                }
+            }
+        }
     }
 
     #[test]

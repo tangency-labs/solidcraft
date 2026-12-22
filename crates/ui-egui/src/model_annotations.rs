@@ -18,12 +18,14 @@
 
 use cad_geom::det::DetMath;
 use std::cell::RefCell;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use cad_values::{Vec2, Vec3};
 use egui::{Pos2, Rect, Stroke, pos2, vec2};
 use solidcraft_engine::doc::annotations::{AnnotationPlane, ModelControls};
 use solidcraft_engine::doc::drawing::dimension::Status;
+use solidcraft_engine::doc::ids::ObjectId;
+use solidcraft_engine::doc::{Document, ModelState};
 use solidcraft_engine::drawing_scene;
 use solidcraft_engine::geom::gdt::{self, Style};
 use solidcraft_engine::geom::prelude::*;
@@ -111,8 +113,8 @@ struct Worked {
 
 thread_local! {
     /// The annotations as last worked out, for the design and model state they were worked out
-    /// from (by identity).
-    static WORKED: RefCell<Option<(usize, usize, Arc<Worked>)>> = const { RefCell::new(None) };
+    /// from (by identity, held weakly so that no other takes their place in memory).
+    static WORKED: RefCell<Option<(Weak<Document>, Weak<ModelState>, Arc<Worked>)>> = const { RefCell::new(None) };
     /// Where each frame and datum box was drawn last, per view tile (tile, id, box), for the
     /// right-click menu, which has a screen point but no projection.
     static DRAWN: RefCell<Vec<(Rect, u64, Rect)>> = const { RefCell::new(Vec::new()) };
@@ -128,11 +130,11 @@ thread_local! {
 fn worked(app: &SolveApp) -> Arc<Worked> {
     let doc = &app.session.doc;
     let state = app.session.model.state();
-    let key = (Arc::as_ptr(doc) as usize, Arc::as_ptr(&state) as usize);
-    if let Some(hit) = WORKED.with(|c| c.borrow().as_ref().filter(|(d, s, _)| (*d, *s) == key).map(|(_, _, w)| w.clone())) {
+    let key = (Arc::downgrade(doc), Arc::downgrade(&state));
+    if let Some(hit) = WORKED.with(|c| c.borrow().as_ref().filter(|(d, s, _)| d.ptr_eq(&key.0) && s.ptr_eq(&key.1)).map(|(_, _, w)| w.clone())) {
         return hit;
     }
-    let vals = if doc.annotations.planes.is_empty() { Default::default() } else { doc.param_values().0 };
+    let vals = if doc.annotations.planes.is_empty() { Default::default() } else { doc.evaluation_values() };
     let mut all = Vec::new();
     let mut planes = Vec::new();
     for plane in &doc.annotations.planes {
@@ -396,7 +398,7 @@ pub(crate) fn note_shown(app: &SolveApp, note: &solidcraft_engine::doc::Note) ->
 
 /// The notes of component `component` on plane `plane` (None: on no plane of the component's,
 /// which a note whose plane is gone is), as the Browser lists them: id, label, hidden.
-fn notes_on(app: &SolveApp, component: u64, plane: Option<u64>) -> Vec<(u64, String, bool)> {
+fn notes_on(app: &SolveApp, component: u64, plane: Option<u64>) -> Vec<(ObjectId, String, bool)> {
     let annotations = &app.session.doc.annotations;
     let on = |n: &solidcraft_engine::doc::Note| n.plane.filter(|id| annotations.plane(*id).is_some_and(|p| p.component == component));
     app.session.doc.notes.iter().filter(|n| n.component == component && on(n) == plane).map(|n| (n.id, note_label(&n.text), n.hidden)).collect()
@@ -451,14 +453,14 @@ pub(crate) fn browser_rows(
     rows: &mut crate::ui_kit::browser::Rows<'_>,
     component: u64,
     depth: usize,
+    acts: &mut crate::browser::Actions,
 ) -> Option<(Pos2, crate::context_menu::Target)> {
     use crate::browser::{Row, Spec, is_open, node_row, toggle};
     let planes: Vec<AnnotationPlane> = app.session.doc.annotations.planes.iter().filter(|p| p.component == component).cloned().collect();
     // Each note sits in its component's folder: under the plane it lies on, else in Notes.
     let notes = notes_on(app, component, None);
     // Weld symbols are the root's: welds belong to the design.
-    let welds: Vec<(u64, String)> =
-        if component == 0 { crate::model_weld_symbols::worked(app).iter().map(|w| (w.id, w.name.clone())).collect() } else { Vec::new() };
+    let welds = if component == 0 { crate::model_weld_symbols::worked(app) } else { std::sync::Arc::default() };
     if (planes.is_empty() && notes.is_empty() && welds.is_empty()) || app.tree.search.on() {
         return None;
     }
@@ -563,16 +565,25 @@ pub(crate) fn browser_rows(
         menu = note_rows(app, rows, &plane_notes, depth + 2, plane.hidden || !folder_shown || notes_hidden).or(menu);
     }
     menu = notes_rows(app, rows, component, &notes, depth + 1, folder_shown).or(menu);
-    weld_rows(app, rows, &welds, depth + 1, folder_shown);
-    menu
+    weld_rows(app, rows, &welds, depth + 1, folder_shown, acts).or(menu)
 }
 
 /// The Weld Symbols group after Notes (RFC 0025, §5.2): a row per weld with a symbol; the group's
-/// eye shows or hides them all, as the folder menu's Weld Symbols item does.
-fn weld_rows(app: &mut SolveApp, rows: &mut crate::ui_kit::browser::Rows<'_>, welds: &[(u64, String)], depth: usize, folder_shown: bool) {
+/// eye shows or hides them all, as the folder menu's Weld Symbols item does. Each row (W87) says
+/// the symbol's sizes, has its own eye, is picked with its weld (Ctrl and Shift clicks pick
+/// several) and asks for the symbol's menu; a suppressed weld's reads faded. The user's groups of
+/// folder `weld_symbols`, or a listing by type and size, sort them (W41, [`crate::browser::weld_tree`]).
+fn weld_rows(
+    app: &mut SolveApp,
+    rows: &mut crate::ui_kit::browser::Rows<'_>,
+    welds: &[crate::model_weld_symbols::Shown],
+    depth: usize,
+    folder_shown: bool,
+    acts: &mut crate::browser::Actions,
+) -> Option<(Pos2, crate::context_menu::Target)> {
     use crate::browser::{Row, Spec, is_open, node_row, toggle};
     if welds.is_empty() {
-        return;
+        return None;
     }
     let key = kind_key(0, crate::model_weld_symbols::WELDS);
     let open = is_open(app, &key, true);
@@ -595,17 +606,75 @@ fn weld_rows(app: &mut SolveApp, rows: &mut crate::ui_kit::browser::Rows<'_>, we
     } else if r.fold || r.clicked {
         toggle(app, &key, true);
     }
+    let folder = |at| (at, crate::context_menu::Target::Folder { component: 0, folder: "weld_symbols".into(), scope: "c0".into() });
+    let mut menu = r.secondary.map(folder);
     if !open {
-        return;
+        return menu;
     }
-    for (id, label) in welds {
-        let row_key = format!("weld_symbol:{id}");
-        node_row(
+    let picked = crate::browser::selected_welds(app);
+    let font = egui::FontId::proportional(Tokens::get().font_body);
+    let ctx = rows.ui().ctx().clone();
+    let ids: Vec<u64> = welds.iter().map(|w| w.id).collect();
+    let faded = !shown || !folder_shown;
+    crate::browser::weld_tree(app, rows, "weld_symbols", &ids, depth + 1, faded, acts, &mut |app, rows, acts, id, place| {
+        let Some(w) = welds.iter().find(|w| w.id == id) else { return };
+        let row_key = symbol_row_key(id);
+        let hide = crate::model_weld_symbols::hide_key(id);
+        // hidden from its row's eye (`weld.symbol.visibility`, W18) or from the tree's menu (W87)
+        let listed = app.session.visibility.hidden_weld_symbols.contains(&id);
+        let tree_hidden = app.session.folder_hidden(&hide);
+        let visible = !listed && !tree_hidden;
+        let label = crate::model_weld_symbols::caption(w, |s| ctx.fonts_mut(|f| f.has_glyphs(&font, s)));
+        let r = crate::browser::weld_item_row(
+            app,
             rows,
-            Spec { key: &row_key, ..Default::default() },
-            Row { depth: depth + 1, icon: "weld", label, name: true, dim: !shown || !folder_shown, ..Default::default() },
+            acts,
+            id,
+            place,
+            &row_key,
+            Row {
+                depth: place.depth,
+                eye: Some(visible),
+                icon: "weld",
+                label: &label,
+                // automation finds it by its weld's name, whatever its sizes say
+                handle: Some(&w.name),
+                name: true,
+                selected: picked.contains(&id),
+                dim: !visible || place.faded || w.suppressed,
+                ..Default::default()
+            },
         );
-    }
+        if r.hovered {
+            crate::browser::hover_weld(app, id);
+        }
+        if r.eye {
+            if visible {
+                let _ = app.run("weld.symbol.visibility", serde_json::json!({"ids": [id], "visible": false}));
+            } else {
+                if listed {
+                    let _ = app.run("weld.symbol.visibility", serde_json::json!({"ids": [id], "visible": true}));
+                }
+                if tree_hidden {
+                    let _ = app.run("browser.visibility", serde_json::json!({"tree_folders": [hide], "visible": true}));
+                }
+            }
+        } else if r.clicked {
+            crate::browser::pick_weld_row(app, id, r.how.as_ref(), symbol_row_key);
+        }
+        if let Some(at) = r.secondary {
+            if !picked.contains(&id) {
+                crate::browser::select_weld(app, id);
+            }
+            menu = Some((at, crate::context_menu::Target::WeldSymbol { id }));
+        }
+    });
+    menu
+}
+
+/// The Weld Symbols group's row key of weld `id`'s symbol.
+fn symbol_row_key(id: u64) -> String {
+    format!("weld_symbol:{id}")
 }
 
 /// The Notes group after the planes (RFC 0025, §5.2): each note a row with its eye, so a hidden
@@ -615,7 +684,7 @@ fn notes_rows(
     app: &mut SolveApp,
     rows: &mut crate::ui_kit::browser::Rows<'_>,
     component: u64,
-    notes: &[(u64, String, bool)],
+    notes: &[(ObjectId, String, bool)],
     depth: usize,
     folder_shown: bool,
 ) -> Option<(Pos2, crate::context_menu::Target)> {
@@ -656,7 +725,7 @@ fn notes_rows(
 fn note_rows(
     app: &mut SolveApp,
     rows: &mut crate::ui_kit::browser::Rows<'_>,
-    notes: &[(u64, String, bool)],
+    notes: &[(ObjectId, String, bool)],
     depth: usize,
     faded: bool,
 ) -> Option<(Pos2, crate::context_menu::Target)> {
@@ -666,7 +735,7 @@ fn note_rows(
         let row_key = format!("note:{id}");
         let r = node_row(
             rows,
-            Spec { key: &row_key, ..Default::default() },
+            Spec { key: &row_key, item: true, class: crate::browser::class::NOTE, ..Default::default() },
             Row {
                 depth,
                 eye: Some(!hidden),

@@ -34,7 +34,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .doc_only()
         .contract(&EDIT_CONTRACT)
         .output(output_schema_for::<ChangeResult>)
-        .params("line: id; overshoot_mm: extension on paper at each end. One undo step if changed."),
+        .params("line: id; overshoot_mm: extension on paper at each end; end?: one end only, a or b, as a drag on it sets it. One undo step if changed."),
     CommandSpec::new(INSPECT, "Inspect Center Line", crate::checked!("drawing.center_line.inspect", inspect))
         .icon("inspect")
         .in_drawing()
@@ -63,7 +63,7 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     let (a, b) = (resolve(&request.a)?, resolve(&request.b)?);
     check_drawn(s, &record, view, a.references().into_iter().chain(b.references()), ADD)?;
     let id = record.allocate_id(&mut s.ids).map_err(|e| bad(ADD, e.to_string()))?;
-    let line = CentreLine { id, view, a, b, overshoot_mm: request.overshoot_mm };
+    let line = CentreLine { id, view, a, b, overshoot_mm: request.overshoot_mm, end_overshoot_mm: None };
     let mut probe = (*record).clone();
     probe.add_centre_lines([Arc::new(line.clone())]);
     probe.validate().map_err(|e| bad(ADD, e.to_string()))?;
@@ -94,11 +94,15 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
     let changed = s.edit_drawing(EDIT, |d| {
         let index = d.centre_line_index(id).ok_or_else(|| bad(EDIT, format!("no centre line {}", ids::encode(id))))?;
         let line = d.centre_lines.get_mut(index).map(Arc::make_mut).ok_or_else(|| bad(EDIT, "centre line no longer exists"))?;
-        if line.overshoot_mm == request.overshoot_mm {
-            return Ok(Vec::new());
+        let before = (line.overshoot_mm, line.end_overshoot_mm);
+        match request.end {
+            Some(end) => line.set_end(end.0, request.overshoot_mm),
+            None => {
+                line.overshoot_mm = request.overshoot_mm;
+                line.end_overshoot_mm = None;
+            }
         }
-        line.overshoot_mm = request.overshoot_mm;
-        Ok(vec!["overshoot_mm".into()])
+        Ok(super::drawing_centre_mark::changed_overshoot(before, (line.overshoot_mm, line.end_overshoot_mm)))
     })?;
     change_reply(id, changed)
 }

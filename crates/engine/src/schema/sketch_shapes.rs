@@ -94,7 +94,9 @@ pub struct PlainPoint(pub Vec2);
 
 impl<'de> Deserialize<'de> for PlainPoint {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        params::vec2(&Value::deserialize(d)?).map(PlainPoint).ok_or_else(|| D::Error::custom("must be a point [x, y]"))
+        params::vec2(&Value::deserialize(d)?)
+            .map(PlainPoint)
+            .ok_or_else(|| D::Error::custom("must be a point [x, y] of numbers (each below 1e9 in size)"))
     }
 }
 
@@ -208,7 +210,11 @@ impl<'de> Deserialize<'de> for PointOrSnap {
             };
             return if coordinate(x) && coordinate(y) { Ok(PointOrSnap(v)) } else { Err(D::Error::custom(whole(POINT_MUST))) };
         }
-        if params::vec2(&v).is_some() { Ok(PointOrSnap(v)) } else { Err(D::Error::custom("must be a point [x, y]")) }
+        if params::vec2(&v).is_some() {
+            Ok(PointOrSnap(v))
+        } else {
+            Err(D::Error::custom("must be a point [x, y] of numbers (each below 1e9 in size)"))
+        }
     }
 }
 
@@ -317,7 +323,7 @@ fn size_form(v: &Value, key: &str) -> Result<(), String> {
         Value::Number(n) if n.as_f64().and_then(params::finite).is_some() => Ok(()),
         Value::String(_) if params::expr(&json!({ "v": v }), "v").is_some() => Ok(()),
         Value::String(_) => Err(format!("`{key}` {}", params::expr_problem(Some(v)))),
-        _ => Err(format!("`{key}` must be a number")),
+        _ => Err(format!("`{key}` {}", params::number_problem(Some(v)))),
     }
 }
 
@@ -467,11 +473,13 @@ pub struct CircleTwoPointParams {
     /// The sketch to draw in: its feature id or name. Default: the one being edited.
     #[serde(default)]
     pub sketch: Option<SketchTarget>,
-    /// One end of the diameter, as [x, y] or {x, y} in mm. An expression, a point's id or a
-    /// snap is not taken.
-    pub p0: PlainPoint,
-    /// The other end of the diameter. Not the same point as `p0`.
-    pub p1: PlainPoint,
+    /// One end of the diameter, as [x, y] or {x, y} in mm. A coordinate typed as an expression
+    /// over the design's parameters makes the ends points of their own on a construction
+    /// diameter, fixed where the parameters put them, so the circle follows them. A point's id or
+    /// a snap is not taken.
+    pub p0: CornerPoint,
+    /// The other end of the diameter, given as `p0` is. Not the same point as `p0`.
+    pub p1: CornerPoint,
     /// Draw construction geometry, which is not part of a profile. Default: false.
     #[serde(default)]
     pub construction: Option<bool>,
@@ -582,15 +590,16 @@ pub struct SlotCenterToCenterParams {
     /// The sketch to draw in: its feature id or name. Default: the one being edited.
     #[serde(default)]
     pub sketch: Option<SketchTarget>,
-    /// The centre of one round end, as [x, y] or {x, y} in mm. An expression, a point's id or a
-    /// snap is not taken.
+    /// The centre of one round end, as [x, y] or {x, y} in mm. A coordinate typed as an
+    /// expression over the design's parameters fixes the centre where they put it, so it follows
+    /// them. A point's id or a snap is not taken.
     #[serde(default, deserialize_with = "present")]
-    #[schemars(with = "PlainPoint")]
-    pub p0: Option<PlainPoint>,
-    /// The centre of the other round end. Not the same point as `p0`.
+    #[schemars(with = "CornerPoint")]
+    pub p0: Option<CornerPoint>,
+    /// The centre of the other round end, given as `p0` is. Not the same point as `p0`.
     #[serde(default, deserialize_with = "present")]
-    #[schemars(with = "PlainPoint")]
-    pub p1: Option<PlainPoint>,
+    #[schemars(with = "CornerPoint")]
+    pub p1: Option<CornerPoint>,
     /// The width of the slot, in mm: a number, or an expression over the design's parameters,
     /// which makes the width a dimension driven by them. Positive.
     #[serde(default, deserialize_with = "present")]
@@ -609,15 +618,18 @@ pub struct SlotOverallParams {
     /// The sketch to draw in: its feature id or name. Default: the one being edited.
     #[serde(default)]
     pub sketch: Option<SketchTarget>,
-    /// The outer end of one round end, on the slot's axis, as [x, y] or {x, y} in mm. An
-    /// expression, a point's id or a snap is not taken.
+    /// The outer end of one round end, on the slot's axis, as [x, y] or {x, y} in mm. A
+    /// coordinate typed as an expression over the design's parameters adds a point there, on the
+    /// round end and the slot's centre line, fixed where the parameters put it, so the slot
+    /// follows them. A point's id or a snap is not taken.
     #[serde(default, deserialize_with = "present")]
-    #[schemars(with = "PlainPoint")]
-    pub p0: Option<PlainPoint>,
-    /// The outer end of the other round end. The distance from `p0` must be more than `width`.
+    #[schemars(with = "CornerPoint")]
+    pub p0: Option<CornerPoint>,
+    /// The outer end of the other round end, given as `p0` is. The distance from `p0` must be
+    /// more than `width`.
     #[serde(default, deserialize_with = "present")]
-    #[schemars(with = "PlainPoint")]
-    pub p1: Option<PlainPoint>,
+    #[schemars(with = "CornerPoint")]
+    pub p1: Option<CornerPoint>,
     /// The width of the slot, in mm: a number, or an expression over the design's parameters,
     /// which makes the width a dimension driven by them. Positive.
     #[serde(default, deserialize_with = "present")]
@@ -710,7 +722,7 @@ impl<'de> Deserialize<'de> for CornerPoint {
         if typed {
             return crate::cmd::point_arg_form(&v, false).map(|()| CornerPoint(v)).map_err(|why| D::Error::custom(whole(why)));
         }
-        Err(D::Error::custom("must be a point [x, y]"))
+        Err(D::Error::custom("must be a point [x, y] of numbers (each below 1e9 in size)"))
     }
 }
 
@@ -776,7 +788,8 @@ pub struct PlainNumber(pub f64);
 
 impl<'de> Deserialize<'de> for PlainNumber {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        Value::deserialize(d)?.as_f64().and_then(params::finite).map(PlainNumber).ok_or_else(|| D::Error::custom("must be a number"))
+        let v = Value::deserialize(d)?;
+        v.as_f64().and_then(params::finite).map(PlainNumber).ok_or_else(|| D::Error::custom(params::number_problem(Some(&v))))
     }
 }
 
@@ -956,8 +969,10 @@ pub struct PolygonInscribedParams {
     /// The sketch to draw in: its feature id or name. Default: the one being edited.
     #[serde(default)]
     pub sketch: Option<SketchTarget>,
-    /// The centre, as [x, y] or {x, y} in mm. An expression, a point's id or a snap is not taken.
-    pub center: PlainPoint,
+    /// The centre, as [x, y] or {x, y} in mm. A coordinate typed as an expression over the
+    /// design's parameters fixes the centre where they put it, so the polygon follows them. A
+    /// point's id or a snap is not taken.
+    pub center: CornerPoint,
     /// The distance from the centre to each corner, in mm. Positive. Wins over `diameter`. Give
     /// one of the two.
     #[serde(default)]
@@ -985,8 +1000,10 @@ pub struct PolygonCircumscribedParams {
     /// The sketch to draw in: its feature id or name. Default: the one being edited.
     #[serde(default)]
     pub sketch: Option<SketchTarget>,
-    /// The centre, as [x, y] or {x, y} in mm. An expression, a point's id or a snap is not taken.
-    pub center: PlainPoint,
+    /// The centre, as [x, y] or {x, y} in mm. A coordinate typed as an expression over the
+    /// design's parameters fixes the centre where they put it, so the polygon follows them. A
+    /// point's id or a snap is not taken.
+    pub center: CornerPoint,
     /// The distance from the centre to the middle of each side, in mm: a number, or an
     /// expression over the design's parameters, which makes the size a dimension driven by them
     /// so the polygon follows them. Positive. Wins over `diameter`. Give one of the two.

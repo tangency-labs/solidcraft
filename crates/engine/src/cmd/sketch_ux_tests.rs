@@ -234,6 +234,21 @@ fn fixing_curves_holds_their_points_and_radius() {
 }
 
 #[test]
+fn fixing_counts_only_the_curves_it_changed() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.circle.center", json!({"center": [10, 10], "radius": 5}));
+    run(&mut s, "sketch.line", json!({"points": [[30, 0], [50, 0]]}));
+    let fix = |s: &mut Session, entities: Value, fixed: bool| run(s, "sketch.constraint.fix", json!({"entities": entities, "fixed": fixed}));
+    assert_eq!(fix(&mut s, json!(["l1"]), true)["result"]["changed"], 1);
+    // `l1` already is fixed: only the circle changes.
+    assert_eq!(fix(&mut s, json!(["l1", "c1"]), true)["result"]["changed"], 1);
+    assert_eq!(fix(&mut s, json!(["l1", "c1"]), true)["result"]["changed"], 0, "nothing to change");
+    // A curve listed twice is released once, and counted once.
+    assert_eq!(fix(&mut s, json!(["c1", "c1"]), false)["result"]["changed"], 1);
+    assert!(sketch(&s).curves.iter().all(|c| c.fixed == (c.id == "l1")));
+}
+
+#[test]
 fn projected_geometry_counts_as_fixed() {
     let mut s = Session::default();
     run(&mut s, "sketch.create", json!({"plane": "XY"}));
@@ -1602,6 +1617,31 @@ fn three_d_curves_need_the_option_and_move_joined() {
     assert!(sketch(&s).wire_index(&curve_ids(&sp)[0]).is_none());
 }
 
+/// Refs #5878: a pipe must use the sketch frame for both position and direction.
+#[test]
+fn pipe_follows_a_line_on_a_translated_rotated_sketch_plane() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [12, 23, 34], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}, "name": "Path"}));
+    run(&mut s, "sketch.line", json!({"points": [[10, 20], [40, 60]], "ids": ["l4"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.pipe", json!({"path_sketch": "Path", "path": ["l4"], "diameter": 10, "wall": 2}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    let measured = run(&mut s, "inspect.measure", json!({}));
+    assert_eq!(measured["body_count"], 1);
+    let body = &measured["bodies"][0];
+    assert_eq!(body["closed"], true);
+    // World endpoints (12,33,54), (12,63,94): length 50, radii 5 and 3.
+    let expected = 800.0 * std::f64::consts::PI;
+    assert!((body["volume_mm3"].as_f64().unwrap() - expected).abs() < 1e-5);
+    // Axis midpoint, and radius-5 cross sections perpendicular to (0,3,4).
+    for (field, expected) in [("center_of_mass", [12.0, 48.0, 74.0]), ("min", [7.0, 29.0, 51.0]), ("max", [17.0, 67.0, 97.0])] {
+        let values = if field == "center_of_mass" { &body[field] } else { &body["bbox"][field] };
+        for (i, coordinate) in expected.into_iter().enumerate() {
+            assert!((values[i].as_f64().unwrap() - coordinate).abs() < 1e-5, "{body}");
+        }
+    }
+}
+
 #[test]
 fn pipe_and_sweep_follow_3d_sketch_curves() {
     let mut s = Session::default();
@@ -2782,6 +2822,32 @@ fn cancel_removes_a_new_sketch_with_its_dimensions_and_undo_brings_it_back() {
     assert_eq!(s.doc.to_json(), before);
 }
 
+/// #30199: after a cancelled sketch the design's id counter is behind the ids the session
+/// gave out, and the next Create Sketch raises it. Cancel still takes that sketch back.
+#[test]
+fn cancel_works_again_on_a_sketch_created_after_a_cancelled_one() {
+    // The id counter moves on past cancelled ids (#28014): the rest of the design comes back.
+    let without_counter = |s: &Session| {
+        let mut doc = (*s.doc).clone();
+        doc.next_id = 0;
+        doc.to_json()
+    };
+    for drawn in [false, true] {
+        let mut s = Session::default();
+        for round in 0..3 {
+            let before = without_counter(&s);
+            run(&mut s, "sketch.create", json!({"plane": "XY"}));
+            if drawn {
+                run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 5]]}));
+            }
+            let r = run(&mut s, "sketch.cancel", json!({}));
+            assert_eq!(r["removed"], true, "round {round}");
+            assert_eq!(s.active_sketch, None);
+            assert_eq!(without_counter(&s), before, "round {round}");
+        }
+    }
+}
+
 #[test]
 fn cancel_puts_an_edited_sketch_back_as_it_was_opened() {
     let mut s = Session::default();
@@ -2936,8 +3002,41 @@ fn cancel_refuses_once_undo_has_gone_back_past_where_the_sketch_was_opened() {
     assert!(s.active_sketch.is_some());
     let before = s.doc.to_json();
     let e = s.execute("sketch.cancel", &json!({})).unwrap_err().to_string();
-    assert!(e.contains("Undo"), "{e}");
+    // What it names leaves the sketch from here; Undo, which led here, doesn't (#35188).
+    assert!(e.contains("Finish Sketch") && !e.contains("use Undo"), "{e}");
     assert_eq!(s.doc.to_json(), before, "nothing changed");
+    run(&mut s, "sketch.finish", json!({}));
+    assert_eq!(s.active_sketch, None);
+    assert!(s.doc.sketch(s.doc.features[0].id).unwrap().curves.is_empty(), "the sketch stays as Undo left it");
+}
+
+/// A sketch opened in the window that Undo has emptied goes when it is finished, so the refused
+/// Cancel Sketch says that instead of promising to leave it as it is (#35188). With something
+/// left in it, the sketch stays and the message says so.
+#[test]
+fn a_refused_cancel_says_when_finish_sketch_removes_the_emptied_sketch() {
+    for (drawn_first, goes) in [(1, true), (2, false)] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        for y in 0..drawn_first {
+            run(&mut s, "sketch.line", json!({"points": [[0, y], [10, y]], "infer": false}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sketch.edit", json!({"sketch": "S"}));
+        s.mark_sketch_entered_by_person();
+        run(&mut s, "sketch.line", json!({"points": [[0, 5], [10, 5]], "infer": false}));
+        // The line of this edit, then the last one drawn before it.
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "edit.undo", json!({}));
+        let id = s.active_sketch.expect("the sketch is still open");
+        assert_eq!(s.doc.sketch(id).unwrap().curves.is_empty(), goes);
+        let e = s.execute("sketch.cancel", &json!({})).unwrap_err().to_string();
+        assert_eq!(e.contains("Finish Sketch to leave it, which removes the sketch because it is empty now"), goes, "{e}");
+        assert_eq!(e.contains("Finish Sketch to leave it as it is now"), !goes, "{e}");
+        run(&mut s, "sketch.finish", json!({}));
+        assert_eq!(s.active_sketch, None);
+        assert_eq!(s.doc.feature(id).is_none(), goes, "Finish Sketch does what the message says");
+    }
 }
 
 /// A line tangent to a free circle, one end dragged off the line: the other end stays where it

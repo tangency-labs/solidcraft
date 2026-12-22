@@ -15,9 +15,10 @@ use crate::schema::parameters::{
     AddedValue, Completion, CompletionKind, DrivenFeature, EvalKind, ExprCompleteParams, ExprCompletions, ExprEvaluateParams, ExprEvaluated,
     ExprEvaluatedBody, FailedFeature, ParamAddParams, ParamAdded, ParamChangeParams, ParamChanged, ParamChangedBody, ParamChangedOne,
     ParamCommentParams, ParamCommented, ParamDeleted, ParamDrivenNamed, ParamExportParams, ParamExportResult, ParamFavoriteParams, ParamFavorited,
-    ParamGraphParams, ParamGraphResult, ParamImportParams, ParamImportResult, ParamListParams, ParamListResult, ParamMoveParams, ParamMoved,
-    ParamNameDrivenParams, ParamNameParams, ParamRename, ParamRenameParams, ParamRenamed, ParamUsersParams, ParamUsersResult, ParameterRow,
-    ParameterUser, SwitchedFeature,
+    ParamGraphParams, ParamGraphResult, ParamGroupAssign, ParamGroupAssigned, ParamGroupCreate, ParamGroupDelete, ParamGroupDeleted,
+    ParamGroupRename, ParamGroupSaved, ParamImportParams, ParamImportResult, ParamListParams, ParamListResult, ParamMoveParams, ParamMoved,
+    ParamNameDrivenParams, ParamNameParams, ParamRename, ParamRenameParams, ParamRenamed, ParamUsersParams, ParamUsersResult, ParameterGroup,
+    ParameterRow, ParameterUser, SwitchedFeature, WarnedFeature,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
@@ -45,14 +46,16 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&CHANGE_CONTRACT)
         .output(output_schema_for::<ParamChanged>)
         .params(
-        "name, expression (number or text), unit?: a unit expressions know (mm, in, deg, kg, mm³, m²…; every one is listed in \
+        "name, expression (number or text), value?: another name for expression (read when expression is not given as a number or text), \
+         unit?: a unit expressions know (mm, in, deg, kg, mm³, m²…; every one is listed in \
          docs/book/src/guide/parameters.md), \"\" or text (new parameters default to their value's kind's unit, a length the design's units; a text \
          parameter's expression is its text, quotes round it optional, or a words expression it is built from, which it follows: \
          'STRIP-' + number(k, 0); sketch texts' words are built from it), comment?, \
              favorite?: bool, new_name?: rename (references follow; an expression `new = value` renames to `new` and sets value, \
          or sets `new` when the expression is just `new`); or delete: name; or changes: {name: expression, …} (existing \
          parameters, checked together and rebuilt once, all or nothing) → changed?: {name: value} (with changes), recomputed: features rebuilt, \
-         restored: features whose earlier result for the same inputs was reused (e.g. a value set back), switched?: [{feature, name, suppressed}] \
+         restored: features whose earlier result for the same inputs was reused (e.g. a value set back), warnings?: [{feature, warning}] (the \
+         features whose warning the change gave, changed or ended: the warning now, null when it ended), switched?: [{feature, name, suppressed}] \
          (the configuration rules that switch a feature's suppression and read a parameter whose value changed run in their order, as on \
          activation; driven parameters and restrictions wait for a configuration edit or activation)",
     ),
@@ -64,14 +67,17 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&LIST_CONTRACT)
         .output(output_schema_for::<ParamListResult>)
         .params(
-        "favorites?: bool (only favourites), filter?: all|user|sketch|driven|feature|model|favorites → parameters (name, expression, unit, value (mm/deg in every \
+        "include_user_groups?: bool, favorites?: bool (only favourites), filter?: all|user|sketch|driven|feature|model|favorites → parameters (name, expression, unit, value (mm/deg in every \
          reply), display_value (in its own unit), source, feature/input, comment, favorite, uses, used_by, read_only, error) and cycles",
     ),
     CommandSpec::new("parameters.add", "Add User Parameter", crate::checked!("parameters.add", add))
         .icon("new")
         .contract(&ADD_CONTRACT)
         .output(output_schema_for::<ParamAdded>)
-        .params("name, expression, unit?: as parameters.change (text: a text parameter, its expression the text), comment?, favorite?: bool"),
+        .params(
+            "name, expression, value?: another name for expression (read when expression is not given as a number or text), unit?: as \
+             parameters.change (text: a text parameter, its expression the text), comment?, favorite?: bool",
+        ),
     CommandSpec::new("parameters.rename", "Rename Parameter", crate::checked!("parameters.rename", rename))
         .icon("rename")
         .contract(&RENAME_CONTRACT)
@@ -97,6 +103,30 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&COMMENT_CONTRACT)
         .output(output_schema_for::<ParamCommented>)
         .params("name, comment"),
+    CommandSpec::new("parameters.group.create", "New Parameter Group", crate::checked!("parameters.group.create", create_group))
+        .icon("folder")
+        .doc_only()
+        .contract(&TypedContract::<ParamGroupCreate>::new())
+        .output(output_schema_for::<ParamGroupSaved>)
+        .params("name, optional parent group id, namespace: true for a new root namespace"),
+    CommandSpec::new("parameters.group.rename", "Rename Parameter Group", crate::checked!("parameters.group.rename", rename_group))
+        .icon("rename")
+        .doc_only()
+        .contract(&TypedContract::<ParamGroupRename>::new())
+        .output(output_schema_for::<ParamGroupSaved>)
+        .params("group: id, name: new name, optional parent id or null for the root"),
+    CommandSpec::new("parameters.group.delete", "Delete Parameter Group", crate::checked!("parameters.group.delete", delete_group))
+        .icon("delete")
+        .doc_only()
+        .contract(&TypedContract::<ParamGroupDelete>::new())
+        .output(output_schema_for::<ParamGroupDeleted>)
+        .params("group: id (its parameters stay in the design)"),
+    CommandSpec::new("parameters.group.assign", "Assign Parameter to Group", crate::checked!("parameters.group.assign", assign_group))
+        .icon("folder")
+        .doc_only()
+        .contract(&TypedContract::<ParamGroupAssign>::new())
+        .output(output_schema_for::<ParamGroupAssigned>)
+        .params("name: a user parameter, group: id or null to unassign"),
     CommandSpec::new("parameters.name_driven", "Name Driven Dimension", crate::checked!("parameters.name_driven", name_driven))
         .icon("dimension")
         .contract(&NAME_DRIVEN_CONTRACT)
@@ -119,7 +149,11 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo()
         .contract(&EXPORT_CONTRACT)
         .output(output_schema_for::<ParamExportResult>)
-        .params("format?: csv|json (default csv, or from the path), path?: write to a file → text"),
+        .params(
+            "format?: csv|json (default csv, or from the path), path?: write to a file, include_model?: bool (default false: user parameters only; \
+             true: also report sketch dimensions, named driven dimensions and feature inputs, with source, owner and input) → text, \
+             not_exported (dimension parameters left out), note (when nothing was written)",
+        ),
     CommandSpec::new("parameters.import", "Import Parameters", crate::checked!("parameters.import", import))
         .icon("import")
         .contract(&IMPORT_CONTRACT)
@@ -128,6 +162,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("expr.evaluate", "Evaluate Expression", crate::checked!("expr.evaluate", evaluate))
         .icon("params")
         .noundo()
+        .read_only()
         .doc_only()
         .contract(&EVALUATE_CONTRACT)
         .output(output_schema_for::<ExprEvaluated>)
@@ -250,48 +285,36 @@ fn check_pending_move_delete(s: &Session, name: &str, cmd: &str) -> Result<()> {
     Ok(())
 }
 
-fn rename_pending_joint_bases(s: &mut Session, old: &str, new: &str) -> usize {
+// These edits participate in Session::execute's snapshot alongside the document.
+// Returning an error here restores all pending steps, joint bases and the name tree.
+fn rename_pending<'a>(s: &mut Session, lookup: &dyn Fn(&str) -> Option<&'a str>) -> Result<usize> {
     let mut n = 0;
+    let mut rewrite = |input: &str| -> Result<Option<String>> {
+        let updated = expr::rename_references(input, lookup);
+        if updated == input {
+            return Ok(None);
+        }
+        if updated.len() > 4096 {
+            return Err(EngineError::Other("renaming would make a pending move or joint expression longer than 4096 bytes".into()));
+        }
+        n += 1;
+        Ok(Some(updated))
+    };
     for (_, exprs) in s.pending_joint_bases.values_mut() {
         for slot in exprs.iter_mut().flatten() {
-            let updated = expr::rename_reference(slot, old, new);
-            if updated != *slot {
+            if let Some(updated) = rewrite(slot)? {
                 *slot = updated;
-                n += 1;
             }
         }
     }
-    n
-}
-
-fn rename_pending_move_records(s: &mut Session, old: &str, new: &str) -> usize {
-    let mut n = 0;
     for r in &mut s.pending_move_records {
-        for e in &mut r.step.translate {
-            let updated = expr::rename_reference(e, old, new);
-            if updated != *e {
-                *e = updated.into();
-                n += 1;
-            }
-        }
-        if let Some(origin) = &mut r.step.origin {
-            for e in origin {
-                let updated = expr::rename_reference(e, old, new);
-                if updated != *e {
-                    *e = updated.into();
-                    n += 1;
-                }
-            }
-        }
-        if let Some(angle) = &mut r.step.angle {
-            let updated = expr::rename_reference(angle, old, new);
-            if updated != *angle {
-                *angle = updated.into();
-                n += 1;
+        for slot in r.step.translate.iter_mut().chain(r.step.origin.iter_mut().flatten()).chain(&mut r.step.angle) {
+            if let Some(updated) = rewrite(slot)? {
+                *slot = updated.into();
             }
         }
     }
-    n
+    Ok(n)
 }
 
 fn change_param(s: &mut Session, p: &Value) -> Result<Value> {
@@ -307,12 +330,12 @@ fn change_param(s: &mut Session, p: &Value) -> Result<Value> {
         return reply(cmd, ParamChanged { body: ParamChangedBody::Deleted { deleted: n.trim().to_string() }, param_warnings: Vec::new() });
     }
     let mut name = param_name(cmd, p)?.to_string();
+    let warned = WarnedFeature::before(&s.model.results);
     let mut renamed: Option<ParamRename> = None;
     let mut changed_through: Option<String> = None;
     if let Some(new) = str_(p, "new_name") {
         let mut n = s.doc_mut().rename_param(&name, new)?;
-        n += rename_pending_move_records(s, &name, new.trim());
-        n += rename_pending_joint_bases(s, &name, new.trim());
+        n += rename_pending(s, &|key| (key == name).then_some(new.trim()))?;
         renamed = Some(ParamRename { from: name, to: new.trim().to_string(), references_updated: n });
         name = new.trim().to_string();
     }
@@ -350,8 +373,7 @@ fn change_param(s: &mut Session, p: &Value) -> Result<Value> {
                 return Err(bad(cmd, format!("there is already a parameter `{new}`: type `{new}` to use it, or change it in Parameters")));
             }
             let mut n = s.doc_mut().rename_param(&name, &new)?;
-            n += rename_pending_move_records(s, &name, &new);
-            n += rename_pending_joint_bases(s, &name, &new);
+            n += rename_pending(s, &|key| (key == name).then_some(new.trim()))?;
             renamed = Some(ParamRename { from: name, to: new.clone(), references_updated: n });
             name = new;
         }
@@ -406,6 +428,7 @@ fn change_param(s: &mut Session, p: &Value) -> Result<Value> {
         recomputed: s.model.last_recomputed,
         restored: s.model.last_restored,
         errors: failing(s),
+        warnings: WarnedFeature::changed(&warned, &s.model.results),
         name,
         expression: e,
     };
@@ -621,6 +644,7 @@ fn change_many(s: &mut Session, changes: &Value, solved: &crate::SketchValues) -
     }
     let names: Vec<&str> = list.iter().map(|(n, _)| n.as_str()).collect();
     super::sketch_group::refuse_held_parameters(&s.doc, &names, cmd)?;
+    let warned = WarnedFeature::before(&s.model.results);
     let live_before = s.model.state().driven_params();
     let before = s.doc.param_values_with(Some(&live_before)).0;
     s.doc_mut().change_params_atomic(&list)?;
@@ -634,7 +658,15 @@ fn change_many(s: &mut Session, changes: &Value, solved: &crate::SketchValues) -
     let live_driven = s.model.state().driven_params();
     let (vals, _) = s.doc.param_values_with(Some(&live_driven));
     let changed = list.iter().map(|(n, _)| (n.clone(), vals.get(n).map(|v| expr::round_reported(expr::reported_value(*v))))).collect();
-    let body = ParamChangedBody::Many { changed, recomputed: s.model.last_recomputed, restored: s.model.last_restored, errors: failing(s), switched };
+    let warnings = WarnedFeature::changed(&warned, &s.model.results);
+    let body = ParamChangedBody::Many {
+        changed,
+        recomputed: s.model.last_recomputed,
+        restored: s.model.last_restored,
+        errors: failing(s),
+        warnings,
+        switched,
+    };
     reply(cmd, ParamChanged { body, param_warnings: Vec::new() })
 }
 
@@ -678,8 +710,67 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
     rows.sort_by_key(|r| !r.favorite);
     let cycles = solidcraft_doc::cycles(&s.doc.all_param_exprs());
     let count = rows.len();
-    let parameters = rows.into_iter().map(ParameterRow::from).collect();
-    reply(cmd, ParamListResult { parameters, count, cycles: cycles.into_iter().collect(), param_warnings: Vec::new() })
+    let include_groups = bool_(p, "include_user_groups") == Some(true);
+    let groups = &s.doc.user_parameter_groups;
+    let parameters = rows
+        .into_iter()
+        .map(|row| {
+            let mut row = ParameterRow::from(row);
+            if include_groups && row.source == "user" {
+                row.user_group = groups.membership(&row.name);
+            }
+            row
+        })
+        .collect();
+    let user_groups = include_groups.then(|| groups.groups().iter().map(ParameterGroup::from).collect());
+    reply(cmd, ParamListResult { parameters, user_groups, count, cycles: cycles.into_iter().collect(), param_warnings: Vec::new() })
+}
+
+fn group_input<T: serde::de::DeserializeOwned>(cmd: &str, p: &Value) -> Result<T> {
+    serde_json::from_value(p.clone()).map_err(|why| bad(cmd, why.to_string()))
+}
+
+fn create_group(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "parameters.group.create";
+    let input: ParamGroupCreate = group_input(cmd, p)?;
+    let inherited = input.parent.map(|id| s.doc.user_parameter_groups.group(id)).transpose()?.is_some_and(|g| g.namespace);
+    let group = s.doc_mut().create_parameter_group_with_id(&input.name, input.parent, input.namespace.unwrap_or(inherited), input.id)?;
+    reply(cmd, ParamGroupSaved { group: ParameterGroup::from(&group) })
+}
+
+fn rename_group(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "parameters.group.rename";
+    let input: ParamGroupRename = group_input(cmd, p)?;
+    let old = s.doc.user_parameter_groups.group(input.group)?;
+    let parent = input.parent.unwrap_or(old.parent);
+    if old.name != input.name.trim() || old.parent != parent {
+        let edits = s.doc_mut().edit_parameter_group(input.group, &input.name, parent)?;
+        if !edits.is_empty() {
+            let mapping: HashMap<_, _> = edits.into_iter().collect();
+            rename_pending(s, &|key| mapping.get(key).map(String::as_str))?;
+        }
+    }
+    let group = ParameterGroup::from(s.doc.user_parameter_groups.group(input.group)?);
+    reply(cmd, ParamGroupSaved { group })
+}
+
+fn delete_group(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "parameters.group.delete";
+    let input: ParamGroupDelete = group_input(cmd, p)?;
+    let unassigned = s.doc_mut().delete_user_parameter_group(input.group)?;
+    reply(cmd, ParamGroupDeleted { group: input.group, unassigned })
+}
+
+fn assign_group(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "parameters.group.assign";
+    let input: ParamGroupAssign = group_input(cmd, p)?;
+    let name = input.name.trim();
+    if s.doc.user_parameter_groups.membership(name) == input.group {
+        s.doc.check_user_parameter_group_assignment(name, input.group)?;
+    } else {
+        s.doc_mut().assign_user_parameter_group(name, input.group)?;
+    }
+    reply(cmd, ParamGroupAssigned { name: name.to_string(), group: input.group })
 }
 
 fn add(s: &mut Session, p: &Value) -> Result<Value> {
@@ -716,8 +807,7 @@ fn rename(s: &mut Session, p: &Value) -> Result<Value> {
     let name = param_name(cmd, p)?.to_string();
     let new = str_(p, "new_name").ok_or_else(|| bad(cmd, "`new_name` is required"))?;
     let mut references_updated = s.doc_mut().rename_param(&name, new)?;
-    references_updated += rename_pending_move_records(s, &name, new.trim());
-    references_updated += rename_pending_joint_bases(s, &name, new.trim());
+    references_updated += rename_pending(s, &|key| (key == name).then_some(new.trim()))?;
     reply(cmd, ParamRenamed { from: name, to: new.trim().to_string(), references_updated, param_warnings: Vec::new() })
 }
 
@@ -809,6 +899,39 @@ fn graph(s: &mut Session, _p: &Value) -> Result<Value> {
     reply(cmd, ParamGraphResult { nodes, edges, cycles: cycles.into_iter().collect(), errors: errs, param_warnings: Vec::new() })
 }
 
+/// The report needs the live driven values, as completions do. Feature inputs and driven
+/// dimensions already carry their owner. The sketch that binds a driving dimension owns it.
+fn export_rows(s: &Session, include_model: bool) -> Vec<solidcraft_doc::ParamRow> {
+    let mut rows = if include_model {
+        let mut owners = HashMap::new();
+        for f in &s.doc.features {
+            if let FeatureKind::Sketch { sketch, .. } = &f.kind {
+                for name in sketch.dimension_params() {
+                    owners.entry(name.as_str()).or_insert(f.name.as_str());
+                }
+            }
+        }
+        let mut rows = completion_rows(s);
+        for row in &mut rows {
+            if row.source == "sketch" {
+                row.feature = owners.get(row.name.as_str()).copied().map(str::to_string);
+            }
+        }
+        rows
+    } else {
+        s.doc.param_rows().into_iter().filter(|r| r.source == "user").collect()
+    };
+    // A text that reads like one built from parameters is written so an import gives it back (#26038).
+    for row in &mut rows {
+        if row.text.is_some()
+            && let Some(p) = s.doc.text_param(&row.name)
+        {
+            row.expression = solidcraft_doc::text_params::exported(&p.text, p.built);
+        }
+    }
+    rows
+}
+
 fn export(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "parameters.export";
     let path = str_(p, "path");
@@ -816,22 +939,56 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
         Some(x) if x.to_ascii_lowercase().ends_with(".json") => "json".into(),
         _ => "csv".into(),
     });
+    let include_model = match p.get("include_model") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err(bad(cmd, "`include_model` must be true or false")),
+    };
+    // Without `include_model` the feature inputs and sketch dimensions, driven ones included, are left out; the reply
+    // counts them, and says why when nothing was written (#28815).
+    let (users, not_exported) = if include_model {
+        (None, 0)
+    } else {
+        let listed = s.doc.param_rows();
+        (
+            Some(listed.iter().filter(|r| r.source == "user").count()),
+            listed.iter().filter(|r| matches!(r.source, "feature" | "sketch" | "driven")).count(),
+        )
+    };
+    // In both formats `value` is in the parameter's own unit, rounded for reading (#10747).
     let text = match format.as_str() {
-        "csv" => s.doc.params_csv(),
+        "csv" if !include_model => s.doc.params_csv(),
+        "csv" => {
+            let q = solidcraft_doc::csv::field;
+            let mut out = String::from("name,unit,expression,value,comment,favorite,source,owner,input\n");
+            for r in export_rows(s, true) {
+                out += &format!(
+                    "{},{},{},{},{},{},{},{},{}\n",
+                    q(&r.name),
+                    q(&r.unit),
+                    q(&r.expression),
+                    r.display_value.or(r.value).map(|v| v.to_string()).unwrap_or_default(),
+                    q(&r.comment),
+                    r.favorite,
+                    q(r.source),
+                    q(r.feature.as_deref().unwrap_or_default()),
+                    q(r.input.unwrap_or_default())
+                );
+            }
+            out
+        }
         "json" => {
-            let rows: Vec<Value> = s
-                .doc
-                .param_rows()
+            let rows: Vec<Value> = export_rows(s, include_model)
                 .into_iter()
-                .filter(|r| r.source == "user")
-                // The `value` field keeps the number in the parameter's own unit, as the CSV
-                // column does, rounded for reading (#10747).
                 .map(|r| {
-                    // A text that reads like one built from parameters is written so an import gives it back (#26038).
-                    let text = s.doc.text_param(&r.name);
-                    let expression = text.map_or_else(|| r.expression.clone(), |p| solidcraft_doc::text_params::exported(&p.text, p.built));
-                    json!({"name": r.name, "expression": expression, "unit": r.unit, "value": r.display_value.or(r.value),
-                        "comment": r.comment, "favorite": r.favorite})
+                    let mut row = json!({"name": r.name, "expression": r.expression, "unit": r.unit, "value": r.display_value.or(r.value),
+                        "comment": r.comment, "favorite": r.favorite});
+                    if include_model {
+                        row["source"] = json!(r.source);
+                        row["owner"] = json!(r.feature);
+                        row["input"] = json!(r.input);
+                    }
+                    row
                 })
                 .collect();
             serde_json::to_string_pretty(&rows).map_err(|e| bad(cmd, e.to_string()))?
@@ -841,7 +998,18 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(path) = path {
         solidcraft_io::vfs::write(path, text.as_bytes()).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
     }
-    reply(cmd, ParamExportResult { format, path: path.map(str::to_string), text, param_warnings: Vec::new() })
+    let note = (users == Some(0) && not_exported > 0).then(|| export_note(not_exported));
+    reply(cmd, ParamExportResult { format, path: path.map(str::to_string), text, not_exported, note, param_warnings: Vec::new() })
+}
+
+/// Why an export wrote no parameter although the design has `n` dimension parameters, and what
+/// to do (#28815).
+fn export_note(n: usize) -> String {
+    let what = if n == 1 { "1 dimension parameter".to_string() } else { format!("{n} dimension parameters") };
+    format!(
+        "No user parameters to export. This design has {what} (feature or sketch), which export writes only with \
+         `include_model` (a report, not for import); add user parameters in the Parameters window to export them."
+    )
 }
 
 /// Largest parameter table we read from a file.
@@ -868,7 +1036,7 @@ fn evaluate(s: &mut Session, p: &Value) -> Result<Value> {
     let unit = str_(p, "unit");
     // A text parameter's expression is its text, or a words expression it is built from (#26038).
     if unit.is_some_and(solidcraft_doc::text_params::is_text_unit) {
-        let body = if solidcraft_doc::text_params::is_built(&e) {
+        let body = if s.doc.builds_text(&e) {
             let references = solidcraft_doc::text_params::references(&e);
             let live_driven = s.model.state().driven_params();
             let (vals, _) = s.doc.param_values_with(Some(&live_driven));
@@ -934,13 +1102,14 @@ fn evaluate(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn complete(s: &mut Session, p: &Value) -> Result<Value> {
-    reply("parameters.complete", completions(&completion_rows(s), str_(p, "prefix").unwrap_or("")))
+    let prefix = str_(p, "prefix").unwrap_or("");
+    let rows = completion_rows(s);
+    let result =
+        if bool_(p, "include_groups") == Some(true) { matching(&rows, prefix, &namespace_prefixes(s), false) } else { completions(&rows, prefix) };
+    reply("parameters.complete", result)
 }
 
-/// What `parameters.complete` answers for each of `prefixes`, with the design's parameters listed
-/// once for them all. The expression boxes ask for every name and then for each unit's first
-/// letter: listing the parameters for each of those fourteen prefixes took 140 ms on a design of
-/// thousands of features, on the frame a feature window opened.
+/// Batch equivalent of the legacy command, listing the parameters only once.
 pub fn parameter_completions(s: &Session, prefixes: &[String]) -> Vec<Value> {
     let rows = completion_rows(s);
     prefixes.iter().filter_map(|prefix| reply("parameters.complete", completions(&rows, prefix)).ok()).collect()
@@ -954,22 +1123,71 @@ fn completion_rows(s: &Session) -> Vec<solidcraft_doc::ParamRow> {
 
 /// What `parameters.complete` answers for `text` (the text before the cursor).
 fn completions(all: &[solidcraft_doc::ParamRow], text: &str) -> ExprCompletions {
-    // The identifier being typed: trailing letters, digits and underscores.
-    let word: String = text.chars().rev().take_while(|c| c.is_alphanumeric() || *c == '_').collect::<Vec<_>>().into_iter().rev().collect();
+    matching(all, text, &[], false)
+}
+
+/// Only expression namespaces have insertable prefixes. Each includes its final dot.
+fn namespace_prefixes(s: &Session) -> Vec<String> {
+    s.doc
+        .user_parameter_groups
+        .tree()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(group, ..)| group.namespace)
+        .map(|(_, path, _)| format!("{path}."))
+        .collect()
+}
+
+/// Cache the full catalogue once per document revision. The public command's
+/// 200-row limit must not prevent typing a more specific prefix in a large design.
+pub fn completion_catalog(s: &Session) -> Vec<Completion> {
+    matching(&completion_rows(s), "", &namespace_prefixes(s), true).suggestions
+}
+
+/// Trailing expression token before the caret, measured in the original text.
+pub fn completion_word(text: &str) -> &str {
+    text.rsplit(|c: char| !c.is_alphanumeric() && !matches!(c, '_' | '.')).next().unwrap_or_default()
+}
+
+/// A scoped query only visits immediate children. At the root a partial
+/// name also searches across namespaces. Prefer prefixes, then substrings,
+/// then the starts of successive words (#11978).
+pub fn completion_rank(name: &str, word: &str) -> Option<u8> {
+    let name = name.strip_suffix('.').unwrap_or(name);
+    let (candidate, query) = if let Some((parent, query)) = word.rsplit_once('.') {
+        let (scope, leaf) = name.rsplit_once('.')?;
+        if scope != parent || parent.is_empty() {
+            return None;
+        }
+        (leaf, query)
+    } else {
+        (name, word)
+    };
+    if query.is_empty() {
+        return Some(0);
+    }
+    let lower = query.to_ascii_lowercase();
+    let candidate_lower = candidate.to_ascii_lowercase();
+    if candidate_lower.starts_with(&lower) {
+        Some(0)
+    } else if candidate_lower.contains(&lower) {
+        Some(1)
+    } else {
+        solidcraft_doc::name_words_match(candidate, query).then_some(2)
+    }
+}
+
+fn matching(all: &[solidcraft_doc::ParamRow], text: &str, groups: &[String], catalog: bool) -> ExprCompletions {
+    let word = completion_word(text).to_owned();
     let lower = word.to_ascii_lowercase();
     let starts = |n: &str| word.is_empty() || n.to_ascii_lowercase().starts_with(&lower);
-    // A parameter matches wherever the word appears in its name (`side` finds
-    // `cab_side_thickness`, #2757) or by the starts of its words in order (`toodia` finds
-    // `tooth_outward_flange_diameter`, #11978); functions, constants and units match from the
-    // start.
-    let contains = |n: &str| word.is_empty() || n.to_ascii_lowercase().contains(&lower);
-    let within = |n: &str| contains(n) || solidcraft_doc::name_words_match(n, &word);
-    let mut out: Vec<Completion> = Vec::new();
-    let mut rows: Vec<&solidcraft_doc::ParamRow> = all.iter().filter(|r| within(&r.name)).collect();
-    // Names that start with the word, then names that contain it, then names matched only by
-    // the starts of their words; within each, favourites, then user parameters, then the others.
-    rows.sort_by_key(|r| (!starts(&r.name), !contains(&r.name), !r.favorite, r.source != "user"));
-    for r in rows.into_iter().take(200) {
+    let mut out = Vec::new();
+    for path in groups.iter().filter(|p| completion_rank(p, &word).is_some()) {
+        out.push(Completion { text: path.clone(), kind: CompletionKind::Group, detail: String::new() });
+    }
+    let mut rows: Vec<_> = all.iter().filter_map(|r| completion_rank(&r.name, &word).map(|rank| (rank, r))).collect();
+    rows.sort_by_key(|(rank, r)| (*rank, !r.favorite, r.source != "user"));
+    for (_, r) in rows.into_iter().take(if catalog { usize::MAX } else { 200 }) {
         // The completion shows the parameter's own unit, so it reads `display_value`; a text
         // parameter shows its words, quoted (#29737), not a number it has none of.
         let v = match &r.text {
@@ -995,7 +1213,7 @@ fn completions(all: &[solidcraft_doc::ParamRow], text: &str) -> ExprCompletions 
         out.push(Completion { text: "pi".into(), kind: CompletionKind::Constant, detail: "3.14159…".into() });
     }
     for (u, k, _) in expr::UNITS {
-        if !word.is_empty() && starts(u) {
+        if (catalog || !word.is_empty()) && starts(u) {
             out.push(Completion { text: u.to_string(), kind: CompletionKind::Unit, detail: EvalKind::from(*k).word().to_string() });
         }
     }

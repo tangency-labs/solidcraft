@@ -51,7 +51,7 @@ pub fn measure(b: &Body) -> Result<BodyMeasure> {
         shells: b.shell_count(),
         merged: merged_topology(b)?,
         measured_by: m.measured_by,
-        notes: m.notes,
+        notes: b.import_note.iter().map(|n| n.to_string()).chain(m.notes).collect(),
     })
 }
 
@@ -309,6 +309,26 @@ pub fn reach_past(b: &Body, end: solidcore_record::Vec3, toward: solidcore_recor
         .map_err(|e| crate::KernelError::Invalid(format!("how far the body runs past its end can't be measured: {e}")))
 }
 
+/// The turn (radians, in (-PI/2, PI/2]) about `axis` that makes a direction square to `axis`
+/// (with normal `face_normal`) parallel to `line`: solidcore's, its refusal as kernel-api's
+/// [`solidcraft_kernel_api::measure::ParallelTurnError`], case for case.
+///
+/// # Errors
+/// [`solidcraft_kernel_api::measure::ParallelTurnError`], see its variants.
+pub fn turn_to_parallel(
+    axis: [f64; 3],
+    face_normal: [f64; 3],
+    line: [f64; 3],
+) -> std::result::Result<f64, solidcraft_kernel_api::measure::ParallelTurnError> {
+    use solidcore_ops::measure::ParallelTurnError as Ops;
+    use solidcraft_kernel_api::measure::ParallelTurnError as Api;
+    solidcore_ops::measure::turn_to_parallel(axis, face_normal, line).map_err(|e| match e {
+        Ops::NotASide => Api::NotASide,
+        Ops::NotALine => Api::NotALine,
+        Ops::AlongAxis => Api::AlongAxis,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -402,6 +422,28 @@ mod tests {
         assert!((tilted.normal() - Vec3::new(s, s, 0.0)).len() < 1e-12, "{:?}", tilted.normal());
         let [lo, hi] = levels_along(&block, &tilted).unwrap();
         assert!(lo.abs() < 1e-9 && (hi - 20.0 * s).abs() < 1e-9, "{lo} {hi}");
+    }
+
+    /// The pull-side facts through the adapter: a 10 mm cube with a Ø4 hole along y through
+    /// its middle, pulled up from its bottom (z = 0). The four sides lie along the pull, the top
+    /// and bottom across it, and the hole across the pull off the plane, a hole; one plane face
+    /// lies in the plane. A pull with no direction is refused.
+    #[test]
+    fn pull_side_facts_read_each_face_against_the_pull() {
+        use solidcraft_kernel_api::pull_side::{Catch, Lie, Pull, Shape};
+        let block = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 10.0, 10.0)).unwrap();
+        let hole = cylinder(Vec3::new(5.0, -1.0, 5.0), Vec3::Y, 2.0, 12.0).unwrap();
+        let holed = boolean(&block, &hole, BoolOp::Cut).unwrap().unwrap();
+        let pull = Pull { origin: Vec3::ZERO, direction: Vec3::Z, on_plane: 1e-9 };
+        let facts = crate::pull_side::pull_side_facts(&holed, &pull).unwrap();
+        let lies = |lie: Lie| facts.iter().filter(|f| f.lie == lie && f.shape == Shape::Plane).count();
+        assert_eq!((lies(Lie::Along), lies(Lie::Across)), (4, 2), "{facts:?}");
+        let holes: Vec<_> = facts.iter().filter(|f| f.shape == Shape::Cylinder).collect();
+        assert!(!holes.is_empty() && holes.iter().all(|f| f.lie == Lie::RoundAcross && f.catch == Catch::Hole), "{holes:?}");
+        assert_eq!(crate::pull_side::faces_on_pull_plane(&holed, &pull).unwrap().count, 1);
+        let none = Pull { direction: Vec3::ZERO, ..pull };
+        assert!(crate::pull_side::pull_side_facts(&holed, &none).is_err());
+        assert!(crate::pull_side::faces_on_pull_plane(&holed, &none).is_err());
     }
 
     /// A body's exact box is measured once and its clones share it; a moved copy is a new body
@@ -560,15 +602,14 @@ mod tests {
         assert_eq!(copy.clone().solid_id(), id, "a clone shares the id");
     }
 
-    /// Contact tests reject clearly apart bodies from their exact boxes without meshing either,
-    /// while pairs within the contact-mesh chord margin (`gap + 2 * tol`) still run the mesh test.
+    /// Contact tests mesh neither body: clearly apart bodies are told from their exact boxes, and
+    /// a pair just past the contact gap from its exact faces.
     #[test]
     fn meets_rejects_apart_bodies_without_meshing() {
         let a = crate::box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap().keeping_meshes();
         let far = crate::box_solid(Vec3::new(50.0, 0.0, 0.0), Vec3::new(60.0, 10.0, 10.0)).unwrap().keeping_meshes();
-        // Size is ~17.32, so `tol = size * 1e-4 ≈ 0.00173`, `gap = 2 * tol ≈ 0.00346`, and
-        // `gap + 2 * tol ≈ 0.00693`. A 0.005 gap sits past `gap` yet inside the chord margin, so
-        // the exact-box prefilter must not skip meshing it.
+        // Size is ~17.32, so `tol = size * 1e-4 ≈ 0.00173` and `gap = 2 * tol ≈ 0.00346`: boxes
+        // 0.005 apart do not touch.
         let near_chord = crate::box_solid(Vec3::new(10.005, 0.0, 0.0), Vec3::new(20.005, 10.0, 10.0)).unwrap().keeping_meshes();
         let touching = crate::box_solid(Vec3::new(10.0, 0.0, 0.0), Vec3::new(20.0, 10.0, 10.0)).unwrap().keeping_meshes();
         assert!(!a.meets(&far).unwrap());
@@ -576,8 +617,13 @@ mod tests {
         assert_eq!(a.cached_mesh_count(), 0);
         assert_eq!(far.cached_mesh_count(), 0);
         assert!(!a.meets(&near_chord).unwrap());
-        assert!(a.cached_mesh_count() > 0, "pair inside chord margin must not be skipped by exact-box prefilter");
+        assert_eq!(a.cached_mesh_count(), 0, "a contact is decided on the exact faces");
         assert!(a.meets(&touching).unwrap());
+        assert_eq!(a.cached_mesh_count(), 0);
+        assert_eq!(near_chord.cached_mesh_count(), 0);
+        assert_eq!(touching.cached_mesh_count(), 0);
+        assert_eq!(a.meets_each(&[near_chord]).unwrap(), vec![false]);
+        assert_eq!(a.cached_mesh_count(), 0, "the batch uses the same exact query as the pair");
         assert_eq!(a.meets_each(&[far, touching]).unwrap(), vec![false, true]);
     }
 

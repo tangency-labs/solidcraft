@@ -71,15 +71,25 @@ anything. A grounded part refuses Move until it is ungrounded, and `component.cr
 `grounded: true` or `false` to choose for itself.
 
 **Assemble mode: drag and spin parts into place.** Parts move loosely only in Assemble mode, so an
-assembly never moves when you didn't mean it to. Click **Assemble › Assemble Mode › Start**. Leave
-with **Finish** or Esc twice: everything you did in the mode becomes one undo step. **Cancel
-Assemble** (command search) leaves it and puts every part back where it was when the mode began;
-Undo brings the work back. Starting a sketch or Annotate mode also leaves it, keeping what you did.
+assembly never moves when you didn't mean it to. Click **Assemble › Assemble Mode › Start**: the
+ribbon opens an **Assemble Mode** tab, as a sketch opens the Sketch tab, with Joint, Rigid Group,
+As-built Joint, Ground, Move, Explode and Drive, and **Finish** and **Cancel** at its right end where
+Finish Sketch is. Leave with **Finish** or Esc twice: everything you did in the mode becomes one
+undo step, and the ribbon goes back to the tab you started from. **Cancel** leaves it and puts
+every part back where it was when the mode began; Undo brings the work back. Starting a sketch or Annotate mode also leaves it, keeping what you did.
 While the mode is open, commands that make or change geometry (Extrude, Fillet, construction
 planes, sheet metal, Forms) are greyed with "Finish Assemble first"; components, joints, positions,
 the view, drawings and rendering still work. Outside the mode, a drag on a free part draws a
-selection box, and Move, Align and Joints still place parts from anywhere. In the mode, a right
-drag on a free part spins it about its centre like a trackball.
+selection box, and Move, Align and Joints still place parts from anywhere. A part that joints hold
+to something grounded still drags along its joints outside the mode: a hinge swings and a slider
+slides, so it never leaves its place. In the mode, Alt + left
+drag on a free part turns it about one steady axis: the world axis that points most at you, through
+the part's centre. Hold Shift too (Shift + Alt) to turn it about the face you grabbed: a flat
+face's normal through its centre, or a round face's own axis. The turn ring shows the axis and the
+angle, which sticks to multiples of 5°. The right button keeps the camera and the context menu. A
+camera preset that already uses Alt + left drag (Maya, HFSS, or Shift + Alt in Alias) keeps it. On
+Linux, some window managers (Xfce, older GNOME, some KDE setups) take Alt + drag to move the
+window; set their window-move key to Super, or the drag never reaches SolidCraft.
 
 **Drag a part to put it somewhere else.** In Assemble mode, press the left button on a part and
 drag: the part follows the pointer, the point you grabbed moving in the plane through it that
@@ -107,11 +117,22 @@ centers of its holes and round edges (a pin's end centers) land exactly on the s
 points of another part when you bring them within a few pixels. Center to center, center to middle
 and corner to corner all snap, and a hole's or pin's center also slides onto another part's
 parallel axis. A marker shows the point it snapped to, and letting go there keeps that position,
-in the drag's one undo step. The **Snap** rows in the mode's options panel turn Centers, Middles,
-Corners and Axes on or off.
+in the drag's one undo step. While you drag or turn a part it is drawn see-through, so you can see
+the faces behind it. A flat face of the dragged part that comes within a few pixels of a flat face
+of another part that it faces and overlaps lands flush on it: both faces light up and the part goes
+on until the two lie in one plane. The **Snap** rows in the mode's options panel turn Centers,
+Middles, Corners, Axes and Faces on or off.
+
+**Align on the Assemble Mode tab.** **Align** opens the Align dialog for components, ready for
+From: pick a flat face on the part to move, then a flat face on another part, and the part holding
+the first face is the one that moves. It turns and moves so the first face lies flush on the
+second, facing it; tick **Flip** to put them back to back in one plane instead. Points, edges and
+planes work as in Align from the model. It is one undo step, made with `occurrence.align`
+(`from_face`, `to_face`, `flip`). Flat faces with round edges (discs, rings) meet flush by their
+rims, too.
 
 **Move along the joint's free axes.** Select a face or a single assembly part, then choose
-**Assemble → Move**, or right-click the selected face and choose **Move**. Thick straight
+**Assemble → Move**, or right-click the selected face and choose **Move/Copy**. Thick straight
 arrows move along the allowed axes; circular arrows turn about them. Grounded parts, rigid
 joints, fixed coordinates and coordinates controlled by parameter expressions have no handle.
 The handles appear only after Move is started and disappear when Measure or another command
@@ -203,6 +224,13 @@ with the motion axis along that edge. A revolute joint turns about the picked ed
 moves along it. Round edges use their circle's centre and normal. Existing saved joint origins
 keep their axes.
 
+The Browser lists named joint origins under **Joints**, even before you create a joint.
+Click the eye beside an origin to hide its marker. The folder eye hides all the markers
+and remembers the individual choices. To remove an origin, select its row and press **Delete**.
+Scripts hide one with `browser.visibility {"joints": [{"origin": "Hinge seat"}], "visible": false}`
+and select it with `select.set {"items": [{"type": "joint_origin", "name": "Hinge seat"}]}`. A
+plain name in `joints` means the joint of that name first, and the origin when no joint has it.
+
 A joint origin picked on a part inside a sub-assembly that is placed more than once stays on the
 copy it was picked on. A joint at it holds or moves that copy as a whole, since every copy shares
 the part inside. Scripts give the copy with `"path"`: the occurrence ids from the root down to the
@@ -290,15 +318,18 @@ two nearest points; a contact sharing less than `min_volume` is listed here at 0
 `unchecked`) and `unchecked` (pairs whose overlap could not be worked out, with the reason and
 the non-boolean minimum `distance_mm` when computable).
 `against` limits the check to pairs with one
-body in `bodies` and the other in `against` (one body in `bodies` with no `against` makes no pair,
-and the reply's `note` says so), and `skip_within` leaves out pairs inside one
+body in `bodies` and the other in `against` (a call that leaves no pair, such as one body in `bodies`
+with no `against`, checks nothing, and the reply's `note` says so; `inspect.interference` does the same), and `skip_within` leaves out pairs inside one
 occurrence (`"occurrence"`) or one placed component, its subcomponents included
 (`"component"`): the parts of a bought component that touch by design. Distances are measured on
 the exact faces and edges; the meshes only rule out pairs that are too far apart, and the pairs
 left are checked in parallel. `inspect.interference` remains for the overlaps alone: it clears
 pairs whose meshes stay apart without intersecting them, intersects the rest in parallel, and
 returns after `budget_s` seconds (default 240) at most, listing the pairs it had no time for as
-not checked.
+not checked. `against: "*"` checks `bodies` against every other body. Each overlap
+says whether it is meant to be there (`intent`): `unintended`, or `intended:` and why, when a
+Combine takes both bodies, a screw sits in its tapped hole, or the pair was declared with a reason
+(`exclude_pairs: [["Bush", "Housing", "press fit"]]`, kept for the session).
 
 In the Interference window, **Copy as CSV** under the results puts the overlapping, too close and
 unchecked pairs on the clipboard, with volume, distance and location in millimetres.
@@ -556,7 +587,12 @@ two (or `step` apart), and the first contact is bisected until no part moves mor
 (`gap_method: "mesh"`): exact for flat faces, within `gap_tolerance_mm` for curved ones. Pairs
 already touching at `from`, such as parts joined face to face or a door resting on its frame, are
 listed in `touching_at_start` and stop the sweep only once they pass into each other, deeper than
-they start. The sweep runs on a copy (closed loops follow, contact sets don't stop it) and
+they start. Of those, a part that only turns about its own axis of revolution, such as a shaft in
+its bearing, stands as it started: it is not measured, and the pair is listed in
+`turning_in_place`. A pair of bodies declared intended, for the session (`inspect.interference`'s
+`exclude_pairs` with a reason) or saved in the design (`assembly.intended_contact.add`), such as a
+bolt threaded into a horn of another part, never stops it: only those two bodies are left out, and
+the pair is listed in `intended` with its reason. The sweep runs on a copy (closed loops follow, contact sets don't stop it) and
 leaves the design as it was unless `apply` is true.
 
 **Find Limits.** In **Edit Joint**, the **Limits** section's **Find Limits** button fills in each
@@ -576,7 +612,8 @@ its `min` and `max` (`null` where a distance meets nothing), what stopped each s
 `max_by`: the two parts and where they touch, or `"loop"`, `"limit"` (the limit of
 another of its values, or of another joint through a motion link), `"turn"` or `"range"`), the `range` searched, and the parts `touching_at_start`
 and `overlapping_at_start` (with `depth_mm`). The joint's own limits are left out of the search,
-closed loops follow, and each side is bisected to `refine` as `joint.sweep` does.
+closed loops follow, each side is bisected to `refine` as `joint.sweep` does, and pairs declared
+intended are left out and listed in `intended`, as there.
 
 **Insert Design** (`component.insert_design {path, translate?}`, on the **ASSEMBLE** panel and
 in the **File** menu) adds a component linked to another saved design, so each part can live in
@@ -894,7 +931,8 @@ number of bodies, when they take the source's names. **Relink Source and Use Its
 the old names (materials, appearances, later features that name the body) follows each body to
 its new name, and the linked feature takes the source design's name when it still had its
 component's. The component's own name stays yours, and a body whose new name another body
-already has keeps its name and is reported in the warnings. Scripts pass `names: "keep"`
+already has takes the first free numbered name, `Name (2)`, as Insert Design would give it, and
+is reported in the warnings. Scripts pass `names: "keep"`
 (the default) or `names: "sync"`; it applies when the whole component is relinked, not to one
 placement shown by `occurrence`, which shows a component made from the new source.
 
@@ -975,6 +1013,17 @@ designation) and a description; **Change Part Size** renumbers them, keeping a f
   For an inseparable part, only its purchased descendants become children; a purchased part
   still has no children listed. Parts without a part number are not grouped this way.
 - `component` lists one subassembly's parts instead of the design's.
+
+A part whose bodies a body pattern or mirror in the assembly copied through its placement
+(`solid.pattern.* {bodies, placements}`, `solid.mirror {bodies, placements}`) counts once more for
+each whole copy of its bodies, in every view: a bolt placed once and patterned as bodies 4 times
+counts 4, and its row weighs one bolt. A mirror image counts only when the part is its own mirror
+image (symmetric about one of the mid-planes of its frame, as a bolt or a plain L bracket is): the
+image of a handed part (a left bracket, a handed clip) is the other hand, another part, so it doesn't
+count, and then none of that part's copies count. Copies of some of its bodies only (one more often than another), copies given their own
+material or appearance, copies that join another component (the part or what holds it is placed
+more than once) and copies the part's own features make (a part of several bodies) don't count.
+Copies that don't count stay bodies of the part, weighed as they are.
 
 A list walks at most 64 levels and 100,000 placements in all, the children of folded parts
 included; a larger assembly is refused rather than listed in part.

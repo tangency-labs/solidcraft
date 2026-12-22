@@ -72,11 +72,11 @@
 //!   [`crate::geom::solution_array::Solution::limit_root`]) gives no vote, and the next test
 //!   point is tried, as `topology_traverser::is_inner_shell` abandons such a ray.
 //! - **Shell walk.** `DeleteFace` marks everything its shell joins to the first vertex
-//!   of the deleted face, then reads the marks of that face's vertices. With a table of
-//!   marks ([`delete_face`]) the port's walk ends when the last of those vertices is
-//!   marked: the same answer, and the same marks as far as the walk goes. With the
-//!   caller's records ([`delete_face_with_body_identity`]), which keep the marks after
-//!   the call as upstream's objects do, the walk is upstream's.
+//!   of the deleted face, then reads the marks of that face's vertices. The port's walk
+//!   ends when the last of those vertices is marked, with a table of marks
+//!   ([`delete_face`]) and with the caller's records ([`delete_face_with_body_identity`])
+//!   alike: the same answer, and the same marks as far as the walk goes. The marks are
+//!   of the delete's own mark generation, which nothing reads after it (#6478).
 //! - **Split shells' regions.** The fork's `SplitDisconnectedShells` gives each part a
 //!   bounded region's split shell leaves a region of its own. The port regroups the parts
 //!   by nesting: a void part lying directly inside an outer part stays in that part's
@@ -1806,15 +1806,16 @@ pub fn api_brep_copy(
     brep: Option<&Brep>,
     source_key: &dyn Fn(EntityRef) -> ObjectRef,
 ) -> Result<Brep> {
-    api_brep_copy_mapped(k, env, brep, source_key, None)
+    api_brep_copy_mapped(k, env, brep, source_key, None, None)
 }
 
-/// [`api_brep_copy`], filling `reverse_map` (when given) with each source entity's copy.
+/// [`api_brep_copy`], with optional maps from copy to source and from source to copy.
 fn api_brep_copy_mapped(
     k: &mut Kernel,
     env: &mut NotifyEnv<'_>,
     brep: Option<&Brep>,
     source_key: &dyn Fn(EntityRef) -> ObjectRef,
+    copy_map: Option<&mut CopyBrepMap<EntityRef>>,
     reverse_map: Option<&mut CopyBrepMap<EntityRef>>,
 ) -> Result<Brep> {
     let Some(brep) = brep else {
@@ -1871,7 +1872,7 @@ fn api_brep_copy_mapped(
             )
         })
         .collect();
-    let copy = copy_brep(k, env, brep, source, None, reverse_map, true, false);
+    let copy = copy_brep(k, env, brep, source, copy_map, reverse_map, true, false);
     for (key, handles) in lent {
         for h in handles {
             env.attributes.remove_attribute(key, h, false)?;
@@ -1917,7 +1918,7 @@ fn api_brep_copy_mapped(
 /// Those of [`api_brep_copy`] (the two namings are the B-rep's own and never share an
 /// attribute key).
 pub fn brep_copy(k: &mut Kernel, brep: &Brep) -> Result<Brep> {
-    brep_copy_into(k, brep, None)
+    brep_copy_into(k, brep, None, None)
 }
 
 /// [`brep_copy`] and the copy of each of `brep`'s entities: the copy's ids are its own
@@ -1929,13 +1930,28 @@ pub fn brep_copy(k: &mut Kernel, brep: &Brep) -> Result<Brep> {
 /// Those of [`brep_copy`].
 pub fn brep_copy_mapped(k: &mut Kernel, brep: &Brep) -> Result<(Brep, CopyBrepMap<EntityRef>)> {
     let mut map = CopyBrepMap::default();
-    let copy = brep_copy_into(k, brep, Some(&mut map))?;
+    let copy = brep_copy_into(k, brep, None, Some(&mut map))?;
+    Ok((copy, map))
+}
+
+/// [`brep_copy`] and a map from each copied entity to its source entity.
+///
+/// # Errors
+///
+/// Those of [`brep_copy`].
+pub fn brep_copy_with_source_map(
+    k: &mut Kernel,
+    brep: &Brep,
+) -> Result<(Brep, CopyBrepMap<EntityRef>)> {
+    let mut map = CopyBrepMap::new();
+    let copy = brep_copy_into(k, brep, Some(&mut map), None)?;
     Ok((copy, map))
 }
 
 fn brep_copy_into(
     k: &mut Kernel,
     brep: &Brep,
+    copy_map: Option<&mut CopyBrepMap<EntityRef>>,
     reverse_map: Option<&mut CopyBrepMap<EntityRef>>,
 ) -> Result<Brep> {
     use crate::topology::loopuse::notify_ref;
@@ -1943,7 +1959,8 @@ fn brep_copy_into(
     let mut env = state.env(None);
     // both B-reps under their own naming: `api_brep_copy` names the source in a
     // private domain for the copy, so the source's attribute lists stay its own
-    let mut copy = api_brep_copy_mapped(k, &mut env, Some(brep), &notify_ref, reverse_map)?;
+    let mut copy =
+        api_brep_copy_mapped(k, &mut env, Some(brep), &notify_ref, copy_map, reverse_map)?;
     // (not upstream) `copy_brep` records every geometry owner under `env.key_of`,
     // which is the Notify scheme's own identity: the copy is named as a fresh body
     copy.set_naming(crate::topology::NamingScheme::Notify);
@@ -3200,7 +3217,7 @@ pub fn delete_face(
 
 /// Delete a face using the actual notification records for traversal marks and
 /// an explicitly issued B-rep notification identity. The records keep the marks of the
-/// walk over what is left of the shell, so that walk is upstream's whole one.
+/// walk, which ends at the deleted face's last vertex as with a table of marks (#6478).
 ///
 /// # Errors
 /// Those of [`delete_face`]. Earlier edits and retained marks remain on failure.
@@ -3223,6 +3240,29 @@ pub fn delete_face_with_body_identity(
             Some(body),
         )
     })
+}
+
+/// Deletes `f` without removing its edges/vertices or re-nesting regions while already inside an
+/// edit (`with_caller_identities` already active).
+pub(crate) fn delete_face_preserving_edges_in_edit(
+    k: &mut Kernel,
+    b: &mut Brep,
+    env: &mut NotifyEnv<'_>,
+    f: FaceId,
+) -> Result<Vec<EntityRef>> {
+    delete_face_in(
+        k,
+        b,
+        env,
+        &mut DeletionMarks::Retained,
+        f,
+        DeleteFaceOptions {
+            delete_edges_vertices: false,
+            do_region_nesting: false,
+            region_to_keep: None,
+        },
+        None,
+    )
 }
 
 /// [`delete_face`] once the identities are checked and seeded ([`with_caller_identities`]).
@@ -4637,21 +4677,20 @@ fn delete_face_nesting(
             }
             if need_traversal {
                 // The walk answers one question: which of the face's vertices the shell
-                // still joins to `v`. A table of marks is read for those vertices and
-                // nothing else, so there the walk ends at the last of them (not upstream).
-                // The caller's records keep every mark after the call, as upstream's
-                // objects do, so there the walk marks everything joined to `v`.
-                let mut asked = match marks {
-                    // (a vertex whose test fails stays asked about, so the loop reports
-                    // the failure after the walk, as before)
-                    DeletionMarks::Indexed(_) => verts
-                        .iter()
-                        .flatten()
-                        .copied()
-                        .filter(|&x| !vertex::is_shell_vertex(b, x).unwrap_or(false))
-                        .collect(),
-                    DeletionMarks::Retained => std::collections::BTreeSet::new(),
-                };
+                // still joins to `v`, so it ends at the last of them (not upstream), with a
+                // table of marks and with the caller's records alike. Upstream's walk marked
+                // everything joined to `v`; those marks belong to this delete's mark
+                // generation, released at its end, and nothing reads them after it (#6478:
+                // a blend's face deletes walked 548,247 faces on 408 chamfered rims, now
+                // 1,594).
+                // (a vertex whose test fails stays asked about, so the loop reports the
+                // failure after the walk, as before)
+                let mut asked = verts
+                    .iter()
+                    .flatten()
+                    .copied()
+                    .filter(|&x| !vertex::is_shell_vertex(b, x).unwrap_or(false))
+                    .collect();
                 marks.with_marks(env.records, env.key_of, |marks| {
                     tt::shell_traversal_to_vertices(k, b, marks, v, shell, &mut asked, lock)
                 })?;
@@ -4945,11 +4984,13 @@ pub(crate) fn collapse_certified_two_edge_faces_among(
 
 /// Collapses any two-edge sliver face that fails `SmFace` test 33 ("Face has Coincident
 /// Edges") and whose two edges share the same two distinct vertices and are certified
-/// coincident within the larger of their tolerances ([`Curve::proved_together`]). The
+/// coincident within the sum of their tolerances, the bound test 33 judges them by
+/// ([`tol::constructed_gap_bound`], [`Curve::proved_together`]). The
 /// tighter-tolerance edge is kept so the more accurate boundary curve and its UV trim
 /// curves stay undisturbed; the looser edge's face uses move onto it, receive fresh UV
 /// trim curves on their surviving face, and let [`update_tolerances_after_boolean`] grow
-/// the kept edge's tolerance only if that surviving face requires it. Each collapse runs
+/// the kept edge's tolerance only if that surviving face requires it, and only for a gap
+/// within the sum the pair was proved within. Each collapse runs
 /// inside a B-rep snapshot and is kept only if solid closure (`p2::is_manifold_solid`)
 /// and full Level-2 validation (`check_brep`, including pointers) do not regress.
 ///
@@ -4995,8 +5036,11 @@ pub fn collapse_proved_coincident_two_edge_faces(k: &mut Kernel, b: &mut Brep) -
         if !(t1.is_finite() && t2.is_finite()) {
             continue;
         }
-        let (keep, gone, tol) = if t1 <= t2 { (e1, e2, t2) } else { (e2, e1, t1) };
-        if tol <= 0.0 {
+        let (keep, gone) = if t1 <= t2 { (e1, e2) } else { (e2, e1) };
+        // test 33 calls the pair coincident within the sum of their tolerances, so the
+        // proof uses the same bound (validity §8)
+        let bound = tol::constructed_gap_bound(k, t1, t2);
+        if !(bound.is_finite() && bound > 0.0) {
             continue;
         }
         let (Some(rest_keep), Some(rest_gone)) = (
@@ -5023,7 +5067,7 @@ pub fn collapse_proved_coincident_two_edge_faces(k: &mut Kernel, b: &mut Brep) -
             continue;
         };
         let (i_keep, i_gone) = (b.edge(keep)?.interval, b.edge(gone)?.interval);
-        let proved = match c_keep.proved_together(k, &i_keep, c_gone, &i_gone, tol, &[]) {
+        let proved = match c_keep.proved_together(k, &i_keep, c_gone, &i_gone, bound, &[]) {
             Ok(v) => v,
             Err(e) if e.is_unported_or_cancelled() => return Err(e),
             Err(_) => false,
@@ -5066,6 +5110,11 @@ pub fn collapse_proved_coincident_two_edge_faces(k: &mut Kernel, b: &mut Brep) -
                 return Ok(false);
             }
             crate::topology::brep::validation::update_tolerances_after_boolean(k, b)?;
+            // the kept edge stands for both, so the gap the update measured to the faces it
+            // took over must lie within the bound proved; the update writes twice that gap
+            if tol::gap_past_bound(b.edge(keep)?.tolerance / 2.0, bound) {
+                return Ok(false);
+            }
             if let Some((before_ptrs, ref before_counts)) = before {
                 if let Some((after_ptrs, after_counts)) = sliver_check_state(k, b)? {
                     if (before_ptrs && !after_ptrs)
@@ -6443,9 +6492,12 @@ fn turn_to_nurbs_in(
         let approx_tol = 0.5 * edge_tol;
         let mut bsc: Option<Curve> = None;
 
-        // Copy pCurve if it's a kind of SmBSplineCurve
-        if let Some(base) = curve_bspline_base(curve) {
-            bsc = Some(Curve::from(base.clone()));
+        // Copy pCurve if it's a kind of SmBSplineCurve. The copy constructor's
+        // GetOrCreateGwNurbPointer makes a missing NURB first: a line or conic whose
+        // NURB was never built would otherwise give a B-spline without one, which the
+        // scaling transform then refuses (status 1001).
+        if let Some(base) = crate::curve::from_parameters::b_spline_part(k, curve)? {
+            bsc = Some(Curve::from(base.into_owned()));
         }
 
         // LiftCurve is pCurve is an SmCrvOnSurf (status ignored)
@@ -6852,7 +6904,14 @@ fn orient_ray_votes(
         if r1 == b.infinite_region() {
             return Ok(RayVotes::Skip);
         }
-        // point into different Regions and the first is NOT the infinite region
+        // (not upstream, #29713) a face of a cavity looks into the cavity's own void
+        // region, which is as right as looking into the infinite one
+        if let Some(r) = r1 {
+            if region_is_void(b, r)? {
+                return Ok(RayVotes::Skip);
+            }
+        }
+        // point into different Regions and the first is NOT a void one
         face1::swap_uv_with_notifications(k, b, face, env)?;
         marks.mark(k, Entity::Face(face), mark);
         return Ok(RayVotes::Skip);
@@ -7168,6 +7227,8 @@ mod tests {
             assert_ne!(legacy_key, body.key);
             let face = b.face_list()[0];
             let face_ref = key_of(EntityRef::Face(face));
+            let face_vertices =
+                crate::topology::face::p4::vertices(&b, face, None, false, None).unwrap();
             if fail_after_notifications {
                 // Defined NER after the actual public-edit notification prefix.
                 b.face_mut(face).unwrap().faceuse = None;
@@ -7225,9 +7286,13 @@ mod tests {
                 assert!(records
                     .values()
                     .any(|record| record.get_mark(MarkType::Mark2) > 0));
-                // the records keep the whole walk: every face left in the shell
-                assert!(b.face_list().iter().all(|&f| {
-                    records[&key_of(EntityRef::Face(f)).key].is_marked(&k.context, MarkType::Mark2)
+                // the records keep the walk's answer: the deleted face's vertices, all still
+                // joined to the shell, are marked (#6478: the walk ends once they are, so it
+                // need not mark every face left in the shell)
+                assert_eq!(face_vertices.len(), 4);
+                assert!(face_vertices.iter().all(|&v| {
+                    records[&key_of(EntityRef::Vertex(v)).key]
+                        .is_marked(&k.context, MarkType::Mark2)
                 }));
             }
             outer

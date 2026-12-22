@@ -47,6 +47,18 @@ pub(super) fn fixtures() -> Vec<(&'static str, Value)> {
                     "chamfer":{"corner":"fp.corner","top":"fp.top","bottom":"fp.bottom","hole_top":"fp.hole_top","hole_bottom":"fp.hole_bottom"}},"slot":"fp.slot"},
                 "direction":"inward"}),
         ),
+        (
+            "frame_end_plate_mating",
+            json!({"type":"frame_end_plate","mark":"EP-2",
+                "variant":{"profile":{"source":"library","profile":{"kind":"rect_tube","width":40,"height":40,"wall":3}},"tilt":0.0,"axis":"y"},
+                "ends":[{"plane":plane("ep2"),"member":{"feature":7,"line":"l1"},"number":1}],
+                "plate":{"x0":"ep2.x0","x1":"ep2.x1","y0":"ep2.y0","y1":"ep2.y1","thickness":"ep2.thickness",
+                    "chamfer":{"corner":"ep2.corner","top":"ep2.top","bottom":"ep2.bottom","hole_top":"ep2.hole_top","hole_bottom":"ep2.hole_bottom"}},
+                "holes":[{"x":"ep2.hole1.x","y":"ep2.hole1.y"}],
+                "bolt":"ep2.bolt","slot":"ep2.slot",
+                "mating":{"hole":"mt.hole","slot":"mt.slot","hole_top":"mt.hole_top","hole_bottom":"mt.hole_bottom"},
+                "direction":"outward"}),
+        ),
         ("frame_member_turn", json!({"type":"frame_member_turn","member":{"feature":7,"line":"l1"},"angle":"turn.angle"})),
         (
             "form",
@@ -56,6 +68,13 @@ pub(super) fn fixtures() -> Vec<(&'static str, Value)> {
                 "parameters":{"kind":"face","dimensions":[10,10,10],"segments":[1,1,1]}},"tolerance":"form.tolerance","targets":["B"]}),
         ),
         (
+            "surface_tspline",
+            json!({"type":"surface_tspline","definition":{
+                "placement":{"origin":[2,3,4],"axes":[[1,0,0],[0,1,0],[0,0,1]]},
+                "degree":[1,1],"s":[0,1],"t":[0,1],"runs":[{"column":[0,0,1]},{"column":[1,0,1]},{"row":[0,0,1]},{"row":[1,0,1]}],
+                "points":[[0,0,0],[10,0,0],[0,10,0],[10,10,0]],"weights":[1,1,1,1]}}),
+        ),
+        (
             "dogbone",
             json!({"type": "dogbone", "edges": [o], "faces": [o], "diameter": "dogbone.diameter", "style": "minimal", "gap": "dogbone.gap",
                 "max_angle": "dogbone.max_angle", "along": [0, 0, 1]}),
@@ -63,6 +82,10 @@ pub(super) fn fixtures() -> Vec<(&'static str, Value)> {
         (
             "frame_gusset",
             json!({"type":"frame_gusset","supports":[{"plane":plane("gusset1"),"member":{"feature":7,"line":"l1"}},{"plane":plane("gusset2"),"member":null}],"leg1":"gusset.leg1","leg2":"gusset.leg2","thickness":"gusset.thickness","relief":"gusset.relief","clip":"gusset.clip","offset":"gusset.offset","placement":"center"}),
+        ),
+        (
+            "frame_joint_plate",
+            json!({"type":"frame_joint_plate","joints":[{"plane":plane("jp1"),"members":[{"member":{"feature":7,"line":"l1"},"reach":"jp.member_reach"},{"member":{"feature":7,"line":"l2"}}]}],"reach":"jp.reach","fit_holes":3,"edges":"straight","thickness":"jp.thickness","sides":"one","cutback":"jp.cutback","setback":"jp.setback","lines":"two","pattern":"staggered","hole_diameter":"jp.hole_diameter","edge_distance":"jp.edge_distance","pitch":"jp.pitch","gauge":"jp.gauge","end_clearance":"jp.end_clearance"}),
         ),
         (
             "body_transfer",
@@ -151,6 +174,13 @@ pub(super) fn fixtures() -> Vec<(&'static str, Value)> {
             h
         }),
         ("thread", json!({"type": "thread", "face": o, "length": "thread.length"})),
+        // A clearance (#4087) is walked after the chamfer inputs: names and `dN` parameters go by
+        // position, so the inputs a build before it knew keep theirs.
+        (
+            "thread_with_clearance",
+            json!({"type": "thread", "face": o, "length": "thread.length", "tip": "start", "chamfer_angle": "thread.chamfer_angle",
+                "chamfer_depth": "thread.chamfer_depth", "clearance": "thread.clearance"}),
+        ),
         (
             "shaft_spline",
             json!({"type": "shaft_spline", "shaft": o, "shaft_start": o, "bore": o, "bore_start": o, "form": "involute",
@@ -179,6 +209,10 @@ pub(super) fn fixtures() -> Vec<(&'static str, Value)> {
         ("shell", json!({"type": "shell", "faces": [o], "thickness": "shell.thickness"})),
         ("dome", json!({"type": "dome", "face": o, "height": "dome.height"})),
         ("draft", json!({"type": "draft", "faces": [o], "angle": "draft.angle", "neutral": plane("draft_neutral"), "pull": [0, 0, 1]})),
+        (
+            "parting_draft",
+            json!({"type": "parting_draft", "plane": plane("parting_plane"), "angle": "parting_draft.angle", "normal": [0, 0, 1], "exclude": [o]}),
+        ),
         ("construction_plane", json!({"type": "construction_plane", "plane": plane("cplane")})),
         (
             "construction_plane_square_to_line",
@@ -211,6 +245,10 @@ pub(super) fn fixtures() -> Vec<(&'static str, Value)> {
         ("bounding_solid", json!({"type": "bounding_solid", "bodies": ["B"], "margin": "bounding.margin"})),
         ("pipe", json!({"type": "pipe", "path_sketch": 1, "path": ["l1"], "diameter": "pipe.diameter", "wall": "pipe.wall"})),
         ("cable_body", json!({"type": "cable_body", "route": 7})),
+        (
+            "solid_sweep",
+            json!({"type": "solid_sweep", "tool": "B", "motion": "screw", "path_sketch": 1, "path": ["l1"], "axis": ["solid_sweep.ax", "0", "1"], "origin": ["solid_sweep.x", "solid_sweep.y", "solid_sweep.z"], "distance": "solid_sweep.distance", "angle": "solid_sweep.angle", "pitch": "solid_sweep.pitch"}),
+        ),
         (
             "frame_member",
             json!({"type": "frame_member", "path_sketch": 1, "lines": ["l1"],
@@ -248,6 +286,10 @@ pub(super) fn fixtures() -> Vec<(&'static str, Value)> {
         (
             "cell_grid",
             json!({"type": "cell_grid", "sketch": 1, "profiles": {"type": "indices", "indices": [0]}, "sides": "cell_grid.sides", "size": "cell_grid.size", "web": "cell_grid.web", "angle": "cell_grid.angle", "margin": "cell_grid.margin", "anchor": ["cell_grid.x", "cell_grid.y", "cell_grid.z"], "depth": "cell_grid.depth"}),
+        ),
+        (
+            "living_hinge",
+            json!({"type": "living_hinge", "sketch": 1, "profiles": {"type": "indices", "indices": [0]}, "slot_length": "living_hinge.slot_length", "bridge": "living_hinge.bridge", "row_spacing": "living_hinge.row_spacing", "slot_width": "living_hinge.slot_width", "angle": "living_hinge.angle", "margin": "living_hinge.margin", "anchor": ["living_hinge.x", "living_hinge.y", "living_hinge.z"], "clip": "shorten"}),
         ),
         (
             "tab_slot",
@@ -364,6 +406,23 @@ pub(super) fn fixtures() -> Vec<(&'static str, Value)> {
         ("surface_match", json!({"type": "surface_match", "body": "B", "faces": [o], "target": "C", "edges": [o]})),
         ("surface_fair", json!({"type": "surface_fair", "body": "B", "faces": [o], "tolerance": "sfair.tolerance"})),
         (
+            "surface_rebuild",
+            json!({"type": "surface_rebuild", "body": "B", "faces": [o], "degree": {"u": 3, "v": 3}, "spans": {"u": 4, "v": 4},
+                "tolerance": "srebuild.tolerance"}),
+        ),
+        (
+            "surface_from_net",
+            json!({"type": "surface_from_net", "net": {"degree": {"u": 1, "v": 1},
+                "control_points": [[[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]], [[7.0, 8.0, 9.0], [10.0, 11.0, 12.0]]]}}),
+        ),
+        (
+            "edit_face",
+            json!({"type": "edit_face", "body": "B", "face": o,
+                "field": {"degree": {"u": 1, "v": 1}, "count": {"u": 2, "v": 2}, "knots": {"u": [0.0, 0.0, 1.0, 1.0], "v": [0.0, 0.0, 1.0, 1.0]},
+                    "vectors": [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0]]},
+                "made_on": {"degree": {"u": 3, "v": 3}, "count": {"u": 4, "v": 4}, "same_sense": true}, "freeform": true}),
+        ),
+        (
             "surface_morph",
             json!({"type": "surface_morph", "body": "B", "faces": [o], "base": "B", "base_face": o,
                 "control": "B", "control_face": o, "projection": {"kind": "direction", "dir": [1.0, 0.0, 0.0]},
@@ -431,7 +490,11 @@ pub(super) fn with_refs(name: &str, mut v: Value) -> Value {
     let o = [0, 0, 0];
     let tool = json!({"body": "B", "point": o});
     let extra = match name {
-        "extrude" | "extrude_thin" | "revolve" | "sweep" | "sweep_options" | "pipe" | "coil" | "cell_grid" | "thicken" => json!({"targets": ["B"]}),
+        "extrude" | "extrude_thin" | "revolve" | "sweep" | "sweep_options" | "pipe" | "coil" | "cell_grid" | "solid_sweep" => {
+            json!({"targets": ["B"], "target_features": [7]})
+        }
+        "thicken" => json!({"body_features": [7], "targets": ["B"], "target_features": [8]}),
+        "living_hinge" => json!({"targets": ["B"], "target_features": [7]}),
         "fillet_constant" | "fillet_chord" | "fillet_curvature" | "fillet_variable" | "fillet_spline" | "chamfer" | "vertex_chamfer" | "shell"
         | "dome" | "draft" | "offset_face" | "delete_face" | "replace_face" | "sheet_flange" | "sheet_hem" | "sheet_perforate" | "sheet_path"
         | "sheet_tab" | "sheet_unfold" | "boss" | "lip" | "snap_fit" | "rest" | "surface_offset" | "surface_midsurface" => {
@@ -441,16 +504,21 @@ pub(super) fn with_refs(name: &str, mut v: Value) -> Value {
         "tab_slot" => {
             json!({"tab_plates": [{"key": 1, "body": "B", "near": o}], "slot_plates": [{"key": 2, "body": "B"}], "sheet_picks": [{"kind": "joint", "key": 3, "name": "J"}]})
         }
-        "combine" => json!({"target": "B", "tools": ["B"]}),
+        "combine" => json!({"target": "B", "tools": ["B"], "tool_features": [7]}),
+        "boundary_fill" => json!({"tool_features": [7]}),
+        "scale" | "bounding_solid" | "align" | "remove" | "stitch" | "move" => json!({"body_features": [7]}),
         "pattern_rectangular" | "pattern_circular" | "pattern_path" | "mirror" => json!({"bodies": ["B"]}),
         "hole_simple" | "hole_drilled" | "hole_counterbore" | "hole_countersink" => json!({"points": {"sketch": 3, "ids": ["p"]}}),
-        "loft" => json!({"sections": [{"sketch": 4, "profiles": {"type": "all"}}, {"sketch": 5, "profiles": {"type": "all"}}], "targets": ["B"],
-            "rails": [{"sketch": 6, "curves": ["l1"]}], "centerline": {"sketch": 7, "curves": ["l2"]}}),
-        "split" | "surface_trim" => json!({"tool": tool}),
+        "loft" => {
+            json!({"sections": [{"sketch": 4, "profiles": {"type": "all"}}, {"sketch": 5, "profiles": {"type": "all"}}], "targets": ["B"], "target_features": [7],
+            "rails": [{"sketch": 6, "curves": ["l1"]}], "centerline": {"sketch": 7, "curves": ["l2"]}})
+        }
+        "split" => json!({"tool": tool, "tool_body_features": [7]}),
+        "surface_trim" => json!({"tool": tool}),
         "split_line" => json!({"sketch": 6, "line": "l1"}),
         "surface_loft" => json!({"sections": [{"sketch": 4}, {"sketch": 5}], "rails": [{"sketch": 6, "curves": ["l1"]}]}),
         "split_face" => json!({"body": "B", "tool": tool, "sketch": 6}),
-        "emboss" => json!({"face": {"body": "B", "at": o}, "targets": ["B"]}),
+        "emboss" => json!({"face": {"body": "B", "at": o}, "targets": ["B"], "target_features": [7]}),
         "sheet_fold" | "sheet_jog" => json!({"sketch": 7, "body": "B"}),
         "patch" => json!({"sketch": 8, "body": "B"}),
         "dogbone" => json!({"body": "B"}),

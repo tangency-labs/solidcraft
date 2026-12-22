@@ -80,9 +80,10 @@ pub(crate) fn legend(app: &SolveApp) -> Option<Details> {
 }
 
 thread_local! {
-    /// The model the legend last read and the kinds of face it has: read again only when the
-    /// model changes, so a large model is not walked every frame.
-    static SHOWN_KINDS: std::cell::RefCell<Option<(std::sync::Arc<solidcraft_engine::doc::ModelState>, Vec<FaceKind>)>> =
+    /// The model the legend last read (held weakly: a closed design's is freed) and the kinds of
+    /// face it has: read again only when the model changes, so a large model is not walked every
+    /// frame.
+    static SHOWN_KINDS: std::cell::RefCell<Option<(std::sync::Weak<solidcraft_engine::doc::ModelState>, Vec<FaceKind>)>> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -91,7 +92,7 @@ fn shown_kinds(app: &SolveApp) -> Vec<FaceKind> {
     let Ok(state) = app.session.world_state() else { return Vec::new() };
     SHOWN_KINDS.with_borrow_mut(|kept| {
         if let Some((model, kinds)) = kept.as_ref()
-            && std::sync::Arc::ptr_eq(model, &state)
+            && std::ptr::eq(model.as_ptr(), std::sync::Arc::as_ptr(&state))
         {
             return kinds.clone();
         }
@@ -100,7 +101,7 @@ fn shown_kinds(app: &SolveApp) -> Vec<FaceKind> {
             found.extend(solidcraft_kernel::face_kinds(&b.body));
         }
         let kinds: Vec<FaceKind> = found.into_iter().collect();
-        *kept = Some((state, kinds.clone()));
+        *kept = Some((std::sync::Arc::downgrade(&state), kinds.clone()));
         kinds
     })
 }
@@ -112,6 +113,7 @@ fn info(app: &mut SolveApp, ctx: &egui::Context, body: &str, face: usize) -> Opt
     let mut h = std::collections::hash_map::DefaultHasher::new();
     body.hash(&mut h);
     face.hash(&mut h);
+    app.session.uid.hash(&mut h);
     (std::sync::Arc::as_ptr(&app.session.doc) as usize).hash(&mut h);
     (std::sync::Arc::as_ptr(&app.session.model.state()) as usize).hash(&mut h);
     let key = h.finish();

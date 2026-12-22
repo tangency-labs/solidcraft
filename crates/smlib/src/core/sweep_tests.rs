@@ -164,13 +164,29 @@ fn case(name: &str) -> Case {
             Expect::Volume(4.0 * (3.0 * 20.0 - 2.0) / (12.0 * 10f64.to_radians().det_tan())),
         ),
         // The same strip leaning in so that its long walls meet just at the far end
-        // (10 tan θ = 1): the far end would pinch to the ridge, so it is refused.
+        // (10 tan θ = 1): it closes there into its ridge with no far cap, the hip
+        // roof at t = 0.1, 4 (60 - 2) / 1.2 = 580 / 3.
         "extrude_draft_ridge_on_far_end" => c(
             Op::Extrude(
                 polygon(&[[0.0, 0.0, 0.0], [20.0, 0.0, 0.0], [20.0, 2.0, 0.0], [0.0, 2.0, 0.0]]),
                 Z,
                 10.0,
                 0.1f64.det_atan(),
+                DraftCorner::Curvature,
+                true,
+            ),
+            Expect::Volume(580.0 / 3.0),
+        ),
+        // A 30 x 30 square with its corner (30, 30) cut back 1 along both sides, leaning in
+        // 45°: the bevel's wall closes at d = 1 / (2 - √2) = 1 + √2 / 2 (the inset sides
+        // x = y = 30 - d meet on its inset x + y = 59 - d√2) while the square is still open.
+        // To exactly that height the far cap would pinch: refused there (#29957).
+        "extrude_draft_pinch_on_far_end" => c(
+            Op::Extrude(
+                polygon(&[[0.0, 0.0, 0.0], [30.0, 0.0, 0.0], [30.0, 29.0, 0.0], [29.0, 30.0, 0.0], [0.0, 30.0, 0.0]]),
+                Z,
+                1.0 + 0.5 * std::f64::consts::SQRT_2,
+                0.25 * std::f64::consts::PI,
                 DraftCorner::Curvature,
                 true,
             ),
@@ -402,6 +418,7 @@ cases!(
     extrude_circle_drafted,
     extrude_draft_wall_closes,
     extrude_draft_ridge_on_far_end,
+    extrude_draft_pinch_on_far_end,
     revolve_rectangle_full,
     revolve_rectangle_quarter,
     sweep_circle_straight,
@@ -446,6 +463,26 @@ fn arcs_on_one_circle_sweep_one_wall() {
         }
         assert!(rel(area_got, want_area) < 1e-9, "{name}: solidcore area {area_got} vs analytic {want_area}");
     }
+}
+
+/// tangency-labs/solidcraft#11224: a rectangle swept round a closed rounded rectangle, turning
+/// with it, is built exactly, piece by piece: each of the rectangle's four sides sweeps a plane
+/// along each of the path's five line pieces (its bottom line is cut where the profile stands),
+/// and round each of its four arcs the two sides square to the arcs' axis sweep flat sectors of
+/// a ring (planes) and the two along it cylinders, of radius 6 and 10. So 5 · 4 + 4 · 2 = 28
+/// planes and 4 · 2 = 8 cylinders, no B-spline wall (the curve sweep fitted every wall as one),
+/// and the volume is Pappus' to 1e-9.
+#[test]
+fn a_closed_path_of_lines_and_arcs_sweeps_planes_and_cylinders() {
+    let Op::Sweep(profile, path, frame, cap) = case("sweep_round_a_closed_path").op else { panic!() };
+    let body = sweep_placed(&profile, &path, frame, cap).unwrap().0;
+    let (rec, _) = native(&to_arrays(&body).unwrap()).unwrap();
+    solidcore_ops::record_check::validate(&rec).unwrap();
+    let want = BTreeMap::from([("cylinder".to_owned(), 8), ("plane".to_owned(), 28)]);
+    assert_eq!(kinds(&rec), want);
+    let v = volume(&body, 1e-8).unwrap();
+    let pappus = 12.0 * (2.0 * (44.0 + 24.0) + 16.0 * PI);
+    assert!(rel(v, pappus) < 1e-9, "{v} against {pappus}");
 }
 
 fn near(a: [f64; 3], b: [f64; 3]) -> bool {
@@ -649,10 +686,12 @@ fn hostile_arguments_are_refused() {
     assert_eq!(face_section(&b, [0.5; 3], 0.01, [0.5; 3], [0.0; 3], 1e-6).err(), Some(Error::Argument), "no plane normal");
 }
 
-/// Parity: SolidCraft's sweep along a path none of its exact sweeps takes (a closed path, a
-/// corner, a curve) is solidcore-ops' `curve_sweep` under the capi's contract, bit for bit: the
-/// body's native bytes and the three placements, or a refusal from both. Round a closed path the
-/// profiles with holes are swept loop by loop there, the holes' tubes taken away.
+/// Parity: SolidCraft's sweep along a path none of its own exact sweeps takes (a closed path, a
+/// corner, a curve) is solidcore-ops', bit for bit: the body's native bytes and the three
+/// placements, or a refusal from both. Turning with a closed loop of lines and arcs that is
+/// solidcore-ops' exact sweep round it, `sweep_round_closed_path` (tangency-labs/solidcraft#11224);
+/// any other, and translated, `curve_sweep` under the capi's contract. Round a closed path the
+/// profiles with holes are swept loop by loop in both, the holes' tubes taken away.
 #[test]
 fn routed_curve_sweeps_are_solidcore_ops() {
     use super::sweep::ops_curves;
@@ -700,7 +739,15 @@ fn routed_curve_sweeps_are_solidcore_ops() {
             for (frame, of) in [(SweepFrame::Follow, ops::SweepFrame::Follow), (SweepFrame::Translate, ops::SweepFrame::Translate)] {
                 for cap in [true, false] {
                     let ours = sweep_placed(profile, path, frame, cap);
-                    let direct = ops::curve_sweep(&ops_curves(profile), &ops_curves(path), of, cap, solidcore_ops::Contract::Closed);
+                    let (curves, along) = (ops_curves(profile), ops_curves(path));
+                    let exact = match frame {
+                        SweepFrame::Follow => ops::sweep_round_closed_path(&curves, &along, cap),
+                        SweepFrame::Translate => Ok(None),
+                    };
+                    let direct = match exact {
+                        Ok(Some(built)) => Ok(built),
+                        _ => ops::curve_sweep(&curves, &along, of, cap, solidcore_ops::Contract::Closed),
+                    };
                     match (ours, direct) {
                         (Ok((b, m)), Ok((ob, om))) => {
                             assert_eq!(b.to_smb(false).unwrap(), ob.to_smb(false).unwrap(), "{frame:?} {cap} {profile:?} {path:?}");
