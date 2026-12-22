@@ -6662,8 +6662,9 @@ mod still_sheet_on_the_gpu {
     ) -> (Vec<egui::epaint::ClippedShape>, Vec<u8>) {
         let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, screen)), ..Default::default() };
         // The frame's textures go to the window, as a runner hands them over: a CPU picture is one.
-        let out = ctx.run_ui(input, |ui| paint(ui.painter()));
+        let mut out = ctx.run_ui(input, |ui| paint(ui.painter()));
         window.textures(&out.textures_delta);
+        out.textures_delta.clear();
         let jobs = ctx.tessellate(out.shapes.clone(), out.pixels_per_point);
         let pixels = window.paint(&jobs, [screen.x as u32, screen.y as u32], out.pixels_per_point, true);
         (out.shapes, pixels)
