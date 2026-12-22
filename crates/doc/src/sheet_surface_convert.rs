@@ -1776,13 +1776,14 @@ fn read_surfaces(
     let modelled_t = own.unwrap_or(t);
     let shapes: Vec<std::result::Result<Shape, &'static str>> = (0..count).map(|f| Shape::of(b, &q, f, outward && sheet.is_none(), tol)).collect();
     let shape = |f: usize| shapes.get(f).copied().unwrap_or(Err("a face the body does not have"));
+    // Whether two unit normals point the same way.
+    let meet = |a: Vec3, b: Vec3| a.dot(b).clamp(-1.0, 1.0).det_acos() <= SMOOTH;
     // Whether faces of shapes `x` and `y` meet smoothly at edge `e`: their normals at its middle.
     // Two planes need no point, a plane's normal being the same all over it. Any other two faces
     // at an edge with no middle can't be read: not smooth, and the body is refused (`no_middle`)
     // before anything read from it is given, as no seam is told from a rip there.
     let no_middle = std::cell::Cell::new(false);
     let smooth = |e: usize, x: &Shape, y: &Shape| -> bool {
-        let meet = |a: Vec3, b: Vec3| a.dot(b).clamp(-1.0, 1.0).det_acos() <= SMOOTH;
         match (middle_of(e), x, y) {
             (Some(m), ..) => meet(x.out(m), y.out(m)),
             (None, Shape::Plane { out: a, .. }, Shape::Plane { out: b, .. }) => meet(*a, *b),
@@ -2029,7 +2030,6 @@ fn read_surfaces(
             omitted.extend(skins.difference(&kept).copied());
         }
         let normal = |f: usize, p: Vec3| q.face_uv(f, p, near).and_then(|uv| q.face_normal(f, uv));
-        let opposed = |a: Vec3, b: Vec3| a.dot(-b).clamp(-1.0, 1.0).det_acos() <= SMOOTH;
         // The face across a wall `d` thick from face `g`: `d` into the material from a point
         // inside `g`, facing the other way. Points inside, as a rounded edge's tangent line
         // lies `d` from the plate's other side without being a wall.
@@ -2040,7 +2040,7 @@ fn read_surfaces(
                 let p = q.face_point(g, uv).filter(|p| q.face_contains(g, *p, tol * 10.0))?;
                 let n = q.face_normal(g, uv)?;
                 let back = p - n * d;
-                q.faces_at(back, tol * 10.0).into_iter().map(|(_, h)| h).find(|&h| h != g && normal(h, back).is_some_and(|m| opposed(n, m)))
+                q.faces_at(back, tol * 10.0).into_iter().map(|(_, h)| h).find(|&h| h != g && normal(h, back).is_some_and(|m| meet(n, -m)))
             })
         };
         let mut missing = BTreeSet::new();
@@ -2049,7 +2049,7 @@ fn read_surfaces(
                 if shape(g).is_ok() || omitted.contains(&g) || opened.contains(&g) || missing.contains(&g) {
                     continue;
                 }
-                let smooth_on = middle_of(e).is_some_and(|m| normal(f, m).zip(normal(g, m)).is_some_and(|(a, b)| opposed(a, -b)));
+                let smooth_on = middle_of(e).is_some_and(|m| normal(f, m).zip(normal(g, m)).is_some_and(|(a, b)| meet(a, b)));
                 if smooth_on && across_wall(g).is_some_and(|h| !omitted.contains(&h)) {
                     missing.insert(g);
                 }
