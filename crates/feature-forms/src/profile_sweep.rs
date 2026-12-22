@@ -23,7 +23,8 @@ pub struct SweepSettings {
     pub corner_angle: f64,
     /// How far the profile turns about the path from its start to its end, in degrees, at most
     /// 1440 either way: right-handed about the direction of travel when positive. A closed path
-    /// takes whole turns.
+    /// takes whole turns. From one ring to the next the profile turns by less than a half turn,
+    /// so a larger twist takes more segments along the path.
     pub twist: f64,
     /// The size of the profile at the end of the path relative to its start, across the path,
     /// 0.01 to 100. A closed path takes 1.
@@ -101,6 +102,7 @@ fn refusal(refused: Refused) -> super::SubdivisionError {
         Refused::Settings => bad(&format!(
             "Form Sweep takes 1 to {MAX_SEGMENTS} segments around the profile (at least 3 for a closed one), 1 to {MAX_ALONG} along the path \
              (at least 3 for a closed one), a corner angle of 1 to 180 degrees, a twist of at most {MAX_TWIST} degrees either way \
+             and of less than a half turn from one ring to the next (a larger twist takes more segments along the path), \
              and an end scale of {MIN_SCALE} to {MAX_SCALE}"
         )),
         Refused::Source => bad("the profile has too many points for Form Sweep, or a point that is not finite or lies beyond 100000 mm"),
@@ -123,7 +125,7 @@ fn refusal(refused: Refused) -> super::SubdivisionError {
         )),
         Refused::PathCrowded => bad("two neighbouring rings along the path fall together: use fewer segments along the path"),
         Refused::Reverses => bad("the path turns straight back on itself"),
-        Refused::AlongPath => bad("the profile lies along the path where the path starts: draw it across the path"),
+        Refused::AlongPath => bad("the profile lies along the path where the path starts, or one of its segments does: draw it across the path"),
         Refused::TooWide { reach, room } if reach.is_finite() && room.is_finite() => bad(&format!(
             "the profile reaches {reach:.3} mm into a corner or bend of the path where the path leaves it {room:.3} mm \
              (the length between its corners and ends, or the radius of the bend): the Form would fold. \
@@ -239,6 +241,7 @@ mod tests {
                 message(wrong.validate()),
                 "subdivision: Form Sweep takes 1 to 256 segments around the profile (at least 3 for a closed one), 1 to 256 along the path \
                  (at least 3 for a closed one), a corner angle of 1 to 180 degrees, a twist of at most 1440 degrees either way \
+                 and of less than a half turn from one ring to the next (a larger twist takes more segments along the path), \
                  and an end scale of 0.01 to 100",
                 "{wrong:?}"
             );
@@ -307,6 +310,18 @@ mod tests {
             vec![chain(&[(0, true)], true)],
         );
         assert!(message(built(&settings, &lengthwise, &up)).contains("draw it across the path"));
+        // Half a turn of twist in one segment along the path would cross the square's four columns
+        // on the path, and a whole turn in one would lose the twist; a third of a turn is taken.
+        let one = |twist: f64| SweepSettings { segments: 4, along: 1, twist, ..Default::default() };
+        for twist in [180.0, 360.0] {
+            assert!(square_on(&one(twist), &up).contains("of less than a half turn from one ring to the next"), "{twist}");
+        }
+        assert!(built(&one(120.0), &square(), &up).is_ok());
+        // An open profile with a leg up the path: the strip between that leg's ends would lie in
+        // one line.
+        let elbow = (vec![edge("e", &[[0.0, 0.0, 0.0], [0.0, 0.0, 10.0], [10.0, 0.0, 10.0]])], vec![chain(&[(0, true)], false)]);
+        let legs = SweepSettings { segments: 2, along: 1, ..Default::default() };
+        assert!(message(built(&legs, &elbow, &up)).contains("the profile lies along the path where the path starts, or one of its segments does"));
     }
 
     #[test]

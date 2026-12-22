@@ -749,7 +749,13 @@ segments around it, a closed path at least 3 along it, and each leg between
 two corners of the path at least one; the point a closed path starts at cuts
 it too, unless that point is a corner. Twist is at most 1440 degrees
 either way, as for a Sweep, and the end scale 0.01 to 100. The cage's 1875
-faces are Form Extrude's.
+faces are Form Extrude's. From one ring to the next the twist turns the
+profile by less than a half turn: at a half turn the Form would pinch onto the
+path between two rings, and beyond it the rings would lie where a smaller
+twist puts them. A larger twist takes more segments along the path, four turns
+at least 9. An open profile is refused too when one of its segments lies along
+the path where the path starts, since that strip of the Form would have no
+width.
 
 Preferences on the Design page control greedy selection, mesh feedback while
 dragging, the interactive fit tolerance, adjacent-face matching and the

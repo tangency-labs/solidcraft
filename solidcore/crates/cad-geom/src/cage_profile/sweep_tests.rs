@@ -490,6 +490,91 @@ fn a_twist_turns_each_ring_about_the_path_in_proportion_to_the_length_travelled(
 }
 
 #[test]
+fn a_twist_of_a_half_turn_or_more_from_one_ring_to_the_next_is_refused() {
+    let path = [v(0.0, 0.0, 0.0), v(0.0, 0.0, 40.0)];
+    let twisted = |twist: f64, segments: usize| Sweep {
+        twist,
+        caps: false,
+        ..along(4, segments)
+    };
+    let refused =
+        |corners: &[Vec3], path: &[Vec3], settings: Sweep| sweep(corners, path, &settings).err();
+    // In one segment every column runs straight from the first ring to the last. A half turn
+    // puts each corner of the last ring opposite where it started, so the four columns would
+    // cross at (0, 0, 20), and within 1e-9 degrees of it they as good as do. A whole turn puts
+    // the last ring where no twist puts it, and a turn and a half where a half does: the
+    // twist would be lost. 190 degrees would show as 170 the other way.
+    for twist in [180.0, -180.0, 180.0 - 1e-12, 190.0, 360.0, 540.0] {
+        assert_eq!(
+            refused(&square(), &path, twisted(twist, 1)),
+            Some(Refused::Settings),
+            "{twist}"
+        );
+    }
+    // Short of a half turn the twist is taken, either way.
+    for twist in [179.9, -179.9] {
+        assert_eq!(
+            refused(&square(), &path, twisted(twist, 1)),
+            None,
+            "{twist}"
+        );
+    }
+    // A third of a turn in one segment: the corner (5, 5) ends turned 120 degrees about +Z, at
+    // (5 cos 120 - 5 sin 120, 5 sin 120 + 5 cos 120), which is
+    // (-5 (1 + sqrt 3) / 2, 5 (sqrt 3 - 1) / 2).
+    let cage = sweep(&square(), &path, &twisted(120.0, 1)).unwrap();
+    let corner = column(&cage, v(5.0, 5.0, 0.0));
+    let root = 3.0_f64.sqrt();
+    let turned = v(-2.5 * (1.0 + root), 2.5 * (root - 1.0), 40.0);
+    assert!(
+        near(cage.points[4 + corner], turned),
+        "{:?}",
+        cage.points[4 + corner]
+    );
+    // The four turns of the largest twist turn each ring by a whole turn in four segments and
+    // by a half turn in eight.
+    for segments in [4, 8] {
+        assert_eq!(
+            refused(&square(), &path, twisted(1440.0, segments)),
+            Some(Refused::Settings),
+            "{segments}"
+        );
+    }
+    // What counts is how far the rings lie apart, not the twist over the number of segments.
+    // Round the right angle of 40 and 30 in a segment each, the mitre lies at 4/7 of the path:
+    // there 322 degrees have turned by 184, and 308 by 176 and by 132 more to the end.
+    let bent = right_angle();
+    assert_eq!(
+        refused(&square(), &bent, twisted(322.0, 2)),
+        Some(Refused::Settings)
+    );
+    assert_eq!(refused(&square(), &bent, twisted(308.0, 2)), None);
+    // Round a closed path the last ring turns on into the first. A rectangle with sides of 10,
+    // 40, 10 and 40 in that order from the corner it starts at, in five segments, of which the
+    // first side of 40 takes two: two turns of twist turn the rings by 72, 144, 144, 72 and,
+    // back to the first, 288 degrees. With a sixth segment the last side takes two as well,
+    // and they turn by 144 each.
+    let rectangle = [
+        v(0.0, 0.0, 0.0),
+        v(10.0, 0.0, 0.0),
+        v(10.0, 40.0, 0.0),
+        v(0.0, 40.0, 0.0),
+        v(0.0, 0.0, 0.0),
+    ];
+    let across = [
+        v(0.0, -1.0, -1.0),
+        v(0.0, 1.0, -1.0),
+        v(0.0, 1.0, 1.0),
+        v(0.0, -1.0, 1.0),
+    ];
+    assert_eq!(
+        refused(&across, &rectangle, twisted(720.0, 5)),
+        Some(Refused::Settings)
+    );
+    assert_eq!(refused(&across, &rectangle, twisted(720.0, 6)), None);
+}
+
+#[test]
 fn an_end_scale_grows_the_profile_across_the_path_in_proportion_to_the_length_travelled() {
     let path = [v(0.0, 0.0, 0.0), v(0.0, 0.0, 40.0)];
     let shrinking = Sweep {
@@ -712,6 +797,69 @@ fn an_open_profile_along_an_open_path_is_a_sheet_whose_corners_stay() {
 }
 
 #[test]
+fn an_open_profile_with_a_strip_along_the_path_is_refused() {
+    let path = vec![vec![v(0.0, 0.0, 0.0), v(0.0, 0.0, 40.0)]];
+    let open = |segments: usize, corner_angle: f64| Sweep {
+        corner_angle,
+        caps: false,
+        ..along(segments, 1)
+    };
+    let built = |profile: &[Vec3], settings: Sweep| {
+        let profile = vec![profile.to_vec()];
+        swept(&forward(&profile), &forward(&path), &settings)
+    };
+    // An elbow: 10 up the path, then 10 across it, which is extent enough across the path for
+    // the profile as a whole. With a segment on each leg the elbow is a station, and the
+    // first strip would lie between the columns of (0, 0, 0) and (0, 0, 10), which are one
+    // line, x = 0 and y = 0: its quad would have its four points in that line. With two
+    // segments on each leg, so would the two quads of the first leg.
+    let elbow = [v(0.0, 0.0, 0.0), v(0.0, 0.0, 10.0), v(10.0, 0.0, 10.0)];
+    for segments in [2, 4] {
+        assert_eq!(
+            built(&elbow, open(segments, 30.0)).err(),
+            Some(Refused::AlongPath),
+            "{segments}"
+        );
+    }
+    // With no corner the elbow is still the station half way along the profile's length of
+    // 20, and the surface passes through it, though its control there is no longer the elbow.
+    assert_eq!(
+        built(&elbow, open(2, 180.0)).err(),
+        Some(Refused::AlongPath)
+    );
+    // A first leg that leans 1 in 2000 across the path shows less than a thousandth of itself.
+    let upright = [v(0.0, 0.0, 0.0), v(0.005, 0.0, 10.0), v(10.0, 0.0, 10.0)];
+    assert_eq!(
+        built(&upright, open(2, 30.0)).err(),
+        Some(Refused::AlongPath)
+    );
+    // In one segment, and with no corner, the stations are the elbow's two ends, 10 apart
+    // across the path: the leg along the path makes no strip of its own, and the sheet is one
+    // quad from the profile's ends to where they lie 40 further along.
+    let cage = built(&elbow, open(1, 180.0)).unwrap();
+    let ends = [
+        v(0.0, 0.0, 0.0),
+        v(10.0, 0.0, 10.0),
+        v(0.0, 0.0, 40.0),
+        v(10.0, 0.0, 50.0),
+    ];
+    assert_eq!((cage.points.len(), cage.faces.len()), (4, 1));
+    for (index, end) in ends.into_iter().enumerate() {
+        assert!(near(cage.points[index], end), "{:?}", cage.points[index]);
+    }
+    // A first leg that leans 1 in 10 across the path makes a strip 1 wide: two rings of the
+    // three points, where they are drawn and 40 further along.
+    let leaning = [v(0.0, 0.0, 0.0), v(1.0, 0.0, 10.0), v(10.0, 0.0, 10.0)];
+    let cage = built(&leaning, open(2, 30.0)).unwrap();
+    assert_eq!((cage.points.len(), cage.faces.len()), (6, 2));
+    for (index, drawn) in leaning.into_iter().enumerate() {
+        assert!(near(cage.points[index], drawn), "{index}");
+        let carried = drawn + v(0.0, 0.0, 40.0);
+        assert!(near(cage.points[3 + index], carried), "{index}");
+    }
+}
+
+#[test]
 fn a_profile_at_the_far_end_of_the_path_is_carried_back_toward_its_start() {
     let high = square().map(|corner| corner + v(0.0, 0.0, 40.0));
     let cage = sweep(&high, &[v(0.0, 0.0, 0.0), v(0.0, 0.0, 40.0)], &along(4, 4)).unwrap();
@@ -780,12 +928,12 @@ fn refusals_say_what_is_wrong_with_the_settings_the_profile_or_the_path() {
             "{wrong:?}"
         );
     }
-    // The limits themselves are taken.
+    // The limits themselves are taken: four turns in nine segments, 160 degrees each.
     for right in [
         Sweep {
             twist: 1440.0,
             caps: false,
-            ..along(4, 4)
+            ..along(4, 9)
         },
         Sweep {
             scale: 0.01,

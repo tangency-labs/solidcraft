@@ -41,11 +41,15 @@ pub const MAX_TWIST: f64 = 1440.0;
 pub const MIN_SCALE: f64 = 0.01;
 /// The largest end scale, as a solid sweep takes.
 pub const MAX_SCALE: f64 = 100.0;
-/// The least share of its size that a profile shows across the path where the path starts.
+/// The least share of its size that a profile shows across the path where the path starts, and
+/// each strip of an open profile of its own.
 const ACROSS: f64 = 1e-3;
 /// How far the twist round a closed path may be from whole turns, in turns, and its end scale
 /// from 1.
 const CLOSES: f64 = 1e-9;
+/// How far short of a half turn the twist from one ring to the next stays at the least, in
+/// degrees.
+const SHORT_OF_HALF_TURN: f64 = 1e-9;
 
 /// How a profile is carried along a path. Lengths are in the unit of the points.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -60,7 +64,8 @@ pub struct Sweep {
     pub corner_angle: f64,
     /// How far the profile turns about the path from its start to its end, in degrees, at most
     /// [`MAX_TWIST`] either way. A positive twist turns right-handed about the direction of
-    /// travel. A closed path takes whole turns.
+    /// travel. A closed path takes whole turns. From one ring to the next the profile turns by
+    /// less than a half turn, so a larger twist takes more segments along the path.
     pub twist: f64,
     /// The size of the profile at the end of the path relative to its start, across the path,
     /// [`MIN_SCALE`] to [`MAX_SCALE`]. A closed path takes 1.
@@ -438,6 +443,33 @@ impl Carry<'_> {
     }
 }
 
+/// Whether the profile turns about the path by a half turn or more from one of `stations` to
+/// the next, and round a `closed` path from the last on to the first, where it turns by `twist`
+/// degrees over the path's length. Between two rings a column of the cage has no point of its
+/// own: at a half turn the columns would cross on the path, and beyond it the rings would lie
+/// where a smaller twist, or none, puts them.
+fn overtwisted(stations: &[Station], closed: bool, twist: f64) -> bool {
+    let wrap = stations.first().filter(|_| closed);
+    let after = stations.iter().skip(1).map(|station| station.share);
+    let after = after.chain(wrap.map(|first| first.share + 1.0));
+    stations.iter().zip(after).any(|(station, after)| {
+        ((after - station.share) * twist).abs() >= 180.0 - SHORT_OF_HALF_TURN
+    })
+}
+
+/// Whether a strip of an open profile's surface lies along the path where the path starts,
+/// which it does along `heading`: two neighbouring stations of `section`, which the surface
+/// passes through, show no more than [`ACROSS`] of the distance between them across the path.
+/// Along a straight path their columns would be one line, and the strip between them would
+/// have no width.
+fn strip_along(section: &Section, heading: Vec3) -> bool {
+    section.stations.windows(2).any(|pair| {
+        let side = chord(pair);
+        let seen = side - heading * side.dot(heading);
+        seen.len() <= ACROSS * side.len()
+    })
+}
+
 /// Whether a column of `rings` steps back, or does not step on, from one station of the path
 /// to the next along the direction between their tangents, so that the surface would fold:
 /// [`Refused::TooWide`] with how far that point of the profile reaches into the path there,
@@ -526,7 +558,10 @@ fn folds(rings: &[Vec<Vec3>], stations: &[Station], closed: bool, length: f64) -
 /// closed surface.
 ///
 /// The profile is refused when it crosses or touches itself as the path sees it where it
-/// starts: a closed profile in its plane, an open one seen along the path.
+/// starts: a closed profile in its plane, an open one seen along the path. An open one is
+/// refused too when a strip of it lies along the path there ([`Refused::AlongPath`]), and
+/// a twist when it turns the profile by a half turn or more from one ring to the next
+/// ([`Refused::Settings`]).
 pub fn swept(profile: &[Path], path: &[Path], sweep: &Sweep) -> Result<ProfileCage, Refused> {
     if !sweep.in_range() {
         return Err(Refused::Settings);
@@ -556,6 +591,9 @@ pub fn swept(profile: &[Path], path: &[Path], sweep: &Sweep) -> Result<ProfileCa
         (turns_round - turns_round.round()).abs() <= CLOSES && (sweep.scale - 1.0).abs() <= CLOSES;
     if looped && !closes {
         return Err(Refused::ClosedTwist);
+    }
+    if overtwisted(&stations, looped, sweep.twist) {
+        return Err(Refused::Settings);
     }
     let [_, _, heading] = facing;
     // A closed profile runs anticlockwise about the normal of its plane that points along the
@@ -592,6 +630,10 @@ pub fn swept(profile: &[Path], path: &[Path], sweep: &Sweep) -> Result<ProfileCa
     }
     let corner_angle = sweep.corner_angle.to_radians();
     let section = Section::new(&chain, &turns, closed, corner_angle, segments)?;
+    // A closed profile shows every side across the path, since its plane does.
+    if !closed && strip_along(&section, heading) {
+        return Err(Refused::AlongPath);
+    }
     let carry = Carry {
         stations: &stations,
         facing,

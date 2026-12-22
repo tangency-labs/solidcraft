@@ -319,6 +319,15 @@ mod tests {
             request.as_object_mut().unwrap().extend(wrong.as_object().unwrap().clone());
             assert!(refused(&mut s, request).contains("an end scale of 0.01 to 100"), "{wrong}");
         }
+        // Four turns of twist in four segments along the path would turn each ring by more than
+        // a whole turn from the one before, and the rings would lie where a smaller twist puts them.
+        let twisted = refused(&mut s, json!({"sketch":profile,"path_sketch":path,"along":4,"twist":1440}));
+        assert!(twisted.contains("of less than a half turn from one ring to the next"), "{twisted}");
+        // An open profile with a leg up a straight path: 10 up Z from the origin, then 10 along X.
+        let elbow = sketched(&mut s, "XZ", "Elbow", &[("sketch.line", json!({"points":[[0,0],[0,-10],[10,-10]]}))]);
+        let straight = sketched(&mut s, "XZ", "Straight", &[("sketch.line", json!({"points":[[0,0],[0,-30]]}))]);
+        let strip = refused(&mut s, json!({"sketch":elbow,"path_sketch":straight,"segments":2,"along":1}));
+        assert!(strip.contains("the profile lies along the path where the path starts, or one of its segments does"), "{strip}");
         // A profile wider than the first leg is long folds into the corner: 100 wide, set back
         // 50 from the corner on a leg of 40.
         let wide = sketched(&mut s, "XY", "Wide", &[("sketch.rectangle.two_point", json!({"p0":[-50,-5],"p1":[50,5]}))]);
