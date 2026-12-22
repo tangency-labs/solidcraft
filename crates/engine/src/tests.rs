@@ -2282,6 +2282,7 @@ mod kicad_import;
 mod large_step_import;
 mod loft_ring;
 mod loft_spacing;
+mod match_surface_gap_saved;
 mod midsurface_blend_pairs_saved;
 mod mirror_placed;
 mod mirror_planes;
