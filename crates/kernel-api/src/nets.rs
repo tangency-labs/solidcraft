@@ -839,10 +839,11 @@ pub trait ControlNets: Backend {
 
     /// `body` with the faces `faces` names (indices into its record; a repeat is one) on their
     /// exact NURBS forms: a plane, cylinder, cone, sphere or torus face put on the B-spline surface
-    /// it is, on the same parameters, so the same faces, edges, vertices and loops in the same
-    /// order, each converted face with its own box and trims, every point where it was. A face on
-    /// a B-spline surface already is left as it is. With the result, what was done to each face,
-    /// in the order asked.
+    /// it is, the same faces, edges, vertices and loops in the same order, every point where it
+    /// was. A face [`ControlNets::edit_net`] reads a net of is on that net after, untrimmed, its
+    /// points at the same indices; any other face (a plane with a hole, or of five edges) keeps
+    /// its own box and trims. A face on a B-spline surface already is left as it is. With the
+    /// result, what was done to each face, in the order asked.
     ///
     /// A kernel without the conversion refuses it ([`ConvertRefused::Unsupported`]).
     ///

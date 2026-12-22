@@ -1,7 +1,8 @@
 use super::*;
 use crate::body::{make_box, make_cone, make_cylinder, make_sphere, make_torus};
 use crate::check::CheckLevel;
-use crate::surface_cvs::face_surface_net;
+use crate::surface_cvs::{face_edit_net, face_surface_net, FaceNet};
+use crate::sweep::{extrude, Curve as Profile, DraftCorner};
 use solidcore_record::brep::{Curve, Loop};
 use std::f64::consts::PI;
 
@@ -171,7 +172,7 @@ fn a_cone_converts_with_and_without_its_apex() {
     );
 }
 
-/// A box's faces are planes, each a bilinear spline on its own box after: 10 × 20, 10 × 30 and
+/// A box's faces are planes, each a bilinear spline, whole, after: 10 × 20, 10 × 30 and
 /// 20 × 30 mm. Converted again, nothing changes: every face is reported as already a spline.
 #[test]
 fn a_box_s_planes_convert_once_and_then_are_already_splines() {
@@ -196,14 +197,15 @@ fn a_box_s_planes_convert_once_and_then_are_already_splines() {
     );
 }
 
-/// A plane face whose pcurves run a hair past its box (its box shrunk by 1e-7 on every side, as
-/// a face whose edges' tolerance carries them past it): its form's net spans the box its pcurves
-/// reach (the box before shrinking), so their ends are on the plane, and its edges lie on the
-/// new surface as on the old (to rounding, 1e-12 of the box's size), not 1e-7 off as on a net
-/// clamped to the box. The face's own box is kept.
+/// A plane face on its own box (a cylinder's cap: one edge, so no net Edit Face takes) whose
+/// pcurves run a hair past that box (shrunk by 1e-7 on every side, as a face whose edges'
+/// tolerance carries them past it): its form's net spans the box its pcurves reach (the box before
+/// shrinking), so their ends are on the plane, and its edges lie on the new surface as on the old
+/// (to rounding, 1e-12 of the body's size, 20), not 1e-7 off as on a net clamped to the box. The
+/// face's own box is kept.
 #[test]
 fn a_plane_whose_pcurves_run_past_its_box_keeps_its_edges() {
-    let body = make_box([1.0, -2.0, 3.0], [10.0, 20.0, 30.0]).unwrap();
+    let body = make_cylinder([1.0, -2.0, 3.0], 10.0, 20.0).unwrap();
     let (mut record, faces) = faces_of(&body, "plane");
     let f = faces[0];
     let d = &mut record.faces[f].domain;
@@ -216,9 +218,210 @@ fn a_plane_whose_pcurves_run_past_its_box_keeps_its_edges() {
     assert_eq!(after.faces[f].domain, record.faces[f].domain);
     let now_off = edges_off(&after, f, &after.faces[f].surface);
     assert!(
-        (now_off - was_off).abs() <= 1e-12 * 50.0,
+        (now_off - was_off).abs() <= 1e-12 * 20.0,
         "edges {was_off} off before, {now_off} after"
     );
+}
+
+/// Whether two nets are one net: the same shape, rationality and ties, and every knot, point and
+/// weight within 1e-12 of the larger of 1 and the net's size (the form is written and read once
+/// more on the way through a sheet).
+fn one_net(a: &FaceNet, b: &FaceNet) -> bool {
+    let size = a
+        .net
+        .points
+        .iter()
+        .flatten()
+        .fold(1.0_f64, |m, c| m.max(c.abs()));
+    let near = |x: &[f64], y: &[f64]| {
+        x.len() == y.len() && x.iter().zip(y).all(|(p, q)| (p - q).abs() <= 1e-12 * size)
+    };
+    let (m, n) = (&a.net, &b.net);
+    a.rational == b.rational
+        && a.trimmed == b.trimmed
+        && (m.rows, m.cols, m.degree, &m.ties) == (n.rows, n.cols, n.degree, &n.ties)
+        && near(m.points.as_flattened(), n.points.as_flattened())
+        && near(&m.weights, &n.weights)
+        && near(&m.knots[0], &n.knots[0])
+        && near(&m.knots[1], &n.knots[1])
+}
+
+/// Converts `faces` of `record` at once. Each face Edit Face reads a net of (`face_edit_net`) has
+/// that net after, at the same indices and untrimmed; each other face, a plane, reads as trimmed
+/// on its box. Returns how many of each, and the converted record.
+fn keeps_the_edit_nets(record: &Brep, faces: &[usize], what: &str) -> ([usize; 2], Brep) {
+    let (after, _) = convert_faces(record, faces).unwrap();
+    let mut counts = [0, 0];
+    for &f in faces {
+        let now = face_surface_net(&after, f, 1 << 16).unwrap();
+        match face_edit_net(record, f, 1 << 16) {
+            Ok(before) => {
+                assert!(
+                    one_net(&before, &now) && !now.trimmed,
+                    "{what} face {f}: {before:?} became {now:?}"
+                );
+                counts[0] += 1;
+            }
+            Err(_) => {
+                assert_eq!(surface_kind(&record.faces[f].surface), "plane", "{what}");
+                assert!(now.trimmed, "{what} face {f}: {now:?}");
+                counts[1] += 1;
+            }
+        }
+        let off = edges_off(&after, f, &after.faces[f].surface);
+        assert!(off <= after.tolerance, "{what} face {f}: edges {off} off");
+    }
+    // each face faces the way it did: its uses in the shells are the ones it had
+    assert_eq!(after.shells, record.shells, "{what}");
+    assert_eq!(after.edges, record.edges, "{what}");
+    (counts, after)
+}
+
+/// A converted face has the net Edit Face moved on it before (points, weights, knots, direction),
+/// so an edit saved on that net stays on it: a box's six faces, and a cylinder's, a frustum's, a
+/// cone's, a sphere's and a torus's round face. The round bodies' caps are circles, which have no
+/// such net: two on the cylinder and the frustum, one on the cone.
+#[test]
+fn a_converted_face_has_the_net_edit_face_moves() {
+    for (what, body, want) in [
+        (
+            "box",
+            make_box([1.0, -2.0, 3.0], [10.0, 20.0, 30.0]),
+            [6, 0],
+        ),
+        ("cylinder", make_cylinder([0.0; 3], 10.0, 20.0), [1, 2]),
+        ("frustum", make_cone([0.0; 3], 10.0, 5.0, 10.0), [1, 2]),
+        ("cone", make_cone([0.0; 3], 10.0, 0.0, 10.0), [1, 1]),
+        ("sphere", make_sphere([1.0, 2.0, 3.0], 5.0), [1, 0]),
+        ("torus", make_torus([0.0; 3], 10.0, 2.0), [1, 0]),
+    ] {
+        let (record, _) = body.unwrap().to_record().unwrap();
+        let all: Vec<usize> = (0..record.faces.len()).collect();
+        assert_eq!(keeps_the_edit_nets(&record, &all, what).0, want, "{what}");
+    }
+}
+
+/// The closed outline `corners` (in the XY plane, counter-clockwise) 10 mm up.
+fn prism(corners: &[[f64; 2]]) -> Body {
+    let at = |i: usize| {
+        let [x, y] = corners[i % corners.len()];
+        [x, y, 0.0]
+    };
+    let outline: Vec<Profile> = (0..corners.len())
+        .map(|i| Profile::Line {
+            start: at(i),
+            end: at(i + 1),
+        })
+        .collect();
+    let up = [0.0, 0.0, 1.0];
+    extrude(&outline, up, 10.0, 0.0, DraftCorner::Curvature, true).unwrap()
+}
+
+/// The two ends of a prism (its faces square to z), by record index.
+fn ends(record: &Brep) -> Vec<usize> {
+    let level = |f: &Face| {
+        let mut z = Vec::new();
+        for l in &f.loops {
+            let Loop::Edges { edges } = l else { continue };
+            for u in edges {
+                for v in record.edges[u.edge as usize].vertices {
+                    z.push(record.vertices[v as usize].point[2]);
+                }
+            }
+        }
+        z.windows(2).all(|w| (w[0] - w[1]).abs() < 1e-9)
+    };
+    (0..record.faces.len())
+        .filter(|&f| level(&record.faces[f]))
+        .collect()
+}
+
+/// Planar ends of three and four sides that aren't rectangles take the net Edit Face moves, whole:
+/// a trapezoid of 20 and 10 by 10 (150 mm²) and a right triangle of 20 by 10 (100 mm², its fourth
+/// side collapsed to a corner). An end Edit Face has no net of keeps its own box and is trimmed on
+/// it: a pentagon ((0, 0), (10, 0), (12, 6), (5, 10), (-2, 6): half of 60 + 90 + 50 = 100 mm²) and
+/// a dart whose Coons patch folds at its reflex corner ((0, 0), (4, 0), (1, 1), (0, 4): half of
+/// 4 + 4 = 4 mm²). Their walls are rectangles. The areas stay, and each body stays a solid.
+#[test]
+fn a_planar_outline_of_three_or_four_sides_is_its_whole_net() {
+    for (what, corners, own, area) in [
+        (
+            "trapezoid",
+            &[[0.0, 0.0], [20.0, 0.0], [15.0, 10.0], [5.0, 10.0]][..],
+            true,
+            150.0,
+        ),
+        (
+            "triangle",
+            &[[0.0, 0.0], [20.0, 0.0], [0.0, 10.0]][..],
+            true,
+            100.0,
+        ),
+        (
+            "pentagon",
+            &[
+                [0.0, 0.0],
+                [10.0, 0.0],
+                [12.0, 6.0],
+                [5.0, 10.0],
+                [-2.0, 6.0],
+            ][..],
+            false,
+            100.0,
+        ),
+        (
+            "dart",
+            &[[0.0, 0.0], [4.0, 0.0], [1.0, 1.0], [0.0, 4.0]][..],
+            false,
+            4.0,
+        ),
+    ] {
+        let (record, _) = prism(corners).to_record().unwrap();
+        let all: Vec<usize> = (0..record.faces.len()).collect();
+        let (counts, after) = keeps_the_edit_nets(&record, &all, what);
+        let walls = corners.len();
+        let want = if own { [walls + 2, 0] } else { [walls, 2] };
+        assert_eq!(counts, want, "{what}");
+        let (converted, order) = Body::from_record(&after, true).unwrap();
+        for f in ends(&after) {
+            let a = converted.face_area(&order, f, 1e-9).unwrap();
+            assert!((a - area).abs() <= 1e-6 * area, "{what} face {f}: area {a}");
+        }
+        assert!(converted.is_manifold_solid().unwrap(), "{what}");
+    }
+}
+
+/// A quarter disc's ends (r 10, two radii and an arc: π·10²/4 = 78.540 mm²) have three edges, one
+/// an arc: each takes the rational net Edit Face reads, whole, its arc a side at the arc's own
+/// pace.
+#[test]
+fn a_planar_face_with_an_arc_is_its_whole_rational_net() {
+    let line = |start: [f64; 3], end: [f64; 3]| Profile::Line { start, end };
+    let outline = [
+        line([0.0; 3], [10.0, 0.0, 0.0]),
+        Profile::Arc {
+            center: [0.0; 3],
+            axis: [0.0, 0.0, 1.0],
+            reference: [1.0, 0.0, 0.0],
+            radius: 10.0,
+            start: 0.0,
+            end: PI / 2.0,
+        },
+        line([0.0, 10.0, 0.0], [0.0; 3]),
+    ];
+    let up = [0.0, 0.0, 1.0];
+    let body = extrude(&outline, up, 10.0, 0.0, DraftCorner::Curvature, true).unwrap();
+    let (record, _) = body.to_record().unwrap();
+    let flat = ends(&record);
+    let (counts, after) = keeps_the_edit_nets(&record, &flat, "quarter disc");
+    assert_eq!(counts, [2, 0]);
+    let (converted, order) = Body::from_record(&after, true).unwrap();
+    for f in flat {
+        let net = face_surface_net(&after, f, 1 << 16).unwrap();
+        assert!(net.rational && !net.trimmed, "{net:?}");
+        let a = converted.face_area(&order, f, 1e-9).unwrap();
+        assert!((a - 25.0 * PI).abs() <= 1e-6 * 25.0 * PI, "area {a}");
+    }
 }
 
 /// A cylinder label written without its NURBS form (as another producer may: its pcurves in the

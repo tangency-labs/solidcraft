@@ -4433,9 +4433,10 @@ pub enum FeatureKind {
     },
     /// The faces at `faces` of `body` put on their exact NURBS forms (`surface.convert_to_nurbs`):
     /// a plane, cylinder, cone, sphere or torus face becomes a face on the B-spline surface it is
-    /// (rational for the round ones), on the same parameters, so its edges, trims and names stay
-    /// and every point is where it was. A face already on a B-spline surface is left as it is,
-    /// with a warning; a blend or sweep face is refused.
+    /// (rational for the round ones), so its edges and names stay and every point is where it was.
+    /// Its net is the one a freeform `EditFace` moves, so such an edit after it holds. A face
+    /// already on a B-spline surface is left as it is, with a warning; a blend or sweep face is
+    /// refused.
     SurfaceConvertToNurbs {
         body: BodyName,
         faces: Vec<FacePick>,
