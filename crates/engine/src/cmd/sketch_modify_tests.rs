@@ -11354,3 +11354,35 @@ fn only_missing_glyphs_path_text_and_whitespace_font_warn_once_through_roundtrip
     let reopened_warn = reopened.model.result(sketch_id).and_then(|res| res.warning.as_deref()).unwrap_or_default();
     assert_eq!(reopened_warn, warn);
 }
+
+/// #15301: a letter traced from an SVG was refused ("Bad CurveCusp") for a cubic whose last
+/// handle is very short: it turns tightest just inside its end. That is no cusp or
+/// self-intersection, and the outline extrudes exactly, whichever way the cubic was drawn.
+#[test]
+fn control_cubic_turning_sharply_beside_its_end_extrudes_to_derived_volume() {
+    // x(t) = 3t - t^3, y(t) = h t^3 on [0, 1]: x only grows, so the outline never meets itself.
+    // The radius of curvature is 1.5 ((1 - t^2)^2 + h^2 t^4)^1.5 / (h t), smallest near
+    // 1 - t = 5 h^2 / 12, inside the curve, where it is 1.5 h^2: 1.5e-4 mm for h = 0.01 and
+    // 1.5e-6 mm for h = 0.001, below the 2e-4 mm (the curve's 2 mm over 1e4) the check asks.
+    for (h, reversed) in [(0.01, false), (0.01, true), (0.001, false), (0.001, true)] {
+        let mut s = new_sketch();
+        let mut cubic = json!([[0, 0], [1, 0], [2, 0], [2, h]]);
+        if reversed {
+            cubic.as_array_mut().unwrap().reverse();
+        }
+        run(&mut s, "sketch.spline.control_point", json!({ "points": cubic }));
+        run(&mut s, "sketch.line", json!({"points": [[2, h], [2, 1], [0, 1], [0, 0]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance": 2, "operation": "new"}));
+        let measured = run(&mut s, "inspect.measure", json!({}));
+        let bodies = measured["bodies"].as_array().unwrap();
+        assert_eq!(bodies.len(), 1, "h {h}, reversed {reversed}: {measured}");
+        assert_eq!(bodies[0]["closed"], true, "h {h}, reversed {reversed}: {measured}");
+        // Under the cubic: the integral of y dx = h t^3 (3 - 3t^2) dt = h (3/4 - 3/6) = h/4.
+        // The outline holds the 2 x 1 rectangle less that, 2 mm high. The bound is the 1e-6 mm
+        // modelling tolerance over the solid's area (under 17 mm^2), far below the h/2 taken off.
+        let expected = 2.0 * (2.0 - h / 4.0);
+        let volume = bodies[0]["volume_mm3"].as_f64().unwrap();
+        assert!((volume - expected).abs() < 1.7e-5, "h {h}, reversed {reversed}: {volume} vs {expected} mm^3");
+    }
+}
