@@ -6323,6 +6323,56 @@ fn a_mutual_trim_of_three_takes_a_closed_revolved_surface() {
     }
 }
 
+/// One surface body of several shells, some closed, is trimmed again and again (#35984). Two cans
+/// of radius 10 and height 20 on one axis are 600π each; the first cut at z = -8 keeps 260π and the
+/// other stays closed, written to STEP as the solid the kernel holds, as an uncut can is. Cut
+/// again, the other one keeps its top and 10 of its wall, 300π, and the first its top and 5, 200π.
+/// The same with the second can made without its top, 500π, and the first closed from the start.
+#[test]
+fn a_surface_of_open_and_closed_shells_is_trimmed_again() {
+    let pi = std::f64::consts::PI;
+    let (top, other) = (json!([5, 0, 0]), json!([10, 0, -31]));
+    for (points, curves, faces, whole) in [
+        (json!([[0, 30], [10, 30], [10, 50], [0, 50]]), json!(["l1", "l2", "l3", "l4", "l5", "l6"]), 3, 600.0 * pi),
+        (json!([[10, 30], [10, 50], [0, 50]]), json!(["l1", "l2", "l3", "l4", "l5"]), 2, 500.0 * pi),
+    ] {
+        let mut s = crate::session();
+        let mut run = |cmd: &str, p: serde_json::Value| s.execute(cmd, &p).unwrap_or_else(|e| panic!("{cmd}: {e}"));
+        run("sketch.create", json!({"plane": "XZ", "name": "S"}));
+        run("sketch.line", json!({"points": [[0, 0], [10, 0], [10, 20], [0, 20]]}));
+        run("sketch.line", json!({"points": points}));
+        run("sketch.finish", json!({}));
+        run("surface.revolve", json!({"sketch": "S", "axis": "Z", "curves": curves, "body_name": "Can"}));
+        for (z, name) in [(-8, "First"), (-40, "Second"), (-5, "Third")] {
+            run("sketch.create", json!({"plane": "XY", "offset": z, "name": format!("S{name}")}));
+            run("sketch.rectangle.two_point", json!({"p0": [-15, -15], "p1": [15, 15]}));
+            run("sketch.finish", json!({}));
+            run("surface.patch", json!({"sketch": format!("S{name}"), "body_name": name}));
+        }
+        let near = |s: &Session, want: f64, count: usize, what: &str| {
+            let (area, got, open) = sheet_of(s, "Can");
+            assert!((area - want).abs() < want * 1e-9 && got == count && open, "{what}: {area} vs {want}, {got} faces");
+        };
+        s.execute("surface.trim", &json!({"body": "Can", "tool": {"body": "First"}, "keep": [top, other]})).unwrap();
+        near(&s, 260.0 * pi + whole, 2 + faces, "the first cut");
+        let step = solidcraft_kernel::step_export(&[&s.model.state().body("Can").unwrap().body], "SolidCraft").unwrap();
+        assert_eq!(step.matches("ADVANCED_FACE(").count(), 2 + faces, "every face is written");
+        assert_eq!(step.matches("MANIFOLD_SOLID_BREP(").count(), usize::from(faces == 3));
+        // The second can's top (where it has one) and 10 of its wall, by the whole sheet and in a mutual trim.
+        let left = 200.0 * pi + if faces == 3 { 100.0 * pi } else { 0.0 };
+        for trim in [
+            json!({"body": "Can", "tool": {"body": "Second"}, "keep": [top, other]}),
+            json!({"body": "Can", "keep": [top, other], "with": "Second", "keep_with": [1, 1, -40]}),
+        ] {
+            s.execute("surface.trim", &trim).unwrap();
+            near(&s, 260.0 * pi + left, 1 + faces, "the other can");
+            s.execute("edit.undo", &json!({})).unwrap();
+        }
+        s.execute("surface.trim", &json!({"body": "Can", "tool": {"body": "Third"}, "keep": [top, other]})).unwrap();
+        near(&s, 200.0 * pi + whole, 2 + faces, "the first can again");
+    }
+}
+
 /// A solid is still no surface to trim: as the body to cut, as the cutting body and on either side
 /// of a mutual trim it is refused by name, and the design is left as it was. A saved trim whose
 /// surface an earlier edit closes into a solid is refused in the rebuild, and the solid stays: the

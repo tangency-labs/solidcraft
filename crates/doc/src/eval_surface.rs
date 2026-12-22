@@ -2422,13 +2422,13 @@ fn round_to_faces(
 }
 
 /// `shown` (the body `b`, or a copy of it placed elsewhere) with nothing inside
-/// ([`kernel::as_surface`]) where `b` is a surface that closes on itself, as a trim by a whole
-/// surface needs it; `None` where it is open, or is a mesh, which the kernel answers for itself. A
-/// surface feature's closed result is a surface body by the model's word alone
-/// ([`ModelBody::sheet`]): the kernel holds it as a solid. A body that is a solid to the model too is
-/// refused: Trim makes no open shell of it.
+/// ([`kernel::as_surface`]) where `b` is a surface with a shell that closes on itself, alone or
+/// beside open ones, as a trim by a whole surface needs it; `None` where every shell is open or
+/// empty already, or it is a mesh, which the kernel answers for itself. A surface feature's closed
+/// result is a surface body by the model's word alone ([`ModelBody::sheet`]): the kernel holds it
+/// as a solid. A body that is a solid to the model too is refused: Trim makes no open shell of it.
 fn emptied_where_closed(b: &ModelBody, shown: &kernel::Body) -> Result<Option<kernel::Body>> {
-    if shown.is_mesh() || shown.is_surface() {
+    if shown.is_mesh() || shown.material_region_count() == 0 {
         return Ok(None);
     }
     if !b.is_surface() {
@@ -2445,14 +2445,14 @@ fn trimmed_as_a_surface(b: &ModelBody, shown: Traced) -> Result<Traced> {
     })
 }
 
-/// `made`, what a trim kept of `b`, where `b` was emptied for it ([`emptied_where_closed`]) and
-/// every piece was kept, so its shells still close: sewn back to the body the kernel holds for a
-/// closed surface, as `b` was.
+/// `made`, what a trim kept of `b`, where `b` was emptied for it ([`emptied_where_closed`]): the
+/// shells of it that still close (one the cut missed, or one with every piece kept) held round
+/// material again, as `b`'s were.
 fn filled_where_still_closed(b: &ModelBody, made: Traced) -> Result<Traced> {
-    if b.body.is_surface() || made.body.open_edge_count()? > 0 {
+    if b.body.is_mesh() || b.body.material_region_count() == 0 || made.body.topology().open_face_shells().len() == made.body.shell_count() {
         return Ok(made);
     }
-    Ok(Traced::step(kernel::stitch(&[&made.body], 0.0)?, &[&made]))
+    Ok(Traced::step(kernel::fill_closed_shells(&made.body)?, &[&made]))
 }
 
 /// Mutual Trim: the body at `i` and `other` trimmed by each other (each keeping its picks), the

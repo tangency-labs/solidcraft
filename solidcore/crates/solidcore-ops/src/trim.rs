@@ -50,6 +50,7 @@ use solidcore::topology::brep::p3::{
     brep_copy, brep_copy_mapped, edit_brep, with_kernel_callbacks,
 };
 use solidcore::topology::brep::p5::remove_faces_notified;
+use solidcore::topology::edgeuse::p1::edge_is_lamina;
 use solidcore::topology::face::p4 as face_p4;
 use solidcore::topology::proto_topology::p1::CopyBrepMap;
 use solidcore::topology::{edge, vertex, Brep, EdgeId, FaceId, NamingScheme, VertexId};
@@ -270,19 +271,29 @@ pub fn split_face_by_curves(
     Ok((b, regions))
 }
 
-/// Whether `b` is one or more sheets ([`is_sheets`]), or a closed sheet: a closed manifold body
-/// that bounds empty space only (every region beside the infinite one void), as open sheets
-/// joined all round make one. A solid is neither.
+/// Whether `b` is one or more sheets, each open or closed: [`is_sheets`], or a body whose edges
+/// are lamina or manifold and that bounds empty space only (every region beside the infinite one
+/// void), as open sheets joined all round make one, alone or beside open ones. A body with
+/// material is neither.
 fn is_sheets_open_or_closed(k: &mut Kernel, b: &Brep) -> solidcore::Result<bool> {
     if is_sheets(k, b)? {
         return Ok(true);
     }
-    if !is_manifold_solid(b)? {
+    let infinite = b.infinite_region();
+    let regions = brep_p1::regions(b, None)?;
+    if regions.len() < 2 {
         return Ok(false);
     }
-    let infinite = b.infinite_region();
-    for r in brep_p1::regions(b, None)? {
+    for r in regions {
         if Some(r) != infinite && b.region(r)?.is_void() != 1 {
+            return Ok(false);
+        }
+    }
+    if is_manifold_solid(b)? {
+        return Ok(true);
+    }
+    for e in brep_p1::edges(b, None)? {
+        if !edge_is_lamina(b, e)? && !edge::is_manifold(b, e)? {
             return Ok(false);
         }
     }
