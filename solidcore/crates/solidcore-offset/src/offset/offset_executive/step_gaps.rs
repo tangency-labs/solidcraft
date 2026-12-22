@@ -46,6 +46,7 @@ use crate::nurbs::b_spline_surface::p1::SurfParamType;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::math::gamma;
 use crate::offset::offset_geometry_creation::same_curve_within;
+use crate::query::curve_surface_gap::point_face_gap_bound;
 use crate::query::edge::closest_point;
 use crate::surface::plane::Plane;
 use crate::surface::surface::p2::SurfaceKind;
@@ -118,11 +119,12 @@ fn point_at(k: &Kernel, b: &mut Brep, u: EdgeuseId, t: f64) -> Result<Point3> {
 /// gap ending at `gap_end` is closed by its tolerance, each a bound worked out from computed
 /// points as the boolean's `certified_vertex_gaps` takes them: the gap, the distance between
 /// `p` and `gap_end` plus its rounding (`gamma(8)` of the two points' magnitudes); and `p`'s
-/// distance from each face at `v`, bounded above by a witness, the point of the face's surface
-/// at the vertex's own UV point there (`compute_uv_point`, the projection the vertex's uses are
-/// given; the surface's nearest point is no farther), plus that distance's rounding. `None`
-/// when a face at `v` has no surface or its UV point cannot be worked out: the gap is then not
-/// certified, and the caller bridges it.
+/// distance from each face at `v`, bounded above at a witness, the face's surface at the
+/// vertex's own UV point there (`compute_uv_point`, the projection the vertex's uses are given;
+/// the surface's nearest point is no farther), enclosed with its rounding by
+/// [`point_face_gap_bound`] (#35649 review: a bare evaluation carries no error radius). `None`
+/// when a face at `v` has no surface, its UV point cannot be worked out or its distance cannot
+/// be enclosed: the gap is then not certified, and the caller bridges it.
 ///
 /// Pinned by `a_gap_cover_takes_the_vertex_off_its_face_into_account`: a vertex 0.0003 mm off
 /// its face, at a gap of 0.0001 mm, needs a cover of 0.0003 mm; twice the gap alone would leave
@@ -157,10 +159,12 @@ fn certified_gap_cover(
             Err(e) if e.is_cancelled() || e.is_out_of_fuel() => return Err(e),
             Err(_) => return Ok(None),
         };
-        let Some(surface) = b.face(g)?.surface.as_ref() else {
-            return Ok(None);
+        let face_gap = match point_face_gap_bound(kernel, b, g, p, uv) {
+            Ok(Some(gap)) => gap,
+            Err(e) if e.is_cancelled() || e.is_out_of_fuel() => return Err(e),
+            Ok(None) | Err(_) => return Ok(None),
         };
-        cover = max2(cover, rounded(surface.evaluate_point(kernel, uv)?));
+        cover = max2(cover, face_gap);
     }
     Ok(Some(cover))
 }
@@ -5756,7 +5760,13 @@ mod tests {
         let cover = certified_gap_cover(&kernel, &mut b, v, p, Point3::new(gap, 0.0, 10.0 + off))
             .unwrap()
             .unwrap();
-        assert!(cover >= off && cover <= off + 1e-9, "cover {cover:e}");
+        // the height the point has: 10 + 0.0003 rounds, and the enclosure is exact on a plane
+        // (the subtraction from 10 is exact), so the cover is that height, not 0.0003 itself
+        let lift = p.z - 10.0;
+        assert!(
+            cover >= lift && cover <= lift + 1e-9,
+            "cover {cover:e}, height {lift:e}"
+        );
         assert!(
             2.0 * gap / 2.0 < off,
             "twice the gap alone leaves the face out"

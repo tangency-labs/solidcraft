@@ -6566,30 +6566,20 @@ fn snap_onto_knot(a: f64, z: f64, knots: &[f64], d: Ivl) -> (f64, f64) {
     }
 }
 
-/// `x` cut to `[a, b]` (both ends of `x` past it become its ends): the map's exact values lie
-/// between its exact ends, which lie in `[a, b]`, so cutting the enclosure keeps them.
-fn clamp_ivl(x: Ivl, a: f64, b: f64) -> Ivl {
-    let (lo, hi) = (a.min(b), a.max(b));
-    Ivl::new(x.lo.max(lo).min(hi), x.hi.min(hi).max(lo))
-}
-
-/// The bound of one piece `[a, b]` of the curve against the surface `s`, matched to it by the
-/// straight map from `range` onto `[w0, w1]` ([`target_piece`]'s surface target): the larger
-/// end value plus `h^2 / 8 sup |g''|` with the surface's slack past its net, or the Lipschitz
-/// form `h sup |g'|` where the box crosses a knot line the surface is only C^0 across. `None`
-/// when some enclosure is not finite. The ends move onto a knot line by at most `budget`
-/// ([`NetSurface::onto_knot_lines_within`]).
-fn surface_piece(
+/// The larger gap, enclosed, between the curve piece's ends `a` and `b` and the surface `s` at
+/// the witnesses the straight map from `range` onto `[w0, w1]` gives there ([`surface_piece`]'s
+/// end value); `None` when an enclosure is not finite.
+///
+/// # Errors
+///
+/// Those of the curve's and the net's evaluations.
+fn piece_end_gap(
     cn: &NurbsCurve,
     range: [f64; 2],
     s: &NetSurface,
     [w0, w1]: [Point2; 2],
     (a, b): (f64, f64),
-    centre: bool,
-    budget: f64,
-) -> Result<Option<PieceBound>> {
-    // (ends a rounding apart across a knot line are taken onto it, [`NetSurface::onto_knot_lines`])
-    let [w0, w1] = s.onto_knot_lines_within([w0, w1], budget)?;
+) -> Result<Option<f64>> {
     let mut ends = 0.0_f64;
     for t in [a, b] {
         let at = Ivl::from(t);
@@ -6607,6 +6597,49 @@ fn surface_piece(
         };
         ends = ends.max(g);
     }
+    Ok(Some(ends))
+}
+
+/// `x` cut to `[a, b]` (both ends of `x` past it become its ends): the map's exact values lie
+/// between its exact ends, which lie in `[a, b]`, so cutting the enclosure keeps them.
+fn clamp_ivl(x: Ivl, a: f64, b: f64) -> Ivl {
+    let (lo, hi) = (a.min(b), a.max(b));
+    Ivl::new(x.lo.max(lo).min(hi), x.hi.min(hi).max(lo))
+}
+
+/// The bound of one piece `[a, b]` of the curve against the surface `s`, matched to it by the
+/// straight map from `range` onto `[w0, w1]` ([`target_piece`]'s surface target): the larger
+/// end value plus `h^2 / 8 sup |g''|` with the surface's slack past its net, or the Lipschitz
+/// form `h sup |g'|` where the box crosses a knot line the surface is only C^0 across. `None`
+/// when some enclosure is not finite. The ends move onto a knot line by at most `budget`
+/// ([`NetSurface::onto_knot_lines_within`]), and only where the curve's ends then stand within
+/// `budget` of them.
+fn surface_piece(
+    cn: &NurbsCurve,
+    range: [f64; 2],
+    s: &NetSurface,
+    [w0, w1]: [Point2; 2],
+    (a, b): (f64, f64),
+    centre: bool,
+    budget: f64,
+) -> Result<Option<PieceBound>> {
+    // (ends a rounding apart across a knot line are taken onto it, [`NetSurface::onto_knot_lines`]);
+    // the snap's move is within `budget`, but ends that already stood off the surface can then
+    // stand past it, so the moved witnesses are kept only where the curve's ends stay within
+    // `budget` of them (#35649 review)
+    let original = [w0, w1];
+    let snapped = s.onto_knot_lines_within(original, budget)?;
+    let Some(snapped_ends) = piece_end_gap(cn, range, s, snapped, (a, b))? else {
+        return Ok(None);
+    };
+    let ([w0, w1], ends) = if snapped != original && snapped_ends > budget {
+        let Some(kept) = piece_end_gap(cn, range, s, original, (a, b))? else {
+            return Ok(None);
+        };
+        (original, kept)
+    } else {
+        (snapped, snapped_ends)
+    };
     let span = Ivl::new(a, b);
     let h = Ivl::from(b) - Ivl::from(a);
     let cd = if centre {
@@ -14807,6 +14840,66 @@ mod tests {
         .unwrap()
         .unwrap();
         assert!(g <= limit, "{g:e} against {limit:e}");
+    }
+
+    /// (#35649 review) The same steep surface with ends `2^-43` either side of the knot line and
+    /// the segment lifted `2^-17` mm off the plane: the snap moves each end `2^-17` mm, within the
+    /// size cap and the caller's limit of `1e-5` mm, but the moved ends would stand
+    /// `sqrt(2) 2^-17` mm (1.08e-5) from the curve, past the limit. The ends keep their feet, and
+    /// the bound covers the lift (7.63e-6 mm) within the limit. Without the check of the ends'
+    /// whole gap, the moved ends were measured and the bound was past the limit.
+    #[test]
+    fn a_lifted_piece_on_a_steep_surface_keeps_its_feet_where_the_snap_would_pass_the_limit() {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::srf_basic::Surface as NurbSurface;
+        let k = Kernel::default();
+        let wide = 67_108_864.0; // 2^26
+        let net: Vec<Vec<CPoint>> = [0.0, 0.5, 1.0]
+            .iter()
+            .map(|&u| {
+                [0.0, 1.0]
+                    .iter()
+                    .map(|&v| CPoint::new(wide * u, v, 0.0, NOW))
+                    .collect()
+            })
+            .collect();
+        let base = NurbSurface::new(
+            net,
+            1,
+            1,
+            vec![0.0, 0.0, 0.5, 1.0, 1.0],
+            vec![0.0, 0.0, 1.0, 1.0],
+        )
+        .unwrap();
+        let s = Surface::from(BSplineSurface::from_nurb(base, false));
+        let e = 1.0 / 8_796_093_022_208.0; // 2^-43
+        let lift = 1.0 / 131_072.0; // 2^-17
+        let uv = [Point2::new(0.5 - e, 0.25), Point2::new(0.5 + e, 0.75)];
+        let image = |w: Point2| Point3::new(wide * w.x, w.y, lift);
+        let line = Curve::from(
+            Line::create_line_segment(
+                3,
+                image(uv[0]),
+                image(uv[1]),
+                Some(&crate::geom::extent1d::Extent1d::from_min_max(0.0, 1.0)),
+            )
+            .unwrap(),
+        );
+        let limit = 1.0e-5;
+        let g = curve_piece_gap_bound(
+            &k,
+            &line,
+            [0.0, 1.0],
+            PieceTarget::Surface(&s, uv),
+            0.0,
+            limit,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(
+            lift <= g && g <= limit,
+            "{g:e} against {lift:e} and {limit:e}"
+        );
     }
 
     /// The knot snap moves a piece's ends onto a knot line only when that line is the one knot

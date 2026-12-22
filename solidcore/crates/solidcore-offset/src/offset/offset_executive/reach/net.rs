@@ -2062,28 +2062,52 @@ pub(super) fn nets_tangent_at(a: &Net, b: &Net, p: Vec3, sine: f64) -> Result<bo
     Ok(na.cross(nb).length() <= sine * scale)
 }
 
-/// Whether the nets `a` and `b` are tangent all along a boundary row their bases share
-/// ([`Net::shared_row_pairs`]): along the row, the normals of both at the same parameter,
-/// enclosed over pieces of it ([`Net::jet`]), are within the angle whose sine is `sine`. An
-/// offset's normal is its base's, so offsets of the two by one distance are tangent there too.
-/// The whole row is enclosed, not sampled (#35649 review): walls whose normals agree at the
-/// row's ends may part between them. A piece whose enclosure is too wide to decide is halved,
-/// as both nets read the same parameter there, and so is one over which no jet is enclosed;
-/// [`TANGENT_ROW_PIECES`] bounds the pieces of one
-/// call, so a row that is not tangent costs a bounded amount of work.
-///
-/// # Errors
-///
-/// A cancel.
 /// The most pieces [`nets_tangent_along_shared_row`] encloses for one pair of rows, over all
 /// its halvings: each costs two jets, so a row that is not tangent ends in bounded work.
 const TANGENT_ROW_PIECES: usize = 8192;
 
-pub(super) fn nets_tangent_along_shared_row(
+/// Whether the nets `a` and `b` are tangent all along the boundary row they share that the edge
+/// curve `edge` runs along over `interval`, within `radius` (its tolerance) of the row
+/// ([`Curve::proved_near`]): tangency along another row the two share says nothing of the edge,
+/// along which the walls may cross (#35649 review).
+///
+/// Pinned by `a_tangent_row_is_taken_only_for_an_edge_along_it`: without the edge's check, an
+/// edge across a wall was taken for the row the walls are tangent along.
+///
+/// # Errors
+///
+/// A cancel; those of the row's extraction.
+pub(super) fn nets_tangent_along_edge(
     kernel: &Kernel,
     a: &Net,
     b: &Net,
     sine: f64,
+    (edge, interval, radius): (&Curve, &Extent1d, f64),
+) -> Result<bool> {
+    let mut along =
+        |row: &Curve, range: &Extent1d| edge.proved_near(kernel, interval, row, range, radius, &[]);
+    nets_tangent_along_shared_row(kernel, a, b, sine, &mut along)
+}
+
+/// Whether the nets `a` and `b` are tangent all along a boundary row their bases share
+/// ([`Net::shared_row_pairs`]) that `along` takes (offered as `a`'s row curve over its range):
+/// along the row, the normals of both at the same parameter, enclosed over pieces of it
+/// ([`Net::jet`]), are within the angle whose sine is `sine`. An offset's normal is its base's,
+/// so offsets of the two by one distance are tangent there too. The whole row is enclosed, not
+/// sampled (#35649 review): walls whose normals agree at the row's ends may part between them.
+/// A piece whose enclosure is too wide to decide is halved, as both nets read the same parameter
+/// there, and so is one over which no jet is enclosed; [`TANGENT_ROW_PIECES`] bounds the pieces
+/// of one call, so a row that is not tangent costs a bounded amount of work.
+///
+/// # Errors
+///
+/// A cancel; those of the row's extraction and of `along`.
+fn nets_tangent_along_shared_row(
+    kernel: &Kernel,
+    a: &Net,
+    b: &Net,
+    sine: f64,
+    along: &mut dyn FnMut(&Curve, &Extent1d) -> Result<bool>,
 ) -> Result<bool> {
     if !(sine.is_finite() && sine > 0.0 && sine < 1.0) {
         return Ok(false);
@@ -2096,6 +2120,14 @@ pub(super) fn nets_tangent_along_shared_row(
         ) else {
             continue;
         };
+        // the row must be the one asked about: checked first, as it is cheaper than the
+        // enclosure of the whole row
+        let Some((row, range)) = a.row_curve(sa)? else {
+            continue;
+        };
+        if !along(&row, &range)? {
+            continue;
+        }
         let mut pieces: Vec<(f64, f64)> = Vec::new();
         for w in knots.windows(2) {
             if let &[k0, k1] = w {
@@ -2993,6 +3025,28 @@ impl Net {
         out
     }
 
+    /// The boundary row of `side` (`BoxSide::ALL` order) as a curve over its parameter range:
+    /// the net's iso-curve there, the row [`Net::row_polygon`] reads.
+    ///
+    /// # Errors
+    ///
+    /// Those of the iso-curve's extraction.
+    fn row_curve(&self, side: usize) -> Result<Option<(Curve, Extent1d)>> {
+        let [(u0, u1), (v0, v1)] = self.range;
+        let (at, direction, lo, hi) = match side {
+            0 => (u0, Direction::V, v0, v1),
+            1 => (u1, Direction::V, v0, v1),
+            2 => (v0, Direction::U, u0, u1),
+            3 => (v1, Direction::U, u0, u1),
+            _ => return Ok(None),
+        };
+        let curve = extract_iso_crv(&self.nurb, at, direction)?;
+        Ok(Some((
+            Curve::from(BSplineCurve::from_nurb(curve, 3, false)),
+            Extent1d::from_min_max(lo, hi),
+        )))
+    }
+
     /// The parameter a boundary row of `side` (`BoxSide::ALL` order) stands at: u at the
     /// first two, v at the last two.
     fn side_parameter(&self, side: usize) -> Option<f64> {
@@ -3671,8 +3725,70 @@ mod tests {
             let end = Vec3::new(0.0, y, 0.0);
             assert!(nets_tangent_at(&a, &bent, end, sine).unwrap(), "{y}");
         }
-        assert!(!nets_tangent_along_shared_row(&Kernel::default(), &a, &bent, sine).unwrap());
-        assert!(nets_tangent_along_shared_row(&Kernel::default(), &a, &flat, sine).unwrap());
+        assert!(!nets_tangent_along_shared_row(
+            &Kernel::default(),
+            &a,
+            &bent,
+            sine,
+            &mut |_, _| Ok(true)
+        )
+        .unwrap());
+        assert!(nets_tangent_along_shared_row(
+            &Kernel::default(),
+            &a,
+            &flat,
+            sine,
+            &mut |_, _| Ok(true)
+        )
+        .unwrap());
+    }
+
+    /// (#35649 review) The walls of the test above without a rise, tangent along the row x = 0,
+    /// z = 0 they share: an edge along that row is taken ([`nets_tangent_along_edge`]); an edge
+    /// across the first wall (y = 0, x from -1 to 0, which meets the row only at its end) is
+    /// not, though the walls are tangent along their shared row. Without the edge's check, the
+    /// second was taken too.
+    #[test]
+    fn a_tangent_row_is_taken_only_for_an_edge_along_it() {
+        let k = Kernel::default();
+        let wall = |x: f64| {
+            vec![
+                CPoint::new(x, -5.0, 0.0, NOW),
+                CPoint::new(x, 0.0, 0.0, NOW),
+                CPoint::new(x, 5.0, 0.0, NOW),
+            ]
+        };
+        let patch = |rows: Vec<Vec<CPoint>>| {
+            let patch = Patch::new(
+                rows,
+                1,
+                2,
+                vec![0.0, 0.0, 1.0, 1.0],
+                vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            )
+            .unwrap();
+            net(&k, &Surface::from(BSplineSurface::from_gw_nurb(&patch)))
+        };
+        let (a, flat) = (
+            patch(vec![wall(-1.0), wall(0.0)]),
+            patch(vec![wall(0.0), wall(1.0)]),
+        );
+        let line = |p: crate::math::Point3, q: crate::math::Point3| {
+            let c =
+                Curve::from(crate::curve::line::Line::create_line_segment(3, p, q, None).unwrap());
+            let range = c.natural_interval();
+            (c, range)
+        };
+        let point = crate::math::Point3::new;
+        let (along_row, row_range) = line(point(0.0, -5.0, 0.0), point(0.0, 5.0, 0.0));
+        let (across, across_range) = line(point(-1.0, 0.0, 0.0), point(0.0, 0.0, 0.0));
+        let sine = 1e-3;
+        assert!(
+            nets_tangent_along_edge(&k, &a, &flat, sine, (&along_row, &row_range, 1e-5)).unwrap()
+        );
+        assert!(
+            !nets_tangent_along_edge(&k, &a, &flat, sine, (&across, &across_range, 1e-5)).unwrap()
+        );
     }
 
     /// The plane x = `x` as a bilinear net over y in [−5, 5], z in [−5, 5].

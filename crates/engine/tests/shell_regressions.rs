@@ -841,6 +841,16 @@ fn an_outward_shell_of_a_loft_from_a_rounded_rectangle_to_a_circle_builds() {
         run(&mut s, "sketch.finish", json!({}));
         run(&mut s, "solid.loft", json!({"sections": [{"sketch": "Bottom"}, {"sketch": "Top"}], "body_name": "Body1"}));
         let (solid, area) = volume_and_area(&s);
+        // the two points the shell's checks below classify: the loft's inside, which becomes the
+        // shell's void, and a point over its top, inside the top's wall once it grows; the loft
+        // itself holds the first and not the second, so an unchanged loft fails both
+        let (void, wall) = (cad_values::Vec3::new(0.0, 0.0, 8.0), cad_values::Vec3::new(0.0, 0.0, 17.5 + t / 2.0));
+        {
+            let st = s.model.state();
+            let loft = &st.bodies[0].body;
+            assert_eq!(loft.classify_point(void).unwrap(), solidcraft_kernel::PointClass::Inside);
+            assert_eq!(loft.classify_point(wall).unwrap(), solidcraft_kernel::PointClass::Outside);
+        }
         let faces = if open { json!([[0, 0, 0]]) } else { json!([]) };
         run(&mut s, "solid.shell", json!({"body": "Body1", "faces": faces, "thickness": format!("{t} mm"), "direction": "outside"}));
         let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
@@ -852,6 +862,11 @@ fn an_outward_shell_of_a_loft_from_a_rounded_rectangle_to_a_circle_builds() {
             // closed, the loft's void is sealed inside: an outer and an inner shell
             assert_eq!(body.shell_count(), if open { 1 } else { 2 }, "open {open}, {t} mm");
             assert!(body.validity().is_empty(), "{:?}", body.validity());
+            // the loft's inside is the void, open at the bottom or sealed, and the top's wall
+            // stands over the top face (#35649 review: with the bottom open, the counts and the
+            // volume bounds alone also hold for the loft unchanged)
+            assert_eq!(body.classify_point(void).unwrap(), solidcraft_kernel::PointClass::Outside, "open {open}, {t} mm: the void");
+            assert_eq!(body.classify_point(wall).unwrap(), solidcraft_kernel::PointClass::Inside, "open {open}, {t} mm: the top's wall");
         }
         let (got, _) = volume_and_area(&s);
         // with the bottom open, the bottom (the rectangle less its corners' (4 - pi) 12²) grows no wall

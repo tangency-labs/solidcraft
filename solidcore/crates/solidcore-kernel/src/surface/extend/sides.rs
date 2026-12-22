@@ -227,6 +227,10 @@ impl Surface {
                             distance: Some(reach),
                             ..
                         }) if reach > 0.0 && reach < tried => tried = reach,
+                        // a stop is the operation's, not one more distance that failed: a
+                        // caller that takes the refusal as optional would lose it (#35649
+                        // review: a wide seam's repair)
+                        Err(e) if e.is_cancelled() || e.is_out_of_fuel() => return Err(e),
                         _ => tried *= 0.5,
                     }
                 }

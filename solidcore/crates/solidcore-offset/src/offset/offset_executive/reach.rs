@@ -2913,8 +2913,9 @@ fn quadric_net_piece(
 /// section's equations at which no Krawczyk box is proved ([`net::section_nets_meet`]); the
 /// executive mates such an edge's offsets there and does not intersect them (a tangent
 /// sector), so the meeting is `|d|` from the edge point, and `|d| / cos θ` within the
-/// tolerance (the tangent planes' meeting, module docs). Tangency is taken at the ends of each
-/// of the edge's Bézier pieces ([`net::nets_tangent_at`]). Where the executive does intersect
+/// tolerance (the tangent planes' meeting, module docs). Tangency is enclosed along the row the
+/// two share that `e` runs along ([`net::nets_tangent_along_edge`]) and taken at the ends of
+/// each of the edge's Bézier pieces ([`net::nets_tangent_at`]). Where the executive does intersect
 /// the edge after all, the extension is short of the meeting and the operation is refused:
 /// it builds nothing wrong.
 ///
@@ -2936,8 +2937,14 @@ fn tangent_offsets(
         return Ok(None);
     }
     // tangent along the whole row the two share, enclosed span by span: equal normals at the
-    // pieces' ends below do not hold between them (#35649 review)
-    if !net::nets_tangent_along_shared_row(k, a, c, sine)? {
+    // pieces' ends below do not hold between them (#35649 review); and that row must be the
+    // edge's, which runs within its tolerance of it: walls tangent along another row they share
+    // may cross along `e` (#35649 review)
+    let Some(curve) = edge::curve(b, e)? else {
+        return Ok(None);
+    };
+    let edge_run = (curve, &edge::interval(b, e)?, edge::tolerance(b, e)?);
+    if !net::nets_tangent_along_edge(k, a, c, sine, edge_run)? {
         return Ok(None);
     }
     let Some(pieces) = edge_pieces(b, e)?.filter(|w| !w.is_empty()) else {
