@@ -459,6 +459,39 @@ fn text_parameters_replay() {
     assert_eq!(t.doc.features, s.doc.features);
 }
 
+/// Replays `s`'s script and checks that nothing was left out and the parameters came back.
+#[track_caller]
+fn replays_its_parameters(s: &mut Session) {
+    let r = run(s, "timeline.export_script", json!({}));
+    assert_eq!(r["omitted"], json!([]), "{r}");
+    let t = replay(&r["script"]);
+    assert_eq!(t.doc.text_params, s.doc.text_params);
+    assert_eq!(t.doc.favorites, s.doc.favorites);
+    assert_eq!(t.doc.user_parameter_groups, s.doc.user_parameter_groups);
+    assert_eq!(t.doc.features, s.doc.features);
+}
+
+#[test]
+fn a_text_parameter_in_a_namespace_replays_after_its_namespace() {
+    // The namespace holds nothing but the text parameter.
+    let mut s = Session::default();
+    plate(&mut s);
+    run(&mut s, "parameters.group.create", json!({"name": "Board", "namespace": true}));
+    run(&mut s, "parameters.add", json!({"name": "Board.tag", "expression": "A-1", "unit": "text", "favorite": true}));
+    replays_its_parameters(&mut s);
+
+    // It holds a number and a built text that reads it, and a sketch text reads that one.
+    let mut s = Session::default();
+    plate(&mut s);
+    run(&mut s, "parameters.group.create", json!({"name": "Board", "namespace": true}));
+    run(&mut s, "parameters.add", json!({"name": "Board.pins", "expression": "8", "unit": ""}));
+    run(&mut s, "parameters.add", json!({"name": "Board.tag", "expression": "'P' + number(Board.pins, 0)", "unit": "text"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Words"}));
+    run(&mut s, "sketch.text", json!({"text_expression": "Board.tag", "at": [0, 0], "height": "5 mm"}));
+    run(&mut s, "sketch.finish", json!({}));
+    replays_its_parameters(&mut s);
+}
+
 #[test]
 fn a_body_column_whose_body_is_not_there_leaves_the_table_out() {
     let mut s = Session::default();

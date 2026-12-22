@@ -441,8 +441,9 @@ pub(crate) fn script_steps(doc: &Document, has_body: &dyn Fn(&str) -> bool, own:
         return Err(not_supported("bodies moved between components"));
     }
     let mut required_ns: BTreeSet<u64> = BTreeSet::new();
-    for p in doc.params.iter().filter(|p| !p.model) {
-        let Some(mut gid) = doc.user_parameter_groups.membership(&p.name) else { continue };
+    let numbers = doc.params.iter().filter(|p| !p.model).map(|p| &p.name);
+    for name in numbers.chain(doc.text_params.iter().map(|p| &p.name)) {
+        let Some(mut gid) = doc.user_parameter_groups.membership(name) else { continue };
         while let Ok(g) = doc.user_parameter_groups.group(gid) {
             if !g.namespace || !required_ns.insert(g.id) {
                 break;
@@ -641,6 +642,9 @@ fn timeline_steps(
     for (user, dep) in doc.param_graph() {
         dep_edges.entry(user).or_default().push(dep);
     }
+    for p in doc.text_params.iter().filter(|p| p.built) {
+        dep_edges.entry(p.name.clone()).or_default().extend(text_params::references(&p.text));
+    }
     let mut earliest_needed: BTreeMap<u64, usize> = BTreeMap::new();
     for (idx, (_, event)) in events.iter().enumerate() {
         let Event::Feature(f) = event else { continue };
@@ -692,10 +696,12 @@ fn timeline_steps(
         if !late.is_empty() {
             let mut staged = doc.clone();
             let mut restore = Vec::new();
-            for p in doc.params.iter().filter(|p| !p.model && doc.user_parameter_groups.membership(&p.name).is_some_and(|id| late.contains(&id))) {
+            let numbers = doc.params.iter().filter(|p| !p.model).map(|p| &p.name);
+            let names = numbers.chain(doc.text_params.iter().map(|p| &p.name));
+            for name in names.filter(|n| doc.user_parameter_groups.membership(n).is_some_and(|id| late.contains(&id))) {
                 let alias = staged.free_param_name(&format!("_p{}", restore.len()));
-                staged.rename_param(&p.name, &alias)?;
-                restore.push(step("parameters.rename", json!({"name":alias,"new_name":p.name})));
+                staged.rename_param(name, &alias)?;
+                restore.push(step("parameters.rename", json!({"name":alias,"new_name":name})));
             }
             let (mut steps, omissions) = timeline_steps(&staged, has_body, own, required_ns, false)?;
             steps.extend(restore);
@@ -709,45 +715,40 @@ fn timeline_steps(
     let mut known: BTreeSet<String> = BTreeSet::new();
     let mut pending: Vec<&Param> = doc.params.iter().filter(|p| !p.model).collect();
     let mut texts: Vec<&TextParam> = doc.text_params.iter().collect();
+    let ns_ready = |name: &str, namespace_ids: &BTreeMap<u64, u64>| {
+        doc.user_parameter_groups.membership(name).filter(|gid| required_ns.contains(gid)).is_none_or(|gid| namespace_ids.contains_key(&gid))
+    };
+    let add = |name: &str, expression: &str, unit: &str, comment: &str| {
+        let mut params = json!({"name": name, "expression": expression, "unit": unit});
+        if let Some(o) = params.as_object_mut() {
+            if !comment.is_empty() {
+                o.insert("comment".into(), json!(comment));
+            }
+            if doc.favorites.contains(name) {
+                o.insert("favorite".into(), json!(true));
+            }
+        }
+        step("parameters.add", params)
+    };
     let flush = |pending: &mut Vec<&Param>,
                  texts: &mut Vec<&TextParam>,
                  known: &mut BTreeSet<String>,
                  namespace_ids: &BTreeMap<u64, u64>,
                  out: &mut Vec<Value>| {
-        while let Some(i) = pending.iter().position(|p| {
-            let ns_ready = doc
-                .user_parameter_groups
-                .membership(&p.name)
-                .filter(|gid| required_ns.contains(gid))
-                .is_none_or(|gid| namespace_ids.contains_key(&gid));
-            ns_ready && expr::references(&p.expr).iter().all(|r| known.contains(r))
-        }) {
+        while let Some(i) =
+            pending.iter().position(|p| ns_ready(&p.name, namespace_ids) && expr::references(&p.expr).iter().all(|r| known.contains(r)))
+        {
             let p = pending.remove(i);
-            let mut params = json!({"name": p.name, "expression": p.expr, "unit": p.unit});
-            if let Some(o) = params.as_object_mut() {
-                if !p.comment.is_empty() {
-                    o.insert("comment".into(), json!(p.comment));
-                }
-                if doc.favorites.contains(&p.name) {
-                    o.insert("favorite".into(), json!(true));
-                }
-            }
-            out.push(step("parameters.add", params));
+            out.push(add(&p.name, &p.expr, &p.unit, &p.comment));
             known.insert(p.name.clone());
         }
         // Text parameters read numbers and each other, never the other way round.
-        while let Some(i) = texts.iter().position(|p| !p.built || text_params::references(&p.text).iter().all(|r| known.contains(r))) {
+        while let Some(i) = texts
+            .iter()
+            .position(|p| ns_ready(&p.name, namespace_ids) && (!p.built || text_params::references(&p.text).iter().all(|r| known.contains(r))))
+        {
             let p = texts.remove(i);
-            let mut params = json!({"name": p.name, "expression": text_params::exported(&p.text, p.built), "unit": text_params::TEXT_UNIT});
-            if let Some(o) = params.as_object_mut() {
-                if !p.comment.is_empty() {
-                    o.insert("comment".into(), json!(p.comment));
-                }
-                if doc.favorites.contains(&p.name) {
-                    o.insert("favorite".into(), json!(true));
-                }
-            }
-            out.push(step("parameters.add", params));
+            out.push(add(&p.name, &text_params::exported(&p.text, p.built), text_params::TEXT_UNIT, &p.comment));
             known.insert(p.name.clone());
         }
     };
