@@ -53,6 +53,13 @@ pub fn on_united_knots<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
+/// Whether this thread is inside [`on_united_knots`]: the loft being made is one a design saved
+/// before tangency-labs/solidcraft#34057, for a caller that keeps more of it as it was.
+#[must_use]
+pub fn knots_united() -> bool {
+    UNITED.with(Cell::get)
+}
+
 /// `attempt` on the curves of `rows` (section by section, flattened) with each column put on
 /// common knots ([`on_common_knots`]); where that changed a column and the attempt fails for
 /// any reason but the job's own stop ([`job_stopped`]), `attempt` again on `rows` as given: the
@@ -68,7 +75,7 @@ pub(super) fn with_common_knots<T>(
 ) -> solidcore::Result<Out<T>> {
     let flat = |rows: &[Vec<Curve>]| -> Vec<Curve> { rows.iter().flatten().cloned().collect() };
     let mut common = rows.to_vec();
-    if !UNITED.with(Cell::get) && on_common_knots(k, &mut common)? {
+    if !knots_united() && on_common_knots(k, &mut common)? {
         match attempt(k, &flat(&common)) {
             Ok(Ok(made)) => return Ok(Ok(made)),
             Ok(Err(e))

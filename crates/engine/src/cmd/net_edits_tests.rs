@@ -57,8 +57,11 @@ fn outward(s: &mut Session, body: &str, at: [f64; 3]) -> [f64; 3] {
     n.map(|c| sense * c)
 }
 
-fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+/// The side of each of the body's faces, in face order: whether it runs along its surface.
+fn senses(s: &mut Session, body: &str) -> Vec<bool> {
+    (0..face_count(s, body))
+        .map(|i| run(s, "model.control_net", json!({"body": body, "face": {"index": i}}))["same_sense"].as_bool().unwrap())
+        .collect()
 }
 
 /// A fit-point spline through `points` in a new sketch on `plane`; its curve id.
@@ -175,6 +178,12 @@ fn a_dense_loft_rebuilds_lighter_within_its_tolerance_and_is_refused_past_it() {
 /// `a_dense_loft_rebuilds_lighter_within_its_tolerance_and_is_refused_past_it` has it, in 5 faces,
 /// with the area within 1e-6 of the saved one (each section still on the face within the kernel's
 /// approximation tolerance).
+///
+/// The saved sheet keeps its sides too, as 0.69.0 left them: that release judged the way the walls
+/// face at the lower curve's middle (x = 50) and turned the one face there, so the face from
+/// x = 24.5 to 61.3 faces the other way from its seven neighbours. That one is the right one: a
+/// sheet faces its first curve's direction crossed with its plane's normal, here +x turned by
+/// dy/dx crossed with +z, whose y is always negative. A new loft faces that way on every face.
 #[test]
 fn a_dense_loft_saved_by_0_69_0_reopens_on_the_knots_it_needs() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/dense-wave-loft-0.69.0.sc");
@@ -190,15 +199,36 @@ fn a_dense_loft_saved_by_0_69_0_reopens_on_the_knots_it_needs() {
     assert_eq!(count(&mut s, "Wave", on), (2, 129), "built here as 0.69.0 built it");
     assert_eq!(face_count(&s, "Wave"), 8);
     assert!((area(&s, "Wave") - saved).abs() < 1e-9 * saved, "{} vs {saved}", area(&s, "Wave"));
-    let faces_then = outward(&mut s, "Wave", on);
+    let saved_sides = senses(&mut s, "Wave");
+    assert_eq!(saved_sides.iter().filter(|forward| !**forward).count(), 1, "one face turned, as saved: {saved_sides:?}");
+    assert!(outward(&mut s, "Wave", on)[1] < 0.0, "the turned face is the one at x = 50");
 
     let mut fresh = Session::default();
     dense_loft(&mut fresh);
     assert_eq!(count(&mut fresh, "Wave", on), (2, 112), "a new loft of the same sections");
     assert_eq!(face_count(&fresh, "Wave"), 5);
     assert!((area(&fresh, "Wave") - saved).abs() < 1e-6 * saved, "{} vs {saved}", area(&fresh, "Wave"));
-    let faces_now = outward(&mut fresh, "Wave", on);
-    assert!(dot(faces_then, faces_now) > 0.0, "a new loft faces the way the saved one does: {faces_then:?} vs {faces_now:?}");
+    assert!(outward(&mut fresh, "Wave", on)[1] < 0.0, "a new loft faces the way the saved one does at x = 50");
+    let sides = senses(&mut fresh, "Wave");
+    assert!(sides.iter().all(|forward| *forward == sides[0]), "every face of a new loft faces one way: {sides:?}");
+}
+
+/// A new dense loft thickens: its 5 faces, cut from one column, all face one way (a thicken
+/// refuses a sheet whose faces face different ways, as 0.69.0's own loft of these sections has
+/// them). By 1 mm to one side, every plane section of the wave wall gains
+/// length · 1 ± θ/2 · 1², θ the angle its tangent turns between its ends: within atan(6π/19) to
+/// either side, so |θ| ≤ 2 · 0.782 = 1.564 and the volume is the area · 1 mm within
+/// 20 · 1.564 / 2 = 15.7 mm³. The wave's least radius, 1 / (3 (2π/19)²) = 3.05 mm, clears the
+/// 1 mm.
+#[test]
+fn a_new_dense_loft_faces_one_way_and_thickens() {
+    let mut s = Session::default();
+    dense_loft(&mut s);
+    let sheet = area(&s, "Wave");
+    run(&mut s, "surface.thicken", json!({"bodies": ["Wave"], "thickness": 1}));
+    let state = s.world_state().unwrap();
+    let solid = solidcraft_kernel::measure(&state.bodies.last().unwrap().body).unwrap().volume;
+    assert!((solid - sheet).abs() <= 15.7, "{solid} vs {sheet}");
 }
 
 /// The dense loft as SolidCraft 0.69.0 saved it, with an Edit Face that drags its lower edge

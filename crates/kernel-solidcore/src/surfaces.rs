@@ -2877,11 +2877,20 @@ fn faced_at_section(sheet: Body, first: &crate::loft_rails::Section, closed: boo
         .collect();
     let r = sheet.record();
     let accept = 4.0 * r.edges.iter().map(|e| e.tolerance).fold(r.tolerance, f64::max).max(1e-6);
-    let against = solidcore_ops::query::Query::new(r).faces_against(plane.normal(), &samples, accept);
-    if against.is_empty() {
+    let q = solidcore_ops::query::Query::new(r);
+    let judged = q.faces_judged(plane.normal(), &samples, accept);
+    // A column cut into several faces (at a kink, or knots nearly met) has its middle on one of
+    // them: the others face as it does. A loft saved before that keeps the sides it was saved
+    // with, those of the faces sampled alone turned.
+    let turn = if solidcore_ops::sweep::knots_united() {
+        judged.iter().map(|against| *against == Some(true)).collect()
+    } else {
+        solidcore_ops::record_check::turns_across_sheet(r, &judged)
+    };
+    if !turn.contains(&true) {
         return Ok(sheet);
     }
-    let picked: Vec<(usize, bool)> = (0..r.faces.len()).map(|f| (f, against.contains(&f))).collect();
+    let picked: Vec<(usize, bool)> = turn.into_iter().enumerate().collect();
     let turned = taken(&sheet, r, &picked)?;
     Ok(record::after(turned, &sheet, &[]))
 }
