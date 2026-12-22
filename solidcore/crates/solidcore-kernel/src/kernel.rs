@@ -243,6 +243,12 @@ pub struct Caches {
     /// which so takes `bValidateOnly` as its argument instead of setting and restoring the
     /// flag on the body it checks. Crate-private: not a kernel option.
     pub(crate) hold_trim_raise: Cell<bool>,
+    /// Magnitude of the temporary world-coordinate origin shift currently active during a
+    /// boolean (`TemporaryBrepTransform::shift_scale`), or `0.0` when operands were not
+    /// shifted. Coordinates shifted from distance `S` back to the origin still carry
+    /// quantization rounding proportional to `S`; parallel-cylinder tangent membership
+    /// accounts for that rounding rather than testing solely against shifted magnitude.
+    pub(crate) origin_shift_scale: Cell<f64>,
     /// Not upstream (tangency-labs/solidcore#3399): whether a UV trim built now that would
     /// raise its edge's tolerance is fitted again, tighter, before it does
     /// (`topology::edgeuse::p3::refit_raising_trim`). Set only while a boolean's cleanup tests
@@ -300,6 +306,7 @@ impl Default for Caches {
             layer_memo: Arc::default(),
             prove_lazy_trim_raise: true,
             hold_trim_raise: Cell::new(false),
+            origin_shift_scale: Cell::new(0.0),
             refit_raising_trims: Cell::new(false),
             refit_loose_trims: Cell::new(false),
             cover_across_sweeps: Cell::new(false),
@@ -317,6 +324,7 @@ impl Caches {
         *self = Self {
             prove_lazy_trim_raise: self.prove_lazy_trim_raise,
             hold_trim_raise: Cell::new(self.hold_trim_raise.get()),
+            origin_shift_scale: Cell::new(self.origin_shift_scale.get()),
             refit_raising_trims: Cell::new(self.refit_raising_trims.get()),
             refit_loose_trims: Cell::new(self.refit_loose_trims.get()),
             cover_across_sweeps: Cell::new(self.cover_across_sweeps.get()),
@@ -3050,6 +3058,13 @@ impl Kernel {
         let held = self.caches.hold_trim_raise.replace(true);
         let _guard = Guard(&self.caches.hold_trim_raise, held);
         f(self)
+    }
+
+    /// Magnitude of the temporary origin shift currently active on this kernel (`0.0` when
+    /// none).
+    #[must_use]
+    pub(crate) fn origin_shift_scale(&self) -> f64 {
+        self.caches.origin_shift_scale.get()
     }
 
     /// What the profiler recorded since the last call (feature `profile`;

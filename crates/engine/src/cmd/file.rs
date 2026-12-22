@@ -3549,7 +3549,7 @@ fn partial_save_cache_note(s: &Session, cache: bool, reader: Option<&DesignConta
 
 /// The part of [`partial_save_cache_note`] for features with errors left out of the cache: a
 /// failing feature is kept with its error ([`solidcraft_doc::FeatureResult::failure_saved`]), except
-/// a kernel panic and a repair's report.
+/// a kernel panic, a repair's report and a refusal that lists its faces.
 fn errored_cache_note(s: &Session) -> Option<String> {
     let mut errored = s.model.results.iter().filter(|r| r.error.is_some() && !r.failure_saved());
     let first = errored.next()?;
@@ -10201,23 +10201,30 @@ Shape { geometry Box { size 2 2 2 } }",
         let _ = opened.settle_recheck(true);
         assert!(opened.model.results.iter().all(|r| r.error.is_none()), "this build builds it");
 
-        // An edit while it rebuilds: the edited design is rebuilt again, then taken.
+        // An edit while it rebuilds: the edited design is rebuilt again, then taken, with the body
+        // that came out differently before the edit kept as saved (only its button switches it).
         let mut edited = windowed();
         edited.execute("doc.open", &json!({"path": path})).unwrap();
         let fillet = edited.doc.features[1].id;
         edited.execute("timeline.suppress", &json!({"feature": fillet, "suppressed": true})).unwrap();
-        let _ = edited.settle_recheck(true);
+        let said = edited.settle_recheck(true).join(" ");
         assert!(!edited.rechecking());
-        assert_eq!(edited.doc.features.len(), 2, "nothing kept over an edit");
+        assert!(said.contains("Block Saved Model"), "{said}");
+        assert_eq!(edited.doc.features.len(), 4, "the saved Block is kept over the edit");
+        assert!(edited.doc.features[1].suppressed, "the edit stays");
+        assert!((volumes(&edited)[0].1 - volumes(&other)[0].1).abs() < 1e-6, "{:?}", volumes(&edited));
 
-        // Rolled back while it rebuilds: rebuilt again as it stands, nothing put back past the
-        // marker.
+        // Rolled back while it rebuilds: rebuilt again as it stands, the marker left where it was put
+        // and nothing shown past it. The saved Block is kept there, for when the marker moves on.
         let mut rolled = windowed();
         rolled.execute("doc.open", &json!({"path": path})).unwrap();
         rolled.execute("timeline.rollback", &json!({"position": 0})).unwrap();
         let _ = rolled.settle_recheck(true);
         assert!(!rolled.rechecking());
-        assert_eq!(rolled.doc.features.len(), 2, "nothing kept past a rolled-back marker");
+        assert_eq!(rolled.doc.features.len(), 4);
+        assert!(rolled.doc.marker == Some(0) && volumes(&rolled).is_empty(), "{:?} {:?}", rolled.doc.marker, volumes(&rolled));
+        rolled.execute("timeline.rollback", &json!({"position": "end"})).unwrap();
+        assert!(volumes(&rolled).len() == 1 && (volumes(&rolled)[0].1 - volumes(&other)[0].1).abs() < 1e-6, "{:?}", volumes(&rolled));
 
         // Kept as saved (worked out on the rebuild's thread): another design for a plugin's
         // token, and one undo step that gives the rebuilt body back.
@@ -10469,10 +10476,14 @@ Shape { geometry Box { size 2 2 2 } }",
         opened.execute("doc.open", &json!({"path": path})).unwrap();
         assert!(close(&volumes(&opened), &volumes(&other)), "shown as saved");
         opened.execute("timeline.suppress", &json!({"feature": fillet, "suppressed": true})).unwrap();
-        // Edited meanwhile: rebuilt as it is now, said where it differs, nothing kept as saved.
+        // Edited meanwhile: rebuilt as it is now, with the body that came out differently kept as
+        // saved in a step of its own (an edit never takes a saved body away by itself).
         let _ = opened.settle_recheck(true);
         assert!(!opened.rechecking());
-        assert_eq!(opened.doc.features.len(), 2, "nothing kept over an edit");
+        assert_eq!(opened.doc.features.len(), 4, "the saved Block is kept over the edit");
+        assert!(close(&volumes(&opened), &volumes(&other)), "{:?}", volumes(&opened));
+        opened.execute("edit.undo", &json!({})).unwrap();
+        assert!(opened.doc.features.len() == 2 && opened.doc.features[1].suppressed, "the rebuilt one, with the edit");
         opened.execute("edit.undo", &json!({})).unwrap();
         assert!(!opened.doc.features[1].suppressed);
         assert!(close(&volumes(&opened), &volumes(&s)), "undo evaluates with this build: {:?}", volumes(&opened));
@@ -13076,5 +13087,28 @@ Shape { geometry Box { size 2 2 2 } }",
         opened.execute("parameters.change", &json!({"name": "w", "expression": "14 mm"})).unwrap();
         let wider = volumes(&opened);
         assert!((wider[0].1 - 1730.541662).abs() < 1e-5, "the block follows w: {wider:?}");
+    }
+
+    /// #33627 / PR #33858 review: `step-1e-7-gap-2e-6-join-0.69.0.sc`, saved by the 0.69.0
+    /// release with its model: a 60 x 40 x 10 plate with 24 holes exported to STEP at stated
+    /// tolerance 1e-7 mm and joined to a 20 x 40 x 10 box sitting 2e-6 mm from its side.
+    /// Opening and rebuilding it must find the same single solid (one shell, 30 faces, same
+    /// volume) with nothing reported as coming out differently.
+    #[test]
+    fn a_fine_step_plate_joined_across_2e_6_gap_saved_by_0_69_0_opens_as_the_same_solid() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/step-1e-7-gap-2e-6-join-0.69.0.sc");
+        let mut opened = Session::default();
+        let reply = opened.execute("doc.open", &json!({"path": path})).unwrap();
+        let said = opened.settle_recheck(true).join(" ");
+        assert!(!reply.to_string().contains("came out differently") && !said.contains("came out differently"), "{reply} {said:?}");
+        assert!(opened.undo.is_empty(), "nothing to undo");
+        let measured = opened.execute("inspect.measure", &json!({})).unwrap();
+        assert_eq!(measured["body_count"], 1, "{measured}");
+        let body = &measured["bodies"][0];
+        assert_eq!(body["closed"], true, "{measured}");
+        assert_eq!(body["faces"], 30, "{measured}");
+        assert_eq!(body["kernel"]["shells"], 1, "{measured}");
+        let vol = body["volume_mm3"].as_f64().unwrap();
+        assert!((vol - 28984.071852553825).abs() < 1e-3, "volume {vol}: {measured}");
     }
 }

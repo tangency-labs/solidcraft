@@ -2190,3 +2190,33 @@ fn a_lofted_creased_bar_slid_is_its_envelope() {
         );
     }
 }
+
+/// Cylinders of radius `r` and height `h` turned about an axis along their own, `d` away: each
+/// slice is a disc whose centre goes `d` times the angle, so `πr²h + 2rh·dθ`, and the area is the
+/// tool's own, `2πr² + 2πrh`, and the walls and ends of the way, `4r·dθ + 2h·dθ`. The kernel's
+/// own numbers stay a rounding off after the turn, so none is refused for it (#36802).
+#[test]
+fn a_cylinder_turned_about_a_far_parallel_axis() {
+    for (r, h, d, turned) in [
+        (4.5, 4.0, 29.4, 212.7),
+        (1.8, 4.0, 22.8, 132.7),
+        (2.4, 4.0, 27.4, 207.7),
+        (43.61, 45.92, 147.42, 138.015),
+        (281.1, 517.3, 1295.8, 40.133),
+        (24.97, 42.86, 258.59, 265.96),
+    ] {
+        let tool = make_cylinder([0.0; 3], r, h).unwrap();
+        let motion = Motion::Turn {
+            point: [0.0, d, 0.0],
+            axis: [0.0, 0.0, 1.0],
+            angle: degrees(turned),
+        };
+        let way = d * degrees(turned);
+        matches(
+            &format!("a cylinder of {r} turned {turned} degrees at {d}"),
+            &swept_volume(&tool, &motion).unwrap(),
+            PI * r * r * h + 2.0 * r * h * way,
+            TAU * r * (r + h) + (4.0 * r + 2.0 * h) * way,
+        );
+    }
+}
