@@ -5,7 +5,10 @@
 # User guide
 
 - [Getting started](guide/getting-started.md)
+  - [Installing and hosting reference](guide/install-reference.md)
+  - [Command-line reference](guide/cli-reference.md)
 - [A tour of the window](guide/ui-tour.md)
+  - [Window and layout reference](guide/window-reference.md)
 - [How a design is built](guide/design-approach.md)
 - [2D Timeline](guide/timeline-2d.md)
 - [Sketching and constraints](guide/sketching.md)

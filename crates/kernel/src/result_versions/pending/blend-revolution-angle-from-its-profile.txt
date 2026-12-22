@@ -1,0 +1,1 @@
+blend: a blend whose exact surface is a surface of revolution with its profile across the axis or beside it converts its angles from the profile and not from its X axis (#33479)
