@@ -3522,6 +3522,35 @@ pub fn loft_to_point_tangent(section: &[Curve], apex: [f64; 3]) -> Result<Body> 
     })
 }
 
+/// Where each row of a loft to a point lies along it (#15860), for [`loft_to_point_through`]'s
+/// `params`: `sections` are the rows, each given by points on it (its pieces' starts), and
+/// `apex` the point past the last. Each row is placed at its centre (the mean of its points), and
+/// the rows and the apex are spaced by the straight distances between those centres, divided by
+/// their sum: 0 at the first row, 1 at the apex. On a cone or pyramid through the apex, rows
+/// spaced by distance keep each skinned wall on its straight generator, so sections on one cone
+/// loft into that cone, not a bulged wall.
+///
+/// # Errors
+/// [`Error::Argument`] for no row, a row with no point, more rows than [`MAX_STATIONS`],
+/// coordinates out of range, or centres and apex not strictly apart in order (a zero or
+/// non-finite length).
+pub fn loft_row_params(sections: &[Vec<[f64; 3]>], apex: [f64; 3]) -> Result<Vec<f64>> {
+    if !coord_ok(&apex)
+        || sections.len() > MAX_STATIONS
+        || sections
+            .iter()
+            .any(|row| row.len() > MAX_STATION_CURVES || !row.iter().all(|q| coord_ok(q)))
+    {
+        return Err(Error::Argument);
+    }
+    let point = |&[x, y, z]: &[f64; 3]| Vec3::new(x, y, z);
+    let rows: Vec<Vec<Vec3>> = sections
+        .iter()
+        .map(|row| row.iter().map(point).collect())
+        .collect();
+    solidcore::sweep::loft_sections::loft_row_params(&rows, point(&apex)).ok_or(Error::Argument)
+}
+
 /// A loft from the planar first of `sections` (one closed loop of curves, in order) through the
 /// rest, its stations (each as many curves as the first, need not be planar), to `apex` (off the
 /// first's plane): the base on the first section's curves, and on each of its curves one wall
