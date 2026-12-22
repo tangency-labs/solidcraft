@@ -179,8 +179,6 @@ pub(crate) fn not_built(settings: &WeldSettings) -> Option<String> {
     None
 }
 
-/// The sizes of the weld `raw` (weld.create's parameters, or its `other_side`) evaluated, and its
-/// face: omitted sizes are just its type's basic fields, never the fillet default.
 /// Keeps `expr` under `field` when it names a parameter, so the weld follows it (#24180 W35).
 fn keep(expressions: &mut serde_json::Map<String, Value>, field: String, expr: &solidcraft_doc::Expr) {
     if !solidcraft_doc::expr::references(expr.as_str()).is_empty() {
@@ -188,7 +186,9 @@ fn keep(expressions: &mut serde_json::Map<String, Value>, field: String, expr: &
     }
 }
 
-/// Evaluates a weld's sizes, with the defaults of its type; `expressions` keeps those that name a parameter.
+/// The sizes of the weld `raw` (weld.create's parameters, or its `other_side`) evaluated, and its
+/// face: omitted sizes are just its type's basic fields, never the fillet default.
+/// `expressions` keeps those that name a parameter.
 fn sized(
     s: &Session,
     cmd: &str,
