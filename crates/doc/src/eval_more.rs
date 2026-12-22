@@ -103,7 +103,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             let shown = targets_as_shown(st, f, &["*".to_string()])?;
             let tools = rib_tools(vals, &shown, f, None)?;
             apply_traced(doc, st, f, tools, Operation::Join, &[])?;
-            round_rib_roots(vals, st, f, false)
+            round_rib_roots(vals, st, f, None)
         }
         FeatureKind::ReplaceFace { faces, target, body } => {
             let tp = doc.resolve_plane_in(vals, target, 0, f.component, Some(st))?;
@@ -294,7 +294,7 @@ pub fn align_motion(doc: &Document, vals: &BTreeMap<String, Value>, kind: &Featu
 /// Round only the edges between a broad side of a new wall and a face of the part.
 /// The join has already split these edges at intersections. Edges between two walls,
 /// across their open ends or along their tops are not roots.
-pub(super) fn round_rib_roots(vals: &BTreeMap<String, Value>, st: &mut ModelState, src: &Feature, copied: bool) -> Result<()> {
+pub(super) fn round_rib_roots(vals: &BTreeMap<String, Value>, st: &mut ModelState, src: &Feature, before_copy: Option<&ModelState>) -> Result<()> {
     use crate::lineage::Operand;
     use kernel::history::FaceOrigin;
 
@@ -319,9 +319,20 @@ pub(super) fn round_rib_roots(vals: &BTreeMap<String, Value>, st: &mut ModelStat
         let face_kind = |origin: &FaceOrigin| {
             let FaceOrigin::Face { operand, face } = *origin else { return Face::Other };
             let roles = match lineage.operands.get(operand).map(AsRef::as_ref) {
-                Some(Operand::Made(roles)) if !copied => roles,
-                Some(Operand::CopiedTool { roles, feature, .. }) if copied && *feature == src.id => roles,
-                Some(Operand::Body(_) | Operand::Copy { .. } | Operand::Stage(_) | Operand::CopiedTool { .. }) => return Face::Support,
+                Some(Operand::Made(roles)) if before_copy.is_none() => roles,
+                Some(Operand::CopiedTool { roles, feature, .. }) if before_copy.is_some() && *feature == src.id => roles,
+                Some(Operand::Body(name) | Operand::Copy { body: name, .. }) => {
+                    // The original wall and the plate are now one operand. A crossing with
+                    // the original wall is no more a root than a crossing within one Web.
+                    if let Some(body) = before_copy.and_then(|before| before.body(name)) {
+                        let names = crate::naming::names(body);
+                        if names.verified(face) && names.faces.get(face).and_then(|n| crate::persistent_name::made_by(n)) == Some(src.id) {
+                            return Face::Other;
+                        }
+                    }
+                    return Face::Support;
+                }
+                Some(Operand::Stage(_) | Operand::CopiedTool { .. }) => return Face::Support,
                 _ => return Face::Other,
             };
             // In plane the walls are the two extrusion caps. Along the normal they
@@ -360,7 +371,9 @@ pub(super) fn round_rib_roots(vals: &BTreeMap<String, Value>, st: &mut ModelStat
             rounded = true;
         }
     }
-    if !rounded {
+    // A fixed-depth copy can land away from the support. Keep the join's separate-pieces
+    // warning in that case. An error rounding an actual edge still propagates above.
+    if !rounded && before_copy.is_none() {
         return Err(DocError::Invalid("the root fillet needs a wall side that meets the part".into()));
     }
     Ok(())

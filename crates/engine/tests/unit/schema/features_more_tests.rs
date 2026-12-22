@@ -403,6 +403,25 @@ fn the_contracts_refuse_what_the_handlers_ignore() {
     }
 }
 
+#[test]
+fn rib_root_fillet_accepts_blank_lengths_in_strict_mode() {
+    let schema = input_schema_for::<RibParams>();
+    let schema = schema.as_value();
+    for id in ["solid.rib", "solid.web"] {
+        for value in [json!(""), json!(" \t\u{2003}"), json!(null), json!(0)] {
+            let p = with(&rib(), "fillet", value);
+            assert!(conforms(schema, schema, &p), "{id} {p}");
+            bracket(ParamCheck::Strict).execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
+        }
+        for value in [json!(true), json!([]), json!(1e10)] {
+            let p = with(&rib(), "fillet", value);
+            assert!(!conforms(schema, schema, &p), "{id} {p}");
+            let error = bracket(ParamCheck::Strict).execute(id, &p).unwrap_err();
+            assert!(error.to_string().contains("`fillet`"), "{id} {p}: {error}");
+        }
+    }
+}
+
 /// Calls Emboss refuses today get the same message in strict; a `mode` that isn't text, which
 /// the handler ignores, is refused by the contract, and so is a misspelt key.
 #[test]

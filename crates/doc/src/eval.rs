@@ -30910,7 +30910,7 @@ fn replay_planned(
             apply_traced_slotted(doc, st, &named, copies, op, &targets, &output_seeds, cut_slots)?;
         }
         if matches!(src.kind, FeatureKind::Rib { fillet: Some(_), .. }) {
-            more::round_rib_roots(vals, st, src, true)?;
+            more::round_rib_roots(vals, st, src, inputs.named_from)?;
         }
         if let Some((shown, before, count, copies)) = miss_check {
             // A copy whose tool left a wall in a target took material: the cut says so itself
@@ -31027,7 +31027,13 @@ fn replay_planned(
     // starting on the boss) names, though the later source means the original's (#11792).
     // A hole placed from edges names those edges too (#16799): the second hole's edge names
     // mean the original's edges, which the first hole's copy has already cut into.
-    let named_from = plan.iter().any(|(src, _, _)| src.face_names.iter().chain(&src.edge_names).any(|n| !n.is_empty())).then(|| st.clone());
+    // A rib's root fillet also needs to tell the original wall's faces from the supporting part.
+    let named_from = plan
+        .iter()
+        .any(|(src, _, _)| {
+            matches!(src.kind, FeatureKind::Rib { fillet: Some(_), .. }) || src.face_names.iter().chain(&src.edge_names).any(|n| !n.is_empty())
+        })
+        .then(|| st.clone());
     let inputs = ReplayInputs { named_from: named_from.as_ref(), history };
     // A boolean can remove or produce bodies. Observe their identities after each placement.
     // New-body sources have known output slots and can be replayed as a group.

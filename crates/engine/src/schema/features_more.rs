@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 
 use super::check::whole;
 use super::config::NameList;
+use super::hole::{blank_or_length, blank_or_length_schema};
 use super::motion::require;
 use super::types::{
     AngleExpr, CoilAxis, CoilEndCutParam, CoilHeightMeasureParam, CoilSectionParam, CoilSectionPositionParam, DomeShapeParam, EmbossFacePoint,
@@ -85,8 +86,9 @@ pub struct RibParams {
     /// How far the wall grows. Default: until it meets the part.
     #[serde(default)]
     pub depth: Option<LengthExpr>,
-    /// Root fillet radius where the sides meet the part. Omit or set to zero for sharp roots.
-    #[serde(default)]
+    /// Root fillet radius where the sides meet the part. Leave blank or set to zero for sharp roots.
+    #[serde(default, deserialize_with = "blank_or_length")]
+    #[schemars(schema_with = "blank_or_length_schema")]
     pub fillet: Option<LengthExpr>,
     /// True: the wall grows to the other side of the curves. Default: false.
     #[serde(default)]
