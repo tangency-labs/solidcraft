@@ -38,6 +38,7 @@ use crate::blend::fillet_section::certificate::{
 };
 use crate::blend::fillet_section::interval::{box3, round_up, Ivl};
 use crate::blend::fillet_section::series::V3;
+use crate::blend::fillet_section::station::as_b_spline;
 use crate::curve::curve::CurveKind;
 use crate::error::offset::OffsetFailure;
 use crate::error::Failure;
@@ -287,8 +288,8 @@ const ROUND_TRIES: usize = 8;
 /// `base` extended as [`extended_by_margin`] does, for a local operation (Offset Face,
 /// Transform Face), where a face that stays carries on to meet the one that moves: a torus
 /// carries on round its own tube, as a cylinder or a sphere carries on as itself, not straight
-/// along its end tangent (#36429). So does a torus held as its B-spline ([`as_torus`]), which is
-/// what an earlier move leaves it as. Where it cannot go `margin` round the tube, it goes as
+/// along its end tangent (#36429). So does a torus held as a revolution or a B-spline
+/// ([`as_torus`]), which is what an earlier move leaves it as. Where it cannot go `margin` round the tube, it goes as
 /// far as it can, and where it goes nowhere it stays as it is: straight on is never the torus.
 /// Not for a shell's walls, whose rounds end straight (#32441).
 ///
@@ -325,8 +326,8 @@ pub(super) fn carried_on_by_margin(k: &Kernel, base: &Surface, margin: f64) -> R
 }
 
 /// `base`, or the surface it is the offset of, as a torus: `base` itself where that is one, or a
-/// B-spline proved to be one to its rounding ([`analytic_of`], exact), a torus carried on round
-/// its tube once being kept as its B-spline. Such a `base` comes back as the torus on its own
+/// surface of revolution or a B-spline proved to be one to its rounding ([`analytic_of`], exact),
+/// a torus carried on round its tube once being kept as one of those. Such a `base` comes back as the torus on its own
 /// parameters where its form proves that too, so that it is carried on from the torus and not
 /// from its last span. `None` for any other surface, and where the recognition fails: the
 /// surface is then taken as it is held.
@@ -340,11 +341,11 @@ fn as_torus<'a>(k: &Kernel, base: &'a Surface) -> Result<Option<std::borrow::Cow
     while let SurfaceKind::OffsetSurface(o) = carrier.kind() {
         carrier = o.base_surface();
     }
-    let form = match carrier.kind() {
+    match carrier.kind() {
         SurfaceKind::Torus(_) => return Ok(Some(Cow::Borrowed(base))),
-        SurfaceKind::BSpline(form) => form,
+        SurfaceKind::BSpline(_) | SurfaceKind::SurfOfRevolution(_) => {}
         _ => return Ok(None),
-    };
+    }
     let found = match analytic_of(k, carrier, 0.0) {
         Ok(Some(found)) => found,
         Err(e) if e.is_cancelled() => return Err(e),
@@ -353,8 +354,16 @@ fn as_torus<'a>(k: &Kernel, base: &'a Surface) -> Result<Option<std::borrow::Cow
     if !found.exact || !matches!(found.implicit, Implicit::Torus { .. }) {
         return Ok(None);
     }
-    if let (SurfaceKind::BSpline(_), Some(support)) = (base.kind(), found.support) {
-        match support.build(k, form.copy()) {
+    if let (false, Some(support)) = (
+        matches!(base.kind(), SurfaceKind::OffsetSurface(_)),
+        found.support,
+    ) {
+        let torus = match as_b_spline(k, base) {
+            Ok(Some(form)) => support.build(k, form.into_owned()),
+            Err(e) => Err(e),
+            Ok(None) => return Ok(Some(Cow::Borrowed(base))),
+        };
+        match torus {
             Ok(torus) => return Ok(Some(Cow::Owned(torus))),
             Err(e) if e.is_cancelled() => return Err(e),
             Err(_) => {}
