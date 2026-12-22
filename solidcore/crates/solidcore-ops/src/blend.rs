@@ -42,6 +42,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use solidcore::blend::band_islands::BandSize;
 use solidcore::blend::blend_corner::crossing_ends::{plan as crossing_end_plan, CrossingEndPlan};
 use solidcore::blend::blend_corner::mixed_saddle::{
     curved_rim_plan, mixed_saddle_plan, MixedSaddlePlan,
@@ -3530,18 +3531,23 @@ fn blend_impl_tried(
             )
         })
     };
-    // a round over a hole or boss inside its band: refused where it would lose it
-    // ([`band_features`], solidcraft#33635-#33637, #36692)
-    let over = if matches!(kind, Blend::Round | Blend::Curvature | Blend::Chord)
-        && setbacks.is_empty()
+    // a round or chamfer over a hole or boss inside its band: refused where it would lose it
+    // ([`band_features`], solidcraft#33635-#33637, #36692, #36808)
+    let over = if setbacks.is_empty()
         && edge_turns.is_empty()
         && sizes.iter().all(|&s| s.is_finite() && s > 0.0)
     {
         // the same split-rim retry as the plain path ([`or_with_swept_walls`], #32012): the
-        // guard leaves `edge_turns` and `setbacks` empty, so `build` passes what main did
-        band_features::round_over(body, order, kind, edges, sizes, |copy, copy_order| {
-            build(copy, Some(copy_order), sizes)
-        })
+        // guard leaves `edge_turns` and `setbacks` empty, so `build` passes what main did; and
+        // the plain path's second try of a chamfer held at every station (a round holds none)
+        band_features::round_over(
+            body,
+            order,
+            edges,
+            kind == Blend::Chamfer,
+            |k, b, _, picks| band_features::round_bands(k, b, kind, picks, sizes).map(Some),
+            |copy, copy_order| held_or_one_offset(copy, || build(copy, Some(copy_order), sizes)),
+        )
     } else {
         Ok(None)
     };
@@ -9087,7 +9093,25 @@ pub fn fillet_two_distances(
         return Err(Error::Argument);
     }
     let [a, b] = distances;
-    let sizes = [ChamferSize::Distances(if flip { [b, a] } else { [a, b] })];
+    let size = ChamferSize::Distances(if flip { [b, a] } else { [a, b] });
+    // over a hole or boss inside its band: refused where it would lose it ([`band_features`])
+    let over = band_features::round_over(
+        body,
+        None,
+        edges,
+        false,
+        |k, b, order, picks| setback_bands(k, b, order, picks, Along::Facing(UP), size),
+        |copy, _| fillet_two_distances_once(copy, edges, size),
+    )?;
+    over.map_or_else(|| fillet_two_distances_once(body, edges, size), Ok)
+}
+
+/// The direction the first setback's face faces most ([`fillet_two_distances`]).
+const UP: [f64; 3] = [0.0, 0.0, 1.0];
+
+/// [`fillet_two_distances`]' one attempt.
+fn fillet_two_distances_once(body: &Body, edges: &[usize], size: ChamferSize) -> Result<()> {
+    let sizes = [size];
     let contract = Contract::Closed;
     ConcaveTrim::run_or_retry(|trim| {
         with_body("fillet_two_distances", body, |k, b| {
@@ -9095,7 +9119,7 @@ pub fn fillet_two_distances(
                 Ok(picked) => picked,
                 Err(e) => return Ok(Err(e)),
             };
-            let Some(along) = first_faces(k, b, None, &picked, Along::Facing([0.0, 0.0, 1.0]))?
+            let Some(along) = first_faces(k, b, None, &picked, Along::Facing(UP))?
             else {
                 return Ok(Err(Error::Argument));
             };
@@ -9183,11 +9207,58 @@ fn chamfer_sides_impl(
     contract: Contract,
     in_turn: InTurn,
 ) -> Result<()> {
-    or_with_swept_walls(body, order, edges, || {
-        chamfer_sides_impl_in(
-            body, order, edges, along, distance, second, contract, in_turn,
-        )
-    })
+    let build = |body: &Body, order: Option<&crate::Order>| {
+        or_with_swept_walls(body, order, edges, || {
+            chamfer_sides_impl_in(
+                body, order, edges, along, distance, second, contract, in_turn,
+            )
+        })
+    };
+    let size = side_sizes(distance, second);
+    // over a hole or boss inside its band: refused where it would lose it, as an equal chamfer
+    // ([`band_features`], solidcraft#36808). A turn's own losses are read on the whole chamfer.
+    let over = if in_turn == InTurn::No && size_ok(distance) {
+        band_features::round_over(
+            body,
+            order,
+            edges,
+            true,
+            |k, b, order, picks| setback_bands(k, b, order, picks, along, size),
+            |copy, copy_order| build(copy, Some(copy_order)),
+        )?
+    } else {
+        None
+    };
+    over.map_or_else(|| build(body, order), Ok)
+}
+
+/// A two-sided chamfer's sizes as the kernel takes them.
+fn side_sizes(distance: f64, second: ChamferSecond) -> ChamferSize {
+    match second {
+        ChamferSecond::Distance(d) => ChamferSize::Distances([distance, d]),
+        ChamferSecond::Angle(angle) => ChamferSize::DistanceAngle { distance, angle },
+    }
+}
+
+/// The bands of a blend of `picks` by `size`, each edge's first size along the face `along`
+/// names ([`first_faces`]): `None` where that face cannot be told.
+///
+/// # Errors
+/// Those of [`first_faces`].
+fn setback_bands(
+    k: &Kernel,
+    b: &mut Brep,
+    order: &crate::Order,
+    picks: &[EdgeId],
+    along: Along<'_>,
+    size: ChamferSize,
+) -> solidcore::Result<Option<Vec<BandSize>>> {
+    Ok(first_faces(k, b, Some(order), picks, along)?.map(|faces| {
+        faces
+            .into_iter()
+            .map(|first| BandSize::Setbacks(size, first))
+            .collect()
+    }))
 }
 
 /// [`chamfer_sides_impl`] built once: [`chamfer_sides_once`], outside a turn held or with
@@ -9318,10 +9389,7 @@ fn chamfer_sides_once(
         }
         Ok(None) | Err(_) => {}
     }
-    let size = match second {
-        ChamferSecond::Distance(d) => ChamferSize::Distances([distance, d]),
-        ChamferSecond::Angle(angle) => ChamferSize::DistanceAngle { distance, angle },
-    };
+    let size = side_sizes(distance, second);
     ConcaveTrim::run_or_retry(|trim| {
         with_body("chamfer_sides", body, |k, b| {
             let edge_order = order.map_or_else(|| b.edge_list(), |o| o.edges.as_slice());

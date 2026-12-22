@@ -22,6 +22,11 @@
 //!
 //! Nothing is subtracted.
 //!
+//! A concave edge's blend (a fill) is the same with the material and the air changed over, for
+//! a caller that asks for it ([`super::with_features_kept_in_fills`], solidcraft#36808): a boss
+//! meets the sheet with its own faces, as a cut meets a convex round, and a hole's walls are
+//! continued up to it, as a boss's down to a convex round.
+//!
 //! | Rust                                     | Fork                                     |
 //! |------------------------------------------|------------------------------------------|
 //! | `FilletSession::keep_features_in_bands`  | `SmFilletExecutive::KeepFeaturesInBands` |
@@ -85,6 +90,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::cliff_overflow::SOLVER_EDGE;
 use super::{invalid, FilletObject, FilletSession};
+use crate::blend::band_islands;
 use crate::blend::chamfer_side;
 use crate::blend::fillet_cliff_overflow::{distance_to_surface, edge_curve, plane_of, Refusal};
 use crate::blend::fillet_geom::p1::{FilletErrorType, FilletGeomType, FilletSurfaceStorage};
@@ -386,7 +392,8 @@ struct Feature {
     support: FaceId,
     /// Copies of the footprint's edges.
     rim_curves: Vec<Curve>,
-    /// A boss (its rim concave), else a cut.
+    /// Its walls are continued to the round from its footprint: a boss (its rim concave) under a
+    /// convex edge's round, a hole under a concave edge's. Else its own walls meet the round.
     boss: bool,
     /// A boss on a face that is not planar: its walls are not continued down (none in `walls`);
     /// its own walls are in `tilted_walls`.
@@ -786,6 +793,9 @@ impl FilletSession<'_> {
                 .key
             });
         let mut rounds: Vec<(Vec<FaceId>, Vec<FaceId>)> = Vec::new();
+        // the faces only concave edges' rounds roll on, where a caller asks for what those lose
+        let mut filled: BTreeSet<FaceId> = BTreeSet::new();
+        let mut cut: BTreeSet<FaceId> = BTreeSet::new();
         for &solver in &solvers {
             let FilletObject::Solver(id) = solver else {
                 return Err(invalid("object is not a solver"));
@@ -821,8 +831,17 @@ impl FilletSession<'_> {
                     }
                 }
             }
+            if super::features_kept_in_fills() {
+                let concave = match blended_edges.last() {
+                    Some(&e) => is_concave_edge(k, self.objects.target, e)?,
+                    None => false,
+                };
+                let side = if concave { &mut filled } else { &mut cut };
+                side.extend(rolls_on.iter().copied());
+            }
             rounds.push((own, rolls_on));
         }
+        filled.retain(|f| !cut.contains(f));
         let on_tol = 10.0 * tol;
         // A crease off a planar wall is exact; any other is fitted, within a tenth of the
         // fillet's tolerance, as the fillet's own fitted sections are.
@@ -841,6 +860,7 @@ impl FilletSession<'_> {
                 k,
                 &mut sheet,
                 &supports,
+                &filled,
                 &reach,
                 &blended_edges,
                 tol,
@@ -866,6 +886,7 @@ impl FilletSession<'_> {
         k: &mut Kernel,
         sheet: &mut Brep,
         supports: &[FaceId],
+        filled: &BTreeSet<FaceId>,
         reach: &BTreeMap<FaceId, Vec<FaceId>>,
         blended_edges: &[EdgeId],
         tol: f64,
@@ -930,7 +951,21 @@ impl FilletSession<'_> {
                 if !manifold || (concave != 0 && concave != rim.len()) {
                     continue;
                 }
-                let boss = concave != 0;
+                // in a fill the walls to continue are a hole's
+                let fill = filled.contains(&support);
+                let boss = (concave != 0) != fill;
+                if fill && !boss {
+                    // the fill can cover part of the boss's top, not only cross its sides
+                    let all: BTreeSet<FaceId> = supports.iter().copied().collect();
+                    let first = walls.first().copied();
+                    if let Some((faces, _)) = first
+                        .map(|w| band_islands::island(self.objects.target, support, w, &all))
+                        .transpose()?
+                        .flatten()
+                    {
+                        walls = faces.into_iter().collect();
+                    }
+                }
                 let mut rim_curves = Vec::with_capacity(rim.len());
                 for &e in &rim {
                     rim_curves.push(edge_curve(k, self.objects.target, e)?);
@@ -970,6 +1005,7 @@ impl FilletSession<'_> {
                     continue;
                 }
                 let up = rising(k, self.objects.target, &rim, support, normal)?;
+                let up = if fill { -up } else { up };
                 let mut depth = 0.0;
                 for &corner in &corners {
                     depth = smos_max(depth, (at - corner).dot(up));

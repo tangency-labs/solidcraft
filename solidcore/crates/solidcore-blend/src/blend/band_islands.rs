@@ -7,12 +7,14 @@
 use std::collections::BTreeSet;
 
 use crate::blend::chamfer_side::wedge_at_middle;
+use crate::blend::fillet_solver::p5::is_concave_edge;
 use crate::error::Result;
 use crate::kernel::Kernel;
 use crate::math::{Point3, Vec3};
 use crate::query::api_queries::{
     edge_closest_point, face_internal_point, face_normal_at_edge, face_normal_at_point,
 };
+use crate::surface::procedural_blend::chamfer::{ChamferDefinition, ChamferSize};
 use crate::topology::{edge, Brep, EdgeId, FaceId};
 
 /// How much wider than the band at the edge's middle a feature's rim may lie and still be
@@ -42,16 +44,52 @@ fn radius_of_chord(chord: f64, wedge: f64) -> f64 {
     chord / (2.0 * crate::math::det::sin(wedge / 2.0))
 }
 
-/// The islands of `b` whose rim reaches into the band of the round of radius `r` on each
-/// picked edge `e` (each found once).
+/// The size of a blend along an edge, for the width of its band on each of the edge's faces.
+#[derive(Clone, Copy, Debug)]
+pub enum BandSize {
+    /// A round of this radius: as wide on both faces.
+    Radius(f64),
+    /// A chamfer, or a round between two setbacks, of these sizes, the first along this face.
+    Setbacks(ChamferSize, FaceId),
+}
+
+impl From<f64> for BandSize {
+    fn from(radius: f64) -> Self {
+        Self::Radius(radius)
+    }
+}
+
+impl BandSize {
+    /// The band's width on `face` of an edge whose faces' outward normals are `wedge` apart.
+    /// Not finite where the sizes make no blend there.
+    fn width(self, face: FaceId, wedge: f64) -> f64 {
+        match self {
+            Self::Radius(r) => band_width(r, wedge),
+            // the setbacks are measured in the angle between the faces themselves
+            Self::Setbacks(size, first) => {
+                ChamferDefinition::new(size, crate::math::PI - wedge).map_or(f64::NAN, |chamfer| {
+                    let [on_first, on_other] = chamfer.setbacks();
+                    if face == first {
+                        on_first
+                    } else {
+                        on_other
+                    }
+                })
+            }
+        }
+    }
+}
+
+/// The islands of `b` whose rim reaches into the band of the blend of each picked edge `e`, by
+/// its size there (each found once).
 ///
 /// An island is found from each face across an edge of a face the round rolls on, and its rim
 /// is its whole boundary, wherever that lies in the face's loops: a hole drilled across the
 /// seam of a cylinder's side has its rim in the loop with the seam, not a loop of its own.
-pub fn islands_in_band(
+pub fn islands_in_band<S: Copy + Into<BandSize>>(
     k: &mut Kernel,
     b: &mut Brep,
-    picked: &[(EdgeId, f64)],
+    picked: &[(EdgeId, S)],
 ) -> Result<Vec<BandIsland>> {
     let supports: BTreeSet<FaceId> = picked
         .iter()
@@ -61,13 +99,25 @@ pub fn islands_in_band(
         .flatten()
         .collect();
     let mut found: Vec<BandIsland> = Vec::new();
-    for &(e, r) in picked {
+    for &(e, size) in picked {
+        let size: BandSize = size.into();
         let wedge = wedge_at_middle(k, b, e)?;
-        let width = band_width(r, wedge) * BAND_MARGIN;
-        if !(width.is_finite() && width > 0.0) {
+        let faces = edge::faces(b, e, None)?;
+        let widths: Vec<(FaceId, f64)> = faces
+            .into_iter()
+            .map(|face| (face, size.width(face, wedge) * BAND_MARGIN))
+            .collect();
+        if !widths.iter().all(|&(_, w)| w.is_finite() && w > 0.0) {
             continue;
         }
-        for face in edge::faces(b, e, None)? {
+        let widest = widths.iter().fold(0.0_f64, |most, &(_, w)| most.max(w));
+        // (where it cannot be read the island is still watched, the blend not tried again)
+        let fills = match is_concave_edge(k, b, e) {
+            Ok(fills) => fills,
+            Err(e) if e.is_cancelled() => return Err(e),
+            Err(_) => false,
+        };
+        for (face, width) in widths {
             let mut tried: BTreeSet<FaceId> = BTreeSet::new();
             for g in crate::topology::face::p4::edges(b, face, None, false, None)? {
                 for start in edge::faces(b, g, None)? {
@@ -83,11 +133,11 @@ pub fn islands_in_band(
                         continue;
                     };
                     tried.extend(faces.iter().copied());
-                    if !rim_in_band(k, b, &rim, e, width)? {
+                    if !rim_in_band(k, b, &rim, e, (width, widest))? {
                         continue;
                     }
                     if let Some(island) = probe(k, b, faces, &rim)? {
-                        found.push(island);
+                        found.push(BandIsland { fills, ..island });
                     }
                 }
             }
@@ -102,8 +152,15 @@ pub fn islands_in_band(
 const NEAR_BANDS: f64 = 4.0;
 
 /// Whether the edges `rim` reach into the band of width `width` along `e` (a point of them
-/// nearer `e` than `width`) and lie beside it (every point nearer than [`NEAR_BANDS`] widths).
-fn rim_in_band(k: &Kernel, b: &Brep, rim: &[EdgeId], e: EdgeId, width: f64) -> Result<bool> {
+/// nearer `e` than `width`) and lie beside it (every point nearer than [`NEAR_BANDS`] times
+/// `widest`, the wider of the blend's two bands).
+fn rim_in_band(
+    k: &Kernel,
+    b: &Brep,
+    rim: &[EdgeId],
+    e: EdgeId,
+    (width, widest): (f64, f64),
+) -> Result<bool> {
     let mut reaches = false;
     for &r in rim {
         let Some(curve) = b.edge(r)?.curve.as_ref() else {
@@ -115,7 +172,7 @@ fn rim_in_band(k: &Kernel, b: &Brep, rim: &[EdgeId], e: EdgeId, width: f64) -> R
             let t = span.evaluate(i as f64 / RIM_SAMPLES as f64);
             let p = curve.evaluate_point(k, t)?;
             let d = edge_closest_point(k, b, e, p)?.closest.distance;
-            if d >= NEAR_BANDS * width {
+            if d >= NEAR_BANDS * widest {
                 return Ok(false);
             }
             reaches |= d < width;
@@ -138,7 +195,7 @@ const MOST_ISLAND_FACES: usize = 64;
 /// whole boundary lies on `face` (each edge between it and another face is one of `face`'s), it
 /// holds no face a picked edge bounds and it has at most [`MOST_ISLAND_FACES`]; `None`
 /// otherwise.
-fn island(
+pub(crate) fn island(
     b: &Brep,
     face: FaceId,
     start: FaceId,
@@ -199,6 +256,8 @@ pub struct BandIsland {
     /// More of them, by the far face's own rim: a round can cover the middle of a short boss's
     /// top and not its far side (solidcraft#36825).
     pub around: Vec<Point3>,
+    /// Whether the band is a concave edge's, whose blend adds material.
+    pub fills: bool,
 }
 
 /// How far from its far face an island's probe lies: a twentieth of the far face's depth
@@ -332,6 +391,7 @@ fn probe(
         at: middle,
         probe: p + step,
         around,
+        fills: false,
     }))
 }
 

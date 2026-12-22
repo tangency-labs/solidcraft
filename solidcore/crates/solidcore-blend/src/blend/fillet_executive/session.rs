@@ -131,6 +131,28 @@ thread_local! {
     /// How many open chains (or single edges) this thread has chamfered station by station
     /// ([`open_chains_held_stationwise`]).
     static OPEN_CHAINS_STATIONWISE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// [`with_features_kept_in_fills`] is running on this thread.
+    static FEATURES_KEPT_IN_FILLS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `f`, with the bosses and holes a concave edge's blend reaches kept in it (solidcraft#36808):
+/// a boss stands out of the fill, a hole runs on up through it. For a caller whose blend was
+/// made without this and lost one.
+pub fn with_features_kept_in_fills<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let before = self.0;
+            FEATURES_KEPT_IN_FILLS.with(|c| c.set(before));
+        }
+    }
+    let _restore = Restore(FEATURES_KEPT_IN_FILLS.with(|c| c.replace(true)));
+    f()
+}
+
+/// Whether [`with_features_kept_in_fills`] is running on this thread.
+fn features_kept_in_fills() -> bool {
+    FEATURES_KEPT_IN_FILLS.with(std::cell::Cell::get)
 }
 
 /// How many open chains or single edges this thread has chamfered station by station (T-7073),

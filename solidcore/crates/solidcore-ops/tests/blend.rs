@@ -32242,6 +32242,80 @@ fn a_round_that_would_drop_the_far_side_of_a_short_boss_is_refused() {
     }
 }
 
+/// #36808: chamfers of the step's foot of [`stepped_block`] over a boss or a blind hole inside
+/// their band dropped the boss and filled the hole with no error. Kept: the boss stands out of
+/// the fill, the hole runs on up through it. The fill is `b (1 - t / a)` high at `t` from the
+/// step's wall, `a` its distance along the floor and `b` up the wall, `a b / 2 * 40` in all; over
+/// a disc of radius r inside the band that is `pi r^2` times its height at the disc's middle, and
+/// that much less is added, for a boss and for a hole alike. Equal, by two distances (either way
+/// round) and by a distance and an angle (45 degrees: equal).
+#[test]
+fn a_chamfer_of_a_step_s_foot_keeps_a_boss_and_a_hole_in_its_band() {
+    all_fixes();
+    let up = [0.0, 0.0, 1.0];
+    for (from, height, op) in [
+        (20.0, 6.0, solidcore_ops::BooleanOp::Union),
+        (16.0, 6.0, solidcore_ops::BooleanOp::Subtract),
+    ] {
+        for (a, b, sides) in [
+            (3.0, 3.0, None),
+            (3.0, 1.5, Some(ChamferSecond::Distance(1.5))),
+            (2.0, 5.0, Some(ChamferSecond::Distance(5.0))),
+            (3.0, 3.0, Some(ChamferSecond::Angle(PI / 4.0))),
+        ] {
+            let what = format!("{op:?}, {a} by {b}, {sides:?}");
+            let part = solidcore_ops::boolean::boolean(
+                stepped_block(),
+                make_cylinder([20.0, 11.0, from], 0.5, height).unwrap(),
+                op,
+            )
+            .unwrap()
+            .unwrap();
+            let before = volume(&part);
+            let foot = edge_at(&part, [5.0, 10.0, 20.0]);
+            match sides {
+                None => blend(&part, Blend::Chamfer, &[foot], &[a], &[], Corners::Filled)
+                    .map(|_| ())
+                    .unwrap_or_else(|e| panic!("{what}: {e:?}")),
+                Some(second) => chamfer_sides_facing(&part, &[foot], a, second, up)
+                    .unwrap_or_else(|e| panic!("{what}: {e:?}")),
+            }
+            assert!(part.check(CheckLevel::All).unwrap().is_valid(), "{what}");
+            assert_eq!(part.solid_count().unwrap(), 1, "{what}");
+            let want = 0.5 * a * b * 40.0 - PI * 0.25 * b * (1.0 - 1.0 / a);
+            let added = volume(&part) - before;
+            assert!((added - want).abs() < 1e-6, "{what}: {added} for {want}");
+        }
+    }
+}
+
+/// #36808: a square boss 1 by 1 beside the step's foot, from 0.5 to 1.5 from the wall, lower
+/// than the chamfer of 3 at its near side (2.5 high there) and higher at its far one (1.5): 2
+/// high, the fill covers it up to 1 from the wall and the rest stands out. Added is the fill less
+/// what of it lies in the boss, `2 * 0.5 + (2 + 1.5) / 2 * 0.5` = 1.875. A boss 1.4 high is
+/// covered all over and is inside the fill, as before: less its own 1.4.
+#[test]
+fn a_chamfer_of_a_step_s_foot_keeps_the_piece_of_a_short_boss_that_stands_out() {
+    all_fixes();
+    for (height, inside) in [(2.0, 1.875), (1.4, 1.4)] {
+        let part = solidcore_ops::boolean::boolean(
+            stepped_block(),
+            make_box([20.0, 10.5, 20.0], [1.0, 1.0, height]).unwrap(),
+            solidcore_ops::BooleanOp::Union,
+        )
+        .unwrap()
+        .unwrap();
+        let before = volume(&part);
+        let foot = edge_at(&part, [5.0, 10.0, 20.0]);
+        blend(&part, Blend::Chamfer, &[foot], &[3.0], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("{height}: {e:?}"));
+        assert!(part.check(CheckLevel::All).unwrap().is_valid(), "{height}");
+        let added = volume(&part) - before;
+        let want = 180.0 - inside;
+        assert!((added - want).abs() < 1e-6, "{height}: {added} for {want}");
+    }
+}
+
 /// A radial hole drilled into a cylinder's side inside its top rim's round band (#33618's
 /// body before its draft): a cylinder of radius 20 and height 60 with a hole of radius 0.5
 /// along x from (10, 0, 59) out through the side, the top rim rounded 2 (its band on the side
