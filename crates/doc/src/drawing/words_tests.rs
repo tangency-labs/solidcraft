@@ -85,6 +85,61 @@ fn a_new_drawings_records_are_saved_as_a_release_from_before_reads_them() {
     assert!(serde_json::from_str::<Value>(&plate().to_json().unwrap()).unwrap().get(FIELD).is_none());
 }
 
+/// Random words in every place that holds one: any built-in message, one this build doesn't know, a typed
+/// text, and a typed text that reads just as a message's English does; any side; a date's hint or none. Saved,
+/// opened and saved again, each drawing is the same drawing and the same bytes, and what is typed stays typed.
+#[test]
+fn random_words_are_the_same_bytes_saved_opened_and_saved_again() {
+    let mut seed = 0x2208_4a5e_d1ff_0001u64;
+    let mut next = move |below: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % below as u64) as usize
+    };
+    let mut texts = std::collections::BTreeSet::new();
+    for case in 0..300 {
+        let mut word = || match next(5) {
+            0 | 1 => PaperText::built_in(MESSAGES[next(MESSAGES.len())].0),
+            2 => PaperText::built_in("drawing.paper.cell.from_a_later_build"),
+            3 => PaperText::typed(MESSAGES[next(MESSAGES.len())].1),
+            _ => PaperText::typed(["", "Benennung", "\u{5e9}\u{5dd}", "{\"message\": \"x\"}", "  a  b "][next(5)]),
+        };
+        let mut d = worded();
+        let mut words: Vec<PaperText> = (0..400).map(|_| word()).collect();
+        let mut sides = (0..400).map(|_| [CellAlign::Left, CellAlign::Centre, CellAlign::Right, CellAlign::Start, CellAlign::End][next(5)]);
+        let mut word = || words.pop().unwrap();
+        let sheet = Arc::make_mut(&mut d.sheets[0]);
+        for over in sheet.title_block_overrides.values_mut() {
+            *over = word();
+        }
+        for (at, cell) in sheet.title_block.as_mut().unwrap().cells.iter_mut().enumerate() {
+            if let Some(label) = &mut cell.label {
+                (label.text, label.align) = (word(), sides.next().unwrap());
+            }
+            if let CellKind::Text(text) = &mut cell.kind {
+                (text.align, text.date_format) = (sides.next().unwrap(), (at + case) % 3 == 0);
+            }
+        }
+        for table in d.tables.iter_mut() {
+            for column in &mut Arc::make_mut(table).table.columns {
+                (column.heading, column.align) = (word(), sides.next().unwrap());
+            }
+        }
+        for view in d.views.iter_mut().filter(|view| view.label.is_some()) {
+            let label = Arc::make_mut(view).label.as_mut().unwrap();
+            (label.words, label.scale_words) = (word(), word());
+        }
+        // A text a drawing refuses (an empty heading) is not what is tested here.
+        let Ok(saved) = d.validate().and_then(|()| d.to_json()) else { continue };
+        let read = Drawing::from_json(&saved).unwrap_or_else(|e| panic!("case {case}: {e}"));
+        assert_eq!(read, d, "case {case}");
+        assert_eq!(read.to_json().unwrap(), saved, "case {case}");
+        texts.insert(saved);
+    }
+    assert!(texts.len() > 60, "only {} of 300 were drawings", texts.len());
+}
+
 /// What another release changed since is its own: a label typed over, a side moved and a cell or a table
 /// gone keep what that release saved, and the rest comes back as messages.
 #[test]
