@@ -8630,28 +8630,35 @@ pub fn trim_same_parameter_gap_bound_near(
                         range,
                         Some(refine),
                     )?;
-                    if let Some(composed) = composed {
-                        if let Some(bound) = net_bound_on_surface(composed.bound, pair.c_slack, off)
-                        {
-                            let shown = Ivl::from(composed.shown) - slack;
-                            if shown.lo > over {
-                                return Ok(Some(f64::INFINITY));
-                            }
-                            // (a bound past `over` is of no use to the caller: the bisection
-                            // may still prove one under it)
-                            let closed = shown.lo > enough
-                                && bound <= over
-                                && (Ivl::from(bound) - shown).hi <= floor;
-                            if bound <= enough || closed {
-                                return Ok(Some(bound));
-                            }
-                        }
+                    let answer = composed
+                        .and_then(|g| near_answer(g, [pair.c_slack, off], floor, [enough, over]));
+                    if answer.is_some() {
+                        return Ok(answer);
                     }
                 }
             }
         }
     }
     trim_same_parameter_gap_bound_within(k, surface, curve, uv, range, floor, [enough, over], None)
+}
+
+/// Not upstream (#36256): what [`trim_same_parameter_gap_bound_near`] answers from the composed
+/// bound of a pair's data, `None` where the bisection has to: the curve's slack and the net's
+/// distance to the surface are added to the bound and taken off the gap it shows.
+fn near_answer(
+    composed: ComposedGap,
+    [c_slack, off]: [f64; 2],
+    floor: f64,
+    [enough, over]: [f64; 2],
+) -> Option<f64> {
+    let bound = net_bound_on_surface(composed.bound, c_slack, off)?;
+    let shown = Ivl::from(composed.shown) - Ivl::from(c_slack) - Ivl::from(off);
+    if shown.lo > over {
+        return Some(f64::INFINITY);
+    }
+    // (a bound past `over` is of no use to the caller: the bisection may still prove one under it)
+    let closed = shown.lo > enough && bound <= over && (Ivl::from(bound) - shown).hi <= floor;
+    (bound <= enough || closed).then_some(bound)
 }
 
 /// How [`trim_gap_bound_with`] pairs the curve's parameter with the trim's.
@@ -14657,37 +14664,32 @@ mod tests {
         );
     }
 
-    /// #36256: a gap four times the net's distance `off` from its cylinder. That distance is
-    /// added to the bound and taken off the gap shown, so the two are at least `2 off` apart: a
-    /// `floor` over that takes the composed bound, one under it bisects the pair, and so does an
-    /// `over` between the gap and its bound, which the gap is not shown past.
+    /// #36256: a composed bound of 4 that shows a gap of 4, for a curve 0.25 off its data and a
+    /// net 0.75 off its surface: the gap is between 3 and 5. A bound of 5 is the answer where
+    /// `enough` takes it or `floor` covers the 2 between the two, infinity where 3 is past
+    /// `over`, and everything else is left to the bisection.
     #[test]
-    fn a_nets_distance_from_its_surface_counts_against_the_gap_shown() {
-        let (k, s, curve, trim, range, unit) = trim_below_its_arc(1e-5);
-        let pair = TrimPair::of(&k, &s, &curve, &trim, range).unwrap().unwrap();
-        let off = bisection_residual(&k, &s, &pair.net, nurbs_uv_box(&pair.wn))
-            .unwrap()
-            .unwrap();
-        // (thousands of ulp of the cylinder's 12.5 mm: far over the enclosures' own rounding)
-        assert!(off > 1e-12 && off < 1e-10, "{off:e}");
-        let (k, s, curve, trim, range, gap) = trim_below_its_arc(4e-5 * off / unit);
-        assert!((gap - 4.0 * off).abs() <= 1e-6 * off);
-        for (floor, over, closes) in [
-            (2.5 * off, 1.0, true),
-            (1.5 * off, 1.0, false),
-            (2.5 * off, gap + 0.5 * off, false),
+    fn the_slacks_of_a_pair_count_against_the_gap_shown() {
+        let composed = ComposedGap {
+            bound: 4.0,
+            shown: 4.0,
+        };
+        let (five, infinite) = (Some(5.0), Some(f64::INFINITY));
+        for (floor, enough, over, want) in [
+            (0.1, 5.1, 10.0, five),
+            (2.1, 2.9, 10.0, five),
+            (1.9, 2.9, 10.0, None),
+            (2.1, 3.1, 10.0, None),
+            (2.1, 1.0, 4.9, None),
+            (0.1, 1.0, 3.1, None),
+            (0.1, 1.0, 2.9, infinite),
         ] {
-            let before = k.work_counters.same_parameter_bisections();
-            let cut = [2.0 * off, over];
-            let g = trim_same_parameter_gap_bound_near(&k, &s, &curve, &trim, range, floor, cut)
-                .unwrap()
-                .unwrap();
-            assert_eq!(
-                k.work_counters.same_parameter_bisections() == before,
-                closes,
-                "{g:e} for {gap:e} with {off:e}, {floor:e} and {over:e}"
-            );
-            assert!(g >= gap - 1.1 * off, "{g:e} for {gap:e}");
+            let got = near_answer(composed, [0.25, 0.75], floor, [enough, over]);
+            let same = match (got, want) {
+                (Some(g), Some(w)) => g == w || (g > w && g < w + 1e-14),
+                (g, w) => g == w,
+            };
+            assert!(same, "{got:?} for {floor} {enough} {over}");
         }
     }
 
