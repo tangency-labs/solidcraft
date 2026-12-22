@@ -17,12 +17,19 @@
 //! 2. on the left of every loop a point is shown covered, and on its right one is shown never
 //!    covered (its distance from the polygon cannot shrink faster than the motion's speed), with
 //!    `R` on the left only. Loops that come within `2 d` of each other, or of themselves, are
-//!    looked at on each stretch between.
+//!    looked at on each stretch between;
+//! 3. each loop runs on without a gap and over no part of itself again, and lies along the swept
+//!    region's boundary also where it runs close to itself or another, with no room beside it
+//!    for a point of 2: every chord starts within reach of the region ([`STRAY`]) and nowhere an
+//!    instant covers deeper than that, and there a point between the two is shown never covered
+//!    at least every [`TIP`]. So a fin or a slit thinner than `d` is not passed for the end of a
+//!    hole.
 //!
 //! By 1 no part of `S`'s boundary lies in `R` further than `d` from a loop, so each part of `R`
 //! further in than `d` is wholly in `S` or wholly out of it, and by 2 it is in; nor does any lie
 //! outside `R` further than `d` from a loop, so by 2 no part of `S` does. So `R` and `S` are the
-//! same but within `d` of the loops. A hole of any size that `R` lacks has a boundary of
+//! same but within `d` of the loops, and by 3 the loops nowhere stray from `S`'s boundary but for
+//! a slit into `R` thinner than `2 d` and no deeper than about `4 d`. A hole of any size that `R` lacks has a boundary of
 //! candidates no instant covers, and is not passed.
 //!
 //! What is let be: candidates not shown either way that lie together within [`Limits::speck`]
@@ -61,6 +68,16 @@ const GOLDEN: usize = 40;
 const ASIDE: f64 = 0.01;
 /// The most chords a segment is laid along before it is halved instead.
 const MOST_ALONG: usize = 64;
+/// The most a loop's pieces may miss each other by at a join, as a fraction of a speck.
+const JOIN: f64 = 0.1;
+/// How far from the swept region's boundary a loop's chord may be shown to start, as a multiple
+/// of the distance allowed.
+const STRAY: f64 = 1.2;
+/// How far along a loop that runs close to itself or another nothing need be shown beside it, as
+/// a multiple of the distance allowed: the tip of a hole narrows to nothing.
+const TIP: f64 = 8.0;
+/// The most places looked at along such stretches.
+const MOST_BESIDE: usize = 20_000;
 /// The most cells looked at before the region is refused.
 const MOST_CELLS: usize = 2_000_000;
 /// The most instants a point is shown never covered by.
@@ -135,7 +152,9 @@ struct Outline {
 }
 
 impl Outline {
-    fn of(loops: &[Vec<Seg>], within: f64) -> Option<Outline> {
+    /// `None` where a loop's piece starts further than `join` from where the last one ends: a
+    /// piece is missing there, or taken twice.
+    fn of(loops: &[Vec<Seg>], within: f64, join: f64) -> Option<Outline> {
         let mut out = Outline {
             loops: Vec::new(),
             chords: Vec::new(),
@@ -153,6 +172,10 @@ impl Outline {
             let n = out.chords.len() - from;
             for k in 0..n {
                 let start = out.chords.get(from + after(k, n))?[0];
+                let gap = len2(sub2(start, out.chords.get(from + k)?[1]));
+                if gap.is_nan() || gap > join {
+                    return None;
+                }
                 out.chords.get_mut(from + k)?[1] = start;
             }
             out.loops.push(from..out.chords.len());
@@ -304,7 +327,7 @@ impl Alone {
             .collect();
         let [lo, hi] = around(&ends);
         let within = ALONE * len2(sub2(hi, lo));
-        let outline = Outline::of(&[lp.to_vec()], within)?;
+        let outline = Outline::of(&[lp.to_vec()], within, within)?;
         Some(Alone { outline, within })
     }
 
@@ -388,6 +411,8 @@ pub(super) struct Cover<'a> {
     about: (P2, f64),
     /// Its places at instants from 0 to 1, in order.
     places: Vec<(f64, Place)>,
+    /// The most any of its points moves by over the whole motion, were it all at its fastest.
+    rate: f64,
     hints: [f64; 4],
 }
 
@@ -422,6 +447,10 @@ impl<'a> Cover<'a> {
             polygon,
             about: (middle, reach * (1.0 + 1e-12)),
             places,
+            rate: grid
+                .windows(2)
+                .filter_map(|w| Some(flat.bounds(middle, reach, *w.first()?, *w.get(1)?).speed))
+                .fold(0.0, f64::max),
             hints: [0.0, 1.0, 0.25, 0.75],
         }
     }
@@ -477,7 +506,10 @@ impl<'a> Cover<'a> {
             found = peaks
                 .iter()
                 .take(REFINED)
-                .find_map(|&(_, ks)| self.peak(q, r, ks.map(|k| self.instant(k))));
+                .map(|&(d, ks)| (d, ks.map(|k| self.instant(k))))
+                // none deeper than the motion can make it
+                .filter(|&(d, [lo, hi])| d + self.rate * (hi - lo) > r)
+                .find_map(|(_, ends)| self.peak(q, r, ends));
         }
         let Some(t) = found else {
             return false;
@@ -501,6 +533,9 @@ impl<'a> Cover<'a> {
             }
             if f2 > r {
                 return Some(x2);
+            }
+            if f1.max(f2) + self.rate * (hi - lo) <= r {
+                return None;
             }
             if f1 > f2 {
                 hi = x2;
@@ -565,6 +600,8 @@ struct Check<'c, 'a> {
     outline: Outline,
     cover: &'c mut Cover<'a>,
     limits: Limits,
+    /// The motion's intervals.
+    grid: &'c [f64],
     cells: usize,
     /// The discs candidates may lie in that nothing is shown of.
     unshown: Vec<(P2, f64)>,
@@ -778,13 +815,19 @@ impl Check<'_, '_> {
                     };
                     let gap = (x - to).max(from - y);
                     let round = (whole - (y.max(to) - x.min(from))).max(0.0);
-                    gap.min(round) <= 4.0 * reach
+                    gap.min(round) <= 2.0 * reach
                 };
-                let mut is_close = false;
+                let (mut is_close, mut again) = (false, false);
                 self.outline
                     .visit(&mut |b| to_box(q, b) <= reach + half, &mut |j, d| {
-                        is_close = is_close || (!own(j) && apart(*c, d) <= reach);
+                        if !own(j) && apart(*c, d) <= reach {
+                            is_close = true;
+                            again = again || retraced(*c, d, 1e-3 * near);
+                        }
                     });
+                if again {
+                    return None;
+                }
                 close.push(is_close);
             }
             // the stretches of one kind, cut open where the kind changes
@@ -801,6 +844,7 @@ impl Check<'_, '_> {
                 }
                 stretches.last_mut()?.push(k);
             }
+            self.along_swept(&chords, &close)?;
             let mut seen = [false; 2];
             for ks in &stretches {
                 for (side, seen) in seen.iter_mut().enumerate() {
@@ -823,6 +867,90 @@ impl Check<'_, '_> {
             }
         }
         Some(())
+    }
+
+    /// Whether the loop `chords` runs along the swept region's boundary where a point either side
+    /// of it says nothing. Every chord starts no further than [`STRAY`] from the region, and at
+    /// no place an instant covers by more than that. Where the loop is `close` to itself or
+    /// another, a point between the two is shown never covered, at least every [`TIP`]: a slit
+    /// thinner than the distance allowed is told from the narrow end of a hole.
+    fn along_swept(&mut self, chords: &[[P2; 2]], close: &[bool]) -> Option<()> {
+        let near = self.limits.near;
+        for c in chords {
+            // found at about the last one's instant, as a rule
+            let last = self.cover.hints[0];
+            let ends = [(last - 0.01).max(0.0), (last + 0.01).min(1.0)];
+            if let Some(t) = self.cover.peak(c[0], -STRAY * near, ends) {
+                self.cover.hints[0] = t;
+            } else if !self.cover.covers(c[0], -STRAY * near) {
+                return None;
+            }
+            if self.cover.covers(c[0], STRAY * near) {
+                return None;
+            }
+        }
+        let mut looked = 0;
+        // how far the loop has run since a place shown, from the first chord that is not close
+        let turn = close.iter().position(|c| !c).unwrap_or(0);
+        let mut run = 0.0;
+        for k in (turn..chords.len()).chain(0..turn) {
+            let c = *chords.get(k)?;
+            if !*close.get(k)? {
+                run = 0.0;
+                continue;
+            }
+            let l = len2(sub2(c[1], c[0]));
+            let mut at = 0.0;
+            while at < l {
+                let step = (l - at).min(0.25 * TIP * near);
+                run += step;
+                looked += 1;
+                if looked > MOST_BESIDE {
+                    return None;
+                }
+                let p = lerp2(c[0], c[1], (at + 0.5 * step) / l);
+                // the last place of a run is the one that counts: none before it is looked at
+                // until the run is half used up
+                if run >= 0.5 * TIP * near && self.free_beside(p, c) {
+                    run = 0.0;
+                }
+                if run > TIP * near {
+                    return None;
+                }
+                at += step;
+            }
+        }
+        Some(())
+    }
+
+    /// Whether the point on the right of `p` on the chord `c`, half way to the next chord there
+    /// or as far as is allowed, is out of the region and shown never covered.
+    fn free_beside(&self, p: P2, c: [P2; 2]) -> bool {
+        let e = sub2(c[1], c[0]);
+        let l = len2(e);
+        let n = [e[1] / l, -e[0] / l];
+        let near = self.limits.near;
+        let far = [p[0] + n[0] * 2.0 * near, p[1] + n[1] * 2.0 * near];
+        let lo = [p[0].min(far[0]), p[1].min(far[1])];
+        let hi = [p[0].max(far[0]), p[1].max(far[1])];
+        let mut wide = 2.0 * near;
+        self.outline.visit(
+            &mut |[l, h]| l[0] <= hi[0] && h[0] >= lo[0] && l[1] <= hi[1] && h[1] >= lo[1],
+            &mut |_, [a, b]| {
+                // where the chord crosses the way out
+                let (sa, sb) = (cross2(n, sub2(a, p)), cross2(n, sub2(b, p)));
+                if (sa <= 0.0) == (sb <= 0.0) {
+                    return;
+                }
+                let x = lerp2(a, b, sa / (sa - sb));
+                let out = (x[0] - p[0]) * n[0] + (x[1] - p[1]) * n[1];
+                if out > 1e-9 * near && out < wide {
+                    wide = out;
+                }
+            },
+        );
+        let q = [p[0] + n[0] * 0.5 * wide, p[1] + n[1] * 0.5 * wide];
+        self.outline.winding(q) == 0 && self.cover.never(q, self.grid)
     }
 
     /// A point on one side of the stretch `ks` of a loop, square to one of its chords, as far
@@ -861,6 +989,19 @@ impl Check<'_, '_> {
     }
 }
 
+/// Whether `b` runs over a part of `a` the same way, within `off` of it.
+fn retraced(a: [P2; 2], b: [P2; 2], off: f64) -> bool {
+    let (e, f) = (sub2(a[1], a[0]), sub2(b[1], b[0]));
+    let (l, m) = (len2(e), len2(f));
+    if l <= 0.0 || m <= 0.0 || e[0] * f[0] + e[1] * f[1] <= 0.9 * l * m {
+        return false;
+    }
+    let along = |p: P2| ((p[0] - a[0][0]) * e[0] + (p[1] - a[0][1]) * e[1]) / l;
+    let (from, to) = (along(b[0]).max(0.0), along(b[1]).min(l));
+    let at = |x: f64| lerp2(a[0], a[1], x / l);
+    to - from > 0.5 * l.min(m) && to_segment(at(from), b) <= off && to_segment(at(to), b) <= off
+}
+
 /// How far two segments are apart (nothing if they cross).
 fn apart(a: [P2; 2], b: [P2; 2]) -> f64 {
     let side = |[p, q]: [P2; 2], r: P2| cross2(sub2(q, p), sub2(r, p));
@@ -895,13 +1036,14 @@ pub(super) fn bounds_swept(
     grid: &[f64],
     limits: Limits,
 ) -> bool {
-    let Some(outline) = Outline::of(loops, FLAT * limits.near) else {
+    let Some(outline) = Outline::of(loops, FLAT * limits.near, JOIN * limits.speck) else {
         return false;
     };
     let mut check = Check {
         outline,
         cover,
         limits,
+        grid,
         cells: 0,
         unshown: Vec::new(),
     };
@@ -1054,6 +1196,344 @@ mod tests {
                     .map(|s| to_segment(p, *s))
                     .fold(f64::INFINITY, f64::min);
                 assert!(far <= within * (1.0 + 1e-9), "{within} {u} {far}");
+            }
+        }
+    }
+
+    /// One motion of a section, and what it sweeps as built.
+    struct Case {
+        name: &'static str,
+        moves: Moves,
+        polygon: Vec<P2>,
+        /// The motion's size, its tolerance 1e-7 of it.
+        size: f64,
+    }
+
+    /// Shapes whose parts are `size` across: a bar turned round with a hole left, a triangle
+    /// turned while it slides with two holes left, a planet carrier's square, and a bar turned
+    /// a quarter while it slides (no hole, straight pieces and corners).
+    fn cases(size: f64) -> Vec<Case> {
+        let z = [0.0, 0.0, 1.0];
+        let turn = |x: f64, y: f64, angle: f64| Motion::Turn {
+            point: [x * size, y * size, 0.0],
+            axis: z,
+            angle,
+        };
+        let slide = |x: f64, y: f64| Motion::Slide {
+            by: [x * size, y * size, 0.0],
+        };
+        let of = |name, steps, corners: &[P2], far: f64| Case {
+            name,
+            moves: Moves { steps },
+            polygon: corners.iter().map(|p| [p[0] * size, p[1] * size]).collect(),
+            size: far * size,
+        };
+        let square = [[-0.5, -0.5], [0.5, -0.5], [0.5, 0.5], [-0.5, 0.5]];
+        vec![
+            of("ring", vec![turn(-0.7, 0.0, TAU)], &square, 2.0),
+            of(
+                "two holes",
+                vec![turn(-1.1, 0.0, 1.5 * TAU), slide(4.0, 1.0)],
+                &[[-0.5, -0.3], [0.5, -0.3], [0.0, 0.5]],
+                4.0,
+            ),
+            of(
+                "carrier",
+                vec![turn(0.0, 0.0, -3.0 * TAU), turn(-2.5, 0.0, TAU)],
+                &square,
+                5.0,
+            ),
+            of("slid square", vec![slide(3.0, 2.0)], &square, 4.0),
+            of(
+                "slid bar",
+                vec![turn(0.0, 0.0, 0.25 * TAU), slide(3.0, 0.5)],
+                &square,
+                3.0,
+            ),
+        ]
+    }
+
+    /// The loop as chords, `within` of it.
+    fn chorded(lp: &[Seg], within: f64) -> Vec<P2> {
+        let mut out = Vec::new();
+        for s in lp {
+            match *s {
+                Seg::Line(a, b) => out.push([a, b]),
+                Seg::Cubic(c) => flattened(&c, within, &mut out).unwrap(),
+            }
+        }
+        out.iter().map(|c| c[0]).collect()
+    }
+
+    fn closed(p: &[P2]) -> Vec<Seg> {
+        (0..p.len())
+            .map(|k| Seg::Line(p[k], p[(k + 1) % p.len()]))
+            .collect()
+    }
+
+    /// A fin `tall` and `wide` out of the loop's right (or, `tall` below nothing, a slit in from
+    /// it) on its `k`th chord.
+    fn finned(p: &[P2], k: usize, tall: f64, wide: f64) -> Vec<Seg> {
+        let (a, b) = (p[k], p[(k + 1) % p.len()]);
+        let e = sub2(b, a);
+        let l = len2(e);
+        let (e, n) = ([e[0] / l, e[1] / l], [e[1] / l, -e[0] / l]);
+        let m = mid2(a, b);
+        let at = |x: f64, y: f64| [m[0] + e[0] * x + n[0] * y, m[1] + e[1] * x + n[1] * y];
+        let w = 0.5 * wide.min(0.8 * l);
+        let mut q = p[..=k].to_vec();
+        q.extend([at(-w, 0.0), at(-w, tall), at(w, tall), at(w, 0.0)]);
+        q.extend_from_slice(&p[k + 1..]);
+        closed(&q)
+    }
+
+    /// `loops` with the `i`th in place of what it was.
+    fn with(loops: &[Vec<Seg>], i: usize, lp: Vec<Seg>) -> Vec<Vec<Seg>> {
+        let mut out = loops.to_vec();
+        out[i] = lp;
+        out
+    }
+
+    /// A small circle about `c`, clockwise for a radius below nothing.
+    fn dot_at(c: P2, r: f64) -> Vec<Seg> {
+        let at = |k: i32| {
+            let a = TAU * f64::from(k) / 64.0 * r.signum();
+            [c[0] + r.abs() * det::cos(a), c[1] + r.abs() * det::sin(a)]
+        };
+        closed(&(0..64).map(at).collect::<Vec<_>>())
+    }
+
+    /// A case as built: its loops, the distance they are shown to and a point well inside.
+    struct Built<'c> {
+        loops: &'c [Vec<Seg>],
+        /// The motion's size.
+        size: f64,
+        near: f64,
+        inside: P2,
+    }
+
+    /// The faults made of `loops`, built for what `polygon` sweeps, that the check lets through.
+    /// The loops themselves are to be shown.
+    fn let_through(
+        flat: &Flat<'_>,
+        polygon: &[P2],
+        grid: &[f64],
+        (loops, size): (&[Vec<Seg>], f64),
+        faults: Faults,
+    ) -> Vec<String> {
+        let near = 20.0 * 1e-7 * size;
+        let limits = Limits { near, speck: 1e-7 };
+        let mut cover = Cover::of(flat, polygon, grid);
+        let mut shown = |loops: &[Vec<Seg>]| bounds_swept(&mut cover, polygon, loops, grid, limits);
+        assert!(shown(loops), "right, not shown");
+        let built = Built {
+            loops,
+            size,
+            near,
+            inside: flat.at([0.0, 0.0], 0.5),
+        };
+        let wrong = faults(&built);
+        assert!(!wrong.is_empty());
+        wrong
+            .into_iter()
+            .filter_map(|(what, loops)| shown(&loops).then_some(what))
+            .collect()
+    }
+
+    /// Each of `names`' shapes, parts 10 across and 1000 across, is built and its loops shown
+    /// right; every wrong region `faults` makes of them is handed to the check and not shown.
+    fn all_refused(names: &[&str], faults: Faults) {
+        for size in [10.0, 1000.0] {
+            for case in cases(size).iter().filter(|c| names.contains(&c.name)) {
+                let (loops, _) = super::super::planar::region_loops(
+                    &case.moves,
+                    PLANE,
+                    &case.polygon,
+                    1e-7 * case.size,
+                )
+                .unwrap();
+                let moves = case.moves.rigid().unwrap();
+                let flat = Flat::new(&moves, PLANE);
+                let grid: Vec<f64> = (0..=96).map(|k| f64::from(k) / 96.0).collect();
+                let passed = let_through(&flat, &case.polygon, &grid, (&loops, case.size), faults);
+                assert!(passed.is_empty(), "{} {size}: {passed:#?}", case.name);
+            }
+        }
+    }
+
+    type Faults = fn(&Built<'_>) -> Vec<(String, Vec<Vec<Seg>>)>;
+
+    fn loop_faults(b: &Built<'_>) -> Vec<(String, Vec<Vec<Seg>>)> {
+        let mut out = Vec::new();
+        for i in 0..b.loops.len() {
+            let mut without = b.loops.to_vec();
+            let lp = without.remove(i);
+            out.push((format!("loop {i} missing"), without));
+            let mut twice = b.loops.to_vec();
+            twice.push(lp);
+            out.push((format!("loop {i} twice"), twice));
+        }
+        out
+    }
+
+    fn extra_faults(b: &Built<'_>) -> Vec<(String, Vec<Vec<Seg>>)> {
+        let size = b.size;
+        let away = [b.inside[0] + 20.0 * size, b.inside[1]];
+        let mut out = Vec::new();
+        for r in [0.3 * b.near, 3.0 * b.near, 0.02 * size] {
+            for (what, c, r) in [
+                ("hole", b.inside, -r),
+                ("island inside", b.inside, r),
+                ("island outside", away, r),
+            ] {
+                let mut more = b.loops.to_vec();
+                more.push(dot_at(c, r));
+                out.push((format!("{what} of radius {r:e}"), more));
+            }
+        }
+        out
+    }
+
+    fn moved_faults(b: &Built<'_>) -> Vec<(String, Vec<Vec<Seg>>)> {
+        let mut out = Vec::new();
+        for (i, lp) in b.loops.iter().enumerate() {
+            let p = chorded(lp, 0.01 * b.near);
+            for d in [[1.1, 0.0], [0.0, -1.1]] {
+                let by = [d[0] * b.near, d[1] * b.near];
+                let moved: Vec<P2> = p.iter().map(|q| [q[0] + by[0], q[1] + by[1]]).collect();
+                out.push((
+                    format!("loop {i} by {d:?}"),
+                    with(b.loops, i, closed(&moved)),
+                ));
+            }
+        }
+        out
+    }
+
+    fn piece_faults(b: &Built<'_>) -> Vec<(String, Vec<Vec<Seg>>)> {
+        let mut out = Vec::new();
+        for (i, lp) in b.loops.iter().enumerate() {
+            let long = |k: &usize| {
+                let c = super::super::arrange::cubic(&lp[*k]);
+                len2(sub2(c[3], c[0]))
+            };
+            let mut order: Vec<usize> = (0..lp.len()).collect();
+            order.sort_by(|a, b| long(a).total_cmp(&long(b)));
+            for k in [order[0], order[lp.len() / 2], order[lp.len() - 1]] {
+                let mut l = lp.clone();
+                l.remove(k);
+                out.push((format!("loop {i} without {k}"), with(b.loops, i, l)));
+                let mut l = lp.clone();
+                l.insert(k, lp[k]);
+                out.push((format!("loop {i}, {k} twice"), with(b.loops, i, l.clone())));
+                let c = super::super::arrange::cubic(&lp[k]);
+                l.insert(k + 1, Seg::Cubic([c[3], c[2], c[1], c[0]]));
+                out.push((format!("loop {i}, {k} and back"), with(b.loops, i, l)));
+            }
+        }
+        out
+    }
+
+    fn fin_faults(b: &Built<'_>) -> Vec<(String, Vec<Vec<Seg>>)> {
+        let mut out = Vec::new();
+        for (i, lp) in b.loops.iter().enumerate() {
+            let p = chorded(lp, 0.01 * b.near);
+            let n = p.len();
+            let turn = |k: usize| {
+                let (d, e) = (sub2(p[k], p[(k + n - 1) % n]), sub2(p[(k + 1) % n], p[k]));
+                (d[0] * e[0] + d[1] * e[1]) / (len2(d) * len2(e))
+            };
+            let corner = (0..n).min_by(|a, b| turn(*a).total_cmp(&turn(*b))).unwrap();
+            let long = 0.0125 * b.size;
+            for (place, k) in [("corner", corner), ("seam", 0)] {
+                for tall in [1.3 * b.near, long, -4.5 * b.near, -long] {
+                    for wide in [0.01, 1.9, 5.0] {
+                        out.push((
+                            format!("loop {i} at its {place}: {tall:e} by {wide}"),
+                            with(b.loops, i, finned(&p, k, tall, wide * b.near)),
+                        ));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    const SHAPES: [&str; 5] = ["ring", "two holes", "carrier", "slid square", "slid bar"];
+
+    /// A loop missing (a hole filled in, or the outside gone), and a loop taken twice.
+    #[test]
+    fn a_loop_missing_or_twice_is_not_shown() {
+        all_refused(&SHAPES, loop_faults);
+    }
+
+    /// A hole that is not there, a loose island outside, and one inside, each from a third of
+    /// the distance allowed to a tenth of the part.
+    #[test]
+    fn a_hole_or_an_island_too_many_is_not_shown() {
+        all_refused(&SHAPES, extra_faults);
+    }
+
+    /// A loop moved, all of it, by a tenth more than the distance allowed.
+    #[test]
+    fn a_loop_moved_past_the_distance_allowed_is_not_shown() {
+        all_refused(&SHAPES, moved_faults);
+    }
+
+    /// A piece of a loop missing (the shortest, a middling and the longest, straight ones among
+    /// them), taken twice, or run there, back and there again.
+    #[test]
+    fn a_piece_missing_or_run_over_again_is_not_shown() {
+        all_refused(&SHAPES, piece_faults);
+    }
+
+    /// A region wrong only by its sharpest corner or at its seam: a fin out of it, a tenth more
+    /// than the distance allowed tall or a twentieth of the part, or a slit into it, each a
+    /// hundredth of the distance allowed wide, just under two of it, and five. A slit thinner
+    /// than the distance allowed is only sure to be told from about four of it deep.
+    #[test]
+    fn a_fin_or_a_slit_is_not_shown() {
+        all_refused(&["ring", "two holes", "slid square"], fin_faults);
+    }
+
+    /// The same faults made of what a key sweeps carried along a line, a quarter arc and a line,
+    /// 10 across and 1000 across.
+    #[test]
+    fn a_wrong_region_of_a_key_carried_along_a_curve_is_not_shown() {
+        use super::super::moves::{Framed, Rigid};
+        for size in [10.0, 1000.0] {
+            let r = 0.6;
+            let w = det::sqrt(0.5);
+            let points = [
+                [0.0, 0.0, 1.0],
+                [0.4, 0.0, 1.0],
+                [0.8, 0.0, 1.0],
+                [0.8 + r, 0.0, w],
+                [0.8 + r, r, 1.0],
+                [0.8 + r, r + 0.4, 1.0],
+                [0.8 + r, r + 0.8, 1.0],
+            ]
+            .map(|[x, y, w]| [x * size, y * size, 0.0, w]);
+            let quarter = 0.25 * TAU * r;
+            let (a, b, c) = (0.8, 0.8 + quarter, 1.6 + quarter);
+            let knots = [0.0, 0.0, 0.0, a, a, b, b, c, c, c];
+            let f = Framed::new(2, &knots, &points, [0.0, 0.0, 1.0]).unwrap();
+            let key = [[-0.5, -0.25], [0.5, -0.25], [0.5, 0.25], [-0.5, 0.25]]
+                .map(|p| [p[0] * size, p[1] * size]);
+            let far = 2.0 * size;
+            let (loops, _) =
+                super::super::planar::region_loops_of(&f, PLANE, &key, 1e-7 * far).unwrap();
+            let flat = Flat::new(&f, PLANE);
+            let grid = f.intervals().unwrap();
+            for faults in [
+                loop_faults as Faults,
+                extra_faults,
+                moved_faults,
+                piece_faults,
+                fin_faults,
+            ] {
+                let passed = let_through(&flat, &key, &grid, (&loops, far), faults);
+                assert!(passed.is_empty(), "{size}: {passed:#?}");
             }
         }
     }
