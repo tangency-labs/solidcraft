@@ -1258,6 +1258,56 @@ fn slot_mouth_rounds_0_69_0_refused_build_when_opened_and_keep_the_saved_plate()
     assert!(rel(volume(&mut s), saved) < 1e-9, "the plate before the rounds is as saved: {}", volume(&mut s));
 }
 
+/// What a round of radius `r` along the foot of a square-walled boss adds, the walls `perimeter`
+/// long and meeting at `corners` equal turns: at a distance x from the wall it stands
+/// `h = r - sqrt(r² - (r - x)²)` high along `perimeter + 2 x corners tan(turn / 2)`, so
+/// `(1 - π/4) r² perimeter + 2 corners tan(turn / 2) (5/6 - π/4) r³`.
+fn round_at_a_boss_foot(r: f64, perimeter: f64, corners: f64) -> f64 {
+    let turn = 2.0 * PI / corners;
+    (1.0 - PI / 4.0) * r * r * perimeter + 2.0 * corners * (turn / 2.0).det_tan() * (5.0 / 6.0 - PI / 4.0) * r * r * r
+}
+
+/// A chord round goes round the outside corners of a square boss on a plate at any size: the
+/// walls stand square to the plate, so a chord of `r` sqrt 2 is the round of radius `r`.
+#[test]
+fn a_chord_round_goes_round_the_foot_of_a_square_boss() {
+    for r in [0.2, 0.5, 1.0, 2.0, 2.5, 5.0] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [-30, -30, 0], "length": 60, "width": 60, "height": 10, "body_name": "Plate"}));
+        run(&mut s, "solid.box", json!({"corner": [-10, -10, 10], "length": 20, "width": 20, "height": 10, "operation": "join"}));
+        let before = volume(&mut s);
+        assert!((before - 40_000.0).abs() < 1e-6, "{before}");
+        let foot = [[10, 0, 10], [0, 10, 10], [-10, 0, 10], [0, -10, 10]];
+        run(&mut s, "solid.fillet", json!({"edges": foot, "radius": r * 2f64.sqrt(), "type": "chord"}));
+        let (added, want) = (volume(&mut s) - before, round_at_a_boss_foot(r, 80.0, 4.0));
+        assert!((added - want).abs() < 1e-4 * want, "radius {r}: {added} against {want}");
+    }
+}
+
+/// `chord-round-hexagon-boss-0.69.0.sc` was saved by SolidCraft 0.69.0 (`solidcraft-cli run --save
+/// --allow-errors`): a hexagonal boss, 10 on a side and 10 high, on a 60 x 60 x 10 plate, with a
+/// chord round ("Base round") round its foot whose width is a parameter. At 2 sqrt 2 the release
+/// builds it; at 0.5 sqrt 2, as saved, it refused the corners and kept the body without the round.
+/// The round builds now, so the body is said to have come out differently and is kept as saved,
+/// and Undo shows it with the round.
+#[test]
+fn a_chord_round_saved_refused_by_0_69_0_builds_when_opened() {
+    let bare = 36_000.0 + 1500.0 * 3f64.sqrt();
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/chord-round-hexagon-boss-0.69.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let refused = feature_error(&s, "Base round");
+    assert!(refused.as_deref().is_some_and(|e| e.contains("Fillet Corner Error")), "0.69.0 refused it: {refused:?}");
+    assert!(rel(volume(&mut s), bare) < 1e-9, "shown as saved: {}", volume(&mut s));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said}");
+    assert_eq!(feature_error(&s, "Base round"), None, "the round builds now");
+    assert!(rel(volume(&mut s), bare) < 1e-9, "kept as saved: {}", volume(&mut s));
+    run(&mut s, "edit.undo", json!({}));
+    let (added, want) = (volume(&mut s) - bare, round_at_a_boss_foot(0.5, 60.0, 6.0));
+    assert!((added - want).abs() < 1e-3 * want, "{added} against {want}");
+}
+
 /// The design of `cut-corner-top-round-reduce-0.67.1.sc`: a 20 cube whose front-right upright
 /// edge is chamfered 0.5, its top front, chamfer and right edges then rounded 2 with fit reduce.
 fn cut_corner_top_round(s: &mut Session) {
