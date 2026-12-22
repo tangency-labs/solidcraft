@@ -573,24 +573,30 @@ struct FaceNames {
 }
 
 /// A face named by its full or PostScript name: that face, whatever the style asked for.
-const FULL_NAME_SCORE: u32 = 40;
+const FULL_NAME_SCORE: u32 = 80;
 
 impl FaceNames {
     /// How well the face answers to a (normalised) name in a style: its full or PostScript
     /// name in that style, else its family's face of that style, else (lower) another face of
     /// the family, bold matching first, else its full name in another style (a regular face's
-    /// full name is often the family's: "Arial" is not the bold Arial); 0 no match.
+    /// full name is often the family's: "Arial" is not the bold Arial); 0 no match. Of two faces
+    /// in one style, the one whose own family it is comes first: Arial Narrow Bold gives "Arial"
+    /// too, as the typographic family it is a width of (#36607).
     fn score(&self, want: &str, bold: bool, italic: bool) -> u32 {
         use ttf_parser::name_id;
-        let style =
-            if self.bold == bold && self.italic == italic { 30 } else { 20 + 2 * u32::from(self.bold == bold) + u32::from(self.italic == italic) };
+        let style = if self.bold == bold && self.italic == italic {
+            60
+        } else {
+            40 + 4 * u32::from(self.bold == bold) + 2 * u32::from(self.italic == italic)
+        };
         self.names
             .iter()
             .filter(|(_, n)| n == want)
             .map(|(id, _)| match *id {
                 name_id::FULL_NAME | name_id::POST_SCRIPT_NAME if self.bold == bold && self.italic == italic => FULL_NAME_SCORE,
                 name_id::FULL_NAME | name_id::POST_SCRIPT_NAME => 10,
-                name_id::FAMILY | name_id::TYPOGRAPHIC_FAMILY => style,
+                name_id::FAMILY => style + 1,
+                name_id::TYPOGRAPHIC_FAMILY => style,
                 _ => 0,
             })
             .max()
@@ -1275,6 +1281,75 @@ mod tests {
             assert!(face.is_bold() && face.is_italic());
         }
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// The embedded font with these names and this style, for tests that choose a face: its
+    /// outlines are immaterial. The new name table goes at the end of the file.
+    fn named_font(names: &[(u16, &str)], bold: bool, italic: bool) -> Vec<u8> {
+        let mut bytes = DEFAULT_FONT.to_vec();
+        let tables = usize::from(u16::from_be_bytes(bytes[4..6].try_into().unwrap()));
+        let record = |bytes: &[u8], tag: &[u8; 4]| (0..tables).map(|i| 12 + 16 * i).find(|&r| &bytes[r..r + 4] == tag).unwrap();
+        let os2 = record(&bytes, b"OS/2");
+        let selection = u32::from_be_bytes(bytes[os2 + 8..os2 + 12].try_into().unwrap()) as usize + 62;
+        let regular = u16::from(!bold && !italic);
+        let flags = u16::from(italic) | (u16::from(bold) << 5) | (regular << 6);
+        bytes[selection..selection + 2].copy_from_slice(&flags.to_be_bytes());
+        let (mut table, mut text) = (Vec::new(), Vec::new());
+        for part in [0, names.len(), 6 + 12 * names.len()] {
+            table.extend((part as u16).to_be_bytes());
+        }
+        for (id, name) in names {
+            let utf16: Vec<u8> = name.encode_utf16().flat_map(u16::to_be_bytes).collect();
+            for part in [3, 1, 0x409, *id, utf16.len() as u16, text.len() as u16] {
+                table.extend(part.to_be_bytes());
+            }
+            text.extend(utf16);
+        }
+        table.extend(text);
+        bytes.resize(bytes.len().next_multiple_of(4), 0);
+        let name = record(&bytes, b"name");
+        let (offset, length) = (bytes.len() as u32, table.len() as u32);
+        bytes[name + 8..name + 12].copy_from_slice(&offset.to_be_bytes());
+        bytes[name + 12..name + 16].copy_from_slice(&length.to_be_bytes());
+        bytes.extend(table);
+        bytes
+    }
+
+    /// Arial Narrow's files give "Arial" as their typographic family, and the bold one comes
+    /// before arialbd.ttf in the folder: bold Arial was set in Arial Narrow Bold (#36607).
+    #[test]
+    fn a_family_in_a_style_is_its_own_face_not_a_narrow_one_of_the_wider_family() {
+        let root = std::env::temp_dir().join(format!("solidcraft-narrow-{}", std::process::id()));
+        let (both, narrow_only) = (root.join("both"), root.join("narrow"));
+        for dir in [&both, &narrow_only] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let styles = [("", false, false), ("Bold", true, false), ("Italic", false, true), ("Bold Italic", true, true)];
+        let file = |family: &str, style: &str| format!("{family} {style}.ttf");
+        for (style, bold, italic) in styles {
+            let full = |family: &str| format!("{family} {style}").trim().to_string();
+            let own = named_font(&[(name_id::FAMILY, "Arial"), (name_id::FULL_NAME, &full("Arial"))], bold, italic);
+            let narrow_names =
+                [(name_id::FAMILY, "Arial Narrow"), (name_id::FULL_NAME, &full("Arial Narrow")), (name_id::TYPOGRAPHIC_FAMILY, "Arial")];
+            let narrow = named_font(&narrow_names, bold, italic);
+            // Capitals sort before small letters, as ARIALNB.TTF does before arialbd.ttf.
+            std::fs::write(both.join(file("arial", style)), own).unwrap();
+            for dir in [&both, &narrow_only] {
+                std::fs::write(dir.join(file("ARIALN", style)), &narrow).unwrap();
+            }
+        }
+        let found = |dir: &PathBuf, family: &str, bold: bool, italic: bool| {
+            let (data, face_bold, face_italic) = find_style_in(std::slice::from_ref(dir), family, bold, italic).unwrap().expect(family);
+            assert_eq!((face_bold, face_italic), (bold, italic), "{family}");
+            data.path().unwrap().file_name().unwrap().to_string_lossy().into_owned()
+        };
+        for (style, bold, italic) in styles {
+            assert_eq!(found(&both, "Arial", bold, italic), file("arial", style));
+            assert_eq!(found(&both, "Arial Narrow", bold, italic), file("ARIALN", style));
+            // Without Arial itself, its narrow width still answers to the name.
+            assert_eq!(found(&narrow_only, "Arial", bold, italic), file("ARIALN", style));
+        }
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
