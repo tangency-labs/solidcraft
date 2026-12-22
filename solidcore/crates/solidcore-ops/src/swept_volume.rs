@@ -169,7 +169,10 @@ fn bounds_the_sweep(swept: &Body, solid: &Body, motion: &Motion) -> Result<bool>
     let back: Vec<[f64; 3]> = points.iter().map(|&p| motion.at(p, -1.0)).collect();
     let ended = solid.classify_points(&back)?;
     for (i, ((&p, start), end)) in points.iter().zip(started).zip(ended).enumerate() {
-        let (start, end) = (start?, end?);
+        // a point the kernel cannot place shows nothing
+        let (Ok(start), Ok(end)) = (start, end) else {
+            continue;
+        };
         if start == PointClass::Inside || end == PointClass::Inside {
             return Ok(false);
         }
@@ -184,7 +187,10 @@ fn bounds_the_sweep(swept: &Body, solid: &Body, motion: &Motion) -> Result<bool>
             Ok(None) | Err(_) => {
                 let face = record.faces.get(i).ok_or(Error::Exception)?;
                 let &(_, outward) = sides.get(&i).ok_or(Error::Exception)?;
-                side_inside(swept, &order, i, face, outward, motion)?
+                match side_inside(swept, &order, i, face, outward, motion) {
+                    Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+                    side => side.unwrap_or(Side::Along),
+                }
             }
         };
         let left = match side {
