@@ -2448,6 +2448,17 @@ impl OffsetExecutive {
             // TrimExtendedEdge, which also looks across collapsed faces).
             // the first collapsed face the mating could not bridge
             let mut unbridged: Option<FaceId> = None;
+            let mut squeezed_extras: BTreeSet<EdgeuseId> = BTreeSet::new();
+            if !self.eliminated_strip_extras.is_empty() {
+                self.squeeze_eliminated_strip_extras(
+                    kernel,
+                    original,
+                    &mapped,
+                    &mut marked,
+                    &mut squeezed_extras,
+                    notifications,
+                )?;
+            }
             if !self.collapsed_faces.is_empty() {
                 for &edgeuse in &mapped {
                     kernel.check_cancelled(OP_EXTENDED)?;
@@ -2737,6 +2748,7 @@ impl OffsetExecutive {
                         continue;
                     };
                     if strip_ends.contains(&edgeuse)
+                        || squeezed_extras.contains(&edgeuse)
                         || self.is_collapsed_rail(kernel, original, radial)?
                     {
                         continue;
@@ -3309,6 +3321,98 @@ impl OffsetExecutive {
             offset_edgeuse,
             notifications,
         );
+        self.set_offset_brep(offset);
+        status
+    }
+
+    /// Collapses redundant seam-split rail edges on unmated offset sheets for eliminated
+    /// spherical strips (`#34026`), merging each two-valent seam vertex into the adjacent
+    /// corner vertex so the kept rail spans the full side before mating across the strip.
+    fn squeeze_eliminated_strip_extras(
+        &mut self,
+        kernel: &mut Kernel,
+        original: &Brep,
+        mapped: &[EdgeuseId],
+        marked: &mut BTreeSet<EdgeuseId>,
+        squeezed: &mut BTreeSet<EdgeuseId>,
+        notifications: &mut OffsetNotifications<'_>,
+    ) -> Result<()> {
+        let extras = self.eliminated_strip_extras.clone();
+        let mut offset = present(self.take_offset_brep(), OP_EXTENDED, NO_OFFSET)?;
+        let status: Result<()> = (|| {
+            for (kept_orig, extra_orig) in extras {
+                kernel.check_cancelled(OP_EXTENDED)?;
+                let mut kept_eu = None;
+                let mut extra_eu = None;
+                for &u in mapped {
+                    let Some(e) = eu::edge(original, u)? else {
+                        continue;
+                    };
+                    if e == kept_orig {
+                        kept_eu = Some(u);
+                    } else if e == extra_orig {
+                        extra_eu = Some(u);
+                    }
+                }
+                let (Some(kept_eu), Some(extra_eu)) = (kept_eu, extra_eu) else {
+                    continue;
+                };
+                let (Some(off_kept_eu), Some(off_extra_eu)) =
+                    (self.offset_edgeuse(kept_eu), self.offset_edgeuse(extra_eu))
+                else {
+                    continue;
+                };
+                let (Some(off_kept_e), Some(off_extra_e)) = (
+                    eu::edge(&offset, off_kept_eu)?,
+                    eu::edge(&offset, off_extra_eu)?,
+                ) else {
+                    continue;
+                };
+                let k0 = crate::topology::edge::start_vertex(&offset, off_kept_e)?;
+                let k1 = crate::topology::edge::end_vertex(&offset, off_kept_e)?;
+                let Some(e0) = crate::topology::edge::start_vertex(&offset, off_extra_e)? else {
+                    continue;
+                };
+                let Some(e1) = crate::topology::edge::end_vertex(&offset, off_extra_e)? else {
+                    continue;
+                };
+                if e0 == e1 {
+                    continue;
+                }
+                // Keep the vertex NOT shared with the kept rail edge (the outer corner vertex),
+                // collapsing the intermediate 2-valent seam vertex into it.
+                let keep_vertex = if k0 == Some(e0) || k1 == Some(e0) {
+                    e1
+                } else if k0 == Some(e1) || k1 == Some(e1) {
+                    e0
+                } else {
+                    continue;
+                };
+                self.edgeuse_to_edgeuses
+                    .remove_pair(extra_eu, off_extra_eu)?;
+                let mut stores = NotificationStores {
+                    records: &mut *notifications.records,
+                    attributes: &mut *notifications.attributes,
+                    key_of: notifications.result_key_of,
+                };
+                NotifyState::from_kernel_stores(&mut stores).with_kernel_env(
+                    kernel,
+                    |kernel, env| {
+                        crate::topology::brep::p3::squeeze_edge(
+                            kernel,
+                            &mut offset,
+                            env,
+                            off_extra_e,
+                            keep_vertex,
+                        )
+                    },
+                )?;
+                squeezed.insert(extra_eu);
+                marked.insert(extra_eu);
+                marked.insert(input_edgeuse_mate(original, extra_eu, OP_EXTENDED)?);
+            }
+            Ok(())
+        })();
         self.set_offset_brep(offset);
         status
     }
@@ -4101,8 +4205,15 @@ impl OffsetExecutive {
                 self.merge_results(),
             )? {
                 self.collapsed_faces.push(id);
-                if let super::eliminated_strip::Eliminated::Mated(rails) = eliminated {
-                    self.eliminated_strips.insert(id, rails);
+                match eliminated {
+                    super::eliminated_strip::Eliminated::Mated(rails) => {
+                        self.eliminated_strips.insert(id, rails);
+                    }
+                    super::eliminated_strip::Eliminated::MatedSplit { rails, extras } => {
+                        self.eliminated_strips.insert(id, rails);
+                        self.eliminated_strip_extras.extend(extras);
+                    }
+                    super::eliminated_strip::Eliminated::WithItsCylinder => {}
                 }
                 return Ok(());
             }
@@ -5766,10 +5877,7 @@ fn shell_difference_with(
         // original on error remains in its caller slot; other may already have
         // been consumed before a late cache/inverse-transform error (p4).
         Ok(true) => present(primary.take(), OP_SHELL, DIFFERENCE_RESULT_MISSING),
-        Ok(false) => Err(SolidError::invalid_input(
-            OP_SHELL,
-            "Difference did not assign its result",
-        )),
+        Ok(false) => Err(defect(OP_SHELL, DIFFERENCE_RESULT_UNASSIGNED, SM_ERR)),
         Err(error) => Err(error),
     }
 }
@@ -6386,6 +6494,10 @@ const DIFFERENCE_OPERAND_MISSING: &str = "an operand of the shell's difference i
 const DIFFERENCE_RESULT_MISSING: &str = "the difference reported its result in its first \
                                          operand, which holds none, though it puts its result \
                                          there when it reports one";
+/// Why the difference that assigns no result is the kernel's fault.
+const DIFFERENCE_RESULT_UNASSIGNED: &str = "the shell's difference assigned no result, though \
+                                            the kernel's own Boolean is given both operands in \
+                                            place just before";
 
 /// `sm_OrderEdgeusesByBrep`: `edgeuses` ordered by `brep` (its faces, each face's
 /// two face uses, their edge uses), not by identity: the B-rep order is walked from
@@ -10061,6 +10173,29 @@ mod tests {
             "an operand of the shell's difference is not there",
         );
         defect(difference(Some(source_brep()), true), "which holds none");
+        let unassigned = {
+            let original = source_brep();
+            let mut fixture = NotificationFixture::new(&original);
+            let mut input = Some(original);
+            let shell = Brep::new();
+            let mut kernel = Kernel::default();
+            shell_difference_with(
+                &mut kernel,
+                &mut input,
+                shell,
+                0.25,
+                1.0e-6,
+                &mut fixture.context(),
+                |_, _, _, _, _| Ok(false),
+            )
+            .unwrap_err()
+        };
+        assert!(unassigned.is_defect(), "{unassigned}");
+        assert_eq!(unassigned.sm_status(), Some(SM_ERR));
+        assert!(
+            unassigned.to_string().contains("assigned no result"),
+            "{unassigned}"
+        );
         // squeezing a collapsed face's end edge out of an offset B-rep that is not there
         let mut kernel = Kernel::default();
         let original = source_brep();
