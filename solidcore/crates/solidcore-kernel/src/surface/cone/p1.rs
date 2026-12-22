@@ -1479,8 +1479,9 @@ impl Cone {
         let domain = form.natural_uv_domain();
         [domain.min(), domain.max()].into_iter().all(|uv| {
             form.evaluate_point(uv).is_ok_and(|p| {
-                let on_axis = o + z * (p - o).dot(z);
-                let axes = (on_axis - own_o).cross(own_z).length();
+                // From the own origin: a world coordinate far out would round the distance away.
+                let on_axis = (o - own_o) + z * (p - o).dot(z);
+                let axes = on_axis.cross(own_z).length();
                 axes + (self.base_radius - radius).abs() <= EFF_ZERO
             })
         })
@@ -2685,30 +2686,42 @@ mod tests {
 
     /// Cylinders of radius 3 about the z axis, their form 10 or 1000 high, against written ones
     /// off by hand-picked amounts either side of 1e-12: an axis tilted by 5e-14 is 5e-13 away at
-    /// a height of 10 and 5e-11 at 1000.
+    /// a height of 10 and 5e-11 at 1000. The same amounts count 100 m from the origin, where a
+    /// coordinate's last digit is 1.5e-11.
     #[test]
     fn a_cylinder_is_the_written_one_to_the_kernels_zero_over_its_form() {
         let along = |origin: Vec3, z: Vec3| Axis2Placement::new(origin, Vec3::X, z.cross(Vec3::X));
-        let tilted = |by: f64| {
+        let tilted_at = |origin: Vec3, by: f64| {
             let x = Vec3::new(1.0, 0.0, -by);
-            Axis2Placement::new(Vec3::ZERO, x, Vec3::Y)
+            Axis2Placement::new(origin, x, Vec3::Y)
         };
+        let tilted = |by: f64| tilted_at(Vec3::ZERO, by);
         let up = along(Vec3::ZERO, Vec3::Z);
-        for (height, written, radius, same) in [
-            (10.0, up, 3.0, true),
-            (10.0, along(Vec3::ZERO, -Vec3::Z), 3.0, true),
-            (10.0, along(Vec3::new(0.0, 0.0, 7.0), Vec3::Z), 3.0, true),
-            (10.0, up, 3.0 + 5e-13, true),
-            (10.0, up, 3.0 + 2e-12, false),
-            (10.0, along(Vec3::new(2e-12, 0.0, 0.0), Vec3::Z), 3.0, false),
-            (10.0, tilted(5e-14), 3.0, true),
-            (1000.0, tilted(5e-14), 3.0, false),
+        let raised = along(Vec3::new(0.0, 0.0, 7.0), Vec3::Z);
+        let moved = along(Vec3::new(2e-12, 0.0, 0.0), Vec3::Z);
+        let far = Vec3::new(100_000.0, -200_000.0, 50_000.0);
+        let up_far = along(far, Vec3::Z);
+        for (height, own, written, radius, same) in [
+            (10.0, up, up, 3.0, true),
+            (10.0, up, along(Vec3::ZERO, -Vec3::Z), 3.0, true),
+            (10.0, up, raised, 3.0, true),
+            (10.0, up, up, 3.0 + 5e-13, true),
+            (10.0, up, up, 3.0 + 2e-12, false),
+            (10.0, up, moved, 3.0, false),
+            (10.0, up, tilted(5e-14), 3.0, true),
+            (1000.0, up, tilted(5e-14), 3.0, false),
+            (10.0, up_far, up_far, 3.0, true),
+            (10.0, up_far, tilted_at(far, 5e-14), 3.0, true),
+            (10.0, up_far, tilted_at(far, 2e-13), 3.0, false),
         ] {
-            let made = Cone::create_canonical_bounded_cylinder(&k(), &up, 3.0, 0.0, 360.0, height)
+            let made = Cone::create_canonical_bounded_cylinder(&k(), &own, 3.0, 0.0, 360.0, height)
                 .unwrap();
             let form = made.rev().base();
             let got = made.is_cylinder_over(&written, radius, form);
-            assert_eq!(got, same, "height {height}, radius {radius}, {written:?}");
+            assert_eq!(
+                got, same,
+                "height {height}, radius {radius}, {own:?}, {written:?}"
+            );
         }
         assert!(!cone123().is_cylinder_over(&up, 1.0, cone123().rev().base()));
     }
