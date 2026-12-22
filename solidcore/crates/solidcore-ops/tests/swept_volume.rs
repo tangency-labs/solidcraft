@@ -2278,7 +2278,7 @@ fn a_standing_ring_moved_a_little_is_whole() {
     }
     println!("rings built {built} of 48");
     assert!(wrong.is_empty(), "{wrong:#?}");
-    assert!(built >= 20, "{built} of 48 built");
+    assert!(built == 48, "{built} of 48 built");
 }
 
 /// Convex tools carried along one line, level and aslant: the tool's own volume and its
