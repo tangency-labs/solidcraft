@@ -1769,9 +1769,7 @@ fn touched<'a>(ctx: &Ctx<'a>, g: &GeoRef) -> Result<Touched<'a>> {
     match g {
         GeoRef::Face { at, name, body } => {
             let (b, fi, _) = face_of(ctx.st, *at, name, body)?;
-            // A lemon (a turned barrel's side, #34092) is a face with no analytic surface, as
-            // before it was read as a torus.
-            Ok(kernel::face_surface(&b.body, fi).filter(|s| !s.is_lemon()).map_or(Touched::Face(b, fi), Touched::Surface))
+            Ok(touched_face(b, fi))
         }
         // A construction or origin plane, or a component's origin plane (#23006).
         GeoRef::Plane { .. } | GeoRef::Datum { .. } => {
@@ -1780,6 +1778,12 @@ fn touched<'a>(ctx: &Ctx<'a>, g: &GeoRef) -> Result<Touched<'a>> {
         }
         _ => Err(bad("pick a face")),
     }
+}
+
+/// Face `f` of `b` as a tangent plane touches it. A lemon (a turned barrel's side, #34092) is a
+/// face with no analytic surface, as before it was read as a torus.
+fn touched_face(b: &ModelBody, f: usize) -> Touched<'_> {
+    kernel::face_surface(&b.body, f).filter(|s| !s.is_lemon()).map_or(Touched::Face(b, f), Touched::Surface)
 }
 
 /// The face a tangent plane touches, its body and its index there: a face saved as a piece
@@ -1806,7 +1810,7 @@ fn tangent_face<'a>(st: &'a ModelState, at: Vec3, name: &Option<String>, body: &
 fn touched_surface<'a>(ctx: &Ctx<'a>, g: &GeoRef) -> Result<Touched<'a>> {
     let GeoRef::Face { at, name, body } = g else { return touched(ctx, g) };
     let (b, f) = tangent_face(ctx.st, *at, name, body)?;
-    Ok(kernel::face_surface(&b.body, f).filter(|s| !s.is_lemon()).map_or(Touched::Face(b, f), Touched::Surface))
+    Ok(touched_face(b, f))
 }
 
 /// What a tangent plane says when its face was found as the one face its stem names now
@@ -1852,9 +1856,9 @@ const TANGENT_POINT_FACES: usize = 10_000;
 
 /// A plane tangent to the picked `face` where the point `point_ref` is (#26900). The point must
 /// lie on that face, or on a face joined to it across smooth edges, to about the body's own
-/// tolerance. The plane touches it at its exact point nearest the point, with the face's exact
-/// normal there. A point on the picked face keeps that face, so the pick says which is meant where
-/// several meet; off it, the nearest face of the chain wins rather than the first the walk reaches,
+/// tolerance. The plane touches it at its exact point nearest the point, facing as a plane
+/// touching there without a point does. A point on the picked face keeps that face, so the pick
+/// says which is meant where several meet; off it, the nearest face of the chain wins rather than the first the walk reaches,
 /// because the chain is transitive and its faces need only meet within `TANGENT_CHAIN`, so the
 /// order the walk returns says nothing about which plane is right. A point on none of them is
 /// refused rather than touched on a face it is not on.
@@ -1869,10 +1873,23 @@ fn tangent_at_point(ctx: &Ctx, face: &GeoRef, point_ref: &GeoRef) -> Result<Plan
     // about the fit the record keeps between a face and its edges, not by the display chord. Slack
     // wider than a thin slot or rib reaches clean across it and takes a face on the far side.
     let reach = (b.body.size() * 1e-6).max(crate::name_lookup::on_tolerance(b));
+    let out_of = |f: usize, at: Vec3| b.body.face_normal_at(f, at)?.ok_or_else(|| bad("the face has no normal where the point is"));
+    // On the picked face the plane faces as one touching there without a point does: a round
+    // surface away from its axis or centre, in a hole too (#36438), any other face out of the
+    // material. That side is kept on the faces joined to it, so the plane does not turn over
+    // where a hole's wall meets the round on its rim.
+    let inward = {
+        let on =
+            kernel::point_closest(p, &b.body, kernel::Members::Faces(&[picked]))?.ok_or_else(|| bad("the face has no exact surface to touch"))?.to;
+        match touched_face(b, picked) {
+            Touched::Surface(s) => kernel::datum::surface_foot_and_normal(s, on).is_ok_and(|(_, n)| n.dist(out_of(picked, on).unwrap_or(n)) > 1.0),
+            Touched::Face(..) => false,
+        }
+    };
     let touch = |f: usize| -> Result<Option<(f64, Plane)>> {
         let Some(c) = kernel::point_closest(p, &b.body, kernel::Members::Faces(&[f]))?.filter(|c| c.distance <= reach) else { return Ok(None) };
-        let n = b.body.face_normal_at(f, c.to)?.ok_or_else(|| bad("the face has no normal where the point is"))?;
-        Ok(Plane::from_normal(c.to, n).map(|plane| (c.distance, plane)))
+        let out = out_of(f, c.to)?;
+        Ok(Plane::from_normal(c.to, if inward { out * -1.0 } else { out }).map(|plane| (c.distance, plane)))
     };
     // The picked face is the one the user meant, so a point on it keeps it.
     if let Some((_, plane)) = touch(picked)? {

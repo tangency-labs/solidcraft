@@ -206,8 +206,8 @@ pub(crate) struct Meshed {
 /// [`triangulate`]): constrained Delaunay of the boundary with the lattice `seeds`, refined where
 /// a triangle sags off the surface, has a side longer than [`LONG`] times the side asked at its
 /// middle (`sag.h`, or less where `size_at` asks for less) or turns more than the facet angle,
-/// adding at most `budget` points. Constraint edges are never split, so the boundary stays the
-/// shared edge nodes; the triangles are shaped after, in 3D ([`super::shape`]). `None` when a loop
+/// adding at most `budget` points (`None`: not refined here, the seeds as they are). Constraint
+/// edges are never split, so the boundary stays the shared edge nodes; the triangles are shaped after, in 3D ([`super::shape`]). `None` when a loop
 /// cannot be kept as constraints. Nothing is filled leniently.
 pub(crate) fn mesh(
     boundary: &[[f64; 2]],
@@ -215,7 +215,7 @@ pub(crate) fn mesh(
     seeds: &[[f64; 2]],
     sag: &Sag,
     size_at: Option<SizeAt<'_>>,
-    budget: usize,
+    budget: Option<usize>,
 ) -> Option<Meshed> {
     if boundary.iter().flatten().any(|x| !x.is_finite()) {
         return None;
@@ -243,7 +243,7 @@ pub(crate) fn mesh(
         }
     }
     let constraints = cdt.num_constraints();
-    let (_, settled) = refine_sag(&mut cdt, sag, size_at, budget, &from, &slits);
+    let settled = budget.is_none_or(|most| refine_sag(&mut cdt, sag, size_at, most, &from, &slits).1);
     // A split constraint would put a point on the boundary the neighbour does not have.
     if cdt.num_constraints() != constraints {
         return None;
@@ -287,18 +287,15 @@ fn bounded(
     lenient: bool,
     clipped: bool,
 ) -> Option<Bounded> {
-    let mut cdt = Cdt::new();
+    let (mut cdt, handles) = vertices(boundary.iter().map(|p| to(p, scale)).collect())?;
     let mut index: Vec<Option<u32>> = Vec::with_capacity(boundary.len());
-    let mut handles: Vec<FixedVertexHandle> = Vec::with_capacity(boundary.len());
-    for (i, p) in boundary.iter().enumerate() {
-        let h = cdt.insert(to(p, scale)).ok()?;
+    for (i, h) in handles.iter().enumerate() {
         if index.len() <= h.index() {
             index.resize(h.index() + 1, None);
         }
         if let Some(slot @ None) = index.get_mut(h.index()) {
             *slot = Some(u32::try_from(i).ok()?);
         }
-        handles.push(h);
     }
     // A side the loops run along both ways (a slit, where a face's boundary goes out along a
     // line its two sides share and back) bounds the face on neither.
@@ -345,6 +342,99 @@ fn bounded(
         slits,
         handles,
     })
+}
+
+/// Point lists this long or longer are inserted in a biased randomized order ([`brio_order`]);
+/// shorter ones keep their order along the loop, and with it the triangles they had.
+const SPREAD_ORDER: usize = 1024;
+
+/// A triangulation of `points` and each point's vertex, in the points' order. Two points at one
+/// place share a vertex, as [`Cdt::insert`] gives them.
+///
+/// A long thin strip's boundary taken in its order along the loop is the worst case of insertion
+/// one point at a time: one long side goes in first, then each node of the other side is joined
+/// to most of the first side's nodes and the edges between them are flipped again, so the work
+/// grows as `n²` (Guibas, Knuth and Sharir 1992, §2.1, two rows of points; a thread band of
+/// 8 000 nodes took 0.4 s, #33085). A space-filling curve alone does not cure it on a strip: its
+/// order still runs along the strip, and a strip bent into a convex arc (half its nodes on the
+/// hull) kept 0.24-0.47 s. In a random order the expected work of each insertion is constant
+/// for any point set (Guibas, Knuth and Sharir 1992); taking the random rounds along a Hilbert
+/// curve (a biased randomized insertion order, Amenta, Choi and Rote 2003) keeps each point near
+/// the last, so the walk to it is short: those strips now take 2-19 ms. The order comes from a
+/// hash of each index, so the triangulation is the same on every run. Spade's bulk load is not
+/// used: it gives other triangles where points lie on one circle, and not the same ones on every
+/// run.
+fn vertices(points: Vec<Point2<f64>>) -> Option<(Cdt, Vec<FixedVertexHandle>)> {
+    let mut cdt = Cdt::new();
+    if points.len() < SPREAD_ORDER {
+        let mut handles = Vec::new();
+        for p in points {
+            handles.push(cdt.insert(p).ok()?);
+        }
+        return Some((cdt, handles));
+    }
+    let mut handles: Vec<Option<FixedVertexHandle>> = points.iter().map(|_| None).collect();
+    for i in brio_order(&points) {
+        let (p, slot) = (points.get(i)?, handles.get_mut(i)?);
+        *slot = Some(cdt.insert(*p).ok()?);
+    }
+    Some((cdt, handles.into_iter().collect::<Option<Vec<_>>>()?))
+}
+
+/// The indices of `points` in rounds, each sorted along a Hilbert curve: a point's round is the
+/// count of leading zeros of a hash of its index, so about half the points fall in the last
+/// round, a quarter in the one before, and so on (Amenta, Choi and Rote 2003, BRIO); the rounds
+/// go in from the smallest. Ties by index, and the hash is fixed, so the order is the same on
+/// every run.
+fn brio_order(points: &[Point2<f64>]) -> Vec<usize> {
+    let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
+    for p in points {
+        lo = [lo[0].min(p.x), lo[1].min(p.y)];
+        hi = [hi[0].max(p.x), hi[1].max(p.y)];
+    }
+    let cell = |v: f64, lo: f64, hi: f64| -> u32 {
+        let t = if hi > lo { (v - lo) / (hi - lo) } else { 0.0 };
+        // `as` saturates: a NaN goes to 0 and anything past the box to its edge.
+        (t * f64::from(u16::MAX)) as u32
+    };
+    let mut keyed: Vec<(std::cmp::Reverse<u32>, u64, usize)> = points
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            let round = std::cmp::Reverse(mix(u64::try_from(i).unwrap_or_default()).leading_zeros());
+            (round, hilbert_key(cell(p.x, lo[0], hi[0]), cell(p.y, lo[1], hi[1])), i)
+        })
+        .collect();
+    keyed.sort_unstable();
+    keyed.into_iter().map(|(_, _, i)| i).collect()
+}
+
+/// A fixed 64-bit mix of `x` (the SplitMix64 finaliser): its bits look random and do not
+/// depend on the run.
+fn mix(x: u64) -> u64 {
+    let x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    let x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
+/// The distance of cell (`x`, `y`) along a Hilbert curve over a 2¹⁶ × 2¹⁶ grid.
+fn hilbert_key(mut x: u32, mut y: u32) -> u64 {
+    let mut key = 0u64;
+    let mut s = 1u32 << 15;
+    while s > 0 {
+        let rx = u32::from(x & s != 0);
+        let ry = u32::from(y & s != 0);
+        key += u64::from(s) * u64::from(s) * u64::from((3 * rx) ^ ry);
+        if ry == 0 {
+            if rx == 1 {
+                x = u32::from(u16::MAX) - x.min(u32::from(u16::MAX));
+                y = u32::from(u16::MAX) - y.min(u32::from(u16::MAX));
+            }
+            (x, y) = (y, x);
+        }
+        s >>= 1;
+    }
+    key
 }
 
 /// The triangles of `cdt` inside the region its constraints bound (see [`region`]), with the
@@ -1201,24 +1291,8 @@ pub(crate) fn band(
 ) -> Option<Vec<[u32; 3]>> {
     let to =
         |p: &[f64; 2]| spade::mitigate_underflow(Point2::new(p[0] * scale[0], p[1] * scale[1]));
-    let mut cdt = Cdt::new();
-    let mut index: HashMap<FixedVertexHandle, u32> = HashMap::new();
-    let mut handle: HashMap<u32, FixedVertexHandle> = HashMap::new();
-    let mut add = |cdt: &mut Cdt, i: u32| -> Option<FixedVertexHandle> {
-        if let Some(h) = handle.get(&i) {
-            return Some(*h);
-        }
-        let p = points.get(i as usize)?;
-        if !p.iter().all(|x| x.is_finite()) {
-            return None;
-        }
-        let h = cdt.insert(to(p)).ok()?;
-        // Two points at one place (pole copies) share a vertex: the first index names it.
-        index.entry(h).or_insert(i);
-        handle.insert(i, h);
-        Some(h)
-    };
-    let mut sides: Vec<(FixedVertexHandle, FixedVertexHandle)> = Vec::new();
+    // The points the band's sides join, each once, in the order the sides first reach them.
+    let mut loop_sides: Vec<(u32, u32)> = Vec::new();
     for r in loops {
         let len = r.len();
         for k in 0..len {
@@ -1229,13 +1303,42 @@ pub(crate) fn band(
             if (a as usize) >= n || (b as usize) >= n {
                 return None;
             }
-            sides.push((add(&mut cdt, a)?, add(&mut cdt, b)?));
+            loop_sides.push((a, b));
         }
+    }
+    let mut slot: HashMap<u32, usize> = HashMap::new();
+    let mut order: Vec<u32> = Vec::new();
+    for &(a, b) in loop_sides.iter().chain(stairs) {
+        for i in [a, b] {
+            if let std::collections::hash_map::Entry::Vacant(e) = slot.entry(i) {
+                e.insert(order.len());
+                order.push(i);
+            }
+        }
+    }
+    let mut at = Vec::new();
+    for &i in &order {
+        let p = points.get(i as usize)?;
+        if !p.iter().all(|x| x.is_finite()) {
+            return None;
+        }
+        at.push(to(p));
+    }
+    let (mut cdt, handles) = vertices(at)?;
+    // Two points at one place (pole copies) share a vertex: the first index names it.
+    let mut index: HashMap<FixedVertexHandle, u32> = HashMap::new();
+    for (&i, &h) in order.iter().zip(&handles) {
+        index.entry(h).or_insert(i);
+    }
+    let vertex = |i: u32| -> Option<FixedVertexHandle> { handles.get(*slot.get(&i)?).copied() };
+    let mut sides: Vec<(FixedVertexHandle, FixedVertexHandle)> = Vec::new();
+    for &(a, b) in &loop_sides {
+        sides.push((vertex(a)?, vertex(b)?));
     }
     // The band runs along both sides of a slit (see `triangulate`): its sides bound it on neither.
     let slits = slits(&sides);
     for &(a, b) in stairs {
-        sides.push((add(&mut cdt, a)?, add(&mut cdt, b)?));
+        sides.push((vertex(a)?, vertex(b)?));
     }
     for (a, b) in sides {
         if a == b || cdt.exists_constraint(a, b) {
@@ -1744,6 +1847,52 @@ fn dist_to_segment(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The triangles of `cdt` by their points' indices, `of` naming each vertex's point.
+    fn triangles_of(cdt: &Cdt, of: &HashMap<FixedVertexHandle, usize>) -> std::collections::BTreeSet<[usize; 3]> {
+        cdt.inner_faces()
+            .map(|f| {
+                let mut t = f.vertices().map(|v| of[&v.fix()]);
+                t.sort_unstable();
+                t
+            })
+            .collect()
+    }
+
+    /// #33085: a long thin strip's boundary, 5 000 points in its order along the loop (one long
+    /// side, then the other back), goes in along a Hilbert curve and gives the very triangles the
+    /// loop order gives. The points are moved off any common circle by a fixed scatter, so the
+    /// strip has one Delaunay triangulation and the two orders must agree on every triangle; the
+    /// order only changes the work (the loop order joins each point of the second side to most
+    /// of the first, Guibas, Knuth and Sharir 1992, §2.1).
+    #[test]
+    fn a_long_strip_inserted_along_a_hilbert_curve_keeps_the_loop_orders_triangles() {
+        let mut seed = 12345u64;
+        let mut scatter = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((seed >> 33) as f64 / f64::from(u32::MAX) - 0.5) * 1e-3
+        };
+        let mut points = Vec::new();
+        for i in 0..2500 {
+            points.push(Point2::new(f64::from(i) * 0.1 + scatter(), scatter()));
+        }
+        for i in (0..2500).rev() {
+            points.push(Point2::new(f64::from(i) * 0.1 + scatter(), 0.5 + scatter()));
+        }
+        assert!(points.len() >= SPREAD_ORDER, "the strip takes the randomized order");
+        let (spread, handles) = vertices(points.clone()).expect("the strip triangulates");
+        let mut one = Cdt::new();
+        let in_order: Vec<FixedVertexHandle> = points.iter().map(|p| one.insert(*p).expect("inserted")).collect();
+        let by = |hs: &[FixedVertexHandle]| hs.iter().enumerate().map(|(i, h)| (*h, i)).collect();
+        assert_eq!(spread.num_vertices(), points.len());
+        // the long list really goes in out of its order: a handle numbers its vertex by the turn
+        // it went in, so the loop order would give every point its own index
+        let moved = handles.iter().enumerate().filter(|&(i, h)| h.index() != i).count();
+        assert!(moved > points.len() / 2, "only {moved} points went in out of the loop order");
+        let (a, b) = (triangles_of(&spread, &by(&handles)), triangles_of(&one, &by(&in_order)));
+        assert_eq!(a.len(), b.len());
+        assert!(a == b, "{} triangles differ", a.symmetric_difference(&b).count());
+    }
 
     fn area(uv: &[[f64; 2]], tris: &[[u32; 3]]) -> f64 {
         tris.iter()

@@ -251,6 +251,7 @@ fn replies_match_the_output_schema() {
         errors: 0,
         name: "a".into(),
         read_only: None,
+        read_only_on_disk: None,
         open_elsewhere: Some(OpenElsewhere { host: "h".into(), user: "u".into(), app: "1".into(), opened: 7 }),
         newer_file: None,
         warnings: None,
@@ -268,6 +269,7 @@ fn replies_match_the_output_schema() {
         errors: 0,
         name: "a".into(),
         read_only: None,
+        read_only_on_disk: None,
         open_elsewhere: None,
         newer_file: Some(NewerFileReport {
             format: 99,
