@@ -1531,6 +1531,14 @@ pub fn shell(_b: &Body, _open: &[Vec3], _thickness: f64) -> Result<Body> {
     refused("shell")
 }
 
+/// [`shell`], the walls beside the opened faces at `_square` ending square where one is a cone.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn shell_ending_square(_b: &Body, _open: &[Vec3], _square: &[Vec3], _thickness: f64) -> Result<Body> {
+    refused("shell")
+}
+
 /// The isoparametric curves of face `face` of `body` for Isocurve Analysis, `count` each way.
 ///
 /// # Errors

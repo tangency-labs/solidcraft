@@ -52,7 +52,7 @@ fn a_linear_variable_round_saved_by_0_67_1_is_rebuilt_as_its_cone() {
 /// the round built as a cone the shell is the same one: it opens and rechecks with no error and
 /// nothing said to have come out differently.
 ///
-/// Its volume (derived in solidcore-ops' `a_block_shelled_open_through_a_round_thinner_than_its_wall_builds`)
+/// Its volume (derived in solidcore-ops' `a_block_shelled_open_through_a_variable_round_ends_its_walls_square`)
 /// is 12012.666709110 mm3, 0.69.0's 2.5e-9 over it.
 #[test]
 fn a_shell_open_at_a_variable_round_saved_by_0_69_0_stays() {
@@ -65,6 +65,76 @@ fn a_shell_open_at_a_variable_round_saved_by_0_69_0_stays() {
     assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
     let got = volume(&mut opened);
     assert!(((got - closed_form) / closed_form).abs() < 1e-11, "{got} vs {closed_form}");
+}
+
+/// A Shell opened at a variable round ends the walls beside it square, as before the round was
+/// built as a cone: a block 60 x 40 x 20 with its edge at the origin rounded from 4.9 to 5.1, at
+/// walls either side of 1.435, where the insets of the two sides begin to cross the round. The
+/// same formula gives both volumes (derived in solidcore-ops'
+/// `a_block_shelled_open_through_a_variable_round_ends_its_walls_square`). It holds for the round's
+/// mirrored copy too, and for a round a later feature cuts short, which the Fillet still made.
+///
+/// The same part imported from STEP is a block with a cone, which no Fillet of the design made:
+/// its walls run on to the cone, as they did before, and it is the larger part.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form
+fn a_shell_open_at_a_variable_round_ends_square_and_at_an_imported_cone_runs_on() {
+    // the area a round of radius 1 takes off the edge, its radius growing by k = 0.01 per mm
+    let k = 0.01_f64;
+    let q = (1.0 + k * k) / 2.0;
+    let area = 1.0 / (1.0 - k * k) - q.sqrt() * q.sqrt().acos() * 2.0_f64.sqrt() / (1.0 - k * k).powf(1.5);
+    let squares = |from: f64, to: f64, less: f64| {
+        let r = |z: f64| 4.9 + k * z - less;
+        (to - from) / 3.0 * (r(from).powi(2) + r(from) * r(to) + r(to).powi(2))
+    };
+    let square = |wall: f64, high: f64| {
+        let inset = (60.0 - 2.0 * wall) * (40.0 - 2.0 * wall) * (high - 2.0 * wall);
+        let opened = (1.0 - area) * squares(wall, high - wall, 0.0) - squares(wall, high - wall, wall);
+        2400.0 * high - inset - area * squares(0.0, high, 0.0) - opened
+    };
+    let rounded = |s: &mut Session| {
+        run(s, "solid.box", json!({"corner": [0, 0, 0], "length": 60, "width": 40, "height": 20, "operation": "new"}));
+        run(s, "solid.fillet", json!({"edges": [[0, 0, 10]], "type": "variable", "start": [0, 0, 0], "radius": 4.9, "radius2": 5.1}));
+    };
+    let on_round = 5.0 * (1.0 - 0.5_f64.sqrt());
+    let near = |got: f64, want: f64| ((got - want) / want).abs() < 1e-8;
+    for wall in [1.43, 1.44] {
+        let mut s = Session::default();
+        rounded(&mut s);
+        run(&mut s, "solid.shell", json!({"faces": [[on_round, on_round, 10]], "thickness": wall}));
+        let got = volume(&mut s);
+        assert!(near(got, square(wall, 20.0)), "wall {wall}: {got} vs {}", square(wall, 20.0));
+    }
+
+    // the round's mirrored copy: the block beside it as it was
+    let mut copied = Session::default();
+    rounded(&mut copied);
+    let block = volume(&mut copied);
+    run(&mut copied, "solid.mirror", json!({"bodies": ["Body1"], "plane": {"origin": [-10, 0, 0], "normal": [1, 0, 0]}}));
+    run(&mut copied, "solid.shell", json!({"faces": [[-20.0 - on_round, on_round, 10]], "thickness": 1.0}));
+    let got = volume(&mut copied) - block;
+    assert!(near(got, square(1.0, 20.0)), "mirrored: {got} vs {}", square(1.0, 20.0));
+
+    // the block cut off at 16 high after the Fillet
+    let mut cut = Session::default();
+    rounded(&mut cut);
+    run(&mut cut, "solid.box", json!({"corner": [-5, -5, 16], "length": 70, "width": 50, "height": 10, "operation": "cut"}));
+    run(&mut cut, "solid.shell", json!({"faces": [[on_round, on_round, 10]], "thickness": 1.0}));
+    let got = volume(&mut cut);
+    assert!(near(got, square(1.0, 16.0)), "cut at 16: {got} vs {}", square(1.0, 16.0));
+
+    // the same block written to STEP and read back
+    let dir = tempfile::tempdir().unwrap();
+    let step = dir.path().join("round.step");
+    let mut source = Session::default();
+    rounded(&mut source);
+    run(&mut source, "file.export", json!({"path": step}));
+    let mut imported = Session::default();
+    run(&mut imported, "file.insert_step", json!({"path": step}));
+    assert_eq!(face_types(&mut imported)["cone"], json!(1));
+    run(&mut imported, "solid.shell", json!({"faces": [[on_round, on_round, 10]], "thickness": 1.0}));
+    let ran_on = volume(&mut imported);
+    assert!(ran_on > square(1.0, 20.0) + 10.0, "{ran_on} vs {} square", square(1.0, 20.0));
 }
 
 /// The design of `chamfer-two-distance-inclined-hole-0.67.0.sc`: a 40 x 40 x 10 plate cut by a

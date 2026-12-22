@@ -16850,6 +16850,29 @@ fn nearest_surface(st: &ModelState, tied: &[usize], p: Vec3, box_gap: f64) -> Op
     tied.iter().copied().reduce(|best, i| if surface(i) + 1e-6 < surface(best) { i } else { best })
 }
 
+/// The picks of `open` whose face of `b` is a variable-radius Fillet's round and a cone, as an
+/// evenly changing radius between flat faces makes it: a Shell ends the walls beside such a face
+/// square, as beside any other variable round. The other cones (a tapered corner, an imported
+/// round) have them run on to the face, and only the feature that made the face tells which it is.
+/// A Fillet of one radius makes no cone, so any Fillet's cone is a variable round.
+///
+/// A body's faces are named only where a cone is opened: naming walks the body's history.
+fn variable_rounds(doc: &Document, b: &ModelBody, open: &[Vec3]) -> Vec<Vec3> {
+    let reach = shell_pick_reach(b);
+    open.iter()
+        .copied()
+        .filter(|&p| {
+            let Some((_, face)) = b.body.nearest_face(p).filter(|(d, _)| *d < reach) else { return false };
+            matches!(kernel::face_surface(&b.body, face), Some(kernel::FaceSurface::Cone { .. }))
+                && crate::naming::face_names(b)
+                    .get(face)
+                    .and_then(|name| crate::persistent_name::made_by(name))
+                    .and_then(|id| doc.feature(id))
+                    .is_some_and(|f| matches!(f.kind, FeatureKind::Fillet { .. }))
+        })
+        .collect()
+}
+
 /// How far from a face of `b` a Shell pick may lie and still pick that face, by exact distance.
 fn shell_pick_reach(b: &ModelBody) -> f64 {
     b.body.size() * 1e-3 + 1e-6
@@ -35111,7 +35134,9 @@ fn eval_feature_kind(
                 Ok(match direction.as_str() {
                     "" | "inside" => {
                         let (mb, open, note) = form_offset::for_offset(doc, vals, mb.clone(), open)?;
-                        (kernel::shell(&mb.body, &open, t).map_err(|e| kernel::failure::and_said(e, &note))?, vec![mb.traced()])
+                        let square = variable_rounds(doc, &mb, &open);
+                        let made = kernel::shell_ending_square(&mb.body, &open, &square, t).map_err(|e| kernel::failure::and_said(e, &note))?;
+                        (made, vec![mb.traced()])
                     }
                     "outside" | "both" => {
                         // Walls grown out of the faces (or half out, half in): an offset body less a

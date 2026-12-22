@@ -206,6 +206,7 @@ const ANSWERING: &[&str] = &[
     "fillet_two_distances",
     "shell",
     "shell_faces",
+    "shell_faces_ending_square",
     "offset_faces_by_index",
     "offset_faces",
     "transform_face",
@@ -389,6 +390,8 @@ fn every_entry_point_answers() {
     says("shell", a.shell(&top, 0.1, 1.0));
     says("shell_faces", a.shell_faces(&[0], 1.0));
     assert!(a.shell_faces(&[usize::MAX], 1.0).is_err());
+    says("shell_faces_ending_square", a.shell_faces_ending_square(&[0], &[0], 1.0));
+    assert!(a.shell_faces_ending_square(&[0], &[1], 1.0).is_err(), "a face to end square at that is not opened");
     says("offset_faces", a.offset_faces(&top, 0.1, 1.0));
     says("offset_faces_by_index", a.offset_faces_by_index(&[0], 1.0));
     assert!(a.offset_faces_by_index(&[usize::MAX], 1.0).is_err());

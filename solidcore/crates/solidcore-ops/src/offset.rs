@@ -43,6 +43,7 @@ use solidcore::offset::offset_executive::p2::{
     OffsetOptions, ShellOptions,
 };
 use solidcore::offset::offset_executive::past_axis::torus_grown_past_its_hole;
+use solidcore::offset::offset_executive::reach::with_square_openings;
 use solidcore::offset::offset_executive::tube_pinch::offset_with_pinched_rims;
 use solidcore::offset::offset_faces::{OffsetFacesExecutive, OffsetFacesRefusal};
 use solidcore::offset::thin_features::shell_brep;
@@ -697,13 +698,33 @@ pub fn shell_with(
     thickness: f64,
     contract: Contract,
 ) -> Result<()> {
-    if !distance_ok(thickness) {
+    shell_ending_square(body, order, open, &[], thickness, contract)
+}
+
+/// [`shell_with`], the walls beside the opened faces `square` (record indices, each also in
+/// `open`) ending square at their edges where such a face is a cone, instead of running on to it
+/// ([`with_square_openings`]). A variable-radius round between planes is a cone, and its shell
+/// ends its walls square as beside any other variable round; the corner of a tapered block is a
+/// cone too, and the walls beside it run on. The body does not say which it is, so the caller,
+/// which knows what made the face, does.
+///
+/// # Errors
+/// Those of [`shell_with`]; [`Error::Argument`] for a face in `square` that is not in `open`.
+pub fn shell_ending_square(
+    body: &Body,
+    order: &Order,
+    open: &[usize],
+    square: &[usize],
+    thickness: f64,
+    contract: Contract,
+) -> Result<()> {
+    if !distance_ok(thickness) || !square.iter().all(|f| open.contains(f)) {
         return Err(Error::Argument);
     }
     with_body_proof("SmApiShellBrepFull", body, |k, b, proof, kept| {
-        let open = match faces_of(b, order, open) {
-            Ok(f) => f,
-            Err(e) => return Ok(Err(e)),
+        let (open, square) = match (faces_of(b, order, open), faces_of(b, order, square)) {
+            (Ok(open), Ok(square)) => (open, square),
+            (Err(e), _) | (_, Err(e)) => return Ok(Err(e)),
         };
         // (the input's proof taken where the body holds one that stands)
         let expect = Expect::under(k, b, proof, contract)?;
@@ -743,7 +764,8 @@ pub fn shell_with(
         // region more than the solid had: without one the offset's walls were lost
         let closed_inset = thickness < 0.0 && open.is_empty() && expect.solid();
         let regions = b.regions().iter().count();
-        match shell_brep_full(k, b, thickness, &open) {
+        let made = with_square_openings(b, &square, || shell_brep_full(k, b, thickness, &open))?;
+        match made {
             Ok(made) if closed_inset && made.regions().iter().count() <= regions => {
                 Ok(Err(Error::Internal(
                     "SmApiShellBrepFull: the closed shell came out with no cavity".into(),

@@ -31595,25 +31595,30 @@ fn a_linear_variable_round_has_its_cone_s_area_at_any_edge_angle() {
 }
 
 /// A block 60 x 40 x 20 with its upright edge at the origin rounded from `r0` to `r1`, shelled
-/// inward with the round open, the wall thicker than the material beside the round (its radius
-/// times `1 - 1/√2`) along some or all of the edge: the insets of the two sides meet before they
-/// reach the round, so their walls end square at its two rails, and the shell is refused no more
-/// than where the round is a net. (Built with the walls run on to the round first, it was
-/// refused: "an edge of the wall closes to nothing".)
+/// inward with the round open and named to end its walls square (`shell_ending_square`, as the
+/// app names a variable round): they do at its two rails, at every wall thickness. The same rule holds where the insets of the two sides meet before they reach the
+/// round (a wall thicker than the material beside it, its radius times `1 - 1/√2`) and where they
+/// would cross it, so one formula gives the volume on both sides of that step (1.435 for a radius
+/// of 4.9). Were they run on to the round where they reach it, a wall of 1.44 would make a part 44
+/// mm³ smaller than one of 1.43.
 ///
 /// The part loses the round's `c r²` at each height (`c` from [`rolling_ball_cut`], which is
 /// `c (r1³ - r0³) / 3g` for a radius growing by `g` per mm), the inset block, and between the
 /// floor and the lid what lies within `r` of both sides, inside the round and outside the inset
 /// block: `(1 - c) r² - (r - d)²`.
 #[test]
-fn a_block_shelled_open_through_a_round_thinner_than_its_wall_builds() {
+fn a_block_shelled_open_through_a_variable_round_ends_its_walls_square() {
     all_fixes();
     for (r0, r1, wall) in [
+        (4.9, 5.1, 1.0),
+        (4.9, 5.1, 1.43),
+        (4.9, 5.1, 1.44),
+        (4.9, 5.1, 1.5),
+        (4.0, 6.0, 1.0),
         (4.0, 6.0, 2.0),
         (3.0, 3.5, 1.5),
         // thicker than beside the round at its foot (1.17) and thinner at its top (1.76)
         (4.0, 6.0, 1.5),
-        (5.0, 5.0, 2.0),
     ] {
         let case = format!("{r0} to {r1}, wall {wall}");
         let b = &make_box([0.0; 3], [60.0, 40.0, 20.0]).unwrap();
@@ -31624,25 +31629,107 @@ fn a_block_shelled_open_through_a_round_thinner_than_its_wall_builds() {
             let r = |z: f64| r0 + (r1 - r0) * z / 20.0 - less;
             (to - from) / 3.0 * (r(from).powi(2) + r(from) * r(to) + r(to).powi(2))
         };
-        let c = if r0 == r1 {
-            blend(b, Blend::Round, &[e], &[r0], &[], Corners::Filled).unwrap();
-            1.0 - PI / 4.0
-        } else {
-            fillet_variable_from(b, e, [0.0; 3], 1, &[0.0, 0.0, 1.0, 1.0], &[r0, r1]).unwrap();
-            rolling_ball_cut([0.0; 3], up, 20.0, normals, true, [r0, r1]) / squares(0.0, 20.0, 0.0)
-        };
+        fillet_variable_from(b, e, [0.0; 3], 1, &[0.0, 0.0, 1.0, 1.0], &[r0, r1]).unwrap();
+        let c =
+            rolling_ball_cut([0.0; 3], up, 20.0, normals, true, [r0, r1]) / squares(0.0, 20.0, 0.0);
         let (_, order) = b.to_record().unwrap();
         let middle = 0.5 * (r0 + r1) * (1.0 - 0.5_f64.sqrt());
         let round = b
             .face_at(&order, [middle, middle, 10.0], 0.1)
             .unwrap()
             .unwrap();
-        solidcore_ops::shell(b, &order, &[round], -wall).unwrap_or_else(|e| panic!("{case}: {e}"));
+        solidcore_ops::offset::shell_ending_square(
+            b,
+            &order,
+            &[round],
+            &[round],
+            -wall,
+            solidcore_ops::Contract::Proved,
+        )
+        .unwrap_or_else(|e| panic!("{case}: {e}"));
         assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{case}");
         let inset = (60.0 - 2.0 * wall) * (40.0 - 2.0 * wall) * (20.0 - 2.0 * wall);
         let (low, high) = (wall, 20.0 - wall);
         let opened = (1.0 - c) * squares(low, high, 0.0) - squares(low, high, wall);
         let want = 48000.0 - inset - c * squares(0.0, 20.0, 0.0) - opened;
+        let got = volume(b);
+        assert!(rel(got, want) < 1e-9, "{case}: volume {got} vs {want}");
+    }
+}
+
+/// The corner of a tapered block is a cone, as a round of evenly changing radius is. Opened and
+/// not named to end its walls square, it has the walls beside it run on to it, as a round of one
+/// radius has. A 60 x 40 outline with a corner of radius 5, 20 high, its sides leaning 5 degrees
+/// out or in, walls 0.8 and 1.2.
+///
+/// At each height the outline and its corner's radius `r` have grown by the lean, and a side's
+/// wall is `s = wall / cos(lean)` thick. The hollow is the outline in by `s`, less its corner
+/// outside the arc: of the square of side `m = r - s` at the arc's centre, what is farther
+/// than `r`. The heights are summed by Simpson's rule.
+#[test]
+fn a_tapered_block_shelled_open_at_its_round_corner_runs_its_walls_on() {
+    all_fixes();
+    let (length, r0) = (20.0, 5.0_f64);
+    for (degrees, wall) in [(5.0_f64, 0.8), (5.0, 1.2), (-5.0, 0.8)] {
+        let case = format!("{degrees} degrees, wall {wall}");
+        let line = |start: [f64; 3], end: [f64; 3]| Curve::Line { start, end };
+        let outline = [
+            line([r0, 0.0, 0.0], [60.0, 0.0, 0.0]),
+            line([60.0, 0.0, 0.0], [60.0, 40.0, 0.0]),
+            line([60.0, 40.0, 0.0], [0.0, 40.0, 0.0]),
+            line([0.0, 40.0, 0.0], [0.0, r0, 0.0]),
+            Curve::Arc {
+                center: [r0, r0, 0.0],
+                axis: [0.0, 0.0, 1.0],
+                reference: [-1.0, 0.0, 0.0],
+                radius: r0,
+                start: 0.0,
+                end: 0.5 * PI,
+            },
+        ];
+        let lean = degrees.to_radians();
+        let b = &extrude(
+            &outline,
+            [0.0, 0.0, 1.0],
+            length,
+            // positive is inward
+            -lean,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap();
+        let (_, order) = b.to_record().unwrap();
+        let grown = |z: f64| z * lean.tan();
+        let middle = r0 - (r0 + grown(0.5 * length)) * 0.5_f64.sqrt();
+        let corner = b
+            .face_at(&order, [middle, middle, 0.5 * length], 0.1)
+            .unwrap()
+            .unwrap();
+        solidcore_ops::shell(b, &order, &[corner], -wall).unwrap_or_else(|e| panic!("{case}: {e}"));
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{case}");
+        let s = wall / lean.cos();
+        let whole = |z: f64| {
+            let (g, r) = (grown(z), r0 + grown(z));
+            (60.0 + 2.0 * g) * (40.0 + 2.0 * g) - (1.0 - 0.25 * PI) * r * r
+        };
+        let hollow = |z: f64| {
+            let (g, r) = (grown(z) - s, r0 + grown(z));
+            let m = r - s;
+            let from = (r * r - m * m).sqrt();
+            let under = |x: f64| 0.5 * (x * (r * r - x * x).sqrt() + r * r * (x / r).asin());
+            (60.0 + 2.0 * g) * (40.0 + 2.0 * g) - (m * (m - from) - under(m) + under(from))
+        };
+        let sum = |f: &dyn Fn(f64) -> f64, from: f64, to: f64| {
+            let n = 200;
+            let step = (to - from) / f64::from(n);
+            let at = |k: i32| f(from + step * f64::from(k));
+            (0..n / 2)
+                .map(|k| at(2 * k) + 4.0 * at(2 * k + 1) + at(2 * k + 2))
+                .sum::<f64>()
+                * step
+                / 3.0
+        };
+        let want = sum(&whole, 0.0, length) - sum(&hollow, wall, length - wall);
         let got = volume(b);
         assert!(rel(got, want) < 1e-9, "{case}: volume {got} vs {want}");
     }

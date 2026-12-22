@@ -750,7 +750,14 @@ impl Brep {
     /// Hollow the solid as in [`Brep::shell`], opening the faces at the given indices in this
     /// body's face order. An empty selection gives a closed hollow body.
     pub fn shell_faces(&self, open: &[usize], thickness: f64) -> Result<Brep> {
-        let r = core::offset::shell_faces(self.core(), open, thickness).map(Brep::made_core);
+        self.shell_faces_ending_square(open, &[], thickness)
+    }
+
+    /// [`Brep::shell_faces`], the walls beside the opened faces `square` (each also in `open`)
+    /// ending square at their edges where such a face is a cone: a round of evenly changing
+    /// radius, told from a tapered corner by the caller, who knows what made the face.
+    pub fn shell_faces_ending_square(&self, open: &[usize], square: &[usize], thickness: f64) -> Result<Brep> {
+        let r = core::offset::shell_faces(self.core(), open, square, thickness).map(Brep::made_core);
         trace::made("shell", &[self], &r, || json!({"open_faces": traced_face_indices(open), "thickness": thickness}));
         r
     }

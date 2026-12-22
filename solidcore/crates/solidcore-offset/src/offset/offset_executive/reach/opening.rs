@@ -16,6 +16,11 @@
 //! The wall then ends on the open face, as it does at an edge where the two meet at an
 //! angle, and the open face keeps the zone between the edge and the crossing.
 //!
+//! The caller can name open faces to be bridged whatever their surface ([`with_square_openings`]):
+//! a round whose radius changes evenly along its edge is a cone, and so is a tapered corner, but
+//! the walls beside the round end square, as beside a round of any other changing radius, whose
+//! net is no class decided here.
+//!
 //! The rule: bridge, unless the wall's offset is a plane, cone or cylinder whose straight
 //! lines across the edge are certified here to cross the open face's surface, for every
 //! point along the whole edge, more than the body's tolerance inside the open face's side,
@@ -50,13 +55,14 @@
 //!
 //! Bounds: no recursion; the pieces are halved by [`interval_maximum`] under its caps.
 
+use std::cell::RefCell;
 use std::collections::BTreeSet;
 
 use super::opening_sides::{cut_off_at_both_ends, InsetOf};
 use super::{
     along_line, edge_nurbs, edge_pieces, euclidean, exact_class, interval_maximum, mean_value,
-    plan_of, plane_trace, point_and_tangent, quadric, roots, round_up, sqrt, Di, Dv, Exact,
-    Implicit, Ivl, PieceBound, Plan, Slack, Trace,
+    plan_of, plane_trace, point_and_tangent, quadric, roots, round_up, sqrt, AnalyticSupport, Di,
+    Dv, Exact, Implicit, Ivl, PieceBound, Plan, Slack, Trace,
 };
 use crate::curve::curve::{Curve, CurveKind};
 use crate::curve::ellipse::Ellipse;
@@ -69,6 +75,75 @@ use crate::topology::edgeuse::{p1 as eu, p3 as eu3};
 use crate::topology::{edge, loopuse, vertex, Brep, EdgeId, EdgeuseId, FaceId};
 
 const OP: &str = "offset::offset_executive::reach::opening_crossing";
+
+thread_local! {
+    /// The cones whose open faces are bridged, while [`with_square_openings`] runs.
+    static SQUARE: RefCell<Vec<Implicit>> = const { RefCell::new(Vec::new()) };
+}
+
+/// `run` with the walls beside the open faces `faces` of `b` ending square at their edges where
+/// such a face is a cone: no wall's offset is run on to that cone. A cylinder, a sphere and any
+/// other surface are as ever, and so is every shell once `run` has returned.
+///
+/// # Errors
+///
+/// [`SolidError::NotFound`](crate::SolidError::NotFound) for a face `b` does not have.
+pub fn with_square_openings<T>(b: &Brep, faces: &[FaceId], run: impl FnOnce() -> T) -> Result<T> {
+    /// Puts back what was named before, also where `run` unwinds.
+    struct Before(Vec<Implicit>);
+    impl Drop for Before {
+        fn drop(&mut self) {
+            SQUARE.set(core::mem::take(&mut self.0));
+        }
+    }
+    let mut cones = Vec::new();
+    for &face in faces {
+        let equation = crate::topology::face::p2::surface(b, face)?
+            .and_then(AnalyticSupport::of)
+            .map(|support| support.implicit());
+        if let Some(cone @ Implicit::Cone { tan_angle, .. }) = equation {
+            if tan_angle != 0.0 {
+                cones.push(cone);
+            }
+        }
+    }
+    let _before = Before(SQUARE.replace(cones));
+    Ok(run())
+}
+
+/// Whether `target` is one of the cones named to [`with_square_openings`]: the same axis, and
+/// the same radius along it, to `tolerance` (a seam turned round the axis moves the stored frame
+/// by its rounding).
+fn ends_square(target: &Implicit, tolerance: f64) -> bool {
+    let Implicit::Cone {
+        origin,
+        axis,
+        radius,
+        tan_angle,
+    } = *target
+    else {
+        return false;
+    };
+    SQUARE.with_borrow(|cones| {
+        cones.iter().any(|cone| {
+            let Implicit::Cone {
+                origin: o,
+                axis: a,
+                radius: r,
+                tan_angle: t,
+            } = *cone
+            else {
+                return false;
+            };
+            let across = origin - o;
+            let along = across.dot(a);
+            (axis - a).length() <= EFF_ZERO
+                && (across - a * along).length() <= tolerance
+                && (t - tan_angle).abs() <= EFF_ZERO
+                && (r + t * along - radius).abs() <= tolerance
+        })
+    })
+}
 
 /// The ruling of the cone (a cylinder for `tan_angle = 0`) `cone` in the meridian half-plane
 /// of `p`, on the nappe of positive radius: the line through
@@ -523,67 +598,6 @@ fn rest_of_circle(
     Ok((goes_on(last, from) && goes_on(to, first)).then_some(rest))
 }
 
-/// How the shells made on this thread treat the walls that run smoothly into an open face.
-#[derive(Debug, Clone, Copy, Default)]
-struct Openings {
-    /// [`with_openings_bridged`] is running.
-    bridged: bool,
-    /// A shell made since [`opening_crossed`] last answered ran a wall on to an open face.
-    crossed: bool,
-}
-
-thread_local! {
-    static OPENINGS: std::cell::Cell<Openings> = const {
-        std::cell::Cell::new(Openings { bridged: false, crossed: false })
-    };
-}
-
-/// Whether every wall beside an open face it is tangent to is bridged ([`with_openings_bridged`]).
-pub(in crate::offset) fn openings_bridged() -> bool {
-    OPENINGS.with(|o| o.get().bridged)
-}
-
-/// Notes that a wall is run on to an open face it crosses, for [`opening_crossed`].
-pub(in crate::offset) fn note_opening_crossed() {
-    OPENINGS.with(|o| {
-        o.set(Openings {
-            crossed: true,
-            ..o.get()
-        });
-    });
-}
-
-/// Whether a shell made on this thread since the last call ran a wall on to an open face.
-pub(in crate::offset) fn opening_crossed() -> bool {
-    OPENINGS.with(|o| {
-        o.replace(Openings {
-            crossed: false,
-            ..o.get()
-        })
-        .crossed
-    })
-}
-
-/// `f`, with each wall beside an open face it is tangent to bridged from the edge to its offset,
-/// ending square, wherever it would cross that face further on.
-pub(in crate::offset) fn with_openings_bridged<T>(f: impl FnOnce() -> T) -> T {
-    struct Restore(bool);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            let bridged = self.0;
-            OPENINGS.with(|o| o.set(Openings { bridged, ..o.get() }));
-        }
-    }
-    let _restore = Restore(OPENINGS.with(|o| {
-        o.replace(Openings {
-            bridged: true,
-            ..o.get()
-        })
-        .bridged
-    }));
-    f()
-}
-
 /// A certified crossing of a wall's offset with the open face's surface.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(in crate::offset) struct Crossing {
@@ -635,6 +649,9 @@ pub(in crate::offset) fn opening_crossing(
     let Some(section) = Section::of(k, b, open_use, moved)? else {
         return Ok(None);
     };
+    if ends_square(section.target(), tolerance) {
+        return Ok(None);
+    }
     let trace = |p: Dv, t: Dv| section.trace(p, t);
     let into = |p: Dv, t: Dv| section.open_side(p, t);
     let f = |over: (Dv, Dv), mid: (Dv, Dv), dt: Ivl| {

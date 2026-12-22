@@ -285,14 +285,16 @@ fn in_smlib_order(op: &str, faces: &[usize], order: &Order) -> Result<Vec<usize>
         .collect()
 }
 
-/// [`crate::shell`] through SMLib: walls of `thickness` inside, open at the selected faces.
-pub(crate) fn shell(b: &Body, open: &[Vec3], thickness: f64) -> Result<Body> {
+/// [`crate::shell`] through SMLib: walls of `thickness` inside, open at the selected faces, the
+/// walls beside the faces at `square` (picks of `open`) ending square where such a face is a cone.
+pub(crate) fn shell(b: &Body, open: &[Vec3], square: &[Vec3], thickness: f64) -> Result<Body> {
     if !(thickness.is_finite() && thickness > 1e-6) {
         return Err(KernelError::Invalid("shell thickness must be positive".into()));
     }
     b.require_brep("shell")?;
     let (sb, order) = smlib_operand_ordered(b)?;
     let opened = picked_faces("shell", b, &sb, order.as_ref(), open, true)?.smlib;
+    let square = picked_faces("shell", b, &sb, order.as_ref(), square, true)?.smlib;
     let tagged = sb.tagged(0).map_err(|e| failed("shell", "tag", e))?;
     let seen = std::cell::RefCell::new(None);
     // Each wall tried is checked as it is built, whatever the evaluation checks: a wall that
@@ -301,7 +303,7 @@ pub(crate) fn shell(b: &Body, open: &[Vec3], thickness: f64) -> Result<Body> {
     // alone (the plain call's contract), so this check is the one the result gets.
     let attempt = |t: f64| {
         crate::validation::validating(crate::Validation::EachStep, || {
-            let result = tagged.shell_faces(&opened, -t).map_err(|e| {
+            let result = tagged.shell_faces_ending_square(&opened, &square, -t).map_err(|e| {
                 *seen.borrow_mut() = Some(e.clone());
                 refused("shell", Some(t), e)
             })?;

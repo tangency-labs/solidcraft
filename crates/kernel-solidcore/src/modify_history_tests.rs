@@ -680,7 +680,7 @@ mod smlib {
         // 15 sqrt 2 / (1 + sqrt 2) = 8.786797..., rounded up
         let inradius = 8.786_8;
         for t in [8.8, 9.5, 12.0] {
-            let e = offset_backend::shell(&b, &[], t).unwrap_err().to_string();
+            let e = offset_backend::shell(&b, &[], &[], t).unwrap_err().to_string();
             assert!(e.contains("no room"), "{t}: {e}");
             assert!(e.contains("shell: the wall may be too thick: no room for a cavity could be shown inside the body: "), "{t}: {e}");
             let deepest =
@@ -689,9 +689,9 @@ mod smlib {
         }
         // 8.78 leaves a cavity 0.0136 across at the inner corner: the room test finds it, and
         // the offset is what refuses it (an edge of the wall closes to nothing)
-        let e = offset_backend::shell(&b, &[], 8.78).unwrap_err().to_string();
+        let e = offset_backend::shell(&b, &[], &[], 8.78).unwrap_err().to_string();
         assert!(!e.contains("no room") && e.contains("closes to nothing"), "{e}");
-        let e = offset_backend::shell(&b, &[Vec3::new(5.0, 5.0, 20.0)], 8.8).unwrap_err();
+        let e = offset_backend::shell(&b, &[Vec3::new(5.0, 5.0, 20.0)], &[], 8.8).unwrap_err();
         assert!(e.to_string().contains("no room"), "{e}");
         assert!(e.to_string().contains("shell: the wall may be too thick: no room for a cavity could be shown inside the body"), "{e}");
     }
@@ -703,7 +703,7 @@ mod smlib {
     fn shell_open_at_a_hole_wall_opens_the_whole_wall() {
         let hole = Loop2::circle(Vec2::new(20.0, 15.0), 5.0);
         let plate = extrude(&Plane::XY, &[Region2 { outer: square(0.0, 0.0, 40.0, 30.0), holes: vec![hole] }], 0.0, 12.5).unwrap().pop().unwrap();
-        let r = offset_backend::shell(&plate, &[Vec3::new(25.0, 15.0, 6.25)], 2.5).unwrap();
+        let r = offset_backend::shell(&plate, &[Vec3::new(25.0, 15.0, 6.25)], &[], 2.5).unwrap();
         let pi = std::f64::consts::PI;
         let want = (15000.0 - pi * 25.0 * 12.5) - (35.0 * 25.0 * 7.5 - pi * 25.0 * 7.5);
         // The measure is a mesh volume (within 1e-5 of the true one on this round hole).
@@ -733,7 +733,7 @@ mod smlib {
     fn a_shell_whose_walls_would_meet_is_refused_saying_so() {
         let hole = Loop2::circle(Vec2::new(5.0, 20.0), 2.0);
         let plate = extrude(&Plane::XY, &[Region2 { outer: square(0.0, 0.0, 40.0, 40.0), holes: vec![hole] }], 0.0, 10.0).unwrap().pop().unwrap();
-        let e = offset_backend::shell(&plate, &[Vec3::new(35.0, 20.0, 10.0)], 1.5).unwrap_err().to_string();
+        let e = offset_backend::shell(&plate, &[Vec3::new(35.0, 20.0, 10.0)], &[], 1.5).unwrap_err().to_string();
         assert!(e.contains("the 1.5 mm walls would meet along a line"), "{e}");
     }
 
@@ -935,7 +935,7 @@ mod smlib {
             "{refusal:?}"
         );
         for t in [1.0, 2.0] {
-            let e = offset_backend::shell(&b, &[], t).unwrap_err().to_string();
+            let e = offset_backend::shell(&b, &[], &[], t).unwrap_err().to_string();
             let wall = crate::blend::trimmed_mm(t);
             assert!(
                 e.contains(&format!(
@@ -946,7 +946,7 @@ mod smlib {
             );
         }
         for t in [4.0, 5.0] {
-            let e = offset_backend::shell(&b, &[], t).unwrap_err().to_string();
+            let e = offset_backend::shell(&b, &[], &[], t).unwrap_err().to_string();
             assert!(e.ends_with("a wall must be thinner than 1"), "{t}: {e}");
             assert!(!e.contains("largest wall that fits"), "{t}: {e}");
             assert!(!e.contains("curves") && !e.contains("not a manifold solid") && !e.contains("do not close into a solid"), "{t}: {e}");
@@ -980,7 +980,7 @@ mod smlib {
             matches!(&refusal, solidcraft_smlib::Error::RefusedWithDiagnostic { refusal, .. } | solidcraft_smlib::Error::Refused(refusal) if vanishes(refusal)),
             "{refusal:?}"
         );
-        let e = offset_backend::shell(&b, &[], 3.0).unwrap_err().to_string();
+        let e = offset_backend::shell(&b, &[], &[], 3.0).unwrap_err().to_string();
         assert!(e.contains("shell: the kernel refused a wall of 3 mm: an edge of the wall closes to nothing"), "{e}");
         assert!(!e.contains("curves") && !e.contains("do not close into a solid"), "{e}");
         assert!(e.contains("a wall of 1.5 mm builds"), "{e}");
@@ -1008,10 +1008,10 @@ mod smlib {
             ],
         };
         let b = extrude(&Plane::XY, &[Region2 { outer: section, holes: vec![] }], 0.0, 30.0).unwrap().pop().unwrap();
-        let hinted = offset_backend::shell(&b, &[], 3.0).unwrap_err();
+        let hinted = offset_backend::shell(&b, &[], &[], 3.0).unwrap_err();
         let hinted_code = crate::failure::code_for(&hinted);
         let retry = CertifiedRetry::follows(true);
-        let bare = with_rigor(Rigor::Fast, || offset_backend::shell(&b, &[], 3.0)).unwrap_err();
+        let bare = with_rigor(Rigor::Fast, || offset_backend::shell(&b, &[], &[], 3.0)).unwrap_err();
         assert!(retry.worded_by_rigor(), "{bare}");
         drop(retry);
         let e = bare.to_string();
@@ -1020,7 +1020,7 @@ mod smlib {
         assert_eq!(crate::failure::code_for(&bare), hinted_code, "{e}");
         for (rigor, retried) in [(Rigor::Certified, true), (Rigor::Fast, false)] {
             let retry = CertifiedRetry::follows(retried);
-            let e = with_rigor(rigor, || offset_backend::shell(&b, &[], 3.0)).unwrap_err().to_string();
+            let e = with_rigor(rigor, || offset_backend::shell(&b, &[], &[], 3.0)).unwrap_err().to_string();
             assert_eq!(retry.worded_by_rigor(), rigor == Rigor::Fast, "{e}");
             drop(retry);
             assert!(e.contains("shell: the kernel refused a wall of 3 mm: an edge of the wall closes to nothing"), "{e}");
@@ -1034,13 +1034,13 @@ mod smlib {
     fn a_shell_hint_on_a_thin_rod_builds_when_used() {
         let rod = cylinder(Vec3::ZERO, Vec3::Z, 1.0, 10.0).unwrap();
         let top = Vec3::new(0.2, 0.2, 10.0);
-        match offset_backend::shell(&rod, &[top], 2.0) {
+        match offset_backend::shell(&rod, &[top], &[], 2.0) {
             Ok(_) => {}
             Err(e) => {
                 let e = e.to_string();
                 if let Some(at) = e.rfind("a wall of ").and_then(|i| e[i + 10..].find(" mm builds").map(|j| (i + 10, i + 10 + j))) {
                     let w: f64 = e[at.0..at.1].parse().unwrap();
-                    assert!(offset_backend::shell(&rod, &[top], w).is_ok(), "{e}");
+                    assert!(offset_backend::shell(&rod, &[top], &[], w).is_ok(), "{e}");
                 } else {
                     assert!(!e.contains("shell_brep") && !e.contains("status 1001"), "{e}");
                 }
@@ -1067,14 +1067,14 @@ mod smlib {
         let body = boolean(&plate, &post, BoolOp::Union).unwrap().unwrap();
         let top = Vec3::new(0.1, 0.1, 16.0);
         // The wall that is the radius itself collapses: it is never a wall to name.
-        assert!(offset_backend::shell(&body, &[top], R).is_err(), "a wall of the post's own radius builds");
-        let e = offset_backend::shell(&body, &[top], 2.0).unwrap_err().to_string();
+        assert!(offset_backend::shell(&body, &[top], &[], R).is_err(), "a wall of the post's own radius builds");
+        let e = offset_backend::shell(&body, &[top], &[], 2.0).unwrap_err().to_string();
         let named = e.rfind("a wall of ").and_then(|i| e[i + 10..].find(" mm builds").map(|j| e[i + 10..i + 10 + j].to_string()));
         match named {
             Some(w) => {
                 let w: f64 = w.parse().unwrap();
                 assert!(w > 0.0 && w < R, "the wall named is not under the radius: {e}");
-                assert!(offset_backend::shell(&body, &[top], w).is_ok(), "the wall named does not build: {e}");
+                assert!(offset_backend::shell(&body, &[top], &[], w).is_ok(), "the wall named does not build: {e}");
             }
             None => {
                 assert!(e.contains("no thinner wall builds either"), "{e}");

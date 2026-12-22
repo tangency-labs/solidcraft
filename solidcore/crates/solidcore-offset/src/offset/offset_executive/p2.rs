@@ -5237,12 +5237,6 @@ pub struct SimpleShell {
 /// cancelled; the last retry's own refusal follows its message, so a reader sees how far the
 /// retry got (#22792).
 ///
-/// Last, where a wall was run on to an open face it is tangent to
-/// (`record_open_face_crossings`), the shell is made with those walls ending square at the
-/// opening instead: two walls thicker than the material beside an opened round (its radius times
-/// `1 - 1/√2` at a square corner) meet each other before they reach the round. That holds for
-/// whatever refused the first shell but a stop ([`or_bridged`]).
-///
 /// # Errors
 ///
 /// Those of [`api_shell_brep_full`]; a cancellation, or an unported step, of a seam's turn.
@@ -5252,40 +5246,8 @@ pub fn shell_brep_simple_reporting(
     options: ShellOptions,
     faces: &[FaceId],
 ) -> Result<SimpleShell> {
-    use super::reach::{opening_crossed, with_openings_bridged};
-    kernel.work_counters.add_shell();
-    // (only the shells made here count)
-    let _ = opening_crossed();
-    let made = shell_with_clearances(kernel, original, options, faces);
-    or_bridged(made, opening_crossed(), || {
-        with_openings_bridged(|| shell_with_clearances(kernel, original, options, faces))
-    })
-}
-
-/// `made`, or where it is refused and a wall was run on to an open face (`crossed`), what
-/// `bridged` makes: the shell with those walls ending square, as it was made before walls were
-/// run on. So any error but a stop its caller asked for goes there, one that no other fallback
-/// may swallow (an unported step, a certificate given up) included: the refusal is of the walls
-/// run on, not of that shell. Where `bridged` is refused too, the first refusal stands, and a
-/// stop in it is passed up.
-fn or_bridged<T>(made: Result<T>, crossed: bool, bridged: impl FnOnce() -> Result<T>) -> Result<T> {
-    match made {
-        Err(refused) if crossed && !refused.is_cancelled() => match bridged() {
-            Err(e) if !e.is_cancelled() => Err(refused),
-            r => r,
-        },
-        r => r,
-    }
-}
-
-/// [`shell_brep_simple_reporting`]'s shell, and its retries with the seams turned.
-fn shell_with_clearances(
-    kernel: &mut Kernel,
-    original: &Brep,
-    options: ShellOptions,
-    faces: &[FaceId],
-) -> Result<SimpleShell> {
     use crate::offset::shell_seams::Clearance;
+    kernel.work_counters.add_shell();
     let refused = {
         let (mut source, mut cleared) = cleared_source(kernel, original, faces, Clearance::Holes)?;
         match shell_of_cleared(kernel, &mut source, &mut cleared, options, faces) {
@@ -6465,65 +6427,6 @@ mod tests {
     use crate::surface::surface::Surface;
     use crate::topology::brep::validation::{check_brep, CheckLevel};
     use crate::topology::{Faceuse, FaceuseId, Region, Shell};
-
-    /// A shell with a wall run on to an open face that is refused for any reason but a stop is
-    /// made again with the walls ending square: a plain refusal, a certificate given up, an
-    /// unported step and a curve drop given up alike, the last three of which no other fallback
-    /// may pass over ([`SolidError::is_unported_or_cancelled`]). A cancellation and spent fuel
-    /// stop the call, in the first shell and in the second; a shell that ran no wall on is not
-    /// made again; and where the second is refused too, the first refusal is the answer.
-    #[test]
-    fn a_shell_run_on_to_an_opening_falls_back_from_every_error_but_a_stop() {
-        use crate::error::blend::BlendFailure;
-        let plain = || SolidError::invalid_input("a wall", "an edge closes to nothing");
-        let unswallowed = [
-            Failure::new(
-                "a wall",
-                BlendFailure::NotCertified {
-                    halvings: 3,
-                    stations: 9,
-                },
-            )
-            .into_error(),
-            SolidError::unported("SmWall::Run", "a wall"),
-            SolidError::NotConverged {
-                operation: crate::error::OP_DROP_SHORT_SPANS,
-                iterations: 1,
-            },
-        ];
-        for e in unswallowed {
-            assert!(e.is_unported_or_cancelled(), "{e}");
-            let said = e.to_string();
-            assert_eq!(or_bridged(Err(e), true, || Ok(7)).expect(&said), 7);
-        }
-        assert_eq!(or_bridged(Err(plain()), true, || Ok(7)).unwrap(), 7);
-
-        let stops = || {
-            [
-                SolidError::cancelled("a wall"),
-                SolidError::OutOfFuel {
-                    operation: "a wall",
-                    spent: 1,
-                    limit: 1,
-                },
-            ]
-        };
-        for stop in stops() {
-            let made = or_bridged::<u8>(Err(stop), true, || panic!("a stopped shell made again"));
-            assert!(made.unwrap_err().is_cancelled());
-        }
-        for stop in stops() {
-            let made = or_bridged::<u8>(Err(plain()), true, || Err(stop));
-            assert!(made.unwrap_err().is_cancelled());
-        }
-
-        let made = or_bridged::<u8>(Err(plain()), false, || panic!("no wall was run on"));
-        assert_eq!(made.unwrap_err().to_string(), plain().to_string());
-        let again = || Err(SolidError::unported("SmWall::Square", "a wall"));
-        let made = or_bridged::<u8>(Err(plain()), true, again);
-        assert_eq!(made.unwrap_err().to_string(), plain().to_string());
-        assert_eq!(or_bridged(Ok(5), true, || Ok(7)).unwrap(), 5);
-    }
 
     /// check-once: the fold test of a face's offset is proved once. A cylinder's side offset by
     /// 0.5 passes; asked again for the same face, base and distance it reads the kept pass
