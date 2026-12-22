@@ -107,13 +107,13 @@ shape this design are below.
   - the dialog lives in `crates/ui-egui`;
   - nothing below L5 touches egui.
 - **Design format:**
-  - one new file, `crates/doc/src/format/pending/frame-joint-plates.rs`, modelled on
-    `pending/frame-gussets.rs`;
+  - one new file, `crates/doc/src/format/v96/frame-joint-plates.rs`, modelled on
+    `v67/frame-gussets.rs`;
   - older designs need no rewrite, since nothing existing changes.
 - **Lists:**
   - new UI strings go in `assets/locales/pending/frame-joint-plates.json`;
   - attribution rows, if any, in `attribution/pending/joint-plate.md`;
-  - a new command icon follows `assets/AGENTS.md`, `assets/icons/ui/AGENTS.md` and the style guide.
+  - a new command icon follows `assets/AGENTS.md`, `crates/look/icons/AGENTS.md` and the style guide.
 - **WASM:** everything below the apps builds for `wasm32-unknown-unknown`.
 - **Clean room:** no commercial CAD product is used for reference values. Expected values in
   tests are analytic.
@@ -164,7 +164,7 @@ the feature was ported onto it. References name the item, not its line, so they 
 **Siblings to model on**
 - Gusset is the closest pattern: two face picks captured with `sketch::face::capture`, member
   identity kept with the plane, geometry through the kernel interface
-  (`solidcraft_kernel::gusset_prepare`: the `Frames` trait in `crates/kernel-api/src/frames.rs`,
+  (`solidcraft_kernel::gusset_prepare`: the `Frames` trait in `crates/feature-frames/src/frames_api.rs`,
   whose solidcore backend calls `solidcore_ops::frame_gusset`), then extruded.
   - Command: `COMMANDS` and `gusset` in `crates/engine/src/cmd/frame_gusset.rs`
   - Feature: `Member`, `Support`, `evaluate` and `geometry_error` in `crates/doc/src/gusset.rs`
@@ -188,7 +188,7 @@ the feature was ported onto it. References name the item, not its line, so they 
 - No weld feature exists yet.
 - Fillet beads: `Joint` and `beads` in `solidcore/crates/solidcore-ops/src/bead.rs`. Not yet called
   from `crates/`.
-- Spot welds: `crates/doc/src/weld_spot.rs`.
+- Spot welds: `crates/feature-weld/src/weld_spot.rs`.
 - Open work: #15131 (weld tool, PR #21664), #18500 (groove welds), #17916 (beads meeting at a
   vertex).
 
