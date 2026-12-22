@@ -1226,40 +1226,65 @@ impl<'a> TangentTracer<'a> {
             .any(|((&a, &b), &c)| a && b && c))
     }
 
-    /// Not the fork's (#33606): whether the first surface, stepped from `p` by `r` both ways
-    /// along some direction of the plane of `e1` and `e2` (unit, across the normal), lies
-    /// farther than the tolerance from the second surface on both sides: a contact of higher
-    /// order parts so, a coincidence does not. Only steps that stay inside the first surface's
-    /// domain and drop inside the second's count: a step past the end of a coincident region
-    /// parts from it on one side, at the edge of a domain.
+    /// Not the fork's (#33606): whether the surfaces touch around `p` in a contact of higher
+    /// order, from their gaps at `r`, `r / 4` and `r / 16` both ways along some direction of
+    /// the plane of `e1` and `e2` (unit, across the normal). At such a contact the gap grows
+    /// as one power of the distance, `c s^m`, and passes the tolerance within `r` on both
+    /// sides. Surfaces that coincide around `p` and part farther out (a spline that runs
+    /// along a plane for some spans and then leaves it, #36480) pass it too, but their gap
+    /// is nothing but rounding inside the coincident region, and its order in the distance
+    /// rises towards the region's edge ([`grows_as_one_power`]). Only steps that stay inside
+    /// the first surface's domain and drop inside the second's count: a step past the end of a
+    /// coincident region parts from it on one side, at the edge of a domain.
     ///
     /// # Errors
     ///
-    /// Those of the evaluations and the drops.
-    fn parts_within(&self, k: &Kernel, p: &TcPt, e1: Vec3, e2: Vec3, r: f64) -> Result<bool> {
+    /// [`SolidError::Cancelled`] (and `OutOfFuel`) from the evaluations and the drops.
+    fn touches_in_higher_order(
+        &self,
+        k: &Kernel,
+        p: &TcPt,
+        e1: Vec3,
+        e2: Vec3,
+        r: f64,
+    ) -> Result<bool> {
+        // the rounding of a gap between two points of the model's size
+        let floor = gamma(64) * (len(p.p) + self.size);
         for jj in 0..PROBE_DIRS / 2 {
             let th = 2.0 * PI * f64::from(jj) / f64::from(PROBE_DIRS);
             let d = e1 * det::cos(th) + e2 * det::sin(th);
-            if self.parts_along(k, p, d, r)? == Some(true)
-                && self.parts_along(k, p, d * -1.0, r)? == Some(true)
-            {
+            // the products of the two sides' gaps, from the farthest pair to the nearest
+            let mut products = [0.0_f64; 3];
+            let mut counted = true;
+            for (product, s) in products.iter_mut().zip([r, r / 4.0, r / 16.0]) {
+                let least = if s < r { floor } else { self.tol };
+                let (Some(ahead), Some(behind)) = (
+                    self.gap_along(k, p, d, s)?.filter(|&g| g > least),
+                    self.gap_along(k, p, d * -1.0, s)?.filter(|&g| g > least),
+                ) else {
+                    counted = false;
+                    break;
+                };
+                *product = ahead * behind;
+            }
+            if counted && grows_as_one_power(products) {
                 return Ok(true);
             }
         }
         Ok(false)
     }
 
-    /// Not the fork's (#33606): for [`Self::parts_within`], whether the first surface stepped
-    /// from `p` by `r` along `d` lies farther than the tolerance from the second; `None` where
-    /// the step leaves the first surface's domain, its point or drop cannot be made, or the
-    /// drop lands on the second surface's domain edge, or an evaluation or the drop fails
-    /// (main's probe read the point as coincident without them, #35153).
+    /// Not the fork's (#33606): for [`Self::touches_in_higher_order`], how far the first
+    /// surface stepped from `p` by `r` along `d` lies from the second; `None` where the step
+    /// leaves the first surface's domain, its point or drop cannot be made, or the drop lands
+    /// on the second surface's domain edge, or an evaluation or the drop fails (main's probe
+    /// read the point as coincident without them, #35153).
     ///
     /// # Errors
     ///
     /// [`SolidError::Cancelled`] (and `OutOfFuel`) from the evaluations and the drops; every
     /// other error reads as `None`.
-    fn parts_along(&self, k: &Kernel, p: &TcPt, d: Vec3, r: f64) -> Result<Option<bool>> {
+    fn gap_along(&self, k: &Kernel, p: &TcPt, d: Vec3, r: f64) -> Result<Option<f64>> {
         let (Some(&first), Some(other), Some(&dom_a), Some(&dom_b)) = (
             self.surfaces.first(),
             self.surfaces.get(1),
@@ -1275,7 +1300,7 @@ impl<'a> TangentTracer<'a> {
         if !dom_a.contains_point(uv, 0.0) {
             return Ok(None);
         }
-        let Ok(q) = first.evaluate_point(k, uv) else {
+        let Some(q) = unless_cancelled(first.evaluate_point(k, uv))? else {
             return Ok(None);
         };
         let Some(drop) =
@@ -1292,7 +1317,7 @@ impl<'a> TangentTracer<'a> {
         if !drop.success || dom_b.is_point_on_boundary(drop.result_uv, edge).0 {
             return Ok(None);
         }
-        Ok(Some(drop.gap > self.tol))
+        Ok(Some(drop.gap))
     }
 
     /// `Probe`: the tangent-plane directions in which the contact continues from `p`
@@ -1353,8 +1378,8 @@ impl<'a> TangentTracer<'a> {
         // across the curve, so at the first radius every direction finds a contact along
         // it and the point reads as coincident. A coincident region stays coincident at a
         // larger radius; a high-order contact does not: the radius grows fourfold, up to
-        // three times, while the probe reads coincidence and the surfaces part within the
-        // largest radius ([`Self::parts_within`]).
+        // three times, while the probe reads coincidence, where the surfaces' gap within the
+        // largest radius is a high-order contact's ([`Self::touches_in_higher_order`]).
         let mut r = 2e-3 * self.size;
         let mut hits: Vec<Vec3> = Vec::new();
         let was_higher_order = self.higher_order.get();
@@ -1372,9 +1397,11 @@ impl<'a> TangentTracer<'a> {
             if !coincident {
                 break;
             }
-            // coincident surfaces stay within the tolerance of each other at the largest
-            // radius; a contact of higher order parts from it there
-            if attempt == 3 || (attempt == 0 && !self.parts_within(k, p, e1, e2, 64.0 * r)?) {
+            // a coincident region, even one narrower than the largest radius, has no gap that
+            // grows from `p` as one power of the distance; a contact of higher order has
+            if attempt == 3
+                || (attempt == 0 && !self.touches_in_higher_order(k, p, e1, e2, 64.0 * r)?)
+            {
                 return Ok(-1);
             }
             self.higher_order.set(true);
@@ -1559,6 +1586,23 @@ pub(crate) fn tc_tangents(c: &[TcPt], closed: bool) -> Result<(Vec<Vec3>, Vec<f6
         }
     }
     Ok((tan, fd))
+}
+
+/// Not the fork's (#36480): whether gaps at the distances `r`, `r / 4` and `r / 16` from a
+/// point grow as one power of the distance. `products` holds, from the farthest to the
+/// nearest, the product of the gaps on the two sides, so that a point a little off the contact
+/// (nearer on one side, farther on the other) changes the orders only in the second degree.
+///
+/// `c s^m` has the same order `m` in both intervals, and a contact of equal curvatures has
+/// `m >= 3`. A coincident region of half width `w` that the surfaces leave as `(s - w)^m`
+/// has a higher order in the inner interval: for `m = 3` and `w = r / 64` it is 3.5 against
+/// 3.1. A surface fitted to the other within the tolerance has a gap of no order at all
+/// inside.
+fn grows_as_one_power([far, mid, near]: [f64; 3]) -> bool {
+    // the order over an interval: `log4` of the gaps' ratio, halved for the two sides
+    let order = |a: f64, b: f64| 0.5 * det::ln(a / b) / det::ln(4.0);
+    let (outer, inner) = (order(far, mid), order(mid, near));
+    inner > 2.5 && inner - outer < 0.25
 }
 
 /// `r`, with any error but a cancellation (or `OutOfFuel`) as `None`.
