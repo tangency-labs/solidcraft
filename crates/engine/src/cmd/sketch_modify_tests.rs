@@ -3411,6 +3411,33 @@ fn transform_stretch_refuses_only_the_dimensions_it_changes() {
     assert!(err.contains("dimension") && err.contains("factor"), "{err}");
 }
 
+/// The Sketch Scale command scales a text as a unit, as Transform and Move take it, instead of
+/// refusing its outline points as projected. The text stays one editable text.
+#[test]
+fn scale_scales_a_text_as_a_unit() {
+    let mut s = new_sketch();
+    let r = run(&mut s, "sketch.text", json!({"text": "I", "at": [10, 0], "height": 10}));
+    let link = r["link"].as_str().unwrap().to_string();
+    let curves = ids(&r["curves"]);
+    let line = ids(&run(&mut s, "sketch.line", json!({"points": [[0, 30], [10, 30]]}))["curves"])[0].clone();
+    let before = s.doc.to_json();
+    // Three times as big about (10, -10): the baseline start (10, 0) goes to (10, 20).
+    let mut picked = curves.clone();
+    picked.push(line.clone());
+    let out = run(&mut s, "sketch.scale", json!({"entities": picked, "factor": 3, "base": [10, -10]}));
+    assert_eq!(ids(&out["curves"]).len(), picked.len(), "{out}");
+    let sk = sketch(&s);
+    let Some(LinkSource::Text { at, height, angle, .. }) = sk.link(&link).map(|l| l.source.clone()) else {
+        panic!("the text keeps its link: {:?}", sk.links);
+    };
+    assert!(at.dist(Vec2::new(10.0, 20.0)) < 1e-9, "{at:?}");
+    assert!(close(height, 30.0) && close(angle, 0.0), "{height} {angle}");
+    let end = sk.point(sk.resolve_point(&format!("{line}.end")).unwrap()).unwrap();
+    assert!(end.dist(Vec2::new(10.0, 110.0)) < 1e-9, "the line scales with the text: {end:?}");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.to_json(), before, "one undo restores the text");
+}
+
 /// #14411: Scale takes the driving dimensions of what it scales with it, as Transform does: a
 /// 40 × 20 rectangle filleted r5, scaled 2× about the origin, is 80 × 40 with r10 corners, not a
 /// skewed shape the solver bent to keep the old radius.
