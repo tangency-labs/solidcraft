@@ -445,3 +445,54 @@ fn the_moves_of_two_pieces_never_land_on_each_other_when_copies_are_skipped() {
     again(&mut one, 5, &[2, 3], 100);
     assert_eq!(up(&mut one), is(Some((300, 340)), None), "copy 3 skipped and the copies apart");
 }
+
+/// Nine plates 40 apart with copies 2 and 6 skipped are the pieces A (copies 3 to 5, moved up by 20)
+/// and B (copies 7 to 9, by 50): once saved by 0.69.0, and once made here with the copies touching
+/// from the start. Both have the pieces' names one after another. Spread apart, each move is on the
+/// first copy left of its own piece, and with the copies together again on the piece. 0.69.0 moves
+/// B's to copy 4.
+#[test]
+fn the_moves_of_two_pieces_whose_names_are_stored_in_order_stay_with_their_copies() {
+    let row = |skip: &[u32], spacing: u32| json!({"features": ["PlateBox"], "dir1": [1, 0, 0], "count1": 9, "spacing1": spacing, "join": true, "skip": skip, "name": "Row"});
+    let made = || {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 5, "corner": [0, 0, 0], "name": "PlateBox", "body_name": "Plate"}));
+        run(&mut s, "solid.pattern.rectangular", row(&[2, 6], 40));
+        let names: Vec<String> = pieces(&mut s).into_iter().map(|p| p.0).filter(|name| name != "Plate").collect();
+        for (old, name, height) in [(&names[0], "A", 20), (&names[1], "B", 50)] {
+            run(&mut s, "body.rename", json!({"body": old, "name": name}));
+            run(&mut s, "solid.move", json!({"bodies": [name], "translate": [0, 0, height]}));
+        }
+        s
+    };
+    // Name, x and height of the bodies moved up.
+    let up = |s: &mut Session| -> Vec<(String, i64, i64)> {
+        let m = run(s, "inspect.measure", json!({}));
+        let at = |b: &Value, axis: usize| b["bbox"]["min"][axis].as_f64().unwrap().round() as i64;
+        let mut all: Vec<_> = m["bodies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| (b["name"].as_str().unwrap().to_string(), at(b, 0), at(b, 2)))
+            .filter(|b| b.2 != 0)
+            .collect();
+        all.sort_by_key(|b| b.2);
+        all
+    };
+    let is = |a: i64, b: i64| [("A".to_string(), a, 20), ("B".to_string(), b, 50)];
+    for start in [&(|| opened("joined-pattern-two-moved-pieces-0.69.0.sc")) as &dyn Fn() -> Session, &made] {
+        for (skip, a, b) in [(&[2, 6][..], 3, 7), (&[2, 3, 6], 4, 7), (&[2, 3, 6, 7], 4, 8), (&[2, 6, 8], 3, 7)] {
+            let mut s = start();
+            s.settle_recheck(true);
+            assert_eq!(up(&mut s), is(80, 240), "as it was");
+            for (skip, spacing, a, b) in [(skip, 100, (a - 1) * 100, (b - 1) * 100), (skip, 40, (a - 1) * 40, (b - 1) * 40), (&[2, 6], 40, 80, 240)] {
+                run(&mut s, "timeline.redefine", json!({"feature": "Row", "command": "solid.pattern.rectangular", "params": row(skip, spacing)}));
+                assert_eq!(up(&mut s), is(a, b), "{skip:?} skipped, {spacing} apart");
+            }
+            for _ in 0..3 {
+                run(&mut s, "edit.undo", json!({}));
+            }
+            assert_eq!(up(&mut s), is(80, 240), "undone");
+        }
+    }
+}

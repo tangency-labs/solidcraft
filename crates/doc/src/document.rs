@@ -7151,6 +7151,23 @@ fn set_request(requests: &mut Vec<String>, slot: usize, name: &str) {
     }
 }
 
+/// The places of the copies made, in order: all `copies` of them with no `layout`.
+fn made_places(copies: usize, layout: Option<&crate::PatternBodyLayout>) -> Vec<usize> {
+    layout.map_or_else(|| (0..copies).collect(), |l| l.made_slots.clone())
+}
+
+/// The place of each piece's first copy, with the one the piece's name is stored in (that of made
+/// copy `k`); then those of the copies in whose places these are, with the places left for their names.
+fn stored_at(copies: usize, (pieces, layout): (&[Vec<usize>], Option<&crate::PatternBodyLayout>)) -> Vec<(usize, usize)> {
+    let mut pairs: Vec<(usize, usize)> = pieces.iter().filter_map(|piece| piece.first().copied()).zip(made_places(copies, layout)).collect();
+    let mut left: Vec<usize> = pairs.iter().map(|(_, read)| *read).filter(|read| !pairs.iter().any(|(first, _)| first == read)).collect();
+    let mut free: Vec<usize> = pairs.iter().map(|(first, _)| *first).filter(|first| !pairs.iter().any(|(_, read)| first == read)).collect();
+    left.sort_unstable();
+    free.sort_unstable();
+    pairs.extend(left.into_iter().zip(free));
+    pairs
+}
+
 /// The number in a copy's name `source (n)`.
 fn numbered_after(name: &str, source: &str) -> Option<u32> {
     name.trim().strip_prefix(source.trim())?.strip_prefix(" (")?.strip_suffix(')')?.parse().ok()
@@ -7322,6 +7339,51 @@ impl Feature {
         layout?.made_slots.get(..made)
     }
 
+    /// Take the names of `old`, this pattern before an edit, by the copies' places
+    /// (`pattern_names_by_place`) where it stored them one after another: a pattern whose copies
+    /// touch since it was made, or a design saved before. `pieces` are the places of the `copies` in
+    /// each piece it had, called `made`. A name after those of the pieces is that of the made copy
+    /// at its number, unless a piece has its first copy there. Whether it took them.
+    pub fn take_names_by_place(
+        &mut self,
+        old: &Feature,
+        copies: usize,
+        (pieces, layout): (&[Vec<usize>], Option<&crate::PatternBodyLayout>),
+        made: &[String],
+    ) -> bool {
+        let one_source = |f: &Feature| matches!(&f.kind, FeatureKind::Pattern { join: true, bodies, .. } if bodies.len() < 2);
+        let places = made_places(copies, layout);
+        if old.pattern_names_by_place || !one_source(old) || !one_source(self) || pieces.len() >= places.len() {
+            return false;
+        }
+        let by_place = |names: &[String]| {
+            let mut own = vec![String::new(); copies];
+            for (place, name) in places.iter().zip(names).skip(pieces.len()) {
+                if let Some(slot) = own.get_mut(*place) {
+                    slot.clone_from(name);
+                }
+            }
+            for (piece, name) in pieces.iter().zip(names) {
+                if let Some(slot) = piece.first().and_then(|first| own.get_mut(*first)) {
+                    slot.clone_from(name);
+                }
+            }
+            let mut stored = own.clone();
+            for (copy, place) in stored_at(copies, (pieces, layout)) {
+                if let (Some(slot), Some(name)) = (stored.get_mut(place), own.get(copy)) {
+                    slot.clone_from(name);
+                }
+            }
+            stored
+        };
+        let names: Vec<String> = made.iter().chain(old.body_names.iter().skip(made.len())).cloned().collect();
+        self.body_names = by_place(&names);
+        self.requested_body_names = Self::requests(&by_place(&old.requested_body_names));
+        self.pattern_names_by_place = true;
+        self.pattern_names_in_order = false;
+        true
+    }
+
     /// Let the pieces of this pattern's Join keep their names, and so the later steps on them, when an
     /// edit skips other copies, or moves the copies apart or together. `before` and `after` are the
     /// pieces, each by the places of the `copies` in it ([`crate::pattern_piece_places`]), with their
@@ -7344,19 +7406,7 @@ impl Feature {
         if !self.pattern_names_by_place || !matches!(&self.kind, FeatureKind::Pattern { join: true, bodies, .. } if bodies.len() < 2) {
             return false;
         }
-        // The place of each piece's first copy, with the one the piece reads; then those of the copies
-        // in whose places the pieces read, with the places left for their names.
-        let stored_at = |(pieces, layout): (&[Vec<usize>], Option<&crate::PatternBodyLayout>)| -> Vec<(usize, usize)> {
-            let made: Vec<usize> = layout.map_or_else(|| (0..copies).collect(), |l| l.made_slots.clone());
-            let mut pairs: Vec<(usize, usize)> = pieces.iter().filter_map(|piece| piece.first().copied()).zip(made).collect();
-            let mut left: Vec<usize> = pairs.iter().map(|(_, read)| *read).filter(|read| !pairs.iter().any(|(first, _)| first == read)).collect();
-            let mut free: Vec<usize> = pairs.iter().map(|(first, _)| *first).filter(|first| !pairs.iter().any(|(_, read)| first == read)).collect();
-            left.sort_unstable();
-            free.sort_unstable();
-            pairs.extend(left.into_iter().zip(free));
-            pairs
-        };
-        let (was, now) = (stored_at(before), stored_at(after));
+        let (was, now) = (stored_at(copies, before), stored_at(copies, after));
         let first = |pieces: &[Vec<usize>], place: usize| pieces.iter().any(|piece| piece.first() == Some(&place));
         // Pieces that share a copy, but not their first: the first copies, before and after.
         let mut follow: Vec<(usize, usize)> = Vec::new();

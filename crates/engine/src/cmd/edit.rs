@@ -6048,9 +6048,12 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         {
             let later = trial.doc.features.iter().skip_while(|f| f.id != id).skip(1);
             let asked = solidcraft_doc::highest_number_asked(later, &now.source);
-            if let Some(f) = trial.doc_mut().feature_mut(id)
-                && f.move_piece_names((&now.source, asked), now.copies.len(), (&was.pieces, was_at.as_ref()), (&now.pieces, now_at.as_ref()))
-            {
+            let copies = now.copies.len();
+            let named = trial.doc_mut().feature_mut(id).is_some_and(|f| {
+                let taken = f.take_names_by_place(&old, copies, (&was.pieces, was_at.as_ref()), &was.names);
+                f.move_piece_names((&now.source, asked), copies, (&was.pieces, was_at.as_ref()), (&now.pieces, now_at.as_ref())) || taken
+            });
+            if named {
                 built_alone += trial.model.last_recomputed;
                 trial.refresh();
             }

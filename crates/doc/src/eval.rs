@@ -26383,6 +26383,8 @@ pub struct PatternPieces {
     pub copies: Vec<PatternAddress>,
     /// For each piece, the places of the copies in it.
     pub pieces: Vec<Vec<usize>>,
+    /// The pieces' names.
+    pub names: Vec<String>,
     /// The body copied from, after which copies without a name are numbered.
     pub source: String,
 }
@@ -26418,8 +26420,9 @@ pub fn pattern_piece_places(doc: &Document, before: &ModelState, after: &ModelSt
         }
     }
     let copies = info.groups.iter().map(|group| group.address.clone()).collect();
+    let names = pieces.iter().map(|(b, _)| b.name.clone()).collect();
     let source = sources.first()?.0.name.clone();
-    places.iter().all(|piece| !piece.is_empty()).then_some(PatternPieces { copies, pieces: places, source })
+    places.iter().all(|piece| !piece.is_empty()).then_some(PatternPieces { copies, pieces: places, names, source })
 }
 
 fn pattern_source_bounds(
