@@ -6998,7 +6998,7 @@ mod tests {
             (json!({"eye": [0, -1, 0], "target": [0, 0, 0], "up": [0, 0, 0]}), "along the line"),
             (json!({"eye": [0, -1], "target": [0, 0, 0]}), "`eye` must be a point"),
             (json!({"eye": [0, -1, 0]}), "`target` is required"),
-            (json!({"eye": [0, -1, 0], "target": [0, 0, 0], "fov": -1}), "positive distance"),
+            (json!({"eye": [0, -1, 0], "target": [0, 0, 0], "fov": -1}), "`fov` must be a number"),
             (json!({"position": [0, -1, 0], "target": [0, 0, 0]}), "as `eye`"),
             (json!({"target": [0, 0, 0], "yaw": 0, "pitch": 0, "distance": 9, "up": [0, 0, 1]}), "`up` is not supported"),
         ] {
