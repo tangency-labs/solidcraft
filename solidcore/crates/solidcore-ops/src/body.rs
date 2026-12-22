@@ -768,7 +768,7 @@ impl Body {
     /// # Errors
     /// Those of [`Body::copy_with_order`].
     pub(crate) fn copy_counted_with_order(&self, order: &Order) -> Result<(Body, Order, u64)> {
-        let (copy, order, edits) = read_held("SmApiBrepCopy", self, |k, held| {
+        let (copy, order, trusted_record, edits) = read_held("SmApiBrepCopy", self, |k, held| {
             let b: &Brep = held;
             let (copy, map) = brep_copy_mapped(k, b)?;
             let Some(faces) = copies_of(&map, &order.faces, EntityRef::Face, |e| match e {
@@ -803,10 +803,15 @@ impl Body {
                     edges,
                     vertices,
                 },
+                held.0.trusted_record,
                 held.0.edits,
             )))
         })??;
-        Ok((Body::new(copy), order, edits))
+        let out = Body::new(copy);
+        if trusted_record {
+            out.lock().set_trusted_record();
+        }
+        Ok((out, order, edits))
     }
 
     /// Moves this body by the affine `matrix` (`SmBrep::Transform(matrix, TRUE)`): rows 0-2 the
@@ -825,8 +830,20 @@ impl Body {
         if map.is_regular(REGULAR_RATIO) != Verdict::Yes {
             return Err(Error::Argument);
         }
+        // A body built from a trusted record keeps the tolerances it states (#19593). A
+        // similarity keeps each edge's distance to its trims, times its scale, as the tolerances
+        // are scaled: only the rounding of the moved points is left, and the move proves and
+        // raises nothing. Any other map may widen a gap by more than it scales a tolerance, so
+        // there a trusted body is covered as every body is (#21780).
+        let keeps_stated = self.lock().trusted_record() && map.is_similarity();
         with_body("SmBrep::Transform", self, |k, b| {
-            Ok(transform_matrix(k, b, matrix, true).map_err(status))
+            let was = b.validate_only();
+            if keeps_stated {
+                b.set_validate_only(true);
+            }
+            let res = transform_matrix(k, b, matrix, true).map_err(status);
+            b.set_validate_only(was);
+            Ok(res)
         })?
     }
 
@@ -1443,16 +1460,30 @@ pub(crate) fn finish_closed(
 /// The kernel's error from the solid test.
 pub(crate) fn finish_proved(
     k: &mut Kernel,
-    mut b: Brep,
+    b: Brep,
     expect: Expect,
 ) -> solidcore::Result<Result<(Brep, Option<Outward>)>> {
+    finish_proved_or_keep(k, b, expect).map(|r| r.map_err(|(e, _)| e))
+}
+
+/// Result of finishing a body while keeping the refused `Brep` beside its error so a caller on
+/// the refusal path can inspect it without copying on the success path.
+pub(crate) type FinishOutcome = std::result::Result<(Brep, Option<Outward>), (Error, Brep)>;
+
+/// As [`finish_proved`], handing the refused `Brep` back beside its error so a caller on the
+/// refusal path can run diagnostics on it without copying on the success path.
+fn finish_proved_or_keep(
+    k: &mut Kernel,
+    mut b: Brep,
+    expect: Expect,
+) -> solidcore::Result<FinishOutcome> {
     if b.face_list().is_empty() {
-        return Ok(Err(Error::Empty));
+        return Ok(Err((Error::Empty, b)));
     }
     if !expect.solid {
         // a Roll-over's result on an input not proved outward (`Expect::valid_as`)
         if let Some(test) = invalid_as_held(k, &mut b, expect)? {
-            return Ok(Err(Error::NotSolidBecause(test)));
+            return Ok(Err((Error::NotSolidBecause(test), b)));
         }
         return Ok(Ok((b, None)));
     }
@@ -1465,18 +1496,21 @@ pub(crate) fn finish_proved(
     let outward = if closed {
         match prove_naming(k, &mut b)? {
             Ok(outward) => outward,
-            Err(test) => return Ok(Err(Error::NotSolidBecause(test))),
+            Err(test) => return Ok(Err((Error::NotSolidBecause(test), b))),
         }
     } else {
         // the topology test failed first, so it is the one named
-        return Ok(Err(Error::NotSolidBecause(if expect.touching {
-            SolidTest::NotClosedSolids
-        } else {
-            SolidTest::NotManifold
-        })));
+        return Ok(Err((
+            Error::NotSolidBecause(if expect.touching {
+                SolidTest::NotClosedSolids
+            } else {
+                SolidTest::NotManifold
+            }),
+            b,
+        )));
     };
     if let Some(test) = invalid_as_held(k, &mut b, expect)? {
-        return Ok(Err(Error::NotSolidBecause(test)));
+        return Ok(Err((Error::NotSolidBecause(test), b)));
     }
     Ok(Ok((b, Some(outward))))
 }
@@ -1625,24 +1659,35 @@ fn invalid_as_held(
 /// The kernel's error from the solid test and the validity check.
 pub fn finish_under(
     k: &mut Kernel,
-    mut b: Brep,
+    b: Brep,
     expect: Expect,
     contract: Contract,
 ) -> solidcore::Result<Result<(Brep, Option<Outward>)>> {
+    finish_under_or_keep(k, b, expect, contract).map(|r| r.map_err(|(e, _)| e))
+}
+
+/// As [`finish_under`], returning the refused `Brep` beside its error so a caller on the
+/// refusal path can inspect it without copying on the success path.
+pub(crate) fn finish_under_or_keep(
+    k: &mut Kernel,
+    mut b: Brep,
+    expect: Expect,
+    contract: Contract,
+) -> solidcore::Result<FinishOutcome> {
     if contract == Contract::Proved {
-        return finish_proved(k, b, expect);
+        return finish_proved_or_keep(k, b, expect);
     }
     if b.face_list().is_empty() {
-        return Ok(Err(Error::Empty));
+        return Ok(Err((Error::Empty, b)));
     }
     if expect.solid
         && !is_manifold_solid(&b)?
         && !(expect.touching && brep_is_closed_touching_solids(&b)?)
     {
-        return Ok(Err(Error::NotSolid));
+        return Ok(Err((Error::NotSolid, b)));
     }
     if let Some(test) = invalid_as_held(k, &mut b, expect)? {
-        return Ok(Err(Error::NotSolidBecause(test)));
+        return Ok(Err((Error::NotSolidBecause(test), b)));
     }
     Ok(Ok((b, None)))
 }
@@ -2558,6 +2603,104 @@ mod tests {
                 hits >= rays.len(),
                 "{name}: {hits} hits of {} rays",
                 rays.len()
+            );
+        }
+    }
+
+    /// A non-uniform scale is no similarity, so it covers the trims of a trusted body as it
+    /// does any body's: its edges end at the tolerances the same body, not trusted, ends at.
+    /// The edges state far less than the rounding of the points moved 8e8 away, so the cover
+    /// raises them: a B-rep that only validates, which takes no cover, ends at others.
+    #[test]
+    fn a_trusted_body_keeps_its_trim_covers_under_a_non_uniform_scale() {
+        let mut k = Kernel::default();
+        let src =
+            Body::from_kernel(primitives::create_cylinder(&mut k, Vec3::ZERO, 4.0, 10.0).unwrap());
+        let (rec, _) = src.to_record().unwrap();
+        let stretch = [
+            [1.2, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 0.5, 0.0],
+            [-4.23e8, -6.05e8, 4.46e8, 1.0],
+        ];
+        let moved = |trusted: bool, validate_only: bool| -> Vec<f64> {
+            let (body, _) = Body::from_record(&rec, true).unwrap();
+            let mut guard = body.lock();
+            for e in guard.edge_list().to_vec() {
+                guard.edge_mut(e).unwrap().tolerance = 1.0e-9;
+            }
+            guard.0.trusted_record = trusted;
+            guard.set_validate_only(validate_only);
+            drop(guard);
+            body.transform(&stretch).unwrap();
+            let guard = body.lock();
+            assert_eq!(guard.trusted_record(), trusted);
+            assert_eq!(guard.validate_only(), validate_only);
+            guard
+                .edge_list()
+                .iter()
+                .map(|&e| guard.edge(e).unwrap().tolerance)
+                .collect()
+        };
+        let covered = moved(false, false);
+        assert_ne!(covered, moved(false, true), "the scale raised no edge");
+        assert_eq!(moved(true, false), covered);
+    }
+
+    #[test]
+    fn trusted_record_copy_with_order_and_transform_keep_contract() {
+        let mut k = Kernel::default();
+        let src =
+            Body::from_kernel(primitives::create_cylinder(&mut k, Vec3::ZERO, 4.0, 10.0).unwrap());
+        let (rec, _) = src.to_record().unwrap();
+        let (trusted, order) = Body::from_record(&rec, true).unwrap();
+        assert!(trusted.lock().trusted_record());
+
+        let (copied, _) = trusted.copy_with_order(&order).unwrap();
+        assert!(copied.lock().trusted_record());
+        assert!(!copied.lock().validate_only());
+
+        let edge_tols = |body: &Body| -> Vec<f64> {
+            let guard = body.lock();
+            guard
+                .edge_list()
+                .iter()
+                .map(|&e| guard.edge(e).unwrap().tolerance)
+                .collect()
+        };
+
+        // Rigid translation far from the origin keeps edge tolerances bit-for-bit and restores
+        // `validate_only` to false.
+        let before_tols = edge_tols(&copied);
+        assert!(!before_tols.is_empty());
+        assert!(before_tols.iter().all(|&t| t > 0.0));
+        let before_bits: Vec<u64> = before_tols.iter().map(|t| t.to_bits()).collect();
+        let shift = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [1.0e5, -2.0e5, 3.0e5, 1.0],
+        ];
+        copied.transform(&shift).unwrap();
+        assert!(!copied.lock().validate_only());
+        let after_bits: Vec<u64> = edge_tols(&copied).iter().map(|t| t.to_bits()).collect();
+        assert_eq!(after_bits, before_bits);
+
+        // Non-rigid uniform scale still scales tolerances by the scale factor.
+        let scale = [
+            [2.0, 0.0, 0.0, 0.0],
+            [0.0, 2.0, 0.0, 0.0],
+            [0.0, 0.0, 2.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        copied.transform(&scale).unwrap();
+        assert!(!copied.lock().validate_only());
+        let scaled_tols = edge_tols(&copied);
+        assert_eq!(scaled_tols.len(), before_tols.len());
+        for (&a, &b) in before_tols.iter().zip(&scaled_tols) {
+            assert!(
+                (a * 1.99..=a * 2.01).contains(&b),
+                "expected 2x scaled tol: {a:e} -> {b:e}"
             );
         }
     }
