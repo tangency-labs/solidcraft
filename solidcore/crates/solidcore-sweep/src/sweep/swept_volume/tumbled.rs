@@ -648,7 +648,9 @@ mod tests {
         let proved = proof::prove(&ctx, &tracks, &shell, &sheets).unwrap();
         assert!(proved < 1e-4 * ctx.size);
         // with a face left out it is not the boundary
-        for i in (0..shell.faces.len()).step_by(9) {
+        let last = shell.faces.len() - 1;
+        assert!(matches!(sheets[last], shell::Sheet::Line(..)));
+        for i in [0, 9, 18, last] {
             let (mut less, mut on) = (shell.clone(), sheets.clone());
             less.faces.remove(i);
             on.remove(i);

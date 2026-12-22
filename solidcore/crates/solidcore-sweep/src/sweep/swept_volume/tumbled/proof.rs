@@ -23,8 +23,10 @@
 use crate::math::det;
 
 use super::super::{add, dot, mul, norm, sub, Refusal, V};
+use super::fits::spline_point;
 use super::shell::{drawn, rims, Rim, Sheet, Track};
 use super::{Ctx, Piece};
+use crate::eval::geometry::Curve;
 
 /// The size boxes at the edge of a face are split to, as a fraction of the polyhedron's.
 const SMALL: f64 = 1e-5;
@@ -59,6 +61,8 @@ struct Proof<'a> {
     small: f64,
     slack: f64,
     boxes: usize,
+    /// The shell's edges in space, as chords.
+    edges: Vec<[V; 2]>,
 }
 
 /// A box in a sheet's parameters: its middle and half its sides.
@@ -149,6 +153,7 @@ pub(super) fn prove(
         small,
         slack: SLACK * small,
         boxes: 0,
+        edges: edges(shell)?,
     };
     let cover = |sheet: Sheet| cover(shell, sheets, sheet);
     for f in 0..ctx.poly.faces.len() {
@@ -173,8 +178,17 @@ pub(super) fn prove(
             &cover(Sheet::Wall(i))?,
         )?;
     }
-    for (sheet, range) in super::shell::characteristics(tracks) {
-        proof.sheet(sheet, [[0.0, range[0]], [1.0, range[1]]], &cover(sheet)?)?;
+    // each characteristic over the whole motion, whatever stretches of it were found to cross
+    // its face or to bend which way: those were looked for by samples
+    for (f, track) in tracks.iter().enumerate() {
+        if track.still() {
+            continue;
+        }
+        let mut on = Vec::new();
+        for j in 0..track.slab_count() {
+            on.extend(cover(Sheet::Line(f, j))?);
+        }
+        proof.sheet(Sheet::Line(f, 0), [[0.0; 2], [1.0; 2]], &on)?;
     }
     Ok(proof.slack.max(2.0 * proof.small))
 }
@@ -186,6 +200,41 @@ fn time_on(sheet: Sheet, q: [f64; 2]) -> f64 {
         Sheet::Cap(..) => 1.0,
         Sheet::Wall(_) | Sheet::Line(..) => q[1],
     }
+}
+
+/// The shell's edges in space, as chords between points of them.
+fn edges(shell: &Piece) -> Result<Vec<[V; 2]>, Refusal> {
+    let mut out = Vec::new();
+    for e in &shell.edges {
+        let points = match &e.curve {
+            Curve::Line { start, end } => vec![*start, *end],
+            Curve::Spline { knots, points } => {
+                let [a, b] = e.interval;
+                let mut at = vec![a];
+                at.extend(knots.iter().filter(|k| **k > a && **k < b));
+                at.push(b);
+                at.dedup();
+                let mut out = Vec::new();
+                for w in at.windows(2) {
+                    let [a, b] = w else {
+                        continue;
+                    };
+                    out.extend([0.0, 0.25, 0.5, 0.75].map(|u| a + u * (b - a)));
+                }
+                out.push(b);
+                out.into_iter()
+                    .map(|t| spline_point(knots, points, t))
+                    .collect::<Option<Vec<_>>>()
+                    .ok_or(Refusal::Fit)?
+            }
+            _ => return Err(Refusal::Fit),
+        };
+        out.extend(points.windows(2).filter_map(|w| match w {
+            [a, b] => Some([*a, *b]),
+            _ => None,
+        }));
+    }
+    Ok(out)
 }
 
 /// [`time_on`] at the box's middle.
@@ -386,8 +435,8 @@ impl Proof<'_> {
             };
             let mut hint = about;
             let shown = match (&spot, &state) {
-                // too large a box to bound the characteristic's line over
-                (None, _) => false,
+                // too large a box to bound the characteristic's line over, unless there is none
+                (None, _) => self.uncrossed(sheet, &patch),
                 (Some(spot), State::Edge(near)) => {
                     let across = spot.rp + self.ctx.bounds.speed * spot.rt;
                     if touched.iter().all(|c| c.bound == Bound::Own) {
@@ -407,7 +456,7 @@ impl Proof<'_> {
                         || {
                             let (at, deep) = self.deep(spot, hint);
                             hint = at;
-                            deep
+                            deep || self.at_edge(spot)
                         }
                 }
             };
@@ -415,10 +464,16 @@ impl Proof<'_> {
                 continue;
             }
             let sides = [patch.half[0] * scale[0], patch.half[1] * scale[1]];
-            if sides[0].max(sides[1]) <= SMALLEST * self.small {
+            let most = if spot.is_none() {
+                sides[1]
+            } else {
+                sides[0].max(sides[1])
+            };
+            if most <= SMALLEST * self.small {
                 return Err(Refusal::Unproved);
             }
-            let d = usize::from(sides[1] > sides[0]);
+            // the characteristic's line is bounded over short enough times
+            let d = usize::from(spot.is_none() || sides[1] > sides[0]);
             for way in [-0.5, 0.5] {
                 let mut half = patch.half;
                 let mut mid = patch.mid;
@@ -470,8 +525,10 @@ impl Proof<'_> {
             Sheet::Line(f, _) => {
                 let track = self.tracks.get(f).ok_or(Refusal::NotConvex)?;
                 let (rt, w) = (b.half[1], b.mid[0]);
-                let (o, d, slope) = track.line_with_slope(b.mid[1]).ok_or(Refusal::Unproved)?;
                 let reach = track.reach;
+                let Some((o, d, slope)) = track.line_with_slope(b.mid[1]) else {
+                    return Ok((None, [2.0 * reach, k.speed]));
+                };
                 // the line's direction is the slope of `g` over the face, which changes at most
                 // this fast, and `g` at a point of it this fast: so the line turns and shifts
                 let turn = 2.0 * k.turning * k.turning;
@@ -529,6 +586,50 @@ impl Proof<'_> {
             (Sheet::Cap(end, f), _) => side(f) == if end == 0 { 1 } else { -1 } || off_face(f),
             (Sheet::Line(f, _), _) => off_face(f),
             _ => false,
+        })
+    }
+
+    /// Whether a face has no characteristic on it over a box's times: at its middle time every
+    /// corner is in front, or none is, by more than any rate changes until its ends.
+    fn uncrossed(&self, sheet: Sheet, b: &Patch) -> bool {
+        let Sheet::Line(f, _) = sheet else {
+            return false;
+        };
+        let (Some(n), Some(ids)) = (self.ctx.normals.get(f), self.ctx.poly.faces.get(f)) else {
+            return false;
+        };
+        let k = self.ctx.bounds;
+        let slack = (k.second + k.turning * k.speed) * b.half[1];
+        let (mut least, mut most) = (f64::INFINITY, f64::NEG_INFINITY);
+        for c in ids {
+            let Some(p) = self.ctx.poly.vertices.get(*c) else {
+                return false;
+            };
+            let g = self.ctx.g(*p, *n, b.mid[1]);
+            (least, most) = (least.min(g), most.max(g));
+        }
+        least > slack || most < -slack
+    }
+
+    /// Whether a small box lies at an edge of the shell: beside where a wall comes to a point
+    /// or a characteristic comes onto its face, sheets run nearer the shell than the box is
+    /// large. Boundary there is within the distance the proof gives anyway.
+    fn at_edge(&self, spot: &Spot) -> bool {
+        let across = spot.rp + self.ctx.bounds.speed * spot.rt;
+        if across > self.small {
+            return false;
+        }
+        let x = self.ctx.moves.at(spot.p, spot.t);
+        let near = self.slack - across;
+        self.edges.iter().any(|[a, b]| {
+            let (d, p) = (sub(*b, *a), sub(x, *a));
+            let l = dot(d, d);
+            let u = if l > 0.0 {
+                (dot(p, d) / l).max(0.0).min(1.0)
+            } else {
+                0.0
+            };
+            norm(sub(p, mul(d, u))) <= near
         })
     }
 

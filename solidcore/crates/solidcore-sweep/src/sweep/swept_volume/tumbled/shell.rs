@@ -252,24 +252,6 @@ impl Vertices {
     }
 }
 
-/// Sheets of characteristics, each with the stretch of the motion it is over.
-pub(super) type Characteristics = Vec<(Sheet, [f64; 2])>;
-
-/// The sheets of `tracks`' characteristics that are part of the envelope, each with its
-/// stretch of the motion.
-pub(super) fn characteristics(tracks: &[Track<'_>]) -> Characteristics {
-    tracks
-        .iter()
-        .flat_map(|t| {
-            t.slabs
-                .iter()
-                .enumerate()
-                .filter(|(_, s)| s.bend == Bend::Out)
-                .map(|(j, s)| (Sheet::Line(t.f, j), s.range))
-        })
-        .collect()
-}
-
 /// Each face's events, slabs and how its characteristic bends in each.
 pub(super) fn tracks<'a>(ctx: &'a Ctx<'a>) -> Result<Vec<Track<'a>>, Refusal> {
     let poly = ctx.poly;
@@ -926,8 +908,14 @@ pub(super) fn shell(
 
 impl Track<'_> {
     /// Whether the face moves along itself throughout.
-    fn still(&self) -> bool {
+    pub(super) fn still(&self) -> bool {
         self.ctx.moves.keeps_plane(self.n)
+    }
+
+    /// How many slabs its characteristic was cut into: sheets `Line(f, 0..)`, all with the same
+    /// parameters.
+    pub(super) fn slab_count(&self) -> usize {
+        self.slabs.len()
     }
 }
 
