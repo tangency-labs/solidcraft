@@ -998,6 +998,26 @@ fn drawing_check_sees_an_occluded_balloon_and_allows_a_second_view() {
     assert!(!check(&mut s));
 }
 
+/// The same named edge spans x = 0..80. A cut at x = 40 looking right
+/// removes the pick at x = 20, even though the other half of its part remains.
+#[test]
+fn drawing_check_detects_a_balloon_tip_cut_away_by_a_section() {
+    let (mut s, view, [_, bracket]) = placed();
+    let line = json!({"kind": "full", "points": [[40, -10], [40, 50]], "arrows": "right"});
+    let section = run(&mut s, "drawing.view.section", json!({"parent": ids::encode(view), "line": line, "place": {"at": [380, 150]}}));
+    let pick = json!({"view":section["view"], "edge":{"point":[20,0,0], "path":[bracket]}, "at_edge":"picked", "at":[50,40]});
+    let id = run(&mut s, ADD, pick)["balloon"].clone();
+    let removed = |s: &mut Session| {
+        let reply = run(s, "drawing.check", json!({}));
+        reply["findings"].as_array().unwrap().iter().any(|f| f["kind"] == "hidden_balloon_part" && f["object"]["id"] == id)
+    };
+    assert!(removed(&mut s));
+    run(&mut s, EDIT, json!({"balloon":id, "set":{"along":0.5}}));
+    assert!(!removed(&mut s));
+    run(&mut s, "edit.undo", json!({}));
+    assert!(removed(&mut s));
+}
+
 #[test]
 fn drawing_check_finds_a_hidden_balloon_part_until_restored() {
     let (mut s, view, [_, bracket]) = placed();

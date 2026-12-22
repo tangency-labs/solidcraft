@@ -411,19 +411,38 @@ fn references(s: &Session, d: &Drawing, sheets: &[u64], held: &HashSet<(u64, Obj
                 ));
             }
         }
-        // A section removes material. Testing against the uncut body would falsely hide its edges.
-        if drawn.cut.is_some() || drawn.flat.is_some() {
+        if drawn.flat.is_some() || crate::drawing_view::not_cut_yet(drawn).is_some() {
             continue;
         }
-        let shown =
-            models.entry(view).or_insert_with(|| crate::drawing_view::shown_by(&mut sessions, drawn).ok().map(|all| all.of_view(drawn).into_owned()));
+        // Check the same cut solids the drawing shows. The original body can hide a
+        // surviving edge, or keep a tip that the section removed altogether.
+        let shown = models.entry(view).or_insert_with(|| {
+            let all = crate::drawing_view::shown_by(&mut sessions, drawn);
+            if drawn.cut.is_some() {
+                let (cut, _) = crate::drawing_view::measured(&all, drawn).ok()?;
+                Some(cut.into_owned())
+            } else {
+                Some(all.ok()?.of_view(drawn).into_owned())
+            }
+        });
         let Some(set) = shown else { continue };
-        let normal = drawn.basis.normal();
-        for placed in &set.bodies {
-            let Some(body) = set.body(placed) else { continue };
-            if body.body.is_mesh() {
+        let owner = set.bodies.iter().find(|p| p.path == balloon.occurrence() && p.body == balloon.edge.body);
+        if drawn.cut.is_some() && set.uncut.is_none() {
+            let removed = match owner {
+                None => true,
+                Some(body) => set.body(body).is_some_and(|b| matches!(b.body.classify_point(point), Ok(solidcraft_kernel::PointClass::Outside))),
+            };
+            if removed {
+                out.push(finding(FindingKind::HiddenBalloonPart, sheet, target, "the section removes the attachment point".into()));
                 continue;
             }
+        }
+        let normal = drawn.basis.normal();
+        for placed in &set.bodies {
+            if placed.reference && !drawn.reference_hides_model.value && !owner.is_some_and(|p| p.reference) {
+                continue;
+            }
+            let Some(body) = set.body(placed) else { continue };
             let start = point + normal * (2.0 * body.body.ray_tolerance().max(EPS));
             if body.body.fire_ray(start, normal).is_ok_and(|hit| hit.is_some()) {
                 out.push(finding(FindingKind::OccludedBalloon, sheet, target, "the leader ends behind a face in this view".into()));
