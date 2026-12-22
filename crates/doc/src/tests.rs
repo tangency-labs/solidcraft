@@ -3078,13 +3078,14 @@ fn a_chamfer_that_cannot_keep_its_edges_cuts_past_and_says_so() {
     assert_eq!(fell_back, past, "the fallback is the roll_past body");
 }
 
-/// So does one over two bodies, blended on worker threads, that fails on one of them keeping the
-/// edge: both are then cut as `roll_past` cuts them.
+/// So does one over two bodies, blended side by side, that fails keeping the edge: both are then
+/// cut as `roll_past` cuts them. Both fail here, because this thread may blend either of them, and
+/// one that built on it would count as an edge kept.
 #[test]
 fn a_chamfer_over_two_bodies_that_cannot_keep_an_edge_cuts_past_and_says_so() {
     let chamfer = |overflow| {
         let mut doc = Document::new("two");
-        for (x, name) in [(0.0, "A"), (40.0, crate::eval::KEEP_EDGES_FAIL_BODY)] {
+        for (x, name) in [(0.0, "A"), (40.0, "B")] {
             let id = doc
                 .add_feature(
                     FeatureKind::Box {
@@ -3099,7 +3100,7 @@ fn a_chamfer_over_two_bodies_that_cannot_keep_an_edge_cuts_past_and_says_so() {
                     None,
                 )
                 .unwrap();
-            doc.feature_mut(id).unwrap().body_names = vec![name.to_string()];
+            doc.feature_mut(id).unwrap().body_names = vec![format!("{} {name}", crate::eval::KEEP_EDGES_FAIL_BODY)];
         }
         let kind = FeatureKind::Chamfer {
             edges: vec![Position(Vec3::new(10.0, 0.0, 20.0)), Position(Vec3::new(50.0, 0.0, 20.0))],

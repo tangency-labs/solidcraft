@@ -18852,7 +18852,7 @@ fn blend_raw(
         _ => None,
     };
     #[cfg(test)]
-    if mb.name == KEEP_EDGES_FAIL_BODY && matches!(&f.kind, FeatureKind::Chamfer { overflow: crate::FilletOverflow::KeepEdges, .. }) {
+    if mb.name.starts_with(KEEP_EDGES_FAIL_BODY) && matches!(&f.kind, FeatureKind::Chamfer { overflow: crate::FilletOverflow::KeepEdges, .. }) {
         return Err(DocError::Invalid("keeping the edge failed (forced by a test)".into()));
     }
     let input = mb.traced();
@@ -34335,7 +34335,8 @@ thread_local! {
     pub(crate) static KEEP_EDGES_FAIL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Tests: a chamfer keeping its edges fails on a body of this name, on whichever thread blends it.
+/// Tests: a chamfer keeping its edges fails on a body whose name starts so, on whichever thread
+/// blends it, before the kernel counts an edge kept.
 #[cfg(test)]
 pub(crate) const KEEP_EDGES_FAIL_BODY: &str = "a chamfer cannot keep its edges here";
 
