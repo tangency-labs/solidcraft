@@ -883,7 +883,7 @@ impl SlicerProject {
     ///
     /// [`IoError::Invalid`] for a file that is not a 3MF package, one with no print settings (a
     /// model that a slicer exported, or another program wrote) or settings that are not a JSON
-    /// object, and one whose model names no slicer.
+    /// object with something in it, and one whose model names no slicer.
     pub fn read(bytes: &[u8]) -> Result<Self> {
         if let Err(e) = crate::limits::check(crate::limits::Kind::Step, bytes.len() as u64) {
             return bad(format!("the preset: {e}"));
@@ -899,11 +899,11 @@ impl SlicerProject {
         };
         let json: serde_json::Value = serde_json::from_slice(&settings)
             .map_err(|e| IoError::Invalid(format!("3MF: the preset's {PROJECT_SETTINGS} is not a slicer's settings (JSON): {e}")))?;
-        // `null`, a list, a number or a string parse as JSON too, but hold no printer, filament or
-        // process settings to write into the project
-        if !json.is_object() {
+        // `null`, a list, a number, a string or an empty object parse as JSON too, but hold no
+        // printer, filament or process settings to write into the project
+        if !json.as_object().is_some_and(|settings| !settings.is_empty()) {
             return bad(format!(
-                "the preset has no print settings ({PROJECT_SETTINGS} is not a settings object): open it in Bambu Studio or OrcaSlicer and save it as a project (File > Save Project), not as an exported model"
+                "the preset has no print settings ({PROJECT_SETTINGS} holds no settings): open it in Bambu Studio or OrcaSlicer and save it as a project (File > Save Project), not as an exported model"
             ));
         }
         let (application, version) = model_head(&mut zip)?;
@@ -3343,13 +3343,13 @@ pub(crate) mod tests {
     }
 
     /// #34951 review: print settings that parse as JSON but are not an object (`null`, a list, a
-    /// number, a string) hold no printer, filament or process settings, so the preset is refused as
-    /// one with none, saying how to save a project. Before, it was read, and an export wrote those
+    /// number, a string), or are an empty one, hold no printer, filament or process settings, so the
+    /// preset is refused as one with none, saying how to save a project. Before, it was read, and an export wrote those
     /// bytes as the project's settings. The same project with its own settings still reads.
     #[test]
     fn a_preset_whose_settings_are_not_an_object_is_refused() {
         let good = slicer_project(None);
-        for settings in ["null", "[]", "[1, 2]", "3", "\"layer_height\""] {
+        for settings in ["null", "[]", "[1, 2]", "3", "\"layer_height\"", "{}", " { } "] {
             let mut from = zip::ZipArchive::new(Cursor::new(good.as_slice())).unwrap();
             let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
             for i in 0..from.len() {
@@ -3364,7 +3364,7 @@ pub(crate) mod tests {
             let bytes = zip.finish().unwrap().into_inner();
             let err = SlicerProject::read(&bytes).unwrap_err().to_string();
             assert!(
-                err.contains("no print settings") && err.contains("not a settings object") && err.contains("File > Save Project"),
+                err.contains("no print settings") && err.contains("holds no settings") && err.contains("File > Save Project"),
                 "{settings}: {err}"
             );
         }
