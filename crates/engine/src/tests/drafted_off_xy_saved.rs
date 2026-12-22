@@ -104,8 +104,9 @@ fn an_extrusion_saved_flat_over_a_narrow_bump_by_0_69_0_is_said_and_rebuilds_wit
 /// top edge rounded 0.5, which 0.69.0 built because the wall was flat: 320 less the round's
 /// (1 - pi/4) 0.5^2 along 8. On the bump the round does not fit (0.69.0 refuses it too where it
 /// kept a bump). Opened now, the saved body is kept, round and all; the open says that the side
-/// follows its curve now and that the fillet can't be rebuilt, and why. The body kept takes more
-/// features: a 1 x 1 x 1 corner cut from it.
+/// follows its curve now and that the fillet can't be rebuilt, and why. The fillet stays in the
+/// timeline, suppressed, so no step of the design fails. The body kept takes more features: a
+/// 1 x 1 x 1 corner cut from it. Undone, the design as rebuilt has the fillet back with its error.
 #[test]
 fn a_fillet_on_a_bump_lost_by_0_69_0_is_kept_as_saved_and_said() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/extrude-spline-side-narrow-bump-filleted-0.69.0.sc");
@@ -121,8 +122,42 @@ fn a_fillet_on_a_bump_lost_by_0_69_0_is_kept_as_saved_and_said() {
     assert!(said.contains("Fillet1 can't be rebuilt in this version (") && said.contains("does not fit"), "{said}");
     assert!((volume(&mut opened) - saved).abs() < 1e-6, "kept as 0.69.0 saved it");
     assert_eq!(faces_of(&mut opened, "Body1", "cylinder"), 1, "with its round");
+    assert!(said.contains("so it is suppressed in the timeline"), "{said}");
+    assert!(opened.doc.features.iter().any(|f| f.name == "Fillet1" && f.suppressed), "the fillet's step is kept");
+    assert!(opened.model.results.iter().all(|r| r.error.is_none()), "no step fails: {:?}", opened.model.results);
     run(&mut opened, "solid.box", json!({"length": 1, "width": 1, "height": 1, "corner": [0, -4, 0]}));
     let tool = opened.model.state().bodies.iter().find(|b| b.name != "Body1").unwrap().name.clone();
     run(&mut opened, "solid.combine", json!({"target": "Body1", "tools": [tool], "operation": "cut"}));
     assert!((volume(&mut opened) - (saved - 1.0)).abs() < 1e-6, "the kept body takes a cut");
+    assert!(opened.model.results.iter().all(|r| r.error.is_none()), "after more work too: {:?}", opened.model.results);
+    for _ in 0..3 {
+        run(&mut opened, "edit.undo", json!({}));
+    }
+    let fillet = opened.doc.features.iter().find(|f| f.name == "Fillet1").unwrap();
+    assert!(!fillet.suppressed && opened.model.result(fillet.id).unwrap().error.is_some(), "the design as rebuilt");
+    assert!((volume(&mut opened) - 320.12).abs() < 1e-6, "with the bump");
+}
+
+/// `extrude-spline-side-narrow-bump-filleted-joined-0.69.0.sc`: the filleted design above, the end
+/// of its round chamfered 0.1 at x = 8, then joined to a 2 x 4 x 5 block, so the bumped body is not
+/// in the finished design by its name and the chamfer fails because the fillet does. Opened now,
+/// the joined body is kept as 0.69.0 saved it and both steps stay, suppressed: none fails.
+#[test]
+fn features_lost_with_a_bump_on_a_body_joined_later_are_suppressed_too() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/extrude-spline-side-narrow-bump-filleted-joined-0.69.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let volume = |s: &mut Session| body_volumes(s).into_iter().map(|(_, v)| v).sum::<f64>();
+    let saved = volume(&mut opened);
+    // The profile less its round, and the block; the chamfer takes a little more.
+    let unchamfered = 320.0 - (1.0 - PI / 4.0) * 0.25 * 8.0 + 40.0;
+    assert!(saved < unchamfered && saved > unchamfered - 0.1, "{saved} against {unchamfered}");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("The body as it was saved is kept"), "{said}");
+    for step in ["Fillet1", "Chamfer1"] {
+        assert!(said.contains(&format!("{step} can't be rebuilt in this version (")), "{said}");
+        assert!(opened.doc.features.iter().any(|f| f.name == step && f.suppressed), "{step} is kept, suppressed: {said}");
+    }
+    assert!(opened.model.results.iter().all(|r| r.error.is_none()), "no step fails: {:?}", opened.model.results);
+    assert!((volume(&mut opened) - saved).abs() < 1e-6, "kept as 0.69.0 saved it");
 }

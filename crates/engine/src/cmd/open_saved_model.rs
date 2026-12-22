@@ -588,27 +588,42 @@ pub(crate) fn keep_saved_model(s: &mut Session, saved: &SavedModel) -> Vec<Strin
     let Ok(saved_state) = saved.final_state() else { return Vec::new() };
     let rebuilt = s.model.state();
     let mut changes = differing(&saved_state, &rebuilt);
-    // A feature the saved model has built and the rebuild has not: said with its reason, and a
-    // body whose face changed shape under it is said to differ by that, not by its absence.
-    let mut broken: Vec<String> = Vec::new();
-    if !changes.is_empty()
-        && let Some((ids, before)) = saved.no_longer_building(&s.doc, &s.model)
-    {
-        if let Some(first) = ids.first() {
-            let now = s.model.state_before(*first);
-            for (body, why, _) in &mut changes {
-                if let Some(under) = before.body(&body.name).and_then(|then| difference(then, now.body(&body.name)))
-                    && [FOLLOWS_ITS_CURVE, CHANGED_SHAPE].iter().any(|what| under.starts_with(what))
-                {
-                    *why = Some(under);
-                }
+    // The features the saved model has built and the rebuild has not. A body whose face changed
+    // shape under one is said to differ by that, not by the feature's absence. That feature and
+    // those that fail after it are `lost` with it (feature, the bodies that show what it did):
+    // they are suppressed where those bodies are kept as saved.
+    let failing = if changes.is_empty() { Vec::new() } else { saved.no_longer_building(&s.doc, &s.model) };
+    let mut lost: Vec<(u64, Vec<String>)> = Vec::new();
+    for (id, before) in &failing {
+        let Some(before) = before else { continue };
+        let now = s.model.state_before(*id);
+        let mut bodies = Vec::new();
+        // A body joined to another later is not in the final model by its name.
+        let mut joined = false;
+        for then in &before.bodies {
+            let Some(under) = difference(then, now.body(&then.name)) else { continue };
+            let reshaped = [FOLLOWS_ITS_CURVE, CHANGED_SHAPE].iter().any(|what| under.starts_with(what));
+            if !reshaped && lost.is_empty() {
+                continue;
             }
+            let Some((_, why, _)) = changes.iter_mut().find(|(body, _, _)| body.name == then.name) else {
+                joined = true;
+                continue;
+            };
+            if reshaped && !lost.iter().any(|(_, earlier)| earlier.contains(&then.name)) {
+                *why = Some(under);
+            }
+            bodies.push(then.name.clone());
         }
-        for r in ids.iter().filter_map(|id| s.model.result(*id)) {
-            let error = r.error.as_deref().unwrap_or_default();
-            broken.push(format!("{} can't be rebuilt in this version ({error}). A body kept as it was saved still has it", r.name));
+        if joined || bodies.is_empty() && !lost.is_empty() {
+            bodies = changes.iter().map(|(body, _, _)| body.name.clone()).collect();
+        }
+        if !bodies.is_empty() {
+            lost.push((*id, bodies));
         }
     }
+    let errors: Vec<(u64, String, String)> =
+        failing.iter().filter_map(|(id, _)| s.model.result(*id)).map(|r| (r.id, r.name.clone(), r.error.clone().unwrap_or_default())).collect();
     // The press-in hardware of the sheets whose bodies match: said, and shown as rebuilt.
     let differing_bodies: Vec<&str> = changes.iter().map(|(body, _, _)| body.name.as_str()).collect();
     let hardware = hardware_differing(&saved_state, &rebuilt, &s.doc, &differing_bodies);
@@ -685,6 +700,13 @@ pub(crate) fn keep_saved_model(s: &mut Session, saved: &SavedModel) -> Vec<Strin
             s.refresh();
             return warnings;
         }
+        for (id, bodies) in &lost {
+            if bodies.iter().all(|body| kept.iter().any(|k| k.body == *body))
+                && let Some(f) = doc.feature_mut(*id)
+            {
+                f.suppressed = true;
+            }
+        }
         s.set_doc(doc);
         s.refresh();
         let now = s.model.state();
@@ -747,7 +769,11 @@ pub(crate) fn keep_saved_model(s: &mut Session, saved: &SavedModel) -> Vec<Strin
             k.body, k.why, k.base
         ));
     }
-    warnings.extend(broken);
+    for (id, name, error) in errors {
+        let suppressed = s.doc.feature(id).is_some_and(|f| f.suppressed);
+        let step = if suppressed { ", so it is suppressed in the timeline" } else { "" };
+        warnings.push(format!("{name} can't be rebuilt in this version ({error}){step}. A body kept as it was saved still has it"));
+    }
     warnings
 }
 

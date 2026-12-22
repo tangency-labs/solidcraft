@@ -1712,11 +1712,11 @@ impl SavedModel {
     }
 
     /// The features of `doc` that this model has built and that fail in `model`, the same design
-    /// evaluated by this build, with the state this model has just before the first of them
-    /// (#36318). None when there is none, or when that state was not kept.
+    /// evaluated by this build (#36318), in history order, each with the state this model has just
+    /// before it (`None` when that state was not kept).
     #[must_use]
-    pub fn no_longer_building(&self, doc: &Document, model: &Model) -> Option<(Vec<u64>, Arc<ModelState>)> {
-        let features = self.records.get("features")?.as_array()?;
+    pub fn no_longer_building(&self, doc: &Document, model: &Model) -> Vec<(u64, Option<Arc<ModelState>>)> {
+        let Some(features) = self.records.get("features").and_then(Json::as_array) else { return Vec::new() };
         let built = |r: &Json| r.get("skipped").and_then(Json::as_bool) == Some(false) && r.get("errored").and_then(Json::as_bool) != Some(true);
         let failing: Vec<(usize, u64)> = doc
             .features
@@ -1725,10 +1725,15 @@ impl SavedModel {
             .filter(|(i, f)| features.get(*i).is_some_and(built) && model.result(f.id).is_some_and(|r| r.error.is_some()))
             .map(|(i, f)| (i, f.id))
             .collect();
-        let before = features.get(..failing.first()?.0)?.iter().rev().find(|r| built(r))?;
-        let state = usize::try_from(before.get("state")?.as_u64()?).ok()?;
-        let state = self.states().ok()?.get(state)?.clone();
-        Some((failing.into_iter().map(|(_, id)| id).collect(), state))
+        if failing.is_empty() {
+            return Vec::new();
+        }
+        let states = self.states().unwrap_or_default();
+        let before = |at: usize| {
+            let last = features.get(..at)?.iter().rev().find(|r| built(r))?;
+            states.get(usize::try_from(last.get("state")?.as_u64()?).ok()?).cloned()
+        };
+        failing.into_iter().map(|(i, id)| (id, before(i))).collect()
     }
 
     /// This model with fewer states, for a design file without room for all of them (#3220): the
