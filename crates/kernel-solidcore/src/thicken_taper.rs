@@ -10,7 +10,7 @@
 //! it replaces, so the faces carry the names a constant Thicken gives them.
 
 use cad_geom::thickness_ramp::ThicknessRamp;
-use cad_geom::vec_geom::Vec3Geom as _;
+use cad_geom::vector::parallel_sense;
 use solidcore_record::{Plane, Vec3};
 use solidcraft_geom::PlaneGeom as _;
 
@@ -88,7 +88,8 @@ fn flat_sheet_plane(body: &Body) -> Result<Plane> {
             return Err(not_yet(format!("faces on different planes (faces 0 and {f})")));
         }
         // Faces apart from each other can face opposite ways; each would grow its own way.
-        if plane.normal().dot(other.normal()) < 0.0 {
+        // (The planes are parallel here, so any tolerance and zero that suit unit vectors do.)
+        if parallel_sense(plane.normal().into(), other.normal().into(), 1.0, 1e-24).1 == Some(true) {
             return Err(not_yet(format!("faces turned opposite ways (faces 0 and {f})")));
         }
     }

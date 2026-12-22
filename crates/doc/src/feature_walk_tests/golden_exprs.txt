@@ -659,11 +659,11 @@ thicken
   inputs:
     Thickness = thicken.thickness (Length)
   expressions: thicken.thickness
-thicken_taper
+thicken_varying
   inputs:
-    Thickness = thicken_taper.thickness (Length)
-    End thickness = thicken_taper.to_thickness (Length)
-  expressions: thicken_taper.thickness, thicken_taper.to_thickness
+    Thickness = thicken_varying.thickness (Length)
+    Size at next place = thicken_varying.next (Length)
+  expressions: thicken_varying.thickness, thicken_varying.next
 surface_extrude
   inputs:
     Distance = surface_extrude.distance (Length)

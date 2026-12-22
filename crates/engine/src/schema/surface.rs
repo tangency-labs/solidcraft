@@ -23,6 +23,7 @@ use super::check::{truncate, whole};
 use super::config::NameList;
 use super::features::FeatureResult;
 use super::motion::require;
+use super::sizes::{sizes, sizes_schema};
 use super::surface_boundary::message;
 use super::types::{
     AngleExpr, FeatureCommon, IdOrName, LengthExpr, OperationParam, PlaneParam, Point3, ProfilesParam, RailFitParam, SketchRef, TouchingParam,
@@ -207,33 +208,13 @@ pub struct ThickenParams {
     pub common: FeatureCommon,
 }
 
-/// Surface Thicken's `thickness` in its varying form (#34045), `{from, start, to, end}`: the form the
-/// surface tools share (#34041), with both points given, since a sheet has no ends of its own.
-/// `Err` with what is wrong, for the contract and the handler alike.
-pub(crate) fn varying_thickness(o: &serde_json::Map<String, Value>) -> Result<(), String> {
-    const KEYS: [&str; 4] = ["from", "start", "to", "end"];
-    if let Some(k) = o.keys().find(|k| !KEYS.contains(&k.as_str())) {
-        return Err(format!("a varying `thickness` takes `from`, `start`, `to` and `end`, not `{k}`"));
-    }
-    for k in KEYS {
-        let v = o.get(k).filter(|v| !v.is_null()).ok_or_else(|| format!("a varying `thickness` needs `{k}`"))?;
-        if matches!(k, "from" | "to") {
-            params::vec3(v).ok_or_else(|| format!("a varying `thickness`'s `{k}` must be a point [x, y, z]"))?;
-        } else {
-            params::expr(&json!({ "t": v }), "t").ok_or_else(|| format!("a varying `thickness`'s `{k}` {}", params::expr_problem(Some(v))))?;
-        }
-    }
-    if o.get("from").and_then(params::vec3) == o.get("to").and_then(params::vec3) {
-        return Err("a varying `thickness` needs `from` and `to` at two different points".into());
-    }
-    Ok(())
-}
-
-/// Surface Thicken's `thickness`: a length, or an object, the varying form ([`varying_thickness`]).
+/// Surface Thicken's `thickness`: a length, or an object, one that varies across the sheet ([`sizes`]).
 fn thicken_thickness<'de, D: Deserializer<'de>>(d: D) -> Result<Value, D::Error> {
     let v = Value::deserialize(d)?;
     match &v {
-        Value::Object(o) => varying_thickness(o).map_err(|m| D::Error::custom(whole(m)))?,
+        Value::Object(o) => {
+            sizes(o, solidcraft_doc::VARYING_THICKNESS_PLACES).map_err(|m| D::Error::custom(whole(format!("`thickness`: {m}"))))?;
+        }
         length => {
             LengthExpr::deserialize(length.clone()).map_err(D::Error::custom)?;
         }
@@ -243,19 +224,13 @@ fn thicken_thickness<'de, D: Deserializer<'de>>(d: D) -> Result<Value, D::Error>
 
 fn thicken_thickness_schema(generator: &mut SchemaGenerator) -> Schema {
     let length = generator.subschema_for::<LengthExpr>();
-    let point = point_schema(generator);
+    let varying = sizes_schema(
+        generator,
+        "A thickness that varies across the sheet: a size at each of two different places (world coordinates, in mm), changing evenly along the line through them and on at that rate past them. It must stay on one side of zero over the whole sheet. Flat sheets only for now.",
+    );
     json_schema!({
         "description": "How thick, along each surface's normal; negative: against it. One length, or one that varies across the sheet.",
-        "anyOf": [
-            length.clone(),
-            {
-                "type": "object",
-                "description": "A thickness that varies across the sheet: `start` at the point `from`, `end` at the point `to` (world coordinates, in mm), linear between along the line through them and on at that rate past them. It must stay on one side of zero over the whole sheet. Flat sheets only for now.",
-                "properties": {"from": point.clone(), "start": length.clone(), "to": point, "end": length},
-                "required": ["from", "start", "to", "end"],
-                "additionalProperties": false
-            }
-        ]
+        "anyOf": [length, varying]
     })
 }
 

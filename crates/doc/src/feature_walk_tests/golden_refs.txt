@@ -266,7 +266,7 @@ stitch
 thicken
   remap_refs: body_features[0], target_features[0]
   remap_bodies: bodies[0], targets[0]
-thicken_taper
+thicken_varying
   remap_bodies: bodies[0]
 surface_extrude
   sketches: [1]

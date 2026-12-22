@@ -1715,10 +1715,8 @@ surface.stitch .tolerance LengthExpr
 surface.sweep .path_edges<PathEdgePoints>[] Point3
 surface.sweep .profiles<Profiles>[].point Point2
 surface.thicken .thickness LengthExpr
-surface.thicken .thickness.end LengthExpr
-surface.thicken .thickness.from Point3
-surface.thicken .thickness.start LengthExpr
-surface.thicken .thickness.to Point3
+surface.thicken .thickness.sizes[].at Point3
+surface.thicken .thickness.sizes[].size LengthExpr
 surface.trim .keep Point3
 surface.trim .keep[] Point3
 surface.trim .keep_with Point3

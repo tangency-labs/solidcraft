@@ -31,8 +31,8 @@ enum K {
     ActiveTool,
     /// A point that places new geometry: into the active component's frame.
     Make,
-    /// Surface Thicken's `thickness` (#34045): a length, which stays, or `{from, start, to, end}`,
-    /// its points `from` and `to` each into the active component's frame, where the slab is made.
+    /// Surface Thicken's `thickness` (#34045): a length, which stays, or one that varies
+    /// (`schema::sizes`), each of its places into the active component's frame, where the slab is made.
     ThickenThickness,
     /// A point on the object an extrude or a revolve runs to or from: as `Make`, after a point
     /// on a part whose move is not captured goes from where the part is shown to where the design
@@ -270,7 +270,7 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
         // plane given by points.
         // Its tool face and curves it reads in its own component, as the whole trim was taken.
         "surface.trim" => &[("keep", Picks), ("keep_with", Picks), ("plane", Plane), ("tool", ActiveTool), ("curves", ActiveTool)],
-        // A Thicken makes its slab in the active component's frame: a varying thickness's points go there.
+        // A Thicken makes its slab in the active component's frame: a varying thickness's places go there.
         "surface.thicken" => &[("thickness", ThickenThickness)],
         // An extension grows its sheet in the sheet's own frame, as a trim cuts it (#32918): the
         // edges go there, and what it runs up to is read from there (`K::UpTo`).
@@ -877,21 +877,6 @@ impl Mapper<'_> {
         if let Some(turned) = o.get("direction").filter(|d| d.is_array() || d.is_object()).and_then(|d| self.local_dir(&frame, d)) {
             out.insert("direction".into(), turned);
             changed = true;
-        }
-        changed.then_some(Value::Object(out))
-    }
-
-    /// [`K::ThickenThickness`]: a varying thickness with its two points in the active component's frame.
-    fn thicken_thickness(&mut self, v: &Value) -> Option<Value> {
-        let frame = self.f.active;
-        let mut out = v.as_object()?.clone();
-        let mut changed = false;
-        for key in ["from", "to"] {
-            // `[x, y, z]` or `{x, y, z}`, as the command reads a point.
-            if let Some(mapped) = out.get(key).and_then(crate::params::vec3).and_then(|p| self.local_point(&frame, p)) {
-                out.insert(key.into(), mapped);
-                changed = true;
-            }
         }
         changed.then_some(Value::Object(out))
     }
@@ -2225,12 +2210,13 @@ fn map_local_with_input(
                 inner[key] = saved;
             }
         }
-        // A Thicken's varying thickness given back with both points as saved (`timeline.inspect`
-        // reports them in the feature's frame) stays there too, whatever its thicknesses, each point
-        // read as the command reads it, `[x, y, z]` or `{x, y, z}` (#34045).
-        if let (solidcraft_doc::FeatureKind::Thicken { taper: Some(saved), .. }, "surface.thicken") = (&feature.kind, cmd)
+        // A Thicken's varying thickness given back with every place as saved (`timeline.inspect`
+        // reports them in the feature's frame) stays there too, whatever its sizes, each place read
+        // as the command reads it, `[x, y, z]` or `{x, y, z}` (#34045).
+        if let (solidcraft_doc::FeatureKind::Thicken { varying: Some(saved), .. }, "surface.thicken") = (&feature.kind, cmd)
             && let Some(given) = params.get("params").and_then(|p| p.get("thickness"))
-            && [("from", saved.from.0), ("to", saved.to.0)].iter().all(|(key, at)| given.get(*key).and_then(crate::params::vec3) == Some(*at))
+            && let Some(places) = given.get("sizes").and_then(Value::as_array)
+            && places.iter().map(|place| place.get("at").and_then(crate::params::vec3)).eq(saved.points().into_iter().map(Some))
         {
             inner["thickness"] = given.clone();
         }
@@ -2546,7 +2532,10 @@ fn map_local_with_input(
                 // A new box's corner or centre went with its sizes.
                 Make if box_done => None,
                 Make => m.make(v),
-                ThickenThickness => m.thicken_thickness(v),
+                ThickenThickness => {
+                    let frame = m.f.active;
+                    crate::schema::sizes::map_places(v, &mut |at| m.local_point(&frame, crate::params::vec3(at)?))
+                }
                 Object if face_profile(obj) => m.object_point(v, true),
                 Object => m.object_point(v, false),
                 SheetPoints => m.sheet_points(v, body.as_deref()),
