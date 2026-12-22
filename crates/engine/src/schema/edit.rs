@@ -142,12 +142,18 @@ pub struct RedoResult {
     pub param_warnings: Vec<String>,
 }
 
-/// `edit.checkpoint` takes no parameters: it remembers the design, the active sketch and the
-/// undo history, to go back to with `edit.restore_checkpoint`. The last 16 are kept, the oldest
-/// dropped first.
-#[derive(Debug, Deserialize, JsonSchema)]
+/// `edit.checkpoint`: remembers the design, the active sketch and the undo history, to go back
+/// to with `edit.restore_checkpoint`. Ordinary user checkpoints keep the last 16 (oldest dropped
+/// first); `internal: true` takes a temporary internal checkpoint that does not count toward or
+/// evict the 16 user slots.
+#[derive(Debug, Default, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
-pub struct CheckpointParams {}
+pub struct CheckpointParams {
+    /// True to take an internal temporary checkpoint that does not count toward or evict the
+    /// user's 16 milestone slots. Default: false.
+    #[serde(default)]
+    pub internal: Option<bool>,
+}
 
 /// What `edit.checkpoint` and `edit.restore_checkpoint` return.
 #[derive(Debug, Serialize, JsonSchema)]
@@ -201,6 +207,10 @@ pub struct RestoreCheckpointParams {
     /// `forget`. Default: false.
     #[serde(default)]
     pub keep: Option<bool>,
+    /// If given, refuse the restore (without modifying the design) unless the active design's
+    /// current `document.revision` equals this value. Not with `forget`.
+    #[serde(default)]
+    pub expected_revision: Option<u64>,
 }
 
 // The timeline editing commands (#12547): `timeline.compute_all`, `delete`, `rename`,
@@ -611,6 +621,45 @@ pub struct TimelineDeleteResult {
     /// Later features that worked before and fail now. Absent when there are none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failing: Option<Vec<FailingFeature>>,
+    /// Joints and mates that solved before and cannot now (the face, edge or origin they hold went),
+    /// with why, as `joint.solve` lists them in `errors`. They stay in the design. Absent when there
+    /// are none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failing_joints: Option<Vec<super::joints::JointProblem>>,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// Show bodies kept as they were saved as this version of SolidCraft rebuilds them. When a design
+/// opens and a body comes out differently from the saved one, the saved one is kept by two features
+/// (`Remove <body>` and `<body> Saved Model`), and edits of earlier features do not show in it. This
+/// deletes the two, as one undo step.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct TimelineUseRebuiltParams {
+    /// The bodies, by name. Every body kept as it was saved when absent.
+    #[serde(default)]
+    #[schemars(length(min = 1))]
+    pub bodies: Option<Vec<String>>,
+}
+
+/// What `timeline.use_rebuilt` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct TimelineUseRebuiltResult {
+    /// The bodies shown as rebuilt now.
+    pub bodies: Vec<String>,
+    /// Saved bodies taken away with them, since the design no longer builds these.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub no_longer_built: Vec<String>,
+    /// Bodies that are still kept as they were saved.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub still_saved: Vec<String>,
+    /// The features that kept them as they were saved, deleted, by id.
+    pub deleted: Vec<u64>,
+    /// Later features that worked before and fail now. Absent when there are none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failing: Option<Vec<FailingFeature>>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -653,35 +702,25 @@ pub struct TimelineRenameResult {
     pub param_warnings: Vec<String>,
 }
 
-/// The keys `timeline.rollback` and `timeline.roll_to` share, for one handler reads both.
-/// `feature` is read first: when it is given, `position` is not read at all.
+/// The keys `timeline.rollback` and `timeline.roll_to` share, for one handler reads both. A call
+/// gives one of them, not both; a `null` `position` is not given, as the handler reads it.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct MarkerKeys {
-    /// Put the marker right after this feature, by id or name. When given, `position` is
-    /// ignored; `null` is refused.
+    /// Put the marker right after this feature, by id or name. Not with `position`; `null` is
+    /// refused.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "FeatureRef")]
     pub feature: Option<FeatureRef>,
-    /// How many features stay active, or "end". Default: end, also when `null`. Ignored when
-    /// `feature` is given.
+    /// How many features stay active, or "end". Default: end, also when `null`. A `position`
+    /// that is not `null` is refused with `feature`.
     #[serde(default, deserialize_with = "marker_position", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<MarkerPosition>")]
     pub position: Option<MarkerPosition>,
 }
 
-/// `value` as the marker commands' handler reads it: with `feature` given, `position` is not
-/// looked at.
-fn read_marker_keys<'de, D: Deserializer<'de>>(d: D) -> Result<MarkerKeys, D::Error> {
-    let mut value = Value::deserialize(d)?;
-    if let Value::Object(o) = &mut value
-        && o.contains_key("feature")
-    {
-        o.remove("position");
-    }
-    serde_path_to_error::deserialize(&value).map_err(|e| D::Error::custom(located(&e)))
-}
-
+/// The marker commands' parameters: [`MarkerKeys`], with `feature` and a `position` that is not
+/// `null` together refused first, as the handler does (#33913).
 macro_rules! marker_params {
     ($(#[$doc:meta])* $name:ident, $summary:literal) => {
         $(#[$doc])*
@@ -690,7 +729,12 @@ macro_rules! marker_params {
 
         impl<'de> Deserialize<'de> for $name {
             fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-                read_marker_keys(d).map($name)
+                let value = Value::deserialize(d)?;
+                let given = |key: &str| value.get(key).is_some_and(|v| !v.is_null());
+                if given("feature") && given("position") {
+                    return Err(D::Error::custom(whole("give `feature` or `position`, not both")));
+                }
+                serde_path_to_error::deserialize(&value).map($name).map_err(|e| D::Error::custom(located(&e)))
             }
         }
 
@@ -701,6 +745,7 @@ macro_rules! marker_params {
             fn json_schema(generator: &mut SchemaGenerator) -> Schema {
                 let mut schema = MarkerKeys::json_schema(generator);
                 schema.insert("description".into(), $summary.into());
+                schema.insert("not".into(), json!({"required": ["feature", "position"], "properties": {"position": {"not": {"type": "null"}}}}));
                 schema
             }
         }
@@ -868,6 +913,11 @@ pub struct TimelineEditResult {
     /// Features that worked before the edit and now fail. Absent when there are none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub failing: Vec<FailingFeature>,
+    /// That a loft saved leaning off its guide rails follows them after this edit, or that a
+    /// reduced fillet, kept at the radius an older version saved it with, gets the size this
+    /// version builds. Absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -1594,8 +1644,10 @@ pub struct TimelineGroupRenamed {
 }
 
 /// Move features, joints and folders into a timeline folder, or to the top level. They leave the
-/// folders they were in, and each folder must still hold one unbroken run of features. Give at
-/// least one of `features`, `joints` and `groups`. One undo step.
+/// folders they were in, and each folder must still hold one unbroken run of features. Features
+/// moved to the top level from the middle of a folder go right after that folder; refused when a
+/// feature that worked would fail there, or when an active one would end up behind the history
+/// marker. Give at least one of `features`, `joints` and `groups`. One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = move_needs_an_item)]
 pub struct TimelineMoveToGroupParams {
@@ -1878,7 +1930,9 @@ pub struct TimelineRedefined {
     /// What the feature's command noticed building it. Absent when there is nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
-    /// With `rolled_back`: that the feature is not built, and what to do about it.
+    /// With `rolled_back`: that the feature is not built, and what to do about it. Also that a
+    /// loft saved leaning off its guide rails follows them after this edit, or a reduced fillet,
+    /// kept at the radius an older version saved it with, gets the size this version builds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
     /// An Endplate Connector's picked ends that don't fit it (by their place in `faces`), and why.
@@ -2020,11 +2074,12 @@ mod tests {
         assert_keys(input_schema_for::<DialogOkParams>(), &[]);
         assert_keys(input_schema_for::<UndoParams>(), &[]);
         assert_keys(input_schema_for::<RedoParams>(), &[]);
-        assert_keys(input_schema_for::<CheckpointParams>(), &[]);
-        assert_keys(input_schema_for::<RestoreCheckpointParams>(), &["checkpoint", "forget", "keep"]);
+        assert_keys(input_schema_for::<CheckpointParams>(), &["internal"]);
+        assert_keys(input_schema_for::<RestoreCheckpointParams>(), &["checkpoint", "expected_revision", "forget", "keep"]);
         assert_keys(input_schema_for::<TimelineComputeAllParams>(), &[]);
         assert_keys(input_schema_for::<TimelineDeleteParams>(), &["feature", "features", "groups"]);
         assert_keys(input_schema_for::<TimelineRenameParams>(), &["feature", "name"]);
+        assert_keys(input_schema_for::<super::TimelineUseRebuiltParams>(), &["bodies"]);
         assert_keys(input_schema_for::<TimelineRollbackParams>(), &["feature", "position"]);
         assert_keys(input_schema_for::<TimelineRollToParams>(), &["feature", "position"]);
         assert_keys(input_schema_for::<TimelineStepParams>(), &[]);
@@ -2342,8 +2397,8 @@ mod tests {
         assert_eq!(r["deleted_with_it"], json!(["Pad"]), "{r}");
         matches(output_schema_for::<TimelineDependentsResult>(), "timeline.dependents", &r);
 
-        // The marker: a count, a count as text, the end in any case, null, a feature (which
-        // makes `position` unread, whatever it holds).
+        // The marker: a count, a count as text, the end in any case, null, a feature (with a
+        // `null` `position`, which is not given).
         for cmd in ["timeline.rollback", "timeline.roll_to"] {
             for p in [
                 json!({"position": 1}),
@@ -2352,9 +2407,6 @@ mod tests {
                 json!({"position": null}),
                 json!({}),
                 json!({"feature": "Base"}),
-                json!({"feature": 1, "position": true}),
-                json!({"feature": "Base", "position": "start"}),
-                json!({"feature": "Base", "position": -4}),
                 json!({"feature": "Base", "position": null}),
             ] {
                 let r = run(cmd, p.clone());
@@ -2362,7 +2414,6 @@ mod tests {
                 matches(output_schema_for::<TimelineMarkerResult>(), cmd, &r);
             }
         }
-        assert_eq!(run("timeline.roll_to", json!({"feature": "Base", "position": 7}))["marker"], 1);
 
         // Suppress: one feature, a list, a single name as `features`, null keys read as absent, folders.
         for (p, shape) in [
@@ -2464,8 +2515,7 @@ mod tests {
         // A key a handler doesn't read in this case may hold anything.
         for (id, p) in [
             ("timeline.inspect", json!({"group": 1, "feature": {"anything": [1]}})),
-            ("timeline.rollback", json!({"feature": 1, "position": {"anything": true}})),
-            ("timeline.roll_to", json!({"feature": "Base", "position": [1, 2]})),
+            ("timeline.rollback", json!({"feature": 1, "position": null})),
             ("timeline.suppress", json!({"feature": null, "features": null, "groups": [1], "suppressed": null})),
             ("timeline.delete", json!({"features": null, "groups": [1]})),
             ("timeline.rollback", json!({"position": null})),
@@ -2489,6 +2539,8 @@ mod tests {
             ("timeline.inspect", json!({"features": vec![1; 10_001]}), "too many features"),
             ("timeline.inspect", json!({"features": "all", "group": 1}), "give `features` alone, without `feature` or `group`"),
             ("timeline.rollback", json!({"feature": null, "position": 1}), "`feature` must be an id or name"),
+            ("timeline.rollback", json!({"feature": 1, "position": {"anything": true}}), "give `feature` or `position`, not both"),
+            ("timeline.roll_to", json!({"feature": "Base", "position": [1, 2]}), "give `feature` or `position`, not both"),
             ("timeline.roll_to", json!({"position": "x"}), "`position` must be a number of features to keep active, or \"end\""),
             ("timeline.delete", json!({"feature": null}), "`feature` must be an id or name"),
             ("timeline.delete", json!({"groups": null}), "`groups` must be a list of timeline folder ids"),
@@ -2638,13 +2690,8 @@ mod tests {
     /// either is deliberate.
     #[test]
     fn unread_keys_pass_the_check_but_not_the_schema() {
-        for (id, p) in [
-            ("timeline.inspect", json!({"group": 1, "feature": true})),
-            ("timeline.rollback", json!({"feature": 1, "position": true})),
-            ("timeline.roll_to", json!({"feature": 1, "position": [1]})),
-        ] {
-            assert_eq!(issues(id, p.clone()), Vec::<String>::new(), "{id} {p}");
-        }
+        let p = json!({"group": 1, "feature": true});
+        assert_eq!(issues("timeline.inspect", p.clone()), Vec::<String>::new(), "{p}");
         let schema = input_schema_for::<TimelineInspectParams>();
         assert!(!conforms(schema.as_value(), schema.as_value(), &json!({"group": 1, "feature": true})));
     }
