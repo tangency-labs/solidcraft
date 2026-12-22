@@ -447,6 +447,26 @@ fn face_edges(b: &Brep, f: FaceId) -> Result<Vec<EdgeId>> {
     crate::topology::face::p4::edges(b, f, None, false, None)
 }
 
+/// (not in the fork, tangency-labs/solidcraft#36575) Whether exactly one of the two faces at `e`
+/// lies on an analytic surface: beside it, a split the take-off's extension left is a B-spline.
+///
+/// # Errors
+///
+/// Those of the topology and surface queries.
+fn is_analytic_beside_spline(b: &Brep, e: EdgeId) -> Result<bool> {
+    let faces = edge::faces(b, e, None)?;
+    let [f0, f1] = faces.as_slice() else {
+        return Ok(false);
+    };
+    let (Some(s0), Some(s1)) = (
+        crate::topology::face::p2::surface(b, *f0)?,
+        crate::topology::face::p2::surface(b, *f1)?,
+    ) else {
+        return Ok(false);
+    };
+    Ok(s0.is_analytic()? != s1.is_analytic()?)
+}
+
 /// (not in the fork, #22810) One contact line of `blend` from `pieces`, the outer-loop edges
 /// `IdentifyFillet` found on one of its rails: the first piece, standing for them all, when
 /// it is the only one, or when every piece has the same face across and the pieces join one
@@ -4163,23 +4183,36 @@ impl OffsetFacesExecutive {
                     refused,
                 ));
             }
-            // the extended faces were split where the blends had been: join them again.
-            // Not upstream (tangency-labs/solidcore#3752): a face's extension is a B-spline
-            // on its analytic surface, which comes back as that analytic only when its net has
-            // the analytic's own parameters. A cone an earlier offset rebuilt does not, so its
-            // extension stays a B-spline beside the cone face: every edge let go here is a
-            // split of one surface, and the analytic face covers the spline
-            // (`remove_splits_of_one_surface`). That call also takes out a split between two
-            // pieces of one cone, torus or surface of revolution across their sweeps
-            // (`remove_splits_of_one_sweep`): only the take-off's splits can go, because every
-            // edge from before it has MARK_BEFORE and is kept.
+            // the extended faces were split where the blends had been: join them again. Every
+            // edge from before the take-off has MARK_BEFORE and is kept.
             let mut keep = Vec::new();
             for e in crate::topology::brep::p1::edges(b, None)? {
                 if FollowedBlendMark::has(b, Some(EntityRef::Edge(e)), MARK_BEFORE) {
                     keep.push(e);
                 }
             }
-            remove_splits_of_one_surface(k, b, Some(&keep), None)?;
+            remove_topological_edges_and_vertices(k, b, Some(&keep), None)?;
+            // Not upstream (tangency-labs/solidcore#3752): a face's extension is a B-spline
+            // on its analytic surface, which comes back as that analytic only when its net has
+            // the analytic's own parameters. A cone an earlier offset rebuilt does not, so its
+            // extension stays a B-spline beside the cone face, and the join above leaves the
+            // edge between them: that edge is a split of one surface, and the analytic face
+            // covers the spline (`remove_splits_of_one_surface`). Only such edges are let go
+            // there: it also joins two analytic faces across their sweeps and turns a whole
+            // cylinder's seam round, which changes a wall that is whole already
+            // (tangency-labs/solidcraft#36575).
+            let mut kept = Vec::new();
+            let mut split = false;
+            for e in crate::topology::brep::p1::edges(b, None)? {
+                if !keep.contains(&e) && is_analytic_beside_spline(b, e)? {
+                    split = true;
+                } else {
+                    kept.push(e);
+                }
+            }
+            if split {
+                remove_splits_of_one_surface(k, b, Some(&kept), None)?;
+            }
             b.refresh_cached_topology();
             // as SmApiRemoveFillet's defeature: the rebuilt body valid, and taken in afresh
             let valid = {
