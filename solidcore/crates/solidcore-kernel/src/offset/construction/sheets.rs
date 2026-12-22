@@ -7781,8 +7781,9 @@ mod tests {
         let k = Kernel::default();
         let folds = |r: &Regularity| matches!(r, Regularity::Folds { .. });
         let mut only_in_full = Vec::new();
-        for halvings in 0..=44 {
-            let w = 0.5_f64.powi(halvings);
+        // of 0 to 44 halvings the two differ at the last only, towards the bend
+        for halvings in [0, 44] {
+            let w = det::powi(0.5, halvings);
             // the strip's two rows, then the patch's from its far side to the corner's
             let net: Vec<Vec<CPoint>> = (0..5)
                 .map(|row| {
@@ -7815,16 +7816,13 @@ mod tests {
                     Regularity::NotCertified if folds(&full) => only_in_full.push((halvings, d)),
                     Regularity::NotCertified => {}
                     Regularity::Folds { .. } => {
-                        assert!(folds(&full), "2^-{halvings} d {d}: {full:?}")
+                        assert!(folds(&full), "2^-{halvings} d {d}: {full:?}");
                     }
                     Regularity::Regular => assert_eq!(full, Regularity::Regular),
                 }
             }
         }
-        assert!(
-            !only_in_full.is_empty(),
-            "the short search named every fold"
-        );
+        assert_eq!(only_in_full, [(44, -3.0)]);
     }
 
     /// #3447 review (bherbruck): a patch one parameter step wide in v whose offset is regular
