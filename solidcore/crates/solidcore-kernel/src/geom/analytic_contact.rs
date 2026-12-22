@@ -13,6 +13,9 @@
 //! direction it reads, so a normal or axis of any nonzero length gives the same answer as its
 //! unit vector.
 //!
+//! A radius is a length: the caller gives it zero or positive. Its sign is not checked, and the
+//! polynomials read it as it stands, so a negative one swaps `s` and `t` below.
+//!
 //! The polynomials, with `w` the vector between the two origins or centres and `s = r1 + r2`,
 //! `t = r1 - r2`:
 //! - spheres: `|w|^2 - s^2` (apart, touching, or overlapping) and `|w|^2 - t^2` (crossing,
@@ -191,11 +194,19 @@ fn plane_sphere_exact(origin: Vec3, normal: Vec3, centre: Vec3, radius: f64) -> 
 
 /// How the planes through `o1` and `o2` with normals `n1` and `n2` (nonzero, any length) meet:
 /// [`Contact::Crossing`], [`Contact::Apart`] (parallel) or [`Contact::Same`]. `None` for a zero
-/// normal or an input outside the window (a NaN normal included, which the cross product alone
-/// could call crossing).
+/// normal or an input outside the window (a NaN normal or origin included, which the cross
+/// product alone could call crossing).
 #[must_use]
 pub fn plane_plane(o1: Vec3, n1: Vec3, o2: Vec3, n2: Vec3) -> Option<Contact> {
-    if !(nonzero(n1) && nonzero(n2) && vec_in_window(n1) && vec_in_window(n2)) {
+    let (wx, wy, wz) = (o2.x - o1.x, o2.y - o1.y, o2.z - o1.z);
+    if !(nonzero(n1)
+        && nonzero(n2)
+        && vec_in_window(n1)
+        && vec_in_window(n2)
+        && in_window(wx)
+        && in_window(wy)
+        && in_window(wz))
+    {
         return None;
     }
     if !parallel(n1, n2)? {
@@ -219,7 +230,20 @@ pub fn plane_cylinder(
     axis: Vec3,
     radius: f64,
 ) -> Option<Contact> {
-    if !(nonzero(normal) && nonzero(axis)) {
+    let (dx, dy, dz) = (
+        axis_origin.x - origin.x,
+        axis_origin.y - origin.y,
+        axis_origin.z - origin.z,
+    );
+    if !(nonzero(normal)
+        && nonzero(axis)
+        && vec_in_window(normal)
+        && vec_in_window(axis)
+        && in_window(dx)
+        && in_window(dy)
+        && in_window(dz)
+        && in_window(radius))
+    {
         return None;
     }
     if plane_side(axis, Vec3::ZERO, normal)? != Ordering::Equal {

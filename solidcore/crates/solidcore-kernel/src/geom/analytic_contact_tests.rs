@@ -95,6 +95,30 @@ fn planes_a_millionth_apart_in_slope_or_offset_are_not_one_plane() {
         plane_plane(Vec3::ZERO, v(f64::INFINITY, 0.0, 1.0), Vec3::ZERO, y),
         None
     );
+    // and so is an origin, for normals that cross whatever the origins are
+    for bad in [f64::NAN, f64::INFINITY] {
+        assert_eq!(plane_plane(v(bad, 0.0, 0.0), z, Vec3::ZERO, y), None);
+        assert_eq!(plane_plane(Vec3::ZERO, z, v(0.0, 0.0, bad), y), None);
+    }
+    assert_eq!(
+        plane_plane(Vec3::ZERO, z, v(3.0, 4.0, 5.0), y),
+        Some(Crossing)
+    );
+}
+
+#[test]
+fn a_plane_across_a_cylinder_s_axis_answers_none_for_a_bad_origin_or_radius() {
+    let z = v(0.0, 0.0, 1.0);
+    let o = Vec3::ZERO;
+    assert_eq!(
+        plane_cylinder(o, z, v(3.0, 4.0, 5.0), z, 2.0),
+        Some(Crossing)
+    );
+    for bad in [f64::NAN, f64::INFINITY] {
+        assert_eq!(plane_cylinder(o, z, o, z, bad), None);
+        assert_eq!(plane_cylinder(v(bad, 0.0, 0.0), z, o, z, 2.0), None);
+        assert_eq!(plane_cylinder(o, z, v(0.0, bad, 0.0), z, 2.0), None);
+    }
 }
 
 #[test]
