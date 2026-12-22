@@ -2300,6 +2300,7 @@ mod primitive_points;
 mod rim_blend_past_the_side_saved;
 mod rim_cut;
 mod robustness;
+mod round_over_two_holes_saved;
 mod rounded_loft_face;
 mod sphere_lens;
 mod spiral_join;
