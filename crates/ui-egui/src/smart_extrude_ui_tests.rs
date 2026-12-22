@@ -576,16 +576,21 @@ fn type_sides(h: &mut Harness, sides: [&str; 3]) {
 
 /// Two Sides: a sign that turns a side over, or an offset that carries To Object 2's end over the
 /// sketch, decides the operation again. The Cut chosen for the second side into the box does not
-/// stay on an extrude that is wholly above it.
+/// stay on an extrude that is wholly above it: that one touches nothing, so it is a New Body.
 #[test]
-fn two_sides_turned_away_from_the_box_join_again() {
+fn two_sides_turned_away_from_the_box_stop_cutting() {
+    const NEW: usize = 0;
     let mut h = box_with_top_extrude(false);
     choose(&mut h, "Direction", "Two Sides");
-    for (distance, distance2, op) in
-        [("10 mm", "5 mm", CUT), ("10 mm", "-15 mm", JOIN), ("-5 mm", "-15 mm", CUT), ("10 mm", "-15 mm", JOIN), ("10 mm", "5 mm", CUT)]
+    let mut wrong = Vec::new();
+    for (distance, distance2, expected) in
+        [("10 mm", "5 mm", CUT), ("10 mm", "-15 mm", NEW), ("-5 mm", "-15 mm", CUT), ("10 mm", "-15 mm", NEW), ("10 mm", "5 mm", CUT)]
     {
         type_sides(&mut h, [distance, distance2, ""]);
-        assert_eq!(settled(&mut h).1, op, "{distance} and {distance2}");
+        let op = settled(&mut h).1;
+        if op != expected {
+            wrong.push(format!("{distance} and {distance2}: {op}, expected {expected}"));
+        }
     }
 
     let d = h.app.dialog.as_mut().unwrap();
@@ -594,10 +599,14 @@ fn two_sides_turned_away_from_the_box_join_again() {
     d.inputs.iter_mut().find(|i| i.label == crate::dialogs::TO_OBJECT2).unwrap().items = vec![underside];
     // The box's underside is 10 mm below the sketch: an offset of -2 mm ends 8 mm below it and one
     // of -25 mm 15 mm above it.
-    for (offset, op) in [("", CUT), ("-2 mm", CUT), ("-25 mm", JOIN), ("-2 mm", CUT)] {
+    for (offset, expected) in [("", CUT), ("-2 mm", CUT), ("-25 mm", NEW), ("-2 mm", CUT)] {
         type_sides(&mut h, ["10 mm", "5 mm", offset]);
-        assert_eq!(settled(&mut h).1, op, "To Object 2 with offset {offset:?}");
+        let op = settled(&mut h).1;
+        if op != expected {
+            wrong.push(format!("To Object 2 with offset {offset:?}: {op}, expected {expected}"));
+        }
     }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 /// An Operation chosen by hand stays through every later change.
