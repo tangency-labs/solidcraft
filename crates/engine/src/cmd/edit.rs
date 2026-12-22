@@ -91,9 +91,22 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&UNDO_CONTRACT)
         .output(crate::schema::output_schema_for::<crate::schema::edit::UndoResult>)
         .params(
-            "no parameters → undone: the undo history's label of the step taken back; undone_steps?: how many commands that one step took back, \
-             when it grouped more than one. Takes back the latest step of the drawing open when it has focus, otherwise of the model; with a sketch \
-             of the model open and nothing done in it, closes the sketch instead (undone: Edit Sketch). Refused with nothing to undo",
+            "steps?: integer (1 by default) → undone: the undo history's label of the last step taken back; undone_steps?: how many commands those \
+             steps took back in total, when that is more than one. Takes back that many latest steps of the drawing open when it has focus, \
+             otherwise of the model (more than the history holds takes back everything there is); with a sketch of the model open and nothing done \
+             in it, closes the sketch instead (undone: Edit Sketch). Refused with nothing to undo",
+        ),
+    CommandSpec::new("edit.undo_list", "Undo List", crate::checked!("edit.undo_list", undo_list))
+        .any_part()
+        .icon("undo")
+        .noundo()
+        .read_only()
+        .contract(&UNDO_LIST_CONTRACT)
+        .output(crate::schema::output_schema_for::<crate::schema::edit::UndoListResult>)
+        .params(
+            "no parameters → steps: the undo history's steps of the drawing open when it has focus, otherwise of the model, newest first, each with \
+             its label and how many commands it took back (steps); position: how many steps deep from the newest the design is. Read-only: it \
+             changes nothing",
         ),
     CommandSpec::new("edit.redo", "Redo", crate::checked!("edit.redo", redo))
         .any_part()
@@ -420,6 +433,7 @@ fn play(_s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 const UNDO_CONTRACT: crate::schema::TypedContract<crate::schema::edit::UndoParams> = crate::schema::TypedContract::new();
+const UNDO_LIST_CONTRACT: crate::schema::TypedContract<crate::schema::edit::UndoListParams> = crate::schema::TypedContract::new();
 const REDO_CONTRACT: crate::schema::TypedContract<crate::schema::edit::RedoParams> = crate::schema::TypedContract::new();
 const CHECKPOINT_CONTRACT: crate::schema::TypedContract<crate::schema::edit::CheckpointParams> = crate::schema::TypedContract::new();
 const RESTORE_CHECKPOINT_CONTRACT: crate::schema::TypedContract<crate::schema::edit::RestoreCheckpointParams> = crate::schema::TypedContract::new();
@@ -444,7 +458,12 @@ fn sketch_edit_untouched(s: &Session) -> bool {
         }
 }
 
-fn undo(s: &mut Session, _p: &Value) -> Result<Value> {
+fn undo(s: &mut Session, p: &Value) -> Result<Value> {
+    let request: crate::schema::edit::UndoParams = serde_json::from_value(p.clone()).map_err(|e| bad("edit.undo", e.to_string()))?;
+    let want = request.steps.unwrap_or(1);
+    if want == 0 {
+        return Err(bad("edit.undo", "`steps` must be at least 1"));
+    }
     // Edit Sketch adds no undo step, so with nothing done in the sketch, Undo would go on to the
     // step before it and take the last feature back (#29572): it closes the editing instead.
     if sketch_edit_untouched(s) {
@@ -453,15 +472,36 @@ fn undo(s: &mut Session, _p: &Value) -> Result<Value> {
         s.refresh();
         return reply("edit.undo", crate::schema::edit::UndoResult { undone: "Edit Sketch".into(), undone_steps: None, param_warnings: Vec::new() });
     }
-    let at = latest(&s.undo, s.history_part()).ok_or_else(|| nothing(s, "undo"))?;
-    let prev = s.undo.get(at).cloned().ok_or_else(|| nothing(s, "undo"))?;
-    let steps = prev.steps;
-    let now = go_to(s, prev, "edit.undo")?;
-    s.undo.remove(at);
-    let label = now.label.clone();
-    s.redo.push(now);
-    s.trim_step_evaluations();
-    reply("edit.undo", crate::schema::edit::UndoResult { undone: label, undone_steps: (steps > 1).then_some(steps), param_warnings: Vec::new() })
+    // More than the history holds takes back everything there is: stop at the first part with
+    // nothing left to undo.
+    let mut label = None;
+    let mut total = 0;
+    for _ in 0..want {
+        let Some(at) = latest(&s.undo, s.history_part()) else { break };
+        let prev = s.undo.get(at).cloned().ok_or_else(|| nothing(s, "undo"))?;
+        let steps = prev.steps;
+        let now = go_to(s, prev, "edit.undo")?;
+        s.undo.remove(at);
+        label = Some(now.label.clone());
+        total += steps;
+        s.redo.push(now);
+        s.trim_step_evaluations();
+    }
+    let Some(label) = label else { return Err(nothing(s, "undo")) };
+    reply("edit.undo", crate::schema::edit::UndoResult { undone: label, undone_steps: (total > 1).then_some(total), param_warnings: Vec::new() })
+}
+
+fn undo_list(s: &mut Session, _p: &Value) -> Result<Value> {
+    let part = s.history_part();
+    let steps: Vec<_> = s
+        .undo
+        .iter()
+        .filter(|step| step.part == part)
+        .rev()
+        .map(|step| crate::schema::edit::UndoStep { label: step.label.clone(), steps: step.steps })
+        .collect();
+    let position = steps.len();
+    reply("edit.undo_list", crate::schema::edit::UndoListResult { steps, position, param_warnings: Vec::new() })
 }
 
 fn redo(s: &mut Session, _p: &Value) -> Result<Value> {

@@ -103,10 +103,46 @@ pub struct TimelinePlayResult {
     pub action: PlaybackAction,
 }
 
-/// `edit.undo` takes no parameters: it takes back the last step of the undo history.
+/// What `edit.undo` takes: how many steps of the undo history to take back.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
-pub struct UndoParams {}
+pub struct UndoParams {
+    /// How many steps to take back at once (1 by default: the latest one). More than the history
+    /// holds takes back everything there is; 0 is refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1))]
+    pub steps: Option<usize>,
+}
+
+/// `edit.undo_list` takes no parameters: it lists the undo history.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct UndoListParams {}
+
+/// One step of `edit.undo_list`'s reply: a step of the undo history.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct UndoStep {
+    /// The name of the step, as the undo history labels it.
+    pub label: String,
+    /// How many commands this step took back, when it grouped more than one (an agent chat
+    /// message's changes, grouped when the message ended or the tab changed; Move/Copy); 1 when
+    /// it is one command's own.
+    pub steps: usize,
+}
+
+/// What `edit.undo_list` returns. The steps are listed newest first, so `steps[0]` is what the
+/// next `edit.undo` takes back.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct UndoListResult {
+    /// The undo history's steps, newest first.
+    pub steps: Vec<UndoStep>,
+    /// How many steps deep from the newest the design is, that is, how many `edit.undo` calls it
+    /// takes to go back through every step listed.
+    pub position: usize,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
 
 /// What `edit.undo` returns. With nothing to undo it is refused.
 #[derive(Debug, Serialize, JsonSchema)]
@@ -1982,7 +2018,7 @@ mod tests {
         SetFields, TimelineComputeAllParams, TimelineComputeAllResult, TimelineDeleteParams, TimelineDeleteResult, TimelineDependentsParams,
         TimelineDependentsResult, TimelineEditParams, TimelineEditResult, TimelineInspectParams, TimelineInspectResult, TimelineMarkerResult,
         TimelineRenameParams, TimelineRenameResult, TimelineRollToParams, TimelineRollbackParams, TimelineStepParams, TimelineSuppressParams,
-        TimelineSuppressResult, ToggleVisibilityParams, UndoParams, UndoResult,
+        TimelineSuppressResult, ToggleVisibilityParams, UndoListParams, UndoParams, UndoResult,
     };
     use super::{
         TimelineGroupMade, TimelineGroupParams, TimelineGroupRenamed, TimelineMoveManyParams, TimelineMoveToGroupParams, TimelineMoved,
@@ -2039,7 +2075,8 @@ mod tests {
         assert_keys(input_schema_for::<PaletteParams>(), &[]);
         assert_keys(input_schema_for::<ToggleVisibilityParams>(), &[]);
         assert_keys(input_schema_for::<DialogOkParams>(), &[]);
-        assert_keys(input_schema_for::<UndoParams>(), &[]);
+        assert_keys(input_schema_for::<UndoParams>(), &["steps"]);
+        assert_keys(input_schema_for::<UndoListParams>(), &[]);
         assert_keys(input_schema_for::<RedoParams>(), &[]);
         assert_keys(input_schema_for::<CheckpointParams>(), &["internal"]);
         assert_keys(input_schema_for::<RestoreCheckpointParams>(), &["checkpoint", "expected_revision", "forget", "keep"]);
