@@ -4174,6 +4174,8 @@ pub enum FeatureKind {
     /// stops on grow to meet it too (#31077; else only their surfaces are extended for the cut).
     /// Law off edges between two faces (a solid's edges, a sheet's seams) makes the strip alone a
     /// new body and leaves `body` as it is (#35407); `face` picks the face it leaves.
+    /// Law takes several chains of edges, a strip for each; sharp corners of a chain as `corners`
+    /// says, the rulings along `direction` where it is set (#34043).
     SurfaceExtend {
         body: BodyName,
         edges: Vec<Position>,
@@ -4190,6 +4192,14 @@ pub enum FeatureKind {
         /// takes it; a boundary edge has only the one.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         face: Option<Position>,
+        /// Law mode only: how the strips meet at a sharp corner of their chain (#34043). Saved
+        /// only when round; designs saved before it are mitred.
+        #[serde(default, skip_serializing_if = "RuledCorners::is_mitre")]
+        corners: RuledCorners,
+        /// Law mode only: the direction the strips run along instead of at `angle` to the surface
+        /// (#34043), kept in the frame the edges are.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        direction: Option<Dir>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         up_to: Option<ExtendTo>,
         #[serde(default = "yes", skip_serializing_if = "is_yes")]

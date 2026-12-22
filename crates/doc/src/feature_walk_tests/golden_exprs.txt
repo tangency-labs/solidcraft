@@ -736,6 +736,10 @@ surface_extend_law
     Distance = extend.distance (Length)
     Angle = extend.law_angle (Angle)
   expressions: extend.distance, extend.law_angle
+surface_extend_law_direction
+  inputs:
+    Distance = extend.distance (Length)
+  expressions: extend.distance
 surface_ruled
   inputs:
     Distance = ruled.distance (Length)

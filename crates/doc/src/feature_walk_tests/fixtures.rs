@@ -437,6 +437,11 @@ pub(super) fn fixtures() -> Vec<(&'static str, Value)> {
                 "face": [1, 0, 0]}),
         ),
         (
+            "surface_extend_law_direction",
+            json!({"type": "surface_extend", "body": "B", "edges": [o], "distance": "extend.distance", "mode": "law", "corners": "round",
+                "direction": [0, 0, 1]}),
+        ),
+        (
             "surface_ruled",
             json!({"type": "surface_ruled", "body": "B", "edges": [o], "distance": "ruled.distance", "mode": "angle", "angle": "ruled.angle",
                 "direction": [0, 0, 1], "face": [1, 0, 0]}),

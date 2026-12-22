@@ -1924,6 +1924,13 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
         // An extension's kept reference face goes with the law mode only (#35407).
         if cmd == "surface.extend" && m.get("mode").and_then(Value::as_str) != Some("law") {
             m.remove("face");
+            m.remove("corners");
+            m.remove("direction");
+        }
+        // Its kept direction (#34043) stands instead of the angle: an angle put in drops it.
+        if cmd == "surface.extend" && m.contains_key("direction") {
+            let untouched = m.get("angle").and_then(Value::as_str).is_none_or(|a| a.trim() == EXTEND_ANGLE);
+            m.remove(if untouched { "angle" } else { "direction" });
         }
     }
     if matches!(k, Surf::SplitFace { .. }) {
@@ -2334,7 +2341,7 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
             }
             return Some((Kind::Surface(k), ins, extra));
         }
-        FeatureKind::SurfaceExtend { body, edges, face, up_to, neighbours, picks_on_bodies, .. } => {
+        FeatureKind::SurfaceExtend { body, edges, face, corners, direction, up_to, neighbours, picks_on_bodies, .. } => {
             // The dialog edits the edges, the distance or the plane, face or body they go up to, the
             // continuity, and a law extension with its angle; the rest is kept as it was.
             let mut extra = Map::new();
@@ -2348,6 +2355,14 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
             // its edges are; dropped with the law mode (`commands`).
             if let Some(p) = face {
                 extra.insert("face".into(), pt(solidcraft_engine::doc::apply_point(&saved(body.as_ref()), p.0)));
+            }
+            // Round corners and a fixed direction (#34043) have no row in the window either: kept
+            // the same way.
+            if *corners == RuledCorners::Round {
+                extra.insert("corners".into(), json!("round"));
+            }
+            if let Some(d) = direction {
+                extra.insert("direction".into(), pt(solidcraft_engine::doc::apply_vector(&saved(body.as_ref()), d.0)));
             }
             // The plane, face or body shows in the To Object input; one that can't be picked here is
             // kept as stored.

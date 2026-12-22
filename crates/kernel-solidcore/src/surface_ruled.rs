@@ -92,8 +92,21 @@ pub fn ruled_surface_with(body: &Body, at: &[Vec3], r: &Ruled, handles: &[Option
 /// [`solidcore_ops::ruled_strip::MAX_HALVINGS`] rounds (what is left is refused). Strips that
 /// fold over themselves are refused ([`planned`]). The law extension's strip (Surface › Extend);
 /// Ruled Surface keeps its own far curves (and its saved handles).
-pub(crate) fn ruled_surface_close(body: &Body, at: &[Vec3], r: &Ruled, tol: f64) -> Result<Body> {
-    built(body, r, planned(body, at, r, &[], Some(tol))?)
+///
+/// `beside`: how many picked edges lie beside each face, for a chain that is one of several
+/// picked together, so that the face its strip leaves by default is the one beside the most
+/// edges of them all; `None` counts the chain's own.
+pub(crate) fn ruled_surface_close(body: &Body, at: &[Vec3], r: &Ruled, tol: f64, beside: Option<&HashMap<usize, usize>>) -> Result<Body> {
+    built(body, r, planned(body, at, r, &[], Some(Close { tol, beside }))?)
+}
+
+/// What [`ruled_surface_close`] asks of [`planned`].
+#[derive(Clone, Copy)]
+struct Close<'a> {
+    /// How near its rulings' ends a free strip's far curve passes.
+    tol: f64,
+    /// The picked edges beside each face, of every chain picked; `None`: this chain's.
+    beside: Option<&'a HashMap<usize, usize>>,
 }
 
 /// The ruled surface of `plan` (strips, joints and corner faces) as one surface body.
@@ -155,10 +168,10 @@ fn built(body: &Body, r: &Ruled, plan: Plan) -> Result<Body> {
 }
 
 /// The chain picked by `at`, each edge's rulings read, and its strips with their far edges (the
-/// free ones solved with `handles` given; see [`ruled_surface_with`]). With `refine` (a
-/// tolerance) the free strips' far curves are solved as [`ruled_surface_close`] solves them, and
-/// a strip that folds is refused.
-fn planned(body: &Body, at: &[Vec3], r: &Ruled, handles: &[Option<Vec<Vec3>>], refine: Option<f64>) -> Result<Plan> {
+/// free ones solved with `handles` given; see [`ruled_surface_with`]). With `refine` the free
+/// strips' far curves are solved as [`ruled_surface_close`] solves them, and a strip that folds
+/// is refused.
+fn planned(body: &Body, at: &[Vec3], r: &Ruled, handles: &[Option<Vec<Vec3>>], refine: Option<Close>) -> Result<Plan> {
     body.require_brep("ruled surface")?;
     let d = r.distance;
     if !(d.is_finite() && d > 0.0 && d < 1e6) {
@@ -210,6 +223,7 @@ fn planned(body: &Body, at: &[Vec3], r: &Ruled, handles: &[Option<Vec<Vec3>>], r
             *count.entry(*i).or_default() += 1;
         }
     }
+    let count = refine.and_then(|c| c.beside).unwrap_or(&count);
     let surfaces: Vec<Option<ExactSurface>> = rec.faces.iter().map(|f| ExactSurface::new(f.parameters()).ok()).collect();
     let normal = |face: usize, p: Vec3| normal_at(surfaces.get(face)?.as_ref()?, body.face_forward(face), p);
     // The face each edge takes its directions from: the picked face where it borders the edge,
@@ -336,7 +350,7 @@ fn planned(body: &Body, at: &[Vec3], r: &Ruled, handles: &[Option<Vec<Vec3>>], r
             fars.push(Some(Far { rulings: ru, a: corner(&s.first), b: corner(&s.last), given, index: start }));
         }
         let tops = far_curves(&fars, &exact, &smooth, refine.is_some())?;
-        let Some(tol) = refine else {
+        let Some(Close { tol, .. }) = refine else {
             break (exact, tops);
         };
         // The free strips whose far curves stray more than `tol` from their rulings' ends, as the
@@ -391,6 +405,22 @@ fn planned(body: &Body, at: &[Vec3], r: &Ruled, handles: &[Option<Vec<Vec3>>], r
                     ));
                 }
                 Some(false) => {}
+            }
+            // Rulings along a fixed direction carry the edge along unchanged, so its far edge
+            // never runs against it: in the edge's own plane the strip turns back over itself
+            // where the edge passes along the direction (a circle's rim pushed sideways in its
+            // plane), the side it lies on (edge × ruling) turning over there.
+            if let (RuledMode::Direction(v), true) = (mode, s.planar) {
+                let first = s.first.1.cross(v);
+                match solidcore_ops::ruled_strip::strip_folds(|f| Some((a3(first), a3(point_tangent(&base, f)?.1.normalized()?.cross(v))))) {
+                    None => return Err(KernelError::Invalid("a strip's edge can't be evaluated".into())),
+                    Some(true) => {
+                        return Err(KernelError::Invalid(
+                            "the strip would turn back over itself where an edge runs along the direction: use another direction".into(),
+                        ));
+                    }
+                    Some(false) => {}
+                }
             }
         }
         free.push(s.affine.is_none());

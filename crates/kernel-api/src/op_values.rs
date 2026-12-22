@@ -199,6 +199,12 @@ pub struct ExtendOptions<'a, B> {
     /// between two faces; `None` takes the face beside the most picked edges, as Surface › Ruled
     /// does. The other modes refuse it.
     pub face: Option<Vec3>,
+    /// How the law extension's strips meet at a sharp corner of a chain, as Surface › Ruled's do.
+    /// The other modes refuse round corners.
+    pub corners: RuledCorners,
+    /// The law extension's rulings along this fixed direction (its length is not read) instead of
+    /// at `angle` to the surface, which is then not read. The other modes refuse it.
+    pub direction: Option<Vec3>,
 }
 
 /// What is said of [`ExtendNote::TangentFollowsSurface`]: a tangent extension that could not run

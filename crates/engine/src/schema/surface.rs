@@ -25,8 +25,8 @@ use super::features::FeatureResult;
 use super::motion::require;
 use super::surface_boundary::message;
 use super::types::{
-    AngleExpr, FeatureCommon, IdOrName, LengthExpr, OperationParam, PlaneParam, Point3, ProfilesParam, RailFitParam, SketchRef, TouchingParam,
-    feature_common, guide_rails_problem, present,
+    AngleExpr, Direction3, FeatureCommon, IdOrName, LengthExpr, OperationParam, PlaneParam, Point3, ProfilesParam, RailFitParam, RuledCornersParam,
+    SketchRef, TouchingParam, feature_common, guide_rails_problem, present,
 };
 use crate::params::{self, MAX_STRING_LIST};
 
@@ -503,7 +503,7 @@ fn extend_mode<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Err
 
 fn extend_mode_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({
-        "description": "How the surface continues: natural, the surface itself continued; tangent, tangent to it across the edge (G1); curvature, keeping its curvature across the edge too (G2) (natural, tangent and curvature extend a trimmed edge of a curved face too, growing its trim across the surface); law, a ruled strip built from the picked edges themselves (one chain; trimmed edges too) leaving them at `angle` to the surface. Default: natural.",
+        "description": "How the surface continues: natural, the surface itself continued; tangent, tangent to it across the edge (G1); curvature, keeping its curvature across the edge too (G2) (natural, tangent and curvature extend a trimmed edge of a curved face too, growing its trim across the surface); law, a ruled strip built from the picked edges themselves (one for each chain they form; trimmed edges too) leaving them at `angle` to the surface, or along `direction`. Default: natural.",
         "type": "string",
         "enum": ["natural", "tangent", "curvature", "law"]
     })
@@ -568,6 +568,12 @@ pub struct SurfaceExtendParams {
     pub angle: Option<AngleExpr>,
     #[serde(default)]
     pub face: Option<ExtendFace>,
+    /// Law mode only: how the strips meet at a sharp corner of a chain: mitre (the default; miter
+    /// is an alias) or round. Inside corners are always cut back. Matching ignores case.
+    #[serde(default)]
+    pub corners: Option<RuledCornersParam>,
+    #[serde(default)]
+    pub direction: Option<ExtendDirection>,
     // Kept as given: the handler reads its forms, with its messages.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "up_to_schema")]
@@ -614,6 +620,35 @@ impl JsonSchema for ExtendFace {
         schema.insert(
             "description".into(),
             "Law mode only: a point in mm on the face beside the edges that the strip leaves, away from it, and whose surface the angle is measured from. It matters for edges between two faces (a solid's edges, a sheet's seams), whose strip is a new body. Default: the face beside the most picked edges.".into(),
+        );
+        schema
+    }
+}
+
+/// Law mode only: the direction the strips run along instead of at `angle` (#34043). The handler
+/// says when it is given in another mode, or with `angle`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ExtendDirection(pub solidcraft_kernel::api::record::Vec3);
+
+impl<'de> Deserialize<'de> for ExtendDirection {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        // As Ruled Surface's direction is read: the same message, the same shortest length.
+        super::surface_ruled::RuledDirection::deserialize(d).map(|v| ExtendDirection(v.0))
+    }
+}
+
+impl JsonSchema for ExtendDirection {
+    fn schema_name() -> Cow<'static, str> {
+        "ExtendDirection".into()
+    }
+    fn inline_schema() -> bool {
+        true
+    }
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        let mut schema = generator.subschema_for::<Direction3>();
+        schema.insert(
+            "description".into(),
+            "Law mode only, instead of `angle`: the strips run along this fixed direction from every edge, `distance` long (or up to `up_to`). Not zero. Refused where a strip would lie on the surface or cross it.".into(),
         );
         schema
     }

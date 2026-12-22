@@ -766,7 +766,7 @@ impl FeatureKind {
     /// A plane given by its place is kept in the sheet's frame, so it moves with the sheet; one
     /// found in the feature's component ([`PlaneRef::found_in_component`]) moves by `m`.
     pub fn transform_geometry_with_bodies(&mut self, m: &Mat, moved: &dyn Fn(&str) -> Option<Mat>) {
-        let FeatureKind::SurfaceExtend { body, edges, face, up_to, picks_on_bodies: true, .. } = self else {
+        let FeatureKind::SurfaceExtend { body, edges, face, direction, up_to, picks_on_bodies: true, .. } = self else {
             return self.transform_geometry(m);
         };
         let sheet = moved(body);
@@ -777,6 +777,10 @@ impl FeatureKind {
             // A law strip's reference face is kept with its edges (#35407).
             if let Some(p) = face {
                 p.0 = apply_point(&d, p.0);
+            }
+            // So is the direction its strips run along (#34043).
+            if let Some(v) = direction {
+                v.0 = apply_vector(&d, v.0);
             }
         }
         match up_to {

@@ -1,0 +1,9 @@
+//! A `SurfaceExtend` in law mode can round the sharp corners of its edges (`corners`: `round`) and
+//! run its strips along a fixed direction instead of at an angle to the surface (`direction`,
+//! kept in the frame its edges are), and its edges can form several chains, each with a strip of
+//! its own (#34043). Older designs have neither key, and every law extension in them that builds
+//! has one chain of edges (several were refused), so nothing in them is rewritten and each builds
+//! as before. The last release opens a design that has them with a warning about the newer
+//! format, keeps the keys as raw data it cannot read, and saves them back as they were
+//! (`crates/doc/src/newer_file.rs`); until then it mitres the corners, builds at an angle of 0
+//! where there is a direction, and refuses several chains, as it always did.

@@ -819,7 +819,7 @@ fn reach(x: &Body, m: &Meet, other: &Body, one: bool, sheet: &Body, name: &str) 
 
 /// A natural extension of the edges picked, with their neighbours, up to `limit`.
 fn natural(limit: ExtendLimit<'_>) -> ExtendOptions<'_> {
-    ExtendOptions { mode: ExtendMode::Natural, limit, neighbours: true, angle: 0.0, face: None }
+    ExtendOptions { mode: ExtendMode::Natural, limit, neighbours: true, angle: 0.0, face: None, corners: crate::RuledCorners::Mitre, direction: None }
 }
 
 /// What a mutual trim keeps of `x`, which met the other as `m` ([`meet`]): `x` extended, where it
@@ -1503,7 +1503,15 @@ mod tests {
     /// the floor keeps x = 0…15, 150 in two faces, the wall its top half, 100; 250 stitched.
     #[test]
     fn a_law_extended_floor_and_a_wall_trim_each_other() {
-        let law = ExtendOptions { mode: ExtendMode::Law, limit: ExtendLimit::Distance(5.0), neighbours: true, angle: 0.0, face: None };
+        let law = ExtendOptions {
+            mode: ExtendMode::Law,
+            limit: ExtendLimit::Distance(5.0),
+            neighbours: true,
+            angle: 0.0,
+            face: None,
+            corners: crate::RuledCorners::Mitre,
+            direction: None,
+        };
         let floor = crate::extend_surface(&rect(&Plane::XY, -10.0, 0.0, 10.0, 10.0), &[Vec3::new(10.0, 5.0, 0.0)], &law).unwrap();
         assert!(floor.face_count() == 2 && rel(area(&floor), 250.0) < 1e-9, "{}", area(&floor));
         let (tf, tw) =

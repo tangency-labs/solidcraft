@@ -472,7 +472,21 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             }
             Ok(())
         }
-        FeatureKind::SurfaceExtend { body, edges, distance, mode, angle, face, up_to, neighbours, stays_surface, extend_target, picks_on_bodies } => {
+        FeatureKind::SurfaceExtend {
+            body,
+            edges,
+            distance,
+            mode,
+            angle,
+            face,
+            corners,
+            direction,
+            up_to,
+            neighbours,
+            stays_surface,
+            extend_target,
+            picks_on_bodies,
+        } => {
             let i = st.bodies.iter().position(|b| &b.name == body).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
             let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
             let mode = match mode {
@@ -522,7 +536,12 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 Some(m) => crate::apply_point(&m, p.0),
                 None => p.0,
             });
-            let at = |limit| kernel::ExtendOptions { mode, limit, neighbours: *neighbours, angle, face: reference };
+            let direction = direction.map(|d| match into_sheet {
+                Some(m) => crate::assembly::apply_vector(&m, d.0),
+                None => d.0,
+            });
+            let corners = ruled_corners(*corners);
+            let at = |limit| kernel::ExtendOptions { mode, limit, neighbours: *neighbours, angle, face: reference, corners, direction };
             let target = |name: &str| -> Result<(ModelBody, ModelBody, Option<crate::Mat>)> {
                 let own = st.body(name).cloned().ok_or_else(|| DocError::Unknown(format!("body `{name}`")))?;
                 let placed = shown_from(doc, &mb, &own, false)?;
@@ -1434,11 +1453,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     direction.map(Vec3::from).ok_or_else(|| DocError::Invalid("a ruled surface along a direction needs `direction`".into()))?,
                 ),
             };
-            let corners = match corners {
-                RuledCorners::Mitre => kernel::RuledCorners::Mitre,
-                RuledCorners::Round => kernel::RuledCorners::Round,
-            };
-            let r = kernel::Ruled { distance: d, mode, flip: *flip, corners, face: face.map(Vec3::from) };
+            let r = kernel::Ruled { distance: d, mode, flip: *flip, corners: ruled_corners(*corners), face: face.map(Vec3::from) };
             let handles: Vec<Option<Vec<Vec3>>> = far.iter().map(|h| h.as_ref().map(|pts| crate::plain(pts))).collect();
             let made = from_shown(doc, st, f, *shown_pick, |st| {
                 let mb = st.body(body).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
@@ -1668,6 +1683,14 @@ fn sheet_to_next(
         return Err(DocError::Invalid("part of the surface extrude To Next meets no body".into()));
     }
     Ok(kept)
+}
+
+/// How ruled strips meet at a sharp corner, as the kernel takes it.
+fn ruled_corners(corners: RuledCorners) -> kernel::RuledCorners {
+    match corners {
+        RuledCorners::Mitre => kernel::RuledCorners::Mitre,
+        RuledCorners::Round => kernel::RuledCorners::Round,
+    }
 }
 
 /// A surface builder's body, added to the model with what its faces came from.

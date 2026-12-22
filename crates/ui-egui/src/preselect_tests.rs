@@ -4130,6 +4130,41 @@ fn extend_dialog_builds_a_law_extension_at_an_angle_and_reopens_it() {
     assert_eq!(crate::timeline::icon_of(&h.app.session.doc.features.last().unwrap().kind), "surface_extend");
 }
 
+/// Round corners and a fixed direction (#34043) have no row in the Extend window: OK on the
+/// unchanged window rebuilds the same feature with both, an angle put in takes the direction's
+/// place and keeps the corners, and Continue drops both.
+#[test]
+fn the_extend_window_keeps_a_law_extensions_corners_and_direction() {
+    let mut h = law_sheet();
+    let p = json!({"body":"Sheet","edges":[[10,5,0]],"distance":"5 mm","mode":"law","corners":"round","direction":[0.0,0.0,1.0]});
+    h.app.run("surface.extend", p).unwrap();
+    h.frames(4);
+    let made = last_extend(&h);
+    assert_eq!((&made["corners"], &made["direction"]), (&json!("round"), &json!([0.0, 0.0, 1.0])));
+    let name = h.app.session.doc.features.last().unwrap().name.clone();
+    let edit = |h: &mut crate::scenario::Harness| {
+        h.step(&json!({"call":"ui.editFeature","params":{"feature": name}})).unwrap();
+        h.frames(4);
+    };
+    edit(&mut h);
+    h.step(&json!({"widget":"OK"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.session.log);
+    assert_eq!(last_extend(&h), made);
+    edit(&mut h);
+    type_extend(&mut h, "5 mm", "30 deg");
+    h.step(&json!({"widget":"OK"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.session.log);
+    let saved = last_extend(&h);
+    assert_eq!((&saved["corners"], &saved["angle"]), (&json!("round"), &json!("30 deg")));
+    assert!(saved.get("direction").is_none(), "{saved}");
+    edit(&mut h);
+    choose_in(&mut h, "Type", "ui.extend_continue");
+    h.step(&json!({"widget":"OK"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.session.log);
+    let saved = last_extend(&h);
+    assert!(saved.get("corners").is_none() && saved.get("direction").is_none(), "{saved}");
+}
+
 /// Two faces extended at each other (#31078) show that limit in their Extend window: Extent
 /// Type Each Other, no Distance field, `up_to: "each_other"` sent with no distance, and OK on the
 /// unchanged window rebuilds the same feature. Choosing Distance shows its field and clears the
