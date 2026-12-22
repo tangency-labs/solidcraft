@@ -5290,7 +5290,7 @@ pub fn shell_brep_simple_reporting(
 
 /// The polls a shell's fold trimming may make before it is given up: a count of work, so
 /// the same on every machine.
-const FOLD_TRIM_FUEL: u64 = 1 << 17;
+const FOLD_TRIM_FUEL: u64 = 1 << 20;
 
 /// The shell `refused` for a fold, with the fold trimmed, or `refused` again.
 ///
