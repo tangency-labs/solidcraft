@@ -21,8 +21,9 @@
 //! feature or a body turned in place does not. Members are found near a point through a grid of
 //! their sample points, so the comparison stays near linear in the number of faces. Last, the faces
 //! that are not the same surface in the same place must have the same area together, and a solid the
-//! same volume: a face folded over itself inside its own outline covers the same points. Rounding that
-//! differs between builds and operating systems stays far inside the tolerances.
+//! same volume: a face folded over itself inside its own outline covers the same points, and so do
+//! the faces of a cavity that turned inside out. Rounding that differs between builds and operating
+//! systems stays far inside the tolerances.
 
 use cad_geom::det::DetMath;
 use solidcraft_doc::display_quality::DisplayQuality;
@@ -82,8 +83,10 @@ pub(crate) fn difference(saved: &ModelBody, rebuilt: Option<&ModelBody>) -> Opti
 /// The area or volume that differs between bodies `a` and `b` whose corners, edges and faces lie in
 /// the same places, said in plain words. Only the faces that are not the same surface in the same
 /// place in the order are measured, and none where all of those are planes, cylinders, cones,
-/// spheres and tori, which cannot fold between the same edges. A body that cannot be measured is
-/// not said to differ.
+/// spheres and tori, which cannot fold between the same edges. Those can still face the other way: a
+/// cavity once added to the material and now taken from it has the same faces in the same places
+/// (#37070), so where a face turned round the volume is measured too. A body that cannot be measured
+/// is not said to differ.
 ///
 /// What may differ follows from the faces lying within `tol` of each other. Moving a face's rim by
 /// `tol` changes its area by up to `tol` times the rim's length. Moving the face itself changes it
@@ -94,17 +97,31 @@ pub(crate) fn difference(saved: &ModelBody, rebuilt: Option<&ModelBody>) -> Opti
 /// [`with_volume`].
 fn changed_size(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body, tol: f64) -> Option<String> {
     let surface_tol = body_tolerance(a);
-    let same = |i: usize| a.face_exact(i).zip(b.face_exact(i)).is_some_and(|(x, y)| solidcraft_kernel::same_exact_surface(&x, &y, surface_tol));
-    let (of_a, of_b): (Vec<usize>, Vec<usize>) =
-        ((0..a.face_count()).filter(|i| !same(*i)).collect(), (0..b.face_count()).filter(|i| !same(*i)).collect());
-    if of_a.iter().all(|i| analytic(a, *i)) && of_b.iter().all(|i| analytic(b, *i)) {
+    // The faces that are not the same surface, and those not held bit for bit the same way.
+    let (mut other, mut held_otherwise) = (Vec::new(), Vec::new());
+    for i in 0..a.face_count().max(b.face_count()) {
+        let (x, y) = (a.face_exact(i), b.face_exact(i));
+        if x.is_none() || x != y || a.face_sense(i) != b.face_sense(i) {
+            held_otherwise.push(i);
+            if !x.zip(y).is_some_and(|(x, y)| solidcraft_kernel::same_exact_surface(&x, &y, surface_tol)) {
+                other.push(i);
+            }
+        }
+    }
+    let of = |body: &solidcraft_kernel::Body| -> Vec<usize> { other.iter().copied().filter(|i| *i < body.face_count()).collect() };
+    let (of_a, of_b) = (of(a), of(b));
+    if held_otherwise.is_empty() {
+        return None;
+    }
+    let edges = face_edges(a);
+    let folds = !(of_a.iter().all(|i| analytic(a, *i)) && of_b.iter().all(|i| analytic(b, *i)));
+    if !folds && !held_otherwise.iter().any(|i| turned(a, b, *i, &edges)) {
         return None;
     }
     let area = |x: &solidcraft_kernel::Body, faces: &[usize]| faces.iter().map(|i| x.face_area(*i).ok().flatten()).sum::<Option<f64>>();
     let (area_a, area_b) = (area(a, &of_a)?, area(b, &of_b)?);
     // An edge's length by its points at a quarter, half and three quarters of it.
     let length = |e: &usize| edge_points(a, *e).windows(2).map(|w| if let [p, q] = w { 2.0 * dist(*p, *q) } else { 0.0 }).sum::<f64>();
-    let edges = face_edges(a);
     let around: f64 = of_a.iter().filter_map(|i| edges.get(*i)).flatten().map(length).sum();
     if (area_a - area_b).abs() > tol * (1.0 + std::f64::consts::PI) * around + 1e-5 * area_a.max(area_b) {
         return Some(format!("its changed faces have an area of {area_a:.3} mm² saved, {area_b:.3} mm² rebuilt"));
@@ -112,6 +129,14 @@ fn changed_size(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body, tol: f
     let (ma, mb) = (solidcraft_kernel::measure_mass(a).ok()?, solidcraft_kernel::measure_mass(b).ok()?);
     let volume_tol = tol * ma.area.max(mb.area) + 1e-6 * ma.volume.abs().max(mb.volume.abs()).max(1.0);
     ((ma.volume - mb.volume).abs() > volume_tol).then(|| format!("volume {:.3} mm³ saved, {:.3} mm³ rebuilt", ma.volume, mb.volume))
+}
+
+/// Whether face `face` may face the other way in `b` than in `a`, by its normal out of the material at
+/// a point of its rim. One without a normal there in either body may have turned.
+fn turned(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body, face: usize, edges_of: &[Vec<usize>]) -> bool {
+    let Some(p) = edges_of.get(face).into_iter().flatten().find_map(|e| edge_points(a, *e).first().copied()) else { return true };
+    let normal = |x: &solidcraft_kernel::Body| x.face_normal_at(face, solidcraft_kernel::api::record::Vec3::new(p[0], p[1], p[2])).ok().flatten();
+    normal(a).zip(normal(b)).is_none_or(|(n, m)| cad_geom::vector::dot(n.into(), m.into()) < 0.0)
 }
 
 /// The vertices of `body` that only split one curve in two: two edges end there, each once, and

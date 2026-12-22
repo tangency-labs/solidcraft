@@ -7,9 +7,8 @@ use super::*;
 ///
 /// The lid is 10 + 4/6 mm high on average, so the block holds `409.6 * (10 + 2/3)` without the
 /// cavity. The design is first shown as saved, 64 mm3 too much; once rebuilt it has the 64 mm3 taken
-/// away. Every face lies where it did, only the cavity's face the other way, and the app's comparison
-/// of the two bodies doesn't notice that yet, so this test checks the volumes and not a message:
-/// <https://github.com/tangency-labs/solidcraft/issues/36881>.
+/// away. Every face lies where it did, only the cavity's face the other way, and the note says so by
+/// the two volumes (#37070).
 #[test]
 fn an_inside_out_cavity_saved_by_0_69_0_is_taken_away_when_opened() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/inside-out-cavity-0.69.0.sc");
@@ -24,7 +23,8 @@ fn an_inside_out_cavity_saved_by_0_69_0_is_taken_away_when_opened() {
     let (block, cavity) = (10.0 * 40.96 * (10.0 + 2.0 / 3.0), 64.0);
     run(&mut s, "doc.open", json!({"path": path}));
     holds(&mut s, "shown as saved", block + cavity);
-    s.settle_recheck(true);
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("lid block came out differently") && said.contains("volume 4433.067 mm³ saved, 4305.067 mm³ rebuilt"), "{said:?}");
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
     holds(&mut s, "rebuilt", block - cavity);
 }
