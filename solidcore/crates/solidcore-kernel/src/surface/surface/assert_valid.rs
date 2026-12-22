@@ -1564,6 +1564,10 @@ impl Zero {
 /// origin, has a pole whose five points alternate by 7.3e-12, sixteen units in the last
 /// place (tangency-labs/solidcraft#32234). An interior line within the tolerance is no
 /// pole; tests #2 and #3 speak for it, at the same tolerance and by the same box.
+///
+/// The surface along the line lies in the hull of its control points only where their weights
+/// are positive. With a zero or negative weight a line of close points can carry a long curve,
+/// so a line with such a weight, or one that is not finite, is no pole.
 #[derive(Clone, Copy, Default)]
 struct Poles {
     /// The first and the last row.
@@ -1574,7 +1578,7 @@ struct Poles {
 
 impl Poles {
     /// The poles of `net`: its end lines whose points lie in a box no side of which is
-    /// longer than `tol`.
+    /// longer than `tol` and whose weights are finite and positive.
     fn of(net: &ControlPointNet, tol: f64) -> Result<Self> {
         let (rows, cols) = (net.u_count, net.v_count);
         if rows == 0 || cols == 0 {
@@ -1583,7 +1587,16 @@ impl Poles {
         let pole = |start: usize, step: usize, len: usize| -> Result<bool> {
             let mut line = Extent3d::new();
             for l in 0..len {
-                let p = net.points.get(start + l * step);
+                let at = start + l * step;
+                // (a non-rational net has no weights)
+                if net
+                    .weights
+                    .get(at)
+                    .is_some_and(|w| !w.is_finite() || *w <= 0.0)
+                {
+                    return Ok(false);
+                }
+                let p = net.points.get(at);
                 line.add_point(*p.ok_or_else(|| invalid("point grid index past the points"))?);
             }
             Ok(line.size().max_dimension() <= tol)
@@ -4062,6 +4075,71 @@ mod tests {
                     "{what}, side {side}: the fold test alone"
                 );
             }
+        }
+    }
+
+    /// An end line of close control points is a pole only where its weights are positive: with
+    /// the weights 1, -1/2, -1/2, 1 the denominator of the line has a zero, so the four points,
+    /// 7.3e-12 to either side of one another, carry a curve that runs to infinity. The fold test
+    /// reads the steps of such a line, as it did before poles were passed over; with weights
+    /// that are positive the line is a pole.
+    #[test]
+    fn issue_32234_a_close_end_line_with_a_weight_not_positive_is_no_pole() {
+        let k = Kernel::default();
+        let step = 1.0 / 137_438_953_472.0;
+        // the pole is the first row, 3000 mm out; the rows after it fan out
+        let mut points = Vec::new();
+        for x in [0.0, 100.0, 200.0, 300.0] {
+            for (j, spread) in [-1.5, -0.5, 0.5, 1.5].into_iter().enumerate() {
+                let noise = [0.0, -step, step, -step][j];
+                points.push(Point3::new(
+                    3000.0 + if x == 0.0 { noise } else { x },
+                    5000.0 + 0.5 * x * spread,
+                    5000.0,
+                ));
+            }
+        }
+        // powers of two, so the homogeneous points hold the noise exactly
+        for (first_row, pole) in [
+            ([1.0, 0.5, 0.5, 1.0], true),
+            ([1.0, -0.5, -0.5, 1.0], false),
+            ([1.0, 1.0, -0.5, 1.0], false),
+        ] {
+            let weight = |l: usize| first_row.get(l).copied().unwrap_or(1.0);
+            let rows = (0..4)
+                .map(|i| {
+                    (0..4)
+                        .map(|j| CPoint::weighted(points[4 * i + j], weight(4 * i + j)))
+                        .collect()
+                })
+                .collect();
+            let nurb = NlSurface::new(rows, 3, 3, BEZ3.to_vec(), BEZ3.to_vec()).unwrap();
+            let s = Surface::from(BSplineSurface::from_nurb(nurb, false));
+            assert_eq!(
+                fails_net_fold_test(&k, &s).unwrap(),
+                !pole,
+                "weights {first_row:?}"
+            );
+        }
+        // the net itself, for weights that leave no Euclidean point to read back
+        for (w, pole) in [
+            (0.5, true),
+            (0.0, false),
+            (-0.5, false),
+            (f64::NAN, false),
+            (f64::INFINITY, false),
+        ] {
+            let mut weights = vec![1.0; points.len()];
+            weights[1] = w;
+            let net = ControlPointNet {
+                u_count: 4,
+                v_count: 4,
+                points: points.clone(),
+                weights,
+            };
+            let poles = Poles::of(&net, ZONE_TOL_3D / 10.0).unwrap();
+            assert_eq!(poles.rows, [pole, false], "weight {w}");
+            assert_eq!(poles.cols, [false, false], "weight {w}");
         }
     }
 
