@@ -1148,6 +1148,99 @@ fn a_ball_bounded_by_its_seam_alone() {
     }
 }
 
+/// A ball of `radius` about `c`, its axis `z` and its angle from `x`, bounded by its seam out and
+/// back: one half circle from pole to pole, or that cut at the equator (`split`).
+fn seamed_ball(c: V, z: V, x: V, radius: f64, split: bool) -> Solid {
+    let mut w = W::default();
+    let at = |d: V, k: f64| [c[0] + k * d[0], c[1] + k * d[1], c[2] + k * d[2]];
+    let (north, south) = (w.vertex(at(z, radius)), w.vertex(at(z, -radius)));
+    // The meridian through +x runs from the north pole about z × x: angle 0 there, π at the south.
+    let y = [z[1] * x[2] - z[2] * x[1], z[2] * x[0] - z[0] * x[2], z[0] * x[1] - z[1] * x[0]];
+    let k = w.circle(c, y, z, radius);
+    let mut arcs = Vec::new();
+    if split {
+        let middle = w.vertex(at(x, radius));
+        arcs.push(w.add(format!("EDGE_CURVE('',#{north},#{middle},#{k},.T.)")));
+        arcs.push(w.add(format!("EDGE_CURVE('',#{middle},#{south},#{k},.T.)")));
+    } else {
+        arcs.push(w.add(format!("EDGE_CURVE('',#{north},#{south},#{k},.T.)")));
+    }
+    let mut uses: Vec<u64> = arcs.iter().map(|e| w.oe(*e, true)).collect();
+    uses.extend(arcs.iter().rev().map(|e| w.oe(*e, false)).collect::<Vec<_>>());
+    let bound = w.bound(&uses, true, true);
+    let a = w.axis(c, z, x);
+    let sphere = w.add(format!("SPHERICAL_SURFACE('',#{a},{})", real(radius)));
+    let face = w.face(&[bound], sphere, true);
+    let shell = closed_shell(&mut w, &[face]);
+    let solid = w.add(format!("MANIFOLD_SOLID_BREP('ball',#{shell})"));
+    one_solid(&w.file(&[solid]))
+}
+
+/// The file `record` is written as, each edge `keep` picks written whatever it is.
+fn written_keeping(record: &Brep, keep: impl Fn(usize) -> bool) -> crate::write::product::Exported {
+    let body =
+        crate::write::product::ExportBody { name: "ball".into(), record, color: None, faces: Vec::new(), layer: String::new(), material: None };
+    crate::write::product::bodies_keeping_edges(vec![body], &crate::write::product::Header::default(), |_, _| String::new(), |_, e| keep(e)).unwrap()
+}
+
+/// How many VERTEX_LOOP, EDGE_CURVE, FACE_BOUND and FACE_OUTER_BOUND `ex` has.
+fn boundary_counts(ex: &p21::Exchange) -> [usize; 4] {
+    ["VERTEX_LOOP", "EDGE_CURVE", "FACE_BOUND", "FACE_OUTER_BOUND"].map(|n| ex.entities.values().filter(|e| e.name() == n).count())
+}
+
+/// #36258: a whole sphere's seam is no edge of the ball, and a reader that finds no face inside a
+/// boundary running along one edge and back takes the file for empty. The face is written with
+/// one point as its bound, the pole along its axis, and reads back as the ball it was.
+#[test]
+fn a_whole_sphere_is_written_bounded_by_a_vertex_at_its_pole() {
+    for (c, z, x) in [
+        ([0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]),
+        ([0.0; 3], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0]),
+        ([300.0, -200.0, 100.0], [0.6, 0.0, 0.8], [0.0, 1.0, 0.0]),
+    ] {
+        let radius = 12.5;
+        let ball = seamed_ball(c, z, x, radius, false);
+        assert_eq!(counts(&ball.brep), [2, 1, 1, 1, 2], "{z:?}");
+        let written = written_keeping(&ball.brep, |_| false);
+        let ex = p21::parse(&written.text).unwrap();
+        assert_eq!(boundary_counts(&ex), [1, 0, 1, 0], "{z:?}: {}", written.text);
+        assert_eq!(written.edge_ids, [[[0]]], "the seam has no EDGE_CURVE");
+        // The loop's vertex is the pole at centre + radius × axis.
+        let point = |v: u64| -> V {
+            let p = ex.get(v).unwrap().params()[1].as_ref_id().unwrap();
+            let xyz = ex.get(p).unwrap().params()[1].as_list().unwrap();
+            [0, 1, 2].map(|i| xyz[i].as_f64().unwrap())
+        };
+        let vertex = ex.entities.values().find(|e| e.name() == "VERTEX_LOOP").unwrap().params()[1].as_ref_id().unwrap();
+        let pole = [0, 1, 2].map(|i| c[i] + radius * z[i]);
+        assert!(len3(sub3(point(vertex), pole)) < 1e-9, "{z:?}: {:?} for {pole:?}", point(vertex));
+        let back = one_solid(&ex);
+        assert_eq!(counts(&back.brep), [2, 1, 1, 1, 2], "{z:?}");
+        let expected = 4.0 / 3.0 * PI * radius * radius * radius;
+        let (volume, check) = volume_and_check(&back);
+        assert!((volume - expected).abs() < 1e-6 * expected, "{z:?}: {volume} against {expected}");
+        assert!(check.is_valid(), "{z:?}: {check:?}");
+        faces_away(&back.brep, 0, |_| c);
+    }
+}
+
+/// A seam something in the file refers to is written as the edge it is, and so is one cut in two:
+/// the vertex on it is there for a reason the sphere does not give.
+#[test]
+fn a_whole_spheres_seam_that_carries_something_stays_an_edge() {
+    let (z, x) = ([0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+    let ball = seamed_ball([0.0; 3], z, x, 5.0, false);
+    let written = written_keeping(&ball.brep, |e| e == 0);
+    let ex = p21::parse(&written.text).unwrap();
+    assert_eq!(boundary_counts(&ex), [0, 1, 0, 1], "{}", written.text);
+    assert_eq!(ex.get(written.edge_ids[0][0][0]).unwrap().name(), "EDGE_CURVE");
+    let split = seamed_ball([0.0; 3], z, x, 5.0, true);
+    assert_eq!(counts(&split.brep), [2, 1, 1, 2, 3]);
+    let written = written_keeping(&split.brep, |_| false);
+    let ex = p21::parse(&written.text).unwrap();
+    assert_eq!(boundary_counts(&ex), [0, 2, 0, 1], "{}", written.text);
+}
+
 /// #8269: an ellipsoid as Open CASCADE writes one, a single rational spline face closed on
 /// itself in u, both of its v sides drawn to a pole, bounded by a VERTEX_LOOP alone (at the south
 /// pole, the north, or both). It is the whole surface: one closed solid of the ellipsoid's
@@ -2723,7 +2816,7 @@ fn a_band_on_a_spline_closed_in_both_parameters_keeps_its_face() {
             }
         }
     }
-    let (surface, _) = crate::write::topology::surface(&form).unwrap();
+    let (surface, _) = crate::write::topology::surface(&form, 0.0).unwrap();
     let mut writer = Writer::new();
     let id = GeomWriter::new(&mut writer).surface(&surface);
     let w = W { s: writer.data(), n: writer.len() as u64 };
@@ -6951,6 +7044,54 @@ fn a_spline_surface_on_unclamped_knots_is_not_closed() {
         [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0], [1e-5, 0.0]].iter().map(|&[x, y]| vec![[x, y, 0.0], [x, y, 5.0]]).collect();
     let unclamped = BSurface::Spline { u_knots: vec![0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0], v_knots: vec![0.0, 0.0, 1.0, 1.0], points };
     assert!(closed_within(&unclamped, 1e-3).is_none());
+}
+
+/// solidcraft#32924 moved STEP import's spline-surface conversion into `solidcore_nurbs::net`
+/// unchanged, for `surface.from_net` to share. A rational surface on uniform (unclamped) u knots,
+/// read from a file, is still the record its closed form gives, bit for bit: the weighted products
+/// `[x·w, y·w, z·w, w]`, and the quadratic clamped to its domain [2, 4] by inserting each end
+/// once, which halves its first and last control legs (ratios 1/2 and 0, so every value is exact)
+/// and keeps the inner points.
+#[test]
+fn a_rational_spline_surface_on_uniform_knots_imports_as_its_exact_clamped_record() {
+    let p = [[0.0, 0.0, 0.0], [10.0, 0.0, 4.0], [20.0, 0.0, 4.0], [30.0, 0.0, 0.0]];
+    let w = [1.0, 2.0, 4.0, 1.0];
+    let mut data = String::new();
+    let (mut rows, mut weights) = (Vec::new(), Vec::new());
+    for (i, q) in p.iter().enumerate() {
+        let ids: Vec<String> = (0..2)
+            .map(|j| {
+                let id = 20 + 2 * i + j;
+                write!(data, "#{id}=CARTESIAN_POINT('',({},{},{}));", real(q[0]), real(10.0 * j as f64), real(q[2])).unwrap();
+                format!("#{id}")
+            })
+            .collect();
+        rows.push(format!("({})", ids.join(",")));
+        weights.push(format!("({},{})", real(w[i]), real(w[i])));
+    }
+    writeln!(
+        data,
+        "#10=(BOUNDED_SURFACE()B_SPLINE_SURFACE(2,1,({}),.UNSPECIFIED.,.F.,.F.,.F.)B_SPLINE_SURFACE_WITH_KNOTS((1,1,1,1,1,1,1),(2,2),(0.,1.,2.,3.,4.,5.,6.),(0.,1.),.UNSPECIFIED.)GEOMETRIC_REPRESENTATION_ITEM()RATIONAL_B_SPLINE_SURFACE(({}))REPRESENTATION_ITEM('')SURFACE());",
+        rows.join(","),
+        weights.join(",")
+    )
+    .unwrap();
+    let exch = parse(&data);
+    let s = crate::read::Reader::new(&exch, crate::read::Units::default()).surface(10).unwrap();
+    let crate::geom::Surface::BSpline(b) = &*s else { panic!("a B-spline surface") };
+    let BSurface::RationalSpline { u_knots, v_knots, homogeneous } = map_bspline_surface(b).unwrap() else { panic!("a rational record") };
+    let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+    assert_eq!(bits(&u_knots), bits(&[2.0, 2.0, 2.0, 3.0, 4.0, 4.0, 4.0]));
+    assert_eq!(bits(&v_knots), bits(&[0.0, 0.0, 1.0, 1.0]));
+    let h = |i: usize, j: usize| [p[i][0] * w[i], 10.0 * j as f64 * w[i], p[i][2] * w[i], w[i]];
+    let mid = |a: [f64; 4], b: [f64; 4]| [0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1]), 0.5 * (a[2] + b[2]), 0.5 * (a[3] + b[3])];
+    assert_eq!(homogeneous.len(), 4);
+    for j in 0..2 {
+        let want = [mid(h(0, j), h(1, j)), h(1, j), h(2, j), mid(h(2, j), h(3, j))];
+        for (i, (row, want)) in homogeneous.iter().zip(&want).enumerate() {
+            assert_eq!(row.get(j).map(|c| bits(c)), Some(bits(want)), "({i}, {j})");
+        }
+    }
 }
 
 /// A cubic along x whose third control point steps back `back` mm against the polygon's way
