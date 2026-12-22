@@ -734,10 +734,16 @@ pub fn joined_profile_pieces(pieces: &[(usize, &[[f64; 4]])]) -> Result<Weighted
         })
         .max(f64::MIN_POSITIVE);
     let tol = ((REMOVAL + 256.0 * joined.degree as f64) * f64::EPSILON * coord_scale).min(1e-7);
+    // Endpoint closure scales with the polygon's translation-invariant span (`extent`), with an
+    // IEEE-754 rounding floor (`REMOVAL * EPSILON * coord_scale`) for closed curves far from the
+    // origin so translating an open profile never misclassifies it as closed.
     let closed = match (joined.points.first(), joined.points.last()) {
         (Some(a), Some(b)) => {
+            let extent = joined.points.iter().fold(0.0_f64, |m, q| {
+                m.max(Vec3::new(q[0] - a[0], q[1] - a[1], q[2] - a[2]).length())
+            });
             let d = Vec3::new(a[0] - b[0], a[1] - b[1], a[2] - b[2]).length();
-            d <= 1e-6 * (1.0 + coord_scale)
+            d <= (1e-6 * extent).max(REMOVAL * f64::EPSILON * coord_scale)
         }
         _ => false,
     };
@@ -2987,5 +2993,26 @@ mod tests {
             .collect();
         let curve = NCurve::new(cpts, smooth.degree, smooth.knots).unwrap();
         assert!(!polygon_folds(&curve, false).unwrap());
+
+        // Translating the open folded-handle cubic far from the origin must still keep it
+        // classified as open and preserve the fold guard.
+        let shifted = whole.map(|[x, y, z, w]| [x + 2.0e7, y, z, w]);
+        let (left_s, right_s) = split(&shifted, 0.5);
+        let smooth_shifted =
+            joined_profile_pieces(&[(3, left_s.as_slice()), (3, right_s.as_slice())]).unwrap();
+        assert_eq!(
+            smooth_shifted.points.len(),
+            5,
+            "{:?}",
+            smooth_shifted.points
+        );
+        let cpts_shifted: Vec<CPoint> = smooth_shifted
+            .points
+            .iter()
+            .map(|q| CPoint::from_point(Vec3::new(q[0], q[1], q[2])))
+            .collect();
+        let curve_shifted =
+            NCurve::new(cpts_shifted, smooth_shifted.degree, smooth_shifted.knots).unwrap();
+        assert!(!polygon_folds(&curve_shifted, false).unwrap());
     }
 }

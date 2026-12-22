@@ -1,0 +1,1 @@
+sketch: projected and intersection link curves certify smooth joint removal per span (#32052)
