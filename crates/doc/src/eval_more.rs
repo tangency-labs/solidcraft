@@ -467,7 +467,11 @@ fn contour_profile(ss: &SolvedSketch, ids: &[String]) -> Result<(Vec<Seg2>, Vec<
         let Some((start, end)) = ends(pieces.as_slice()) else { continue };
         let back = match segs.last().map(Seg2::end) {
             Some(at) => end.dist(at) < start.dist(at),
-            None => curves.get(k + 1).and_then(|(_, next)| ends(next.as_slice())).is_some_and(|(s, e)| start.dist(s) < 1e-6 || start.dist(e) < 1e-6),
+            // The first runs toward the end nearer the next curve, however far apart the chain let them lie.
+            None => curves.get(k + 1).and_then(|(_, next)| ends(next.as_slice())).is_some_and(|(s, e)| {
+                let from = |p: Vec2| s.dist(p).min(e.dist(p));
+                from(start) < from(end)
+            }),
         };
         let n = pieces.len();
         let key = |i: usize| ((*id).clone(), if n == 1 { (*id).clone() } else { format!("{id}.{}", i + 1) });

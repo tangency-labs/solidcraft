@@ -1743,6 +1743,28 @@ fn a_contour_flange_is_the_same_part_in_whatever_order_its_curves_are_picked() {
     }
 }
 
+/// Curves whose ends lie a few millionths of a millimetre apart, as a DXF's rounded coordinates can
+/// leave them, are one chain, whichever end the first is drawn from. The first curve here is drawn
+/// from the joint: 0.69.1 refused the two picked in this order, and built them picked in the other.
+#[test]
+fn a_contour_flange_of_curves_a_hair_apart_builds_in_either_order() {
+    let made = |gap: f64, order: [&str; 2]| {
+        let mut s = Session::default();
+        run(&mut s, "sheet.manage_rules", json!({"name": "T", "thickness": "1 mm", "bend_radius": "1 mm", "k_factor": 0.5, "active": true}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Profile"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [0, 10]], "ids": ["a"]}));
+        run(&mut s, "sketch.line", json!({"points": [[20, 0], [gap, 0]], "ids": ["b"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sheet.flange", json!({"type": "contour", "sketch": "Profile", "curves": order, "distance": 30}));
+        volume(&mut s)
+    };
+    let joined = made(0.0, ["a", "b"]);
+    for (gap, order) in [(5e-6, ["a", "b"]), (5e-6, ["b", "a"]), (9e-6, ["a", "b"]), (9e-6, ["b", "a"])] {
+        let v = made(gap, order);
+        assert!(rel(v, joined) < 1e-6, "{gap}, {order:?}: {v} vs {joined}");
+    }
+}
+
 /// A contour flange 0.69.1 saved with its curves picked from the other end, so with its metal on
 /// the other side of the line, opens as the chain now runs and says it came out differently.
 #[test]
