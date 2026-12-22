@@ -1017,7 +1017,7 @@ fn a_ray_through_a_weld_bead_picks_the_part_behind_it() {
     run(&mut h, "weld.create", json!({"weld_type":"fillet","size":{"a":"4 mm"},"face":"flat","picks":picks}));
     // the bead (legs 4√2 in the corner, y 39.3 to 45 at the base's top) is drawn across the ray
     let drawn = crate::open_meshing::drawn_world(&h.app.session);
-    let bead = drawn.body("W1 bead").expect("the bead is drawn");
+    let bead = drawn.body("W1 fillet 1").expect("the bead is drawn");
     assert!(crate::viewport::weld_bead(&h.app, bead));
     assert!(!crate::viewport::weld_bead(&h.app, drawn.body("Stem").unwrap()));
     // 1 mm over the base, along +y: through the bead, onto the stem's face at y = 45
