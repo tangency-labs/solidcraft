@@ -10704,19 +10704,50 @@ fn commands_for_apply(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(
             // drawn material, #33362) keeps that while its picks are unchanged, so it goes on
             // following the sketch instead of being saved as the profiles it has now.
             let original_default = match &feature.kind {
-                FeatureKind::Extrude { sketch, profiles: sel @ (ProfileSel::All | ProfileSel::DrawnMaterial), thin, .. }
-                    if thin.as_ref().is_none_or(|t| t.outline) =>
-                {
+                FeatureKind::Extrude {
+                    sketch,
+                    profiles: sel @ (ProfileSel::All | ProfileSel::DrawnMaterial | ProfileSel::DrawnMaterialFilled),
+                    thin,
+                    ..
+                } if thin.as_ref().is_none_or(|t| t.outline) => Some((*sketch, sel.clone())),
+                FeatureKind::Revolve {
+                    sketch,
+                    profiles: sel @ (ProfileSel::All | ProfileSel::DrawnMaterial | ProfileSel::DrawnMaterialFilled),
+                    ..
+                }
+                | FeatureKind::Emboss {
+                    sketch,
+                    profiles: sel @ (ProfileSel::All | ProfileSel::DrawnMaterial | ProfileSel::DrawnMaterialFilled),
+                    ..
+                }
+                | FeatureKind::CellGrid {
+                    sketch,
+                    profiles: sel @ (ProfileSel::All | ProfileSel::DrawnMaterial | ProfileSel::DrawnMaterialFilled),
+                    ..
+                }
+                | FeatureKind::Sweep {
+                    sketch,
+                    profiles: sel @ (ProfileSel::All | ProfileSel::DrawnMaterial | ProfileSel::DrawnMaterialFilled),
+                    ..
+                }
+                | FeatureKind::SheetBase {
+                    sketch,
+                    profiles: sel @ (ProfileSel::All | ProfileSel::DrawnMaterial | ProfileSel::DrawnMaterialFilled),
+                    ..
+                }
+                | FeatureKind::Coil {
+                    sketch: Some(sketch),
+                    profiles: sel @ (ProfileSel::All | ProfileSel::DrawnMaterial | ProfileSel::DrawnMaterialFilled),
+                    ..
+                }
+                | FeatureKind::SheetTab {
+                    sketch,
+                    profiles: sel @ (ProfileSel::All | ProfileSel::DrawnMaterial | ProfileSel::DrawnMaterialFilled),
+                    ..
+                } => Some((*sketch, sel.clone())),
+                FeatureKind::LivingHinge { sketch, profiles: sel @ (ProfileSel::DrawnMaterial | ProfileSel::DrawnMaterialFilled), .. } => {
                     Some((*sketch, sel.clone()))
                 }
-                FeatureKind::Revolve { sketch, profiles: sel @ (ProfileSel::All | ProfileSel::DrawnMaterial), .. }
-                | FeatureKind::Emboss { sketch, profiles: sel @ (ProfileSel::All | ProfileSel::DrawnMaterial), .. }
-                | FeatureKind::CellGrid { sketch, profiles: sel @ (ProfileSel::All | ProfileSel::DrawnMaterial), .. }
-                | FeatureKind::Sweep { sketch, profiles: sel @ (ProfileSel::All | ProfileSel::DrawnMaterial), .. }
-                | FeatureKind::SheetBase { sketch, profiles: sel @ (ProfileSel::All | ProfileSel::DrawnMaterial), .. }
-                | FeatureKind::Coil { sketch: Some(sketch), profiles: sel @ (ProfileSel::All | ProfileSel::DrawnMaterial), .. }
-                | FeatureKind::SheetTab { sketch, profiles: sel @ (ProfileSel::All | ProfileSel::DrawnMaterial), .. } => Some((*sketch, sel.clone())),
-                FeatureKind::LivingHinge { sketch, profiles: ProfileSel::DrawnMaterial, .. } => Some((*sketch, ProfileSel::DrawnMaterial)),
                 _ => None,
             };
             // A thin extrude along curves takes no profiles: an extrude of every profile turned
@@ -10747,13 +10778,13 @@ fn commands_for_apply(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(
                 // A thin wall along the outline names its sides by the outline's curves as they are
                 // now, so it takes the profiles picked: the engine refuses the default there.
                 let thin = params.get("thin").and_then(Value::as_bool).unwrap_or(false);
-                if original == ProfileSel::DrawnMaterial
+                if original.is_drawn_material()
                     && !thin
                     && !d.profiles_picked_in.contains(&sketch.0)
                     && sels(d, 0).len() == selected.len()
-                    && selected == default_material_in(d, sketch.0, &ss)
+                    && selected == default_material_in(d, sketch.0, &ss, &original)
                 {
-                    params["profiles"] = json!({"type": "drawn_material"});
+                    params["profiles"] = json!(original);
                 }
             }
             // A Loft section that was every profile of its sketch stays "all" while the picks are
@@ -10782,7 +10813,7 @@ fn commands_for_apply(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(
             {
                 let world = crate::open_meshing::session_world(&app.session);
                 for (k, sec) in sections.iter().enumerate() {
-                    if sec.profiles != ProfileSel::DrawnMaterial || sec.point.is_some() || d.profiles_picked_in.contains(&sec.sketch.0) {
+                    if !sec.profiles.is_drawn_material() || sec.point.is_some() || d.profiles_picked_in.contains(&sec.sketch.0) {
                         continue;
                     }
                     let Some(ss) = world.sketch(sec.sketch.0) else { continue };
@@ -10790,12 +10821,12 @@ fn commands_for_apply(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(
                     let Some(out) = edited.iter_mut().filter(|out| out.get("sketch").and_then(Value::as_u64) == Some(sec.sketch.0)).nth(nth) else {
                         continue;
                     };
-                    let taken: Vec<u64> = default_material_in(d, sec.sketch.0, ss).into_iter().map(|i| i as u64).collect();
+                    let taken: Vec<u64> = default_material_in(d, sec.sketch.0, ss, &sec.profiles).into_iter().map(|i| i as u64).collect();
                     let Some(list) = out.get("profiles").and_then(Value::as_array) else { continue };
                     let mut sent: Vec<u64> = list.iter().filter_map(Value::as_u64).collect();
                     sent.sort_unstable();
                     if sent.len() == list.len() && sent == taken {
-                        out["profiles"] = json!({"type": "drawn_material"});
+                        out["profiles"] = json!(sec.profiles);
                     }
                 }
             }
@@ -13412,7 +13443,8 @@ pub(crate) fn profile_indices(ss: &solidcraft_engine::doc::SolvedSketch, sel: &P
         | ProfileSel::WholeBoundaries { .. }
         | ProfileSel::TextRegions { .. }
         | ProfileSel::LinkedFaces { .. }
-        | ProfileSel::DrawnMaterial => solidcraft_engine::doc::profile_selection_indices(ss, sel).unwrap_or_default(),
+        | ProfileSel::DrawnMaterial
+        | ProfileSel::DrawnMaterialFilled => solidcraft_engine::doc::profile_selection_indices(ss, sel).unwrap_or_default(),
         // The regions the feature builds, also those a change of the regions left to the closest
         // match (#22548): re-saving the dialog must not drop them.
         ProfileSel::SidedCurves { .. } | ProfileSel::Mixed { .. } => {
@@ -14448,7 +14480,7 @@ fn default_material_of(app: &SolveApp, feature: &solidcraft_engine::doc::Feature
     let world = crate::open_meshing::session_world(&app.session);
     let mut out = std::collections::BTreeMap::new();
     for (sketch, sel) in feature.kind.profile_sels() {
-        if *sel != ProfileSel::DrawnMaterial || out.contains_key(&sketch) {
+        if !sel.is_drawn_material() || out.contains_key(&sketch) {
             continue;
         }
         let Some(ss) = world.sketch(sketch) else { continue };
@@ -14465,9 +14497,9 @@ fn default_material_of(app: &SolveApp, feature: &solidcraft_engine::doc::Feature
 
 /// The profiles of `ss` (the sketch `sketch`, solved as the feature takes it) a default pick takes,
 /// sorted: from the dialog's record when its editor opened, else worked out now.
-fn default_material_in(d: &Dialog, sketch: u64, ss: &solidcraft_engine::doc::SolvedSketch) -> Vec<usize> {
+fn default_material_in(d: &Dialog, sketch: u64, ss: &solidcraft_engine::doc::SolvedSketch, sel: &ProfileSel) -> Vec<usize> {
     d.default_material.get(&sketch).cloned().unwrap_or_else(|| {
-        let mut material = profile_indices(ss, &ProfileSel::DrawnMaterial);
+        let mut material = profile_indices(ss, sel);
         material.sort_unstable();
         material
     })
