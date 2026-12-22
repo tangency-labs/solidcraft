@@ -28,7 +28,7 @@ use solidcraft_kernel_api::refusals::NoCroppedSlab;
 use crate::body::Body;
 use crate::history::{Change, EdgeOrigin, EdgeProv, FaceOrigin, FaceProv, History};
 use crate::loft_shape::{self, LoftPoint, LoftShape, LoftShown, Pins};
-use crate::{KernelError, Result, record};
+use crate::{KernelError, OffsetKeptApart, Result, record};
 
 impl Body {
     /// A surface body: some shell does not close (an edge bounds a face on one side only),
@@ -641,9 +641,14 @@ pub(crate) fn picked_face(body: &Body, p: Vec3) -> Result<usize> {
     }
 }
 
-/// Index of the face with a display triangle's corner or middle nearest a point: how
-/// [`copy_faces`] reads its picks, and [`picked_face`] a body solidcore can't measure.
+/// Index of the face nearest a point: by the exact distance to the trimmed faces, else (a mesh
+/// body) the face with a display triangle's corner or middle nearest it: how [`copy_faces`]
+/// reads its picks, and [`picked_face`] a body solidcore can't measure. A triangle's corners and
+/// centroid alone pick a small end face for a point far inside a big flat face of two triangles.
 pub(crate) fn nearest_face(body: &Body, p: Vec3) -> Result<usize> {
+    if let Some((_, f)) = body.nearest_face(p) {
+        return Ok(f);
+    }
     let m = body.mesh(&crate::MeshTolerance::chord(body.size() * 2e-3))?;
     let mut best: Option<(f64, u32)> = None;
     for (t, f) in m.triangles.iter().zip(&m.tri_face) {
@@ -818,6 +823,25 @@ pub fn copy_faces(body: &Body, at: &[Vec3]) -> Result<Body> {
     let chosen = picked_faces(body, at, nearest_face)?;
     let r = body.record();
     taken(body, r, &chosen.into_iter().map(|f| (f, false)).collect::<Vec<_>>())
+}
+
+/// A body's faces as a surface body: the same faces, edges, vertices, shells and regions in the
+/// same order, every bounded region empty space (void) instead of material. A closed solid
+/// becomes a closed surface, which [`Body::is_surface`] reads by its regions (no material
+/// region); a surface body comes back as it is. Its history is over `[body]`: each face and edge
+/// the body's, kept.
+pub fn as_surface(body: &Body) -> Result<Body> {
+    body.require_brep("as surface")?;
+    let r = body.record();
+    let mut out = r.clone();
+    // A closed shell bounds a region on each side, so the regions stay; the one inside is empty.
+    for region in out.regions.iter_mut().skip(1) {
+        region.void = true;
+    }
+    let faces = (0..out.faces.len()).map(|f| record::from_face(0, f, Change::Kept)).collect();
+    let h = record_history(&out, 1, faces, |e, _, _| vec![EdgeOrigin::Edge { operand: 0, edge: e }]);
+    let (result, same) = record_body(&out)?;
+    with_history(result, same, h, &record::counts(&[body]))
 }
 
 /// Face `face` of a body alone, as a surface body of one face (its edges and vertices only).
@@ -1344,6 +1368,15 @@ pub(crate) fn nearest_parameter_in(c: &ExactCurve, [a, b]: [f64; 2], p: Vec3, sa
 /// neighbours agree (outward on a solid). The result's history is over `bodies`: each face the one
 /// it was sewn from, each edge the edges sewn into it.
 pub fn stitch(bodies: &[&Body], tol: f64) -> Result<Body> {
+    stitch_using(bodies, tol, false)
+}
+
+/// Sew for the explicit Sew command, using its requested gap limit in both sewing passes.
+pub fn stitch_at_requested_tolerance(bodies: &[&Body], tol: f64) -> Result<Body> {
+    stitch_using(bodies, tol, true)
+}
+
+fn stitch_using(bodies: &[&Body], tol: f64, requested: bool) -> Result<Body> {
     crate::checks::stitch(bodies.len())?;
     for b in bodies {
         b.require_brep("stitch")?;
@@ -1359,10 +1392,10 @@ pub fn stitch(bodies: &[&Body], tol: f64) -> Result<Body> {
     let (body, h) = if crate::validation::step() == crate::validation::Step::Defer {
         // A result the stitch's check passes as made is kept checked; only one it refuses is left
         // to the feature's end, where the carried-fault verdict judges it with its operands.
-        let (body, h, valid) = imp::stitched_deferred(&c.brep, tol)?;
+        let (body, h, valid) = imp::stitched_deferred(&c.brep, tol, requested)?;
         (if valid { body } else { body.left_unchecked("SMLib stitch", bodies) }, h)
     } else {
-        imp::stitched(&c.brep, tol)?
+        imp::stitched(&c.brep, tol, requested)?
     };
     let h = h.and_then(|h| carried(&h, &c, &offsets, bodies.len(), |operand, face| FaceOrigin::Face { operand, face }));
     Ok(body.with_checked_history(h, &record::counts(bodies)))
@@ -1487,6 +1520,106 @@ pub fn offset_faces(body: &Body, picked: &[usize], distance: f64, tolerance: f64
     let rec = result.record();
     let h = faces.map(|faces| record_history(rec, 1, faces, |_, between, faces| record::meeting(between, faces)));
     Ok(result.with_checked_history(h, &record::counts(&[body])))
+}
+
+/// The faces `picked` of `body` (indices in its face order) offset by `distance` along their
+/// normals with their sharp edges joined (tangency-labs/solidcraft#32027): see
+/// [`crate::offset_surface_with`]. The picked faces are taken in components joined by the edges
+/// they share. A component with an edge its faces turn sharply across moves as one sheet
+/// (`imp::offset_sheet_joined`: across the edge its faces are extended until their offsets meet,
+/// or trimmed where they cross, each face on its source's offset); the faces of all the others
+/// (one face, or faces meeting smoothly) are offset face by face in one [`offset_faces`], sewn
+/// within `tolerance`, so with no sharp edge the result is [`offset_faces`]' own.
+/// Components stay separate, as they are apart in `body`. A distance of zero copies the faces.
+/// Each face is the offset of the one it came from. A component the joined offset cannot be made
+/// of (the construction cannot close it, would leave a face out, the faces face different ways
+/// or three share an edge, or any other error of its own) is moved apart with the smooth ones,
+/// and said: one [`OffsetKeptApart`] each, with the body. So nothing the face-by-face offset
+/// (`corners: "apart"`, 0.66.0) builds is refused (#32959); only a stop or cancel, or the
+/// face-by-face offset's own refusal, is an error.
+pub fn offset_faces_joined(body: &Body, picked: &[usize], distance: f64, tolerance: f64) -> Result<(Body, Vec<OffsetKeptApart>)> {
+    let r = body.record();
+    if distance == 0.0 {
+        return Ok((offset_faces(body, picked, distance, tolerance)?, Vec::new()));
+    }
+    // the picked faces in components joined by the edges they share; where they cannot be
+    // grouped, all of them moved apart, said
+    let components = Parts::of(r, &picked.iter().map(|f| (*f, false)).collect::<Vec<_>>()).and_then(|parts| parts.shells()).map(|shells| {
+        shells.into_iter().map(|shell| shell.into_iter().filter_map(|i| picked.get(i).copied()).collect::<Vec<usize>>()).collect::<Vec<_>>()
+    });
+    let components = match components {
+        Ok(components) => components,
+        Err(e) => return apart_after(e, body, picked, distance, tolerance),
+    };
+    let mut made: Vec<Body> = Vec::with_capacity(components.len());
+    let mut smooth: Vec<usize> = Vec::new();
+    let mut kept_apart: Vec<OffsetKeptApart> = Vec::new();
+    for faces in &components {
+        let joined = if faces.len() > 1 { imp::offset_sheet_joined(r, faces, distance) } else { Ok(imp::Joined::Smooth) };
+        // the joined sheet as a body with its history over `body`
+        let joined = joined.and_then(|joined| match joined {
+            imp::Joined::Made(record, provenance) => {
+                let joined = Body::from_smlib_record(record)?;
+                let h = provenance.map(|faces| record_history(joined.record(), 1, faces, |_, between, faces| record::meeting(between, faces)));
+                Ok(Ok(joined.with_checked_history(h, &record::counts(&[body]))))
+            }
+            imp::Joined::Smooth => Ok(Err(None)),
+            imp::Joined::Apart(note) => Ok(Err(Some(note))),
+        });
+        let note = match joined {
+            Ok(Ok(sheet)) => {
+                made.push(sheet);
+                continue;
+            }
+            Ok(Err(note)) => note,
+            // any error of the joined offset but a stop moves the faces apart, its words said
+            Err(e) => Some(unless_stopped(e)?),
+        };
+        // the faces move apart, as `corners: "apart"` moves them, and the caller is told
+        if let Some(mut note) = note {
+            note.faces.clone_from(faces);
+            kept_apart.push(note);
+        }
+        smooth.extend_from_slice(faces);
+    }
+    // With no sharp edge joined anywhere, the face-by-face offset of every picked face, exactly
+    // as `corners: "apart"` gives it; otherwise the other components' faces in one such offset.
+    if made.is_empty() {
+        return Ok((offset_faces(body, picked, distance, tolerance)?, kept_apart));
+    }
+    if !smooth.is_empty() {
+        smooth.sort_unstable();
+        made.push(offset_faces(body, &smooth, distance, tolerance)?);
+    }
+    if made.len() == 1 {
+        return Ok((made.pop().ok_or_else(|| failed("offset: no faces were offset"))?, kept_apart));
+    }
+    // Each component's faces with their histories over `body`, put side by side unsewn: the
+    // components share no edge in `body`, so their offsets share none either. Where they cannot
+    // be, every face moved apart, said.
+    let pieces = made.iter().map(|m| (m.record().clone(), m.history().map(|h| h.faces.clone()).unwrap_or_default())).collect();
+    match sheet_of(pieces, false, &[body]) {
+        Ok(sheet) => Ok((sheet, kept_apart)),
+        Err(e) => apart_after(e, body, picked, distance, tolerance),
+    }
+}
+
+/// The faces `picked` of `body` moved apart by `distance` ([`offset_faces`]) after the joined
+/// offset of them stopped on `e` outside any one component: one note for all of them with `e`'s
+/// words. A stop or cancel passes through.
+fn apart_after(e: KernelError, body: &Body, picked: &[usize], distance: f64, tolerance: f64) -> Result<(Body, Vec<OffsetKeptApart>)> {
+    let mut note = unless_stopped(e)?;
+    note.faces = picked.to_vec();
+    Ok((offset_faces(body, picked, distance, tolerance)?, vec![note]))
+}
+
+/// The joined offset's error `e` as the note for faces moved apart ([`OffsetKeptApart::JOIN_FAILED`],
+/// its words kept); a stop or cancel ([`KernelError::Stopped`]) is no answer and is passed on.
+fn unless_stopped(e: KernelError) -> Result<OffsetKeptApart> {
+    match e {
+        KernelError::Stopped(_) => Err(e),
+        e => Ok(imp::join_failed(&e)),
+    }
 }
 
 /// A planar surface extended: the chosen straight edges (picked by points on them) move outward in
@@ -1672,7 +1805,7 @@ pub(crate) fn sheet_of(pieces: Vec<(Brep, Vec<FaceProv>)>, stitch: bool, operand
 /// The joined record `r` sewn where its faces share edges, each sewn face with the history of
 /// the face of `r` it was (from `faces`; `None` where that can't be told).
 fn stitch_joined(r: &Brep, faces: Option<Vec<FaceProv>>) -> Result<(Body, Option<Vec<FaceProv>>)> {
-    let (body, h) = imp::stitched(r, r.tolerance * 10.0)?;
+    let (body, h) = imp::stitched(r, r.tolerance * 10.0, false)?;
     // A stitched face keeps the tag of the joined record's face it was.
     let sewn = h.zip(faces).and_then(|(h, faces)| {
         h.faces
@@ -3231,9 +3364,9 @@ mod imp {
     /// stitch keeps at the feature's end, with the stitch's operands
     /// ([`crate::validation::check_kept`], the carried-fault verdict): the second value says it
     /// passed.
-    pub(super) fn stitched_deferred(r: &Brep, tol: f64) -> Result<(Body, Option<History>, bool)> {
+    pub(super) fn stitched_deferred(r: &Brep, tol: f64, requested: bool) -> Result<(Body, Option<History>, bool)> {
         let mut passed = None;
-        let (body, h) = stitched_with(r, tol, true, |_, made, _| {
+        let (body, h) = stitched_with(r, tol, true, requested, |_, made, _| {
             let check = made.check_stitched(CheckLevel::All).map_err(sm("stitch"))?;
             passed = check.is_valid().then_some(check);
             Ok(())
@@ -3246,9 +3379,9 @@ mod imp {
     /// and edges by their index in `r`); none where SMLib's import of `r` does not number it as
     /// `r` does. A result its check passes as the stitch made it is kept as checked
     /// ([`kept_as_checked`]).
-    pub(super) fn stitched(r: &Brep, tol: f64) -> Result<(Body, Option<History>)> {
+    pub(super) fn stitched(r: &Brep, tol: f64, requested: bool) -> Result<(Body, Option<History>)> {
         let mut passed = None;
-        let (body, h) = stitched_with(r, tol, true, |input, sewn, h| {
+        let (body, h) = stitched_with(r, tol, true, requested, |input, sewn, h| {
             let check = sewn.check_stitched(CheckLevel::All).map_err(sm("stitch"))?;
             if check.is_valid() {
                 passed = Some(check);
@@ -3277,7 +3410,7 @@ mod imp {
     /// [`stitched`] for Surface Offset's faces, not checked when the evaluation's validation mode
     /// is off (`crate::validation`). Under the other modes the stitch is checked here, as before.
     pub(super) fn stitched_offsets(r: &Brep, tol: f64) -> Result<(Body, Option<History>)> {
-        if crate::validation::skipped() { stitched_with(r, tol, true, |_, _, _| Ok(())) } else { stitched(r, tol) }
+        if crate::validation::skipped() { stitched_with(r, tol, true, false, |_, _, _| Ok(())) } else { stitched(r, tol, false) }
     }
 
     /// [`stitched`], taking a result whose check fails no more tests outside `exempt` than the
@@ -3291,7 +3424,7 @@ mod imp {
         exempt: &[u32],
     ) -> Result<(Body, Option<History>, Option<crate::GapRepair>)> {
         let mut checks = None;
-        let (body, h) = stitched_with(r, tol, false, |before, after, _| {
+        let (body, h) = stitched_with(r, tol, false, false, |before, after, _| {
             let before_check = before.check(CheckLevel::All).map_err(sm("stitch"))?;
             let before_failure = crate::validation::check_failure_of(&before_check);
             let was = crate::tolerance_heal::non_exempt_failures(before_failure.as_ref(), exempt);
@@ -3369,6 +3502,7 @@ mod imp {
         r: &Brep,
         tol: f64,
         cover: bool,
+        requested: bool,
         mut accept: impl FnMut(&SmBrep, &SmBrep, Option<&crate::history::History>) -> Result<()>,
     ) -> Result<(Body, Option<History>)> {
         // Import can rotate a loop's start, reverse a support's orientation, or
@@ -3376,7 +3510,14 @@ mod imp {
         // Use the same verified record/native correspondence as booleans.
         let (brep, order) = crate::native::smlib_record_ordered(r)?;
         let tagged = brep.tagged(0).map_err(sm("stitch"))?;
-        let (sewn, _closed) = if cover { tagged.stitch(tol) } else { tagged.stitch_uncovered(tol) }.map_err(sm("stitch"))?;
+        let (sewn, _closed) = if requested {
+            tagged.stitch_at_requested_tolerance(tol)
+        } else if cover {
+            tagged.stitch(tol)
+        } else {
+            tagged.stitch_uncovered(tol)
+        }
+        .map_err(sm("stitch"))?;
         // The record-level history the carried-fault verdict judges per curve is proven before the
         // result is accepted, so the check of the result sees the same history the body keeps. The
         // export that proves it rewrites what it exports (a sheet kinked a hair, #32959: its
@@ -3418,6 +3559,13 @@ mod imp {
                  keep the distance below {} mm in magnitude on that side",
                 mm(*radius)
             )),
+            // A face that collapses whole (a cylinder offset to its axis or past it, a sphere to
+            // its centre) leaves no face to build; the kernel says only that the body is empty.
+            Sm::Empty => Some(format!(
+                "offset: the distance {} mm leaves no surface: it reaches or passes the radius of curvature of the picked face on that side, \
+                 where the offset collapses; use a smaller distance",
+                mm(d.abs())
+            )),
             _ => None,
         };
         match words {
@@ -3433,6 +3581,215 @@ mod imp {
         let sheet = SmBrep::from_record(&one.brep, true).map_err(sm("offset"))?;
         let moved = sheet.offset_sheet(d).map_err(|e| offset_refused(d, e))?;
         if crate::validation::skipped() { moved.to_native().map_err(|e| failed(format!("SMLib offset: {e}"))) } else { checked(&moved, "offset") }
+    }
+
+    /// What [`offset_sheet_joined`] made of a component of the picked faces.
+    pub(super) enum Joined {
+        /// The joined sheet's record, with each face's history (`None` where SMLib's history
+        /// cannot be read).
+        Made(Brep, Option<Vec<FaceProv>>),
+        /// Faces that meet only smoothly, which the caller offsets face by face.
+        Smooth,
+        /// Faces the joined offset cannot be made of (the construction could not close it,
+        /// would leave a face out, or cannot take the faces as they are: [`not_joined`] and the
+        /// faces facing different ways): the caller moves them apart, saying so with this note
+        /// (its `faces` the caller's to fill).
+        Apart(OffsetKeptApart),
+    }
+
+    /// The faces `picked` of `r` offset by `d` as one sheet (`SmBrep::offset_sheet_joined`), when
+    /// their faces turn sharply across an edge they share: the result's record, with each face's
+    /// history (the offset of the picked face it came from). [`Joined::Smooth`] for faces that
+    /// meet only smoothly, [`Joined::Apart`] for faces the construction cannot take as they are
+    /// (facing different ways across a shared edge, an edge three of them share, a closed set
+    /// beside an open sheet), could not join, would leave a face out of or leave nothing of
+    /// ([`not_joined`]): the face-by-face offset builds those (tangency-labs/solidcraft#32959).
+    /// A stop or cancel passes through; any other error is the caller's to keep apart too.
+    /// Checked unless the evaluation's validation mode is off (`crate::validation`).
+    pub(super) fn offset_sheet_joined(r: &Brep, picked: &[usize], d: f64) -> Result<Joined> {
+        let one = Parts::of(r, &picked.iter().map(|f| (*f, false)).collect::<Vec<_>>())?.canonical()?;
+        let (sheet, order) = crate::native::smlib_record_ordered(&one.brep)?;
+        let turns = match sheet.turns_sharply(d) {
+            Ok(turns) => turns,
+            Err(e) => return not_joined(e, order.as_ref(), &one, picked),
+        };
+        if !turns {
+            return Ok(Joined::Smooth);
+        }
+        let picked_face = |canonical: usize| one.faces.get(canonical).and_then(|part| picked.get(*part).copied());
+        // neighbours facing different ways: a thicken refuses them; moved apart, each face's
+        // offset is on its own side, as the face-by-face offset makes it
+        // (the note names their edge, not a face: which of the two is turned is the user's to say)
+        if let Some([a, b]) = solidcore_ops::record_check::faces_facing_apart(&one.brep) {
+            let shared = one.brep.edges.iter().position(|e| match e.uses.as_slice() {
+                [x, y] => (x.face.min(y.face), x.face.max(y.face)) == (a, b),
+                _ => false,
+            });
+            return Ok(Joined::Apart(OffsetKeptApart {
+                faces: Vec::new(),
+                defect: OffsetKeptApart::FACING_APART.to_owned(),
+                stage: None,
+                cause: None,
+                unextended: None,
+                face: None,
+                edge: shared.and_then(|c| one.edges.get(c).copied()),
+            }));
+        }
+        let tagged = sheet.tagged(0).map_err(sm("offset"))?;
+        let moved = match tagged.offset_sheet_joined(d) {
+            Ok(moved) => moved,
+            Err(e) => return not_joined(e, order.as_ref(), &one, picked),
+        };
+        if !crate::validation::skipped() {
+            let check = moved.check(CheckLevel::All).map_err(sm("offset"))?;
+            if !check.is_valid() {
+                return Err(failed(format!("SMLib offset: SMLib's check refuses the result: {check}")));
+            }
+        }
+        let (record, kept) = moved.to_native_ordered().map_err(|e| failed(format!("SMLib offset: {e}")))?;
+        let faces = order.and_then(|order| moved.history().ok().and_then(|raw| raw.history(&[order], &kept).ok())).and_then(|h| {
+            h.faces
+                .iter()
+                .map(|f| match f.origins.as_slice() {
+                    [FaceOrigin::Face { face, .. }] => {
+                        Some(FaceProv { origins: vec![FaceOrigin::Offset { operand: 0, face: picked_face(*face)? }], change: Change::Generated })
+                    }
+                    _ => None,
+                })
+                .collect::<Option<Vec<_>>>()
+        });
+        Ok(Joined::Made(record, faces))
+    }
+
+    /// An index into SMLib's numbering `list` as the canonical record's: the same where SMLib
+    /// keeps no order.
+    fn canonical_index(list: Option<&Vec<usize>>, i: usize) -> Option<usize> {
+        match list {
+            Some(list) if !list.is_empty() => list.get(i).copied(),
+            _ => Some(i),
+        }
+    }
+
+    /// The body's face of SMLib's face `i` of the record `one` of the faces `picked` (numbered
+    /// `order`).
+    fn body_face(order: Option<&solidcraft_smlib::history::Order>, one: &Canonical, picked: &[usize], i: usize) -> Option<usize> {
+        canonical_index(order.map(|o| &o.faces), i).and_then(|c| one.faces.get(c)).and_then(|part| picked.get(*part)).copied()
+    }
+
+    /// The body's edge of SMLib's edge `i` of the record `one` (numbered `order`).
+    fn body_edge(order: Option<&solidcraft_smlib::history::Order>, one: &Canonical, i: usize) -> Option<usize> {
+        canonical_index(order.map(|o| &o.edges), i).and_then(|c| one.edges.get(c)).copied()
+    }
+
+    /// SMLib's refusal `e` of a joined sheet offset when it is the construction's own finding:
+    /// `SheetNotJoined` (it could not close the joined offset), `SheetFaceVanishes` (a face it
+    /// leaves nothing of, which moved on its own is all there), or the faces as they are not
+    /// joinable (`SheetNonManifold`, `SheetClosedBesideOpen`, `SheetOffsetEmpty`): what it found
+    /// and where, in the body's numbering, as the note the caller gives with the faces moved
+    /// apart.
+    fn kept_apart(
+        e: &solidcraft_smlib::Error,
+        order: Option<&solidcraft_smlib::history::Order>,
+        one: &Canonical,
+        picked: &[usize],
+    ) -> Option<OffsetKeptApart> {
+        use solidcore_ops::{Error as Ops, OffsetRefusal as Why};
+        use solidcraft_smlib::Error as Sm;
+        let (Sm::Refused(refusal) | Sm::RefusedWithDiagnostic { refusal, .. }) = e else {
+            return None;
+        };
+        match refusal {
+            Ops::OffsetRefused { face, why: Why::SheetNotJoined { defect, stage, cause, edge, unextended, unextended_operation } } => {
+                Some(OffsetKeptApart {
+                    faces: Vec::new(),
+                    defect: (*defect).to_owned(),
+                    stage: Some((*stage).to_owned()),
+                    cause: cause.map(|kind| kind.name().to_owned()),
+                    // the failed extension's kind, and the operation it came from where named
+                    unextended: unextended.map(|kind| match unextended_operation {
+                        Some(operation) => format!("{} in {operation}", kind.name()),
+                        None => kind.name().to_owned(),
+                    }),
+                    face: face.and_then(|f| body_face(order, one, picked, f)),
+                    edge: edge.and_then(|x| body_edge(order, one, x)),
+                })
+            }
+            // a face the joined offset leaves nothing of (trimmed away by its neighbours', or
+            // turned inside out): moved on its own it is all there, as 0.65.0 builds it, so the
+            // faces move apart and the note names it
+            Ops::OffsetRefused { face, why: Why::SheetFaceVanishes { .. } } => Some(OffsetKeptApart {
+                faces: Vec::new(),
+                defect: OffsetKeptApart::FACE_VANISHES.to_owned(),
+                stage: None,
+                cause: None,
+                unextended: None,
+                face: face.and_then(|f| body_face(order, one, picked, f)),
+                edge: None,
+            }),
+            // the joined offset's own refusals of the faces as they are: moved on its own each
+            // face is offset as the face-by-face offset (0.66.0) offsets it (#32959)
+            Ops::OffsetRefused { why: Why::SheetNonManifold { edge }, .. } => Some(OffsetKeptApart {
+                faces: Vec::new(),
+                defect: OffsetKeptApart::EDGE_OF_THREE.to_owned(),
+                stage: None,
+                cause: None,
+                unextended: None,
+                face: None,
+                edge: edge.and_then(|x| body_edge(order, one, x)),
+            }),
+            Ops::OffsetRefused { face, why: Why::SheetClosedBesideOpen } => Some(OffsetKeptApart {
+                faces: Vec::new(),
+                defect: OffsetKeptApart::CLOSED_BESIDE_OPEN.to_owned(),
+                stage: None,
+                cause: None,
+                unextended: None,
+                face: face.and_then(|f| body_face(order, one, picked, f)),
+                edge: None,
+            }),
+            Ops::OffsetRefused { why: Why::SheetOffsetEmpty { .. }, .. } => Some(OffsetKeptApart {
+                faces: Vec::new(),
+                defect: OffsetKeptApart::NOTHING_LEFT.to_owned(),
+                stage: None,
+                cause: None,
+                unextended: None,
+                face: None,
+                edge: None,
+            }),
+            _ => None,
+        }
+    }
+
+    /// What becomes of the faces `picked` (as the record `one` holds them, in SMLib's numbering
+    /// `order`) when SMLib's joined sheet offset stops on `e`: a stop or cancel passes through
+    /// ([`crate::smlib_stopped`]); the construction's own findings move the faces apart with
+    /// their note ([`kept_apart`]); anything else moves them apart too, its words in the note
+    /// ([`OffsetKeptApart::JOIN_FAILED`]). A face whose own offset cannot be made (one that
+    /// folds) is then refused by the face-by-face offset, in its words, as 0.66.0 refuses it.
+    /// So the joined offset never refuses what the face-by-face offset builds (#32959).
+    pub(super) fn not_joined(
+        e: solidcraft_smlib::Error,
+        order: Option<&solidcraft_smlib::history::Order>,
+        one: &Canonical,
+        picked: &[usize],
+    ) -> Result<Joined> {
+        if crate::smlib_stopped(&e) {
+            return Err(sm("offset")(e));
+        }
+        Ok(Joined::Apart(kept_apart(&e, order, one, picked).unwrap_or_else(|| join_failed(&sm("offset")(e)))))
+    }
+
+    /// The note for faces moved apart because their joined offset stopped on the error `e`, its
+    /// words kept ([`OffsetKeptApart::JOIN_FAILED`]).
+    pub(super) fn join_failed(e: &KernelError) -> OffsetKeptApart {
+        OffsetKeptApart {
+            faces: Vec::new(),
+            defect: OffsetKeptApart::JOIN_FAILED.to_owned(),
+            stage: None,
+            cause: Some(e.to_string()),
+            unextended: None,
+            face: None,
+            edge: None,
+        }
     }
 
     pub(super) fn curves(plane: &Plane, chain: &[Numbered]) -> Result<Vec<Curve>> {
@@ -3909,6 +4266,27 @@ mod tests {
         (a - b).abs() / b.abs().max(1e-9)
     }
 
+    /// A stop or cancel in the joined offset (#32959) is passed on as a stop, never turned into
+    /// faces moved apart with a note: SMLib's cancel of the joined construction, and a stop met
+    /// grouping the faces or putting the components together. Any other error is a note with its
+    /// words.
+    #[test]
+    fn a_stop_in_the_joined_offset_is_passed_on_not_kept_apart() {
+        use solidcore_record::{Plane, Seg2, Vec2};
+        let words = "SMLib offset: cancelled".to_owned();
+        assert_eq!(unless_stopped(KernelError::Stopped(words.clone())).unwrap_err(), KernelError::Stopped(words));
+        let note = unless_stopped(KernelError::Failed("x".into())).unwrap();
+        assert_eq!((note.defect.as_str(), note.cause.as_deref()), (OffsetKeptApart::JOIN_FAILED, Some("the operation failed: x")));
+        let plane = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Y };
+        let l = vec![Seg2::Line { a: Vec2::new(0.0, 50.0), b: Vec2::new(0.0, 0.0) }, Seg2::Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(80.0, 0.0) }];
+        let l = extrude_sheet(&plane, &[l], 0.0, 40.0).unwrap();
+        let one = Parts::of(l.record(), &[(0, false), (1, false)]).unwrap().canonical().unwrap();
+        let stopped = imp::not_joined(solidcraft_smlib::Error::Cancelled("offset"), None, &one, &[0, 1]);
+        assert!(matches!(stopped, Err(KernelError::Stopped(_))));
+        let body = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+        assert!(matches!(apart_after(KernelError::Stopped("stopped".into()), &body, &[0], 1.0, 0.01), Err(KernelError::Stopped(_))));
+    }
+
     /// kernel-api's morph options are a copy of solidcore's: the default the app builds (every
     /// field, a 1e-2 mm tolerance, scale 1, no flips, normal projection, normal-to-normal map, the
     /// whole body) is the one solidcore-ops defaults to, so a Morph saved without options runs the
@@ -4020,7 +4398,7 @@ mod tests {
         // Renumber the complete record before passing it to the native import.
         let record = record.canonical().unwrap().brep;
         Body::from_record(record.clone()).expect("rotated loops form a valid canonical source");
-        let (sewn, history) = imp::stitched(&record, 1e-6).unwrap();
+        let (sewn, history) = imp::stitched(&record, 1e-6, false).unwrap();
         let history = history.expect("cyclic loop starts preserve verified topology correspondence");
         history.check_counts((sewn.face_count(), sewn.edge_count()), &[(record.faces.len(), record.edges.len())]).unwrap();
         assert_eq!(sewn.face_count(), record.faces.len());
@@ -4140,8 +4518,7 @@ mod tests {
     }
 
     /// What a tapered sheet refuses: a loop that does not close, a taper of a right angle or
-    /// more, a taper that runs a hole into the outer wall (as the solid refuses it), no distance,
-    /// and numbers that are not finite.
+    /// more, no distance, and numbers that are not finite.
     /// One cubic from (0, 0) to (30, 0), bulging up, cut into three Bézier pieces at a third and
     /// two thirds: the spans of one spline.
     fn three_spans() -> [Seg2; 3] {
@@ -4249,16 +4626,6 @@ mod tests {
         let disc = Region2 { outer: Loop2::circle(Vec2::ZERO, 5.0), holes: vec![] };
         let one = std::slice::from_ref(&disc);
         assert!(extrude_sheet_tapered(&Plane::XY, one, &corner, 0.0, 10.0, 0.1).is_ok());
-        // A square of side 20 with a hole of radius 4 at its middle, leaning in by 30° over 10:
-        // the sides come in 5.77 and the hole grows by as much, so they meet (10 − 5.77 < 4 + 5.77).
-        let ring = Region2 {
-            outer: Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(20.0, 0.0), Vec2::new(20.0, 20.0), Vec2::new(0.0, 20.0)]),
-            holes: vec![Loop2::circle(Vec2::new(10.0, 10.0), 4.0)],
-        };
-        assert!(
-            extrude_sheet_tapered(&Plane::XY, std::slice::from_ref(&ring), &corner, 0.0, 10.0, -30f64.to_radians()).is_err(),
-            "the hole meets the outer wall"
-        );
         assert!(extrude_sheet_tapered(&Plane::XY, one, &corner, 0.0, 10.0, std::f64::consts::FRAC_PI_2).is_err());
         assert!(extrude_sheet_tapered(&Plane::XY, one, &corner, 0.0, 10.0, f64::NAN).is_err());
         assert!(extrude_sheet_tapered(&Plane::XY, one, &corner, 2.0, 2.0, 0.1).is_err());
@@ -4276,6 +4643,74 @@ mod tests {
         };
         let e = extrude_sheet_tapered(&Plane::XY, &[open], &corner, 0.0, 10.0, 0.1).unwrap_err();
         assert!(e.to_string().contains("closed"), "{e}");
+    }
+
+    /// A hole the taper drives through the outer wall still builds a sheet of the walls that
+    /// remain (#33460). A 20 mm square with a hole of radius 4 at its middle, asked for 10 tall
+    /// and drafted 30° inward: each wall moves d = z / √3. The hole meets a side at d = 3 and
+    /// covers the corners at d = 24 − 14√2, and the solid ends there. Up to that distance the
+    /// section is the inset square less the part of the disk still inside it, and the sheet is
+    /// that solid's walls.
+    #[test]
+    fn a_tapered_sheet_builds_when_a_hole_breaks_the_side() {
+        use std::f64::consts::PI;
+        let corner = [crate::DraftCorner::default()];
+        let ring = Region2 {
+            outer: Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(20.0, 0.0), Vec2::new(20.0, 20.0), Vec2::new(0.0, 20.0)]),
+            holes: vec![Loop2::circle(Vec2::new(10.0, 10.0), 4.0)],
+        };
+        let angle = 30f64.to_radians();
+        let sheet = extrude_sheet_tapered(&Plane::XY, std::slice::from_ref(&ring), &corner, 0.0, 10.0, -angle).unwrap();
+        assert!(sheet.is_surface());
+        let solid = crate::extrude_tapered(&Plane::XY, &ring, 10.0, 1.0, -angle, corner[0]).unwrap();
+        assert!(solid.validity().is_empty(), "{:?}", solid.validity());
+        let d_end = 24.0 - 14.0 * 2.0_f64.sqrt();
+        let z_end = d_end / angle.det_tan();
+        let (sheet_m, solid_m) = (measure(&sheet).unwrap(), measure(&solid).unwrap());
+        assert!((solid_m.bbox.max.z - z_end).abs() < 1e-9 && solid_m.bbox.min.z.abs() < 1e-9, "{:?}", solid_m.bbox);
+        assert!(
+            (sheet_m.bbox.max.z - z_end).abs() < 1e-9 && sheet_m.bbox.min.x.abs() < 1e-9 && (sheet_m.bbox.max.x - 20.0).abs() < 1e-9,
+            "{:?}",
+            sheet_m.bbox
+        );
+        // Area of the section and the length of its outline, against the distance d the walls move.
+        let section = |d: f64| {
+            let (half, radius) = (10.0 - d, 4.0 + d);
+            if radius <= half {
+                return (4.0 * half * half - PI * radius * radius, 8.0 * half + 2.0 * PI * radius);
+            }
+            let past = (radius * radius - half * half).max(0.0).sqrt();
+            let cap = (half / radius).clamp(-1.0, 1.0).det_acos();
+            let area = 4.0 * half * half - PI * radius * radius + 4.0 * radius * radius * cap - 4.0 * half * past;
+            // What is left of the four sides, plus the circle's arc that is still inside the square.
+            let outline = 8.0 * half - 8.0 * past + 2.0 * PI * radius - 8.0 * radius * cap;
+            (area, outline)
+        };
+        // Exact while the disk is inside the square (d from 0 to 3). From the first touch to the
+        // corners, Gauss–Legendre, 8 nodes, on 32 pieces.
+        let (area_inside, outline_inside) = (876.0 - 93.0 * PI, 204.0 + 33.0 * PI);
+        let (nodes, weights) = (
+            [0.183_434_642_495_649_8, 0.525_532_409_916_329, 0.796_666_477_413_626_7, 0.960_289_856_497_536_3],
+            [0.362_683_783_378_362, 0.313_706_645_877_887_3, 0.222_381_034_453_374_5, 0.101_228_536_290_376_3],
+        );
+        let pieces = 32.0;
+        let (area_rest, outline_rest) = (0..32).fold((0.0, 0.0), |(area, outline), k| {
+            let (d0, dd) = (3.0 + k as f64 * (d_end - 3.0) / pieces, (d_end - 3.0) / pieces);
+            let mid = d0 + 0.5 * dd;
+            let both = nodes.iter().zip(weights).fold((0.0, 0.0), |(area, outline), (x, w)| {
+                let (a0, p0) = section(mid - 0.5 * dd * x);
+                let (a1, p1) = section(mid + 0.5 * dd * x);
+                (area + w * (a0 + a1), outline + w * (p0 + p1))
+            });
+            (area + both.0 * 0.5 * dd, outline + both.1 * 0.5 * dd)
+        });
+        // dz = √3 dd and the walls lean at 30°, so a wall's area is twice the integral of its outline.
+        let want_volume = (area_inside + area_rest) / angle.det_tan();
+        let want_area = 2.0 * (outline_inside + outline_rest);
+        assert!(rel(solid_m.volume, want_volume) < 1e-8, "{} vs {want_volume}", solid_m.volume);
+        assert!(rel(sheet_m.area, want_area) < 1e-5, "{} vs {want_area}", sheet_m.area);
+        let bottom = 400.0 - 16.0 * PI;
+        assert!(rel(sheet_m.area, solid_m.area - bottom) < 1e-6, "{} vs {}", sheet_m.area, solid_m.area - bottom);
     }
 
     /// Sheets revolved about the sketch's y axis, against their analytic areas: a cylinder (and a
@@ -5581,6 +6016,31 @@ mod tests {
         assert!(rel(measure(&t).unwrap().area, 30.0) < 1e-9);
         let t = trim(&s, &crate::SplitTool::Plane(pl), Vec3::new(8.0, 5.0, 0.0)).unwrap();
         assert!(rel(measure(&t).unwrap().area, 70.0) < 1e-9);
+    }
+
+    /// A tool that misses the whole surface is `None` from the trim that asks, for callers that
+    /// go on with the surface as it is (Surface Extend's up-to cuts read the refusal's words
+    /// before, #32938), and the same refusal in the same words from the trim that does not; a
+    /// tool that cuts is the same trim from both.
+    #[test]
+    fn a_trim_tells_a_tool_that_misses_without_its_words() {
+        let r = Region2 {
+            outer: Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(10.0, 0.0), Vec2::new(10.0, 10.0), Vec2::new(0.0, 10.0)]),
+            holes: vec![],
+        };
+        let s = patch_region(&Plane::XY, &r).unwrap();
+        let keep = [Vec3::new(1.0, 5.0, 0.0)];
+        let beside = crate::SplitTool::Plane(Plane::new(Vec3::new(30.0, 0.0, 0.0), Vec3::Y, Vec3::Z).unwrap());
+        assert!(crate::surface_trim::trim_keep_if_crossed(&s, &beside, crate::TrimKeep::Regions(&keep)).unwrap().is_none());
+        assert_eq!(
+            crate::trim_keep(&s, &beside, crate::TrimKeep::Regions(&keep)).unwrap_err(),
+            KernelError::Invalid("the tool does not cross the selected faces".into())
+        );
+        let across = crate::SplitTool::Plane(Plane::new(Vec3::new(3.0, 0.0, 0.0), Vec3::Y, Vec3::Z).unwrap());
+        let asked = crate::surface_trim::trim_keep_if_crossed(&s, &across, crate::TrimKeep::Regions(&keep)).unwrap().unwrap();
+        let plain = crate::trim_keep(&s, &across, crate::TrimKeep::Regions(&keep)).unwrap();
+        assert!(rel(measure(&asked).unwrap().area, 30.0) < 1e-9);
+        assert!(rel(measure(&plain).unwrap().area, 30.0) < 1e-9);
     }
 
     #[test]

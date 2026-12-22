@@ -964,8 +964,10 @@ pub fn switch(app: &mut SolveApp, i: usize) {
     // A network question pending for the old design is about its links; its answer must not act
     // on this one.
     app.network_prompt = None;
+    crate::open_meshing::resume_if_cold(app, false);
     if fit && !app.docs.restore_views {
         app.fit_view();
+        crate::open_meshing::frame_on_finish(app);
     }
     let a = app.docs.active;
     if let Some(s) = app.docs.slots.get_mut(a) {
@@ -5015,13 +5017,9 @@ pub fn take_file_drops(app: &mut SolveApp, ctx: &egui::Context) {
 pub fn open_files_at(app: &mut SolveApp, paths: impl Iterator<Item = String>, at: usize) {
     let mut at = at;
     for path in paths.filter(|p| !p.is_empty()) {
-        let mut request = crate::file_load::Request::new(&path, crate::file_load::Kind::Open);
-        request.new_tab_at = Some(at);
         // The Verify preference checks a design opened this way too, as File > Open does.
-        if app.preferences.verify_opened_designs && solidcraft_engine::io::is_design_path(&path) {
-            request.options.insert("verify".into(), json!(true));
-            request.auto_verify = true;
-        }
+        let mut request = crate::file_load::open_request(app, &path);
+        request.new_tab_at = Some(at);
         at = at.saturating_add(1);
         let _ = crate::file_load::begin_request(app, request);
     }

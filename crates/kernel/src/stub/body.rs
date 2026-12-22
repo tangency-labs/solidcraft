@@ -318,6 +318,21 @@ impl Body {
         }
     }
 
+    /// Bounds guaranteed to contain every point of `self`, paired with whether they are exact.
+    ///
+    /// # Errors
+    /// As [`Body::exact_bounds`].
+    pub fn conservative_bounds(&self) -> Result<(cad_geom::Aabb3, bool)> {
+        self.exact_bounds().map(|bb| (bb, true))
+    }
+
+    /// Identity of the bounds cell that would be measured if [`Body::conservative_bounds`] ran
+    /// now, or `None` when bounds are already available without calling the kernel.
+    #[must_use]
+    pub fn cold_bounds_key(&self) -> Option<usize> {
+        None
+    }
+
     /// The box its kernel gives, to frame a view; empty (counted) where it gives none.
     #[must_use]
     pub fn outline_bounds(&self) -> cad_geom::Aabb3 {
@@ -383,6 +398,13 @@ impl Body {
     #[must_use]
     pub fn nearest_face(&self, _p: Vec3) -> Option<(f64, usize)> {
         unanswered("Body::nearest_face", None)
+    }
+
+    /// [`Body::nearest_face`]'s distance for each of `points`: infinite (counted) in the stub
+    /// build, as the solidcore build's where none is answered.
+    #[must_use]
+    pub fn nearest_distances(&self, points: &[Vec3]) -> Vec<f64> {
+        unanswered("Body::nearest_distances", vec![f64::INFINITY; points.len()])
     }
 
     /// The face's plane, when it is planar; none (counted) in the stub build.
@@ -1279,6 +1301,11 @@ impl Body {
         unanswered("Body::face_boxes", None)
     }
 
+    /// No exact face boxes are available without a kernel.
+    pub fn touches_within(&self, _other: &Body, _tol: f64) -> Result<Option<bool>> {
+        unanswered("Body::touches_within", Ok(None))
+    }
+
     /// Which faces' boxes lie within `tol` of `p`: none in the stub build.
     #[must_use]
     pub fn faces_near(&self, _p: Vec3, _tol: f64) -> Option<Vec<bool>> {
@@ -1329,6 +1356,14 @@ impl Body {
     /// Always, in the stub build: it measures no face.
     pub fn face_within(&self, _p: Vec3, _reach: f64) -> Result<Option<usize>> {
         refused("the face within reach of a point")
+    }
+
+    /// Whether each of `points` has a face within `reach`.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it measures no face.
+    pub fn points_within_faces(&self, _points: &[Vec3], _reach: f64) -> Result<Vec<bool>> {
+        refused("the faces within reach of points")
     }
 
     /// The direction from edge `edge` into face `face`.
@@ -1447,6 +1482,26 @@ impl Body {
         _tol: f64,
     ) -> Result<Vec<solidcraft_kernel_api::op_values::OpenStretch>> {
         refused("open stretches")
+    }
+
+    /// Exact plane sections labelled by record face.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it reads no faces of its own.
+    pub fn plane_sections(&self, _plane: &Plane) -> Result<Vec<(usize, solidcraft_kernel_api::record::brep::Curve, [f64; 2])>> {
+        refused("plane sections")
+    }
+
+    /// Exact plane sections of the listed record faces only.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it reads no faces of its own.
+    pub fn selected_plane_sections(
+        &self,
+        _plane: &Plane,
+        _faces: &[usize],
+    ) -> Result<Vec<(usize, solidcraft_kernel_api::record::brep::Curve, [f64; 2])>> {
+        refused("plane sections")
     }
 
     /// The nearest points of face `face` of this body and face `other_face` of `other` held to
@@ -2122,6 +2177,37 @@ pub fn encode_native_body(_body: &Body) -> Result<Vec<u8>> {
     refused("encoding a body")
 }
 
+/// What a body's encoding is written from, as the solidcore build's `EncodedIdentity`: in the
+/// stub build, which encodes no body, the body held.
+#[derive(Clone, Debug)]
+pub struct EncodedIdentity(WeakBodyIdentity, usize);
+
+impl EncodedIdentity {
+    /// Whether `body` is the body this identity came from.
+    #[must_use]
+    pub fn matches(&self, body: &Body) -> bool {
+        self.0.matches(body)
+    }
+
+    /// Whether the body this identity came from is still alive anywhere.
+    #[must_use]
+    pub fn is_alive(&self) -> bool {
+        self.0.is_alive()
+    }
+
+    /// The body's [`Body::solid_id`] when the identity was taken.
+    #[must_use]
+    pub fn bucket(&self) -> usize {
+        self.1
+    }
+}
+
+/// The [`EncodedIdentity`] of `body`.
+#[must_use]
+pub fn encoded_identity(body: &Body) -> EncodedIdentity {
+    EncodedIdentity(body.weak_identity(), body.solid_id())
+}
+
 /// A coarse mesh of `body` (finer with `detail`, 1-8) charged to `remaining` triangles.
 ///
 /// # Errors
@@ -2166,6 +2252,21 @@ pub fn transform_matrix(_body: &Body, _m: [[f64; 4]; 4]) -> Result<Body> {
 /// # Errors
 /// Always, in the stub build.
 pub fn offset_surface(_body: &Body, _faces: &[usize], _distance: f64, _tolerance: f64) -> Result<Body> {
+    refused("offset")
+}
+
+/// Faces `faces` of `body` offset by `distance`, their sharp edges as `corners` says, with the
+/// faces moved apart that could not be joined.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn offset_surface_with(
+    _body: &Body,
+    _faces: &[usize],
+    _distance: f64,
+    _tolerance: f64,
+    _corners: solidcraft_kernel_api::OffsetCorners,
+) -> Result<(Body, Vec<solidcraft_kernel_api::OffsetKeptApart>)> {
     refused("offset")
 }
 
