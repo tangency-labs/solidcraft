@@ -2941,7 +2941,10 @@ fn reached_body<T>(reach: Reach<T>, refused: Option<KernelError>) -> Result<T> {
 
 /// Whether `cut`, the law strip or the extension `long` cut at a target, still holds part of its
 /// far edge (the target missed it there): a point of a far edge (an edge of `long`'s faces
-/// `faces` with neither end on the surface `body`) within `tol` of `cut`. `faces` are the faces
+/// `faces` with neither end nor its middle on the surface `body`) within `tol` of `cut`. A side
+/// edge of a face grown at two opposite sides runs from one extension's far end to the other's,
+/// both ends off `body`, but along the face's side as it was, its middle on `body` (#36215): it is
+/// no far edge, and the cut keeps it. `faces` are the faces
 /// that grew (a strip's every face, an extension's [`grown_in`]): a face that did not grow lies
 /// on `body`, edges and all, so it holds no far edge. Only their edges are asked whether they
 /// end on `body`, each a query over all its faces: asked of every edge of `long`, a sheet of many
@@ -2960,7 +2963,7 @@ fn keeps_far_edge(body: &Body, long: &Body, faces: &BTreeSet<usize>, cut: &Body,
         .collect();
     for e in long.edges(tol)?.into_iter().filter(|e| edges.contains(&e.index)) {
         let (Some(a), Some(b)) = (e.points.first(), e.points.last()) else { continue };
-        if body.face_at(*a, tol).is_some() || body.face_at(*b, tol).is_some() {
+        if body.face_at(*a, tol).is_some() || body.face_at(*b, tol).is_some() || body.face_at(e.mid, tol).is_some() {
             continue;
         }
         if e.points.iter().chain([&e.mid]).any(|p| cut.face_at(*p, 2.0 * tol).is_some()) {
@@ -3266,6 +3269,26 @@ mod tests {
             assert!(up.split_lines().is_none(), "{what}: {:?}", up.split_lines());
             assert!(!up.regularization_protected, "{what}");
         }
+    }
+
+    /// A face grown at two opposite sides up to one target reaches it at both (#36215): the half
+    /// cylinder of radius 10 about Z (angles 0…π, heights 0…20) extended at both its generators,
+    /// x = ±10, up to the plane y = −2. Its circle meets the plane at angles −asin(1/5) and
+    /// π + asin(1/5), so each side runs on through asin(1/5) of the circle:
+    /// 10 (π + 2 asin(1/5)) × 20, one face, down to y = −2. Each of the face's arcs then runs from
+    /// one extension's far end to the other's, along the arc as it was: no far edge, which once
+    /// kept every length short of the target until the two sides together wrapped past a turn.
+    #[test]
+    fn a_face_grown_at_two_opposite_sides_reaches_the_target_at_both() {
+        let s = cylinder_strip(PI);
+        let tool = SplitTool::Plane(Plane::from_normal(Vec3::new(0.0, -2.0, 0.0), Vec3::Y).unwrap());
+        let at = [Vec3::new(10.0, 0.0, 10.0), Vec3::new(-10.0, 0.0, 10.0)];
+        let up = extend_surface(&s, &at, &with(ExtendMode::Natural, ExtendLimit::UpTo(&tool), true)).unwrap();
+        let want = 10.0 * (PI + 2.0 * 0.2_f64.det_asin()) * 20.0;
+        assert!(rel(area(&up), want) < 1e-6, "{} against {want}", area(&up));
+        assert_eq!(up.face_count(), 1);
+        let bb = measure(&up).unwrap().bbox;
+        assert!((bb.min.y + 2.0).abs() < 1e-6, "{bb:?}");
     }
 
     /// The default (natural, by a distance, neighbours lengthened) on a plane's straight edges

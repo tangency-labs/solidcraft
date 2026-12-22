@@ -1138,26 +1138,23 @@ fn short_side_facing(
 
 /// Whether `x`, continued across its boundary edge `edge` (of `record`, its middle `mid`), comes
 /// nearer the target `gap` measures: one [`STEP`] out across the edge, square to it within the
-/// surface (the edge's tangent crossed with the face's normal, the way that leaves the face:
-/// the farther of the two points from the face), the gap falls by more than [`touch_of`]. An edge
-/// of a hole (not its face's first loop, as SMLib keeps them), which Extend refuses, an edge with
-/// no tangent there, or a face with no normal there, heads nowhere.
+/// surface (back along the direction into its face, [`Body::edge_inward`], read from the face's
+/// loop), the gap falls by more than [`touch_of`]. The step is at most half the gap at the edge,
+/// so the point stepped to never lies past the target, where its gap would grow again: an end a
+/// hair above the target still heads toward it. An edge of a hole (not its face's first loop,
+/// as SMLib keeps them), which Extend refuses, or an edge with no direction into its face there,
+/// heads nowhere.
 fn heads_toward(x: &Body, record: &solidcore_record::brep::Brep, edge: usize, mid: Vec3, gap: &Gap) -> Result<bool> {
     let Some(e) = record.edges.get(edge) else { return Ok(false) };
     let Some(face) = e.uses.first().filter(|u| u.r#loop == 0).map(|u| u.face as usize) else { return Ok(false) };
-    let Ok(curve) = ExactCurve::read(e.parameters()) else { return Ok(false) };
-    let Some(tangent) = curve.derivative(0.5 * (e.interval[0] + e.interval[1])) else { return Ok(false) };
-    let normal = match x.face_normal_at(face, mid) {
-        Ok(Some(n)) => n,
-        Ok(None) | Err(KernelError::Invalid(_)) => return Ok(false),
+    let inward = match x.edge_inward(edge, face) {
+        Ok(v) => Vec3::from(v),
+        Err(KernelError::Invalid(_) | KernelError::Failed(_)) => return Ok(false),
         Err(e) => return Err(e),
     };
-    let Some(across) = normal.cross(Vec3::from(tangent)).normalized() else { return Ok(false) };
-    let step = x.size() * STEP;
-    let (ahead, behind) = (mid + across * step, mid - across * step);
-    let off = |p: Vec3| distance_to(p, x, crate::distance::Members::Faces(&[face]));
-    let out = if off(ahead)? >= off(behind)? { ahead } else { behind };
-    Ok(gap.at(out)? < gap.at(mid)? - touch_of(x))
+    let here = gap.at(mid)?;
+    let step = (x.size() * STEP).min(0.5 * here);
+    Ok(gap.at(mid - inward * step)? < here - touch_of(x))
 }
 
 /// What a mutual trim keeps of `x`, which met the other as `m` ([`meet`]): `x` extended, where it
@@ -2648,12 +2645,22 @@ mod tests {
     }
 
     /// An arch along y = 2…8 on the circle of radius 5 about (x, z) = (0, `cz`): one face for
-    /// each arc of `arcs` (its start angle from +x toward +z, and its sweep), end to end.
+    /// each arc of `arcs` (its start angle from +x toward +z, and its sweep), end to end. Each arc
+    /// is extruded alone and the faces sewn, since one extrusion makes arcs of one circle one face.
     fn arch(cz: f64, arcs: &[(f64, f64)]) -> Body {
         // x across, z up; the plane's normal is −y, so −8…−2 along it is y = 8…2.
         let xz = Plane::new(Vec3::ZERO, Vec3::X, Vec3::Z).unwrap();
-        let chain = arcs.iter().map(|(start, sweep)| Seg2::Arc { center: Vec2::new(0.0, cz), radius: 5.0, start: *start, sweep: *sweep }).collect();
-        let a = extrude_sheet(&xz, &[chain], -8.0, -2.0).unwrap();
+        let faces: Vec<Body> = arcs
+            .iter()
+            .map(|(start, sweep)| {
+                let arc = vec![Seg2::Arc { center: Vec2::new(0.0, cz), radius: 5.0, start: *start, sweep: *sweep }];
+                extrude_sheet(&xz, &[arc], -8.0, -2.0).unwrap()
+            })
+            .collect();
+        let a = match faces.as_slice() {
+            [one] => one.clone(),
+            many => stitch(&many.iter().collect::<Vec<_>>(), 0.0).unwrap(),
+        };
         assert_eq!(a.face_count(), arcs.len());
         a
     }
@@ -2761,6 +2768,26 @@ mod tests {
             e.contains("the second surface can't be extended to meet the other one on every line it cuts it: its side at (-5.000, 5.000, 1.000)"),
             "{e}"
         );
+    }
+
+    /// An end a hair above its target still heads toward it (#36215's review): the half arch of
+    /// radius 5 about z = 0.001 (ends 0.001 above the floor z = 0). A step of a thousandth of the
+    /// arch's size (about 0.013) out across an end would land below the floor, its gap larger
+    /// than the end's; the step is at most half the gap, 0.0005, down the circle, which brings
+    /// the gap to about 0.0005, well over [`touch_of`] nearer. So both generators (x = ±5) head
+    /// toward the floor, and the two arcs (y = 2, 8), stepping along y, do not.
+    #[test]
+    fn an_end_a_hair_above_the_target_heads_toward_it() {
+        let (floor, a) = (floor_36215(), arch(0.001, &[(0.0, PI)]));
+        let on_floor = SplitTool::Face { body: &floor, face: 0 };
+        let gap = Target { one: true, tool: &on_floor, sheet: &floor }.gap(&a).unwrap();
+        let rim = boundary(&a).unwrap();
+        let record = crate::native::brep_record(&a).unwrap();
+        assert_eq!(rim.edges.len(), 4);
+        for ((mid, _), edge) in rim.edges.iter().zip(&rim.edge_ids) {
+            let end = mid.x.abs() > 4.9;
+            assert_eq!(heads_toward(&a, &record, *edge, *mid, &gap).unwrap(), end, "the edge at {mid}");
+        }
     }
 
     /// #36215's review: a shelf inside a pipe, short of it at both ends. The pipe is the bottom
