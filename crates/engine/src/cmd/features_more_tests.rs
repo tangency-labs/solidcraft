@@ -1032,7 +1032,7 @@ fn emboss_and_deboss_on_a_face() {
 /// and the plate have 5 faces, and each rib adds its two sides, its top and its slope.
 fn assert_ribs_on_a_boss(s: &mut Session, ribs: u32) {
     let pi = std::f64::consts::PI;
-    let one = 6.0 * (42.0 * 60.0 + 420.0) - 42.0 * (3.0 * 1591.0_f64.sqrt() + 1600.0 * 0.075_f64.asin());
+    let one = 6.0 * (42.0 * 60.0 + 420.0) - 42.0 * (3.0 * 1591.0_f64.sqrt() + 1600.0 * 0.075_f64.det_asin());
     let want = pi * (90.0 * 90.0 * 8.0 + 40.0 * 40.0 * 52.0) + f64::from(ribs) * one;
     let got = volume(s);
     assert!((got - want).abs() < 1e-6, "{ribs} ribs: {got} vs {want}");
@@ -1074,6 +1074,25 @@ fn a_rib_ending_in_a_post_thinner_than_itself_stays_on_its_side() {
     run(&mut s, "solid.rib", json!({"thickness": 6, "curves": ["top"], "extend": true}));
     assert!(in_body(&s, "Body1", [20.0, 2.5, 9.0]), "the rib");
     assert!(!in_body(&s, "Body1", [9.5, 2.5, 9.0]) && !in_body(&s, "Body1", [9.5, 0.0, 9.0]), "past the post");
+}
+
+/// A round post barely thicker than the rib, r 3.005 against 6: at the rib's faces it is only
+/// 2 sqrt(3.005^2 - 9) = 0.35 deep, so the end stops inside it and not past its far side. The rib adds
+/// 40 x 6 x 10 less the half of the post it runs into: 10 times 3 sqrt(r^2 - 9) + r^2 asin(3 / r).
+#[test]
+fn a_rib_ending_on_a_round_post_barely_thicker_than_itself_stays_inside_it() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 20, "height": 4, "corner": [-10, -10, 0], "operation": "new", "body_name": "Body1"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 3.005, "height": 20, "base": [0, 0, 4], "operation": "join"}));
+    let before = volume(&mut s);
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "flip": "x"}));
+    run(&mut s, "sketch.line", json!({"points": [[3.005, 14], [40, 14]], "ids": ["top"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.rib", json!({"thickness": 6, "curves": ["top"], "extend": false}));
+    let r: f64 = 3.005;
+    let want = 10.0 * (240.0 - 3.0 * (r * r - 9.0).sqrt() - r * r * (3.0 / r).det_asin());
+    let got = volume(&mut s) - before;
+    assert!((got - want).abs() < 1e-4, "{got} vs {want}");
 }
 
 /// `rib-ends-on-round-wall-0.69.0.sc` was saved by the 0.69.0 release: the eight ribs of

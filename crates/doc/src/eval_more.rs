@@ -867,10 +867,11 @@ fn exact_rib_outline(
 fn extend_rib_ends(st: &ModelState, ss: &SolvedSketch, pts: &mut Vec<Vec2>, t: f64, reach: f64, extend: bool) {
     let normal = ss.plane.normal();
     // A point the kernel cannot place counts as outside: the end then stays or runs on no further.
-    let solid = |q: Vec2, off: f64| {
+    let inside = |b: &ModelBody, q: Vec2, off: f64| {
         let w = ss.plane.to_world(q) + normal * off;
-        st.bodies.iter().any(|b| matches!(b.body.classify_point(w), Ok(c) if c != kernel::PointClass::Outside))
+        matches!(b.body.classify_point(w), Ok(c) if c != kernel::PointClass::Outside)
     };
+    let solid = |q: Vec2, off: f64| st.bodies.iter().any(|b| inside(b, q, off));
     let both = |q: Vec2| solid(q, t * 0.5) && solid(q, -t * 0.5);
     let step = (reach / 200.0).max(1e-3);
     for at_start in [true, false] {
@@ -882,10 +883,15 @@ fn extend_rib_ends(st: &ModelState, ss: &SolvedSketch, pts: &mut Vec<Vec2>, t: f
             if both(p) {
                 continue;
             }
-            // Without a gap on the way: a body beyond one is not the one the end is on.
-            let met = (1..=20).map(|i| t * f64::from(i) / 20.0).take_while(|d| solid(p + dir * *d, 0.0)).find(|d| both(p + dir * *d));
+            // Along the body the end is on, and no farther: one beyond a gap is another wall.
+            let met = st.bodies.iter().filter(|b| inside(b, p, 0.0)).find_map(|b| {
+                let mut within = (1..=60).map(|i| t * f64::from(i) / 60.0).take_while(|d| inside(b, p + dir * *d, 0.0));
+                within.find(|d| both(p + dir * *d))
+            });
             let Some(d) = met else { continue };
-            d + t * 0.05
+            // A little farther for a clear overlap, unless that comes out on the wall's far side.
+            let over = d + t * 0.05;
+            if both(p + dir * over) { over } else { d }
         } else {
             if !extend {
                 continue;
