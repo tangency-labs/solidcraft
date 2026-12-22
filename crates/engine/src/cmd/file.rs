@@ -12835,30 +12835,31 @@ Shape { geometry Box { size 2 2 2 } }",
     /// rim, on the exact disc, but outside the display triangles by up to the rim's sagitta, so
     /// 0.69.0 found the plate, 0.1 above, nearer and built the peg from z=10.1 to 15.1. The exact
     /// disc is at distance 0, so this version builds it from z=10 to 15. The open shows the saved
-    /// peg, says it came out differently, and Undo shows the rebuilt one.
+    /// peg and says it came out differently. The peg's body is kept as saved while the sketch,
+    /// which is not a body, is on the disc at once; Undo shows the rebuilt peg.
     #[test]
     fn a_sketch_on_a_curved_edged_face_saved_by_0_69_0_says_its_plane_moved() {
         use solidcraft_geom::PlaneGeom;
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/sketch-face-plane-0.69.0.sc");
         let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
         opened.execute("doc.open", &json!({"path": path})).unwrap();
-        let check = |s: &Session, what: &str, plane: f64| {
+        let check = |s: &Session, what: &str, sketch_z: f64, plane: f64| {
             let state = s.model.state();
             let sketch = s.doc.features.iter().find(|f| f.name == "Peg Sketch").unwrap().id;
             let frame = state.sketch(sketch).unwrap().plane;
-            assert!((frame.origin.z - plane).abs() < 1e-9 && frame.normal().z > 1.0 - 1e-12, "{what}: {frame:?}");
+            assert!((frame.origin.z - sketch_z).abs() < 1e-9 && frame.normal().z > 1.0 - 1e-12, "{what}: {frame:?}");
             let bounds = |name: &str| state.bodies.iter().find(|b| b.name == name).unwrap().body.exact_bounds().unwrap();
             let peg = bounds("Body3");
             assert!((peg.min.z - plane).abs() < 1e-9 && (peg.max.z - plane - 5.0).abs() < 1e-9, "{what}: {peg:?}");
             assert!((bounds("Body1").max.z - 10.0).abs() < 1e-9 && (bounds("Body2").max.z - 10.1).abs() < 1e-9, "{what}");
         };
-        check(&opened, "shown as saved at first", 10.1);
+        check(&opened, "shown as saved at first", 10.1, 10.1);
         let said = opened.settle_recheck(true).join(" ");
         assert!(said.contains("came out differently") && said.contains("Undo shows the rebuilt one"), "{said:?}");
-        check(&opened, "kept as saved", 10.1);
+        check(&opened, "kept as saved", 10.0, 10.1);
         opened.execute("edit.undo", &json!({})).unwrap();
-        check(&opened, "rebuilt", 10.0);
-        check(&Session::new((*opened.doc).clone()), "evaluated afresh", 10.0);
+        check(&opened, "rebuilt", 10.0, 10.0);
+        check(&Session::new((*opened.doc).clone()), "evaluated afresh", 10.0, 10.0);
     }
 
     /// `slot-tangent-to-bore-0.60.2.sc`, saved by the 0.60.2 release with its model: a block with
