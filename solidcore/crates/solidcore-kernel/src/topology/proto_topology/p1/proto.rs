@@ -27,6 +27,7 @@ use crate::query::face::p2 as face_p2;
 use crate::surface::surface::Surface;
 use crate::topology::brep::p2 as brep_p2;
 use crate::topology::edgeuse::p1 as eu1;
+use crate::topology::proto_topology::face_definitions::{Definition, FaceDefinitions};
 use crate::topology::proto_topology::p2::EXACT_TOL_FACTOR;
 use crate::topology::topology as topo;
 use crate::topology::{edge, vertex, vertexuse, Brep, EdgeId, VertexId};
@@ -2811,6 +2812,10 @@ pub struct ProtoTopologyManager<O> {
     /// Boolean returns it once every proto edge is resolved
     /// ([`ProtoTopologyManager::take_self_loop_refusal`]).
     self_loop_refusal: Option<SolidError>,
+    /// Not upstream (tangency-labs/solidcraft#35333): the definitions by the face they lie on,
+    /// for the splits of the imprint
+    /// ([`ProtoTopologyManager::definitions_a_split_can_move`]).
+    pub(in crate::topology::proto_topology) face_definitions: FaceDefinitions,
 }
 
 /// Not upstream: a point a proto vertex took in on one face of a B-rep across that face's
@@ -3050,6 +3055,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             seam_straddles: Vec::new(),
             coincident_edges: Vec::new(),
             self_loop_refusal: None,
+            face_definitions: FaceDefinitions::default(),
         })
     }
 
@@ -3325,6 +3331,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
 
     /// Mutable access to the vertex definition `vd`.
     pub fn vertex_def_mut(&mut self, vd: VertexDefId) -> Option<&mut VertexDefinition<O>> {
+        self.face_definitions.note(Definition::Vertex(vd));
         self.vertex_def_store
             .get_mut(vd.0 as usize)
             .and_then(Option::as_mut)
@@ -3340,6 +3347,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
 
     /// Mutable access to the edge definition `ed`.
     pub fn edge_def_mut(&mut self, ed: EdgeDefId) -> Option<&mut EdgeDefinition<O>> {
+        self.face_definitions.note(Definition::Edge(ed));
         self.edge_def_store
             .get_mut(ed.0 as usize)
             .and_then(Option::as_mut)
@@ -3420,7 +3428,9 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
     ///
     /// [`SolidError::InvalidInput`] when the store is full.
     pub fn insert_vertex_definition(&mut self, vd: VertexDefinition<O>) -> Result<VertexDefId> {
-        push_store(&mut self.vertex_def_store, vd).map(VertexDefId)
+        let id = push_store(&mut self.vertex_def_store, vd).map(VertexDefId)?;
+        self.face_definitions.note(Definition::Vertex(id));
+        Ok(id)
     }
 
     /// Stores an edge definition (`new (pOwner) SmEdgeDefinition(..)`).
@@ -3429,7 +3439,9 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
     ///
     /// [`SolidError::InvalidInput`] when the store is full.
     pub fn insert_edge_definition(&mut self, ed: EdgeDefinition<O>) -> Result<EdgeDefId> {
-        push_store(&mut self.edge_def_store, ed).map(EdgeDefId)
+        let id = push_store(&mut self.edge_def_store, ed).map(EdgeDefId)?;
+        self.face_definitions.note(Definition::Edge(id));
+        Ok(id)
     }
 
     /// Stores a copy of the edge definition `ed` (the copy constructor
