@@ -486,7 +486,7 @@ fn rebuilt_face(r: &Brep, f: usize) -> Result<Option<b::Face>> {
             };
             *end = u32::try_from(k).map_err(|_| invalid("too many vertices"))?;
         }
-        edges.push(TrimEdge { curve: &edge.curve, nurbs: edge.nurbs.as_ref(), interval: edge.interval, vertices: ends, tolerance: edge.tolerance });
+        edges.push(TrimEdge { curve: &edge.curve, nurbs: edge.nurbs.as_deref(), interval: edge.interval, vertices: ends, tolerance: edge.tolerance });
     }
     let points = vertices
         .iter()
@@ -513,14 +513,14 @@ fn rebuilt_face(r: &Brep, f: usize) -> Result<Option<b::Face>> {
     };
     let pcurves = solidcraft_smlib::pcurves::SmlibTrims.trims(&trim).map_err(KernelError::Failed)?;
     let mut out = face.clone();
-    out.nurbs = Some(form);
+    out.nurbs = Some(form.into());
     out.domain = domain;
     let mut it = pcurves.into_iter();
     for l in &mut out.loops {
         let b::Loop::Edges { edges } = l else { continue };
         let pcs = it.next().ok_or_else(|| invalid("pcurves of a loop"))?;
         for (u, pc) in edges.iter_mut().zip(pcs) {
-            u.pcurve = pc;
+            u.pcurve = pc.into();
         }
     }
     Ok(Some(out))
@@ -1675,7 +1675,7 @@ mod tests {
                         if let Loop::Edges { edges: loop_edges } = l {
                             for oe in loop_edges {
                                 if oe.edge == ei {
-                                    oe.pcurve = Curve2::Spline { knots: knots.clone(), points: pts.clone() };
+                                    oe.pcurve = Curve2::Spline { knots: knots.clone(), points: pts.clone() }.into();
                                 }
                             }
                         }
@@ -1768,7 +1768,7 @@ mod tests {
                     if let Loop::Edges { edges } = l {
                         for oe in edges {
                             if oe.edge == ei3 {
-                                oe.pcurve = Curve2::Spline { knots: vec![t30, t30, t31, t31], points: vec![project(a3), project(b3)] };
+                                oe.pcurve = Curve2::Spline { knots: vec![t30, t30, t31, t31], points: vec![project(a3), project(b3)] }.into();
                             }
                         }
                     }
@@ -1847,7 +1847,7 @@ mod tests {
         let wall_face =
             stale_rec.faces.iter_mut().find(|f| !matches!(f.surface, solidcore_record::brep::Surface::Plane { .. })).expect("cylindrical wall face");
         if let solidcore_record::brep::Loop::Edges { edges } = &mut wall_face.loops[0] {
-            if let solidcore_record::brep::Curve2::Spline { points, .. } = &mut edges[0].pcurve {
+            if let solidcore_record::brep::Curve2::Spline { points, .. } = &mut *edges[0].pcurve {
                 points[0][0] += 0.25;
             } else {
                 panic!("expected spline pcurve");
@@ -1922,7 +1922,7 @@ mod tests {
                 frame.y_axis = rot(frame.y_axis);
             }
             let mut nurbs = cyl_side.nurbs.clone();
-            let (u_min, u_period, v_min, v_period) = if let Some(Surface::RationalSpline { u_knots, v_knots, homogeneous }) = &mut nurbs {
+            let (u_min, u_period, v_min, v_period) = if let Some(Surface::RationalSpline { u_knots, v_knots, homogeneous }) = nurbs.as_deref_mut() {
                 for row in homogeneous.iter_mut() {
                     for h in row.iter_mut() {
                         let nx = h[0] * c - h[1] * s;
@@ -1955,7 +1955,7 @@ mod tests {
                     let p0 = record.vertices[ed.vertices[0] as usize].point;
                     let p1 = record.vertices[ed.vertices[1] as usize].point;
                     let [t0, t1] = ed.interval;
-                    oe.pcurve = Curve2::Spline { knots: vec![t0, t0, t1, t1], points: vec![uv_of(p0), uv_of(p1)] };
+                    oe.pcurve = Curve2::Spline { knots: vec![t0, t0, t1, t1], points: vec![uv_of(p0), uv_of(p1)] }.into();
                 }
             }
         }
@@ -2075,7 +2075,7 @@ mod tests {
             .map(|u| t0 + u * (t1 - t0))
             .collect();
         rec.edges[ei].curve = Curve::Circle { frame: Frame { origin: frame.origin, x_axis: x_rot, y_axis: y_rot }, radius };
-        rec.edges[ei].nurbs = Some(Curve::RationalSpline { knots: bad_knots, homogeneous: bad_h });
+        rec.edges[ei].nurbs = Some(Curve::RationalSpline { knots: bad_knots, homogeneous: bad_h }.into());
         rec.edges[ei].tolerance = 1e-4;
         rec.vertices[v_idx].tolerance = 1e-4;
 

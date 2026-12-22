@@ -1182,7 +1182,7 @@ fn face_of(mut parts: Parts, surface: b::Surface, uses: Vec<(b::Curve, [f64; 2],
             Ok(b::OrientedEdge {
                 edge: u32::try_from(i).map_err(|_| KernelError::Failed("ruled surface: an edge".into()))?,
                 forward: *forward,
-                pcurve,
+                pcurve: pcurve.into(),
             })
         })
         .collect::<Result<Vec<_>>>()?;
@@ -1210,7 +1210,7 @@ fn uv_bounds(loops: &[b::Loop]) -> Option<[[f64; 2]; 2]> {
     for l in loops {
         let b::Loop::Edges { edges } = l else { continue };
         for u in edges {
-            let pts: Vec<[f64; 2]> = match &u.pcurve {
+            let pts: Vec<[f64; 2]> = match &*u.pcurve {
                 b::Curve2::Spline { points, .. } => points.clone(),
                 b::Curve2::RationalSpline { homogeneous, .. } => homogeneous.iter().map(|h| [h[0] / h[2], h[1] / h[2]]).collect(),
             };

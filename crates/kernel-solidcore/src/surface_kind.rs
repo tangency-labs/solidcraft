@@ -169,7 +169,7 @@ pub fn same_surface(a: &FaceSurface, b: &FaceSurface, tol: f64, region: &solidcr
 /// surfaces. For `Surface::Blend` and `Surface::Sweep` faces, falls back to comparing their certified
 /// `nurbs` nets.
 pub fn same_face_record_surface(a: &Face, b: &Face, tol: f64) -> bool {
-    same_face_surface((&a.surface, a.nurbs.as_ref()), (&b.surface, b.nurbs.as_ref()), tol)
+    same_face_surface((&a.surface, a.nurbs.as_deref()), (&b.surface, b.nurbs.as_deref()), tol)
 }
 
 /// [`same_face_record_surface`] on two faces' exact surfaces ([`crate::Body::face_exact`]), of

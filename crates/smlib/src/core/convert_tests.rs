@@ -710,7 +710,7 @@ fn a_planar_body_record_stabilizes_after_one_import() {
         for l in &mut f.loops {
             let b::Loop::Edges { edges } = l else { panic!("expected edges") };
             for e in edges {
-                match &mut e.pcurve {
+                match &mut *e.pcurve {
                     b::Curve2::Spline { points, .. } => {
                         for p in points {
                             p[0] -= 2.0;
@@ -765,11 +765,11 @@ fn fitted_trims(rec: &b::Brep) -> Vec<(bool, Vec<u64>)> {
         for l in &f.loops {
             let b::Loop::Edges { edges } = l else { continue };
             for e in edges {
-                let (knots, numbers): (&[f64], Vec<f64>) = match &e.pcurve {
+                let (knots, numbers): (&[f64], Vec<f64>) = match &*e.pcurve {
                     b::Curve2::Spline { knots, points } => (knots, points.iter().flatten().copied().collect()),
                     b::Curve2::RationalSpline { knots, homogeneous } => (knots, homogeneous.iter().flatten().copied().collect()),
                 };
-                let n = numbers.len() / if matches!(e.pcurve, b::Curve2::Spline { .. }) { 2 } else { 3 };
+                let n = numbers.len() / if matches!(&*e.pcurve, b::Curve2::Spline { .. }) { 2 } else { 3 };
                 // order = knots − points; interior knots past the two end runs of `order`
                 if knots.len() > 2 * (knots.len() - n) {
                     out.push((e.forward, knots.iter().chain(&numbers).map(|x| x.to_bits()).collect()));

@@ -850,7 +850,7 @@ fn fallen_lump(body: &Body, rec: &Brep, del: &BTreeSet<usize>) -> Option<Vec<usi
     // By the edges' curves, not their ends: a circle edge has one vertex.
     let mut span = Aabb3::EMPTY;
     for e in lump.iter().flat_map(|&f| crate::offset::face_edges(rec, f)).filter_map(|e| rec.edges.get(e as usize)) {
-        crate::body::curve_hull(e.nurbs.as_ref().unwrap_or(&e.curve), e.interval, &mut span);
+        crate::body::curve_hull(e.nurbs.as_deref().unwrap_or(&e.curve), e.interval, &mut span);
     }
     if span.diagonal() > 0.5 * body.size() {
         return None;
@@ -1866,7 +1866,7 @@ fn heal(gap: Gap, rec: &Brep, del: &BTreeSet<usize>, size: f64, body: &Body) -> 
         let [va, vb] = edge.vertices;
         let (a, b) = (asm.point(va).ok_or_else(|| fail("vertex"))?, asm.point(vb).ok_or_else(|| fail("vertex"))?);
         let [t0, t1] = edge.interval;
-        let mid = solidcore_ops::eval_curve::ExactCurve::read(edge.nurbs.as_ref().unwrap_or(&edge.curve))
+        let mid = solidcore_ops::eval_curve::ExactCurve::read(edge.nurbs.as_deref().unwrap_or(&edge.curve))
             .ok()
             .and_then(|ev| ev.point(0.5 * (t0 + t1)))
             .ok_or_else(|| fail("a kept circle that cannot be evaluated"))?;
@@ -1914,7 +1914,7 @@ fn heal(gap: Gap, rec: &Brep, del: &BTreeSet<usize>, size: f64, body: &Body) -> 
                     solidcraft_kernel_services::brep::form::edge(&edge.curve, edge.interval, [&frame], q * 10.0)
             {
                 edge.curve = label;
-                edge.nurbs = Some(nurbs);
+                edge.nurbs = Some(nurbs.into());
                 edge.interval = interval;
             }
         }
@@ -1925,7 +1925,7 @@ fn heal(gap: Gap, rec: &Brep, del: &BTreeSet<usize>, size: f64, body: &Body) -> 
                 l.iter()
                     .map(|u| {
                         let e = asm.edges.get(u.edge as usize)?;
-                        let iv = solidcore_ops::label::curve_interval(&e.curve, e.nurbs.as_ref(), e.interval).unwrap_or(e.interval);
+                        let iv = solidcore_ops::label::curve_interval(&e.curve, e.nurbs.as_deref(), e.interval).unwrap_or(e.interval);
                         Some((&e.curve, iv, u.forward))
                     })
                     .collect::<Option<Vec<_>>>()
@@ -1951,9 +1951,9 @@ fn heal(gap: Gap, rec: &Brep, del: &BTreeSet<usize>, size: f64, body: &Body) -> 
         let outward = {
             let old = asm.faces.get(fi).and_then(Option::as_ref).ok_or_else(no_form)?;
             let old_on =
-                solidcraft_kernel_services::brep::eval::SurfaceEval::new(old.nurbs.as_ref().unwrap_or(&old.surface)).map_err(|_| no_form())?;
+                solidcraft_kernel_services::brep::eval::SurfaceEval::new(old.nurbs.as_deref().unwrap_or(&old.surface)).map_err(|_| no_form())?;
             let e = face.loops.iter().flatten().filter_map(|u| asm.edges.get(u.edge as usize)).find(|e| e.source.is_some()).ok_or_else(no_form)?;
-            let ev = solidcraft_kernel_services::brep::eval::CurveEval::new(e.nurbs.as_ref().unwrap_or(&e.curve)).map_err(|_| no_form())?;
+            let ev = solidcraft_kernel_services::brep::eval::CurveEval::new(e.nurbs.as_deref().unwrap_or(&e.curve)).map_err(|_| no_form())?;
             let p = ev.point(0.5 * (e.interval[0] + e.interval[1])).ok_or_else(no_form)?;
             let partials = |s: &solidcraft_kernel_services::brep::eval::SurfaceEval| {
                 let uv = s.project(p, None, size * 1e-6)?;
@@ -1968,12 +1968,12 @@ fn heal(gap: Gap, rec: &Brep, del: &BTreeSet<usize>, size: f64, body: &Body) -> 
             let e = asm.edges.get(u.edge as usize).ok_or_else(|| fail("edge"))?;
             // every point of the pcurve proved within the tolerance the edge stores (the one a
             // checker reads it at), never a looser one
-            let pcurve = solidcore_ops::cone_gap::proved_pcurve(&nurbs, domain, e.nurbs.as_ref().unwrap_or(&e.curve), e.interval, e.tolerance)
+            let pcurve = solidcore_ops::cone_gap::proved_pcurve(&nurbs, domain, e.nurbs.as_deref().unwrap_or(&e.curve), e.interval, e.tolerance)
                 .map_err(|e| fail(format!("face {fi} ({}): {e}", surface_kind(rec, fi))))?
                 .ok_or_else(|| fail(format!("face {fi} ({}): an edge on it has no pcurve proved on it", surface_kind(rec, fi))))?;
-            u.given = Some(pcurve);
+            u.given = Some(pcurve.into());
         }
-        face.nurbs = Some(nurbs);
+        face.nurbs = Some(nurbs.into());
         face.domain = Some(domain);
     }
     for &fi in del {
@@ -2107,7 +2107,7 @@ fn mover_closing(
 /// from `a` to `b`, from five samples of the edge (on its NURBS form when it has one).
 fn round_stretch(asm: &Assembly, w: &Wrap, edge: u32, a: Vec3, b: Vec3, tol: f64) -> Option<(Vec3, Vec3)> {
     let e = asm.edges.get(edge as usize)?;
-    let ev = solidcore_ops::eval_curve::ExactCurve::read(e.nurbs.as_ref().unwrap_or(&e.curve)).ok()?;
+    let ev = solidcore_ops::eval_curve::ExactCurve::read(e.nurbs.as_deref().unwrap_or(&e.curve)).ok()?;
     let [t0, t1] = e.interval;
     let pts: Vec<[f64; 3]> = (0..=4).map(|i| ev.point(t0 + (t1 - t0) * f64::from(i) / 4.0).map(arr)).collect::<Option<_>>()?;
     let (c, out) = w.round_side(&pts, arr(a), arr(b), tol)?;
@@ -2118,7 +2118,7 @@ fn round_stretch(asm: &Assembly, w: &Wrap, edge: u32, a: Vec3, b: Vec3, tol: f64
 /// `b`, from five samples of the edge, as [`round_stretch`] for a cylinder.
 fn cone_stretch(asm: &Assembly, k: &Cone, edge: u32, a: Vec3, b: Vec3, tol: f64) -> Option<(Vec3, Vec3)> {
     let e = asm.edges.get(edge as usize)?;
-    let ev = solidcraft_kernel_services::brep::eval::CurveEval::new(e.nurbs.as_ref().unwrap_or(&e.curve)).ok()?;
+    let ev = solidcraft_kernel_services::brep::eval::CurveEval::new(e.nurbs.as_deref().unwrap_or(&e.curve)).ok()?;
     let [t0, t1] = e.interval;
     let pts: Vec<Vec3> = (0..=4).map(|i| ev.point(t0 + (t1 - t0) * f64::from(i) / 4.0)).collect::<Option<_>>()?;
     k.round_side(&pts, a, b, tol)
@@ -4456,7 +4456,7 @@ mod tests {
             assert!(!top.is_empty());
             for e in top {
                 let [t0, t1] = e.interval;
-                let ev = solidcore_ops::eval_curve::ExactCurve::read(e.nurbs.as_ref().unwrap_or(&e.curve)).unwrap();
+                let ev = solidcore_ops::eval_curve::ExactCurve::read(e.nurbs.as_deref().unwrap_or(&e.curve)).unwrap();
                 let mid = ev.point(0.5 * (t0 + t1)).unwrap();
                 assert!(mid.x < d - 1e-6, "{r}: {mid:?}");
             }

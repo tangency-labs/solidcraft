@@ -2198,7 +2198,8 @@ mod tests {
                     oe.pcurve = Curve2::Spline {
                         knots: vec![t0, t0, t0, tm, tm, t1, t1, t1],
                         points: vec![uv(at(0.0)), uv(at(0.5)), uv(at(0.5)), uv(at(0.5)), uv(at(1.0))],
-                    };
+                    }
+                    .into();
                 }
             }
         }

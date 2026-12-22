@@ -2025,7 +2025,7 @@ fn a_prism_section_refuses_a_wall_displaced_from_its_caps() {
         unreachable!()
     };
     frame.origin[2] += 1000.0;
-    let Some(Surface::RationalSpline { homogeneous, .. }) = &mut wall.nurbs else {
+    let Some(Surface::RationalSpline { homogeneous, .. }) = wall.nurbs.as_deref_mut() else {
         panic!("the cylinder's wall has a rational net")
     };
     for p in homogeneous.iter_mut().flatten() {

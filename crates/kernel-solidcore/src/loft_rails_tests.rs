@@ -68,7 +68,7 @@ fn off_faces(b: &crate::Body, p: Vec3, keep: impl Fn(&solidcore_record::brep::Su
     b.record()
         .faces
         .iter()
-        .filter(|f| keep(f.nurbs.as_ref().unwrap_or(&f.surface)))
+        .filter(|f| keep(f.nurbs.as_deref().unwrap_or(&f.surface)))
         .filter_map(|f| {
             let s = solidcore_ops::eval_surface::ExactSurface::new(&f.surface).ok()?;
             let uv = s.project(p, None, f64::INFINITY)?;
@@ -675,7 +675,7 @@ fn control_box(b: &crate::Body) -> (Vec3, Vec3) {
         [h[0] / h[3], h[1] / h[3], h[2] / h[3]]
     };
     for f in &b.record.faces {
-        match f.nurbs.as_ref().unwrap_or(&f.surface) {
+        match f.nurbs.as_deref().unwrap_or(&f.surface) {
             rb::Surface::Spline { points, .. } => points.iter().flatten().for_each(|p| add(*p)),
             rb::Surface::RationalSpline { homogeneous, .. } => homogeneous.iter().flatten().for_each(|h| add(unweight(*h))),
             rb::Surface::Plane { .. } | rb::Surface::PlaneThrough { .. } => {}
@@ -683,7 +683,7 @@ fn control_box(b: &crate::Body) -> (Vec3, Vec3) {
         }
     }
     for e in &b.record.edges {
-        match e.nurbs.as_ref().unwrap_or(&e.curve) {
+        match e.nurbs.as_deref().unwrap_or(&e.curve) {
             rb::Curve::Line { start, end } => {
                 add(*start);
                 add(*end);
@@ -956,7 +956,7 @@ fn knot_creases(b: &crate::Body) -> (f64, Vec<solidcore_ops::eval_surface::Exact
     let mut worst = 0.0f64;
     let mut evals = Vec::new();
     for f in &b.record().faces {
-        let s = f.nurbs.as_ref().unwrap_or(&f.surface);
+        let s = f.nurbs.as_deref().unwrap_or(&f.surface);
         if matches!(s, rb::Surface::Plane { .. } | rb::Surface::PlaneThrough { .. }) {
             continue;
         }
@@ -1018,7 +1018,7 @@ fn edge_creases(b: &crate::Body, evals: &[solidcore_ops::eval_surface::ExactSurf
     let mut worst = 0.0f64;
     // Where two faces meet: each edge's points with the normals of the faces they lie on.
     for edge in &b.record().edges {
-        let curve = edge.nurbs.as_ref().unwrap_or(&edge.curve);
+        let curve = edge.nurbs.as_deref().unwrap_or(&edge.curve);
         let Ok(c) = solidcore_ops::eval_curve::ExactCurve::read(curve) else { continue };
         for j in 1..32 {
             let t = edge.interval[0] + (edge.interval[1] - edge.interval[0]) * f64::from(j) / 32.0;
@@ -1130,7 +1130,7 @@ fn knot_lines(b: &crate::Body) -> usize {
     b.record()
         .faces
         .iter()
-        .map(|f| match f.nurbs.as_ref().unwrap_or(&f.surface) {
+        .map(|f| match f.nurbs.as_deref().unwrap_or(&f.surface) {
             rb::Surface::Spline { u_knots, v_knots, .. } | rb::Surface::RationalSpline { u_knots, v_knots, .. } => {
                 distinct(u_knots) + distinct(v_knots)
             }

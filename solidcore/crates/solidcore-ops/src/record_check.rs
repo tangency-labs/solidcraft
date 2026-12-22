@@ -43,7 +43,7 @@ pub fn validate_built(b: &Brep) -> Result<()> {
 pub fn geometry(b: &Brep) -> Result<()> {
     for e in &b.edges {
         curve(&e.curve)?;
-        if let Some(n) = &e.nurbs {
+        if let Some(n) = e.nurbs.as_deref() {
             curve(n)?;
         }
     }
@@ -53,7 +53,7 @@ pub fn geometry(b: &Brep) -> Result<()> {
         if !matches!(f.surface, Surface::Blend { .. } | Surface::Sweep { .. }) {
             surface(&f.surface)?;
         }
-        if let Some(n) = &f.nurbs {
+        if let Some(n) = f.nurbs.as_deref() {
             surface(n)?;
         }
     }

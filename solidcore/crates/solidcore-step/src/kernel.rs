@@ -350,7 +350,7 @@ pub(crate) fn sign_cells_estimate(record: &solidcore_record::brep::Brep, shell: 
                 let curve = record
                     .edges
                     .get(used.edge as usize)
-                    .map_or(0, |edge| curve_controls(&edge.curve).max(edge.nurbs.as_ref().map_or(0, curve_controls)));
+                    .map_or(0, |edge| curve_controls(&edge.curve).max(edge.nurbs.as_deref().map_or(0, curve_controls)));
                 big |= n.max(curve) > SMALL_NET;
                 // the use's pieces (its pcurve as the kernel makes it has the edge's), and half
                 // the edge's gap: its two uses share it
@@ -709,7 +709,7 @@ pub(crate) fn shell_volume_estimate(record: &solidcore_record::brep::Brep, shell
     let mut evaluations = 0usize;
     for side in faces {
         let face = record.faces.get(side.face as usize)?;
-        let on = face.nurbs.as_ref().unwrap_or(&face.surface);
+        let on = face.nurbs.as_deref().unwrap_or(&face.surface);
         let (u_lines, v_lines) = knot_lines(on);
         let v0 = face.domain.get(1)?.first().copied()?;
         let mut loops = Vec::new();
@@ -739,7 +739,7 @@ pub(crate) fn shell_volume_estimate(record: &solidcore_record::brep::Brep, shell
         if token.as_ref().is_some_and(|t| t.check("STEP shell volume estimate").is_err()) {
             return None;
         }
-        let on = plan.face.nurbs.as_ref().unwrap_or(&plan.face.surface);
+        let on = plan.face.nurbs.as_deref().unwrap_or(&plan.face.surface);
         let eval = k::SurfaceEval::new(&c::surface(on).ok()?).ok()?;
         let loops: Vec<Vec<(&k::Curve2, bool, usize)>> =
             plan.loops.iter().map(|lp| lp.iter().map(|(pc, forward, pieces)| (pc, *forward, *pieces)).collect()).collect();

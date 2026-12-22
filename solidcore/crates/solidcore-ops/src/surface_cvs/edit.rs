@@ -1230,7 +1230,7 @@ fn follows(
             uses.push(if i == edge {
                 EdgeUse {
                     edge: u.edge,
-                    curve: src.nurbs.as_ref().unwrap_or(&src.curve),
+                    curve: src.nurbs.as_deref().unwrap_or(&src.curve),
                     interval: src.interval,
                     forward: u.forward != turned,
                     // made at the body's tolerance, as the splice makes it for the proof
@@ -1240,7 +1240,7 @@ fn follows(
             } else {
                 EdgeUse {
                     edge: u.edge,
-                    curve: e.nurbs.as_ref().unwrap_or(&e.curve),
+                    curve: e.nurbs.as_deref().unwrap_or(&e.curve),
                     interval: e.interval,
                     forward: u.forward,
                     tolerance: e.tolerance,
@@ -1250,7 +1250,7 @@ fn follows(
         }
         loops.push(uses);
     }
-    let surface = nf.nurbs.as_ref().unwrap_or(&nf.surface);
+    let surface = nf.nurbs.as_deref().unwrap_or(&nf.surface);
     match crate::pcurve::pcurves_within(surface, &loops, body.tolerance, None) {
         Ok(_) => Ok(true),
         Err(crate::pcurve::Error::Failed(_)) => Ok(false),

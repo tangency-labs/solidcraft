@@ -730,7 +730,7 @@ fn frame_extent(f: &Face) -> Option<[f64; 2]> {
     for l in &f.loops {
         let Loop::Edges { edges } = l else { continue };
         for u in edges {
-            let vs: Vec<Option<f64>> = match &u.pcurve {
+            let vs: Vec<Option<f64>> = match &*u.pcurve {
                 Curve2::Spline { points, .. } => points.iter().map(|p| Some(p[1])).collect(),
                 Curve2::RationalSpline { homogeneous, .. } => {
                     homogeneous.iter().map(|h| (h[2].is_finite() && h[2] > 0.0).then(|| h[1] / h[2])).collect()
@@ -771,7 +771,7 @@ fn frame_extent(f: &Face) -> Option<[f64; 2]> {
 /// a form, on another label, where the form does not evaluate, or where its points at the two `v`
 /// lie at one height (a form with the angle round the axis in `v`): the `v` then stand as read.
 fn form_heights(f: &Face, vs: [f64; 2]) -> Option<[f64; 2]> {
-    let form = f.nurbs.as_ref()?;
+    let form = f.nurbs.as_deref()?;
     let (Surface::Cylinder { frame, .. } | Surface::Cone { frame, .. }) = &f.surface else {
         return None;
     };

@@ -1054,7 +1054,7 @@ fn canonical(
         let edge = edges.get(e as usize).ok_or(Unsupported::Invalid("edge"))?;
         let source = *at(&edge_source, e as usize)?;
         edge_records.push(r::Edge {
-            nurbs: edge.nurbs.clone(),
+            nurbs: edge.nurbs.clone().map(Into::into),
             curve: edge.curve.clone(),
             interval: edge.interval,
             vertices,
@@ -1082,7 +1082,7 @@ fn canonical(
                         out.push(r::OrientedEdge {
                             edge: edge_id(e)?,
                             forward,
-                            pcurve: pcurve.clone(),
+                            pcurve: pcurve.clone().into(),
                         });
                     }
                     r::Loop::Edges { edges: out }
@@ -1090,7 +1090,7 @@ fn canonical(
             });
         }
         face_records.push(r::Face {
-            nurbs: face.nurbs.clone(),
+            nurbs: face.nurbs.clone().map(Into::into),
             surface: face.surface.clone(),
             domain: face.domain,
             loops,

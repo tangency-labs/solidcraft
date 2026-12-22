@@ -964,7 +964,7 @@ fn emboss_impl(body: &Body, anchor: Option<Vec3>, plane: &Plane, regions: &[Regi
         // Curved and slanted edges, and their pcurves, are fitted within a quarter of the body's
         // tolerance each.
         let wall_form = label.as_ref().and_then(|f| OnForm::of(f, o, axis, radial, tangent));
-        let wall_form = wall_form.zip(selected.nurbs.as_ref()).zip(label.as_ref()).and_then(|((on, n), f)| on.on_face(n, f, o, axis));
+        let wall_form = wall_form.zip(selected.nurbs.as_deref()).zip(label.as_ref()).and_then(|((on, n), f)| on.on_face(n, f, o, axis));
         // A form on the face's own arcs takes the footprint's angles about its middle.
         let (x_lo, x_hi) = mapped
             .iter()
@@ -1060,7 +1060,7 @@ fn emboss_impl(body: &Body, anchor: Option<Vec3>, plane: &Plane, regions: &[Regi
             // here (the cap's frame's quarter grid, as the pcurves are) over the region's box.
             let (nurbs, domain) = if reg.loops().flat_map(|l| &l.lp.segs).any(|seg| !wall.exact(seg)) {
                 let (n, d) = wall.cap_form_turned(&region, rr, cap_turn)?;
-                (Some(n), Some(d))
+                (Some(n.into()), Some(d))
             } else {
                 (None, None)
             };
@@ -2475,7 +2475,7 @@ impl Wrap {
     /// segment `seg`: its pcurves are fitted on that form.
     fn check_wall_form(&self, selected: &AFace, seg: Option<&Seg2>) -> Result<()> {
         let refuse = || fail("the wall's surface form is not one of equal circular arcs");
-        let (Some(on), Some(nurbs), Some(seg)) = (self.wall_form, selected.nurbs.as_ref(), seg) else { return Err(refuse()) };
+        let (Some(on), Some(nurbs), Some(seg)) = (self.wall_form, selected.nurbs.as_deref(), seg) else { return Err(refuse()) };
         let c = seg.start();
         let (mut u, v) = (on.u0 + on.k * on.param(on.delta + on.sigma * c.x / self.r), on.v0 + on.vk * c.y);
         // Onto the face's own turn of a form on the quarter grid (four quarters to a turn); a
@@ -2667,7 +2667,7 @@ impl Wrap {
             v_knots: vec![0.0, 0.0, 1.0, 1.0],
             points: lower.iter().zip(&upper).map(|(a, b)| vec![arr(*a), arr(*b)]).collect(),
         };
-        let line = |a: [f64; 2], b: [f64; 2]| Some(Curve2::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![a, b] });
+        let line = |a: [f64; 2], b: [f64; 2]| Some(Curve2::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![a, b] }.into());
         let lp = vec![
             AUse { edge: eb, forward: true, given: line([0.0, 0.0], [1.0, 0.0]) },
             AUse { edge: rb, forward: true, given: line([1.0, 0.0], [1.0, 1.0]) },
@@ -2679,7 +2679,7 @@ impl Wrap {
         let below = self.pcurve(seg, q, on_wall, self.r)?;
         let cap_on_form = OnForm { delta: self.cap_form.delta - cap_turn, ..self.cap_form };
         let above = self.pcurve(seg, q, cap_on_form, rr)?;
-        Ok((AUse { edge: eb, forward: true, given: Some(below) }, AUse { edge: et, forward: true, given: Some(above) }, face))
+        Ok((AUse { edge: eb, forward: true, given: Some(below.into()) }, AUse { edge: et, forward: true, given: Some(above.into()) }, face))
     }
 }
 
@@ -4370,7 +4370,7 @@ mod tests {
         let wall = rec.faces.iter().position(|f| matches!(f.surface, Surface::Cylinder { radius, .. } if (radius - 10.).abs() < 1e-9)).unwrap();
         let Surface::Cylinder { frame, .. } = &rec.faces[wall].surface else { panic!("a cylinder") };
         let own = OnForm::of(frame, Vec3::ZERO, Vec3::Z, Vec3::X, Vec3::Y)
-            .and_then(|w| w.on_face(rec.faces[wall].nurbs.as_ref().unwrap(), frame, Vec3::ZERO, Vec3::Z))
+            .and_then(|w| w.on_face(rec.faces[wall].nurbs.as_deref().unwrap(), frame, Vec3::ZERO, Vec3::Z))
             .unwrap();
         assert!(own.phi < QUARTER - 0.1, "{own:?} {:?}", rec.faces[wall].nurbs);
         let under_flange =

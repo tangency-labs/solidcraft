@@ -1404,7 +1404,7 @@ fn splice_judged(
         for (l, ps) in f.loops.iter_mut().zip(pcurves) {
             if let Loop::Edges { edges } = l {
                 for (u, p) in edges.iter_mut().zip(ps) {
-                    u.pcurve = p;
+                    u.pcurve = p.into();
                 }
             }
         }
@@ -1499,7 +1499,7 @@ fn face_pcurves(
             let e = b.edges.get(i).ok_or(Error::Argument)?;
             uses.push(crate::pcurve::EdgeUse {
                 edge: u.edge,
-                curve: e.nurbs.as_ref().unwrap_or(&e.curve),
+                curve: e.nurbs.as_deref().unwrap_or(&e.curve),
                 interval: e.interval,
                 forward: u.forward,
                 tolerance: if proved && !edited && moved.contains(&i) {
@@ -1516,7 +1516,7 @@ fn face_pcurves(
         }
         loops.push(uses);
     }
-    let surface = f.nurbs.as_ref().unwrap_or(&f.surface);
+    let surface = f.nurbs.as_deref().unwrap_or(&f.surface);
     let domain = edited.then_some(f.domain);
     crate::pcurve::pcurves_within(surface, &loops, tol, domain).map_err(|e| match e {
         crate::pcurve::Error::Failed(_) if !edited && planar(f) => {
@@ -1950,7 +1950,7 @@ fn side_of(sheet: &Brep, edge: usize) -> Result<Boundary> {
     else {
         return Err(Error::Argument);
     };
-    let Curve2::Spline { points: uv, .. } = &used.pcurve else {
+    let Curve2::Spline { points: uv, .. } = &*used.pcurve else {
         return Err(Error::Argument);
     };
     let on = |k: usize, at: f64| uv.iter().all(|p| p.get(k) == Some(&at));
@@ -2095,7 +2095,7 @@ fn untrimmed_face(face: &Face) -> Result<((&[f64], &[f64]), RecordNet<'_>)> {
         return trimmed;
     };
     for used in edges {
-        let Curve2::Spline { points: uv, .. } = &used.pcurve else {
+        let Curve2::Spline { points: uv, .. } = &*used.pcurve else {
             return trimmed;
         };
         let side = |k: usize, at: f64| uv.iter().all(|p| p.get(k) == Some(&at));

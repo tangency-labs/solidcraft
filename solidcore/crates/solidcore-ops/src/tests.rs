@@ -1435,7 +1435,8 @@ fn periodic_seam_completion_splits_real_boundaries_and_keeps_their_shell() {
                     intervals[i][1],
                 ],
                 points: pc[i].to_vec(),
-            },
+            }
+            .into(),
         })
         .collect();
     let source = Record {
@@ -1490,11 +1491,11 @@ fn periodic_seam_completion_splits_real_boundaries_and_keeps_their_shell() {
     // The inserted curve-on-surface must be stored as its exact iso B-spline,
     // retaining its own edge parameter rather than the surface's [0, h].
     assert!(matches!(
-        seam.nurbs.as_ref().unwrap_or(&seam.curve),
+        seam.nurbs.as_deref().unwrap_or(&seam.curve),
         Curve::Spline { .. } | Curve::RationalSpline { .. }
     ));
     if let Curve::Spline { knots, .. } | Curve::RationalSpline { knots, .. } =
-        seam.nurbs.as_ref().unwrap_or(&seam.curve)
+        seam.nurbs.as_deref().unwrap_or(&seam.curve)
     {
         // This clamped ruling's form must retain the seam parameter, not height.
         assert_eq!(knots.first(), Some(&seam.interval[0]));
@@ -1622,7 +1623,7 @@ fn periodic_seam_completion_replaces_a_seam_that_overshoots_the_cut() {
         .map(|(u, pcurve)| OrientedEdge {
             edge: u.0 as u32,
             forward: u.1,
-            pcurve,
+            pcurve: pcurve.into(),
         })
         .collect();
     let source = Record {
@@ -1802,7 +1803,7 @@ fn fitted_pcurve_sheet_completes(reversed: bool) {
         .map(|(i, pcurve)| OrientedEdge {
             edge: i as u32,
             forward: directions[i],
-            pcurve,
+            pcurve: pcurve.into(),
         })
         .collect();
     let source = Record {
@@ -1862,7 +1863,7 @@ fn fitted_pcurve_sheet_completes(reversed: bool) {
         for l in &face.loops {
             let Loop::Edges { edges } = l else { continue };
             for u in edges {
-                let points: Vec<[f64; 2]> = match &u.pcurve {
+                let points: Vec<[f64; 2]> = match &*u.pcurve {
                     Curve2::Spline { points, .. } => points.clone(),
                     Curve2::RationalSpline { homogeneous, .. } => homogeneous
                         .iter()
@@ -1997,7 +1998,8 @@ fn periodic_seam_completion_keeps_every_trim_over_its_edge_interval() {
             pcurve: Curve2::Spline {
                 knots: vec![t0, t0, t1, t1],
                 points: vec![[q as f64 + 0.5, v], [q as f64 + 1.5, v]],
-            },
+            }
+            .into(),
         }
     };
     // The bottom rim runs along u, the top rim against it, the wall on the left of both.
@@ -2072,7 +2074,7 @@ fn periodic_seam_completion_keeps_every_trim_over_its_edge_interval() {
         panic!("the wall's first loop is an edge loop");
     };
     let (Curve2::Spline { knots, .. } | Curve2::RationalSpline { knots, .. }) =
-        &mut edges[0].pcurve;
+        &mut *edges[0].pcurve;
     let (first, last) = (knots[0], knots[knots.len() - 1]);
     for t in knots.iter_mut().filter(|t| **t == last) {
         *t = 0.5 * (first + last);
@@ -2093,7 +2095,7 @@ fn periodic_seam_completion_keeps_every_trim_over_its_edge_interval() {
     };
     let edge_interval = completed.edges[edges[0].edge as usize].interval;
     let (Curve2::Spline { knots, .. } | Curve2::RationalSpline { knots, .. }) =
-        &mut edges[0].pcurve;
+        &mut *edges[0].pcurve;
     for t in knots.iter_mut().filter(|t| **t == edge_interval[0]) {
         *t += 5.5e-17;
     }
@@ -2235,7 +2237,7 @@ fn periodic_seams_complete_on_a_voided_solid() {
         for l in &mut face.loops {
             let Loop::Edges { edges } = l else { continue };
             for u in edges {
-                match &mut u.pcurve {
+                match &mut *u.pcurve {
                     Curve2::Spline { points, .. } => {
                         for p in points {
                             p[0] += period;

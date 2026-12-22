@@ -149,7 +149,7 @@ fn smooth_order1_polar_rational_cap_offsets_and_shells_in_both_directions() {
     let mut cap_idx = None;
     for (i, f) in rec.faces.iter_mut().enumerate() {
         if matches!(f.surface, Surface::Sphere { .. }) {
-            let nurbs = f.nurbs.take().unwrap();
+            let nurbs = f.nurbs.take().unwrap().into_inner();
             assert!(
                 matches!(nurbs, Surface::RationalSpline { .. }),
                 "expected rational spline NURBS form, got {nurbs:?}"
@@ -222,7 +222,7 @@ fn smooth_order1_polar_rational_cap_offsets_and_shells_in_both_directions() {
     let mut stripped_dome = 0usize;
     for f in &mut cap_rec.faces {
         if matches!(f.surface, Surface::Sphere { .. }) {
-            let nurbs = f.nurbs.take().unwrap();
+            let nurbs = f.nurbs.take().unwrap().into_inner();
             assert!(matches!(nurbs, Surface::RationalSpline { .. }));
             f.surface = nurbs;
             stripped_dome += 1;
@@ -1895,7 +1895,7 @@ fn net_sheet(homogeneous: Vec<Vec<[f64; 4]>>, u_knots: Vec<f64>, v_knots: Vec<f6
         .map(|(edge, (_, _, forward, pcurve))| OrientedEdge {
             edge: edge as u32,
             forward: *forward,
-            pcurve: pcurve.clone(),
+            pcurve: pcurve.clone().into(),
         })
         .collect();
     let surface = if rational {

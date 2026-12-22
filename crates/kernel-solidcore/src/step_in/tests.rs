@@ -4394,7 +4394,7 @@ fn nearly_round_spindle_torus_pin_end_in_halves_imports_whole() {
     for &e in &meridians {
         let edge = &rec.edges[e];
         for &f in &torus {
-            let b = sm.curve_face_gap_bound(edge.nurbs.as_ref().unwrap_or(&edge.curve), edge.interval, f, 1e-9).unwrap().unwrap();
+            let b = sm.curve_face_gap_bound(edge.nurbs.as_deref().unwrap_or(&edge.curve), edge.interval, f, 1e-9).unwrap().unwrap();
             assert!(b < 1e-8 && b < edge.tolerance, "edge {e} face {f}: {b}");
         }
     }
@@ -6246,7 +6246,7 @@ fn a_swept_tube_wall_with_its_seam_on_the_knots_start_reads_whole() {
         .faces
         .iter()
         .filter_map(|face| {
-            let domain = solidcore_ops::eval_surface::ExactSurface::new(face.nurbs.as_ref().unwrap_or(&face.surface)).unwrap().domain();
+            let domain = solidcore_ops::eval_surface::ExactSurface::new(face.nurbs.as_deref().unwrap_or(&face.surface)).unwrap().domain();
             domain.period[0].map(|period| (domain.range[0], period))
         })
         .collect();
@@ -6292,7 +6292,7 @@ fn assert_periodic_trim_domains_and_seams(body: &Body) {
     let record = body.record();
     let mut seams = 0;
     for (fi, face) in record.faces.iter().enumerate() {
-        let domain = solidcore_ops::eval_surface::ExactSurface::new(face.nurbs.as_ref().unwrap_or(&face.surface)).unwrap().domain();
+        let domain = solidcore_ops::eval_surface::ExactSurface::new(face.nurbs.as_deref().unwrap_or(&face.surface)).unwrap().domain();
         for l in &face.loops {
             let Loop::Edges { edges } = l else { continue };
             for u in edges {
@@ -6997,7 +6997,7 @@ fn a_round_face_off_its_frames_quarter_lines_is_formed_within_one_turn() {
         let b = &imp.bodies[0];
         assert!(b.closed && b.refused.is_none(), "{start} {sweep}: {:?} {:?}", b.refused, imp.warnings);
         let wall = b.face_origin.iter().position(|f| *f == 53).unwrap();
-        let Some(solidcore_record::brep::Surface::RationalSpline { u_knots, .. }) = &b.body.record().faces[wall].nurbs else {
+        let Some(solidcore_record::brep::Surface::RationalSpline { u_knots, .. }) = b.body.record().faces[wall].nurbs.as_deref() else {
             panic!("the wall's form")
         };
         assert!(u_knots[u_knots.len() - 1] - u_knots[0] <= 4.0, "{start}: the wall's form spans {u_knots:?}");
@@ -7113,7 +7113,7 @@ fn a_balls_halves_with_seams_off_each_others_quarter_lines_each_form_within_one_
         let meshed = b.body.faces(0.005).unwrap();
         for half in [56, 66] {
             let fi = b.face_origin.iter().position(|f| *f == half).unwrap();
-            let Some(solidcore_record::brep::Surface::RationalSpline { u_knots, .. }) = &b.body.record().faces[fi].nurbs else {
+            let Some(solidcore_record::brep::Surface::RationalSpline { u_knots, .. }) = b.body.record().faces[fi].nurbs.as_deref() else {
                 panic!("the half's form")
             };
             assert!(u_knots[u_knots.len() - 1] - u_knots[0] <= 4.0, "{lower_first}: face #{half}'s form spans {u_knots:?}");
@@ -7352,7 +7352,9 @@ fn a_torus_face_round_most_of_its_tube_is_formed_within_one_turn_of_it() {
         assert!(b.closed && b.refused.is_none(), "{tube:?}: {:?} {:?}", b.refused, imp.warnings);
         let face = b.face_origin.iter().position(|f| *f == 53).unwrap();
         let record = b.body.record();
-        let Some(solidcore_record::brep::Surface::RationalSpline { v_knots, .. }) = &record.faces[face].nurbs else { panic!("the tube's form") };
+        let Some(solidcore_record::brep::Surface::RationalSpline { v_knots, .. }) = record.faces[face].nurbs.as_deref() else {
+            panic!("the tube's form")
+        };
         assert!(v_knots[v_knots.len() - 1] - v_knots[0] <= 4.0, "{tube:?}: the tube's form spans {v_knots:?}");
         let m = measure(&b.body).unwrap();
         let (volume, area) = match tube {
@@ -8139,7 +8141,7 @@ fn polyhedron_record(corners: &[[f64; 3]], cycles: &[&[usize]], tol: f64) -> sol
             edges.push(OrientedEdge {
                 edge: e,
                 forward,
-                pcurve: Curve2::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![uv(corners[s]), uv(corners[t])] },
+                pcurve: Curve2::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![uv(corners[s]), uv(corners[t])] }.into(),
             });
         }
         faces.push(Face {
@@ -9546,7 +9548,7 @@ fn assert_face_domains_hold_their_trims(body: &Body) {
         for l in &face.loops {
             let Loop::Edges { edges } = l else { continue };
             for u in edges {
-                let points: Vec<[f64; 2]> = match &u.pcurve {
+                let points: Vec<[f64; 2]> = match &*u.pcurve {
                     Curve2::Spline { points, .. } => points.clone(),
                     Curve2::RationalSpline { homogeneous, .. } => homogeneous.iter().map(|h| [h[0] / h[2], h[1] / h[2]]).collect(),
                 };
@@ -12801,7 +12803,7 @@ fn circular_seam_end_cuts_cover_the_edges_parameter_interval() {
     };
     for face in &mut record.faces {
         if matches!(face.surface, solidcore_record::brep::Surface::Cone { .. }) {
-            face.nurbs = Some(full.clone());
+            face.nurbs = Some(full.clone().into());
         }
     }
 
@@ -12813,13 +12815,13 @@ fn circular_seam_end_cuts_cover_the_edges_parameter_interval() {
             if face.nurbs.is_none() && !matches!(face.surface, solidcore_record::brep::Surface::RationalSpline { .. }) {
                 return None;
             }
-            let domain = solidcore_ops::eval_surface::ExactSurface::new(face.nurbs.as_ref().unwrap_or(&face.surface)).unwrap().domain();
+            let domain = solidcore_ops::eval_surface::ExactSurface::new(face.nurbs.as_deref().unwrap_or(&face.surface)).unwrap().domain();
             let dir = domain.period.iter().position(Option::is_some)?;
             let seam = domain.range[dir].unwrap().1;
             face.loops.iter().enumerate().find_map(|(li, l)| {
                 let Loop::Edges { edges } = l else { return None };
                 edges.iter().enumerate().find_map(|(ui, u)| {
-                    let points = match &u.pcurve {
+                    let points = match &*u.pcurve {
                         Curve2::Spline { points, .. } => points.clone(),
                         Curve2::RationalSpline { homogeneous, .. } => homogeneous.iter().map(|p| [p[0] / p[2], p[1] / p[2]]).collect(),
                     };
@@ -12835,7 +12837,7 @@ fn circular_seam_end_cuts_cover_the_edges_parameter_interval() {
     // their geometry, so the endpoint at issue is the ordinary double 2.
     let edge = &mut record.edges[ei as usize];
     let shift = 2.0 - edge.interval[0];
-    let curve = edge.nurbs.as_mut().expect("the circle's rational parameter form");
+    let curve = edge.nurbs.as_deref_mut().expect("the circle's rational parameter form");
     let knots = match curve {
         solidcore_record::brep::Curve::Spline { knots, .. } | solidcore_record::brep::Curve::RationalSpline { knots, .. } => knots,
         _ => panic!("a circular NURBS form"),
@@ -12854,7 +12856,7 @@ fn circular_seam_end_cuts_cover_the_edges_parameter_interval() {
         for l in &mut face.loops {
             let Loop::Edges { edges } = l else { continue };
             for u in edges.iter_mut().filter(|u| u.edge == ei) {
-                let knots = match &mut u.pcurve {
+                let knots = match &mut *u.pcurve {
                     Curve2::Spline { knots, .. } | Curve2::RationalSpline { knots, .. } => knots,
                 };
                 for k in knots {
@@ -12864,7 +12866,7 @@ fn circular_seam_end_cuts_cover_the_edges_parameter_interval() {
         }
     }
     let Loop::Edges { edges } = &mut record.faces[fi].loops[li] else { panic!("rim loop") };
-    let knots = match &mut edges[ui].pcurve {
+    let knots = match &mut *edges[ui].pcurve {
         Curve2::Spline { knots, points } => {
             for p in points {
                 p[dir] += delta;

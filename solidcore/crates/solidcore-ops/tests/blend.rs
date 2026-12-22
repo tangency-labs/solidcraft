@@ -1282,7 +1282,7 @@ fn post_foot_blends_refuse_a_floor_trim_shifted_into_the_sweep() {
                     return None;
                 };
                 let index = edges.iter().position(|occurrence| {
-                    matches!(&occurrence.pcurve, Curve2::Spline { points, .. }
+                    matches!(&*occurrence.pcurve, Curve2::Spline { points, .. }
                         if matches!(points.as_slice(), [a, z] if a[0] == 0.0 && z[0] == 10.0))
                 })?;
                 Some((edges.as_mut_slice(), index))
@@ -1291,7 +1291,7 @@ fn post_foot_blends_refuse_a_floor_trim_shifted_into_the_sweep() {
     }
 
     fn uv(occurrence: &mut OrientedEdge) -> &mut [[f64; 2]] {
-        let Curve2::Spline { points, .. } = &mut occurrence.pcurve else {
+        let Curve2::Spline { points, .. } = &mut *occurrence.pcurve else {
             panic!("the floor trim is a spline");
         };
         points.as_mut_slice()
@@ -5047,7 +5047,7 @@ fn a_records_procedural_blend_is_certified_once_on_a_kernel() {
         .iter_mut()
         .find(|f| matches!(f.surface, solidcore_record::brep::Surface::Blend { .. }))
         .unwrap();
-    match face.nurbs.as_mut() {
+    match face.nurbs.as_deref_mut() {
         Some(solidcore_record::brep::Surface::Spline { points, .. }) => points[1][1][0] += 1e-9,
         Some(solidcore_record::brep::Surface::RationalSpline { homogeneous, .. }) => {
             homogeneous[1][1][0] += 1e-9;
@@ -12516,7 +12516,7 @@ fn a_round_on_a_short_rib_s_cones_reads_back_from_its_record() {
     let mut nets = 0;
     for f in &mut record.faces {
         if matches!(f.surface, RecordSurface::Blend { .. }) {
-            f.surface = f.nurbs.take().unwrap();
+            f.surface = f.nurbs.take().unwrap().into_inner();
             nets += 1;
         }
     }
@@ -16959,7 +16959,7 @@ fn delete_fillet_chain_takes_a_round_off_between_planes_as_large_as_their_faces(
                 let Loop::Edges { edges } = lp else { continue };
                 for oe in edges {
                     // the control polygon holds the curve (positive weights)
-                    let points: Vec<[f64; 2]> = match &oe.pcurve {
+                    let points: Vec<[f64; 2]> = match &*oe.pcurve {
                         Curve2::Spline { points, .. } => points.clone(),
                         Curve2::RationalSpline { homogeneous, .. } => homogeneous
                             .iter()
@@ -17496,7 +17496,7 @@ fn tilt_cylinder(record: &mut Record, f: usize, angle: f64) {
     let y = frame.y_axis;
     let p = turn([o[0] + y[0], o[1] + y[1], o[2] + y[2]]);
     frame.y_axis = [p[0] - o[0], p[1] - o[1], p[2] - o[2]];
-    match &mut face.nurbs {
+    match face.nurbs.as_deref_mut() {
         Some(S::Spline { points, .. }) => {
             for p in points.iter_mut().flatten() {
                 *p = turn(*p);

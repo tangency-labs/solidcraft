@@ -94,7 +94,7 @@ fn circle_holes_touching(shift: f64) -> brep::Brep {
             tolerance: tol,
             uses: vec![brep::EdgeUseRef { face: 0, r#loop: 0, position, upper: false }],
         });
-        sides.push(brep::OrientedEdge { edge: position, forward: true, pcurve: brep::Curve2::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![*a, *b] } });
+        sides.push(brep::OrientedEdge { edge: position, forward: true, pcurve: brep::Curve2::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![*a, *b] }.into() });
     }
     let mut loops = vec![Loop::Edges { edges: sides }];
     // Top, left, bottom, right, top again: the side midpoints in the circle's turning order.
@@ -113,14 +113,14 @@ fn circle_holes_touching(shift: f64) -> brep::Brep {
         vertices.push(brep::Vertex { point: [centre[0], centre[1] + 0.5, 0.0], tolerance: tol });
         edges.push(brep::Edge {
             curve: Curve::Circle { frame: brep::Frame { origin: [centre[0], centre[1], 0.0], x_axis: [0.0, 1.0, 0.0], y_axis: [-1.0, 0.0, 0.0] }, radius: 0.5 },
-            nurbs: Some(Curve::RationalSpline { knots: knots.clone(), homogeneous: control.iter().map(|c| [c[0], c[1], 0.0, c[2]]).collect() }),
+            nurbs: Some(Curve::RationalSpline { knots: knots.clone(), homogeneous: control.iter().map(|c| [c[0], c[1], 0.0, c[2]]).collect() }.into()),
             interval: [0.0, 1.0],
             vertices: [vertex, vertex],
             tolerance: tol,
             uses: vec![brep::EdgeUseRef { face: 0, r#loop: hole, position: 0, upper: true }],
         });
         let edge = u32::try_from(edges.len() - 1).unwrap();
-        loops.push(Loop::Edges { edges: vec![brep::OrientedEdge { edge, forward: false, pcurve: brep::Curve2::RationalSpline { knots: knots.clone(), homogeneous: control } }] });
+        loops.push(Loop::Edges { edges: vec![brep::OrientedEdge { edge, forward: false, pcurve: brep::Curve2::RationalSpline { knots: knots.clone(), homogeneous: control }.into() }] });
     }
     brep::Brep {
         version: brep::VERSION,
@@ -215,14 +215,14 @@ fn circle_holes_touching_and_a_lune(shift: f64) -> brep::Brep {
         let (curve, control) = arc(h, c);
         b.edges.push(brep::Edge {
             curve,
-            nurbs: Some(Curve::RationalSpline { knots: knots.clone(), homogeneous: control.iter().map(|c| [c[0], c[1], 0.0, c[2]]).collect() }),
+            nurbs: Some(Curve::RationalSpline { knots: knots.clone(), homogeneous: control.iter().map(|c| [c[0], c[1], 0.0, c[2]]).collect() }.into()),
             interval: [0.0, 1.0],
             vertices: [first, first + 1],
             tolerance: tol,
             uses: vec![brep::EdgeUseRef { face, r#loop: 0, position, upper: !forward }],
         });
         let edge = u32::try_from(b.edges.len() - 1).unwrap();
-        sides.push(brep::OrientedEdge { edge, forward, pcurve: brep::Curve2::RationalSpline { knots: knots.clone(), homogeneous: control } });
+        sides.push(brep::OrientedEdge { edge, forward, pcurve: brep::Curve2::RationalSpline { knots: knots.clone(), homogeneous: control }.into() });
     }
     b.faces.push(brep::Face {
         surface: brep::Surface::Plane { origin: [0.0; 3], u_axis: [1.0, 0.0, 0.0], v_axis: [0.0, 1.0, 0.0] },
@@ -485,7 +485,7 @@ fn cylinder_with_displaced_boundary(offset: f64) -> brep::Brep {
             tolerance: tol,
             uses: vec![brep::EdgeUseRef { face: 0, r#loop: 0, position, upper: !forward }],
         });
-        uses.push(brep::OrientedEdge { edge: position, forward, pcurve });
+        uses.push(brep::OrientedEdge { edge: position, forward, pcurve: pcurve.into() });
     }
     brep::Brep {
         version: brep::VERSION,
@@ -501,7 +501,7 @@ fn cylinder_with_displaced_boundary(offset: f64) -> brep::Brep {
                 u_knots: arc_knots,
                 v_knots: vec![0.0, 0.0, 1.0, 1.0],
                 homogeneous: (0..=8).map(|i| vec![control(radius, 0.0, i), control(radius, height, i)]).collect(),
-            }),
+            }.into()),
             domain: [[0.0, 1.0], [0.0, 1.0]],
             loops: vec![Loop::Edges { edges: uses }],
         }],
@@ -700,7 +700,7 @@ mod refusals {
     fn move_pcurve(b: &mut brep::Brep, face: usize, du: f64) -> u32 {
         let Loop::Edges { edges } = &mut b.faces[face].loops[0] else { panic!("an edge loop") };
         let oe = &mut edges[0];
-        match &mut oe.pcurve {
+        match &mut *oe.pcurve {
             brep::Curve2::Spline { points, .. } => {
                 for p in points.iter_mut() {
                     p[0] += du;

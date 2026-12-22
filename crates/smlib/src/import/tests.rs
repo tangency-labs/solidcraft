@@ -47,7 +47,7 @@ fn polyhedron(corners: &[[f64; 3]], cycles: &[&[usize]]) -> Record {
             edges.push(OrientedEdge {
                 edge: e,
                 forward,
-                pcurve: Curve2::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![uv(corners[s]), uv(corners[t])] },
+                pcurve: Curve2::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![uv(corners[s]), uv(corners[t])] }.into(),
             });
         }
         faces.push(Face {
@@ -139,7 +139,7 @@ fn a_plane_on_other_axes_goes_as_smlibs_plane() {
         *domain = domain.map(|d| d.map(|x| x / 2.0));
         if let Some(Loop::Edges { edges }) = loops.get_mut(0) {
             for e in edges {
-                if let Curve2::Spline { points, .. } = &mut e.pcurve {
+                if let Curve2::Spline { points, .. } = &mut *e.pcurve {
                     points.iter_mut().for_each(|p| *p = p.map(|x| x / 2.0));
                 }
             }
@@ -375,7 +375,7 @@ fn a_patch_across_an_extruded_circles_seam_is_its_exact_cylinder() {
         .map(|k| OrientedEdge {
             edge: k as u32,
             forward: true,
-            pcurve: Curve2::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![corners[k], corners[(k + 1) % 4]] },
+            pcurve: (Curve2::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![corners[k], corners[(k + 1) % 4]] }).into(),
         })
         .collect();
     let line = Curve::Line { start: [0.0; 3], end: [1.0, 0.0, 0.0] };
@@ -415,7 +415,7 @@ fn extruded_arc(profile: [([f64; 2], f64); 3], length: f64) -> Record {
         .map(|k| OrientedEdge {
             edge: k as u32,
             forward: true,
-            pcurve: Curve2::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![corners[k], corners[(k + 1) % 4]] },
+            pcurve: (Curve2::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![corners[k], corners[(k + 1) % 4]] }).into(),
         })
         .collect();
     let line = Curve::Line { start: [0.0; 3], end: [1.0, 0.0, 0.0] };

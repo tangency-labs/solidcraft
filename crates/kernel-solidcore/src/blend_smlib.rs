@@ -310,7 +310,7 @@ mod imp {
         }
         let record = body.kernel_record();
         let e = record.edges.get(i)?;
-        let eval = solidcore_ops::eval_curve::ExactCurve::read(e.nurbs.as_ref().unwrap_or(&e.curve)).ok()?;
+        let eval = solidcore_ops::eval_curve::ExactCurve::read(e.nurbs.as_deref().unwrap_or(&e.curve)).ok()?;
         Some((eval, e.interval))
     }
 

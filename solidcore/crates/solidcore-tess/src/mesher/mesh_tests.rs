@@ -1512,17 +1512,17 @@ fn a_sliver_between_two_lines_on_the_same_vertices_meshes_closed() {
         });
         let brep::Loop::Edges { edges } = &mut b.faces[moved.face as usize].loops[moved.r#loop as usize] else { panic!("edges") };
         // That face's pcurve of it, on the second edge's interval.
-        let brep::Curve2::Spline { knots, points } = &edges[moved.position as usize].pcurve else { panic!("a line's pcurve") };
+        let brep::Curve2::Spline { knots, points } = &*edges[moved.position as usize].pcurve else { panic!("a line's pcurve") };
         assert_eq!((knots.len(), points.len()), (4, 2));
-        edges[moved.position as usize].pcurve = straight([0.0, 1.0], points[0], points[1]);
+        edges[moved.position as usize].pcurve = straight([0.0, 1.0], points[0], points[1]).into();
         let mut face = brep::Face {
             surface: brep::Surface::Plane { origin: xyz(p), u_axis: xyz(along), v_axis: xyz(across) },
             nurbs: None,
             domain: [[0.0, length], [0.0, GAP]],
             loops: vec![brep::Loop::Edges {
                 edges: vec![
-                    brep::OrientedEdge { edge: 0, forward: true, pcurve: straight(first.interval, [0.0, 0.0], [length, 0.0]) },
-                    brep::OrientedEdge { edge: twin, forward: false, pcurve: straight([0.0, 1.0], [0.0, 0.0], [length, GAP]) },
+                    brep::OrientedEdge { edge: 0, forward: true, pcurve: straight(first.interval, [0.0, 0.0], [length, 0.0]).into() },
+                    brep::OrientedEdge { edge: twin, forward: false, pcurve: straight([0.0, 1.0], [0.0, 0.0], [length, GAP]).into() },
                 ],
             }],
         };
@@ -1565,7 +1565,7 @@ fn box_with_retraced_line(fraction: [f64; 2], patch: bool) -> (brep::Brep, [f64;
     let (next, last) = (&edges[0], edges.last().expect("four edges"));
     // Each use's ends in (u, v), in the loop's order.
     let ends = |oe: &brep::OrientedEdge| {
-        let brep::Curve2::Spline { points, .. } = &oe.pcurve else {
+        let brep::Curve2::Spline { points, .. } = &*oe.pcurve else {
             panic!("a line's pcurve")
         };
         let (a, b) = (points[0], *points.last().expect("points"));
@@ -1581,7 +1581,7 @@ fn box_with_retraced_line(fraction: [f64; 2], patch: bool) -> (brep::Brep, [f64;
     let run = |forward| brep::OrientedEdge {
         edge: spur,
         forward,
-        pcurve: straight([0.0, 1.0], corner, out),
+        pcurve: straight([0.0, 1.0], corner, out).into(),
     };
     edges.splice(0..0, [run(true), run(false)]);
     let used = |position, upper| brep::EdgeUseRef {
@@ -2051,9 +2051,9 @@ fn bent_pole_patch(bump: f64, bend: f64, skew: f64) -> brep::Brep {
         edge(brep::Curve::Line { start: corner0, end: tip }, [0.0, 1.0], [0, 2], 2, false),
     ];
     let uses = vec![
-        brep::OrientedEdge { edge: 0, forward: true, pcurve: straight([0.0, 1.0], [0.0, 0.0], [1.0, 0.0]) },
-        brep::OrientedEdge { edge: 1, forward: true, pcurve: brep::Curve2::Spline { knots: right_knots, points: right.iter().map(|r| r.0).collect() } },
-        brep::OrientedEdge { edge: 2, forward: false, pcurve: straight([0.0, 1.0], [0.0, 0.0], [0.0, 1.0]) },
+        brep::OrientedEdge { edge: 0, forward: true, pcurve: straight([0.0, 1.0], [0.0, 0.0], [1.0, 0.0]).into() },
+        brep::OrientedEdge { edge: 1, forward: true, pcurve: brep::Curve2::Spline { knots: right_knots, points: right.iter().map(|r| r.0).collect() }.into() },
+        brep::OrientedEdge { edge: 2, forward: false, pcurve: straight([0.0, 1.0], [0.0, 0.0], [0.0, 1.0]).into() },
     ];
     brep::Brep {
         version: brep::VERSION,

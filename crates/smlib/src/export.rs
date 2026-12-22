@@ -207,11 +207,11 @@ impl Brep {
             let Some(definition) = definition else { continue };
             let at = if order.faces.is_empty() { i } else { *order.faces.get(i).ok_or_else(|| invalid("a face the order does not place"))? };
             let face = record.faces.get_mut(at).ok_or_else(|| invalid("a face the record does not have"))?;
-            let net = face.nurbs.as_ref().unwrap_or(&face.surface);
+            let net = face.nurbs.as_deref().unwrap_or(&face.surface);
             if !matches!(net, b::Surface::Spline { .. } | b::Surface::RationalSpline { .. }) {
                 continue;
             }
-            let net = face.nurbs.take().unwrap_or_else(|| face.surface.clone());
+            let net = face.nurbs.take().unwrap_or_else(|| face.surface.clone().into());
             face.surface = b::Surface::Blend { definition: Box::new(definition) };
             face.nurbs = Some(net);
         }
@@ -225,7 +225,7 @@ impl Brep {
                 continue;
             }
             let net = std::mem::replace(&mut face.surface, b::Surface::Sweep { definition: Box::new(definition) });
-            face.nurbs = Some(net);
+            face.nurbs = Some(net.into());
         }
         Ok(())
     }
@@ -1631,7 +1631,7 @@ fn canonical(parts: Parts, n_vertices: usize, flat: View, tolerances: &Tolerance
         let edge = edges.get(e as usize).ok_or_else(|| invalid("edge"))?;
         let source = edge_source.get(e as usize).copied().ok_or_else(|| invalid("edge"))?;
         edge_records.push(b::Edge {
-            nurbs: edge.nurbs.clone(),
+            nurbs: edge.nurbs.clone().map(Into::into),
             curve: edge.curve.clone(),
             interval: edge.interval,
             vertices,
@@ -1641,7 +1641,7 @@ fn canonical(parts: Parts, n_vertices: usize, flat: View, tolerances: &Tolerance
     }
     let record_geometry = |e: u32| {
         let edge = edge_records.get(e as usize)?;
-        Some(EdgeGeometry { curve: edge.nurbs.as_ref().unwrap_or(&edge.curve), interval: edge.interval, tolerance: edge.tolerance })
+        Some(EdgeGeometry { curve: edge.nurbs.as_deref().unwrap_or(&edge.curve), interval: edge.interval, tolerance: edge.tolerance })
     };
     let mut face_records = Vec::with_capacity(face_order.len());
     for (fi, &f) in face_order.iter().enumerate() {
@@ -1666,12 +1666,16 @@ fn canonical(parts: Parts, n_vertices: usize, flat: View, tolerances: &Tolerance
                         return Err(invalid("pcurves"));
                     }
                     b::Loop::Edges {
-                        edges: uses.iter().zip(pcs).map(|(&(edge, forward), pcurve)| b::OrientedEdge { edge, forward, pcurve }).collect(),
+                        edges: uses
+                            .iter()
+                            .zip(pcs)
+                            .map(|(&(edge, forward), pcurve)| b::OrientedEdge { edge, forward, pcurve: pcurve.into() })
+                            .collect(),
                     }
                 }
             });
         }
-        face_records.push(b::Face { nurbs: face.nurbs.clone(), surface: face.surface.clone(), domain: face.domain, loops });
+        face_records.push(b::Face { nurbs: face.nurbs.clone().map(Into::into), surface: face.surface.clone(), domain: face.domain, loops });
     }
     let positions = flat.f(VERTEX_POSITION);
     let vertices = vertex_order

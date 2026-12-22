@@ -144,7 +144,7 @@ fn body(
             oes.push(OrientedEdge {
                 edge: e,
                 forward,
-                pcurve,
+                pcurve: pcurve.into(),
             });
         }
         faces.push(Face {

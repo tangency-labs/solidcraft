@@ -222,7 +222,7 @@ pub fn curve_interval(curve: &Curve, nurbs: Option<&Curve>, interval: [f64; 2]) 
 /// The interval of `edge` on its own curve ([`curve_interval`] of its curve, NURBS form and
 /// interval).
 pub fn edge_curve_interval(edge: &solidcraft_kernel_api::record::brep::Edge) -> Option<[f64; 2]> {
-    curve_interval(&edge.curve, edge.nurbs.as_ref(), edge.interval)
+    curve_interval(&edge.curve, edge.nurbs.as_deref(), edge.interval)
 }
 
 /// The point of `curve` at parameter `t` in its own parameter, for every kind of curve (a traced

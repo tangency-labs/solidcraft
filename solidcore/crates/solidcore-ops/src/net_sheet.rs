@@ -396,7 +396,7 @@ fn record_sides(face: &solidcore_record::brep::Face, knots: &[Vec<f64>; 2]) -> V
             continue;
         };
         for used in edges {
-            let Curve2::Spline { points, .. } = &used.pcurve else {
+            let Curve2::Spline { points, .. } = &*used.pcurve else {
                 continue;
             };
             let on = |k: usize, at: f64| points.iter().all(|p| p.get(k) == Some(&at));

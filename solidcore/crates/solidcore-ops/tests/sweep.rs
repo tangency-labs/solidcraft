@@ -730,7 +730,7 @@ fn screw_sweep_meets_a_coaxial_cylinder_along_exact_helices() {
                 continue;
             };
             for u in edges {
-                let points = match &u.pcurve {
+                let points = match &*u.pcurve {
                     Curve2::Spline { points, .. } => points.len(),
                     Curve2::RationalSpline { homogeneous, .. } => homogeneous.len(),
                 };
@@ -743,7 +743,7 @@ fn screw_sweep_meets_a_coaxial_cylinder_along_exact_helices() {
                 let helix = matches!(
                     record.edges[u.edge as usize]
                         .nurbs
-                        .as_ref()
+                        .as_deref()
                         .unwrap_or(&record.edges[u.edge as usize].curve),
                     solidcore_record::brep::Curve::RationalSpline { .. }
                 );
@@ -4401,7 +4401,7 @@ fn a_partial_revolve_s_annular_faces_have_the_sector_area_at_every_angle() {
                         panic!("{case}, face {f}: a vertex loop");
                     };
                     for e in edges {
-                        let (exact_drop, what) = match &e.pcurve {
+                        let (exact_drop, what) = match &*e.pcurve {
                             Curve2::Spline { knots, points } => {
                                 (knots.len() == points.len() + 2, "spline")
                             }

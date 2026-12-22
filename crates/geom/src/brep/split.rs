@@ -60,7 +60,7 @@ pub fn split_edges(brep: &Brep, at: &[(u32, f64)], eval: &impl RecordEval) -> Re
             for u in uses.iter() {
                 let list = piece_list(u.edge)?;
                 let cut = |&(edge, [t0, t1]): &(u32, [f64; 2])| -> Result<OrientedEdge> {
-                    let pcurve = if list.len() == 1 { u.pcurve.clone() } else { cut_pcurve(&u.pcurve, t0, t1)? };
+                    let pcurve = if list.len() == 1 { u.pcurve.clone() } else { cut_pcurve(&u.pcurve, t0, t1)?.into() };
                     Ok(OrientedEdge { edge, forward: u.forward, pcurve })
                 };
                 if u.forward {

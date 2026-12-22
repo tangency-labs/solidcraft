@@ -201,7 +201,7 @@ fn station_uv(body: &Body, face: usize, station: &DisplayGuidePoint, remaining: 
             if uses.next().is_some() {
                 return Err("native Form edge station has ambiguous seam-side UV provenance".into());
             }
-            let (knots, count) = match &use_.pcurve {
+            let (knots, count) = match &*use_.pcurve {
                 Curve2::Spline { knots, points } => (knots.as_slice(), points.len()),
                 Curve2::RationalSpline { knots, homogeneous } => (knots.as_slice(), homogeneous.len()),
             };

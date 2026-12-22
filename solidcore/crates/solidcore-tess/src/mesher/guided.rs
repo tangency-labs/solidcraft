@@ -37,7 +37,7 @@ fn rectangle(face: &brep::Face, surface: &EvalSurface) -> Result<[[f64; 2]; 2]> 
     let mut previous = None;
     let mut first = None;
     for edge in edges {
-        let brep::Curve2::Spline { knots, points } = &edge.pcurve else {
+        let brep::Curve2::Spline { knots, points } = &*edge.pcurve else {
             return Err(fail("requires linear pcurves"));
         };
         if points.len() != 2

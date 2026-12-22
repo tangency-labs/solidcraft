@@ -1526,7 +1526,7 @@ fn a_loft_from_a_blob_to_a_folded_outline_does_not_pass_through_itself() {
         .record()
         .faces
         .iter()
-        .map(|f| f.nurbs.as_ref().unwrap_or(&f.surface))
+        .map(|f| f.nurbs.as_deref().unwrap_or(&f.surface))
         .find(|s| !matches!(s, rb::Surface::Plane { .. } | rb::Surface::PlaneThrough { .. }))
         .unwrap();
     let rb::Surface::Spline { points, .. } = side else { panic!("a side wall that is not a spline: {side:?}") };

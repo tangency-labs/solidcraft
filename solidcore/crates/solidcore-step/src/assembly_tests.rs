@@ -2375,11 +2375,11 @@ fn moved(brep: &solidcore_record::brep::Brep, point: impl Fn([f64; 3]) -> [f64; 
     }
     for e in &mut out.edges {
         e.curve = curve(&e.curve);
-        e.nurbs = e.nurbs.as_ref().map(curve);
+        e.nurbs = e.nurbs.as_deref().map(|n| curve(n).into());
     }
     for f in &mut out.faces {
         f.surface = surface(&f.surface);
-        f.nurbs = f.nurbs.as_ref().map(surface);
+        f.nurbs = f.nurbs.as_deref().map(|n| surface(n).into());
     }
     out
 }

@@ -1475,7 +1475,7 @@ mod tests {
             if !matches!(face.surface, Surface::Blend { .. }) {
                 continue;
             }
-            let Some(Surface::RationalSpline { u_knots, v_knots, mut homogeneous }) = face.nurbs.take() else { continue };
+            let Some(Surface::RationalSpline { u_knots, v_knots, mut homogeneous }) = face.nurbs.take().map(|n| n.into_inner()) else { continue };
             if let Some(p) = homogeneous.get_mut(2).and_then(|row| row.get_mut(1)) {
                 p[0] += 0.3;
             }
