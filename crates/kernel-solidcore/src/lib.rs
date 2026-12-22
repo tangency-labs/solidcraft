@@ -54,7 +54,7 @@ pub use build::{
     sweep, sweep_whole_sides, sweep_with,
 };
 pub use carried_section::{PathEnd, sweep_smooth};
-pub use helix::{loft_to_point, loft_to_point_tangent, loft_to_point_with_rails, sweep_helix, sweep_helix_radial};
+pub use helix::{loft_sections_to_point, loft_to_point, loft_to_point_tangent, loft_to_point_with_rails, sweep_helix, sweep_helix_radial};
 /// solidcore's shells, thickened sheets and face moves, made by solidcore: the router's
 /// (`crates/kernel`) ask a registered kernel first.
 pub use offset_backend::transform_face;
@@ -73,7 +73,7 @@ pub use splitface::{
 pub use surface_trim::trim_keep;
 pub use surfaces::thicken;
 pub use surfaces::{loft_sheet_end_frames, loft_shown};
-pub use swept_volume::swept_volume;
+pub use swept_volume::{swept_volume, swept_volume_along};
 #[cfg(test)]
 mod chamfer_sides_curved_tests;
 #[cfg(test)]
@@ -162,6 +162,7 @@ mod issue_871_tests;
 #[cfg(test)]
 mod join_between_caps_tests;
 pub use solidcore_ops::joint_offset;
+pub use solidcore_ops::with_voids_kept;
 pub mod loft_blend;
 mod loft_centerline;
 #[cfg(test)]
@@ -228,6 +229,9 @@ pub mod record;
 mod record_eval_tests;
 pub mod record_geometry;
 mod repair;
+mod seam_ends;
+#[cfg(test)]
+mod seam_ends_tests;
 #[cfg(test)]
 mod seam_faces_tests;
 pub mod services;
@@ -261,6 +265,7 @@ mod sweep_api;
 mod sweep_path;
 #[cfg(test)]
 mod sweep_rails_tests;
+mod swept_face;
 mod swept_volume;
 pub use foot_blend::foot_blend_body;
 mod text;
@@ -315,7 +320,7 @@ pub use blend::tangent_chain_closes;
 pub use blend::tangent_chain_edges;
 pub use blend::with_fit_note;
 pub use blend::without_fit_note;
-pub use blend::{FilletOverflow, chamfers_as_before_scope, fillet_overflow_scope};
+pub use blend::{ChamferCorner, FilletOverflow, chamfer_corner_scope, chamfers_as_before_scope, fillet_overflow_scope};
 pub use blend_corner::fillet_radii;
 pub use blend_variable::RadiusSpline;
 pub use blend_variable::Taper;
@@ -495,7 +500,6 @@ pub use helix::HELIX_CURVE_MAX_TURNS;
 pub use helix::MAX_HELIX_TURNS;
 pub use helix::helix_curve;
 pub use helix::require_unfolded_screw_section;
-pub use helix::sweep_helix_mesh;
 pub use iges_in::MAX_IGES_BYTES;
 pub use iges_in::iges_import;
 pub use iges_in::iges_native_system;
@@ -561,6 +565,8 @@ pub use ops::behind_planes_with;
 pub use ops::half_space;
 pub use ops::half_space_body_sized;
 pub use ops::half_space_body_sized_with;
+pub use ops::half_space_part;
+pub use ops::half_space_part_with;
 pub use ops::half_space_with;
 pub use ops::intersect_prism;
 pub use ops::join_apart;
@@ -585,6 +591,7 @@ pub use point_path::piece_points;
 pub use point_path::piece_spans;
 pub use point_path::point_path_points;
 pub use point_path::project_onto_face;
+pub use point_path::projection_folds;
 pub use point_path::sketch_record_curve;
 pub use polybool::faceted_boolean;
 pub use polyhedron::HalfSpace;
@@ -651,6 +658,8 @@ pub use solidcraft_kernel_api::body_values::{SeamExtreme, SeamExtremes};
 pub use solidcraft_kernel_api::measure::ParallelTurnError;
 pub use solidcraft_kernel_api::op_values::{Contact, ContactKind, OpenStretch, RunArc};
 pub use solidcraft_kernel_api::op_values::{Straight, StraightBy};
+/// What [`chamfer_corner_scope`] holds.
+pub use solidcraft_smlib::ChamferCornerScope;
 /// What [`fillet_overflow_scope`] holds.
 pub use solidcraft_smlib::OverflowScope as OverflowScopeHandle;
 pub use solidcraft_smlib::hold_a_kernel;
@@ -668,6 +677,7 @@ pub use solidcraft_smlib::write_kernel_profiles;
 
 pub use kernel_case::traced_case;
 pub use rigor::with_rigor;
+pub use seam_ends::{SeamEndsSetApart, seam_ends_rejoined, seam_ends_set_apart};
 pub use solidcraft_kernel_api::OffsetCorners;
 pub use solidcraft_kernel_api::OffsetKeptApart;
 /// [`solidcraft_smlib::profiled`]: each solidcore-ops call's kernel profile, scoped per call
@@ -734,8 +744,10 @@ pub use step_in::set_import_store;
 pub use step_in::step_cache_alive;
 pub use step_in::step_import;
 pub use step_in::step_import_selection_shared;
+pub use step_in::step_import_selection_shared_mode;
 pub use step_in::step_import_shared;
 pub use step_in::step_import_shared_with_workers;
+pub use step_in::step_import_shared_with_workers_mode;
 pub use step_in::step_import_unchecked;
 pub use step_in::step_orientation_errors;
 pub use step_in::step_read_pmi;
@@ -869,7 +881,7 @@ pub use surfaces::sweep_sheet_whole_curves;
 pub use surfaces::sweep_sheet_with;
 pub use surfaces::thicken_opposite_sides;
 pub use surfaces::unstitch;
-pub use surfaces::{check_round_picks, rounded_parts, sewn_along_whole_edges, sewn_seams};
+pub use surfaces::{check_round_picks, faces_crossed_from, rounded_parts, sewn_along_whole_edges, sewn_seams};
 pub use sweep_path::RailFit;
 pub use sweep_path::SweepOptions;
 pub use sweep_path::SweepOrientation;

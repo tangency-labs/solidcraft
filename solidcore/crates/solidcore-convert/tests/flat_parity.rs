@@ -28,7 +28,9 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 use solidcore::kernel::{Kernel, KernelOptions, UpstreamFixes};
-use solidcore_convert::brep::{to_kernel, to_kernel_body, to_record, Unsupported};
+use solidcore_convert::brep::{
+    to_kernel, to_kernel_body, to_kernel_unchecked, to_record, Unsupported,
+};
 use solidcore_record::brep::Brep as Record;
 
 fn corpus() -> PathBuf {
@@ -188,7 +190,16 @@ fn kind(face: &Value) -> String {
     face["surface"]["kind"].as_str().unwrap_or("?").to_owned()
 }
 
-fn one(name: &str, record: &Record, trusted: bool, fixes: UpstreamFixes, t: &mut Tally) {
+/// `unchecked`: the record faces (sorted indices) a kernel case built with "Certify geometry"
+/// off, read as SolidCraft reads them ([`to_kernel_unchecked`]), as the kernel case runner does.
+fn one(
+    name: &str,
+    record: &Record,
+    trusted: bool,
+    unchecked: &[usize],
+    fixes: UpstreamFixes,
+    t: &mut Tally,
+) {
     t.bodies += 1;
     // a sheet face used on its reverse side: the kernel uses each face of a sheet forward and
     // turns that face's surface over instead (#13640), so the record comes back with the face
@@ -209,7 +220,12 @@ fn one(name: &str, record: &Record, trusted: bool, fixes: UpstreamFixes, t: &mut
     });
     let mut k = Kernel::new(&KernelOptions::default());
     k.fixes = fixes;
-    let built = match to_kernel(&mut k, record, trusted) {
+    let read = if unchecked.is_empty() {
+        to_kernel(&mut k, record, trusted)
+    } else {
+        to_kernel_unchecked(&mut k, record, trusted, unchecked)
+    };
+    let built = match read {
         Ok((b, _)) => Ok(b),
         Err(Unsupported::NotYet(w)) if w.contains("healer") => {
             to_kernel_body(&mut k, record, trusted)
@@ -246,7 +262,7 @@ fn one(name: &str, record: &Record, trusted: bool, fixes: UpstreamFixes, t: &mut
     z.as_object_mut().unwrap().remove("version");
     // `PARITY_DUMP=<dir>` and `PARITY_ONLY=<part of a name>`: both records written there
     if let (Ok(dir), Ok(only)) = (std::env::var("PARITY_DUMP"), std::env::var("PARITY_ONLY")) {
-        if name.contains(&only) {
+        if name.contains(&only.replace('\\', "/")) {
             let stem = name.replace(['/', ':'], "_");
             std::fs::write(format!("{dir}/{stem}.in.json"), a.to_string()).unwrap();
             std::fs::write(format!("{dir}/{stem}.out.json"), z.to_string()).unwrap();
@@ -332,6 +348,9 @@ const LABEL: [&str; 6] = [
     "",
 ];
 
+/// A round's net recorded as a revolved arc and named a torus by the kernel.
+const TORUS_NET: &str = ".faces[*].surface.definition.exact_round.net_kind: Revolution -> Torus";
+
 /// Every body that does not come back bit for bit (or within [`ROUNDING`]), with exactly the
 /// classes it differs in: a body that newly differs, one that no longer does, and one whose
 /// classes change all fail (#3187 review). Each group says why its difference is intended.
@@ -409,9 +428,13 @@ fn pinned() -> BTreeMap<String, BTreeSet<String>> {
             ],
         ),
         // the same for a torus the flat hop found from its form (#23062): its frame 2.4e-10 off
-        // the form, so the face goes as the form alone
+        // the form, so the face goes as the form alone; its round's net is one of the tori below
         (
-            label("torus -> rational_spline", &["major_radius", "minor_radius"]),
+            {
+                let mut c = label("torus -> rational_spline", &["major_radius", "minor_radius"]);
+                c.insert(TORUS_NET.to_owned());
+                c
+            },
             &["booleans/23062-notch-through-thin-round-on-large-half-torus.json:b15"],
         ),
         // that torus, and the circle edge labelled on it (its centre and radius 1.9e-11 off the
@@ -431,6 +454,31 @@ fn pinned() -> BTreeMap<String, BTreeSet<String>> {
             },
             &["booleans/23062-notch-through-thin-round-on-large-half-torus.json:b8"],
         ),
+        // a round about a circle, whose definition the recorded body calls a revolved arc: the
+        // kernel names its net a torus where the net is proved one (Tickets #8049). Only the name
+        // differs: the same net, knots and frame, or this group would hold their classes too.
+        // Six of these (#29970) also differ within rounding, as they did before
+        (
+            set(&[TORUS_NET]),
+            &[
+                "booleans/3514-ring-shank-revolve-joined-to-filleted-head.json:b8499",
+                "fillets/25836-round-tangent-chain-after-a-round-across-a-split-face.json:b42",
+                "fillets/29970-cone-rim-bore-d24-39-foot-then-top.json:b18",
+                "fillets/29970-cone-rim-bore-d24-39-top-then-foot.json:b18",
+                "fillets/29970-cone-rim-bore-d24-4-foot-then-top.json:b18",
+                "fillets/29970-cone-rim-bore-d24-4-top-then-foot.json:b18",
+                "fillets/29970-cone-rim-bore-d24-41-foot-then-top.json:b18",
+                "fillets/29970-cone-rim-bore-d24-41-top-then-foot.json:b18",
+                "fillets/3662-round-mirror-set-r0-5.json:b95",
+                "shell/25733-shell-pocket-rim-round-crossed-by-a-patterned-pocket.json:b12",
+                "shell/25733-shell-pocket-rim-round-crossed-by-a-patterned-pocket.json:b17",
+                "shell/31237-offset-tilted-rounded-thread-fixed-cap-inward.json:b1",
+                "shell/31237-offset-tilted-rounded-thread-fixed-cap-outward.json:b1",
+                "shell/31237-offset-tilted-rounded-thread-moved-cap.json:b1",
+                "shell/3752-offset-slot-rim-r3-twice-pm.json:b19",
+                "shell/3752-offset-slot-rim-r3-twice-pp.json:b19",
+            ],
+        ),
         // an extruded circle the flat hop left a spline, proved a cylinder
         (
             label("rational_spline -> cylinder", &["radius"]),
@@ -444,6 +492,15 @@ fn pinned() -> BTreeMap<String, BTreeSet<String>> {
         (
             set(&[".edges[*].curve.end[*]"]),
             &["assemblies/cov-contact-check-touching-faces-do-not-overlap.json:b725"],
+        ),
+        // six blend faces of a cut wall, each on a part of its net (face 10 on u 629.5 to 764.0 of
+        // 299.2 to 767.6; the other corpus blends span their nets whole). Adopting the
+        // definition (`procedural_blend::convert::adopt_definitions`) sets the face's surface
+        // again, and `SetSurface` gives the face its surface's natural domain, the whole net's.
+        // The trims are kept as they were, so the face is the same; only its box is wider
+        (
+            set(&[".faces[*].domain[*][*]"]),
+            &["fillets/t7073-chamfer-holds-its-setback-along-a-cut-across-an-s-wall.json:b73"],
         ),
     ];
     let mut out = BTreeMap::new();
@@ -529,13 +586,27 @@ fn parity(stride: usize) {
             .read_to_string(&mut text)
             .unwrap();
         let records: Value = serde_json::from_str(&text).unwrap();
-        let short = f.strip_prefix(corpus()).unwrap_or(&f).display().to_string();
+        // The pinned body names use forward slashes on every platform.
+        let short = f
+            .strip_prefix(corpus())
+            .unwrap_or(&f)
+            .to_string_lossy()
+            .replace('\\', "/");
         for (id, how) in bodies {
             let record: Record = serde_json::from_value(records[&id].clone()).unwrap();
+            let unchecked: Vec<usize> = how["unchecked"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .map(|i| usize::try_from(i.as_u64().unwrap()).unwrap())
+                        .collect()
+                })
+                .unwrap_or_default();
             one(
                 &format!("{short}:{id}"),
                 &record,
                 how["trusted"].as_bool().unwrap_or(true),
+                &unchecked,
                 fixes,
                 &mut t,
             );
@@ -607,7 +678,7 @@ fn parity(stride: usize) {
         // differs is pinned above, and the rest must be identical or within rounding.
         assert_eq!(
             (t.bodies - t.identical - t.rounding_only, t.rounding_only),
-            (pinned.len(), 74), // 37 with fillets/15437's block; 38 with the drafted peg re-exported for #22151 (report-drafted-peg-front-and-concave-rounds-together-r2), both within rounding; 41 with the cabin block of #26766's last slice, whose 3, 5 and 8 mm cases each hold it (shell/26766-shell-cabin-block-with-two-rear-rounds-*); 44 with three of #32020's plates with a chamfered ball pocket (fillets/32020-*: y-minus, y-plus, beside-seam), each within 4.5e-16; 74 with #29970's twelve cone-rim cases (fillets/29970-cone-rim-bore-*), whose 30 bodies all come back within rounding
+            (pinned.len(), 68), // 68 since six of #29970's are pinned for their torus nets (Tickets #8049). Before: 37 with fillets/15437's block; 38 with the drafted peg re-exported for #22151 (report-drafted-peg-front-and-concave-rounds-together-r2), both within rounding; 41 with the cabin block of #26766's last slice, whose 3, 5 and 8 mm cases each hold it (shell/26766-shell-cabin-block-with-two-rear-rounds-*); 44 with three of #32020's plates with a chamfered ball pocket (fillets/32020-*: y-minus, y-plus, beside-seam), each within 4.5e-16; 74 with #29970's twelve cone-rim cases (fillets/29970-cone-rim-bore-*), whose 30 bodies all come back within rounding
             "bodies that differ, bodies within rounding"
         );
         // the largest rounding difference, relative (#3137: 4.885e-16)

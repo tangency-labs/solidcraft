@@ -36,6 +36,7 @@ pub use design::DesignFile;
 pub use design::DesignStampFacts;
 pub use design::FileKind;
 pub use design::ImportCache;
+pub use design::KeptLink;
 pub use design::MAX_FORM_DRAFT_BYTES;
 pub use design::OpenPgpSignature;
 pub use design::OpenPgpSigner;
@@ -67,7 +68,9 @@ pub use design::read_design_file;
 pub use design::read_design_file_once;
 pub use design::read_design_file_to_open;
 pub use design::read_design_file_to_show;
+pub use design::read_design_for_rebuild;
 pub use design::read_design_geometry;
+pub use design::read_design_kept_links_bytes;
 pub use design::read_design_link_paths;
 pub use design::read_design_link_paths_bytes;
 pub use design::read_design_link_paths_file;
@@ -125,10 +128,13 @@ pub use native_cad::RecordsRead;
 pub use native_cad::SurfaceMap;
 pub use native_cad::SurfacePlan;
 pub use native_cad::USD_EXTS;
+pub use native_cad::cad_extension;
 pub use native_cad::cadmpeg_export;
 pub use native_cad::cadmpeg_iges_records;
 pub use native_cad::cadmpeg_step_records;
+pub use native_cad::creo_unversioned;
 pub use native_cad::detects_freecad;
+pub use native_cad::is_creo_path;
 pub use native_cad::is_freecad_path;
 pub use native_cad::is_native_cad_path;
 pub use native_cad::is_usd_path;
@@ -182,6 +188,7 @@ pub use dxf::DxfReadProfile;
 pub use dxf::DxfWriteOptions;
 pub use dxf::dxf_text_from_bytes;
 pub use dxf::read_dxf;
+pub use dxf::read_dxf_counting;
 pub use dxf::read_dxf_file;
 pub use dxf::read_dxf_file_with_profile;
 pub use dxf::write_dxf;
@@ -792,8 +799,11 @@ pub fn step_import_feature_selection(
     if reader == StepReader::Cadmpeg && is_step_path(file) && !is_native_cad_path(file) {
         return records_import_feature(cadmpeg_step_records(bytes, file).map_err(IoError::Invalid)?, file, names);
     }
-    if reader == StepReader::Cadmpeg && is_native_cad_path(file) {
-        return records_import_feature(native_cad_records(bytes, file).map_err(IoError::Invalid)?, file, names);
+    // A Creo file is read into records whichever reader is chosen: its assembly's parts are files
+    // of their own, which the STEP route cannot follow.
+    if (reader == StepReader::Cadmpeg && is_native_cad_path(file)) || is_creo_path(file) {
+        let unversioned = creo_unversioned(file);
+        return records_import_feature(native_cad_records(bytes, file).map_err(IoError::Invalid)?, &unversioned, names);
     }
     // STEP is 7-bit text with escapes; tolerate stray 8-bit bytes. IGES and the cadmpeg formats
     // are restated as STEP (the feature keeps that STEP text).
@@ -1019,6 +1029,49 @@ pub fn mesh_import_feature_in(bytes: &[u8], file: &str, mm_per_unit: f64) -> Res
     mesh_import_feature_in_prepared(bytes, file, mm_per_unit).map(|(feature, _)| feature)
 }
 
+/// Why the object `o`, in a unit of `mm_per_unit` millimetres and not yet scaled, can't be
+/// imported at that unit: a coordinate that isn't finite, or one past the limit of a coordinate
+/// ([`solidcraft_doc::point_cloud::MAX_COORD`]) once scaled. The message names the limit, how
+/// far the file reaches in its own numbers and in millimetres at this unit, and the units it
+/// would fit at (#34250). `None` when every coordinate fits.
+fn mesh_out_of_range(o: &MeshObject, mm_per_unit: f64) -> Option<String> {
+    use solidcraft_doc::point_cloud::{MAX_COORD, UNITS};
+    // How far the file reaches from the origin in its own numbers.
+    let mut reach = 0.0_f64;
+    for v in o.positions.iter().flat_map(|p| [p.x, p.y, p.z]) {
+        if !v.is_finite() {
+            return Some(format!("mesh `{}` has a coordinate that is not a finite number", o.name));
+        }
+        reach = reach.max(v.abs());
+    }
+    let reach_mm = reach * mm_per_unit;
+    if reach_mm <= MAX_COORD {
+        return None;
+    }
+    let unit = UNITS.iter().find(|(_, mm)| *mm == mm_per_unit).map_or_else(|| format!("{mm_per_unit} mm per unit"), |(name, _)| (*name).to_string());
+    // The fewest decimals that still print the reach past the limit: a reach a hair past it
+    // rounds to the limit itself in whole millimetres. Shortest round-trip digits otherwise.
+    let reach_text = if reach_mm.is_finite() {
+        let digits = (0..=9)
+            .map(|decimals| format!("{reach_mm:.decimals$}"))
+            .find(|text| text.parse::<f64>().is_ok_and(|shown| shown > MAX_COORD))
+            .unwrap_or_else(|| format!("{reach_mm}"));
+        format!("{digits} mm")
+    } else {
+        "beyond any number".to_string()
+    };
+    let fits: Vec<&str> = UNITS.iter().filter(|(_, mm)| reach * mm <= MAX_COORD).map(|(name, _)| *name).collect();
+    let way_forward = if fits.is_empty() {
+        "no unit brings it within the limit; move it nearer the origin in the file".to_string()
+    } else {
+        format!("units that fit: {}", fits.join(", "))
+    };
+    Some(format!(
+        "mesh `{}` reaches {reach} from the origin, which at {unit} is {reach_text}, past the limit of {MAX_COORD:.0} mm; {way_forward}",
+        o.name
+    ))
+}
+
 /// Read a mesh import and return the already validated mesh bodies, when the reader builds
 /// them to validate the source. The command can reuse them on its first evaluation.
 pub fn mesh_import_feature_in_prepared(
@@ -1074,13 +1127,12 @@ pub fn mesh_import_feature_in_prepared(
         read_3mf(bytes)?
     };
     if mm_per_unit != 1.0 {
-        let limit = solidcraft_doc::point_cloud::MAX_COORD;
         for o in &mut objects {
+            if let Some(message) = mesh_out_of_range(o, mm_per_unit) {
+                return Err(IoError::Invalid(message));
+            }
             for p in &mut o.positions {
                 *p = *p * mm_per_unit;
-                if ![p.x, p.y, p.z].iter().all(|v| v.is_finite() && v.abs() <= limit) {
-                    return Err(IoError::Invalid(format!("mesh `{}` is out of range at this unit", o.name)));
-                }
             }
         }
     }
@@ -2051,6 +2103,8 @@ fn exact_bodies<'a>(sel: &[&'a solidcraft_doc::ModelBody], format: &str) -> Resu
 pub fn export_step_products(state: &ModelState, bodies: &[String], name: &str, meta: &Metadata) -> Result<(Vec<u8>, Vec<String>)> {
     use solidcraft_kernel::{ExportBody, ExportProduct};
     let (bodies, notes) = exact_bodies(&selected(state, bodies)?, "STEP")?;
+    let exchange: Vec<std::borrow::Cow<'_, solidcraft_kernel::Body>> =
+        bodies.iter().map(|b| b.exchange_body()).collect::<std::result::Result<_, _>>()?;
     let mut products = vec![ExportProduct {
         part_number: meta.part_number().unwrap_or_default().into(),
         revision: meta.revision().unwrap_or_default().into(),
@@ -2058,11 +2112,11 @@ pub fn export_step_products(state: &ModelState, bodies: &[String], name: &str, m
         bodies: Vec::new(),
         children: bodies.iter().enumerate().map(|(i, b)| (i + 1, solidcraft_doc::IDENTITY, b.name.clone())).collect(),
     }];
-    products.extend(bodies.into_iter().map(|b| ExportProduct {
+    products.extend(bodies.iter().zip(&exchange).map(|(b, body)| ExportProduct {
         part_number: String::new(),
         revision: String::new(),
         name: b.name.clone(),
-        bodies: vec![ExportBody { name: b.name.clone(), body: &b.body, color: b.body.color() }],
+        bodies: vec![ExportBody { name: b.name.clone(), body: body.as_ref(), color: b.body.color() }],
         children: Vec::new(),
     }));
     let header = step_header(format!("{name}.step"), meta);
@@ -2120,8 +2174,13 @@ fn export_step_bodies(
 ) -> Result<(Vec<u8>, Vec<String>, Option<PmiReport>)> {
     let (bodies, notes) = exact_bodies(selected, "STEP")?;
     let header = step_header(format!("{name}.step"), meta);
-    let exported: Vec<_> =
-        bodies.iter().map(|b| solidcraft_kernel::ExportBody { name: b.name.clone(), body: &b.body, color: b.body.color() }).collect();
+    let exchange: Vec<std::borrow::Cow<'_, solidcraft_kernel::Body>> =
+        bodies.iter().map(|b| b.exchange_body()).collect::<std::result::Result<_, _>>()?;
+    let exported: Vec<_> = bodies
+        .iter()
+        .zip(&exchange)
+        .map(|(b, body)| solidcraft_kernel::ExportBody { name: b.name.clone(), body: body.as_ref(), color: b.body.color() })
+        .collect();
     if names.is_none() && pmi.is_none() {
         return Ok((solidcraft_kernel::step_export_bodies(&exported, &header)?.into_bytes(), notes, None));
     }
@@ -2805,8 +2864,13 @@ pub fn export_with_parts_as_noted(
         }
         Format::Iges => {
             let (exact, notes) = exact_bodies(&sel, "IGES")?;
-            let bs: Vec<solidcraft_kernel::ExportBody> =
-                exact.iter().map(|b| solidcraft_kernel::ExportBody { name: b.name.clone(), body: &b.body, color: b.body.color() }).collect();
+            let exchange: Vec<std::borrow::Cow<'_, solidcraft_kernel::Body>> =
+                exact.iter().map(|b| b.exchange_body()).collect::<std::result::Result<_, _>>()?;
+            let bs: Vec<solidcraft_kernel::ExportBody> = exact
+                .iter()
+                .zip(&exchange)
+                .map(|(b, body)| solidcraft_kernel::ExportBody { name: b.name.clone(), body: body.as_ref(), color: b.body.color() })
+                .collect();
             (solidcraft_kernel::iges_export_bodies(&bs, &step_header(format!("{name}.igs"), meta))?.into_bytes(), notes)
         }
         Format::ThreeMf | Format::ThreeMfTagged => {
@@ -2933,6 +2997,15 @@ fn mesh_object(b: &solidcraft_doc::ModelBody, body: &Placed, tagged: bool, quali
     Ok((object, notes))
 }
 
+/// Which product heads the STEP assembly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StepAssemblyRoot {
+    /// Keep the design and all its children.
+    Design,
+    /// Use the design's only child, when the design adds neither geometry nor a placement.
+    Component,
+}
+
 /// Options for writing a STEP assembly ([`step_assembly_with_options`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StepAssemblyOptions {
@@ -2982,6 +3055,19 @@ pub fn step_assembly(doc: &Document, local: &ModelState, name: &str) -> Result<(
 
 /// [`step_assembly`] with explicit export options.
 pub fn step_assembly_with_options(doc: &Document, local: &ModelState, name: &str, options: StepAssemblyOptions) -> Result<(Vec<u8>, Vec<String>)> {
+    step_assembly_from(doc, local, name, StepAssemblyRoot::Design, options)
+}
+
+/// As [`step_assembly_with_options`], optionally starting at the sole component of an otherwise
+/// empty design. This removes just the wrapper around an inserted STEP file, never a level inside
+/// that file.
+pub fn step_assembly_from(
+    doc: &Document,
+    local: &ModelState,
+    name: &str,
+    root: StepAssemblyRoot,
+    options: StepAssemblyOptions,
+) -> Result<(Vec<u8>, Vec<String>)> {
     let _span = solidcraft_profile::span("io", "step_assembly");
     use solidcraft_kernel::{ExportBody, ExportProduct};
     let mut index: std::collections::HashMap<u64, usize> = std::collections::HashMap::new();
@@ -3006,12 +3092,25 @@ pub fn step_assembly_with_options(doc: &Document, local: &ModelState, name: &str
     let framed: Vec<Option<solidcraft_kernel::Body>> = local
         .bodies
         .iter()
-        .map(|b| match doc.model_body_offset(b) {
-            Some(offset) if !solidcraft_doc::is_identity(offset) => solidcraft_kernel::transform_matrix(&b.body, *offset).map(Some),
-            _ => Ok(None),
+        .map(|b| {
+            if b.body.is_mesh() {
+                return Ok(None);
+            }
+            let base = b.exchange_body()?;
+            match doc.model_body_offset(b) {
+                Some(offset) if !solidcraft_doc::is_identity(offset) => solidcraft_kernel::transform_matrix(&base, *offset).map(Some),
+                _ => match base {
+                    std::borrow::Cow::Owned(body) => Ok(Some(body)),
+                    std::borrow::Cow::Borrowed(_) => Ok(None),
+                },
+            }
         })
         .collect::<std::result::Result<_, _>>()?;
     let owners = doc.model_body_components(local);
+    // Check ownership before skipping meshes.
+    if root == StepAssemblyRoot::Component && owners.contains(&0) {
+        return Err(IoError::Invalid("`structure: component` needs a design with no bodies at the root".into()));
+    }
     let all: Vec<&solidcraft_doc::ModelBody> = local.bodies.iter().collect();
     let (_, notes) = exact_bodies(&all, "STEP")?;
     for ((b, framed), comp) in local.bodies.iter().zip(&framed).zip(owners) {
@@ -3027,13 +3126,25 @@ pub fn step_assembly_with_options(doc: &Document, local: &ModelState, name: &str
     // children: such an occurrence gets products of its own.
     let mut posed = Posed::of(doc, &index, options.instance_suffix);
     for o in doc.active_occurrences() {
+        if root == StepAssemblyRoot::Component && o.parent == 0 && o.transform != solidcraft_doc::IDENTITY {
+            return Err(IoError::Invalid("`structure: component` needs a top-level occurrence without translation or rotation".into()));
+        }
         let (Some(&parent), Some(&child)) = (index.get(&o.parent), index.get(&o.component)) else { continue };
         let child = if posed.poses.contains_key(&o.id) { posed.product(&mut products, o.component, &[o.id], 0)? } else { child };
         if let Some(p) = products.get_mut(parent) {
             p.children.push((child, step_placement(&o.transform), step_occurrence_name(doc, o, options.instance_suffix)));
         }
     }
-    Ok((solidcraft_kernel::step_export_products(&products, 0, &step_header(format!("{name}.step"), &doc.metadata))?.into_bytes(), notes))
+    // Count placements, not component definitions. The resolved child also carries any
+    // occurrence-specific poses. The writer emits only products reachable from this root.
+    let start = match root {
+        StepAssemblyRoot::Design => 0,
+        StepAssemblyRoot::Component => match products.first().map(|p| p.children.as_slice()) {
+            Some([(child, _, _)]) => *child,
+            _ => return Err(IoError::Invalid("`structure: component` needs exactly one top-level occurrence".into())),
+        },
+    };
+    Ok((solidcraft_kernel::step_export_products(&products, start, &step_header(format!("{name}.step"), &doc.metadata))?.into_bytes(), notes))
 }
 
 /// An occurrence's placement as the STEP writer takes it: its rotation made exact
@@ -3187,7 +3298,7 @@ pub fn read_design(bytes: &[u8]) -> Result<Document> {
     let s = std::str::from_utf8(bytes).map_err(|_| IoError::NotADesign("design file is not UTF-8 JSON".into()))?;
     // Only a file that isn't a design pays for asking whether it is a drawing.
     Document::from_json(s).map_err(|e| match file_kind(bytes) {
-        Ok(FileKind::Drawing) => IoError::Invalid("this file is a SolidCraft drawing, not a design: open it as a drawing".into()),
+        Ok(FileKind::Drawing) => IoError::Invalid(crate::design::DRAWING_NOT_A_DESIGN.into()),
         _ if !starts_as_json_object(s) => IoError::NotADesign(e.to_string()),
         _ => e.into(),
     })
@@ -3508,6 +3619,31 @@ mod tests {
         assert!(mesh_import_feature_in(&stl, "x.stl", 1e12).is_err());
         assert!(mesh_import_feature_in(&stl, "x.3mf", 25.4).is_err());
         assert!(mesh_import_feature_in(&stl, "x.glb", 25.4).is_err());
+    }
+
+    /// A mesh past the coordinate limit at its unit is refused with the limit, how far the file
+    /// reaches (in its own numbers and in millimetres) and the units that fit, not only "out of
+    /// range" (#34250). The same file imports in millimetres.
+    #[test]
+    fn mesh_out_of_range_at_a_unit_names_the_limit_the_reach_and_the_units_that_fit() {
+        let obj = b"o part\nv 4000000 0 0\nv 4000010 0 0\nv 4000000 10 0\nv 4000000 0 10\nf 1 3 2\nf 1 2 4\nf 1 4 3\nf 2 3 4\n";
+        let Err(e) = mesh_import_feature_in(obj, "far.obj", 1000.0) else { panic!("a reach of 4e9 mm imported") };
+        assert_eq!(
+            e.to_string(),
+            "mesh `part` reaches 4000010 from the origin, which at m is 4000010000 mm, past the limit of 1000000000 mm; units that fit: mm, cm, in"
+        );
+        let Err(e) = mesh_import_feature_in(b"o big\nv 2e9 0 0\nv 0 1 0\nv 0 0 1\nf 1 2 3\n", "big.obj", 10.0) else { panic!() };
+        assert!(e.to_string().ends_with("no unit brings it within the limit; move it nearer the origin in the file"), "{e}");
+        assert!(mesh_import_feature_in(obj, "far.obj", 1.0).is_ok());
+        assert!(mesh_import_feature_in(obj, "far.obj", 25.4).is_ok());
+        // A reach a hair past the limit prints past it, not rounded down to the limit itself:
+        // 1000000.0001 m is 1000000000.0999999 mm in f64, shown with the one decimal it needs.
+        let hair = b"o hair\nv 1000000.0001 0 0\nv 0 1 0\nv 0 0 1\nf 1 2 3\n";
+        let Err(e) = mesh_import_feature_in(hair, "hair.obj", 1000.0) else { panic!("a reach past 1e9 mm imported") };
+        assert_eq!(
+            e.to_string(),
+            "mesh `hair` reaches 1000000.0001 from the origin, which at m is 1000000000.1 mm, past the limit of 1000000000 mm; units that fit: mm, cm, in, ft"
+        );
     }
 
     /// An STL holding `triangles` as a binary file.
@@ -4079,6 +4215,84 @@ mod tests {
         assert!(read_stl(&fake).is_err());
     }
 
+    /// #35269: a full-turn Surface Revolve (`stays_surface: true`, `ModelBody.sheet == true`)
+    /// exports to STEP (flat, per-product, and assembly) as a `SHELL_BASED_SURFACE_MODEL` over a
+    /// `CLOSED_SHELL` (never `MANIFOLD_SOLID_BREP`), reads back as a closed surface body with
+    /// zero warnings and the exact spherical area, and exports to IGES without Type 186.
+    #[test]
+    fn a_closed_surface_revolve_exports_as_surface_in_step_and_iges_and_reimports_as_surface() {
+        use cad_values::Vec2;
+        use solidcraft_doc::sketch::Sketch;
+        let mut doc = Document::new("BallSurface");
+        let mut sk = Sketch::new();
+        sk.add_arc(Vec2::new(0.0, 0.0), Vec2::new(0.0, -10.0), Vec2::new(0.0, 10.0), [None; 3], Some("a1")).unwrap();
+        let sk_id = doc.add_feature(FeatureKind::Sketch { plane: solidcraft_doc::PlaneRef::Origin { name: "XZ".into() }, sketch: sk }, None).unwrap();
+        doc.add_feature(
+            FeatureKind::SurfaceRevolve {
+                sketch: solidcraft_doc::SketchId(sk_id),
+                profiles: None,
+                curves: vec!["a1".into()],
+                axis: solidcraft_doc::AxisRef::World { axis: "Z".into() },
+                angle: "360".into(),
+                angle2: None,
+                symmetric: false,
+                faced: true,
+                stays_surface: true,
+                whole_curves: true,
+            },
+            Some("Ball"),
+        )
+        .unwrap();
+        let mut m = Model::new();
+        m.evaluate(&doc);
+        assert!(m.results.iter().all(|r| r.error.is_none()), "{:?}", m.results);
+        let st = m.state();
+        assert_eq!(st.bodies.len(), 1);
+        let ball = &st.bodies[0];
+        assert!(ball.is_surface() && ball.is_closed_sheet() && !ball.is_closed());
+
+        let ball_name = ball.name.clone();
+        let want_area = 4.0 * std::f64::consts::PI * 100.0;
+        let check_step = |label: &str, bytes: &[u8]| {
+            let text = String::from_utf8(bytes.to_vec()).unwrap();
+            assert!(!text.contains("MANIFOLD_SOLID_BREP("), "{label}: must not write MANIFOLD_SOLID_BREP:\n{text}");
+            assert!(text.contains(&format!("SHELL_BASED_SURFACE_MODEL('{ball_name}',")), "{label}: missing SHELL_BASED_SURFACE_MODEL:\n{text}");
+            assert!(text.contains("CLOSED_SHELL("), "{label}: missing CLOSED_SHELL:\n{text}");
+            assert!(text.contains("MANIFOLD_SURFACE_SHAPE_REPRESENTATION("), "{label}: missing MANIFOLD_SURFACE_SHAPE_REPRESENTATION:\n{text}");
+            assert!(!text.contains("OPEN_SHELL("), "{label}: must not write OPEN_SHELL:\n{text}");
+
+            let f = step_import_feature(bytes, "ball.step").unwrap();
+            assert!(f.warnings.is_empty(), "{label}: unexpected warnings: {:?}", f.warnings);
+            let mut imported = Document::new("Reimport");
+            imported.add_feature(f.kind, None).unwrap();
+            let mut rebuilt = Model::new();
+            rebuilt.evaluate(&imported);
+            assert!(rebuilt.results.iter().all(|r| r.error.is_none()), "{label}: {:?}", rebuilt.results);
+            let rst = rebuilt.state();
+            assert_eq!(rst.bodies.len(), 1, "{label}");
+            let rb = &rst.bodies[0];
+            assert!(rb.is_surface() && rb.is_closed_sheet() && !rb.is_closed(), "{label}: re-imported body must be a closed surface");
+            let area = solidcraft_kernel::measure(&rb.body).unwrap().area;
+            assert!((area - want_area).abs() < 1e-4 * want_area, "{label}: area {area} vs {want_area}");
+
+            // A second STEP export of the re-imported all-void closed surface stays a surface.
+            let again = String::from_utf8(export(&rst, &[], Format::Step, "ball2").unwrap()).unwrap();
+            assert!(!again.contains("MANIFOLD_SOLID_BREP("), "{label} round2:\n{again}");
+            assert!(again.contains("SHELL_BASED_SURFACE_MODEL(") && again.contains("CLOSED_SHELL("), "{label} round2:\n{again}");
+        };
+
+        let flat = export(&st, &[], Format::Step, "ball").unwrap();
+        check_step("flat", &flat);
+        let (prods, _) = export_step_products(&st, &[], "ball", &doc.metadata).unwrap();
+        check_step("products", &prods);
+        let (asm, _) = step_assembly_with_options(&doc, &st, "ball", StepAssemblyOptions::default()).unwrap();
+        check_step("assembly", &asm);
+
+        let iges = String::from_utf8(export(&st, &[], Format::Iges, "ball").unwrap()).unwrap();
+        assert!(!iges.contains("186,"), "IGES must not write 186 solid:\n{iges}");
+        assert!(iges.contains("514,"), "IGES must write 514 shell:\n{iges}");
+    }
+
     /// A frame holding a plate and two posts, whose solids carry the names of the last feature
     /// that made them, as some CAD systems write them; as STEP text.
     fn frame_step() -> String {
@@ -4208,6 +4422,7 @@ mod tests {
                 tangent_chain: true,
                 edge_radii: Vec::new(),
                 overflow: solidcraft_doc::FilletOverflow::RollPast,
+                saved_radii: Vec::new(),
             },
             None,
         )
@@ -4521,6 +4736,7 @@ mod tests {
                 tangent_chain: true,
                 edge_radii: Vec::new(),
                 overflow: solidcraft_doc::FilletOverflow::RollPast,
+                saved_radii: Vec::new(),
             },
             None,
         )
