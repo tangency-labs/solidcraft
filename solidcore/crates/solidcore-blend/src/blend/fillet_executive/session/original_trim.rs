@@ -454,7 +454,7 @@ impl FilletSession<'_> {
         kept_by: &[(FaceId, FilletSolverId)],
         deleted_by: &[(FaceId, FilletSolverId)],
     ) -> Result<Option<Vec<FaceId>>> {
-        use crate::blend::fillet_solver::p5::is_concave_edge;
+        use crate::blend::fillet_solver::p5::{edge_bounds_material, is_concave_edge};
         use crate::geom::extent3d::Extent3d;
         use crate::topology::edgeuse::p1 as eu1;
         use crate::topology::{edge, face, loopuse, EdgeId};
@@ -499,7 +499,9 @@ impl FilletSession<'_> {
                 if !all_blended_edges.contains(&e) {
                     all_blended_edges.push(e);
                 }
-                if !is_concave_edge(k, self.objects.target, e)? {
+                if edge_bounds_material(self.objects.target, e)?
+                    && !is_concave_edge(k, self.objects.target, e)?
+                {
                     convex_solvers.insert(id);
                     if !convex_blended_edges.contains(&e) {
                         convex_blended_edges.push(e);
@@ -614,7 +616,9 @@ impl FilletSession<'_> {
                 }
 
                 for &e in &rim {
-                    if is_concave_edge(k, self.objects.target, e)? {
+                    if edge_bounds_material(self.objects.target, e)?
+                        && is_concave_edge(k, self.objects.target, e)?
+                    {
                         return Ok(Some(comp_faces));
                     }
                 }
