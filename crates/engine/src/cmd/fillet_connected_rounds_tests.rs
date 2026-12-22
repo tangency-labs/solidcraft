@@ -1698,6 +1698,34 @@ fn a_slot_rim_round_wider_than_the_strip_to_the_bore_floor_ends_on_the_floor() {
     assert!((taken - 6.23072).abs() < 5e-5, "{taken}");
 }
 
+/// The two shapes above, saved by SolidCraft 0.69.0 (`solidcraft-cli run --out --allow-errors`):
+/// each round built narrow and was then widened past the face beside it, which that release
+/// refused, so the file keeps the edge sharp. Opening shows it as saved. The rebuild now makes
+/// the round, says the body came out differently, and keeps the saved one; Undo shows it rounded,
+/// with the volume taken off that the tests above derive.
+#[test]
+fn rounds_wider_than_the_face_beside_them_refused_by_0_69_0_build_when_opened() {
+    let error = |s: &Session| s.model.results.iter().find_map(|r| r.error.clone());
+    for (name, taken, within) in [
+        ("boss-round-wider-than-its-top-refused-0.69.0.sc", 1.3521686191, 1e-6),
+        ("slot-rim-round-wider-than-the-strip-refused-0.69.0.sc", 6.23072, 5e-5),
+    ] {
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": fixture(name)}));
+        assert_eq!(s.model.recomputed, 0, "{name}: shown as saved at once");
+        assert!(error(&s).is_some(), "{name}: 0.69.0 refused the round");
+        let saved = valid_volume(&mut s, "Part");
+        let said = s.settle_recheck(true).join(" ");
+        assert!(said.contains("Part came out differently"), "{name}: {said}");
+        assert_eq!(error(&s), None, "{name}: the round builds now");
+        assert!((valid_volume(&mut s, "Part") - saved).abs() < 1e-6, "{name}: kept as saved");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(error(&s), None, "{name}");
+        let off = saved - valid_volume(&mut s, "Part");
+        assert!((off - taken).abs() < within, "{name}: {off}");
+    }
+}
+
 fn fixture(name: &str) -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(name)
 }
