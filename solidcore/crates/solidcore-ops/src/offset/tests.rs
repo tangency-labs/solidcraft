@@ -4456,6 +4456,56 @@ fn a_closed_shell_keeps_a_thin_cavity_across_scales_and_away_from_origin() {
     }
 }
 
+#[test]
+fn a_closed_cylinder_shell_keeps_a_cavity_two_tolerances_high() {
+    use solidcore_record::brep::{Curve, Surface};
+
+    all_fixes();
+    let radius = 30.0;
+    let height = 25.0;
+    let wall = 12.49999;
+    let inner_radius = radius - wall;
+    let outer_volume = PI * radius * radius * height;
+    let cavity_volume = PI * inner_radius * inner_radius * 0.00002;
+    for (base, label) in [
+        ([100.0, -70.0, 30.0], "cylinder away from the origin"),
+        ([0.0; 3], "cylinder at the origin"),
+    ] {
+        let body = seamed_cylinder(base, radius, height);
+        let bound = 0.1 * body.tolerance().unwrap();
+        shelled_closed(&body, wall, outer_volume, cavity_volume, label);
+        let (record, _) = body.to_record().unwrap();
+        assert_eq!(record.faces.len(), 6, "{label}");
+        assert_eq!(record.edges.len(), 6, "{label}");
+        assert_eq!(record.vertices.len(), 4, "{label}");
+
+        for (want_radius, ends) in [
+            (radius, [0.0, height]),
+            (inner_radius, [wall, height - wall]),
+        ] {
+            assert!(
+                record.faces.iter().any(|face| {
+                    matches!(face.surface, Surface::Cylinder { radius, .. }
+                        if (radius - want_radius).abs() <= bound)
+                }),
+                "{label}: no cylindrical face at radius {want_radius}"
+            );
+            for z in ends {
+                let center = [base[0], base[1], base[2] + z];
+                assert!(
+                    record.edges.iter().any(|edge| {
+                        matches!(&edge.curve, Curve::Circle { frame, radius }
+                            if (radius - want_radius).abs() <= bound
+                                && frame.origin.into_iter().zip(center)
+                                    .all(|(got, want)| (got - want).abs() <= bound))
+                    }),
+                    "{label}: no cap rim at {center:?} with radius {want_radius}"
+                );
+            }
+        }
+    }
+}
+
 /// solidcraft#27213: balls shelled closed keep a ball of a hundredth of a millimetre or less
 /// inside, whatever their size (refused before at radius 10, wall 9.97, and radius 1000, wall
 /// 999), down to the limit: a ball of radius 2e-4 and 6e-5 (12 tolerances across) inside one of
