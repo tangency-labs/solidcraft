@@ -7920,10 +7920,20 @@ fn chord_and_variable_fillets() {
     );
 }
 
-/// A point or distance 5 mm along a 20 mm edge means the same as a quarter of the edge.
-/// After a save and a move to 10 mm, the balls' union is the symmetric cut above.
+/// The distance stays an expression and the guide stays a feature reference
+/// through editing and reopening. The blend rig checks the resulting cuts.
 #[test]
 fn variable_fillet_follows_a_distance_or_a_construction_point_after_reopening() {
+    use solidcraft_doc::{FeatureKind, FilletMid, FilletPosition, FilletStyle};
+
+    let check = |s: &Session, expected: &FilletPosition| {
+        let f = s.doc.find_feature("Round").unwrap();
+        let FeatureKind::Fillet { style: FilletStyle::Variable { mid, .. }, .. } = &f.kind else { panic!() };
+        let [FilletMid(position, radius)] = mid.as_slice() else { panic!() };
+        assert_eq!(position, expected);
+        assert_eq!(radius.as_str(), "4");
+        assert!(s.model.results.iter().all(|result| result.error.is_none()));
+    };
     let round = |position: Value| {
         let mut s = Session::default();
         run(&mut s, "solid.box", json!({"length": 10, "width": 20, "height": 30, "body_name": "B"}));
@@ -7932,33 +7942,26 @@ fn variable_fillet_follows_a_distance_or_a_construction_point_after_reopening() 
         run(
             &mut s,
             "solid.fillet",
-            json!({"edges": [[10, 10, 30]], "type": "variable", "radius": 2, "radius2": 2, "start": [10, 0, 30], "mid": [[position, 4]]}),
+            json!({"edges": [[10, 10, 30]], "type": "variable", "radius": 2, "radius2": 2, "start": [10, 0, 30], "mid": [[position, 4]], "name": "Round"}),
         );
         Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap())
     };
-    let at_quarter = 6000.0 - volume(&mut round(json!(0.25)));
     let mut by_distance = round(json!({"distance": "station"}));
     let mut by_point = round(json!({"construct_point": "Mark"}));
-    for s in [&mut by_distance, &mut by_point] {
-        let cut = 6000.0 - volume(s);
-        assert!(rel(cut, at_quarter) < 1e-8, "{cut} vs {at_quarter}");
-        // Volume alone cannot tell which end is the start. At (9,y,29) the squared distance
-        // to the ball centre at u minus its squared radius is (y-u)² + (r(u)-2)² - 2.
-        // At y=5 its minimum is 4/(1+0.4²)-2 > 0. At y=u=15 the radius is 8/3, giving -14/9.
-        let state = s.model.state();
-        let body = &state.body("B").unwrap().body;
-        assert_eq!(body.classify_point([9.0, 5.0, 29.0].into()).unwrap(), solidcraft_kernel::PointClass::Outside);
-        assert_eq!(body.classify_point([9.0, 15.0, 29.0].into()).unwrap(), solidcraft_kernel::PointClass::Inside);
-    }
+    let distance = FilletPosition::Distance { distance: "station".into() };
+    let point = FilletPosition::Point { construct_point: by_point.doc.find_feature("Mark").unwrap().id.into() };
+    check(&by_distance, &distance);
+    check(&by_point, &point);
     run(&mut by_distance, "parameters.change", json!({"name": "station", "expression": "1 cm"}));
     run(
         &mut by_point,
         "timeline.redefine",
         json!({"feature": "Mark", "command": "construct.point.vertex", "params": {"point": {"point": [10, 10, 30]}}}),
     );
-    for s in [&mut by_distance, &mut by_point] {
-        let cut = 6000.0 - volume(s);
-        assert!(rel(cut, 39.541034) < 1e-4, "{cut}");
+    for (s, position) in [(&by_distance, &distance), (&by_point, &point)] {
+        check(s, position);
+        let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        check(&reopened, position);
     }
 }
 

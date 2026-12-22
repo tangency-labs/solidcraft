@@ -14752,7 +14752,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                             }
                             _ => None,
                         });
-                        let swapped = ends.is_some_and(|[a, b]| b.dist(start.0) < a.dist(start.0));
+                        let swapped = ends.and_then(|[a, b]| cad_geom::vec_geom::nearest_point([(false, a), (true, b)], start.0)).unwrap_or(false);
                         d.extra.insert("swap_ends".into(), json!(swapped));
                     }
                 }

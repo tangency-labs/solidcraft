@@ -409,6 +409,17 @@ pub struct Boundary {
     pub order: crate::Continuity,
 }
 
+/// Evaluated input for an intermediate variable radius.
+#[derive(Clone, Copy, Debug)]
+pub enum FilletStation {
+    /// A coordinate of the radius spline.
+    Fraction(f64),
+    /// Arc length from the chosen end.
+    Distance(f64),
+    /// A guide projected to the trimmed path.
+    Point(Vec3),
+}
+
 /// A member of an open tangent chain, ordered from the selected start.
 #[derive(Clone, Copy, Debug)]
 pub struct FilletChainSpan {

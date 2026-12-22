@@ -2094,6 +2094,20 @@ pub fn tangent_chain_edges(_body: &Body, _picks: &[Vec3]) -> Result<Vec<usize>> 
     refused("a tangent chain")
 }
 
+/// Resolve measured stations for a variable fillet.
+///
+/// # Errors
+/// The stub kernel cannot measure edges.
+pub fn fillet_stations(
+    _body: &Body,
+    _edges: &[usize],
+    _start: Vec3,
+    _stations: &[solidcraft_kernel_api::op_values::FilletStation],
+    _smooth: bool,
+) -> Result<(f64, Vec<Option<f64>>)> {
+    refused("a variable fillet")
+}
+
 /// Ordered edge directions and radius spline intervals for an open tangent chain.
 ///
 /// # Errors
