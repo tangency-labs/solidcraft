@@ -593,7 +593,9 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
         // It reads its anchors' placements from the root.
         FeatureKind::CableBody { .. } => false,
         FeatureKind::Import { file: _, step: _, components: _, skip: _, records: _, body_index: _ }
-        | FeatureKind::MeshImport { file: _, meshes: _ } => no_attachments(f),
+        | FeatureKind::MeshImport { file: _, meshes: _ }
+        // A given net is stored in its component's frame and reads nothing of the model.
+        | FeatureKind::SurfaceFromNet { net: _ } => no_attachments(f),
         FeatureKind::Sketch { plane, sketch } => {
             no_attachments(f)
                 && sketch.links.is_empty()
@@ -733,6 +735,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
             connectors: _,
             leave: _,
             continuity: _,
+            rails_leaning: _,
         } => {
             no_attachments(f)
                 && target_features.is_empty()
@@ -758,8 +761,9 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
             tangent_chain: _,
             edge_radii: _,
             overflow: _,
+            saved_radii: _,
         }
-        | FeatureKind::Chamfer { edges: _, distance: _, distance2: _, angle: _, flip: _, body, tangent_chain: _, measure: _ } => {
+        | FeatureKind::Chamfer { edges: _, distance: _, distance2: _, angle: _, flip: _, body, tangent_chain: _, measure: _, corner: _ } => {
             no_face_attachments(f)
                 && match body {
                     Some(name) => body_owned_by(doc, components, before, &name.0, f.component),
@@ -1483,6 +1487,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         name_kept_by,
         section_face_order,
         plate_face_history,
+        closed_surface_models,
         pattern_names_in_order,
         made_component,
         link_faces,
@@ -1513,6 +1518,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         && *name_kept_by == b.name_kept_by
         && *section_face_order == b.section_face_order
         && *plate_face_history == b.plate_face_history
+        && *closed_surface_models == b.closed_surface_models
         && *pattern_names_in_order == b.pattern_names_in_order
         && *made_component == b.made_component
         && *link_faces == b.link_faces
