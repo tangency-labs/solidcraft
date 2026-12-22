@@ -3436,9 +3436,18 @@ mod tests {
             .into();
         let ivl = Extent1d::from_min_max(0.0, 360.0);
         // Fan from +radial (cylinder wall) to +Z (top cap): [0 deg, 90 deg].
-        let sup = edge_support(&k, &circle, ivl, [Vec3::X, Vec3::Z], 0.0, 50.0, 1e-9)
-            .unwrap()
-            .unwrap();
+        let sup = edge_support(
+            &k,
+            &circle,
+            ivl,
+            [Vec3::X, Vec3::Z],
+            0.0,
+            50.0,
+            1e-9,
+            crate::blend::edge_support::FanReach::Normals,
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(sup.fan, FanParameter::V);
         let nat = sup.surface.natural_uv_domain_with_nurb(&k).unwrap();
         let spine = super::EdgeSpine::from_surface(&sup.surface, sup.fan, &nat, &nat)

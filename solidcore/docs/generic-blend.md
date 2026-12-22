@@ -1024,9 +1024,12 @@ trims the round, the crease trim of this section), the ball can ride that edge b
 crossings. A round rides only where its caller asks for it (`EdgeOverflow::RideEdges`,
 `FilletSession::set_ride_edges`), and is refused otherwise with the ride left out noted
 (`edge_rides_left`): SolidCraft asks once every other way of building the round was refused, so a
-round that builds without it keeps its result (#16948). The run's piece of the round has the edge's pipe as its support on that side, the
-pieces before and after keep the face, and the rail meets the edge where the ball touches both
-(`fillet_solver/p5/edge_ride.rs`). After the trace each ball of the piece is held to the closed
+round that builds without it keeps its result (#16948). The run's piece of the round has the
+edge's pipe as its support on that side, the pieces before and after keep the face, and the rail
+meets the edge where the ball touches both (`fillet_solver/p5/edge_ride.rs`). There the contact
+lies on the bound of the faces' fan, so the pipe runs past each bound by a quarter of what the fan
+lacks to a half turn (`FanReach::PastNormals`), and the piece's end is solved inside its support.
+After the trace each ball of the piece is held to the closed
 fan of the two faces' normals where it touches the edge, its centre within the fit of the fan's
 bounding planes (at a crossing it lies in one: the ball touches the face too); a ride that does
 not hold, or does not build, is refused as the run was before. Tests: `tangent_rollover.rs`

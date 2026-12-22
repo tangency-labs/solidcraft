@@ -26,7 +26,7 @@
 
 use super::rails_fit::{edge_bounds_material, is_concave_edge};
 use super::FilletSolverOps;
-use crate::blend::edge_support::{edge_pipe_between, void_edgeuse, EdgeSupport};
+use crate::blend::edge_support::{edge_pipe_between, void_edgeuse, EdgeSupport, FanReach};
 use crate::blend::fillet_overflow::ContinuedWall;
 use crate::blend::fillet_solver::p1::test_manifold_tangent_rollover;
 use crate::blend::fillet_standard_solver::p1::FilletSurfaceGeneratorType;
@@ -36,7 +36,8 @@ use crate::topology::{edge, edgeuse::p1 as eu, Brep, EdgeId, FaceId};
 
 /// The support a rail rides an edge on, and the face beyond the edge.
 pub(in crate::blend::fillet_solver) struct EdgeRide {
-    /// The edge's pipe, moved in by the ball's radius ([`edge_pipe_between`]).
+    /// The edge's pipe, moved in by the ball's radius ([`edge_pipe_between`]), over the fan
+    /// between the faces' normals and past both ([`FanReach::PastNormals`]).
     pub support: EdgeSupport,
     /// The edge's other face, the one beyond it from the rail's face.
     pub beyond: FaceId,
@@ -118,8 +119,14 @@ pub(in crate::blend::fillet_solver) fn edge_ride(
     let Some(proved_at) = void_edgeuse(target, side, face)? else {
         return Ok(None);
     };
-    Ok(
-        edge_pipe_between(k, target, side, [face, beyond], radius, proved_at)?
-            .map(|support| EdgeRide { support, beyond }),
-    )
+    let support = edge_pipe_between(
+        k,
+        target,
+        side,
+        [face, beyond],
+        radius,
+        proved_at,
+        FanReach::PastNormals,
+    )?;
+    Ok(support.map(|support| EdgeRide { support, beyond }))
 }

@@ -37,7 +37,8 @@
 use super::ball_regular::{ball_section_at, set_ball_radius};
 use super::{FilletObject, FilletSession, SessionObjects, SolverObject};
 use crate::blend::edge_support::{
-    edge_pipe_between, outward_normal_near, EdgeSupport, FanParameter, CURVE_TOL, LINE_SAMPLES,
+    edge_pipe_between, outward_normal_near, EdgeSupport, FanParameter, FanReach, CURVE_TOL,
+    LINE_SAMPLES,
 };
 use crate::blend::fillet_custom_solver::{OffsetSurface, SurfaceId};
 use crate::blend::fillet_geom::p1::{FilletBrep, FilletSolverId};
@@ -1401,6 +1402,7 @@ fn edge_pipe_support(
         [rolled_off, rollover.face],
         offset.abs(),
         proved_at,
+        FanReach::Normals,
     )
 }
 

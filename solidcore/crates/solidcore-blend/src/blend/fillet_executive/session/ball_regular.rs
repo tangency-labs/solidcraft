@@ -3276,9 +3276,18 @@ mod tests {
             .unwrap()
             .into();
         let ivl = Extent1d::from_min_max(0.0, 360.0);
-        let e = edge_support(k, &curve, ivl, normals, 0.0, 10.0, 1e-9)
-            .unwrap()
-            .unwrap();
+        let e = edge_support(
+            k,
+            &curve,
+            ivl,
+            normals,
+            0.0,
+            10.0,
+            1e-9,
+            crate::blend::edge_support::FanReach::Normals,
+        )
+        .unwrap()
+        .unwrap();
         let base = e.surface.clone();
         let pipe: Surface = OffsetSurface::new(
             k,

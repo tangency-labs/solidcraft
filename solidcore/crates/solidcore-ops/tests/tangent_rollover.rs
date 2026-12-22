@@ -5715,60 +5715,41 @@ fn ring_foot(b: &Body, rho: f64) -> usize {
     edge_at(b, [rho * 0.8, rho * 0.6, 2.0])
 }
 
-/// A round inside a curved wall whose top dips below the round's rail in its middle rolls on
-/// the top edge there. The fill is the integral of the balls' lower envelope over the floor,
-/// worked out outside the kernel in polar coordinates (Gauss-Legendre, 8 nodes in each piece of
-/// 4.5 degrees and 48 across it; 6 and 24 nodes give 1056.9597): the ball over the edge at
-/// height z touches it at sqrt(r^2 - (2 + r - z)^2) across the edge.
+/// A round along a curved wall whose top dips below the round's rail in its middle rolls on the
+/// top edge there, inside the wall and outside it. The fills are the integrals of the balls'
+/// lower envelope over the floor, worked out outside the kernel in polar coordinates
+/// (Gauss-Legendre, 8 nodes in each piece of 4.5 degrees and 48 across it): the ball over the
+/// edge at height z touches it at sqrt(r^2 - (2 + r - z)^2) across the edge.
+///
+/// Neither the refusal nor the ride drops points on a surface that collapses there. The ride
+/// outside was refused once, and left the solver on the edge's pipe moved in onto the edge: the
+/// search for the radius that fits then built curves of that pipe anew at every step
+/// ([`singular_inversions`](solidcore_ops::fuel::singular_inversions)), 167,404 of them at R7.39.
 #[test]
-fn a_round_inside_a_dipping_ring_wall_rolls_partway_on_its_edge() {
-    const FILL: f64 = 1_056.957_99;
+fn a_round_along_a_dipping_ring_wall_rolls_partway_on_its_edge() {
     fixes();
-    let b = dipping_ring_wall();
-    assert_eq!(b.counts().unwrap(), [11, 27, 18]);
-    let before = b.volume(1e-10).unwrap();
-    ride_after_refusal(&b, &[ring_foot(&b, RING[0])], 8.09);
-    let report = b.check(CheckLevel::All).unwrap();
-    assert!(report.is_valid(), "{report}");
-    assert_eq!(b.solid_count().unwrap(), 1);
-    assert_eq!(b.counts().unwrap(), [14, 34, 22]);
-    let added = b.volume(1e-10).unwrap() - before;
-    assert!((added - FILL).abs() < 0.01, "{added}, not {FILL}");
-}
-
-/// Outside the same wall the ride does not hold, and the round is refused as without it, without
-/// a long search: the refused ride left the solver on the edge's pipe moved in onto the edge,
-/// where every angle of the fan is the same point, and the search for the radius that fits
-/// dropped points on it for minutes. Each step of such a drop builds curves of the pipe anew
-/// ([`singular_inversions`](solidcore_ops::fuel::singular_inversions)).
-#[test]
-fn a_ride_that_does_not_hold_outside_a_ring_wall_is_refused_without_a_long_search() {
-    fixes();
-    let b = dipping_ring_wall();
-    let foot = [ring_foot(&b, RING[1])];
-    let counts = b.counts().unwrap();
-    let round = |edge_overflow: EdgeOverflow| {
-        let options = BlendOptions {
-            edge_overflow,
-            ..BlendOptions::default()
-        };
-        let before = solidcore_ops::fuel::singular_inversions();
-        let refused = blend_with(&b, Blend::Round, &foot, &[7.39], &[], Corners::Filled, options)
-            .expect_err("the ride does not hold");
-        assert_eq!(b.counts().unwrap(), counts);
-        let work = solidcore_ops::fuel::singular_inversions() - before;
-        eprintln!("WORK {edge_overflow:?} {work}");
-        (format!("{refused:?}"), work)
-    };
-    let left = edge_rides_left();
-    let (refused, alone) = round(EdgeOverflow::default());
-    assert!(edge_rides_left() > left, "the ride left out is noted");
-    let (ridden, work) = round(EdgeOverflow::RideEdges);
-    assert_eq!(ridden, refused);
-    assert!(
-        work <= alone + 100,
-        "{work} inversions for a refused ride, {alone} for the refusal alone"
-    );
+    for (rho, r, fill) in [
+        (RING[0], 8.09, 1_056.957_99),
+        (RING[1], 8.09, 1_305.704_10),
+        (RING[1], 7.39, 1_088.271_70),
+    ] {
+        let b = dipping_ring_wall();
+        assert_eq!(b.counts().unwrap(), [11, 27, 18]);
+        let before = b.volume(1e-10).unwrap();
+        let work = solidcore_ops::fuel::singular_inversions();
+        ride_after_refusal(&b, &[ring_foot(&b, rho)], r);
+        let work = solidcore_ops::fuel::singular_inversions() - work;
+        assert!(work <= 100, "R{r} at the wall of radius {rho}: {work}");
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "R{r}, wall of radius {rho}: {report}");
+        assert_eq!(b.solid_count().unwrap(), 1);
+        assert_eq!(b.counts().unwrap(), [14, 34, 22]);
+        let added = b.volume(1e-10).unwrap() - before;
+        assert!(
+            (added - fill).abs() < 0.01,
+            "R{r}, wall of radius {rho}: {added}, not {fill}"
+        );
+    }
 }
 
 /// Rounds `edges` of `b` by `r` rolling on the sharp edge the rail leaves its face across
@@ -5882,10 +5863,11 @@ fn dipping_arch_round(bump: f64, r: f64, reversed: bool) {
         let surface = brep.face(ridden).unwrap().surface.as_ref().unwrap();
         let hit = surface_closest_point(&k, surface, expected).unwrap();
         let gap = hit.closest.distance;
-        // both contacts are within the fit; an arc of radius r over at most 90 degrees whose
-        // ends move by that moves at its middle by at most the fit over cos 45
+        // both contacts are within the bound the rail on the edge is held to above; an arc of
+        // radius r over at most 90 degrees whose ends move by that moves at its middle by at
+        // most the bound over cos 45
         assert!(
-            gap < FIT * std::f64::consts::SQRT_2,
+            gap < (FIT + 2.0 * zone) * std::f64::consts::SQRT_2,
             "R{r}, s={s}: arc midpoint misses by {gap}"
         );
         assert_eq!(

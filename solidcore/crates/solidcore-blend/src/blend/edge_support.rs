@@ -80,6 +80,29 @@ pub enum FanParameter {
     V,
 }
 
+/// How far an edge support's pipe runs over the fan between its two faces' normals.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FanReach {
+    /// From the one normal to the other.
+    Normals,
+    /// Past each normal by a quarter of what the fan lacks to a half turn ([`FanReach::past`]):
+    /// a ball that rides the edge only partway touches a face too where the ride starts and ends,
+    /// so its contact lies on the fan's bound there, and past it where the faces turn along the
+    /// edge. The pipe carries the ball across the bound; whether the faces hold it is asked of
+    /// each ball ([`held_by_edge`]).
+    PastNormals,
+}
+
+impl FanReach {
+    /// The angle in degrees by which the pipe runs past each end of a fan of `sweep` degrees.
+    fn past(self, sweep: f64) -> f64 {
+        match self {
+            Self::Normals => 0.0,
+            Self::PastNormals => 0.25 * (180.0 - sweep.abs()),
+        }
+    }
+}
+
 /// The spine the pipe runs about.
 enum Spine {
     Circle {
@@ -173,10 +196,11 @@ fn clip_at_fold(major: f64, radius: f64, lo: f64, hi: f64) -> Option<(f64, f64)>
 /// the parameter `at`, for a ball of `radius`: the pipe about the edge over the fan from the
 /// first normal to the second, moved in by its radius toward the centre. About a line or a
 /// circle the pipe is exact; about any other curve it is swept, the sweep asked to keep within
-/// `fit` ([`swept_support`]).
+/// `fit` ([`swept_support`]). `reach` says how far past the normals the pipe runs.
 /// `None` where the normals are parallel or span 180 degrees or more, the radius is not positive
 /// and finite, or a curve other than a line or a circle has no B-spline form, cannot be cut to
 /// `ivl` or swept, or `fit` is not positive and finite.
+#[allow(clippy::too_many_arguments)]
 pub fn edge_support(
     k: &Kernel,
     curve: &Curve,
@@ -185,6 +209,7 @@ pub fn edge_support(
     at: f64,
     radius: f64,
     fit: f64,
+    reach: FanReach,
 ) -> Result<Option<EdgeSupport>> {
     if !(radius.is_finite() && radius > 0.0) {
         return Ok(None);
@@ -206,7 +231,9 @@ pub fn edge_support(
         } else {
             start
         };
-        let Some((lo, hi)) = clip_at_fold(major, radius, lo, lo + sweep.abs()) else {
+        let past = reach.past(sweep);
+        let (lo, hi) = (lo - past, lo + sweep.abs() + past);
+        let Some((lo, hi)) = clip_at_fold(major, radius, lo, hi) else {
             return Ok(None);
         };
         let domain = Extent2d::from_bounds(0.0, lo, 360.0, hi);
@@ -249,6 +276,13 @@ pub fn edge_support(
         // the sweep runs from the first normal to the second about `dir`: a negative sweep
         // starts from the second normal, so the frame's y never flips
         let x = if e > 0.0 { x0 } else { n1_flat.unitize()? };
+        let past = reach.past(e.to_degrees());
+        let x = if past > 0.0 {
+            let a = past.to_radians();
+            x * det::cos(a) - dir.cross(x) * det::sin(a)
+        } else {
+            x
+        };
         let y = dir.cross(x);
         let frame = Axis2Placement::new(p0, x, y);
         let cylinder = Cone::create_canonical_bounded_cylinder(
@@ -256,7 +290,7 @@ pub fn edge_support(
             &frame,
             radius,
             0.0,
-            e.abs().to_degrees(),
+            e.abs().to_degrees() + 2.0 * past,
             height,
         )?;
         let pipe: Surface = cylinder.into();
@@ -269,7 +303,7 @@ pub fn edge_support(
         )
         .map(Some);
     }
-    swept_support(k, curve, ivl, normals, at, radius, fit)
+    swept_support(k, curve, ivl, normals, at, radius, fit, reach)
 }
 
 /// [`edge_support`] about a curve that is neither a line nor a circle: the arc of `radius` over
@@ -279,6 +313,7 @@ pub fn edge_support(
 /// fan's angle is the normals' at `at`, as for a circle. The swept surface runs along the edge
 /// in its first parameter and over the fan in its second ([`FanParameter::V`], as on a torus).
 /// `None` as [`edge_support`] says.
+#[allow(clippy::too_many_arguments)]
 fn swept_support(
     k: &Kernel,
     curve: &Curve,
@@ -287,19 +322,21 @@ fn swept_support(
     at: f64,
     radius: f64,
     fit: f64,
+    reach: FanReach,
 ) -> Result<Option<EdgeSupport>> {
     if !(fit.is_finite() && fit > 0.0) {
         return Ok(None);
     }
     // a curve that cannot be cut to the edge, has no tangent there or cannot be swept has no
     // support, as before; only a cancellation and an unported step stop
-    match sweep_pipe(k, curve, ivl, normals, at, radius, fit) {
+    match sweep_pipe(k, curve, ivl, normals, at, radius, fit, reach) {
         Err(e) if !e.is_unported_or_cancelled() => Ok(None),
         made => made,
     }
 }
 
 /// [`swept_support`]'s construction, its failures not yet read as no support.
+#[allow(clippy::too_many_arguments)]
 fn sweep_pipe(
     k: &Kernel,
     curve: &Curve,
@@ -308,6 +345,7 @@ fn sweep_pipe(
     at: f64,
     radius: f64,
     fit: f64,
+    reach: FanReach,
 ) -> Result<Option<EdgeSupport>> {
     let Some(path) = curve.bspline_part(k)? else {
         return Ok(None);
@@ -349,12 +387,13 @@ fn sweep_pipe(
         n0
     };
     let y0 = x0.cross(t0);
+    let past = reach.past(sweep);
     let section = BSplineCurve::create_circle_segment(
         3,
         &Axis2Placement::new(Point3::ZERO, x0, y0),
         radius,
-        0.0,
-        sweep.abs(),
+        0.0 - past,
+        sweep.abs() + past,
         NurbCircleParam::Quadratic,
     )?;
     let (net, _) = BSplineSurface::create_sweep_surface_traced(
@@ -481,9 +520,9 @@ pub(crate) fn outward_normal_near(
 
 /// The pipe about the sharp edge `edge` of `target` as the support of a ball of `radius` rolled
 /// off `faces[0]` onto it, `faces[1]` the face beyond: its fan runs from the faces' outward
-/// normals at the edge's middle ([`edge_support`]). `None` where the edge has no curve, a face
-/// has no surface or the drop fails, or [`edge_support`] gives none, and for a pipe swept about a
-/// curve that is neither a line nor a circle whose tube is not proved regular. The tube is proved
+/// normals at the edge's middle, or past them ([`edge_support`], `reach`). `None` where the edge
+/// has no curve, a face has no surface or the drop fails, or [`edge_support`] gives none, and for
+/// a pipe swept about a curve that is neither a line nor a circle whose tube is not proved regular. The tube is proved
 /// on the side of the edge's use `proved_at`: the balls lie on the void's ([`void_edgeuse`]).
 ///
 /// # Errors
@@ -497,6 +536,7 @@ pub(crate) fn edge_pipe_between(
     faces: [FaceId; 2],
     radius: f64,
     proved_at: EdgeuseId,
+    reach: FanReach,
 ) -> Result<Option<EdgeSupport>> {
     let Some(curve) = topology_edge::evaluation_curve(target, edge)? else {
         return Ok(None);
@@ -514,7 +554,7 @@ pub(crate) fn edge_pipe_between(
     // a pipe swept about a curve that is neither a line nor a circle is asked to lie within a
     // hundredth of the body's tolerance of the exact one ([`PIPE_FIT`])
     let fit = target.tolerance() * PIPE_FIT;
-    let Some(support) = edge_support(k, &curve, ivl, normals, at, radius, fit)? else {
+    let Some(support) = edge_support(k, &curve, ivl, normals, at, radius, fit, reach)? else {
         return Ok(None);
     };
     // a swept pipe is not clipped where it folds, as a torus is: the tube of the ball's radius
@@ -631,7 +671,7 @@ mod tests {
             .into();
         let ivl = Extent1d::from_min_max(0.0, 360.0);
         let normals = [Vec3::Z, Vec3::X];
-        let e = edge_support(&k, &curve, ivl, normals, 0.0, 10.0, 1e-9)
+        let e = edge_support(&k, &curve, ivl, normals, 0.0, 10.0, 1e-9, FanReach::Normals)
             .unwrap()
             .unwrap();
         let dist = |q: Point3| {
@@ -651,7 +691,7 @@ mod tests {
         let curve: Curve = Line::create_canonical(Point3::new(1.5, 0.0, 0.0), Vec3::Z).into();
         let ivl = Extent1d::from_min_max(0.0, 20.0);
         let normals = [Vec3::Y, Vec3::X];
-        let e = edge_support(&k, &curve, ivl, normals, 5.0, 3.0, 1e-9)
+        let e = edge_support(&k, &curve, ivl, normals, 5.0, 3.0, 1e-9, FanReach::Normals)
             .unwrap()
             .unwrap();
         let dist = |q: Point3| (det::powi(q.x - 1.5, 2) + q.y * q.y).sqrt();
@@ -681,6 +721,82 @@ mod tests {
         assert!(!held_by_edge(centre, on, Vec3::X, Vec3::X, reach).unwrap());
     }
 
+    /// A support that reaches past the normals keeps the pipe and the edge and runs past each
+    /// normal by a quarter of what the fan lacks to a half turn: over a right angle, 22.5
+    /// degrees on each side, about a line, a circle and an ellipse arc alike.
+    #[test]
+    fn a_support_past_the_normals_runs_over_both_bounds() {
+        let k = k();
+        let frame = Axis2Placement::new(Point3::ZERO, Vec3::X, Vec3::Y);
+        let line: Curve = Line::create_canonical(Point3::ZERO, Vec3::Y).into();
+        let circle: Curve = Ellipse::create_canonical_circle(&k, &frame, 40.0, None, None)
+            .unwrap()
+            .into();
+        let ellipse: Curve = Ellipse::create_canonical(
+            &k,
+            &frame,
+            40.0,
+            30.0,
+            Some(&Extent1d::from_min_max(0.0, 90.0)),
+            None,
+        )
+        .unwrap()
+        .into();
+        for (curve, ivl, normals) in [
+            (&line, Extent1d::from_min_max(0.0, 10.0), [Vec3::X, Vec3::Z]),
+            (
+                &circle,
+                Extent1d::from_min_max(0.0, 90.0),
+                [Vec3::X, Vec3::Z],
+            ),
+            (
+                &ellipse,
+                Extent1d::from_min_max(0.0, 90.0),
+                [Vec3::X, Vec3::Z],
+            ),
+        ] {
+            let at = ivl.min();
+            let on = curve.evaluate_point(&k, at).unwrap();
+            let turned = |reach: FanReach| {
+                let e = edge_support(&k, curve, ivl, normals, at, 5.0, 1e-8, reach)
+                    .unwrap()
+                    .unwrap();
+                let d = e.surface.natural_uv_domain_with_nurb(&k).unwrap();
+                let pipe = OffsetSurface::new(
+                    &k,
+                    e.offset,
+                    e.surface.clone_for_evaluation().unwrap(),
+                    false,
+                    SS_UNKNOWN,
+                )
+                .unwrap();
+                // the four corners' directions from the edge's start, where they lie on it
+                let mut angles: Vec<f64> = [
+                    (d.min().x, d.min().y),
+                    (d.max().x, d.min().y),
+                    (d.min().x, d.max().y),
+                    (d.max().x, d.max().y),
+                ]
+                .iter()
+                .filter_map(|&(u, v)| {
+                    let to = pipe.evaluate_point(&k, Point2::new(u, v)).unwrap() - on;
+                    ((to.length() - 5.0).abs() < 1e-8)
+                        .then(|| atan2(to.dot(Vec3::Z), to.dot(Vec3::X)).to_degrees())
+                })
+                .collect();
+                angles.sort_by(f64::total_cmp);
+                (angles[0], angles[angles.len() - 1])
+            };
+            let (lo, hi) = turned(FanReach::Normals);
+            assert!(lo.abs() < 1e-6 && (hi - 90.0).abs() < 1e-6, "{lo} {hi}");
+            let (lo, hi) = turned(FanReach::PastNormals);
+            assert!(
+                (lo + 22.5).abs() < 1e-6 && (hi - 112.5).abs() < 1e-6,
+                "{lo} {hi}"
+            );
+        }
+    }
+
     /// A line support's domain corners lie along the edge, over its whole length.
     #[test]
     fn line_support_runs_along_the_edge() {
@@ -688,7 +804,7 @@ mod tests {
         let curve: Curve = Line::create_canonical(Point3::new(1.5, 0.0, 0.0), Vec3::Z).into();
         let ivl = Extent1d::from_min_max(0.0, 20.0);
         let normals = [Vec3::Y, Vec3::X];
-        let e = edge_support(&k, &curve, ivl, normals, 5.0, 3.0, 1e-9)
+        let e = edge_support(&k, &curve, ivl, normals, 5.0, 3.0, 1e-9, FanReach::Normals)
             .unwrap()
             .unwrap();
         let domain = e.surface.natural_uv_domain_with_nurb(&k).unwrap();
@@ -725,9 +841,18 @@ mod tests {
         // the wall's outward normal at the middle: along (2 cos t, 3 sin t) at t = 45 degrees
         let wall = Vec3::new(2.0, 3.0, 0.0).unitize().unwrap();
         let (radius, fit) = (0.5, 1e-8);
-        let e = edge_support(&k, &curve, ivl, [Vec3::Z, wall], 45.0, radius, fit)
-            .unwrap()
-            .unwrap();
+        let e = edge_support(
+            &k,
+            &curve,
+            ivl,
+            [Vec3::Z, wall],
+            45.0,
+            radius,
+            fit,
+            FanReach::Normals,
+        )
+        .unwrap()
+        .unwrap();
         assert!(e.swept());
         assert_eq!(e.fan, FanParameter::V);
         let pipe = OffsetSurface::new(
@@ -821,6 +946,7 @@ mod tests {
             0.0,
             10.0,
             1e-9,
+            FanReach::Normals,
         )
         .unwrap()
         .unwrap();
@@ -852,6 +978,7 @@ mod tests {
             0.0,
             10.0,
             1e-9,
+            FanReach::Normals,
         )
         .unwrap();
         assert!(r.is_none());
@@ -878,6 +1005,7 @@ mod tests {
             0.0,
             3.0,
             1e-9,
+            FanReach::Normals,
         )
         .unwrap()
         .unwrap();
