@@ -1262,6 +1262,19 @@ fn patch_3d_loops(app: &SolveApp, picks: &[Sel], kept: &[(u64, usize, Vec<String
     let Some(ss) = st.sketch(sk) else { return Err("the curves are not in a sketch any more".into()) };
     // In the order the curves were picked, not the sketch's: a Patch taken back into the dialog lists
     // its loops as stored, and confirming it unchanged must store them as they were (#35243).
+    let distinct = |ids: &mut dyn Iterator<Item = &String>| {
+        let mut seen: Vec<String> = Vec::new();
+        for id in ids {
+            if !seen.contains(id) {
+                seen.push(id.clone());
+            }
+        }
+        seen
+    };
+    // A curve can stand for two of them (neighbouring sides of a pyramid), so their order can't be read from the picks.
+    if kept.iter().all(|(sketch, ..)| *sketch == sk) && distinct(&mut ids.iter()) == distinct(&mut kept.iter().flat_map(|(_, _, curves)| curves)) {
+        return Ok(Some((sk, kept.iter().map(|(_, i, _)| *i).collect())));
+    }
     let mut loops: Vec<usize> = Vec::new();
     for id in &ids {
         let mut own = kept.iter().filter(|(sketch, _, curves)| *sketch == sk && curves.contains(id)).map(|(_, i, _)| *i).peekable();
@@ -1638,7 +1651,10 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
                 let idx: Vec<usize> = profiles.iter().filter(|(s, _)| s == sk).map(|(_, i)| *i).collect();
                 let mut p = json!({"sketch": sk, "profiles": idx});
                 // A Patch with sketch-plane profiles and 3D loops keeps both (#35243).
-                if let Some((_, loops)) = patch_3d_loops(app, picks, kept).ok().flatten().filter(|(loops_sketch, _)| loops_sketch == sk) {
+                if let Some((loops_sketch, loops)) = patch_3d_loops(app, picks, kept)? {
+                    if loops_sketch != *sk {
+                        return Err("the profiles and the 3D curves must be in one sketch".into());
+                    }
                     p["profiles_3d"] = json!(loops);
                 }
                 ("surface.patch", p)
