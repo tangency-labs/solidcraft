@@ -1,9 +1,11 @@
 //! Points on STEP curves and surfaces, in STEP's own parameterisation (ISO 10303-42), so tests
-//! and the topology reader can check that vertices lie on their curves. `None` for a parameter
-//! the geometry is not defined at, or for geometry too inconsistent to evaluate.
+//! and the topology reader can check that vertices lie on their curves, and so the writer can say
+//! whether a B-spline is closed. `None` for a parameter the geometry is not defined at, or for
+//! geometry too inconsistent to evaluate.
 
-use crate::geom::{BSplineCurve, BSplineSurface, Curve, P3, Surface, add, cross, dot, norm, scale, sub};
+use crate::geom::{BSplineCurve, BSplineSurface, Curve, Logical, P3, Surface, add, cross, dot, norm, scale, sub};
 use solidcore::math::det;
+use solidcore::nurbs::math::gamma;
 
 /// Every knot repeated by its multiplicity, for `points` control points of degree `degree`:
 /// `None` unless there are more points than the degree and the multiplicities add up to
@@ -41,7 +43,14 @@ fn span(u: &[f64], degree: usize, n: usize, t: f64) -> Option<usize> {
 
 /// De Boor on homogeneous points `[x·w, y·w, z·w, w]`.
 fn de_boor(u: &[f64], degree: usize, ctrl: &[[f64; 4]], t: f64) -> Option<[f64; 4]> {
-    let k = span(u, degree, ctrl.len(), t)?;
+    de_boor_in(u, degree, ctrl, t, span(u, degree, ctrl.len(), t)?)
+}
+
+/// [`de_boor`] in the knot span `k` (`[U[k], U[k+1]]`, `degree <= k`), known to hold `t`.
+fn de_boor_in(u: &[f64], degree: usize, ctrl: &[[f64; 4]], t: f64, k: usize) -> Option<[f64; 4]> {
+    if k < degree {
+        return None;
+    }
     let mut d: Vec<[f64; 4]> = (0..=degree).map(|j| ctrl.get(j + k - degree).copied()).collect::<Option<_>>()?;
     for r in 1..=degree {
         for j in (r..=degree).rev() {
@@ -69,7 +78,112 @@ fn homogeneous(p: P3, w: f64) -> [f64; 4] {
     [p[0] * w, p[1] * w, p[2] * w, w]
 }
 
+/// The model tolerance as a distance: a tolerance that is not a finite number, or below 0, is
+/// none (0), so nothing is called closed that is not closed to its rounding.
+fn model_tolerance(tolerance: f64) -> f64 {
+    if tolerance.is_finite() { tolerance.max(0.0) } else { 0.0 }
+}
+
+/// Lower and upper bounds on the distance between the two points the computed `p` and `q` stand
+/// for, each within `ep` and `eq` (lengths) of its own. Exactly `(0, 0)` for points equal bit for
+/// bit with no error. The computed length `|p − q|` is within γ_8 of the length of the computed
+/// difference (a subtraction, three squares, a sum and a root, with slack), and the errors are
+/// added × (1 + γ_4) (docs/definitions-and-certificates.md §4.4).
+fn gap_bounds(p: P3, ep: f64, q: P3, eq: f64) -> (f64, f64) {
+    if p == q && ep == 0.0 && eq == 0.0 {
+        return (0.0, 0.0);
+    }
+    let d = norm(sub(p, q));
+    let e = (ep + eq) * (1.0 + gamma(4));
+    (d * (1.0 - gamma(8)) - e, d * (1.0 + gamma(8)) + e)
+}
+
+/// `.T.` when the distance is at most `tolerance` for certain (`hi`), `.F.` when it is more for
+/// certain (`lo`), `.U.` when its rounding leaves it either side.
+fn decide((lo, hi): (f64, f64), tolerance: f64) -> Logical {
+    if hi <= tolerance {
+        Logical::True
+    } else if lo > tolerance {
+        Logical::False
+    } else {
+        Logical::Unknown
+    }
+}
+
+/// Whether `degree`'s knots, as distinct knots and multiplicities, are clamped with exactly
+/// `degree + 1` end knots: then the first and last control points (rows of a net) are the curve's
+/// ends (the surface's boundary curves) exactly. With fewer, the ends are combinations of several
+/// control points; with more, the first and last basis functions vanish on the domain.
+fn clamped_exactly(multiplicities: &[usize], degree: usize) -> bool {
+    let ends = |m: Option<&usize>| m.is_some_and(|m| Some(*m) == degree.checked_add(1));
+    ends(multiplicities.first()) && ends(multiplicities.last())
+}
+
+/// Whether some point shows a surface's two boundary curves in one direction farther apart than
+/// `tolerance`, for certain: `a` and `b` its first and last control lines in that direction
+/// (homogeneous, the direction clamped exactly so they are its boundary curves), as curves of
+/// degree `q` on the expanded `across` knots, sampled at each across span's start and middle and
+/// at the domain's end (each sample in a span known by construction, so the work is linear in
+/// the net). `None` where nothing evaluates.
+///
+/// A sample's rounding: de Boor works on each homogeneous component alone, its `q` levels within
+/// γ_(12q+4) of that component's largest size over the line (§4.4's count for
+/// `eval::collapse`'s de Boor), one more for the homogeneous points `P w` themselves: within
+/// `E = γ_(12q+5) M` of `x w` (M the largest `|x w|`, `|y w|`, `|z w|`) and `E_w = γ_(12q+5) w_max`
+/// of the weight. Every weight positive, the basis non-negative and summing to 1 in the domain,
+/// the true weight is at least `w_min` and the true point's coordinates at most the largest `S`
+/// of the line's points; so each Euclidean coordinate is within
+/// `(E + S E_w) / (w_min − E_w) + γ_2 S` (the numerator's and the denominator's errors, then the
+/// division), and the point within `√3` times that.
+fn boundaries_apart(a: &[[f64; 4]], b: &[[f64; 4]], across: &[f64], q: usize, tolerance: f64) -> Option<bool> {
+    let m = a.len();
+    if b.len() != m || m == 0 {
+        return None;
+    }
+    let error = |line: &[[f64; 4]]| -> Option<f64> {
+        let big = line.iter().fold(0.0_f64, |x, h| x.max(h[0].abs()).max(h[1].abs()).max(h[2].abs()));
+        let (w_min, w_max) = line.iter().fold((f64::INFINITY, 0.0_f64), |(lo, hi), h| (lo.min(h[3]), hi.max(h[3])));
+        let size = line.iter().filter_map(|h| from_homogeneous(*h)).flatten().fold(0.0_f64, |x, c| x.max(c.abs()));
+        let (e, e_w) = (gamma(12 * q + 5) * big, gamma(12 * q + 5) * w_max);
+        let error = 3.0_f64.sqrt() * ((e + size * e_w) / (w_min - e_w) + gamma(2) * size);
+        (w_min > 2.0 * e_w && error.is_finite()).then_some(error)
+    };
+    let (ea, eb) = (error(a)?, error(b)?);
+    let mut samples = Vec::new();
+    for k in q..m {
+        let (lo, hi) = (*across.get(k)?, *across.get(k + 1)?);
+        if hi > lo {
+            samples.extend([(lo, k), (0.5 * (lo + hi), k)]);
+        }
+    }
+    let &(_, last) = samples.last()?;
+    samples.push((*across.get(m)?, last));
+    for (t, k) in samples {
+        let (p, r) = (from_homogeneous(de_boor_in(across, q, a, t, k)?)?, from_homogeneous(de_boor_in(across, q, b, t, k)?)?);
+        if gap_bounds(p, ea, r, eb).0 > tolerance {
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
 impl BSplineCurve {
+    /// `closed_curve` at the model's `tolerance`: whether the curve's two ends are one point. With
+    /// knots clamped exactly they are its first and last control points, as written; their
+    /// distance decides `.T.` or `.F.` to its rounding (`decide`), and anything else (knots not
+    /// clamped so, a weight not positive, a point not finite) is `.U.`.
+    pub fn closure(&self, tolerance: f64) -> Logical {
+        let positive = self.weights.as_ref().is_none_or(|w| w.len() == self.points.len() && w.iter().all(|w| *w > 0.0 && w.is_finite()));
+        let finite = self.points.iter().flatten().all(|x| x.is_finite());
+        if !(positive && finite && clamped_exactly(&self.multiplicities, self.degree))
+            || expanded(&self.knots, &self.multiplicities, self.points.len(), self.degree).is_none()
+        {
+            return Logical::Unknown;
+        }
+        let (Some(a), Some(b)) = (self.points.first(), self.points.last()) else { return Logical::Unknown };
+        decide(gap_bounds(*a, 0.0, *b, 0.0), model_tolerance(tolerance))
+    }
+
     /// Parameter range: from knot `degree` to knot `n` of the expanded knot vector.
     pub fn domain(&self) -> Option<(f64, f64)> {
         let u = expanded(&self.knots, &self.multiplicities, self.points.len(), self.degree)?;
@@ -87,6 +201,66 @@ impl BSplineCurve {
 }
 
 impl BSplineSurface {
+    /// `[u_closed, v_closed]` at the model's `tolerance`, given `gaps`: certified upper bounds on
+    /// the distance between the surface's two boundary curves in each direction (the kernel's
+    /// `BSplineSurface::boundary_gap_bound`, over the whole of the other parameter, its rounding
+    /// counted; `None` where it certifies nothing). `.T.` where that bound is within the
+    /// tolerance; `.F.` where a sampled point shows the boundary curves farther apart than it, for
+    /// certain (`boundaries_apart`, the direction clamped exactly); `.U.` otherwise.
+    pub fn closure(&self, tolerance: f64, gaps: [Option<f64>; 2]) -> [Logical; 2] {
+        let tolerance = model_tolerance(tolerance);
+        let apart = self.boundaries_apart(tolerance);
+        let flag = |gap: Option<f64>, apart: Option<bool>| {
+            if gap.is_some_and(|g| g <= tolerance) {
+                Logical::True
+            } else if apart == Some(true) {
+                Logical::False
+            } else {
+                Logical::Unknown
+            }
+        };
+        let ([gu, gv], [au, av]) = (gaps, apart);
+        [flag(gu, au), flag(gv, av)]
+    }
+
+    /// The free `boundaries_apart` along u and along v.
+    fn boundaries_apart(&self, tolerance: f64) -> [Option<bool>; 2] {
+        let unknown = [None; 2];
+        let nu = self.points.len();
+        let Some(nv) = self.points.first().map(Vec::len) else { return unknown };
+        let (Some(uk), Some(vk)) =
+            (expanded(&self.u_knots, &self.u_multiplicities, nu, self.u_degree), expanded(&self.v_knots, &self.v_multiplicities, nv, self.v_degree))
+        else {
+            return unknown;
+        };
+        // The homogeneous net by u rows; every weight positive and finite (the bound's convex hull).
+        let mut rows: Vec<Vec<[f64; 4]>> = Vec::new();
+        for (i, row) in self.points.iter().enumerate() {
+            let weights = match &self.weights {
+                Some(w) => match w.get(i).filter(|w| w.len() == nv) {
+                    Some(w) => w.clone(),
+                    None => return unknown,
+                },
+                None => vec![1.0; nv],
+            };
+            if row.len() != nv || !weights.iter().all(|w| *w > 0.0 && w.is_finite()) {
+                return unknown;
+            }
+            rows.push(row.iter().zip(weights).map(|(p, w)| homogeneous(*p, w)).collect());
+        }
+        let column = |j: usize| -> Vec<[f64; 4]> { rows.iter().filter_map(|r| r.get(j).copied()).collect() };
+        let u = match (rows.first(), rows.last()) {
+            (Some(a), Some(b)) if clamped_exactly(&self.u_multiplicities, self.u_degree) => boundaries_apart(a, b, &vk, self.v_degree, tolerance),
+            _ => None,
+        };
+        let v = if clamped_exactly(&self.v_multiplicities, self.v_degree) && nv > 0 {
+            boundaries_apart(&column(0), &column(nv - 1), &uk, self.u_degree, tolerance)
+        } else {
+            None
+        };
+        [u, v]
+    }
+
     pub fn point(&self, s: f64, t: f64) -> Option<P3> {
         let nu = self.points.len();
         let nv = self.points.first()?.len();
@@ -157,13 +331,28 @@ impl Surface {
         self.normal_at(u, v, 0)
     }
 
+    /// Whether wrapping `RECTANGULAR_TRIMMED_SURFACE` sense flags reverse the surface normal
+    /// relative to its leaf basis's `(u, v)` parameterisation (`u_sense != v_sense` flips the
+    /// sign of `∂S/∂u × ∂S/∂v`).
+    fn senses_reversed(&self, depth: usize) -> Option<bool> {
+        if depth > 16 {
+            return None;
+        }
+        match self {
+            Surface::RectangularTrimmed { basis, u_sense, v_sense, .. } => Some(basis.senses_reversed(depth + 1)? ^ (*u_sense != *v_sense)),
+            Surface::Offset { basis, .. } => basis.senses_reversed(depth + 1),
+            _ => Some(false),
+        }
+    }
+
     fn normal_at(&self, u: f64, v: f64, depth: usize) -> Option<P3> {
+        let flipped = self.senses_reversed(depth)?;
         let h = 1e-6;
         let du = sub(self.point_at(u + h, v, depth)?, self.point_at(u - h, v, depth)?);
         let dv = sub(self.point_at(u, v + h, depth)?, self.point_at(u, v - h, depth)?);
         let n = cross(du, dv);
         let m = norm(n);
-        (m > 1e-30 && m.is_finite()).then(|| scale(n, 1.0 / m))
+        (m > 1e-30 && m.is_finite()).then(|| scale(n, if flipped { -1.0 / m } else { 1.0 / m }))
     }
 
     fn point_at(&self, u: f64, v: f64, depth: usize) -> Option<P3> {

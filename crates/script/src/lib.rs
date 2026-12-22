@@ -19,6 +19,7 @@ mod error;
 mod limits;
 mod maths;
 mod run;
+pub mod ts;
 mod value;
 
 #[cfg(test)]
@@ -39,6 +40,9 @@ pub struct Call<'a> {
     pub name: &'a str,
     /// The run's context value ([`Run::context`]): generators pass the matched template here.
     pub context: &'a Json,
+    /// Where in the script the call is, as `(line, column)` from 1: TypeScript scripts only, and
+    /// only when the call is in the script itself (not made from a prelude's top level).
+    pub position: Option<(usize, usize)>,
     pub(crate) stopped: &'a dyn Fn() -> bool,
 }
 

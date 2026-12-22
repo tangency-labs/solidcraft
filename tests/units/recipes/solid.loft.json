@@ -1,0 +1,174 @@
+[
+  {
+    "call": {
+      "command": "solid.loft",
+      "params": {
+        "sections": [
+          {
+            "sketch": "Base",
+            "profiles": [
+              {
+                "point": [
+                  5,
+                  5
+                ]
+              }
+            ]
+          },
+          {
+            "body": "Top",
+            "face": [
+              "$V",
+              5,
+              10
+            ]
+          }
+        ]
+      }
+    },
+    "field": ".sections[].face",
+    "note": "The face pick is inside a 10 mm square. The loft reaches from the sketch at z = 0 to the bottom of the box at z = 10 mm.",
+    "read": {
+      "bbox": "z",
+      "stat": "size"
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 20,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (solid.loft): invalid parameters for `solid.loft`: `sections[].face` must be a point [x, y, z] on a planar face"
+    },
+    "setup": [
+      {
+        "command": "sketch.create",
+        "params": {
+          "name": "Base",
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.rectangle.two_point",
+        "params": {
+          "p0": [
+            0,
+            0
+          ],
+          "p1": [
+            "10 mm",
+            "10 mm"
+          ]
+        }
+      },
+      {
+        "command": "sketch.finish",
+        "params": {}
+      },
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "Top",
+          "corner": [
+            0,
+            0,
+            "10 mm"
+          ],
+          "height": "10 mm",
+          "length": "10 mm",
+          "width": "10 mm"
+        }
+      }
+    ],
+    "value": 5
+  },
+  {
+    "call": {
+      "command": "solid.loft",
+      "params": {
+        "sections": [
+          {
+            "sketch": "Base",
+            "profiles": [
+              {
+                "point": [
+                  "$V",
+                  5
+                ]
+              }
+            ]
+          },
+          {
+            "body": "Top",
+            "face": [
+              5,
+              5,
+              10
+            ]
+          }
+        ]
+      }
+    },
+    "field": ".sections[].profiles<Profiles>[].point",
+    "note": "The profile pick is inside a 10 mm square. The loft reaches from the sketch at z = 0 to the bottom of the box at z = 10 mm.",
+    "read": {
+      "bbox": "z",
+      "stat": "size"
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 20,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (solid.loft): invalid parameters for `solid.loft`: profile point must be [x, y]"
+    },
+    "setup": [
+      {
+        "command": "sketch.create",
+        "params": {
+          "name": "Base",
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.rectangle.two_point",
+        "params": {
+          "p0": [
+            0,
+            0
+          ],
+          "p1": [
+            "10 mm",
+            "10 mm"
+          ]
+        }
+      },
+      {
+        "command": "sketch.finish",
+        "params": {}
+      },
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "Top",
+          "corner": [
+            0,
+            0,
+            "10 mm"
+          ],
+          "height": "10 mm",
+          "length": "10 mm",
+          "width": "10 mm"
+        }
+      }
+    ],
+    "value": 5
+  }
+]

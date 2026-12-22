@@ -32,9 +32,14 @@ impl WireSpace {
     pub fn from_legacy_link(link: &Link) -> Self {
         match (&link.kind, &link.source) {
             (LinkKind::Include, _)
-            | (_, LinkSource::OnSurface { .. } | LinkSource::Intersection { .. } | LinkSource::Iso { .. } | LinkSource::FaceOffset { .. }) => {
-                Self::Component
-            }
+            | (
+                _,
+                LinkSource::OnSurface { .. }
+                | LinkSource::Intersection { .. }
+                | LinkSource::Iso { .. }
+                | LinkSource::Helix { .. }
+                | LinkSource::FaceOffset { .. },
+            ) => Self::Component,
             _ => Self::World,
         }
     }
@@ -818,6 +823,16 @@ impl Sketch {
         }
         let last_index = w.fit.len() - 1;
         let is_arc = matches!(shape, Shape::Arc(..));
+        for c in &self.wire_constraints {
+            if let WireConstraintKind::Midpoint { line, .. } = &c.kind
+                && line == id
+            {
+                return Err(SketchError::Invalid(format!(
+                    "3D constraint {} holds a point at the midpoint of `{id}`: delete it to break the line",
+                    c.id
+                )));
+            }
+        }
         // The constraints as they will be: those on the curve's end move to the last piece.
         let mut ids = vec![id.to_string()];
         for _ in 1..pieces.len() {
@@ -855,7 +870,8 @@ impl Sketch {
                     remap(a)?;
                     remap(b)?;
                 }
-                WireConstraintKind::PointOnLine { p, .. }
+                WireConstraintKind::Midpoint { p, .. }
+                | WireConstraintKind::PointOnLine { p, .. }
                 | WireConstraintKind::Fix { p, .. }
                 | WireConstraintKind::OnPlane { p, .. }
                 | WireConstraintKind::PlaneDistance { p, .. }
@@ -867,6 +883,11 @@ impl Sketch {
                     if arc == id && is_arc && *arc_end == last_index {
                         arc.clone_from(&last);
                     }
+                }
+                WireConstraintKind::TangentCurve { curve, end, .. } | WireConstraintKind::TangentToPlane { curve, end, .. }
+                    if curve == id && *end == Some(last_index) =>
+                {
+                    curve.clone_from(&last);
                 }
                 // On the whole curve: true of every piece, held on the first.
                 _ => {}
