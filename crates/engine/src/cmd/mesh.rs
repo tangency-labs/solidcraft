@@ -58,7 +58,7 @@ const DEFAULT_MAX_SECTIONS: u32 = 100;
 const MOST_SECTIONS: u32 = 1000;
 const MAX_NAME: usize = 100;
 
-use super::board_import::mm;
+use super::board_import::{design_mm, mm};
 
 /// The planes' distances along the normal: `from` and `to` (either way round), each kept inside
 /// `[reach[0] + STACK_EDGE, reach[1] - STACK_EDGE]`, then every `step` from the lower one, the
@@ -67,7 +67,20 @@ use super::board_import::mm;
 /// instead of adding a plane a hair from it, and ends that close are one plane. More than `most`
 /// planes is refused before any is made, naming the spacing that fits; so are ends wholly
 /// outside the reach, which would cut none of the body.
+#[cfg(test)]
 pub(crate) fn stack_offsets(from: f64, to: f64, step: f64, reach: [f64; 2], most: usize) -> std::result::Result<Vec<f64>, String> {
+    stack_offsets_shown(from, to, step, reach, most, &|v| format!("{} mm", mm(v)))
+}
+
+/// [`stack_offsets`], each length in a refusal written by `show` (a length in mm, with its unit).
+fn stack_offsets_shown(
+    from: f64,
+    to: f64,
+    step: f64,
+    reach: [f64; 2],
+    most: usize,
+    show: &dyn Fn(f64) -> String,
+) -> std::result::Result<Vec<f64>, String> {
     let [low, high] = reach;
     if ![from, to, step, low, high].iter().all(|v| v.is_finite()) {
         return Err("the stack's numbers must be finite".into());
@@ -77,15 +90,15 @@ pub(crate) fn stack_offsets(from: f64, to: f64, step: f64, reach: [f64; 2], most
     }
     let (inner_low, inner_high) = (low + STACK_EDGE, high - STACK_EDGE);
     if inner_high < inner_low {
-        return Err(format!("the body is only {} mm thick along the plane's normal: there is nothing to cut", mm(high - low)));
+        return Err(format!("the body is only {} thick along the plane's normal: there is nothing to cut", show(high - low)));
     }
     if from.max(to) < low || from.min(to) > high {
         return Err(format!(
-            "`from` and `to` ({} mm to {} mm) lie outside the mesh body, which reaches from {} mm to {} mm along the plane's normal",
-            mm(from.min(to)),
-            mm(from.max(to)),
-            mm(low),
-            mm(high)
+            "`from` and `to` ({} to {}) lie outside the mesh body, which reaches from {} to {} along the plane's normal",
+            show(from.min(to)),
+            show(from.max(to)),
+            show(low),
+            show(high)
         ));
     }
     let keep = |v: f64| v.max(inner_low).min(inner_high);
@@ -102,16 +115,16 @@ pub(crate) fn stack_offsets(from: f64, to: f64, step: f64, reach: [f64; 2], most
     let too_many = |n: f64| -> String {
         let fits = if most > 1 { ((hi - lo) / (most as f64 - 1.0) * 1000.0).ceil() / 1000.0 } else { f64::INFINITY };
         let advice = if fits.is_finite() {
-            format!("a spacing of at least {} mm fits", mm(fits))
+            format!("a spacing of at least {} fits", show(fits))
         } else {
             "give `from` and `to` the same value for one section".to_string()
         };
         format!(
-            "{} sections from {} mm to {} mm every {} mm are more than `max_sections` ({most}): {advice}",
+            "{} sections from {} to {} every {} are more than `max_sections` ({most}): {advice}",
             if n.is_finite() && n < 1e15 { format!("{n}") } else { "too many".to_string() },
-            mm(lo),
-            mm(hi),
-            mm(step)
+            show(lo),
+            show(hi),
+            show(step)
         )
     };
     if !count.is_finite() || count - 1.0 > most as f64 {
@@ -174,11 +187,11 @@ pub(crate) fn stack_extrudes(ats: &[f64], step: f64, far: f64) -> Vec<Option<f64
 }
 
 /// The outer curve ids of a sketch's material profiles, by the rule an extrude takes when it is
-/// given none ([`super::features::material_profiles`]). Read from the sketch, not the model: the
+/// given none ([`solidcraft_doc::material_profiles`]). Read from the sketch, not the model: the
 /// model is evaluated once the whole stack is made. A section's fitted outlines never cross, so it
 /// has no enclosed gaps.
 fn material_outlines(profiles: &[solidcraft_sketch::Profile]) -> Vec<Vec<String>> {
-    super::features::material_profiles(profiles, &[]).into_iter().map(|p| p.outer_curves.clone()).collect()
+    solidcraft_doc::material_profiles(profiles, &[]).into_iter().map(|p| p.outer_curves.clone()).collect()
 }
 
 /// A length key: `None` when absent, else its value in mm, refused when it doesn't evaluate as a
@@ -263,7 +276,7 @@ fn section_stack(s: &mut Session, p: &Value) -> Result<Value> {
         .map_err(|_| bad(cmd, "the mesh body's reach along the plane's normal is not a finite length"))?;
     let from = length(s, p, "from", cmd)?.unwrap_or(reach[0]);
     let to = length(s, p, "to", cmd)?.unwrap_or(reach[1]);
-    let offsets = stack_offsets(from, to, spacing, reach, most as usize).map_err(|why| bad(cmd, why))?;
+    let offsets = stack_offsets_shown(from, to, spacing, reach, most as usize, &|v| design_mm(&s.doc, v)).map_err(|why| bad(cmd, why))?;
     let n = offsets.len();
     // Each triangle's span along the normal. A plane crosses the mesh where a triangle has
     // corners both sides of it, and meets it where triangles touch it from both sides (a plane
@@ -556,6 +569,15 @@ pub(crate) fn facet_normals(b: &solidcraft_doc::ModelBody, facet: u32) -> Vec<ca
         .filter_map(|(t, _)| m.tri(t))
         .filter_map(|[a, b, c]| (b - a).cross(c - a).normalized())
         .collect()
+}
+
+/// The polylines of facet `facet`'s edges of the mesh body `b`, seams left out. Empty for a B-rep
+/// body, whose face edges come from their exact curves.
+pub(crate) fn facet_edges(b: &solidcraft_doc::ModelBody, facet: u32) -> Vec<Vec<cad_values::Vec3>> {
+    if !b.body.is_mesh() {
+        return Vec::new();
+    }
+    cad_geom::retained_triangle::mesh_facet_edges(&b.mesh(), facet)
 }
 
 /// The distance from `p` to the triangle abc (to its nearest side for a degenerate one: infinite).

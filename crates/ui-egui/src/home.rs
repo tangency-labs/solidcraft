@@ -164,6 +164,22 @@ impl HomeState {
         self.failed.remove(path);
     }
 
+    /// Ask again whether each recent design's file is there. A host whose files arrive after the
+    /// page first draws (the web build reads its browser storage, which takes a moment after
+    /// each reload) calls this once they are in: until then the answers were "missing", and
+    /// they were kept, so a design stored in the browser stayed marked missing and got no picture.
+    pub fn recheck_recent(&mut self) {
+        for path in &self.recent {
+            self.present.remove(path);
+            self.signed.remove(path);
+            self.thumbs.remove(path);
+            self.failed.remove(path);
+            *self.generation.entry(path.clone()).or_default() += 1;
+            #[cfg(not(target_arch = "wasm32"))]
+            self.present_asked.remove(path);
+        }
+    }
+
     /// Drop a design from the recent list and remember that the user did so, so a host that
     /// rebuilds the list from its stored designs (the web build) does not add it back.
     pub fn forget(&mut self, path: &str) {
@@ -1523,6 +1539,33 @@ mod tests {
         assert!(h.app.status.as_ref().is_some_and(|(text, _, error)| *error && text.contains("no longer there")));
     }
 
+    /// The web build draws the start page before its browser storage has loaded, so a stored
+    /// design is first answered "missing"; once the files are in, asking again says it is there.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_recent_design_marked_missing_before_its_files_loaded_is_found_by_asking_again() {
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!("solidcraft-recheck-{}-{nonce}.solidcraft", std::process::id()));
+        let key = path.to_string_lossy().into_owned();
+        let mut h = crate::scenario::Harness::new();
+        let ctx = egui::Context::default();
+        h.app.home.recent = vec![key.clone()];
+        let recent = h.app.home.recent.clone();
+        ask_present(&mut h.app.home, &ctx, &recent);
+        h.app.home.wait_for_existence_checks();
+        assert!(!available(&h.app, &key), "the file is not there yet");
+        std::fs::write(&path, b"not a design").unwrap();
+        // Nothing asks again by itself: the answer was kept.
+        ask_present(&mut h.app.home, &ctx, &recent);
+        h.app.home.wait_for_existence_checks();
+        assert!(!available(&h.app, &key));
+        h.app.home.recheck_recent();
+        ask_present(&mut h.app.home, &ctx, &recent);
+        h.app.home.wait_for_existence_checks();
+        assert!(available(&h.app, &key), "asked again, the file is found");
+        std::fs::remove_file(path).unwrap();
+    }
+
     /// Rebuild the shipped pictures from the authoritative sample command scripts.
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
@@ -2218,6 +2261,32 @@ mod tests {
         let flat = nodes(&mut h);
         assert_eq!(flat.len(), 3, "the root and the two placed bodies");
         assert!(flat.iter().all(|n| n.get("matrix").is_none() && n["name"] != "Bracket:1"), "{flat:?}");
+    }
+
+    /// #31153: the STEP tile keeps `:1`, `:2` occurrence suffixes by default; with
+    /// `step_export_instance_suffix` off it writes clean base occurrence names.
+    #[test]
+    fn the_step_tile_follows_the_instance_suffix_preference() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("component.create", serde_json::json!({"name":"Bracket"})).unwrap();
+        h.app.run("solid.box", serde_json::json!({"length":10,"width":12,"height":14})).unwrap();
+        h.app.run("component.activate", serde_json::json!({"component":"root"})).unwrap();
+        h.app.run("occurrence.copy", serde_json::json!({"component":"Bracket","translate":[0,40,0]})).unwrap();
+        let export_step = |h: &mut crate::scenario::Harness| -> String {
+            h.app.home.show(0);
+            click_file(h, "home:export");
+            click_file(h, "home:export:step");
+            h.settle();
+            std::fs::read_to_string(h.dir.join(format!("{}.step", h.app.session.doc.name))).unwrap()
+        };
+        assert!(h.app.preferences.step_export_instance_suffix, "on by default");
+        let with_suffix = export_step(&mut h);
+        assert!(with_suffix.contains("NEXT_ASSEMBLY_USAGE_OCCURRENCE('Bracket:1','Bracket:1',"), "{with_suffix}");
+        assert!(with_suffix.contains("NEXT_ASSEMBLY_USAGE_OCCURRENCE('Bracket:2','Bracket:2',"), "{with_suffix}");
+        h.app.preferences.step_export_instance_suffix = false;
+        let clean = export_step(&mut h);
+        assert_eq!(clean.matches("NEXT_ASSEMBLY_USAGE_OCCURRENCE('Bracket','Bracket',").count(), 2, "{clean}");
+        assert!(!clean.contains("Bracket:1") && !clean.contains("Bracket:2"), "{clean}");
     }
 
     #[test]

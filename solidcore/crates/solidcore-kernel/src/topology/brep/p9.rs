@@ -2162,13 +2162,21 @@ pub fn make_edge_in_face_with_vu_with_curve_identity(
         ))?;
         if let Some(new_face) = new_face {
             // separating cut
+            // Not upstream: the loops' orientations are read from their UV trims first (the
+            // sign of the trims' certified signed area, `face::p3::compute_loop_orientation`),
+            // which every edge use here has: the new edge's were just set, the others' made
+            // when their edges were. Upstream walks the loops' 3D curves (`TRUE`), dropping
+            // each sample onto the surface, a point solve per sample: on a procedural round or
+            // a spline wall that walk was a quarter of a cut. Trims that do not form a closed
+            // connected loop, or whose area's sign the enclosure cannot decide, still go on to
+            // that walk.
             if !lu::is_outer_loop(b, start_loop)? {
                 if let Some(orientation) = crate::error::ignored(compute_loop_orientation(
-                    k, b, new_face, new_loop, None, true,
+                    k, b, new_face, new_loop, None, false,
                 ))? {
                     if orientation != OrientType::Same
                         && crate::error::ignored(compute_loop_orientation(
-                            k, b, face, start_loop, None, true,
+                            k, b, face, start_loop, None, false,
                         ))?
                         .is_some()
                     {
@@ -2722,14 +2730,17 @@ fn redistribute_inner_loops(
     // loop lifts to a disk ([`new_face_outer_box`]), the region a loop bounds lies within the
     // loop's box, so an inner loop sampled outside the box of the new face's outer loop
     // is not in the new face and stays: only when every edge has a box.
-    let new_outer_box = new_face_outer_box(k, b, face, new_face, missing_new)?;
     // Not upstream (#12063): the same holds for the face that keeps the original record.
     // Each inner loop lies in one of the two faces (the cut runs between the loops, not
     // through them), so a loop sampled outside the box of this face's outer loop is in
     // the new face and moves without being classified. Where the cut takes a small piece
     // off a face holding many loops, the new face is often the large rest: its box holds
     // every loop, and every loop moves, each classified, at every cut.
-    let kept_outer_box = new_face_outer_box(k, b, new_face, face, missing_original)?;
+    // Both boxes are taken at the first inner loop to place: a cut that leaves the face no
+    // other loop (each piece a face is built of, its loop closing on the face's natural
+    // domain) reads neither. They only read the B-rep, and nothing before the first loop
+    // writes it, so they are the boxes the face had here.
+    let mut boxes = None;
 
     // Not upstream (#12063): the C++ starts the scan over after each move. Whether a loop
     // moves is decided from its own sample point against the two faces' outer loops (both
@@ -2750,6 +2761,16 @@ fn redistribute_inner_loops(
                 "inner loop has null vertex",
             )?;
             (b.vertex(v)?.point, b.vertex(v)?.tolerance)
+        };
+        let (new_outer_box, kept_outer_box) = if let Some(both) = boxes {
+            both
+        } else {
+            let both = (
+                new_face_outer_box(k, b, face, new_face, missing_new)?,
+                new_face_outer_box(k, b, new_face, face, missing_original)?,
+            );
+            boxes = Some(both);
+            both
         };
         // (WR-527) no move - the test point is outside the new face's outer loop
         // box, even at the retry tolerance below

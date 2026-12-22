@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 
 use cad_values::Vec3;
-use cadmpeg_core::decode::WorkBudget;
+use cadmpeg_core::decode::{DecodeDepth, WorkBudget};
 use cadmpeg_ir::document::CadIr;
 use cadmpeg_ir::eval::{admission::EvaluationAdmission, finite_or_refusal, model_curve_point_by_id};
 use cadmpeg_ir::index::ModelIndex;
@@ -188,7 +188,8 @@ fn arenas_of(ir: &CadIr) -> Result<Arenas, String> {
 /// A FreeCAD file (`name`) decoded at full depth, with its design arenas and placements.
 fn read_design(name: &str, bytes: &[u8], max_bytes: u64) -> Result<(CadIr, Arenas), String> {
     let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
-    let (format, decoded) = crate::decode::decode(name, &ext, bytes, &ACCEPTED, max_bytes).map_err(|e| e.to_string())?;
+    let (format, decoded) =
+        crate::decode::decode_with_fcstd_depth(name, &ext, bytes, &ACCEPTED, max_bytes, DecodeDepth::Design).map_err(|e| e.to_string())?;
     if format != "fcstd" {
         return Err(format!("{format} files carry no feature history to rebuild"));
     }
