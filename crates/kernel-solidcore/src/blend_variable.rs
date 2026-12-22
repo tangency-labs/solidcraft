@@ -107,8 +107,56 @@ pub fn fillet_hold_line(body: &Body, edges: &[Vec3], hold: &[Vec3], first: usize
     let law = hold_line_law(body, edges, hold, first, at)?;
     let start = hold.first().copied().unwrap_or(at);
     crate::checks::fillet_variable_chain(edges, start, &law)?;
-    checked_chain(crate::blend_smlib::fillet_measured_chain(body, edges, start, &law)?)
+    crate::blend_smlib::fillet_measured_chain(body, edges, start, &law).and_then(checked_chain).map_err(|e| match e {
+        KernelError::Failed(_) | KernelError::Wrapper { .. } | KernelError::TooLarge(_) if has_corner(hold) => no_round(CORNER),
+        KernelError::Failed(_) | KernelError::Wrapper { .. } => no_round(
+            "the round along it could not be built: draw the line nearer the seam, or give a radius (a line far from a seam that curves tightly asks for a round the seam has no room for)",
+        ),
+        e => e,
+    })
 }
+
+/// A hold line refused, `why` read after "the hold line gives no round".
+fn no_round(why: &str) -> KernelError {
+    KernelError::Invalid(format!("the hold line gives no round: {why}"))
+}
+
+/// Why a hold line with a corner whose round does not build is refused.
+const CORNER: &str = "it has a corner, and the round cannot turn there: round the corner off with an arc, or draw the line as a spline";
+
+/// How far (mm) a line of straight pieces may stray from a curve it is read from, taken well above
+/// what the caller reads a hold line to (0.0001 mm): pieces that stray further meet in a corner.
+const CORNER_STRAY: f64 = 1e-3;
+
+/// The angle (radians) by which the pieces before and after each inner point of `hold` turn, with
+/// the length of the shorter piece.
+fn turns(hold: &[Vec3]) -> impl Iterator<Item = (f64, f64)> + '_ {
+    hold.windows(3).filter_map(|w| {
+        let [a, b, c] = w else { return None };
+        let (before, after) = (*b - *a, *c - *b);
+        let turn = solidcore_ops::affine::turn_between([before.x, before.y, before.z], [after.x, after.y, after.z]).map_or(0.0, |(_, turn)| turn);
+        Some((turn, a.dist(*b).min(b.dist(*c))))
+    })
+}
+
+/// Whether the line `hold` turns at a point by more than a smooth curve read as straight pieces
+/// does: two pieces of length `l` turning by `t` stray by `l t / 8` from the curve through them.
+fn has_corner(hold: &[Vec3]) -> bool {
+    turns(hold).any(|(turn, length)| length * turn / 8.0 > CORNER_STRAY)
+}
+
+/// Whether the line whose law's points are `law` (each `[position, radius, reach]`) crosses the
+/// chain between its ends: its distance from the chain, `reach`, comes down to a point and goes up
+/// again as steeply, from less than the step between points.
+fn crosses(law: &[[f64; 3]]) -> bool {
+    law.windows(3).any(|w| {
+        let [[_, _, a], [_, _, b], [_, _, c]] = w else { return false };
+        b <= a && b <= c && *b <= (a - b).max(c - b)
+    })
+}
+
+/// How far (radians) a line turns in all to be called bent.
+const BENT: f64 = 0.02;
 
 /// How close the round of a hold line keeps to it (mm), or [`HOLD_SHARE`] of the line's length
 /// where that is more ([`hold_line_law`]).
@@ -135,17 +183,21 @@ fn hold_line_law(body: &Body, edges: &[Vec3], hold: &[Vec3], first: usize, at: V
         None => at,
     };
     let law = crate::blend_smlib::hold_line_radii(body, edges, start, hold, on)?;
+    if crosses(&law) {
+        return Err(no_round("it crosses the seam: keep it on the side of the seam that is kept"));
+    }
     if let Some(face) = face
         && past_the_seam(body, edges, hold, face)?
     {
-        return Err(KernelError::Invalid(
-            "the hold line gives no round: it lies past where the surfaces meet, on the part of its surface that is cut away: draw it on the side kept"
-                .into(),
-        ));
+        return Err(no_round("it lies past where the surfaces meet, on the part of its surface that is cut away: draw it on the side kept"));
     }
     let length: f64 = hold.iter().zip(hold.iter().skip(1)).map(|(a, b)| a.dist(*b)).sum();
     RadiusSpline::following(&law, HOLD_TOLERANCE.max(HOLD_SHARE * length))?.ok_or_else(|| {
-        KernelError::Invalid("the hold line gives no round: it bends too often for the radius to follow it: use a line with fewer bends".into())
+        no_round(if turns(hold).map(|(turn, _)| turn).sum::<f64>() > BENT {
+            "it bends too often for the radius to follow it: use a line with fewer bends"
+        } else {
+            "beside it the seam curves about as tightly as the round would: draw the line nearer the seam"
+        })
     })
 }
 

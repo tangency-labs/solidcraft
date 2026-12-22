@@ -71,8 +71,9 @@ pub struct SurfaceFilletParams {
     /// (each point taken to the nearest point of that face) running from one end of the seam to
     /// the other. The round meets `a` along that line: at each point of it the radius is the
     /// rolling ball's that touches `a` there and `b` too, so it varies along the seam. The two
-    /// surfaces must meet along one seam between one face of each; a line that touches `b`, turns
-    /// back along the seam or stops short of an end of it is refused, saying which.
+    /// surfaces must meet along one seam between one face of each; a line that touches `b`, crosses
+    /// the seam, turns back along it or stops short of an end of it is refused, saying which. Draw it
+    /// smooth: a slight corner builds, one of more than a degree or so is refused as a corner.
     #[serde(default)]
     pub hold: Option<HoldLine>,
     /// What is left of the two surfaces. `both` (the default): each is cut back to the round and

@@ -305,7 +305,7 @@ impl FilletLaw {
             let f = |r: f64| -> Result<f64> { Ok(gap(h + n * r)? - r) };
             let f0 = f(0.0)?;
             if f0.is_nan() || f0 <= 1e-9 * scale {
-                return Ok(Err("the hold line touches the other face"));
+                return Ok(Err("the hold line touches the other face or crosses the seam: keep it clear of the seam"));
             }
             let Some(r) = root(&f, f0, scale)? else {
                 return Ok(Err("no ball on the hold line touches the other face"));
@@ -875,7 +875,7 @@ fn ends(
     };
     if first.position > 0.0 {
         if first.position > HOLD_END_SLACK && !cut[0] {
-            return Err("the hold line stops short of the start of the chain");
+            return Err("the hold line starts short of the end of the seam it starts at: draw it past that end");
         }
         let inner = out.iter().find(|p| apart(p, &first)).unwrap_or(&last);
         let inner = *inner;
@@ -890,7 +890,7 @@ fn ends(
     }
     if last.position < 1.0 {
         if last.position < 1.0 - HOLD_END_SLACK && !cut[1] {
-            return Err("the hold line stops short of the end of the chain");
+            return Err("the hold line stops short of the end of the seam it runs to: draw it past that end");
         }
         let inner = out.iter().rev().find(|p| apart(p, &last)).unwrap_or(&first);
         let inner = *inner;

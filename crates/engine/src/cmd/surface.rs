@@ -165,7 +165,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("surface_fillet")
         .contract(&SURFACE_FILLET_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params(concat!("a, b: {body, point} (two bodies, a point [x,y,z] mm on each face: each a surface body of any number of faces (the seam runs across them, one round face per stretch of it between one face of each; a surface's own edges are not rounded, and where the seam turns at a sharp edge of one surface the rounds meet in a mitre that carries that edge on), or one of them a solid body, whose face at the point the ball rolls on; not both solids; the points pick the side of the other surface or face that is kept: the side the rolling ball stays on; a point the round would cut away is refused); radius: expr (length > 0; required unless hold is given); hold?: {sketch, curves: [ids]} (a hold line in place of radius: a chain of sketch curves on a's face, each point taken to the nearest point of the face, from one end of the seam to the other; the round meets a along it, its radius varying along the seam to the rolling ball's that touches a on the line and b too; the surfaces must meet along one seam between one face of each, and a line that touches b, lies on the part of a that is cut away, turns back along the seam, stops short of an end or bends too often to follow is refused, saying which; one that runs past an end is cut there; the round keeps within 0.001 mm of the line, or a hundred-thousandth of its length where that is more); trim?: both|first|none (default both: each surface is cut back to the round and sewn to it, one body under a's name, b's body gone; first: only a is cut back and sewn to the round, b is left as it was; none: neither changes and the round alone is a new surface body; with a solid, both and first alike cut back only the surface and sew it to the round under the surface's name); extend?: bool (default false; true extends a surface that stops short of the other so that they meet). Where they meet along more than one seam, every seam gets its own round under the same trim (none: one new body per seam, named in the order of the rounds' face names (each round's first by name), which follow the design's history, not the seams' order: tell the bodies apart by where they lie, not by their names' order; rounds that run into each other, as a closed seam's halves or a seam's rounds across several faces, are one body); if one does not fit, nothing is made and the refusal names that seam by a point on it. Each surface must be kept in one piece (a surface cut into several pieces is refused with first or none, and with a solid under any trim); a surface that ends inside the other without cutting it through is refused. Each is cut where the other meets it, the kept pieces are sewn and the seam is rounded with an exact fillet. A solid is never changed: the round is not joined to it. One undo step; nothing is made if they don't meet, or the ball does not fit", feature_common_doc!())),
+        .params(concat!("a, b: {body, point} (two bodies, a point [x,y,z] mm on each face: each a surface body of any number of faces (the seam runs across them, one round face per stretch of it between one face of each; a surface's own edges are not rounded, and where the seam turns at a sharp edge of one surface the rounds meet in a mitre that carries that edge on), or one of them a solid body, whose face at the point the ball rolls on; not both solids; the points pick the side of the other surface or face that is kept: the side the rolling ball stays on; a point the round would cut away is refused); radius: expr (length > 0; required unless hold is given); hold?: {sketch, curves: [ids]} (a hold line in place of radius: a chain of sketch curves on a's face, each point taken to the nearest point of the face, from one end of the seam to the other; the round meets a along it, its radius varying along the seam to the rolling ball's that touches a on the line and b too; the surfaces must meet along one seam between one face of each, and a line that touches b, crosses the seam, lies on the part of a that is cut away, turns back along the seam, stops short of an end or bends too often to follow is refused, saying which, and so is one with more than a slight corner; one that runs past an end is cut there; the round keeps within 0.001 mm of the line, or a hundred-thousandth of its length where that is more); trim?: both|first|none (default both: each surface is cut back to the round and sewn to it, one body under a's name, b's body gone; first: only a is cut back and sewn to the round, b is left as it was; none: neither changes and the round alone is a new surface body; with a solid, both and first alike cut back only the surface and sew it to the round under the surface's name); extend?: bool (default false; true extends a surface that stops short of the other so that they meet). Where they meet along more than one seam, every seam gets its own round under the same trim (none: one new body per seam, named in the order of the rounds' face names (each round's first by name), which follow the design's history, not the seams' order: tell the bodies apart by where they lie, not by their names' order; rounds that run into each other, as a closed seam's halves or a seam's rounds across several faces, are one body); if one does not fit, nothing is made and the refusal names that seam by a point on it. Each surface must be kept in one piece (a surface cut into several pieces is refused with first or none, and with a solid under any trim); a surface that ends inside the other without cutting it through is refused. Each is cut where the other meets it, the kept pieces are sewn and the seam is rounded with an exact fillet. A solid is never changed: the round is not joined to it. One undo step; nothing is made if they don't meet, or the ball does not fit", feature_common_doc!())),
     CommandSpec::new("surface.chamfer", "Surface Chamfer", crate::checked!("surface.chamfer", surface_chamfer)).begins_edit()
         .at("SURFACE", "MODIFY")
         .icon("surface_fillet")
@@ -2002,6 +2002,29 @@ mod tests {
         }
     }
 
+    /// The point of the polyline `line` nearest `p`, and how far it is.
+    fn nearest(line: &[[f64; 3]], p: [f64; 3]) -> (f64, [f64; 3]) {
+        let mut best = (f64::INFINITY, p);
+        for w in line.windows(2) {
+            let d: [f64; 3] = std::array::from_fn(|i| w[1][i] - w[0][i]);
+            let dd: f64 = d.iter().map(|x| x * x).sum();
+            let t = if dd > 0.0 { ((0..3).map(|i| (p[i] - w[0][i]) * d[i]).sum::<f64>() / dd).clamp(0.0, 1.0) } else { 0.0 };
+            let q: [f64; 3] = std::array::from_fn(|i| w[0][i] + t * d[i]);
+            let far = (0..3).map(|i| (p[i] - q[i]).det_powi(2)).sum::<f64>().sqrt();
+            if far < best.0 {
+                best = (far, q);
+            }
+        }
+        best
+    }
+
+    /// The edges of `body` as polylines within `tol` of them.
+    fn edge_lines(s: &Session, body: &str, tol: f64) -> Vec<Vec<[f64; 3]>> {
+        let st = s.world_state().unwrap();
+        let lines = st.body(body).unwrap().body.edge_polylines(tol).unwrap();
+        lines.into_iter().map(|l| l.into_iter().map(|p| [p.x, p.y, p.z]).collect()).collect()
+    }
+
     /// A hold line on a freeform surface, or across from one (#30367): A is the spline through
     /// (y, z) = (-20, -3), (-8, 0.5), (0, 0), (9, -1.5), (20, -5) extruded along x -10..10, B the
     /// plane sheet y = 0 crossing it along the x axis, kept at y > 0 and z > 0. The line is drawn
@@ -2011,26 +2034,6 @@ mod tests {
     /// round's edge on the held surface passes within 0.002 mm of every one.
     #[test]
     fn surface_fillet_holds_the_round_to_a_line_with_a_freeform_surface() {
-        type P = [f64; 3];
-        fn nearest(line: &[P], p: P) -> (f64, P) {
-            let mut best = (f64::INFINITY, p);
-            for w in line.windows(2) {
-                let d: P = std::array::from_fn(|i| w[1][i] - w[0][i]);
-                let dd: f64 = d.iter().map(|x| x * x).sum();
-                let t = if dd > 0.0 { ((0..3).map(|i| (p[i] - w[0][i]) * d[i]).sum::<f64>() / dd).clamp(0.0, 1.0) } else { 0.0 };
-                let q: P = std::array::from_fn(|i| w[0][i] + t * d[i]);
-                let far = (0..3).map(|i| (p[i] - q[i]).det_powi(2)).sum::<f64>().sqrt();
-                if far < best.0 {
-                    best = (far, q);
-                }
-            }
-            best
-        }
-        let edges = |s: &Session, body: &str, tol: f64| -> Vec<Vec<P>> {
-            let st = s.world_state().unwrap();
-            let lines = st.body(body).unwrap().body.edge_polylines(tol).unwrap();
-            lines.into_iter().map(|l| l.into_iter().map(|p| [p.x, p.y, p.z]).collect()).collect()
-        };
         let lines = [
             ("straight", "sketch.line", json!({"points": [[-10, 3], [10, 3]]})),
             ("skew", "sketch.line", json!({"points": [[-10, 2], [10, 4]]})),
@@ -2067,12 +2070,12 @@ mod tests {
                 let drawn = run(&mut s, command, if held == "A" { params.clone() } else { negated(params) });
                 run(&mut s, "sketch.finish", json!({}));
                 assert_eq!(s.world_state().unwrap().body("A").unwrap().body.face_count(), 1, "{what}");
-                let profile = edges(&s, "A", 1e-6).into_iter().find(|l| l.iter().all(|p| (p[0] - 10.0).abs() < 1e-9)).unwrap();
+                let profile = edge_lines(&s, "A", 1e-6).into_iter().find(|l| l.iter().all(|p| (p[0] - 10.0).abs() < 1e-9)).unwrap();
                 let (a, b) = (json!({"body": "A", "point": [0, 9, -1.5]}), json!({"body": "B", "point": [0, 0, 8]}));
                 let (first, second) = if held == "A" { (a, b) } else { (b, a) };
                 let curve = drawn["created"]["curves"][0].clone();
                 run(&mut s, "surface.fillet", json!({"a": first, "b": second, "hold": {"sketch": "Hold", "curves": [curve]}}));
-                let made = edges(&s, held, 1e-6);
+                let made = edge_lines(&s, held, 1e-6);
                 let mut worst = 0f64;
                 for i in 0..=36 {
                     let x = -9.0 + 0.5 * f64::from(i);
@@ -2097,6 +2100,99 @@ mod tests {
                 assert!(worst < 2e-3, "{what}: {worst}");
             }
         }
+    }
+
+    /// The sheet z = 0 (x -10..10, y -20..20), or with `freeform` the spline sheet of
+    /// `surface_fillet_holds_the_round_to_a_line_with_a_freeform_surface`, as A; as B a wall
+    /// extruded 20 through the spline (-10, 0), (-4, bow), (3, -bow), (10, bow / 2), an S, or a
+    /// straight one with `bow` 0; and the polyline `hold` drawn on XY. The fillet to it, or why not.
+    fn held_to(freeform: bool, bow: f64, hold: Value) -> std::result::Result<Session, String> {
+        let mut s = Session::default();
+        if freeform {
+            run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "Profile"}));
+            run(&mut s, "sketch.spline.fit_point", json!({"points": [[-20, -3], [-8, 0.5], [0, 0], [9, -1.5], [20, -5]], "ids": ["s1"]}));
+            run(&mut s, "sketch.finish", json!({}));
+            let along = json!({"sketch": "Profile", "curves": ["s1"], "distance": 20, "direction": "symmetric", "body_name": "A"});
+            run(&mut s, "surface.extrude", along);
+        } else {
+            sheet(&mut s, "XY", "A", [-10.0, -20.0], [10.0, 20.0]);
+        }
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Wall"}));
+        let wall = if bow == 0.0 {
+            run(&mut s, "sketch.line", json!({"points": [[-10, 0], [10, 0]]}))
+        } else {
+            run(&mut s, "sketch.spline.fit_point", json!({"points": [[-10, 0], [-4, bow], [3, -bow], [10, bow / 2.0]]}))
+        };
+        run(&mut s, "sketch.finish", json!({}));
+        let up = json!({"sketch": "Wall", "curves": wall["created"]["curves"], "distance": 20, "direction": "symmetric", "body_name": "B"});
+        run(&mut s, "surface.extrude", up);
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Hold"}));
+        let line = run(&mut s, "sketch.line", json!({"points": hold}));
+        run(&mut s, "sketch.finish", json!({}));
+        let on = if freeform { json!([0, 9, -1.5]) } else { json!([0, 19, 0]) };
+        let params = json!({
+            "a": {"body": "A", "point": on}, "b": {"body": "B", "point": [-10, 0, 9.5]},
+            "hold": {"sketch": "Hold", "curves": line["created"]["curves"]}
+        });
+        s.execute("surface.fillet", &params).map(|_| ()).map_err(|e| e.to_string())?;
+        Ok(s)
+    }
+
+    /// A straight hold line beside a seam that bends one way and back (#30367), as
+    /// [`held_to`] draws it: the radius swells and shrinks along the seam as the wall comes and
+    /// goes. The line y = 2, 3 or 5 is the flat sheet's new side whatever the seam does, so
+    /// 20 x (20 - y) of it is left; the area is right within 0.01 (0.0005 mm along the 20). On the
+    /// freeform sheet, the same section all along x, the line is held at the section's nearest
+    /// point, and the round's edge runs within 0.002 mm of that point at every x.
+    #[test]
+    fn surface_fillet_holds_the_round_to_a_straight_line_beside_an_s_shaped_seam() {
+        for (bow, y) in [(0.1, 5.0), (0.35, 3.0), (0.4, 3.0), (0.5, 3.0), (0.6, 2.0), (0.6, 5.0), (1.0, 2.0), (1.0, 3.0)] {
+            let mut s = held_to(false, bow, json!([[-12, y], [12, y]])).unwrap_or_else(|e| panic!("bow {bow}, y = {y}: {e}"));
+            let (left, n) = flats(&mut s, "A");
+            assert_eq!(n, 1, "bow {bow}, y = {y}");
+            assert!((left - 20.0 * (20.0 - y)).abs() < 0.01, "bow {bow}, y = {y}: {left}");
+        }
+        let mut bare = Session::default();
+        run(&mut bare, "sketch.create", json!({"plane": "YZ", "name": "Profile"}));
+        run(&mut bare, "sketch.spline.fit_point", json!({"points": [[-20, -3], [-8, 0.5], [0, 0], [9, -1.5], [20, -5]], "ids": ["s1"]}));
+        run(&mut bare, "sketch.finish", json!({}));
+        let across = json!({"sketch": "Profile", "curves": ["s1"], "distance": 20, "direction": "symmetric", "body_name": "A"});
+        run(&mut bare, "surface.extrude", across);
+        let section = edge_lines(&bare, "A", 1e-6).into_iter().find(|l| l.iter().all(|p| (p[0] - 10.0).abs() < 1e-9)).unwrap();
+        for (bow, y) in [(0.1, 5.0), (0.3, 3.0), (0.6, 3.0), (1.0, 3.0)] {
+            let s = held_to(true, bow, json!([[-12, y], [12, y]])).unwrap_or_else(|e| panic!("freeform, bow {bow}, y = {y}: {e}"));
+            let [_, at_y, at_z] = nearest(&section, [10.0, y, 0.0]).1;
+            let made = edge_lines(&s, "A", 1e-6);
+            for i in -9..=9 {
+                let want = [f64::from(i), at_y, at_z];
+                let off = made.iter().map(|l| nearest(l, want).0).fold(f64::INFINITY, f64::min);
+                assert!(off < 0.002, "freeform, bow {bow}, y = {y}: {off} from {want:?}");
+            }
+        }
+    }
+
+    /// Hold lines no round follows are refused for what is wrong with them (#30367), on the flat
+    /// sheet and wall of [`held_to`]: one with a corner of 3.4 degrees and more (0.3 to 2 up in the
+    /// middle of 20), one crossing the seam, and a straight one at y = 8 beside an S whose hollow
+    /// has a radius of 7, less than the 9 a ball touching the line and the hollow would have. A
+    /// corner of 0.1 up still builds: the sheet keeps 20 x 17 less 20 x 0.1 / 2 = 339, and the wall,
+    /// 10 above it and square to it, the same less of its 20 x 10, 139.
+    #[test]
+    fn surface_fillet_refuses_a_hold_line_for_what_is_wrong_with_it() {
+        let corner = |up: f64| held_to(false, 0.0, json!([[-10, 3], [0, 3.0 + up], [10, 3]]));
+        let mut s = corner(0.1).unwrap();
+        let (left, n) = flats(&mut s, "A");
+        assert!(n == 2 && (left - 478.0).abs() < 0.01, "{left}");
+        for up in [0.3, 0.5, 1.0, 2.0, -0.5, -1.0] {
+            let e = corner(up).err().unwrap();
+            assert!(e.contains("has a corner"), "{up}: {e}");
+        }
+        for end in [-3.0, -1.7] {
+            let e = held_to(false, 0.0, json!([[-10, 3], [10, end]])).err().unwrap();
+            assert!(e.contains("crosses the seam"), "to y = {end}: {e}");
+        }
+        let e = held_to(false, 1.0, json!([[-12, 8], [12, 8]])).err().unwrap();
+        assert!(e.contains("curves about as tightly"), "{e}");
     }
 
     /// A hold line where the seam meets the first sheet's side at an angle (#30367): the sheet A,
