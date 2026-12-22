@@ -462,6 +462,17 @@ fn a_2_in_run_takes_a_reducing_tee_of_b16_9_length() {
 }
 
 #[test]
+fn a_three_quarter_in_long_radius_elbow_has_the_1_in_dimension() {
+    // ASME B16.9 makes the NPS 1/2 and 3/4 long radius elbows to the NPS 1 centre to end, 1-1/2 in
+    // (38.1 mm), so each leg of the corner is cut 38.1 mm short.
+    for nps in [0.5, 0.75, 1.0] {
+        let spec = json!({"name": "E", "nps": nps, "segments": [{"a": [0, 0, 0], "b": [500, 0, 0]}, {"a": [500, 0, 0], "b": [500, 400, 0]}]});
+        let l: Vec<f64> = lengths(&rp::plan(&serde_json::from_value(spec).unwrap()).unwrap()).into_iter().map(|x| x.1).collect();
+        assert_eq!(l, vec![500.0 - 38.1, 400.0 - 38.1], "NPS {nps}");
+    }
+}
+
+#[test]
 fn create_and_edit_take_points_in_every_form_a_move_does() {
     let mut s = Session::default();
     // The object form of a point, in a polyline, a segment and a fitting, and the array form.
