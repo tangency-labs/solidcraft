@@ -62,6 +62,12 @@ fn actual_box_solver_stays_authoritative_through_corner_creation() {
     assert_eq!(session.executive().filleted_vertices.len(), 2);
     session.create_corners(&k, None).unwrap();
     assert_eq!(session.executive().corners.len(), 2);
+    // Both NByOne corners built: the narrowing diagnosis (#16404) leaves them
+    // retained without recording a refusal, and no face of a box corner narrows to a point.
+    assert_eq!(session.error_info().code, 0);
+    assert_eq!(session.error_info().comment, "<no comment>\n");
+    assert_eq!(session.error_site(), solidcore::error::Site::default());
+    assert!(session.narrowing_vertex().is_none());
     assert!(std::ptr::eq(
         actual_base,
         session.solver(solver).unwrap().base()
@@ -288,7 +294,7 @@ fn actual_box_solver_builds_surface_and_rails_in_retained_geometry() {
         .unwrap()
         .fillet_surface
         .is_none()));
-    session.calc_solver_geometry(&k, id).unwrap();
+    session.calc_solver_geometry(&mut k, id).unwrap();
     let solver = session.solver(id).unwrap().base();
     assert_eq!(std::ptr::from_ref(solver), actual_base);
     assert_eq!(solver.fillet_geoms, geometries);

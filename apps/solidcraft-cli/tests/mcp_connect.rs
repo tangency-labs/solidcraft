@@ -283,6 +283,32 @@ mod setup {
         assert!(run(&h, &["--client", "claude-desktop"]).status.success());
         assert!(json_of(&pkg.join("claude_desktop_config.json"))["mcpServers"]["solidcraft"].is_object());
     }
+
+    /// #20877: a current Microsoft Store Claude Desktop reads its config from
+    /// `%LOCALAPPDATA%\Claude-Data\claude_<package-id>`, not the package's redirected folder. Both
+    /// get the entries, the other servers in the one it reads stay, and a folder that isn't one of
+    /// Claude's is left alone.
+    #[test]
+    fn claude_desktop_msix_data_folder_is_found_beside_the_package_folder() {
+        let h = home("msix-data");
+        let pkg = h.join("AppData/Local/Packages/Claude_pzs8sxrjxfjjc/LocalCache/Roaming/Claude");
+        let data = h.join("AppData/Local/Claude-Data/claude_pzs8sxrjxfjjc");
+        let other = h.join("AppData/Local/Claude-Data/extensions");
+        for dir in [&pkg, &data, &other] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(data.join("claude_desktop_config.json"), r#"{"mcpServers": {"mine": {"command": "mine"}}}"#).unwrap();
+        let out = run(&h, &["--client", "claude-desktop", "--live"]);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let read = json_of(&data.join("claude_desktop_config.json"));
+        assert!(read["mcpServers"]["solidcraft"].is_object() && read["mcpServers"]["solidcraft-live"].is_object(), "{read}");
+        assert_eq!(read["mcpServers"]["mine"], serde_json::json!({"command": "mine"}));
+        assert!(json_of(&pkg.join("claude_desktop_config.json"))["mcpServers"]["solidcraft"].is_object());
+        assert!(!other.join("claude_desktop_config.json").exists());
+        // The output names each file written, the one Claude reads among them.
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(said.contains("Claude-Data"), "{said}");
+    }
 }
 
 /// Scratch files belong to the CLI process; exercise real startup, requests and shutdown.
@@ -368,6 +394,45 @@ mod scratch_cleanup {
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
         assert_eq!(std::fs::read_to_string(saved).unwrap(), "saved output");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A client on Windows stops its server by terminating it, so the server's own shutdown never
+    /// runs: Windows removes the empty scratch folder as the process ends, where each such run
+    /// used to leave one in the temporary folder. A file left in the folder keeps it.
+    #[cfg(windows)]
+    #[test]
+    fn a_terminated_server_leaves_no_empty_scratch_folder() {
+        for keep in [false, true] {
+            let (dir, mut command) = command(if keep { "terminated-nonempty" } else { "terminated" });
+            let mut child = command.spawn().unwrap();
+            let mut input = child.stdin.take().unwrap();
+            writeln!(input, "{}", initialize()).unwrap();
+            let mut reply = String::new();
+            BufReader::new(child.stdout.take().unwrap()).read_line(&mut reply).unwrap();
+            let scratch = scratch_folders(&dir);
+            assert_eq!(scratch.len(), 1, "the server made its scratch folder: {reply}");
+            let saved = scratch[0].join("keep.txt");
+            if keep {
+                std::fs::write(&saved, "saved output").unwrap();
+            }
+            child.kill().unwrap();
+            child.wait().unwrap();
+            drop(input);
+            if keep {
+                assert_eq!(std::fs::read_to_string(&saved).unwrap(), "saved output");
+            } else {
+                // Another program looking at the folder (a virus scanner) as the server ends
+                // keeps it listed until it lets go: a short while, not for good.
+                for _ in 0..100 {
+                    if scratch_folders(&dir).is_empty() {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                assert!(scratch_folders(&dir).is_empty(), "a terminated server left {:?}", scratch_folders(&dir));
+            }
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[test]

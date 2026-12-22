@@ -17,17 +17,19 @@
 //!
 //! The pointer is drawn by the app, so screen recordings capture it. It is off by default (View
 //! settings on the navigation bar, or `ui.agent_cursor {show, speed, follow_camera}`); a call
-//! with `"animate": false` skips it.
+//! with `"animate": false` skips it. After [`IDLE`] seconds in which the agent did nothing it
+//! fades out, so it doesn't sit in the model looking busy (#34396); never while a request of the
+//! agent is still running or computing. At the agent's next action it is back where it was.
 
 use solidcraft_engine::geom::prelude::*;
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::mpsc::Sender;
 
+use cad_values::{Vec2, Vec3};
 use egui::{Pos2, Stroke, pos2, vec2};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use solidcore_record::{Vec2, Vec3};
 
 use crate::SolveApp;
 use crate::control::ControlResponse;
@@ -139,6 +141,7 @@ pub struct Job {
     /// together even when several commands share a panel.
     stops: VecDeque<(Pos2, &'static str, Option<Vec3>)>,
     chat_turn: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    app_only: bool,
     /// Seconds per glide and per click for this request (within [`TIME_BUDGET`] in all).
     glide: f64,
     click: f64,
@@ -152,6 +155,16 @@ pub struct Job {
     ahead: Option<crate::control_job::Ahead>,
     /// Its client may cancel it until it runs (`control.cancel`).
     ticket: Arc<Ticket>,
+    /// Original request serial, preserved if handed back to a background tab on tab switch.
+    serial: u64,
+}
+
+/// An in-flight cursor job extracted when its owning tab moves to the background.
+pub(crate) enum ExtractedChatJob {
+    /// Already evaluating off-thread ahead of commit: moves into the tab's `chat_jobs.job`.
+    Job(Box<crate::control_job::ControlJob>),
+    /// Not yet evaluating off-thread: re-queued at the front of the tab's `chat_jobs.held`.
+    Held(crate::control::ControlRequest),
 }
 
 /// The pointer's state.
@@ -165,9 +178,22 @@ pub struct AgentCursor {
     ripples: Vec<(Pos2, f64)>,
     /// The view before a followed sketch (restored when it finishes).
     saved_view: Option<solidcraft_viewport::Camera>,
+    /// When the agent last acted or had a request running ([`SolveApp::now`], seconds).
+    last_active: f64,
 }
 
+/// Seconds without the agent doing anything before the pointer fades out.
+pub const IDLE: f64 = 60.0;
+/// Seconds the fade takes.
+const FADE: f64 = 0.5;
+
 impl AgentCursor {
+    /// How much of the pointer shows at `now`: all of it until [`IDLE`] seconds after the agent
+    /// last acted, then less and less over [`FADE`] seconds, then none.
+    pub fn shown(&self, now: f64) -> f32 {
+        (1.0 - (now - self.last_active - IDLE) / FADE).clamp(0.0, 1.0) as f32
+    }
+
     /// A request is being acted out (later requests wait behind it).
     pub fn busy(&self) -> bool {
         self.job.is_some()
@@ -184,6 +210,11 @@ impl AgentCursor {
         self.job.as_ref().filter(|j| j.stops.is_empty()).and_then(|j| j.ahead.as_ref()).map(|a| a.steps.clone())
     }
 
+    /// The agent did something at `now`: a hidden pointer shows again, where it was.
+    pub(crate) fn acted(&mut self, now: f64) {
+        self.last_active = now;
+    }
+
     /// Follow the pointer input an agent sends itself (`ui.move`, `ui.click`, `ui.drag`,
     /// `ui.scroll`), as it reaches the app: the pointer goes where the input lands, and a press
     /// leaves a ripple. A request being acted out keeps the pointer meanwhile.
@@ -193,6 +224,7 @@ impl AgentCursor {
         }
         self.pos = Some(at);
         self.anchor = None;
+        self.acted(now);
         if press {
             self.ripples.push((at, now));
         }
@@ -204,6 +236,48 @@ impl AgentCursor {
         let job = self.job.take()?;
         job.ticket.stop();
         Some((job.reply, job.ahead.map(|a| a.label).unwrap_or_default()))
+    }
+
+    /// Extract an in-flight cursor job belonging to `turn` when its tab moves to the background,
+    /// cancelling the visual glide so it never animates over the incoming tab while allowing the
+    /// command itself to finish on the outgoing tab's session.
+    pub(crate) fn take_chat_job(&mut self, turn: &Arc<std::sync::atomic::AtomicBool>) -> Option<ExtractedChatJob> {
+        let matches = self.job.as_ref().and_then(|j| j.chat_turn.as_ref()).is_some_and(|t| Arc::ptr_eq(t, turn));
+        if !matches {
+            return None;
+        }
+        let job = self.job.take()?;
+        self.anchor = None;
+        self.saved_view = None;
+        let mut params = job.params;
+        if let Some(obj) = params.as_object_mut() {
+            obj.insert("animate".into(), json!(false));
+        }
+        let req = crate::control::ControlRequest {
+            method: job.method,
+            params,
+            reply: job.reply,
+            started: Arc::new(std::sync::atomic::AtomicBool::new(job.ahead.is_some())),
+            chat_turn: job.chat_turn,
+            design_guard: None,
+            app_only: job.app_only,
+            connection: None,
+            ticket: job.ticket,
+            serial: job.serial,
+        };
+        if let Some(ahead) = job.ahead {
+            return Some(ExtractedChatJob::Job(Box::new(crate::control_job::ControlJob::from_ahead(req, ahead))));
+        }
+        if req.ticket.wait_again() {
+            Some(ExtractedChatJob::Held(req))
+        } else {
+            let label = crate::agent_label::name(req.params.get("command").or(req.params.get("id")).and_then(Value::as_str).unwrap_or(&req.method))
+                .chars()
+                .take(128)
+                .collect::<String>();
+            let _ = req.reply.send(crate::control_job::stopped_reply(&label, false));
+            None
+        }
     }
 }
 
@@ -353,7 +427,21 @@ pub fn intercept(app: &mut SolveApp, req: &crate::control::ControlRequest) -> bo
     let (method, params, reply) = (req.method.as_str(), &req.params, &req.reply);
     let ticket = &req.ticket;
     let s = app.ui.agent_cursor;
-    if !s.show || params.get("animate").and_then(Value::as_bool) == Some(false) {
+    // A design change of the agent's brings a hidden pointer back, acted out or not
+    // (`"animate": false`, the Assistant's). A Plugins-menu run is the user's own.
+    if matches!(method, "engine.execute" | "command" | "engine.batch")
+        && !crate::control_job::is_read_only_request(req)
+        && !crate::plugin_menu::is_menu_run(app, req.serial)
+    {
+        app.agent.acted(app.now);
+    }
+    if !s.show
+        || app.agent.busy()
+        || crate::control_job::is_read_only_request(req)
+        || req.design_guard.is_some()
+        || params.get("animate").and_then(Value::as_bool) == Some(false)
+        || crate::control::request_scope_for_control(&app.session, req).is_err()
+    {
         return false;
     }
     let stops: VecDeque<_> = match method {
@@ -390,7 +478,7 @@ pub fn intercept(app: &mut SolveApp, req: &crate::control::ControlRequest) -> bo
     }
     let from = app.cursor_start();
     // Computed ahead (a command or a batch's steps) while the pointer glides (#1989).
-    let ahead = crate::control_job::Ahead::begin(app, method, params, ticket);
+    let ahead = crate::control_job::Ahead::begin(app, req);
     ticket.computing(false);
     let (glide, click) = leg_times(s.speed, stops.len());
     app.agent.job = Some(Job {
@@ -398,6 +486,7 @@ pub fn intercept(app: &mut SolveApp, req: &crate::control::ControlRequest) -> bo
         params: params.clone(),
         reply: reply.clone(),
         chat_turn: req.chat_turn.clone(),
+        app_only: req.app_only,
         stops,
         glide,
         click,
@@ -406,6 +495,7 @@ pub fn intercept(app: &mut SolveApp, req: &crate::control::ControlRequest) -> bo
         clicked: false,
         ahead,
         ticket: ticket.clone(),
+        serial: req.serial,
     });
     true
 }
@@ -434,6 +524,25 @@ pub fn step(app: &mut SolveApp, ctx: &egui::Context) {
     app.agent.ripples.retain(|(_, t)| now - t < 0.6);
     if !app.agent.ripples.is_empty() {
         ctx.request_repaint();
+    }
+    // A request of the agent still running or computing, acted out or not, keeps the pointer:
+    // over the control channel or from the Assistant.
+    if app.agent.job.is_some()
+        || app.control_job.is_some()
+        || !app.control_answering.is_empty()
+        || app.chat_jobs.job.is_some()
+        || !app.chat_jobs.answering.is_empty()
+    {
+        app.agent.acted(now);
+    }
+    // An idle window draws no frames: one is asked for when the fade is due, and each of the fade.
+    if app.ui.agent_cursor.show && app.agent.pos.is_some() {
+        let idle = now - app.agent.last_active;
+        if idle < IDLE {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(IDLE - idle));
+        } else if idle < IDLE + FADE {
+            ctx.request_repaint();
+        }
     }
     // The pick the pointer rests on or glides to, where the view draws it now (else it keeps its
     // last place).
@@ -526,7 +635,7 @@ fn ahead_is_in(app: &mut SolveApp) -> bool {
     if !ahead.stale(app) {
         return true;
     }
-    let Some(again) = ahead.restart(app, &job.params, &job.ticket) else { return true };
+    let Some(again) = ahead.restart(app, &job.method, &job.params, job.chat_turn.is_some(), &job.ticket) else { return true };
     if let Some(job) = app.agent.job.as_mut() {
         job.ahead = Some(again);
     }
@@ -554,11 +663,17 @@ fn finish(app: &mut SolveApp, ctx: &egui::Context) {
     }
     let (mut req, _rx) = crate::control::ControlRequest::new(job.method, params);
     req.chat_turn = job.chat_turn;
-    // What was computed ahead while the pointer glided is found rather than computed again here.
-    let out = app.run_with_kept(job.ahead.map(|a| a.kept), |app| match crate::control::handle(app, ctx, &req) {
+    req.app_only = job.app_only;
+    // What was computed ahead while the pointer glided is found rather than computed again here,
+    // and the readings a batch starts with take the answers computed there.
+    let run = |app: &mut SolveApp| match crate::control::handle(app, ctx, &req) {
         crate::control::Outcome::Done(v) => v,
-        crate::control::Outcome::Screenshot { .. } => json!({"ok": false, "error": "not a command"}),
-    });
+        crate::control::Outcome::Screenshot { .. } | crate::control::Outcome::Deferred => json!({"ok": false, "error": "not a command"}),
+    };
+    let out = match job.ahead {
+        Some(ahead) => app.run_with_ahead(ahead.kept, ahead.answers, run),
+        None => run(app),
+    };
     let ran = out.get("ok").and_then(Value::as_bool).unwrap_or(false);
     if follow && ran {
         if id == "sketch.create" {
@@ -581,7 +696,12 @@ pub fn paint(app: &SolveApp, ctx: &egui::Context) {
         return;
     }
     let Some(p) = app.agent.pos else { return };
-    let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Debug, egui::Id::unique("sc_agent_cursor")));
+    let shown = app.agent.shown(app.now);
+    if shown <= 0.0 {
+        return;
+    }
+    let mut painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Debug, egui::Id::unique("sc_agent_cursor")));
+    painter.set_opacity(shown);
     for (at, t0) in &app.agent.ripples {
         let k = ((app.now - t0) / 0.6).clamp(0.0, 1.0) as f32;
         painter.circle_stroke(*at, 6.0 + 22.0 * k, Stroke::new(3.0 * (1.0 - k) + 0.5, agent().gamma_multiply(1.0 - k)));
@@ -610,10 +730,10 @@ pub fn paint(app: &SolveApp, ctx: &egui::Context) {
 mod tests {
     use super::*;
     use crate::Services;
-    use solidcraft_engine::Session;
+    use cad_geom::det::DetMath;
 
     fn app() -> SolveApp {
-        let mut s = Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("solid.box", &json!({"length": 40, "width": 30, "height": 20})).unwrap();
         let mut a = SolveApp::new(s, Services::default());
         a.viewport.rect = Some(egui::Rect::from_min_size(pos2(250.0, 120.0), vec2(1100.0, 760.0)));
@@ -623,7 +743,8 @@ mod tests {
 
     #[test]
     fn picks_are_the_places_in_the_parameters() {
-        let a = app();
+        let mut a = app();
+        a.preferences.hide_origin = crate::prefs::OriginDisplay::Shown;
         // Points and lists of points, not directions or colours.
         let p = json!({"edges": [[20, 0, 20], [40, 15, 20]], "position": [5, 5, 20], "translate": [1, 2, 3], "color": [255, 0, 0], "radius": 2});
         let w = picks(&a, "solid.fillet", &p);
@@ -652,7 +773,7 @@ mod tests {
         (0..n)
             .map(|i| {
                 let t = i as f64 / n as f64 * std::f64::consts::TAU;
-                [20.0 + 12.0 * t.cos(), 15.0 + 12.0 * t.sin()]
+                [20.0 + 12.0 * t.det_cos(), 15.0 + 12.0 * t.det_sin()]
             })
             .collect()
     }
@@ -786,6 +907,79 @@ mod tests {
         h.call("ui.drag", json!({"x0": 600, "y0": 300, "x1": 700, "y1": 360, "steps": 4}));
         h.frames(8);
         assert_eq!(h.app.agent.pos, Some(pos2(700.0, 360.0)));
+    }
+
+    /// A minute without the agent and the pointer fades out where it stopped, on an idle window
+    /// too; the agent's next action brings it back from there (#34396).
+    #[test]
+    fn the_pointer_fades_after_a_minute_without_the_agent_and_comes_back_where_it_was() {
+        let mut h = crate::scenario::Harness::new();
+        assert_eq!(h.call("ui.agent_cursor", json!({"show": true}))["ok"], true);
+        h.call("ui.move", json!({"x": 420, "y": 380}));
+        h.frames(2);
+        assert_eq!(h.app.agent.shown(h.app.now), 1.0);
+        h.frames_at_rest(IDLE - 1.0, 0.01);
+        assert_eq!(h.app.agent.shown(h.app.now), 1.0, "still there just before the minute is up");
+        // Left alone, the window asks for the frames of the fade itself.
+        h.frames_at_rest(2.0, 0.01);
+        assert_eq!(h.app.agent.shown(h.app.now), 0.0, "gone after the minute and the fade");
+        assert_eq!(h.app.agent.pos, Some(pos2(420.0, 380.0)), "it keeps its place");
+        assert!(h.app.ui.agent_cursor.show, "the setting stays on");
+
+        h.call("ui.click", json!({"x": 500, "y": 400}));
+        h.frames(4);
+        assert_eq!(h.app.agent.shown(h.app.now), 1.0, "back at the next action");
+        assert_eq!(h.app.agent.pos, Some(pos2(500.0, 400.0)));
+    }
+
+    /// Any action of the agent's brings it back, not only pointer input: a key, text, or a design
+    /// change it runs without acting it out.
+    #[test]
+    fn a_key_text_or_an_unanimated_command_brings_the_pointer_back() {
+        let mut h = crate::scenario::Harness::new();
+        assert_eq!(h.call("ui.agent_cursor", json!({"show": true}))["ok"], true);
+        h.call("ui.move", json!({"x": 420, "y": 380}));
+        h.frames(2);
+        let gone = |h: &mut crate::scenario::Harness| {
+            h.frames_at_rest(IDLE + 1.0, 0.01);
+            assert_eq!(h.app.agent.shown(h.app.now), 0.0);
+        };
+        gone(&mut h);
+        h.call("ui.key", json!({"key": "Escape"}));
+        h.frames(2);
+        assert_eq!(h.app.agent.shown(h.app.now), 1.0, "back at a key");
+        assert_eq!(h.app.agent.pos, Some(pos2(420.0, 380.0)), "where it was");
+        gone(&mut h);
+        h.call("ui.text", json!({"text": "a"}));
+        h.frames(2);
+        assert_eq!(h.app.agent.shown(h.app.now), 1.0, "back at text");
+        gone(&mut h);
+        // The app hands every request to `intercept` first; this one it lets run as it is.
+        let box10 = json!({"command": "solid.box", "params": {"length": 10, "width": 10, "height": 10}, "animate": false});
+        let (req, _rx) = crate::control::ControlRequest::new("engine.execute", box10.clone());
+        assert!(!intercept(&mut h.app, &req));
+        assert_eq!(h.call("engine.execute", box10)["ok"], true);
+        h.frames(2);
+        assert_eq!(h.app.agent.shown(h.app.now), 1.0, "back at a command not acted out");
+    }
+
+    /// However long a request of the agent takes, the pointer acting it out stays.
+    #[test]
+    fn the_pointer_stays_while_a_request_is_still_running() {
+        let mut h = crate::scenario::Harness::new();
+        assert_eq!(h.call("ui.agent_cursor", json!({"show": true}))["ok"], true);
+        let params = json!({"command": "solid.box", "params": {"length": 10, "width": 10, "height": 10}});
+        let (req, rx) = crate::control::ControlRequest::new("engine.execute", params);
+        assert!(intercept(&mut h.app, &req));
+        h.frames(2);
+        assert!(h.app.agent.busy());
+        // As if the agent had last done anything long ago: the running request counts as acting.
+        h.app.agent.last_active = h.app.now - 10.0 * IDLE;
+        h.frames(1);
+        assert_eq!(h.app.agent.shown(h.app.now), 1.0);
+        h.frames(120);
+        assert_eq!(rx.try_recv().unwrap()["ok"], true);
+        assert_eq!(h.app.agent.shown(h.app.now), 1.0, "and it is there when the request is done");
     }
 
     /// Acts out a command, then turns the view and draws a frame.

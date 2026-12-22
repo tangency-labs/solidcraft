@@ -114,6 +114,8 @@
 
           cargoLock = {
             lockFile = ./Cargo.lock;
+            # Covers all crates from the temporary wgpu backport in Cargo.toml.
+            outputHashes."wgpu-30.0.2" = "sha256-6C19DOejqQvIhuKFehblBBVo+02JQX7d9ZpmhaSP0AM=";
           };
 
           # The CLI draws the same packaging icons as the other Linux distributions.
@@ -145,12 +147,18 @@
             ${pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
               install -Dm644 assets/platforms/linux/io.tangencylabs.solidcraft.desktop \
                 $out/share/applications/io.tangencylabs.solidcraft.desktop
+              install -Dm644 assets/platforms/linux/io.tangencylabs.solidcraft.workshop-links.desktop \
+                $out/share/applications/io.tangencylabs.solidcraft.workshop-links.desktop
               install -Dm644 assets/platforms/linux/io.tangencylabs.solidcraft.mime.xml \
                 $out/share/mime/packages/io.tangencylabs.solidcraft.xml
               for size in 16 24 32 48 64 128 256 512; do
                 icon=$out/share/icons/hicolor/''${size}x''${size}/apps/io.tangencylabs.solidcraft.png
                 mkdir -p "$(dirname "$icon")"
                 cp assets/icons/app/linux/exports/hicolor/''${size}x''${size}/apps/io.tangencylabs.solidcraft.png "$icon" >/dev/null
+                # The file types' document icons, named in the shared-mime-info file.
+                mkdir -p $out/share/icons/hicolor/''${size}x''${size}/mimetypes
+                cp assets/icons/documents/linux/exports/hicolor/''${size}x''${size}/mimetypes/*.png \
+                  $out/share/icons/hicolor/''${size}x''${size}/mimetypes/
               done
             ''}
           '';

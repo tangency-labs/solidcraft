@@ -140,11 +140,16 @@ that triggered the notification. Each invocation uses a fresh guest instance.
 Handler results use the existing 1 MiB JSON reply limit; retained panel data is
 limited to 16 MiB in total. Exceeding either limit reports a typed limit error.
 
-A handler cannot refresh its plugin's docked panel yet. It runs on a scratch copy of the
-session, so a `ui.set-data` call it makes does not reach the open panel; only the handler's JSON
-reply is kept (up to the limits above), and no panel reads it. Until the panel contract lands
-(#19516, phase 3 of RFC 0015), give the panel a Refresh button whose entry reads the design and
-calls `ui.set-data`, as the entries a panel runs do (see Docked panels below).
+A listener can refresh its own plugin's docked panel with `ui.set-data`. The host
+adopts successful panel updates from the handler's scratch session and merges them
+into the open panel once per frame. The handler cannot update another plugin's
+panel, edit the design, write files, or change panel visibility. Listeners run only
+while their plugin's panel or workspace is open. Closing both stops delivery.
+
+If changes finish during a handler call, the host folds them into one more call
+for the latest design; it never queues one call per edit. A failed handler leaves
+the triggering edit successful and shows its error in its own panel. Retained panel
+data stays within the 16 MiB total limit above.
 
 ## Classifying points and reading surface normals
 
@@ -165,8 +170,18 @@ The example face name must be replaced with one from the inspected body.
 The reply is `{body, results}`, with one result per point in input order:
 `{"class":"inside"}`, `{"class":"outside"}`, or
 `{"class":"on","face":"…","normal":[nx,ny,nz]}`. Classification uses exact trimmed
-geometry at the body's modelling tolerance. Holes and cavities are outside material;
-a hole wall's unit normal points into the hole and a boss wall's points away from
+geometry. The query assigns the body's modelling tolerance to each point. In the
+interior of a face, the gap can be as large as that tolerance plus the face's own
+tolerance. For example, when both are 0.00001 mm, a point 0.00002 mm from a flat
+face on either side still counts as `on`.
+
+At a vertex the test adds the body and vertex tolerances and checks each axis
+separately. A point 0.000012 mm beyond a box corner on each axis can therefore
+count as `on` even though its distance from the corner is about 0.0000208 mm.
+The reported face supplies the normal for that vertex hit.
+
+Holes and cavities are outside material.
+A hole wall's unit normal points into the hole and a boss wall's points away from
 its axis. Face names use the persistent naming system shared with `model.faces`.
 At an edge or vertex, `face` selects which incident face supplies the normal;
 otherwise the first containing face in `model.faces` order is used. Every `on`
@@ -174,10 +189,43 @@ point must lie on the selected face when one is supplied. Mesh bodies, invalid
 references and points where a normal is undefined return an error. This command
 leaves the design and undo history unchanged.
 
+## Measuring distance to a body
+
+The read-only command `inspect.distance_to_body` accepts the same `body` and
+`points` parameters as `inspect.classify_points`. For example, for a 10 mm cube
+named Block with its minimum corner at the origin, call it with
+
+```json
+{"body":"Block","points":[[2,5,5],[13,5,5]]}
+```
+
+The reply contains `body` and a `results` array in input order. Each result gives
+`distance_mm`, the `closest` world-space point on the trimmed surface and the
+persistent `face` name from `model.faces`. Here the first distance is −2 mm at
+`[0,5,5]` and the second is 3 mm at `[10,5,5]`. Distances are negative in
+material, positive outside it (including holes) and zero on the boundary at the
+body's modelling tolerance. At a shared edge or vertex the result identifies
+one incident face. Mesh bodies and open surfaces return an error.
+
 ## Installing
 
 **Install plugin…** in **Preferences > Plugins** (desktop only) picks a plugin `.zip`.
+**Install from URL…** beside it takes a repository on GitHub. Paste it and choose
+**Review package** to download its release package, then review it on the same confirmation screen.
+Accepted forms are `owner/repo` or `owner/repo@<tag>`, and `https://github.com/owner/repo`,
+optionally followed by `/releases/latest`, `/releases/tag/<tag>` or `/tree/<tag>`. A tag must be one
+safe URL path segment. Other hosts, protocols and URL forms are refused. The repository must have
+exactly one plugin `.zip` among the release's files, in a stable, versioned release, served from the
+repository's own release downloads. Missing or ambiguous packages are refused; source archives are not installed.
+GitHub lists a SHA256 digest for each file and the download must match it, as for plugin updates.
 One confirmation screen shows its name, version, summary, requested permissions and entry placements.
+Object entries in `runtime.entries` may include optional `title` (1..80 characters) and
+`description` (at most 240 characters). Both are trimmed plain text; control characters are
+refused. Plugins supply their own translated text, as with other labels. The install review
+shows the title and description, falling back to the entry id when no title is supplied.
+**Details** reveals the ids. Legacy string entries and object entries without these fields
+keep their existing behaviour. These metadata fields add no runtime capability or permissions.
+
 Each command group explains its access in plain words: files, designs, application settings or other plugins.
 Use **Browse…** to choose each requested folder, or type or paste its absolute local path.
 Each folder shows its requested read/write access. When updating an installed plugin, a stored folder
@@ -228,7 +276,8 @@ files or grants. The response includes an `approval` hash of the exact manifest 
 It also includes `archive`, a hash of the whole `.zip`, which covers the plugin's other files too.
 Send both as `approval` and `archive` when installing the reviewed package. A changed package returns
 a typed `invalid_input` error for `approval` or `archive` before any files or grants are written. The dialog always
-sends both hashes; programmatic callers may omit it to install directly without a prior review.
+sends both hashes; programmatic callers installing a local `path` may omit them to install directly
+without a prior review.
 Replacing an installed plugin with the same id requires `"replace": true`.
 The response includes name, version, description, required `capabilities`, `min_host_version`,
 `optional_capabilities`, `granted_capabilities`, `extensions`, permissions, requested `limits`, the app's
@@ -241,10 +290,36 @@ with `granted_capabilities` to see which optional features this host supports. C
 describe host API availability; the separate `approve` object still controls command groups,
 folders and memory. `extensions` contains inert plugin metadata.
 
+For a URL install, give exactly one of `path` or `url`. First call `plugin.install` with the URL and
+`"dry_run": true`, review the returned package and permissions, then install with the same URL,
+both returned hashes and the selected approvals:
+
+```json
+{"url": "https://github.com/maker/gears", "dry_run": true}
+```
+
+```json
+{
+  "url": "https://github.com/maker/gears",
+  "approval": "COPY_THE_APPROVAL_FROM_THE_REVIEWED_DRY_RUN",
+  "archive": "COPY_THE_ARCHIVE_FROM_THE_REVIEWED_DRY_RUN",
+  "approve": {"command_groups": []}
+}
+```
+
+URL installation requires both hashes. The reply's `source` names the repository (`github.com/owner/repo`). It fetches the package again and refuses to install if either
+hash has changed since review. The same zip checks, limits and permission review apply. The host
+stores the selected `owner/repo` for later updates even if the manifest has no `updates.github`.
+Later updates retain that repository; a package naming a different repository is refused.
+For a downloaded update installed from a local `path`, `repository` can name the reviewed
+`owner/repo` to retain; the returned approval covers that metadata too. URL installs infer it from `url`.
+These calls never open a dialog, and neither review nor installation runs plugin code.
+
 A zip holds one plugin, with `plugin.json` and its component at the top or inside one top-level folder.
 The existing `solidcraft_io::safe_zip` reader refuses absolute paths, `..`, symlinks and device entries.
 The installer limits the archive to 256 entries, each file to 16 MiB (an importer component may be up to 64 MiB), and input and unpacked content to
-64 MiB. The manifest has a separate 64 KiB cap. Before publication, the host checks
+64 MiB. The manifest has a separate 128 KiB cap. Panel layout files have their own limits:
+256 KiB per file and 1 MiB across distinct layout files in one plugin. Before publication, the host checks
 `min_host_version`, then parses and validates the manifest. It refuses unknown or incompatible
 required capabilities; unsupported optional capabilities are left ungranted. It unpacks into a
 hidden `.install-…` folder beside the installed plugins, then renames it to `plugins/<id>/`.
@@ -253,7 +328,7 @@ The entries resolve immediately, with no restart.
 ## Updates
 
 A plugin can name the GitHub repository it is released from, and SolidCraft 0.49 and later offer its
-new versions on its card. Older versions refuse a manifest with this field.
+new versions on its card. Installing from a URL also records that repository for updates. Older versions refuse a manifest with this field.
 
 ```json
 {"id": "gears", "name": "Gears", "version": "1.0.0", "updates": {"github": "maker/gears"}}
@@ -289,7 +364,7 @@ The command surface exposes management without opening dialogs:
 | Command | Parameters | Result |
 |---|---|---|
 | `plugin.check` | `{path}`: a package folder or `.zip` | `{ok, id, name, version, kind, approval, entries, problems: [{severity, field, problem, fix}]}`; installs nothing |
-| `plugin.install` | `{path, approval?, archive?, replace?, dry_run?, approve?: {command_groups, folders: [{name, path, read, write}], fuel?, memory_mib?, input_folder?}}` | Package description and installation status, including declared `entry_points` |
+| `plugin.install` | `{path?, url?, approval?, archive?, replace?, dry_run?, approve?: {command_groups, folders: [{name, path, read, write}], fuel?, memory_mib?, input_folder?}}`; exactly one of `path` or `url`; URL installation requires both reviewed hashes | Package description and installation status, including declared `entry_points` |
 | `plugin.list` | `{}` | `{plugins: [{manifest, commands, disabled}]}` |
 | `plugin.remove` | `{id, remove_user_data?: bool}` (default: false) | `{id, removed: true}` |
 | `plugin.grants` | `{}` | `{grants: [{id, status, package_hash, command_groups, folders, fuel?, memory_mib?, input_folder?}]}` |
@@ -349,23 +424,115 @@ solidcraft-cli --keep-plugin-approvals run import.json                          
 ## Menu and ribbon entries
 
 The **Plugins** group on the Model tab lists every installed plugin entry, including entries without
-slots; its label opens the **Plugins** menu. Manage plugins in **Preferences › Plugins** (File › Plugins… opens it): install, turn on or off, and remove. Disabled entries remain listed but cannot be selected. Discovery examines at most 1,024
+slots, except entries that only serve a docked panel: an entry that a panel in `runtime.ui` names
+(a button, a toolbar item, a form change, a list or table action) is left out of the group and
+the **Plugins** menu unless it also declares a `menu` or `ribbon` slot. Such an entry stays an
+ordinary `<plugin>.<entry>` command for panels, scripts and MCP. The group's label opens the
+**Plugins** menu. Manage plugins in **Preferences › Plugins** (File › Plugins… opens it): install, turn on or off, and remove. Disabled entries remain listed but cannot be selected. Discovery examines at most 1,024
 package folders and 8,192 host slot items. Only enabled plugins contribute host menu and ribbon
 items. The host draws each slot item with the plugin's name,
-a plugin badge and the entry name. Plugins declare placement in their manifests and supply no
-widget, menu or ribbon code.
+a plugin badge and the entry's label (see [Button and menu labels](#button-and-menu-labels)).
+Plugins declare placement in their manifests and supply no widget, menu or ribbon code.
 
 | Declared slot | Placement (names ignore case) |
 |---|---|
 | `menu` named `File` or `Help` | The existing File or Help menu; each item includes the plugin's name |
 | Any other `menu` name | No host menu item; the entry remains in the Plugins menu |
-| `ribbon` named for an existing Design ribbon tab | A group named for the plugin in that tab |
-| Any other `ribbon` name | One Plugins ribbon tab, with a group per plugin |
+| `ribbon` named for a Design ribbon tab other than Model | A group named for the plugin in that tab |
+| `ribbon` named Model, or any other name | No button besides the entry's own in the Model tab's Plugins group, which [`model_group`](#button-and-menu-labels) can turn off |
 
 The Design tab names are Model, Surface, Assemble, Insert, Inspect, Manage, View, Sketch,
 Sheet Metal and Weldments. Existing tab visibility and workspace rules still apply.
 For example, `{"kind":"menu","name":"File"}` places an entry in File;
 `{"kind":"ribbon","name":"Model"}` places it in Model.
+
+### Button and menu labels
+
+A slot can carry its own `label`, the text its button or menu item shows, so an entry named
+`quick-save` can read **Quick save**:
+
+```json
+"slots": [{"kind": "ribbon", "name": "Model", "label": "Quick save"}]
+```
+
+A button in the Model tab's **Plugins** group shows the first of these that is set:
+
+1. the `label` of the entry's `ribbon` slot;
+2. the entry's own `label`;
+3. the `ribbon` slot's `name`, when it is not a tab's name;
+4. the `menu` slot's `name`;
+5. the plugin's name, for a plugin with one entry;
+6. the entry's name.
+
+An item in another tab, or in the File or Help menu, shows that slot's `label`, else the entry's
+`label`, else the entry's name.
+
+Rows in the Plugins menu and the entry's dialog show the first of these that is set: the entry's
+schema `title`; the `menu` slot's `label`; the entry's `label`; the `menu` slot's `name`; the
+`ribbon` slot's `label`; the `ribbon` slot's `name`, when it is not a tab's name; the plugin's name,
+for a plugin with one entry; the entry's name. So an entry with an unlabelled `menu` slot named
+`File` and a `ribbon` slot labelled `Quick save` reads **File** in the Plugins menu and **Quick
+save** on its button: give the `menu` slot a `label` too.
+
+A slot's `label`, when given, must have some text (at most 80 characters, on one line): leave it
+out rather than give it empty. An empty entry `label` counts as not set, and labels are trimmed.
+The command id stays `<plugin-id>.<entry>` whatever the label.
+
+To keep an entry's own button out of the Model tab's Plugins group, for example because it has a
+button in another tab, set `"model_group": false` on the entry. Setting it on the entry's `ribbon`
+slot works too, unless the entry sets `model_group` itself: the entry's value wins. `model_group`
+changes neither of these: an entry in one of the plugin's
+[`ribbon_groups`](#grouping-ribbon-buttons) stays in that group's drop-down, and an entry the user
+pinned to the ribbon keeps its button.
+
+Pair a label with an [icon](#icons-and-pictures), and put several entries behind one button with
+[`ribbon_groups`](#grouping-ribbon-buttons).
+
+### Entries for agents and scripts
+
+Some commands are made for MCP agents and scripts, not for clicking: a scripting entry that takes a
+`code` string, or one that returns a text summary. Set `"host_ui": false` on the entry to keep it
+out of the Model tab's **Plugins** group and the **Plugins** menu:
+
+```json
+{"name": "run", "effect": "edit", "host_ui": false,
+ "input_schema": {"type": "object", "properties": {"code": {"type": "string"}}}}
+```
+
+The entry stays an ordinary `<plugin>.<entry>` command: MCP lists it as a tool, and scripts,
+`find_commands`, `call_command` and the plugin's own panels run it. **Preferences › Plugins** still
+lists it on the plugin's card, and `plugin.check` reports the entry with `host_ui` as declared.
+Because the entry has no host item, it declares no `slots` and is not in a
+[`ribbon_groups`](#grouping-ribbon-buttons); the manifest is invalid otherwise. A saved ribbon pin
+for it brings no button. A [workspace](#plugin-workspaces)'s own ribbon group still places an entry it
+names. Leaving `host_ui` out, or `true`, changes nothing, and `"slots": []` still means "no slots",
+not "hidden".
+
+Releases before this field existed refuse a manifest that sets it, like any unknown entry field,
+so the plugin does not load there; set `min_host_version` to match. The field is meant for
+command entries: an importer or exporter keeps its File › Open or Export row.
+
+### Buttons that run without a dialog
+
+Pressing an entry's button or menu item opens its dialog, and Run runs it. A command entry with no
+settings, such as one that only fills a [docked panel](#docked-panels), can skip that dialog: set
+`"x-solidcraft-dialog": false` on its root `input_schema`, beside `x-solidcraft-field-order`.
+
+```json
+"entries": [{"name": "toolpaths", "effect": "read",
+  "input_schema": {"type": "object", "properties": {}, "x-solidcraft-dialog": false}}]
+```
+
+- Its button then runs it straight away, as a panel's button runs its entry: through the same
+  queue and permission checks as Run, and an edit that changes the design is one undo step. A
+  successful edit says so in the status bar; a read's result shows where the entry puts it, such
+  as its panel. A refusal or failure is said in the status bar.
+- It applies only to a command entry whose `input_schema` has no properties (and nothing the
+  dialog cannot draw) and no dialog hook.
+  On an entry with fields, an importer or an exporter, the key changes nothing and the dialog
+  opens as usual. Only `false` skips the dialog.
+- A form the plugin asks for with `forms.open`, and a script's `ui.start`, still open the dialog.
+  Scripts and agents that run the entry directly are unaffected.
 
 ### Grouping ribbon buttons
 
@@ -394,9 +561,16 @@ the menu; choosing an entry opens its usual input dialog. Opening the menu runs 
 Menu rows use each entry's usual title and icon. Entries that a user pinned individually to the
 ribbon keep their own button as well as their place in the group menu.
 
-`ribbon_groups` is optional; omitting it or declaring `[]` preserves the existing ribbon
-behaviour. It affects only the Model tab's Plugins buttons: the full Plugins menu, declared
-File/Help items, other ribbon-tab slots and programmatic command ids remain available as before.
+The Plugins menu (the one the ribbon's **Plugins** group label opens) follows the same groups:
+in the plugin's submenu, each group is a nested submenu with the group's label and its entries in
+the group's order, for example **Gears > Spur Gear…, Bevel Gear…, Worm Gear…**. Groups come first, in
+declaration order, and entries in no group stay listed flat after them. There is no separate
+setting: `ribbon_groups` is the one way to declare groups.
+
+`ribbon_groups` is optional; omitting it or declaring `[]` preserves the existing ribbon and
+menu behaviour. It affects only the Model tab's Plugins buttons and the grouping inside each
+plugin's Plugins submenu: every entry stays in the Plugins menu, and declared File/Help items,
+other ribbon-tab slots and programmatic command ids remain available as before.
 Several groups are allowed and appear in declaration order, followed by individual entries.
 Each group has:
 
@@ -406,19 +580,28 @@ Each group has:
   SVG subset and theme palette as [entry icons](#icons-and-pictures). A missing or
   invalid SVG falls back to the generic plugin icon; an unsafe or malformed path is refused.
 - `entries`: 1 to 32 names from this plugin's `runtime.entries`, in menu order. Use the local
-  entry name (`spur`), without the plugin id.
+  entry name (`spur`), without the plugin id. A `"-"` between two names draws a separator line
+  between their rows, as in `["spur", "bevel", "-", "worm"]`. It is drawn in the group's ribbon
+  menu and in its Plugins submenu, and it does not count towards the 32. When an entry beside a
+  separator is left out of a menu, the line is left out too, so a menu never starts or ends with
+  one or shows two together.
 
 At most 32 groups are accepted. Unknown entry names, empty groups, duplicate labels, repeated
-entry names within a group and entries included in more than one group are refused with an
-`invalid_manifest` error naming the field and the problem. Unknown fields in a group are also
+entry names within a group, entries included in more than one group and a separator that is
+first, last or next to another are refused with an `invalid_manifest` error naming the field and
+the problem. Unknown fields in a group are also
 refused. Group icons are optional and do not need a new capability.
 
-Clicking a File, Help or ribbon item opens the same input-schema dialog as the Plugins menu.
+Clicking a File, Help or ribbon item opens the same input-schema dialog as the Plugins menu (or,
+for an entry that [skips its dialog](#buttons-that-run-without-a-dialog), runs it as the menu does).
 The host finds the entry by its namespaced `<plugin-id>.<entry>` command. The dialog uses the same
 enabled state and grant checks from every placement. Missing command-group grants leave Run off
 with an explanation. Opening a command dialog executes no plugin code; Run submits the
 existing `plugin.run` transaction. By default, importer menu entries show options before choosing
-a file, and File › Open and drag-and-drop import their paths directly.
+a file, and File › Open and drag-and-drop import their paths directly. So does a file named on the
+command line (`solidcraft part.smp`, also with `--read-only`), handed to a running SolidCraft by a
+second launch, or opened by the system: it goes to the importer that claims its extension, or, when
+none does, says that an importer plugin could open it.
 An importer entry may set `"file_first": true` in its manifest to choose the file before its
 options appear, so they can match the file. Its menu entry asks for the file first, and File › Open
 and drag-and-drop already have a path and go straight to the same form. Open file opens it as a
@@ -443,7 +626,7 @@ capability:
 ```
 
 The fact names are `name` (filename, no folders, at most 255 UTF-8 bytes), `extension`
-(lowercase, no dot, at most 32 bytes), `size` (bytes, at most the import limit of 1 GiB), and
+(lowercase, no dot, at most 32 bytes), `size` (bytes; an import has no size limit), and
 `format` (the host-matched namespaced importer entry, such as `reader.convert`, at most 161
 bytes). File conditions accept `eq`, `in`, `all`, `any` and `not`, with the existing depth and
 node budgets. They work on visibility, enabled state, choices and conditional defaults,
@@ -510,10 +693,100 @@ with fields and Open disabled while it is pending. File conditions themselves ne
 Scripts, CLI and MCP continue to pass `path` and `options` directly and never call this file-aware
 schema hook. An explicit `dialog_hook` entry still runs its general field hook before importing.
 
+## Plugin workspaces
+
+An enabled plugin that declares [docked panels](#docked-panels) can also add up to two workspaces
+beside Design and Render by listing them in `runtime.ui.workspaces`. There is no separate
+capability: a workspace is a placement of the plugin's own panels, so it needs `ui@0.1` and
+nothing more. Plugins without `workspaces` keep their existing command, menu, ribbon and panel
+behaviour. A workspace's id is `plugin:<plugin-id>/<workspace-id>`; select it through
+the usual switcher or `ui.workspace {"workspace":"plugin:manufacture/cam"}`.
+The switcher shows the workspace's name and disables workspaces that do not apply to the current
+design kind (`part`, `assembly`, `sketch` or `drawing`).
+
+The workspaces are inert data in the manifest, listed with the panels when the plugin is
+installed, so reviewing them runs no plugin code. For example, this `runtime` declares a panel, a
+workspace that places it, a ribbon button and read-only enter and exit hooks:
+
+```json
+{
+  "module": "manufacture.wasm",
+  "entries": [
+    {"name": "pocket", "effect": "edit"},
+    {"name": "ws_enter", "effect": "read"},
+    {"name": "ws_exit", "effect": "read"}
+  ],
+  "commands": ["document.inspect", "solid.box"],
+  "ui": {
+    "ui_version": 1,
+    "panels": [{
+      "id": "operations",
+      "title": "Operations",
+      "zones": ["right", "bottom"],
+      "layout": {"root": 0, "nodes": [
+        {"widget": {"group": [1, 2]}},
+        {"widget": {"text": "Choose an operation."}},
+        {"widget": {"button": {"label": "Pocket", "icon": null, "entry": "pocket"}}}
+      ]}
+    }],
+    "workspaces": [{
+      "id": "cam",
+      "name": "Manufacture",
+      "icon": "ws_design",
+      "applies_to": ["part", "assembly"],
+      "ribbon": [{"name": "Machining", "groups": [{"name": "Operations", "entries": ["pocket"]}]}],
+      "panels": [["right", ["operations"]]],
+      "builtin_panels": ["browser"],
+      "on_enter": "ws_enter",
+      "on_exit": "ws_exit"
+    }]
+  }
+}
+```
+
+Names in ribbon groups refer to the plugin's declared command entries. The host invokes the same
+namespaced commands and input-schema forms as the Plugins menu. Workspace icons name the host's
+icon registry. A panel button or toolbar button `icon` may name either the host's icon registry
+or a relative `.svg` file inside the plugin's package (any value ending in `.svg`), checked with
+the same path, 64 KiB, 64-image, SVG subset and icon palette rules as `x-solidcraft-icon`; a
+missing or refused package icon is logged and left out so the button shows its label alone, and
+`plugin.check` reports it. The host supplies all drawing, theme colours, plugin badges and panel headers, and
+draws the panels with the same widgets as any docked panel. Workspace panel placements must
+respect each panel's allowed zones and place each panel only once. Each workspace has at most six
+ribbon tabs and 60 ribbon entries. `builtin_panels` names existing host panels to retain, such as
+`browser`; one the layout the user came from does not have is left out, and entering never fails for it.
+
+While a plugin workspace is shown it holds exactly the panels it places; the plugin's other
+panels open again in the built-in workspaces. Entering a workspace seeds its declared panel
+placements once. User rearrangements are remembered per workspace, and leaving restores the
+previous workspace's layout. On restart, the host workspace opens first while plugins are
+discovered; returning to the plugin restores its saved arrangement. Updating a plugin with
+registered workspace panels requires restarting SolidCraft before re-entry. No design-format
+default changes. Missing, disabled or unsupported plugins leave Design and Render available.
+
+`on_enter` and `on_exit` name optional `read` command entries. Their parameters contain
+`{"workspace":"cam"}` in this example, so the entry's `input_schema` must accept that object;
+a hook whose schema refuses it fails. Hooks are read-only: no folder is writable and no command
+that reaches files runs, whatever the grants. The only thing a hook may change is its own
+plugin's panels (`ui.set-data`, `show-panel`); the host adopts those updates when the hook
+finishes, if the design is still the one it started in. They run on a worker against a snapshot; the switch
+continues and failures appear in the status line and in Messages. Each hook receives at most one second, 1,000,000
+fuel and 32 MiB of memory, respecting lower package and user limits; an explicit stack request is
+capped at 256 KiB. Narrowing these budgets preserves the approval for the original manifest and
+component. Read hooks cannot call edit commands. The host adopts
+no computed design, camera, selection or undo history from a hook, on success or failure.
+A queued hook is dropped if its design is no longer active when it would start. Hook failures
+remain in Messages after leaving the workspace. A result from an earlier design does not replace
+the current design's status.
+
+This is the workspace portion of [RFC 0015](rfcs/0015-plugin-ui-workspaces.md). Design-changed
+listeners and viewport overlays remain follow-up work.
+
 ## Integration APIs
 
 Preferences and the Plugins menu share `plugin_install::start(app)` in
-`crates/ui-egui/src/plugin_install.rs`. It selects a zip, calls `plugin.install` with `dry_run: true`,
+`crates/ui-egui/src/plugin_install.rs`. The local path selects a zip, and the URL form supplies a
+repository (`owner/repo[@ref]` or a GitHub URL). Both call `plugin.install` with `dry_run: true`,
 draws the confirmation screen and submits `plugin.install` with the reviewed `approval` and `archive` hashes and selected `approve` object.
 Successful installation persists grants in desktop preferences and the shared grant store; successful
 removal and `plugin.revoke` delete them. `SolveApp::share_plugin_grants`, called once after the
@@ -528,7 +801,8 @@ then call `plugin_menu::open_entry(app, p, e)`, as the Plugins menu does. Unknow
 fallback rows because the Plugins menu already lists every entry.
 
 The shared dialog draws the entry's input schema and supplies the package's content approval hash when invoking
-`plugin.run`. An entry without fields receives `{}`. Slot clicks alone do not execute a plugin.
+`plugin.run`. An entry without fields receives `{}`. Slot clicks alone do not execute a plugin,
+except an entry that [skips its dialog](#buttons-that-run-without-a-dialog), which runs on the click.
 Installing, enabling or discovering a plugin never runs an entry. Installation grants do not replace
 execution consent or the manifest-and-component identity checked by `plugin.run`.
 
@@ -561,7 +835,7 @@ themselves; to show words instead, list the options as `oneOf`, each `{"const": 
 
 ### Headings, folding sections, units and help links
 
-A long dialog can be grouped and explained with four annotations. They change only how the dialog
+A long dialog can be grouped and explained with five annotations. They change only how the dialog
 is drawn: input checks, tool schemas and the values the plugin receives stay the same.
 
 ```json
@@ -570,7 +844,8 @@ is drawn: input checks, tool schemas and the values the plugin receives stay the
     "units": {"type": "string", "enum": ["mm", "in"], "default": "mm", "x-solidcraft-section": "Carcass"},
     "width": {"type": "number", "title": "Width", "default": 600, "x-solidcraft-unit-from": "units",
               "x-solidcraft-help": "https://example.com/woodwork/width"},
-    "drawers": {"type": "integer", "title": "Drawers", "default": 2, "x-solidcraft-section": "Drawers"}
+    "drawers": {"type": "integer", "title": "Drawers", "default": 2, "x-solidcraft-section": "Drawers",
+                "x-solidcraft-section-open": false}
   }}
 ```
 
@@ -578,18 +853,33 @@ is drawn: input checks, tool schemas and the values the plugin receives stay the
   The heading belongs to its field, so it hides when a condition hides that field. Headings follow
   the dialog's field order, so use them with `"x-solidcraft-field-order": "declared"`.
 - `"x-solidcraft-sections": "collapsible"` on the root lets each heading fold away the fields under
-  it, down to the next heading or divider. Sections start open each time the dialog
-  opens. Folded fields keep their values and are still sent. A folded field with an error is
-  still drawn.
+  it, down to the next heading or divider. Sections start open each time the dialog opens unless
+  their heading field sets `"x-solidcraft-section-open": false`. Folded fields keep their values and
+  are still sent. A folded field with an error is still drawn.
+- `x-solidcraft-section-open` on a field with a non-empty `x-solidcraft-section` when
+  `"x-solidcraft-sections": "collapsible"` is set controls whether that section starts open (`true`,
+  the default) or folded (`false`) each time the dialog opens.
 - `x-solidcraft-unit-from` on a number field names a string choice in the same schema. The
   choice's current value (for example `mm` or `in`) is drawn after the number instead of `unit`.
+- A number field whose `unit` is `"mm"` (without `x-solidcraft-unit-from`) is a length, drawn as
+  the built-in tools draw theirs: in the design's units, and it takes typed arithmetic and units
+  (`2*3`, `1/4 in`). The plugin still gets millimetres.
 - `x-solidcraft-help` on a field adds a "More about this field" link under it, opening the page
   in the browser. It must be an https URL with a domain name (not an IP address), and nothing opens
   until the link is clicked.
 
 The manifest is refused when a heading is not text or is longer than 80 characters, when
-`x-solidcraft-sections` is anything but `"collapsible"`, when `x-solidcraft-unit-from` is not on a
-number field naming another field that is a string choice, or when a help link is not an https URL with a domain name.
+`x-solidcraft-sections` is anything but `"collapsible"`, when `x-solidcraft-section-open` is not a
+boolean or is not on a non-empty `x-solidcraft-section` field of a collapsible schema, when
+`x-solidcraft-unit-from` is not on a number field naming another field that is a string choice, or
+when a help link is not an https URL with a domain name.
+
+### Command button label
+
+A command entry can set `"x-solidcraft-submit-label": "Create Sign"` on the root
+`input_schema` object to label its dialog's Run button. Use a single line of
+1 to 60 characters. Omit the annotation to use the translated **Run** label.
+Specialised file and Apply buttons keep their own labels.
 
 ### Font fields
 
@@ -610,6 +900,11 @@ The annotation must be `true` on a string property. It is a dialog hint: over MC
 value is still an ordinary string, and input checking accepts unknown names. The operation that
 uses the font reports an unknown font as usual. Other declared string constraints still apply.
 Use an ordinary `enum` or `oneOf` dropdown for a fixed list of names.
+
+With **Preview** on, the viewport uses the font highlighted with Up/Down
+while the picker stays open. Enter or a click accepts the font into the
+form. Escape dismisses the picker and restores the previous preview.
+The final button runs the command with the accepted font.
 
 ### Edit a stored operation through its normal form
 
@@ -729,8 +1024,8 @@ root, such as `"parts/bracket.bin"`, never the absolute path from the options. N
 These grants do not widen `source`, `files`, host commands, other entries or another invocation.
 Absolute paths, parent traversal, hidden descendants, symbolic links and Windows device paths are
 refused. The approved root itself may have hidden ancestors. There are at most 32 annotated fields;
-reads share the import's 1 GiB total byte and 4,096-file budgets with `source`, as well as its
-cancellation, call and runtime limits. Command entries use the same folder byte/file limits and
+reads share the import's 4,096-file budget with `source`, as well as its cancellation and runtime
+limits; like `source`, they have no byte limit. Command entries use the same folder file limit and
 retain their command call limits.
 
 The annotation is supported only on top-level string properties with `"format": "directory"`.
@@ -756,7 +1051,7 @@ with its own `default` or `description`:
 
 The app inlines every `$ref` once, when it loads the manifest, so dialogs, tools, conditions and
 input checks see the full field. Only these local names are followed. An unknown name, a definition
-that refers back to itself, or nesting too deep to expand refuses the manifest. The 64 KiB cap
+that refers back to itself, or nesting too deep to expand refuses the manifest. The 128 KiB cap
 applies to `plugin.json` as written.
 
 ### Conditional fields, choices and defaults
@@ -896,10 +1191,12 @@ A reply maps existing property names to patches, for example:
 
 Only `visible`, `enabled`, `choices`, `default`, `value` and `hint` are accepted. Choices must be
 an ordered subset of that property's own `oneOf` constants, satisfying declarative option
-conditions. The hook cannot add properties, change types, enable or reveal a declaratively
+conditions, except on a listed string (below). The hook cannot add properties, change types, enable or reveal a declaratively
 unavailable field, or bypass the input schema. A malformed reply is ignored **whole** with a
 warning. Defaults and values must satisfy the field schema and the narrowed choices. Hints are
-at most 1024 bytes of printable text; input and reply are at most 1 MiB each.
+at most 1024 bytes of printable text; input and reply are at most 1 MiB each. A hint is drawn as
+a muted line under its field while the reply stands, and goes with a reply that leaves it out;
+the property's `description` stays the field's tooltip.
 
 Declarative conditions run first, then the validated patch, then the same input check used by
 programmatic calls. The hook never edits: it runs as a read entry, with no edit command or file
@@ -920,6 +1217,59 @@ checked after the hook. Defaults fill omitted keys; supplied values are preserve
 choices fails with `invalid_input` naming `params.<field>`. An exhausted time/fuel budget returns
 a typed `exhausted` error, and the entry does not run. Programmatic calls never open a dialog.
 
+#### Start a settings dialog from saved data
+
+No extra storage binding is needed. A command entry can save, for example,
+`{"teeth":24}` with `storage.set {"document":{"teeth":24}}`. On the next opening,
+its dialog hook can call `storage.get {}`, read `document.teeth`, and return
+`{"width":{"default":24}}` for a numeric `width` field. Declare `storage@0.1`,
+`dialog@0.1`, a `runtime.data_format`, and `storage.get` in `runtime.commands`,
+and opt the entry into `dialog_hook`. Declare `storage.set` too if an edit entry saves
+these settings. The hook itself cannot save them.
+
+Return an empty patch when no saved setting exists, so the manifest's defaults still
+apply. Validate the saved value against the current field schema before suggesting it;
+old settings may no longer be valid. Use `default` for a suggestion: a user-edited field
+keeps its value. The hook can run again as other fields change, so do not assume it runs
+only once on opening.
+
+For settings that follow the user between designs, use the existing
+[`user-storage@0.1` interface](#per-user-settings-user-storage01) instead. This requires
+its existing capability, with no new file access or storage location.
+
+#### Choices the hook lists
+
+Some choices come from the user's own data: the tools of a tool library, saved presets, the parts
+of a catalogue. Mark a string property with `"x-solidcraft-choices": "hook"` and the entry's hook
+lists them, each with the title the dropdown shows:
+
+```json
+"tool": {"type": "string", "title": "Tool", "x-solidcraft-choices": "hook"}
+```
+
+```json
+{"tool": {"choices": [{"const": "T2", "title": "T2 1/4 in end mill"},
+                      {"const": "T8", "title": "T8 60° V-bit"}], "default": "T2"}}
+```
+
+- **What it is.** The annotation is `"hook"` on a plain `string` property: one that declares no
+  `enum`, `oneOf` or `format`, no `x-solidcraft-font` and no `x-solidcraft-grant`, since a dropdown
+  of titles must not hide a folder the user grants or replace the font picker. Anything else is
+  refused at install. The value stays a plain string, so scripts, MCP
+  tools and `plugin.run` send it as before, and the tool schema doesn't change.
+- **What the hook lists.** Up to 256 choices, each `{"const": value, "title": shown}` or a bare
+  string (shown as it is). Each value must fit the property (`minLength`, `maxLength`) and appear
+  once; a title is printable text of at most 256 characters. A list that breaks these is ignored
+  whole, as any malformed reply is.
+- **What the dialog shows.** While the hook's reply lists choices, the field is a dropdown of their
+  titles, and choosing one sets the value to its `const`. A value the list doesn't offer (typed
+  before the reply, or remembered) stays shown first until another is chosen, and Run checks it
+  as below. A listed empty value (`{"const": "", "title": "None"}`) is sent as `""` when chosen.
+  Until the hook replies, or when it lists none, the field is a text box, and the hook's `default`
+  or `value` for it may be any string.
+- **What Run checks.** As with narrowed choices: a value outside the list fails with
+  `invalid_input` naming `params.<field>`. With no list, the field takes any string.
+
 ### Selection fields
 
 A field can take geometry picked in the viewport, with the same pick control as Extrude's
@@ -936,8 +1286,12 @@ key is the argument the plugin receives. The design follows the
 ```
 
 - **What it takes.** `accept` lists one or more of `profile`, `edge`, `face`, `body`,
-  `sketch_point` and `sketch_curve`. Sketch points and curves are picked with their sketch, because
-  ids repeat from one sketch to the next. A profile field takes profiles from any number of
+  `sketch_point`, `sketch_curve` and `vertex`. Sketch points and curves are picked with their sketch, because
+  ids repeat from one sketch to the next. A `vertex` field takes a body's vertices, the snap
+  points that hovering an edge or a face wakes (a hole's centre, an edge's middle and ends, a
+  face's centre), the design's origin and the snap points of a sketch curve (its middle, ends and
+  centre), so a plugin can take a run of points clicked on the model, such as the corners
+  of a route. A component's origin is not taken there; with the dialog's Preview the result follows each click. A profile field takes profiles from any number of
   sketches; the plugin decides what it accepts. The annotation has exactly `version` (1) and `accept`.
   An unknown version or category, or any other keyword on the property (`uniqueItems`, a detailed
   `items` schema), leaves Run off with the note to run the entry from the agent or the CLI.
@@ -950,7 +1304,10 @@ key is the argument the plugin receives. The design follows the
   `{"type": "face", ...}`, `{"type": "body", "name": "Body1"}`,
   `{"type": "profile", "sketch": 2, "index": 0}`,
   `{"type": "external_sketch_point", "sketch": 2, "id": "p3"}` and
-  `{"type": "external_sketch_curve", "sketch": 2, "id": "c1"}`, in pick order. `items`, if given,
+  `{"type": "external_sketch_curve", "sketch": 2, "id": "c1"}` and
+  `{"type": "vertex", "body": "Body1", "point": [x, y, z]}` (the world point; a snap point's
+  `body` is the one it was woken on; a point on no body, such as the origin or a sketch line's
+  middle, has `"body": ""`), in pick order. `items`, if given,
   is only `{"type": "object"}`.
 - **Reserved lists.** Without the annotation, `bodies` and `body_ids` take bodies and send their
   names (`items` may be `{"type": "string"}`), and `selection`, `target` and `targets` take edges,
@@ -966,7 +1323,9 @@ key is the argument the plugin receives. The design follows the
   the view or changing the selection does not. Picking runs no plugin code; Run sends the picks
   through the same `plugin.run` request. Programs calling `plugin.run` pass the same references
   themselves; nothing fills them from the selection. Populated forms for editing stored operations
-  retain stale picks and validate them beside their fields, so they can be corrected.
+  retain stale picks and validate them beside their fields, so they can be corrected. A vertex
+  pick is the exception: it keeps the world point it was picked at, and the check only asks that
+  its body is still there (or that it names none), so a corner that has moved since is not seen.
 
 ### Seating a custom fastener
 
@@ -998,7 +1357,7 @@ relative path to an `.svg` file inside the package:
   (the check the built-in icons pass, see `crates/look/icons/design/tools/lint_icons.py`).
   `viewBox="0 0 64 64"`; absolute `M L C Q A Z` paths, circles, groups with a clip or opacity,
   masks and clip paths. Every colour is one of the icon palette's role colours
-  (`crates/look/icons/design/palette.toml`, the `source` values) or `currentColor`, so the image
+  (`crates/color/inputs/palette.toml`, the `source` values) or `currentColor`, so the image
   follows the light and dark themes, the accent and the colour-vision setting as the app's icons do.
   Text, raster images, `<use>`, links, scripts, styles and any other element or colour are refused.
 - The path uses forward slashes and plain names (letters, digits, `.`, `_`, `-`), ends in `.svg`
@@ -1037,7 +1396,7 @@ or link, nothing fetched from the network, `.png`, `.jpg` or `.jpeg`, colours ke
 with bigger limits: at most **512 KiB** and **1024 × 1024** decoded pixels. The host keeps each
 picture at most 512 pixels on a side, decodes each distinct file once when it loads the package,
 and caches its texture. The choice list shows the picture as a thumbnail beside the option, and a
-larger one of the highlighted option (the chosen one when none is highlighted). If an option names
+larger one of the highlighted option (the chosen one when none is highlighted). While a search is typed in the grid the larger picture steps aside, so the matching tiles show right under the search box, and the search box says just "Search" (for swatches alone it reads "Search finishes"). A grid tile shows up to two lines of the option's title; a longer title keeps its start and its end ("Vanne à bille FIP VEEIV … d32"). If an option names
 both, the picture is used, and if that picture is missing or refused, the swatch. A package may name at most 256 distinct swatches and pictures together.
 Decoded swatches and pictures share a budget of 128 MiB per package. When the total would exceed it, the host omits that entry, every later swatch and picture, and records a warning.
 A missing, corrupt, wrongly typed or oversized picture is omitted with a warning in `plugin check`
@@ -1064,14 +1423,23 @@ An ordinary plugin form has a **Preview** box, on when it opens; with it off, no
 A populated form for editing a stored operation starts with Preview off and retains stale picks
 for field validation. Nothing runs until Apply or an explicit Preview request.
 
-- The preview is a dry run of the same `plugin.run`: the plugin's code is unchanged and declares
-  nothing new. It runs on a scratch session that is thrown away, so the design, the undo history
-  and the selection never change. The run has none of the plugin's folder or command-group grants,
-  so it reads and writes no file and reaches nothing past the design; a plugin that needs them
-  shows "Preview:" with the refusal under its fields, and Run still runs it with its grants.
-- It runs again only when the parameters or the design change, under the plugin's own fuel,
-  memory and deadline limits, off the window's thread. A run left behind by newer inputs is
-  dropped.
+- The preview is a dry run of the same `plugin.run`: the plugin's code is unchanged. It runs on
+  a scratch session that is thrown away, so the design, the undo history and the selection never
+  change. The run has none of the plugin's folder or command-group grants, so it reads and writes
+  no file and reaches nothing past the design. Run still runs it with its grants.
+- A preview that fails shows "Preview:" and the run's error at the top of the dialog, above the
+  fields, in the error colour: the plugin's own refusal ("doors must be 0, 1 or 2") or a missing
+  grant. The error belongs to the current inputs, and it goes when they change.
+- The entry can tell that it runs as a preview: the command `plugin.preview` answers
+  `{"preview": true}` there and `{"preview": false}` in a run whose result is kept. List it in
+  `runtime.commands` like any other command; it needs no command group. An entry that builds a
+  lot of geometry can then leave out detail the preview does not need, such as small holes or
+  hardware models, and preview in a fraction of the time. A script tries that path with
+  `plugin.run`'s `preview: true`.
+- It runs again only when the parameters or the design change, once they have stood unchanged
+  for about 300 ms, under the plugin's own fuel, memory and deadline limits, off the window's
+  thread. A run left behind by newer inputs is cancelled at the plugin's next host call (as a
+  long job's Cancel stops it): the current inputs do not wait for it.
 - When the first successful preview is drawn, the app applies that run's last view command once
   if it is `view.fit` or `view.home`. Fit includes previewed sketch geometry when there are no
   bodies; even an empty result consumes this first-preview action. Later field changes leave the
@@ -1080,6 +1448,12 @@ for field validation. Nothing runs until Apply or an explicit Preview request.
 - The most recently opened dialog on the design is previewed (the one picking in the viewport,
   when one is). While a native tool is open, its own preview is the one shown. Read entries, long jobs and
   importers are not previewed.
+- An entry whose result is not in the design, such as one that saves a setting to a file in a
+  folder it has a write grant for, can leave the box out. It sets `"x-solidcraft-preview": false`
+  on its root `input_schema`, beside `x-solidcraft-field-order`. Its dialog then has no
+  **Preview** box and runs nothing until Run, as a job's dialog does. `false` is the only valid
+  value. Scripts are unaffected: `plugin.run`'s `preview: true` still runs a preview when a script
+  asks for one.
 
 ## Long jobs
 
@@ -1089,10 +1463,12 @@ A command entry that takes a while, such as computing a toolpath, declares `"job
 "entries": [{"name": "pocket", "job": true, "input_schema": {"type": "object", "properties": {}}}]
 ```
 
-- **Time.** A job runs for up to ten minutes, a fixed limit. The runtime's
-  `deadline_ms` (at most 30 seconds) still applies to the plugin's other entries. Fuel and memory
-  limits are the same as for any entry. Each job has a limit of 1,048,576 host calls, including
-  progress reports.
+- **Time.** A job runs for up to ten minutes, a fixed limit. Like every entry's deadline, the ten
+  minutes count only the time the plugin's own code runs, not the time the app spends answering
+  its host calls. The runtime's `deadline_ms` (at most 30 seconds unless a user raises it in
+  Preferences > Plugins) still applies to the plugin's other entries. Fuel and memory limits are
+  the same as for any entry. Each job has at least 1,048,576 host calls, including progress
+  reports; a `host_calls` the plugin asks for above that, within the user's ceiling, is honoured.
 - **Where it shows.** Every plugin run started from its dialog or by an agent runs on a worker and
   is a row in the operations panel at the bottom right of the view, named for the plugin and the
   entry ("Gears: Pocket"). The step the plugin reports with `control.progress(fraction, message)`
@@ -1105,8 +1481,8 @@ A command entry that takes a while, such as computing a toolpath, declares `"job
   history as they were. A run whose design changed while it computed is not kept either.
   Cancelling does not undo files the run already wrote, such as an export.
 - A job's dialog has no **Preview** box: a preview would run the whole job on every change.
-- An importer already runs this way (its deadline is up to ten minutes), so only a command is
-  declared a job.
+- An importer already runs this way (with no time limit at all: see Importers), so only a command
+  is declared a job.
 
 ## Versions
 
@@ -1190,6 +1566,23 @@ for `host@0.1` optionally when its component does not import the query. The boun
 at most 32 strings and reports API availability only; it does not approve file access, command
 groups, input folders or increased memory, run commands, or open dialogs.
 
+Plugins can read their effective sandbox budgets through the separate additive import
+`craft:host/limits@0.1.0`, declared in `crates/craft-plugin/wit-host/plugin.wit`.
+Declare required `host@0.1` when importing this interface. Its read-only `get()` returns
+`execution-limits`: `fuel` (total allowed fuel), `memory-bytes` (allowed linear memory),
+`fuel-left` (remaining fuel), and `deadline-ms` (remaining guest execution time in milliseconds).
+The values reflect the effective manifest budgets after host ceilings and installation approval,
+including smaller hook budgets and the fixed deadline for long jobs. An import the user started
+has no fuel or time limit, so it reads `fuel` and `deadline-ms` as the largest `u64` (and
+`fuel-left` as nearly that) and `memory-bytes` as 4 GiB: an importer that checks a file's size against its budget
+should read it here rather than assume its manifest's. Host calls do not consume guest execution
+time. The query uses one host call and does not raise any limit.
+
+This interface is linked alongside both plugin WIT versions; existing imports and worlds stay
+unchanged. Older guests need no rebuild. A guest importing limits requires a host release that
+provides it; use `min_host_version` to declare that minimum. Listing `host@0.1` as optional does
+not make a static limits import optional.
+
 An optional manifest capability cannot make a static WIT import optional. A component that
 unconditionally imports an interface absent from a host cannot load there, even if that
 capability is listed as optional. Keep unavailable interfaces out of such a component's imports,
@@ -1253,6 +1646,9 @@ For example, `runtime.ui` can declare a job table whose row action runs the entr
 
 Every action names an entry in `runtime.entries`. Buttons, toolbar items, list selection,
 table selection or editing, and form changes invoke ordinary `<plugin>.<entry>` commands.
+An entry that a panel names stays out of the **Plugins** menu and the Model tab's **Plugins**
+group, unless it also declares a `menu` or `ribbon` slot
+(see [Menu and ribbon entries](#menu-and-ribbon-entries)).
 Panel clicks put the event in the host command envelope's `ui_event` field and pass the same
 event as the entry's `params`. `ui-provider.on-event` receives the typed event in the same
 transaction. For the table above, the event is
@@ -1261,6 +1657,32 @@ An MCP caller uses `execute` with the same `<plugin>.<entry>` command and an env
 `approval`, `params` and `ui_event`. Ordinary entry parameters, including fields named `panel`
 and `event`, remain entry data and do not invoke `ui-provider.on-event`. Programmatic calls open
 no forms.
+
+Buttons, including items in a `toolbar`, accept an optional `enabled` property:
+
+```json
+{"widget": {"toolbar": [
+  {"label": "Edit", "icon": null, "entry": "edit", "enabled": {"bind": "/picked"}}
+]}}
+```
+
+Omitting `enabled` keeps the button enabled. A literal `true` or `false` sets its state directly.
+A binding reads a boolean from the panel's data, just like a `controls` flag property:
+set `/picked` to `flag(true)` when a row is picked and `flag(false)` when the selection clears.
+A missing or non-boolean bound value disables the button, as does an invalid binding path.
+The host draws disabled buttons with the UI kit's disabled style; clicking one runs no entry.
+For typed declarations with `enabled`, target `panel-plugin-v2` (or `panel-dialog-plugin-v2`
+for dialog hooks). These worlds use the additive `ui-v2` interface and `ui-provider-v2` export
+within `craft:plugin@0.2`; they do not change the package version. The WIT field is
+`option<bindable-bool>`, whose cases are `literal(bool)` and `bind(string)`.
+Return matching declarations from `ui-provider-v2.describe`. The original `ui`, `ui-provider`
+and panel worlds remain unchanged, so existing compiled plugins keep working.
+Set `min_host_version` to a release that supports these interfaces and `enabled`:
+older hosts refuse unknown button fields or interfaces.
+
+A button's event carries in `row` the selection of the table or item list the user picked in last;
+tables with `select: "none"` leave it alone, and with nothing picked there is no `row`. A
+multi-select table sends its picked row ids joined with commas.
 
 The component updates cells with `ui.set-data`, for example `/jobs/0/id` = `text("op1")` and
 `/jobs/0/name` = `text("Pocket")`. Values are typed scalars, with lengths in mm and angles in
@@ -1273,14 +1695,175 @@ with an empty set; `show-panel` requests visibility in the current workspace. Ca
 `show-panel(true)` again reopens a panel the user closed. Closing a panel keeps the other
 workspaces' placements and does not cancel a command already running.
 
+A panel with nothing to show until one of the plugin's commands runs can declare
+`"initially_visible": false`. It then stays out of the dock until the plugin calls
+`show-panel(id, true)`. A plugin workspace that places such a panel remembers its place but
+keeps it closed until then. Without the key a panel is docked as soon as the plugin loads.
+
+A panel with little content, such as a button row over a short table, can declare the height it
+opens at: `"default_height": 160`, in points. The host uses it when it first docks the panel, at
+the bottom or in a side column. A height below one control row opens at one control row, and a
+height above 1200 opens at 1200. The value must be a positive number, or the manifest is refused.
+Once the user resizes the panel, their height wins. Without the key a panel opens 320 points tall.
+Changing the height keeps the panel's remembered placement.
+
 The phase 2 host draws groups, tabs, splits, forms, buttons, toolbars, lists, tables, text,
 progress and empty states. Trees, charts and newer widget versions show a placeholder.
+A panel can keep its layout in a separate JSON file in the package:
+`"layout": {"file": "layouts/operations.json"}`. The file contains the same
+`{"root": 0, "nodes": [...]}` object as an inline layout. Inline layouts keep working.
+Workspace panels use these same declarations, so they can use layout files too.
+Paths follow the icon package rules: relative paths with forward slashes, plain names,
+no `.` or `..` components, no links, at most 128 characters, ending in `.json`.
+The host reads and validates files when it loads the manifest, before install review,
+dialogs or the runtime `describe` comparison. Missing, unreadable, oversized or invalid
+files refuse the manifest with a message naming the file. Each file is at most 256 KiB;
+all distinct layout files together are at most 1 MiB, separate from plugin.json's 128 KiB cap.
+
 Panels are transient view state, cleared when a design closes or the plugin is disabled.
 The host remembers placement by plugin id, panel id and dock zones. Code and data updates keep
 that placement. Changing the allowed zones or initial zone opens a new section in a legal dock.
 Limits are eight panels per plugin, 512 widgets per layout, 1 MiB of data per panel and 100,000
 rows. The widget count includes every layout node, toolbar button, form field and table column.
-Lists and tables scroll virtually.
+Lists and tables scroll virtually. A list or table leaves room for the controls laid out after it
+in its group or vertical split and scrolls in the height that is left, so a button below a long
+table stays in the panel. It keeps at least four rows, so a panel too short for four rows and the
+controls after it can still hide them.
+
+Events run one at a time, in the order they happen. While a `change` waits and nothing else is
+queued after it, a newer `change` of the same field replaces it, so quick changes can skip the
+values in between and the plugin runs for the latest one. A run that has started is not stopped,
+and `press`, `select` and `edit` events are never replaced.
+
+When a run of the plugin fails, or the host stops it (a fuel, memory or time limit, a refused
+permission, a trap), each of the plugin's panels shows the reason in a banner at the top, with
+**Copy** and a close (×). The banner goes when the user closes it or when a run of the plugin
+succeeds. On its next run the plugin can read that failure itself: the command
+`plugin.last_failure` answers `{"failure": {"entry", "at_ms", "message"}}`, or
+`{"failure": null}` when there is none. List it in `runtime.commands`; it needs no command group.
+The host keeps one failure per plugin, in memory only, and forgets it when the app closes.
+
+### Panels from the UI kit's own controls (preview)
+
+With `"ui_version": 2`, a layout node may be a `controls` widget: a tree of the app's own UI kit
+controls, drawn by the same functions as the built-in panels. The design is in
+[design/plugin-ui.md](design/plugin-ui.md), and every control with its props is listed in
+[crates/ui-kit/plugin-ui/controls.md](../crates/ui-kit/plugin-ui/controls.md), generated from the kit.
+
+```json
+{"widget": {"controls": {"root":
+  {"control": "column", "id": "setup", "children": [
+    {"control": "checkbox", "id": "coolant", "label": "Coolant", "value": {"bind": "/coolant"}, "on_change": "set-coolant"},
+    {"control": "button", "id": "post", "label": "Post", "tone": "primary", "on_press": "post"}
+  ]}
+}}}
+```
+
+For now a `controls` layout is declared in `plugin.json` only: the WIT `ui` records have no
+`controls` case yet, so a component's `ui-provider.describe` can't return one. Each node has a
+`control` and an `id` that is unique in the panel. A prop is a flag, a number,
+text or `{"bind": "/path"}` into the panel's data. `on_press` and `on_change` name entries in
+`runtime.entries` (entry names use dashes, like `set-coolant`); the event's `path` is the node's id, and a change carries the new value. A tree
+naming a control or prop the app doesn't have draws the "needs a newer SolidCraft" placeholder.
+Rust plugins can build the tree with the generated `panel!` macro in
+[crates/ui-kit/plugin-ui/solidcraft_ui.rs](../crates/ui-kit/plugin-ui/solidcraft_ui.rs). Up to 512 nodes and
+16 levels.
+
+## Live screens on a face
+
+A plugin with the `screen@0.1` capability draws pictures frame by frame, and SolidCraft shows them
+on a face of the model: a game on the screen of a modelled arcade cabinet, a gauge on a panel. The
+component targets the WIT world `screen-plugin`. It exports `screen-provider` (`start` once, then
+`tick` with what the user did since the last tick, returning a frame) and imports only `log` and
+`source`. It runs no app commands and reads no files except the one the user picks for it.
+
+```json
+{
+  "id": "arcade",
+  "name": "Arcade",
+  "version": "0.1.0",
+  "capabilities": ["screen@0.1"],
+  "runtime": {
+    "module": "arcade.wasm",
+    "entries": [],
+    "commands": [],
+    "screen": {"title": "Play Arcade", "width": 320, "height": 200, "aspect": [4, 3], "rate_hz": 35,
+               "file": {"label": "Level file", "extensions": ["lvl"]}},
+    "limits": {"fuel": 4000000000, "memory_mib": 256, "deadline_ms": 30000}
+  }
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `title` | The menu text, in the plugin's words: Plugins › *name* › *title* on Face. |
+| `width`, `height` | The largest frame, 1 to 1024 pixels a side. A frame is RGBA, 4 bytes a pixel, rows top to bottom, passed as bytes. |
+| `aspect` | The shape it is shown at, when its pixels are not square. Default: the frame's shape. |
+| `rate_hz` | Ticks a second, 1 to 60. |
+| `file` | Optional: a file the user may pick (*title* on Face with *label*…). The plugin reads it with `source.read("", offset, len)`; without one, `start` gets none and the plugin uses its own data. |
+
+- **Where it shows.** Select one face and choose *title* on Face (the plugin's button in the Model
+  tab's Plugins group, or the Plugins menu). The face is kept with the design by
+  its persistent name (`plugin.screen`, an undoable edit), so it is found again after edits and when
+  the design opens; `plugin.screens` lists each screen and whether its face is still there. The
+  picture is upright (its top towards +Z, or +Y on a face that looks up or down), in its own shape on
+  the face's bounds, and shows in the 3D view and the Render workspace. On a curved face the picture
+  is laid out square to the face's normal at its middle and carried onto the face, so it follows
+  the curve (a slightly curved tube screen, a drum).
+- **Keys.** While the screen runs it has the keys: every key goes to it (named like the web's
+  `KeyboardEvent.code`), so app shortcuts wait. Escape, or a click in the view, gives them back and
+  pauses it; *title* on Face goes on. Stop *title* stops it and forgets its face.
+- **Agents.** `plugin.screen` marks the face, and `plugin.screen_run` with `play`, `pause` or
+  `stop` does what the menu does, so an agent can start a screen without a click.
+- **Never in the way.** The plugin runs on a worker thread of its own, never on the window's; the
+  view shows the last frame it finished. It is paused while its face isn't drawn (another
+  workspace, the window minimised) and while it doesn't have the keys.
+- **Budgets.** Each `start` and `tick` gets the manifest's fuel. `start` has the manifest's
+  deadline; a tick has at most 250 ms. Memory is the manifest's for the whole run. A screen that
+  traps or runs out stops, and the status bar says why. Its component may be up to 64 MiB, so it
+  can carry its own data.
+
+### A screen's shader
+
+A screen can put its frames through one of the plugin's shaders before they are shown: a CRT
+tube's scanlines, a gauge's glow, a colour grade. Add a shader with `"kind": "screen"` (needs
+`shaders@0.2`, see [plugin-shaders.md](plugin-shaders.md#screens)) and name it in the screen:
+
+```json
+"capabilities": ["screen@0.1", "shaders@0.2"],
+"shaders": [{"id": "crt", "name": "CRT", "kind": "screen", "source": "crt.wgsl", "animated": true,
+             "settings": [{"id": "scanlines", "name": "Scanlines", "min": 0, "max": 1, "default": 0.45}]}],
+"runtime": { ..., "screen": {"title": "Play Arcade", "width": 320, "height": 200, "rate_hz": 35,
+                             "shader": "crt", "scale": 3} }
+```
+
+`scale` (1 to 8, default 1) makes the shader's picture that many times the frame's size, at most
+1024 pixels a side, so the effect can be finer than the frame's pixels: a 320 x 200 frame at 3 is a
+960 x 600 picture. The shader draws each new frame on the graphics card, and once a step at the
+screen's rate while it is animated. Its settings are sliders on the plugin's card in Preferences ›
+Plugins. A shader the graphics card refuses leaves the frames as they are, and the status bar says
+why.
+
+A screen can also be drawn by its shader alone, with no runtime and no frames: an animated
+pattern, a clock face, a test card. Declare `screen` at the top of the manifest instead of in a
+runtime; `width` and `height` are then the shader's picture, and `rate_hz` how often it is drawn:
+
+```json
+{
+  "id": "plasma",
+  "name": "Plasma",
+  "version": "1.0.0",
+  "capabilities": ["screen@0.1", "shaders@0.2"],
+  "shaders": [{"id": "plasma", "name": "Plasma", "kind": "screen", "source": "plasma.wgsl", "animated": true}],
+  "screen": {"title": "Plasma", "width": 320, "height": 240, "rate_hz": 30, "shader": "plasma"}
+}
+```
+
+Such a screen takes no keys and runs no plugin code; it is the example in
+[docs/plugin-examples/plasma](plugin-examples/plasma).
+
+A ray-traced render in the Render workspace (CPU or GPU ray tracing) shows each running screen's
+picture as it is when the render starts, as the colour of a thin sheet on its face.
 
 ## Commands and permissions
 
@@ -1289,11 +1872,15 @@ past the open design are grouped (`file`, `doc`, `app`, `plugin`) and refused un
 manifest asks for the group in `permissions.command_groups` and the user grants it.
 File access requires approved folder grants. The reserved `net` permission is
 refused with a typed error. Traps, missing permissions, failed commands, limits
-and invalid manifest fields return structured errors (see Errors below). Phase 2 adds importers
+and invalid manifest fields return structured errors (see Errors below). A command's own error
+(`command-failed`: a body that is not there, a shell too thick for its part) comes back from
+`commands.run` and the run goes on, so a plugin can try something and do something else when it
+is refused. A missing permission, a limit, a cancel, or a command that fails because a path
+outside the granted folders was refused ends the run, even when the plugin handles the error. Phase 2 adds importers
 and exporters (below) and the author tools (`plugin check` and `plugin test`, below); browser
 execution follows.
 
-A `file` or `doc` command names a file in a granted folder by the grant's name, the `name` the manifest gives that folder in `runtime.permissions.files`: `grant:<name>/<path>` (for example `{"path": "grant:exports/part.step"}`), so a plugin never needs the folder's absolute path. After the name come plain names only (no `..`, `.`, root or drive). A name the command may not use is refused before it runs; any command but an input reader such as `file.insert_step` needs a folder granted for reading and writing. Replies name the file by its full path.
+A `file` or `doc` command names a file in a granted folder by the grant's name, the `name` the manifest gives that folder in `runtime.permissions.files`: `grant:<name>/<path>` (for example `{"path": "grant:exports/part.step"}`), so a plugin never needs the folder's absolute path. After the name come plain names only (no `..`, `.`, root or drive). A name the command may not use is refused before it runs; any command but an input reader such as `file.insert_step`, `drawing.image.add`, `drawing.title_block.logo`, `drawing.template.import`, `drawing.open_file`, or `drawing.create` / `drawing.template.apply` with a template file needs a folder granted for reading and writing. An input reader never writes in a folder granted for reading only: `file.insert_step` with `split_to_files` writes its `.sc` files only to a folder granted for writing, and `drawing.template.import` reads its SVG from a read-only grant while writing its template only to a writable grant; writing to a read-only folder is refused, naming the folder that needs write access. `drawing.create` and `drawing.template.apply` need the `file` group only when given an external template or source file (not for blank or built-in templates). Replies name the file by its full path. Note that a failed host command rolls back the active transaction and ends the run.
 
 With `doc` granted, `doc.info` tells a plugin which design it runs on: `path` (null until first
 saved), `read_only`, `unsaved`, `disk` (`{len, modified_ns}`, `modified_ns` a decimal string) and
@@ -1464,24 +2051,28 @@ values always take precedence. Automated imports therefore do not depend on earl
   the `input_folder` permission. The install review shows it and Install approves it, stored with
   the plugin's other grants for that exact package; a plugin copied in by hand, or one whose grant
   is for another package, reads only the file itself. Hidden names, links and paths
-  outside the folder are refused; an import reads at most 1 GiB and writes a design of at most 256 MiB.
+  outside the folder are refused. An import reads and writes without a byte limit: a design as large
+  as the file the user chose needs.
 - **Checking the result** (capability `evaluate@0.2`, beside `formats@0.2`). A converter that
   rebuilds a design's history can check it the way it would with the app's command line: it stages
-  a design file it made with `evaluate.stage` (1 MiB per call, 256 MiB in all), and `evaluate.run`
+  a design file it made with `evaluate.stage` (1 MiB per call, no limit in all), and `evaluate.run`
   opens that design in a private session, apart from every open design and every file, and runs one
   of `document.inspect`, `inspect.measure`, `model.edges`, `model.faces` or `timeline.roll_to` on
   it, returning the command's JSON reply (or `{"error": "..."}` when the command fails). Staging
   again starts a new design; `evaluate.reset` discards it, and nothing outlives the import. The
   session reads no files, not even fonts or linked designs, and runs no command that writes; its
-  time counts against the import's deadline, and Cancel stops the import between commands. A
+  native evaluation time does not count against the guest compute deadline. Cancel stops the
+  import between commands. A
   design the app can't open, a command outside the list or a reply over 1 MiB is an error for that
   call only, so the importer can report its history as unchecked instead of failing.
 - **Failures.** A failure fails that one import, named with the plugin and the file ("Sample
   could not open bracket.smp: ...", or "Sample does not support bracket.smp: ..." for
   `unsupported`), and the next one gets a fresh instance. The compiled component stays in memory, so the next file opens
-  without compiling again. Return `unsupported(reason)` for a
-  deliberate refusal meant for the user: File › Open and drag-and-drop open show the plugin's name
-  and its reason as plain text in a dialog with OK. Traps and other failures use the status line.
+  without compiling again. A refusal is a failure meant for the user: return
+  `unsupported(reason)`, or report `invalid_input` for the file as importers built against the first
+  plugin API did. File › Open and drag-and-drop open show the plugin's name and its reason as plain
+  text in a dialog with OK, for a refusal, a trap or any other importer failure, and the status line
+  says it too.
   Rust engine callers receive a typed `Unsupported` error with the plugin's reason. Answered
   background opens also include `plugin_error: {"kind":"unsupported","plugin":"Sample","reason":"..."}`
   alongside `ok: false` and the readable `error` text. Scripts and MCP do not open a dialog;
@@ -1500,9 +2091,15 @@ values always take precedence. Automated imports therefore do not depend on earl
   compiles it again on one background thread; later files use its faster code, and it is what goes
   into the cache, so the next session loads it at once. Nothing waits for it. Fuel, memory, the
   deadline and Cancel hold the same under both compilers.
-- **Limits.** An importer's component may be up to 64 MiB, its deadline up to 10 minutes, and its
-  `stack_kib` up to 64 MiB (a command may ask for at most 1 MiB). Its fuel and memory must fit the user's default limits in Preferences › Plugins
-  unless the user approved more for this exact package at install. Build it for `wasm32-unknown-unknown` and wrap it with
+- **Limits.** Opening a file the user chose is never stopped by an arbitrary limit. The import
+  runs with no fuel, time or host-call limit (Cancel on its progress card stops it) and with all
+  the memory a 32-bit plugin can address, 4 GiB, whatever `runtime.limits` asks for; a design that
+  needs more than that fails with an error that says so. It reads the file, and writes the design,
+  without a byte limit. `runtime.limits` still applies to the importer's dialog hook and must fit
+  the user's limits in Preferences › Plugins unless the user approved more for this exact package
+  at install, with a deadline of up to 10 minutes under default host policy (or more with a raised
+  `max_deadline_ms`). The component may be up to 64 MiB and `stack_kib` up to 64 MiB (a command
+  may ask for at most 1 MiB). Build it for `wasm32-unknown-unknown` and wrap it with
   `wasm-tools component new`: the host links no WASI, so a component that imports any is refused.
 
 ## Exporters
@@ -1538,6 +2135,22 @@ are listed in `runtime.commands`:
   (subject to the caller's file scope), in one step through a temporary file beside it, and only
   when the whole export succeeded. An export that fails, traps, runs out of fuel or is cancelled
   leaves the folder as it was.
+- **Several files.** An export slot may declare `"output": "files"`; the default is `"file"`,
+  which keeps the single-file behaviour above. With `files`, `export-file` returns the bytes of a
+  zip archive the plugin builds (stored or deflated entries), containing files with relative,
+  `/`-separated paths. The WIT signature stays the same. File › Export offers **Folder…** and **.zip…** after the options.
+  For a programmatic call, name the slot with `format`: a `path` ending in `.zip` (ignoring case)
+  receives the original zip; any other path is the destination folder. For example,
+  `{"path":"/exports/sheets","format":"cabinet.sheets","options":{}}` writes into that folder.
+  Before writing either target, the app checks the entire archive: at most 10,000 entries,
+  at most 256 MiB uncompressed in total and per entry, no absolute paths, `..`, drive letters,
+  backslashes, links, devices, duplicate paths or case-colliding names. Malformed archives and
+  file/folder name conflicts are refused too. Folder output uses temporary files in a staging
+  folder beside the destination, then moves the completed folder into place. Existing files
+  are preserved unless `overwrite: true` permits replacement; unrelated files are kept. A failed
+  write leaves the destination unchanged and removes staging files. Zip targets use the existing
+  atomic file writer and replacement behaviour. The reply's `files` array lists the paths written
+  (the zip path for a zip target); `bytes` is the returned zip's size.
 - **Plugin data.** `"needs_plugin_data": true` marks a slot that will also read the design's own
   data of its plugin (RFC 0015 §5). The flag is accepted, but exporters do not yet receive plugin
   data. The export runs without it and its reply carries a warning saying so. The `storage@0.1`
@@ -1560,14 +2173,20 @@ message catalog (`plugin_error.*`) in the window's language; the command line an
 | `invalid-input` from the plugin | Sample could not open broken.smp: (its reason) |
 | More memory than plugins may use | Sample could not open big.smp: it asks for 2048 MiB of memory, and plugins may use 128 MiB. Install the plugin again and allow its memory request, or raise Max plugin memory (MiB) in Preferences › Plugins (in solidcraft-cli, max_memory_mib in the --plugin-limits file). |
 | More fuel than plugins may use | ... it asks for N fuel, and plugins may use M. Install the plugin again and allow its fuel request, or raise Max plugin fuel in Preferences › Plugins (in solidcraft-cli, max_fuel in the --plugin-limits file). |
-| It ran out of fuel, memory, stack or time | ... it used all N fuel it asks for and was stopped. Ask its author to raise its fuel limit. (memory in MiB, stack in KiB, time in seconds) |
+| More command host calls than plugins may use | ... it asks for N host calls, and plugins may use M. Raise Max plugin host calls in Preferences › Plugins (in solidcraft-cli, max_host_calls in the --plugin-limits file). |
+| More guest compute time than plugins may use | ... it asks for N ms of guest time, and plugins may use M ms. Raise Max plugin guest time (ms) in Preferences › Plugins (in solidcraft-cli, max_deadline_ms in the --plugin-limits file). |
+| It ran out of fuel, memory, host calls, stack or guest compute time | ... it used all N fuel it asks for and was stopped. Ask its author to raise its fuel limit. (memory in MiB, host calls as a count, stack in KiB, time in seconds) |
 | Its design is over 256 MiB | ... the design it made is larger than 256 MiB, the most a plugin can hand over. |
 | A trap | ... it stopped on an error inside the plugin (details). Report this to its author. |
 
 `plugin.inspect` words `limits_error` the same way. The structured kinds are `unsupported`
-(`reason`), `over_ceiling` (`limit` is `fuel` or `memory_mib`, with `requested` and `allowed`) and
-`exhausted` (`limit` is `fuel`, `memory_mib`, `stack_kib`, `deadline_ms` or `design_mib`, with
+(`reason`), `over_ceiling` (`limit` is `fuel`, `memory_mib`, `host_calls` or `deadline_ms`, with `requested` and `allowed`) and
+`exhausted` (`limit` is `fuel`, `memory_mib`, `host_calls`, `stack_kib`, `deadline_ms` or `design_mib`, with
 `allowed`). The engine's own numbers for a stopped run (fuel used and left) go to the debug log.
+
+Native `file` and `doc` commands also stay within the caller's file scope. Plugin grants cannot widen it.
+Plugin scopes exclude hidden descendants, including when the caller explicitly approves a folder.
+Named grants and read-only input grants retain these caller restrictions.
 
 ## Plugin data in a design
 
@@ -1642,9 +2261,28 @@ Revoking approvals or disabling the plugin keeps its settings.
 
 ### Design storage (`storage@0.1`)
 
-A design container reserves `plugins/<plugin-id>/` for a plugin's own files. They are kept and
-saved back untouched when the plugin is missing, and opening a design never fails because a plugin
-is missing.
+A design container reserves `plugins/<plugin-id>/` for a plugin's own files. A supported key is
+`<plugin-id>/<relative-path>`, at most 255 bytes including the id and separators. The id has
+1..64 lowercase ASCII letters, digits or internal hyphens. Each path component contains ASCII
+letters, digits, `.`, `_` or `-`; it must be nonempty and cannot start with `.`. Unsupported names
+are ignored.
+
+SolidCraft loads up to 1024 valid, unique plugin files across all plugins. Missing plugins,
+excess files and unreadable supported data never prevent a design from opening. Readable files
+within the limit remain available, and warnings name supported files left out and the reasons.
+An incomplete design remains editable and autosaves normally. Use **Save As** to save your work
+to a different .sc file: it keeps all readable data and the warning, but cannot recreate the
+omitted files. SolidCraft refuses to overwrite the original source (including its filesystem
+aliases) while plugin data is missing. Recovery snapshots and partial copies record the omitted
+filenames, reasons and original source paths, so reopening or recovering them keeps this
+protection. It survives undo, cloning and edits to loaded files; saving the copy again is allowed.
+Keep the original to recover its unread data separately. Plain JSON still cannot carry loaded
+binary files; use a container for those.
+
+When nothing is missing, readable files are saved back byte for byte even if the plugin is absent.
+Every container writer checks the file count once before writing, including designs without mesh
+imports. Low-level byte encoders can make partial snapshots with omission evidence; file writers
+must check the recorded source paths before replacing a file.
 
 A command plugin keeps its own data there with the `storage@0.1` capability and a data format
 number. Its manifest lists the `storage.*` commands it calls, like any other command, and it
@@ -1672,6 +2310,12 @@ reads and writes its files' bytes through the `storage` interface (`plugin.wit`)
   writes a large file in parts) and `storage.delete_blob {name}` change only the running plugin's
   own data, and only from its run: the whole run is one undo step, and a failed run changes
   nothing. Called from anywhere else they are refused. A `read` entry can't call them.
+- **Key order.** `storage.set` and `storage.patch` save the main document as JSON with each
+  object's keys sorted by name, so `storage.get` returns `{"a": 2, "b": 1}` after you set
+  `{"b": 1, "a": 2}`. A document that no write has touched keeps its saved bytes, and
+  `storage.get-document` returns them unchanged. Array order is kept.
+  Data whose meaning depends on the order of an object's keys should be stored as an array of
+  entries instead.
 - **Formats.** Every write saves the data in the plugin's `data_format`. When `storage.get` says
   `format` is lower than `plugin_format`, the data is from an older version of the plugin: the
   plugin reads it, converts it and writes it back, which saves it in the new format as one undo
@@ -1682,3 +2326,51 @@ reads and writes its files' bytes through the `storage` interface (`plugin.wit`)
   than the data). The data is saved back byte for byte. Nothing is downloaded, installed or run.
   `storage.list` lists every plugin that keeps data in the open design, with its `status`
   (`ready`, `migrate`, `missing`, `disabled` or `older`) and size.
+- **Save As, insert and Package.** The data belongs to the design file it is saved in. Save As
+  copies it to the new file. Package with history keeps it, and Package without history
+  (`keep_history: false`) leaves it out and names the plugins in its reply's `left_out`. A design
+  inserted as a linked component keeps its data in its own file: the assembly doesn't receive it,
+  so `storage.get` in the assembly reads only the assembly's own. A plugin that needs to know
+  which item a component is can keep that under its reverse-DNS key in the design's properties
+  (`document.metadata`), which the component does receive (user guide, "Design properties").
+
+
+## Precompile for repeated CLI imports
+
+Run `solidcraft-cli plugin precompile <plugin>` with an installed plugin's name or id
+before repeated CLI or headless calls. We compile its component with Cranelift into
+the per-user plugin cache and wait until the cache is written, without running plugin
+code. Later calls load that code. The command reports whether it wrote code or found
+it already cached, and refuses if no writable cache folder is configured.
+The desktop app fills this cache in the background by itself; existing call behavior
+does not change. Scripts and control clients can use `plugin.precompile` with
+`{"plugin":"id"}`, returning `plugin`, `version`, `cached` (`already` or
+`written`) and elapsed `seconds`.
+
+Entry dialogs with supported fields offer **Restore defaults**: it resets schema values and user edits without running the entry. If the entry declares a dialog hook, it refreshes the hook once to apply suggestions. Live preview updates after the hook completes, or directly if there is no hook.
+
+### Reading usage during a command
+
+A command guest can call `control.usage()` to stop a search before exhausting its
+budget and return its best result. The `run-usage` record contains `fuel-used`,
+`fuel-limit`, `host-calls-used`, `host-calls-limit`, `elapsed-ms` and `deadline-ms`
+(all `u64`). These read the same runtime counters as the completed `plugin.run`
+usage report. Limits are effective budgets, including approved settings and job
+limits; elapsed time counts guest execution only, excluding native host work.
+Reading usage does not consume a host call, like `control.cancelled()`.
+`progress` does consume a host call. Fuel still measures the guest instructions
+needed to make these calls. Leave a margin to finish and return your result;
+usage is an observation, not a reservation or an extension of any limit.
+
+This is an additive function in `craft:plugin/control@0.2.0`; existing components
+that import only `progress` and `cancelled` keep working unchanged. Regenerate
+Rust guest bindings with `wit_bindgen::generate!` against the current WIT (or
+TypeScript bindings with `jco types`) to call it. Host bindings are generated by
+Wasmtime from that same WIT during the build; sample guests need rebuilding only
+when they choose to use the new function.
+
+Command discovery exposes each built-in command's default `ribbon` placements through
+`engine.commands` (see [the control protocol](control-protocol.md)). Use these
+placements to describe where a command lives; its legacy `panel` category and
+command label can differ from the ribbon's group and button caption. This is
+catalogue metadata and requires no new plugin capability or manifest field.

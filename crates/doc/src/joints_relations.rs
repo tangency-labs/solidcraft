@@ -7,7 +7,7 @@
 //! A relation is made where the parts are: its values start as the nearest that meet it, so B
 //! moves no further than the relation needs.
 
-use super::{Joint, component_bodies, component_of, least_squares, link_of, occurrence_world, resolve_origin};
+use super::{Constraint, Joint, Snap, component_bodies, component_of, least_squares, link_of, occurrence_world, resolve_origin};
 use crate::{Document, IDENTITY, Mat, ModelState, mat_inverse, mat_mul};
 
 /// Starting turns tried for each angle value: the nearest values may lie a half turn away.
@@ -24,11 +24,18 @@ pub fn relation_values(doc: &Document, st: &ModelState, j: &Joint) -> Option<Vec
     let world = |occ: u64| if occ == 0 { IDENTITY } else { occurrence_world(doc, occ) };
     let fa = mat_mul(&world(j.a.occurrence), &j.offset_frame_a(resolve_origin(doc, st, &j.a).ok()?));
     let fb = mat_mul(&world(j.b.occurrence), &resolve_origin(doc, st, &j.b).ok()?);
-    // B's joint frame in A's as it is.
-    let now = mat_mul(&mat_inverse(&fa)?, &fb);
     // A turn weighs as far as it moves a point B's size away.
     let size = component_of(doc, j.b.part()).map(|c| component_bodies(doc, st, c).iter().map(|b| b.body.size()).fold(0.0, f64::max));
-    let scale = size.unwrap_or(0.0).clamp(1.0, 1e5);
+    values_between(j, &fa, &fb, size.unwrap_or(0.0))
+}
+
+/// [`relation_values`] for joint frames already found: A's (with its lateral offsets) and B's,
+/// both in world coordinates, and B's size, which a turn weighs as. A Combine's placement uses it
+/// for the tool's body, which no occurrence holds (#23542).
+pub(super) fn values_between(j: &Joint, fa: &Mat, fb: &Mat, size: f64) -> Option<Vec<f64>> {
+    // B's joint frame in A's as it is.
+    let now = mat_mul(&mat_inverse(fa)?, fb);
+    let scale = size.clamp(1.0, 1e5);
     let n = j.kind.dofs().len();
     let angles: Vec<usize> = (0..n).filter(|i| j.kind.is_angle(*i)).collect();
     let mut gaps = |q: &[f64]| -> Option<Vec<f64>> {
@@ -61,14 +68,38 @@ pub fn relation_values(doc: &Document, st: &ModelState, j: &Joint) -> Option<Vec
         }
     }
     // Angles within a half turn of 0.
-    best.map(|(_, mut q)| {
+    let mut q = best.map(|(_, mut q)| {
         for i in &angles {
             if let Some(v) = q.get_mut(*i) {
                 *v = (*v + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU) - std::f64::consts::PI;
             }
         }
         q
-    })
+    })?;
+    // A mate asked to centre its faces makes them coincident: the two faces meet, so the lateral
+    // offsets start at zero and the faces' centres come together, as the Planar joint puts them.
+    // Every other rule, and a mate without the option, keeps the part where it is in the plane
+    // (#14939).
+    if centers_its_faces(j) {
+        for (i, name) in j.kind.dofs().iter().enumerate() {
+            if matches!(*name, "x" | "y")
+                && let Some(v) = q.get_mut(i)
+            {
+                *v = 0.0;
+            }
+        }
+    }
+    Some(q)
+}
+
+/// A mate between two planar faces whose centre-to-centre option is on: the rule then makes the
+/// faces coincident, so the faces' centres meet. A datum side has no face centre to meet, so the
+/// part keeps its place on the datum.
+fn centers_its_faces(j: &Joint) -> bool {
+    j.constraint == Some(Constraint::Mate)
+        && j.center_faces
+        && matches!(j.a.snap, Snap::FaceCenter { .. })
+        && matches!(j.b.snap, Snap::FaceCenter { .. })
 }
 
 #[cfg(test)]
@@ -76,7 +107,8 @@ mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
     use crate::joints::{JointKind, JointOrigin, Snap};
-    use solidcore_record::Vec3;
+    use cad_geom::det::DetMath;
+    use cad_values::Vec3;
 
     fn joint(kind: JointKind) -> Joint {
         let at = |occurrence| JointOrigin::new(occurrence, Snap::Point { point: Vec3::ZERO, z: None, x: None });
@@ -97,7 +129,9 @@ mod tests {
             captured: None,
             base_values: None,
             base_exprs: Vec::new(),
+            starts_at: None,
             constraint: None,
+            center_faces: false,
             dynamics: Vec::new(),
         }
     }
@@ -120,7 +154,7 @@ mod tests {
         // Perpendicular: z square to A's.
         assert!(z_of(&at(JointKind::Perpendicular)).z.abs() < 1e-12);
         // Angle: 0.6 from mated.
-        assert!((z_of(&at(JointKind::Angle)).z + 0.6f64.cos()).abs() < 1e-12);
+        assert!((z_of(&at(JointKind::Angle)).z + 0.6f64.det_cos()).abs() < 1e-12);
         // Point on plane: the origin on A's plane.
         assert!(at(JointKind::PointOnPlane)[3][2].abs() < 1e-12);
         // Point on line: on A's z axis.

@@ -8,7 +8,7 @@ use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
-use solidcore_record::Vec3;
+use solidcraft_kernel::api::record::Vec3;
 
 use super::check::whole;
 use super::types::{Point3, SketchRef, StringList, present};
@@ -209,7 +209,8 @@ pub struct CurvatureCombParams {
 }
 
 /// The smallest radius of curvature of each sketch curve, edge or face, and where it is. With
-/// none of `curves`, `edges` and `faces`: every face of every body.
+/// none of `curves`, `edges` and `faces`: every face of every shown body. A pick finds only a
+/// shown body's edge or face.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct MinimumRadiusParams {
@@ -306,7 +307,8 @@ pub struct Comb {
 pub struct MinimumRadii {
     /// Each curve, edge or face looked at.
     pub items: Vec<RadiusItem>,
-    /// The smallest of them all (mm); `null` when everything is straight or flat.
+    /// The smallest measured radius (mm); `null` when no finite radius was measured.
+    /// Refused faces are excluded; their items carry notes naming the unmeasured faces.
     pub min_radius: Option<f64>,
     /// Where that is; `null` with it.
     pub at: Option<[f64; 3]>,
@@ -320,7 +322,10 @@ pub struct MinimumRadii {
 pub struct RadiusItem {
     /// A sketch curve's id, `edge@x,y,z`, `face@x,y,z` (the point given) or `<body>:face<n>`.
     pub item: String,
-    /// Its smallest radius of curvature (mm); `null` when it is straight or flat.
+    /// Why the exact reading was refused, naming the body and face, for picks and listings.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    /// Its smallest radius of curvature (mm); `null` when straight, flat or refused (see `note`).
     pub min_radius: Option<f64>,
     /// Where that is; only with a radius.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -394,7 +399,3 @@ pub struct SkippedBody {
     pub body: String,
     pub reason: String,
 }
-
-#[cfg(test)]
-#[path = "sketch_inspect_tests.rs"]
-mod tests;

@@ -1,10 +1,11 @@
 use std::f64::consts::{FRAC_PI_2, TAU};
 use std::io::Read;
 
-use solidcore_record::{Loop2, Region2, Seg2, Vec2};
+use cad_values::{Loop2, Region2, Seg2, Vec2};
 use solidcraft_geom::paper::{Dashes, Group, Item, ObjectKind, Scene};
 
 use super::*;
+use crate::paper::SheetLines;
 
 fn p(x: f64, y: f64) -> Vec2 {
     Vec2::new(x, y)
@@ -338,9 +339,9 @@ fn a_circle_whose_rounded_pieces_turn_past_a_quarter_is_written() {
     assert!(over > 0, "no circle here gave a piece past a quarter turn: the test doesn't reach the case");
 }
 
-/// Strokes and fills are painted as SVG and PNG paint them: butt caps, miter joins, a miter limit
-/// of 4, each width and dash pattern set once until it changes, a closed outline closed, fills
-/// even-odd.
+/// Strokes and fills are painted as SVG and PNG paint them: round caps and round joins, each width
+/// and dash pattern set once until it changes, a closed outline closed, fills even-odd. A dash
+/// pattern is the one its caps need: [4.2, 1.05] from 0.5 at 0.35 mm wide is [3.85, 1.4] from 0.325.
 #[test]
 fn strokes_and_fills_are_painted_as_the_other_writers_paint_them() {
     let dashed = Some(Dashes { lengths_mm: vec![4.2, 1.05], phase_mm: 0.5 });
@@ -357,12 +358,59 @@ fn strokes_and_fills_are_painted_as_the_other_writers_paint_them() {
         ],
     );
     let content = content(&pdf(&sheet, &NONE));
-    assert!(content.starts_with("q 2.834645669 0 0 2.834645669 0 0 cm 0 J 0 j 4 M\n") && content.ends_with("Q\n"), "{content}");
+    assert!(content.starts_with("q 2.834645669 0 0 2.834645669 0 0 cm 1 J 1 j\n") && content.ends_with("Q\n"), "{content}");
     let ops = ops(&content);
     let set: Vec<(&str, &[f64])> = ops.iter().filter(|(op, _)| op == "w" || op == "d").map(|(op, n)| (op.as_str(), n.as_slice())).collect();
-    assert_eq!(set, [("w", &[0.35][..]), ("d", &[4.2, 1.05, 0.5][..]), ("w", &[0.7][..]), ("d", &[0.0][..])], "{content}");
+    assert_eq!(set, [("w", &[0.35][..]), ("d", &[3.85, 1.4, 0.325][..]), ("w", &[0.7][..]), ("d", &[0.0][..])], "{content}");
     let paints: Vec<&str> = ops.iter().map(|(op, _)| op.as_str()).filter(|op| ["S", "s", "f*", "h"].contains(op)).collect();
     assert_eq!(paints, ["S", "S", "S", "S", "s", "h", "h", "f*"], "{content}");
+}
+
+/// Each kind of line is stroked in its colour on white paper, and back in black after it (#18989);
+/// with `Lines::Black` nothing sets a colour, so every mark is the default black as before.
+#[test]
+fn each_kind_of_line_is_stroked_in_its_colour() {
+    let line = |y: f64, pattern: Option<Dashes>| stroke(vec![Seg2::Line { a: p(10.0, y), b: p(100.0, y) }], false, 0.35, pattern);
+    let hidden = Some(Dashes { lengths_mm: vec![4.2, 1.05], phase_mm: 0.0 });
+    let view = vec![line(10.0, None), line(20.0, hidden), line(30.0, None)];
+    let groups = vec![
+        Group { object: 1, kind: ObjectKind::View, items: view },
+        Group { object: 2, kind: ObjectKind::Dimension, items: vec![line(40.0, None)] },
+    ];
+    let sheet = Scene::new(p(210.0, 297.0), groups);
+    let colours = |lines| {
+        let bytes = paper_pdf_pages_with(&[sheet.prepare().unwrap()], &NONE, lines, None).unwrap().0;
+        let ops = ops(&content(&bytes));
+        ops.into_iter().filter(|(op, _)| ["RG", "rg", "G", "g"].contains(&op.as_str())).collect::<Vec<_>>()
+    };
+    let rgb = |c: [u8; 3]| c.map(|v| f64::from(v) / 255.0);
+    let got = colours(Lines::Kinds(SheetLines::LIGHT));
+    let want = [("RG", rgb(SheetLines::LIGHT.hidden)), ("RG", [0.0; 3]), ("RG", rgb(SheetLines::LIGHT.line))];
+    assert_eq!(got.len(), want.len(), "{got:?}");
+    for ((op, n), (want_op, want_n)) in got.iter().zip(want) {
+        assert_eq!(op, want_op);
+        assert!(n.iter().zip(want_n).all(|(a, b)| (a - b).abs() < 1e-3), "{n:?} is not {want_n:?}");
+    }
+    assert!(colours(Lines::Black).is_empty());
+}
+
+/// A note's words are filled in the text colour as real text too, not only as outlines: the fill
+/// colour is set before the text is (#18989). With `Lines::Black` no colour is set.
+#[test]
+fn real_text_is_filled_in_the_text_colour() {
+    use solidcraft_sketch::{TextStyle, paper_text};
+    let (runs, fonts) = paper_text("HOLE A", None, "", p(20.0, 30.0), 3.5, 0.0, &TextStyle::default()).unwrap().unwrap();
+    let sheet = Scene {
+        fonts,
+        ..Scene::new(p(210.0, 297.0), vec![Group { object: 1, kind: ObjectKind::Note, items: runs.into_iter().map(Item::Text).collect() }])
+    };
+    let painted = |lines| ops(&content(&paper_pdf_pages_with(&[sheet.prepare().unwrap()], &PdfOptions::default(), lines, None).unwrap().0));
+    let kinds = painted(Lines::Kinds(SheetLines::LIGHT));
+    let first_text = kinds.iter().position(|(op, _)| op == "Tj").expect("real text");
+    let fill = kinds[..first_text].iter().rev().find(|(op, _)| op == "rg").expect("a fill colour before the text");
+    let want = SheetLines::LIGHT.text.map(|v| f64::from(v) / 255.0);
+    assert!(fill.1.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-3), "{:?} is not {want:?}", fill.1);
+    assert!(!painted(Lines::Black).iter().any(|(op, _)| op == "rg" || op == "RG"));
 }
 
 /// A page under 3 pt a side, a title over 1,000 characters and a date past the year 9999 are
@@ -399,7 +447,7 @@ fn what_cannot_be_written_is_refused() {
 // maximum-sized scene. They can tighten, never raise, the production ceiling.
 #[test]
 fn content_budget_includes_the_header_and_the_final_graphics_restore() {
-    let expected = "q 2.834645669 0 0 2.834645669 0 0 cm 0 J 0 j 4 M\nQ\n";
+    let expected = "q 2.834645669 0 0 2.834645669 0 0 cm 1 J 1 j\nQ\n";
     assert_eq!(super::content_with_limit(&[], expected.len()).unwrap(), expected);
     for limit in 0..expected.len() {
         assert!(super::content_with_limit(&[], limit).is_err(), "accepted {limit} bytes for an empty sheet's stream");
@@ -502,6 +550,11 @@ fn pdf_layers_share_object_kinds_and_keep_noncontiguous_paint_order() {
     assert!(file.contains("/Order [6 0 R 7 0 R]"), "the visible layers are ordered");
     assert!(file.contains("/ON [6 0 R 7 0 R]"), "both are visible by default");
     assert!(file.contains("/BaseState /ON"), "the default state is ON");
+    // PDF/A-2 and -3 (ISO 19005-2/-3, 6.9) require a name on every optional-content
+    // configuration, the default one included (#21837).
+    let default = &file[file.find("/D <<").unwrap()..];
+    let default = &default[..default.find(">>").unwrap()];
+    assert!(default.contains("/Name (Layers)"), "the default configuration must be named: {default}");
     assert!(file.contains("/Name (TITLE_BLOCK)") && file.contains("/Name (DRAWING_BORDER)"));
     assert!(!file.contains("/Name (SHEET_BORDER)"), "an empty group has no painted layer");
     assert!(file.contains("/Properties") && file.contains("/L0 6 0 R") && file.contains("/L1 7 0 R"));
@@ -560,7 +613,7 @@ fn pdf_layers_cover_all_five_kinds_and_preserve_paint_and_styles() {
     let starts: Vec<_> = operators.iter().filter(|(op, _)| op == "m").map(|(_, n)| (n[0], n[1])).collect();
     assert_eq!(starts, [(10.0, 10.0), (10.0, 20.0), (10.0, 30.0), (10.0, 50.0), (10.0, 60.0), (10.0, 70.0)]);
     let styles: Vec<(&str, &[f64])> = operators.iter().filter(|(op, _)| op == "w" || op == "d").map(|(op, n)| (op.as_str(), n.as_slice())).collect();
-    assert_eq!(styles, [("w", &[0.35][..]), ("w", &[0.7][..]), ("d", &[4.0, 2.0, 0.0][..]), ("w", &[0.35][..]), ("d", &[0.0][..])]);
+    assert_eq!(styles, [("w", &[0.35][..]), ("w", &[0.7][..]), ("d", &[3.3, 2.7, 5.65][..]), ("w", &[0.35][..]), ("d", &[0.0][..])]); // [4, 2] under 0.7 mm round caps.
     assert!(check_number_grid(&stream).is_ok());
     // A reviewer may retain these exact asserted bytes for independent PDF readers.
     if let Some(path) = std::env::var_os("SOLIDCRAFT_PDF_LAYER_REVIEW_OUTPUT") {
@@ -593,7 +646,7 @@ fn pdf_layers_skip_groups_with_nothing_this_writer_draws() {
     use solidcraft_geom::Aabb2;
     use solidcraft_geom::paper::Picture;
     let line = |y: f64| stroke(vec![Seg2::Line { a: p(10.0, y), b: p(100.0, y) }], false, 0.35, None);
-    let picture = Item::Picture(Picture { source: 3, rect: Aabb2 { min: p(20.0, 20.0), max: p(60.0, 50.0) }, opacity: 1.0 });
+    let picture = Item::Picture(Picture { source: 3, rect: Aabb2 { min: p(20.0, 20.0), max: p(60.0, 50.0) }, opacity: 1.0, clip: None });
     let sheet = Scene::new(
         p(210.0, 297.0),
         vec![
@@ -753,10 +806,13 @@ fn flat_pdf_reproduces_the_original_p1_a3_sample_bytes() {
     let bytes = pdf(&sheet, &options);
     // The Info dictionary names the build ("SolidCraft <version>"), so the pin is every byte before it:
     // the header, catalog, page tree, page and content stream. Taken at 0.19.0 as the whole file (1063
-    // bytes, SHA-256 0de09bc3...); those 721 bytes are unchanged since.
+    // bytes, SHA-256 0de09bc3...); those 721 bytes were unchanged until strokes took round caps and
+    // joins (0.46): the content stream then differs in two lines only, `0 J 0 j 4 M` became `1 J 1 j`,
+    // and the 0.25 mm centre line's `[12 3 1 3] 0 d` became `[11.75 3.25 0.75 3.25] 18.875 d`, each
+    // dash 0.25 shorter about its middle and the phase back 0.125 within 19. 726 bytes since.
     let info = bytes.windows(7).position(|w| w == b"5 0 obj").unwrap();
-    assert_eq!(info, 721);
-    assert_eq!(format!("{:x}", sha2::Sha256::digest(&bytes[..info])), "4ed2ee8f77b5317f9306492b1880cd2a25b0d1f04931b0fa82d0cfdd4b75e241");
+    assert_eq!(info, 726);
+    assert_eq!(format!("{:x}", sha2::Sha256::digest(&bytes[..info])), "244c7249a610d749171ba3b4c1ca00bcdbd5fd7bbc773b460b209b6c96bcf5c8");
     assert!(text(&bytes[info..]).contains(concat!("/Producer (SolidCraft ", env!("CARGO_PKG_VERSION"), ")")));
     assert_eq!(pdf(&sheet, &options), bytes);
     assert!(check_xref(&bytes).is_ok());
@@ -859,7 +915,7 @@ fn a_merged_pdf_run_keeps_all_paint_and_shared_width_and_dash_state() {
     let paints: Vec<_> = operators.iter().filter(|(op, _)| ["S", "h", "f*"].contains(&op.as_str())).map(|(op, _)| op.as_str()).collect();
     assert_eq!(paints, ["S", "S", "h", "f*", "S", "S"]);
     let styles: Vec<_> = operators.iter().filter(|(op, _)| op == "w" || op == "d").map(|(op, n)| (op.as_str(), n.as_slice())).collect();
-    assert_eq!(styles, [("w", &[0.35][..]), ("w", &[0.7][..]), ("d", &[4.0, 2.0, 0.0][..]), ("d", &[0.0][..])]);
+    assert_eq!(styles, [("w", &[0.35][..]), ("w", &[0.7][..]), ("d", &[3.3, 2.7, 5.65][..]), ("d", &[0.0][..])]); // [4, 2] under 0.7 mm round caps.
     let starts: Vec<_> = operators.iter().filter(|(op, _)| op == "m").map(|(_, n)| (n[0], n[1])).collect();
     assert_eq!(starts, [(10.0, 10.0), (10.0, 20.0), (10.0, 30.0), (10.0, 50.0), (10.0, 60.0)]);
     let stripped = stream.lines().filter(|line| !line.ends_with(" BDC") && *line != "EMC").map(|line| format!("{line}\n")).collect::<String>();
@@ -879,7 +935,7 @@ fn merged_pdf_run_limits_charge_transitions_and_the_final_close() {
     // Literal independent stream: adjacent objects retain two strokes within
     // L0; only the change to L1 closes and reopens marked content.
     let expected = concat!(
-        "q 2.834645669 0 0 2.834645669 0 0 cm 0 J 0 j 4 M\n",
+        "q 2.834645669 0 0 2.834645669 0 0 cm 1 J 1 j\n",
         "/OC /L0 BDC\n0.35 w\n10 10 m\n20 10 l\nS\n10 20 m\n20 20 l\nS\n",
         "EMC\n/OC /L1 BDC\n10 30 m\n20 30 l\nS\nEMC\nQ\n",
     );
@@ -1021,7 +1077,7 @@ fn a_page_lists_no_layer_for_a_kind_it_only_has_pictures_of() {
     use ObjectKind::{SheetImage, View};
     use solidcraft_geom::Aabb2;
     use solidcraft_geom::paper::Picture;
-    let picture = Item::Picture(Picture { source: 3, rect: Aabb2 { min: p(20.0, 20.0), max: p(60.0, 50.0) }, opacity: 1.0 });
+    let picture = Item::Picture(Picture { source: 3, rect: Aabb2 { min: p(20.0, 20.0), max: p(60.0, 50.0) }, opacity: 1.0, clip: None });
     let first = sheet_of(p(210.0, 297.0), &[View, SheetImage]);
     let mut second = sheet_of(p(210.0, 297.0), &[View]);
     second.groups.push(Group { object: 2, kind: SheetImage, items: vec![picture] });
@@ -1071,7 +1127,7 @@ fn pictures_are_embedded_when_their_pixels_are_given() {
     use crate::paper::png::tests::Provider;
     use solidcraft_geom::Aabb2;
     use solidcraft_geom::paper::{Clip, Picture};
-    let picture = |source, min: Vec2, max: Vec2, opacity| Item::Picture(Picture { source, rect: Aabb2 { min, max }, opacity });
+    let picture = |source, min: Vec2, max: Vec2, opacity| Item::Picture(Picture { source, rect: Aabb2 { min, max }, opacity, clip: None });
     let sheet = Scene {
         clips: vec![(2, Clip::Circle { center: p(110.0, 20.0), radius: 5.0 })],
         ..Scene::new(
@@ -1085,7 +1141,7 @@ fn pictures_are_embedded_when_their_pixels_are_given() {
     let prepared = [sheet.prepare().unwrap()];
     let provider = Provider::default();
     let pages: [&dyn Pictures; 1] = [&provider];
-    let (bytes, _) = paper_pdf_pages_with(&prepared, &NONE, Some(PdfPictures { pages: &pages, dpi: 254.0 })).unwrap();
+    let (bytes, _) = paper_pdf_pages_with(&prepared, &NONE, Lines::default(), Some(PdfPictures { pages: &pages, dpi: &[254.0] })).unwrap();
     let file = text(&bytes);
     let page = content(&bytes);
     assert_eq!(page.matches(" Do").count(), 2, "{page}");
@@ -1114,8 +1170,9 @@ fn pictures_are_embedded_when_their_pixels_are_given() {
     assert!(!text(&plain).contains("/Subtype /Image"));
     // A source for each page, at a resolution a picture may have.
     let none: [&dyn Pictures; 0] = [];
-    assert!(paper_pdf_pages_with(&prepared, &NONE, Some(PdfPictures { pages: &none, dpi: 254.0 })).is_err());
-    assert!(paper_pdf_pages_with(&prepared, &NONE, Some(PdfPictures { pages: &pages, dpi: 5000.0 })).is_err());
+    assert!(paper_pdf_pages_with(&prepared, &NONE, Lines::default(), Some(PdfPictures { pages: &none, dpi: &[254.0] })).is_err());
+    assert!(paper_pdf_pages_with(&prepared, &NONE, Lines::default(), Some(PdfPictures { pages: &pages, dpi: &[] })).is_err());
+    assert!(paper_pdf_pages_with(&prepared, &NONE, Lines::default(), Some(PdfPictures { pages: &pages, dpi: &[5000.0] })).is_err());
 }
 
 /// Asked to, a sheet PDF asks a viewer to print it at its true size: `/PrintScaling /None` in the

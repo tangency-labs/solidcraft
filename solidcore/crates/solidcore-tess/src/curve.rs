@@ -5,12 +5,33 @@
 
 use solidcore::Vec3;
 use solidcore::eval::CurveEval;
-use solidcore_record::brep::Curve;
+use solidcore_record::brep::{Brep, Curve};
 
-use crate::mesher::edges::bisect;
+use crate::mesher::edges::{bisect, sample_edge};
 use crate::mesher::size::Rules;
+use crate::tolerance::ToleranceRules;
 use crate::vec::VecExt as _;
 use crate::{MeshTolerance, Result, TessError};
+
+/// Points of one B-rep edge over its interval, in its vertex order. The ends use the B-rep
+/// vertices so edges that share a vertex still meet there. Interior points follow the edge's
+/// curve. As for display plans, `size` sets a floor on the chord tolerance, and the sampler's
+/// depth and point limits bound the work. The points are for drawing the edge.
+///
+/// # Errors
+///
+/// The edge or a vertex does not exist, the interval is invalid, or the curve cannot be evaluated.
+pub fn edge_curve_points(
+    body: &Brep,
+    edge: usize,
+    tolerance: MeshTolerance,
+    size: f64,
+) -> Result<Vec<[f64; 3]>> {
+    let (tol, turn) = tolerance.rules(size);
+    let rules = Rules::new(tol, f64::INFINITY, turn);
+    let nodes = sample_edge(body, edge, &rules, f64::INFINITY)?;
+    Ok(nodes.points.into_iter().map(|p| [p.x, p.y, p.z]).collect())
+}
 
 /// The points of `curve` over `interval` of its parameter, from its point at the start to its
 /// point at the end, every chord within `tolerance` of the curve (its chord, and its facet angle
@@ -49,13 +70,23 @@ pub fn curve_points(
     let ends = [at(t0)?, at(t1)?];
     let [front, back] = ends;
     let initial = if front.dist(back) <= tol { 4 } else { 1 };
-    let nodes = bisect(&at, interval, ends, initial, &rules, f64::INFINITY)?;
+    let direction = |t: f64| eval.derivs(t).map(|d| d.1).filter(|d| d.is_finite());
+    let nodes = bisect(
+        &at,
+        &direction,
+        interval,
+        ends,
+        initial,
+        &rules,
+        f64::INFINITY,
+    )?;
     Ok(nodes.points.iter().map(|p| [p.x, p.y, p.z]).collect())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use solidcore::math::det;
 
     /// The quarter circle of radius 10 about the origin in z = 0 as a rational quadratic.
     fn quarter_circle() -> Curve {
@@ -85,10 +116,13 @@ mod tests {
             for w in pts.windows(2) {
                 // On the circle, and every chord's middle sags at most the tolerance.
                 for p in w {
-                    assert!((p[0].hypot(p[1]) - 10.0).abs() < 1e-9);
+                    assert!((det::hypot(p[0], p[1]) - 10.0).abs() < 1e-9);
                 }
                 let m = [(w[0][0] + w[1][0]) / 2.0, (w[0][1] + w[1][1]) / 2.0];
-                assert!(10.0 - m[0].hypot(m[1]) <= chord * 1.0001, "sag at {chord}");
+                assert!(
+                    10.0 - det::hypot(m[0], m[1]) <= chord * 1.0001,
+                    "sag at {chord}"
+                );
             }
         }
     }
@@ -186,7 +220,9 @@ mod tests {
                     turn,
                 };
                 let ends = [at(0.0).unwrap(), at(1.0).unwrap()];
-                let nodes = bisect(&at, [0.0, 1.0], ends, 4, &rules, f64::INFINITY).unwrap();
+                let direction = |t: f64| eval.derivs(t).map(|d| d.1).filter(|d| d.is_finite());
+                let nodes =
+                    bisect(&at, &direction, [0.0, 1.0], ends, 4, &rules, f64::INFINITY).unwrap();
                 let mesher: Vec<[f64; 3]> = nodes.points.iter().map(|p| [p.x, p.y, p.z]).collect();
                 assert_eq!(mesher, pts, "degree {degree}");
                 assert!(nodes.capped.is_none(), "degree {degree}");

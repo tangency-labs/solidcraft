@@ -11,6 +11,7 @@
 //! (Top 90°, Bottom −90°), and a positive roll turns the model clockwise on screen.
 
 use crate::ui_kit::BackingTooltipExt as _;
+use cad_geom::det::DetMath;
 use egui::{Align2, FontId, Rect, Sense, pos2, vec2};
 use serde_json::json;
 use solidcraft_viewport::{Camera, ViewAngles};
@@ -46,7 +47,7 @@ fn set_readout_rect(ui: &egui::Ui, viewport: Rect, rect: Option<Rect>) {
 /// An angle as the readout prints it: Preferences' angle decimals, and never "-0".
 pub(crate) fn degrees(value: f64, decimals: u8) -> String {
     let decimals = usize::from(decimals.min(6));
-    let k = 10f64.powi(i32::try_from(decimals).unwrap_or(6));
+    let k = 10f64.det_powi(i32::try_from(decimals).unwrap_or(6));
     let rounded = if value.is_finite() { (value * k).round() / k + 0.0 } else { 0.0 };
     format!("{rounded:.decimals$}°")
 }
@@ -55,12 +56,9 @@ pub(crate) fn degrees(value: f64, decimals: u8) -> String {
 pub(crate) fn lines(app: &SolveApp) -> (String, String) {
     let a = app.cam.view_angles();
     let d = app.preferences.angle_decimals;
-    let angles = solidcraft_ui_text::format(
-        "ui.view_angles_readout",
-        &[("pitch", &degrees(a.pitch, d)), ("yaw", &degrees(a.yaw, d)), ("roll", &degrees(a.roll, d))],
-    );
+    let angles = tr!("ui.view_angles_readout", pitch = &degrees(a.pitch, d), yaw = &degrees(a.yaw, d), roll = &degrees(a.roll, d));
     let projection = if app.perspective_view() { "ui.view_angles_persp" } else { "ui.view_angles_ortho" };
-    (angles, solidcraft_ui_text::tr(projection).to_string())
+    (angles, solidcraft_ui_text::tr_by_id(projection).to_string())
 }
 
 /// Whether the angle of `axis` (`"yaw"`, `"pitch"` or `"roll"`) is locked in the card (#4581).
@@ -114,7 +112,8 @@ pub(crate) fn apply(app: &mut SolveApp, mut angles: ViewAngles) {
         angles.roll = held.roll;
     }
     let Some(cam) = app.cam.with_view_angles(angles) else { return };
-    let camera = json!({"target": cam.target, "yaw": cam.yaw, "pitch": cam.pitch, "roll": cam.roll, "distance": cam.distance, "fov": cam.fov});
+    // The angles are in the camera's frame, which it says (null for none).
+    let camera = json!({"target": cam.target, "yaw": cam.yaw, "pitch": cam.pitch, "roll": cam.roll, "distance": cam.distance, "fov": cam.fov, "frame": cam.frame});
     if app.run("view.apply", json!({ "camera": camera })).is_ok() {
         app.follow_view_request(true);
     }
@@ -136,7 +135,10 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect) {
     let second = painter.layout_no_wrap(projection.clone(), font, t.text_dim);
     let gap = 2.0;
     let size = vec2(first.size().x.max(second.size().x), first.size().y + gap + second.size().y) + vec2(12.0, 6.0);
-    let chip = Rect::from_min_size(pos2(axis.right() - 4.0 - size.x, axis.bottom() + 2.0), size);
+    let pos = app.preferences.navigator_position;
+    let chip_x = if pos.is_left() { axis.left() + 4.0 } else { axis.right() - 4.0 - size.x };
+    let chip_y = if pos.is_top() { axis.bottom() + 2.0 } else { axis.top() - 2.0 - size.y };
+    let chip = Rect::from_min_size(pos2(chip_x, chip_y), size);
     if !rect.contains_rect(chip) {
         ui.data_mut(|d| d.remove::<ViewAngles>(draft_id()));
         set_readout_rect(ui, rect, None);
@@ -145,9 +147,15 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect) {
     set_readout_rect(ui, rect, Some(chip));
     let mut draft = ui.data(|d| d.get_temp::<ViewAngles>(draft_id()));
     painter.rect(chip, t.radius_sm, t.overlay, t.control_border_stroke(if draft.is_some() { t.accent } else { t.border }), egui::StrokeKind::Inside);
-    let right = chip.right() - 6.0;
-    painter.galley(pos2(right - first.size().x, chip.top() + 3.0), first, t.text);
-    painter.galley(pos2(right - second.size().x, chip.bottom() - 3.0 - second.size().y), second, t.text_dim);
+    if pos.is_left() {
+        let left = chip.left() + 6.0;
+        painter.galley(pos2(left, chip.top() + 3.0), first, t.text);
+        painter.galley(pos2(left, chip.bottom() - 3.0 - second.size().y), second, t.text_dim);
+    } else {
+        let right = chip.right() - 6.0;
+        painter.galley(pos2(right - first.size().x, chip.top() + 3.0), first, t.text);
+        painter.galley(pos2(right - second.size().x, chip.bottom() - 3.0 - second.size().y), second, t.text_dim);
+    }
     crate::scenario::publish_target("view_angles:readout", chip);
     let label = format!("{angles} · {projection}");
     let response = ui.interact(chip, ui.scope_id().with("view_angles_readout"), Sense::click());
@@ -155,7 +163,7 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect) {
     if response.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    let response = response.backing_on_hover_text(solidcraft_ui_text::tr("ui.view_angles_help"));
+    let response = response.backing_on_hover_text(tr!("ui.view_angles_help"));
     if response.clicked() {
         draft = if draft.is_some() { None } else { Some(app.cam.view_angles()) };
     }
@@ -163,20 +171,26 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect) {
         ui.data_mut(|d| d.remove::<ViewAngles>(draft_id()));
         return;
     };
+    let (card_pivot, card_pos) = match pos {
+        crate::prefs::NavigatorPosition::TopLeft => (Align2::LEFT_TOP, chip.left_bottom() + vec2(0.0, 4.0)),
+        crate::prefs::NavigatorPosition::TopRight => (Align2::RIGHT_TOP, chip.right_bottom() + vec2(0.0, 4.0)),
+        crate::prefs::NavigatorPosition::BottomLeft => (Align2::LEFT_BOTTOM, chip.left_top() - vec2(0.0, 4.0)),
+        crate::prefs::NavigatorPosition::BottomRight => (Align2::RIGHT_BOTTOM, chip.right_top() - vec2(0.0, 4.0)),
+    };
     let area = Container::new(ui.ctx(), Surface::Popup)
         .area(egui::Id::unique("sc_view_angles_card"))
         .order(egui::Order::Foreground)
-        .pivot(Align2::RIGHT_TOP)
-        .fixed_pos(chip.right_bottom() + vec2(0.0, 4.0));
+        .pivot(card_pivot)
+        .fixed_pos(card_pos);
     let mut applied = false;
     let card = area.show(ui.ctx(), |ui| {
         let frame = Container::popup_frame(ui.style());
         Container::show_backing(ui, frame, |ui| {
             ui.set_width(260.0);
-            ui.label(egui::RichText::new(solidcraft_ui_text::tr("ui.view_angles")).semibold().color(t.text).size(t.font_caption));
+            ui.label(egui::RichText::new(tr!("ui.view_angles")).semibold().color(t.text).size(t.font_caption));
             for (id, axis) in [("ui.view_angles_pitch", "pitch"), ("ui.view_angles_yaw", "yaw"), ("ui.view_angles_roll", "roll")] {
                 let locked = locked_angle(app, axis);
-                let axis_name = solidcraft_ui_text::tr(id);
+                let axis_name = solidcraft_ui_text::tr_by_id(id);
                 let mut value = match axis {
                     "pitch" => typed.pitch,
                     "yaw" => typed.yaw,
@@ -187,7 +201,7 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect) {
                     ui.horizontal(|ui| {
                         ui.add_enabled_ui(!locked, |ui| ui_kit::angle_field(ui, &mut value));
                         let zero = ui_kit::button(ui, "0°", ui_kit::Button::Enabled(!locked))
-                            .backing_on_hover_text(solidcraft_ui_text::format("ui.view_angles_zero", &[("axis", axis_name)]));
+                            .backing_on_hover_text(tr!("ui.view_angles_zero", axis = axis_name));
                         zeroed = zero.clicked();
                         crate::scenario::publish_target(&format!("view_angles:zero:{axis}"), zero.rect);
                         let mut lock = locked;
@@ -213,7 +227,7 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect) {
                     apply(app, typed);
                 }
             }
-            ui_kit::text(ui, solidcraft_ui_text::tr("ui.view_angles_convention"), ui_kit::Text::Hint("view_angles"));
+            ui_kit::text(ui, tr!("ui.view_angles_convention"), ui_kit::Text::Hint("view_angles"));
             applied = ui_kit::primary_button(ui, "Apply").clicked();
         });
     });

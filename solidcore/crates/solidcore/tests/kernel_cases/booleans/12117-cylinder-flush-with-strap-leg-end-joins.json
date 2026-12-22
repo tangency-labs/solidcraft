@@ -1,0 +1,258 @@
+{
+  "area": "booleans",
+  "bodies": {
+    "b2": {
+      "keeping_splines": false,
+      "trusted": true
+    },
+    "b5": {
+      "keeping_splines": false,
+      "trusted": true
+    }
+  },
+  "calls": [
+    {
+      "inputs": [],
+      "op": "extrude",
+      "outputs": [
+        "b1"
+      ],
+      "params": {
+        "cap": true,
+        "corner": "curvature",
+        "direction": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "distance": 20.0,
+        "draft": 0.0,
+        "profile": [
+          {
+            "line": {
+              "end": [
+                38.75,
+                0.0,
+                -10.0
+              ],
+              "start": [
+                38.75,
+                50.0,
+                -10.0
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                41.25,
+                0.0,
+                -10.0
+              ],
+              "start": [
+                38.75,
+                0.0,
+                -10.0
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                41.25,
+                50.0,
+                -10.0
+              ],
+              "start": [
+                41.25,
+                0.0,
+                -10.0
+              ]
+            }
+          },
+          {
+            "arc": {
+              "axis": [
+                0.0,
+                0.0,
+                1.0
+              ],
+              "center": [
+                0.0,
+                50.0,
+                -10.0
+              ],
+              "end": 3.141592653589793,
+              "radius": 41.25,
+              "reference": [
+                1.0,
+                0.0,
+                0.0
+              ],
+              "start": 0.0
+            }
+          },
+          {
+            "line": {
+              "end": [
+                -38.75,
+                50.00000000000001,
+                -10.0
+              ],
+              "start": [
+                -41.25,
+                50.00000000000001,
+                -10.0
+              ]
+            }
+          },
+          {
+            "arc": {
+              "axis": [
+                -0.0,
+                -0.0,
+                -1.0
+              ],
+              "center": [
+                0.0,
+                50.0,
+                -10.0
+              ],
+              "end": 0.0,
+              "radius": 38.75,
+              "reference": [
+                1.0,
+                0.0,
+                0.0
+              ],
+              "start": -3.141592653589793
+            }
+          }
+        ]
+      }
+    },
+    {
+      "inputs": [
+        "b2"
+      ],
+      "op": "copy",
+      "outputs": [
+        "b3"
+      ],
+      "params": {}
+    },
+    {
+      "inputs": [],
+      "op": "extrude",
+      "outputs": [
+        "b4"
+      ],
+      "params": {
+        "cap": true,
+        "corner": "curvature",
+        "direction": [
+          0.0,
+          1.0,
+          0.0
+        ],
+        "distance": 2.5,
+        "draft": 0.0,
+        "profile": [
+          {
+            "arc": {
+              "axis": [
+                0.0,
+                1.0,
+                0.0
+              ],
+              "center": [
+                0.0,
+                38.75,
+                0.0
+              ],
+              "end": 6.896285307179586,
+              "radius": 10.0,
+              "reference": [
+                -1.0,
+                0.0,
+                0.0
+              ],
+              "start": 0.6131
+            }
+          }
+        ]
+      }
+    },
+    {
+      "inputs": [
+        "b2",
+        "b5"
+      ],
+      "op": "boolean_tagged",
+      "outputs": [
+        "b6"
+      ],
+      "params": {
+        "op": "union"
+      }
+    }
+  ],
+  "case": "12117-cylinder-flush-with-strap-leg-end-joins",
+  "expected": {
+    "body_count": 1,
+    "faces": 8,
+    "method": "Strap: the wall's section is 2.5 thick along the arc (pi 40 long; the annulus half pi (41.25^2 - 38.75^2)/2 = 2.5 pi 40) and the leg (50 long, tangent to the arc's end), times 20: 2.5 (40 pi + 50) 20 = 8783.185307. The disc's half above z = 0 lies in the leg (|x| <= 10, y 38.75..41.25), its half below adds pi 10^2 / 2 * 2.5 = 392.699082. V = 9175.884389. Faces: the arc's outer and inner cylinders, the leg's two planes (each with the half disc's face in it), the arc's free end, the sides x = 10 and x = -10, and the half cylinder = 8.",
+    "source": "analytic",
+    "sources": [
+      "tangency-labs/solidcraft#12117"
+    ],
+    "tolerance": {
+      "rel": 1e-6
+    },
+    "volume_mm3": 9175.88438887831,
+    "what": "a thin strap (a half circle r 40 on YZ, centre (0, 50), and a 50 mm straight leg from its end down to z = 0, 2.5 thick centred, 20 wide in x) joined with a cylinder d 20 x 2.5 along Y centred on the leg's end: its flat faces lie in the leg's faces and its diameter is the strap's width, so the leg's sides are tangent to it. The join failed with 'boolean Union: no result' (0.30)"
+  },
+  "expressible": true,
+  "operation_expressible": true,
+  "outcome": {
+    "ran": true,
+    "raw_counts": {
+      "edges": 18,
+      "faces": 8,
+      "vertices": 12
+    }
+  },
+  "records": "12117-cylinder-flush-with-strap-leg-end-joins.bodies.json.gz",
+  "result": [
+    {
+      "body": "Strap",
+      "made": "b6"
+    }
+  ],
+  "rig": {
+    "error": null,
+    "known_failing": null,
+    "measured": {
+      "area_mm2": 8347.565858160353,
+      "body_count": 1,
+      "edges": 18,
+      "faces": 8,
+      "vertices": 12,
+      "volume_mm3": 9175.88438887832
+    },
+    "refused_with": null,
+    "status": "pass"
+  },
+  "sources": [
+    "tangency-labs/solidcraft#12117"
+  ],
+  "traced_ops": [
+    "extrude",
+    "copy",
+    "extrude",
+    "boolean_tagged"
+  ],
+  "ungraded": [],
+  "what": "a thin strap (a half circle r 40 on YZ, centre (0, 50), and a 50 mm straight leg from its end down to z = 0, 2.5 thick centred, 20 wide in x) joined with a cylinder d 20 x 2.5 along Y centred on the leg's end: its flat faces lie in the leg's faces and its diameter is the strap's width, so the leg's sides are tangent to it. The join failed with 'boolean Union: no result' (0.30)",
+  "why_not": []
+}

@@ -40,7 +40,7 @@ fn some<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Option<T
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = source_required)]
 pub struct InsertDrawingKeys {
-    /// The drawing itself, as text. Wins over `path`. At most 16 MiB (`MAX_DRAWING_BYTES`).
+    /// The drawing itself, as text. Wins over `path`. At most 64 MiB (`MAX_DRAWING_BYTES`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<DrawingText>,
     /// The drawing file to read (not blank, fewer than 4096 UTF-8 bytes). Used when `text` is
@@ -52,6 +52,11 @@ pub struct InsertDrawingKeys {
     /// origin goes; with "center", where the drawing's middle goes.
     #[serde(default)]
     pub at: Option<Point2>,
+    /// DXF 3D import only (`three_d`), mm. Moves the placed drawing up or down, as `at` moves it
+    /// across. It shifts the file's own heights (after `scale`) for both `align` choices, which
+    /// leave the heights as they are. A value that is not finite is read as 0. Default: 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at_z: Option<f64>,
     /// A size factor, 1e-9 to 1e6 (a value outside is read as 1). Default: 1. Used only when
     /// neither `width` nor `height` is given.
     #[serde(default)]
@@ -80,15 +85,63 @@ pub struct InsertDrawingKeys {
     /// height). Default: geometry. "viewbox" is for SVG drawings that have a sheet; a DXF has none.
     #[serde(default)]
     pub size_from: Option<DrawingSizeFrom>,
+    /// The dots per inch an SVG's pixels (its user units, and lengths without a unit) are read at,
+    /// 1 to 10000: a file drawn at 72 dpi comes in at the size it was drawn at with 72. Lengths
+    /// with their own unit (`mm`, `in`, `pt`) keep it. Default: 96, as CSS has it. For SVG
+    /// drawings; a DXF has no pixels.
+    #[serde(default)]
+    pub dpi: Option<f64>,
     /// The distance in mm within which ends join into one point, 1e-9 to 10 (a value outside is
     /// brought inside; one that is not above 0 reads as the default). Default: 0.0001.
     #[serde(default)]
     pub tolerance: Option<f64>,
+    /// How far in mm a removed vertex may lie from the outline kept, measured on the drawing as
+    /// it is drawn (the same at any `scale`), 0 to 100 (a value outside is brought inside, and
+    /// never more than a hundredth of the drawing). Runs of consecutive lines that meet end to
+    /// end are replaced by fewer lines that follow them within it, so a dense drawing comes in
+    /// with fewer curves; arcs, circles, ellipses, splines, conics and text stay as drawn.
+    /// Default: 0, every edge as drawn.
+    #[serde(default)]
+    pub simplify: Option<f64>,
+    /// `true` makes the curves the drawing adds one group, as `sketch.group.make` makes one, with Fixed
+    /// scale: they keep their shape and move and turn as one. The group's origin goes where `at`
+    /// puts the file's origin (with `align` "center", the drawing's middle; with `size_from`
+    /// "viewbox" as well, the sheet's middle) and its axis runs along `angle`, about as long as
+    /// the drawing is large. Text stays outside the group (groups of text are not supported yet).
+    /// The reply's `group` gives the group. Default: false.
+    #[serde(default)]
+    pub group: Option<bool>,
     /// `true` puts a Fix constraint on every point the drawing adds (as `sketch.constraint.fix`
     /// does), so it stays where it is put; a circle's or ellipse's radius stays free, and text and
-    /// the points the sketch already had are not touched. Default: false.
+    /// the points the sketch already had are not touched. With `group`, only the group's two
+    /// axis ends are fixed (and any point no curve holds), which holds the whole group; Ungroup
+    /// Group then leaves its curves free and only the axis line fixed. Default: false.
     #[serde(default)]
     pub fixed: Option<bool>,
+    /// DXF only. `true` reads the drawing in 3D: LINE, POINT, POLYLINE (3D vertices) and LWPOLYLINE
+    /// keep their Z and come in as 3D lines and points in a 3D sketch (turned on for the sketch).
+    /// Arcs, circles, splines, text and blocks are left out. The file's `$INSUNITS` apply, and
+    /// `scale`, `width`, `height`, `angle` (about Z), `align` and `at` ([x, y]) place the drawing
+    /// as they do in 2D. `group` and `simplify` are refused with it. Default: false, which
+    /// flattens onto the sketch plane as before.
+    #[serde(default)]
+    pub three_d: Option<bool>,
+    /// DXF with `three_d` only. The layers to read, by name (any case): only the entities on them
+    /// come in. A name the file has no layer for is refused, and the message lists the layers it
+    /// does have. Default: every layer.
+    #[serde(default)]
+    pub layers: Option<Vec<String>>,
+    /// DXF 3D import only. `true` puts each layer in a 3D sketch of its own, named after the layer,
+    /// when no sketch is being edited; `false` puts everything in one sketch. An edited sketch
+    /// always takes everything. Default: true.
+    #[serde(default)]
+    pub by_layer: Option<bool>,
+    /// DXF 3D import only. A closed polyline whose corners lie within this many mm of one plane,
+    /// measured after the drawing is placed, is snapped onto that plane (loops that share corners are flattened together and stay joined),
+    /// so it is found as a planar 3D loop; one further off is left as measured. Default: none (0):
+    /// nothing is moved.
+    #[serde(default)]
+    pub flatten: Option<f64>,
     /// Read only when no sketch is being edited: the plane of the new sketch, as `sketch.create`
     /// takes it. Default: XY. Ignored (and not checked) while a sketch is being edited.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -124,8 +177,9 @@ fn read_keys<'de, D: Deserializer<'de>>(d: D) -> Result<InsertDrawingKeys, D::Er
     serde_path_to_error::deserialize(&value).map_err(|e| D::Error::custom(located(&e)))
 }
 
-/// Insert an ASCII DXF drawing into a sketch as curves: the active sketch, or a new one when none
-/// is being edited. Give the drawing as `path` or as `text`. Blocks are expanded. It can be
+/// Insert a DXF drawing into a sketch as curves: the active sketch, or a new one when none is
+/// being edited. Give the drawing as `path` (an ASCII or a binary DXF file) or as `text` (ASCII
+/// DXF). Blocks are expanded. It can be
 /// sized, turned and placed. Text in the drawing becomes sketch text. One undo step.
 #[derive(Debug)]
 pub struct InsertDxfParams(pub InsertDrawingKeys);
@@ -147,7 +201,7 @@ impl JsonSchema for InsertDxfParams {
     }
 }
 
-const INSERT_DXF: &str = "Insert an ASCII DXF drawing into a sketch as curves: the active sketch, or a new one when none is being edited. Give the drawing as `path` or as `text`. Blocks are expanded. It can be sized, turned and placed. Text in the drawing becomes sketch text. One undo step.";
+const INSERT_DXF: &str = "Insert a DXF drawing into a sketch as curves: the active sketch, or a new one when none is being edited. Give the drawing as `path` (an ASCII or a binary DXF file) or as `text` (ASCII DXF). Blocks are expanded. It can be sized, turned and placed. Text in the drawing becomes sketch text. One undo step.";
 
 /// Insert an SVG drawing into a sketch as curves: the active sketch, or a new one when none is
 /// being edited. Give the drawing as `path` or as `text`. It can be sized, turned and placed.
@@ -155,9 +209,16 @@ const INSERT_DXF: &str = "Insert an ASCII DXF drawing into a sketch as curves: t
 #[derive(Debug)]
 pub struct InsertSvgParams(pub InsertDrawingKeys);
 
+/// The keys only a DXF insert reads.
+const DXF_ONLY_KEYS: [&str; 5] = ["three_d", "layers", "by_layer", "flatten", "at_z"];
+
 impl<'de> Deserialize<'de> for InsertSvgParams {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        read_keys(d).map(InsertSvgParams)
+        let value = Value::deserialize(d)?;
+        if let Some(key) = DXF_ONLY_KEYS.iter().find(|k| value.get(**k).is_some_and(|v| !v.is_null())) {
+            return Err(D::Error::custom(whole(format!("`{key}` is for DXF drawings; an SVG has no layers or Z"))));
+        }
+        read_keys(value).map(InsertSvgParams).map_err(D::Error::custom)
     }
 }
 
@@ -167,6 +228,11 @@ impl JsonSchema for InsertSvgParams {
     }
     fn json_schema(generator: &mut SchemaGenerator) -> Schema {
         let mut schema = InsertDrawingKeys::json_schema(generator);
+        if let Some(props) = schema.get_mut("properties").and_then(Value::as_object_mut) {
+            for k in DXF_ONLY_KEYS {
+                props.remove(k);
+            }
+        }
         schema.insert("description".into(), INSERT_SVG.into());
         schema
     }
@@ -576,11 +642,19 @@ pub struct DrawingInserted {
     /// With `fixed: true`: how many points got a Fix constraint. Left out otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fixed: Option<usize>,
+    /// With `group: true`: the group the drawing's curves became. Left out otherwise, and when
+    /// the drawing added no curves.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<InsertedGroup>,
     /// The sketch's solve afterwards; null when it was not solved.
     pub info: Option<SketchSolve>,
     /// Everything the call added to the sketch: `{points, curves, constraints, dimensions}`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created: Option<Created>,
+    /// With a 3D DXF import into one sketch per layer: each layer, its sketch and how many curves
+    /// and points it holds. Left out otherwise.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub layers: Vec<InsertedLayer>,
     /// What the reading kept as drawn but warns about: each SVG curve SolidCraft's curve check
     /// refuses, by its number in the drawing and its ends, so a body made from it would fail.
     /// Left out when there is none.
@@ -589,6 +663,30 @@ pub struct DrawingInserted {
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
+}
+
+/// One DXF layer of a per-layer 3D import.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct InsertedLayer {
+    /// The layer's name in the file.
+    pub layer: String,
+    /// The 3D sketch it went into, by feature id.
+    pub sketch: u64,
+    /// How many curves and points it holds.
+    pub curves: usize,
+}
+
+/// The group an insert with `group: true` made: its id, with the axis and origin `sketch.group.make`
+/// also replies with.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct InsertedGroup {
+    /// The group's id.
+    pub id: String,
+    /// The group's axis, a construction line from its origin along the insert angle: constrain
+    /// it to turn the group.
+    pub axis: String,
+    /// The group's origin, the axis start: constrain it to place the group.
+    pub origin: String,
 }
 
 /// A sketch's solve, as the sketch commands report it.
@@ -601,8 +699,8 @@ pub struct SketchSolve {
 }
 
 /// Save a sketch's curves as an ASCII DXF: to the file `path`, or, without it, as text in the
-/// reply. Construction curves are left out; splines and other curves are written as line
-/// segments.
+/// reply. Construction curves are left out; without `curves`, splines and other curves are
+/// written as line segments.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ExportDxfParams {
@@ -629,6 +727,11 @@ pub struct ExportDxfParams {
     /// `true` writes closed loops as LWPOLYLINE with arc bulges. Default: false (LINE and ARC).
     #[serde(default, deserialize_with = "dxf_join")]
     pub join: Option<bool>,
+    /// As the flat pattern's DXF. exact: an ellipse as ELLIPSE, splines and the other curves as
+    /// SPLINE (an AutoCAD 2000 file). arcs: tangent arcs and lines within 0.001 mm, for machines
+    /// that read only those. Default: splines and other curves as line segments.
+    #[serde(default)]
+    pub curves: Option<super::sheet::DxfCurvesParam>,
 }
 
 /// The units `sketch.export_dxf` takes, in lower case (the handler reads them in any case).
@@ -690,6 +793,9 @@ fn dxf_join<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
 pub struct ExportDxfResult {
     #[serde(flatten)]
     pub exported: DxfExported,
+    /// What the sketch holds that the file does not.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -762,6 +868,9 @@ fn svg_units_schema(_: &mut SchemaGenerator) -> Schema {
 pub struct ExportSvgResult {
     #[serde(flatten)]
     pub exported: SvgExported,
+    /// What the sketch holds that the file does not.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -807,6 +916,14 @@ pub struct DrawingBoundsParams {
     #[serde(default, deserialize_with = "drawing_format", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "drawing_format_schema")]
     pub format: Option<String>,
+    /// The dots per inch an SVG's pixels are read at, 1 to 10000, as `sketch.insert_svg`'s
+    /// `dpi`. Default: 96. For SVG drawings; a DXF has no pixels.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dpi: Option<f64>,
+    /// Whether to also work out the smallest Simplify distance at which the insert fits a
+    /// sketch, as `auto_simplify`. Default: false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fit: Option<bool>,
 }
 
 /// The `anyOf` saying a drawing must come from `text` or from a `path` the handler reads.
@@ -815,7 +932,7 @@ fn source_any_of() -> Value {
     serde_json::json!([{"required": ["text"]}, {"required": ["path"], "properties": {"path": read_path}}])
 }
 
-/// `sketch.drawing_bounds` reads no key but these three, so only the source rule applies.
+/// `sketch.drawing_bounds` has no rule across its keys but the source one.
 fn bounds_source_required(schema: &mut Schema) {
     schema.insert("anyOf".into(), source_any_of());
 }
@@ -862,6 +979,18 @@ pub struct DrawingBoundsResult {
     /// SVG that names no sheet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sheet: Option<DrawingBox>,
+    /// How many drawn entities the file has (lines, arcs, circles, ellipses, splines, conics and
+    /// texts): about what the insert adds curves for, so a window can tell whether the sketch
+    /// takes the drawing as drawn. This includes text and points, which do not become curves,
+    /// and short edges that insertion may collapse when it welds endpoints. Placement, scale
+    /// and the insertion tolerance can therefore change the number of curves actually added.
+    pub edges: usize,
+    /// With `fit`: the smallest Simplify distance, mm on the drawing to 0.01, at which the insert
+    /// adds it to a sketch without running out of points or curves: 0 when it fits as drawn.
+    /// Left out when no distance up to the cap (a hundredth of the drawing's span, and 100 mm)
+    /// does, and when `fit` is not given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_simplify: Option<f64>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,

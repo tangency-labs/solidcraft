@@ -33,6 +33,7 @@ use solidcore::curve::curve::Curve;
 use solidcore::error::SolidError;
 use solidcore::geom::context::NotifyCallback;
 use solidcore::geom::object::{NotifyOperation, ObjectRef};
+use solidcore::math::det;
 use solidcore::nurbs::b_spline_curve::p1::{
     BSplineCurve, BSplineCurveForm, CanonicalData, KnotType,
 };
@@ -118,7 +119,7 @@ const BOW: f64 = 0.001;
 fn bowed_polygon(sides: u64) -> Vec<Curve> {
     let corner = |i: u64| {
         let a = 2.0 * std::f64::consts::PI * i as f64 / sides as f64;
-        Vec3::new(RADIUS * a.cos(), RADIUS * a.sin(), 0.0)
+        Vec3::new(RADIUS * det::cos(a), RADIUS * det::sin(a), 0.0)
     };
     (0..sides)
         .map(|i| {
@@ -218,8 +219,8 @@ fn taper_extrude_past_the_centre_still_builds_its_pyramid() {
             (b.faces().len(), b.edges().len(), b.vertices().len()),
             (n, 2 * n, n + 1)
         );
-        let inradius = RADIUS * (std::f64::consts::PI / sides as f64).cos();
-        let apex_z = HEIGHT * inradius / (HEIGHT * 72.0_f64.to_radians().tan());
+        let inradius = RADIUS * det::cos(std::f64::consts::PI / sides as f64);
+        let apex_z = HEIGHT * inradius / (HEIGHT * det::tan(72.0_f64.to_radians()));
         let points: Vec<Point3> = b
             .vertices()
             .ids()
@@ -235,7 +236,7 @@ fn taper_extrude_past_the_centre_still_builds_its_pyramid() {
         );
         // the other vertices are the polygon's corners
         for p in points.iter().filter(|p| **p != apex) {
-            let r = p.x.hypot(p.y);
+            let r = det::hypot(p.x, p.y);
             assert!(
                 p.z.abs() < 1e-12 && (r - RADIUS).abs() < 1e-9 * RADIUS,
                 "{p:?}"
@@ -247,7 +248,7 @@ fn taper_extrude_past_the_centre_still_builds_its_pyramid() {
 /// The apex height of the `sides`-gon's pyramid drafted 72 degrees: where the walls' inward
 /// offset, `z tan 72°`, reaches the inradius `r cos(pi / n)`.
 fn apex_z(sides: u64) -> f64 {
-    RADIUS * (std::f64::consts::PI / sides as f64).cos() / 72.0_f64.to_radians().tan()
+    RADIUS * det::cos(std::f64::consts::PI / sides as f64) / det::tan(72.0_f64.to_radians())
 }
 
 /// The `sides`-gon tapered to `height` at 72 degrees with linear (tangent) corners and the
@@ -303,7 +304,7 @@ fn assert_open_pyramid_of(sides: u64, curves: &[Curve]) {
         "apex {apex:?}, expected z {want}"
     );
     for p in points.iter().filter(|p| **p != apex) {
-        let r = p.x.hypot(p.y);
+        let r = det::hypot(p.x, p.y);
         assert!(
             p.z.abs() < 1e-12 && (r - RADIUS).abs() < 1e-9 * RADIUS,
             "{p:?}"
@@ -315,13 +316,14 @@ fn assert_open_pyramid_of(sides: u64, curves: &[Curve]) {
 /// solid pyramid: valid at Level 2, a manifold solid of `n + 1` faces, its volume the
 /// pyramid's `A z / 3` with `A = n R^2 sin(2 pi / n) / 2`. The volume is integrated to a
 /// relative accuracy of `1e-10`, and the apex height is within `1e-9` relative (checked
-/// above), so the volume is within `2e-9` relative of the closed form.
-fn assert_closed_pyramid(sides: u64) {
+/// above), so the volume is within `2e-9` relative of the closed form. Tapered to `height`
+/// (at or past the apex) with the end caps `caps`.
+fn assert_closed_pyramid(sides: u64, height: f64, caps: i32) {
     use solidcore::geom::attribute::{AttributeStore, ObjectKey};
     use solidcore::mass::integrator::properties::{brep_volume, PropertyAttributes};
     use solidcore::topology::brep::p2::is_manifold_solid;
     use solidcore::topology::brep::validation::{check_brep, CheckLevel};
-    let sweeps::TaperExtrude::Solid(mut b) = tangent_taper(sides, HEIGHT, 1) else {
+    let sweeps::TaperExtrude::Solid(mut b) = tangent_taper(sides, height, caps) else {
         panic!("the {sides}-gon's pyramid is refused");
     };
     let mut k = Kernel::default();
@@ -340,7 +342,7 @@ fn assert_closed_pyramid(sides: u64) {
     };
     let v = brep_volume(&k, &mut b, 1e-10, &attributes).unwrap();
     let area =
-        sides as f64 * RADIUS * RADIUS * (2.0 * std::f64::consts::PI / sides as f64).sin() / 2.0;
+        sides as f64 * RADIUS * RADIUS * det::sin(2.0 * std::f64::consts::PI / sides as f64) / 2.0;
     let want = area * apex_z(sides) / 3.0;
     assert!(
         (v - want).abs() <= 2e-9 * want,
@@ -354,7 +356,7 @@ fn assert_closed_pyramid(sides: u64) {
 fn the_tangent_rule_closes_the_octagon_at_its_apex() {
     within_budget(std::time::Duration::from_secs(300), || {
         assert_open_pyramid(8);
-        assert_closed_pyramid(8);
+        assert_closed_pyramid(8, HEIGHT, 1);
     });
 }
 
@@ -363,25 +365,17 @@ fn the_tangent_rule_closes_the_octagon_at_its_apex() {
 fn the_tangent_rule_closes_the_16_gon_at_its_apex() {
     within_budget(std::time::Duration::from_secs(300), || {
         assert_open_pyramid(16);
-        assert_closed_pyramid(16);
+        assert_closed_pyramid(16, HEIGHT, 1);
     });
 }
 
-/// A pyramid whose apex lands on the far end would pinch the far end to a point: still
-/// refused where the walls close, at a corner of the polygon.
+/// A pyramid whose apex lands on the far end closes there: the same solid pyramid, capped at
+/// the polygon with no section left at the far end to cap. It was refused at a corner of the
+/// polygon.
 #[test]
-fn an_apex_on_the_far_end_is_still_refused() {
+fn an_apex_on_the_far_end_closes_there() {
     within_budget(std::time::Duration::from_secs(300), || {
-        let result = tangent_taper(8, apex_z(8), 3);
-        let sweeps::TaperExtrude::Refused(refusal) = result else {
-            panic!("built: {result:?}");
-        };
-        assert_eq!(refusal.reason, sweeps::TaperCornerRefusal::WallCloses);
-        let r = refusal.corner.x.hypot(refusal.corner.y);
-        assert!(
-            (r - RADIUS).abs() < 1e-9 * RADIUS && refusal.corner.z.abs() < 1e-12,
-            "{refusal:?}"
-        );
+        assert_closed_pyramid(8, apex_z(8), 3);
     });
 }
 
@@ -405,7 +399,7 @@ const DRILL_DEG: f64 = 60.0;
 /// Where the drill point's wall reaches the circle's centre: its inward offset at height
 /// `z`, `z tan 60°`, is the radius at `z = r / tan 60°` (0.6928 mm).
 fn drill_apex() -> f64 {
-    DRILL_R / DRILL_DEG.to_radians().tan()
+    DRILL_R / det::tan(DRILL_DEG.to_radians())
 }
 
 /// The circle of radius [`DRILL_R`] about `(0, 0, z0)` in a plane parallel to XY, one full
@@ -489,7 +483,7 @@ fn assert_drill_point(height: f64, z0: f64, corner: sweeps::OffsetCornerType) {
         "apex {apex:?}, expected {want_z} past z0 {z0}"
     );
     for p in points.iter().filter(|p| **p != apex) {
-        let r = p.x.hypot(p.y);
+        let r = det::hypot(p.x, p.y);
         assert!(
             (p.z - z0).abs() < 1e-12 && (r - DRILL_R).abs() < 1e-9 * DRILL_R,
             "{p:?}"

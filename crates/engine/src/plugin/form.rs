@@ -123,6 +123,7 @@ pub fn form_errors(session: &Session, schema: &Value, params: &Value) -> BTreeMa
                     crate::Sel::Edge { .. } => "edge",
                     crate::Sel::Profile { .. } => "profile",
                     crate::Sel::ExternalSketchPoint { .. } => "sketch_point",
+                    crate::Sel::Vertex { .. } => "vertex",
                     crate::Sel::SketchCurve { sketch: Some(_), .. } | crate::Sel::ExternalSketchCurve { .. } => "sketch_curve",
                     _ => return false,
                 };
@@ -154,15 +155,19 @@ fn pick_exists(session: &Session, pick: &crate::Sel) -> bool {
                 return false;
             }
             crate::kernel::start();
-            solidcraft_kernel::services::pick::stored_face(b.body.record(), *index, [point.x, point.y, point.z]).is_ok_and(|exists| exists)
+            solidcraft_kernel::points::stored_face(&b.body, *index, [point.x, point.y, point.z]).is_ok_and(|exists| exists)
         }),
         Sel::Edge { body, index, point } => state.body(body).is_some_and(|b| {
             if b.body.is_mesh() {
                 return false;
             }
             crate::kernel::start();
-            solidcraft_kernel::services::pick::stored_edge(b.body.record(), *index, [point.x, point.y, point.z]).is_ok_and(|exists| exists)
+            solidcraft_kernel::points::stored_edge(&b.body, *index, [point.x, point.y, point.z]).is_ok_and(|exists| exists)
         }),
+        // A snap point (a hole's centre) is not on the body: the pick names the body it was
+        // woken on, and its point is the world point clicked. A point on no body (the origin, a
+        // sketch line's middle) has an empty body and stands for its world point alone.
+        Sel::Vertex { body, point } => (body.is_empty() || state.body(body).is_some()) && [point.x, point.y, point.z].iter().all(|c| c.is_finite()),
         Sel::Profile { sketch, index } => state.sketch(*sketch).is_some_and(|s| s.profiles.get(*index).is_some()),
         Sel::ExternalSketchPoint { sketch, id } => state.sketch(*sketch).is_some_and(|s| s.sketch.point_index(id).is_some()),
         Sel::ExternalSketchCurve { sketch, id } | Sel::SketchCurve { sketch: Some(sketch), id } => {

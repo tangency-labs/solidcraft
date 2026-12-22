@@ -2,9 +2,11 @@
 //! and motion links closed by equality constraints. The `checker_*` tests read the file back and
 //! move it as MuJoCo does, against values worked out by hand.
 
+use cad_geom::det::DetMath;
 use std::collections::BTreeMap;
 
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 use solidcraft_io::MjcfPackage;
 
 use super::urdf_tests::{M4, fan, hinge, joint, link, m4_apply, m4_mul, m4_rot, m4_shift, occ, run, temp, tool_frame, two_cubes};
@@ -314,7 +316,7 @@ fn checker_planar_moves_b_in_the_face() {
     run(&mut s, "joint.drive", json!({"joint": "J", "values": [2, 3, 40]}));
     let m = Model::of(&s);
     let c = m.com("B", &[]);
-    assert_near(&[(c[0] - 0.005).hypot(c[1] - 0.005), c[2]], &[13f64.sqrt() * 1e-3, 0.015], "centre");
+    assert_near(&[(c[0] - 0.005).det_hypot(c[1] - 0.005), c[2]], &[13f64.sqrt() * 1e-3, 0.015], "centre");
     assert_near(&m.com("B", &[("J_dof1", 0.0), ("J_dof2", 0.0)]), &[0.005, 0.005, 0.015], "back on the axis");
 }
 
@@ -327,7 +329,7 @@ fn checker_ball_is_written_where_b_is() {
     run(&mut s, "joint.drive", json!({"joint": "J", "values": [20, 30, 40]}));
     let c = Model::of(&s).com("B", &[]);
     let d = [c[0] - 0.005, c[1] - 0.005, c[2] - 0.01];
-    assert_near(&[d.iter().map(|x| x * x).sum::<f64>().sqrt(), d[2]], &[0.005, 0.005 * 30f64.to_radians().cos()], "centre");
+    assert_near(&[d.iter().map(|x| x * x).sum::<f64>().sqrt(), d[2]], &[0.005, 0.005 * 30f64.to_radians().det_cos()], "centre");
 }
 
 /// (driver, constant, ratio) of the coupling of `joint`, whichever way round it is written. Written
@@ -397,6 +399,48 @@ fn mjcf_writes_saved_damping_and_friction() {
     assert_eq!((j.get("damping"), j.get("frictionloss")), ("0.1", "0.02"));
 }
 
+/// Each hinge and slide gets a motor on it, limited to its saved effort; without one, unlimited.
+#[test]
+fn mjcf_gives_each_moving_joint_a_motor_within_its_effort() {
+    let mut s = fan(&["revolute", "slider"]);
+    run(&mut s, "joint.dynamics", json!({"joint": "J0", "effort": 12.5}));
+    let m = Model::of(&s);
+    let motors = m.within("actuator", "motor");
+    assert_eq!(motors.iter().map(|a| (a.get("name"), a.get("joint"))).collect::<Vec<_>>(), [("J0", "J0"), ("J1", "J1")]);
+    assert_near(&motors[0].numbers("ctrlrange"), &[-12.5, 12.5], "ctrlrange");
+    assert_eq!(motors[1].get("ctrlrange"), "", "no effort saved: no limit");
+}
+
+/// A joint that follows another, one held at a single value and a ball joint get no motor: the
+/// first two would fight the constraint that moves or holds them.
+#[test]
+fn mjcf_gives_no_motor_to_a_follower_a_held_joint_or_a_ball() {
+    let mut s = fan(&["revolute", "revolute"]);
+    run(&mut s, "joint.gear", json!({"a": "J0", "b": "J1", "ra": 10, "rb": 20}));
+    assert_eq!(Model::of(&s).names("motor"), ["J0"]);
+
+    let mut s = two_cubes();
+    joint(&mut s, "revolute", "Turn", json!([[-30, 45]]));
+    s.doc_mut().assembly.joints[0].limits = vec![Some((0.3, 0.3))];
+    assert!(Model::of(&s).names("motor").is_empty());
+
+    let mut s = two_cubes();
+    joint(&mut s, "ball", "Ball", Value::Null);
+    let p = package(&s);
+    assert!(!p.xml.contains("<actuator>"), "{}", p.xml);
+}
+
+/// A link driven by a ball joint is left out, so the joint it would drive keeps its motor: without
+/// the link it moves on its own.
+#[test]
+fn mjcf_keeps_the_motor_of_a_joint_whose_link_is_left_out() {
+    let mut s = fan(&["ball", "revolute"]);
+    link(&mut s, "J0", "J1", 2.0, 0.0);
+    let p = package(&s);
+    assert!(!p.xml.contains("<equality>"), "{}", p.xml);
+    assert_eq!(Model::read(&p.xml).names("motor"), ["J1"]);
+}
+
 /// A 10 mm cube that collides as a box is drawn by its mesh and collides as its half sizes, 5 mm.
 #[test]
 fn mjcf_writes_collision_shapes() {
@@ -410,6 +454,100 @@ fn mjcf_writes_collision_shapes() {
     assert_eq!((drawn.get("type"), drawn.get("contype"), drawn.get("conaffinity")), ("mesh", "0", "0"));
     assert_eq!(shape.get("type"), "box");
     assert_near(&shape.numbers("size"), &[0.005, 0.005, 0.005], "half sizes");
+}
+
+/// A route asked for as a tendon is a spatial tendon through a site at each anchor, each site in
+/// the body of the part its anchor is on. At the pose written and at another, the tendon's length
+/// (its sites' distances, posed as MuJoCo poses the bodies) is the route's polyline through its
+/// anchors as `route.list` places them. A route not asked for is not written.
+#[test]
+fn checker_a_route_is_a_tendon_through_sites_on_its_parts() {
+    let mut s = hinge();
+    let anchors = json!([{"occurrence": "LeafA", "point": [5, 5, 5]}, {"occurrence": "LeafB", "point": [30, 6, 2]}, {"occurrence": "LeafB", "point": [42, 1, 7]}]);
+    run(&mut s, "route.create", json!({"name": "Tendon", "anchors": anchors}));
+    run(
+        &mut s,
+        "route.create",
+        json!({"name": "Lead", "anchors": [{"occurrence": "LeafA", "point": [1, 1, 1]}, {"occurrence": "LeafB", "point": [30, 1, 1]}]}),
+    );
+    let polyline = |s: &mut Session| -> f64 {
+        let listed = run(s, "route.list", json!({}));
+        let route = listed["routes"].as_array().unwrap().iter().find(|r| r["name"] == "Tendon").unwrap().clone();
+        let at: Vec<[f64; 3]> = route["anchors"].as_array().unwrap().iter().map(|a| serde_json::from_value(a["at"].clone()).unwrap()).collect();
+        at.windows(2).map(|w| (0..3).map(|k| (w[1][k] - w[0][k]) * (w[1][k] - w[0][k])).sum::<f64>().sqrt()).sum::<f64>() * 1e-3
+    };
+    let options = solidcraft_io::MjcfOptions { tendons: Some(vec!["Tendon".into()]), ..Default::default() };
+    let p = solidcraft_io::mjcf_with(&s.doc, &s.doc.painted(&s.model.state()), "t", &options).unwrap();
+    assert!(p.warnings.is_empty(), "{:?}", p.warnings);
+    let m = Model::read(&p.xml);
+    let tendon: Vec<&str> = m.within("spatial", "site").iter().map(|e| e.get("site")).collect();
+    assert_eq!(tendon.len(), 3, "{}", p.xml);
+    assert_eq!(m.all("spatial").count(), 1, "only the route asked for: {}", p.xml);
+    let length = |q: &[(&str, f64)]| -> f64 {
+        let at: Vec<[f64; 3]> = tendon
+            .iter()
+            .map(|name| {
+                let site = m.all("site").find(|e| e.get("name") == *name).unwrap_or_else(|| panic!("no site {name}"));
+                match site.parent.map(|i| &m.0[i]) {
+                    Some(body) if body.tag == "body" => m4_apply(&m.frame(body.get("name"), q), site.three("pos")),
+                    _ => site.three("pos"),
+                }
+            })
+            .collect();
+        at.windows(2).map(|w| (0..3).map(|k| (w[1][k] - w[0][k]) * (w[1][k] - w[0][k])).sum::<f64>().sqrt()).sum()
+    };
+    let here = polyline(&mut s);
+    assert!((length(&[]) - here).abs() < 1e-9, "{} m, route {here} m", length(&[]));
+    run(&mut s, "joint.drive", json!({"joint": "Hinge", "value": 40}));
+    let there = polyline(&mut s);
+    assert!((there - here).abs() > 1e-4, "the pose changes the route: {here} {there}");
+    let turned = length(&[("Hinge", 40f64.to_radians())]);
+    assert!((turned - there).abs() < 1e-9, "{turned} m, route {there} m");
+    // Asked for by a name no route has: a warning.
+    let options = solidcraft_io::MjcfOptions { tendons: Some(vec!["Nothing".into()]), ..Default::default() };
+    let p = solidcraft_io::mjcf_with(&s.doc, &s.doc.painted(&s.model.state()), "t", &options).unwrap();
+    assert!(p.warnings.iter().any(|w| w.contains("`Nothing`")), "{:?}", p.warnings);
+    // An anchor whose linked source changed under it is broken, as `route.list` says: the route
+    // is left out, with a warning.
+    let source = solidcraft_doc::routes::RouteSource {
+        link: 999,
+        fingerprint: Some("gone".into()),
+        configuration: None,
+        configuration_identity: None,
+        records_sha256: Some("gone".into()),
+        payload_is_file: false,
+    };
+    let route = s.doc_mut().cable_routes.iter_mut().find(|r| r.name == "Tendon").unwrap();
+    route.anchors[1].sources = vec![source];
+    let options = solidcraft_io::MjcfOptions { tendons: Some(vec!["Tendon".into()]), ..Default::default() };
+    let p = solidcraft_io::mjcf_with(&s.doc, &s.doc.painted(&s.model.state()), "t", &options).unwrap();
+    assert_eq!(Model::read(&p.xml).all("spatial").count(), 0, "{}", p.xml);
+    assert!(p.warnings.iter().any(|w| w.contains("`Tendon`") && w.contains("broken")), "{:?}", p.warnings);
+}
+
+/// Site names are one namespace: a route named `Cable` beside a frame named `Cable_0` gives its
+/// anchors sites of other names, and the tendon names its own sites.
+#[test]
+fn a_tendons_sites_keep_clear_of_frame_site_names() {
+    let mut s = two_cubes();
+    joint(&mut s, "revolute", "Turn", json!([]));
+    let b = occ(&s, "B");
+    run(&mut s, "joint.origin", json!({"name": "Cable_0", "occurrence": b, "face": [5, 5, 20], "export_frame": true}));
+    run(
+        &mut s,
+        "route.create",
+        json!({"name": "Cable", "anchors": [{"occurrence": "A", "point": [1, 1, 1]}, {"occurrence": "B", "point": [2, 2, 2]}]}),
+    );
+    let options = solidcraft_io::MjcfOptions { tendons: Some(Vec::new()), ..Default::default() };
+    let p = solidcraft_io::mjcf_with(&s.doc, &s.doc.painted(&s.model.state()), "t", &options).unwrap();
+    let m = Model::read(&p.xml);
+    let sites: Vec<&str> = m.all("site").map(|e| e.get("name")).filter(|n| !n.is_empty()).collect();
+    let unique: std::collections::BTreeSet<&&str> = sites.iter().collect();
+    assert_eq!(unique.len(), sites.len(), "{}", p.xml);
+    assert!(sites.contains(&"Cable_0"), "{sites:?}");
+    let refs: Vec<&str> = m.within("spatial", "site").iter().map(|e| e.get("site")).collect();
+    assert_eq!(refs.len(), 2, "{}", p.xml);
+    assert!(refs.iter().all(|r| sites.contains(r) && *r != "Cable_0"), "{refs:?} {sites:?}");
 }
 
 #[test]

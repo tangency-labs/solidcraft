@@ -7,12 +7,13 @@
 
 use super::CommandSpec;
 
-/// Original Drawing artwork, tracked for owner review.
-pub const PENDING_ICONS: &[(&str, &str)] = &[
+/// Original Drawing artwork, tracked for owner review independently of command implementation.
+pub const ICONS: &[(&str, &str)] = &[
     ("drawing.annotations.align", "drawing_align_annotations"),
     ("drawing.annotations.space", "drawing_space_annotations"),
     ("drawing.balloon", "drawing_balloon"),
     ("drawing.balloon.auto", "drawing_auto_balloon"),
+    ("drawing.centre_line", "drawing_centre_line"),
     ("drawing.centre_mark", "drawing_centre_mark"),
     ("drawing.check.planned", "drawing_check"),
     ("drawing.datum", "drawing_datum"),
@@ -23,13 +24,12 @@ pub const PENDING_ICONS: &[(&str, &str)] = &[
     ("drawing.dimension.tidy", "drawing_dimension_tidy"),
     ("drawing.gdt", "drawing_gdt"),
     ("drawing.hatch", "drawing_hatch"),
-    ("drawing.hole_callout", "drawing_hole_callout"),
+    ("drawing.hole_callout.planned", "drawing_hole_callout"),
     ("drawing.image", "drawing_image"),
     ("drawing.leader", "drawing_leader"),
     ("drawing.note", "drawing_note"),
     ("drawing.note.chamfer", "drawing_chamfer_note"),
     ("drawing.parts_list", "drawing_parts_list"),
-    ("drawing.parts_list.renumber", "drawing_parts_renumber"),
     ("drawing.replace_model", "drawing_replace_model"),
     ("drawing.resources", "drawing_resources"),
     ("drawing.revise.planned", "drawing_issue_revision"),
@@ -55,8 +55,15 @@ pub const PENDING_ICONS: &[(&str, &str)] = &[
     ("drawing.weld", "drawing_weld"),
 ];
 
+/// The Drawing artwork remains discoverable when a command becomes implemented.
+pub fn icon(id: &str) -> Option<&'static str> {
+    ICONS.iter().find(|(command, _)| *command == id).map(|(_, icon)| *icon)
+}
+
+/// Artwork for an entry in this metadata-only command table. Such entries must stay planned;
+/// executable commands own their specification elsewhere.
 pub fn pending_icon(id: &str) -> Option<&'static str> {
-    PENDING_ICONS.iter().find(|(command, _)| *command == id).map(|(_, icon)| *icon)
+    if COMMANDS.iter().any(|command| command.id == id) { icon(id) } else { None }
 }
 
 pub static COMMANDS: &[CommandSpec] = &[
@@ -69,20 +76,18 @@ pub static COMMANDS: &[CommandSpec] = &[
     planned!("drawing.line", "Drawing Line", "4890").icon("line"),
     planned!("drawing.resources", "Browse Drawing Resources", "4894").icon("drawing_resources"),
     planned!("drawing.dimension", "Drawing Dimension", "4896").at("DRAWING ANNOTATE", "MEASURE").icon("drawing_dimension"),
-    planned!("drawing.hole_callout", "Hole Callout", "4896").at("DRAWING ANNOTATE", "MEASURE").icon("drawing_hole_callout"),
+    planned!("drawing.hole_callout.planned", "Hole Callout", "4896").at("DRAWING ANNOTATE", "MEASURE").icon("drawing_hole_callout"),
     planned!("drawing.note", "Drawing Note", "4896").at("DRAWING ANNOTATE", "NOTES").icon("drawing_note"),
     planned!("drawing.leader", "Leader Note", "4896").at("DRAWING ANNOTATE", "NOTES").icon("drawing_leader"),
-    planned!("drawing.datum", "Datum", "4896").icon("drawing_datum"),
+    planned!("drawing.datum", "Datum Feature", "26059").at("DRAWING ANNOTATE", "GD&T").icon("drawing_datum"),
     planned!("drawing.centre_mark", "Center Mark", "4896").at("DRAWING ANNOTATE", "SYMBOLS").icon("drawing_centre_mark"),
+    planned!("drawing.centre_line", "Center Line", "19942").at("DRAWING ANNOTATE", "SYMBOLS").icon("drawing_centre_line"),
     planned!("drawing.annotations.align", "Align Annotations", "4896").at("DRAWING ANNOTATE", "ARRANGE").icon("drawing_align_annotations"),
     planned!("drawing.annotations.space", "Space Annotations", "4896").at("DRAWING ANNOTATE", "ARRANGE").icon("drawing_space_annotations"),
     planned!("drawing.parts_list", "Parts List", "3874").at("DRAWING PARTS", "ASSEMBLY").icon("drawing_parts_list"),
     planned!("drawing.balloon", "Balloon", "3874").at("DRAWING PARTS", "ASSEMBLY").icon("drawing_balloon"),
-    planned!("drawing.revision_table", "Revision Table", "4894").at("DRAWING PARTS", "TABLES").icon("drawing_revision_table"),
     planned!("drawing.update.planned", "Update Drawing", "4892").at("DRAWING REVIEW", "CHANGES").icon("drawing_update"),
     planned!("drawing.check.planned", "Check Drawing", "4894").at("DRAWING REVIEW", "CHANGES").icon("drawing_check"),
-    planned!("drawing.revision", "Add Drawing Revision", "4894").at("DRAWING REVIEW", "REVISION").icon("drawing_revision"),
-    planned!("drawing.view.break", "Break View", "7578").at("DRAWING LAYOUT", "VIEWS").icon("drawing_view_break"),
     planned!("drawing.view.auxiliary.planned", "Auxiliary View", "13044").at("DRAWING LAYOUT", "VIEWS").icon("drawing_view_auxiliary"),
     planned!("drawing.view.pictorial", "Pictorial View", "13044").at("DRAWING LAYOUT", "VIEWS").icon("drawing_view_pictorial"),
     planned!("drawing.view.draft", "Draft View", "4894").at("DRAWING LAYOUT", "VIEWS").icon("drawing_view_draft"),
@@ -95,12 +100,11 @@ pub static COMMANDS: &[CommandSpec] = &[
     planned!("drawing.dimension.chain", "Chain", "4896").at("DRAWING ANNOTATE", "MEASURE").icon("drawing_dimension_chain"),
     planned!("drawing.dimension.suggest", "Suggest", "4896").at("DRAWING ANNOTATE", "MEASURE").icon("drawing_dimension_suggest"),
     planned!("drawing.note.chamfer", "Chamfer Note", "13028").at("DRAWING ANNOTATE", "NOTES").icon("drawing_chamfer_note"),
-    planned!("drawing.gdt", "GD&T", "7257").at("DRAWING ANNOTATE", "SYMBOLS").icon("drawing_gdt"),
+    planned!("drawing.gdt", "Feature Control Frame", "26059").at("DRAWING ANNOTATE", "GD&T").icon("drawing_gdt"),
     planned!("drawing.surface_texture", "Surface Texture", "7258").at("DRAWING ANNOTATE", "SYMBOLS").icon("drawing_surface_texture"),
     planned!("drawing.weld", "Weld", "7259").at("DRAWING ANNOTATE", "SYMBOLS").icon("drawing_weld"),
     planned!("drawing.dimension.tidy", "Tidy", "4896").at("DRAWING ANNOTATE", "ARRANGE").icon("drawing_dimension_tidy"),
     planned!("drawing.balloon.auto", "Auto Balloon", "13067").at("DRAWING PARTS", "ASSEMBLY").icon("drawing_auto_balloon"),
-    planned!("drawing.parts_list.renumber", "Renumber", "3874").at("DRAWING PARTS", "ASSEMBLY").icon("drawing_parts_renumber"),
     planned!("drawing.table.edit.planned", "Edit Table", "3874").at("DRAWING PARTS", "TABLES").icon("drawing_edit_table"),
     planned!("drawing.replace_model", "Replace Model", "13029").at("DRAWING REVIEW", "CHANGES").icon("drawing_replace_model"),
     planned!("drawing.revise.planned", "Issue Revision", "3874").at("DRAWING REVIEW", "REVISION").icon("drawing_issue_revision"),

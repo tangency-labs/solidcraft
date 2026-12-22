@@ -12,11 +12,12 @@
 //! oscillating one from its arm pointing away from the cam's axis) and stops where it first
 //! touches the profile: the follower stays in contact, as a spring would hold it.
 
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use std::f64::consts::TAU;
 
+use cad_values::{Vec2, Vec3};
 use serde::{Deserialize, Serialize};
-use solidcore_record::{Vec2, Vec3};
 use solidcraft_geom::{Aabb2, Aabb3, Ring};
 
 use super::{JointKind, JointOrigin, MotionLink, Size, component_bodies, component_of, flip_of, occurrence_world, size_of};
@@ -103,7 +104,7 @@ pub fn lift_at(table: &[f64], x: f64) -> f64 {
 }
 
 fn rot(v: Vec2, a: f64) -> Vec2 {
-    let (s, c) = a.sin_cos();
+    let (s, c) = a.det_sin_cos();
     Vec2::new(v.x * c - v.y * s, v.x * s + v.y * c)
 }
 
@@ -182,7 +183,7 @@ fn touches_turning(poly: &Ring<Vec2>, pivot: Vec2, arm: f64, r: f64, start: f64,
         if len <= 0.0 || !(h / len).is_finite() || (h / len).abs() > 1.0 {
             return Vec::new();
         }
-        let (base, spread) = (w.angle(), (h / len).clamp(-1.0, 1.0).acos());
+        let (base, spread) = (w.angle(), (h / len).clamp(-1.0, 1.0).det_acos());
         vec![base + spread, base - spread]
     };
     for (&p, &q) in poly.edges() {
@@ -452,24 +453,33 @@ pub(crate) fn profile_points(
             }
             let comp = component_of(doc, *occurrence)?;
             let bodies = component_bodies(doc, st, comp);
-            let size = bodies.iter().map(|b| b.body.size()).fold(0.0, f64::max);
+            let size = bodies
+                .iter()
+                .map(|b| b.body.exact_bounds().map(|bb| bb.diagonal()))
+                .collect::<solidcraft_kernel::Result<Vec<_>>>()?
+                .into_iter()
+                .fold(0.0, f64::max);
             if bodies.is_empty() || !size.is_finite() || size <= 0.0 {
                 return Err(bad("the cam has no body"));
             }
-            // Each body sampled to its own size (a large part beside the cam leaves the cam fine).
-            // Each body's edges with the faces beside them. The mesh of a body is made once and
-            // kept with it, so a solve that reads the profile again does not mesh it again.
-            let meshes: Vec<std::sync::Arc<solidcraft_geom::Mesh>> = bodies
+            // Sample the retained curves, independently of the display tessellation. Picking
+            // uses exact closest points; face adjacency comes from the retained topology.
+            let curves = bodies
                 .iter()
-                .map(|b| b.cam_mesh(|| b.body.mesh(&solidcraft_kernel::MeshTolerance::chord(profile_tolerance(b.body.size())))))
-                .collect::<crate::Result<_>>()?;
-            let edges: Vec<(usize, &Vec<Vec3>, &[u32])> = meshes
+                .map(|b| b.cam_curves(|| b.body.edge_polylines(profile_tolerance(b.body.exact_bounds()?.diagonal()))))
+                .collect::<crate::Result<Vec<_>>>()?;
+            let adjacency: Vec<Vec<Vec<usize>>> =
+                bodies.iter().map(|b| (0..b.body.edge_count()).map(|i| b.body.topology().edge_faces(i)).collect()).collect();
+            let edges: Vec<(usize, usize, &Vec<Vec3>, &[usize])> = curves
                 .iter()
                 .enumerate()
-                .flat_map(|(k, m)| m.edges.iter().enumerate().map(move |(i, e)| (k, e, m.edge_faces.get(i).map(Vec::as_slice).unwrap_or(&[]))))
+                .flat_map(|(k, curves)| {
+                    let adjacency = &adjacency;
+                    curves.iter().enumerate().map(move |(i, e)| (k, i, e, adjacency[k][i].as_slice()))
+                })
                 .collect();
             let mut lines: Vec<&Vec<Vec3>> = Vec::new();
-            let mut sides: Vec<(usize, &[u32])> = Vec::new();
+            let mut sides: Vec<(usize, &[usize])> = Vec::new();
             for (k, pick) in picks.iter().enumerate() {
                 let mut at = *pick;
                 // A named edge is looked for on the body that has it, and only there.
@@ -482,22 +492,18 @@ pub(crate) fn profile_points(
                         .ok_or_else(|| bad(&format!("the edge `{name}` no longer exists (edit the cam to pick again)")))?;
                     (on, at) = (Some(body), p);
                 }
-                let nearest = edges
-                    .iter()
-                    .filter(|e| on.is_none_or(|b| e.0 == b))
-                    .map(|e| {
-                        let d = e.1.windows(2).filter_map(|w| match w {
-                            [p, q] => Some(at.dist_to_segment(*p, *q)),
-                            _ => None,
-                        });
-                        (d.fold(f64::MAX, f64::min), e)
-                    })
-                    .min_by(|a, b| a.0.total_cmp(&b.0))
-                    .filter(|(d, _)| *d <= 1e-3 * size + 1e-3)
-                    .ok_or_else(|| bad("no edge there"))?;
-                if !lines.iter().any(|l| std::ptr::eq(*l, nearest.1.1)) {
-                    lines.push(nearest.1.1);
-                    sides.push((nearest.1.0, nearest.1.2));
+                let mut nearest = None;
+                for e in edges.iter().filter(|e| on.is_none_or(|b| e.0 == b)) {
+                    if let Some(hit) = bodies[e.0].body.closest_to_point(&[], &[e.1], [at.x, at.y, at.z])?
+                        && nearest.as_ref().is_none_or(|(distance, _)| hit.distance < *distance)
+                    {
+                        nearest = Some((hit.distance, e));
+                    }
+                }
+                let (_, edge) = nearest.filter(|(d, _)| *d <= 1e-3 * size + 1e-3).ok_or_else(|| bad("no edge there"))?;
+                if !lines.iter().any(|l| std::ptr::eq(*l, edge.2)) {
+                    lines.push(edge.2);
+                    sides.push((edge.0, edge.3));
                 }
             }
             // The other edges in the picked edges' plane square to the cam's axis, beside a face of
@@ -510,13 +516,18 @@ pub(crate) fn profile_points(
             // component with a large part must not close a gap of its own size).
             let span = extent(lines.iter().flat_map(|l| l.iter()));
             let (flat, join) = (1e-6 * span + 1e-9, 1e-6 * span + 1e-9);
-            let beside = |(k, faces): (usize, &[u32])| sides.iter().any(|(sk, sf)| *sk == k && sf.iter().any(|f| faces.contains(f)));
+            let beside = |(k, faces): (usize, &[usize])| sides.iter().any(|(sk, sf)| *sk == k && sf.iter().any(|f| faces.contains(f)));
+            let plane = cad_values::Plane { origin: Vec3::ZERO, x: Vec3::new(f[0][0], f[0][1], f[0][2]), y: Vec3::new(f[1][0], f[1][1], f[1][2]) };
+            let planar: Vec<_> = bodies.iter().map(|b| b.body.planar_edges(&plane, &(0..b.body.edge_count()).collect::<Vec<_>>())).collect();
             let pool: Vec<&Vec<Vec3>> = edges
                 .iter()
-                .filter(|(k, e, faces)| {
-                    !lines.iter().any(|l| std::ptr::eq(*l, *e)) && beside((*k, faces)) && e.iter().all(|p| (p.dot(axis) - level).abs() <= flat)
+                .filter(|(k, i, e, faces)| {
+                    !lines.iter().any(|l| std::ptr::eq(*l, *e))
+                        && beside((*k, faces))
+                        && planar[*k][*i].is_some()
+                        && e.first().is_some_and(|p| (p.dot(axis) - level).abs() <= flat)
                 })
-                .map(|(_, e, _)| *e)
+                .map(|(_, _, e, _)| *e)
                 .collect();
             let loop_ = chain(&lines, &pool, join)
                 .ok_or_else(|| bad(&format!("the picked edges must form one closed loop (of at most {MAX_PROFILE_POINTS} points)")))?;
@@ -623,7 +634,7 @@ pub fn sketch_profile<'a>(sk: &'a crate::SolvedSketch, curves: &[String]) -> Opt
 }
 
 /// A loop's polyline within `tol`, segment by segment: `None` past `MAX_PROFILE_POINTS` points.
-fn sampled(lp: &solidcore_record::Loop2, tol: f64) -> Option<Vec<Vec2>> {
+fn sampled(lp: &cad_values::Loop2, tol: f64) -> Option<Vec<Vec2>> {
     let mut out = Vec::new();
     for seg in &lp.segs {
         let p = seg.polyline(tol);
@@ -911,7 +922,9 @@ pub fn default_reverse(doc: &Document, st: &ModelState, l: &MotionLink, c: &Cam)
         return Ok(off < 0.0);
     }
     let comp = component_of(doc, s.moving)?;
-    let bb = component_bodies(doc, st, comp).iter().fold(solidcraft_geom::Aabb3::EMPTY, |bb, b| bb.union(&b.mesh().bounds()));
+    let bb = component_bodies(doc, st, comp)
+        .iter()
+        .try_fold(solidcraft_geom::Aabb3::EMPTY, |bb, b| b.body.exact_bounds().map(|bounds| bb.union(&bounds)))?;
     if bb.min.x > bb.max.x {
         return Ok(false);
     }
@@ -930,6 +943,7 @@ pub fn follower_offset(doc: &Document, st: &ModelState, l: &MotionLink, c: &Cam)
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
 
     /// A circle of radius `r` about `c` as a polygon of `n` points (its sag is r·(1 − cos π/n)).
     fn circle(c: Vec2, r: f64, n: usize) -> Ring<Vec2> {
@@ -950,14 +964,14 @@ mod tests {
             let (d, at) = (rot(Vec2::X, -th), |h: f64| rot(Vec2::new(0.0, h), -th));
             for h in [0.0, 6.0, -12.0] {
                 let knife = first_contact_along(&poly, at(h), d, 0.0, false).unwrap_or(f64::NAN);
-                let want = e * th.cos() + (r * r - (h - e * th.sin()).powi(2)).sqrt();
+                let want = e * th.det_cos() + (r * r - (h - e * th.det_sin()).det_powi(2)).sqrt();
                 assert!((knife - want).abs() < 1e-4, "knife θ {th} h {h}: {knife} vs {want}");
                 let roller = first_contact_along(&poly, at(h), d, 5.0, false).unwrap_or(f64::NAN);
-                let want = e * th.cos() + ((r + 5.0).powi(2) - (h - e * th.sin()).powi(2)).sqrt();
+                let want = e * th.det_cos() + ((r + 5.0).det_powi(2) - (h - e * th.det_sin()).det_powi(2)).sqrt();
                 assert!((roller - want).abs() < 1e-4, "roller θ {th} h {h}: {roller} vs {want}");
             }
             let flat = first_contact_along(&poly, Vec2::ZERO, d, 0.0, true).unwrap_or(f64::NAN);
-            assert!((flat - (e * th.cos() + r)).abs() < 1e-4, "flat θ {th}: {flat}");
+            assert!((flat - (e * th.det_cos() + r)).abs() < 1e-4, "flat θ {th}: {flat}");
         }
         // A line past the cam misses it.
         assert_eq!(first_contact_along(&poly, Vec2::new(0.0, 50.0), Vec2::X, 0.0, false), None);
@@ -978,7 +992,7 @@ mod tests {
             let poly = circle(c, r, 4096);
             // The two circles meet at m ± n.
             let (dv, l) = (c - pivot, (c - pivot).len());
-            let a = (arm * arm - (r + roller).powi(2) + l * l) / (2.0 * l);
+            let a = (arm * arm - (r + roller).det_powi(2) + l * l) / (2.0 * l);
             let m = pivot + dv * (a / l);
             let n = dv.perp() * ((arm * arm - a * a).sqrt() / l);
             for turn in [1.0, -1.0] {
@@ -1034,7 +1048,7 @@ mod tests {
         let lobes: Ring<Vec2> = (0..240)
             .map(|k| {
                 let t = TAU * f64::from(k) / 240.0;
-                Vec2::from_angle(t) * (28.0 + 2.0 / 3.0 + 13.0 * (3.0 * t).cos())
+                Vec2::from_angle(t) * (28.0 + 2.0 / 3.0 + 13.0 * (3.0 * t).det_cos())
             })
             .collect();
         let e = arm_round(&lobes, Vec2::new(35.0, 0.0), 20.0).map_err(|e| e.to_string()).err().unwrap_or_default();
@@ -1047,9 +1061,9 @@ mod tests {
     /// from an empty table or at a non-finite angle.
     #[test]
     fn a_table_reads_smoothly_between_its_samples() {
-        let t: Vec<f64> = (0..CAM_SAMPLES).map(|k| (TAU * k as f64 / CAM_SAMPLES as f64).cos()).collect();
+        let t: Vec<f64> = (0..CAM_SAMPLES).map(|k| (TAU * k as f64 / CAM_SAMPLES as f64).det_cos()).collect();
         for x in [0.0, 0.0123, 1.0, 3.1, -2.5, 6.2, 40.0, -1e5] {
-            assert!((lift_at(&t, x) - x.cos()).abs() < 1e-6, "{x}: {}", lift_at(&t, x));
+            assert!((lift_at(&t, x) - x.det_cos()).abs() < 1e-6, "{x}: {}", lift_at(&t, x));
         }
         assert!(lift_at(&[], 1.0).is_nan() && lift_at(&t, f64::NAN).is_nan() && lift_at(&t, f64::INFINITY).is_nan());
         // A dwell up to a rise reads flat up to the rise: never below the dwell, nor past the rise.
@@ -1087,7 +1101,9 @@ mod tests {
             captured: None,
             base_values: None,
             base_exprs: Vec::new(),
+            starts_at: None,
             constraint: None,
+            center_faces: false,
             dynamics: Vec::new(),
         };
         let occ = |id: u64, grounded: bool| crate::Occurrence {
@@ -1143,7 +1159,7 @@ mod tests {
         // A loop of many short edges goes round from one of them, found by their ends; past the
         // point cap it is refused, without going on round it.
         let ring = |n: usize| -> Vec<Vec<Vec3>> {
-            let at = |k: usize| Vec3::new((TAU * k as f64 / n as f64).cos(), (TAU * k as f64 / n as f64).sin(), 0.0) * 100.0;
+            let at = |k: usize| Vec3::new((TAU * k as f64 / n as f64).det_cos(), (TAU * k as f64 / n as f64).det_sin(), 0.0) * 100.0;
             (0..n).map(|k| vec![at(k), at(k + 1)]).collect()
         };
         let small = ring(10_000);
@@ -1178,7 +1194,9 @@ mod tests {
             captured: None,
             base_values: None,
             base_exprs: Vec::new(),
+            starts_at: None,
             constraint: None,
+            center_faces: false,
         };
         let occ = |id: u64, grounded: bool| crate::Occurrence {
             id,
@@ -1239,6 +1257,8 @@ mod tests {
             ratio: 1.0,
             offset: 0.0,
             lift: Vec::new(),
+            carried_cam: false,
+            offset_expr: None,
         };
         let cam_def = Cam { profile: profile_ramp, follower: Follower::Knife, tip: None, reverse: false };
         let err_slider = setup(&doc, &st, &slider_cam_link, &cam_def).unwrap_err();

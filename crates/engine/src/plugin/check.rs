@@ -32,8 +32,8 @@ fn error_problem(field: impl Into<String>, text: impl Into<String>, fix: impl In
 pub fn read(path: &str) -> std::result::Result<(Unpacked, Source), CheckProblem> {
     let is_zip = Path::new(path).extension().is_some_and(|e| e.eq_ignore_ascii_case("zip"));
     if is_zip {
-        let zip = solidcraft_io::vfs::read(path, install::MAX_ZIP_BYTES)
-            .map_err(|e| error_problem("package", format!("could not read {path}: {e}"), "Give the path of the plugin's .zip, at most 80 MiB."))?;
+        let zip = install::read_zip(path)
+            .map_err(|e| error_problem("package", e, "Give the path of the plugin's own .zip, the one with its plugin.json, at most 80 MiB."))?;
         return install::unpack(&zip).map(|u| (u, Source::Zip)).map_err(|e| install_problem(&e));
     }
     let meta = solidcraft_io::vfs::check(path).and_then(|()| std::fs::metadata(path)).map_err(|e| {
@@ -176,7 +176,12 @@ fn fix_for(field: &str) -> String {
         "runtime.limits.memory_mib" => {
             "Set \"memory_mib\" to 1..4096. Above the user's ceiling (128 unless raised), Install asks the user to approve it."
         }
-        "runtime.limits.deadline_ms" => "Set \"deadline_ms\" to at most 30000 for a command, 600000 for an importer.",
+        "runtime.limits.deadline_ms" => {
+            "Set \"deadline_ms\" to a positive number within Max plugin guest time (ms) in Preferences › Plugins (in solidcraft-cli, max_deadline_ms in the --plugin-limits file). Importers keep their existing 600000 ms ceiling unless the user raises it further."
+        }
+        "runtime.limits.host_calls" => {
+            "Set \"host_calls\" to a positive number within Max plugin host calls in Preferences › Plugins (in solidcraft-cli, max_host_calls in the --plugin-limits file)."
+        }
         "runtime.limits.stack_kib" => "Set \"stack_kib\" to 64..65536; a command may ask for at most 1024.",
         "capabilities" => "",
         "component" => "Build the component for this app's WIT (crates/craft-plugin/wit/plugin.wit) and wrap it with `wasm-tools component new`.",
@@ -196,6 +201,12 @@ fn fix_for(field: &str) -> String {
     }
     if field.starts_with("runtime.entries.") && field.ends_with(".extensions") {
         return "List 1 to 32 distinct lowercase extensions without the dot, such as [\"f3d\"], on an importer entry only.".into();
+    }
+    if field.starts_with("runtime.entries.") && field.ends_with(".host_ui") {
+        return "An entry with \"host_ui\": false has no menu or ribbon item: remove its \"slots\" or set \"host_ui\" to true.".into();
+    }
+    if field.starts_with("runtime.ribbon_groups.") && field.ends_with(".entries") {
+        return "Name only entries from runtime.entries, each in at most one group, and none with \"host_ui\": false. A \"-\" between two names draws a separator.".into();
     }
     if field.starts_with("runtime.entries.") && field.ends_with(".effect") {
         return "An importer makes a design: give its entry \"effect\": \"edit\" or leave it out.".into();
@@ -264,6 +275,9 @@ fn component_fix(reason: &str) -> String {
     if reason.contains("wasi:") {
         return "The app links no WASI: build for wasm32-unknown-unknown (not wasm32-wasip1 or wasip2), and keep crates that read the clock, environment or files through std out of the plugin.".into();
     }
+    if reason.contains("multi-memory") {
+        return "Build the component so its parts share one linear memory: lowering a function between inner modules with their own memories needs a second one. A component wrapped from a single core module has one.".into();
+    }
     if reason.contains("import") {
         return format!(
             "Import only the interfaces of the plugin's world, from {API}: world command-plugin for a command plugin, world importer-plugin for an importer, world exporter-plugin for an exporter. Generate the bindings from this SolidCraft's crates/craft-plugin/wit/plugin.wit."
@@ -289,13 +303,22 @@ fn install_problem(e: &InstallError) -> CheckProblem {
     }
 }
 
-/// Image refusals are warnings: the entry still works with the generic plugin icon. Both
-/// commands and importers name their images in the same schema and pass the same checks.
-fn image_problems(entries: &[Entry], files: &[safe_zip::File]) -> Vec<CheckProblem> {
-    let mut named: Vec<_> = entries.iter().flat_map(|entry| images::referenced(&entry.input_schema)).collect();
+/// Image refusals are warnings: the entry still works with the generic plugin icon, and a panel
+/// button falls back to its label alone. Commands, importers, ribbon groups and panel `.svg`
+/// icons all pass the same package, subset and palette checks and share the package image cap.
+fn image_problems(
+    entries: &[Entry],
+    groups: &[RibbonGroup],
+    ui: Option<&craft_plugin::ui::Declarations>,
+    files: &[safe_zip::File],
+) -> Vec<CheckProblem> {
+    let mut named: Vec<_> = groups.iter().filter_map(|group| group.icon.clone()).collect();
+    named.extend(entries.iter().flat_map(|entry| images::referenced(&entry.input_schema)));
+    let panel_icons = ui.map(craft_plugin::ui::Declarations::panel_icons).unwrap_or_default();
+    named.extend(panel_icons.iter().map(|(_, icon)| icon.clone()));
     named.sort();
     named.dedup();
-    let palette = include_str!("../../../look/icons/design/palette.toml").parse::<toml_edit::DocumentMut>();
+    let palette = solidcraft_color::ICON_PALETTE.parse::<toml_edit::DocumentMut>();
     let check = |rel: &str| -> std::result::Result<(), String> {
         if !images::valid_path(rel) {
             return Err("not a relative .svg path inside the package".into());
@@ -317,6 +340,18 @@ fn image_problems(entries: &[Entry], files: &[safe_zip::File]) -> Vec<CheckProbl
         solidcraft_icon_svg::parse(src, &names, &hexes).map(|_| ())
     };
     let mut problems = Vec::new();
+    for (index, group) in groups.iter().enumerate() {
+        if let Some(icon) = &group.icon
+            && let Err(reason) = check(icon)
+        {
+            problems.push(problem(
+                Severity::Warning,
+                format!("runtime.ribbon_groups.{index}.icon"),
+                format!("image {}: {reason}", serde_json::Value::from(icon.as_str())),
+                "Name an SVG file in the package that follows the plugin guide's icon rules, or remove the icon to use the generic plugin icon.",
+            ));
+        }
+    }
     for entry in entries {
         for (field, annotation) in images::annotations(&entry.input_schema) {
             let checked = annotation.as_str().ok_or_else(|| "not a relative .svg path string".to_string()).and_then(check);
@@ -328,6 +363,16 @@ fn image_problems(entries: &[Entry], files: &[safe_zip::File]) -> Vec<CheckProbl
                     "Name an SVG file in the package that follows the plugin guide's icon rules, or remove the annotation to use the generic plugin icon.",
                 ));
             }
+        }
+    }
+    for (field, icon) in panel_icons {
+        if let Err(reason) = check(&icon) {
+            problems.push(problem(
+                Severity::Warning,
+                field,
+                format!("image {}: {reason}", serde_json::Value::from(icon.as_str())),
+                "Name an SVG file in the package that follows the plugin guide's icon rules, or use a host icon registry name (or omit the icon) to show the button label alone.",
+            ));
         }
     }
     problems
@@ -413,7 +458,7 @@ pub fn check(session: &Session, path: &str) -> CheckResult {
         .into(),
     );
     result.entries = runtime.entries.clone();
-    result.problems.extend(image_problems(&runtime.entries, &package.files));
+    result.problems.extend(image_problems(&runtime.entries, &runtime.ribbon_groups, runtime.ui.as_ref(), &package.files));
     let ceilings = session.plugin_limits;
     if runtime.limits.fuel > ceilings.max_fuel {
         result.problems.push(problem(
@@ -429,6 +474,22 @@ pub fn check(session: &Session, path: &str) -> CheckResult {
             "runtime.limits.memory_mib",
             format!("asks for {} MiB of memory, over the app's ceiling of {} MiB", runtime.limits.memory_mib, ceilings.max_memory_mib),
             "Install asks the user to allow the extra memory; a plugin copied in by hand runs only once the user raises Max plugin memory (MiB) in Preferences › Plugins (in solidcraft-cli, max_memory_mib in the --plugin-limits file).",
+        ));
+    }
+    if !runtime.is_importer() && runtime.limits.host_calls > ceilings.max_host_calls {
+        result.problems.push(error_problem(
+            "runtime.limits.host_calls",
+            format!("asks for {} host calls, over the app's ceiling of {}", runtime.limits.host_calls, ceilings.max_host_calls),
+            fix_for("runtime.limits.host_calls"),
+        ));
+    }
+    let deadline_ceiling =
+        if runtime.is_importer() { ceilings.max_deadline_ms.max(craft_plugin::MAX_IMPORTER_DEADLINE_MS) } else { ceilings.max_deadline_ms };
+    if runtime.limits.deadline_ms > deadline_ceiling {
+        result.problems.push(error_problem(
+            "runtime.limits.deadline_ms",
+            format!("asks for {} ms of guest time, over the app's ceiling of {} ms", runtime.limits.deadline_ms, deadline_ceiling),
+            fix_for("runtime.limits.deadline_ms"),
         ));
     }
     #[cfg(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64")))]
@@ -447,4 +508,14 @@ pub fn check(session: &Session, path: &str) -> CheckResult {
     result.problems.sort_by_key(|p| p.severity != Severity::Error);
     result.ok = !result.problems.iter().any(|p| p.severity == Severity::Error);
     result
+}
+
+#[cfg(test)]
+mod tests {
+    /// #23498: the multi-memory refusal says what to build instead, not to export the world.
+    #[test]
+    fn a_multi_memory_refusal_has_its_own_fix() {
+        let fix = super::component_fix("this component needs WebAssembly multi-memory, which SolidCraft does not enable");
+        assert!(fix.contains("one linear memory"), "{fix}");
+    }
 }

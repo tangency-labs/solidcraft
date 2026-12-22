@@ -1,5 +1,5 @@
 //! Capability `shaders@0.2` (and 0.1, backgrounds only): a plugin writes one WGSL function,
-//! `background` or `tint`; the host checks it and adds the entry points, uniforms, samplers,
+//! `background`, `tint`, `panel` or `screen`; the host checks it and adds the entry points, uniforms, samplers,
 //! textures, settings and a loop cap.
 //!
 //! A background shader is source like this, in the plugin's folder and named in its manifest:
@@ -45,6 +45,9 @@ pub enum ShaderKind {
     Tint,
     /// Each see-through panel's background, from what is behind the panel (`shaders@0.2`).
     Panel,
+    /// The picture of a live screen (`screen@0.1` with `shaders@0.2`): drawn from the plugin's
+    /// latest frame (`sc_frame`), or alone for a screen without frames.
+    Screen,
 }
 
 impl ShaderKind {
@@ -54,6 +57,7 @@ impl ShaderKind {
             ShaderKind::Background => "background",
             ShaderKind::Tint => "tint",
             ShaderKind::Panel => "panel",
+            ShaderKind::Screen => "screen",
         }
     }
 
@@ -62,6 +66,7 @@ impl ShaderKind {
             ShaderKind::Background => "needs fn background(px: ScPixel) -> vec4<f32>",
             ShaderKind::Tint => "needs fn tint(r: ScRegion) -> vec4<f32>",
             ShaderKind::Panel => "needs fn panel(px: ScPanel) -> vec4<f32>",
+            ShaderKind::Screen => "needs fn screen(px: ScScreen) -> vec4<f32>",
         }
     }
 }
@@ -169,7 +174,7 @@ pub fn texture_name(name: &str) -> bool {
         && name.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
         && name.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
         && !name.starts_with("sc_")
-        && !matches!(name, "sc" | "background" | "tint" | "panel" | "state")
+        && !matches!(name, "sc" | "background" | "tint" | "panel" | "screen" | "state")
 }
 
 /// Checks a manifest's `shaders` list: count, distinct ids, file names and texture names.
@@ -255,9 +260,10 @@ macro_rules! host_declarations {
         r"
 // ---- SolidCraft host (shaders@0.2) ----
 struct ScHost {
-    // The view's size in pixels (a tint: the window's).
+    // The view's size in pixels (a tint: the window's; a screen: its picture's).
     size: vec2<f32>,
-    // Seconds, for an animated shader; 0 otherwise. Comes back to 0 each hour.
+    // Seconds, for an animated shader; 0 otherwise. Comes back to 0 each hour. A screen's: the
+    // seconds it has run, whether or not the shader is animated.
     time: f32,
     // Pixels per point (the display's scale).
     scale: f32,
@@ -468,6 +474,64 @@ fn sc_fragment(@builtin(position) at: vec4<f32>) -> @location(0) vec4<f32> {
 "
 );
 
+/// What the host declares around a screen shader's source (`screen@0.1`, `shaders@0.2`). One draw
+/// over the whole picture, `sc.size` pixels, each time the screen shows a new frame or, for an
+/// animated shader, at the screen's rate. `sc.time` is the seconds the screen has run.
+pub const SCREEN_PRELUDE: &str = concat!(
+    host_declarations!(),
+    r"
+struct ScScreen {
+    // 0..1 across the picture, from its top left.
+    uv: vec2<f32>,
+    // In the picture's pixels from its top left; sc.size is the picture's size.
+    position: vec2<f32>,
+    // The live frame's size in pixels: 1 x 1 (and transparent) for a screen its shader draws alone.
+    frame_size: vec2<f32>,
+}
+
+// The plugin's latest frame, linear, straight alpha.
+@group(0) @binding(7) var sc_frame_texture: texture_2d<f32>;
+
+// The frame at uv (0..1 from its top left), filtered between its pixels; transparent black
+// outside it.
+fn sc_frame(uv: vec2<f32>) -> vec4<f32> {
+    let inside = all(uv >= vec2<f32>(0.0)) && all(uv <= vec2<f32>(1.0));
+    return select(vec4<f32>(0.0), textureSampleLevel(sc_frame_texture, sc_clamp, uv, 0.0), inside);
+}
+
+// The frame's pixel p (0, 0 top left) as it is; transparent black outside it.
+fn sc_frame_texel(p: vec2<i32>) -> vec4<f32> {
+    let size = vec2<i32>(textureDimensions(sc_frame_texture));
+    let q = clamp(p, vec2<i32>(0), size - vec2<i32>(1));
+    return select(vec4<f32>(0.0), textureLoad(sc_frame_texture, q, 0), all(p == q));
+}
+
+struct ScVarying {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+}
+
+@vertex
+fn sc_vertex(@builtin(vertex_index) index: u32) -> ScVarying {
+    let ndc = vec2<f32>(f32((index << 1u) & 2u) * 2.0 - 1.0, f32(index & 2u) * 2.0 - 1.0);
+    var out: ScVarying;
+    out.clip = vec4<f32>(ndc, 0.0, 1.0);
+    out.uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+    return out;
+}
+
+// The target is sRGB: the colour is stored as the shader returns it, linear and straight.
+@fragment
+fn sc_fragment(v: ScVarying) -> @location(0) vec4<f32> {
+    let frame_size = vec2<f32>(textureDimensions(sc_frame_texture));
+    return clamp(screen(ScScreen(v.uv, v.uv * sc.size, frame_size)), vec4<f32>(0.0), vec4<f32>(1.0));
+}
+"
+);
+
+/// A screen shader's frame (`sc_frame_texture`), after the most textures a shader may have.
+pub const SCREEN_FRAME_BINDING: u32 = FIRST_TEXTURE_BINDING + MAX_TEXTURES as u32;
+
 /// A panel shader's per-panel uniform binding, after the most textures a shader may have.
 pub const PANEL_RECT_BINDING: u32 = FIRST_TEXTURE_BINDING + MAX_TEXTURES as u32;
 /// The size of `ScPanelRect`, one per panel.
@@ -546,6 +610,7 @@ fn host_functions(kind: ShaderKind) -> &'static [&'static str] {
     match kind {
         ShaderKind::Background | ShaderKind::Tint => &["sc_encode"],
         ShaderKind::Panel => &["sc_linear", "sc_gamma", "sc_backdrop", "sc_blurred"],
+        ShaderKind::Screen => &["sc_frame", "sc_frame_texel"],
     }
 }
 
@@ -574,6 +639,7 @@ pub fn compile(shader: &Shader, source: &str) -> Result<Compiled> {
         ShaderKind::Background => PRELUDE,
         ShaderKind::Tint => TINT_PRELUDE,
         ShaderKind::Panel => PANEL_PRELUDE,
+        ShaderKind::Screen => SCREEN_PRELUDE,
     };
     let (function, needs) = (shader.kind.function(), shader.kind.signature());
     let full = format!(
@@ -609,6 +675,9 @@ pub fn compile(shader: &Shader, source: &str) -> Result<Compiled> {
     if shader.kind == ShaderKind::Panel {
         host.extend(["sc_panel", "sc_scene", "sc_scene_blurred"]);
     }
+    if shader.kind == ShaderKind::Screen {
+        host.insert("sc_frame_texture");
+    }
     if shader.state.is_some() && !module.functions.iter().any(|(_, f)| f.name.as_deref() == Some("state")) {
         return Err(refuse(shader, NEEDS_STATE));
     }
@@ -630,7 +699,7 @@ pub fn compile(shader: &Shader, source: &str) -> Result<Compiled> {
         return Err(refuse(
             shader,
             format!(
-                "declares the resource `{}`; a shader reads only what the host binds: sc, sc_clamp, sc_repeat, the textures its manifest names, a state grid's sc_state and sc_state_prev, a tint's sc_regions and sc_tints, and a panel's sc_panel, sc_scene and sc_scene_blurred",
+                "declares the resource `{}`; a shader reads only what the host binds: sc, sc_clamp, sc_repeat, the textures its manifest names, a state grid's sc_state and sc_state_prev, a tint's sc_regions and sc_tints, a panel's sc_panel, sc_scene and sc_scene_blurred, and a screen's sc_frame_texture",
                 global.name.as_deref().unwrap_or("?")
             ),
         ));

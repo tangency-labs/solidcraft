@@ -30,6 +30,9 @@ pub enum ImportTarget {
     PointCloud,
     /// A 2D drawing read into the active sketch (`sketch.insert_dxf` / `sketch.insert_svg`).
     Sketch,
+    /// A SolidCraft drawing file (`.scdwg`): `doc.open` opens the design it draws with the drawing
+    /// open; it is never inserted.
+    Drawing,
 }
 
 /// What an export is of.
@@ -49,7 +52,7 @@ pub struct ImportSpec {
     /// Options offered at import time; each `param` is a parameter of `doc.open` and of the
     /// matching `file.insert_*` command.
     pub options: &'static [OptionSpec],
-    /// Read through cadmpeg (FreeCAD `.FCStd`, Rhino `.3dm`). Every current host builds it;
+    /// Read through cadmpeg (FreeCAD `.FCStd`, Rhino `.3dm`, Creo `.prt` and `.asm`). Every current host builds it;
     /// `native = false` leaves these rows out for a host that cannot.
     pub native_only: bool,
 }
@@ -135,17 +138,40 @@ const UP_Y: OptionSpec = OptionSpec {
     kind: OptionKind::Choice { choices: &[("y", "The file has Y up"), ("z", "Keep the file's axes (Z up)")], default: 0 },
 };
 
-/// What imported bodies are named after (see [`crate::StepNames`]).
+/// What imported bodies are named after (see [`crate::StepNames`]). The first choice is the
+/// command's own default (`auto`), which the dialog shows and, untouched, leaves the command to
+/// use; each other choice is then sent when picked.
 const STEP_NAMES: OptionSpec = OptionSpec {
     param: "names",
     label: "Body names",
     kind: OptionKind::Choice {
-        choices: &[("solid", "The solid's own name"), ("product", "The part that holds it"), ("instance", "The assembly occurrence")],
+        choices: &[
+            ("auto", "Automatic"),
+            ("solid", "The solid's own name"),
+            ("product", "The part that holds it"),
+            ("instance", "The assembly occurrence"),
+        ],
         default: 0,
     },
 };
 
+/// Write leaf parts and assemblies as linked `.sc` files (see `file.insert_step`'s `split_to_files`).
+const SPLIT_TO_FILES: OptionSpec = OptionSpec { param: "split_to_files", label: "Save as separate files", kind: OptionKind::Bool { default: false } };
+
+/// Destination folder for [`SPLIT_TO_FILES`] (empty: the STEP file's directory).
+const SPLIT_FOLDER: OptionSpec = OptionSpec {
+    param: "split_folder",
+    label: "Folder for part files",
+    kind: OptionKind::Text { default: "", hint: "Same folder as the STEP file" },
+};
+
+/// With [`SPLIT_TO_FILES`]: keep each linked assembly's components (Insert Design's Keep its components).
+const SPLIT_STRUCTURE: OptionSpec = OptionSpec { param: "structure", label: "Keep its components", kind: OptionKind::Bool { default: true } };
+
 const BREP_IMPORT: &[OptionSpec] = &[UP_Z, STEP_NAMES];
+
+/// STEP Open / Insert options, including split-to-files (IGES, FreeCAD and Rhino stay on [`BREP_IMPORT`]).
+const STEP_IMPORT: &[OptionSpec] = &[UP_Z, STEP_NAMES, SPLIT_TO_FILES, SPLIT_FOLDER, SPLIT_STRUCTURE];
 
 /// What a FreeCAD file brings: its feature history rebuilt as features (sketches, Pad, Pocket,
 /// Revolution, Groove, Fillet, Chamfer, primitives), or only its solids (see `doc.open`).
@@ -176,6 +202,14 @@ const KICAD_IMPORT: &[OptionSpec] = &[
         kind: OptionKind::Choice { choices: &[("none", "None"), ("overlay", "Overlay on the board"), ("mesh", "Modeled")], default: 1 },
     },
     OptionSpec { param: "silkscreen", label: "Include silkscreen", kind: OptionKind::Bool { default: true } },
+    OptionSpec {
+        param: "holes",
+        label: "Holes",
+        kind: OptionKind::Choice {
+            choices: &[("none", "None"), ("mounting", "Mounting holes"), ("pads", "Mounting and pad holes"), ("all", "All, with vias")],
+            default: 1,
+        },
+    },
     OptionSpec { param: "color", label: "Board color", kind: OptionKind::Color { default: [13, 84, 46] } },
     OptionSpec {
         param: "thickness",
@@ -188,7 +222,17 @@ const KICAD_IMPORT: &[OptionSpec] = &[
             from_file: Some(crate::kicad_file_thickness),
         },
     },
+    OptionSpec {
+        param: "component_bodies",
+        label: "Component bodies",
+        kind: OptionKind::Choice { choices: &[("mesh", "Mesh"), ("solid", "Solid")], default: 0 },
+    },
     OptionSpec { param: "representation", label: "Board", kind: OptionKind::Choice { choices: &[("brep", "Solid"), ("mesh", "Mesh")], default: 0 } },
+    OptionSpec {
+        param: "solder_mask",
+        label: "Solder mask",
+        kind: OptionKind::Choice { choices: &[("none", "None"), ("mesh", "Modeled")], default: 0 },
+    },
 ];
 
 /// Binary is the `stl` format value, ASCII is `stla` (see `file.export`).
@@ -253,9 +297,17 @@ pub static FORMATS: &[FormatSpec] = &[
     FormatSpec {
         id: "design",
         label: "SolidCraft design",
-        extensions: &[crate::DESIGN_EXTS[0], crate::DESIGN_EXTS[1], "json"],
+        extensions: &[crate::DESIGN_EXTS[0], crate::DESIGN_EXTS[1], crate::DESIGN_EXTS[2], crate::DESIGN_EXTS[3], "json"],
         role: Role::Design,
         import: Some(ImportSpec { target: ImportTarget::Design, options: &[], native_only: false }),
+        export: None,
+    },
+    FormatSpec {
+        id: "drawing",
+        label: "SolidCraft drawing",
+        extensions: &[crate::DRAWING_EXT],
+        role: Role::Design,
+        import: Some(ImportSpec { target: ImportTarget::Drawing, options: &[], native_only: false }),
         export: None,
     },
     FormatSpec {
@@ -263,7 +315,7 @@ pub static FORMATS: &[FormatSpec] = &[
         label: "STEP",
         extensions: &["step", "stp"],
         role: Role::Artifact,
-        import: Some(ImportSpec { target: ImportTarget::Brep, options: BREP_IMPORT, native_only: false }),
+        import: Some(ImportSpec { target: ImportTarget::Brep, options: STEP_IMPORT, native_only: false }),
         export: Some(ExportSpec { command: "file.export", format: None, options: &[], scope: ExportScope::Bodies, lossless: false }),
     },
     FormatSpec {
@@ -291,6 +343,15 @@ pub static FORMATS: &[FormatSpec] = &[
         // Written by cadmpeg from the design (`file.export`); FreeCAD is not, as cadmpeg cannot
         // write a new FreeCAD file yet.
         export: Some(ExportSpec { command: "file.export", format: None, options: &[], scope: ExportScope::Bodies, lossless: false }),
+    },
+    FormatSpec {
+        id: "creo",
+        label: "Creo",
+        // Creo saves each version as its own file (`part.prt.3`): [`for_path`] reads past the number.
+        extensions: &["prt", "asm"],
+        role: Role::Artifact,
+        import: Some(ImportSpec { target: ImportTarget::Brep, options: BREP_IMPORT, native_only: true }),
+        export: None,
     },
     FormatSpec {
         id: "kicad",
@@ -482,8 +543,9 @@ pub fn find(id: &str) -> Option<&'static FormatSpec> {
     FORMATS.iter().find(|f| f.id == id)
 }
 
+/// The path's extension, lower case; a Creo version number after it (`part.prt.3`) is not it.
 fn ext_of(path: &str) -> Option<String> {
-    std::path::Path::new(path).extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase)
+    crate::cad_extension(path)
 }
 
 /// The first row matching the path's extension, any case.
@@ -552,6 +614,8 @@ pub fn import_filters(native: bool) -> Vec<(&'static str, Vec<&'static str>)> {
         let Some(import) = f.import.as_ref() else { continue };
         match import.target {
             ImportTarget::Design => add("SolidCraft design (container or JSON)", f.extensions),
+            ImportTarget::Drawing => add(f.label, f.extensions),
+            ImportTarget::Brep if f.id == "creo" => add(f.label, f.extensions),
             ImportTarget::Brep if import.native_only => add("FreeCAD and Rhino", f.extensions),
             ImportTarget::Brep => add(f.label, f.extensions),
             ImportTarget::Kicad => add(f.label, f.extensions),
@@ -563,6 +627,36 @@ pub fn import_filters(native: bool) -> Vec<(&'static str, Vec<&'static str>)> {
         }
     }
     groups
+}
+
+/// What Save As offers for a design, the default first: the design extensions a design is saved
+/// as ([`crate::SAVED_DESIGN_EXTS`]), then plain JSON. A host's save dialog takes a picker for
+/// exactly these as a design's ([`design_save_filters`]).
+pub const DESIGN_SAVE_EXTS: [&str; 4] = [crate::SAVED_DESIGN_EXTS[0], crate::SAVED_DESIGN_EXTS[1], crate::SAVED_DESIGN_EXTS[2], "json"];
+
+/// The English name of a design file type, by its extension (without the dot, any case): what a
+/// save dialog's filter and a browser's file picker call it. The extension is only a label: each
+/// holds the same design.
+pub fn design_type_label(ext: &str) -> &'static str {
+    match ext.to_ascii_lowercase().as_str() {
+        "json" => "Plain JSON design",
+        e if e == crate::PART_EXT => "SolidCraft Part",
+        e if e == crate::ASSEMBLY_EXT => "SolidCraft Assembly",
+        e if e == crate::DRAWING_EXT => "SolidCraft Drawing",
+        _ => "SolidCraft design",
+    }
+}
+
+/// A design's Save As filters as (English label, extension), one per type in
+/// [`DESIGN_SAVE_EXTS`], the one `name` ends with first so the dialog keeps it.
+pub fn design_save_filters(name: &str) -> Vec<(&'static str, &'static str)> {
+    let own = std::path::Path::new(name).extension().and_then(|e| e.to_str()).unwrap_or_default();
+    let mut filters: Vec<(&'static str, &'static str)> = DESIGN_SAVE_EXTS.iter().map(|e| (design_type_label(e), *e)).collect();
+    if let Some(at) = filters.iter().position(|(_, e)| e.eq_ignore_ascii_case(own)) {
+        let first = filters.remove(at);
+        filters.insert(0, first);
+    }
+    filters
 }
 
 /// The Open dialog's groups for installed importer plugins: (plugin name, lower-case extensions).
@@ -655,6 +749,20 @@ mod tests {
         }
     }
 
+    /// Save As offers each type a design is saved as today, the name's own first; a drawing file
+    /// opens (with Open, never Import) as its own row.
+    #[test]
+    fn design_save_filters_put_the_names_type_first() {
+        let exts = |name| design_save_filters(name).into_iter().map(|(_, e)| e).collect::<Vec<_>>();
+        assert_eq!(exts("Plate.sc"), ["sc", "scprt", "scasm", "json"]);
+        assert_eq!(exts("Frame.SCASM"), ["scasm", "sc", "scprt", "json"]);
+        assert_eq!(exts("Plate.json"), ["json", "sc", "scprt", "scasm"]);
+        assert_eq!(exts("Plate"), ["sc", "scprt", "scasm", "json"]);
+        assert_eq!(design_save_filters("Plate.scprt")[0], ("SolidCraft Part", "scprt"));
+        assert_eq!(import_for_path("a.SCDWG").and_then(|f| f.import.as_ref()).map(|i| i.target), Some(ImportTarget::Drawing));
+        assert!(open_extensions(true).contains(&"scdwg") && !import_extensions(true).contains(&"scdwg"));
+    }
+
     #[test]
     fn paths_resolve_to_the_canonical_rows() {
         assert_eq!(for_path("a.SolidCraft").map(|f| f.id), Some("design"));
@@ -674,6 +782,12 @@ mod tests {
         assert_eq!(writes("3dm"), vec!["3dm"]);
         assert_eq!(for_path("a.3DM").map(|f| f.id), Some("3dm"));
         assert!(writes("fcstd").is_empty(), "cadmpeg cannot write a new FreeCAD file yet");
+        // Creo: a part or an assembly, each version a file of its own; read, never written.
+        for path in ["a.prt", "a.ASM", "a.prt.3", "a.asm.12"] {
+            assert_eq!(import_for_path(path).map(|f| f.id), Some("creo"), "{path}");
+        }
+        assert!(writes("prt").is_empty() && writes("asm").is_empty());
+        assert!(for_path("a.3").is_none() && for_path("a.step.2").is_none());
         assert!(for_path("a.png").is_none());
         assert!(for_path("nodot").is_none());
     }
@@ -727,15 +841,17 @@ mod tests {
     fn import_filter_groups_hold_the_expected_extensions() {
         let native = import_filters(true);
         let find = |label: &str| native.iter().find(|(l, _)| *l == label).map(|(_, e)| e.clone()).unwrap_or_default();
-        assert_eq!(find("SolidCraft design (container or JSON)"), vec!["sc", "solidcraft", "json"]);
+        assert_eq!(find("SolidCraft design (container or JSON)"), vec!["sc", "scprt", "scasm", "solidcraft", "json"]);
+        assert_eq!(find("SolidCraft drawing"), vec!["scdwg"]);
         assert_eq!(find("STEP"), vec!["step", "stp"]);
         assert_eq!(find("IGES"), vec!["igs", "iges"]);
         assert_eq!(find("FreeCAD and Rhino"), vec!["fcstd", "3dm"]);
+        assert_eq!(find("Creo"), vec!["prt", "asm"]);
         assert_eq!(find("Mesh (3MF, STL, OBJ, glTF)"), vec!["stl", "3mf", "obj", "glb", "gltf"]);
         assert_eq!(find("OpenUSD"), vec!["usd", "usda", "usdc", "usdz"]);
         assert_eq!(find("Point cloud (PLY, PCD, E57, XYZ, PTS, ASC)"), vec!["ply", "pcd", "e57", "xyz", "pts", "asc"]);
         assert_eq!(find("Sketch drawings (DXF, SVG)"), vec!["dxf", "svg"]);
-        assert!(import_filters(false).iter().all(|(l, _)| *l != "FreeCAD and Rhino"));
+        assert!(import_filters(false).iter().all(|(l, _)| *l != "FreeCAD and Rhino" && *l != "Creo"));
     }
 
     /// `doc.open` opens a DXF or SVG drawing as a sketch (#4635), so the Open lists offer them

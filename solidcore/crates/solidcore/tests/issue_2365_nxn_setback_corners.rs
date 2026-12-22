@@ -281,10 +281,19 @@ fn ladder_015_and_9_g2_corner_patch_is_marked() {
 /// fillets/every-box-corner-three-edges-r3-curvature-setback-3-5: a 40 x 30 x 20 box's
 /// corner (40, 30, 20), three r3 rounds, the G2 corner set back 3.5 (rig: V 23830.420377,
 /// 10 faces, 24 edges, SolidCraft's G2 patch). The Setback's G1 fill stays convex only from
-/// a setback of 3.5595: 3.5 is refused (`NoRoom`), naming it, where the N x N corner built
+/// a setback of 3.56306: 3.5 is refused (`NoRoom`), naming it, where the N x N corner built
 /// a patch (V 23826.811198). The refusal carries it as data
 /// (`SetbackTooShort { why: ConvexFill }`, tangency-labs/solidcraft#13913), and a setback of
 /// it builds.
+///
+/// The named setback is the least whose fill on the real rounds is certified convex, tried
+/// in order: the model's (scale 1.017, 3.5595), its next thousandth (1.018, 3.563), then the
+/// growth's. Each certificate is a convexity margin of the fill's least-energy solution, so
+/// at the margin its verdict moves with the last bits of `det`'s sines and cosines: the
+/// platform's libm certified 1.017 on Linux and macOS and 1.018 on Windows
+/// (tangency-labs/solidcraft#14813); `det`, the same on every platform since #13866,
+/// certifies neither, and the growth names 1.018017 (MEASURED: least 3.5630594999999996).
+/// All three build; the test pins the one every platform now names.
 #[test]
 fn every_box_corner_r3_setback_3_5_is_refused_naming_the_setback_that_builds() {
     let at = [[20.0, 30.0, 20.0], [40.0, 15.0, 20.0], [40.0, 30.0, 10.0]];
@@ -296,7 +305,7 @@ fn every_box_corner_r3_setback_3_5_is_refused_naming_the_setback_that_builds() {
         round_set_back(&mut k, &mut b, &at, 3.0, corner, 3.5, true).unwrap_err();
     assert_eq!(code, 8, "{comment}");
     assert!(
-        comment.contains("a setback of 3.5595 builds it"),
+        comment.contains("a setback of 3.56306 builds it"),
         "{comment}"
     );
     let SolidError::BlendRefused {
@@ -312,8 +321,8 @@ fn every_box_corner_r3_setback_3_5_is_refused_naming_the_setback_that_builds() {
         panic!("{error:?}");
     };
     assert_eq!(vertex, v);
-    // the scale on a grid of thousandths: 1.017 of the 3.5 asked
-    assert!((least - 3.5595).abs() <= 1e-12, "{least}");
+    // the growth's scale, 1.018017 of the 3.5 asked
+    assert!((least - 3.5630594999999996).abs() <= 1e-12, "{least}");
     // set back that far, the corner builds
     let mut k = solidcraft_fixes();
     let mut b = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 40.0, 30.0, 20.0).unwrap();

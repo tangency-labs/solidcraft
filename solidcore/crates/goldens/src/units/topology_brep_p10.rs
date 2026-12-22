@@ -460,6 +460,7 @@ fn rust(i: &Inputs) -> Result<Dump, HarnessError> {
     out.push(Item::Int(i64::from(data.is_geom_borrowed)));
     let g = Graph::walk(&b).map_err(|e| harness(e.to_string()))?;
     export(&k, &b, &g, &records, &mut out).map_err(|e| harness(e.to_string()))?;
+    crate::dump::body(&k, "uv_trims", &b);
 
     match i.op {
         OpIn::Make => {}
@@ -1237,7 +1238,7 @@ fn snapshot_impl(
             i64::from(e.drop_curve_fail.is_some()),
             e.drop_curve_fail
                 .as_ref()
-                .map_or(0, |f| i64::from(f.fail_status)),
+                .map_or(0, |f| i64::from(f.outcome.status())),
             i64::from(e.drop_curve_fail.as_ref().is_some_and(|f| f.brep.is_some())),
             i64::from(e.max_edge_face_gap.is_init()),
             i64::from(e.edge_ccw_edge_gap.is_init()),

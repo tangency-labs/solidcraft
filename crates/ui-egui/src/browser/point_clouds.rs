@@ -7,7 +7,8 @@
 //! one opening are one undo step.
 
 use serde_json::{Value, json};
-use solidcraft_engine::doc::point_cloud::{COORDINATES, ColorBy, Filter, Keep, MAX_FILTERS, Names, PLAIN, PointCloud, UNITS, byte, label_color};
+use solidcraft_engine::doc::ids::ObjectId;
+use solidcraft_engine::doc::point_cloud::{COORDINATES, ColorBy, Filter, Keep, MAX_FILTERS, Names, PLAIN, PointCloud, UNITS, Up, byte, label_color};
 use solidcraft_engine::view::POINT_CLOUDS_FOLDER;
 
 use super::{Actions, Row, Rows, Spec, is_open, node_row, rows_start_open, toggle, toggle_folder};
@@ -31,7 +32,7 @@ pub const DRAWN_FILTERS: usize = solidcraft_viewport_gpu::view::FILTERS;
 /// a filter playing.
 #[derive(Clone, Debug)]
 pub struct CloudPanel {
-    pub cloud: u64,
+    pub cloud: ObjectId,
     pub(crate) depth: usize,
     auto: Option<(usize, [u64; 16], Option<[f64; 2]>)>,
     dots: Option<([usize; 3], usize)>,
@@ -60,10 +61,10 @@ pub struct Play {
 const PLAY_SECONDS: f64 = 20.0;
 
 /// The names of a cloud's tracks.
-fn filter_key(cloud: u64, k: usize) -> String {
+fn filter_key(cloud: ObjectId, k: usize) -> String {
     format!("point_cloud_{cloud}_filter_{k}")
 }
-fn colour_key(cloud: u64) -> String {
+fn colour_key(cloud: ObjectId) -> String {
     format!("point_cloud_{cloud}_colour")
 }
 
@@ -99,7 +100,7 @@ impl Play {
 }
 
 impl CloudPanel {
-    pub fn new(app: &SolveApp, cloud: u64) -> Self {
+    pub fn new(app: &SolveApp, cloud: ObjectId) -> Self {
         CloudPanel { cloud, depth: app.session.undo.len(), auto: None, dots: None, tracks: Tracks::default(), play: None }
     }
     /// The cloud's automatic height range, worked out again only when its points or placement
@@ -132,7 +133,7 @@ impl CloudPanel {
         }
     }
     /// The range filter `k` of this card's cloud shows now, while it plays.
-    pub fn playing(&self, cloud: u64, k: usize) -> Option<[f64; 2]> {
+    pub fn playing(&self, cloud: ObjectId, k: usize) -> Option<[f64; 2]> {
         self.play.as_ref().filter(|p| self.cloud == cloud && p.filter == k).map(|p| p.now)
     }
 }
@@ -206,7 +207,7 @@ fn legend(ui: &mut egui::Ui, c: &PointCloud, names: &Names) -> Option<i32> {
 }
 
 pub(super) fn rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &mut Actions) {
-    let clouds: Vec<(u64, String, bool)> = app.session.doc.point_clouds.iter().map(|c| (c.id, c.name.clone(), c.visible)).collect();
+    let clouds: Vec<(ObjectId, String, bool)> = app.session.doc.point_clouds.iter().map(|c| (c.id, c.name.clone(), c.visible)).collect();
     if clouds.is_empty() {
         return;
     }
@@ -250,10 +251,11 @@ pub(super) fn rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: 
 }
 
 /// The menu of a point cloud.
-pub fn items(app: &SolveApp, id: u64) -> Vec<Item> {
+pub fn items(app: &SolveApp, id: ObjectId) -> Vec<Item> {
     let visible = app.session.doc.point_clouds.iter().find(|c| c.id == id).is_some_and(|c| c.visible);
     vec![
         Item::action("ui.editPointCloud", "Edit Point Cloud", "edit").with(json!({ "cloud": id })),
+        Item::action("scan.align", "Align Scan", "align").with(json!({ "cloud": id })),
         Item::sep(),
         Item::action("pointcloud.delete", "Delete", "delete").with(json!({ "cloud": id })),
         Item::sep(),
@@ -269,7 +271,7 @@ pub(crate) fn panel(app: &mut SolveApp, ctx: &egui::Context) {
     };
     let mut edit: Option<Value> = None;
     let mut reload = false;
-    let title = solidcraft_ui_text::format("browser.edit_point_cloud_title", &[("name", &c.name)]);
+    let title = tr!("browser.edit_point_cloud_title", name = &c.name);
     let auto = if c.color_by == ColorBy::Height { m.auto_range(&c) } else { None };
     let dots = m.dots(&c);
     let now = ctx.input(|i| i.time);
@@ -301,7 +303,7 @@ pub(crate) fn panel(app: &mut SolveApp, ctx: &egui::Context) {
     let (closed, action) = ui_kit::Window::new(egui::Id::unique("sc_point_cloud_panel"), "point", &title)
         .placed(pivot, at)
         .fields()
-        .actions("", solidcraft_ui_text::tr("ui.close"), None)
+        .actions("", tr!("ui.close"), None)
         .show(ctx, true, |ui| {
             ui_kit::row(ui, solidcraft_ui_text::tr_label("Points"), |ui| ui.label(c.len().to_string()));
             // The dots' size, where some points are dots: those no segment or triangle ends on.
@@ -310,7 +312,7 @@ pub(crate) fn panel(app: &mut SolveApp, ctx: &egui::Context) {
                     ui_kit::row(ui, solidcraft_ui_text::tr_label("Dots"), |ui| ui.label(dots.to_string()));
                 }
                 let mut size = c.point_size;
-                if ui_kit::row(ui, solidcraft_ui_text::tr("ui.point_cloud_size"), |ui| ui_kit::slider(ui, &mut size, 0.5..=16.0, Default::default()))
+                if ui_kit::row(ui, tr!("ui.point_cloud_size"), |ui| ui_kit::slider(ui, &mut size, 0.5..=16.0, Default::default()))
                     .changed()
                 {
                     edit = Some(json!({ "cloud": c.id, "point_size": size }));
@@ -320,11 +322,22 @@ pub(crate) fn panel(app: &mut SolveApp, ctx: &egui::Context) {
             let was = units.iter().position(|u| *u == c.units).unwrap_or(0);
             let mut unit = was;
             // A dropdown's response doesn't report the pick: compare the index.
-            ui_kit::row(ui, solidcraft_ui_text::tr("ui.point_cloud_units"), |ui| ui_kit::dropdown(ui, "point_cloud_units", &mut unit, &units));
+            ui_kit::row(ui, tr!("ui.point_cloud_units"), |ui| ui_kit::dropdown(ui, "point_cloud_units", &mut unit, &units));
             if unit != was
                 && let Some(u) = units.get(unit)
             {
                 edit = Some(json!({ "cloud": c.id, "units": u }));
+            }
+            // The file's up axis: Y turns a scan written with Y up to stand on the design's Z.
+            let axes = [Up::Z, Up::Y];
+            let labels = ["Z", "Y"];
+            let was = axes.iter().position(|a| *a == c.up).unwrap_or(0);
+            let mut axis = was;
+            ui_kit::row(ui, tr!("ui.point_cloud_up"), |ui| ui_kit::dropdown(ui, "point_cloud_up", &mut axis, &labels));
+            if axis != was
+                && let Some(a) = axes.get(axis)
+            {
+                edit = Some(json!({ "cloud": c.id, "up": a.name() }));
             }
             // The ways of colouring, then every property of the file.
             let properties: Vec<&str> = c.property_names().filter(|n| !COORDINATES.contains(n)).collect();
@@ -336,7 +349,7 @@ pub(crate) fn panel(app: &mut SolveApp, ctx: &egui::Context) {
                 by => COLOR_BY.iter().position(|(b, _)| *b == by).unwrap_or(0),
             };
             let mut by = was;
-            ui_kit::row(ui, solidcraft_ui_text::tr("ui.point_cloud_color_by"), |ui| ui_kit::dropdown(ui, "point_cloud_color_by", &mut by, &labels));
+            ui_kit::row(ui, tr!("ui.point_cloud_color_by"), |ui| ui_kit::dropdown(ui, "point_cloud_color_by", &mut by, &labels));
             if by != was {
                 let name = COLOR_BY.get(by).map(|(b, _)| b.name()).or_else(|| properties.get(by - COLOR_BY.len()).copied());
                 if let Some(name) = name {
@@ -347,7 +360,7 @@ pub(crate) fn panel(app: &mut SolveApp, ctx: &egui::Context) {
             let legend_shown = colored.and_then(|n| label(&c, n));
             match c.color_by {
                 ColorBy::File if c.colors.is_empty() => {
-                    ui_kit::row(ui, "", |ui| ui.weak(solidcraft_ui_text::tr("ui.point_cloud_no_file_colors")));
+                    ui_kit::row(ui, "", |ui| ui.weak(tr!("ui.point_cloud_no_file_colors")));
                 }
                 ColorBy::File => {}
                 ColorBy::Single => {
@@ -368,7 +381,7 @@ pub(crate) fn panel(app: &mut SolveApp, ctx: &egui::Context) {
                     {
                         // A ramp over what is shown, unless its range is set.
                         let automatic = c.height_range.is_none();
-                        if ui_kit::checkbox_row(ui, "point_cloud_auto_range", solidcraft_ui_text::tr("ui.point_cloud_auto_range"), automatic) {
+                        if ui_kit::checkbox_row(ui, "point_cloud_auto_range", tr!("ui.point_cloud_auto_range"), automatic) {
                             edit = Some(json!({ "cloud": c.id, "color_range": if automatic { json!(crate::point_clouds::color_range(ui.ctx(), &live)) } else { Value::Null } }));
                         }
                         // The ramp's range is a range on a track of the property, over what the
@@ -542,7 +555,7 @@ pub(crate) fn panel(app: &mut SolveApp, ctx: &egui::Context) {
             if changed {
                 edit = Some(json!({ "cloud": c.id, "filters": filters_json(&filters) }));
             }
-            if !c.source.is_empty() && ui_kit::button(ui, solidcraft_ui_text::tr("ui.point_cloud_reload"), ui_kit::Button::Normal).clicked() {
+            if !c.source.is_empty() && ui_kit::button(ui, tr!("ui.point_cloud_reload"), ui_kit::Button::Normal).clicked() {
                 reload = true;
             }
         });
@@ -551,7 +564,12 @@ pub(crate) fn panel(app: &mut SolveApp, ctx: &egui::Context) {
         let mut filters = c.filters.clone();
         if let Some(f) = filters.get_mut(p.filter) {
             f.keep = Keep::Range { range: p.now };
-            edit = Some(json!({ "cloud": c.id, "filters": filters_json(&filters) }));
+            // Joined to a change made on the same frame, so neither is lost.
+            let mut e = edit.take().unwrap_or_else(|| json!({ "cloud": c.id }));
+            if let Some(o) = e.as_object_mut() {
+                o.insert("filters".into(), json!(filters_json(&filters)));
+            }
+            edit = Some(e);
         }
     }
     if reload {
@@ -588,7 +606,7 @@ mod tests {
 ",
         )
         .unwrap();
-        let id = h.app.run("pointcloud.insert", json!({"path": path.to_string_lossy()})).unwrap()["cloud"].as_u64().unwrap();
+        let id = super::ObjectId::from_json(&h.app.run("pointcloud.insert", json!({"path": path.to_string_lossy()})).unwrap()["cloud"]).unwrap();
         let items = super::items(&h.app, id);
         assert!(items.iter().any(|i| i.id == "pointcloud.delete"));
         h.app.tree.cloud_panel = Some(super::CloudPanel::new(&h.app, id));
@@ -601,7 +619,7 @@ mod tests {
         }
         h.app.run("pointcloud.edit", json!({"cloud": id, "color_by": "height"})).unwrap();
         h.frames(2);
-        assert!(h.widget(solidcraft_ui_text::tr("ui.point_cloud_auto_range")).is_some());
+        assert!(h.widget(solidcraft_ui_text::tr_by_id("ui.point_cloud_auto_range")).is_some());
         h.step(&json!({"widget": "Close"})).unwrap();
         h.frames(2);
         assert!(h.app.tree.cloud_panel.is_none());
@@ -636,7 +654,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("solidcraft-browser-play-gone-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = layered_segments(&dir);
-        let id = h.app.run("pointcloud.insert", json!({"path": path.to_string_lossy()})).unwrap()["cloud"].as_u64().unwrap();
+        let id = super::ObjectId::from_json(&h.app.run("pointcloud.insert", json!({"path": path.to_string_lossy()})).unwrap()["cloud"]).unwrap();
         let layer = json!({"property": "layer", "range": [0.0, 2.0]});
         h.app.run("pointcloud.edit", json!({"cloud": id, "filters": [{"property": "t", "range": [2.0, 5.0]}, layer]})).unwrap();
         let mut card = super::CloudPanel::new(&h.app, id);
@@ -660,7 +678,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("solidcraft-browser-track-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = layered_segments(&dir);
-        let id = h.app.run("pointcloud.insert", json!({"path": path.to_string_lossy()})).unwrap()["cloud"].as_u64().unwrap();
+        let id = super::ObjectId::from_json(&h.app.run("pointcloud.insert", json!({"path": path.to_string_lossy()})).unwrap()["cloud"]).unwrap();
         h.app.run("pointcloud.edit", json!({"cloud": id, "color_by": "layer", "filters": [{"property": "t", "range": [2.0, 5.0]}]})).unwrap();
         h.app.tree.cloud_panel = Some(super::CloudPanel::new(&h.app, id));
         let key = super::filter_key(id, 0);

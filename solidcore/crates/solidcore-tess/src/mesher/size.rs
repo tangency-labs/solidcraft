@@ -16,6 +16,7 @@ use solidcore_convert as kernel;
 use solidcore_record::brep;
 
 use super::uv::Domain;
+use solidcore::math::det;
 
 /// Longest side, as a fraction of the body's extent.
 const MAX_LEN_FRACTION: f64 = 1.0 / 5.0;
@@ -86,7 +87,7 @@ impl Rules {
         let r = 1.0 / k;
         let mut across = (8.0 * r * self.tol).sqrt();
         if let Some(t) = self.turn
-            && r * (1.0 - (0.5 * t.angle).cos()) > t.floor
+            && r * (1.0 - det::cos(0.5 * t.angle)) > t.floor
         {
             across = across.min(r * t.angle);
         }
@@ -142,7 +143,7 @@ pub(crate) fn face_size(s: &EvalSurface, dom: &Domain, rules: &Rules) -> (f64, [
     // A flat spline (sheet-metal walls, chamfers): no curvature to look for, only the speeds.
     let samples = if flat { 3 } else { SAMPLES };
     let normal = |u: f64, v: f64| -> Option<(Vec3, Vec3, [f64; 2])> {
-        let (p, su, sv) = s.derivs(u, v)?;
+        let (p, su, sv) = s.derivs(u, v).map(crate::vec::k3)?;
         Some((p, su.cross(sv).normalized()?, [su.len(), sv.len()]))
     };
     let step = [(ru.1 - ru.0) * 1e-3, (rv.1 - rv.0) * 1e-3];
@@ -204,8 +205,8 @@ mod tests {
     fn a_cylinder_is_sized_by_its_radius() {
         let s = EvalSurface::Revolved {
             profile: EvalCurve { degree: 1, knots: vec![0.0, 0.0, 1.0, 1.0], ctrl: vec![[3.0, 0.0, 0.0, 1.0], [3.0, 0.0, 40.0, 1.0]] },
-            origin: Vec3::ZERO,
-            axis: Vec3::Z,
+            origin: (Vec3::ZERO).into(),
+            axis: (Vec3::Z).into(),
             transform: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]],
             swap: false,
         };
@@ -252,8 +253,8 @@ mod tests {
     fn a_tiny_radius_does_not_shrink_the_side_below_the_floor() {
         let s = EvalSurface::Revolved {
             profile: EvalCurve { degree: 1, knots: vec![0.0, 0.0, 1.0, 1.0], ctrl: vec![[0.05, 0.0, 0.0, 1.0], [0.05, 0.0, 80.0, 1.0]] },
-            origin: Vec3::ZERO,
-            axis: Vec3::Z,
+            origin: (Vec3::ZERO).into(),
+            axis: (Vec3::Z).into(),
             transform: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]],
             swap: false,
         };
@@ -264,7 +265,7 @@ mod tests {
 
     #[test]
     fn a_plane_has_no_size_cap() {
-        let s = EvalSurface::Plane { origin: Vec3::ZERO, du: Vec3::X, dv: Vec3::Y };
+        let s = EvalSurface::Plane { origin: Vec3::ZERO.into(), du: Vec3::X.into(), dv: Vec3::Y.into() };
         let rules = Rules::new(0.01, 100.0, THIRTY);
         assert_eq!(face_size(&s, &super::super::uv::domain(&s), &rules).0, f64::INFINITY);
     }

@@ -28,6 +28,10 @@
 //!
 //! A row's [`Quantity`] adds up what each of its placements means ([`quantity`]): each definition's
 //! quantity is evaluated once for every list made from the [`Tree`].
+//!
+//! A part whose bodies a body pattern or mirror in an assembly around it copied through one of its
+//! placements, the copies joining the part, is that many parts: each whole copy of its bodies counts
+//! as one more wherever the part is placed, and one of it weighs one part (`copied_parts`).
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -39,7 +43,8 @@ use crate::{BomType, Component, DocError, Document, MAX_PLACEMENT_DEPTH, MAX_PLA
 mod numbers;
 mod quantity;
 
-pub use numbers::{ItemNumber, ItemNumbers, MAX_ITEM, Numbering, Order, number, record};
+pub use numbers::{ItemNumber, ItemNumbers, MAX_ITEM, Numbering, Order, number, put_back, record, renumbered_views};
+pub(crate) use quantity::amount_in as amount_with;
 pub use quantity::{Amount, Quantity, Uncounted, amount};
 
 /// A bill of materials view, saved by the word commands use for it.
@@ -242,11 +247,14 @@ pub struct Row {
     /// first's that gives one wins, as with its description.
     pub statics: Vec<Static>,
     /// How many are listed: in all, and in one of the row it is listed under (the assembly at the
-    /// top).
+    /// top). A placement of a part copied as bodies counts its copies too.
     pub count: u64,
     pub each: u64,
     /// What its placements add up to, when its definitions have quantities.
     pub quantity: Quantity,
+    /// What those in one of the row it is listed under add up to, where there are several such
+    /// parts; unknown when they differ. `None`: there is one, and `quantity` says it.
+    pub each_quantity: Option<Quantity>,
     /// The placements it counts, by occurrence path from the assembly listed, in path order;
     /// empty unless the list was made with them (`list_with`).
     pub(crate) members: Vec<Vec<u64>>,
@@ -259,11 +267,50 @@ pub struct Row {
 /// The assembly as a whole.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Total {
-    /// Every placement listed, children included.
+    /// Every placement listed, children included, and each copy of a part copied as bodies.
     pub occurrences: u64,
     /// Its own bodies and all it holds but references, weighed from the design (with the rows'
     /// measurements), not added up from rows.
     pub mass: Mass,
+}
+
+/// Press-in hardware of the parts a list lists (#20112): how many of one kind, thread and length.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HardwareCount {
+    pub kind: crate::hardware_catalog::HardwareKind,
+    /// The thread as written (`M3`).
+    pub thread: String,
+    /// A stud's or standoff's length (mm).
+    pub length: Option<f64>,
+    /// The catalogue part id (`nut.m3`).
+    pub part: String,
+    pub count: u64,
+}
+
+impl HardwareCount {
+    /// Adds `times` of `one` to the entry of its kind, thread and length, or starts one.
+    fn add(into: &mut Vec<HardwareCount>, one: &HardwareCount, times: u64) {
+        let same = |c: &&mut HardwareCount| c.kind == one.kind && c.thread == one.thread && micrometres(c.length) == micrometres(one.length);
+        match into.iter_mut().find(same) {
+            Some(c) => c.count = c.count.saturating_add(times),
+            None => into.push(HardwareCount { count: times, ..one.clone() }),
+        }
+    }
+
+    /// Kind order, then thread by size (M3 before M10), then length.
+    fn order(a: &HardwareCount, b: &HardwareCount) -> std::cmp::Ordering {
+        let size = |t: &str| t.trim_start_matches(['M', 'm']).parse::<f64>().ok().filter(|v| v.is_finite()).map(|v| (v * 1000.0) as i64);
+        a.kind
+            .cmp(&b.kind)
+            .then_with(|| size(&a.thread).cmp(&size(&b.thread)))
+            .then_with(|| a.thread.cmp(&b.thread))
+            .then_with(|| micrometres(a.length).cmp(&micrometres(b.length)))
+    }
+}
+
+/// A length to the micrometre, so that equal lengths gather.
+fn micrometres(mm: Option<f64>) -> Option<i64> {
+    mm.filter(|v| v.is_finite()).map(|v| (v * 1000.0).round() as i64)
 }
 
 /// The rows of one bill of materials view.
@@ -289,9 +336,10 @@ pub enum Unlisted {
     NotFound,
     /// It counts as a reference, or is inside one: no bill of materials counts it.
     Reference,
-    /// It has no row of its own and isn't inside one: a phantom without bodies, a part a
-    /// configuration switches off, or in parts only a subassembly listed through its parts (the
-    /// assembly listed, an empty path, is none either).
+    /// It has no row of its own and isn't part of what the row around it stands for: a phantom
+    /// without bodies, a part a configuration switches off, or in parts only a subassembly listed
+    /// through its parts, even inside a subassembly whose own bodies are a row (the assembly listed,
+    /// an empty path, is none either).
     NoRow,
 }
 
@@ -313,29 +361,30 @@ impl Bom {
     }
 
     /// The row a placement is counted in, by its occurrence path from the assembly listed: the row
-    /// that lists it, else the row of the part it is inside (a nut inside a purchased bolt is
-    /// counted in the bolt's), but none for a part switched off that the list doesn't list. `tree`
-    /// is the one the list was made from, with its members
-    /// (`list_with`).
+    /// that lists it, else the row of the part it is inside when it is part of what that row stands
+    /// for ([`Tree::adds_to`]: a nut inside a purchased bolt is counted in the bolt's), else none.
+    /// `tree` is the one the list was made from, with its members (`list_with`).
     pub(crate) fn row_of(&self, tree: &Tree, path: &[u64]) -> std::result::Result<(Vec<u32>, &Row), Unlisted> {
         if path.len() > MAX_PLACEMENT_DEPTH {
             return Err(Unlisted::NotFound);
         }
+        let mut members = Vec::with_capacity(path.len());
         let mut component = self.source;
         for id in path {
             let placed = tree.contents(component).iter().find(|p| p.occurrence == *id).ok_or(Unlisted::NotFound)?;
             if placed.member.bom_type == BomType::Reference {
                 return Err(Unlisted::Reference);
             }
+            members.push(placed.member);
             component = placed.member.component;
         }
-        // A part switched off counts nowhere unless the list lists it: not in the row it is inside.
-        if tree.switched_off(component) && !self.index.contains_key(path) {
-            return Err(Unlisted::NoRow);
-        }
-        // Each placement is in one row or none, so the longest member path it starts with is its row's.
-        let at = (1..=path.len()).rev().find_map(|n| path.get(..n).and_then(|start| self.index.get(start)));
-        at.and_then(|at| self.row_at(at)).ok_or(Unlisted::NoRow)
+        // Each placement is in one row or none, so the longest member path it starts with is the row
+        // it may count in; it does when everything below that row is part of what the row stands for.
+        let found = (1..=path.len()).rev().find_map(|n| Some((n, self.index.get(path.get(..n)?)?)));
+        let (n, at) = found.ok_or(Unlisted::NoRow)?;
+        let (item, row) = self.row_at(at).ok_or(Unlisted::NoRow)?;
+        let below = members.get(n..).unwrap_or_default();
+        if below.iter().all(|m| tree.adds_to(row.stands_for, *m)) { Ok((item, row)) } else { Err(Unlisted::NoRow) }
     }
 
     /// The row at `at` (its position among the rows, then among each one's children), with its item
@@ -391,10 +440,16 @@ pub struct Tree<'a> {
     /// What each component places (by its id; 0 is the root), in occurrence order.
     children: HashMap<u64, Vec<Placed>>,
     components: HashMap<u64, &'a Component>,
-    /// Each component's own bodies, in body order; a component that owns none isn't here.
+    /// Each component's own bodies, in body order; a component that owns none isn't here. A part's
+    /// copies counted in `copies` aren't here: they are more of it, not part of one.
     bodies: HashMap<u64, Vec<&'a ModelBody>>,
+    /// How many more of each part every placement of it stands for: the whole copies of its bodies
+    /// that body patterns and mirrors around it made ([`copied_parts`]). A part without any isn't here.
+    copies: HashMap<u64, usize>,
     /// The components with a suppressed feature of their own in the timeline (before the marker).
     suppressing: HashSet<u64>,
+    /// The subassemblies that suppressed links switch off ([`switched_off_assemblies`]).
+    assemblies_off: HashSet<u64>,
     /// What one of each definition weighs, by what it stands for.
     weighed: BTreeMap<(u64, Holds), Weighed>,
     /// The materials of what one of each definition stands for, each once, in body order.
@@ -402,6 +457,8 @@ pub struct Tree<'a> {
     /// What one placement of each definition with a quantity counts: `None` when it doesn't
     /// evaluate.
     amounts: HashMap<u64, Option<Amount>>,
+    /// The state's flat patterns of sheet metal bodies, which say what press-in hardware a part has.
+    sheets: &'a crate::SurfaceSheets,
 }
 
 /// One occurrence: its id, and the component it places with the type it counts as there.
@@ -414,6 +471,239 @@ struct Placed {
 /// What one of a component weighs: grams, and how many bodies that is (none: nothing to weigh).
 /// `None` when a body in it can't be measured, or measures inside out.
 type Weighed = Option<(f64, usize)>;
+
+type FaceOverrides<'a> = HashMap<&'a str, Vec<&'a crate::appearance::FaceLook>>;
+
+/// Whether `copy` is physically and visually the same part as `seed` for bill-of-materials
+/// counting: same material (and therefore density), same body and face appearance overrides, same
+/// body-offset volume scale, and same sheet perforations and press-in hardware.
+fn same_copy_as_seed<'a>(
+    doc: &'a Document,
+    creators: &crate::document::BodyCreators<'a>,
+    face_overrides: &std::cell::OnceCell<FaceOverrides<'a>>,
+    sheets: &crate::SurfaceSheets,
+    copy: &ModelBody,
+    seed: &ModelBody,
+) -> bool {
+    // Material determines both the listed material name and `Document::density`.
+    if doc.body_material_with(&copy.name, creators) != doc.body_material_with(&seed.name, creators) {
+        return false;
+    }
+    if doc.appearances.bodies.get(&copy.name) != doc.appearances.bodies.get(&seed.name) {
+        return false;
+    }
+    let scale = |body: &ModelBody| doc.model_body_offset(body).map_or(1.0, crate::mat_volume_scale);
+    if !same_mass(scale(copy), scale(seed)) {
+        return false;
+    }
+    if !doc.appearances.faces.is_empty() {
+        let by_body = face_overrides.get_or_init(|| doc.face_overrides_by_body());
+        if by_body.contains_key(copy.definition_name()) || by_body.contains_key(seed.definition_name()) {
+            let copy_looks: Vec<crate::appearance::Look> = doc.authored_face_colors(copy).into_iter().map(|(_, look)| look).collect();
+            let mut seed_looks: Vec<crate::appearance::Look> = doc.authored_face_colors(seed).into_iter().map(|(_, look)| look).collect();
+            if copy_looks.len() != seed_looks.len() {
+                return false;
+            }
+            for look in &copy_looks {
+                let Some(pos) = seed_looks.iter().position(|other| other == look) else {
+                    return false;
+                };
+                seed_looks.swap_remove(pos);
+            }
+        }
+    }
+    if !sheets.is_empty() {
+        let perforation_volume = |name: &str| {
+            sheets
+                .iter()
+                .find(|sheet| sheet.body == name && !sheet.perforations.is_empty())
+                .map(|sheet| crate::sheet_surface_perforation::hole_masses(sheet).ok().map(|holes| holes.iter().map(|h| h.volume).sum::<f64>()))
+        };
+        let same_perforations = match (perforation_volume(&copy.name), perforation_volume(&seed.name)) {
+            (None, None) => true,
+            (Some(Some(a)), Some(Some(b))) => same_mass(a, b),
+            _ => false,
+        };
+        if !same_perforations {
+            return false;
+        }
+        let hardware = |name: &str| {
+            let mut out = Vec::new();
+            for sheet in sheets.iter().filter(|s| s.body == name) {
+                for h in sheet.hardware_holes() {
+                    let one = HardwareCount { kind: h.kind, thread: h.thread.clone(), length: h.length, part: h.part.clone(), count: 1 };
+                    HardwareCount::add(&mut out, &one, 1);
+                }
+            }
+            out.sort_by(HardwareCount::order);
+            out
+        };
+        if hardware(&copy.name) != hardware(&seed.name) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether the part made of `seeds` (its own bodies, in its frame) is its own mirror image: symmetric
+/// about one of the mid-planes of its frame, as the kernel decides on its exact faces
+/// ([`crate::occurrence_mirror::symmetric_about`]). Its mirror image anywhere is then the part moved,
+/// not its other hand. A part the kernel cannot decide (a mesh body) is not.
+fn its_own_mirror_image<'a>(doc: &Document, seeds: impl Iterator<Item = &'a ModelBody>) -> bool {
+    use crate::occurrence_mirror::{ComponentShape, mid_plane, symmetric_about};
+    let shape = ComponentShape::new(seeds.map(|b| (&b.body, doc.model_body_offset(b).copied().unwrap_or(crate::IDENTITY))));
+    !shape.is_empty() && (0..3).any(|axis| mid_plane(&shape, axis).is_some_and(|pl| symmetric_about(&shape, &pl)))
+}
+
+/// The parts that body patterns and mirrors in an assembly around them copied through a placement,
+/// each copy joining the part itself (it does when the part and what holds it are placed once): a
+/// bolt placed once and repeated as bodies is that many bolts. For each, how many whole copies there
+/// are, every one of its own bodies copied that often and matching its seed physically and visually
+/// ([`same_copy_as_seed`]); those copies come off `bodies`, so one of the part weighs and is made of
+/// what one part is. A mirror image is the other hand of the part, so it counts only when the part is
+/// its own mirror image ([`its_own_mirror_image`]); an image of an image is the part's own hand again.
+/// Left as they are: a part whose bodies were copied unevenly or given a per-copy override (material,
+/// appearance, offset scale, or sheet extras), a handed part's mirror images (a left and a right
+/// bracket are two parts), copies the part's own features made (a part of several bodies), copies
+/// that joined another component, and components that place others.
+fn copied_parts<'a>(
+    doc: &'a Document,
+    children: &HashMap<u64, Vec<Placed>>,
+    bodies: &mut HashMap<u64, Vec<&'a ModelBody>>,
+    sheets: &crate::SurfaceSheets,
+) -> HashMap<u64, usize> {
+    let mut copies = HashMap::new();
+    // A copy that joined another component than its feature's is transferred there.
+    if !bodies.values().flatten().any(|b| b.transferred) {
+        return copies;
+    }
+    let creators = crate::document::BodyCreators::indexed(doc);
+    let face_overrides = std::cell::OnceCell::new();
+    // The component an occurrence path from the root leads to.
+    let leads_to = |path: &[u64]| {
+        let step = |at: u64, id: &u64| children.get(&at)?.iter().find(|p| p.occurrence == *id).map(|p| p.member.component);
+        path.iter().try_fold(0u64, step)
+    };
+    for (&part, own) in bodies.iter_mut() {
+        if part == 0 || children.contains_key(&part) || !own.iter().any(|b| b.transferred) {
+            continue;
+        }
+        // Each copy of the part's bodies made through its placement, with the seed it was copied from
+        // and whether a mirror made it.
+        let seeds: HashMap<&'a str, (&'a str, bool)> = own
+            .iter()
+            .copied()
+            .filter(|b| b.transferred)
+            .filter_map(|b| {
+                let (f, seed, path) = creators.placed_copy_source(&b.name)?;
+                let mirrored = matches!(f.kind, crate::FeatureKind::Mirror { .. });
+                (f.component != part && leads_to(path) == Some(part)).then_some((b.name.as_str(), (seed, mirrored)))
+            })
+            .collect();
+        if seeds.is_empty() {
+            continue;
+        }
+        let by_name: HashMap<&'a str, &'a ModelBody> = own.iter().copied().map(|b| (b.name.as_str(), b)).collect();
+        // How many copies each of its own bodies has: a copy of a copy is one of the body first copied.
+        let mut per_body: HashMap<&'a str, usize> =
+            own.iter().copied().map(|b| b.name.as_str()).filter(|n| !seeds.contains_key(*n)).map(|n| (n, 0)).collect();
+        let mut whole = true;
+        // Whether a copy is the part's other hand: an odd number of mirrors made it.
+        let mut opposite_hand = false;
+        for &copy in seeds.keys() {
+            let (mut from, mut odd) = (copy, false);
+            for _ in 0..seeds.len() {
+                match seeds.get(from) {
+                    Some(&(seed, mirrored)) => {
+                        from = seed;
+                        odd ^= mirrored;
+                    }
+                    None => break,
+                }
+            }
+            opposite_hand |= odd;
+            let (Some(n), Some(&copy_body), Some(&seed_body)) = (per_body.get_mut(from), by_name.get(copy), by_name.get(from)) else {
+                whole = false;
+                break;
+            };
+            if !same_copy_as_seed(doc, &creators, &face_overrides, sheets, copy_body, seed_body) {
+                whole = false;
+                break;
+            }
+            *n += 1;
+        }
+        let mut counts = per_body.values().copied();
+        let Some(n) = counts.next() else { continue };
+        if whole && n > 0 && counts.all(|m| m == n) {
+            if opposite_hand && !its_own_mirror_image(doc, own.iter().copied().filter(|b| !seeds.contains_key(b.name.as_str()))) {
+                continue;
+            }
+            own.retain(|b| !seeds.contains_key(b.name.as_str()));
+            copies.insert(part, n);
+        }
+    }
+    copies
+}
+
+/// The features suppressed before the marker.
+fn suppressed_features(doc: &Document) -> impl Iterator<Item = &crate::Feature> + '_ {
+    doc.features.iter().take(doc.marker.unwrap_or(usize::MAX)).filter(|f| f.suppressed)
+}
+
+/// The links whose own feature is suppressed, by the linked component: nothing of the linked design
+/// is in the model.
+fn suppressed_links(doc: &Document) -> impl Iterator<Item = (u64, &crate::DesignLink)> + '_ {
+    suppressed_features(doc)
+        .filter_map(|f| doc.links.get_key_value(&f.component).filter(|(_, link)| link.feature == f.id))
+        .map(|(id, link)| (*id, link))
+}
+
+/// The component of each suppressed feature before the marker, including those in linked designs.
+/// A link brings in its parts without their timelines, so it records these ids when it reads the
+/// design; a link that is itself suppressed suppresses every component it brought in. As with local
+/// parts, only a leaf without bodies is switched off in the bill of materials, and a subassembly of
+/// a suppressed link ([`switched_off_assemblies`]).
+pub fn suppressing_components(doc: &Document) -> impl Iterator<Item = u64> + '_ {
+    let own = suppressed_features(doc).map(|f| f.component);
+    let linked = doc
+        .links
+        .values()
+        .filter_map(|link| link.tree.as_ref())
+        .flat_map(|tree| tree.suppressing.iter().flatten().filter_map(move |id| tree.components.get(id).copied()));
+    let whole = suppressed_links(doc).filter_map(|(_, link)| link.tree.as_ref()).flat_map(|tree| tree.components.values().copied());
+    own.chain(linked).chain(whole)
+}
+
+/// The subassemblies that suppressed links switch off: the linked component and those inside it,
+/// each without bodies of its own and placing only what is switched off too. One that also holds a
+/// part this design put there still counts, and so does what it is placed in.
+fn switched_off_assemblies(
+    doc: &Document,
+    children: &HashMap<u64, Vec<Placed>>,
+    bodies: &HashMap<u64, Vec<&ModelBody>>,
+    suppressing: &HashSet<u64>,
+) -> HashSet<u64> {
+    let linked =
+        suppressed_links(doc).flat_map(|(top, link)| std::iter::once(top).chain(link.tree.iter().flat_map(|tree| tree.components.values().copied())));
+    let mut off: HashSet<u64> = linked.filter(|id| children.contains_key(id) && !bodies.contains_key(id)).collect();
+    let mut parents: HashMap<u64, HashSet<u64>> = HashMap::new();
+    let mut counted: Vec<u64> = Vec::new();
+    for &id in &off {
+        for placed in children.get(&id).into_iter().flatten() {
+            let part = placed.member.component;
+            parents.entry(part).or_default().insert(id);
+            let part_off = !children.contains_key(&part) && !bodies.contains_key(&part) && suppressing.contains(&part);
+            if !part_off && !off.contains(&part) {
+                counted.push(part);
+            }
+        }
+    }
+    // What counts makes each subassembly around it count.
+    while let Some(id) = counted.pop() {
+        counted.extend(parents.get(&id).into_iter().flatten().copied().filter(|parent| off.remove(parent)));
+    }
+    off
+}
 
 impl<'a> Tree<'a> {
     /// The structure of `doc` with the bodies of `state`, its evaluated model.
@@ -434,17 +724,37 @@ impl<'a> Tree<'a> {
         for (body, owner) in state.bodies.iter().zip(doc.model_body_components(state)) {
             bodies.entry(owner).or_default().push(body);
         }
-        let suppressing = doc.features.iter().take(doc.marker.unwrap_or(usize::MAX)).filter(|f| f.suppressed).map(|f| f.component).collect();
+        let copies = copied_parts(doc, &children, &mut bodies, &state.surface_sheets);
+        let suppressing = suppressing_components(doc).collect();
+        let assemblies_off = switched_off_assemblies(doc, &children, &bodies, &suppressing);
         let values = std::cell::OnceCell::new();
         let amounts = components.values().filter_map(|c| Some((c.id, quantity::amount_in(doc, &values, c.metadata.bom_quantity()?).ok()))).collect();
-        Tree { doc, children, components, bodies, suppressing, weighed: BTreeMap::new(), made_of: BTreeMap::new(), amounts }
+        Tree {
+            doc,
+            children,
+            components,
+            bodies,
+            copies,
+            suppressing,
+            assemblies_off,
+            weighed: BTreeMap::new(),
+            made_of: BTreeMap::new(),
+            amounts,
+            sheets: &state.surface_sheets,
+        }
     }
 
-    /// Component `id` is a part a configuration switches off: it places nothing and has no bodies,
-    /// and a feature of its own is suppressed. Lists leave it out unless they ask for it
-    /// ([`Request::suppressed_parts`]).
+    /// Component `id` is a part a configuration switches off (it places nothing and has no bodies,
+    /// and a feature of its own is suppressed), or a subassembly a suppressed link does. Lists leave
+    /// it out unless they ask for it ([`Request::suppressed_parts`]).
     fn switched_off(&self, id: u64) -> bool {
-        !self.children.contains_key(&id) && !self.bodies.contains_key(&id) && self.suppressing.contains(&id)
+        self.assemblies_off.contains(&id) || !self.children.contains_key(&id) && !self.bodies.contains_key(&id) && self.suppressing.contains(&id)
+    }
+
+    /// How many parts one placement of component `id` stands for: one, and one more for each whole
+    /// copy of its bodies ([`copied_parts`]).
+    fn per_placement(&self, id: u64) -> usize {
+        self.copies.get(&id).map_or(1, |n| n.saturating_add(1))
     }
 
     /// The row of a design that places nothing but has bodies of its own (a single part, #19883),
@@ -478,6 +788,7 @@ impl<'a> Tree<'a> {
             count: 1,
             each: 1,
             quantity: quantity::add_up(std::iter::once(self.amounts.get(&0))),
+            each_quantity: None,
             members: Vec::new(),
             mass: Mass::NotAsked,
             children: Vec::new(),
@@ -504,12 +815,18 @@ impl<'a> Tree<'a> {
         None
     }
 
-    /// The components placed in `id` whose parts are part of what `id` stands for as `holds` says
-    /// (see `adds`), one for each placement, with the type each counts as there. A part switched off
-    /// isn't, whatever the list shows: it weighs nothing, and its static material names nothing.
+    /// A placement of `member` inside a part is part of what the part stands for as `holds` says (see
+    /// `adds`). A part switched off isn't, whatever the list shows: it weighs nothing, and its static
+    /// material names nothing. What a row weighs and is made of, and the row a placement below it
+    /// counts in ([`Bom::row_of`]), all follow this.
+    fn adds_to(&self, holds: Holds, member: Member) -> bool {
+        adds(holds, member.bom_type) && !self.switched_off(member.component)
+    }
+
+    /// The components placed in `id` that are part of what `id` stands for as `holds` says
+    /// ([`Tree::adds_to`]), one for each placement, with the type each counts as there.
     fn adding(&self, id: u64, holds: Holds) -> Vec<Member> {
-        let adds_here = |p: &&Placed| adds(holds, p.member.bom_type) && !self.switched_off(p.member.component);
-        self.contents(id).iter().filter(adds_here).map(|p| p.member).collect()
+        self.contents(id).iter().map(|p| p.member).filter(|m| self.adds_to(holds, *m)).collect()
     }
 
     /// The static material typed in for a component (0: the design), if any.
@@ -523,6 +840,73 @@ impl<'a> Tree<'a> {
 
     fn own_bodies(&self, id: u64) -> &[&'a ModelBody] {
         self.bodies.get(&id).map_or(&[], Vec::as_slice)
+    }
+
+    /// The component the placement at occurrence `path`, from `source`, is of: `None` when the path
+    /// runs through nothing, or is too deep.
+    fn component_at(&self, source: u64, path: &[u64]) -> Option<u64> {
+        if path.len() > MAX_PLACEMENT_DEPTH {
+            return None;
+        }
+        let mut component = source;
+        for id in path {
+            component = self.contents(component).iter().find(|p| p.occurrence == *id)?.member.component;
+        }
+        Some(component)
+    }
+
+    /// The press-in hardware of the parts `list` lists (#20112): the mounting holes each listed
+    /// part's sheet bodies still have, one for each hole, times the part's placements in the list
+    /// (each its typed number of pieces), gathered by kind, thread and length, in that order. A
+    /// hole a later feature cut away is none.
+    pub fn press_in_hardware(&self, list: &Bom) -> Vec<HardwareCount> {
+        let mut found: Vec<HardwareCount> = Vec::new();
+        let mut per_part: HashMap<u64, Vec<HardwareCount>> = HashMap::new();
+        for (_, row) in list.rows_deep() {
+            // The placements by their components: each is a part the row counts, as many times as it is
+            // placed, and once more for each copy of it.
+            let mut placed: BTreeMap<u64, u64> = BTreeMap::new();
+            for path in &row.members {
+                if let Some(component) = self.component_at(list.source, path) {
+                    let parts = placed.entry(component).or_default();
+                    *parts = parts.saturating_add(self.per_placement(component) as u64);
+                }
+            }
+            if placed.is_empty()
+                && let Some(first) = row.components.first()
+            {
+                placed.insert(*first, row.count);
+            }
+            for (component, placements) in placed {
+                // A placement of a part typed as a whole number of pieces is that many parts, as
+                // its row counts it; a length or a part fraction leaves it one.
+                let pieces = match self.amounts.get(&component) {
+                    Some(Some(Amount::Pieces(n))) if n.fract() == 0.0 => *n as u64,
+                    _ => 1,
+                };
+                let times = placements.saturating_mul(pieces);
+                let own = per_part.entry(component).or_insert_with(|| self.hardware_of(component));
+                for one in own.iter() {
+                    HardwareCount::add(&mut found, one, one.count.saturating_mul(times));
+                }
+            }
+        }
+        found.sort_by(HardwareCount::order);
+        found
+    }
+
+    /// The press-in hardware one of component `id` holds, one entry for each kind, thread and length.
+    fn hardware_of(&self, id: u64) -> Vec<HardwareCount> {
+        let mut out: Vec<HardwareCount> = Vec::new();
+        for body in self.own_bodies(id) {
+            for sheet in self.sheets.iter().filter(|s| s.body == body.name) {
+                for h in sheet.hardware_holes() {
+                    let one = HardwareCount { kind: h.kind, thread: h.thread.clone(), length: h.length, part: h.part.clone(), count: 1 };
+                    HardwareCount::add(&mut out, &one, 1);
+                }
+            }
+        }
+        out
     }
 
     /// What a row of `member` gathers by: its part number when `group` asks for that and it has
@@ -567,7 +951,13 @@ impl<'a> Tree<'a> {
         let mut placed = vec![0u32; entries.len()];
         let mut kits = vec![0u32; entries.len()];
         for (i, entry) in entries.iter().enumerate().rev() {
-            let mut held: Vec<u32> = kids.get(i).into_iter().flatten().filter_map(|&k| placed.get(k).copied()).collect();
+            // A child that stands for several parts is held as many times.
+            let mut held: Vec<u32> = Vec::new();
+            for &k in kids.get(i).into_iter().flatten() {
+                if let (Some(&p), Some(child)) = (placed.get(k), entries.get(k)) {
+                    held.extend(std::iter::repeat_n(p, self.per_placement(child.member.component)));
+                }
+            }
             held.sort_unstable();
             let next = kit_ids.len() as u32;
             let kit = *kit_ids.entry(held).or_insert(next);
@@ -592,13 +982,24 @@ impl<'a> Tree<'a> {
         components.sort_unstable();
         components.dedup();
         let member = Member { component: *components.first()?, bom_type: first.member.bom_type };
-        let count = listed.len() as u64;
+        // A placement whose part was copied as bodies counts each copy too, and adds its quantity once
+        // for each.
+        let amounts = |e: &&Entry| std::iter::repeat_n(self.amounts.get(&e.member.component), self.per_placement(e.member.component));
+        let count = listed.iter().map(|e| self.per_placement(e.member.component) as u64).fold(0u64, u64::saturating_add);
         let mut taken: Vec<Vec<u64>> = members.iter().filter_map(|&i| paths.get_mut(i).map(std::mem::take)).filter(|p| !p.is_empty()).collect();
         taken.sort_unstable();
         // What one of it holds is listed under it.
         let inside: Vec<usize> = members.iter().flat_map(|&i| listing.kids.get(i).into_iter().flatten().copied()).collect();
         let mut chain = parents.to_vec();
         chain.push(member);
+        let quantity = quantity::add_up(listed.iter().flat_map(amounts));
+        let each_quantity = (per > 1).then(|| {
+            let mut by_parent: BTreeMap<Option<usize>, Vec<Option<&Option<Amount>>>> = BTreeMap::new();
+            for e in &listed {
+                by_parent.entry(e.kit).or_default().extend(amounts(e));
+            }
+            quantity::in_one(quantity, by_parent.into_values())
+        });
         let mut row = Row {
             key: RowKey { parents: parents.to_vec(), member },
             item: 0,
@@ -622,7 +1023,8 @@ impl<'a> Tree<'a> {
             // Rows with different kits are different rows, to any depth, so every part of the parent
             // row holds as many.
             each: count / per.max(1),
-            quantity: quantity::add_up(listed.iter().map(|e| self.amounts.get(&e.member.component))),
+            quantity,
+            each_quantity,
             members: taken,
             mass: Mass::NotAsked,
             children: self.level(listing, paths, &inside, under, under, &chain, count),
@@ -721,6 +1123,48 @@ impl<'a> Tree<'a> {
         Ok(names)
     }
 
+    /// Measure the volumes of every uncached body reachable from `seeds` in parallel so that
+    /// [`Tree::weigh`] reads warm caches in deterministic tree order.
+    fn warm_volumes(&self, seeds: &[(u64, Holds)]) {
+        let mut visited: HashSet<(u64, Holds)> = HashSet::new();
+        let mut stack: Vec<(u64, Holds, usize)> = Vec::new();
+        for &(id, holds) in seeds {
+            if !self.weighed.contains_key(&(id, holds)) && visited.insert((id, holds)) {
+                stack.push((id, holds, 0));
+            }
+        }
+        let mut seen_bodies: HashSet<usize> = HashSet::new();
+        let mut cold: Vec<&ModelBody> = Vec::new();
+        while let Some((id, holds, depth)) = stack.pop() {
+            if depth > MAX_PLACEMENT_DEPTH {
+                continue;
+            }
+            if holds == Holds::Own {
+                for &body in self.own_bodies(id) {
+                    if !body.has_cached_volume() && seen_bodies.insert(std::ptr::from_ref(body) as usize) {
+                        cold.push(body);
+                    }
+                }
+            } else {
+                if !self.weighed.contains_key(&(id, Holds::Own)) && visited.insert((id, Holds::Own)) {
+                    stack.push((id, Holds::Own, depth));
+                }
+                for child in self.adding(id, holds) {
+                    if !self.weighed.contains_key(&(child.component, holds)) && visited.insert((child.component, holds)) {
+                        stack.push((child.component, holds, depth + 1));
+                    }
+                }
+            }
+        }
+        if cold.len() > 1 {
+            solidcraft_kernel::for_each_on_threads(&cold, 16, |body| {
+                if !solidcraft_kernel::watch::current().is_some_and(|w| w.cancelled()) {
+                    let _ = body.volume();
+                }
+            });
+        }
+    }
+
     /// Each row's mass, and its children's.
     fn weigh_rows(&mut self, rows: &mut [Row]) -> Result<()> {
         for row in rows {
@@ -750,7 +1194,10 @@ impl<'a> Tree<'a> {
         } else {
             add(&mut total, self.weigh(id, Holds::Own, depth)?);
             for child in self.adding(id, holds) {
-                add(&mut total, self.weigh(child.component, holds, depth + 1)?);
+                let one = self.weigh(child.component, holds, depth + 1)?;
+                for _ in 0..self.per_placement(child.component) {
+                    add(&mut total, one);
+                }
             }
         }
         let weighed = total.filter(|(grams, _)| grams.is_finite());
@@ -760,11 +1207,21 @@ impl<'a> Tree<'a> {
 
     /// What one body weighs, in grams: its volume, measured once for the model
     /// ([`ModelBody::volume`]), scaled by a body offset as the offset scales what is drawn (a
-    /// damaged file's scaled offset weighs what is drawn).
+    /// damaged file's scaled offset weighs what is drawn). A sheet's perforation holes, which its
+    /// body does not have, come off it, as the physical properties take them off; holes that
+    /// can't be worked out leave the mass unknown.
     fn measure(&self, body: &ModelBody) -> Weighed {
+        // A body left out of the mass (`body.mass`) weighs nothing, as far as is known.
+        if !self.doc.adds_mass(&body.name) {
+            return Some((0.0, 1));
+        }
         let scale = self.doc.model_body_offset(body).map_or(1.0, crate::mat_volume_scale);
+        let holes: f64 = match self.sheets.iter().find(|sheet| sheet.body == body.name && !sheet.perforations.is_empty()) {
+            Some(sheet) => crate::sheet_surface_perforation::hole_masses(sheet).ok()?.iter().map(|hole| hole.volume).sum(),
+            None => 0.0,
+        };
         // A negative volume (a body inside out) is unknown, never a negative mass.
-        body.volume().map(|v| v * scale).filter(|v| *v >= 0.0).map(|v| (v * self.doc.density(&body.name) / 1000.0, 1))
+        body.volume().map(|v| (v - holes) * scale).filter(|v| *v >= 0.0).map(|v| (v * self.doc.density(&body.name) / 1000.0, 1))
     }
 }
 
@@ -962,6 +1419,7 @@ impl Tree<'_> {
         if id != 0 && !self.components.contains_key(&id) {
             return Err(DocError::Unknown(format!("component {id}")));
         }
+        self.warm_volumes(&[(id, Holds::All)]);
         let mass = agree(&[self.weigh(id, Holds::All, 0)?]);
         Ok((mass, self.made_of(id, Holds::All, 0)?))
     }
@@ -1002,6 +1460,13 @@ pub fn list_with(tree: &mut Tree, request: &Request, members: bool) -> Result<Bo
     }
     tree.name_materials(&mut bom.rows)?;
     if request.mass {
+        let mut seeds: Vec<(u64, Holds)> = vec![(request.source, Holds::All)];
+        for (_, row) in bom.rows_deep() {
+            for &c in &row.components {
+                seeds.push((c, row.stands_for));
+            }
+        }
+        tree.warm_volumes(&seeds);
         tree.weigh_rows(&mut bom.rows)?;
         // After the rows, so what their definitions weigh is kept: only what no row holds (the
         // assembly's own bodies) is measured again.

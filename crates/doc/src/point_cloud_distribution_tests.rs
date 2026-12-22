@@ -1,4 +1,4 @@
-use solidcore_record::Vec3;
+use cad_values::Vec3;
 
 use super::*;
 use crate::IDENTITY;
@@ -7,7 +7,7 @@ use crate::point_cloud::{ColorBy, Colors, Column, Complex, Floats, Indices, Poin
 /// A cloud of `points`, with `segments` and `triangles` between them and `columns` on them.
 fn cloud(points: &[[f32; 3]], segments: &[u32], triangles: &[u32], columns: Vec<Column>) -> PointCloud {
     PointCloud {
-        id: 1,
+        id: crate::ids::ObjectId::numbered(1),
         name: "c".into(),
         file: String::new(),
         origin: Vec3::new(0.0, 0.0, 0.0),
@@ -15,6 +15,7 @@ fn cloud(points: &[[f32; 3]], segments: &[u32], triangles: &[u32], columns: Vec<
         colors: Colors::default(),
         source_points: points.len() as u64,
         units: "mm".into(),
+        up: Default::default(),
         transform: IDENTITY,
         point_size: 2.0,
         color_by: ColorBy::File,

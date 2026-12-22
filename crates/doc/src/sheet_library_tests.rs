@@ -1,6 +1,7 @@
 use super::*;
 use crate::Document;
 use crate::sheet::RuleValues;
+use cad_geom::det::DetMath;
 
 fn values(rule: &SheetRule) -> RuleValues {
     match Document::default().rule_values(&std::collections::BTreeMap::new(), rule) {
@@ -114,7 +115,7 @@ fn aluminium_copper_and_brass_gauges_are_brown_and_sharpe() {
         assert!(rows.len() >= 8, "{material}");
         for r in rows {
             let n = gauge_number(r);
-            assert_eq!(inches(r), rounded4(0.005 * 92f64.powf(f64::from(36 - n) / 39.0)), "{}", r.rule.name);
+            assert_eq!(inches(r), rounded4(0.005 * 92f64.det_powf(f64::from(36 - n) / 39.0)), "{}", r.rule.name);
         }
     }
     // The values the tables print: 16 ga is 0.0508 in, 10 ga 0.1019 in.
@@ -212,7 +213,7 @@ fn a_pack_round_trips_through_json_and_csv() {
     assert!(back.skipped.is_empty(), "{:?}", back.skipped);
     assert_eq!(write_json(&back.pack), json);
     // The shipped file is this format as written.
-    let shipped = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/sheet-metal/standard-library.json"));
+    let shipped = include_str!(concat!(env!("OUT_DIR"), "/package-inputs/assets/sheet-metal/standard-library.json"));
     assert_eq!(read(shipped.as_bytes()).map(|r| r.pack).as_ref(), Ok(&lib));
     // CSV keeps the rules (not the sources), and a formula-like text survives it.
     let mut odd = lib.rules[0].clone();
@@ -229,6 +230,130 @@ fn a_pack_round_trips_through_json_and_csv() {
     assert!(csv.lines().nth(1).is_some_and(|l| l.starts_with("\"'=1+1")), "{csv}");
 }
 
+/// The shape of the relief beside a bend's end is a rule's own setting; a pack exported from
+/// rules with an obround or tear relief gives them back with it, in JSON and in CSV. A row that
+/// gives no shape (a pack from before the column) is rectangular, and a shape that is not one of
+/// the three is refused naming the column.
+#[test]
+fn a_rules_bend_relief_shape_survives_a_pack_round_trip() {
+    let base = standard().rules[0].clone();
+    let rules = ["obround", "tear", "rectangular"]
+        .iter()
+        .enumerate()
+        .map(|(i, shape)| {
+            let mut r = base.clone();
+            r.sources.clear();
+            r.rule.name = format!("Relief {shape} {i}");
+            r.rule.bend_relief_shape = (*shape).into();
+            r
+        })
+        .collect::<Vec<_>>();
+    let pack = RulePack { rules, ..RulePack::default() };
+    for (kind, text) in [("JSON", write_json(&pack)), ("CSV", write_csv(&pack))] {
+        let back = read(text.as_bytes()).unwrap_or_else(|e| panic!("{kind}: {e}\n{text}"));
+        let shapes = back.pack.rules.iter().map(|r| r.rule.bend_relief_shape.as_str()).collect::<Vec<_>>();
+        assert_eq!(shapes, ["obround", "tear", "rectangular"], "{kind}");
+        assert!(back.skipped.is_empty(), "{kind}: {:?}", back.skipped);
+    }
+    // Without the column or key a rule keeps the default, as every pack written before it does.
+    let old = "name,thickness,k_factor,bend_radius\nOld,2 mm,0.4,2 mm\n";
+    assert_eq!(read(old.as_bytes()).map(|r| r.pack.rules[0].rule.bend_relief_shape.clone()), Ok("rectangular".into()));
+    // A shape the rule cannot have is refused, naming the column.
+    for bad in [
+        "name,thickness,k_factor,bend_radius,bend_relief_shape\nBad,2 mm,0.4,2 mm,round\n".to_string(),
+        r#"{"format":"solidcraft-sheet-rules","rules":[{"name":"Bad","thickness":"2 mm","k_factor":"0.4","bend_radius":"2 mm","bend_relief_shape":"round"}]}"#.into(),
+    ] {
+        let error = read(bad.as_bytes()).expect_err("round is not a bend relief shape").to_string();
+        assert!(error.contains("bend_relief_shape") && error.contains("rectangular, obround or tear"), "{error}");
+    }
+}
+
+/// A pack row keeps a rule's 90° bend deduction or allowance (`unfold_method` and `unfold_value`)
+/// on export and import (#6794, #25852), alongside the K-factor it works out to (so older builds
+/// that skip those two fields still unfold the same way).
+#[test]
+fn a_rule_that_unfolds_from_a_90_degree_value_round_trips_through_json_and_csv() {
+    // T 2, R 2, BD90 3.5 mm: BA90 = 2·(R + T) − 3.5 = 4.5, K = (4.5/(π/2) − 2)/2 = 0.432394487827058.
+    // The rule's own K-factor text (0.3) is replaced by the equivalent K-factor while the 90°
+    // deduction itself is kept unchanged.
+    let chart = SheetRule {
+        thickness: "2 mm".into(),
+        bend_radius: "2 mm".into(),
+        k_factor: "0.3".into(),
+        unfold_method: "deduction".into(),
+        unfold_value: "3.5 mm".into(),
+        ..SheetRule::named("Chart")
+    };
+    let no_parameters = std::collections::BTreeMap::new();
+    let k = crate::Document::default().rule_values(&no_parameters, &chart).unwrap().k_factor;
+    assert!((k - 0.432394487827058).abs() < 1e-12, "{k}");
+    let row = PackRule::of(chart.clone()).expect("a chart rule of plain numbers exports cleanly");
+    assert_eq!((row.rule.unfold_method.as_str(), row.rule.unfold_value.as_str()), ("deduction", "3.5 mm"));
+    assert_eq!(row.rule.k_factor.parse::<f64>(), Ok(k));
+
+    // Bend allowance and expressions using `Thickness` also round-trip unchanged.
+    let allowance = SheetRule {
+        thickness: "2 mm".into(),
+        bend_radius: "Thickness".into(),
+        k_factor: "0.3".into(),
+        unfold_method: "allowance".into(),
+        unfold_value: "2.25 * Thickness".into(),
+        ..SheetRule::named("Allowance")
+    };
+    let allowance_row = PackRule::of(allowance.clone()).expect("an allowance rule using Thickness exports cleanly");
+    assert_eq!((allowance_row.rule.unfold_method.as_str(), allowance_row.rule.unfold_value.as_str()), ("allowance", "2.25 * Thickness"));
+
+    // A 90° value or a thickness that reads a design's parameter, or a unitless 90° value, cannot
+    // be exported as a portable pack row.
+    assert!(PackRule::of(SheetRule { unfold_value: "BD90".into(), ..chart.clone() }).is_none());
+    assert!(PackRule::of(SheetRule { thickness: "Stock".into(), ..chart.clone() }).is_none());
+    assert!(PackRule::of(SheetRule { unfold_value: "3.5".into(), ..chart.clone() }).is_none());
+    // A unitless expression that divides by zero at 1 mm still cannot slip past the unit check
+    // on export or import when evaluated at the rule's actual thickness (2 mm).
+    let tricky = "3.5 * (Thickness - 1 mm) / (Thickness - 1 mm)";
+    assert!(PackRule::of(SheetRule { unfold_value: tricky.into(), ..chart.clone() }).is_none());
+    let bad_tricky = format!(
+        r#"{{"format":"solidcraft-sheet-rules","version":1,"rules":[{{"name":"Tricky","thickness":"2 mm","bend_radius":"2 mm","unfold_method":"deduction","unfold_value":"{tricky}"}}]}}"#
+    );
+    assert!(read(bad_tricky.as_bytes()).is_err());
+
+    // A K-factor rule goes in as it is, without writing `unfold_method`/`unfold_value` in JSON.
+    let plain = SheetRule { k_factor: "0.44".into(), ..SheetRule::named("Plain") };
+    let plain_row = PackRule::of(plain.clone()).expect("plain K-factor rule");
+    assert_eq!(plain_row.rule, plain);
+    let plain_json = write_json(&RulePack { rules: vec![plain_row], ..RulePack::default() });
+    assert!(!plain_json.contains("unfold"), "{plain_json}");
+
+    // Deduction and allowance rules round-trip cleanly through both JSON and CSV.
+    let pack = RulePack { rules: vec![row.clone(), allowance_row.clone()], ..RulePack::default() };
+    for text in [write_json(&pack), write_csv(&pack)] {
+        let back = read(text.as_bytes()).unwrap_or_else(|e| panic!("{e}\n{text}"));
+        assert!(back.skipped.is_empty(), "{:?}", back.skipped);
+        assert_eq!(back.pack.rules, pack.rules);
+        assert_eq!(crate::Document::default().rule_values(&no_parameters, &back.pack.rules[0].rule).unwrap().k_factor, k);
+        assert_eq!(crate::Document::default().rule_values(&no_parameters, &back.pack.rules[1].rule).unwrap().k_factor, k);
+    }
+
+    // A shop pack with `unfold_method` and `unfold_value` and no `k_factor` reads cleanly in both
+    // JSON and CSV, keeps `given.k_factor == false` on round-trip, and fills the rule's K-factor.
+    let json_shop = r#"{"format":"solidcraft-sheet-rules","version":1,"rules":[
+        {"name":"Shop 16","thickness":"2 mm","bend_radius":"2 mm","unfold_method":"deduction","unfold_value":"3.5 mm"}]}"#;
+    let csv_shop = "name,thickness,bend_radius,unfold_method,unfold_value\nShop 16,2 mm,2 mm,deduction,3.5 mm\n";
+    for text in [json_shop, csv_shop] {
+        let parsed = read(text.as_bytes()).unwrap_or_else(|e| panic!("{e}\n{text}"));
+        assert!(parsed.skipped.is_empty(), "{:?}", parsed.skipped);
+        let r = &parsed.pack.rules[0];
+        assert!(!r.given.k_factor);
+        assert_eq!((r.rule.unfold_method.as_str(), r.rule.unfold_value.as_str()), ("deduction", "3.5 mm"));
+        assert!((r.rule.k_factor.parse::<f64>().unwrap() - k).abs() < 1e-12);
+        // Round-tripping preserves `given.k_factor == false` and both unfold fields.
+        let back_json = read(write_json(&parsed.pack).as_bytes()).unwrap();
+        let back_csv = read(write_csv(&parsed.pack).as_bytes()).unwrap();
+        assert_eq!(back_json.pack.rules, parsed.pack.rules);
+        assert_eq!(back_csv.pack.rules, parsed.pack.rules);
+    }
+}
+
 #[test]
 fn a_short_csv_pack_takes_the_default_rule_for_what_it_leaves_out() {
     let csv = "\u{feff}Name,Thickness,K_Factor,Bend_Radius,Material\r\nShop CRS 16,1.52 mm,0.42,\"0.8 * Thickness\",CRS\r\n\r\nShop AL 3,3 mm,0.45,3 mm,\r\n";
@@ -237,6 +362,15 @@ fn a_short_csv_pack_takes_the_default_rule_for_what_it_leaves_out() {
     assert_eq!((first.name.as_str(), first.material.as_str(), first.bend_radius.as_str()), ("Shop CRS 16", "CRS", "0.8 * Thickness"));
     assert_eq!(first.gap, SheetRule::steel().gap);
     assert_eq!(read.pack.rules.len(), 2);
+}
+
+#[test]
+fn a_semicolon_separated_csv_pack_is_read_with_its_decimal_commas() {
+    let csv = "Name;Thickness;K_Factor;Bend_Radius;Material\r\nShop CRS 16;1,52 mm;0,42;\"0,8 * Thickness\";CRS\r\n";
+    let read = read(csv.as_bytes()).unwrap_or_else(|e| panic!("{e}"));
+    let rule = &read.pack.rules[0].rule;
+    assert_eq!((rule.name.as_str(), rule.material.as_str(), rule.bend_radius.as_str()), ("Shop CRS 16", "CRS", "0,8 * Thickness"));
+    assert_eq!(read.pack.rules.len(), 1);
 }
 
 #[test]
@@ -293,6 +427,16 @@ fn hostile_packs_are_refused_with_what_to_change() {
         (row(r#""thickness":"2 deg","k_factor":"0.4","bend_radius":"2 mm""#), "rule 1 of the pack (`R`)"),
         (row(r#""thickness":"2 mm","k_factor":"0.4","bend_radius":"2 mm","corner_relief_shape":"star""#), "notch, round"),
         (row(r#""thickness":"2 mm","k_factor":"0.4","bend_radius":"2 mm","angle_display":"x""#), "bend or included"),
+        (row(r#""thickness":"2 mm","bend_radius":"2 mm","unfold_method":"magic","unfold_value":"3.5 mm""#), "k_factor, deduction or allowance"),
+        (row(r#""thickness":"2 mm","bend_radius":"2 mm","unfold_method":"deduction""#), "unfold_value"),
+        (row(r#""thickness":"2 mm","bend_radius":"2 mm","unfold_value":"3.5 mm""#), "unfold_method"),
+        (row(r#""thickness":"2 mm","bend_radius":"2 mm","unfold_method":"deduction","unfold_value":"3.5""#), "no unit"),
+        (row(r#""thickness":"2 mm","bend_radius":"2 mm","unfold_method":"deduction","unfold_value":"BD90""#), "only the rule's own `Thickness`"),
+        (row(r#""thickness":"2 mm","bend_radius":"2 mm","unfold_method":"deduction","unfold_value":"99 mm""#), "outside 0 to 1"),
+        (
+            row(r#""thickness":"2 mm","k_factor":"1.5","bend_radius":"2 mm","unfold_method":"deduction","unfold_value":"3.5 mm""#),
+            "K-factor must be between 0 and 1",
+        ),
         (row(r#""thickness":"2 mm","k_factor":{"a":1},"bend_radius":"2 mm""#), "text or a number"),
         (row(&format!(r#""thickness":"2 mm","k_factor":"0.4","bend_radius":"{}""#, "1".repeat(600))), "at most 512"),
         (row(r#""thickness":"2 mm\u0007","k_factor":"0.4","bend_radius":"2 mm""#), "one line"),

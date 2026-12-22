@@ -6,7 +6,7 @@
 //! `(SmEdgeuse_TYPE, index)` key, and `Brep::use_arena_naming` left the reader's trims
 //! under the reader's caller keys, where `check_brep` expects the edge use's
 //! notification identity
-//! (`plan/findings/topology.edgeuse_p1--arena-uv-trim-owner-identity.md`).
+//! (finding `topology.edgeuse_p1--arena-uv-trim-owner-identity`).
 //!
 //! The solid is the pinned `Solids/box.smb`, vendored byte-for-byte at
 //! `tests/data/reader-regressions/box.smb` (provenance in that directory's `README.md`) and

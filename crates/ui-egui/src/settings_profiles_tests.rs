@@ -40,10 +40,23 @@ fn a_profile_holds_input_and_interface_settings_but_not_the_machine() {
     // Test change: show_design_view_switcher is a portable key; 110 -> 109 because the
     // wide_panel_grab key left Preferences, so one fewer portable key; 109 -> 107 because the
     // documents browser's show_document_browser and library_thumbnail_size left with it (#8206);
-    // 108 -> 109 because Turn Around adds one portable Navigation preference.
+    // 108 -> 109 because Turn Around adds one portable Navigation preference; 110 -> 111 because
+    // the keyboard profile (#15302) is a portable Shortcuts preference; 111 -> 113 because the Roll
+    // key and the twist's roll (roll_key, trackpad_twist_rolls, #22691) are two more portable
+    // Navigation preferences; 113 -> 115 because show_discord_button and show_donate_button ride
+    // along so a profile can deploy the common setup (#25189); 115 -> 117 because
+    // ribbon_small_icons and ribbon_help (#6165) are two more portable Layout preferences;
+    // 117 -> 119 because touch_twist_turns and touch_twist_snap (two-finger twist and its snap
+    // step) are two more portable Pen & Touch preferences; 119 -> 121 because arcball_orbit and
+    // arcball_sensitivity (the Rounded Arcball orbit and its speed) are two more portable
+    // Navigation preferences; 121 -> 122 because sketch_state_marks ((-) and (+) before sketch
+    // names) is one more portable Sketch preference; 122 -> 124 because browser_indent_guides and
+    // browser_color_tabs (#27671) are two more portable Layout preferences.
+    // 124 -> 125 because navigator_position (#28233) is one more portable Navigation preference.
+    // 125 -> 126 because the Keep level key (level_key, #29141) is one more portable Navigation preference.
     assert_eq!(
         keys.len(),
-        110,
+        126,
         "include the repeated-shortcut preference, the browser scroll wheel preferences and the centred command search among the current portable settings"
     );
     for key in [
@@ -57,6 +70,7 @@ fn a_profile_holds_input_and_interface_settings_but_not_the_machine() {
         "theme_night",
         "ui_scale",
         "ui_font",
+        "navigator_position",
         "navigator_style",
         "navigator_turn_around",
         "nav_bridge_enabled",
@@ -812,8 +826,12 @@ fn general_profile_row_rename_keeps_validation_and_unchanged_name_noop() {
 #[test]
 fn profile_keys_cover_the_current_portable_preferences() {
     let expected = [
+        "arcball_orbit",
+        "arcball_sensitivity",
         "browser_bodies_folders",
+        "browser_color_tabs",
         "browser_eye_left",
+        "browser_indent_guides",
         "browser_scroll_wheel",
         "center_arc_follows_cursor",
         "color_vision",
@@ -838,8 +856,10 @@ fn profile_keys_cover_the_current_portable_preferences() {
         "invert_navigator_arrows",
         "keep_hover_while_navigating",
         "keep_work_on_tab_switch",
+        "keyboard_profile",
         "language",
         "layout",
+        "level_key",
         "line_drag_draws_one",
         "line_hover_tangent_arc",
         "live_panel_drag_preview",
@@ -856,6 +876,7 @@ fn profile_keys_cover_the_current_portable_preferences() {
         "nav_button_map",
         "navigation_bar",
         "navigator_fit",
+        "navigator_position",
         "navigator_style",
         "navigator_turn_around",
         "orbit_around",
@@ -869,18 +890,23 @@ fn profile_keys_cover_the_current_portable_preferences() {
         "quick_measure",
         "radial_context_menu",
         "ribbon_click_ends_tool",
+        "ribbon_help",
         "ribbon_icon_grid",
         "ribbon_labels",
         "ribbon_menus_follow_hover",
         "ribbon_menus_skip_pinned",
         "ribbon_reveal",
+        "ribbon_small_icons",
         "ribbon_tabs_only",
         "right_drag_orbits",
+        "roll_key",
         "select_other_hidden",
         "selection_shift_add_only",
         "shortcut_again_ends_tool",
         "shortcut_cycles_modes",
         "show_design_view_switcher",
+        "show_discord_button",
+        "show_donate_button",
         "show_selected_hidden_edges",
         "sketch_align_points",
         "sketch_auto_dimensions",
@@ -893,6 +919,7 @@ fn profile_keys_cover_the_current_portable_preferences() {
         "sketch_recent_snap",
         "sketch_snap_to_visible_grid",
         "sketch_state_icons",
+        "sketch_state_marks",
         "sketch_tab_always",
         "sketch_tracking_guides",
         "sketch_tracking_points",
@@ -906,7 +933,10 @@ fn profile_keys_cover_the_current_portable_preferences() {
         "theme_options",
         "timeline_origin_bodies",
         "toast_place",
+        "touch_twist_snap",
+        "touch_twist_turns",
         "trackpad_pan",
+        "trackpad_twist_rolls",
         "trackpad_twist_turns",
         "trackpad_zoom_modifier",
         "ui_font",
@@ -928,9 +958,19 @@ fn profile_keys_cover_the_current_portable_preferences() {
     // Test change: one more portable key, show_design_view_switcher, the setting the owner asked for.
     // Test change: one more portable key, nav_button_map (what each mouse button drags).
     // Test change: one more portable key, free_orbit_key (the key that makes one orbit drag free).
+    // Test change: two more portable keys, roll_key and trackpad_twist_rolls (rolling the view, #22691).
     // Test change: two fewer portable keys, show_document_browser and library_thumbnail_size, gone with the document browser;
     // Turn Around adds one portable Navigation preference to the 108 keys on main.
-    assert_eq!(expected.len(), 110);
+    // Test change: one more portable key, keyboard_profile (the keyboard profile your keys sit on, #15302).
+    // Test change: two more portable keys, show_discord_button and show_donate_button (#25189).
+    // Test change: two more portable keys, ribbon_small_icons and ribbon_help (#6165).
+    // Touchscreen twist and its snap step add two portable Pen & Touch preferences.
+    // Test change: two more portable keys, arcball_orbit and arcball_sensitivity (Rounded Arcball orbit).
+    // Test change: one more portable key, sketch_state_marks ((-) and (+) before sketch names).
+    // Test change: two more portable keys, browser_indent_guides and browser_color_tabs (#27671).
+    // Test change: one more portable key, navigator_position (which corner of the viewport shows the view navigator, #28233).
+    // Test change: one more portable key, level_key.
+    assert_eq!(expected.len(), 126);
     assert_eq!(actual, expected);
 }
 
@@ -1047,14 +1087,14 @@ fn profile_sidebar_switches_saves_and_marks_edits_with_existing_commands() {
     let card = crate::scenario::rect_of("prefs:profile").unwrap();
     h.step(&json!({"click":[card.left() + 3.0, card.center().y]})).unwrap();
     h.frames(2);
-    assert!(crate::scenario::rect_of("dialog:list:Laptop").is_some(), "the card's padding opens its real menu");
+    assert!(crate::scenario::rect_of("menu:Laptop").is_some(), "the card's padding opens its real menu");
     h.step(&json!({"key":"Escape"})).unwrap();
     assert!(h.app.prefs_window.shell.open);
-    assert!(crate::scenario::rect_of("dialog:list:Laptop").is_none(), "Escape dismisses the sidebar menu itself");
+    assert!(crate::scenario::rect_of("menu:Laptop").is_none(), "Escape dismisses the sidebar menu itself");
     h.step(&json!({"key":"Enter"})).unwrap();
     h.frames(2);
-    assert!(crate::scenario::rect_of("dialog:list:Laptop").is_some(), "the same trigger opens from the keyboard");
-    h.step(&json!({"click":{"handle":"dialog:list:Laptop"}})).unwrap();
+    assert!(crate::scenario::rect_of("menu:Laptop").is_some(), "the same trigger opens from the keyboard");
+    h.step(&json!({"click":{"handle":"menu:Laptop"}})).unwrap();
     h.frames(3);
     assert_eq!(h.app.settings_profiles.active.as_deref(), Some("Laptop"));
     assert!(!h.app.preferences.zoom_reverse);
@@ -1085,7 +1125,7 @@ fn profile_sidebar_switches_saves_and_marks_edits_with_existing_commands() {
     assert_eq!(saved["profile"]["preferences"]["direct_interaction"], true);
     h.step(&json!({"click":{"handle":"prefs:profile"}})).unwrap();
     h.frames(2);
-    let profiles_label = h.app.tr("prefs.profiles").to_string();
+    let profiles_label = h.app.tr_by_id("prefs.profiles").to_string();
     h.step(&json!({"widget":profiles_label})).unwrap();
     h.frames(3);
     assert_eq!(h.app.prefs_window.shell.section, crate::prefs::PAGE_GENERAL);
@@ -1105,7 +1145,7 @@ fn profile_sidebar_switches_saves_and_marks_edits_with_existing_commands() {
     h.step(&json!({"text":"Next profile"})).unwrap();
     h.step(&json!({"click":{"handle":"prefs:profile"}})).unwrap();
     h.frames(2);
-    h.step(&json!({"click":{"handle":"dialog:list:Desk"}})).unwrap();
+    h.step(&json!({"click":{"handle":"menu:Desk"}})).unwrap();
     h.frames(3);
     assert_eq!(h.app.settings_profiles.active.as_deref(), Some("Desk"));
     assert_eq!(
@@ -1145,7 +1185,7 @@ fn a_profile_carries_the_view_navigators_body_and_one_without_leaves_it_alone() 
     h.app.run("solid.box", json!({"length": 40, "width": 20, "height": 10})).unwrap();
     let body = h.app.session.world_state().unwrap().bodies[0].name.clone();
     // Not the defaults, so the profile has something to carry.
-    run(&mut h, "view.navigator", json!({"style": "custom", "body": body, "texture": "modeled", "arrows": false, "home": false}));
+    run(&mut h, "view.navigator", json!({"style": "custom", "body": body, "texture": "themed", "arrows": false, "home": false}));
     run(&mut h, "settings.profile.save", json!({"name": "Gizmo"}));
     let exported = capture(&h.app, "Gizmo");
     assert!(exported["view_gizmo"]["v"].is_array(), "the body is carried in the profile as plain numbers: {}", exported["view_gizmo"]);
@@ -1162,7 +1202,7 @@ fn a_profile_carries_the_view_navigators_body_and_one_without_leaves_it_alone() 
     assert_eq!(shape.name, body);
     assert_eq!(shape.mesh.triangles.len(), h.app.view_gizmo.shape.as_ref().unwrap().mesh.triangles.len());
     assert_eq!(other.app.preferences.navigator_style, crate::prefs::NavigatorStyle::Custom);
-    assert_eq!(other.app.preferences.navigator_texture, crate::prefs::NavigatorTexture::Modeled);
+    assert_eq!(other.app.preferences.navigator_texture, crate::prefs::NavigatorTexture::Themed);
 
     // A profile saved before a body was chosen keeps the current body.
     run(&mut other, "settings.profile.apply", json!({"name": "Plain"}));
@@ -1176,4 +1216,56 @@ fn a_profile_carries_the_view_navigators_body_and_one_without_leaves_it_alone() 
     broken["view_navigator"] = json!({"texture": "glossy", "arrows": "yes", "home": true, "extra": 1});
     assert_eq!(sanitize(&broken).unwrap()["view_navigator"], json!({"home": true}), "only what this version reads");
     assert_eq!(checked["preferences"]["navigator_style"], "custom");
+}
+
+/// A profile file that holds only a few settings, such as a shared view navigator, changes only
+/// those: the keyboard shortcuts, the toolbar and the S box favourites it doesn't hold stay as
+/// they are. One that holds them, even empty, still sets them.
+#[test]
+fn a_profile_without_shortcuts_toolbar_or_favourites_leaves_them_alone() {
+    let mut h = Harness::new();
+    crate::keymap::bind(&mut h.app, "panel.sash.left", "Ctrl+Left", false).unwrap();
+    crate::toolbar_custom::quick_add(&mut h.app, "solid.fillet").unwrap();
+    h.app.sbox.pinned = vec!["solid.extrude".into()];
+    let partial = json!({"format": FORMAT, "name": "Navigator only", "preferences": {"navigator_fit": true}});
+    let checked = sanitize(&partial).unwrap();
+    for section in ["shortcuts", "toolbar", "favourites"] {
+        assert!(checked.get(section).is_none(), "`{section}` is not made up: {checked}");
+    }
+    run(&mut h, "settings.profile.import", json!({"profile": partial}));
+    run(&mut h, "settings.profile.apply", json!({"name": "Navigator only"}));
+    assert!(h.app.preferences.navigator_fit, "the setting the profile holds applies");
+    assert_eq!(crate::keymap::keys(&h.app, "panel.sash.left"), ["Ctrl+Left"]);
+    assert_eq!(h.app.toolbar_custom.quick_access, ["solid.fillet"]);
+    assert_eq!(h.app.sbox.pinned, ["solid.extrude"]);
+
+    let full = json!({"format": FORMAT, "name": "Clean", "shortcuts": {}, "toolbar": {"version": 3}, "favourites": []});
+    run(&mut h, "settings.profile.import", json!({"profile": full}));
+    run(&mut h, "settings.profile.apply", json!({"name": "Clean"}));
+    assert_ne!(crate::keymap::keys(&h.app, "panel.sash.left"), ["Ctrl+Left"], "an empty list of shortcuts still sets them");
+    assert!(h.app.toolbar_custom.quick_access.is_empty());
+    assert!(h.app.sbox.pinned.is_empty());
+}
+
+/// A profile that follows the system's light or dark setting wears its Day and Night themes, so
+/// the imported ones travel with it to another computer.
+#[test]
+fn a_follow_system_profile_carries_its_imported_day_and_night_themes() {
+    let mut h = Harness::new();
+    for name in ["Day Mine", "Night Mine"] {
+        let out = h.call("ui.prefs", json!({"theme_import":{"format":"solidcraft-theme/1","name":name,"base":"dark"}}));
+        assert!(out["error"].is_null(), "{out}");
+    }
+    let out = h.call("ui.prefs", json!({"theme":"system", "theme_day":"day-mine", "theme_night":"night-mine"}));
+    assert!(out["error"].is_null(), "{out}");
+    run(&mut h, "settings.profile.save", json!({"name":"Follow"}));
+    let profile = run(&mut h, "settings.profile.export", json!({"name":"Follow"}))["profile"].clone();
+
+    let mut other = Harness::new();
+    run(&mut other, "settings.profile.import", json!({"profile":profile}));
+    let out = run(&mut other, "settings.profile.apply", json!({"name":"Follow"}));
+    assert_eq!(out["skipped"], json!([]));
+    let themes: Vec<&str> = other.app.preferences.custom_themes.iter().map(|t| t.id.as_str()).collect();
+    assert_eq!(themes, ["day-mine", "night-mine"]);
+    assert_eq!((other.app.preferences.theme_day.as_str(), other.app.preferences.theme_night.as_str()), ("day-mine", "night-mine"));
 }

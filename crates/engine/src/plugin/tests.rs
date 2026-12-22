@@ -1,5 +1,62 @@
+/// Sessions made in the engine's own tests start with the time-limit clock stopped, so how busy the machine is
+/// cannot change a result; the tests of the time limit itself set it running. Cargo builds one feature set per build: building a test target beside an app (`--all-targets`
+/// with ui-egui) compiles the `test-support` hooks into the app too. So only test code may stop a
+/// plugin call's time-limit clock: then no build of the app can, because nothing it runs sets it
+/// and a session starts with the clock running. Every place that could stop it is checked here.
+#[test]
+fn only_test_code_can_stop_a_plugin_time_limit_clock() {
+    fn rust_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap().flatten() {
+            let path = entry.path();
+            let name = entry.file_name();
+            if path.is_dir() && name != "target" && name != "node_modules" {
+                rust_files(&path, out);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                out.push(path);
+            }
+        }
+    }
+    // Defining the hooks: the trait's default (false), the engine's setter and getter, and the
+    // engine host reading its session's flag.
+    let definitions = [
+        ("crates/craft-plugin/src/lib.rs", "fn time_limit_clock_stopped(&self) -> bool {"),
+        ("crates/engine/src/plugin.rs", "pub fn set_time_limit_clock_stopped(&mut self, stopped: bool) {"),
+        ("crates/engine/src/plugin.rs", "pub fn time_limit_clock_stopped(&self) -> bool {"),
+        ("crates/engine/src/plugin.rs", "fn time_limit_clock_stopped(&self) -> bool {"),
+    ];
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut files = Vec::new();
+    for dir in ["crates", "apps"] {
+        rust_files(&root.join(dir), &mut files);
+    }
+    let mut found = 0;
+    let mut outside_tests = Vec::new();
+    for path in files {
+        let relative = path.strip_prefix(&root).unwrap().components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/");
+        let Ok(text) = std::fs::read_to_string(&path) else { continue };
+        let lines: Vec<&str> = text.lines().collect();
+        let test_file = relative.ends_with("tests.rs") || relative.contains("/tests/");
+        for (at, line) in lines.iter().enumerate() {
+            let line = line.trim();
+            if !(line.contains("set_time_limit_clock_stopped(") || line.contains("fn time_limit_clock_stopped(")) || line.starts_with("//") {
+                continue;
+            }
+            found += 1;
+            let defined = definitions.iter().any(|(file, definition)| relative == *file && line == *definition);
+            // An item marked `#[cfg(test)]` (comments and blank lines may sit between).
+            let under_cfg_test = lines[..at].iter().map(|l| l.trim()).rev().find(|l| !l.is_empty() && !l.starts_with("//")) == Some("#[cfg(test)]");
+            if !(defined || test_file || under_cfg_test) {
+                outside_tests.push(format!("{relative}:{}: {line}", at + 1));
+            }
+        }
+    }
+    assert!(found > definitions.len(), "the scan found the hooks and their test callers");
+    assert!(outside_tests.is_empty(), "only test code may stop a plugin call's time-limit clock:\n{}", outside_tests.join("\n"));
+}
+
 use super::*;
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 
 #[test]
 fn edit_form_prefill_validates_fields_and_programmatic_open_is_refused() {
@@ -135,7 +192,7 @@ fn edit_form_checks_pick_existence_in_selection_array_alternatives() {
 
 #[test]
 fn edit_form_accepts_approximate_pick_coordinates_without_substituting_indices() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     let mut s = Session::default();
     s.execute("solid.cylinder", &json!({"radius":10,"height":20,"body_name":"Stock"})).unwrap();
     let state = s.model.state();
@@ -165,6 +222,31 @@ fn edit_form_accepts_approximate_pick_coordinates_without_substituting_indices()
 }
 
 #[test]
+fn edit_form_takes_vertex_picks_on_a_body_that_exists() {
+    let mut s = Session::default();
+    s.execute("solid.box", &json!({"length":20,"width":10,"height":5,"body_name":"Plate"})).unwrap();
+    let schema = json!({"type":"object","properties":{
+        "corners":{"type":"array","items":{"type":"object"},"x-solidcraft-selection":{"version":1,"accept":["vertex"]}},
+        "faces":{"type":"array","items":{"type":"object"},"x-solidcraft-selection":{"version":1,"accept":["face"]}}
+    }});
+    // A corner and a snap point off the body (a hole's centre is not on it): both name the body.
+    let corners = json!([{"type":"vertex","body":"Plate","point":[0,0,0]},{"type":"vertex","body":"Plate","point":[10,5,2.5]}]);
+    let before = s.doc.clone();
+    assert!(form_errors(&s, &schema, &json!({"corners": corners})).is_empty(), "points clicked on the body are taken in order");
+    let gone = json!([{"type":"vertex","body":"Gone","point":[0,0,0]}]);
+    assert!(matches!(form_errors(&s, &schema, &json!({"corners": gone})).get("corners"), Some(crate::schema::plugin::FormFieldError::MissingPick)));
+    // A point on no body (the origin, a sketch line's middle) is its world point alone.
+    let loose = json!([{"type":"vertex","body":"","point":[0,0,0]},{"type":"vertex","body":"","point":[5,0,0]}]);
+    assert!(form_errors(&s, &schema, &json!({"corners": loose})).is_empty(), "points on no body are taken");
+    let wrong_kind = json!([{"type":"vertex","body":"Plate","point":[0,0,0]}]);
+    assert!(
+        matches!(form_errors(&s, &schema, &json!({"faces": wrong_kind})).get("faces"), Some(crate::schema::plugin::FormFieldError::MissingPick)),
+        "a face field does not take a vertex"
+    );
+    assert_eq!(s.doc, before, "validation does not change the design");
+}
+
+#[test]
 fn deferred_forms_are_scoped_to_interactive_plugin_entries_and_rollback() {
     let mut host = SolidCraftHost {
         user_data: None,
@@ -180,6 +262,7 @@ fn deferred_forms_are_scoped_to_interactive_plugin_entries_and_rollback() {
         forms: vec![],
         form_source: Some(("sample".into(), parse_manifest(&serde_json::to_vec(&manifest()).unwrap(), "sample").unwrap().runtime.unwrap().entries)),
         messages: vec![],
+        usage: None,
     };
     assert!(matches!(host.open_form("make", &json!({})), Err(HostError::InteractiveRequired { .. })));
     host.session.plugin_forms_interactive = true;
@@ -217,7 +300,15 @@ fn named_tool_refusals_keep_plugin_file_and_budget_details() {
                 json!({"plugin":"sample","grant":"fuel","approve":tools::APPROVE}),
             ),
         ] {
-            let failure = PluginFailure { plugin: "Sample".into(), file: file.map(String::from), exporting: false, error };
+            let failure = PluginFailure {
+                requested_limits: None,
+                fixed_budget: false,
+                messages: Vec::new(),
+                plugin: "Sample".into(),
+                file: file.map(String::from),
+                exporting: false,
+                error,
+            };
             let original = failure.text();
             let explained = explain_named(&session, &manifest, "make", EngineError::PluginFailed(Box::new(failure))).to_string();
             assert!(explained.starts_with(&original), "{explained}");
@@ -230,7 +321,15 @@ fn named_tool_refusals_keep_plugin_file_and_budget_details() {
             let unchanged = explain_named(&session, &manifest, "make", error.clone().into());
             assert!(matches!(&unchanged, EngineError::Plugin(actual) if actual == &error));
             assert!(structured_tool_error(&unchanged.to_string()).is_none());
-            let failure = PluginFailure { plugin: "Sample".into(), file: file.map(String::from), exporting: false, error };
+            let failure = PluginFailure {
+                requested_limits: None,
+                fixed_budget: false,
+                messages: Vec::new(),
+                plugin: "Sample".into(),
+                file: file.map(String::from),
+                exporting: false,
+                error,
+            };
             let original = failure.text();
             let unchanged = explain_named(&session, &manifest, "make", EngineError::PluginFailed(Box::new(failure)));
             assert!(matches!(unchanged, EngineError::PluginFailed(_)));
@@ -246,6 +345,57 @@ fn manifest() -> Value {
         "module":"plugin.wasm","entries":["make"],"commands":["solid.box"],
         "limits":{"fuel":100000,"memory_mib":1,"deadline_ms":5000}}})
 }
+
+fn workspace_manifest() -> Value {
+    let mut value = manifest();
+    value["capabilities"] = json!(["commands@0.2", "ui@0.1"]);
+    value["runtime"]["entries"] =
+        json!([{"name":"make", "effect":"read", "input_schema":{"type":"object","properties":{"workspace":{"type":"string"}}}}]);
+    value["runtime"]["ui"] = json!({"ui_version":1,"panels":[],"workspaces":[{
+        "id":"manufacture","name":"Manufacture","icon":"wrench","applies_to":["part"],
+        "ribbon":[],"panels":[],"builtin_panels":["browser"],"on_enter":"make","on_exit":"make"
+    }]});
+    value
+}
+
+#[test]
+fn workspace_hook_budgets_are_capped_without_raising_smaller_limits() {
+    let limits = workspace_hook_limits(&Limits::default(), HostLimits::default());
+    assert_eq!((limits.fuel, limits.memory_mib, limits.deadline_ms), (1_000_000, 32, 1000));
+    let requested = Limits { fuel: 100, memory_mib: 1, deadline_ms: 5, stack_kib: Some(64), ..Limits::default() };
+    let limits = workspace_hook_limits(&requested, HostLimits::default());
+    assert_eq!((limits.fuel, limits.memory_mib, limits.deadline_ms, limits.stack_kib), (100, 1, 5, Some(64)));
+    let limits = workspace_hook_limits(
+        &Limits { stack_kib: Some(1024), ..Limits::default() },
+        HostLimits { max_fuel: 500, max_memory_mib: 2, ..HostLimits::default() },
+    );
+    assert_eq!((limits.fuel, limits.memory_mib, limits.deadline_ms, limits.stack_kib), (500, 2, 1000, Some(256)));
+}
+
+#[test]
+fn workspace_hooks_require_enabled_plugins_and_the_ui_capability() {
+    let mut session = Session::default();
+    let package = |value: Value| Package {
+        requested_limits: None,
+        manifest: parse_manifest(&serde_json::to_vec(&value).unwrap(), "sample").unwrap(),
+        approval: "approved".into(),
+        component: vec![],
+    };
+    let before = session.doc.clone();
+    let state = session.plugin_state.clone();
+    assert!(run_workspace_hook(&mut session, package(manifest()), "manufacture", true).unwrap_err().to_string().contains("ui@0.1"));
+    session.disabled_plugins.insert("sample".into());
+    assert!(run_workspace_hook(&mut session, package(workspace_manifest()), "manufacture", false).unwrap_err().to_string().contains("disabled"));
+    session.disabled_plugins.clear();
+    assert!(run_workspace_hook(&mut session, package(workspace_manifest()), "missing", true).unwrap_err().to_string().contains("unknown workspace"));
+    let mut value = workspace_manifest();
+    value["runtime"]["ui"]["workspaces"][0]["on_enter"] = Value::Null;
+    assert_eq!(run_workspace_hook(&mut session, package(value), "manufacture", true).unwrap().0.result, json!({}));
+    assert!(std::sync::Arc::ptr_eq(&session.doc, &before));
+    assert_eq!(session.plugin_state, state);
+    assert!(session.undo.is_empty() && session.redo.is_empty());
+}
+
 #[test]
 fn manifest_is_inert_bounded_and_refuses_unknown_capabilities() {
     assert!(parse_manifest(br#"{"id":"sample","name":"Sample","version":"1"}"#, "sample").unwrap().runtime.is_none());
@@ -265,7 +415,7 @@ fn manifest_is_inert_bounded_and_refuses_unknown_capabilities() {
         |m: &mut Value| m["runtime"]["entries"] = json!(["make", "make"]),
         |m: &mut Value| m["runtime"]["limits"]["memory_mib"] = json!(4097),
         |m: &mut Value| m["runtime"]["limits"]["fuel"] = json!(0),
-        |m: &mut Value| m["runtime"]["limits"]["deadline_ms"] = json!(30_001),
+        |m: &mut Value| m["runtime"]["limits"]["deadline_ms"] = json!(0),
         |m: &mut Value| m["runtime"]["api"] = json!("solidcraft:plugin@1.0.0"),
         |m: &mut Value| m["capabilities"] = json!(["commands@0.3"]),
         |m: &mut Value| m["capabilities"] = json!([]),
@@ -280,7 +430,7 @@ fn manifest_is_inert_bounded_and_refuses_unknown_capabilities() {
         mutate(&mut m);
         assert!(parse_manifest(&serde_json::to_vec(&m).unwrap(), "sample").is_err(), "{m}");
     }
-    assert_eq!(MAX_MANIFEST_BYTES, 64 * 1024);
+    assert_eq!(MAX_MANIFEST_BYTES, 128 * 1024);
     assert!(parse_manifest(&vec![b' '; MAX_MANIFEST_BYTES + 1], "sample").is_err());
 }
 #[test]
@@ -338,8 +488,456 @@ fn panel_manifest() -> Value {
     m
 }
 
+#[test]
+fn layout_file_matches_inline_for_install_and_package_reads() {
+    let root = solidcraft_io::vfs::temp_dir().join(format!("sc-layout-file-equivalence-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let dir = root.join("sample");
+    std::fs::create_dir_all(dir.join("layouts")).unwrap();
+    let inline = panel_manifest();
+    let layout = serde_json::to_vec(&inline["runtime"]["ui"]["panels"][0]["layout"]).unwrap();
+    let mut external = inline.clone();
+    external["runtime"]["ui"]["panels"][0]["layout"] = json!({"file":"layouts/operations.json"});
+    let text = serde_json::to_vec(&external).unwrap();
+    std::fs::write(dir.join("plugin.json"), &text).unwrap();
+    std::fs::write(dir.join("plugin.wasm"), b"\0asm").unwrap();
+    std::fs::write(dir.join("layouts/operations.json"), &layout).unwrap();
+    let expected = parse_manifest(&serde_json::to_vec(&inline).unwrap(), "sample").unwrap();
+    let package = read_package(&dir.to_string_lossy()).unwrap();
+    let zip = solidcraft_io::safe_zip::write(&[
+        ("plugin.json", text.as_slice()),
+        ("plugin.wasm", b"\0asm"),
+        ("layouts/operations.json", layout.as_slice()),
+    ])
+    .unwrap();
+    let installed = install::unpack(&zip).unwrap();
+    assert_eq!(serde_json::to_value(&package.manifest).unwrap(), serde_json::to_value(&expected).unwrap());
+    assert_eq!(package.manifest.runtime.as_ref().unwrap().ui, installed.manifest.runtime.as_ref().unwrap().ui);
+    assert_eq!(package.approval, installed.approval);
+    assert_eq!(import::read_manifest(&dir.to_string_lossy()).unwrap().runtime.unwrap().ui, expected.runtime.as_ref().unwrap().ui);
+    let inline_text = serde_json::to_vec(&inline).unwrap();
+    assert_eq!(resolved_package_hash(&inline_text, b"\0asm", &expected), package_hash(&inline_text, b"\0asm"));
+    let before = package.approval;
+    let changed = json!({"root":0,"nodes":[{"widget":{"text":"Changed"}}]});
+    std::fs::write(dir.join("layouts/operations.json"), changed.to_string()).unwrap();
+    assert_ne!(before, read_package(&dir.to_string_lossy()).unwrap().approval);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn layout_file_refuses_missing_unreadable_invalid_oversized_and_escaping_paths() {
+    let root = solidcraft_io::vfs::temp_dir().join(format!("sc-layout-file-refusals-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let dir = root.join("sample");
+    std::fs::create_dir_all(dir.join("layouts")).unwrap();
+    let mut m = panel_manifest();
+    m["runtime"]["ui"]["panels"][0]["layout"] = json!({"file":"layouts/operations.json"});
+    let text = serde_json::to_vec(&m).unwrap();
+    let read = || parse_package_manifest(&text, "sample", &dir);
+    assert!(read().unwrap_err().to_string().contains("layouts/operations.json"));
+    let missing = solidcraft_io::safe_zip::write(&[("plugin.json", text.as_slice()), ("plugin.wasm", b"\0asm")]).unwrap();
+    assert!(install::unpack(&missing).unwrap_err().to_string().contains("layouts/operations.json"));
+    // A directory is unreadable as a layout, including when tests run as root.
+    std::fs::create_dir(dir.join("layouts/operations.json")).unwrap();
+    assert!(read().unwrap_err().to_string().contains("layouts/operations.json"));
+    std::fs::remove_dir(dir.join("layouts/operations.json")).unwrap();
+    for bytes in [
+        b"{".to_vec(),
+        vec![255],
+        b"{}".to_vec(),
+        br#"{"root":2,"nodes":[{"widget":{"text":"hi"}}]}"#.to_vec(),
+        vec![b' '; craft_plugin::ui::MAX_LAYOUT_FILE_BYTES + 1],
+    ] {
+        std::fs::write(dir.join("layouts/operations.json"), bytes).unwrap();
+        assert!(read().unwrap_err().to_string().contains("layouts/operations.json"));
+        let zip = solidcraft_io::safe_zip::write(&[
+            ("plugin.json", text.as_slice()),
+            ("plugin.wasm", b"\0asm"),
+            ("layouts/operations.json", std::fs::read(dir.join("layouts/operations.json")).unwrap().as_slice()),
+        ])
+        .unwrap();
+        assert!(install::unpack(&zip).unwrap_err().to_string().contains("layouts/operations.json"));
+    }
+    for path in ["../outside.json", "/outside.json", "layouts/../outside.json", "./outside.json", "layouts//a.json", "C:/a.json", r"layouts\a.json"] {
+        m["runtime"]["ui"]["panels"][0]["layout"] = json!({"file":path});
+        let text = serde_json::to_vec(&m).unwrap();
+        let error = parse_package_manifest(&text, "sample", &dir).unwrap_err().to_string();
+        assert!(error.contains(path), "{error}");
+        let zip = solidcraft_io::safe_zip::write(&[("plugin.json", text.as_slice()), ("plugin.wasm", b"\0asm")]).unwrap();
+        assert!(install::unpack(&zip).unwrap_err().to_string().contains(path));
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn layout_file_refuses_file_and_directory_links() {
+    let root = solidcraft_io::vfs::temp_dir().join(format!("sc-layout-file-links-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let dir = root.join("sample");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::create_dir(root.join("outside")).unwrap();
+    std::fs::write(root.join("outside/a.json"), r#"{"root":0,"nodes":[{"widget":{"text":"hi"}}]}"#).unwrap();
+    std::os::unix::fs::symlink(root.join("outside"), dir.join("layouts")).unwrap();
+    std::os::unix::fs::symlink(root.join("outside/a.json"), dir.join("a.json")).unwrap();
+    for file in ["layouts/a.json", "a.json"] {
+        let mut m = panel_manifest();
+        m["runtime"]["ui"]["panels"][0]["layout"] = json!({"file":file});
+        let error = parse_package_manifest(&serde_json::to_vec(&m).unwrap(), "sample", &dir).unwrap_err().to_string();
+        assert!(error.contains(file), "{error}");
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn layout_file_budgets_are_separate_from_manifest_and_count_distinct_files() {
+    let mut m = panel_manifest();
+    let panel = m["runtime"]["ui"]["panels"][0].clone();
+    let mut panels = Vec::new();
+    for i in 0..5 {
+        let mut panel = panel.clone();
+        panel["id"] = json!(format!("panel-{i}"));
+        panel["layout"] = json!({"file":format!("layouts/{i}.json")});
+        panels.push(panel);
+    }
+    m["runtime"]["ui"]["panels"] = json!(panels);
+    let mut bytes = serde_json::to_vec(&panel["layout"]).unwrap();
+    bytes.resize(craft_plugin::ui::MAX_LAYOUT_FILE_BYTES, b' ');
+    let parse = |m: &Value| {
+        craft_plugin::parse_manifest_with_layouts(&serde_json::to_vec(m).unwrap(), "sample", "SolidCraft", env!("CARGO_PKG_VERSION"), |_| {
+            Ok(bytes.clone())
+        })
+    };
+    let error = parse(&m).unwrap_err().to_string();
+    assert!(error.contains("layouts/4.json") && error.contains("1 MiB"), "{error}");
+    m["runtime"]["ui"]["panels"].as_array_mut().unwrap().pop();
+    assert!(parse(&m).is_ok(), "four 256 KiB files fit the separate 1 MiB budget");
+    let package_files = |m: &Value, count: usize| {
+        let mut files = vec![
+            solidcraft_io::safe_zip::File { path: "plugin.json".into(), bytes: serde_json::to_vec(m).unwrap() },
+            solidcraft_io::safe_zip::File { path: "plugin.wasm".into(), bytes: b"\0asm".to_vec() },
+        ];
+        files.extend((0..count).map(|i| solidcraft_io::safe_zip::File { path: format!("layouts/{i}.json"), bytes: bytes.clone() }));
+        files
+    };
+    assert!(install::from_files(package_files(&m, 4), String::new()).is_ok());
+    let mut fifth = m["runtime"]["ui"]["panels"][0].clone();
+    fifth["id"] = json!("panel-4");
+    fifth["layout"] = json!({"file":"layouts/4.json"});
+    m["runtime"]["ui"]["panels"].as_array_mut().unwrap().push(fifth);
+    let error = install::from_files(package_files(&m, 5), String::new()).unwrap_err().to_string();
+    assert!(error.contains("layouts/4.json") && error.contains("1 MiB"), "{error}");
+    for panel in m["runtime"]["ui"]["panels"].as_array_mut().unwrap() {
+        panel["layout"] = json!({"file":"layouts/shared.json"});
+    }
+    assert!(parse(&m).is_ok());
+    let mut oversized = serde_json::to_vec(&m).unwrap();
+    oversized.resize(MAX_MANIFEST_BYTES + 1, b' ');
+    assert!(craft_plugin::parse_manifest_with_layouts(&oversized, "sample", "SolidCraft", env!("CARGO_PKG_VERSION"), |_| Ok(Vec::new())).is_err());
+}
+
+fn design_host(session: Session) -> SolidCraftHost {
+    SolidCraftHost {
+        user_data: None,
+        session,
+        input_folders: Vec::new(),
+        transaction: None,
+        sketch_exits: Vec::new(),
+        view: None,
+        groups: BTreeSet::new(),
+        file_folders: Vec::new(),
+        file_read_folders: Vec::new(),
+        evaluation: None,
+        forms: Vec::new(),
+        form_source: None,
+        messages: Vec::new(),
+        usage: None,
+    }
+}
+
+/// Host calls carry the same world picks as scripts, even while plugin.run is on the stack.
+#[test]
+fn host_world_picks_on_linked_and_unlinked_bodies() {
+    fn guest_call(host: &mut SolidCraftHost, command: &str, params: &Value) -> Value {
+        // Reproduce the ambient stack of plugin.run without needing a compiled guest.
+        let (_guest, outer) = crate::frames::Nested::enter("plugin.run");
+        assert!(outer);
+        let reply = host.run_command(command, params).unwrap();
+        assert_eq!(crate::frames::depth(), 1);
+        reply
+    }
+    let root = solidcraft_io::vfs::temp_dir().join(format!("sc-plugin-world-picks-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let path = root.join("part.sc");
+    let mut part = Session::default();
+    part.execute("solid.box", &json!({"length":10,"width":10,"height":4,"body_name":"Block"})).unwrap();
+    part.execute("file.save", &json!({"path":path})).unwrap();
+    for linked in [false, true] {
+        let mut session = if linked { Session::default() } else { part.scratch() };
+        if linked {
+            let inserted = session.execute("component.insert_design", &json!({"path":path,"name":"P"})).unwrap();
+            let occurrence = inserted["occurrence"].clone();
+            session.execute("occurrence.ground", &json!({"occurrence":occurrence,"grounded":false})).unwrap();
+            session.execute("occurrence.move", &json!({"occurrence":occurrence,"matrix":[[1,0,0,100],[0,1,0,50],[0,0,1,5]]})).unwrap();
+        }
+        let mut script = session.scratch();
+        let mut host = design_host(session);
+        host.begin_transaction().unwrap();
+        let faces = guest_call(&mut host, "model.faces", &json!({"body":"Block"}));
+        let top = faces["faces"].as_array().unwrap().iter().find(|f| f["plane_normal"] == json!([0., 0., 1.])).unwrap();
+        let point = top["point"].clone();
+        assert_eq!(point[2], if linked { json!(9.) } else { json!(4.) });
+        let params = json!({"body":"Block","faces":[point],"color":"#ff0000"});
+        guest_call(&mut host, "appearance.assign", &params);
+        script.execute("appearance.assign", &params).unwrap();
+        let painted = guest_call(&mut host, "appearance.list", &json!({"body":"Block"}));
+        assert_eq!(painted["body"]["faces"].as_array().unwrap().len(), 1);
+        assert_eq!(painted["body"]["faces"][0]["face"], top["index"]);
+        assert_eq!(host.transaction.as_ref().unwrap().doc.appearances, script.doc.appearances);
+        // Other commands use the same face/edge mapping table. Exercise both kinds with
+        // fresh sessions so neither operation changes the other's picked topology.
+        let edges = guest_call(&mut host, "model.edges", &json!({"body":"Block"}));
+        for (command, params) in [
+            ("solid.shell", json!({"body":"Block","faces":[point],"thickness":"1 mm"})),
+            ("solid.chamfer", json!({"body":"Block","edges":[edges["edges"][0]["mid"]],"distance":"0.5 mm"})),
+        ] {
+            let mut expected = script.scratch();
+            let expected_reply = expected.execute(command, &params).unwrap();
+            let mut other = design_host(script.scratch());
+            other.begin_transaction().unwrap();
+            let reply = guest_call(&mut other, command, &params);
+            assert_eq!(reply, expected_reply, "{command}, linked={linked}");
+            assert!(other.transaction.as_ref().unwrap().model.results.iter().all(|r| r.error.is_none()), "{command}");
+        }
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// Assemble permits geometry made by a running plug-in, just as on the nested host path.
+#[test]
+fn host_geometry_stays_nested_in_assemble_mode() {
+    let mut session = Session::default();
+    session.execute("assemble.begin", &json!({})).unwrap();
+    let params = json!({"length":10,"width":6,"height":4});
+    // A direct geometry command is blocked, so success below exercises the nested gate.
+    assert!(session.execute("solid.box", &params).is_err());
+    let mut host = design_host(session);
+    let (_guest, outer) = crate::frames::Nested::enter("plugin.run");
+    assert!(outer);
+    host.begin_transaction().unwrap();
+    let history = host.transaction.as_ref().unwrap().undo.len();
+    host.run_command("solid.box", &params).unwrap();
+    let scratch = host.transaction.as_ref().unwrap();
+    assert!(scratch.assembling());
+    assert_eq!(scratch.undo.len(), history, "a host call must not save its own outermost undo step");
+    assert!(crate::frames::inner_undoable(), "the enclosing command must see the geometry edit");
+    assert_eq!(crate::frames::depth(), 1);
+    host.commit_transaction().unwrap();
+    assert!(host.session.assembling());
+    let measured = host.session.execute("inspect.measure", &json!({})).unwrap();
+    // Rectangular prism: 10 * 6 * 4 = 240 cubic millimetres.
+    assert!((measured["total"]["volume_mm3"].as_f64().unwrap() - 240.0).abs() < 1e-6);
+    assert_eq!(host.session.model.state().bodies.len(), 1);
+}
+
+/// A 6 mm wall does not fit in a 10 mm cube, so this shell fails to compute.
+fn failing_shell(suppressed: bool) -> Value {
+    json!({"feature": {"type": "shell", "name": "Thin", "faces": [[5, 5, 10]], "thickness": "6 mm", "suppressed": suppressed}})
+}
+
+/// A `sketch.edit` for a sketch that is not there first closes the open sketch, as it does from a
+/// script, then fails. The plugin's run goes on and keeps that exit (#25682).
+#[test]
+fn a_failed_sketch_edit_keeps_the_exit_of_the_sketch_it_closed() {
+    let mut session = Session::default();
+    session.execute("sketch.create", &json!({"plane": "XY", "name": "Base"})).unwrap();
+    let base = session.active_sketch.unwrap();
+    let mut host = design_host(session);
+    host.begin_transaction().unwrap();
+    let refused = host.run_command("sketch.edit", &json!({"sketch": "Nope"}));
+    assert!(matches!(&refused, Err(HostError::CommandFailed { .. })), "{refused:?}");
+    assert_eq!(host.transaction.as_ref().unwrap().active_sketch, None, "the sketch stays closed");
+    assert_eq!(host.sketch_exits, vec![Some(base)]);
+    host.commit_transaction().unwrap();
+    assert_eq!(host.session.active_sketch, None);
+}
+
+/// A run whose only change is which component is active or which drawing is open keeps it.
+#[test]
+fn a_transaction_that_only_activates_or_opens_something_keeps_it() {
+    let design = || {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "name": "Block"})).unwrap();
+        s.execute("component.create", &json!({"name": "Part"})).unwrap();
+        s.execute("component.activate", &json!({"component": 0})).unwrap();
+        s.execute("drawing.create", &json!({})).unwrap();
+        s.execute("drawing.close", &json!({})).unwrap();
+        s
+    };
+    let drawing = design().doc.drawings[0].name.clone();
+    let cases = [("drawing.open", json!({"drawing": drawing})), ("component.activate", json!({"component": "Part"}))];
+    for (command, params) in cases {
+        let mut direct = design();
+        direct.execute(command, &params).unwrap();
+        let mut host = design_host(design());
+        host.begin_transaction().unwrap();
+        host.run_command(command, &params).unwrap();
+        host.commit_transaction().unwrap();
+        assert_eq!(host.session.active_component, direct.active_component, "{command}");
+        let open = |s: &Session| s.open_drawing.and_then(|id| s.doc.drawing(id)).map(|d| d.name.clone());
+        assert_eq!(open(&host.session), open(&direct), "{command}");
+    }
+}
+
+/// A feature that fails to compute comes back in the command's reply, as it does from a script,
+/// and the run goes on (#24815). The run may not commit while that feature still fails.
+#[test]
+fn a_failing_feature_is_in_the_reply_and_refuses_only_the_commit_that_keeps_it() {
+    let mut host = design_host(Session::default());
+    host.begin_transaction().unwrap();
+    host.run_command("solid.box", &json!({"length": 10, "width": 10, "height": 10, "name": "Block"})).unwrap();
+    let reply = host.run_command("timeline.add", &failing_shell(false)).unwrap();
+    assert!(reply["error"].as_str().is_some_and(|e| !e.is_empty()), "{reply}");
+    // Calls after it still run, and see the error on the feature.
+    let inspected = host.run_command("timeline.inspect", &json!({"feature": "Thin"})).unwrap();
+    assert_eq!(inspected["error"], reply["error"], "{inspected}");
+    let refused = host.commit_transaction();
+    assert!(matches!(&refused, Err(HostError::CommandFailed { reason, .. }) if reason.contains("`Thin`")), "{refused:?}");
+    assert!(host.session.doc.features.is_empty(), "a refused commit changes nothing");
+    // Deleting the feature that failed lets the same run commit what worked.
+    host.run_command("timeline.delete", &json!({"features": ["Thin"]})).unwrap();
+    host.commit_transaction().unwrap();
+    let names: Vec<_> = host.session.doc.features.iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(names, ["Block"]);
+
+    // Added suppressed, then switched on: the same.
+    host.begin_transaction().unwrap();
+    host.run_command("timeline.add", &failing_shell(true)).unwrap();
+    host.run_command("timeline.suppress", &json!({"feature": "Thin", "suppressed": false})).unwrap();
+    assert!(host.commit_transaction().is_err());
+    host.run_command("timeline.suppress", &json!({"feature": "Thin", "suppressed": true})).unwrap();
+    host.commit_transaction().unwrap();
+    assert_eq!(host.session.doc.features.len(), 2, "a suppressed feature that would fail may stay");
+}
+
+/// A feature that failed before the run, and that the run leaves alone, does not refuse it; once
+/// the run changes that feature, it must compute. A feature the run breaks without touching it
+/// refuses the run too.
+#[test]
+fn a_feature_that_failed_before_the_run_refuses_it_only_when_the_run_changes_it() {
+    let mut session = Session::default();
+    session.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "name": "Block"})).unwrap();
+    let reply = session.execute("timeline.add", &failing_shell(false)).unwrap();
+    assert!(reply["error"].is_string(), "{reply}");
+    let mut host = design_host(session);
+    host.begin_transaction().unwrap();
+    host.run_command("solid.cylinder", &json!({"radius": 2, "height": 4, "name": "Pin"})).unwrap();
+    host.commit_transaction().unwrap();
+    host.begin_transaction().unwrap();
+    host.run_command("timeline.rename", &json!({"feature": "Thin", "name": "Thinner"})).unwrap();
+    assert!(host.commit_transaction().is_err());
+    host.rollback_transaction().unwrap();
+
+    let mut session = Session::default();
+    session.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "name": "Block"})).unwrap();
+    session.execute("solid.shell", &json!({"faces": [[5, 5, 10]], "thickness": "2 mm", "name": "Walls"})).unwrap();
+    assert!(session.model.results.iter().all(|r| r.error.is_none()));
+    let mut host = design_host(session);
+    host.begin_transaction().unwrap();
+    host.run_command("timeline.edit", &json!({"feature": "Block", "set": {"height": "1.5"}})).unwrap();
+    let refused = host.commit_transaction();
+    assert!(matches!(&refused, Err(HostError::CommandFailed { reason, .. }) if reason.contains("`Walls`")), "{refused:?}");
+}
+
+/// Sketches, origin items, Isolate and locks changed inside a transaction land as they do from a
+/// script, on top of what the live session hid or showed meanwhile.
+#[test]
+fn a_transaction_keeps_the_sketches_origin_items_isolate_and_locks_it_changed() {
+    let design = || {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "name": "Block"})).unwrap();
+        let sketch = s.execute("sketch.create", &json!({"plane": "XY"})).unwrap()["sketch"].as_u64().unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        s.execute("component.create", &json!({"name": "Part"})).unwrap();
+        s.execute("component.activate", &json!({"component": 0})).unwrap();
+        (s, sketch)
+    };
+    let sketch = design().1;
+    let show = |visible: bool, items: Value| json!({"items": items, "visible": visible});
+    let isolate = json!({"items": ["Body1"], "visible": true, "isolate": true});
+    let cases = [
+        (vec![], show(false, json!([sketch]))),
+        (vec![show(false, json!([sketch]))], show(true, json!([sketch]))),
+        (vec![], show(false, json!(["XY"]))),
+        (vec![show(false, json!(["XY"]))], show(true, json!(["XY"]))),
+        (vec![], json!({"folder": "all", "visible": false})),
+        (vec![], isolate.clone()),
+        (vec![isolate], json!({"visible": true, "unisolate": true})),
+    ];
+    for (setup, params) in cases {
+        let mut direct = design().0;
+        let mut host = design_host(design().0);
+        for earlier in &setup {
+            direct.execute("browser.visibility", earlier).unwrap();
+            host.session.execute("browser.visibility", earlier).unwrap();
+        }
+        direct.execute("browser.visibility", &params).unwrap();
+        host.begin_transaction().unwrap();
+        host.run_command("browser.visibility", &params).unwrap();
+        host.commit_transaction().unwrap();
+        assert_eq!(host.session.visibility, direct.visibility, "{params}");
+    }
+
+    let mut host = design_host(design().0);
+    host.begin_transaction().unwrap();
+    host.run_command("browser.visibility", &show(false, json!([sketch]))).unwrap();
+    host.session.execute("browser.visibility", &show(false, json!(["XZ"]))).unwrap();
+    host.commit_transaction().unwrap();
+    assert_eq!(host.session.visibility.hidden_sketches, [sketch]);
+    assert_eq!(host.session.visibility.hidden_origin, ["XZ"]);
+
+    let mut host = design_host(design().0);
+    host.session.visibility.locked_bodies = vec!["Body1".into()];
+    host.begin_transaction().unwrap();
+    host.run_command("body.rename", &json!({"body": "Body1", "name": "Base"})).unwrap();
+    host.commit_transaction().unwrap();
+    assert_eq!(host.session.visibility.locked_bodies, ["Base"]);
+}
+
+/// What a computation hid or showed beside this session's own changes: a sketch the computation
+/// showed is not also hidden, and Isolate that this session ended stays ended after a rename.
+#[test]
+fn accepting_a_computation_keeps_sketch_flags_apart_and_a_live_unisolate() {
+    let mut s = Session::default();
+    s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "name": "Block"})).unwrap();
+    let mut computed = s.scratch();
+    computed.visibility.shown_sketches.push(7);
+    s.visibility.hidden_sketches.push(7);
+    s.accept_computed(computed).unwrap();
+    assert!(s.visibility.hidden_sketches.is_empty(), "{:?}", s.visibility);
+    assert_eq!(s.visibility.shown_sketches, [7]);
+
+    let isolate = json!({"items": ["Body1"], "visible": true, "isolate": true});
+    for unisolated in [false, true] {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "name": "Block"})).unwrap();
+        s.execute("browser.visibility", &isolate).unwrap();
+        let mut computed = s.scratch();
+        computed.execute("body.rename", &json!({"body": "Body1", "name": "Base"})).unwrap();
+        if unisolated {
+            s.execute("browser.visibility", &json!({"visible": true, "unisolate": true})).unwrap();
+        }
+        s.accept_computed(computed).unwrap();
+        match &s.visibility.before_isolate {
+            None => assert!(unisolated),
+            Some(before) => assert!(before.shown_bodies.contains("Base"), "{before:?}"),
+        }
+    }
+}
+
 fn panel_host() -> SolidCraftHost {
     let package = Package {
+        requested_limits: None,
         manifest: parse_manifest(panel_manifest().to_string().as_bytes(), "sample").unwrap(),
         approval: "approved".into(),
         component: Vec::new(),
@@ -361,7 +959,27 @@ fn panel_host() -> SolidCraftHost {
         forms: Vec::new(),
         form_source: None,
         messages: Vec::new(),
+        usage: None,
     }
+}
+
+#[test]
+fn a_panel_declared_hidden_waits_for_show_panel() {
+    let mut manifest = panel_manifest();
+    manifest["runtime"]["ui"]["panels"][0]["initially_visible"] = json!(false);
+    let package = Package {
+        requested_limits: None,
+        manifest: parse_manifest(manifest.to_string().as_bytes(), "sample").unwrap(),
+        approval: "approved".into(),
+        component: Vec::new(),
+    };
+    let mut session = Session::default();
+    panels::register_package(&mut session, &package).unwrap();
+    assert!(!session.plugin_panels()[0].visible);
+    assert!(panel_host().session.plugin_panels()[0].visible, "without the key a panel starts visible");
+    session.plugin_state.ui_caller = Some("sample".into());
+    panels::show_panel(Some(&mut session), "jobs", true).unwrap();
+    assert!(session.plugin_panels()[0].visible);
 }
 
 #[test]
@@ -506,6 +1124,7 @@ fn an_importer_checks_its_own_design_apart_from_the_open_one() {
         forms: Vec::new(),
         form_source: None,
         messages: Vec::new(),
+        usage: None,
         user_data: None,
     };
     let mut made = Session::new(solidcraft_doc::Document::new("Bracket"));
@@ -541,6 +1160,7 @@ fn every_built_command_is_reachable_and_sensitive_ones_need_their_group() {
         forms: Vec::new(),
         form_source: None,
         messages: Vec::new(),
+        usage: None,
         user_data: None,
     };
     let catalog = host.command_catalog();
@@ -554,9 +1174,12 @@ fn every_built_command_is_reachable_and_sensitive_ones_need_their_group() {
         ("parameters.change", None),
         ("file.save", Some("file")),
         ("file.export_step", Some("file")),
-        ("sketch.insert_dxf", Some("file")),
+        ("sketch.insert_dxf", None),
+        ("sketch.insert_svg", None),
+        ("sketch.insert_airfoil", None),
         ("canvas.insert", Some("file")),
         ("library.export", Some("file")),
+        ("library.places.add", Some("app")),
         ("doc.open", Some("doc")),
         ("doc.info", Some("doc")),
         ("settings.get", Some("app")),
@@ -580,6 +1203,70 @@ fn every_built_command_is_reachable_and_sensitive_ones_need_their_group() {
     assert!(parse_manifest(&serde_json::to_vec(&m).unwrap(), "sample").is_ok());
 }
 
+/// #34836: `sketch.insert_*` with inline `text` and no file `path` is an in-memory operation and
+/// needs no `file` permission; passing a `path` still requires `file`.
+#[test]
+fn sketch_insert_inline_text_needs_no_file_permission_but_path_does() {
+    let dxf = "0\nSECTION\n2\nENTITIES\n0\nLINE\n8\n0\n10\n0\n20\n0\n11\n10\n21\n0\n0\nENDSEC\n0\nEOF\n";
+    let svg = r#"<svg xmlns="http://www.w3.org/2000/svg"><line x1="0" y1="0" x2="10" y2="0"/></svg>"#;
+    let airfoil = "Six\n1 0.002\n0.5 0.06\n0.1 0.04\n0 0\n0.1 -0.03\n0.5 -0.04\n1 -0.002\n";
+
+    for cmd in ["sketch.insert_dxf", "sketch.insert_svg", "sketch.insert_airfoil"] {
+        assert_eq!(command_group(cmd), None, "{cmd}");
+        assert_eq!(command_group_for(cmd, &json!({"text": "data"})), None, "{cmd} inline text");
+        assert_eq!(command_group_for(cmd, &json!({"text": "data", "path": null})), None, "{cmd} null path");
+        assert_eq!(command_group_for(cmd, &json!({"path": "a.dxf"})), Some("file"), "{cmd} path");
+        assert_eq!(command_group_for(cmd, &json!({"text": "data", "path": "a.dxf"})), Some("file"), "{cmd} text+path");
+        assert_eq!(command_group_for(cmd, &json!({})), Some("file"), "{cmd} missing text");
+    }
+
+    let mut m = manifest();
+    m["runtime"]["commands"] = json!(["sketch.insert_dxf", "sketch.insert_svg", "sketch.insert_airfoil"]);
+    assert!(parse_manifest(&serde_json::to_vec(&m).unwrap(), "sample").is_ok());
+
+    let mut session = Session::default();
+    let sketch = session.execute("sketch.create", &json!({"plane": "XY"})).unwrap()["sketch"].as_u64().unwrap();
+    let mut host = SolidCraftHost {
+        input_folders: Vec::new(),
+        session,
+        transaction: None,
+        sketch_exits: Vec::new(),
+        view: None,
+        groups: BTreeSet::new(),
+        file_folders: Vec::new(),
+        file_read_folders: Vec::new(),
+        evaluation: None,
+        forms: Vec::new(),
+        form_source: None,
+        messages: Vec::new(),
+        usage: None,
+        user_data: None,
+    };
+    host.begin_transaction().unwrap();
+    host.run_command("sketch.insert_dxf", &json!({"text": dxf, "sketch": sketch})).unwrap();
+    host.run_command("sketch.insert_svg", &json!({"text": svg, "sketch": sketch})).unwrap();
+    #[cfg(feature = "solidcore")]
+    host.run_command("sketch.insert_airfoil", &json!({"text": airfoil, "chord": 50, "sketch": sketch})).unwrap();
+    #[cfg(not(feature = "solidcore"))]
+    assert!(
+        !matches!(
+            host.run_command("sketch.insert_airfoil", &json!({"text": airfoil, "chord": 50, "sketch": sketch})),
+            Err(HostError::PermissionDenied { .. })
+        ),
+        "inline airfoil text should not be blocked by permission check"
+    );
+    for (cmd, params) in [
+        ("sketch.insert_dxf", json!({"path": "a.dxf", "sketch": sketch})),
+        ("sketch.insert_dxf", json!({"text": dxf, "path": "a.dxf", "sketch": sketch})),
+        ("sketch.insert_svg", json!({"path": "a.svg", "sketch": sketch})),
+        ("sketch.insert_airfoil", json!({"path": "a.dat", "chord": 50, "sketch": sketch})),
+    ] {
+        let err = host.run_command(cmd, &params).unwrap_err();
+        assert!(matches!(&err, HostError::PermissionDenied { permission } if permission.contains("`file`")), "{cmd}: {err}");
+    }
+    host.commit_transaction().unwrap();
+}
+
 #[test]
 fn plugin_log_messages_accumulate_with_levels_and_appear_in_run_result() {
     let mut host = SolidCraftHost {
@@ -595,6 +1282,7 @@ fn plugin_log_messages_accumulate_with_levels_and_appear_in_run_result() {
         forms: Vec::new(),
         form_source: None,
         messages: Vec::new(),
+        usage: None,
         user_data: None,
     };
     host.begin_transaction().unwrap();
@@ -634,6 +1322,11 @@ fn file_scopes_require_separate_read_and_write_approvals() {
 
     for command in [
         "component.insert_design",
+        "component.links",
+        "component.relink",
+        "component.replace_with_link",
+        "component.update_links",
+        "inspect.where_used",
         "file.insert_step",
         "file.insert_mesh",
         "file.insert_gerber",
@@ -675,6 +1368,7 @@ fn read_only_folder_allows_step_insert_but_refuses_file_writes() {
         forms: Vec::new(),
         form_source: None,
         messages: Vec::new(),
+        usage: None,
         user_data: None,
     };
     host.begin_transaction().unwrap();
@@ -682,12 +1376,76 @@ fn read_only_folder_allows_step_insert_but_refuses_file_writes() {
     assert!(inserted.is_ok(), "read-only insert should work: {inserted:?}");
     let output = read.join("forbidden.sc");
     let write = host.run_command("file.save_as", &json!({"path":output}));
-    assert!(matches!(&write, Err(HostError::CommandFailed { .. })), "the same grant cannot save files: {write:?}");
+    assert!(matches!(&write, Err(HostError::PermissionDenied { .. })), "the same grant cannot save files: {write:?}");
     assert!(!output.exists(), "no file was written under a read-only grant");
     let output = read.join("forbidden.stl");
     assert!(host.run_command("file.export_stl", &json!({"path":output})).is_err(), "export also requires write authority");
     assert!(!output.exists());
     assert!(source_path.exists(), "the imported STEP is unchanged");
+    host.rollback_transaction().unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A STEP insert reads from a folder granted for reading only, but its `split_to_files` writes
+/// `.sc` files: they go only to a folder granted for writing. Into the read-only folder (the
+/// STEP's own, by default, or named in `split_folder`) the run is refused, naming the folder that
+/// needs write access, and nothing is written there.
+#[test]
+fn read_only_grant_refuses_step_split_to_files() {
+    let root = solidcraft_io::vfs::temp_dir().join(format!("sc-plugin-split-read-only-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let (outbox, input) = (root.join("outbox"), root.join("input"));
+    std::fs::create_dir_all(&outbox).unwrap();
+    std::fs::create_dir_all(&input).unwrap();
+    let source_path = input.join("source.step");
+    let mut source = Session::default();
+    source.execute("solid.box", &json!({"length":10,"width":20,"height":5})).unwrap();
+    source.execute("file.export_step", &json!({"path":source_path})).unwrap();
+    let source_bytes = std::fs::read(&source_path).unwrap();
+    let mut host = SolidCraftHost {
+        session: Session::default(),
+        transaction: None,
+        sketch_exits: Vec::new(),
+        view: None,
+        groups: BTreeSet::from(["file".into()]),
+        file_folders: vec![outbox.clone()],
+        file_read_folders: vec![outbox.clone(), input.clone()],
+        evaluation: None,
+        forms: Vec::new(),
+        form_source: None,
+        input_folders: Vec::new(),
+        messages: Vec::new(),
+        usage: None,
+        user_data: None,
+    };
+    host.session.plugin_state.file_grants = vec![
+        FileGrant { name: "outbox".into(), folder: outbox.clone(), read: true, write: true },
+        FileGrant { name: "input".into(), folder: input.clone(), read: true, write: false },
+    ];
+    let input_shown = input.canonicalize().unwrap().display().to_string();
+    host.begin_transaction().unwrap();
+    for split in [
+        json!({"path":"grant:input/source.step","split_to_files":true}),
+        json!({"path":"grant:input/source.step","split_to_files":true,"split_folder":"grant:input"}),
+        json!({"path":"grant:input/source.step","split_to_files":true,"split_folder":"grant:input/parts"}),
+        json!({"path":"grant:input/source.step","split_to_files":true,"overwrite":true}),
+    ] {
+        let refused = host.run_command("file.insert_step", &split);
+        assert!(
+            matches!(&refused, Err(HostError::PermissionDenied { permission }) if permission.contains(&format!("needs write access to {input_shown}"))),
+            "{split}: {refused:?}"
+        );
+    }
+    let mut left: Vec<_> = std::fs::read_dir(&input).unwrap().map(|e| e.unwrap().file_name()).collect();
+    left.sort();
+    assert_eq!(left, vec![std::ffi::OsString::from("source.step")], "nothing was written in the read-only folder");
+    assert_eq!(std::fs::read(&source_path).unwrap(), source_bytes, "the STEP is unchanged");
+    // With a folder granted for writing the split works as before.
+    let split = host.run_command("file.insert_step", &json!({"path":"grant:input/source.step","split_to_files":true,"split_folder":"grant:outbox"}));
+    assert!(split.is_ok(), "a write grant still splits: {split:?}");
+    assert!(outbox.join("source.sc").is_file(), "{:?}", std::fs::read_dir(&outbox).unwrap().map(|e| e.unwrap().file_name()).collect::<Vec<_>>());
+    // A plain insert from the read-only folder still works.
+    assert!(host.run_command("file.insert_step", &json!({"path":"grant:input/source.step"})).is_ok());
     host.rollback_transaction().unwrap();
     std::fs::remove_dir_all(root).unwrap();
 }
@@ -713,6 +1471,7 @@ fn file_commands_name_files_in_granted_folders_by_the_grants_name() {
         form_source: None,
         input_folders: Vec::new(),
         messages: Vec::new(),
+        usage: None,
         user_data: None,
     };
     host.session.plugin_state.file_grants = vec![
@@ -737,7 +1496,7 @@ fn file_commands_name_files_in_granted_folders_by_the_grants_name() {
         for path in ["grant:outbox/nul.step", "grant:outbox/part.step:stream"] {
             let refused = host.run_command("file.export_step", &json!({"path": path}));
             assert!(
-                matches!(&refused, Err(HostError::CommandFailed { reason, .. }) if reason.contains("not allowed for this agent")),
+                matches!(&refused, Err(HostError::PermissionDenied { permission }) if permission.contains("not allowed for this agent")),
                 "{path}: {refused:?}"
             );
         }
@@ -745,6 +1504,254 @@ fn file_commands_name_files_in_granted_folders_by_the_grants_name() {
     assert!(!input.join("copy.step").exists() && !root.join("copy.step").exists());
     host.rollback_transaction().unwrap();
     std::fs::remove_dir_all(root).unwrap();
+}
+
+/// #33495: drawing template, image, logo, export and print commands accept `grant:<name>/<path>`
+/// inside granted folders under the `file` group, with read-only grants serving readers and
+/// read-write grants required for writes, while `drawing.create` with no file template still
+/// works without the `file` group.
+#[test]
+fn drawing_file_commands_use_granted_folders_with_read_and_write_scopes() {
+    let root = solidcraft_io::vfs::temp_dir().join(format!("sc-plugin-drawing-grants-{}", std::process::id()));
+    let (outbox, shop) = (root.join("outbox"), root.join("shop"));
+    std::fs::create_dir_all(&outbox).unwrap();
+    std::fs::create_dir_all(&shop).unwrap();
+    let svg = concat!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="210mm" height="297mm" viewBox="0 0 210 297">"#,
+        r#"<rect x="10" y="10" width="190" height="277" fill="none" stroke="black"/></svg>"#,
+    );
+    std::fs::write(shop.join("titleblock.svg"), svg).unwrap();
+    std::fs::write(shop.join("logo.png"), crate::drawing_pictures::tests::red_blue()).unwrap();
+
+    // Without the `file` group, `drawing.create` with no file template still succeeds, while
+    // passing a template file is refused.
+    let mut no_file = SolidCraftHost {
+        session: Session::default(),
+        transaction: None,
+        sketch_exits: Vec::new(),
+        view: None,
+        groups: BTreeSet::new(),
+        file_folders: Vec::new(),
+        file_read_folders: Vec::new(),
+        evaluation: None,
+        forms: Vec::new(),
+        form_source: None,
+        input_folders: Vec::new(),
+        messages: Vec::new(),
+        usage: None,
+        user_data: None,
+    };
+    no_file.begin_transaction().unwrap();
+    s_box(&mut no_file);
+    let no_file_created = no_file.run_command("drawing.create", &json!({})).unwrap();
+    let no_file_sheet = no_file_created["sheets"][0]["id"].as_str().unwrap().to_owned();
+    let inline_svg = no_file.run_command("drawing.export", &json!({"sheet": no_file_sheet, "format": "svg"})).unwrap();
+    assert!(inline_svg.get("svg").and_then(Value::as_str).is_some(), "inline SVG export works without `file`: {inline_svg}");
+    let denied_export = no_file.run_command("drawing.export", &json!({"sheet": no_file_sheet, "format": "svg", "path": "grant:outbox/no.svg"}));
+    assert!(matches!(&denied_export, Err(HostError::PermissionDenied { permission }) if permission.contains("`file`")), "{denied_export:?}");
+    no_file.run_command("drawing.template.apply", &json!({"template": "iso-a3-part"})).unwrap();
+    let clear_logo = no_file.run_command("drawing.title_block.logo", &json!({"cell": "title", "file": null}));
+    assert!(!matches!(&clear_logo, Err(HostError::PermissionDenied { .. })), "clearing a logo needs no `file`: {clear_logo:?}");
+    let denied_logo = no_file.run_command("drawing.title_block.logo", &json!({"cell": "title", "file": "grant:shop/logo.png"}));
+    assert!(matches!(&denied_logo, Err(HostError::PermissionDenied { permission }) if permission.contains("`file`")), "{denied_logo:?}");
+    let denied = no_file.run_command("drawing.create", &json!({"template": "grant:shop/custom.scdwgt"}));
+    assert!(matches!(&denied, Err(HostError::PermissionDenied { permission }) if permission.contains("`file`")), "{denied:?}");
+    no_file.rollback_transaction().unwrap();
+
+    let mut host = SolidCraftHost {
+        session: Session::default(),
+        transaction: None,
+        sketch_exits: Vec::new(),
+        view: None,
+        groups: BTreeSet::from(["file".into()]),
+        file_folders: vec![outbox.clone()],
+        file_read_folders: vec![outbox.clone(), shop.clone()],
+        evaluation: None,
+        forms: Vec::new(),
+        form_source: None,
+        input_folders: Vec::new(),
+        messages: Vec::new(),
+        usage: None,
+        user_data: None,
+    };
+    host.session.plugin_state.file_grants = vec![
+        FileGrant { name: "outbox".into(), folder: outbox.clone(), read: true, write: true },
+        FileGrant { name: "shop".into(), folder: shop.clone(), read: true, write: false },
+    ];
+    host.begin_transaction().unwrap();
+    s_box(&mut host);
+
+    // Import SVG from read-only `shop` into writable `outbox` (and refuse writing back to `shop`).
+    let ro_write = host.run_command("drawing.template.import", &json!({"file": "grant:shop/titleblock.svg", "path": "grant:shop/bad.scdwg"}));
+    assert!(ro_write.is_err() && !shop.join("bad.scdwg").exists(), "read-only folder must not accept writes: {ro_write:?}");
+    let imported =
+        host.run_command("drawing.template.import", &json!({"file": "grant:shop/titleblock.svg", "path": "grant:outbox/imported.scdwg"})).unwrap();
+    let imported_path = std::path::PathBuf::from(imported["path"].as_str().unwrap());
+    assert!(imported_path.is_file());
+    let imported_name = imported_path.file_name().unwrap().to_string_lossy().into_owned();
+    std::fs::copy(&imported_path, shop.join(&imported_name)).unwrap();
+
+    // Start a drawing from the imported template in read-only `shop`, then save a template to `outbox`.
+    let created = host.run_command("drawing.create", &json!({"template": format!("grant:shop/{imported_name}")})).unwrap();
+    let sheet = created["sheets"][0]["id"].as_str().unwrap().to_owned();
+    let saved = host.run_command("drawing.template.save", &json!({"path": "grant:outbox/saved.scdwgt"})).unwrap();
+    assert!(outbox.join("saved.scdwgt").is_file(), "{saved}");
+    assert!(host.run_command("drawing.template.save", &json!({"path": "grant:shop/denied.scdwgt"})).is_err());
+
+    // Apply a template, place an image and a title-block logo from read-only `shop`.
+    host.run_command("drawing.template.apply", &json!({"template": "iso-a3-part"})).unwrap();
+    host.run_command("drawing.image.add", &json!({"sheet": sheet, "file": "grant:shop/logo.png", "rect_mm": [10, 10, 40, 30]})).unwrap();
+    host.run_command("drawing.title_block.logo", &json!({"cell": "title", "file": "grant:shop/logo.png"})).unwrap();
+    std::fs::copy(outbox.join("saved.scdwgt"), shop.join("saved.scdwgt")).unwrap();
+    host.run_command("drawing.template.apply", &json!({"template": "grant:shop/saved.scdwgt"})).unwrap();
+
+    // Export and print into writable `outbox`, refusing writes into read-only `shop`.
+    host.run_command("drawing.export", &json!({"sheet": sheet, "format": "svg", "path": "grant:outbox/sheet.svg"})).unwrap();
+    assert!(outbox.join("sheet.svg").is_file());
+    host.run_command("drawing.print", &json!({"path": "grant:outbox/sheet.pdf"})).unwrap();
+    assert!(outbox.join("sheet.pdf").is_file());
+    assert!(host.run_command("drawing.export", &json!({"sheet": sheet, "format": "svg", "path": "grant:shop/no.svg"})).is_err());
+    assert!(host.run_command("drawing.print", &json!({"path": "grant:shop/no.pdf"})).is_err());
+
+    host.rollback_transaction().unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A plugin keeps the designs it links current, as it inserts them: List Links, Update Links,
+/// Relink Source and Replace with Link read designs in its folders, named by `grant:`, under a
+/// read-only grant. A design outside them is refused, and so is a plugin without `file`.
+#[test]
+fn link_commands_read_designs_in_granted_folders_by_the_grants_name() {
+    let root = solidcraft_io::vfs::temp_dir().join(format!("sc-plugin-link-grants-{}", std::process::id()));
+    let lib = root.join("lib");
+    std::fs::create_dir_all(&lib).unwrap();
+    let save_box = |path: &Path, height: u32| {
+        let mut design = Session::default();
+        design.execute("solid.box", &json!({"length":10,"width":10,"height":height})).unwrap();
+        design.execute("file.save_as", &json!({"path":path})).unwrap();
+    };
+    save_box(&lib.join("part.sc"), 10);
+    save_box(&lib.join("other.sc"), 15);
+    save_box(&lib.join("plate.sc"), 5);
+    save_box(&root.join("outside.sc"), 30);
+    let mut host = SolidCraftHost {
+        session: Session::default(),
+        transaction: None,
+        sketch_exits: Vec::new(),
+        view: None,
+        groups: BTreeSet::from(["file".into()]),
+        file_folders: Vec::new(),
+        file_read_folders: vec![lib.clone()],
+        evaluation: None,
+        forms: Vec::new(),
+        form_source: None,
+        input_folders: Vec::new(),
+        messages: Vec::new(),
+        usage: None,
+        user_data: None,
+    };
+    host.session.plugin_state.file_grants = vec![FileGrant { name: "lib".into(), folder: lib.clone(), read: true, write: false }];
+    host.begin_transaction().unwrap();
+    host.run_command("component.insert_design", &json!({"path":"grant:lib/part.sc","name":"Part"})).unwrap();
+    save_box(&lib.join("part.sc"), 20);
+
+    let links = host.run_command("component.links", &json!({})).unwrap();
+    assert_eq!((&links["links"][0]["found"], &links["links"][0]["changed"]), (&json!(true), &json!(true)), "{links}");
+    let updated = host.run_command("component.update_links", &json!({})).unwrap();
+    assert_eq!(updated["updated"], json!(["Part"]), "{updated}");
+    let relinked = host.run_command("component.relink", &json!({"component":"Part","path":"grant:lib/other.sc"})).unwrap();
+    assert_eq!(relinked["path"], json!(lib.join("other.sc").to_string_lossy()), "{relinked}");
+
+    let outside = host.run_command("component.relink", &json!({"component":"Part","path":root.join("outside.sc")}));
+    assert!(matches!(&outside, Err(HostError::PermissionDenied { .. })), "a design outside the folders is refused: {outside:?}");
+    let links = host.run_command("component.links", &json!({})).unwrap();
+    assert_eq!(links["links"][0]["file"], json!(lib.join("other.sc").to_string_lossy()), "the refused relink changed nothing: {links}");
+
+    host.run_command("component.activate", &json!({"component":0})).unwrap();
+    host.run_command("component.create", &json!({"name":"Plate"})).unwrap();
+    host.run_command("solid.box", &json!({"length":10,"width":10,"height":5})).unwrap();
+    let replaced = host.run_command("component.replace_with_link", &json!({"component":"Plate","path":"grant:lib/plate.sc"}));
+    assert!(replaced.is_ok(), "a copy is replaced by a link to a granted design: {replaced:?}");
+
+    host.groups.clear();
+    for id in ["component.links", "component.update_links", "component.relink", "component.replace_with_link"] {
+        let refused = host.run_command(id, &json!({"component":"Part","path":"grant:lib/part.sc"}));
+        assert!(matches!(&refused, Err(HostError::PermissionDenied { permission }) if permission.contains("`file` permission")), "{id}: {refused:?}");
+    }
+    host.rollback_transaction().unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn native_file_commands_preserve_caller_scope_and_default_hidden_restrictions() {
+    use solidcraft_io::vfs::{self, PathScope};
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    // Claim a fresh fixture, including when a previous test process left a folder behind.
+    let root = (0_u64..)
+        .find_map(|n| {
+            let path = vfs::temp_dir().join(format!("solidcraft-plugin-native-file-scope-{}-{n}", std::process::id()));
+            match std::fs::create_dir(&path) {
+                Ok(()) => Some(path),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => None,
+                Err(e) => panic!("create fixture {}: {e}", path.display()),
+            }
+        })
+        .unwrap();
+    let _cleanup = Cleanup(root.clone());
+    let mut results = Vec::new();
+    for mode in ["automatic", "unscoped", "explicit"] {
+        let granted = root.join(mode);
+        std::fs::create_dir_all(granted.join(".hidden")).unwrap();
+        let caller = match mode {
+            "automatic" => Some(PathScope::default().with_design_folder(&granted)),
+            "explicit" => Some(PathScope::new([granted.clone()])),
+            _ => None,
+        };
+        let hidden = granted.join(".hidden/export.sc");
+        if let Some(scope) = &caller {
+            assert!(scope.check(&granted.to_string_lossy()).is_ok(), "{mode}: root is admitted");
+            assert_eq!(scope.check(&hidden.to_string_lossy()).is_ok(), mode == "explicit", "{mode}: caller policy");
+        }
+        let mut session = Session::default();
+        session.plugin_state.file_grants.push(FileGrant { name: "project".into(), folder: granted.clone(), read: true, write: true });
+        let mut host = SolidCraftHost {
+            session,
+            input_folders: Vec::new(),
+            view: None,
+            evaluation: None,
+            forms: Vec::new(),
+            form_source: None,
+            messages: Vec::new(),
+            usage: None,
+            user_data: None,
+            file_read_folders: vec![granted.clone()],
+            transaction: None,
+            sketch_exits: Vec::new(),
+            groups: BTreeSet::from(["file".into()]),
+            file_folders: vec![granted.clone()],
+        };
+        host.begin_transaction().unwrap();
+        vfs::scoped(caller, || {
+            assert_eq!(host.granted_folders().len(), 1, "{mode}: filtering the root cannot protect its descendants");
+            let public = granted.join("public.sc");
+            host.run_command("file.save_as", &json!({"path":public.to_string_lossy(), "format":"json"})).unwrap();
+            assert!(public.is_file(), "{mode}: an empty design can be saved inside the grant");
+            let reply = host.run_command("file.save_as", &json!({"path":hidden.to_string_lossy(), "format":"json"}));
+            // Collect all three cases before asserting so the before-proof shows both refusals.
+            results.push((mode, reply.is_ok(), hidden.is_file(), reply.err().map(|e| e.to_string())));
+        });
+    }
+    let actual: Vec<_> = results.iter().map(|(mode, succeeded, written, _)| (*mode, *succeeded, *written)).collect();
+    assert_eq!(
+        actual,
+        vec![("automatic", false, false), ("unscoped", false, false), ("explicit", false, false)],
+        "native file commands must preserve caller restrictions and exclude hidden children even for explicit callers: {results:?}",
+    );
 }
 
 #[test]
@@ -765,6 +1772,7 @@ fn a_sensitive_command_is_refused_unless_granted_and_a_granted_file_command_sees
         forms: Vec::new(),
         form_source: None,
         messages: Vec::new(),
+        usage: None,
         user_data: None,
     };
     host.begin_transaction().unwrap();
@@ -780,7 +1788,7 @@ fn a_sensitive_command_is_refused_unless_granted_and_a_granted_file_command_sees
     save(&mut host, &granted.join("a.sc")).unwrap();
     assert!(granted.join("a.sc").is_file());
     let outside = save(&mut host, &root.join("outside.sc")).unwrap_err();
-    assert!(matches!(outside, HostError::CommandFailed { .. }), "{outside}");
+    assert!(matches!(outside, HostError::PermissionDenied { .. }), "{outside}");
     assert!(!root.join("outside.sc").exists());
     std::fs::remove_dir_all(&root).unwrap();
 }
@@ -801,6 +1809,7 @@ fn nested_plugin_edits_save_their_current_token_without_retagging_at_acceptance(
         file_read_folders: Vec::new(),
         evaluation: None,
         messages: Vec::new(),
+        usage: None,
         user_data: None,
     };
     let before = host.session.design_token();
@@ -845,6 +1854,7 @@ fn a_command_in_another_spelling_is_never_granted() {
         forms: Vec::new(),
         form_source: None,
         messages: Vec::new(),
+        usage: None,
         user_data: None,
     };
     host.begin_transaction().unwrap();
@@ -891,8 +1901,53 @@ fn disabled_ids_survive_scratch_and_new_design() {
 }
 
 #[test]
+fn guest_deadline_messages_preserve_the_exact_millisecond_budget() {
+    for allowed in [1, 50, 5000] {
+        let failure = PluginFailure {
+            requested_limits: None,
+            fixed_budget: false,
+            messages: Vec::new(),
+            plugin: "Sample".into(),
+            file: None,
+            exporting: false,
+            error: HostError::Exhausted { limit: "deadline_ms".into(), allowed },
+        };
+        let text = failure.text();
+        let budget = if allowed == 5000 { "5,000".into() } else { allowed.to_string() };
+        assert!(text.contains(&format!("all {budget} ms of guest time")), "{text}");
+        assert_eq!(text.contains("Preferences › Plugins › Max plugin guest time (ms)"), allowed < 5000, "{text}");
+        assert!(!text.contains("It asks for"), "{text}");
+    }
+}
+
+#[test]
+fn limit_stop_advice_identifies_the_budget_that_must_change() {
+    for limit in ["fuel", "memory_mib", "deadline_ms"] {
+        for requested in [50, 100, 150] {
+            let failure = PluginFailure {
+                requested_limits: Some(json!({(limit): requested})),
+                fixed_budget: false,
+                messages: Vec::new(),
+                plugin: "Sample".into(),
+                file: None,
+                exporting: false,
+                error: HostError::Exhausted { limit: limit.into(), allowed: 100 },
+            };
+            let text = failure.text();
+            assert_eq!(text.contains("Ask the plugin author"), requested <= 100, "{text}");
+            assert_eq!(text.contains("runtime.limits"), requested <= 100, "{text}");
+            assert_eq!(text.contains("reinstall the plugin and approve the new request"), requested <= 100, "{text}");
+            assert_eq!(text.contains("Preferences"), requested > 100, "{text}");
+        }
+    }
+}
+
+#[test]
 fn a_failure_message_shows_braces_in_a_file_name_or_reason_as_they_are() {
     let failure = |file: &str, reason: &str| PluginFailure {
+        requested_limits: None,
+        fixed_budget: false,
+        messages: Vec::new(),
         plugin: "Sample".into(),
         file: Some(file.into()),
         exporting: false,
@@ -901,6 +1956,76 @@ fn a_failure_message_shows_braces_in_a_file_name_or_reason_as_they_are() {
     assert_eq!(failure("part{reason}.smp", "no {file} solids").text(), "Sample does not support part{reason}.smp: no {file} solids");
     assert_eq!(failure("part.smp", "no solids").text(), "Sample does not support part.smp: no solids");
 }
+/// An original component whose `function` of `interface` logs one error line, then traps on
+/// `unreachable`: a command (`entry`), a dialog hook (`dialog-provider`), an exporter
+/// (`formats-provider`) or an `importer`.
+#[cfg(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64")))]
+fn log_then_trap(interface: &str, function: &str) -> Vec<u8> {
+    let (package, version) = API.split_once('@').unwrap();
+    // The shared types instance and its import, taken from the fixture as they are.
+    let fixture = include_str!("fixture.wat").replace("\r\n", "\n");
+    let types = &fixture[fixture.find("  (type $ty-").unwrap()..fixture.find("  (alias export").unwrap()];
+    let file_info = r#"  (import "__PACKAGE__/source@__VERSION__" (instance $source
+      (type $info (record (field "name" string) (field "size" u64)))
+      (export "file-info" (type (eq $info)))))
+  (alias export $source "file-info" (type $file-info))
+"#;
+    // What the function takes, the same as core values, what it gives back, and the types its
+    // interface names beside `json` and `plugin-error`.
+    let (source, params, core, ok, named) = match function {
+        "execute" => ("", r#"(param "entry" string) (param "params" $json)"#, "i32 i32 i32 i32", "$json", ""),
+        "update-fields" => ("", r#"(param "entry" string) (param "values" $json)"#, "i32 i32 i32 i32", "$json", ""),
+        "export-file" => ("", r#"(param "slot" string) (param "options" $json)"#, "i32 i32 i32 i32", "$bytes", ""),
+        "import-file" => (
+            file_info,
+            r#"(param "entry" string) (param "file" $file-info) (param "options" $json)"#,
+            "i32 i32 i32 i32 i64 i32 i32",
+            "$json",
+            r#"(export "file-info" (type $file-info))"#,
+        ),
+        _ => panic!("{function}"),
+    };
+    let wat = format!(
+        r#"(component
+{types}{source}  (alias export $__PACKAGE__/types@__VERSION__ "json" (type $json))
+  (alias export $__PACKAGE__/types@__VERSION__ "plugin-error" (type $plugin-error))
+  (type $ty-log (instance
+      (type $level (enum "debug" "info" "warn" "error"))
+      (export "level" (type $level-export (eq $level)))
+      (type $log-type (func (param "level" $level-export) (param "message" string)))
+      (export "log" (func (type $log-type)))))
+  (import "__PACKAGE__/log@__VERSION__" (instance $log (type $ty-log)))
+  (core module $memory-module (memory (export "memory") 1))
+  (core instance $memory-instance (instantiate $memory-module))
+  (alias core export $memory-instance "memory" (core memory $memory))
+  (alias export $log "log" (func $log-func))
+  (core func $log-core (canon lower (func $log-func) (memory $memory) string-encoding=utf8))
+  (core module $main
+    (import "env" "memory" (memory 1))
+    (import "log" "log" (func $log (param i32 i32 i32)))
+    (data (i32.const 64) "LOGGED: about to stop")
+    (func (export "cabi_realloc") (param i32 i32 i32 i32) (result i32) i32.const 4096)
+    (func (export "run") (param {core}) (result i32)
+      i32.const 3 i32.const 64 i32.const 21 call $log
+      unreachable))
+  (core instance $main (instantiate $main
+      (with "env" (instance (export "memory" (memory $memory))))
+      (with "log" (instance (export "log" (func $log-core))))))
+  (alias core export $main "cabi_realloc" (core func $realloc))
+  (alias core export $main "run" (core func $run-core))
+  (type $bytes (list u8))
+  (type $result (result {ok} (error $plugin-error)))
+  (type $run-type (func {params} (result $result)))
+  (func $run (type $run-type) (canon lift (core func $run-core) (memory $memory) (realloc $realloc) string-encoding=utf8))
+  (instance $provider (export "json" (type $json)) (export "plugin-error" (type $plugin-error)) {named} (export "{function}" (func $run)))
+  (export "__PACKAGE__/{interface}@__VERSION__" (instance $provider))
+)"#
+    )
+    .replace("__PACKAGE__", package)
+    .replace("__VERSION__", version);
+    wat::parse_str(wat).unwrap()
+}
+
 #[cfg(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64")))]
 mod native {
     use super::*;
@@ -936,6 +2061,272 @@ mod native {
             s.execute("plugin.install", &json!({"path":zip,"replace":true,"approve":approve})).unwrap()["folder"].as_str().unwrap().into()
         }
     }
+    #[test]
+    fn limit_messages_preserve_explicit_requests_and_omit_missing_requests() {
+        let fixture = Fixture::new("(loop $forever br $forever)");
+        let path = fixture.0.join("sample/plugin.json");
+        let mut manifest = manifest();
+        for explicit in [true, false] {
+            if explicit {
+                manifest["runtime"]["limits"]["fuel"] = json!(670_960_576_380_u64);
+            } else {
+                manifest["runtime"].as_object_mut().unwrap().remove("limits");
+            }
+            std::fs::write(&path, manifest.to_string()).unwrap();
+            let package = read_package(&fixture.path()).unwrap();
+            let failure = PluginFailure {
+                requested_limits: package.requested_limits,
+                fixed_budget: false,
+                messages: Vec::new(),
+                plugin: "Sample".into(),
+                file: None,
+                exporting: false,
+                error: HostError::Exhausted { limit: "fuel".into(), allowed: 100_000_000_000 },
+            }
+            .text();
+            assert!(failure.contains("all 100,000,000,000 fuel allowed"), "{failure}");
+            assert_eq!(failure.contains("Preferences › Plugins › Max plugin fuel"), explicit, "{failure}");
+            assert_eq!(failure.contains("It asks for 670,960,576,380"), explicit, "{failure}");
+            assert_eq!(failure.contains("It asks for"), explicit, "{failure}");
+        }
+        std::fs::remove_dir_all(&fixture.0).unwrap();
+    }
+
+    /// An entry asks `plugin.preview` whether it runs as a dialog's live preview (#22297): true in
+    /// a run of a preview session or with `preview: true`, false otherwise, and with no command
+    /// group. The flag stays with that run.
+    #[test]
+    fn an_entry_can_tell_that_it_runs_as_a_preview() {
+        let fixture = Fixture::new("call $box");
+        let mut manifest = manifest();
+        manifest["runtime"]["commands"] = json!(["plugin.preview"]);
+        std::fs::write(fixture.0.join("sample/plugin.json"), manifest.to_string()).unwrap();
+        // The entry runs `plugin.preview` and returns its reply (its result is the command's).
+        let source = component_template()
+            .replace("      call $box\n      call $box\n", "      call $box\n")
+            .replace("i32.const 9\n      i32.const 1024\n      i32.const 33", "i32.const 14\n      i32.const 1024\n      i32.const 2")
+            .replace("\"solid.box\"", "\"plugin.preview\"")
+            .replace(r#""{\22length\22:2,\22width\22:3,\22height\22:4}""#, r#""{}""#);
+        std::fs::write(fixture.0.join("sample/plugin.wasm"), wat::parse_str(source).unwrap()).unwrap();
+        let mut s = Session::default();
+        let approval = s.execute("plugin.inspect", &json!({"path":fixture.path()})).unwrap()["approval"].clone();
+        let run = |s: &mut Session, preview: Option<bool>| {
+            let mut params = json!({"path":fixture.path(),"approval":approval,"entry":"make","params":{}});
+            if let Some(preview) = preview {
+                params["preview"] = json!(preview);
+            }
+            s.execute("plugin.run", &params).unwrap()["result"]["preview"].clone()
+        };
+        assert_eq!(run(&mut s, None), json!(false), "an ordinary run");
+        assert_eq!(run(&mut s, Some(true)), json!(true), "a script asks for the preview path");
+        assert!(!s.plugin_state.preview, "the flag stays with that run");
+        assert_eq!(run(&mut s, Some(false)), json!(false));
+        // A dialog's preview session (the host's dry run sets it) answers true without the param.
+        let mut preview = s.scratch();
+        preview.plugin_state.preview = true;
+        assert_eq!(run(&mut preview, None), json!(true));
+        // Outside any plugin run the command answers too.
+        assert_eq!(s.execute("plugin.preview", &json!({})).unwrap()["preview"], json!(false));
+        assert!(s.execute("plugin.preview", &json!({"x": 1})).is_err(), "it takes no parameters");
+    }
+
+    /// A run the host stops (here: the plugin needs more memory than its limit) is kept as the
+    /// plugin's last failure (#30451). Its next run reads it with `plugin.last_failure`, which needs
+    /// no command group, and a successful run forgets it.
+    #[test]
+    fn a_failed_run_is_kept_for_the_plugin_until_a_run_of_it_succeeds() {
+        // 2048 pages are 128 MiB, more than the fixture's 1 MiB: the grow fails and the entry traps.
+        let f = Fixture::new("call $box i32.const 2048 memory.grow i32.const -1 i32.eq if unreachable end");
+        let mut s = Session::default();
+        let error = f.run(&mut s).unwrap_err().to_string();
+        let failure = s.plugin_state.run_failures.get("sample").cloned().expect("the failed run is kept");
+        assert_eq!(failure.entry, "make");
+        assert_eq!(failure.message, error);
+        assert!(failure.message.contains("needed more than the 1 MiB of memory allowed"), "{}", failure.message);
+        assert!(failure.at_ms > 0);
+        // Outside a plugin run, nobody's failure is answered.
+        assert_eq!(s.execute("plugin.last_failure", &json!({})).unwrap()["failure"], Value::Null);
+        assert!(s.execute("plugin.last_failure", &json!({"x": 1})).is_err(), "it takes no parameters");
+        // The next run asks for its last failure and returns the reply as its result.
+        let mut manifest = manifest();
+        manifest["runtime"]["commands"] = json!(["plugin.last_failure"]);
+        std::fs::write(f.0.join("sample/plugin.json"), manifest.to_string()).unwrap();
+        let source = component_template()
+            .replace("      call $box\n      call $box\n", "      call $box\n")
+            .replace("i32.const 9\n      i32.const 1024\n      i32.const 33", "i32.const 19\n      i32.const 1024\n      i32.const 2")
+            .replace("\"solid.box\"", "\"plugin.last_failure\"")
+            .replace(r#""{\22length\22:2,\22width\22:3,\22height\22:4}""#, r#""{}""#);
+        std::fs::write(f.0.join("sample/plugin.wasm"), wat::parse_str(source).unwrap()).unwrap();
+        let reply = f.run(&mut s).unwrap();
+        assert_eq!(reply["result"]["failure"]["message"], json!(error), "{reply}");
+        assert_eq!(reply["result"]["failure"]["entry"], json!("make"));
+        assert!(s.plugin_state.run_failures.get("sample").is_none(), "that run succeeded and forgot the failure");
+        assert!(s.plugin_state.run_failures.is_empty());
+        std::fs::remove_dir_all(&f.0).unwrap();
+    }
+
+    /// A plugin can try a feature, see it fail and delete it, and its run goes on and commits
+    /// (#24815). Leaving the failing feature behind refuses the whole run.
+    #[test]
+    fn a_plugin_run_goes_on_after_a_feature_fails_and_commits_once_it_is_deleted() {
+        let f = Fixture::new("call $box");
+        let mut m = manifest();
+        m["runtime"]["commands"] = json!(["solid.box", "timeline.add", "timeline.delete"]);
+        std::fs::write(f.0.join("sample/plugin.json"), m.to_string()).unwrap();
+        // A 6 mm shell on the top face of a 10 mm cube fails to compute.
+        let shell = r#"{"feature":{"type":"shell","name":"Thin","faces":[[5,5,10]],"thickness":"6 mm"}}"#;
+        let delete = r#"{"features":["Thin"]}"#;
+        let data = |at: u32, text: &str| format!("(data (i32.const {at}) \"{}\")", text.replace('"', r"\22"));
+        let call = |name: u32, name_len: usize, args: u32, args_len: usize| {
+            format!("i32.const {name} i32.const {name_len} i32.const {args} i32.const {args_len} i32.const 0 call $run\n")
+        };
+        let add = call(2048, "timeline.add".len(), 2560, shell.len());
+        let remove = call(3072, "timeline.delete".len(), 3328, delete.len());
+        let segments = [data(2048, "timeline.add"), data(2560, shell), data(3072, "timeline.delete"), data(3328, delete)].join("\n    ");
+        let write = |body: &str| {
+            let source = component_template()
+                .replace("      call $box\n      call $box\n", body)
+                .replace("(data (;2;) (i32.const 2048) \"file.export\")", &segments);
+            std::fs::write(f.0.join("sample/plugin.wasm"), wat::parse_str(source).unwrap()).unwrap();
+        };
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "name": "Block"})).unwrap();
+
+        write(&format!("      {add}      {remove}      call $box\n"));
+        let run = f.run(&mut s).unwrap();
+        assert_eq!(s.doc.features.len(), 2, "the cube and the plugin's box: {run}");
+        assert!(s.doc.find_feature("Thin").is_none());
+        assert!(s.model.results.iter().all(|r| r.error.is_none()));
+
+        write(&format!("      {add}      call $box\n"));
+        let before = s.doc.to_json();
+        let refused = f.run(&mut s).unwrap_err().to_string();
+        assert!(refused.contains("`Thin`"), "{refused}");
+        assert_eq!(s.doc.to_json(), before, "a refused run changes nothing");
+    }
+
+    /// What a failed command is for the plugin that ran it (#25682): only its own error is
+    /// `command_failed`, which the plugin gets back; the others end the run.
+    #[test]
+    fn a_failed_commands_error_keeps_the_hosts_refusals() {
+        let denied = HostError::PermissionDenied { permission: "storage of plugin other".into() };
+        let error = |e: EngineError, refused_path: bool| command_error("storage.get", e, refused_path);
+        assert_eq!(error(EngineError::Plugin(denied.clone()), false), denied, "a typed host refusal stays");
+        assert!(matches!(error(EngineError::Refused { cmd: "solid.box".into(), reason: "no".into() }, false), HostError::PermissionDenied { .. }));
+        assert_eq!(error(EngineError::Cancelled("solid.box".into()), false), HostError::Cancelled);
+        assert!(matches!(error(EngineError::Other("outside".into()), true), HostError::PermissionDenied { .. }), "a refused path");
+        let own = error(EngineError::BadParams { cmd: "model.faces".into(), msg: "no body `Nope`".into() }, false);
+        assert!(matches!(own, HostError::CommandFailed { .. }), "{own:?}");
+        let nested = HostError::CommandFailed { command: "model.faces".into(), reason: "no body".into() };
+        assert!(matches!(error(EngineError::Plugin(nested), false), HostError::CommandFailed { .. }));
+    }
+
+    /// A command that refuses its own input comes back to the plugin as an error, and the run
+    /// goes on and commits (#25682): a read (`model.faces` for a body that is not there) and an
+    /// edit that is undone (a shell too thick for its box), each followed by the plugin's box.
+    #[test]
+    fn a_plugin_run_goes_on_after_a_command_refuses_its_input() {
+        let f = Fixture::new("call $box");
+        let mut m = manifest();
+        m["runtime"]["commands"] = json!(["solid.box", "solid.shell", "model.faces"]);
+        std::fs::write(f.0.join("sample/plugin.json"), m.to_string()).unwrap();
+        let shell = r#"{"body":"S","faces":[[20,15,10]],"thickness":20,"name":"Sh"}"#;
+        for (command, args) in [("model.faces", r#"{"body":"Nope"}"#), ("solid.shell", shell)] {
+            let refused = format!("i32.const 2048 i32.const {} i32.const 2560 i32.const {} i32.const 0 call $run", command.len(), args.len());
+            let segments = format!("(data (i32.const 2048) \"{command}\") (data (i32.const 2560) \"{}\")", args.replace('"', r"\22"));
+            let source = component_template()
+                .replace("      call $box\n      call $box\n", &format!("      {refused}\n      call $box\n"))
+                .replace("(data (;2;) (i32.const 2048) \"file.export\")", &segments);
+            std::fs::write(f.0.join("sample/plugin.wasm"), wat::parse_str(source).unwrap()).unwrap();
+            let mut s = Session::default();
+            s.execute("solid.box", &json!({"length": 40, "width": 30, "height": 10, "body_name": "S"})).unwrap();
+            let run = f.run(&mut s).unwrap_or_else(|e| panic!("{command}: {e}"));
+            assert_eq!(s.doc.features.len(), 2, "{command}: the box S and the plugin's box: {run}");
+            assert!(s.doc.find_feature("Sh").is_none(), "{command}: the refused shell left nothing behind");
+            assert!(s.model.results.iter().all(|r| r.error.is_none()), "{command}");
+        }
+    }
+
+    /// A plugin granted `plugin` runs an installed plugin by name (`plugin.run` with `named`).
+    /// When that run is refused a permission (a folder it was not granted, a write from a read
+    /// entry), the refusal ends the calling plugin's run too, even though the caller handles the
+    /// error and goes on to make its box (#25682).
+    #[test]
+    fn a_named_run_refused_a_permission_ends_the_run_of_the_plugin_that_called_it() {
+        let f = Fixture::new("call $box");
+        let mut s = Session::default();
+        let mut inner = manifest();
+        inner["id"] = json!("inner");
+        inner["runtime"]["permissions"] = json!({"files":[{"name":"project","read":true,"write":true}]});
+        let mut read_entry = inner.clone();
+        read_entry["runtime"]["entries"] = json!([{"name":"make","effect":"read","input_schema":{"type":"object"}}]);
+        let folder = json!({"folders":[{"name":"project","path":f.0,"read":true,"write":true}]});
+        for (inner, approve, refusal) in [(inner, json!({}), "files.write:project"), (read_entry, folder, "write-file")] {
+            let mut outer = manifest();
+            outer["runtime"]["commands"] = json!(["solid.box", "plugin.run"]);
+            outer["runtime"]["permissions"] = json!({"command_groups":["plugin"]});
+            std::fs::write(f.0.join("sample/plugin.json"), outer.to_string()).unwrap();
+            f.install(&mut s, json!({}));
+            let package = f.0.join("inner.zip");
+            let bytes =
+                solidcraft_io::safe_zip::write(&[("plugin.json", &serde_json::to_vec(&inner).unwrap()), ("plugin.wasm", &file_component(true))]);
+            std::fs::write(&package, bytes.unwrap()).unwrap();
+            s.execute("plugin.install", &json!({"path":package,"replace":true,"approve":approve})).unwrap();
+            let installed = s.plugin_state.packages["inner"].clone();
+            let approval = read_package(&installed).unwrap().approval;
+            // The caller ignores what its plugin.run returns and makes its box.
+            let args = json!({"path":installed,"approval":approval,"entry":"make","named":true}).to_string();
+            let call = format!("i32.const 2048 i32.const 10 i32.const 2560 i32.const {} i32.const 0 call $run", args.len());
+            let segments =
+                format!("(data (i32.const 2048) \"plugin.run\") (data (i32.const 2560) \"{}\")", args.replace('\\', r"\5c").replace('"', r"\22"));
+            let source = component_template()
+                .replace("      call $box\n      call $box\n", &format!("      {call}\n      call $box\n"))
+                .replace("(data (;2;) (i32.const 2048) \"file.export\")", &segments);
+            std::fs::write(f.0.join("sample/plugin.wasm"), wat::parse_str(source).unwrap()).unwrap();
+            f.install(&mut s, json!({"command_groups":["plugin"]}));
+            let error = f.run(&mut s).unwrap_err();
+            assert!(
+                matches!(error.host_error(), Some(HostError::PermissionDenied { permission }) if permission.contains(refusal)),
+                "{refusal}: {error}"
+            );
+            assert!(s.doc.features.is_empty(), "{refusal}: the caller's box was not kept");
+            assert!(!f.0.join("secret.txt").exists(), "{refusal}");
+        }
+    }
+
+    #[test]
+    fn plugin_selection_reaches_the_session_without_a_design_edit() {
+        let f = Fixture::new("call $box");
+        let mut manifest = manifest();
+        manifest["runtime"]["commands"] = json!(["select.set"]);
+        std::fs::write(f.0.join("sample/plugin.json"), manifest.to_string()).unwrap();
+        // Forward the entry's JSON argument to select.set and return the command's reply.
+        let source = component_template()
+            .replace("solid.box", "select.set")
+            .replace("      call $box\n      call $box\n", "      i32.const 512 i32.const 10 local.get 2 local.get 3 i32.const 0 call $run\n");
+        std::fs::write(f.0.join("sample/plugin.wasm"), wat::parse_str(source).unwrap()).unwrap();
+
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length":2,"width":3,"height":4,"body_name":"Block"})).unwrap();
+        let approval = s.execute("plugin.inspect", &json!({"path":f.path()})).unwrap()["approval"].clone();
+        let args = |items: Value| json!({"path":f.path(),"approval":approval,"entry":"make","params":{"items":items}});
+        let token = s.design_token();
+        let history = s.undo.len();
+        let pick = args(json!([{"type":"body","name":"Block"}]));
+        assert_eq!(s.execute("plugin.run", &pick).unwrap()["result"]["selected"], 1);
+        assert_eq!(s.selection, vec![crate::Sel::Body { name: "Block".into() }]);
+
+        // Select All can hold every body with an empty list of named picks.
+        s.clear_selection();
+        s.selection_all_bodies = true;
+        let prepared = s.scratch().compute_commands(&[("plugin.run".into(), args(json!([])))], None).unwrap();
+        s.accept_commands(prepared).unwrap();
+        assert!(!s.all_bodies_selected());
+        assert!(s.selection.is_empty());
+        assert_eq!(s.design_token(), token);
+        assert_eq!(s.undo.len(), history);
+    }
+
     /// A 0.41 plugin runs as before, alone and with a background shader added.
     #[test]
     fn a_commands_plugin_from_041_installs_and_runs_unchanged_beside_shaders() {
@@ -1032,7 +2423,10 @@ mod native {
         include_str!("fixture.wat").replace("\r\n", "\n").replace("__PACKAGE__", package).replace("__VERSION__", version)
     }
     fn component(code: &str) -> Vec<u8> {
-        let template = component_template();
+        component_with_memory_pages(code, 1)
+    }
+    fn component_with_memory_pages(code: &str, pages: u32) -> Vec<u8> {
+        let template = component_template().replacen("(memory (;0;) 1)", &format!("(memory (;0;) {pages})"), 1);
         let original = "      call $box\n      call $box\n";
         assert!(template.contains(original));
         wat::parse_str(template.replacen(original, &format!("      {code}\n"), 1)).unwrap()
@@ -1058,6 +2452,30 @@ mod native {
         std::fs::write(fixture.0.join("sample/plugin.wasm"), wat::parse_str(source).unwrap()).unwrap();
         fixture
     }
+    #[test]
+    fn design_listener_updates_only_its_open_panel() {
+        let fixture = panel_fixture();
+        let path = fixture.0.join("sample/plugin.json");
+        let mut manifest: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        manifest["capabilities"] = json!(["commands@0.2", "design@0.1", "ui@0.1"]);
+        manifest["runtime"]["listeners"] = json!([{"entry":"make","on":["design.changed"]}]);
+        std::fs::write(path, manifest.to_string()).unwrap();
+        let mut session = Session::default();
+        fixture.install(&mut session, json!({}));
+        sync_panels(&mut session);
+        let token = session.design_token();
+        design_changed(&mut session, Some(token));
+        assert!(session.plugin_state.listener_data.is_empty(), "closed panels never run listeners");
+        session.plugin_state.listener_open_plugins = Some(BTreeSet::from(["sample".into()]));
+        session.execute("solid.box", &json!({"length":1,"width":2,"height":3})).unwrap();
+        let token = session.design_token();
+        design_changed(&mut session, Some(token.clone()));
+        assert!(session.plugin_state.listener_failures.is_empty(), "{:?}", session.plugin_state.listener_failures);
+        session.merge_plugin_panel_data();
+        assert_eq!(session.plugin_panels()[0].data.get("/jobs/0/state"), Some(&ui::UiValue::Text("ready".into())));
+        assert_eq!(session.design_token(), token);
+    }
+
     #[test]
     fn panel_event_shaped_entry_params_remain_ordinary_inputs() {
         let fixture = panel_fixture();
@@ -1171,6 +2589,8 @@ mod native {
     (data (i32.const 64) "project")
     (data (i32.const 96) "{path}")
     (data (i32.const 128) "changed")
+    (data (i32.const 0) "\00\00\00\00\10\00\00\00\02\00\00\00")
+    (data (i32.const 16) "{{}}")
     (func (export "execute") (param i32 i32 i32 i32) (result i32)
       i32.const 64 i32.const 7 i32.const 96 i32.const {path_len} {arguments} i32.const 0 call $file
       i32.const 0)
@@ -1187,6 +2607,68 @@ mod native {
 )"#
         );
         wat::parse_str(source).unwrap()
+    }
+    #[test]
+    fn three_hundred_host_commands_need_raised_ceilings_and_current_approval() {
+        let code = "call $box ".repeat(300);
+        let f = Fixture::new(&code);
+        let memory_mib = 64;
+        // The fixture's bump allocator retains every host reply: give it the declared budget.
+        // A MiB contains 16 Wasm pages of 65536 bytes.
+        std::fs::write(f.0.join("sample/plugin.wasm"), component_with_memory_pages(&code, memory_mib * 16)).unwrap();
+        let path = f.0.join("sample/plugin.json");
+        let mut m = manifest();
+        m["runtime"]["limits"] = json!({"fuel":10_000_000,"memory_mib":memory_mib,"host_calls":300,"deadline_ms":5000});
+        std::fs::write(&path, m.to_string()).unwrap();
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length":1,"width":1,"height":1})).unwrap();
+        let before = s.doc.to_json();
+        let undo = s.undo.len();
+        let inspection = s.execute("plugin.inspect", &json!({"path":f.path()})).unwrap();
+        assert_eq!(inspection["within_host_limits"], false);
+        assert_eq!(inspection["host_limits"]["max_host_calls"], 256);
+        let refusal = f.run(&mut s).unwrap_err();
+        assert_eq!(refusal.host_error(), Some(&HostError::OverCeiling { limit: "host_calls".into(), requested: 300, allowed: 256 }));
+        assert!(refusal.to_string().contains("max_host_calls in the --plugin-limits file"));
+        assert_eq!(s.doc.to_json(), before);
+        assert_eq!(s.undo.len(), undo);
+
+        s.plugin_limits = serde_json::from_value(json!({"max_host_calls":300})).unwrap();
+        m["runtime"]["limits"]["deadline_ms"] = json!(80000);
+        std::fs::write(&path, m.to_string()).unwrap();
+        let requested = s.execute("plugin.inspect", &json!({"path":f.path()})).unwrap();
+        let refusal = f.run(&mut s).unwrap_err();
+        assert_eq!(refusal.host_error(), Some(&HostError::OverCeiling { limit: "deadline_ms".into(), requested: 80000, allowed: 30000 }));
+        assert!(refusal.to_string().contains("max_deadline_ms in the --plugin-limits file"));
+        s.plugin_limits = serde_json::from_value(json!({"max_host_calls":300,"max_deadline_ms":80000})).unwrap();
+        let approved = s.execute("plugin.inspect", &json!({"path":f.path()})).unwrap();
+        assert_eq!(approved["within_host_limits"], true);
+        assert_eq!(approved["approval"], requested["approval"], "the user's ceilings never change the approved package");
+        s.execute("plugin.run", &json!({"path":f.path(),"approval":approved["approval"],"entry":"make"})).unwrap();
+        assert_eq!(s.doc.features.len(), 301, "all 300 commands ran");
+        assert_eq!(s.undo.len(), undo + 1);
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.doc.to_json(), before, "one undo removes the entire plugin edit");
+
+        for (field, requested) in [("host_calls", 301), ("deadline_ms", 80001)] {
+            let mut changed = m.clone();
+            changed["runtime"]["limits"][field] = json!(requested);
+            std::fs::write(&path, changed.to_string()).unwrap();
+            let inspection = s.execute("plugin.inspect", &json!({"path":f.path()})).unwrap();
+            assert_ne!(inspection["approval"], approved["approval"], "{field} is covered by approval");
+            assert!(s.execute("plugin.run", &json!({"path":f.path(),"approval":approved["approval"],"entry":"make"})).is_err());
+            assert_eq!(s.doc.to_json(), before);
+        }
+
+        // A plugin that keeps its default call request is stopped on call 257 and discards
+        // its earlier successful native commands, even when it ignores the host's refusal.
+        m["runtime"]["limits"].as_object_mut().unwrap().remove("host_calls");
+        std::fs::write(&path, m.to_string()).unwrap();
+        let refusal = f.run(&mut s).unwrap_err();
+        assert_eq!(refusal.host_error(), Some(&HostError::Exhausted { limit: "host_calls".into(), allowed: 256 }));
+        assert!(refusal.to_string().contains("runtime.limits.host_calls"));
+        assert_eq!(s.doc.to_json(), before);
+        assert_eq!(s.undo.len(), undo);
     }
     #[test]
     fn larger_declared_budgets_need_user_ceilings_and_exact_content_approval() {
@@ -1207,7 +2689,7 @@ mod native {
         assert_eq!(error.host_error(), Some(&HostError::OverCeiling { limit: "fuel".into(), requested: 200_000_000_000, allowed: 100_000_000_000 }));
         assert_eq!(s.doc.to_json(), before);
         assert!(s.undo.is_empty());
-        s.plugin_limits = HostLimits { max_fuel: 200_000_000_000, max_memory_mib: 256 };
+        s.plugin_limits = HostLimits { max_fuel: 200_000_000_000, max_memory_mib: 256, ..Default::default() };
         let approved = s.execute("plugin.inspect", &json!({"path":f.path()})).unwrap();
         assert_eq!(approved["within_host_limits"], true);
         assert_eq!(approved["approval"], inspection["approval"], "approval pins the exact request; a ceiling change never changes its budget");
@@ -1386,6 +2868,28 @@ mod native {
         let mut reopened = Session::new(solidcraft_doc::Document::from_json(&saved).unwrap());
         assert_eq!(reopened.execute("inspect.measure", &json!({})).unwrap()["total"]["volume_mm3"], 72.);
     }
+    /// A finished run says what it used of its budgets, so an author sees the headroom before a
+    /// heavier input fails (#26189). Until then only a run that trapped reported its fuel.
+    #[test]
+    fn a_finished_run_reports_what_it_used_of_each_budget() {
+        let mut s = Session::default();
+        let one = Fixture::new("call $box").run(&mut s).unwrap()["usage"].clone();
+        let two = Fixture::new("call $box call $box").run(&mut s).unwrap()["usage"].clone();
+        let figure = |usage: &Value, name: &str| usage[name].as_u64().unwrap_or_else(|| panic!("no {name} in {usage}"));
+        for usage in [&one, &two] {
+            assert_eq!((figure(usage, "fuel_limit"), figure(usage, "host_calls_limit")), (100_000, 256), "the manifest's budgets: {usage}");
+            assert!(figure(usage, "fuel_consumed") > 0 && figure(usage, "fuel_consumed") < 100_000, "{usage}");
+            // The fixture's memory is one 64 KiB page, of the 1 MiB the manifest asks for.
+            assert_eq!((figure(usage, "memory_peak_bytes"), figure(usage, "memory_limit_bytes")), (65_536, 1_048_576), "{usage}");
+            assert!(figure(usage, "running_ms") < 5000 && figure(usage, "deadline_ms") == 5000, "{usage}");
+        }
+        // A plugin whose memory starts at three pages reports three pages.
+        let fixture = Fixture::new("call $box");
+        std::fs::write(fixture.0.join("sample/plugin.wasm"), component_with_memory_pages("call $box", 3)).unwrap();
+        assert_eq!(fixture.run(&mut s).unwrap()["usage"]["memory_peak_bytes"], 3 * 65_536);
+        assert_eq!((figure(&one, "host_calls"), figure(&two, "host_calls")), (1, 2));
+        assert!(figure(&two, "fuel_consumed") > figure(&one, "fuel_consumed"), "a second command costs fuel: {one} then {two}");
+    }
     #[test]
     fn component_file_reads_and_writes_need_a_host_grant_even_when_declared() {
         for write in [false, true] {
@@ -1417,6 +2921,281 @@ mod native {
             }
         }
     }
+    fn sync_panels_for_test(session: &mut Session, fixture: &Fixture) {
+        panels::register_package(session, &read_package(&fixture.path()).unwrap()).unwrap();
+    }
+    /// The ui fixture's describe reply with one workspace (`manufacture`: part, builtin browser, hooks `make`):
+    /// the header at 3000 points at the record at 5000, whose strings and lists follow it.
+    const WORKSPACE_DESCRIPTION: &str = concat!(
+        r#"(data (i32.const 3000) "\01\00\00\00\1c\0c\00\00\01\00\00\00\88\13\00\00\01\00\00\00")"#,
+        r#"(data (i32.const 5000) "\ec\13\00\00\0b\00\00\00\f8\13\00\00\0b\00\00\00\04\14\00\00\06\00\00\00\14\14\00\00\01\00\00\00"#,
+        r#"\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\28\14\00\00\01\00\00\00"#,
+        r#"\01\00\00\00\32\14\00\00\04\00\00\00\01\00\00\00\32\14\00\00\04\00\00\00")"#,
+        r#"(data (i32.const 5100) "manufacture")(data (i32.const 5112) "Manufacture")(data (i32.const 5124) "wrench")(data (i32.const 5140) "\00")"#,
+        r#"(data (i32.const 5144) "browser")(data (i32.const 5160) "\18\14\00\00\07\00\00\00")(data (i32.const 5170) "make")"#,
+    );
+    /// A ui@0.1 plugin whose `make` entry is read-only and runs `command` once, then posts to its panel.
+    fn workspace_fixture(command: &str, args: &str) -> Fixture {
+        workspace_fixture_running(command, args, "call $box")
+    }
+    /// The same plugin, whose entry runs `code` in place of its one command call.
+    fn workspace_fixture_running(command: &str, args: &str, code: &str) -> Fixture {
+        let fixture = Fixture::new("call $box");
+        let mut manifest = workspace_manifest();
+        manifest["runtime"]["commands"] = json!([command]);
+        // Ordinary commands may have generous limits; hooks always narrow them without
+        // invalidating approvals for the exact manifest and component on disk.
+        manifest["runtime"]["limits"] = json!({"fuel":200_000_000_000_u64,"memory_mib":256,"deadline_ms":5000});
+        manifest["runtime"]["ui"]["panels"] = json!([{"id":"jobs","title":"Jobs","zones":["bottom"],"layout":{"root":0,"nodes":[{"widget":{"table":{
+            "bind":"/jobs","row_id":"id","columns":[{"key":"state","label":"state","unit":null}],"select":"single","on_select":"make","on_edit":"make"
+        }}}]}}]);
+        let (package, version) = API.split_once('@').unwrap();
+        let source = include_str!("../../../craft-plugin-wasm/src/ui_fixture.wat")
+            .replace("__PACKAGE__", package)
+            .replace("__VERSION__", version)
+            .replace("__COMMAND__", command)
+            .replace("__COMMAND_LEN__", &command.len().to_string())
+            .replace("__ARGS__", &args.replace('"', "\\22"))
+            .replace("__ARGS_LEN__", &args.len().to_string())
+            .replacen("      call $box\n      i32.const 6016", &format!("      {code}\n      i32.const 6016"), 1);
+        assert!(source.contains(code), "the entry body is replaced");
+        // describe must repeat the manifest's one workspace, so it points `workspaces` at a record in memory.
+        let (empty, declared) = (r#"(data (i32.const 3000) "\01\00\00\00\1c\0c\00\00\01\00\00\00\00\00\00\00\00\00\00\00")"#, WORKSPACE_DESCRIPTION);
+        assert!(source.contains(empty), "the fixture describes no workspace");
+        let source = source.replacen(empty, declared, 1);
+        std::fs::write(fixture.0.join("sample/plugin.json"), manifest.to_string()).unwrap();
+        std::fs::write(fixture.0.join("sample/plugin.wasm"), wat::parse_str(source).unwrap()).unwrap();
+        fixture
+    }
+    #[test]
+    fn workspace_enter_and_exit_hooks_read_without_adopting_session_state() {
+        let f = workspace_fixture("document.inspect", "{}");
+        let mut session = Session::default();
+        session.execute("solid.box", &json!({"length":1,"width":2,"height":3})).unwrap();
+        let package = read_package(&f.path()).unwrap();
+        session.plugin_state.grants.insert("sample".into(), Grants { package_hash: Some(package.approval.clone()), ..Default::default() });
+        let before = session.doc.clone();
+        let state = session.plugin_state.clone();
+        let history = (session.undo.len(), session.redo.len());
+        let camera = session.camera;
+        let token = session.design_token();
+        for entering in [true, false] {
+            let (result, _) = run_workspace_hook(&mut session, read_package(&f.path()).unwrap(), "manufacture", entering).unwrap();
+            assert!(result.sketch_exits.is_empty() && result.view.is_none());
+            assert!(std::sync::Arc::ptr_eq(&session.doc, &before));
+            assert_eq!(session.plugin_state, state, "the hook's panel data and grants stay in its scratch session");
+            assert_eq!((session.undo.len(), session.redo.len()), history);
+            assert_eq!(session.camera, camera);
+            assert_eq!(session.design_token(), token);
+        }
+    }
+
+    #[test]
+    fn a_fixed_budget_entry_that_runs_out_of_fuel_does_not_advise_the_preference() {
+        // A listener and a workspace hook each have a fuel budget of 1,000,000 that no preference or
+        // install approval raises, so the message must not send the user to Max plugin fuel.
+        let fixed = |text: &str, what: &str| {
+            assert!(text.contains("1,000,000"), "{what}: {text}");
+            assert!(text.contains("fixed budget"), "{what}: {text}");
+            assert!(!text.contains("Preferences"), "{what}: {text}");
+            assert!(!text.contains("Max plugin fuel"), "{what}: {text}");
+            assert!(!text.contains("when you install it"), "{what}: {text}");
+        };
+        let f = workspace_fixture_running("document.inspect", "{}", "(loop $forever br $forever)");
+        let mut session = Session::default();
+        let error = run_workspace_hook(&mut session, read_package(&f.path()).unwrap(), "manufacture", true).unwrap_err();
+        fixed(&error.to_string(), "workspace hook");
+
+        let f = Fixture::new("(loop $forever br $forever)");
+        let mut m = manifest();
+        m["capabilities"] = json!(["commands@0.2", "design@0.1"]);
+        m["runtime"]["commands"] = json!([]);
+        m["runtime"]["limits"] = json!({"fuel":200_000_000_000_u64,"memory_mib":64,"deadline_ms":5000});
+        m["runtime"]["entries"] = json!([{"name":"refresh","effect":"read","input_schema":{"type":"object"}}]);
+        m["runtime"]["listeners"] = json!([{"entry":"refresh","on":["design.changed"]}]);
+        std::fs::write(f.0.join("sample/plugin.json"), m.to_string()).unwrap();
+        let mut s = Session::default();
+        f.install(&mut s, json!({}));
+        let token = s.design_token();
+        design_changed(&mut s, Some(token));
+        fixed(&s.plugin_state.listener_failures["sample"], "listener");
+    }
+
+    /// The fuel a workspace hook's stop names depends on what bound its budget: the preference, the
+    /// manifest's own request, or the 1,000,000 cap that neither of them raises.
+    fn workspace_hook_fuel_stop(max_fuel: Option<u64>, request: Option<u64>) -> (crate::EngineError, String) {
+        let f = workspace_fixture_running("document.inspect", "{}", "(loop $forever br $forever)");
+        if let Some(request) = request {
+            let path = f.0.join("sample/plugin.json");
+            let mut m: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            m["runtime"]["limits"]["fuel"] = json!(request);
+            std::fs::write(path, m.to_string()).unwrap();
+        }
+        let mut session = Session::default();
+        if let Some(max_fuel) = max_fuel {
+            session.plugin_limits.max_fuel = max_fuel;
+        }
+        let error = run_workspace_hook(&mut session, read_package(&f.path()).unwrap(), "manufacture", true).unwrap_err();
+        let text = error.to_string();
+        (error, text)
+    }
+
+    #[test]
+    fn a_hook_stopped_by_a_lowered_preference_still_advises_raising_it() {
+        let (_, text) = workspace_hook_fuel_stop(Some(500_000), None);
+        assert!(text.contains("all 500,000 fuel"), "{text}");
+        assert!(text.contains("Max plugin fuel"), "{text}");
+        assert!(!text.contains("fixed budget"), "{text}");
+    }
+
+    #[test]
+    fn a_hook_stopped_by_a_small_manifest_request_advises_raising_the_request() {
+        let (_, text) = workspace_hook_fuel_stop(None, Some(200_000));
+        assert!(text.contains("all 200,000 fuel"), "{text}");
+        assert!(text.contains("raise runtime.limits"), "{text}");
+        assert!(!text.contains("fixed budget"), "{text}");
+    }
+
+    #[test]
+    fn a_fixed_budget_fuel_stop_stays_a_plugin_failure() {
+        // Callers and the usage counter tell plugin failures apart by the variant and its host error.
+        let (error, text) = workspace_hook_fuel_stop(None, None);
+        assert!(text.contains("fixed budget"), "{text}");
+        assert!(matches!(error, crate::EngineError::PluginFailed(_)), "{error:?}");
+        assert!(matches!(error.host_error(), Some(HostError::Exhausted { limit, allowed: 1_000_000 }) if limit == "fuel"), "{error:?}");
+    }
+
+    #[test]
+    fn workspace_hooks_stop_at_the_fuel_and_memory_caps() {
+        for (code, diagnostic) in [("(loop $forever br $forever)", "1,000,000 fuel"), ("i32.const 10000 memory.grow drop", "32 MiB")] {
+            let f = workspace_fixture_running("document.inspect", "{}", code);
+            let mut session = Session::default();
+            let before = session.doc.clone();
+            let token = session.design_token();
+            let error = run_workspace_hook(&mut session, read_package(&f.path()).unwrap(), "manufacture", true).unwrap_err();
+            assert!(error.to_string().contains(diagnostic), "{code}: {error}");
+            assert!(std::sync::Arc::ptr_eq(&session.doc, &before));
+            assert_eq!(session.design_token(), token);
+        }
+    }
+
+    #[test]
+    fn workspace_hooks_run_under_the_one_second_deadline() {
+        // The fuel cap ends any guest loop in milliseconds, so the deadline is checked where it is
+        // set: a package asking for minutes still gets one second, and a smaller ask is kept.
+        let long = Limits { fuel: u64::MAX, memory_mib: 256, deadline_ms: 600_000, stack_kib: None, ..Limits::default() };
+        assert_eq!(workspace_hook_limits(&long, HostLimits::default()).deadline_ms, 1000);
+        assert_eq!(workspace_hook_limits(&Limits { deadline_ms: 50, ..long }, HostLimits::default()).deadline_ms, 50);
+    }
+
+    #[test]
+    fn workspace_hooks_write_no_file_through_a_granted_folder() {
+        // The guest's own write-file: an edit entry, so only the stripped write grant stands in the way.
+        let f = Fixture::new("");
+        let mut m = manifest();
+        m["runtime"]["permissions"] = json!({"files":[{"name":"project","read":true,"write":true}]});
+        std::fs::write(f.0.join("sample/plugin.json"), m.to_string()).unwrap();
+        std::fs::write(f.0.join("sample/plugin.wasm"), file_component(true)).unwrap();
+        let package = read_package(&f.path()).unwrap();
+        let mut session = Session::default();
+        session.plugin_state.grants.insert(
+            "sample".into(),
+            Grants {
+                package_hash: Some(package.approval.clone()),
+                folders: vec![FileGrant { name: "project".into(), folder: f.0.join("sample"), read: true, write: true }],
+                ..Default::default()
+            },
+        );
+        let state = session.plugin_state.clone();
+        let error = run_package(&mut session.scratch(), package, "make", &json!({}), None, true).unwrap_err();
+        assert!(matches!(error.host_error(), Some(HostError::PermissionDenied { permission }) if permission.starts_with("files.write")), "{error}");
+        assert!(!f.0.join("sample/secret.txt").exists());
+        assert_eq!(session.plugin_state, state);
+        // The same call without the hook flag does write: the refusal comes from the flag.
+        let package = read_package(&f.path()).unwrap();
+        let mut scratch = session.scratch();
+        run_package(&mut scratch, package, "make", &json!({}), None, false).unwrap();
+        assert!(f.0.join("sample/secret.txt").exists());
+    }
+
+    #[test]
+    fn workspace_hooks_refuse_a_grouped_read_command_that_writes_a_file() {
+        let f = workspace_fixture("file.export", r#"{"path":"hook-export.step","format":"step"}"#);
+        let mut m: Value = serde_json::from_slice(&std::fs::read(f.0.join("sample/plugin.json")).unwrap()).unwrap();
+        m["runtime"]["permissions"] = json!({"command_groups":["file"],"files":[{"name":"project","read":true,"write":true}]});
+        std::fs::write(f.0.join("sample/plugin.json"), m.to_string()).unwrap();
+        let package = read_package(&f.path()).unwrap();
+        let mut session = Session::default();
+        session.execute("solid.box", &json!({"length":1,"width":2,"height":3})).unwrap();
+        session.plugin_state.grants.insert(
+            "sample".into(),
+            Grants {
+                package_hash: Some(package.approval.clone()),
+                command_groups: BTreeSet::from(["file".into()]),
+                folders: vec![FileGrant { name: "project".into(), folder: f.0.join("sample"), read: true, write: true }],
+                ..Default::default()
+            },
+        );
+        let error = run_workspace_hook(&mut session, package, "manufacture", true).unwrap_err();
+        // Refused either as a file-writing command from a hook or, since `file.export` is an
+        // edit command, as an edit from a read entry: in both cases nothing is written.
+        let text = error.to_string();
+        assert!(text.contains("from a workspace hook") || text.contains("from read entry"), "{error}");
+        assert!(!f.0.join("sample/hook-export.step").exists());
+    }
+
+    #[test]
+    fn a_failed_workspace_hook_leaves_plugin_state_and_grants_unchanged() {
+        let f = workspace_fixture_running("document.inspect", "{}", "(loop $forever br $forever)");
+        let package = read_package(&f.path()).unwrap();
+        let mut session = Session::default();
+        session.plugin_state.grants.insert("sample".into(), Grants { package_hash: Some(package.approval.clone()), ..Default::default() });
+        let state = session.plugin_state.clone();
+        assert!(run_workspace_hook(&mut session, package, "manufacture", true).is_err());
+        assert_eq!(session.plugin_state, state);
+    }
+
+    #[test]
+    fn workspace_hooks_hand_back_only_their_panel_updates() {
+        let f = workspace_fixture("document.inspect", "{}");
+        let package = read_package(&f.path()).unwrap();
+        let approval = package.approval.clone();
+        let mut session = Session::default();
+        session.plugin_state.grants.insert("sample".into(), Grants { package_hash: Some(approval.clone()), ..Default::default() });
+        sync_panels_for_test(&mut session, &f);
+        let doc = session.doc.clone();
+        let (_, updates) = run_workspace_hook(&mut session, package, "manufacture", true).unwrap();
+        assert_eq!((updates.plugin.as_str(), updates.approval.as_str()), ("sample", approval.as_str()));
+        assert!(updates.data.contains_key("jobs"), "the hook filled its panel");
+        assert!(session.plugin_panels().iter().all(|panel| panel.data.values().is_empty()), "nothing is adopted until the window asks");
+        adopt_panel_updates(&mut session, updates.clone());
+        session.merge_plugin_panel_data();
+        assert_eq!(session.plugin_panels()[0].data.get("/jobs/0/state"), Some(&ui::UiValue::Text("ready".into())));
+        assert!(std::sync::Arc::ptr_eq(&session.doc, &doc));
+        // Updates for another approval of the package are dropped.
+        let mut stale = updates;
+        stale.approval = "other".into();
+        session.plugin_state.panels.get_mut("sample").unwrap().data.get_mut("jobs").unwrap().clear_data();
+        session.merge_plugin_panel_data();
+        assert_eq!(session.plugin_panels()[0].data.get("/jobs/0/state"), None);
+        adopt_panel_updates(&mut session, stale);
+        session.merge_plugin_panel_data();
+        assert_eq!(session.plugin_panels()[0].data.get("/jobs/0/state"), None, "another approval's updates are not adopted");
+    }
+
+    #[test]
+    fn workspace_hooks_refuse_design_edits() {
+        let f = workspace_fixture("solid.box", r#"{"length":2,"width":3,"height":4}"#);
+        let mut session = Session::default();
+        let before = session.doc.clone();
+        let token = session.design_token();
+        let error = run_workspace_hook(&mut session, read_package(&f.path()).unwrap(), "manufacture", true).unwrap_err();
+        assert!(error.to_string().contains("edit command solid.box from read entry"), "{error}");
+        assert!(std::sync::Arc::ptr_eq(&session.doc, &before));
+        assert_eq!(session.design_token(), token);
+        assert!(session.undo.is_empty() && session.redo.is_empty());
+    }
+
     #[test]
     fn nested_plugin_failure_restores_the_callers_session_token_and_authored_bytes() {
         let f = Fixture::new("call $box unreachable");
@@ -1436,9 +3215,9 @@ mod native {
             ("call $box i32.const 8 i32.const 1 i32.store", "entry result is not JSON"),
             (
                 "call $box (loop $forever br $forever)",
-                "Sample: it used all 100000 fuel it asks for and was stopped. Ask its author to raise its fuel limit.",
+                "Sample: This plugin used all 100,000 fuel allowed. It asks for 100,000. Ask the plugin author to raise runtime.limits in its manifest, then reinstall the plugin and approve the new request.",
             ),
-            ("call $box i32.const 10000 memory.grow drop", "Sample: it needed more than the 1 MiB of memory it asks for and was stopped."),
+            ("call $box i32.const 10000 memory.grow drop", "Sample: This plugin needed more than the 1 MiB of memory allowed. It asks for 1."),
             ("call $box i32.const -1 i32.load drop", "trap=MemoryOutOfBounds"),
             ("call $box i32.const 1 i32.const 0 i32.div_u drop", "trap=IntegerDivisionByZero"),
             ("call $box i32.const 2048 i32.const 11 i32.const 1024 i32.const 33 i32.const 0 call $run", "not granted"),
@@ -1461,6 +3240,45 @@ mod native {
             assert_eq!(s.active_sketch, None);
             assert_eq!(solidcraft_io::vfs::current_scope(), None);
         }
+    }
+    /// A plugin that logs a line and then panics or traps keeps that line: it is all its author
+    /// gets (#26185). The full log stays in the failure and the message shows its last lines.
+    #[test]
+    fn a_trapping_plugin_keeps_the_lines_it_logged_before_it_stopped() {
+        let f = Fixture::new("call $box");
+        std::fs::write(f.0.join("sample/plugin.wasm"), log_then_trap("entry", "execute")).unwrap();
+        let mut s = Session::default();
+        let error = f.run(&mut s).unwrap_err();
+        let text = error.to_string();
+        assert!(text.starts_with("Sample"), "{text}");
+        assert!(text.contains("trap=UnreachableCodeReached"), "{text}");
+        assert!(text.ends_with("The last lines the plugin logged before it stopped:\nerror: LOGGED: about to stop"), "{text}");
+        let crate::EngineError::PluginFailed(failure) = error else { panic!("not a plugin failure: {text}") };
+        assert_eq!(
+            failure.messages,
+            vec![crate::schema::plugin::PluginMessage { level: craft_plugin::LogLevel::Error, message: "LOGGED: about to stop".into() }]
+        );
+
+        // A plugin that logged nothing keeps the message it had.
+        let quiet = Fixture::new("call $box unreachable").run(&mut Session::default()).unwrap_err().to_string();
+        assert!(!quiet.contains("logged"), "{quiet}");
+    }
+
+    /// Only the last three lines are shown, oldest first, and a long line is cut short.
+    #[test]
+    fn a_plugin_failure_shows_only_the_last_few_logged_lines() {
+        let line = |message: String| crate::schema::plugin::PluginMessage { level: craft_plugin::LogLevel::Info, message };
+        let mut lines: Vec<_> = (1..=5).map(|n| line(format!("step {n}"))).collect();
+        lines.push(line("é".repeat(250)));
+        let error = messages::with_log(HostError::Trap { reason: "wasm `unreachable`".into() }, lines);
+        let crate::EngineError::PluginFailed(failure) = messages::named_with_limits("Gears", None, false, None)(error) else { panic!() };
+        assert_eq!(failure.plugin, "Gears");
+        assert_eq!(failure.messages.len(), 6, "the failure keeps every line");
+        let text = failure.text();
+        let shown = text.split_once("before it stopped:\n").unwrap().1;
+        assert_eq!(shown, format!("info: step 4\ninfo: step 5\ninfo: {}…", "é".repeat(200)));
+        // A cancel stays a cancel, whatever was logged.
+        assert!(matches!(messages::with_log(HostError::Cancelled, vec![line("x".into())]), crate::EngineError::Plugin(HostError::Cancelled)));
     }
     #[test]
     fn a_granted_component_reads_only_the_evaluated_mesh_and_preserves_history() {
@@ -1597,14 +3415,67 @@ mod native {
                 code.push_str(&format!("i32.const {} i32.const {byte} i32.store8\n", base + i));
             }
         }
-        code + &format!("i32.const 2200 i32.const {} i32.const 2400 i32.const {} i32.const 2600 call $run\n", command.len(), args.len())
+        code + format!("i32.const 2200 i32.const {} i32.const 2400 i32.const {} i32.const 2600 call $run\n", command.len(), args.len()).as_str()
+    }
+
+    #[test]
+    fn dialog_hook_starts_from_data_saved_by_a_previous_plugin_run() {
+        // This tiny guest recognises the fixture's two-digit teeth setting in storage.get's
+        // JSON reply and copies it into a width default. No data means the fallback is 12.
+        let reply = r#"{"width":{"default":24},"size":{"choices":["large"]}}"#;
+        let digits = 8192 + reply.find("24").unwrap();
+        let mut code = String::from("(local $at i32) (local $end i32)\n");
+        code.push_str(&hook_runs("storage.get", "{}"));
+        code.push_str(&format!(
+            "i32.const {digits} i32.const 12849 i32.store16
+             i32.const 2600 i32.load if unreachable end
+             i32.const 2604 i32.load local.tee $at
+             i32.const 2608 i32.load i32.add local.set $end
+             block $done loop $scan
+               local.get $at i32.const 10 i32.add local.get $end i32.gt_u br_if $done
+               local.get $at i64.load i64.const {} i64.eq
+               if
+                 i32.const {digits} local.get $at i32.const 8 i32.add i32.load16_u i32.store16
+                 br $done
+               end
+               local.get $at i32.const 1 i32.add local.set $at
+               br $scan
+             end end",
+            u64::from_le_bytes(*b"\"teeth\":"),
+        ));
+        let f = dialog_fixture(&code);
+        let path = f.0.join("sample/plugin.json");
+        let mut m: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        m["capabilities"] = json!(["commands@0.1", "dialog@0.1", "storage@0.1"]);
+        m["runtime"]["data_format"] = json!(1);
+        m["runtime"]["commands"] = json!(["storage.get"]);
+        std::fs::write(&path, m.to_string()).unwrap();
+        let mut s = Session::default();
+        let package = read_package(&f.path()).unwrap();
+        let empty = BTreeSet::new();
+        assert_eq!(update_dialog(&s, &package, "make", &json!({}), &empty, false).unwrap().values["width"], 12);
+
+        // A separate edit entry of the same plugin saves its settings in an ordinary run.
+        let writer = Fixture::new("");
+        let mut wm = manifest();
+        wm["capabilities"] = json!(["commands@0.1", "storage@0.1"]);
+        wm["runtime"]["data_format"] = json!(1);
+        wm["runtime"]["commands"] = json!(["storage.set"]);
+        std::fs::write(writer.0.join("sample/plugin.json"), wm.to_string()).unwrap();
+        std::fs::write(writer.0.join("sample/plugin.wasm"), storage_component()).unwrap();
+        writer.run(&mut s).unwrap();
+        let before = (s.doc.to_json(), s.doc.plugin_data.clone(), s.undo.len());
+        assert_eq!(update_dialog(&s, &package, "make", &json!({}), &empty, false).unwrap().values["width"], 24);
+        let typed = BTreeSet::from(["width".into()]);
+        assert_eq!(update_dialog(&s, &package, "make", &json!({"width":18}), &typed, false).unwrap().values["width"], 18);
+        assert_eq!((s.doc.to_json(), s.doc.plugin_data.clone(), s.undo.len()), before);
     }
 
     /// #22038: a dialog hook runs as a read entry. It can list the components and read its own
     /// data, and a write is still refused.
     #[test]
     fn a_dialog_hook_lists_components_and_reads_its_own_data() {
-        let code = hook_runs("component.list", r#"{"compact":true,"bodies":true}"#) + &hook_runs("storage.get", "{}");
+        let code = hook_runs("component.list", r#"{"compact":true,"bodies":true}"#) + hook_runs("storage.get", "{}").as_str();
         let f = dialog_fixture(&code);
         let path = f.0.join("sample/plugin.json");
         let mut m: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
@@ -1628,6 +3499,59 @@ mod native {
         assert!(matches!(error.host_error(), Some(HostError::PermissionDenied { .. })), "{error}");
     }
 
+    /// #26186: `component.links` is a read command (still gated by the `file` command group), so
+    /// a plugin entry with `"effect": "read"` can list links without adding an undo step or
+    /// modifying the design, while omitting the `file` group approval is still refused.
+    #[test]
+    fn a_read_entry_with_file_group_can_list_links_without_an_undo_step() {
+        let mut code = String::new();
+        for (base, text) in [(2200, "component.links"), (2400, "{}")] {
+            for (i, byte) in text.bytes().enumerate() {
+                code.push_str(&format!("i32.const {} i32.const {byte} i32.store8\n", base + i));
+            }
+        }
+        code.push_str("i32.const 2200 i32.const 15 i32.const 2400 i32.const 2 i32.const 0 call $run\n");
+        let f = Fixture::new(&code);
+        let path = f.0.join("sample/plugin.json");
+        let mut m: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        m["runtime"]["commands"] = json!(["component.links"]);
+        m["runtime"]["permissions"] = json!({"command_groups": ["file"]});
+        m["runtime"]["entries"] = json!([{"name": "make", "effect": "read", "input_schema": {"type": "object"}}]);
+        std::fs::write(&path, m.to_string()).unwrap();
+
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
+
+        // Without approving the `file` command group, `component.links` is still refused.
+        let error = f.run(&mut s).unwrap_err();
+        assert!(matches!(error.host_error(), Some(HostError::PermissionDenied { .. })), "{error}");
+
+        // With `file` approved, the read entry runs `component.links` cleanly with no undo step.
+        let package = read_package(&f.path()).unwrap();
+        s.plugin_state.grants.insert(
+            "sample".into(),
+            Grants { package_hash: Some(package.approval), command_groups: BTreeSet::from(["file".into()]), ..Default::default() },
+        );
+        let before = s.doc.to_json();
+        let undo = s.undo.len();
+        let reply = f.run(&mut s).unwrap();
+        assert_eq!(reply["result"]["links"], json!([]), "read entry with file group must return links: {reply}");
+        assert_eq!((s.doc.to_json(), s.undo.len()), (before, undo), "read entry must leave doc and undo unchanged");
+    }
+
+    /// A dialog hook that logs a line and then panics or traps keeps that line, as a command does
+    /// (#26185).
+    #[test]
+    fn a_trapping_dialog_hook_keeps_the_lines_it_logged_before_it_stopped() {
+        let f = dialog_fixture("");
+        std::fs::write(f.0.join("sample/plugin.wasm"), log_then_trap("dialog-provider", "update-fields")).unwrap();
+        let mut s = Session::default();
+        let failure = f.run(&mut s).unwrap_err().to_string();
+        assert!(failure.contains("trap=UnreachableCodeReached"), "{failure}");
+        assert!(failure.ends_with("The last lines the plugin logged before it stopped:\nerror: LOGGED: about to stop"), "{failure}");
+        assert!(s.undo.is_empty());
+    }
+
     #[test]
     fn plugin_run_dialog_hook_timeout_is_typed_and_never_runs_the_entry() {
         let f = dialog_fixture("(loop $forever br $forever)");
@@ -1635,7 +3559,9 @@ mod native {
         let mut manifest: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         manifest["runtime"]["limits"]["deadline_ms"] = json!(1);
         std::fs::write(path, manifest.to_string()).unwrap();
+        // The wall clock, as in the app: this test is about the time limit.
         let mut s = Session::default();
+        s.plugin_state.set_time_limit_clock_stopped(false);
         let error = f.run(&mut s).unwrap_err();
         assert!(matches!(error.host_error(), Some(HostError::Exhausted { limit, .. }) if limit == "deadline_ms"), "{error}");
         assert!(s.undo.is_empty());
@@ -2281,6 +4207,7 @@ mod native {
             file_read_folders: Vec::new(),
             evaluation: None,
             messages: Vec::new(),
+            usage: None,
             user_data: None,
         };
         assert_eq!(catalog_command("pointcloud.deviation").unwrap().effect, Effect::Read);
@@ -2455,6 +4382,7 @@ mod native {
                     forms: Vec::new(),
                     form_source: None,
                     messages: Vec::new(),
+                    usage: None,
                     user_data: None,
                 };
                 solidcraft_io::vfs::scoped(Some(solidcraft_io::vfs::PathScope::new([f.0.clone()])), || {
@@ -2608,6 +4536,95 @@ mod native {
         assert_eq!((s.plugin_state.caller_design.as_ref(), s.source_path.as_deref()), (None, None));
     }
 
+    #[test]
+    fn document_close_in_a_plugin_run_needs_the_doc_grant() {
+        assert_eq!(command_group("document.close"), Some("doc"));
+        let f = Fixture::new("call $box");
+        let command = "document.close";
+        let source = component_template();
+        let arguments = r#"{\22length\22:2,\22width\22:3,\22height\22:4}"#;
+        assert!(source.contains(arguments));
+        let source = source
+            .replace("\"solid.box\"", &format!("\"{command}\""))
+            .replace(
+                "i32.const 9\n      i32.const 1024\n      i32.const 33",
+                &format!("i32.const {}\n      i32.const 1024\n      i32.const 2", command.len()),
+            )
+            .replace(arguments, "{}");
+        std::fs::write(f.0.join("sample/plugin.wasm"), wat::parse_str(&source).unwrap()).unwrap();
+        let mut m = manifest();
+        m["runtime"]["commands"] = json!([command]);
+        let missing_group = parse_manifest(&serde_json::to_vec(&m).unwrap(), "sample").unwrap_err().to_string();
+        assert!(missing_group.contains("needs \"doc\" in runtime.permissions.command_groups"), "{missing_group}");
+        m["runtime"]["permissions"] = json!({"command_groups":["doc"]});
+        std::fs::write(f.0.join("sample/plugin.json"), m.to_string()).unwrap();
+        let file = f.0.join("Saved.sc").to_string_lossy().into_owned();
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length":2,"width":3,"height":4})).unwrap();
+        s.execute("file.save_as", &json!({"path": file})).unwrap();
+        let id_before = s.document_id.clone();
+        let error = f.run(&mut s).unwrap_err();
+        assert!(matches!(error.host_error(), Some(HostError::PermissionDenied { permission }) if permission.contains("`doc`")), "{error}");
+        assert_eq!((s.document_id.as_str(), s.path.as_deref(), s.doc.features.len()), (id_before.as_str(), Some(file.as_str()), 1));
+    }
+
+    /// #34836: a plugin calling `sketch.insert_dxf` with inline `text` needs no `file` permission;
+    /// calling it with `path` is refused unless `file` is requested and granted.
+    #[test]
+    fn plugin_can_insert_inline_dxf_without_file_permission_but_not_from_path() {
+        let dxf = r#"0\nSECTION\n2\nENTITIES\n0\nLINE\n8\n0\n10\n0\n20\n0\n11\n10\n21\n0\n0\nENDSEC\n0\nEOF\n"#;
+        let command = "sketch.insert_dxf";
+        let build_plugin = |f: &Fixture, args_json: &str| {
+            let call =
+                format!("      i32.const 2048 i32.const {} i32.const 3072 i32.const {} i32.const 0 call $run\n", command.len(), args_json.len());
+            let escaped = args_json.replace('\\', "\\5c").replace('"', "\\22");
+            let source = component_template()
+                .replace("      call $box\n      call $box\n", &call)
+                .replace("\"file.export\"", &format!("\"{command}\")\n    (data (i32.const 3072) \"{escaped}\""));
+            std::fs::write(f.0.join("sample/plugin.wasm"), wat::parse_str(source).unwrap()).unwrap();
+            let mut m = manifest();
+            m["runtime"]["commands"] = json!([command]);
+            std::fs::write(f.0.join("sample/plugin.json"), m.to_string()).unwrap();
+        };
+
+        // Inline text without `file` permission succeeds on an existing sketch.
+        let f = Fixture::new("call $box");
+        let mut s = Session::default();
+        let sketch = s.execute("sketch.create", &json!({"plane": "XY"})).unwrap()["sketch"].as_u64().unwrap();
+        let inline_args = format!(r#"{{"text":"{dxf}","sketch":{sketch}}}"#);
+        build_plugin(&f, &inline_args);
+        let reply = f.run(&mut s).unwrap();
+        assert_eq!(reply["result"]["sketch"], json!(sketch), "{reply}");
+        assert_eq!(reply["result"]["curves"], json!(1), "{reply}");
+
+        // Live preview (`dry_run`) clears `grants.command_groups`; inline text still succeeds even
+        // when the manifest requests `file` for normal runs.
+        let mut preview_manifest = manifest();
+        preview_manifest["runtime"]["commands"] = json!([command]);
+        preview_manifest["runtime"]["permissions"] = json!({"command_groups": ["file"]});
+        std::fs::write(f.0.join("sample/plugin.json"), preview_manifest.to_string()).unwrap();
+        let mut preview = s.scratch();
+        preview.plugin_state.preview = true;
+        preview.plugin_state.grants.insert(
+            "sample".into(),
+            Grants { package_hash: Some(read_package(&f.path()).unwrap().approval), command_groups: BTreeSet::new(), ..Default::default() },
+        );
+        let preview_reply = f.run(&mut preview).unwrap();
+        assert_eq!(preview_reply["result"]["sketch"], json!(sketch), "{preview_reply}");
+        assert_eq!(preview_reply["result"]["curves"], json!(1), "{preview_reply}");
+
+        // Reading from `path` (alone or combined with `text`) without `file` permission is refused.
+        for args in [format!(r#"{{"path":"part.dxf","sketch":{sketch}}}"#), format!(r#"{{"text":"{dxf}","path":"part.dxf","sketch":{sketch}}}"#)] {
+            let f_path = Fixture::new("call $box");
+            build_plugin(&f_path, &args);
+            let error = f_path.run(&mut s).unwrap_err();
+            assert!(
+                matches!(error.host_error(), Some(HostError::PermissionDenied { permission }) if permission.contains("`file`")),
+                "{args}: {error}"
+            );
+        }
+    }
+
     /// `plugin.check` finds what Install and a call would refuse, with a fix for each, and runs
     /// no plugin code: the fixture's component would trap if it ran.
     #[test]
@@ -2662,6 +4679,7 @@ mod native {
             (|m: &mut Value| m["runtime"]["commands"] = json!(["file.export"]), "runtime.commands"),
             (|m: &mut Value| m["runtime"]["limits"]["deadline_ms"] = json!(60_000), "runtime.limits.deadline_ms"),
             (|m: &mut Value| m["runtime"]["limits"]["fuel"] = json!(10_000_000_000_001_u64), "runtime.limits.fuel"),
+            (|m: &mut Value| m["runtime"]["limits"]["host_calls"] = json!(300), "runtime.limits.host_calls"),
             (|m: &mut Value| m["runtime"]["module"] = json!("missing.wasm"), "runtime.module"),
             (|m: &mut Value| m["surprise"] = json!(true), "manifest"),
         ] {
@@ -2680,6 +4698,18 @@ mod native {
         m["runtime"]["limits"] = json!({"fuel":10_000_000_000_000_u64,"memory_mib":64,"deadline_ms":5000});
         let reply = check(&mut s, &zip(&m, &component));
         assert_eq!((reply["ok"].as_bool(), fields(&reply)), (Some(true), vec![("warning".to_string(), "runtime.limits.fuel".to_string())]));
+        // An entry with no host UI is reported as declared; naming a slot as well is refused.
+        let mut m = manifest();
+        m["runtime"]["entries"] = json!([{"name":"make","effect":"edit","host_ui":false}]);
+        let reply = check(&mut s, &zip(&m, &component));
+        assert_eq!((reply["ok"].as_bool(), reply["entries"][0]["host_ui"].as_bool()), (Some(true), Some(false)), "{reply}");
+        m["runtime"]["entries"][0]["slots"] = json!([{"kind":"menu","name":"File"}]);
+        let reply = check(&mut s, &zip(&m, &component));
+        assert_eq!(
+            (reply["ok"].as_bool(), fields(&reply).first()),
+            (Some(false), Some(&("error".to_string(), "runtime.entries.make.host_ui".to_string()))),
+            "{reply}"
+        );
         // A core module, and a command component declared as an importer, do not link.
         let core = wat::parse_str("(module)").unwrap();
         let reply = check(&mut s, &zip(&manifest(), &core));
@@ -2807,6 +4837,28 @@ mod native {
                 assert_eq!(zip["problems"], folder["problems"], "a folder and its zip use the same image checks");
                 actual.push(folder["problems"].clone());
             }
+            // A ribbon group's icon is loaded with the entries' images, so it gets their checks.
+            if kind == "command" {
+                std::fs::write(f.0.join("sample/relative.svg"), br#"<svg viewBox="0 0 64 64"><path d="M8 8H56V56Z"/></svg>"#).unwrap();
+                for (icon, reason) in
+                    [("valid.svg", None), ("relative.svg", Some("path command H is not supported")), ("missing.svg", Some("not found"))]
+                {
+                    m["runtime"]["entries"][0]["input_schema"] = json!({"type":"object"});
+                    m["runtime"]["ribbon_groups"] = json!([{"label":"Group","icon":icon,"entries":["make"]}]);
+                    std::fs::write(f.0.join("sample/plugin.json"), m.to_string()).unwrap();
+                    let grouped = s.execute("plugin.check", &json!({"path":f.path()})).unwrap();
+                    assert_eq!(grouped["ok"], true, "{grouped}");
+                    let problems = grouped["problems"].as_array().unwrap();
+                    assert_eq!(problems.len(), usize::from(reason.is_some()), "{grouped}");
+                    if let Some(reason) = reason {
+                        assert_eq!(problems[0]["severity"], "warning");
+                        assert_eq!(problems[0]["field"], "runtime.ribbon_groups.0.icon");
+                        assert!(problems[0]["problem"].as_str().unwrap().contains(reason), "{grouped}");
+                    }
+                }
+                m["runtime"].as_object_mut().unwrap().remove("ribbon_groups");
+                std::fs::remove_file(f.0.join("sample/relative.svg")).unwrap();
+            }
             let options: Vec<_> = (0..=images::MAX_IMAGES)
                 .map(|index| {
                     let name = format!("option-{index:02}.svg");
@@ -2827,6 +4879,124 @@ mod native {
                 assert_eq!(actual, command_problems, "importer annotations get exactly the command image checks");
             }
         }
+    }
+
+    #[test]
+    fn check_reports_panel_button_package_icon_problems_and_ignores_registry_icons() {
+        let valid = br#"<svg viewBox="0 0 64 64"><circle cx="32" cy="32" r="8" fill="currentColor"/></svg>"#;
+        let valid_alt = br#"<svg viewBox="0 0 64 64"><circle cx="32" cy="32" r="12" fill="currentColor"/></svg>"#;
+        let invalid = br#"<svg viewBox="0 0 64 64"><rect width="64" height="64"/></svg>"#;
+        let colour = br##"<svg viewBox="0 0 64 64"><circle cx="32" cy="32" r="8" fill="#ff00ff"/></svg>"##;
+        let small = br#"<svg viewBox="0 0 32 32"></svg>"#;
+        let large = vec![b' '; images::MAX_BYTES + 1];
+        let f = Fixture::new("unreachable");
+        let mut s = Session::default();
+        let (package, version) = API.split_once('@').unwrap();
+        let command = wat::parse_str(
+            include_str!("../../../craft-plugin-wasm/src/ui_fixture.wat")
+                .replace("__PACKAGE__", package)
+                .replace("__VERSION__", version)
+                .replace("__COMMAND__", "solid.box")
+                .replace("__COMMAND_LEN__", "9")
+                .replace("__ARGS__", "{}")
+                .replace("__ARGS_LEN__", "2"),
+        )
+        .unwrap();
+        std::fs::write(f.0.join("sample/plugin.wasm"), &command).unwrap();
+        let files = [
+            ("icons/up.svg", valid.as_slice()),
+            ("icons/invalid.svg", invalid.as_slice()),
+            ("icons/colour.svg", colour.as_slice()),
+            ("icons/small.svg", small.as_slice()),
+            ("icons/large.svg", large.as_slice()),
+        ];
+        std::fs::create_dir_all(f.0.join("sample/icons")).unwrap();
+        for (name, bytes) in &files {
+            std::fs::write(f.0.join("sample").join(name), bytes).unwrap();
+        }
+        let panel_manifest = |toolbar_icon: serde_json::Value, button_icon: serde_json::Value| {
+            let mut m = manifest();
+            m["capabilities"] = json!(["commands@0.2", "ui@0.1"]);
+            m["runtime"]["entries"] = json!([{"name":"make","kind":"command","input_schema":{"type":"object"}}]);
+            m["runtime"]["ui"] = json!({
+                "ui_version": 1,
+                "panels": [{
+                    "id": "ops",
+                    "title": "Operations",
+                    "zones": ["right"],
+                    "layout": {
+                        "root": 0,
+                        "nodes": [
+                            {"widget": {"group": [1, 2]}},
+                            {"widget": {"toolbar": [
+                                {"label": "Up", "icon": toolbar_icon, "entry": "make"},
+                                {"label": "Stock", "icon": "box", "entry": "make"},
+                                {"label": "Plain", "icon": null, "entry": "make"}
+                            ]}},
+                            {"widget": {"button": {"label": "Run", "icon": button_icon, "entry": "make"}}}
+                        ]
+                    }
+                }]
+            });
+            m
+        };
+        for (toolbar_icon, button_icon, expected_field) in [
+            (json!("icons/up.svg"), json!("icons/up.svg"), None),
+            (json!("box"), json!(null), None),
+            (json!("icons/missing.svg"), json!("icons/up.svg"), Some("runtime.ui.panels.ops.layout.nodes.1.widget.toolbar.0.icon")),
+            (json!("icons/invalid.svg"), json!("icons/up.svg"), Some("runtime.ui.panels.ops.layout.nodes.1.widget.toolbar.0.icon")),
+            (json!("icons/colour.svg"), json!("icons/up.svg"), Some("runtime.ui.panels.ops.layout.nodes.1.widget.toolbar.0.icon")),
+            (json!("icons/small.svg"), json!("icons/up.svg"), Some("runtime.ui.panels.ops.layout.nodes.1.widget.toolbar.0.icon")),
+            (json!("icons/large.svg"), json!("icons/up.svg"), Some("runtime.ui.panels.ops.layout.nodes.1.widget.toolbar.0.icon")),
+            (json!("../up.svg"), json!("icons/up.svg"), Some("runtime.ui.panels.ops.layout.nodes.1.widget.toolbar.0.icon")),
+            (json!("icons/up.svg"), json!("icons/missing.svg"), Some("runtime.ui.panels.ops.layout.nodes.2.widget.button.icon")),
+        ] {
+            let m = panel_manifest(toolbar_icon, button_icon);
+            let bytes = serde_json::to_vec(&m).unwrap();
+            std::fs::write(f.0.join("sample/plugin.json"), &bytes).unwrap();
+            let folder = s.execute("plugin.check", &json!({"path":f.path()})).unwrap();
+            assert_eq!(folder["ok"], true, "{folder}");
+            let problems = folder["problems"].as_array().unwrap();
+            assert_eq!(problems.len(), usize::from(expected_field.is_some()), "{folder}");
+            if let Some(field) = expected_field {
+                assert_eq!(problems[0]["severity"], "warning");
+                assert_eq!(problems[0]["field"], field);
+            }
+            let mut zipped = vec![("plugin.json", bytes.as_slice()), ("plugin.wasm", command.as_slice())];
+            zipped.extend(files.iter().copied());
+            let zip_path = f.0.join("panel-icons.zip");
+            std::fs::write(&zip_path, solidcraft_io::safe_zip::write(&zipped).unwrap()).unwrap();
+            let zip = s.execute("plugin.check", &json!({"path":zip_path})).unwrap();
+            assert_eq!(zip["problems"], folder["problems"], "a folder and its zip use the same panel icon checks");
+        }
+
+        // Changing a package SVG icon does not alter the plugin's approval hash.
+        let m = panel_manifest(json!("icons/up.svg"), json!("box"));
+        std::fs::write(f.0.join("sample/plugin.json"), m.to_string()).unwrap();
+        let before = s.execute("plugin.inspect", &json!({"path":f.path()})).unwrap()["approval"].clone();
+        std::fs::write(f.0.join("sample/icons/up.svg"), valid_alt).unwrap();
+        let after = s.execute("plugin.inspect", &json!({"path":f.path()})).unwrap()["approval"].clone();
+        assert_eq!(before, after, "panel icons are excluded from the approval hash like entry icons");
+
+        // Panel icons share the 64-image cap with entry icons.
+        let options: Vec<_> = (0..images::MAX_IMAGES)
+            .map(|index| {
+                let name = format!("a-{index:02}.svg");
+                std::fs::write(f.0.join("sample").join(&name), valid).unwrap();
+                json!({"const":index.to_string(),"x-solidcraft-icon":name})
+            })
+            .collect();
+        std::fs::write(f.0.join("sample/z-panel.svg"), valid).unwrap();
+        let mut crowded_manifest = panel_manifest(json!("z-panel.svg"), json!(null));
+        crowded_manifest["runtime"]["entries"][0]["input_schema"] =
+            json!({"type":"object","properties":{"choice":{"type":"string","oneOf":options}}});
+        std::fs::write(f.0.join("sample/plugin.json"), crowded_manifest.to_string()).unwrap();
+        let crowded = s.execute("plugin.check", &json!({"path":f.path()})).unwrap();
+        assert_eq!(crowded["ok"], true);
+        let problems = crowded["problems"].as_array().unwrap();
+        assert_eq!(problems.len(), 1, "{crowded}");
+        assert_eq!(problems[0]["field"], "runtime.ui.panels.ops.layout.nodes.1.widget.toolbar.0.icon");
+        assert!(problems[0]["problem"].as_str().unwrap().contains("more than 64 images"), "{crowded}");
     }
 
     #[test]
@@ -2988,6 +5158,42 @@ mod native {
         );
         assert_eq!(s.doc, after);
         assert_eq!(s.undo.len(), 1);
+    }
+
+    /// #35773: an undo puts back an older id counter, and the next edit raises it before it runs
+    /// (#28014). That is no change of the design: a form opened after the undo runs at once. One
+    /// opened before a real edit is reviewed once, and runs with the revision the review gave.
+    #[test]
+    fn a_form_opened_after_an_undo_runs_and_an_older_one_is_reviewed_once() {
+        let f = Fixture::new("call $box");
+        let approval = Session::default().execute("plugin.inspect", &json!({"path":f.path()})).unwrap()["approval"].clone();
+        let call = |s: &Session, revision: u64| json!({"path":f.path(),"approval":approval,"entry":"make","form_guard":{"document_id":s.document_id,"revision":revision}});
+        let plane = |s: &mut Session, offset: u32| s.execute("construct.plane.offset", &json!({"base":"XY","offset":offset})).unwrap();
+        let mut s = Session::default();
+        plane(&mut s, 10);
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert!(s.doc.next_id < s.issued_ids, "the undo left the id counter behind");
+        let revision = s.design_revision();
+        s.execute("construct.plane.offset", &json!({"base":"No such plane","offset":10})).unwrap_err();
+        assert_eq!(s.design_revision(), revision, "a refused edit keeps the revision");
+        let args = call(&s, revision);
+        let reply = s.execute("plugin.run", &args).unwrap();
+        assert!(reply.get("form_validation").is_none(), "nothing changed since the form opened: {reply}");
+        assert_ne!(s.design_revision(), revision, "the run's own edit is a new revision");
+
+        let mut s = Session::default();
+        let opened = s.design_revision();
+        plane(&mut s, 10);
+        plane(&mut s, 20);
+        s.execute("edit.undo", &json!({})).unwrap();
+        let args = call(&s, opened);
+        let reply = s.execute("plugin.run", &args).unwrap();
+        assert_eq!(reply["form_validation"]["changed"], true, "a real edit is reviewed: {reply}");
+        let checked = reply["form_validation"]["revision"].as_u64().unwrap();
+        assert_eq!(checked, s.design_revision(), "the review names the revision the design still has");
+        let args = call(&s, checked);
+        let reply = s.execute("plugin.run", &args).unwrap();
+        assert!(reply.get("form_validation").is_none(), "reviewed once: {reply}");
     }
 
     #[test]
@@ -3209,6 +5415,43 @@ mod native {
         assert_eq!(s.execute("plugin.tools", &json!({})).unwrap()["tools"], json!([]));
     }
 
+    #[test]
+    fn a_named_refusal_distinguishes_an_approved_folder_outside_the_session_from_a_missing_grant() {
+        use solidcraft_io::vfs::{PathScope, scoped};
+
+        let f = Fixture::new("call $box");
+        std::fs::write(f.0.join("sample/plugin.wasm"), file_component(true)).unwrap();
+        let mut m = manifest();
+        m["runtime"]["permissions"] = json!({"files":[{"name":"project","read":true,"write":true}]});
+        std::fs::write(f.0.join("sample/plugin.json"), m.to_string()).unwrap();
+        let parent = f.0.join("projects");
+        let folder = parent.join("private-output");
+        std::fs::create_dir_all(&folder).unwrap();
+        let mut installer = Session::default();
+        installer.plugin_state.stored = Some(Default::default());
+        f.install(&mut installer, json!({"folders":[{"name":"project","path":folder,"read":true,"write":true}]}));
+
+        // A later agent session has to read the approval from the store.
+        let mut s = Session::default();
+        s.plugin_state.plugins_dir = installer.plugin_state.plugins_dir.clone();
+        s.plugin_state.stored = Some(Default::default());
+        let call = |s: &mut Session, scope| {
+            scoped(Some(scope), || {
+                let approval = s.execute("plugin.tools", &json!({"name":"sample.make"})).unwrap()["tools"][0]["approval"].clone();
+                s.execute("sample.make", &json!({"approval":approval}))
+            })
+        };
+        let target = folder.join("secret.txt");
+        let denied = call(&mut s, PathScope::default()).unwrap_err().to_string();
+        assert!(!target.exists());
+        assert!(denied.contains("this session"), "{denied}");
+        assert!(!denied.contains("private-output") && !denied.contains(tools::APPROVE), "{denied}");
+        assert!(structured_tool_error(&denied).is_none(), "{denied}");
+
+        call(&mut s, PathScope::new([parent])).unwrap();
+        assert_eq!(std::fs::read(target).unwrap(), b"changed");
+    }
+
     /// Called by name, a refusal says which grant the plugin lacks and how to approve it, or
     /// which host import a read entry was refused; nothing waits for a dialog.
     #[test]
@@ -3307,6 +5550,7 @@ fn evaluated_mesh_transfer_refuses_an_oversized_input_without_truncation() {
                 triangles: (0..2731).flat_map(|i| [3 * i, 3 * i + 1, 3 * i + 2]).collect(),
                 color: None,
                 corner_normals: Default::default(),
+                fan_diagonals: Default::default(),
             }],
         },
         Some("Budget mesh"),
@@ -3342,6 +5586,7 @@ fn strip_of_unshared_triangles(triangles: u32, period: u32) -> Session {
                 triangles: (0..3 * triangles).collect(),
                 color: None,
                 corner_normals: Default::default(),
+                fan_diagonals: Default::default(),
             }],
         },
         Some("Strip mesh"),
@@ -3422,8 +5667,11 @@ fn evaluated_mesh_transfer_past_the_vertex_budget_after_sharing_is_refused() {
 fn host_resource_policy_is_exact_user_state_and_never_design_data() {
     let defaults = HostLimits::default();
     assert_eq!((defaults.max_fuel, defaults.max_memory_mib), (100_000_000_000, 128));
+    assert_eq!(serde_json::to_value(defaults).unwrap()["max_host_calls"], 256);
+    assert_eq!(serde_json::to_value(defaults).unwrap()["max_deadline_ms"], 30000);
     let request = Limits::default();
     assert_eq!((request.fuel, request.memory_mib, request.deadline_ms), (10_000_000, 64, 5000));
+    assert_eq!(serde_json::to_value(&request).unwrap()["host_calls"], 256);
     assert!(defaults.check(&request).is_ok());
     for limits in
         [HostLimits { max_fuel: 0, ..defaults }, HostLimits { max_memory_mib: 0, ..defaults }, HostLimits { max_memory_mib: 4097, ..defaults }]
@@ -3433,7 +5681,7 @@ fn host_resource_policy_is_exact_user_state_and_never_design_data() {
     let mut m = manifest();
     m["runtime"]["limits"] = json!({"fuel":u64::MAX,"memory_mib":4096,"deadline_ms":30000});
     assert!(parse_manifest(&serde_json::to_vec(&m).unwrap(), "sample").is_ok());
-    let policy = HostLimits { max_fuel: u64::MAX, max_memory_mib: 4096 };
+    let policy = HostLimits { max_fuel: u64::MAX, max_memory_mib: 4096, ..Default::default() };
     assert_eq!(serde_json::from_str::<HostLimits>(&serde_json::to_string(&policy).unwrap()).unwrap(), policy);
     let mut s = Session { plugin_limits: policy, ..Default::default() };
     assert_eq!(s.scratch().plugin_limits, policy);
@@ -3458,12 +5706,11 @@ fn command_effects_are_explicit_and_independent_of_undo() {
         forms: Vec::new(),
         form_source: None,
         messages: Vec::new(),
+        usage: None,
         user_data: None,
     };
     let catalog = host.command_catalog();
-    // `component.links` notes each linked file it looked at for the link-change events, so it is
-    // not a plain read.
-    for command in ["sketch.edit", "sketch.finish", "sketch.cancel", "solid.box", "sketch.export_dxf", "component.links"] {
+    for command in ["sketch.edit", "sketch.finish", "sketch.cancel", "solid.box", "sketch.export_dxf"] {
         assert_eq!(catalog.iter().find(|c| c.name == command).unwrap().effect, Effect::Edit, "{command}");
     }
     for command in [
@@ -3473,22 +5720,29 @@ fn command_effects_are_explicit_and_independent_of_undo() {
         "document.inspect",
         "timeline.inspect",
         "inspect.classify_points",
+        "inspect.distance_to_body",
         "inspect.measure",
         "sketch.inspect",
         "sketch.solve",
         "doc.info",
-        // Listings of the design that change nothing (#22038).
+        // Listings of the design that change nothing (#22038, #26186).
+        "component.links",
         "component.list",
         "component.metadata",
         "contact.list",
         "explode.list",
+        "expr.evaluate",
         "joint.list",
+        "model.threads",
         "motion.list",
         "note.list",
         "parameters.list",
+        // Reading the selection changes nothing (#34835).
+        "selection.get",
     ] {
         assert_eq!(catalog.iter().find(|c| c.name == command).unwrap().effect, Effect::Read, "{command}");
     }
+    assert_eq!(command_group("component.links"), Some("file"));
     // A read listener has no command-group grants. It can query exact geometry anyway.
     host.session.execute("solid.box", &json!({"length":2, "width":3, "height":4, "body_name":"Block"})).unwrap();
     host.session.plugin_state.listener_design = Some(Some(host.session.design_token()));
@@ -3498,6 +5752,8 @@ fn command_effects_are_explicit_and_independent_of_undo() {
     assert_eq!(queried["results"][0]["class"], "inside");
     assert_eq!(queried["results"][1]["class"], "on");
     assert_eq!(queried["results"][1]["normal"], json!([-1., 0., 0.]));
+    let distances = host.run_command("inspect.distance_to_body", &json!({"body":"Block", "points":[[0.5,1,1]]})).unwrap();
+    assert_eq!(distances["results"][0]["distance_mm"], -0.5);
     host.commit_transaction().unwrap();
     assert_eq!(host.session.doc, before);
     // A test-only command: its id goes through a variable so the icon audit, which reads command ids
@@ -3528,6 +5784,7 @@ fn granted_roots_allow_hidden_ancestors_but_exclude_hidden_descendants() {
         forms: Vec::new(),
         form_source: None,
         messages: Vec::new(),
+        usage: None,
         user_data: None,
     };
     solidcraft_io::vfs::scoped(None, || {
@@ -3566,6 +5823,7 @@ fn a_write_may_reach_a_missing_folder_exactly_when_its_nearest_existing_folder_i
         form_source: None,
         input_folders: Vec::new(),
         messages: Vec::new(),
+        usage: None,
         user_data: None,
     };
     solidcraft_io::vfs::scoped(Some(solidcraft_io::vfs::PathScope::new([root.clone()])), || {
@@ -3624,6 +5882,41 @@ mod importers {
         path.to_string_lossy().into_owned()
     }
 
+    /// An importer that logs a line and then panics or traps keeps that line, as a command does
+    /// (#26185).
+    #[test]
+    fn a_trapping_importer_keeps_the_lines_it_logged_before_it_stopped() {
+        let (mut s, root) = installed("logged-trap", &[("smp", &["smp"], false)]);
+        std::fs::write(root.join("plugins/smp/importer.wasm"), log_then_trap("importer", "import-file")).unwrap();
+        let path = put(&root, "part.smp", b"part");
+        let failure = s.execute("doc.open", &json!({"path": path})).unwrap_err().to_string();
+        assert!(failure.starts_with("Sample Importer") && failure.contains("part.smp"), "{failure}");
+        assert!(failure.contains("trap=UnreachableCodeReached"), "{failure}");
+        assert!(failure.contains("The last lines the plugin logged before it stopped:\nerror: LOGGED: about to stop"), "{failure}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Owner: opening a file the user picked is never stopped by an arbitrary limit. The fixture's
+    /// W works through about 100 million fuel, past the manifest's 50 million and its 1 ms, and
+    /// still opens, on a stopped clock (a test's) and on the running one (the app's).
+    #[test]
+    fn an_importer_opening_a_file_runs_past_its_manifests_fuel_and_time_limits() {
+        let (mut s, root) = installed("clock", &[("smp", &["smp"], false)]);
+        let mut m = importer_manifest("smp", &["smp"], false);
+        m["runtime"]["limits"] = json!({"fuel":50_000_000,"memory_mib":2,"deadline_ms":1,"stack_kib":16384});
+        std::fs::write(root.join("plugins/smp/plugin.json"), m.to_string()).unwrap();
+        let mut work = b"W".to_vec();
+        work.extend(design());
+        for stopped in [true, false] {
+            s.plugin_state.set_time_limit_clock_stopped(stopped);
+            let error = s.execute("doc.open", &json!({"path": put(&root, "work.smp", &work)})).unwrap_err();
+            // It ran to the end: what it wrote (a W before the design) is what SolidCraft refuses.
+            assert!(error.host_error().is_none_or(|e| !matches!(e, HostError::Exhausted { .. })), "{stopped}: {error}");
+            assert!(error.to_string().contains("a design SolidCraft can't read"), "{stopped}: {error}");
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn a_claimed_file_opens_as_a_new_unsaved_design_with_its_loss_report() {
         let (mut s, root) = installed("open", &[("smp", &["smp", "stl"], false)]);
@@ -3680,7 +5973,44 @@ mod importers {
         assert!(refused.contains("configuration"), "{refused}");
         let refused = s.execute("component.insert_design", &json!({"path": "part.sc", "options": {}})).unwrap_err().to_string();
         assert!(refused.contains("options"), "{refused}");
+        // An importer's file has no components of its own to keep: it comes in as one component.
+        assert!(s.doc.links[&comp].tree.is_none());
+        for keep in [json!({"path": file, "structure": true}), json!({"path": file, "flexible": true})] {
+            let refused = s.execute("component.insert_design", &keep).unwrap_err().to_string();
+            assert!(refused.contains("one component"), "{refused}");
+        }
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn insert_part_routes_an_importer_plugin_file_to_its_importer() {
+        let (mut s, root) = installed("insert-part-linked", &[("smp", &["smp"], false)]);
+        let file = put(&root, "bracket.smp", &design());
+        let direct = s.execute("component.insert_design", &json!({"path": file})).unwrap();
+        let params = json!({"path": file, "format": "smp.convert", "options": {}, "name": "Part", "translate": [1, 2, 3]});
+        assert!(crate::cmd::runs_plugin_importer(&s, "file.insert_step", &params));
+        let part = s.execute("file.insert_step", &params).unwrap();
+        assert_eq!(part["bodies"].as_array().map(Vec::len), Some(1));
+        assert_eq!(part["bodies"].as_array().map(Vec::len), direct["bodies"].as_array().map(Vec::len));
+        let component = part["component"].as_u64().unwrap();
+        assert_eq!(s.doc.links[&component].importer.as_ref().unwrap().format, "smp.convert");
+        for extra in [json!({"body_index": 0}), json!({"up": "z"}), json!({"link": false})] {
+            let mut params = json!({"path": file});
+            params.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            let error = s.execute("file.insert_step", &params).unwrap_err().to_string();
+            assert!(error.contains("importer files"), "{error}");
+        }
+        let error = s.execute("file.insert_step", &json!({"path": root.join("unknown.unclaimed")})).unwrap_err().to_string();
+        assert!(error.contains("No installed importer plugin reads .unclaimed files"), "{error}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn insert_part_without_an_importer_explains_how_to_install_one() {
+        let mut s = Session::default();
+        let error = s.execute("file.insert_step", &json!({"path": "part.unclaimed"})).unwrap_err().to_string();
+        assert!(error.contains("No installed importer plugin reads .unclaimed files"), "{error}");
+        assert!(error.contains("Workshop") && error.contains("Insert Part or Insert Design"), "{error}");
     }
 
     /// A design's file bytes with a box of the given size: what the fixture hands back.
@@ -3729,6 +6059,67 @@ mod importers {
         let refused = s.execute("component.update_links", &json!({"component": comp})).unwrap_err().to_string();
         assert!(refused.contains("Sample Importer"), "{refused}");
         assert!((total_volume(&mut s) - 1000.0).abs() < 1e-6);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A design's file bytes whose fillet `Round` fails once `broken` suppresses the cut it rounds;
+    /// `Block` and `Extra` (its height `extra`) survive.
+    fn filleted_design(extra: f64, broken: bool) -> Vec<u8> {
+        let mut made = Session::new(solidcraft_doc::Document::new("Bracket"));
+        for (command, params) in [
+            ("solid.box", json!({"length": 20, "width": 20, "height": 20, "name": "Block"})),
+            ("solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [0, 0, 15], "operation": "cut", "name": "Pocket"})),
+            ("solid.fillet", json!({"edges": [[2.5, 5, 15]], "radius": 1, "name": "Round"})),
+            ("solid.box", json!({"length": 10, "width": 10, "height": extra, "corner": [40, 0, 0], "operation": "new", "name": "Extra"})),
+        ] {
+            made.execute(command, &params).unwrap();
+        }
+        if broken {
+            made.execute("timeline.suppress", &json!({"feature": "Pocket", "suppressed": true})).unwrap();
+        }
+        assert_eq!(made.model.results.iter().any(|r| r.error.is_some()), broken);
+        solidcraft_io::write_design(&made.doc).unwrap()
+    }
+
+    /// `allow_failing_features` on an importer's link: the opted-in update takes the surviving
+    /// bodies, and neither its read nor the file's digest lets a later default update take them
+    /// unasked, nor keep them once the file is fixed (#31862).
+    #[test]
+    fn update_links_refuses_an_importers_failing_design_again_after_allowing_it() {
+        let (mut s, root) = installed("allow-failing", &[("smp", &["smp"], false)]);
+        let inserted = filleted_design(10.0, false);
+        let file = put(&root, "bracket.smp", &inserted);
+        let comp = s.execute("component.insert_design", &json!({"path": file})).unwrap()["component"].as_u64().unwrap();
+        let healthy = total_volume(&mut s);
+        assert!(healthy > 8800.0 && healthy < 9000.0, "{healthy}");
+        let changed = |s: &mut Session| s.execute("component.links", &json!({})).unwrap()["links"][0]["changed"].clone();
+        let warned = |reply: &Value| reply["warnings"].as_array().unwrap().iter().any(|w| w.as_str().is_some_and(|w| w.contains("`Round`")));
+        std::fs::write(&file, filleted_design(15.0, true)).unwrap();
+        let refused = s.execute("component.update_links", &json!({"component": comp})).unwrap_err().to_string();
+        assert!(refused.contains("fix it before linking it"), "{refused}");
+        let allowed = s.execute("component.update_links", &json!({"component": comp, "allow_failing_features": true})).unwrap();
+        assert_eq!(allowed["updated"].as_array().map(Vec::len), Some(1), "{allowed}");
+        assert!(warned(&allowed), "{allowed}");
+        assert!((total_volume(&mut s) - 9500.0).abs() < 1e-6, "{}", total_volume(&mut s));
+        // The link keeps no digest of a file it read with a failing feature: whether the file
+        // changed since is not known.
+        assert_eq!(s.doc.links[&comp].file_sha256, None);
+        assert_eq!(changed(&mut s), Value::Null);
+        let again = s.execute("component.update_links", &json!({"component": comp})).unwrap_err().to_string();
+        assert!(again.contains("fix it before linking it"), "a default update after an opted-in one: {again}");
+        let batch = s.execute("component.update_links", &json!({})).unwrap_err().to_string();
+        assert!(batch.contains("fix it before linking it"), "{batch}");
+        assert!((total_volume(&mut s) - 9500.0).abs() < 1e-6, "the refused update keeps the bodies");
+        let reread = s.execute("component.update_links", &json!({"component": comp, "allow_failing_features": true})).unwrap();
+        assert_eq!(reread["failed"], json!([]), "{reread}");
+        assert!(warned(&reread), "{reread}");
+        // Fixed (back to the very bytes it was inserted from), the design updates by default and
+        // the link takes the file's digest again.
+        std::fs::write(&file, &inserted).unwrap();
+        let fixed = s.execute("component.update_links", &json!({"component": comp})).unwrap();
+        assert_eq!(fixed["updated"].as_array().map(Vec::len), Some(1), "{fixed}");
+        assert!((total_volume(&mut s) - healthy).abs() < 1e-6, "{}", total_volume(&mut s));
+        assert_eq!(s.doc.links[&comp].file_sha256, Some(solidcraft_doc::DesignLink::file_digest(&inserted)));
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -3864,6 +6255,78 @@ mod importers {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    /// #32000: selecting an importer's file again allows Update Links to read
+    /// that file in this session, even if the insertion only adds a placement.
+    #[test]
+    fn reusing_an_importer_link_remembers_only_the_selected_file() {
+        let (mut s, root) = installed("reuse-consent", &[("smp", &["smp"], false)]);
+        let file = put(&root, "bracket.smp", &sized_design(10.0));
+        let other = put(&root, "other.smp", &sized_design(20.0));
+        let insert = "component.insert_design";
+        let comp = s.execute(insert, &json!({"path": file})).unwrap()["component"].as_u64().unwrap();
+        let sibling = s.execute(insert, &json!({"path": other})).unwrap()["component"].as_u64().unwrap();
+        // As after reopening the design, neither file has been selected in this session.
+        s.plugin_state.linked_files.clear();
+        assert!(s.execute(insert, &json!({"path": file, "reuse": true, "parent": comp})).is_err());
+        assert!(s.plugin_state.linked_files.is_empty(), "a refused placement grants nothing");
+        let alternate = root.join("files/Bracket.smp");
+        for path in [std::path::Path::new(&file), alternate.as_path()] {
+            if !path.exists() {
+                continue; // Only case-insensitive file systems accept both spellings.
+            }
+            s.plugin_state.linked_files.clear();
+            let reused = s.execute(insert, &json!({"path": path, "reuse": true})).unwrap();
+            assert_eq!(reused["component"], comp, "{reused}");
+            assert_eq!(s.plugin_state.linked_files.len(), 1);
+            s.execute("component.update_links", &json!({"component": comp})).unwrap();
+        }
+        std::fs::write(&file, sized_design(30.0)).unwrap();
+        let updated = s.execute("component.update_links", &json!({"component": comp})).unwrap();
+        assert_eq!(updated["updated"].as_array().map(Vec::len), Some(1), "{updated}");
+        let refused = s.execute("component.update_links", &json!({"component": sibling})).unwrap_err().to_string();
+        assert!(refused.contains("outside the design's folder"), "{refused}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// An Insert Design refused once it has run (a virtual component holds nothing, which is
+    /// checked after the command) leaves Update Links no permission for the file it named, whether
+    /// it reused a link or read the file for a new one; what was allowed before stays allowed.
+    #[test]
+    fn an_insert_refused_after_it_ran_allows_update_links_nothing() {
+        let (mut s, root) = installed("refused-consent", &[("smp", &["smp"], false)]);
+        let file = put(&root, "bracket.smp", &sized_design(10.0));
+        let other = put(&root, "other.smp", &sized_design(20.0));
+        let insert = "component.insert_design";
+        let comp = s.execute(insert, &json!({"path": file})).unwrap()["component"].as_u64().unwrap();
+        s.execute("component.create", &json!({"name": "Tape", "virtual": true})).unwrap();
+        // As after reopening the design, no file has been selected in this session.
+        s.plugin_state.linked_files.clear();
+        let design = s.doc.to_json();
+        let mut granted = Vec::new();
+        for refused in [json!({"path": file, "reuse": true, "parent": "Tape"}), json!({"path": other, "parent": "Tape"})] {
+            let why = s.execute(insert, &refused).unwrap_err().to_string();
+            assert!(why.contains("virtual component"), "{refused}: {why}");
+            assert_eq!(s.doc.to_json(), design, "{refused}");
+            granted.push(std::mem::take(&mut s.plugin_state.linked_files).len());
+        }
+        assert_eq!(granted, [0, 0], "files allowed by the refused reuse and by the refused new link");
+        std::fs::write(&file, sized_design(30.0)).unwrap();
+        for refused in [json!({"path": file, "reuse": true, "parent": "Tape"}), json!({"path": other, "parent": "Tape"})] {
+            s.execute(insert, &refused).unwrap_err();
+            let again = s.execute("component.update_links", &json!({"component": comp})).unwrap_err().to_string();
+            assert!(again.contains("outside the design's folder"), "{refused}: {again}");
+        }
+        // A file selected by an insert that went through stays allowed when a later one is refused.
+        s.execute(insert, &json!({"path": file, "reuse": true})).unwrap();
+        let allowed = s.plugin_state.linked_files.clone();
+        assert_eq!(allowed.len(), 1);
+        s.execute(insert, &json!({"path": other, "parent": "Tape"})).unwrap_err();
+        assert_eq!(s.plugin_state.linked_files, allowed);
+        let updated = s.execute("component.update_links", &json!({"component": comp})).unwrap();
+        assert_eq!(updated["updated"].as_array().map(Vec::len), Some(1), "{updated}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     /// A design that came from elsewhere may name any file: an importer's link outside the design's
     /// folder is not read, not even hashed, and no plugin runs, until its folder is allowed.
     #[test]
@@ -3893,6 +6356,48 @@ mod importers {
         assert_eq!(s.execute("component.links", &json!({})).unwrap()["links"][0]["changed"], true);
         s.execute("component.update_links", &json!({"component": comp})).unwrap();
         assert!((total_volume(&mut s) - 3000.0).abs() < 1e-6);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A nested importer link inside a linked subassembly follows the same consent rule, judged
+    /// against the open design's folder rather than the subassembly's: outside the open design's
+    /// folder and not yet allowed, Update Links does not hash it or warn about it; once its
+    /// folder is allowed, Update Links reports that the subassembly holds older bodies of it.
+    #[test]
+    fn a_nested_importers_file_outside_the_open_designs_folder_waits_for_its_folder_to_be_allowed() {
+        let (mut sub, root) = installed("consent-nested", &[("smp", &["smp"], false)]);
+        let file = put(&root, "bracket.smp", &sized_design(10.0));
+        sub.execute("component.insert_design", &json!({"path": file})).unwrap();
+        let sub_dir = root.join("sub");
+        let host_dir = root.join("host");
+        std::fs::create_dir_all(&sub_dir).unwrap();
+        std::fs::create_dir_all(&host_dir).unwrap();
+        let sub_path = sub_dir.join("sub.sc");
+        sub.execute("file.save", &json!({"path": sub_path})).unwrap();
+
+        let mut host = Session { path: Some(host_dir.join("host.sc").to_string_lossy().into_owned()), ..Session::default() };
+        host.execute("component.insert_design", &json!({"path": sub_path})).unwrap();
+        // As a design opened later: this session did not name the nested importer file.
+        host.plugin_state.linked_files.clear();
+        // Modify the nested importer file after the subassembly was saved.
+        std::fs::write(&file, sized_design(30.0)).unwrap();
+
+        let refused = host.execute("component.update_links", &json!({})).unwrap();
+        let warnings: Vec<&str> = refused["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+        assert!(
+            !warnings.iter().any(|w| w.contains("holds older bodies")),
+            "unconsented nested importer link must not be hashed or warned about: {refused}"
+        );
+
+        // Once the open design allows the importer's folder, Update Links detects the stale file.
+        host.plugin_state.link_folders.push(root.join("files"));
+        let allowed = host.execute("component.update_links", &json!({})).unwrap();
+        let warnings: Vec<&str> = allowed["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+        assert!(
+            warnings.iter().any(|w| w.contains("holds older bodies") && w.contains("bracket.smp")),
+            "allowed nested importer link must be reported stale: {allowed}"
+        );
+
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -3975,7 +6480,7 @@ mod importers {
         let mut manifest = importer_manifest("smp", &["smp"], false);
         manifest["capabilities"] = if capability { json!(["formats@0.2", "user-storage@0.1"]) } else { json!(["formats@0.2"]) };
         std::fs::write(root.join("plugins/smp/plugin.json"), manifest.to_string()).unwrap();
-        let fixture = include_str!("../../../craft-plugin-wasm/src/importer_storage_fixture.wat");
+        let fixture = craft_plugin_wasm::IMPORTER_STORAGE_FIXTURE;
         std::fs::write(root.join("plugins/smp/importer.wasm"), wat::parse_str(fixture.replace("__CODE__", code)).unwrap()).unwrap();
         s.plugin_state.user.user_settings_dir = Some(root.join("settings"));
         (s, root)
@@ -4171,7 +6676,9 @@ mod importers {
         let file = put(&root, "bracket.smp", &design());
         let importer = importer_for(&s, &file, None).unwrap().unwrap();
         let params = json!({"library":library});
-        assert!(import_file(&mut s, &importer, &file, &params).is_err());
+        let refused = s.execute("file.import", &json!({"path": file, "options": params})).unwrap_err();
+        assert!(matches!(refused.host_error(), Some(HostError::PermissionDenied { .. })), "{refused}");
+        assert!(refused.to_string().contains("the option library needs read approval for its folder"), "{refused}");
         s.plugin_state.user.dialog_folders = Some(folders::DialogFolders {
             plugin: "smp".into(),
             approval: package.approval,
@@ -4378,6 +6885,27 @@ mod importers {
     }
 
     #[test]
+    fn importer_deadline_keeps_its_existing_ceiling_and_can_be_raised() {
+        let (mut s, root) = installed("deadline-ceiling", &[("smp", &["smp"], false)]);
+        let path = root.join("plugins/smp");
+        let mut m = importer_manifest("smp", &["smp"], false);
+        m["runtime"]["limits"]["deadline_ms"] = json!(600000);
+        std::fs::write(path.join("plugin.json"), m.to_string()).unwrap();
+        assert_eq!(s.execute("plugin.inspect", &json!({"path":path})).unwrap()["within_host_limits"], true);
+        assert_eq!(s.execute("plugin.check", &json!({"path":path})).unwrap()["ok"], true);
+        assert!(s.execute("file.import", &json!({"path":put(&root,"legacy.smp",&design())})).is_ok());
+
+        m["runtime"]["limits"]["deadline_ms"] = json!(800000);
+        std::fs::write(path.join("plugin.json"), m.to_string()).unwrap();
+        let error = s.execute("file.import", &json!({"path":put(&root,"larger.smp",&design())})).unwrap_err();
+        assert_eq!(error.host_error(), Some(&HostError::OverCeiling { limit: "deadline_ms".into(), requested: 800000, allowed: 600000 }));
+        s.plugin_limits = serde_json::from_value(json!({"max_deadline_ms":800000})).unwrap();
+        assert_eq!(s.execute("plugin.inspect", &json!({"path":path})).unwrap()["within_host_limits"], true);
+        assert!(s.execute("file.import", &json!({"path":put(&root,"approved.smp",&design())})).is_ok());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn an_import_failure_names_the_plugin_and_the_file_and_says_not_supported_plainly() {
         let (mut s, root) = installed("errors", &[("smp", &["smp"], false)]);
         // A valid file the importer does not convert: "does not support", not "invalid".
@@ -4397,14 +6925,8 @@ mod importers {
             error.to_string(),
             "Sample Importer could not open big.smp: it asks for 2048 MiB of memory, and plugins may use 128 MiB. Install the plugin again and allow its memory request, or raise Max plugin memory (MiB) in Preferences › Plugins (in solidcraft-cli, max_memory_mib in the --plugin-limits file)."
         );
-        // The time limit, in seconds.
-        m["runtime"]["limits"] = json!({"fuel":100_000_000_000_u64,"memory_mib":2,"deadline_ms":50,"stack_kib":16384});
-        std::fs::write(&path, m.to_string()).unwrap();
-        let error = s.execute("doc.open", &json!({"path": put(&root, "slow.smp", b"L")})).unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "Sample Importer could not open slow.smp: it ran longer than its time limit of 0.05 s and was stopped. Ask its author to raise its time limit."
-        );
+        // Opening a file has no time limit (Cancel stops it), so there is no time-limit message to
+        // check here: see an_importer_opening_a_file_runs_past_its_manifests_fuel_and_time_limits.
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -4539,7 +7061,7 @@ mod exporters {
         let slot = |name: &str, extension: &str| json!({"name":name,"kind":"exporter","extensions":[extension]});
         json!({"id":"smp","name":"Sample Exporter","version":"1","capabilities":["formats@0.1"],"runtime":{
             "module":"exporter.wasm","commands":commands,
-            "entries":[slot("copy","smp"),slot("error","bad"),slot("trap","bad"),slot("loop","bad"),slot("write","bad")],
+            "entries":[slot("copy","smp"),json!({"name":"zip","kind":"exporter","extensions":["bundle"],"output":"files"}),slot("error","bad"),slot("trap","bad"),slot("loop","bad"),slot("write","bad")],
             "limits":{"fuel":10_000_000,"memory_mib":2,"deadline_ms":5000}}})
     }
     struct Fixture(std::path::PathBuf);
@@ -4622,6 +7144,136 @@ mod exporters {
     }
 
     #[test]
+    fn a_files_export_slot_writes_a_folder_or_the_original_zip_and_lists_files() {
+        let (mut s, root) = installed("multi-file");
+        let before = s.doc.to_json();
+        let listed = s.execute("plugin.list", &json!({})).unwrap();
+        let slot = listed["exporters"].as_array().unwrap().iter().find(|e| e["id"] == "smp.zip").unwrap();
+        assert_eq!(slot["output"], "files");
+        let tools = s.execute("plugin.tools", &json!({"name":"smp.zip"})).unwrap();
+        assert!(tools["tools"][0]["input_schema"]["properties"]["path"]["description"].as_str().unwrap().contains("destination folder"));
+        let schema = &tools["tools"][0]["input_schema"];
+        assert_eq!(schema["properties"]["overwrite"]["type"], "boolean", "a tool call can replace an earlier export's files");
+        assert_eq!(schema["additionalProperties"], false);
+        let reply = s.execute("file.export", &json!({"path":at(&root,"sheets"),"format":"smp.zip"})).unwrap();
+        let destination = std::path::PathBuf::from(at(&root, "sheets"));
+        assert_eq!(reply["files"], json!([destination.join("parts/side.dxf").to_string_lossy(), destination.join("cutlist.csv").to_string_lossy(),]));
+        assert_eq!(std::fs::read(at(&root, "sheets/parts/side.dxf")).unwrap(), b"side");
+        assert_eq!(std::fs::read(at(&root, "sheets/cutlist.csv")).unwrap(), b"part,count\nside,1\n");
+        let reply = s.execute("file.export", &json!({"path":at(&root,"sheets.ZIP"),"format":"smp.zip"})).unwrap();
+        assert_eq!(reply["files"], json!([at(&root, "sheets.ZIP")]));
+        let zip = std::fs::read(at(&root, "sheets.ZIP")).unwrap();
+        assert!(zip.starts_with(b"PK\x03\x04"));
+        let payload = include_str!("exporter_fixture.wat").lines().find(|line| line.ends_with(";; archive payload")).unwrap();
+        let encoded = payload.split('"').nth(1).unwrap();
+        let original: Vec<u8> = encoded.split('\\').filter(|s| !s.is_empty()).map(|s| u8::from_str_radix(s, 16).unwrap()).collect();
+        assert_eq!(zip, original, "a zip target keeps the plugin's archive byte for byte");
+        let unpacked = solidcraft_io::safe_zip::read(
+            &zip,
+            solidcraft_io::safe_zip::Limits { max_entries: 10_000, max_entry_bytes: 256 << 20, max_total_bytes: 256 << 20 },
+        )
+        .unwrap();
+        assert_eq!(unpacked.len(), 2);
+        assert_eq!(s.doc.to_json(), before);
+        assert_eq!(files(&root), ["sheets", "sheets.ZIP"]);
+        // A folder that already exists receives the files, even when its name ends with .zip.
+        std::fs::create_dir(at(&root, "folder.zip")).unwrap();
+        let reply = s.execute("file.export", &json!({"path":at(&root,"folder.zip"),"format":"smp.zip"})).unwrap();
+        assert_eq!(reply["files"].as_array().unwrap().len(), 2);
+        assert_eq!(std::fs::read(at(&root, "folder.zip/parts/side.dxf")).unwrap(), b"side");
+    }
+
+    fn install_archive(root: &Path, bytes: &[u8]) {
+        let source = include_str!("exporter_fixture.wat");
+        let escaped: String = bytes.iter().map(|b| format!("\\{b:02x}")).collect();
+        let source = source
+            .lines()
+            .map(|line| {
+                if line.ends_with(";; archive payload") {
+                    format!("    (data (i32.const 4096) \"{escaped}\") ;; archive payload")
+                } else if line.ends_with(";; archive length") {
+                    format!("        i32.const {} ;; archive length", bytes.len())
+                } else {
+                    line.to_string()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let (package, version) = API.split_once('@').unwrap();
+        let source = source
+            .replace("__PACKAGE__", package)
+            .replace("__VERSION__", version)
+            .replace("(memory (;0;) 4)", "(memory (;0;) 64)")
+            .replace("i32.const 8192", "i32.const 2097152");
+        std::fs::write(root.join("plugins/smp/exporter.wasm"), wat::parse_str(source).unwrap()).unwrap();
+        let mut manifest = exporter_manifest(json!(["document.inspect"]));
+        manifest["runtime"]["limits"]["memory_mib"] = json!(8);
+        std::fs::write(root.join("plugins/smp/plugin.json"), manifest.to_string()).unwrap();
+    }
+
+    #[test]
+    fn hostile_export_archives_return_typed_errors_and_write_nothing() {
+        let (mut s, root) = installed("hostile-archives");
+        let zip = |files: &[(&str, &[u8])]| solidcraft_io::safe_zip::write(files).unwrap();
+        let mut archives = vec![b"not a zip".to_vec()];
+        for path in ["../escape", "/absolute", "C:/drive", "a\\b", "nested/../../escape"] {
+            archives.push(zip(&[(path, b"bad")]));
+        }
+        archives.push(zip(&[("Side.dxf", b"a"), ("side.dxf", b"b")]));
+        archives.push(zip(&[("part", b"a"), ("part/side.dxf", b"b")]));
+        let mut link = zip(&[("link", b"elsewhere")]);
+        let central = link.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
+        link[central + 5] = 3; // Unix creator, with a symlink's type bits.
+        link[central + 38..central + 42].copy_from_slice(&(0o120777u32 << 16).to_le_bytes());
+        archives.push(link);
+        for bytes in archives {
+            install_archive(&root, &bytes);
+            for target in ["sheets", "sheets.zip"] {
+                let failure = s.execute("file.export", &json!({"path":at(&root,target),"format":"smp.zip"})).unwrap_err();
+                assert!(matches!(failure, EngineError::PluginFailed(ref f) if matches!(f.error, HostError::InvalidInput { .. })), "{failure:?}");
+                assert!(files(&root).is_empty());
+            }
+        }
+        let names: Vec<String> = (0..10_001).map(|i| format!("part{i}")).collect();
+        let entries: Vec<(&str, &[u8])> = names.iter().map(|name| (name.as_str(), &b""[..])).collect();
+        let many = zip(&entries);
+        let mut oversized = zip(&[("part", b"x")]);
+        let central = oversized.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
+        oversized[central + 24..central + 28].copy_from_slice(&((256u32 << 20) + 1).to_le_bytes());
+        let mut total = zip(&[("part1", b"x"), ("part2", b"x")]);
+        let headers: Vec<usize> = total.windows(4).enumerate().filter_map(|(i, w)| (w == b"PK\x01\x02").then_some(i)).collect();
+        for central in headers {
+            total[central + 24..central + 28].copy_from_slice(&((128u32 << 20) + 1).to_le_bytes());
+        }
+        for bytes in [many, oversized, total] {
+            install_archive(&root, &bytes);
+            for target in ["sheets", "sheets.zip"] {
+                let failure = s.execute("file.export", &json!({"path":at(&root,target),"format":"smp.zip"})).unwrap_err();
+                assert!(matches!(failure, EngineError::PluginFailed(ref f) if matches!(f.error, HostError::LimitExceeded { .. })), "{failure:?}");
+                assert!(files(&root).is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn a_files_export_refuses_existing_files_unless_overwrite_is_requested() {
+        let (mut s, root) = installed("multi-overwrite");
+        std::fs::create_dir_all(at(&root, "sheets/parts")).unwrap();
+        std::fs::write(at(&root, "sheets/parts/side.dxf"), b"old").unwrap();
+        std::fs::write(at(&root, "sheets/keep.txt"), b"keep").unwrap();
+        let params = json!({"path":at(&root,"sheets"),"format":"smp.zip"});
+        assert!(s.execute("file.export", &params).is_err());
+        assert_eq!(std::fs::read(at(&root, "sheets/parts/side.dxf")).unwrap(), b"old");
+        assert!(!Path::new(&at(&root, "sheets/cutlist.csv")).exists());
+        let mut params = params;
+        params["overwrite"] = json!(true);
+        s.execute("file.export", &params).unwrap();
+        assert_eq!(std::fs::read(at(&root, "sheets/parts/side.dxf")).unwrap(), b"side");
+        assert_eq!(std::fs::read(at(&root, "sheets/keep.txt")).unwrap(), b"keep");
+        assert_eq!(files(&root), ["sheets"]);
+    }
+
+    #[test]
     fn an_export_slot_writes_what_it_read_of_the_design_and_changes_nothing() {
         let (mut s, root) = installed("round-trip");
         let listed = s.execute("plugin.list", &json!({})).unwrap();
@@ -4663,6 +7315,12 @@ mod exporters {
             let e = s.execute("file.export", &p).unwrap_err().to_string();
             assert!(e.contains("own formats"), "{p}: {e}");
         }
+        // The flat-face mode is SolidCraft's mesh control too: refused, not dropped (#24520).
+        let e = s.execute("file.export", &json!({"path": at(&root, "c.smp"), "flat_faces": "compact"})).unwrap_err().to_string();
+        assert!(e.contains("`flat_faces` is for SolidCraft's own formats"), "{e}");
+        // So is the curved-face mode (#25950): refused, not dropped; absent or null is accepted.
+        let e = s.execute("file.export", &json!({"path": at(&root, "c.smp"), "curved_faces": "chord"})).unwrap_err().to_string();
+        assert!(e.contains("`curved_faces` is for SolidCraft's own formats"), "{e}");
         assert_eq!(files(&root), ["bracket.smp", "copy.json", "own.json"]);
         // A disabled plugin writes nothing.
         s.disabled_plugins.insert("smp".into());
@@ -4732,7 +7390,8 @@ mod exporters {
                 assert!(failure.contains(says), "{slot}: {failure}");
                 assert!(failure.starts_with(&format!("Sample Exporter could not export {name}:")), "{failure}");
                 if slot == "loop" {
-                    assert!(failure.contains("Ask its author to raise its fuel limit."), "{failure}");
+                    assert!(failure.contains("runtime.limits"), "{failure}");
+                    assert!(!failure.contains("Preferences"), "{failure}");
                 }
             }
         }
@@ -4740,6 +7399,19 @@ mod exporters {
         assert_eq!(files(&root), ["keep.bad"], "no new file and no partial or temporary file");
         // The next export gets a fresh instance.
         assert!(s.execute("file.export", &json!({"path": at(&root, "after.smp")})).is_ok());
+    }
+
+    /// An exporter that logs a line and then panics or traps keeps that line, as a command does
+    /// (#26185), and still writes nothing.
+    #[test]
+    fn a_trapping_exporter_keeps_the_lines_it_logged_before_it_stopped() {
+        let (mut s, root) = installed("logged-trap");
+        std::fs::write(root.join("plugins/smp/exporter.wasm"), log_then_trap("formats-provider", "export-file")).unwrap();
+        let failure = s.execute("file.export", &json!({"path": at(&root, "part.smp")})).unwrap_err().to_string();
+        assert!(failure.starts_with("Sample Exporter could not export part.smp:"), "{failure}");
+        assert!(failure.contains("trap=UnreachableCodeReached"), "{failure}");
+        assert!(failure.contains("The last lines the plugin logged before it stopped:\nerror: LOGGED: about to stop"), "{failure}");
+        assert!(files(&root).is_empty(), "{:?}", files(&root));
     }
 
     #[test]
@@ -4786,6 +7458,54 @@ mod install_zip {
         m["version"] = json!(version);
         zip(&[("gears-0.1.0/plugin.json", &serde_json::to_vec(&m).unwrap()[..]), ("gears-0.1.0/plugin.wasm", b"\0asm"), ("__MACOSX/._x", b"")])
     }
+    /// #29468: a file over the 80 MiB a package may be is first told whether it is a plugin
+    /// package at all, from the `.zip`'s list of entries, without reading it whole. A large `.zip`
+    /// with no plugin.json, as an app's download is, and a file that is not a `.zip` are "not a
+    /// SolidCraft plugin package"; only a package with a plugin.json is "too large". Install and
+    /// Check give the same answer.
+    #[test]
+    fn an_oversized_file_says_whether_it_is_a_plugin_package() {
+        use std::io::Write as _;
+        let root = solidcraft_io::vfs::temp_dir().join(format!("solidcraft-plugin-oversized-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let mut s = Session::default();
+        s.plugin_state.plugins_dir = Some(root.join("plugins"));
+        let limit = crate::plugin::install::MAX_ZIP_BYTES;
+        // An app's .zip: one stored entry just past the limit, and no plugin.json.
+        let app = root.join("SolidCraft-app.zip");
+        {
+            let mut zip = zip::ZipWriter::new(std::fs::File::create(&app).unwrap());
+            let stored = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+            zip.start_file("SolidCraft/solidcraft.bin", stored).unwrap();
+            let chunk = vec![0u8; 1 << 20];
+            for _ in 0..=(limit >> 20) {
+                zip.write_all(&chunk).unwrap();
+            }
+            zip.finish().unwrap();
+        }
+        // Not a .zip at all: zeros past the limit (sparse where the file system allows).
+        let data = root.join("data.zip");
+        std::fs::File::create(&data).unwrap().set_len(limit as u64 + 1).unwrap();
+        for (path, says) in [(&app, "the .zip has no plugin.json"), (&data, "it is not a .zip file")] {
+            let path = path.to_string_lossy();
+            let expected = format!("{path} is not a SolidCraft plugin package: {says}");
+            let installed = s.execute("plugin.install", &json!({"path": path})).unwrap_err().to_string();
+            assert!(installed.contains(&expected), "{installed}");
+            assert!(!installed.contains("too large"), "{installed}");
+            let checked = s.execute("plugin.check", &json!({"path": path})).unwrap();
+            assert_eq!(checked["problems"][0]["problem"], expected, "{checked}");
+        }
+        assert!(!root.join("plugins").exists(), "nothing was installed");
+        // A package with a plugin.json is told its size against the limit.
+        let package = root.join("gears.zip");
+        std::fs::write(&package, zip(&[("gears/plugin.json", &manifest_bytes("gears", json!(["commands@0.1"]))[..])])).unwrap();
+        let path = package.to_string_lossy();
+        let message = crate::plugin::install::oversized(&path, limit as u64 + 1);
+        assert_eq!(message, format!("{path} is too large for a plugin package: 81 MiB, where a package may be at most 80 MiB"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     #[test]
     fn uninstall_keeps_user_data_unless_explicitly_removed() {
         let (mut s, root) = session("user-data-removal");
@@ -4891,6 +7611,351 @@ mod install_zip {
         assert_eq!(folder_warnings.len(), 2);
         assert!(folder_warnings.iter().all(|p| p["severity"] == "warning"));
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg_attr(feature = "mas", allow(dead_code))] // only the URL install tests use it, and the store build leaves them out
+    fn release_metadata(archive: &[u8]) -> Value {
+        use sha2::Digest;
+        json!({
+            "tag_name":"v0.1.0", "draft":false, "prerelease":false,
+            "assets":[{"name":"gears.zip",
+                "browser_download_url":"https://github.com/maker/gears/releases/download/v0.1.0/gears.zip",
+                "digest":format!("sha256:{:x}", sha2::Sha256::digest(archive))}]
+        })
+    }
+
+    #[cfg_attr(feature = "mas", allow(dead_code))] // only the URL install tests use it, and the store build leaves them out
+    fn stub_fetch(s: &mut Session, metadata: Value, archive: Vec<u8>) -> std::sync::Arc<std::sync::atomic::AtomicUsize> {
+        stub_host(
+            s,
+            "https://api.github.com/repos/maker/gears/releases/latest",
+            "https://github.com/maker/gears/releases/download/v0.1.0/gears.zip",
+            metadata,
+            archive,
+        )
+    }
+
+    /// Recorded answers: the release API at `api` says `metadata`, and the one asset is at `asset`.
+    #[cfg_attr(feature = "mas", allow(dead_code))] // only the URL install tests use it, and the store build leaves them out
+    fn stub_host(
+        s: &mut Session,
+        api: &'static str,
+        asset: &'static str,
+        metadata: Value,
+        archive: Vec<u8>,
+    ) -> std::sync::Arc<std::sync::atomic::AtomicUsize> {
+        use crate::plugin::github::{Client, FetchError};
+        let downloads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let download_count = downloads.clone();
+        s.plugin_state.http = Some(Client {
+            get: std::sync::Arc::new(move |url| {
+                assert_eq!(url, api);
+                Ok(serde_json::to_vec(&metadata).unwrap())
+            }),
+            download: std::sync::Arc::new(move |url, to, progress| {
+                download_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                assert_eq!(url, asset);
+                assert!(progress(archive.len() as u64, Some(archive.len() as u64)));
+                assert!(!progress(crate::plugin::install::MAX_ZIP_BYTES as u64 + 1, None));
+                std::fs::write(to, &archive).map_err(|e| FetchError::Failed(e.to_string()))
+            }),
+        });
+        downloads
+    }
+
+    #[test]
+    fn github_install_sources_accept_only_repository_and_release_urls() {
+        use crate::plugin::github::Source;
+        for (suffix, tag) in [
+            ("", None),
+            ("/", None),
+            (".git", None),
+            ("/releases/latest", None),
+            ("/releases/tag/v0.1.0", Some("v0.1.0")),
+            ("/tree/v0.1.0", Some("v0.1.0")),
+        ] {
+            let source = Source::parse(&format!("https://github.com/maker/gears{suffix}")).unwrap();
+            assert_eq!(source.repository, "maker/gears");
+            assert_eq!(source.tag.as_deref(), tag);
+            assert_eq!(
+                source.release_url(),
+                match tag {
+                    Some(tag) => format!("https://api.github.com/repos/maker/gears/releases/tags/{tag}"),
+                    None => "https://api.github.com/repos/maker/gears/releases/latest".into(),
+                }
+            );
+        }
+        let too_long = format!("https://github.com/maker/gears/tree/{}", "a".repeat(513));
+        for url in [
+            "http://github.com/maker/gears",
+            "https://example.com/maker/gears",
+            "ftp://github.com/maker/gears",
+            "git@github.com:maker/gears.git",
+            "https://github.com.evil.test/maker/gears",
+            "https://github.com@evil.test/maker/gears",
+            "https://user:secret@github.com/maker/gears",
+            "https://github.com:443/maker/gears",
+            "https://github.com/maker/gears?ref=main",
+            "https://github.com/maker/gears#readme",
+            "https://github.com/maker/gears/releases/tag/v0.1.0?download=1",
+            "https://github.com/maker/gears/tree/v0.1.0#file",
+            "https://github.com/maker/ge%61rs",
+            "https://github.com/maker/gears/tree/%2e%2e",
+            "https://github.com/maker/../gears",
+            "https://github.com/maker/gears/tree/..",
+            "https://github.com/maker/gears/tree/.",
+            "https://github.com/maker/gears/tree/v0.1.0/../../other",
+            "https://github.com/maker/gears\\other",
+            "https://github.com/maker",
+            "https://github.com//gears",
+            "maker",
+            "maker/gears@",
+            "maker/gears@../x",
+            "maker/ge ars",
+            "https://gitlab.com/maker",
+            "https://gitlab.com/maker/gears/-/blob/main/plugin.json",
+            "https://gitlab.com/maker/gears/-/releases/v1?download=1",
+            "https://codeberg.org/maker/gears/archive/main.zip",
+            "https://codeberg.org/maker/gears/releases/tag/..",
+            too_long.as_str(),
+        ] {
+            let error = Source::parse(url).unwrap_err();
+            assert!(
+                matches!(error, HostError::InvalidInput { field, reason }
+                if field == "url" && reason.contains("https://github.com/")),
+                "{url}"
+            );
+        }
+    }
+
+    #[test]
+    fn shorthand_and_github_urls_resolve_to_the_release_api() {
+        use crate::plugin::github::Source;
+        for (input, repository, tag, api) in [
+            ("maker/gears", "maker/gears", None, "https://api.github.com/repos/maker/gears/releases/latest"),
+            ("maker/gears@v0.1.0", "maker/gears", Some("v0.1.0"), "https://api.github.com/repos/maker/gears/releases/tags/v0.1.0"),
+            ("https://github.com/maker/gears.git", "maker/gears", None, "https://api.github.com/repos/maker/gears/releases/latest"),
+        ] {
+            let source = Source::parse(input).unwrap();
+            assert_eq!((source.repository.as_str(), source.tag.as_deref()), (repository, tag), "{input}");
+            assert_eq!(source.release_url(), api, "{input}");
+            assert_eq!(source.display(), format!("github.com/{repository}"));
+        }
+    }
+
+    // URL installs: every build but the Mac App Store one (`NETWORK_INSTALLS`).
+    #[test]
+    #[cfg(not(feature = "mas"))]
+    fn a_shorthand_with_a_ref_installs_that_githubs_tagged_release() {
+        let (mut s, root) = session("url-shorthand");
+        let archive = gears("0.1.0");
+        let _ = stub_host(
+            &mut s,
+            "https://api.github.com/repos/maker/gears/releases/tags/v0.1.0",
+            "https://github.com/maker/gears/releases/download/v0.1.0/gears.zip",
+            release_metadata(&archive),
+            archive,
+        );
+        let dry = s.execute("plugin.install", &json!({"url":"maker/gears@v0.1.0","dry_run":true})).unwrap();
+        assert_eq!((dry["source"].clone(), dry["repository"].clone()), (json!("github.com/maker/gears"), json!("maker/gears")));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    // URL installs: every build but the Mac App Store one (`NETWORK_INSTALLS`).
+    #[test]
+    #[cfg(not(feature = "mas"))]
+    fn install_url_refuses_unsupported_hosts_with_a_typed_error() {
+        let (mut s, root) = session("url-refusal");
+        for url in [
+            "http://github.com/maker/gears",
+            "https://example.com/maker/gears",
+            "git@github.com:maker/gears.git",
+            "https://gitlab.com/maker/gears",
+            "https://codeberg.org/maker/gears",
+        ] {
+            let error = s.execute("plugin.install", &json!({"url":url,"dry_run":true})).unwrap_err();
+            assert!(
+                matches!(error.host_error(), Some(HostError::InvalidInput { field, reason })
+                if field == "url" && reason.contains("https://github.com/")),
+                "{error}"
+            );
+        }
+        let error = s.execute("plugin.install", &json!({"path":"ignored.zip","url":"https://github.com/maker/gears","dry_run":true})).unwrap_err();
+        assert!(matches!(error.host_error(), Some(HostError::InvalidInput { field, .. }) if field == "url"), "{error}");
+        assert!(!root.join("plugins").exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Every build but the Mac App Store one installs from an address (issue #26091).
+    #[test]
+    #[cfg(not(feature = "mas"))]
+    fn every_other_build_installs_plugins_from_urls() {
+        let (mut s, root) = session("url-other-builds");
+        let downloads = stub_fetch(&mut s, release_metadata(&gears("0.1.0")), gears("0.1.0"));
+        let dry = s.execute("plugin.install", &json!({"url":"maker/gears","dry_run":true})).unwrap();
+        assert_eq!(dry["source"], json!("github.com/maker/gears"), "{dry}");
+        assert_eq!(downloads.load(std::sync::atomic::Ordering::Relaxed), 1);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// The Mac App Store build (`mas`, issue #26091) refuses installs from an address with a typed
+    /// error before anything is asked or downloaded, dry run or not, and still installs a `.zip`
+    /// the user picked (App Review guideline 2.5.2).
+    #[test]
+    #[cfg(feature = "mas")]
+    fn the_store_build_refuses_url_installs_and_keeps_zip_installs() {
+        use crate::plugin::github::Client;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (mut s, root) = session("url-store-build");
+        let asked = std::sync::Arc::new(AtomicUsize::new(0));
+        let (get_count, download_count) = (asked.clone(), asked.clone());
+        s.plugin_state.http = Some(Client {
+            get: std::sync::Arc::new(move |_| {
+                get_count.fetch_add(1, Ordering::Relaxed);
+                Ok(Vec::new())
+            }),
+            download: std::sync::Arc::new(move |_, _, _| {
+                download_count.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }),
+        });
+        for params in [
+            json!({"url":"maker/gears","dry_run":true}),
+            json!({"url":"https://github.com/maker/gears","dry_run":true}),
+            json!({"url":"maker/gears@v0.1.0","approval":"a","archive":"b"}),
+        ] {
+            let error = s.execute("plugin.install", &params).unwrap_err();
+            assert!(
+                matches!(error.host_error(), Some(HostError::UnsupportedCapability { capability, reason })
+                if capability == "install_from_url" && reason.contains("from a file")),
+                "{params}: {error}"
+            );
+        }
+        assert_eq!(asked.load(Ordering::Relaxed), 0, "nothing asked or downloaded");
+        assert!(!root.join("plugins").exists());
+        let path = put(&root, "gears.zip", &gears("0.1.0"));
+        let dry = s.execute("plugin.install", &json!({"path": path, "dry_run": true})).unwrap();
+        let reply = s.execute("plugin.install", &json!({"path": path, "approval": dry["approval"], "archive": dry["archive"]})).unwrap();
+        assert_eq!(reply["id"], "gears");
+        assert!(root.join("plugins/gears/plugin.json").is_file());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    // URL installs: every build but the Mac App Store one (`NETWORK_INSTALLS`).
+    #[test]
+    #[cfg(not(feature = "mas"))]
+    fn a_fetched_url_uses_zip_review_and_records_the_repository_before_approval() {
+        let (mut s, root) = session("url-valid");
+        let archive = gears("0.1.0");
+        let original = unpack(&archive).unwrap();
+        assert!(original.manifest.updates.is_none());
+        let _ = stub_fetch(&mut s, release_metadata(&archive), archive);
+        let url = "https://github.com/maker/gears";
+        let dry = s.execute("plugin.install", &json!({"url":url,"dry_run":true})).unwrap();
+        assert_eq!(dry["repository"], "maker/gears");
+        assert_eq!(dry["installed"], false);
+        assert_ne!(dry["approval"], original.approval, "the repository belongs to the reviewed manifest");
+        assert!(!root.join("plugins").exists());
+        assert!(s.plugin_state.grants.is_empty() && s.plugin_state.packages.is_empty());
+        for missing in [json!({"url":url}), json!({"url":url,"approval":dry["approval"]}), json!({"url":url,"archive":dry["archive"]})] {
+            let error = s.execute("plugin.install", &missing).unwrap_err();
+            assert!(
+                matches!(error.host_error(), Some(HostError::InvalidInput { field, .. })
+                if field == "approval" || field == "archive"),
+                "{error}"
+            );
+            assert!(!root.join("plugins").exists() && s.plugin_state.grants.is_empty());
+        }
+        let installed = s.execute("plugin.install", &json!({"url":url,"approval":dry["approval"],"archive":dry["archive"]})).unwrap();
+        assert_eq!(installed["installed"], true);
+        assert_eq!(installed["repository"], "maker/gears");
+        assert_eq!(installed["approval"], dry["approval"]);
+        assert_eq!(installed["archive"], dry["archive"]);
+        let package = read_package(&root.join("plugins/gears").to_string_lossy()).unwrap();
+        assert_eq!(package.manifest.updates.unwrap().github, "maker/gears");
+        assert_eq!(json!(package.approval), dry["approval"]);
+        assert_eq!(s.plugin_state.grants["gears"].package_hash.as_deref(), dry["approval"].as_str());
+        assert!(s.plugin_state.grants["gears"].command_groups.is_empty());
+        assert!(s.plugin_state.grants["gears"].folders.is_empty());
+        assert_eq!(std::fs::read(root.join("plugins/gears/plugin.wasm")).unwrap(), b"\0asm", "installation runs no guest code");
+        assert!(s.doc.features.is_empty());
+        assert_eq!(std::fs::read_dir(root.join("plugins")).unwrap().count(), 1);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    // URL installs: every build but the Mac App Store one (`NETWORK_INSTALLS`).
+    #[test]
+    #[cfg(not(feature = "mas"))]
+    fn a_url_archive_changed_after_review_is_refused_without_publishing_or_grants() {
+        let (mut s, root) = session("url-changed");
+        let original = gears("0.1.0");
+        let _ = stub_fetch(&mut s, release_metadata(&original), original.clone());
+        let url = "https://github.com/maker/gears";
+        let dry = s.execute("plugin.install", &json!({"url":url,"dry_run":true})).unwrap();
+        let original = unpack(&original).unwrap();
+        let mut files: Vec<_> = original.files.iter().map(|file| (file.path.as_str(), file.bytes.as_slice())).collect();
+        files.push(("extra.txt", b"changed after review"));
+        let changed = zip(&files);
+        let _ = stub_fetch(&mut s, release_metadata(&changed), changed);
+        let error = s.execute("plugin.install", &json!({"url":url,"approval":dry["approval"],"archive":dry["archive"]})).unwrap_err();
+        assert!(matches!(error.host_error(), Some(HostError::InvalidInput { field, .. }) if field == "archive"), "{error}");
+        assert!(!root.join("plugins").exists());
+        assert!(s.plugin_state.grants.is_empty() && s.plugin_state.packages.is_empty());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    // URL installs: every build but the Mac App Store one (`NETWORK_INSTALLS`).
+    #[test]
+    #[cfg(not(feature = "mas"))]
+    fn fetched_packages_reject_bad_digests_archives_versions_repositories_and_ambiguous_assets() {
+        let archive = gears("0.1.0");
+        let metadata = release_metadata(&archive);
+        let mut bad_digest = metadata.clone();
+        bad_digest["assets"][0]["digest"] = json!(format!("sha256:{}", "0".repeat(64)));
+        let invalid_zip = b"not a zip archive".to_vec();
+        let wrong_version = gears("0.2.0");
+        let invalid_version = gears("vv0.1.0");
+        let mut manifest: Value = serde_json::from_slice(&manifest_bytes("gears", json!(["commands@0.1"]))).unwrap();
+        manifest["updates"] = json!({"github":"someone/else"});
+        let wrong_repository = zip(&[("plugin.json", &serde_json::to_vec(&manifest).unwrap()), ("plugin.wasm", b"\0asm")]);
+        let mut ambiguous = metadata.clone();
+        let mut second = ambiguous["assets"][0].clone();
+        second["name"] = json!("other.zip");
+        second["browser_download_url"] = json!("https://github.com/maker/gears/releases/download/v0.1.0/other.zip");
+        ambiguous["assets"].as_array_mut().unwrap().push(second);
+        let asset_url = |url: &str| {
+            let mut metadata = metadata.clone();
+            metadata["assets"][0]["browser_download_url"] = json!(url);
+            metadata
+        };
+        let mut missing_digest = metadata.clone();
+        missing_digest["assets"][0].as_object_mut().unwrap().remove("digest");
+        let mut malformed_digest = metadata.clone();
+        malformed_digest["assets"][0]["digest"] = json!("sha256:12345");
+        let mut no_assets = metadata.clone();
+        no_assets["assets"] = json!([]);
+        for (name, metadata, archive, expected_downloads) in [
+            ("digest", bad_digest, archive.clone(), 1),
+            ("zip", release_metadata(&invalid_zip), invalid_zip, 1),
+            ("version", release_metadata(&wrong_version), wrong_version, 1),
+            ("invalid-version", release_metadata(&invalid_version), invalid_version, 1),
+            ("repository", release_metadata(&wrong_repository), wrong_repository, 1),
+            ("ambiguous", ambiguous, archive.clone(), 0),
+            ("dot-traversal", asset_url("https://github.com/maker/gears/releases/download/v0.1.0/../../../other/gears.zip"), archive.clone(), 0),
+            ("escaped-traversal", asset_url("https://github.com/maker/gears/releases/download/v0.1.0/%2e%2e/gears.zip"), archive.clone(), 0),
+            ("asset-host", asset_url("https://evil.test/maker/gears/releases/download/v0.1.0/gears.zip"), archive.clone(), 0),
+            ("missing-digest", missing_digest, archive.clone(), 0),
+            ("malformed-digest", malformed_digest, archive.clone(), 0),
+            ("no-assets", no_assets, archive, 0),
+        ] {
+            let (mut s, root) = session(&format!("url-refused-{name}"));
+            let downloads = stub_fetch(&mut s, metadata, archive);
+            s.execute("plugin.install", &json!({"url":"https://github.com/maker/gears","dry_run":true})).unwrap_err();
+            assert_eq!(downloads.load(std::sync::atomic::Ordering::Relaxed), expected_downloads, "{name}");
+            assert!(!root.join("plugins").exists(), "{name}: no package published");
+            assert!(s.plugin_state.grants.is_empty() && s.plugin_state.packages.is_empty(), "{name}");
+            std::fs::remove_dir_all(root).unwrap();
+        }
     }
 
     #[test]
@@ -5098,6 +8163,75 @@ fn background(px: ScPixel) -> vec4<f32> { return sc.top; }
         let _ = std::fs::remove_dir_all(root);
     }
 
+    /// #23591: a rename or a removal refused because a file in the folder is open for a moment is
+    /// tried again, and gives up after the set number of attempts; any other error is returned at once.
+    #[test]
+    fn a_refused_rename_is_tried_again_while_a_file_is_held() {
+        use crate::plugin::install::retry_while_held;
+        let held = |e: &std::io::Error| e.raw_os_error() == Some(5);
+        let pause = std::time::Duration::from_millis(1);
+        let mut refusals = 2;
+        let mut calls = 0;
+        let result = retry_while_held(
+            || {
+                calls += 1;
+                if refusals > 0 {
+                    refusals -= 1;
+                    Err(std::io::Error::from_raw_os_error(5))
+                } else {
+                    Ok(())
+                }
+            },
+            held,
+            40,
+            pause,
+        );
+        assert!(result.is_ok() && calls == 3, "two refusals, then success: {result:?} after {calls} calls");
+        let mut calls = 0;
+        let result = retry_while_held(
+            || {
+                calls += 1;
+                Err(std::io::Error::from_raw_os_error(5))
+            },
+            held,
+            4,
+            pause,
+        );
+        assert!(result.is_err() && calls == 4, "gives up after four attempts: {calls}");
+        let mut calls = 0;
+        let result = retry_while_held(
+            || {
+                calls += 1;
+                Err(std::io::Error::new(std::io::ErrorKind::NotFound, "gone"))
+            },
+            held,
+            40,
+            pause,
+        );
+        assert!(result.is_err() && calls == 1, "another error is not tried again: {calls}");
+    }
+
+    /// #23591, on Windows: replacing an installed plugin while another thread holds one of its files
+    /// open (as the app's plugin-folder watcher does for a moment) waits for the file and succeeds,
+    /// instead of failing with "Access is denied (os error 5)".
+    #[cfg(windows)]
+    #[test]
+    fn replacing_a_plugin_waits_for_a_file_held_open_in_its_folder() {
+        let (_s, root) = session("replace-held");
+        let dir = root.join("plugins");
+        crate::plugin::install::install(&unpack(&gears("0.1.0")).unwrap(), &dir, false).unwrap();
+        let file = std::fs::File::open(dir.join("gears").join("plugin.json")).unwrap();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            drop(file);
+        });
+        let replaced = crate::plugin::install::install(&unpack(&gears("0.2.0")).unwrap(), &dir, true);
+        releaser.join().unwrap();
+        assert!(replaced.is_ok(), "{replaced:?}");
+        assert_eq!(read_package(&dir.join("gears").to_string_lossy()).unwrap().manifest.version, "0.2.0");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     #[test]
     fn replacing_an_installed_plugin_needs_replace() {
         let (mut s, root) = session("replace");
@@ -5122,6 +8256,32 @@ fn background(px: ScPixel) -> vec4<f32> { return sc.top; }
         m["runtime"]["permissions"] = json!({"command_groups":["app","file"],"files":[{"name":"project","read":true,"write":true}]});
         m["runtime"]["entries"] = json!([{"name":"make","slots":[{"kind":"menu","name":"File"},{"kind":"ribbon","name":"Model"}]}]);
         put(root, "requested.zip", &zip(&[("plugin.json", &serde_json::to_vec(&m).unwrap()), ("plugin.wasm", b"inert bytes")]))
+    }
+
+    #[test]
+    fn a_scoped_caller_can_check_installed_grants_without_access_to_the_package() {
+        use solidcraft_io::vfs::{PathScope, scoped};
+
+        let (mut s, root) = session("scoped-grants");
+        let path = requested_package(&root);
+        let approve = json!({"folders":[{"name":"project","path":root.join("zips"),"read":true,"write":true}]});
+        s.execute("plugin.install", &json!({"path":path,"approve":approve})).unwrap();
+        let package = root.join("plugins/sample");
+        let status = |s: &mut Session| {
+            scoped(Some(PathScope::default()), || {
+                let listed = s.execute("plugin.grants", &json!({})).unwrap();
+                assert!(read_package(&package.to_string_lossy()).is_err(), "the caller still cannot read the package");
+                listed["grants"][0]["status"].clone()
+            })
+        };
+        assert_eq!(status(&mut s), "current");
+        std::fs::write(package.join("plugin.wasm"), b"changed bytes").unwrap();
+        assert_eq!(status(&mut s), "changed");
+        std::fs::remove_file(package.join("plugin.json")).unwrap();
+        assert_eq!(status(&mut s), "unreadable");
+        std::fs::remove_dir_all(&package).unwrap();
+        assert_eq!(status(&mut s), "not_installed");
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -5405,6 +8565,7 @@ fn user_storage_host(root: &Path, id: &str) -> SolidCraftHost {
         file_read_folders: Vec::new(),
         evaluation: None,
         messages: Vec::new(),
+        usage: None,
         user_data: None,
     }
 }
@@ -5475,7 +8636,16 @@ fn user_storage_stale_commits_conflict_without_losing_keys_and_can_be_retried() 
         let error = second.commit_transaction().unwrap_err();
         assert_eq!(error, HostError::UserStorageConflict { plugin: "gears".into() });
         assert_eq!(serde_json::to_value(&error).unwrap(), json!({"kind":"user_storage_conflict", "plugin":"gears"}));
-        let message = PluginFailure { plugin: "Gears".into(), file: None, exporting: false, error }.text();
+        let message = PluginFailure {
+            requested_limits: None,
+            fixed_budget: false,
+            plugin: "Gears".into(),
+            file: None,
+            exporting: false,
+            error,
+            messages: Vec::new(),
+        }
+        .text();
         assert!(message.starts_with("Gears:"), "{message}");
         assert!(message.contains("Retry the plugin run"), "{message}");
         assert!(std::sync::Arc::ptr_eq(&original, &second.session.doc));
@@ -5835,7 +9005,7 @@ fn annotated_folders_need_bound_ui_consent_or_a_current_read_approval() {
         "sample",
     )
     .unwrap();
-    let package = Package { manifest, approval: "reviewed".into(), component: Vec::new() };
+    let package = Package { requested_limits: None, manifest, approval: "reviewed".into(), component: Vec::new() };
     let mut s = Session::default();
     let params = json!({"use_library":true,"library":library});
     assert!(folders::for_entry(&s, &package, "make", &params, None).is_err(), "a field value grants nothing");
@@ -5843,6 +9013,7 @@ fn annotated_folders_need_bound_ui_consent_or_a_current_read_approval() {
     let consent = folders::DialogFolders { plugin: "sample".into(), approval: "reviewed".into(), entry: "make".into(), folders: vec![grant.clone()] };
     let host = SolidCraftHost {
         messages: Vec::new(),
+        usage: None,
         user_data: None,
         session: Session::default(),
         input_folders: vec![grant.clone()],
@@ -6021,12 +9192,8 @@ fn a_failed_batch_save_restores_a_formatted_record_so_the_batch_can_retry() {
 #[test]
 fn the_documented_shader_examples_compile() {
     for (folder, manifest_text, source) in [
-        ("dusk", include_str!("../../../../docs/plugin-examples/dusk/plugin.json"), include_str!("../../../../docs/plugin-examples/dusk/dusk.wgsl")),
-        (
-            "panorama",
-            include_str!("../../../../docs/plugin-examples/panorama/plugin.json"),
-            include_str!("../../../../docs/plugin-examples/panorama/panorama.wgsl"),
-        ),
+        ("dusk", crate::PLUGIN_DUSK_MANIFEST, include_str!("../../../../docs/plugin-examples/dusk/dusk.wgsl")),
+        ("panorama", crate::PLUGIN_PANORAMA_MANIFEST, include_str!("../../../../docs/plugin-examples/panorama/panorama.wgsl")),
         (
             "trails",
             include_str!("../../../../docs/plugin-examples/trails/plugin.json"),
@@ -6051,10 +9218,7 @@ fn the_documented_tint_example_compiles() {
 /// did: no `choose`, the shipped `file` kept, nothing new in the manifest's JSON.
 #[test]
 fn legacy_shader_manifests_without_a_chosen_texture_are_unchanged() {
-    for (folder, text) in [
-        ("dusk", include_str!("../../../../docs/plugin-examples/dusk/plugin.json")),
-        ("panorama", include_str!("../../../../docs/plugin-examples/panorama/plugin.json")),
-    ] {
+    for (folder, text) in [("dusk", crate::PLUGIN_DUSK_MANIFEST), ("panorama", crate::PLUGIN_PANORAMA_MANIFEST)] {
         let plugin = craft_plugin::parse_manifest(text.as_bytes(), folder).unwrap();
         craft_plugin::shader::validate(&plugin.shaders).unwrap();
         let original: serde_json::Value = serde_json::from_str(text).unwrap();
@@ -6073,7 +9237,7 @@ fn legacy_shader_manifests_without_a_chosen_texture_are_unchanged() {
 /// bindings.
 #[test]
 fn a_plugin_without_a_state_grid_is_unchanged() {
-    let manifest_text = include_str!("../../../../docs/plugin-examples/dusk/plugin.json");
+    let manifest_text = crate::PLUGIN_DUSK_MANIFEST;
     let manifest = craft_plugin::parse_manifest(manifest_text.as_bytes(), "dusk").unwrap();
     let shader = &manifest.shaders[0];
     assert_eq!(shader.state, None);
@@ -6083,4 +9247,292 @@ fn a_plugin_without_a_state_grid_is_unchanged() {
     let compiled = craft_plugin::shader::compile(shader, include_str!("../../../../docs/plugin-examples/dusk/dusk.wgsl")).unwrap();
     assert!(!compiled.wgsl.contains("sc_state"), "{}", compiled.wgsl);
     assert!(!compiled.wgsl.contains("@binding(7)") && !compiled.wgsl.contains("@binding(8)"), "{}", compiled.wgsl);
+}
+
+#[test]
+fn a_body_a_plugin_run_hides_stays_hidden_beside_one_hidden_meanwhile() {
+    // #22153: the run's hide was lost when the window accepted the run.
+    let mut live = Session::default();
+    for name in ["Master", "Cabinet", "Door"] {
+        live.execute("solid.box", &json!({"length": 1, "width": 1, "height": 1, "body_name": name})).unwrap();
+    }
+    live.execute("browser.visibility", &json!({"items": ["Door"], "visible": false})).unwrap();
+    let command = crate::cmd::CommandSpec::new("plugin.run", "Run Plugin", |session, _| {
+        let mut host = SolidCraftHost { session: session.scratch(), ..panel_host() };
+        host.begin_transaction().unwrap();
+        host.run_command("browser.visibility", &json!({"items": ["Master"], "visible": false})).unwrap();
+        host.run_command("browser.visibility", &json!({"items": ["Door"], "visible": true})).unwrap();
+        host.commit_transaction().unwrap();
+        assert!(changed_by(session, &host.session), "a run that only hides is accepted");
+        session.accept_computed(host.session)?;
+        Ok(json!({}))
+    })
+    .icon("play");
+    // The window runs the plugin on a copy; the user hides Cabinet before it is accepted.
+    let mut computed = live.scratch();
+    computed.execute_spec(&command, &json!({})).unwrap();
+    live.execute("browser.visibility", &json!({"items": ["Cabinet"], "visible": false})).unwrap();
+    live.accept_computed(computed).unwrap();
+    let shown = |s: &Session| ["Master", "Cabinet", "Door"].map(|name| s.body_visible(name));
+    assert_eq!(shown(&live), [false, false, true], "the run's hide and show, and the hide made meanwhile");
+    live.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(shown(&live), [true, false, false], "undo takes back the run and keeps the hide made meanwhile");
+    live.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(shown(&live), [false, false, true]);
+}
+
+#[test]
+fn precompile_refuses_unknown_plugin() {
+    let mut s = Session::default();
+    let error = s.execute("plugin.precompile", &json!({"plugin":"missing-precompile-plugin"})).unwrap_err();
+    #[cfg(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    assert!(error.to_string().contains("unknown installed plugin") || error.to_string().contains("no plugins folder"), "{error}");
+    #[cfg(not(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64"))))]
+    assert!(error.to_string().contains("requires the plugins feature"), "{error}");
+}
+
+#[test]
+fn listener_panel_authority_refuses_other_panels_and_design_edits() {
+    let mut host = panel_host();
+    host.session.plugin_state.listener_design = Some(Some(host.session.design_token()));
+    let before = host.session.doc.to_json();
+    host.begin_transaction().unwrap();
+    assert!(host.ui_set_data("another-plugins-panel", &[ui::Datum { path: "/value".into(), value: ui::UiValue::Flag(true) }]).is_err());
+    host.ui_set_data("jobs", &[ui::Datum { path: "/value".into(), value: ui::UiValue::Flag(true) }]).unwrap();
+    assert!(host.run_command("solid.box", &json!({"length":1,"width":1,"height":1})).is_err());
+    assert!(host.ui_clear_data("jobs").is_err());
+    assert!(host.ui_show_panel("jobs", false).is_err());
+    host.rollback_transaction().unwrap();
+    assert_eq!(host.session.doc.to_json(), before);
+    host.session.merge_plugin_panel_data();
+    assert!(host.session.plugin_panels()[0].data.get("/value").is_none());
+}
+
+#[test]
+fn panel_retained_data_limit_includes_pending_updates_across_plugins() {
+    let mut session = panel_host().session;
+    let package = session.plugin_state.panels["sample"].clone();
+    for index in 0..18 {
+        let id = format!("panel{index}");
+        session.plugin_state.panels.insert(id.clone(), package.clone());
+        session.plugin_state.ui_caller = Some(id.clone());
+        let before = session.plugin_state.panels.clone();
+        let result =
+            panels::set_data(Some(&mut session), "jobs", &[ui::Datum { path: "/payload".into(), value: ui::UiValue::Text("x".repeat(950_000)) }]);
+        if index == 17 {
+            assert!(matches!(result, Err(HostError::LimitExceeded { .. })));
+            assert_eq!(session.plugin_state.panels, before, "oversized pending data is never retained");
+        } else {
+            result.unwrap();
+        }
+    }
+}
+
+#[test]
+fn importer_folder_answers_persist_only_always() {
+    use super::import_consent::{Answer, Prompt};
+    for answer in [Answer::Once, Answer::Always, Answer::Cancel] {
+        let root = std::env::temp_dir().join(format!("sc-import-consent-{}-{answer:?}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let grants = Grants { input_folder: true, package_hash: Some("a".repeat(64)), ..Default::default() };
+        let installed = Grants { input_folder: false, ..grants.clone() };
+        super::grant_store::write(&root, "sample", &installed).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let prompt = Prompt::new(tx).for_import("Importer".into(), root.display().to_string(), root.clone(), "sample".into(), grants.clone());
+        let worker = std::thread::spawn(move || {
+            let first = prompt.ask().unwrap();
+            assert_eq!(prompt.ask().unwrap(), first, "one question per open, including Cancel");
+            first
+        });
+        rx.recv().unwrap().reply.send(answer).unwrap();
+        assert_eq!(worker.join().unwrap(), answer != Answer::Cancel);
+        assert!(rx.try_recv().is_err());
+        let stored = super::grant_store::read_all(&root);
+        if answer == Answer::Always {
+            assert_eq!(stored.get("sample"), Some(&grants));
+        } else {
+            assert_eq!(stored.get("sample"), Some(&installed));
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[test]
+fn importer_always_uses_current_permissions_after_the_question() {
+    use super::import_consent::{Answer, Prompt};
+    for change in ["revoke", "remove", "edit"] {
+        let root = std::env::temp_dir().join(format!("sc-import-current-{}-{change}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let installed = Grants { package_hash: Some("a".repeat(64)), fuel: Some(100), ..Default::default() };
+        super::grant_store::write(&root, "sample", &installed).unwrap();
+        let proposed = Grants { input_folder: true, ..installed.clone() };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let prompt = Prompt::new(tx).for_import("Importer".into(), root.display().to_string(), root.clone(), "sample".into(), proposed);
+        let worker = std::thread::spawn(move || prompt.ask());
+        let question = rx.recv().unwrap();
+        let mut current = installed.clone();
+        current.fuel = None;
+        if change == "revoke" {
+            current.package_hash = None;
+        }
+        if change == "remove" {
+            super::grant_store::delete(&root, "sample").unwrap();
+        } else {
+            super::grant_store::write(&root, "sample", &current).unwrap();
+        }
+        question.reply.send(Answer::Always).unwrap();
+        let result = worker.join().unwrap();
+        let stored = super::grant_store::read_all(&root);
+        if change == "edit" {
+            assert!(result.unwrap());
+            current.input_folder = true;
+            assert_eq!(stored.get("sample"), Some(&current), "only the folder approval is added");
+        } else {
+            assert!(result.unwrap_err().to_string().contains("permissions changed while you were answering"));
+            if change == "remove" {
+                assert!(stored.is_empty());
+            } else {
+                assert_eq!(stored.get("sample"), Some(&current), "revocation stays revoked");
+            }
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+/// A linked design a plugin inserts is remembered with the folders that plugin could read, so the
+/// app's later reads of that link stay within them.
+#[test]
+fn a_design_a_plugin_links_keeps_the_plugins_folders_for_later_reads() {
+    let root = solidcraft_io::vfs::temp_dir().join(format!("sc-plugin-link-scope-{}", std::process::id()));
+    let library = root.join("library");
+    std::fs::create_dir_all(&library).unwrap();
+    let part = library.join("bracket.solidcraft");
+    let mut source = Session::default();
+    source.execute("solid.box", &json!({"length":10,"width":20,"height":5})).unwrap();
+    source.execute("file.save", &json!({"path":part})).unwrap();
+    let mut host = SolidCraftHost {
+        messages: Vec::new(),
+        usage: None,
+        user_data: None,
+        session: Session::default(),
+        input_folders: Vec::new(),
+        transaction: None,
+        sketch_exits: Vec::new(),
+        view: None,
+        groups: BTreeSet::from(["file".into()]),
+        file_folders: vec![library.clone()],
+        file_read_folders: vec![library.clone()],
+        evaluation: None,
+        forms: Vec::new(),
+        form_source: None,
+    };
+    host.begin_transaction().unwrap();
+    let inserted = host.run_command("component.insert_design", &json!({"path":part})).unwrap();
+    host.commit_transaction().unwrap();
+    let component = inserted["component"].as_u64().unwrap();
+    let link = host.session.doc.links[&component].path.clone();
+    let scope = link_read_scope(&link).expect("the link keeps the plugin's folders");
+    assert!(scope.check(&part.to_string_lossy()).is_ok());
+    assert!(scope.check(&root.to_string_lossy()).is_err(), "nothing outside the plugin's folders");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// The links of a design a plugin opens are remembered with that plugin's folders as well, so a
+/// design a plugin puts in the tab does not read its links later outside them.
+#[test]
+fn the_links_of_a_design_a_plugin_opens_keep_the_plugins_folders() {
+    let root = solidcraft_io::vfs::temp_dir().join(format!("sc-plugin-open-link-scope-{}", std::process::id()));
+    let library = root.join("library");
+    std::fs::create_dir_all(&library).unwrap();
+    let part = library.join("plate.solidcraft");
+    let mut source = Session::default();
+    source.execute("solid.box", &json!({"length":10,"width":20,"height":5})).unwrap();
+    source.execute("file.save", &json!({"path":part})).unwrap();
+    let assembly = library.join("assembly.solidcraft");
+    let mut source = Session::default();
+    source.execute("component.insert_design", &json!({"path":part})).unwrap();
+    source.execute("file.save", &json!({"path":assembly})).unwrap();
+    let mut host = SolidCraftHost {
+        messages: Vec::new(),
+        usage: None,
+        user_data: None,
+        session: Session::default(),
+        input_folders: Vec::new(),
+        transaction: None,
+        sketch_exits: Vec::new(),
+        view: None,
+        groups: BTreeSet::from(["doc".into(), "file".into()]),
+        file_folders: vec![library.clone()],
+        file_read_folders: vec![library.clone()],
+        evaluation: None,
+        forms: Vec::new(),
+        form_source: None,
+    };
+    host.begin_transaction().unwrap();
+    host.run_command("doc.open", &json!({"path":assembly})).unwrap();
+    host.commit_transaction().unwrap();
+    let link = host.session.doc.links.values().next().expect("the opened design links the plate").path.clone();
+    let scope = link_read_scope(&link).expect("the link keeps the plugin's folders");
+    assert!(scope.check(&part.to_string_lossy()).is_ok());
+    assert!(scope.check(&root.to_string_lossy()).is_err(), "nothing outside the plugin's folders");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A live screen's face is kept by its persistent name: it survives an upstream edit and a save,
+/// reports itself lost when its face goes, and clears.
+#[test]
+fn a_plugin_screen_face_follows_edits_reports_when_gone_and_clears() {
+    let mut s = Session::default();
+    let reply = s.execute("solid.box", &json!({"length":40,"width":20,"height":30,"corner":[0,0,0],"body_name":"Cabinet"})).unwrap();
+    let feature = reply["feature"].as_u64().unwrap();
+    // The face looking down -Y: the front of the cabinet.
+    let marked = s.execute("plugin.screen", &json!({"plugin":"arcade","body":"Cabinet","point":[20, 0, 15]})).unwrap();
+    assert_eq!(marked["body"], json!("Cabinet"));
+    let face = marked["face"].as_str().unwrap().to_string();
+    let status = |s: &mut Session| s.execute("plugin.screens", &json!({})).unwrap()["screens"][0].clone();
+    assert_eq!(status(&mut s)["status"], json!("set"));
+
+    s.execute("timeline.edit", &json!({"feature": feature, "set": {"length": "60"}})).unwrap();
+    let after = status(&mut s);
+    assert_eq!((after["status"].clone(), after["face"].clone()), (json!("set"), json!(face)), "a wider cabinet keeps its screen");
+    let world = s.world_state().unwrap();
+    let screen = s.doc.plugin_screen(&world, "arcade").unwrap().unwrap();
+    let plane = screen.body.body.planar_face(screen.face).unwrap();
+    use solidcraft_geom::prelude::*;
+    assert!(plane.normal().y < -0.99, "still the front face");
+
+    let saved = serde_json::to_value(&s.doc).unwrap();
+    let reopened: solidcraft_doc::Document = serde_json::from_value(saved).unwrap();
+    assert_eq!(reopened.plugin_screens, s.doc.plugin_screens, "the screen is saved with the design");
+
+    s.execute("timeline.delete", &json!({"feature": feature.to_string()})).unwrap();
+    assert_eq!(status(&mut s)["status"], json!("lost"));
+
+    s.execute("plugin.screen", &json!({"plugin":"arcade"})).unwrap();
+    assert!(s.doc.plugin_screens.is_empty());
+    assert!(s.execute("plugin.screen", &json!({"plugin":"Arcade!","body":"Cabinet","point":[0,0,0]})).is_err());
+    assert!(s.execute("plugin.screen", &json!({"plugin":"arcade","body":"Cabinet"})).is_err(), "a body needs a point");
+
+    let run = s.execute("plugin.screen_run", &json!({"plugin":"arcade","action":"play"})).unwrap();
+    assert_eq!((run["plugin"].clone(), run["action"].clone()), (json!("arcade"), json!("play")), "the app carries out the checked request");
+    assert!(s.execute("plugin.screen_run", &json!({"plugin":"arcade","action":"rewind"})).is_err());
+    assert!(s.execute("plugin.screen_run", &json!({"plugin":"Arcade!","action":"stop"})).is_err());
+}
+
+/// A live screen follows its body through a rename: the screen is still set, on the renamed body,
+/// and a body later given the old name is not drawn on in its place.
+#[test]
+fn a_plugin_screen_follows_its_body_through_a_rename() {
+    let mut s = Session::default();
+    s.execute("solid.box", &json!({"length":40,"width":20,"height":30,"corner":[0,0,0],"body_name":"Cabinet"})).unwrap();
+    s.execute("plugin.screen", &json!({"plugin":"arcade","body":"Cabinet","point":[20, 0, 15]})).unwrap();
+    s.execute("body.rename", &json!({"body":"Cabinet","name":"Case"})).unwrap();
+    let screen = s.execute("plugin.screens", &json!({})).unwrap()["screens"][0].clone();
+    assert_eq!((screen["body"].clone(), screen["status"].clone()), (json!("Case"), json!("set")), "{screen}");
+    s.execute("solid.box", &json!({"length":40,"width":20,"height":30,"corner":[100,0,0],"body_name":"Cabinet"})).unwrap();
+    let world = s.world_state().unwrap();
+    let on = s.doc.plugin_screen(&world, "arcade").unwrap().unwrap();
+    assert_eq!(on.body.name, "Case");
 }

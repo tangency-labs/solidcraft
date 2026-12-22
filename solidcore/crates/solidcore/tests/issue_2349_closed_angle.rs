@@ -19,6 +19,7 @@ use solidcore::blend::fillet_executive::session::FilletSession;
 use solidcore::blend::fillet_geom::p1::{FilletCornerType, FilletEdgeType, FilletVertexType};
 use solidcore::curve::curve::Curve;
 use solidcore::kernel::UpstreamFixes;
+use solidcore::math::det;
 use solidcore::math::Point3;
 use solidcore::nurbs::b_spline_curve::p1::{BSplineCurveForm, CanonicalData, KnotType};
 use solidcore::nurbs::b_spline_curve::BSplineCurve;
@@ -302,7 +303,7 @@ fn gamma(t: f64) -> (f64, f64) {
 fn distance_to_profile(x: f64, y: f64, lo: f64, hi: f64) -> f64 {
     let d = |t: f64| {
         let (gx, gy) = gamma(t);
-        (gx - x).hypot(gy - y)
+        det::hypot(gx - x, gy - y)
     };
     let n = 20000;
     let h = (hi - lo) / f64::from(n);
@@ -324,16 +325,15 @@ fn distance_to_profile(x: f64, y: f64, lo: f64, hi: f64) -> f64 {
 }
 
 /// How far `p` is from each end of the true round of radius r: the part over the
-/// profile's first half (t in [0, 1/2]) and over its second. The round between the top
-/// plane z = 10 and the wall is the ball's circle in each plane square to the profile:
-/// a point at height z is on it where its distance to the profile is the circle's inset
-/// r (1 - cos a), sin a = (z - 10 + r) / r. On the mitre both are 0.
+/// profile's first half (t in [0, 1/2]) and over its second. In each plane square to the
+/// profile the round is the ball's circle, centred r inside the wall at z = 10 - r, so a
+/// point at in-plane distance d from that half of the profile is |hypot(r - d, z - 10 + r) - r|
+/// from it. On the mitre both are 0.
 fn off_the_ends(p: Point3, r: f64) -> (f64, f64) {
-    let sin_a = ((p.z - 10.0 + r) / r).clamp(-1.0, 1.0);
-    let inset = r * (1.0 - (1.0 - sin_a * sin_a).sqrt());
+    let off = |d: f64| (det::hypot(r - d, p.z - 10.0 + r) - r).abs();
     (
-        (distance_to_profile(p.x, p.y, 0.0, 0.5) - inset).abs(),
-        (distance_to_profile(p.x, p.y, 0.5, 1.0) - inset).abs(),
+        off(distance_to_profile(p.x, p.y, 0.0, 0.5)),
+        off(distance_to_profile(p.x, p.y, 0.5, 1.0)),
     )
 }
 
@@ -386,14 +386,8 @@ fn closed_mitres_side_vertex_is_where_the_rail_crosses_the_seam() {
 
 /// The mitre is where the round meets itself: every point of it is on both ends of the
 /// true round (`off_the_ends`), to the mitre edge's own tolerance. The teardrop is
-/// symmetric about the plane y = 0, so the mitre also lies on that plane.
-///
-/// Known failing (plan/findings/blend.fillet_corner_p3--issue-2349-closed-round-start-span.md):
-/// the round's first span from the tip is off the true round by up to 7.9e-4 at r 0.5
-/// (its start derivative is tilted away from the profile's tangent between the rails),
-/// so the mitre, on the other end, is that far off this one.
+/// symmetric about the plane y = 0, so the mitre also lies on that plane (#13748).
 #[test]
-#[ignore = "#2349: the closed round's first span from the tip is off the true round (finding issue-2349-closed-round-start-span)"]
 fn closed_mitre_is_on_both_ends_of_the_round() {
     for r in [0.5, 1.0, 1.5] {
         let mut k = new_blend_kernel();

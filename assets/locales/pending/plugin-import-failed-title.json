@@ -1,0 +1,12 @@
+{
+  "ar": { "plugin_import.failed_title": "فشل الاستيراد" },
+  "de": { "plugin_import.failed_title": "Import fehlgeschlagen" },
+  "en": { "plugin_import.failed_title": "Import failed" },
+  "es": { "plugin_import.failed_title": "Error al importar" },
+  "fr": { "plugin_import.failed_title": "Échec de l'importation" },
+  "he": { "plugin_import.failed_title": "הייבוא נכשל" },
+  "ja": { "plugin_import.failed_title": "インポートに失敗しました" },
+  "ko": { "plugin_import.failed_title": "가져오기 실패" },
+  "vi": { "plugin_import.failed_title": "Nhập tệp thất bại" },
+  "zh": { "plugin_import.failed_title": "导入失败" }
+}

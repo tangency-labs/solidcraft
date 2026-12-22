@@ -46,6 +46,7 @@ use solidcore::topology::Brep;
 use solidcore::{Result as SolidResult, SolidError};
 
 use crate::{Case, CaseContext, HarnessError, Output, Rng, UnitDiff};
+use solidcore::math::det;
 
 /// The runner of the four `SM_API` intersectors.
 pub struct Runner;
@@ -943,7 +944,7 @@ fn gen_analytic(rng: &mut Rng, scale: f64) -> SurfaceIn {
 /// Two analytic surfaces: independent, or the second a copy of the first moved by a
 /// tiny or a tolerance-sized offset (coincident, near-tangent and touching pairs).
 fn gen_ssi(rng: &mut Rng) -> Option<Value> {
-    let scale = 10f64.powi(rng.range_i64(-1, 2) as i32);
+    let scale = det::powi(10f64, rng.range_i64(-1, 2) as i32);
     let surface1 = gen_analytic(rng, scale);
     let surface2 = if rng.chance(0.3) {
         let mut s = surface1.clone();
@@ -1074,7 +1075,7 @@ fn gen_body_curve(rng: &mut Rng, scale: f64, body: &BodyIn) -> CurveIn {
 
 /// A curve/surface, curve/face or curve/B-rep case.
 fn gen_hit(rng: &mut Rng) -> Option<Value> {
-    let scale = 10f64.powi(rng.range_i64(-1, 2) as i32);
+    let scale = det::powi(10f64, rng.range_i64(-1, 2) as i32);
     let i = match rng.below(3) {
         0 => {
             if rng.chance(0.4) {
@@ -1168,7 +1169,7 @@ impl UnitDiff for Runner {
     }
 
     fn generate(&self, rng: &mut Rng) -> Option<Value> {
-        let scale = 10f64.powi(rng.range_i64(-1, 2) as i32);
+        let scale = det::powi(10f64, rng.range_i64(-1, 2) as i32);
         let i = match rng.below(4) {
             0 => {
                 let curve1 = gen_curve(rng, scale);
@@ -1392,7 +1393,7 @@ mod tests {
             }
             let q = at(0.5 * (lo + hi));
             let rho = (p.x * p.x + p.y * p.y).sqrt();
-            ((rho - q.x).powi(2) + (p.z - q.z).powi(2)).sqrt()
+            (det::powi(rho - q.x, 2) + det::powi(p.z - q.z, 2)).sqrt()
         }
     }
 
@@ -1437,7 +1438,7 @@ mod tests {
                     let turn: f64 = pts
                         .windows(2)
                         .map(|w| {
-                            let d = w[1].y.atan2(w[1].x) - w[0].y.atan2(w[0].x);
+                            let d = det::atan2(w[1].y, w[1].x) - det::atan2(w[0].y, w[0].x);
                             (d + PI).rem_euclid(2.0 * PI) - PI
                         })
                         .sum();
@@ -1780,6 +1781,34 @@ mod tests {
             .unwrap();
         let api = intersect_surfaces(&k, &s1, &s2).0.len();
         (k, [s1, s2], [d1, d2], r, api)
+    }
+
+    /// #18488: the rows whose answer moved when the trace turns the corner on a `C0` knot
+    /// line. The global intersection of the row's surfaces (as the #17720 rows below),
+    /// replayed through the tube certificate: each crossing curve is one whole component;
+    /// before the corner turn, one component came back in pieces split at the line.
+    #[test]
+    fn knot_corner_rows_are_certified_components() {
+        use solidcore::surface::surface::p2::TsectCurveType;
+        for (name, curves) in [("gen0054", 1), ("gen0058", 1), ("gen0086", 2)] {
+            let (k, s, d, r, _) = global_answer(name, None);
+            let crossing: Vec<[usize; 1]> = (0..r.curves_3d.len())
+                .filter(|&i| r.curve_types[i] == TsectCurveType::Crossing)
+                .map(|i| [i])
+                .collect();
+            assert_eq!(crossing.len(), curves, "{name}: {:?}", r.curve_types);
+            let chains: Vec<&[usize]> = crossing.iter().map(<[usize; 1]>::as_slice).collect();
+            crate::units::intersect_surface_intersector_p5::assert_certified_components(
+                &k,
+                [&s[0], &s[1]],
+                [&d[0], &d[1]],
+                &r.curves_3d,
+                [&r.surface1_uv_curves, &r.surface2_uv_curves],
+                &r.curve_types,
+                &chains,
+                &[],
+            );
+        }
     }
 
     /// tangency-labs/solidcraft#17720: the rows whose curve count the default from both

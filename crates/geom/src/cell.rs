@@ -31,7 +31,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::paper::MAX_COORDINATE_MM;
 use crate::{Aabb2, EPS};
-use solidcore_record::Vec2;
+use cad_values::Vec2;
 
 /// The most parts a cell's content may have.
 pub const MAX_PARTS: usize = 64;
@@ -138,8 +138,10 @@ pub enum Warning {
     Chars { count: usize, max: u32 },
     /// More lines than the value box holds.
     Height,
-    /// A word wider than the value box.
+    /// A word wider than the value box: set smaller to fit it.
     Width,
+    /// A value that doesn't fit its box even at the smallest size: clipped to it, with an ellipsis.
+    Clipped,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]

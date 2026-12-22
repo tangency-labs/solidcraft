@@ -3,7 +3,9 @@
 //! BREP_WITH_VOIDS when voids lie inside it (each void's CLOSED_SHELL through an
 //! ORIENTED_CLOSED_SHELL); the open shells become one SHELL_BASED_SURFACE_MODEL. Faces are ADVANCED_FACEs on their
 //! exact surface, bounded by a FACE_OUTER_BOUND (the loop that runs counter-clockwise in (u, v))
-//! and FACE_BOUNDs of EDGE_LOOPs of ORIENTED_EDGEs, or of VERTEX_LOOPs. Each EDGE_CURVE runs on
+//! and FACE_BOUNDs of EDGE_LOOPs of ORIENTED_EDGEs, or of VERTEX_LOOPs. A whole sphere's seam is
+//! no edge of the solid: the loop out and back along it, where it is the face's only one, is
+//! written as a VERTEX_LOOP at a pole ([`BrepWriter::sphere_pole`]). Each EDGE_CURVE runs on
 //! its exact curve from the record edge's start vertex (interval min) to its end (max), its
 //! same_sense .T.; an edge one or two faces use is a SURFACE_CURVE (SEAM_CURVE when one face
 //! uses it twice) carrying the PCURVEs of its uses: the record's exact pcurves, in the STEP
@@ -11,11 +13,14 @@
 //! ("not supported yet: …").
 //!
 //! Parameters: every record curve keeps its parameter in STEP (a line's runs from its start to
-//! its end as the record's does). A record surface's (u, v) is a linear image of its STEP
-//! surface's ([`Map`]): a plane is written on the orthonormal frame of its axes, a cone that
-//! narrows along its axis (negative half angle) with its axis turned over, a revolution with the
-//! angle first; pcurves go through the same map. Where the map reverses orientation, the
-//! record's natural normal is STEP's reversed, and the faces' same_sense says so.
+//! its end as the record's does), except an ellipse with `radii[0] < radii[1]`, which is turned a
+//! quarter turn about its normal so `semi_axis_1 >= semi_axis_2` while keeping its 3D curve and
+//! direction. A record surface's (u, v) is an affine image of its STEP surface's ([`Map`]): a
+//! plane is written on the orthonormal frame of its axes, a cone that narrows along its axis
+//! (negative half angle) with its axis turned over, a revolution with the angle first (and any
+//! quarter-turn shift of an elliptic profile carried in `Map::t`); pcurves go through the same
+//! map. Where the map reverses orientation, the record's natural normal is STEP's reversed, and
+//! the faces' same_sense says so.
 //!
 //! Sides: every face's normal points out of the material, as the record's shells have them (a
 //! void's faces into the void, its ORIENTED_CLOSED_SHELL orientation .T.). A face is written with
@@ -26,16 +31,17 @@ use crate::vec::Vec3Geom as _;
 use std::borrow::Cow;
 use std::sync::Arc;
 
-use solidcore::surface::face_surface::analytic_label;
+use solidcore::surface::face_surface::{analytic_label, wound_label};
 use solidcore_record::brep::blend::BlendDefinition;
 
 use solidcore_record::brep::{Brep, Curve as BCurve, Curve2, Edge, Face, Frame, Loop, Shell, Surface as BSurface};
 
 use super::{GeomWriter, boolean, list, r, s};
 use crate::geom::{
-    Associated, Axis1, BSplineCurve, BSplineSurface, Curve, CurveForm, KnotSpec, Logical, P3, Pcurve, Placement, PreferredRep, Surface,
-    SurfaceCurveKind, SurfaceForm, cross, dot, norm, scale, sub,
+    Axis1, BSplineCurve, BSplineSurface, Curve, CurveForm, KnotSpec, Logical, P3, Placement, PreferredRep, Surface, SurfaceCurveKind, SurfaceForm,
+    cross, dot, norm, scale, sub,
 };
+use crate::kernel::CurveEval;
 use crate::p21::Param;
 use crate::read::R;
 
@@ -44,23 +50,31 @@ const AREA_SAMPLES: usize = 16;
 /// How far (relative to its scales) a revolution's placement may be from one that keeps it a
 /// revolution, or from a similarity.
 const SIMILAR: f64 = 1e-9;
+/// Spans of a sphere's seam its points are taken between, to tell a meridian from another curve
+/// between the poles.
+const MERIDIAN_SAMPLES: usize = 8;
 
 fn unsupported(what: impl std::fmt::Display) -> String {
     format!("not supported yet: STEP export of {what}")
 }
 
-/// The record's surface parameters as the STEP surface's: `(u', v') = m · (u, v)`.
+/// The record's surface parameters as the STEP surface's: `(u', v') = m · (u, v) + t`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Map {
     pub m: [[f64; 2]; 2],
+    pub t: [f64; 2],
 }
 
 impl Map {
-    pub const IDENTITY: Map = Map { m: [[1.0, 0.0], [0.0, 1.0]] };
+    pub const IDENTITY: Map = Map { m: [[1.0, 0.0], [0.0, 1.0]], t: [0.0, 0.0] };
+
+    fn linear(m: [[f64; 2]; 2]) -> Self {
+        Self { m, t: [0.0, 0.0] }
+    }
 
     pub fn apply(&self, [u, v]: [f64; 2]) -> [f64; 2] {
         let [a, b] = self.m;
-        [a[0] * u + a[1] * v, b[0] * u + b[1] * v]
+        [a[0] * u + a[1] * v + self.t[0], b[0] * u + b[1] * v + self.t[1]]
     }
 
     /// The record's natural normal is the STEP surface's (both are ∂S/∂u × ∂S/∂v, so they differ
@@ -99,40 +113,27 @@ fn degree(knots: &[f64], count: usize) -> R<usize> {
     knots.len().checked_sub(count + 1).filter(|d| *d >= 1).ok_or_else(|| "a B-spline whose knots do not fit its points".to_string())
 }
 
-fn bspline_curve(full: &[f64], points: Vec<P3>, weights: Option<Vec<f64>>) -> R<Curve> {
+/// A B-spline curve that says what it knows of itself rather than `.U.`: `closed_curve` whether its
+/// ends meet within `tolerance`, to their rounding ([`BSplineCurve::closure`]);
+/// `self_intersect` `.F.` for a straight segment (a degree-1 spline of two points), which never
+/// crosses itself, and otherwise unknown without searching the curve.
+fn bspline_curve(full: &[f64], points: Vec<P3>, weights: Option<Vec<f64>>, tolerance: f64) -> R<Curve> {
     let degree = degree(full, points.len())?;
     let (knots, multiplicities) = knots_of(full);
-    let (closed, self_intersect) = known_flags(full, degree, &points);
-    Ok(Curve::BSpline(Box::new(BSplineCurve {
+    let straight = degree == 1 && points.len() == 2;
+    let mut curve = BSplineCurve {
         degree,
         points,
         weights,
         knots,
         multiplicities,
         form: CurveForm::Unspecified,
-        closed,
-        self_intersect,
+        closed: Logical::Unknown,
+        self_intersect: if straight { Logical::False } else { Logical::Unknown },
         knot_spec: KnotSpec::Unspecified,
-    })))
-}
-
-/// What the curve says of itself, to write rather than `.U.`: `closed_curve` where the knots are
-/// clamped (the curve starts at its first control point and ends at its last), whether those
-/// meet; `self_intersect` for a straight segment (a degree-1 spline of two points), which never
-/// crosses itself. Anything else is not known without searching the curve, and stays unknown.
-fn known_flags(full: &[f64], degree: usize, points: &[P3]) -> (Logical, Logical) {
-    let flag = |b: bool| if b { Logical::True } else { Logical::False };
-    let clamped = |ends: &[f64]| ends.len() > degree && ends.first().is_some_and(|f| ends.iter().all(|k| k == f));
-    let (Some(first), Some(last)) = (points.first(), points.last()) else { return (Logical::Unknown, Logical::Unknown) };
-    let (head, tail) = (full.get(..=degree).unwrap_or_default(), full.get(full.len().saturating_sub(degree + 1)..).unwrap_or_default());
-    let closed = if clamped(head) && clamped(tail) {
-        let size = points.iter().flatten().fold(1.0_f64, |m, x| m.max(x.abs()));
-        flag(norm(sub(*first, *last)) <= 1e-12 * size)
-    } else {
-        Logical::Unknown
     };
-    let straight = degree == 1 && points.len() == 2;
-    (closed, if straight { Logical::False } else { Logical::Unknown })
+    curve.closed = curve.closure(tolerance);
+    Ok(Curve::BSpline(Box::new(curve)))
 }
 
 /// Homogeneous `[x w, y w, z w, w]` as the point and its weight.
@@ -141,29 +142,58 @@ fn rational(h: &[f64; 4]) -> R<(P3, f64)> {
     if w > 0.0 { Ok(([h[0] / w, h[1] / w, h[2] / w], w)) } else { Err("a non-positive rational weight".into()) }
 }
 
-/// A record curve as the STEP curve with the same parameter.
-pub fn curve(c: &BCurve) -> R<Curve> {
+/// A record curve as the STEP curve, and the parameter shift `t_step - t_record` (non-zero only
+/// for an ellipse with `radii[0] < radii[1]`, which is turned a quarter turn about its normal so
+/// `semi_axis_1 >= semi_axis_2` while keeping its 3D points and direction).
+fn curve_with_shift(c: &BCurve, tolerance: f64) -> R<(Curve, f64)> {
     Ok(match c {
         BCurve::Line { start, end } => {
             let d = sub(*end, *start);
-            Curve::Line { origin: *start, direction: unit(d, "line")?, magnitude: norm(d) }
+            (Curve::Line { origin: *start, direction: unit(d, "line")?, magnitude: norm(d) }, 0.0)
         }
-        BCurve::Circle { frame, radius } => Curve::Circle { position: placement(frame), radius: *radius },
-        BCurve::Ellipse { frame, radii } => Curve::Ellipse { position: placement(frame), semi_axis_1: radii[0], semi_axis_2: radii[1] },
-        BCurve::Polyline { points } => Curve::Polyline(points.clone()),
-        BCurve::Spline { knots, points } => bspline_curve(knots, points.clone(), None)?,
+        BCurve::Circle { frame, radius } => (Curve::Circle { position: placement(frame), radius: *radius }, 0.0),
+        BCurve::Ellipse { frame, radii } => {
+            let [a, b] = *radii;
+            if a < b {
+                // `o + a cos t x + b sin t y` is `o + b cos s y + a sin s (-x)` at `s = t - pi/2`:
+                // the major axis along y, the frame turned a quarter turn about `x × y`, keeping
+                // the curve and its direction so `EDGE_CURVE.same_sense` stays unchanged.
+                let position = Placement { origin: frame.origin, axis: cross(frame.x_axis, frame.y_axis), ref_direction: frame.y_axis };
+                (Curve::Ellipse { position, semi_axis_1: b, semi_axis_2: a }, -std::f64::consts::FRAC_PI_2)
+            } else {
+                (Curve::Ellipse { position: placement(frame), semi_axis_1: a, semi_axis_2: b }, 0.0)
+            }
+        }
+        BCurve::Polyline { points } => (Curve::Polyline(points.clone()), 0.0),
+        BCurve::Spline { knots, points } => (bspline_curve(knots, points.clone(), None, tolerance)?, 0.0),
         BCurve::RationalSpline { knots, homogeneous } => {
             let (points, weights): (Vec<P3>, Vec<f64>) = homogeneous.iter().map(rational).collect::<R<Vec<_>>>()?.into_iter().unzip();
-            bspline_curve(knots, points, Some(weights))?
+            (bspline_curve(knots, points, Some(weights), tolerance)?, 0.0)
         }
         BCurve::SurfaceIntersection { .. } => return Err(unsupported("a traced intersection curve")),
     })
 }
 
-fn bspline_surface(u_knots: &[f64], v_knots: &[f64], points: Vec<Vec<P3>>, weights: Option<Vec<Vec<f64>>>) -> R<Surface> {
+/// A record curve as the STEP curve, with ellipses oriented so `semi_axis_1 >= semi_axis_2`; a
+/// B-spline's `closed_curve` decided at `tolerance`, the model's (the record's
+/// [`Brep::tolerance`]).
+pub fn curve(c: &BCurve, tolerance: f64) -> R<Curve> {
+    Ok(curve_with_shift(c, tolerance)?.0)
+}
+
+/// A B-spline surface with `u_closed` and `v_closed` decided at `tolerance` from the kernel's
+/// certified boundary `gaps` ([`BSplineSurface::closure`]); `self_intersect` stays unknown.
+fn bspline_surface(
+    u_knots: &[f64],
+    v_knots: &[f64],
+    points: Vec<Vec<P3>>,
+    weights: Option<Vec<Vec<f64>>>,
+    tolerance: f64,
+    gaps: [Option<f64>; 2],
+) -> R<Surface> {
     let (u_degree, v_degree) = (degree(u_knots, points.len())?, degree(v_knots, points.first().map_or(0, Vec::len))?);
     let ((u_knots, u_multiplicities), (v_knots, v_multiplicities)) = (knots_of(u_knots), knots_of(v_knots));
-    Ok(Surface::BSpline(Box::new(BSplineSurface {
+    let mut surface = BSplineSurface {
         u_degree,
         v_degree,
         points,
@@ -177,7 +207,9 @@ fn bspline_surface(u_knots: &[f64], v_knots: &[f64], points: Vec<Vec<P3>>, weigh
         v_closed: Logical::Unknown,
         self_intersect: Logical::Unknown,
         knot_spec: KnotSpec::Unspecified,
-    })))
+    };
+    [surface.u_closed, surface.v_closed] = surface.closure(tolerance, gaps);
+    Ok(Surface::BSpline(Box::new(surface)))
 }
 
 /// The plane `origin + u a + v b` on the orthonormal frame of `a` and the normal `a × b`: the
@@ -187,7 +219,7 @@ fn plane(origin: P3, a: P3, b: P3) -> R<(Surface, Map)> {
     let z = unit(cross(a, b), "plane")?;
     let y = cross(z, x);
     let m = [[dot(a, x), dot(b, x)], [dot(a, y), dot(b, y)]];
-    Ok((Surface::Plane { position: Placement { origin, axis: z, ref_direction: x } }, Map { m }))
+    Ok((Surface::Plane { position: Placement { origin, axis: z, ref_direction: x } }, Map::linear(m)))
 }
 
 /// A column-major affine matrix as its linear part (columns) and translation.
@@ -252,7 +284,7 @@ fn placed_curve(c: &BCurve, a: &Affine, similarity: Option<f64>) -> R<BCurve> {
 /// SURFACE_OF_REVOLUTION. Exact when the placement maps revolutions about the axis onto
 /// revolutions: a rotation (or reflection, which turns the angle back) after one scale across
 /// the axis and another along it. STEP's u is the angle, v the profile's parameter.
-fn revolution(profile: &BCurve, origin: P3, axis: P3, matrix: &[[f64; 4]; 4], forward: bool) -> R<(Surface, Map)> {
+fn revolution(profile: &BCurve, origin: P3, axis: P3, matrix: &[[f64; 4]; 4], forward: bool, tolerance: f64) -> R<(Surface, Map)> {
     let a = affine(matrix);
     let l = &a.0;
     let k = unit(axis, "revolution axis")?;
@@ -272,26 +304,36 @@ fn revolution(profile: &BCurve, origin: P3, axis: P3, matrix: &[[f64; 4]; 4], fo
     }
     let turn = if dot(cross(l[0], l[1]), l[2]) > 0.0 { 1.0 } else { -1.0 };
     let similarity = near(across, along).then_some(across);
-    let profile = curve(&placed_curve(profile, &a, similarity)?)?;
+    let (profile, shift) = curve_with_shift(&placed_curve(profile, &a, similarity)?, tolerance)?;
     let axis = Axis1 { origin: moved(&a, origin), direction: scale(lk, 1.0 / along) };
     // Record (u, v) is (profile, angle) when `forward`, else (angle, profile).
     let m = if forward { [[0.0, turn], [1.0, 0.0]] } else { [[turn, 0.0], [0.0, 1.0]] };
-    Ok((Surface::Revolution { profile: Arc::new(profile), axis }, Map { m }))
+    Ok((Surface::Revolution { profile: Arc::new(profile), axis }, Map { m, t: [0.0, shift] }))
 }
 
-/// A record surface as a STEP surface, and how the record's (u, v) map onto STEP's.
-pub fn surface(s: &BSurface) -> R<(Surface, Map)> {
+/// A record surface as a STEP surface, and how the record's (u, v) map onto STEP's; a B-spline's
+/// `u_closed` / `v_closed` (and a revolved B-spline profile's `closed_curve`) decided at
+/// `tolerance`, the model's (the record's [`Brep::tolerance`]).
+pub fn surface(s: &BSurface, tolerance: f64) -> R<(Surface, Map)> {
     Ok(match s {
         BSurface::Plane { origin, u_axis, v_axis } => plane(*origin, *u_axis, *v_axis)?,
         BSurface::PlaneThrough { origin, u_point, v_point } => plane(*origin, sub(*u_point, *origin), sub(*v_point, *origin))?,
         BSurface::Cylinder { frame, radius } => (Surface::Cylinder { position: placement(frame), radius: *radius }, Map::IDENTITY),
+        BSurface::Cone { frame, radius_at_origin, half_angle } if *half_angle == 0.0 => {
+            // A cone of no angle (a round's straight edge) is the cylinder over its section, in the
+            // same (u, v), as the CADIR reader reads it; STEP's semi-angle must be above 0.
+            if !(*radius_at_origin > 0.0) {
+                return Err(unsupported("a cone of no angle and no radius"));
+            }
+            (Surface::Cylinder { position: placement(frame), radius: *radius_at_origin }, Map::IDENTITY)
+        }
         BSurface::Cone { frame, radius_at_origin, half_angle } => {
             // STEP's semi-angle is positive: a cone narrowing along z is the one widening along −z,
             // its frame turned over about x, (u, v) → (−u, −v).
             let k = half_angle.signum();
             let mut position = placement(frame);
             position.axis = scale(position.axis, k);
-            (Surface::Cone { position, radius: *radius_at_origin, semi_angle: half_angle.abs() }, Map { m: [[k, 0.0], [0.0, k]] })
+            (Surface::Cone { position, radius: *radius_at_origin, semi_angle: half_angle.abs() }, Map::linear([[k, 0.0], [0.0, k]]))
         }
         BSurface::Sphere { frame, radius } => (Surface::Sphere { position: placement(frame), radius: *radius }, Map::IDENTITY),
         BSurface::Torus { frame, major_radius, minor_radius, .. } => {
@@ -300,7 +342,9 @@ pub fn surface(s: &BSurface) -> R<(Surface, Map)> {
             }
             (Surface::Torus { position: placement(frame), major_radius: *major_radius, minor_radius: *minor_radius }, Map::IDENTITY)
         }
-        BSurface::Spline { u_knots, v_knots, points } => (bspline_surface(u_knots, v_knots, points.clone(), None)?, Map::IDENTITY),
+        BSurface::Spline { u_knots, v_knots, points } => {
+            (bspline_surface(u_knots, v_knots, points.clone(), None, tolerance, crate::kernel::boundary_gaps(s))?, Map::IDENTITY)
+        }
         BSurface::RationalSpline { u_knots, v_knots, homogeneous } => {
             let mut points = Vec::with_capacity(homogeneous.len());
             let mut weights = Vec::with_capacity(homogeneous.len());
@@ -309,11 +353,13 @@ pub fn surface(s: &BSurface) -> R<(Surface, Map)> {
                 points.push(p);
                 weights.push(w);
             }
-            (bspline_surface(u_knots, v_knots, points, Some(weights))?, Map::IDENTITY)
+            (bspline_surface(u_knots, v_knots, points, Some(weights), tolerance, crate::kernel::boundary_gaps(s))?, Map::IDENTITY)
         }
-        BSurface::PlacedRevolution { profile, origin, axis, matrix, forward } => revolution(profile, *origin, *axis, matrix, *forward)?,
+        BSurface::PlacedRevolution { profile, origin, axis, matrix, forward } => revolution(profile, *origin, *axis, matrix, *forward, tolerance)?,
         BSurface::BallPatch { .. } => return Err("a ball patch's label (its face is written as its NURBS form)".into()),
         BSurface::Blend { .. } => return Err("a blend's label (its face is written as its NURBS form)".into()),
+        // STEP has no helicoid: a screw sweep is written as its net, with its pcurves.
+        BSurface::Sweep { .. } => return Err("a sweep's label (its face is written as its NURBS form)".into()),
     })
 }
 
@@ -329,18 +375,48 @@ fn singular_torus(surface: &BSurface, tolerance: f64) -> bool {
 /// the same choice, as its own policy: CADIR's torus takes equal radii, but the face is kept on
 /// its NURBS form there too.
 pub fn as_form(face: &Face, tolerance: f64) -> bool {
-    face.nurbs.is_some() && (matches!(face.surface, BSurface::BallPatch { .. } | BSurface::Blend { .. }) || singular_torus(&face.surface, tolerance))
+    face.nurbs.is_some()
+        && (matches!(face.surface, BSurface::BallPatch { .. } | BSurface::Blend { .. } | BSurface::Sweep { .. })
+            || singular_torus(&face.surface, tolerance))
 }
 
-/// A record pcurve in the STEP surface's parameters: its control points through `map` (a linear
-/// map, exact on a B-spline and on a NURBS's homogeneous coefficients).
+/// How far apart a pcurve's two ends may be and still be one point, for its `closed_curve`. The
+/// model tolerance is a 3D distance, nothing in (u, v), so this comes from the control points
+/// alone, the smaller of:
+/// - [`PCURVE_ROUNDING`] of the largest coordinate: the rounding of points made at that size (a
+///   full circle's last point, computed by a sine of a full turn, misses its first by about 1e-15
+///   of it);
+/// - [`PCURVE_GAP`] of the longer side of the control points' box, the curve's own range: a curve
+///   short beside its distance from the origin is not closed by that distance.
+fn pcurve_tolerance(points: &[P3]) -> f64 {
+    let (mut size, mut range) = (0.0_f64, 0.0_f64);
+    for axis in 0..3 {
+        let (lo, hi) = points.iter().filter_map(|p| p.get(axis)).fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), x| (lo.min(*x), hi.max(*x)));
+        size = size.max(lo.abs()).max(hi.abs());
+        range = range.max(hi - lo);
+    }
+    (PCURVE_ROUNDING * size).min(PCURVE_GAP * range)
+}
+
+/// See [`pcurve_tolerance`].
+const PCURVE_ROUNDING: f64 = 1e-12;
+/// See [`pcurve_tolerance`].
+const PCURVE_GAP: f64 = 1e-6;
+
+/// A record pcurve in the STEP surface's parameters: its control points through `map` (an affine
+/// map, exact on a B-spline and on a NURBS's de-homogenised control points). Its `closed_curve` is
+/// decided at [`pcurve_tolerance`].
 pub fn pcurve(c: &Curve2, map: Map) -> R<Curve> {
     let lift = |p: [f64; 2]| {
         let [u, v] = map.apply(p);
         [u, v, 0.0]
     };
     match c {
-        Curve2::Spline { knots, points } => bspline_curve(knots, points.iter().map(|p| lift(*p)).collect(), None),
+        Curve2::Spline { knots, points } => {
+            let points: Vec<P3> = points.iter().map(|p| lift(*p)).collect();
+            let tolerance = pcurve_tolerance(&points);
+            bspline_curve(knots, points, None, tolerance)
+        }
         Curve2::RationalSpline { knots, homogeneous } => {
             let mut points = Vec::with_capacity(homogeneous.len());
             let mut weights = Vec::with_capacity(homogeneous.len());
@@ -352,7 +428,8 @@ pub fn pcurve(c: &Curve2, map: Map) -> R<Curve> {
                 points.push(lift([h[0] / w, h[1] / w]));
                 weights.push(w);
             }
-            bspline_curve(knots, points, Some(weights))
+            let tolerance = pcurve_tolerance(&points);
+            bspline_curve(knots, points, Some(weights), tolerance)
         }
     }
 }
@@ -364,9 +441,18 @@ pub struct Written {
     pub solids: Vec<u64>,
     /// The SHELL_BASED_SURFACE_MODEL of the open shells, if there are any.
     pub sheets: Option<u64>,
+    /// The SHELL_BASED_SURFACE_MODEL of the standalone closed void shells, if there are any
+    /// (kept separate from open shells so readers never split mixed models into solids).
+    pub closed_sheets: Option<u64>,
     /// The ADVANCED_FACE of each record face, in the record's face order (0 for a face no shell
     /// lists, which a valid record has none of).
     pub faces: Vec<u64>,
+    /// The EDGE_CURVE of each record edge, in the record's edge order (0 for an edge no written
+    /// face uses, or a whole sphere's seam, which is not written).
+    pub edges: Vec<u64>,
+    /// The VERTEX_POINT of each record vertex, in the record's vertex order (0 for a vertex no
+    /// written edge ends at).
+    pub vertices: Vec<u64>,
 }
 
 /// A solid of a record: the outer shell of a material region and the shells of the voids inside it.
@@ -377,12 +463,14 @@ pub struct SolidShells {
 }
 
 /// How a record's shells make up exchange items: a solid per material region, in region order,
-/// and the open shells (sheets), in shell order. Wire and vertex shells, and material regions
-/// that meet across a shell, have no exchange form here and are refused.
+/// the open shells (sheets), and the closed shells whose bounded region is void rather than
+/// solid (closed surface bodies, #35269), each in shell order. Wire and vertex shells, and
+/// material regions that meet across a shell, have no exchange form here and are refused.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Layout {
     pub solids: Vec<SolidShells>,
     pub sheets: Vec<u32>,
+    pub closed_sheets: Vec<u32>,
 }
 
 /// The record's [`Layout`].
@@ -395,12 +483,18 @@ pub fn layout(b: &Brep) -> R<Layout> {
         }
     }
     let mut out = Layout::default();
+    let mut void_used = vec![false; b.shells.len()];
     for region in b.regions.iter().skip(1).filter(|r| !r.void) {
         let (Some(&outer), inner) = (region.shells.first(), region.shells.get(1..).unwrap_or(&[])) else { continue };
         let mut voids = Vec::new();
         for &shell in inner {
             match outer_of.get(shell as usize).copied().flatten() {
-                Some(v) if b.regions.get(v).is_some_and(|r| r.void) => voids.push(shell),
+                Some(v) if b.regions.get(v).is_some_and(|r| r.void) => {
+                    if let Some(used) = void_used.get_mut(shell as usize) {
+                        *used = true;
+                    }
+                    voids.push(shell);
+                }
                 Some(_) => return Err(unsupported("material regions that meet across a shell")),
                 // An open shell inside the material: one of the sheets.
                 None => {}
@@ -410,8 +504,13 @@ pub fn layout(b: &Brep) -> R<Layout> {
     }
     for (si, shell) in b.shells.iter().enumerate() {
         match shell {
-            Shell::Faces { .. } if outer_of.get(si).copied().flatten().is_none() => out.sheets.push(index(si)?),
-            Shell::Faces { .. } => {}
+            Shell::Faces { .. } => match outer_of.get(si).copied().flatten() {
+                None => out.sheets.push(index(si)?),
+                Some(ri) if b.regions.get(ri).is_some_and(|r| r.void) && !void_used.get(si).copied().unwrap_or(false) => {
+                    out.closed_sheets.push(index(si)?);
+                }
+                Some(_) => {}
+            },
             Shell::Wire { .. } | Shell::Vertex { .. } => return Err(unsupported("wire and vertex shells")),
         }
     }
@@ -423,7 +522,11 @@ pub fn layout(b: &Brep) -> R<Layout> {
 /// that form: a cylinder's rim rounded is a torus, and STEP has the surface where the record has
 /// its rational net, which a reader measures a little off (volume, bounding box). The proof is
 /// the kernel's ([`analytic_label`]: the form lies on the surface and the surface evaluates as
-/// the form). A form with no proved kind, or a horn or spindle torus whose pole topology must
+/// the form). A cylinder or cone face that winds round its axis more than a turn (a thread's
+/// crest) is on a form that laps over itself, which a reader cannot put its edges on (#17080: it
+/// read a helix of two turns back within one, 6 mm off); it is labelled too where each of its
+/// turns proves the one surface ([`wound_label`]), so STEP has the cylinder its boundary winds
+/// round. A form with no proved kind, or a horn or spindle torus whose pole topology must
 /// remain a spline, keeps its NURBS. The record itself is not changed, `b` borrowed where no
 /// face is such a form.
 fn analytic_rounds(b: &Brep) -> R<Cow<'_, Brep>> {
@@ -447,7 +550,14 @@ fn analytic_rounds(b: &Brep) -> R<Cow<'_, Brep>> {
         let invalid = |e: solidcore_record::brep::Invalid| format!("a round's analytic surface: {}", e.0);
         let form = face.nurbs.as_ref().unwrap_or(&face.surface);
         let net = solidcore_convert::surface(form).map_err(invalid)?;
-        if let Some(label) = analytic_label(&k, &net, face.domain).map_err(|e| format!("a round's analytic surface: {e}"))? {
+        let proof = |e: solidcore::error::SolidError| format!("a round's analytic surface: {e}");
+        let label = match analytic_label(&k, &net, face.domain).map_err(proof)? {
+            Some(label) => Some(label),
+            // a face that winds round its axis more than a turn, on the form that laps over itself
+            None if face.nurbs.is_none() => wound_label(&k, &net, face.domain).map_err(proof)?,
+            None => None,
+        };
+        if let Some(label) = label {
             let label = solidcore_convert::record_surface(label).map_err(invalid)?;
             // A horn or spindle has a singular circle parametrisation on the axis.
             // Keep its NURBS and pole topology instead of promoting it to a ring torus.
@@ -464,12 +574,51 @@ fn analytic_rounds(b: &Brep) -> R<Cow<'_, Brep>> {
 
 /// Write `b`'s solids and sheets, each item named `name`.
 pub fn brep(g: &mut GeomWriter<'_>, b: &Brep, name: &str) -> R<Written> {
-    let b = &*analytic_rounds(b)?;
+    brep_with_forms(g, b, name, |_| false)
+}
+
+/// As [`brep`], but keep the parameter surface of faces whose analytic label the target
+/// format cannot express. Do this after analytic recognition, before orienting any trims.
+pub fn brep_with_forms(g: &mut GeomWriter<'_>, b: &Brep, name: &str, use_form: fn(&BSurface) -> bool) -> R<Written> {
+    named_brep(g, b, name, use_form, &|_| String::new(), &|_| false)
+}
+
+/// Write the supplied name on each record face used by a STEP shell, and as an EDGE_CURVE each
+/// record edge `keep_edge` says something in the file refers to, a whole sphere's seam too.
+pub(super) fn brep_with_face_names(
+    g: &mut GeomWriter<'_>,
+    b: &Brep,
+    name: &str,
+    face_name: &dyn Fn(usize) -> String,
+    keep_edge: &dyn Fn(usize) -> bool,
+) -> R<Written> {
+    named_brep(g, b, name, |_| false, face_name, keep_edge)
+}
+
+fn named_brep(
+    g: &mut GeomWriter<'_>,
+    b: &Brep,
+    name: &str,
+    use_form: fn(&BSurface) -> bool,
+    face_name: &dyn Fn(usize) -> String,
+    keep_edge: &dyn Fn(usize) -> bool,
+) -> R<Written> {
+    let mut record = analytic_rounds(b)?;
+    if record.faces.iter().any(|face| use_form(&face.surface)) {
+        for face in record.to_mut().faces.iter_mut().filter(|face| use_form(&face.surface)) {
+            face.surface = face.nurbs.take().ok_or_else(|| unsupported("analytic face without its parameter surface"))?;
+        }
+    }
+    let b = record.as_ref();
     let layout = layout(b)?;
     let mut w = BrepWriter {
+        face_name,
+        keep_edge,
+        met: met_vertices(b),
         g,
         b,
         surfaces: vec![None; b.faces.len()],
+        surface_ids: vec![None; b.faces.len()],
         vertices: vec![None; b.vertices.len()],
         edges: vec![None; b.edges.len()],
         faces: vec![None; b.faces.len()],
@@ -489,14 +638,23 @@ pub fn brep(g: &mut GeomWriter<'_>, b: &Brep, name: &str) -> R<Written> {
             w.g.w.add_distinct("BREP_WITH_VOIDS", &[item_name.clone(), r(shell), list(voids)])
         });
     }
-    let mut sheets = Vec::with_capacity(layout.sheets.len());
+    let mut open_sheets = Vec::new();
     for &si in &layout.sheets {
-        sheets.push(r(w.shell(si, false)?));
+        open_sheets.push(r(w.shell(si, false)?));
     }
-    if !sheets.is_empty() {
-        out.sheets = Some(w.g.w.add_distinct("SHELL_BASED_SURFACE_MODEL", &[item_name, list(sheets)]));
+    if !open_sheets.is_empty() {
+        out.sheets = Some(w.g.w.add_distinct("SHELL_BASED_SURFACE_MODEL", &[item_name.clone(), list(open_sheets)]));
+    }
+    let mut closed_sheets = Vec::new();
+    for &si in &layout.closed_sheets {
+        closed_sheets.push(r(w.shell(si, true)?));
+    }
+    if !closed_sheets.is_empty() {
+        out.closed_sheets = Some(w.g.w.add_distinct("SHELL_BASED_SURFACE_MODEL", &[item_name, list(closed_sheets)]));
     }
     out.faces = w.faces.iter().map(|f| f.map_or(0, |(id, _)| id)).collect();
+    out.edges = w.edges.iter().map(|e| e.unwrap_or(0)).collect();
+    out.vertices = w.vertices.iter().map(|v| v.unwrap_or(0)).collect();
     Ok(out)
 }
 
@@ -525,11 +683,31 @@ fn index(i: usize) -> R<u32> {
     u32::try_from(i).map_err(|_| "too many items".to_string())
 }
 
+/// How many edges end at each vertex (an edge with both its ends there counts twice) and how many
+/// vertex loops are at it.
+fn met_vertices(b: &Brep) -> Vec<u32> {
+    let mut met = vec![0u32; b.vertices.len()];
+    let looped = b.faces.iter().flat_map(|f| &f.loops).filter_map(|l| if let Loop::Vertex { vertex } = l { Some(*vertex) } else { None });
+    for v in b.edges.iter().flat_map(|e| e.vertices).chain(looped) {
+        if let Some(n) = met.get_mut(v as usize) {
+            *n = n.saturating_add(1);
+        }
+    }
+    met
+}
+
 struct BrepWriter<'g, 'w, 'b> {
+    face_name: &'b dyn Fn(usize) -> String,
+    /// Whether something in the file refers to a record edge, which is then always written.
+    keep_edge: &'b dyn Fn(usize) -> bool,
+    /// What meets at each record vertex ([`met_vertices`]).
+    met: Vec<u32>,
     g: &'g mut GeomWriter<'w>,
     b: &'b Brep,
     /// Each face's STEP surface and parameter map, once worked out.
     surfaces: Vec<Option<(Arc<Surface>, Map)>>,
+    /// Each face's STEP surface in the file, once written.
+    surface_ids: Vec<Option<u64>>,
     vertices: Vec<Option<u64>>,
     edges: Vec<Option<u64>>,
     /// Each face's ADVANCED_FACE and the side it was written with (true: the natural normal).
@@ -551,13 +729,13 @@ impl BrepWriter<'_, '_, '_> {
         }
         let face = face_of(self.b, f)?;
         if as_form(face, self.b.tolerance) {
-            let s = (Arc::new(surface(face.parameters()).map_err(|m| format!("face {f}: {m}"))?.0), Map::IDENTITY);
+            let s = (Arc::new(surface(face.parameters(), self.b.tolerance).map_err(|m| format!("face {f}: {m}"))?.0), Map::IDENTITY);
             if let Some(slot) = self.surfaces.get_mut(f as usize) {
                 *slot = Some(s.clone());
             }
             return Ok(s);
         }
-        let (s, map) = surface(&face.surface).map_err(|m| format!("face {f}: {m}"))?;
+        let (s, map) = surface(&face.surface, self.b.tolerance).map_err(|m| format!("face {f}: {m}"))?;
         // A face on its NURBS form is written as the analytic surface it is, with no pcurves
         // (STEP's are in the angle); only which way its normal points carries over.
         let map = match &face.nurbs {
@@ -573,6 +751,20 @@ impl BrepWriter<'_, '_, '_> {
             *slot = Some(s.clone());
         }
         Ok(s)
+    }
+
+    /// Face `f`'s STEP surface in the file: written once, for the face and for the curve of every
+    /// edge on it.
+    fn surface_id(&mut self, f: u32) -> R<u64> {
+        if let Some(Some(id)) = self.surface_ids.get(f as usize) {
+            return Ok(*id);
+        }
+        let (surface, _) = self.surface(f)?;
+        let id = self.g.surface(&surface);
+        if let Some(slot) = self.surface_ids.get_mut(f as usize) {
+            *slot = Some(id);
+        }
+        Ok(id)
     }
 
     fn vertex(&mut self, v: u32) -> R<u64> {
@@ -605,12 +797,12 @@ impl BrepWriter<'_, '_, '_> {
     /// The edge's curve, with the pcurves of its uses when it has one or two (a SURFACE_CURVE
     /// holds at most two).
     fn edge_geometry(&mut self, edge: &Edge) -> R<u64> {
-        let curve_3d = curve(&edge.curve)?;
+        let curve_3d = curve(&edge.curve, self.b.tolerance)?;
         if !(1..=2).contains(&edge.uses.len()) {
             return Ok(self.g.curve(&curve_3d));
         }
         let b = self.b;
-        let mut associated = Vec::with_capacity(edge.uses.len());
+        let mut pcurves = Vec::with_capacity(edge.uses.len());
         for u in &edge.uses {
             let face = face_of(b, u.face)?;
             if face.nurbs.is_some() && !as_form(face, b.tolerance) {
@@ -620,15 +812,75 @@ impl BrepWriter<'_, '_, '_> {
                 return Err(format!("face {}: loop {} is no edge loop", u.face, u.r#loop));
             };
             let used = edges.get(u.position as usize).ok_or_else(|| format!("face {}: no use at {}", u.face, u.position))?;
-            let (surface, map) = self.surface(u.face)?;
-            associated.push(Associated::Pcurve(Pcurve { surface, curve: Arc::new(pcurve(&used.pcurve, map)?) }));
+            let (_, map) = self.surface(u.face)?;
+            pcurves.push((u.face, pcurve(&used.pcurve, map)?));
         }
-        if associated.is_empty() {
+        if pcurves.is_empty() {
             return Ok(self.g.curve(&curve_3d));
         }
-        let seam = associated.len() == 2 && matches!(edge.uses.as_slice(), [a, b] if a.face == b.face);
+        let seam = pcurves.len() == 2 && matches!(edge.uses.as_slice(), [a, b] if a.face == b.face);
         let kind = if seam { SurfaceCurveKind::Seam } else { SurfaceCurveKind::Surface };
-        Ok(self.g.curve(&Curve::SurfaceCurve { kind, curve_3d: Arc::new(curve_3d), associated, master: PreferredRep::Curve3d }))
+        let curve_3d = self.g.curve(&curve_3d);
+        let mut associated = Vec::new();
+        for (f, in_uv) in &pcurves {
+            let surface = self.surface_id(*f)?;
+            associated.push(r(self.g.pcurve(surface, in_uv)));
+        }
+        Ok(self.g.surface_curve(kind, curve_3d, associated, PreferredRep::Curve3d))
+    }
+
+    /// The vertex at a pole of the sphere `surface` when `loops`, all the loops of a face on it,
+    /// are only the seam: one edge from pole to pole along a meridian and back. Such an edge is where the
+    /// sphere's angle starts, no edge of the solid: the face has the sphere on both sides of it,
+    /// and some readers find no face inside a boundary that encloses nothing. ISO 10303-42 has
+    /// the VERTEX_LOOP for it (5.5.14; a face may cover an entire sphere, 5.5.21, and its Euler
+    /// equation holds with one vertex and one loop as it does with the seam's two and an edge).
+    ///
+    /// The pole is the one along the placement's axis (latitude 90°), where other systems write
+    /// it. `None`, the seam then written as the edge it is, for a face with any other loop (a
+    /// hole's rim beside the seam: readers find that face), and unless the edge is this loop's alone,
+    /// nothing else meets its ends (a face's bounds share no vertex; an edge a split left there
+    /// is a real one), it is a meridian of the STEP sphere within its tolerance, and nothing in
+    /// the file refers to it ([`BrepWriter::keep_edge`]).
+    fn sphere_pole(&self, surface: &Surface, loops: &[Loop]) -> Option<u32> {
+        let (Surface::Sphere { position, radius }, [Loop::Edges { edges }]) = (surface, loops) else { return None };
+        let [first, second] = edges.as_slice() else { return None };
+        if first.edge != second.edge || first.forward == second.forward || (self.keep_edge)(first.edge as usize) {
+            return None;
+        }
+        let edge = self.b.edges.get(first.edge as usize)?;
+        let alone = |v: u32| self.met.get(v as usize) == Some(&1);
+        if edge.uses.len() != 2 || !edge.vertices.iter().all(|v| alone(*v)) {
+            return None;
+        }
+        let at = |v: u32| self.b.vertices.get(v as usize).map(|x| (x.point, x.tolerance.max(self.b.tolerance)));
+        let axis = unit(position.axis, "sphere").ok()?;
+        let near_pole = |v: u32, side: f64| at(v).is_some_and(|(p, tol)| norm(sub(sub(p, position.origin), scale(axis, side * radius))) <= tol);
+        let [a, b] = edge.vertices;
+        let pole = if near_pole(a, 1.0) && near_pole(b, -1.0) {
+            a
+        } else if near_pole(b, 1.0) && near_pole(a, -1.0) {
+            b
+        } else {
+            return None;
+        };
+        // A meridian: every point of it in one half plane from the axis.
+        let curve = CurveEval::new(&edge.curve).ok()?;
+        let [t0, t1] = solidcore_ops::label::edge_curve_interval(edge)?;
+        let from_axis = |k: usize| {
+            let p = curve.point(t0 + (t1 - t0) * k as f64 / MERIDIAN_SAMPLES as f64)?;
+            let d = sub([p.x, p.y, p.z], position.origin);
+            Some(sub(d, scale(axis, dot(d, axis))))
+        };
+        let out = unit(from_axis(MERIDIAN_SAMPLES / 2)?, "meridian").ok()?;
+        let tol = edge.tolerance.max(self.b.tolerance);
+        let along = |k| from_axis(k).is_some_and(|d| dot(d, out) >= -tol && norm(sub(d, scale(out, dot(d, out)))) <= tol);
+        (0..=MERIDIAN_SAMPLES).all(along).then_some(pole)
+    }
+
+    fn vertex_loop(&mut self, vertex: u32) -> R<u64> {
+        let v = self.vertex(vertex)?;
+        Ok(self.g.w.add_distinct("VERTEX_LOOP", &[s(), r(v)]))
     }
 
     /// The face as a shell uses it, `side` true where its normal there is its surface's natural
@@ -638,11 +890,18 @@ impl BrepWriter<'_, '_, '_> {
             return Ok(if written == side { id } else { self.g.w.add_distinct("ORIENTED_FACE", &[s(), Param::Derived, r(id), boolean(false)]) });
         }
         let face = face_of(self.b, f)?;
-        let (surface, map) = self.surface(f)?;
-        let geometry = self.g.surface(&surface);
+        let (step_surface, map) = self.surface(f)?;
+        let geometry = self.surface_id(f)?;
         let outer = outer_loop(self.b, face);
         let mut bounds = Vec::with_capacity(face.loops.len());
         for (li, l) in face.loops.iter().enumerate() {
+            if let Some(pole) = self.sphere_pole(&step_surface, &face.loops) {
+                // No outer bound: that one shall separate the face's inside from its outside (ISO
+                // 10303-42, 5.5.18), which a point does not.
+                let lp = self.vertex_loop(pole)?;
+                bounds.push(r(self.g.w.add_distinct("FACE_BOUND", &[s(), r(lp), boolean(true)])));
+                continue;
+            }
             let lp = match l {
                 Loop::Edges { edges } => {
                     // Counter-clockwise about the side's normal: the record's order on the natural
@@ -656,16 +915,14 @@ impl BrepWriter<'_, '_, '_> {
                     }
                     self.g.w.add_distinct("EDGE_LOOP", &[s(), list(oriented)])
                 }
-                Loop::Vertex { vertex } => {
-                    let v = self.vertex(*vertex)?;
-                    self.g.w.add_distinct("VERTEX_LOOP", &[s(), r(v)])
-                }
+                Loop::Vertex { vertex } => self.vertex_loop(*vertex)?,
             };
             let kind = if outer == Some(li) { "FACE_OUTER_BOUND" } else { "FACE_BOUND" };
             bounds.push(r(self.g.w.add_distinct(kind, &[s(), r(lp), boolean(true)])));
         }
         let same_sense = side == map.keeps_normal();
-        let id = self.g.w.add_distinct("ADVANCED_FACE", &[s(), list(bounds), r(geometry), boolean(same_sense)]);
+        let name = Param::Str((self.face_name)(f as usize));
+        let id = self.g.w.add_distinct("ADVANCED_FACE", &[name, list(bounds), r(geometry), boolean(same_sense)]);
         if let Some(slot) = self.faces.get_mut(f as usize) {
             *slot = Some((id, side));
         }
@@ -729,5 +986,5 @@ pub fn form_map(analytic: &BSurface, n: &BSurface, domain: [[f64; 2]; 2], map: M
         return None;
     }
     let keeps = (along > 0.0) == map.keeps_normal();
-    Some(Map { m: [[1.0, 0.0], [0.0, if keeps { 1.0 } else { -1.0 }]] })
+    Some(Map::linear([[1.0, 0.0], [0.0, if keeps { 1.0 } else { -1.0 }]]))
 }

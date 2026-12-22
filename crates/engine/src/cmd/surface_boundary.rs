@@ -5,13 +5,14 @@
 //! is refused before anything is built.
 
 use serde_json::Value;
+use solidcraft_doc::expr::{Kind, is_bare_number};
 use solidcraft_doc::{BodyName, FeatureKind, NetworkCurve, Operation, Position, SketchId};
 use solidcraft_geom::prelude::*;
-use solidcraft_kernel::{Construction, Continuity};
+use solidcraft_kernel::{Construction, Continuity, MAX_TANGENT_STRENGTH, MIN_TANGENT_STRENGTH};
 
 use super::CommandSpec;
 use super::features::{add_feature, feature_sketch, sketch_id};
-use crate::params::{bad, str_, string_list, vec3};
+use crate::params::{bad, expr, expr_problem, str_, string_list, vec3};
 use crate::schema::features::FeatureResult;
 use crate::schema::surface_boundary::{BoundaryParams, MAX_NETWORK_CURVES, MAX_SAMPLES, MIN_SAMPLES};
 use crate::schema::{TypedContract, output_schema_for};
@@ -29,9 +30,10 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("surface.boundary", "Bo
     .icon("surface_boundary")
     .contract(&CONTRACT)
     .output(output_schema_for::<FeatureResult>)
-    .params(
-        "Either a loop of one sketch's curves — sketch?: id|name (default: the sketch being edited); curves: [2 to 4 sketch curve ids in loop order] (each one ends where the next begins and the last where the first does; two: the patch spans between them and leaves each boundary along the tangent across it; three or four: the flat patch of the loop, three collapsing the side opposite the first curve to the corner there); continuity?: g0|g1|g2|g3 | [one per curve] (default g1: how much of the surface across each boundary the patch repeats — a sketch curve's own plane, so g1 and up hold exactly and g0 lets the middle bow); crown?: number -0.9…3 (default 0: how full the middle is, without touching a boundary; two curves only); samples?: 8…512 stations per boundary (default 25) — or a curve network — u: [curve] (two or more one way: the surface lofts through them), v?: [curve] (crossing every u-curve once: two each way give a Coons patch, more a Gordon surface through every curve; a curve that misses another by more than 0.01 mm is refused, naming the pair), each curve \"id\" (a curve of `sketch`) | {sketch?: id|name, curves: [ids meeting end to end]} (planar or 3D sketch curves) | {body: name, edges: [[x,y,z]] (points on a chain of its edges), continuity?: g0|g1|g2 (default g0; g1 the surface leaves tangent to the face beside a surface's open edges, g2 with its curvature too; on curves of one direction only)} | {point: [x,y,z]} (a side collapsed to a point: a three-sided patch); operation?: new|join (default new; join sews the surface into the body of its first edge curve, a solid when it closes the gap). name?, body_name? (a surface body)",
-    )];
+    .params(concat!(
+        "Either a loop of one sketch's curves — sketch?: id|name (default: the sketch being edited); curves: [2 to 4 sketch curve ids in loop order] (each one ends where the next begins and the last where the first does; two: the patch spans between them and leaves each boundary along the tangent across it; three or four: the patch of the loop, flat unless crowned, three collapsing the side opposite the first curve to the corner there); continuity?: g0|g1|g2|g3 | [one per curve] (default g1: how much of the surface across each boundary the patch repeats — a sketch curve's own plane, so g1 and up hold exactly and g0 lets the middle bow); crown?: number -0.9…3 (default 0: how full the middle is, without touching a boundary; three or four curves: Patch's crown, the middle raised along the loop plane's normal (its largest component positive) by crown × the loop's size, flat along the curves so every continuity still holds); samples?: 8…512 stations per boundary (default 25) — or a curve network — u: [curve] (two or more one way: the surface lofts through them), v?: [curve] (crossing every u-curve once: two each way give a Coons patch, more a Gordon surface through every curve; a curve that misses another by more than 0.01 mm is refused, naming the pair), each curve \"id\" (a curve of `sketch`) | {sketch?: id|name, curves: [ids meeting end to end]} (planar or 3D sketch curves) | {body: name, edges: [[x,y,z]] (points on a chain of its edges), continuity?: g0|g1|g2 (default g0; g1 the surface leaves tangent to the face beside a surface's open edges, g2 with its curvature too; on curves of one direction only), strength?: expr 0.1…3 (with g1 or g2 only; default 1: a factor on the length of the surface's tangent across the curve, 1 being the step to the next curve; less turns sooner after the edge and rises less past its neighbour, more follows the face further)} | {point: [x,y,z]} (a side collapsed to a point: a three-sided patch); operation?: new|join (default new; join sews the surface into the body of its first edge curve, a solid when it closes the gap). A surface body",
+        feature_common_doc!(),
+    ))];
 
 /// `surface.boundary`: a loop of sketch curves, or a network when `u` is given.
 fn boundary(s: &mut Session, p: &Value) -> Result<Value> {
@@ -56,7 +58,7 @@ fn loop_patch(s: &mut Session, p: &Value) -> Result<Value> {
     // of each is the first of the next, and the last boundary's end is the first one's start.
     let state = s.model.state();
     let sk = state.sketch(sketch).ok_or_else(|| bad(cmd, "the sketch has not been solved"))?;
-    let mut ends: Vec<(solidcore_record::Vec2, solidcore_record::Vec2)> = Vec::with_capacity(curves.len());
+    let mut ends: Vec<(solidcraft_kernel::api::record::Vec2, solidcraft_kernel::api::record::Vec2)> = Vec::with_capacity(curves.len());
     for id in &curves {
         let ci = sk.sketch.curve_index(id).ok_or_else(|| bad(cmd, format!("no sketch curve `{id}`")))?;
         let pieces = sk.sketch.exact_pieces(ci);
@@ -152,9 +154,6 @@ fn loop_patch(s: &mut Session, p: &Value) -> Result<Value> {
                 .ok_or_else(|| bad(cmd, format!("`samples` must be a whole number of stations between {MIN_SAMPLES} and {MAX_SAMPLES}")))?
         }
     };
-    if crown != 0.0 && curves.len() >= 3 {
-        return Err(bad(cmd, "not supported yet: `crown` on a patch through three or four curves (it is the flat patch of its sides)"));
-    }
     add_feature(s, p, FeatureKind::SurfaceBoundary { sketch: SketchId(sketch), curves, orders, crown, samples })
 }
 
@@ -201,7 +200,8 @@ fn network_curves(s: &Session, p: &Value, key: &str, default_sketch: &mut Option
     let mut out = Vec::with_capacity(list.len());
     for (k, item) in list.iter().enumerate() {
         let name = format!("{key}[{k}]");
-        let mut curve = NetworkCurve { sketch: None, curves: Vec::new(), body: None, edges: Vec::new(), point: None, continuity: Continuity::G0 };
+        let mut curve =
+            NetworkCurve { sketch: None, curves: Vec::new(), body: None, edges: Vec::new(), point: None, continuity: Continuity::G0, strength: None };
         let obj = match item {
             Value::String(id) => {
                 curve.curves = vec![id.clone()];
@@ -247,6 +247,9 @@ fn network_curves(s: &Session, p: &Value, key: &str, default_sketch: &mut Option
                 }
                 curve.continuity = g;
             }
+            if o.get("strength").is_some_and(|v| !v.is_null()) {
+                curve.strength = strength(s, o, &name, &curve)?;
+            }
         }
         if curve.point.is_none() && curve.body.is_none() {
             if curve.curves.is_empty() || curve.curves.len() > MAX_CHAIN {
@@ -275,6 +278,22 @@ fn network_curves(s: &Session, p: &Value, key: &str, default_sketch: &mut Option
         out.push(curve);
     }
     Ok(out)
+}
+
+/// A network curve's `strength` (`name` names the curve): only on a body's edges with g1 or g2,
+/// a unit-less expression from the kernel's least to its greatest tangent strength. A plain 1 is
+/// the kernel's own length, so it is not saved (none).
+fn strength(s: &Session, o: &Value, name: &str, curve: &NetworkCurve) -> Result<Option<solidcraft_doc::Expr>> {
+    let cmd = "surface.boundary";
+    if curve.body.is_none() || curve.continuity == Continuity::G0 {
+        return Err(bad(cmd, format!("{name}: `strength` applies to a curve on a body's edges with g1 or g2")));
+    }
+    let e = expr(o, "strength").ok_or_else(|| bad(cmd, format!("{name}.strength {}", expr_problem(o.get("strength")))))?;
+    let v = s.doc.eval(&e, Kind::Unitless).map_err(|err| bad(cmd, format!("{name}.strength: {err}")))?;
+    if !(MIN_TANGENT_STRENGTH..=MAX_TANGENT_STRENGTH).contains(&v) {
+        return Err(bad(cmd, format!("{name}.strength must be from {MIN_TANGENT_STRENGTH} to {MAX_TANGENT_STRENGTH}, not {v}")));
+    }
+    Ok((!(is_bare_number(e.as_str()) && v == 1.0)).then_some(e))
 }
 
 #[cfg(test)]
@@ -329,17 +348,97 @@ mod tests {
         }
     }
 
+    /// The four lines of the issue's 20 × 20 square (#34060), in loop order.
+    fn square(s: &mut Session) -> Vec<String> {
+        let corners = [[0, 0], [20, 0], [20, 20], [0, 20], [0, 0]];
+        corners.windows(2).map(|w| ids(&run(s, "sketch.line", json!({"points": [w[0], w[1]]}))["created"]["curves"])[0].clone()).collect()
+    }
+
+    /// The area, bounding box (min, max) and edges (each edge's start, middle and end, sorted) of
+    /// the only body.
+    fn shape(s: &mut Session) -> (f64, [Vec<f64>; 2], Vec<Vec<f64>>) {
+        let m = run(s, "inspect.measure", json!({}));
+        let body = &m["bodies"][0];
+        let corner = |k: &str| body["bbox"][k].as_array().map(|a| a.iter().filter_map(Value::as_f64).collect()).unwrap_or_default();
+        let name = body["name"].as_str().unwrap_or_default().to_string();
+        let e = run(s, "model.edges", json!({"body": name}));
+        let point = |p: &Value| p.as_array().map(|a| a.iter().filter_map(Value::as_f64).collect::<Vec<f64>>()).unwrap_or_default();
+        let list = e["edges"].as_array().cloned().unwrap_or_default();
+        let mut edges: Vec<Vec<f64>> = list.iter().map(|x| [point(&x["start"]), point(&x["mid"]), point(&x["end"])].concat()).collect();
+        edges.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        (body["area_mm2"].as_f64().unwrap_or(f64::NAN), [corner("min"), corner("max")], edges)
+    }
+
+    /// The same edges, each point within 10⁻⁹ mm (the same curve records, measured again).
+    fn same_edges(a: &[Vec<f64>], b: &[Vec<f64>]) -> bool {
+        a.len() == b.len() && a.iter().zip(b).all(|(p, q)| p.len() == 9 && q.len() == 9 && p.iter().zip(q).all(|(x, y)| (x - y).abs() < 1e-9))
+    }
+
+    /// A crown on a loop of four curves (#34060) is Patch's crown: the middle of the 20 × 20 square
+    /// moves along the sketch's normal (+z) by crown × the loop's size, 0.5 × 40.8 = 20.4 (the
+    /// kernel's `a_crowned_loop_sheet_raises_its_middle_and_keeps_its_edges` derives the 40.8), so
+    /// the box tops out at z = 20.4 with crown 0.5 and at -20.4 with -0.5. That is the bump's
+    /// extreme: each control point it moves takes crown × 40.8 times the bubble's blossom at its
+    /// knots, which is never negative inside the box, so a partly raised span stays between 0 and
+    /// the bubble, whose largest value, 1, is at the middle. (The box is SMLib's tight box; it is
+    /// held to 10⁻⁴ of the peak.) The bump is never on the other side. The four edges are the flat
+    /// patch's, exactly where they were, so the plan stays 0…20 each way, and the face is larger
+    /// than its 400 mm² plan. Crown 0 is still the flat 400 mm². Undo, redo and a reopen rebuild
+    /// the same patch.
+    #[test]
+    fn a_crown_raises_the_middle_of_a_loop_patch_and_keeps_its_edges() {
+        let mut s = new_sketch();
+        let curves = square(&mut s);
+        // An equilateral triangle of side 20 beside it (100√3 mm²), for three curves.
+        let apex = 10.0 * 3.0f64.sqrt();
+        let corners = [json!([40, 0]), json!([60, 0]), json!([50.0, apex]), json!([40, 0])];
+        let triangle: Vec<String> =
+            corners.windows(2).map(|w| ids(&run(&mut s, "sketch.line", json!({"points": [w[0], w[1]]}))["created"]["curves"])[0].clone()).collect();
+        run(&mut s, "surface.boundary", json!({"curves": curves, "crown": 0}));
+        let (flat_area, flat_box, flat_edges) = shape(&mut s);
+        assert!((flat_area - 400.0).abs() < 1e-6, "crown 0: {flat_area}");
+        assert_eq!(flat_box[1].get(2).copied(), Some(0.0), "crown 0 is flat: {flat_box:?}");
+        assert_eq!(flat_edges.len(), 4, "{flat_edges:?}");
+        run(&mut s, "edit.undo", json!({}));
+        for crown in [0.5, -0.5] {
+            let peak: f64 = crown * 40.8;
+            run(&mut s, "surface.boundary", json!({"curves": curves, "crown": crown}));
+            let (area, [lo, hi], edges) = shape(&mut s);
+            assert!(area > 400.0 + 1.0, "crown {crown}: {area}");
+            assert!(same_edges(&edges, &flat_edges), "crown {crown}: the edges moved: {edges:?} against {flat_edges:?}");
+            for d in 0..2 {
+                assert!(lo[d].abs() < 1e-6 && (hi[d] - 20.0).abs() < 1e-6, "crown {crown}: the plan is {lo:?} … {hi:?}");
+            }
+            let (near, far) = if crown > 0.0 { (lo[2], hi[2]) } else { (-hi[2], -lo[2]) };
+            assert!(near > -1e-6 && (far - peak.abs()).abs() <= 1e-4 * peak.abs(), "crown {crown}: z from {} to {}, the peak {peak}", lo[2], hi[2]);
+            // Undo takes it away, redo and a reopen give it back as it was.
+            run(&mut s, "edit.undo", json!({}));
+            assert!(s.model.state().bodies.is_empty(), "undo left a body");
+            run(&mut s, "edit.redo", json!({}));
+            assert_eq!(shape(&mut s), (area, [lo.clone(), hi.clone()], edges.clone()), "crown {crown}: redo");
+            let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+            assert_eq!(shape(&mut reopened), (area, [lo, hi], edges), "crown {crown}: reopened");
+            run(&mut s, "edit.undo", json!({}));
+        }
+        // Three curves: the triangle's patch rises too, on its three edges, to crown × 10.2√7 (the
+        // kernel test derives its size).
+        run(&mut s, "surface.boundary", json!({"curves": triangle}));
+        let (flat_area, _, flat_edges) = shape(&mut s);
+        assert!((flat_area - 100.0 * 3.0f64.sqrt()).abs() < 1e-6, "the flat triangle: {flat_area}");
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "surface.boundary", json!({"curves": triangle, "crown": 1}));
+        let (area, [lo, hi], edges) = shape(&mut s);
+        let peak = 10.2 * 7.0f64.sqrt();
+        assert!(area > 100.0 * 3.0f64.sqrt() + 1.0, "the crowned triangle: {area}");
+        assert!(lo[2] > -1e-6 && (hi[2] - peak).abs() <= 1e-4 * peak, "the crowned triangle: z {} … {}, the peak {peak}", lo[2], hi[2]);
+        assert!(same_edges(&edges, &flat_edges), "the triangle's edges moved: {edges:?} against {flat_edges:?}");
+    }
+
     #[test]
     fn a_boundary_patch_refuses_values_it_cannot_hold() {
         let mut s = new_sketch();
         let curves = two_walls(&mut s);
         let extra = ids(&run(&mut s, "sketch.line", json!({"points": [[30, 30], [40, 40]]}))["created"]["curves"])[0].clone();
-        // A loop of three: the crown is the bridge's, not the flat loop patch's.
-        let a = ids(&run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, 0]]}))["created"]["curves"])[0].clone();
-        let b = ids(&run(&mut s, "sketch.line", json!({"points": [[20, 0], [10, 15]]}))["created"]["curves"])[0].clone();
-        let c = ids(&run(&mut s, "sketch.line", json!({"points": [[10, 15], [0, 0]]}))["created"]["curves"])[0].clone();
-        let e = s.execute("surface.boundary", &json!({"curves": [a, b, c], "crown": 1})).unwrap_err().to_string();
-        assert!(e.contains("not supported yet") && e.contains("crown"), "three boundaries with a crown: {e}");
         // Curves out of loop order.
         let e = s.execute("surface.boundary", &json!({"curves": [curves[0], curves[1], extra]})).unwrap_err().to_string();
         assert!(e.contains("loop order"), "{e}");

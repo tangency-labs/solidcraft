@@ -4,7 +4,8 @@
 //! A save with the display cache keeps each body's evaluated display mesh
 //! (docs/design-container.md, "Provisional saved display"). This reads it without the kernel:
 //! the manifest's body slices, each an `SCMESH01` (positions and triangles) or `SCMESH02` (also a
-//! normal per triangle corner) blob, bounded as the writer bounds them. The result is one flat
+//! normal per triangle corner) blob, or an `SCCOPY01` one (an earlier slice's mesh placed again, as
+//! a part placed many times is kept), bounded as the writer bounds them. The result is one flat
 //! list of triangle corners centred on the model, which a GPU draws in a single call. The mesh is
 //! for looking at only: nothing here measures, picks or edits.
 
@@ -14,8 +15,10 @@ use serde::Deserialize;
 
 use crate::{open, part};
 
-/// The display cache's format tag (`PREVIEW_VERSION` in crates/io/src/design.rs).
-const FORMAT: &str = "solidcraft-preview/1";
+/// The display cache's format tag (`PREVIEW_VERSION` in crates/io/src/design.rs), and the one
+/// before it, which had no placed copies: an older design's meshes still show.
+const FORMAT: &str = "solidcraft-preview/2";
+const FORMAT_WITHOUT_COPIES: &str = "solidcraft-preview/1";
 const MAX_MANIFEST: u64 = 64 << 10;
 /// The writer's bounds: bytes, bodies and triangles of the whole cache.
 const MAX_DATA: u64 = 8 << 20;
@@ -58,20 +61,40 @@ pub fn model(path: &Path) -> Option<Model> {
 pub fn decode(manifest: &[u8], data: &[u8]) -> Option<Model> {
     let manifest: Manifest = serde_json::from_slice(manifest).ok()?;
     // The build that wrote it doesn't matter here: an older mesh still shows the design's shape.
-    if manifest.format != FORMAT || manifest.meshes.is_empty() || manifest.meshes.len() > MAX_BODIES {
+    let copies = manifest.format == FORMAT;
+    if !(copies || manifest.format == FORMAT_WITHOUT_COPIES) || manifest.meshes.is_empty() || manifest.meshes.len() > MAX_BODIES {
         return None;
     }
-    let mut bodies = Vec::with_capacity(manifest.meshes.len());
+    let mut bodies: Vec<(Mesh, [f32; 3])> = Vec::with_capacity(manifest.meshes.len());
     let mut end = 0_usize;
     let mut triangles = 0_usize;
+    // As the writer counts them: a placed copy is the whole mesh it shows, so a small file cannot
+    // unfold into more than a cache may hold. `full[i]` is slice i's length when it is a mesh
+    // stored in full, `None` for a copy.
+    let mut expanded = 0_usize;
+    let mut full: Vec<Option<usize>> = Vec::with_capacity(manifest.meshes.len());
     for entry in &manifest.meshes {
         if entry.offset != end {
             return None;
         }
         end = end.checked_add(entry.length)?;
-        let mesh = Mesh::decode(data.get(entry.offset..end)?)?;
+        let slice = data.get(entry.offset..end)?;
+        let (mesh, shown_len) = match PlacedCopy::decode(slice).filter(|_| copies) {
+            // Only an earlier mesh stored in full can be shown again.
+            Some(copy) => {
+                let copy = copy?;
+                let shown_len = full.get(copy.of).copied().flatten()?;
+                full.push(None);
+                (bodies.get(copy.of)?.0.placed(&copy.placement)?, shown_len)
+            }
+            None => {
+                full.push(Some(entry.length));
+                (Mesh::decode(slice)?, entry.length)
+            }
+        };
+        expanded = expanded.checked_add(shown_len)?;
         triangles = triangles.checked_add(mesh.triangles.len() / 3)?;
-        if triangles > MAX_TRIANGLES {
+        if triangles > MAX_TRIANGLES || expanded as u64 > MAX_DATA {
             return None;
         }
         let color = entry.color.filter(|c| c.iter().all(|v| (0.0..=1.0).contains(v))).unwrap_or(DEFAULT_COLOR);
@@ -98,7 +121,33 @@ pub fn decode(manifest: &[u8], data: &[u8]) -> Option<Model> {
     Some(Model { vertices, radius: radius as f32 })
 }
 
+/// A slice that is an earlier slice's mesh placed again (`encode_placed_copy` in
+/// crates/io/src/design.rs): `SCCOPY01`, the slice's index and its placement's sixteen numbers.
+struct PlacedCopy {
+    of: usize,
+    /// A point `p` of the mesh shows at `[p.x p.y p.z 1] · placement`.
+    placement: [[f64; 4]; 4],
+}
+
+impl PlacedCopy {
+    /// `None` for a slice that is no placed copy, `Some(None)` for one that is damaged.
+    fn decode(bytes: &[u8]) -> Option<Option<PlacedCopy>> {
+        let rest = bytes.strip_prefix(b"SCCOPY01")?;
+        Some((|| {
+            let (numbers, []) = rest.as_chunks::<8>() else { return None };
+            let [of, cells @ ..] = numbers else { return None };
+            let cells: &[[u8; 8]; 16] = cells.try_into().ok()?;
+            let mut placement = [[0.0; 4]; 4];
+            for (cell, bytes) in placement.as_flattened_mut().iter_mut().zip(cells) {
+                *cell = Some(f64::from_le_bytes(*bytes)).filter(|v| v.is_finite() && v.abs() <= MAX_COORDINATE)?;
+            }
+            Some(PlacedCopy { of: usize::try_from(u64::from_le_bytes(*of)).ok()?, placement })
+        })())
+    }
+}
+
 /// One body's mesh blob, checked as the app's reader checks it.
+#[derive(Clone)]
 struct Mesh {
     positions: Vec<f64>,
     triangles: Vec<u32>,
@@ -142,6 +191,17 @@ impl Mesh {
         fine.then_some(mesh)
     }
 
+    /// This mesh under `placement`, checked as a decoded one is: its points moved, its normals
+    /// turned (the placement's translation left out; [`Mesh::corners`] gives them their length).
+    fn placed(&self, placement: &[[f64; 4]; 4]) -> Option<Mesh> {
+        let under = |values: &[f64], moved: f64| -> Vec<f64> { values.as_chunks::<3>().0.iter().flat_map(|p| apply(placement, *p, moved)).collect() };
+        let mut mesh = self.clone();
+        mesh.positions = under(&self.positions, 1.0);
+        mesh.normals = under(&self.normals, 0.0);
+        let fine = mesh.positions.iter().all(|v| v.is_finite() && v.abs() <= MAX_COORDINATE) && mesh.normals.iter().all(|v| v.is_finite());
+        fine.then_some(mesh)
+    }
+
     /// Push this mesh's triangle corners, moved by `-center`, onto `out`.
     fn corners(&self, center: [f64; 3], color: [f32; 3], out: &mut Vec<Vertex>) {
         let at = |i: u32| -> [f64; 3] {
@@ -158,6 +218,13 @@ impl Mesh {
             }
         }
     }
+}
+
+/// `[p.x p.y p.z w] · m`: a point under the placement `m` with `w` 1, a direction with `w` 0.
+/// This crate reads a file with no other crate of the workspace, so the few sums a picture needs
+/// are here, as [`cross`] is.
+fn apply(m: &[[f64; 4]; 4], p: [f64; 3], w: f64) -> [f64; 3] {
+    std::array::from_fn(|axis| p[0] * m[0][axis] + p[1] * m[1][axis] + p[2] * m[2][axis] + w * m[3][axis])
 }
 
 fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
@@ -191,17 +258,20 @@ struct Entry {
 }
 
 /// How a file browser looks at a model: turned with the pointer as a ball under it (an arcball),
-/// then zoomed, with an orthographic projection as the app's default camera. It starts at the
-/// app's isometric Home view, Z up.
+/// panned across the view and zoomed, with an orthographic projection as the app's default camera.
+/// It starts at the app's isometric Home view, Z up.
 ///
 /// A drag turns the model about every axis: from the middle of the view it tips the model the way
 /// the pointer goes, near the edge it turns it about the line of sight. The turn depends only on
 /// where the drag started and where the pointer is now, so going back to the start of a drag
-/// brings the model back to where it was.
+/// brings the model back to where it was. Panning shifts the point at the middle of the view in
+/// model space, so zooming and orbiting afterwards stay centred on the region the user panned to.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Orbit {
     /// The view's right, up and back (towards the eye) directions in model space, orthonormal.
     pub axes: [[f32; 3]; 3],
+    /// The point in model space at the middle of the view, in units of the model's radius.
+    pub target: [f32; 3],
     /// 1 fits the model in the view; larger is closer.
     pub zoom: f32,
 }
@@ -213,6 +283,13 @@ pub struct Grab {
     from: [f32; 3],
 }
 
+/// Where a pan drag started: the target then, and the pointer's place in the view.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Pan {
+    target: [f32; 3],
+    from: [f32; 2],
+}
+
 impl Default for Orbit {
     /// The isometric view, as the saved picture and the app's Home view.
     fn default() -> Self {
@@ -221,7 +298,7 @@ impl Default for Orbit {
         let (sp, cp) = pitch.sin_cos();
         let back = [-sy * cp, -cy * cp, sp];
         let right = [cy, -sy, 0.0];
-        Orbit { axes: [right, ball::cross(back, right), back], zoom: 1.0 }
+        Orbit { axes: [right, ball::cross(back, right), back], target: [0.0; 3], zoom: 1.0 }
     }
 }
 
@@ -269,6 +346,8 @@ pub struct Matrices {
 
 /// How much more the model turns than the ball under the pointer would.
 const TURN_GAIN: f32 = 2.0;
+/// How far `target` may move from the model's middle, in units of the model's radius.
+const MAX_PAN: f32 = 2.0;
 
 impl Orbit {
     /// Start a drag at view point `x`, `y` (points from the bottom left) of a view `width` by
@@ -315,6 +394,37 @@ impl Orbit {
         self.axes = [right, ball::cross(back, right), back];
     }
 
+    /// Start panning at view point `x`, `y` (points from the bottom left) of a view `width` by
+    /// `height`. `None` for a point or size that isn't one.
+    pub fn pan_start(&self, x: f32, y: f32, width: f32, height: f32) -> Option<Pan> {
+        let valid_size = width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0;
+        if !(valid_size && x.is_finite() && y.is_finite() && self.target.iter().all(|v| v.is_finite())) {
+            return None;
+        }
+        Some(Pan { target: self.target, from: [x, y] })
+    }
+
+    /// Shift the view so the point under the pointer at the start of `pan` stays under `x`, `y`.
+    pub fn pan_to(&mut self, pan: &Pan, x: f32, y: f32, width: f32, height: f32) {
+        let valid_size = width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0;
+        if !(valid_size && x.is_finite() && y.is_finite() && self.zoom.is_finite() && self.zoom > 0.0) {
+            return;
+        }
+        // The visible span along the shorter side is 2 * 1.1 / zoom model radii.
+        let scale = 2.2 / (self.zoom * width.min(height));
+        if !scale.is_finite() {
+            return;
+        }
+        let (dx, dy) = (x - pan.from[0], y - pan.from[1]);
+        let [right, up, _] = self.axes;
+        let raw: [f32; 3] = std::array::from_fn(|i| pan.target[i] - (right[i] * dx + up[i] * dy) * scale);
+        let length = ball::dot(raw, raw).sqrt();
+        if !length.is_finite() {
+            return;
+        }
+        self.target = if length > MAX_PAN { raw.map(|v| v * (MAX_PAN / length)) } else { raw };
+    }
+
     /// Zoom by `factor` (above 1 is closer), within 1/20 and 50 times the fitted view.
     pub fn zoom_by(&mut self, factor: f32) {
         if factor.is_finite() && factor > 0.0 {
@@ -322,13 +432,20 @@ impl Orbit {
         }
     }
 
+    /// Return to the starting isometric view, centred and fitted.
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
     /// The matrices for a model of `radius` in a view `aspect` (width / height) wide.
     pub fn matrices(&self, radius: f32, aspect: f32) -> Matrices {
         let aspect = if aspect.is_finite() && aspect > 0.0 { aspect } else { 1.0 };
         let radius = if radius.is_finite() && radius > 0.0 { radius } else { 1.0 };
+        let zoom = if self.zoom.is_finite() && self.zoom > 0.0 { self.zoom } else { 1.0 };
+        let target = if self.target.iter().all(|v| v.is_finite()) { self.target } else { [0.0; 3] };
         let [right, up, back] = self.axes;
         // Half the visible height: the model's sphere fits the shorter side, with a margin.
-        let half = radius * 1.1 / (self.zoom * aspect.min(1.0));
+        let half = radius * 1.1 / (zoom * aspect.min(1.0));
         let (x, y) = (1.0 / (half * aspect), 1.0 / half);
         let depth = 1.0 / (radius * 2.2);
         let rows = [right.map(|v| v * x), up.map(|v| v * y), back.map(|v| -v * depth)];
@@ -340,6 +457,9 @@ impl Orbit {
                 view[col * 4 + row] = axis[col];
             }
         }
+        // Keep depth centred on the model's origin so panning never clips against near or far.
+        clip[12] = -ball::dot(rows[0], target) * radius;
+        clip[13] = -ball::dot(rows[1], target) * radius;
         clip[14] = 0.5;
         clip[15] = 1.0;
         view[15] = 1.0;

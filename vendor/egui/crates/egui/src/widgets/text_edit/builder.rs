@@ -1,16 +1,15 @@
 use alloc::sync::Arc;
 
-use emath::{Rect, TSTransform};
+use emath::{GuiRounding as _, Rect, TSTransform};
 use epaint::text::{Galley, LayoutJob, TextWrapMode, cursor::CCursor};
 
 use crate::{
     Align, Align2, AsIdSalt, AtomExt as _, AtomKind, Atoms, Color32, Context, CursorIcon, Event,
-    EventFilter, FontSelection, Frame, IMEPurpose, Id, IdSalt, ImeEvent, IntoAtoms,
-    IntoSizedResult, Key, KeyboardShortcut, Margin, Modifiers, NumExt as _, Response, Sense,
-    SizedAtomKind, TextBuffer, TextStyle, Ui, Vec2, Widget, WidgetAtom, WidgetInfo,
-    WidgetWithState,
+    EventFilter, FontId, FontSelection, Frame, IMEPurpose, Id, IdSalt, ImeEvent, IntoAtoms,
+    IntoSizedResult, Key, KeyboardShortcut, Margin, Modifiers, NumExt as _, Painter, Response,
+    Sense, SizedAtomKind, TextBuffer, TextStyle, TextFormat, Ui, Vec2, Widget, WidgetAtom,
+    WidgetInfo, WidgetWithState,
     class::{ClassName, Classes, HasClasses},
-    epaint,
     os::OperatingSystem,
     output::OutputEvent,
     response,
@@ -96,6 +95,14 @@ pub struct TextEdit<'t> {
     return_key: Option<KeyboardShortcut>,
     background_color: Option<Color32>,
     classes: Classes,
+}
+
+fn default_align(multiline: bool) -> Align2 {
+    if multiline {
+        Align2::LEFT_TOP
+    } else {
+        Align2::LEFT_CENTER
+    }
 }
 
 impl WidgetWithState for TextEdit<'_> {
@@ -404,6 +411,9 @@ impl<'t> TextEdit<'t> {
     }
 
     /// Set the align of the inner text.
+    ///
+    /// The default is [`Align2::LEFT_CENTER`] for singleline text, and [`Align2::LEFT_TOP`] for
+    /// multiline text, unless the style sets an alignment.
     #[inline]
     pub fn align(mut self, align: Align2) -> Self {
         self.align = Some(align);
@@ -414,7 +424,8 @@ impl<'t> TextEdit<'t> {
     #[deprecated = "Use `align` instead"]
     #[inline]
     pub fn horizontal_align(mut self, align: Align) -> Self {
-        self.align.get_or_insert(Align2::LEFT_TOP).set_x(align);
+        let default_align = default_align(self.multiline);
+        self.align.get_or_insert(default_align).set_x(align);
         self
     }
 
@@ -422,7 +433,8 @@ impl<'t> TextEdit<'t> {
     #[deprecated = "Use `align` instead"]
     #[inline]
     pub fn vertical_align(mut self, align: Align) -> Self {
-        self.align.get_or_insert(Align2::LEFT_TOP).set_y(align);
+        let default_align = default_align(self.multiline);
+        self.align.get_or_insert(default_align).set_y(align);
         self
     }
 
@@ -547,7 +559,7 @@ impl<'t> TextEdit<'t> {
 
         let align = align
             .or(atom_layout_style.align2)
-            .unwrap_or_else(|| ui.layout().align2());
+            .unwrap_or_else(|| default_align(multiline));
 
         let text_color = text_color
             .or_else(|| ui.visuals().override_text_color)
@@ -720,8 +732,12 @@ impl<'t> TextEdit<'t> {
 
             // TODO(servo/rust-smallvec#146): Use extend_right instead of the loop once we have
             // smallvec 2.0. Using `extend_right` here won't compile, due to lifetime issues.
+            // SolidCraft: give the prefix the field's alignment, as the text and hint atoms
+            // below get it, so the vertical-centring lift treats the affixes exactly as it
+            // treats the text: lifted in a centred field, kept where it stands in a
+            // top-aligned one (SolidCraft #23381).
             for atom in prefix {
-                atoms.push_right(atom);
+                atoms.push_right(atom.atom_align(align));
             }
 
             if text.as_str().is_empty() && !hint_text.is_empty() {
@@ -749,8 +765,7 @@ impl<'t> TextEdit<'t> {
                     }
 
                     // Align the hint text the same as the input text so the hint, the
-                    // cursor, and the typed text all share one alignment. The default
-                    // `align` is `LEFT_TOP`, which keeps multi line text edits unchanged.
+                    // cursor, and the typed text all share one alignment.
                     atoms.push_right(atom.atom_align(align));
                 }
 
@@ -803,7 +818,7 @@ impl<'t> TextEdit<'t> {
             // TODO(servo/rust-smallvec#146): Use extend_right instead of the loop once we have
             // smallvec 2.0. Using `extend_right` here won't compile, due to lifetime issues.
             for atom in suffix {
-                atoms.push_right(atom);
+                atoms.push_right(atom.atom_align(align)); // SolidCraft: see the prefix loop, #23381.
             }
 
             let min_height = (min_inner_height + frame.total_margin().sum().y).at_least(min_size.y);
@@ -846,6 +861,14 @@ impl<'t> TextEdit<'t> {
         let text_clip_rect = inner_rect;
         let painter = ui.painter_at(text_clip_rect.expand(1.0)); // expand to avoid clipping cursor
 
+        // SolidCraft: compute the optical lift once, so the preview cursor, the row and
+        // the caret all stand on the same lifted baseline (#23381).
+        let cap_ink_rise = if align.y() == Align::Center {
+            galley_cap_ink_rise(ui.painter(), &galley)
+        } else {
+            0.0
+        };
+
         if interactive && let Some(pointer_pos) = response.interact_pointer_pos() {
             if response.hovered() && text.is_mutable() {
                 ui.output_mut(|o| o.mutable_text_under_cursor = true);
@@ -863,7 +886,7 @@ impl<'t> TextEdit<'t> {
             {
                 // text cursor preview:
                 let cursor_rect = TSTransform::from_translation(
-                    inner_rect.min.to_vec2() - vec2(galley.rect.left(), 0.0),
+                    inner_rect.min.to_vec2() - vec2(galley.rect.left(), cap_ink_rise),
                 ) * cursor_rect(&galley, &cursor_at_pointer, row_height);
                 text_selection::visuals::paint_cursor_end(&painter, ui.visuals(), cursor_rect);
             }
@@ -878,7 +901,16 @@ impl<'t> TextEdit<'t> {
             );
 
             if did_interact || response.clicked() {
-                ui.memory_mut(|mem| mem.request_focus(response.id));
+                // A new press moves the caret, so it ends any composition even when this
+                // widget already has focus. The frames of a drag that follows must not:
+                // on Android an interrupt hides and re-shows the soft keyboard (#8884).
+                let new_press = ui.input(|i| i.pointer.any_pressed());
+                ui.memory_mut(|mem| {
+                    mem.request_focus(response.id);
+                    if new_press {
+                        mem.interrupt_ime();
+                    }
+                });
                 state.cursor_purpose = TextEditCursorPurpose::Selection;
 
                 state.last_interaction_time = ui.input(|i| i.time);
@@ -918,7 +950,10 @@ impl<'t> TextEdit<'t> {
                 .set_char_range(Some(CCursorRange::one(ccursor)));
             state.cursor_purpose = TextEditCursorPurpose::Selection;
             state.last_interaction_time = ui.input(|i| i.time);
-            ui.memory_mut(|mem| mem.request_focus(id));
+            ui.memory_mut(|mem| {
+                mem.request_focus(id);
+                mem.interrupt_ime(); // the text was inserted at the click position
+            });
 
             text_changed = true;
             ui.ctx().request_repaint(); // The galley is now stale
@@ -936,6 +971,16 @@ impl<'t> TextEdit<'t> {
             .align_size_within_rect(galley.size(), inner_rect)
             .intersect(inner_rect) // limit pos to the response rect area
             .min;
+        // SolidCraft: optical vertical centring. `align_size_within_rect` centres the row box,
+        // but that is not where a centred line of text should read: a font's capitals sit low
+        // in their row box (the ascent exceeds the cap height, and a descent hangs under the
+        // baseline), so a vertically centred field's text reads low in its frame. Lift the row
+        // by the distance from the middle of its row box to the middle of a capital's ink,
+        // measured from a fixed probe glyph rather than the text itself, so the baseline never
+        // moves while one types (SolidCraft #23381).
+        if align.y() == Align::Center {
+            galley_pos.y -= cap_ink_rise;
+        }
         let align_offset = inner_rect.left_top() - galley_pos;
 
         // Visual clipping for singleline text editor with text larger than width
@@ -965,6 +1010,9 @@ impl<'t> TextEdit<'t> {
         } else {
             state.text_offset = align_offset;
         }
+
+        // Centered text can land between pixels, which blurs it:
+        let galley_pos = galley_pos.round_to_pixels(ui.pixels_per_point());
 
         let selection_changed = if let (Some(cursor_range), Some(prev_cursor_range)) =
             (cursor_range, prev_cursor_range)
@@ -1631,4 +1679,35 @@ fn check_for_mutating_key_press(
 
         _ => None,
     }
+}
+
+/// How far the middle of a capital's ink sits below the middle of its row box, in points, for
+/// `font`. Used to lift vertically centred single-row text so its capitals read centred; see
+/// its use in [`crate::TextEdit`]'s paint (SolidCraft #23381). Lays out one fixed probe glyph
+/// rather than reading the laid-out text, so the result follows the font, its size and the
+/// pixels-per-point, and never moves with what is typed.
+pub fn cap_ink_rise(painter: &Painter, font: &FontId) -> f32 {
+    let job =
+        LayoutJob::single_section("H".to_owned(), TextFormat::simple(font.clone(), Color32::WHITE));
+    let probe = painter.layout_job(job);
+    let row = &probe.rows[0];
+    row.visuals.mesh_bounds.center().y - 0.5 * row.size.y
+}
+
+/// How far to lift `galley` so a vertically centred line of text reads centred in its row
+/// box: [`cap_ink_rise`] for the font `galley` was laid out with, or `0.0` for a multi-row
+/// galley, which is centred as a block rather than on one baseline. Use with
+/// [`Align::Center`] on the cross axis of whatever contains the text (SolidCraft #23381).
+pub fn galley_cap_ink_rise(painter: &Painter, galley: &Galley) -> f32 {
+    if galley.rows.len() != 1 {
+        return 0.0;
+    }
+    let font = galley.job.sections.first().map_or_else(
+        || {
+            let ctx = painter.ctx();
+            TextStyle::Body.resolve(&ctx.style_of(ctx.theme()))
+        },
+        |section| section.format.font_id.clone(),
+    );
+    cap_ink_rise(painter, &font)
 }

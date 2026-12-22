@@ -24,7 +24,8 @@ that rule's thickness), `corner_relief_shape` (`notch`|`round`|`rectangular`|`te
 - `k_factor` is validated to 0…1, `bend_radius` to at least 0.
 - The default rule is Steel (mm), 2.5 mm thick, K 0.44, bend radius = thickness, relief width =
   thickness, relief depth = thickness × 0.5.
-- A flange refuses `thickness`, `k_factor` and `bend_radius`: they belong to the rule.
+- A flange refuses `thickness`, `k_factor` and `bend_radius`: they belong to the rule. An edge
+  flange is the exception for the K-factor: its own `k_factor` or `bend_allowance` (below).
 - `sheet.rules` lists the rules and the active one.
 
 ### `sheet.flange`
@@ -35,7 +36,10 @@ includes every profile and fills those holes; explicit profile picks select only
 Contour: `sketch`, `curves` (an open chain of lines and tangent arcs), `distance`, `rule?`, `flip?`, `reverse?`.
 Edge: `edges`, `height`, `angle?` (default 90°), `radius?` (default: the rule's), `height_from?`
 (`outer`|`inner`|`tangent`), `position?` (`inside`|`outside`|`middle`|`material_outside`|
-`tangent`), `flip?`, `body?`, `corner_relief_shape?`, `corner_relief?`, `then?`, `name?`,
+`tangent`), `offset?` (a length: the bend moves that far out past its position, in where negative),
+`start_setback?`, `end_setback?` (lengths: the flange and its bend stop that far short of each end
+of the edge), `start_extension?`, `end_extension?` (lengths: the flange's flat runs that far past
+its bend's ends), `flip?`, `body?`, `corner_relief_shape?`, `corner_relief?`, `then?`, `name?`,
 `body_name?`.
 
 An `edges` entry is `[x,y,z]` on a top or bottom edge, `{x,y,z}`, or
@@ -62,19 +66,48 @@ name. When you omit `name`, the command returns the last bend's feature ID and n
 ### `sheet.unfold`, `sheet.refold`, `sheet.convert`, `sheet.perforate`
 - `sheet.unfold {"body":"..."}` unfolds every bend; `sheet.refold` folds it back.
 - `sheet.convert`: `body`, `face` (a point on the large flat face or its name), `rule?`, `bends?`.
+  Walls round an opening that meet at its corners (a collar modelled as a solid) convert, and so
+  does `sheet.recognize`, with each corner cut on its diagonal: the walls' ends give up a triangle
+  each, and a note says how much. Two walls standing apart by the sheet's thickness at a corner
+  that is square (each its own box, as long as its edge) are cut the same way; one ending further
+  short is refused.
 - `sheet.perforate`: `diameter`, `pitch`, `margin?`, `pattern?` (`staggered`|`square`), `body?`,
-  `sketch?`+`profiles?`; holes go in the flat pattern, the DXF and the volume, not the B-rep.
+  `sketch?`+`profiles?`, `cut?`; holes go in the flat pattern, the DXF and the volume, and with
+  `cut: "model"` (margin at least 0.01) into the B-rep too, each hole on a flat panel clear of every
+  bend (a bend made later keeps the holes it runs through out of the B-rep).
+
+### `sheet.hardware`
+- `sheet.hardware {"kind":"nut","thread":"M3","position":[x,y,z]}` (or `sketch`+`points?`, `single?`): the
+  mounting hole of a self-clinching nut, flush nut (`flush_nut`), stud or standoff, cut through the sheet
+  and recorded on the hole (`hardware`: kind, thread, `length`, `part` such as `nut.m3`). `length` is
+  required for a stud or standoff and refused for a nut; `diameter?` is the table's size to 0.08 mm over.
+- The hole is a plain through hole: folded, in the flat pattern and in the DXF. It has no thread of its
+  own. Sizes: `docs/hardware-catalogue.md` (nuts M2.5-M8, flush nuts M2.5-M6, studs M3-M8, standoffs M3-M5).
+- A sheet thinner than the hardware needs is refused. A centre nearer an edge, a cut-out or a bend than
+  the table's minimum is a `warning` in the reply (the hole is still cut); a bend is measured to where the
+  bend starts. A later change of gauge warns instead of failing the timeline.
+- Redefine with `timeline.redefine {"command":"sheet.hardware"}`, never `solid.hole`.
+- `sheet.flat_pattern` lists each hardware hole under `hardware`: `kind`, `thread`, `length` (null for a
+  nut), `part`, `position` (the hole's centre in the flat) and `hole_diameter`. The key is left out when
+  the sheet has none, and a hole a later cut took away is not listed.
+- `sheet.export_dxf` is the sheet and its mounting holes only: the hardware is not in the file. With
+  `hardware_notes: true` it also puts a note beside each hardware hole, `M3 nut` or `M4 stud 10 mm`, on
+  layer `HARDWARE` (as high as `note_height`), with `layers: roles`; `layers: single` leaves the notes out.
+- In the app: the Press-in Hardware button of the Sheet Metal tab opens a window with the kind, the thread
+  (only the sizes the table has for the kind), a stud's or standoff's length and the place picked on a
+  face or at sketch points. It shows the table's numbers, the preview's refusal and its warnings. Edit
+  Feature on the hole opens the same window.
 
 ### `sheet.flat_pattern`, `sheet.export_dxf`, `sheet.export_bend_table`
 - `sheet.flat_pattern {"body":"..."}` answers `flat_size_mm` (`[x,y,thickness]`), `outline`,
   `cutouts`, `cutout_shapes`, `pockets`, `bends` (`bend`, `angle_deg`, `included_angle_deg`,
   `radius`, `direction`, `allowance`, `length`, `start`, `end` in flat coordinates),
-  `bend_zones`, `perforations`, `bores` (holes drilled along a panel into its rim) and the unfolded
+  `bend_zones`, `perforations`, `hardware`, `bores` (holes drilled along a panel into its rim) and the unfolded
   body.
 - `sheet.export_dxf`: `body?`, `path?`, `curves?` (`exact`|`arcs`), `text?` (`cut`|`etch`),
-  `bend_notes?`, `note_height?`, `bend_lines?`, `layers?` (`roles`|`single`), `per_body?`.
+  `bend_notes?`, `hardware_notes?`, `note_height?`, `bend_lines?`, `layers?` (`roles`|`single`), `per_body?`.
   Layers: `OUTLINE`, `CUT`, `TEXT`/`ETCH`, `BEND_UP`/`BEND_DOWN`, `BEND_NOTES`,
-  `POCKET_<BOTTOM|TOP|INTERNAL>_Z<from>_TO_<to>_MM`, `PERFORATION`.
+  `POCKET_<BOTTOM|TOP|INTERNAL>_Z<from>_TO_<to>_MM`, `PERFORATION`, `HARDWARE` (only with `hardware_notes`).
 - `sheet.export_bend_table`: `body?`, `format?` (`csv`|`json`), `path?`. Each row gives the bend's
   angle, direction, radius, allowance, length and its flat centre line, so an agent can check
   where a bend landed.
@@ -102,7 +135,7 @@ note's `fields`; `drawing.check` reports `empty_field` for title block cells onl
 ## The segment contract
 
 `segments` splits one picked edge's bend into stretches. Each is
-`{from, to, angle?, height?, flip?}`; no other key. `from` and `to` are unit-less fractions of the
+`{from, to, angle?, height?, flip?, relief?}`; no other key. `from` and `to` are unit-less fractions of the
 stretch the sheet still has there after cut-outs, `0` one end and `1` the other. A value left out
 falls back to the edge's own value, then the feature's.
 
@@ -130,11 +163,26 @@ falls back to the edge's own value, then the feature's.
   the outline's own direction (counter-clockwise in the flat pattern's coordinates). An
   asymmetric partition therefore depends on it: check `sheet.export_bend_table`'s flat centre
   lines, or keep the partition symmetric, and swap the fractions if the bends land mirrored.
-- **Junctions:** no bend relief is cut where two segments meet and no corner is closed there; the
-  two bends butt along the junction line. Only the outermost segments take part in corner closing
+- **Junctions:** no corner is closed where two segments meet, and by default no bend relief is cut
+  there: the two bends butt along the junction line. A segment may ask for one at the junction
+  after it with `relief`: `{"shape":"straight"|"rectangular"|"obround"|"tear"|"notch",
+  "width"?:length,"depth"?:length}` (rule's `relief_width`/`relief_depth` where left out; `round`
+  is refused as a closed hole that does not part the junction, use `obround` at depth = width/2).
+  Only the segment whose `to` is the junction takes one (never the last of an edge, never a
+  junction the merge closes). The notch is `width` across the junction, centred, from `depth`
+  before the deeper bend line out to the nearer far edge, cut from the parent panel (the base, or
+  the flange the stretches hang off) and both stretches, so the two are parted and joined only
+  through the parent panel `depth` back; `straight` and `rectangular` are the same rectangle,
+  `obround` ends its inner end in a half round, `tear` is the zero-width cut made `depth` deeper,
+  cut whatever the two stretches' sides are, `notch` is none. Half the width must fit the narrower stretch. It shows
+  on `OUTLINE`, never on `CUT`, and shortens both bends in the bend table by half the width. A
+  relief that cannot be cut refuses the feature naming `edges[i].segments[j].relief`; nothing is
+  clamped. Only the outermost segments take part in corner closing
   and end relief. Where the two stretches bend to opposite sides the blank is cut along their
   junction, from the inner bend line out to the nearer stretch's far edge, in the flat pattern and
-  the DXF: a blank joined there cannot fold, one stretch up and the next down. Stretches at
+  the DXF: a blank joined there cannot fold, one stretch up and the next down. Same-side stretches
+  stay joined unless the segment before the junction asks for a `tear`, which cuts the junction's
+  slit there too. Stretches at
   different angles can have different setbacks, depending on the rule's position (`inside` sets
   the bend line back, `outside` does not), so their bend lines can be offset; the cut starts at the
   inner of the two and so covers the strip between them, over which the folded part separates, and
@@ -172,9 +220,9 @@ The refusals are the contract; quote them when a call fails:
 |---|---|
 | `segments` on a base or contour flange | `segments is only for edge flanges (a base or contour flange has no edge to divide)` |
 | `segments` beside `edges` | `` `segments` belongs inside an `edges` item: edges [{point, segments}] `` |
-| not a list | `edges[i].segments must list segments {from, to, angle?, height?, flip?}` |
+| not a list | `edges[i].segments must list segments {from, to, angle?, height?, flip?, relief?}` |
 | count | `edges[i].segments must list 1…64 segments` |
-| unknown key | `edges[i].segments[j]: unknown key k (a segment takes from, to, angle, height and flip)` |
+| unknown key | `edges[i].segments[j]: unknown key k (a segment takes from, to, angle, height, flip and relief)` |
 | fraction missing or out of 0…1 | `edges[i].segments[j].from must be a fraction from 0 to 1` |
 | `to` not above `from` | `edges[i].segments[j].to must be more than its from` |
 | first `from` not 0 | `edges[i].segments[0].from must be 0: the segments cover the whole edge` |
@@ -186,6 +234,18 @@ The refusals are the contract; quote them when a call fails:
 | `then` with `segments` | `not supported yet: then on a segmented edge (bend each segment's far edge in its own feature)` |
 | the Flange dialog's `then` with a split edge | `edge N is split into segments: a split edge takes no `then`; bend each segment's far edge in its own feature` |
 | a split curved edge | `not supported yet: segments on a curved edge (pick a straight edge of the sheet)` |
+| `relief` without a shape | `edges[i].segments[j].relief needs a shape (straight, rectangular, obround, tear or notch)` |
+| unknown relief shape | `edges[i].segments[j].relief.shape must be straight, rectangular, obround, tear or notch` |
+| `round` relief | `edges[i].segments[j].relief.shape: a round relief is a closed hole and does not part the junction; use obround with a depth of half its width` |
+| relief width below 0.01 mm | `edges[i].segments[j].relief.width X mm is below 0.01 mm` |
+| relief on the last segment | `edges[i].segments[j].relief: the last segment of an edge has no junction after it (put the relief on the segment that ends at the junction)` |
+| relief at a junction the merge closes | `edges[i].segments[j].relief: segments a and b are one bend (same angle, height and side), so there is no junction after segment a` |
+| negative depth | `edges[i].segments[j].relief.depth must be at least 0` |
+| depth past the material inboard of the junction | `edges[i].segments[j].relief: a depth of D mm is deeper than the material inboard of the junction (R mm)` |
+| obround too shallow | `edges[i].segments[j].relief: an obround relief needs a depth of at least half its width (W mm)` |
+| width wider than the narrower stretch | `edges[i].segments[j].relief is W mm wide, wider than segment n (L mm); make the segment wider or the relief narrower` |
+| the notch splits the blank | `edges[i].segments[j].relief would cut the sheet apart; reduce its depth` |
+| a tear that parts the blank | `edges[i].segments[j].relief: a depth of D mm runs the tear from one edge of the blank to another, together with the junction cuts already there; it would part the blank` |
 
 ## Bend arithmetic
 
@@ -195,6 +255,7 @@ With bend angle θ (radians), inner radius R, thickness T and K-factor k:
 - setback from the edge for `position` `inside` (default): `(R + T) · tan(θ/2)`. `outside`: 0;
   `middle`: half of inside; `material_outside`: `R · tan(θ/2)`; `tangent`: `R + T` at 90° and
   above, `(R + T) · sin θ` below.
+  An `offset` d takes d off whichever setback the position gives (the base grows by d).
 - leg (the flat panel past the bend): the height less what sits before it, which is
   `(R + T) · tan(θ/2)` for `height_from` `outer`, `R · tan(θ/2)` for `inner`, and `R + T` for
   `tangent` past 90°.
@@ -215,21 +276,54 @@ Ask the shop for the rule: thickness, K-factor (or a 90° deduction or allowance
 relief width and depth, the gap between flanges that meet at a corner, and the corner relief. Never
 invent a K-factor: it depends on the material, the tooling and the grain direction.
 
-Today's build unfolds every bend from the rule's K-factor. OPEN DRAFT PR #9911 adds
-`unfold_method` (`KFactor`|`Deduction`|`Allowance`) and a 90° deduction or allowance value per
-rule, and derives K = (2·BA90/π − R)/T; it is not in the build from this branch. When it lands, a
-rule can take a shop's chart value instead of a K-factor, and the skill's arithmetic above stays
-the same because the engine still unfolds from one K.
+Every bend unfolds from the rule's K-factor. A rule can give that K-factor directly
+(`unfold_method` `k_factor`, the default) or take a shop's chart value instead: `unfold_method`
+`deduction` or `allowance`, with `unfold_value` the 90° bend deduction or allowance for the rule's
+thickness and radius. The rule derives K = (2·BA90/π − R)/T, with BA90 = 2·(R + T) − BD90 for a
+deduction, and refuses a value whose K is outside 0…1, naming the range. The arithmetic above
+stays the same: read the derived K from `sheet.rules` (`values.k_factor`). One chart value fits
+one thickness and radius, so make one rule per chart line. A library pick (`material` with
+`gauge`) changes the thickness, so it takes such a rule back to `k_factor`, said in `notes`,
+unless the same call gives `unfold_method` or `unfold_value`.
+
+A bend made at another angle or with another tool than the rest of the part can unfold by its own
+K-factor: give the edge flange `k_factor` (0…1), or `bend_allowance`, the flat length of the bend
+at its own angle θ, which gives it K = (BA/θ − R)/T (θ in radians). A measured allowance may give a
+K outside 0…1, and that is taken: `{"type":"edge","edges":[[50,0,2]],"height":20,"angle":30,
+"bend_allowance":"2.5 mm"}` on a 2 mm sheet with a 2 mm radius unfolds by K 1.387. Not both, and
+not on a base or contour flange. The folded part is the same; the flat, the bend table's
+`allowance` and its row's `k_factor` follow the bend's own, and the table's top `k_factor` stays the
+rule's. A converted part whose bends were laid out by a bend deduction at several angles needs
+this: a deduction at each angle is another K (BA = 2·(R + T)·tan(θ/2) − BD).
 
 ## Corners and relief
 
-- Bends of one feature that meet at a corner of the base are closed toward each other, with the
-  rule's `gap` between them, and the corner relief the rule (or the feature's
-  `corner_relief_shape`/`corner_relief`) gives.
+- Bends that meet at a corner of the base are closed toward each other (mitred), whether one
+  feature or separate features made them, with the rule's `gap` between them, and the corner
+  relief the rule (or the feature's `corner_relief_shape`/`corner_relief`) gives; between two
+  features, the relief of the later one that sets either parameter (a later feature that sets
+  neither keeps the earlier one's).
 - Two bends of one split edge never close toward each other at a junction.
-- Bends of separate features do not close toward each other.
+- `start_setback`/`end_setback` keep a flange off a corner: it stops that far short of the corner,
+  and the flange already there keeps its end.
 - A bend that ends beside more of the base gets the rule's bend relief there; a bend narrower than
   the relief width gets none, with a warning.
+- A flange on a hole's edge (an internal flange, or tongue) is laid out in the hole, narrower than
+  the edge by the rule's `relief_width` at each corner of the hole: its bend reliefs lie there,
+  inside the hole, so the hole keeps its sides as drawn, and under the bend they notch the plate
+  to `relief_depth` past where the bend starts. A hem on a hole's edge is narrowed alike. An edge
+  no longer than two relief widths is refused (`… gives up the bend relief's width, X mm, at each
+  corner of the hole: this edge, Y mm long, leaves it no width`). Its flat must lie clear in the
+  hole, or the build is refused, saying why:
+  - `a flange on a hole's edge runs X mm past the hole's edge when laid flat: …` (shorten it by
+    more than X, or make the hole longer);
+  - `a flange on a hole's edge ends on the hole's edge when laid flat, …`;
+  - `a flange on a hole's edge has no bend relief: …` (the rule's `relief_width` is 0, so the
+    tongue keeps the edge's whole width and lies along the hole's sides);
+  - `a hem on a hole's edge lies along the hole's sides when laid flat, …`, and the same for `a
+    flange on a flange in a hole`: with no relief width nothing parts them from the hole's sides;
+  - `two flanges at a corner of a hole run into each other when laid flat: …`;
+  - `two flanges on opposite edges of a hole run X mm into each other when laid flat: …`.
 
 ## Flat pattern and exports
 
@@ -238,7 +332,10 @@ Before handing a part to a shop, check:
 1. `sheet.flat_pattern`: the flat size fits the stock; the outline and cut-outs are what you
    planned; each bend's length, angle and direction match the plan.
 2. `sheet.export_bend_table {"format":"json"}`: one row per bend, with its flat centre line; the
-   allowances follow from the rule.
+   allowances follow from the rule. A junction relief that removes material (`straight`,
+   `rectangular`, `obround`) shortens both bends of that junction by half its width; `tear` cuts
+   nothing in the flat plane and `notch` is no relief, so neither shortens a bend, and angle,
+   radius and allowance do not change.
 3. `inspect.interference` and `inspect.clearance` against the mating bodies: zero overlap, the
    rule's gap or more.
 4. `sheet.export_dxf`: layers and bend notes; `bend_lines: false` when the cutter would cut them.

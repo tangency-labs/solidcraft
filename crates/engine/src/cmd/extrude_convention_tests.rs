@@ -1,7 +1,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use crate::Session;
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 use solidcraft_doc::{Document, ExtrudeConvention, FeatureKind};
 use solidcraft_geom::MeshGeom;
 
@@ -240,6 +241,122 @@ fn through_all_on_either_side_with_a_distance_on_the_other() {
     }
 }
 
+/// The second side takes the extent types of the first (#18691): Through All, or To Object with
+/// its own offset. A 40 mm cube round the origin, and an r5 hole sketched 10 mm above its
+/// middle: the first side goes up and the second down, so the removed depth is how far each
+/// reaches added together.
+#[test]
+fn the_second_side_takes_through_all_and_to_object() {
+    let hole = std::f64::consts::PI * 25.0;
+    for (settings, depth) in [
+        // Both sides through all: 10 mm up to the top face and 30 mm down to the bottom one.
+        (json!({"through_all":true,"through_all2":true}), 40.0),
+        // A distance up and through all down.
+        (json!({"distance":"5 mm","through_all2":true}), 35.0),
+        // To the bottom face, picked at a point on it; the offset carries the end 5 mm short.
+        (json!({"distance":"5 mm","to2":[0,0,-20]}), 35.0),
+        (json!({"distance":"5 mm","to2":[0,0,-20],"to_offset2":"-5 mm"}), 30.0),
+        // Through all up, to an object down.
+        (json!({"through_all":true,"to2":[0,0,-20]}), 40.0),
+        // To an object up and through all down.
+        (json!({"to":[0,0,20],"through_all2":true}), 40.0),
+        // To an object on both sides.
+        (json!({"to":[0,0,20],"to2":[0,0,-20]}), 40.0),
+    ] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length":40,"width":40,"height":40,"corner":[-20,-20,-20],"body_name":"Box"}));
+        run(&mut s, "construct.plane.offset", json!({"base":"XY","offset":10,"name":"Above"}));
+        run(&mut s, "sketch.create", json!({"plane":"Above","name":"Hole"}));
+        run(&mut s, "sketch.circle.center", json!({"center":[0,0],"radius":5}));
+        run(&mut s, "sketch.finish", json!({}));
+        let mut p = json!({"sketch":"Hole","operation":"cut","targets":["Box"],"name":"Bore"});
+        p.as_object_mut().unwrap().extend(settings.as_object().unwrap().clone());
+        run(&mut s, "solid.extrude", p);
+        let removed = |s: &Session| {
+            assert!(s.model.results.iter().all(|r| r.error.is_none()), "{settings}: {:?}", s.model.results);
+            let st = s.model.state();
+            (64000.0 - solidcraft_kernel::measure(&st.body("Box").unwrap().body).unwrap().volume) / hole
+        };
+        let deep = removed(&s);
+        assert!((deep - depth).abs() < 0.05, "{settings}: {deep} deep, want {depth}");
+        // Saved and opened again, it keeps both extents.
+        let reopened = Session::new(Document::from_json(&s.doc.to_json()).unwrap());
+        let deep = removed(&reopened);
+        assert!((deep - depth).abs() < 0.05, "{settings} reopened: {deep} deep, want {depth}");
+    }
+}
+
+/// A Join whose two To Object sides end on different bodies joins both of them, and the second
+/// side is for Two Sides: a symmetric extrude refuses it (#18691).
+#[test]
+fn a_join_to_objects_on_both_sides_joins_both_bodies() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":20,"width":20,"height":5,"corner":[-10,-10,5],"body_name":"Up"}));
+    run(&mut s, "solid.box", json!({"length":20,"width":20,"height":5,"corner":[-10,-10,-10],"body_name":"Down"}));
+    run(&mut s, "sketch.create", json!({"plane":"XY","name":"Pin"}));
+    run(&mut s, "sketch.circle.center", json!({"center":[0,0],"radius":2}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch":"Pin","to":[0,0,5],"to2":[0,0,-5],"operation":"join","name":"Pin"}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    let st = s.model.state();
+    assert_eq!(st.bodies.len(), 1, "the pin, Up and Down are one body: {:?}", st.bodies.iter().map(|b| b.name.clone()).collect::<Vec<_>>());
+    let volume = solidcraft_kernel::measure(&st.bodies[0].body).unwrap().volume;
+    let want = 2.0 * 20.0 * 20.0 * 5.0 + std::f64::consts::PI * 4.0 * 10.0;
+    assert!((volume - want).abs() < 0.5, "{volume} mm3, want {want}");
+    for second in [json!({"through_all2":true}), json!({"to2":[0,0,-5]})] {
+        let mut p = json!({"sketch":"Pin","distance":"3 mm","direction":"symmetric","operation":"new","name":"Sym"});
+        p.as_object_mut().unwrap().extend(second.as_object().unwrap().clone());
+        assert!(s.execute("solid.extrude", &p).is_err(), "{second}: a symmetric extrude has no second extent");
+    }
+}
+
+/// The second side's To Object ends on a level, so it takes a plane parallel to the sketch, a vertex
+/// or a point; a curved or slanted face is refused, not flattened (#18691). A pin 10 mm above a
+/// plate's middle goes down: the flank of a horizontal cylinder and the slope of a wedge are
+/// refused with the reason, the plate's top face is not.
+#[test]
+fn the_second_side_refuses_a_to_object_that_is_curved_or_slanted() {
+    let cases: Vec<(&str, Box<dyn Fn(&mut Session)>, serde_json::Value)> = vec![
+        (
+            "a cylinder's flank",
+            Box::new(|s: &mut Session| {
+                run(s, "sketch.create", json!({"plane":"YZ","name":"Round"}));
+                run(s, "sketch.circle.center", json!({"center":[0,-30],"radius":10}));
+                run(s, "sketch.finish", json!({}));
+                run(s, "solid.extrude", json!({"sketch":"Round","distance":40,"direction":"symmetric","name":"Target","body_name":"Target"}));
+            }),
+            json!([0, 0, -20]),
+        ),
+        (
+            "a slanted plane",
+            Box::new(|s: &mut Session| {
+                // An XZ sketch's y runs along -Z: the wedge is at Z -40 up to a slope from -30 to -20.
+                run(s, "sketch.create", json!({"plane":"XZ","name":"Wedge"}));
+                run(s, "sketch.line", json!({"points": [[-20,40],[20,40],[20,20],[-20,30]], "closed": true}));
+                run(s, "sketch.finish", json!({}));
+                run(s, "solid.extrude", json!({"sketch":"Wedge","distance":30,"direction":"symmetric","name":"Target","body_name":"Target"}));
+            }),
+            json!([0, 0, -25]),
+        ),
+    ];
+    for (what, build, pick) in cases {
+        let mut s = Session::default();
+        build(&mut s);
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{what} target: {:?}", s.model.results);
+        run(&mut s, "construct.plane.offset", json!({"base":"XY","offset":10,"name":"Above"}));
+        run(&mut s, "sketch.create", json!({"plane":"Above","name":"Pin"}));
+        run(&mut s, "sketch.circle.center", json!({"center":[0,0],"radius":2}));
+        run(&mut s, "sketch.finish", json!({}));
+        let refused = s.execute("solid.extrude", &json!({"sketch":"Pin","distance":"5 mm","to2":pick,"operation":"new","name":"Pin"}));
+        let mut errors: Vec<String> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+        errors.extend(refused.err().map(|e| e.to_string()));
+        assert!(
+            errors.iter().any(|e| e.contains("not supported yet") && e.contains("second side")),
+            "{what}: want a typed refusal naming the second side, got {errors:?}"
+        );
+    }
+}
+
 /// Through all keeps the side a saved negative distance points to (#10415): switching an inward
 /// cut to Through All must not turn it to the plane's positive side. A 40 mm cube round the
 /// origin, and an r5 hole sketched 10 mm above its middle: positive reaches 10 mm up to the
@@ -264,6 +381,40 @@ fn through_all_follows_the_sign_of_the_saved_distance() {
         let m = solidcraft_kernel::measure(&st.body("Box").unwrap().body).unwrap();
         let deep = (64000.0 - m.volume) / hole;
         assert!((deep - depth).abs() < 0.05, "{distance}: {deep} deep, want {depth}");
+    }
+}
+
+/// Designs saved before a negative distance turned Through All over (format 51 and older) took
+/// the side from Direction alone; opening one keeps that side, and saving it again too (#13198).
+/// The cube and hole of the test above, with a negative saved distance: 10 mm deep is the side
+/// above the sketch, 30 mm the side below it.
+#[test]
+fn an_older_through_all_with_a_negative_distance_keeps_its_side() {
+    let hole = std::f64::consts::PI * 25.0;
+    let deep = |s: &Session| {
+        assert!(s.model.results.iter().all(|r| r.error.is_none()));
+        let st = s.model.state();
+        (64000.0 - solidcraft_kernel::measure(&st.body("Box").unwrap().body).unwrap().volume) / hole
+    };
+    for (direction, today, older) in [("negative", 10.0, 30.0), ("positive", 30.0, 10.0)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length":40,"width":40,"height":40,"corner":[-20,-20,-20],"body_name":"Box"}));
+        run(&mut s, "construct.plane.offset", json!({"base":"XY","offset":10,"name":"Above"}));
+        run(&mut s, "sketch.create", json!({"plane":"Above","name":"Hole"}));
+        run(&mut s, "sketch.circle.center", json!({"center":[0,0],"radius":5}));
+        run(&mut s, "sketch.finish", json!({}));
+        let cut = json!({"sketch":"Hole","through_all":true,"distance":"-5 mm","direction":direction,"operation":"cut","targets":["Box"]});
+        run(&mut s, "solid.extrude", cut);
+        assert!((deep(&s) - today).abs() < 0.05, "{direction}: {} deep, want {today}", deep(&s));
+        let reopened = Session::new(Document::from_json(&s.doc.to_json()).unwrap());
+        assert!((deep(&reopened) - today).abs() < 0.05, "{direction} reopened: {} deep, want {today}", deep(&reopened));
+        let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+        saved["format"] = json!("solidcraft/51");
+        saved.as_object_mut().unwrap().remove("format_pending");
+        let old = Session::new(Document::from_json(&saved.to_string()).unwrap());
+        assert!((deep(&old) - older).abs() < 0.05, "{direction} format 51: {} deep, want {older}", deep(&old));
+        let again = Session::new(Document::from_json(&old.doc.to_json()).unwrap());
+        assert!((deep(&again) - older).abs() < 0.05, "{direction} saved again: {} deep, want {older}", deep(&again));
     }
 }
 
@@ -316,7 +467,7 @@ fn an_older_two_sided_extrude_with_a_negative_distance_keeps_its_sides() {
 fn through_all_reach_uses_exact_body_bounds() {
     let s = fixture(json!({"direction": "positive", "distance": "10 mm"}));
     let st = s.model.state();
-    let reach = super::through_all_reach(&st, &json!({"through_all": true}), solidcore_record::Vec3::ZERO);
+    let reach = super::through_all_reach(&st, &json!({"through_all": true}), cad_values::Vec3::ZERO);
     assert!(reach.is_some());
     let reach = reach.unwrap();
     assert!(reach > 10.0);
@@ -444,4 +595,288 @@ fn symmetric_offset_with_second_distance_is_rejected() {
         .unwrap_err()
         .to_string();
     assert!(err_from.contains("symmetric offset with From Object"), "unexpected error: {err_from}");
+}
+
+/// A body's exact volume.
+fn volume_of(s: &Session, name: &str) -> f64 {
+    solidcraft_kernel::measure(&s.model.state().body(name).unwrap().body).unwrap().volume
+}
+
+/// A sketch on the plane parallel to XY at height `z`, holding `rect`'s rectangle.
+fn rect_at(s: &mut Session, name: &str, z: f64, rect: [[f64; 2]; 2]) {
+    run(s, "sketch.create", json!({"plane":{"origin":[0,0,z],"x_dir":[1,0,0],"y_dir":[0,1,0]},"name":name}));
+    run(s, "sketch.rectangle.two_point", json!({"p0":rect[0],"p1":rect[1]}));
+    run(s, "sketch.finish", json!({}));
+}
+
+fn project_rectangle(s: &mut Session) {
+    run(
+        s,
+        "sketch.project",
+        json!({"refs":[
+            {"sketch":"BaseSketch","curve":"l1"},{"sketch":"BaseSketch","curve":"l2"},
+            {"sketch":"BaseSketch","curve":"l3"},{"sketch":"BaseSketch","curve":"l4"}
+        ]}),
+    );
+}
+
+/// The default join still fills the centre, but tells the caller how to pick the rim (#32645).
+#[test]
+fn a_default_join_explains_the_offset_inside_a_projected_outline() {
+    for (project, pick_rim, expected) in [(true, false, 49_072.0), (true, true, 42_928.0), (false, false, 42_928.0)] {
+        let mut s = Session::default();
+        let rectangle = json!({"center":[0,0],"corner":[40,25]});
+        run(&mut s, "sketch.create", json!({"plane":"XY","name":"BaseSketch"}));
+        run(&mut s, "sketch.rectangle.center", rectangle.clone());
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance":"10 mm","body_name":"Bracket"}));
+        run(&mut s, "sketch.create", json!({"plane":"XY","offset":"10 mm","name":"RimSketch"}));
+        if project {
+            project_rectangle(&mut s);
+        } else {
+            run(&mut s, "sketch.rectangle.center", rectangle);
+        }
+        run(&mut s, "sketch.offset", json!({"curves":["l1","l2","l3","l4"],"distance":"4 mm","side":[0,0]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let mut params = json!({"sketch":"RimSketch","distance":"3 mm","operation":"join"});
+        if pick_rim {
+            params["profiles"] = json!([{"point":[38,0]}]);
+        }
+        let reply = s.execute("solid.extrude", &params).unwrap();
+        let actual = volume_of(&s, "Bracket");
+        assert!((actual - expected).abs() < 1e-6, "project={project}, pick_rim={pick_rim}: {actual}");
+        if project && !pick_rim {
+            let warning = reply["warning"].as_str().unwrap();
+            assert!(warning.contains("projected outline") && warning.contains("profiles") && warning.contains("point"), "{warning}");
+        } else {
+            assert!(reply["warning"].is_null(), "{reply}");
+        }
+        if pick_rim {
+            let mut edit =
+                json!({"feature":reply["feature"],"command":"solid.extrude","params":{"sketch":"RimSketch","distance":"3 mm","operation":"join"}});
+            let centre = s.execute("timeline.redefine", &edit).unwrap();
+            assert!(centre["warning"].as_str().is_some_and(|w| w.contains("projected outline")), "{centre}");
+            assert!((volume_of(&s, "Bracket") - 49_072.0).abs() < 1e-6);
+            edit["params"] = params;
+            let rim = s.execute("timeline.redefine", &edit).unwrap();
+            assert!(rim["warning"].is_null(), "{rim}");
+            assert!((volume_of(&s, "Bracket") - 42_928.0).abs() < 1e-6);
+        }
+    }
+}
+
+#[test]
+fn a_default_join_ignores_a_disjoint_projected_outline() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":80,"width":50,"height":10,"corner":[-40,-25,0],"body_name":"Bracket"}));
+    rect_at(&mut s, "BaseSketch", 0.0, [[-30.0, -10.0], [-10.0, 10.0]]);
+    run(&mut s, "sketch.create", json!({"plane":"XY","offset":"10 mm","name":"Pad"}));
+    project_rectangle(&mut s);
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0":[10,-10],"p1":[30,10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let reply = s.execute("solid.extrude", &json!({"sketch":"Pad","distance":3,"operation":"join"})).unwrap();
+    assert!(reply["warning"].is_null(), "{reply}");
+    assert!((volume_of(&s, "Bracket") - 41_200.0).abs() < 1e-6);
+}
+
+#[test]
+fn extrude_to_next_ends_at_the_first_face_in_its_way() {
+    let mut s = Session::default();
+    // A 20 x 20 slab from z = 20 to 22.
+    rect_at(&mut s, "Under", 20.0, [[-5.0, -5.0], [15.0, 15.0]]);
+    run(&mut s, "solid.extrude", json!({"sketch":"Under","distance":2,"operation":"new","body_name":"Slab"}));
+    // A 10 x 10 post up from z = 0 runs to the slab's underside: 10 x 10 x 20.
+    rect_at(&mut s, "Base", 0.0, [[0.0, 0.0], [10.0, 10.0]]);
+    run(&mut s, "solid.extrude", json!({"sketch":"Base","to_next":true,"operation":"new","name":"Up","body_name":"Post"}));
+    assert!((volume_of(&s, "Post") - 2000.0).abs() < 1e-6, "{}", volume_of(&s, "Post"));
+    let FeatureKind::Extrude { extent, .. } = &s.doc.find_feature("Up").unwrap().kind else { panic!("extrude") };
+    assert!(extent.to_next && !extent.through_all);
+    // It saves `to_next`, and a design read back builds the same post.
+    let saved = serde_json::to_value(&*s.doc).unwrap();
+    let text = saved.to_string();
+    assert!(text.contains("\"to_next\":true"));
+    let read: Document = serde_json::from_value(saved).unwrap();
+    assert_eq!(read, *s.doc);
+    // `extent: to_next` says the same; started inside the slab, a cut runs on to where it leaves:
+    // 4 x 4 x 1 out of the slab's 800.
+    rect_at(&mut s, "Inside", 21.0, [[0.0, 0.0], [4.0, 4.0]]);
+    run(&mut s, "solid.extrude", json!({"sketch":"Inside","extent":"to_next","operation":"cut","targets":["Slab"]}));
+    assert!((volume_of(&s, "Slab") - 784.0).abs() < 1e-6, "{}", volume_of(&s, "Slab"));
+    // Refused: a cut that starts in air (it would end on the first face and cut nothing), a
+    // profile beside every body, and To Next with an extent it does not go with.
+    let refused = |s: &mut Session, p: Value| s.execute("solid.extrude", &p).unwrap_err().to_string();
+    rect_at(&mut s, "Air", 10.0, [[-4.0, -4.0], [-1.0, -1.0]]);
+    let e = refused(&mut s, json!({"sketch":"Air","to_next":true,"operation":"cut","targets":["Slab"]}));
+    assert!(e.contains("cuts nothing"), "{e}");
+    rect_at(&mut s, "Aside", 0.0, [[30.0, 0.0], [40.0, 10.0]]);
+    let e = refused(&mut s, json!({"sketch":"Aside","to_next":true,"operation":"new"}));
+    assert!(e.contains("meets no body"), "{e}");
+    let e = refused(&mut s, json!({"sketch":"Base","to_next":true,"through_all":true,"operation":"new"}));
+    assert!(e.contains("does not go with `to_next`"), "{e}");
+    let e = refused(&mut s, json!({"sketch":"Base","to_next":true,"direction":"symmetric","operation":"new"}));
+    assert!(e.contains("does not go with `to_next`"), "{e}");
+    let e = refused(&mut s, json!({"sketch":"Base","to_next":true,"extent":"through_all","operation":"new"}));
+    assert!(e.contains("does not go with `to_next`"), "{e}");
+}
+
+/// A post up to the next body, and its copy, follow that body when it moves: their results are not
+/// taken from the cache, though the slab is none of the bodies they operate on.
+#[test]
+fn extrude_to_next_follows_the_body_it_ends_on() {
+    let built = |z: f64| {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name":"Z","expression":format!("{z} mm"),"unit":"mm"}));
+        run(&mut s, "solid.box", json!({"length":60,"width":40,"height":5,"corner":[0,0,"Z"],"operation":"new","body_name":"Slab"}));
+        rect_at(&mut s, "Base", 0.0, [[10.0, 10.0], [20.0, 20.0]]);
+        run(&mut s, "solid.extrude", json!({"sketch":"Base","to_next":true,"operation":"new","name":"Up","body_name":"Post"}));
+        run(&mut s, "solid.pattern.rectangular", json!({"features":["Up"],"dir1":[1,0,0],"count1":2,"spacing1":20}));
+        s
+    };
+    let posts = |s: &Session| -> Vec<f64> { s.model.state().bodies.iter().filter(|b| b.name != "Slab").map(|b| volume_of(s, &b.name)).collect() };
+    let mut s = built(50.0);
+    for (z, undone) in [(50.0, false), (60.0, false), (70.0, false), (60.0, true)] {
+        if undone {
+            run(&mut s, "edit.undo", json!({}));
+        } else if z != 50.0 {
+            run(&mut s, "parameters.change", json!({"name":"Z","expression":format!("{z} mm")}));
+        }
+        let (now, afresh) = (posts(&s), posts(&built(z)));
+        assert!((volume_of(&s, "Post") - 100.0 * z).abs() < 1e-6, "slab at {z}: {now:?}");
+        assert!(now.len() == 2 && now.iter().zip(&afresh).all(|(a, b)| (a - b).abs() < 1e-6), "slab at {z}: {now:?}, built afresh {afresh:?}");
+    }
+}
+
+/// A boss from the top of the body its sketch lies on runs up to the first lid over it: the body
+/// it starts on, one behind the sketch and a lid beyond the first stop nothing. Base 20 x 20 x 10
+/// (4000), the boss 4 x 4 from z = 10 to the near lid's underside at z = 30: 4 x 4 x 20 = 320.
+/// A Join takes the body it ends on, as To Object does, so the near lid (800) joins Base: 5120.
+#[test]
+fn extrude_to_next_from_its_own_body_ends_at_the_nearest_lid() {
+    let mut s = Session::default();
+    let block = |s: &mut Session, name: &str, corner: [f64; 3], size: [f64; 3]| {
+        run(s, "solid.box", json!({"length":size[0],"width":size[1],"height":size[2],"corner":corner,"body_name":name}));
+    };
+    block(&mut s, "Base", [0.0, 0.0, 0.0], [20.0, 20.0, 10.0]);
+    block(&mut s, "Below", [0.0, 0.0, -20.0], [20.0, 20.0, 5.0]);
+    block(&mut s, "Near", [0.0, 0.0, 30.0], [20.0, 20.0, 2.0]);
+    block(&mut s, "Far", [0.0, 0.0, 40.0], [20.0, 20.0, 2.0]);
+    rect_at(&mut s, "Boss", 10.0, [[8.0, 8.0], [12.0, 12.0]]);
+    run(&mut s, "solid.extrude", json!({"sketch":"Boss","to_next":true,"operation":"join","targets":["Base"]}));
+    let base = volume_of(&s, "Base");
+    assert!((base - 5120.0).abs() < 1e-6, "{base}");
+    assert!(s.model.state().body("Near").is_none(), "the near lid joined Base");
+    for (name, v) in [("Below", 2000.0), ("Far", 800.0)] {
+        assert!((volume_of(&s, name) - v).abs() < 1e-6, "{name} {}", volume_of(&s, name));
+    }
+}
+
+/// Two profile regions run down onto a body stepped from one cone to another, each ending on its
+/// own cone. The revolve's profile, (r, z): (0, 0), (20, 0), (20, 5), (10, 10), (0, 20), so the
+/// lower cone's surface is z = 15 - r / 2 and the upper one's z = 20 - r; its volume is 3500 pi.
+/// Down from z = 30, the disc r <= 4 adds the integral of (10 + r) 2 pi r dr, 608 pi / 3, and
+/// the ring 13 <= r <= 17 that of (15 + r / 2) 2 pi r dr, 8116 pi / 3.
+#[test]
+fn extrude_to_next_ends_each_region_on_its_own_cone() {
+    use std::f64::consts::PI;
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane":{"origin":[0,0,0],"x_dir":[1,0,0],"y_dir":[0,0,1]},"name":"Profile"}));
+    run(&mut s, "sketch.line", json!({"points":[[0,0],[20,0],[20,5],[10,10],[0,20],[0,0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.revolve", json!({"sketch":"Profile","axis":"y","angle":"360 deg","operation":"new","body_name":"Steps"}));
+    assert!((volume_of(&s, "Steps") - 3500.0 * PI).abs() < 1e-6 * 3500.0 * PI);
+    run(&mut s, "sketch.create", json!({"plane":{"origin":[0,0,30],"x_dir":[1,0,0],"y_dir":[0,1,0]},"name":"Rings"}));
+    for r in [4, 13, 17] {
+        run(&mut s, "sketch.circle.center", json!({"center":[0,0],"radius":r}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    run(
+        &mut s,
+        "solid.extrude",
+        json!({"sketch":"Rings","profiles":[{"point":[0,0]},{"point":[15,0]}],"to_next":true,"direction":"negative","operation":"join","targets":["Steps"]}),
+    );
+    let st = s.model.state();
+    assert_eq!(st.bodies.len(), 1);
+    let want = (3500.0 + 608.0 / 3.0 + 8116.0 / 3.0) * PI;
+    assert!((volume_of(&s, "Steps") - want).abs() < 1e-6 * want, "{} {want}", volume_of(&s, "Steps"));
+}
+
+/// A horizontal boss extruded To Next stops on a ring-torus fillet blend perpendicular to the
+/// torus axis, including at an exact 90-degree tangent crest on a shelled wall, while a boss
+/// shifted above the crest is refused.
+#[test]
+fn extrude_to_next_stops_on_a_filleted_wall_at_a_tangent_crest() {
+    use std::f64::consts::PI;
+    let mut s = Session::default();
+    // Vertical cylinder R = 20, H = 20 with its top edge rounded at R = 6 (ring torus major 14,
+    // minor 6, centred at z = 14): volume = 6920 pi + 252 pi^2.
+    run(&mut s, "sketch.create", json!({"plane":"XY","name":"Base"}));
+    run(&mut s, "sketch.circle.center", json!({"center":[0,0],"radius":20}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch":"Base","distance":20,"operation":"new","body_name":"Drum"}));
+    run(&mut s, "solid.fillet", json!({"edges":[[20,0,20]],"radius":6}));
+    let drum_vol = 6920.0 * PI + 252.0 * PI * PI;
+    assert!((volume_of(&s, "Drum") - drum_vol).abs() < 1e-4 * drum_vol, "{}", volume_of(&s, "Drum"));
+    // Shell from the bottom face (3 mm wall) so To Next must stop on the outer wall + R6 torus
+    // fillet without entering the hollow interior.
+    run(&mut s, "solid.shell", json!({"faces":[[0,0,0]],"thickness":3,"target":"Drum"}));
+    let shelled_vol = volume_of(&s, "Drum");
+    // Shifted up by 2 mm (top at z = 22 > 20), the boss runs past the crest and is refused as
+    // missing the target body. Tested before joining `Boss` so `HighBoss` starts in free space.
+    run(&mut s, "sketch.create", json!({"plane":{"origin":[-30,0,0],"x_dir":[0,1,0],"y_dir":[0,0,1]},"name":"HighBoss"}));
+    run(&mut s, "sketch.circle.center", json!({"center":[0,16],"radius":6}));
+    run(&mut s, "sketch.finish", json!({}));
+    let err = s.execute("solid.extrude", &json!({"sketch":"HighBoss","to_next":true,"operation":"join","targets":["Drum"]})).unwrap_err().to_string();
+    assert!(err.contains("meets no body"), "{err}");
+    // Boss of radius 6 centred at (y = 0, z = 14), extruded +X from x = -30 To Next: grazes the
+    // torus crest at (-14, 0, 20) where the outward normal is +Z (exact 90 degrees to +X).
+    // Added volume = integral over y^2 + (z - 14)^2 <= 36 of 30 - sqrt(r(z)^2 - y^2) = 1208.407224.
+    run(&mut s, "sketch.create", json!({"plane":{"origin":[-30,0,0],"x_dir":[0,1,0],"y_dir":[0,0,1]},"name":"Boss"}));
+    run(&mut s, "sketch.circle.center", json!({"center":[0,14],"radius":6}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch":"Boss","to_next":true,"operation":"join","targets":["Drum"]}));
+    let added = volume_of(&s, "Drum") - shelled_vol;
+    assert!((added - 1_208.407_224_228).abs() < 1e-4 * 1_208.407_224_228, "{added}");
+    assert_eq!(s.model.state().bodies.len(), 1);
+}
+
+/// Refs #6750: replay the reported command workflow with hand-checkable dimensions.
+#[test]
+fn negative_distance_cut_from_cube_face_makes_a_through_hole() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":10,"width":10,"height":5}));
+    run(&mut s, "sketch.create", json!({"plane":{"face":[5,5,5]},"project_edges":false}));
+    run(&mut s, "sketch.circle.center", json!({"center":[5,5],"radius":1}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch":2,"distance":"-5mm","direction":"positive","operation":"cut"}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()));
+    let measured = s.execute("inspect.measure", &json!({})).unwrap();
+    let bodies = measured["bodies"].as_array().unwrap();
+    assert_eq!(bodies.len(), 1);
+    assert_eq!(bodies[0]["closed"], json!(true));
+    // A 10 × 10 × 5 block minus a radius-1 cylinder through its thickness.
+    let expected = 500.0 - 5.0 * std::f64::consts::PI;
+    assert!((bodies[0]["volume_mm3"].as_f64().unwrap() - expected).abs() < 1e-5);
+    assert_eq!(bodies[0]["face_types"]["cylinder"], json!(1));
+}
+
+#[test]
+fn an_extent_that_is_not_a_keyword_is_refused_not_dropped() {
+    // The shape `timeline.inspect` shows, and a stray word: both used to be ignored (#31759).
+    use crate::schema::ParamCheck;
+    for mode in [ParamCheck::Off, ParamCheck::Warn, ParamCheck::Strict] {
+        for extent in [json!({"distance":8,"taper":"5 deg"}), json!("bogus")] {
+            for distance in [json!(8), Value::Null] {
+                let mut s = Session { param_check: mode, ..Session::default() };
+                run(&mut s, "sketch.create", json!({"plane":"XY","name":"Square"}));
+                run(&mut s, "sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[10,10]}));
+                run(&mut s, "sketch.finish", json!({}));
+                let mut p = json!({"sketch":"Square","extent":extent});
+                if !distance.is_null() {
+                    p["distance"] = distance;
+                }
+                let err = s.execute("solid.extrude", &p).unwrap_err().to_string();
+                assert!(err.contains("`extent`") && err.contains("through_all or to_next") && err.contains("at the top level"), "{err}");
+            }
+        }
+    }
 }

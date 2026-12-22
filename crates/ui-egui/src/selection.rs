@@ -2,8 +2,8 @@
 //! widget (a fixed size on screen), ray tests against planar quads, and window/crossing box
 //! selection. The pure parts are unit tested; the viewport uses them.
 
+use cad_values::Vec3;
 use egui::{Pos2, Rect};
-use solidcore_record::Vec3;
 use solidcraft_engine::Sel;
 use solidcraft_engine::geom::prelude::*;
 
@@ -11,6 +11,52 @@ use crate::viewport::Hit;
 
 pub(crate) use solidcraft_engine::pick_pieces::polyline_mid;
 pub(crate) use solidcraft_engine::selection_context::same_item;
+pub(crate) use solidcraft_viewport_egui::nearest_glyph;
+
+/// A set of picks by [`same_item`] identity: model edges and faces by body and index in a hash
+/// set, anything else in a list.
+#[derive(Default)]
+pub(crate) struct ItemSet {
+    keyed: std::collections::HashSet<(bool, String, usize)>,
+    other: Vec<Sel>,
+}
+
+impl ItemSet {
+    pub(crate) fn of<'a>(items: impl IntoIterator<Item = &'a Sel>) -> ItemSet {
+        let mut set = ItemSet::default();
+        for x in items {
+            set.insert(x);
+        }
+        set
+    }
+
+    fn key(x: &Sel) -> Option<(bool, &str, usize)> {
+        match x {
+            Sel::Edge { body, index, .. } => Some((true, body.as_str(), *index)),
+            Sel::Face { body, index, .. } => Some((false, body.as_str(), *index)),
+            _ => None,
+        }
+    }
+
+    /// Add `x`; whether it was not in the set yet.
+    pub(crate) fn insert(&mut self, x: &Sel) -> bool {
+        match ItemSet::key(x) {
+            Some((edge, body, index)) => self.keyed.insert((edge, body.to_owned(), index)),
+            None if self.other.iter().any(|y| same_item(x, y)) => false,
+            None => {
+                self.other.push(x.clone());
+                true
+            }
+        }
+    }
+
+    pub(crate) fn contains(&self, x: &Sel) -> bool {
+        match ItemSet::key(x) {
+            Some((edge, body, index)) => self.keyed.contains(&(edge, body.to_owned(), index)),
+            None => self.other.iter().any(|y| same_item(x, y)),
+        }
+    }
+}
 
 /// Whether the selection holds the body `body`: selected on its own, or through a selected
 /// occurrence (the bodies its placement shows, as its Browser row lists them).
@@ -37,7 +83,7 @@ pub(crate) fn coincident_operands(selection: &[Sel]) -> Option<serde_json::Value
 }
 
 /// The current middle of a finite straight sketch edge.
-pub(crate) fn line_midpoint(sk: &solidcraft_engine::sketch::Sketch, line: usize) -> Option<solidcore_record::Vec2> {
+pub(crate) fn line_midpoint(sk: &solidcraft_engine::sketch::Sketch, line: usize) -> Option<cad_values::Vec2> {
     let curve = sk.curves.get(line)?;
     if curve.infinite {
         return None;
@@ -65,6 +111,9 @@ pub const CURVES: Accept = 256;
 pub const POINTS: Accept = 512;
 /// Timeline features (pattern objects), picked in the timeline.
 pub const FEATURES: Accept = 1024;
+/// Bodies (viewport or browser) and/or upstream timeline features whose live created bodies are
+/// resolved dynamically on rebuild.
+pub const BODY_OR_FEATURE: Accept = BODIES | FEATURES;
 /// Points of the sketch being modified; unlike POINTS these never enable cross-sketch picking.
 pub const SKETCH_POINTS: Accept = 2048;
 /// The origin point, picked as a vertex of no body (in the viewport or the browser's Origin).
@@ -111,16 +160,73 @@ pub struct SelInput {
     /// (#11476): a corner, an edge's middle or a hole's centre of that face, with the face, its
     /// outward normal and the edge. A joint origin there lies on the face and follows it by name.
     pub from_face: Vec<(Sel, solidcraft_engine::snap::SnapKind, solidcraft_engine::snap::SnapSource)>,
+    /// Whether the input offers Tangent Chain, and whether it is on: `None` for no switch. On,
+    /// a picked edge or sketch curve brings its smooth continuations (a path,
+    /// rail or boundary to run along: [`crate::dialogs::Dialog::sync_input_chains`]).
+    pub chain: Option<bool>,
+    /// While Tangent Chain is on: each pick, with the items its chain brought in. `None` for a
+    /// pick that lies in an earlier pick's chain: its own chain lies in that one too, so it is
+    /// walked only when that earlier pick goes ([`crate::dialogs::Dialog::sync_input_chains`]).
+    pub(crate) chain_seeds: Vec<(Sel, Option<Vec<Sel>>)>,
+    /// The items as the chains last wrote them: a difference is a pick or a removal to follow.
+    pub(crate) chain_written: Vec<Sel>,
+    /// The input takes geometry from outside the sketch being edited, never that sketch's own
+    /// curves and points (Project and Intersect: the command refuses them, "a sketch cannot
+    /// project its own geometry"). A click on one falls through to what lies under it, such as
+    /// the body edge a face sketch's projected line covers (#25300).
+    pub other_sketches: bool,
+    /// The pick box shows because a control asked for it (Extrude's Extent Type for To Object):
+    /// that control draws it right under itself, not the pick list at the top of the dialog
+    /// ([`crate::dialogs::PickSlots`]).
+    pub follows_control: bool,
+    /// Points are taken as vertices only: a component's origin, which an input with snap points
+    /// otherwise takes as a construction point, is not taken. A plugin's `vertex` field, whose
+    /// plugin receives a vertex or nothing.
+    pub vertices_only: bool,
 }
 
 impl SelInput {
     pub fn new(label: &'static str, accept: Accept, multi: bool) -> SelInput {
-        SelInput { label, accept, multi, places: false, tip: None, ordered_points: false, items: Vec::new(), from_face: Vec::new() }
+        SelInput {
+            label,
+            accept,
+            multi,
+            places: false,
+            tip: None,
+            ordered_points: false,
+            items: Vec::new(),
+            from_face: Vec::new(),
+            chain: None,
+            chain_seeds: Vec::new(),
+            chain_written: Vec::new(),
+            other_sketches: false,
+            follows_control: false,
+            vertices_only: false,
+        }
+    }
+
+    /// This input drawn by the control that shows it (see [`SelInput::follows_control`]).
+    pub fn follows_control(mut self) -> SelInput {
+        self.follows_control = true;
+        self
     }
 
     /// This input with face picks as places (see [`SelInput::places`]).
     pub fn places(mut self) -> SelInput {
         self.places = true;
+        self
+    }
+
+    /// This input never takes the open sketch's own curves or points (see
+    /// [`SelInput::other_sketches`]).
+    pub fn other_sketches(mut self) -> SelInput {
+        self.other_sketches = true;
+        self
+    }
+
+    /// This input with a Tangent Chain switch, off (see [`SelInput::chain`]).
+    pub fn chains(mut self) -> SelInput {
+        self.chain = Some(false);
         self
     }
 
@@ -149,13 +255,21 @@ impl SelInput {
     /// exactly the joint-origin kinds: one that takes more besides them (Measure's items take
     /// sketch curves too) handles them itself.
     pub fn rejects(&self, sel: &Sel) -> bool {
-        self.accept == crate::dialogs_assembly::SNAPS && matches!(sel, Sel::SketchCurve { .. } | Sel::ExternalSketchCurve { .. })
+        (self.accept == crate::dialogs_assembly::SNAPS && matches!(sel, Sel::SketchCurve { .. } | Sel::ExternalSketchCurve { .. }))
+            // A curve or point of the open sketch itself, as a pre-selection or a marquee has it.
+            || (self.other_sketches
+                && matches!(sel, Sel::SketchCurve { sketch: None, .. } | Sel::SketchPoint { .. } | Sel::SketchMidpoint { .. }))
     }
 
     /// The selection a hit stands for, if this input accepts it. A curve of another sketch than
     /// the `active` one names its sketch: curve ids repeat from one sketch to the next (#3726).
     pub fn accepts(&self, h: &Hit, active: Option<u64>, planar: impl Fn(&str, usize) -> bool) -> Option<Sel> {
         let a = self.accept;
+        if self.other_sketches
+            && matches!(h, Hit::SketchCurve { sketch, .. } | Hit::SketchPoint { sketch, .. } | Hit::SketchMidpoint { sketch, .. } if Some(*sketch) == active)
+        {
+            return None;
+        }
         match h {
             Hit::Profile { sketch, index } if a & PROFILES != 0 => Some(Sel::Profile { sketch: *sketch, index: *index }),
             Hit::Edge { body, index, mid, .. } if a & EDGES != 0 => Some(Sel::Edge { body: body.clone(), index: *index, point: *mid }),
@@ -163,13 +277,17 @@ impl SelInput {
                 Some(Sel::Face { body: body.clone(), index: *index, point: *point })
             }
             Hit::Face { body, .. } if a & BODIES != 0 => Some(Sel::Body { name: body.clone() }),
-            Hit::Plane { name, .. } if a & PLANES != 0 => Some(Sel::Plane { name: name.clone() }),
-            Hit::Axis { name } if a & AXES != 0 => Some(Sel::Axis { name: name.clone() }),
-            Hit::ConstructionPoint { name } if a & CONSTRUCTION_POINTS != 0 => Some(Sel::ConstructionPoint { name: name.clone() }),
-            Hit::ConstructionPoint { name }
-                if solidcraft_engine::origins::item(name).is_some_and(|(_, item)| item == "O") && a & (ORIGIN | SNAP_POINTS) != 0 =>
+            Hit::Plane { name, feature, .. } if a & PLANES != 0 => Some(Sel::Plane { name: name.clone(), feature: *feature }),
+            Hit::Axis { name, feature } if a & AXES != 0 => Some(Sel::Axis { name: name.clone(), feature: *feature }),
+            Hit::ConstructionPoint { name, feature } if a & CONSTRUCTION_POINTS != 0 => {
+                Some(Sel::ConstructionPoint { name: name.clone(), feature: *feature })
+            }
+            Hit::ConstructionPoint { name, feature }
+                if solidcraft_engine::origins::item(name).is_some_and(|(_, item)| item == "O")
+                    && a & (ORIGIN | SNAP_POINTS) != 0
+                    && !self.vertices_only =>
             {
-                Some(Sel::ConstructionPoint { name: name.clone() })
+                Some(Sel::ConstructionPoint { name: name.clone(), feature: *feature })
             }
             Hit::SketchPoint3d { sketch, id, .. } if a & POINTS != 0 => Some(Sel::SketchPoint { id: format!("{sketch}:{id}") }),
             // A straight sketch line stands for an axis only in an input that takes axes for
@@ -212,11 +330,7 @@ impl SelInput {
         }
         // A pick of something already in (or a chain fully in) takes it out.
         let places = self.places;
-        // Whether two picks are the same item of this input.
-        let same = |a: &Sel, b: &Sel| match (a, b) {
-            (Sel::Face { point: p, .. }, Sel::Face { point: q, .. }) if places => same_item(a, b) && p.dist(*q) <= 1e-9,
-            _ => same_item(a, b),
-        };
+        let same = |a: &Sel, b: &Sel| same_pick(places, a, b);
         if picked.iter().all(|p| self.items.iter().any(|x| same(x, p))) {
             self.items.retain(|x| !picked.iter().any(|p| same(x, p)));
         } else {
@@ -229,10 +343,28 @@ impl SelInput {
     }
 }
 
+/// Whether two picks are the same item of an input. Where face picks are `places` (see
+/// [`SelInput::places`]), two points on one face are two items (#24384).
+pub(crate) fn same_pick(places: bool, a: &Sel, b: &Sel) -> bool {
+    match (a, b) {
+        (Sel::Face { point: p, .. }, Sel::Face { point: q, .. }) if places => same_item(a, b) && p.dist(*q) <= 1e-9,
+        _ => same_item(a, b),
+    }
+}
+
 /// A pick that stands for one point: a vertex (or the origin, or a woken snap point), a sketch
 /// point or a construction point.
 pub(crate) fn is_point(sel: &Sel) -> bool {
     matches!(sel, Sel::Vertex { .. } | Sel::SketchPoint { .. } | Sel::ConstructionPoint { .. })
+}
+
+/// Only visible curve geometry belongs in a path. A 3D point and a brush stroke are also
+/// stored as wires. Included curves follow the sketch's Show Projected and link visibility.
+pub(crate) fn path_wire(sk: &solidcraft_engine::sketch::Sketch, w: &solidcraft_engine::sketch::Wire) -> bool {
+    w.pts.len() >= 2
+        && w.ink_diameter.is_none()
+        && (!w.fit.is_empty() || !sk.view.hide_projected)
+        && !w.link.as_deref().and_then(|id| sk.link(id)).is_some_and(|link| link.hidden)
 }
 
 /// A sketch curve as a dialog's pick. A curve of another sketch than the `active` one names its
@@ -386,6 +518,11 @@ impl BoxSel {
         pts.iter().any(|p| self.rect.contains(*p)) || pts.windows(2).any(|w| segment_hits_rect(w[0], w[1], self.rect))
     }
 
+    /// Does the marquee take the rectangular footprint of an on-screen selection target?
+    pub(crate) fn takes_rect(&self, rect: Rect) -> bool {
+        self.takes(&[rect.left_top(), rect.right_top(), rect.right_bottom(), rect.left_bottom(), rect.left_top()])
+    }
+
     /// Every point inside the closed lasso, and no segment crossing its outline (a concave lasso
     /// can hold both ends of a segment that leaves it in between).
     fn lasso_takes(&self, pts: &[Pos2]) -> bool {
@@ -515,9 +652,9 @@ mod tests {
         assert!(planes.accepts(&face, None, |_, _| true).is_some());
         assert!(planes.accepts(&face, None, |_, _| false).is_none());
         let mut one = SelInput::new("Plane", PLANES, false);
-        one.toggle(vec![Sel::Plane { name: "XY".into() }]);
-        one.toggle(vec![Sel::Plane { name: "YZ".into() }]);
-        assert_eq!(one.items, vec![Sel::Plane { name: "YZ".into() }]);
+        one.toggle(vec![Sel::Plane { name: "XY".into(), feature: None }]);
+        one.toggle(vec![Sel::Plane { name: "YZ".into(), feature: None }]);
+        assert_eq!(one.items, vec![Sel::Plane { name: "YZ".into(), feature: None }]);
     }
 }
 
