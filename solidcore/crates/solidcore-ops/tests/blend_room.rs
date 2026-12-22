@@ -2070,7 +2070,11 @@ fn a_round_wider_than_a_low_step_keeps_its_foot_or_rolls_past_it_onto_the_floor(
 /// pin, as far from the edge, is cut through as before: of its 0.4 x 0.4 only what the round
 /// takes under the pocket's floor goes, the drop less 0.1 where that is over 0 (from
 /// `u = sqrt(0.19)`). A peg on the step's side wall alone loses all that holds it to the round
-/// and comes loose, whole: the pin beside it stays joined all the same.
+/// and comes loose, two pieces: the pin beside it stays joined all the same. (The round's tool,
+/// which closes through the air past the side wall, takes a nick of the peg's foot too.) A pin
+/// 0.2 to 0.6 from the edge at its middle stands over the point the blend's piece is found by:
+/// `u` from 0.4 to 0.8, the drop the step's whole height from 0.6. A block 0.4 to 0.9 from the
+/// edge there, under the chamfer, keeps `2 int 0.5 (1 - x / 2) = 0.3375`.
 #[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
 #[test]
 fn what_stands_on_a_low_step_within_a_wide_blend_stays_joined() {
@@ -2114,6 +2118,15 @@ fn what_stands_on_a_low_step_within_a_wide_blend_stays_joined() {
     let u = 0.19_f64.sqrt();
     let under_pocket = 0.4 * ((dropped(0.5) - dropped(u)) - 0.1 * (0.5 - u));
     let pocket_strip = 0.4 * (dropped(0.5) - dropped(0.1));
+    let middle_column = 0.4 * (dropped(0.6) - dropped(0.4) + 0.2 * 0.2);
+    // out from the foot by 0.1 at 45 degrees, `out` across and up, then on to 0.2 at 45 degrees
+    // from the edge: how far past the side wall the round's tool runs, over the peg's height
+    let out = 0.1 * std::f64::consts::FRAC_1_SQRT_2;
+    let (low, high) = (0.05, 0.15);
+    let slope = out / (0.2 + out);
+    let peg_nick = 0.5 * (out * out - low * low)
+        + out * (high - out)
+        + 0.5 * slope * (high - out) * (high - out);
     for (label, kind, h, size, overflow, stands, pocket, solids, want_taken) in [
         (
             "pin, round",
@@ -2157,7 +2170,29 @@ fn what_stands_on_a_low_step_within_a_wide_blend_stays_joined() {
             ((9.1, 9.5), (5.0, 5.4)),
             false,
             2,
-            round - pin_column,
+            round - pin_column + peg_nick,
+        ),
+        (
+            "pin at the middle of the edge, round",
+            Blend::Round,
+            0.2,
+            1.0,
+            EdgeOverflow::RollPast,
+            ((9.4, 9.8), (9.8, 10.2)),
+            false,
+            1,
+            round - middle_column,
+        ),
+        (
+            "block at the middle of the edge, chamfer",
+            Blend::Chamfer,
+            0.5,
+            2.0,
+            EdgeOverflow::KeepEdges,
+            ((9.1, 9.6), (9.0, 11.0)),
+            false,
+            1,
+            20.0 * 0.5 * 2.0 * 0.5 - 0.3375,
         ),
         (
             "block, chamfer",

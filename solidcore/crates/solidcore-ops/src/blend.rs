@@ -8364,36 +8364,33 @@ fn leaving_what_stands(
             solidcore::blend::run_out::regions_in_plane(k, b, &f.frame, p.tolerance)
                 .map(Ok::<_, Error>)
         })??;
+        // the layer first, so no side of what stands is left for its column's sides to meet
+        if !footprints.is_empty() {
+            kept.push(past(-deep, deep)?);
+        }
         for footprint in &footprints {
             kept.push(crate::prism::extrude_in_frame(
                 &f.frame, footprint, -deep, deep,
             )?);
         }
-        if !footprints.is_empty() {
-            kept.push(past(-deep, deep)?);
-        }
     }
     if kept.is_empty() {
         return Ok(None);
     }
-    let mut tool = prism.body()?;
-    for k in kept {
-        let Some(less) = crate::boolean::boolean(tool, k, crate::BooleanOp::Subtract)? else {
-            return Ok(None);
-        };
-        tool = less;
-    }
-    let within = crate::boolean::boolean(out.copy()?, tool, crate::BooleanOp::Intersect)?;
+    // the pieces the cut took, found whole: what is kept can cover the inside point, or part one
+    let within = crate::boolean::boolean(out.copy()?, prism.body()?, crate::BooleanOp::Intersect)?;
     let Some(within) = within else {
         return Ok(None);
     };
-    let pieces = blend_pieces(&within, p)?;
-    if pieces.is_empty() {
-        return Ok(None);
-    }
     let mut result = out.copy()?;
-    for piece in pieces {
-        let Some(less) = crate::boolean::boolean(result, piece, crate::BooleanOp::Subtract)? else {
+    for piece in blend_pieces(&within, p)? {
+        let mut taken = Some(piece);
+        for k in &kept {
+            let Some(t) = taken else { break };
+            taken = crate::boolean::boolean(t, k.copy()?, crate::BooleanOp::Subtract)?;
+        }
+        let Some(taken) = taken else { continue };
+        let Some(less) = crate::boolean::boolean(result, taken, crate::BooleanOp::Subtract)? else {
             return Ok(None);
         };
         result = less;
