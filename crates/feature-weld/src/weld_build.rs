@@ -3374,9 +3374,15 @@ fn fillet(s: &WeldSettings, parts: &[(&str, &Body)], level: Level) -> Result<(Bu
         }
     }
     // the edges picked close the loop themselves: the beads along them are all around already, and
-    // nothing is laid past them (W127)
-    if s.all_around && !closed && fillet_picks_closed(s, parts) {
-        return fillet(&WeldSettings { all_around: false, ..s.clone() }, parts, level);
+    // nothing is laid past them (W127). Not where one of them has no bead (a side flush with the
+    // other part's edge): that weld is not all around, and the user is told why below
+    if s.all_around
+        && !closed
+        && fillet_picks_closed(s, parts)
+        && let Ok(round) = fillet(&WeldSettings { all_around: false, ..s.clone() }, parts, level)
+        && !sides_left_out(&round.0.notices)
+    {
+        return Ok(round);
     }
     if s.both_sides && !closed {
         let (mut built, start) = fillet_side(s, parts, level, false, None, 0.0, false)?;
@@ -3952,6 +3958,12 @@ pub fn fillet_picks_closed(settings: &WeldSettings, parts: &[(&str, &Body)]) -> 
         }
     }
     ends.iter().all(|&p| ends.iter().filter(|&&q| run_length([p, q]) <= TOUCH).count() > 1)
+}
+
+/// Whether a fillet told by `notices` left some of its joints without a bead: edges picked all the
+/// way round a part ([`fillet_picks_closed`]) are then not welded all around.
+pub fn sides_left_out(notices: &[WeldNotice]) -> bool {
+    notices.iter().any(|n| matches!(n, WeldNotice::PicksSkipped { .. } | WeldNotice::JointsTooNarrow { .. } | WeldNotice::AroundNotBuilt { .. }))
 }
 
 /// Whether All around gives a fillet of `s` nothing past the joint picked (W116), so the Weld panel

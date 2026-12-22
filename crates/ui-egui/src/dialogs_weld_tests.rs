@@ -626,7 +626,7 @@ fn weld_with_a_tangent_chain_is_placed_as_previewed() {
     let (settings, world) = app.session.weld_preview_plan(&p).unwrap().unwrap();
     assert_eq!(settings.picks["line"].len(), 8, "four sides and four rounds");
     // picked all the way round it is all around (W127); with one edge out it is not
-    let closed = |s: &solidcraft_engine::doc::weld::WeldSettings| solidcraft_engine::weld_beads::weld_runs_closed(s, &world);
+    let closed = |s: &solidcraft_engine::doc::weld::WeldSettings| solidcraft_engine::weld_beads::weld_runs_closed(s, &world, &[]);
     let mut open = settings.clone();
     open.picks.get_mut("line").unwrap().pop();
     assert!(closed(&settings) && !closed(&open));
@@ -636,6 +636,25 @@ fn weld_with_a_tangent_chain_is_placed_as_previewed() {
     app.session.keep_weld_preview(settings, &world, Vec::new(), Arc::from([]));
     app.run("weld.create", p).unwrap();
     assert!(app.session.weld_beads().is_empty(), "the previewed beads are placed, not built again");
+}
+
+/// W127: every edge of a foot picked, one side of it flush with the plate's edge and so without a
+/// bead: the weld is not all around, and the panel does not tick All around by itself.
+#[test]
+fn weld_round_a_foot_with_a_flush_side_is_not_all_around_by_itself() {
+    let mut app = app();
+    app.run("solid.box", json!({"length":120,"width":80,"height":8,"corner":[-60,-20,-8],"operation":"new","body_name":"Base"})).unwrap();
+    app.run("solid.box", json!({"length":40,"width":40,"height":30,"corner":[-20,-20,0],"operation":"new","body_name":"Post"})).unwrap();
+    let world = app.session.world_state().unwrap();
+    let post = &world.body("Post").unwrap().body;
+    let foot = [[20.0, 0.0, 0.0], [0.0, 20.0, 0.0], [-20.0, 0.0, 0.0], [0.0, -20.0, 0.0]];
+    let line: Vec<_> = foot.iter().map(|&p| json!({"edge":p,"body":"Post","index":post.nearest_edge(p.into(), 1e-6).unwrap().unwrap().0})).collect();
+    let p = json!({"weld_type":"fillet","size":{"a":3},"picks":{"line":line}});
+    let (mut settings, world) = app.session.weld_preview_plan(&p).unwrap().unwrap();
+    assert!(solidcraft_engine::weld_beads::weld_runs_closed(&settings, &world, &[]), "the edges themselves close a loop");
+    let built = solidcraft_engine::weld_beads::build_weld_preview_saving(&mut settings, &world).unwrap();
+    assert!(!built.beads.is_empty());
+    assert!(!solidcraft_engine::weld_beads::weld_runs_closed(&settings, &world, &built.notices), "{:?}", built.notices);
 }
 
 /// W122: Done on an edit does not wait for a preview no longer asked for.

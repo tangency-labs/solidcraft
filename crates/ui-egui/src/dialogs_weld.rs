@@ -733,20 +733,28 @@ fn follow_picks(app: &mut SolveApp, d: &mut Dialog) -> bool {
                 let last = state.jobs.last.clone();
                 state.jobs.build = Some((
                     key,
-                    off_thread(move || Built {
-                        groove: solidcraft_engine::weld_beads::weld_groove_shape(&settings, &world),
-                        closed: solidcraft_engine::weld_beads::weld_runs_closed(&settings, &world),
-                        stake: solidcraft_engine::weld_beads::weld_is_stake(&settings, &world),
-                        stake_size: solidcraft_engine::weld_beads::weld_stake_size(&settings, &world),
-                        no_other: solidcraft_engine::weld_beads::weld_no_other_side(&settings, &world),
-                        no_around: solidcraft_engine::weld_beads::weld_no_way_around(&settings, &world),
-                        t_one_face: solidcraft_engine::weld_beads::weld_t_cut_one_face(&settings, &world),
-                        // (the start its From/To or intermittent lengths chose afresh is saved in
-                        // the settings kept with the preview, for OK to place)
-                        beads: standing
-                            .map_or_else(|| solidcraft_engine::weld_beads::build_weld_preview_for(&task, &mut settings, &world, last.as_deref()), Ok),
-                        task,
-                        from: (settings, world),
+                    off_thread(move || {
+                        let mut built = Built {
+                            groove: solidcraft_engine::weld_beads::weld_groove_shape(&settings, &world),
+                            closed: false,
+                            stake: solidcraft_engine::weld_beads::weld_is_stake(&settings, &world),
+                            stake_size: solidcraft_engine::weld_beads::weld_stake_size(&settings, &world),
+                            no_other: solidcraft_engine::weld_beads::weld_no_other_side(&settings, &world),
+                            no_around: solidcraft_engine::weld_beads::weld_no_way_around(&settings, &world),
+                            t_one_face: solidcraft_engine::weld_beads::weld_t_cut_one_face(&settings, &world),
+                            // (the start its From/To or intermittent lengths chose afresh is saved in
+                            // the settings kept with the preview, for OK to place)
+                            beads: standing.map_or_else(
+                                || solidcraft_engine::weld_beads::build_weld_preview_for(&task, &mut settings, &world, last.as_deref()),
+                                Ok,
+                            ),
+                            task,
+                            from: (settings, world),
+                        };
+                        // (read with what the build left out: a side with no bead is not all around)
+                        let notices = built.beads.as_ref().map_or(&[][..], |preview| &preview.notices);
+                        built.closed = solidcraft_engine::weld_beads::weld_runs_closed(&built.from.0, &built.from.1, notices);
+                        built
                     }),
                 ));
             }

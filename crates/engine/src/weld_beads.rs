@@ -749,10 +749,13 @@ pub fn weld_stand_in_for(task: &WeldTask, settings: &WeldSettings, world: &Model
 
 /// Whether a fillet weld of `settings` runs closed round its joint on the model `world` (a ring
 /// round a stud, a rod or a tube, or edges picked all the way round, W127): all around by itself,
-/// with no ends. False for another weld type. For a thread of its own, like the preview.
-pub fn weld_runs_closed(settings: &WeldSettings, world: &ModelState) -> bool {
+/// with no ends. `notices` are what its builder tells of it: edges picked all the way round are not
+/// all around where one of them has no bead. False for another weld type. For a thread of its own,
+/// like the preview.
+pub fn weld_runs_closed(settings: &WeldSettings, world: &ModelState, notices: &[WeldNotice]) -> bool {
     let parts: Vec<(&str, &Body)> = world.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
-    solidcraft_doc::weld_build::fillet_runs_closed(settings, &parts) || solidcraft_doc::weld_build::fillet_picks_closed(settings, &parts)
+    solidcraft_doc::weld_build::fillet_runs_closed(settings, &parts)
+        || (!solidcraft_doc::weld_build::sides_left_out(notices) && solidcraft_doc::weld_build::fillet_picks_closed(settings, &parts))
 }
 
 /// Whether the picks of `settings` name a curved joint on the model `world`, one the curved bead

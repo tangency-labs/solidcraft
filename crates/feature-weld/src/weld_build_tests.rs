@@ -9,7 +9,7 @@ use std::f64::consts::TAU;
 use solidcraft_kernel::profiles::{self, ProfileCurve as Curve};
 use solidcraft_kernel::{Body, BoolOp};
 
-use super::{WeldBuildRefusal, WeldEdit, WeldNotice, build_weld};
+use super::{BuiltWeld, WeldBuildRefusal, WeldEdit, WeldNotice, build_weld, fillet_picks_closed, sides_left_out};
 use crate::weld::{WeldOtherSide, WeldPick, WeldRecord, WeldSection, WeldSettings, WeldSpans};
 use crate::weld_motion_tests::{UP, at, block, dir, face_at, moved_read_back, same_moved, same_moved_within, sheet, sheets, vee_plates};
 use crate::weld_spot::SpotNotice;
@@ -2522,6 +2522,32 @@ fn all_around_a_tube_flush_with_its_plate_welds_both_cross_sides_and_tells_the_f
     assert!((v[0] - v[1]).abs() < 1e-6 * v[0], "{v:?}");
     let told = got.notices.iter().any(|n| matches!(n, WeldNotice::AroundNotBuilt { why } if why.contains("2 side(s) stand flush")));
     assert!(told, "{:?}", got.notices);
+}
+
+/// All around a post with one side flush with the plate's edge, every edge of its foot picked (a
+/// loop by itself, W127): the flush side has no bead, so the weld is not all around and says so, as
+/// 0.69.0 did, with the beads the picks alone give. Away from the edge the same picks say nothing.
+#[test]
+fn all_around_every_edge_of_a_foot_with_a_flush_side_tells_the_side_left_out() {
+    let post = block([-20.0, -20.0, 0.0], [20.0, 20.0, 40.0]);
+    let foot = [[20.0, 0.0, 0.0], [0.0, 20.0, 0.0], [-20.0, 0.0, 0.0], [0.0, -20.0, 0.0]];
+    let picks: Vec<WeldPick> = foot.iter().map(|&p| edge_pick("post", post.nearest_edge(p.into(), 1e-3).unwrap().unwrap().0, p)).collect();
+    let weld = |plate: &Body, size: f64, all_around: bool| {
+        let s = saved("fillet", &[("a", size)], vec![("line", picks.clone())], |s| (s.face, s.all_around) = ("flat".into(), all_around));
+        assert!(fillet_picks_closed(&s, &[("post", &post), ("plate", plate)]));
+        build_weld(&s, &[("post", &post), ("plate", plate)]).unwrap_or_else(|e| panic!("{e}"))
+    };
+    let volume = |weld: &BuiltWeld| weld.bodies.iter().map(|b| b.volume_at(1e-9).unwrap()).sum::<f64>();
+    let told = |weld: &BuiltWeld| weld.notices.iter().any(|n| matches!(n, WeldNotice::AroundNotBuilt { .. }));
+    let flush = block([-60.0, -20.0, -8.0], [60.0, 60.0, 0.0]);
+    for size in [3.0, 6.0] {
+        let (around, picked) = (weld(&flush, size, true), weld(&flush, size, false));
+        assert!(told(&around), "a{size}: {:?}", around.notices);
+        assert!(!told(&picked) && sides_left_out(&picked.notices), "a{size}: {:?}", picked.notices);
+        assert!((volume(&around) - volume(&picked)).abs() < 1e-6 * volume(&picked), "a{size}: {} {}", volume(&around), volume(&picked));
+    }
+    let free = weld(&block([-60.0, -60.0, -8.0], [60.0, 60.0, 0.0]), 3.0, true);
+    assert!(!sides_left_out(&free.notices), "{:?}", free.notices);
 }
 
 /// WS6 (weld test guide): all around under a lid laid on a box's four walls, which stand apart at
