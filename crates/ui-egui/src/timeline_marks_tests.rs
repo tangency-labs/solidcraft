@@ -317,6 +317,58 @@ fn a_sketch_rows_tooltip_names_its_state() {
     }
 }
 
+/// A design with one component per name, each holding a box named after it (Rail: RailBox), and
+/// the design itself active.
+fn a_box_in_each(names: &[&str]) -> crate::scenario::Harness {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.call("ui.resize", json!({"width": 1400, "height": 900}));
+    for (i, name) in names.iter().enumerate() {
+        h.app.run("component.activate", json!({"component": "root"})).unwrap();
+        h.app.run("component.create", json!({"name": name})).unwrap();
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [20 * i, 0, 0], "name": format!("{name}Box")})).unwrap();
+    }
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    h.app.run("select.clear", json!({})).unwrap();
+    h
+}
+
+/// #35432: with several components, a feature's tooltip names the component it belongs to, in the
+/// bottom, the left and the 2D History; with one component there is nothing to tell apart.
+#[test]
+fn a_features_tooltip_names_its_component_when_the_design_has_several() {
+    for (dock, tall, handles) in [("bottom", false, "timeline:"), ("left", false, "timeline:"), ("bottom", true, "timeline_2d:")] {
+        let hovered = |names: &[&str], feature: &str| {
+            let mut h = a_box_in_each(names);
+            h.app.run("view.history_layout", json!({"dock": dock})).unwrap();
+            h.app.preferences.timeline_2d = tall;
+            h.settle();
+            h.step(&json!({"move": {"handle": format!("{handles}{feature}")}})).unwrap();
+            h.frames(60);
+            painted_texts(&mut h)
+        };
+        for (feature, component) in [("RailBox", "Component: Rail"), ("ArmBox", "Component: Arm")] {
+            let texts = hovered(&["Rail", "Arm"], feature);
+            assert!(texts.iter().any(|t| t.contains(&format!("{feature}  ("))), "{dock}, 2D {tall}: no tooltip for {feature} in {texts:?}");
+            assert!(texts.iter().any(|t| t.contains(component)), "{dock}, 2D {tall}: no `{component}` in {texts:?}");
+        }
+        let texts = hovered(&["Rail"], "RailBox");
+        assert!(texts.iter().any(|t| t.contains("RailBox  (")), "{dock}, 2D {tall}: no tooltip in {texts:?}");
+        assert!(!texts.iter().any(|t| t.contains("Component: Rail")), "{dock}, 2D {tall}: one component needs no line: {texts:?}");
+    }
+}
+
+/// #35432: a feature of the design itself is named after the design, as the Browser's top row is.
+#[test]
+fn a_feature_outside_every_component_is_named_after_the_design() {
+    let mut h = a_box_in_each(&["Rail", "Arm"]);
+    h.app.run("solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [60, 0, 0], "operation": "new_body", "name": "Loose"})).unwrap();
+    let line = |name: &str| crate::timeline::component_line(&h.app, h.app.session.doc.find_feature(name).unwrap().id);
+    let design = crate::i18n::tr_name(&crate::documents::tab_name(&h.app, &h.app.session));
+    assert_eq!(line("Loose"), Some(format!("Component: {design}")));
+    assert_eq!(line("ArmBox"), Some("Component: Arm".to_string()));
+}
+
 /// How the text holding `text` is painted this frame: its colour, whether it is cut short (an
 /// ellipsis in place of the rest) and its number of lines. `None` when nothing holds it.
 fn painted_as(h: &mut crate::scenario::Harness, text: &str) -> Option<(egui::Color32, bool, usize)> {

@@ -159,6 +159,20 @@ impl HistoryChip<'_> {
     }
 }
 
+/// The thin bar that marks a feature's chip, drawn at `chip` in `style`, with a colour the host
+/// gives it (its component's, #35432): under the icon, or down the left of a row with names, as a
+/// Browser row's colour bar is. Clear of the chip's edge, icon and error mark; `dim` fades it with
+/// the chip.
+pub fn history_colour_bar(p: &Painter, chip: Rect, style: HistoryStyle, colour: egui::Color32, dim: bool) {
+    let t = Tokens::get();
+    let bar = if style == HistoryStyle::Names {
+        Rect::from_min_size(chip.min + vec2(t.space_2, t.space_2), vec2(t.space_3, chip.height() - 2.0 * t.space_2))
+    } else {
+        Rect::from_min_max(pos2(chip.left() + t.space_3, chip.bottom() - t.space_4), pos2(chip.right() - t.space_3, chip.bottom() - t.space_2))
+    };
+    p.rect_filled(bar, t.radius_sm / 4, if dim { colour.gamma_multiply(crate::DIM_OPACITY) } else { colour });
+}
+
 /// A single drop indicator in either strip orientation.
 pub fn history_drop_bar(p: &Painter, rect: Rect, vertical: bool, colour: egui::Color32) {
     let points = if vertical {

@@ -1076,6 +1076,34 @@ pub(crate) fn feature_tooltip(
     StatusTip { tail: lines.join("\n"), ..feature_status_tip(name, kind, result) }
 }
 
+/// The line of a feature's tooltip that names the component it belongs to (#35432); a feature of
+/// the design itself is named after the design, as the Browser's top row is. `None` in a design
+/// with fewer than two components, where there is nothing to tell apart.
+pub(crate) fn component_line(app: &SolveApp, id: u64) -> Option<String> {
+    let doc = &app.session.doc;
+    if doc.components.len() < 2 {
+        return None;
+    }
+    let component = doc.feature(id)?.component;
+    let name =
+        if component == 0 { crate::documents::tab_name(app, &app.session) } else { doc.components.iter().find(|c| c.id == component)?.name.clone() };
+    Some(tr!("timeline.feature_component", component = &crate::i18n::tr_name(&name)))
+}
+
+/// [`feature_tooltip`] with `line` ([`component_line`]) ahead of the lines after its messages.
+pub(crate) fn with_component(tip: StatusTip, line: Option<String>) -> StatusTip {
+    match line {
+        Some(line) => StatusTip { tail: format!("{line}\n{}", tip.tail), ..tip },
+        None => tip,
+    }
+}
+
+/// The colour a feature of `component` is marked with in the History (#35432): its Browser row's,
+/// and only while Component Colors is on, so the History looks as it did until then.
+pub(crate) fn component_colour(app: &SolveApp, component: u64) -> Option<egui::Color32> {
+    app.session.colored_components.and_then(|()| crate::browser::component_colour_bar(app, component))
+}
+
 /// A feature's mark: an error, else a warning; none while it is suppressed or rolled back, as
 /// it isn't built then.
 pub(crate) fn feature_status(app: &SolveApp, id: u64) -> Option<Status> {
@@ -1978,7 +2006,7 @@ impl history_bar::Contents for BarSteps<'_> {
             let res = results.get(&app.session.model, at, *id);
             let rolled = i >= self.marker_view;
             let transfer = || app.session.doc.feature(*id).and_then(|f| transfer_tip(&app.session.doc, &f.kind));
-            let tip = || feature_tooltip(name, ty, res, rolled, sketch_state, transfer());
+            let tip = || with_component(feature_tooltip(name, ty, res, rolled, sketch_state, transfer()), component_line(app, *id));
             let display_name = crate::i18n::tr_name(name);
             let rect = s.step(&history_bar::Step {
                 id: *id,
@@ -1999,6 +2027,13 @@ impl history_bar::Contents for BarSteps<'_> {
                 tip: &tip,
                 handle: self.rows.handles.get(at),
             });
+            // Looked up only for the chips in view.
+            if s.painter().clip_rect().intersects(rect)
+                && let Some(feature) = app.session.doc.features.get(at)
+                && let Some(colour) = component_colour(app, feature.component)
+            {
+                crate::ui_kit::history_colour_bar(s.painter(), rect, crate::ui_kit::HistoryStyle::Bottom, colour, rolled || *suppressed);
+            }
             // Only the step to reveal takes the strip's ui: taking it makes the steps out of view
             // after it read egui's memory again.
             let holds = self.reveal == Some(i);

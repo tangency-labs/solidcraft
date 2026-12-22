@@ -2482,7 +2482,7 @@ fn component_colour_at(app: &SolveApp, pos: usize) -> Option<Color32> {
 /// switch is off. The row draws it as a bar down its left edge, left of every control it has, so
 /// it marks the row without crowding the select button, the icon or the name; the appearance
 /// swatch the Render workspace draws in place of the icon keeps its own slot.
-fn component_colour_bar(app: &SolveApp, component: u64) -> Option<Color32> {
+pub(crate) fn component_colour_bar(app: &SolveApp, component: u64) -> Option<Color32> {
     if component == 0 || crate::render_workspace::active(app) {
         return None;
     }

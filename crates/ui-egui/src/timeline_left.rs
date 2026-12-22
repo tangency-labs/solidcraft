@@ -1250,6 +1250,9 @@ fn feature_row_body(
         accent: crate::workspace::tab_accent(&t, if dragged { "SKETCH" } else { &app.ui.tab }),
     }
     .paint(ui.painter(), chip, style);
+    if let Some(colour) = app.session.doc.features.get(index).and_then(|f| crate::timeline::component_colour(app, f.component)) {
+        crate::ui_kit::history_colour_bar(ui.painter(), chip, style, colour, rolled || *suppressed);
+    }
     if fold.is_some() {
         crate::ui_kit::disclosure(ui.painter(), fold_rect.center(), fold_open, t.text_dim);
     }
@@ -1268,7 +1271,8 @@ fn feature_row_body(
         // The tooltip the bottom History shows, so the two stay identical (#14027); written only
         // while it shows.
         let transfer = app.session.doc.feature(id).and_then(|f| crate::timeline::transfer_tip(&app.session.doc, &f.kind));
-        crate::timeline::feature_tooltip(name, ty, app.session.model.result(id), rolled, sketch_state, transfer).show(ui);
+        let tip = crate::timeline::feature_tooltip(name, ty, app.session.model.result(id), rolled, sketch_state, transfer);
+        crate::timeline::with_component(tip, crate::timeline::component_line(app, id)).show(ui);
         // Where the sketch is listed gets a row of its own, under the shared tooltip.
         if let Some(host) = listed_under.filter(|_| reference) {
             let host = crate::i18n::tr_name(host);
