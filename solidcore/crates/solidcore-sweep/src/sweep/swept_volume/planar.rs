@@ -719,6 +719,45 @@ mod tests {
         (moves, plane, square)
     }
 
+    /// A square [d, d + 2] × [−1, 1] turned a whole turn about the origin sweeps the annulus
+    /// between d and √((d + 2)² + 1), its area π(4d + 5). The hole is cut into pieces each some
+    /// d/15 long: from shorter than the joining tolerance (`100 × 4.5e-7`), through shorter than
+    /// the gap a join may have (ten of it), to longer. It is built or the region refused, never
+    /// filled in; from a hole whose pieces are longer than the joining tolerance on, built.
+    #[test]
+    fn a_small_hole_is_built_or_refused_never_filled_in() {
+        let (tolerance, eps) = (4.5e-7, 4.5e-5);
+        let moves = Moves {
+            steps: vec![Motion::Turn {
+                point: [0.0; 3],
+                axis: [0.0, 0.0, 1.0],
+                angle: 2.0 * core::f64::consts::PI,
+            }],
+        };
+        let (_, plane, _) = square_turned();
+        for k in [3.0, 8.0, 14.0, 17.0, 25.0, 44.0, 100.0, 150.0, 160.0, 400.0] {
+            let d = k * eps;
+            let square = [[d, -1.0], [d + 2.0, -1.0], [d + 2.0, 1.0], [d, 1.0]];
+            match region_loops(&moves, plane, &square, tolerance) {
+                Ok((loops, _)) => {
+                    assert_eq!(loops.len(), 2, "{k}");
+                    // the holes' area alone, so a small one is not lost in the whole's rounding
+                    let hole: f64 = loops
+                        .iter()
+                        .map(|lp| loops_area(std::slice::from_ref(lp)))
+                        .filter(|a| *a < 0.0)
+                        .sum();
+                    let exact = -core::f64::consts::PI * d * d;
+                    assert!((hole / exact - 1.0).abs() <= 0.05, "{k}: {hole} {exact}");
+                }
+                Err(e) => {
+                    assert_eq!(e, Refusal::Region, "{k}");
+                    assert!(k < 20.0, "{k} refused");
+                }
+            }
+        }
+    }
+
     /// A plane whose axes are not unit (skewing `flat` and `lift`), or nearly parallel (its
     /// normal near zero, so any motion would pass as keeping it), is refused, not built from.
     #[test]

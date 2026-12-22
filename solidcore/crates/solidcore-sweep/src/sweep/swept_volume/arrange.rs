@@ -14,8 +14,10 @@
 //! of a whole turn trace one circle. Each is then cut where the other's ends lie on it, so their
 //! pieces along each other end together and one of them is kept; no crossings are looked for
 //! between them. Pieces kept as boundary that no loop takes, joined end to end into a chain
-//! longer than [`LOST`] joining tolerances, mean a loop that did not close: the region is
-//! refused, not built without it.
+//! of three or more longer than [`SMALLEST`] joining tolerances, or any longer than [`LOST`],
+//! mean a loop that did not close: the region is refused, not built without it. Pieces too
+//! short to take part in a loop (a hole not far larger than the joining tolerance is made of
+//! such) are held to the same: a chain of them the region lies on one side of refuses it.
 //!
 //! Upstream: none (not in SMLib).
 //!
@@ -33,6 +35,15 @@ const REFINED: usize = 16;
 const GOLDEN: usize = 60;
 /// The longest a kept piece no loop takes may be, in joining tolerances.
 const LOST: f64 = 100.0;
+/// The longest a chain of [`CHAIN`] or more such pieces may be, in joining tolerances: near a
+/// tangential join sides are judged wrongly a piece or two at a time, so more joined end to end
+/// are a loop's.
+const SMALLEST: f64 = 10.0;
+/// The pieces from which a chain is held to [`SMALLEST`].
+const CHAIN: usize = 3;
+/// The shortest a piece's sides are told apart at, in joining tolerances: a few times the fits'
+/// own tolerance.
+const TELLABLE: f64 = 0.1;
 /// Samples of a Bézier before the point nearest a given one is refined by Newton's steps.
 const NEAREST_SAMPLES: usize = 32;
 /// Subdivisions of two Béziers before their crossing is refined by Newton's steps.
@@ -416,20 +427,30 @@ pub(super) fn loops(
     let mut kept: Vec<[P2; 4]> = Vec::new();
     // the pieces not kept, for bridging a loop's gap below
     let mut passed: Vec<[P2; 4]> = Vec::new();
+    // the pieces too short to join, the region on one side of each
+    let mut short: Vec<[P2; 4]> = Vec::new();
     for (i, c) in segs.iter().enumerate() {
         let mut cs = cuts.get(i)?.clone();
         cs.sort_by(|x, y| x.0.total_cmp(&y.0));
         cs.dedup_by(|x, y| (x.0 - y.0).abs() <= 1e-12 || len2(sub2(x.1, y.1)) <= eps);
+        // a segment no longer than eps, its two ends taken as one: whole, to be looked at below
+        if cs.len() < 2 {
+            cs = cuts.get(i)?.iter().take(2).copied().collect();
+        }
         for w in cs.windows(2) {
             let (&(u0, p0), &(u1, p1)) = (w.first()?, w.get(1)?);
-            if len2(sub2(p1, p0)) <= eps {
+            let chord = len2(sub2(p1, p0));
+            if chord <= TELLABLE * eps {
                 continue;
             }
             let mut piece = part(c, u0, u1);
             piece[0] = p0;
             piece[3] = p1;
-            let chord = len2(sub2(p1, p0));
-            let h = offset.min(0.1 * chord);
+            let h = if chord <= eps {
+                0.25 * chord
+            } else {
+                offset.min(0.1 * chord)
+            };
             // each side looked at a few places along the piece, the most common verdict kept:
             // near a join where two curves meet tangentially one look may straddle both
             let mut votes: Vec<((bool, bool), usize)> = Vec::new();
@@ -454,6 +475,12 @@ pub(super) fn loops(
             let Some(&(verdict, _)) = votes.iter().max_by_key(|(_, n)| *n) else {
                 continue;
             };
+            if chord <= eps {
+                if verdict.0 != verdict.1 {
+                    short.push(piece);
+                }
+                continue;
+            }
             match verdict {
                 (true, false) => kept.push(piece),
                 (false, true) => kept.push([piece[3], piece[2], piece[1], piece[0]]),
@@ -470,8 +497,12 @@ pub(super) fn loops(
             let (Some(a), Some(b)) = (kept.get(i), kept.get(j)) else {
                 continue;
             };
-            let same = near(a[0], b[0]) && near(a[3], b[3]) && near(eval(a, 0.5), eval(b, 0.5));
-            let opposite = near(a[0], b[3]) && near(a[3], b[0]) && near(eval(a, 0.5), eval(b, 0.5));
+            // a piece no longer than the joining distance is near its own neighbours too: the
+            // two must lie on each other against their own length
+            let chord = len2(sub2(a[3], a[0])).min(len2(sub2(b[3], b[0])));
+            let on = |a: P2, b: P2| len2(sub2(a, b)) <= (10.0 * eps).min(0.25 * chord);
+            let same = on(a[0], b[0]) && on(a[3], b[3]) && on(eval(a, 0.5), eval(b, 0.5));
+            let opposite = on(a[0], b[3]) && on(a[3], b[0]) && on(eval(a, 0.5), eval(b, 0.5));
             if same {
                 if let Some(d) = drop.get_mut(j) {
                     *d = true;
@@ -526,7 +557,9 @@ pub(super) fn loops(
         }
     }
     // chained: each piece goes on with one that starts where it ends, the one turning furthest
-    // right first (where two loops touch at a point, each keeps to its own); a choice that
+    // right first (where two loops touch at a point, each keeps to its own), those that start
+    // right there before those a joining gap away (a short piece's neighbour's neighbour, or
+    // its own start, lies within the gap too); a choice that
     // leads nowhere is taken back and the next tried (where a curve leaves another tangentially
     // the side test near the join may keep a piece of both). A piece no loop takes is left out.
     let mut used = vec![false; kept.len()];
@@ -537,22 +570,23 @@ pub(super) fn loops(
             return Vec::new();
         };
         let (end, d_in) = (c[3], derivative(c, 1.0));
-        let mut v: Vec<(usize, f64)> = kept
+        let mut v: Vec<(usize, bool, f64)> = kept
             .iter()
             .enumerate()
             .filter(|(k, _)| !used.get(*k).copied().unwrap_or(true) || *k == start)
-            .filter(|(_, q)| len2(sub2(q[0], end)) <= 10.0 * eps)
-            .map(|(k, q)| {
+            .map(|(k, q)| (k, q, len2(sub2(q[0], end))))
+            .filter(|(_, _, gap)| *gap <= 10.0 * eps)
+            .map(|(k, q, gap)| {
                 let d_out = derivative(q, 0.0);
                 let turn = crate::math::det::atan2(
                     cross2(d_in, d_out),
                     d_in[0] * d_out[0] + d_in[1] * d_out[1],
                 );
-                (k, turn)
+                (k, gap > eps, turn)
             })
             .collect();
-        v.sort_by(|x, y| x.1.total_cmp(&y.1));
-        v.into_iter().map(|(k, _)| k).collect()
+        v.sort_by(|x, y| x.1.cmp(&y.1).then(x.2.total_cmp(&y.2)));
+        v.into_iter().map(|(k, _, _)| k).collect()
     };
     for start in 0..kept.len() {
         if *used.get(start)? {
@@ -580,6 +614,10 @@ pub(super) fn loops(
                 continue;
             };
             if k == start {
+                // one piece is no loop, however near its ends
+                if path.len() < 2 {
+                    continue;
+                }
                 closed = true;
                 break;
             }
@@ -593,11 +631,6 @@ pub(super) fn loops(
         if !closed {
             // left out: its pieces free for no other loop
             continue;
-        }
-        for (k, _) in &path {
-            if let Some(l) = in_loop.get_mut(*k) {
-                *l = true;
-            }
         }
         let mut lp: Vec<Seg> = path
             .iter()
@@ -620,6 +653,11 @@ pub(super) fn loops(
             Seg::Line(a, b) => len2(sub2(*b, *a)) > 1e-9,
         });
         if lp.len() >= 2 {
+            for (k, _) in &path {
+                if let Some(l) = in_loop.get_mut(*k) {
+                    *l = true;
+                }
+            }
             out.push(lp);
         }
     }
@@ -628,14 +666,15 @@ pub(super) fn loops(
         .zip(&in_loop)
         .filter_map(|(c, &l)| (!l).then_some(*c))
         .collect();
-    (!lost(&left, eps)).then_some(out)
+    (!lost(&left, eps) && !lost(&short, eps)).then_some(out)
 }
 
 /// Whether the kept pieces no loop takes hold a loop that did not close. A lone piece no loop
 /// takes is short where a side was judged wrongly near a tangential join; pieces that join end
 /// to end into a chain longer than [`LOST`] joining tolerances belong to a loop that did not
-/// close (a hole), and the region without it would be wrong. The chain is measured whole, so a
-/// small hole whose pieces are each shorter than that is not dropped.
+/// close (a hole), and the region without it would be wrong; so do [`CHAIN`] or more in a chain
+/// longer than [`SMALLEST`]. The chain is measured whole, so a small hole whose pieces are each
+/// short is not dropped.
 fn lost(left: &[[P2; 4]], eps: f64) -> bool {
     let near = |a: P2, b: P2| len2(sub2(a, b)) <= 10.0 * eps;
     // a piece's length: its arc's, by chords between eight points along it
@@ -664,13 +703,16 @@ fn lost(left: &[[P2; 4]], eps: f64) -> bool {
             }
         }
     }
-    let mut total = vec![0.0f64; n];
+    let mut total = vec![(0usize, 0.0f64); n];
     for (k, c) in left.iter().enumerate() {
         if let Some(t) = total.get_mut(root(&up, k)) {
-            *t += length(c);
+            t.0 += 1;
+            t.1 += length(c);
         }
     }
-    total.iter().any(|&t| t > LOST * eps)
+    total
+        .iter()
+        .any(|&(pieces, t)| t > LOST * eps || (pieces >= CHAIN && t > SMALLEST * eps))
 }
 
 /// The root of `k`'s chain: `up` followed until it points at itself.
