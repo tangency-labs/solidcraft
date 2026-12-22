@@ -15495,6 +15495,111 @@ fn issue_32272_torus_cut_near_seam_meridian_at_scale_1000() {
     );
 }
 
+/// Two balls of radius 5 overlapping by `h` (centres `10 - h` apart) meet in a lens of
+/// volume π(4r + d)h²/12, d = 2r − h, 2r − d = h.
+fn thin_lens(h: f64) -> (Body, Body, f64) {
+    let r = 5.0;
+    let d = 2.0 * r - h;
+    let lens = PI * (4.0 * r + d) * h * h / 12.0;
+    (
+        make_sphere([0.0; 3], r).unwrap(),
+        make_sphere([d, 0.0, 0.0], r).unwrap(),
+        lens,
+    )
+}
+
+/// Balls overlapping by less than the intersection tolerance (the sum of the two zone
+/// tolerances, 2e-5) meet in a lens whose two caps lie within the tolerance of each other.
+/// At 8e-6 and 1e-5 every point of each cap lies on the other ball, its one edge, the rim, too,
+/// so neither cap was classified: both stayed with no material between them, the intersection
+/// was refused as bounding no material and the union as not closed. The caps are a coincident
+/// pair bounding material on opposite sides: the intersection is empty within the tolerance,
+/// the union is the two balls joined at the rim, 2·(4/3)πr³ less the lens, and the difference
+/// is a ball less the lens. From 2e-5 on the lens is built at its closed-form volume.
+#[test]
+fn balls_overlapping_by_less_than_the_tolerance_meet_in_nothing() {
+    all_fixes();
+    let ball = 4.0 / 3.0 * PI * 125.0;
+    for h in [8e-6, 1e-5] {
+        let (a, b, lens) = thin_lens(h);
+        let common = boolean(a, b, BooleanOp::Intersect).unwrap();
+        assert!(
+            common.is_none(),
+            "h {h:e}: the common part of a lens thinner than the tolerance is empty"
+        );
+        let (a, b, _) = thin_lens(h);
+        let u = boolean(a, b, BooleanOp::Union).unwrap().unwrap();
+        assert!(u.is_manifold_solid().unwrap(), "h {h:e}");
+        assert!(
+            near(volume(&u), 2.0 * ball - lens),
+            "h {h:e}: {}",
+            volume(&u)
+        );
+        let (a, b, _) = thin_lens(h);
+        let d = boolean(a, b, BooleanOp::Subtract).unwrap().unwrap();
+        assert!(d.is_manifold_solid().unwrap(), "h {h:e}");
+        assert!(near(volume(&d), ball - lens), "h {h:e}: {}", volume(&d));
+    }
+    // A cap whose middle lies past a face tolerance (1e-5) from the other ball is not on it
+    // over its whole extent, though its rim is: the rule must not delete it, so the common
+    // part is never the empty answer there (main refuses it; a later fix may build the lens).
+    for h in [1.2e-5, 1.5e-5] {
+        let (a, b, _) = thin_lens(h);
+        let common = boolean(a, b, BooleanOp::Intersect);
+        assert!(
+            !matches!(common, Ok(None)),
+            "h {h:e}: a cap off the other ball at its middle was deleted"
+        );
+    }
+    for h in [2e-5, 5e-5, 1e-4, 1e-3] {
+        let (a, b, lens) = thin_lens(h);
+        let common = boolean(a, b, BooleanOp::Intersect).unwrap().unwrap();
+        assert!(common.is_manifold_solid().unwrap(), "h {h:e}");
+        let v = common.volume(1e-12).unwrap();
+        assert!(
+            (v - lens).abs() <= 1e-6 * lens,
+            "h {h:e}: {v:e} against {lens:e}"
+        );
+    }
+}
+
+/// tangency-labs/solidcraft#33520: a union with a body of two solid regions. A box of 20 has a
+/// box of 5 merged into it as a region of its own (`boolean_merge`: volume 8000, two solids,
+/// the inner box's faces bounding material on both sides). United with a cylinder of radius 5
+/// about (14, 14) through the box's height and 1 past each end, the result is the box with the
+/// cylinder's two ends, `20³ + 2 · 25π`. The merge leaves the inner box's region untouched, but
+/// the nesting pass that puts each region's outer shell first set every nested region's flag
+/// by alternation, made the inner box's region a void, and the union came back 125 short (the
+/// inner box) as one solid with a clean check. Untouched regions keep the operand's flags.
+#[test]
+fn a_union_with_a_body_of_two_solid_regions_keeps_both() {
+    use solidcore::boolean::api_brep::boolean_merge;
+    use solidcore::math::Point3;
+    use solidcore::primitive::api_primitives::create_box;
+    let regions = common::built(|k| {
+        let outer = create_box(k, Point3::new(0.0, 0.0, 0.0), 20.0, 20.0, 20.0)?;
+        let inner = create_box(k, Point3::new(5.0, 5.0, 5.0), 5.0, 5.0, 5.0)?;
+        boolean_merge(k, outer, inner)
+    });
+    assert_eq!(regions.solid_count().unwrap(), 2);
+    assert!((regions.volume(1e-10).unwrap() - 8000.0).abs() <= 1e-9 * 8000.0);
+    let tool = solidcore_ops::make_cylinder([14.0, 14.0, -1.0], 5.0, 22.0).unwrap();
+    let r = boolean(regions, tool, BooleanOp::Union).unwrap().unwrap();
+    let want = 8000.0 + 50.0 * PI;
+    let got = r.volume(1e-10).unwrap();
+    assert!(
+        (got - want).abs() <= 1e-8 * want,
+        "volume {got}, want {want}"
+    );
+    assert_eq!(
+        r.solid_count().unwrap(),
+        2,
+        "the inner box stays a solid region"
+    );
+    let report = r.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+}
+
 /// #34101: a cone frustum (`make_cone([0,0,0], 4, 1, 6)`, radius 4 at z = 0 to 1 at z = 6)
 /// and a rod of radius 1 and length 3 lying on it along one ruling (axis parallel to the
 /// ruling through (0, 4, 0), one radius off it), united into two solids touching along the
@@ -15939,6 +16044,51 @@ fn a_union_whose_face_loops_would_touch_is_refused_not_returned_invalid() {
     }
 }
 
+/// Two equal balls of radius 5, the second moved 3e-5 along y (#33616): their union is
+/// 2V − lens, their common part the lens π(4r + d)(2r − d)²/12, and each less the other the
+/// crescent V − lens, about 2.4e-3. The circle they meet in runs within the tolerance of both
+/// balls' poles, which lie 3e-5 apart, farther than the 2e-5 that would make them one vertex,
+/// so no piece of the circle was imprinted and every operation gave one ball back unchanged
+/// (the crescent came back as the whole ball). Each answer is now the closed form or a refusal,
+/// never an operand given back as the result.
+#[test]
+fn balls_a_hair_apart_never_give_an_operand_back() {
+    all_fixes();
+    let (r, d) = (5.0, 3e-5);
+    let ball = 4.0 / 3.0 * PI * r * r * r;
+    let lens = PI * (4.0 * r + d) * (2.0 * r - d) * (2.0 * r - d) / 12.0;
+    for first_a in [true, false] {
+        for (op, want) in [
+            (BooleanOp::Union, 2.0 * ball - lens),
+            (BooleanOp::Intersect, lens),
+            (BooleanOp::Subtract, ball - lens),
+        ] {
+            let a = make_sphere([0.0, 0.0, 5.0], r).unwrap();
+            let b = make_sphere([0.0, d, 5.0], r).unwrap();
+            let (x, y) = if first_a { (a, b) } else { (b, a) };
+            match boolean(x, y, op) {
+                // the one refusal this case may give: the intersection, found but not imprinted
+                Err(e) => assert!(
+                    matches!(
+                        e,
+                        Error::Refused { reason, .. }
+                            if reason == solidcore::error::boolean::BooleanFailure::INTERSECTION_NOT_IMPRINTED
+                    ),
+                    "{op:?} (A first {first_a}): {e:?}"
+                ),
+                Ok(None) => panic!("{op:?} (A first {first_a}): empty, the answer is {want}"),
+                Ok(Some(body)) => {
+                    let v = body.volume(1e-10).unwrap();
+                    assert!(
+                        (v - want).abs() <= 1e-9 * ball,
+                        "{op:?} (A first {first_a}): {v} against {want}"
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// The cube (-5,-5,-10)-(5,5,0) less the half-space below the plane z = s·y (a block turned
 /// atan(s) about the x axis): the wedge under the half of the top where y < 0, of volume
 /// 10 · 5 · 5s / 2 = 125 s, 5s thick at its end. The top lies within the tolerance of the
@@ -15984,6 +16134,145 @@ fn a_wedge_a_hair_steep_is_cut_or_empty_never_refused() {
     }
 }
 
+/// #32208: a cone (base radius 15, height 20, apex up) whose apex sits 0.00002 or 0.00005 inside
+/// a block's underside, joined to or intersected with the block, at sizes 1 and 1000. The
+/// underside cuts the cone in a circle of radius 15/20 times the depth (1.5e-5 at 0.00002),
+/// about 9.4e-5 round, nine body tolerances: a short edge, still longer than its tolerance.
+///
+/// The join keeps the block with the cone below it: the block's six faces, its underside with
+/// the circle as a hole, the cone's side up to the circle and its base. Faces 8; edges 15 (the
+/// block's 12, the circle, the cone's seam, its base circle); vertices 10 (the block's 8, one on
+/// each circle). Volume: the block's plus the cone's, π/3·15²·20 = 1500π scaled, less the
+/// tip π/3·r²·d above the underside. The intersect keeps the tip: the cone's side from the circle
+/// to the apex and the disc of the underside inside the circle. Faces 2, edges 2 (the circle,
+/// the seam), vertices 2 (the circle's, the apex); volume π/3·r²·d.
+///
+/// Every edge is exact on both its faces (lines, and circles of the cone and the plane), so no
+/// edge needs more tolerance than two zone tolerances, the intersection tolerance; the circle
+/// was given 9.79e-5 when it was dropped to a generator.
+///
+/// Each case is built as the issue's poses are: as above, turned by an exact rotation, and
+/// turned and moved by (100000, -200000, 50000). The tip at size 1000 and every body far from
+/// the origin are not measured: the volume integral takes each face's term about the origin,
+/// and the measure refuses the tip, 4.7e-15 at 2e4 from it, at every accuracy up to 1e-6
+/// (status 1001). Measuring such bodies is #29866's; here they must be valid solids of the
+/// right topology.
+#[test]
+fn issue_32208_cone_apex_a_hair_inside_a_block_face_joins_and_intersects() {
+    // the issue's poses: as built, turned by an exact rotation, and turned and moved far
+    let rot = [
+        [1.0 / 3.0, 2.0 / 3.0, -2.0 / 3.0, 0.0],
+        [2.0 / 3.0, 1.0 / 3.0, 2.0 / 3.0, 0.0],
+        [2.0 / 3.0, -2.0 / 3.0, -1.0 / 3.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
+    let mut far = rot;
+    far[3] = [100_000.0, -200_000.0, 50_000.0, 1.0];
+    let poses = [
+        ("origin", None),
+        ("turned", Some(rot)),
+        ("turned+far", Some(far)),
+    ];
+    let mut failures = Vec::new();
+    for all_on in [true, false] {
+        if all_on {
+            all_fixes();
+        } else {
+            session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names().iter().copied())
+                .unwrap();
+        }
+        for scale in [1.0_f64, 1000.0] {
+            for depth in [0.00002_f64, 0.00005] {
+                for (op, name) in [
+                    (BooleanOp::Union, "join"),
+                    (BooleanOp::Intersect, "intersect"),
+                ] {
+                    for (pose, xform) in poses {
+                        // (the issue's intersects are 0.00002 deep; turned, the tip 0.00005 deep
+                        // fails the check's Brep test 8, its infinite region, another defect)
+                        if op == BooleanOp::Intersect && depth > 0.00002 && pose != "origin" {
+                            continue;
+                        }
+                        let label =
+                            format!("{name} scale {scale} depth {depth} {pose} all_on={all_on}");
+                        let (r0, h) = (15.0 * scale, 20.0 * scale);
+                        let cone =
+                            make_cone([30.0 * scale, 20.0 * scale, 0.0], r0, 0.0, h).unwrap();
+                        let block = make_box(
+                            [0.0, 0.0, h - depth],
+                            [60.0 * scale, 40.0 * scale, 25.0 * scale],
+                        )
+                        .unwrap();
+                        if let Some(m) = xform {
+                            cone.transform(&m).unwrap();
+                            block.transform(&m).unwrap();
+                        }
+                        let r = r0 / h * depth;
+                        let tip = PI / 3.0 * r * r * depth;
+                        let block_volume = 60.0 * scale * 40.0 * scale * 25.0 * scale;
+                        let (want_counts, want_volume) = match op {
+                            BooleanOp::Union => {
+                                ([8, 15, 10], block_volume + PI / 3.0 * r0 * r0 * h - tip)
+                            }
+                            _ => ([2, 2, 2], tip),
+                        };
+                        match boolean(cone, block, op) {
+                            Ok(Some(res)) => {
+                                let chk = res.check(CheckLevel::All).unwrap();
+                                if !chk.is_valid() {
+                                    failures.push(format!("{label}: invalid:\n{}", chk.text));
+                                    continue;
+                                }
+                                if !res.is_manifold_solid().unwrap() {
+                                    failures.push(format!("{label}: not a manifold solid"));
+                                    continue;
+                                }
+                                let counts = res.counts().unwrap();
+                                if counts != want_counts {
+                                    failures.push(format!(
+                                        "{label}: counts {counts:?}, want {want_counts:?}"
+                                    ));
+                                }
+                                let (_, brep) = common::kernel_copy(&res);
+                                let widest = brep
+                                    .edges()
+                                    .iter()
+                                    .map(|(_, e)| e.tolerance)
+                                    .fold(0.0_f64, f64::max);
+                                if widest > 2.0 * res.tolerance().unwrap() {
+                                    failures.push(format!(
+                                        "{label}: an edge's tolerance is {widest:e}"
+                                    ));
+                                }
+                                if pose == "turned+far"
+                                    || (op == BooleanOp::Intersect && scale > 1.0)
+                                {
+                                    continue;
+                                }
+                                match res.volume(1e-9) {
+                                    Ok(got) if (got - want_volume).abs() <= 1e-6 * want_volume => {}
+                                    got => failures.push(format!(
+                                        "{label}: volume {got:?}, want {want_volume:e}"
+                                    )),
+                                }
+                            }
+                            Ok(None) => failures.push(format!("{label}: empty result")),
+                            Err(e) => failures.push(format!("{label}: err={e:?}")),
+                        }
+                    }
+                }
+            }
+        }
+    }
+    all_fixes();
+    assert!(
+        failures.is_empty(),
+        "#32208 failures ({}):\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
 /// Forms QA's join: a thickened Form surfaced on a box's top face (box 60 x 40 x 20 about
 /// z = 10, the Form's cage raised 10-18 mm inside, thickened 3 mm) united with the box, both as
 /// SolidCraft hands them over (records). The Form's rim is the limit curve of its cage's edge:
@@ -16027,4 +16316,74 @@ fn a_form_resting_on_a_box_joins_with_trims_that_run_straight_into_its_corner_po
     let (back, _) = Body::from_record(&record, true).unwrap();
     let report = back.check(CheckLevel::All).unwrap();
     assert!(report.is_valid(), "{}", report.text);
+}
+
+/// A cylinder of `radius` along X from x = -20 to 20 with its axis at height `z`.
+fn x_rod(z: f64, radius: f64) -> Body {
+    let c = solidcore_ops::make_cylinder([0.0, 0.0, 0.0], radius, 40.0).unwrap();
+    c.transform(&[
+        [0.0, 0.0, -1.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0, 0.0],
+        [-20.0, 0.0, z, 1.0],
+    ])
+    .unwrap();
+    c
+}
+
+/// The volume a cylinder along X of radius `rho`, its axis at height `z` and longer than the
+/// sphere, takes from a sphere of radius 10 at the origin: over the cylinder's cross-section
+/// (polar about its axis, `y = r sin t`, `Z = z + r cos t`), the sphere's chord along X,
+/// `2 sqrt(100 - y^2 - Z^2)`. For each `t` the integral over `r` is closed:
+/// `100 - y^2 - Z^2 = C - (r + B / 2)^2` with `B = 2 z cos t`, `C = 100 - z^2 + B^2 / 4`, and
+/// `int 2 r sqrt(C - u^2) dr` (`u = r + B / 2`) is
+/// `-2/3 (C - u^2)^(3/2) - B (u/2 sqrt(C - u^2) + C/2 asin(u / sqrt C))`. The integral over `t` is
+/// the midpoint rule on 20,000 points, which agrees with 200,000 to 1e-12 (the integrand is
+/// periodic).
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn sphere_less_x_cylinder(z: f64, rho: f64) -> f64 {
+    let inner = |t: f64| {
+        let b = 2.0 * z * t.cos();
+        let c = 100.0 - z * z + b * b / 4.0;
+        let f = |r: f64| {
+            let u = r + b / 2.0;
+            let q = (c - u * u).max(0.0);
+            let x = (u / c.sqrt()).clamp(-1.0, 1.0);
+            -2.0 / 3.0 * q.powf(1.5) - b * (u / 2.0 * q.sqrt() + c / 2.0 * x.asin())
+        };
+        f(rho) - f(0.0)
+    };
+    let n = 20_000;
+    let h = TAU / f64::from(n);
+    let removed: f64 = (0..n).map(|i| inner((f64::from(i) + 0.5) * h)).sum::<f64>() * h;
+    4.0 / 3.0 * PI * 1000.0 - removed
+}
+
+/// solidcore#3774: a sphere of radius 10 cut by a cylinder along X whose top line touches the
+/// sphere's pole (axis height z = 6, radius 4; z = 8, radius 2). The two surfaces touch at the
+/// pole, where the intersection's two loops cross along x = +-k y (k = sqrt(10 / rho - 1)). The
+/// trace ran into that point in steps of 5e-7 mm, and the sphere's UV curve ended there at a `u`
+/// other than its branch's: the result check refused the cut (coincident control points, cusps).
+/// Each of the four curves now ends at the pole on one span from its last station clear of it.
+/// The cut builds, passes the full check, keeps its topology (3 faces: the sphere in two pieces
+/// either side of the groove, the groove; 6 edges; 4 vertices) and takes off the volume
+/// [`sphere_less_x_cylinder`] gives. The cuts clear of the pole (z = 6, radius 2) are unchanged.
+#[test]
+fn a_sphere_cut_by_a_cylinder_touching_its_pole_passes_the_check() {
+    all_fixes();
+    for (z, rho, faces) in [(6.0, 4.0, 3), (8.0, 2.0, 3), (6.0, 2.0, 2)] {
+        let ball = make_sphere([0.0, 0.0, 0.0], 10.0).unwrap();
+        let cut = boolean(ball, x_rod(z, rho), BooleanOp::Subtract)
+            .unwrap()
+            .unwrap_or_else(|| panic!("z {z} rho {rho}: nothing left"));
+        let report = cut.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "z {z} rho {rho}: {report}");
+        assert_eq!(cut.counts().unwrap()[0], faces, "z {z} rho {rho}");
+        let want = sphere_less_x_cylinder(z, rho);
+        let got = cut.volume(1e-12).unwrap();
+        assert!(
+            (got - want).abs() < 1e-9 * want,
+            "z {z} rho {rho}: volume {got} vs {want}"
+        );
+    }
 }

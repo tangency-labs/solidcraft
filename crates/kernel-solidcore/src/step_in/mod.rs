@@ -182,6 +182,30 @@ fn representation_params(e: &Entity) -> Option<&[Param]> {
 /// translation), millimetres.
 type M4 = [[f64; 4]; 4];
 
+/// The diagonal (mm) of the exact box past which a body may be too large to measure: the kernel's
+/// mass integration refuses a volume above 1e18 mm³ (a hundredth of its `BIG_DOUBLE`), and a box
+/// of diagonal `d` holds at most `(d / sqrt 3)³`, which is 1e18 at 1.7321e6.
+const MEASURE_REACH_MM: f64 = 1.7321e6;
+
+/// Why `body` cannot be measured for its size, `None` when it can (or is plainly small enough).
+/// Only a body with a long enough box diagonal is measured here, so the usual import pays
+/// nothing. A part this large is nearly always a file whose length unit is larger than its part
+/// (miles or kilometres for a part drawn in millimetres): the measure, the check on its volume
+/// and every operation that reads it would fail with an error that names no cause.
+fn too_large_to_measure(body: &Body) -> Option<String> {
+    let bounds = body.exact_bounds().ok()?;
+    if bounds.diagonal().is_nan() || bounds.diagonal() <= MEASURE_REACH_MM {
+        return None;
+    }
+    let refusal = crate::measure_mass(body).err()?;
+    let size = bounds.size();
+    Some(format!(
+        "its box is {:.3e} x {:.3e} x {:.3e} mm, too large to measure ({refusal}), so its volume, mass and checks that need them will fail; \
+         the file's length unit may be larger than the part (kilometres or miles for a part drawn in millimetres)",
+        size.x, size.y, size.z
+    ))
+}
+
 const IDENTITY: M4 = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
 
 /// `a · b`.
@@ -851,6 +875,14 @@ impl Reader {
 
     fn units_of(&mut self, rep: u64) -> Units {
         let ctx = self.reps.get(&rep).and_then(|r| r.1);
+        // A context's length unit that the file leaves out or cannot be read is said once, when
+        // the context is first read; its lengths still read as they always have.
+        if let Some(id) = ctx
+            && !self.units.contains_key(&id)
+            && let Some(why) = solidcore_step::units::length_unit_note(&self.ex, id)
+        {
+            self.note(IssueKind::File, None, 0, format!("representation context #{id}: {why}"));
+        }
         context_units(&self.ex, ctx, &mut self.units)
     }
 
@@ -1364,6 +1396,9 @@ impl Reader {
                         } else {
                             format!("solid '{name}'")
                         };
+                        if let Some(why) = too_large_to_measure(&body) {
+                            self.note(IssueKind::File, Some(item), 0, format!("{what}: {why}"));
+                        }
                         if let Some(refused) = body.smlib_refusal() {
                             let at = refused.face.map(|f| format!(" (face {})", f + 1)).unwrap_or_default();
                             let msg = format!("{what}: needs repair before it can be modelled: {}{at}", refused.why);
