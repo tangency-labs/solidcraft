@@ -1,8 +1,8 @@
 {
  "sources": [],
- "what": "the top and the front of a box offset 1 together: across their sharp edge the offsets part, so one body of two separate faces",
+ "what": "the top and the front of a box offset 1 together with corners apart: across their sharp edge the offsets part, so one body of two separate faces",
  "source": "analytic",
- "method": "top (z = 10, 20 x 10) to z = 11, front (y = 0, 20 x 10) to y = -1: the two planes no longer meet (their edges are 1.41 apart), so two open shells of 4 free edges each; area 200 + 200",
+ "method": "With corners apart each face moves on its own (the default, extended, joins them: solidcore's kernel case surfaces/32027-offset-l-sheet-out-joined). Top (z = 10, 20 x 10) to z = 11, front (y = 0, 20 x 10) to y = -1: the two planes no longer meet (their edges are 1.41 apart), so two open shells of 4 free edges each; area 200 + 200",
  "valid": false,
  "body_count": 1,
  "shells": 2,

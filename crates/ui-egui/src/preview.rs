@@ -40,8 +40,13 @@ use crate::SolveApp;
 use crate::gpu::{GpuScene, SceneSlot};
 use solidcraft_theme::Tokens;
 
+#[cfg(any(target_arch = "wasm32", test))]
+mod browser_gear;
+#[cfg(target_arch = "wasm32")]
+pub use browser_gear::{BrowserGearOutcome, BrowserGearPreview};
+
 /// Colours a preview is drawn with (straight sRGBA).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Colors {
     pub body: [u8; 4],
     /// The tool a join, cut or intersect adds, a datum plane a preview creates, and, where the
@@ -114,8 +119,9 @@ impl Colors {
             replaced_ghost: true,
             glass_new: false,
             style: 0,
-            wire_edge: c(t.text),
-            hidden_edge: c(t.text.gamma_multiply(0.35)),
+            // The view's side, not `t`'s window text (#34528).
+            wire_edge: c(crate::viewport::wire_ink()),
+            hidden_edge: c(crate::viewport::wire_ink().gamma_multiply(0.35)),
         }
     }
 
@@ -186,6 +192,14 @@ pub struct Built {
     /// Construction points the previewed feature makes or moves: the view marks each one, sized
     /// to the view like the model's construction points (#17154).
     pub points: Vec<Vec3>,
+    /// The construction planes the previewed feature makes or moves, each as its origin and the
+    /// way it faces: a plane's dialog draws an arrow for each, so Reverse normal shows which way
+    /// it turns it (#30164).
+    pub directions: Vec<(Vec3, Vec3)>,
+    /// The construction axes the previewed feature makes or moves, each as a point on it and its
+    /// direction: the view draws each as an axis is drawn, so an axis's dialog shows where its
+    /// axis will run, as a plane's shows its plane, with an arrow at its head (#30164).
+    pub axes: Vec<(Vec3, Vec3)>,
     /// The reply of a previewed assembly constraint (`dof`, `conflicts`): the Constrain dialog says
     /// how free the part is with the constraint it shows. For a Combine with a placement, how free
     /// it leaves the tool (`{"dof": n}` or `{"error"}`), for the Combine dialog's line.
@@ -355,6 +369,8 @@ const ALIGN_EASE_MS: f64 = 200.0;
 
 #[derive(Default)]
 pub struct PreviewState {
+    #[cfg(target_arch = "wasm32")]
+    browser_gear: browser_gear::State,
     /// Align's eased move in progress, and the move its bodies are shown at now.
     align_ease: Option<AlignEase>,
     align_pose: Option<solidcraft_engine::doc::Mat>,
@@ -450,6 +466,10 @@ pub struct PreviewState {
     pub mirror_meets: Option<(u64, bool)>,
     /// The construction points the preview shows (see [`Built::points`]).
     pub points: Vec<Vec3>,
+    /// The ways the previewed planes face (see [`Built::directions`]).
+    pub directions: Vec<(Vec3, Vec3)>,
+    /// The construction axes the preview shows (see [`Built::axes`]).
+    pub axes: Vec<(Vec3, Vec3)>,
     /// The bodies and plane ([`mirror_key`]) the Mirror dialog last set its operation for: an
     /// operation picked by hand afterwards stays until they change.
     pub mirror_decided: Option<u64>,
@@ -679,6 +699,8 @@ impl PreviewState {
     }
 
     pub(crate) fn clear(&mut self) {
+        #[cfg(target_arch = "wasm32")]
+        self.browser_gear.clear();
         self.align_ease = None;
         self.align_pose = None;
         self.retain_joint_pose = false;
@@ -707,6 +729,8 @@ impl PreviewState {
         self.mirror_meets = None;
         self.mirror_decided = None;
         self.points.clear();
+        self.directions.clear();
+        self.axes.clear();
         self.centrelines.clear();
         self.flange_corners.clear();
         self.sketches.clear();
@@ -832,6 +856,8 @@ impl PreviewState {
                 self.grown = b.grown;
                 self.mirror_meets = b.mirror_meets;
                 self.points = b.points;
+                self.directions = b.directions;
+                self.axes = b.axes;
                 self.set_pose(b.joints);
                 self.centrelines = b.centrelines;
                 self.flange_corners = if self.error.is_none() { b.flange_corners } else { Vec::new() };
@@ -885,6 +911,8 @@ impl PreviewState {
                 self.mirror_meets = None;
                 self.mirror_decided = None;
                 self.points.clear();
+                self.directions.clear();
+                self.axes.clear();
                 self.pose = None;
                 self.centrelines.clear();
             }
@@ -916,12 +944,18 @@ impl PreviewState {
         self.fit.filter(|(setup, _)| self.stream_now == Some(*setup)).map(|(_, fit)| fit)
     }
 
-    fn poll_at(&mut self, key: u64, stream_key: Option<u64>, now: f64) {
-        self.stream_now = stream_key;
-        self.polled = Some(key);
+    /// Notes when the inputs `key` were first seen, on the frame clock `now`, for the quiet waits
+    /// of plugin previews and certified retries; `poll_at` keeps this time for the same inputs.
+    fn note_inputs(&mut self, key: u64, now: f64) {
         if self.inputs_since.is_none_or(|(k, _)| k != key) {
             self.inputs_since = Some((key, now));
         }
+    }
+
+    fn poll_at(&mut self, key: u64, stream_key: Option<u64>, now: f64) {
+        self.stream_now = stream_key;
+        self.polled = Some(key);
+        self.note_inputs(key, now);
         if self.certify_retry.is_some_and(|k| k != key) {
             self.certify_retry = None;
         }
@@ -1197,6 +1231,10 @@ fn rounds_edges(command: &str) -> bool {
 /// Keep the preview in step with the open dialog: start a computation when its inputs changed,
 /// take finished results. Called once per frame.
 pub fn update(app: &mut SolveApp, ctx: &egui::Context) {
+    // Form mode shows its cage as the preview scene (`forms_prototype::view_scene`).
+    if crate::forms_prototype::open(app) {
+        return;
+    }
     crate::control_joint_drive::expire(app);
     if app.dialog.as_ref().and_then(crate::dialogs::transform_face::pivot_input).is_some() {
         // Pick on the unchanged model, even while a previous drag's scratch job is in flight.
@@ -1207,6 +1245,10 @@ pub fn update(app: &mut SolveApp, ctx: &egui::Context) {
         return;
     }
     step_align(app, ctx);
+    #[cfg(target_arch = "wasm32")]
+    if browser_gear::update(app, ctx) {
+        return;
+    }
     // Do not turn a half-typed joint offset into a preview refusal. In particular,
     // drawing the refusal scrolls the form away from the active editor.
     if crate::dialogs_assembly::pending_offset(app, ctx) {
@@ -1322,9 +1364,17 @@ pub fn update(app: &mut SolveApp, ctx: &egui::Context) {
         app.dialog.as_ref().filter(|d| d.previews() && d.preview_enabled).and_then(|d| d.command())
     };
     let revision = app.session.design_revision();
+    // A plugin preview waits until its inputs stand still (#22297); a certified retry after an
+    // unretried fast refusal waits until the drag ends and inputs stand still (#29568). Both
+    // waits, and the time the inputs were last seen to change, run on the clock the frames are
+    // drawn on, so a scripted or tested run waits the same number of frames however fast the
+    // machine is (#34316). The worker's own running time, and the check that cancels obsolete
+    // joint or loft work (`poll`), stay on the wall clock.
+    let now = app.status_now_ms();
     let pv = &mut app.preview;
     pv.set_source(source, revision);
     pv.typing = !ctx.input(|i| i.pointer.any_down());
+    pv.note_inputs(key, now);
     pv.poll(key, stream_key);
     // The Join is in: a tool still building for these inputs (the window's operation turned to
     // Join as the check came in) is not waited for, the joined body being ready to show.
@@ -1334,9 +1384,6 @@ pub fn update(app: &mut SolveApp, ctx: &egui::Context) {
     insert_preview_bounds(app);
     crate::dialogs_assembly::update_alignment_order(app);
     let pv = &mut app.preview;
-    // A plugin preview waits until its inputs stand still (#22297); a certified retry after an
-    // unretried fast refusal waits until the drag ends and inputs stand still (#29568).
-    let now = crate::now_ms();
     // The inputs are noted even when their result is the one shown: a return to them restarts
     // the wait for the next change.
     let waiting_plugin = plugin.is_some() && !pv.plugin_quiet(key, now) && pv.shown_key != Some(key);
@@ -1345,7 +1392,7 @@ pub fn update(app: &mut SolveApp, ctx: &egui::Context) {
     let waiting = waiting_plugin || waiting_certify;
     if pv.running.is_none() && pv.shown_key != Some(key) && !waiting {
         let certify = pv.certify_retry.take() == Some(key);
-        pv.started = now;
+        pv.started = crate::now_ms();
         pv.running_stream_key = stream_key;
         pv.running_motion = motion_key(&cmds, app.session.revision, colors).is_some();
         pv.running_loft = shapes_loft(&cmds);
@@ -1732,7 +1779,7 @@ fn compute_whole_outcome(s: &Session, cmds: &[(String, Value)], colors: Colors, 
         Err(e) => return WorkerResult::err(e),
     };
     let guard = |f: &dyn Fn() -> Built| std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).map_err(|_| "the preview failed".to_string());
-    let mut combine = combine_of(cmds);
+    let mut combine = combine_of(s, &p.before, cmds);
     // A placed tool's ghost is drawn where the placement puts its copy, not where the
     // tool body is (#23542).
     // The design as the view shows it: with occurrence moves not captured yet.
@@ -1744,12 +1791,11 @@ fn compute_whole_outcome(s: &Session, cmds: &[(String, Value)], colors: Colors, 
             frames.placed_move(&target, &tool, p.model.combine_tool_move(&p.doc, id)?)
         });
     }
-    // A plugin run's new bodies in the colours Run gives them (#19707).
-    let plugin = cmds.iter().all(|(command, _)| command == "plugin.run");
-    let looks = if plugin { new_body_looks(&p) } else { HashMap::new() };
+    // (A plugin run never comes here: `world_preview` draws it, [`build_plugin_run`].)
     // A Join's result keeps its target's own colour: only the material it adds is tinted
     // (`tint_new`), never the whole body in the selected colour, which hid the sketch (owner, 0.67).
     let _ = lit;
+    let looks = HashMap::new();
     let kept = kept_template(cmds);
     let mut b = match guard(&|| {
         let mut b = build_as(&p.before, &p.after, colors, combine.as_ref(), &looks);
@@ -2053,6 +2099,8 @@ fn build_copies(before: &ModelState, after: &ModelState, sources: &[String], c: 
         stopped: None,
         mirror_meets: None,
         points: Vec::new(),
+        directions: Vec::new(),
+        axes: Vec::new(),
         placed: None,
         flange_corners: Vec::new(),
         flange_faces: Vec::new(),
@@ -2153,6 +2201,8 @@ fn build_tool(before: &ModelState, after: &ModelState, c: Colors, op: &str) -> B
         stopped: None,
         mirror_meets: None,
         points: Vec::new(),
+        directions: Vec::new(),
+        axes: Vec::new(),
         placed: None,
         flange_corners: Vec::new(),
         flange_faces: Vec::new(),
@@ -2245,17 +2295,41 @@ fn placed_mesh(m: &Mesh, place: &solidcraft_engine::doc::Mat) -> Mesh {
 }
 
 /// The combine the commands make or redefine, if they do.
-fn combine_of(cmds: &[(String, Value)]) -> Option<Combine> {
+fn combine_of(s: &Session, before: &ModelState, cmds: &[(String, Value)]) -> Option<Combine> {
     cmds.iter().find_map(|(command, p)| {
         let p = match command.as_str() {
             "solid.combine" => p,
             "timeline.redefine" if p.get("command").and_then(Value::as_str) == Some("solid.combine") => p.get("params")?,
             _ => return None,
         };
+        let mut tools = solidcraft_engine::params::string_list_or_default(p, "tools");
+        if let Some(feats) = p.get("tool_features") {
+            let refs: Vec<&Value> = match feats {
+                Value::Array(a) => a.iter().collect(),
+                one @ (Value::Number(_) | Value::String(_)) => vec![one],
+                _ => Vec::new(),
+            };
+            for r in refs {
+                let fid = match r {
+                    Value::Number(n) => n.as_u64(),
+                    Value::String(name) => s.doc.find_feature(name).map(|f| f.id),
+                    _ => None,
+                };
+                if let Some(fid) = fid
+                    && s.doc.feature(fid).is_some_and(|f| !f.suppressed)
+                {
+                    for name in before.feature_body_names(fid) {
+                        if !tools.iter().any(|s| s == name) {
+                            tools.push(name.to_string());
+                        }
+                    }
+                }
+            }
+        }
         Some(Combine {
             op: p.get("operation").and_then(Value::as_str).unwrap_or("join").to_string(),
             target: p.get("target").and_then(Value::as_str)?.to_string(),
-            tools: solidcraft_engine::params::string_list_or_default(p, "tools"),
+            tools,
             placed: None,
         })
     })
@@ -2310,6 +2384,12 @@ pub fn build(before: &ModelState, after: &ModelState, c: Colors) -> Built {
     build_as(before, after, c, None, &HashMap::new())
 }
 
+/// [`build`] of a plugin run's preview: the bodies the run makes are drawn as Run leaves them,
+/// in their own colours and see-through where they are ([`new_body_looks`]).
+pub(crate) fn build_plugin_run(p: &solidcraft_engine::Preview, c: Colors) -> Built {
+    build_as(&p.before, &p.after, c, None, &new_body_looks(p))
+}
+
 /// [`build`], or as a combine shows its result: in the selected colour (with any piece a cut or
 /// intersect splits off its target), never tinted, and nothing drawn through the bodies. A join
 /// shows the joined body alone; a cut, its tools whole as red ghosts (a kept tool too, the
@@ -2318,16 +2398,20 @@ fn build_as(before: &ModelState, after: &ModelState, c: Colors, combine: Option<
     build_scene(before, after, c, combine, false, looks)
 }
 
-/// The colour each body the previewed commands make has once they are applied (its look,
+/// The colour and opacity each new body has once the previewed commands are applied (its look,
 /// material or imported colour), by name: a plugin's live preview shows them as Run will
-/// (#19707). Bodies without one keep the New Body colour.
+/// (#19707), a see-through one at the alpha the viewport draws it with (#33150). Bodies without
+/// a colour keep the New Body colour.
 fn new_body_looks(p: &solidcraft_engine::Preview) -> HashMap<String, [u8; 4]> {
-    let to8 = |x: f32| (x.clamp(0.0, 1.0) * 255.0).round() as u8;
     p.after
         .bodies
         .iter()
         .filter(|b| p.before.body(&b.name).is_none())
-        .filter_map(|b| p.doc.body_color(b).map(|[r, g, bl]| (b.name.clone(), [to8(r), to8(g), to8(bl), 255])))
+        .filter_map(|b| {
+            let look = p.doc.model_display_look(b)?;
+            let [r, g, blue] = look.color;
+            Some((b.name.clone(), [r, g, blue, crate::viewport::glass_alpha(look.opacity, 1.0)]))
+        })
         .collect()
 }
 
@@ -2360,7 +2444,8 @@ impl PosedStyle {
 }
 
 /// `looks`: a body's colour by name, in place of the New Body colour for a body the commands
-/// make, or of the body colour for one they change.
+/// make, or of the body colour for one they change. A new body whose colour is not opaque is
+/// drawn see-through.
 fn build_scene(
     before: &ModelState,
     after: &ModelState,
@@ -2390,12 +2475,16 @@ fn build_scene(
     let mut changed = std::collections::HashSet::new();
     let mut outlines = Vec::new();
     let mut points = Vec::new();
+    let mut directions = Vec::new();
+    let mut axes = Vec::new();
     for construct in &after.construct {
         if before.construct.iter().any(|old| old == construct) {
             continue;
         }
-        if let solidcraft_engine::doc::construct::ConstructGeom::Point(p) = construct.geom {
-            points.push(p);
+        match construct.geom {
+            solidcraft_engine::doc::construct::ConstructGeom::Point(p) => points.push(p),
+            solidcraft_engine::doc::construct::ConstructGeom::Plane(plane) => directions.push((plane.origin, plane.normal())),
+            solidcraft_engine::doc::construct::ConstructGeom::Axis { origin, dir } => axes.push((origin, dir)),
         }
         if let solidcraft_engine::doc::construct::ConstructGeom::Plane(plane) = construct.geom {
             let (o, x, y) = (plane.origin, plane.x * 10.0, plane.y * 10.0);
@@ -2475,17 +2564,20 @@ fn build_scene(
         {
             outlines.push((k.target.clone(), am.clone()));
         }
-        let kept = if picked.is_some() {
-            selected
+        // See-through: a new body in a look of its own that is (a plugin's translucent stock
+        // around the part, #33150), and with Ghost Frame Members the ones in the New Body colour.
+        let (kept, glass) = if picked.is_some() {
+            (selected, false)
         } else if let Some(look) = looks.get(&a.name) {
-            sc.color(*look)
+            (sc.color(*look), old.is_none() && look[3] < 255)
         } else if old.is_some() {
-            body_color
+            (body_color, false)
         } else {
-            new_body
+            (new_body, c.glass_new)
         };
-        // See-through (Ghost Frame Members) only where the body is drawn in the New Body colour.
-        let glass = picked.is_none() && old.is_none() && c.glass_new;
+        // A closed body in a see-through look of its own is material, as it is once applied:
+        // a section caps its cut (#20870). The ghosts in the New Body colour have no cut face.
+        let capped = glass && a.is_closed() && looks.contains_key(&a.name);
         // A part a joint poses is drawn in the view's display style, as the view draws it before
         // and after (#32861); a feature's preview keeps its faces and edges.
         let style = PosedStyle::of(motion, c, &am);
@@ -2501,7 +2593,9 @@ fn build_scene(
             for k in t {
                 let i = *k as usize;
                 if let (Some(p), Some(n)) = (am.positions.get(i), am.normals.get(i)) {
-                    if glass {
+                    if capped {
+                        sc.closed_glass_tri(p.to_f32(), n.to_f32(), col, None);
+                    } else if glass {
                         sc.glass_tri(p.to_f32(), n.to_f32(), col);
                     } else {
                         sc.tri(p.to_f32(), n.to_f32(), col);
@@ -2626,6 +2720,8 @@ fn build_scene(
         stopped: None,
         mirror_meets: None,
         points,
+        directions,
+        axes,
         placed: None,
         flange_corners: Vec::new(),
         flange_faces: Vec::new(),
@@ -2947,6 +3043,7 @@ pub fn paint_sketches(app: &SolveApp, painter: &egui::Painter, proj: &crate::vie
                 | crate::dialogs::Kind::InsertDrawing(_)
                 | crate::dialogs::Kind::InsertAirfoil(_)
                 | crate::dialogs::Kind::Surface(crate::dialogs_surface::Surf::OffsetCurve(_))
+                | crate::dialogs::Kind::Surface(crate::dialogs_surface::Surf::Helix(_))
         ) && d.previews()
     }) {
         return;
@@ -3335,6 +3432,8 @@ mod tests {
             stopped: None,
             mirror_meets: None,
             points: Vec::new(),
+            directions: Vec::new(),
+            axes: Vec::new(),
             placed: None,
             flange_corners: Vec::new(),
             flange_faces: Vec::new(),
@@ -4595,6 +4694,62 @@ mod tests {
         assert!(count(&b.scene, &b.scene.tris, crate::gpu::TRI_SIZE, colors().new_body) > 0, "the text in the New Body colour");
         let b = compute(&s, &cmds, colors()).unwrap();
         assert_eq!(count(&b.scene, &b.scene.tris, crate::gpu::TRI_SIZE, green), 0, "not a plugin run: the New Body colour");
+    }
+
+    /// A new body with a see-through look is drawn see-through, at the alpha the viewport gives
+    /// that opacity (#33150: translucent stock around a part hid the part). The opaque new body
+    /// beside it stays opaque, and the part inside is left to the model scene.
+    #[test]
+    fn a_see_through_new_body_is_drawn_see_through_beside_opaque_ones() {
+        let s = session_of(&[("solid.box", json!({"length": 30, "width": 20, "height": 10, "body_name": "Part"}))]);
+        let cmds = [
+            ("solid.box".to_owned(), json!({"corner": [-3, -3, -3], "length": 36, "width": 26, "height": 16, "body_name": "Stock"})),
+            ("appearance.assign".to_owned(), json!({"bodies": ["Stock"], "color": "#f59e0b", "opacity": 0.35})),
+            ("solid.box".to_owned(), json!({"corner": [40, 0, 0], "length": 5, "width": 5, "height": 5, "body_name": "Stop"})),
+            ("appearance.assign".to_owned(), json!({"bodies": ["Stop"], "color": "#228b22"})),
+        ];
+        let p = s.preview_world(&cmds).unwrap();
+        let looks = new_body_looks(&p);
+        let b = build_as(&p.before, &p.after, colors(), None, &looks);
+        assert!(b.replaced.is_empty(), "the part inside the stock remains in the model scene");
+        assert!(!looks.contains_key("Part"));
+        let vertices = |bytes: &[u8], color| count(&b.scene, bytes, crate::gpu::TRI_SIZE, color);
+        let stock = [245, 158, 11, 89]; // 0.35 × 255 = 89.25, rounded as the viewport does.
+        let stop = [34, 139, 34, 255];
+        assert_eq!(looks["Stock"], stock);
+        assert!(vertices(&b.scene.glass, stock) > 0);
+        assert_eq!(vertices(&b.scene.tris, stock), 0);
+        assert!(vertices(&b.scene.tris, stop) > 0);
+        assert_eq!(vertices(&b.scene.glass, stop), 0);
+        assert!(b.scene.ghost.is_empty() && b.scene.xray.is_empty());
+    }
+
+    /// Section Analysis caps the cut of a closed see-through body (#20870), and the stock a run
+    /// makes is one once applied: its preview's triangles are in the section's stream as well,
+    /// so the preview's cut is capped too. An open see-through body (four walls and no ends) has
+    /// no cut face and stays out of it.
+    #[test]
+    fn a_closed_see_through_new_body_is_in_the_sections_cap_and_an_open_one_is_not() {
+        let s = solidcraft_engine_app::session();
+        let cmds = [
+            ("solid.box".to_owned(), json!({"length": 36, "width": 26, "height": 16, "body_name": "Stock"})),
+            ("appearance.assign".to_owned(), json!({"bodies": ["Stock"], "color": "#f59e0b", "opacity": 0.35})),
+            ("sketch.create".to_owned(), json!({"plane": "XY", "name": "Square"})),
+            ("sketch.rectangle.two_point".to_owned(), json!({"p0": [60, 0], "p1": [70, 10]})),
+            ("sketch.finish".to_owned(), json!({})),
+            ("surface.extrude".to_owned(), json!({"sketch": "Square", "distance": "10 mm", "body_name": "Tube"})),
+            ("appearance.assign".to_owned(), json!({"bodies": ["Tube"], "color": "#2563eb", "opacity": 0.5})),
+        ];
+        let p = s.preview_world(&cmds).unwrap();
+        assert!(p.after.body("Stock").unwrap().is_closed() && !p.after.body("Tube").unwrap().is_closed());
+        let looks = new_body_looks(&p);
+        let (stock, tube) = (looks["Stock"], looks["Tube"]);
+        assert!(stock[3] < 255 && tube[3] < 255 && stock != tube, "{stock:?} {tube:?}");
+        let b = build_as(&p.before, &p.after, colors(), None, &looks);
+        let vertices = |bytes: &[u8], color| count(&b.scene, bytes, crate::gpu::TRI_SIZE, color);
+        assert!(vertices(&b.scene.glass, stock) > 0 && vertices(&b.scene.glass, tube) > 0, "both are drawn see-through");
+        assert_eq!(vertices(&b.scene.cut_glass, stock), vertices(&b.scene.glass, stock), "the whole stock is in the section's stream");
+        assert_eq!(vertices(&b.scene.cut_glass, tube), 0, "the open tube is not");
     }
 
     fn session_of(cmds: &[(&str, Value)]) -> Session {

@@ -317,7 +317,7 @@ fn size_form(v: &Value, key: &str) -> Result<(), String> {
         Value::Number(n) if n.as_f64().and_then(params::finite).is_some() => Ok(()),
         Value::String(_) if params::expr(&json!({ "v": v }), "v").is_some() => Ok(()),
         Value::String(_) => Err(format!("`{key}` {}", params::expr_problem(Some(v)))),
-        _ => Err(format!("`{key}` must be a number")),
+        _ => Err(format!("`{key}` {}", params::number_problem(Some(v)))),
     }
 }
 
@@ -782,7 +782,8 @@ pub struct PlainNumber(pub f64);
 
 impl<'de> Deserialize<'de> for PlainNumber {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        Value::deserialize(d)?.as_f64().and_then(params::finite).map(PlainNumber).ok_or_else(|| D::Error::custom("must be a number"))
+        let v = Value::deserialize(d)?;
+        v.as_f64().and_then(params::finite).map(PlainNumber).ok_or_else(|| D::Error::custom(params::number_problem(Some(&v))))
     }
 }
 
