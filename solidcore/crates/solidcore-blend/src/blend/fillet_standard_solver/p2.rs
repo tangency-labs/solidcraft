@@ -276,6 +276,64 @@ fn closed_loop_ts(
     Ok(moved.then_some(out))
 }
 
+/// The stations of an open edge's round whose feet run on along the edge, without those whose
+/// feet (`user_doubles[0]`) are on its other end; `None` where all of them run on.
+///
+/// Past the end of an edge that nearly closes on itself (a rim with a small notch) a station's
+/// nearest point is on the other end of the edge's curve, most of its interval away. Its t then
+/// jumps back by that much in the trace's order (the stations' curve parameter), against the
+/// way its other steps run, and sorted by t the stations of the two ends interleave (#29650).
+/// The stations are cut where t jumps back by more than half of the curve's interval, and the
+/// run that covers the most of `own`, the part of the curve this solver rounds, is kept. A step
+/// as long the way the others run is a wide one of the same round (a straight edge's, whose
+/// stations can be its two ends alone), and cuts nothing.
+fn stations_of_own_end(
+    leader: &BSplineCurve,
+    own: &Extent1d,
+    points: &[TsectPnt],
+) -> Option<Vec<TsectPnt>> {
+    let half = 0.5 * leader.natural_interval().length();
+    if !(half > 0.0 && half.is_finite()) {
+        return None;
+    }
+    let mut ordered = points.to_vec();
+    ordered.sort_by(|a, b| a.curve_parameter.total_cmp(&b.curve_parameter));
+    let foot = |p: &TsectPnt| p.user_doubles.first().copied().unwrap_or(f64::NAN);
+    // which way t runs: the sum of its steps, without those that may be a jump
+    let onward: f64 = ordered
+        .iter()
+        .zip(ordered.iter().skip(1))
+        .map(|(p, q)| foot(q) - foot(p))
+        .filter(|step| step.abs() <= half)
+        .sum();
+    let mut runs: Vec<Vec<TsectPnt>> = Vec::new();
+    let mut last = f64::NAN;
+    for p in ordered {
+        let t = foot(&p);
+        match runs.last_mut() {
+            // (a foot that is not a number starts no run of its own)
+            Some(run) if !((t - last).abs() > half && (t - last) * onward < 0.0) => run.push(p),
+            _ => runs.push(vec![p]),
+        }
+        last = t;
+    }
+    if runs.len() < 2 {
+        return None;
+    }
+    let covered = |run: &[TsectPnt]| {
+        let (lo, hi) = run
+            .iter()
+            .map(foot)
+            .filter(|t| t.is_finite())
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), t| {
+                (lo.min(t), hi.max(t))
+            });
+        hi.min(own.max()) - lo.max(own.min())
+    };
+    runs.into_iter()
+        .max_by(|a, b| covered(a).total_cmp(&covered(b)))
+}
+
 /// Upstream `if (status != SM_SUCCESS) return SM_ERR;` after loading the equations: any
 /// failure becomes `SM_ERR`, as [`SolverFailure::JacobianNotLoaded`] caused by the
 /// failure; [`SolidError::Unported`] and [`SolidError::InvalidInput`] (an input upstream
@@ -1637,7 +1695,7 @@ fn set_law_arc_length(
 /// reaches (the solver's extension factor, at most a half).
 const LAW_RUN_ON: f64 = 0.5;
 
-/// The number of spans [`VariableRadiusFs::cap_run_on`] measures the edge's turn over.
+/// The number of spans [`turn_of`] measures an edge's turn over.
 const TURN_SPANS: usize = 64;
 
 /// The turn (radians) above which [`VariableRadiusFs::cap_run_on`] takes an edge as curved.
@@ -1646,6 +1704,60 @@ const TURN_TOL: f64 = 1.0e-9;
 /// How much of the way to a radius of 0 a falling law runs on past a curved edge's end
 /// ([`VariableRadiusFs::cap_run_on`]).
 const LAW_RUN_ON_SHARE: f64 = 0.9;
+
+/// The turn (radians) of `curve` over `ivl`: the sum of the angles between its tangents at
+/// [`TURN_SPANS`] + 1 points evenly spaced in its parameter. NaN for a curve with no evaluation
+/// of its own (a composite), which is not measured.
+fn turn_of(k: &Kernel, curve: &Curve, ivl: &Extent1d) -> Result<f64> {
+    let mut turn = 0.0;
+    let mut last: Option<Vec3> = None;
+    for i in 0..=TURN_SPANS {
+        let t = ivl.evaluate(i as f64 / TURN_SPANS as f64);
+        let derivs = match curve.evaluate(k, t, 1, true, true) {
+            Ok(derivs) => derivs,
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Err(_) => return Ok(f64::NAN),
+        };
+        let Some(tangent) = derivs.get(1).and_then(|d| d.unitize().ok()) else {
+            continue;
+        };
+        if let Some(prev) = last {
+            // (the angle by its sine and cosine: acos of a dot a rounding under 1
+            // reads a straight edge as turning by 1e-8 a span)
+            turn += det::atan2(prev.cross(tangent).length(), prev.dot(tangent));
+        }
+        last = Some(tangent);
+    }
+    Ok(turn)
+}
+
+/// The share of an edge turning by `turn` it may run on by at each end: a quarter of the turn
+/// left to a full one, half of the way to where its two continuations meet
+/// ([`VariableRadiusFs::cap_run_on`]). `None` where the turn sets no bound.
+fn room_to_run_on(turn: f64) -> Option<f64> {
+    let left = 2.0 * PI - turn;
+    (turn > 0.0 && left > 0.0).then(|| left / (4.0 * turn))
+}
+
+/// [`room_to_run_on`] of an open edge's whole `curve`; `None` for a closed one, whose faces run
+/// on round it as periodic ones, and for one that cannot be measured.
+///
+/// # Errors
+///
+/// [`SolidError::Unported`] and a cancellation from the curve's evaluation.
+pub(crate) fn curve_room_to_run_on(k: &Kernel, curve: &Curve, tol: f64) -> Result<Option<f64>> {
+    let whole = curve.natural_interval();
+    let ends = (
+        curve.evaluate_point(k, whole.min()),
+        curve.evaluate_point(k, whole.max()),
+    );
+    match ends {
+        (Ok(a), Ok(b)) if a.distance(b) > tol => {}
+        (Err(e), _) | (_, Err(e)) if e.is_unported_or_cancelled() => return Err(e),
+        _ => return Ok(None),
+    }
+    Ok(room_to_run_on(turn_of(k, curve, &whole)?))
+}
 
 impl VariableRadiusFs {
     /// Not upstream: caps how far the trace's base surface domains run on past their own
@@ -1714,32 +1826,8 @@ impl VariableRadiusFs {
         let mut factor = self.curve_based.solver.extension_factor();
         // the edge's turn
         {
-            let mut turn = 0.0;
-            let mut last: Option<Vec3> = None;
-            for i in 0..=TURN_SPANS {
-                let t = ivl.evaluate(i as f64 / TURN_SPANS as f64);
-                let derivs = match curve.evaluate(k, t, 1, true, true) {
-                    Ok(derivs) => derivs,
-                    Err(e) if e.is_unported_or_cancelled() => return Err(e),
-                    // a curve with no evaluation of its own (a composite) is not measured
-                    Err(_) => {
-                        turn = f64::NAN;
-                        break;
-                    }
-                };
-                let Some(tangent) = derivs.get(1).and_then(|d| d.unitize().ok()) else {
-                    continue;
-                };
-                if let Some(prev) = last {
-                    // (the angle by its sine and cosine: acos of a dot a rounding under 1
-                    // reads a straight edge as turning by 1e-8 a span)
-                    turn += det::atan2(prev.cross(tangent).length(), prev.dot(tangent));
-                }
-                last = Some(tangent);
-            }
-            let left = 2.0 * PI - turn;
-            if turn > 0.0 && left > 0.0 {
-                let room = left / (4.0 * turn);
+            let turn = turn_of(k, curve, &ivl)?;
+            if let Some(room) = room_to_run_on(turn) {
                 if room < factor {
                     factor = room;
                 }
@@ -3875,6 +3963,8 @@ impl CircularCrossSectionFsg {
                 // its t unwrapped to the loop's end)
                 let unwrapped = closed_loop_ts(&leader, points, approx_tol_3d)?;
                 let points = unwrapped.as_deref().unwrap_or(points);
+                let own_end = stations_of_own_end(&leader, &lb.interval, points);
+                let points = own_end.as_deref().unwrap_or(points);
                 // The edge's curve cut to where the stations are: an unbounded line is held as a
                 // NURB a million times the part's size, whose control points round at about
                 // 1e-9 mm, and every move of the round's frame (its recertificate is taken in its

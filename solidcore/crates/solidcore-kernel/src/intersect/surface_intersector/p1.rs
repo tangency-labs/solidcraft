@@ -676,6 +676,10 @@ pub struct SurfaceIntersector<'s> {
     pub extension_distance: f64,
     /// `m_bDoingExtensionClipping`.
     pub doing_extension_clipping: bool,
+    /// Not upstream (#29650): the extension back from the start is clipped to
+    /// [`Self::extension_distance`] also where the trace has an end point, so no extension
+    /// past its end that turned clipping on. Off by default.
+    pub clips_lone_back_extension: bool,
     /// Not upstream (#2500): an extension of the trace (past its end without an end
     /// point, or back from its start) stops where it comes back onto the curve already
     /// traced, compared in 3D only ([`is_point_on_tsect_span_3d`]): where a surface is
@@ -963,6 +967,7 @@ impl<'s> SurfaceIntersector<'s> {
             last_through_parameter: 0.0,
             extension_distance: 0.0,
             doing_extension_clipping: false,
+            clips_lone_back_extension: false,
             extension_stops_on_closure: false,
             uv_periods: [[None; 2]; 2],
             extension_closes_at: None,

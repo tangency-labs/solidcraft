@@ -2416,12 +2416,31 @@ fn c3_make_intersector<'s>(
     // tracing criterion to avoid possible infinite looping (`IsArc` only runs when an
     // extension flag is set, as upstream's `&&`).
     let solver = ops.solver();
+    let approx_tol = solver.approx_tol_3d;
     if (solver.extend_after || solver.extend_before)
-        && st.edge_curve.is_arc(k, 5, solver.approx_tol_3d)?.is_some()
+        && st.edge_curve.is_arc(k, 5, approx_tol)?.is_some()
     {
         // set max extension distance
         let offset = offset_surface(ops, 0)?.offset_distance();
-        fi.base.base.set_extension_distance((5.0 * offset).abs());
+        let mut distance = (5.0 * offset).abs();
+        // Not upstream (#29650): a variable round's trace, whose stations' law parameters are
+        // their feet on the edge's curve, stops half of the way to the edge's other end, back
+        // from its start too.
+        if let Some(vr) = ops.variable_radius_mut() {
+            if let Some(curve) = vr.curve_based.original_curve() {
+                let room = crate::blend::fillet_standard_solver::p2::curve_room_to_run_on(
+                    k, curve, approx_tol,
+                )?;
+                if let Some(room) = room {
+                    let length = curve.length(k, &curve.natural_interval(), approx_tol)?;
+                    if length > 0.0 && length.is_finite() {
+                        distance = distance.min(room * length);
+                        fi.base.base.clips_lone_back_extension = true;
+                    }
+                }
+            }
+        }
+        fi.base.base.set_extension_distance(distance);
     }
     Ok(fi)
 }

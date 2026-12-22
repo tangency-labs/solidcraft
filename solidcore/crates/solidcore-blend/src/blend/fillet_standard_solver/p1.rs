@@ -2014,7 +2014,9 @@ impl CurveBasedFs {
     /// original (a B-spline based curve) as its end span's polynomial (C-infinity, not
     /// upstream's G1: the parameter runs on past the end at the speed it has there, as the
     /// radius law read by it does, #2706) to twice the overshoot, at least a tenth of the
-    /// interval length past the end, and keeps the extension.
+    /// interval length past the end, and keeps the extension. Not upstream (#29650): what it
+    /// extends beyond `parameter` stays within half of the way to where the two ends of an open
+    /// edge meet ([`curve_room_to_run_on`](super::p2::curve_room_to_run_on)).
     ///
     /// # Errors
     ///
@@ -2087,6 +2089,18 @@ impl CurveBasedFs {
                     }
                 } else if extend_param < ivl.max() + len / 10.0 {
                     extend_param = ivl.max() + len / 10.0;
+                }
+                // Not upstream (#29650): the slack stays short of the edge's own other end. A rim
+                // with a small notch leaves less than a tenth of its length open, and run on
+                // over its other end a foot on it is either end's.
+                let tol = self.solver.approx_tol_3d;
+                if let Some(room) = super::p2::curve_room_to_run_on(k, original, tol)? {
+                    let most = room * original.natural_interval().length();
+                    extend_param = if parameter < ivl.min() {
+                        extend_param.max((ivl.min() - most).min(parameter))
+                    } else {
+                        extend_param.min((ivl.max() + most).max(parameter))
+                    };
                 }
                 // (not upstream's G1, which keeps the tangent but not the speed: the radius law
                 // read by this parameter would turn at the joint, a corner of the balls; the
@@ -4632,6 +4646,54 @@ mod tests {
             SolidError::blend_trace(OP_BASE, TraceFailure::CurveNotExtendable)
         );
         assert_eq!(fs.type_string(), "SmCurveBasedFS_TYPE");
+    }
+
+    /// tangency-labs/solidcraft#29650: an edge that nearly closes (an arc of 345 degrees, the rim
+    /// left by a notch) is extended past either end no farther than a quarter of its open 15
+    /// degrees over its 345, or as far as asked where that is more; a tenth of its length, 34.5
+    /// degrees, runs over its other end. An arc of 90 degrees leaves room for the tenth.
+    #[test]
+    fn base_curve_runs_on_short_of_the_edges_own_other_end() {
+        use crate::geom::axis2_placement::Axis2Placement;
+        use crate::nurbs::b_spline_curve::NurbCircleParam;
+        let k = &Kernel::default();
+        let frame = Axis2Placement::new(p(0.0, 0.0, 0.0), Vec3::X, Vec3::Y);
+        for (sweep, share) in [(345.0, 15.0 / (4.0 * 345.0)), (90.0, 0.1)] {
+            let arc = BSplineCurve::create_circle_segment(
+                3,
+                &frame,
+                20.0,
+                0.0,
+                sweep,
+                NurbCircleParam::Quadratic,
+            )
+            .expect("arc");
+            let ivl = arc.natural_interval();
+            let len = ivl.length();
+            for past in [1e-4, 0.03] {
+                for end in [true, false] {
+                    let mut fs = CurveBasedFs::new(1e-6, 0.5, 0.03);
+                    fs.set_original_curve(Some(Curve::from(arc.clone())));
+                    let t = if end {
+                        ivl.max() + past * len
+                    } else {
+                        ivl.min() - past * len
+                    };
+                    fs.evaluate_base_curve(k, t, 0).expect("extend");
+                    let made = fs.extended.as_ref().expect("extended").natural_interval();
+                    let ran = if end {
+                        made.max() - ivl.max()
+                    } else {
+                        ivl.min() - made.min()
+                    } / len;
+                    let want = if past > share { past } else { share };
+                    assert!(
+                        (ran - want).abs() < 1e-9,
+                        "{sweep} degrees, {past} past: ran on {ran}, not {want}"
+                    );
+                }
+            }
+        }
     }
 
     /// tangency-labs/solidcraft#20705: past an arc's end the edge curve runs on as its end

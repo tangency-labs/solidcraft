@@ -9729,8 +9729,44 @@ pub fn fillet_variable_chain_from_section(
     radii: &[f64],
     section: RoundSection,
 ) -> Result<()> {
+    let chains = [edges];
+    fillet_variable_chains_impl(body, &chains, start, degree, knots, radii, section)
+}
+
+/// Several open tangent chains rounded in one pass, each with the whole law along it as
+/// [`fillet_variable_chain_from`] runs it along one: the law of [`fillet_variable`] from the
+/// chain's end nearest `start` to its other end. Where two chains meet, at the corners a notch
+/// makes in a rim, their rounds are joined as a constant round of the same edges joins them,
+/// which a pass a chain cannot always do: the second would end on the first one's round.
+///
+/// # Errors
+/// As [`fillet_variable_chain_from`], for each of `chains`; [`Error::Argument`] for none, and
+/// for an edge in two of them.
+pub fn fillet_variable_chains_from(
+    body: &Body,
+    chains: &[Vec<usize>],
+    start: [f64; 3],
+    degree: usize,
+    knots: &[f64],
+    radii: &[f64],
+) -> Result<()> {
+    let chains: Vec<&[usize]> = chains.iter().map(Vec::as_slice).collect();
+    let section = RoundSection::RollingBall;
+    fillet_variable_chains_impl(body, &chains, start, degree, knots, radii, section)
+}
+
+/// [`fillet_variable_chain_from_section`] of each of `chains`, in one pass.
+fn fillet_variable_chains_impl(
+    body: &Body,
+    chains: &[&[usize]],
+    start: [f64; 3],
+    degree: usize,
+    knots: &[f64],
+    radii: &[f64],
+    section: RoundSection,
+) -> Result<()> {
     let contract = Contract::Closed;
-    if !law_ok(degree, knots, radii) || edges.is_empty() {
+    if !law_ok(degree, knots, radii) || chains.is_empty() || chains.iter().any(|c| c.is_empty()) {
         return Err(Error::Argument);
     }
     if law_pinches(degree, knots, radii) {
@@ -9745,27 +9781,30 @@ pub fn fillet_variable_chain_from_section(
         with_body("fillet_variable_chain", body, |k, b| {
             let list = b.edge_list();
             let mut ids = Vec::new();
-            for &i in edges {
-                let Some(&e) = list.get(i) else {
-                    return Ok(Err(Error::Argument));
-                };
-                if ids.contains(&e) {
-                    return Ok(Err(Error::Argument));
-                }
-                ids.push(e);
-            }
+            let mut laws = Vec::new();
             let [x, y, z] = start;
-            let Some(laws) =
-                FilletLaw::chain_of_radii(k, b, &ids, Vec3::new(x, y, z), degree, knots, radii)?
-            else {
-                return Ok(Err(Error::Unsupported(
-                    "a radius law along edges that are not one open tangent chain",
-                )));
-            };
-            let laws = laws
-                .into_iter()
-                .map(|law| law.with_section(section))
-                .collect();
+            let start = Vec3::new(x, y, z);
+            for &edges in chains {
+                let first = ids.len();
+                for &i in edges {
+                    let Some(&e) = list.get(i) else {
+                        return Ok(Err(Error::Argument));
+                    };
+                    if ids.contains(&e) {
+                        return Ok(Err(Error::Argument));
+                    }
+                    ids.push(e);
+                }
+                let chain = ids.get(first..).unwrap_or_default();
+                let Some(along) =
+                    FilletLaw::chain_of_radii(k, b, chain, start, degree, knots, radii)?
+                else {
+                    return Ok(Err(Error::Unsupported(
+                        "a radius law along edges that are not one open tangent chain",
+                    )));
+                };
+                laws.extend(along.into_iter().map(|law| law.with_section(section)));
+            }
             let expect = blend_expect(k, b, contract)?;
             let (r0, r1) = (
                 radii.first().copied().unwrap_or(0.0),
@@ -9779,7 +9818,7 @@ pub fn fillet_variable_chain_from_section(
                 earlier: &[],
                 patches: false,
                 overflow: None,
-                // one chain: its rounds run on into each other, none turns at a side edge
+                // a chain's rounds run on into each other; two chains' meet as a constant round's
                 turn: Turn::Mitre,
                 edge_turns: &[],
                 chamfer_corner: ChamferCorner::Mitre,
