@@ -757,7 +757,31 @@ fn a_match_keeps_a_corner_cut_at_the_kept_side() {
         // The arc's 64 chords fall short of it by 2π·(π/2/64)²/24·4 < 1e-3 mm, the lines not at all.
         assert!((total - boundary).abs() <= 2.0 * edges as f64 * tol + 1e-3, "{what}: boundary {total} vs {boundary}");
         has_corners(&made, &[(0.0, 4.0), (4.0, 0.0), (0.0, 20.0), (25.0, 0.0), (25.0, 20.0)], 2.0 * tol);
+        if what == "bite" {
+            has_corners(&made, &[(4.0, 4.0)], 2.0 * tol);
+        }
     }
+}
+
+/// The path the corner cuts take: the bite plate's kept side x = 0 is read whole. The face
+/// untrimmed to its span is the 20 × 20 square (a plane's span is its loops' box, the plate's
+/// parameter box), and its edge along x = 0 runs from (0, 0) to (0, 20), the box side's two
+/// corners, as one edge; the plate's own kept edge runs only from (0, 4).
+#[test]
+fn a_corner_cut_reads_the_kept_side_whole() {
+    let bite = polygon_plate(&BITE, vec![]);
+    let r = bite.record();
+    let original = Patch::of(r, 0).unwrap();
+    let near = Side::ALL.into_iter().find(|s| (original.at(*s, 0.5).unwrap().x - 20.0).abs() < 1e-9).unwrap();
+    let far = near.opposite();
+    let (side, edges) = kept_side_whole(&bite, 0, &original, far, bite.size() * 1e-6 + 1e-9).unwrap();
+    assert_eq!(edges.len(), 1, "the untrimmed square's side x = 0");
+    let poly = chain_polyline(side.record(), &edges).unwrap();
+    let (a, z) = (poly[0], poly[poly.len() - 1]);
+    let (lo, hi) = if a.y < z.y { (a, z) } else { (z, a) };
+    assert!(lo.dist(Vec3::new(0.0, 0.0, 0.0)) < 1e-9 && hi.dist(Vec3::new(0.0, 20.0, 0.0)) < 1e-9, "{lo:?} to {hi:?}");
+    let runs = side_trims(r, 0, &original, near, &side_pool(r, 0, &original, far, 1e-9).unwrap(), bite.size() * 1e-6 + 1e-9);
+    assert!(runs.carried.len() == 1 && runs.carried[0].leaves_kept && !runs.kept_side_rebuilt);
 }
 
 /// A notch in the kept side x = 0 (y 8..12, 4 deep) breaks that side's edges in two, and 0.69.0
@@ -824,20 +848,40 @@ fn a_match_keeps_corner_cuts_with_a_hole_and_at_both_corners() {
     println!("bites at both kept corners: area {area} (want 468)");
     assert!((area - 468.0).abs() <= 16.0 * tol + 1e-9 * 468.0, "area {area}");
     assert_eq!(made.edge_count(), 8);
+    assert_eq!(loop_points(&made, 1).len(), 1, "both bites in the outer loop");
 }
 
 /// A corner cut whose rebuilt side moves at its end is refused with the reason: the target edge
 /// x = 25 from y = −5 to 25 makes the rebuilt side from the kept corner (0, 0) out to (25, −5),
 /// which at x = 4 is at y = −0.8, so the bite's end (4, 0) drops inside the rebuilt face, not
-/// onto its boundary. 0.69.0 built it without the bite. The plate without the bite matches (as
-/// in `a_match_refuses_a_notch_whose_side_moves`).
+/// onto its boundary. 0.69.0 built it without the bite. The plate without the bite matches.
+///
+/// The same holds wherever the rebuilt side leaves the plate's own: the sheet that leaves x = 15
+/// downwards at 45° (as in `a_match_keeps_a_corner_cut_where_it_bends_the_surface`), turned 10°
+/// about the vertical through (15, 0, 0). Its edge runs from (15, 0, 0) along (sin 10°, cos 10°, 0),
+/// so the match leaves the kept side along (cos 10°, −sin 10°, 0) at the seam and the rebuilt
+/// side from (0, 0) runs out of the plane y = 0 (its cross-section's tangent there has a y part of
+/// −sin 10°·√½ ≈ −0.12): the bite's end (4, 0) drops inside the face, and the match is refused
+/// the same way, as a notch in a rebuilt side is (#34649). The plain plate matches.
 #[test]
 fn a_match_refuses_a_corner_cut_whose_side_moves() {
     let target = plate(rect(25.0, -5.0, 35.0, 25.0), vec![]);
     let picks = [Vec3::new(25.0, 10.0, 0.0)];
-    let err = match_surface(&polygon_plate(&BITE, vec![]), &[Vec3::new(15.0, 15.0, 0.0)], &target, &picks, Continuity::G1).unwrap_err().to_string();
+    let pick = [Vec3::new(15.0, 15.0, 0.0)];
+    assert!(match_surface(&plate(rect(0.0, 0.0, 20.0, 20.0), vec![]), &pick, &target, &picks, Continuity::G1).is_ok());
+    let err = match_surface(&polygon_plate(&BITE, vec![]), &pick, &target, &picks, Continuity::G1).unwrap_err().to_string();
     println!("corner cut on a moving side: {err}");
     assert!(err.contains("a trim along a side of the face does not fit on the matched surface"), "{err}");
+    assert!(err.contains("the rebuilt side no longer runs through its ends"), "{err}");
+    let (sn, cs) = (10f64.to_radians().det_sin(), 10f64.to_radians().det_cos());
+    let s = std::f64::consts::FRAC_1_SQRT_2;
+    let turned = Plane { origin: Vec3::new(15.0, 0.0, 0.0), x: Vec3::new(cs * s, -sn * s, -s), y: Vec3::new(sn, cs, 0.0) };
+    let slope = crate::patch_region(&turned, &Region2 { outer: rect(0.0, 0.0, 200f64.sqrt(), 20.0), holes: vec![] }).unwrap();
+    let at = [Vec3::new(15.0 + 10.0 * sn, 10.0 * cs, 0.0)];
+    let pick = [Vec3::new(2.0, 15.0, 0.0)];
+    assert!(match_surface(&plate(rect(0.0, 0.0, 20.0, 20.0), vec![]), &pick, &slope, &at, Continuity::G1).is_ok());
+    let err = match_surface(&polygon_plate(&BITE, vec![]), &pick, &slope, &at, Continuity::G1).unwrap_err().to_string();
+    println!("corner cut on a turned slope: {err}");
     assert!(err.contains("the rebuilt side no longer runs through its ends"), "{err}");
 }
 
@@ -875,16 +919,16 @@ fn a_match_keeps_a_corner_cut_where_it_bends_the_surface() {
     assert!((got - want).abs() <= 1e-6 * want, "{got} vs {want}");
 }
 
-/// Where another run leaves the kept side into the moved side, the match stays main's: a plate
-/// with the bite at (0, 0) whose top side is a taper from (0, 16) on the kept side to the moved
-/// corner (20, 20). The taper is the lateral side the match rebuilds from the kept edges' end
-/// (0, 16), which reading the kept side whole would replace by the box's side y = 20, so the kept
-/// side is read from its edges, (0, 4)–(0, 16), as on 0.69.0, and the bite, which needs the whole
-/// side, is left out as there (a stated limit). The match is then the plane between x = 0, y 4..16
-/// and the target's x = 25, y 0..20, its rebuilt sides straight: a trapezoid of area
-/// 25·(12 + 20)/2 = 400, 4 edges.
+/// Where another run leaves the kept side into the moved side, a corner cut has no place and is
+/// refused with the reason, not lost: a plate with the bite at (0, 0) whose top side is a taper
+/// from (0, 16) on the kept side to the moved corner (20, 20). The taper is the side the match
+/// rebuilds from the kept edges' end (0, 16) (0.69.0's path, kept for a taper alone), which reading
+/// the kept side whole, as the bite needs, would replace by the box's side y = 20. 0.69.0 built
+/// the trapezoid between x = 0, y 4..16 and the target's x = 25, y 0..20 without the bite. The
+/// taper alone still matches as there: the plane between x = 0, y 0..16 and x = 25, y 0..20, area
+/// 25·(16 + 20)/2 = 450, 4 edges.
 #[test]
-fn a_match_with_a_taper_from_the_kept_side_stays_mains() {
+fn a_match_refuses_a_corner_cut_beside_a_taper_from_the_kept_side() {
     let (target, picks, pick) = coplanar_target();
     let mixed = polygon_plate(&[(4.0, 0.0), (20.0, 0.0), (20.0, 20.0), (0.0, 16.0), (0.0, 4.0), (4.0, 4.0)], vec![]);
     let r = mixed.record();
@@ -894,9 +938,15 @@ fn a_match_with_a_taper_from_the_kept_side_stays_mains() {
     let runs = side_trims(r, 0, &original, near, &far, mixed.size() * 1e-6 + 1e-9);
     assert_eq!(runs.carried.len(), 1, "the bite");
     assert!(runs.carried[0].leaves_kept && runs.kept_side_rebuilt, "the taper leaves the kept side into the moved corner");
-    let made = match_surface(&mixed, &pick, &target, &picks, Continuity::G1).unwrap();
+    let err = match_surface(&mixed, &pick, &target, &picks, Continuity::G1).unwrap_err().to_string();
+    println!("bite and taper: {err}");
+    assert!(err.contains("a trim along a side of the face does not fit on the matched surface"), "{err}");
+    assert!(err.contains("the kept side cannot be read whole"), "{err}");
+    let taper = polygon_plate(&[(0.0, 0.0), (20.0, 0.0), (20.0, 20.0), (0.0, 16.0)], vec![]);
+    assert!(side_trim_runs(&taper, 20.0).is_empty(), "a taper into the moved corner is the rebuilt side");
+    let made = match_surface(&taper, &pick, &target, &picks, Continuity::G1).unwrap();
     let area = the_area(&made);
-    println!("bite and taper: area {area} (want 400, main's)");
-    assert!((area - 400.0).abs() <= 1e-9 * 400.0, "area {area}");
+    println!("taper alone: area {area} (want 450, as on main)");
+    assert!((area - 450.0).abs() <= 1e-9 * 450.0, "area {area}");
     assert_eq!(made.edge_count(), 4);
 }
