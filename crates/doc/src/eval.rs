@@ -24179,8 +24179,25 @@ fn feature_tools_with_constructor(
         // A pattern's or mirror's copy of a Surface Loft or a new Boundary Surface is a copy of the
         // sheet it builds.
         FeatureKind::SurfaceLoft { .. } | FeatureKind::SurfaceNetwork { operation: Operation::NewBody, .. } => surface_sheet_tools(doc, vals, f, st),
+        FeatureKind::Scale { bodies, body_features, .. } => Err(scale_copy_refusal(f, st, bodies, body_features)),
         _ => Err(DocError::Invalid(format!("{} cannot be patterned or mirrored yet", f.name))),
     }
+}
+
+/// Why a pattern or mirror does not copy Scale `f`, and what does the job: a copy of the scaled
+/// body is a copy of it at its scaled size (#36178). The body is named when there is one and it is
+/// still in `st`.
+fn scale_copy_refusal(f: &Feature, st: &ModelState, bodies: &[crate::BodyName], body_features: &[FeatureId]) -> DocError {
+    let mut names: Vec<&str> = bodies.iter().map(|b| b.0.as_str()).collect();
+    names.extend(body_features.iter().flat_map(|id| st.feature_body_names(id.0)));
+    names.sort_unstable();
+    names.dedup();
+    let what = match names[..] {
+        [name] if st.body(name).is_some() => format!("the body `{name}`"),
+        [_, _, ..] => "the scaled bodies".to_string(),
+        _ => "the scaled body".to_string(),
+    };
+    DocError::Invalid(format!("{} cannot be patterned or mirrored yet: pattern or mirror {what} instead", f.name))
 }
 
 /// A chain of sketch curves as 3D path segments, starting at the end nearest `start`.
@@ -29587,6 +29604,9 @@ fn source_tools_apart(
             !separate,
         ) {
             Ok(tools) => tools,
+            // A Scale is refused in any model. This refusal names a body that is there now; the
+            // model before the Scale can still hold one that a later feature consumed.
+            Err(e) if matches!(src.kind, FeatureKind::Scale { .. }) => return Err(e),
             // The source's own result changed the model the copy is built against: a join of
             // its own took the face its To Object points at, and the copy cannot be cut back
             // to a face that is gone. The copy is built where the source was built, against
