@@ -170,7 +170,7 @@ fn a_click_takes_the_sketch_point_in_view_before_one_behind_the_part() {
     h.settle();
     let near = at(&mut h, 10.0, 10.0, 0.0);
     let shown = at(&mut h, top[0], top[1], 20.0);
-    let apart = (shown[0] - near[0]).hypot(shown[1] - near[1]);
+    let apart = (shown[0] - near[0]).abs() + (shown[1] - near[1]).abs();
     assert!((3.0..7.5).contains(&apart), "both points are under the cursor: {apart}");
     let alone = at(&mut h, 30.0, 20.0, 0.0);
     let picked = |h: &mut Harness, clicks: &[[f64; 2]]| {
