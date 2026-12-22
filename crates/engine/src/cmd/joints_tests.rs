@@ -4907,6 +4907,8 @@ fn an_automatic_joint_name_follows_the_type_and_a_typed_one_stays() {
         ("Rigid Joint1 left", "Rigid Joint1 left"),
         ("Rigid Joint1 (left)", "Rigid Joint1 (left)"),
         ("Slider Joint1", "Slider Joint1"),
+        ("Rigid Joint01", "Rigid Joint01"),
+        ("Rigid Joint1(2)", "Rigid Joint1(2)"),
         ("Rigid Joint12", "Cylindrical Joint1"),
         ("Rigid Joint1 (2)", "Cylindrical Joint1"),
         ("Rigid Joint1 (2)(3)", "Cylindrical Joint1"),

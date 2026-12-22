@@ -2641,9 +2641,10 @@ pub fn joint_name_for_kind(doc: &Document, joint: &Joint, kind: JointKind) -> Op
     if joint.kind == kind {
         return None;
     }
-    let digits = |t: &str| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit());
-    let mut rest = joint.name.strip_prefix(automatic_name_prefix(joint.kind))?.split('(');
-    let automatic = rest.next().is_some_and(|n| digits(n.trim_end())) && rest.all(|copy| copy.strip_suffix(')').is_some_and(digits));
+    let digits = |t: &str| !t.is_empty() && !t.starts_with('0') && t.bytes().all(|b| b.is_ascii_digit());
+    let rest = joint.name.strip_prefix(automatic_name_prefix(joint.kind))?;
+    let (number, copies) = rest.split_once(" (").map_or((rest, None), |(number, copies)| (number, Some(copies)));
+    let automatic = digits(number) && copies.is_none_or(|c| c.split('(').all(|copy| copy.strip_suffix(')').is_some_and(digits)));
     automatic.then(|| automatic_joint_name(doc, kind))
 }
 

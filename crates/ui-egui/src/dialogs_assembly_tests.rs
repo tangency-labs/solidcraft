@@ -1842,17 +1842,28 @@ fn edit_joint_shows_and_applies_the_automatic_name_of_the_picked_type() {
     typed.name = "Piston".into();
     typed.select_kind(at("slider"), doc);
     assert_eq!(typed.name, "Piston");
+    // Left empty, the field hints at the name OK gives.
+    typed.name.clear();
+    assert_eq!(typed.unnamed(doc), "Slider Joint1");
+    typed.select_kind(at("rigid"), doc);
+    assert_eq!(typed.unnamed(doc), "Rigid Joint3");
+    // Another joint takes the name shown while the dialog is open: OK gives the next one.
+    let mut other = app.session.doc.assembly.joints[0].clone();
+    (other.id, other.name, other.suppressed) = (id + 1000, "Cylindrical Joint1".into(), true);
+    app.session.doc_mut().assembly.joints.push(other);
     for (id, p) in apply_commands(&app, &d).unwrap() {
         app.run(&id, p).unwrap();
     }
     let j = &app.session.doc.assembly.joints[0];
-    assert_eq!((j.kind, j.name.as_str()), (JointKind::Cylindrical, "Cylindrical Joint1"));
+    assert_eq!((j.kind, j.name.as_str()), (JointKind::Cylindrical, "Cylindrical Joint2"));
 
     app.run("joint.edit", json!({"joint": id, "name": "Piston"})).unwrap();
     let mut d = edit_joint(&app, id).unwrap();
     let Kind::Assembly(Asm::Joint(f)) = &mut d.kind else { panic!("Edit Joint") };
     f.select_kind(at("slider"), &app.session.doc);
     assert_eq!(f.name, "Piston");
+    f.name.clear();
+    assert_eq!(f.unnamed(&app.session.doc), "Piston");
 }
 
 /// Edit Joint sends the joint's name with every edit: a joint whose own name is over 128
