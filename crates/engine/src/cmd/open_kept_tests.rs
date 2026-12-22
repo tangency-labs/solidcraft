@@ -319,7 +319,7 @@ fn a_kept_body_saved_and_opened_again_says_edits_are_ignored_and_can_be_switched
     first.execute("body.rename", &json!({"body": "Block", "name": "Plate"})).unwrap();
     first.execute("material.assign", &json!({"bodies": ["Plate"], "material": "Steel"})).unwrap();
     let base = first.kept_as_saved()[0].base;
-    let bottom = first.model.state().body("Plate").unwrap().body.bbox().min;
+    let bottom = first.model.state().body("Plate").unwrap().measure().unwrap().bbox.min;
     first.execute("solid.hole", &json!({"position": [bottom.x + 5.0, bottom.y + 10.0, bottom.z], "diameter": 4, "through": true})).unwrap();
     let path = dir.path().join("again.sc");
     first.execute("file.save_as", &json!({"path": path})).unwrap();

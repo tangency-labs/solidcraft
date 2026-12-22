@@ -3304,6 +3304,63 @@ pub(crate) mod tests {
         assert!(h.app.status.is_none());
     }
 
+    /// A 40 mm plate saved by 0.67.0 whose chamfered bore this version rebuilds differently: the
+    /// open keeps the saved body and offers the rebuilt one. A 60 mm length changes nothing in the
+    /// body shown, and the window says so, with the button that shows the rebuilt plate, 60 mm long.
+    #[test]
+    fn an_edit_a_kept_body_ignores_offers_the_rebuilt_body() {
+        let mut h = crate::scenario::Harness::new();
+        let fixture = concat!(env!("CARGO_MANIFEST_DIR"), "/../engine/src/tests/fixtures/plate-chamfered-bore-0.67.0.sc");
+        h.app.run("doc.open", json!({"path": fixture})).unwrap();
+        h.app.home.open = false;
+        let long = |h: &crate::scenario::Harness| {
+            let state = h.app.session.model.state();
+            let b = state.body("Body1").unwrap().measure().unwrap().bbox;
+            b.max.x - b.min.x
+        };
+        // The first frame looks at the design; nothing was edited.
+        h.frame();
+        assert!(!h.app.status_use_rebuilt);
+        let kept = h.app.session.kept_as_saved();
+        assert_eq!(kept.len(), 1, "the saved body is kept");
+        let base = crate::timeline::kept_tip(&h.app.session.doc, kept[0].base).unwrap();
+        assert!(base.contains("Body1 as it was saved") && base.contains("Use Rebuilt Body"), "{base}");
+        assert!(crate::timeline::kept_tip(&h.app.session.doc, kept[0].remove.unwrap()).is_some());
+        assert_eq!(crate::timeline::kept_items(&h.app.session.doc, kept[0].base).len(), 1);
+        let box1 = h.app.session.doc.features[0].id;
+        assert!(crate::timeline::kept_tip(&h.app.session.doc, box1).is_none());
+
+        h.app.run("parameters.change", json!({"name": "d1", "expression": "60 mm"})).unwrap();
+        h.frame();
+        assert!((long(&h) - 40.0).abs() < 1e-6, "the saved body stays");
+        let said = h.app.status.as_ref().unwrap().0.clone();
+        assert!(said.contains("Body1 did not change"), "{said}");
+        let modules = h.call("ui.describe", json!({}))["result"]["modules"].as_array().unwrap().clone();
+        let module = modules.into_iter().find(|m| m["role"] == "notices").unwrap();
+        let entries = module["root"]["kind"]["feed"]["entries"].as_array().unwrap();
+        let notice = entries.iter().find(|n| n["kind"]["notice"]["text"]["user"] == said).unwrap();
+        let actions = notice["kind"]["notice"]["actions"].as_array().unwrap();
+        let switch = actions.iter().find(|a| a["id"].as_str().is_some_and(|id| id.ends_with("/use_rebuilt"))).unwrap();
+        let undo = h.app.session.undo.len();
+        h.call_queued("ui.intent", json!({"node": switch["id"], "instance": module["instance"], "act": "activate", "phase": "commit"}));
+        for _ in 0..2000 {
+            if h.app.session.kept_as_saved().is_empty() {
+                break;
+            }
+            h.frame();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!((long(&h) - 60.0).abs() < 1e-6, "the rebuilt body, with the edit");
+        assert_eq!(h.app.session.undo.len(), undo + 1, "one undo step");
+        h.frame();
+        assert!(!h.app.status_use_rebuilt);
+
+        // Undone, the saved body is back, and the undo is no edit to warn of.
+        h.app.run("edit.undo", json!({})).unwrap();
+        h.frame();
+        assert!((long(&h) - 40.0).abs() < 1e-6 && !h.app.status_use_rebuilt);
+    }
+
     #[test]
     fn control_describe_status_after_document_activation_before_paint() {
         let mut h = crate::scenario::Harness::new();
