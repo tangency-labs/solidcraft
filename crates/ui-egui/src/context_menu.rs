@@ -1753,6 +1753,7 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         // Swap Shown and Hidden can leave only Origin items or joints hidden; Show All shows them.
         let anything_hidden = can_unisolate
             || !vis.hidden_sketches.is_empty()
+            || !vis.hidden_sketch_copies.is_empty()
             || !vis.hidden_folders.is_empty()
             || !vis.hidden_origin.is_empty()
             || !vis.hidden_joints.is_empty();

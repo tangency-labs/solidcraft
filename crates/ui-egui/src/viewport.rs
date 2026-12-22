@@ -1501,6 +1501,7 @@ fn base_scene_key_with_names(
     app.session.visibility.hidden_occurrences.hash(&mut h);
     app.session.visibility.disabled_occurrences.hash(&mut h);
     app.session.visibility.hidden_sketches.hash(&mut h);
+    app.session.visibility.hidden_sketch_copies.hash(&mut h);
     app.session.visibility.shown_sketches.hash(&mut h);
     app.session.visibility.hidden_folders.hash(&mut h);
     app.session.visibility.hidden_profiles.hash(&mut h);
@@ -1860,6 +1861,7 @@ struct SketchHosts {
     open_sketch: Option<u64>,
     feature_edit: Option<u64>,
     hidden_sketches: Vec<u64>,
+    hidden_sketch_copies: std::collections::BTreeMap<u64, std::collections::BTreeSet<Vec<u64>>>,
     shown_sketches: Vec<u64>,
     hidden_occurrences: Vec<Vec<u64>>,
     hidden_folders: Vec<String>,
@@ -1892,6 +1894,7 @@ fn sketch_host_names(app: &SolveApp) -> std::sync::Arc<std::collections::HashSet
             && c.open_sketch == s.active_sketch
             && c.feature_edit == s.feature_edit_sketch
             && c.hidden_sketches == s.visibility.hidden_sketches
+            && c.hidden_sketch_copies == s.visibility.hidden_sketch_copies
             && c.shown_sketches == s.visibility.shown_sketches
             && c.hidden_occurrences == s.visibility.hidden_occurrences
             && c.hidden_folders == s.visibility.hidden_folders
@@ -1944,6 +1947,7 @@ fn sketch_host_names(app: &SolveApp) -> std::sync::Arc<std::collections::HashSet
             open_sketch: s.active_sketch,
             feature_edit: s.feature_edit_sketch,
             hidden_sketches: s.visibility.hidden_sketches.clone(),
+            hidden_sketch_copies: s.visibility.hidden_sketch_copies.clone(),
             shown_sketches: s.visibility.shown_sketches.clone(),
             hidden_occurrences: s.visibility.hidden_occurrences.clone(),
             hidden_folders: s.visibility.hidden_folders.clone(),
@@ -7032,6 +7036,7 @@ fn pick_cached_with(app: &mut SolveApp, proj: &Proj, pos: Pos2, feedback: Option
     app.dialog.as_ref().map(|d| &d.edit_source_bodies).hash(&mut h);
     app.session.visibility.hidden_occurrences.hash(&mut h);
     app.session.visibility.hidden_sketches.hash(&mut h);
+    app.session.visibility.hidden_sketch_copies.hash(&mut h);
     app.session.visibility.shown_sketches.hash(&mut h);
     app.session.visibility.hidden_folders.hash(&mut h);
     display_opacity_key(app).hash(&mut h);

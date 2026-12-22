@@ -1812,6 +1812,7 @@ fn same_visibility(a: &solidcraft_engine::Visibility, b: &solidcraft_engine::Vis
             && same_items(&a.hidden_occurrences, &b.hidden_occurrences)
             && same_items(&a.hidden_origin, &b.hidden_origin)
             && same_items(&a.hidden_sketches, &b.hidden_sketches)
+            && a.hidden_sketch_copies == b.hidden_sketch_copies
             && same_items(&a.shown_sketches, &b.shown_sketches)
             && same_items(&a.hidden_joints, &b.hidden_joints)
             && same_items(&a.hidden_joint_origins, &b.hidden_joint_origins)

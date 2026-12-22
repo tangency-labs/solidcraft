@@ -8039,6 +8039,9 @@ pub struct Visibility {
     pub hidden_origin: Vec<String>,
     /// Sketches by feature id.
     pub hidden_sketches: Vec<u64>,
+    /// Copies of an otherwise shown sketch hidden at specific occurrence paths, by feature id.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub hidden_sketch_copies: std::collections::BTreeMap<u64, std::collections::BTreeSet<Vec<u64>>>,
     /// Finished sketches shown although a feature uses them.
     pub shown_sketches: Vec<u64>,
     /// Assembly joints by id: their glyphs are not drawn (they still constrain and move).
@@ -8123,6 +8126,7 @@ impl Visibility {
             && self.hidden_occurrences.is_empty()
             && self.hidden_origin.is_empty()
             && self.hidden_sketches.is_empty()
+            && self.hidden_sketch_copies.is_empty()
             && self.shown_sketches.is_empty()
             && self.hidden_joints.is_empty()
             && self.hidden_weld_symbols.is_empty()

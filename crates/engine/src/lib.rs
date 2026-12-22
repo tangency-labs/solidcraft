@@ -8556,16 +8556,19 @@ fn merge_hidden<T: Eq + std::hash::Hash + Clone>(live: &mut Vec<T>, start: &[T],
 /// [`Session::accept_computed`] merges the hidden bodies, placements, folders and opacity itself.
 fn merge_view(live: &mut Visibility, start: &Visibility, ran: Visibility) {
     merge_hidden(&mut live.hidden_origin, &start.hidden_origin, &ran.hidden_origin);
-    // A sketch is hidden, shown although a feature uses it, or neither: one that the computation
-    // moved between these takes both of its flags from the computation, so it is never in both.
+    // Take the sketch's shared eye and copy settings together when either changed.
     let flags = |v: &Visibility, id: u64| (v.hidden_sketches.contains(&id), v.shown_sketches.contains(&id));
     let moved: std::collections::HashSet<u64> = [&start.hidden_sketches, &start.shown_sketches, &ran.hidden_sketches, &ran.shown_sketches]
         .into_iter()
         .flatten()
+        .chain(start.hidden_sketch_copies.keys())
+        .chain(ran.hidden_sketch_copies.keys())
         .copied()
-        .filter(|id| flags(start, *id) != flags(&ran, *id))
+        .filter(|id| flags(start, *id) != flags(&ran, *id) || start.hidden_sketch_copies.get(id) != ran.hidden_sketch_copies.get(id))
         .collect();
     live.hidden_sketches.retain(|id| !moved.contains(id));
+    live.hidden_sketch_copies.retain(|id, _| !moved.contains(id));
+    live.hidden_sketch_copies.extend(ran.hidden_sketch_copies.into_iter().filter(|(id, _)| moved.contains(id)));
     live.shown_sketches.retain(|id| !moved.contains(id));
     live.hidden_sketches.extend(ran.hidden_sketches.iter().filter(|id| moved.contains(id)));
     live.shown_sketches.extend(ran.shown_sketches.iter().filter(|id| moved.contains(id)));
