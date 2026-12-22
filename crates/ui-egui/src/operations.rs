@@ -116,6 +116,8 @@ enum Cancel {
     Thickness,
     /// A Motion Study step solving beside the window.
     MotionStudy,
+    /// Check Drawing checking beside the window.
+    DrawingCheck,
     /// Opening a feature's editor.
     FeatureEdit,
     /// An agent's command.
@@ -258,6 +260,13 @@ pub fn current(app: &SolveApp) -> Vec<Row> {
             cancelling: solve.cancelling(),
             cancel: Some(Cancel::MotionStudy),
             ..Row::new(crate::motion_study_job::KEY.to_string(), command_name("motion.study"))
+        });
+    }
+    if let Some(check) = &app.drawing_check {
+        rows.push(Row {
+            queued: check.queued(),
+            cancel: Some(Cancel::DrawingCheck),
+            ..Row::new(crate::drawing_check_job::key(check), command_name("drawing.check"))
         });
     }
     if let Some(saving) = &app.saving {
@@ -488,12 +497,15 @@ pub fn cancel(app: &mut SolveApp, key: &str) -> Result<(), String> {
         // Dropping the job stops its worker; the dialog stays open with its inputs.
         Cancel::Apply => app.applying = None,
         Cancel::History => {
-            app.deferred = None;
+            if let Some(job) = app.deferred.take() {
+                app.redefine_after_finish.take_if(|(serial, _, _)| *serial == job.serial);
+            }
             app.start_after_roll = None;
         }
         Cancel::HistoryQueued(n) => {
             if n < app.deferred_queue.len() {
-                app.deferred_queue.remove(n);
+                let (_, _, removed) = app.deferred_queue.remove(n);
+                app.redefine_after_finish.take_if(|(serial, _, _)| *serial == removed);
             }
         }
         Cancel::DeleteCheck => {
@@ -529,6 +541,11 @@ pub fn cancel(app: &mut SolveApp, key: &str) -> Result<(), String> {
         // It stops at its next check: the pose that landed last stays shown.
         Cancel::MotionStudy => {
             if !crate::motion_study_job::cancel(app) {
+                return Err(format!("no operation `{}` is under way", row.key));
+            }
+        }
+        Cancel::DrawingCheck => {
+            if !crate::drawing_check_job::cancel(app) {
                 return Err(format!("no operation `{}` is under way", row.key));
             }
         }
@@ -781,10 +798,7 @@ pub(crate) fn show(app: &mut SolveApp, ui: &egui::Ui, view: Rect) {
     let height = 2.0 * pad + n * ROW + (n - 1.0).max(0.0) * gap;
     let bottom = app.frame_rate.top.filter(|top| top.is_finite() && *top > view.top()).map_or(view.bottom() - MARGIN, |top| top - 6.0);
     let at = Rect::from_min_max(pos2(view.right() - MARGIN - WIDTH, bottom - height), pos2(view.right() - MARGIN, bottom));
-    let mut column = crate::frame_rate::beside_panes(at, view, &crate::shell::covered_rects(app));
-    if let Some(nav) = app.viewport.layout.as_ref().map(|l| l.navigation).filter(|n| n.is_positive() && n.intersects(column.expand(4.0))) {
-        column = column.translate(vec2(0.0, nav.top() - 6.0 - column.bottom()));
-    }
+    let column = crate::frame_rate::clear_corner_controls(app, &ctx, at, view);
     let bottom = column.bottom();
     // Each row slides to its place: the rows above one that went move down into its place.
     let mut target = bottom - pad;

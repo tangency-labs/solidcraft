@@ -314,6 +314,46 @@ fn a_split_piece_deleted_by_0_64_0_says_it_came_out_differently() {
     assert!(near(&rebuilt, [200.0, 200.0]), "{rebuilt:?}");
 }
 
+/// #34472: a 100 × 10 × 60 box joined with a 10 mm tab whose sides sit 1.871e-5 mm inside the box's
+/// sides (as an imported part's do), so the joined faces meet within their tolerance, not exactly;
+/// a mitre split leaves a 0.6 mm strip of the tab's R10 corner. Deleting the strip heals: the tab's
+/// slanted side and the mitre plane extend to their sharp corner. The strip's face goes and nothing
+/// else (one face fewer, no cylinder left), the body stays closed, and it grows by the strip's
+/// section times the tab's 10 mm thickness. In the section (x, z): the arc's centre (60, 10), radius
+/// 10, from T = (51.339746, 15) on the slanted side (through (36.904746, −10.00142)) to U where the
+/// mitre (through (51.657752, 15.514244), normal (0.76903, 0.63922)) cuts the circle, U = (51.657752,
+/// 15.514244); the sides meet at P = (51.645302, 15.529223). The section is triangle T P U, 0.0055827
+/// mm², less the circle's segment on chord T U (angle 0.060472 rad), 0.0018425 mm²: 0.0037402 mm²,
+/// so 0.037402 mm³. With the tab's sides on the box's sides this healed before; here the heal's
+/// new edges from the joined corners took the record's tolerance alone, off by the gap, and their
+/// pcurves were refused ("the neighbouring faces do not close the gap").
+#[test]
+fn a_strip_between_faces_joined_within_their_tolerance_heals() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"corner": [0, 95, -60], "length": 100, "width": 10, "height": 60, "body_name": "Angled", "name": "Box"}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 104.99998129, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "Tab"}));
+    run(&mut s, "sketch.line", json!({"points": [[70.0, 10.0], [70, -10], [36.904746, -10.00142], [51.339746, 15.0]]}));
+    run(&mut s, "sketch.arc.center_point", json!({"center": [60.0, 10.0], "start": [70.0, 10.0], "end": [51.339746, 15.0]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Tab", "distance": 10, "body_name": "Tab", "name": "Tab"}));
+    run(&mut s, "solid.combine", json!({"target": "Angled", "tools": ["Tab"], "operation": "join"}));
+    let mitre = json!({"origin": [51.657752, 100, 15.514244], "normal": [0.76903, 0, 0.63922]});
+    run(&mut s, "solid.split_body", json!({"body": "Angled", "plane": mitre, "keep_name_at": [20, 100, -30]}));
+    let cylinders = |s: &mut Session| {
+        let listed = run(s, "model.faces", json!({"body": "Angled"}));
+        listed["faces"].as_array().into_iter().flatten().filter(|f| f["surface_type"] == "cylinder").count()
+    };
+    assert_eq!(cylinders(&mut s), 1, "the strip of the tab's corner");
+    let (split, before) = (faces(&s, "Angled"), volume(&mut s, "Angled"));
+    run(&mut s, "face.delete", json!({"faces": [[51.494861, 100, 15.259526]], "body": "Angled", "heal": true}));
+    assert_eq!(faces(&s, "Angled"), split - 1);
+    assert_eq!(cylinders(&mut s), 0, "the strip went");
+    let measured = run(&mut s, "inspect.measure", json!({"bodies": ["Angled"]}));
+    assert_eq!(measured["bodies"][0]["closed"], json!(true), "{measured}");
+    let grown = volume(&mut s, "Angled") - before;
+    assert!((grown - 0.037402).abs() < 1e-4, "{grown}");
+}
+
 #[test]
 fn a_pick_that_heals_alone_adds_no_faces() {
     let mut s = crate::session();
