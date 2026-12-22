@@ -136,9 +136,9 @@ fn drawable(t: &ThreadInfo) -> bool {
 }
 
 /// How far apart along the axis a thread's strokes are when every `every`th turn is drawn: at 1
-/// the pitch, unless the thread has more than [`THREAD_TURNS`].
+/// the pitch, or more where that gives over [`THREAD_TURNS`].
 fn spacing(t: &ThreadInfo, every: f64) -> f64 {
-    (t.pitch * every).max((t.end - t.start) / THREAD_TURNS)
+    t.pitch.max((t.end - t.start) / THREAD_TURNS) * every
 }
 
 /// The senses a thread's strokes turn in, 1 for a right hand: such a thread rises as it turns
@@ -444,6 +444,13 @@ mod tests {
         let mut threads = st.threads.clone();
         threads.push(ThreadInfo { body: "Hidden".into(), pitch: 1e-12, ..st.threads[0].clone() });
         assert_eq!(crossings(&segments(body, &body.mesh(), &threads), [0.0, 0.0]), with(0));
+        // threads held to their own most turns are thinned with the others: five make 20,480
+        // turns, so every second one is drawn
+        let threads = vec![ThreadInfo { pitch: 1e-12, ..st.threads[0].clone() }; 5];
+        let threads: Vec<_> =
+            threads.into_iter().enumerate().map(|(i, t)| if i == 0 { t } else { ThreadInfo { body: format!("Hidden{i}"), ..t } }).collect();
+        let turns = crossings(&segments(body, &body.mesh(), &threads), [0.0, 0.0]).len();
+        assert!((2048..=2049).contains(&turns), "{turns}");
     }
 
     /// A window's kept strokes are the ones made anew, are made again when the thread, the density or

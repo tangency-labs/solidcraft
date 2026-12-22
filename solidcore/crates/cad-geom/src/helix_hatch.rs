@@ -25,8 +25,9 @@ pub struct Wall {
 const PARALLEL: f64 = 1.0 - 1e-6;
 /// More than the sine of the angle [`PARALLEL`] allows, `sqrt(2e-6)`.
 const TURN: f64 = 1.5e-3;
-/// A direction no grid of walls is square to, so walls side by side have keys apart.
-const ACROSS: [f64; 3] = [0.537_7, 0.731_4, 0.419_6];
+/// A direction no grid of walls is square to, so walls side by side have keys apart. It is a hair
+/// shorter than a unit (0.9999), so keys are never farther apart than the points they are of.
+const ACROSS: [f64; 3] = [0.537_6, 0.731_3, 0.419_5];
 
 impl Wall {
     /// How far a cylinder's axis and radius may be from this wall's and still be it.
@@ -46,7 +47,7 @@ impl Wall {
             && (other.radius - self.radius).abs() < tolerance
     }
 
-    /// Where the wall's axis line lies across [`ACROSS`]: its point nearest the origin, measured
+    /// Where the wall's axis line lies along [`ACROSS`]: its point nearest the origin, measured
     /// along that direction. It doesn't depend on which point of the line names it, or which way
     /// along it the axis points.
     fn key(&self) -> f64 {
@@ -412,6 +413,25 @@ mod tests {
 
     /// The index finds exactly what trying every wall finds, for walls every way round and faces
     /// whose axes are off by as much as [`Wall::is`] allows.
+    /// A cylinder a hair under the tolerance away, square to its axis and along the direction the
+    /// keys are measured in: the farthest apart two keys of one wall can be.
+    #[test]
+    fn the_index_finds_a_wall_at_the_edge_of_the_tolerance() {
+        let length = length_squared(ACROSS).sqrt();
+        let across = scaled(ACROSS, 1.0 / length);
+        let axis = cross(across, Z);
+        let axis = scaled(axis, 1.0 / length_squared(axis).sqrt());
+        let at = |point: [f64; 3]| Wall {
+            point,
+            axis,
+            radius: 1.0,
+        };
+        let (here, there) = (at([0.0; 3]), at(scaled(across, 9.9999e-7)));
+        assert!(here.is(&there) && there.is(&here));
+        assert_eq!(WallIndex::new([there]).on(&here).count(), 1);
+        assert_eq!(WallIndex::new([here]).on(&there).count(), 1);
+    }
+
     #[test]
     fn the_index_finds_what_trying_every_wall_finds() {
         let mut found = 0;
