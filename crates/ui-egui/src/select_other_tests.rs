@@ -864,6 +864,53 @@ fn a_key_shows_the_hidden_body_under_the_cursor() {
     assert_eq!(h.app.session.visibility.hidden_bodies, ["Hidden"]);
 }
 
+/// Hide Body Under Cursor has no key until one is given. Bound, its key hides the shown body
+/// under the cursor without a click, and pressed again the one behind it; away from a body,
+/// the status bar says there is none and nothing changes.
+#[test]
+fn a_key_hides_the_body_under_the_cursor() {
+    const ID: &str = "browser.hide_at";
+    let mut h = Harness::new();
+    h.app.set_origin_shown(false);
+    assert_eq!(crate::keymap::effective(&h.app, ID), None, "unbound by default");
+    h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"body_name":"Under"})).unwrap();
+    h.app.run("solid.box", json!({"length":30,"width":30,"height":10,"corner":[-10,-10,20],"body_name":"Cover"})).unwrap();
+    h.call("ui.view", json!({"view":"top"}));
+    h.call("ui.view", json!({"view":"fit"}));
+    let r = h.call("ui.shortcut", json!({"command": ID, "key": "Shift+H"}));
+    assert_eq!(r["ok"], true, "{r}");
+    // Just beside both boxes, still in the view: nothing to hide.
+    h.step(&json!({"move": {"world": [21, 5, 30]}})).unwrap();
+    h.call("ui.key", json!({"key":"H", "shift":true}));
+    assert!(h.app.session.visibility.hidden_bodies.is_empty());
+    assert!(
+        h.app.status.as_ref().is_some_and(|(text, _, error)| *error && text.starts_with("Hide Body Under Cursor: no shown body")),
+        "{:?}",
+        h.app.status
+    );
+    // Over both: the cover first, then the box it covered, one undo step a press. Nothing is selected.
+    h.step(&json!({"move": {"world": [5, 5, 30]}})).unwrap();
+    h.call("ui.key", json!({"key":"H", "shift":true}));
+    assert_eq!(h.app.session.visibility.hidden_bodies, ["Cover"]);
+    h.call("ui.key", json!({"key":"H", "shift":true}));
+    assert_eq!(h.app.session.visibility.hidden_bodies, ["Cover", "Under"]);
+    assert!(h.app.session.selection.is_empty());
+    h.call("ui.key", json!({"key":"Z", "cmd":true}));
+    assert_eq!(h.app.session.visibility.hidden_bodies, ["Cover"]);
+    // On Tab the command takes the key: the focus does not move to a button, which would keep
+    // the next press from the command.
+    let r = h.call("ui.shortcut", json!({"command": ID, "key": "Tab"}));
+    assert_eq!(r["ok"], true, "{r}");
+    h.call("ui.key", json!({"key":"Tab"}));
+    assert_eq!(h.app.session.visibility.hidden_bodies, ["Cover", "Under"]);
+    h.settle();
+    assert_eq!(h.ctx.memory(|m| m.focused()), None);
+    h.call("ui.key", json!({"key":"Z", "cmd":true}));
+    h.step(&json!({"move": {"world": [5, 5, 30]}})).unwrap();
+    h.call("ui.key", json!({"key":"Tab"}));
+    assert_eq!(h.app.session.visibility.hidden_bodies, ["Cover", "Under"], "a second Tab reaches the command too");
+}
+
 /// #24280: a sketch profile behind a body, hovered in the list, is drawn over the body (an x-ray
 /// fill, as a hovered face behind it is), so the user sees what the row would pick.
 #[test]

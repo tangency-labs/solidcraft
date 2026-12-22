@@ -1,0 +1,38 @@
+{
+  "en": {
+    "cmd.browser_hide_at": "Hide Body Under Cursor",
+    "ui.hide_at_needs_cursor": "Point at the body in the view, then press the key again."
+  },
+  "ar": {
+    "cmd.browser_hide_at": "إخفاء الجسم تحت المؤشر",
+    "ui.hide_at_needs_cursor": "أشر إلى الجسم في العرض، ثم اضغط المفتاح مرة أخرى."
+  },
+  "de": {
+    "cmd.browser_hide_at": "Körper unter dem Cursor ausblenden",
+    "ui.hide_at_needs_cursor": "Zeigen Sie in der Ansicht auf den Körper und drücken Sie die Taste erneut."
+  },
+  "he": {
+    "cmd.browser_hide_at": "הסתר גוף מתחת לסמן",
+    "ui.hide_at_needs_cursor": "הצבע על הגוף בתצוגה ולחץ שוב על המקש."
+  },
+  "ja": {
+    "cmd.browser_hide_at": "カーソル下のボディを非表示",
+    "ui.hide_at_needs_cursor": "ビューでボディを指してから、もう一度キーを押してください。"
+  },
+  "ko": {
+    "cmd.browser_hide_at": "커서 아래 바디 숨기기",
+    "ui.hide_at_needs_cursor": "뷰에서 바디를 가리킨 다음 키를 다시 누르십시오."
+  },
+  "sv": {
+    "cmd.browser_hide_at": "Dölj kroppen under markören",
+    "ui.hide_at_needs_cursor": "Peka på kroppen i vyn och tryck sedan på tangenten igen."
+  },
+  "vi": {
+    "cmd.browser_hide_at": "Ẩn thân dưới con trỏ",
+    "ui.hide_at_needs_cursor": "Trỏ vào thân trong khung nhìn, rồi nhấn phím lần nữa."
+  },
+  "zh": {
+    "cmd.browser_hide_at": "隐藏光标下的实体",
+    "ui.hide_at_needs_cursor": "在视图中指向实体，然后再次按下该键。"
+  }
+}

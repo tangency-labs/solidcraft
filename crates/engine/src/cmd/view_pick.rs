@@ -35,7 +35,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("view.pick", "Pick by R
          answer headless as with the app. pixels, frame, width, height, edges, edge_px, point_px, include_ghosted: answered only by the running app",
     )];
 
-fn pick(s: &mut Session, p: &Value) -> Result<Value> {
+pub(super) fn pick(s: &mut Session, p: &Value) -> Result<Value> {
     const ID: &str = "view.pick";
     if p.get("pixels").is_some() {
         return Err(bad(ID, "`pixels` need the running SolidCraft app (its camera and window); give world `rays` [{origin, dir}] here"));

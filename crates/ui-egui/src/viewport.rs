@@ -16964,6 +16964,20 @@ pub fn show_hidden_under_cursor(app: &mut SolveApp) {
     let _ = app.run("browser.show_hidden_at", params);
 }
 
+/// Hide the shown body under the cursor (`browser.hide_at`), picked by the engine on its exact
+/// faces along the ray the view casts there. With the cursor off the view, or no shown body
+/// under it, the status bar says so.
+pub fn hide_under_cursor(app: &mut SolveApp) {
+    let ray = app.viewport.rect.zip(app.viewport.mouse).filter(|(rect, at)| rect.contains(*at)).map(|(rect, at)| projection(app, rect).ray(at));
+    let Some((origin, direction)) = ray else {
+        app.set_status(tr!("ui.hide_at_needs_cursor").to_string(), true);
+        return;
+    };
+    let params = json!({"origin": [origin.x, origin.y, origin.z], "direction": [direction.x, direction.y, direction.z]});
+    // A miss is reported by `run` itself, under the command's label.
+    let _ = app.run("browser.hide_at", params);
+}
+
 pub fn look_at_selection(app: &mut SolveApp) {
     if solidcraft_engine::find_command("view.normal_to").is_some_and(|command| command.info(&app.session).disabled_reason.is_none()) {
         app.start("view.normal_to");

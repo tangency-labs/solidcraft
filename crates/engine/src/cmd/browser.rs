@@ -22,12 +22,12 @@ use crate::schema::browser::{
     BodyRenameParams, BodyRenamed, BrowserFoldParams, BrowserFoldResult, BrowserGroupMade, BrowserGroupParams, BrowserGroupRenamed,
     BrowserMoveParams, BrowserMoved, BrowserOpacityParams, BrowserOpacityResult, BrowserOrderParams, BrowserOrdered, BrowserRenameGroupParams,
     BrowserUngroupParams, BrowserUngrouped, BrowserVisibilityParams, BrowserVisibilityResult, DocumentCertifyGeometryParams,
-    DocumentCertifyGeometryResult, DocumentUnitsParams, DocumentUnitsResult, FindParams, FindResult, FlipAxis, FrameFaceParam, HiddenByFolder,
-    Isolated, MAX_FOLD_KEY_BYTES, MAX_FOLD_KEYS, OccurrenceEnableParams, OccurrenceEnableResult, OpacityState, PlaneFrame, PlaneSizeParams,
-    PlaneSized, RedefineAttachment, RedefineSketchParams, RedefineSketchResult, RenamedBody, RepairDone, RepairFace, RepairHole, RepairParams,
-    RepairResult, RepairSewn, ShowHiddenAtParams, ShownHiddenBody, ViewApplyParams, ViewDeleteParams, ViewDeleted, ViewFrameParams, ViewFrameResult,
-    ViewHome, ViewListParams, ViewListResult, ViewRenameParams, ViewRenamed, ViewResetHomeParams, ViewSaveParams, ViewSaved, ViewSetHomeParams,
-    VisibilityState,
+    DocumentCertifyGeometryResult, DocumentUnitsParams, DocumentUnitsResult, FindParams, FindResult, FlipAxis, FrameFaceParam, HiddenBodyAt,
+    HiddenByFolder, HideAtParams, Isolated, MAX_FOLD_KEY_BYTES, MAX_FOLD_KEYS, OccurrenceEnableParams, OccurrenceEnableResult, OpacityState,
+    PlaneFrame, PlaneSizeParams, PlaneSized, RedefineAttachment, RedefineSketchParams, RedefineSketchResult, RenamedBody, RepairDone, RepairFace,
+    RepairHole, RepairParams, RepairResult, RepairSewn, ShowHiddenAtParams, ShownHiddenBody, ViewApplyParams, ViewDeleteParams, ViewDeleted,
+    ViewFrameParams, ViewFrameResult, ViewHome, ViewListParams, ViewListResult, ViewRenameParams, ViewRenamed, ViewResetHomeParams, ViewSaveParams,
+    ViewSaved, ViewSetHomeParams, VisibilityState,
 };
 use crate::schema::view_navigation::CameraReply;
 use crate::schema::{TypedContract, output_schema_for};
@@ -44,6 +44,7 @@ const RENAME_GROUP_CONTRACT: TypedContract<BrowserRenameGroupParams> = TypedCont
 const MOVE_CONTRACT: TypedContract<BrowserMoveParams> = TypedContract::new();
 const ORDER_CONTRACT: TypedContract<BrowserOrderParams> = TypedContract::new();
 const VISIBILITY_CONTRACT: TypedContract<BrowserVisibilityParams> = TypedContract::new();
+const HIDE_AT_CONTRACT: TypedContract<HideAtParams> = TypedContract::new();
 const SHOW_HIDDEN_AT_CONTRACT: TypedContract<ShowHiddenAtParams> = TypedContract::new();
 const OPACITY_CONTRACT: TypedContract<BrowserOpacityParams> = TypedContract::new();
 const TOGGLE_CONTRACT: TypedContract<crate::schema::browser::BrowserToggleParams> = TypedContract::new();
@@ -184,6 +185,11 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&ORDER_CONTRACT)
         .output(output_schema_for::<BrowserOrdered>)
         .params("folder: bodies|sketches|construction|components, component?, order: [keys (strings) and top-level group ids (numbers)] (display order; for `components`, the ids of the components placed in it)"),
+    CommandSpec::new("browser.hide_at", "Hide Body Under Cursor", crate::checked!("browser.hide_at", hide_at))
+        .icon("eye")
+        .contract(&HIDE_AT_CONTRACT)
+        .output(output_schema_for::<HiddenBodyAt>)
+        .params("origin: [x, y, z] mm, direction: [x, y, z] (a ray in world space; the app casts it under the cursor when the command is started by its key, unbound by default) → {body, point}: hides the nearest shown body the ray meets, found on its exact faces; pressed again, the next one behind it. Refused when no shown body is on the ray"),
     CommandSpec::new("browser.show_hidden_at", "Show Hidden Body Under Cursor", crate::checked!("browser.show_hidden_at", show_hidden_at))
         .icon("eye")
         .contract(&SHOW_HIDDEN_AT_CONTRACT)
@@ -1363,6 +1369,29 @@ fn show_hidden_at(s: &mut Session, p: &Value) -> Result<Value> {
     s.visibility.hidden_bodies.retain(|n| *n != body);
     s.refresh_display();
     serde_json::to_value(ShownHiddenBody { body, point }).map_err(|e| crate::EngineError::Other(e.to_string()))
+}
+
+/// Hide the nearest shown body along a ray: the body `view.pick` meets there on its exact faces,
+/// so a hidden body, a fully see-through one and what a section cuts away are passed over. The
+/// body hides as its eye in the Browser hides it, and `browser.show_hidden_at` shows it again.
+fn hide_at(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "browser.hide_at";
+    let point = |k: &str| p.get(k).and_then(crate::params::vec3).ok_or_else(|| bad(cmd, format!("`{k}` must be a point [x, y, z]")));
+    let (origin, direction) = (point("origin")?, point("direction")?);
+    if direction.x == 0.0 && direction.y == 0.0 && direction.z == 0.0 {
+        return Err(bad(cmd, "`direction` must not be zero"));
+    }
+    let ray = json!({"origin": [origin.x, origin.y, origin.z], "dir": [direction.x, direction.y, direction.z]});
+    let picked = super::view_pick::pick(s, &json!({"rays": [ray]}))?;
+    // A point-cloud hit names no body, and is not hidden here.
+    let hit = picked.get("hits").and_then(|hits| hits.get(0)).and_then(|hit| {
+        let body = hit.get("body").and_then(Value::as_str)?.to_string();
+        let at = hit.get("point").and_then(crate::params::vec3)?;
+        Some((body, [at.x, at.y, at.z]))
+    });
+    let (body, point) = hit.ok_or_else(|| bad(cmd, "no shown body under this point"))?;
+    visibility(s, &json!({"visible": false, "items": [body]}))?;
+    serde_json::to_value(HiddenBodyAt { body, point }).map_err(|e| crate::EngineError::Other(e.to_string()))
 }
 
 fn visibility(s: &mut Session, p: &Value) -> Result<Value> {
@@ -4618,6 +4647,42 @@ mod tests {
             assert!(s.execute("browser.show_hidden_at", &bad).is_err(), "{bad}");
         }
         assert_eq!(s.visibility.hidden_bodies, ["Low"]);
+    }
+
+    /// Hide Body Under Cursor hides the nearest shown body along the ray, found on its exact
+    /// faces, then the next one behind it; a hidden body in front doesn't stop it, undo shows
+    /// the body again, and Show Hidden Body Under Cursor brings it back from the same ray.
+    #[test]
+    fn hide_at_hides_the_nearest_shown_body_on_the_ray_then_the_next() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Low"}));
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 20], "body_name": "High"}));
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 40], "body_name": "Cover"}));
+        run(&mut s, "browser.visibility", json!({"visible": false, "items": ["Cover"]}));
+        let down = json!({"origin": [5, 5, 100], "direction": [0, 0, -1]});
+        let r = run(&mut s, "browser.hide_at", down.clone());
+        assert_eq!(r["body"], "High", "the hidden Cover is passed over: {r}");
+        assert!((r["point"][2].as_f64().unwrap_or_default() - 30.0).abs() < 1e-6, "{r}");
+        assert_eq!(s.visibility.hidden_bodies, ["Cover", "High"]);
+        assert_eq!(run(&mut s, "browser.hide_at", down.clone())["body"], "Low");
+        assert_eq!(s.visibility.hidden_bodies, ["Cover", "High", "Low"]);
+        let e = s.execute("browser.hide_at", &down).unwrap_err().to_string();
+        assert!(e.contains("no shown body under this point"), "{e}");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.visibility.hidden_bodies, ["Cover", "High"], "one undo step a press");
+        // The show command takes back what this one hid: the nearest hidden body first.
+        assert_eq!(run(&mut s, "browser.show_hidden_at", down.clone())["body"], "Cover");
+        assert_eq!(run(&mut s, "browser.show_hidden_at", down.clone())["body"], "High");
+        assert!(s.visibility.hidden_bodies.is_empty());
+        // Off to the side, or behind the ray's start, nothing is hidden.
+        let e = s.execute("browser.hide_at", &json!({"origin": [50, 50, 100], "direction": [0, 0, -1]})).unwrap_err().to_string();
+        assert!(e.contains("no shown body under this point"), "{e}");
+        assert!(s.execute("browser.hide_at", &json!({"origin": [5, 5, 100], "direction": [0, 0, 1]})).is_err());
+        // Hostile rays are refused before anything changes.
+        for bad in [json!({"origin": [5, 5, 100], "direction": [0, 0, 0]}), json!({"origin": [5, 5], "direction": [0, 0, -1]}), json!({})] {
+            assert!(s.execute("browser.hide_at", &bad).is_err(), "{bad}");
+        }
+        assert!(s.visibility.hidden_bodies.is_empty());
     }
 
     /// #10017: a pasted placement's body is listed by its placed name (`KB (K:2)`), and Rename
