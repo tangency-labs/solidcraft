@@ -1,1 +1,0 @@
-blend: a point drop on a spindle torus (tube radius above the major radius) also reaches the tube past the axis, so its nearest point moves to the true one (#33604)

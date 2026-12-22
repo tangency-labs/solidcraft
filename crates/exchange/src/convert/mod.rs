@@ -82,28 +82,42 @@ fn card_properties(card: &ValidatedCard) -> Vec<MaterialProperty> {
         .properties
         .iter()
         .map(|p| {
-            let property = match &p.data {
-                PropertyData::Density { kg_m3 } => Property::Density { kg_m3: *kg_m3 },
-                PropertyData::Elasticity { model: pm::Elasticity::Isotropic { young_modulus_pa, poisson_ratio } } => {
-                    Property::Elasticity { elasticity: Elasticity::Isotropic { young_modulus_pa: *young_modulus_pa, poisson_ratio: *poisson_ratio } }
-                }
-                PropertyData::Elasticity { model: pm::Elasticity::Orthotropic { axes: a, young_moduli_pa, shear_moduli_pa, poisson_ratios } } => {
-                    Property::Elasticity {
-                        elasticity: Elasticity::Orthotropic {
-                            axes: axes(*a),
-                            young_moduli_pa: *young_moduli_pa,
-                            shear_moduli_pa: *shear_moduli_pa,
-                            poisson_ratios: *poisson_ratios,
-                        },
+            // The snapshot's kinds and conditions are card schema 1's. A schema 2 kind, or a value
+            // measured in one direction (which the snapshot's conditions can't say), is a kind this
+            // version doesn't know: `Other`, never the value without its direction.
+            let property = if p.conditions.direction.is_some() {
+                Property::Other
+            } else {
+                match &p.data {
+                    PropertyData::Density { kg_m3 } => Property::Density { kg_m3: *kg_m3 },
+                    PropertyData::Elasticity { model: pm::Elasticity::Isotropic { young_modulus_pa, poisson_ratio } } => Property::Elasticity {
+                        elasticity: Elasticity::Isotropic { young_modulus_pa: *young_modulus_pa, poisson_ratio: *poisson_ratio },
+                    },
+                    PropertyData::Elasticity { model: pm::Elasticity::Orthotropic { axes: a, young_moduli_pa, shear_moduli_pa, poisson_ratios } } => {
+                        Property::Elasticity {
+                            elasticity: Elasticity::Orthotropic {
+                                axes: axes(*a),
+                                young_moduli_pa: *young_moduli_pa,
+                                shear_moduli_pa: *shear_moduli_pa,
+                                poisson_ratios: *poisson_ratios,
+                            },
+                        }
                     }
+                    PropertyData::TensileStrength { pa } => Property::TensileStrength { pa: *pa },
+                    PropertyData::CompressiveStrength { pa } => Property::CompressiveStrength { pa: *pa },
+                    PropertyData::YieldStrength { pa } => Property::YieldStrength { pa: *pa },
+                    PropertyData::ShearStrength { pa } => Property::ShearStrength { pa: *pa },
+                    PropertyData::ThermalConductivity { w_m_k, axes: a } => Property::ThermalConductivity { w_m_k: *w_m_k, axes: axes(*a) },
+                    PropertyData::ThermalExpansion { per_k, axes: a } => Property::ThermalExpansion { per_k: *per_k, axes: axes(*a) },
+                    PropertyData::SpecificHeat { j_kg_k } => Property::SpecificHeat { j_kg_k: *j_kg_k },
+                    PropertyData::ElongationBreak { .. }
+                    | PropertyData::ProofStress { .. }
+                    | PropertyData::Hardness { .. }
+                    | PropertyData::HeatDeflection { .. }
+                    | PropertyData::FlexuralStrength { .. }
+                    | PropertyData::FlexuralModulus { .. }
+                    | PropertyData::TensileModulus { .. } => Property::Other,
                 }
-                PropertyData::TensileStrength { pa } => Property::TensileStrength { pa: *pa },
-                PropertyData::CompressiveStrength { pa } => Property::CompressiveStrength { pa: *pa },
-                PropertyData::YieldStrength { pa } => Property::YieldStrength { pa: *pa },
-                PropertyData::ShearStrength { pa } => Property::ShearStrength { pa: *pa },
-                PropertyData::ThermalConductivity { w_m_k, axes: a } => Property::ThermalConductivity { w_m_k: *w_m_k, axes: axes(*a) },
-                PropertyData::ThermalExpansion { per_k, axes: a } => Property::ThermalExpansion { per_k: *per_k, axes: axes(*a) },
-                PropertyData::SpecificHeat { j_kg_k } => Property::SpecificHeat { j_kg_k: *j_kg_k },
             };
             let c = &p.conditions;
             let conditions = Conditions {
