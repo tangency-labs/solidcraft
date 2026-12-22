@@ -8902,6 +8902,8 @@ impl Document {
             }
         }
         expected.rename_body_keys(&old, &new);
+        // The first edit after an undo raises the id counter past every id given out: not a change to a body.
+        expected.next_id = self.next_id;
         // The canvases the rename pointed at the new name ([`Document::rename_canvas_body`]).
         for (c, now) in expected.canvases.iter_mut().zip(&self.canvases) {
             if c.plane != now.plane && crate::clipboard::renamed_face_plane(&c.plane, &old, &new).as_ref() == Some(&now.plane) {
