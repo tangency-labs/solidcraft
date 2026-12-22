@@ -447,11 +447,18 @@ impl SolveApp {
         started.into_iter().flatten().reduce(f64::min)
     }
 
+    /// Since when the "Computing" toast has had work to show: [`SolveApp::computing_since`]'s, or
+    /// Check Drawing's, which holds no command back.
+    pub(crate) fn computing_shown_since(&self) -> Option<f64> {
+        self.computing_since().into_iter().chain(self.drawing_check.as_ref().map(|check| check.started)).reduce(f64::min)
+    }
+
     /// Whether the "Computing" toast can stop what it waits for (#8266): a history command or a
     /// delete's check computing off the window thread. A feature edit applying has its own
     /// dialog, with its own Cancel.
     pub fn can_cancel_computing(&self) -> bool {
         self.deferred.is_some()
+            || self.drawing_check.is_some()
             || self.delete_check.is_some()
             || self.start_after_roll.is_some()
             || self.sketch_refreshes.get(&self.session.uid).is_some_and(|job| !job.progress.is_cancelled())
@@ -464,6 +471,7 @@ impl SolveApp {
     /// feature is applying).
     pub fn cancel_computing(&mut self) {
         crate::sketch_view::cancel_refresh(self);
+        crate::drawing_check_job::cancel(self);
         self.deferred = None;
         self.deferred_queue.clear();
         self.redefine_after_finish = None;

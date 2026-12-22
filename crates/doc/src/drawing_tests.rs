@@ -91,6 +91,7 @@ pub(crate) fn plate() -> Drawing {
             edges: edges.map(String::from).to_vec(),
             centre: false,
             end_of_first: None,
+            extreme: None,
             path: Vec::new(),
         })
     };
