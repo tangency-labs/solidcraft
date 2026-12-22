@@ -1799,6 +1799,10 @@ pub struct EdgeDefinition<O> {
     final_edge1: Option<O>,
     /// `m_pFinalEdge2`.
     final_edge2: Option<O>,
+    /// Not upstream (#34987): the intersection curve `xsect_curve_3d` was cut from and the
+    /// interval it was cut over, in that curve's parameter ([`EdgeDefinition::cut_from`]).
+    /// `None` for a definition that was not made from a classified interval.
+    xsect_source: Option<(O, Extent1d)>,
 }
 
 impl<O: ClassObject> EdgeDefinition<O> {
@@ -1829,7 +1833,44 @@ impl<O: ClassObject> EdgeDefinition<O> {
             tol,
             final_edge1: None,
             final_edge2: None,
+            xsect_source: None,
         }
+    }
+
+    /// Not upstream (#34987): this definition, recording that its curve is a trimmed copy
+    /// of the intersection curve `curve` over `interval`. The copy is another object, and
+    /// the definition's own interval may be reparametrised to its proto edge's, so only
+    /// this record says which piece of which curve the definition is
+    /// ([`EdgeDefinition::is_another_piece_of`]). A definition copied or split from this one
+    /// keeps the record: its piece lies within `interval`.
+    #[must_use]
+    pub fn cut_from(mut self, curve: Option<O>, interval: Extent1d) -> Self {
+        self.xsect_source = curve.map(|c| (c, interval));
+        self
+    }
+
+    /// Not upstream (#34987): whether the interval `tgt_domain` of the intersection curve
+    /// `tgt_curve`, whose natural interval is `natural`, is another piece of the curve this
+    /// definition was cut from: the same curve, over an interval that shares no more than
+    /// an end with the definition's. Two such pieces are two different runs of points,
+    /// however near each other they lie. Both intervals must lie within `natural`, so that
+    /// neither is read a period off the other; `false` for a definition with no record
+    /// ([`EdgeDefinition::cut_from`]).
+    #[must_use]
+    pub fn is_another_piece_of(
+        &self,
+        tgt_curve: Option<O>,
+        tgt_domain: &Extent1d,
+        natural: &Extent1d,
+    ) -> bool {
+        let (Some((source, cut)), Some(tgt)) = (self.xsect_source, tgt_curve) else {
+            return false;
+        };
+        let within = |i: &Extent1d| natural.min() <= i.min() && i.max() <= natural.max();
+        source == tgt
+            && within(&cut)
+            && within(tgt_domain)
+            && (tgt_domain.min() >= cut.max() || tgt_domain.max() <= cut.min())
     }
 
     /// The copy constructor `SmEdgeDefinition(const SmEdgeDefinition&)`: everything
@@ -3784,6 +3825,23 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             (start == tgt_start && end == tgt_end) || (end == tgt_start && start == tgt_end);
         if !forward {
             return Ok((false, false));
+        }
+
+        // Not upstream (#34987): another piece of the intersection curve this definition
+        // was cut from is another edge. Upstream's rule for one curve is the same interval
+        // (`are_same_curve`), but a definition holds a trimmed copy of its curve, so the
+        // rule never met the curve the copy came from and the midpoint drop below decided:
+        // within the capture distance, and (#18475) within ten reaches, two pieces between
+        // the same two proto vertices were one edge. A plane 1e-4 under the apex of a cone
+        // leaning 5 degrees cuts an ellipse 1.5e-4 across that its own start and the cone's
+        // seam cut into the arcs [0, 0.2385] and [0.2385, 1]; the first arc's midpoint is
+        // 5.5e-5 from the second's end, under ten reaches (1e-4), so the second arc made
+        // no edge and the loop stayed open (every plane less than 1.8e-4 under the apex).
+        if tgt_curve.is_some() {
+            let natural = curve_of(geometry, tgt_curve)?.natural_interval();
+            if d.is_another_piece_of(tgt_curve, tgt_domain, &natural) {
+                return Ok((false, false));
+            }
         }
 
         // The 3d curves have to be roughly the same (use the stored larger
