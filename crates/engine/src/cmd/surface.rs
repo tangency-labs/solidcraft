@@ -1604,6 +1604,9 @@ fn extend_distance(s: &Session, v: &Value, at: &str) -> Result<ExtendDistance> {
         Ok(e)
     };
     let Value::Object(o) = v else { return Ok(ExtendDistance { start: length(Some(v), at)?, end: None }) };
+    if o.contains_key("to") {
+        return Err(bad(cmd, format!("`{at}` takes no `to`: a distance along an edge runs to the edge's own other end")));
+    }
     let start = length(o.get("start"), &format!("{at}.start"))?;
     let end = length(o.get("end"), &format!("{at}.end"))?;
     if end == start {
@@ -6991,8 +6994,8 @@ mod tests {
     /// entry follows a change (w = 10 → 12: 25 × 32 = 800); undo, redo and reopening keep it. Every
     /// entry the same is that one distance (7: 27 × 27 = 729, the same area and box as one
     /// distance of 7) and saves no list. Refused: a list of the wrong length, an entry that isn't
-    /// a length, a list with `up_to`, a varying distance with no `from`, one edge picked twice at
-    /// two distances; nothing is added.
+    /// a length, a list with `up_to`, a varying distance with no `from` or with a `to` (an edge's
+    /// other end is its own), one edge picked twice at two distances; nothing is added.
     #[test]
     fn extend_a_flat_sheet_by_a_distance_per_edge() {
         let edges = json!([[20, 10, 0], [10, 20, 0]]);
@@ -7037,6 +7040,7 @@ mod tests {
             (json!({"distance": [5, "nope"]}), "distance[1]"),
             (json!({"distance": [5, 6], "up_to": "XY"}), "leave out `up_to`"),
             (json!({"distance": {"start": 1, "end": 2}}), "from"),
+            (json!({"distance": {"start": 1, "end": 2, "from": [20, 0, 0], "to": [20, 20, 0]}}), "takes no `to`"),
         ] {
             let mut p = p;
             p["body"] = json!("Sheet");
@@ -7044,10 +7048,8 @@ mod tests {
             let err = s.execute("surface.extend", &p).unwrap_err().to_string();
             assert!(err.contains(says), "{p}: {err}");
         }
-        let err = s
-            .execute("surface.extend", &json!({"body": "Sheet", "edges": [[25, 5, 0], [25, 15, 0]], "distance": [2, 3]}))
-            .unwrap_err()
-            .to_string();
+        let err =
+            s.execute("surface.extend", &json!({"body": "Sheet", "edges": [[25, 5, 0], [25, 15, 0]], "distance": [2, 3]})).unwrap_err().to_string();
         assert!(err.contains("picked twice with two different distances"), "{err}");
         assert_eq!(s.doc.features.len(), before);
     }
@@ -7101,7 +7103,8 @@ mod tests {
         run(&mut f, "sketch.line", json!({"points": [[0, 0], [20, 0], [12, 10], [8, 10], [0, 0]]}));
         run(&mut f, "sketch.finish", json!({}));
         run(&mut f, "surface.patch", json!({"sketch": "T", "body_name": "Trap"}));
-        let err = f.execute("surface.extend", &json!({"body": "Trap", "edges": [[10, 10, 0], [10, 0, 0]], "distance": [20, 1]})).unwrap_err().to_string();
+        let err =
+            f.execute("surface.extend", &json!({"body": "Trap", "edges": [[10, 10, 0], [10, 0, 0]], "distance": [20, 1]})).unwrap_err().to_string();
         assert!(err.contains("turn the sheet's outline over itself"), "{err}");
     }
 
@@ -9380,6 +9383,35 @@ mod tests {
                 run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "space": "world", "translate": [3, 4, 7]}));
                 check(&s, "the part moved again");
             }
+        }
+    }
+
+    /// #34041 in a part that is moved and turned (see [`quarter_turned_part`]), with the root and
+    /// with the part active, picked where it is shown: the 100 × 60 plane's edge x = 100 by a
+    /// distance from 0 at its own (100, 0) to 10 at (100, 60), and its edge y = 60 by 5. The
+    /// slanted edge is x = 100 + y / 6 in the sheet's frame and meets the top y = 65 at
+    /// 100 + 65 / 6: the trapezoid (100 + 100 + 65 / 6) / 2 · 65 = 6852.083…, reaching that x.
+    /// Its `from`, given where it is shown, is read on the sheet as its picks are: left in world
+    /// coordinates it would start the distance at the other end (x = 110 − y / 6, 6797.916…).
+    #[test]
+    fn extend_by_a_varying_distance_in_a_moved_and_turned_part() {
+        let plate = |s: &mut Session| {
+            run(s, "sketch.create", json!({"plane": "XY", "name": "P"}));
+            run(s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]}));
+            run(s, "sketch.finish", json!({}));
+            run(s, "surface.patch", json!({"sketch": "P", "body_name": "Sheet"}));
+        };
+        let reach = 100.0 + 65.0 / 6.0;
+        let want = (100.0 + reach) / 2.0 * 65.0;
+        for active in ["root", "Part"] {
+            let (mut s, f) = quarter_turned_part(plate, active);
+            let distance = json!([{"start": 0, "end": 10, "from": shown_at(&f, [100.0, 0.0, 0.0])}, 5]);
+            let edges = json!([shown_at(&f, [100.0, 30.0, 0.0]), shown_at(&f, [50.0, 60.0, 0.0])]);
+            run(&mut s, "surface.extend", json!({"body": "Sheet", "edges": edges, "distance": distance}));
+            let (got, b) = own_area_and_box(&s, "Sheet");
+            assert!((got - want).abs() < want * 1e-9 && (b.max.x - reach).abs() < 1e-9, "{active} active: {got} {b:?}");
+            let cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+            assert!((own_area_and_box(&cold, "Sheet").0 - want).abs() < want * 1e-9, "{active} active: reopened");
         }
     }
 

@@ -622,7 +622,12 @@ pub struct SurfaceExtendParams {
 /// and a point); `Err` with what is wrong.
 fn extend_distance_entry(v: &Value) -> Result<(), String> {
     match v {
-        Value::Object(o) if o.contains_key("start") || o.contains_key("end") || o.contains_key("from") => {
+        Value::Object(o) if ["start", "end", "from", "to"].iter().any(|k| o.contains_key(*k)) => {
+            // the varying form the surface tools share (#34041, #36280): an edge has two ends of
+            // its own, so there is no `to` to name the other
+            if o.contains_key("to") {
+                return Err("a varying `distance` along an edge takes no `to`: its other end is the edge's own".into());
+            }
             if let Some(k) = o.keys().find(|k| !matches!(k.as_str(), "start" | "end" | "from")) {
                 return Err(format!("a varying `distance` takes `start`, `end` and `from`, not `{k}`"));
             }
@@ -630,8 +635,10 @@ fn extend_distance_entry(v: &Value) -> Result<(), String> {
                 let e = o.get(k).cloned().ok_or_else(|| format!("a varying `distance` needs `{k}`"))?;
                 LengthExpr::deserialize(e).map_err(|_| format!("a varying `distance`'s `{k}` must be a number or an expression"))?;
             }
+            // `from` names the end `start` applies to: not read where the two are one distance
             match o.get("from") {
                 Some(p) if params::vec3(p).is_some() => Ok(()),
+                None if o.get("start") == o.get("end") => Ok(()),
                 _ => Err("a varying `distance` needs `from`: [x, y, z] at the end of the edge where `start` applies".into()),
             }
         }
@@ -664,9 +671,9 @@ fn extend_distance_schema(generator: &mut SchemaGenerator) -> Schema {
     let point = point_schema(generator);
     let varying = json!({
         "type": "object",
-        "description": "A distance that varies along the edge: `start` at the end of the edge nearest `from`, `end` at its other end, linear between (flat sheets of one face with straight edges, natural mode, neighbours on).",
+        "description": "A distance that varies along the edge: `start` at the end of the edge nearest `from`, `end` at its other end, linear between (flat sheets of one face with straight edges, natural mode, neighbours on). `from` is needed unless `start` and `end` are the same.",
         "properties": {"start": one.clone(), "end": one.clone(), "from": point},
-        "required": ["start", "end", "from"],
+        "required": ["start", "end"],
         "additionalProperties": false
     });
     json_schema!({

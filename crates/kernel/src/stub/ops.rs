@@ -1596,7 +1596,12 @@ pub fn extend_surface_noted(_body: &Body, _at: &[Vec3], _opts: &ExtendOptions) -
 ///
 /// # Errors
 /// Always, in the stub build.
-pub fn extend_surface_each(_body: &Body, _at: &[Vec3], _reaches: &[crate::EdgeReach], _opts: &ExtendOptions) -> Result<(Body, Vec<crate::ExtendNote>)> {
+pub fn extend_surface_each(
+    _body: &Body,
+    _at: &[Vec3],
+    _reaches: &[crate::EdgeReach],
+    _opts: &ExtendOptions,
+) -> Result<(Body, Vec<crate::ExtendNote>)> {
     refused("extend surface")
 }
 

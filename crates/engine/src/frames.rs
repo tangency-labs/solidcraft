@@ -77,6 +77,10 @@ enum K {
     /// own name, neither of them a further placement of its part (refused: it would be read at
     /// the first). `"bounds"` and `"each_other"` stay: they are no plane names.
     UpTo,
+    /// Surface Extend's `distance` (#34041): a length, `{start, end, from}` or a list of them.
+    /// Each `from`, a point at an end of a picked edge, goes where the picks go (into the sheet's
+    /// frame); the lengths stay.
+    ExtendDistance,
     /// A body name, or a list of them.
     Body,
     /// Points on a combine's tools (one, or a list): into the frame of the body `target` names
@@ -269,7 +273,7 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
         "surface.trim" => &[("keep", Picks), ("keep_with", Picks), ("plane", Plane), ("tool", ActiveTool), ("curves", ActiveTool)],
         // An extension grows its sheet in the sheet's own frame, as a trim cuts it (#32918): the
         // edges go there, and what it runs up to is read from there (`K::UpTo`).
-        "surface.extend" => &[("edges", Picks), ("body", Body), ("up_to", UpTo)],
+        "surface.extend" => &[("edges", Picks), ("body", Body), ("up_to", UpTo), ("distance", ExtendDistance)],
         // A mirror keeps the placement its bodies were picked at (`cmd::features::placed_bodies`);
         // its plane is in the active component, where the copies go.
         "solid.mirror" => &[("plane", HerePlane)],
@@ -1203,6 +1207,24 @@ impl Mapper<'_> {
         Some(Value::Object(m))
     }
 
+    /// [`K::ExtendDistance`]: Surface Extend's `distance` (#34041), each varying entry's `from` a
+    /// pick on the sheet, as its `edges` are; a length stays as given.
+    fn extend_distance(&mut self, v: &Value, body: Option<&str>) -> Option<Value> {
+        let entry = |m: &mut Self, x: &Value| -> Value {
+            let Some(o) = x.as_object() else { return x.clone() };
+            let mut o = o.clone();
+            if let Some(to) = o.get("from").and_then(|from| m.pick(from, body)) {
+                o.insert("from".into(), to);
+            }
+            Value::Object(o)
+        };
+        match v {
+            Value::Array(list) => Some(Value::Array(list.iter().map(|x| entry(self, x)).collect())),
+            Value::Object(_) => Some(entry(self, v)),
+            _ => None,
+        }
+    }
+
     /// [`K::UpTo`]: what a surface extension runs up to.
     fn up_to(&mut self, v: &Value, body: Option<&str>) -> Option<Value> {
         let o = match v {
@@ -1775,7 +1797,7 @@ fn kept_picks<'a>(id: &str, params: &'a Value, out: &mut Vec<KeptPick<'a>>) {
     let body = given.get("body").and_then(Value::as_str);
     for (key, value) in given {
         match keys.iter().find(|(k, _)| *k == key.as_str()).map(|(_, kind)| *kind) {
-            Some(Pick | Picks | ToolFace | Plane | UpTo | Body | HerePlane | HerePlanes) => {}
+            Some(Pick | Picks | ToolFace | Plane | UpTo | ExtendDistance | Body | HerePlane | HerePlanes) => {}
             Some(Here) if id.starts_with("sketch.") => match vec3(value) {
                 // A bare point is the pick itself, on the body the command names beside it.
                 Some(p) => out.push((p, body)),
@@ -2489,7 +2511,7 @@ fn map_local_with_input(
             if id == "solid.split_face" && *k == "plane" && obj.get("tool").is_some_and(|t| !t.is_null()) {
                 continue;
             }
-            let is_pick = matches!(kind, Pick | Picks | ToolPicks | ToolFace | Plane | UpTo | Here | HerePlane | ActivePicks);
+            let is_pick = matches!(kind, Pick | Picks | ToolPicks | ToolFace | Plane | UpTo | ExtendDistance | Here | HerePlane | ActivePicks);
             if is_pick != pass {
                 continue;
             }
@@ -2619,6 +2641,7 @@ fn map_local_with_input(
                 }
                 Plane => m.limit(v, body.as_deref()),
                 UpTo => m.up_to(v, body.as_deref()),
+                ExtendDistance => m.extend_distance(v, body.as_deref()),
                 ToolFace => m.tool_face(v, body.as_deref()),
                 Body => m.body(v),
                 TargetPoints => {

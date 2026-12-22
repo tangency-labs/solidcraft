@@ -5612,6 +5612,10 @@ mod tests {
         assert!(rel(area(&out), 560.0) < 1e-9, "{}", area(&out));
         let h = out.history().expect("the steps' history, composed over the square");
         assert_eq!(h.operands, 1);
+        // the square's face is the face it was; each strip's face is new
+        let square = FaceOrigin::Face { operand: 0, face: 0 };
+        assert_eq!(h.faces.iter().filter(|f| f.origins.contains(&square)).count(), 1, "{h:?}");
+        assert_eq!(h.faces.len(), 3);
         let one = extend_surface(&s, &at[..1], &law(0.0, ExtendLimit::Distance(3.0))).unwrap();
         let two = extend_surface(&one, &at[1..], &law(0.0, ExtendLimit::Distance(5.0))).unwrap();
         assert_eq!((out.face_count(), out.edge_count()), (two.face_count(), two.edge_count()));
@@ -5619,6 +5623,10 @@ mod tests {
         let (each, _) = extend_surface_each(&s, &at, &same, &law(0.0, ExtendLimit::Distance(1.0))).unwrap();
         let one = extend_surface(&s, &at, &law(0.0, ExtendLimit::Distance(4.0))).unwrap();
         assert_eq!(format!("{:?}", each.record()), format!("{:?}", one.record()), "one constant is the extension by it");
+        for bad in [EdgeReach { start: -1.0, end: 2.0, from: Some(at[0]) }, EdgeReach { start: 0.0, end: 0.0, from: Some(at[0]) }] {
+            let e = extend_surface_each(&s, &at, &[bad, EdgeReach::constant(1.0)], &natural(1.0)).unwrap_err();
+            assert!(e.to_string().contains("must"), "{bad:?}: {e}");
+        }
         let varying = [EdgeReach { start: 1.0, end: 2.0, from: None }, EdgeReach::constant(1.0)];
         let e = extend_surface_each(&s, &at, &varying, &natural(1.0)).unwrap_err();
         assert!(e.to_string().contains("needs a point"), "{e}");

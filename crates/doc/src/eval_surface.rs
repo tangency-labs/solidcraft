@@ -2828,8 +2828,6 @@ fn point_frames(pts: &[Vec3], leave: Vec3, stations: usize) -> Result<Vec<kernel
         .collect())
 }
 
-/// What a Surface Extend says of a tangent extension that could not run off flat and follows
-/// the surface instead (#31971); nothing of another note.
 /// A Surface Extend's distance of each picked edge's own (#34041): the first edge's `d`, the
 /// others' `edge_distances` (one per pick after the first), and the `tapers` that run an edge's
 /// distance to another at its far end (their `from` read into the sheet's frame by `in_sheet`).
@@ -2837,7 +2835,7 @@ fn point_frames(pts: &[Vec3], leave: Vec3, stations: usize) -> Result<Vec<kernel
 fn edge_reaches(
     vals: &BTreeMap<String, Value>,
     d: f64,
-    edge_distances: &[Expr],
+    edge_distances: &[crate::Expr],
     tapers: &[crate::ExtendTaper],
     picks: usize,
     in_sheet: &dyn Fn(Vec3) -> Vec3,
@@ -2858,7 +2856,7 @@ fn edge_reaches(
             reaches.push(kernel::EdgeReach::constant(val(vals, e, Kind::Length)?));
         }
     }
-    let mut seen = BTreeSet::new();
+    let mut seen = std::collections::BTreeSet::new();
     for t in tapers {
         let r = reaches
             .get_mut(t.edge)
@@ -2870,6 +2868,8 @@ fn edge_reaches(
     Ok(Some(reaches))
 }
 
+/// What a Surface Extend says of a tangent extension that could not run off flat and follows
+/// the surface instead (#31971); nothing of another note.
 fn tangent_bends(n: &kernel::ExtendNote) -> Option<String> {
     match n {
         kernel::ExtendNote::TangentFollowsSurface => Some(format!("Surface Extend: {}.", kernel::TANGENT_FOLLOWS_THE_SURFACE)),
