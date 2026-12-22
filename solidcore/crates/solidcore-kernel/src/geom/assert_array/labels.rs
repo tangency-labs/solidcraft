@@ -3210,6 +3210,19 @@ pub const KINKS: &[(i64, u64, u64)] = &[
     (SURFACE_TYPE, 0, 4),
 ];
 
+/// The checks that find a B-spline surface's control net collapsed inside its box, as
+/// `(type code, list index, test index)` of their label (not upstream, kept by hand):
+/// `SmBSplineSurface` tests 2 (`"Bad Internal Pole"`, degree + 1 points of a span coincident) and
+/// 3 (`"Bad Degnerate CPt Row"`, an interior row or column of one point). A sheet made on a
+/// given net names them as their own refusal (solidcraft#32924).
+pub const INTERNAL_POLES: &[(i64, u64, u64)] =
+    &[(B_SPLINE_SURFACE_TYPE, 0, 2), (B_SPLINE_SURFACE_TYPE, 0, 3)];
+
+/// The checks that find a face of no area, as `(type code, list index, test index)` of their
+/// label (not upstream, kept by hand): `SmFace` tests 27 (its surface degenerates to a point) and
+/// 28 (to a curve).
+pub const DEGENERATE_FACES: &[(i64, u64, u64)] = &[(FACE_TYPE, 0, 27), (FACE_TYPE, 0, 28)];
+
 /// Whether check `test_index` of label table `list_index` of `type_code` finds a kink
 /// ([`KINKS`]).
 #[must_use]
