@@ -1451,9 +1451,16 @@ impl PatchEval {
             let (du, dv) = b.degrees();
             b.values_on(&basis_table(du, &ss)?, &basis_table(dv, &ts)?)
         };
+        // a vector's coordinates are of one degree: one pair of tables serves the three
         let grid3 = |b: &Bernstein3| {
             let [x, y, z] = b;
-            Some([grid(x)?, grid(y)?, grid(z)?])
+            let (du, dv) = x.degrees();
+            let (bu, bv) = (basis_table(du, &ss)?, basis_table(dv, &ts)?);
+            Some([
+                x.values_on(&bu, &bv)?,
+                y.values_on(&bu, &bv).or_else(|| grid(y))?,
+                z.values_on(&bu, &bv).or_else(|| grid(z))?,
+            ])
         };
         let (gp, gu, gv) = (grid3(p)?, grid3(pu)?, grid3(pv)?);
         let gw = match w {
@@ -3724,6 +3731,58 @@ pub fn sampled_offset_within(
     }
 }
 
+/// The local parameter of sample `i` of [`SAMPLES`]: the middle of its part.
+#[allow(clippy::cast_precision_loss)] // SAMPLES is small
+fn sample_at(i: usize) -> f64 {
+    (i as f64 + 0.5) / SAMPLES as f64
+}
+
+/// The Bernstein basis tables ([`basis_table`]) of every degree up to a surface's at one set of
+/// local parameters, made once for all the patches sampled there.
+struct GridTables<const N: usize> {
+    /// The table of degree `n` at `n`.
+    of_degree: Vec<Vec<[f64; N]>>,
+}
+
+impl<const N: usize> GridTables<N> {
+    /// The tables at `ts` for the degrees up to `most`, and no higher than [`MAX_DEGREE`].
+    fn up_to(most: usize, ts: &[f64; N]) -> Self {
+        Self {
+            of_degree: (0..=most).map_while(|n| basis_table(n, ts)).collect(),
+        }
+    }
+
+    /// `b` at every pair of the parameters ([`Bernstein2::values_on`]); `None` for a degree that
+    /// has no table.
+    fn values(&self, b: &Bernstein2) -> Option<[[f64; N]; N]> {
+        let (du, dv) = b.degrees();
+        b.values_on(self.of_degree.get(du)?, self.of_degree.get(dv)?)
+    }
+
+    /// [`Self::values`] of each coordinate.
+    fn values3(&self, b: &Bernstein3) -> Option<[[[f64; N]; N]; 3]> {
+        let [x, y, z] = b;
+        Some([self.values(x)?, self.values(y)?, self.values(z)?])
+    }
+}
+
+/// The highest degree of `patches` in either direction (0 for none).
+fn highest_degree<'a>(patches: impl Iterator<Item = &'a Patch>) -> usize {
+    patches
+        .map(|patch| {
+            let [x, _, _] = &patch.p;
+            let (du, dv) = x.degrees();
+            du.max(dv)
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+/// The tables of [`sampled_patch_bound`]'s samples for the degrees of a candidate net's `patches`.
+fn sample_tables<'a>(patches: impl Iterator<Item = &'a Patch>) -> GridTables<SAMPLES> {
+    GridTables::up_to(highest_degree(patches), &core::array::from_fn(sample_at))
+}
+
 /// The largest distance, times [`SAMPLED_BOUND_FACTOR`], of the offset patch `gpatch` (local
 /// coordinates over `sub`) from the exact offset `S + d n` of the base (patches `ps` over
 /// the breakpoints `ub`, `vb`), at the [`SAMPLES`] by [`SAMPLES`] middles of the patch, and
@@ -3744,27 +3803,18 @@ fn sampled_patch_bound(
     d: f64,
     tol: f64,
     mid: (f64, f64),
+    tables: &GridTables<SAMPLES>,
 ) -> Result<(f64, [Option<f64>; 2])> {
     let [a, bb, c, e] = sub;
-    #[allow(clippy::cast_precision_loss)] // SAMPLES is small
-    let at = |i: usize| (i as f64 + 0.5) / SAMPLES as f64;
+    let at = sample_at;
     // the candidate patch at every sample at once (a tensor product of basis tables), where
     // each of its coordinates is not of a degree the tables serve, at each sample alone (and a
     // rational patch, #28775's turned nets, at each sample alone: [`net_point`])
-    let ts: [f64; SAMPLES] = core::array::from_fn(at);
-    let [first, _, _] = &gpatch.p;
-    let (du, dv) = first.degrees();
-    let candidate = basis_table(du, &ts)
-        .zip(basis_table(dv, &ts))
-        .filter(|_| gpatch.w.is_none())
-        .and_then(|(bu, bv)| {
-            let [x, y, z] = &gpatch.p;
-            Some([
-                x.values_on(&bu, &bv)?,
-                y.values_on(&bu, &bv)?,
-                z.values_on(&bu, &bv)?,
-            ])
-        });
+    let candidate = if gpatch.w.is_none() {
+        tables.values3(&gpatch.p)
+    } else {
+        None
+    };
     // the base at every sample at once where they all lie on one plain patch of it (the net's
     // breakpoints hold the base's, so its patches lie within the base's); else point by point
     let us: [f64; SAMPLES] = core::array::from_fn(|i| a + (bb - a) * at(i));
@@ -3940,6 +3990,7 @@ fn offset_net(
         let (gub, _) = breakpoints(&ku, DEGREE)?;
         let (gvb, _) = breakpoints(&kv, DEGREE)?;
         let gp = offset_patches(&g)?;
+        let tables = sample_tables(gp.iter().flatten());
         // each patch judged, a row of them per item: its bound, the splits it asks for and
         // (proved) its certificates. The cancel token is polled before each patch (#28777
         // review, docs/offset-and-shell.md §8.7), so a cancel stops the judging at the next
@@ -3977,6 +4028,7 @@ fn offset_net(
                             d,
                             tol,
                             (um, vm),
+                            &tables,
                         )?;
                         (bound, splits, None)
                     }
@@ -5371,6 +5423,35 @@ fn certify_regular_counted(
     })
 }
 
+/// The fold of the offset of `s` by `d` that `least`, what a search for the least radius found
+/// ([`least_wall_at`] for the same `d`), already shows: the radius is under the distance at a point
+/// of `face` (`None`: the box searched is the face), and the offset is proved to fold
+/// ([`proved_fold`]) there or at another point of the face the search names ([`LeastWall::fold`]).
+/// It names the radius and point [`certify_regular_on`] looks for once its own search has proved a
+/// fold, without that search. `None` says nothing: the face may still fold.
+#[must_use]
+pub fn fold_at_least_wall(
+    s: &Nurb,
+    d: f64,
+    face: Option<&dyn FaceRegion>,
+    least: LeastWall,
+) -> Option<Regularity> {
+    let on = |[u, v]: [f64; 2]| face.is_none_or(|face| face.contains(u, v));
+    if !(least.radius < d.abs() && on(least.at)) {
+        return None;
+    }
+    let net = witness_net(s).ok()?;
+    let folds = |[u, v]: [f64; 2]| proved_fold(&net, d, u, v);
+    if !(folds(least.at) || least.fold.is_some_and(|p| folds(p) && on(p))) {
+        return None;
+    }
+    let [u, v] = least.at;
+    Some(Regularity::Folds {
+        largest: least.radius,
+        at: surface_point(&net, u, v),
+    })
+}
+
 /// The point of the face `net` at `(u, v)`: the middle of its enclosure, `None` where that
 /// fails or is not finite.
 fn surface_point(net: &Nurbs, u: f64, v: f64) -> Option<[f64; 3]> {
@@ -5612,6 +5693,11 @@ pub struct LeastWall {
     pub radius: f64,
     /// The surface's parameters `[u, v]` where it was found.
     pub at: [f64; 2],
+    /// The sample where the offset by the distance asked for folds most clearly, if any: it is past
+    /// one of the two radii there and not past the other. At [`LeastWall::at`] it can be past both
+    /// (the tip of a small bump), where the offset is turned about and no fold shows. Sampled, not
+    /// proved.
+    pub fold: Option<[f64; 2]>,
 }
 
 /// [`least_wall`] with the parameter point where the radius was found, the point a fold
@@ -5633,7 +5719,7 @@ pub fn least_wall_at(
     if region.is_empty() || !positive(d.abs()) {
         return Ok(None);
     }
-    largest_wall(k, &region, d.signum()).map(Some)
+    largest_wall(k, &region, d).map(Some)
 }
 
 /// [`proved_singular`]'s verdict for the least radius `radius` on the displaced side:
@@ -5689,31 +5775,80 @@ impl Derivatives {
         }
     }
 
-    /// The principal curvatures (signed along the NURB normal) of the patch at `(s, t)`.
-    fn principal_curvatures(&self, s: f64, t: f64) -> Option<(f64, f64)> {
-        let p = eval3(&self.p, s, t);
-        let pu = eval3(&self.pu, s, t);
-        let pv = eval3(&self.pv, s, t);
-        let puu = eval3(&self.puu, s, t);
-        let puv = eval3(&self.puv, s, t);
-        let pvv = eval3(&self.pvv, s, t);
-        let (w, au, av, l2, m2, n2) = match &self.w {
-            None => (1.0, pu, pv, puu, puv, pvv),
-            Some([w, wu_net, wv_net, wuu_net, wuv_net, wvv_net]) => {
-                let wv = w.eval(s, t);
-                let (wu, wvd) = (wu_net.eval(s, t), wv_net.eval(s, t));
-                let wuu = wuu_net.eval(s, t);
-                let wuv = wuv_net.eval(s, t);
-                let wvv = wvv_net.eval(s, t);
-                (
-                    wv,
-                    pu * wv - p * wu,
-                    pv * wv - p * wvd,
-                    puu * wv - p * wuu,
-                    puv * wv - p * wuv,
-                    pvv * wv - p * wvv,
-                )
+    /// The patch's partials at `(s, t)`.
+    fn at(&self, s: f64, t: f64) -> Partials {
+        Partials {
+            p: [&self.p, &self.pu, &self.pv, &self.puu, &self.puv, &self.pvv]
+                .map(|b| eval3(b, s, t)),
+            w: self.w.as_ref().map(|w| w.each_ref().map(|b| b.eval(s, t))),
+        }
+    }
+
+    /// The principal curvatures ([`Partials::principal_curvatures`]) at every pair of `tables`'
+    /// parameters, each net evaluated on the whole grid at once; `None` where a net's degree has
+    /// no table.
+    fn bends_on<const N: usize>(&self, tables: &GridTables<N>) -> Option<Bends<N>> {
+        let [p, pu, pv, puu, puv, pvv] =
+            [&self.p, &self.pu, &self.pv, &self.puu, &self.puv, &self.pvv]
+                .map(|b| tables.values3(b));
+        let nets = [p?, pu?, pv?, puu?, puv?, pvv?];
+        let weights = match &self.w {
+            None => None,
+            Some(w) => {
+                let [w, wu, wv, wuu, wuv, wvv] = w.each_ref().map(|b| tables.values(b));
+                Some([w?, wu?, wv?, wuu?, wuv?, wvv?])
             }
+        };
+        let mut out = [[None; N]; N];
+        for (i, row) in out.iter_mut().enumerate() {
+            for (j, slot) in row.iter_mut().enumerate() {
+                let pick = |g: &[[f64; N]; N]| {
+                    g.get(i).and_then(|r| r.get(j)).copied().unwrap_or(f64::NAN)
+                };
+                *slot = Partials {
+                    p: nets
+                        .each_ref()
+                        .map(|[x, y, z]| Vec3::new(pick(x), pick(y), pick(z))),
+                    w: weights.as_ref().map(|w| w.each_ref().map(pick)),
+                }
+                .principal_curvatures();
+            }
+        }
+        Some(out)
+    }
+
+    /// The radius `1 / k` of the largest curvature `k` on the side `side` (the sign of the
+    /// distance) at `(s, t)`; infinite where it bends away or the normal vanishes.
+    fn wall(&self, side: f64, s: f64, t: f64) -> f64 {
+        wall_of(self.at(s, t).principal_curvatures(), side)
+    }
+}
+
+/// The principal curvatures at each point of an `N` by `N` grid, `None` where the normal vanishes.
+type Bends<const N: usize> = [[Option<(f64, f64)>; N]; N];
+
+/// A patch's point and partials at one parameter point ([`Derivatives`]).
+struct Partials {
+    /// `P, P_u, P_v, P_uu, P_uv, P_vv`.
+    p: [Vec3; 6],
+    /// `w` and the same partials of it; `None` for a non-rational patch.
+    w: Option<[f64; 6]>,
+}
+
+impl Partials {
+    /// The principal curvatures (signed along the NURB normal).
+    fn principal_curvatures(&self) -> Option<(f64, f64)> {
+        let [p, pu, pv, puu, puv, pvv] = self.p;
+        let (w, au, av, l2, m2, n2) = match self.w {
+            None => (1.0, pu, pv, puu, puv, pvv),
+            Some([wv, wu, wvd, wuu, wuv, wvv]) => (
+                wv,
+                pu * wv - p * wu,
+                pv * wv - p * wvd,
+                puu * wv - p * wuu,
+                puv * wv - p * wuv,
+                pvv * wv - p * wvv,
+            ),
         };
         let ax = au.cross(av);
         let x = ax.length();
@@ -5733,71 +5868,130 @@ impl Derivatives {
             scale * (h + disc) / (2.0 * a),
         ))
     }
+}
 
-    /// The radius `1 / k` of the largest curvature `k` on the side `side` (the sign of the
-    /// distance) at `(s, t)`; infinite where it bends away or the normal vanishes.
-    fn wall(&self, side: f64, s: f64, t: f64) -> f64 {
-        match self.principal_curvatures(s, t) {
-            Some((k1, k2)) => {
-                let k = (k1 * side).max(k2 * side);
-                if k > 0.0 {
-                    1.0 / k
-                } else {
-                    f64::INFINITY
-                }
+/// The radius `1 / k` of the larger of two principal curvatures `k` on the side `side`; infinite
+/// where both bend away, or there are none (the normal vanishes).
+fn wall_of(bend: Option<(f64, f64)>, side: f64) -> f64 {
+    match bend {
+        Some((k1, k2)) => {
+            let k = (k1 * side).max(k2 * side);
+            if k > 0.0 {
+                1.0 / k
+            } else {
+                f64::INFINITY
             }
-            None => f64::INFINITY,
         }
+        None => f64::INFINITY,
     }
 }
 
-/// The smallest radius of curvature on the side `side` over `region`: a 9 x 9 sample
+/// The smallest radius of curvature on the side of the distance `d` over `region`, and the sample
+/// where the offset by `d` folds most clearly ([`LeastWall::fold`]): a 9 x 9 sample
 /// grid per patch, then a pattern search about the smallest sample. A point where the
 /// normal vanishes says nothing of the curvature; infinite where no sample bends that way.
-fn largest_wall(k: &Kernel, region: &[Patch], side: f64) -> Result<LeastWall> {
+fn largest_wall(k: &Kernel, region: &[Patch], d: f64) -> Result<LeastWall> {
     // each patch's least sampled radius and where, a run of patches per item (on threads
     // beside each other: a big net has hundreds of thousands of patches, 81 samples each)
     let runs = runs_of(region)?;
-    let sampled = each_beside(k, runs.len(), |_, run| -> Result<Vec<(f64, f64, f64)>> {
+    let tables = wall_tables(region.iter());
+    let sampled = each_beside(k, runs.len(), |_, run| -> Result<Vec<PatchSamples>> {
         let mine = runs.get(run).ok_or_else(|| invalid("a run of patches"))?;
         Ok(mine
             .iter()
-            .map(|patch| sampled_least(&Derivatives::of(patch), side, |_, _| true))
+            .map(|patch| sampled_least(&Derivatives::of(patch), &tables, d, |_, _| true))
             .collect())
     })?;
     // the first patch with the least radius, as one pass over them in order takes it
     let mut best: Option<(f64, usize, f64, f64)> = None;
-    for (i, (r, s, t)) in sampled.into_iter().flatten().enumerate() {
+    let mut deepest: Option<(f64, usize, f64, f64)> = None;
+    for (i, found) in sampled.into_iter().flatten().enumerate() {
+        let (r, s, t) = found.least;
         if best.is_none_or(|b| r < b.0) {
             best = Some((r, i, s, t));
+        }
+        if let Some((q, s, t)) = found.fold {
+            if deepest.is_none_or(|b| q < b.0) {
+                deepest = Some((q, i, s, t));
+            }
         }
     }
     let (r, i, s, t) = best.ok_or_else(|| invalid("no patch"))?;
     let patch = region.get(i).ok_or_else(|| invalid("no patch"))?;
-    Ok(descend(
+    let least = descend(
         &Derivatives::of(patch),
         patch,
         true,
         &WholeBox,
-        side,
+        d.signum(),
         (r, s, t),
-    ))
+    );
+    let fold = deepest.and_then(|(_, i, s, t)| {
+        let [u0, u1, v0, v1] = region.get(i)?.range;
+        Some([u0 + s * (u1 - u0), v0 + t * (v1 - v0)])
+    });
+    Ok(LeastWall { fold, ..least })
 }
 
-/// The least radius on the side `side` of a patch (its derivative nets `nets`) at its 9 by 9
-/// samples where `on` holds, and where: `(r, s, t)`, `r` infinite at `(0.5, 0.5)` where none.
-fn sampled_least(nets: &Derivatives, side: f64, on: impl Fn(f64, f64) -> bool) -> (f64, f64, f64) {
-    let mut here = (f64::INFINITY, 0.5, 0.5);
-    for a in 0..=8 {
-        for c in 0..=8 {
-            let (s, t) = (f64::from(a) / 8.0, f64::from(c) / 8.0);
-            let r = nets.wall(side, s, t);
-            if r < here.0 && on(s, t) {
-                here = (r, s, t);
+/// What [`sampled_least`] finds on a patch.
+struct PatchSamples {
+    /// The least radius on the distance's side and where: `(r, s, t)`, `r` infinite at
+    /// `(0.5, 0.5)` where no sample bends that way.
+    least: (f64, f64, f64),
+    /// The least `(1 - k1 d)(1 - k2 d)` below 0 and where, where a sample has one.
+    fold: Option<(f64, f64, f64)>,
+}
+
+/// The samples per direction of the wall search on a patch, its sides included.
+const WALL_SAMPLES: usize = 9;
+
+/// The local parameters of the wall search's samples.
+#[allow(clippy::cast_precision_loss)] // WALL_SAMPLES is small
+fn wall_samples() -> [f64; WALL_SAMPLES] {
+    core::array::from_fn(|i| i as f64 / (WALL_SAMPLES - 1) as f64)
+}
+
+/// The tables of the wall search's samples for the degrees of `patches`.
+fn wall_tables<'a>(patches: impl Iterator<Item = &'a Patch>) -> GridTables<WALL_SAMPLES> {
+    GridTables::up_to(highest_degree(patches), &wall_samples())
+}
+
+/// The least radius on the side of the distance `d` of a patch (its derivative nets `nets`) and the
+/// clearest fold of its offset by `d`, at its 9 by 9 samples (`tables`' parameters,
+/// [`wall_tables`]) where `on` holds.
+fn sampled_least(
+    nets: &Derivatives,
+    tables: &GridTables<WALL_SAMPLES>,
+    d: f64,
+    on: impl Fn(f64, f64) -> bool,
+) -> PatchSamples {
+    let mut found = PatchSamples {
+        least: (f64::INFINITY, 0.5, 0.5),
+        fold: None,
+    };
+    let bends = nets.bends_on(tables);
+    let at = wall_samples();
+    for (a, &s) in at.iter().enumerate() {
+        for (c, &t) in at.iter().enumerate() {
+            let bend = match &bends {
+                Some(grid) => grid.get(a).and_then(|row| row.get(c)).copied().flatten(),
+                None => nets.at(s, t).principal_curvatures(),
+            };
+            let r = wall_of(bend, d.signum());
+            let q = bend.map_or(1.0, |(k1, k2)| (1.0 - k1 * d) * (1.0 - k2 * d));
+            let nearer = r < found.least.0;
+            let deeper = q < found.fold.map_or(0.0, |f| f.0);
+            if (nearer || deeper) && on(s, t) {
+                if nearer {
+                    found.least = (r, s, t);
+                }
+                if deeper {
+                    found.fold = Some((q, s, t));
+                }
             }
         }
     }
-    here
+    found
 }
 
 /// [`largest_wall`] over the points of `region` on `face`: each patch with whether it lies
@@ -5825,10 +6019,11 @@ fn largest_wall_among(
         let [u0, u1, v0, v1] = patch.range;
         inside || face.contains(u0 + s * (u1 - u0), v0 + t * (v1 - v0))
     };
+    let tables = wall_tables(region.iter().map(|(patch, _)| *patch));
     let mut best: Option<(f64, Derivatives, &Patch, bool, f64, f64)> = None;
     for &(patch, inside) in region {
         let nets = Derivatives::of(patch);
-        let here = sampled_least(&nets, side, |s, t| on(patch, inside, s, t));
+        let here = sampled_least(&nets, &tables, side, |s, t| on(patch, inside, s, t)).least;
         let smallest = best.as_ref().map_or(f64::INFINITY, |b| b.0);
         if best.is_none() || here.0 < smallest {
             best = Some((here.0, nets, patch, inside, here.1, here.2));
@@ -5888,6 +6083,7 @@ fn descend(
     LeastWall {
         radius: r,
         at: [u0 + s * (u1 - u0), v0 + t * (v1 - v0)],
+        fold: None,
     }
 }
 
@@ -5910,6 +6106,7 @@ fn wall_from(
         return LeastWall {
             radius: f64::INFINITY,
             at: fold,
+            fold: None,
         };
     };
     let [u0, u1, v0, v1] = patch.range;
@@ -6226,6 +6423,107 @@ mod tests {
             };
             assert!((largest - 10.0).abs() < 1e-9, "{largest}");
         }
+    }
+
+    /// The wall search's radii taken on a patch's whole grid at once are those taken point by
+    /// point, on a plain and on a rational patch: 10 on the cylinder's inner side, and
+    /// `10 (1 + x^2 / 100)^(3/2)` on the parabola's.
+    #[test]
+    fn walls_on_a_grid_are_the_walls_point_by_point() {
+        for (s, side) in [
+            (parabola(false), 1.0),
+            (parabola(true), 1.0),
+            (quarter_cylinder(), -1.0),
+        ] {
+            let ps = patches_in(&s, None).unwrap();
+            let tables = wall_tables(ps.iter());
+            for patch in &ps {
+                let nets = Derivatives::of(patch);
+                let grid = nets.bends_on(&tables).unwrap();
+                for (row, &u) in grid.iter().zip(&wall_samples()) {
+                    for (&got, &v) in row.iter().zip(&wall_samples()) {
+                        let got = wall_of(got, side);
+                        let x = patch.range[0] + u * (patch.range[1] - patch.range[0]);
+                        let x = 20.0 * x - 10.0;
+                        let want = if side < 0.0 {
+                            10.0
+                        } else {
+                            10.0 * det::powf(1.0 + x * x / 100.0, 1.5)
+                        };
+                        assert!((got - want).abs() < 1e-9 * want, "{got} {want}");
+                        assert!((got - nets.wall(side, u, v)).abs() < 1e-11 * want);
+                    }
+                }
+                // the other side bends away
+                assert!(wall_of(grid[4][4], -side).is_infinite());
+            }
+        }
+    }
+
+    /// The least radius' own point answers a fold only on the face, only where the distance passes
+    /// the radius, and names what the whole search names.
+    #[test]
+    fn a_fold_at_the_least_radius_is_the_searchs() {
+        let k = Kernel::default();
+        for two in [false, true] {
+            let s = parabola(two);
+            let at = |d: f64| least_wall_at(&k, &s, d, None).unwrap().unwrap();
+            let Some(Regularity::Folds { largest, at: named }) =
+                fold_at_least_wall(&s, 11.0, None, at(11.0))
+            else {
+                panic!("an 11 offset folds at the apex, of radius 10");
+            };
+            assert!((largest - 10.0).abs() < 1e-9, "{largest}");
+            let [x, y, _] = named.unwrap();
+            assert!(x.abs() < 1e-3 && (y - 5.0).abs() < 1e-3, "{x} {y}");
+            assert_eq!(
+                Some(certify_regular(&k, &s, 11.0, None).unwrap()),
+                fold_at_least_wall(&s, 11.0, None, at(11.0))
+            );
+            // the apex is off this part of the surface: nothing is said of it
+            assert_eq!(
+                fold_at_least_wall(&s, 11.0, Some(&FirstQuarter), at(11.0)),
+                None
+            );
+            // under the radius, and away from the centre
+            assert_eq!(fold_at_least_wall(&s, 9.5, None, at(9.5)), None);
+            assert_eq!(fold_at_least_wall(&s, -11.0, None, at(-11.0)), None);
+        }
+    }
+
+    /// A distance past both radii at the least radius' point turns the offset about there, so that
+    /// point proves no fold; the search's own fold does. The bowl
+    /// `z = x^2 / 4 + y^2 / 6` over `|x|, |y| <= 5` has the radii 2 and 3 at its middle, and offset
+    /// by 4 towards their centres it folds only away from it.
+    #[test]
+    fn a_tip_past_both_radii_folds_beside_it() {
+        let k = Kernel::default();
+        // (t - 1/2) 10 squared, by its Bernstein coefficients: 25, -25, 25
+        let line = [(-5.0, 25.0), (0.0, -25.0), (5.0, 25.0)];
+        let net = line
+            .map(|(x, xx)| {
+                line.map(|(y, yy)| CPoint::new(x, y, xx / 4.0 + yy / 6.0, NOW))
+                    .to_vec()
+            })
+            .to_vec();
+        let ends = || vec![0., 0., 0., 1., 1., 1.];
+        let s = Nurb::new(net, 2, 2, ends(), ends()).unwrap();
+        // S_u x S_v points up, to the centres
+        let least = least_wall_at(&k, &s, 4.0, None).unwrap().unwrap();
+        assert!((least.radius - 2.0).abs() < 1e-9, "{least:?}");
+        let tip = LeastWall {
+            fold: None,
+            ..least
+        };
+        assert_eq!(fold_at_least_wall(&s, 4.0, None, tip), None);
+        let folds = fold_at_least_wall(&s, 4.0, None, least);
+        assert_eq!(folds, Some(certify_regular(&k, &s, 4.0, None).unwrap()));
+        assert!(matches!(folds, Some(Regularity::Folds { largest, .. }) if largest < 2.0 + 1e-9));
+        // under both radii nothing folds, and between them the middle itself does
+        let at = |d: f64| least_wall_at(&k, &s, d, None).unwrap().unwrap();
+        assert_eq!(fold_at_least_wall(&s, 1.9, None, at(1.9)), None);
+        assert_eq!(at(1.9).fold, None);
+        assert!(fold_at_least_wall(&s, 2.5, None, at(2.5)).is_some());
     }
 
     /// The part `u <= 1/4` of a parameter box (x <= -5 on the parabola).
