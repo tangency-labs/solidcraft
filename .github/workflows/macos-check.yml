@@ -1,0 +1,74 @@
+# macOS check: does the workspace still compile, and pass its lints, on a Mac? The other pull request checks build on
+# Linux and for Windows, so code under `#[cfg(target_os = "macos")]` was first compiled by the
+# release build.
+#
+# Only for an approved pull request (approved-for-ci) that changes something macOS: a file named for
+# it, a line of app, crate or vendored code or of a Cargo.toml that names it or its libraries, or
+# their versions in Cargo.lock. That is fewer than one merge a day. It needs a real Mac, since some
+# dependencies compile C against Apple's SDK.
+#
+# GitHub's own Mac runner, free for a public repository: about 20 minutes, with nothing cached.
+# Clippy over the libraries and binaries that ship; nothing is linked or run. It is not part of
+# ci.yml, so the required `ci` check does not wait for it.
+#
+# On `pull_request`, so a fork's run gets no secrets and a read-only token; no secret is named here.
+name: macOS check
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, labeled]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A push replaces the pull request's running check. A label other than approved-for-ci starts a run
+# that does nothing, in a group of its own, so it never cancels one.
+concurrency:
+  group: macos-check-${{ github.ref }}${{ github.event.action == 'labeled' && github.event.label.name != 'approved-for-ci' && format('-ignored-{0}', github.run_id) || '' }}
+  cancel-in-progress: true
+
+jobs:
+  select:
+    name: Select macOS check
+    if: github.event_name != 'pull_request' || (!github.event.pull_request.draft && contains(github.event.pull_request.labels.*.name, 'approved-for-ci') && (github.event.action != 'labeled' || github.event.label.name == 'approved-for-ci'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      macos: ${{ steps.diff.outputs.macos }}
+    steps:
+      # A pull request's merge commit and its parents: the first is the base branch.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Does the change name macOS?
+        id: diff
+        run: |
+          macos=false
+          if [ "$GITHUB_EVENT_NAME" != pull_request ]; then
+            macos=true
+          else
+            scripts/ci/names_macos.sh HEAD^1 HEAD && macos=true
+          fi
+          echo "macos=$macos" | tee -a "$GITHUB_OUTPUT"
+
+  check:
+    name: macOS compile check
+    needs: select
+    if: needs.select.outputs.macos == 'true'
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/merge-main
+      - uses: dtolnay/rust-toolchain@1.99.1
+        with:
+          components: clippy
+      - name: Clippy for macOS
+        run: cargo clippy --workspace --profile ci --locked -- -D warnings
