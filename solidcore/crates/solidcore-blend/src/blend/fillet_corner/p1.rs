@@ -1295,9 +1295,10 @@ const END_PATCH_SAMPLES: usize = 8;
 /// analytic, which takes the patch's edges' 3D curves as the copy does. A patch past the face
 /// (on its continuation) keeps the copy unless the face is a cylinder wall (`is_wall`,
 /// [`meets_neighbours_at_an_angle`]) and the copy is its certified continuation. That
-/// cylinder is opened to a full turn, its seam opposite the face, before the boundary checks
-/// and the trim construction. An earlier round, tangent to its supports, keeps the copy.
-/// Anything else is `copy` as it came.
+/// cylinder is opened to a full turn, its seam opposite the face, or, where the patch reaches
+/// past that, in the middle of the widest turn neither takes ([`seam_clear_of`]), before the
+/// boundary checks and the trim construction. An earlier round, tangent to its supports, keeps
+/// the copy. Anything else is `copy` as it came.
 ///
 /// # Errors
 ///
@@ -1363,10 +1364,28 @@ fn analytic_holding_patch(
         let own = analytic.step_uv_domain();
         let u = own.u_interval();
         let v = own.v_interval();
-        if u.max() - u.min() < 360.0 {
-            // The seam goes opposite the middle of the face, so that neither the face nor the
-            // patch beside its end crosses it once the two are one face again.
-            let start = 0.5 * (u.min() + u.max()) - 180.0;
+        if let (true, SurfaceKind::Cone(c)) = (u.max() - u.min() < 360.0, analytic.kind()) {
+            // Neither the face nor the patch beside its end may cross the seam once the two
+            // are one face again. The patch may reach more than half way round from the
+            // face's middle, so the boundary says where the seam can go.
+            let frame = c.rev().position();
+            let (origin, x, y) = (frame.origin(), frame.x_axis(), frame.y_axis());
+            let mut arcs = vec![(u.min(), u.max())];
+            for curve in boundary {
+                let ivl = curve.natural_interval();
+                let mut angles = [0.0; END_PATCH_SAMPLES + 1];
+                for (i, angle) in angles.iter_mut().enumerate() {
+                    let t = ivl.evaluate(i as f64 / END_PATCH_SAMPLES as f64);
+                    let from_axis = curve.evaluate_point(k, t)? - origin;
+                    *angle = rad_to_deg(det::atan2(from_axis.dot(y), from_axis.dot(x)));
+                }
+                arcs.extend(turned_arc(&angles));
+            }
+            // No turn left free: the face's own domain holds what it holds.
+            let Some(start) = seam_clear_of(&arcs, 0.5 * (u.min() + u.max()) - 180.0, u.min())
+            else {
+                return Ok(None);
+            };
             let domain = Extent2d::from_bounds(start, v.min(), start + 360.0, v.max());
             analytic.adjust_step_uv_domain(k, &domain)?;
         }
@@ -1386,6 +1405,50 @@ fn analytic_holding_patch(
         }
     }
     Ok(Some(analytic))
+}
+
+/// The arc a curve turns through about an axis, from the angles (degrees) of points along it
+/// in order, each step the short way round: its least and greatest angle, not wrapped.
+/// `None` for no angles.
+fn turned_arc(angles: &[f64]) -> Option<(f64, f64)> {
+    let mut last = *angles.first()?;
+    let (mut low, mut high) = (last, last);
+    for &angle in angles {
+        last += (angle - last + 180.0).rem_euclid(360.0) - 180.0;
+        low = low.min(last);
+        high = high.max(last);
+    }
+    Some((low, high))
+}
+
+/// Where the seam of a full turn starting at or before `face_start` goes, clear of `arcs`
+/// (degrees, each from its first to its second, not wrapped): `preferred` where no arc holds
+/// it, else the middle of the widest turn no arc holds. `None` where the arcs leave none.
+fn seam_clear_of(arcs: &[(f64, f64)], preferred: f64, face_start: f64) -> Option<f64> {
+    let holds = |&(low, high): &(f64, f64), at: f64| (at - low).rem_euclid(360.0) <= high - low;
+    if !arcs.iter().any(|arc| holds(arc, preferred)) {
+        return Some(preferred);
+    }
+    let mut widest: Option<(f64, f64)> = None;
+    for &(low, high) in arcs {
+        // A free turn starts where an arc ends, unless another arc goes on from there.
+        let goes_on = arcs.iter().any(|&(other_low, other_high)| {
+            (high - other_low).rem_euclid(360.0) < other_high - other_low
+        });
+        if goes_on || high - low >= 360.0 {
+            continue;
+        }
+        let free = arcs
+            .iter()
+            .map(|&(next, _)| (next - high).rem_euclid(360.0))
+            .fold(360.0, f64::min);
+        if widest.is_none_or(|(_, most)| free > most) {
+            widest = Some((high, free));
+        }
+    }
+    let (from, free) = widest?;
+    let seam = from + 0.5 * free;
+    Some(face_start - (face_start - seam).rem_euclid(360.0))
 }
 
 /// Whether `face` of `target` meets every face across its edges at an angle, read at the
@@ -4250,6 +4313,24 @@ pub enum EndRibDrop {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #31632 beside #33590: a wall from 67.5 to 292.5 degrees has its seam opposite its
+    /// middle, at 0. A patch from 292.5 on to 382.5 holds that, so the seam goes to the middle
+    /// of what is left free, 22.5 to 67.5: 45, taken a turn back to start before the face.
+    #[test]
+    fn a_seam_moves_off_a_patch_that_reaches_past_the_opposite_of_its_face() {
+        let face = (67.5, 292.5);
+        let near = turned_arc(&[-67.5, -45.0, -22.5]).unwrap();
+        assert_eq!(seam_clear_of(&[face, near], 0.0, 67.5), Some(0.0));
+        let past = turned_arc(&[-67.5, 0.0, 22.5]).unwrap();
+        assert_eq!(past, (-67.5, 22.5));
+        assert_eq!(seam_clear_of(&[face, past], 0.0, 67.5), Some(45.0));
+        // angles either side of the half turn are read the short way round
+        assert_eq!(turned_arc(&[170.0, -170.0]), Some((170.0, 190.0)));
+        // a second arc on to the face's start leaves no turn free
+        let rest = (20.0, 70.0);
+        assert_eq!(seam_clear_of(&[face, past, rest], 0.0, 67.5), None);
+    }
 
     /// tangency-labs/scx#79, krev: an End's patch is built on its face's analytic only where
     /// its face builds there; a face that does not build on it (forced here) is built on the
