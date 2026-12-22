@@ -5942,6 +5942,41 @@ fn partial_revolve_closes_both_ends_of_a_bowed_spline() {
     assert!(rel(volume, expected) < 1e-9, "{volume} != {expected}");
 }
 
+/// A profile edge parallel to the axis at r = 1e-3 leaves a bore of that radius. Without opt-in
+/// fixes the bore's trims were fitted again and came out with zero length, so the body failed its
+/// check (#31024); its face now keeps its own sides.
+#[test]
+fn a_bore_a_thousandth_wide_revolves_without_opt_in_fixes() {
+    use solidcore_ops::session;
+
+    session::set_thread_fixes([]).unwrap();
+    for r in [1e-2, 1e-3, 1e-4] {
+        let p = [
+            [r, 0.0, -90.0],
+            [95.0, 0.0, -20.0],
+            [120.0, 0.0, 0.0],
+            [r, 0.0, 0.0],
+        ];
+        let profile: Vec<Curve> = (0..4)
+            .map(|i| Curve::Line {
+                start: p[i],
+                end: p[(i + 1) % 4],
+            })
+            .collect();
+        let body = revolve(&profile, [0.0; 3], Z, TAU, true).unwrap();
+        let check = body.check(CheckLevel::All).unwrap();
+        assert!(check.is_valid(), "r={r:e}: {check}");
+        assert!(body.is_manifold_solid().unwrap(), "r={r:e}");
+        assert_eq!(body.solid_count().unwrap(), 1, "r={r:e}");
+        // two frustums, 70 and 20 high, less the bore, 90 long
+        let want = (PI * 70.0 / 3.0) * (r * r + 95.0 * r + 95.0 * 95.0)
+            + (PI * 20.0 / 3.0) * (95.0 * 95.0 + 95.0 * 120.0 + 120.0 * 120.0)
+            - PI * r * r * 90.0;
+        let volume = body.volume(1e-7).unwrap();
+        assert!(rel(volume, want) < 1e-6, "r={r:e}: {volume} != {want}");
+    }
+}
+
 #[test]
 fn revolve_near_axis_profile_stays_valid_solid() {
     use solidcore_ops::session;
@@ -6023,11 +6058,9 @@ fn revolve_near_axis_profile_stays_valid_solid() {
         );
     }
 
-    // The sub-tolerance collapse also keeps the revolved solid valid without opt-in fixes, and
-    // the natural sides kept as trims do at r = 1e-3 (#31024), where the trims fitted again had
-    // zero length.
+    // The sub-tolerance collapse also keeps the revolved solid valid without opt-in fixes.
     session::set_thread_fixes([]).unwrap();
-    for r in [1e-3, 1.7e-6, 1e-6, 5e-7, 0.0] {
+    for r in [1.7e-6, 1e-6, 5e-7, 0.0] {
         let body = revolve(&four_line_profile(r), [0.0; 3], Z, TAU, true)
             .unwrap_or_else(|e| panic!("no-fixes revolve failed for r={r:e}: {e:?}"));
         let rep = body.check(CheckLevel::All).unwrap();
