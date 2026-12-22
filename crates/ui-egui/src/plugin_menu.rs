@@ -36,6 +36,7 @@ use crate::tool_form::{Content, Field as ToolField, render};
 use crate::ui_kit;
 
 mod form_fields;
+pub(crate) mod route;
 
 /// The menu row that installs a plugin.
 const INSTALL: &str = "install";
@@ -81,6 +82,8 @@ pub(crate) struct State {
     /// The dialog the viewport previews this pass, found before the dialogs are taken out of
     /// `dialogs` to be drawn (`preview_commands` cannot find a dialog that is out of the list).
     previewed: Option<u64>,
+    /// The point of a route being dragged in the viewport.
+    route_drag: Option<route::Drag>,
 }
 
 /// A docked panel's action in the control queue (#22032): the design it was queued on, and that
@@ -2978,12 +2981,24 @@ pub(crate) fn preview_commands(app: &SolveApp) -> Option<(u64, String, Vec<(Stri
 /// the route's field and that point. Only the preview uses it: the field keeps what was clicked.
 fn next_point(app: &SolveApp, dialog: &EntryDialog) -> Option<(String, Sel)> {
     let picker = app.dialog.as_ref().filter(|d| matches!(d.kind, crate::dialogs::Kind::PluginPick { dialog: id } if id == dialog.id))?;
+    next_point_of(app, picker, dialog)
+}
+
+/// [`next_point`] for `picker`, the picker of `dialog`, also while the viewport has taken it out
+/// of `app.dialog` to draw it.
+fn next_point_of(app: &SolveApp, picker: &crate::dialogs::Dialog, dialog: &EntryDialog) -> Option<(String, Sel)> {
+    // A point being dragged is already in the field.
+    if route::dragging(app) {
+        return None;
+    }
     let input = picker.inputs.get(picker.active).filter(|input| input.ordered_points)?;
     let key = dialog.picker_fields.get(picker.active)?;
     let hit = app.viewport.hover.as_ref()?;
     let next = input.accepts(hit, None, |_, _| false).filter(|sel| matches!(sel, Sel::Vertex { .. }))?;
-    // Under the last point clicked: nothing new to show.
-    if input.items.last() == Some(&next) {
+    // Under a point the route already has: nothing new to show, but for the first one, which
+    // closes a loop.
+    let closes = input.items.len() > 2 && input.items.first() == Some(&next);
+    if input.items.contains(&next) && (!closes || input.items.last() == Some(&next)) {
         return None;
     }
     let (field, _) = dialog.fields.as_ref()?.iter().find(|(field, _)| &field.key == key)?;
