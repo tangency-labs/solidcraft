@@ -55,6 +55,27 @@ pub(super) enum Note {
     LeftOut(String),
 }
 
+/// What `part`'s body says of itself in its notes when it is not the whole solid, so it is never
+/// open without saying why: the import's warning is cut short in the timeline.
+fn missing_note(part: &Part, read: &[Note]) -> Option<String> {
+    // Sewing can close a shell whose original topology was refused. Describe the final body.
+    if part.closed {
+        return None;
+    }
+    if let Some(why) = &part.refused {
+        return Some(format!("imported as surfaces: {why}"));
+    }
+    let mut left = read.iter().filter_map(|n| match n {
+        Note::LeftOut(why) => Some(why),
+        Note::Repaired(_) => None,
+    });
+    let first = left.next()?;
+    Some(match left.count() {
+        0 => format!("faces left out: {first}"),
+        more => format!("faces left out, the first of {} reasons: {first}", more + 1),
+    })
+}
+
 /// Why a job made no body: the item could not be read (`read`), or its body not made.
 pub(super) struct Failure {
     pub read: bool,
@@ -63,10 +84,18 @@ pub(super) struct Failure {
 
 type Prepared = std::result::Result<Made, Failure>;
 
+/// The most threads an import reads and orients its solids on. On many-core servers the kernel's
+/// own pool measured its best at or below 32 threads and slower at 64 and more (#34241), and one
+/// thread per core there would start a hundred or more import threads per process.
+pub(super) const MOST_WORKERS: usize = 32;
+
+/// Threads that read and orient an import's solids: one per hardware thread, up to
+/// [`MOST_WORKERS`] (one in the browser). The solids in memory at once stay bounded whatever the
+/// count, by the batch of at most `MAX_WINDOW` jobs and the queue's two-window work-ahead limit.
 pub(super) fn workers() -> usize {
     #[cfg(not(target_arch = "wasm32"))]
     {
-        std::thread::available_parallelism().map_or(1, |n| n.get().min(8))
+        std::thread::available_parallelism().map_or(1, |n| n.get().min(MOST_WORKERS))
     }
     #[cfg(target_arch = "wasm32")]
     {
@@ -314,10 +343,13 @@ pub(super) fn prepare(ex: &Exchange, job: &Job) -> Prepared {
                         surface_part(ex, *item, *units, refused)
                     })
                 };
-                let (part, read) = match solidcraft_smlib::stop::token() {
+                let (mut part, read) = match solidcraft_smlib::stop::token() {
                     Some(token) => solidcore_ops::cancel::within(&token, read),
                     None => read(),
                 }?;
+                if let Some(note) = missing_note(&part, &read) {
+                    part.body = part.body.with_import_note(note);
+                }
                 (Arc::new(part), Some(read))
             }
         }
@@ -1133,7 +1165,7 @@ pub(super) fn bodies(ex: &Exchange, jobs: &[Job], workers: usize) -> Vec<Prepare
         let weights: Vec<u64> = jobs.iter().map(|job| job_weight(ex, job)).collect();
         let mut order: Vec<usize> = (0..jobs.len()).collect();
         order.sort_by(|&a, &b| weights[b].cmp(&weights[a]).then_with(|| a.cmp(&b)));
-        let prepared = crate::par::map_on_threads(&order, workers.min(8).min(to_orient), |&idx| {
+        let prepared = crate::par::map_on_threads(&order, workers.min(to_orient), |&idx| {
             jobs.get(idx).map_or_else(|| Err(Failure { read: false, msg: "missing STEP job".into() }), |job| prepare(ex, job))
         });
         let mut out: Vec<Option<Prepared>> = (0..jobs.len()).map(|_| None).collect();
