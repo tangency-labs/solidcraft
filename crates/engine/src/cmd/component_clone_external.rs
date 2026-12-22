@@ -864,8 +864,6 @@ pub(super) fn prepare_brought_feature(
             _ => {}
         }
         f.kind.transform_geometry(&delta);
-        // A revolve's X, Y or Z is its component's own. A coil's is the design's and stays.
-        f.kind.carry_fixed_axis(&delta, &solidcraft_doc::IDENTITY, &solidcraft_doc::IDENTITY);
         let dep_delta = |id: u64| brought.get(&id).and_then(|b| b.frame_delta).unwrap_or(solidcraft_doc::IDENTITY);
         match &mut f.kind {
             FeatureKind::Sketch { plane, sketch } => {

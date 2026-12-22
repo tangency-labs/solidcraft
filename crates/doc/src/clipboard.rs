@@ -550,37 +550,6 @@ pub(crate) fn remap_link(source: &mut solidcraft_sketch::LinkSource, ids: &BTree
     }
 }
 
-/// Whether a paste that moves its copies takes a plane along: one given by its place (an origin
-/// plane too, which a moved paste makes explicit), or found on features `ids` and `bodies` that go
-/// along. A plane on what the paste leaves behind, or on the origin's own axes and planes, stays.
-/// One found partly on those and partly on a copy counts as staying: it moves only in part (through
-/// a copied point, along its normal alone), so the paste's whole move is not its own.
-fn plane_goes_along(plane: &PlaneRef, ids: &BTreeMap<u64, u64>, bodies: &BTreeMap<String, String>) -> bool {
-    // The first check bounds the nesting for the second.
-    check_plane_copied(plane, ids, bodies, 0).is_ok() && !plane_stays(plane)
-}
-
-fn plane_stays(plane: &PlaneRef) -> bool {
-    match plane {
-        PlaneRef::Datum { .. } => true,
-        PlaneRef::Offset { base, .. } | PlaneRef::Flipped { base, .. } => plane_stays(base),
-        PlaneRef::ThroughPoint { base, point } => plane_stays(base) || geo_stays(point),
-        PlaneRef::AtAngle { base, line, pivot, .. } => plane_stays(base) || [line, pivot].into_iter().flatten().any(|g| geo_stays(g)),
-        other => other.clone().refs_mut().into_iter().any(|g| geo_stays(g)),
-    }
-}
-
-fn geo_stays(g: &crate::construct::GeoRef) -> bool {
-    use crate::construct::GeoRef;
-    match g {
-        GeoRef::Origin | GeoRef::World { .. } | GeoRef::Datum { .. } => true,
-        // An origin plane a construction is made from is not made explicit.
-        GeoRef::Plane { plane } => matches!(plane, PlaneRef::Origin { .. }) || plane_stays(plane),
-        GeoRef::Snap { of, .. } => geo_stays(of),
-        _ => false,
-    }
-}
-
 impl crate::AxisRef {
     /// Point the sketch whose line this is, or the construction axis kept as model geometry, at
     /// its copy. (An axis kept as a construction feature is one of the feature's references.)
@@ -595,25 +564,35 @@ impl crate::AxisRef {
         }
     }
 
-    /// A fixed X, Y or Z axis carried by `moved` and then seen from the frame `into` leads to: the
-    /// line it lands on, or itself when it is only slid along. Every other axis is left as it is:
-    /// it is found again on what it lies on, or moves with the feature's geometry
-    /// ([`FeatureKind::transform_geometry`]).
-    fn carry_fixed(&mut self, moved: &crate::Mat, into: &crate::Mat) {
-        let Self::World { axis } = self else { return };
-        let at = crate::apply_point(moved, cad_values::Vec3::ZERO);
-        let (dir, beside) = match axis.to_ascii_uppercase().as_str() {
-            "X" => (cad_values::Vec3::X, [at.y, at.z]),
-            "Y" => (cad_values::Vec3::Y, [at.x, at.z]),
-            "Z" => (cad_values::Vec3::Z, [at.x, at.y]),
-            _ => return,
-        };
-        let turned = crate::apply_vector(moved, dir);
-        let off = [turned.x - dir.x, turned.y - dir.y, turned.z - dir.z];
-        if beside.iter().chain(&off).all(|v| v.abs() < 1e-12) {
-            return;
+    /// A fixed X, Y or Z axis, or a stated line, carried by `moved` and then seen from the frame
+    /// `into` leads to. A fixed axis becomes the line it lands on, or stays the fixed axis when it
+    /// is only slid along. `None` for any other axis: it is found again on what it lies on.
+    fn carried(&self, moved: &crate::Mat, into: &crate::Mat) -> Option<Self> {
+        if matches!(self, Self::World { .. } | Self::Line { .. }) && crate::is_identity(moved) {
+            return Some(self.clone());
         }
-        *self = Self::Line { origin: crate::point_expr(crate::apply_point(into, at)), dir: crate::Dir(crate::apply_vector(into, turned)) };
+        match self {
+            Self::World { axis } => {
+                let at = crate::apply_point(moved, cad_values::Vec3::ZERO);
+                let (dir, beside) = match axis.to_ascii_uppercase().as_str() {
+                    "X" => (cad_values::Vec3::X, [at.y, at.z]),
+                    "Y" => (cad_values::Vec3::Y, [at.x, at.z]),
+                    "Z" => (cad_values::Vec3::Z, [at.x, at.y]),
+                    _ => return None,
+                };
+                let turned = crate::apply_vector(moved, dir);
+                if turned == dir && beside == [0.0; 2] {
+                    return Some(self.clone());
+                }
+                Some(Self::Line { origin: crate::point_expr(crate::apply_point(into, at)), dir: crate::Dir(crate::apply_vector(into, turned)) })
+            }
+            Self::Line { origin, dir } => {
+                let mut origin = origin.clone();
+                crate::map_point_expr(moved, &mut origin);
+                Some(Self::Line { origin, dir: crate::Dir(crate::apply_vector(moved, dir.0)) })
+            }
+            _ => None,
+        }
     }
 }
 
@@ -974,26 +953,33 @@ impl crate::Feature {
 }
 
 impl crate::FeatureKind {
-    /// Whether a paste that moves its copies takes this feature along, `ids` and `bodies` being the
-    /// features and bodies that go along: a sketch or construction plane goes with its plane, any
-    /// other feature with the features it is built from.
-    pub fn goes_along(&self, ids: &BTreeMap<u64, u64>, bodies: &BTreeMap<String, String>) -> bool {
+    /// The axis a revolve or coil turns its profile about.
+    pub fn turning_axis(&self) -> Option<&crate::AxisRef> {
         match self {
-            Self::Sketch { plane, .. } | Self::ConstructionPlane { plane } => plane_goes_along(plane, ids, bodies),
-            _ => self.referenced_features().iter().all(|id| ids.contains_key(id)),
+            Self::Revolve { axis, .. } | Self::SurfaceRevolve { axis, .. } | Self::Coil { axis_ref: Some(axis), .. } => Some(axis),
+            _ => None,
         }
     }
 
-    /// Carry the fixed X, Y or Z axis a revolve or coil turns about, when the feature is moved. The
-    /// axis has no geometry of its own for [`Self::transform_geometry`] to move. A revolve's is its
-    /// component's, carried by `m` as its geometry is; a coil's is the design's, carried by `world`
-    /// and then seen from the coil's component (`into`).
-    pub fn carry_fixed_axis(&mut self, m: &crate::Mat, world: &crate::Mat, into: &crate::Mat) {
-        match self {
-            Self::Revolve { axis, .. } | Self::SurfaceRevolve { axis, .. } => axis.carry_fixed(m, &crate::IDENTITY),
-            Self::Coil { axis_ref: Some(axis), .. } => axis.carry_fixed(world, into),
-            _ => {}
+    /// Give a revolve or coil another axis to turn about. Any other feature has none.
+    pub fn set_turning_axis(&mut self, new: crate::AxisRef) {
+        if let Self::Revolve { axis, .. } | Self::SurfaceRevolve { axis, .. } | Self::Coil { axis_ref: Some(axis), .. } = self {
+            *axis = new;
         }
+    }
+
+    /// The axis this revolve or coil has once it is copied or moved and its profile has gone by
+    /// `motion`, from where the feature's component saw it to where the new one does: the axis goes
+    /// with the profile, so the shape stays. `from` and `to` place the two components. `None` for
+    /// an axis that follows what it lies on.
+    pub fn axis_with_profile(&self, motion: &crate::Mat, from: &crate::Mat, to: &crate::Mat) -> Option<crate::AxisRef> {
+        let axis = self.turning_axis()?;
+        if let (Self::Coil { .. }, crate::AxisRef::World { .. }) = (self, axis) {
+            // A coil's fixed axis is the design's, not its component's.
+            let world = crate::mat_mul(to, &crate::mat_mul(motion, &crate::mat_inverse(from)?));
+            return axis.carried(&world, &crate::mat_inverse(to)?);
+        }
+        axis.carried(motion, &crate::IDENTITY)
     }
 
     /// Rename the parameters its expressions name (`parameters`, old to new, all at once): its

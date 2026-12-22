@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use solidcraft_doc::{Feature, FeatureKind, is_identity, mat_inverse, mat_mul};
 use solidcraft_sketch::LinkSource;
 
-use super::super::clipboard::explicit_planes;
+use super::super::clipboard::{CopiedProfile, Turned, explicit_planes, keep_axes_with_profiles};
 use super::*;
 use crate::params::name_or_id_values;
 
@@ -77,6 +77,17 @@ pub(super) fn move_features(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let picks_on_bodies = |k: &FeatureKind| matches!(k, FeatureKind::SurfaceExtend { picks_on_bodies: true, .. });
 
+    let turned: Vec<Turned> = {
+        let state = s.model.state();
+        let of = |old: &Feature| Turned {
+            id: old.id,
+            original: old.kind.clone(),
+            before: CopiedProfile::of(&s.doc, &state, old),
+            moved: mat_mul(&to_dest, &s.doc.component_transform(old.component)),
+        };
+        moved.iter().filter(|old| old.kind.turning_axis().is_some()).map(of).collect()
+    };
+
     let mut scratch = s.scratch();
     let doc = scratch.doc_mut();
     for old in &moved {
@@ -91,8 +102,6 @@ pub(super) fn move_features(s: &mut Session, p: &Value) -> Result<Value> {
                 _ => {}
             }
             f.kind.transform_geometry_with_bodies(&delta, &body_delta);
-            // A revolve's X, Y or Z is its component's own. A coil's is the design's and stays.
-            f.kind.carry_fixed_axis(&delta, &solidcraft_doc::IDENTITY, &solidcraft_doc::IDENTITY);
         } else if picks_on_bodies(&f.kind) {
             f.kind.transform_geometry_with_bodies(&solidcraft_doc::IDENTITY, &body_delta);
         }
@@ -225,6 +234,7 @@ pub(super) fn move_features(s: &mut Session, p: &Value) -> Result<Value> {
         solidcraft_doc::project::capture_missing_sketch_references(doc, sketch, None)?;
     }
     scratch.refresh();
+    keep_axes_with_profiles(&mut scratch, &turned);
     // Any feature that gains an error, moved or left behind, stops the move.
     let broken = scratch
         .doc

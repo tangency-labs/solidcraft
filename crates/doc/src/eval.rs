@@ -22060,13 +22060,7 @@ fn named_extrude(plane: &Plane, region: &Region2, start: f64, end: f64, roles: c
     if *plane == Plane::XY {
         return Ok(bodies.into_iter().map(|body| roles.tool(body, None)).collect());
     }
-    let n = plane.normal();
-    let m = [
-        [plane.x.x, plane.x.y, plane.x.z, 0.0],
-        [plane.y.x, plane.y.y, plane.y.z, 0.0],
-        [n.x, n.y, n.z, 0.0],
-        [plane.origin.x, plane.origin.y, plane.origin.z, 1.0],
-    ];
+    let m = plane_frame(plane);
     bodies
         .into_iter()
         .map(|body| {
@@ -22074,6 +22068,27 @@ fn named_extrude(plane: &Plane, region: &Region2, start: f64, end: f64, roles: c
             Ok(roles.tool(moved, Some(&body)))
         })
         .collect()
+}
+
+/// The frame of a plane: its axes and origin, as the placement that takes the XY plane onto it.
+fn plane_frame(plane: &Plane) -> Mat {
+    let n = plane.normal();
+    [
+        [plane.x.x, plane.x.y, plane.x.z, 0.0],
+        [plane.y.x, plane.y.y, plane.y.z, 0.0],
+        [n.x, n.y, n.z, 0.0],
+        [plane.origin.x, plane.origin.y, plane.origin.z, 1.0],
+    ]
+}
+
+/// The frame of the profile sketch that revolve or coil `f` turns, as `f` sees it when it is
+/// evaluated in `st`. `None` for a feature that turns no sketch, or while the sketch has no result.
+pub fn turned_profile_frame(doc: &Document, st: &ModelState, f: &Feature) -> Option<Mat> {
+    let (FeatureKind::Revolve { sketch, .. } | FeatureKind::SurfaceRevolve { sketch, .. } | FeatureKind::Coil { sketch: Some(sketch), .. }) = &f.kind
+    else {
+        return None;
+    };
+    constructor_profile_in_frame(doc, st.sketch(sketch.0)?, f).ok().map(|seen| plane_frame(&seen.plane))
 }
 
 /// How far a thin extrude's wall reaches either side of its curves: (inside, outside).
