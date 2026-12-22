@@ -383,13 +383,15 @@ fn refusals_name_the_recipe() {
     assert!(refused(joint(&face(), &[(v(0.0, 0.0, 0.0), v(1.0, 0.0, 0.0))]).unwrap_err()));
 }
 
-/// A hole as wide as a member's flat face (100 wide, 10 mm corners: 80) is refused by name; one
-/// just narrower is laid out (at a pitch and edge distances it fits).
+/// A hole as wide as a member's flat face (100 wide, 10 mm corners: 80) leaves that member
+/// without holes and the plate built, as before members were drilled; one just narrower gives it
+/// its holes (at a pitch and edge distances it fits).
 #[test]
-fn a_hole_as_wide_as_the_flat_is_refused() {
+fn a_hole_as_wide_as_the_flat_leaves_that_member_bare() {
     let at = |d0: f64| Settings { holes: Some(HoleSettings { d0, pitch: 100.0, edge: 50.0, end_clear: 50.0, ..HOLES }), ..PLAIN };
-    let e = layout(&k_joint(), &measured((-100.0, 0.0)), &at(80.0)).unwrap_err();
-    assert!(matches!(&e, Error::Refused(_)) && e.to_string().contains("a hole as wide as a member's flat face"), "{e}");
+    let l = layout(&k_joint(), &measured((-100.0, 0.0)), &at(80.0)).unwrap();
+    assert_eq!(l.bare, [0, 1, 2], "{l:?}");
+    assert!(l.holes.is_empty() && !l.plates.is_empty(), "{l:?}");
     let l = layout(&k_joint(), &measured((-100.0, 0.0)), &at(80.0 - 0.01)).unwrap();
     assert!(!l.holes.is_empty(), "{l:?}");
 }
