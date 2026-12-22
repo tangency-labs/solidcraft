@@ -617,10 +617,10 @@ fn placement_offset(
     if !fit_sheet {
         return Some(default);
     }
-    let room = d.view(dimension.view).and_then(|view| crate::drawing_view::sheet(d, view.sheet, cmd).ok()).and_then(|sheet| {
+    let room = d.view(dimension.view).and_then(|view| crate::drawing_view::paper(d, view.sheet, cmd).ok()).and_then(|sheet| {
         // Single linear dimensions also need to clear the title block.
         if matches!(dimension.kind, DimensionKind::Linear { .. }) {
-            Room::on(sheet, cmd).ok()
+            Room::on(&sheet, cmd).ok()
         } else {
             Some(Room { space: sheet.drawing_space().ok()?, block: None })
         }
