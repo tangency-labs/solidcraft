@@ -789,6 +789,7 @@ storage.set                       plugins: a plugin's own data in the design, no
 surface.chamfer                   tested in the engine: crates/engine/src/cmd/surface.rs (surface_chamfer_* tests); the trim, sewing and chamfer are existing kernel operations with their own cases
 surface.edit_face                 tested in the engine: crates/engine/src/cmd/edit_face_tests.rs and in solidcore: solidcore/crates/solidcore-ops/tests/face_cvs.rs; the offset field over the face's own net is kernel::nets::field_face
 surface.fillet                    tested in the engine: crates/engine/src/cmd/surface.rs (surface_fillet_* tests); the trim, sewing and fillet are existing kernel operations with their own cases
+surface.from_net                  crates/engine/src/cmd/net_edits_tests.rs and solidcore/crates/solidcore/tests/kernel_cases/surfaces/32924-from-net-*.json (rational quarter cylinder 100π, sphere octant with a pole 50π, a 64 × 64 bicubic, a net of no area refused)
 surface.loft.handles              read-only query of what the app draws to edit a surface loft's shape (crates/ui-egui/tests/scenarios/surface_loft_outline_click_unpicks.json); builds no body
 surface.midsurface                tested in the engine: crates/engine/tests/unit/schema/surface_midsurface_tests.rs and crates/engine/tests/unit/midsurface_samples_tests.rs (the pairing and sheets in crates/doc/src/midsurface.rs tests)
 surface.midsurface_analyze        read-only analysis, no geometry made: crates/engine/tests/unit/schema/surface_midsurface_tests.rs (the analysis in crates/doc/src/midsurface.rs tests)
@@ -908,6 +909,7 @@ view.tool.zoom                    the view: camera, layout, display
 view.toolbar_reset_all            toolbar preferences: crates/ui-egui/src/toolbar_custom.rs::reset_tests::engine_execute_resets_every_tab_without_a_dialog
 view.top                          the view: camera, layout, display
 view.visual_style                 the view: camera, layout, display
+view.wireframe                    display only: crates/ui-egui/src/keymap.rs::tests::wireframe_shortcut_restores_the_shaded_style
 view.zoom_mode                    the view: camera only: crates/ui-egui/src/nav_mode_tests.rs
 weld.create                       a weld record; its beads are built by the weld builders, graded in crates/feature-weld/src/weld_*_tests.rs, and shown apart from the model's bodies in crates/engine/src/tests.rs
 weld.delete                       removes a weld graphic record: crates/engine/src/tests.rs
