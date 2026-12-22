@@ -1,6 +1,7 @@
 //! B-rep recognition for the interval certificate of a finite screw thread.
 
 mod cell;
+mod cone_end;
 mod family;
 mod radial_end;
 mod round_end;
@@ -97,8 +98,8 @@ pub(crate) fn prepare_offset(
         if surface.kept_sweep().is_none() {
             if moves {
                 match surface.kind_with_nurb(k)? {
-                    SurfaceKind::Plane(_) => {}
-                    SurfaceKind::Cone(c) if c.canonical().semi_angle_deg == 0.0 => {}
+                    // a cone is one of the thread's ends or refused by the reach below
+                    SurfaceKind::Plane(_) | SurfaceKind::Cone(_) => {}
                     _ => {
                         if crate::surface::procedural_blend::exact::circle_round_torus(surface)?
                             .is_none()
@@ -422,7 +423,8 @@ impl CylinderWindow {
 /// A common periodic thread operation supplies its geometric reach, rather than
 /// interpreting the body's bounding sphere as a displacement. The class consists
 /// of two retained affine screw sections, their cylindrical lands, and
-/// two transverse end planes. Segmented land faces are grouped by their
+/// two transverse end planes, each reached directly, over a circular
+/// round or over a conical chamfer. Segmented land faces are grouped by their
 /// literal canonical radius; all their actual placement scales are enclosed.
 ///
 /// # Errors
@@ -515,6 +517,24 @@ pub fn thread_extension_reach(
         }
         round = Some((terminal.cap, terminal.members.into_iter().collect(), motion));
     }
+    let rise = Ivl::from(motion.pitch()) / Ivl::checked(TAU, TAU);
+    let mut cones: Vec<cone_end::ConeEnd> = Vec::new();
+    for &id in faces {
+        if cones.iter().any(|end| end.members.contains(&id))
+            || !face_edges(body, id)?.iter().any(|e| adjoining.contains(e))
+        {
+            continue;
+        }
+        cones.extend(cone_end::conical_end(
+            k,
+            body,
+            id,
+            faces,
+            replacements,
+            [origin, axis],
+            rise,
+        )?);
+    }
     let mut cylinders = Vec::new();
     let mut planes = Vec::new();
     let mut outside_planes = Vec::new();
@@ -527,6 +547,7 @@ pub fn thread_extension_reach(
         ) || round
             .as_ref()
             .is_some_and(|(_, members, _)| members.contains(&id))
+            || cones.iter().any(|end| end.members.contains(&id))
         {
             continue;
         }
@@ -572,7 +593,10 @@ pub fn thread_extension_reach(
                 {
                     return Ok(None);
                 }
-                if adjacent || round.as_ref().is_some_and(|(cap, _, _)| *cap == id) {
+                if adjacent
+                    || round.as_ref().is_some_and(|(cap, _, _)| *cap == id)
+                    || cones.iter().any(|end| end.cap == id)
+                {
                     planes.push((old, new));
                     cap_ids.push(id);
                 } else {
@@ -674,6 +698,15 @@ pub fn thread_extension_reach(
                 labels.insert(member, label + 2);
             }
         }
+        for end in cones.iter().filter(|end| end.cap == id) {
+            for &member in &end.members {
+                labels.insert(member, label + 2);
+            }
+        }
+    }
+    // A land leaning off the axis is only bounded between two end planes.
+    if window.is_some() && !cones.is_empty() {
+        return Ok(None);
     }
     for family in &families {
         let members: Vec<_> = family.members.iter().map(|wall| wall.0).collect();
@@ -746,7 +779,6 @@ pub fn thread_extension_reach(
         .map(|(_, r)| r.at(family).hi)
         .fold(upper.at(family).hi, f64::max);
 
-    let rise = Ivl::from(motion.pitch()) / Ivl::checked(TAU, TAU);
     // The cap translates linearly. The endpoint slabs enclose its full path.
     let radial_a = radial_end::fixed_radial_slab(
         k,
@@ -770,7 +802,7 @@ pub fn thread_extension_reach(
     let radial_travel = if radial_a.is_some() || radial_b.is_some() {
         // Plain runouts already use the ordinary continuation. Keep the
         // certified radial chart here for a rounded end that must stay attached.
-        if round.is_none() || window.is_some() {
+        if round.is_none() || window.is_some() || !cones.is_empty() {
             return Ok(None);
         }
         // Every point of a flank at fixed azimuth has the same axial
@@ -803,14 +835,18 @@ pub fn thread_extension_reach(
     };
     let ca = cap_height(old_cap_a.position(), cap_a.position(), radial_a)?;
     let cb = cap_height(old_cap_b.position(), cap_b.position(), radial_b)?;
-    let round_slab = |cap_id, plane: Ivl| {
-        round
+    let end_slab = |cap_id, plane: Ivl| -> Result<Ivl> {
+        let mut slab = round
             .as_ref()
             .filter(|(cap, _, _)| *cap == cap_id)
-            .map_or(plane, |(_, _, round)| plane.hull(round.slab()))
+            .map_or(plane, |(_, _, round)| plane.hull(round.slab()));
+        for end in cones.iter().filter(|end| end.cap == cap_id) {
+            slab = slab.hull(end.slab(radii)?);
+        }
+        Ok(slab)
     };
-    let left = round_slab(cap_a_id, ca);
-    let right = round_slab(cap_b_id, cb);
+    let left = end_slab(cap_a_id, ca)?;
+    let right = end_slab(cap_b_id, cb)?;
     let caps = if left.hi < right.lo || right.hi < left.lo {
         left.hull(right)
     } else {
@@ -858,6 +894,15 @@ pub fn thread_extension_reach(
             reach = reach.max(axial);
             round_turns = round_turns.max(angular);
         }
+        for end in &cones {
+            let wobble = groups
+                .iter()
+                .map(|group| group.radius_by_angle)
+                .fold(0.0, f64::max);
+            let (along, angular) = end.crossing_travel(flank, radii, wobble, rise, pad)?;
+            reach = reach.max(along);
+            round_turns = round_turns.max(angular);
+        }
         for group in &groups {
             let radius = group.radius;
             let (root, rate, azimuth) = flank.inverse(domain, radius, family)?.follow_cylinder(
@@ -885,6 +930,15 @@ pub fn thread_extension_reach(
                 )?);
             }
         }
+    }
+    for end in &cones {
+        for (cap_id, old, plane) in [(cap_a_id, old_cap_a, cap_a), (cap_b_id, old_cap_b, cap_b)] {
+            if end.cap == cap_id {
+                let planes = [old.position(), plane.position()];
+                reach = reach.max(end.rim_travel(planes, [origin, axis], rise)?);
+            }
+        }
+        displacement = displacement.max(end.displacement());
     }
     // The caps must cover the entire radial disk. Invert the literal
     // placement's Gram matrix; no orthonormality assumption discards its stored

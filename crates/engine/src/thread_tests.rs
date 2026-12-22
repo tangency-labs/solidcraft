@@ -3721,6 +3721,175 @@ fn the_rounded_thread_meets_the_offset_sleeve_cap_on_its_contact_circle() {
 }
 
 #[cfg(feature = "solidcore")]
+/// The volume of an ISO metric threaded rod from z = 0 to `height`, its top edge chamfered at 45°
+/// by `chamfer`, after every face but the bottom moves outwards by `moved`.
+///
+/// Every slice across a screw is the same figure turned, so at the radius r the ridge fills the
+/// share 2 w(r) / P of the circle at every height, w its half width along the axis, and the volume
+/// is the integral of 2 pi r top(r) over the core and of 2 pi r top(r) 2 w(r) / P over the ridge.
+/// Before the move w = P/16 + (R - r) / sqrt(3). The upper flank is then
+/// (r e(phi), w(r) + p phi), p = P / (2 pi), with the normal (r / sqrt(3), -p, r) / D along the
+/// radius, the turn and the axis, D^2 = 4 r^2 / 3 + p^2. The point it moves to lies at the radius
+/// hypot(a, b), a = r + moved r / (sqrt(3) D), b = -moved p / D, turned by atan2(b, a); brought
+/// back along the screw to the turn 0 its height is w(r) + moved r / D - p atan2(b, a).
+/// The lands and the flat top move by `moved`, the chamfer's cone by sqrt(2) `moved` on the axis.
+fn moved_chamfered_thread_volume((major, pitch): (f64, f64), height: f64, chamfer: f64, moved: f64) -> f64 {
+    let slope = 3.0f64.sqrt().recip();
+    let root = major - 5.0 / 8.0 * pitch * 3.0f64.sqrt() / 2.0;
+    let per_turn = pitch / (2.0 * PI);
+    // The moved flank's radius and half width from the radius it started at.
+    let flank = |r: f64| {
+        let d = (4.0 / 3.0 * r * r + per_turn * per_turn).sqrt();
+        let (a, b) = (r + moved * slope * r / d, -moved * per_turn / d);
+        (a.det_hypot(b), pitch / 16.0 + (major - r) * slope + moved * r / d - per_turn * b.det_atan2(a))
+    };
+    let half_width = |r: f64| {
+        let (mut lo, mut hi) = (root - 1.0, major + 1.0);
+        for _ in 0..60 {
+            let mid = f64::midpoint(lo, hi);
+            if flank(mid).0 < r { lo = mid } else { hi = mid }
+        }
+        flank(f64::midpoint(lo, hi)).1
+    };
+    let flat = height + moved;
+    let cone = |r: f64| height + moved * 2.0f64.sqrt() + major - chamfer - r;
+    let rim = cone(0.0) - flat;
+    let shell = |r: f64| 2.0 * PI * r * flat.min(cone(r));
+    // Simpson's rule on each side of the chamfer's rim, where the integrand has its corner.
+    let simpson = |f: &dyn Fn(f64) -> f64, from: f64, to: f64| {
+        let step = (to - from) / 200.0;
+        let weight = |i: i32| match i {
+            0 | 200 => 1.0,
+            i if i % 2 == 1 => 4.0,
+            _ => 2.0,
+        };
+        step / 3.0 * (0..=200).map(|i| weight(i) * f(from + step * f64::from(i))).sum::<f64>()
+    };
+    let integral = |f: &dyn Fn(f64) -> f64, from: f64, to: f64| {
+        let split = rim.clamp(from, to);
+        simpson(f, from, split) + simpson(f, split, to)
+    };
+    let (inner, outer) = (root + moved, major + moved);
+    integral(&shell, 0.0, inner) + integral(&|r| shell(r) * 2.0 * half_width(r) / pitch, inner, outer)
+}
+
+#[cfg(feature = "solidcore")]
+/// The names of the faces the thread, its chamfer and its end at `top` left on `body`.
+fn chamfered_thread_faces(s: &Session, body: &str, major: f64, top: f64) -> Vec<String> {
+    let state = s.model.state();
+    let body = state.body(body).unwrap();
+    let names = solidcraft_doc::naming::face_names(body);
+    let record = body.body.record();
+    let picked = record.faces.iter().zip(names.iter()).filter(|(face, _)| match &face.surface {
+        Surface::Plane { origin, .. } => (origin[2] - top).abs() < 1e-6,
+        Surface::Cylinder { radius, .. } => *radius < major + 1e-6,
+        Surface::Cone { .. } | Surface::Sweep { .. } => true,
+        _ => false,
+    });
+    picked.map(|(_, name)| name.clone()).collect()
+}
+
+#[cfg(feature = "solidcore")]
+/// Offset every face of a blind threaded hole whose thread ends in a chamfer `chamfer` deep, cut by
+/// an M12 rod 10 mm long, and compare the sleeve with its closed-form volume, reopened too.
+fn check_chamfered_hole_offset(chamfer: f64, distance: f64) {
+    let mut s = chamfered_threaded_hole(chamfer);
+    let blank = PI * 100.0 * 12.0;
+    let hole = |moved: f64| moved_chamfered_thread_volume((6.0, 1.75), 10.0, chamfer, moved);
+    let before = exact_volume(&s, "Sleeve");
+    assert!((before - (blank - hole(0.0))).abs() <= 1e-6 * before, "{before}, {} expected", blank - hole(0.0));
+
+    // The sleeve grows into the hole, so the hole's own faces move the other way.
+    check_chamfered_offset(&mut s, "Sleeve", distance, blank - hole(-distance));
+}
+
+#[cfg(feature = "solidcore")]
+/// Offset the thread, the chamfer and the end at z = 10 of `body` and compare its volume, reopened too.
+fn check_chamfered_offset(s: &mut Session, body: &str, distance: f64, expected: f64) {
+    let faces = chamfered_thread_faces(s, body, 6.0, 10.0);
+    run(s, "solid.offset_face", json!({"body": body, "faces": faces, "distance": distance.to_string()}));
+    let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    for (stage, session) in [("offset", &*s), ("reopened", &reopened)] {
+        let errors: Vec<_> = session.model.results.iter().filter_map(|r| r.error.as_ref()).collect();
+        assert!(errors.is_empty(), "{stage}: {errors:?}");
+        let validity = session.model.state().body(body).unwrap().body.validity();
+        assert!(validity.is_empty(), "{stage}: {validity:?}");
+        let after = exact_volume(session, body);
+        assert!((after - expected).abs() <= 1e-6 * expected, "{stage}: {after}, {expected} expected");
+    }
+}
+
+#[cfg(feature = "solidcore")]
+/// An M12 rod 10 mm long, threaded along its whole length, its top edge chamfered.
+fn chamfered_threaded_rod(chamfer: f64) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 6, "height": 10, "body_name": "Rod"}));
+    run(&mut s, "solid.chamfer", json!({"body": "Rod", "edges": [[6, 0, 10]], "distance": chamfer}));
+    run(&mut s, "solid.thread", json!({"face": [6, 0, 5], "designation": "M12", "modeled": true}));
+    s
+}
+
+#[cfg(feature = "solidcore")]
+/// A sleeve of radius 10 and height 12 with a blind hole cut by that rod, 10 deep.
+fn chamfered_threaded_hole(chamfer: f64) -> Session {
+    let mut s = chamfered_threaded_rod(chamfer);
+    run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 12, "body_name": "Sleeve"}));
+    run(&mut s, "solid.combine", json!({"target": "Sleeve", "tools": ["Rod"], "operation": "cut"}));
+    s
+}
+
+/// #16866: every face of a threaded hole moved into it, its thread ending on a chamfer deeper than
+/// the thread, was refused because how far the flanks run on to the chamfer had no bound.
+#[cfg(feature = "solidcore")]
+#[test]
+fn a_chamfered_threaded_hole_offsets_inwards_to_its_exact_volume() {
+    check_chamfered_hole_offset(1.25, 0.1);
+}
+
+#[cfg(feature = "solidcore")]
+#[test]
+fn a_chamfered_threaded_hole_offsets_outwards_to_its_exact_volume() {
+    check_chamfered_hole_offset(1.25, -0.1);
+}
+
+/// With this chamfer a flank's end on it passes the seam of the thread's root cylinder on the way.
+#[cfg(feature = "solidcore")]
+#[test]
+fn a_chamfered_threaded_hole_offsets_outwards_past_a_seam_to_its_exact_volume() {
+    check_chamfered_hole_offset(1.15, -0.1);
+}
+
+#[cfg(feature = "solidcore")]
+#[test]
+fn a_chamfered_threaded_rod_offsets_inwards_to_its_exact_volume() {
+    let mut s = chamfered_threaded_rod(1.25);
+    check_chamfered_offset(&mut s, "Rod", -0.1, moved_chamfered_thread_volume((6.0, 1.75), 10.0, 1.25, -0.1));
+}
+
+/// A chamfer shallower than the thread: the crests end on the cone, the roots on the flat end.
+#[cfg(feature = "solidcore")]
+#[test]
+fn a_chamfered_threaded_hole_ending_on_its_cone_and_its_floor_offsets_to_its_exact_volume() {
+    check_chamfered_hole_offset(0.5, 0.1);
+}
+
+/// The report's own 0.3 mm (#16866). The hole's groove is P/8 wide at its bottom; moving that land
+/// and both flanks by d narrows it by 2 d / sqrt(3), so it closes at d = sqrt(3) P / 16 = 0.1894 mm
+/// but for the helix's lead, which takes 0.0002 mm off. The refusal gives that distance.
+#[cfg(feature = "solidcore")]
+#[test]
+fn a_chamfered_threaded_hole_offset_past_its_groove_names_the_largest_distance() {
+    let mut s = chamfered_threaded_hole(1.25);
+    let faces = chamfered_thread_faces(&s, "Sleeve", 6.0, 10.0);
+    let before = exact_volume(&s, "Sleeve");
+    let error = s.execute("solid.offset_face", &json!({"body": "Sleeve", "faces": faces, "distance": "0.3"})).unwrap_err().to_string();
+    assert!(error.contains("would close a thread land"), "{error}");
+    let limit: f64 = error.split("magnitude below ").nth(1).and_then(|rest| rest.split(' ').next()).unwrap().parse().unwrap();
+    assert!((limit - 3.0f64.sqrt() * 1.75 / 16.0).abs() < 1e-3, "{error}");
+    assert!((exact_volume(&s, "Sleeve") - before).abs() <= 1e-9 * before, "a refused offset leaves the sleeve as it was");
+}
+
+#[cfg(feature = "solidcore")]
 /// Offset Face moves a modelled thread's flank where the pieces of the thread's root cylinder have
 /// axes a few roundings apart, instead of refusing it for "no certified bound" (#30105): on an M16
 /// rod along Z, and on an M10 rod turned off the world axes, whose volume is the Z rod's.
