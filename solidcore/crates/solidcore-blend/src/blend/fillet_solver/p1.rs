@@ -3961,6 +3961,7 @@ pub fn test_manifold_tangent_rollover(
     e: EdgeId,
     tangency_tol_rad: f64,
 ) -> Result<(bool, bool)> {
+    k.work_counters.add_tangent_rollover_test();
     let test_param = edge::interval(b, e)?.evaluate(0.34);
     test_manifold_tangent_rollover_at(k, b, e, test_param, tangency_tol_rad)
 }

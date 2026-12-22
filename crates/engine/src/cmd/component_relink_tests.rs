@@ -1716,6 +1716,63 @@ fn linked_part_with_large_float_design_metadata_saves_and_reopens_in_assembly() 
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// What a PDM keeps in a design goes with it (#35307). Its key under `document.metadata` reaches
+/// the component that links the design, follows the design through Update Links, and stays
+/// through Save As and through Package with and without history. Its `storage@0.1` files stay with
+/// the design that holds them: an assembly's own files are kept by Save As and Package with
+/// history, Package without history leaves them out and says so, and a linked design's files
+/// stay in that design's file rather than reaching the assembly.
+#[test]
+fn pdm_keys_and_plugin_files_go_with_the_design_through_insert_save_as_and_package() {
+    const KEY: &str = "com.example.pdm";
+    const FILE: &str = "example-pdm/item.json";
+    let dir = folder("pdm-keys");
+    let part_path = dir.join("part.sc");
+    let mut part = numbered_part(&part_path, json!({KEY: {"item": "P-1"}}));
+    part.doc_mut().plugin_data.insert(FILE.into(), br#"{"item":"P-1"}"#.as_slice().into());
+    run(&mut part, "file.save", json!({}));
+
+    let mut s = Session::default();
+    let c = run(&mut s, "component.insert_design", json!({"path": part_path}))["component"].as_u64().unwrap();
+    let key_of = |s: &Session| s.doc.components.iter().find(|comp| comp.id == c).and_then(|comp| comp.metadata.get(KEY).cloned());
+    assert_eq!(key_of(&s), Some(json!({"item": "P-1"})));
+    assert!(s.doc.plugin_data.is_empty(), "the part's plugin files stay in the part's file");
+
+    run(&mut part, "document.metadata.set", json!({"values": {KEY: {"item": "P-2"}}}));
+    run(&mut part, "file.save", json!({}));
+    run(&mut s, "component.update_links", json!({}));
+    assert_eq!(key_of(&s), Some(json!({"item": "P-2"})), "Update Links refreshes the key");
+
+    run(&mut s, "document.metadata.set", json!({"values": {KEY: {"item": "A-1"}}}));
+    s.doc_mut().plugin_data.insert(FILE.into(), br#"{"item":"A-1"}"#.as_slice().into());
+    run(&mut s, "file.save", json!({"path": dir.join("assembly.sc")}));
+    let check = |path: &Path, plugin_files: bool| {
+        let mut opened = Session::default();
+        run(&mut opened, "doc.open", json!({"path": path}));
+        let name = path.display();
+        assert_eq!(opened.doc.metadata.get(KEY), Some(&json!({"item": "A-1"})), "{name}");
+        let parts: Vec<_> = opened.doc.components.iter().filter_map(|comp| comp.metadata.get(KEY)).collect();
+        assert_eq!(parts, [&json!({"item": "P-2"})], "{name}: the component keeps the part's key");
+        let stored = opened.doc.plugin_data.get(FILE).map(|bytes| bytes.as_bytes().to_vec());
+        assert_eq!(stored, plugin_files.then(|| br#"{"item":"A-1"}"#.to_vec()), "{name}");
+    };
+
+    let copy = dir.join("assembly copy.sc");
+    run(&mut s, "file.save_as", json!({"path": copy}));
+    check(&copy, true);
+
+    let packaged = dir.join("packaged.sc");
+    run(&mut s, "file.package", json!({"path": packaged}));
+    check(&packaged, true);
+
+    let flat = dir.join("flat.sc");
+    let reply = run(&mut s, "file.package", json!({"path": flat, "keep_history": false}));
+    let said = reply["left_out"].to_string();
+    assert!(said.contains("plugin data (example-pdm)"), "{reply}");
+    check(&flat, false);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[test]
 fn relink_repairs_a_moved_source_for_every_instance_in_one_undo_step() {
     let dir = folder("moved");
