@@ -31977,7 +31977,11 @@ mod pinched_floor {
     /// `turn_deg` more. Blended `how` on the two top rims, the left end arc and the post's foot
     /// (the piece through `(15, 0, 10)` only, as a pick without its tangent chain takes it):
     /// the volume and the face count, or the refusal.
-    fn post_after_second_union(s: f64, turn_deg: f64, how: PostBlend) -> Result<(f64, usize), String> {
+    fn post_after_second_union(
+        s: f64,
+        turn_deg: f64,
+        how: PostBlend,
+    ) -> Result<(f64, usize), String> {
         use solidcore_ops::boolean::union_all;
         let turned = |c: Body, x: f64, deg: f64| {
             let (sn, cs) = deg.to_radians().sin_cos();
@@ -31992,19 +31996,44 @@ mod pinched_floor {
             c
         };
         let bar = make_box([-25.0 * s, -10.0 * s, 0.0], [50.0 * s, 20.0 * s, 10.0 * s]).unwrap();
-        let left = turned(make_cylinder([-25.0 * s, 0.0, 0.0], 10.0 * s, 10.0 * s).unwrap(), -25.0 * s, APP_SEAM_DEG);
-        let right = turned(make_cylinder([25.0 * s, 0.0, 0.0], 10.0 * s, 10.0 * s).unwrap(), 25.0 * s, APP_SEAM_DEG);
-        let post = turned(make_cylinder([25.0 * s, 0.0, 0.0], 10.0 * s, 20.0 * s).unwrap(), 25.0 * s, APP_SEAM_DEG + turn_deg);
+        let left = turned(
+            make_cylinder([-25.0 * s, 0.0, 0.0], 10.0 * s, 10.0 * s).unwrap(),
+            -25.0 * s,
+            APP_SEAM_DEG,
+        );
+        let right = turned(
+            make_cylinder([25.0 * s, 0.0, 0.0], 10.0 * s, 10.0 * s).unwrap(),
+            25.0 * s,
+            APP_SEAM_DEG,
+        );
+        let post = turned(
+            make_cylinder([25.0 * s, 0.0, 0.0], 10.0 * s, 20.0 * s).unwrap(),
+            25.0 * s,
+            APP_SEAM_DEG + turn_deg,
+        );
         let bar = union_all(vec![bar, left, right]).unwrap();
         let b = union_all(vec![bar, post]).unwrap();
-        let edges = [[0.0, -10.0, 10.0], [0.0, 10.0, 10.0], [-35.0, 0.0, 10.0], [15.0, 0.0, 10.0]]
-            .map(|p| edge_at(&b, p.map(|c| c * s)));
+        let edges = [
+            [0.0, -10.0, 10.0],
+            [0.0, 10.0, 10.0],
+            [-35.0, 0.0, 10.0],
+            [15.0, 0.0, 10.0],
+        ]
+        .map(|p| edge_at(&b, p.map(|c| c * s)));
         let built = match how {
-            PostBlend::Chamfer(d) => blend(&b, Blend::Chamfer, &edges, &[d * s], &[], Corners::Filled).map(|_| ()),
-            PostBlend::Round(r) => blend(&b, Blend::Round, &edges, &[r * s], &[], Corners::Filled).map(|_| ()),
-            PostBlend::ChamferSides(d, e) => {
-                chamfer_sides_facing(&b, &edges, d * s, ChamferSecond::Distance(e * s), [0.0, 0.0, 1.0])
+            PostBlend::Chamfer(d) => {
+                blend(&b, Blend::Chamfer, &edges, &[d * s], &[], Corners::Filled).map(|_| ())
             }
+            PostBlend::Round(r) => {
+                blend(&b, Blend::Round, &edges, &[r * s], &[], Corners::Filled).map(|_| ())
+            }
+            PostBlend::ChamferSides(d, e) => chamfer_sides_facing(
+                &b,
+                &edges,
+                d * s,
+                ChamferSecond::Distance(e * s),
+                [0.0, 0.0, 1.0],
+            ),
         };
         built.map_err(|e| format!("{e}"))?;
         let report = b.check(CheckLevel::All).unwrap();
@@ -32032,10 +32061,14 @@ mod pinched_floor {
         for s in [1.0, 1.0 / 50.0] {
             let reference = post_after_second_union(s, 0.0, how)
                 .unwrap_or_else(|e| panic!("{how:?} at scale {s}, unturned: {e}"));
-            for turn in [37.0, 55.0, 60.0, 70.0, 80.0, 90.0, 180.0, 200.0, 210.0, 230.0, -90.0] {
+            for turn in [
+                37.0, 55.0, 60.0, 70.0, 80.0, 90.0, 180.0, 200.0, 210.0, 230.0, -90.0,
+            ] {
                 match post_after_second_union(s, turn, how) {
                     Ok((v, faces)) if rel(v, reference.0) < 1e-6 && faces == reference.1 => {}
-                    got => wrong.push(format!("scale {s} turn {turn}: {got:?}, unturned {reference:?}")),
+                    got => wrong.push(format!(
+                        "scale {s} turn {turn}: {got:?}, unturned {reference:?}"
+                    )),
                 }
             }
         }
