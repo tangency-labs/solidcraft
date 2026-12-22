@@ -649,7 +649,8 @@ pub fn offset_screw_support(
 /// turn orientation, which the face's chart may reverse.
 ///
 /// # Errors
-/// Refuses a non-affine screw profile and a singular face chart.
+/// Refuses a non-affine screw profile, a singular face chart, and a distance that is not finite
+/// or takes the source's own past the finite numbers.
 pub fn moved_screw_source(
     definition: &ProceduralSweep,
     distance: f64,
@@ -662,6 +663,9 @@ pub fn moved_screw_source(
         return Err(bad("a screw offset needs a nonsingular face chart"));
     }
     source.distance += distance * b.signum() * d.signum() * if swapped { -1.0 } else { 1.0 };
+    if !source.distance.is_finite() {
+        return Err(bad("a screw offset needs a finite distance"));
+    }
     Ok(source)
 }
 
