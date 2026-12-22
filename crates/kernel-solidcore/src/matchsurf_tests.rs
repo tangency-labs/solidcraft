@@ -805,6 +805,32 @@ fn a_corner_cut_reads_the_kept_side_whole() {
     assert!(runs.carried.len() == 1 && runs.carried[0].leaves_kept && !runs.kept_side_rebuilt);
 }
 
+/// A hole whose edge lies along the kept side, within the band a side's edges are read in (a
+/// thousandth of the side's 20 mm, 0.02 mm), is a hole still: the bite plate with a square hole
+/// x 0.01..4, y 8..12, whose edge x = 0.01 is in that band. 0.69.0 refused the match (the side's
+/// edges "do not run on"); read as part of the outer boundary, the hole would be left out of
+/// the cut. Only the outer loop's edges are the kept side's, so the hole is carried with the
+/// bite: the 25 × 20 rectangle less both, 500 − 16 − 3.99·4 = 468.04 mm² (cut lines 8 + 15.98
+/// long, each within `tol`), 6 + 4 = 10 edges in two loops.
+#[test]
+fn a_match_keeps_a_hole_along_the_kept_side_with_a_corner_cut() {
+    let (target, picks, pick) = coplanar_target();
+    let holed = polygon_plate(&BITE, vec![rect(0.01, 8.0, 4.0, 12.0)]);
+    let r = holed.record();
+    let original = Patch::of(r, 0).unwrap();
+    let near = Side::ALL.into_iter().find(|s| (original.at(*s, 0.5).unwrap().x - 20.0).abs() < 1e-9).unwrap();
+    let tol = holed.size() * 1e-6 + 1e-9;
+    let (all, outer) = (side_pool(r, 0, &original, near.opposite(), tol).unwrap(), outer_side_pool(r, 0, &original, near.opposite(), tol).unwrap());
+    assert_eq!((all.len(), outer.len()), (2, 1), "the hole's edge x = 0.01 lies in the band; the outer loop's x = 0 alone is the kept side's");
+    let made = match_surface(&holed, &pick, &target, &picks, Continuity::G1).unwrap();
+    let tol = crate::smlib_sweeps::curve_tolerance(&made);
+    let area = the_area(&made);
+    println!("bite and a hole along the kept side: area {area} (want 468.04)");
+    assert!((area - 468.04).abs() <= 23.98 * tol + 1e-9 * 468.04, "area {area}");
+    assert_eq!(made.edge_count(), 10);
+    assert_eq!(loop_points(&made, 1).len(), 2, "the outer loop with its bite, and the hole");
+}
+
 /// A notch in the kept side x = 0 (y 8..12, 4 deep) breaks that side's edges in two, and 0.69.0
 /// refused the match ("the face's edges along that boundary do not run on from one another").
 /// Its run starts and ends on the kept side, so it is carried: the kept side is read whole, the
