@@ -154,7 +154,8 @@ fn flat_wall(sheet: &Brep, face: usize) -> Result<Brep> {
     })?
     .map_err(|e| match e {
         Error::Unsupported(_) => Error::Unsupported(NOT_A_FLAT_WALL),
-        e => e,
+        e if e.is_cancelled() || matches!(e, Error::OutOfFuel { .. } | Error::Internal(_)) => e,
+        _ => Error::Unsupported(NOT_A_SPLINE_AGAIN),
     })?
     .ok_or(Error::Exception)?;
     Ok(Body::new(wall).to_record()?.0)
@@ -172,6 +173,9 @@ const NOT_A_WALL: &str = "a loft wall that is not one untrimmed spline face";
 
 /// The refusal of a flat face whose edges do not bound one spline surface.
 const NOT_A_FLAT_WALL: &str = "a flat loft wall that does not have three or four edges";
+
+/// The refusal of a flat wall the kernel fails to make a spline surface.
+const NOT_A_SPLINE_AGAIN: &str = "a flat loft wall that could not be made a spline surface to cut";
 
 /// The refusal of a section that is no line of a wall.
 const NOT_ALONG: &str = "a section that does not lie on a loft wall along one line of its surface";
