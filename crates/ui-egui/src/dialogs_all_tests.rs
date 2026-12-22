@@ -4604,13 +4604,13 @@ fn align_from_a_clicked_top_face_keeps_that_face_and_turns_the_extruder_over() {
     assert!(matches!(d.kind, Kind::Align { components: true, .. }), "the From pick turns Object Type to Components");
     h.step(&json!({"click": {"world": [65.0, 5.0, 10.0]}})).unwrap();
     let (cmd, p) = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap().remove(0);
-    assert_eq!((cmd, &p["paths"]), ("occurrence.align", &json!([[head, ext]])), "{p}");
+    assert_eq!((cmd.as_str(), &p["paths"]), ("occurrence.align", &json!([[head, ext]])), "{p}");
     assert!((p["from_face"][2].as_f64().unwrap() - 20.0).abs() < 1e-6, "from the Nozzle's top: {p}");
     h.app.run(&cmd, p).unwrap();
     let st = crate::open_meshing::session_world(&h.app.session);
     let z = |name: &str| {
         let b = st.body(name).unwrap().mesh().bounds();
-        (b[0].z, b[1].z)
+        (b.min.z, b.max.z)
     };
     let (lo, hi) = z(&nozzle);
     assert!((lo - 10.0).abs() < 1e-6 && (hi - 30.0).abs() < 1e-6, "the Nozzle turned over onto the Loose top: {lo}..{hi}");
