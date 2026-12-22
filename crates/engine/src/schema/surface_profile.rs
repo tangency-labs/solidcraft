@@ -123,8 +123,8 @@ pub struct SurfaceRevolveParams {
     /// Split `angle` evenly either side of the sketch. Default: false.
     #[serde(default)]
     pub symmetric: Option<bool>,
-    /// `symmetric` is the same as `symmetric: true`. The command refuses every other value,
-    /// `null` aside, whatever the parameter check.
+    /// `symmetric` is the same as `symmetric: true`, `positive` the same as leaving it out. The
+    /// command refuses every other value, `null` aside, whatever the parameter check.
     #[serde(default)]
     pub direction: Option<RevolveDirection>,
     /// Each face faces the side Surface Extrude's would: the curve's direction crossed with the

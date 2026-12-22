@@ -1499,7 +1499,7 @@ fn revolve_wrong_typed_keys_are_reported() {
         let mut strict = revolve_rig(ParamCheck::Strict);
         assert!(strict.execute("solid.revolve", &p).is_err(), "{p}");
     }
-    // An angle of the wrong kind, or a direction other than symmetric, is refused by the handler
+    // An angle of the wrong kind, or a direction it does not know, is refused by the handler
     // too, never read as left out.
     for (key, value) in [("angle", json!(true)), ("angle2", json!([])), ("direction", json!("negative")), ("direction", json!(true))] {
         let p = json!({"axis": "y", "angle": 30, key: value});

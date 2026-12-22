@@ -2401,16 +2401,16 @@ impl JsonSchema for RevolveAxis {
     }
 }
 
-/// Revolve's `direction`: only `symmetric` (any case, not trimmed); the command refuses every
-/// other value, `null` aside, whatever the parameter check.
+/// Revolve's `direction`: `symmetric` or `positive` (any case, not trimmed); the command reads
+/// which from the text, and refuses every other value, `null` aside, whatever the parameter check.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RevolveDirection;
 
 impl<'de> Deserialize<'de> for RevolveDirection {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         match Value::deserialize(d)? {
-            Value::String(s) if s.eq_ignore_ascii_case("symmetric") => Ok(RevolveDirection),
-            _ => Err(D::Error::custom("must be symmetric")),
+            Value::String(s) if s.eq_ignore_ascii_case("symmetric") || s.eq_ignore_ascii_case("positive") => Ok(RevolveDirection),
+            _ => Err(D::Error::custom("must be symmetric or positive")),
         }
     }
 }
@@ -2421,8 +2421,8 @@ impl JsonSchema for RevolveDirection {
     }
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
         enum_schema(
-            &["symmetric"],
-            "symmetric: the angle is split either side of the sketch plane, whichever way the axis points. The same as `symmetric: true`. Matching ignores case.",
+            &["symmetric", "positive"],
+            "symmetric: the angle is split either side of the sketch plane, whichever way the axis points. The same as `symmetric: true`. positive: the angle turns one way, the same as no direction. Matching ignores case.",
         )
     }
 }

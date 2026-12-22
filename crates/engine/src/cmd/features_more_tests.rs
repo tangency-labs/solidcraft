@@ -417,11 +417,11 @@ fn a_fixed_face_revolve_from_the_top_level_cuts_the_picked_faces_body() {
     assert!((body_volume(&s, "Base") - 2000.0).abs() < 1e-6);
 }
 
-/// A revolve's `direction` is `symmetric`, in any case, or nothing (#33324). With the parameter
-/// check off, any other text or a number is refused by name and adds no feature. `symmetric`
-/// splits the angle; `null` and no `direction` turn one way.
+/// A revolve's `direction` is `symmetric` or `positive`, in any case, or nothing (#33324). With
+/// the parameter check off, any other text or a number is refused by name and adds no feature.
+/// `symmetric` splits the angle; `positive`, `null` and no `direction` turn one way.
 #[test]
-fn a_revolve_refuses_a_direction_other_than_symmetric() {
+fn a_revolve_refuses_a_direction_it_does_not_know() {
     let mut s = Session { param_check: crate::schema::ParamCheck::Off, ..Default::default() };
     run(&mut s, "sketch.create", json!({"plane": "XY"}));
     run(&mut s, "sketch.rectangle.two_point", json!({"p0": [10, 0], "p1": [20, 10]}));
@@ -433,10 +433,17 @@ fn a_revolve_refuses_a_direction_other_than_symmetric() {
             p["direction"] = direction;
             let features = s.doc.features.len();
             let refused = s.execute(cmd, &p).unwrap_err().to_string();
-            assert!(refused.contains(shown) && refused.contains("only symmetric"), "{cmd}: {refused}");
+            assert!(refused.contains(shown) && refused.contains("symmetric or positive"), "{cmd}: {refused}");
             assert_eq!(s.doc.features.len(), features, "{cmd}");
         }
-        for (direction, want) in [(Some(json!("symmetric")), true), (Some(json!("SYMMETRIC")), true), (Some(Value::Null), false), (None, false)] {
+        for (direction, want) in [
+            (Some(json!("symmetric")), true),
+            (Some(json!("SYMMETRIC")), true),
+            (Some(json!("positive")), false),
+            (Some(json!("Positive")), false),
+            (Some(Value::Null), false),
+            (None, false),
+        ] {
             let mut t = s.scratch();
             t.param_check = crate::schema::ParamCheck::Off;
             let mut p = base.clone();

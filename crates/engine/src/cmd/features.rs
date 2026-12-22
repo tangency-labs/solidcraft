@@ -2811,17 +2811,19 @@ fn revolve(s: &mut Session, p: &Value) -> Result<Value> {
     super::extrude_component::construct(s, p, "solid.revolve", revolve_body)
 }
 
-/// Whether a revolve's `direction` splits the angle: `symmetric`, in any case. No `direction`,
-/// or `null`, is false (`symmetric: true` may still split it). Every other text, and any value
-/// that is not text, is refused whatever the parameter check, as `solid.extrude` refuses a
-/// direction text it does not know.
+/// Whether a revolve's `direction` splits the angle: `symmetric`, in any case. `positive`, in
+/// any case, is the one way a revolve turns anyway, so it is false, as no `direction` or `null`
+/// is (`symmetric: true` may still split the angle). Every other text, and any value that is not
+/// text, is refused whatever the parameter check, as `solid.extrude` refuses a direction text it
+/// does not know.
 pub(super) fn revolve_direction_symmetric(p: &Value, cmd: &str) -> Result<bool> {
     match p.get("direction") {
         None | Some(Value::Null) => Ok(false),
         Some(Value::String(d)) if d.eq_ignore_ascii_case("symmetric") => Ok(true),
+        Some(Value::String(d)) if d.eq_ignore_ascii_case("positive") => Ok(false),
         Some(other) => {
             let shown = other.as_str().map_or_else(|| other.to_string(), str::to_string);
-            Err(bad(cmd, format!("unknown direction `{shown}`: a revolve takes only symmetric")))
+            Err(bad(cmd, format!("unknown direction `{shown}`: a revolve takes symmetric or positive")))
         }
     }
 }
