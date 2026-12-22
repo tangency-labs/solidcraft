@@ -519,6 +519,26 @@ impl FilletLaw {
                 ends[0].max(ends[1]).min(1.0 + run_on),
             )
         };
+        // A smooth radius station can still have different second derivatives
+        // on its two sides. A single quintic fitted across it can exhaust the
+        // halving budget and leave the law on the curve's native parameter.
+        // Split at the inverse images of the law's knots, including the run-on.
+        let mut stations = Vec::new();
+        if let FilletLawKind::BSpline { law_curve, .. } = &self.kind {
+            let (knots, _) = law_curve.knots(None)?;
+            let domain = law_curve.natural_interval();
+            for knot in knots {
+                if knot <= domain.min() || knot >= domain.max() {
+                    continue;
+                }
+                let u = t_of((knot - self.edge_map.min()) / self.edge_map.length());
+                let share = share_of(map.inverse(u));
+                if (lo..=hi).contains(&share) {
+                    cuts.push(share);
+                    stations.push((share, knot, law_curve));
+                }
+            }
+        }
         cuts.extend([lo, 0.0, 1.0, hi]);
         cuts.retain(|x| x.is_finite() && (lo..=hi).contains(x));
         cuts.sort_by(f64::total_cmp);
@@ -530,7 +550,23 @@ impl FilletLaw {
             let t_side = if reverse { !from_left } else { from_left };
             let [u, du, ddu] = map.values_side(t, t_side);
             // (the law's flag, as the curve's, picks the span above a knot when set)
-            let [r, ru, ruu] = law.evaluate_side(u, interval, reverse, !from_left)?;
+            // Evaluate at the original knot exactly. Rounding through the
+            // inverse map and back can put both evaluations on the same side.
+            let station = stations
+                .binary_search_by(|(s, _, _)| s.total_cmp(&share))
+                .ok()
+                .and_then(|i| stations.get(i));
+            let [r, ru, ruu] = if let Some(&(_, knot, law_curve)) = station {
+                super::law_values(
+                    law_curve,
+                    knot,
+                    length / self.edge_map.length(),
+                    reverse,
+                    !from_left,
+                )?
+            } else {
+                law.evaluate_side(u, interval, reverse, !from_left)?
+            };
             let (rt, rtt) = (ru * du, ruu * du * du + ru * ddu);
             let slopes = Slopes {
                 ds: rt * sign * length,
