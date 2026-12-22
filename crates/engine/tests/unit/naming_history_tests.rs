@@ -1132,6 +1132,42 @@ fn a_design_saved_before_pieces_were_numbered_by_place_opens_marked_and_names_al
     assert_eq!(listed(&mut saved_with, "Disc"), kept);
 }
 
+/// #34710: `fillet-tube-rim-pieces-0.69.0.sc` is `fillet-tube-rim-auto-0.56.0.sc` (a 100 x 100 x 50
+/// square tube, walls 10, its rims rounded 5) with two copied faces the 0.69.0 release CLI added:
+/// `T` and `U`, each `surface.offset` at distance 0 of one of the top round's four turns at the
+/// tube's inside corners. The four are told apart only by the number along their spread, which is
+/// as long in x as in y, so the last bits of their centres choose the axis, and saved `#2` and `#3`
+/// mean the numbers the mesh's centres give. The turn at the corner (90, 10) sweeps the round about
+/// that corner, so it fills x 90 to 95, y 5 to 10, z 45 to 50, and the one at (10, 90) mirrors it.
+/// With the tube's sides taken from 100 to 40 mm those corners are (30, 10) and (10, 30).
+#[test]
+fn pieces_numbered_by_0_69_0_are_the_faces_they_were_picked_on() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/fillet-tube-rim-pieces-0.69.0.sc");
+    let at_corners = |s: &mut Session, far: f64, when: &str| {
+        for (body, x, y) in [("T", far, 5.0), ("U", 5.0, far)] {
+            let m = run(s, "inspect.measure", json!({"bodies": [body]}));
+            assert_eq!(m["bodies"][0]["faces"], 1, "{when}: {m}");
+            let bbox = &m["bodies"][0]["bbox"];
+            for (i, low) in [x, y, 45.0].into_iter().enumerate() {
+                let (min, max) = (bbox["min"][i].as_f64().unwrap(), bbox["max"][i].as_f64().unwrap());
+                assert!((min - low).abs() < 1e-6 && (max - low - 5.0).abs() < 1e-6, "{when}: {body} is on another corner: {bbox}");
+            }
+        }
+    };
+    let mut opened = crate::session();
+    run(&mut opened, "doc.open", json!({"path": path.to_string_lossy()}));
+    for (feature, number) in [("OffsetSurface1", 2), ("OffsetSurface2", 3)] {
+        let saved = &opened.doc.features.iter().find(|f| f.name == feature).unwrap().face_names;
+        assert_eq!(*saved, [format!("F8:blend(F6:side:l4|F6:top)#[F6:top]#{number}")]);
+    }
+    at_corners(&mut opened, 90.0, "opened");
+    let _ = opened.settle_recheck(true);
+    at_corners(&mut opened, 90.0, "rebuilt beside the window");
+    change(&mut opened, "d2", "40 mm");
+    change(&mut opened, "d3", "40 mm");
+    at_corners(&mut opened, 30.0, "with 40 mm sides");
+}
+
 /// The lid of `script` (#22230): its centre of mass's z, and the z of the centres of its four
 /// round cylinders (the rounds along the outline's lines) as `model.faces` gives them, the command
 /// the issue measured with, after checking it is one shell of 8 sides, 2 caps and 8 rounds (18
