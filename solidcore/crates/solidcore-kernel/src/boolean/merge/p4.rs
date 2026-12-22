@@ -2520,10 +2520,8 @@ fn decide_live_faces(
                         continue;
                     };
                     let decision = match located.object() {
-                        Some(EntityRef::Region(r)) => {
-                            decided_void(opposite, r)?
-                                .and_then(|is_void| region_keep(operation, reverse, is_void, None))
-                        }
+                        Some(EntityRef::Region(r)) => decided_void(opposite, r)?
+                            .and_then(|is_void| region_keep(operation, reverse, is_void, None)),
                         Some(EntityRef::Face(partner)) => {
                             if !p1::faces_coincide(source_k, source, f, opposite, partner)? {
                                 continue;
