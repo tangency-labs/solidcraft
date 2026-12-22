@@ -117,7 +117,7 @@ use crate::drawing_dimension_paper::ViewShape;
 use crate::drawing_picture::{PictureRows, over_budget, picture_items, view_parts, view_pictures};
 use crate::drawing_table_paper::SheetTables;
 use crate::drawing_view::{
-    CHORD_MM, Choice, DrawnView, KeptKind, LineRequest, MIN_MODEL_CHORD_MM, MeasuredSection, PreparedBodies, Shown, ShownSet, Stats, Styles,
+    CHORD_MM, Choice, DrawnView, KeptKind, LineRequest, MIN_MODEL_CHORD_MM, Measure, MeasuredSection, PreparedBodies, Shown, ShownSet, Stats, Styles,
     Unmeasured, ViewSessions, copy_for, drawn_view, paper_lines,
 };
 use crate::occurrences::DesignHidden;
@@ -803,17 +803,29 @@ pub(crate) fn preview_cache(s: &Session) -> Cache {
     Cache { boxes: Some((open, boxes)), ..Cache::default() }
 }
 
+/// View `id` of `d` as the page last drew it, while it would draw it so now, as `view`: the page's
+/// views are of the design as it places its parts, with no move pending. `sessions` are of `s`.
+fn kept_now<'a>(s: &'a Session, sessions: &ViewSessions, d: &Drawing, id: u64, view: &DrawnView) -> Option<&'a Entry> {
+    let cache = &s.drawing_scenes;
+    if !s.pending_moves.is_empty() || cache.drawing != Some(d.id) {
+        return None;
+    }
+    let state = s.world_state().ok()?;
+    let entry = cache.views.get(&id).filter(|entry| !entry.retold && cache.fresh(id, &state, view))?;
+    sessions.choice(view).is_placed().then_some(entry)
+}
+
+/// What view `id` of `d`, drawing as `view` does, measured when the page drew it, while it would draw
+/// it so now ([`kept_now`]): a command placing it then measures nothing again, nor cuts a section (#35960).
+pub(crate) fn kept_measure(s: &Session, sessions: &ViewSessions, d: &Drawing, id: u64, view: &DrawnView) -> Option<Measure> {
+    kept_now(s, sessions, d, id, view)?.drawn.measure
+}
+
 /// View `id` of `d`'s box, lines and centre-mark strokes as [`view_shape_now`] reads them.
 fn drawn_now(s: &Session, d: &Drawing, id: u64) -> Option<(Option<Aabb2>, Option<Arc<Group>>, Vec<(Vec2, Vec2)>)> {
     let view = DrawnView::of(s, d, d.resolve_view(id).ok()?);
-    // As the sheet: the page's lines are of the design as it places its parts, with no move pending.
-    if s.pending_moves.is_empty() && s.drawing_scenes.drawing == Some(d.id) {
-        let cache = &s.drawing_scenes;
-        let state = s.world_state().ok()?;
-        let kept = cache.views.get(&id).filter(|entry| !entry.retold && cache.fresh(id, &state, &view));
-        if let Some(entry) = kept.filter(|_| ViewSessions::new(s).choice(&view).is_placed()) {
-            return Some((entry.drawn.boundary, entry.drawn.group.clone(), centre_strokes_for_view(s, d, id, entry)));
-        }
+    if let Some(entry) = kept_now(s, &ViewSessions::new(s), d, id, &view) {
+        return Some((entry.drawn.boundary, entry.drawn.group.clone(), centre_strokes_for_view(s, d, id, entry)));
     }
     let copy = (!s.pending_moves.is_empty()).then(|| designed(s));
     let s = copy.as_ref().unwrap_or(s);
@@ -1422,6 +1434,8 @@ struct Drawn {
     stats: Option<Stats>,
     /// Its boundary, centred on the view as its lines are.
     boundary: Option<Aabb2>,
+    /// What it measured, which its boundary was placed by: none when nothing drew it.
+    measure: Option<Measure>,
     /// The original model-plane box, before a saved break shortens its display.
     plane_box: Option<Aabb2>,
     /// Original solid strokes kept only for broken views, bounded by cut_to_breaks.
@@ -1682,6 +1696,7 @@ fn draw(
         status,
         stats: None,
         boundary,
+        measure: Some(placing),
         plane_box: None,
         unbroken: None,
         frame: None,
@@ -1842,6 +1857,7 @@ fn draw(
                 status: Status::Drawn,
                 stats: Some(lines.stats),
                 boundary,
+                measure: Some(placing),
                 plane_box: Some(around),
                 unbroken,
                 frame: Some(frame),
@@ -2172,6 +2188,7 @@ fn draw_flat(s: &Session, id: u64, view: &DrawnView, of: &FlatOf) -> Drawn {
         status,
         stats: None,
         boundary,
+        measure: Some(placing),
         plane_box: None,
         unbroken: None,
         frame: None,
@@ -2209,6 +2226,7 @@ fn draw_flat(s: &Session, id: u64, view: &DrawnView, of: &FlatOf) -> Drawn {
         status: Status::Drawn,
         stats: None,
         boundary,
+        measure: Some(placing),
         plane_box: None,
         unbroken: None,
         frame: Some(frame),
@@ -3710,6 +3728,8 @@ pub struct Cache {
     prepared: Option<Box<PreparedBodies>>,
     /// Recently drawn sections' prepared cut bodies and scale-independent HLR drawings.
     section_prepared: SectionCaches,
+    /// Held only between building a new section and accepting or rolling back its command.
+    pub(crate) staged_section: Option<Box<StagedSection>>,
     last: Option<Assembled>,
     /// The world state a deferred drawing may draw from: its last [`update`].
     updated: Option<Arc<ModelState>>,
@@ -5421,12 +5441,52 @@ fn by_their_jobs(s: &Session, on: &[(u64, DrawnView, Vec2)]) -> BTreeSet<u64> {
 /// `state` ([`keep_what_shows_the_same`]). [`extract`], [`step`], [`begin`] and [`standing`] all start
 /// here, so each says the same of a view.
 fn catch_up(s: &mut Session, d: &Drawing, on: impl Iterator<Item = u64> + Clone, state: &Arc<ModelState>) {
-    let cache = &mut s.drawing_scenes;
-    if cache.drawing != Some(d.id) {
-        cache.take_kept(d.id);
-        cache.drawing = Some(d.id);
-    }
+    s.drawing_scenes.select_drawing(d.id);
     keep_what_shows_the_same(s, on, state);
+}
+
+impl Cache {
+    fn select_drawing(&mut self, drawing: u64) {
+        if self.drawing != Some(drawing) {
+            self.take_kept(drawing);
+            self.drawing = Some(drawing);
+        }
+    }
+}
+
+pub(crate) struct StagedSection {
+    drawing: u64,
+    id: u64,
+    cut: Cut,
+    measured: MeasuredSection,
+}
+
+#[cfg(test)]
+thread_local! {
+    static CANCEL_STAGED_SECTION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The outer command can still reject the edit. Leave the live cache and its eviction order alone.
+pub(crate) fn stage_new_section(s: &mut Session, drawing: u64, id: u64, cut: &Cut, measured: MeasuredSection) {
+    s.drawing_scenes.staged_section = Some(Box::new(StagedSection { drawing, id, cut: cut.clone(), measured }));
+    #[cfg(test)]
+    if CANCEL_STAGED_SECTION.replace(false) {
+        solidcraft_doc::progress::current().unwrap().cancel();
+    }
+}
+
+/// Lend only a committed cut to its first draw. A nested command can still be rolled back by its caller.
+pub(crate) fn finish_new_section(s: &mut Session, staged: StagedSection) {
+    let cache = &mut s.drawing_scenes;
+    let StagedSection { drawing, id, cut, measured } = staged;
+    if s.open_drawing != Some(drawing) || cache.drawing.is_some_and(|current| current != drawing) {
+        return;
+    }
+    cache.select_drawing(drawing);
+    let mut section = cache.section_prepared.take(id, &cut);
+    section.measured = Some(measured);
+    cache.section_prepared.keep(id, section);
+    cache.keep_within(SHEET_KEPT_BYTES);
 }
 
 /// Sets the text of each dimension and note on `on` that waited for its font, once the search has

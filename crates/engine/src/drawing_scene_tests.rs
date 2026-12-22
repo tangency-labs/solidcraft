@@ -1149,6 +1149,7 @@ fn a_view_the_sheet_refuses_names_the_line() {
         status: Status::Drawn,
         stats: None,
         boundary: None,
+        measure: None,
         plane_box: None,
         unbroken: None,
         frame: None,
@@ -2944,6 +2945,7 @@ fn a_view_past_the_sheets_records_leaves_out_only_itself() {
             status: Status::Drawn,
             stats: None,
             boundary: None,
+            measure: None,
             plane_box: None,
             unbroken: None,
             frame: None,
@@ -3341,6 +3343,7 @@ fn a_views_box_is_what_it_draws() {
             status: Status::Drawn,
             stats: None,
             boundary: Some(boundary),
+            measure: None,
             plane_box: None,
             unbroken: None,
             frame: None,
@@ -3594,6 +3597,7 @@ fn overfill(s: &mut Session, view: u64) -> Drawn {
             status: Status::Drawn,
             stats: None,
             boundary: None,
+            measure: None,
             plane_box: None,
             unbroken: None,
             frame: None,
@@ -3969,6 +3973,7 @@ fn a_dimension_past_the_scenes_limits_is_left_out_and_says_why() {
         status: Status::Drawn,
         stats: None,
         boundary: None,
+        measure: None,
         plane_box: None,
         unbroken: None,
         frame: Some(ViewFrame::new(cad_values::Plane::XY, "1:1".parse().unwrap(), Vec2::ZERO, Vec2::ZERO).unwrap()),
@@ -4023,6 +4028,7 @@ fn a_perforated_plate_sheet_fits_all_its_diameter_dimensions() {
         status: Status::Drawn,
         stats: None,
         boundary: None,
+        measure: None,
         plane_box: None,
         unbroken: None,
         frame: Some(frame),
@@ -4148,6 +4154,7 @@ fn dimensions_share_one_font_table_and_one_left_out_adds_nothing() {
         status: Status::Drawn,
         stats: None,
         boundary: None,
+        measure: None,
         plane_box: None,
         unbroken: None,
         frame: Some(frame),
@@ -4902,6 +4909,150 @@ fn add_full_section(s: &mut Session, front: u64, x: f64) -> u64 {
     let line = json!({"kind": "full", "points": [[x, -10.0], [x, 30.0]], "arrows": "right"});
     let made = run(s, "drawing.view.section", json!({"parent": ids::encode(front), "line": line, "place": {"at": [260.0, 100.0]}}));
     ids::decode(made["view"].as_str().unwrap()).unwrap()
+}
+
+/// Making and first drawing a section takes just one pass over the cut bodies, whether the
+/// command chooses the place or the caller supplies one. The paper result matches a fresh build.
+#[test]
+fn a_new_sections_cut_reaches_its_first_drawing() {
+    use crate::drawing_view::SECTION_RUNS;
+    for (kind, points, explicit) in [
+        ("full", json!([[10, -10], [10, 30]]), false),
+        ("half", json!([[-10, 10], [50, 10], [50, 70]]), true),
+        ("offset", json!([[30, -10], [30, 10], [70, 10], [70, 30]]), false),
+    ] {
+        let (mut s, sheet, [front, _]) = front_and_top();
+        let line = json!({"kind": kind, "points": points, "arrows": "right"});
+        let mut request = json!({"parent": ids::encode(front), "line": line});
+        if explicit {
+            request["place"] = json!({"at": [260.0, 100.0]});
+        }
+        SECTION_RUNS.set(0);
+        let made = run(&mut s, "drawing.view.section", request);
+        let section = ids::decode(made["view"].as_str().unwrap()).unwrap();
+        assert_eq!(SECTION_RUNS.get(), 1, "{kind}: contact, placement and reply");
+        let d = s.drawing("test").unwrap().clone();
+        if explicit {
+            settled(&mut s, sheet);
+        }
+        let hot = as_shown(&mut s, &d, sheet).unwrap();
+        assert_eq!(SECTION_RUNS.get(), 1, "{kind}: the first drawing");
+        let b = crate::drawing_view::on_sheet(&s, &d, section, "test").unwrap().boundary;
+        assert_eq!(made["boundary_mm"], json!({"min": [b.min.x, b.min.y], "max": [b.max.x, b.max.y]}));
+        assert_eq!(bytes(&hot.scene), bytes(&built(&s, sheet).scene));
+    }
+}
+
+#[test]
+fn editing_a_section_before_its_first_drawing_discards_the_original_cut() {
+    use crate::drawing_view::SECTION_RUNS;
+    let (mut s, sheet, [front, _]) = front_and_top();
+    let section = add_full_section(&mut s, front, 10.0);
+    let line = json!({"kind": "full", "points": [[-10, 10], [110, 10]], "arrows": "right"});
+    run(&mut s, "drawing.view.edit", json!({"view": ids::encode(section), "set": {"line": line}}));
+    let d = s.drawing("test").unwrap().clone();
+    SECTION_RUNS.set(0);
+    let hot = as_shown(&mut s, &d, sheet).unwrap();
+    assert_eq!(SECTION_RUNS.get(), 1, "the new line cuts again");
+    assert_eq!(bytes(&hot.scene), bytes(&built(&s, sheet).scene));
+}
+
+/// A section the page drew is placed by what that drawing measured, bit for bit as a cut places it and
+/// with no cut (#35960). One it would draw otherwise now is cut again: another line, a reason replaced
+/// since, or a cache of another drawing.
+#[test]
+fn a_section_the_page_drew_is_placed_without_cutting_it_again() {
+    use crate::drawing_view::{SECTION_RUNS, on_sheet};
+    let (mut s, sheet, [front, _]) = front_and_top();
+    let section = add_full_section(&mut s, front, 10.0);
+    settled(&mut s, sheet);
+    let cuts = |s: &Session, d: &Drawing| {
+        SECTION_RUNS.set(0);
+        (on_sheet(s, d, section, "test").unwrap(), SECTION_RUNS.get())
+    };
+    let d = s.drawing("test").unwrap().clone();
+    let (kept, runs) = cuts(&s, &d);
+    assert_eq!(runs, 0, "the page has cut it");
+    let mut staged = Drawing::clone(&d);
+    let view = staged.views.iter_mut().find(|view| view.id == section).unwrap();
+    Arc::make_mut(view).settings.scale = Some("1:1".parse().unwrap());
+    let (scaled, runs) = cuts(&s, &staged);
+    assert_eq!(runs, 1, "the page hasn't drawn it at that scale");
+    assert!(scaled.boundary.size().x > kept.boundary.size().x);
+    s.drawing_scenes.views.get_mut(&section).unwrap().retold = true;
+    assert_eq!(cuts(&s, &d), (kept, 1), "the same place, from a cut");
+    s.drawing_scenes = Default::default();
+    assert_eq!(cuts(&s, &d), (kept, 1), "the same place, with nothing drawn");
+}
+
+/// Moving a section's line answers with no cut while its sheet has room for whatever the line keeps, and
+/// lists the view exactly when a cut finds it outside (#35960). The uncut block is 25 x 10 mm on paper
+/// and the placeholder of a line that keeps nothing 20 x 20 mm, so there is a place for both, for only
+/// the placeholder (by the side), for only the block (by the bottom), and for neither.
+#[test]
+fn a_moved_cutting_line_is_cut_only_when_its_view_may_leave_the_sheet() {
+    use crate::drawing_view::{Room, SECTION_RUNS, on_sheet};
+    let (mut s, sheet, [front, _]) = front_and_top();
+    let section = add_full_section(&mut s, front, 10.0);
+    let room = Room::on(&s.drawing("test").unwrap().sheets[0], "test").unwrap();
+    let (mut listed_some, mut empty_some) = (false, false);
+    let (right, bottom) = (room.space.max.x, room.space.min.y);
+    for (at, cut) in [([right - 60.0, 100.0], 0), ([right - 11.0, 100.0], 1), ([260.0, bottom + 7.0], 1), ([right - 2.0, 100.0], 1)] {
+        let mut d = Drawing::clone(s.drawing("test").unwrap());
+        let view = d.views.iter_mut().find(|view| view.id == section).unwrap();
+        Arc::make_mut(view).place = ViewPlace::At(at);
+        s.doc_mut().put_drawing(Arc::new(d));
+        settled(&mut s, sheet);
+        for x in [30.0, -50.0, 250.0] {
+            let line = json!({"kind": "full", "points": [[x, -10.0], [x, 30.0]], "arrows": "right"});
+            SECTION_RUNS.set(0);
+            let reply = run(&mut s, "drawing.view.edit", json!({"view": ids::encode(section), "set": {"line": line}}));
+            assert_eq!(SECTION_RUNS.get(), cut, "view at {at:?}, line at {x}");
+            // What a cut says, with nothing the page drew to read.
+            let kept = std::mem::take(&mut s.drawing_scenes);
+            let on = on_sheet(&s, s.drawing("test").unwrap(), section, "test").unwrap();
+            s.drawing_scenes = kept;
+            let listed = reply.get("outside").is_some_and(|o| o.as_array().unwrap().iter().any(|v| v["view"] == json!(ids::encode(section))));
+            assert_eq!(listed, !room.holds(&on.boundary), "view at {at:?}, line at {x}: {reply}");
+            listed_some |= listed;
+            empty_some |= listed && on.unmeasured.is_some();
+        }
+    }
+    assert!(listed_some && empty_some, "a line that keeps nothing is listed by its placeholder");
+}
+
+#[test]
+fn cancelling_a_new_section_leaves_no_cut_for_the_first_drawing() {
+    let (mut s, _, [front, _]) = front_and_top();
+    let before = s.drawing("test").unwrap().clone();
+    let line = json!({"kind": "full", "points": [[10, -10], [10, 30]], "arrows": "right"});
+    let request = json!({"parent": ids::encode(front), "line": line, "place": {"at": [260.0, 100.0]}});
+    let progress = Arc::new(solidcraft_doc::progress::Progress::default());
+    progress.cancel();
+    let result = solidcraft_doc::progress::watch(progress, || s.execute("drawing.view.section", &request));
+    assert!(matches!(result, Err(crate::EngineError::Cancelled(_))));
+    assert_eq!(s.drawing("test").unwrap(), &before);
+    assert!(s.drawing_scenes.section_prepared.recent.is_empty());
+}
+
+/// Cancel after measurement and staging, immediately before Session decides whether the edit sticks.
+#[test]
+fn a_late_cancel_preserves_the_previous_section_cache() {
+    let (mut s, _, [front, _]) = front_and_top();
+    let previous = add_full_section(&mut s, front, 30.0);
+    let before = s.drawing("test").unwrap().clone();
+    let kept = |s: &Session| s.drawing_scenes.section_prepared.recent.iter().map(|(id, _)| *id).collect::<Vec<_>>();
+    assert_eq!(kept(&s), vec![previous]);
+    let line = json!({"kind": "full", "points": [[10, -10], [10, 30]], "arrows": "right"});
+    let request = json!({"parent": ids::encode(front), "line": line, "place": {"at": [260.0, 100.0]}});
+    let progress = Arc::new(solidcraft_doc::progress::Progress::default());
+    CANCEL_STAGED_SECTION.set(true);
+    let result = solidcraft_doc::progress::watch(progress, || s.execute("drawing.view.section", &request));
+    assert!(!CANCEL_STAGED_SECTION.replace(false));
+    assert!(matches!(result, Err(crate::EngineError::Cancelled(_))));
+    assert_eq!(s.drawing("test").unwrap(), &before);
+    assert!(s.drawing_scenes.staged_section.is_none());
+    assert_eq!(kept(&s), vec![previous]);
 }
 
 /// What a sheet keeps, all its stores together, stays within the bytes it may keep: it lets go of
@@ -7925,6 +8076,7 @@ fn a_views_sketch_holding_anything_but_strokes_is_refused_and_says_why() {
         status: Status::Drawn,
         stats: None,
         boundary: None,
+        measure: None,
         plane_box: None,
         unbroken: None,
         frame: Some(frame),
@@ -8103,6 +8255,7 @@ fn sheet_sketch_assembly_budget_names_only_the_excluded_sketch_and_can_recover()
         status: Status::Drawn,
         stats: None,
         boundary: None,
+        measure: None,
         plane_box: None,
         unbroken: None,
         frame: None,
@@ -11378,6 +11531,7 @@ fn assemble_compacts_real_views_only_when_sheet_exceeds_record_limit() {
             status: Status::Drawn,
             stats: None,
             boundary: None,
+            measure: None,
             plane_box: None,
             unbroken: None,
             frame: None,
