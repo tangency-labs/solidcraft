@@ -102,7 +102,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             // stops the wall.
             let shown = targets_as_shown(st, f, &["*".to_string()])?;
             let tools = rib_tools(vals, &shown, f, None)?;
-            apply_traced(doc, st, f, tools, Operation::Join, &[])
+            apply_traced(doc, st, f, tools, feature_op(f).0, &[])
         }
         FeatureKind::ReplaceFace { faces, target, body } => {
             let tp = doc.resolve_plane_in(vals, target, 0, f.component, Some(st))?;
@@ -290,11 +290,24 @@ pub fn align_motion(doc: &Document, vals: &BTreeMap<String, Value>, kind: &Featu
     Ok(m)
 }
 
+/// Subtract the supporting solids, retaining the names of the faces that survive.
+fn rib_outside_supports(st: &ModelState, mut wall: Traced) -> Result<Traced> {
+    for mb in &st.bodies {
+        if mb.body.is_mesh() || mb.body.is_surface() {
+            continue;
+        }
+        let next = kernel::boolean(&wall.body, &mb.body, BoolOp::Cut)?
+            .ok_or_else(|| DocError::Invalid(format!("the wall lies entirely inside the part after trimming to {}", mb.name)))?;
+        wall = Traced::step(next, &[&wall, &mb.traced()]);
+    }
+    Ok(wall)
+}
+
 /// The walls of rib `f` (one per curve for a web), each run until it meets the bodies. `at`
 /// moves the rib's sketch first: a pattern's or mirror's copy of the rib is built again where
 /// the copy is, against the bodies there (#4593), as a hole is drilled again at each copy.
 pub(super) fn rib_tools(vals: &BTreeMap<String, Value>, st: &ModelState, f: &Feature, at: Option<&crate::Mat>) -> Result<Vec<Traced>> {
-    let FeatureKind::Rib { sketch, curves, thickness, depth, flip, web, normal, extend, whole_curves, symmetric } = &f.kind else {
+    let FeatureKind::Rib { new_body, sketch, curves, thickness, depth, flip, web, normal, extend, whole_curves, symmetric } = &f.kind else {
         return Err(DocError::Invalid(format!("{} is not a rib", f.name)));
     };
     let mut ss = st.sketch(sketch.0).ok_or_else(|| DocError::Unknown(format!("sketch {sketch}")))?.clone();
@@ -333,6 +346,12 @@ pub(super) fn rib_tools(vals: &BTreeMap<String, Value>, st: &ModelState, f: &Fea
         } else {
             rib_tool(st, &ss, g, t, depth, *flip, *extend, *whole_curves, *symmetric)?
         });
+    }
+    if *new_body {
+        // Join deliberately runs a wall a little way into its supports. A removable
+        // divider must end on those faces. Unite crossings before cutting so the
+        // common material belongs to just one body.
+        return intersection_tool_union(tools)?.into_iter().map(|tool| rib_outside_supports(st, tool)).collect();
     }
     Ok(tools)
 }
@@ -1063,17 +1082,7 @@ fn trim_rib_to_next_face(st: &ModelState, band: Traced, probes: &[Vec3]) -> Trac
     if probes.is_empty() || st.bodies.is_empty() {
         return band;
     }
-    let mut rem = band.clone();
-    for mb in &st.bodies {
-        if mb.body.is_mesh() || mb.body.is_surface() {
-            continue;
-        }
-        let Ok(Some(next)) = kernel::boolean(&rem.body, &mb.body, BoolOp::Cut) else {
-            return band;
-        };
-        let target = mb.traced();
-        rem = Traced::step(next, &[&rem, &target]);
-    }
+    let Ok(rem) = rib_outside_supports(st, band.clone()) else { return band };
     let Ok(lumps) = rem.body.lumps() else {
         return band;
     };

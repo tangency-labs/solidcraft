@@ -751,6 +751,27 @@ fn rib_meets_a_curved_face_across_its_whole_thickness() {
     assert!(!class([8.25, 6.5, 20.0]));
 }
 
+/// The walls end at the top of the unchanged plate. Two crossing walls share the
+/// 2 by 2 square where they intersect, counted only once (#36492).
+#[test]
+fn rib_and_web_make_separate_fitted_walls() {
+    for (command, curves, length) in [("solid.rib", json!(["a"]), 30.0), ("solid.web", json!(["a", "b"]), 30.0 + 20.0 - 2.0)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length":40,"width":30,"height":3,"corner":[0,0,0],"body_name":"Base"}));
+        run(&mut s, "sketch.create", json!({"plane":"XY","offset":15,"name":"R"}));
+        run(&mut s, "sketch.line", json!({"points":[[5,15],[35,15]],"ids":["a"]}));
+        run(&mut s, "sketch.line", json!({"points":[[20,5],[20,25]],"ids":["b"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let mut p = json!({"sketch":"R","curves":curves,"direction":"normal","thickness":2,"body_name":"Divider","operation":"cut"});
+        assert!(s.execute(command, &p).is_err());
+        p["operation"] = json!("new");
+        run(&mut s, command, p);
+        assert_eq!(measure(&mut s)["body_count"], 2);
+        assert!(rel(body_volume(&s, "Base"), 40.0 * 30.0 * 3.0) < 1e-8);
+        assert!(rel(body_volume(&s, "Divider"), length * 2.0 * 12.0) < 1e-8);
+    }
+}
+
 #[test]
 fn rib_with_a_depth_and_web() {
     let mut s = bracket();

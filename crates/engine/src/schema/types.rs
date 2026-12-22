@@ -995,6 +995,14 @@ keyword_param!(
     "Which way the wall grows from the curves: in_plane (the default; plane is an alias), across the sketch plane, or normal, along the sketch plane's normal. Matching ignores case."
 );
 keyword_param!(
+    /// Operation for a rib or web.
+    RibOperationParam,
+    "operation",
+    &["join", "new"],
+    "join or new",
+    "Join the walls to the part (join, the default) or keep the fitted walls separate (new)."
+);
+keyword_param!(
     /// `solid.coil`'s `section`.
     CoilSectionParam,
     "section",

@@ -2823,6 +2823,9 @@ pub enum FeatureKind {
     /// the curves toward the body (to the next face, or `depth`), or with `normal` along the
     /// sketch normal. A web makes one per curve.
     Rib {
+        /// Keep fitted walls separate from the solids that limit them.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        new_body: bool,
         sketch: SketchId,
         curves: Vec<String>,
         #[walk(length = "Thickness")]
