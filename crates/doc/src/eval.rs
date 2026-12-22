@@ -12681,7 +12681,9 @@ impl Model {
                     if taken {
                         #[cfg(test)]
                         cost_tests::count(|c| c.unchecked_builds_taken += 1);
-                        if !watched.cancelled() {
+                        // a cancelled open stores no entry, so charges nothing
+                        let charged_here = !watched.cancelled();
+                        if charged_here {
                             let whole = CachedEval {
                                 error: None,
                                 error_code: None,
@@ -12694,16 +12696,22 @@ impl Model {
                                 unchecked: None,
                                 results: r.results,
                             };
-                            // Held while a check before it, or its own, runs.
-                            let bytes = next.added_bytes(&state);
-                            let entry =
-                                CacheEntry { key: key.whole, feature: f.id, bytes, kept_bytes: bytes, cache_whole: true, whole, change: None };
+                            // Held while a check before it, or its own, runs. Charged against the
+                            // last state charged, as a built feature's checkpoint is: a full walk
+                            // that reused rows a resumed pass built between checkpoints has their
+                            // bodies after it (#34422 review). The kept copy is what it adds.
+                            let bytes = next.added_bytes(&charged_base);
+                            let kept_bytes = next.added_bytes(&state);
+                            let entry = CacheEntry { key: key.whole, feature: f.id, bytes, kept_bytes, cache_whole: true, whole, change: None };
                             checks.store(i, entry, &self.cache, &self.kept);
                         }
                         restored += 1;
                         component_keys.insert(f.id, key.reached);
                         let before_taken = stepper.is_some().then(|| state.clone());
                         state = next;
+                        if charged_here {
+                            charged_base = state.clone();
+                        }
                         reuse &= !unkept_error;
                         out.push(FeatureResult {
                             id: f.id,
@@ -12725,7 +12733,7 @@ impl Model {
                             state: state.clone(),
                             unchecked: None,
                             unretried: false,
-                            charged: false,
+                            charged: charged_here,
                         });
                         if let (Some(s), Some(before_taken)) = (stepper.as_mut(), before_taken.as_ref()) {
                             s.advance(&mut resolved_joints, vals, f, before_taken, &state);
