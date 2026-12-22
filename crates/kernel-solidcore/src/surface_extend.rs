@@ -3069,7 +3069,10 @@ fn clear_of_the_surface(body: &Body, record: &brep::Brep, faces: &[Body], chain:
             chain.edges.iter().copied().filter(|e| record.edges.get(*e).is_some_and(|x| x.uses.iter().any(|u| u.face as usize == g))).collect();
         let crosses = if shared.is_empty() { meet(strip, None, body, Some(&[g]))? } else { meets_off_shared(strip, body, g, &shared)? };
         if crosses {
-            return Err(KernelError::Invalid(format!("the strip along that direction would cross face {g} of the surface: use another direction")));
+            let at = face.point_inside_face(0)?;
+            return Err(KernelError::Invalid(format!(
+                "the strip along that direction would cross the surface's face at {at}: use another direction"
+            )));
         }
     }
     Ok(())
@@ -3142,6 +3145,9 @@ fn off_the_body(body: &Body, picks: &LawChains, chain: &LawChain, rule: &Ruled, 
 /// to the surface ([`law_angle`]), with its corners and reference face. The distance is not read:
 /// each strip built has its own ([`law_strip`]).
 fn law_rulings(opts: &ExtendOptions) -> Result<Ruled> {
+    if opts.direction.is_some() && opts.corners == RuledCorners::Round {
+        return Err(KernelError::Invalid("strips along one direction meet at every corner: there is no corner to round".into()));
+    }
     let mode = match opts.direction {
         Some(v) if !v.is_finite() => return Err(KernelError::Invalid("the law extension's direction is not finite".into())),
         Some(v) => RuledMode::Direction(v),
@@ -5425,7 +5431,7 @@ mod tests {
         let lean = Vec3::new(0.0, 1.0, 0.1);
         for (v, d, why) in [
             (Vec3::Y, 10.0, "would lie on a face"),
-            (lean, 30.0, "would cross face"),
+            (lean, 30.0, "would cross the surface's face at"),
             (Vec3::X, 10.0, "run along an edge"),
             (Vec3::ZERO, 10.0, "has no length"),
             (Vec3::new(0.0, f64::NAN, 1.0), 10.0, "not finite"),
@@ -5439,6 +5445,11 @@ mod tests {
         let c = cylinder_strip(PI);
         let e = extend_surface(&c, &[Vec3::new(0.0, 10.0, 20.0)], &law_along(Vec3::new(-1.0, 1.0, 0.0), ExtendLimit::Distance(5.0))).unwrap_err();
         assert!(e.to_string().contains("turn back over itself"), "{e}");
+        // The strips meet at every corner along a direction: nothing to round.
+        let e =
+            extend_surface(&square20(), &OPPOSITE, &ExtendOptions { corners: RuledCorners::Round, ..law_along(Vec3::Z, ExtendLimit::Distance(5.0)) })
+                .unwrap_err();
+        assert!(e.to_string().contains("no corner to round"), "{e}");
         for opts in [
             ExtendOptions { direction: Some(Vec3::Z), ..natural(5.0) },
             ExtendOptions { corners: RuledCorners::Round, ..with(ExtendMode::Tangent, ExtendLimit::Distance(5.0), true) },

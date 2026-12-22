@@ -569,7 +569,8 @@ pub struct SurfaceExtendParams {
     #[serde(default)]
     pub face: Option<ExtendFace>,
     /// Law mode only: how the strips meet at a sharp corner of a chain: mitre (the default; miter
-    /// is an alias) or round. Inside corners are always cut back. Matching ignores case.
+    /// is an alias) or round. Inside corners are always cut back. Round is refused with
+    /// `direction`: strips along one direction meet at every corner. Matching ignores case.
     #[serde(default)]
     pub corners: Option<RuledCornersParam>,
     #[serde(default)]
