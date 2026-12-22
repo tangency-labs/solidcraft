@@ -2159,11 +2159,12 @@ fn extrude_from(s: &mut Session, p: &Value, grouped: Option<FaceProfile>) -> Res
 /// A profile choice is advice for this call, separate from any warning on the evaluated
 /// feature. Both creation and redefinition report it alongside that warning.
 pub(super) fn append_extrude_advice(s: &Session, params: &Value, reply: &mut Value) {
-    if params.get("profiles").is_some() {
-        return;
-    }
     let Some(feature) = reply.get("feature").and_then(Value::as_u64).and_then(|id| s.doc.feature(id)) else { return };
-    if let FeatureKind::Extrude { sketch, profiles: ProfileSel::All, operation: Operation::Join, thin: None, .. } = &feature.kind
+    // Advice about the profile choice is for a call that made none; the flat-profile warning below
+    // is about what is extruded, so it also follows an explicit choice, and looks at the picked profiles only.
+    let chose_profiles = params.get("profiles").is_some();
+    if !chose_profiles
+        && let FeatureKind::Extrude { sketch, profiles: ProfileSel::All, operation: Operation::Join, thin: None, .. } = &feature.kind
         && s.model.state().sketch(sketch.0).is_some_and(has_projected_rim)
     {
         append_reply_warning(
@@ -2172,6 +2173,34 @@ pub(super) fn append_extrude_advice(s: &Session, params: &Value, reply: &mut Val
              To join the rim instead, set `profiles` to `[{\"point\":[x,y]}]` with a point between the two loops.",
         );
     }
+    // A profile with next to no area (a triangle whose sides are 40, 70 and 30 lies flat) builds
+    // as a sliver the solver's tolerance leaves, with nothing to say so (#34691).
+    if let FeatureKind::Extrude { sketch, profiles, thin: None, .. } = &feature.kind
+        && s.model.state().sketch(sketch.0).is_some_and(|ss| {
+            solidcraft_doc::profile_selection_indices(ss, profiles)
+                .is_ok_and(|picked| picked.iter().any(|&i| ss.profiles.get(i).is_some_and(is_flat_profile)))
+        })
+    {
+        append_reply_warning(
+            reply,
+            "A profile of the sketch has next to no area (its sides lie almost on a line), so the extrude makes only a sliver of it. \
+             Check the sketch's dimensions: the two shorter sides of a triangle must add up to more than the longest side.",
+        );
+    }
+}
+
+/// The most a flat profile's area squared may be, as a part of its outline's length cubed (mm).
+/// Sides that lie on a line to within the solver's tolerance leave a sliver whose width goes with
+/// the square root of its length, so its area squared goes with the length cubed: this catches
+/// flat triangles from 2 to 1400 mm long with a margin of 5 or more, and not a strip of 1000 by
+/// 0.01 mm.
+const FLAT_PROFILE_LIMIT: f64 = 1.2e-10;
+
+/// Whether `p` is flat: its sides lie on a line but for what the solver's tolerance leaves
+/// ([`FLAT_PROFILE_LIMIT`]).
+fn is_flat_profile(p: &solidcraft_sketch::Profile) -> bool {
+    let outline: f64 = p.region.outer.segs.iter().map(cad_values::Seg2::length).sum();
+    outline.is_finite() && outline > 0.0 && p.area * p.area <= FLAT_PROFILE_LIMIT * outline * outline * outline
 }
 
 /// A projected outline and its inward offset (#32645). The solved profiles must show just the

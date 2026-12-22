@@ -10694,6 +10694,53 @@ fn a_rib_reads_its_chain_however_its_curves_were_drawn_and_listed() {
     }
 }
 
+/// #34691: a triangle whose sides are 40, 70 and 30 lies flat. The extrude is warned, as the
+/// sliver it makes is only what the solver's tolerance leaves, at any size and however the profile
+/// is chosen; a real triangle (40, 69, 30) and a plain rectangle give no such warning.
+#[test]
+fn extruding_a_profile_with_no_area_warns() {
+    let extrude_with = |sides: [f64; 3], profiles: Option<Value>| {
+        // The triangle is drawn near its size.
+        let k = sides[0] / 40.0;
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "sk0"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [38.0 * k, 2.0 * k], [k, 28.0 * k]], "closed": true, "ids": ["c0", "c1", "c2"]}));
+        for (id, v) in ["c0", "c1", "c2"].into_iter().zip(sides) {
+            run(&mut s, "sketch.dimension", json!({"entities": [id], "type": "length", "value": format!("{v} mm")}));
+        }
+        run(&mut s, "sketch.solve", json!({}));
+        run(&mut s, "sketch.finish", json!({}));
+        let mut p = json!({"sketch": "sk0", "distance": 10.0, "operation": "new", "body_name": "A"});
+        if let Some(profiles) = profiles {
+            p["profiles"] = profiles;
+        }
+        run(&mut s, "solid.extrude", p)
+    };
+    let extrude = |side: f64| extrude_with([40.0, side, 30.0], None);
+    let flat = extrude(70.0);
+    let warning = flat["warning"].as_str().unwrap_or_default();
+    assert!(warning.contains("next to no area"), "{flat}");
+    let real = extrude(69.0);
+    assert!(real["warning"].as_str().is_none_or(|w| !w.contains("next to no area")), "{real}");
+    // Choosing every profile by hand does not hide it; a thin strip is no flat profile.
+    // The app's own Extrude dialog sends the picked profile by its number.
+    for profiles in [json!("all"), json!([0])] {
+        let by_hand = extrude_with([40.0, 70.0, 30.0], Some(profiles));
+        assert!(by_hand["warning"].as_str().is_some_and(|w| w.contains("next to no area")), "{by_hand}");
+    }
+    // Smaller flat triangles leave a wider sliver for their size.
+    for sides in [[20.0, 35.0, 15.0], [4.0, 7.0, 3.0]] {
+        let small = extrude_with(sides, None);
+        assert!(small["warning"].as_str().is_some_and(|w| w.contains("next to no area")), "{sides:?}: {small}");
+    }
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "sk0"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [1000, 0.01]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let strip = run(&mut s, "solid.extrude", json!({"sketch": "sk0", "distance": 10.0, "operation": "new", "profiles": "all"}));
+    assert!(strip["warning"].as_str().is_none_or(|w| !w.contains("next to no area")), "{strip}");
+}
+
 /// #33607: `shell-half-sphere-0.67.1.sc` was saved by pre-fix 0.67.1 from `shell/1972` (a 10 mm
 /// sphere split at z = 0, one half shelled 2 mm open on its flat face: total volume
 /// `2/3 * pi * (10^3 - 8^3) + 2/3 * pi * 10^3`). That shell goes through `intersect_two_planes`
