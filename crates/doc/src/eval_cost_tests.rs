@@ -21739,3 +21739,21 @@ fn exact_face_lookup_salt_covers_object_limits_only_when_active() {
         }
     }
 }
+
+/// #34422 review: a whole state the budget check refuses (the earlier states its names keep alive
+/// would push it past the budget) is not stored, while the later states charged from it hold its
+/// bodies. Its bytes stay owed, a second refusal adds its own, and the next whole state stored is
+/// charged its own bytes and both refused states' (100 + 300 + 200). Within the budget a state is
+/// stored with what it pins, and nothing is owed. Before the review the refused bytes were
+/// dropped: the next state was charged its own 100 alone.
+#[test]
+fn a_whole_state_refused_by_the_budget_leaves_its_bytes_to_the_next_one_stored() {
+    let budget = 1000;
+    let (stored, owed) = super::whole_charge(300, 0, 800, budget);
+    assert_eq!((stored, owed), (None, 300), "refused past the budget");
+    let (stored, owed) = super::whole_charge(200, owed, 900, budget);
+    assert_eq!((stored, owed), (None, 500), "a second refusal owes its own too");
+    let (stored, owed) = super::whole_charge(100, owed, 0, budget);
+    assert_eq!((stored, owed), (Some(600), 0), "the next state stored is charged what was owed");
+    assert_eq!(super::whole_charge(100, 0, 50, budget), (Some(150), 0), "stored with what it pins");
+}

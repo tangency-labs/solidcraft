@@ -2835,6 +2835,9 @@ pub struct EvalCache {
     ancestry: ancestry::Ancestry,
     /// The digest of each state a feature's cache key started from, worked out once per state.
     digests: StateDigests,
+    /// The bytes of whole states the budget check refused, which the next whole state stored is
+    /// charged ([`whole_charge`], #34422 review).
+    owed: usize,
 }
 
 impl Default for EvalCache {
@@ -2849,6 +2852,7 @@ impl Default for EvalCache {
             release_passes: 0,
             ancestry: ancestry::Ancestry::default(),
             digests: StateDigests::default(),
+            owed: 0,
         }
     }
 }
@@ -3827,6 +3831,21 @@ fn pinned_ancestor_bytes(state: &ModelState) -> usize {
 /// In a pass resumed after a tail, a whole state is cached once per this many features (#27041).
 const RESUMED_CHECKPOINT: usize = 32;
 
+/// What a whole state put in the shared cache is charged, and the bytes still owed after it
+/// (#34422 review). It is charged `bytes`, the bodies it adds to the last state charged, plus
+/// `owed`, those of whole states refused before it, plus `pinned`, the earlier states its
+/// un-detached names keep alive. `None` where it is refused: an un-detached multi-state ancestor
+/// chain is never pinned past `budget`, since `Store::put` keeps at least one entry, which would
+/// otherwise retain a whole superseded timeline through `NamingOrigin::before`. A refused state's
+/// bodies are still held by the later states charged from it, so its bytes stay owed, and the
+/// next state stored is charged them.
+/// Pinned by `a_whole_state_refused_by_the_budget_leaves_its_bytes_to_the_next_one_stored`.
+fn whole_charge(bytes: usize, owed: usize, pinned: usize, budget: usize) -> (Option<usize>, usize) {
+    let charge = bytes.saturating_add(owed);
+    let total = charge.saturating_add(pinned);
+    if pinned == 0 || total <= budget { (Some(total), 0) } else { (None, charge) }
+}
+
 impl CacheEntry {
     /// Stores the entry in `cache`, and its whole result in `kept`.
     fn put(self, cache: &std::sync::Mutex<EvalCache>, kept: &KeptSlot) {
@@ -3850,11 +3869,9 @@ impl CacheEntry {
                 return;
             };
             let pinned_bytes = m.ancestry.pinned(&whole.state);
-            let total_bytes = self.bytes.saturating_add(pinned_bytes);
-            // Never pin an un-detached multi-state ancestor chain past the cache budget:
-            // `Store::put` keeps at least one entry, which would otherwise retain an entire
-            // superseded timeline through `NamingOrigin::before`.
-            if pinned_bytes == 0 || total_bytes <= m.states.budget {
+            let (stored, owed) = whole_charge(self.bytes, m.owed, pinned_bytes, m.states.budget);
+            m.owed = owed;
+            if let Some(total_bytes) = stored {
                 m.states.put(self.key, whole, total_bytes, ms);
             }
         }
