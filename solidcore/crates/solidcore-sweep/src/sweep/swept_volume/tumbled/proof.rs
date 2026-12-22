@@ -625,7 +625,7 @@ impl Proof<'_> {
             let (d, p) = (sub(*b, *a), sub(x, *a));
             let l = dot(d, d);
             let u = if l > 0.0 {
-                (dot(p, d) / l).max(0.0).min(1.0)
+                (dot(p, d) / l).clamp(0.0, 1.0)
             } else {
                 0.0
             };
