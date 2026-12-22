@@ -66,14 +66,15 @@ pub(crate) fn idle_point(app: &SolveApp, proj: &Proj, pointer: Pos2) -> Option<V
     plane_point(&ss.plane, origin, direction)
 }
 
-/// Draws coordinates in grey from `start` (their top left), on a backing of their own, so they read
+/// Draws coordinates in quiet text from `start` (their top left), on a backing of their own, so they read
 /// over a body of any colour (#36534). The rect of the text.
 pub(crate) fn paint(painter: &egui::Painter, start: Pos2, text: String) -> egui::Rect {
     let (tokens, view) = (solidcraft_theme::Tokens::get(), solidcraft_theme::Tokens::view());
-    let galley = painter.layout_no_wrap(text, egui::FontId::proportional(tokens.font_small), view.text_dim);
+    let (fill, ink) = view.text_on_view();
+    let galley = painter.layout_no_wrap(text, egui::FontId::proportional(tokens.font_small), ink);
     let rect = egui::Rect::from_min_size(start, galley.size());
-    painter.rect_filled(rect.expand(3.0), tokens.radius_sm.saturating_sub(1), view.text_backing());
-    painter.galley(start, galley, view.text_dim);
+    painter.rect_filled(rect.expand(3.0), tokens.radius_sm.saturating_sub(1), fill);
+    painter.galley(start, galley, ink);
     rect
 }
 
@@ -124,26 +125,24 @@ mod tests {
         }
     }
 
-    /// #36534: the grey text stands on a backing that keeps it readable over a black, a grey and a
-    /// white body, in the light and the dark view.
+    /// #36534: the text stands on a backing that lets nothing of a body through, and reads on it, in
+    /// the light and the dark view.
     #[test]
     fn the_readout_reads_over_a_body_of_any_colour() {
         let mut h = Harness::new();
         for theme in ["light", "dark"] {
             h.call("ui.prefs", json!({"theme": theme}));
             h.frames(2);
-            let view = solidcraft_theme::Tokens::view();
+            let (fill, ink) = solidcraft_theme::Tokens::view().text_on_view();
             let ctx = crate::fonts::test_context();
             let mut text = egui::Rect::NOTHING;
             let mut out = ctx.run_ui(egui::RawInput::default(), |ui| text = paint(ui.painter(), egui::pos2(40.0, 40.0), "12.5, -7.0".to_owned()));
             out.textures_delta.clear();
             let at = |wanted: &dyn Fn(&egui::Shape) -> bool| out.shapes.iter().position(|s| wanted(&s.shape)).expect("drawn");
-            let back = at(&|s| matches!(s, egui::Shape::Rect(r) if r.fill == view.text_backing() && r.rect.contains_rect(text)));
+            let back = at(&|s| matches!(s, egui::Shape::Rect(r) if r.fill == fill && r.rect.contains_rect(text)));
             assert!(back < at(&|s| matches!(s, egui::Shape::Text(_))), "{theme}: the backing is under the text");
-            for body in [egui::Color32::BLACK, egui::Color32::from_gray(128), egui::Color32::WHITE] {
-                let ratio = solidcraft_theme::contrast_ratio(view.text_dim, body.blend(view.text_backing()));
-                assert!(ratio >= 4.4, "{theme}: {ratio} over {body:?}");
-            }
+            let ratio = solidcraft_theme::contrast_ratio(ink, fill);
+            assert!(fill.is_opaque() && ratio >= 4.5, "{theme}: {ink:?} on {fill:?}, {ratio}");
         }
     }
 
