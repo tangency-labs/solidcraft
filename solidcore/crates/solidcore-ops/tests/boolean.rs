@@ -167,9 +167,12 @@ fn shallow_band_a_rod_a_hair_into_a_thin_tube_joins_it() {
 /// the coordinates for a wall off its cylinder. Neighbours share a lens (`lens_area`) and no
 /// three holes a point, so n holes with m pairs of neighbours take n π r² − m L off the plate's
 /// section. The row leaves one solid; the ring, whose neighbours are one ring radius apart (a
-/// regular hexagon), cuts the middle free and leaves two. The row's faces: six of the plate and
-/// a wall for each end hole, two for each between. The ring's: the disc's wall and an outer wall
-/// for each hole, six inner walls, and a top and a bottom for each solid.
+/// regular hexagon), cuts the middle free and leaves two. A rod's seam stays an edge once its
+/// wall is cut in two, so it counts one face more. The row's faces after its first hole: six of
+/// the plate and one wall. After hole `i`, counted from 0: six of the plate, two walls for each
+/// end hole and three for each between, `7 + 3i`. The ring's: the disc's wall, an outer and an
+/// inner wall for each hole, one more for each hole's seam, and a top and a bottom for each
+/// solid.
 #[test]
 #[allow(clippy::disallowed_methods)] // the test's operands, not ops computing geometry
 fn shallow_band_overlapping_holes_far_from_the_origin_open_into_one() {
@@ -188,7 +191,7 @@ fn shallow_band_overlapping_holes_far_from_the_origin_open_into_one() {
                 let want = height
                     * (300.0 * r * r - holes * PI * r * r
                         + f64::from(i) * lens_area(r, 2.0 * r - gap));
-                let faces = 6 + if i == 0 { 1 } else { 2 * usize::from(i) };
+                let faces = 7 + 3 * usize::from(i);
                 let made = boolean(
                     round_tripped(&plate),
                     round_tripped(&hole),
@@ -228,7 +231,7 @@ fn shallow_band_overlapping_holes_far_from_the_origin_open_into_one() {
         BooleanOp::Subtract,
     );
     let want = height * (PI * radius * radius - 6.0 * PI * r * r + 6.0 * lens_area(r, ring));
-    shallow_band_judge("ring", made, (2, 17), want, &mut wrong);
+    shallow_band_judge("ring", made, (2, 23), want, &mut wrong);
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
@@ -263,13 +266,17 @@ fn shallow_band_judge(
     None
 }
 
-/// The edges within 0.1 of `at` that each of two operands has once the other is imprinted on
-/// it: their ends from `at`, tolerance and faces.
+/// What the check says of each of two operands as they are, and the edges within 0.1 of `at`
+/// that each has once the other is imprinted on it: their ends from `at`, tolerance and faces.
 fn shallow_band_trace(a: &Body, b: &Body, at: [f64; 3]) -> String {
     use std::fmt::Write as _;
 
     let mut out = String::new();
     for (name, body, tool) in [("body", a, b), ("tool", b, a)] {
+        let report = round_tripped(body).check(CheckLevel::All).unwrap();
+        if !report.is_valid() {
+            writeln!(out, "  {name} alone: {}", report.text).unwrap();
+        }
         let imprinted = match imprint_edges(round_tripped(body), round_tripped(tool)) {
             Ok((imprinted, _)) => imprinted,
             Err(e) => {
