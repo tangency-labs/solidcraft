@@ -144,6 +144,25 @@ pub(super) enum Side {
     Gone,
 }
 
+/// A curve a neighbour is carried on along, or joined to the moved edge by, from its corner.
+pub(super) struct Along {
+    pub(super) curve: Curve,
+    /// Whether the curve runs away from the corner, not towards it.
+    pub(super) away: bool,
+}
+
+impl Along {
+    /// How the loop runs along it, `before` whether the neighbour is the edge before the picked
+    /// one: that one's loop runs away from the corner, on to the moved edge.
+    pub(super) fn orientation(&self, before: bool) -> OrientType {
+        if self.away == before {
+            OrientType::Same
+        } else {
+            OrientType::Opposite
+        }
+    }
+}
+
 /// Where the moved edge ends at a corner.
 struct End {
     at: Point3,
@@ -694,19 +713,18 @@ fn on_curved(
 
 /// The curves from corner `c`'s neighbour to the moved edge's new end `at`, `side` what becomes of
 /// the neighbour, in the loop's order, each with whether it is new ground (carried or added, not
-/// only kept or cut). `along` is the curve it is carried or joined along, run from the corner; none
-/// for a straight one.
+/// only kept or cut). `along` is the curve it is carried or joined along; none for a straight one.
 pub(super) fn joined(
     k: &Kernel,
     c: &Corner<'_>,
     at: Point3,
     side: &Side,
-    along: Option<Curve>,
+    along: Option<Along>,
     tol: f64,
 ) -> Result<Vec<(NewCurve, bool)>> {
     let u = c.neighbour;
     let lengthens = match (side, &along) {
-        (Side::Carried, Some(along)) => is_straight(along, tol)?,
+        (Side::Carried, Some(along)) => is_straight(&along.curve, tol)?,
         _ => true,
     };
     let straight = lengthens && is_straight(&u.curve, tol)?;
@@ -731,14 +749,10 @@ pub(super) fn joined(
         }
         Side::Carried | Side::Square => {
             let joining = match along {
-                Some(curve) => NewCurve {
+                Some(along) => NewCurve {
                     from: None,
-                    curve,
-                    orientation: if c.before {
-                        OrientType::Same
-                    } else {
-                        OrientType::Opposite
-                    },
+                    orientation: along.orientation(c.before),
+                    curve: along.curve,
                 },
                 None => piece(c.at, at)?,
             };

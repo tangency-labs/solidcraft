@@ -13,21 +13,21 @@ use crate::surface::sphere::Sphere;
 use crate::surface::torus::{Torus, TorusOptions};
 
 const TOL: f64 = 1e-6;
-const PI: f64 = core::f64::consts::PI;
+pub(super) const PI: f64 = core::f64::consts::PI;
 
 /// A surface and the point `[s, h]` on it.
-struct On {
-    name: &'static str,
-    surface: Surface,
-    at: Box<dyn Fn(f64, f64) -> Point3>,
+pub(super) struct On {
+    pub(super) name: &'static str,
+    pub(super) surface: Surface,
+    pub(super) at: Box<dyn Fn(f64, f64) -> Point3>,
     /// The area between `h = -d` and `h = 0` over a length 1 of `h = 0`.
-    strip: Box<dyn Fn(f64) -> f64>,
+    pub(super) strip: Box<dyn Fn(f64) -> f64>,
 }
 
 impl On {
     /// The curve through `path` (`[s, h]` at 0 to 1) on the surface: the cubic through 33 of its
     /// points with its own derivatives at the ends, within 1e-7 of it for the curves here.
-    fn curve(&self, path: impl Fn(f64) -> [f64; 2]) -> Curve {
+    pub(super) fn curve(&self, path: impl Fn(f64) -> [f64; 2]) -> Curve {
         let point = |t: f64| {
             let [s, h] = path(t);
             (self.at)(s, h)
@@ -50,7 +50,7 @@ impl On {
         )
     }
 
-    fn line(&self, a: [f64; 2], b: [f64; 2]) -> Curve {
+    pub(super) fn line(&self, a: [f64; 2], b: [f64; 2]) -> Curve {
         self.curve(move |t| [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t])
     }
 
@@ -63,7 +63,7 @@ impl On {
     }
 
     /// The face inside `outline`, whose curves run round it counter-clockwise in `[s, h]`.
-    fn face(&self, k: &mut Kernel, outline: Vec<Curve>) -> (Brep, FaceId) {
+    pub(super) fn face(&self, k: &mut Kernel, outline: Vec<Curve>) -> (Brep, FaceId) {
         let domain = self.surface.natural_uv_domain_with_nurb(k).expect("a box");
         let (o, s, h) = (
             (self.at)(0.0, 1.0),
@@ -103,7 +103,7 @@ impl On {
     }
 
     /// The edge of `b` through `[s, h]`.
-    fn edge(&self, k: &Kernel, b: &Brep, s: f64, h: f64) -> EdgeId {
+    pub(super) fn edge(&self, k: &Kernel, b: &Brep, s: f64, h: f64) -> EdgeId {
         let p = (self.at)(s, h);
         *b.edge_list()
             .iter()
@@ -112,7 +112,7 @@ impl On {
     }
 
     /// `b` has a vertex at each of `points`, within 1e-5.
-    fn assert_corners(&self, b: &Brep, points: &[[f64; 2]]) {
+    pub(super) fn assert_corners(&self, b: &Brep, points: &[[f64; 2]]) {
         for [s, h] in points {
             let p = (self.at)(*s, *h);
             let near = |v| (b.vertex(v).expect("vertex").point - p).length() < 1e-5;
@@ -127,7 +127,7 @@ impl On {
 
 /// On a circle about z, the arc of radius `r` at height `z` from `s0` to `s1`, `s` measured along
 /// it from the y axis.
-fn circle(r: f64, z: f64, s0: f64, s1: f64) -> Curve {
+pub(super) fn circle(r: f64, z: f64, s0: f64, s1: f64) -> Curve {
     let deg = |s: f64| 90.0 + (s / r).to_degrees();
     Curve::from(create_arc(Point3::new(0.0, 0.0, z), r, deg(s0), deg(s1)).expect("arc"))
 }
@@ -166,7 +166,7 @@ fn cylinder(k: &Kernel, z0: f64, spline: bool) -> On {
 /// The torus of radii 20 and 10 about z, the outside of it over y > 0, or its B-spline form. The
 /// picked edge runs along its outer equator, of radius 30, `h` up its meridians, so a strip has
 /// the area int_0^d (20 + 10 cos(t / 10)) / 30 dt = (20 d + 100 sin(d / 10)) / 30 a length.
-fn torus(k: &Kernel, spline: bool) -> On {
+pub(super) fn torus(k: &Kernel, spline: bool) -> On {
     let part = Extent2d::from_bounds(0.0, -90.0, 180.0, 90.0);
     let options = TorusOptions::default();
     let t = Torus::create_canonical(k, &frame(), 20.0, 10.0, options, Some(&part));
@@ -185,7 +185,7 @@ fn torus(k: &Kernel, spline: bool) -> On {
 
 /// The sphere of radius 20, the picked edge on its equator, `h` up its meridians: a strip has the
 /// area 20 sin(d / 20) a length.
-fn sphere(k: &Kernel) -> On {
+pub(super) fn sphere(k: &Kernel) -> On {
     On {
         name: "sphere",
         surface: Surface::from(Sphere::create_canonical(k, &frame(), 20.0).expect("sphere")),
@@ -202,7 +202,7 @@ fn sphere(k: &Kernel) -> On {
 /// z = 4, `up` (1 or -1) the way of `h` along its rulings (down it, the sheet is flipped over in
 /// `s` too). The rulings meet at 18 sqrt 5 from that circle, so a strip a length 1 of it across is
 /// `d + up d^2 / (36 sqrt 5)`: unrolled it is a ring's.
-fn cone(k: &Kernel, up: f64) -> On {
+pub(super) fn cone(k: &Kernel, up: f64) -> On {
     let c = Cone::create_canonical(k, &frame(), 20.0, 10.0, 20.0, false, false).expect("cone");
     On {
         name: "cone",
@@ -217,7 +217,7 @@ fn cone(k: &Kernel, up: f64) -> On {
     }
 }
 
-fn every(k: &Kernel) -> Vec<On> {
+pub(super) fn every(k: &Kernel) -> Vec<On> {
     vec![
         cylinder(k, 0.0, false),
         cylinder(k, 0.0, true),
@@ -255,13 +255,13 @@ fn rounded(on: &On, round: [bool; 2]) -> Vec<Curve> {
     outline
 }
 
-fn area(k: &Kernel, b: &mut Brep, f: FaceId) -> f64 {
+pub(super) fn area(k: &Kernel, b: &mut Brep, f: FaceId) -> f64 {
     crate::mass::integrator::properties::face_area(k, b, f, 1e-10).expect("area")
 }
 
 /// `out` has `gain` more area than `b` (each edge within the tolerance of where it should be, some
 /// 50 long: 1e-4), `edges` edges and `added` of them neither old nor moved.
-fn assert_grown(
+pub(super) fn assert_grown(
     k: &Kernel,
     what: &str,
     (b, f): (&mut Brep, FaceId),
@@ -315,8 +315,7 @@ fn a_side_between_rounded_corners_ends_square() {
 }
 
 /// With one corner square its side is carried on to the moved edge as before, the other end is
-/// square: the same strip. The square corner's side is a ruling, lengthened, on the cylinder and
-/// the cone; on the others it is kept and its carried piece added.
+/// square: the same strip. The square corner's side, a ruling or a meridian, is lengthened.
 #[test]
 fn each_end_of_a_side_goes_by_its_own_corner() {
     let mut k = Kernel::default();
@@ -327,10 +326,8 @@ fn each_end_of_a_side_goes_by_its_own_corner() {
             let what = format!("{} {round:?}", on.name);
             let mut out = extend_trim_on_surface(&mut k, &b, f, e, 2.0, Continuity::Natural)
                 .unwrap_or_else(|e| panic!("{what}: {e:?}"));
-            let ruled = on.name.contains("cylinder") || on.name == "cone";
-            let counts = if ruled { [6, 1] } else { [7, 2] };
             let gain = 14.0 * (on.strip)(2.0);
-            assert_grown(&k, &what, (&mut b, f), &mut out, gain, counts);
+            assert_grown(&k, &what, (&mut b, f), &mut out, gain, [6, 1]);
             on.assert_corners(&out.brep, &[[-7.0, -2.0], [7.0, -2.0]]);
         }
     }
@@ -389,8 +386,7 @@ fn stepped(on: &On, corner: f64, foot: f64, depth: f64) -> Vec<Curve> {
 }
 
 /// At an inside corner the step's edge moved down 2 ends on the wall, cut back to there: straight
-/// below the corner, 1 past the moved edge's own end where the wall leans away (it runs on to it by
-/// one more edge) or 1 inside it where the wall leans under: 20, 21 and 19 more, the wall leaning
+/// below the corner, 1 past the moved edge's own end where the wall leans away (it runs on to it) or 1 inside it where the wall leans under: 20, 21 and 19 more, the wall leaning
 /// 1 in 2. A wall only 0.0005 past the end there, nearer than the intersector tells apart, is met
 /// the same way: 20.0005 more. 6 down the straight wall is gone, 60 more; 7 down is past it.
 #[test]
@@ -398,18 +394,13 @@ fn a_side_at_an_inside_corner_ends_on_its_neighbour() {
     let mut k = Kernel::default();
     for spline in [false, true] {
         let on = cylinder(&k, 10.0, spline);
-        for (foot, gain, counts) in [
-            (0.0, 20.0, [6, 0]),
-            (-3.0, 21.0, [7, 1]),
-            (3.0, 19.0, [6, 0]),
-            (-0.0015, 20.0005, [7, 1]),
-        ] {
+        for (foot, gain) in [(0.0, 20.0), (-3.0, 21.0), (3.0, 19.0), (-0.0015, 20.0005)] {
             let (mut b, f) = on.face(&mut k, stepped(&on, 0.0, foot, 6.0));
             let e = on.edge(&k, &b, 5.0, 0.0);
             let what = format!("{} {foot}", on.name);
             let mut out = extend_trim_on_surface(&mut k, &b, f, e, 2.0, Continuity::Natural)
                 .unwrap_or_else(|e| panic!("{what}: {e:?}"));
-            assert_grown(&k, &what, (&mut b, f), &mut out, gain, counts);
+            assert_grown(&k, &what, (&mut b, f), &mut out, gain, [6, 0]);
             on.assert_corners(&out.brep, &[[foot / 3.0, -2.0], [foot, -6.0], [10.0, -2.0]]);
         }
         let (mut b, f) = on.face(&mut k, stepped(&on, 0.0, 0.0, 6.0));
@@ -440,9 +431,8 @@ fn a_side_at_an_inside_corner_ends_on_its_neighbour_on_every_surface() {
         let e = on.edge(&k, &b, 5.0, 0.0);
         let mut out = extend_trim_on_surface(&mut k, &b, f, e, 2.0, Continuity::Natural)
             .unwrap_or_else(|e| panic!("{}: {e:?}", on.name));
-        let counts = if on.name == "cone" { [6, 0] } else { [7, 1] };
         let gain = 10.0 * (on.strip)(2.0);
-        assert_grown(&k, on.name, (&mut b, f), &mut out, gain, counts);
+        assert_grown(&k, on.name, (&mut b, f), &mut out, gain, [6, 0]);
         on.assert_corners(&out.brep, &[[0.0, -2.0], [0.0, -3.0], [10.0, -2.0]]);
     }
     let on = cone(&k, 1.0);
@@ -451,7 +441,7 @@ fn a_side_at_an_inside_corner_ends_on_its_neighbour_on_every_surface() {
     let mut out = extend_trim_on_surface(&mut k, &b, f, e, 2.0, Continuity::Natural)
         .unwrap_or_else(|e| panic!("a leaning wall: {e:?}"));
     let gain = 9.0 * (on.strip)(2.0) + 0.2 + 0.8 / (54.0 * 5f64.sqrt());
-    assert_grown(&k, "a leaning wall", (&mut b, f), &mut out, gain, [7, 1]);
+    assert_grown(&k, "a leaning wall", (&mut b, f), &mut out, gain, [6, 0]);
 }
 
 /// The step's inside corner filled at radius 4 about (4, -4): the edge from (4, 0) runs into the
@@ -477,7 +467,7 @@ fn a_side_ends_on_a_neighbour_that_curves_outward() {
         .unwrap_or_else(|e| panic!("{e:?}"));
     let root = 7f64.sqrt();
     let gain = 6.0 + 4.0 * PI - 1.5 * root - 8.0 * det::asin(0.75);
-    assert_grown(&k, "a filled step", (&mut b, f), &mut out, gain, [8, 1]);
+    assert_grown(&k, "a filled step", (&mut b, f), &mut out, gain, [7, 0]);
     on.assert_corners(&out.brep, &[[4.0 - root, -1.0], [10.0, -1.0]]);
 }
 

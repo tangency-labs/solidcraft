@@ -289,8 +289,8 @@ fn hit(
 /// The first point where `line` (a curve leaving `from`, on a parameter increasing away from
 /// it) meets `target` past `tol` from `from`: the point, its parameter on `target` and on
 /// `line`; `None` where they do not meet (the intersector's typed empty search). The one
-/// crossing a neighbour carried on meets the moved edge at, on a plane ([`hit`]) and on a curved
-/// surface ([`curved`]).
+/// crossing a neighbour carried on meets the moved edge at, on a plane ([`hit`]); a curved surface
+/// ([`curved`]) takes its own from [`crossings`].
 pub(super) fn first_crossing(
     k: &Kernel,
     line: &Curve,

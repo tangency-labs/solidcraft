@@ -38,10 +38,10 @@
 //! one side of it (a trimmed edge), or that has holes, grows its trim within the surface the
 //! same way, the plane's straight lines the surface's geodesics, as the kernel's
 //! [`extend_trim_on_surface`] makes it: the edge moved `distance` outward across the surface
-//! (its geodesic offset), its neighbours carried on along the geodesics leaving their ends
-//! along their tangents to meet it (or, at a rounded or an inside corner, kept or cut back), its
-//! holes kept, and the surface continued as asked past
-//! the sides of its box the new trim crosses.
+//! (its geodesic offset), its neighbours carried on to meet it, each as one longer edge: along
+//! the surface's own parameter line where it runs along one, else along the geodesic leaving its
+//! end along its tangent (or, at a rounded or an inside corner, kept or cut back), its holes
+//! kept, and the surface continued as asked past the sides of its box the new trim crosses.
 //!
 //! The edge is a record index ([`Order`]); which edge a pick means is the application's.
 //!
@@ -364,9 +364,9 @@ fn extension(
 ///   inside corner, kept or cut back), the same for every `how`; so is a whole one whose surface's widening is refused. A curved face that is not its
 ///   surface's whole box, has holes, or whose edge is not all of one side of the box (a trimmed
 ///   edge) grows its trim within its surface ([`extend_trim_on_surface`]: the edge moved
-///   `distance` outward across the surface, its neighbours carried on along the geodesics
-///   leaving their ends along their tangents or, at a rounded or an inside corner, kept or cut
-///   back), the surface continued past its box as `how` says
+///   `distance` outward across the surface, its neighbours carried on along the surface's
+///   parameter lines they run along, else along the geodesics leaving their ends along their
+///   tangents, or, at a rounded or an inside corner, kept or cut back), the surface continued past its box as `how` says
 ///   where the new trim crosses it.
 /// - A sheet of several faces that are the pieces of one surface, as the kernel splits a
 ///   surface into faces ([`one_surface`]: a skin through a section with a double knot is two
@@ -604,8 +604,8 @@ fn trim_grown(
 
 /// [`one_face`] on a curved face trimmed within its surface by its trim
 /// ([`extend_trim_on_surface`]): the edge, on its outer loop, moved `distance` outward across the
-/// surface, its neighbours carried on along the geodesics leaving their ends along their
-/// tangents, or at a rounded or an inside corner kept or cut back (not with `carried_only`:
+/// surface, its neighbours carried on along the surface's parameter lines they run along, else
+/// along the geodesics leaving their ends along their tangents, or at a rounded or an inside corner kept or cut back (not with `carried_only`:
 /// refused, [`extend_trim_carried_on_surface`]), the surface continued as `how` says past the
 /// sides of its box the new trim crosses.
 /// An offset or geodesic not within a tenth of the tolerance is `Unsupported` with its own

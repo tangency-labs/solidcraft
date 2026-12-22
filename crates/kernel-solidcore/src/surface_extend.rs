@@ -17,8 +17,9 @@
 //! parameter lines, and the face stays one face on the extended surface. Edges picked on two
 //! sides grow the box on both, meeting at the box's corner. A face trimmed within its surface
 //! (the edge not a whole side of its box: a trimmed edge) grows its trim instead: the edge moved
-//! out across the surface by the distance, the edges next to it carried along their tangents to
-//! meet it, the surface continued past its box (as the mode says) only where the moved edge
+//! out across the surface by the distance, the edges next to it carried on to meet it (each one
+//! longer edge: along the surface's own parameter line where it runs along one, else along its
+//! tangent), the surface continued past its box (as the mode says) only where the moved edge
 //! needs it, and the face stays one face (solidcore-ops' Extend, solidcore's
 //! `extend_trim_on_surface`; a plane's trim grows within its plane the same way).
 //!
