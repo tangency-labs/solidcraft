@@ -115,7 +115,9 @@ pub fn crossing_distances(
         };
         from += distance;
         out.push(from);
-        if !(from <= limit) {
+        // (a number that is none ends it too)
+        let within = from <= limit;
+        if !within {
             break;
         }
         from += tol;
