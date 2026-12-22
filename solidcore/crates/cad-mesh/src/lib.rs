@@ -61,9 +61,13 @@ pub struct Mesh {
     /// Per edge: a seam between two pieces of the same smooth surface (not drawn).
     #[serde(default)]
     pub seams: Vec<bool>,
-    /// Display-only tangent joins. Edge identities, picking and face groups stay intact.
+    /// Joins inside one smooth surface, omitted in the standard shaded view.
     #[serde(skip)]
     pub smooth_edges: Vec<bool>,
+    /// Joins with a common tangent plane, including fillet boundaries. Empty or missing
+    /// entries keep the standard presentation. Authored splits are never tangent here.
+    #[serde(skip)]
+    pub tangent_edges: Vec<bool>,
     /// Display-protected boundaries: certified current creases or authored splits.
     /// Overrides coarse seam fits; not a geometric/topological authority.
     #[serde(skip)]
@@ -106,6 +110,7 @@ impl Mesh {
             && [
                 self.seams.len(),
                 self.smooth_edges.len(),
+                self.tangent_edges.len(),
                 self.sharp_edges.len(),
                 self.edge_faces.len(),
             ]
@@ -174,6 +179,13 @@ impl Mesh {
     #[must_use]
     pub fn shaded_edge_visible(&self, index: usize) -> bool {
         self.edge_visible(index) && !self.smooth_edges.get(index).copied().unwrap_or(false)
+    }
+
+    /// Shaded edges with tangent joins hidden. Selection and wireframe keep every edge
+    /// they had before, including the hidden joins.
+    #[must_use]
+    pub fn sharp_edge_visible(&self, index: usize) -> bool {
+        self.shaded_edge_visible(index) && !self.tangent_edges.get(index).copied().unwrap_or(false)
     }
 
     /// Visibility in wireframe, including triangle-mesh outlines without B-rep identities.
@@ -291,6 +303,19 @@ mod tests {
             sides.iter().any(|s| *s == [c, a] || *s == [a, c]),
             "the shared diagonal"
         );
+    }
+
+    #[test]
+    fn sharp_edge_style_hides_only_known_tangent_joins_and_keeps_them_pickable() {
+        let mut mesh = fixture();
+        assert!(mesh.sharp_edge_visible(0), "unclassified boundary");
+        assert!(!mesh.sharp_edge_visible(1), "already hidden by smoothness");
+        mesh.tangent_edges = vec![true];
+        assert!(!mesh.sharp_edge_visible(0));
+        assert!(mesh.shaded_edge_visible(0) && mesh.edge_pickable(0));
+        assert!(mesh.buffers_within(LIMITS));
+        mesh.tangent_edges.extend([false, false]);
+        assert!(!mesh.buffers_within(LIMITS));
     }
 
     #[test]

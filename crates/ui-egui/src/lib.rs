@@ -667,7 +667,7 @@ pub struct UiState {
     pub lasso_select: bool,
     /// What a click on the model picks (#4255, `select.mode`).
     pub pick_mode: solidcraft_engine::PickMode,
-    /// 0: shaded with edges, 1: shaded, 2: wireframe, 3: shaded with hidden edges.
+    /// 0: shaded with edges, 1: shaded, 2: wireframe, 3: shaded with hidden edges, 4: shaded with sharp edges.
     pub visual_style: u8,
     /// What a left drag on a part moves (`assembly.drag_scope`, the Navigation Bar's Drag): kept
     /// for the session.
@@ -2225,7 +2225,7 @@ impl SolveApp {
             self.autosave_minutes = m.clamp(0.0, 600.0);
         }
         if let Some(s) = v.get("visual_style").and_then(Value::as_u64) {
-            self.ui.visual_style = u8::try_from(s.min(3)).unwrap_or(0);
+            self.ui.visual_style = u8::try_from(s.min(navigation_slots::VISUAL_STYLES.len() as u64 - 1)).unwrap_or(0);
         }
         // Browser folders the user opened or closed.
         let keys = |k: &str| -> std::collections::BTreeSet<String> {

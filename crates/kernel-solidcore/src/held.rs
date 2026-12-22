@@ -348,6 +348,8 @@ pub(crate) fn mesh_of(
         display_only_edges: false,
         seams,
         smooth_edges: smooth,
+        // A held kernel supplies no separate tangent classification.
+        tangent_edges: Vec::new(),
         sharp_edges: sharp,
         edge_faces,
     })

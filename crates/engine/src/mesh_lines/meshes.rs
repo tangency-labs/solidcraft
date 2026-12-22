@@ -271,6 +271,7 @@ pub(super) fn buffer_bytes(m: &Mesh) -> usize {
         + polyline_bytes(&m.edges)
         + m.seams.capacity()
         + m.smooth_edges.capacity()
+        + m.tangent_edges.capacity()
         + m.sharp_edges.capacity()
         + adjacency_bytes(&m.edge_faces)
 }
@@ -325,12 +326,13 @@ impl MeshBudget {
 fn trim_mesh(mesh: &mut Mesh, share: bool) -> Option<(usize, SharedEdges)> {
     mesh.seams = Vec::new();
     mesh.smooth_edges = Vec::new();
+    mesh.tangent_edges = Vec::new();
     mesh.sharp_edges = Vec::new();
     let adjacency = std::mem::take(&mut mesh.edge_faces);
     (share && adjacency.len() == mesh.edges.len()).then(|| {
         let bytes = adjacency_bytes(&adjacency);
         // A worker moves the edge polylines, copies their adjacency and flags each edge.
-        let workspace = polyline_bytes(&mesh.edges) + bytes + 3 * mesh.edges.len();
+        let workspace = polyline_bytes(&mesh.edges) + bytes + 4 * mesh.edges.len();
         (bytes, SharedEdges { adjacency, workspace })
     })
 }

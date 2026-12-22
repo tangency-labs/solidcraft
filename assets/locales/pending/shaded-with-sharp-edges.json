@@ -1,0 +1,26 @@
+{
+  "ar": {
+    "navbar.style.shaded_with_sharp_edges": "مظلل مع الحواف الحادة"
+  },
+  "de": {
+    "navbar.style.shaded_with_sharp_edges": "Schattiert mit scharfen Kanten"
+  },
+  "en": {
+    "navbar.style.shaded_with_sharp_edges": "Shaded with sharp edges"
+  },
+  "he": {
+    "navbar.style.shaded_with_sharp_edges": "מוצלל עם מקצועות חדים"
+  },
+  "ja": {
+    "navbar.style.shaded_with_sharp_edges": "鋭いエッジ付きシェーディング"
+  },
+  "ko": {
+    "navbar.style.shaded_with_sharp_edges": "날카로운 모서리 포함 음영"
+  },
+  "vi": {
+    "navbar.style.shaded_with_sharp_edges": "Tô bóng có cạnh sắc"
+  },
+  "zh": {
+    "navbar.style.shaded_with_sharp_edges": "带锐边着色"
+  }
+}

@@ -2,7 +2,7 @@
 //! smooth surface (the two faces meet with one tangent plane and one curvature across the edge,
 //! G2), and which it must keep because they are a crease or an authored split. A join that is
 //! only tangent (G1: a fillet's boundary, a plane tangent to a cylinder) is a feature line and is
-//! drawn.
+//! drawn by default. The sharp-edge style hides these joins too.
 //!
 //! One rule for every surface: at stations along the edge, each face's outward normal and its
 //! normal curvature across the edge are evaluated on its exact surface ([`Face::parameters`]) at
@@ -17,9 +17,9 @@
 //! [`crate::topo::seam_flags`]'s business). Unknown geometry (a station that does not evaluate)
 //! keeps its existing presentation.
 //!
-//! A drawing view's tangent edges are wider ([`tangent_joins`]): every join whose faces meet
-//! with one tangent plane (G1) at every station, a fillet's boundary included, and never an
-//! authored split.
+//! Drawings and the sharp-edge style also use the wider set of tangent edges ([`tangent_joins`]).
+//! These include every join whose faces share one tangent plane (G1) at every station, including
+//! a fillet's boundary. Authored splits stay visible.
 use cad_geom::det::DetMath;
 use solidcore_ops::eval_curve::ExactCurve;
 use solidcore_ops::eval_surface::ExactSurface;
@@ -94,16 +94,16 @@ struct Flags {
     tangent: Vec<bool>,
 }
 
-pub(crate) fn flags(body: &Body, mesh: &Mesh) -> (Vec<bool>, Vec<bool>) {
-    let Flags { smooth, sharp, .. } = crate::guard("smooth display edges", || Ok(classify(body, mesh, WORK))).unwrap_or_default();
-    (smooth, sharp)
+pub(crate) fn flags(body: &Body, mesh: &Mesh) -> (Vec<bool>, Vec<bool>, Vec<bool>) {
+    let Flags { smooth, sharp, tangent } = crate::guard("smooth display edges", || Ok(classify(body, mesh, WORK))).unwrap_or_default();
+    (smooth, sharp, tangent)
 }
 
 /// Per edge of `mesh` (the body's edges, in its record's order): whether its faces meet with one
 /// tangent plane all along it (G1, within [`ANGLE`] at every station), as a fillet's boundary or a
 /// plane tangent to a cylinder does, and it is not an authored split. These are the tangent edges
-/// a drawing view leaves out or draws as its setting says (#24560); the shaded view leaves out
-/// only the smooth (G2) ones among them. Empty where the body's geometry can't be measured.
+/// a drawing view leaves out or draws as its setting says (#24560). The default shaded view
+/// leaves out only the smooth (G2) ones. Empty where the body's geometry can't be measured.
 pub(crate) fn tangent_joins(body: &Body, mesh: &Mesh) -> Vec<bool> {
     crate::guard("tangent drawing edges", || Ok(classify(body, mesh, WORK))).unwrap_or_default().tangent
 }
@@ -604,6 +604,7 @@ mod tests {
         for index in authored {
             assert!(!mesh.smooth_edges[index]);
             assert!(mesh.shaded_edge_visible(index));
+            assert!(mesh.sharp_edge_visible(index), "an authored split stays visible");
         }
     }
 
@@ -641,6 +642,7 @@ mod tests {
             let miter = (corner(a) && (b.z - 10.).abs() < 1e-6) || (corner(b) && (a.z - 10.).abs() < 1e-6);
             assert!(!mesh.smooth_edges[i] && mesh.shaded_edge_visible(i) && mesh.edge_pickable(i), "edge {i} {a:?}..{b:?} is drawn");
             assert_eq!(mesh.sharp_edges[i], bottom || square_upright || miter, "edge {i} {a:?}..{b:?}: only the box's edges are creases");
+            assert_eq!(mesh.sharp_edge_visible(i), bottom || square_upright || miter, "edge {i}: only the fillet joins disappear");
         }
     }
 
@@ -727,6 +729,7 @@ mod tests {
                 .collect();
             assert!(boundaries.len() >= 2, "{name}: the round ends on the top face and on the outer wall: {boundaries:?}");
             for e in boundaries {
+                assert!(!mesh.sharp_edge_visible(e), "{name}: the sharp-edge style hides fillet boundary {e}");
                 assert!(
                     mesh.shaded_edge_visible(e) && mesh.edge_pickable(e),
                     "{name}: boundary {e} is drawn (smooth: {:?})",

@@ -1067,6 +1067,7 @@ pub enum VisualStyle {
     Shaded,
     Wireframe,
     ShadedWithHiddenEdges,
+    ShadedWithSharpEdges,
 }
 
 impl VisualStyle {
@@ -1077,13 +1078,14 @@ impl VisualStyle {
             VisualStyle::Shaded => 1,
             VisualStyle::Wireframe => 2,
             VisualStyle::ShadedWithHiddenEdges => 3,
+            VisualStyle::ShadedWithSharpEdges => 4,
         }
     }
 }
 
 reads!(
     visual_style_value -> VisualStyle,
-    "style must be shaded_with_edges, shaded, wireframe or shaded_with_hidden_edges"
+    "style must be shaded_with_edges, shaded, wireframe, shaded_with_hidden_edges or shaded_with_sharp_edges"
 );
 
 /// `view.visual_style`: how the model is drawn in the viewport. A display setting the window
@@ -1093,7 +1095,8 @@ reads!(
 pub struct VisualStyleParams {
     // Optional in the type and required in the schema (`style_required`): left out, the handler
     // refuses it with its own message.
-    /// `shaded_with_edges`, `shaded`, `wireframe` or `shaded_with_hidden_edges`.
+    /// `shaded_with_edges`, `shaded`, `wireframe`, `shaded_with_hidden_edges` or `shaded_with_sharp_edges`.
+    /// The last style keeps sharp edges and outlines while hiding the lines along fillets.
     #[serde(default, deserialize_with = "visual_style_value", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "VisualStyle")]
     pub style: Option<VisualStyle>,
@@ -1103,7 +1106,7 @@ pub struct VisualStyleParams {
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct VisualStyleResult {
     pub style: VisualStyle,
-    /// 0 for `shaded_with_edges`, 1 for `shaded`, 2 for `wireframe`, 3 for `shaded_with_hidden_edges`.
+    /// 0 for `shaded_with_edges`, 1 for `shaded`, 2 for `wireframe`, 3 for `shaded_with_hidden_edges`, 4 for `shaded_with_sharp_edges`.
     pub index: u8,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
