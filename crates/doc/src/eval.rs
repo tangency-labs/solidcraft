@@ -36773,8 +36773,12 @@ fn eval_feature_kind(
                     [x, x, x]
                 }
             };
-            if k.iter().any(|x| !(x.is_finite() && *x > 1e-9 && *x < 1e6)) {
+            // A positive factor outside the limits is named as such, not called "not positive".
+            if k.iter().any(|x| !(x.is_finite() && *x > 0.0)) {
                 return Err(DocError::Invalid("scale factors must be positive".into()));
+            }
+            if k.iter().any(|x| !(*x > 1e-9 && *x < 1e6)) {
+                return Err(DocError::Invalid("scale factors must be between 1e-9 and 1e6 (more than 1e-9, less than 1e6)".into()));
             }
             let o = match about {
                 None => origin.0,
