@@ -613,8 +613,8 @@ fn read_at<'a>(
         skipped |= any;
         shells.push(faces);
     }
-    // Check provenance after all cleanup, including faces deliberately left out by a
-    // recovery read. A successful build must never hide a missing source face.
+    // Name each source face the body really lacks, one a recovery read left out included. A
+    // face of no volume isn't one: the body is whole without it, and a note counts it already.
     let expected = item_shells(ex, item)?.0.into_iter().map(|s| shell_faces(ex, s).map(|(fs, _)| fs)).collect::<R<Vec<_>>>()?;
     let solid = b.finish(item, name, shells, if skipped || sheets { Kind::Open { voids: kind == Kind::Voids, outer: true } } else { kind }).and_then(
         |mut solid| {
@@ -641,7 +641,7 @@ fn read_at<'a>(
                     }
                     Err(why) => return Err(why),
                 };
-                if !imported.contains(&source) {
+                if !imported.contains(&source) && !solid.of_no_volume.contains(&source) {
                     let reason = if left_out.contains(&f) || left_out.contains(&source) {
                         "excluded while recovering the remaining faces"
                     } else {

@@ -4120,6 +4120,8 @@ fn a_void_of_no_volume_is_left_out() {
     let s = one_solid(&w.file(&[solid]));
     assert_eq!(counts(&s.brep), [2, 1, 6, 12, 8]);
     assert!(s.notes.iter().any(|n| n.starts_with("1 voids of no volume left out")), "{:?}", s.notes);
+    // The body is whole, so no face is named as missing.
+    assert!(!s.notes.iter().any(|n| n.contains("not imported")), "{:?}", s.notes);
 }
 
 fn tetrahedron_with_doubled_voids(triangles: &[([usize; 3], V)]) -> Solid {
@@ -9114,6 +9116,7 @@ fn a_face_between_two_edges_within_the_tolerance_is_left_out_as_read() {
         let s = one_solid(&stepped_block(Some(r)));
         assert_eq!((s.brep.faces.len(), s.brep.edges.len(), s.brep.vertices.len()), (8, 20, 14), "{what}: {:?}", s.notes);
         assert!(s.notes.iter().any(|n| n.starts_with("1 faces between two edges")), "{what}: {:?}", s.notes);
+        assert!(!s.notes.iter().any(|n| n.contains("not imported")), "{what}: {:?}", s.notes);
         for e in &s.brep.edges {
             assert_eq!(e.uses.len(), 2, "{what}: every edge bounds two faces");
         }

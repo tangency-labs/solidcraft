@@ -213,6 +213,9 @@ pub struct Solid {
     /// Each record face's `origin` as given to [`Assembly::add_face`], in the record's face
     /// order: how the reader names the face it came from.
     pub face_origin: Vec<u64>,
+    /// The `origin` of each face left out because it bounds nothing: a flat void's, a hairpin
+    /// wall's, one collapsed onto its edges. The body is whole without them; `notes` counts them.
+    pub of_no_volume: HashSet<u64>,
     /// Each record edge's `origin` as given to [`Assembly::add_edge`] (or
     /// [`Assembly::add_edge_on`]), in the record's edge order: how the reader names the edge it
     /// is (a part of, where the assembly split one). `None` for an edge the assembly made itself
@@ -1242,14 +1245,17 @@ impl<'t> Assembly<'t> {
         // it was, never by what the collapse made of it.
         let wide = dropped.iter().any(|(_, wide)| *wide);
         let mut note = format!("{} faces narrower than {} mm left out, their two sides made one edge", dropped.len(), self.tol);
-        let faces = dropped.iter().map(|(origin, _)| format!("#{origin}")).collect::<Vec<_>>().join(", ");
-        note += &format!(" (face {faces}: it encloses no area; the faces beside it meet where it was)");
+        if wide {
+            let faces = dropped.iter().map(|(origin, _)| format!("#{origin}")).collect::<Vec<_>>().join(", ");
+            note += &format!(" (face {faces}: it encloses no area; the faces beside it meet where it was)");
+        }
         let mut solid = match self.finish_as_given(item, name, shells, kind, &mut Vec::new(), &mut Vec::new()) {
             Ok(solid) => solid,
             Err(_) if wide => return Err(refusal),
             Err(e) => return Err(e),
         };
         solid.notes.insert(0, note);
+        solid.of_no_volume.extend(dropped.iter().map(|(origin, _)| *origin));
         Ok(solid)
     }
 
@@ -1267,25 +1273,14 @@ impl<'t> Assembly<'t> {
     ) -> R<Solid> {
         let mut notes = Vec::new();
         let mut shells = shells;
-        let before_shells = shells.clone();
+        let mut of_no_volume = self.origins(&shells);
         let flat_voids = self.drop_flat_voids(&mut shells, kind)?;
-        let retained: HashSet<u32> = shells.iter().flatten().map(|(f, _)| *f).collect();
-        for (f, _) in before_shells.iter().flatten() {
-            if !retained.contains(f) {
-                let origin = self.faces.get(*f as usize).ok_or("face reference")?.origin;
-                notes.push(format!("face #{origin} not imported: its flat void shell encloses no volume"));
-            }
-        }
         if flat_voids > 0 {
             notes.push(format!("{flat_voids} voids of no volume left out (each a flat sheet written on both sides, all its faces in one plane)"));
         }
-        let before: Vec<u64> = self.faces.iter().map(|f| f.origin).collect();
         let hairpins = self.drop_hairpin_faces(&mut shells)?;
-        let retained: HashSet<u64> = self.faces.iter().map(|f| f.origin).collect();
-        for origin in before {
-            if !retained.contains(&origin) {
-                notes.push(format!("face #{origin} not imported: a hairpin wall or its cap has no area within tolerance"));
-            }
+        for origin in self.origins(&shells) {
+            of_no_volume.remove(&origin);
         }
         if hairpins > 0 {
             notes.push(format!("{hairpins} walls no wider than {} mm left out (an outline running out and back along itself)", self.tol));
@@ -1421,14 +1416,12 @@ impl<'t> Assembly<'t> {
         }
         // A face between two edges that run alongside each other within the tolerance is left
         // out, where the read's own pcurves take it so, decided before it is made.
-        let before: Vec<u64> = self.faces.iter().map(|f| f.origin).collect();
+        let mut collapsed = self.origins(&shells);
         let lenses = self.collapse_coincident_pairs(&mut shells)?;
-        let retained: HashSet<u64> = self.faces.iter().map(|f| f.origin).collect();
-        for origin in before {
-            if !retained.contains(&origin) {
-                notes.push(format!("face #{origin} not imported: its coincident boundary edges were collapsed within tolerance"));
-            }
+        for origin in self.origins(&shells) {
+            collapsed.remove(&origin);
         }
+        of_no_volume.extend(collapsed);
         if lenses > 0 {
             notes.push(format!(
                 "{lenses} faces between two edges that lie within {} mm of each other left out, the two edges made one (SMLib's check fails such a face)",
@@ -1921,7 +1914,24 @@ impl<'t> Assembly<'t> {
             disagreement(&e, &face_origin)
         })?;
         let enclosing_shell_first = kind == Kind::Voids && sides_known && brep.shells.len() > 1;
-        Ok(Solid { item, name, product: None, brep, face_origin, edge_origin, sheet, notes, turned: turned_faces, enclosing_shell_first })
+        Ok(Solid {
+            item,
+            name,
+            product: None,
+            brep,
+            face_origin,
+            of_no_volume,
+            edge_origin,
+            sheet,
+            notes,
+            turned: turned_faces,
+            enclosing_shell_first,
+        })
+    }
+
+    /// The `origin` of every face `shells` hold.
+    fn origins(&self, shells: &[Vec<(u32, bool)>]) -> HashSet<u64> {
+        shells.iter().flatten().filter_map(|(f, _)| self.faces.get(*f as usize)).map(|f| f.origin).collect()
     }
 
     /// Leaves out the voids of a solid with voids that enclose no volume: a shell after the first
