@@ -199,6 +199,9 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
                     "id": string("Command id, e.g. \"solid.box\""),
                     "params": {"type": "object", "description": "The command's parameters"},
                     "delta": delta_schema(opts.step_mode),
+                    "wait_s": {"type": "number", "minimum": 0, "description": "Only with render.status: wait up to this many seconds \
+                        (at most 300) for the render to end (the job's phase completed, cancelled or failed; with no job, an empty \
+                        queue) before replying, instead of asking again and again; not in a batch step"},
                 }),
                 &["id"],
             ),
@@ -365,8 +368,9 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
              to edit an existing feature's field in the timeline, use execute/call_command with `timeline.edit` `{\"feature\": ..., \"set\": {...}}` after `timeline.inspect`) and re-evaluate the timeline. `value` is a number (mm) or an expression \
              (\"40 mm\", \"width * 2\", \"30 deg\"); `expression` is the same thing under the name the parameters.change command \
              uses. Give one of the two (both only when they agree). Returns the new value, the features recomputed (`recomputed`), the \
-             features whose earlier result for the same inputs was reused instead (`restored`, e.g. after setting a value back) and any \
-             features that now fail.",
+             features whose earlier result for the same inputs was reused instead (`restored`, e.g. after setting a value back), any \
+             features that now fail, and the features whose warning the change gave, changed or ended (`warnings`: [{feature, \
+             warning}], the warning now, null when it ended).",
             object(
                 json!({
                     "name": string("Parameter name"),
@@ -425,6 +429,9 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
              `camera` to any camera (as view.apply). \
              `grid: false` and `axes: false` leave the ground grid (on Z 0) and the origin's axes out of a model render. \
              `labels: \"bodies\"` adds names or numbered callouts to a model render and reports the labelled, unlabelled and hidden bodies. \
+             A model render shows the bodies the design shows, as browser.visibility and browser.opacity set them; \
+             `isolate`, `hide` and `opacity` change that for this one picture only (the design, what it shows and its undo history stay as they are): \
+             to look at parts inside others, hide the outer bodies or fade them with `opacity`. \
              A body whose appearance is see-through (appearance.assign with an `opacity` below 1) is drawn see-through, \
              so what is inside it shows: that is how to look at the body a cut would remove inside the material it meets.",
             object(
@@ -433,6 +440,7 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
                         "Standard view (iso, home, front, back, top, bottom, left, right, fit) or the name of a saved named view (default: keep the current one; headless starts at iso)"
                     ),
                     "camera": {"type": "object", "description": "Look from this camera instead: {target: [x,y,z], yaw, pitch, distance, fov?} (radians, mm; as view.save and view.apply)"},
+                    "fit": {"type": "boolean", "description": "true: frame the whole model, keeping the direction (after `camera`, a saved view or home; as view \"fit\"). A standard view already frames it, and a headless render starts framed"},
                     "path": string("Also keep the PNG at this path"),
                     "width": {"type": "integer", "description": "Render width in pixels (model renders; default 960)"},
                     "height": {"type": "integer", "description": "Render height in pixels (model renders; default 600)"},
@@ -440,6 +448,9 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
                     "grid": {"type": "boolean", "description": "false: leave the ground grid out of the render. It lies on Z 0 and cuts through a part that straddles it. Model renders only: default true, or as the app shows it when connected; with `grid` or `axes` a connected screenshot is a model render, and source \"window\" is an error"},
                     "axes": {"type": "boolean", "description": "false: leave the origin's three axes out of the render (see `grid`). Axes hidden with browser.visibility stay hidden"},
                     "labels": {"type": "string", "enum": ["bodies"], "description": "Label visible bodies or placed parts. Implies source \"model\"; source \"window\" is an error"},
+                    "isolate": {"type": "array", "description": "This picture only: show just these, as browser.visibility with isolate: true: body names, or occurrence paths ([ids]), not both. Implies source \"model\"", "items": {}},
+                    "hide": {"type": "array", "description": "This picture only: leave these out, as browser.visibility with visible: false: body (or other Browser item) names and occurrence paths ([ids]). Applied after `isolate`. Implies source \"model\"", "items": {}},
+                    "opacity": {"type": "array", "description": "This picture only: draw these see-through, each entry as browser.opacity's parameters, e.g. [{percent: 25, bodies: [\"Shell\"]}] (paths: [[ids]] for placements; 0 leaves them out). Implies source \"model\"", "items": {"type": "object"}},
                 }),
                 &[],
             ),
@@ -514,6 +525,7 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
                     "render_setup": string("usd: the saved render setup whose image textures a .usdz package holds (default: none)"),
                     "purpose": {"type": "string", "enum": ["interchange", "distribution"], "description": "usd: what the file is for: interchange (exact shapes beside meshes, for CAD) or distribution (meshes only with the pictures shown on the model, for viewers and game engines); exact_brep and images override it (default interchange)"},
                     "exact_brep": {"type": "boolean", "description": "usd: write each body's exact shape beside its mesh (default: true for interchange, false for distribution)"},
+                    "tendons": {"anyOf": [{"type": "boolean"}, {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1}}], "description": "mjcf: the cable routes written as spatial tendons through a site at each anchor: true for every route, or a list of route names (default: none)"},
                     "mimic": {"type": "boolean", "description": "urdf: write <mimic> for motion links (default false)"},
                     "name": string("sdf: the model's name (default: the folder's name)"),
                     "static": {"type": "boolean", "description": "sdf: scenery Gazebo never moves (default true; false with kinematics); false gives it the bodies' mass"},
@@ -800,7 +812,7 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
              The counts describe the tab, which can differ from the file on disk even when clean. \
              A file of another kind opens with an installed importer plugin that claims its extension (the `<plugin>.<entry>` tools \
              titled \"Open .ext files with …\" list them). \
-             A KiCad board takes the options `thickness`, `components`, `copper`, `silkscreen`, `color` and `representation`, the same as \
+             A KiCad board takes the options `thickness`, `components`, `copper`, `solder_mask`, `silkscreen`, `holes`, `color`, `representation` and `component_bodies`, the same as \
              `execute` with `doc.open` takes; a component model that could not be read is named in the reply's warnings, with why. A model is \
              read from the board's folder or from KiCad's own 3D model library on this machine; a model in another folder outside the agent's \
              folders is refused with the folder named, and the user allows it with `--allow-path`.",
@@ -1368,6 +1380,19 @@ fn call_command(b: &mut dyn Backend, a: &Map<String, Value>, opts: Options, ctx:
     if let Some(why) = crate::find::refusal(id, &params) {
         return text_result(&Value::String(enrich_command_error(id, &params, why)), true, opts);
     }
+    match a.get("wait_s").filter(|v| !v.is_null()).map(|v| v.as_f64().filter(|w| w.is_finite() && *w >= 0.0)) {
+        None => {}
+        Some(Some(wait)) if id == "render.status" => {
+            if wait_for_render(b, &params, wait.min(RENDER_WAIT_MAX_S), ctx) {
+                return text_result(&Value::String("cancelled: `call_command` was cancelled by client".into()), true, opts);
+            }
+        }
+        Some(Some(_)) => {
+            let id: String = id.chars().take(64).collect();
+            return text_result(&Value::String(format!("`wait_s` waits for a render: it goes with render.status, not {id}")), true, opts);
+        }
+        Some(None) => return text_result(&Value::String("`wait_s` must be a number of seconds, 0 or more".into()), true, opts),
+    }
     let mut call = Map::new();
     call.insert("command".into(), json!(id));
     call.insert("params".into(), params);
@@ -1376,6 +1401,63 @@ fn call_command(b: &mut dyn Backend, a: &Map<String, Value>, opts: Options, ctx:
         call.insert("delta".into(), v.clone());
     }
     execute(b, &call, opts, ctx)
+}
+
+/// The longest `call_command {id: "render.status", wait_s}` waits, in seconds: well inside an MCP
+/// client's own time limit for a call.
+const RENDER_WAIT_MAX_S: f64 = 300.0;
+
+/// How often a waiting `render.status` asks again.
+const RENDER_WAIT_POLL: std::time::Duration = if cfg!(test) { std::time::Duration::from_millis(1) } else { std::time::Duration::from_millis(500) };
+
+/// A `render.status` reply shows nothing left to wait for: the job it names has ended (completed,
+/// cancelled or failed), or, asked with no job, the queue has nothing running or waiting and no
+/// shot being prepared (`preparing`, present only while true: the claimed shot is in neither count).
+fn render_settled(status: &Value) -> bool {
+    match status.pointer("/progress/phase").and_then(Value::as_str) {
+        Some(phase) => matches!(phase, "completed" | "cancelled" | "failed"),
+        None => {
+            ["/queue/running", "/queue/waiting"].iter().all(|k| status.pointer(k).and_then(Value::as_u64) == Some(0))
+                && status.pointer("/queue/preparing").and_then(Value::as_bool) != Some(true)
+        }
+    }
+}
+
+/// `call_command {id: "render.status", wait_s}`: `render.status` never waits (it runs in the app),
+/// so the server asks again every [`RENDER_WAIT_POLL`] until the render has ended, `wait_s` has
+/// passed, the client cancels or a status fails, reporting progress as it goes (seconds waited of
+/// `wait_s`, the phase and its count as the message). The caller then sends the status once more as
+/// a plain call does, so the reply, an error included, is the one `render.status` gives. `true` when
+/// the client cancelled: the caller answers as every cancelled tool call is answered.
+fn wait_for_render(b: &mut dyn Backend, params: &Value, wait_s: f64, ctx: &CallContext) -> bool {
+    let start = std::time::Instant::now();
+    let end = start + std::time::Duration::from_secs_f64(wait_s);
+    while !ctx.is_cancelled() {
+        let Ok(status) = exec(b, "render.status", params.clone()) else { return false };
+        if render_settled(&status) {
+            return false;
+        }
+        let now = std::time::Instant::now();
+        if now >= end {
+            return false;
+        }
+        let phase = match status.get("progress") {
+            Some(p) => format!(
+                "{} {}/{}",
+                p.get("phase").and_then(Value::as_str).unwrap_or("running"),
+                p.get("done").and_then(Value::as_u64).unwrap_or(0),
+                p.get("total").and_then(Value::as_u64).unwrap_or(0)
+            ),
+            None => format!(
+                "queue: {} running, {} waiting",
+                status.pointer("/queue/running").and_then(Value::as_u64).unwrap_or(0),
+                status.pointer("/queue/waiting").and_then(Value::as_u64).unwrap_or(0)
+            ),
+        };
+        ctx.report_progress((now - start).as_secs_f64(), Some(wait_s), Some(&phase));
+        std::thread::sleep(RENDER_WAIT_POLL.min(end - now));
+    }
+    true
 }
 
 /// What `execute` or `batch` was told the design would measure once the call went through
@@ -2075,6 +2157,7 @@ fn dispatch(b: &mut dyn Backend, name: &str, a: &Map<String, Value>) -> Result<V
                     "expand_linked",
                     "pose",
                     "kinematics",
+                    "tendons",
                 ],
             ),
         ),
@@ -2194,7 +2277,7 @@ fn assistant(b: &mut dyn Backend, tool: &str, a: &Map<String, Value>) -> Result<
 /// The command catalog filtered by a case-insensitive substring of id, label, panel or tab
 /// (`list_commands`; not the parameter docs, which name other commands, #269).
 /// The keys of a `list_commands` entry, which `fields` may keep.
-const COMMAND_FIELDS: &[&str] = &["id", "label", "tab", "panel", "icon", "shortcut", "params", "enabled", "disabled_reason", "planned"];
+const COMMAND_FIELDS: &[&str] = &["id", "label", "tab", "panel", "ribbon", "icon", "shortcut", "params", "enabled", "disabled_reason", "planned"];
 
 /// How `list_commands` narrows the catalog (#11726): which commands, which keys of each, and
 /// which page. An unfiltered call with neither `compact` nor `fields` defaults to id-only entries;
@@ -2419,6 +2502,11 @@ fn batch_step(step: &Value) -> Result<(String, Value, Option<Narrow>), String> {
             if !inner.contains('.') && TOOL_STEPS.contains(&inner) {
                 return Err(format!("a `call_command` step runs an engine command, not the `{inner}` tool"));
             }
+            // A batch runs its steps back to back with the design held; a wait there would hold
+            // every later step, so `wait_s` is refused rather than dropped.
+            if a.get("wait_s").is_some_and(|v| !v.is_null()) {
+                return Err("`wait_s` is not read in a batch step: send `call_command {id: \"render.status\", wait_s}` on its own".into());
+            }
             mapped(inner, a.get("params").cloned().filter(Value::is_object).unwrap_or(json!({})))
         }
         "find_commands" => Err("`find_commands` is a tool, not a command: call it on its own".into()),
@@ -2469,6 +2557,7 @@ fn batch_step(step: &Value) -> Result<(String, Value, Option<Narrow>), String> {
                     "expand_linked",
                     "pose",
                     "kinematics",
+                    "tendons",
                 ],
             ),
         ),
@@ -3795,9 +3884,10 @@ fn batch_reply(r: &Value, len: usize, rollback: bool, verbose: bool, narrow: &dy
 
 /// `measure {summary: true}`: an `inspect.measure` reply cut down to what checks a stage against
 /// computed numbers: per body `name`, `volume_mm3`, `bbox`, `faces` and `closed` (a body that
-/// could not be measured keeps its `error`), `body_count` and the total volume. An `items`
+/// could not be measured keeps its `error`), `body_count` and the total volume, with the reply's
+/// `warnings` (bodies left out of the totals, #34440). An `items`
 /// reply is small already and goes through as it is.
-fn measure_summary(v: Value) -> Value {
+pub(crate) fn measure_summary(v: Value) -> Value {
     let Some(o) = v.as_object() else { return v };
     if !o.contains_key("bodies") {
         return v;
@@ -3821,7 +3911,7 @@ fn measure_summary(v: Value) -> Value {
         "bodies": bodies,
         "total": {"volume_mm3": o.get("total").and_then(|t| t.get("volume_mm3")).cloned().unwrap_or(Value::Null)},
     });
-    for key in ["offset", "truncated"] {
+    for key in ["offset", "truncated", "warnings"] {
         if let Some(val) = o.get(key) {
             out[key] = val.clone();
         }
@@ -4362,14 +4452,20 @@ fn capture(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<(Vec<u8>, Valu
         None => false,
     };
     let targeted_document = a.get("document").is_some_and(|v| !v.is_null());
+    // Bodies hidden, isolated or faded in this picture only: a model render of a copy.
+    let shown: Vec<(&str, Value)> =
+        solidcraft_engine::view::PICTURE_SHOWN_KEYS.into_iter().filter_map(|k| a.get(k).filter(|v| !v.is_null()).map(|v| (k, v.clone()))).collect();
     let window = match str_arg(a, "source") {
         Some("model") => false,
         Some("window") if labels => return Err("screenshot: `labels` applies to model renders; use source \"model\"".into()),
+        Some("window") if !shown.is_empty() => {
+            return Err("screenshot: `hide`, `isolate` and `opacity` apply to model renders; use source \"model\"".into());
+        }
         Some("window") if !guides.is_empty() => {
             return Err("screenshot: `grid` and `axes` apply to model renders; use source \"model\" (the window shows what it shows)".into());
         }
         Some("window") => true,
-        _ => b.has_ui() && guides.is_empty() && !targeted_document && !labels,
+        _ => b.has_ui() && guides.is_empty() && !targeted_document && !labels && shown.is_empty(),
     };
     if labels && !b.supports_body_labels()? {
         return Err(crate::backend::BODY_LABELS_NOT_ADVERTISED.into());
@@ -4393,6 +4489,11 @@ fn capture(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<(Vec<u8>, Valu
         }
         (None, None) => {}
     }
+    // `fit: true` frames the model from where the camera now looks; a standard view did already,
+    // but `home` keeps a saved home camera as it is.
+    if a.get("fit").and_then(Value::as_bool) == Some(true) && !str_arg(a, "view").is_some_and(|v| VIEWS.contains(&v) && v != "home") {
+        b.call("ui.view", json!({"view": "fit"}))?;
+    }
     let keep = str_arg(a, "path").filter(|p| !p.trim().is_empty()).map(str::to_string);
     let path = keep.clone().unwrap_or_else(|| {
         let n = SHOT.fetch_add(1, Ordering::Relaxed);
@@ -4407,6 +4508,9 @@ fn capture(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<(Vec<u8>, Valu
         }
         if labels {
             params["labels"] = json!("bodies");
+        }
+        for (k, v) in &shown {
+            params[*k] = v.clone();
         }
         b.call("ui.render", params)
     };

@@ -54,7 +54,9 @@ use solidcore::kernel::Kernel;
 use solidcore::query::api_queries::edge_closest_point;
 use solidcore::query::edge_turn::past_corner;
 pub use solidcore::query::edge_turn::PastCorner;
-use solidcore::surface::extend::{Continuity, ExtendRefusal, Extended};
+/// Why the kernel refuses an extension as too far ([`Error::TooFar`]).
+pub use solidcore::surface::extend::ExtendRefusal;
+use solidcore::surface::extend::{Continuity, Extended};
 use solidcore::surface::side::BoxSide;
 use solidcore::surface::surface::Surface;
 use solidcore::topology::brep::p1 as brep_p1;
@@ -82,7 +84,16 @@ pub enum Continuation {
     Tangent,
     /// Curvature continuous.
     Curvature,
+    /// Tangent continuous and flat: each row goes on straight along its end tangent, so the
+    /// extension does not bend back the way a mirrored (Tangent) one does.
+    Ruled,
 }
+
+/// [`Error::Unsupported`]'s reason for a [`Continuation::Ruled`] extension of an edge trimmed
+/// within a curved surface: its trim grows along the surface itself, which bends, so a flat
+/// run-off is not that; the caller builds the flat strip from the edge instead.
+pub const FLAT_RUN_OFF_OF_A_TRIMMED_EDGE: &str =
+    "a flat run-off of an edge trimmed within a curved surface is not grown on the surface";
 
 /// Where an extension's distance is met along the edge it grows past.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -203,8 +214,11 @@ fn side_edge(
 
 /// The kernel's refusal as the operation's: a weight vanishing, a pole, the apex or a full turn
 /// within the distance, or a length there not measurable to the kernel's stop, names the
-/// longest distance that works; a distance the kernel cannot meet to its stop, naming none, is
-/// not exact.
+/// longest distance that works; a trimmed face's offset folding or leaving its surface, or its
+/// grown trim running past the surface's continuation or across its outline, names none. Each
+/// keeps the kernel's reason ([`Error::TooFar`]'s `why`), so a caller searching for a length
+/// tells a distance too far by its kind. A distance the kernel cannot meet to its stop, naming
+/// none, is not exact.
 fn refused(e: SolidError) -> Error {
     match e {
         SolidError::ExtendRefused {
@@ -213,7 +227,12 @@ fn refused(e: SolidError) -> Error {
             ..
         }
         | SolidError::NotConverged { .. } => Error::NotExact,
-        SolidError::ExtendRefused { distance, .. } => Error::TooFar { largest: distance },
+        SolidError::ExtendRefused {
+            refusal, distance, ..
+        } => Error::TooFar {
+            largest: distance,
+            why: refusal,
+        },
         SolidError::Unsupported { reason, .. } => Error::Unsupported(reason),
         e => status(e),
     }
@@ -365,21 +384,23 @@ fn extension(
 ///   into one, an edge between two faces, a side whose collapse is undecided, a surface with no
 ///   exact extension; on a curved face trimmed within its surface, the trim refused
 ///   ([`extend_trim_on_surface`]: an outer loop of fewer than three edges, a neighbour that never
-///   meets the moved edge, neighbours meeting it the wrong way round, a new trim that crosses the
-///   face's other edges); on a plane, the trim refused ([`extend_trim`]: a neighbour that never meets the
+///   meets the moved edge, neighbours meeting it the wrong way round); on a plane, the trim refused ([`extend_trim`]: a neighbour that never meets the
 ///   moved edge, neighbours that cross, a moved edge crossing the others); across a curved face
 ///   and the planes beside it, the sheet not that ([`extended_side`]'s refusals: a plane's edge
 ///   that does not run on into a curved face, faces beyond the curved face and the planes beside
 ///   it, a curved face that is not a B-spline);
-/// - [`Error::TooFar`]: a weight would vanish, a pole, the apex or a full turn be reached, or
-///   the length not be measurable to the kernel's stop within the distance (with the longest
-///   that works, when the kernel names one);
+/// - [`Error::TooFar`], with the kernel's reason: a weight would vanish, a pole, the apex or a
+///   full turn be reached, or the length not be measurable to the kernel's stop within the
+///   distance (with the longest that works, when the kernel names one); on a curved face trimmed
+///   within its surface, the edge's geodesic offset folds over itself (the distance past the
+///   edge's radius of curvature on the surface) or runs off the surface past a side that cannot
+///   be continued, or the new trim runs past the surface's continuation or crosses the face's
+///   own outline (naming no distance);
 /// - [`Error::NotExact`]: the distance not met to the kernel's stop, no shorter one named; on a
 ///   plane, a spline edge's offset not within a tenth of the tolerance; on a curved face, the
 ///   edge's geodesic offset not within a tenth of the tolerance;
-/// - [`Error::Refused`]: on a curved face, the edge's geodesic offset refused with its reason
-///   (it folds over itself, the distance past the edge's radius of curvature on the surface; it
-///   runs off the surface past a side that cannot be continued);
+/// - [`Error::Refused`]: on a curved face, the edge's geodesic offset refused otherwise, with
+///   its reason (the surface singular on its way);
 /// - [`Error::NoEffect`]: the distance below the side's resolution (the shortest extension its
 ///   knot can carry is proved longer), or on a curved face trimmed within its surface not past
 ///   the body's tolerance: no extension, the sheet would be returned as it is;
@@ -418,6 +439,7 @@ pub fn extend_sheet_measured(
         Continuation::Natural => Continuity::Natural,
         Continuation::Tangent => Continuity::Tangent,
         Continuation::Curvature => Continuity::Curvature,
+        Continuation::Ruled => Continuity::Ruled,
     };
     // the sheet is only read: the result is a new body, and the record's edge is the sheet's own
     read_body("extend_sheet", sheet, |k, b| {
@@ -468,8 +490,13 @@ fn one_face(
         // surface past that side where one parameter means one distance all along it (or the
         // middle is asked); one trimmed within its surface (or with holes) grows its trim
         // within the surface, the surface continued past its box where the trim needs it
+        // (a flat run-off is not the trim grown along the bending surface: it is refused with
+        // its own reason, for the caller to build from the edge)
         let grow = match whole_box_side(k, b, f, &surf, &dom, holed, picked)? {
             Ok(s) => s,
+            Err(e) if trimmed_within(&e) && how == Continuity::Ruled => {
+                return Ok(Err(Error::Unsupported(FLAT_RUN_OFF_OF_A_TRIMMED_EDGE)))
+            }
             Err(e) if trimmed_within(&e) => {
                 return Ok(curved_trim_grown(k, b, f, picked, how, distance)?.map(plain))
             }
@@ -531,7 +558,7 @@ fn all_along(
         Err(e) => refused(e),
     };
     let uniform_up_to = match why {
-        Error::TooFar { largest } => largest,
+        Error::TooFar { largest, .. } => largest,
         _ => None,
     };
     let note = Some(ExtendNote::MiddleOnly { uniform_up_to, why });
@@ -901,6 +928,7 @@ pub fn extend_distances_at_corners(
         Continuation::Natural => Continuity::Natural,
         Continuation::Tangent => Continuity::Tangent,
         Continuation::Curvature => Continuity::Curvature,
+        Continuation::Ruled => Continuity::Ruled,
     };
     read_body("extend_distances_at_corners", sheet, |k, b| {
         let faces = brep_p1::faces(b, None)?;

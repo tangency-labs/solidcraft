@@ -208,11 +208,12 @@ fn drawn_over(item: &Item, fonts: &[Font], area: &Aabb2) -> bool {
 /// Check Drawing holds automatic labels to the drawing space, too. Preserve the paper-edge rule
 /// for labels placed by hand and reuse the existing finding if a label is already off the paper.
 fn automatic_labels_outside_room(d: &Drawing, sheet: u64, objects: &[SheetObject], outside: &[Finding]) -> Result<Vec<Finding>> {
-    let room = Room::on(crate::drawing_view::sheet(d, sheet, CHECK)?, CHECK)?;
+    let room = Room::on(crate::drawing_view::paper(d, sheet, CHECK)?.as_ref(), CHECK)?;
     let off_paper: HashSet<_> =
         outside.iter().filter(|f| f.object.kind == CheckedKind::ViewLabel).filter_map(|f| ids::decode(&f.object.id)).collect();
     let mut findings = Vec::new();
-    for placed in objects.iter().filter(|object| object.kind == ObjectKind::ViewLabel) {
+    // A detail's outline shares the ViewLabel kind but has a boundary of its own.
+    for placed in objects.iter().filter(|object| object.kind == ObjectKind::ViewLabel && object.boundary_mm.is_none()) {
         if room.holds(&placed.bounds_mm) || off_paper.contains(&placed.object) {
             continue;
         }

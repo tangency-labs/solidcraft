@@ -435,3 +435,97 @@ fn a_rail_through_the_circles_middles_is_told_from_guide_rails() {
     assert!(!rail_through_middles(&[a, b], &outside));
     assert!(!rail_through_middles(&[a], &quarter));
 }
+
+/// A quadratic parabola C(t)=(20t,4t(1-t),0) has speed sqrt(400+(4-8t)^2).
+/// It meets x=10 at exactly half its length by reflection symmetry. Transport preserves
+/// its plane normal, including where the tangent turns back towards the x axis.
+#[test]
+fn a_spline_centerline_uses_exact_crossings_and_planar_transport() {
+    use solidcore::nurbs::{
+        crv_basic::Curve as NurbCurve,
+        math::{CPoint, NOW},
+    };
+    use solidcore::sweep::stations::{stations, Laws, Stop};
+    let c = NurbCurve::new(
+        vec![
+            CPoint::new(0.0, 0.0, 0.0, NOW),
+            CPoint::new(10.0, 2.0, 0.0, NOW),
+            CPoint::new(20.0, 0.0, 0.0, NOW),
+        ],
+        2,
+        vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+    )
+    .unwrap();
+    let path = Path {
+        pieces: vec![Piece::Spline(c)],
+    };
+    let k = Kernel::default();
+    let met = path
+        .plane_crossings(Point3::new(10.0, 0.0, 0.0), Vec3::X)
+        .unwrap();
+    assert_eq!(met.len(), 1);
+    assert!((met[0] - 0.5).abs() < 1e-10);
+    let placed = stations(
+        &k,
+        &path,
+        Vec3::new(20.0, 4.0, 0.0),
+        &Laws::default(),
+        &[Stop::At(0.5), Stop::At(1.0)],
+    )
+    .unwrap();
+    assert!(placed[0].at.distance(Point3::new(10.0, 1.0, 0.0)) < 1e-9);
+    // The third column is the transported world z vector.
+    for frame in placed {
+        assert!((frame.m[2] - Vec3::Z).length() < 1e-10);
+    }
+}
+
+#[test]
+fn a_non_g1_spline_centerline_names_its_knot_tangents() {
+    use solidcore::nurbs::{
+        crv_basic::Curve as NurbCurve,
+        math::{CPoint, NOW},
+    };
+    let c = NurbCurve::new(
+        vec![
+            CPoint::new(0.0, 0.0, 0.0, NOW),
+            CPoint::new(10.0, 0.0, 0.0, NOW),
+            CPoint::new(10.0, 10.0, 0.0, NOW),
+        ],
+        1,
+        vec![0.0, 0.0, 0.5, 1.0, 1.0],
+    )
+    .unwrap();
+    let err = Path {
+        pieces: vec![Piece::Spline(c)],
+    }
+    .length()
+    .unwrap_err();
+    assert!(reason(&err).contains("non-G1 spline centerline"), "{err}");
+}
+
+#[test]
+fn a_degenerate_spline_centerline_names_its_stationary_span() {
+    use solidcore::nurbs::{
+        crv_basic::Curve as NurbCurve,
+        math::{CPoint, NOW},
+    };
+    let c = NurbCurve::new(
+        vec![
+            CPoint::new(0.0, 0.0, 0.0, NOW),
+            CPoint::new(0.0, 0.0, 0.0, NOW),
+        ],
+        1,
+        vec![0.0, 0.0, 1.0, 1.0],
+    )
+    .unwrap();
+    let err = Path {
+        pieces: vec![Piece::Spline(c)],
+    }
+    .length()
+    .unwrap_err();
+    assert!(
+        reason(&err).contains("degenerate spline centerline"),
+        "{err}"
+    );
+}

@@ -1208,6 +1208,10 @@ fn measure_summary_keeps_only_the_check_fields() {
     assert_eq!(r["results"][0], m, "{r}");
     assert_eq!(r["results"][1], full, "{r}");
     assert_eq!(raw_tool(&mut s, "measure", json!({"summary": "yes"}))["error"]["code"], -32602);
+
+    // A reply that says bodies are left out of its totals still says so (#34440).
+    let said = json!({"body_count": 0, "bodies": [], "total": {"volume_mm3": 0.0}, "warnings": ["left out"]});
+    assert_eq!(crate::tools::measure_summary(said.clone()), said);
 }
 
 #[test]
@@ -1818,6 +1822,168 @@ fn check_parameters_falls_back_per_name_and_says_when_the_restore_failed() {
     assert!(body["restore_error"].as_str().unwrap().contains("still running"), "{body}");
     assert!(body["note"].as_str().unwrap().contains("STILL HOLDS"), "{body}");
     assert_eq!(body["measure"]["total"]["volume_mm3"], 12.5, "{body}");
+}
+
+/// `render.status` never waits; `call_command {id: "render.status", wait_s}` has the server ask
+/// again until the job has ended (or, with no job, the queue is empty) or the time is up, and the
+/// reply is the last status as a plain call gives it. `wait_s` goes with `render.status` only.
+#[test]
+fn call_command_waits_for_a_render_with_wait_s() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+    solidcraft_engine_app::install();
+    // Each `render.status` gives the next phase of `phases`, the last one from then on.
+    let app = |phases: &'static [&'static str]| {
+        let n = Rc::new(Cell::new(0usize));
+        let seen = n.clone();
+        let backend = Answers {
+            calls: Vec::new(),
+            answer: Box::new(move |method, p| match (method, p["command"].as_str().unwrap_or_default()) {
+                ("engine.execute", "render.status") if p["params"].get("job").is_none() => {
+                    let i = n.get();
+                    n.set(i + 1);
+                    let running = u64::from(phases.get(i).copied().unwrap_or(phases[phases.len() - 1]) != "completed");
+                    Ok(json!({"queue": {"running": running, "waiting": 0, "job": null, "shot": null, "error": null}}))
+                }
+                ("engine.execute", "render.status") if p["params"]["job"]["serial"] == 404 => Err("render.status: unknown job".into()),
+                ("engine.execute", "render.status") => {
+                    let i = n.get();
+                    n.set(i + 1);
+                    let phase = phases.get(i).copied().unwrap_or(phases[phases.len() - 1]);
+                    Ok(json!({"progress": {"phase": phase, "done": i, "total": 256}, "queue": {"running": 1, "waiting": 0}}))
+                }
+                (m, c) => Err(format!("unknown method `{m}` ({c})")),
+            }),
+        };
+        (backend, seen)
+    };
+    let job = json!({"session": 1, "serial": 2, "generation": 3});
+    let body = |r: &Value| -> Value { serde_json::from_str(r["content"][0]["text"].as_str().unwrap()).unwrap() };
+    let statuses = |b: &Answers| b.calls.iter().filter(|(_, p)| p["command"] == "render.status").count();
+
+    // Waits through queued and running to the end: the reply is the completed status.
+    let (mut b, _) = app(&["queued", "running", "running", "encoding", "completed"]);
+    let r = crate::tools::call_tool(&mut b, "call_command", &json!({"id": "render.status", "params": {"job": job}, "wait_s": 60}));
+    assert_ne!(r["isError"], json!(true), "{r}");
+    assert_eq!(body(&r)["progress"]["phase"], "completed", "{r}");
+    assert_eq!(statuses(&b), 6, "five until it ended, then the reply itself");
+
+    // Failed and cancelled end the wait too.
+    for end in ["failed", "cancelled"] {
+        let (mut b, _) = app(if end == "failed" { &["running", "failed"] } else { &["running", "cancelled"] });
+        let r = crate::tools::call_tool(&mut b, "call_command", &json!({"id": "render.status", "params": {"job": job}, "wait_s": 60}));
+        assert_eq!(body(&r)["progress"]["phase"], end, "{r}");
+    }
+
+    // With no job it waits for the queue to empty.
+    let (mut b, _) = app(&["running", "running", "completed"]);
+    let r = crate::tools::call_tool(&mut b, "call_command", &json!({"id": "render.status", "wait_s": 60}));
+    assert_eq!(body(&r)["queue"]["running"], 0, "{r}");
+    assert_eq!(statuses(&b), 4, "{:?}", b.calls);
+
+    // The time runs out: the reply is the status then, not an error.
+    let (mut b, _) = app(&["running"]);
+    let r = crate::tools::call_tool(&mut b, "call_command", &json!({"id": "render.status", "params": {"job": job}, "wait_s": 0.02}));
+    assert_ne!(r["isError"], json!(true), "{r}");
+    assert_eq!(body(&r)["progress"]["phase"], "running", "{r}");
+    assert!(statuses(&b) >= 2, "{:?}", b.calls);
+
+    // Without wait_s nothing changes: one status.
+    let (mut b, _) = app(&["running"]);
+    let r = crate::tools::call_tool(&mut b, "call_command", &json!({"id": "render.status", "params": {"job": job}}));
+    assert_eq!(body(&r)["progress"]["phase"], "running", "{r}");
+    assert_eq!(statuses(&b), 1);
+
+    // A status that fails ends the wait; the reply is its error.
+    let (mut b, _) = app(&["running"]);
+    let gone = json!({"session": 1, "serial": 404, "generation": 3});
+    let r = crate::tools::call_tool(&mut b, "call_command", &json!({"id": "render.status", "params": {"job": gone}, "wait_s": 60}));
+    assert_eq!(r["isError"], json!(true), "{r}");
+    assert!(r["content"][0]["text"].as_str().unwrap().contains("unknown job"), "{r}");
+    assert_eq!(statuses(&b), 2, "{:?}", b.calls);
+
+    // Refused, before anything runs: wait_s with another command, or not a number.
+    for (args, why) in [
+        (json!({"id": "solid.box", "params": {"length": 1, "width": 1, "height": 1}, "wait_s": 5}), "goes with render.status"),
+        (json!({"id": "render.status", "wait_s": "soon"}), "number of seconds"),
+        (json!({"id": "render.status", "wait_s": -1}), "number of seconds"),
+    ] {
+        let (mut b, _) = app(&["running"]);
+        let r = crate::tools::call_tool(&mut b, "call_command", &args);
+        assert_eq!(r["isError"], json!(true), "{args}: {r}");
+        assert!(r["content"][0]["text"].as_str().unwrap().contains(why), "{args}: {r}");
+        assert!(b.calls.is_empty(), "{args}: {:?}", b.calls);
+    }
+    let def = tool_definitions().into_iter().find(|d| d["name"] == "call_command").unwrap();
+    assert_eq!(def["inputSchema"]["properties"]["wait_s"]["type"], "number", "{def}");
+
+    // With no job, a queue preparing its next shot (in neither count) is not empty yet.
+    let queues = [json!({"running": 0, "waiting": 0, "preparing": true}), json!({"running": 1, "waiting": 0}), json!({"running": 0, "waiting": 0})];
+    let n = Rc::new(Cell::new(0usize));
+    let seen = n.clone();
+    let mut b = Answers {
+        calls: Vec::new(),
+        answer: Box::new(move |_, _| {
+            let i = n.get();
+            n.set(i + 1);
+            Ok(json!({"queue": queues[i.min(2)].clone()}))
+        }),
+    };
+    let r = crate::tools::call_tool(&mut b, "call_command", &json!({"id": "render.status", "wait_s": 60}));
+    assert_eq!(body(&r)["queue"]["running"], 0, "{r}");
+    assert_eq!(body(&r)["queue"].get("preparing"), None, "{r}");
+    assert_eq!(seen.get(), 4, "preparing, running, empty, then the reply");
+}
+
+/// A client cancelling `call_command {id: "render.status", wait_s}` mid-wait gets the answer every
+/// cancelled tool call gets, and no further `render.status` runs.
+#[test]
+fn a_cancelled_render_wait_answers_as_cancelled() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    solidcraft_engine_app::install();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let flag = cancel.clone();
+    let mut b = Answers {
+        calls: Vec::new(),
+        answer: Box::new(move |_, _| {
+            flag.store(true, Ordering::SeqCst);
+            Ok(json!({"progress": {"phase": "running", "done": 1, "total": 256}, "queue": {"running": 1, "waiting": 0}}))
+        }),
+    };
+    let ctx = crate::tools::CallContext { cancel: Some(cancel), ..Default::default() };
+    let job = json!({"session": 1, "serial": 2, "generation": 3});
+    let r = crate::tools::call_tool_with_context(
+        &mut b,
+        "call_command",
+        &json!({"id": "render.status", "params": {"job": job}, "wait_s": 60}),
+        crate::Options::default(),
+        &ctx,
+    );
+    assert_eq!(r["isError"], json!(true), "{r}");
+    assert_eq!(r["content"][0]["text"], "cancelled: `call_command` was cancelled by client", "{r}");
+    assert_eq!(b.calls.len(), 1, "the status that saw the cancel, no reply status after it: {:?}", b.calls);
+}
+
+/// A batch runs its steps back to back, so a `call_command` step's `wait_s` is refused before
+/// anything runs rather than dropped; the same step without it runs.
+#[test]
+fn a_batch_step_refuses_wait_s() {
+    solidcraft_engine_app::install();
+    let mut b = Answers { calls: Vec::new(), answer: Box::new(|_, _| Ok(json!({"queue": {"running": 0, "waiting": 0}}))) };
+    let step = |extra: Value| {
+        let mut p = json!({"id": "render.status"});
+        if !extra.is_null() {
+            p["wait_s"] = extra;
+        }
+        json!({"commands": [{"command": "call_command", "params": p}]})
+    };
+    let r = crate::tools::call_tool(&mut b, "batch", &step(json!(30)));
+    assert_eq!(r["isError"], json!(true), "{r}");
+    assert!(r["content"][0]["text"].as_str().unwrap().contains("`wait_s` is not read in a batch step"), "{r}");
+    assert!(b.calls.iter().all(|(_, p)| p["command"] != "render.status"), "{:?}", b.calls);
+    let r = crate::tools::call_tool(&mut b, "batch", &step(Value::Null));
+    assert_ne!(r["isError"], json!(true), "{r}");
 }
 
 /// A reply that shows a sketch's lost projection (the app's "… is lost; delete the projection or
@@ -2744,6 +2910,10 @@ fn tool_unknown_commands_suggest_equivalent_verbs() {
         ("parameters.create", "parameters.add"),
         ("render.lights.create", "render.lights.add"),
         ("render.lights.delete", "render.lights.remove"),
+        // The design file's namespaces: `doc.open` and `file.save` are both real.
+        ("doc.save", "file.save"),
+        ("doc.export", "file.export"),
+        ("file.open", "doc.open"),
     ] {
         for name in ["describe_command", "execute", "batch"] {
             let step = json!({"command": id, "params": {}});
@@ -3056,6 +3226,24 @@ fn list_commands_narrows_by_prefix_panel_fields_and_page() {
         let r = raw_tool(&mut s, "batch", json!({"commands": [{"command": "list_commands", "params": bad.clone()}]}));
         assert!(r["result"]["isError"] == json!(true) || r.to_string().contains(&format!("`{key}`")), "{bad} as a step: {r}");
     }
+}
+
+#[test]
+fn list_commands_projects_ribbon_placements() {
+    let mut s = server();
+    let def = tool_definitions().into_iter().find(|d| d["name"] == "list_commands").unwrap();
+    assert!(def["inputSchema"]["properties"]["fields"]["items"]["enum"].as_array().unwrap().contains(&json!("ribbon")));
+    let projected = tool(&mut s, "list_commands", json!({"prefix": "sketch.create", "fields": ["id", "ribbon"]}));
+    let entries = projected.as_array().unwrap();
+    assert!(!entries.is_empty(), "{projected}");
+    assert!(entries.iter().all(|entry| entry.as_object().unwrap().keys().eq(["id", "ribbon"].iter())), "{projected}");
+    let sketch = entries.iter().find(|entry| entry["id"] == "sketch.create").unwrap();
+    assert!(
+        sketch["ribbon"].as_array().unwrap().contains(&json!({
+            "tab": "Model", "group": "Sketch", "label": "New Sketch", "in_menu": false
+        })),
+        "{sketch}"
+    );
 }
 
 /// Compatibility shim (docs/compatibility.md): a design saved before the rename (old extension
@@ -3625,6 +3813,27 @@ fn screenshot_renders_a_saved_named_view() {
     assert_eq!(shot(&mut s, "iso"), iso);
 }
 
+/// `fit: true` frames the whole model from where a camera looks: from far away and from close by
+/// in the same direction, the fitted pictures are the same; without it the far one stays far.
+#[test]
+fn screenshot_fit_frames_the_model_from_the_cameras_direction() {
+    if !renders() {
+        return;
+    }
+    let mut s = server();
+    tool(&mut s, "execute", json!({"command": "solid.box", "params": {"length": 40, "width": 20, "height": 10}}));
+    let shot = |s: &mut Server, distance: f64, fit: bool| {
+        let camera = json!({"target": [20, 10, 5], "yaw": 0.5, "pitch": -0.6, "distance": distance});
+        let img = tool(s, "screenshot", json!({"camera": camera, "fit": fit, "width": 96, "height": 64}));
+        img["data"].as_str().unwrap_or_default().to_string()
+    };
+    let far = shot(&mut s, 5000.0, false);
+    let far_fitted = shot(&mut s, 5000.0, true);
+    assert!(far_fitted.starts_with("iVBORw0KGgo"), "not a PNG");
+    assert_ne!(far_fitted, far, "fit left the far camera where it was");
+    assert_eq!(shot(&mut s, 60.0, true), far_fitted, "fit depends on how far the camera was");
+}
+
 /// The ground grid lies on Z 0 and cuts through a part that straddles it: `grid: false` and
 /// `axes: false` leave it and the origin's axes out of the render. An axis hidden with
 /// `browser.visibility` stays out whatever `axes` says.
@@ -3703,6 +3912,57 @@ fn headless_screenshot_labels_visible_bodies_and_reports_occlusion() {
     assert_eq!(info["hidden"], json!([{"body":"Rear"}]), "{info}");
 }
 
+/// A screenshot's own `hide`, `isolate` and `opacity` show the part inside another without
+/// changing the design: the hidden body has no pixels in that picture, and the next picture and
+/// the design's undo history are as before.
+#[test]
+fn headless_screenshot_hides_isolates_and_fades_bodies_for_one_picture() {
+    if !renders() {
+        return;
+    }
+    let mut s = server();
+    for (name, size, z) in [("Rear", 18, 0), ("Front", 30, 10)] {
+        tool(
+            &mut s,
+            "execute",
+            json!({"command":"solid.box", "params":{
+                "length":size, "width":size, "height":4, "center":[0,0,z], "operation":"new", "body_name":name
+            }}),
+        );
+    }
+    let shoot = |s: &mut Server, extra: Value| {
+        let mut args = json!({"view": "top", "width": 320, "height": 200, "grid": false, "axes": false, "labels": "bodies"});
+        args.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        let shot = raw_tool(s, "screenshot", args);
+        assert_ne!(shot["result"]["isError"], true, "{shot}");
+        let content = &shot["result"]["content"];
+        let info: Value = serde_json::from_str(content[1]["text"].as_str().unwrap()).unwrap();
+        let labelled: Vec<Value> = info["labelled"].as_array().unwrap().iter().map(|l| l["body"].clone()).collect();
+        (content[0]["data"].clone(), labelled, info["hidden"].clone())
+    };
+    let (plain, labelled, hidden) = shoot(&mut s, json!({}));
+    assert_eq!((labelled, hidden), (vec![json!("Front")], json!([{"body":"Rear"}])), "Front covers Rear from the top");
+    // Hiding the cover shows what is under it; isolating it shows only it.
+    let (picture, labelled, hidden) = shoot(&mut s, json!({"hide": ["Front"]}));
+    assert_eq!((labelled, hidden), (vec![json!("Rear")], json!([])));
+    assert_ne!(picture, plain);
+    let (_, labelled, hidden) = shoot(&mut s, json!({"isolate": ["Rear"]}));
+    assert_eq!((labelled, hidden), (vec![json!("Rear")], json!([])));
+    let (faded, _, _) = shoot(&mut s, json!({"opacity": [{"percent": 25, "bodies": ["Front"]}]}));
+    assert!(faded != plain && faded != picture, "a faded cover is neither drawn solid nor left out");
+    // The design shows both, as before, and the last undo step is still the second box.
+    assert_eq!(shoot(&mut s, json!({})).0, plain);
+    let d = tool(&mut s, "inspect_design", json!({"measure": false}));
+    assert!(d["bodies"].as_array().unwrap().iter().all(|b| b["visible"] == true), "{d}");
+    tool(&mut s, "undo", json!({}));
+    let d = tool(&mut s, "inspect_design", json!({"measure": false}));
+    assert_eq!(d["bodies"].as_array().unwrap().len(), 1, "{d}");
+    // A name that names nothing is an error.
+    let shot = raw_tool(&mut s, "screenshot", json!({"hide": ["Missing"]}));
+    assert_eq!(shot["result"]["isError"], true, "{shot}");
+    assert!(shot["result"]["content"][0]["text"].as_str().unwrap().contains("`hide`"), "{shot}");
+}
+
 /// Bridged to an app, guides and labels ask for a model render and travel with it. Without
 /// either the window is captured as before. Window captures cannot have these options.
 #[test]
@@ -3758,8 +4018,18 @@ fn bridged_screenshots_with_guides_or_labels_are_model_renders() {
     let (calls, r) = shoot(json!({"source": "model", "grid": false}), true);
     assert!(r["isError"] != json!(true), "{r}");
     assert_eq!(calls, [("ui.render".to_string(), json!({"path": path, "width": 64, "height": 48, "grid": false}))]);
+    // A picture's own Show/Hide and Opacity make it a model render and travel with it.
+    let opacity = json!([{"percent": 25, "bodies": ["Shell"]}]);
+    let (calls, r) = shoot(json!({"hide": ["Shell"], "isolate": [[4]], "opacity": opacity}), true);
+    assert!(r["isError"] != json!(true), "{r}");
+    let render = json!({"path": path, "width": 64, "height": 48, "hide": ["Shell"], "isolate": [[4]], "opacity": opacity});
+    assert_eq!(calls, [("ui.render".to_string(), render)]);
     // The window shows what it shows: nothing is called, and the error says what to ask for.
-    for args in [json!({"source": "window", "grid": false, "view": "top"}), json!({"source": "window", "labels": "bodies", "view": "top"})] {
+    for args in [
+        json!({"source": "window", "grid": false, "view": "top"}),
+        json!({"source": "window", "labels": "bodies", "view": "top"}),
+        json!({"source": "window", "hide": ["Shell"], "view": "top"}),
+    ] {
         let (calls, r) = shoot(args, true);
         assert_eq!(r["isError"], json!(true), "{r}");
         assert!(r["content"][0]["text"].as_str().unwrap().contains("source"), "{r}");
@@ -3816,7 +4086,49 @@ fn bridged_screenshot_checks_for_labels_before_moving_the_view_or_writing() {
             assert_eq!(methods, &["control.capabilities"]);
             assert_eq!(std::fs::read(&path).unwrap(), b"existing picture");
             assert!(reply["content"][0]["text"].as_str().unwrap().contains("does not advertise body labels"), "{reply}");
+            // Nor does it take a picture's own Show/Hide: refused, not drawn as the design is.
+            use crate::Backend;
+            let hide = json!({"hide": ["Shell"], "path": path});
+            assert_eq!(remote.call("ui.render", hide).unwrap_err(), crate::backend::PICTURE_SHOWN_NOT_ADVERTISED);
+            assert_eq!(std::fs::read(&path).unwrap(), b"existing picture");
         }
+    }
+}
+
+/// `fit: true` asks the app for one fit after the view it turns to: also after `home`, which keeps
+/// a saved home camera as it is, never twice after a standard view, which already fits.
+#[test]
+fn bridged_screenshot_fit_fits_once_after_the_view() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("shot.png");
+    let views = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let log = views.clone();
+    let (addr, _) = scripted_app(move |req| match req["method"].as_str() {
+        Some("ui.view") => {
+            log.lock().unwrap().push(req["params"]["view"].as_str().unwrap_or_default().to_string());
+            json!({"ok": true, "result": {}})
+        }
+        Some("ui.render") => {
+            std::fs::write(req["params"]["path"].as_str().unwrap(), b"\x89PNG").unwrap();
+            json!({"ok": true, "result": {}})
+        }
+        _ => json!({"ok": true, "result": {}}),
+    });
+    let mut remote = crate::Remote::connect_with_token(&addr, Some("0123456789abcdef0123456789abcdef")).unwrap();
+    for (args, want) in [
+        (json!({"view": "home", "fit": true}), &["home", "fit"][..]),
+        (json!({"view": "home"}), &["home"][..]),
+        (json!({"view": "top", "fit": true}), &["top", "fit"][..]),
+        (json!({"fit": true}), &["fit"][..]),
+        (json!({"fit": false}), &[][..]),
+    ] {
+        views.lock().unwrap().clear();
+        let mut args = args;
+        args["source"] = json!("model");
+        args["path"] = json!(path);
+        let reply = crate::tools::call_tool(&mut remote, "screenshot", &args);
+        assert_ne!(reply["isError"], true, "{args}: {reply}");
+        assert_eq!(*views.lock().unwrap(), want, "{args}");
     }
 }
 
