@@ -1,0 +1,792 @@
+//! Open loft sections in space matched as planar ones are ([`super::match_open_loft_sections`]):
+//! a section drawn as 3D curves, or picked from a body's edges, whose pieces are spans in space
+//! ([`PathSpan`]) on no one plane. The match is the planar one, operation for operation: each
+//! section turned to run the way the one before it does, cut at the connectors, and given the
+//! same number of runs in every strip between them. Only the pieces differ: here they are cut,
+//! halved, measured and turned in space.
+//!
+//! Upstream: none (not in SMLib). New: the planar open match ([`super`]) given 3D pieces.
+//!
+//! | Rust                                    | Upstream |
+//! |-----------------------------------------|----------|
+//! | [`match_open_space_loft_sections`]      | (none)   |
+//! | [`space_section_point_nearest`]         | (none)   |
+//!
+//! **A piece's parameter.** A [`SectionPoint`]'s fraction is of the piece's own parameter: a
+//! line's and an arc's in proportion to length (an arc's to its angle), a rational Bézier
+//! span's its Bézier parameter. A sketch curve on its plane ([`PathSpan::Curve`]) is taken as
+//! the same curve in space on the same parameter: a sketch line or arc as a line or an arc, a
+//! cubic, Bézier or conic as its rational Bézier span ([`PathSpan::space_bezier`]); the matched
+//! pieces are given so.
+//!
+//! **Cuts.** A piece is cut where a connector lands (or halved) at its parameter: a line's point
+//! moved along it, an arc's turned by that share of its angle, a Bézier span's by de Casteljau
+//! on its homogeneous control points (NURBS Book §1.4), so each piece is exactly part of the
+//! curve it was cut from and its parameter is that curve's moved linearly.
+//!
+//! Deviations: none (new code). Work is bounded by the pieces and `max_segments`, as the planar
+//! match's is.
+
+use cad_geom::bezier::{split, HPoint, SpaceBezier};
+use cad_geom::path::PathSpan;
+use cad_values::Seg2 as SketchSeg;
+
+use super::super::{SectionPoint, ShownConnector, OP};
+use super::{matched_open, OpenSection, OpenSeg};
+use crate::error::{Result, SolidError};
+use crate::math::Vec3;
+
+/// An open loft section in space: its pieces, end to end.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SpaceSection {
+    /// The pieces, end to end.
+    pub spans: Vec<PathSpan>,
+}
+
+/// A 3D section as the walls are built through it ([`match_open_space_loft_sections`]): its
+/// pieces, the given pieces each is part of, and whether each goes on the run of one curve of
+/// the piece before it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SpaceMatchedSection {
+    /// The pieces, in space, each exactly part of the given piece it comes from.
+    pub spans: Vec<PathSpan>,
+    /// For each piece, the given piece it is part of (one).
+    pub from: Vec<Vec<usize>>,
+    /// For each piece, whether it goes on the run of one curve of the piece before it; never
+    /// at 0.
+    pub joins: Vec<bool>,
+}
+
+/// 3D sections as [`match_open_space_loft_sections`] matches them, and the connectors it shows.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SpaceLoftMatch {
+    /// The matched sections, in loft order.
+    pub sections: Vec<SpaceMatchedSection>,
+    /// The connectors, in the order of their vertices (as the planar match shows them).
+    pub shown: Vec<ShownConnector>,
+}
+
+fn v3(p: cad_values::Vec3) -> Vec3 {
+    Vec3::new(p.x, p.y, p.z)
+}
+
+/// `span` as the match holds it: a sketch line or arc as a line or an arc in space, any other
+/// sketch curve as its rational Bézier span on the same parameter. `None` for a sketch curve that
+/// does not evaluate.
+fn plain(span: &PathSpan) -> Option<PathSpan> {
+    match *span {
+        PathSpan::Curve {
+            plane,
+            seg: seg @ (SketchSeg::Line { .. } | SketchSeg::Arc { .. }),
+        } => Some(PathSpan::of_sketch(&plane, &seg)),
+        PathSpan::Curve { .. } => span.space_bezier().map(PathSpan::Bezier),
+        _ => Some(*span),
+    }
+}
+
+/// The arc from `a` turned by `angle` about `axis` round `center`, ending where it ends.
+fn arc_end(
+    a: cad_values::Vec3,
+    center: cad_values::Vec3,
+    axis: cad_values::Vec3,
+    angle: f64,
+) -> cad_values::Vec3 {
+    PathSpan::Arc {
+        a,
+        center,
+        axis,
+        angle,
+    }
+    .end()
+}
+
+/// A Bézier span's control points split at `t`: each half's, or `None` for one with no span.
+fn bezier_halves(ctrl: &[HPoint], t: f64) -> Option<(SpaceBezier, SpaceBezier)> {
+    let (l, r) = split(ctrl, t);
+    Some((SpaceBezier::new(&l)?, SpaceBezier::new(&r)?))
+}
+
+impl OpenSeg for PathSpan {
+    type At = cad_values::Vec3;
+    fn start(&self) -> Self::At {
+        PathSpan::start(self)
+    }
+    fn end(&self) -> Self::At {
+        PathSpan::end(self)
+    }
+    fn point_at(&self, t: f64) -> Self::At {
+        match *self {
+            PathSpan::Line { a, b } => a + (b - a) * t,
+            PathSpan::Arc {
+                a,
+                center,
+                axis,
+                angle,
+            } => arc_end(a, center, axis, angle * t),
+            PathSpan::Bezier(b) => b.point(t).unwrap_or_else(|| b.start()),
+            // (the match holds no sketch curves: [`plain`])
+            PathSpan::Curve { .. } => plain(self)
+                .filter(|p| !matches!(p, PathSpan::Curve { .. }))
+                .map_or_else(|| PathSpan::start(self), |p| p.point_at(t)),
+        }
+    }
+    fn apart(a: Self::At, b: Self::At) -> f64 {
+        v3(a).distance(v3(b))
+    }
+    fn length(&self) -> f64 {
+        PathSpan::length(self).unwrap_or(0.0)
+    }
+    fn halves(&self, t: f64) -> Option<(Self, Self)> {
+        match *self {
+            PathSpan::Line { a, b } => {
+                let m = a + (b - a) * t;
+                Some((PathSpan::Line { a, b: m }, PathSpan::Line { a: m, b }))
+            }
+            PathSpan::Arc {
+                a,
+                center,
+                axis,
+                angle,
+            } => Some((
+                PathSpan::Arc {
+                    a,
+                    center,
+                    axis,
+                    angle: angle * t,
+                },
+                PathSpan::Arc {
+                    a: arc_end(a, center, axis, angle * t),
+                    center,
+                    axis,
+                    angle: angle * (1.0 - t),
+                },
+            )),
+            PathSpan::Bezier(b) => {
+                let (l, r) = bezier_halves(b.ctrl(), t)?;
+                Some((PathSpan::Bezier(l), PathSpan::Bezier(r)))
+            }
+            PathSpan::Curve { .. } => plain(self)
+                .filter(|p| !matches!(p, PathSpan::Curve { .. }))?
+                .halves(t),
+        }
+    }
+    fn cut(&self, ts: &[f64]) -> Option<Vec<Self>> {
+        let mut out = Vec::new();
+        let (mut rest, mut done) = (*self, 0.0);
+        for &t in ts {
+            if !(t > done && t < 1.0) {
+                return None;
+            }
+            // The rest runs from `done` to 1 of the piece, on its parameter moved linearly.
+            let (piece, after) = rest.halves((t - done) / (1.0 - done))?;
+            out.push(piece);
+            rest = after;
+            done = t;
+        }
+        out.push(rest);
+        Some(out)
+    }
+    fn reversed(&self) -> Self {
+        PathSpan::reversed(self)
+    }
+    /// Each end's own direction, as a planar piece's is found: the derivative there, else (a
+    /// Bézier whose end derivative vanishes) towards the first control point apart from that
+    /// end, else along the chord.
+    fn direction(&self, end: bool) -> Vec3 {
+        let unit = |q: Vec3| {
+            let l = q.length();
+            (l > 0.0 && l.is_finite()).then(|| q * (1.0 / l))
+        };
+        let own = match *self {
+            PathSpan::Bezier(b) => b
+                .derivative(if end { 1.0 } else { 0.0 })
+                .and_then(|d| unit(v3(d)))
+                .or_else(|| {
+                    let c: Vec<Vec3> = b
+                        .ctrl()
+                        .iter()
+                        .filter_map(|h| h.project())
+                        .map(v3)
+                        .collect();
+                    if end {
+                        let last = *c.last()?;
+                        c.iter().rev().skip(1).find_map(|q| unit(last - *q))
+                    } else {
+                        let first = *c.first()?;
+                        c.iter().skip(1).find_map(|q| unit(*q - first))
+                    }
+                }),
+            _ => self.tangents().map(|(s, e)| v3(if end { e } else { s })),
+        };
+        own.or_else(|| unit(v3(PathSpan::end(self)) - v3(PathSpan::start(self))))
+            .unwrap_or_else(|| Vec3::new(0.0, 0.0, 0.0))
+    }
+    fn nearest(&self, p: Self::At) -> (f64, f64) {
+        const SAMPLES: usize = 64;
+        let d = |t: f64| Self::apart(self.point_at(t), p);
+        let t = if let PathSpan::Line { a, b } = *self {
+            let (ab, ap) = (v3(b) - v3(a), v3(p) - v3(a));
+            let l2 = ab.length_squared();
+            if l2 > 0.0 {
+                (ap.dot(ab) / l2).clamp(0.0, 1.0)
+            } else {
+                0.0
+            }
+        } else {
+            // The nearest of evenly spaced parameters, then a golden-section search in the spans
+            // either side of it, as a planar free-form piece's nearest point is found.
+            let k = (0..=SAMPLES)
+                .min_by(|a, b| {
+                    d(*a as f64 / SAMPLES as f64).total_cmp(&d(*b as f64 / SAMPLES as f64))
+                })
+                .unwrap_or(0);
+            let step = 1.0 / SAMPLES as f64;
+            let (mut lo, mut hi) = (
+                (k as f64 * step - step).max(0.0),
+                (k as f64 * step + step).min(1.0),
+            );
+            let g = 0.5 * (5f64.sqrt() - 1.0);
+            for _ in 0..80 {
+                let (x, y) = (hi - g * (hi - lo), lo + g * (hi - lo));
+                if d(x) < d(y) {
+                    hi = y;
+                } else {
+                    lo = x;
+                }
+            }
+            0.5 * (lo + hi)
+        };
+        (t, d(t))
+    }
+    fn finite(&self) -> bool {
+        let finite = |q: cad_values::Vec3| q.x.is_finite() && q.y.is_finite() && q.z.is_finite();
+        finite(PathSpan::start(self))
+            && finite(PathSpan::end(self))
+            && PathSpan::length(self).is_some()
+    }
+}
+
+impl OpenSection for SpaceSection {
+    type Seg = PathSpan;
+    fn segs(&self) -> &[PathSpan] {
+        &self.spans
+    }
+    fn world(&self, p: cad_values::Vec3) -> Vec3 {
+        v3(p)
+    }
+    fn framed(&self) -> bool {
+        true
+    }
+}
+
+/// The sections with every sketch curve as the match holds it ([`plain`]); `None` for one that
+/// does not evaluate.
+fn plain_sections(sections: &[SpaceSection]) -> Option<Vec<SpaceSection>> {
+    sections
+        .iter()
+        .map(|s| {
+            Some(SpaceSection {
+                spans: s.spans.iter().map(plain).collect::<Option<_>>()?,
+            })
+        })
+        .collect()
+}
+
+fn not_evaluated() -> SolidError {
+    SolidError::InvalidInput {
+        operation: OP,
+        reason: "an open loft section has a piece that does not evaluate",
+    }
+}
+
+/// The loft's open sections in space, given in loft order, matched as planar ones are
+/// ([`super::match_open_loft_sections`], whose notes say how): each turned to run the way the
+/// one before it does, cut at the connectors and given the same number of runs in every strip
+/// between them. `joins[s][i]` says piece `i` of section `s` comes from the drawn curve of the
+/// piece before it (empty: none does). A connector's point on a section is a piece and the
+/// fraction of that piece's own parameter (the module notes say which).
+///
+/// # Errors
+/// As the planar match's: `InvalidInput` for no sections, a section with no pieces or a piece
+/// that does not evaluate; [`crate::error::sweep::SweepFailure::LoftMatchTooLarge`] for a
+/// section past `max_segments`; the connector refusals (off a section, coinciding, crossing).
+pub fn match_open_space_loft_sections(
+    sections: &[SpaceSection],
+    joins: &[Vec<bool>],
+    connectors: &[Vec<SectionPoint>],
+    max_segments: usize,
+) -> Result<SpaceLoftMatch> {
+    let given = plain_sections(sections).ok_or_else(not_evaluated)?;
+    let (matched, shown) = matched_open(&given, joins, connectors, max_segments)?;
+    Ok(SpaceLoftMatch {
+        sections: matched
+            .into_iter()
+            .map(|(spans, from, joins)| SpaceMatchedSection { spans, from, joins })
+            .collect(),
+        shown,
+    })
+}
+
+/// The point of a 3D `section` nearest the point `point`: the piece, the fraction of that
+/// piece's own parameter (as [`match_open_space_loft_sections`] takes it), and the distance.
+/// The first of pieces as near. `None` for a section with no pieces.
+///
+/// # Errors
+/// `InvalidInput` for a point that is not finite or a piece that does not evaluate.
+pub fn space_section_point_nearest(
+    section: &SpaceSection,
+    point: cad_values::Vec3,
+) -> Result<Option<(SectionPoint, f64)>> {
+    if !(point.x.is_finite() && point.y.is_finite() && point.z.is_finite()) {
+        return Err(SolidError::InvalidInput {
+            operation: OP,
+            reason: "a loft section point is not finite",
+        });
+    }
+    let mut best: Option<(usize, f64, f64)> = None;
+    for (i, s) in section.spans.iter().enumerate() {
+        let s = plain(s).filter(OpenSeg::finite).ok_or_else(not_evaluated)?;
+        let (t, gap) = s.nearest(point);
+        if best.is_none_or(|b| gap < b.2) {
+            best = Some((i, t, gap));
+        }
+    }
+    Ok(best.map(|(piece, fraction, gap)| (SectionPoint { piece, fraction }, gap)))
+}
+
+/// The point at `fraction` (0 to 1) of a curve drawn as the spans `spans`, end to end: each span
+/// takes the same part of the fraction, at its own parameter (as a connector's point on a planar
+/// sketch curve of several pieces is placed). `None` for no spans, a fraction that is not a
+/// number, or a span that does not evaluate.
+#[must_use]
+pub fn space_curve_point(spans: &[PathSpan], fraction: f64) -> Option<cad_values::Vec3> {
+    if spans.is_empty() || !fraction.is_finite() {
+        return None;
+    }
+    let (piece, t) = super::super::points::share(spans.len(), fraction);
+    let span = plain(spans.get(piece)?)?;
+    let q = span.point_at(t);
+    (q.x.is_finite() && q.y.is_finite() && q.z.is_finite()).then_some(q)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::sweep::SweepFailure;
+    use cad_values::{Plane, Vec2, Vec3 as V};
+
+    fn v(x: f64, y: f64, z: f64) -> V {
+        V::new(x, y, z)
+    }
+
+    fn line(a: V, b: V) -> PathSpan {
+        PathSpan::Line { a, b }
+    }
+
+    /// The polyline through `pts`, one line a piece.
+    fn polyline(pts: &[V]) -> SpaceSection {
+        SpaceSection {
+            spans: pts.windows(2).map(|w| line(w[0], w[1])).collect(),
+        }
+    }
+
+    fn point(piece: usize, fraction: f64) -> SectionPoint {
+        SectionPoint { piece, fraction }
+    }
+
+    fn near(a: V, b: V) -> bool {
+        v3(a).distance(v3(b)) < 1e-9
+    }
+
+    /// Each matched section's vertices: its pieces' starts and the last one's end.
+    fn vertices(s: &SpaceMatchedSection) -> Vec<V> {
+        let mut out: Vec<V> = s.spans.iter().map(PathSpan::start).collect();
+        out.extend(s.spans.last().map(PathSpan::end));
+        out
+    }
+
+    fn assert_vertices(s: &SpaceMatchedSection, want: &[V]) {
+        let got = vertices(s);
+        assert_eq!(got.len(), want.len(), "{got:?}");
+        for (g, w) in got.iter().zip(want) {
+            assert!(near(*g, *w), "{got:?} != {want:?}");
+        }
+        // end to end
+        for w in s.spans.windows(2) {
+            assert!(near(w[0].end(), w[1].start()), "{:?}", s.spans);
+        }
+    }
+
+    /// Two open zig-zag polylines in space, A through (0,0,0), (10,0,2), (20,0,0), (30,0,2),
+    /// (40,0,0) and B the same at y = 20, with one connector from A's second vertex (the end of
+    /// piece 0) to B's third (the end of piece 1). The connector bounds two strips: before it A
+    /// has one run and B two, so A's is halved at (5,0,1); after it A has three and B two, so
+    /// B's longer run is halved (both are 2 √26 long: the last of equal ones, from (30,20,2) to
+    /// (40,20,0), at (35,20,1)). The matched sections have five pieces each, and their vertex 2
+    /// pairs A's (10,0,2) with B's (20,20,0), which the loft's edge then joins.
+    #[test]
+    fn a_connector_pairs_zig_zags_in_space_strip_by_strip() {
+        let a = polyline(&[
+            v(0., 0., 0.),
+            v(10., 0., 2.),
+            v(20., 0., 0.),
+            v(30., 0., 2.),
+            v(40., 0., 0.),
+        ]);
+        let b = polyline(&[
+            v(0., 20., 0.),
+            v(10., 20., 2.),
+            v(20., 20., 0.),
+            v(30., 20., 2.),
+            v(40., 20., 0.),
+        ]);
+        let m = match_open_space_loft_sections(
+            &[a, b],
+            &[],
+            &[vec![point(0, 1.0), point(1, 1.0)]],
+            100,
+        )
+        .unwrap();
+        assert_vertices(
+            &m.sections[0],
+            &[
+                v(0., 0., 0.),
+                v(5., 0., 1.),
+                v(10., 0., 2.),
+                v(20., 0., 0.),
+                v(30., 0., 2.),
+                v(40., 0., 0.),
+            ],
+        );
+        assert_vertices(
+            &m.sections[1],
+            &[
+                v(0., 20., 0.),
+                v(10., 20., 2.),
+                v(20., 20., 0.),
+                v(30., 20., 2.),
+                v(35., 20., 1.),
+                v(40., 20., 0.),
+            ],
+        );
+        // Each piece is part of the given piece it says.
+        assert_eq!(
+            m.sections[0].from,
+            vec![vec![0], vec![0], vec![1], vec![2], vec![3]]
+        );
+        assert_eq!(
+            m.sections[1].from,
+            vec![vec![0], vec![1], vec![2], vec![3], vec![3]]
+        );
+        assert!(m.sections.iter().all(|s| s.joins.iter().all(|j| !j)));
+        // The connector is shown at vertex 2, at its points as given.
+        let c = m.shown.iter().find(|c| c.connector == Some(0)).unwrap();
+        assert_eq!(c.vertex, 2);
+        assert_eq!(c.points, vec![point(0, 1.0), point(1, 1.0)]);
+    }
+
+    /// The planar match's own case (`open_sections_pair_strip_by_strip_at_a_connector`: a line
+    /// cut in two at x = 60 on z = 0 and one line on z = 40, a connector at 0.5 of the first's
+    /// first piece and 0.25 of the second) given as spans in space matches as it does there: the
+    /// connector at (30, 0) and (20, 12.5), the second section's rest halved at (50, 16.25).
+    #[test]
+    fn spans_in_space_match_as_the_planar_sections_they_are() {
+        let first = polyline(&[v(0., 0., 0.), v(60., 0., 0.), v(100., 0., 0.)]);
+        let second = polyline(&[v(0., 10., 40.), v(80., 20., 40.)]);
+        let m = match_open_space_loft_sections(
+            &[first, second],
+            &[],
+            &[vec![point(0, 0.5), point(0, 0.25)]],
+            100,
+        )
+        .unwrap();
+        assert_vertices(
+            &m.sections[0],
+            &[
+                v(0., 0., 0.),
+                v(30., 0., 0.),
+                v(60., 0., 0.),
+                v(100., 0., 0.),
+            ],
+        );
+        assert_vertices(
+            &m.sections[1],
+            &[
+                v(0., 10., 40.),
+                v(20., 12.5, 40.),
+                v(50., 16.25, 40.),
+                v(80., 20., 40.),
+            ],
+        );
+    }
+
+    /// A quarter circle of radius 10 round the z axis from (10,0,0), cut by a connector at half
+    /// its parameter, is cut at 45°, (5√2, 5√2, 0): two arcs of π/4 each, the second starting
+    /// there; the other section, a line from (0,0,30) to (0,10,30), is cut at its half, (0,5,30).
+    #[test]
+    fn an_arc_is_cut_by_its_angle() {
+        let arc = SpaceSection {
+            spans: vec![PathSpan::Arc {
+                a: v(10., 0., 0.),
+                center: v(0., 0., 0.),
+                axis: v(0., 0., 1.),
+                angle: std::f64::consts::FRAC_PI_2,
+            }],
+        };
+        let other = polyline(&[v(10., 0., 30.), v(0., 10., 30.)]);
+        let m = match_open_space_loft_sections(
+            &[arc, other],
+            &[],
+            &[vec![point(0, 0.5), point(0, 0.5)]],
+            100,
+        )
+        .unwrap();
+        let h = 5.0 * 2f64.sqrt();
+        assert_vertices(
+            &m.sections[0],
+            &[v(10., 0., 0.), v(h, h, 0.), v(0., 10., 0.)],
+        );
+        for s in &m.sections[0].spans {
+            let PathSpan::Arc { angle, center, .. } = s else {
+                panic!("{s:?}")
+            };
+            assert!((angle - std::f64::consts::FRAC_PI_4).abs() < 1e-12);
+            assert!(near(*center, v(0., 0., 0.)));
+        }
+        assert_vertices(
+            &m.sections[1],
+            &[v(10., 0., 30.), v(5., 5., 30.), v(0., 10., 30.)],
+        );
+    }
+
+    /// A cubic Bézier span cut at half its parameter is cut at its de Casteljau midpoint,
+    /// (P0 + 3 P1 + 3 P2 + P3) / 8, and the halves are exactly its halves: the first's control
+    /// points P0, (P0 + P1)/2, (P0 + 2 P1 + P2)/4 and the midpoint.
+    #[test]
+    fn a_bezier_span_is_cut_by_de_casteljau() {
+        let p = [
+            v(0., 0., 0.),
+            v(10., 0., 10.),
+            v(20., 10., 10.),
+            v(30., 10., 0.),
+        ];
+        let bez = SpaceSection {
+            spans: vec![PathSpan::Bezier(SpaceBezier::cubic(p).unwrap())],
+        };
+        let other = polyline(&[v(0., 40., 0.), v(30., 40., 0.)]);
+        let m = match_open_space_loft_sections(
+            &[bez, other],
+            &[],
+            &[vec![point(0, 0.5), point(0, 0.5)]],
+            100,
+        )
+        .unwrap();
+        let mid = (p[0] + p[1] * 3.0 + p[2] * 3.0 + p[3]) * 0.125;
+        assert_vertices(&m.sections[0], &[p[0], mid, p[3]]);
+        let PathSpan::Bezier(first) = m.sections[0].spans[0] else {
+            panic!()
+        };
+        let want = [
+            p[0],
+            (p[0] + p[1]) * 0.5,
+            (p[0] + p[1] * 2.0 + p[2]) * 0.25,
+            mid,
+        ];
+        for (q, w) in first.ctrl().iter().zip(want) {
+            assert!(near(q.project().unwrap(), w), "{:?}", first.ctrl());
+        }
+    }
+
+    /// A section given the other way round is turned to run as the one before it, and its
+    /// connector's place turned with it: B from (40,20,0) back to (0,20,0) with the connector
+    /// at the end of its piece 2 (the vertex (20,20,0)) matches as the forward B does with the
+    /// connector at the end of piece 1.
+    #[test]
+    fn a_section_given_backwards_is_turned_with_its_connector() {
+        let a = polyline(&[
+            v(0., 0., 0.),
+            v(10., 0., 2.),
+            v(20., 0., 0.),
+            v(30., 0., 2.),
+            v(40., 0., 0.),
+        ]);
+        let back = polyline(&[
+            v(40., 20., 0.),
+            v(30., 20., 2.),
+            v(20., 20., 0.),
+            v(10., 20., 2.),
+            v(0., 20., 0.),
+        ]);
+        let m = match_open_space_loft_sections(
+            &[a, back],
+            &[],
+            &[vec![point(0, 1.0), point(2, 0.0)]],
+            100,
+        )
+        .unwrap();
+        assert_vertices(
+            &m.sections[1],
+            &[
+                v(0., 20., 0.),
+                v(10., 20., 2.),
+                v(20., 20., 0.),
+                v(30., 20., 2.),
+                v(35., 20., 1.),
+                v(40., 20., 0.),
+            ],
+        );
+        assert_eq!(
+            m.shown
+                .iter()
+                .find(|c| c.connector == Some(0))
+                .unwrap()
+                .vertex,
+            2
+        );
+    }
+
+    /// Two connectors in one order on A and the other on B are refused as crossing, as on
+    /// planar sections.
+    #[test]
+    fn crossing_connectors_are_refused_in_space_too() {
+        let a = polyline(&[v(0., 0., 0.), v(10., 0., 2.), v(20., 0., 0.)]);
+        let b = polyline(&[v(0., 20., 0.), v(10., 20., 2.), v(20., 20., 0.)]);
+        let e = match_open_space_loft_sections(
+            &[a, b],
+            &[],
+            &[
+                vec![point(0, 0.5), point(1, 0.5)],
+                vec![point(1, 0.5), point(0, 0.5)],
+            ],
+            100,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                e.failure().map(|f| &f.reason),
+                Some(crate::error::Reason::Sweep(
+                    SweepFailure::LoftConnectorsCross { .. }
+                ))
+            ),
+            "{e:?}"
+        );
+    }
+
+    /// A sketch arc on a tilted plane is the arc in space: cut at half its parameter at its
+    /// angle's half. The plane through the origin with x = (1,0,0) and y = (0,√½,√½); the arc of
+    /// radius 10 round the plane's origin from local (10, 0) a quarter turn: cut at local
+    /// (5√2, 5√2), in space (5√2, 5, 5).
+    #[test]
+    fn a_sketch_curve_is_matched_as_the_curve_in_space() {
+        let r = 0.5f64.sqrt();
+        let plane = Plane {
+            origin: v(0., 0., 0.),
+            x: v(1., 0., 0.),
+            y: v(0., r, r),
+        };
+        let seg = SketchSeg::Arc {
+            center: Vec2::new(0., 0.),
+            radius: 10.,
+            start: 0.,
+            sweep: std::f64::consts::FRAC_PI_2,
+        };
+        let tilted = SpaceSection {
+            spans: vec![PathSpan::Curve { plane, seg }],
+        };
+        let other = polyline(&[v(10., 0., 30.), v(0., 10., 30.)]);
+        let m = match_open_space_loft_sections(
+            &[tilted, other],
+            &[],
+            &[vec![point(0, 0.5), point(0, 0.5)]],
+            100,
+        )
+        .unwrap();
+        let h = 5.0 * 2f64.sqrt();
+        assert_vertices(
+            &m.sections[0],
+            &[v(10., 0., 0.), v(h, 5., 5.), v(0., 10. * r, 10. * r)],
+        );
+    }
+
+    /// The nearest point of a section: on a line from (0,0,0) to (10,0,0) followed by one to
+    /// (10,10,0), the point (3, 4, 0) is nearest piece 0 at 0.3, 4 away; (10, 7, 2) is on piece
+    /// 1 at 0.7, 2 away; a point that is not finite is refused.
+    #[test]
+    fn the_nearest_point_of_a_section_in_space() {
+        let s = polyline(&[v(0., 0., 0.), v(10., 0., 0.), v(10., 10., 0.)]);
+        let (p, d) = space_section_point_nearest(&s, v(3., 4., 0.))
+            .unwrap()
+            .unwrap();
+        assert_eq!(p.piece, 0);
+        assert!(
+            (p.fraction - 0.3).abs() < 1e-12 && (d - 4.0).abs() < 1e-12,
+            "{p:?} {d}"
+        );
+        let (p, d) = space_section_point_nearest(&s, v(10., 7., 2.))
+            .unwrap()
+            .unwrap();
+        assert_eq!(p.piece, 1);
+        assert!(
+            (p.fraction - 0.7).abs() < 1e-12 && (d - 2.0).abs() < 1e-12,
+            "{p:?} {d}"
+        );
+        assert!(space_section_point_nearest(&s, v(f64::NAN, 0., 0.)).is_err());
+        // A piece that runs to a point that is not finite does not evaluate, wherever it is.
+        let bad = SpaceSection {
+            spans: vec![
+                line(v(0., 0., 0.), v(f64::NAN, 0., 0.)),
+                line(v(0., 0., 0.), v(10., 0., 0.)),
+            ],
+        };
+        assert!(space_section_point_nearest(&bad, v(3., 4., 0.)).is_err());
+        assert!(
+            space_section_point_nearest(&SpaceSection { spans: vec![] }, v(0., 0., 0.))
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    /// A curve drawn as two lines, (0,0,0) to (10,0,0) to (10,10,0), takes half the fraction
+    /// each: 0.25 is the first's middle (5,0,0), 0.75 the second's (10,5,0), 1 the end; a
+    /// fraction that is not a number, or no spans, has no point.
+    #[test]
+    fn a_curves_point_at_a_fraction_shares_it_among_its_spans() {
+        let s = polyline(&[v(0., 0., 0.), v(10., 0., 0.), v(10., 10., 0.)]);
+        assert!(near(
+            space_curve_point(&s.spans, 0.25).unwrap(),
+            v(5., 0., 0.)
+        ));
+        assert!(near(
+            space_curve_point(&s.spans, 0.75).unwrap(),
+            v(10., 5., 0.)
+        ));
+        assert!(near(
+            space_curve_point(&s.spans, 1.0).unwrap(),
+            v(10., 10., 0.)
+        ));
+        assert!(space_curve_point(&s.spans, f64::NAN).is_none());
+        assert!(space_curve_point(&[], 0.5).is_none());
+    }
+
+    /// Each end of a piece has its own direction. The cubic with control points (0,0,0) twice,
+    /// (10,0,0) and (20,0,0) has no derivative at its start (3 (P1 - P0) = 0), so its start runs
+    /// towards the first control point apart from it, along +x; its end's derivative is
+    /// 3 (P3 - P2) = (30,0,0), along +x too. A line's ends both run along it, and a line of no
+    /// length has no direction.
+    #[test]
+    fn each_end_of_a_piece_in_space_has_its_own_direction() {
+        let x = Vec3::new(1.0, 0.0, 0.0);
+        let close = |a: Vec3, b: Vec3| a.distance(b) < 1e-12;
+        let c = PathSpan::Bezier(
+            SpaceBezier::cubic([v(0., 0., 0.), v(0., 0., 0.), v(10., 0., 0.), v(20., 0., 0.)])
+                .unwrap(),
+        );
+        assert!(close(c.direction(false), x), "{:?}", c.direction(false));
+        assert!(close(c.direction(true), x), "{:?}", c.direction(true));
+        let l = line(v(1., 2., 3.), v(1., 2., 7.));
+        let z = Vec3::new(0.0, 0.0, 1.0);
+        assert!(close(l.direction(false), z) && close(l.direction(true), z));
+        let dot = line(v(1., 2., 3.), v(1., 2., 3.));
+        assert!(close(dot.direction(false), Vec3::new(0.0, 0.0, 0.0)));
+    }
+}
