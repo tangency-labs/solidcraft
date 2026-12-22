@@ -1,0 +1,1 @@
+boolean: the parts of a turn a join leaves of one cylinder, cone, torus or surface of revolution merge into one face, and a full turn keeps one seam (#14423)

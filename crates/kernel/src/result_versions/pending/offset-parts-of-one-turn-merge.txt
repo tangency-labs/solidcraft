@@ -1,0 +1,1 @@
+offset: an offset made with a union or cut merges the parts of a turn left of one round surface into one face (#14423)

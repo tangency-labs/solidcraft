@@ -58,3 +58,61 @@ fn a_spoke_pattern_on_a_split_wheel_saved_by_0_69_0_says_it_came_out_differently
     run(&mut opened, "edit.undo", json!({}));
     near(volumes(&mut opened), &rebuilt, "rebuilt as built here");
 }
+
+/// The design of `half-rings-joined-offset-0.69.0.sc`: the rectangle 10 to 20 from Z and 5 high
+/// revolved 180 degrees each way about Z (`A`, `B`) and joined, then the outer wall offset out by
+/// 2, picked on `B`'s half, and back in by 1, picked on `A`'s half.
+fn half_rings_joined_then_offset(s: &mut Session) {
+    run(s, "sketch.create", json!({"plane": "XZ", "name": "P"}));
+    run(s, "sketch.line", json!({"points": [[10, 0], [20, 0], [20, -5], [10, -5]], "closed": true}));
+    run(s, "sketch.finish", json!({}));
+    run(s, "solid.revolve", json!({"sketch": "P", "axis": "Z", "angle": "180 deg", "body_name": "A"}));
+    run(s, "solid.revolve", json!({"sketch": "P", "axis": "Z", "angle": "-180 deg", "body_name": "B"}));
+    run(s, "solid.combine", json!({"target": "A", "tools": ["B"], "operation": "join"}));
+    run(s, "solid.offset_face", json!({"faces": [[0, -20, 2.5]], "distance": 2}));
+    run(s, "solid.offset_face", json!({"faces": [[0, 22, 2.5]], "distance": -1}));
+}
+
+/// Checks the one body is a closed ring from radius 10 to `outer`, 5 high (`5 pi (outer^2 - 100)`),
+/// with this many kernel faces and edges.
+fn is_ring(s: &mut Session, outer: f64, faces: u64, edges: u64, what: &str) {
+    let m = run(s, "inspect.measure", json!({}));
+    assert_eq!(m["body_count"], 1, "{what}: {m}");
+    let b = &m["bodies"][0];
+    let volume = b["volume_mm3"].as_f64().unwrap();
+    let want = 5.0 * PI * (outer * outer - 100.0);
+    assert!(b["closed"] == true && rel(volume, want) < 1e-9, "{what}: {volume} against {want}");
+    assert_eq!((b["kernel"]["faces"].as_u64(), b["kernel"]["edges"].as_u64()), (Some(faces), Some(edges)), "{what}");
+}
+
+/// #14423: 0.69.0 left two half turns joined into a ring with each round wall in two halves (6
+/// faces, 12 edges); joined here, each wall is one face with one seam (4 faces, 6 edges: two rims
+/// and a seam on each wall). Offset Face moved the whole wall from a pick on either half in
+/// 0.69.0, so its saved ring is the one built fresh here, radius 20 + 2 - 1 = 21. The saved offset
+/// names `B`'s half, which is part of `A`'s face now: the design opens as saved, the rebuild says
+/// it came out differently and keeps the saved body, and that body can still be edited. Undo shows
+/// it rebuilt, the first offset asking for its face to be picked again (a merged face answers only
+/// to its own name).
+#[test]
+fn half_rings_joined_and_offset_saved_by_0_69_0_keep_their_shape() {
+    let mut fresh = Session::default();
+    half_rings_joined_then_offset(&mut fresh);
+    is_ring(&mut fresh, 21.0, 4, 6, "built here");
+
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/half-rings-joined-offset-0.69.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    is_ring(&mut opened, 21.0, 6, 12, "shown as 0.69.0 saved it at first");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("A came out differently") && said.contains("6 faces saved, 4 rebuilt"), "{said}");
+    is_ring(&mut opened, 21.0, 6, 12, "kept as saved");
+    run(&mut opened, "solid.offset_face", json!({"faces": [[0, -21, 2.5]], "distance": 1}));
+    is_ring(&mut opened, 22.0, 6, 12, "the kept body offset");
+    run(&mut opened, "edit.undo", json!({}));
+    is_ring(&mut opened, 21.0, 6, 12, "that offset undone");
+    run(&mut opened, "edit.undo", json!({}));
+    let first = opened.doc.find_feature("OffsetFace1").unwrap().id;
+    let error = opened.model.result(first).and_then(|r| r.error.clone()).unwrap_or_default();
+    assert_eq!(solidcraft_doc::reselect_parts(&error), Some(("OffsetFace1", "F3:side:l2")), "{error}");
+    is_ring(&mut opened, 19.0, 4, 6, "rebuilt: only the second offset, 20 - 1");
+}
