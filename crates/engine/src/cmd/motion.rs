@@ -1,19 +1,25 @@
 //! Contact Sets, Motion Study and Exploded views.
 
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
-use std::cell::{Cell, OnceCell};
+#[cfg(any(test, feature = "test-support"))]
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use cad_values::Vec3;
 use serde_json::{Value, json};
-use solidcraft_doc::Mat;
 use solidcraft_doc::joints::{self, JointKind};
 use solidcraft_doc::motion::{ContactSet, ExplodedView, MotionStudy, StudyKey};
-use solidcraft_geom::{Aabb3, Bvh};
-use solidcraft_kernel::Body;
+use solidcraft_doc::{Mat, ModelState};
+use solidcraft_geom::Aabb3;
+use solidcraft_kernel::api::body_values::Penetration;
+use solidcraft_kernel::{Body, KernelError};
 
 use super::CommandSpec;
-use super::joints::{apply_solution, cannot_move, drive_solution, effective_values, joint_id, link_sets, occurrence_id, value};
+use super::joints::{
+    apply_solution, apply_solution_in_place, cannot_move, drive_solution, drive_solution_on, effective_values, joint_id, link_sets, occurrence_id,
+    value,
+};
 use crate::params::{bad, bool_, move3, str_, unique_reference, vec3};
 use crate::schema::motion::{
     ContactCheck, ContactCollision, ContactCreateParams, ContactEditParams, ContactEnableParams, ContactNoParams, ContactSetChange,
@@ -121,7 +127,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&CONTACT_NONE_CONTRACT)
         .output(output_schema_for::<ContactCheck>)
         .params(
-            "→ collisions: [{a, b, depth_mm}], one for each pair of bodies that pass through each other now, more than touching, in two occurrences of one contact set that is not suppressed (under Enable All Contact, in any two occurrences); each such set lists its own pairs, so a pair in two such sets is listed once for each; a and b are those occurrences' names, depth_mm how deep; unchecked?: [{occurrence, body, code, reason}], bodies of those sets checked only partly or not at all, so a pair with one of them can be missing from collisions; code: mesh (a mesh body), placement (its placement could not be applied), tessellation (it could not be tessellated), partly (more than 200000 sample points or edges, and no collision among those tested) or not_in_component (under Enable All Contact, a body in no component; occurrence is empty); reason: why, in English. While contact is off, collisions is empty and unchecked is absent.",
+            "→ collisions: [{a, b, depth_mm}], one for each pair of bodies whose boundary penetrates the other body beyond the contact tolerance, in two occurrences of one unsuppressed contact set (under Enable All Contact, in any two occurrences). Coincident boundaries have zero penetration. A pair the depth search gives no bound for (a body with an offset or other procedural face, or the command's depth work ran out) is decided by the volume the bodies share: any shared volume, coincident copies included, is a collision. Each set lists its own pairs. a and b name the occurrences. depth_mm is the measured depth or its lower bound if the pair could not be measured completely (0 for a pair decided by shared volume). unchecked?: [{occurrence, body, code, reason}], bodies checked only partly or skipped. The code is mesh (a mesh body), placement (invalid placement), overlap (incomplete overlap measurement) or not_in_component (a body in no component under Enable All Contact; occurrence is empty). reason explains the code in English. While contact is off, collisions is empty and unchecked is absent.",
         ),
     CommandSpec::new("motion.study", "Motion Study", crate::checked!("motion.study", study))
         .at("SOLID", "ASSEMBLE")
@@ -318,6 +324,16 @@ fn free_name<'a>(prefix: &str, taken: impl Iterator<Item = &'a str>) -> String {
     format!("{prefix}{n}")
 }
 
+/// The name a call gives a contact set, a motion study or an exploded view, as the other names
+/// are taken: without the spaces round it, and at most 128 characters. Blank text gives none, so
+/// a new one is numbered and an old one keeps its name.
+fn given_name(p: &Value, cmd: &str) -> Result<Option<String>> {
+    match str_(p, "name").map(str::trim).filter(|n| !n.is_empty()) {
+        Some(n) if n.chars().count() > 128 => Err(bad(cmd, "`name` must be 1…128 characters")),
+        n => Ok(n.map(str::to_string)),
+    }
+}
+
 fn occurrences(s: &Session, p: &Value, cmd: &str) -> Result<Vec<u64>> {
     occurrences_in(s, p, cmd, false)
 }
@@ -346,16 +362,24 @@ fn occurrences_in(s: &Session, p: &Value, cmd: &str, allow_root: bool) -> Result
 
 // ---- Contact ----
 
+/// Maximum kernel depth-search work for a Check Contact command, shared across all sets.
+const CONTACT_CHECK_DEPTH_WORK: usize = 1_000_000;
+
 /// The placed bodies of the design, each with the occurrences it sits in.
 fn placed(s: &Session) -> Vec<(Vec<u64>, Body)> {
-    placed_named(s).into_iter().filter_map(|(path, _, body)| Some((path, body.ok()?))).collect()
+    let st = s.model.state();
+    placed_named(s, &st)
+        .into_iter()
+        .filter_map(|(path, _, placement)| {
+            let (body, frame) = placement.ok()?;
+            Some((path, solidcraft_kernel::transform_matrix(body, frame).ok()?))
+        })
+        .collect()
 }
 
-/// Every body placed through an occurrence: its occurrence path, its name, and the body in world
-/// place, or why it can't be checked for contact (a mesh body, or a placement the kernel
-/// refused).
-fn placed_named(s: &Session) -> Vec<(Vec<u64>, String, std::result::Result<Body, NotChecked>)> {
-    let st = s.model.state();
+/// Each occurrence path, body name, and source body with its world frame. Contact passes the
+/// frame to the kernel so it can remove the pair's common translation before moving the solids.
+fn placed_named<'a>(s: &Session, st: &'a ModelState) -> Vec<(Vec<u64>, String, std::result::Result<(&'a Body, Mat), NotChecked>)> {
     let mut out = Vec::new();
     for (comp, path, m) in s.doc.placements() {
         if comp == 0 {
@@ -369,26 +393,30 @@ fn placed_named(s: &Session) -> Vec<(Vec<u64>, String, std::result::Result<Body,
             // Moving a body into another component preserves its world placement using an
             // offset from its authoring frame. Contact and explode centres must use that
             // same offset as display and physical properties.
-            let frame = s.doc.model_body_offset(b).map(|offset| solidcraft_doc::mat_mul(&m, offset)).unwrap_or(m);
-            let placed = solidcraft_kernel::transform_matrix(&b.body, frame).map_err(|_| NotChecked::Placement);
-            out.push((path.clone(), b.name.clone(), placed));
+            let mut frame = s.doc.model_body_offset(b).map(|offset| solidcraft_doc::mat_mul(&m, offset)).unwrap_or(m);
+            let finite = frame.iter().flatten().all(|value| value.is_finite());
+            // A placement's last row is `0, 0, 0, 1` within 1e-9 (`is_placement`); the kernel's
+            // depth query takes only the exact row.
+            for column in &mut frame[..3] {
+                column[3] = 0.0;
+            }
+            frame[3][3] = 1.0;
+            let placement = if finite { Ok((&b.body, frame)) } else { Err(NotChecked::Placement) };
+            out.push((path.clone(), b.name.clone(), placement));
         }
     }
     out
 }
 
-/// Why a body of an active contact set was not checked, or only partly.
+/// Why a body of an active contact set could not be checked.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum NotChecked {
     /// A mesh body.
     Mesh,
-    /// The kernel refused its placement.
+    /// Its placement contains non-finite coordinates.
     Placement,
-    /// Its tessellation failed.
-    Unmeshed,
-    /// Its tessellation has more sample points or edges than [`SAMPLE_CAP`], and none of those
-    /// tested found a collision.
-    Partly,
+    /// The kernel could not measure a pair involving this body to the contact tolerance.
+    Overlap,
     /// It is in no component, under Enable All Contact, which checks the bodies of components.
     NotInComponent,
 }
@@ -399,8 +427,7 @@ impl NotChecked {
         match self {
             NotChecked::Mesh => "mesh",
             NotChecked::Placement => "placement",
-            NotChecked::Unmeshed => "tessellation",
-            NotChecked::Partly => "partly",
+            NotChecked::Overlap => "overlap",
             NotChecked::NotInComponent => "not_in_component",
         }
     }
@@ -410,10 +437,7 @@ impl NotChecked {
         match self {
             NotChecked::Mesh => "a mesh body is not checked for contact",
             NotChecked::Placement => "its placement could not be applied",
-            NotChecked::Unmeshed => "it could not be tessellated",
-            NotChecked::Partly => {
-                "only part of it was checked: its tessellation has more than 200000 sample points or edges, the most the check tests against another body"
-            }
+            NotChecked::Overlap => "contact with another body could not be measured to the contact tolerance. Try a smaller set of closed solids",
             NotChecked::NotInComponent => "it is in no component; Enable All Contact checks the bodies of components",
         }
     }
@@ -433,17 +457,20 @@ pub struct Unchecked {
 
 /// Pairs of bodies in one active contact set that pass through each other: (occurrence names),
 /// and the bodies of the sets that could not be checked.
-pub fn collisions(s: &Session) -> (Vec<(String, String, f64)>, Vec<Unchecked>) {
+fn collisions(s: &Session) -> Result<(Vec<(String, String, f64)>, Vec<Unchecked>)> {
     let a = &s.doc.assembly;
     if !a.contact_enabled {
-        return (Vec::new(), Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     }
     let sets: Vec<Vec<u64>> = if a.contact_all {
         vec![s.doc.occurrences.iter().map(|o| o.id).collect()]
     } else {
         a.contact_sets.iter().filter(|c| !c.suppressed).map(|c| c.occurrences.clone()).collect()
     };
-    let bodies = placed_named(s);
+    let st = s.model.state();
+    let bodies = placed_named(s, &st);
+    let mut depth_work_left = CONTACT_CHECK_DEPTH_WORK;
+    let mut intersections_left = contact_sweep::MAX_INTERSECTIONS;
     let name = |id: u64| s.doc.occurrences.iter().find(|o| o.id == id).map(|o| o.name.clone()).unwrap_or_default();
     let mut out = Vec::new();
     let mut unchecked = Vec::new();
@@ -456,7 +483,6 @@ pub fn collisions(s: &Session) -> (Vec<(String, String, f64)>, Vec<Unchecked>) {
     // Enable All Contact checks the bodies of every component against each other. A body in no
     // component (made in the root) is named rather than left out with no word.
     if a.contact_all {
-        let st = s.model.state();
         for b in st.bodies.iter().filter(|b| s.doc.model_body_component(b) == 0) {
             skip(0, &b.name, NotChecked::NotInComponent);
         }
@@ -464,373 +490,115 @@ pub fn collisions(s: &Session) -> (Vec<(String, String, f64)>, Vec<Unchecked>) {
     for set in &sets {
         // The member of the set each body belongs to (its innermost occurrence in the set).
         let member = |path: &Vec<u64>| path.iter().rev().find(|o| set.contains(o)).copied();
-        let mut tagged: Vec<(u64, &Body)> = Vec::new();
+        let mut tagged = Vec::new();
         let mut names: Vec<&str> = Vec::new();
         for (path, body_name, body) in &bodies {
             let Some(o) = member(path) else { continue };
             match body {
-                Ok(b) => {
-                    tagged.push((o, b));
+                Ok((body, frame)) => {
+                    tagged.push((o, *body, frame));
                     names.push(body_name);
                 }
                 Err(why) => skip(o, body_name, *why),
             }
         }
-        let (pairs, unchecked_here) = collide_set(&tagged);
+        let (pairs, unchecked_here) = collide_set(&tagged, &mut depth_work_left, &mut intersections_left)?;
         for (a, b, v) in pairs {
             out.push((name(a), name(b), v));
         }
         for (i, why) in unchecked_here {
-            if let (Some((o, _)), Some(body_name)) = (tagged.get(i), names.get(i)) {
+            if let (Some((o, _, _)), Some(body_name)) = (tagged.get(i), names.get(i)) {
                 skip(*o, body_name, why);
             }
         }
     }
-    (out, unchecked)
+    Ok((out, unchecked))
 }
 
-/// The colliding pairs of one contact set, in pair order, and the bodies (by index into `tagged`,
-/// with why) that a pair went unchecked or only partly checked for: a pair needed a body whose
-/// tessellation failed, or a body had more sample points than [`SAMPLE_CAP`] and no collision
-/// was found among the ones tested. Each body is tessellated at most once, the first time a pair
-/// needs it, and not at all when its exact box keeps it apart from every body it is paired with
-/// (#29794).
-fn collide_set(tagged: &[(u64, &Body)]) -> (Vec<(u64, u64, f64)>, Vec<(usize, NotChecked)>) {
-    let meshes: Vec<OnceCell<Option<_>>> = tagged.iter().map(|_| OnceCell::new()).collect();
-    let mesh = |i: usize| {
-        meshes[i]
-            .get_or_init(|| {
-                #[cfg(test)]
-                MESHED.with(|c| c.set(c.get() + 1));
-                tagged[i].1.mesh(&solidcraft_kernel::MeshTolerance::chord((tagged[i].1.size() * 1e-3).max(1e-3))).ok()
-            })
-            .as_ref()
-    };
-    let boxes: Vec<OnceCell<Option<Aabb3>>> = tagged.iter().map(|_| OnceCell::new()).collect();
-    let exact = |i: usize| *boxes[i].get_or_init(|| tagged[i].1.exact_bounds().ok());
+/// The confirmed collisions of one contact set, in pair order, and the indices of bodies
+/// in pairs without a complete measurement. The kernel rejects distant pairs using exact boxes.
+/// A pair the depth query gives no bracket for (a face with no depth bound, or a search that ran
+/// out of work) is decided by the exact volume the two bodies share, at most `intersections_left`
+/// intersections for the whole command.
+fn collide_set(
+    tagged: &[(u64, &Body, &Mat)],
+    depth_work_left: &mut usize,
+    intersections_left: &mut usize,
+) -> Result<(Vec<(u64, u64, f64)>, Vec<(usize, NotChecked)>)> {
+    let stop = solidcraft_kernel::stop_token();
+    let cancelled = || solidcraft_doc::progress::cancelled() || stop.as_ref().is_some_and(|token| token.is_cancelled());
     let mut out = Vec::new();
-    let mut unchecked: Vec<(usize, NotChecked)> = Vec::new();
-    let mut note = |k: usize, why: NotChecked| {
-        if !unchecked.contains(&(k, why)) {
-            unchecked.push((k, why));
-        }
-    };
-    for (i, (oa, ba)) in tagged.iter().enumerate() {
-        for (j, (ob, bb)) in tagged.iter().enumerate().skip(i + 1) {
+    let mut unchecked = BTreeSet::new();
+    for (i, (oa, ba, fa)) in tagged.iter().enumerate() {
+        for (j, (ob, bb, fb)) in tagged.iter().enumerate().skip(i + 1) {
+            if cancelled() {
+                return Err(crate::EngineError::Cancelled("contact.check".into()));
+            }
             if oa == ob {
                 continue;
             }
             let tol = 1e-4 * ba.size().max(bb.size()).max(1.0);
-            if apart_by_exact_boxes(exact(i), exact(j), tol) {
-                continue;
+            #[cfg(test)]
+            let before = *depth_work_left;
+            let depth = solidcraft_kernel::penetration_at(ba, fa, bb, fb, tol, depth_work_left);
+            if cancelled() {
+                return Err(crate::EngineError::Cancelled("contact.check".into()));
             }
-            match (mesh(i), mesh(j)) {
-                (Some(ma), Some(mb)) => match mesh_overlap_sampled(ma, mb, tol) {
-                    (Some(v), _) => out.push((*oa, *ob, v)),
-                    // No collision among the points tested, but not every point was: the pair is
-                    // not known to be clear, so the body cut short is named (#29845).
-                    (None, cut) => {
-                        for (k, short) in [(i, cut[0]), (j, cut[1])] {
-                            if short {
-                                note(k, NotChecked::Partly);
-                            }
-                        }
-                    }
-                },
-                (ma, mb) => {
-                    for (k, m) in [(i, ma), (j, mb)] {
-                        if m.is_none() {
-                            note(k, NotChecked::Unmeshed);
-                        }
-                    }
+            #[cfg(test)]
+            DEPTH_QUERIES.with(|count| count.set(count.get() + usize::from(*depth_work_left < before)));
+            let measured = match depth {
+                Ok(Penetration::Bracket([lower, upper])) if lower > tol => {
+                    // A witness proves the collision even if its maximum depth remains open.
+                    out.push((*oa, *ob, lower));
+                    upper - lower <= tol
                 }
+                Ok(Penetration::Bracket([_, upper])) => upper <= tol,
+                // No bracket: a face with no depth bound (a procedural definition, such as an
+                // offset), or the command's depth work ran out, which may drop a witness the search
+                // had found. Main answered from the meshes. The exact shared volume answers
+                // instead, as it does in motion.interference: shared volume is a collision whose
+                // depth has the certified lower bound 0; none is clear.
+                Ok(Penetration::Undecided | Penetration::WorkLimit) => match shared_volume(ba, fa, bb, fb, tol, intersections_left) {
+                    Some(volume) if volume > 0.0 => {
+                        out.push((*oa, *ob, 0.0));
+                        false
+                    }
+                    Some(_) => true,
+                    None => false,
+                },
+                Err(KernelError::Stopped(_)) => return Err(crate::EngineError::Cancelled("contact.check".into())),
+                _ => false,
+            };
+            if cancelled() {
+                return Err(crate::EngineError::Cancelled("contact.check".into()));
+            }
+            if !measured {
+                unchecked.insert((i, NotChecked::Overlap));
+                unchecked.insert((j, NotChecked::Overlap));
             }
         }
     }
-    unchecked.sort_unstable();
-    (out, unchecked)
+    Ok((out, unchecked.into_iter().collect()))
 }
 
-/// Whether two bodies' exact boxes keep them apart for [`mesh_overlap_sampled`]'s box test. A mesh's
-/// vertices lie on its body's faces, so inside its exact box up to rounding: each box is grown by
-/// a quarter of `tol` (far above rounding, and both together still under `tol`, so faces resting
-/// on each other stay apart), and boxes apart here leave the meshes' boxes apart there. A box the
-/// kernel did not give, or not finite, keeps the pair (it is meshed, as before).
-fn apart_by_exact_boxes(ea: Option<Aabb3>, eb: Option<Aabb3>, tol: f64) -> bool {
-    let finite = |b: &Aabb3| b.min.is_finite() && b.max.is_finite() && !b.is_empty();
-    match (ea.filter(finite), eb.filter(finite)) {
-        (Some(ea), Some(eb)) if tol.is_finite() => boxes_apart(&ea.inflated(tol * 0.25), &eb.inflated(tol * 0.25), tol),
-        _ => false,
+/// The exact volume `a` and `b` share where their frames place them, or `None` when it was not
+/// worked out: the intersection failed, its result is not a finite volume, or `intersections_left`
+/// ran out. The pair is first placed relative to `fa`'s translation, as the depth query places it,
+/// so a distant common translation does not round away their overlap. Where rounding the relative
+/// translation may move a body by more than `tol`, the volume would not decide the pair either way.
+fn shared_volume(a: &Body, fa: &Mat, b: &Body, fb: &Mat, tol: f64, intersections_left: &mut usize) -> Option<f64> {
+    let ([fa, fb], rounding) = cad_geom::affine::recenter_pair(fa, fb).ok()?;
+    if !(rounding <= tol) {
+        return None;
     }
-}
-
-/// [`mesh_overlap_sampled`]'s box test: apart or touching, `tol` counting as touching.
-fn boxes_apart(ba: &Aabb3, bb: &Aabb3, tol: f64) -> bool {
-    ba.max.x < bb.min.x + tol
-        || bb.max.x < ba.min.x + tol
-        || ba.max.y < bb.min.y + tol
-        || bb.max.y < ba.min.y + tol
-        || ba.max.z < bb.min.z + tol
-        || bb.max.z < ba.min.z + tol
-}
-
-/// How deep one body reaches into the other, when more than a touch (`None`: apart or
-/// touching). Points of each tessellation (vertices, edge midpoints, triangle centres) are
-/// tested against the other closed mesh: inside by ray parity, and deeper than the tolerance.
-/// Edges are tested for crossing the other's surface too: plates crossing face to face have
-/// no sample point inside (#3323).
-#[cfg(test)]
-fn mesh_overlap(ma: &solidcraft_geom::Mesh, mb: &solidcraft_geom::Mesh, tol: f64) -> Option<f64> {
-    mesh_overlap_sampled(ma, mb, tol).0
-}
-
-/// Penetration depth, and for each mesh whether its sample points or edges ran past
-/// [`SAMPLE_CAP`], so that only the first of them were tested against the other.
-fn mesh_overlap_sampled(ma: &solidcraft_geom::Mesh, mb: &solidcraft_geom::Mesh, tol: f64) -> (Option<f64>, [bool; 2]) {
-    if boxes_apart(&ma.bounds(), &mb.bounds(), tol) {
-        return (None, [false; 2]);
-    }
-    let ((da, cut_a), (db, cut_b)) = (deepest(ma, mb, tol), deepest(mb, ma, tol));
-    let depth = da.max(db);
-    ((depth > tol).then_some(depth), [cut_a, cut_b])
-}
-
-/// The most sample points, and the most edges, of one mesh [`deepest`] tests against another.
-const SAMPLE_CAP: usize = 200_000;
-
-/// [`SAMPLE_CAP`], or a smaller cap a test set ([`SAMPLE_CAP_FOR_TESTS`]).
-fn sample_cap() -> usize {
-    #[cfg(test)]
-    if let Some(cap) = SAMPLE_CAP_FOR_TESTS.with(Cell::get) {
-        return cap;
-    }
-    SAMPLE_CAP
-}
-
-fn tris(m: &solidcraft_geom::Mesh) -> Vec<[Vec3; 3]> {
-    m.triangles.iter().filter_map(|t| m.tri(t)).collect()
-}
-
-/// The deepest any sample point of `a` lies inside `b` (0 if none), and whether `a` had more
-/// sample points or edges than [`SAMPLE_CAP`], so that only the first of them were tested. `b`'s
-/// triangles are indexed once ([`Surface`]), so each point and edge looks only at the triangles
-/// near it.
-fn deepest(a: &solidcraft_geom::Mesh, b: &solidcraft_geom::Mesh, tol: f64) -> (f64, bool) {
-    let sb = Surface::new(tris(b));
-    let bx = b.bounds();
-    let mut pts: Vec<Vec3> = a.positions.clone();
-    let mut edges: Vec<(Vec3, Vec3)> = Vec::new();
-    for [p, q, r] in tris(a) {
-        pts.extend([(p + q) * 0.5, (q + r) * 0.5, (r + p) * 0.5, (p + q + r) * (1.0 / 3.0)]);
-        edges.extend([(p, q), (q, r), (r, p)]);
-    }
-    let cap = sample_cap();
-    let cut = pts.len() > cap || edges.len() > cap;
-    let mut best = 0.0f64;
-    for p in pts.into_iter().take(cap) {
-        if p.x < bx.min.x - tol
-            || p.x > bx.max.x + tol
-            || p.y < bx.min.y - tol
-            || p.y > bx.max.y + tol
-            || p.z < bx.min.z - tol
-            || p.z > bx.max.z + tol
-        {
-            continue;
-        }
-        let d = sb.distance(p, tol.max(best));
-        if d > tol.max(best) && sb.inside(p) {
-            best = d;
-        }
-    }
-    for (p, q) in edges.into_iter().take(cap) {
-        best = best.max(crossing(p, q, &sb, bx, tol));
-    }
-    (best, cut)
-}
-
-/// Where the edge `p`→`q` of one mesh reaches through the surface `sb` of the other: the
-/// depth, or 0 when it misses, only touches, or grazes (the middle of the chord it cuts must
-/// lie inside, deeper than `tol`, as elsewhere in the check). Two plates crossing each other's
-/// faces put no vertex, mid-edge or triangle centre of either inside the other — the chord an
-/// edge cuts is how that crossing is seen (#3323).
-fn crossing(p: Vec3, q: Vec3, sb: &Surface, bx: Aabb3, tol: f64) -> f64 {
-    if p.x.max(q.x) < bx.min.x - tol
-        || p.x.min(q.x) > bx.max.x + tol
-        || p.y.max(q.y) < bx.min.y - tol
-        || p.y.min(q.y) > bx.max.y + tol
-        || p.z.max(q.z) < bx.min.z - tol
-        || p.z.min(q.z) > bx.max.z + tol
-    {
-        return 0.0;
-    }
-    let d = q - p;
-    let len2 = d.dot(d);
-    if len2 <= 0.0 {
-        return 0.0;
-    }
-    // Where the edge crosses the surface, along the edge. A crossing at a vertex or along an
-    // edge shared by two triangles is found twice (or more); merges of neighbours leave the
-    // entry and exit of each chord as one pair each.
-    let mut hits: Vec<f64> = sb.segment_hits(p, q).into_iter().map(|h| (h - p).dot(d) / len2).collect();
-    if hits.len() < 2 {
-        return 0.0;
-    }
-    hits.sort_by(|x, y| x.total_cmp(y));
-    hits.dedup_by(|x, y| (*x - *y).abs() < 1e-6);
-    let mut best = 0.0;
-    for pair in hits.chunks(2) {
-        if pair.len() < 2 {
-            break;
-        }
-        let m = p + d * ((pair[0] + pair[1]) * 0.5);
-        let deep = sb.distance(m, tol.max(best));
-        if deep > tol.max(best) && sb.inside(m) {
-            best = deep;
-        }
-    }
-    best
-}
-
-/// A closed mesh's triangles under a bounding volume hierarchy, for [`deepest`]: the distance
-/// from a point, ray parity and the hits of a segment, answered as a scan of every triangle
-/// would answer them (the same values, from the same per-triangle tests) while testing only
-/// the triangles near the query.
-///
-/// Each triangle's box is grown by half its longest edge and a millionth of the mesh's
-/// coordinate scale, and a segment's box by half its length. A triangle is left out of a query
-/// only when the query misses its grown box, which is far more than the rounding of the
-/// per-triangle tests can move an answer: they are solved with a condition bounded by their
-/// own thresholds and by the shape test below. Triangles that bound fails for (a vertex that is
-/// not finite, a sliver whose area is all but 0, or a plane all but parallel to `inside`'s ray)
-/// are tested by every query instead.
-struct Surface {
-    tris: Vec<[Vec3; 3]>,
-    tree: Bvh,
-    /// Triangles every query tests, ascending.
-    loose: Vec<u32>,
+    *intersections_left = intersections_left.checked_sub(1)?;
+    contact_sweep::intersection_volume((a, fa), (b, fb)).ok().filter(|volume| volume.is_finite() && *volume >= 0.0)
 }
 
 /// The fixed skew direction of [`inside`]'s ray.
 // Fixed ray coordinates, not an approximation used to compute Euler's constant.
 #[allow(clippy::approx_constant)]
 const RAY: Vec3 = Vec3::new(0.577_215_664_9, 0.327_118_441_9, 0.751_891_438_7);
-
-impl Surface {
-    fn new(tris: Vec<[Vec3; 3]>) -> Surface {
-        let scale = tris.iter().flatten().filter(|v| v.is_finite()).fold(0.0f64, |m, v| m.max(v.x.abs()).max(v.y.abs()).max(v.z.abs()));
-        let mut loose = Vec::new();
-        let boxes: Vec<Aabb3> = tris
-            .iter()
-            .enumerate()
-            .map(|(i, t)| {
-                let [a, b, c] = *t;
-                let (ab, ac, bc) = (b - a, c - a, c - b);
-                let (l2, m2, n2) = (ab.dot(ab), ac.dot(ac), bc.dot(bc));
-                let cr = ab.cross(ac);
-                let area2 = cr.dot(cr);
-                let sum = l2 + m2 + n2;
-                let det = ab.dot(RAY.cross(ac));
-                let ill =
-                    !t.iter().all(|v| v.is_finite()) || !(area2 >= 1e-10 * sum * sum) || !(det.abs() >= 1e-6 * l2.sqrt() * m2.sqrt() * RAY.len());
-                if ill {
-                    loose.push(i as u32);
-                    return Aabb3::EMPTY;
-                }
-                let mut bx = Aabb3::EMPTY;
-                for v in t {
-                    bx.add(*v);
-                }
-                bx.inflated(0.5 * l2.max(m2).max(n2).sqrt() + 1e-6 * scale)
-            })
-            .collect();
-        Surface { tree: Bvh::new(&boxes), tris, loose }
-    }
-
-    /// Calls `f` with every triangle `enter` lets through, as the hierarchy's boxes do, and every
-    /// loose one.
-    fn each(&self, mut enter: impl FnMut(&Aabb3) -> bool, mut f: impl FnMut(&[Vec3; 3])) {
-        for &i in &self.loose {
-            if let Some(t) = self.tris.get(i as usize) {
-                f(t);
-            }
-        }
-        self.tree.visit(&mut enter, |i| {
-            if let Some(t) = self.tris.get(i as usize) {
-                f(t);
-            }
-        });
-    }
-
-    /// The distance from `p` to the nearest triangle (`f64::MAX` for none), as the minimum over
-    /// every triangle. Once one is found within `enough`, some distance within it is returned
-    /// instead: the caller only asks whether the nearest lies beyond `enough`.
-    fn distance(&self, p: Vec3, enough: f64) -> f64 {
-        let best = Cell::new(f64::MAX);
-        self.each(|bx| best.get() > enough && box_gap(bx, p) <= best.get(), |[a, b, c]| best.set(best.get().min(closest(p, *a, *b, *c).dist(p))));
-        best.get()
-    }
-
-    /// Whether `p` is inside, by the parity of the triangles [`inside`]'s ray crosses.
-    fn inside(&self, p: Vec3) -> bool {
-        let mut n = 0usize;
-        self.each(
-            |bx| ray_meets(p, RAY, bx),
-            |t| {
-                if ray_crosses(p, t) {
-                    n += 1;
-                }
-            },
-        );
-        n % 2 == 1
-    }
-
-    /// Where the segment `p`→`q` meets the triangles ([`contact_sweep::segment_hits_triangle`]),
-    /// in no particular order.
-    fn segment_hits(&self, p: Vec3, q: Vec3) -> Vec<Vec3> {
-        let mut around = Aabb3::EMPTY;
-        around.add(p);
-        around.add(q);
-        let around = around.inflated(0.5 * p.dist(q) + 1e-6 * p.x.abs().max(p.y.abs()).max(p.z.abs()).max(q.x.abs()).max(q.y.abs()).max(q.z.abs()));
-        let mut hits = Vec::new();
-        self.each(
-            |bx| bx.meets(&around),
-            |t| {
-                if let Some(h) = contact_sweep::segment_hits_triangle(p, q, t) {
-                    hits.push(h);
-                }
-            },
-        );
-        hits
-    }
-}
-
-/// The distance from `p` to box `bx` (0 inside it).
-fn box_gap(bx: &Aabb3, p: Vec3) -> f64 {
-    let axis = |lo: f64, hi: f64, v: f64| (lo - v).max(v - hi).max(0.0);
-    let (x, y, z) = (axis(bx.min.x, bx.max.x, p.x), axis(bx.min.y, bx.max.y, p.y), axis(bx.min.z, bx.max.z, p.z));
-    (x * x + y * y + z * z).sqrt()
-}
-
-/// Whether the ray from `o` along `d` meets box `bx` (sides included).
-fn ray_meets(o: Vec3, d: Vec3, bx: &Aabb3) -> bool {
-    let (mut t0, mut t1) = (0.0f64, f64::INFINITY);
-    for (o, d, lo, hi) in [(o.x, d.x, bx.min.x, bx.max.x), (o.y, d.y, bx.min.y, bx.max.y), (o.z, d.z, bx.min.z, bx.max.z)] {
-        if d == 0.0 {
-            if o < lo || o > hi {
-                return false;
-            }
-            continue;
-        }
-        let (a, b) = ((lo - o) / d, (hi - o) / d);
-        let (a, b) = if a <= b { (a, b) } else { (b, a) };
-        t0 = t0.max(a);
-        t1 = t1.min(b);
-        if !(t0 <= t1) {
-            return false;
-        }
-    }
-    true
-}
 
 /// Ray parity along a skew direction (no axis-aligned edge hits).
 fn inside(p: Vec3, tris: &[[Vec3; 3]]) -> bool {
@@ -909,14 +677,40 @@ fn keeps_value(doc: &solidcraft_doc::Document, id: u64) -> bool {
 /// `given` values (joint, index) are driven; in a closed loop the others follow. Returns the
 /// answer and the last solve.
 pub(crate) fn drive_with_contact(s: &mut Session, want: &[(u64, Vec<f64>)], given: &BTreeSet<(u64, usize)>) -> Result<(Value, joints::Solution)> {
-    drive_with_contact_within(s, want, given, Drive::Sample)
+    drive_with_contact_within(s, want, given, Drive::Sample, &FrameChecks::default())
 }
 
 enum Drive {
     // A measurement (for example, finding limits) needs the trial values.
     Sample,
+    // A reach's step also needs the trial values, and stops at the last placement checked clear
+    // where a contact check runs out of samples or work.
+    SampleToBudget,
     // Drive Joints and motion study playback show the pose the design will keep.
     Apply { stop_at_budget: bool },
+}
+
+/// What is left of a reach's limit on the positions its contact drives check, all of them together
+/// (`joint.reach`'s `frame_checks`, for a frame of a drag); `None` where it sets none. A drive takes
+/// the positions it checks off it, and where none are left it stops at the last position checked clear,
+/// as where a budget runs out: `stopped_by_budget` {budget: [`FRAME`], fraction}. It goes on past them
+/// until it has a clear position past its start: where the first stretch it checks has bodies passing
+/// into each other, the positions it narrows down to before one comes out clear, or to closing in.
+pub(crate) type FrameChecks = std::cell::Cell<Option<usize>>;
+
+/// The budget a drive stopped by [`FrameChecks`] names.
+pub(crate) const FRAME: &str = "frame";
+
+/// [`drive_with_contact`] stopping at the last placement checked clear where a contact check runs out
+/// of samples or work, or `frame` of its checks, as `joint.drive` with `stop_at_budget` does: a
+/// reach's step goes as far as the checks allow, and the next goes on from there.
+pub(crate) fn drive_with_contact_to_budget(
+    s: &mut Session,
+    want: &[(u64, Vec<f64>)],
+    given: &BTreeSet<(u64, usize)>,
+    frame: &FrameChecks,
+) -> Result<(Value, joints::Solution)> {
+    drive_with_contact_within(s, want, given, Drive::SampleToBudget, frame)
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -932,17 +726,19 @@ pub fn drives_solved() -> usize {
 
 /// [`drive_with_contact`], which with `stop_at_budget` stops at the last placement checked clear
 /// where a contact check runs out of samples or work, rather than failing (#5963):
-/// `stopped_by_budget` {budget, fraction}.
+/// `stopped_by_budget` {budget, fraction}. `frame`: the positions it may still check, as
+/// [`drive_with_contact_to_budget`] takes them.
 fn drive_with_contact_within(
     s: &mut Session,
     want: &[(u64, Vec<f64>)],
     given: &BTreeSet<(u64, usize)>,
     drive: Drive,
+    frame: &FrameChecks,
 ) -> Result<(Value, joints::Solution)> {
     #[cfg(any(test, feature = "test-support"))]
     DRIVES_SOLVED.with(|n| n.set(n.get() + 1));
     let apply = matches!(drive, Drive::Apply { .. });
-    let stop_at_budget = matches!(drive, Drive::Apply { stop_at_budget: true });
+    let stop_at_budget = matches!(drive, Drive::Apply { stop_at_budget: true } | Drive::SampleToBudget);
     let baseline = s.doc.clone();
     // #25873: a solve moves a shown view's shown placement along with the design. The trials below
     // reset the design to `baseline` over and over, so the moves the drive started with go back at
@@ -961,39 +757,80 @@ fn drive_with_contact_within(
             ((id, i), from.unwrap_or(0.0))
         })
         .collect();
-    let trial = |s: &mut Session, t: f64, held: &joints::Held, blocked: &BTreeSet<u64>| {
-        s.doc = baseline.clone();
-        if blocked.len() == want.len() {
-            return drive_solution(s, held);
-        }
-        let doc = s.doc_mut();
-        for ((id, a), (_, b)) in start.iter().zip(want) {
-            if blocked.contains(id) {
-                continue;
-            }
-            if let Some(j) = doc.assembly.joints.iter_mut().find(|j| j.id == *id) {
-                let mut q: Vec<f64> = b.iter().enumerate().map(|(i, bv)| a.get(i).copied().unwrap_or(0.0) * (1.0 - t) + bv * t).collect();
-                joints::clamp(j, &mut q);
-                // A driven coordinate replaces its expression only if the drive takes effect.
-                if apply && !j.exprs.values.is_empty() {
-                    for i in 0..q.len() {
-                        if held.contains_key(&(*id, i)) {
-                            j.exprs.set_value(i, None);
-                        }
-                    }
-                }
-                j.values = q;
-            }
-        }
-        drive_solution(s, held)
-    };
+    // A drive that takes effect drives its values by hand: each position drops the expressions of
+    // the values it drives (below).
+    let drops_exprs = |id: u64, n: usize, held: &joints::Held| apply && (0..n).any(|i| held.contains_key(&(id, i)));
     let mut blocked: BTreeSet<u64> = want.iter().map(|(id, _)| *id).filter(|id| keeps_value(&baseline, *id)).collect();
+    // With contact sets on, a drive places the design at many positions between where its joints
+    // are and where they are driven to, which differ only in the values of the joints driven. The
+    // joints' frames are found and the solve is laid out once for them all, on the design as each
+    // position has it: with the expressions it drops dropped.
+    let laid_on = want
+        .iter()
+        .any(|(id, b)| {
+            !blocked.contains(id)
+                && drops_exprs(*id, b.len(), &held)
+                && baseline.assembly.joints.iter().any(|j| j.id == *id && !j.exprs.values.is_empty())
+        })
+        .then(|| {
+            let mut doc = (*baseline).clone();
+            for (id, b) in want.iter().filter(|(id, _)| !blocked.contains(id)) {
+                if let Some(j) = doc.assembly.joints.iter_mut().find(|j| j.id == *id) {
+                    drop_driven_exprs(j, b.len(), &held);
+                }
+            }
+            doc
+        });
+    let (state, held_contents) = (s.model.state(), baseline.rigid_group_joints());
+    let prepared = std::cell::RefCell::new(if s.doc.assembly.contact_enabled {
+        joints::Prepared::new(laid_on.as_ref().unwrap_or(&*baseline), &state, &held_contents)
+    } else {
+        None
+    });
+    #[cfg(test)]
+    if prepared.borrow().is_some() {
+        super::joints::solve_counts::laid_out();
+    }
+    // The design the last position on that layout was placed in: one the session alone holds is
+    // put back to `baseline` in place, not copied from it again.
+    let placed_in = PlacedIn::default();
+    let trial = |s: &mut Session, t: f64, held: &joints::Held, blocked: &BTreeSet<u64>, prepared: Option<&mut joints::Prepared>| {
+        // Trial order must not affect free anchors or linked joint placements.
+        if prepared.is_some() && placed_in.again(&mut s.doc) {
+            put_back(s.doc_mut(), &baseline);
+        } else {
+            s.doc = baseline.clone();
+        }
+        let mut stored = Vec::with_capacity(want.len());
+        if blocked.len() < want.len() {
+            let doc = s.doc_mut();
+            for ((id, a), (_, b)) in start.iter().zip(want) {
+                if blocked.contains(id) {
+                    continue;
+                }
+                if let Some(j) = doc.assembly.joints.iter_mut().find(|j| j.id == *id) {
+                    let mut q: Vec<f64> = b.iter().enumerate().map(|(i, bv)| a.get(i).copied().unwrap_or(0.0) * (1.0 - t) + bv * t).collect();
+                    joints::clamp(j, &mut q);
+                    // A driven coordinate replaces its expression only if the drive takes effect.
+                    if drops_exprs(*id, q.len(), held) {
+                        drop_driven_exprs(j, q.len(), held);
+                    }
+                    stored.push((*id, q.clone()));
+                    j.values = q;
+                }
+            }
+        }
+        match prepared {
+            Some(prepared) => drive_solution_on(s, held, prepared, &stored),
+            None => drive_solution(s, held),
+        }
+    };
     let mut check_connections = apply;
     let mut set = |s: &mut Session, t: f64| {
         s.pending_moves.clone_from(&moves0.0);
         s.exploded.clone_from(&moves0.1);
         s.pending_move_records.clone_from(&moves0.2);
-        let mut sol = trial(s, t, &held, &blocked);
+        let mut sol = trial(s, t, &held, &blocked, prepared.borrow_mut().as_mut());
         // Leaving out only the placements would let the next rebuild apply the refused
         // values (#30841). All contact and loop trials use the same joint graph.
         if std::mem::take(&mut check_connections) && !sol.ungrounded.is_empty() {
@@ -1001,12 +838,25 @@ fn drive_with_contact_within(
             blocked.extend(start.iter().map(|(id, _)| *id).filter(|&id| matches!(cannot_move(s, &sol, id), Some((_, Some(_))))));
             if blocked.len() > suppressed {
                 held.retain(|&(id, _), _| !blocked.contains(&id));
-                sol = trial(s, t, &held, &blocked);
+                // The layout dropped the expressions of values no longer driven: every position
+                // is solved in full.
+                *prepared.borrow_mut() = None;
+                sol = trial(s, t, &held, &blocked, None);
             }
         }
-        apply_solution(s, &sol, false);
+        // A drive moves nothing in a joined group nothing fixed reaches (#26373): the solve places
+        // the group's parts, but the trial keeps them where the design has them.
+        let on_layout = prepared.borrow().is_some();
+        if on_layout {
+            apply_solution_in_place(s, &sol);
+        } else {
+            apply_solution(s, &sol, false);
+        }
         // A part kept at the mirror image of a moved one follows it, as a refresh places it.
         super::component::mirror::follow_in_drive(s);
+        if on_layout {
+            placed_in.placed(&s.doc);
+        }
         sol
     };
     // With contact sets enabled, place at t = 0 before building contact geometry. Otherwise skip
@@ -1022,16 +872,17 @@ fn drive_with_contact_within(
     if let Some(cache) = cache.filter(|cache| cache.has_pairs()) {
         let mut end = s.scratch();
         set(&mut end, 1.0);
-        // With `stop_at_budget`, the samples the budgets allow are taken (at the spacing the
-        // motion needs), and a check that runs out stops the drive at the last clear one.
-        let (samples, allowed) = if stop_at_budget {
-            let (required, allowed) = cache.samples_within(s, &end)?;
-            (required, allowed.min(required))
-        } else {
-            let n = cache.samples(s, &end)?;
-            (n, n)
-        };
-        let samples = samples.max(1);
+        // The positions checked are spaced by how far the pairs move against each other between two
+        // ([`contact_sweep::ContactGeometry::stretch_share`]), never closer than the even spacing of
+        // `samples_within`, so a drive checks no more of them than that count. Past what the budgets
+        // allow, with `stop_at_budget` it stops at the last clear one, else it is refused.
+        let (required, budget) = cache.samples_within(s, &end)?;
+        #[cfg(test)]
+        let allowed = contact_sweep::counts::checks_allowed(budget);
+        #[cfg(not(test))]
+        let allowed = budget;
+        let limit = frame.get();
+        let finest = 1.0 / required.max(1) as f64;
         let mut spent = contact_sweep::Spent::default();
         // `s` still stands at t = 0, where it was placed before the geometry was made.
         let overlaps = |s: &Session, spent: &mut contact_sweep::Spent, all: bool, ran: &mut Option<&'static str>| match cache.overlaps(s, spent, all)
@@ -1047,28 +898,133 @@ fn drive_with_contact_within(
         if overlaps(s, &mut spent, false, &mut ran)?.is_some_and(|o| o.is_empty()) {
             let mut lo = 0.0;
             let mut bracket = None;
-            for sample in 1..=samples {
-                let hi = sample as f64 / samples as f64;
-                if sample > allowed {
-                    ran = Some(if samples > allowed && allowed < contact_sweep::MAX_SAMPLES { "work" } else { "samples" });
+            // Where the last position checked has the bodies and the joints' values.
+            let (mut at, mut was) = (cache.frames(s)?, joint_values(s));
+            // How far on the next position goes: guessed from the whole move, then from the last stretch.
+            let whole = stretch(&cache, &[&at, &cache.frames(&end)?], &[&was, &joint_values(&end)], 1.0 / finest);
+            let mut ahead = if whole > 0.0 { (0.9 / whole).min(1.0) } else { 1.0 };
+            let mut checked = 0;
+            // The last stretch was cut where a joint turns back: the next is not let grow across it.
+            let mut turned_back = false;
+            // The nearest position known to have bodies passing into each other, and the pairs there. Between
+            // `lo` and it the drive checks the position of the even spacing nearest the middle until none is
+            // left between: the bracket closed in on is never wider than the even spacing, and where the
+            // pairs pass in once in it, it is the even spacing's own.
+            let mut bad: Option<(f64, Vec<contact_sweep::Overlap>)> = None;
+            // Where the pairs that passed in were already at rest, as on a contact a drag holds: from there the
+            // even spacing's first position is checked first, and where it passes in too the drive stops there
+            // at once (closing in would measure them again and not advance).
+            let mut rest_at: Option<f64> = None;
+            let grid = required.max(1) as f64;
+            // Where the bodies stand: the last position checked.
+            let mut stands = 0.0;
+            while lo < 1.0 {
+                let between = bad.as_ref().map(|(b, _)| ((lo * grid + 1e-9).floor() + 1.0, (b * grid - 1e-9).ceil() - 1.0));
+                if let Some((first, last)) = between
+                    && first > last
+                    && let Some((b, hits)) = bad.take()
+                {
+                    // Closing in measures the move to the bracket's end from the bodies standing there: after
+                    // a clear position narrowing, they are put back.
+                    if stands != b {
+                        set(s, b);
+                    }
+                    // At rest only where the pairs the bracket closes on are: narrowing can find others
+                    // there than the ones first found at rest, still some way off.
+                    let rest = rest_at == Some(lo) && cache.at_rest(&at, &cache.frames(s)?, &hits)?;
+                    bracket = Some((lo, b, hits, rest));
                     break;
                 }
-                set(s, hi);
+                // Past what is left of a frame's checks, the drive stops at the last clear position once it
+                // has one past its start: a frame that moved nothing would do the same again.
+                if limit.is_some_and(|n| checked >= n) && lo > 0.0 {
+                    ran = Some(FRAME);
+                    break;
+                }
+                if checked >= allowed {
+                    if !stop_at_budget {
+                        set(s, 0.0);
+                        return Err(contact_sweep::over_budget(budget));
+                    }
+                    ran = Some(if budget < contact_sweep::MAX_SAMPLES { "work" } else { "samples" });
+                    break;
+                }
+                let mut hi;
+                let (frames, values) = if let (Some((first, last)), Some((b, _))) = (between, bad.as_ref()) {
+                    hi = if rest_at == Some(lo) { first } else { (0.5 * (lo + b) * grid).round().clamp(first, last) } / grid;
+                    set(s, hi);
+                    #[cfg(test)]
+                    contact_sweep::counts::narrowed();
+                    (cache.frames(s)?, joint_values(s))
+                } else {
+                    let next = lo + ahead.max(finest);
+                    hi = if next >= 1.0 - 1e-9 * finest { 1.0 } else { next };
+                    // A stretch longer than the even spacing is judged through its middle too, placed first
+                    // so that the drive stands at the end checked: the motion between placements half a
+                    // stretch apart is taken as smooth, each joint's value going one way and the pairs'
+                    // travel given by the two chords. Where a joint turns back, or the pairs move too far,
+                    // a shorter stretch, down to the even spacing.
+                    let (frames, values, share) = loop {
+                        let halves = hi - lo > finest * (1.0 + 1e-9);
+                        let middle = if halves {
+                            set(s, 0.5 * (lo + hi));
+                            #[cfg(test)]
+                            contact_sweep::counts::middle();
+                            Some((cache.frames(s)?, joint_values(s)))
+                        } else {
+                            None
+                        };
+                        set(s, hi);
+                        let (frames, values) = (cache.frames(s)?, joint_values(s));
+                        let Some((mf, mv)) = middle else {
+                            let share = stretch(&cache, &[&at, &frames], &[&was, &values], (hi - lo) / finest);
+                            break (frames, values, share);
+                        };
+                        if !one_way(&was, &mv, &values) {
+                            hi = (0.5 * (lo + hi)).max(lo + finest);
+                            turned_back = true;
+                            continue;
+                        }
+                        let share = stretch(&cache, &[&at, &mf, &frames], &[&was, &mv, &values], (hi - lo) / finest);
+                        if share > 1.0 {
+                            hi = lo + ((hi - lo) * (0.9 / share).min(0.5)).max(finest);
+                            continue;
+                        }
+                        break (frames, values, share);
+                    };
+                    let grow = if share > 0.0 { (0.9 / share).min(2.0) } else { 2.0 };
+                    ahead = (hi - lo) * if std::mem::take(&mut turned_back) { grow.min(1.0) } else { grow };
+                    (frames, values)
+                };
+                checked += 1;
+                #[cfg(test)]
+                contact_sweep::counts::checked();
+                stands = hi;
                 let Some(hits) = overlaps(s, &mut spent, true, &mut ran)? else { break };
                 if !hits.is_empty() {
-                    bracket = Some((lo, hi, hits));
-                    break;
+                    // Pairs already at rest at `lo`, as on a held contact: the even spacing's next position is
+                    // narrowed to first. Where it is clear, the part runs on along what it rests on, as it does
+                    // with every position checked.
+                    if bad.is_none() && cache.at_rest(&at, &frames, &hits)? {
+                        rest_at = Some(lo);
+                    }
+                    bad = Some((hi, hits));
+                    continue;
                 }
-                lo = hi;
+                (lo, at, was) = (hi, frames, values);
             }
+            frame.set(limit.map(|n| n.saturating_sub(checked)));
             if ran.is_some() {
                 budget_lo = Some(lo);
             }
-            if let Some((lo, hi, hits)) = bracket {
+            if let Some((lo, hi, hits, rest)) = bracket {
                 // Where `s` stands, and the solve that put it there.
                 let mut last = None;
                 let mut place = |s: &mut Session, t: f64| last = Some((t, set(s, t)));
-                match cache.first_contact(s, &mut place, contact_sweep::Bracket { lo, hi, hits }, &mut spent) {
+                // Pairs at rest at `lo` stop there: closing in would measure them again and not advance.
+                let found =
+                    if rest { Ok((lo, hits)) } else { cache.first_contact(s, &mut place, contact_sweep::Bracket { lo, hi, hits }, &mut spent) };
+                match found {
                     // A check closing in ran out: the drive stops at the last clear sample, as when one
                     // of the samples runs out.
                     Err(e) if stop_at_budget && contact_sweep::ran_out(&e).is_some() => {
@@ -1144,15 +1100,109 @@ fn drive_with_contact_within(
     Ok((out, sol))
 }
 
+/// Drops the expressions of `j`'s first `n` values that `held` drives: a drive that takes effect
+/// drives them by hand.
+fn drop_driven_exprs(j: &mut joints::Joint, n: usize, held: &joints::Held) {
+    if !j.exprs.values.is_empty() {
+        for i in 0..n {
+            if held.contains_key(&(j.id, i)) {
+                j.exprs.set_value(i, None);
+            }
+        }
+    }
+}
+
+/// Puts `doc`, the design a drive placed its last position in, back to `baseline`, the one the
+/// drive started from, in place. A position on the layout changes the values of the joints, the
+/// expressions of the values a drive that takes effect drives, and where the occurrences are,
+/// nothing else ([`super::joints::drive_solution_on`]).
+fn put_back(doc: &mut solidcraft_doc::Document, baseline: &solidcraft_doc::Document) {
+    for (j, from) in doc.assembly.joints.iter_mut().zip(&baseline.assembly.joints) {
+        j.values.clone_from(&from.values);
+        if j.exprs != from.exprs {
+            j.exprs.clone_from(&from.exprs);
+        }
+    }
+    for (o, from) in doc.occurrences.iter_mut().zip(&baseline.occurrences) {
+        o.transform = from.transform;
+    }
+    // A mirror the last position's parts no longer place (`follow_in_drive`) is the design's
+    // again.
+    if doc.assembly.mirrors != baseline.assembly.mirrors {
+        doc.assembly.mirrors.clone_from(&baseline.assembly.mirrors);
+    }
+    #[cfg(test)]
+    assert!(*doc == *baseline, "a design put back in place is the one the drive started from");
+}
+
+/// The values of the design's joints, in order, each marked whether it is an angle: what a stretch of a
+/// drive turns, and whether a joint turns back in it, is read off them. They are the values the joints
+/// take ([`joints::joint_values`], as the even spacing reads them): a follower of a motion link in an open
+/// chain takes its value from its link, and does not store it.
+fn joint_values(s: &Session) -> Vec<(bool, f64)> {
+    let values = joints::joint_values(&s.doc.assembly);
+    let mut out = Vec::new();
+    for joint in s.doc.assembly.joints.iter().filter(|j| !j.suppressed) {
+        let q = values.get(&joint.id);
+        for index in 0..joint.kind.dofs().len() {
+            out.push((joint.kind.is_angle(index), q.and_then(|q| q.get(index)).copied().unwrap_or(0.0)));
+        }
+    }
+    out
+}
+
+/// Whether every joint's value goes one way from `a` through `m` to `b` (a change of a billionth or less
+/// either side is none).
+fn one_way(a: &[(bool, f64)], m: &[(bool, f64)], b: &[(bool, f64)]) -> bool {
+    a.iter().zip(m).zip(b).all(|((a, m), b)| {
+        let (there, back) = (m.1 - a.1, b.1 - m.1);
+        there * back >= 0.0 || there.abs().min(back.abs()) <= 1e-9
+    })
+}
+
+/// How much of one stretch of a drive the move through the positions of `path` (the bodies' frames and
+/// the joints' values at each, in order) takes: the pairs' share
+/// ([`contact_sweep::ContactGeometry::stretch_share`], each pair's travel longer by the arc of the turn), or
+/// the turn's share of [`contact_sweep::STRETCH_TURN`], the larger. Up to 1 the checks at its two ends
+/// cover it. `spacings`: how many even spacings it spans.
+fn stretch(cache: &contact_sweep::ContactGeometry, path: &[&[Mat]], values: &[&[(bool, f64)]], spacings: f64) -> f64 {
+    let turn: f64 = values.windows(2).map(|w| w[0].iter().zip(w[1]).filter(|(x, _)| x.0).map(|(x, y)| (x.1 - y.1).abs()).sum::<f64>()).sum();
+    let half = 0.5 * turn.min(std::f64::consts::PI);
+    let arc = if half > 1e-9 { half / half.det_sin() } else { 1.0 };
+    cache.stretch_share(path, arc, spacings).max(turn / contact_sweep::STRETCH_TURN)
+}
+
+/// The design a drive placed its last position in. It is held weakly: while it is remembered, no
+/// other design can take its address, so a design at that address is that design.
+#[derive(Default)]
+struct PlacedIn(std::cell::RefCell<std::sync::Weak<solidcraft_doc::Document>>);
+
+impl PlacedIn {
+    /// Remembers `doc` as the design the last position was placed in.
+    fn placed(&self, doc: &std::sync::Arc<solidcraft_doc::Document>) {
+        *self.0.borrow_mut() = std::sync::Arc::downgrade(doc);
+    }
+
+    /// Whether `doc` is the design the last position was placed in and nothing else holds it, so
+    /// it can be put back in place. Forgets that design either way: a design with a weak
+    /// reference to it can't be changed in place.
+    fn again(&self, doc: &mut std::sync::Arc<solidcraft_doc::Document>) -> bool {
+        let last = self.0.take();
+        let same = std::ptr::eq(last.as_ptr(), std::sync::Arc::as_ptr(doc));
+        drop(last);
+        same && std::sync::Arc::get_mut(doc).is_some()
+    }
+}
+
 /// Drive one joint (joint.drive), honouring contact sets.
 pub fn drive_joint(s: &mut Session, id: u64, q: Vec<f64>, given: usize, stop_at_budget: bool) -> Result<(Value, joints::Solution)> {
     let given = (0..given.min(q.len())).map(|i| (id, i)).collect();
-    drive_with_contact_within(s, &[(id, q)], &given, Drive::Apply { stop_at_budget })
+    drive_with_contact_within(s, &[(id, q)], &given, Drive::Apply { stop_at_budget }, &FrameChecks::default())
 }
 
 /// Drive exactly one coordinate, letting the other values follow loops and preserving expressions.
 pub fn drive_joint_index(s: &mut Session, id: u64, q: Vec<f64>, index: usize, stop_at_budget: bool) -> Result<(Value, joints::Solution)> {
-    drive_with_contact_within(s, &[(id, q)], &[(id, index)].into_iter().collect(), Drive::Apply { stop_at_budget })
+    drive_with_contact_within(s, &[(id, q)], &[(id, index)].into_iter().collect(), Drive::Apply { stop_at_budget }, &FrameChecks::default())
 }
 
 /// A command's reply as JSON: the contact and motion study commands build their replies from the
@@ -1183,6 +1233,7 @@ fn disable_all(s: &mut Session, _p: &Value) -> Result<Value> {
 
 fn new_set(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "contact.create";
+    let given = given_name(p, cmd)?;
     let occ = occurrences(s, p, cmd)?;
     if occ.len() < 2 {
         return Err(bad(cmd, "a contact set needs two or more occurrences"));
@@ -1191,8 +1242,7 @@ fn new_set(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "too many contact sets"));
     }
     let id = s.doc_mut().allocate_id()?;
-    let name =
-        str_(p, "name").map(str::to_string).unwrap_or_else(|| free_name("Contact Set", s.doc.assembly.contact_sets.iter().map(|c| c.name.as_str())));
+    let name = given.unwrap_or_else(|| free_name("Contact Set", s.doc.assembly.contact_sets.iter().map(|c| c.name.as_str())));
     let a = &mut s.doc_mut().assembly;
     a.contact_sets.push(ContactSet { id, name: name.clone(), occurrences: occ, suppressed: false });
     a.contact_enabled = true;
@@ -1228,6 +1278,7 @@ fn edit_set(s: &mut Session, p: &Value) -> Result<Value> {
         s.doc_mut().assembly.contact_sets.remove(i);
         return typed_reply(cmd, ContactSetEdited { change: ContactSetChange::Deleted { deleted: true }, param_warnings: Vec::new() });
     }
+    let given = given_name(p, cmd)?;
     let occ = if p.get("occurrences").is_some() { Some(occurrences(s, p, cmd)?) } else { None };
     if occ.as_ref().is_some_and(|o| o.len() < 2) {
         return Err(bad(cmd, "a contact set needs two or more occurrences"));
@@ -1236,8 +1287,8 @@ fn edit_set(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(o) = occ {
         c.occurrences = o;
     }
-    if let Some(n) = str_(p, "name").filter(|n| !n.trim().is_empty()) {
-        c.name = n.to_string();
+    if let Some(n) = given {
+        c.name = n;
     }
     if let Some(x) = bool_(p, "suppressed") {
         c.suppressed = x;
@@ -1253,7 +1304,7 @@ fn list_sets(s: &mut Session, _p: &Value) -> Result<Value> {
 }
 
 fn check(s: &mut Session, _p: &Value) -> Result<Value> {
-    let (found, unchecked) = collisions(s);
+    let (found, unchecked) = collisions(s)?;
     let collisions = found.into_iter().map(|(a, b, depth_mm)| ContactCollision { a, b, depth_mm }).collect();
     let unchecked = unchecked
         .into_iter()
@@ -1284,6 +1335,7 @@ pub(crate) fn study_index(s: &Session, p: &Value, cmd: &str) -> Result<usize> {
 fn study(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "motion.study";
     let existing = if p.get("study").is_some() { Some(study_index(s, p, cmd)?) } else { None };
+    let given = given_name(p, cmd)?;
     let steps = match p.get("steps") {
         Some(v) => {
             let n = v.as_f64().filter(|n| n.is_finite() && *n >= 1.0 && *n <= 100_000.0).ok_or_else(|| bad(cmd, "`steps` must be 1…100000"))?;
@@ -1300,9 +1352,32 @@ fn study(s: &mut Session, p: &Value) -> Result<Value> {
         for k in list {
             let joint = joint_id(s, k.get("joint"), cmd)?;
             let kind = s.doc.assembly.joints.iter().find(|j| j.id == joint).map(|j| j.kind).unwrap_or(JointKind::Rigid);
-            let index = k.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+            // Left out is 0; a value that is no whole number of 0 or more (-1, 1.5, "1") is refused,
+            // not read as the joint's first value.
+            let index = match k.get("index") {
+                None => 0,
+                Some(v) => {
+                    v.as_u64().and_then(|i| usize::try_from(i).ok()).ok_or_else(|| bad(cmd, "a key's `index` must be a whole number of 0 or more"))?
+                }
+            };
             if index >= kind.dofs().len() {
                 return Err(bad(cmd, format!("joint {joint} has no moving value {index}")));
+            }
+            // Two keys for one joint value would have the later one win without a word.
+            if let Some(first) = keys.iter().position(|o: &StudyKey| o.joint == joint && o.index == index) {
+                let joint_name = s.doc.assembly.joints.iter().find(|j| j.id == joint).map_or_else(|| joint.to_string(), |j| j.name.clone());
+                let study_name = str_(p, "name")
+                    .map(str::to_string)
+                    .or_else(|| existing.and_then(|i| s.doc.assembly.studies.get(i)).map(|m| m.name.clone()))
+                    .unwrap_or_else(|| "a new study".into());
+                return Err(bad(
+                    cmd,
+                    format!(
+                        "motion study `{study_name}`: keys {} and {} both drive value {index} of joint `{joint_name}`; give each joint value one key",
+                        first + 1,
+                        keys.len() + 1
+                    ),
+                ));
             }
             let pts = k.get("points").and_then(Value::as_array).ok_or_else(|| bad(cmd, "each key needs `points`: [[step, value], …]"))?;
             if pts.is_empty() || pts.len() > 10_000 {
@@ -1382,10 +1457,17 @@ fn study(s: &mut Session, p: &Value) -> Result<Value> {
     let cur_study = existing.and_then(|i| s.doc.assembly.studies.get(i));
     let eff_configs = configs.as_deref().unwrap_or_else(|| cur_study.map_or(&[], |m| m.configs.as_slice())).to_vec();
     let eff_params = param_keys.as_deref().unwrap_or_else(|| cur_study.map_or(&[], |m| m.params.as_slice())).to_vec();
+    // Keys kept from the saved study must still fall inside a shortened one (the sent ones were checked above).
+    if let Some(c) = eff_configs.iter().find(|c| c.step > total_steps) {
+        return Err(bad(cmd, format!("configuration key step {} exceeds study steps ({total_steps})", c.step)));
+    }
+    if let Some(k) = eff_params.iter().find(|k| k.step > total_steps) {
+        return Err(bad(cmd, format!("parameter key step {} exceeds study steps ({total_steps})", k.step)));
+    }
     let eff_keys = if p.get("keys").is_some() { keys.clone() } else { cur_study.map_or_else(Vec::new, |m| m.keys.clone()) };
     let preview_study = MotionStudy {
         id: 0,
-        name: str_(p, "name").map(str::to_string).or_else(|| cur_study.map(|m| m.name.clone())).unwrap_or_else(|| "study".into()),
+        name: given.clone().or_else(|| cur_study.map(|m| m.name.clone())).unwrap_or_else(|| "study".into()),
         steps: total_steps,
         keys: eff_keys,
         configs: eff_configs,
@@ -1428,8 +1510,8 @@ fn study(s: &mut Session, p: &Value) -> Result<Value> {
             if let Some(ps) = param_keys {
                 m.params = ps;
             }
-            if let Some(n) = str_(p, "name").filter(|n| !n.trim().is_empty()) {
-                m.name = n.to_string();
+            if let Some(n) = given {
+                m.name = n;
             }
             m.clone()
         }
@@ -1439,7 +1521,7 @@ fn study(s: &mut Session, p: &Value) -> Result<Value> {
             }
             let m = MotionStudy {
                 id,
-                name: str_(p, "name").map(str::to_string).unwrap_or_else(|| free_name("Motion Study", a.studies.iter().map(|m| m.name.as_str()))),
+                name: given.unwrap_or_else(|| free_name("Motion Study", a.studies.iter().map(|m| m.name.as_str()))),
                 steps: steps.unwrap_or(100),
                 keys,
                 configs: configs.unwrap_or_default(),
@@ -1777,7 +1859,7 @@ fn play(s: &mut Session, p: &Value) -> Result<Value> {
         let m = resolve_study(s, &raw, cmd)?;
         let want = values_at(s, &m, clamped, cmd)?;
         let given = keyed(&m);
-        let (out, sol) = drive_with_contact_within(s, &want, &given, Drive::Apply { stop_at_budget: false })?;
+        let (out, sol) = drive_with_contact_within(s, &want, &given, Drive::Apply { stop_at_budget: false }, &FrameChecks::default())?;
         Ok((m, out, sol))
     })();
     let (m, out, sol) = match run_play {
@@ -1847,7 +1929,7 @@ fn play_preview(s: &mut Session, raw: &MotionStudy, step: f64, cmd: &str) -> Res
     let m = resolve_study(&sc, raw, cmd)?;
     let want = values_at(&sc, &m, step, cmd)?;
     let given = keyed(&m);
-    let (out, sol) = drive_with_contact_within(&mut sc, &want, &given, Drive::Apply { stop_at_budget: false })?;
+    let (out, sol) = drive_with_contact_within(&mut sc, &want, &given, Drive::Apply { stop_at_budget: false }, &FrameChecks::default())?;
     // Where each occurrence is shown: its move not captured, else the design's placement. A part an
     // exploded view shows apart keeps the view's shift when the joints move it (the solve carries
     // it in the copy's moves), so the frame shows it where an applied step would.
@@ -2470,6 +2552,7 @@ fn explode_scale(scale: Option<f64>) -> Result<f64> {
 
 fn explode_create(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "explode.create";
+    let given = given_name(p, cmd)?;
     let moves: Vec<(u64, Vec3)> = match p.get("moves") {
         Some(Value::Array(list)) => {
             if list.len() > MAX_ITEMS {
@@ -2505,8 +2588,7 @@ fn explode_create(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "too many exploded views"));
     }
     let id = s.doc_mut().allocate_id()?;
-    let name =
-        str_(p, "name").map(str::to_string).unwrap_or_else(|| free_name("Exploded View", s.doc.assembly.exploded.iter().map(|v| v.name.as_str())));
+    let name = given.unwrap_or_else(|| free_name("Exploded View", s.doc.assembly.exploded.iter().map(|v| v.name.as_str())));
     s.doc_mut().assembly.exploded.push(ExplodedView { id, name: name.clone(), moves: moves.clone() });
     let moves = moves.iter().map(ExplodeMoveInfo::from).collect();
     typed_reply(cmd, ExplodeCreated { view: id, name, moves, param_warnings: Vec::new() })
@@ -2555,7 +2637,19 @@ fn explode_show(s: &mut Session, p: &Value) -> Result<Value> {
 /// Whether the pending moves are an exploded view shown (`explode.show`), which places the
 /// occurrences only while it is shown: not a move to capture or save (#9736).
 pub(crate) fn shows_exploded_view(s: &Session) -> bool {
-    s.doc.assembly.exploded.iter().any(|v| exploded_at(&explode_moves(s, v), 1.0) == s.pending_moves)
+    pending_exploded_view(s).is_some()
+}
+
+/// The exploded view the pending moves show ([`shows_exploded_view`]).
+fn pending_exploded_view(s: &Session) -> Option<&solidcraft_doc::motion::ExplodedView> {
+    s.doc.assembly.exploded.iter().find(|v| exploded_at(&explode_moves(s, v), 1.0) == s.pending_moves)
+}
+
+/// The exploded view that places occurrence `id` where it is shown, to name it: the one shown
+/// whole, else one whose placement of `id` is the pending one (another occurrence moved since).
+pub(crate) fn exploded_view_placing(s: &Session, id: u64) -> Option<&solidcraft_doc::motion::ExplodedView> {
+    let pending = s.pending_moves.get(&id)?;
+    pending_exploded_view(s).or_else(|| s.doc.assembly.exploded.iter().find(|v| exploded_at(&explode_moves(s, v), 1.0).get(&id) == Some(pending)))
 }
 
 /// What exploded view `v` moves: (occurrence, its placement, the translation the view adds). Moves
@@ -2647,12 +2741,7 @@ pub fn world_point(s: &Session, occurrence: u64, p: Vec3) -> Vec3 {
 }
 
 #[cfg(test)]
-thread_local! {
-    /// Bodies tessellated by [`collide_set`] (tests).
-    static MESHED: Cell<usize> = const { Cell::new(0) };
-    /// A smaller [`SAMPLE_CAP`] for a test.
-    static SAMPLE_CAP_FOR_TESTS: Cell<Option<usize>> = const { Cell::new(None) };
-}
+thread_local!(static DEPTH_QUERIES: Cell<usize> = const { Cell::new(0) });
 
 #[cfg(test)]
 #[path = "motion_tests.rs"]
