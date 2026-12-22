@@ -200,10 +200,11 @@ const INTERMEDIATE: &str = "the session has no intermediate body when the blend 
 const SOLVER_OFFSET: &str = "a solver that rolls a ball has no offset surface: the solver \
      set-up gives each rail the offset of its face's surface before the solver is loaded";
 
-/// `smos_Max` of two doubles.
 /// Not the fork's (#10843): the rounds of the sheet's faces beside `s` across its edges, each
 /// once, in the order met: the rounds a cap or corner face of the sheet joins (#33398's
-/// continued walls, and the rounds an overflow piece of such a face comes from).
+/// continued walls, and the rounds an overflow piece of such a face comes from). A face beside
+/// it is read as its kept piece's round once its round's face is split (`piece_round`), else
+/// as its round's own face (`round_of`), as the crease walls read it (#36093 review).
 ///
 /// # Errors
 /// Those of the topology reads.
@@ -211,6 +212,7 @@ fn rounds_beside(
     sheet: &Brep,
     s: FaceId,
     round_of: &BTreeMap<FaceId, usize>,
+    piece_round: &BTreeMap<FaceId, usize>,
 ) -> Result<Vec<usize>> {
     let mut rounds = Vec::new();
     for e in face::p4::edges(sheet, s, None, false, None)? {
@@ -218,7 +220,7 @@ fn rounds_beside(
             if nb == s {
                 continue;
             }
-            if let Some(&i) = round_of.get(&nb) {
+            if let Some(&i) = piece_round.get(&nb).or_else(|| round_of.get(&nb)) {
                 if !rounds.contains(&i) {
                     rounds.push(i);
                 }
@@ -228,6 +230,7 @@ fn rounds_beside(
     Ok(rounds)
 }
 
+/// `smos_Max` of two doubles.
 fn smos_max(a: f64, b: f64) -> f64 {
     if a > b {
         a
@@ -2575,7 +2578,7 @@ impl FilletSession<'_> {
                 if round_of.contains_key(&s) {
                     continue;
                 }
-                let adj: Vec<usize> = rounds_beside(&sheet, s, &round_of)?
+                let adj: Vec<usize> = rounds_beside(&sheet, s, &round_of, &piece_round)?
                     .into_iter()
                     .filter(|&i| {
                         solvers
@@ -2936,7 +2939,7 @@ impl FilletSession<'_> {
                     // otherwise the refusal stays as it was
                     let rounds = match round_of.get(&s) {
                         Some(&i) => vec![i],
-                        None => rounds_beside(&sheet, s, &round_of)?,
+                        None => rounds_beside(&sheet, s, &round_of, &piece_round)?,
                     };
                     let mut fits = Vec::new();
                     for &i in &rounds {
