@@ -5438,8 +5438,8 @@ M30
             ..Default::default()
         };
         let picture = saved_picture(preview).unwrap().picture;
-        assert_eq!(picture.size, solidcraft_engine::thumbnail::SIZE);
-        assert!(picture.pixels.iter().any(|p| u16::from(p.r()) > u16::from(p.g()) * 2));
+        assert_eq!(picture.resolution(), solidcraft_engine::thumbnail::SIZE);
+        assert!(picture.pixels().iter().any(|p| u16::from(p.r()) > u16::from(p.g()) * 2));
     }
 
     #[cfg(not(target_arch = "wasm32"))]

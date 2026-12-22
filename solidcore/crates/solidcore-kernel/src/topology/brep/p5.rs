@@ -3526,7 +3526,8 @@ pub fn stitch_and_orient_with_identity(
 /// nothing else, of which `outside` is a face use on the solid's outside. The glue that
 /// closes the solid's shell makes the half of the split region that face use is in the
 /// infinite one, where upstream's fires a ray to find it
-/// ([`crate::heal::stitch::p1::Stitch::outside`]); the stitch's end searches as ever. Not
+/// ([`crate::heal::stitch::p1::Stitch::outside`]); the stitch's end reads the infinite
+/// region off the same face use where the B-rep is then that one closed solid. Not
 /// upstream. The caller answers for the premise, which is why this is not an option of
 /// [`StitchAndOrientOptions`]: a B-rep that already holds a face, a wire or a loose
 /// vertex has shells the closing glue's search places, and a face use that is not on the
