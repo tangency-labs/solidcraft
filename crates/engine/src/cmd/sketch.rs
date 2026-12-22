@@ -1819,20 +1819,36 @@ pub(super) fn create_sketch_with_plane(s: &mut Session, p: &Value, plane: PlaneR
 }
 
 /// A new sketch on `plane`, as `sketch.create` replies.
-pub(super) fn sketch_on_plane(s: &mut Session, p: &Value, mut plane: PlaneRef, internal_body: Option<(&str, usize)>) -> Result<CreateResult> {
+pub(super) fn sketch_on_plane(s: &mut Session, p: &Value, plane: PlaneRef, internal_body: Option<(&str, usize)>) -> Result<CreateResult> {
+    sketch_on_plane_with_translation(s, p, plane, internal_body, None)
+}
+
+pub(super) fn sketch_on_plane_with_translation(
+    s: &mut Session,
+    p: &Value,
+    mut plane: PlaneRef,
+    internal_body: Option<(&str, usize)>,
+    translation: Option<Vec3>,
+) -> Result<CreateResult> {
     let sketching_view = s.requested_sketch_view(p, "sketch.create")?;
     // The new sketch is inserted at the history marker, after all the evaluated features.
     let before = entry_point(s, Default::default());
     if face::is_face(p) {
         face::capture_positions(s, &plane)?;
     }
-    solidcraft_doc::capture_sketch_plane_placement(&s.design_document(), &mut plane, s.active_component, &s.active_component_frame())?;
+    // A translated canvas trace already has its anchor's captured placement in this frame.
+    // Capturing it again would discard any motion of the part since the sketch was drawn.
+    if translation.is_none() || super::clipboard::external_plane_placement(&mut plane, |_| false).is_none_or(|slot| slot.is_none()) {
+        solidcraft_doc::capture_sketch_plane_placement(&s.design_document(), &mut plane, s.active_component, &s.active_component_frame())?;
+    }
     // Validate the plane resolves.
     let vals = s.doc.evaluation_values();
     s.doc.resolve_plane_in(&vals, &plane, 0, s.active_component, Some(&s.model.state()))?;
     let name = str_(p, "name");
-    let mut kind = FeatureKind::Sketch { plane, sketch: Sketch::new() };
-    if !face::is_face(p) {
+    let mut sketch = Sketch::new();
+    sketch.plane_translation = translation;
+    let mut kind = FeatureKind::Sketch { plane, sketch };
+    if translation.is_none() && !face::is_face(p) {
         super::component::to_active_frame(s, &mut kind);
     }
     let comp = s.active_component;
