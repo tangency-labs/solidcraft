@@ -7921,38 +7921,46 @@ fn workflow_prompts_name_only_listed_tools_and_real_commands() {
     }
 }
 
-/// The calls `check-parameters` shows run as written. They report what the prompt then asks for,
-/// each feature that fails or warns and the bounding box at the tried value, and change nothing.
+/// Every command call `check-parameters` shows runs as written. The sweep names the feature a value breaks
+/// and gives the volume at one that works. The open design is never touched: not with a sketch
+/// open, and not with every checkpoint slot in use.
 #[test]
-fn check_parameters_prompt_examples_report_the_tried_values_and_keep_the_design() {
+fn check_parameters_prompt_calls_find_a_broken_value_and_leave_the_design_alone() {
     let mut s = server();
     tool(&mut s, "set_parameter", json!({"name": "width", "value": "80 mm"}));
-    tool(&mut s, "call_command", json!({"id": "solid.box", "params": {"length": "width", "width": 30, "height": 20, "corner": [0, 0, 0]}}));
+    let steps = json!([
+        {"command": "solid.box", "params": {"length": "width", "width": 60, "height": 20, "corner": [0, 0, 0]}},
+        {"command": "solid.fillet", "params": {"edges": [[0, 0, 10], [80, 0, 10]], "radius": 25, "name": "Corners"}},
+    ]);
+    tool(&mut s, "batch", json!({"commands": steps}));
+    let oldest = tool(&mut s, "call_command", json!({"id": "edit.checkpoint", "params": {}}))["checkpoint"].clone();
+    for _ in 1..16 {
+        tool(&mut s, "call_command", json!({"id": "edit.checkpoint", "params": {}}));
+    }
+    tool(&mut s, "call_command", json!({"id": "sketch.create", "params": {"plane": "XY"}}));
+    let state = |s: &mut Server| (tool(s, "inspect_design", json!({})), tool(s, "measure", json!({})));
+    let before = state(&mut s);
+
     let got = call(&mut s, 1, "prompts/get", json!({"name": "check-parameters", "arguments": {}}));
     let text = got["result"]["messages"][0]["content"]["text"].as_str().unwrap();
-    let example = |tool: &str| -> Value {
-        let args = text.split('`').find_map(|span| span.strip_prefix(tool)).unwrap_or_else(|| panic!("the prompt shows a `{tool}` call"));
-        serde_json::from_str(args).unwrap_or_else(|e| panic!("{e}: {args}"))
-    };
-
-    let r = tool(&mut s, "call_command", example("call_command "));
-    for (i, width) in [(0, 40.0), (1, 120.0)] {
-        let tried = &r["results"][i];
-        assert_eq!(tried["ok"], true, "{r}");
-        assert!(rel(tried["metrics"]["volume_mm3"].as_f64().unwrap(), width * 30.0 * 20.0) < 1e-6, "{r}");
-        assert!(tried["diagnostics"]["failed"].is_array() && tried["diagnostics"]["warned"].is_array(), "{r}");
+    let mut sweep = Value::Null;
+    let calls = text.split('`').skip(1).step_by(2).filter_map(|span| span.split_once(" {"));
+    for (name, args) in calls.filter(|(name, _)| ["call_command", "batch", "run_script"].contains(name)) {
+        let args = serde_json::from_str(&format!("{{{args}")).unwrap_or_else(|e| panic!("`{name}`: {e}: {args}"));
+        let r = tool(&mut s, name, args);
+        if name == "call_command" {
+            sweep = r;
+        }
     }
+    let (low, high) = (&sweep["results"][0], &sweep["results"][1]);
+    assert_eq!((&low["name"], &low["ok"], &low["diagnostics"]["failed"][0]["name"]), (&json!("low"), &json!(false), &json!("Corners")), "{sweep}");
+    assert_eq!((&high["name"], &high["ok"], &high["diagnostics"]["failed"]), (&json!("high"), &json!(true), &json!([])), "{sweep}");
+    // 40 mm wider, on a 60 x 20 mm section.
+    let volume = |of: &Value| of["volume_mm3"].as_f64().unwrap();
+    assert!((volume(&high["metrics"]) - volume(&sweep["baseline"]) - 48_000.0).abs() < 0.1, "{sweep}");
 
-    // The desktop app runs a dry run on a copy only when each step can run there. `inspect_design`
-    // cannot, so with it the trial would change the open design until the restore.
-    let batch = example("batch ");
-    let steps: Vec<&str> = batch["commands"].as_array().unwrap().iter().map(|c| c["command"].as_str().unwrap()).collect();
-    assert_eq!(steps, ["parameters.change", "measure"]);
-    assert_eq!(batch["verbose"], false, "replies stay small");
-    let r = tool(&mut s, "batch", batch);
-    assert_eq!(r["rolled_back"], true, "{r}");
-    assert!(rel(r["results"][1]["bodies"][0]["bbox"]["max"][0].as_f64().unwrap(), 120.0) < 1e-6, "{r}");
-    assert!(rel(volume(&mut s), 80.0 * 30.0 * 20.0) < 1e-9, "width is back at 80");
+    assert_eq!(state(&mut s), before);
+    tool(&mut s, "call_command", json!({"id": "edit.restore_checkpoint", "params": {"checkpoint": oldest}}));
 }
 
 #[test]
