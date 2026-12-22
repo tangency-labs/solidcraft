@@ -1008,6 +1008,12 @@ pub struct Joint {
     /// The assembly constraint it was made as; `None` for a joint made as a joint.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub constraint: Option<Constraint>,
+    /// A mate between two planar faces asked to centre them: the two faces' centres meet, as a
+    /// Planar joint puts them, so the part moves sideways as well as across the gap. Off by
+    /// default: a mate only closes the gap along the faces' normal and keeps the part's in-plane
+    /// position (#14939).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub center_faces: bool,
     /// Per value: what a simulator reads (`JointDynamics`). The joint solver does not use them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dynamics: Vec<Option<JointDynamics>>,
@@ -5981,6 +5987,7 @@ mod tests {
                 base_exprs: Vec::new(),
                 starts_at: None,
                 constraint: None,
+                center_faces: false,
                 dynamics: Vec::new(),
             })
             .collect();

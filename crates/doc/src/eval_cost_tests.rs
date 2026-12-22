@@ -506,6 +506,7 @@ fn joint_face_measurements_are_shared_across_motion_samples_and_snap_kinds() {
         base_exprs: Vec::new(),
         starts_at: None,
         constraint: None,
+        center_faces: false,
         dynamics: Vec::new(),
     });
     // One body supplies both old nearest-face snaps and persistent named-face snaps.
@@ -2685,6 +2686,7 @@ fn a_cams_profile_is_meshed_once() {
         base_exprs: Vec::new(),
         starts_at: None,
         constraint: None,
+        center_faces: false,
     };
     let profile = CamProfile::Edges { occurrence, picks: vec![Vec3::new(5.0, 0.0, 10.0)], names: Vec::new() };
     let work = counted(|| {
@@ -10747,6 +10749,7 @@ fn saved_model_states_share_origin_frames() {
         base_exprs: Vec::new(),
         starts_at: None,
         constraint: None,
+        center_faces: false,
     });
     model.evaluate(&doc);
     let saved = model.saved(&doc).expect("saved model");
@@ -10950,6 +10953,7 @@ fn capture_position_lazy_step_joints_match_cold_and_reduce_solves() {
         base_exprs: Vec::new(),
         starts_at: None,
         constraint: None,
+        center_faces: false,
     });
 
     doc.add_feature(
@@ -11177,6 +11181,7 @@ fn capture_position_preserves_last_valid_joint_pose_when_body_removed() {
         base_exprs: Vec::new(),
         starts_at: None,
         constraint: None,
+        center_faces: false,
     });
 
     // Remove the only box in jointed component B without any intervening placement-reading feature.
@@ -11251,6 +11256,7 @@ fn capture_position_keeps_the_centered_pose_after_a_wall_is_removed() {
         base_exprs: Vec::new(),
         starts_at: None,
         constraint: Some(Constraint::Center),
+        center_faces: false,
     });
 
     // No intervening feature reads the pose. The solve must still see both walls once.
@@ -11349,6 +11355,7 @@ fn capture_position_revolute_joint_on_built_faces_matches_eager_solve() {
         base_exprs: Vec::new(),
         starts_at: None,
         constraint: None,
+        center_faces: false,
     });
 
     doc.add_feature(
@@ -11463,6 +11470,7 @@ fn capture_position_resolves_sketch_point_joint_when_sketch_appears() {
         base_exprs: Vec::new(),
         starts_at: None,
         constraint: None,
+        center_faces: false,
     });
 
     let mut model = Model::new();
@@ -11603,6 +11611,7 @@ fn capture_position_flushes_joints_for_foreign_revolve_axis_in_adopt() {
         base_exprs: Vec::new(),
         starts_at: None,
         constraint: None,
+        center_faces: false,
     });
 
     let mut model = Model::new();
@@ -12248,6 +12257,7 @@ fn shared_evaluation_reuses_component_local_parametric_features_across_joint_dri
         base_exprs: Vec::new(),
         starts_at: None,
         constraint: None,
+        center_faces: false,
         dynamics: Vec::new(),
     });
 
@@ -13064,6 +13074,7 @@ fn planar_loft_rail_in_moved_component_recomputes_and_matches_fresh() {
                 leave: [None, None],
                 continuity: [kernel::Continuity::G0; 2],
                 rails_leaning: false,
+                measured_spacing: true,
             },
             None,
         )
@@ -13159,6 +13170,7 @@ fn planar_surface_loft_rail_in_moved_component_recomputes_and_matches_fresh() {
                 sampled_ends: false,
                 sampled_sections: false,
                 rails_leaning: false,
+                measured_spacing: true,
             },
             None,
         )
@@ -14303,6 +14315,7 @@ fn circle_loft(connectors: Vec<LoftConnector>, leave: [Option<LoftEndLeave>; 2])
                 leave,
                 continuity: [kernel::Continuity::G0; 2],
                 rails_leaning: false,
+                measured_spacing: true,
             },
             None,
         )
@@ -14574,6 +14587,7 @@ fn shared_evaluation_reuses_body_transfers_and_falls_back_when_crossed() {
             base_exprs: Vec::new(),
             starts_at: None,
             constraint: None,
+            center_faces: false,
             dynamics: Vec::new(),
         });
 
@@ -14813,6 +14827,7 @@ fn grounded_and_turned_parts(name: &str) -> (Document, u64, u64) {
         base_exprs: Vec::new(),
         starts_at: None,
         constraint: None,
+        center_faces: false,
         dynamics: Vec::new(),
     });
     (doc, fixed, turned)
@@ -15432,6 +15447,7 @@ fn imports_stay_cached_while_their_feature_is_in_the_design() {
         import_report: None,
         repair: None,
         lost_projections: None,
+        refused_faces: None,
         ms: 1.0,
         state: Change::Import(ImportChange {
             bodies: Arc::from(Vec::new()),
@@ -15470,6 +15486,7 @@ fn kept_results_are_bounded_by_bytes() {
         import_report: None,
         repair: None,
         lost_projections: None,
+        refused_faces: None,
         ms: 1.0,
         state: Arc::new(ModelState::default()),
         unchecked: None,
@@ -15500,6 +15517,7 @@ fn rebuilt_kept_results_share_one_byte_budget() {
         import_report: None,
         repair: None,
         lost_projections: None,
+        refused_faces: None,
         ms: 1.0,
         state: Arc::new(ModelState::default()),
         unchecked: None,
@@ -15537,6 +15555,7 @@ fn a_rename_gives_the_bytes_it_forgets_back_to_the_shared_budget() {
         import_report: None,
         repair: None,
         lost_projections: None,
+        refused_faces: None,
         ms: 1.0,
         state: Arc::new(ModelState::default()),
         unchecked: None,
@@ -15999,6 +16018,23 @@ fn eval_cut_join_and_certified_retry_stay_identical_without_quadratic_body_scans
         assert_eq!(notes(&fast), notes(&certified));
         assert!(fast.results.last().unwrap().error.is_some());
     });
+}
+
+/// A fast run's refusal that listed faces is the result in place of the certified run's only where
+/// the certified run failed and says less (no list of its own). A certified success, a list of its
+/// own, a panic the kernel caught, a run it stopped before answering (cancelled or out of fuel, the
+/// `Stopped` its error no longer says) and a cancelled job each stand: the stop is the reason the
+/// certified run gave no refusal, not a refusal that says less.
+#[test]
+fn a_fast_refusal_stands_in_only_for_a_certified_failure_that_says_less() {
+    let failed: std::result::Result<(), kernel::KernelError> = Err(kernel::KernelError::Failed("pull side: solidcore failed".into()));
+    assert!(super::fast_refusal_stands(&failed, false, false, false), "a failure with no list says less");
+    assert!(!super::fast_refusal_stands(&Ok::<(), kernel::KernelError>(()), false, false, false), "a certified success stands");
+    assert!(!super::fast_refusal_stands(&failed, true, false, false), "a certified list of its own stands");
+    let panicked: std::result::Result<(), kernel::KernelError> = Err(kernel::KernelError::Internal("caught".into()));
+    assert!(!super::fast_refusal_stands(&panicked, false, false, false), "a caught panic stands");
+    assert!(!super::fast_refusal_stands(&failed, false, true, false), "a stopped run stands");
+    assert!(!super::fast_refusal_stands(&failed, false, false, true), "a cancelled job stands");
 }
 
 #[test]
@@ -20307,6 +20343,7 @@ fn stacked_capture_design(parts: usize) -> (Document, u64) {
             base_exprs: Vec::new(),
             starts_at: None,
             constraint: None,
+            center_faces: false,
         });
     }
     let loose_occ = occ(&doc, loose);
@@ -20455,6 +20492,7 @@ fn cam_profile_uses_retained_curves() {
         base_exprs: Vec::new(),
         starts_at: None,
         constraint: None,
+        center_faces: false,
     };
     let profile = CamProfile::Edges { occurrence, picks: vec![Vec3::new(5.0, 0.0, 10.0)], names: Vec::new() };
     let (points, placed, _) = crate::joints::cam::profile_points(&doc, &st, &profile, &joint, (&crate::IDENTITY, &crate::IDENTITY)).unwrap();

@@ -2449,12 +2449,19 @@ pub struct LoftOptions {
     /// on one to θ + 90° on the other, a hyperboloid of one sheet. Other loops are not touched
     /// either way (the kernel's `sweep::skin_ends::SkinStarts`).
     pub align_circle_seams: bool,
+    /// The sections are spaced as before tangency-labs/solidcraft#33625, by the distances between
+    /// their homogeneous control points, so a loft through arcs or conics keeps the shape it was
+    /// made with then. `false` (the default and [`loft`]'s) spaces them by points on them, so
+    /// where the loft lies does not change its shape
+    /// (the kernel's `sweep::skin_ends::SkinStarts`).
+    pub homogeneous_spacing: bool,
 }
 
 impl Default for LoftOptions {
     fn default() -> Self {
         Self {
             align_circle_seams: true,
+            homogeneous_spacing: false,
         }
     }
 }
@@ -2471,6 +2478,7 @@ pub fn loft_with(
 ) -> Result<Body> {
     let starts = SkinStarts {
         align_circle_seams: options.align_circle_seams,
+        homogeneous_spacing: options.homogeneous_spacing,
         ..SkinStarts::default()
     };
     skinned_loft(sections, degree, cap, [LoftLeave::default(); 2], starts)
@@ -2565,13 +2573,26 @@ fn leave_refused(e: &SolidError) -> Option<Error> {
 /// of range, an angle at a section that does not lie in a plane or whose sections have holes,
 /// an angle that turns the loft into the section's plane, walls not proved free of folds),
 /// naming the end.
+///
+/// `homogeneous_spacing` as [`LoftOptions::homogeneous_spacing`].
 pub fn loft_leaving(
     sections: &[Vec<Curve>],
     degree: u32,
     cap: bool,
     leaves: [LoftLeave; 2],
+    homogeneous_spacing: bool,
 ) -> Result<Body> {
-    skinned_loft(sections, degree, cap, leaves, SkinStarts::MATCHED)
+    let starts = matched(homogeneous_spacing);
+    skinned_loft(sections, degree, cap, leaves, starts)
+}
+
+/// The starts of sections matched and started alike, spaced as
+/// [`LoftOptions::homogeneous_spacing`] says.
+fn matched(homogeneous_spacing: bool) -> SkinStarts {
+    SkinStarts {
+        homogeneous_spacing,
+        ..SkinStarts::MATCHED
+    }
 }
 
 /// The skin of [`loft`], [`loft_with`] and [`loft_leaving`], its sections started as `starts`
@@ -2828,8 +2849,10 @@ pub fn loft_sheet_leaving(
     sections: &[Vec<Curve>],
     degree: u32,
     leaves: [LoftLeave; 2],
+    homogeneous_spacing: bool,
 ) -> Result<(Body, Option<Vec<Vec<usize>>>)> {
-    skinned_sheet(sections, degree, leave_ends(leaves), SkinStarts::MATCHED)
+    let starts = matched(homogeneous_spacing);
+    skinned_sheet(sections, degree, leave_ends(leaves), starts)
 }
 
 /// [`loft_sheet_leaving`] with how it leaves its first section and arrives at its last given
@@ -2844,8 +2867,10 @@ pub fn loft_sheet_leaving(
 pub fn loft_sheet_with_ends(
     sections: &[Vec<Curve>],
     ends: [LoftEnd; 2],
+    homogeneous_spacing: bool,
 ) -> Result<(Body, Option<Vec<Vec<usize>>>)> {
-    skinned_sheet(sections, 3, square_ends(ends)?, SkinStarts::MATCHED)
+    let starts = matched(homogeneous_spacing);
+    skinned_sheet(sections, 3, square_ends(ends)?, starts)
 }
 
 /// `ends` as the kernel's skin takes them, checked: at least one square or drafted, each one's
@@ -3058,12 +3083,22 @@ pub fn loft_end_frames(
     degree: u32,
     cap: bool,
     at: [LoftEndAt; 2],
+    homogeneous_spacing: bool,
 ) -> Result<[LoftEndFrame; 2]> {
     if sections.len() < 2 || sections.len() > MAX_CURVES || !(1..=3).contains(&degree) {
         return Err(Error::Argument);
     }
     let all: Vec<Curve> = sections.iter().flatten().cloned().collect();
-    end_frames("loft_end_frames", sections, &all, degree, cap, at, false)
+    end_frames(
+        "loft_end_frames",
+        sections,
+        &all,
+        degree,
+        cap,
+        at,
+        false,
+        homogeneous_spacing,
+    )
 }
 
 /// [`loft_end_frames`] for the sheet [`loft_sheet_leaving`] measures its leaves against: its
@@ -3076,6 +3111,7 @@ pub fn loft_sheet_end_frames(
     sections: &[Vec<Curve>],
     degree: u32,
     at: [LoftEndAt; 2],
+    homogeneous_spacing: bool,
 ) -> Result<[LoftEndFrame; 2]> {
     let n = sections.first().map_or(0, Vec::len);
     if sections.len() < 2
@@ -3094,6 +3130,7 @@ pub fn loft_sheet_end_frames(
         false,
         at,
         true,
+        homogeneous_spacing,
     )
 }
 
@@ -3107,6 +3144,7 @@ fn end_frames(
     cap: bool,
     at: [LoftEndAt; 2],
     unit: bool,
+    homogeneous_spacing: bool,
 ) -> Result<[LoftEndFrame; 2]> {
     use solidcore::sweep::loft_end_frames::{loft_end_frames as frames, EndAt};
     run(name, |k| -> solidcore::Result<Out<[LoftEndFrame; 2]>> {
@@ -3130,7 +3168,15 @@ fn end_frames(
             curve: a.curve,
             fraction: a.fraction,
         });
-        match frames(k, &counts, &made.refs(), degree as usize, cap, at) {
+        match frames(
+            k,
+            &counts,
+            &made.refs(),
+            degree as usize,
+            cap,
+            at,
+            homogeneous_spacing,
+        ) {
             Ok(f) => Ok(Ok(f.map(LoftEndFrame::of))),
             Err(e) => Ok(Err(argument_or_status(e))),
         }
@@ -3251,7 +3297,12 @@ pub const LOFT_END_MOST_ORDER: usize = solidcore::sweep::skin_ends::SQUARE_MOST_
 /// (an end section or its neighbour that does not span a unique plane, open sections when
 /// `cap` is true or a drafted end is asked, an end whose next section's centre lies in its
 /// plane); [`Error::Empty`], [`Error::NotSolid`].
-pub fn loft_with_ends(sections: &[Vec<Curve>], cap: bool, ends: [LoftEnd; 2]) -> Result<Body> {
+pub fn loft_with_ends(
+    sections: &[Vec<Curve>],
+    cap: bool,
+    ends: [LoftEnd; 2],
+    homogeneous_spacing: bool,
+) -> Result<Body> {
     if sections.len() < 2 || sections.len() > MAX_CURVES {
         return Err(Error::Argument);
     }
@@ -3265,7 +3316,7 @@ pub fn loft_with_ends(sections: &[Vec<Curve>], cap: bool, ends: [LoftEnd; 2]) ->
             return Ok(Err(Error::Argument));
         }
         let counts: Vec<usize> = sections.iter().map(Vec::len).collect();
-        match skin_with_ends(k, &counts, &made.refs(), cap, ends) {
+        match skin_with_ends(k, &counts, &made.refs(), cap, ends, homogeneous_spacing) {
             Ok(Ok(b)) => finish_closed(k, b, if cap { Expect::SOLID } else { Expect::FACES }),
             Ok(Err(e)) => Ok(Err(e)),
             Err(e) => Ok(Err(status(e))),
@@ -3288,6 +3339,7 @@ pub fn skin_with_ends(
     curves: &[Option<&KCurve>],
     cap: bool,
     ends: [LoftEnd; 2],
+    homogeneous_spacing: bool,
 ) -> solidcore::Result<std::result::Result<Brep, Error>> {
     let kernel_ends = match square_ends(ends) {
         Ok(e) => e,
@@ -3300,7 +3352,10 @@ pub fn skin_with_ends(
         3,
         cap,
         kernel_ends,
-        SkinStarts::default(),
+        SkinStarts {
+            homogeneous_spacing,
+            ..SkinStarts::default()
+        },
     )
     .map(|r| Ok(r.brep))
 }
