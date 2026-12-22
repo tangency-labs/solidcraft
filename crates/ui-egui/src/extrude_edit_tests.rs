@@ -3261,6 +3261,31 @@ fn rib_and_web_take_a_name_as_the_feature_is_made() {
     }
 }
 
+#[test]
+fn rib_draft_and_pull_survive_opening_the_feature_editor() {
+    for command in ["solid.rib", "solid.web"] {
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"length": 40, "width": 40, "height": 5, "corner": [0, 0, 0]})).unwrap();
+        h.app.run("sketch.create", json!({"plane": "XY", "offset": 15, "name": "R"})).unwrap();
+        h.app.run("sketch.line", json!({"points": [[10, 20], [30, 20]], "ids": ["l1"]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app
+            .run(command, json!({"sketch":"R", "curves":["l1"], "direction":"normal", "thickness":2, "draft":"2 deg", "pull":"Z", "name":"Fin"}))
+            .unwrap();
+        h.frames(4);
+        h.step(&json!({"call":"ui.editFeature","params":{"feature":"Fin"}})).unwrap();
+        h.frames(6);
+        let d = h.app.dialog.as_ref().unwrap();
+        let crate::dialogs::Kind::Rib { draft, pull, .. } = &d.kind else { panic!("rib") };
+        assert!(!draft.is_empty());
+        assert_eq!(serde_json::from_str::<Value>(pull).unwrap(), json!([0.0, 0.0, 1.0]));
+        h.step(&json!({"widget":"OK"})).unwrap();
+        assert!(h.app.dialog.is_none());
+        let fin = h.app.session.doc.find_feature("Fin").unwrap();
+        assert!(matches!(fin.kind, FeatureKind::Rib { draft: Some(_), pull: Some(_), .. }));
+    }
+}
+
 /// The distance typed in the Extrude window.
 fn window_distance(h: &Harness) -> String {
     match h.app.dialog.as_ref().map(|d| &d.kind) {
