@@ -1,0 +1,133 @@
+{
+  "id": "material-titanium-grade-5-ti-6al-4v",
+  "look": "appearance-titanium",
+  "card": {
+    "schema_version": 2,
+    "designation": "Titanium Grade 5 (Ti-6Al-4V)",
+    "family": "metal",
+    "description": "TIMETAL 6-4. Table 3 \"MINIMUM TENSILE PROPERTIES OF TIMETAL 6-4\"; note a \"1300°F/1hr/AC or slower\"; note b, for material under 0.025 in thick, the elongation is agreed with the maker; note c \"Partial list of tensile requirements from the specification\". The card keeps the first printed product, sheet and plate (ASTM B265); the bar row (ASTM B348, \"<3.00 RD or Thk.\") prints the same numbers.\nTable 2 prints no basis word. E (107-122 GPa) and G (41-45 GPa) are ranges, so neither they nor ν (.31) are on the card.",
+    "designations": [
+      "Grade 5",
+      "Mil T-9047",
+      "Ti-6Al-4V"
+    ],
+    "similar_to": [
+      "Titanium"
+    ],
+    "sources": [
+      {
+        "id": "S45",
+        "title": "TIMET, \"TIMETAL® 6-4, 6-4 ELI & 6-4-.1RU\", TMC-0150",
+        "kind": "public_reference",
+        "license": "Facts cited from TIMET (Titanium Metals Corporation)'s public page; the page is not copied or redistributed.",
+        "reference": "https://www.timet.com/documents/datasheets/alpha-and-beta-alloys/timetal-6-4.pdf"
+      }
+    ],
+    "properties": [
+      {
+        "data": {
+          "kind": "density",
+          "kg_m3": 4420
+        },
+        "source_id": "S45",
+        "conditions": {
+          "temperature_k": 295.15,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; 72 °F (22 °C)"
+        }
+      },
+      {
+        "data": {
+          "kind": "thermal_conductivity",
+          "w_m_k": [
+            6.6,
+            6.6,
+            6.6
+          ],
+          "axes": "material123"
+        },
+        "source_id": "S45",
+        "conditions": {
+          "temperature_k": 293.15,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; 68 °F (20 °C); \"Mil Annealed\" label in the block"
+        }
+      },
+      {
+        "data": {
+          "kind": "specific_heat",
+          "j_kg_k": 580
+        },
+        "source_id": "S45",
+        "conditions": {
+          "temperature_k": 293.15,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; 68 °F (20 °C)"
+        }
+      },
+      {
+        "data": {
+          "kind": "thermal_expansion",
+          "per_k": [
+            0.000009,
+            0.000009,
+            0.000009
+          ],
+          "axes": "material123"
+        },
+        "source_id": "S45",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; mean, 32-212 °F (0-100 °C)"
+        }
+      },
+      {
+        "data": {
+          "kind": "tensile_strength",
+          "pa": 895000000
+        },
+        "source_id": "S45",
+        "conditions": {
+          "temperature_k": 293.15,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "Table 3 minimum; Sheet & Plate 0.025-1.000 in; Annealed (note a, 1300°F/1hr/AC or slower); ASTM B265; Dir. L & LT; tested at 68 (20) °F (°C); printed \"130 (895)\""
+        },
+        "basis": "minimum"
+      },
+      {
+        "data": {
+          "kind": "yield_strength",
+          "pa": 828000000
+        },
+        "source_id": "S45",
+        "conditions": {
+          "temperature_k": 293.15,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "Table 3 minimum; \"0.2% YS\"; Sheet & Plate 0.025-1.000 in; Annealed (note a, 1300°F/1hr/AC or slower); ASTM B265; Dir. L & LT; tested at 68 (20) °F (°C); printed \"120 (828)\""
+        },
+        "basis": "minimum"
+      },
+      {
+        "data": {
+          "kind": "elongation_break",
+          "ratio": 0.1
+        },
+        "source_id": "S45",
+        "conditions": {
+          "temperature_k": 293.15,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "printed \"10b\"; Table 3 minimum; Sheet & Plate 0.025-1.000 in; Annealed; ASTM B265; Dir. L & LT; tested at 68 (20) °F (°C); note b: less than .025 thick, negotiated with the manufacturer"
+        },
+        "basis": "minimum"
+      }
+    ]
+  }
+}

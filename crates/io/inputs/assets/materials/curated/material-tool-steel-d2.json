@@ -1,0 +1,116 @@
+{
+  "id": "material-tool-steel-d2",
+  "look": "appearance-steel-satin",
+  "card": {
+    "schema_version": 2,
+    "designation": "Tool steel D2",
+    "family": "metal",
+    "description": "Uddeholm's own grade Sverker 21, sold as AISI D2. The physical data are for the grade hardened and tempered to 62 HRC, at room and raised temperatures. The hardness is the delivery condition, soft annealed.\nThe sheet prints two expansions for 20-200 °C, at low and at high temperature tempering; the card keeps the first printed, low temperature tempering.\nThe publisher's notice forbids reproducing the publication for commercial purposes without permission; only single facts are cited.",
+    "designations": [
+      "Uddeholm Sverker 21",
+      "AISI D2",
+      "W.-Nr. 1.2379"
+    ],
+    "sources": [
+      {
+        "id": "S42",
+        "title": "Uddeholms AB, \"Uddeholm Sverker 21\" technical data sheet, Edition 13, 04.2019",
+        "kind": "public_reference",
+        "license": "Facts cited from Uddeholms AB's public page; the page is not copied or redistributed.",
+        "reference": "https://uddeholm.com/app/uploads/sites/247/2024/09/Tech-Uddeholm-Sverker-21-EN.pdf"
+      }
+    ],
+    "properties": [
+      {
+        "data": {
+          "kind": "density",
+          "kg_m3": 7700
+        },
+        "source_id": "S42",
+        "conditions": {
+          "temperature_k": 293.15,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; 20 °C; hardened and tempered to 62 HRC"
+        }
+      },
+      {
+        "data": {
+          "kind": "tensile_modulus",
+          "pa": 210000000000
+        },
+        "source_id": "S42",
+        "conditions": {
+          "temperature_k": 293.15,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; \"Modulus of elasticity\"; 20 °C; hardened and tempered to 62 HRC"
+        }
+      },
+      {
+        "data": {
+          "kind": "thermal_expansion",
+          "per_k": [
+            0.0000123,
+            0.0000123,
+            0.0000123
+          ],
+          "axes": "material123"
+        },
+        "source_id": "S42",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; from 20 °C to 200 °C; \"at low temperature tempering\"; hardened and tempered to 62 HRC"
+        }
+      },
+      {
+        "data": {
+          "kind": "thermal_conductivity",
+          "w_m_k": [
+            20,
+            20,
+            20
+          ],
+          "axes": "material123"
+        },
+        "source_id": "S42",
+        "conditions": {
+          "temperature_k": 293.15,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; 20 °C; hardened and tempered to 62 HRC"
+        }
+      },
+      {
+        "data": {
+          "kind": "specific_heat",
+          "j_kg_k": 460
+        },
+        "source_id": "S42",
+        "conditions": {
+          "temperature_k": 293.15,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; 20 °C; hardened and tempered to 62 HRC"
+        }
+      },
+      {
+        "data": {
+          "kind": "hardness",
+          "scale": "brinell",
+          "value": 210
+        },
+        "source_id": "S42",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "approximate (\"Soft annealed to approx. 210 HB\"); delivery condition"
+        },
+        "basis": "typical"
+      }
+    ]
+  }
+}

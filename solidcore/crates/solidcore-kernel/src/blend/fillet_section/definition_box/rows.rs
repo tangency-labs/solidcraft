@@ -27,12 +27,16 @@
 //!   the centre's added to those of order 0 in t: they hold the partials at every point of
 //!   the box.
 //!
-//! A G^n section of a fixed thumbweight ([`super::section_enclosable`]) is read the same way
+//! A G^n section ([`super::section_enclosable`]) is read the same way
 //! on its feet's jets `c_ik` (jet k of face i, `k <= n`), which one rational form in t takes
 //! to the section, `S = m(s) + sum_ik c_ik(s) G_ik(t) / W(t)` with the feet (`k = 0`) about
 //! the centre (the form's weights of the feet add up to `W`, so a translation moves the feet
 //! alone): a leaf holds the jets' coefficients, and over a box's t the form's `G_ik / W` by
-//! the same recursion, in t alone ([`form_quotient`]).
+//! the same recursion, in t alone ([`form_quotient`]). At the equal area thumbweight, which
+//! the definition resolves at every station, a leaf holds w's coefficients too, from the
+//! feet's series ([`super::equal_area_w`]), and over a box the form over w's series varies
+//! with s as well: `sum_ik c_ik G_ik` over `W` by the recursion in s and t together
+//! ([`varying_quotient`]), to the [`super::super::tay::TAY`] orders w's series hold.
 //!
 //! Taylor's theorem takes the definition smooth over the leaf: where the feet's box crosses
 //! a face's knot line, they are enclosed on the faces' pieces the net's piece holds,
@@ -45,18 +49,18 @@
 use core::array::from_fn;
 
 use super::super::certificate::{
-    arc_rows, centred_tm_n, crosses_a_knot, gn_enclose_over_using, partials_hull, touch_offset,
-    ArcRows, Enclosure, NurbsCurve, SpanAt,
+    arc_rows, centred_tm_n, crosses_a_knot, gn_enclose_over_using, gn_wedge_cos_over,
+    partials_hull, touch_offset, ArcRows, Enclosure, NurbsCurve, SpanAt,
 };
-use super::super::form::{binom, GnSectionForm};
+use super::super::form::{binom, gn_form_t, GnSectionForm};
 use super::super::interval::{cmax, cmin, Ivl};
 use super::super::series::{GnScalar, VSer, MAX_S, V3};
 use super::super::station::{knot, span, Nurbs, Partials};
-use super::super::tay::{TayN, TayScalar};
+use super::super::tay::{Tay, TayN, TayScalar, TAY};
 use super::super::taylor_model::TmN;
 use super::{
-    bern_taylor_ivl_over, bern_taylor_over, box_st, def_piece_at, definition_partials_naive,
-    leader_parts, partials_on, DefPiece, GnDefFace, OP,
+    bern_range_over, bern_taylor_ivl_over, bern_taylor_over, box_st, def_piece_at,
+    definition_partials_naive, equal_area_w, leader_parts, partials_on, DefPiece, GnDefFace, OP,
 };
 use crate::error::blend::BlendFailure;
 use crate::error::{Result, SolidError};
@@ -194,6 +198,9 @@ struct Proved {
     at: Section<AT>,
     /// The section's coefficients over the leaf.
     over: Section<OVER>,
+    /// A G^n section at the equal area thumbweight: its w's coefficients at `s_m` and over
+    /// the leaf ([`super::equal_area_w`]), which the form's rows follow along s.
+    thumb: Option<([Ivl; AT], [Ivl; OVER])>,
     /// The width of s the arc's chord is as long as, at `s_m`: the chord over the speed of
     /// the centre along s (infinite where the centre stands still).
     across: f64,
@@ -390,7 +397,7 @@ pub fn rows_partials(
     let (b, swapped) = (f.def.b, f.def.swapped);
     let (s, t) = st_of(&f.def, u.lo, u.hi, v.lo, v.hi)?;
     let point = s.lo == s.hi;
-    let form = f.def.form.clone();
+    let (form, n) = (f.def.form.clone(), f.def.n);
     f.sharpen(k, net, kk, s, t.hi - t.lo)?;
     let leaves = f.leaves_of(k, net, kk)?;
     let mut out: Option<Partials<Ivl>> = None;
@@ -414,7 +421,7 @@ pub fn rows_partials(
             break;
         }
         let got = match &leaf.rows {
-            Some(r) => r.partials(form.as_deref(), Ivl::new(lo, hi), t, lk, b, swapped)?,
+            Some(r) => r.partials(form.as_deref(), n, Ivl::new(lo, hi), t, lk, b, swapped)?,
             None => None,
         };
         match got {
@@ -611,19 +618,21 @@ impl Proved {
     fn partials(
         &self,
         form: Option<&GnSectionForm>,
+        n: usize,
         s: Ivl,
         t: Ivl,
         lk: usize,
         b: [f64; 2],
         swapped: bool,
     ) -> Result<Option<Partials<Ivl>>> {
-        let Some((centre, local)) = self.over_s(s - Ivl::from(self.mid))? else {
+        let Some((centre, local, thumb)) = self.over_s(s - Ivl::from(self.mid))? else {
             return Ok(None);
         };
-        let st = match (&local, form) {
-            (Section::Arc(rows), _) => quotient(rows, t, lk),
-            (Section::Form(jets), Some(form)) => form_quotient(jets, &centre, form, t, lk),
-            (Section::Form(_), None) => None,
+        let st = match (&local, form, thumb) {
+            (Section::Arc(rows), _, _) => quotient(rows, t, lk),
+            (Section::Form(jets), _, Some(w)) => varying_quotient(jets, n, &w, t, lk),
+            (Section::Form(jets), Some(form), None) => form_quotient(jets, &centre, form, t, lk),
+            (Section::Form(_), None, None) => None,
         };
         Ok(st.and_then(|st| scaled(&centre, &st, lk, b, swapped)))
     }
@@ -675,9 +684,13 @@ fn scaled(
 }
 
 impl Proved {
-    /// The centre's and the rows' coefficients at every s of `s_m + ds` ([`taylor_over`]);
-    /// `None` where one is not finite.
-    fn over_s(&self, ds: Ivl) -> Result<Option<(Centre<OVER>, Section<OVER>)>> {
+    /// The centre's and the rows' coefficients at every s of `s_m + ds` ([`taylor_over`]),
+    /// and the equal area thumbweight's; `None` where one is not finite.
+    #[allow(clippy::type_complexity)]
+    fn over_s(
+        &self,
+        ds: Ivl,
+    ) -> Result<Option<(Centre<OVER>, Section<OVER>, Option<[Ivl; OVER]>)>> {
         let mut centre = self.centre_over;
         for (lq, aq) in centre.iter_mut().zip(&self.centre_at) {
             if taylor_over(lq, aq, ds, self.order)?.is_none() {
@@ -702,7 +715,17 @@ impl Proved {
             )?,
             _ => false,
         };
-        Ok(finite.then_some((centre, local)))
+        let thumb = match &self.thumb {
+            Some((at, over)) => {
+                let mut w = *over;
+                if taylor_over(&mut w, at, ds, self.order)?.is_none() {
+                    return Ok(None);
+                }
+                Some(w)
+            }
+            None => None,
+        };
+        Ok(finite.then_some((centre, local, thumb)))
     }
 }
 
@@ -946,6 +969,94 @@ fn form_quotient(
     Some(out)
 }
 
+/// The normalized Taylor coefficients of a G^n section of order `n` at the equal area
+/// thumbweight about the ball's centre, over the s of `jets` and of `w` (the thumbweight's
+/// coefficients there) and every t of `t`, to total order `lk` (#13644). The form's rows
+/// `G_ik` and weights `W` over w's series ([`gn_form_t`]) are series in s of Bernstein
+/// coefficients in t, so `N = sum_ik c_ik G_ik` and `W` both vary along s, and the quotient
+/// `N / W` follows by the recursion `W Q = N` in s and t together (Piegl and Tiller, A4.4),
+/// in interval arithmetic. `G_00 + G_10 = W` as polynomials in w, so with the feet taken
+/// about the centre the section is the centre plus `N / W`, with no remainder to take off
+/// ([`form_quotient`] takes off the one doubles leave). `None` where `W` is not proved
+/// positive over the box.
+fn varying_quotient(
+    jets: &[Jet<OVER>],
+    n: usize,
+    w: &[Ivl; OVER],
+    t: Ivl,
+    lk: usize,
+) -> Option<[[[Ivl; 3]; OVER]; OVER]> {
+    let z = Ivl::from(0.0);
+    let ls = lk.min(TAY);
+    let mut series = Tay::<Ivl>::zero();
+    for (i, c) in w.iter().enumerate().take(TAY + 1) {
+        series.set(i, *c);
+    }
+    let form = gn_form_t(n, series);
+    // a row's coefficients by order in s, each by order in t over `t`
+    let over_t = |b: &[Tay<Ivl>]| -> Vec<Vec<Ivl>> {
+        (0..=ls)
+            .map(|i| {
+                let row: Vec<Ivl> = b.iter().map(|c| c.at(i)).collect();
+                bern_taylor_ivl_over(&row, t, lk - i)
+            })
+            .collect()
+    };
+    let at =
+        |m: &[Vec<Ivl>], i: usize, j: usize| m.get(i).and_then(|r| r.get(j)).copied().unwrap_or(z);
+    let weights = over_t(&form.w);
+    // W over the box, its lower end kept by the hull of its Bernstein coefficients there
+    let range: Vec<Ivl> = form.w.iter().map(|c| c.at(0)).collect();
+    let w00 = at(&weights, 0, 0);
+    let w00 = match bern_range_over(&range, t) {
+        Some(r) => meet(w00, r)?,
+        None => w00,
+    };
+    if !w00.is_positive() {
+        return None;
+    }
+    let rows: Vec<&Vec<Tay<Ivl>>> = form.g.iter().flatten().collect();
+    if rows.len() != jets.len() {
+        return None;
+    }
+    // N = sum_ik c_ik G_ik
+    let mut num = [[[z; 3]; OVER]; OVER];
+    for (jet, gk) in jets.iter().zip(rows) {
+        let g = over_t(gk);
+        for i in 0..=ls {
+            for j in 0..=(lk - i) {
+                let slot = num.get_mut(i)?.get_mut(j)?;
+                for (x, c) in slot.iter_mut().zip(jet) {
+                    for l in 0..=i {
+                        *x = *x + *c.get(l)? * at(&g, i - l, j);
+                    }
+                }
+            }
+        }
+    }
+    // W Q = N, by ascending order in s, then in t
+    let mut out = [[[z; 3]; OVER]; OVER];
+    for i in 0..=ls {
+        for j in 0..=(lk - i) {
+            let mut v = *num.get(i)?.get(j)?;
+            for a in 0..=i {
+                for bb in 0..=j {
+                    if a == 0 && bb == 0 {
+                        continue;
+                    }
+                    let wab = at(&weights, a, bb);
+                    let prev = *out.get(i - a)?.get(j - bb)?;
+                    for (x, y) in v.iter_mut().zip(prev) {
+                        *x = *x - y * wab;
+                    }
+                }
+            }
+            *out.get_mut(i)?.get_mut(j)? = v.map(|x| x / w00);
+        }
+    }
+    Some(out)
+}
+
 /// The leaves of the net's piece `kk` along s: its s cut at the leader's knots, each part
 /// proved ([`prove`]) or halved, at most [`MAX_DEPTH`] times, in ascending s.
 fn build_leaves(k: &Kernel, d: &mut GnDefFace<'_>, net: &Nurbs, kk: usize) -> Result<Vec<Leaf>> {
@@ -1018,6 +1129,29 @@ fn prove(
     let [m0, m1, mc] = series(&at_mid);
     let [w0, w1, wc] = series(&over);
     let order = d.max_partials_order();
+    // the equal area thumbweight at the middle and over the leaf, from the cosine of the
+    // ball's radii in its Taylor form at the middle (the feet's and the centre's absolute
+    // ranges over the leaf would lose the travel they share)
+    let thumb = match &d.area {
+        Some(cells) => {
+            let mut cells = cells.clone();
+            let (fm, vm) = (&at_mid.f, &at_mid.v);
+            let x_at = gn_wedge_cos_over(fm, vm, fm, vm, d.r, Ivl::from(0.0));
+            let x_over = gn_wedge_cos_over(&over.f, &over.v, fm, vm, d.r, s - Ivl::from(mid));
+            let (Some(w_at), Some(w_over)) = (
+                equal_area_w(k, &mut cells, d.n, &x_at)?,
+                equal_area_w(k, &mut cells, d.n, &x_over)?,
+            ) else {
+                return Ok(None);
+            };
+            let zero = Ivl::from(0.0);
+            Some((
+                from_fn(|i| if i < order { w_at.at(i) } else { zero }),
+                from_fn(|i| if i <= order { w_over.at(i) } else { zero }),
+            ))
+        }
+        None => None,
+    };
     let coeff_at = |v: &VSer<Ivl>, q, i, kk, derivative: bool| {
         if derivative {
             coeff(v, q, i + 1, kk).mul_f64((i + 1) as f64)
@@ -1047,7 +1181,7 @@ fn prove(
         })
     };
     let (centre_at, centre_tm) = (at_k(mc, 0, false), tm_k(mc, wc, 0, false));
-    let (at, over) = if d.form.is_none() {
+    let (at, over) = if d.form.is_none() && d.area.is_none() {
         let tangent_at = d.law.as_ref().map(|_| at_k(mc, 0, true));
         let tangent_tm = d.law.as_ref().map(|_| tm_k(mc, wc, 0, true));
         let (Some(at), Some(over)) = (
@@ -1099,7 +1233,10 @@ fn prove(
     let finite = centre_at.iter().flatten().all(|x| x.is_finite())
         && centre_over.iter().flatten().all(|x| x.is_finite())
         && at.coefficients().all(|x| x.is_finite())
-        && over.coefficients().all(|x| x.is_finite());
+        && over.coefficients().all(|x| x.is_finite())
+        && thumb
+            .iter()
+            .all(|(a, o)| a.iter().chain(o).all(|x| x.is_finite()));
     // the arc's chord (its end rows' difference) and the centre's speed, at the middle
     let middle = |c: Option<&Ivl>| c.map_or(f64::NAN, |x| x.mid());
     let Some((h0, h2)) = at.rails() else {
@@ -1146,6 +1283,7 @@ fn prove(
         centre_over,
         at,
         over,
+        thumb,
         across,
         resolved,
     }))
