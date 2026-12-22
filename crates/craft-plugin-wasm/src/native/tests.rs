@@ -683,11 +683,16 @@ fn optional_forms_match_the_capability_query_and_remain_unavailable_to_hooks() {
             let (_, result) = crate::run(App::default(), &manifest, &bytes, "make", &json!({}));
             assert!(matches!(result, Err(HostError::InteractiveRequired { .. })));
         } else {
-            assert!(matches!(result, Err(HostError::PermissionDenied { .. })));
+            // A version this host lacks answers `unsupported`, which this guest ignores.
+            assert_eq!(result.unwrap(), json!({}));
             assert!(app.forms.is_empty());
         }
         let (app, result) = crate::dialog_fields(app, &manifest, &bytes, "make", &json!({}), craft_plugin::HostLimits::default());
-        assert!(matches!(result, Err(HostError::PermissionDenied { .. })));
+        if supported {
+            assert!(matches!(result, Err(HostError::PermissionDenied { .. })));
+        } else {
+            assert_eq!(result.unwrap(), "{}");
+        }
         assert!(app.forms.is_empty(), "a read-only hook cannot enqueue forms");
     }
 }
@@ -1197,7 +1202,8 @@ fn capability_query_and_design_token_import_agree_on_optional_design_support() {
             assert_eq!(result.unwrap(), json!({"document_id":"design-one","revision":"0123456789abcdef0123456789abcdef:7"}));
             assert_eq!((app.commits, app.rollbacks), (1, 0));
         } else {
-            assert!(matches!(result, Err(HostError::PermissionDenied { permission }) if permission.contains("design@0.1")));
+            // The guest passes on the `unsupported` answer as its own error.
+            assert!(matches!(result, Err(HostError::Unsupported { reason }) if reason.contains("design@99.0")));
             assert_eq!((app.commits, app.rollbacks), (0, 1));
         }
     }
