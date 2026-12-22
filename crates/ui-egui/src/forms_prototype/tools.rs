@@ -357,7 +357,7 @@ pub(super) fn point_count_for_test(app: &SolveApp) -> usize {
 pub(super) fn wait_for_worker(app: &mut SolveApp) {
     loop_preview::wait_for_worker(app);
 }
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) fn in_flight(app: &SolveApp) -> bool {
     loop_preview::in_flight(app)
 }
@@ -717,6 +717,7 @@ mod tests {
 
     #[test]
     fn a_loop_at_the_cursor_is_chosen_previewed_and_inserted_in_the_panel_and_the_view() {
+        // Form mode has one layout, the shared card, so only the refined case varies.
         for refined in [false, true] {
             let mut h = crate::scenario::Harness::new();
             // Tall enough that the full panel shows the tool's options without scrolling.
