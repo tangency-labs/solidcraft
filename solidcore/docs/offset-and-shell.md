@@ -284,12 +284,15 @@ required cavity width. For a sealed shell the width is the body's zone tolerance
 used for distinct vertices. The meeting-wall check uses the same width for a closed shell.
 The constructed cavity is still checked by the shell operation.
 A cavity two zone tolerances thick has side faces that thin. When the implicit offsets are
-replaced, every surface is shrunk to its face (`topology/brep/p4.rs`, `shrink_geometry`); a
-plane trimmed that thin would have its two opposite boundary lines within their intersection
+replaced, `shrink_geometry` (`topology/brep/p4.rs`) tries to trim each surface to its face.
+A plane trimmed that thin would have its two opposite boundary lines within their intersection
 tolerance, which `SmSurface` test #6 refuses as a closure without a seam. Where the untrimmed
-plane passes that test, the plane keeps its own bounds in that direction
-(`keep_plane_strip_boundaries_apart`), so the cavity does not depend on whether the trimmed width
-rounds to just over or just under the tolerance at the block's placement.
+plane passes that test, it keeps its own bounds in the short direction and the cavity survives
+even where the trimmed width rounds below the tolerance. A cylinder or cone can have the same
+problem along its straight generator. Test #15 of `SmSurfOfRevolution` compares the generator's
+length with the intersection tolerance. When trimming would make a valid generator degenerate
+by that rule, `keep_shrink_bounds` keeps the original generator interval. The face's trims still
+bound the cavity between its caps.
 An open shell, face offset, or inward thickening of a closed sheet uses ten zone tolerances.
 The search starts from 5 × 5 samples per face. It first steps inward by the wall plus the
 required width. Then it climbs away from the nearest offset face, halving a step that fails to
@@ -386,7 +389,7 @@ S3–S5 or change the existing refusal for exactly meeting planes.
 
 The executive also takes out a face whose offset is empty because its neighbours' offsets
 overtake it (a face eliminated by the offset, one of the changes of topology a shell meets
-[6]), for two shapes so far.
+[6]), for the shapes below.
 The first (`offset_executive/empty_lens.rs`) is a face of one loop of two edges (a lens, such as a notch's
 ceiling where it breaks out through a curved wall), each edge shared with one other face, its
 two vertices of those three faces only. Its offset is bounded by the two curves its neighbours'
@@ -473,6 +476,19 @@ the meridian lines (`closed_section`) and it is mated and its ends squeezed out 
 (`a_shell_thicker_than_a_chamfer_round_rounded_corners_drops_it_from_its_cavity`). From a wall of
 the corner's radius on the cylinder has no inset either: the sector is left out with it, the two
 sides meet in a sharp corner and the bottom's arc is squeezed into it.
+
+The last shape is a convex face of a ball between four planes, such as what a ball about a
+block's middle leaves of its upright edges (`eliminated_strip::spherical_strip_rails`). Two
+opposite planes N1 and N2 are its rails and the other two cap its ends. Inset by d, the ball has
+the radius R − d, and N1' and N2' meet in a ridge between the two inset caps. A ball is convex, so
+once both ends of that ridge lie in it, the whole ridge does: nothing of the face's inset is left,
+and N1' and N2' are mated across it. For a 60 × 40 × 25 block and a ball of radius 35.75 about its
+middle that is from d = 3.89888, where the inset block's corner at (30 − d, 20 − d, 12.5 − d) from
+the middle is 35.75 − d away; past it the cavity is the plain box
+(`issue_34026_deep_inward_offset_of_ball_trimmed_block`, `solidcore-ops/src/offset/tests.rs`).
+The ball's seam may cross a rail, whose pieces are then mated one after the other. Where it
+crosses one of the two ends, or the face itself, the face is offset as any other and the offset is
+refused as before: whether that happens depends on how the block is turned about the ball's axis.
 
 ### 5.2 Mitres and the reach, as they run today
 

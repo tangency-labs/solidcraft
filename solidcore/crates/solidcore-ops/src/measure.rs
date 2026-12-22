@@ -33,7 +33,9 @@ use solidcore::query::api_queries::{
 use solidcore::query::brep::{BrepClassifier, BrepQuery, LazyBrep, LiveBrepObjects, Ray};
 use solidcore::query::circle_edge;
 use solidcore::query::face::p1 as face_p1;
-use solidcore::query::face_normal_angle::{normal_angle_interval, normal_angle_interval_on_rounds};
+use solidcore::query::face_normal_angle::{
+    normal_angle_interval, normal_angle_interval_on_arcs, normal_angle_interval_on_rounds,
+};
 use solidcore::topology::brep::mirror::transform_matrix;
 use solidcore::topology::brep::p3::{
     brep_copy_mapped, merge_brep, notify_serial, topology_ref, with_kernel_callbacks,
@@ -3243,6 +3245,30 @@ impl Body {
                 Err(e) => return Ok(Err(e)),
             };
             Ok(Ok(normal_angle_interval_on_rounds(k, b, f, fu, d)?))
+        })?
+    }
+
+    /// [`Body::face_normal_angle_interval`] narrowed by exact arc bounds on cylinders and ring
+    /// tori ([`solidcore::query::face_normal_angle::normal_angle_interval_on_arcs`]). Used by
+    /// extrude To Next so a torus fillet whose bounding ball reaches its minor circle's spine
+    /// is still proved against the extrude direction.
+    ///
+    /// # Errors
+    /// Those of [`Body::face_normal_angle_interval`].
+    pub(crate) fn face_normal_angle_interval_on_arcs(
+        &self,
+        order: &Order,
+        face: usize,
+        direction: [f64; 3],
+    ) -> Result<Option<[f64; 2]>> {
+        let f = order::face(order, face)?;
+        let d = point(direction)?;
+        read_body("face_normal_angle_interval_on_arcs", self, |k, b| {
+            let fu = match outer_faceuse(b, f)? {
+                Ok(fu) => fu,
+                Err(e) => return Ok(Err(e)),
+            };
+            Ok(Ok(normal_angle_interval_on_arcs(k, b, f, fu, d)?))
         })?
     }
 

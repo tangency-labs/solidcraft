@@ -3663,14 +3663,39 @@ pub(crate) fn stitch_and_orient_exact_sweep(
     b: &mut Brep,
     identity: Option<crate::query::brep::BrepIdentity<'_>>,
 ) -> Result<()> {
+    stitch_and_orient_exact_sweep_with(k, b, identity, None, false, true)
+}
+
+/// Stitches a sweep whose walls and caps are built from identical profile curves strictly within
+/// `stitch_tolerance` (defaulting to `b.tolerance()`), without widening to `tol_a + tol_b` or
+/// squeezing small profile edges.
+///
+/// # Errors
+///
+/// Those of [`stitch_and_orient`].
+pub fn stitch_and_orient_exact_sweep_with(
+    k: &mut Kernel,
+    b: &mut Brep,
+    identity: Option<crate::query::brep::BrepIdentity<'_>>,
+    stitch_tolerance: Option<f64>,
+    split_edges_with_vertices: bool,
+    remove_laminar_slivers: bool,
+) -> Result<()> {
     k.check_cancelled(OP)?;
     let raises = StitchRaises::before(b);
-    let tol = if b.tolerance() > 0.0 {
-        b.tolerance().min(100.0 * ZONE_TOL_3D)
-    } else {
-        initial_stitch_tolerance(b.tolerance(), -0.1)
+    let tol = match stitch_tolerance {
+        Some(t) if t.is_finite() && t > 0.0 => t,
+        _ if b.tolerance() > 0.0 => b.tolerance().min(100.0 * ZONE_TOL_3D),
+        _ => initial_stitch_tolerance(b.tolerance(), -0.1),
     };
-    let outcome = super::p4::stitch_faces_exact_sweep(k, b, tol, identity)?;
+    let outcome = super::p4::stitch_faces_exact_sweep_with(
+        k,
+        b,
+        tol,
+        identity,
+        split_edges_with_vertices,
+        remove_laminar_slivers,
+    )?;
     let lamina = outcome.lamina_edges as usize;
     let covered = raises.covered(k, b)?;
     let joined = raises.joined(b);
