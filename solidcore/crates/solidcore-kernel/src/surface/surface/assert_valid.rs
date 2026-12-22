@@ -874,11 +874,15 @@ fn net_doubles_back(k: &Kernel, s: &Surface, part: &BSplineSurface, tol: f64) ->
     // which one ulp of a coordinate is above past about 8192 mm from the origin, so
     // it reads a collapsed pole row carrying one ulp of noise as a zigzag that
     // reverses at every point (WR-737, #2560)
-    let non_monotonic = grid_has_non_monotonic_points_to_rounding(
+    // a net closed within `tol` ends where it starts: the step between the two is the gap the
+    // closure allows, not a step of the net
+    let non_monotonic = grid_non_monotonic(
         &net.points,
         net.v_count,
         closed_row,
         closed_col,
+        Zero::Rounding,
+        tol,
     )?;
     Ok(non_monotonic && (closed_row || closed_col || !certify_monotone_net(part, &net)?))
 }
@@ -1453,7 +1457,14 @@ pub fn grid_has_non_monotonic_points(
     closed_col: bool,
     closed_row: bool,
 ) -> Result<bool> {
-    grid_non_monotonic(points, row_size, closed_col, closed_row, Zero::Absolute)
+    grid_non_monotonic(
+        points,
+        row_size,
+        closed_col,
+        closed_row,
+        Zero::Absolute,
+        0.0,
+    )
 }
 
 /// [`grid_has_non_monotonic_points`] taking a step for no step when it is within the
@@ -1490,7 +1501,14 @@ pub fn grid_has_non_monotonic_points_to_rounding(
     closed_col: bool,
     closed_row: bool,
 ) -> Result<bool> {
-    grid_non_monotonic(points, row_size, closed_col, closed_row, Zero::Rounding)
+    grid_non_monotonic(
+        points,
+        row_size,
+        closed_col,
+        closed_row,
+        Zero::Rounding,
+        0.0,
+    )
 }
 
 /// A bound on the rounding of the step from `p0` to `p1`, both Euclidean control points of
@@ -1550,12 +1568,19 @@ fn turns_back(v1: Vec3, v0: Vec3) -> bool {
 /// [`grid_has_non_monotonic_points`] over a way of recognising a step that carries no
 /// direction (`zero`), passing over such a step instead of making it the last difference
 /// where `zero` says so.
+///
+/// The step of a closed line from its last point to its first carries no direction where it
+/// is `seam_gap` or shorter: the tolerance the line was found closed within, 0 for none. A
+/// section whose end misses its start by a rounding error closes with a step of that error,
+/// which points any way, and read as a direction it refuses a sound loft. The turn between the
+/// steps on either side of the seam is still compared.
 fn grid_non_monotonic(
     points: &[Point3],
     row_size: usize,
     closed_col: bool,
     closed_row: bool,
     zero: Zero,
+    seam_gap: f64,
 ) -> Result<bool> {
     if row_size == 0 {
         return Err(invalid("point grid row size is zero"));
@@ -1585,7 +1610,8 @@ fn grid_non_monotonic(
 
         // get first point pair difference
         let mut vec0 = at(j1)? - at(j0)?;
-        let mut zero0 = zero.is_zero(vec0, at(j0)?, at(j1)?);
+        let mut zero0 =
+            zero.is_zero(vec0, at(j0)?, at(j1)?) || (closed_row && vec0.length() <= seam_gap);
         let mut first_direction = (!zero0).then_some(vec0);
 
         // next row start
@@ -1648,7 +1674,8 @@ fn grid_non_monotonic(
 
         // get first point pair difference
         let mut vec0 = at(i1)? - at(i0)?;
-        let mut zero0 = zero.is_zero(vec0, at(i0)?, at(i1)?);
+        let mut zero0 =
+            zero.is_zero(vec0, at(i0)?, at(i1)?) || (closed_col && vec0.length() <= seam_gap);
         let mut first_direction = (!zero0).then_some(vec0);
 
         // next col start
@@ -4033,6 +4060,61 @@ mod tests {
             !grid_has_non_monotonic_points_to_rounding(&points, 4, false, true).unwrap(),
             "the closing step is within the rounding of its own two points"
         );
+    }
+
+    /// A closed line whose last point misses its first by less than the tolerance it was found
+    /// closed within: the gap points anywhere, and is not a step. A gap past that tolerance is
+    /// one, and a line that turns back across the seam still does, gap or not.
+    #[test]
+    fn a_closed_lines_gap_within_its_closure_tolerance_is_not_a_reversal() {
+        const TOL: f64 = 1.0e-6;
+        let folds = |line: &[Point3], seam_gap: f64| {
+            let up = Vec3::new(0.0, 0.0, 10.0);
+            let points: Vec<_> = line
+                .iter()
+                .copied()
+                .chain(line.iter().map(|&p| p + up))
+                .collect();
+            grid_non_monotonic(&points, line.len(), false, true, Zero::Rounding, seam_gap).unwrap()
+        };
+        let p = |x, y| Point3::new(x, y, 0.0);
+        // a square ring from the middle of a side, travelling up, ending `gap` past its start
+        let ring = |gap: f64| {
+            [
+                p(1.0, 0.0),
+                p(1.0, 1.0),
+                p(-1.0, 1.0),
+                p(-1.0, -1.0),
+                p(1.0, -1.0),
+                p(1.0, gap),
+            ]
+        };
+        for gap in [1.0e-11, 1.0e-9, 0.9 * TOL] {
+            assert!(
+                folds(&ring(gap), 0.0),
+                "{gap}: read as a step, it turns back"
+            );
+            assert!(!folds(&ring(gap), TOL), "{gap}: within the closure");
+            assert!(!folds(&ring(-gap), TOL), "{gap}: short of the start");
+        }
+        assert!(
+            folds(&ring(2.0 * TOL), TOL),
+            "a step past the closure is a step"
+        );
+        // (0, 0) to (2, 0) and back to a gap from the start, which it leaves along +x again
+        for gap in [0.0, 1.0e-9] {
+            let line = [
+                p(0.0, 0.0),
+                p(2.0, 0.0),
+                p(2.0, 1.0),
+                p(3.0, 0.0),
+                p(gap, 0.0),
+            ];
+            assert!(
+                folds(&line, TOL),
+                "{gap}: the steps beside the seam turn back"
+            );
+        }
     }
 
     /// Put the same closed line along rows and columns. The other direction has only
