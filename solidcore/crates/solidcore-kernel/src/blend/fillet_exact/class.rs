@@ -615,6 +615,51 @@ impl BlendQuadric {
         (a, b, pap - k0)
     }
 
+    /// Not the fork (#23148): the size of the terms [`Self::implicit`]'s linear part `b` (its
+    /// largest component's) and constant `c` are computed from, for a check of a curve on the
+    /// quadric to round them at ([`crate::surface::implicit::QuadricSizes`]): both cancel to
+    /// far below those terms where the quadric's point lies far from the world origin along a
+    /// plane or a cylinder's axis. A plane's `b` is its half normal (no terms) and `c` the
+    /// `|p_i d_i|` summed; a sphere's, cylinder's or line's `b_i` the `|A_ij p_j|` summed and
+    /// `c` the `|p_i A_ij p_j|` summed and `k0`; a cone's each of its terms; 0 for no quadric.
+    #[must_use]
+    pub fn implicit_term_sizes(&self) -> [f64; 2] {
+        let ap = [self.point.x, self.point.y, self.point.z];
+        let ad = [self.dir.x, self.dir.y, self.dir.z];
+        let (kd, k0) = match self.kind {
+            QuadricKind::Plane => {
+                return [0.0, ap.iter().zip(ad).map(|(p, d)| (p * d).abs()).sum()];
+            }
+            QuadricKind::Sphere | QuadricKind::Point => (0.0, self.radius * self.radius),
+            QuadricKind::Cylinder | QuadricKind::Line => (1.0, self.radius * self.radius),
+            QuadricKind::Cone => {
+                let (sin, cos) = det::sin_cos(self.angle);
+                let (ss, cc) = (sin * sin, cos * cos);
+                let cross = self.point.cross(self.dir);
+                let along = self.point.dot(self.dir).abs();
+                // b = -cc d x (p x d) + ss (d.p) d, of terms cc (|p_i| + |d_i| |d.p|) + ss |d_i| |d.p|
+                let linear = ap
+                    .iter()
+                    .zip(ad)
+                    .map(|(p, d)| cc * (p.abs() + d.abs() * along) + ss * d.abs() * along)
+                    .fold(0.0_f64, f64::max);
+                return [linear, cc * cross.length_squared() + ss * along * along];
+            }
+            QuadricKind::None | QuadricKind::Torus | QuadricKind::Circle => return [0.0; 2],
+        };
+        let (mut linear, mut constant) = (0.0_f64, k0);
+        for (i, (pi, di)) in ap.iter().zip(ad).enumerate() {
+            let mut row = 0.0;
+            for (j, (pj, dj)) in ap.iter().zip(ad).enumerate() {
+                let aij = (if i == j { 1.0 } else { 0.0 }) - kd * di * dj;
+                row += (aij * pj).abs();
+                constant += (pi * aij * pj).abs();
+            }
+            linear = linear.max(row);
+        }
+        [linear, constant]
+    }
+
     /// `SmBlendQuadric::IsRevolved`: a sphere, cylinder, cone or line.
     #[must_use]
     pub fn is_revolved(&self) -> bool {
@@ -808,7 +853,7 @@ pub fn coaxial(a: &BlendQuadric, b: &BlendQuadric, tol: f64, reach: f64) -> Opti
     let point_b = matches!(b.kind, Q::Sphere | Q::Point);
     let axis_a = matches!(a.kind, Q::Cylinder | Q::Cone | Q::Line | Q::Torus);
     let axis_b = matches!(b.kind, Q::Cylinder | Q::Cone | Q::Line | Q::Torus);
-    let ang_tol = tol / reach.max(tol);
+    let ang_tol = crate::geom::tol::lean_sine(reach, tol);
 
     if point_a && point_b {
         let d = b.point - a.point;
@@ -1120,7 +1165,7 @@ pub fn classify_blend_spine(centre: Point3, tol: f64, blend: &mut ExactBlend) {
         return;
     }
 
-    let ang_tol = tol / reach.max(tol);
+    let ang_tol = crate::geom::tol::lean_sine(reach, tol);
     let (ea, eb) = (a.kind, b.kind);
 
     // two planes: a line
@@ -1867,6 +1912,10 @@ pub fn class_surface(
                 spine: Box::new(leader?.clone()),
                 map: *map,
                 offsets: [blend.offsets[0].implicit(), blend.offsets[1].implicit()],
+                sizes: Box::new([
+                    blend.offsets[0].implicit_term_sizes(),
+                    blend.offsets[1].implicit_term_sizes(),
+                ]),
                 radius: r,
             });
         }

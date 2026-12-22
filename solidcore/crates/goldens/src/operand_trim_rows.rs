@@ -1222,12 +1222,23 @@ mod local_operation {
 /// main 4.4536e-4), and three values of `feature0_geometry` move from main's 2.2107e-4 to
 /// 4.2002e-4. All are classed against main's values like any moved value.
 ///
-/// `add_by_faces_extrusion` and `attributes_add_by_faces_extrusion` list 32 values each,
+/// `add_by_faces_extrusion` and `attributes_add_by_faces_extrusion` listed 32 values each,
 /// 16 in each body, since #30942 extends a side whose rows are straight lines as Ruled
 /// instead of mirroring it (`surface::extend`). The two forms give the same lines, so only
 /// last bits move: each value is 1 or 2 ulps from main's, at 2.5, 5, 7.5 and 10 mm. 30 of
 /// the 32 come closer to those round coordinates, and two leave 10 by one ulp. Over the 32
 /// values the distance to the round coordinates goes from 8.0e-14 to 4.7e-14.
+///
+/// #31571 moves more values in all four `extrusion.smb` rows, which now list 144
+/// (`add_by_faces_extrusion`, `attributes_add_by_faces_extrusion`), 104
+/// (`multi_feature_adv_extrusion`) and 152 (`multi_feature_extrusion`). In each of the base and
+/// `feature2` bodies 16 values move by more than rounding: one face's domain [6.897082456191727,
+/// 7.897171427016291] (width 1.0000890) narrows to [6.897082456191728, 7.897082456191729], width 1
+/// to within an ulp of its bounds; a coordinate of six of that face's nine samples comes onto 8
+/// (from 7.999822058350876) or to within an ulp of 9 (from 8.999911029175438); and an edge's
+/// interval [37.1362072, 39.1362072] moves by 5.0e-5 and keeps its length 2. 64 to 80 more values
+/// per row move by at most 5 ulps. `multi_feature_adv_extrusion`'s 10 values from #30942 are main's
+/// again.
 mod feature_executive {
     use super::{certify_body, plain_digest, Class, FALSE_POSITIVES};
     use crate::units::blend_feature_executive::{result_breps, Runner};

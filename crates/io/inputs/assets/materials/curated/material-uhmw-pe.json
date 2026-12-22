@@ -1,0 +1,141 @@
+{
+  "id": "material-uhmw-pe",
+  "look": "appearance-abs-molded-pbr",
+  "card": {
+    "schema_version": 2,
+    "designation": "UHMW-PE",
+    "family": "polymer",
+    "description": "Ensinger's grade TECAFINE PE1000 natural; the page prints \"ultra highmolecular weight\". Its page gives no conductivity or specific heat, so those two come from Röchling's Polystone® M natural pressed (a second maker's UHMW-PE), whose column heading is \"Guideline value\": the values are averages from regular statistical testing, to DIN EN 15860.\nEnsinger GmbH stock-shape product page, live, no version or date. Tables \"Mechanical properties | Value | Unit | Parameter | Norm\", \"Thermal properties ...\", \"Other properties ...\". No basis word, no temperature line and no dry or conditioned statement on the page, so every value is typical with \"basis not stated on the page\". The density appears only in the \"FACTS\" block, with no method. Where the page prints the expansion over several ranges, the card keeps 23-60 °C.",
+    "designations": [
+      "PE 1000"
+    ],
+    "sources": [
+      {
+        "id": "S19",
+        "title": "Ensinger GmbH, \"TECAFINE PE1000 natural\" stock-shape product page",
+        "kind": "public_reference",
+        "license": "Facts cited from Ensinger GmbH's public page; the page is not copied or redistributed.",
+        "reference": "https://www.ensingerplastics.com/en-gb/shapes/polyethylene-tecafine-pe-1000-natural"
+      },
+      {
+        "id": "NEW-15",
+        "title": "Röchling, \"Polystone® M natural pressed – Technical Data Sheet\", v6.0, release 13/01/2025, PIM-ID 591002",
+        "kind": "public_reference",
+        "license": "Facts cited from Röchling's public page; the page is not copied or redistributed.",
+        "reference": "https://www.roechling.com/fileadmin/assets/02/10/Polystone® M natural pressed – Technical Data Sheet (EN) [591002].pdf"
+      }
+    ],
+    "properties": [
+      {
+        "data": {
+          "kind": "density",
+          "kg_m3": 930
+        },
+        "source_id": "S19",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; FACTS block"
+        }
+      },
+      {
+        "data": {
+          "kind": "tensile_modulus",
+          "pa": 700000000
+        },
+        "source_id": "S19",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; DIN EN ISO 527-1; no test speed printed",
+          "method": "DIN EN ISO 527-1"
+        }
+      },
+      {
+        "data": {
+          "kind": "yield_strength",
+          "pa": 19000000
+        },
+        "source_id": "S19",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; tensile strength at yield; DIN EN ISO 527-1",
+          "method": "DIN EN ISO 527-1"
+        }
+      },
+      {
+        "data": {
+          "kind": "hardness",
+          "scale": "shore_d",
+          "value": 60
+        },
+        "source_id": "S19",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; DIN EN ISO 868",
+          "method": "DIN EN ISO 868"
+        }
+      },
+      {
+        "data": {
+          "kind": "thermal_expansion",
+          "per_k": [
+            0.00018,
+            0.00018,
+            0.00018
+          ],
+          "axes": "material123"
+        },
+        "source_id": "S19",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; no range printed; DIN EN ISO 11359-1;2",
+          "method": "DIN EN ISO 11359-1;2"
+        }
+      },
+      {
+        "data": {
+          "kind": "thermal_conductivity",
+          "w_m_k": [
+            0.4,
+            0.4,
+            0.4
+          ],
+          "axes": "material123"
+        },
+        "source_id": "NEW-15",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "\"Guideline value\", average; DIN 52612-1; Polystone M natural pressed",
+          "method": "DIN 52612-1"
+        },
+        "basis": "typical"
+      },
+      {
+        "data": {
+          "kind": "specific_heat",
+          "j_kg_k": 1900
+        },
+        "source_id": "NEW-15",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "guideline value, average; \"Thermal capacity\"; DIN 52612; Polystone M natural pressed",
+          "method": "DIN 52612"
+        },
+        "basis": "typical"
+      }
+    ]
+  }
+}
