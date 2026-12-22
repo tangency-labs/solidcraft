@@ -1308,10 +1308,9 @@ mod imp {
         Brep::sweep_placed(&c, &route, frame, true).map_err(|e| sweep_failed(path, e))
     }
 
-    /// SMLib's refusal of a sweep along `path`, in words where its status says why: an arc of the
-    /// path is swept as a turn about the arc's axis, and `SM_ERR_AXIS_INSIDE_FACE` (1025) is the
-    /// profile reaching across that axis, past the centre of the bend (#12126).
-    #[allow(deprecated)] // solidcore-ops' bare status, until #25054 moves this reader
+    /// SMLib's refusal of a sweep along `path`, in words where its cause says why: an arc of the
+    /// path is swept as a turn about the arc's axis, and the profile can reach across that axis,
+    /// past the centre of the bend (#12126).
     fn sweep_failed(path: &[crate::PathSeg], e: solidcraft_smlib::Error) -> KernelError {
         let tightest = path
             .iter()
@@ -1320,13 +1319,11 @@ mod imp {
                 _ => None,
             })
             .min_by(f64::total_cmp);
-        match (&e, tightest) {
-            (solidcraft_smlib::Error::Status(1025) | solidcraft_smlib::Error::Refused(solidcore_ops::Error::Status(1025)), Some(radius)) => {
-                KernelError::Invalid(format!(
-                    "the profile reaches past the centre of a bend in the path: it must stay inside the radius of every bend it turns towards (the tightest bend here is {} mm)",
-                    crate::blend::trimmed_mm(radius)
-                ))
-            }
+        match tightest {
+            Some(radius) if e.is_axis_inside_face() => KernelError::Invalid(format!(
+                "the profile reaches past the centre of a bend in the path: it must stay inside the radius of every bend it turns towards (the tightest bend here is {} mm)",
+                crate::blend::trimmed_mm(radius)
+            )),
             _ => failed("sweep", e),
         }
     }
