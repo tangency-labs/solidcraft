@@ -5126,6 +5126,30 @@ mod tests {
         }
     }
 
+    /// The same in a part's other placements for a body whose feature is suppressed at the delete:
+    /// no placement shows the body then, and its name in each is still forgotten. Undo gives the
+    /// hide back.
+    #[test]
+    fn a_delete_forgets_the_hide_of_a_suppressed_body_in_every_placement() {
+        for command in ["timeline.delete", "component.delete"] {
+            let mut s = Session::default();
+            let component = run(&mut s, "component.create", json!({"name": "K"}))["component"].clone();
+            run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "name": "Old", "body_name": "Lid"}));
+            run(&mut s, "component.activate", json!({"component": 0}));
+            run(&mut s, "occurrence.copy", json!({"component": "K", "translate": [20, 0, 0]}));
+            run(&mut s, "browser.visibility", json!({"items": ["Lid (K:2)"], "visible": false}));
+            run(&mut s, "timeline.suppress", json!({"feature": "Old"}));
+            assert_eq!(s.visibility.hidden_bodies, ["Lid (K:2)"], "{command}: a suppressed body keeps its hide");
+            match command {
+                "component.delete" => run(&mut s, command, json!({"component": component})),
+                _ => run(&mut s, command, json!({"feature": "Old"})),
+            };
+            assert!(s.visibility.hidden_bodies.is_empty(), "{command}: {:?}", s.visibility.hidden_bodies);
+            run(&mut s, "edit.undo", json!({}));
+            assert_eq!(s.visibility.hidden_bodies, ["Lid (K:2)"], "{command}: undo gives the hide back");
+        }
+    }
+
     /// Delete takes several components in one change: each one's body loses its hide, lock and
     /// see-through with it, and Undo brings them all back.
     #[test]

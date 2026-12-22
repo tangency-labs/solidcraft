@@ -2207,11 +2207,21 @@ fn cmd_snapshot(args: &[String]) -> Result<(), String> {
     print_line(&pretty(&reply))
 }
 
+const ICON_MIN_SIZE: usize = 8;
+const ICON_MAX_SIZE: usize = 2048;
+
 /// The app icon: the SolidCraft logo, drawn in code on a transparent background
 /// (so packages need no committed image). `.ico` holds the Windows sizes as PNGs.
 fn cmd_icon(args: &[String]) -> Result<(), String> {
     let out = flag(args, "--out").ok_or("icon needs --out FILE.png or FILE.ico")?;
-    let size: usize = flag(args, "--size").and_then(|x| x.parse().ok()).unwrap_or(256).clamp(8, 2048);
+    let size: usize = match flag(args, "--size") {
+        Some(raw) => raw
+            .parse::<usize>()
+            .ok()
+            .filter(|n| (ICON_MIN_SIZE..=ICON_MAX_SIZE).contains(n))
+            .ok_or_else(|| format!("icon: --size must be a whole number of pixels from {ICON_MIN_SIZE} to {ICON_MAX_SIZE}, not `{raw}`"))?,
+        None => 256,
+    };
     let bytes = if out.to_ascii_lowercase().ends_with(".ico") {
         let pngs: Vec<(usize, Vec<u8>)> =
             [16, 20, 24, 32, 40, 48, 64, 128, 256].into_iter().map(|s| icon_png(s).map(|p| (s, p))).collect::<Result<_, _>>()?;
