@@ -6721,6 +6721,7 @@ fn solid_pattern_alignment_row(host: &mut impl tool_body::ToolBody, extra: &mut 
         if index == 0 { ("Alignment", "alignment", "reversed") } else { ("Alignment 2", "alignment2", "reversed2") };
     let alignment = extra.get(alignment_key).cloned().and_then(|v| serde_json::from_value::<PatternAlignment>(v).ok()).unwrap_or_default();
     let mut reversed = extra.get(reversed_key).and_then(Value::as_bool).unwrap_or(false);
+    let was_reversed = reversed;
     // Retain programmatic Left placement until the user changes its alignment.
     let mut centered = alignment == PatternAlignment::Center;
     let was_centered = centered;
@@ -6734,7 +6735,10 @@ fn solid_pattern_alignment_row(host: &mut impl tool_body::ToolBody, extra: &mut 
             },
         )],
     );
-    extra.insert(reversed_key.into(), json!(reversed));
+    // Only a click changes the parameters: drawing the row leaves what the dialog sends as it was.
+    if reversed != was_reversed {
+        extra.insert(reversed_key.into(), json!(reversed));
+    }
     if centered != was_centered {
         extra.insert(alignment_key.into(), json!(if centered { PatternAlignment::Center } else { PatternAlignment::Right }));
     }
