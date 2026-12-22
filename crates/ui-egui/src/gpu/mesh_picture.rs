@@ -456,7 +456,7 @@ mod tests {
             .into_iter()
             .filter_map(|job| match job.primitive {
                 Primitive::Mesh(mesh) => Some(mesh),
-                Primitive::Callback(_) => None,
+                Primitive::Callback(_) | Primitive::Clear(_) => None,
             })
             .collect()
     }
