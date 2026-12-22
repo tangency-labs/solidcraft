@@ -1607,6 +1607,13 @@ fn edge_section(body: &crate::ModelBody, e: usize, plane: &Plane) -> Result<Edge
     Ok(EdgeSection::Meets(geom))
 }
 
+/// Use the same signed boundary as other profile picks. A line cutting a circle
+/// gives two profiles with exactly the same curve ids, one on each side of the line.
+pub fn profile_sides(ss: &crate::SolvedSketch, index: usize) -> Vec<crate::SidedCurve> {
+    let Some(profile) = ss.profiles.get(index) else { return Vec::new() };
+    crate::picked_sides(ss, &[index], std::slice::from_ref(&profile.outer_curves), &[false]).pop().unwrap_or_default()
+}
+
 /// A surface projection reads a sketch's exact spans or a model edge on its own interval.
 /// Projecting a region cut out by crossings uses just those spans inside its boundary.
 enum SurfaceInput<'a> {
@@ -1623,15 +1630,15 @@ impl<'a> SurfaceInput<'a> {
                 let segs = ss.sketch.exact_segs(ci).unwrap_or_else(|| ss.sketch.segs(ci));
                 Ok(Self::Sketch { plane: &ss.plane, segs, direction: *direction, whole: *whole })
             }
-            LinkSource::ProfileOnSurface { sketch, boundary, direction, .. } => {
+            LinkSource::ProfileOnSurface { sketch, boundary, sides, direction, .. } => {
                 let ss = st.sketch(*sketch).ok_or_else(|| lost(&format!("sketch {sketch}")))?;
-                let mut matches = ss.profiles.iter().filter(|profile| {
+                let mut matches = ss.profiles.iter().enumerate().filter(|(index, profile)| {
                     let mut ids: Vec<_> = profile.outer_curves.iter().chain(profile.hole_curves.iter().flatten()).collect();
                     ids.sort_unstable();
                     ids.dedup();
-                    ids.into_iter().eq(boundary)
+                    ids.into_iter().eq(boundary) && (sides.is_empty() || profile_sides(ss, *index) == *sides)
                 });
-                let profile = matches.next().ok_or_else(|| lost(&format!("profile of {}", ss.name)))?;
+                let (_, profile) = matches.next().ok_or_else(|| lost(&format!("profile of {}", ss.name)))?;
                 if matches.next().is_some() {
                     return Err(DocError::Invalid(format!("several profiles of {} have those boundary curves", ss.name)));
                 }
@@ -3703,9 +3710,8 @@ pub(crate) fn refresh_sketch_links_with(
         // Surface links keep the target face by name without projecting the face's own
         // outline. Its saved point may no longer be on the face after an upstream edit.
         if let Some(name) = &l.face_name
-            && let (LinkSource::OnSurface { body, at, .. }
-            | LinkSource::ProfileOnSurface { body, at, .. }
-            | LinkSource::EdgeOnSurface { body, at, .. }) = &mut source
+            && let LinkSource::OnSurface { body, at, .. } | LinkSource::ProfileOnSurface { body, at, .. } | LinkSource::EdgeOnSurface { body, at, .. } =
+                &mut source
         {
             let Some((_, point)) = st.body(body).and_then(|b| crate::name_lookup::locate_projected_face(b, name, *at)) else {
                 lost_by_name.push(lose_named(doc, sk, l, name, lost_names, &mut warn));

@@ -13,7 +13,7 @@ const MAX_PAIRS: usize = 500;
 enum Input {
     Curve(u64, String),
     // A crossing can leave only part of a sketch curve on the boundary.
-    Profile(u64, Vec<String>),
+    Profile(u64, Vec<String>, Vec<solidcraft_doc::SidedCurve>),
     Edge(String, String),
 }
 
@@ -21,7 +21,9 @@ impl Input {
     fn on_face(&self, body: String, at: Vec3, direction: SurfaceDirection) -> LinkSource {
         match self {
             Self::Curve(sketch, curve) => LinkSource::OnSurface { sketch: *sketch, curve: curve.clone(), body, at, direction, whole: false },
-            Self::Profile(sketch, boundary) => LinkSource::ProfileOnSurface { sketch: *sketch, boundary: boundary.clone(), body, at, direction },
+            Self::Profile(sketch, boundary, sides) => {
+                LinkSource::ProfileOnSurface { sketch: *sketch, boundary: boundary.clone(), sides: sides.clone(), body, at, direction }
+            }
             Self::Edge(source_body, edge) => LinkSource::EdgeOnSurface { source_body: source_body.clone(), edge: edge.clone(), body, at },
         }
     }
@@ -29,7 +31,7 @@ impl Input {
     fn skipped(self, reason: String) -> SkippedCurve {
         let (sketch, curve) = match self {
             Self::Curve(id, name) => (Some(id), name),
-            Self::Profile(id, boundary) => (Some(id), format!("profile ({})", boundary.join(", "))),
+            Self::Profile(id, boundary, _) => (Some(id), format!("profile ({})", boundary.join(", "))),
             Self::Edge(body, edge) => (None, format!("{body} / {edge}")),
         };
         SkippedCurve { sketch, curve, reason }
@@ -65,7 +67,7 @@ fn inputs(s: &Session, st: &ModelState, picks: Vec<SurfaceSource>, target_count:
     let mut add = |input: Input| -> Result<()> {
         if seen.insert(input.clone()) {
             let curves = match &input {
-                Input::Profile(_, boundary) => boundary.len(),
+                Input::Profile(_, boundary, _) => boundary.len(),
                 _ => 1,
             };
             pairs = pairs.saturating_add(curves.saturating_mul(target_count));
@@ -87,10 +89,8 @@ fn inputs(s: &Session, st: &ModelState, picks: Vec<SurfaceSource>, target_count:
                     }
                     add(Input::Curve(id, curve))?;
                 } else if let Some(index) = profile {
-                    let profile = st
-                        .sketch(id)
-                        .and_then(|ss| ss.profiles.get(index))
-                        .ok_or_else(|| bad(CMD, format!("unknown profile {index} in sketch {id}")))?;
+                    let ss = st.sketch(id).ok_or_else(|| bad(CMD, format!("no solved sketch {id}")))?;
+                    let profile = ss.profiles.get(index).ok_or_else(|| bad(CMD, format!("unknown profile {index} in sketch {id}")))?;
                     if let Some((outer, holes)) = profile.whole_curve_boundaries() {
                         for curve in outer.into_iter().chain(holes.into_iter().flatten()) {
                             add(Input::Curve(id, curve))?;
@@ -99,7 +99,7 @@ fn inputs(s: &Session, st: &ModelState, picks: Vec<SurfaceSource>, target_count:
                         let mut boundary = profile.curve_ids();
                         boundary.sort();
                         boundary.dedup();
-                        add(Input::Profile(id, boundary))?;
+                        add(Input::Profile(id, boundary, solidcraft_doc::project::profile_sides(ss, index)))?;
                     }
                 } else {
                     if sk.curves.iter().all(|c| c.construction) {

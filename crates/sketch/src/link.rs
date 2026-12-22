@@ -27,6 +27,28 @@ mod rebuild;
 /// Most entities a single link may produce.
 pub const MAX_LINK_ENTITIES: usize = 20_000;
 
+/// The side of a sketch curve a region lies on: inside or outside a circle or arc (toward its
+/// centre or away from it), left or right of a line seen from its start to its end, or both
+/// sides, where the region's outline runs along the curve on one side and on the other (a ring
+/// a line cuts open).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CurveSide {
+    Inside,
+    Outside,
+    Left,
+    Right,
+    Both,
+}
+
+/// A curve of a profile's outer loop and the side of it the profile lies on.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SidedCurve {
+    pub curve: String,
+    pub side: CurveSide,
+}
+
 /// Which normal a [`LinkSource::OnSurface`] curve is projected along onto its face.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -177,11 +199,13 @@ pub enum LinkSource {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         whole: bool,
     },
-    /// The trimmed outline of one profile, including holes. Its sorted, unique boundary
-    /// curve ids identify the region even when its position in the sketch changes.
+    /// The trimmed outline of one profile, including holes. Sorted boundary ids and
+    /// the sides of the outer curves distinguish regions such as two halves of a circle.
     ProfileOnSurface {
         sketch: u64,
         boundary: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        sides: Vec<SidedCurve>,
         body: String,
         at: Vec3,
         #[serde(default, skip_serializing_if = "SurfaceDirection::is_sketch")]

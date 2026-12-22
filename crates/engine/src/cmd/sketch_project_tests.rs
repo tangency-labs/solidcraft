@@ -8571,3 +8571,27 @@ fn project_to_surface_uses_only_the_picked_side_of_a_split_profile() {
         assert!(points.iter().all(|p| p.x <= 10. + 4e-5 && p.y >= 3. - 4e-5 && p.y <= 13. + 4e-5 && (p.z - 5.).abs() < 4e-5), "{points:?}");
     }
 }
+
+#[test]
+fn project_to_surface_keeps_the_chosen_half_of_a_bisected_circle() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":20,"width":20,"height":5,"body_name":"Plate"}));
+    let src = run(&mut s, "sketch.create", json!({"plane":"XY","offset":10}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.circle.center", json!({"center":[10,10],"radius":6}));
+    run(&mut s, "sketch.line", json!({"points":[[10,2],[10,18]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let right = s.model.state().sketch(src).unwrap().profiles.iter().position(|p| p.centroid.x > 10.).unwrap();
+    let id = run(&mut s, "sketch.create", json!({"plane":"XY","offset":15}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.project_to_surface", json!({"sources":[{"sketch":src,"profile":right}],"body":"Plate","face":[5,5,5]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let opened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    for model in [&s, &opened] {
+        let state = model.model.state();
+        let sk = &state.sketch(id).unwrap().sketch;
+        assert!(sk.links.iter().all(|l| !l.lost));
+        let points: Vec<_> = sk.wires.iter().flat_map(|w| &w.pts).collect();
+        // Both profiles share the same source curves. Only the right half reaches x = 16.
+        assert!(points.iter().any(|p| p.x > 15.99));
+        assert!(points.iter().all(|p| p.x >= 10. - 4e-5 && p.y >= 4. - 4e-5 && p.y <= 16. + 4e-5 && (p.z - 5.).abs() < 4e-5));
+    }
+}
