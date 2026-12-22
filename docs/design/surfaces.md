@@ -6,6 +6,8 @@ The rules for changing a surface tool are in `.agents/skills/solidcraft-surfaces
 
 ## Why
 
+The [Surfacing milestone](https://github.com/tangency-labs/solidcraft/milestone/16) and #772 say which surface tools to build, and in what order. This page is about how those tools fit together, so that each new one behaves like the rest.
+
 There are about thirty `surface.*` commands, from many contributors. Several of the rules write down what reviews already ask for: a surface that builds today keeps building, saved designs are tested, and edits keep what the window doesn't show.
 
 The rest is about new tools fitting the ones we have. Two examples of what goes wrong between tools:
@@ -59,7 +61,7 @@ Three open PRs use these forms: #35565 (a list), #36286 (both) and #36280 (the e
 
 ## Toward Class-A
 
-My long-term aim for these tools is Class-A work: surfaces judged by their reflections and by how clean their control points are, not only by whether they fit. Main already has a base for it: continuity up to G4 in some tools, zebra, curvature combs and maps, a continuity check (`inspect.continuity`), Rebuild Surface with a proven bound, and faces made from an exact control net.
+The Surfacing milestone's goal is to "model free-form and class-A surfaces". Class-A means surfaces judged by their reflections and by how clean their control points are, not only by whether they fit. #772 covers the tools up to checking continuity; this section is about what comes after. Main already has a base for it: continuity up to G4 in some tools, zebra, curvature combs and maps, a continuity check (`inspect.continuity`), Rebuild Surface with a proven bound, and faces made from an exact control net.
 
 The rules above keep tools consistent, but Class-A needs more from them:
 
