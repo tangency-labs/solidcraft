@@ -265,6 +265,53 @@ fn version_compare_a_cancel_gives_no_answer() {
     assert_eq!(stop.within(|| compare_versions(&[], &[], None)).unwrap_err(), STOPPED);
 }
 
+/// A 10 mm box named `Broken` whose saved record `edit` changed, as a damaged file would hold it.
+fn broken(edit: impl FnOnce(&mut solidcraft_kernel::api::record::brep::Brep)) -> ModelBody {
+    use solidcraft_kernel::api::record::native;
+    let good = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+    let mut saved = native::decode(&solidcraft_kernel::encode_native_body(&good).unwrap()).unwrap();
+    edit(&mut saved.solid);
+    let body = solidcraft_kernel::decode_native_body(&native::encode(&saved).unwrap()).unwrap();
+    ModelBody::new("Broken".into(), body, 1)
+}
+
+#[test]
+fn version_compare_names_a_body_with_nothing_to_draw() {
+    use solidcraft_kernel::api::record::brep::Surface as On;
+    let good = cube("Body 1").world_state().unwrap().bodies[0].clone();
+    // Every face lies a millimetre off its own edges, so none of them can be drawn.
+    let bad = broken(|b| {
+        for face in &mut b.faces {
+            let points = match &mut face.surface {
+                On::Plane { origin, .. } => vec![origin],
+                On::PlaneThrough { origin, u_point, v_point } => vec![origin, u_point, v_point],
+                other => panic!("a box's face is a plane: {other:?}"),
+            };
+            points.into_iter().flatten().for_each(|x| *x += 1.0);
+        }
+    });
+    assert_eq!(bad.mesh().triangle_count(), 0);
+    let r = compare_versions(&[good.clone(), bad.clone()], std::slice::from_ref(&good), None).unwrap();
+    assert_eq!(r.warnings, ["version A: body \"Broken\" has nothing to draw, so it is left out"]);
+    // The other body still compares, and the one left out isn't called removed.
+    assert_eq!(r.bodies.len(), 1, "{:?}", r.bodies);
+    assert_eq!((r.bodies[0].body.as_str(), r.bodies[0].change), ("Body 1", Change::Unchanged));
+    // Each side names its own.
+    let r = compare_versions(&[good.clone(), bad.clone()], &[good, bad], None).unwrap();
+    assert_eq!(r.warnings.len(), 2, "{:?}", r.warnings);
+    assert!(r.warnings[1].starts_with("version B: body \"Broken\""), "{:?}", r.warnings);
+}
+
+#[test]
+fn version_compare_a_body_that_cannot_be_measured_is_an_error() {
+    let good = cube("Body 1").world_state().unwrap().bodies[0].clone();
+    // The record allows an edge tolerance of 2 mm, the kernel doesn't: it draws but has no volume.
+    let bad = broken(|b| b.edges[0].tolerance = 2.0);
+    assert!(bad.mesh().triangle_count() > 0);
+    let err = compare_versions(std::slice::from_ref(&good), &[good.clone(), bad], None).unwrap_err();
+    assert!(err.starts_with("version B: body \"Broken\" can't be measured: "), "{err}");
+}
+
 /// Every triangle of `s`'s one body measured against that same body, past the quick answer two equal
 /// B-reps get: `(unchanged, changed, drawn)`.
 fn against_itself(s: &Session, tol: f64) -> (usize, usize, usize) {

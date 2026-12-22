@@ -164,9 +164,6 @@ fn bodies<'a>(models: &'a [ModelBody], label: &str, limited: &mut bool, warnings
             weighted += at.centroid * at.area;
             bbox = bbox.union(&at.bbox);
         }
-        if !(volume.is_finite() && area.is_finite()) {
-            return Err(format!("version {label}: body \"{name}\" is too big to measure"));
-        }
         let centroid = if area > 0.0 { weighted / area } else { bbox.center() };
         out.push(Body { name: name.to_string(), models, tris, volume, area, centroid, bbox });
     }
