@@ -4822,7 +4822,7 @@ fn shrink_sheet_replays_a_pull_back() {
 fn extend_hole_replays_as_its_own_call() {
     let (_, _, input) = extension_sheet_fixture();
     let order = input.body.to_record().unwrap().1;
-    let mut run = |op: &str| {
+    let run = |op: &str| {
         let step = serde_json::json!({"op":op,"params":{
             "edges":{"kind":"edge","picked":[{"index":0}]},"distance":1.0
         }});

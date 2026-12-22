@@ -7349,7 +7349,8 @@ mod tests {
     /// Saved by the 0.69.0 release: a 40 x 20 sheet with a hole of diameter 10 about (15, 10), its
     /// Extend by 2 picked at (20, 10), which is the hole's edge since the parameters W and C
     /// changed (it was the outline's), so the feature failed there: 800 - 25 pi, saved with its
-    /// error. Opened, it is shown as saved. Computed again it builds: the hole 6 across, 800 - 9 pi.
+    /// error. Opened, it is shown as saved; rebuilt, it says the sheet came out differently and keeps
+    /// it, and Undo shows it rebuilt: the hole 6 across, 800 - 9 pi.
     #[test]
     fn a_hole_s_edge_saved_refused_by_0_69_0_is_moved() {
         let pi = std::f64::consts::PI;
@@ -7357,10 +7358,12 @@ mod tests {
         let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
         run(&mut s, "doc.open", json!({"path": path}));
         assert!((area(&s, "Sheet") - (800.0 - 25.0 * pi)).abs() < 1e-6, "shown as saved: {}", area(&s, "Sheet"));
-        s.settle_recheck(true);
-        run(&mut s, "parameters.change", json!({"name": "C", "expression": "15.5 mm"}));
-        run(&mut s, "parameters.change", json!({"name": "C", "expression": "15 mm"}));
-        assert!((area(&s, "Sheet") - (800.0 - 9.0 * pi)).abs() < 1e-6, "{}", area(&s, "Sheet"));
+        assert!(s.recheck.is_some(), "0.69.0's Offset results are rebuilt");
+        let said = s.settle_recheck(true).join(" ");
+        assert!(said.contains("Sheet came out differently"), "{said}");
+        assert!((area(&s, "Sheet") - (800.0 - 25.0 * pi)).abs() < 1e-6, "kept as saved: {}", area(&s, "Sheet"));
+        run(&mut s, "edit.undo", json!({}));
+        assert!((area(&s, "Sheet") - (800.0 - 9.0 * pi)).abs() < 1e-6, "rebuilt here: {}", area(&s, "Sheet"));
     }
 
     /// #32273's quarter cylinder "Sheet" (R 10, 10 high, the arc from (10, 0) to (0, 10) extruded up z);

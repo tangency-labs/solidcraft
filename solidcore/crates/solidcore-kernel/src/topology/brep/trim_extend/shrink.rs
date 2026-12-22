@@ -41,7 +41,7 @@
 //! geodesic offset that folds over itself or leaves the surface keeps its own kind. A face
 //! rebuilt that is still not valid is not a distance too far: it is passed on. The longest is the
 //! distance found by bisection on the same construction that builds, to the body's tolerance or
-//! to a millionth of the distance asked where that is coarser (the application names it to the
+//! to a millionth of itself where that is coarser (the application names it to the
 //! micrometre).
 //!
 //! Several runs of the face are moved one after another, in the order of their first picks, each
@@ -90,7 +90,7 @@ const OP: &str = "topology::brep::trim_extend::shrink_trim";
 /// bracket halves each step, and 2^64 is past any ratio of finite lengths a tolerance resolves.
 const MAX_HALVINGS: usize = 64;
 
-/// The fraction of the distance asked to which [`shrink_trim`]'s search for the longest
+/// The fraction of the least distance known not to build to which [`shrink_trim`]'s search for the longest
 /// pull-back that builds closes, where that is coarser than the body's tolerance: a millionth
 /// (the application names it to the micrometre), so a refusal costs about 20 constructions, not
 /// one per halving down to the tolerance.
@@ -222,12 +222,12 @@ fn moved_trim(
     // the longest that builds: bisected on the same construction, to the body's tolerance; the
     // bracket's low end always one that built (none past the tolerance names none)
     let tol = b.tolerance();
-    // to the body's tolerance, or a millionth of the distance where that is coarser (the note
-    // names the distance to the micrometre): about 20 constructions at most
-    let stop = tol.max(SEARCH_STEP * distance);
     let (mut lo, mut hi) = (0.0_f64, distance);
     let mut steps = 0;
-    while hi - lo > stop && steps < MAX_HALVINGS {
+    // to the body's tolerance, or a millionth of the least distance known not to build where that is
+    // coarser (never of the distance asked: one far past the face would hide a small one that
+    // builds): about 20 constructions from where the first builds
+    while hi - lo > tol.max(SEARCH_STEP * hi) && steps < MAX_HALVINGS {
         steps += 1;
         let mid = 0.5 * (lo + hi);
         // the longest that builds: a distance whose construction fails does not (a face left
@@ -1346,8 +1346,45 @@ fn crosses(k: &Kernel, a: &Curve, b: &Curve, corners: &[Point3], tol: f64) -> Re
 /// turns back, and, moved, for a crossing with itself.
 const PIECES_PER_SPAN: usize = 4;
 
-/// Whether the moved edge `c` crosses itself: some two of its pieces ([`PIECES_PER_SPAN`] to a
-/// knot span) that do not follow one another meet. The offset of a spline round a waist narrower than
+/// The most times a piece of a curve is halved for its turn ([`crosses_itself`]).
+const TURN_HALVINGS: usize = 12;
+
+/// The pieces of `c` ([`pieces_of`]) halved until none turns more than an eighth of a turn from
+/// either end to its middle: two that follow one another then turn less than half a turn
+/// together, always running forward along one direction, and do not cross.
+fn pieces_by_turn(k: &Kernel, c: &Curve, ivl: &Extent1d) -> Result<Vec<f64>> {
+    let along = |t: f64, at_max: bool| -> Result<Option<Vec3>> {
+        let d = c.evaluate(k, t, 1, at_max, true)?;
+        Ok(d.get(1).and_then(|d| d.unitize().ok()))
+    };
+    let mut out = pieces_of(k, c, ivl)?;
+    for _ in 0..TURN_HALVINGS {
+        let mut next = Vec::new();
+        for w in out.windows(2) {
+            let [a, z] = w else { continue };
+            next.push(*a);
+            let middle = 0.5 * (a + z);
+            let turns = match (along(*a, false)?, along(middle, false)?, along(*z, true)?) {
+                (Some(p), Some(q), Some(r)) => {
+                    p.dot(q).min(q.dot(r)) < std::f64::consts::FRAC_1_SQRT_2
+                }
+                _ => true,
+            };
+            if turns && middle > *a && middle < *z {
+                next.push(middle);
+            }
+        }
+        next.push(ivl.max());
+        if next.len() == out.len() {
+            break;
+        }
+        out = next;
+    }
+    Ok(out)
+}
+
+/// Whether the moved edge `c` crosses itself: some two of its pieces ([`pieces_by_turn`]) that do
+/// not follow one another meet. The offset of a spline round a waist narrower than
 /// twice the distance crosses itself there, and does not fail. (One that folds, past a radius of
 /// curvature, is told before by [`bends_within`].) A line and a circle's arc do not.
 fn crosses_itself(k: &Kernel, c: &Curve, tol: f64) -> Result<bool> {
@@ -1358,7 +1395,7 @@ fn crosses_itself(k: &Kernel, c: &Curve, tol: f64) -> Result<bool> {
     }
     let ivl = c.natural_interval();
     let mut breaks: Vec<(f64, Point3)> = Vec::new();
-    for t in pieces_of(k, c, &ivl)? {
+    for t in pieces_by_turn(k, c, &ivl)? {
         let p = c.evaluate_point(k, t)?;
         // a piece no longer than the tolerance's joining distance is part of the one before
         if t < ivl.max()

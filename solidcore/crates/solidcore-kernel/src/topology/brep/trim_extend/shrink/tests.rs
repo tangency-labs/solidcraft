@@ -20,8 +20,8 @@ const PI: f64 = std::f64::consts::PI;
 const SLIVER: f64 = 10.0;
 
 /// How far short of the true limit the longest pull-back named for a request of `d` may be, on a
-/// body of tolerance `tol`: [`SLIVER`] tolerances, plus the search's own step where that is
-/// coarser than the tolerance ([`SEARCH_STEP`] of the distance asked).
+/// body of tolerance `tol`: [`SLIVER`] tolerances, plus [`SEARCH_STEP`] of the distance asked (the
+/// search stops nearer: at that fraction of the limit itself).
 fn short_of(tol: f64, d: f64) -> f64 {
     SLIVER * tol + SEARCH_STEP * d
 }
@@ -759,7 +759,7 @@ fn a_stop_in_the_search_is_passed_on() {
     let count = CancelToken::after_polls(u64::MAX);
     k.set_cancel_token(count.clone());
     assert!(matches!(
-        all_edges(&mut k, &b, f, &[top], 15.0),
+        all_runs(&mut k, &b, f, &[vec![top]], 15.0, Way::IntoFace),
         Ok(Err(ExtendRefusal::PastFarSide))
     ));
     let first = count.polls().unwrap();
@@ -769,6 +769,17 @@ fn a_stop_in_the_search_is_passed_on() {
         Err(e) => assert!(e.is_out_of_fuel(), "{e:?}"),
         Ok(_) => panic!("built past the far side"),
     }
+}
+
+/// The longest is named however far past it the distance asked is: the side of a strip 0.25
+/// wide, asked for a million.
+#[test]
+fn a_distance_far_too_long_still_names_the_longest() {
+    let mut k = Kernel::default();
+    let s = holed(&mut k, rectangle(0.0, 0.0, 0.25, 1.0), vec![]);
+    let (why, l) = refused(&mut k, &s, &[[0.25, 0.5]], -1.0e6);
+    assert_eq!(why, ExtendRefusal::PastFarSide);
+    assert!(l.is_some_and(|l| l < 0.25 && 0.25 - l < 1e-5), "{l:?}");
 }
 
 /// The rectangle from (x0, y0) to (x1, y1)'s sides.
@@ -1189,6 +1200,15 @@ fn a_curve_that_crosses_itself_is_told() {
     };
     let looped = cubic([[0.0, 0.0], [10.0, 10.0], [-6.0, 10.0], [4.0, 0.0]]);
     assert!(crosses_itself(&k, &looped, TOL).unwrap());
+    // x = 1000 (t - 0.05) (t - 0.15), y = x (t - 0.1): crosses at t = 0.05 and 0.15, both in the
+    // first quarter of its one span
+    let small = cubic([
+        [7.5, -0.75],
+        [7.5 - 200.0 / 3.0, -0.75 + 27.5 / 3.0],
+        [7.5 + 200.0, -0.75 + 55.0 / 3.0 - 100.0],
+        [807.5, 726.75],
+    ]);
+    assert!(crosses_itself(&k, &small, TOL).unwrap());
     let arch = cubic([[0.0, 0.0], [0.0, 10.0], [10.0, 10.0], [10.0, 0.0]]);
     assert!(!crosses_itself(&k, &arch, TOL).unwrap());
     assert!(!crosses_itself(&k, &arc(0.0, 0.0, 5.0, 0.0, 360.0), TOL).unwrap());

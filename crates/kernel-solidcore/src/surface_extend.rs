@@ -5638,14 +5638,17 @@ mod tests {
         // A solid's edges lie between two faces.
         let b = crate::box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
         assert!(extend_surface(&b, &[Vec3::new(10.0, 5.0, 10.0)], &natural(1.0)).is_err());
-        // A hole's edge.
+        // A hole's edge: a distance moves it (radius 3 to 2: 400 less 4 pi), a law does not.
         let r = Region2 {
             outer: Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(20.0, 0.0), Vec2::new(20.0, 20.0), Vec2::new(0.0, 20.0)]),
             holes: vec![Loop2::circle(Vec2::new(10.0, 10.0), 3.0).reversed()],
         };
         let holed = patch_region(&Plane::XY, &r).unwrap();
-        let e = extend_surface(&holed, &[Vec3::new(13.0, 10.0, 0.0)], &with(ExtendMode::Tangent, ExtendLimit::Distance(1.0), true)).unwrap_err();
-        assert!(e.to_string().contains("hole"), "{e}");
+        let rim = [Vec3::new(13.0, 10.0, 0.0)];
+        let smaller = extend_surface(&holed, &rim, &with(ExtendMode::Tangent, ExtendLimit::Distance(1.0), true)).unwrap();
+        assert!((area(&smaller) - (400.0 - 4.0 * std::f64::consts::PI)).abs() < 1e-6, "{}", area(&smaller));
+        let e = extend_surface(&holed, &rim, &with(ExtendMode::Law, ExtendLimit::Distance(1.0), true)).unwrap_err();
+        assert!(e.to_string().contains("extending an edge of a hole by a law"), "{e}");
         // A target the extension never reaches (behind the edge).
         let behind = SplitTool::Plane(Plane::from_normal(Vec3::new(-5.0, 0.0, 0.0), Vec3::X).unwrap());
         assert!(extend_surface(&s, &at, &with(ExtendMode::Natural, ExtendLimit::UpTo(&behind), true)).is_err());
