@@ -5747,6 +5747,13 @@ fn adopt_solution(stored: &mut solidcraft_sketch::Sketch, solved: &solidcraft_sk
         }
         solidcraft_sketch::keep_point_order(&mut c.kind, &d.kind);
     }
+    // The distance a chain offset's curves are at now: one that has other curves at another
+    // distance is rebuilt only for a change of it (#31417).
+    for offset in &mut stored.freeform_chain_offsets {
+        if let Some(now) = solved.freeform_chain_offsets.iter().find(|now| now.outputs == offset.outputs) {
+            offset.distance = now.distance;
+        }
+    }
     true
 }
 

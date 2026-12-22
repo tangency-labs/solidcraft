@@ -463,7 +463,7 @@ fn fallback_loop(ss: &SolvedSketch, curves: &[String]) -> Option<(Vec<usize>, St
         return None;
     }
     if let Some((index, now)) = reshaped_offset_loop(ss, &stored) {
-        return Some((vec![index], reshaped_offset_note(ss, curves, now)));
+        return Some((vec![index], shared_curves_note(ss, curves, now)));
     }
     if stored.iter().any(|id| is_freeform_offset_output(sketch, id)) {
         return None;
@@ -509,24 +509,7 @@ fn fallback_loop(ss: &SolvedSketch, curves: &[String]) -> Option<(Vec<usize>, St
     if chosen.next().is_some() {
         return None;
     }
-    let now: BTreeSet<&str> = profile.outer_curves.iter().map(String::as_str).collect();
-    let gone: Vec<String> = curves.iter().filter(|id| !now.contains(id.as_str())).cloned().collect();
-    let new: Vec<String> = solidcraft_sketch::distinct_curves(&profile.outer_curves).into_iter().filter(|id| !stored.contains(id.as_str())).collect();
-    let mut changes = Vec::new();
-    if !gone.is_empty() {
-        changes.push(format!("{} no longer on it", quoted(&gone)));
-    }
-    if !new.is_empty() {
-        changes.push(format!("{} new", quoted(&new)));
-    }
-    let note = format!(
-        "no profile of {} is bounded by exactly {} any more ({}); using the profile that shares {best} of its {} curves",
-        ss.name,
-        quoted(curves),
-        changes.join(", "),
-        curves.len()
-    );
-    Some((vec![index], note))
+    Some((vec![index], shared_curves_note(ss, curves, solidcraft_sketch::distinct_curves(&profile.outer_curves))))
 }
 
 /// Whether the loop `now` is the loop `stored` after the chain offset it runs along was rebuilt
@@ -567,9 +550,9 @@ fn follows_whole_boundary(ss: &SolvedSketch, stored: &WholeProfileBoundary, now:
     })
 }
 
-/// The note for the curves `stored` of a pick that are the curves `now` after a rebuild of the
-/// offset they are on, in the wording of a loop matched by the curves it shares.
-fn reshaped_offset_note(ss: &SolvedSketch, stored: &[String], now: Vec<String>) -> String {
+/// The note for a pick of the curves `stored` that is taken as the profile of the curves `now`,
+/// which shares some of them.
+fn shared_curves_note(ss: &SolvedSketch, stored: &[String], now: Vec<String>) -> String {
     let (kept, gone): (Vec<String>, Vec<String>) = stored.iter().cloned().partition(|id| now.contains(id));
     let new: Vec<String> = now.into_iter().filter(|id| !stored.contains(id)).collect();
     let mut changes = Vec::new();
@@ -618,7 +601,7 @@ fn whole_profile_indices_lenient(ss: &SolvedSketch, profiles: &[WholeProfileBoun
             return Err(error);
         }
         if !exact {
-            notes.push(reshaped_offset_note(ss, &curves(identity), curves(now)));
+            notes.push(shared_curves_note(ss, &curves(identity), curves(now)));
         }
         found.push(index);
     }
@@ -2275,6 +2258,34 @@ mod tests {
         let mut wrong = solidcraft_sketch::distinct_curves(&now.profiles.iter().find(|p| !p.hole_curves.is_empty()).unwrap().outer_curves);
         wrong.push(now.sketch.freeform_chain_offsets[0].sources[0].0.clone());
         assert!(profile_selection_indices_lenient(&now, &ProfileSel::Curves { loops: vec![wrong], sides: Vec::new() }).is_err());
+    }
+
+    /// #31417: the stored offset keeps the distance it was last solved at, so that a later change of
+    /// its outline alone is not taken for a change of the distance.
+    #[test]
+    fn a_stored_chain_offset_refuses_other_curves_when_only_its_outline_changes() {
+        let mut sketch = slot_offset(10.0, false);
+        sketch.constraints[0].param = Some("D".into());
+        let mut document = crate::Document::new("Offset");
+        document.set_param("D", "1", Some("mm"), None).unwrap();
+        let feature =
+            document.add_feature(crate::FeatureKind::Sketch { plane: crate::PlaneRef::Origin { name: "XY".into() }, sketch }, None).unwrap();
+        document.set_param("D", "1.9", None, None).unwrap();
+        let mut model = crate::Model::new();
+        model.evaluate(&document);
+        assert_eq!(model.adopt_solved_sketches(&mut document), 1);
+        let mut stored = document.sketch(feature).unwrap().clone();
+        assert_eq!(stored.driving_values().values().copied().collect::<Vec<_>>(), [1.9]);
+        // The slot narrows from 4 to 3.6 mm, which closes it at 1.9 mm.
+        for (from, to) in [(42.0, 41.8), (38.0, 38.2)] {
+            for p in stored.points.iter_mut().filter(|p| p.pos.x == from && !p.fixed) {
+                p.pos.x = to;
+            }
+        }
+        let before = stored.clone();
+        let error = stored.refresh_offsets().unwrap_err().to_string();
+        assert!(error.contains("the offset's shape changed at this distance"), "{error}");
+        assert_eq!(stored, before);
     }
 
     /// #31417: an offset inwards is the hole of the wall it leaves, and the wall stays picked when
