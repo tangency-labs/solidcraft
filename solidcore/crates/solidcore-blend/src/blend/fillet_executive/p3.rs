@@ -2387,6 +2387,23 @@ pub trait BrepCreationAccess<O: ClassObject + SolutionObject + Ord>:
         Ok(false)
     }
 
+    /// Not the fork's (SolidCraft #19949): whether a face `solver`'s ball rolls on is a
+    /// cylinder, a sphere or a torus's tube of `radius`, to the rounding of the size search. The
+    /// size a ball stops fitting at is then that face's own radius, a bound of the geometry; on
+    /// any other face it is the least of the sections tried, an estimate. Defaults to `false`
+    /// for adapters without solvers.
+    ///
+    /// # Errors
+    /// An object that is not a live solver, and those of recognising the faces.
+    fn creation_rolls_on_a_face_of_radius(
+        &self,
+        _k: &Kernel,
+        _solver: O,
+        _radius: f64,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
     /// Whether `solver` is bridged by a classified [`BlendCornerEvent::TightCornerJoin`] pair
     /// whose geometric room has already been proved (#17346 / solidcore#2546). Defaults to
     /// `false` for adapters without solvers.
@@ -5127,9 +5144,15 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
                         0.0
                     };
                     self.note_fit_radius(size, Some(fit.edge), FitKind::Radius);
-                    // (#19949) a closed bound is the face's own radius: kept as one, so a
-                    // refusal whose build at it fails can still say what limits the ball
-                    if worst.check == BallCheck::NotEnclosed && open == 0.0 && size > 0.0 {
+                    // (#19949) where that is the radius of a face the ball rolls on, it is a
+                    // closed bound: kept as one, so a refusal whose build at it fails can still
+                    // say what limits the ball. The least radius sampled along a face of any
+                    // other shape stays an estimate.
+                    if worst.check == BallCheck::NotEnclosed
+                        && open == 0.0
+                        && size > 0.0
+                        && access.creation_rolls_on_a_face_of_radius(k, solver, size)?
+                    {
                         self.fit_open_limit = size;
                     }
                 }

@@ -96,6 +96,10 @@ use crate::kernel::Kernel;
 use crate::surface::surface::Surface;
 use crate::topology::{Brep, EdgeId, EdgeuseId, FaceId, VertexId};
 
+/// How near a face's own radius the size search lands on it, relative: the search stops a part in
+/// 1e13 short, and a section's curvature is read to a few roundings.
+const FACE_RADIUS_REL: f64 = 1e-11;
+
 pub mod ball_regular;
 pub mod band_cuts;
 mod blend_face_log;
@@ -5700,6 +5704,43 @@ impl BrepCreationAccess<FilletObject> for SessionObjects<'_> {
             ball_regular::ball_zone(k, self.target, current, None, &joined)?
                 == crate::blend::fillet_exact::CollapsedBallZone::ClosedPointBall,
         )
+    }
+
+    fn creation_rolls_on_a_face_of_radius(
+        &self,
+        k: &Kernel,
+        solver: FilletObject,
+        radius: f64,
+    ) -> Result<bool> {
+        use crate::surface::implicit::Implicit;
+        let FilletObject::Solver(id) = solver else {
+            return Err(invalid("object is not a solver"));
+        };
+        let base = self.solver(id)?.base();
+        for rail in 0..2 {
+            let Some(slot) = base.surface(rail)? else {
+                continue;
+            };
+            let Some(found) =
+                crate::surface::recognise::analytic_of(k, slot.surface.base_surface(), 0.0)?
+            else {
+                continue;
+            };
+            let own = match found.implicit {
+                Implicit::Cone {
+                    radius,
+                    tan_angle: 0.0,
+                    ..
+                }
+                | Implicit::Sphere { radius, .. } => radius,
+                Implicit::Torus { minor, .. } => minor,
+                _ => continue,
+            };
+            if found.exact && (own - radius).abs() <= FACE_RADIUS_REL * own {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     fn creation_is_tight_corner_bridge(&self, solver: FilletObject) -> Result<bool> {
