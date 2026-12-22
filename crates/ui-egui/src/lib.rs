@@ -2130,6 +2130,7 @@ impl SolveApp {
     }
 
     fn prefs_with_panel_layout(&self, panel_layout: Option<Value>) -> String {
+        let (browser_collapsed, browser_expanded) = browser::saved_folds(self);
         let mut v = json!({
             "dark": self.ui.dark,
             "grid": self.ui.show_grid,
@@ -2141,8 +2142,8 @@ impl SolveApp {
             "auto_project": self.session.auto_project,
             "project_construction": self.session.project_construction,
             "visual_style": self.ui.visual_style,
-            "browser_collapsed": self.tree.collapsed,
-            "browser_expanded": self.tree.expanded,
+            "browser_collapsed": browser_collapsed,
+            "browser_expanded": browser_expanded,
             "history_folds": history_folds::prefs(self),
             "recent": self.home.recent,
             "recent_opened_at": self.home.opened_at,
@@ -2231,14 +2232,13 @@ impl SolveApp {
             self.ui.visual_style = u8::try_from(s.min(3)).unwrap_or(0);
         }
         // Browser folders the user opened or closed.
+        (self.tree.collapsed, self.tree.expanded) = browser::folds_from_prefs(&v);
         let keys = |k: &str| -> std::collections::BTreeSet<String> {
             v.get(k)
                 .and_then(Value::as_array)
                 .map(|a| a.iter().take(10_000).filter_map(|x| x.as_str().map(str::to_string)).collect())
                 .unwrap_or_default()
         };
-        self.tree.collapsed = keys("browser_collapsed");
-        self.tree.expanded = keys("browser_expanded");
         history_folds::load_prefs(self, &v);
         self.home.recent = v
             .get("recent")
@@ -2982,20 +2982,20 @@ impl SolveApp {
                 self.ui.layout = layout;
             }
             if matches!(id, "browser.expand_all" | "browser.expand_visible" | "browser.collapse_all") {
-                let strings = |key: &str| -> Vec<String> {
-                    v.get(key)
-                        .and_then(Value::as_array)
-                        .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).take(10_000).collect())
-                        .unwrap_or_default()
-                };
+                // The engine bounds the lists together. Borrow every key in the
+                // accepted reply so no list is copied or silently cut short.
+                let strings = |key: &str| v.get(key).and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>();
                 let open_by_default = strings("open_by_default");
                 let mut closed_by_default = strings("closed_by_default");
                 let mut close = strings("close");
                 if id == "browser.expand_visible" && !self.origin_shown() {
                     let before = closed_by_default.len();
-                    closed_by_default.retain(|k| k != "origin");
-                    if closed_by_default.len() != before && !close.iter().any(|k| k == "origin") {
-                        close.push("origin".into());
+                    closed_by_default.retain(|k| *k != "origin");
+                    // Keep `close` sorted: `apply_fold` searches it.
+                    if closed_by_default.len() != before
+                        && let Err(at) = close.binary_search(&"origin")
+                    {
+                        close.insert(at, "origin");
                     }
                 }
                 browser::apply_fold(

@@ -1951,6 +1951,29 @@ macro_rules! upstream_fixes {
                     _ => None,
                 }
             }
+
+            /// Calls `emit` for each 64-bit word of packed flag bits (in the sorted field
+            /// order of [`Self::NAMES`]) and returns the total number of flags.
+            pub(crate) fn for_each_flag_word(&self, mut emit: impl FnMut(u64)) -> usize {
+                let flags = [$(self.$field),*];
+                let mut word = 0u64;
+                let mut bit = 0u32;
+                for on in flags {
+                    if on {
+                        word |= 1u64 << bit;
+                    }
+                    bit += 1;
+                    if bit == 64 {
+                        emit(word);
+                        word = 0;
+                        bit = 0;
+                    }
+                }
+                if bit > 0 {
+                    emit(word);
+                }
+                flags.len()
+            }
         }
     };
 }
@@ -2282,11 +2305,12 @@ impl CancelToken {
     }
 }
 
-/// Not upstream: the derived (`Debug`) text of the last curve memo key a memo digest wrote,
-/// with that key ([`Kernel::memo_key_text`]). Opaque: only the memo digests read or fill it;
-/// the key is held as `Any`, so this base layer names no curve type.
+/// Not upstream: legacy holder retained for public [`Kernel::memo_key_text`] compatibility;
+/// curve memo keys now hash their fields directly in structured binary form.
 #[derive(Debug, Default)]
-pub struct MemoKeyText(pub(crate) RefCell<Option<(Box<dyn core::any::Any + Send>, String)>>);
+pub struct MemoKeyText(
+    #[allow(dead_code)] pub(crate) RefCell<Option<(Box<dyn core::any::Any + Send>, String)>>,
+);
 
 /// Per-session kernel state passed to operations (upstream `SmContext`).
 ///

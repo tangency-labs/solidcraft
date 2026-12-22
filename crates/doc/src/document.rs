@@ -191,6 +191,9 @@ pub enum PlaneRef {
     /// Tangent to a face (cylinder, cone, sphere, torus) where the point `at` lies over it. With
     /// a `reference` (a plane or planar face), it touches where the face turns towards the
     /// reference instead, turned by `angle` about the face's axis, on the side of `at` (#8822).
+    /// With a `point` (a construction point, sketch point or vertex, found again on each
+    /// evaluation), it touches where that point is, on the face or a face joined smoothly to it,
+    /// so it follows the point round a smooth side (#26900).
     Tangent {
         face: Box<GeoRef>,
         at: Vec3,
@@ -198,6 +201,8 @@ pub enum PlaneRef {
         reference: Option<Box<GeoRef>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         angle: Option<Expr>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        point: Option<Box<GeoRef>>,
     },
     /// Square to an edge or sketch curve, a fraction `t` (expression, 0…1) of the way along it.
     /// With `chain`, an edge brings the edges that continue it tangentially and `t` runs along
