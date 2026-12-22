@@ -5,13 +5,33 @@
 
 use solidcore::Vec3;
 use solidcore::eval::CurveEval;
-use solidcore_record::brep::Curve;
+use solidcore_record::brep::{Brep, Curve};
 
-use crate::mesher::edges::bisect;
+use crate::mesher::edges::{bisect, sample_edge};
 use crate::mesher::size::Rules;
 use crate::tolerance::ToleranceRules;
 use crate::vec::VecExt as _;
 use crate::{MeshTolerance, Result, TessError};
+
+/// Points of one B-rep edge over its interval, in its vertex order. The ends use the B-rep
+/// vertices so edges that share a vertex still meet there. Interior points follow the edge's
+/// curve. As for display plans, `size` sets a floor on the chord tolerance, and the sampler's
+/// depth and point limits bound the work. The points are for drawing the edge.
+///
+/// # Errors
+///
+/// The edge or a vertex does not exist, the interval is invalid, or the curve cannot be evaluated.
+pub fn edge_curve_points(
+    body: &Brep,
+    edge: usize,
+    tolerance: MeshTolerance,
+    size: f64,
+) -> Result<Vec<[f64; 3]>> {
+    let (tol, turn) = tolerance.rules(size);
+    let rules = Rules::new(tol, f64::INFINITY, turn);
+    let nodes = sample_edge(body, edge, &rules, f64::INFINITY)?;
+    Ok(nodes.points.into_iter().map(|p| [p.x, p.y, p.z]).collect())
+}
 
 /// The points of `curve` over `interval` of its parameter, from its point at the start to its
 /// point at the end, every chord within `tolerance` of the curve (its chord, and its facet angle

@@ -342,7 +342,7 @@ fn plan_with_stations(
         .count();
     // One face for `purpose`: its plan, oriented, with its poles of higher order; or the boundary
     // sides the mesh path's shaping split.
-    let plan_one = |fi: usize, purpose, boundaries: &[Boundary]| -> Result<(Planned, PlanStats)> {
+    let plan_one = |fi: usize, purpose, boundaries: &[Boundary], may_split: bool| -> Result<(Planned, PlanStats)> {
         if let Some(Some(e)) = why.get(fi) {
             return Err(e.clone());
         }
@@ -358,7 +358,7 @@ fn plan_with_stations(
             .iter()
             .find(|(f, _)| *f == fi)
             .map(|(_, why)| why.as_str());
-        let result = plan_or_fill(
+        let result = plan_or_fill_split(
             fi,
             kind(face.parameters()),
             eval,
@@ -368,6 +368,7 @@ fn plan_with_stations(
             fb.reach,
             refused,
             purpose,
+            may_split && matches!(purpose, Purpose::Display),
         );
         // A point whose poles the kernel could not tell refuses the face: nothing is taken for
         // its answer. Read before the plan's own error, which may be a later symptom of it.
@@ -438,7 +439,13 @@ fn plan_with_stations(
                     }
                     None => Purpose::Display,
                 };
-                plan_one(fi, purpose, &boundaries)
+                // A display face halves its turned sides in the first round only. One halving
+                // takes the node the chord passed (#33085); a fold left after it is one that more
+                // nodes on that side do not mend either, and each further round plans every face of
+                // the edges again: on the reporter's ball screw, 17 faces asking round after round
+                // took the display plan from 0.28 s to 9 s, against 0.46 s with one round.
+                let may_split = shape.is_none() && round == 0;
+                plan_one(fi, purpose, &boundaries, may_split)
             },
         );
         // The new nodes of each edge (curve parameters), in edge order.
@@ -746,7 +753,7 @@ fn plan_with_stations(
                         }),
                         None => Purpose::Display,
                     };
-                    plan_one(fi, purpose, &boundaries)
+                    plan_one(fi, purpose, &boundaries, false)
                 },
             );
             for (&fi, r) in affected.iter().zip(redone) {
@@ -835,6 +842,57 @@ fn plan_with_stations(
         })
         .collect();
     Ok((plan, stats))
+}
+
+/// The boundary sides of display plan `fp` on `s` under a triangle turned over against the
+/// surface: its facet faces away from the surface's normal at its middle, by its winding in
+/// (u, v). Each side between two of its boundary nodes is asked to be halved ([`plan_at`] keeps
+/// only those on an edge); a triangle with fewer than two boundary nodes asks for none.
+#[cfg(test)]
+fn turned_sides(s: &poles::Face, fp: &FacePlan) -> Vec<SplitSide> {
+    let fixed: Vec<Vec3> = fp.fixed.iter().map(|&p| Vec3::from(p)).collect();
+    turned_sides_of(s, &fixed, &fp.uv, &fp.triangles)
+}
+
+/// [`turned_sides`] of a triangulation still being planned: boundary nodes `fixed` (they come
+/// first among the nodes), every node's (u, v) in `uv`, and `triangles`, read in place.
+fn turned_sides_of(s: &poles::Face, fixed: &[Vec3], uv: &[[f64; 2]], triangles: &[[u32; 3]]) -> Vec<SplitSide> {
+    let nb = fixed.len();
+    let at = |i: u32| {
+        fixed.get(i as usize).copied().or_else(|| {
+            let q = uv.get(i as usize)?;
+            s.derivs(q[0], q[1]).map(crate::vec::k3).map(|d| d.0)
+        })
+    };
+    let mut sides: Vec<SplitSide> = Vec::new();
+    for t in triangles {
+        if t.iter().filter(|&&i| (i as usize) < nb).count() < 2 {
+            continue;
+        }
+        let (Some(a), Some(b), Some(c)) = (uv.get(t[0] as usize), uv.get(t[1] as usize), uv.get(t[2] as usize)) else {
+            continue;
+        };
+        let area = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+        let middle = [(a[0] + b[0] + c[0]) / 3.0, (a[1] + b[1] + c[1]) / 3.0];
+        let (Some(pa), Some(pb), Some(pc)) = (at(t[0]), at(t[1]), at(t[2])) else {
+            continue;
+        };
+        let Some((_, su, sv)) = s.derivs(middle[0], middle[1]).map(crate::vec::k3) else {
+            continue;
+        };
+        if (pb - pa).cross(pc - pa).dot(su.cross(sv)) * area >= 0.0 {
+            continue;
+        }
+        for (i, j) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
+            if let (Some(&from), Some(&to)) = (fixed.get(i as usize), fixed.get(j as usize)) {
+                let seen = sides.iter().any(|x| (x.from == from && x.to == to) || (x.from == to && x.to == from));
+                if from != to && !seen {
+                    sides.push(SplitSide { from, to, at: vec![0.5] });
+                }
+            }
+        }
+    }
+    sides
 }
 
 /// The curve parameters on face `f`'s edges where its shaping split boundary sides `sides`:
@@ -1222,8 +1280,9 @@ fn boundary(
         segments: Vec::with_capacity(face.loops.len()),
         reach,
     };
-    // Each vertex's parameters, from the first edge use of the face to start there.
-    let mut at_vertex: HashMap<u32, [f64; 2]> = HashMap::new();
+    // Each vertex's parameters, from the first edge use of the face to start there, then any
+    // other place of the face a later use puts it (the other side of a seam through it).
+    let mut at_vertex: HashMap<u32, Vec<[f64; 2]>> = HashMap::new();
     // The face's vertices placed so far, by cell of a grid as fine as the chord tolerance: the
     // nearness below is never farther than that, so the vertex's own cell and its neighbours hold
     // every candidate (a face of 100,000 vertices is not searched once per vertex).
@@ -1348,14 +1407,19 @@ fn boundary(
             if let (Some(&v), Some(q)) =
                 (edge.vertices.get(usize::from(!oe.forward)), eq.first_mut())
             {
-                match at_vertex.get(&v) {
-                    Some(first) => {
-                        if first
-                            .iter()
-                            .zip(q.iter())
-                            .all(|(f, x)| (f - x).abs() <= 1e-9 * f.abs().max(x.abs()).max(1.0))
-                        {
-                            *q = *first;
+                match at_vertex.get_mut(&v) {
+                    // Agreeing with any earlier pass, not only the first: a vertex on a seam is
+                    // first met on one side of it, and two later passes on the other side
+                    // (a hole's loop touching the seam there) are one point too.
+                    Some(passes) => {
+                        let agrees = |f: &[f64; 2]| {
+                            f.iter()
+                                .zip(q.iter())
+                                .all(|(f, x)| (f - x).abs() <= 1e-9 * f.abs().max(x.abs()).max(1.0))
+                        };
+                        match passes.iter().find(|f| agrees(f)) {
+                            Some(f) => *q = *f,
+                            None => passes.push(*q),
                         }
                     }
                     None => {
@@ -1380,7 +1444,7 @@ fn boundary(
                                     (d <= tv.max(tw).min(rules.tol)).then_some((d, *w))
                                 })
                                 .min_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)))
-                                .and_then(|(_, w)| at_vertex.get(&w).copied())
+                                .and_then(|(_, w)| at_vertex.get(&w).and_then(|passes| passes.first()).copied())
                         });
                         if let Some(mut w) =
                             same.filter(|w| !(0..2).any(|d| pole_along(*w, d) || pole_along(*q, d)))
@@ -1392,7 +1456,7 @@ fn boundary(
                             }
                             *q = w;
                         }
-                        at_vertex.insert(v, *q);
+                        at_vertex.insert(v, vec![*q]);
                         if let Some((p, _)) = vertex_point(v) {
                             placed.entry(key(p)).or_default().push(v);
                         }
@@ -2585,11 +2649,6 @@ fn touch_inverted_cycle(
     best.map(|(_, e, _, snaps)| (e, snaps))
 }
 
-/// Bounded work for the facet angle: a face whose boundary would get more than
-/// [`size::MAX_ANGLE_BOUNDARY`] segments has its curved edges sampled again at twice the angle,
-/// as often as it takes, down to the tolerance alone (a plate with a thousand small holes is
-/// not worth a hundred times the work to draw each hole round). An edge keeps one set of nodes
-/// for both its faces, at the coarser of their levels, so every rim of a crowded face gets the
 /// Segments an edge loop needs to enclose an area in its face's (u, v).
 const MIN_LOOP_SEGMENTS: usize = 3;
 
@@ -2642,7 +2701,19 @@ fn split_thin_loops(b: &brep::Brep, nodes: &mut [edges::Nodes]) -> Vec<(usize, T
     failed
 }
 
-/// same share whatever the order of the faces.
+/// Bounded work for the facet angle: a face whose boundary would get more than
+/// [`size::MAX_ANGLE_BOUNDARY`] segments has the curved edges of its small loops sampled again at
+/// twice the angle, as often as it takes, down to the tolerance alone (a plate with a thousand
+/// small holes is not worth a hundred times the work to draw each hole round). An edge keeps one
+/// set of nodes for both its faces, at the coarser of their levels, so every rim of a crowded face
+/// gets the same share whatever the order of the faces.
+///
+/// Only a loop small next to its face (a hole, at most [`SMALL_LOOP`] of the face's extent) is
+/// relaxed. A loop that spans its face is the face's own outline: coarser chords there cut across
+/// a narrow face, whose triangles then stand on edge (#33085: the strips along an 800 mm ball
+/// screw's thread, each one loop of 62 helix edges, got chords of about 47 degrees whose sag, 0.66
+/// mm, was the strip's width; 9252 display triangles turned against the surface, against 3229
+/// with the outline kept to the angle, nearly all of them slivers under 0.02 mm2).
 fn relax_crowded_faces(
     b: &brep::Brep,
     jobs: &[(usize, f64)],
@@ -2662,6 +2733,7 @@ fn relax_crowded_faces(
             .get(e)
             .is_some_and(|e| !matches!(e.curve, Curve::Line { .. }))
     };
+    let small = small_loop_edges(b, nodes);
     let mut level: Vec<u8> = vec![0; nodes.len()];
     for l in 1..=size::MAX_RELAX {
         let segments = |e: &usize| {
@@ -2673,7 +2745,11 @@ fn relax_crowded_faces(
             .iter()
             .filter(|es| es.iter().map(segments).sum::<usize>() > MAX_ANGLE_BOUNDARY)
             .flatten()
-            .filter(|e| level.get(**e).copied().unwrap_or(0) < l && curved(**e))
+            .filter(|e| {
+                level.get(**e).copied().unwrap_or(0) < l
+                    && curved(**e)
+                    && small.get(**e).copied().unwrap_or(false)
+            })
             .copied()
             .collect();
         crowded.sort_unstable();
@@ -2994,6 +3070,46 @@ impl ChordIndex {
     }
 }
 
+/// The largest share of its face's extent a loop may have and still count as small: a hole,
+/// whose edges [`relax_crowded_faces`] may sample coarser.
+const SMALL_LOOP: f64 = 0.25;
+
+/// Whether each edge lies on a loop at most [`SMALL_LOOP`] of its face's extent, in any face it
+/// bounds: the edges [`relax_crowded_faces`] may relax. Extents are the diagonals of the boxes of
+/// the edges' nodes, taken once, before any edge is relaxed.
+fn small_loop_edges(b: &brep::Brep, nodes: &[edges::Nodes]) -> Vec<bool> {
+    let mut small = vec![false; nodes.len()];
+    for f in &b.faces {
+        let face = extent(nodes, face_edges(f).map(|oe| oe.edge as usize));
+        for l in &f.loops {
+            let Loop::Edges { edges: uses } = l else {
+                continue;
+            };
+            if extent(nodes, uses.iter().map(|u| u.edge as usize)) <= SMALL_LOOP * face {
+                for u in uses {
+                    if let Some(s) = small.get_mut(u.edge as usize) {
+                        *s = true;
+                    }
+                }
+            }
+        }
+    }
+    small
+}
+
+/// The diagonal of the box of the given edges' nodes (0 for none).
+fn extent(nodes: &[edges::Nodes], es: impl Iterator<Item = usize>) -> f64 {
+    let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+    for p in es.filter_map(|e| nodes.get(e)).flat_map(|n| n.points.iter()) {
+        for ((l, h), x) in lo.iter_mut().zip(hi.iter_mut()).zip([p.x, p.y, p.z]) {
+            *l = l.min(x);
+            *h = h.max(x);
+        }
+    }
+    let squared: f64 = lo.iter().zip(&hi).map(|(l, h)| (h - l) * (h - l)).sum();
+    if squared.is_finite() { squared.sqrt() } else { 0.0 }
+}
+
 /// Twice the signed area of a parameter polygon.
 fn area2(uv: &[[f64; 2]]) -> f64 {
     let n = uv.len();
@@ -3235,14 +3351,8 @@ fn holes_beside_outer(dom: &uv::Domain, loops: &mut [seam::Loop]) {
     }
 }
 
-/// One face, planned by [`plan_face`]; a face it refuses because its loops cross in (u, v) is
-/// planned once more leniently (see [`Lenient`]) and named in the stats with the first refusal,
-/// so the defect upstream is still reported. When the lenient fill refuses too, the first
-/// refusal is the error (and [`plan`] leaves the face out, named). `refused`: a face whose
-/// boundary still crosses itself after [`untangle`] (two edges meeting tangentially at a cusp,
-/// whose chords cross however often they are halved), filled leniently straight away with that
-/// reason. On the mesh path ([`Purpose::Mesh`]) nothing is filled leniently: the first refusal
-/// is the error.
+/// [`plan_or_fill_split`] for a face that does not ask to split its sides (the tests' entry).
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn plan_or_fill(
     fi: usize,
@@ -3255,10 +3365,34 @@ fn plan_or_fill(
     refused: Option<&str>,
     purpose: Purpose<'_>,
 ) -> Result<(Planned, PlanStats)> {
+    plan_or_fill_split(fi, kind, s, loops, rules, size, reach, refused, purpose, false)
+}
+
+/// One face, planned by [`plan_face`]; a face it refuses because its loops cross in (u, v) is
+/// planned once more leniently (see [`Lenient`]) and named in the stats with the first refusal,
+/// so the defect upstream is still reported. When the lenient fill refuses too, the first
+/// refusal is the error (and [`plan`] leaves the face out, named). `refused`: a face whose
+/// boundary still crosses itself after [`untangle`] (two edges meeting tangentially at a cusp,
+/// whose chords cross however often they are halved), filled leniently straight away with that
+/// reason. On the mesh path ([`Purpose::Mesh`]) nothing is filled leniently: the first refusal
+/// is the error. `may_split`: as [`plan_face_split`] takes it.
+#[allow(clippy::too_many_arguments)]
+fn plan_or_fill_split(
+    fi: usize,
+    kind: &str,
+    s: &poles::Face,
+    loops: &[seam::Loop],
+    rules: &size::Rules,
+    size: (f64, [f64; 2]),
+    reach: f64,
+    refused: Option<&str>,
+    purpose: Purpose<'_>,
+    may_split: bool,
+) -> Result<(Planned, PlanStats)> {
     let mut stats = PlanStats::default();
     let strict = match refused {
         Some(why) => Err(unsupported(why.to_string())),
-        None => plan_face(
+        None => plan_face_split(
             fi,
             kind,
             s,
@@ -3269,6 +3403,7 @@ fn plan_or_fill(
             &mut stats,
             Lenient::No,
             purpose,
+            may_split,
         ),
     };
     if let Purpose::Mesh(_) = purpose {
@@ -3278,7 +3413,7 @@ fn plan_or_fill(
         Ok(fp) => Ok((fp, stats)),
         Err(first) => {
             let mut stats = PlanStats::default();
-            match plan_face(
+            match plan_face_split(
                 fi,
                 kind,
                 s,
@@ -3289,6 +3424,7 @@ fn plan_or_fill(
                 &mut stats,
                 Lenient::Yes,
                 purpose,
+                may_split,
             ) {
                 Ok(fp) => {
                     stats.lenient.push(RefusedFace {
@@ -3446,7 +3582,46 @@ pub(crate) fn polygons(
                     let mut qa = *q;
                     let mut qb = *q;
                     let exact = s.pole(*q, d, 0.0);
-                    let free = |n: &[f64; 2]| !exact && s.pole(*n, d, 0.0);
+                    let other = 1 - d;
+                    let same_pole_side = |n: &[f64; 2]| {
+                        let cq = comp(q, other);
+                        let cn = comp(n, other);
+                        if !(cq.is_finite() && cn.is_finite()) {
+                            return false;
+                        }
+                        let period = dom
+                            .period
+                            .get(other)
+                            .copied()
+                            .flatten()
+                            .filter(|p| p.is_finite() && *p > 0.0);
+                        let diff = match period {
+                            Some(per) => {
+                                let delta = (cq.rem_euclid(per) - cn.rem_euclid(per)).abs();
+                                delta.min(per - delta)
+                            }
+                            None => (cq - cn).abs(),
+                        };
+                        let span = dom
+                            .range
+                            .get(other)
+                            .copied()
+                            .flatten()
+                            .map(|(lo, hi)| (hi - lo).abs())
+                            .filter(|w| w.is_finite() && *w > 0.0);
+                        let limit = match (span, period) {
+                            (Some(w), Some(per)) => 0.25 * w.min(per),
+                            (Some(w), None) => 0.25 * w,
+                            (None, Some(per)) => 0.25 * per,
+                            (None, None) => return diff == 0.0,
+                        };
+                        diff.is_finite() && diff < limit
+                    };
+                    let free = |n: &[f64; 2]| {
+                        (!exact && s.pole(*n, d, 0.0))
+                            || (!exact && s.pole(*n, d, reach) && same_pole_side(n))
+                            || (exact && s.pole(*n, d, 0.0) && same_pole_side(n))
+                    };
                     if let Some(x) = qa.get_mut(d).filter(|_| !free(&a)) {
                         *x = comp(&a, d);
                     }
@@ -3956,9 +4131,11 @@ fn cap_ring(
 /// (u, v)), and the last copy to the last segment. A run at several points (a stretch of the
 /// boundary within the reach of a collapsed side) is fanned the same way from each point in
 /// turn, each to an even share of the ring's inner nodes, the step from one point to the next
-/// a triangle on the inner node where they meet. `None` where a triangle has no area in (u, v)
-/// or turns against the cap's polygon (the fan would overlap itself), or a run at several points
-/// has a ring with no inner node.
+/// a triangle on the inner node where they meet. `None` where a triangle other than a step between two
+/// copies of one point has no area in (u, v) or turns against the cap's polygon (the fan would
+/// overlap itself), or a run at several points has a ring with no inner node. A step between two
+/// copies of one point (a node within the reach of the pole has two, a step apart in (u, v)) has
+/// no area in 3D and is left out of the plan: its turn in (u, v) is not asked.
 fn cap_fan(
     copies: &[usize],
     ring: &[usize],
@@ -3984,31 +4161,34 @@ fn cap_fan(
             ((g + 1) * inner_last / p).max(1)
         }
     };
-    let mut tris: Vec<[usize; 3]> = Vec::new();
+    // Each triangle, and whether it is the step between two copies of one point (no area in 3D).
+    let mut tris: Vec<([usize; 3], bool)> = Vec::new();
     let mut from = 0;
     for (g, run) in groups.iter().enumerate() {
         let (&first, &last_copy) = (run.first()?, run.last()?);
         let to = end(g);
         for k in from..to {
-            tris.push([first, *ring.get(k)?, *ring.get(k + 1)?]);
+            tris.push(([first, *ring.get(k)?, *ring.get(k + 1)?], false));
         }
         let at = *ring.get(to)?;
         for w in run.windows(2) {
             let (&a, &b) = (w.first()?, w.get(1)?);
-            tris.push([b, a, at]);
+            tris.push(([b, a, at], true));
         }
         if let Some(next) = groups.get(g + 1) {
-            tris.push([*next.first()?, last_copy, at]);
+            tris.push(([*next.first()?, last_copy, at], false));
         }
         from = to;
     }
     let last = *ring.get(inner_last)?;
-    tris.push([cm, last, *ring.get(m)?]);
+    tris.push(([cm, last, *ring.get(m)?], false));
     // Every triangle above runs the way the cap's polygon does (the ring from its start to its
-    // end, then the run back). The cap's polygon is simple, so triangles that all turn its way
-    // and share their sides as a fan does cover it exactly once: a triangle turning the other way
-    // (a run bending toward the ring past what its share of the ring can see) means an overlap,
-    // and the cap is not fanned.
+    // end, then the run back), but the steps between two copies of one point. The cap's polygon
+    // is simple, so triangles that all turn its way and share their sides as a fan does cover it
+    // exactly once: a triangle turning the other way (a run bending toward the ring past what its
+    // share of the ring can see) means an overlap, and the cap is not fanned. A step between two
+    // copies has no area in 3D and is left out of the plan, so where one turns the other way the
+    // overlap is limited to that step, within the reach of the pole.
     let polygon: Vec<usize> = ring
         .iter()
         .copied()
@@ -4026,10 +4206,15 @@ fn cap_fan(
         return None;
     }
     tris.into_iter()
-        .map(|[a, b, c]| {
+        .map(|([a, b, c], step)| {
             let (qa, qb, qc) = (*uv.get(a)?, *uv.get(b)?, *uv.get(c)?);
             let area = (qb[0] - qa[0]) * (qc[1] - qa[1]) - (qb[1] - qa[1]) * (qc[0] - qa[0]);
-            if !(area * whole > 0.0) {
+            // The step between two copies of one point has no area in 3D and is left out of the
+            // plan ([`plan_face`] drops a triangle on two boundary nodes at one point): which way
+            // it turns in (u, v) says nothing of the cap (the two copies of a node within the
+            // reach of the pole are a step apart along the collapsed direction, and may lie
+            // against the ring's side).
+            if !step && !(area * whole > 0.0) {
                 return None;
             }
             Some(if area > 0.0 {
@@ -4115,11 +4300,8 @@ fn mesh_seeds(
     (seeds, whole)
 }
 
-/// One face: boundary loops in 3D (shared edge nodes) to parameters and triangles.
-/// `size`: the face's target side length (mm) and the surface's mean speed along u and v.
-/// `reach`: how near a pole a point is taken as one ([`Boundary::reach`]). `lenient`: the last resort
-/// for a face no method could plan (see [`Lenient`]). `purpose`: on the mesh path every face goes
-/// to constrained Delaunay ([`cdt::mesh`]), however it suits a cheaper layout.
+/// [`plan_face_split`] for a face that does not ask to split its sides (the tests' entry).
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn plan_face(
     fi: usize,
@@ -4132,6 +4314,29 @@ fn plan_face(
     stats: &mut PlanStats,
     lenient: Lenient,
     purpose: Purpose<'_>,
+) -> Result<Planned> {
+    plan_face_split(fi, kind, s, loops, rules, size, reach, stats, lenient, purpose, false)
+}
+
+/// One face: boundary loops in 3D (shared edge nodes) to parameters and triangles.
+/// `size`: the face's target side length (mm) and the surface's mean speed along u and v.
+/// `reach`: how near a pole a point is taken as one ([`Boundary::reach`]). `lenient`: the last resort
+/// for a face no method could plan (see [`Lenient`]). `purpose`: on the mesh path every face goes
+/// to constrained Delaunay ([`cdt::mesh`]), however it suits a cheaper layout. `may_split`: a
+/// display face that may halve its turned boundary sides asks for that before its sag refinement.
+#[allow(clippy::too_many_arguments)]
+fn plan_face_split(
+    fi: usize,
+    kind: &str,
+    s: &poles::Face,
+    loops: &[seam::Loop],
+    rules: &size::Rules,
+    size: (f64, [f64; 2]),
+    reach: f64,
+    stats: &mut PlanStats,
+    lenient: Lenient,
+    purpose: Purpose<'_>,
+    may_split: bool,
 ) -> Result<Planned> {
     let tol = rules.tol;
     let (h, speed) = size;
@@ -4652,6 +4857,17 @@ fn plan_face(
                 Purpose::Mesh(_) => uv::domain(s).period,
             },
         };
+        // A display face that may split its turned sides asks for the split before its sag
+        // refinement: the refinement keeps the boundary and so cannot mend a turned side, and
+        // the plan is thrown away when the face asks (it is planned again with the side's new
+        // node). On the reporter's ball screw (#33085) this skipped a refinement of about
+        // 160 ms on face 340, and the sides asked for, and so the plan, are the same.
+        if may_split {
+            let sides = turned_sides_of(s, &fixed, &all, &triangles);
+            if !sides.is_empty() {
+                return Ok(Planned::Split(sides));
+            }
+        }
         let refinement = sag::refine(s, tol, &poles, &fixed, &mut all, &mut triangles, limits);
         if refinement.capped {
             caps.push(crate::Cap::Refine);
@@ -4700,6 +4916,18 @@ fn plan_face(
                 smallest_angle: smallest,
                 limits,
             });
+        }
+    }
+    // A display triangle turned over on a boundary side: the side's chord passes beyond a node
+    // inside the face (a strip narrower than the chord's sag, #33085), which no flip mends,
+    // since a boundary side has one triangle. The side is halved on its edge, so both faces
+    // take the node, as Ruppert refinement splits a side a point encroaches on. Read in the
+    // chart the triangles were built in, before the wrap below: a triangle across a closed
+    // surface's seam would read turned in wrapped parameters (#34285 review).
+    if may_split {
+        let sides = turned_sides_of(s, &fixed, &all, &triangles);
+        if !sides.is_empty() {
+            return Ok(Planned::Split(sides));
         }
     }
     // Both evaluators take a closed spline's parameters inside its active interval.

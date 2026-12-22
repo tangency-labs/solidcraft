@@ -150,8 +150,14 @@ pub trait Projections: Backend {
     fn near(&self, g: &OutlinePiece, p: Vec2, tol: f64) -> bool;
     /// The pieces, an end within `gap` of an end met before moved onto it.
     fn meet_at_shared_ends(&self, geom: Vec<OutlinePiece>, gap: f64) -> Vec<OutlinePiece>;
+    /// The pieces, each conic that is an arc of a circle as that arc, and arcs of one circle that
+    /// follow each other joined, a whole turn into the circle.
+    fn round_conics(&self, geom: Vec<OutlinePiece>) -> Vec<OutlinePiece>;
     /// The pieces, those that coincide within `tol` drawn once.
     fn drop_coincident(&self, geom: Vec<OutlinePiece>, tol: f64) -> Vec<OutlinePiece>;
+    /// Indexes of the straight pieces whose ends lie strictly inside two different other pieces,
+    /// in order. `None` when nothing is removed.
+    fn interior_line_indexes(&self, geom: &[OutlinePiece], tol: f64) -> Option<Vec<usize>>;
     /// `spline` cut exactly, in order along it, at its interior knot nearest each of `at` within
     /// `tol` times (1 + its size); `None` when none of them cuts it.
     fn split_spline_at(&self, spline: &PlanarSpline, at: &[Vec2], tol: f64) -> Result<Option<Vec<PlanarSpline>>, ProjectionRefused>;

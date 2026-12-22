@@ -3097,6 +3097,14 @@ impl Sphere {
             notify,
         ))?;
 
+        // (not in the fork, #32859) the move set up the generator circle's polar conversion
+        // again from its moved NURB, which re-derives the circle's interval; far from the
+        // origin the points are rounded at the size of their distance from it, and the
+        // interval comes out up to 6e-8 degrees off the sphere's, which stayed as it was.
+        // A move changes no angle: keep the STEP domain aligned with the finalized polar
+        // and generator curves, as the sphere made from a NURB does.
+        self.sync_domain_with_converters();
+
         // all done
         Ok(())
     }
@@ -3947,6 +3955,156 @@ mod tests {
                 valid && failed.is_empty(),
                 "{center:?} r={radius}: {failed:?}"
             );
+        }
+    }
+
+    /// #33610: a unit sphere at the origin against the plane z = 0 bounded to x in [1, 5],
+    /// y in [-5, 5]. The sphere's section is the unit circle in z = 0, which meets the
+    /// bounded plane only where it touches the side x = 1, at (1, 0, 0): one touch point,
+    /// in either order and for the sphere's analytic and NURB forms.
+    #[test]
+    fn sphere_grazing_a_bounded_plane_side_keeps_the_touch_point() {
+        let k = Kernel::default();
+        let sphere = Sphere::new(
+            &k,
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Extent2d::from_bounds(0.0, -90.0, 360.0, 90.0),
+            1.0,
+            SphereOptions::default(),
+        )
+        .expect("sphere");
+        let analytic = Surface::from(sphere.copy());
+        let nurb = match analytic.kind_with_nurb(&k).expect("made nurb") {
+            SurfaceKind::Sphere(s) => {
+                BSplineSurface::from_gw_nurb(s.base().base().gw_nurb().expect("nurb"))
+            }
+            _ => panic!("not a sphere"),
+        };
+        let plane_domain = Extent2d::from_bounds(1.0, -5.0, 5.0, 5.0);
+        let plane = Surface::from(Plane::new(
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            crate::geom::vector2d::Vec2::new(1.0, 1.0),
+            &plane_domain,
+        ));
+        let want = Point3::new(1.0, 0.0, 0.0);
+        let tol = 1e-6;
+        let mut wrong = Vec::new();
+        for (form, sphere) in [("analytic", analytic), ("nurb", Surface::from(nurb))] {
+            let sphere_domain = sphere.natural_uv_domain_with_nurb(&k).expect("domain");
+            for swapped in [false, true] {
+                let (a, da, b, db) = if swapped {
+                    (&plane, &plane_domain, &sphere, &sphere_domain)
+                } else {
+                    (&sphere, &sphere_domain, &plane, &plane_domain)
+                };
+                let (x, status) = a.global_surface_intersect_with_partial(
+                    &k,
+                    da,
+                    b,
+                    db,
+                    [true, true],
+                    Some(crate::geom::tol::approx_tol3d(&k, tol)),
+                    None,
+                );
+                let what = format!("{form} swapped {swapped}");
+                if let Err(e) = status {
+                    wrong.push(format!("{what}: {e:?}"));
+                    continue;
+                }
+                if x.curves_3d.len() != 1 {
+                    wrong.push(format!("{what}: {} curves", x.curves_3d.len()));
+                }
+                for curve in &x.curves_3d {
+                    let ivl = curve.natural_interval();
+                    for t in [ivl.min(), ivl.mid(), ivl.max()] {
+                        let p = curve.evaluate_point(&k, t).expect("point");
+                        if p.distance(want) >= 10.0 * tol {
+                            wrong.push(format!("{what}: a curve through {p:?}"));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// A sphere far from the origin, offset there and then moved, keeps its STEP V interval
+    /// and its generator circle's the same, and passes `SmSurfOfRevolution::Test #2` and
+    /// `SmSphere::Test #1` (#32859). The move recomputes the generator's interval from its
+    /// NURB, whose points are rounded at the size of their distance from the origin; the
+    /// sphere's own interval was left as it was, so the two parted by up to 6e-8 degrees
+    /// against the tests' 9e-11.
+    #[test]
+    fn a_far_sphere_offset_and_moved_keeps_its_generator_interval() {
+        use crate::geom::assert_array::{AssertArray, ObjectKey};
+
+        let k = Kernel::default();
+        let center = Point3::new(100_000.0, -200_000.0, 50_000.0);
+        let placement =
+            Axis2Placement::new(center, Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0));
+        // the lower half of a ball's skin, recognized from its NURB as a revolve's is
+        let mut half = Sphere::create_canonical(&k, &placement, 0.2).expect("sphere");
+        let pole = half
+            .convert_uv_from_step_to_nurbs(&k, Point2::new(0.0, -90.0))
+            .unwrap();
+        let rim = half
+            .convert_uv_from_step_to_nurbs(&k, Point2::new(360.0, 0.0))
+            .unwrap();
+        let lower = Extent2d::from_bounds(
+            pole.x.min(rim.x),
+            pole.y.min(rim.y),
+            pole.x.max(rim.x),
+            pole.y.max(rim.y),
+        );
+        half.trim_with_domain(&k, &lower).expect("trim");
+        let nurbs = BSplineSurface::from_gw_nurb(half.base().base().gw_nurb().unwrap());
+        let ball = Sphere::is_nurb_surface_sphere(&k, &nurbs, 1.0)
+            .unwrap()
+            .expect("a sphere");
+        let offset = ball
+            .create_offset_surface(&k, 0.03, 1e-6)
+            .expect("offset")
+            .expect("an offset sphere");
+        let mut moves = Vec::new();
+        let mut back = Axis2Placement::IDENTITY;
+        back.translate(Vec3::new(-100_000.0, 200_000.0, -50_000.0));
+        moves.push(back);
+        let mut turn = Axis2Placement::IDENTITY;
+        turn.rotate_about_axis_at_point(0.5, center, Vec3::new(0.0, 0.0, 1.0));
+        moves.push(turn);
+        let mut along = Axis2Placement::IDENTITY;
+        along.translate(Vec3::new(0.125, -0.25, 0.375));
+        moves.push(along);
+        for (i, mv) in moves.iter().enumerate() {
+            let mut surface = Surface::from(offset.clone());
+            surface.transform(&k, mv, None).expect("move");
+            let SurfaceKind::Sphere(moved) = surface.kind() else {
+                panic!("move {i}: still a sphere");
+            };
+            let Some(CurveKind::Ellipse(gen_circle)) = moved.base().gen_curve().map(Curve::kind)
+            else {
+                panic!("move {i}: generator circle");
+            };
+            assert_eq!(
+                moved.step_uv_domain().v_interval(),
+                gen_circle.step_interval(),
+                "move {i}"
+            );
+            // (the control net's own tests are not this case's: only the parameterization)
+            let mut reports = AssertArray::new();
+            let _ = surface
+                .assert_valid(&k, Some(&mut reports), 2, ObjectKey(1))
+                .unwrap();
+            let failed: Vec<_> = reports
+                .reports()
+                .iter()
+                .filter(|r| !r.ok && r.name == "Parameterization")
+                .collect();
+            assert!(failed.is_empty(), "move {i}: {failed:?}");
         }
     }
 }
