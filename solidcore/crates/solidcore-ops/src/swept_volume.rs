@@ -40,7 +40,7 @@ const ACROSS_ITSELF: &str =
 
 /// Why a swept volume put together from its parts is refused.
 const NOT_JOINED: &str =
-    "swept volume: what the tool's faces pass through could not be joined into one solid; a different distance or angle, or the tool moved a little, may build";
+    "swept volume: what the tool's faces pass through could not be joined into one solid; try a longer move or a larger angle, or turn the tool a little";
 
 /// No reach: for asking only what kind of characteristic a surface has.
 const NO_REACH: Reach<'static> = Reach {
@@ -82,8 +82,20 @@ pub fn swept_volume(body: &Body, motion: &Motion) -> Result<Body> {
         (e @ (Error::Cancelled | Error::OutOfFuel { .. }), _) => e,
         (Error::Unsupported(why), _) if why.starts_with("swept volume") => Error::Unsupported(why),
         (_, Some(r)) => refused(r),
+        (e, None) if unjoined(&e) => Error::Unsupported(NOT_JOINED),
         (e, None) => e,
     })
+}
+
+/// Whether `e` says the parts of a sweep did not join into one solid: the kernel failed on them,
+/// what it made is no solid, or it lost a part ([`NOT_JOINED`]). The other refusals name what a
+/// face or the motion is.
+fn unjoined(e: &Error) -> bool {
+    match e {
+        Error::Unsupported(why) => *why == NOT_JOINED,
+        Error::NotSolid | Error::NotSolidBecause(_) | Error::Empty => true,
+        e => e.is_generic_kernel_failure(),
+    }
 }
 
 /// [`swept_volume`] of the body cut at its characteristics, under the checked `motion`.
@@ -1319,6 +1331,8 @@ pub fn swept_volume_along_curve(body: &Body, path: &[crate::sweep::Curve]) -> Re
     match along_curve_at_once(body, path) {
         Err(e @ Error::Unsupported(_)) => match along_one_line(body, path) {
             Err(stop) if stops(&stop) => Err(stop),
+            // it is a slide the kernel takes, and what may build instead is another length
+            Err(lost) if unjoined(&lost) => Err(lost),
             Ok(Some(swept)) => Ok(swept),
             Ok(None) | Err(_) => Err(e),
         },

@@ -2175,7 +2175,7 @@ fn a_torus_carried_along_a_line_keeps_its_holes_track() {
     ] {
         let v = match along(big, r, by) {
             Ok(body) => body.volume(1e-10).unwrap(),
-            Err(e) if e.contains("bore") || e.contains("ramp") => {
+            Err(e) if e.contains("bore") || e.contains("ramp") || e.contains("joined") => {
                 refused += 1;
                 continue;
             }
@@ -2349,41 +2349,16 @@ fn convex_tools_carried_along_a_line() {
     }
 }
 
-/// A mill whose round is drawn through a middle point typed to six digits, carried along a line
-/// and round a quarter bend. The arc ends 7.5e-7 rad past straight down, a pit 3e-13 deep: no
-/// bore. Its half section is `15 - (1 - π/4)`, so the track is twice that times the path's
-/// `20 + 4π` (Pappus: the section is symmetric about the path), and the mill itself
-/// `45π - 2π (5/2 - π/2 - 1/3)`: 1100.6412 in all.
+/// A mill whose round is drawn through a middle point typed to five or six digits, carried along
+/// a line, and along it and round a quarter bend. The round ends about 1e-5 rad or less past
+/// straight down, a pit of 1e-10 at most: no bore. The mill's half section is `15 - (1 - π/4)`, so
+/// its track is twice that times the path's length (Pappus: the section is symmetric about the
+/// path), and the mill itself `45π - 2π (5/2 - π/2 - 1/3)`: 729.0436 along the 20 long line,
+/// 1100.6412 with the bend's `4π`. The typing moves the round, and the volume in its seventh digit.
 #[test]
 #[allow(clippy::disallowed_methods)] // the profile drawn as a sketch does, not ops drawing it
 fn a_mill_drawn_through_a_typed_point_goes_round_a_bend() {
-    // the circle through (2, 0), the typed point and (3, 1), by its centre
-    let (p, q, m) = ([2.0, 0.0], [3.0, 1.0], [2.707_107, 0.292_893]);
-    let square = |a: [f64; 2]| a[0] * a[0] + a[1] * a[1];
-    let twice = 2.0 * (p[0] * (q[1] - m[1]) + q[0] * (m[1] - p[1]) + m[0] * (p[1] - q[1]));
-    let x =
-        (square(p) * (q[1] - m[1]) + square(q) * (m[1] - p[1]) + square(m) * (p[1] - q[1])) / twice;
-    let z =
-        (square(p) * (m[0] - q[0]) + square(q) * (p[0] - m[0]) + square(m) * (q[0] - p[0])) / twice;
-    let radius = det::sqrt(square([p[0] - x, p[1] - z]));
-    let turn = det::atan2(q[1] - z, q[0] - x) - det::atan2(p[1] - z, p[0] - x);
     let line = |start: [f64; 3], end: [f64; 3]| Curve::Line { start, end };
-    let round = Curve::Arc {
-        center: [x, 0.0, z],
-        axis: [0.0, -1.0, 0.0],
-        reference: [(p[0] - x) / radius, 0.0, (p[1] - z) / radius],
-        radius,
-        start: 0.0,
-        end: turn,
-    };
-    let profile = [
-        line([0.0; 3], [2.0, 0.0, 0.0]),
-        round,
-        line([3.0, 0.0, 1.0], [3.0, 0.0, 5.0]),
-        line([3.0, 0.0, 5.0], [0.0, 0.0, 5.0]),
-        line([0.0, 0.0, 5.0], [0.0; 3]),
-    ];
-    let mill = revolve(&profile, [0.0; 3], [0.0, 0.0, 1.0], TAU, true).unwrap();
     let path = [
         line([0.0; 3], [20.0, 0.0, 0.0]),
         Curve::Arc {
@@ -2395,16 +2370,45 @@ fn a_mill_drawn_through_a_typed_point_goes_round_a_bend() {
             end: FRAC_PI_2,
         },
     ];
-    let volume =
-        (28.0 + PI / 2.0) * (20.0 + 4.0 * PI) + 45.0 * PI - 2.0 * PI * (2.5 - PI / 2.0 - 1.0 / 3.0);
-    let v = swept_volume_along_curve(&mill, &path)
-        .unwrap()
-        .volume(1e-10)
-        .unwrap();
-    assert!(
-        (v - volume).abs() <= 1e-6 * volume,
-        "{v}, expected {volume}"
-    );
+    let square = |a: [f64; 2]| a[0] * a[0] + a[1] * a[1];
+    let (p, q) = ([2.0, 0.0], [3.0, 1.0]);
+    for m in [[2.707_11, 0.292_89], [2.707_107, 0.292_893]] {
+        // the circle through p, the typed point and q, by its centre
+        let twice = 2.0 * (p[0] * (q[1] - m[1]) + q[0] * (m[1] - p[1]) + m[0] * (p[1] - q[1]));
+        let x = (square(p) * (q[1] - m[1]) + square(q) * (m[1] - p[1]) + square(m) * (p[1] - q[1]))
+            / twice;
+        let z = (square(p) * (m[0] - q[0]) + square(q) * (p[0] - m[0]) + square(m) * (q[0] - p[0]))
+            / twice;
+        let radius = det::sqrt(square([p[0] - x, p[1] - z]));
+        let round = Curve::Arc {
+            center: [x, 0.0, z],
+            axis: [0.0, -1.0, 0.0],
+            reference: [(p[0] - x) / radius, 0.0, (p[1] - z) / radius],
+            radius,
+            start: 0.0,
+            end: det::atan2(q[1] - z, q[0] - x) - det::atan2(p[1] - z, p[0] - x),
+        };
+        let profile = [
+            line([0.0; 3], [2.0, 0.0, 0.0]),
+            round,
+            line([3.0, 0.0, 1.0], [3.0, 0.0, 5.0]),
+            line([3.0, 0.0, 5.0], [0.0, 0.0, 5.0]),
+            line([0.0, 0.0, 5.0], [0.0; 3]),
+        ];
+        let mill = revolve(&profile, [0.0; 3], [0.0, 0.0, 1.0], TAU, true).unwrap();
+        for (spans, length) in [(1, 20.0), (2, 20.0 + 4.0 * PI)] {
+            let volume =
+                (28.0 + PI / 2.0) * length + 45.0 * PI - 2.0 * PI * (2.5 - PI / 2.0 - 1.0 / 3.0);
+            let v = swept_volume_along_curve(&mill, &path[..spans])
+                .unwrap()
+                .volume(1e-10)
+                .unwrap();
+            assert!(
+                (v - volume).abs() <= 1e-6 * volume,
+                "{m:?}, {spans} spans: {v}, expected {volume}"
+            );
+        }
+    }
 }
 
 /// Tools with a hole, a hollow or a notch the move covers only in part: every one builds, and the
