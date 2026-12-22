@@ -1679,9 +1679,11 @@ fn sides_wholly_off(
     }))
 }
 
-/// Clears `wholly_off[rail]` when a straight filleted edge's rail actually enters its own
-/// face past an end vertex along the edge's line continuation (e.g. a concave fillet ending
-/// on curved or oblique side edges whose rail span lies strictly past an end of `ivl`).
+/// Clears `wholly_off[rail]` for sharp-edge rollover candidates (`onto[rail] == true`, i.e.
+/// concave rounds whose far edge is sharp) when a straight filleted edge's rail actually enters
+/// its own face past an end vertex along the edge's line continuation (e.g. a concave fillet
+/// ending on curved or oblique side edges whose rail span lies strictly past an end of `ivl`).
+/// Smooth-edge rollovers (`!onto[rail]`) are never touched.
 ///
 /// Probing stops at half of `trace_reach_along` (`max_along + 0.5 * radius`) so it covers
 /// the side edges' actual backward excursion without overshooting into unrelated parts of a
@@ -1705,7 +1707,8 @@ fn clear_rails_entering_face_past_ends(
     wholly_off: &mut [bool; 2],
 ) -> Result<()> {
     const EXT_SAMPLES: u32 = SAMPLES * 2;
-    if wholly_off.iter().all(|&w| !w) {
+    let has_onto_off = |wo: &[bool; 2]| onto.iter().zip(wo.iter()).any(|(&o, &w)| o && w);
+    if !has_onto_off(wholly_off) {
         return Ok(());
     }
     if solver.base().trace_reach_along <= 0.0 && k.fixes.fillet_trace_reaches_rails {
@@ -1734,7 +1737,7 @@ fn clear_rails_entering_face_past_ends(
     let past = read_past(solver, inputs, onto)?;
     let probe_reach = 0.5 * reach_along;
     for (backward, seed) in [(true, first_section), (false, last_section)] {
-        if wholly_off.iter().all(|&w| !w) {
+        if !has_onto_off(wholly_off) {
             break;
         }
         let mut prev_ext = seed.cloned();
@@ -1763,12 +1766,8 @@ fn clear_rails_entering_face_past_ends(
                 break;
             }
             for (rail, (off_face, &face)) in wholly_off.iter_mut().zip(&inputs.faces).enumerate() {
-                if *off_face {
-                    let on: &mut Brep = if onto.get(rail) == Some(&true) {
-                        copy_of(copy, target)?
-                    } else {
-                        &mut *target
-                    };
+                if *off_face && onto.get(rail) == Some(&true) {
+                    let on = copy_of(copy, target)?;
                     let cl = classify(k, on, face, section.uv_pos(side_of(rail)), tolerance)?;
                     if !off(cl) {
                         *off_face = false;
@@ -1776,7 +1775,7 @@ fn clear_rails_entering_face_past_ends(
                 }
             }
             prev_ext = Some(section);
-            if wholly_off.iter().all(|&w| !w) {
+            if !has_onto_off(wholly_off) {
                 break;
             }
         }

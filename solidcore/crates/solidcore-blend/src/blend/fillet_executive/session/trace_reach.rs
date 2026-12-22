@@ -22,12 +22,15 @@
 //! loop (7 and 65 fixed samples).
 
 use crate::blend::fillet_executive::session::SolverObject;
+use crate::blend::fillet_solver::p1::test_manifold_tangent_rollover;
+use crate::blend::fillet_solver::p5::{edge_bounds_material, is_concave_edge};
 use crate::blend::round_room::RoundRefusal;
 use crate::curve::curve::{Curve, CurveKind};
 use crate::error::blend::BlendFailure;
 use crate::error::{EntityRef, Failure, Result, SolidError, SM_ERR_NULL_POINTER};
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
+use crate::geom::tol::ANG_TOL_RAD;
 use crate::geom::vector2d::Point2;
 use crate::kernel::Kernel;
 use crate::math::det;
@@ -254,9 +257,8 @@ fn curved_side_back_reach(
 
 /// How far past an end vertex a rail can project along `edge_id` when a straight
 /// side edge of one of `edge_id`'s faces leaves that vertex obliquely backward
-/// (past the end of `edge_id` at an obtuse interior corner) or a curved side edge
-/// bends backward past the end within `d_rail` of the blended edge's tangent line.
-/// Returns `0.0` when neither end has such a side edge, or when the filleted edge is closed.
+/// (past the end of `edge_id` at an obtuse interior corner). Returns `0.0` when
+/// neither end has such a side edge, or when the filleted edge is closed.
 fn oblique_end_reach(
     k: &Kernel,
     target: &Brep,
@@ -298,6 +300,81 @@ fn oblique_end_reach(
             let Some(t_side) = leaving_tangent(k, target, side, v)? else {
                 continue;
             };
+            let cos_back = t_side.dot(-t_fil);
+            let sin_theta = t_side.cross(t_fil).length();
+            if cos_back > 0.0 && sin_theta > EFF_ZERO_RAD {
+                // The cotangent gives the run along a straight side. Curved sides
+                // can turn away from their tangent, so their trims are intersected
+                // as curves in the rail solve.
+                let Some(side_curve) = edge::curve(target, side)? else {
+                    continue;
+                };
+                let (Some(a), Some(b)) = edge::start_end_vertices(target, side)? else {
+                    continue;
+                };
+                let chord = vertex::point(target, a)?.distance(vertex::point(target, b)?);
+                if !straight_side(side_curve, chord) {
+                    continue;
+                }
+                let proj = d_rail * (cos_back / smos_max(sin_theta, MIN_SLOPE_SIN));
+                if proj.is_finite() {
+                    max_along = smos_max(max_along, proj);
+                }
+            }
+        }
+    }
+    Ok(if max_along > 0.0 {
+        2.0 * max_along + radius
+    } else {
+        0.0
+    })
+}
+
+/// How far past an end vertex a rail can project along a straight concave `edge_id` when a
+/// sharp curved side edge of one of its faces (e.g. a circular bore or barrel rim) bends
+/// backward past the end within `d_rail` of the blended edge's line. Returns `0.0` for
+/// convex, curved, or closed filleted edges, and skips smooth tangent side edges.
+fn curved_concave_end_reach(
+    k: &Kernel,
+    target: &mut Brep,
+    edge_id: EdgeId,
+    fil_curve: &Curve,
+    edge_faces: [Option<FaceId>; 2],
+    d_rail: f64,
+    radius: f64,
+) -> Result<f64> {
+    if edge::is_closed(target, edge_id)? {
+        return Ok(0.0);
+    }
+    let (Some(start_v), Some(end_v)) = edge::start_end_vertices(target, edge_id)? else {
+        return Ok(0.0);
+    };
+    if start_v == end_v {
+        return Ok(0.0);
+    }
+    let fil_chord = vertex::point(target, start_v)?.distance(vertex::point(target, end_v)?);
+    if !straight_side(fil_curve, fil_chord)
+        || !edge_bounds_material(target, edge_id)?
+        || !is_concave_edge(k, target, edge_id)?
+    {
+        return Ok(0.0);
+    }
+    let [face0, face1] = edge_faces;
+    let mut max_along = 0.0_f64;
+    for v in [start_v, end_v] {
+        let Some(t_fil) = leaving_tangent(k, target, edge_id, v)? else {
+            continue;
+        };
+        for side in vertex::edges(target, v, None)? {
+            k.check_cancelled(OP)?;
+            if side == edge_id || edge::is_closed(target, side)? {
+                continue;
+            }
+            let shares_face = edge::is_connected_to_face(target, side, face0)?
+                || edge::is_connected_to_face(target, side, face1)?;
+            if !shares_face {
+                continue;
+            }
             let Some(side_curve) = edge::curve(target, side)? else {
                 continue;
             };
@@ -306,15 +383,14 @@ fn oblique_end_reach(
             };
             let chord = vertex::point(target, a)?.distance(vertex::point(target, b)?);
             if straight_side(side_curve, chord) {
-                let cos_back = t_side.dot(-t_fil);
-                let sin_theta = t_side.cross(t_fil).length();
-                if cos_back > 0.0 && sin_theta > EFF_ZERO_RAD {
-                    let proj = d_rail * (cos_back / smos_max(sin_theta, MIN_SLOPE_SIN));
-                    if proj.is_finite() {
-                        max_along = smos_max(max_along, proj);
-                    }
-                }
-            } else {
+                continue;
+            }
+            let sharp_side = match test_manifold_tangent_rollover(k, target, side, ANG_TOL_RAD) {
+                Ok((tangent, _)) => !tangent,
+                Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                Err(_) => false,
+            };
+            if sharp_side {
                 let back = curved_side_back_reach(k, target, v, t_fil, side, d_rail)?;
                 if back > 0.0 {
                     max_along = smos_max(max_along, back);
@@ -455,14 +531,11 @@ pub(crate) fn extend_trace_to_its_rails(
             None => None,
         },
     ];
-    let along_reach = oblique_end_reach(
-        k,
-        target,
-        edge_id,
-        edge_faces,
-        radius / det::tan(angle / 2.0),
-        radius,
-    )?;
+    let d_rail = radius / det::tan(angle / 2.0);
+    let along_reach = smos_max(
+        oblique_end_reach(k, target, edge_id, edge_faces, d_rail, radius)?,
+        curved_concave_end_reach(k, target, edge_id, &curve, edge_faces, d_rail, radius)?,
+    );
 
     // Each base surface's parameter directions that run across or along the edge (by the
     // edge's direction on it in 3D proportions), and whether the default reaches.
