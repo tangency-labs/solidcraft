@@ -6897,6 +6897,33 @@ mod tests {
         );
     }
 
+    /// A vertex whose tolerance is twice its farthest edge end's gap to the last bit, as the merge
+    /// leaves it, passes the check after the cover whichever way the gap was rounded; one whose
+    /// gap is really wider keeps its tolerance (tangency-labs/solidcraft#36673).
+    #[test]
+    fn a_vertex_gap_past_its_tolerance_by_rounding_is_covered() {
+        let mut k = Kernel::default();
+        let mut b = create_box(&mut k, Point3::ZERO, 2.0, 2.0, 2.0).unwrap();
+        let v = b.vertices().ids().next().unwrap();
+        b.vertex_mut(v).unwrap().point.x += 6.5e-5;
+        let gap = p9::farthest_end_gap(&k, &b, v).unwrap();
+        assert!((gap - 6.5e-5).abs() < 1e-12, "{gap:e}");
+        for (tolerance, covered) in [
+            (2.0 * gap, false),
+            (2.0 * gap * (1.0 - f64::EPSILON), true),
+            (1.99 * gap, false),
+        ] {
+            b.vertex_mut(v).unwrap().tolerance = tolerance;
+            cover_remeasured_gaps(&k, &mut b).unwrap();
+            let now = b.vertex(v).unwrap().tolerance;
+            assert_eq!(now > tolerance, covered, "{tolerance:e} became {now:e}");
+            assert!(
+                !covered || (gap < now / 2.0 && now < 2.0001 * gap),
+                "{now:e}"
+            );
+        }
+    }
+
     /// A sound result never has its input measured: a 2 x 2 x 2 box passes the gate as the
     /// body built, and the input's copy is never checked (its standing stays unmeasured, the
     /// copy kept), so a face edit that builds runs one whole-body check, not two. The input is
