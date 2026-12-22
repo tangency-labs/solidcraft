@@ -704,7 +704,8 @@ mod tests {
 
     /// A support that reaches past the normals keeps the pipe and the edge and runs past each
     /// normal by a quarter of what the fan lacks to a half turn: over a right angle, 22.5
-    /// degrees on each side, about a line, a circle and an ellipse arc alike.
+    /// degrees on each side, about a line, a circle and an ellipse arc alike (the arc's first
+    /// normal is the one square to it all along, which the sweep is kept upright by).
     #[test]
     fn a_support_past_the_normals_runs_over_both_bounds() {
         let k = k();
@@ -733,7 +734,7 @@ mod tests {
             (
                 &ellipse,
                 Extent1d::from_min_max(0.0, 90.0),
-                [Vec3::X, Vec3::Z],
+                [Vec3::Z, Vec3::X],
             ),
         ] {
             let at = ivl.min();
