@@ -38,6 +38,11 @@ pub(crate) mod living_hinge {
     mod tests;
 }
 #[path = "."]
+pub(crate) mod solid_sweep {
+    #[path = "solid_sweep_tests.rs"]
+    mod tests;
+}
+#[path = "."]
 pub(crate) mod component {
     #[path = "."]
     pub(crate) mod drag {

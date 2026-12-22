@@ -198,9 +198,10 @@ pub fn create_skin_primitive(
 ///
 /// # Errors
 ///
-/// Those of [`create_skin_primitive`]; for a square end, `InvalidInput` for profiles that
-/// are not closed planar loops, a weight that is not a number above 0, and an end whose
-/// neighbouring profile's centre lies in its plane (no side to leave to).
+/// Those of [`create_skin_primitive`]; for a square end, `InvalidInput` for an end profile or
+/// its neighbour that does not span a unique plane (non-planar curves or straight lines), a
+/// weight that is not a number above 0, and an end whose neighbouring profile's centre lies in
+/// its plane (no side to leave to).
 ///
 /// `starts` says where each closed profile starts ([`SkinStarts`]). With `starts.matched` the
 /// profiles come matched and started alike

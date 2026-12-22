@@ -1,0 +1,26 @@
+# SolidCraft: gerber_parser 0.5.0 from crates.io, vendored (vendor/README.md). Without lazy-regex
+# and strum (src/parser.rs, src/macros.rs), and on the vendored gerber-types; the examples, the
+# playground binary and the tests that read upstream's reference files (not in the crate) are
+# left out.
+[package]
+name = "gerber_parser"
+version = "0.5.0"
+documentation = "https://docs.rs/gerber-parser"
+repository = "https://github.com/MakerPnP/gerber-parser"
+homepage = "https://github.com/MakerPnP/gerber-parser"
+license = "MIT OR Apache-2.0"
+authors = [
+    "Nemo Andrea <nemoandrea@outlook.com>",
+    "Dominic Clifton <me@dominicclifton.name>"
+]
+description = "A gerber parser for the gerber-types crate"
+readme = "README.md"
+edition = "2018"
+publish = false
+
+[dependencies]
+gerber-types = { path = "../gerber-types" }
+thiserror = "2.0.12"
+anyhow = "1.0.98"
+regex = "1.11.1"
+log = "0.4.27"
