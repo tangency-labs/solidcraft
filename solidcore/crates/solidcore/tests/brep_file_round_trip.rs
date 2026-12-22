@@ -294,6 +294,30 @@ fn crossing_creases_rotated_shallow_union() {
                     if !props.is_some_and(|(v, _)| (v - expected_volume).abs() < 1e-5) {
                         failures.push(format!("depth={depth} angle={angle}: properties={props:?}"));
                     }
+                    // The volume rounds to 3000 at every depth, so it cannot show the crossing.
+                    // The creases cross at (5, 10, 10), turned with the operands about
+                    // (5, 5): their four crossings of the other body's faces are depth and
+                    // sqrt(2)*depth from there. The union keeps a vertex for them, and every
+                    // vertex near lies within that reach and the two tolerances.
+                    let (x, y) = match angle {
+                        90.0 => (0.0, 5.0),
+                        180.0 => (5.0, 0.0),
+                        270.0 => (10.0, 5.0),
+                        _ => (5.0, 10.0),
+                    };
+                    let cross = Point3::new(x, y, 10.0);
+                    let near: Vec<f64> = bl::vertices(&u, None)
+                        .unwrap()
+                        .iter()
+                        .map(|v| (u.vertex(*v).unwrap().point - cross).length())
+                        .filter(|d| *d < 1e-3)
+                        .collect();
+                    let reach = 2.0_f64.sqrt() * depth + 2e-5;
+                    if near.is_empty() || near.iter().any(|d| *d > reach) {
+                        failures.push(format!(
+                            "depth={depth} angle={angle}: vertices {near:?} from the crossing"
+                        ));
+                    }
                 }
             }
         }
