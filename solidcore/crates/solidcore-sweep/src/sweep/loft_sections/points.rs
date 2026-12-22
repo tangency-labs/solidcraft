@@ -215,7 +215,7 @@ pub(super) fn nearest_on_curve(c: &NCurve, p: Vec3) -> Option<(f64, f64)> {
         }
     }
     let (i, _) = best?;
-    let at = |i: usize| samples.get(i).or(samples.last()).copied();
+    let at = |i: usize| samples.get(i.min(samples.len().saturating_sub(1))).copied();
     let (mut lo, mut hi) = (at(i.saturating_sub(1))?, at(i + 1)?);
     let g = 0.5 * (5f64.sqrt() - 1.0);
     for _ in 0..80 {
