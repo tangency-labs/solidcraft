@@ -31,7 +31,8 @@ struct Leaving {
     at: Vec3,
     /// The unit direction the extension leaves the edge in there.
     direction: Vec3,
-    /// The surface of the edge's face.
+    /// The surface of the edge's face by its own form (a cylinder, though the face's parameters
+    /// may be on a spline of it), or that spline where it has no other to evaluate.
     surface: ExactSurface,
 }
 
@@ -141,7 +142,7 @@ fn leaving(r: &brep::Brep, body: &Body, (e, f): (usize, usize), t: f64, mode: Ex
     let direction = surface.leaving_direction(at, tangent, ruling).ok_or_else(|| {
         KernelError::Invalid("the face has no normal, or the picked edge no direction, where the edge is nearest the point: not supported yet".into())
     })?;
-    Ok(Leaving { at, direction, surface })
+    Ok(Leaving { at, direction, surface: ExactSurface::new(&face.surface).unwrap_or(surface) })
 }
 
 #[cfg(test)]
