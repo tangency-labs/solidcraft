@@ -264,6 +264,7 @@ mod sweep_api;
 mod sweep_path;
 #[cfg(test)]
 mod sweep_rails_tests;
+mod swept_face;
 mod swept_volume;
 pub use foot_blend::foot_blend_body;
 mod text;
