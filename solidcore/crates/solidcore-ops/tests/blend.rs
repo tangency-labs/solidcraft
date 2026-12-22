@@ -33410,7 +33410,11 @@ fn a_chamfer_running_under_a_round_wall_past_its_straight_edge_builds() {
             &[],
             Corners::Filled,
         )
-        .unwrap_or_else(|e| panic!("{straight} {d}: {e}"));
+        .unwrap_or_else(|e| {
+            // the typed refusal drops the kernel's reason: keep it in the failure's text
+            let detail = solidcore_ops::session::take_failure_detail();
+            panic!("{straight} {d}: {e}; kernel: {detail:?}")
+        });
         let report = body.check(CheckLevel::All).unwrap();
         assert!(report.is_valid(), "{straight} {d}: {}", report.text);
         assert_eq!(body.solid_count().unwrap(), 1, "{straight} {d}");
