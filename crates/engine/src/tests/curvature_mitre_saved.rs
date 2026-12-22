@@ -117,3 +117,36 @@ fn curvature_rounds_that_meet_refused_by_0_69_0_build_when_opened() {
     rounded_right(&mut opened, rounded_bar(135.0, 2.0));
     assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
 }
+
+/// Two blocks 40 wide, each with a post on it whose front turns at x = 0 (by 1 and by 45 degrees)
+/// and whose walls are drafted 5 degrees. 0.69.0 rounded the first post's foot 2
+/// curvature-continuously and saved it; the second's it refused ("not a closed solid"). Since
+/// #36224 drafted walls' rounds are mitred section by section too. Opened, the first rebuilds as
+/// the same solid with nothing said, and the second's foot rounds: each part is its own mirror
+/// image, so its two rounds have one area.
+#[test]
+fn curvature_rounds_of_drafted_walls_saved_by_0_69_0_reopen_and_the_refused_ones_build() {
+    let volumes = |s: &mut Session| -> Vec<f64> {
+        let m = run(s, "inspect.measure", json!({}));
+        m["bodies"].as_array().unwrap().iter().map(|b| b["volume_mm3"].as_f64().unwrap()).collect()
+    };
+    let rounds = |s: &mut Session, body: &str| -> Vec<f64> {
+        let m = run(s, "model.faces", json!({"body": body}));
+        let curved = m["faces"].as_array().unwrap().iter().filter(|f| f["surface_type"] != "plane");
+        curved.map(|f| f["area"].as_f64().unwrap()).collect()
+    };
+    let mut opened = open("curvature-rounds-drafted-0.69.0.sc");
+    let saved = volumes(&mut opened);
+    let said = opened.settle_recheck(true);
+    assert!(said.is_empty() && !opened.is_dirty(), "{said:?}");
+    for (was, now) in saved.iter().zip(volumes(&mut opened)) {
+        assert!((was - now).abs() < 1e-5, "{was} saved, {now} rebuilt");
+    }
+    let foot = 10.0 * 22.5f64.to_radians().det_tan();
+    run(&mut opened, "solid.fillet", json!({"edges": [[50, -foot, 0], [70, -foot, 0]], "radius": 2, "type": "curvature", "body": "Sharp"}));
+    for body in ["Wide", "Sharp"] {
+        let areas = rounds(&mut opened, body);
+        assert!(areas.len() == 2 && (areas[0] - areas[1]).abs() < 1e-5, "{body}: {areas:?}");
+    }
+    assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
+}
