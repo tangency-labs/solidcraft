@@ -3995,6 +3995,11 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                 let key = crate::keymap::key_name(k, mods);
                 if !crate::keymap::commands_for(app, &key).is_empty() {
                     ran.push(index);
+                    // A command on Tab or Shift+Tab takes the key: the keyboard focus stays
+                    // where it is, so the next press reaches the command too.
+                    if k == Key::Tab {
+                        ctx.memory_mut(|memory| memory.move_focus(egui::FocusDirection::None));
+                    }
                 }
                 crate::keymap::press(app, &key, repeat);
             }

@@ -3546,6 +3546,12 @@ impl SolveApp {
             viewport::show_hidden_under_cursor(self);
             return;
         }
+        // Its counterpart: started by its key or from command search, it hides the shown body
+        // under the cursor.
+        if id == "browser.hide_at" {
+            viewport::hide_under_cursor(self);
+            return;
+        }
         // Dialog OK runs OK in the open dialog and starts nothing (#17416).
         if id == "ui.dialog_ok" {
             dialogs::confirm(self);
@@ -7670,6 +7676,7 @@ mod test_support;
 /// `start`.
 const STARTED_WITH_VALUES: &[&str] = &[
     "body.print_face",
+    "browser.hide_at",
     "browser.opacity",
     "browser.show_hidden_at",
     "browser.visibility",

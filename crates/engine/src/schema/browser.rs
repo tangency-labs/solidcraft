@@ -1400,6 +1400,26 @@ pub struct ShownHiddenBody {
     pub point: [f64; 3],
 }
 
+/// `browser.hide_at`: a ray in world space, as the view casts it under the cursor. The app fills
+/// it in when the command is started by its key or from command search.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct HideAtParams {
+    /// Where the ray starts, in mm.
+    pub origin: [f64; 3],
+    /// Which way it runs; any length but zero.
+    pub direction: [f64; 3],
+}
+
+/// What `browser.hide_at` returns: the shown body it hid.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct HiddenBodyAt {
+    /// The body hidden.
+    pub body: String,
+    /// Where the ray first met it, in mm.
+    pub point: [f64; 3],
+}
+
 /// A body a hidden Browser folder or group keeps out of the view.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct HiddenByFolder {
