@@ -976,7 +976,7 @@ than the one asked for. From the wall at which N1's and N2's insets no longer me
 (5/8 in the example) the near side's inset is refused: its faces part along E, which is the
 arrangement's job (§5.1).
 
-**Holes in line whose offsets overlap** (#19551). Two slots of one width in line grow by the wall
+**Holes in line whose offsets overlap.** Two slots of one width in line grow by the wall
 w until, the bridge between them thinner than 2w, they overlap with their sides on one line: on
 the face they open through, the two holes' loops run along one another the same way. The face is
 bounded by the holes' union, whose boundary holds the shared stretch once: one hole's copy is
