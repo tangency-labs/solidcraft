@@ -58,13 +58,18 @@ fn reopened(design: &str) -> (Session, Vec<String>) {
     (s, errors)
 }
 
+/// The volume of body `name`.
+fn volume_of(s: &mut Session, name: &str) -> f64 {
+    let m = run(s, "inspect.measure", json!({}));
+    let body = m["bodies"].as_array().unwrap().iter().find(|b| b["name"] == name).unwrap();
+    body["volume_mm3"].as_f64().unwrap()
+}
+
 /// The volume of `Body1` in `design` rebuilt, every step having worked.
 fn rebuilt(design: &str) -> f64 {
     let (mut s, errors) = reopened(design);
     assert!(errors.is_empty(), "{design}: {errors:?}");
-    let m = run(&mut s, "inspect.measure", json!({}));
-    let body = m["bodies"].as_array().unwrap().iter().find(|b| b["name"] == "Body1").unwrap();
-    body["volume_mm3"].as_f64().unwrap()
+    volume_of(&mut s, "Body1")
 }
 
 /// `patch-slot-0.69.0.sc`: a slot of two sides 20 long and two half circles of radius 5, patched and thickened by 2,
@@ -143,4 +148,90 @@ fn a_round_on_a_smooth_side_picked_as_a_face_stays_on_that_side() {
 fn a_chamfer_that_cannot_keep_to_its_edges_asks_for_them() {
     let (_, errors) = reopened("patch-boss-two-0.69.0.sc");
     assert!(matches!(errors.as_slice(), [e] if e.contains("no longer exists")), "{errors:?}");
+}
+
+/// `patch-two-slots-0.69.0.sc`: two such slots, each patched and thickened in steps of its own, and one round of 0.5
+/// on a side of both. The round stays on the two sides: each slot is 2·(200 + 25π) less 20·`ROUND` and both ends.
+#[test]
+fn one_round_on_the_sides_of_two_patches_stays_on_both() {
+    let (mut s, errors) = reopened("patch-two-slots-0.69.0.sc");
+    assert!(errors.is_empty(), "{errors:?}");
+    let want = 2.0 * (200.0 + 25.0 * std::f64::consts::PI) - 20.0 * ROUND - 2.0 * RUN_OUT;
+    for name in ["Body1", "Body2"] {
+        let got = volume_of(&mut s, name);
+        assert!(rel(got, want) < 1e-6, "{name}: {got} against {want}");
+    }
+}
+
+/// `patch-rolled-sketch-0.69.0.sc` and `patch-suppressed-0.69.0.sc`: the half disc with its round, saved rolled back to
+/// just after the sketch, and saved with the Patch suppressed. Neither shows the patch when it opens, and the round
+/// still finds its side once the design is brought back.
+#[test]
+fn a_design_saved_rolled_back_or_with_the_patch_suppressed_finds_its_side() {
+    for (design, command, params) in [
+        ("patch-rolled-sketch-0.69.0.sc", "timeline.roll_to_end", json!({})),
+        ("patch-suppressed-0.69.0.sc", "timeline.suppress", json!({"feature": "Patch", "suppressed": false})),
+    ] {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(design);
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path}));
+        s.settle_recheck(true);
+        run(&mut s, command, params);
+        let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+        assert!(errors.is_empty(), "{design}: {errors:?}");
+        let got = volume_of(&mut s, "Body1");
+        assert!(rel(got, 313.086_370_272_342_55) < 1e-7, "{design}: {got}");
+    }
+}
+
+/// `patch-joint-0.69.0.sc`: a block that slides on the straight side of the half disc, each in a component of its own.
+/// The joint finds the side: it holds the block to its one direction, where it was, from the moment the design
+/// opens, and moves it by what it is driven. The model 0.69.0 saved has another face by the side's new number (a sample
+/// of the arc, 10 away), so it is neither shown nor kept.
+#[test]
+fn a_joint_on_the_straight_side_of_a_patch_saved_by_0_69_0_finds_it() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/patch-joint-0.69.0.sc");
+    let centre = |s: &mut Session| -> Vec<f64> {
+        let m = run(s, "inspect.measure", json!({}));
+        let block = m["bodies"].as_array().unwrap().iter().find(|b| b["name"] == "Body2").unwrap();
+        block["center_of_mass"].as_array().unwrap().iter().map(|c| c.as_f64().unwrap()).collect()
+    };
+    let apart = |a: &[f64], b: &[f64]| a.iter().zip(b).map(|(a, b)| (a - b) * (a - b)).sum::<f64>().sqrt();
+    // As a window opens it, and as a script does.
+    for windowed in [true, false] {
+        let mut s = Session::default();
+        if windowed {
+            s.open_stale = Some(Box::new(|_| {}));
+        }
+        let opened = run(&mut s, "doc.open", json!({"path": path}));
+        for settled in [false, true] {
+            if settled {
+                s.settle_recheck(true);
+            }
+            let joints = run(&mut s, "joint.list", json!({}));
+            assert_eq!(joints["errors"], json!([]), "windowed {windowed}, settled {settled}: {opened}");
+            let free: Vec<_> = joints["dof"].as_array().unwrap().iter().map(|d| d["dof"].as_u64().unwrap()).collect();
+            assert_eq!(free, [0, 0, 1], "the slider's one direction");
+            let side = joints["joints"][0]["frame_b"]["origin"].as_array().unwrap().iter().map(|c| c.as_f64().unwrap()).collect::<Vec<_>>();
+            assert!(apart(&side, &[0.0, 0.0, 1.0]) < 1e-9, "windowed {windowed}, settled {settled}: the side's middle, {side:?}");
+        }
+        let before = centre(&mut s);
+        run(&mut s, "joint.drive", json!({"joint": "Slide", "value": 5}));
+        let after = centre(&mut s);
+        assert!((apart(&before, &after) - 5.0).abs() < 1e-9, "{before:?} to {after:?}");
+    }
+}
+
+/// `patch-half-disc-nightly-20261222.sc`: the half disc with its round, saved by the nightly of 2026-12-22, which
+/// already patched the exact arc: its straight side is edge 1 of 2. That number is not a sample's, and stays.
+#[test]
+fn a_pick_saved_on_an_exact_patch_is_left_alone() {
+    let mut s = Session::default();
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/patch-half-disc-nightly-20261222.sc");
+    run(&mut s, "doc.open", json!({"path": path}));
+    s.settle_recheck(true);
+    let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+    assert!(errors.is_empty(), "{errors:?}");
+    let got = volume_of(&mut s, "Body1");
+    assert!(rel(got, 313.086_370_272_342_55) < 1e-7, "{got}");
 }

@@ -8,6 +8,12 @@
 //! each saved number to the edge that lies there now: a straight side to itself, a sample to the arc
 //! it was a sample of. Only picks made on the patch as it was built are rewritten; where a feature
 //! changed the sheet before the pick, or loops patched together disagree, the name stays as saved.
+//! Names kept outside the timeline (a joint on a side, a coloured face) are rewritten the same way. A
+//! design saved rolled back, or with the patch suppressed, is worked out as if it weren't. Where such a
+//! name outside the timeline changes, the model the old build saved is not shown or kept: it has the
+//! faces by their old numbers.
+//!
+//! The nightly of 2026-12-22 already patched the exact arcs, so its designs are left alone.
 //!
 //! A tangent chain stopped at the first sample that turned more than a chain follows, so a Fillet or
 //! Chamfer picked on a line that runs smoothly into an arc took the line and at most a sample at each
@@ -76,6 +82,35 @@ fn visit(v: &mut Value, f: &mut dyn FnMut(&mut String)) {
     }
 }
 
+/// Every such string of a saved feature: its own name is the user's text.
+fn visit_feature(feature: &mut Value, f: &mut dyn FnMut(&mut String)) {
+    let parts = feature.as_object_mut().into_iter().flatten().filter(|(k, _)| k.as_str() != "name");
+    parts.for_each(|(_, v)| visit(v, f));
+}
+
+/// Every such string the design keeps outside its timeline: joints, face colours and the like.
+fn visit_rest(design: &mut Value, f: &mut dyn FnMut(&mut String)) {
+    let text = |k: &str| matches!(k, "features" | "name" | "metadata" | "notes" | "param_comments");
+    let parts = design.as_object_mut().into_iter().flatten().filter(|(k, _)| !text(k));
+    parts.for_each(|(_, v)| visit(v, f));
+}
+
+/// The first `upto` features of `doc` worked out: as saved, and with none of them suppressed where some are.
+fn worked_out(mut doc: Document, upto: usize) -> Vec<crate::Model> {
+    let work = |doc: &Document| {
+        let mut model = crate::Model::new();
+        model.evaluate(doc);
+        model
+    };
+    doc.marker = Some(upto);
+    let mut out = vec![work(&doc)];
+    if doc.features.iter().take(upto).any(|f| f.suppressed) {
+        doc.features.iter_mut().for_each(|f| f.suppressed = false);
+        out.push(work(&doc));
+    }
+    out
+}
+
 /// One loop as a sheet, with its edges' names as feature `id`'s patch gives them.
 fn sheet(id: u64, p: &solidcraft_sketch::Profile3D) -> Option<(ModelBody, Vec<String>)> {
     let body = solidcraft_kernel::patch_region(&p.plane, &p.region).ok()?;
@@ -139,14 +174,19 @@ fn others_chains(v: &Value, id: u64, short: &Short) -> Option<Vec<(Vec3, String,
     if short.edges.len() == edges.len() && short.faces.len() == faces.len() {
         return Some(Vec::new());
     }
-    let mut doc = serde_json::from_value::<Document>(v.clone()).ok()?;
+    let doc = serde_json::from_value::<Document>(v.clone()).ok()?;
     let place = doc.features.iter().position(|f| f.id == id)?;
     let component = doc.features.get(place)?.component;
-    doc.marker = Some(place);
-    let mut model = crate::Model::new();
-    model.evaluate(&doc);
-    let state = model.state();
-    let state = crate::eval::state_in_frame(&doc, &state, component).ok()?;
+    worked_out(doc.clone(), place).iter().find_map(|model| {
+        let state = model.state();
+        let state = crate::eval::state_in_frame(&doc, &state, component).ok()?;
+        chains_in(&state, feature, short)
+    })
+}
+
+/// [`others_chains`] of `feature` on the bodies of `state`.
+fn chains_in(state: &ModelState, feature: &Value, short: &Short) -> Option<Vec<(Vec3, String, Value)>> {
+    let (edges, faces) = (strings(feature, "edge_names"), strings(feature, "face_names"));
     let on = bodies_of(feature);
     let mut out = Vec::new();
     let (mut edges_found, mut faces_found) = (0, 0);
@@ -185,7 +225,7 @@ fn others_chains(v: &Value, id: u64, short: &Short) -> Option<Vec<(Vec3, String,
                 taken.push(more);
                 let near = middle(&lines.get(more)?.1)?;
                 let point = *solidcraft_kernel::blend_edge_middles(&body.body, &[near]).ok()?.first()?;
-                let reference = crate::edge_refs(&state, &Some(crate::BodyName(body.name.clone())), &[point]);
+                let reference = crate::edge_refs(state, &Some(crate::BodyName(body.name.clone())), &[point]);
                 out.push((point, names.get(more)?.clone(), serde_json::to_value(reference.first()?).ok()?));
             }
         }
@@ -230,6 +270,7 @@ fn stay(v: &mut Value, id: u64, short: &Short) {
 }
 
 /// An edge of the sampled sheet on the exact one.
+#[derive(Clone, PartialEq)]
 struct Now {
     /// Its number there, empty when it is the only edge.
     number: String,
@@ -284,6 +325,9 @@ fn renumbered(st: &ModelState, id: u64, sketch: u64, loops: &[usize], wanted: &[
 }
 
 pub fn step(v: &mut Value) -> crate::Result<()> {
+    if v.get(crate::format::PATCH_LOOPS_EXACT).and_then(Value::as_bool) == Some(true) {
+        return Ok(());
+    }
     let Some(features) = v.get_mut("features").and_then(Value::as_array_mut) else {
         return Ok(());
     };
@@ -296,29 +340,33 @@ pub fn step(v: &mut Value) -> crate::Result<()> {
     let place: BTreeMap<u64, usize> = features.iter().enumerate().filter_map(|(i, f)| Some((f.get("id")?.as_u64()?, i))).collect();
     let mut picked: BTreeMap<u64, Vec<String>> = BTreeMap::new();
     let mut last = 0;
+    let mut note = |id: u64, stem: &str, s: &str, index: usize| {
+        for n in numbered(s, stem) {
+            let numbers = picked.entry(id).or_default();
+            if !numbers.iter().any(|m| m == n.number) {
+                numbers.push(n.number.to_owned());
+            }
+            last = last.max(n.maker.and_then(|m| place.get(&m).copied()).unwrap_or(index));
+        }
+    };
     for &id in &patches {
         let stem = format!("F{id}:face:0~");
         for (index, feature) in features.iter_mut().enumerate() {
-            visit(feature, &mut |s| {
-                for n in numbered(s, &stem) {
-                    let numbers = picked.entry(id).or_default();
-                    if !numbers.iter().any(|m| m == n.number) {
-                        numbers.push(n.number.to_owned());
-                    }
-                    last = last.max(n.maker.and_then(|m| place.get(&m).copied()).unwrap_or(index));
-                }
-            });
+            visit_feature(feature, &mut |s| note(id, &stem, s, index));
         }
+    }
+    let end = features.len();
+    for &id in &patches {
+        let stem = format!("F{id}:face:0~");
+        visit_rest(v, &mut |s| note(id, &stem, s, end));
     }
     if picked.is_empty() {
         return Ok(());
     }
     // Deserialize directly: calling the public reader here would reenter upgrades.
-    let Ok(mut doc) = serde_json::from_value::<Document>(v.clone()) else {
+    let Ok(doc) = serde_json::from_value::<Document>(v.clone()) else {
         return Ok(());
     };
-    // Only what that feature was given is needed, nothing after it.
-    doc.marker = Some(doc.marker.unwrap_or(usize::MAX).min(last));
     let has_arcs = |sketch: u64| {
         doc.features
             .iter()
@@ -338,38 +386,59 @@ pub fn step(v: &mut Value) -> crate::Result<()> {
     }
     let used: BTreeMap<u64, Vec<String>> =
         v.get("features").and_then(Value::as_array).into_iter().flatten().filter_map(|f| Some((f.get("id")?.as_u64()?, bodies_of(f)))).collect();
-    let mut model = crate::Model::new();
-    model.evaluate(&doc);
-    let Some(features) = v.get_mut("features").and_then(Value::as_array_mut) else {
-        return Ok(());
-    };
+    // Only what that feature was given is needed, nothing after it.
+    let models = worked_out(doc, last);
     let mut shorts: BTreeMap<u64, Short> = BTreeMap::new();
     for (id, sketch, loops) in jobs {
-        let Some(sheets) = picked.get(&id).and_then(|wanted| renumbered(&model.state_before(id), id, sketch, &loops, wanted)) else { continue };
-        let stem = format!("F{id}:face:0~");
-        // What an edge picked for feature `on` is now. Of loops patched together, the one whose
-        // sheet that feature works on counts, or all of them when it names no such sheet.
-        let now = |on: u64, number: &str| -> Option<&Now> {
-            let before = model.state_before(on);
-            let names = used.get(&on);
-            let is = |sheet: &ModelBody, named: bool| {
-                before.bodies.iter().any(|b| (!named || names.is_some_and(|names| names.contains(&b.name))) && same_edges(b, sheet))
-            };
-            let named = sheets.iter().any(|(sheet, _)| is(sheet, true));
+        let Some(wanted) = picked.get(&id) else { continue };
+        let built: Vec<_> = models.iter().filter_map(|m| Some((m, renumbered(&m.state_before(id), id, sketch, &loops, wanted)?))).collect();
+        let (stem, whole) = (format!("F{id}:face:0~"), format!("F{id}:face:0"));
+        // What an edge picked for feature `on` is now (`None`: picked on the finished design). Of loops patched
+        // together, the one whose sheet that feature works on counts, or all of them when it names no such sheet.
+        let now_in = |model: &crate::Model, sheets: &[(ModelBody, BTreeMap<String, Now>)], on: Option<u64>, number: &str| -> Option<Now> {
+            let before = on.map_or_else(|| model.state(), |on| model.state_before(on));
+            let names = on.and_then(|on| used.get(&on));
+            let named = |b: &ModelBody| names.is_some_and(|names| names.contains(&b.name));
+            let is = |sheet: &ModelBody, by_name: bool| before.bodies.iter().any(|b| (!by_name || named(b)) && same_edges(b, sheet));
+            let by_name = sheets.iter().any(|(sheet, _)| is(sheet, true));
+            // It works on the patch's sheet, which a feature changed: another body with the old outline is not meant.
+            if !by_name && before.bodies.iter().any(|b| named(b) && crate::naming::face_names(b).contains(&whole)) {
+                return None;
+            }
             let mut found: Option<&Now> = None;
-            for (sheet, map) in &sheets {
-                if named && !is(sheet, true) {
+            for (sheet, map) in sheets {
+                if by_name && !is(sheet, true) {
                     continue;
                 }
                 let Some(new) = map.get(number) else { continue };
-                if !is(sheet, named) || found.is_some_and(|f| f.number != new.number || f.runs_on != new.runs_on) {
+                if !is(sheet, by_name) || found.is_some_and(|f| f != new) {
                     return None;
                 }
                 found = Some(new);
             }
-            found
+            found.cloned()
         };
-        for feature in features.iter_mut() {
+        let now = |on: Option<u64>, number: &str| built.iter().find_map(|(model, sheets)| now_in(model, sheets, on, number));
+        let rewrite = |s: &mut String, own: Option<u64>| {
+            let edits: Vec<(usize, usize, String)> =
+                numbered(s, &stem).into_iter().filter_map(|n| Some((n.at, n.number.len(), now(n.maker.or(own), n.number)?.number))).collect();
+            // From the end, so the places before stay where they are.
+            for (at, len, new) in edits.into_iter().rev() {
+                // An edge that is the only one now has no number, nor the mark before it.
+                let from = if new.is_empty() { at.saturating_sub(1) } else { at };
+                s.replace_range(from..at + len, &new);
+            }
+        };
+        let mut renumbered = false;
+        visit_rest(v, &mut |s| {
+            let saved = s.clone();
+            rewrite(s, None);
+            renumbered |= *s != saved;
+        });
+        if renumbered && let Some(design) = v.as_object_mut() {
+            design.insert(crate::format::FACES_RENUMBERED.into(), Value::Bool(true));
+        }
+        for feature in v.get_mut("features").and_then(Value::as_array_mut).into_iter().flatten() {
             let Some(own) = feature.get("id").and_then(Value::as_u64) else { continue };
             if matches!(feature.get("type").and_then(Value::as_str), Some("fillet" | "chamfer"))
                 && feature.get("tangent_chain").and_then(Value::as_bool) != Some(false)
@@ -377,7 +446,7 @@ pub fn step(v: &mut Value) -> crate::Result<()> {
                 let short = |key: &str| -> Vec<usize> {
                     let stops = |name: &String| {
                         matches!(numbered(name, &stem).as_slice(), [n] if along_outline(name, n, id)
-                            && now(n.maker.unwrap_or(own), n.number).is_some_and(|now| now.runs_on))
+                            && now(n.maker.or(Some(own)), n.number).is_some_and(|now| now.runs_on))
                     };
                     strings(feature, key).iter().enumerate().filter(|(_, name)| stops(name)).map(|(k, _)| k).collect()
                 };
@@ -388,18 +457,7 @@ pub fn step(v: &mut Value) -> crate::Result<()> {
                     all.faces.extend(faces);
                 }
             }
-            visit(feature, &mut |s| {
-                let edits: Vec<(usize, usize, String)> = numbered(s, &stem)
-                    .into_iter()
-                    .filter_map(|n| Some((n.at, n.number.len(), now(n.maker.unwrap_or(own), n.number)?.number.clone())))
-                    .collect();
-                // From the end, so the places before stay where they are.
-                for (at, len, new) in edits.into_iter().rev() {
-                    // An edge that is the only one now has no number, nor the mark before it.
-                    let from = if new.is_empty() { at.saturating_sub(1) } else { at };
-                    s.replace_range(from..at + len, &new);
-                }
-            });
+            visit_feature(feature, &mut |s| rewrite(s, Some(own)));
         }
     }
     // In the order they are built: each is worked out on what the ones before it leave.
