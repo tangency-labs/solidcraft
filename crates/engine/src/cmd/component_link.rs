@@ -5926,11 +5926,11 @@ fn update_links(s: &mut Session, p: &Value) -> Result<Value> {
             )
         }) {
             // The same bodies may carry other pictures: then the design is read again for them.
-            // A read kept without its images (its last write to disk failed) is not taken for a
-            // link that brought some.
+            // A design's read kept without its images (its last write to disk failed) says nothing
+            // of them, so the design is read again; another file has none.
             let images = remembered_images(file, selected_configuration(link), link.step_names.as_deref(), *step_mode, *bytes_hash);
-            let need_images = link.canvases.as_ref().is_some_and(|brought| !brought.is_empty());
-            if images.as_ref().map_or(!need_images, |images| images.same_pictures(&s.doc, *comp, link)) {
+            let no_images = !solidcraft_io::is_design_path(&file.to_string_lossy());
+            if images.as_ref().map_or(no_images, |images| images.same_pictures(&s.doc, *comp, link)) {
                 native_cached[slot] = Some(known);
                 cached_images[slot] = images;
                 continue;
