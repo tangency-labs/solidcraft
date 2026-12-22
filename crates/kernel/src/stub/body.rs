@@ -318,6 +318,14 @@ impl Body {
         }
     }
 
+    /// The exact box of the body moved by `m`: refused, as the stub build moves no body.
+    ///
+    /// # Errors
+    /// Always.
+    pub fn exact_bounds_moved(&self, _m: &[[f64; 4]; 4]) -> Result<cad_geom::Aabb3> {
+        refused("the exact box of the moved body")
+    }
+
     /// Bounds guaranteed to contain every point of `self`, paired with whether they are exact.
     ///
     /// # Errors

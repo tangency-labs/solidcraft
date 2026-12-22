@@ -186,6 +186,8 @@ pub struct Built {
     /// The reply of a previewed drive that stopped short of the asked values (the dialog says
     /// where and why, in the UI's language).
     pub stopped: Option<serde_json::Value>,
+    /// The previewed command's last reply (what Arrange placed and left out, for its dialog).
+    pub reply: Option<serde_json::Value>,
     /// For a Mirror of bodies: whether a copy meets the body it was made from, with the key of
     /// the bodies and plane it was worked out for ([`mirror_key`]).
     pub mirror_meets: Option<(u64, bool)>,
@@ -453,6 +455,8 @@ pub struct PreviewState {
     pub applied: Option<(f64, f64)>,
     /// The reply of a previewed drive that stopped short (see [`Built::stopped`]).
     pub stopped: Option<serde_json::Value>,
+    /// The previewed command's last reply (see [`Built::reply`]).
+    pub reply: Option<serde_json::Value>,
     /// The reply of a previewed assembly constraint (see [`Built::placed`]).
     pub placed: Option<serde_json::Value>,
     /// The reply of a previewed feature that reports on itself (see [`Built::report`]); the last
@@ -722,6 +726,7 @@ impl PreviewState {
         self.warning = None;
         self.applied = None;
         self.stopped = None;
+        self.reply = None;
         self.placed = None;
         self.report = None;
         self.tapered.clear();
@@ -850,6 +855,7 @@ impl PreviewState {
                 self.warning = b.warning;
                 self.applied = b.applied;
                 self.stopped = b.stopped;
+                self.reply = b.reply;
                 self.placed = b.placed;
                 self.report = b.report;
                 self.tapered = b.tapered;
@@ -904,6 +910,7 @@ impl PreviewState {
                 self.warning = None;
                 self.applied = None;
                 self.stopped = None;
+                self.reply = None;
                 self.placed = None;
                 self.report = None;
                 self.tapered.clear();
@@ -1209,6 +1216,11 @@ pub(crate) fn colors(app: &SolveApp) -> Colors {
         colors.new_body[3] = crate::viewport::frame_ghost_alpha();
         colors.glass_new = true;
     }
+    // Arrange: where a laid-out part stands now is the light red of a picked part.
+    if app.dialog.as_ref().is_some_and(|d| matches!(d.kind, crate::dialogs::Kind::Arrange { .. })) {
+        colors.removed = crate::arrange_sheet::picked(&Tokens::get()).to_srgba_unmultiplied();
+    }
+
     // Scale shows only its result, in the body's own colour: every face of a scaled body is new.
     // Align too: the part itself is shown where it lands, with nothing left where it was.
     if app.dialog.as_ref().is_some_and(|d| matches!(d.kind, crate::dialogs::Kind::Scale { .. } | crate::dialogs::Kind::Align { .. })) {
@@ -1826,6 +1838,7 @@ fn compute_whole_outcome(s: &Session, cmds: &[(String, Value)], colors: Colors, 
             tapers.iter().map(|(at, taper)| (frame.as_ref().map_or(*at, |m| solidcraft_engine::doc::apply_point(m, *at)), taper.clone())).collect()
         })
         .unwrap_or_default();
+    b.reply = p.replies.last().cloned();
     if let Some((id, grown)) = features().find_map(|id| Some((id, result(id)?.grown_faces(id)?))) {
         let before = p.model.state_before(id);
         mark_grown(&mut b.scene, &before, grown, colors, world_frame(&shown, &before, &grown.body));
@@ -2097,6 +2110,7 @@ fn build_copies(before: &ModelState, after: &ModelState, sources: &[String], c: 
         tapered: Vec::new(),
         grown: None,
         stopped: None,
+        reply: None,
         mirror_meets: None,
         points: Vec::new(),
         directions: Vec::new(),
@@ -2199,6 +2213,7 @@ fn build_tool(before: &ModelState, after: &ModelState, c: Colors, op: &str) -> B
         tapered: Vec::new(),
         grown: None,
         stopped: None,
+        reply: None,
         mirror_meets: None,
         points: Vec::new(),
         directions: Vec::new(),
@@ -2718,6 +2733,7 @@ fn build_scene(
         tapered: Vec::new(),
         grown: None,
         stopped: None,
+        reply: None,
         mirror_meets: None,
         points,
         directions,
@@ -3430,6 +3446,7 @@ mod tests {
             tapered: Vec::new(),
             grown: None,
             stopped: None,
+            reply: None,
             mirror_meets: None,
             points: Vec::new(),
             directions: Vec::new(),

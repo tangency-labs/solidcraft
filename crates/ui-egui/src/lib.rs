@@ -26,6 +26,7 @@ pub mod agent_label;
 pub mod ai_connect;
 pub(crate) mod also_export;
 pub use solidcraft_ui_kit::app_bar;
+mod arrange_sheet;
 pub(crate) mod assemble_snap;
 #[cfg(feature = "bench-support")]
 #[doc(hidden)]
@@ -2951,6 +2952,13 @@ impl SolveApp {
                     let on = v.get("on").and_then(Value::as_bool).unwrap_or(!self.preferences.ribbon_tabs_only);
                     self.preferences.ribbon_tabs_only = on;
                     self.ui.ribbon_open = false;
+                }
+                // What did not fit stays where it was: say so, or it looks as if it had been missed.
+                "solid.arrange" => {
+                    let notes = crate::dialogs::arrange_notes(v);
+                    if !notes.is_empty() {
+                        self.set_status(notes.join(" "), false);
+                    }
                 }
                 // An edit OK'd on a feature behind the history marker changes nothing in the view:
                 // say why, or the edit looks as if it had silently failed (#8100).

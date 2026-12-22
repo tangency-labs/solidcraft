@@ -407,6 +407,8 @@ pub fn fillet_overflow_scope(overflow: FilletOverflow) -> FilletOverflowScope {
 pub use solidcraft_kernel_api::{EdgeExact, FaceExact};
 /// What splits faces or bodies (a plane, a face, a body, curves swept), over this build's body.
 pub type SplitTool<'a> = solidcraft_kernel_api::SplitTool<'a, Body>;
+/// Parts laid out on sheets, by the kernel that runs the call.
+pub mod arrange;
 /// Where lines meet: two lines' closest points, a line's plane crossing, by the kernel that runs
 /// the call.
 pub mod lines;

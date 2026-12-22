@@ -5,6 +5,7 @@
 //! wherever the module lives. The kernel's documentation is [`solidcore_kernel`]'s.
 #![forbid(unsafe_code)]
 
+pub use solidcore_arrange::arrange;
 pub use solidcore_blend::blend;
 pub use solidcore_deform::deform;
 pub use solidcore_develop::develop;

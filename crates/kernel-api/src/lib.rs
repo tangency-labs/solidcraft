@@ -47,6 +47,7 @@ pub use solidcore_record as record;
 pub use solidcore_weld_values as bead_values;
 
 pub mod affine;
+pub mod arrange;
 pub mod asked;
 pub mod assembly;
 pub mod axes;
@@ -112,6 +113,7 @@ pub mod validation;
 pub mod watch;
 
 pub use affine::{Affine, AffineRefused, AxisRefusal, LoopPlacement, Matrix, OffsetQuad, SignedArea, SquareFaceLevel};
+pub use arrange::{Arrange, ArrangeError};
 pub use axes::{AxialPiece, AxisSpread, CommonAxis, SurfaceAxes};
 pub use continuity::{Construction, Continuity, ContinuityLevels, NotBuilt, Shipped};
 pub use curves::{CurveAt, CurveOrder, CurveRefused, CurveSample, Curves};
@@ -265,6 +267,8 @@ pub enum OpKind {
     Measure,
     /// A source triangle mesh fitted as a solid, and a damaged one repaired ([`MeshFit`]).
     MeshFit,
+    /// Parts laid out on sheets: packing, footprints, flat sides ([`Arrange`]).
+    Arrange,
     /// T-splines: cages built, read, split and merged, and their sheets ([`TSplines`]).
     #[serde(rename = "tsplines")]
     TSplines,
@@ -311,6 +315,7 @@ impl OpKind {
         OpKind::Datum,
         OpKind::Measure,
         OpKind::MeshFit,
+        OpKind::Arrange,
         OpKind::TSplines,
     ];
 
@@ -355,6 +360,7 @@ impl OpKind {
             OpKind::Datum => "datum",
             OpKind::Measure => "measure",
             OpKind::MeshFit => "mesh_fit",
+            OpKind::Arrange => "arrange",
             OpKind::TSplines => "tsplines",
         }
     }

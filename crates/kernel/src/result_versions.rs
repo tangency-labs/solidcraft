@@ -92,6 +92,7 @@ impl Family {
             | OpKind::Datum
             | OpKind::Measure
             | OpKind::MeshFit
+            | OpKind::Arrange
             | OpKind::TSplines => None,
         }
     }
