@@ -366,6 +366,11 @@ fn outline_along(body: &Body, surfaces: &[Option<FaceSurface>], n: Vec3) -> Opti
     if levels.len() > MAX_LEVELS || levels.windows(2).any(|w| matches!(w, [lo, hi] if hi - lo <= same)) {
         return None;
     }
+    // A part of one layer has every wall in its section: walls with more pieces than a section may have
+    // leave it unread before it is cut.
+    if levels.len() == 2 && curves::too_many_pieces(&walls, band) {
+        return None;
+    }
     let traces = traces(body, surfaces, &plane)?;
     let bands = if across.is_empty() { Vec::new() } else { hole_bands(body, surfaces, &across, &plane)? };
     // Which side of each hole's wall the material is on is asked first where there are fewer holes than

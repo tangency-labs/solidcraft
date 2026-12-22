@@ -261,7 +261,7 @@ fn a_piece_too_short_for_its_margin_is_refused() {
     let c = [v(0.0, 0.0), v(0.5 * long, 0.0), v(long, 0.0)];
     let rounding = 64.0 * ROUND * WIDEST;
     let mut out = Vec::new();
-    let held = hold(&c, 1e-3, rounding, 0, &mut out);
+    let held = hold(&c, 1e-3, rounding, 0, MAX_PIECES, &mut out);
     assert!(held.is_none(), "{out:?}");
 }
 

@@ -26,7 +26,8 @@ const ROUND: f64 = f64::EPSILON;
 const MAX_DEGREE: usize = 9;
 /// How finely a piece is halved at most.
 const MAX_DEPTH: u32 = 40;
-/// Most pieces of one section.
+/// Most pieces of a curve held at once ([`WallCurve::held`] and [`WallCurve::pieces_held`] may be
+/// asked for fewer).
 const MAX_PIECES: usize = 4096;
 /// Largest radius of a bounding arc (mm): flatter pieces are held between their chord and an arc this
 /// wide, or halved.
@@ -233,7 +234,7 @@ impl WallCurve {
     /// than `band` apart, in order from the segment's start: `trace` is its start, the points a
     /// quarter, half and three quarters along it, and its end; `direction` its direction half way.
     /// `None` where it does not come within `near` of the curve at each, along it in order, or where
-    /// the stretch cannot be held.
+    /// the stretch cannot be held in `most` pieces or fewer.
     #[must_use]
     pub fn held(
         &self,
@@ -241,8 +242,33 @@ impl WallCurve {
         direction: Vec2,
         near: f64,
         band: f64,
+        most: usize,
     ) -> Option<Vec<ArcBand>> {
         let [a, first, middle, third, b] = trace;
+        // The curve lies in the box of its control points: a middle further than `near` from that box
+        // (twice, beyond rounding) is further than that from the curve, and the nearest point need not
+        // be looked for.
+        let corners = self.spans.iter().flat_map(|(.., c)| c);
+        let (low, high) = corners.fold(
+            (
+                Vec2::new(f64::INFINITY, f64::INFINITY),
+                Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY),
+            ),
+            |(l, h), p| {
+                (
+                    Vec2::new(l.x.min(p.x), l.y.min(p.y)),
+                    Vec2::new(h.x.max(p.x), h.y.max(p.y)),
+                )
+            },
+        );
+        let pad = 2.0 * near;
+        if middle.x < low.x - pad
+            || middle.y < low.y - pad
+            || middle.x > high.x + pad
+            || middle.y > high.y + pad
+        {
+            return None;
+        }
         let (lo, hi) = self.domain()?;
         let (tm, dm) = self.nearest(middle, lo, hi)?;
         if dm > near {
@@ -273,9 +299,28 @@ impl WallCurve {
         let rounding = self.off + da.max(db) + 64.0 * ROUND * (reach + WIDEST);
         let mut out = Vec::new();
         for c in &pieces {
-            hold(c, band, rounding, 0, &mut out)?;
+            hold(c, band, rounding, 0, most.min(MAX_PIECES), &mut out)?;
         }
         Some(out)
+    }
+
+    /// How many pieces the whole curve is held in between arcs no more than `band` apart: as many as
+    /// [`WallCurve::held`] makes of a section's segment that traces all of it, but for the rounding of
+    /// where that segment ends. `None` where that is more than `most`, or it cannot be held.
+    #[must_use]
+    pub fn pieces_held(&self, band: f64, most: usize) -> Option<usize> {
+        let (lo, hi) = self.domain()?;
+        let pieces = self.pieces(lo, hi);
+        let reach = pieces
+            .iter()
+            .flatten()
+            .fold(0.0_f64, |most, p| most.max(p.x.abs()).max(p.y.abs()));
+        let rounding = self.off + 64.0 * ROUND * (reach + WIDEST);
+        let mut out = Vec::new();
+        for c in &pieces {
+            hold(c, band, rounding, 0, most.min(MAX_PIECES), &mut out)?;
+        }
+        Some(out.len())
     }
 }
 
@@ -652,9 +697,16 @@ impl ArcBand {
 }
 
 /// The Bézier piece over `c` held between arcs no more than `band` apart, halved where it has to be:
-/// the bounds in order along it. `None` past [`MAX_DEPTH`] halvings or [`MAX_PIECES`] in all.
-fn hold(c: &[Vec2], band: f64, rounding: f64, depth: u32, out: &mut Vec<ArcBand>) -> Option<()> {
-    if out.len() >= MAX_PIECES {
+/// the bounds in order along it. `None` past [`MAX_DEPTH`] halvings or `most` pieces in all.
+fn hold(
+    c: &[Vec2],
+    band: f64,
+    rounding: f64,
+    depth: u32,
+    most: usize,
+    out: &mut Vec<ArcBand>,
+) -> Option<()> {
+    if out.len() >= most {
         return None;
     }
     if let Some(bounds) = ArcBand::of(c, rounding)
@@ -667,8 +719,8 @@ fn hold(c: &[Vec2], band: f64, rounding: f64, depth: u32, out: &mut Vec<ArcBand>
         return None;
     }
     let (left, right) = split(c, 0.5);
-    hold(&left, band, rounding, depth + 1, out)?;
-    hold(&right, band, rounding, depth + 1, out)
+    hold(&left, band, rounding, depth + 1, most, out)?;
+    hold(&right, band, rounding, depth + 1, most, out)
 }
 
 /// Whether direction `d` lies in the angle between `x` and `y` (less than a half turn), or on either.

@@ -1,5 +1,7 @@
 //! Sections with free-form segments held between two outlines: simple, closed and the right way round.
 use super::*;
+use cad_geom::det::DetMath;
+
 use crate::segments::{Boxed, area, inside};
 
 fn v(x: f64, y: f64) -> Vec2 {
@@ -111,4 +113,53 @@ fn a_curve_no_wall_is_swept_from_is_refused() {
     let (region, _) = nosed(NOSE, Vec::new());
     let other = curve(&NOSE.map(|p| p + v(0.0, 1e-3)));
     assert!(bounded(&[region], &[other], 1e-5).is_none());
+}
+
+/// A gear's section of `teeth` spline teeth about the origin, each one cubic from radius 20 out to 21
+/// and back, and the curves its walls are swept from.
+fn toothed(teeth: u32) -> (Region2, Vec<WallCurve>) {
+    let step = std::f64::consts::TAU / f64::from(teeth);
+    let at = |r: f64, a: f64| v(r * a.det_cos(), r * a.det_sin());
+    let roots: Vec<Vec2> = (0..teeth).map(|i| at(20.0, step * f64::from(i))).collect();
+    let mut segs = Vec::new();
+    let mut profiles = Vec::new();
+    for ((p0, p3), i) in roots.iter().zip(roots.iter().cycle().skip(1)).zip(0..teeth) {
+        let a = step * f64::from(i);
+        let c = [*p0, at(21.4, a + 0.25 * step), at(21.4, a + 0.75 * step), *p3];
+        segs.push(Seg2::Cubic { p0: c[0], p1: c[1], p2: c[2], p3: c[3] });
+        profiles.push(curve(&c));
+    }
+    (Region2 { outer: Loop2 { segs }, holes: Vec::new() }, profiles)
+}
+
+/// A section of many spline walls is read with a few comparisons for each piece of its outlines, the
+/// segments compared only with those near them, not each with every other; one of more pieces than are
+/// read is refused before any, and its walls are told to have too many before it is cut.
+#[test]
+fn a_section_of_many_spline_walls_is_read_or_refused_within_a_set_amount_of_work() {
+    let band = 5e-5;
+    for (teeth, read) in [(20, true), (60, true), (90, true), (300, false)] {
+        let (region, profiles) = toothed(teeth);
+        // Its pieces, each wall held alone.
+        let all: usize = region
+            .outer
+            .segs
+            .iter()
+            .zip(&profiles)
+            .map(|(s, profile)| {
+                let trace = [s.start(), s.point_at(0.25), s.point_at(0.5), s.point_at(0.75), s.end()];
+                profile.held(trace, s.derivative(0.5), MATCH, band, usize::MAX).map_or(0, |p| p.len())
+            })
+            .sum();
+        assert_eq!(all <= MAX_PIECES, read, "{teeth}: {all}");
+        assert_eq!(too_many_pieces(&profiles, band), !read, "{teeth}");
+        let mut compared = 0;
+        let held = bounded_counted(std::slice::from_ref(&region), &profiles, band, &mut compared);
+        assert_eq!(held.is_some(), read, "{teeth}");
+        match held {
+            // (Each with every other would be some (2 * pieces)^2 / 2: 30 million at 90 teeth.)
+            Some((outer, _)) => assert!(compared <= 64 * outer[0].outer.segs.len(), "{teeth}: {compared}"),
+            None => assert_eq!(compared, 0, "{teeth}"),
+        }
+    }
 }
