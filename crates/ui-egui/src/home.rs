@@ -1137,8 +1137,12 @@ fn texture(textures: Option<&PreviewTextures>) -> Option<crate::ui_kit::PreviewA
 /// Abbreviate only an actual home-directory ancestor; the source path is kept for actions.
 pub(crate) fn friendly_path(path: &str) -> String {
     let shown = crate::display_user_path(path);
-    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
-    abbreviated_path(shown, home.as_deref().map(std::path::Path::new))
+    abbreviated_path(shown, home_folder().as_deref())
+}
+
+/// The user's home folder, as the environment names it.
+pub(crate) fn home_folder() -> Option<std::path::PathBuf> {
+    std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(std::path::PathBuf::from)
 }
 
 fn abbreviated_path(path: &str, home: Option<&std::path::Path>) -> String {
@@ -1635,7 +1639,7 @@ mod tests {
         let bytes = session.design_container(solidcraft_engine::io::DesignCompression::Fast, false, true).unwrap();
         let png = solidcraft_engine::io::read_design_thumbnail(&bytes).unwrap();
         let image = decode_thumbnail(png).unwrap();
-        assert_eq!(image.picture.size, THUMB);
+        assert_eq!(image.picture.resolution(), THUMB);
         let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
         let path = std::env::temp_dir().join(format!("solidcraft-portable-thumb-{}-{nonce}.solidcraft", std::process::id()));
         std::fs::write(&path, bytes).unwrap();
@@ -1706,7 +1710,7 @@ mod tests {
             std::fs::write(&cache, &blank).unwrap();
             let (_, image, _) = make(&key);
             let image = image.unwrap();
-            assert!(image.picture.pixels.iter().any(|pixel| pixel.a() != 0), "{name}: Home must show visible pixels");
+            assert!(image.picture.pixels().iter().any(|pixel| pixel.a() != 0), "{name}: Home must show visible pixels");
             assert_eq!(std::fs::read(&path).unwrap(), bytes, "recovering a picture must not change the design");
             if name == "visible" {
                 assert_eq!(image, decode_thumbnail(visible.clone()).unwrap());
@@ -2095,7 +2099,7 @@ mod tests {
         let (key, img, session) = make("sample:0");
         assert_eq!(key, "sample:0");
         let img = img.unwrap();
-        assert_eq!(img.picture.size, THUMB);
+        assert_eq!(img.picture.resolution(), THUMB);
         let s = session.unwrap();
         assert_eq!(s.doc.name, "Sample Plate");
         assert!(!s.is_dirty() && s.undo.is_empty());

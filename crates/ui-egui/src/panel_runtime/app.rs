@@ -1867,6 +1867,10 @@ impl crate::SolveApp {
             backdrop.edge_frame(solidcraft_theme::Tokens::get().panel),
             ui.available_rect_before_wrap(),
         );
+        if crate::timeline::name_followed(self) {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+        }
+        crate::feature_dims::show_waiting(self);
         crate::timeline::follow_view_pick(self);
         // The timeline follows what the view picked, and may name the feature of a picked face:
         // a slow frame says whether it was there, in the panels' layout or in the view.
