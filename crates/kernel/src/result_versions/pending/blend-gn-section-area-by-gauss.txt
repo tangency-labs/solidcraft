@@ -1,0 +1,1 @@
+blend: a curvature-continuous section's equal-area thumbweight takes its area integral by 64-point Gauss-Legendre instead of Simpson on 2049 nodes (moves at rounding, ~1e-13)
