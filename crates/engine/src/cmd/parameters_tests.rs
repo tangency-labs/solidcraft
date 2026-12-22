@@ -2745,7 +2745,9 @@ fn a_value_that_works_out_to_negative_zero_is_reported_as_zero() {
     run(&mut s, "parameters.add", json!({"name": "gap", "expression": "0 mm"}));
     let mut found = Vec::new();
     for expression in ["-0", "-0 mm", "0 * -3", "-(5 mm - 5 mm)", "-gap"] {
-        negative_zeros(&run(&mut s, "expr.evaluate", json!({"expression": expression})), expression, &mut found);
+        let reply = run(&mut s, "expr.evaluate", json!({"expression": expression}));
+        assert_eq!((reply["ok"].as_bool(), reply["value"].as_f64()), (Some(true), Some(0.0)), "{expression}: {reply}");
+        negative_zeros(&reply, expression, &mut found);
     }
     negative_zeros(&run(&mut s, "expr.evaluate", json!({"expression": "-0 deg", "kind": "angle"})), "-0 deg", &mut found);
     negative_zeros(&run(&mut s, "parameters.add", json!({"name": "back", "expression": "-gap"})), "parameters.add", &mut found);
