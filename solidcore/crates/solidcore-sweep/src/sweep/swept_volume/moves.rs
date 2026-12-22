@@ -48,6 +48,35 @@ pub trait Rigid {
     /// Whether it keeps every plane square to `n` on itself: every turn about an axis along
     /// `n`, no move along it.
     fn keeps_plane(&self, n: V) -> bool;
+    /// `x` carried back by the fraction `t`, with its velocity and its acceleration in the body
+    /// there (per unit `t`), in closed form; `None` for a motion that gives none.
+    fn back_jet(&self, _x: V, _t: f64) -> Option<[V; 3]> {
+        None
+    }
+    /// Bounds over the whole motion on how the points within `radius` of `centre`, carried
+    /// back, move in the body: true bounds, not samples; `None` for a motion that gives none.
+    fn bounds(&self, _centre: V, _radius: f64) -> Option<Bounds> {
+        None
+    }
+    /// How far from `centre` a point within `radius` of it is ever carried, at most: a true
+    /// bound; `None` for a motion that gives none.
+    fn reach(&self, _centre: V, _radius: f64) -> Option<f64> {
+        None
+    }
+}
+
+/// Bounds on how a point held still moves in the body as a [`Rigid`] motion carries the body
+/// past it, per unit `t` ([`Rigid::bounds`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Bounds {
+    /// On its speed.
+    pub speed: f64,
+    /// On its acceleration.
+    pub second: f64,
+    /// On the rate its acceleration changes at.
+    pub third: f64,
+    /// On how fast the body turns, radians.
+    pub turning: f64,
 }
 
 /// Steps of a [`Moves`] path's first fit.
@@ -264,6 +293,96 @@ impl Rigid for CheckedMoves {
             Motion::Turn { axis, .. } => along(axis),
             Motion::Screw { axis, rise, .. } => along(axis) && rise == 0.0,
         })
+    }
+    /// Each step undone in turn from the last. Undoing a turn at the rate `w` about the unit
+    /// axis `a` through `c`, after the rise `r t` along it, sends `q` to `c + y`, `y = R u`,
+    /// `u = q - r t a - c` and `R` the turn by `-w t`, so with `m = -w a`:
+    /// `y' = R u' + m x y` and `y'' = R u'' + 2 m x R u' + m x (m x y)`.
+    fn back_jet(&self, x: V, t: f64) -> Option<[V; 3]> {
+        let mut jet = [x, [0.0; 3], [0.0; 3]];
+        for m in self.0.steps.iter().rev() {
+            let (point, axis, angle, rise) = match *m {
+                Motion::Slide { by } => {
+                    jet = [sub(jet[0], mul(by, t)), sub(jet[1], by), jet[2]];
+                    continue;
+                }
+                Motion::Turn { point, axis, angle } => (point, axis, angle, 0.0),
+                Motion::Screw {
+                    point,
+                    axis,
+                    angle,
+                    rise,
+                } => (point, axis, angle, rise),
+            };
+            let turned = |v: V| turn([0.0; 3], axis, -angle * t, v);
+            let spin = mul(axis, -angle);
+            let y = turned(sub(sub(jet[0], mul(axis, rise * t)), point));
+            let first = turned(sub(jet[1], mul(axis, rise)));
+            let spun = cross(spin, y);
+            jet = [
+                add(point, y),
+                add(first, spun),
+                add(
+                    turned(jet[2]),
+                    add(mul(cross(spin, first), 2.0), cross(spin, spun)),
+                ),
+            ];
+        }
+        jet.iter().all(|v| finite(*v)).then_some(jet)
+    }
+    /// The derivatives of [`Rigid::back_jet`]'s steps bounded term by term, each step's points
+    /// in a ball about the point of its axis nearest the ball before.
+    fn bounds(&self, centre: V, radius: f64) -> Option<Bounds> {
+        let (mut z, mut r) = (centre, radius);
+        let (mut d1, mut d2, mut d3) = (0.0f64, 0.0f64, 0.0f64);
+        let mut turning = 0.0;
+        for m in self.0.steps.iter().rev() {
+            let (point, axis, w, rise) = match *m {
+                Motion::Slide { by } => {
+                    r += norm(by);
+                    d1 += norm(by);
+                    continue;
+                }
+                Motion::Turn { point, axis, angle } => (point, axis, angle.abs(), 0.0),
+                Motion::Screw {
+                    point,
+                    axis,
+                    angle,
+                    rise,
+                } => (point, axis, angle.abs(), rise.abs()),
+            };
+            let near = add(point, mul(axis, dot(axis, sub(z, point))));
+            let u0 = norm(sub(z, near)) + r + rise;
+            let u1 = d1 + rise;
+            let y1 = u1 + w * u0;
+            let y2 = d2 + 2.0 * w * u1 + w * w * u0;
+            let y3 = d3 + 3.0 * w * d2 + 3.0 * w * w * u1 + w * w * w * u0;
+            (z, r, d1, d2, d3) = (near, u0, y1, y2, y3);
+            turning += w;
+        }
+        let all = [d1, d2, d3, turning, r];
+        all.iter().all(|x| x.is_finite()).then_some(Bounds {
+            speed: d1,
+            second: d2,
+            third: d3,
+            turning,
+        })
+    }
+    /// A turn keeps a point's distance from the point of its axis nearest `centre`.
+    fn reach(&self, centre: V, radius: f64) -> Option<f64> {
+        let mut r = radius;
+        for m in &self.0.steps {
+            match *m {
+                Motion::Slide { by } => r += norm(by),
+                Motion::Turn { point, axis, .. } => {
+                    r += 2.0 * norm(cross(axis, sub(centre, point)));
+                }
+                Motion::Screw {
+                    point, axis, rise, ..
+                } => r += 2.0 * norm(cross(axis, sub(centre, point))) + rise.abs(),
+            }
+        }
+        r.is_finite().then_some(r)
     }
 }
 

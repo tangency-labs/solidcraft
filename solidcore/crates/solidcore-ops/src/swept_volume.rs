@@ -23,6 +23,7 @@ use solidcore_record::brep::sweep::{SweepDefinition, SweepMap, SweepMotion};
 use solidcore_record::brep::Budget;
 use solidcore_record::brep::{
     Brep as Record, Curve2, Edge, Face, Loop, OrientedEdge, OrientedFace, Region, Shell, Surface,
+    Vertex,
 };
 
 use crate::body::Body;
@@ -36,7 +37,10 @@ pub use solidcore::sweep::swept_volume::Motion;
 const MAX_CUTS: usize = 256;
 
 fn refused(r: Refusal) -> Error {
-    Error::Unsupported(r.reason())
+    match r {
+        Refusal::Cancelled => Error::Cancelled,
+        r => Error::Unsupported(r.reason()),
+    }
 }
 
 #[allow(clippy::needless_pass_by_value)] // a `map_err` callback
@@ -1136,9 +1140,15 @@ pub fn swept_volume_along_curve(body: &Body, path: &[crate::sweep::Curve]) -> Re
 /// ([`kernel::planar::region_loops`]), from its corners' paths and its edges' envelopes fitted
 /// to a ten-millionth of the motion's size, and extruded ([`crate::prism::extrude_planar_regions`]).
 ///
+/// Any other convex polyhedron sweeps the solid within its envelope: one closed shell of the
+/// faces it leaves and arrives by, its edges' walls and its faces' characteristics, cut where it
+/// passes through itself and proved to be the boundary ([`kernel::tumbled::envelope`]). A single
+/// step that is not swept so is swept as that motion alone ([`swept_volume`]).
+///
 /// # Errors
-/// - [`Error::Unsupported`] with the reason: a body other than a ball or such a prism (its
-///   envelope under such a motion is not built yet), a motion that does not move a ball, a
+/// - [`Error::Unsupported`] with the reason: a body other than a ball or a convex polyhedron
+///   (its envelope under such a motion is not built yet), a polyhedron whose envelope is not
+///   built or not proved, a motion that does not move a ball, a
 ///   path that does not fit, a section the kernel refuses, loops that do not close or a hole
 ///   in no outer loop, and those of [`swept_volume_along_curve`] (a prism the motion does not
 ///   move sweeps only itself, and is returned as itself);
@@ -1152,8 +1162,30 @@ pub fn swept_volume_moved(body: &Body, moves: &Moves) -> Result<Body> {
             kernel::moves::path(rigid.moves(), centre, tolerance).map_err(refused)?;
         return swept_volume_along_curve(body, &[sweep_curve(&path)?]);
     }
-    // a prism moved in the plane of its section: that section's swept region, extruded
-    swept_prism(&record, &rigid, unsupported_moved)
+    // a prism moved in the plane of its section: that section's swept region, extruded;
+    // otherwise a convex polyhedron's envelope
+    let why = match swept_prism(&record, &rigid, unsupported_moved) {
+        Err(Error::Unsupported(why)) => why,
+        other => return other,
+    };
+    let swept = swept_polyhedron(&record, &rigid);
+    if matches!(swept, Ok(_) | Err(Error::Cancelled)) || crate::cancel::is_cancelled() {
+        return swept;
+    }
+    // one step alone is a motion with exact characteristics of its own
+    if let [step] = moves.steps.as_slice() {
+        if let Ok(swept) = swept_volume(body, step) {
+            return Ok(swept);
+        }
+        if crate::cancel::is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+    }
+    if polyhedron_of(&record).is_some() {
+        swept
+    } else {
+        Err(Error::Unsupported(why))
+    }
 }
 
 /// The swept volume of `body` carried rigidly by a frame along the plane curve `path` from its
@@ -1194,6 +1226,135 @@ pub fn swept_volume_framed(body: &Body, path: &crate::sweep::Curve, up: [f64; 3]
     swept_prism(&record, &framed, unsupported_framed)
 }
 
+/// The convex polyhedron `record` is, if it is one as far as its record shows: every face
+/// flat, bounded by one loop of straight edges. Its corners are the record's vertices and each
+/// face its loop's corners in order; the kernel checks it closed and convex and turns each face
+/// to face out ([`kernel::tumbled::envelope`]).
+fn polyhedron_of(record: &Record) -> Option<kernel::tumbled::Polyhedron> {
+    let material = record.regions.iter().skip(1).filter(|r| !r.void).count();
+    if material != 1 || record.shells.len() != 1 {
+        return None;
+    }
+    let mut faces = Vec::new();
+    for face in &record.faces {
+        if !matches!(
+            face.surface,
+            Surface::Plane { .. } | Surface::PlaneThrough { .. }
+        ) {
+            return None;
+        }
+        let [Loop::Edges { edges }] = face.loops.as_slice() else {
+            return None;
+        };
+        let mut corners = Vec::new();
+        for oe in edges {
+            let edge = record.edges.get(oe.edge as usize)?;
+            if !matches!(edge.curve, solidcore_record::brep::Curve::Line { .. }) {
+                return None;
+            }
+            let [a, b] = edge.vertices;
+            corners.push(if oe.forward { a } else { b } as usize);
+        }
+        faces.push(corners);
+    }
+    Some(kernel::tumbled::Polyhedron {
+        vertices: record.vertices.iter().map(|v| v.point).collect(),
+        faces,
+    })
+}
+
+/// The swept volume of the convex polyhedron `record` under the rigid motion `moves`: the one
+/// closed shell the kernel builds of it and proves to be its boundary
+/// ([`kernel::tumbled::envelope`]), its paths fitted to a billionth of the motion's size.
+///
+/// # Errors
+/// [`Error::Unsupported`] with the kernel's reason for a body that is no convex polyhedron, or a
+/// motion whose envelope is not built or not proved; [`Error::Cancelled`]; those of
+/// [`Body::from_record_bare`].
+fn swept_polyhedron(record: &Record, moves: &dyn kernel::moves::Rigid) -> Result<Body> {
+    let poly = polyhedron_of(record).ok_or_else(|| refused(Refusal::NotConvex))?;
+    let fit = kernel::tumbled::tolerance(&poly, moves);
+    let swept = kernel::tumbled::envelope(&poly, moves, fit, &crate::cancel::is_cancelled)
+        .map_err(refused)?;
+    let tolerance = record.tolerance.max(swept.edge_tolerance());
+    piece_body(&swept.shell, record.version, tolerance)
+}
+
+/// A closed shell of the kernel's as a body.
+fn piece_body(piece: &kernel::tumbled::Piece, version: u32, tolerance: f64) -> Result<Body> {
+    let index = |n: usize| u32::try_from(n).map_err(|_| Error::Exception);
+    let vertices = piece
+        .vertices
+        .iter()
+        .map(|p| Vertex {
+            point: *p,
+            tolerance,
+        })
+        .collect();
+    let mut edges = Vec::new();
+    for e in &piece.edges {
+        let [a, b] = e.vertices;
+        edges.push(Edge {
+            curve: solidcore_convert::record_curve(e.curve.clone()).map_err(invalid)?,
+            nurbs: None,
+            interval: e.interval,
+            vertices: [index(a)?, index(b)?],
+            tolerance,
+            uses: Vec::new(),
+        });
+    }
+    let mut faces = Vec::new();
+    let mut placed = Vec::new();
+    for (i, f) in piece.faces.iter().enumerate() {
+        let mut loops = Vec::new();
+        for l in &f.loops {
+            let mut edges = Vec::new();
+            for u in l {
+                edges.push(OrientedEdge {
+                    edge: index(u.edge)?,
+                    forward: u.forward,
+                    pcurve: solidcore_convert::record_curve2(u.pcurve.clone()),
+                });
+            }
+            loops.push(Loop::Edges { edges });
+        }
+        faces.push(Face {
+            surface: solidcore_convert::record_surface(f.surface.clone()).map_err(invalid)?,
+            nurbs: None,
+            domain: f.domain,
+            loops,
+        });
+        placed.push(OrientedFace {
+            face: index(i)?,
+            forward: f.outward,
+        });
+    }
+    let out = Record {
+        version,
+        tolerance,
+        regions: vec![
+            Region {
+                shells: vec![0],
+                void: false,
+            },
+            Region {
+                shells: vec![0],
+                void: false,
+            },
+        ],
+        shells: vec![Shell::Faces {
+            faces: placed,
+            wires: Vec::new(),
+        }],
+        faces,
+        edges,
+        vertices,
+    };
+    let part = out.canonical().map_err(invalid)?;
+    let (body, _) = Body::from_record_bare(&part.brep, false, &[])?;
+    Ok(body)
+}
+
 fn unsupported_framed() -> Error {
     Error::Unsupported(
         "swept volume carried along a curve: only a prism whose ends are square to the frame's z axis, carried along a line or NURBS in a plane square to it, is swept yet",
@@ -1208,7 +1369,7 @@ fn swept_prism(
     moves: &dyn kernel::moves::Rigid,
     unsupported: fn() -> Error,
 ) -> Result<Body> {
-    let mut faces = Vec::with_capacity(record.faces.len());
+    let mut faces = Vec::new();
     for face in &record.faces {
         let Some(Loop::Edges { edges }) = face.loops.first() else {
             return Err(unsupported());
@@ -1216,7 +1377,7 @@ fn swept_prism(
         if face.loops.len() != 1 {
             return Err(unsupported());
         }
-        let mut corners = Vec::with_capacity(edges.len());
+        let mut corners = Vec::new();
         for oe in edges {
             let edge = record.edges.get(oe.edge as usize).ok_or(Error::Exception)?;
             let [a, b] = edge.vertices;
