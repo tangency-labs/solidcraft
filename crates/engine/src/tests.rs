@@ -2306,6 +2306,7 @@ mod robustness;
 mod rounded_loft_face;
 mod sphere_lens;
 mod spiral_join;
+mod spline_corner_side_saved;
 mod step_ball_blind_hole_saved;
 mod step_import_options;
 mod sweep_into_itself;
