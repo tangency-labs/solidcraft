@@ -184,7 +184,7 @@ pub(super) fn align(s: &mut Session, p: &Value) -> Result<Value> {
         p.get(key).map(|v| super::super::features::plane_param(s, Some(v), cmd)).transpose()
     };
     let (from_plane, to_plane) = (plane("from_plane")?, plane("to_plane")?);
-    let (vals, _) = s.doc.param_values();
+    let vals = s.doc.evaluation_values();
     let (from, from_normal) = world_pick(s, p, "from", "from_face", &from_plane, &vals, cmd)?;
     let (to, to_normal) = world_pick(s, p, "to", "to_face", &to_plane, &vals, cmd)?;
     if flip && from_normal.is_none() && to_normal.is_none() {
@@ -242,8 +242,15 @@ pub(super) fn align(s: &mut Session, p: &Value) -> Result<Value> {
     // Placements inside a component placed more than once move in every placement of it: the
     // command still runs (as occurrence.move does), and says so for the dialog's warning.
     let shared: Vec<&Vec<u64>> = paths.iter().filter(|path| s.occurrence_shared(path)).collect();
+    // Moves nothing: no turn and a translation within LINEAR_TOL, as a flush align leaves rounding
+    // in `d`. `ang` stays 0.0 unless the turn above is past its 1e-12 rad cutoff, and two normals
+    // that agree within rounding are about 1e-16 rad apart, so any turn Align makes is a real one.
+    let moves_nothing = ang == 0.0 && world_move[3][..3].iter().all(|v| v.abs() <= solidcraft_geom::LINEAR_TOL);
     if capture {
-        if world_move != IDENTITY || updates.iter().any(|(id, _, _)| s.pending_moves.contains_key(id)) {
+        // An align that moves nothing captures the user's own pending moves only: a shown exploded
+        // view's placement stays the view's.
+        let updates: Vec<_> = updates.into_iter().filter(|(id, _, _)| !moves_nothing || !crate::cmd::sketch::face::view_entry(s, *id)).collect();
+        if !moves_nothing || updates.iter().any(|(id, _, _)| s.pending_moves.contains_key(id)) {
             for (id, next, _) in updates {
                 s.clear_pending_move(id);
                 if let Some(x) = s.doc_mut().occurrences.iter_mut().find(|x| x.id == id) {
@@ -253,11 +260,13 @@ pub(super) fn align(s: &mut Session, p: &Value) -> Result<Value> {
                 }
             }
         }
-    } else {
+    } else if !moves_nothing {
+        // Only an align that moves something is a move of the user's own: one that moves nothing
+        // leaves the pending moves alone, so a shown exploded view's placement stays the view's.
         for (id, next, local_delta) in updates {
             let doc_transform = s.doc.occurrences.iter().find(|o| o.id == id).map(|o| o.transform).unwrap_or(IDENTITY);
             let prior_uncaptured = s.uncaptured_moves().get(&id).copied();
-            s.pending_moves.insert(id, next);
+            s.set_pending_move(id, next);
             let step = crate::occurrences::captured_move_from_delta(id, solidcraft_doc::MoveSpace::Local, &local_delta, None);
             s.record_pending_move(id, doc_transform, prior_uncaptured, None, next, step);
         }

@@ -87,6 +87,7 @@ impl JsonSchema for SelectItem {
             "description": "What to select, by `type`. Keys a type doesn't read are ignored. A face or edge needs `body` and an `index` or a `point` (both are accepted); the engine finds the other.",
             "anyOf": [
                 variant("body", "A body, by name.", serde_json::json!({"name": text()}), &["name"]),
+                variant("joint_origin", "A named joint origin, by its exact name.", serde_json::json!({"name": text()}), &["name"]),
                 pick("face", "A face of a body, by index or by a point on it (world mm, within Measure's pick tolerance)."),
                 pick("edge", "An edge of a body, by index or by a point on it (world mm, within Measure's pick tolerance)."),
                 variant("vertex", "A vertex of a body, at a point.", serde_json::json!({"body": text(), "point": point()}), &["body", "point"]),
@@ -233,7 +234,8 @@ pub struct EdgeLoopResult {
 /// `select.all`: in an open sketch it selects every curve of that sketch, construction curves
 /// too, and every point of it that is on no curve; projected geometry and the sketch's origin are
 /// left out. With a drawing open and the model not focused it selects the views, dimensions,
-/// balloons and notes on one of its sheets. Otherwise it selects every shown body. It replaces the selection; refused when that
+/// balloons, notes and tables on one of its sheets; placed images require explicit selection.
+/// Otherwise it selects every shown body. It replaces the selection; refused when that
 /// would be more than 10,000 items. Not an undo step. Ctrl+A (Cmd+A).
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]

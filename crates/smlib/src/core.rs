@@ -51,9 +51,9 @@ mod trim_tests;
 
 #[cfg(test)]
 pub(crate) use convert::from_arrays;
-pub(crate) use convert::{from_arrays_with_shell_order, to_arrays, to_arrays_sampled_trims};
+pub(crate) use convert::{from_arrays_with_shell_order, plane_placement, to_arrays, to_arrays_sampled_trims};
 pub(crate) use measure::{
-    area, bounds, check, check_local, check_scoped, check_with, classify_point, classify_points, curve_face_gap_bound, edge_face_distance,
+    area, bounds, check, check_local, check_owned, check_scoped, classify_point, classify_points, curve_face_gap_bound, edge_face_distance,
     face_flat_corners, is_manifold_solid, mass_properties, solid_count,
 };
 
@@ -136,9 +136,9 @@ static POOL: Mutex<Pool<Kernel>> = Mutex::new(Pool { idle: Vec::new(), running: 
 static SHARED_MEMOS: Mutex<Option<solidcore_ops::session::SharedMemos>> = Mutex::new(None);
 
 /// Names this crate's fixes ([`fixes`]) to solidcore-ops' session, once: the kernels of its
-/// calls then run with the fixes this crate's own kernels run with ([`fresh`]). Without it
-/// solidcore-ops runs with every fix off, so a call the app makes through solidcore-ops (a
-/// measure, a planar boolean) ran on another kernel behaviour than the modelling beside it.
+/// calls then run with the fixes this crate's own kernels run with ([`fresh`]). A call the app
+/// makes through solidcore-ops before this runs with them too: the workspace builds
+/// solidcore-ops with its feature `all-fixes`.
 pub(crate) fn start() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
@@ -307,20 +307,13 @@ fn call_on<T: dump::Answer>(
     r
 }
 
-/// A call the capi checks for `SM_SUCCESS`, treating any other status as no answer: an error
-/// that stands for an SMLib status exactly ([`SolidError::sm_status`](solidcore::SolidError::sm_status),
-/// solidcore#1452) is `None`. Every other solidcore error
-/// (unported code, invalid input to an adapter, a missing record...) is not a status the C++
-/// path returns, so it fails the call instead of hiding as a skipped entity. So does a status
-/// error whose cause chain holds a solidcore-side failure or a cancellation
-/// ([`SolidError::is_status_answer`](solidcore::SolidError::is_status_answer)), or a blend
-/// certificate that spent its work budget
-/// ([`SolidError::is_not_certified`](solidcore::SolidError::is_not_certified)), the rule of
-/// solidcore-ops' `session::answer`.
+/// Use the same rule as solidcore-ops for a query that gives no answer.
+/// [`solidcore_ops::error::is_no_answer`] keeps unported calls, cancellations and
+/// exhausted blend certificates visible as errors even when another failure wraps them.
 pub(crate) fn answer<T>(r: std::result::Result<T, solidcore::SolidError>) -> std::result::Result<Option<T>, solidcore::SolidError> {
     match r {
         Ok(v) => Ok(Some(v)),
-        Err(e) if e.is_status_answer() && !std::iter::successors(Some(&e), |e| e.cause()).any(|e| e.is_not_certified()) => Ok(None),
+        Err(e) if solidcore_ops::error::is_no_answer(&e) => Ok(None),
         Err(e) => Err(e),
     }
 }
@@ -366,6 +359,30 @@ pub(crate) fn make_box(origin: [f64; 3], size: [f64; 3]) -> Result<Body> {
 /// ([`solidcore_ops::make_cylinder`]).
 pub(crate) fn make_cylinder(origin: [f64; 3], radius: f64, height: f64) -> Result<Body> {
     call::ops("create_cylinder", || solidcore_ops::make_cylinder(origin, radius, height))
+}
+
+/// A sheet of one face on the B-spline surface a control net gives
+/// ([`solidcore_ops::net_sheet::sheet_from_net`]), taken as a body with the record's order: the
+/// outer error is the call's (a cancel, a panic, the kernel failing while it builds the sheet or
+/// reads it back as a body), the inner one the net's typed refusal.
+#[allow(clippy::type_complexity)]
+pub(crate) fn sheet_from_net(
+    degree: [usize; 2],
+    knots: Option<[Vec<f64>; 2]>,
+    points: &[Vec<[f64; 3]>],
+    weights: Option<&[Vec<f64>]>,
+) -> Result<std::result::Result<(Body, solidcore_ops::net_sheet::NetSheet), solidcore_ops::net_sheet::NetSheetRefusal>> {
+    use solidcore_ops::net_sheet::{NetSheetRefusal, sheet_from_net};
+    call::ops("sheet_from_net", || {
+        let (record, sheet) = match sheet_from_net(degree, knots, points, weights) {
+            Ok(made) => made,
+            // The kernel's own failure, a stop among them, is the call's, not a refusal of the net.
+            Err(NetSheetRefusal::Failed(e)) => return Err(e),
+            Err(why) => return Ok(Err(why)),
+        };
+        let (body, _) = Body::from_record(&record, true)?;
+        Ok(Ok((body, sheet)))
+    })
 }
 
 /// A sphere, radius positive ([`solidcore_ops::make_sphere`]).

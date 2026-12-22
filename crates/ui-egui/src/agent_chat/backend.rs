@@ -52,11 +52,14 @@ pub struct Usage {
     pub input_tokens: Option<u64>,
     pub output_tokens: Option<u64>,
     pub context_window: Option<u64>,
+    /// Effective auto-compaction window when smaller than [`Self::context_window`]
+    /// (for example Claude Code's `autoCompactWindow` or `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE`).
+    pub compact_window: Option<u64>,
 }
 
 impl Usage {
     pub fn is_empty(&self) -> bool {
-        self.input_tokens.is_none() && self.output_tokens.is_none() && self.context_window.is_none()
+        self.input_tokens.is_none() && self.output_tokens.is_none() && self.context_window.is_none() && self.compact_window.is_none()
     }
 
     /// Overlay any present fields from `next` onto `self`.
@@ -69,6 +72,9 @@ impl Usage {
         }
         if next.context_window.is_some() {
             self.context_window = next.context_window;
+        }
+        if next.compact_window.is_some() {
+            self.compact_window = next.compact_window;
         }
     }
 }

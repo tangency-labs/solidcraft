@@ -30,20 +30,7 @@ pub use crate::continuity_order::Continuity;
 use crate::surfaces::Chain;
 use crate::{KernelError, Result};
 
-/// One station of a boundary: where the bridge starts, the direction it leaves in, and what the
-/// support surface does there along that direction.
-#[derive(Clone, Copy, Debug)]
-pub struct Frame {
-    /// The point on the boundary.
-    pub p: Vec3,
-    /// Unit direction the bridge leaves *towards the other boundary*, in the tangent plane of
-    /// the support surface at `p`.
-    pub leave: Vec3,
-    /// The support surface's curvature vector along `leave` (zero on a plane).
-    pub bend: Vec3,
-    /// The arclength derivative of `bend` along `leave` (zero on a plane).
-    pub bend_change: Vec3,
-}
+pub use solidcraft_kernel_api::op_values::Frame;
 
 /// The edges of `body` picked by points on them, chained: each runs on from the last, and the
 /// chain may close. Each is an edge of the body's record (its index) with whether the chain runs
@@ -189,8 +176,8 @@ impl ChainLine {
             curves.push((c, [a, z]));
         }
         let closed = closes(r, chain);
-        if closed && let Some(first) = samples.first().copied() {
-            push(&mut samples, first.p, chain.len().saturating_sub(1), first.t);
+        if closed && let (Some(first), Some(last)) = (samples.first().copied(), samples.last().copied()) {
+            push(&mut samples, first.p, last.edge, last.t);
         }
         let line = ChainLine { curves, samples, closed };
         let total = line.length();
@@ -217,7 +204,7 @@ impl ChainLine {
         let (lo, hi) = (self.samples.get(hi - 1).ok_or_else(fail)?, self.samples.get(hi).ok_or_else(fail)?);
         let span = hi.s - lo.s;
         // The zero-length join between two edges: the end of the edge it belongs to.
-        let t = if span > 1e-12 { lo.t + (hi.t - lo.t) * ((s - lo.s) / span).clamp(0.0, 1.0) } else { lo.t };
+        let t = if span > 1e-12 && lo.edge == hi.edge { lo.t + (hi.t - lo.t) * ((s - lo.s) / span).clamp(0.0, 1.0) } else { lo.t };
         Ok(Station { p: self.point(lo.edge, t)?, edge: lo.edge, t })
     }
 
@@ -260,17 +247,18 @@ impl ChainLine {
     /// nearest point of the fine polyline, then refined on that edge's own curve between the
     /// samples either side (golden-section search).
     fn nearest_with_distance(&self, p: Vec3) -> (f64, Option<f64>) {
-        let mut best = (f64::INFINITY, 0.0, 0usize, 0.0, 0.0);
-        for w in self.samples.windows(2) {
+        let closing_idx = self.closed.then(|| self.samples.len().saturating_sub(2));
+        let mut best = (f64::INFINITY, 0.0, 0usize, 0.0, 0.0, false);
+        for (idx, w) in self.samples.windows(2).enumerate() {
             let (Some(a), Some(b)) = (w.first(), w.get(1)) else { continue };
             let len = a.p.dist(b.p);
             let f = if len > 1e-12 { ((p - a.p).dot(b.p - a.p) / (len * len)).clamp(0.0, 1.0) } else { 0.0 };
             let d = p.dist(a.p + (b.p - a.p) * f);
             if d < best.0 && a.edge == b.edge {
-                best = (d, a.s + len * f, a.edge, a.t, b.t);
+                best = (d, a.s + len * f, a.edge, a.t, b.t, closing_idx == Some(idx));
             }
         }
-        let (chord, s, edge, ta, tb) = best;
+        let (chord, s, edge, ta, tb, at_closing) = best;
         if !chord.is_finite() {
             return (s, None);
         }
@@ -292,6 +280,15 @@ impl ChainLine {
             }
             Some(ends.min(d(0.5 * (lo + hi)))).filter(|x| x.is_finite())
         });
+        let on_curve = if at_closing {
+            let seam_start = self.samples.first().and_then(|first| self.point(first.edge, first.t).ok()).map(|q| q.dist(p)).filter(|x| x.is_finite());
+            match (on_curve, seam_start) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            }
+        } else {
+            on_curve
+        };
         // The chord locates a candidate interval. Only a point on the trimmed curve measures the gap.
         (s, on_curve)
     }

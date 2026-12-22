@@ -54,14 +54,7 @@ pub(crate) fn drop_deleted(app: &mut SolveApp) {
 pub(crate) fn filter_selection(session: &solidcraft_engine::Session, owner: (u64, u64), picks: &mut Vec<solidcraft_engine::Sel>) {
     let on = session.doc.drawing(owner.0).map(|drawing| drawing.on_sheet(owner.1));
     picks.retain(|pick| match pick {
-        solidcraft_engine::Sel::Drawing { drawing, object } => {
-            *drawing == owner.0
-                && on.as_ref().is_some_and(|on| {
-                    [&on.views, &on.dimensions, &on.balloons, &on.images, &on.tags, &on.tables, &on.notes, &on.sketches, &on.fills]
-                        .iter()
-                        .any(|objects| objects.contains(object))
-                })
-        }
+        solidcraft_engine::Sel::Drawing { drawing, object } => *drawing == owner.0 && on.as_ref().is_some_and(|on| on.contains(*object)),
         _ => true,
     });
 }
@@ -179,8 +172,45 @@ fn open_local(app: &mut SolveApp, drawing: u64, sheet: u64, new: bool, beside: b
     Ok(id)
 }
 
+/// Window effects of `drawing.close` (#31548): the drawing's Sheet views go with the close, so
+/// its focused tab cannot bind the closed drawing open again (`bind`) and leave Drawing's undo
+/// refusing the model's steps. New drawing… keeps them: it sets `return_to` to show its setup
+/// page in place of the focused Sheet, so those views are not this close's.
+pub(crate) fn command_closed(app: &mut SolveApp, reply: &serde_json::Value) {
+    if !app.preferences.design_sub_tab_sheets {
+        return; // the close's mirror of [`command_opened`]: sheet views the design manages itself
+    }
+    let Some(closed) = reply.get("closed").and_then(serde_json::Value::as_str).and_then(ids::decode) else { return };
+    if app.drawing_workspace.return_to == Some(closed) {
+        return;
+    }
+    let doomed: Vec<u64> = app
+        .docs
+        .views
+        .views()
+        .iter()
+        .chain(app.docs.views.windows().iter().flat_map(|window| window.views.views()))
+        .filter(|view| owned_by(&app.session, view, closed))
+        .map(|view| view.id)
+        .collect();
+    if doomed.is_empty() {
+        return; // no view of this drawing is open
+    }
+    crate::documents::change_views(app, |views| views.drop_views(|view| !doomed.contains(&view.id)));
+}
+
+/// Whether a view is a Sheet view of this drawing.
+fn owned_by(session: &solidcraft_engine::Session, view: &DesignView, drawing: u64) -> bool {
+    view.kind == ViewKind::Sheet && resolve_for_session(session, view.subject.as_deref()).is_some_and(|(owner, _)| owner == drawing)
+}
+
 /// Window effects of public drawing commands. Headless Session execution has no UI effects.
 pub(crate) fn command_opened(app: &mut SolveApp, id: &str, reply: &serde_json::Value) {
+    // A drawing opened or made by any path ends New drawing…'s setup page: the drawing it left is
+    // no longer the one to go back to, and a later close must take the views (#31733).
+    if matches!(id, "drawing.open" | "drawing.create") {
+        app.drawing_workspace.return_to = None;
+    }
     if !app.preferences.design_sub_tab_sheets || !matches!(id, "drawing.open" | "drawing.create" | "drawing.sheet.add") {
         return;
     }

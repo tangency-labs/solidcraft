@@ -157,6 +157,10 @@ pub struct Caches {
     /// [`Self::uv_drop_memo`] is. Off when [`Kernel::memoize_curve_caches`] is false; clearing it
     /// changes no result, only speed.
     pub(crate) face_box_memo: Arc<Mutex<crate::query::face::bounds_memo::FaceBoxMemo>>,
+    /// Not upstream (#33805): a memo a higher layer keeps through the kernel, typed by that
+    /// layer (the offset's sampled nets, `offset::construction::sheets::SampledNetMemo`, which
+    /// this base layer cannot name). Clearing it changes no result, only speed.
+    pub(crate) layer_memo: Arc<Mutex<Option<Box<dyn std::any::Any + Send>>>>,
     /// Not upstream (#18166): whether a lazily built UV trim raises its edge's tolerance by
     /// the trim's proved distance from the edge (`topology::edgeuse::p3::trim_raise_distance`),
     /// as it does by default, or by upstream's sampled distance, as a file's translation asks
@@ -220,6 +224,7 @@ impl Default for Caches {
             fit_gap_memo: Arc::default(),
             uv_drop_memo: Arc::default(),
             face_box_memo: Arc::default(),
+            layer_memo: Arc::default(),
             prove_lazy_trim_raise: true,
             hold_trim_raise: Cell::new(false),
             refit_raising_trims: Cell::new(false),
@@ -251,7 +256,7 @@ impl Caches {
 }
 
 /// How many counters [`WorkCounters`] holds.
-const COUNTERS: usize = 77;
+const COUNTERS: usize = 86;
 
 /// Counts taken from a kernel's [`WorkCounters`] ([`WorkCounters::take_counted`]): each
 /// counter that was not zero, by its place in the struct, with its count. Kept per answer
@@ -288,6 +293,7 @@ pub struct WorkCounters {
     feet_tm_coefficients: Cell<u64>,
     mass_iso_evaluations: Cell<u64>,
     mass_closure_evaluations: Cell<u64>,
+    mass_turned_passes: Cell<u64>,
     coincident_curves_classified: Cell<u64>,
     containment_edge_drops: Cell<u64>,
     loop_walks: Cell<u64>,
@@ -321,6 +327,7 @@ pub struct WorkCounters {
     line_boxes_dropped_across: Cell<u64>,
     contact_stretch_certifications: Cell<u64>,
     uv_trim_builds: Cell<u64>,
+    moved_edges_unproved: Cell<u64>,
     trim_deviation_bounds: Cell<u64>,
     split_face_classifications: Cell<u64>,
     fillet_split_face_classifications: Cell<u64>,
@@ -336,11 +343,13 @@ pub struct WorkCounters {
     shells: Cell<u64>,
     booleans: Cell<u64>,
     cylinder_rings: Cell<u64>,
+    mates_worked_ahead: Cell<u64>,
     apart_unions: Cell<u64>,
     volume_sign_decisions: Cell<u64>,
     move_trim_bisection_pieces: Cell<u64>,
     trim_bisection_pieces: Cell<u64>,
     moved_trims_proved: Cell<u64>,
+    intersection_trims_carried: Cell<u64>,
     edge_tight_box_solves: Cell<u64>,
     fit_gap_calcs: Cell<u64>,
     ball_sections: Cell<u64>,
@@ -348,6 +357,11 @@ pub struct WorkCounters {
     blend_knot_line_checks: Cell<u64>,
     surface_control_net_weight_passes: Cell<u64>,
     rational_surface_approximation_rounds: Cell<u64>,
+    boundary_solve_cache_copies: Cell<u64>,
+    derived_cache_tree_builds: Cell<u64>,
+    face_trim_domains: Cell<u64>,
+    heal_candidate_snapshots: Cell<u64>,
+    heal_candidate_checks: Cell<u64>,
 }
 
 impl WorkCounters {
@@ -491,6 +505,13 @@ impl WorkCounters {
     #[must_use]
     pub fn mass_closure_evaluations(&self) -> u64 {
         self.mass_closure_evaluations.get()
+    }
+
+    /// Bodies the precise mass properties measured a second time, turned so that the one
+    /// direction they are thin along is z (`turned_pass`). Not the fork's.
+    #[must_use]
+    pub fn mass_turned_passes(&self) -> u64 {
+        self.mass_turned_passes.get()
     }
 
     /// Edge curves of two coincident faces that `FaceIntersect` classifies on both: those
@@ -753,6 +774,15 @@ impl WorkCounters {
         self.uv_trim_builds.get()
     }
 
+    /// Moved edges a curved trim extension took on its measured gaps alone
+    /// (`topology::brep::trim_extend::curved`): their distance from the surface could not be
+    /// enclosed (a procedural blend's net only approximates the surface; a surface with no
+    /// net), so nothing bounds it between the points measured. Not the fork's.
+    #[must_use]
+    pub fn moved_edges_unproved(&self) -> u64 {
+        self.moved_edges_unproved.get()
+    }
+
     /// Certified bounds on a new UV trim's distance from its edge
     /// (`topology::edgeuse::p3::trim_deviation_bound`, and its same-parameter form
     /// `trim_same_parameter_deviation_bound` that gates a boolean's carried trims): each
@@ -887,6 +917,17 @@ impl WorkCounters {
         self.cylinder_rings.get()
     }
 
+    /// Offset mates an offset lists for the work ahead on the kept workers
+    /// (`work_out_mates_ahead`, #27064): each one an intersection its mate may take, so one its
+    /// mate never makes is work for nothing. Counted as listed, before the machine decides
+    /// whether any worker takes them (none where the kernel works alone, or no worker is
+    /// spare), so the count is the offset's and the same on any machine, as every work counter
+    /// is. Not the fork's.
+    #[must_use]
+    pub fn mates_worked_ahead(&self) -> u64 {
+        self.mates_worked_ahead.get()
+    }
+
     /// Unions of two solids proved apart made side by side, without a boolean
     /// (`boolean::apart::union_apart`). Not the fork's.
     #[must_use]
@@ -896,7 +937,9 @@ impl WorkCounters {
 
     /// Signs of a closed body's volume decided from its enclosure: the calls of
     /// `mass::enclosure::volume_sign`, the step that ends a proof that a body is valid and
-    /// faces out (`topology::brep::valid_and_outward_failure`). Not the fork's.
+    /// faces out (`topology::brep::valid_and_outward_failure`), its `volume_sign_within_cells`,
+    /// and `faces_volume_sign` (a closed shell's part, as a record's cavities are read). Not
+    /// the fork's.
     #[must_use]
     pub fn volume_sign_decisions(&self) -> u64 {
         self.volume_sign_decisions.get()
@@ -935,6 +978,15 @@ impl WorkCounters {
     #[must_use]
     pub fn moved_trims_proved(&self) -> u64 {
         self.moved_trims_proved.get()
+    }
+
+    /// Trims a boolean carried onto an edge its intersection made on a cylinder or a torus
+    /// (`boolean::merge::p2`'s `copy_uv_trim_curves_of_other_face`), each after its gap from
+    /// the edge at equal parameters was proved within the edge's tolerance, so a test can
+    /// check that the carry happens. Not the fork's.
+    #[must_use]
+    pub fn intersection_trims_carried(&self) -> u64 {
+        self.intersection_trims_carried.get()
     }
 
     /// Tight boxes of edge curves solved
@@ -983,6 +1035,50 @@ impl WorkCounters {
         self.rational_surface_approximation_rounds.get()
     }
 
+    /// Whole copies of a surface cache (its tree, patches and surface) made for the solves
+    /// of a surface/surface intersection's boundary start points
+    /// (`SurfaceIntersector::find_boundary_start_points`), which upstream runs on the
+    /// surface's one cache: each a pass over the surface's whole decomposition. Not the
+    /// fork's (#26359).
+    #[must_use]
+    pub fn boundary_solve_cache_copies(&self) -> u64 {
+        self.boundary_solve_cache_copies.get()
+    }
+
+    /// Builds of the surface decomposition a trimmed surface cache starts from
+    /// (`SmSurfaceCache::BuildTree` for a derived cache): each a pass over the surface's
+    /// whole net, before any face boundary is implanted. One the surface's memo answers
+    /// (`BaseTreeMemo`) is not counted. Not the fork's (#26359).
+    #[must_use]
+    pub fn derived_cache_tree_builds(&self) -> u64 {
+        self.derived_cache_tree_builds.get()
+    }
+
+    /// Face trim domains a fillet's split worked out from the face's trim curves, to classify
+    /// points on the two faces of a split (#6478): a split keeps each face's domain for all
+    /// its classifications, so this grows with the faces split, not with the points.
+    #[must_use]
+    pub fn face_trim_domains(&self) -> u64 {
+        self.face_trim_domains.get()
+    }
+
+    /// Copies of a whole B-rep that the partial-coincidence heal took to try a candidate edit
+    /// and roll it back if refused (`heal::partial_coincidence`'s rollback guard). A candidate
+    /// its certification refuses takes none (#32995): with one copy each, the heal grew with
+    /// the candidates times the body's size. Not the fork's.
+    #[must_use]
+    pub fn heal_candidate_snapshots(&self) -> u64 {
+        self.heal_candidate_snapshots.get()
+    }
+
+    /// Checks of a B-rep as it was before a candidate edit of the partial-coincidence heal
+    /// (its local check, loop crossings and seams), made only for an edit that is kept up to
+    /// them (#32995). Not the fork's.
+    #[must_use]
+    pub fn heal_candidate_checks(&self) -> u64 {
+        self.heal_candidate_checks.get()
+    }
+
     /// Zeroes every count (`SmWorkCounters::Reset`).
     pub fn reset(&self) {
         self.face_pairs.set(0);
@@ -1002,6 +1098,7 @@ impl WorkCounters {
         self.feet_tm_coefficients.set(0);
         self.mass_iso_evaluations.set(0);
         self.mass_closure_evaluations.set(0);
+        self.mass_turned_passes.set(0);
         self.coincident_curves_classified.set(0);
         self.containment_edge_drops.set(0);
         self.loop_walks.set(0);
@@ -1035,6 +1132,7 @@ impl WorkCounters {
         self.seam_tests.set(0);
         self.contact_stretch_certifications.set(0);
         self.uv_trim_builds.set(0);
+        self.moved_edges_unproved.set(0);
         self.trim_deviation_bounds.set(0);
         self.split_face_classifications.set(0);
         self.fillet_split_face_classifications.set(0);
@@ -1050,11 +1148,13 @@ impl WorkCounters {
         self.shells.set(0);
         self.booleans.set(0);
         self.cylinder_rings.set(0);
+        self.mates_worked_ahead.set(0);
         self.apart_unions.set(0);
         self.volume_sign_decisions.set(0);
         self.move_trim_bisection_pieces.set(0);
         self.trim_bisection_pieces.set(0);
         self.moved_trims_proved.set(0);
+        self.intersection_trims_carried.set(0);
         self.edge_tight_box_solves.set(0);
         self.fit_gap_calcs.set(0);
         self.ball_sections.set(0);
@@ -1062,6 +1162,11 @@ impl WorkCounters {
         self.blend_knot_line_checks.set(0);
         self.surface_control_net_weight_passes.set(0);
         self.rational_surface_approximation_rounds.set(0);
+        self.boundary_solve_cache_copies.set(0);
+        self.derived_cache_tree_builds.set(0);
+        self.face_trim_domains.set(0);
+        self.heal_candidate_snapshots.set(0);
+        self.heal_candidate_checks.set(0);
     }
 
     /// Counts one solve of an edge curve's tight box.
@@ -1074,6 +1179,12 @@ impl WorkCounters {
     pub(crate) fn add_moved_trim_proved(&self) {
         self.moved_trims_proved
             .set(self.moved_trims_proved.get().saturating_add(1));
+    }
+
+    /// Counts one trim carried onto an intersection edge on a cylinder or a torus.
+    pub(crate) fn add_intersection_trim_carried(&self) {
+        self.intersection_trims_carried
+            .set(self.intersection_trims_carried.get().saturating_add(1));
     }
 
     /// Counts `pieces` bisection pieces evaluated while certifying a moved trim's gap.
@@ -1141,6 +1252,13 @@ impl WorkCounters {
         self.cylinder_rings.set(n);
     }
 
+    /// Counts `n` offset mates worked out ahead.
+    pub fn add_mates_worked_ahead(&self, n: usize) {
+        let n = u64::try_from(n).unwrap_or(u64::MAX);
+        self.mates_worked_ahead
+            .set(self.mates_worked_ahead.get().saturating_add(n));
+    }
+
     /// Counts one union of two solids made side by side.
     pub(crate) fn add_apart_union(&self) {
         self.apart_unions
@@ -1163,6 +1281,12 @@ impl WorkCounters {
     pub(crate) fn add_uv_trim_build(&self) {
         self.uv_trim_builds
             .set(self.uv_trim_builds.get().saturating_add(1));
+    }
+
+    /// Counts one moved edge taken on its measured gaps alone.
+    pub(crate) fn add_moved_edge_unproved(&self) {
+        self.moved_edges_unproved
+            .set(self.moved_edges_unproved.get().saturating_add(1));
     }
 
     /// Counts one certified bound on a trim's distance from its edge.
@@ -1327,6 +1451,18 @@ impl WorkCounters {
         );
     }
 
+    /// Counts one whole copy of a surface cache made for a boundary start-point solve.
+    pub(crate) fn add_boundary_solve_cache_copy(&self) {
+        self.boundary_solve_cache_copies
+            .set(self.boundary_solve_cache_copies.get().saturating_add(1));
+    }
+
+    /// Counts one build of the surface decomposition a trimmed surface cache starts from.
+    pub(crate) fn add_derived_cache_tree_build(&self) {
+        self.derived_cache_tree_builds
+            .set(self.derived_cache_tree_builds.get().saturating_add(1));
+    }
+
     /// Counts `visits` slots and keys visited for a list operand merge's records.
     pub(crate) fn add_merge_record_visits(&self, visits: u64) {
         self.merge_record_visits
@@ -1345,6 +1481,24 @@ impl WorkCounters {
             .set(self.face_extreme_control_points.get().saturating_add(n));
     }
 
+    /// Counts one face trim domain worked out for a split's classifications.
+    pub fn add_face_trim_domain(&self) {
+        self.face_trim_domains
+            .set(self.face_trim_domains.get().saturating_add(1));
+    }
+
+    /// Counts one copy of a B-rep taken to try a partial-coincidence heal candidate.
+    pub(crate) fn add_heal_candidate_snapshot(&self) {
+        self.heal_candidate_snapshots
+            .set(self.heal_candidate_snapshots.get().saturating_add(1));
+    }
+
+    /// Counts one check of a B-rep as it was before a partial-coincidence heal candidate.
+    pub(crate) fn add_heal_candidate_check(&self) {
+        self.heal_candidate_checks
+            .set(self.heal_candidate_checks.get().saturating_add(1));
+    }
+
     /// Counts one evaluation of a mass-property iso-curve integrand.
     pub(crate) fn add_mass_iso_evaluation(&self) {
         self.mass_iso_evaluations
@@ -1355,6 +1509,12 @@ impl WorkCounters {
     pub(crate) fn add_mass_closure_evaluation(&self) {
         self.mass_closure_evaluations
             .set(self.mass_closure_evaluations.get().saturating_add(1));
+    }
+
+    /// Counts one body measured again turned ([`WorkCounters::mass_turned_passes`]).
+    pub(crate) fn add_mass_turned_pass(&self) {
+        self.mass_turned_passes
+            .set(self.mass_turned_passes.get().saturating_add(1));
     }
 
     /// Every counter, in the order the struct declares them ([`Counted`] names them by it).
@@ -1378,6 +1538,7 @@ impl WorkCounters {
             feet_tm_coefficients,
             mass_iso_evaluations,
             mass_closure_evaluations,
+            mass_turned_passes,
             coincident_curves_classified,
             containment_edge_drops,
             loop_walks,
@@ -1411,6 +1572,7 @@ impl WorkCounters {
             line_boxes_dropped_across,
             contact_stretch_certifications,
             uv_trim_builds,
+            moved_edges_unproved,
             trim_deviation_bounds,
             split_face_classifications,
             fillet_split_face_classifications,
@@ -1426,11 +1588,13 @@ impl WorkCounters {
             shells,
             booleans,
             cylinder_rings,
+            mates_worked_ahead,
             apart_unions,
             volume_sign_decisions,
             move_trim_bisection_pieces,
             trim_bisection_pieces,
             moved_trims_proved,
+            intersection_trims_carried,
             edge_tight_box_solves,
             fit_gap_calcs,
             ball_sections,
@@ -1438,6 +1602,11 @@ impl WorkCounters {
             blend_knot_line_checks,
             surface_control_net_weight_passes,
             rational_surface_approximation_rounds,
+            boundary_solve_cache_copies,
+            derived_cache_tree_builds,
+            face_trim_domains,
+            heal_candidate_snapshots,
+            heal_candidate_checks,
         } = self;
         [
             face_pairs,
@@ -1457,6 +1626,7 @@ impl WorkCounters {
             feet_tm_coefficients,
             mass_iso_evaluations,
             mass_closure_evaluations,
+            mass_turned_passes,
             coincident_curves_classified,
             containment_edge_drops,
             loop_walks,
@@ -1490,6 +1660,7 @@ impl WorkCounters {
             line_boxes_dropped_across,
             contact_stretch_certifications,
             uv_trim_builds,
+            moved_edges_unproved,
             trim_deviation_bounds,
             split_face_classifications,
             fillet_split_face_classifications,
@@ -1505,11 +1676,13 @@ impl WorkCounters {
             shells,
             booleans,
             cylinder_rings,
+            mates_worked_ahead,
             apart_unions,
             volume_sign_decisions,
             move_trim_bisection_pieces,
             trim_bisection_pieces,
             moved_trims_proved,
+            intersection_trims_carried,
             edge_tight_box_solves,
             fit_gap_calcs,
             ball_sections,
@@ -1517,6 +1690,11 @@ impl WorkCounters {
             blend_knot_line_checks,
             surface_control_net_weight_passes,
             rational_surface_approximation_rounds,
+            boundary_solve_cache_copies,
+            derived_cache_tree_builds,
+            face_trim_domains,
+            heal_candidate_snapshots,
+            heal_candidate_checks,
         ]
     }
 
@@ -1822,7 +2000,7 @@ impl Default for KernelOptions {
 #[inline(never)]
 fn stopped_error(token: &CancelToken, operation: &'static str) -> SolidError {
     match token.out_of_fuel() {
-        Some((spent, limit)) if !token.flagged() => SolidError::OutOfFuel {
+        Some((spent, limit)) if !token.is_explicitly_cancelled() => SolidError::OutOfFuel {
             operation,
             spent,
             limit,
@@ -2027,7 +2205,7 @@ impl CancelToken {
             }
             if !work.charge(Some(1)) {
                 // Real stop signals remain observable after optional analysis stops.
-                return Some(if current.flagged() {
+                return Some(if current.is_explicitly_cancelled() {
                     SolidError::Cancelled { operation }
                 } else {
                     work.stopped(operation)
@@ -2056,10 +2234,15 @@ impl CancelToken {
         }
     }
 
-    /// Whether [`Self::cancel`] was called on this token or one it was joined with, without
-    /// polling (spending) anything.
-    fn flagged(&self) -> bool {
-        self.flag.load(Ordering::Relaxed) || self.also.as_deref().is_some_and(CancelToken::flagged)
+    /// Whether [`Self::cancel`] was signalled on this token or one it was joined with.
+    /// Reading the flag does not spend fuel or advance a poll count.
+    #[must_use]
+    pub fn is_explicitly_cancelled(&self) -> bool {
+        self.flag.load(Ordering::Relaxed)
+            || self
+                .also
+                .as_deref()
+                .is_some_and(CancelToken::is_explicitly_cancelled)
     }
 
     /// Whether [`Self::cancel`] has been called since construction or the last
@@ -2098,6 +2281,12 @@ impl CancelToken {
         Ok(())
     }
 }
+
+/// Not upstream: the derived (`Debug`) text of the last curve memo key a memo digest wrote,
+/// with that key ([`Kernel::memo_key_text`]). Opaque: only the memo digests read or fill it;
+/// the key is held as `Any`, so this base layer names no curve type.
+#[derive(Debug, Default)]
+pub struct MemoKeyText(pub(crate) RefCell<Option<(Box<dyn core::any::Any + Send>, String)>>);
 
 /// Per-session kernel state passed to operations (upstream `SmContext`).
 ///
@@ -2204,6 +2393,12 @@ pub struct Kernel {
     /// ([`crate::geom::check_memo::CheckMemo`]), on with [`Kernel::memoize_curve_caches`]. A [`RefCell`]: it is never borrowed across a
     /// computation, and a hit returns what working it out again returns.
     pub check_memo: RefCell<crate::geom::check_memo::CheckMemo>,
+    /// Not upstream: the derived (`Debug`) text of the last curve memo key a memo digest
+    /// wrote, with that key ([`crate::curve::curve::p5::CurveMemoKey::write_debug`]): the
+    /// model check digests the same key for every edge. A [`RefCell`]: it is never borrowed
+    /// across a computation, and the text is reused only for a key equal to it bit for bit,
+    /// so a digest is the same bytes as formatting the key again.
+    pub memo_key_text: MemoKeyText,
     /// Not upstream (check-once): the kernel's certificates, one store for every proof whose
     /// answer is a fact about content ([`crate::geom::certificates`]): a blend or offset face's
     /// record recertified, an offset net's distance from its offset. Each answer is kept by the
@@ -2414,6 +2609,7 @@ impl Kernel {
             check_memo: RefCell::new(crate::geom::check_memo::CheckMemo::sharing(
                 &k.check_memo.borrow().clean_digests(),
             )),
+            memo_key_text: MemoKeyText::default(),
             // (shared with the parent: a hit returns what recertifying the same blend again
             // returns, so the certificates the parent finished serve the copy's workers too)
             certificates: Arc::clone(&k.certificates),
@@ -2544,6 +2740,7 @@ impl Kernel {
             blend_w_memo: RefCell::default(),
             loop_area_memo: RefCell::default(),
             check_memo: RefCell::default(),
+            memo_key_text: MemoKeyText::default(),
             certificates: Arc::default(),
             blend_operation_scopes: Arc::default(),
             work_counters: WorkCounters::default(),
@@ -2684,7 +2881,11 @@ impl Kernel {
     /// # Errors
     /// [`SolidError::Cancelled`] when a real cancellation flag has been set.
     pub(crate) fn check_real_cancelled(&self, operation: &'static str) -> crate::Result<()> {
-        if self.cancel.as_ref().is_some_and(CancelToken::flagged) {
+        if self
+            .cancel
+            .as_ref()
+            .is_some_and(CancelToken::is_explicitly_cancelled)
+        {
             return Err(SolidError::Cancelled { operation });
         }
         Ok(())

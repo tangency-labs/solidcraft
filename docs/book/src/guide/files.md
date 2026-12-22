@@ -87,12 +87,31 @@ body's colour and each face's own colour, but without the bodies' names, and IGE
 named and in its colour, as cadmpeg's IGES writer writes no assemblies. The reply's warnings say what
 the file leaves out.
 
+When you insert a STEP assembly with `file.insert_step`, the file becomes a component in the
+design. Exporting the whole design adds a level above that component. To keep the same assembly
+depth across repeated imports and exports, call `file.export_step` with
+`{"path": "assembly.step", "structure": "component"}`. This writes the component as the root,
+keeping the placements and shared parts inside it. The design must have just one top-level
+occurrence, with no rotation or translation, and no bodies outside it. Omit `bodies`, face names,
+named selections and PMI for this export. It writes every body of the component, so with
+`visible_only` it is refused while a body is hidden.
+
+To let another CAD program pick each body as a separate part, call `file.export_step` with
+`{"path": "parts.step", "structure": "products"}`. Each placed body becomes a product with
+the body's name and colour, directly under one assembly. Add `"bodies": ["Alpha", "Gamma"]`
+to include only those bodies. This also works for designs with no components, which normally
+export as a single product. For face names or semantic PMI, omit `structure` and use a flat export.
+
 To export a [sketch](sketching.md) with real circles, arcs, and lines, right-click the sketch
 in the **Browser** and choose **Export DXF…** (`sketch.export_dxf`). These become DXF
 `CIRCLE`, `ARC`, and `LINE` entities; a rectangle is four `LINE` entities. Other curves, such as
 splines, are written as short straight `LINE` segments, and construction curves are left out.
 A sketch with nothing else to write is not saved: the export says so instead of making an
 empty file.
+To export one flat face of a body, for laser cutting for example, right-click the face in the
+canvas and choose **Export Face as DXF…** (`file.export_face_dxf`). The file holds the face's
+outline and its holes at real size in millimetres, seen from outside the body, and no sketch is
+added to the design. Curved faces, surface bodies and mesh bodies do not offer it.
 **File → Export Current View as DXF…** instead writes a projected drawing made of straight
 segments, so circles and arcs become segmented curves. See
 [view DXF export](https://github.com/tangency-labs/solidcraft/blob/main/docs/view-dxf.md)
@@ -137,6 +156,16 @@ on a layer named after the folder's path: a body in the folder Rails inside the 
 on the layer `Frame/Rails`. A body in no folder is on no layer. When you insert or open a STEP
 file, each body on a layer goes into a folder of that name in its component's Bodies folder, and
 a `/` in the name nests the folders, so an exported design comes back with the same folders.
+
+Physical materials travel through STEP too, as the CAx Implementor Forum's recommended practice
+for material identification and density writes them: a STEP export states each body's material
+by name and density, unless it is the Default material. When you insert or open a STEP file that
+states a body's material this way, the body gets it: the built-in material when the name and
+density are a built-in's, otherwise a material of this design with the file's name and density
+(made once; when the name is taken by a material of another density, it is followed by
+`(imported 1)`). A file that names a material without a density gets it only if the design has
+a material of that name. A file that gives the material in another way (for example as a product
+the part is made from) comes in with the Default material, as before.
 
 A glTF file (`.glb`, or `.gltf` with the `.bin` files it names in the same folder) comes in the
 same way: its nodes become nested components, a mesh placed several times is one component with
@@ -300,9 +329,22 @@ Scripts and agents use `file.apps` (the apps you added, and whether each program
 milliseconds). The optional `name` sets the file name without extension, with the same validation
 as Send to Slicer. Design copies still add a fresh `-v<N>`; `copy_to` uses the design name instead.
 They can start only an app you added: there is no command that adds a program, and a
-program path is refused as `target`. The reply carries the `command` that was started with its
-real values, and with `wait` the app's `exit_code`. An agent's request asks first and shows the
-command the app would start.
+program path is refused as `target`. An agent's request asks first and shows the command the app
+would start. The reply can include the full `command` even if the program failed to start.
+
+For example, if you added an STL checker called **Plate check**, select the bodies and call
+`file.send_to_app` with `{"target":"Plate check","format":"stl","wait":3000}`. SolidCraft waits up
+to three seconds. The default is `0` (return immediately) and the most you can ask for is `10000` ms.
+
+Check `app_error` first. It reports a failure to start, a non-zero exit code or a program stopped
+without an exit code. If the wait runs out, SolidCraft leaves the program running and omits
+`exited` and `exit_code`.
+
+These fields describe the process SolidCraft started. If you selected the checker executable
+itself and it returns zero on success, proceed only with `exited: true` and `exit_code: 0`.
+On macOS, selecting an `.app` bundle starts `open -a`. Its exit code tells you whether the
+launcher succeeded. The checker may still be running. Read the result for this export from
+the checker or select its executable directly.
 
 Closed meshes can be rebuilt as solids with the `mesh.convert` command (command palette,
 scripts and the control channel): a mesh with a constant cross-section as analytic planar and
@@ -482,6 +524,11 @@ The extension is only a label and a starting point. A `.scprt` and a `.scasm` ar
 file as a `.sc`, byte for byte: any of them may hold bodies, components, links to other `.sc`,
 `.scprt` or `.scasm` files, and drawings, and renaming one to another loses nothing. **Save As**
 offers all three; it starts on the type of the file open.
+
+Each kind opens at its own starting point, and so do **New Part** and **New Assembly**: a `.scasm`
+opens in Assemble mode, a `.scprt` in modelling on the Model tab, each with the Browser in front,
+and a `.scdwg` on its drawing's sheet. A `.sc` opens as it always has. The starting point locks
+nothing: **Finish** leaves Assemble mode as usual, and every command works in every kind of file.
 
 A `.scdwg` drawing file keeps one drawing beside the part or assembly it draws, and names that file
 relative to its own folder. Opening it (File > Open, a double-click, dragging it in, `solidcraft
@@ -836,10 +883,16 @@ unselected region or removes a selected one without making a duplicate row.
 Shift-click follows the shared selection setting: when Shift is set to add only,
 it adds an unselected region and leaves a selected region in the list.
 
-The tolerance slider adjusts all selected regions together. Newly added
+By default, the tolerance slider adjusts all selected regions together. Newly added
 regions inherit the current tolerance. Selecting a row or its numbered marker in the card highlights that
 region without changing the tolerance or the slider's shared scope.
-To adjust the shared tolerance from the image, tick **Adjust tolerance with
+
+Turn on **Set tolerance per region** to adjust one region at a time. Select a row
+and check the region number next to the slider. Each additional region starts
+at 20%. Turn the option off to apply the active region's value to all selected
+regions. The next time you open the card, the slider is shared again.
+
+To adjust the same value as the slider from the image, tick **Adjust tolerance with
 Alt/Option + wheel** in Trace Region. With a region selected, turn the wheel
 slowly for 0.01 percentage-point steps, or faster for larger changes. The
 setting is remembered. It starts off, so Alt/Option + wheel zooms as usual.
