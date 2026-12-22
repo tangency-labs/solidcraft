@@ -5858,6 +5858,7 @@ impl Session {
                 // Evaluated for the command to read: its checks end before it reads.
                 let background = std::mem::replace(&mut self.background_checks, false);
                 self.refresh();
+                self.hide_split_pieces();
                 self.background_checks = background;
             }
         }
@@ -6216,6 +6217,9 @@ impl Session {
                     // rows' just saved included, so its undo puts them back with the drawing.
                     if drawing_step && let Some(step) = self.undo.last_mut() {
                         step.numbers = solidcraft_doc::bom::renumbered_views(&step.doc, &self.doc, &self.numbered_views);
+                    }
+                    if pin && !matches!(spec.id, "edit.undo" | "edit.redo" | "edit.restore_checkpoint") {
+                        self.hide_split_pieces();
                     }
                     if pin {
                         if !display_only

@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Value, json};
-use solidcraft_doc::{Document, Feature, FeatureKind, ModelBody};
+use solidcraft_doc::{BodyName, Document, Feature, FeatureKind, ModelBody};
 
 use super::CommandSpec;
 use super::open_saved_model::{difference, same_faces};
@@ -84,6 +84,8 @@ struct Hidden {
     inputs: u64,
     /// The rebuilt body; `None` when they build none.
     body: Option<ModelBody>,
+    /// Every body they build and every body of the finished model, by name.
+    names: BTreeSet<String>,
     /// The body is what they build, not a stand-in for a result the file left out.
     known: bool,
 }
@@ -105,8 +107,56 @@ impl Session {
     /// The bodies kept as saved that an edit since the last call should have changed and did not,
     /// for the window to say so.
     pub fn take_ignored_edits(&mut self) -> Vec<String> {
+        self.hide_split_pieces();
         self.watch_kept_bodies(false);
         std::mem::take(&mut self.kept_watch.ignored)
+    }
+
+    /// Keep what the Remove features of kept bodies take away as opening listed it
+    /// ([`super::open_saved_model`]): the rebuilt body and the pieces a cut splits off it. A piece an
+    /// edit has just split off would stand in the kept body, and one that is gone would fail the
+    /// Remove, which leaves the whole rebuilt body there. A piece that was a body of its own before
+    /// the edit stays one. Part of the edit's own undo step, so called with the edit evaluated and
+    /// before anything else is done.
+    pub(crate) fn hide_split_pieces(&mut self) {
+        if self.provisional || self.live_links.is_some() || self.model.is_stale() || self.kept_watch.traversals != self.history_traversals {
+            return;
+        }
+        let mut lists: Vec<(u64, Vec<BodyName>)> = Vec::new();
+        for k in kept_as_saved(&self.doc) {
+            let (Some(remove), Some(seen)) = (k.remove, self.kept_watch.hidden.get(&k.base)) else { continue };
+            let Some(FeatureKind::Remove { bodies: listed, body_features }) = self.doc.feature(remove).map(|f| &f.kind) else { continue };
+            if !body_features.is_empty() || self.model.result(remove).is_none_or(|r| r.skipped || r.stale) {
+                continue;
+            }
+            let state = self.model.state_before(remove);
+            // With the rebuilt body gone there is nothing its Remove could keep out.
+            if state.body(&k.rebuilt).is_none() {
+                continue;
+            }
+            let mut now: Vec<BodyName> = listed.iter().filter(|b| state.body(&b.0).is_some()).cloned().collect();
+            loop {
+                let split = state.bodies.iter().find(|b| {
+                    !seen.names.contains(&b.name)
+                        && !now.iter().any(|n| n.0 == b.name)
+                        && b.split_from.as_ref().is_some_and(|parent| now.iter().any(|n| n.0 == *parent))
+                });
+                let Some(split) = split else { break };
+                now.push(BodyName(split.name.clone()));
+            }
+            if now != *listed {
+                lists.push((remove, now));
+            }
+        }
+        if lists.is_empty() {
+            return;
+        }
+        for (remove, now) in lists {
+            if let Some(FeatureKind::Remove { bodies, .. }) = self.doc_mut().feature_mut(remove).map(|f| &mut f.kind) {
+                *bodies = now;
+            }
+        }
+        self.refresh();
     }
 
     /// Look behind the kept bodies, and return those whose rebuilt body changed since the last
@@ -141,9 +191,14 @@ impl Session {
             if self.kept_watch.hidden.get(&k.base).is_some_and(|seen| seen.inputs == inputs && seen.known) {
                 continue;
             }
-            let state = self.model.state_before(remove);
+            let (state, shown) = (self.model.state_before(remove), self.model.state());
             let known = !earlier.iter().rev().find(|r| !r.skipped).is_some_and(|r| r.is_unkept());
-            let now = Hidden { inputs, body: state.body(&k.rebuilt).cloned(), known };
+            let now = Hidden {
+                inputs,
+                body: state.body(&k.rebuilt).cloned(),
+                names: state.bodies.iter().chain(&shown.bodies).map(|b| b.name.clone()).collect(),
+                known,
+            };
             let Some(seen) = self.kept_watch.hidden.insert(k.base, now.clone()) else { continue };
             if quiet || seen.inputs == inputs {
                 continue;

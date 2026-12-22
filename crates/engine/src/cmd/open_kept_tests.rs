@@ -422,6 +422,39 @@ fn an_edit_that_names_the_body_leaves_one_body_and_says_so() {
     crate::wait_for_kept_designs();
 }
 
+/// An edit that cuts the hidden body in two hides both pieces: none stands in the kept body. Cut
+/// back, the piece that is gone does not fail the Remove feature.
+#[test]
+fn a_piece_an_edit_splits_off_a_hidden_body_stays_hidden() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("plate.sc");
+    std::fs::write(&path, include_bytes!("../tests/fixtures/plate-chamfered-bore-0.67.0.sc")).unwrap();
+    let mut s = Session::default();
+    s.execute("doc.open", &json!({"path": path})).unwrap();
+    let remove = s.kept_as_saved()[0].remove.unwrap();
+    let removed = |s: &Session| {
+        let Some(solidcraft_doc::FeatureKind::Remove { bodies, .. }) = s.doc.feature(remove).map(|f| &f.kind) else { panic!("Remove") };
+        bodies.iter().map(|b| b.0.clone()).collect::<Vec<_>>()
+    };
+    let saved = |s: &Session| volumes(s).len() == 1 && (volume(s, "Body1") - 15087.726).abs() < 1e-2;
+    assert_eq!(removed(&s), ["Body1"]);
+    // The bore's radius, 5 to 21 mm: wider than the 40 mm plate, it leaves a piece on each side.
+    let reply = s.execute("parameters.change", &json!({"name": "d4", "expression": "21 mm"})).unwrap();
+    assert!(s.model.state_before(remove).bodies.len() > 1, "the edit splits the hidden body");
+    assert!(removed(&s).len() > 1 && saved(&s), "{:?} {:?}", removed(&s), volumes(&s));
+    assert!(warnings(&reply).contains("Body1 is kept as it was saved"), "{reply}");
+    // One step back and forward again.
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(removed(&s) == ["Body1"] && saved(&s), "{:?} {:?}", removed(&s), volumes(&s));
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert!(removed(&s).len() > 1 && saved(&s), "{:?} {:?}", removed(&s), volumes(&s));
+    // Whole again.
+    let reply = s.execute("parameters.change", &json!({"name": "d4", "expression": "6 mm"})).unwrap();
+    assert!(removed(&s) == ["Body1"] && saved(&s), "{:?} {:?}", removed(&s), volumes(&s));
+    assert!(s.model.result(remove).unwrap().error.is_none() && !reply.to_string().contains("no body"), "{reply}");
+    crate::wait_for_kept_designs();
+}
+
 /// What was put on the faces of a kept body follows to the rebuilt one: a sketch on its top face
 /// with a boss, and that face's colour, though an edit made the face longer since. The fixture is a
 /// 40 x 40 x 10 plate saved by 0.67.0 whose chamfered bore this version rebuilds differently.
