@@ -120,13 +120,13 @@ pub static COMMANDS: &[CommandSpec] = &[
         .doc_only()
         .contract(&CHECKPOINT_CONTRACT)
         .output(crate::schema::output_schema_for::<crate::schema::edit::CheckpointResult>)
-        .params("→ {checkpoint: id}: remember the design, active editors and undo history (restore with edit.restore_checkpoint; the last 16 are kept, the oldest dropped first)"),
+        .params("internal?: bool (true = temporary internal checkpoint that does not count toward or evict the 16 user slots) → {checkpoint: id}: remember the design, active editors and undo history (restore with edit.restore_checkpoint; the last 16 user checkpoints are kept, the oldest dropped first)"),
     CommandSpec::new("edit.restore_checkpoint", "Restore Checkpoint", crate::checked!("edit.restore_checkpoint", restore_checkpoint)).any_part().icon("restore")
         .noundo()
         .doc_only()
         .contract(&RESTORE_CHECKPOINT_CONTRACT)
         .output(crate::schema::output_schema_for::<crate::schema::edit::CheckpointResult>)
-        .params("checkpoint: id; forget?: bool (true = drop it without going back); keep?: bool (true = it and the later checkpoints stay, to go back to again). Goes back to it, undo history included. Without keep, restoring uses it and every later checkpoint up: take a new one to go back again. Forgetting drops only it"),
+        .params("checkpoint: id; forget?: bool (true = drop it without going back); keep?: bool (true = it and the later checkpoints stay, to go back to again); expected_revision?: integer (refuse the restore if document.revision moved). Goes back to it, undo history included. Without keep, restoring uses it and every later checkpoint up: take a new one to go back again. Forgetting drops only it"),
     CommandSpec::new("timeline.compute_all", "Compute All", crate::checked!("timeline.compute_all", compute_all))
         .at("SOLID", "MODIFY")
         .icon("compute")
@@ -698,8 +698,8 @@ fn drawings_from(mut step: Arc<Document>, now: &Document, explicit: &[(&str, &st
     step
 }
 
-fn checkpoint(s: &mut Session, _p: &Value) -> Result<Value> {
-    let checkpoint = s.checkpoint();
+fn checkpoint(s: &mut Session, p: &Value) -> Result<Value> {
+    let checkpoint = if bool_(p, "internal") == Some(true) { s.internal_checkpoint() } else { s.checkpoint() };
     reply("edit.checkpoint", crate::schema::edit::CheckpointResult { checkpoint, restored: None, form_restored: None, param_warnings: Vec::new() })
 }
 
@@ -718,12 +718,25 @@ fn restore_checkpoint(s: &mut Session, p: &Value) -> Result<Value> {
         )
     };
     let keep = bool_(p, "keep") == Some(true);
+    let expected_revision = p.get("expected_revision").and_then(Value::as_u64);
     if bool_(p, "forget") == Some(true) {
         if keep {
             return Err(bad(cmd, "`forget` drops the checkpoint and `keep` keeps it: give one of them"));
         }
+        if expected_revision.is_some() {
+            return Err(bad(cmd, "`expected_revision` applies to restoring a checkpoint, not `forget`"));
+        }
         s.drop_checkpoint(id);
         return done(false, false);
+    }
+    if let Some(expected) = expected_revision {
+        let current = s.design_revision();
+        if current != expected {
+            return Err(bad(
+                cmd,
+                format!("refused to restore checkpoint {id}: design revision moved from {expected} to {current} (external edit detected)"),
+            ));
+        }
     }
     let form_restored = s.restore_checkpoint_keeping(id, keep)?;
     done(true, form_restored)
