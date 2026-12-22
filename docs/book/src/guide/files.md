@@ -87,6 +87,15 @@ body's colour and each face's own colour, but without the bodies' names, and IGE
 named and in its colour, as cadmpeg's IGES writer writes no assemblies. The reply's warnings say what
 the file leaves out.
 
+When you insert a STEP assembly with `file.insert_step`, the file becomes a component in the
+design. Exporting the whole design adds a level above that component. To keep the same assembly
+depth across repeated imports and exports, call `file.export_step` with
+`{"path": "assembly.step", "structure": "component"}`. This writes the component as the root,
+keeping the placements and shared parts inside it. The design must have just one top-level
+occurrence, with no rotation or translation, and no bodies outside it. Omit `bodies`, face names,
+named selections and PMI for this export. It writes every body of the component, so with
+`visible_only` it is refused while a body is hidden.
+
 To let another CAD program pick each body as a separate part, call `file.export_step` with
 `{"path": "parts.step", "structure": "products"}`. Each placed body becomes a product with
 the body's name and colour, directly under one assembly. Add `"bodies": ["Alpha", "Gamma"]`
@@ -667,6 +676,9 @@ exists is ignored, and the dialog opens in the folder you used last. The web app
 browser, so it has no folder settings. The control channel sets them with
 `ui.prefs {"designs_folder": "/home/sam/Designs", "exports_folder": "/home/sam/Prints"}`.
 
+When **Save As** can't write to the folder you chose, the message names another one to try: your
+Designs folder, or your home folder. SolidCraft doesn't remember the folder that refused the save.
+
 ## Design properties
 
 **File → Design Properties…** (also under **Document Settings** in the Browser, and on the
@@ -724,9 +736,22 @@ none, and is saved exactly as before:
   or nested more than 32 levels deep, and more than 256 keys or 256 KiB in all. Binary data
   belongs in a file next to the design.
 
-Design properties are first saved in format 21. Inserting or linking another design doesn't
-copy its properties; Save As keeps them. A command script of the design
+Design properties are first saved in format 21. A command script of the design
 (`timeline.export_script`) sets them in one step.
+
+Properties go with the design, other tools' keys included, so a PDM or PLM that keeps its link to
+a design under its own key can find it again:
+
+- **Save As** keeps them all.
+- **Inserting a design as a linked component** gives the component the design's properties, and
+  **Update Links** refreshes them when the design changes. A value typed for the component in the
+  assembly stays while it differs from the design's. Once the design has the same value, the
+  component follows the design again.
+- **Package** keeps the assembly's properties and each component's, with history and without it.
+
+Files a plugin keeps in the design (`storage@0.1`, see the plugins guide) work differently: Save
+As and Package with history keep the assembly's own, Package without history leaves them out and
+says so in its reply, and a linked design's files stay in that design's file.
 
 ## Designs in shared or synced folders
 
@@ -747,13 +772,21 @@ Drive) can be open on two computers at once. The desktop app watches for two wri
   opens. `file.locks {folder, prune_stale?}` lists the lock files directly in a folder with their
   owner and status (`live`, `stale` with its reason, or `unknown` for another computer's or
   user's); with `prune_stale: true` it deletes the stale ones only.
+- **Read-only on disk.** A design whose file is read-only on disk (a PDM marks a checked-in file
+  that way: no write permission on Linux and macOS, the read-only attribute on Windows) opens
+  read-only, the same as **Open Read-Only** and `solidcraft --read-only`, and SolidCraft says
+  why. Save asks for a new file, and nothing replaces the read-only one. If the file becomes
+  read-only after you opened it, Save stops before writing anything and says so: use **Save As**
+  to keep your changes in another file.
 - **Changed on disk.** If a sync service changes only the file's modification time, SolidCraft
   checks the contents and saves normally when they match. If another program edits the file,
   Save offers **Save a Copy** (the default), **Overwrite** and **Cancel**.
 
 Scripts, the CLI and the control channel never get these questions. `doc.open` opens the design
-and reports `open_elsewhere` in its result (`read_only: true` opens it read-only), and `file.save`
-over a file that changed on disk fails with an error until it is given `overwrite: true`.
+and reports `open_elsewhere` in its result (`read_only: true` opens it read-only; a file that is
+read-only on disk opens read-only too, with `read_only_on_disk: true` in the result), and
+`file.save` over a file that changed on disk fails with an error until it is given
+`overwrite: true`. `file.save` and `file.save_as` never replace a file that is read-only on disk.
 
 `solidcraft-cli run SCRIPT --save FILE` still saves when a fresh lock shows the design is open
 in another SolidCraft window. It prints a warning to standard error, even with `--quiet`.
@@ -874,10 +907,16 @@ unselected region or removes a selected one without making a duplicate row.
 Shift-click follows the shared selection setting: when Shift is set to add only,
 it adds an unselected region and leaves a selected region in the list.
 
-The tolerance slider adjusts all selected regions together. Newly added
+By default, the tolerance slider adjusts all selected regions together. Newly added
 regions inherit the current tolerance. Selecting a row or its numbered marker in the card highlights that
 region without changing the tolerance or the slider's shared scope.
-To adjust the shared tolerance from the image, tick **Adjust tolerance with
+
+Turn on **Set tolerance per region** to adjust one region at a time. Select a row
+and check the region number next to the slider. Each additional region starts
+at 20%. Turn the option off to apply the active region's value to all selected
+regions. The next time you open the card, the slider is shared again.
+
+To adjust the same value as the slider from the image, tick **Adjust tolerance with
 Alt/Option + wheel** in Trace Region. With a region selected, turn the wheel
 slowly for 0.01 percentage-point steps, or faster for larger changes. The
 setting is remembered. It starts off, so Alt/Option + wheel zooms as usual.

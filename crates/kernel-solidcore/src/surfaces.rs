@@ -1114,6 +1114,104 @@ pub fn sewn_along_whole_edges(sewn: &Body) -> Result<bool> {
     Ok(sewn_inputs.is_disjoint(&free_inputs))
 }
 
+/// The faces of `solid` that a seam with `sheet` runs across, copied out as one surface body: the
+/// face picked at `at` ([`picked_face`]) and every face joined to it by an edge through faces
+/// the sheet cuts through ([`faces_cut`]); a face the sheet only touches (along an edge it ends
+/// on) is not cut. The faces keep `solid`'s order and the history is over `[solid]`, as
+/// [`copy_faces`]'s is. `None` where the sheet cuts the picked face alone, or not even that one.
+/// With `extend`, a sheet that stops short of the picked face is first extended to it, as
+/// [`crate::mutual_trim`] extends it: a face its extension ends on or cuts through is crossed.
+pub fn faces_crossed_from(solid: &Body, sheet: &Body, at: Vec3, extend: bool) -> Result<Option<Body>> {
+    solid.require_brep("faces a seam crosses")?;
+    sheet.require_brep("faces a seam crosses")?;
+    let start = picked_face(solid, at)?;
+    let all: Vec<usize> = (0..solid.face_count()).collect();
+    let rim: Vec<usize> = sheet.record().edges.iter().enumerate().filter(|(_, e)| e.uses.len() == 1).map(|(k, _)| k).collect();
+    let touch = (solid.size() + sheet.size()) * 1e-6 + 1e-9;
+    // Extended, the sheet ends on the picked face, so its own edges as they were are what a cut
+    // must keep clear of, not the ones it grew.
+    let grown = if extend { crate::surface_trim::extended_to_face(sheet, &face_sheet(solid, start)?)? } else { None };
+    let sheet_now = grown.as_ref().unwrap_or(sheet);
+    let clear = Rim { sheet, edges: &rim };
+    let mut cut = vec![false; all.len()];
+    for face in 0..sheet_now.face_count() {
+        let tool = crate::splitface::SplitTool::Face { body: sheet_now, face };
+        match faces_cut(solid, &all, &tool, sheet_now, &clear, touch)? {
+            Some(by_face) => cut.iter_mut().zip(by_face).for_each(|(c, p)| *c |= p),
+            // One face the tool stops inside refuses the split of them all: each face alone.
+            None => {
+                for f in &all {
+                    if let (Some(c), Some(by_face)) = (cut.get_mut(*f), faces_cut(solid, &[*f], &tool, sheet_now, &clear, touch)?) {
+                        *c |= by_face.get(*f).copied().unwrap_or(false);
+                    }
+                }
+            }
+        }
+    }
+    if !cut.get(start).copied().unwrap_or(false) {
+        return Ok(None);
+    }
+    let mut faces = vec![start];
+    let mut next = 0;
+    while let Some(&f) = faces.get(next) {
+        next += 1;
+        for n in crate::surface_kind::face_neighbours(solid, f) {
+            if cut.get(n).copied().unwrap_or(false) && !faces.contains(&n) {
+                faces.push(n);
+            }
+        }
+    }
+    if faces.len() < 2 {
+        return Ok(None);
+    }
+    faces.sort_unstable();
+    let picked: Vec<(usize, bool)> = faces.into_iter().map(|f| (f, false)).collect();
+    taken(solid, solid.record(), &picked).map(Some)
+}
+
+/// The open edges of a sheet a seam's cut must keep clear of ([`faces_cut`]).
+struct Rim<'a> {
+    sheet: &'a Body,
+    edges: &'a [usize],
+}
+
+/// For each face of `body`, whether `sheet` cuts through it: where the exact split of `faces`
+/// by `tool` (a face of `sheet`, as it stands) parts it, the middle of a cut (an edge between two
+/// of its pieces) lies on `sheet` and off `rim` (its open edges), within `touch`. A
+/// planar tool splits along its whole plane, so a cut that runs past the sheet, or along an edge
+/// the sheet only ends on, is no crossing. Every face uncut where the tool misses them all;
+/// `None` where the split is refused as bad input (the tool stops inside a face without parting
+/// any). Any other failure, a cancel among them, is an error.
+fn faces_cut(body: &Body, faces: &[usize], tool: &crate::splitface::SplitTool, sheet: &Body, rim: &Rim<'_>, touch: f64) -> Result<Option<Vec<bool>>> {
+    let mut cut = vec![false; body.face_count()];
+    let (split, map) = match crate::splitface::split_if_crossed_as_it_is(body, faces, tool) {
+        Ok(Some(split)) => split,
+        Ok(None) => return Ok(Some(cut)),
+        Err(KernelError::Invalid(_)) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let all: Vec<usize> = (0..sheet.face_count()).collect();
+    for (e, edge) in split.record().edges.iter().enumerate() {
+        let [u, v] = edge.uses.as_slice() else { continue };
+        let (Some(&fu), Some(&fv)) = (map.get(u.face as usize), map.get(v.face as usize)) else { continue };
+        if u.face == v.face || fu != fv || cut.get(fu).copied().unwrap_or(true) {
+            continue;
+        }
+        let Some(p) = crate::curvature_comb::edge_middle(&split, e)? else { continue };
+        let near = |of: &Body, to: crate::distance::Members| -> Result<f64> {
+            crate::distance::point_closest(p, of, to)?
+                .map(|c| c.distance)
+                .ok_or_else(|| KernelError::Failed("faces a seam crosses: the distance to the sheet can't be measured".into()))
+        };
+        let inside = near(sheet, crate::distance::Members::Faces(&all))? <= touch
+            && (rim.edges.is_empty() || near(rim.sheet, crate::distance::Members::Edges(rim.edges))? > touch);
+        if inside && let Some(c) = cut.get_mut(fu) {
+            *c = true;
+        }
+    }
+    Ok(Some(cut))
+}
+
 /// The faces at `a` and `b` of a surface body rounded between two surfaces, refused when either
 /// point is nearer a round (a face the fillet or chamfer made, [`rounds_of`]) than to its own
 /// face, or both are on one piece (faces joined other than through the rounds, [`Pieces`]): the
@@ -4518,8 +4616,7 @@ mod tests {
     }
 
     /// What a tapered sheet refuses: a loop that does not close, a taper of a right angle or
-    /// more, a taper that runs a hole into the outer wall (as the solid refuses it), no distance,
-    /// and numbers that are not finite.
+    /// more, no distance, and numbers that are not finite.
     /// One cubic from (0, 0) to (30, 0), bulging up, cut into three Bézier pieces at a third and
     /// two thirds: the spans of one spline.
     fn three_spans() -> [Seg2; 3] {
@@ -4627,16 +4724,6 @@ mod tests {
         let disc = Region2 { outer: Loop2::circle(Vec2::ZERO, 5.0), holes: vec![] };
         let one = std::slice::from_ref(&disc);
         assert!(extrude_sheet_tapered(&Plane::XY, one, &corner, 0.0, 10.0, 0.1).is_ok());
-        // A square of side 20 with a hole of radius 4 at its middle, leaning in by 30° over 10:
-        // the sides come in 5.77 and the hole grows by as much, so they meet (10 − 5.77 < 4 + 5.77).
-        let ring = Region2 {
-            outer: Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(20.0, 0.0), Vec2::new(20.0, 20.0), Vec2::new(0.0, 20.0)]),
-            holes: vec![Loop2::circle(Vec2::new(10.0, 10.0), 4.0)],
-        };
-        assert!(
-            extrude_sheet_tapered(&Plane::XY, std::slice::from_ref(&ring), &corner, 0.0, 10.0, -30f64.to_radians()).is_err(),
-            "the hole meets the outer wall"
-        );
         assert!(extrude_sheet_tapered(&Plane::XY, one, &corner, 0.0, 10.0, std::f64::consts::FRAC_PI_2).is_err());
         assert!(extrude_sheet_tapered(&Plane::XY, one, &corner, 0.0, 10.0, f64::NAN).is_err());
         assert!(extrude_sheet_tapered(&Plane::XY, one, &corner, 2.0, 2.0, 0.1).is_err());
@@ -4654,6 +4741,74 @@ mod tests {
         };
         let e = extrude_sheet_tapered(&Plane::XY, &[open], &corner, 0.0, 10.0, 0.1).unwrap_err();
         assert!(e.to_string().contains("closed"), "{e}");
+    }
+
+    /// A hole the taper drives through the outer wall still builds a sheet of the walls that
+    /// remain (#33460). A 20 mm square with a hole of radius 4 at its middle, asked for 10 tall
+    /// and drafted 30° inward: each wall moves d = z / √3. The hole meets a side at d = 3 and
+    /// covers the corners at d = 24 − 14√2, and the solid ends there. Up to that distance the
+    /// section is the inset square less the part of the disk still inside it, and the sheet is
+    /// that solid's walls.
+    #[test]
+    fn a_tapered_sheet_builds_when_a_hole_breaks_the_side() {
+        use std::f64::consts::PI;
+        let corner = [crate::DraftCorner::default()];
+        let ring = Region2 {
+            outer: Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(20.0, 0.0), Vec2::new(20.0, 20.0), Vec2::new(0.0, 20.0)]),
+            holes: vec![Loop2::circle(Vec2::new(10.0, 10.0), 4.0)],
+        };
+        let angle = 30f64.to_radians();
+        let sheet = extrude_sheet_tapered(&Plane::XY, std::slice::from_ref(&ring), &corner, 0.0, 10.0, -angle).unwrap();
+        assert!(sheet.is_surface());
+        let solid = crate::extrude_tapered(&Plane::XY, &ring, 10.0, 1.0, -angle, corner[0]).unwrap();
+        assert!(solid.validity().is_empty(), "{:?}", solid.validity());
+        let d_end = 24.0 - 14.0 * 2.0_f64.sqrt();
+        let z_end = d_end / angle.det_tan();
+        let (sheet_m, solid_m) = (measure(&sheet).unwrap(), measure(&solid).unwrap());
+        assert!((solid_m.bbox.max.z - z_end).abs() < 1e-9 && solid_m.bbox.min.z.abs() < 1e-9, "{:?}", solid_m.bbox);
+        assert!(
+            (sheet_m.bbox.max.z - z_end).abs() < 1e-9 && sheet_m.bbox.min.x.abs() < 1e-9 && (sheet_m.bbox.max.x - 20.0).abs() < 1e-9,
+            "{:?}",
+            sheet_m.bbox
+        );
+        // Area of the section and the length of its outline, against the distance d the walls move.
+        let section = |d: f64| {
+            let (half, radius) = (10.0 - d, 4.0 + d);
+            if radius <= half {
+                return (4.0 * half * half - PI * radius * radius, 8.0 * half + 2.0 * PI * radius);
+            }
+            let past = (radius * radius - half * half).max(0.0).sqrt();
+            let cap = (half / radius).clamp(-1.0, 1.0).det_acos();
+            let area = 4.0 * half * half - PI * radius * radius + 4.0 * radius * radius * cap - 4.0 * half * past;
+            // What is left of the four sides, plus the circle's arc that is still inside the square.
+            let outline = 8.0 * half - 8.0 * past + 2.0 * PI * radius - 8.0 * radius * cap;
+            (area, outline)
+        };
+        // Exact while the disk is inside the square (d from 0 to 3). From the first touch to the
+        // corners, Gauss–Legendre, 8 nodes, on 32 pieces.
+        let (area_inside, outline_inside) = (876.0 - 93.0 * PI, 204.0 + 33.0 * PI);
+        let (nodes, weights) = (
+            [0.183_434_642_495_649_8, 0.525_532_409_916_329, 0.796_666_477_413_626_7, 0.960_289_856_497_536_3],
+            [0.362_683_783_378_362, 0.313_706_645_877_887_3, 0.222_381_034_453_374_5, 0.101_228_536_290_376_3],
+        );
+        let pieces = 32.0;
+        let (area_rest, outline_rest) = (0..32).fold((0.0, 0.0), |(area, outline), k| {
+            let (d0, dd) = (3.0 + k as f64 * (d_end - 3.0) / pieces, (d_end - 3.0) / pieces);
+            let mid = d0 + 0.5 * dd;
+            let both = nodes.iter().zip(weights).fold((0.0, 0.0), |(area, outline), (x, w)| {
+                let (a0, p0) = section(mid - 0.5 * dd * x);
+                let (a1, p1) = section(mid + 0.5 * dd * x);
+                (area + w * (a0 + a1), outline + w * (p0 + p1))
+            });
+            (area + both.0 * 0.5 * dd, outline + both.1 * 0.5 * dd)
+        });
+        // dz = √3 dd and the walls lean at 30°, so a wall's area is twice the integral of its outline.
+        let want_volume = (area_inside + area_rest) / angle.det_tan();
+        let want_area = 2.0 * (outline_inside + outline_rest);
+        assert!(rel(solid_m.volume, want_volume) < 1e-8, "{} vs {want_volume}", solid_m.volume);
+        assert!(rel(sheet_m.area, want_area) < 1e-5, "{} vs {want_area}", sheet_m.area);
+        let bottom = 400.0 - 16.0 * PI;
+        assert!(rel(sheet_m.area, solid_m.area - bottom) < 1e-6, "{} vs {}", sheet_m.area, solid_m.area - bottom);
     }
 
     /// Sheets revolved about the sketch's y axis, against their analytic areas: a cylinder (and a
@@ -5811,6 +5966,47 @@ mod tests {
         let part = stitch(&[&face(&narrow, Vec3::new(5.0, 5.0, 10.0)), &front], 0.0).unwrap();
         assert!(part.record().edges.iter().any(|e| matches!(e.uses.as_slice(), [u, v] if u.face != v.face)));
         assert!(!sewn_along_whole_edges(&part).unwrap());
+    }
+
+    /// The faces a seam runs across (#32434). The box x -10..10, y -5..5, z -10..0. A sheet in
+    /// y = 0 (x -15..15, z -15..5) cuts its top, bottom and both ends and misses its front and back:
+    /// the four faces it cuts, joined round the ring, are taken from a pick on the top (the
+    /// faces' box is the box's). A sheet in x = 0 exactly as wide as the box (y -5..5, z -5..5)
+    /// cuts the top alone, its sides lying on the front and back without cutting them: `None`.
+    #[test]
+    fn faces_crossed_from_takes_the_faces_a_seam_runs_across() {
+        let bx = box_solid(Vec3::new(-10.0, -5.0, -10.0), Vec3::new(10.0, 5.0, 0.0)).unwrap();
+        let top = Vec3::new(0.0, 3.5, 0.0);
+        let slab = box_solid(Vec3::new(-15.0, -1.0, -15.0), Vec3::new(15.0, 0.0, 5.0)).unwrap();
+        let ring = face_sheet(&slab, nearest_face(&slab, Vec3::new(0.0, 0.0, -5.0)).unwrap()).unwrap();
+        let taken = faces_crossed_from(&bx, &ring, top, false).unwrap().expect("four faces");
+        assert!(taken.is_surface() && taken.face_count() == 4, "{}", taken.face_count());
+        let b = taken.outline_bounds();
+        let near = |a: Vec3, w: Vec3| a.dist(w) < 1e-9;
+        assert!(near(b.min, Vec3::new(-10.0, -5.0, -10.0)) && near(b.max, Vec3::new(10.0, 5.0, 0.0)), "{b:?}");
+        let wall = box_solid(Vec3::new(-1.0, -5.0, -5.0), Vec3::new(0.0, 5.0, 5.0)).unwrap();
+        let wall = face_sheet(&wall, nearest_face(&wall, Vec3::new(0.0, 0.0, 0.0)).unwrap()).unwrap();
+        assert!(faces_crossed_from(&bx, &wall, top, false).unwrap().is_none());
+        // Nor with `extend`, which it does not need.
+        assert!(faces_crossed_from(&bx, &wall, top, true).unwrap().is_none());
+    }
+
+    /// A sheet that stops 3 above the top of a box split in two at y = 0 crosses neither half as
+    /// it stands; extended to the top it ends on both, and both are taken (the top's 20 × 10 =
+    /// 200), but not the front and back, which its sides (as wide as the box) end on.
+    #[test]
+    fn faces_crossed_from_extends_a_sheet_that_stops_short() {
+        let bx = box_solid(Vec3::new(-10.0, -5.0, -10.0), Vec3::new(10.0, 5.0, 0.0)).unwrap();
+        let across = crate::splitface::SplitTool::Plane(Plane::new(Vec3::ZERO, Vec3::X, Vec3::Z).unwrap());
+        let bx = crate::split_faces(&bx, &[nearest_face(&bx, Vec3::ZERO).unwrap()], &across).unwrap();
+        let wall = box_solid(Vec3::new(-1.0, -5.0, 3.0), Vec3::new(0.0, 5.0, 8.0)).unwrap();
+        let wall = face_sheet(&wall, nearest_face(&wall, Vec3::new(0.0, 0.0, 5.0)).unwrap()).unwrap();
+        let pick = Vec3::new(5.0, -3.0, 0.0);
+        assert!(faces_crossed_from(&bx, &wall, pick, false).unwrap().is_none());
+        let taken = faces_crossed_from(&bx, &wall, pick, true).unwrap().expect("both halves of the top");
+        assert_eq!(taken.face_count(), 2);
+        let area = crate::measure(&taken).unwrap().area;
+        assert!((area - 200.0).abs() < 1e-9, "{area}");
     }
 
     /// The faces of a 10 mm box at `points`, each alone, sewn into one surface body.

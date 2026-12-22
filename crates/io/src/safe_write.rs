@@ -550,6 +550,10 @@ fn remove_old_temps(path: &Path) {
     }
 }
 
+/// What every [`WriteDenied`] message says, so a caller holding only the text can tell a refused
+/// save from any other failure.
+pub const WRITE_DENIED: &str = "it is read-only or you don't have permission";
+
 /// A save the file or its folder refuses: no permission to write there. It travels
 /// inside an `io::Error` of kind `PermissionDenied`, so a caller can tell it from any other
 /// failure and show its message as it is (it already names the file).
@@ -560,7 +564,7 @@ pub struct WriteDenied {
 
 impl std::fmt::Display for WriteDenied {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "can't write {}: it is read-only or you don't have permission", self.path.display())
+        write!(f, "can't write {}: {WRITE_DENIED}", self.path.display())
     }
 }
 
@@ -588,6 +592,12 @@ fn explain_denied(error: std::io::Error, path: &Path) -> std::io::Error {
 /// path it was given calls [`crate::vfs::check`] first, which judges where the link leads.
 pub fn write_atomic(path: &Path, bytes: &[u8], backup: bool) -> std::io::Result<()> {
     write_atomic_with(path, bytes, backup, |_| {})
+}
+
+/// Whether `path` is a file marked read-only on disk: no write permission for anyone on Unix, the
+/// read-only attribute on Windows. Never in the browser, where the host stores files.
+pub fn is_read_only_on_disk(path: &Path) -> bool {
+    !cfg!(target_arch = "wasm32") && fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().readonly())
 }
 
 /// Save a design with its backup. Capture the stamp of the file just written, before another
