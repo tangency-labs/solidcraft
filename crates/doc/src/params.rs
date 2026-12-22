@@ -1948,6 +1948,9 @@ pub enum ParamUser {
     Mirror { occurrence: u64, name: String, input: String },
     /// An occurrence moved by an expression (`input` names the axis, e.g. `translate y`).
     Occurrence { occurrence: u64, name: String, input: String },
+    /// The expression a linked component gives its design's parameter `parameter`
+    /// (`DesignLink::parameters`).
+    Link { component: u64, name: String, parameter: String },
 }
 
 impl ParamUser {
@@ -1968,6 +1971,7 @@ impl ParamUser {
             ParamUser::Canvas { name, input, .. } => format!("canvas {name} ({input})"),
             ParamUser::Mirror { name, input, .. } => format!("mirror plane of {name} ({input})"),
             ParamUser::Occurrence { name, input, .. } => format!("occurrence {name} ({input})"),
+            ParamUser::Link { name, parameter, .. } => format!("linked component {name} ({parameter})"),
         }
     }
 }
@@ -2483,6 +2487,14 @@ impl Document {
                 }
             });
         }
+        // A link taking a parameter by name is not a user: without it, the linked design's
+        // parameter goes back to its own value.
+        for (component, link) in &self.links {
+            for parameter in link.parameter_expressions.iter().filter(|(_, e)| uses(e)).map(|(parameter, _)| parameter) {
+                let cname = self.components.iter().find(|c| c.id == *component).map_or_else(|| component.to_string(), |c| c.name.clone());
+                out.push(ParamUser::Link { component: *component, name: cname, parameter: parameter.clone() });
+            }
+        }
         out
     }
 
@@ -2860,6 +2872,49 @@ impl Document {
             });
             if let Some(err) = plane_err {
                 return Err(err);
+            }
+        }
+        // A link's expressions follow. A link that took a renamed user parameter by name goes on
+        // giving it that parameter's value under its new name, as its own expression, so
+        // renaming changes no linked part.
+        let users: HashSet<String> = next
+            .links
+            .values()
+            .filter(|link| link.parameters_by_name)
+            .flat_map(|link| link.parameters.keys())
+            .filter(|from| !renamed_texts.contains(*from))
+            .filter_map(|from| lookup(from))
+            .filter(|to| next.param(to).is_some_and(|p| !p.model))
+            .map(str::to_owned)
+            .collect();
+        for link in next.links.values_mut() {
+            for e in link.parameter_expressions.values_mut() {
+                let r = expr::rename_references(e, lookup);
+                check_rewritten_len(old, new, e, &r, "link expression")?;
+                if r != *e {
+                    *e = r;
+                    n += 1;
+                }
+            }
+            if !link.parameters_by_name {
+                continue;
+            }
+            let renamed: Vec<(String, String)> = link
+                .parameters
+                .keys()
+                .filter(|from| !link.parameter_expressions.contains_key(*from))
+                .filter_map(|from| lookup(from).filter(|to| users.contains(*to)).map(|to| (from.clone(), to.to_owned())))
+                .collect();
+            for (from, to) in renamed {
+                link.parameter_expressions.insert(from, to.clone());
+                n += 1;
+                // The new name may be one the linked design has too. This parameter already
+                // goes to the one it went to, so that other one keeps its own value (the link's
+                // Keep its own) rather than take it by name as well. A rename of a parameter the
+                // link did not pass is a new match, and is passed (`new_match` in the engine).
+                if link.parameter_units.contains_key(&to) && !link.parameter_expressions.contains_key(&to) && !link.parameters.contains_key(&to) {
+                    link.parameters_kept.insert(to);
+                }
             }
         }
         next.param_comments =

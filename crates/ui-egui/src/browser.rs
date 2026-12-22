@@ -3124,14 +3124,19 @@ fn occurrence_rows_inner(
     // that can still move shows the free badge where a grounded one shows its pin (#33827).
     let free =
         if path.len() == 1 && on_screen { crate::joint_symbols::free_placements(&app.session).get(&placement.occurrence).copied() } else { None };
-    // A kept placement doesn't move on its own either, so it shows only its lock.
-    let free = free.filter(|_| !placement.kept);
-    let badges: &[&str] = match (placement.grounded, placement.kept, free.is_some()) {
-        (true, true, _) => &["pin", "lock"],
-        (true, false, _) => &["pin"],
-        (false, true, _) => &["lock"],
-        (false, false, true) => &["free"],
-        (false, false, false) => &[],
+    // A kept placement doesn't move on its own either, so it shows only its lock; nor does one a
+    // linked design drives, which shows its link.
+    let free = free.filter(|_| !placement.kept && !placement.driven);
+    let badges: &[&str] = match (placement.grounded, placement.kept, placement.driven, free.is_some()) {
+        (true, true, true, _) => &["pin", "lock", "link"],
+        (true, true, false, _) => &["pin", "lock"],
+        (true, false, true, _) => &["pin", "link"],
+        (true, false, false, _) => &["pin"],
+        (false, true, true, _) => &["lock", "link"],
+        (false, true, false, _) => &["lock"],
+        (false, false, true, _) => &["link"],
+        (false, false, false, true) => &["free"],
+        (false, false, false, false) => &[],
     };
     let emphasis = app.tree.search.hits().filter(|_| matches).and_then(|h| h.span(&placement.label));
     app.tree.remember(key);
