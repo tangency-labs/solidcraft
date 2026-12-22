@@ -6706,6 +6706,35 @@ mod tests {
         s
     }
 
+    /// `ruled-part-of-spline-0.69.2.sc` was saved by the 0.69.2 release CLI: an imported sheet
+    /// between y = 7.5 and the parabola (40t, 40t(1 - t)) from t = 1/4 to 3/4 (its edge uses that
+    /// part of the whole spline), and `Strip` ruled 5 down off that edge. 0.69.2 ruled the whole
+    /// spline, 5 · 20 (√2 + asinh 1) = 229.5587 mm²; the edge itself is
+    /// L = 20 (√5/4 + asinh ½) = 20.80459 long, so this build's strip is 5 L = 104.0229. Opened,
+    /// it is kept as saved, said to have come out differently, and Undo shows it rebuilt. A law
+    /// extension off the edge, which 0.69.2 refused (its strip did not meet the edge's ends),
+    /// builds: tangent, 5 long, it adds 5 L and the turn's 5²/2 · 2 atan ½.
+    #[test]
+    fn a_ruled_surface_on_part_of_a_spline_saved_by_0_69_2_says_it_came_out_differently() {
+        let half = 0.5_f64;
+        let length = 20.0 * (half * 1.25_f64.sqrt() + half.det_asinh());
+        let (saved, rebuilt) = (100.0 * (2.0_f64.sqrt() + 1.0_f64.det_asinh()), 5.0 * length);
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/ruled-part-of-spline-0.69.2.sc");
+        let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut opened, "doc.open", json!({"path": path}));
+        let said = opened.settle_recheck(true).join(" ");
+        assert!(said.contains("Strip came out differently"), "{said}");
+        assert!((area(&opened, "Strip") - saved).abs() < 1e-3, "kept as saved: {}", area(&opened, "Strip"));
+        run(&mut opened, "edit.undo", json!({}));
+        assert!((area(&opened, "Strip") - rebuilt).abs() < 1e-3, "rebuilt: {} not {rebuilt}", area(&opened, "Strip"));
+
+        let sheet = area(&opened, "Sheet");
+        assert!((sheet - 100.0 / 3.0).abs() < 1e-3, "{sheet}");
+        run(&mut opened, "surface.extend", json!({"body": "Sheet", "edges": [[20.0, 10.0, 0.0]], "mode": "law", "distance": 5}));
+        let want = sheet + rebuilt + 25.0 * half.det_atan();
+        assert!((area(&opened, "Sheet") - want).abs() < 1e-2, "extended: {} not {want}", area(&opened, "Sheet"));
+    }
+
     /// `extend-lofted-edge-curvature-0.67.0.sc` was saved by the SolidCraft 0.67.0 release CLI
     /// from [`fit_point_loft`] with its last section's edge (y = 120, picked at (30, 120, 10))
     /// extended 12 mm in Curvature mode. 0.67.0 extended it at its middle only: the far edge lies
