@@ -1,0 +1,1 @@
+blend: keep non-tangent-closed teardrop chamfer chains on constant-offset solvers instead of station-wise solving (#31668)
