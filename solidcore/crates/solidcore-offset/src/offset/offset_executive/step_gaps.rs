@@ -2884,7 +2884,17 @@ impl OffsetExecutive {
                             break;
                         };
                         if let Some(e) = along_an_edge(kernel, b, p, q, polygon.tol)? {
-                            tries.push((i, e));
+                            // Endpoints on a straight edge are not enough: a plane-section
+                            // bridge can bow away from the edge. The side is along it only
+                            // when it is the chord of that edge, or its control polygon
+                            // lies on the edge.
+                            let on = match polygon.sides.get(i).and_then(|s| s.as_ref()) {
+                                Some(c) => side_on_straight_edge(kernel, b, e, c, polygon.tol)?,
+                                None => true,
+                            };
+                            if on {
+                                tries.push((i, e));
+                            }
                         }
                     }
                 }
@@ -3646,6 +3656,26 @@ fn along_an_edge(k: &Kernel, b: &Brep, p: Point3, q: Point3, tol: f64) -> Result
         }
     }
     Ok(None)
+}
+
+/// Whether the control polygon of a cap side lies on the straight offset edge `e`.
+fn side_on_straight_edge(
+    k: &Kernel,
+    b: &Brep,
+    e: EdgeId,
+    c: &BSplineCurve,
+    tol: f64,
+) -> Result<bool> {
+    let (points, _) = c.control_polygon()?;
+    if points.is_empty() {
+        return Ok(false);
+    }
+    for &p in &points {
+        if !closest_point(k, b, e, p)?.is_some_and(|cp| cp.distance <= tol) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// One corner's planned edits (see [`OffsetExecutive::split_corner_vertices`]): the
