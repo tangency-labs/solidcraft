@@ -2836,6 +2836,56 @@ mod tests {
         assert!((volume(&s, "Solid") - 1000.0).abs() < 1e-9);
     }
 
+    /// A sheet standing on a top split in two (#32434), its foot resting on the top or below it,
+    /// reaching across both halves or ending inside the other one, whichever half is picked: the
+    /// round runs the whole length the sheet stands on, never only the picked half's. The box x
+    /// and y 0..20, z -10..0, split at x = 10; the sheet in y = 6, 10 high; radius 2: the sheet
+    /// keeps 8 of its height beside a quarter cylinder, (8 + pi) a mm.
+    #[test]
+    fn surface_fillet_rounds_all_of_a_seam_on_a_split_top() {
+        for (x0, x1) in [(0.0, 20.0), (5.0, 15.0), (0.0, 15.0), (2.0, 9.0)] {
+            for foot in [0.0, -1e-4, -3.0] {
+                for picked in [8.0, 12.0] {
+                    if x1 < 10.0 && picked > 10.0 {
+                        continue;
+                    }
+                    let what = format!("x {x0}..{x1}, foot at {foot}, picked at x = {picked}");
+                    let mut s = Session::default();
+                    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [0, 0, -10], "body_name": "Box"}));
+                    run(
+                        &mut s,
+                        "solid.split_face",
+                        json!({"body": "Box", "faces": [[1, 1, 0]], "plane": {"origin": [10, 0, 0], "normal": [1, 0, 0]}}),
+                    );
+                    run(&mut s, "construct.plane.offset", json!({"base": "XZ", "offset": 6, "name": "Six"}));
+                    // the plane's y is -z
+                    sheet(&mut s, "Six", "S", [x0, -10.0], [x1, -foot]);
+                    run(
+                        &mut s,
+                        "surface.fillet",
+                        json!({"a": {"body": "S", "point": [8, 6, 9]}, "b": {"body": "Box", "point": [picked, 19, 0]}, "radius": 2}),
+                    );
+                    let want = (x1 - x0) * (8.0 + std::f64::consts::PI);
+                    assert!((area(&s, "S") - want).abs() < 1e-3, "{what}: {} vs {want}", area(&s, "S"));
+                    assert!((volume(&s, "Box") - 4000.0).abs() < 1e-9, "{what}: the box is not changed");
+                }
+            }
+        }
+    }
+
+    /// A seam across every face of a solid (#32434): a drum of radius 5 and 16 long cut along its
+    /// axis by a sheet. Refused, and nothing made: not a round along one face alone.
+    #[test]
+    fn surface_fillet_refuses_a_seam_across_every_face_of_a_drum() {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 16, "base": [0, 0, -8], "body_name": "Drum"}));
+        sheet(&mut s, "XZ", "S", [-20.0, -20.0], [20.0, 20.0]);
+        let p = json!({"a": {"body": "S", "point": [18, 0, 0]}, "b": {"body": "Drum", "point": [0, 5, 0]}, "radius": 1});
+        let e = s.execute("surface.fillet", &p).unwrap_err().to_string();
+        assert!(!e.contains("is a solid"), "{e}");
+        assert!((area(&s, "S") - 1600.0).abs() < 1e-6);
+    }
+
     /// A seam across two faces of a solid (#32434): the standing sheet of `box_and_standing_sheet`
     /// (x = 0, y 0..10, z -5..10) on the box's top, split in two at y = 5. The seam runs from
     /// y = 0 to 10 across both halves, so both are taken: the round is a quarter cylinder of

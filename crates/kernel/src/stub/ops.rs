@@ -2420,7 +2420,7 @@ pub fn sewn_along_whole_edges(_sewn: &Body) -> Result<bool> {
 ///
 /// # Errors
 /// Always, in the stub build.
-pub fn faces_crossed_from(_solid: &Body, _sheet: &Body, _at: Vec3, _extend: bool) -> Result<Option<Body>> {
+pub fn faces_crossed_from(_solid: &Body, _sheet: &Body, _at: Vec3, _kept: Vec3, _extend: bool) -> Result<Option<Body>> {
     refused("the faces a seam crosses")
 }
 

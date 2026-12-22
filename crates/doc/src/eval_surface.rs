@@ -2257,12 +2257,22 @@ fn round_to_solid_face(
     let crossed = if solid_shown.body.face_count() < 2 {
         None
     } else {
-        match kernel::faces_crossed_from(&solid_shown.body, &sb.body, solid.point.0, extend).map_err(DocError::from) {
+        match kernel::faces_crossed_from(&solid_shown.body, &sb.body, solid.point.0, sheet.point.0, extend).map_err(DocError::from) {
             Ok(faces) => faces,
             Err(e) if stopped(&e) => return Err(e),
             Err(_) => None,
         }
     };
+    if crossed.as_ref().is_some_and(|faces| !faces.is_surface()) {
+        // Every face of the solid: the copy closes, and two surfaces are what cut each other.
+        return Err(one_face.unwrap_or_else(|| {
+            DocError::Invalid(format!(
+                "Surface Fillet and Chamfer: `{}` runs across every face of `{}`, which is not supported yet: split one of its faces off the \
+                 seam, or convert the solid's faces to a surface",
+                sheet.body, solid.body
+            ))
+        }));
+    }
     let faces = match (crossed, one_face) {
         (Some(faces), _) => Traced::step(faces, &[&solid_shown]),
         (None, Some(e)) => return Err(e),
