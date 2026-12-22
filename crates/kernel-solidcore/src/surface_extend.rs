@@ -1634,6 +1634,7 @@ fn reason(why: ExtendRefusal) -> &'static str {
         ExtendRefusal::LeavesSurface => "the moved edge's offset leaves the surface",
         ExtendRefusal::PastContinuation => "the grown trim runs past the surface's continuation",
         ExtendRefusal::CrossesOutline => "the grown trim crosses the face's own outline",
+        ExtendRefusal::NeverMeets => "a neighbouring side carried on along its tangent passes beside the moved edge",
         ExtendRefusal::PastPole => "it would run past a pole of its surface",
         ExtendRefusal::PastApex => "it would run past the apex of its cone",
         ExtendRefusal::OverATurn => "it would wrap round its surface past a full turn",

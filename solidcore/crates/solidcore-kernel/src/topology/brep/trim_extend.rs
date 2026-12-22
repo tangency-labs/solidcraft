@@ -8,9 +8,11 @@
 //! its offset, the kernel's own: a line's exact, an arc's exact, a spline's approximated
 //! within a tenth of the body's tolerance), and each neighbouring edge is carried along its
 //! end tangent to meet it (a line lengthened; a curve kept, with a straight edge added along
-//! its tangent). Every other edge and every inner loop is kept. The face is built again on a
-//! copy of its plane (its domain widened to hold the new trim, its frame and orientation
-//! kept), and the result is checked valid.
+//! its tangent). Where one does not meet the moved edge itself, the moved edge runs on past that
+//! end (an arc on its circle, a spline straight), ends square to the edge at a rounded corner, or
+//! ends on a neighbour that itself heads outward (module `ends`). Every other edge and every
+//! inner loop is kept. The face is built again on a copy of its plane (its domain widened to
+//! hold the new trim, its frame and orientation kept), and the result is checked valid.
 //!
 //! A face on a curved surface grows its trim the same way, the plane's straight lines the
 //! surface's geodesics, the surface continued past its box where the new trim needs it
@@ -21,6 +23,7 @@
 
 pub mod corner;
 pub mod curved;
+mod ends;
 
 use std::collections::BTreeMap;
 
@@ -38,6 +41,7 @@ use crate::math::{Point3, Vec3};
 use crate::nurbs::b_spline_curve_n_lib::TrimMode;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::primitive::api_curves::create_line_segment;
+use crate::surface::extend::ExtendRefusal;
 use crate::surface::plane::Plane;
 use crate::surface::surface::p2::SurfaceKind;
 use crate::surface::surface::Surface;
@@ -141,6 +145,15 @@ fn unsupported(reason: &'static str) -> SolidError {
     SolidError::Unsupported {
         operation: OP,
         reason,
+    }
+}
+
+/// An extension refused as too long for the face, `refusal` saying why: a shorter one may build.
+fn too_far(refusal: ExtendRefusal) -> SolidError {
+    SolidError::ExtendRefused {
+        operation: OP,
+        refusal,
+        distance: None,
     }
 }
 
@@ -248,8 +261,14 @@ fn offset(k: &Kernel, c: &Curve, normal: Vec3, distance: f64, tol: f64) -> Resul
     Ok(made)
 }
 
+/// The refusal of a neighbour that never meets the moved edge.
+fn never() -> SolidError {
+    unsupported("a neighbouring edge carried along its tangent never meets the moved edge")
+}
+
 /// The point where the ray from `from` along `along` (unit) for `reach` first meets `curve`,
-/// past `tol` from `from`, and the parameter on `curve` there ([`first_crossing`]).
+/// past `tol` from `from`, and the parameter on `curve` there ([`first_crossing`]); `None` where
+/// they do not meet. A search the intersector fails is refused.
 fn hit(
     k: &Kernel,
     from: Point3,
@@ -257,15 +276,13 @@ fn hit(
     reach: f64,
     curve: &Curve,
     tol: f64,
-) -> Result<(Point3, f64)> {
-    let never =
-        || unsupported("a neighbouring edge carried along its tangent never meets the moved edge");
+) -> Result<Option<(Point3, f64)>> {
     let ray = Curve::from(create_line_segment(from, from + along * reach)?);
-    // the intersector's own failures are a miss, as they were; a stop (a cancellation, fuel run
+    // the intersector's own failures refuse the extension; a stop (a cancellation, fuel run
     // out) or a port defect is passed on ([`native_failure`])
     match native_failure(first_crossing(k, &ray, curve, from, tol))? {
-        Some(Some((p, t, _))) => Ok((p, t)),
-        _ => Err(never()),
+        Some(met) => Ok(met.map(|(p, t, _)| (p, t))),
+        None => Err(never()),
     }
 }
 
@@ -281,6 +298,24 @@ pub(super) fn first_crossing(
     from: Point3,
     tol: f64,
 ) -> Result<Option<(Point3, f64, f64)>> {
+    let mut best: Option<(Point3, f64, f64)> = None;
+    for (p, t2, t1) in crossings(k, line, target, from, tol)? {
+        if best.is_none_or(|(_, _, b)| t1 < b) {
+            best = Some((p, t2, t1));
+        }
+    }
+    Ok(best)
+}
+
+/// Every point where `line` meets `target` past `tol` from `from`: the point, its parameter on
+/// `target` and on `line`; none where they do not meet.
+fn crossings(
+    k: &Kernel,
+    line: &Curve,
+    target: &Curve,
+    from: Point3,
+    tol: f64,
+) -> Result<Vec<(Point3, f64, f64)>> {
     let found = match intersect_curves(k, line, target, true) {
         Ok(found) => found,
         Err(e)
@@ -289,18 +324,18 @@ pub(super) fn first_crossing(
                 Some(IntersectFailure::NoIntersection)
             ) =>
         {
-            return Ok(None);
+            return Ok(Vec::new());
         }
         Err(e) => return Err(e),
     };
     let points = found.points.unwrap_or_default();
-    let mut best: Option<(Point3, f64, f64)> = None;
-    for ((p, t2), t1) in points.iter().zip(&found.params2).zip(&found.params1) {
-        if (*p - from).length() > tol && best.is_none_or(|(_, _, b)| *t1 < b) {
-            best = Some((*p, *t2, *t1));
-        }
-    }
-    Ok(best)
+    Ok(points
+        .into_iter()
+        .zip(found.params2)
+        .zip(found.params1)
+        .map(|((p, t2), t1)| (p, t2, t1))
+        .filter(|(p, _, _)| (*p - from).length() > tol)
+        .collect())
 }
 
 /// Face `f` of `b`, on a plane, with its edge `e` (on
@@ -312,10 +347,12 @@ pub(super) fn first_crossing(
 /// - `InvalidInput`: a distance not finite and positive; `e` not an edge of `f`'s outer loop;
 /// - `Unsupported`: a surface that does not reach past its trims
 ///   ([`Surface::reaches_past_trims`]), a vertex loop, an outer loop of two edges, an edge curve
-///   that cannot be offset, a neighbour that never meets the moved edge (it leaves the corner
-///   along the edge's own line, or at a reflex corner into the face), neighbours that cross
-///   before the distance, a moved edge that crosses the face's other edges or that the kernel's
-///   check refuses;
+///   that cannot be offset, neighbours that cross before the distance, a moved edge that crosses
+///   the face's other edges or that the kernel's check refuses;
+/// - `ExtendRefused`, naming no distance, for a distance too long for the face: a curved edge's
+///   offset folds ([`ExtendRefusal::Folds`]), a carried neighbour passes beside it and its
+///   continuation ([`ExtendRefusal::NeverMeets`]), or it runs past the other end of a neighbour
+///   that heads outward or across the outline ([`ExtendRefusal::CrossesOutline`]);
 /// - `NotConverged`: a spline edge whose offset is not within a tenth of the tolerance;
 /// - those of the curve, intersection and face constructors.
 pub fn extend_trim(
@@ -359,7 +396,8 @@ pub fn extend_trim(
 /// # Errors
 ///
 /// As [`extend_trim`], and `Unsupported` for a curved edge or one without two neighbours, a
-/// point not outside the edge, or no carried neighbour meeting the moved edge at the point.
+/// point not outside the edge, a neighbour that never meets the moved edge, or none meeting it
+/// at the point.
 pub fn extend_trim_through(
     k: &mut Kernel,
     b: &Brep,
@@ -483,9 +521,8 @@ pub(crate) fn grown(k: &Kernel, b: &Brep, f: FaceId, e: EdgeId, how: Move) -> Re
             "a surface that reaches past its trims but is not a plane",
         ));
     };
-    let (origin, x, y) = plane.position().canonical();
+    let (_, x, y) = plane.position().canonical();
     let normal = x.cross(y);
-    let scale = plane.uv_scale();
     let tol = b.tolerance();
     let loops = loops_of(k, b, f)?;
     let outer = loops
@@ -532,7 +569,10 @@ pub(crate) fn grown(k: &Kernel, b: &Brep, f: FaceId, e: EdgeId, how: Move) -> Re
         None
     } else {
         let side = if picked.same { normal } else { -normal };
-        Some(offset(k, &picked.curve, side, distance, 0.1 * tol)?)
+        match offset(k, &picked.curve, side, distance, 0.1 * tol) {
+            Ok(moved) => Some(moved),
+            Err(e) => return Err(ends::not_offset(k, &picked, normal, distance, tol, e)?),
+        }
     };
 
     let mut new_outer: Vec<NewCurve> = Vec::new();
@@ -578,8 +618,45 @@ pub(crate) fn grown(k: &Kernel, b: &Brep, f: FaceId, e: EdgeId, how: Move) -> Re
             }
             Some(moved) => moved.copy(k)?,
         };
-        let (w0, t0) = hit(k, v0, before.direction(k, true)?, reach, &target, tol)?;
-        let (w1, t1) = hit(k, v1, -after.direction(k, false)?, reach, &target, tol)?;
+        let meets = |from: Point3, along: Vec3| -> Result<Option<(Point3, f64)>> {
+            match hit(k, from, along, reach, &target, tol) {
+                Ok(met) => Ok(met),
+                Err(e) => Err(ends::not_offset(k, &picked, normal, distance, tol, e)?),
+            }
+        };
+        let met0 = meets(v0, before.direction(k, true)?)?;
+        let met1 = meets(v1, -after.direction(k, false)?)?;
+        let (Some((w0, t0)), Some((w1, t1))) = (met0, met1) else {
+            // a neighbour misses the moved edge itself: its end found past its own ends, square
+            // to the edge, or on the neighbour; moved through a point, the neighbours are carried
+            if matches!(how, Move::Through(_)) {
+                return Err(never());
+            }
+            let made = ends::outline(
+                k,
+                &ends::Asked {
+                    picked: &picked,
+                    round: &round,
+                    moved: moved.as_ref(),
+                    met: [met0.is_some(), met1.is_some()],
+                    normal,
+                    axes: [x, y],
+                    distance,
+                    size,
+                    tol,
+                },
+            )?;
+            return widened(
+                k,
+                surface,
+                plane,
+                loops,
+                made.curves,
+                &made.corners,
+                distance,
+                tol,
+            );
+        };
         // a straight moved edge still runs the way the picked one did, its new ends in order
         // along it (a curved one is checked by its parameters at the ends, below: its chord
         // need not run along its start tangent, as an arc's does not)
@@ -632,6 +709,10 @@ pub(crate) fn grown(k: &Kernel, b: &Brep, f: FaceId, e: EdgeId, how: Move) -> Re
             let mut ivl = Extent1d::from_raw(t0.min(t1), t0.max(t1));
             c.trim(k, &mut ivl, TrimMode::Silent)?;
             if (t1 > t0) != picked.same {
+                // an arc moved past its centre comes back turned over
+                if ends::folds(k, &picked, normal, distance, tol)? {
+                    return Err(too_far(ExtendRefusal::Folds));
+                }
                 return Err(unsupported(
                     "the neighbours meet the moved edge the other way round",
                 ));
@@ -661,6 +742,23 @@ pub(crate) fn grown(k: &Kernel, b: &Brep, f: FaceId, e: EdgeId, how: Move) -> Re
         }
     }
 
+    widened(k, surface, plane, loops, new_outer, &corners, distance, tol)
+}
+
+/// The grown trim ([`grown`]): the outer loop's new curves `new_outer` and the other `loops`
+/// kept, on the plane `surface` widened by `distance` and to hold `corners`.
+fn widened(
+    k: &Kernel,
+    surface: &Surface,
+    plane: &Plane,
+    loops: Vec<Vec<Use>>,
+    new_outer: Vec<NewCurve>,
+    corners: &[Point3],
+    distance: f64,
+    tol: f64,
+) -> Result<Grown> {
+    let (origin, x, y) = plane.position().canonical();
+    let scale = plane.uv_scale();
     // the plane widened to hold the new trim: its box grown by the distance, and the new corners
     let natural = surface.natural_uv_domain_with_nurb(k)?;
     let param = |p: Point3| {
@@ -674,7 +772,7 @@ pub(crate) fn grown(k: &Kernel, b: &Brep, f: FaceId, e: EdgeId, how: Move) -> Re
         natural.u_max() + gu,
         natural.v_max() + gv,
     );
-    for p in &corners {
+    for p in corners {
         let (u, v) = param(*p);
         (u0, v0, u1, v1) = (u0.min(u), v0.min(v), u1.max(u), v1.max(v));
     }
@@ -998,12 +1096,16 @@ mod tests {
             bounds(&out.brep)
         );
         assert!(out.added.is_empty());
-        // the arc's side refuses: the arc leaves its corner along x = 0
+        // the arc's side: the arc leaves its corner along x = 0, so the side moves out square
+        // to itself, from (0, 5) to (-5, 5), and the arc stays
         let side = edge_between(&b, [0.0, 5.0], [0.0, 0.0]);
-        assert!(matches!(
-            extend_trim(&mut k, &b, f, side, 5.0),
-            Err(SolidError::Unsupported { .. })
-        ));
+        let out = extend_trim(&mut k, &b, f, side, 5.0).expect("square");
+        assert!(
+            near(bounds(&out.brep), [-5.0, 0.0, 10.0, 5.0]),
+            "{:?}",
+            bounds(&out.brep)
+        );
+        assert_eq!((out.edges.len(), out.added.len()), (4, 1));
     }
 
     /// The quarter disc (0, 0)-(10, 0), the arc about the origin to (0, 10), back down x = 0:
@@ -1132,7 +1234,7 @@ mod tests {
         );
         let from = Point3::new(2.0, -1.0, 0.0);
         let up = Vec3::new(0.0, 1.0, 0.0);
-        let (p, _) = hit(&k, from, up, 10.0, &bow, 1e-6).unwrap();
+        let (p, _) = hit(&k, from, up, 10.0, &bow, 1e-6).unwrap().unwrap();
         assert!(p.distance(Point3::new(2.0, 1.5, 0.0)) <= 1e-6, "{p:?}");
         let stop = crate::kernel::CancelToken::new();
         stop.cancel();
