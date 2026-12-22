@@ -1996,6 +1996,62 @@ mod tests {
         }
     }
 
+    /// A tube on a tiny pipe's rim (#35147 review): radius 0.05, its line across 0.001° round from
+    /// the rim's vertex, either way. The arc between the two is `0.05 · 0.001 · π/180` = 8.7e-7 mm,
+    /// shorter than any edge's tolerance (1e-5 mm at least, [`default_tolerance`]; 2e-5 on a tube
+    /// 20 long), so the two are one point to the body: an edge there would lie wholly inside its
+    /// own vertices. The bottom ring is not split: two rings and a seam, three edges on two
+    /// vertices. Joined, the rim is one edge both sheets share: 3 + 3 - 1 = 5 edges, open at the
+    /// pipe's bottom and the tube's top. At 0.5 mm the arc is 8.7e-6 mm, the same. No edge of
+    /// either body is shorter than its tolerance, and the kernel's check passes both.
+    ///
+    /// Every case is run and what is wrong with each listed together, so that a failure says
+    /// whether a short edge also fails the check.
+    #[test]
+    fn a_tiny_tube_on_a_pipe_rim_has_no_edge_shorter_than_its_tolerance() {
+        use std::f64::consts::PI;
+        let mut wrong: Vec<String> = Vec::new();
+        for (radius, d) in [(0.05, 0.001), (0.05, -0.001), (0.5, 0.001), (0.5, -0.001)] {
+            let at = |deg: f64, z: f64| Vec3::new(radius * deg.to_radians().det_cos(), radius * deg.to_radians().det_sin(), z);
+            let circle = Seg2::Arc { center: Vec2::new(0.0, 0.0), radius, start: 0.0, sweep: 2.0 * PI };
+            let pipe = crate::extrude_sheet(&Plane::XY, &[vec![circle]], -10.0, 0.0).unwrap();
+            let rim = BoundaryCurve {
+                label: "rim".into(),
+                source: CurveSource::Edges { body: &pipe, at: vec![at(180.0, 0.0)] },
+                continuity: Continuity::G0,
+                strength: 1.0,
+            };
+            let across = line3("across", at(d, 0.0), at(d, 20.0));
+            let tube = boundary_surface(&[rim, sketch("top", Plane::XY.offset(20.0), vec![circle])], &[across])
+                .unwrap_or_else(|e| panic!("radius {radius}, line {d}° on: {e}"));
+            let joined = boundary_join(&pipe, &tube);
+            let mut look = |name: &str, body: &Body, edges: usize| {
+                let case = format!("radius {radius}, line {d}° on, {name}");
+                if body.edge_count() != edges {
+                    wrong.push(format!("{case}: {} edges, not {edges}", body.edge_count()));
+                }
+                for e in &body.record().edges {
+                    let length = solidcore_ops::curve::arc_length(e.parameters(), Some(e.interval)).unwrap();
+                    if length <= e.tolerance {
+                        wrong.push(format!("{case}: an edge {length:e} long, tolerance {:e}", e.tolerance));
+                    }
+                }
+                match body.smlib().map(|b| b.check(solidcraft_smlib::CheckLevel::All)) {
+                    Ok(Ok(check)) if check.is_valid() => {}
+                    Ok(Ok(check)) => wrong.push(format!("{case}: the check refuses it: {check}")),
+                    Ok(Err(e)) => wrong.push(format!("{case}: not checked: {e}")),
+                    Err(e) => wrong.push(format!("{case}: not loaded: {e}")),
+                }
+            };
+            look("the tube", &tube, 3);
+            match &joined {
+                Ok(joined) => look("joined", joined, 5),
+                Err(e) => wrong.push(format!("radius {radius}, line {d}° on: not joined: {e}")),
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
     /// Rings given out of order: circles of radius 10 at z = 0, 20 and 10, with the issue's four
     /// lines from z = 0 to 20. The kernel orders the rings along the lines, so the tube's end
     /// rings are the first and second given, and each is proved as a side: the face is the
