@@ -2802,11 +2802,70 @@ fn definitions_certify(k: &Kernel, b: &Brep) -> solidcore::Result<bool> {
     Ok(true)
 }
 
+/// At a cusp, cut the picked edges at the cusp vertices. A component on the
+/// concave side (B2) belongs together in the second pass. Splitting it at a
+/// tangent join leaves a corner in the middle of the round. Splitting it at
+/// a sharp turn can fold the round against the first pass's corner (#3750).
+///
+/// The second pass takes one size. A component reaching a convex side (B1)
+/// by another route cannot move as a whole either. In both cases only the
+/// actual B2 edges are reserved, as for ledges and notches.
+fn cusp_companions(
+    k: &Kernel,
+    b: &Brep,
+    edges: &[EdgeId],
+    section: Section<'_>,
+    roll_overs: &[RollOver],
+) -> solidcore::Result<HashSet<EdgeId>> {
+    const OP: &str = "blend::cusp_companions";
+    k.check_cancelled(OP)?;
+    let mut companions = HashSet::new();
+    if roll_overs.iter().any(|r| r.kind != RollOverKind::Cusp)
+        || !matches!(section, Section::Round(sizes) if one_radius(Blend::Round, sizes))
+    {
+        return Ok(companions);
+    }
+    let cusps: HashSet<_> = roll_overs.iter().map(|r| r.vertex).collect();
+    let convex: HashSet<_> = roll_overs.iter().map(|r| r.convex).collect();
+    let mut unseen: HashSet<_> = edges.iter().copied().collect();
+    for r in roll_overs {
+        k.check_cancelled(OP)?;
+        if !unseen.remove(&r.concave) {
+            continue;
+        }
+        let mut component = Vec::new();
+        let mut stack = vec![r.concave];
+        while let Some(e) = stack.pop() {
+            k.check_cancelled(OP)?;
+            component.push(e);
+            let (start, end) = edge::start_end_vertices(b, e)?;
+            for v in [start, end].into_iter().flatten() {
+                if cusps.contains(&v) {
+                    continue;
+                }
+                for next in vertex::edges(b, v, None)? {
+                    k.check_cancelled(OP)?;
+                    if unseen.remove(&next) {
+                        stack.push(next);
+                    }
+                }
+            }
+        }
+        if !component.iter().any(|e| convex.contains(e)) {
+            companions.extend(component);
+        }
+    }
+    for r in roll_overs {
+        companions.remove(&r.concave);
+    }
+    Ok(companions)
+}
+
 /// The blend corner's Roll-over (#10876, `solidcore::blend::blend_corner::rollover`), which the
 /// first call's corners step refused in `b` at the vertices of `roll_overs` (`edges` the asked
 /// edges, `sizes` theirs): on `fresh` (the untouched input, a copy in `b`'s order), every asked
-/// edge but the concave rounds' of the Roll-overs (B2) goes first, the asked edges tagged
-/// ([`Picked`]). What is left of each B2 is then rounded at its size together with the end
+/// edge but the concave rounds' (B2) and their [companions](cusp_companions) goes first,
+/// the asked edges tagged ([`Picked`]). What is left of each B2 is then rounded with the end
 /// arcs the first pass left on B2's end face ([`concave_chain`]), in a second pass that is the
 /// Roll-over's ([`RollOverStep::Concave`]) and is handed the faces the first made. An asked edge
 /// with nothing left is `dropped`. Every pass turns as `turn`. The result is `fresh`, untagged.
@@ -2835,6 +2894,7 @@ fn roll_over(
             None => return Ok(Err(Error::Exception)),
         }
     }
+    let companions = cusp_companions(k, b, edges, section(sizes), roll_overs)?;
     let (mut lead, mut lead_sizes, mut lead_turns, mut rest) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for (i, ((&e, &to), &size)) in edges.iter().zip(&again).zip(sizes).enumerate() {
@@ -2842,8 +2902,9 @@ fn roll_over(
             EntityRef::Edge(to),
             Attribute::application(PICKED_ID, Behavior::Copy, Picked(i)),
         )?;
-        if roll_overs.iter().any(|r| r.concave == e) {
-            rest.push(i);
+        let companion = companions.contains(&e);
+        if companion || roll_overs.iter().any(|r| r.concave == e) {
+            rest.push((i, companion));
         } else {
             lead.push(to);
             lead_sizes.push(size);
@@ -2932,15 +2993,16 @@ fn roll_over(
     }
     let (mut remnants, mut size_of, mut remnant_turns) = (Vec::new(), Vec::new(), Vec::new());
     let mut remnants_of: Vec<(usize, Vec<EdgeId>)> = Vec::new();
-    for i in rest {
+    for (i, companion) in rest {
         let mut left = false;
         let mut pieces = Vec::new();
         for e in fresh.edge_list().to_vec() {
             // a piece the first pass left smooth or convex has nothing to round: at a cusp
             // (#22151), B2's piece between the rails' crossing and V, which the second pass's
-            // corner covers
+            // corner covers. This applies only to B2 itself. Its companions
+            // can include convex edges at the far end of the chain.
             if picked_on(&fresh, e).is_some_and(|(_, p)| p == i)
-                && is_concave_edge(k, &mut fresh, e)?
+                && (companion || is_concave_edge(k, &mut fresh, e)?)
             {
                 remnants.push(e);
                 pieces.push(e);
