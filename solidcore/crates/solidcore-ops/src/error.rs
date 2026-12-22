@@ -2248,6 +2248,7 @@ fn typed(e: SolidError) -> Error {
     use solidcore::error::boolean::BooleanFailure;
     use solidcore::error::intersect::IntersectFailure;
     use solidcore::error::mass::MassFailure;
+    use solidcore::error::nurbs::{BSplineFailure, NurbsFailure};
     use solidcore::error::primitive::PrimitiveFailure;
     use solidcore::error::{SM_ERR, SM_ERR_NOT_CONVERGING};
     if let Some(d) = e.datum_failure() {
@@ -2391,6 +2392,21 @@ fn typed(e: SolidError) -> Error {
                 unreachable!("matched above")
             };
             Error::NotOneFoot { found: *found }
+        }
+        // The surface builder wraps the sweep routine's refusal. Only this cause
+        // identifies a degree-one path the routine cannot follow (#31048).
+        e if matches!(
+            e.nurbs_failure(),
+            Some(NurbsFailure::BSpline(BSplineFailure::RoutineFailed))
+        ) && matches!(
+            e.cause().and_then(SolidError::nurbs_failure),
+            Some(NurbsFailure::BentLinearTrajectory)
+        ) =>
+        {
+            Error::Refused {
+                operation: e.operation(),
+                reason: NurbsFailure::BENT_LINEAR_TRAJECTORY_REASON,
+            }
         }
         // a turn about an axis square to the profile, and a loft between sections with different
         // numbers of loops: the kernel names them, so they are not a bare status (#31048)
