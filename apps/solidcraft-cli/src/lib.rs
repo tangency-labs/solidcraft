@@ -1169,16 +1169,16 @@ fn print_json(v: &Value, file: Option<&str>) -> Result<(), String> {
 }
 
 /// Write `--json-out`'s file through the atomic writer, so a full disk or a crash leaves the
-/// report that was there whole. A pipe, a device and a read-only file are written as they are:
-/// replacing the name would take the pipe from its reader, or get past the file's protection.
+/// report that was there whole. Anything but a new name or a regular file the caller can write is
+/// written as it is: replacing the name would take a pipe from its reader or a link from its
+/// place (`/dev/stdout` is one), or get past a file's protection.
 fn write_report(file: &str, bytes: &[u8]) -> std::io::Result<()> {
-    // `/dev/stdout` and its like name an open stream, even where it was redirected to a file.
-    let stream = file.starts_with("/dev/") || file.starts_with("/proc/");
-    let replaceable = match std::fs::metadata(file) {
-        Ok(there) => there.is_file() && !there.permissions().readonly(),
+    let replaceable = match std::fs::symlink_metadata(file) {
+        // Opening to write, without truncating, asks whether the caller may write it.
+        Ok(there) => there.is_file() && std::fs::OpenOptions::new().write(true).open(file).is_ok(),
         Err(e) => e.kind() == std::io::ErrorKind::NotFound,
     };
-    if replaceable && !stream { solidcraft_engine::io::write_atomic(std::path::Path::new(file), bytes, false) } else { std::fs::write(file, bytes) }
+    if replaceable { solidcraft_engine::io::write_atomic(std::path::Path::new(file), bytes, false) } else { std::fs::write(file, bytes) }
 }
 
 /// `text` and a newline on stdout. A reader that stops early (`| head`) is not a failure, but any

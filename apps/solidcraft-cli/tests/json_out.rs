@@ -207,6 +207,41 @@ fn json_out_to_a_stream_writes_to_it() {
     assert_eq!(measure["body_count"], 1);
 }
 
+/// A link to a stream is followed as before, even where the stream was redirected to a file in a
+/// folder nothing new can be made in.
+#[cfg(unix)]
+#[test]
+fn json_out_to_a_link_to_stdout_writes_to_it() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = Scratch::new();
+    let script = dir.script();
+    let (alias, held) = (dir.0.join("alias"), dir.0.join("held"));
+    std::os::unix::fs::symlink("/dev/stdout", &alias).unwrap();
+    std::fs::create_dir(&held).unwrap();
+    let redirected = std::fs::File::create(held.join("out.json")).unwrap();
+    std::fs::set_permissions(&held, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let status = cli().arg("eval").arg(&script).arg("--json-out").arg(&alias).stdout(redirected).status().unwrap();
+    std::fs::set_permissions(&held, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(status.success(), "a link to stdout was not written through");
+    let measure: Value = serde_json::from_slice(&std::fs::read(held.join("out.json")).unwrap()).unwrap();
+    assert_eq!(measure["body_count"], 1);
+}
+
+/// A report its owner may not write is refused, though others may write it.
+#[cfg(unix)]
+#[test]
+fn json_out_does_not_replace_a_file_the_caller_cannot_write() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = Scratch::new();
+    let script = dir.script();
+    let out = dir.0.join("measure.json");
+    std::fs::write(&out, "previous report\n").unwrap();
+    std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o464)).unwrap();
+    let output = cli().arg("eval").arg(&script).arg("--json-out").arg(&out).output().unwrap();
+    assert_eq!(output.status.code(), Some(1), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(std::fs::read_to_string(&out).unwrap(), "previous report\n");
+}
+
 #[test]
 fn run_json_out_is_not_written_when_a_feature_fails() {
     let dir = Scratch::new();
