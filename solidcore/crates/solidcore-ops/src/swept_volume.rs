@@ -38,6 +38,10 @@ const MAX_CUTS: usize = 256;
 const ACROSS_ITSELF: &str =
     "swept volume: a face this motion may carry across itself is not swept yet";
 
+/// Why a swept volume put together from its parts is refused.
+const NOT_JOINED: &str =
+    "swept volume: what the tool's faces pass through could not be joined into one solid; a different distance or angle, or the tool moved a little, may build";
+
 /// No reach: for asking only what kind of characteristic a surface has.
 const NO_REACH: Reach<'static> = Reach {
     points: &[],
@@ -118,7 +122,69 @@ fn swept_from_cut(cut: &Body, motion: &Motion) -> Result<Body> {
         }
         bodies.push(assemble(&sorted, motion, &mark, true, &mark, true)?);
     }
-    crate::boolean::union_all(bodies)
+    // a union can lose a piece that lies along another within its tolerance and say nothing
+    let mut why = Error::Unsupported(NOT_JOINED);
+    let backwards = bodies.iter().rev().map(Body::copy).collect::<Result<_>>()?;
+    for order in [bodies, backwards] {
+        match crate::boolean::union_all(order).and_then(|swept| {
+            let whole = bounds_the_sweep(&swept, cut, motion)?;
+            Ok(whole.then_some(swept))
+        }) {
+            Ok(Some(swept)) => return Ok(swept),
+            Ok(None) => {}
+            Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+            Err(e) => why = e,
+        }
+    }
+    Err(why)
+}
+
+/// Whether the boundary of `swept` is one the swept volume of `solid` under `motion` can have,
+/// judged at a point inside each of its faces. The motion is steady, so the volume it sweeps:
+///
+/// - moves out only through the solid's boundary at the motion's end: a point there, carried
+///   back, lies on the solid's own boundary. A face still at its start that moves out is one
+///   whose sweep is missing;
+/// - moves in only through the solid's boundary at its start;
+/// - has no boundary inside the solid, where it starts or where it ends.
+///
+/// Every face of the union lies in one face of its operands, so which of them it lies in is the
+/// same all over it, and one point tells.
+///
+/// # Errors
+/// Those of [`Body::to_record`], [`Body::face_internal_points`],
+/// [`Body::face_normal_at_point`], [`Body::classify_points`] and [`Body::volume`].
+fn bounds_the_sweep(swept: &Body, solid: &Body, motion: &Motion) -> Result<bool> {
+    use crate::measure::PointClass;
+    // a body with no volume, or inside out, bounds nothing
+    match swept.volume(1e-6) {
+        Ok(v) if v > 0.0 => {}
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+        _ => return Ok(false),
+    }
+    let (_, order) = swept.to_record()?;
+    let points = swept.face_internal_points(&order)?;
+    let started = solid.classify_points(&points)?;
+    let back: Vec<[f64; 3]> = points.iter().map(|&p| motion.at(p, -1.0)).collect();
+    let ended = solid.classify_points(&back)?;
+    for (i, ((&p, start), end)) in points.iter().zip(started).zip(ended).enumerate() {
+        let (start, end) = (start?, end?);
+        if start == PointClass::Inside || end == PointClass::Inside {
+            return Ok(false);
+        }
+        let Some(normal) = swept.face_normal_at_point(&order, i, p)? else {
+            continue;
+        };
+        let at = match motion.side(p, normal.value) {
+            Side::Front => end,
+            Side::Back => start,
+            Side::Along => continue,
+        };
+        if at != PointClass::OnBoundary {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Whether the envelope shell of the cut body is certified embedded: a convex solid slid, or
