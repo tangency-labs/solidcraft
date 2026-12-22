@@ -114,7 +114,8 @@ fn lost_attachment_ghost_rebind_preview_cancel_apply_and_undo_preserve_sketch() 
     assert!(h.app.session.model.result(sketch).unwrap().error.is_none());
     let boss = h.app.session.world_state().unwrap().body("Boss").unwrap().mesh().bounds();
     assert!((boss.min.z - 30.0).abs() < 1e-7 && (boss.max.z - 32.0).abs() < 1e-7);
-    let repaired = h.app.session.doc.to_json();
+    let mut repaired = (*h.app.session.doc).clone();
+    repaired.body_ids = h.app.session.model.state().bodies.iter().map(|body| body.id).collect();
     let path = h.dir.join("rebound-face.solidcraft");
     h.app.run("file.save", json!({"path":path})).unwrap();
     // Saving the untitled design names it after its file; everything else is exact.
@@ -126,7 +127,7 @@ fn lost_attachment_ghost_rebind_preview_cancel_apply_and_undo_preserve_sketch() 
     h.app.run("edit.undo", json!({})).unwrap();
     assert_eq!(h.app.session.doc.to_json(), named(&before));
     h.app.run("doc.open", json!({"path":path})).unwrap();
-    assert_eq!(h.app.session.doc.to_json(), named(&repaired));
+    assert_eq!(h.app.session.doc.to_json(), named(&repaired.to_json()));
     assert_eq!(raw_sketch(&h, sketch), raw);
     assert!(h.app.session.model.result(sketch).unwrap().error.is_none());
 }

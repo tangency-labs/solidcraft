@@ -333,6 +333,22 @@ pub struct AddParams {
     #[serde(default)]
     #[schemars(with = "StepParams")]
     pub params: Option<StepParams>,
+    /// The persistent body for each saved edge pick of a Fillet or Chamfer.
+    #[serde(default)]
+    #[schemars(with = "Option<Vec<super::BodyIdSchema>>")]
+    pub blend_body_ids: Option<Vec<solidcraft_doc::BodyId>>,
+    /// Persistent target and tool body definitions of a Combine.
+    #[serde(default)]
+    #[schemars(with = "Option<CombineBodyIdsSchema>")]
+    pub combine_body_ids: Option<solidcraft_doc::CombineBodyIds>,
+}
+
+#[derive(JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct CombineBodyIdsSchema {
+    pub target: super::BodyIdSchema,
+    #[schemars(length(min = 1, max = 10_000))]
+    pub tools: Vec<super::BodyIdSchema>,
 }
 
 /// What `timeline.add` returns.

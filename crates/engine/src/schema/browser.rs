@@ -324,7 +324,7 @@ fn group_and_name_required(schema: &mut Schema) {
 /// `body.rename`: `name`, and one body or a list of them (#12341).
 fn body_or_bodies_and_name_required(schema: &mut Schema) {
     require(schema, &["name"]);
-    schema.insert("anyOf".into(), json!([{"required": ["body"]}, {"required": ["bodies"]}]));
+    schema.insert("anyOf".into(), json!([{"required": ["body"]}, {"required": ["bodies"]}, {"required": ["body_id"]}, {"required": ["body_ids"]}]));
 }
 
 fn folder_and_items_required(schema: &mut Schema) {
@@ -1167,6 +1167,18 @@ pub struct BrowserVisibilityParams {
     pub unisolate: Option<bool>,
 }
 
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BrowserBodyLockParams {
+    /// Body keys in the placed model.
+    pub items: Vec<String>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct BrowserBodyLockResult {
+    pub locked: bool,
+}
+
 /// What the browser hides and shows, as the design saves it.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct VisibilityState {
@@ -1585,7 +1597,7 @@ pub struct BrowserFoldResult {
 /// use them follow. A placed copy's name means the body it shows. One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = body_or_bodies_and_name_required)]
-pub struct BodyRenameParams {
+pub struct BodyRenameFields {
     // `name` and one of `body` or `bodies` are required in the schema
     // (`body_or_bodies_and_name_required`), optional in the type, as `group` above.
     #[serde(default, deserialize_with = "some_body", skip_serializing_if = "Option::is_none")]
@@ -1595,11 +1607,48 @@ pub struct BodyRenameParams {
     #[serde(default, deserialize_with = "some_bodies", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "BodyNames")]
     pub bodies: Option<BodyNames>,
-    /// The new name, 1 to 128 characters once surrounding spaces are cut, without control
-    /// characters; no other body may have it.
-    #[serde(default, deserialize_with = "some_new_name", skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "NewName")]
-    pub name: Option<NewName>,
+    /// Change the display label of this body definition.
+    #[schemars(with = "Option<super::BodyIdSchema>")]
+    pub body_id: Option<solidcraft_doc::BodyId>,
+    /// Change display labels for several body definitions in one step.
+    #[schemars(with = "Option<Vec<super::BodyIdSchema>>")]
+    pub body_ids: Option<Vec<solidcraft_doc::BodyId>>,
+    /// With an ID selector, labels keep their characters and must be unique. For a legacy
+    /// name selector, 1 to 128 characters are required after trimming, with no control characters.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "String")]
+    pub name: Option<Value>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(try_from = "BodyRenameFields")]
+pub struct BodyRenameParams(pub BodyRenameFields);
+
+impl TryFrom<BodyRenameFields> for BodyRenameParams {
+    type Error = String;
+
+    fn try_from(fields: BodyRenameFields) -> Result<Self, Self::Error> {
+        if let Some(name) = &fields.name {
+            if fields.body_id.is_some() || fields.body_ids.is_some() {
+                if !name.is_string() {
+                    return Err(whole("`name` must be a string"));
+                }
+            } else {
+                NewName::deserialize(name).map_err(|error| error.to_string())?;
+            }
+        }
+        Ok(Self(fields))
+    }
+}
+
+impl JsonSchema for BodyRenameParams {
+    fn schema_name() -> Cow<'static, str> {
+        "BodyRenameParams".into()
+    }
+
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        BodyRenameFields::json_schema(generator)
+    }
 }
 
 /// What `body.rename` returns.

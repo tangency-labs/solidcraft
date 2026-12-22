@@ -1,13 +1,170 @@
 //! References from a feature to the rest of the design: the sketches it is built from (by id),
 //! the features it names (patterned and mirrored features and construction planes by id since
 //! #1134, construction axes and points since #28953; frame corner members, still by name) and the bodies it
-//! works on (by name). The walk (`crate::walk`) is behind
+//! works on (by id, with saved compatibility aliases). The walk (`crate::walk`) is behind
 //! `input_sketches`, `remap_refs` and `remap_bodies`.
 
-use std::collections::BTreeMap;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use crate::walk::Walk;
-use crate::{BodyName, Document, FeatureId, FeatureKind, FeatureName, PathEntry, PatternKind, SketchId, SweepRail};
+use crate::{
+    BodyId, BodyName, Document, Feature, FeatureId, FeatureKind, FeatureName, Model, ModelBody, ModelState, PathEntry, PatternKind, SketchId,
+    SweepRail,
+};
+
+/// A saved reference to a definition, or to the definition in a specific placement.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub struct FeatureBodyReference {
+    pub id: BodyId,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub occurrence: Vec<u64>,
+}
+
+impl Document {
+    /// Alternate producer outputs explicitly assigned to this configured body role.
+    /// A shared spelling alone does not establish a role, and each variant keeps its BodyId.
+    pub(crate) fn configuration_body_variant_ids(&self, id: BodyId) -> Vec<BodyId> {
+        let Some(source) = self.feature(id.feature).filter(|source| source.suppressed && self.configs.active.is_some()) else {
+            return Vec::new();
+        };
+        fn roles(feature: &Feature) -> &[String] {
+            if feature.requested_body_names.is_empty() { &feature.body_names } else { &feature.requested_body_names }
+        }
+        let Some(role) = roles(source)
+            .iter()
+            .enumerate()
+            .find_map(|(slot, name)| (self.body_id_for_output(source.id, slot) == id && !name.is_empty()).then_some(name))
+        else {
+            return Vec::new();
+        };
+        self.features
+            .iter()
+            .filter(|candidate| candidate.id != source.id && !candidate.suppressed && candidate.component == source.component)
+            .filter_map(|candidate| {
+                let mut slots = roles(candidate).iter().enumerate().filter(|(_, name)| *name == role);
+                let (slot, _) = slots.next()?;
+                (slots.next().is_none() && self.configuration_variant_producers(source.id, candidate.id))
+                    .then(|| self.body_id_for_output(candidate.id, slot))
+            })
+            .collect()
+    }
+
+    fn configured_reference_body<'a>(&self, state: &'a ModelState, id: BodyId) -> Option<&'a ModelBody> {
+        let candidates = self.configuration_body_variant_ids(id);
+        let mut available = candidates.into_iter().filter_map(|candidate| state.body_by_id(candidate));
+        let body = available.next()?;
+        available.next().is_none().then_some(body)
+    }
+}
+
+impl Feature {
+    fn body_reference_names(&self) -> BTreeSet<String> {
+        self.kind.input_bodies().into_iter().chain(self.participants.iter().cloned()).filter(|name| !name.is_empty()).collect()
+    }
+
+    /// Resolve saved operands against the geometry preceding this feature. Compatibility aliases
+    /// are carried to evaluators that still accept names, after their identity is checked.
+    pub(crate) fn resolve_body_references<'a>(&'a self, doc: &Document, state: &ModelState) -> crate::Result<Cow<'a, Self>> {
+        let Some(saved) = doc.feature_body_ids.get(&self.id).filter(|refs| !refs.is_empty()) else { return Ok(Cow::Borrowed(self)) };
+        let authored = self.body_reference_names();
+        let mut frames = None;
+        let mut remap = BTreeMap::new();
+        for (alias, reference) in saved {
+            if !authored.contains(alias) {
+                continue;
+            }
+            let body = state.body_by_id(reference.id).or_else(|| {
+                // Combine's explicitly bound target and tools require their own exact IDs.
+                (!doc.combine_body_ids.contains_key(&self.id)).then(|| doc.configured_reference_body(state, reference.id)).flatten()
+            });
+            let current = if reference.occurrence.is_empty() {
+                body.map(|body| body.name.as_str())
+            } else {
+                let frames = frames.get_or_insert_with(|| doc.body_frames_with_source(state));
+                body.and_then(|body| {
+                    frames.iter().find(|frame| frame.1 == body.name && frame.3 == reference.occurrence).map(|frame| frame.0.as_str())
+                })
+            };
+            let missing = current.is_none();
+            if let Some(name) = current.filter(|name| *name != alias) {
+                remap.insert(alias.clone(), name.to_owned());
+            }
+            if missing && (state.body(alias).is_some() || frames.as_ref().is_some_and(|frames| frames.iter().any(|frame| frame.0 == *alias))) {
+                return Err(crate::DocError::Invalid(format!(
+                    "the body picked as `{alias}` (B{}.{}) is missing; reselect it",
+                    reference.id.feature, reference.id.output
+                )));
+            }
+        }
+        if remap.is_empty() {
+            return Ok(Cow::Borrowed(self));
+        }
+        let mut feature = self.clone();
+        feature.kind.remap_bodies(&remap);
+        for alias in &mut feature.participants {
+            if let Some(name) = remap.get(alias) {
+                alias.clone_from(name);
+            }
+        }
+        Ok(Cow::Owned(feature))
+    }
+}
+
+impl Model {
+    /// Capture references in their own timeline state, never from the final list of bodies.
+    pub fn pin_feature_body_references(&self, doc: &mut Arc<Document>) {
+        let mut changes = Vec::new();
+        for feature in &doc.features {
+            if self.result(feature.id).is_none_or(|result| result.skipped || result.stale || result.is_unkept() || result.error.is_some()) {
+                continue;
+            }
+            let names = feature.body_reference_names();
+            let old = doc.feature_body_ids.get(&feature.id);
+            if names.is_empty() && old.is_none() {
+                continue;
+            }
+            if old.is_some_and(|old| names.len() == old.len() && names.iter().all(|name| old.contains_key(name))) {
+                continue;
+            }
+            let before = self.state_before(feature.id);
+            let mut frames = None;
+            let refs: BTreeMap<String, FeatureBodyReference> = names
+                .into_iter()
+                .filter_map(|name| {
+                    let reference = old.and_then(|old| old.get(&name)).cloned().or_else(|| {
+                        if let Some(body) = before.body(&name).filter(|body| body.id.feature != 0) {
+                            return Some(FeatureBodyReference { id: body.id, occurrence: Vec::new() });
+                        }
+                        let frames = frames.get_or_insert_with(|| doc.body_frames_with_source(&before));
+                        let (_, source, _, path, _) = frames.iter().find(|frame| frame.0 == name)?;
+                        let id = before.body(source)?.id;
+                        (id.feature != 0).then(|| FeatureBodyReference { id, occurrence: path.clone() })
+                    })?;
+                    Some((name, reference))
+                })
+                .collect();
+            if (old.is_some() || !refs.is_empty()) && old != Some(&refs) {
+                changes.push((feature.id, refs));
+            }
+        }
+        if !doc.feature_body_ids.is_empty() {
+            let feature_ids: BTreeSet<_> = doc.features.iter().map(|feature| feature.id).collect();
+            if doc.feature_body_ids.keys().any(|id| !feature_ids.contains(id)) {
+                Arc::make_mut(doc).feature_body_ids.retain(|id, _| feature_ids.contains(id));
+            }
+        }
+        for (id, refs) in changes {
+            let current = &mut Arc::make_mut(doc).feature_body_ids;
+            if refs.is_empty() {
+                current.remove(&id);
+            } else {
+                current.insert(id, refs);
+            }
+        }
+    }
+}
 
 /// A reference a feature holds: `S` is `&SketchId` or `&mut SketchId`, and so on. `Feature`
 /// carries a feature id (pattern and mirror seeds, construction planes, axes and points);
@@ -164,7 +321,7 @@ impl FeatureKind {
     /// the construction plane a plane is built on) or names it (`name`: a construction axis or
     /// point it is built from). Used to refuse a feature built on itself (#3567).
     pub fn names_feature(&self, id: u64, name: &str) -> bool {
-        let mut found = false;
+        let mut found = matches!(self, Self::Split { body_id: Some(body), .. } if body.feature == id);
         self.walk_refs(&mut |r| match r {
             Ref::Feature(x) => found |= x.0 == id,
             Ref::FeatureName(n) => found |= n.as_ref() == name,
@@ -209,6 +366,11 @@ impl FeatureKind {
     /// Point references to sketches and features (both by id) at their copies, and references
     /// that are still keyed by name at a feature's new name (`timeline.rename`).
     pub fn remap_refs(&mut self, ids: &BTreeMap<u64, u64>, names: &BTreeMap<String, String>) {
+        if let Self::Split { body_id: Some(body), .. } = self
+            && let Some(&feature) = ids.get(&body.feature)
+        {
+            body.feature = feature;
+        }
         self.walk_refs_mut(&mut |r| match r {
             Ref::Sketch(id) => {
                 if let Some(n) = ids.get(&id.0) {

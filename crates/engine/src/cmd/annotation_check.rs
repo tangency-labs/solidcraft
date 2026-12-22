@@ -10,6 +10,7 @@ use serde_json::Value;
 use solidcraft_doc::annotations::{AnnotationPlane, ModelControls};
 use solidcraft_doc::drawing::dimension::Status;
 use solidcraft_doc::drawing::gdt::Attention;
+use solidcraft_doc::model_ref::Reference;
 
 use super::CommandSpec;
 use super::annotation::{PlaneNow, plane_now, reference_status};
@@ -162,12 +163,14 @@ fn reference_findings(
         ));
     }
     let body = match controls {
-        ModelControls::Face { face, .. } if face.path.is_empty() => Some((&face.body, face.origin_feature)),
-        ModelControls::Edge { edge, .. } if edge.path.is_empty() => Some((&edge.body, edge.origin_feature)),
+        ModelControls::Face { face, .. } => Some(Reference::Face(face)),
+        ModelControls::Edge { edge, .. } => Some(Reference::Edge(edge)),
         _ => None,
     };
-    if let Some((body, feature)) = body {
-        let owner = s.doc.body_component(body, feature);
+    if let Some(reference) = body
+        && let Some(owner) = s.doc.reference_body_component(&s.model, reference)
+    {
+        let body = reference.body();
         if owner != plane.component {
             out.push((
                 CheckKind::OtherComponent,

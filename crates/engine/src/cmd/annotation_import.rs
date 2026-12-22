@@ -13,7 +13,7 @@
 //! on projected model edges), spherical zones, and frames on a datum that did not come in.
 
 use solidcraft_doc::annotations::{ModelControls, ModelDatum, ModelFrame};
-use solidcraft_doc::model_ref::{ModelEdge, ModelFace};
+use solidcraft_doc::model_ref::{ModelBodyIdentity, ModelEdge, ModelFace};
 use solidcraft_doc::naming::{edge_names, face_names, face_spot};
 use solidcraft_geom::PlaneGeom;
 use solidcraft_geom::gdt::{Characteristic, DatumReference, MaterialModifier, Zone, ZoneShape};
@@ -109,6 +109,7 @@ pub(in crate::cmd) fn add_step_pmi(s: &mut Session, text: &str, import: &StepImp
     out.plane = Some(plane_id);
 
     let state = s.model.state();
+    let doc = s.doc.clone();
     // The model reference and leader point of a face or an edge of the import.
     let controls = |item: &PmiItem| -> std::result::Result<(ModelControls, [f64; 2]), String> {
         let (body, which) = match item {
@@ -118,13 +119,17 @@ pub(in crate::cmd) fn add_step_pmi(s: &mut Session, text: &str, import: &StepImp
         };
         let name = bodies.get(body).ok_or("its body did not come in")?;
         let b = state.bodies.iter().find(|b| b.feature == feature && &b.name == name).ok_or_else(|| format!("body `{name}` is not in the model"))?;
+        let identity = ModelBodyIdentity::capture(&doc, b);
         match item {
             PmiItem::Face(_) => {
                 let face = face_names(b).get(which).filter(|n| !n.is_empty()).cloned().ok_or("its face has no name")?;
                 let at = face_spot(b, which).ok_or("its face has no surface")?.point;
                 let local = on.to_local(at);
                 Ok((
-                    ModelControls::Face { face: ModelFace { body: name.clone(), origin_feature: feature, name: face, path: Vec::new() }, at },
+                    ModelControls::Face {
+                        face: ModelFace { identity, body: name.clone(), origin_feature: feature, name: face, path: Vec::new() },
+                        at,
+                    },
                     [local.x, local.y],
                 ))
             }
@@ -135,7 +140,7 @@ pub(in crate::cmd) fn add_step_pmi(s: &mut Session, text: &str, import: &StepImp
                 let local = start.map(|p| on.to_local(p)).map_or([0.0, 0.0], |p| [p.x, p.y]);
                 Ok((
                     ModelControls::Edge {
-                        edge: ModelEdge { body: name.clone(), origin_feature: feature, name: edge, path: Vec::new() },
+                        edge: ModelEdge { identity, body: name.clone(), origin_feature: feature, name: edge, path: Vec::new() },
                         along: None,
                     },
                     local,

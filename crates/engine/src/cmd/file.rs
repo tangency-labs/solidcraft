@@ -818,6 +818,7 @@ pub(super) fn add_step(s: &mut Session, path: &str, name: Option<&str>, options:
             solidcraft_io::StepNames::Instance => "instance",
         };
         let source_names = s.doc.feature(feature).map(|f| f.body_names.clone()).unwrap_or_default();
+        super::component_link::pin_initial_step_geometry(s.doc_mut(), feature);
         s.doc_mut().links.insert(
             component,
             solidcraft_doc::DesignLink {
@@ -3709,6 +3710,10 @@ fn write_bytes(
     if !s.model.is_stale() {
         s.pin_body_names();
         s.pin_dropped_link_names();
+        let before = s.doc.clone();
+        let visibility = s.visibility.clone();
+        let state = s.model.state();
+        s.sync_body_properties(Some((&before, &visibility, Some(&state))));
     }
     // A rebuild still pending (a live link edit holds it): the model shown is another build's,
     // which a save never keeps as this build's. The design is saved without it, and opening it
@@ -4192,8 +4197,10 @@ impl Session {
         if unpinned || dropped || !std::sync::Arc::ptr_eq(&before, &session.doc) || session.needs_rolled_back_body_name_pinning() {
             session.pin_rolled_back_body_names();
         }
+        session.sync_body_properties(None);
         session.follow_design_token();
         session.saved = session.doc.clone();
+        session.saved_visibility = session.visibility.clone();
         session
     }
 
@@ -4212,6 +4219,15 @@ impl Session {
                 continue;
             }
             if i >= marker && rolled_back_feature_needs_body_names(f) {
+                return true;
+            }
+            if i >= marker && !self.doc.feature_body_ids.contains_key(&f.id) && (!f.participants.is_empty() || !f.kind.input_bodies().is_empty()) {
+                return true;
+            }
+            if i >= marker
+                && !self.doc.pattern_body_slots.contains_key(&f.id)
+                && matches!(&f.kind, solidcraft_doc::FeatureKind::Pattern { bodies, .. } if !bodies.is_empty())
+            {
                 return true;
             }
             let skip: Option<&[u64]> = match &f.kind {
@@ -4279,13 +4295,48 @@ impl Session {
             .map(|f| (f.id, f.name_kept_by.clone()))
             .collect();
         let reserve: Vec<String> = whole.doc.reserved_body_names.difference(&self.doc.reserved_body_names).cloned().collect();
-        if pins.is_empty() && piece_pins.is_empty() && reserve.is_empty() && link_pins.is_empty() {
+        let body_references: Vec<_> = whole
+            .doc
+            .feature_body_ids
+            .iter()
+            .filter(|(id, refs)| self.doc.feature_body_ids.get(id) != Some(*refs))
+            .map(|(id, refs)| (*id, refs.clone()))
+            .collect();
+        let split_slots: Vec<_> = whole
+            .doc
+            .split_body_slots
+            .iter()
+            .filter(|(id, slots)| self.doc.split_body_slots.get(id) != Some(*slots))
+            .map(|(id, slots)| (*id, slots.clone()))
+            .collect();
+        let pattern_slots: Vec<_> = whole
+            .doc
+            .pattern_body_slots
+            .iter()
+            .filter(|(id, slots)| self.doc.pattern_body_slots.get(id) != Some(*slots))
+            .map(|(id, slots)| (*id, slots.clone()))
+            .collect();
+        if pins.is_empty()
+            && piece_pins.is_empty()
+            && reserve.is_empty()
+            && link_pins.is_empty()
+            && body_references.is_empty()
+            && split_slots.is_empty()
+            && pattern_slots.is_empty()
+        {
             return;
         }
         // As `pin_body_names` stores names: the bodies keep the names they have, so no result
         // changes and none is evaluated again.
-        let renamed: Vec<u64> =
-            pins.iter().map(|(id, ..)| *id).chain(piece_pins.iter().map(|(id, _)| *id)).chain(link_pins.iter().map(|(id, ..)| *id)).collect();
+        let renamed: Vec<u64> = pins
+            .iter()
+            .map(|(id, ..)| *id)
+            .chain(piece_pins.iter().map(|(id, _)| *id))
+            .chain(link_pins.iter().map(|(id, ..)| *id))
+            .chain(body_references.iter().map(|(id, ..)| *id))
+            .chain(split_slots.iter().map(|(id, ..)| *id))
+            .chain(pattern_slots.iter().map(|(id, ..)| *id))
+            .collect();
         let keep = self.model.pinned_prefix(&self.doc, &renamed);
         let doc = self.doc_mut();
         for (id, names, kept, in_order) in pins {
@@ -4302,6 +4353,9 @@ impl Session {
         }
         store_link_names(doc, link_pins);
         doc.reserved_body_names.extend(reserve);
+        doc.feature_body_ids.extend(body_references);
+        doc.split_body_slots.extend(split_slots);
+        doc.pattern_body_slots.extend(pattern_slots);
         self.model.refingerprint_shared(&self.doc, keep);
     }
 
@@ -4351,6 +4405,13 @@ impl Session {
     /// the file's copy: the session, its history and its recovery copies keep the bodies.
     pub(crate) fn design_saved(&self, path: Option<&str>) -> std::borrow::Cow<'_, Document> {
         let mut design = self.design_at(path);
+        Document::save_body_id_reservations(&mut design);
+        if !self.model.is_stale() {
+            let ids = self.model.state().bodies.iter().map(|body| body.id).filter(|id| id.feature != 0).collect();
+            if design.body_ids != ids {
+                design.to_mut().body_ids = ids;
+            }
+        }
         if !self.linked_bodies {
             super::component_link::leave_out_linked_bodies(&mut design, &self.doc, self.path.as_deref());
         }
@@ -9179,7 +9240,9 @@ Shape { geometry Box { size 2 2 2 } }",
         assert_eq!(adopted.doc.name, "Bracket copy");
         assert_eq!(direct.doc.name, "Bracket");
         assert_eq!(adopted.undo.iter().map(|u| u.doc.name.clone()).collect::<Vec<_>>(), vec!["Bracket copy".to_string(); adopted.undo.len()]);
-        assert_eq!(solidcraft_io::read_design(&std::fs::read(&b).unwrap()).unwrap(), *adopted.doc);
+        let mut expected = (*adopted.doc).clone();
+        expected.body_ids = adopted.model.state().bodies.iter().map(|body| body.id).collect();
+        assert_eq!(solidcraft_io::read_design(&std::fs::read(&b).unwrap()).unwrap(), expected);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -11030,6 +11093,7 @@ Shape { geometry Box { size 2 2 2 } }",
         let save_path = std::env::temp_dir().join(format!("solidcraft-preview-save-{}.solidcraft", std::process::id()));
         s.execute("file.save", &json!({"path":save_path})).unwrap();
         let saved = std::fs::read(&save_path).unwrap();
+        assert_eq!(solidcraft_io::read_design(&saved).unwrap().body_ids, s.model.state().bodies.iter().map(|body| body.id).collect());
         assert!(solidcraft_io::read_design_geometry(&saved).is_some(), "ordinary saves keep the evaluated model");
         assert!(!saved.windows(b"cache/preview.bin".len()).any(|s| s == b"cache/preview.bin"), "ordinary saves omit redundant display meshes");
         s.execute("file.save", &json!({"path":save_path,"preview":true})).unwrap();
@@ -11213,7 +11277,7 @@ Shape { geometry Box { size 2 2 2 } }",
         assert!(saved.get("warnings").is_none(), "{saved}");
         let bytes = std::fs::read(&path).unwrap();
         assert!(solidcraft_io::DesignContainerReader::new(std::io::Cursor::new(&bytes)).unwrap().has_model_cache());
-        assert_eq!(solidcraft_io::read_design(&bytes).unwrap().to_json(), s.doc.to_json(), "the authoritative design is saved");
+        assert_eq!(solidcraft_io::read_design(&bytes).unwrap().to_json(), s.design_saved(None).to_json(), "the authoritative design is saved");
 
         let mut reopened = Session::default();
         reopened.execute("doc.open", &json!({"path":path})).unwrap();
@@ -11246,6 +11310,10 @@ Shape { geometry Box { size 2 2 2 } }",
         let mut s = Session::default();
         s.execute("solid.box", &json!({"length":20,"width":20,"height":20,"name":"Block"})).unwrap();
         s.execute("solid.fillet", &json!({"edges":[[10,0,20]],"radius":1,"name":"Round"})).unwrap();
+        // Keep this fixture in the legacy mode where the last evaluated feature fails.
+        // An explicitly bound blend waits for a suppressed body and can be saved normally.
+        let round = s.doc.find_feature("Round").unwrap().id;
+        s.doc_mut().blend_body_ids.remove(&round);
         s.execute("timeline.suppress", &json!({"feature":"Block","suppressed":true})).unwrap();
         assert!(s.model.state().bodies.is_empty() && s.model.results.iter().any(|r| r.error.is_some()));
         let saved = s.execute("file.save", &json!({"path":path})).unwrap();
@@ -11504,7 +11572,9 @@ Shape { geometry Box { size 2 2 2 } }",
                     !bytes.windows(b"cache/preview.bin".len()).any(|entry| entry == b"cache/preview.bin"),
                     "display meshes require preview: true"
                 );
-                assert_eq!(solidcraft_io::read_design(&bytes).unwrap(), *session.doc);
+                let mut expected = (*session.doc).clone();
+                expected.body_ids = session.model.state().bodies.iter().map(|body| body.id).collect();
+                assert_eq!(solidcraft_io::read_design(&bytes).unwrap(), expected);
             }
         }
         std::fs::remove_file(&path).unwrap();
@@ -12218,7 +12288,7 @@ Shape { geometry Box { size 2 2 2 } }",
         std::fs::rename(&part, &renamed).unwrap();
         let mut from_part = Session::default();
         from_part.execute("doc.open", &json!({"path":renamed})).unwrap();
-        assert_eq!(*from_part.doc, *s.doc, "the same design");
+        assert_eq!(*from_part.doc, *s.design_saved(None), "the same design, including its saved body IDs");
         assert_eq!(volume(&from_part), built);
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -12399,7 +12469,8 @@ Shape { geometry Box { size 2 2 2 } }",
         for file in [&packaged, &plain, &export] {
             let mut reopened = Session::default();
             reopened.execute("doc.open", &json!({"path":file})).unwrap();
-            assert_eq!(reopened.doc, session.doc);
+            let expected = if file == &export { session.design() } else { session.design_saved(None) };
+            assert_eq!(*reopened.doc, *expected);
             let measure = reopened.execute("inspect.measure", &json!({})).unwrap();
             assert_eq!(measure["body_count"], 1);
             assert!((measure["bodies"][0]["volume_mm3"].as_f64().unwrap() - 6000.0).abs() < 1e-6);
@@ -13042,6 +13113,57 @@ Shape { geometry Box { size 2 2 2 } }",
         assert_eq!(volumes(&other), volumes(&first));
     }
 
+    /// Old caches have no body identities or sufficient split lineage to recover them. They
+    /// may be shown, but only evaluation can establish bodies safe to edit, pick or save.
+    fn open_before_body_identities(path: &std::path::Path) -> (Session, Session, Value) {
+        let shown = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let given = shown.clone();
+        let mut opened = Session { open_stale: Some(Box::new(move |provisional| *given.lock().unwrap() = Some(provisional))), ..Session::default() };
+        let reply = opened.execute("doc.open", &json!({"path": path, "reuse_import": false})).unwrap();
+        let mut provisional = shown.lock().unwrap().take().expect("the legacy cache is shown while identities are rebuilt");
+        assert!(provisional.provisional && provisional.read_only && provisional.model.is_shown_only());
+        assert_eq!(provisional.model.recomputed, 0, "showing the saved geometry evaluates nothing");
+        assert!(provisional.model.state().bodies.iter().all(|body| body.id.feature == 0));
+        for (command, params) in [
+            ("solid.box", json!({"length": 1, "width": 1, "height": 1})),
+            ("selection.get", json!({})),
+            ("file.save", json!({})),
+            ("file.export", json!({})),
+        ] {
+            let refused = provisional.execute(command, &params).unwrap_err().to_string();
+            assert!(refused.contains(crate::PROVISIONAL_REFUSAL), "{command}: {refused}");
+        }
+        assert!(!opened.provisional && !opened.read_only && !opened.rechecking());
+        let state = opened.model.state();
+        assert!(state.bodies.iter().all(|body| body.id.feature != 0));
+        let ids: std::collections::BTreeSet<_> = state.bodies.iter().map(|body| body.id).collect();
+        assert_eq!(ids.len(), state.bodies.len(), "the rebuild establishes distinct body identities");
+        (opened, provisional, reply)
+    }
+
+    #[test]
+    fn a_cache_without_body_identities_is_only_shown_until_the_design_is_rebuilt() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut source = Session::default();
+        source.execute("solid.box", &json!({"body_name": "Block", "length": 10, "width": 20, "height": 30})).unwrap();
+        let mut saved = source.model.saved(&source.doc).unwrap();
+        for body in saved.records["model_bodies"].as_array_mut().unwrap() {
+            body.as_object_mut().unwrap().remove("body_id");
+        }
+        assert!(solidcraft_doc::Model::adopt_from_another_build(&source.doc, &saved).is_err());
+        let path = with_stale_model(dir.path(), "before-identities.sc", &source.doc, &saved);
+        let (mut opened, provisional, reply) = open_before_body_identities(&path);
+        let shown = volumes(&provisional);
+        assert_eq!(shown.len(), 1);
+        assert_eq!(shown[0].0, "Block");
+        assert!((shown[0].1 - 6000.0).abs() < 1e-9, "10 × 20 × 30 mm box: {shown:?}");
+        assert_eq!(volumes(&opened), volumes(&provisional));
+        assert!(reply.get("warnings").is_none(), "a matching rebuild needs no saved-model warning: {reply}");
+        assert!(opened.undo.is_empty());
+        opened.execute("solid.box", &json!({"length": 1, "width": 1, "height": 1, "corner": [100, 0, 0]})).unwrap();
+        assert_eq!(opened.model.state().bodies.len(), 2, "the rebuilt design can be edited");
+    }
+
     /// #31265: `hole-to-split-cut-face-0.62.0.sc`, saved by the 0.62.0 release with its model: a
     /// hole To the point `Stop` on a slanted cut face both halves of a split keep, where the first
     /// half's axis meets a tunnel first. 0.62.0 built it 13 mm deep; this version ends it where the
@@ -13052,9 +13174,8 @@ Shape { geometry Box { size 2 2 2 } }",
     #[test]
     fn a_hole_to_a_split_cut_face_saved_by_0_62_0_says_it_came_out_differently() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/hole-to-split-cut-face-0.62.0.sc");
-        let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
-        opened.execute("doc.open", &json!({"path": path})).unwrap();
-        let said = opened.settle_recheck(true).join(" ");
+        let (_, _, reply) = open_before_body_identities(&path);
+        let said = reply["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" ");
         assert!(said.contains("came out differently") && said.contains("Undo shows the rebuilt one"), "{said:?}");
     }
 
@@ -13069,14 +13190,14 @@ Shape { geometry Box { size 2 2 2 } }",
     #[test]
     fn a_pattern_of_named_body_fillet_saved_by_0_62_0_says_it_came_out_differently() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/pattern-named-body-fillet-0.62.0.sc");
-        let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
-        opened.execute("doc.open", &json!({"path": path})).unwrap();
-        assert_eq!(opened.model.recomputed, 0, "shown as saved at once");
-        let said = opened.settle_recheck(true).join(" ");
+        let (mut opened, provisional, reply) = open_before_body_identities(&path);
+        let said = reply["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" ");
         assert!(said.contains("came out differently") && said.contains("Undo shows the rebuilt one"), "{said:?}");
 
         let round = 40.0 * (4.0 - std::f64::consts::PI);
         let vol = |s: &Session, name: &str| volumes(s).into_iter().find(|(n, _)| n == name).unwrap().1;
+        assert!((vol(&provisional, "Body1") - (16000.0 - round)).abs() < 1e-3, "shown as 0.62.0 saved it");
+        assert!((vol(&provisional, "Body2") - 8000.0).abs() < 1e-3, "shown as 0.62.0 saved it");
         assert!((vol(&opened, "Body1") - (16000.0 - round)).abs() < 1e-3, "kept 0.62.0 Body1");
         assert!((vol(&opened, "Body2") - 8000.0).abs() < 1e-3, "kept 0.62.0 Body2");
 

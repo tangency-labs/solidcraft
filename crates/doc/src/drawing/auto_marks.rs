@@ -7,10 +7,10 @@ use crate::kernel::PlanarPiece;
 use cad_values::{Plane, Seg2, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
 
-use super::dimension::{Lookup, ModelEdge, Status, check_edge, edge_candidates};
+use super::dimension::{Lookup, ModelBodyIdentity, ModelEdge, Status, check_edge, edge_candidates};
 use super::view::MAX_MARK_EXCLUSIONS;
 use crate::name_lookup::BodyEdges;
-use crate::{DocError, Document, MAX_PLACEMENT_DEPTH, Model, ModelBody, Result};
+use crate::{BodyId, DocError, Document, MAX_PLACEMENT_DEPTH, Model, ModelBody, Result};
 
 /// Maximum number of arc pieces considered for one candidate rim.
 pub const MAX_RIM_ARCS: usize = 10_000;
@@ -56,9 +56,17 @@ pub fn full_rim(spans: &[(f64, f64)], tolerance: f64) -> bool {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ExclusionResolution {
     pub status: Status,
+    pub body_id: Option<BodyId>,
+    pub path: Vec<u64>,
     pub edge_index: Option<usize>,
     /// Whether the resolved edge's name follows verified history.
     pub exact: bool,
+}
+
+impl ExclusionResolution {
+    pub fn location(&self) -> Option<(BodyId, &[u64], usize)> {
+        Some((self.body_id?, &self.path, self.edge_index?))
+    }
 }
 
 /// Resolve exclusions together, sharing each body's naming lookup. Lost, suppressed and ambiguous
@@ -71,19 +79,36 @@ pub fn resolve_exclusions(doc: &Document, model: &Model, exclusions: &[ModelEdge
     }
     exclusions.iter().try_for_each(check_edge)?;
     let mut lookup = Lookup::new(doc, model);
+    let state = model.state();
     Ok(exclusions
         .iter()
         .map(|edge| match lookup.edges(edge) {
-            Ok(found) if !found.whole => {
-                ExclusionResolution { status: Status::Ambiguous(edge_candidates(&edge.body, &found)), edge_index: None, exact: false }
-            }
-            Ok(found) => match found.pieces.first() {
-                Some((index, _)) => ExclusionResolution { status: Status::Ok, edge_index: Some(*index), exact: found.exact },
-                None => {
-                    ExclusionResolution { status: Status::lost(format!("edge `{}` no longer exists", edge.name)), edge_index: None, exact: false }
-                }
+            Ok(found) if !found.whole => ExclusionResolution {
+                status: Status::Ambiguous(edge_candidates(&edge.body, &found)),
+                body_id: None,
+                path: Vec::new(),
+                edge_index: None,
+                exact: false,
             },
-            Err(status) => ExclusionResolution { status, edge_index: None, exact: false },
+            Ok(found) => match found.pieces.first() {
+                Some((index, _)) => {
+                    let body = state.bodies.get(found.body);
+                    let path = if edge.path.is_empty() {
+                        body.map_or_else(Vec::new, |body| doc.first_path(doc.model_body_component(body)))
+                    } else {
+                        edge.path.clone()
+                    };
+                    ExclusionResolution { status: Status::Ok, body_id: body.map(|body| body.id), path, edge_index: Some(*index), exact: found.exact }
+                }
+                None => ExclusionResolution {
+                    status: Status::lost(format!("edge `{}` no longer exists", edge.name)),
+                    body_id: None,
+                    path: Vec::new(),
+                    edge_index: None,
+                    exact: false,
+                },
+            },
+            Err(status) => ExclusionResolution { status, body_id: None, path: Vec::new(), edge_index: None, exact: false },
         })
         .collect())
 }
@@ -172,7 +197,7 @@ pub fn circular_edges(body: &ModelBody, path: &[u64], basis: &Plane) -> Result<V
             continue;
         }
         let Some(name) = named.name(index) else { continue };
-        let edge = ModelEdge { body: body.definition_name().to_string(), origin_feature: body.feature, name: name.to_string(), path: path.to_vec() };
+        let edge = scan_edge(body, name, path);
         check_edge(&edge)?;
         let faces = named.mesh.edge_faces.get(index).cloned().unwrap_or_default();
         out.push(CircularEdge { edge, index, faces, center, radius, depth, spans, exact: named.verified(index), bore: bore_of.get(&index).copied() });
@@ -230,8 +255,7 @@ pub fn axis_lines(body: &ModelBody, path: &[u64], basis: &Plane) -> Result<Vec<L
         let (mut indices, mut sources, mut exact) = (Vec::new(), Vec::new(), true);
         for index in axis.rims {
             let Some(name) = named.name(index) else { continue };
-            let edge =
-                ModelEdge { body: body.definition_name().to_string(), origin_feature: body.feature, name: name.to_string(), path: path.to_vec() };
+            let edge = scan_edge(body, name, path);
             check_edge(&edge)?;
             exact &= named.verified(index);
             indices.push(index);
@@ -240,6 +264,16 @@ pub fn axis_lines(body: &ModelBody, path: &[u64], basis: &Plane) -> Result<Vec<L
         out.push(LineCandidate { ends: axis.ends, indices, sources, exact });
     }
     Ok(out)
+}
+
+fn scan_edge(body: &ModelBody, name: &str, path: &[u64]) -> ModelEdge {
+    ModelEdge {
+        identity: (body.id.feature != 0).then_some(ModelBodyIdentity { id: body.id, source_key: None }),
+        body: body.definition_name().to_string(),
+        origin_feature: body.feature,
+        name: name.to_string(),
+        path: path.to_vec(),
+    }
 }
 
 /// Maximum circular edges accepted by one grouping operation. Grouping performs pairwise
@@ -1166,7 +1200,7 @@ mod tests {
     ) {
         let index = edges.len();
         edges.push(CircularEdge {
-            edge: ModelEdge { body: body.into(), origin_feature, name: name.into(), path: path.to_vec() },
+            edge: ModelEdge { identity: None, body: body.into(), origin_feature, name: name.into(), path: path.to_vec() },
             index,
             faces: faces.to_vec(),
             center,

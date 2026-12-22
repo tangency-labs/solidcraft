@@ -1049,6 +1049,7 @@ fn part_design(s: &Session, sc: &Scope, stem: &str, cmd: &str) -> Result<(Sessio
     }
     // A body moved in from outside is already at the root
     part.features.retain(|f| !matches!(f.kind, FeatureKind::BodyTransfer { from: 0, to: 0, .. }));
+    part.scope_extracted_body_metadata(&property_bodies);
     part.components.retain(|c| sc.children.contains(&c.id) || sc.along.contains(&c.id));
     for c in &mut part.components {
         c.parent = to_root(c.parent);
@@ -1138,6 +1139,22 @@ fn part_design(s: &Session, sc: &Scope, stem: &str, cmd: &str) -> Result<(Sessio
         checks.wait();
     }
     part.settle_import_checks();
+    let baked_looks = part.doc.appearances.bodies.clone();
+    // The part can bring back a body consumed by an assembly feature left outside it.
+    // Project that body's archived identity properties before reading linked materials.
+    part.sync_body_properties(None);
+    // Component looks baked above are deliberate assignments in the extracted design.
+    // Give archived body overrides precedence, then record any remaining baked look
+    // against the now-projected identity instead of losing it on Save/reopen.
+    let projected = part.doc.clone();
+    let state_before_looks = part.model.state();
+    let visibility_before_looks = part.visibility.clone();
+    for (body, look) in baked_looks {
+        part.doc_mut().appearances.bodies.entry(body).or_insert(look);
+    }
+    if part.doc.appearances.bodies != projected.appearances.bodies {
+        part.sync_body_properties(Some((&projected, &visibility_before_looks, Some(&state_before_looks))));
+    }
     let failing: Vec<String> = part.model.results.iter().filter_map(|r| r.error.as_ref().map(|e| format!("{} ({e})", r.name))).take(5).collect();
     if !failing.is_empty() {
         return Err(bad(cmd, format!("{name} does not build on its own: {}", failing.join("; "))));
@@ -1516,11 +1533,13 @@ fn extract_finding_copies(s: &mut Session, p: &Value, find_copies: bool) -> Resu
     // The link has a body per piece: a body in pieces keeps its name on the first
     let mut solids = Vec::new();
     let mut shared = Vec::new();
+    let mut source_ids = Vec::new();
     for b in part.world_state()?.bodies.iter().filter(|b| !b.body.is_mesh()) {
         let pieces = b.body.lumps()?.len().max(1);
         let copy = sc.along.contains(&b.component);
         for n in 1..=pieces {
             shared.push(copy);
+            source_ids.push((pieces == 1 && !copy).then_some(b.id));
             solids.push(if n == 1 { b.name.clone() } else { format!("{} ({n})", b.name) });
         }
     }
@@ -1558,6 +1577,25 @@ fn extract_finding_copies(s: &mut Session, p: &Value, find_copies: bool) -> Resu
     if let Some(f) = d.feature_mut(id) {
         f.body_names = if solids.len() == sf.body_names.len() { solids } else { sf.body_names };
         f.link_faces = faces;
+    }
+    // Extract deliberately replaces these exact source outputs with import outputs. Carry
+    // surviving assembly operands through that correspondence, never through reused names.
+    // A source split into several lumps or shown in several placements is not a unique match.
+    if source_ids.len() == source_names.len() {
+        let mut replacements = BTreeMap::new();
+        for (slot, source) in source_ids.into_iter().enumerate() {
+            if let Some(source) = source.filter(|source| sc.inside.contains(&source.feature)) {
+                let target = d.body_id_for_output(id, slot);
+                replacements.entry(source).and_modify(|target| *target = None).or_insert(Some(target));
+            }
+        }
+        for references in d.feature_body_ids.values_mut() {
+            for reference in references.values_mut() {
+                if let Some(Some(target)) = replacements.get(&reference.id) {
+                    reference.id = *target;
+                }
+            }
+        }
     }
     let path = stored(s.path.as_deref(), &file);
     s.doc_mut().links.insert(comp, DesignLink { path: file.to_string_lossy().into_owned(), feature: id, source_names, ..Default::default() });
@@ -1967,6 +2005,65 @@ fn bring_history(
     let new_ids: Vec<u64> = copy["features"].as_array().into_iter().flatten().filter_map(Value::as_u64).collect();
     super::move_features_to(next.doc_mut(), &new_ids, at);
     next.refresh();
+    // Outside operations still refer to the imported definitions. The import's own
+    // result (before those operations) is the witness for the rebuilt native roots.
+    let imported = s.model.result(link.feature).map(|result| &result.state);
+    let rebuilt =
+        next.model.results.iter().rev().find(|result| new_ids.contains(&result.id)).map_or_else(|| next.model.state(), |result| result.state.clone());
+    let mut identities = BTreeMap::new();
+    if let Some(imported) = imported {
+        let originals: Vec<_> = imported.bodies.iter().filter(|body| body.id.feature == link.feature).collect();
+        let roots: Vec<_> = rebuilt.bodies.iter().filter(|body| new_ids.contains(&body.id.feature)).collect();
+        let same =
+            |old: &ModelBody, new: &ModelBody| s.doc.model_body_offset(old) == next.doc.model_body_offset(new) && same_record(&old.body, &new.body);
+        for old in &originals {
+            let matches: Vec<_> = roots.iter().filter(|new| same(old, new)).collect();
+            if let [new] = matches.as_slice()
+                && originals.iter().filter(|other| same(other, new)).count() == 1
+            {
+                identities.insert(old.id, new.id);
+            }
+        }
+    }
+    drop(rebuilt);
+    if !identities.is_empty() {
+        let d = next.doc_mut();
+        for reference in d.feature_body_ids.values_mut().flat_map(|references| references.values_mut()) {
+            if let Some(id) = identities.get(&reference.id) {
+                reference.id = *id;
+            }
+        }
+        for id in d.blend_body_ids.values_mut().flatten() {
+            if let Some(next) = identities.get(id) {
+                *id = *next;
+            }
+        }
+        for binding in d.combine_body_ids.values_mut() {
+            if let Some(next) = identities.get(&binding.target) {
+                binding.target = *next;
+            }
+            for id in &mut binding.tools {
+                if let Some(next) = identities.get(id) {
+                    *id = *next;
+                }
+            }
+        }
+        for feature in &mut d.features {
+            if let FeatureKind::Split { body_id: Some(id), .. } = &mut feature.kind
+                && let Some(next) = identities.get(id)
+            {
+                *id = *next;
+            }
+        }
+        for item in d.named_selections.iter_mut().flat_map(|selection| &mut selection.items) {
+            if let Some(saved) = item.get_mut("body_id")
+                && let Ok(id) = serde_json::from_value::<solidcraft_doc::BodyId>(saved.clone())
+                && let Some(next) = identities.get(&id)
+            {
+                *saved = json!(next);
+            }
+        }
+    }
     // The bodies keep the names they have here: those the copy named otherwise (renamed here, or
     // numbered apart from another body) are found by their shape and renamed.
     let state = next.model.state();
@@ -3402,17 +3499,24 @@ mod tests {
         let file = dir.join("holder.sc");
         let mut s = Session::default();
         run(&mut s, "solid.box", json!({"length":2,"width":2,"height":2,"body_name":"Spare"}));
-        run(&mut s, "solid.remove", json!({"bodies":["Spare"]}));
+        let original = s.model.state().body("Spare").unwrap().id;
+        let remove_original = run(&mut s, "solid.remove", json!({"bodies":["Spare"]}))["feature"].as_u64().unwrap();
         run(&mut s, "component.create", json!({"name":"Holder"}));
         run(&mut s, "solid.box", json!({"length":10,"width":10,"height":10,"body_name":"Kept"}));
         run(&mut s, "solid.box", json!({"corner":[20,0,0],"length":5,"width":5,"height":5,"operation":"new","body_name":"Spare"}));
         run(&mut s, "material.assign", json!({"bodies":["Spare"],"material":"Aluminum"}));
+        let extracted = s.model.state().body("Spare").unwrap().id;
         run(&mut s, "component.activate", json!({"component":0}));
-        run(&mut s, "solid.remove", json!({"bodies":["Spare"]}));
+        let remove_extracted = run(&mut s, "solid.remove", json!({"bodies":["Spare"]}))["feature"].as_u64().unwrap();
         let before = shapes(&s);
         let out = run(&mut s, "component.extract", json!({"component":"Holder","path":file}));
         assert_eq!(out["warnings"], json!([]));
         assert_eq!(shapes(&s), before);
+        assert_eq!(s.doc.feature_body_ids[&remove_original]["Spare"].id, original);
+        let rebound = s.doc.feature_body_ids[&remove_extracted]["Spare"].id;
+        assert_ne!(rebound, original);
+        assert_ne!(rebound, extracted);
+        assert!(s.doc.links.values().any(|link| link.feature == rebound.feature));
         let mut part = Session::default();
         run(&mut part, "doc.open", json!({"path":file}));
         assert_eq!(volumes(&part).get("Spare"), Some(&125_000), "the second box is 5 mm on each side");
@@ -4421,7 +4525,16 @@ mod tests {
             let built_before = PART_DESIGNS.with(std::cell::Cell::get);
             assert_eq!(out["parts"], json!(parts), "{out}");
             assert_eq!(out["warnings"], json!(warnings), "{out}");
-            assert!(*s.doc == *old.doc, "alike: {alike}");
+            assert!(*s.doc == *old.doc, "alike: {alike}; differing fields: {:?}", {
+                let a = serde_json::to_value(s.doc.as_ref()).unwrap();
+                let b = serde_json::to_value(old.doc.as_ref()).unwrap();
+                a.as_object()
+                    .unwrap()
+                    .iter()
+                    .filter(|(key, value)| b.get(*key) != Some(*value))
+                    .map(|(key, value)| json!({"field": key, "split_all": value, "extract_each": b.get(key)}))
+                    .collect::<Vec<_>>()
+            });
             assert_eq!(files.len(), n);
             assert!(files == read(&old), "alike: {alike}");
 

@@ -2080,6 +2080,30 @@ fn map_local(s: &Session, world: &solidcraft_doc::ModelState, id: &str, params: 
     map_local_with_input(s, world, id, params, None, None)
 }
 
+/// A typed selector identifies a definition. Map its geometry through the definition's only
+/// placement, or the active occurrence when the definition has multiple placements.
+fn body_id_placement_name<'a>(
+    s: &Session,
+    world: &'a solidcraft_doc::ModelState,
+    input: Option<&solidcraft_doc::ModelState>,
+    id: solidcraft_doc::BodyId,
+) -> Option<&'a str> {
+    let mut placed = world.bodies.iter().filter(|body| body.id == id && id.feature != 0);
+    let first = placed.next()?;
+    if placed.next().is_none() {
+        return Some(&first.name);
+    }
+
+    let active = s.active_path();
+    let current = s.model.state();
+    let paths = solidcraft_doc::world_body_paths(&s.placed_document(), input.unwrap_or(&current));
+    let selected = world.bodies.iter().zip(paths).find_map(|(body, path)| (body.id == id && path == active).then_some(body.name.as_str()));
+    if selected.is_none() {
+        refuse("the body has several placements; activate the intended occurrence or name a placed body");
+    }
+    selected
+}
+
 /// An edit (`timeline.redefine`) reads the bodies present at the feature's input.
 /// A copied Move keeps the source placements captured by the existing feature.
 fn map_local_with_input(
@@ -2361,7 +2385,20 @@ fn map_local_with_input(
     };
     let mut m =
         Mapper { s, world, f: command_frames, first, changed: id == TRANSFORM_FACE, here: false, design, face_captured_bodies: face_captures };
-    let body = obj.get("body").or_else(|| obj.get("face_body")).and_then(Value::as_str).map(str::to_string);
+    let body = obj
+        .get("body")
+        .or_else(|| obj.get("face_body"))
+        .and_then(Value::as_str)
+        .or_else(|| {
+            let key = match id {
+                "solid.split_body" => "body",
+                "solid.fillet" | "solid.chamfer" => "body_id",
+                _ => return None,
+            };
+            let body_id = serde_json::from_value(obj.get(key)?.clone()).ok()?;
+            body_id_placement_name(s, world, input, body_id)
+        })
+        .map(str::to_string);
     // Parting Draft with no `body` drafts the only body there is, so its plane goes into that
     // body's frame too.
     let body = body.or_else(|| {
@@ -2625,7 +2662,16 @@ fn map_local_with_input(
                     // A Boundary Fill has no target: its cells go with its first tool (or first
                     // live body of `tool_features`).
                     let first = obj.get("tools").and_then(|t| if t.is_string() { Some(t) } else { t.get(0) });
-                    let target = obj.get("target").or(first).and_then(Value::as_str).map(str::to_string).or_else(|| {
+                    let target = obj.get("target").or(first).and_then(|value| {
+                        value.as_str().or_else(|| {
+                            if id != "solid.combine" {
+                                return None;
+                            }
+                            let body_id = serde_json::from_value(value.clone()).ok()?;
+                            body_id_placement_name(s, world, input, body_id)
+                        })
+                    });
+                    let target = target.map(str::to_string).or_else(|| {
                         let items: Vec<&Value> = match obj.get("tool_features") {
                             Some(Value::Array(list)) => list.iter().collect(),
                             Some(one @ (Value::Number(_) | Value::String(_))) => vec![one],

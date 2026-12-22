@@ -386,6 +386,8 @@ struct BodyKey {
     imported: usize,
     repair_issue: usize,
     key: u64,
+    id: crate::BodyId,
+    split_label: Option<Arc<crate::body_id::SplitBodyLabel>>,
     feature: u64,
     component: u64,
     transferred: bool,
@@ -415,6 +417,8 @@ impl BodyKey {
             imported: b.imported.as_ref().map_or(0, |l| Arc::as_ptr(l) as usize),
             repair_issue: b.repair_issue.as_ref().map_or(0, |i| Arc::as_ptr(i) as usize),
             key: b.key,
+            id: b.id,
+            split_label: b.split_label.clone(),
             feature: b.feature,
             component: b.component,
             transferred: b.transferred,
@@ -586,7 +590,11 @@ impl Writer {
         let names = self.names(b);
         let mut r = json!({
             "name": b.name, "feature": b.feature, "component": b.component, "key": hex(b.key), "names": names,
+            "body_id": b.id,
         });
+        if let Some(label) = b.split_label.as_deref() {
+            r["split_label"] = json!(label);
+        }
         if let Some(depth) = b.names.depth() {
             r["depth"] = json!(depth);
         }
@@ -835,6 +843,9 @@ impl Writer {
         }
         if !st.pattern_body_layouts.is_empty() {
             r["pattern_body_layouts"] = serde_json::to_value(&st.pattern_body_layouts).ok()?;
+        }
+        if !st.split_piece_slots.is_empty() {
+            r["split_piece_slots"] = serde_json::to_value(&st.split_piece_slots).ok()?;
         }
         // Only a state after a Frame Member has ends to keep: the rest stay as small as before.
         if !st.member_ends.is_empty() {
@@ -1229,6 +1240,12 @@ impl SavedModel {
             let body = bodies.get(index(r.get("body"), bodies.len())?).cloned().ok_or_else(|| bad("saved model: body"))?;
             let mut b =
                 ModelBody::new(text(r.get("name"))?, body, r.get("feature").and_then(Json::as_u64).ok_or_else(|| bad("saved model: feature"))?);
+            if let Some(label) = r.get("split_label") {
+                b.split_label = Some(Arc::new(serde_json::from_value(label.clone()).map_err(|_| bad("saved model: split body label"))?));
+            }
+            if let Some(id) = r.get("body_id") {
+                b.id = serde_json::from_value(id.clone()).map_err(|_| bad("saved model: body id"))?;
+            }
             b.component = r.get("component").and_then(Json::as_u64).ok_or_else(|| bad("saved model: component"))?;
             b.key = unhex(r.get("key").unwrap_or(&Json::Null))?;
             let depth =
@@ -1563,6 +1580,10 @@ impl SavedModel {
                 pattern_body_layouts: match s.get("pattern_body_layouts") {
                     Some(v) => decode(v).map_err(invalid)?,
                     None => BTreeMap::new(),
+                },
+                split_piece_slots: match s.get("split_piece_slots") {
+                    Some(v) => serde::Deserialize::deserialize(v).map_err(invalid)?,
+                    None => crate::SplitIdentitySlotList::default(),
                 },
                 // Older saved models have none: a cache is read back only by the source that wrote it.
                 member_ends: match s.get("member_ends") {
@@ -2088,6 +2109,9 @@ impl Model {
             return Err(bad("saved model: Move records need reevaluation"));
         }
         let mut states = saved.states()?;
+        if states.iter().flat_map(|state| &state.bodies).any(|body| body.id.feature == 0) {
+            return Err(bad("saved model: body identities need reevaluation"));
+        }
         // A saved/thinned stock marker proves only record presence, not eligibility. Inspect
         // the originating feature before any retained certificate can be used for an export.
         if states
@@ -2409,7 +2433,7 @@ impl Model {
         // state and evaluates again from the first stale one. Only the states the file did not
         // keep are evaluated here, as before, the kept ones taken as they stand. None of the
         // stale model goes into the cache as what these inputs give.
-        model.stamped_records = model.stamps_hold(doc).then(|| doc.body_components.clone());
+        model.stamped_records = model.stamps_hold(doc).then(|| doc.body_component_records());
         let stale = model.stamped_records.is_none();
         if skip_unkept_eval {
             drop(pass1_cache);
@@ -2425,7 +2449,7 @@ impl Model {
             // are taken as they stand for this, so that only the missing ones are evaluated; the
             // next evaluation checks them all again.
             if stale {
-                model.stamped_records = Some(doc.body_components.clone());
+                model.stamped_records = Some(doc.body_component_records());
             }
             model.evaluate(doc);
             // Backfill `feature_bodies` on any reused saved states that followed an omitted state

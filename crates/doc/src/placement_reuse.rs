@@ -765,9 +765,13 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
         }
         | FeatureKind::Chamfer { edges: _, distance: _, distance2: _, angle: _, flip: _, body, tangent_chain: _, measure: _, corner: _ } => {
             no_face_attachments(f)
-                && match body {
-                    Some(name) => body_owned_by(doc, components, before, &name.0, f.component),
-                    None => modified_or_created_bodies_owned_by(doc, components, before, after, f.component, true),
+                && if let Some(ids) = doc.blend_body_ids.get(&f.id) {
+                    !ids.is_empty() && ids.iter().all(|&id| before.body_by_id(id).is_some_and(|b| owned(doc, components, b, f.component)))
+                } else {
+                    match body {
+                        Some(name) => body_owned_by(doc, components, before, &name.0, f.component),
+                        None => modified_or_created_bodies_owned_by(doc, components, before, after, f.component, true),
+                    }
                 }
         }
         FeatureKind::Shell { faces: _, thickness: _, body, direction: _, tangent_chain: _ } => {
@@ -944,6 +948,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
         }
         FeatureKind::Split {
             body,
+            body_id,
             plane,
             keep_name_at: _,
             plane_trim,
@@ -969,9 +974,13 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
             } else {
                 local_plane(plane, 0)
             };
+            let source_owned = body_id.map_or_else(
+                || body_owned_by(doc, components, before, &body.0, f.component),
+                |id| before.body_by_id(id).is_some_and(|b| owned(doc, components, b, f.component)),
+            );
             no_edge_attachments(f)
                 && face_names_owned_by(doc, components, before, f, f.component)
-                && body_owned_by(doc, components, before, &body.0, f.component)
+                && source_owned
                 && tool_body_features.is_empty()
                 && tool_ok
         }
@@ -992,9 +1001,16 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
                 && tool_features.is_empty()
                 && no_edge_attachments(f)
                 && face_names_owned_by(doc, components, before, f, f.component)
-                && body_owned_by(doc, components, before, &target.0, f.component)
-                && !tools.is_empty()
-                && tools.iter().all(|t| body_owned_by(doc, components, before, &t.0, f.component))
+                && if let Some(ids) = doc.combine_body_ids.get(&f.id) {
+                    !ids.tools.is_empty()
+                        && std::iter::once(&ids.target)
+                            .chain(&ids.tools)
+                            .all(|&id| before.body_by_id(id).is_some_and(|b| owned(doc, components, b, f.component)))
+                } else {
+                    body_owned_by(doc, components, before, &target.0, f.component)
+                        && !tools.is_empty()
+                        && tools.iter().all(|t| body_owned_by(doc, components, before, &t.0, f.component))
+                }
         }
         FeatureKind::SheetBase { sketch, profiles: _, rule: _, flip: _ }
         | FeatureKind::SheetContour { sketch, curves: _, distance: _, radius: _, rule: _, orientation: _, symmetric: _, flip: _, reverse: _ } => {
@@ -1321,6 +1337,19 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         // `next_id` only hands out ids: every field whose values it numbers is compared here,
         // so a placement that takes an id leaves every evaluation input as it was (#1147).
         next_id: _,
+        body_id_history: _,
+        // The saved inventory describes outputs, so it never changes their geometry.
+        body_ids: _,
+        body_id_slots,
+        body_labels: _,
+        body_properties,
+        feature_body_ids,
+        split_body_slots,
+        pattern_body_slots,
+        display_states: _,
+        legacy_split_name_pins,
+        blend_body_ids,
+        combine_body_ids,
         reserved_body_names,
         first_box_picks,
         components,
@@ -1410,6 +1439,14 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         && features.len() == b.features.len()
         && features.iter().zip(&b.features).all(|(a, b)| same_feature(a, b))
         && *marker == b.marker
+        && *body_id_slots == b.body_id_slots
+        && *body_properties == b.body_properties
+        && *feature_body_ids == b.feature_body_ids
+        && *split_body_slots == b.split_body_slots
+        && *pattern_body_slots == b.pattern_body_slots
+        && *legacy_split_name_pins == b.legacy_split_name_pins
+        && *blend_body_ids == b.blend_body_ids
+        && *combine_body_ids == b.combine_body_ids
         && *reserved_body_names == b.reserved_body_names
         && *first_box_picks == b.first_box_picks
         && components.len() == b.components.len()

@@ -95,6 +95,8 @@ fn strict_keeps_todays_errors() {
         ("solid.split_body", json!({"plane": "XY"})),
         ("solid.split_body", json!({"body": 5, "plane": "XY"})),
         ("solid.split_body", json!({"body": null, "plane": "XY"})),
+        ("solid.split_body", json!({"body": {"feature": 1}, "plane": "XY"})),
+        ("solid.split_body", json!({"body": {"feature": 999, "output": 0}, "plane": "XY"})),
         ("solid.split_body", json!({"body": "Nope", "plane": "XY"})),
         ("solid.split_body", json!({"body": "B"})),
         ("solid.split_body", json!({"body": "B", "plane": null, "tool": null, "sketch": null, "line": null})),
@@ -175,8 +177,15 @@ fn the_check_takes_what_the_schema_allows() {
     let face = input_schema_for::<SplitFaceParams>();
     for (id, schema, p, takes) in [
         ("solid.split_body", &body, json!({"body": "B", "plane": "XY"}), true),
+        ("solid.split_body", &body, json!({"body": {"feature": 1, "output": 0}, "plane": "XY"}), true),
         ("solid.split_body", &body, json!({"body": "B", "plane": 3}), true),
         ("solid.split_body", &body, json!({"body": "B", "trim_planes": ["Mid", {"saved_plane": 0}]}), true),
+        (
+            "solid.split_body",
+            &body,
+            json!({"body": {"feature": 1, "output": 0}, "trim_planes": ["Mid", {"saved_plane": 0}], "trim_piece": {"sides": [true, false]}}),
+            true,
+        ),
         ("solid.split_body", &body, json!({"body": "B", "trim_planes": [{"saved_plane": -1}]}), false),
         ("solid.split_body", &body, json!({"body": "B", "trim_planes": [{"saved_plane": "0"}]}), false),
         (
@@ -203,6 +212,7 @@ fn the_check_takes_what_the_schema_allows() {
         ("solid.split_body", &body, json!({"body": ""}), true),
         ("solid.split_body", &body, json!({}), false),
         ("solid.split_body", &body, json!({"body": 5, "plane": "XY"}), false),
+        ("solid.split_body", &body, json!({"body": {"feature": 1}, "plane": "XY"}), false),
         ("solid.split_body", &body, json!({"body": "B", "plane": true}), false),
         ("solid.split_body", &body, json!({"body": "B", "plane": -1}), false),
         ("solid.split_body", &body, json!({"body": "B", "plane": {"origin": [0, 0, 0]}}), false),

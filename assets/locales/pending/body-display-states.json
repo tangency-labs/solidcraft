@@ -1,0 +1,82 @@
+{
+  "en": {
+    "cmd.browser.lock": "Toggle Body Lock",
+    "cmd.display.apply": "Apply Display State",
+    "cmd.display.delete": "Delete Display State",
+    "cmd.display.list": "List Display States",
+    "cmd.display.rename": "Rename Display State",
+    "cmd.display.save": "Save Display State",
+    "ui.display_states": "Display States",
+    "ui.display_update": "Update Display State"
+  },
+  "ar": {
+    "cmd.browser.lock": "تبديل قفل الجسم",
+    "cmd.display.apply": "تطبيق حالة العرض",
+    "cmd.display.delete": "حذف حالة العرض",
+    "cmd.display.list": "سرد حالات العرض",
+    "cmd.display.rename": "إعادة تسمية حالة العرض",
+    "cmd.display.save": "حفظ حالة العرض",
+    "ui.display_states": "حالات العرض",
+    "ui.display_update": "تحديث حالة العرض"
+  },
+  "de": {
+    "cmd.browser.lock": "Körpersperre umschalten",
+    "cmd.display.apply": "Anzeigestatus anwenden",
+    "cmd.display.delete": "Anzeigestatus löschen",
+    "cmd.display.list": "Anzeigestatus auflisten",
+    "cmd.display.rename": "Anzeigestatus umbenennen",
+    "cmd.display.save": "Anzeigestatus speichern",
+    "ui.display_states": "Anzeigestatus",
+    "ui.display_update": "Anzeigestatus aktualisieren"
+  },
+  "he": {
+    "cmd.browser.lock": "שינוי מצב נעילת הגוף",
+    "cmd.display.apply": "החלת מצב תצוגה",
+    "cmd.display.delete": "מחיקת מצב תצוגה",
+    "cmd.display.list": "הצגת מצבי תצוגה",
+    "cmd.display.rename": "שינוי שם מצב תצוגה",
+    "cmd.display.save": "שמירת מצב תצוגה",
+    "ui.display_states": "מצבי תצוגה",
+    "ui.display_update": "עדכון מצב תצוגה"
+  },
+  "ja": {
+    "cmd.browser.lock": "ボディのロックを切り替え",
+    "cmd.display.apply": "表示状態を適用",
+    "cmd.display.delete": "表示状態を削除",
+    "cmd.display.list": "表示状態を一覧表示",
+    "cmd.display.rename": "表示状態の名前を変更",
+    "cmd.display.save": "表示状態を保存",
+    "ui.display_states": "表示状態",
+    "ui.display_update": "表示状態を更新"
+  },
+  "ko": {
+    "cmd.browser.lock": "바디 잠금 전환",
+    "cmd.display.apply": "표시 상태 적용",
+    "cmd.display.delete": "표시 상태 삭제",
+    "cmd.display.list": "표시 상태 목록",
+    "cmd.display.rename": "표시 상태 이름 변경",
+    "cmd.display.save": "표시 상태 저장",
+    "ui.display_states": "표시 상태",
+    "ui.display_update": "표시 상태 업데이트"
+  },
+  "vi": {
+    "cmd.browser.lock": "Bật/tắt khóa thân khối",
+    "cmd.display.apply": "Áp dụng trạng thái hiển thị",
+    "cmd.display.delete": "Xóa trạng thái hiển thị",
+    "cmd.display.list": "Liệt kê trạng thái hiển thị",
+    "cmd.display.rename": "Đổi tên trạng thái hiển thị",
+    "cmd.display.save": "Lưu trạng thái hiển thị",
+    "ui.display_states": "Trạng thái hiển thị",
+    "ui.display_update": "Cập nhật trạng thái hiển thị"
+  },
+  "zh": {
+    "cmd.browser.lock": "切换实体锁定",
+    "cmd.display.apply": "应用显示状态",
+    "cmd.display.delete": "删除显示状态",
+    "cmd.display.list": "列出显示状态",
+    "cmd.display.rename": "重命名显示状态",
+    "cmd.display.save": "保存显示状态",
+    "ui.display_states": "显示状态",
+    "ui.display_update": "更新显示状态"
+  }
+}

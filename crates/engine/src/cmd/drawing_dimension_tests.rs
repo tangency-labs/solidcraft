@@ -3460,9 +3460,10 @@ fn an_edge_whose_name_is_past_512_bytes_is_dimensioned_and_found_again_after_reo
 /// `slot` on records made up for it, with no model.
 #[test]
 fn each_slot_reaches_its_own_reference() {
-    let edge = |name: &str| ModelEdge { body: "Box".into(), origin_feature: 1, name: format!("edge {name}"), path: Vec::new() };
+    let edge = |name: &str| ModelEdge { identity: None, body: "Box".into(), origin_feature: 1, name: format!("edge {name}"), path: Vec::new() };
     let point = |name: &str| {
         ModelPoint::Body(solidcraft_doc::drawing::dimension::BodyPoint {
+            identity: None,
             body: "Box".into(),
             origin_feature: 1,
             edges: vec![format!("corner {name}")],
@@ -3473,7 +3474,7 @@ fn each_slot_reaches_its_own_reference() {
             path: Vec::new(),
         })
     };
-    let face = |name: &str| ModelFace { body: "Box".into(), origin_feature: 1, name: format!("face {name}"), path: Vec::new() };
+    let face = |name: &str| ModelFace { identity: None, body: "Box".into(), origin_feature: 1, name: format!("face {name}"), path: Vec::new() };
     let side = |name: &str| Silhouette { face: face(name), side: solidcraft_doc::drawing::measure::SilhouetteSide::Far };
     let (direction, reading) = (LinearDirection::Aligned, Reading::Projected);
     let (a, b) = (SlotParam::A, SlotParam::B);
@@ -8359,8 +8360,9 @@ fn a_section_dimensions_to_where_its_cut_crosses_a_round_edge() {
 fn a_section_crossing_follows_the_model_through_save_and_reopen() {
     let mut s = Session::default();
     run(&mut s, "parameters.change", json!({"name": "bore", "expression": "30 mm", "unit": "mm"}));
-    run(&mut s, "solid.cylinder", json!({"diameter": 60, "height": 40}));
-    run(&mut s, "solid.cylinder", json!({"diameter": "bore", "height": 40, "operation": "cut"}));
+    let stock = run(&mut s, "solid.cylinder", json!({"diameter": 60, "height": 40, "body_name": "Tube"}))["feature"].clone();
+    let bore = run(&mut s, "solid.cylinder", json!({"diameter": "bore", "height": 40, "operation": "cut", "targets": ["Tube"]}))["feature"].clone();
+    let source = s.model.state().body("Tube").unwrap().id;
     run(&mut s, "drawing.create", json!({}));
     let (drawing, sheet) = {
         let d = s.drawing("test").unwrap();
@@ -8370,6 +8372,9 @@ fn a_section_crossing_follows_the_model_through_save_and_reopen() {
     let line = json!({"kind": "full", "points": [[-40.0, 0.0], [40.0, 0.0]], "arrows": "left"});
     let section = run(&mut s, "drawing.view.section", json!({"parent": top, "line": line}))["view"].clone();
     let added = run(&mut s, ADD, linear(&section, [30.0, 0.0, 0.0], [15.0, 0.0, 0.0], "horizontal"));
+    for slot in ["a", "b"] {
+        assert_eq!(added["record"]["kind"]["linear"][slot]["crossing"]["edge"]["identity"]["id"], json!(source), "{added}");
+    }
     let dimension = &added["dimension"];
     let check = |session: &mut Session, value: f64| {
         let read = run(session, INSPECT, json!({"dimension": dimension}));
@@ -8386,6 +8391,39 @@ fn a_section_crossing_follows_the_model_through_save_and_reopen() {
         run(&mut opened, "drawing.open", json!({"drawing": ids::encode(drawing)}));
         check(&mut opened, value);
     }
+    let label = "Caurule / Δ Ø 🧱";
+    in_the_model(&mut opened, "body.rename", json!({"body_id": source, "name": label}));
+    assert_eq!(opened.doc.body_label(opened.model.state().body_by_id(source).unwrap()), label);
+    let renamed = run(&mut opened, INSPECT, json!({"dimension": dimension}));
+    assert_eq!(renamed["status"], "ok", "{renamed}");
+    assert!((renamed["value"].as_f64().unwrap() - 15.0).abs() < 1e-9, "{renamed}");
+    for slot in ["a", "b"] {
+        assert_eq!(
+            renamed["record"]["kind"]["linear"][slot]["crossing"]["edge"]["identity"],
+            added["record"]["kind"]["linear"][slot]["crossing"]["edge"]["identity"]
+        );
+    }
+    let mut renamed_open = reopened(&mut opened, drawing, "renamed-section-crossing.sc");
+    let read = run(&mut renamed_open, INSPECT, json!({"dimension": dimension}));
+    assert_eq!(read["status"], "ok", "{read}");
+    assert_eq!(read["value"], renamed["value"]);
+    assert_eq!(read["record"]["kind"], renamed["record"]["kind"]);
+    assert_eq!(renamed_open.doc.body_label(renamed_open.model.state().body_by_id(source).unwrap()), label);
+
+    // A coincident replacement with the saved compatibility name cannot own the crossing.
+    let compatibility_name = renamed["record"]["kind"]["linear"]["a"]["crossing"]["edge"]["body"].as_str().unwrap();
+    run(&mut renamed_open, "drawing.close", json!({}));
+    run(&mut renamed_open, "timeline.suppress", json!({"feature": bore, "suppressed": true}));
+    run(&mut renamed_open, "timeline.suppress", json!({"feature": stock, "suppressed": true}));
+    assert!(renamed_open.model.state().body_by_id(source).is_none());
+    run(&mut renamed_open, "solid.cylinder", json!({"diameter": 60, "height": 40, "body_name": compatibility_name, "operation": "new"}));
+    run(&mut renamed_open, "solid.cylinder", json!({"diameter": 30, "height": 40, "operation": "cut", "targets": [compatibility_name]}));
+    let replacement = renamed_open.model.state().body(compatibility_name).unwrap().id;
+    assert_ne!(replacement, source);
+    run(&mut renamed_open, "drawing.open", json!({"drawing": ids::encode(drawing)}));
+    let missing = run(&mut renamed_open, INSPECT, json!({"dimension": dimension}));
+    assert_eq!(missing["status"], "suppressed", "{missing}");
+    assert_eq!(missing["record"]["kind"], renamed["record"]["kind"]);
 }
 
 /// A rod Ø30 in the tube's Ø30 bore: where the cut crosses the bore's bottom rim it crosses the

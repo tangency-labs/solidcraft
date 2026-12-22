@@ -17,7 +17,7 @@ use crate::persistent_name::MAX_NAME_LEN;
 const SEED: u64 = 3874;
 
 fn edge(name: &str, path: Vec<u64>) -> ModelEdge {
-    ModelEdge { body: "Bolt".into(), origin_feature: 4, name: name.into(), path }
+    ModelEdge { identity: None, body: "Bolt".into(), origin_feature: 4, name: name.into(), path }
 }
 
 /// A drawing of one design on one A3 sheet, its front view at (150, 150), and on the view two

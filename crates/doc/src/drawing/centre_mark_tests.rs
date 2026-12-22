@@ -32,7 +32,7 @@ fn marked() -> (Drawing, u64) {
     d.add_centre_marks([Arc::new(CentreMark {
         id,
         view,
-        edge: ModelEdge { body: "Part".into(), origin_feature: 1, name: "rim".into(), path: vec![7] },
+        edge: ModelEdge { identity: None, body: "Part".into(), origin_feature: 1, name: "rim".into(), path: vec![7] },
         overshoot_mm: 2.0,
         end_overshoot_mm: None,
     })]);
@@ -51,6 +51,7 @@ fn with_symbols_and_centres() -> (Drawing, [u64; 3]) {
     let line = d.allocate_id(&mut ids).unwrap();
     let point = |name: &str| {
         ModelPoint::Body(BodyPoint {
+            identity: None,
             body: "Part".into(),
             origin_feature: 1,
             edges: vec![name.into()],
@@ -184,6 +185,7 @@ fn centre_line_records_round_trip_and_follow_sheet_lifecycle() {
     let id = d.allocate_id(&mut ids).unwrap();
     let point = |name: &str| {
         ModelPoint::Body(BodyPoint {
+            identity: None,
             body: "Part".into(),
             origin_feature: 1,
             edges: vec![name.into()],
@@ -231,7 +233,7 @@ fn centre_circle_records_round_trip_and_follow_sheet_lifecycle() {
     let (mut d, _) = marked();
     let mut ids = IdSource::seeded(12345);
     let id = d.allocate_id(&mut ids).unwrap();
-    let hole = |name: &str| ModelEdge { body: "Part".into(), origin_feature: 1, name: name.into(), path: vec![7] };
+    let hole = |name: &str| ModelEdge { body: "Part".into(), origin_feature: 1, identity: None, name: name.into(), path: vec![7] };
     let holes = vec![hole("rim-a"), hole("rim-b"), hole("rim-c")];
     d.add_centre_circles([Arc::new(CentreCircle { id, view: d.views[0].id, holes, overshoot_mm: 2.0 })]);
     d.validate().unwrap();
@@ -257,7 +259,7 @@ fn a_newer_centre_annotation_is_set_aside_and_kept() {
     let (mut d, _) = with_symbols_and_centres();
     let mut ids = IdSource::seeded(19943);
     let id = d.allocate_id(&mut ids).unwrap();
-    let hole = |name: &str| ModelEdge { body: "Part".into(), origin_feature: 1, name: name.into(), path: vec![7] };
+    let hole = |name: &str| ModelEdge { body: "Part".into(), origin_feature: 1, identity: None, name: name.into(), path: vec![7] };
     d.add_centre_circles([Arc::new(CentreCircle { id, view: d.views[0].id, holes: vec![hole("a"), hole("b"), hole("c")], overshoot_mm: 2.0 })]);
     let original: Value = serde_json::from_str(&d.to_json().unwrap()).unwrap();
     for (key, kind) in [("centre_marks", "centre mark"), ("centre_lines", "centre line"), ("centre_circles", "pitch circle")] {

@@ -33,7 +33,7 @@ fn drawing(paper: PaperSize) -> (Drawing, u64, IdSource) {
 }
 
 fn edge() -> Controls {
-    Controls::Edge { edge: ModelEdge { body: "Part".into(), origin_feature: 1, name: "top".into(), path: Vec::new() }, along: None }
+    Controls::Edge { edge: ModelEdge { identity: None, body: "Part".into(), origin_feature: 1, name: "top".into(), path: Vec::new() }, along: None }
 }
 
 fn zone(value_mm: f64) -> Zone {
@@ -178,8 +178,8 @@ fn choices_close_what_the_pick_and_standard_refuse_with_the_reason() {
 /// an edge naming it.
 fn model_plane() -> crate::annotations::AnnotationPlane {
     use crate::annotations::{AnnotationPlane, ModelControls, ModelDatum, ModelFrame, PlaneSource};
-    let face = ModelFace { body: "Box".into(), origin_feature: 1, name: "f:bottom".into(), path: Vec::new() };
-    let edge = ModelEdge { body: "Box".into(), origin_feature: 1, name: "f:top|f:front".into(), path: Vec::new() };
+    let face = ModelFace { identity: None, body: "Box".into(), origin_feature: 1, name: "f:bottom".into(), path: Vec::new() };
+    let edge = ModelEdge { identity: None, body: "Box".into(), origin_feature: 1, name: "f:top|f:front".into(), path: Vec::new() };
     AnnotationPlane {
         id: 10,
         component: 0,

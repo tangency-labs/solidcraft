@@ -1,5 +1,6 @@
 use cad_geom::det::DetMath;
 use solidcraft_geom::{MeshGeom, Vec3Geom};
+use solidcraft_kernel::api::Vec3;
 use std::collections::BTreeMap;
 use std::f64::consts::PI;
 use std::sync::Arc;
@@ -22,6 +23,33 @@ fn volume(s: &mut Session) -> f64 {
 
 fn rel(a: f64, b: f64) -> f64 {
     (a - b).abs() / b.abs().max(1e-12)
+}
+
+/// A pre-identity cache is a view-only preview; only a timeline rebuild can supply body IDs.
+fn open_legacy_pattern_fixture(path: &std::path::Path) -> (Session, Session, String) {
+    let shown = Arc::new(std::sync::Mutex::new(None));
+    let capture = shown.clone();
+    let mut opened = Session { open_stale: Some(Box::new(move |preview| *capture.lock().unwrap() = Some(preview))), ..Session::default() };
+    let reply = run(&mut opened, "doc.open", json!({"path": path.to_string_lossy()}));
+    let mut preview = shown.lock().unwrap().take().expect("legacy geometry was shown provisionally");
+    assert!(preview.provisional && preview.read_only && preview.model.is_shown_only());
+    assert_eq!(preview.model.recomputed, 0);
+    assert!(preview.model.state().bodies.iter().all(|body| body.id.feature == 0));
+    for (command, params) in [
+        ("solid.box", json!({"length": 1, "width": 1, "height": 1})),
+        ("selection.get", json!({})),
+        ("file.save", json!({})),
+        ("file.export", json!({})),
+    ] {
+        let refused = preview.execute(command, &params).unwrap_err().to_string();
+        assert!(refused.contains(crate::PROVISIONAL_REFUSAL), "{command}: {refused}");
+    }
+    assert!(!opened.provisional && !opened.read_only && !opened.rechecking());
+    let state = opened.model.state();
+    assert!(state.bodies.iter().all(|body| body.id.feature != 0));
+    assert_eq!(state.bodies.iter().map(|body| body.id).collect::<std::collections::BTreeSet<_>>().len(), state.bodies.len());
+    let said = reply["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join(" ");
+    (opened, preview, said)
 }
 
 /// A body mirrored as a new body is made of what the body is: the copy takes its physical
@@ -993,9 +1021,7 @@ fn a_pipe_and_a_sweep_along_a_moved_parts_edges_saved_by_0_62_are_made_again_on_
     }
     out.finish().unwrap();
     for file in [path, retagged] {
-        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
-        run(&mut s, "doc.open", json!({"path": file.to_string_lossy()}));
-        let said = s.settle_recheck(true).join(" ");
+        let (s, _, said) = open_legacy_pattern_fixture(&file);
         assert!(said.contains("Box came out differently"), "{file:?}: {said}");
         for kind in ["Pipe", "Sweep"] {
             let f = s.doc.features.iter().find(|f| f.name.starts_with(kind)).unwrap();
@@ -8681,8 +8707,10 @@ fn pattern_edit_in_assembly_keeps_seed_materials_for_added_renamed_and_circular_
     assert_eq!(s.doc.body_material("PinC (2)"), "Brass");
 
     // Case F (part 2): timeline.edit renaming copies via body_names.
+    let copy_ids = ["PinA (2)", "PinB (2)", "PinC (2)"].map(|name| s.model.state().body(name).unwrap().id);
     run(&mut s, "timeline.edit", json!({"feature": rect, "set": {"body_names": ["CopyA", "CopyB", "CopyC"]}}));
-    assert_eq!(s.doc.body_material("CopyA"), "Steel");
+    assert_eq!(copy_ids, ["CopyA", "CopyB", "CopyC"].map(|name| s.model.state().body(name).unwrap().id));
+    assert_eq!(s.doc.body_material("CopyA"), "Copper", "renaming the same body preserves its explicit material override");
     assert_eq!(s.doc.body_material("CopyB"), "Aluminum");
     assert_eq!(s.doc.body_material("CopyC"), "Brass");
 
@@ -8813,7 +8841,100 @@ fn explicit_copy_override_survives_when_seed_temporarily_matches_same_material()
 }
 
 #[test]
-fn reseeding_a_pattern_updates_downstream_copies_automatically() {
+fn divergent_undo_reserves_pattern_source_slots_in_memory_and_after_save() {
+    let mut s = Session::default();
+    for (name, y) in [("A", 0), ("B", 40), ("C", 80)] {
+        run(&mut s, "solid.box", json!({"corner":[0,y,0],"length":10,"width":10,"height":10,"body_name":name,"operation":"new"}));
+    }
+    let pattern =
+        run(&mut s, "solid.pattern.rectangular", json!({"bodies":["A"],"dir1":[1,0,0],"spacing1":25,"count1":2}))["feature"].as_u64().unwrap();
+    let geometry = |s: &Session| {
+        s.model
+            .state()
+            .bodies
+            .iter()
+            .map(|body| {
+                let bounds = body.body.exact_bounds().unwrap();
+                (body.id, (bounds.min, bounds.max, body.body.volume_at(1e-8).unwrap()))
+            })
+            .collect::<BTreeMap<_, _>>()
+    };
+    let initial_doc = s.doc.to_json();
+    let initial_geometry = geometry(&s);
+    let copy_at = |s: &Session, y: f64| {
+        s.model
+            .state()
+            .bodies
+            .iter()
+            .find(|body| body.id.feature == pattern && (body.body.exact_bounds().unwrap().min.y - y).abs() < 1e-9)
+            .unwrap()
+            .id
+    };
+    let original = copy_at(&s, 0.0);
+    run(&mut s, "timeline.edit", json!({"feature":pattern,"set":{"bodies":["A","B"]}}));
+    let retired = copy_at(&s, 40.0);
+    assert_ne!(retired, original);
+    let expanded_doc = s.doc.to_json();
+    let expanded_geometry = geometry(&s);
+
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "timeline.compute_all", json!({}));
+    assert_eq!(s.doc.to_json(), initial_doc, "cold Undo must not persist the other branch's reservations in its authored snapshot");
+    assert_eq!(geometry(&s), initial_geometry);
+    run(&mut s, "edit.redo", json!({}));
+    run(&mut s, "timeline.compute_all", json!({}));
+    assert_eq!(copy_at(&s, 40.0), retired);
+    assert_eq!(s.doc.to_json(), expanded_doc);
+    assert_eq!(geometry(&s), expanded_geometry);
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "timeline.compute_all", json!({}));
+    assert_eq!(s.doc.to_json(), initial_doc);
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("undone-pattern.sc");
+    run(&mut s, "file.save_as", json!({"path":path}));
+    let mut reopened = Session::default();
+    run(&mut reopened, "doc.open", json!({"path":path}));
+    assert_eq!(geometry(&reopened), initial_geometry, "save/reopen keeps the restored source's exact IDs and geometry");
+
+    for session in [&mut s, &mut reopened] {
+        run(session, "timeline.edit", json!({"feature":pattern,"set":{"bodies":["A","C"]}}));
+        let fresh = copy_at(session, 80.0);
+        assert_ne!(fresh, retired, "a different source cannot inherit the undone B copy's ID");
+        assert_eq!(copy_at(session, 0.0), original);
+        assert!(session.model.state().body_by_id(retired).is_none());
+        let state = session.model.state();
+        let body = state.body_by_id(fresh).unwrap();
+        let bounds = body.body.exact_bounds().unwrap();
+        assert_eq!((bounds.min, bounds.max), (Vec3::new(25.0, 80.0, 0.0), Vec3::new(35.0, 90.0, 10.0)));
+        assert!(rel(body.body.volume_at(1e-8).unwrap(), 1000.0) < 1e-9);
+        run(session, "timeline.compute_all", json!({}));
+        assert_eq!(copy_at(session, 80.0), fresh);
+    }
+}
+
+#[test]
+fn pattern_source_slots_do_not_expand_from_unrelated_output_counters() {
+    for next in [1_u64 << 51, 1_u64 << 63] {
+        let mut s = Session::default();
+        for (name, y) in [("A", 0), ("B", 40)] {
+            run(&mut s, "solid.box", json!({"corner":[0,y,0],"length":10,"width":10,"height":10,"body_name":name}));
+        }
+        let pattern =
+            run(&mut s, "solid.pattern.rectangular", json!({"bodies":["A"],"dir1":[1,0,0],"spacing1":25,"count1":2}))["feature"].as_u64().unwrap();
+        // A persisted output counter belongs to its own allocation space. It cannot size
+        // the direct Pattern's source vector, even at the accepted counter limit.
+        let slots = serde_json::from_value(json!({"outputs":[],"next":next})).unwrap();
+        s.doc_mut().body_id_slots.insert(pattern, slots);
+        run(&mut s, "timeline.edit", json!({"feature":pattern,"set":{"bodies":["A","B"]}}));
+        assert_eq!(s.doc.pattern_body_slots[&pattern].len(), 2);
+        let outputs: Vec<_> = s.model.state().bodies.iter().filter(|body| body.id.feature == pattern).map(|body| body.id.output).collect();
+        assert_eq!(outputs, [0, 1_u64 << 32]);
+    }
+}
+
+#[test]
+fn reseeding_a_pattern_requires_downstream_reselection_and_restores_archived_overrides() {
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 0], "operation": "new", "body_name": "SteelSeed"}));
     run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 50, 0], "operation": "new", "body_name": "AlumSeed"}));
@@ -8824,23 +8945,101 @@ fn reseeding_a_pattern_updates_downstream_copies_automatically() {
         .as_u64()
         .unwrap();
     run(&mut s, "timeline.edit", json!({"feature": pat_p, "set": {"body_names": ["CopyP"]}}));
-    run(&mut s, "solid.pattern.rectangular", json!({"bodies": ["CopyP"], "dir1": [0, 0, 1], "count1": 3, "spacing1": 25}));
+    let downstream =
+        run(&mut s, "solid.pattern.rectangular", json!({"bodies": ["CopyP"], "dir1": [0, 0, 1], "count1": 3, "spacing1": 25}))["feature"]
+            .as_u64()
+            .unwrap();
     let mirror = run(&mut s, "solid.mirror", json!({"bodies": ["CopyP (2)"], "plane": {"origin": [-20, 0, 0], "normal": [1, 0, 0]}}));
     let mirrored_q = mirror["created_bodies"][0].as_str().unwrap().to_string();
+    let mirror_id = mirror["feature"].as_u64().unwrap();
     run(&mut s, "material.assign", json!({"bodies": ["CopyP (3)"], "material": "Brass"}));
 
     assert_eq!(s.doc.body_material("CopyP"), "Steel");
     assert_eq!(s.doc.body_material("CopyP (2)"), "Steel");
     assert_eq!(s.doc.body_material(&mirrored_q), "Steel");
     assert_eq!(s.doc.body_material("CopyP (3)"), "Brass");
+    let old_ids = ["CopyP", "CopyP (2)", "CopyP (3)"].map(|name| s.model.state().body(name).unwrap().id);
+    let geometry = |s: &Session| {
+        s.model
+            .state()
+            .bodies
+            .iter()
+            .map(|body| {
+                let bounds = body.body.exact_bounds().unwrap();
+                (body.id, (bounds.min, bounds.max, body.body.volume_at(1e-8).unwrap()))
+            })
+            .collect::<BTreeMap<_, _>>()
+    };
+    let before = geometry(&s);
+    let downstream_refs = s.doc.feature_body_ids[&downstream].clone();
 
-    // Re-seeding pattern P from SteelSeed to AlumSeed updates CopyP and all unoverridden
-    // downstream copies (CopyP (2) and its mirror) while preserving CopyP (3)'s explicit Brass.
+    // A replacement seed creates a fresh output identity. Downstream references keep the old
+    // identity and require reselection, even though its alias is reused by the new body.
     run(&mut s, "timeline.edit", json!({"feature": pat_p, "set": {"bodies": ["AlumSeed"], "body_names": ["CopyP"]}}));
+    let state = s.model.state();
+    let replacement = state.body("CopyP").unwrap();
+    assert_ne!(replacement.id, old_ids[0]);
+    let bounds = replacement.body.exact_bounds().unwrap();
+    assert_eq!((bounds.min, bounds.max), (Vec3::new(25.0, 50.0, 0.0), Vec3::new(35.0, 60.0, 10.0)));
+    assert!(rel(replacement.body.volume_at(1e-8).unwrap(), 1000.0) < 1e-9);
+    assert_eq!(state.bodies.len(), 3, "only the two seeds and the replacement copy remain");
+    for old in old_ids {
+        assert!(state.body_by_id(old).is_none(), "old output must be absent: {old:?}");
+    }
+    for (feature, alias) in [(downstream, "CopyP"), (mirror_id, "CopyP (2)")] {
+        let error = s.model.result(feature).unwrap().error.as_deref().unwrap();
+        assert!(error.contains(alias) && (error.contains("missing") || error.contains("unknown body")), "{error}");
+        assert!(state.bodies.iter().all(|body| body.feature != feature), "a missing source must not produce substituted geometry");
+    }
+    assert_eq!(s.doc.feature_body_ids[&downstream], downstream_refs);
     assert_eq!(s.doc.body_material("CopyP"), "Aluminum");
-    assert_eq!(s.doc.body_material("CopyP (2)"), "Aluminum");
-    assert_eq!(s.doc.body_material(&mirrored_q), "Aluminum");
+    let replacement_id = replacement.id;
+    let failed_geometry = geometry(&s);
+
+    // Explicitly selecting the reused alias is a deliberate repair in either edit API.
+    // Its copies are new identities; the old third copy's Brass must remain archived.
+    for (command, params) in [
+        ("timeline.edit", json!({"feature": downstream, "set": {"bodies": ["CopyP"]}})),
+        (
+            "timeline.redefine",
+            json!({
+                "feature": downstream,
+                "command": "solid.pattern.rectangular",
+                "params": {"bodies": ["CopyP"], "dir1": [0, 0, 1], "count1": 3, "spacing1": 25}
+            }),
+        ),
+    ] {
+        run(&mut s, command, params);
+        assert_eq!(s.doc.feature_body_ids[&downstream]["CopyP"].id, replacement_id);
+        assert!(s.model.result(downstream).unwrap().error.is_none(), "{command}");
+        let state = s.model.state();
+        assert_eq!(state.bodies.len(), 5, "the unrepaired mirror remains unavailable");
+        let copies: Vec<_> = state.bodies.iter().filter(|body| body.feature == downstream).collect();
+        assert_eq!(copies.len(), 2);
+        for (copy, z) in copies.iter().zip([25.0, 50.0]) {
+            assert!(!old_ids.contains(&copy.id));
+            assert_eq!(s.doc.body_material(&copy.name), "Aluminum");
+            let bounds = copy.body.exact_bounds().unwrap();
+            assert_eq!((bounds.min, bounds.max), (Vec3::new(25.0, 50.0, z), Vec3::new(35.0, 60.0, z + 10.0)));
+            assert!(rel(copy.body.volume_at(1e-8).unwrap(), 1000.0) < 1e-9);
+        }
+        assert!(s.model.result(mirror_id).unwrap().error.is_some());
+        assert!(state.bodies.iter().all(|body| body.feature != mirror_id));
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc.feature_body_ids[&downstream], downstream_refs);
+        assert!(s.model.result(downstream).unwrap().error.is_some());
+        assert_eq!(geometry(&s), failed_geometry, "Undo restores the missing reference rather than keeping its replacement geometry");
+    }
+
+    // Restoring the original seed restores its output identities and their archived override.
+    run(&mut s, "timeline.edit", json!({"feature": pat_p, "set": {"bodies": ["SteelSeed"], "body_names": ["CopyP"]}}));
+    assert_eq!(old_ids, ["CopyP", "CopyP (2)", "CopyP (3)"].map(|name| s.model.state().body(name).unwrap().id));
+    assert_eq!(geometry(&s), before, "returning to the original source restores the exact bodies");
+    assert!(s.model.results.iter().all(|result| result.error.is_none()));
     assert_eq!(s.doc.body_material("CopyP (3)"), "Brass");
+    for name in ["CopyP", "CopyP (2)", mirrored_q.as_str()] {
+        assert_eq!(s.doc.body_material(name), "Steel");
+    }
 }
 
 #[test]
@@ -8895,6 +9094,144 @@ fn a_box_and_its_pattern(s: &mut Session) {
 }
 
 #[test]
+fn pattern_body_ids_keep_their_automatic_labels_through_rename_rollback_and_reopen() {
+    for (command, params, before_pattern) in [
+        ("solid.pattern.circular", json!({"bodies":["A"],"axis":"Z","count":4}), 1),
+        ("solid.pattern.rectangular", json!({"bodies":["A"],"dir1":[1,0,0],"spacing1":12,"count1":4}), 1),
+        ("solid.pattern.path", json!({"bodies":["A"],"path_sketch":"Path","path":["l1"],"spacing":12,"count":4}), 2),
+    ] {
+        for rollback in [false, true] {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"length":4,"width":4,"height":4,"corner":[12,0,0],"body_name":"A"}));
+            if before_pattern == 2 {
+                run(&mut s, "sketch.create", json!({"plane":"XY","name":"Path"}));
+                run(&mut s, "sketch.line", json!({"points":[[12,0],[60,0]]}));
+                run(&mut s, "sketch.finish", json!({}));
+            }
+            run(&mut s, command, params.clone());
+            let identities = |s: &Session| s.model.state().bodies.iter().map(|body| body.id).collect::<Vec<_>>();
+            let labels =
+                |s: &Session| s.doc.unique_body_labels(&s.model.state().bodies).into_iter().map(|label| label.into_owned()).collect::<Vec<_>>();
+            let ids = identities(&s);
+            assert_eq!(ids.len(), 4, "{command}");
+            run(&mut s, "body.rename", json!({"body_id":ids[2],"name":"Rezerves detaļa"}));
+            run(&mut s, "solid.move", json!({"bodies":["A (2)"],"translate":[0,0,8]}));
+            if rollback {
+                run(&mut s, "timeline.rollback", json!({"position":before_pattern}));
+            }
+            run(&mut s, "body.rename", json!({"body_id":ids[0],"name":"Fasāde [🌿]"}));
+            run(&mut s, "edit.undo", json!({}));
+            assert_eq!(labels(&s)[0], "A");
+            run(&mut s, "edit.redo", json!({}));
+            if rollback {
+                run(&mut s, "timeline.rollback", json!({"position":"end"}));
+            }
+            let expected = ["Fasāde [🌿]", "Fasāde [🌿] (2)", "Rezerves detaļa", "Fasāde [🌿] (4)"];
+            assert_eq!(labels(&s), expected, "{command}, rollback={rollback}");
+            assert_eq!(identities(&s), ids);
+            assert!(s.model.results.iter().all(|result| result.error.is_none()));
+            let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+            assert_eq!(identities(&reopened), ids);
+            assert_eq!(labels(&reopened), expected);
+        }
+    }
+}
+
+#[test]
+fn pattern_copy_ids_follow_sources_across_reordering_and_reopen() {
+    let mut s = Session::default();
+    for (name, y) in [("A", 0), ("B", 40)] {
+        run(&mut s, "solid.box", json!({"length":4,"width":4,"height":4,"corner":[0,y,0],"body_name":name}));
+    }
+    let pattern =
+        run(&mut s, "solid.pattern.rectangular", json!({"bodies":["A","B"],"dir1":[1,0,0],"spacing1":12,"count1":2}))["feature"].as_u64().unwrap();
+    let ids_by_y = |s: &Session| {
+        let state = s.model.state();
+        let mut copies: Vec<_> =
+            state.bodies.iter().filter(|body| body.id.feature == pattern).map(|body| (body.body.exact_bounds().unwrap().min.y, body.id)).collect();
+        copies.sort_by(|a, b| a.0.total_cmp(&b.0));
+        copies.into_iter().map(|(_, id)| id).collect::<Vec<_>>()
+    };
+    let original = ids_by_y(&s);
+    assert_eq!(original.len(), 2);
+    assert_eq!(original[0].output, 0);
+    assert_eq!(original[1].output, 1 << 32);
+    let before = s.model.state();
+    let alias = before.body_by_id(original[0]).unwrap().name.clone();
+    let other_alias = before.body_by_id(original[1]).unwrap().name.clone();
+    run(&mut s, "material.assign", json!({"bodies":[alias],"material":"Brass"}));
+    run(&mut s, "appearance.assign", json!({"bodies":[alias],"color":[121,34,81]}));
+    run(&mut s, "body.rename", json!({"body_id": original[0], "name":"Manuāla kopija"}));
+    let assert_override = |s: &Session| {
+        let state = s.model.state();
+        let copy = state.body_by_id(original[0]).unwrap();
+        assert_eq!(s.doc.body_label(copy), "Manuāla kopija");
+        assert_eq!(s.doc.materials.get(&copy.name).map(String::as_str), Some("Brass"));
+        assert!(s.doc.appearances.bodies.contains_key(&copy.name));
+        let other = state.body_by_id(original[1]).unwrap();
+        assert!(!s.doc.materials.contains_key(&other.name));
+        assert!(!s.doc.appearances.bodies.contains_key(&other.name));
+    };
+    assert_override(&s);
+
+    run(&mut s, "timeline.edit", json!({"feature":pattern,"set":{"bodies":["B","A"],"body_names":[alias,other_alias]}}));
+    assert_eq!(ids_by_y(&s), original);
+    assert_eq!(s.model.state().body_by_id(original[0]).unwrap().name, other_alias);
+    assert_override(&s);
+    let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    assert_eq!(ids_by_y(&reopened), original);
+    assert_override(&reopened);
+
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(ids_by_y(&s), original);
+    assert_override(&s);
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(ids_by_y(&s), original);
+    assert_override(&s);
+    run(
+        &mut s,
+        "timeline.redefine",
+        json!({
+            "feature":pattern,
+            "command":"solid.pattern.rectangular",
+            "params":{"bodies":["A","B"],"dir1":[1,0,0],"spacing1":12,"count1":2,"body_names":[alias,other_alias]}
+        }),
+    );
+    assert_eq!(ids_by_y(&s), original);
+    assert_override(&s);
+    let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    assert_eq!(ids_by_y(&reopened), original);
+    assert_override(&reopened);
+}
+
+#[test]
+fn a_pattern_name_template_is_independent_of_the_source_display_name() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":4,"width":4,"height":4,"body_name":"Seed"}));
+    run(&mut s, "solid.pattern.rectangular", json!({"bodies":["Seed"],"dir1":[1,0,0],"spacing1":12,"count1":3,"body_name_template":"Panel {i}"}));
+    let seed = s.model.state().body("Seed").unwrap().id;
+    run(&mut s, "body.rename", json!({"body_id":seed,"name":"Fasāde"}));
+    assert_eq!(s.doc.unique_body_labels(&s.model.state().bodies), ["Fasāde", "Panel 1", "Panel 2"]);
+}
+
+#[test]
+fn feature_pattern_body_ids_keep_automatic_labels_from_the_source() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":4,"width":4,"height":4,"body_name":"Seed","name":"Seed Feature"}));
+    run(&mut s, "solid.pattern.rectangular", json!({"features":["Seed Feature"],"dir1":[1,0,0],"spacing1":12,"count1":3}));
+    let state = s.model.state();
+    assert_eq!(s.doc.unique_body_labels(&state.bodies), ["Seed", "Seed (2)", "Seed (3)"]);
+    let ids: Vec<_> = state.bodies.iter().map(|body| body.id).collect();
+    run(&mut s, "body.rename", json!({"body_id":ids[0],"name":"Atkārtota detaļa"}));
+    let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    for session in [s, reopened] {
+        let state = session.model.state();
+        assert_eq!(state.bodies.iter().map(|body| body.id).collect::<Vec<_>>(), ids);
+        assert_eq!(session.doc.unique_body_labels(&state.bodies), ["Atkārtota detaļa", "Atkārtota detaļa (2)", "Atkārtota detaļa (3)"]);
+    }
+}
+
+#[test]
 fn a_pattern_keeps_the_copies_a_later_feature_names() {
     let mut s = Session::default();
     a_box_and_its_pattern(&mut s);
@@ -8940,10 +9277,10 @@ fn a_renamed_pattern_copy_keeps_what_the_design_holds_under_its_name() {
     assert_eq!(run(&mut s, "plastic.rules", json!({}))["assigned"], json!({"X (3)": "Housing"}));
 }
 
-/// Renaming or deleting an input body of a multi-body pattern (with no placement) must fail the
-/// pattern with an unknown-body error instead of silently skipping the missing entries.
+/// Pattern inputs follow body identity through alias changes; deleting an input still reports
+/// an unknown-body error instead of silently skipping the missing entry.
 #[test]
-fn pattern_reports_error_when_input_body_is_renamed_or_deleted() {
+fn pattern_keeps_renamed_input_ids_and_reports_deleted_inputs() {
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"corner": [10, -5, 0], "length": 10, "width": 10, "height": 10, "body_name": "Bracket"}));
     let p1 = run(
@@ -8970,25 +9307,36 @@ fn pattern_reports_error_when_input_body_is_renamed_or_deleted() {
 
     assert!(s.model.result(p2).unwrap().error.is_none());
     assert!(s.model.result(p3).unwrap().error.is_none());
+    let geometry = |s: &Session| {
+        s.model
+            .state()
+            .bodies
+            .iter()
+            .map(|body| {
+                let bounds = body.body.exact_bounds().unwrap();
+                (body.id, (bounds.min, bounds.max, body.body.volume_at(1e-8).unwrap()))
+            })
+            .collect::<BTreeMap<_, _>>()
+    };
+    let before = geometry(&s);
+    assert_eq!(before.len(), 8);
+    let input_ids = ["Bracket (2)", "Bracket (3)"].map(|name| s.model.state().body(name).unwrap().id);
 
-    // Rename P1's copies so Bracket (2) and Bracket (3) no longer exist.
+    // The compatibility aliases change, while downstream references retain the same bodies.
     run(&mut s, "timeline.edit", json!({"feature": p1, "set": {"body_names": ["Renamed_1", "Renamed_2"]}}));
     let computed = run(&mut s, "timeline.compute_all", json!({}));
-    assert_eq!(computed["errors"].as_u64(), Some(2), "{computed}");
-
-    let err_p2 = s.model.result(p2).and_then(|r| r.error.as_deref()).unwrap_or("");
-    assert!(
-        err_p2.contains("unknown body `Bracket (2)`") && err_p2.contains("2 missing") && err_p2.contains("`Bracket (3)`"),
-        "expected missing-bodies error on CircPat, got: {err_p2:?}"
-    );
-    let err_p3 = s.model.result(p3).and_then(|r| r.error.as_deref()).unwrap_or("");
-    assert!(err_p3.contains("unknown body `Bracket (2)`"), "expected unknown-body error on StackPat, got: {err_p3:?}");
+    assert_eq!(computed["errors"].as_u64(), Some(0), "{computed}");
+    assert_eq!(input_ids, ["Renamed_1", "Renamed_2"].map(|name| s.model.state().body(name).unwrap().id));
+    assert_eq!(geometry(&s), before, "alias changes preserve every seed and downstream copy's identity, bounds, and volume");
+    for id in [p2, p3] {
+        assert!(s.model.result(id).unwrap().error.is_none());
+    }
 
     let inspected = run(&mut s, "document.inspect", json!({"bodies": false, "sketches": false}));
     let timeline = inspected["timeline"].as_array().unwrap();
     for name in ["CircPat", "StackPat"] {
         let row = timeline.iter().find(|r| r["name"] == name).unwrap();
-        assert!(row["error"].as_str().is_some_and(|e| e.contains("unknown body")), "{name}: {row}");
+        assert!(row["error"].is_null(), "{name}: {row}");
     }
 
     // Deleting one seed body of a two-body pattern also fails the pattern cleanly.
@@ -9265,7 +9613,7 @@ fn body_patterns_and_mirror_follow_seed_appearance_and_material_changes() {
 }
 
 #[test]
-fn timeline_redefine_on_body_pattern_updates_reseeded_copies_and_downstream_chain() {
+fn timeline_redefine_reseeds_a_pattern_without_retargeting_downstream_body_ids() {
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 0], "operation": "new", "body_name": "SeedA"}));
     run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 50, 0], "operation": "new", "body_name": "SeedB"}));
@@ -9314,9 +9662,23 @@ fn timeline_redefine_on_body_pattern_updates_reseeded_copies_and_downstream_chai
     assert_eq!(s.doc.appearances.bodies.get(&nested_copy), None, "downstream copy stays cleared");
     assert_eq!(s.doc.body_material(&extra_copy), "Steel", "new copy inherits SeedA material");
     assert_eq!(s.doc.appearances.bodies.get(&extra_copy), Some(&red), "new copy inherits SeedA appearance");
+    let old_ids = ["CopyA", nested_copy.as_str()].map(|name| s.model.state().body(name).unwrap().id);
+    let geometry = |s: &Session| {
+        s.model
+            .state()
+            .bodies
+            .iter()
+            .map(|body| {
+                let bounds = body.body.exact_bounds().unwrap();
+                (body.id, (bounds.min, bounds.max, body.body.volume_at(1e-8).unwrap()))
+            })
+            .collect::<BTreeMap<_, _>>()
+    };
+    let before = geometry(&s);
+    let nested_refs = s.doc.feature_body_ids[&nested_id].clone();
 
-    // Re-seeding the pattern via timeline.redefine (the UI Edit Feature path) clears CopyA's stale
-    // material override and propagates SeedB's appearance and material to CopyA and its nested copy.
+    // Reseeding creates a fresh body that takes SeedB's properties. Its reused alias must not
+    // redirect the nested feature's saved reference to the old Copper body.
     run(
         &mut s,
         "timeline.redefine",
@@ -9326,10 +9688,40 @@ fn timeline_redefine_on_body_pattern_updates_reseeded_copies_and_downstream_chai
             "params": {"bodies": ["SeedB"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 25, "body_names": ["CopyA"]}
         }),
     );
+    let state = s.model.state();
+    let replacement = state.body("CopyA").unwrap();
+    assert_ne!(replacement.id, old_ids[0]);
+    let bounds = replacement.body.exact_bounds().unwrap();
+    assert_eq!((bounds.min, bounds.max), (Vec3::new(25.0, 50.0, 0.0), Vec3::new(35.0, 60.0, 10.0)));
+    assert!(rel(replacement.body.volume_at(1e-8).unwrap(), 1000.0) < 1e-9);
+    assert_eq!(state.bodies.len(), 3);
+    for old in old_ids {
+        assert!(state.body_by_id(old).is_none(), "the previous identity is absent: {old:?}");
+    }
+    assert!(state.bodies.iter().all(|body| body.feature != nested_id));
+    let error = s.model.result(nested_id).unwrap().error.as_deref().unwrap();
+    assert!(error.contains("CopyA") && error.contains("missing") && error.contains("reselect"), "{error}");
+    assert_eq!(s.doc.feature_body_ids[&nested_id], nested_refs);
     assert_eq!(s.doc.body_material("CopyA"), "Aluminum");
-    assert_eq!(s.doc.body_material(&nested_copy), "Aluminum");
     assert_eq!(s.doc.appearances.bodies.get("CopyA"), Some(&blue));
-    assert_eq!(s.doc.appearances.bodies.get(&nested_copy), Some(&blue));
+
+    // The original seed restores its identities, geometry, explicit Copper, and explicit clear.
+    run(
+        &mut s,
+        "timeline.redefine",
+        json!({
+            "feature": pat_id,
+            "command": "solid.pattern.rectangular",
+            "params": {"bodies": ["SeedA"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 30, "body_names": ["CopyA"]}
+        }),
+    );
+    assert_eq!(old_ids, ["CopyA", nested_copy.as_str()].map(|name| s.model.state().body(name).unwrap().id));
+    assert_eq!(geometry(&s), before);
+    assert!(s.model.results.iter().all(|result| result.error.is_none()));
+    for name in ["CopyA", nested_copy.as_str()] {
+        assert_eq!(s.doc.body_material(name), "Copper");
+        assert_eq!(s.doc.appearances.bodies.get(name), None, "the restored identity keeps its explicit clear");
+    }
 }
 
 /// A pattern count that works out to less than one is refused with its range, not accepted.
@@ -11478,7 +11870,8 @@ mod combine_placement_reads {
 
     #[test]
     fn separations_refusals_and_unknown_names_answer_as_before() {
-        let names: Vec<String> = combine_frames(&design(3)).into_iter().map(|f| f.0).collect();
+        let frames = combine_frames(&design(3));
+        let names: Vec<String> = frames.iter().map(|f| f.0.clone()).collect();
         let placed =
             |stem: &str, k: usize| names.iter().filter(|n| n.starts_with(stem)).nth(k).cloned().unwrap_or_else(|| panic!("{stem} {k}: {names:?}"));
         let (cube2, cube3, leaf2) = (placed("Cube (", 0), placed("Cube (", 1), placed("Leaf", 1));
@@ -11506,6 +11899,16 @@ mod combine_placement_reads {
         }
         let (mut separated, mut refused) = (0, 0);
         for (case, (target, tools, keep_tools, join)) in cases.iter().enumerate() {
+            // The old implementation reused aliases after removing an occurrence. Different picks
+            // on that occurrence now follow the same copy, covered by the exact join regression.
+            let paths: Vec<&[u64]> = std::iter::once(target)
+                .chain(tools)
+                .filter_map(|name| frames.iter().find(|f| f.0 == *name).map(|f| f.3.as_slice()))
+                .filter(|path| !path.is_empty())
+                .collect();
+            if paths.iter().enumerate().any(|(i, path)| paths[..i].iter().any(|other| path.starts_with(other) || other.starts_with(path))) {
+                continue;
+            }
             let (old, new) = (call(3, true, target, tools, *keep_tools, *join), call(3, false, target, tools, *keep_tools, *join));
             assert_eq!((&old.0, &old.1, &old.2), (&new.0, &new.1, &new.2), "case {case}: {target} {tools:?} keep {keep_tools} join {join}");
             separated += usize::from(old.0.as_ref().is_ok_and(|r| !r.2.is_empty()));
@@ -11829,11 +12232,9 @@ fn copies_of_an_offset_face_on_one_body_keep_the_pieces_of_split_faces_apart() {
 #[test]
 fn offset_face_copies_on_split_sides_saved_by_0_61_0_say_they_came_out_differently() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/offset-face-copies-split-sides-0.61.0.sc");
-    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
-    run(&mut opened, "doc.open", json!({"path": path}));
-    let (saved, _) = closed_body(&opened, "Block");
+    let (mut opened, preview, said) = open_legacy_pattern_fixture(&path);
+    let (saved, _) = closed_body(&preview, "Block");
     assert!(rel(saved, 17225.0) < 1e-9, "shown as 0.61.0 saved it at first: {saved}");
-    let said = opened.settle_recheck(true).join(" ");
     assert!(said.contains("Block came out differently") && said.contains("16820.000 mm³ rebuilt"), "{said}");
     assert!(rel(closed_body(&opened, "Block").0, 17225.0) < 1e-9, "kept as saved");
     run(&mut opened, "edit.undo", json!({}));
@@ -11850,11 +12251,9 @@ fn offset_face_copies_on_split_sides_saved_by_0_61_0_say_they_came_out_different
 #[test]
 fn delete_face_copies_on_split_sides_saved_by_0_63_0_say_they_came_out_differently() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/delete-face-copies-split-sides-0.63.0.sc");
-    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
-    run(&mut opened, "doc.open", json!({"path": path}));
-    let (saved, faces) = area_and_faces(&opened, "Block");
+    let (mut opened, preview, said) = open_legacy_pattern_fixture(&path);
+    let (saved, faces) = area_and_faces(&preview, "Block");
     assert!(rel(saved, 3600.0) < 1e-9 && faces == 4, "shown as 0.63.0 saved it at first: {saved} in {faces} faces");
-    let said = opened.settle_recheck(true).join(" ");
     assert!(said.contains("Block came out differently"), "{said}");
     let (kept, faces) = area_and_faces(&opened, "Block");
     assert!(rel(kept, 3600.0) < 1e-9 && faces == 4, "kept as saved: {kept} in {faces} faces");

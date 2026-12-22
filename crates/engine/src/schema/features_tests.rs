@@ -555,6 +555,9 @@ fn combine_check_takes_what_the_schema_allows() {
     let schema = schema.as_value();
     for (p, takes) in [
         (json!({"target": "A", "tools": ["B"]}), true),
+        (json!({"target": {"feature": 1, "output": 0}, "tools": [{"feature": 2, "output": 0}]}), true),
+        (json!({"target": {"feature": 1}, "tools": ["B"]}), false),
+        (json!({"target": "A", "tools": [{"feature": 2, "output": -1}]}), false),
         (json!({"target": "A", "tools": "B", "operation": "cut", "keep_tools": true}), true),
         (
             json!({"target": "A", "tools": ["B", "C"], "operation": "intersection", "touching": "one_body", "new_component": true, "component_name": "Merged", "name": "C1", "body_name": "X"}),

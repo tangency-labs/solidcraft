@@ -106,10 +106,16 @@ fn picked_references_place_the_tool() {
     let cmds = apply_commands(&app, app.dialog.as_ref().unwrap()).unwrap();
     let (id, p) = cmds.last().unwrap();
     assert_eq!(id, "solid.combine");
+    let target = app.session.body_id_for_selection("Plate").unwrap();
+    let tool = app.session.body_id_for_selection("Pin").unwrap();
+    assert_eq!(p["target"], json!(target));
+    assert_eq!(p["tools"], json!([tool]));
     let rules = p["placement"].as_array().unwrap();
     assert_eq!(rules.len(), 2, "{p}");
     assert_eq!(rules[1]["type"], "concentric", "{p}");
     app.run(id, p.clone()).unwrap();
+    let feature = app.session.doc.features.last().unwrap().id;
+    assert_eq!(app.session.doc.combine_body_ids[&feature], solidcraft_engine::doc::CombineBodyIds { target, tools: vec![tool] });
     let want = 60000.0 - std::f64::consts::PI * 25.0 * 10.0;
     assert!((plate_volume(&app) - want).abs() < 1e-6 * want, "{} vs {want}", plate_volume(&app));
 }
@@ -147,6 +153,41 @@ fn a_placed_combine_opens_with_its_rules() {
 
 /// More than one tool: Place can't be ticked on, the section says why, and a form left ticked is
 /// refused at OK. Ticked with nothing added or picked, OK asks for a rule.
+#[test]
+fn editing_a_typed_combine_requires_reselection_when_a_body_id_is_missing() {
+    let mut app = plate_and_pin();
+    for (name, x) in [("First", 10), ("Second", 50)] {
+        app.run("solid.cylinder", json!({"base":[x,30,-1],"radius":2,"height":12,"body_name":name})).unwrap();
+    }
+    let target = app.session.body_id_for_selection("Plate").unwrap();
+    let first = app.session.body_id_for_selection("First").unwrap();
+    let second = app.session.body_id_for_selection("Second").unwrap();
+    let made = app.run("solid.combine", json!({"target":target,"tools":[first,second],"operation":"cut","keep_tools":true})).unwrap();
+    let feature = made["feature"].as_u64().unwrap();
+
+    // Both old names still exist even though one of the saved tool IDs is stale.
+    app.session.doc_mut().combine_body_ids.get_mut(&feature).unwrap().tools[0].output = u64::MAX;
+    let mut edit = crate::dialogs::for_feature(&app, feature, None).unwrap();
+    assert_eq!(edit.inputs[0].items, vec![Sel::Body { name: "Plate".into() }]);
+    assert!(edit.inputs[1].items.is_empty(), "the stale tool must neither be restored by name nor silently dropped");
+    assert_eq!(apply_commands(&app, &edit).unwrap_err(), "select tool bodies first");
+    edit.active = 1;
+    for name in ["First", "Second"] {
+        edit.pick(&app.session, Sel::Body { name: name.into() });
+    }
+    let (cmd, params) = apply_commands(&app, &edit).unwrap().pop().unwrap();
+    assert_eq!(cmd, "timeline.redefine");
+    assert_eq!(params["params"]["tools"], json!([first, second]));
+
+    let binding = app.session.doc_mut().combine_body_ids.get_mut(&feature).unwrap();
+    binding.tools[0] = first;
+    binding.target.output = u64::MAX;
+    let edit = crate::dialogs::for_feature(&app, feature, None).unwrap();
+    assert!(edit.inputs[0].items.is_empty(), "the stale target must be selected by hand");
+    assert_eq!(edit.inputs[1].items.len(), 2);
+    assert_eq!(apply_commands(&app, &edit).unwrap_err(), "select the target body first");
+}
+
 #[test]
 fn placement_needs_one_tool_and_a_rule() {
     let mut app = plate_and_pin();

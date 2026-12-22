@@ -644,12 +644,37 @@ impl crate::Feature {
                     checked_plane(&joint.plane, 0)?;
                 }
             }
-            K::Split { plane, plane_trim, .. } => {
+            K::Split { plane, plane_trim, body_id, .. } => {
                 checked_plane(plane, 0)?;
                 if let Some(trim) = plane_trim {
                     for plane in &trim.planes {
                         checked_plane(plane, 0)?;
                     }
+                }
+                let keep_external = match placements {
+                    PlacementRemap::InPlace => true,
+                    PlacementRemap::Clone(placements) => placements.is_some_and(|p| p.same_document),
+                };
+                if !keep_external {
+                    // Frozen faces are resolved by remap_plane. Construction features
+                    // must still belong to the copied history.
+                    for plane in std::iter::once(plane).chain(plane_trim.iter().flat_map(|trim| &trim.planes)) {
+                        let mut missing = false;
+                        plane.clone().walk_refs_mut(&mut |reference| match reference {
+                            Ref::Feature(id) if !ids.contains_key(&id.0) => missing = true,
+                            Ref::Sketch(id) if !ids.contains_key(&id.0) => missing = true,
+                            _ => {}
+                        });
+                        if missing {
+                            return Err(outside_copy());
+                        }
+                    }
+                }
+                if let Some(id) = body_id
+                    && !keep_external
+                    && !ids.contains_key(&id.feature)
+                {
+                    return Err(crate::DocError::Invalid("the split target is outside the copied geometry".into()));
                 }
             }
             K::FramePlate { plane, .. }
@@ -1032,6 +1057,63 @@ fn checked_link(source: &solidcraft_sketch::LinkSource, depth: usize) -> crate::
 #[cfg(test)]
 mod clone_tests {
     use super::*;
+
+    #[test]
+    fn copying_a_plane_trim_remaps_its_typed_target_and_every_plane() {
+        let mut doc = crate::Document::new("Trim copy");
+        let kind = FeatureKind::Split {
+            body: "Source".into(),
+            body_id: Some(crate::BodyId { feature: 3, output: 42 }),
+            plane: PlaneRef::Origin { name: "XY".into() },
+            keep_name_at: None,
+            plane_trim: Some(crate::PlaneTrim {
+                planes: vec![
+                    PlaneRef::Construction { feature: crate::FeatureId(7), placement: None },
+                    PlaneRef::Construction { feature: crate::FeatureId(9), placement: None },
+                ],
+                keep_piece: Some(crate::PlaneTrimPiece { sides: vec![true, false], at: None }),
+            }),
+            tool: None,
+            tool_plane: false,
+            tool_sheet: Default::default(),
+            tool_faces: Vec::new(),
+            tool_bodies: Vec::new(),
+            tool_body_features: Vec::new(),
+            sketch: None,
+            line: None,
+            curves: Vec::new(),
+            extend: true,
+            whole_curves: false,
+        };
+        let split = doc.add_feature(kind, None).unwrap();
+        let before = doc.feature(split).unwrap();
+        let ids = BTreeMap::from([(3, 13), (7, 17), (9, 19)]);
+        let bodies = BTreeMap::from([("Source".into(), "Copy".into())]);
+        let mut copied = before.clone();
+        copied.remap_clone(&ids, &BTreeMap::new(), &bodies, &BTreeMap::new(), None).unwrap();
+        let FeatureKind::Split { body, body_id, plane_trim: Some(trim), .. } = &copied.kind else { panic!("expected a plane trim") };
+        assert_eq!(body.as_ref(), "Copy");
+        assert_eq!(*body_id, Some(crate::BodyId { feature: 13, output: 42 }));
+        assert_eq!(
+            trim.planes,
+            [
+                PlaneRef::Construction { feature: crate::FeatureId(17), placement: None },
+                PlaneRef::Construction { feature: crate::FeatureId(19), placement: None },
+            ]
+        );
+        assert_eq!(trim.keep_piece, Some(crate::PlaneTrimPiece { sides: vec![true, false], at: None }));
+        // A body alias cannot authorize an uncopied definition in another design.
+        let mut external_target = before.clone();
+        let refused =
+            external_target.remap_clone(&BTreeMap::from([(7, 17), (9, 19)]), &BTreeMap::new(), &bodies, &BTreeMap::new(), None).unwrap_err();
+        assert!(refused.to_string().contains("split target is outside the copied geometry"));
+        // A typed target inside the copy cannot authorize an uncopied trimming plane either.
+        let mut external_plane = before.clone();
+        assert!(external_plane.remap_clone(&BTreeMap::from([(3, 13), (7, 17)]), &BTreeMap::new(), &bodies, &BTreeMap::new(), None).is_err());
+        let mut in_place = before.clone();
+        in_place.remap_references_in_place(&BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new()).unwrap();
+        assert_eq!(in_place.kind, before.kind, "in-place edits retain external definitions and planes");
+    }
 
     #[test]
     fn remapping_in_place_keeps_mirror_datum_and_distinguishes_body_and_feature_sources() {

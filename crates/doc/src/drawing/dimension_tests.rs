@@ -21,6 +21,7 @@ const FEATURE: u64 = 7;
 
 fn body_corner(edges: &[&str]) -> BodyPoint {
     BodyPoint {
+        identity: None,
         body: BODY.into(),
         origin_feature: FEATURE,
         edges: edges.iter().map(|e| e.to_string()).collect(),
@@ -37,7 +38,7 @@ fn corner(edges: &[&str]) -> ModelPoint {
 }
 
 fn edge(name: &str) -> ModelEdge {
-    ModelEdge { body: BODY.into(), origin_feature: FEATURE, name: name.into(), path: Vec::new() }
+    ModelEdge { identity: None, body: BODY.into(), origin_feature: FEATURE, name: name.into(), path: Vec::new() }
 }
 
 /// A drawing of one design on one A3 sheet, its front view at 1:2 at (150, 150), and on the view a
@@ -719,7 +720,7 @@ fn an_ordinate_set_saves_its_origin_and_targets_and_keeps_its_rules() {
 /// A cylinder, a sphere or a cone dimension saves its face by name, and the face keeps a reference's rules.
 #[test]
 fn a_cylinder_sphere_or_cone_dimension_saves_its_face() {
-    let face = ModelFace { body: BODY.into(), origin_feature: FEATURE, name: "F4:boss".into(), path: vec![3] };
+    let face = ModelFace { identity: None, body: BODY.into(), origin_feature: FEATURE, name: "F4:boss".into(), path: vec![3] };
     let kinds = [
         ("cylinder", DimensionKind::Cylinder { face: face.clone() }),
         ("sphere", DimensionKind::Sphere { face: face.clone() }),
@@ -885,7 +886,7 @@ fn a_length_that_reads_zero_has_no_sign() {
 fn a_silhouettes_dimension_saves_each_face_and_side() {
     let (mut d, _) = measured();
     let (view, id) = (d.views[0].id, d.allocate_id(&mut IdSource::seeded(SEED + 1)).unwrap());
-    let face = |name: &str| ModelFace { body: BODY.into(), origin_feature: FEATURE, name: name.into(), path: Vec::new() };
+    let face = |name: &str| ModelFace { identity: None, body: BODY.into(), origin_feature: FEATURE, name: name.into(), path: Vec::new() };
     let (a, b) = (Silhouette { face: face("F4:boss"), side: SilhouetteSide::Near }, Silhouette { face: face("F5:pin"), side: SilhouetteSide::Far });
     let kind = DimensionKind::Silhouettes { a, b, direction: LinearDirection::Vertical };
     d.add_dimensions([Arc::new(Dimension {
@@ -1251,7 +1252,7 @@ fn dimension_frames() -> [Mat; 2] {
 fn dimension_face(body: &ModelBody, index: usize) -> ModelFace {
     // Model dimensions already have a saved face name when they reach the measurement code.
     let name = face_names(body)[index].clone();
-    ModelFace { body: body.name.clone(), origin_feature: body.feature, name, path: Vec::new() }
+    ModelFace { identity: None, body: body.name.clone(), origin_feature: body.feature, name, path: Vec::new() }
 }
 
 fn dimension_points(found: &Found, value: f64, expected: &[Vec3]) {
@@ -1792,9 +1793,9 @@ fn a_set_aside_dimension_the_extension_step_marked_reads_back_the_same() {
 fn a_line_intersection_point_saves_validates_and_exposes_both_references() {
     let (mut d, _) = measured();
     let (view, id) = (d.views[0].id, d.allocate_id(&mut IdSource::seeded(SEED + 2)).unwrap());
-    let face_a = ModelFace { body: "Pipe1".into(), origin_feature: 2, name: "F2:side".into(), path: vec![10] };
-    let face_b = ModelFace { body: "Pipe2".into(), origin_feature: 3, name: "F3:side".into(), path: vec![11] };
-    let edge_c = ModelEdge { body: "Plate".into(), origin_feature: 4, name: "F4:top|F4:front".into(), path: vec![12] };
+    let face_a = ModelFace { identity: None, body: "Pipe1".into(), origin_feature: 2, name: "F2:side".into(), path: vec![10] };
+    let face_b = ModelFace { identity: None, body: "Pipe2".into(), origin_feature: 3, name: "F3:side".into(), path: vec![11] };
+    let edge_c = ModelEdge { identity: None, body: "Plate".into(), origin_feature: 4, name: "F4:top|F4:front".into(), path: vec![12] };
     let p_a = ModelPoint::intersection(ModelLine::Axis(face_a.clone()), ModelLine::Axis(face_b.clone()));
     let p_b = ModelPoint::intersection(ModelLine::Axis(face_b.clone()), ModelLine::Edge(edge_c.clone()));
     let kind = DimensionKind::Linear { a: p_a, b: p_b, direction: LinearDirection::Aligned, reading: Reading::Projected };
@@ -1878,6 +1879,12 @@ fn an_angles_line_saves_an_edge_bare_and_an_axis_by_its_face() {
     extra["side"] = json!("near");
     assert!(serde_json::from_value::<AngleArm>(extra).is_err());
     assert!(serde_json::from_value::<AngleArm>(json!({"edge": edge})).is_err());
-    let long = ModelFace { body: "B".into(), origin_feature: 1, name: "F".repeat(MAX_REFERENCE_NAME_BYTES + 1), path: Vec::new() };
+    let long = ModelFace {
+        identity: Default::default(),
+        body: "B".into(),
+        origin_feature: 1,
+        name: "F".repeat(MAX_REFERENCE_NAME_BYTES + 1),
+        path: Vec::new(),
+    };
     assert!(check_arm(&AngleArm::axis(long)).is_err());
 }

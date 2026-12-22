@@ -1007,17 +1007,24 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
             None => total,
         };
         let page = &world.bodies[start..end];
-        // Sheet perforations belong to the definition and are placed by measure_sheet.
-        let definitions = s.model.state();
-        // Only bodies given in full are measured; names alone never need their geometry measured.
-        let with_measure = bool_(p, "measure").unwrap_or(false) && bodies_detail == BodiesDetail::Full;
-        let mut measured =
-            if with_measure { solidcraft_kernel::map_on_threads(page, 16, |b| measure_sheet(b, Some(&definitions))) } else { Vec::new() }.into_iter();
         let list = match bodies_detail {
             BodiesDetail::Full => {
+                // Sheet perforations belong to the definition and are placed by measure_sheet.
+                let definitions = s.model.state();
+                let paths = solidcraft_doc::world_body_paths(&s.doc, &definitions);
+                let labels = s.doc.unique_body_labels(&world.bodies);
+                let with_measure = bool_(p, "measure").unwrap_or(false);
+                let mut measured = if with_measure {
+                    solidcraft_kernel::map_on_threads(page, 16, |body| measure_sheet(body, Some(&definitions)))
+                } else {
+                    Vec::new()
+                }
+                .into_iter();
                 let bodies: Vec<DocumentBody> = page
                     .iter()
-                    .map(|b| {
+                    .zip(labels.into_iter().skip(start))
+                    .enumerate()
+                    .map(|(index, (b, label))| {
                         let detail = match measured.next() {
                             Some(m) => DocumentBodyDetail::Measured(Box::new(
                                 m.unwrap_or_else(|| measure_failed(b.name.clone(), "measuring this body failed".into())),
@@ -1025,7 +1032,14 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
                             None => DocumentBodyDetail::Listed { name: b.name.clone(), feature: b.feature },
                         };
                         // A rolled-back removal and visibility both use the placed body's world name.
-                        DocumentBody { detail, visible: s.body_visible(&b.name), removed_later: s.body_removed_later(&b.name).then_some(true) }
+                        DocumentBody {
+                            id: b.id,
+                            occurrence_path: paths.get(start + index).cloned().unwrap_or_default(),
+                            label: label.into_owned(),
+                            detail,
+                            visible: s.body_visible(&b.name),
+                            removed_later: s.body_removed_later(&b.name).then_some(true),
+                        }
                     })
                     .collect();
                 Some(DocumentBodies::Full(bodies))

@@ -75,6 +75,7 @@ fn errors(s: &Session) -> Vec<(u64, Option<String>)> {
 
 fn same(a: &mut Session, b: &mut Session) {
     assert_eq!(a.doc.features, b.doc.features, "timeline");
+    assert_eq!(a.doc.blend_body_ids, b.doc.blend_body_ids, "persistent blend targets");
     assert_eq!(params(a), params(b), "parameters");
     assert_eq!(a.doc.marker, b.doc.marker, "marker");
     assert_eq!(a.doc.favorites, b.doc.favorites, "favourites");
@@ -200,6 +201,23 @@ fn a_dimensioned_part_replays_into_the_same_design() {
     run(&mut t, "parameters.change", json!({"name": "w", "expression": "20 mm"}));
     run(&mut s, "parameters.change", json!({"name": "w", "expression": "20 mm"}));
     same(&mut s, &mut t);
+}
+
+#[test]
+fn timeline_add_refuses_a_malformed_blend_body_binding_before_inserting() {
+    let mut s = Session::default();
+    plate(&mut s);
+    run(&mut s, "solid.fillet", json!({"edges": [[20, 0, 10]], "radius": "2 mm"}));
+    let mut sc = script(&mut s);
+    let commands = sc["commands"].as_array_mut().unwrap();
+    let mut last = commands.pop().unwrap();
+    assert_eq!(last["command"], "timeline.add");
+    assert!(last["params"]["blend_body_ids"].is_array());
+    last["params"]["blend_body_ids"] = json!([{"feature": 0, "output": 0}]);
+    let mut t = replay(&sc);
+    let before = t.doc.to_json();
+    assert!(t.execute("timeline.add", &last["params"]).is_err());
+    assert_eq!(t.doc.to_json(), before);
 }
 
 #[test]
@@ -479,7 +497,13 @@ fn what_no_step_makes_is_listed_as_left_out() {
     s.doc_mut().bend_notes.push(solidcraft_doc::bend_notes::BendNote {
         id: solidcraft_doc::ids::ObjectId::numbered(90),
         component: 0,
-        face: solidcraft_doc::model_ref::ModelFace { body: "Body1".into(), origin_feature: 1, name: "F1:+z".into(), path: Vec::new() },
+        face: solidcraft_doc::model_ref::ModelFace {
+            identity: Default::default(),
+            body: "Body1".into(),
+            origin_feature: 1,
+            name: "F1:+z".into(),
+            path: Vec::new(),
+        },
         plane: None,
         at: None,
         hidden: false,
@@ -487,6 +511,7 @@ fn what_no_step_makes_is_listed_as_left_out() {
     s.doc_mut().plugin_screens.insert(
         "acme.screen".into(),
         solidcraft_doc::config::ConfigFaceTarget {
+            body_id: None,
             body: "Body1".into(),
             origin_feature: 1,
             name: "F1:+z".into(),

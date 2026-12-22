@@ -44,6 +44,31 @@ fn run(s: &mut Session, id: &str, p: Value) -> Value {
     }
 }
 
+/// A pre-identity saved model is a restricted preview, followed by a synchronous rebuild.
+fn open_legacy_naming_fixture(path: &std::path::Path) -> (Session, Session, String) {
+    let shown = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let capture = shown.clone();
+    let mut opened = crate::session();
+    opened.open_stale = Some(Box::new(move |preview| *capture.lock().unwrap() = Some(preview)));
+    let reply = run(&mut opened, "doc.open", json!({"path":path}));
+    let mut preview = shown.lock().unwrap().take().expect("the legacy saved model was shown provisionally");
+    assert!(preview.provisional && preview.read_only && preview.model.is_shown_only());
+    assert_eq!(preview.model.recomputed, 0);
+    assert!(preview.model.state().bodies.iter().all(|body| body.id.feature == 0));
+    for (command, params) in
+        [("solid.box", json!({"length":1,"width":1,"height":1})), ("selection.get", json!({})), ("file.save", json!({})), ("file.export", json!({}))]
+    {
+        let refused = preview.execute(command, &params).unwrap_err().to_string();
+        assert!(refused.contains(solidcraft_engine::PROVISIONAL_REFUSAL), "{command}: {refused}");
+    }
+    assert!(!opened.provisional && !opened.read_only && !opened.rechecking());
+    let state = opened.model.state();
+    assert!(state.bodies.iter().all(|body| body.id.feature != 0));
+    assert_eq!(state.bodies.iter().map(|body| body.id).collect::<std::collections::BTreeSet<_>>().len(), state.bodies.len());
+    let warnings = reply["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join(" ");
+    (opened, preview, warnings)
+}
+
 fn id(s: &Session, name: &str) -> u64 {
     s.doc.features.iter().rev().find(|f| f.name == name).map(|f| f.id).unwrap_or_else(|| panic!("feature {name}"))
 }
@@ -1510,6 +1535,7 @@ fn one_fillet_over_stacked_boxes_saved_named_on_the_lower_asks_for_the_upper_edg
     assert!(old_names[1].contains("top"), "{old_names:?}");
     let old_refs =
         solidcraft_doc::edge_refs(&before, &Some(lower.name.clone().into()), &[Vec3::new(25.0, -25.0, 20.0), Vec3::new(-25.0, -25.0, 45.0)]);
+    s.doc_mut().blend_body_ids.remove(&f);
     let feature = s.doc_mut().feature_mut(f).unwrap();
     feature.edge_names = old_names.clone();
     feature.edge_refs = old_refs;
@@ -1571,6 +1597,10 @@ fn a_round_saved_on_a_whole_closed_edge_builds_again_where_a_seam_split_it() {
         feature.edge_refs = Vec::new();
         let solidcraft_doc::FeatureKind::Fillet { edges, .. } = &mut feature.kind else { panic!("Round is not a fillet") };
         *edges = picks.iter().map(|p| solidcraft_doc::Position(Vec3::new(p[0], p[1], p[2]))).collect();
+        // This fixture represents a pre-BodyId whole-edge record, rather than a modern
+        // two-pick binding with one of its picks removed without updating its owner list.
+        s.doc_mut().blend_body_ids.remove(&round);
+        s.doc_mut().feature_body_ids.remove(&round);
         let mut cold = crate::session_new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
         cold.model.no_cache = true;
         cold.refresh();
@@ -2142,6 +2172,10 @@ fn has_volume(s: &Session, name: &str, want: f64) -> bool {
 fn a_renamed_piece_of_a_sawn_bar_keeps_its_name_when_an_upstream_notch_takes_the_end() {
     let mut s = crate::session();
     sawn_bar(&mut s);
+    let before = s.model.state();
+    let main_id = before.body("Main").unwrap().id;
+    let end_id = before.body("Bar").unwrap().id;
+    assert_ne!(main_id, end_id);
     assert!(has_volume(&s, "Main", 88.0 * 400.0 - 1000.0), "{}", volume_of(&s, "Main"));
     assert!(has_volume(&s, "Bar", 4000.0 - 1000.0), "{}", volume_of(&s, "Bar"));
     // The notch now takes the whole end: the end piece is x 90 to 95.
@@ -2159,6 +2193,8 @@ fn a_renamed_piece_of_a_sawn_bar_keeps_its_name_when_an_upstream_notch_takes_the
     again.no_cache = true;
     again.evaluate(&s.doc);
     let state = again.state();
+    assert_eq!(state.body("Main").unwrap().id, main_id);
+    assert_eq!(state.body("Bar").unwrap().id, end_id);
     let starts_at = |name: &str, x: f64| state.body(name).is_some_and(|b| (b.mesh().bounds().min.x - x).abs() < 1e-9);
     assert!(starts_at("Main", 0.0) && starts_at("Bar", 90.0), "{:?}", state.bodies.iter().map(|b| &b.name).collect::<Vec<_>>());
     // And back: the notch at the top of the end again leaves every name where it was.
@@ -2525,7 +2561,7 @@ fn a_renamed_piece_of_a_mirrored_cut_keeps_its_name_when_an_upstream_notch_takes
 
 /// #4341: suppressing or deleting the feature that created a blend's target body must never jump
 /// a Fillet or Chamfer onto another body in the design. Suppressing the upstream maker leaves the
-/// blend failing with a clear suppressed-maker diagnostic (nothing re-pointed, distinct from
+/// blend waiting with a clear suppressed-maker diagnostic (nothing re-pointed, distinct from
 /// `Reselect`/`unknown body`) and recovers cleanly on unsuppress; deleting the upstream maker
 /// invalidates cached state and fails with an actionable missing-reference error.
 #[test]
@@ -2556,15 +2592,24 @@ fn suppressing_or_deleting_target_body_never_jumps_blend_to_another_body() {
             assert_eq!(warning(&s, "Blend"), None, "{command} clear_body={clear_body}");
             assert!(has_volume(&s, "Body1", 12000.0 - removed), "{command}: {}", volume_of(&s, "Body1"));
             assert!(has_volume(&s, "Body2", 12000.0), "{command}: {}", volume_of(&s, "Body2"));
+            let blend = id(&s, "Blend");
+            let target_ids = s.doc.blend_body_ids[&blend].clone();
+            let other_id = s.model.state().body("Body2").unwrap().id;
 
-            // Suppressing Extrude1 leaves Blend failing with a suppressed-maker error (not Reselect)
-            // and must never touch Body2.
+            // Typed blends wait for a suppressed source. The warning identifies that source;
+            // a geometrically available body cannot substitute for its saved identity.
             run(&mut s, "timeline.suppress", json!({"feature": "Extrude1", "suppressed": true}));
-            let suppressed_err = error(&s, "Blend").unwrap_or_default();
+            assert_eq!(error(&s, "Blend"), None);
+            let suppressed_warning = warning(&s, "Blend").unwrap_or_default();
             assert!(
-                suppressed_err.contains("Extrude1") && suppressed_err.contains("suppressed"),
-                "{command} clear_body={clear_body}: {suppressed_err}"
+                suppressed_warning.contains("waiting to blend")
+                    && suppressed_warning.contains("Extrude1")
+                    && suppressed_warning.contains("suppressed"),
+                "{command} clear_body={clear_body}: {suppressed_warning}"
             );
+            assert_eq!(s.doc.blend_body_ids[&blend], target_ids);
+            assert!(s.model.state().body_by_id(target_ids[0]).is_none());
+            assert_eq!(s.model.state().body("Body2").unwrap().id, other_id);
             assert!(reselect(&s, "Blend").is_none(), "{command} clear_body={clear_body}: suppressed maker must not ask to reselect");
             assert!(has_volume(&s, "Body2", 12000.0), "{command} jumped onto Body2: {}", volume_of(&s, "Body2"));
             assert!(solid_at(&s, [139.9, 15.0, 9.9]), "{command} blended Body2's edge");
@@ -2574,27 +2619,82 @@ fn suppressing_or_deleting_target_body_never_jumps_blend_to_another_body() {
             cold.model.no_cache = true;
             cold.refresh();
             assert_eq!(error(&cold, "Blend"), error(&s, "Blend"), "cold {command}");
+            assert_eq!(warning(&cold, "Blend"), warning(&s, "Blend"));
+            assert_eq!(cold.doc.blend_body_ids[&blend], target_ids);
             assert!(has_volume(&cold, "Body2", 12000.0), "cold {command}");
 
             // Unsuppressing Extrude1 restores the exact original blend with no error or warning.
             run(&mut s, "timeline.suppress", json!({"feature": "Extrude1", "suppressed": false}));
             assert_eq!(error(&s, "Blend"), None, "unsuppressed {command}");
             assert_eq!(warning(&s, "Blend"), None, "unsuppressed {command}");
+            assert_eq!(s.model.state().body("Body1").unwrap().id, target_ids[0]);
             assert!(has_volume(&s, "Body1", 12000.0 - removed), "unsuppressed {command}: {}", volume_of(&s, "Body1"));
             assert!(has_volume(&s, "Body2", 12000.0), "unsuppressed {command}: {}", volume_of(&s, "Body2"));
 
             // Transitioning from suppressed -> deleted invalidates any cached state and errors clearly.
             run(&mut s, "timeline.suppress", json!({"feature": "Extrude1", "suppressed": true}));
-            assert!(error(&s, "Blend").as_deref().is_some_and(|e| e.contains("suppressed")));
+            assert_eq!(error(&s, "Blend"), None);
+            assert!(warning(&s, "Blend").as_deref().is_some_and(|e| e.contains("suppressed")));
             run(&mut s, "timeline.delete", json!({"features": ["Extrude1"]}));
             let err = error(&s, "Blend").expect("deleted upstream maker must error");
-            if clear_body {
-                assert!(reselect(&s, "Blend").is_some(), "{command}: expected reselect, got {err}");
-            } else {
-                assert!(err.contains("unknown body `Body1`"), "{command}: {err}");
-            }
+            assert!(reselect(&s, "Blend").is_some(), "{command}: a deleted typed target requires reselection, got {err}");
+            assert_eq!(s.doc.blend_body_ids[&blend], target_ids);
+            assert!(s.model.state().body_by_id(target_ids[0]).is_none());
+            assert_eq!(s.model.state().body("Body2").unwrap().id, other_id);
             assert!(has_volume(&s, "Body2", 12000.0), "{command} deleted maker jumped onto Body2: {}", volume_of(&s, "Body2"));
         }
+    }
+}
+
+#[test]
+fn blend_body_id_survives_arbitrary_labels_and_never_uses_an_identical_body() {
+    let fillet_removed = (4.0 - std::f64::consts::PI) * 30.0;
+    for (command, size, removed) in [("solid.fillet", "radius", fillet_removed), ("solid.chamfer", "distance", 60.0)] {
+        let mut s = Session::default();
+        for (feature, name) in [("First", "Target"), ("Second", "Other")] {
+            run(
+                &mut s,
+                "solid.box",
+                json!({"corner": [0, 0, 0], "length": 40, "width": 30, "height": 10, "operation": "new", "name": feature, "body_name": name}),
+            );
+        }
+        let st = s.model.state();
+        let first = st.body("Target").unwrap().id;
+        let second = st.body("Other").unwrap().id;
+        assert_ne!(first, second);
+        let label = " 零件 🧩 (@occ[words]) / | \" \n ";
+        s.doc_mut().set_body_label(first, label.into());
+        let other_label = format!("{label} (2)");
+        s.doc_mut().set_body_label(second, other_label.clone());
+        let picks = json!({"edges": [[40, 15, 10]], size: 2, "body_id": first, "name": "Blend"});
+        run(&mut s, command, picks.clone());
+        let blend = id(&s, "Blend");
+        assert_eq!(s.doc.blend_body_ids[&blend], vec![first]);
+        let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        assert_eq!(reopened.doc.blend_body_ids[&blend], vec![first]);
+        let st = reopened.model.state();
+        assert_eq!(reopened.doc.body_label(st.body_by_id(first).unwrap()), label);
+        assert_eq!(reopened.doc.body_label(st.body_by_id(second).unwrap()), other_label);
+        assert!(has_volume(&reopened, "Target", 12000.0 - removed));
+        assert!(has_volume(&reopened, "Other", 12000.0));
+
+        run(&mut reopened, "timeline.suppress", json!({"feature": "First", "suppressed": true}));
+        assert_eq!(error(&reopened, "Blend"), None);
+        let message = warning(&reopened, "Blend").unwrap();
+        assert!(message.contains("First") && message.contains("suppressed"), "{command}: {message}");
+        assert!(message.contains("waiting to blend"));
+        assert_eq!(reopened.doc.blend_body_ids[&blend], vec![first]);
+        assert!(reopened.model.state().body_by_id(first).is_none());
+        assert_eq!(reopened.model.state().body("Other").unwrap().id, second);
+        assert!(has_volume(&reopened, "Other", 12000.0));
+        assert!(reopened.execute(command, &picks).is_err(), "{command} accepted an inactive id");
+
+        run(&mut reopened, "timeline.suppress", json!({"feature": "First", "suppressed": false}));
+        assert_eq!(error(&reopened, "Blend"), None);
+        assert_eq!(warning(&reopened, "Blend"), None);
+        assert_eq!(reopened.model.state().body("Target").unwrap().id, first);
+        assert!(has_volume(&reopened, "Target", 12000.0 - removed));
+        assert!(has_volume(&reopened, "Other", 12000.0));
     }
 }
 
@@ -2608,6 +2708,7 @@ fn single_body_unnamed_fillet_follows_moved_edge_after_resize_with_warning() {
     run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": "len", "width": 30, "height": 10, "name": "Box1", "body_name": "Body1"}));
     run(&mut s, "solid.fillet", json!({"edges": [[40, 15, 10]], "radius": 2, "name": "Round"}));
     let fid = id(&s, "Round");
+    s.doc_mut().blend_body_ids.remove(&fid);
     {
         let f = s.doc_mut().feature_mut(fid).unwrap();
         f.edge_names.clear();
@@ -2648,6 +2749,7 @@ fn unnamed_blend_never_jumps_to_another_body_or_unrelated_edge() {
     );
     run(&mut s, "solid.chamfer", json!({"edges": [[40, 15, 10]], "distance": 2, "name": "Bevel"}));
     let bid = id(&s, "Bevel");
+    s.doc_mut().blend_body_ids.remove(&bid);
     {
         let f = s.doc_mut().feature_mut(bid).unwrap();
         f.edge_names.clear();
@@ -2731,6 +2833,9 @@ fn multi_body_blend_skips_suppressed_body_without_jumping_to_surviving_body() {
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "solid.extrude", json!({"sketch": "S2", "distance": 10, "operation": "new", "name": "Extrude2", "body_name": "Body2"}));
     run(&mut s, "solid.fillet", json!({"edges": [[40, 15, 10], [140, 15, 10]], "radius": 2, "name": "Both"}));
+    let both = id(&s, "Both");
+    let before = s.model.state_before(both);
+    assert_eq!(s.doc.blend_body_ids[&both], vec![before.body("Body1").unwrap().id, before.body("Body2").unwrap().id]);
     let strip = (4.0 - std::f64::consts::PI) * 30.0;
     assert_eq!(error(&s, "Both"), None);
     assert!(has_volume(&s, "Body1", 12000.0 - strip));
@@ -3485,17 +3590,14 @@ fn a_round_stays_on_its_named_edges_when_two_edits_leave_the_bodys_box_as_it_was
 #[test]
 fn a_pocket_round_saved_on_floor_edges_by_0_64_0_says_it_came_out_differently() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/pocket-corner-rounds-0.64.0.sc");
-    let mut opened = crate::session();
-    opened.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
-    run(&mut opened, "doc.open", json!({"path": path}));
+    let (mut opened, preview, said) = open_legacy_naming_fixture(&path);
     let volume = |s: &Session| {
         let state = s.world_state().unwrap();
         solidcraft_kernel::measure(&state.body("Mount").unwrap().body).unwrap().volume
     };
     let near = |got: f64, want: f64| (got - want).abs() < 1e-6 * want;
-    let saved = volume(&opened);
+    let saved = volume(&preview);
     assert!(near(saved, 102_871.552_339_868), "shown as 0.64.0 saved it at first: {saved}");
-    let said = opened.settle_recheck(true).join(" ");
     assert!(said.contains("Mount came out differently"), "{said}");
     let kept = volume(&opened);
     assert!(near(kept, 102_871.552_339_868), "kept as saved: {kept}");
@@ -3547,12 +3649,9 @@ fn dogbones_stay_on_their_named_edges_when_two_edits_leave_the_bodys_box_as_it_w
         assert!(near(volume(&s), want), "{order:?}: {} against {want}", volume(&s));
     }
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/pocket-corner-dogbones-0.64.0.sc");
-    let mut opened = crate::session();
-    opened.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
-    run(&mut opened, "doc.open", json!({"path": path}));
-    let saved = volume(&opened);
+    let (mut opened, preview, said) = open_legacy_naming_fixture(&path);
+    let saved = volume(&preview);
     assert!(near(saved, 102_572.466_223_204), "shown as 0.64.0 saved it at first: {saved}");
-    let said = opened.settle_recheck(true).join(" ");
     assert!(said.contains("Mount came out differently"), "{said}");
     assert!(near(volume(&opened), saved), "kept as saved: {}", volume(&opened));
     run(&mut opened, "edit.undo", json!({}));

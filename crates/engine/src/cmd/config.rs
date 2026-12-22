@@ -1048,6 +1048,7 @@ pub(crate) fn put_row(s: &mut Session, key: RowKey<'_>, cmd: &str, failures: Fai
     let solved_before = s.solved_sketches();
     let before_doc = s.doc.clone();
     let before_state = s.model.state();
+    let before_visibility = s.visibility.clone();
     let trace = s.doc_mut().apply_configuration_with_trace(key).map_err(|e| bad(cmd, e.to_string()))?;
     let joint_solution = s.settle_value_edit_as(&solved_before, failures.unsolvable())?;
     if let Some(sol) = joint_solution
@@ -1090,6 +1091,9 @@ pub(crate) fn put_row(s: &mut Session, key: RowKey<'_>, cmd: &str, failures: Fai
             (failing.get(&r.id) != Some(&error)).then(|| format!("{}: {error}", r.name))
         })
         .collect();
+    // This also runs in scratch sessions for previews, drawing views and motion.
+    // They never reach the outer edit command's body-property synchronization.
+    s.sync_body_properties(Some((&before_doc, &before_visibility, Some(&before_state))));
     Ok(PutRow { trace, new_errors })
 }
 

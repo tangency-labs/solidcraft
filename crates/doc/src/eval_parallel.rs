@@ -558,7 +558,9 @@ fn eval_component_chain(
             let replayed = if read.import { state.with_change(&c.state, f.id) } else { state.with_relative(&c.state, f.id) };
             let Some(mut next) = replayed else { break };
             let stamp_key = if read.import { *reads_key } else { key.relative.unwrap_or(*reads_key) };
-            stamp_local(doc, vals, &state, &mut next, f, stamp_key, envelopes, feature_component);
+            if stamp_local(doc, vals, &state, &mut next, f, stamp_key, envelopes, feature_component).is_err() {
+                break;
+            }
             state = Arc::new(next);
             continue;
         }
@@ -649,7 +651,9 @@ fn eval_component_chain(
             // Stage 1 already decoded the import payload; advance local state so subsequent
             // parametric features in this component can pre-evaluate, and let the main loop apply
             // the import itself in microseconds.
-            stamp_local(doc, vals, &state, &mut next, f, *reads_key, envelopes, feature_component);
+            if stamp_local(doc, vals, &state, &mut next, f, *reads_key, envelopes, feature_component).is_err() {
+                break;
+            }
             state = Arc::new(next);
             continue;
         }
@@ -660,6 +664,9 @@ fn eval_component_chain(
             break;
         };
         let results = Some(kernel::result_versions::take_used());
+        if stamp_local(doc, vals, &state, &mut next, f, rel_key, envelopes, feature_component).is_err() {
+            break;
+        }
         let cached = CachedEval {
             error: None,
             error_code: None,
@@ -681,7 +688,6 @@ fn eval_component_chain(
                 counts,
             },
         ));
-        stamp_local(doc, vals, &state, &mut next, f, rel_key, envelopes, feature_component);
         state = Arc::new(next);
     }
     emitted
@@ -697,7 +703,7 @@ fn stamp_local(
     stamp_key: u64,
     envelopes: &HashSet<u64>,
     feature_component: &HashMap<u64, u64>,
-) {
+) -> crate::Result<()> {
     let mats = own_copies(doc, vals, before, f).unwrap_or_default();
     let mats = match &f.kind {
         FeatureKind::Pattern { features, bodies, components, .. }
@@ -709,13 +715,14 @@ fn stamp_local(
         _ => mats,
     };
     let named = naming_feature(vals, f);
-    next.stamp(doc, before, &named, stamp_key, mats);
+    next.stamp(doc, before, &named, stamp_key, mats)?;
     for b in &mut next.bodies {
         b.envelope = envelopes.contains(&b.feature);
         if !b.transferred {
-            b.component = super::stamped_component(&doc.body_components, feature_component, b);
+            b.component = super::stamped_component(doc, feature_component, b);
         }
     }
+    Ok(())
 }
 
 #[cfg(test)]

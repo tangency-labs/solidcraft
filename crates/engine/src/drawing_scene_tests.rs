@@ -4174,7 +4174,7 @@ fn a_perforated_plate_sheet_fits_all_its_diameter_dimensions() {
                 id,
                 view: top,
                 kind: DimensionKind::Radial {
-                    edge: ModelEdge { body: "Plate".into(), origin_feature: 1, name: format!("rim {i}"), path: vec![] },
+                    edge: ModelEdge { identity: None, body: "Plate".into(), origin_feature: 1, name: format!("rim {i}"), path: vec![] },
                     diameter: true,
                 },
                 offset_mm: 10.0,
@@ -6534,8 +6534,21 @@ fn automatic_marks_share_manual_strokes_and_refresh_the_cached_scene() {
     run(&mut reopened, "drawing.open", json!({"drawing":drawing_id}));
     assert_eq!(automatic(&settled(&mut reopened, sheet).scene), automatic(&excluded));
     assert_eq!(run(&mut reopened, "drawing.auto_center_mark.inspect", json!({"view":view}))["exclusions"][0]["status"], "ok");
-    run(&mut s, "edit.undo", json!({}));
-    assert_eq!(automatic(&extract(&mut s, sheet).unwrap().scene).len(), 4);
+    reopened
+        .edit_drawing("legacy exclusion", |drawing| {
+            let index = drawing.view_index(front).unwrap();
+            Arc::make_mut(&mut drawing.views[index]).centre_marks.as_mut().unwrap().exclude[0].identity = None;
+            Ok(true)
+        })
+        .unwrap();
+    let duplicate = run(&mut reopened, "drawing.auto_center_mark.exclude", json!({"view":view,"edge":[26,0,10]}));
+    assert_eq!(duplicate["changed"], false);
+    assert_eq!(duplicate["exclusions"].as_array().unwrap().len(), 1);
+    let undone = run(&mut s, "edit.undo", json!({}));
+    let rule = s.drawing("test").unwrap().view(front).unwrap().centre_marks.as_ref().unwrap();
+    assert!(rule.exclude.is_empty(), "the undo must remove the saved exclusion: {undone}");
+    let restored = extract(&mut s, sheet).unwrap();
+    assert_eq!(automatic(&restored.scene).len(), 4, "the restored rule must redraw its marks. Stale views: {:?}", restored.stale);
     run(&mut s, "drawing.view.edit", json!({"view":view,"set":{"place":{"at":[200.0,150.0]},"scale":"1:1"}}));
     let scaled = settled(&mut s, sheet).scene;
     assert_eq!(automatic(&built(&s, sheet).scene), automatic(&scaled));

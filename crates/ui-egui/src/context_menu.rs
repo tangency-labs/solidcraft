@@ -418,6 +418,7 @@ pub enum RenameWhat {
     TimelineGroup(solidcraft_engine::doc::ids::ObjectId),
     Canvas(solidcraft_engine::doc::ids::ObjectId),
     View(String),
+    DisplayState(String),
     /// A named selection, by name (#18716).
     Selection(String),
     Joint(u64),
@@ -1755,6 +1756,24 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         v.push(act("ui.nav", "Orbit", "orbit").with(json!({ "mode": "orbit" })));
         v.push(act("ui.fit", "Fit", "fit"));
         v.push(act("ui.home", "Home View", "home"));
+        let mut states = vec![cmd(app, "display.save", "Save Display State").with(json!({}))];
+        for name in app.session.doc.display_states.keys() {
+            let params = json!({ "name": name });
+            let mut state = group(
+                name,
+                "eye",
+                vec![
+                    cmd(app, "display.apply", "Apply Display State").with(params.clone()),
+                    cmd(app, "display.save", tr!("ui.display_update")).with(params.clone()),
+                    act("ui.rename", "Rename", "rename").with(json!({ "display_state": name })),
+                    cmd(app, "display.delete", "Delete Display State").with(params),
+                ],
+            );
+            state.id = format!("ui.display_state.{name}");
+            state.label = name.clone();
+            states.push(state);
+        }
+        v.push(group(tr!("ui.display_states"), "eye", states));
         v.push(Item::sep());
         let can_unisolate = !app.session.visibility.hidden_bodies.is_empty() || !app.session.visibility.hidden_occurrences.is_empty();
         let vis = &app.session.visibility;
@@ -3637,8 +3656,8 @@ pub fn rename_selection(app: &mut SolveApp, at: Pos2) -> bool {
 pub fn start_rename(app: &mut SolveApp, what: RenameWhat, at: Pos2) {
     let doc = &app.session.doc;
     let text = match &what {
-        RenameWhat::Body(b) => b.clone(),
-        RenameWhat::Bodies(list) => list.first().cloned().unwrap_or_default(),
+        RenameWhat::Body(b) => app.session.body_label_for_selection(b).unwrap_or_else(|| b.clone()),
+        RenameWhat::Bodies(list) => list.first().map(|b| app.session.body_label_for_selection(b).unwrap_or_else(|| b.clone())).unwrap_or_default(),
         RenameWhat::Feature(f) => doc.feature(*f).map(|f| f.name.clone()).unwrap_or_default(),
         RenameWhat::Component(0) => doc.name.clone(),
         RenameWhat::Component(c) => doc.components.iter().find(|x| x.id == *c).map(|x| x.name.clone()).unwrap_or_default(),
@@ -3646,6 +3665,7 @@ pub fn start_rename(app: &mut SolveApp, what: RenameWhat, at: Pos2) {
         RenameWhat::TimelineGroup(g) => doc.timeline_groups.iter().find(|group| group.id == *g).map(|group| group.name.clone()).unwrap_or_default(),
         RenameWhat::Canvas(c) => doc.canvases.iter().find(|x| x.id == *c).map(|x| x.name.clone()).unwrap_or_default(),
         RenameWhat::View(v) => v.clone(),
+        RenameWhat::DisplayState(v) => v.clone(),
         RenameWhat::Selection(v) => v.clone(),
         RenameWhat::SavedSection(s) => s.clone(),
         RenameWhat::Joint(j) => doc.assembly.joints.iter().find(|x| x.id == *j).map(|x| x.name.clone()).unwrap_or_default(),
@@ -3662,18 +3682,21 @@ pub(crate) fn start_inline_rename(app: &mut SolveApp, what: RenameWhat, at: Pos2
 }
 
 pub(crate) fn commit_rename(app: &mut SolveApp, r: &Rename) -> Result<(), String> {
-    let name = r.text.trim().to_string();
-    if name.is_empty() {
+    let body_label = matches!(&r.what, RenameWhat::Body(_) | RenameWhat::Bodies(_));
+    let name = if body_label { r.text.clone() } else { r.text.trim().to_string() };
+    if name.is_empty() && !body_label {
         return Ok(());
     }
     let result = match &r.what {
         RenameWhat::Body(old) => {
-            // One body goes the way several do: a name another body has becomes the next free
-            // `name (2)`, `name (3)`… (#25147, #12341). The command renames the body where it is
-            // hidden or locked too.
-            app.run_heavy("body.rename", json!({ "bodies": [old], "name": name })).map(|_| ())
+            let id = app.session.body_id_for_selection(old).ok_or_else(|| tr!("body.rename_pick_again"))?;
+            app.run_heavy("body.rename", json!({ "body_id": id, "name": name })).map(|_| ())
         }
-        RenameWhat::Bodies(list) => app.run_heavy("body.rename", json!({ "bodies": list, "name": name })).map(|_| ()),
+        RenameWhat::Bodies(list) => {
+            let ids = list.iter().map(|key| app.session.body_id_for_selection(key)).collect::<Option<Vec<_>>>();
+            let ids = ids.ok_or_else(|| tr!("body.rename_pick_again"))?;
+            app.run_heavy("body.rename", json!({ "body_ids": ids, "name": name })).map(|_| ())
+        }
         RenameWhat::Feature(f) => app.run("timeline.rename", json!({ "feature": f, "name": name })).map(|_| ()),
         RenameWhat::Component(c) => {
             // A name another component has takes the next free number: `Bracket` → `Bracket (2)`.
@@ -3693,6 +3716,7 @@ pub(crate) fn commit_rename(app: &mut SolveApp, r: &Rename) -> Result<(), String
             }
             renamed
         }
+        RenameWhat::DisplayState(v) => app.run("display.rename", json!({ "name": v, "to": name })).map(|_| ()),
         RenameWhat::Selection(v) => app.run("named_selection.rename", json!({ "selection": v, "name": name })).map(|_| ()),
         RenameWhat::SavedSection(s) => app.run("inspect.section.rename", json!({ "section": s, "name": name })).map(|_| ()),
         RenameWhat::Joint(j) => app.run("joint.edit", json!({ "joint": j, "name": name })).map(|_| ()),

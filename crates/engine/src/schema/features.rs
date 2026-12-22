@@ -1099,9 +1099,9 @@ fn feature_refs_non_empty<'de, D: Deserializer<'de>>(d: D) -> Result<Option<supe
 #[derive(Debug, Deserialize)]
 struct CombineParamsRaw {
     #[serde(deserialize_with = "target_body")]
-    target: String,
+    target: CombineBodyRef,
     #[serde(default, deserialize_with = "tool_bodies_opt")]
-    tools: Option<NameList>,
+    tools: Option<Vec<CombineBodyRef>>,
     #[serde(default, deserialize_with = "feature_refs_non_empty")]
     tool_features: Option<super::types::FeatureRefList<true>>,
     #[serde(default)]
@@ -1133,12 +1133,11 @@ struct CombineParamsRaw {
 #[derive(Debug, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = tools_or_features_required)]
 pub struct CombineParams {
-    /// The body the tools combine with, by name.
-    #[schemars(with = "String")]
-    pub target: String,
+    /// The body the tools combine with, by identity or by its legacy name.
+    pub target: CombineBodyRef,
     #[serde(default)]
     #[schemars(schema_with = "tool_bodies_schema")]
-    pub tools: Option<NameList>,
+    pub tools: Option<Vec<CombineBodyRef>>,
     /// Upstream features whose live created bodies are dynamically combined as tools.
     #[serde(default)]
     pub tool_features: Option<super::types::FeatureRefList<true>>,
@@ -1209,12 +1208,16 @@ impl<'de> Deserialize<'de> for CombineParams {
     }
 }
 
-/// `target`: a body name, with the handler's message for anything else, `null` included.
-fn target_body<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
-    match Value::deserialize(d)? {
-        Value::String(name) => Ok(name),
-        _ => Err(D::Error::custom(whole("`target` must be a body name"))),
-    }
+/// An exact body definition ID or an existing script's body name.
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum CombineBodyRef {
+    Id(#[schemars(with = "super::BodyIdSchema")] solidcraft_doc::BodyId),
+    Name(String),
+}
+
+fn target_body<'de, D: Deserializer<'de>>(d: D) -> Result<CombineBodyRef, D::Error> {
+    CombineBodyRef::deserialize(d).map_err(|_| D::Error::custom(whole("`target` must be a body id or name")))
 }
 
 /// `path_body`: the name of the body whose edges are the path, as the handler's `sweep_path`
@@ -1270,20 +1273,27 @@ const NO_TOOLS: &str = "`tools` must list bodies";
 /// `tools`: a name or a list of names, as `params::string_list` reads it and with its messages,
 /// and at least one. An empty list, and `null` (which the reader reads as none), get the
 /// handler's message for no tools.
-fn tool_bodies_opt<'de, D: Deserializer<'de>>(d: D) -> Result<Option<NameList>, D::Error> {
-    match Value::deserialize(d)? {
-        Value::Null => Err(D::Error::custom(whole(NO_TOOLS))),
-        v => match NameList::deserialize(v).map_err(D::Error::custom)? {
-            NameList(names) if names.is_empty() => Err(D::Error::custom(whole(NO_TOOLS))),
-            names => Ok(Some(names)),
-        },
-    }
+fn tool_bodies_opt<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Vec<CombineBodyRef>>, D::Error> {
+    tool_bodies(d).map(Some)
 }
 
-fn tool_bodies_schema(_: &mut SchemaGenerator) -> Schema {
+pub(crate) fn tool_bodies<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<CombineBodyRef>, D::Error> {
+    let value = Value::deserialize(d)?;
+    let list = match value {
+        Value::String(name) => return Ok(vec![CombineBodyRef::Name(name)]),
+        Value::Array(list) if !list.is_empty() && list.len() <= MAX_STRING_LIST => list,
+        _ => return Err(D::Error::custom(whole(NO_TOOLS))),
+    };
+    list.into_iter()
+        .map(|value| CombineBodyRef::deserialize(value).map_err(|_| D::Error::custom(whole("`tools` must list body ids or names"))))
+        .collect()
+}
+
+fn tool_bodies_schema(g: &mut SchemaGenerator) -> Schema {
+    let body = g.subschema_for::<CombineBodyRef>();
     json_schema!({
-        "description": "The bodies combined with the target, by name: a name, or a list of one or more names (at most 10000).",
-        "anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": MAX_STRING_LIST}]
+        "description": "The tools by ID or by name. A single legacy name may be given as a string.",
+        "anyOf": [{"type": "string"}, {"type": "array", "items": body, "minItems": 1, "maxItems": MAX_STRING_LIST}]
     })
 }
 
@@ -1450,6 +1460,10 @@ pub struct FilletParams {
     /// body, shown or hidden, and a point on edges of 2 bodies is refused, naming them.
     #[serde(default)]
     pub body: Option<String>,
+    /// Persistent body identity for edge and face picks, in place of `body`.
+    #[serde(default)]
+    #[schemars(with = "Option<super::BodyIdSchema>")]
+    pub body_id: Option<solidcraft_doc::BodyId>,
     /// Round each picked edge's tangent chain with it. Default: true; false rounds exactly the
     /// picked edges.
     #[serde(default)]
@@ -1600,6 +1614,10 @@ pub struct ChamferParams {
     /// The body whose edges the points pick. Default: whichever body has an edge there.
     #[serde(default)]
     pub body: Option<String>,
+    /// Persistent body identity for edge picks, in place of `body`.
+    #[serde(default)]
+    #[schemars(with = "Option<super::BodyIdSchema>")]
+    pub body_id: Option<solidcraft_doc::BodyId>,
     /// Cut each picked edge's tangent chain with it. Default: true; false cuts exactly the picked
     /// edges.
     #[serde(default)]

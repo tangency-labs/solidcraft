@@ -71,7 +71,7 @@ impl Document {
             return Err(Status::Unmeasurable("a bend note on a placed component isn't shown yet".into()));
         }
         let state = model.state();
-        let sheet = noted_sheet(&state, note)?;
+        let sheet = noted_sheet(self, &state, note)?;
         let bends = self.placed_bends(&state, sheet).map_err(|e| Status::Failed(e.to_string()))?;
         let (bend, radius) = self.noted_bend(model, note, &bends)?;
         // The bend's middle, moved across the sheet onto the named face.
@@ -84,10 +84,19 @@ impl Document {
     /// writes along its bend lines. The radius is in `units`, a drawing's length unit, as the flat
     /// DXF writes it: to 3 decimals, 4 in inches. A body with no notes is not folded to find out.
     pub fn flat_bend_notes(&self, model: &Model, body: &str, units: &str) -> Vec<(usize, String)> {
-        let notes: Vec<&BendNote> = self.bend_notes.iter().filter(|n| !n.hidden && n.face.path.is_empty() && n.face.body == body).collect();
-        let Some(first) = notes.first() else { return Vec::new() };
         let state = model.state();
-        let Ok(sheet) = noted_sheet(&state, first) else { return Vec::new() };
+        let definition = state.body(body);
+        let on_body = |note: &&BendNote| {
+            !note.hidden
+                && note.face.path.is_empty()
+                && match &note.face.identity {
+                    Some(identity) => identity.resolve(self).is_some_and(|id| definition.is_some_and(|body| body.id == id)),
+                    None => note.face.body == body,
+                }
+        };
+        let notes: Vec<_> = self.bend_notes.iter().filter(on_body).collect();
+        let Some(first) = notes.first() else { return Vec::new() };
+        let Ok(sheet) = noted_sheet(self, &state, first) else { return Vec::new() };
         let Ok(bends) = self.placed_bends(&state, sheet) else { return Vec::new() };
         let (scale, _) = crate::display_units::unit_scale(units);
         let digits = if scale == crate::display_units::unit_scale("in").0 { 4 } else { 3 };
@@ -153,9 +162,13 @@ impl Document {
 }
 
 /// The sheet-metal body of `state` that `note`'s face is on.
-fn noted_sheet<'a>(state: &'a ModelState, note: &BendNote) -> std::result::Result<&'a crate::SurfaceSheet, Status> {
-    let sheet = state.surface_sheets.iter().find(|s| s.body == note.face.body);
-    sheet.ok_or_else(|| Status::lost(format!("`{}` is no longer sheet metal", note.face.body)))
+fn noted_sheet<'a>(doc: &Document, state: &'a ModelState, note: &BendNote) -> std::result::Result<&'a crate::SurfaceSheet, Status> {
+    let lost = || Status::lost(format!("`{}` is no longer sheet metal", note.face.body));
+    let body = match &note.face.identity {
+        Some(identity) => state.body_by_id(identity.resolve(doc).ok_or_else(lost)?).ok_or_else(lost)?.definition_name(),
+        None => note.face.body.as_str(),
+    };
+    state.surface_sheets.iter().find(|sheet| sheet.body == body).ok_or_else(lost)
 }
 
 #[cfg(test)]
@@ -166,7 +179,7 @@ mod tests {
         BendNote {
             id: ObjectId::numbered(id),
             component: 0,
-            face: ModelFace { body: "Sheet1".into(), origin_feature: 3, name: "f3:bend1:in".into(), path: Vec::new() },
+            face: ModelFace { identity: None, body: "Sheet1".into(), origin_feature: 3, name: "f3:bend1:in".into(), path: Vec::new() },
             plane: None,
             at: None,
             hidden: false,

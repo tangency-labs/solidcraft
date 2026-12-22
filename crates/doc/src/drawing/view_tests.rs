@@ -836,7 +836,7 @@ fn a_views_centre_is_its_point_or_lined_up_with_its_parent() {
 fn automatic_centre_mark_rule_round_trips_and_keeps_missing_references() {
     let (mut d, _, id) = front();
     assert!(file(&d)["views"][0].get("centre_marks").is_none());
-    let edge = ModelEdge { body: "Plate".into(), origin_feature: 1, name: "top|hole".into(), path: vec![7, 9] };
+    let edge = ModelEdge { identity: None, body: "Plate".into(), origin_feature: 1, name: "top|hole".into(), path: vec![7, 9] };
     view_mut(&mut d, id).centre_marks = Some(AutoMarks { exclude: vec![edge.clone()] });
     let saved = d.to_json().unwrap();
     let reopened = Drawing::from_json(&saved).unwrap();
@@ -853,7 +853,7 @@ fn automatic_centre_mark_rule_round_trips_and_keeps_missing_references() {
 #[test]
 fn automatic_centre_mark_rule_refuses_invalid_or_duplicate_exclusions() {
     let (mut d, _, id) = front();
-    let edge = ModelEdge { body: "Plate".into(), origin_feature: 1, name: "top|hole".into(), path: vec![7] };
+    let edge = ModelEdge { identity: None, body: "Plate".into(), origin_feature: 1, name: "top|hole".into(), path: vec![7] };
     view_mut(&mut d, id).centre_marks = Some(AutoMarks { exclude: vec![edge.clone()] });
     assert!(d.validate().is_ok());
     let mut other = edge.clone();
@@ -863,10 +863,10 @@ fn automatic_centre_mark_rule_refuses_invalid_or_duplicate_exclusions() {
     view_mut(&mut d, id).centre_marks.as_mut().unwrap().exclude.push(edge);
     assert!(d.validate().unwrap_err().to_string().contains("listed twice"));
     view_mut(&mut d, id).centre_marks.as_mut().unwrap().exclude =
-        vec![ModelEdge { body: String::new(), origin_feature: 0, name: "edge".into(), path: vec![] }];
+        vec![ModelEdge { identity: None, body: String::new(), origin_feature: 0, name: "edge".into(), path: vec![] }];
     assert!(d.validate().is_err());
     view_mut(&mut d, id).centre_marks.as_mut().unwrap().exclude =
-        vec![ModelEdge { body: "Plate".into(), origin_feature: 1, name: "edge".into(), path: vec![1] }; MAX_MARK_EXCLUSIONS + 1];
+        vec![ModelEdge { identity: None, body: "Plate".into(), origin_feature: 1, name: "edge".into(), path: vec![1] }; MAX_MARK_EXCLUSIONS + 1];
     assert!(d.validate().unwrap_err().to_string().contains("at most"));
 }
 
@@ -901,7 +901,7 @@ fn auto_mark_grouping_requires_complete_rims_and_topological_association() {
     use std::f64::consts::{PI, TAU};
 
     let edge = |name: &str, radius, depth, faces: &[u32], path: &[u64], spans: Vec<(f64, f64)>| CircularEdge {
-        edge: ModelEdge { body: "Part".into(), origin_feature: 1, name: name.into(), path: path.to_vec() },
+        edge: ModelEdge { identity: None, body: "Part".into(), origin_feature: 1, name: name.into(), path: path.to_vec() },
         index: name.as_bytes().first().copied().unwrap_or_default() as usize,
         faces: faces.to_vec(),
         center: Vec2::new(10.0, 20.0),
@@ -948,7 +948,7 @@ fn a_split_keyway_bore_with_one_piece_left_out_still_gets_a_mark() {
     use std::f64::consts::PI;
 
     let edge = |name: &str, spans: Vec<(f64, f64)>, bore: Option<usize>| CircularEdge {
-        edge: ModelEdge { body: "Part".into(), origin_feature: 1, name: name.into(), path: Vec::new() },
+        edge: ModelEdge { identity: None, body: "Part".into(), origin_feature: 1, name: name.into(), path: Vec::new() },
         index: name.as_bytes().first().copied().unwrap_or_default() as usize,
         faces: vec![1],
         center: Vec2::new(10.0, 20.0),
@@ -2069,7 +2069,7 @@ fn a_keyway_hole_with_partial_rims_is_one_mark_only_when_a_bore_owns_them() {
     // the bottom at depth -2) is one arc from 0.3 sweeping TAU - 0.6, which leaves a 0.6 rad gap, so
     // neither is a full rim. Both run round the wall face 5.
     let rim = |name: &str, depth: f64, bore: Option<usize>| CircularEdge {
-        edge: ModelEdge { body: "Plate".into(), origin_feature: 1, name: name.into(), path: Vec::new() },
+        edge: ModelEdge { identity: None, body: "Plate".into(), origin_feature: 1, name: name.into(), path: Vec::new() },
         index: name.as_bytes().first().copied().unwrap_or_default() as usize,
         faces: vec![5],
         center: Vec2::new(10.0, 20.0),
@@ -2141,7 +2141,7 @@ fn bolt_circles_group_holes_by_body_and_by_circle_not_by_rim_size() {
     use cad_values::{Plane, Vec2, Vec3};
 
     let top = Plane { origin: Vec3::new(0.0, 0.0, 0.0), x: Vec3::new(1.0, 0.0, 0.0), y: Vec3::new(0.0, 1.0, 0.0) };
-    let edge = |body: &str, name: String| ModelEdge { body: body.into(), origin_feature: 1, name, path: Vec::new() };
+    let edge = |body: &str, name: String| ModelEdge { identity: None, body: body.into(), origin_feature: 1, name, path: Vec::new() };
     let mark = |body: &str, x: f64, y: f64, radius: f64| MarkCandidate {
         center: Vec2::new(x, y),
         radius,

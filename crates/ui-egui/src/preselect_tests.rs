@@ -4924,6 +4924,38 @@ fn split_body_edit_keeps_the_side_names_of_saved_planes_and_surface_tools() {
 }
 
 #[test]
+fn split_body_edit_requires_its_saved_body_id_for_single_and_multiple_planes() {
+    for mode in 0..3 {
+        let mut app = app_with(json!([
+            {"command":"solid.box","params":{"length":10,"width":4,"height":5,"body_name":"Block"}},
+            {"command":"construct.plane.offset","params":{"base":"YZ","offset":2,"name":"Start"}},
+            {"command":"construct.plane.offset","params":{"base":"YZ","offset":7,"name":"End"}}
+        ]));
+        let mut params = if mode == 0 { json!({"body":"Block","plane":"Start"}) } else { json!({"body":"Block","trim_planes":["Start","End"]}) };
+        if mode == 2 {
+            params["trim_piece"] = json!({"sides":[true,false]});
+        }
+        let id = app.session.execute("solid.split_body", &params).unwrap()["feature"].as_u64().unwrap();
+        let edit = crate::dialogs::for_feature(&app, id, None).unwrap();
+        assert_eq!(edit.inputs[0].items, vec![Sel::Body { name: "Block".into() }]);
+        let tools = edit.inputs[1].items.clone();
+        assert_eq!(tools.len(), if mode == 0 { 1 } else { 2 });
+
+        let solidcraft_engine::doc::FeatureKind::Split { body_id: Some(body_id), .. } = &mut app.session.doc_mut().feature_mut(id).unwrap().kind
+        else {
+            panic!("the split records its source identity")
+        };
+        body_id.output = u64::MAX;
+        // The old alias still exists before the feature, so a name fallback would pick it.
+        assert!(app.session.model.state_before(id).body("Block").is_some());
+        let edit = crate::dialogs::for_feature(&app, id, None).unwrap();
+        assert!(edit.inputs[0].items.is_empty(), "mode {mode}: a stale identity requires a new body pick");
+        assert_eq!(edit.inputs[1].items, tools, "the saved splitting planes stay selected");
+        assert!(apply_commands(&app, &edit).is_err(), "mode {mode}: an absent input body cannot be applied");
+    }
+}
+
+#[test]
 fn split_body_edit_preserves_an_offset_plane_between_the_saved_sides() {
     use solidcraft_engine::doc::{FeatureKind, PlaneRef};
 
@@ -9429,6 +9461,163 @@ fn a_sketch_hidden_behind_a_face_is_not_picked_but_the_face_is() {
     let at = proj.to_screen(Vec3::new(15.0, 15.0, 0.0)).unwrap();
     let editing = crate::viewport::pick(&h.app, &proj, at);
     assert!(point(&editing), "the edited sketch's own point stays pickable: {editing:?}");
+}
+
+#[test]
+fn editing_a_typed_blend_leaves_a_missing_body_unselected() {
+    for (command, size) in [("solid.fillet", "radius"), ("solid.chamfer", "distance")] {
+        let mut h = crate::scenario::Harness::new();
+        for name in ["A", "B"] {
+            h.app.run("solid.box", json!({"length":40,"width":30,"height":20,"body_name":name})).unwrap();
+        }
+        let a = h.app.session.body_id_for_selection("A").unwrap();
+        let b = h.app.session.body_id_for_selection("B").unwrap();
+        let at = Vec3::new(40.0, 15.0, 20.0);
+        let made = h.app.run(command, json!({"body_id":a,"edges":[[at.x,at.y,at.z]],size:1})).unwrap();
+        let feature = made["feature"].as_u64().unwrap();
+        let opened = crate::dialogs::for_feature(&h.app, feature, None).unwrap();
+        assert!(matches!(&opened.inputs[0].items[..], [Sel::Edge { body, .. }] if body == "A"));
+
+        h.app.run("timeline.suppress", json!({"feature":a.feature,"suppressed":true})).unwrap();
+        let mut reopened = crate::dialogs::for_feature(&h.app, feature, None).unwrap();
+        assert_eq!(reopened.missing_edges, vec![at]);
+        assert!(reopened.inputs[0].items.is_empty(), "the coincident B edge was not picked");
+        assert_eq!(apply_commands(&h.app, &reopened).unwrap_err(), crate::dialogs::MISSING_EDGES);
+
+        reopened.remove_missing_edge(0);
+        reopened.pick(&h.app.session, crate::dialogs::edge_sel(&h.app.session, at).unwrap());
+        let (cmd, params) = apply_commands(&h.app, &reopened).unwrap().pop().unwrap();
+        h.app.run(&cmd, params).unwrap();
+        assert_eq!(h.app.session.doc.blend_body_ids[&feature], vec![b]);
+    }
+}
+
+#[test]
+fn editing_a_typed_blend_resolves_each_body_before_the_feature() {
+    let mut h = crate::scenario::Harness::new();
+    for (name, x) in [("A", 0), ("B", 80)] {
+        h.app.run("solid.box", json!({"corner":[x,0,0],"length":40,"width":30,"height":20,"body_name":name})).unwrap();
+    }
+    let a = h.app.session.body_id_for_selection("A").unwrap();
+    let b = h.app.session.body_id_for_selection("B").unwrap();
+    let made = h.app.run("solid.fillet", json!({"edges":[[40,15,20],[120,15,20]],"radius":1})).unwrap();
+    let feature = made["feature"].as_u64().unwrap();
+    assert_eq!(h.app.session.doc.blend_body_ids[&feature], vec![a, b]);
+    let opened = crate::dialogs::for_feature(&h.app, feature, None).unwrap();
+    assert!(matches!(&opened.inputs[0].items[..], [Sel::Edge { body: first, .. }, Sel::Edge { body: second, .. }] if first == "A" && second == "B"));
+
+    h.app.run("timeline.suppress", json!({"feature":a.feature,"suppressed":true})).unwrap();
+    let reopened = crate::dialogs::for_feature(&h.app, feature, None).unwrap();
+    assert_eq!(reopened.missing_edges, vec![Vec3::new(40.0, 15.0, 20.0)]);
+    assert!(matches!(&reopened.inputs[0].items[..], [Sel::Edge { body, .. }] if body == "B"));
+    assert_eq!(apply_commands(&h.app, &reopened).unwrap_err(), crate::dialogs::MISSING_EDGES);
+}
+
+#[test]
+fn editing_typed_fillets_restores_each_faces_body_after_the_edge_bindings() {
+    for mixed in [false, true] {
+        let mut h = crate::scenario::Harness::new();
+        for (name, x) in [("A", 0), ("B", 80), ("C", 160)] {
+            h.app.run("solid.box", json!({"corner":[x,0,0],"length":40,"width":30,"height":20,"body_name":name})).unwrap();
+        }
+        let [a, b, c] = ["A", "B", "C"].map(|name| h.app.session.body_id_for_selection(name).unwrap());
+        let params = if mixed {
+            json!({"edges":[[40,15,20],[200,15,20]],"faces":[[90,10,20]],"radius":1})
+        } else {
+            json!({"faces":[[10,10,20],[90,10,20]],"radius":1})
+        };
+        let feature = h.app.run("solid.fillet", params).unwrap()["feature"].as_u64().unwrap();
+        let owners = if mixed { vec![a, c, b] } else { vec![a, b] };
+        assert_eq!(h.app.session.doc.blend_body_ids[&feature], owners);
+        let volumes = |app: &crate::SolveApp| {
+            app.session
+                .model
+                .state()
+                .bodies
+                .iter()
+                .map(|body| (body.id, body.body.volume_at(1e-8).unwrap()))
+                .collect::<std::collections::BTreeMap<_, _>>()
+        };
+        let before = volumes(&h.app);
+        h.app.edit_feature(feature);
+        let edit = h.app.dialog.take().unwrap();
+        assert!(edit.missing_edges.is_empty());
+        let faces: Vec<_> = edit.inputs[0]
+            .items
+            .iter()
+            .filter_map(|pick| match pick {
+                Sel::Face { body, .. } => Some(body.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(faces, if mixed { vec!["B"] } else { vec!["A", "B"] });
+        let edges: Vec<_> = edit.inputs[0]
+            .items
+            .iter()
+            .filter_map(|pick| match pick {
+                Sel::Edge { body, .. } => Some(body.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(edges, if mixed { vec!["A", "C"] } else { Vec::new() });
+        let commands = apply_commands(&h.app, &edit).unwrap();
+        let params = &commands.last().unwrap().1["params"];
+        assert_eq!(params["faces"].as_array().unwrap().len(), if mixed { 1 } else { 2 });
+        assert_eq!(params.get("edges").and_then(|edges| edges.as_array()).map_or(0, Vec::len), if mixed { 2 } else { 0 });
+        crate::dialogs::run_dialog(&mut h.app, &edit).unwrap();
+        assert_eq!(h.app.session.doc.blend_body_ids[&feature], owners);
+        let after = volumes(&h.app);
+        assert_eq!(before.keys().collect::<Vec<_>>(), after.keys().collect::<Vec<_>>());
+        for (id, volume) in before {
+            assert!((after[&id] - volume).abs() < 1e-6, "mixed={mixed}, {id:?}: {} vs {volume}", after[&id]);
+        }
+    }
+}
+
+#[test]
+fn editing_a_typed_face_fillet_requires_reselection_when_its_body_is_missing() {
+    let mut h = crate::scenario::Harness::new();
+    for (name, x) in [("A", 0), ("B", 80), ("Other", 160)] {
+        h.app.run("solid.box", json!({"corner":[x,0,0],"length":40,"width":30,"height":20,"body_name":name})).unwrap();
+    }
+    let [a, b, other] = ["A", "B", "Other"].map(|name| h.app.session.body_id_for_selection(name).unwrap());
+    let at = Vec3::new(10.0, 10.0, 20.0);
+    let feature = h.app.run("solid.fillet", json!({"faces":[[10,10,20],[90,10,20]],"radius":1})).unwrap()["feature"].as_u64().unwrap();
+    assert_eq!(h.app.session.doc.blend_body_ids[&feature], vec![a, b]);
+    h.app.run("timeline.suppress", json!({"feature":a.feature,"suppressed":true})).unwrap();
+    h.app.run("timeline.edit", json!({"feature":other.feature,"set":{"corner":[0,0,0]}})).unwrap();
+    h.app.edit_feature(feature);
+    let mut edit = h.app.dialog.take().unwrap();
+    let before = h.app.session.model.state();
+    assert!(before.body_by_id(a).is_none());
+    assert!(before.body_by_id(other).unwrap().body.face_at_point(at).unwrap().is_some(), "another body occupies the missing face's pick");
+    assert_eq!(edit.missing_edges, vec![at]);
+    assert_eq!(edit.listed, Some(0));
+    assert!(matches!(&edit.inputs[0].items[..], [Sel::Face { body, .. }] if body == "B"));
+    assert_eq!(apply_commands(&h.app, &edit).unwrap_err(), crate::dialogs::MISSING_EDGES);
+    assert_eq!(crate::dialogs::preview_commands(&h.app, &edit).unwrap_err(), crate::dialogs::MISSING_EDGES);
+
+    edit.remove_missing_edge(0);
+    edit.pick(&h.app.session, crate::dialogs::face_sel(&h.app.session, at).unwrap());
+    crate::dialogs::run_dialog(&mut h.app, &edit).unwrap();
+    assert_eq!(h.app.session.doc.blend_body_ids[&feature], vec![b, other], "only an explicit new pick replaces the missing body");
+}
+
+#[test]
+fn editing_a_typed_blend_shows_the_active_occurrence_edge() {
+    let mut h = crate::scenario::Harness::new();
+    let part = h.app.run("component.create", json!({"name":"Part","grounded":false})).unwrap()["component"].as_u64().unwrap();
+    h.app.run("solid.box", json!({"length":40,"width":30,"height":20,"body_name":"Block"})).unwrap();
+    let body_id = h.app.session.body_id_for_selection("Block").unwrap();
+    let made = h.app.run("solid.fillet", json!({"body_id":body_id,"edges":[[40,15,20]],"radius":1})).unwrap();
+    let feature = made["feature"].as_u64().unwrap();
+    h.app.run("component.activate", json!({"component":"root"})).unwrap();
+    let copy = h.app.run("occurrence.copy", json!({"component":part,"translate":[80,0,0]})).unwrap()["occurrence"].as_u64().unwrap();
+    h.app.run("component.activate", json!({"component":part,"occurrence":copy})).unwrap();
+
+    let edit = crate::dialogs::for_feature(&h.app, feature, None).unwrap();
+    assert!(matches!(&edit.inputs[0].items[..], [Sel::Edge { body, point, .. }]
+        if body != "Block" && point.dist(Vec3::new(120.0, 15.0, 20.0)) < 1e-6));
 }
 
 #[test]

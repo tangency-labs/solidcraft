@@ -940,6 +940,11 @@ pub(crate) fn link_role(fid: u64, name: &str, depth: usize) -> String {
     link_role_inner(fid, name, depth, true)
 }
 
+/// A carried source face name as it appears on the linked feature.
+pub fn linked_face_name(feature: u64, source_name: &str) -> String {
+    format!("F{feature}:{}", link_role(feature, source_name, 0))
+}
+
 /// Pre-piece-role form of [`link_role`] (`F<fid>:link:…` for every qualifier), kept as a synonym
 /// on linked faces so assemblies saved before split/fold piece roles kept their prefix still match.
 fn legacy_link_role(fid: u64, name: &str, depth: usize) -> String {
@@ -1435,6 +1440,7 @@ impl crate::ModelBody {
     /// meets it where it is placed (a mirror's round after its join, #19451).
     pub(crate) fn remade(&self, made: Traced) -> Self {
         let mut remade = Self::traced_new(self.name.clone(), made, self.feature);
+        remade.copy_identity_from(self);
         remade.component = self.component;
         remade.transferred = self.transferred;
         remade.kept_removed = self.kept_removed;

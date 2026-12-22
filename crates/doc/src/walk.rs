@@ -176,6 +176,7 @@ impl Walk for crate::document::SharedNet {}
 impl Walk for crate::document::EditField {}
 impl Walk for crate::document::EditFaceBase {}
 impl Walk for crate::document::SplitSheet {}
+impl Walk for crate::BodyId {}
 impl Walk for crate::document::RuledMode {}
 impl Walk for crate::document::RuledCorners {}
 impl Walk for crate::document::FilletTrim {}

@@ -53,7 +53,7 @@ impl ConfigTable {
         for (index, column) in self.columns.iter().enumerate() {
             if let Column::FaceAppearance(target) = column
                 && maps.bodies.contains_key(&target.body)
-                && !maps.features.contains_key(&target.origin_feature)
+                && (!maps.features.contains_key(&target.origin_feature) || target.body_id.is_some_and(|id| !maps.features.contains_key(&id.feature)))
             {
                 return Err(DocError::Invalid(format!(
                     "cannot copy configured face `{}`: imported foreign body has no certified cloned lineage",
@@ -74,6 +74,11 @@ impl ConfigTable {
                         target.body = body.clone();
                         target.name = crate::persistent_name::map_features(&target.name, &maps.features).unwrap_or_else(|| target.name.clone());
                         target.origin_feature = *origin;
+                        if let Some(id) = &mut target.body_id
+                            && let Some(feature) = maps.features.get(&id.feature)
+                        {
+                            id.feature = *feature;
+                        }
                         if let Some(certificate) = &mut target.certificate {
                             certificate.remap_features(&maps.features);
                         }
@@ -199,6 +204,7 @@ mod tests {
                 Column::Appearance("Old".into()),
                 Column::ComponentAppearance(2),
                 Column::FaceAppearance(ConfigFaceTarget {
+                    body_id: None,
                     body: "Old".into(),
                     origin_feature: 3,
                     name: "F3:+z".into(),
@@ -259,6 +265,7 @@ mod tests {
             columns: vec![
                 Column::Param("width".into()),
                 Column::FaceAppearance(ConfigFaceTarget {
+                    body_id: None,
                     body: "Foreign".into(),
                     origin_feature: 3,
                     name: "F3:+z".into(),

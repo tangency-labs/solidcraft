@@ -39,7 +39,7 @@ fn issues(id: &str, p: Value) -> Vec<String> {
 fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<CopyParams>(), &["features"]);
     assert_keys(input_schema_for::<PasteParams>(), &["component", "component_path", "from_design", "translate"]);
-    assert_keys(input_schema_for::<AddParams>(), &["feature", "params"]);
+    assert_keys(input_schema_for::<AddParams>(), &["blend_body_ids", "combine_body_ids", "feature", "params"]);
     assert_keys(input_schema_for::<ExportScriptParams>(), &["path"]);
 }
 

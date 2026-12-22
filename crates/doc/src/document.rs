@@ -2308,6 +2308,9 @@ pub enum FeatureKind {
     /// through `point`, its surface extended) when `tool` is set.
     Split {
         body: BodyName,
+        /// Identity of the body selected by a new Split Body command.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        body_id: Option<crate::BodyId>,
         plane: PlaneRef,
         /// A point in the target body's own frame. The piece at the point keeps the body's name.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -7364,16 +7367,20 @@ impl Feature {
             return;
         }
         let per = self.body_names.len() / old.len();
-        let names: Vec<String> = bodies
-            .iter()
-            .flat_map(|b| {
-                let start = old.iter().position(|o| o == b).and_then(|j| j.checked_mul(per));
-                start
-                    .and_then(|start| self.body_names.get(start..start.saturating_add(per)))
-                    .map_or_else(|| vec![String::new(); per], <[String]>::to_vec)
-            })
-            .collect();
-        self.body_names = names;
+        let slots: Vec<_> = bodies.iter().map(|body| old.iter().position(|source| source == body).map(|index| index * per)).collect();
+        let remap = |names: &[String]| -> Vec<String> {
+            slots
+                .iter()
+                .flat_map(|start| (0..per).map(move |offset| start.and_then(|start| names.get(start + offset)).cloned().unwrap_or_default()))
+                .collect()
+        };
+        self.body_names = remap(&self.body_names);
+        if !self.requested_body_names.is_empty() {
+            self.requested_body_names = remap(&self.requested_body_names);
+            while self.requested_body_names.last().is_some_and(String::is_empty) {
+                self.requested_body_names.pop();
+            }
+        }
     }
 }
 
@@ -7816,6 +7823,40 @@ pub struct Document {
     pub marker: Option<usize>,
     #[serde(default)]
     pub next_id: u64,
+    #[serde(skip)]
+    pub body_id_history: crate::BodyIdHistory,
+    /// Definition IDs present at the saved timeline position. Legacy files derive the same
+    /// IDs from their feature outputs and populate this inventory on their next save.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub body_ids: std::collections::BTreeSet<crate::BodyId>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub body_id_slots: std::collections::BTreeMap<u64, crate::BodyIdSlots>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub body_labels: std::collections::BTreeMap<u64, std::collections::BTreeMap<u64, String>>,
+    /// Persistent assignments and their compatibility projection into the modelling record.
+    #[serde(default, skip_serializing_if = "crate::BodyProperties::is_empty")]
+    pub body_properties: crate::BodyProperties,
+    /// Body operands as they were resolved in the feature's own timeline state.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub feature_body_ids: std::collections::BTreeMap<u64, std::collections::BTreeMap<String, crate::FeatureBodyReference>>,
+    /// Stable identities of pieces after a split, with the lineage that proves their match.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub split_body_slots: std::collections::BTreeMap<u64, crate::SplitIdentitySlotList>,
+    /// Persistent source numbers of each body pattern, including removed sources.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub pattern_body_slots: std::collections::BTreeMap<u64, Vec<Option<crate::FeatureBodyReference>>>,
+    /// Named ways to show the design, independent of geometry and physical materials.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub display_states: std::collections::BTreeMap<String, crate::DisplayState>,
+    /// Old files did not distinguish requested names from pinned ones. Preserve their existing
+    /// split names without treating those pins as new modelling or configuration requests.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub legacy_split_name_pins: std::collections::BTreeSet<u64>,
+    /// Body definitions selected for each saved blend edge, by feature id.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub blend_body_ids: std::collections::BTreeMap<u64, Vec<crate::BodyId>>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub combine_body_ids: std::collections::BTreeMap<u64, crate::CombineBodyIds>,
     /// Body names the design used and must not use again: a name a `body.rename` freed (#4957).
     /// The design's own counter starts over at every evaluation, so without these a design that
     /// is evaluated again after a rename hands the freed name to the next body, and a script
@@ -8096,6 +8137,9 @@ pub struct Visibility {
     /// nothing.
     #[serde(skip_serializing_if = "crate::display_opacity::unset")]
     pub opacity: std::sync::Arc<crate::display_opacity::DisplayOpacity>,
+    /// Persistent visibility, locks and opacity by definition identity and occurrence path.
+    #[serde(skip_serializing_if = "crate::body_properties::BodyViewProperties::is_empty")]
+    pub body_id_properties: std::sync::Arc<crate::body_properties::BodyViewProperties>,
     /// Placements turned off, by exact occurrence path, with all their descendants: still drawn,
     /// see-through, and still counted in mass, the bill of materials and joints, but a click on
     /// one of their faces goes through to an enabled part behind it. Their edges and vertices
@@ -8153,6 +8197,7 @@ impl Visibility {
             && self.locked_bodies.is_empty()
             && self.hidden_folders.is_empty()
             && self.opacity.is_empty()
+            && self.body_id_properties.is_empty()
             && self.disabled_occurrences.is_empty()
     }
 }
@@ -8486,14 +8531,15 @@ impl Document {
 
     /// The id [`Self::allocate_model_id`] gives next, reserving nothing.
     pub fn next_model_id(&self) -> u64 {
-        self.next_id.max(1)
+        self.next_unused_feature_id()
     }
 
     /// Reserve an identity for a feature, a component or an occurrence. These kinds take the
     /// counter alone: unlike [`Self::allocate_id`] they skip the floor over the other kinds'
     /// ids, which gives the same id in a healthy design, where the counter is past every id.
     pub fn allocate_model_id(&mut self) -> Result<u64> {
-        Self::take_id(&mut self.next_id, 1)
+        let floor = self.next_model_id();
+        Self::take_id(&mut self.next_id, floor)
     }
 
     /// Where every new id is taken from the counter: the counter, or `floor` if that is larger,
@@ -8538,6 +8584,18 @@ impl Document {
             features: Vec::new(),
             marker: None,
             next_id: 1,
+            body_id_history: Default::default(),
+            body_ids: Default::default(),
+            body_id_slots: Default::default(),
+            body_labels: Default::default(),
+            body_properties: Default::default(),
+            feature_body_ids: Default::default(),
+            split_body_slots: Default::default(),
+            pattern_body_slots: Default::default(),
+            display_states: Default::default(),
+            legacy_split_name_pins: Default::default(),
+            blend_body_ids: Default::default(),
+            combine_body_ids: Default::default(),
             reserved_body_names: Default::default(),
             first_box_picks: Default::default(),
             deleted_feature_names: Default::default(),
@@ -8685,6 +8743,18 @@ impl Document {
         remap_body_map(&mut self.body_offsets, pairs);
         remap_body_map(&mut self.body_components, pairs);
         let renames: std::collections::HashMap<&str, &str> = pairs.iter().copied().collect();
+        self.rename_body_property_aliases(&renames);
+        for references in self.feature_body_ids.values_mut() {
+            if references.keys().any(|alias| renames.contains_key(alias.as_str())) {
+                *references = std::mem::take(references)
+                    .into_iter()
+                    .map(|(alias, reference)| {
+                        let name = renames.get(alias.as_str()).map(|name| (*name).to_owned()).unwrap_or(alias);
+                        (name, reference)
+                    })
+                    .collect();
+            }
+        }
         let targets: std::collections::HashSet<&str> = pairs.iter().map(|&(_, new)| new).collect();
         for f in &mut self.appearances.faces {
             if let Some(&new) = renames.get(f.body.as_str()) {
@@ -8935,6 +9005,7 @@ impl Document {
         expected.rename_body_keys(&old, &new);
         // The first edit after an undo raises the id counter past every id given out: not a change to a body.
         expected.next_id = self.next_id;
+        expected.body_labels.clone_from(&self.body_labels);
         // The canvases the rename pointed at the new name ([`Document::rename_canvas_body`]).
         for (c, now) in expected.canvases.iter_mut().zip(&self.canvases) {
             if c.plane != now.plane && crate::clipboard::renamed_face_plane(&c.plane, &old, &new).as_ref() == Some(&now.plane) {
@@ -9022,6 +9093,18 @@ impl Document {
             features,
             marker,
             next_id,
+            body_id_history,
+            body_ids,
+            body_id_slots,
+            body_labels,
+            body_properties,
+            feature_body_ids,
+            split_body_slots,
+            pattern_body_slots,
+            display_states,
+            legacy_split_name_pins,
+            blend_body_ids,
+            combine_body_ids,
             reserved_body_names,
             first_box_picks,
             deleted_feature_names,
@@ -9086,6 +9169,22 @@ impl Document {
             && (leave(DesignPart::Appearances) || *appearances == other.appearances)
             && (leave(DesignPart::Browser)
                 || (*browser_groups == other.browser_groups && *browser_order == other.browser_order && *next_id == other.next_id))
+            && (if leave(DesignPart::Browser) {
+                body_properties.same_outside_browser(&other.body_properties)
+            } else {
+                *body_properties == other.body_properties
+            })
+            && *body_id_history == other.body_id_history
+            && *body_ids == other.body_ids
+            && *body_id_slots == other.body_id_slots
+            && *body_labels == other.body_labels
+            && *feature_body_ids == other.feature_body_ids
+            && *split_body_slots == other.split_body_slots
+            && *pattern_body_slots == other.pattern_body_slots
+            && *display_states == other.display_states
+            && *legacy_split_name_pins == other.legacy_split_name_pins
+            && *blend_body_ids == other.blend_body_ids
+            && *combine_body_ids == other.combine_body_ids
             && *visibility == other.visibility
             && *view_frame == other.view_frame
             && *home_view == other.home_view
@@ -9287,7 +9386,7 @@ impl Document {
             let c = look.as_ref().map(|l| l.rgb()).or_else(|| b.body.color()).or_else(|| b.imported.as_ref().and_then(|i| i.color));
             let face_colors = match &face_overrides {
                 Some(by_body) => {
-                    let overrides = by_body.get(b.definition_name()).map_or(&[][..], Vec::as_slice);
+                    let overrides = self.model_body_property_key(b).and_then(|name| by_body.get(name)).map_or(&[][..], Vec::as_slice);
                     self.face_colors_with_overrides(b, overrides)
                 }
                 None => self.imported_face_colors(b),
@@ -9560,13 +9659,14 @@ impl Document {
             return None;
         }
         *budget -= 1;
+        let source_feature = creators.find(current).map(|(feature, _)| feature.id);
         match creators.copy_material_sources(current) {
             CopyMaterialSources::None => None,
-            CopyMaterialSources::Single(seed) => self.resolve_seed_material(seed, root, creators, visited, budget),
+            CopyMaterialSources::Single(seed) => self.resolve_seed_material(seed, source_feature, root, creators, visited, budget),
             CopyMaterialSources::Unanimous(seeds) => {
                 let mut unanimous: Option<(&'a str, &'a str)> = None;
                 for seed in seeds {
-                    let mat = self.resolve_seed_material(seed.0.as_str(), root, creators, visited, budget)?;
+                    let mat = self.resolve_seed_material(seed.0.as_str(), source_feature, root, creators, visited, budget)?;
                     match unanimous {
                         None => unanimous = Some(mat),
                         Some(first) if !mat.1.eq_ignore_ascii_case(first.1) => return None,
@@ -9581,6 +9681,7 @@ impl Document {
     fn resolve_seed_material<'a>(
         &'a self,
         seed: &'a str,
+        source_feature: Option<u64>,
         root: &str,
         creators: &BodyCreators<'a>,
         visited: &mut Vec<&'a str>,
@@ -9589,8 +9690,13 @@ impl Document {
         if seed == root || visited.contains(&seed) {
             return None;
         }
-        if let Some((key, m)) = self.materials.get_key_value(seed) {
-            return Some((key.as_str(), m.as_str()));
+        let saved = source_feature.and_then(|feature| self.feature_body_ids.get(&feature)).and_then(|references| references.get(seed));
+        let assigned = match saved {
+            Some(reference) => self.body_id_material_entry(reference.id),
+            None => self.materials.get_key_value(seed).map(|(key, material)| (key.as_str(), material.as_str())),
+        };
+        if assigned.is_some() {
+            return assigned;
         }
         visited.push(seed);
         let result = self.resolved_inherited_material(seed, root, creators, visited, budget);
@@ -9709,7 +9815,7 @@ impl Document {
                 if b.transferred || b.source_name.is_some() {
                     b.component
                 } else {
-                    self.body_components.get(&b.name).copied().unwrap_or_else(|| features.get(&b.feature).copied().unwrap_or(0))
+                    self.model_body_component_override(b).unwrap_or_else(|| features.get(&b.feature).copied().unwrap_or(0))
                 }
             })
             .collect()
@@ -9730,8 +9836,15 @@ impl Document {
         if body.transferred || body.source_name.is_some() {
             body.component
         } else {
-            self.legacy_body_component_with(&body.name, body.feature, feature_component)
+            self.model_body_component_override(body).unwrap_or_else(|| feature_component(body.feature).unwrap_or(0))
         }
+    }
+
+    pub(crate) fn model_body_component_override(&self, body: &crate::ModelBody) -> Option<u64> {
+        self.model_body_property_key(body)
+            .and_then(|name| self.body_components.get(name))
+            .copied()
+            .or_else(|| self.body_properties.dormant_body_component(body.id))
     }
 
     /// [`Document::legacy_body_component`]'s rule, written once: the component the body was moved
@@ -9742,7 +9855,13 @@ impl Document {
 
     /// Recorded transfers already converted geometry into the new local frame.
     pub fn model_body_offset(&self, body: &crate::ModelBody) -> Option<&crate::Mat> {
-        if body.transferred { None } else { self.body_offsets.get(&body.name) }
+        if body.transferred {
+            None
+        } else {
+            self.model_body_property_key(body)
+                .and_then(|name| self.body_offsets.get(name))
+                .or_else(|| self.body_properties.dormant_body_offset(body.id))
+        }
     }
 
     /// The frame `body`'s geometry is in, placed through the occurrence path `path` (empty: its

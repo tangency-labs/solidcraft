@@ -4065,6 +4065,19 @@ impl Session {
         true
     }
 
+    /// Resolve a current selection key to the definition that its placement shows.
+    pub fn body_id_for_selection(&self, key: &str) -> Option<solidcraft_doc::BodyId> {
+        let name = self.own_body_name(key)?;
+        self.model.state().body(&name).map(|body| body.id).filter(|id| id.feature != 0)
+    }
+
+    pub fn body_label_for_selection(&self, key: &str) -> Option<String> {
+        let id = self.body_id_for_selection(key)?;
+        let state = self.model.state();
+        let index = state.bodies.iter().position(|body| body.id == id)?;
+        self.doc.unique_body_labels(&state.bodies).into_iter().nth(index).map(std::borrow::Cow::into_owned)
+    }
+
     /// A component by its id or name, or by the name of one of its placements (`K:2`); never the
     /// root.
     pub(crate) fn component_or_placement(&self, key: &str) -> solidcraft_doc::Result<Option<u64>> {
@@ -4880,39 +4893,52 @@ impl Session {
             self.body_name_passes += 1;
         }
         self.pin_body_names_pass();
+        let before_ids = self.doc.clone();
+        self.model.pin_feature_body_references(&mut self.doc);
+        self.model.pin_split_body_slots(&mut self.doc);
+        self.model.pin_pattern_body_slots(&mut self.doc);
+        if !Arc::ptr_eq(&before_ids, &self.doc) {
+            // These pins record the operands and outputs that this evaluation already used.
+            let changed: Vec<_> = self
+                .doc
+                .features
+                .iter()
+                .map(|feature| feature.id)
+                .filter(|id| {
+                    before_ids.feature_body_ids.get(id) != self.doc.feature_body_ids.get(id)
+                        || before_ids.split_body_slots.get(id) != self.doc.split_body_slots.get(id)
+                        || before_ids.pattern_body_slots.get(id) != self.doc.pattern_body_slots.get(id)
+                })
+                .collect();
+            let keep = self.model.pinned_prefix(&before_ids, &changed);
+            self.model.refingerprint_shared(&self.doc, keep);
+        }
         self.names_pinned = Some((self.doc.clone(), Arc::downgrade(&self.model.state())));
     }
 
-    // Only a table that proves mutual exclusion may keep a requested name through overlap.
-    fn doc_configuration_alternatives(doc: &Document, first: u64, second: u64) -> bool {
-        use solidcraft_doc::config::{Column, suppression_cell};
-
-        let table = &doc.configs;
-        if first == second || table.rows.is_empty() {
-            return false;
+    /// Keep persisted identity records and the compatibility view in sync once per committed edit.
+    pub(crate) fn sync_body_properties(&mut self, previous: Option<(&Document, &Visibility, Option<&solidcraft_doc::ModelState>)>) {
+        if self.model.is_stale() {
+            return;
         }
-        let driven = doc.configuration_suppression_targets();
-        if !driven.contains(&first) || !driven.contains(&second) {
-            return false;
+        if self.doc.has_body_scoped_properties() {
+            let unprojected = self.doc.clone();
+            let doc = Arc::make_mut(&mut self.doc);
+            if !doc.reconcile_evaluated_body_properties(previous.map(|x| x.0), previous.and_then(|x| x.2), &self.model) {
+                self.doc = unprojected;
+            } else if self.doc.body_offsets != unprojected.body_offsets || self.doc.body_components != unprojected.body_components {
+                self.refresh();
+            } else {
+                self.refresh_render(&unprojected);
+            }
         }
-        if table.rules.is_empty() && !table.columns.iter().any(|column| matches!(column, Column::SuppressFolder(_))) {
-            let column = |id| table.columns.iter().position(|column| *column == Column::Suppress(id));
-            let (Some(a), Some(b)) = (column(first), column(second)) else { return false };
-            return table.rows.iter().all(|row| {
-                let suppressed = |index: usize| row.cells.get(index).and_then(|cell| suppression_cell(cell.as_str()).ok());
-                matches!((suppressed(a), suppressed(b)), (Some(a), Some(b)) if a || b)
-            });
+        if self.doc.reconcile_body_visibility(&mut self.visibility, previous.map(|x| x.1), &self.model.state()) {
+            self.refresh_display();
         }
-        // Rules and folders can override feature cells; use the same effective suppression as activation.
-        table.rows.iter().all(|row| {
-            let mut trial = doc.clone();
-            trial.apply_configuration(row.id).is_ok()
-                && matches!((trial.feature(first), trial.feature(second)), (Some(a), Some(b)) if a.suppressed || b.suppressed)
-        })
     }
 
     fn configuration_alternatives(&self, first: u64, second: u64) -> bool {
-        Self::doc_configuration_alternatives(&self.doc, first, second)
+        self.doc.configuration_alternative_producers(first, second)
     }
 
     /// Per feature whose requested names a configuration alternative holds: whether they are the
@@ -4943,11 +4969,11 @@ impl Session {
                         other.id != feature.id
                             && !other.suppressed
                             && holds(other, base)
-                            && !Self::doc_configuration_alternatives(doc, feature.id, other.id)
+                            && !doc.configuration_alternative_producers(feature.id, other.id)
                     });
                     if !held_by_active
                         && doc.features.iter().any(|other| {
-                            other.id != feature.id && holds(other, base) && Self::doc_configuration_alternatives(doc, feature.id, other.id)
+                            other.id != feature.id && holds(other, base) && doc.configuration_alternative_producers(feature.id, other.id)
                         })
                     {
                         *slot = base.to_string();
@@ -5344,7 +5370,18 @@ impl Session {
                 || self.doc.differs_only_in_user_parameter_groups(&before.doc)
                 || self.doc.differs_only_in_drawings(&before.doc)
                 || self.doc.differs_only_in_sketch_colors(&before.doc)
+                || self.display_labels_only_change(&before.doc)
                 || self.cable_routes_only_change(&before.doc))
+    }
+
+    fn display_labels_only_change(&self, previous: &Document) -> bool {
+        if self.doc.body_labels == previous.body_labels && self.doc.display_states == previous.display_states {
+            return false;
+        }
+        let mut normalized = previous.clone();
+        normalized.body_labels.clone_from(&self.doc.body_labels);
+        normalized.display_states.clone_from(&self.doc.display_states);
+        normalized == *self.doc
     }
 
     fn cable_routes_only_change(&self, previous: &Document) -> bool {
@@ -5496,6 +5533,7 @@ impl Session {
         let before_ptr = Arc::as_ptr(&self.doc) as usize;
         let keep = self.model.pinned_prefix(&self.doc, &[]);
         let refreshed_before = self.refreshed_doc.clone();
+        let body_state = self.model.state();
         let mut changed = false;
         for (id, sources) in candidates {
             if !self.model.result(id).is_some_and(|r| r.error.is_none() && !r.skipped && !r.stale) {
@@ -5519,7 +5557,11 @@ impl Session {
                     && self.doc.configs.columns.iter().any(|col| matches!(col, solidcraft_doc::config::Column::Appearance(name) if name == &copy));
                 if !config_governs_appearance
                     && !self.doc.appearances.bodies.contains_key(&copy)
-                    && let Some(look) = self.doc.appearances.bodies.get(&source).cloned()
+                    && let Some(look) = body_state
+                        .body(&source)
+                        .and_then(|body| self.doc.model_body_property_key(body))
+                        .and_then(|name| self.doc.appearances.bodies.get(name))
+                        .cloned()
                 {
                     self.doc_mut().appearances.bodies.insert(copy.clone(), look);
                     changed = true;
@@ -6340,6 +6382,7 @@ impl Session {
                     let render_only = self.replacements == replacements && self.render_only_change(&before);
                     let display_only = !changed && hidden;
                     let previous_doc = before.doc.clone();
+                    let previous_visibility = (outermost && live_edit.is_none()).then(|| before.visibility.clone());
                     // One undo step per command: the outermost one saves it, for itself or for an
                     // undoable command it ran (#12393), unless it replaced the session (opening a design starts
                     // a fresh history). A command run inside another saves none.
@@ -6420,12 +6463,22 @@ impl Session {
                         if !display_only
                             && self.replacements == replacements
                             && !matches!(spec.id, "edit.undo" | "edit.redo" | "edit.restore_checkpoint")
-                            && before_state.is_some_and(|prev| !Arc::ptr_eq(&prev, &self.model.state()))
+                            && before_state.as_ref().is_some_and(|prev| !Arc::ptr_eq(prev, &self.model.state()))
                         {
                             self.inherit_new_copy_appearances(&previous_copies);
                         }
                         self.pin_body_names();
                         self.pin_dropped_link_names();
+                    }
+                    if let Some(previous_visibility) = &previous_visibility
+                        && !is_save
+                        && !self.deferred_dirty
+                        && !leaves_evaluation
+                    {
+                        let continuing =
+                            self.replacements == replacements && !matches!(spec.id, "edit.undo" | "edit.redo" | "edit.restore_checkpoint");
+                        let previous = continuing.then_some((previous_doc.as_ref(), previous_visibility, before_state.as_deref()));
+                        self.sync_body_properties(previous);
                     }
                     // Checkpoint restoration restores matching provenance with history;
                     // its rollback delta must not re-mark the reverted owners.
@@ -6759,6 +6812,9 @@ impl Session {
         });
         self.doc_generation = self.doc_generation.wrapping_add(1);
         self.doc = c.doc;
+        if self.document_id == c.document_id {
+            self.doc.reserve_undone_body_ids(&before.doc);
+        }
         self.document_id = c.document_id;
         self.design_revision = solidcraft_doc::ids::new_design_revision();
         // A row put on the design after the checkpoint is gone with it.
@@ -7966,7 +8022,7 @@ impl Session {
         let same_names = renames.is_empty() && computed.doc.occurrences == self.doc.occurrences;
         // Each computed step's undo restores the view at acceptance: what this session hid or
         // showed meanwhile, and what the computation's earlier steps hid or showed.
-        let live = &self.visibility;
+        let live = self.visibility.clone();
         for (i, before) in computed.undo.iter_mut().enumerate() {
             if same_names || (i == 0 && Arc::ptr_eq(&before.doc, &self.doc)) {
                 rebase_hidden(&mut before.visibility.hidden_bodies, &live.hidden_bodies, &start.hidden_bodies);
@@ -8059,6 +8115,9 @@ impl Session {
         self.ids = computed.ids;
         self.model = computed.model;
         self.kept_watch.take_new(&computed.kept_watch);
+        if !self.model.is_stale() {
+            self.doc.reconcile_body_visibility(&mut self.visibility, Some(&live), &self.model.state());
+        }
         // A copy taken while the design was rebuilt beside the window, back after that rebuild
         // landed: its model is built on the other build's, so the design is rebuilt again.
         if computed.recheck.is_some() && self.recheck.is_none() {
@@ -8919,6 +8978,18 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         features: _,
         marker,
         next_id,
+        body_id_history: _,
+        body_ids: _,
+        body_id_slots,
+        body_labels,
+        body_properties,
+        feature_body_ids,
+        split_body_slots,
+        pattern_body_slots,
+        display_states,
+        legacy_split_name_pins,
+        blend_body_ids,
+        combine_body_ids,
         reserved_body_names,
         first_box_picks,
         components,
@@ -8994,6 +9065,16 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         && *user_parameter_groups == b.user_parameter_groups
         && *marker == b.marker
         && *next_id == b.next_id
+        && *body_id_slots == b.body_id_slots
+        && *body_labels == b.body_labels
+        && *body_properties == b.body_properties
+        && *feature_body_ids == b.feature_body_ids
+        && *split_body_slots == b.split_body_slots
+        && *pattern_body_slots == b.pattern_body_slots
+        && *display_states == b.display_states
+        && *legacy_split_name_pins == b.legacy_split_name_pins
+        && *blend_body_ids == b.blend_body_ids
+        && *combine_body_ids == b.combine_body_ids
         && *reserved_body_names == b.reserved_body_names
         && *first_box_picks == b.first_box_picks
         && *components == b.components

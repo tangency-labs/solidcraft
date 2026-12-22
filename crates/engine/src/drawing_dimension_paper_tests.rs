@@ -40,7 +40,7 @@ fn dimension(kind: DimensionKind, offset_mm: f64, text: TextPlace) -> Dimension 
 }
 
 fn edge() -> ModelEdge {
-    ModelEdge { body: "B".into(), origin_feature: 1, name: "e".into(), path: Vec::new() }
+    ModelEdge { identity: None, body: "B".into(), origin_feature: 1, name: "e".into(), path: Vec::new() }
 }
 
 /// An angle's line: the edge above.
@@ -50,6 +50,7 @@ fn arm() -> AngleArm {
 
 fn corner() -> ModelPoint {
     ModelPoint::Body(solidcraft_doc::drawing::dimension::BodyPoint {
+        identity: None,
         body: "B".into(),
         origin_feature: 1,
         edges: vec!["e".into(), "f".into()],
@@ -62,7 +63,7 @@ fn corner() -> ModelPoint {
 }
 
 fn face() -> ModelFace {
-    ModelFace { body: "B".into(), origin_feature: 1, name: "f".into(), path: Vec::new() }
+    ModelFace { identity: None, body: "B".into(), origin_feature: 1, name: "f".into(), path: Vec::new() }
 }
 
 fn read(points: &[[f64; 2]], text: &str) -> Resolved {
@@ -2436,6 +2437,7 @@ fn an_exact_dimension_draws_its_number_in_a_box() {
 fn linear_extension_lines_clear_edge_on_rim_reach_with_gap() {
     let linear_kind = DimensionKind::Linear {
         a: solidcraft_doc::drawing::dimension::ModelPoint::Body(solidcraft_doc::drawing::dimension::BodyPoint {
+            identity: None,
             body: "Shaft".into(),
             origin_feature: 1,
             edges: vec!["F1:rim_a".into()],
@@ -2446,6 +2448,7 @@ fn linear_extension_lines_clear_edge_on_rim_reach_with_gap() {
             path: Vec::new(),
         }),
         b: solidcraft_doc::drawing::dimension::ModelPoint::Body(solidcraft_doc::drawing::dimension::BodyPoint {
+            identity: None,
             body: "Shaft".into(),
             origin_feature: 1,
             edges: vec!["F1:rim_b".into()],
@@ -2634,6 +2637,7 @@ fn an_in_line_edge_on_a_view_turned_30_degrees_is_found() {
 fn linear_extension_lines_start_past_hole_centre_mark_ends() {
     let pt = |edge: &str, centre: bool| {
         solidcraft_doc::drawing::dimension::ModelPoint::Body(solidcraft_doc::drawing::dimension::BodyPoint {
+            identity: Default::default(),
             body: "Plate".into(),
             origin_feature: 1,
             edges: vec![edge.into()],

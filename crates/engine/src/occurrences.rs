@@ -702,6 +702,7 @@ impl Session {
         };
         self.visibility.hidden_bodies.retain_mut(remap);
         self.visibility.locked_bodies.retain_mut(remap);
+        self.visibility.rename_body_view_aliases(&names);
         if let Some(before) = self.visibility.before_isolate.as_mut() {
             before.hidden_bodies.retain_mut(remap);
             let mut shown: Vec<String> = std::mem::take(&mut before.shown_bodies).into_iter().collect();

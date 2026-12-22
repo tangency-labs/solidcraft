@@ -2064,11 +2064,16 @@ fn join_meeting_nothing_keeps_the_first_body() {
 fn join_touching_along_an_edge_keeps_a_separate_body() {
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
+    let original = s.model.state().bodies[0].id;
     let r = run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [10, 10, 0], "operation": "join"}));
     assert_eq!(r["notice"]["contact"], "along_edge", "{r}");
     assert_eq!(r["notice"]["message"], "These bodies only touch along an edge, so they were kept as separate bodies.", "{r}");
     assert_eq!(r["notice"]["action"]["params"]["set"], json!({"touching": "one_body"}), "{r}");
-    assert_eq!(s.model.state().bodies.len(), 2);
+    let state = s.model.state();
+    assert_eq!(state.bodies.len(), 2);
+    assert!(state.body_by_id(original).is_some());
+    assert!(state.bodies.iter().all(|body| body.id.feature != 0));
+    assert_ne!(state.bodies[0].id, state.bodies[1].id);
 }
 
 /// #34911: two parallel cylinders overlapping by one tolerance (0.00001 mm) or tangent over a
@@ -7129,6 +7134,520 @@ fn split_body_plane_trim_can_keep_either_side_and_refuses_an_invalid_piece() {
     }
 }
 
+#[test]
+fn explicit_pipe_and_sweep_path_reselection_repairs_same_alias_without_retargeting_omitted_paths() {
+    for sweep in [false, true] {
+        let mut s = Session::default();
+        for (name, height) in [("SeedA", 10), ("SeedB", 20)] {
+            run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": height, "body_name": name, "operation": "new"}));
+        }
+        let pattern = run(
+            &mut s,
+            "solid.pattern.rectangular",
+            json!({
+                "bodies": ["SeedA"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 60, "body_names": ["CopyP"]
+            }),
+        )["feature"]
+            .as_u64()
+            .unwrap();
+        let old_path = s.model.state().body("CopyP").unwrap().id;
+        let mut params = json!({"path_body": "CopyP", "path_edges": [[80, 0, 0]], "operation": "new", "body_name": "Tube"});
+        let command = if sweep {
+            let plane = run(&mut s, "construct.plane.offset", json!({"base": "YZ", "offset": 60}))["feature"].clone();
+            let sketch = run(&mut s, "sketch.create", json!({"plane": plane}))["sketch"].clone();
+            run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 1}));
+            run(&mut s, "sketch.finish", json!({}));
+            params["sketch"] = sketch;
+            "solid.sweep"
+        } else {
+            params["diameter"] = json!(2);
+            "solid.pipe"
+        };
+        let feature = run(&mut s, command, params.clone())["feature"].as_u64().unwrap();
+        assert_eq!(s.doc.feature_body_ids[&feature]["CopyP"].id, old_path);
+        // Names normally follow their original Pattern source. Explicitly reuse this alias
+        // on the replacement so the repair must distinguish its new identity from the old one.
+        run(&mut s, "timeline.edit", json!({"feature": pattern, "set": {"bodies": ["SeedB"], "body_names": ["CopyP"]}}));
+        let state = s.model.state();
+        let replacement = state.body("CopyP").expect("the replacement was explicitly assigned this alias");
+        let new_path = replacement.id;
+        assert_ne!(new_path, old_path);
+        assert!(state.body_by_id(old_path).is_none());
+        let bounds = replacement.body.exact_bounds().unwrap();
+        assert_eq!((bounds.min, bounds.max), (Vec3::new(60.0, 0.0, 0.0), Vec3::new(100.0, 20.0, 20.0)));
+        assert!((replacement.volume().unwrap() - 16000.0).abs() < 1e-6);
+        assert!(state.bodies.iter().all(|body| body.feature != feature), "a missing path must not produce substituted geometry");
+        let missing = s.model.result(feature).unwrap().error.clone().unwrap();
+        assert!(missing.contains("missing") && missing.contains("reselect"), "{missing}");
+        // An unrelated numeric edit does not accept a replacement for the missing path.
+        let numeric = if sweep { json!({"twist": "0 deg"}) } else { json!({"diameter": 3}) };
+        assert!(s.execute("timeline.edit", &json!({"feature": feature, "set": numeric})).is_err());
+        assert_eq!(s.doc.feature_body_ids[&feature]["CopyP"].id, old_path);
+        assert!(s.model.result(feature).unwrap().error.is_some());
+        // A newly requested output label equal to the missing path's alias is not a path pick.
+        assert!(s.execute("timeline.edit", &json!({"feature": feature, "set": {"body_names": ["CopyP"]}})).is_err());
+        assert_eq!(s.doc.feature_body_ids[&feature]["CopyP"].id, old_path);
+        assert_eq!(s.model.result(feature).unwrap().error.as_deref(), Some(missing.as_str()));
+        run(&mut s, "timeline.redefine", json!({"feature": feature, "command": command, "params": params}));
+        assert_eq!(s.doc.feature_body_ids[&feature]["CopyP"].id, new_path);
+        assert!(s.model.result(feature).unwrap().error.is_none());
+        let tube = s.model.state().body("Tube").unwrap().clone();
+        assert!((tube.volume().unwrap() - 40.0 * PI).abs() < 1e-6);
+        let bounds = tube.body.exact_bounds().unwrap();
+        assert!((bounds.max.x - bounds.min.x - 40.0).abs() < 1e-6, "{bounds:?}");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc.feature_body_ids[&feature]["CopyP"].id, old_path);
+        assert_eq!(s.model.result(feature).unwrap().error.as_deref(), Some(missing.as_str()));
+        assert!(s.model.state().body("Tube").is_none());
+        run(&mut s, "edit.redo", json!({}));
+        assert_eq!(s.doc.feature_body_ids[&feature]["CopyP"].id, new_path);
+        let restored = s.model.state().body("Tube").unwrap().clone();
+        assert_eq!(restored.id, tube.id);
+        assert!((restored.volume().unwrap() - 40.0 * PI).abs() < 1e-6);
+        assert_eq!(restored.body.exact_bounds().unwrap(), bounds);
+    }
+}
+
+#[test]
+fn explicit_reselection_repairs_replaced_body_references_and_participants() {
+    for split in [true, false] {
+        let mut s = Session::default();
+        for (name, size) in [("SeedA", 10), ("SeedB", 12)] {
+            run(&mut s, "solid.box", json!({"length": size, "width": size, "height": size, "body_name": name, "operation": "new"}));
+        }
+        let pattern = run(
+            &mut s,
+            "solid.pattern.rectangular",
+            json!({
+                "bodies": ["SeedA"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 30, "body_names": ["CopyP"]
+            }),
+        )["feature"]
+            .as_u64()
+            .unwrap();
+        let old_copy = s.model.state().body("CopyP").unwrap().id;
+        let command = if split { "solid.split_body" } else { "solid.box" };
+        let params = if split {
+            json!({"body": old_copy, "plane": {"origin": [35, 0, 0], "normal": [1, 0, 0]}})
+        } else {
+            json!({"length": 2, "width": 20, "height": 20, "corner": [34, -4, -4], "operation": "cut", "participants": ["CopyP"]})
+        };
+        let downstream = run(&mut s, command, params.clone())["feature"].as_u64().unwrap();
+        assert_eq!(s.doc.feature_body_ids[&downstream]["CopyP"].id, old_copy);
+        // Reusing a different source's alias is intentional here; without body_names the
+        // Pattern discards the removed source's name instead of assigning it to the new body.
+        run(&mut s, "timeline.edit", json!({"feature": pattern, "set": {"bodies": ["SeedB"], "body_names": ["CopyP"]}}));
+        let state = s.model.state();
+        let body = state.body("CopyP").expect("the replacement was explicitly assigned this alias");
+        let replacement = body.id;
+        assert_ne!(replacement, old_copy);
+        assert!(state.body_by_id(old_copy).is_none());
+        let bounds = body.body.exact_bounds().unwrap();
+        assert_eq!((bounds.min, bounds.max), (Vec3::new(30.0, 0.0, 0.0), Vec3::new(42.0, 12.0, 12.0)));
+        assert!((body.volume().unwrap() - 1728.0).abs() < 1e-6);
+        assert!(state.bodies.iter().all(|body| body.feature != downstream), "the old identity cannot silently select its replacement");
+        let missing = s.model.result(downstream).unwrap().error.clone().unwrap();
+        assert!(missing.contains("missing") && missing.contains("reselect"), "{missing}");
+        assert_eq!(s.doc.feature_body_ids[&downstream]["CopyP"].id, old_copy);
+        let failed_state = inspected_split_bodies(&mut s);
+
+        // Changing geometry without selecting the participant again keeps the missing reference.
+        if !split {
+            let mut omitted = params.clone();
+            omitted.as_object_mut().unwrap().remove("participants");
+            let before = s.doc.clone();
+            assert!(s.execute("timeline.redefine", &json!({"feature": downstream, "command": command, "params": omitted})).is_err());
+            assert_eq!(s.doc.feature_body_ids, before.feature_body_ids);
+            assert_eq!(inspected_split_bodies(&mut s), failed_state);
+        }
+
+        let mut repaired_params = params;
+        if split {
+            repaired_params["body"] = json!(replacement);
+        }
+        run(&mut s, "timeline.redefine", json!({"feature": downstream, "command": command, "params": repaired_params}));
+        assert_eq!(s.doc.feature_body_ids[&downstream]["CopyP"].id, replacement);
+        if split {
+            assert!(
+                matches!(s.doc.feature(downstream).unwrap().kind, solidcraft_doc::FeatureKind::Split { body_id: Some(id), .. } if id == replacement)
+            );
+        }
+        assert!(s.model.result(downstream).unwrap().error.is_none());
+        let repaired = inspected_split_bodies(&mut s);
+        let mut pieces: Vec<_> = repaired.values().filter(|(id, _)| id.feature == downstream).copied().collect();
+        pieces.sort_by_key(|(_, volume)| *volume);
+        assert_eq!(pieces.len(), 2);
+        let expected = if split { [720, 1008] } else { [576, 864] };
+        assert_eq!(pieces.iter().map(|(_, volume)| *volume).collect::<Vec<_>>(), expected);
+        assert_ne!(pieces[0].0, pieces[1].0);
+        assert!(pieces.iter().all(|(id, _)| *id != old_copy && *id != replacement));
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc.feature_body_ids[&downstream]["CopyP"].id, old_copy);
+        assert_eq!(s.model.result(downstream).unwrap().error.as_deref(), Some(missing.as_str()));
+        assert_eq!(inspected_split_bodies(&mut s), failed_state);
+        run(&mut s, "edit.redo", json!({}));
+        assert_eq!(s.doc.feature_body_ids[&downstream]["CopyP"].id, replacement);
+        assert_eq!(inspected_split_bodies(&mut s), repaired);
+        if split {
+            run(&mut s, "edit.undo", json!({}));
+            for edit_directly in [false, true] {
+                if edit_directly {
+                    run(&mut s, "timeline.edit", json!({"feature": downstream, "set": {"body": "CopyP"}}));
+                } else {
+                    run(
+                        &mut s,
+                        "timeline.redefine",
+                        json!({"feature": downstream, "command": command, "params": {
+                            "body": "CopyP", "plane": {"origin": [35, 0, 0], "normal": [1, 0, 0]}
+                        }}),
+                    );
+                }
+                assert_eq!(s.doc.feature_body_ids[&downstream]["CopyP"].id, replacement);
+                assert!(
+                    matches!(s.doc.feature(downstream).unwrap().kind, solidcraft_doc::FeatureKind::Split { body_id: Some(id), .. } if id == replacement)
+                );
+                assert!(s.model.result(downstream).unwrap().error.is_none());
+                let named_repair = inspected_split_bodies(&mut s);
+                let mut volumes: Vec<_> = named_repair.values().filter(|(id, _)| id.feature == downstream).map(|(_, volume)| *volume).collect();
+                volumes.sort_unstable();
+                assert_eq!(volumes, [720, 1008]);
+                run(&mut s, "edit.undo", json!({}));
+                assert_eq!(s.doc.feature_body_ids[&downstream]["CopyP"].id, old_copy);
+                assert!(
+                    matches!(s.doc.feature(downstream).unwrap().kind, solidcraft_doc::FeatureKind::Split { body_id: Some(id), .. } if id == old_copy)
+                );
+                assert_eq!(inspected_split_bodies(&mut s), failed_state);
+                run(&mut s, "edit.redo", json!({}));
+                assert_eq!(inspected_split_bodies(&mut s), named_repair);
+                run(&mut s, "edit.undo", json!({}));
+            }
+        }
+    }
+}
+
+#[test]
+fn split_body_divergent_edit_after_undo_and_save_cannot_reuse_ids() {
+    let mut s = Session::default();
+    for (name, y) in [("A", 0), ("B", 20), ("C", 40)] {
+        run(&mut s, "solid.box", json!({"length": 10, "width": 4, "height": 5, "corner": [0,y,0], "body_name": name}));
+    }
+    let sources = inspected_split_bodies(&mut s);
+    let plane = json!({"origin": [3,0,0], "normal": [1,0,0]});
+    let split = run(&mut s, "solid.split_body", json!({"body": sources["A"].0, "plane": plane}))["feature"].as_u64().unwrap();
+    let original = inspected_split_bodies(&mut s);
+    let redefine = |s: &mut Session, label: &str| {
+        run(
+            s,
+            "timeline.redefine",
+            json!({"feature": split, "command": "solid.split_body",
+            "params": {"body": sources[label].0, "plane": plane}}),
+        );
+        assert!(s.model.result(split).unwrap().error.is_none());
+        inspected_split_bodies(s)
+    };
+    let branch = redefine(&mut s, "B");
+    assert_ne!(branch["B[1]"].0, original["A[1]"].0);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(inspected_split_bodies(&mut s), original);
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(inspected_split_bodies(&mut s), branch);
+    run(&mut s, "edit.undo", json!({}));
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.design_saved(None).to_json()).unwrap());
+    assert_eq!(inspected_split_bodies(&mut reopened), original);
+    for fresh in [redefine(&mut s, "C"), redefine(&mut reopened, "C")] {
+        let pieces = [fresh["C[1]"], fresh["C[2]"]];
+        assert!(pieces.iter().all(|(id, _)| id.feature == split && branch.values().all(|(old, _)| old != id)));
+        let mut volumes = pieces.map(|(_, volume)| volume);
+        volumes.sort_unstable();
+        assert_eq!(volumes, [60, 140]);
+    }
+}
+
+#[test]
+fn split_body_redefine_with_typed_target_preserves_keep_name_at() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 4, "height": 5, "body_name": "Block"}));
+    let source = inspected_split_bodies(&mut s)["Block"].0;
+    let split = run(
+        &mut s,
+        "solid.split_body",
+        json!({
+            "body": source, "plane": {"origin": [2, 0, 0], "normal": [1, 0, 0]}, "keep_name_at": [9, 2, 2]
+        }),
+    )["feature"]
+        .as_u64()
+        .unwrap();
+    run(
+        &mut s,
+        "timeline.redefine",
+        json!({"feature": split, "command": "solid.split_body", "params": {
+            "body": source, "plane": {"origin": [3, 0, 0], "normal": [1, 0, 0]}
+        }}),
+    );
+    let solidcraft_doc::FeatureKind::Split { keep_name_at, .. } = &s.doc.feature(split).unwrap().kind else { panic!("a split remains a split") };
+    assert_eq!(*keep_name_at, Some(solidcraft_doc::Position(Vec3::new(9.0, 2.0, 2.0))));
+    let bounds = s.model.state().body("Block").unwrap().body.exact_bounds().unwrap();
+    assert!((bounds.min.x - 3.0).abs() < 1e-6 && (bounds.max.x - 10.0).abs() < 1e-6, "{bounds:?}");
+}
+
+#[test]
+fn plane_trim_typed_target_keeps_identity_and_properties_through_redefine_and_reopen() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 4, "height": 5, "body_name": "Block"}));
+    let source = inspected_split_bodies(&mut s)["Block"].0;
+    run(&mut s, "material.assign", json!({"bodies": ["Block"], "material": "Copper"}));
+    let label = "Fasāde / Δ 🧱";
+    run(&mut s, "body.rename", json!({"body_id": source, "name": label}));
+    let before = inspected_split_bodies(&mut s);
+    assert_eq!(before[label], (source, 200));
+    let planes = json!([
+        {"origin": [2, 0, 0], "normal": [1, 0, 0]},
+        {"origin": [7, 0, 0], "normal": [1, 0, 0]}
+    ]);
+    let preview = s.preview(&[("solid.split_body".into(), json!({"body": source, "trim_planes": planes}))]).unwrap();
+    let preview_ids: std::collections::BTreeSet<_> = preview.after.bodies.iter().map(|body| body.id).collect();
+    assert_eq!(preview_ids.len(), 3);
+    assert!(!preview_ids.contains(&source));
+    run(&mut s, "solid.split_body", json!({"body": source, "trim_planes": planes}));
+    let split = inspected_split_bodies(&mut s);
+    assert_eq!(split.keys().cloned().collect::<Vec<_>>(), (1..=3).map(|piece| format!("{label}[{piece}]")).collect::<Vec<_>>());
+    let split_ids: std::collections::BTreeSet<_> = split.values().map(|(id, _)| *id).collect();
+    assert_eq!(split_ids.len(), 3);
+    assert!(!split_ids.contains(&source));
+    // Cross section 4 * 5, with lengths 2, 5 and 3 along X.
+    let mut volumes: Vec<_> = split.values().map(|(_, volume)| *volume).collect();
+    volumes.sort_unstable();
+    assert_eq!(volumes, [40, 60, 100]);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(inspected_split_bodies(&mut s), before);
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(inspected_split_bodies(&mut s), split);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(inspected_split_bodies(&mut s), before);
+    let feature = run(&mut s, "solid.split_body", json!({"body": source, "trim_planes": planes, "trim_piece": {"sides": [true, false]}}))["feature"]
+        .as_u64()
+        .unwrap();
+    assert_eq!(inspected_split_bodies(&mut s)[label], (source, 100));
+    assert_eq!(s.doc.body_material(&s.model.state().body_by_id(source).unwrap().name), "Copper");
+    run(
+        &mut s,
+        "timeline.redefine",
+        json!({"feature": feature, "command": "solid.split_body", "params": {
+            "body": source,
+            "trim_planes": [{"saved_plane": 0}, {"origin": [8, 0, 0], "normal": [1, 0, 0]}],
+            "trim_piece": {"sides": [true, false]}
+        }}),
+    );
+    assert_eq!(inspected_split_bodies(&mut s)[label], (source, 120));
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.design_saved(None).to_json()).unwrap());
+    assert_eq!(inspected_split_bodies(&mut reopened)[label], (source, 120));
+    assert_eq!(reopened.doc.body_material(&reopened.model.state().body_by_id(source).unwrap().name), "Copper");
+}
+
+fn inspected_split_bodies(s: &mut Session) -> std::collections::BTreeMap<String, (solidcraft_doc::BodyId, i64)> {
+    let report = run(s, "document.inspect", json!({"measure": true}));
+    let bodies = report["bodies"].as_array().unwrap();
+    let by_label: std::collections::BTreeMap<_, _> = bodies
+        .iter()
+        .map(|body| {
+            let label = body["label"].as_str().unwrap().to_owned();
+            let id = serde_json::from_value(body["id"].clone()).unwrap();
+            let volume = body["volume_mm3"].as_f64().unwrap();
+            assert!((volume - volume.round()).abs() < 1e-5, "{label}: {volume}");
+            (label, (id, volume.round() as i64))
+        })
+        .collect();
+    assert_eq!(by_label.len(), bodies.len(), "{report}");
+    by_label
+}
+
+#[test]
+fn split_body_ids_and_labels_survive_nested_split_undo_redo_and_rebuild() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 10, "body_name": "Stock"}));
+    let (source, _) = inspected_split_bodies(&mut s)["Stock"];
+    run(&mut s, "body.rename", json!({"body_id": source, "name": "Fasāde"}));
+    run(&mut s, "solid.split_body", json!({"body": source, "plane": {"origin": [10, 0, 0], "normal": [1, 0, 0]}}));
+    let pieces = inspected_split_bodies(&mut s);
+    assert_eq!(pieces.keys().map(String::as_str).collect::<Vec<_>>(), ["Fasāde[1]", "Fasāde[2]"]);
+    let (first, sibling) = (pieces["Fasāde[1]"].0, pieces["Fasāde[2]"].0);
+    assert_ne!(first, source);
+    assert_ne!(sibling, source);
+    assert_ne!(first, sibling);
+    assert!(pieces.values().all(|(_, volume)| *volume == 1000));
+
+    run(&mut s, "edit.undo", json!({}));
+    let unsplit = std::collections::BTreeMap::from([("Fasāde".to_string(), (source, 2000))]);
+    assert_eq!(inspected_split_bodies(&mut s), unsplit);
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(inspected_split_bodies(&mut s), pieces);
+    run(&mut s, "timeline.step_back", json!({}));
+    assert_eq!(inspected_split_bodies(&mut s), unsplit);
+    run(&mut s, "timeline.step_forward", json!({}));
+    assert_eq!(inspected_split_bodies(&mut s), pieces);
+
+    let parent_label = "Atzars / Δ 🧱";
+    run(&mut s, "body.rename", json!({"body_id": first, "name": parent_label}));
+    let renamed = inspected_split_bodies(&mut s);
+    assert_eq!(renamed[parent_label], (first, 1000));
+    assert_eq!(renamed["Fasāde[2]"], (sibling, 1000));
+    let selected_x = s.model.state().body_by_id(first).unwrap().mesh_bounds().min.x;
+    run(&mut s, "solid.split_body", json!({"body": first, "plane": {"origin": [0, 4, 0], "normal": [0, 1, 0]}}));
+    let nested = inspected_split_bodies(&mut s);
+    let child_a = format!("{parent_label}[1]");
+    let child_b = format!("{parent_label}[2]");
+    assert_eq!(nested.len(), 3);
+    assert_eq!(nested["Fasāde[2]"], (sibling, 1000));
+    let (a, va) = nested[&child_a];
+    let (b, vb) = nested[&child_b];
+    assert!(![source, first, sibling].contains(&a));
+    assert!(![source, first, sibling, a].contains(&b));
+    assert_eq!((va.min(vb), va.max(vb)), (400, 600));
+    let state = s.model.state();
+    for id in [a, b] {
+        assert!((state.body_by_id(id).unwrap().mesh_bounds().min.x - selected_x).abs() < 1e-8);
+    }
+
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(inspected_split_bodies(&mut s), renamed);
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(inspected_split_bodies(&mut s), nested);
+    run(&mut s, "timeline.step_back", json!({}));
+    assert_eq!(inspected_split_bodies(&mut s), renamed);
+    run(&mut s, "timeline.step_forward", json!({}));
+    assert_eq!(inspected_split_bodies(&mut s), nested);
+
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    assert_eq!(inspected_split_bodies(&mut reopened), nested);
+    run(&mut reopened, "timeline.compute_all", json!({}));
+    assert_eq!(inspected_split_bodies(&mut reopened), nested);
+}
+
+#[test]
+fn split_body_labels_keep_existing_names_unique_through_undo_and_reopen() {
+    let mut s = Session::default();
+    for (name, x) in [("Fasāde", 0), ("Fasāde[1]", 30), ("Fasāde[1] (2)", 60)] {
+        run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 10, "corner": [x, 0, 0], "body_name": name}));
+    }
+    let before = inspected_split_bodies(&mut s);
+    run(&mut s, "solid.split_body", json!({"body": before["Fasāde"].0, "plane": {"origin": [10, 0, 0], "normal": [1, 0, 0]}}));
+    let after = inspected_split_bodies(&mut s);
+    assert_eq!(after.len(), 4);
+    assert_eq!(after["Fasāde[1]"], before["Fasāde[1]"]);
+    assert_eq!(after["Fasāde[1] (2)"], before["Fasāde[1] (2)"]);
+    assert_eq!(after["Fasāde[1] (3)"].1, 1000);
+    assert_eq!(after["Fasāde[2]"].1, 1000);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(inspected_split_bodies(&mut s), before);
+    run(&mut s, "edit.redo", json!({}));
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.design_saved(None).to_json()).unwrap());
+    assert_eq!(inspected_split_bodies(&mut reopened), after);
+
+    let parent = after["Fasāde[1] (3)"].0;
+    run(&mut reopened, "solid.split_body", json!({"body": parent, "plane": {"origin": [0, 5, 0], "normal": [0, 1, 0]}}));
+    let nested = inspected_split_bodies(&mut reopened);
+    let first = nested["Fasāde[1] (3)[1]"];
+    let second = nested["Fasāde[1] (3)[2]"];
+    assert_eq!((first.1, second.1), (500, 500));
+    assert_ne!(first.0, second.0);
+    assert!(![first.0, second.0].contains(&parent));
+    run(&mut reopened, "edit.undo", json!({}));
+    assert_eq!(inspected_split_bodies(&mut reopened), after);
+    run(&mut reopened, "edit.redo", json!({}));
+    assert_eq!(inspected_split_bodies(&mut reopened), nested);
+    run(&mut reopened, "timeline.suppress", json!({"feature": before["Fasāde[1]"].0.feature, "suppressed": true}));
+    let without_collision = inspected_split_bodies(&mut reopened);
+    assert_eq!(without_collision["Fasāde[1] (3)[1]"], first);
+    assert_eq!(without_collision["Fasāde[1] (3)[2]"], second);
+    let mut rebuilt = Session::new(solidcraft_doc::Document::from_json(&reopened.design_saved(None).to_json()).unwrap());
+    assert_eq!(inspected_split_bodies(&mut rebuilt), without_collision);
+}
+
+#[test]
+fn opening_a_legacy_design_and_saving_writes_body_ids() {
+    let mut seed = Session::default();
+    for (name, x) in [("Panel", 0), ("Post", 20)] {
+        run(&mut seed, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0], "body_name": name}));
+    }
+    let mut legacy: Value = serde_json::from_str(&seed.doc.to_json()).unwrap();
+    legacy["format_pending"].as_array_mut().unwrap().retain(|name| name != "body-identities");
+    assert!(legacy.get("body_ids").is_none());
+    let folder = tempfile::tempdir().unwrap();
+    let original = folder.path().join("legacy.json");
+    std::fs::write(&original, legacy.to_string()).unwrap();
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": &original}));
+    let before = inspected_split_bodies(&mut s);
+    assert_eq!(before, inspected_split_bodies(&mut seed));
+    for name in ["converted.sc", "converted.json"] {
+        let output = folder.path().join(name);
+        run(&mut s, "file.save_as", json!({"path": &output, "cache": false}));
+        let saved = solidcraft_io::read_design(&std::fs::read(&output).unwrap()).unwrap();
+        assert_eq!(saved.body_ids, before.values().map(|(id, _)| *id).collect());
+        let mut reopened = Session::default();
+        run(&mut reopened, "doc.open", json!({"path": &output}));
+        assert_eq!(inspected_split_bodies(&mut reopened), before);
+    }
+}
+
+#[test]
+fn a_new_split_never_reuses_body_ids_from_undo_even_after_saving() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 10, "body_name": "Panel"}));
+    let before = s.doc.clone();
+    let (parent, _) = inspected_split_bodies(&mut s)["Panel"];
+    run(&mut s, "solid.split_body", json!({"body": parent, "plane": {"origin": [10, 0, 0], "normal": [1, 0, 0]}}));
+    let retired: std::collections::BTreeSet<_> = inspected_split_bodies(&mut s).into_values().map(|(id, _)| id).collect();
+    run(&mut s, "edit.undo", json!({}));
+    assert!(Arc::ptr_eq(&s.doc, &before));
+
+    let saved = s.design_saved(None).to_json();
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&saved).unwrap());
+    for session in [&mut s, &mut reopened] {
+        assert_eq!(inspected_split_bodies(session)["Panel"], (parent, 2000));
+        run(session, "solid.split_body", json!({"body": parent, "plane": {"origin": [5, 0, 0], "normal": [1, 0, 0]}}));
+        assert!(inspected_split_bodies(session).into_values().all(|(id, _)| !retired.contains(&id)));
+    }
+}
+
+#[test]
+fn a_checkpoint_never_reuses_a_deleted_body_id() {
+    let mut s = Session::default();
+    let snapshot = s.doc.clone();
+    let checkpoint = s.checkpoint();
+    let box_params = json!({"length": 10, "width": 10, "height": 10, "name": "Box", "body_name": "Panel"});
+    run(&mut s, "solid.box", box_params.clone());
+    let (deleted, _) = inspected_split_bodies(&mut s)["Panel"];
+    run(&mut s, "timeline.delete", json!({"feature": "Box"}));
+    s.restore_checkpoint(checkpoint).unwrap();
+    assert!(Arc::ptr_eq(&s.doc, &snapshot));
+    run(&mut s, "solid.box", box_params);
+    assert_ne!(inspected_split_bodies(&mut s)["Panel"].0, deleted);
+}
+
+#[test]
+fn boolean_cut_assigns_distinct_body_ids_to_every_disconnected_piece() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 10, "body_name": "Panel"}));
+    run(&mut s, "solid.box", json!({"length": 2, "width": 20, "height": 20, "corner": [9, -5, -5], "body_name": "Saw"}));
+    run(&mut s, "solid.box", json!({"length": 5, "width": 10, "height": 10, "corner": [30, 0, 0], "body_name": "Uncut"}));
+    let before = inspected_split_bodies(&mut s);
+    let (source, tool, uncut) = (before["Panel"].0, before["Saw"].0, before["Uncut"].0);
+    run(&mut s, "body.rename", json!({"body_id": source, "name": "Fasāde"}));
+    run(&mut s, "solid.combine", json!({"target": source, "tools": [tool], "operation": "cut"}));
+    let after = inspected_split_bodies(&mut s);
+    assert_eq!(after.keys().map(String::as_str).collect::<Vec<_>>(), ["Fasāde[1]", "Fasāde[2]", "Uncut"]);
+    assert_eq!(after["Uncut"], (uncut, 500));
+    let (first, second) = (after["Fasāde[1]"], after["Fasāde[2]"]);
+    assert_eq!((first.1, second.1), (900, 900));
+    assert!(![source, tool, uncut].contains(&first.0));
+    assert!(![source, tool, uncut, first.0].contains(&second.0));
+    assert!(s.model.state().body_by_id(source).is_none());
+    assert!(s.model.state().body_by_id(tool).is_none());
+
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    assert_eq!(inspected_split_bodies(&mut reopened), after);
+}
+
 /// Split Body by a face of another body (its surface extended): a box cut by a cylinder's
 /// side into the core and the rest; volumes add up exactly.
 #[test]
@@ -7576,16 +8095,46 @@ fn split_body_pieces_are_shown_where_the_body_was() {
 
 #[test]
 fn split_body_keep_name_at_uses_the_placed_bodys_frame() {
-    let mut s = Session::default();
-    let (_, occurrence) = block_in_component(&mut s);
-    run(&mut s, "occurrence.ground", json!({"occurrence": occurrence, "grounded": false}));
-    run(&mut s, "occurrence.move", json!({"occurrence": occurrence, "translate": [30, 0, 0], "capture": true}));
-    run(&mut s, "solid.split_body", json!({"body": "Block", "plane": {"origin": [34, 0, 0], "normal": [1, 0, 0]}, "keep_name_at": [31, 5, 5]}));
-    let world = s.world_state().unwrap();
-    let named = world.body("Block").unwrap().body.exact_bounds().unwrap();
-    let other = world.body("Block (1)").unwrap().body.exact_bounds().unwrap();
-    assert!((named.min.x - 30.0).abs() < 1e-6 && (named.max.x - 34.0).abs() < 1e-6, "{named:?}");
-    assert!((other.min.x - 34.0).abs() < 1e-6 && (other.max.x - 40.0).abs() < 1e-6, "{other:?}");
+    for typed in [false, true] {
+        let mut s = Session::default();
+        let (_, occurrence) = block_in_component(&mut s);
+        run(&mut s, "occurrence.ground", json!({"occurrence": occurrence, "grounded": false}));
+        run(&mut s, "occurrence.move", json!({"occurrence": occurrence, "translate": [30, 0, 0], "capture": true}));
+        let original = s.model.state().body("Block").unwrap().id;
+        let selector = if typed { json!(original) } else { json!("Block") };
+        run(&mut s, "solid.split_body", json!({"body": selector, "plane": {"origin": [34, 0, 0], "normal": [1, 0, 0]}, "keep_name_at": [31, 5, 5]}));
+        let world = s.world_state().unwrap();
+        let named = world.body("Block").unwrap();
+        let other = world.body("Block (1)").unwrap();
+        assert_ne!(named.id, original);
+        assert_ne!(other.id, original);
+        assert_ne!(named.id, other.id);
+        let named = named.body.exact_bounds().unwrap();
+        let other = other.body.exact_bounds().unwrap();
+        assert!((named.min.x - 30.0).abs() < 1e-6 && (named.max.x - 34.0).abs() < 1e-6, "{named:?}");
+        assert!((other.min.x - 34.0).abs() < 1e-6 && (other.max.x - 40.0).abs() < 1e-6, "{other:?}");
+    }
+}
+
+#[test]
+fn blend_body_id_uses_the_placed_bodys_frame_even_with_a_coincident_body() {
+    let fillet_removed = (1.0 - std::f64::consts::FRAC_PI_4) * 10.0;
+    for (command, size, removed) in [("solid.fillet", "radius", fillet_removed), ("solid.chamfer", "distance", 5.0)] {
+        let mut s = Session::default();
+        let (_, occurrence) = block_in_component(&mut s);
+        run(&mut s, "occurrence.ground", json!({"occurrence": occurrence, "grounded": false}));
+        run(&mut s, "occurrence.move", json!({"occurrence": occurrence, "translate": [30, 0, 0], "capture": true}));
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [30, 0, 0], "body_name": "Decoy"}));
+        let target = s.model.state().body("Block").unwrap().id;
+        let reply = run(&mut s, command, json!({"edges": [[40, 5, 10]], "body_id": target, size: 1, "tangent_chain": false}));
+        let feature = reply["feature"].as_u64().unwrap();
+        assert_eq!(s.doc.blend_body_ids[&feature], [target]);
+        let state = s.model.state();
+        let target_volume = state.body_by_id(target).unwrap().measure().unwrap().volume;
+        let decoy_volume = state.body("Decoy").unwrap().measure().unwrap().volume;
+        assert!((target_volume - (1000.0 - removed)).abs() < 1e-6, "{command}: {target_volume}");
+        assert!((decoy_volume - 1000.0).abs() < 1e-6, "{command}: {decoy_volume}");
+    }
 }
 
 #[test]
@@ -7597,14 +8146,55 @@ fn split_body_redefine_resolves_the_active_components_split_name() {
     run(&mut s, "timeline.rename", json!({"feature": earlier, "name": "NamedCut"}));
     let part = run(&mut s, "component.create", json!({"name": "Placed"}));
     run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Block"}));
+    run(&mut s, "material.assign", json!({"bodies": ["Block"], "material": "Steel"}));
     run(&mut s, "occurrence.move", json!({"occurrence": part["occurrence"], "translate": [30, 0, 0], "capture": true, "move_grounded": true}));
     let f = run(&mut s, "solid.split_body", json!({"body": "Block", "plane": cut(34), "keep_name_at": [31, 5, 5]}))["feature"].as_u64().unwrap();
     run(&mut s, "timeline.rename", json!({"feature": f, "name": "NamedCut"}));
+    let left = s.model.state().body("Block").unwrap().id;
+    let right = s.model.state().body("Block (1)").unwrap().id;
+    run(&mut s, "material.assign", json!({"bodies": ["Block"], "material": "Copper"}));
+    run(&mut s, "body.rename", json!({"body_id": left, "name": "Small insert"}));
+    let pieces = |s: &mut Session| {
+        let report = run(s, "document.inspect", json!({"bodies": true, "measure": true, "timeline": false}));
+        let state = s.model.state();
+        report["bodies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|body| {
+                let id: solidcraft_doc::BodyId = serde_json::from_value(body["id"].clone()).unwrap();
+                if id.feature != f {
+                    return None;
+                }
+                let current = state.body_by_id(id).unwrap();
+                let material = s.doc.model_body_property_key(current).and_then(|alias| s.doc.materials.get(alias));
+                Some((id, json!({"label": body["label"], "material": material, "bbox": body["bbox"], "volume_mm3": body["volume_mm3"]})))
+            })
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let before = pieces(&mut s);
+    assert_eq!(before.len(), 2);
+    assert_eq!(before[&left]["label"], "Small insert");
+    assert_eq!(before[&left]["material"], "Copper");
+    assert_eq!(before[&right]["material"], "Steel");
     let edit = json!({"body": "Block", "plane": cut(34), "keep_name_at": [38, 5, 5]});
     let result = run(&mut s, "timeline.redefine", json!({"feature": "NamedCut", "command": "solid.split_body", "params": edit}));
     assert_eq!(result["feature"], f);
     let named = s.world_state().unwrap().body("Block").unwrap().body.exact_bounds().unwrap();
     assert!((named.min.x - 34.0).abs() < 1e-6 && (named.max.x - 40.0).abs() < 1e-6, "{named:?}");
+    let after = pieces(&mut s);
+    assert_eq!(after.keys().collect::<Vec<_>>(), before.keys().collect::<Vec<_>>());
+    assert_eq!(after[&left], before[&left], "the left piece keeps its ID, manual label and material");
+    assert_eq!(after[&right]["label"], "Block");
+    for key in ["bbox", "volume_mm3", "material"] {
+        assert_eq!(after[&right][key], before[&right][key], "{key}");
+    }
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(pieces(&mut s), before);
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(pieces(&mut s), after);
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    assert_eq!(pieces(&mut reopened), after);
 }
 
 #[test]
@@ -7738,7 +8328,27 @@ fn split_body_twice_and_join_keep_a_legacy_body_offset() {
     s.doc_mut().body_offsets.insert("Block".into(), offset);
     s.refresh();
 
-    run(&mut s, "solid.split_body", json!({"body": "Block", "plane": {"origin": [34, 0, 0], "normal": [1, 0, 0]}}));
+    let first = run(&mut s, "solid.split_body", json!({"body": "Block", "plane": {"origin": [34, 0, 0], "normal": [1, 0, 0]}}));
+    let split = first["feature"].as_u64().unwrap();
+    let before = s.model.state_before(split);
+    let input = before.body("Block").unwrap();
+    assert!(!s.doc.body_offsets.contains_key("Block"), "the active alias now belongs to a split result with the offset already applied");
+    assert_eq!(s.doc.model_body_offset(input), Some(&offset), "the offset still belongs to the retired source BodyId");
+
+    // A project saved before the binding stores the offset under the name the first piece kept.
+    let mut legacy = serde_json::to_value(&*s.doc).unwrap();
+    legacy.as_object_mut().unwrap().remove("body_properties");
+    legacy["body_offsets"] = json!({"Block": offset});
+    let mut migrated = Session::new(crate::doc::Document::from_json(&legacy.to_string()).unwrap());
+    migrated.sync_body_properties(None);
+    let reopened = Session::new(crate::doc::Document::from_json(&migrated.doc.to_json()).unwrap());
+    for session in [migrated, reopened] {
+        assert!(session.model.result(split).is_some_and(|result| result.error.is_none()));
+        let world = session.world_state().unwrap();
+        let bounds = world.body("Block (1)").unwrap().body.exact_bounds().unwrap();
+        assert!((bounds.min.x - 30.0).abs() < 1e-6 && (bounds.max.x - 34.0).abs() < 1e-6, "{bounds:?}");
+    }
+
     run(&mut s, "solid.split_body", json!({"body": "Block (1)", "plane": {"origin": [32, 0, 0], "normal": [1, 0, 0]}}));
     run(&mut s, "solid.combine", json!({"target": "Block (1)", "tools": ["Block (1) (1)"], "operation": "join"}));
 
@@ -12172,6 +12782,26 @@ fn combine_cut_offset_of_picked_faces() {
     assert!(rel(v, 32000.0 - 11.0 * 10.0 * 15.0) < 1e-9, "{v}");
     let pin = solidcraft_kernel::measure(&s.model.state().body("Pin").unwrap().body).unwrap().volume;
     assert!(rel(pin, 3000.0) < 1e-9, "the tool is not changed: {pin}");
+}
+
+#[test]
+fn combine_cut_with_a_typed_placed_target_maps_its_offset_face() {
+    let mut s = Session::default();
+    let (_, occurrence) = block_in_component(&mut s);
+    run(&mut s, "occurrence.ground", json!({"occurrence": occurrence, "grounded": false}));
+    run(&mut s, "occurrence.move", json!({"occurrence": occurrence, "translate": [30, 0, 0], "capture": true}));
+    run(&mut s, "solid.box", json!({"corner": [33, 3, 3], "length": 2, "width": 2, "height": 2, "body_name": "Pin"}));
+    let target = s.model.state().body("Block").unwrap().id;
+    run(
+        &mut s,
+        "solid.combine",
+        json!({"target": target, "tools": ["Pin"], "operation": "cut", "keep_tools": true, "offset": 0.5, "offset_faces": [[35, 4, 4]]}),
+    );
+    let state = s.model.state();
+    let cut = state.body_by_id(target).unwrap().measure().unwrap().volume;
+    let tool = state.body("Pin").unwrap().measure().unwrap().volume;
+    assert!(rel(cut, 990.0) < 1e-9, "{cut}");
+    assert!(rel(tool, 8.0) < 1e-9, "{tool}");
 }
 
 /// Two adjacent sides grown 1 and rounded: the edge between them becomes a quarter cylinder of

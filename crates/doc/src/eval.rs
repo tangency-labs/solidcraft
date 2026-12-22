@@ -108,6 +108,11 @@ pub struct ModelBody {
     /// Physical round-member data, valid only for the exact shape it certifies.
     pub(crate) round_member: Option<Arc<crate::frame_cope::CertifiedMember>>,
     pub name: String,
+    /// Definition identity, independent of the body label and its current shape or placement.
+    pub id: crate::BodyId,
+    pub(crate) split_label: Option<Arc<crate::body_id::SplitBodyLabel>>,
+    // The input identity, shared by every piece until stamp assigns identities in final order.
+    pending_split: Option<crate::BodyId>,
     /// Definition identity for a computed placement; never parsed from its display name.
     pub source_name: Option<String>,
     /// Definition geometry coordinates to this computed body's frame: where a placement, a
@@ -362,6 +367,11 @@ const CUTS_KEPT: usize = 2;
 const SECTIONS_KEPT: usize = 2;
 
 impl ModelBody {
+    pub(crate) fn copy_identity_from(&mut self, source: &Self) {
+        self.id = source.id;
+        self.split_label.clone_from(&source.split_label);
+    }
+
     /// This body, an operand of the feature being evaluated, cut (`bop`) by `tools` in turn;
     /// `None` when nothing is left. A body of the model before the feature, cut by tools that all
     /// have a recipe, remembers what that gave: a later
@@ -495,6 +505,8 @@ impl ModelBody {
             return Ok(kept);
         }
         let section = intersect()?.map(|body| ModelBody {
+            id: self.id,
+            split_label: self.split_label.clone(),
             source_name: self.source_name.clone(),
             source_transform: self.source_transform.clone(),
             support_frame: self.support_frame.clone(),
@@ -519,6 +531,9 @@ impl ModelBody {
         ModelBody {
             round_member: None,
             name,
+            id: crate::BodyId::default(),
+            split_label: None,
+            pending_split: None,
             source_name: None,
             source_transform: crate::SharedMat::IDENTITY,
             support_frame: None,
@@ -2097,6 +2112,8 @@ pub struct ModelState {
     /// a cosmetic marking, and `model.threads` lists them beside the cosmetic ones (#26387).
     pub modelled_threads: BTreeMap<u64, Vec<ThreadInfo>>,
     pub bodies: Vec<ModelBody>,
+    /// Lineage slots proved by the split that produced this state.
+    split_piece_slots: crate::SplitIdentitySlotList,
     /// Shared between states: a feature that does not change a sketch keeps it as it was.
     pub sketches: Vec<Arc<SolvedSketch>>,
     /// The other placements of each component sketch (by sketch feature id), in a world state:
@@ -2360,6 +2377,7 @@ impl ModelState {
             threads,
             modelled_threads,
             bodies: _,
+            split_piece_slots,
             sketches,
             sketch_copies,
             body_counter,
@@ -2406,6 +2424,7 @@ impl ModelState {
             threads: threads.clone(),
             modelled_threads: modelled_threads.clone(),
             bodies,
+            split_piece_slots: split_piece_slots.clone(),
             sketches: sketches.clone(),
             sketch_copies: sketch_copies.clone(),
             body_counter: *body_counter,
@@ -2570,7 +2589,7 @@ impl ModelState {
     /// made or changed take that key, sketches it made a digest of their solved geometry (see
     /// [`quantize`]); the rest keep theirs.
     /// `f` must have gone through [`naming_feature`]: face naming reads no parameter values.
-    fn stamp(&mut self, doc: &Document, before: &Arc<ModelState>, f: &Feature, key: u64, mats: Vec<Mat>) {
+    fn stamp(&mut self, doc: &Document, before: &Arc<ModelState>, f: &Feature, key: u64, mats: Vec<Mat>) -> Result<()> {
         let feature = f.id;
         let depth = crate::naming::depth_after(before);
         let origin = Arc::new(crate::naming::NamingOrigin { feature: f.clone(), before: before.clone(), depth, mats });
@@ -2613,10 +2632,82 @@ impl ModelState {
                 *slot = later;
             }
         }
+        let output_count = self.bodies.iter().filter(|b| b.feature == feature).count();
+        let mut output_slots = f.body_name_slots(output_count).into_iter();
+        let mut additional_slot = output_count;
+        let split_sources: BTreeMap<_, _> = if self.bodies.iter().any(|b| b.pending_split.is_some()) {
+            before.bodies.iter().filter(|b| b.id.feature != 0).map(|b| (b.id, b)).collect()
+        } else {
+            BTreeMap::new()
+        };
+        let split_pieces: Vec<_> = self
+            .bodies
+            .iter()
+            .filter_map(|piece| {
+                let source = split_sources.get(&piece.pending_split?)?;
+                Some((*source, piece, crate::split_identity::inherited_faces(piece, source)))
+            })
+            .collect();
+        let mut face_counts = BTreeMap::new();
+        for (source, _, faces) in &split_pieces {
+            *face_counts.entry((source.id, faces.as_slice())).or_insert(0_usize) += 1;
+        }
+        let split_candidates: Vec<_> = split_pieces
+            .iter()
+            .map(|(source, piece, faces)| {
+                let replay = if faces.is_empty() || face_counts.get(&(source.id, faces.as_slice())) != Some(&1) {
+                    crate::split_identity::exact_piece_record(source, piece)
+                } else {
+                    None
+                };
+                crate::split_identity::SplitCandidate { source: source.id, faces: faces.clone(), replay }
+            })
+            .collect();
+        let mut split_name_slot = 0;
+        let multi_target_split = !matches!(&f.kind, FeatureKind::Split { .. });
+        let used_split_ids: std::collections::BTreeSet<u64> =
+            self.bodies.iter().filter(|b| b.id.feature == feature && b.pending_split.is_none()).map(|b| b.id.output).collect();
+        let (split_assignments, piece_slots) = if split_candidates.is_empty() {
+            (Vec::new(), crate::SplitIdentitySlotList::default())
+        } else {
+            doc.split_identity_slots(feature).assign(feature, multi_target_split, &split_candidates, used_split_ids)?
+        };
+        self.split_piece_slots = piece_slots;
+        let mut split_assignments = split_assignments.into_iter();
         let mut touched: Vec<String> = Vec::new();
         for b in &mut self.bodies {
             let start = first.get(b.name.as_str()).copied();
             let olds = || std::iter::successors(start, |&i| next.get(i).copied().filter(|&j| j != usize::MAX)).filter_map(|i| before.bodies.get(i));
+            let slot = (b.feature == feature).then(|| output_slots.next()).flatten();
+            if let Some(source) = b.pending_split.take().and_then(|id| split_sources.get(&id))
+                && let Some((id, part)) = split_assignments.next()
+            {
+                // Only secondary pieces have a name slot in the split or cut feature.
+                // Material a cut keeps goes into a separate list, outside this numbering.
+                let name_slot = (b.feature == feature).then(|| {
+                    let slot = split_name_slot;
+                    split_name_slot += 1;
+                    slot
+                });
+                b.id = id;
+                b.split_label = Some(Arc::new(crate::body_id::SplitBodyLabel::for_piece(doc, source, part, name_slot)));
+            } else if b.id.feature != feature {
+                if let Some(slot) = slot {
+                    b.id = doc.body_id_for_output(feature, slot);
+                    if !matches!(f.kind, FeatureKind::Pattern { join: false, .. })
+                        || !b.split_label.as_deref().is_some_and(crate::body_id::SplitBodyLabel::is_pattern_copy)
+                    {
+                        b.split_label = None;
+                    }
+                } else if let Some(old) = olds().find(|old| old.feature == b.feature && old.id.feature != 0) {
+                    b.copy_identity_from(old);
+                } else if b.id.feature == 0 {
+                    // A join can leave an additional body with its original face lineage.
+                    // It still needs an output identity of this operation.
+                    b.id = doc.body_id_for_output(feature, additional_slot);
+                    additional_slot += 1;
+                }
+            }
             if !matches!(f.kind, FeatureKind::BodyTransfer { .. })
                 && let Some(old) = olds().find(|old| old.transferred)
             {
@@ -2702,6 +2793,7 @@ impl ModelState {
         if let Some(s) = self.sketches.iter().find(|s| s.feature == feature) {
             self.sketch_keys.insert(feature, s.key());
         }
+        Ok(())
     }
 }
 
@@ -4260,6 +4352,18 @@ impl ModelState {
         by_name
     }
 
+    pub fn body_by_id(&self, id: crate::BodyId) -> Option<&ModelBody> {
+        self.body_index_by_id(id).and_then(|index| self.bodies.get(index))
+    }
+
+    fn body_index_by_id(&self, id: crate::BodyId) -> Option<usize> {
+        if id.feature == 0 {
+            return None;
+        }
+        let mut matches = self.bodies.iter().enumerate().filter(|(_, body)| body.id == id);
+        matches.next().filter(|_| matches.next().is_none()).map(|(index, _)| index)
+    }
+
     /// Update the names of an already placed body's copies after a name-only edit. The caller
     /// has checked that the placement and geometry still agree with the renamed definition.
     pub fn follow_body_rename(&mut self, names: &BTreeMap<String, String>, definition: &ModelBody) {
@@ -4591,9 +4695,8 @@ pub struct Model {
     poses: std::collections::HashMap<u64, u64>,
     /// The reached-component digest each feature was last evaluated at, by feature id.
     component_keys: std::collections::HashMap<u64, u64>,
-    /// The [`Document::body_components`] the components on the results' bodies were stamped from
-    /// ([`Stamps`]); `None` when unknown.
-    stamped_records: Option<BTreeMap<String, u64>>,
+    /// The assignments the components on the results' bodies were stamped from; `None` when unknown.
+    stamped_records: Option<crate::body_properties::BodyComponentRecords>,
     /// `evaluate` returns without waiting for the SMLib checks of its last features still running
     /// ([`Model::set_background_checks`]).
     background_checks: bool,
@@ -4681,6 +4784,47 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
     if matches!(&f.kind, FeatureKind::Pattern { features, .. } | FeatureKind::Mirror { features, .. } if !features.is_empty()) {
         "join-copies-follow-split-targets-excluding-earlier-pieces".hash(&mut h);
     }
+    if let Some(targets) = doc.blend_body_ids.get(&f.id) {
+        "typed blend replay and suppression".hash(&mut h);
+        targets.hash(&mut h);
+    }
+    if let Some(targets) = doc.combine_body_ids.get(&f.id) {
+        targets.hash(&mut h);
+    }
+    if let Some(slots) = doc.body_id_slots.get(&f.id) {
+        slots.hash(&mut h);
+    }
+    if matches!(&f.kind, FeatureKind::Pattern { bodies, join: false, .. } if !bodies.is_empty()) || doc.pattern_body_slots.contains_key(&f.id) {
+        let slots = doc.pattern_body_source_slots(f.id);
+        if !slots.is_empty() {
+            slots.hash(&mut h);
+        }
+    }
+    let splits = matches!(f.kind, FeatureKind::Split { .. } | FeatureKind::Combine { operation: Operation::Cut | Operation::Intersect, .. })
+        || matches!(feature_operation(f), Some(Operation::Cut | Operation::Intersect));
+    if splits || matches!(f.kind, FeatureKind::Shell { .. }) || doc.split_body_slots.contains_key(&f.id) {
+        let slots = doc.split_identity_slots(f.id);
+        if !slots.is_empty() {
+            slots.hash(&mut h);
+        }
+    }
+    if splits {
+        "split output face lineage".hash(&mut h);
+    }
+    if let Some(references) = doc.feature_body_ids.get(&f.id) {
+        references.hash(&mut h);
+        if doc.configs.active.is_some() && !doc.combine_body_ids.contains_key(&f.id) && !doc.blend_body_ids.contains_key(&f.id) {
+            for reference in references.values() {
+                let variants = doc.configuration_body_variant_ids(reference.id);
+                if !variants.is_empty() {
+                    variants.hash(&mut h);
+                }
+            }
+        }
+    }
+    if doc.legacy_split_name_pins.contains(&f.id) {
+        "legacy split name pins".hash(&mut h);
+    }
     // An import read, and a Repair evaluated, with the tolerance heal off are other results.
     if steps.heal_off && matches!(f.kind, FeatureKind::Import { .. } | FeatureKind::Repair { .. }) {
         ("tolerance heal", "off").hash(&mut h);
@@ -4719,6 +4863,9 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         "body-copy-threads".hash(&mut h);
         // And those predating modelled thread records on the copies.
         "body-copy-modelled-threads".hash(&mut h);
+    }
+    if matches!(&f.kind, FeatureKind::Pattern { body_name_template: None, .. }) {
+        "automatic body and replayed copy labels by source".hash(&mut h);
     }
     if let FeatureKind::Pattern { features, bodies, pattern: PatternKind::Path { .. }, .. } = &f.kind
         && bodies.is_empty()
@@ -6637,7 +6784,7 @@ impl ComponentDigests {
         for b in &st.bodies {
             ids.insert(b.component);
             if !b.transferred
-                && let Some(&c) = doc.body_components.get(&b.name)
+                && let Some(c) = doc.model_body_component_override(b)
             {
                 ids.insert(c);
             }
@@ -6673,7 +6820,7 @@ impl ComponentDigests {
             if let Some(b) = st.bodies.get(i) {
                 ids.insert(b.component);
                 if !b.transferred
-                    && let Some(&c) = doc.body_components.get(&b.name)
+                    && let Some(c) = doc.model_body_component_override(b)
                 {
                     ids.insert(c);
                 }
@@ -8034,8 +8181,9 @@ impl Feature {
                 bodies(named(&crate::plain::<String, _>(scaled))?)
             }
             FeatureKind::Combine { target, tools, .. } => {
+                let (target, tools) = combine_input_names(doc, st, self, target, tools, |_| {}).ok()?;
                 let mut names = vec![target.0.clone()];
-                names.extend(crate::plain::<String, _>(tools));
+                names.extend(crate::plain::<String, _>(tools.as_ref()));
                 bodies(named(&names)?)
             }
             FeatureKind::Thread { face, additional_faces, target_bodies, up_to, .. } => {
@@ -8155,28 +8303,27 @@ impl Feature {
                 read.sketches.dedup();
                 Some(read)
             }
-            FeatureKind::Fillet { edges, faces, body, .. } => {
+            FeatureKind::Fillet { edges, body, .. } | FeatureKind::Chamfer { edges, body, .. } => {
                 // A blend whose stored names reference a suppressed upstream feature depends on
                 // whether that feature is suppressed versus deleted, not only on the live bodies.
                 if blend_suppressed_makers_digest(doc, self).is_some() {
                     return None;
                 }
+                let has_face_picks = matches!(&self.kind, FeatureKind::Fillet { faces, .. } if !faces.is_empty());
+                if let Some(targets) = doc.blend_body_ids.get(&self.id) {
+                    if has_face_picks {
+                        return None;
+                    }
+                    let mut picked = body_id_positions(st, targets)?;
+                    picked.sort_unstable();
+                    picked.dedup();
+                    return bodies(picked);
+                }
                 match body {
-                    Some(n) if !faces.is_empty() => bodies(body_with_scoped_faces(n)?),
+                    Some(n) if has_face_picks => bodies(body_with_scoped_faces(n)?),
                     Some(n) => bodies(named(std::slice::from_ref(&n.0))?),
                     // A face-picked fillet without a named body scans every body in `st`.
-                    None if !faces.is_empty() => None,
-                    None => bodies(blend_candidates(st, &crate::plain(edges))?),
-                }
-            }
-            FeatureKind::Chamfer { edges, body, .. } => {
-                // A blend whose stored names reference a suppressed upstream feature depends on
-                // whether that feature is suppressed versus deleted, not only on the live bodies.
-                if blend_suppressed_makers_digest(doc, self).is_some() {
-                    return None;
-                }
-                match body {
-                    Some(n) => bodies(named(std::slice::from_ref(&n.0))?),
+                    None if has_face_picks => None,
                     None => bodies(blend_candidates(st, &crate::plain(edges))?),
                 }
             }
@@ -9238,32 +9385,36 @@ fn with_moved(old: &Arc<ModelState>, moved: &[(u64, Vec<ModelBody>)]) -> Arc<Mod
     Arc::new(st)
 }
 
-/// The component evaluation stamps on a body that was not transferred: the one the design records
-/// for its name, else its feature's, else the root.
-fn stamped_component(records: &BTreeMap<String, u64>, features: &std::collections::HashMap<u64, u64>, b: &ModelBody) -> u64 {
-    records.get(&b.name).or_else(|| features.get(&b.feature)).copied().unwrap_or(0)
+fn stamped_component(doc: &Document, features: &std::collections::HashMap<u64, u64>, body: &ModelBody) -> u64 {
+    doc.model_body_component_override(body).or_else(|| features.get(&body.feature).copied()).unwrap_or(0)
 }
 
-/// Which kept bodies may carry another component than `records` ([`Document::body_components`])
-/// now give them. A kept state's stamps decide what a later feature's default scope reaches, so a
-/// result whose state holds one that no longer holds is evaluated again, with those after it
-/// (#33535).
+/// Component assignments on a retained state determine which bodies later features can reach.
 struct Stamps<'a> {
-    records: &'a BTreeMap<String, u64>,
-    /// The names recorded otherwise than when the results were stamped; `None` when that is not
-    /// known (a saved model): every body is looked at.
-    changed: Option<std::collections::HashSet<String>>,
+    records: &'a crate::body_properties::BodyComponentRecords,
+    changed: Option<ChangedComponentRecords>,
+}
+
+struct ChangedComponentRecords {
+    names: std::collections::BTreeSet<String>,
+    ids: std::collections::BTreeSet<crate::BodyId>,
+}
+
+impl ChangedComponentRecords {
+    fn is_empty(&self) -> bool {
+        self.names.is_empty() && self.ids.is_empty()
+    }
+}
+
+fn changed_record_keys<'a, K: Ord, V: PartialEq>(before: &'a BTreeMap<K, V>, after: &'a BTreeMap<K, V>) -> impl Iterator<Item = &'a K> {
+    after.iter().filter(|(k, v)| before.get(*k) != Some(*v)).map(|(k, _)| k).chain(before.keys().filter(|k| !after.contains_key(k)))
 }
 
 impl<'a> Stamps<'a> {
-    fn since(stamped: Option<&BTreeMap<String, u64>>, records: &'a BTreeMap<String, u64>) -> Self {
-        let changed = stamped.map(|was| {
-            if was == records {
-                return Default::default();
-            }
-            let new = records.iter().filter(|(name, c)| was.get(*name) != Some(*c));
-            let gone = was.iter().filter(|(name, _)| !records.contains_key(*name));
-            new.chain(gone).map(|(name, _)| name.clone()).collect()
+    fn since(stamped: Option<&crate::body_properties::BodyComponentRecords>, records: &'a crate::body_properties::BodyComponentRecords) -> Self {
+        let changed = stamped.map(|was| ChangedComponentRecords {
+            names: changed_record_keys(&was.names, &records.names).cloned().collect(),
+            ids: changed_record_keys(&was.active, &records.active).chain(changed_record_keys(&was.dormant, &records.dormant)).copied().collect(),
         });
         Self { records, changed }
     }
@@ -9271,9 +9422,11 @@ impl<'a> Stamps<'a> {
     /// Whether every body of `st` carries the component an evaluation would stamp on it now.
     fn hold(&self, st: &ModelState, features: &std::collections::HashMap<u64, u64>) -> bool {
         let changed = self.changed.as_ref();
-        changed.is_some_and(|c| c.is_empty())
+        changed.is_some_and(ChangedComponentRecords::is_empty)
             || st.bodies.iter().all(|b| {
-                b.transferred || changed.is_some_and(|c| !c.contains(&b.name)) || b.component == stamped_component(self.records, features, b)
+                b.transferred
+                    || changed.is_some_and(|c| !c.names.contains(b.definition_name()) && !c.ids.contains(&b.id))
+                    || b.component == self.records.component(b).or_else(|| features.get(&b.feature).copied()).unwrap_or(0)
             })
     }
 }
@@ -10037,6 +10190,8 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
         FeatureKind::BoundingSolid { contents: true, .. } => return contents_digest(doc, f, st, components),
         // A combine moves tools placed differently from its target into the target's frame (#3383).
         FeatureKind::Combine { target, tools, tool_features, .. } => {
+            let bound = st.and_then(|st| combine_input_names(doc, st, f, target, tools, |_| {}).ok());
+            let (target, tools) = bound.as_ref().map_or((target, tools.as_slice()), |(target, tools)| (target.as_ref(), tools.as_ref()));
             frame = st.and_then(|st| st.body(target)).map(|b| body_world(doc, b));
             reads.placed_body(st, target);
             // A tool from a further placement (`Bit (Drill:2)`) is read through its occurrence
@@ -10140,22 +10295,24 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
         // A plane taken from a face, tool faces used as they are (#9305), and a tool face
         // extended (#33019), are moved from the tool's frame into the body's; so are the bodies
         // of the features a body-wide Split names as its tools.
-        FeatureKind::Split { body, tool, tool_sheet, tool_bodies, tool_body_features, plane_trim, .. } => {
-            let offset = st.and_then(|st| st.body(body)).and_then(|body| doc.model_body_offset(body)).filter(|m| !crate::is_identity(m));
+        FeatureKind::Split { body, body_id, tool, tool_sheet, tool_bodies, tool_body_features, plane_trim, .. } => {
+            let source = st.and_then(|st| body_id.map_or_else(|| st.body(body), |id| st.body_by_id(id)));
+            let source_name = source.map_or(body.as_ref(), |b| b.name.as_str());
+            let offset = source.and_then(|body| doc.model_body_offset(body)).filter(|m| !crate::is_identity(m));
             if let Some(offset) = offset {
                 // New pieces take the source's saved offset into their geometry.
                 hash_placement(offset, &mut h);
-                reads.placed_body(st, body);
+                reads.placed_body(st, source_name);
             }
             if let Some(trim) = plane_trim {
                 // The trim's planes are read in the feature's frame, then moved into the body's.
-                reads.placed_body(st, body);
+                reads.placed_body(st, source_name);
                 reads.all |= trim.planes.iter().any(plane_reads_geometry);
             }
             let feature_body_tools = !tool_body_features.is_empty() && *tool_sheet == crate::SplitSheet::Body;
             if tool.is_some() || feature_body_tools {
-                frame = st.and_then(|st| st.body(body)).map(|b| body_world(doc, b));
-                reads.placed_body(st, body);
+                frame = source.map(|b| body_world(doc, b));
+                reads.placed_body(st, source_name);
                 if let Some(tool) = tool {
                     reads.placed_body(st, &tool.body);
                 }
@@ -11020,6 +11177,54 @@ enum PreviewRigor {
 }
 
 impl Model {
+    /// Keep the output identities an evaluated split could prove. Slots for missing pieces
+    /// stay reserved so that a later output cannot inherit a different body's references.
+    pub fn pin_split_body_slots(&self, doc: &mut Arc<Document>) {
+        for result in &self.results {
+            if !result.skipped && !result.stale && !result.unkept && result.error.is_none() && !result.state.split_piece_slots.is_empty() {
+                let old = doc.split_body_slots.get(&result.id);
+                let mut slots = old.cloned().unwrap_or_default();
+                slots.remember(&result.state.split_piece_slots);
+                if old != Some(&slots) {
+                    Arc::make_mut(doc).split_body_slots.insert(result.id, slots);
+                }
+            }
+        }
+    }
+
+    /// Keep a direct Pattern's source slots in their creation order. Output numbers authored
+    /// before the slot list existed were already based on that original order.
+    pub fn pin_pattern_body_slots(&self, doc: &mut Arc<Document>) {
+        let mut changes = Vec::new();
+        for feature in &doc.features {
+            if !matches!(&feature.kind, FeatureKind::Pattern { bodies, join: false, .. } if !bodies.is_empty()) {
+                continue;
+            }
+            if self.result(feature.id).is_none_or(|result| result.skipped || result.stale || result.is_unkept() || result.error.is_some()) {
+                continue;
+            }
+            let before = self.state_before(feature.id);
+            let Ok(feature) = feature.resolve_body_references(doc, &before) else { continue };
+            let FeatureKind::Pattern { bodies, placements, join: false, .. } = &feature.kind else { continue };
+            if bodies.is_empty() {
+                continue;
+            }
+            let current = pattern_source_references(doc, &before, &feature, bodies, placements);
+            let old = doc.pattern_body_slots.get(&feature.id);
+            let (_, authored) = pattern_source_slot_plan(old.map(Vec::as_slice), &current);
+            if old != Some(&authored) {
+                // A historical rebuild whose sources already own slots stays byte-for-byte
+                // authored. Persist retired slots only when allocating a new source.
+                let effective = doc.pattern_body_source_slots(feature.id);
+                let (_, slots) = pattern_source_slot_plan((!effective.is_empty()).then_some(effective.as_ref()), &current);
+                changes.push((feature.id, slots));
+            }
+        }
+        if !changes.is_empty() {
+            Arc::make_mut(doc).pattern_body_slots.extend(changes);
+        }
+    }
+
     pub fn new() -> Self {
         Model::default()
     }
@@ -11485,7 +11690,11 @@ impl Model {
             return None;
         }
         let st = self.state_before(id);
-        let target_body = st.body(target)?;
+        let (target, tools) = match combine_input_names(doc, &st, f, target, tools, |_| {}) {
+            Ok(names) => names,
+            Err(error) => return Some(Err(error)),
+        };
+        let target_body = st.body(&target)?;
         // A tool of a further placement is not in the model: the size only scales the solver's
         // start values, so the target's does as well.
         let first_tool = tools
@@ -11514,7 +11723,8 @@ impl Model {
         let FeatureKind::Combine { target, tools, tool_features, .. } = &f.kind else { return None };
         let placed = self.combine_placement(doc, id)?.ok()?;
         let st = self.state_before(id);
-        let target_world = body_world(doc, st.body(target)?);
+        let (target, tools) = combine_input_names(doc, &st, f, target, tools, |_| {}).ok()?;
+        let target_world = body_world(doc, st.body(&target)?);
         let tool_body = tools
             .first()
             .and_then(|t| st.body(t))
@@ -11703,7 +11913,8 @@ impl Model {
 
     /// Whether every result's bodies are in the components `doc` records for them ([`Stamps`]).
     pub fn stamps_hold(&self, doc: &Document) -> bool {
-        let stamps = Stamps::since(self.stamped_records.as_ref(), &doc.body_components);
+        let records = doc.body_component_records();
+        let stamps = Stamps::since(self.stamped_records.as_ref(), &records);
         if stamps.changed.as_ref().is_some_and(|c| c.is_empty()) {
             return true;
         }
@@ -11971,7 +12182,8 @@ impl Model {
         self.certify_at = certify;
         // Components are stamped on bodies as they are built; kept results built before the design
         // recorded a body elsewhere do not stand.
-        let stamps = Stamps::since(self.stamped_records.as_ref(), &doc.body_components);
+        let records = doc.body_component_records();
+        let stamps = Stamps::since(self.stamped_records.as_ref(), &records);
         let prev_import_digests = std::mem::take(&mut self.import_digests);
         self.import_digests = ImportDigests::of(doc, &prev_import_digests, heal);
         let mut import_layouts: BTreeMap<_, _> = doc
@@ -12961,26 +13173,29 @@ impl Model {
                             warning: warning.clone(),
                         })
                     });
+                let r = r.map_err(|e| e.to_string()).and_then(|()| {
+                    // Copies are named after their sources through the instance transforms.
+                    let mats = own_copies(eval_doc, vals, &state, f).unwrap_or_default();
+                    // Copies made through a pattern or mirror among the sources come after (#395).
+                    // A Pattern of components places occurrences in reconcile, not here (#12116).
+                    let mats = match &f.kind {
+                        FeatureKind::Pattern { features, bodies, components, .. }
+                            if bodies.is_empty() && components.is_empty() && !eval_doc.is_component_pattern(f.id) =>
+                        {
+                            copy_instances(eval_doc, vals, &state, f, features, &mats).unwrap_or(mats)
+                        }
+                        FeatureKind::Mirror { features, bodies, .. } if bodies.is_empty() => {
+                            copy_instances(eval_doc, vals, &state, f, features, &mats).unwrap_or(mats)
+                        }
+                        _ => mats,
+                    };
+                    // A revolve axis origin that follows parameters names its faces from its values.
+                    let named = naming_feature(vals, f);
+                    next.stamp(eval_doc, &state, &named, stamp_key, mats).map_err(|e| e.to_string())
+                });
+                let unchecked = unchecked.filter(|_| r.is_ok());
                 let error = match r {
                     Ok(()) => {
-                        // Copies are named after their sources through the instance transforms.
-                        let mats = own_copies(eval_doc, vals, &state, f).unwrap_or_default();
-                        // Copies made through a pattern or mirror among the sources come after (#395).
-                        // A Pattern of components places occurrences in reconcile, not here (#12116).
-                        let mats = match &f.kind {
-                            FeatureKind::Pattern { features, bodies, components, .. }
-                                if bodies.is_empty() && components.is_empty() && !eval_doc.is_component_pattern(f.id) =>
-                            {
-                                copy_instances(eval_doc, vals, &state, f, features, &mats).unwrap_or(mats)
-                            }
-                            FeatureKind::Mirror { features, bodies, .. } if bodies.is_empty() => {
-                                copy_instances(eval_doc, vals, &state, f, features, &mats).unwrap_or(mats)
-                            }
-                            _ => mats,
-                        };
-                        // A revolve axis origin that follows parameters names its faces from its values.
-                        let named = naming_feature(vals, f);
-                        next.stamp(eval_doc, &state, &named, stamp_key, mats);
                         // Evaluated again only for what came before it (a mirror moved by a drag).
                         if let Some(old) = self.results.get(i).filter(|old| old.id == f.id) {
                             let made = old.state.bodies.iter().filter(|b| b.feature == f.id).map(|b| (b.name.as_str(), b));
@@ -12994,7 +13209,7 @@ impl Model {
                         for b in &mut next.bodies {
                             b.envelope = envelopes.contains(&b.feature);
                             if !b.transferred {
-                                b.component = stamped_component(&eval_doc.body_components, feature_component, b);
+                                b.component = stamped_component(eval_doc, feature_component, b);
                             }
                         }
                         exact_size(&mut next);
@@ -13042,7 +13257,10 @@ impl Model {
                         });
                         None
                     }
-                    Err(e) => Some(e.to_string().trim_start_matches("the operation failed: ").to_string()),
+                    Err(e) => Some(match e.strip_prefix("the operation failed: ") {
+                        Some(detail) => detail.to_owned(),
+                        None => e,
+                    }),
                 };
                 if error.is_some()
                     && let Some(input_warning) = split_input_warning
@@ -13189,8 +13407,8 @@ impl Model {
         self.poses = poses;
         self.component_keys = component_keys;
         self.results = out;
-        if self.stamped_records.as_ref() != Some(&doc.body_components) {
-            self.stamped_records = Some(doc.body_components.clone());
+        if self.stamped_records.as_ref() != Some(&records) {
+            self.stamped_records = Some(records);
         }
         for r in &self.results {
             if let Some(layout) = import_layouts.get_mut(&r.id) {
@@ -13671,7 +13889,7 @@ impl CaptureStepper {
         if b.transferred || b.source_name.is_some() {
             b.component
         } else {
-            self.doc.body_components.get(&b.name).copied().unwrap_or_else(|| self.feature_component.get(&b.feature).copied().unwrap_or(0))
+            self.doc.model_body_component_override(b).unwrap_or_else(|| self.feature_component.get(&b.feature).copied().unwrap_or(0))
         }
     }
 
@@ -15061,7 +15279,9 @@ fn track_altered_sheets(before: &ModelState, after: &mut ModelState, f: &Feature
 /// keeps under one body name, without changing the result (#18974).
 fn note_join_apart(doc: &Document, before: &ModelState, after: &ModelState, f: &Feature, warning: &mut Option<String>) {
     if let FeatureKind::Combine { target, operation: Operation::Join | Operation::NewBody, .. } = &f.kind {
-        if let (Some(was), Some(now)) = (before.body(target), after.body(target))
+        let was = if let Some(binding) = doc.combine_body_ids.get(&f.id) { before.body_by_id(binding.target) } else { before.body(target) };
+        if let Some(was) = was
+            && let Some(now) = after.body(&was.name)
             && !now.body.same_shape(&was.body)
             && now.body.shell_count() > 1
             && let Ok(pieces) = now.body.lumps()
@@ -16027,7 +16247,7 @@ fn empty_boolean_targets(doc: &Document, state: &ModelState, f: &Feature, tools:
 
 /// [`apply_op`] with tools whose lineage is known: the bodies it makes or changes keep theirs.
 pub(crate) fn apply_traced(doc: &Document, state: &mut ModelState, f: &Feature, tools: Vec<Traced>, op: Operation, targets: &[String]) -> Result<()> {
-    apply_traced_with(doc, state, f, tools, op, targets, &[], &[], &[], 1)
+    apply_traced_with(doc, state, f, tools, op, BooleanTargets::Names(targets), &[], &[], &[], 1)
 }
 
 /// [`apply_traced`] for multi-slot cut tools (`cut_slots` sub-tools per repeated hole/instance,
@@ -16044,7 +16264,7 @@ fn apply_traced_slotted(
     seed_names: &[String],
     cut_slots: usize,
 ) -> Result<()> {
-    apply_traced_with(doc, state, f, tools, op, targets, &[], &[], seed_names, cut_slots)
+    apply_traced_with(doc, state, f, tools, op, BooleanTargets::Names(targets), &[], &[], seed_names, cut_slots)
 }
 
 /// The bodies, by index in `state`, that a boolean of `f` takes part in before its operation
@@ -16100,6 +16320,11 @@ fn one_body_tools(f: &Feature, tools: Vec<Traced>) -> Result<Vec<Traced>> {
     }
 }
 
+enum BooleanTargets<'a> {
+    Names(&'a [String]),
+    Body(crate::BodyId),
+}
+
 /// [`apply_traced`] with bodies that take part in the boolean besides the feature's targets:
 /// the body a Join extrude runs to (#6424), which joins with the tool. A pattern can also
 /// provide the name slots of the copies that make new bodies, including gaps for skips, and for
@@ -16111,7 +16336,7 @@ fn apply_traced_with(
     f: &Feature,
     tools: Vec<Traced>,
     op: Operation,
-    targets: &[String],
+    targets: BooleanTargets<'_>,
     extra: &[String],
     name_slots: &[usize],
     seed_names: &[String],
@@ -16119,10 +16344,19 @@ fn apply_traced_with(
 ) -> Result<()> {
     // Participants: the feature's own targets, else its explicit participants, else the bodies
     // of its component (and what it made itself): other components are left alone.
-    let targets: &[String] = if targets.is_empty() { &f.participants } else { targets };
+    let (targets, exact) = match targets {
+        BooleanTargets::Names([]) => (f.participants.as_slice(), None),
+        BooleanTargets::Names(targets) => (targets, None),
+        BooleanTargets::Body(id) => (&[][..], Some(id)),
+    };
     let all = targets.len() == 1 && targets.first().is_some_and(|t| t == "*");
-    let named = !all && !targets.is_empty();
-    let mut target_idx = boolean_targets(doc, state, f, targets, true)?;
+    let named = exact.is_some() || !all && !targets.is_empty();
+    let mut target_idx = if let Some(id) = exact {
+        let index = state.body_index_by_id(id).ok_or_else(|| DocError::Unknown(format!("Combine target body id B{}.{}", id.feature, id.output)))?;
+        vec![index]
+    } else {
+        boolean_targets(doc, state, f, targets, true)?
+    };
     // A surface body is no solid to join a solid tool with: the union of the two fails in the
     // kernel. A join that names no target leaves the surface bodies alone, Thicken's own source
     // among them (#12326), and joins the solids; with none it makes a new body. A named surface
@@ -17002,19 +17236,28 @@ fn newly_separated_pieces(
         return Ok(vec![mb]);
     }
     let mut pieces = named_pieces_of(&mb, pieces, taken, f.id, &f.body_names, extra);
+    for piece in &mut pieces {
+        piece.pending_split = Some(mb.id);
+    }
     apply_piece_offset(&mut pieces, doc.model_body_offset(&mb))?;
     Ok(pieces)
 }
 
-// The first piece keeps the offset stored under the original name. Extra pieces
-// have no such entry and must carry it in their geometry before being transferred.
+// Fresh split identities carry the input's offset in every output's geometry. Otherwise
+// the first piece keeps its identity's offset, and only extra pieces are transferred.
 fn apply_piece_offset(pieces: &mut [ModelBody], offset: Option<&Mat>) -> Result<()> {
     if let Some(m) = offset.filter(|m| !crate::is_identity(m)) {
-        for piece in pieces.iter_mut().skip(1) {
+        for (index, piece) in pieces.iter_mut().enumerate() {
+            if index == 0 && piece.pending_split.is_none() {
+                continue;
+            }
             let traced = piece.traced();
             let split_from = piece.split_from.clone();
+            let pending_split = piece.pending_split;
             *piece = piece.remade(Traced::step(kernel::transform_matrix(&piece.body, *m)?, &[&traced]));
             piece.split_from = split_from;
+            piece.pending_split = pending_split;
+            piece.transferred = true;
             piece.source_transform = crate::mat_mul(m, &piece.source_transform).into();
             piece.support_frame = piece.support_frame.as_ref().map(|frame| std::sync::Arc::new(crate::mat_mul(m, frame)));
         }
@@ -17824,9 +18067,13 @@ fn picked_bodies(st: &ModelState, body: &Option<crate::BodyName>, pts: &[Vec3]) 
 /// measured.
 pub fn edge_refs(st: &ModelState, body: &Option<crate::BodyName>, pts: &[Vec3]) -> Vec<EdgeRef> {
     let Some(on) = picked_bodies(st, body, pts) else { return Vec::new() };
+    edge_refs_on(st, pts, &on)
+}
+
+fn edge_refs_on(st: &ModelState, pts: &[Vec3], on: &[usize]) -> Vec<EdgeRef> {
     let mut out: Vec<Option<EdgeRef>> = vec![None; pts.len()];
     let mut done: Vec<usize> = Vec::new();
-    for &ti in &on {
+    for &ti in on {
         if done.contains(&ti) {
             continue;
         }
@@ -17856,9 +18103,13 @@ pub fn edge_refs(st: &ModelState, body: &Option<crate::BodyName>, pts: &[Vec3]) 
 /// rim, the rim), else of the nearest edge.
 pub fn edge_names_for(st: &ModelState, body: &Option<crate::BodyName>, pts: &[Vec3]) -> Vec<String> {
     let Some(on) = picked_bodies(st, body, pts) else { return Vec::new() };
+    edge_names_on(st, pts, &on)
+}
+
+fn edge_names_on(st: &ModelState, pts: &[Vec3], on: &[usize]) -> Vec<String> {
     let mut out = vec![String::new(); pts.len()];
     let mut done: Vec<usize> = Vec::new();
-    for &ti in &on {
+    for &ti in on {
         if done.contains(&ti) {
             continue;
         }
@@ -17906,17 +18157,56 @@ pub struct BlendPick {
 /// an earlier feature removed lands on a neighbour, and this says which and how far away. A
 /// pick whose body or edge is not found is left out.
 pub fn blend_picks(st: &ModelState, body: &Option<crate::BodyName>, pts: &[Vec3]) -> Vec<BlendPick> {
-    let Some(on) = picked_bodies(st, body, pts) else { return Vec::new() };
-    let mut out = Vec::with_capacity(pts.len());
-    for (p, ti) in pts.iter().zip(&on) {
-        let Some(b) = st.bodies.get(*ti) else { continue };
-        let Ok(edges) = kernel::blend_edges(&b.body, std::slice::from_ref(p)) else { continue };
-        let Some(&index) = edges.first() else { continue };
-        let edge = crate::naming::edge_name_index(b).names.get(index).cloned().unwrap_or_default();
-        let distance = kernel::edge_distance(&b.body, index, *p).ok().flatten();
-        out.push(BlendPick { pick: *p, body: b.name.clone(), edge, index, distance, size: b.body.size() });
+    st.blend_picks(body, pts, &[])
+}
+
+fn body_id_positions(st: &ModelState, targets: &[crate::BodyId]) -> Option<Vec<usize>> {
+    targets.iter().map(|&id| st.body_index_by_id(id)).collect()
+}
+
+impl ModelState {
+    /// Report which edges were taken, resolving typed picks on their saved bodies.
+    pub fn blend_picks(&self, body: &Option<crate::BodyName>, pts: &[Vec3], targets: &[crate::BodyId]) -> Vec<BlendPick> {
+        let positions = if targets.is_empty() { picked_bodies(self, body, pts) } else { body_id_positions(self, targets) };
+        let Some(on) = positions else { return Vec::new() };
+        let mut out = Vec::with_capacity(pts.len());
+        for (p, ti) in pts.iter().zip(on) {
+            let Some(b) = self.bodies.get(ti) else { continue };
+            let Ok(edges) = kernel::blend_edges(&b.body, std::slice::from_ref(p)) else { continue };
+            let Some(&index) = edges.first() else { continue };
+            let edge = crate::naming::edge_name_index(b).names.get(index).cloned().unwrap_or_default();
+            let distance = kernel::edge_distance(&b.body, index, *p).ok().flatten();
+            out.push(BlendPick { pick: *p, body: b.name.clone(), edge, index, distance, size: b.body.size() });
+        }
+        out
     }
-    out
+
+    /// Record the edge topology on the actual bodies selected by the command.
+    pub fn blend_edge_records(&self, body: &Option<crate::BodyName>, pts: &[Vec3], targets: &[crate::BodyId]) -> (Vec<EdgeRef>, Vec<String>) {
+        let positions = if targets.is_empty() { picked_bodies(self, body, pts) } else { body_id_positions(self, targets) };
+        match positions {
+            Some(on) => (edge_refs_on(self, pts, &on), edge_names_on(self, pts, &on)),
+            None => (Vec::new(), Vec::new()),
+        }
+    }
+
+    /// Resolve freshly edited edge picks against their pre-feature state, refusing ambiguous picks.
+    pub fn blend_body_targets(&self, body: &Option<crate::BodyName>, pts: &[Vec3]) -> Option<Vec<crate::BodyId>> {
+        pts.iter()
+            .map(|&p| {
+                let i = if body.is_some() {
+                    blend_target(self, body, &[p]).ok()?
+                } else {
+                    let (i, ambiguity) = body_on_edge_noted(self, p);
+                    if ambiguity.is_some() {
+                        return None;
+                    }
+                    i?
+                };
+                self.bodies.get(i).map(|b| b.id).filter(|id| id.feature != 0)
+            })
+            .collect()
+    }
 }
 
 /// The stored pick sits on the axis of a round, not on an edge. The nearest edge within a
@@ -18259,7 +18549,15 @@ fn blend_suppressed_makers_digest(doc: &Document, f: &Feature) -> Option<u64> {
     let mut any = false;
     let mut h = std::collections::hash_map::DefaultHasher::new();
     "blend-suppressed-makers".hash(&mut h);
-    if let Some(n) = body
+    if let Some(targets) = doc.blend_body_ids.get(&f.id) {
+        for id in targets {
+            if let Some(maker) = doc.feature(id.feature).filter(|g| g.suppressed) {
+                any = true;
+                id.hash(&mut h);
+                maker.name.hash(&mut h);
+            }
+        }
+    } else if let Some(n) = body
         && let Some(maker) = suppressed_body_maker(doc, f, &n.0)
     {
         any = true;
@@ -18364,7 +18662,7 @@ enum BlendPickTarget {
     /// Resolve this pick on `st.bodies[ti]`.
     Body(usize),
     /// This pick's direct upstream maker feature(s) are suppressed: skipped if other picks survive,
-    /// or reported as a suppressed-maker error if no picks remain (distinct from deleted/reselect).
+    /// or reported as waiting if all typed picks are suppressed.
     Suppressed(Vec<String>),
     /// An unnamed pick has no body with an edge at its point.
     Lost,
@@ -18383,6 +18681,52 @@ fn blend_bodies(
     body: &Option<crate::BodyName>,
     pts: &[Vec3],
 ) -> Result<(Vec<BlendPickTarget>, Vec<String>, usize)> {
+    if let Some(ids) = doc.blend_body_ids.get(&f.id) {
+        let face_count = match &f.kind {
+            FeatureKind::Fillet { faces, .. } => faces.len(),
+            _ => 0,
+        };
+        if (ids.len() != pts.len() && ids.len() != pts.len() + face_count) || ids.is_empty() {
+            return Err(DocError::Invalid("the blend's body identities do not match its saved edge picks; reselect them".into()));
+        }
+        let targets = ids
+            .iter()
+            .take(pts.len())
+            .enumerate()
+            .map(|(pick, id)| {
+                if let Some(i) = st.body_index_by_id(*id) {
+                    Ok(BlendPickTarget::Body(i))
+                } else if let Some(maker) = doc.feature(id.feature).filter(|g| g.suppressed) {
+                    Ok(BlendPickTarget::Suppressed(vec![maker.name.clone()]))
+                } else if let Some(name) = f.edge_names.get(pick).filter(|name| !name.is_empty()) {
+                    let mut descendants = st.bodies.iter().enumerate().filter_map(|(i, candidate)| {
+                        if !candidate.is_split_descendant_of(*id) || trusted_edge_name(f, pick, pts[pick]).is_none() {
+                            return None;
+                        }
+                        if let Ok(hit) = crate::name_lookup::locate_projected_edge(candidate, name, pts[pick])
+                            && hit.verified
+                        {
+                            return Some((i, hit.on_point));
+                        }
+                        let pieces = crate::name_lookup::recover_split_edge(candidate, name, pts[pick])?;
+                        Some((i, pieces.iter().any(|hit| hit.on_point)))
+                    });
+                    match (descendants.next(), descendants.next()) {
+                        (Some((i, _)), None) => Ok(BlendPickTarget::Body(i)),
+                        (Some(first), Some(second)) => {
+                            let mut on_pick = [first, second].into_iter().chain(descendants).filter_map(|(i, on)| on.then_some(i));
+                            let chosen = on_pick.next().filter(|_| on_pick.next().is_none()).ok_or_else(|| DocError::reselect(name))?;
+                            Ok(BlendPickTarget::Body(chosen))
+                        }
+                        _ => Err(DocError::reselect(name)),
+                    }
+                } else {
+                    Err(DocError::Unknown(format!("body with id {id:?}; reselect its blend edges")))
+                }
+            })
+            .collect::<Result<Vec<_>>>()?;
+        return Ok((targets, Vec::new(), 0));
+    }
     if pts.is_empty() {
         if let Some(n) = body {
             if st.bodies.iter().any(|b| &b.name == n) {
@@ -25822,6 +26166,38 @@ fn surface_sheet_tools(doc: &Document, vals: &BTreeMap<String, Value>, f: &Featu
         .collect())
 }
 
+/// Resolve the current internal body keys for an ID-bound Combine before applying geometry.
+/// A tool from a suppressed feature can be skipped, but a missing or ambiguous identity cannot
+/// be repaired by taking a different body with the saved name.
+fn combine_input_names<'a>(
+    doc: &Document,
+    st: &ModelState,
+    feature: &Feature,
+    target: &'a crate::BodyName,
+    tools: &'a [crate::BodyName],
+    mut skipped: impl FnMut(crate::BodyId),
+) -> Result<(std::borrow::Cow<'a, crate::BodyName>, std::borrow::Cow<'a, [crate::BodyName]>)> {
+    use std::borrow::Cow;
+    let Some(binding) = doc.combine_body_ids.get(&feature.id) else { return Ok((Cow::Borrowed(target), Cow::Borrowed(tools))) };
+    if binding.tools.is_empty() && !matches!(&feature.kind, FeatureKind::Combine { tool_features, .. } if !tool_features.is_empty()) {
+        return Err(DocError::Invalid("a Combine needs at least one tool body id".into()));
+    }
+    let body = |id| st.body_by_id(id).filter(|b| st.body(&b.name).is_some_and(|found| found.id == id));
+    let target = body(binding.target)
+        .ok_or_else(|| DocError::Unknown(format!("Combine target body id B{}.{}", binding.target.feature, binding.target.output)))?;
+    let mut names = Vec::with_capacity(binding.tools.len());
+    for &id in &binding.tools {
+        if let Some(tool) = body(id) {
+            names.push(crate::BodyName(tool.name.clone()));
+        } else if doc.features.iter().take_while(|f| f.id != feature.id).any(|f| f.id == id.feature && f.suppressed) {
+            skipped(id);
+        } else {
+            return Err(DocError::Unknown(format!("Combine tool body id B{}.{}", id.feature, id.output)));
+        }
+    }
+    Ok((Cow::Owned(crate::BodyName(target.name.clone())), Cow::Owned(names)))
+}
+
 /// The tools Combine `f` combines with its target, as it finds them in `st` (the model before it
 /// ran: a Combine that does not keep its tools removes them), for the copies a pattern or mirror
 /// makes of it. Each tool is moved into its target's frame and grown by a cut's clearance, as
@@ -25831,6 +26207,11 @@ fn combine_copy_tools(doc: &Document, vals: &BTreeMap<String, Value>, f: &Featur
     else {
         return Err(DocError::Invalid(format!("{} is not a Combine", f.name)));
     };
+    let (target, tools) = combine_input_names(doc, st, f, target, tools, |_| {})?;
+    let (target, tools) = (target.as_ref(), tools.as_ref());
+    if tools.is_empty() && tool_features.is_empty() && doc.combine_body_ids.contains_key(&f.id) {
+        return Ok(Vec::new());
+    }
     if !placement.is_empty() {
         return Err(DocError::Invalid(format!("not supported yet: a pattern or mirror of {}, which places its tool with constraints", f.name)));
     }
@@ -26110,6 +26491,9 @@ fn pattern_bodies(
     placements: &[Vec<u64>],
     warning: &mut Option<String>,
 ) -> Result<()> {
+    let current = pattern_source_references(doc, st, f, bodies, placements);
+    let slots = doc.pattern_body_source_slots(f.id);
+    let (source_slots, _) = pattern_source_slot_plan((!slots.is_empty()).then_some(slots.as_ref()), &current);
     let prepared: Vec<std::result::Result<PreparedPatternBody, PatternPrepError>> =
         bodies.iter().enumerate().map(|(s, n)| prepare_pattern_body(doc, f, st, mats, excluded, n, placements.get(s).map(Vec::as_slice))).collect();
     // Unresolved body names (renamed/deleted, not suppressed) and explicit placements whose
@@ -26245,6 +26629,12 @@ fn pattern_bodies(
             st.threads.extend(threads);
             copy_sheet(st, &p.mb.name, &name, &local);
             let mut mb = ModelBody::traced_new(name, copy, f.id);
+            if template.is_none() && slot.and_then(|index| f.requested_body_names.get(index)).is_none_or(String::is_empty) {
+                mb.split_label = Some(Arc::new(crate::body_id::SplitBodyLabel::for_pattern(doc, &p.mb, k + 2)));
+            }
+            // A source's copy number does not depend on the quantity of other sources or on
+            // whether a preceding copy is currently omitted.
+            mb.id = crate::BodyId { feature: f.id, output: ((source_slots[s] as u64) << 32) | k as u64 };
             // A copy is its source moved: it is drawn from the source's triangles and display plans,
             // moved, rather than meshed and planned again for every copy. Its measure is the
             // source's one measure moved (the copy's own exact box).
@@ -26279,6 +26669,61 @@ fn pattern_bodies(
         }
         None => Ok(()),
     }
+}
+
+fn pattern_source_references(
+    doc: &Document,
+    state: &ModelState,
+    feature: &Feature,
+    bodies: &[crate::BodyName],
+    placements: &[Vec<u64>],
+) -> Vec<Option<crate::FeatureBodyReference>> {
+    bodies
+        .iter()
+        .enumerate()
+        .map(|(index, name)| {
+            let path = placements.get(index).map(Vec::as_slice);
+            if let Some(id) =
+                body_index_for_placement(doc, state, name, path).and_then(|i| state.bodies.get(i)).map(|body| body.id).filter(|id| id.feature != 0)
+            {
+                return Some(crate::FeatureBodyReference { id, occurrence: path.unwrap_or_default().to_vec() });
+            }
+            let mut reference = doc.feature_body_ids.get(&feature.id)?.get(name.0.as_str())?.clone();
+            if let Some(path) = path {
+                reference.occurrence = path.to_vec();
+            }
+            Some(reference)
+        })
+        .collect()
+}
+
+fn pattern_source_slot_plan(
+    kept: Option<&[Option<crate::FeatureBodyReference>]>,
+    current: &[Option<crate::FeatureBodyReference>],
+) -> (Vec<usize>, Vec<Option<crate::FeatureBodyReference>>) {
+    let Some(kept) = kept else { return ((0..current.len()).collect(), current.to_vec()) };
+    let mut prior = std::collections::HashMap::<_, std::collections::VecDeque<usize>>::new();
+    for (index, reference) in kept.iter().enumerate() {
+        if let Some(reference) = reference {
+            prior.entry(reference).or_default().push_back(index);
+        }
+    }
+    let mut slots = kept.to_vec();
+    let indices = current
+        .iter()
+        .map(|reference| {
+            if let Some(reference) = reference {
+                return prior.get_mut(reference).and_then(std::collections::VecDeque::pop_front).unwrap_or_else(|| {
+                    let index = slots.len();
+                    slots.push(Some(reference.clone()));
+                    index
+                });
+            }
+            // An absent source cannot produce copies or claim an existing source slot.
+            slots.len()
+        })
+        .collect();
+    (indices, slots)
 }
 
 /// The warning of a body pattern that left out the bodies `skipped`, the first for `why`.
@@ -28748,9 +29193,13 @@ fn with_named_face_points(doc: &Document, vals: &BTreeMap<String, Value>, state:
     // Cylindrical emboss resolves its named face in the selected body's frame
     // and certifies an analytic anchor; mesh projection here would undo that.
     let explicit_emboss = matches!(&f.kind, FeatureKind::Emboss { face: Some(_), .. });
+    // Typed Fillet replay resolves the face on its own identified body, or a certified split
+    // descendant, and can wait for a suppressed source. Do not first resolve by an alias here.
+    let typed_fillet = matches!(&f.kind, FeatureKind::Fillet { edges, faces, .. }
+        if doc.blend_body_ids.get(&f.id).is_some_and(|ids| ids.len() == edges.len() + faces.len()));
     let explicit_hole_start =
         matches!(&f.kind, FeatureKind::Hole { from_position: true, .. } | FeatureKind::Hole { position_in_component: true, .. });
-    if explicit_emboss || explicit_hole_start || !f.face_names.iter().any(|n| !n.is_empty()) {
+    if explicit_emboss || explicit_hole_start || typed_fillet || !f.face_names.iter().any(|n| !n.is_empty()) {
         return Ok(None);
     }
     let mut g = f.clone();
@@ -30734,6 +31183,35 @@ fn record_pattern_output(names: &mut PatternOutputNames, name: &str, slot: usize
     }
 }
 
+/// Carry an automatic label only when the original constructor's output and the copy
+/// can be paired by their reserved slots.
+fn pattern_replay_labels(
+    doc: &Document,
+    state: &ModelState,
+    source: u64,
+    placements: &[PatternPlacement],
+    built: &ReplayBuilt,
+) -> Vec<crate::body_id::SplitBodyLabel> {
+    if built.tools_per_placement == 0 || built.output_slots.is_empty() {
+        return Vec::new();
+    }
+    let seeds: BTreeMap<_, _> = state.bodies.iter().filter(|body| body.id.feature == source).map(|body| (body.id.output, body)).collect();
+    if seeds.len() != built.tools_per_placement {
+        return Vec::new();
+    }
+    let numbers: BTreeMap<_, _> = placements.iter().map(|placement| (placement.index, placement.slot.number)).collect();
+    built
+        .output_slots
+        .iter()
+        .map(|slot| {
+            let body = seeds.get(&((slot % built.tools_per_placement) as u64))?;
+            let number = *numbers.get(&(slot / built.tools_per_placement))?;
+            Some(crate::body_id::SplitBodyLabel::for_pattern(doc, body, number))
+        })
+        .collect::<Option<Vec<_>>>()
+        .unwrap_or_default()
+}
+
 /// Apply a replay plan without changing its flattened face instances.
 #[allow(clippy::too_many_arguments)]
 fn replay_planned(
@@ -31314,6 +31792,8 @@ fn replay_planned(
     let mut next_output = 0usize;
     let mut made_slots = Vec::new();
     let mut first_member = 1;
+    let automatic_labels = matches!(f.kind, FeatureKind::Pattern { body_name_template: None, join: false, .. });
+    let requested: std::collections::HashSet<_> = f.requested_body_names.iter().map(String::as_str).filter(|name| !name.is_empty()).collect();
     // A source's named faces are looked up in the model as it was before any copy was made: the
     // copy of an earlier source (a boss joined to the body) changes the faces a later source (a cut
     // starting on the boss) names, though the later source means the original's (#11792).
@@ -31929,7 +32409,11 @@ fn replay_planned(
                     if number_members && let Some((named, _)) = &mut produced {
                         record_pattern_output(named, &name, output, placements_per_copy * copy_list.len(), first_member);
                     }
-                    st.bodies.push(ModelBody::traced_new(name, moved, f.id));
+                    let mut body = ModelBody::traced_new(name, moved, f.id);
+                    if automatic_labels && !requested.contains(body.name.as_str()) {
+                        body.split_label = Some(Arc::new(crate::body_id::SplitBodyLabel::for_pattern(doc, mb, p.slot.number)));
+                    }
+                    st.bodies.push(body);
                     if keep_output_slots {
                         made_slots.push(slot);
                     }
@@ -32261,16 +32745,28 @@ fn replay_planned(
                 continue;
             }
         }
+        let labels = if automatic_labels && op == Operation::NewBody { pattern_replay_labels(doc, st, src.id, mats, &built) } else { Vec::new() };
+        let before = st.bodies.len();
+        let label_bodies = |state: &mut ModelState, labels: Vec<crate::body_id::SplitBodyLabel>| {
+            let Some(bodies) = state.bodies.get_mut(before..).filter(|_| !labels.is_empty()) else { return };
+            if bodies.len() == labels.len() && bodies.iter().all(|body| body.feature == f.id) {
+                for (body, label) in bodies.iter_mut().zip(labels) {
+                    if !requested.contains(body.name.as_str()) {
+                        body.split_label = Some(Arc::new(label));
+                    }
+                }
+            }
+        };
         if keep_output_slots || number_members {
             let slots: Vec<_> = built.output_slots.iter().map(|slot| next_output.saturating_add(*slot)).collect();
             next_output = next_output.saturating_add(placement_count.saturating_mul(built.tools_per_placement));
             made_slots.extend_from_slice(&slots);
-            let before = st.bodies.len();
             if !built.copies.is_empty() {
                 let _frames = ToolFrames::install(doc, src, st);
-                apply_traced_with(doc, st, &scoped, built.copies, op, &targets, &[], &slots, &built.output_seeds, 1)?;
+                apply_traced_with(doc, st, &scoped, built.copies, op, BooleanTargets::Names(&targets), &[], &slots, &built.output_seeds, 1)?;
             }
             stay_surfaces(st, src, op, before);
+            label_bodies(st, labels);
             let per_copy = placements_per_copy * built.tools_per_placement;
             if let Some((named, _)) = &mut produced {
                 for (body, slot) in st.bodies.iter().skip(before).zip(built.output_slots) {
@@ -32300,6 +32796,7 @@ fn replay_planned(
             sources,
         )?;
         stay_surfaces(st, src, op, before);
+        label_bodies(st, labels);
     }
     if let Some(batch) = pending.take() {
         flush_cut_batch(doc, vals, f, st, &inputs, own, batch, &mut missed, &mut total, warning, sources)?;
@@ -32433,7 +32930,10 @@ fn kept_in(doc: &Document, st: &ModelState, own: u64, src: &Feature) -> Option<M
             st.bodies.iter().filter(|b| b.feature == src.id).find_map(|b| body_in(doc, own, b))
         }
         // A Combine's tools are moved into its target's frame, its component and body offset.
-        (FeatureKind::Combine { target, .. }, None) => st.body(target).and_then(|b| body_in(doc, own, b)),
+        (FeatureKind::Combine { target, .. }, None) => {
+            let body = doc.combine_body_ids.get(&src.id).map_or_else(|| st.body(target), |binding| st.body_by_id(binding.target));
+            body.and_then(|b| body_in(doc, own, b))
+        }
         _ => body_in(doc, own, st.bodies.get(picked_body(doc, st, src)?)?),
     }
 }
@@ -34853,6 +35353,12 @@ fn eval_feature(
     // (an op sink a composition root set; nothing without one).
     let _reported = kernel::held_kernel::feature_scope(&f.name);
     JOINED_TARGETS.with(|n| n.borrow_mut().clear());
+    let resolved = if matches!(f.kind, FeatureKind::Fillet { .. } | FeatureKind::Chamfer { .. }) && doc.blend_body_ids.contains_key(&f.id) {
+        std::borrow::Cow::Borrowed(f)
+    } else {
+        f.resolve_body_references(doc, st)?
+    };
+    let f = resolved.as_ref();
     st.first_box_pick = doc.first_box_picks.contains(&f.id);
     // A part scope (`*component:<id>`, T-6296) is read once, here, as the plain names every
     // other step takes ([`effective_participants`]).
@@ -35450,7 +35956,7 @@ fn eval_feature_kind(
             // A Join extrude to an object joins that object too (#6424): the tool and the body
             // it runs to are one body, not only the body the profile was sketched on.
             let extra: Vec<String> = if *operation == Operation::Join { to_body } else { Vec::new() };
-            apply_traced_with(doc, st, f, tools, *operation, targets, &extra, &[], &[], 1)?;
+            apply_traced_with(doc, st, f, tools, *operation, BooleanTargets::Names(targets), &extra, &[], &[], 1)?;
             unchanged(st, warning);
             Ok(())
         }
@@ -36144,6 +36650,7 @@ fn eval_feature_kind(
         }
         FeatureKind::Split {
             body,
+            body_id,
             plane,
             keep_name_at,
             plane_trim,
@@ -36159,8 +36666,13 @@ fn eval_feature_kind(
             extend,
             whole_curves,
         } => {
-            let i = st.bodies.iter().position(|b| &b.name == body).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
-            let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Unknown(format!("body `{body}`"))) };
+            let index = body_id.map_or_else(|| st.bodies.iter().position(|b| &b.name == body), |id| st.body_index_by_id(id));
+            let Some((i, mb)) = index.and_then(|i| st.bodies.get(i).cloned().map(|b| (i, b))) else {
+                return Err(DocError::Unknown(match body_id {
+                    Some(id) => format!("body with id B{}.{}", id.feature, id.output),
+                    None => format!("body `{body}`"),
+                }));
+            };
             if let Some(trim) = plane_trim {
                 let cells = plane_trim::cells(doc, vals, st, f.component, &mb, trim)?;
                 if let Some(piece) = &trim.keep_piece {
@@ -36722,7 +37234,9 @@ fn eval_feature_kind(
                 }
                 _ => None,
             };
-            let (targets, on_several, lost_at_body) = if edges.is_empty() && matches!(&f.kind, FeatureKind::Fillet { faces, .. } if !faces.is_empty())
+            let (targets, on_several, lost_at_body) = if edges.is_empty()
+                && !doc.blend_body_ids.contains_key(&f.id)
+                && matches!(&f.kind, FeatureKind::Fillet { faces, .. } if !faces.is_empty())
             {
                 (Vec::new(), Vec::new(), 0)
             } else {
@@ -36731,6 +37245,7 @@ fn eval_feature_kind(
             let mut groups: Vec<(usize, Vec<usize>)> = Vec::new();
             let mut suppressed_makers: Vec<String> = Vec::new();
             let mut suppressed_count: usize = 0;
+            let mut suppressed_bodies: usize = 0;
             for (i, target) in targets.into_iter().enumerate() {
                 match target {
                     BlendPickTarget::Body(ti) => match groups.iter_mut().find(|(b, _)| *b == ti) {
@@ -36739,6 +37254,7 @@ fn eval_feature_kind(
                     },
                     BlendPickTarget::Suppressed(makers) => {
                         suppressed_count += 1;
+                        suppressed_bodies += 1;
                         for m in makers {
                             if !suppressed_makers.contains(&m) {
                                 suppressed_makers.push(m);
@@ -36808,25 +37324,51 @@ fn eval_feature_kind(
             // boundary edges. Use the current exact topology after persistent face replay.
             if let FeatureKind::Fillet { faces, .. } = &f.kind {
                 for (slot, face) in faces.iter().enumerate() {
+                    let owner = doc.blend_body_ids.get(&f.id).and_then(|ids| ids.get(edges.len() + slot)).copied();
+                    let exact_owner = owner.and_then(|id| st.body_index_by_id(id));
+                    if let Some(maker) =
+                        owner.filter(|_| exact_owner.is_none()).and_then(|id| doc.feature(id.feature)).filter(|maker| maker.suppressed)
+                    {
+                        suppressed_count += 1;
+                        suppressed_bodies += 1;
+                        if !suppressed_makers.contains(&maker.name) {
+                            suppressed_makers.push(maker.name.clone());
+                        }
+                        continue;
+                    }
+                    let saved = f.face_names.get(slot).filter(|name| !name.is_empty());
                     let mut hit = None;
                     for (ti, mb) in st.bodies.iter().enumerate() {
-                        if body.as_ref().is_some_and(|b| b.0 != mb.name) {
-                            continue;
-                        }
-                        let index = match f.face_names.get(slot).filter(|name| !name.is_empty()) {
-                            Some(name) => crate::name_lookup::locate_face_on_body(st, Some(&mb.name), name, face.0)
-                                .filter(|hit| hit.body == ti)
+                        let index = match (owner, exact_owner) {
+                            (Some(id), None) if mb.is_split_descendant_of(id) => saved
+                                .and_then(|name| crate::name_lookup::locate_face_on_index(st, ti, name, face.0))
+                                .filter(|hit| hit.verified)
                                 .map(|hit| hit.face),
-                            None => mb.body.face_at_point(face.0)?,
+                            (Some(_), Some(i)) if i == ti => match saved {
+                                Some(name) => crate::name_lookup::locate_face_on_index(st, ti, name, face.0).map(|hit| hit.face),
+                                None => mb.body.face_at_point(face.0)?,
+                            },
+                            (None, _) if body.as_ref().is_none_or(|b| b.0 == mb.name) => match saved {
+                                Some(name) => crate::name_lookup::locate_face_on_body(st, Some(&mb.name), name, face.0)
+                                    .filter(|hit| hit.body == ti)
+                                    .map(|hit| hit.face),
+                                None => mb.body.face_at_point(face.0)?,
+                            },
+                            _ => None,
                         };
                         if let Some(fi) = index {
                             if hit.is_some() {
-                                return Err(DocError::Invalid("fillet face is shared by several bodies: name its body".into()));
+                                return Err(DocError::Invalid("fillet face is shared by several bodies: reselect its face".into()));
                             }
                             hit = Some((ti, fi));
                         }
                     }
-                    let (ti, fi) = hit.ok_or_else(|| DocError::Invalid("fillet face no longer exists".into()))?;
+                    let (ti, fi) = hit.ok_or_else(|| {
+                        saved.map_or_else(
+                            || DocError::Invalid("fillet face no longer exists: reselect it".into()),
+                            |name| DocError::reselect(name.as_str()),
+                        )
+                    })?;
                     let mb = st.bodies.get(ti).ok_or_else(|| DocError::Invalid("fillet body".into()))?;
                     let mut points = Vec::new();
                     let topology = mb.body.topology();
@@ -36869,6 +37411,10 @@ fn eval_feature_kind(
                 if suppressed_count > 0 && unnamed_lost == 0 {
                     let list = suppressed_makers.iter().map(|n| format!("`{n}`")).collect::<Vec<_>>().join(", ");
                     let verb = if suppressed_makers.len() == 1 { "is" } else { "are" };
+                    if suppressed_count == suppressed_bodies && doc.blend_body_ids.contains_key(&f.id) {
+                        append_warning(warning, format!("waiting to blend: {list} {verb} suppressed"));
+                        return Ok(());
+                    }
                     return Err(DocError::Invalid(format!("nothing to blend: {list} {verb} suppressed")));
                 }
                 if !edges.is_empty() {
@@ -36878,7 +37424,7 @@ fn eval_feature_kind(
             } else if suppressed_count > 0 {
                 let list = suppressed_makers.iter().map(|n| format!("`{n}`")).collect::<Vec<_>>().join(", ");
                 let verb = if suppressed_makers.len() == 1 { "is" } else { "are" };
-                notes.push(format!("{suppressed_count} edge reference(s) skipped: {list} {verb} suppressed"));
+                notes.push(format!("{suppressed_count} blend reference(s) skipped: {list} {verb} suppressed"));
             }
             let active_groups = without_smooth(st, picks, &mut notes)?;
             // A reduced fillet another version saved: the radii it has for this round, and how many
@@ -37058,6 +37604,13 @@ fn eval_feature_kind(
             offset_radius,
             placement,
         } => {
+            let (target, tools) = combine_input_names(doc, st, f, target, tools, |id| {
+                append_warning(warning, format!("tool B{}.{} is left out: the feature that makes it is suppressed", id.feature, id.output));
+            })?;
+            let (target, tools) = (target.as_ref(), tools.as_ref());
+            if tools.is_empty() && tool_features.is_empty() && doc.combine_body_ids.contains_key(&f.id) {
+                return Ok(());
+            }
             let resolved_tools = resolve_body_inputs(doc, st, f, tools, tool_features, warning)?;
             if resolved_tools.iter().any(|t| t == target) {
                 return Err(DocError::Invalid("a body cannot be combined with itself".into()));
@@ -37096,7 +37649,7 @@ fn eval_feature_kind(
             // Consuming a part's first placement deletes every other placement, silently.
             if !keep_tools {
                 let target_component = st.body(target).map(|b| b.component);
-                for t in tools {
+                for t in &resolved_tools {
                     let Some(b) = st.body(t) else { continue };
                     if Some(b.component) != target_component && doc.occurrences.iter().filter(|o| o.component == b.component).count() > 1 {
                         return Err(DocError::Invalid(format!(
@@ -37215,9 +37768,24 @@ fn eval_feature_kind(
                     })
                     .collect::<Result<Vec<_>>>()?,
             };
-            warn_empty_cut(st, f, op, &format!("`{target}`"), warning, |st| apply_traced(doc, st, f, tb, op, std::slice::from_ref(&target.0)))?;
+            let binding = doc.combine_body_ids.get(&f.id);
+            let selection = binding.map_or_else(|| BooleanTargets::Names(std::slice::from_ref(&target.0)), |ids| BooleanTargets::Body(ids.target));
+            // Capture the live tools before geometry changes the result. A further placement
+            // has no body in this state and stays available to the other occurrences.
+            let consumed_ids = binding.filter(|_| !*keep_tools).map(|ids| {
+                ids.tools
+                    .iter()
+                    .copied()
+                    .chain(resolved_tools.iter().filter_map(|tool| st.body(tool).map(|body| body.id)))
+                    .collect::<std::collections::BTreeSet<_>>()
+            });
+            warn_empty_cut(st, f, op, &format!("`{target}`"), warning, |st| apply_traced_with(doc, st, f, tb, op, selection, &[], &[], &[], 1))?;
             if !keep_tools {
-                st.bodies.retain(|b| !resolved_tools.iter().any(|t| *t == b.name));
+                if let Some(ids) = consumed_ids {
+                    st.bodies.retain(|b| !ids.contains(&b.id));
+                } else {
+                    st.bodies.retain(|b| !resolved_tools.iter().any(|t| *t == b.name));
+                }
             }
             Ok(())
         }
@@ -38597,6 +39165,7 @@ pub(crate) fn targets_as_shown<'a>(st: &'a ModelState, f: &Feature, targets: &[S
         let Some(back) = shown_back(f, targets, b) else { continue };
         let shown = out.get_or_insert_with(|| st.clone());
         let mut moved = ModelBody::new(b.name.clone(), kernel::transform_matrix(&b.body, back)?, b.feature);
+        moved.copy_identity_from(b);
         moved.component = b.component;
         moved.transferred = b.transferred;
         moved.repair_issue = b.repair_issue.clone();
@@ -39001,6 +39570,7 @@ impl PlacedBodies {
             kernel::place_matrix(&b.body, *m).map_err(|e| DocError::Invalid(format!("body `{}` cannot be placed: {e}", b.name)))?
         };
         let mut fresh = ModelBody::new(name, body, b.feature);
+        fresh.copy_identity_from(b);
         fresh.mesh_placement = placed_mesh::PlacedMesh::new(b, m).map(Arc::new);
         // The identity places the body as it is, so its measure is the definition's, unmoved.
         let measured_by = if crate::is_identity(m) { &crate::IDENTITY } else { m };
@@ -39012,6 +39582,7 @@ impl PlacedBodies {
     fn taken(&self, b: &ModelBody, m: &crate::Mat, name: &str) -> Option<ModelBody> {
         self.reused(b, m).map(|placed| {
             let mut fresh = ModelBody::new(name.to_string(), placed.body.clone(), b.feature);
+            fresh.copy_identity_from(b);
             fresh.mesh = placed.mesh.clone();
             fresh.bounds = placed.bounds.clone();
             fresh.measured = placed.measured.clone();
@@ -39156,6 +39727,7 @@ impl FrameBodies {
 /// mesh and display plan), carrying `b`'s ownership and naming.
 fn in_frame(b: &ModelBody, m: &crate::Mat, placed: &ModelBody) -> ModelBody {
     let mut moved = ModelBody::new(b.name.clone(), placed.body.clone(), b.feature);
+    moved.copy_identity_from(b);
     moved.mesh = placed.mesh.clone();
     moved.plan = placed.plan.clone();
     moved.plan_mesh = placed.plan_mesh.clone();
@@ -40940,6 +41512,11 @@ fn finish_split(doc: &Document, st: &mut ModelState, f: &Feature, mb: &ModelBody
     let source_transform: crate::SharedMat = offset.map_or_else(|| mb.source_transform.clone(), |m| crate::mat_mul(m, &mb.source_transform).into());
     let support_frame =
         mb.support_frame.as_ref().map(|frame| offset.map_or_else(|| frame.clone(), |m| std::sync::Arc::new(crate::mat_mul(m, frame))));
+    // Both sides get fresh identities, so neither inherits the source identity's offset.
+    let first = match offset {
+        Some(m) => Traced::step(kernel::transform_matrix(&first.body, *m)?, &[&first]),
+        None => first,
+    };
     let mut names = vec![mb.name.clone()];
     let mut additional = Vec::new();
     for (k, part) in parts.enumerate() {
@@ -40952,14 +41529,14 @@ fn finish_split(doc: &Document, st: &mut ModelState, f: &Feature, mb: &ModelBody
         while name_exists(&name) {
             name.push('\'');
         }
-        // The retained body keeps its saved offset by name. New pieces are stored in the
-        // component's frame, so apply that offset before marking them transferred.
+        // Every new piece is stored in the component's frame.
         let part = match offset {
             Some(m) => Traced::step(kernel::transform_matrix(&part.body, *m)?, &[&part]),
             None => part,
         };
         names.push(name.clone());
         let mut piece = ModelBody::traced_new(name, part, f.id);
+        piece.pending_split = Some(mb.id);
         piece.component = mb.component;
         piece.transferred = true;
         piece.source_transform = source_transform.clone();
@@ -40968,6 +41545,12 @@ fn finish_split(doc: &Document, st: &mut ModelState, f: &Feature, mb: &ModelBody
     }
     if let Some(slot) = st.bodies.get_mut(index) {
         *slot = mb.remade(first);
+        slot.pending_split = Some(mb.id);
+        if offset.is_some() {
+            slot.transferred = true;
+            slot.source_transform = source_transform;
+            slot.support_frame = support_frame;
+        }
     }
     st.bodies.extend(additional);
     Ok(names)

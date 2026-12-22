@@ -67,9 +67,12 @@ impl FaceAnchor {
         bodies: &std::collections::BTreeMap<String, String>,
         frozen_body_imports: &std::collections::BTreeMap<String, u64>,
     ) -> Result<()> {
-        let frozen_import =
-            (!features.contains_key(&self.target.origin_feature)).then(|| frozen_body_imports.get(&self.target.body).copied()).flatten();
-        if bodies.contains_key(&self.target.body) && !features.contains_key(&self.target.origin_feature) && frozen_import.is_none() {
+        let frozen_import = frozen_body_imports.get(&self.target.body).copied();
+        let missing_body_producer = self.target.body_id.is_some_and(|id| !features.contains_key(&id.feature));
+        if bodies.contains_key(&self.target.body)
+            && (!features.contains_key(&self.target.origin_feature) || missing_body_producer)
+            && frozen_import.is_none()
+        {
             return Err(DocError::Invalid("cannot clone an attached face without its certified producer".into()));
         }
         self.target.name = crate::remap_topology(&self.target.name, features, bodies);
@@ -80,6 +83,14 @@ impl FaceAnchor {
             self.target.origin_feature = *feature;
         } else if let Some(import_id) = frozen_import {
             self.target.origin_feature = import_id;
+        }
+        if let Some(id) = &mut self.target.body_id {
+            if let Some(import_id) = frozen_import {
+                // A frozen snapshot imports exactly one body into a fresh feature.
+                *id = crate::BodyId { feature: import_id, output: 0 };
+            } else if let Some(feature) = features.get(&id.feature) {
+                id.feature = *feature;
+            }
         }
         if let Some(certificate) = &mut self.target.certificate {
             certificate.remap_features(features);
@@ -149,6 +160,10 @@ pub(crate) fn split_piece_of(name: &str, of: &str) -> bool {
         .and_then(|rest| rest.strip_prefix(" ("))
         .and_then(|rest| rest.strip_suffix(')'))
         .is_some_and(|number| !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn is_piece_of(body: &ModelBody, target: &ConfigFaceTarget) -> bool {
+    target.body_id.map_or_else(|| split_piece_of(body.definition_name(), &target.body), |id| body.is_split_descendant_of(id))
 }
 
 fn has_face_reference(plane: &PlaneRef) -> bool {
@@ -382,8 +397,9 @@ impl Document {
         before: &ModelState,
         after: After<'_>,
     ) -> Vec<String> {
+        let before_body = before.body(body);
         let pick = |target: &ConfigFaceTarget| {
-            if target.body != body {
+            if !before_body.is_some_and(|body| target.matches_body(body)) {
                 return None;
             }
             renamed.get(&target.name).or_else(|| renamed.get(crate::naming::strip_piece(&target.name))).cloned()
@@ -471,21 +487,26 @@ impl Document {
             }
         }
 
-        fn by_name(state: &ModelState) -> std::collections::HashMap<&str, &ModelBody> {
+        #[derive(Default)]
+        struct Bodies<'a> {
+            by_id: std::collections::HashMap<crate::BodyId, &'a ModelBody>,
+            by_name: std::collections::HashMap<&'a str, &'a ModelBody>,
+        }
+        fn index(state: &ModelState) -> Bodies<'_> {
             #[cfg(test)]
             rebind_tests::count(|c| {
                 c.body_maps += 1;
                 c.bodies_visited += state.bodies.len();
             });
-            let mut bodies = std::collections::HashMap::new();
+            let mut bodies = Bodies::default();
             for body in &state.bodies {
-                bodies.entry(body.definition_name()).or_insert(body);
+                bodies.by_id.entry(body.id).or_insert(body);
+                bodies.by_name.entry(body.definition_name()).or_insert(body);
             }
             bodies
         }
         let linked = before_doc.is_none();
-        // The bodies of each state by the name they are looked up by (the first of a name, as a
-        // search in order finds it), made once for all the attachments, when the first one looks.
+        // Index each state once, when an attachment first needs to resolve a body.
         let (old_bodies, new_bodies) = (std::cell::OnceCell::new(), std::cell::OnceCell::new());
         let mut warnings = Vec::new();
         let mut flat_lost: Vec<String> = Vec::new();
@@ -497,18 +518,29 @@ impl Document {
                 return false;
             };
             let old_doc = before_doc.unwrap_or(doc);
-            let mut certificate = || -> Result<(u64, Option<FaceCertificate>)> {
+            let mut certificate = || -> Result<(u64, Option<FaceCertificate>, crate::BodyId)> {
                 let missing = || {
                     let what = if linked { "linked face" } else { "face" };
                     DocError::Unknown(format!("{what} `{}` on `{}` no longer exists", target.name, target.body))
                 };
-                let old = old_bodies.get_or_init(|| by_name(before)).get(target.body.as_str()).copied().ok_or_else(missing)?;
+                let old = old_bodies.get_or_init(|| index(before));
+                let old = match target.body_id {
+                    Some(id) => old.by_id.get(&id),
+                    None => old.by_name.get(target.body.as_str()),
+                }
+                .copied()
+                .ok_or_else(missing)?;
                 old_doc.configuration_face_indices(old, target)?;
-                let now = match becomes {
-                    Become::Feature(_) => target.body.as_str(),
-                    Become::Body(rebuilt) => rebuilt,
-                };
-                let new = new_bodies.get_or_init(|| by_name(after())).get(now).copied().ok_or_else(missing)?;
+                let names = new_bodies.get_or_init(|| index(after()));
+                let new = match becomes {
+                    Become::Feature(_) => match target.body_id {
+                        Some(id) if linked => names.by_id.get(&id),
+                        _ => names.by_name.get(old.definition_name()),
+                    },
+                    Become::Body(rebuilt) => names.by_name.get(rebuilt),
+                }
+                .copied()
+                .ok_or_else(missing)?;
                 let feature = match becomes {
                     Become::Feature(feature) => feature,
                     Become::Body(_) => {
@@ -523,7 +555,7 @@ impl Document {
                             Err(error) => return Err(error),
                         };
                         name = found.name;
-                        return Ok((found.origin_feature, found.certificate));
+                        return Ok((found.origin_feature, found.certificate, new.id));
                     }
                 };
                 // A linked face told from its siblings only by a positional tie number (`#k`)
@@ -562,11 +594,12 @@ impl Document {
                     }
                     certificate = Some(current);
                 }
-                Ok((feature, Some(certificate.ok_or_else(missing)?)))
+                Ok((feature, Some(certificate.ok_or_else(missing)?), new.id))
             };
             match certificate() {
-                Ok((feature, certificate)) => {
+                Ok((feature, certificate, id)) => {
                     target.certificate = certificate;
+                    target.body_id = target.body_id.and_then(|_| (id.feature != 0).then_some(id));
                     target.name = name;
                     target.origin_feature = feature;
                     if linked && target.name.starts_with(&format!("F{feature}:face:")) {
@@ -683,6 +716,7 @@ impl Document {
             if let Some(name) = &face.name {
                 let mut target = ConfigFaceTarget {
                     body: face.body.clone(),
+                    body_id: None,
                     origin_feature: crate::persistent_name::made_by(name).unwrap_or_default(),
                     name: name.clone(),
                     point: face.point,
@@ -812,6 +846,7 @@ impl Document {
             anchor.target.body = new_body.to_string();
             anchor.target.name = new_face_name.clone();
             anchor.target.origin_feature = import_feature;
+            anchor.target.body_id = after_import.body(new_body).map(|body| body.id);
             anchor.target.certificate = Some(certificate);
             if let Some(plane_name) = cloned_plane_name {
                 *plane_name = new_face_name.clone();
@@ -869,6 +904,7 @@ impl Document {
         let mut updated = target.clone();
         updated.name = new_face_name;
         updated.origin_feature = import_feature;
+        updated.body_id = after_import.body(&updated.body).map(|body| body.id);
         updated.certificate = Some(certificate);
         Ok(Some(updated))
     }
@@ -920,7 +956,7 @@ impl Document {
             return None;
         }
         let name = name.filter(|n| crate::persistent_name::made_by(crate::naming::strip_piece(n)) == Some(target.origin_feature))?;
-        let body = state.body(&target.body)?;
+        let body = target.body_in(state)?;
         // The body is still in the component the attachment was made in. One made a component of
         // its own stays lost, as an attachment that still has its mark does
         // ([`FaceAnchor::source_to_author`]).
@@ -937,7 +973,7 @@ impl Document {
             }
             _ => matches!(f.kind, FeatureKind::Extrude { thin: None, .. }),
         });
-        if !solid || body.body.is_mesh() || body.definition_name() != target.body || !at.is_finite() {
+        if !solid || body.body.is_mesh() || !target.matches_body(body) || !at.is_finite() {
             return None;
         }
         // The checks below compare the body as built, before its offset: an offset body stays lost.
@@ -1151,7 +1187,7 @@ impl Document {
     /// On a piece a join split off the attached body ([`Document::anchored_body`]), only the exact
     /// face counts.
     pub fn anchored_face_indices(&self, state: &ModelState, body: &ModelBody, target: &ConfigFaceTarget) -> Result<(Vec<usize>, Option<String>)> {
-        if body.definition_name() != target.body && split_piece_of(body.definition_name(), &target.body) {
+        if is_piece_of(body, target) {
             return self.split_face_indices(body, target).map(|indices| (indices, None));
         }
         let error = match self.configuration_face_indices(body, target) {
@@ -1169,7 +1205,7 @@ impl Document {
         // A thin wall's cap is signed by the curves the wall follows: a wall along other curves
         // is another wall, whose cap never stands for this one.
         let solid = self.feature(target.origin_feature).is_some_and(|feature| matches!(feature.kind, FeatureKind::Extrude { thin: None, .. }));
-        if !solid || self.certify_config_face(target).is_err() || body.body.is_mesh() || body.definition_name() != target.body {
+        if !solid || self.certify_config_face(target).is_err() || body.body.is_mesh() || !target.matches_body(body) {
             return Err(error);
         }
         // The producer's caps at that end, grouped by the loop each was made from.
@@ -1219,15 +1255,11 @@ impl Document {
     /// that piece took the face with it, the attachment follows it there, as long as it is the
     /// only such piece holding the exact face. `None` when the body is gone.
     pub fn anchored_body<'a>(&self, state: &'a ModelState, target: &ConfigFaceTarget) -> Option<&'a ModelBody> {
-        let own = state.body(&target.body);
+        let own = target.body_in(state);
         if own.is_some_and(|body| self.anchored_face_indices(state, body, target).is_ok()) {
             return own;
         }
-        let mut pieces = state.bodies.iter().filter(|body| {
-            body.definition_name() != target.body
-                && split_piece_of(body.definition_name(), &target.body)
-                && self.split_face_indices(body, target).is_ok()
-        });
+        let mut pieces = state.bodies.iter().filter(|body| self.split_face_indices(body, target).is_ok());
         match (pieces.next(), pieces.next()) {
             (Some(piece), None) => Some(piece),
             _ => own,
@@ -1238,11 +1270,12 @@ impl Document {
     /// (`Body1 (2)`, [`split_piece_of`]): the same exact certificate, on the piece that took the
     /// face with it.
     pub(crate) fn split_face_indices(&self, body: &ModelBody, target: &ConfigFaceTarget) -> Result<Vec<usize>> {
-        if !split_piece_of(body.definition_name(), &target.body) {
+        if !is_piece_of(body, target) {
             return Err(DocError::Invalid("configured face definition does not match".into()));
         }
         let mut on_piece = target.clone();
         on_piece.body = body.definition_name().to_string();
+        on_piece.body_id = (body.id != crate::BodyId::default()).then_some(body.id);
         self.configuration_face_indices(body, &on_piece)
     }
 
@@ -1396,10 +1429,7 @@ impl Document {
     /// name or attachment, no end or both ends facing that way, or an end whose pieces are not on
     /// one plane finds nothing.
     pub(crate) fn lineage_cap_end_at(&self, body: &ModelBody, target: &ConfigFaceTarget, facing: &Plane) -> Option<Vec<usize>> {
-        if !matches!(target.certificate, Some(crate::config::FaceCertificate::Lineage))
-            || body.body.is_mesh()
-            || body.definition_name() != target.body
-        {
+        if !matches!(target.certificate, Some(crate::config::FaceCertificate::Lineage)) || body.body.is_mesh() || !target.matches_body(body) {
             return None;
         }
         let name = &*crate::persistent_name::written_now(&target.name);
@@ -1755,6 +1785,29 @@ mod tests {
         let picked = Plane::new(canonical.origin + canonical.x * 2. + canonical.y * 3., canonical.y, -canonical.x).unwrap();
         (doc, body, index, picked)
     }
+
+    #[test]
+    fn typed_face_anchor_never_borrows_a_replacement_body_with_the_same_face_name() {
+        let (doc, mut body, index, picked) = fixture();
+        body.id = doc.body_id_for_output(body.feature, 0);
+        let anchor = doc.capture_face_anchor(&body, index, &picked, &[], 0, &[]).unwrap();
+        assert_eq!(anchor.target.body_id, Some(body.id));
+        let json = serde_json::to_value(&anchor).unwrap();
+        validate_face_anchor_json(&json).unwrap();
+        let anchor = serde_json::from_value(json).unwrap();
+        let mut state = ModelState::default();
+
+        body.name = "Korpuss / [2]".into();
+        state.bodies.push(body);
+        let plane = doc.resolve_face_anchor(&anchor, 0, &state).unwrap();
+        assert!((plane.origin - picked.origin).len() < 1e-9);
+        assert!((plane.x - picked.x).len() < 1e-9);
+
+        state.bodies[0].name = "Base".into();
+        state.bodies[0].id.output += 1;
+        assert!(doc.resolve_face_anchor(&anchor, 0, &state).is_err());
+    }
+
     #[test]
     fn exact_anchor_preserves_picked_basis_and_follows_height_without_parallel_rescue() {
         let (doc, body, index, picked) = fixture();

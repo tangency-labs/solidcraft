@@ -41,7 +41,7 @@ fn noted() -> (Drawing, [u64; 3]) {
         rotation: 0.0,
         name: String::new(),
     })]);
-    let edge = ModelEdge { body: "Bolt".into(), origin_feature: 4, name: "F1:side|F2:head".into(), path: vec![3] };
+    let edge = ModelEdge { identity: None, body: "Bolt".into(), origin_feature: 4, name: "F1:side|F2:head".into(), path: vec![3] };
     let anchors = [Anchor::Sheet(sheet), Anchor::View(view), Anchor::Edge { view, edge, along: None }];
     let mut added = [0; 3];
     for (anchor, id) in anchors.into_iter().zip(&mut added) {
@@ -124,8 +124,9 @@ fn edge_branch() -> Value {
 #[test]
 fn a_notes_branches_save_by_name_and_read_back() {
     let (mut d, [_, on_view, on_edge]) = noted();
-    let edge = ModelEdge { body: "Bolt".into(), origin_feature: 4, name: "F1:side|F2:head".into(), path: vec![3] };
+    let edge = ModelEdge { identity: None, body: "Bolt".into(), origin_feature: 4, name: "F1:side|F2:head".into(), path: vec![3] };
     let point = ModelPoint::Body(crate::drawing::dimension::BodyPoint {
+        identity: None,
         body: "Bolt".into(),
         origin_feature: 4,
         edges: vec!["a".into(), "b".into()],
@@ -248,7 +249,7 @@ fn a_sheets_and_a_views_notes_go_with_them() {
 /// An anchor moved to another view keeps what it names; one on a sheet stays.
 #[test]
 fn an_anchor_moves_to_a_view() {
-    let edge = ModelEdge { body: "B".into(), origin_feature: 4, name: "e".into(), path: vec![] };
+    let edge = ModelEdge { identity: None, body: "B".into(), origin_feature: 4, name: "e".into(), path: vec![] };
     assert_eq!(Anchor::Sheet(1).on_view(9), Anchor::Sheet(1));
     assert_eq!(Anchor::View(1).on_view(9), Anchor::View(9));
     assert_eq!(Anchor::Edge { view: 1, edge: edge.clone(), along: None }.on_view(9), Anchor::Edge { view: 9, edge, along: None });
@@ -264,7 +265,7 @@ fn a_note_is_on_its_sheet_or_its_views() {
     let mut id_source = IdSource::seeded(SEED + 1);
     let second = d.allocate_id(&mut id_source).unwrap();
     d.sheets.insert(0, Arc::new(crate::drawing::Sheet { id: second, name: "Sheet 0".into(), ..(*d.sheets[0]).clone() }));
-    let edge = ModelEdge { body: "B".into(), origin_feature: 4, name: "e".into(), path: vec![] };
+    let edge = ModelEdge { identity: None, body: "B".into(), origin_feature: 4, name: "e".into(), path: vec![] };
     let anchors = [Anchor::Sheet(second), Anchor::Sheet(sheet), Anchor::View(view), Anchor::Edge { view, edge, along: None }];
     assert_eq!(anchors.map(|anchor| d.sheet_of(&anchor)), [Some(0), Some(1), Some(1), Some(1)]);
     assert_eq!([Anchor::Sheet(99), Anchor::View(99)].map(|anchor| d.sheet_of(&anchor)), [None, None]);

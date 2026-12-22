@@ -1,6 +1,6 @@
 //! Stable configuration style targets. Display indices and placement names are never saved.
 use super::Column;
-use crate::{DocError, Document, FeatureKind, ModelState, Result};
+use crate::{BodyId, DocError, Document, FeatureKind, ModelBody, ModelState, Result};
 use cad_values::Vec3;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -36,6 +36,8 @@ pub(crate) fn untapered(extent: &crate::Extent) -> bool {
 #[serde(deny_unknown_fields)]
 pub struct ConfigFaceTarget {
     pub body: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_id: Option<BodyId>,
     pub origin_feature: u64,
     pub name: String,
     /// Definition-frame point for diagnostics and rendering, never a resolver fallback.
@@ -45,6 +47,17 @@ pub struct ConfigFaceTarget {
     pub certificate: Option<super::FaceCertificate>,
 }
 impl ConfigFaceTarget {
+    pub(crate) fn matches_body(&self, body: &ModelBody) -> bool {
+        self.body_id.map_or_else(|| body.definition_name() == self.body, |id| body.id == id)
+    }
+
+    pub(crate) fn body_in<'a>(&self, state: &'a ModelState) -> Option<&'a ModelBody> {
+        match self.body_id {
+            Some(id) => state.body_by_id(id),
+            None => state.body(&self.body),
+        }
+    }
+
     pub fn key(&self) -> String {
         // Length-prefix encoding keeps punctuation in body/name unambiguous.
         format!("{}:{}{}", self.body.len(), self.body, self.name)
@@ -61,6 +74,7 @@ impl ConfigFaceTarget {
             || self.name.is_empty()
             || self.name.len() > MAX_REFERENCE_NAME_BYTES
             || self.origin_feature == 0
+            || self.body_id.is_some_and(|id| id.feature == 0)
             || [self.point.x, self.point.y, self.point.z].iter().any(|v| !v.is_finite() || v.abs() > 1e9)
         {
             return Err(DocError::Invalid("invalid configuration face target".into()));
@@ -71,8 +85,8 @@ impl ConfigFaceTarget {
 
 pub fn validate_face_target_json(target: &Value) -> Result<()> {
     let fields = target.as_object().ok_or_else(|| DocError::Invalid("face target must be an object".into()))?;
-    if !(4..=5).contains(&fields.len())
-        || fields.keys().any(|key| !["body", "origin_feature", "name", "point", "certificate"].contains(&key.as_str()))
+    if !(4..=6).contains(&fields.len())
+        || fields.keys().any(|key| !["body", "body_id", "origin_feature", "name", "point", "certificate"].contains(&key.as_str()))
         || fields.get("body").and_then(Value::as_str).is_none_or(|body| body.is_empty() || body.chars().count() > 128)
         || fields.get("name").and_then(Value::as_str).is_none_or(|name| name.is_empty() || name.len() > MAX_REFERENCE_NAME_BYTES)
         || fields.get("origin_feature").and_then(Value::as_u64).is_none_or(|id| id == 0)
@@ -81,6 +95,11 @@ pub fn validate_face_target_json(target: &Value) -> Result<()> {
         })
     {
         return Err(DocError::Invalid("invalid or oversized configuration face target".into()));
+    }
+    if let Some(value) = fields.get("body_id")
+        && Option::<BodyId>::deserialize(value).map_or(true, |id| id.is_some_and(|id| id.feature == 0))
+    {
+        return Err(DocError::Invalid("invalid configuration face body ID".into()));
     }
     if let Some(certificate) = fields.get("certificate") {
         super::validate_certificate_json(certificate)?;
@@ -288,7 +307,7 @@ impl Document {
             };
         }
         self.certify_config_face(target)?;
-        if body.body.is_mesh() || body.definition_name() != target.body {
+        if body.body.is_mesh() || !target.matches_body(body) {
             return Err(DocError::Invalid("configured face definition does not match".into()));
         }
         if let Some(super::FaceCertificate::Lineage) = &target.certificate {
@@ -495,12 +514,17 @@ impl Document {
         Ok(indices)
     }
     pub fn config_face_look(&self, target: &ConfigFaceTarget) -> Option<crate::appearance::Look> {
-        self.appearances.faces.iter().rev().find(|face| target.matches(face)).map(|face| face.look.clone())
+        let index = self.configs.columns.iter().position(|column| matches!(column, Column::FaceAppearance(other) if other == target));
+        if index.is_some_and(|index| self.inactive_body_property_column(index)) {
+            return None;
+        }
+        let alias = index.and_then(|index| self.configuration_body_property_alias(index)).unwrap_or(&target.body);
+        self.appearances.faces.iter().rev().find(|face| face.body == alias && target.matches_lineage(face)).map(|face| face.look.clone())
     }
     /// Validate against the final rebuilt definition state. Missing names never pick nearby faces.
     pub fn configuration_style_status(&self, state: &ModelState) -> Result<Vec<serde_json::Value>> {
         let mut result = Vec::new();
-        for column in &self.configs.columns {
+        for (index, column) in self.configs.columns.iter().enumerate() {
             match column {
                 Column::ComponentAppearance(id) => {
                     let component =
@@ -509,7 +533,11 @@ impl Document {
                 }
                 Column::FaceAppearance(target) => {
                     self.certify_config_face(target)?;
-                    let dormant = match state.body(&target.body) {
+                    let body = if target.body_id.is_none() && self.inactive_body_property_column(index) { None } else { target.body_in(state) };
+                    let dormant = match body {
+                        None if self.inactive_body_property_column(index) || target.body_id.is_some_and(|id| self.feature(id.feature).is_some()) => {
+                            true
+                        }
                         None if self.feature(target.origin_feature).is_some_and(|feature| feature.suppressed) => true,
                         None => return Err(DocError::Unknown(format!("configured face body `{}` is gone", target.body))),
                         Some(body) => {

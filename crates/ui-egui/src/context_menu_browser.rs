@@ -107,15 +107,7 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
             }
         }
         "ui.lock" => {
-            let locked = bodies.iter().all(|b| app.session.visibility.locked_bodies.contains(b));
-            if locked {
-                app.session.visibility.locked_bodies.retain(|b| !bodies.contains(b));
-            } else {
-                app.session
-                    .visibility
-                    .locked_bodies
-                    .extend(bodies.iter().filter(|b| !app.session.visibility.locked_bodies.contains(*b)).cloned().collect::<Vec<_>>());
-            }
+            let _ = app.run("browser.lock", json!({ "items": bodies }));
         }
         "ui.moveBodies" => {
             let items: Vec<Value> = bodies.iter().map(|b| json!({"type": "body", "name": b})).collect();
@@ -146,6 +138,8 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
                 RenameWhat::Canvas(c)
             } else if let Some(v) = p.get("view").and_then(Value::as_str) {
                 RenameWhat::View(v.to_string())
+            } else if let Some(name) = p.get("display_state").and_then(Value::as_str) {
+                RenameWhat::DisplayState(name.to_string())
             } else if let Some(v) = p.get("selection").and_then(Value::as_str) {
                 RenameWhat::Selection(v.to_string())
             } else if let Some(j) = id_of(p, "joint") {

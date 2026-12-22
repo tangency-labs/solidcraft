@@ -967,6 +967,12 @@ fn designs_without_user_materials_open_unchanged() {
     run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Plate"}));
     run(&mut s, "material.assign", json!({"bodies": ["Plate"], "material": "Steel"}));
     let mut legacy: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    // A format-16 file predates identity-bound properties. Keep this fixture legacy
+    // when changing its raw material assignment below, rather than retaining Steel's
+    // authoritative modern identity record alongside a contradictory legacy value.
+    for field in ["body_properties", "body_ids", "body_id_slots", "body_labels", "feature_body_ids", "format_pending"] {
+        legacy.as_object_mut().unwrap().remove(field);
+    }
     assert!(legacy.get("user_materials").is_none());
     legacy["format"] = json!("solidcraft/16");
     std::fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
