@@ -5258,6 +5258,48 @@ fn coil_from_a_sketch_profile_sweeps_its_plane() {
     assert!((b["max"][2].as_f64().unwrap_or(f64::NAN) - 24.5).abs() < 1e-6, "{m}");
 }
 
+/// Refs #4393: a modelled shaft thread must leave the head and its round exact.
+#[test]
+fn modelled_shaft_thread_keeps_the_filleted_head_curved() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"diameter":10,"height":20}));
+    run(&mut s, "solid.cylinder", json!({"diameter":24,"height":6,"base":[0,0,20],"operation":"join"}));
+    run(&mut s, "solid.fillet", json!({"edges":[[12,0,26]],"radius":2}));
+    run(&mut s, "solid.thread", json!({"face":[5,0,2],"designation":"M10","length":12,"modeled":true}));
+    let m = measure(&mut s);
+    assert_eq!(m["body_count"], 1, "{m}");
+    let b = &m["bodies"][0];
+    assert_eq!(b["closed"], true, "{b}");
+    // Three cylindrical faces: the head wall, the untouched shaft above the
+    // thread, and the thread's cylindrical crests. The R2 head round is one torus.
+    assert_eq!(b["face_types"]["cylinder"], 3, "{b}");
+    // inspect.measure groups toroidal faces under "other"; model.faces exposes
+    // their exact surface type (as in the existing round tests).
+    let faces = run(&mut s, "model.faces", json!({"body":"Body1"}));
+    let mut face_types = std::collections::BTreeMap::new();
+    for face in faces["faces"].as_array().unwrap() {
+        *face_types.entry(face["surface_type"].as_str().unwrap()).or_insert(0) += 1;
+    }
+    assert_eq!(face_types.get("torus"), Some(&1), "{faces}");
+    // Ten merged faces (also measured with the released CLI): those four,
+    // four planes (head top, underside, shaft end, and thread end), and the
+    // two helical groove flanks. Splitting any of them must fail this check.
+    assert_eq!(b["faces"], 10, "{b}");
+    use std::f64::consts::PI;
+    // Pappus: the removed corner has area (1 - pi/4) r² and its centroid
+    // revolves at radius 12 - r(10 - 3pi)/(3(4 - pi)), with r = 2 mm.
+    let r = 2.0;
+    let round_ring = (1.0 - PI / 4.0) * r * r * 2.0 * PI * (12.0 - r * (10.0 - 3.0 * PI) / (3.0 * (4.0 - PI)));
+    let unthreaded = PI * (5.0 * 5.0 * 20.0 + 12.0 * 12.0 * 6.0) - round_ring;
+    // ISO metric M10 coarse pitch is 1.5 mm; its external minor diameter
+    // is d - 1.226869 P, using metric::K_MINOR_EXTERNAL's profile value.
+    let minor_radius = (10.0 - 1.226869 * 1.5) / 2.0;
+    let thread_band = PI * (5.0 * 5.0 - minor_radius * minor_radius) * 12.0;
+    let v = b["volume_mm3"].as_f64().unwrap();
+    assert!(v >= unthreaded - thread_band, "thread removed more than its radial band: {b}");
+    assert!(v < unthreaded, "thread must remove material from the rounded part: {b}");
+}
+
 #[test]
 fn coil_from_a_sketch_cuts_a_thread_groove() {
     use std::f64::consts::PI;
@@ -7745,6 +7787,71 @@ fn draft_on_extruded_hollow_rectangle_keeps_the_open_section() {
     assert_eq!(state.bodies.len(), 1);
     let body = &state.body("Body1").unwrap().body;
     assert!(body.validity().is_empty(), "{:?}", body.validity());
+}
+
+#[test]
+fn issue_33018_draft_cutting_shallowly_into_hole_on_shifted_block() {
+    // Refs #33018: 60000 x 40000 x 25000 block with a through-hole of radius 5000,
+    // end face drafted inward by atan(0.2) so at the top it cuts shallowly into the hole.
+    // Closed-form volume: block (6e13) - draft wedge (2.5e12) - hole (625e9 * pi),
+    // with the <= 0.02 mm grazing overlap contributing under 0.1 mm^3.
+    let want = 57_500_000_000_000.0 - 625_000_000_000.0 * std::f64::consts::PI;
+    let cases = [
+        ([100_000.0, -200_000.0, 50_000.0], 0.01),
+        ([100_000.0, -200_000.0, 50_000.0], 0.001),
+        ([100_000.0, -200_000.0, 50_000.0], 0.005),
+        ([100_000.0, -200_000.0, 50_000.0], 0.02),
+        ([0.0, -200_000.0, 0.0], 0.01),
+    ];
+    for (corner, cut) in cases {
+        let [x0, y0, z0] = corner;
+        let mut s = Session::default();
+        run(
+            &mut s,
+            "solid.box",
+            json!({
+                "length": 60000,
+                "width": 40000,
+                "height": 25000,
+                "corner": corner,
+                "operation": "new",
+                "name": "A",
+                "body_name": "A"
+            }),
+        );
+        run(
+            &mut s,
+            "solid.cylinder",
+            json!({
+                "radius": 5000,
+                "height": 25000,
+                "base": [x0 + 50_000.0 + cut, y0 + 20_000.0, z0],
+                "axis": [0, 0, 1],
+                "operation": "cut",
+                "name": "H",
+                "targets": ["A"]
+            }),
+        );
+        run(
+            &mut s,
+            "solid.draft",
+            json!({
+                "faces": [[x0 + 60_000.0, y0 + 20_000.0, z0 + 12_500.0]],
+                "angle": "11.309932474020215 deg",
+                "neutral": {"origin": corner, "normal": [0, 0, 1]},
+                "pull": [0, 0, 1],
+                "body": "A"
+            }),
+        );
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "corner={corner:?} cut={cut}: {:?}", s.model.results);
+        let state = s.model.state();
+        assert_eq!(state.bodies.len(), 1, "corner={corner:?} cut={cut}");
+        let body = &state.body("A").unwrap().body;
+        assert_eq!(body.shell_count(), 1, "corner={corner:?} cut={cut}");
+        assert!(body.validity().is_empty(), "corner={corner:?} cut={cut}: {:?}", body.validity());
+        let volume = body_volume(&s, "A");
+        assert!((volume - want).abs() < 1.0, "corner={corner:?} cut={cut}: got {volume}, want {want} (diff {})", volume - want);
+    }
 }
 
 // ---- Emboss and deboss on any body whose target face is a cylinder or plane patch ----
