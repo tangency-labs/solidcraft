@@ -24,7 +24,9 @@
 //! chain, and the line must reach both ends of it: within [`HOLD_END_SLACK`] of the chain an end is
 //! carried on from the two samples nearest it. A line running past an end is cut there: past the end
 //! of an edge the position goes on along the edge's tangent, so it passes 0 or 1 and is cut where it
-//! does; where `A`'s surface itself ends first, the line is cut at the surface's end.
+//! does; where `A`'s surface itself ends first, the line is cut at the surface's end and the law
+//! carried on to the chain's end (the ball touches past the surface there: the chain meets the
+//! surface's side at an angle).
 //!
 //! No recursion.
 
@@ -73,6 +75,10 @@ pub struct HoldPoint {
 /// How far, as a share of the chain, the hold line may stop short of an end of the chain and
 /// still be carried on to it.
 pub const HOLD_END_SLACK: f64 = 0.02;
+
+/// How far apart along the chain the two samples lie that say which way the law runs at an end
+/// it is carried on to.
+const CARRY_SPAN: f64 = 1e-3;
 
 /// The most doublings that bracket a radius, and the most steps that close it.
 const MAX_BRACKET: u32 = 64;
@@ -213,7 +219,8 @@ impl FilletLaw {
         }
         let other_points = face_points(b, other_face)?;
         let scale = chain_scale(k, b, edges)?;
-        let line = match on_surface(k, &on, &stations(hold, HOLD_SAMPLES), OFF_END * scale)? {
+        let (line, cut) = match on_surface(k, &on, &stations(hold, HOLD_SAMPLES), OFF_END * scale)?
+        {
             Ok(line) => line,
             Err(why) => return Ok(Err(why)),
         };
@@ -259,7 +266,7 @@ impl FilletLaw {
                 reach: h.distance(foot),
             });
         }
-        Ok(ends(samples))
+        Ok(ends(samples, cut))
     }
 }
 
@@ -358,14 +365,15 @@ fn stations(pts: &[Vec3], n: usize) -> Vec<Vec3> {
 }
 
 /// The stretch of the line `pts` over the surface of `on`: the points past an end of it
-/// ([`Side3::past_end`]) left out, the line cut where it crosses the end. A line that leaves
-/// the surface and comes back is refused, and one that never meets it.
+/// ([`Side3::past_end`]) left out, the line cut where it crosses the end; with whether its first
+/// and its last end were so cut. A line that leaves the surface and comes back is refused, and
+/// one that never meets it.
 fn on_surface(
     k: &Kernel,
     on: &Side3<'_>,
     pts: &[Vec3],
     slack: f64,
-) -> Result<std::result::Result<Vec<Vec3>, HoldRefusal>> {
+) -> Result<std::result::Result<(Vec<Vec3>, [bool; 2]), HoldRefusal>> {
     let mut over = Vec::new();
     for p in pts {
         over.push(!on.past_end(k, *p, slack)?);
@@ -410,7 +418,7 @@ fn on_surface(
             out.insert(0, cut);
         }
     }
-    Ok(Ok(out))
+    Ok(Ok((out, [from > 0, to + 1 < pts.len()])))
 }
 
 /// The root of `f` above 0, `f(0) = f0 > 0`: bracketed by doubling from the scale's millionth,
@@ -516,10 +524,18 @@ fn position(
 }
 
 /// The samples as a law from 0 to 1: in order of position (turned round if they run back), cut
-/// where they pass an end and carried on to an end they stop short of (module docs).
-fn ends(mut samples: Vec<HoldPoint>) -> std::result::Result<Vec<HoldPoint>, HoldRefusal> {
+/// where they pass an end and carried on to an end they stop short of (module docs). `cut` says
+/// whether the line's first and last ends are where its surface ends: the round's section at the
+/// chain's end is square to the chain, so where the chain meets the surface's side at an angle
+/// the ball touches past that side, where there is no surface to hold it to. The law is carried
+/// on to that end of the chain however far it is.
+fn ends(
+    mut samples: Vec<HoldPoint>,
+    mut cut: [bool; 2],
+) -> std::result::Result<Vec<HoldPoint>, HoldRefusal> {
     if matches!((samples.first(), samples.last()), (Some(a), Some(b)) if a.position > b.position) {
         samples.reverse();
+        cut.reverse();
     }
     if samples
         .windows(2)
@@ -554,29 +570,36 @@ fn ends(mut samples: Vec<HoldPoint>) -> std::result::Result<Vec<HoldPoint>, Hold
         }
         out.push(p);
     }
-    match (out.first().copied(), out.get(1).copied()) {
-        (Some(a), Some(b)) if a.position > 0.0 && a.position <= HOLD_END_SLACK => {
-            if let Some(first) = out.first_mut() {
-                *first = along(a, b, 0.0);
-            }
-        }
-        (Some(a), Some(_)) if a.position > 0.0 => {
-            return Err("the hold line stops short of the start of the chain")
-        }
-        (Some(_), Some(_)) => {}
-        _ => return Err("the hold line does not run along the chain"),
+    let (Some(first), Some(last)) = (out.first().copied(), out.last().copied()) else {
+        return Err("the hold line does not run along the chain");
+    };
+    if out.len() < 2 {
+        return Err("the hold line does not run along the chain");
     }
-    let n = out.len();
-    match (out.get(n.wrapping_sub(2)).copied(), out.last().copied()) {
-        (Some(a), Some(b)) if b.position < 1.0 && b.position >= 1.0 - HOLD_END_SLACK => {
-            if let Some(last) = out.last_mut() {
-                *last = along(a, b, 1.0);
-            }
+    // the way the law runs at an end is read over a share of the chain, not between two samples
+    // that may be as near as the cut fell to one of them
+    let apart = |a: &HoldPoint, b: &HoldPoint| (a.position - b.position).abs() >= CARRY_SPAN;
+    if first.position > 0.0 {
+        if first.position > HOLD_END_SLACK && !cut[0] {
+            return Err("the hold line stops short of the start of the chain");
         }
-        (Some(_), Some(b)) if b.position < 1.0 => {
-            return Err("the hold line stops short of the end of the chain")
+        let inner = out.iter().find(|p| apart(p, &first)).unwrap_or(&last);
+        let end = along(first, *inner, 0.0);
+        if first.position <= HOLD_END_SLACK {
+            out.remove(0);
         }
-        _ => {}
+        out.insert(0, end);
+    }
+    if last.position < 1.0 {
+        if last.position < 1.0 - HOLD_END_SLACK && !cut[1] {
+            return Err("the hold line stops short of the end of the chain");
+        }
+        let inner = out.iter().rev().find(|p| apart(p, &last)).unwrap_or(&first);
+        let end = along(*inner, last, 1.0);
+        if last.position >= 1.0 - HOLD_END_SLACK {
+            out.pop();
+        }
+        out.push(end);
     }
     if out
         .iter()
@@ -629,18 +652,19 @@ mod tests {
     /// one further short, or a line turning back, is refused.
     #[test]
     fn the_law_runs_from_end_to_end() {
-        let law_of = |pts: &[(f64, f64)]| {
+        let law_cut = |pts: &[(f64, f64)], cut: [bool; 2]| {
             let points = pts.iter().map(|&(position, radius)| HoldPoint {
                 position,
                 radius,
                 reach: radius,
             });
-            ends(points.collect()).map(|law| {
+            ends(points.collect(), cut).map(|law| {
                 law.iter()
                     .map(|p| (p.position, p.radius))
                     .collect::<Vec<_>>()
             })
         };
+        let law_of = |pts: &[(f64, f64)]| law_cut(pts, [false; 2]);
         let law = law_of(&[(-0.5, 1.0), (0.5, 2.0), (1.5, 3.0)]).unwrap();
         assert_eq!(law, vec![(0.0, 1.5), (0.5, 2.0), (1.0, 2.5)]);
         let law = law_of(&[(1.0, 3.0), (0.5, 2.0), (0.01, 1.02)]).unwrap();
@@ -649,5 +673,18 @@ mod tests {
         assert!(law_of(&[(0.1, 1.0), (1.0, 2.0)]).is_err());
         assert!(law_of(&[(0.0, 1.0), (0.9, 2.0)]).is_err());
         assert!(law_of(&[(0.0, 1.0), (0.6, 2.0), (0.4, 2.0), (1.0, 1.0)]).is_err());
+        // a line its surface ended is carried on from either end, whichever way it runs
+        let short = [(0.2, 1.2), (0.5, 1.5), (0.9, 1.9)];
+        let back: Vec<(f64, f64)> = short.iter().rev().copied().collect();
+        for (pts, cut) in [(&short[..], [true, true]), (&back[..], [true, true])] {
+            let law = law_cut(pts, cut).unwrap();
+            assert_eq!(law.len(), 5);
+            for (position, radius) in law {
+                assert!((radius - 1.0 - position).abs() < 1e-12);
+            }
+        }
+        assert!(law_cut(&short, [true, false]).is_err());
+        assert!(law_cut(&short, [false, true]).is_err());
+        assert!(law_cut(&back, [true, false]).is_err());
     }
 }

@@ -2022,6 +2022,53 @@ mod tests {
         }
     }
 
+    /// A hold line where the seam meets the first sheet's side at an angle (#30367): the sheet A,
+    /// x -10..10 and y -20..20, and a wall B, z -10..10, along a line that slopes 1 in 4 or an
+    /// arc through (-10, 0), (0, 3), (10, 0), running on past both sides of A. At an end of the seam
+    /// the ball touches past A's side; up to it the round's edge is the line, so A keeps what lies
+    /// beyond the line: 20 x (20 - y at its middle).
+    #[test]
+    fn surface_fillet_holds_the_round_where_the_seam_crosses_the_sheet_at_an_angle() {
+        for (wall, command, params) in [
+            ("sloped", "sketch.line", json!({"points": [[-12, -3], [12, 3]]})),
+            ("arc", "sketch.arc.three_point", json!({"start": [-10, 0], "through": [0, 3], "end": [10, 0]})),
+        ] {
+            for size in [2.0, 4.0, 7.0] {
+                for lean in [0.0, 0.8] {
+                    let what = format!("{wall}, {size}, leaning {lean}");
+                    let mut s = Session::default();
+                    sheet(&mut s, "XY", "A", [-10.0, -20.0], [10.0, 20.0]);
+                    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Wall"}));
+                    let drawn = run(&mut s, command, params.clone());
+                    run(&mut s, "sketch.finish", json!({}));
+                    run(
+                        &mut s,
+                        "surface.extrude",
+                        json!({"sketch": "Wall", "curves": drawn["created"]["curves"], "distance": 20, "direction": "symmetric", "body_name": "B"}),
+                    );
+                    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Hold"}));
+                    let y = 3.0 + size;
+                    let line = run(&mut s, "sketch.line", json!({"points": [[-20, y - lean], [20, y + lean]]}));
+                    run(&mut s, "sketch.finish", json!({}));
+                    let on_b = if wall == "arc" { json!([0, 3, 9]) } else { json!([0, 0, 9]) };
+                    run(
+                        &mut s,
+                        "surface.fillet",
+                        json!({"a": {"body": "A", "point": [0, 19, 0]}, "b": {"body": "B", "point": on_b}, "hold": {"sketch": "Hold", "curves": line["created"]["curves"]}}),
+                    );
+                    let faces = run(&mut s, "model.select", json!({"kind": "face", "body": "A"}))["matches"].as_array().cloned().unwrap();
+                    let want = 20.0 * (20.0 - y);
+                    let near = faces
+                        .iter()
+                        .filter(|f| f["type"] == "plane")
+                        .map(|f| (f["area"].as_f64().unwrap() - want).abs())
+                        .fold(f64::INFINITY, f64::min);
+                    assert!(near < 0.02, "{what}: off by {near} from {want}");
+                }
+            }
+        }
+    }
+
     /// A hold line on the solid of the pair or on the sheet standing on it (#30367): the box and
     /// sheet of `surface_fillet_rounds_a_sheet_standing_on_a_solid_face`, the line 2 from the top
     /// and 3 from the sheet, along the seam (y 0..10) at x = 3, z = 2. Held to the box's top its
