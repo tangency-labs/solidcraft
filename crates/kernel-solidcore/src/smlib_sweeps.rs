@@ -3108,10 +3108,11 @@ mod imp {
             .collect::<Result<_>>()?;
         let how = RailLoft {
             fit: match fit {
-                crate::RailFit::Scale => SkinFit::Scale,
+                crate::RailFit::Scale | crate::RailFit::LeaningWarp => SkinFit::Scale,
                 crate::RailFit::Stretch => SkinFit::Stretch,
             },
             cap,
+            leaning_warp: fit == crate::RailFit::LeaningWarp,
             ..RailLoft::relative(1e-4)
         };
         let skin = solidcore_ops::sweep::railed::loft_rails_space(sections, &rail_curves, &how).map_err(|e| KernelError::Invalid(e.to_string()))?;

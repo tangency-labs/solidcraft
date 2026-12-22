@@ -9,6 +9,7 @@ use std::f64::consts::PI;
 
 use serde_json::Value;
 use solidcraft_derive::json;
+use solidcraft_doc::FeatureKind;
 use solidcraft_geom::Vec3Geom;
 
 use crate::Session;
@@ -733,4 +734,61 @@ fn a_half_nose_lofted_along_rails_joins_its_mirror_image_on_x_0() {
         assert!((whole.volume - 2.0 * half.volume).abs() <= 1e-6 * whole.volume, "rails {rails}: {} against twice {}", whole.volume, half.volume);
         assert!((whole.bbox.min.x + whole.bbox.max.x).abs() <= 1e-6, "rails {rails}: {:?}", whole.bbox);
     }
+}
+
+/// `loft-rails-taper-0.69.0.sc` was saved by the SolidCraft 0.69.0 release CLI: a surface loft
+/// ("Loft", body "Skin") through three sections drawn in a 3D sketch, each two lines through three
+/// points, and along three straight rails through those points. The sections are the first one,
+/// (-20, 0, 0), (10, 20, 40), (40, 0, -10), scaled about (10, 0, 100) by 1, 3/4 and 1/2, and the
+/// rails run to that point, so the loft is two flat walls: of the triangles from (10, 0, 100) to
+/// the first section's lines, what is left without the half-size triangles at the top, 3/4 of
+/// their area. 0.69.0 leant the loft off the rails beside each section (they are not square to
+/// it) and made 2126.425270 mm2 of it.
+///
+/// Opened now it is marked `rails_leaning` and keeps that shape, rebuilt too, without a word about
+/// a loft that came out differently. A redefine makes it anew, on its rails, and so is a new loft.
+#[test]
+fn a_loft_along_three_rails_saved_by_0_69_0_keeps_its_shape_until_it_is_edited() {
+    let leaning = |s: &Session| match s.doc.find_feature("Loft").unwrap().kind {
+        FeatureKind::Loft { rails_leaning, .. } | FeatureKind::SurfaceLoft { rails_leaning, .. } => rails_leaning,
+        _ => panic!("Loft is a loft"),
+    };
+    let area = |s: &mut Session| run(s, "inspect.measure", json!({"bodies": ["Skin"]}))["bodies"][0]["area_mm2"].as_f64().unwrap();
+    let saved = 2126.425269570262;
+    // 3/4 of the two triangles (10, 0, 100), (-20, 0, 0), (10, 20, 40) and (10, 0, 100),
+    // (10, 20, 40), (40, 0, -10): half the lengths of (-30, 0, -100) x (0, 20, -60) =
+    // (2000, -1800, -600) and (0, 20, -60) x (30, 0, -110) = (-2200, -1800, -600).
+    let flat = 0.375 * (7_600_000f64.sqrt() + 8_440_000f64.sqrt());
+    assert!((saved - flat).abs() > 3.0, "0.69.0 was {} off", saved - flat);
+
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/loft-rails-taper-0.69.0.sc");
+    let mut s = crate::session();
+    run(&mut s, "doc.open", json!({"path": path}));
+    assert!(leaning(&s), "opened as it was made");
+    assert!((area(&mut s) - saved).abs() < 1e-6 * saved, "{}", area(&mut s));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(!said.contains("differently"), "{said}");
+    // Rebuilt from the design alone, and from the design as this build saves it.
+    for _ in 0..2 {
+        s = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        assert!(leaning(&s), "the mark is saved");
+        assert!((area(&mut s) - saved).abs() < 1e-6 * saved, "rebuilt as 0.69.0 made it: {}", area(&mut s));
+    }
+
+    let section = |a: &str, b: &str| json!({"sketch": "Secs", "curves": [a, b]});
+    let rail = |c: &str| json!({"sketch": "Rails", "curves": [c]});
+    let params = |body: &str| {
+        json!({
+            "sections": [section("w1", "w2"), section("w3", "w4"), section("w5", "w6")],
+            "rails": [rail("w1"), rail("w2"), rail("w3")],
+            "body_name": body
+        })
+    };
+    run(&mut s, "surface.loft", params("Fresh"));
+    let fresh = run(&mut s, "inspect.measure", json!({"bodies": ["Fresh"]}))["bodies"][0]["area_mm2"].as_f64().unwrap();
+    assert!((fresh - flat).abs() < 1e-6 * flat, "a new loft's walls are flat: {fresh}, wanted {flat}");
+    assert!((area(&mut s) - saved).abs() < 1e-6 * saved, "the saved loft beside it is left alone");
+    run(&mut s, "timeline.redefine", json!({"feature": "Loft", "command": "surface.loft", "params": params("Skin")}));
+    assert!(!leaning(&s), "an edit makes it anew");
+    assert!((area(&mut s) - flat).abs() < 1e-6 * flat, "edited, its walls are flat: {}, wanted {flat}", area(&mut s));
 }
