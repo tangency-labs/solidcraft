@@ -1213,6 +1213,20 @@ impl Body {
         Ok(Body::made(Body::bare(solid_record(record)?, None).with_unchecked_faces(fast)))
     }
 
+    /// This body, just made from `operands`, holding the geometry it kept from them once with
+    /// them ([`Brep::share_geometry_with`]): each step of a feature chain then costs what it
+    /// changed, not the whole body again. Only ready records are read, so none is made for this.
+    pub(crate) fn sharing_geometry_with(mut self, operands: &[&Body]) -> Body {
+        if let RecordCell::Ready(record) = &mut self.record
+            && let Some(record) = std::sync::Arc::get_mut(record)
+        {
+            let ready = |b: &&Body| matches!(b.record, RecordCell::Ready(_));
+            let sources: Vec<&Brep> = operands.iter().copied().filter(ready).map(|b| &**b.kernel_record()).collect();
+            record.share_geometry_with(&sources);
+        }
+        self
+    }
+
     /// A body solidcore made, as the build keeps it: itself, or held by the loopback kernel
     /// when a build with it asks for it ([`crate::loopback`]).
     #[cfg(feature = "backend-loopback")]

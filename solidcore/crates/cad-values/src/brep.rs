@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 pub use crate::blend;
 mod curve2;
 mod footprint;
+mod share;
 /// A body's face and edge history, also reachable here as `brep::history`.
 pub use crate::history;
 pub use crate::shared::Shared;
