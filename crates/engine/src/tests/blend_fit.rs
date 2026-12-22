@@ -1510,7 +1510,8 @@ fn a_fillet_ending_at_a_narrow_wall_builds_beside_and_across_a_hole() {
         run(&mut s, "solid.fillet", json!({"edges": [[20, 0, 6]], "radius": r, "body": "P"}));
         // 5400 + 1440 - 100 where they overlap, less the hole and the 40 mm long round
         let want = 6740.0 - PI * 2.25 * 10.0 - 40.0 * (1.0 - PI / 4.0) * r * r + hole_in_round(r);
-        assert!(rel(volume(&mut s), want) < 1e-6, "{r} mm: {} (want {want})", volume(&mut s));
+        // the round and the hole share 0.0076 mm³ at 3 mm, so the check is finer than that
+        assert!((volume(&mut s) - want).abs() < 1e-3, "{r} mm: {} (want {want})", volume(&mut s));
     }
 }
 
@@ -1530,7 +1531,8 @@ fn a_fillet_across_a_hole_keeps_the_hole_in_line_with_it() {
         run(&mut s, "solid.fillet", json!({"edges": [[20, 0, 6]], "radius": r, "body": "P"}));
         // two bars and the wall, less 10 x 1 x 10 shared with each bar, the hole and the round
         let want = 2.0 * 5400.0 + 2520.0 - 200.0 - PI * 2.25 * 20.0 - 40.0 * (1.0 - PI / 4.0) * r * r + hole_in_round(r);
-        assert!(rel(volume(&mut s), want) < 1e-6, "{r} mm: {} (want {want})", volume(&mut s));
+        // the round and the hole share 0.0076 mm³ at 3 mm, so the check is finer than that
+        assert!((volume(&mut s) - want).abs() < 1e-3, "{r} mm: {} (want {want})", volume(&mut s));
     }
 }
 
@@ -1565,5 +1567,5 @@ fn a_fillet_across_a_hole_builds_where_another_step_is_level_with_its_far_side()
     // the hole goes through the 6 mm step, less what the round has already taken there
     let want = rounded(false) - PI * 2.25 * 6.0 + hole_in_round(3.0);
     let got = rounded(true);
-    assert!(rel(got, want) < 1e-6, "{got} (want {want})");
+    assert!((got - want).abs() < 1e-3, "{got} (want {want})");
 }
