@@ -357,7 +357,7 @@ fn rail_falls_short(rail: &[Vec3], pts: &[Vec3], tangents: &[Vec3], i: usize) ->
 /// or kept ([`RailFit::Stretch`]). A sweep's stations and a loft's share it.
 pub(crate) fn rail_frame(along: Vec3, across: Vec3, along_to: Vec3, across_to: Vec3, k: f64, fit: RailFit) -> [Vec3; 3] {
     let k_other = match fit {
-        RailFit::Scale => k,
+        RailFit::Scale | RailFit::LeaningWarp => k,
         RailFit::Stretch => 1.0,
     };
     let (w0, w1) = (along.cross(across), along_to.cross(across_to));
