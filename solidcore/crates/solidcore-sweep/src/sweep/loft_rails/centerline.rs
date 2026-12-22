@@ -61,6 +61,7 @@ use crate::math::{Point2, Point3, Vec3};
 use crate::nurbs::crv_basic::Curve as NurbCurve;
 use crate::prism::profile::Loop2;
 use crate::sweep::api_surfaces::SkinPrimitive;
+use crate::sweep::skin_ends::SkinStarts;
 use crate::sweep::stations::{
     apply, fractions, stations, transpose_rotation, Laws, Path, Station, Stop,
 };
@@ -302,7 +303,7 @@ pub fn loft_centerline(
         }
     }
     let refs: Vec<&[Plain]> = wires.iter().map(Vec::as_slice).collect();
-    let skin = skin_through(k, &refs, 3, cap)?;
+    let skin = skin_through(k, &refs, 3, cap, SkinStarts::default())?;
     Ok(CenterlineLoft {
         skin,
         wires: wires.len(),

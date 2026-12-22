@@ -4547,14 +4547,24 @@ fn folded_cavity() -> impl Fn(&str) -> Body {
 }
 
 /// The kernel misses where the tool meets the cavity's fold and answered empty, so the cavity
-/// vanished without an error. It is refused, or keeps at least the cavity less the tool.
+/// vanished without an error. On the empty-refuted path the bounded self-intersection probe now
+/// identifies the cavity's nose fold (faces 2 and 4 crossing transversely), or a cut keeps at
+/// least the cavity less the tool.
 #[test]
 fn a_cut_answered_empty_while_the_body_has_a_vertex_outside_the_tool_is_refused() {
     all_fixes();
     let body = folded_cavity();
     let (vc, vt) = (volume(&body("cavity")), volume(&body("tool")));
     match boolean(body("cavity"), body("tool"), BooleanOp::Subtract) {
-        Err(e) => assert_eq!(e.name(), "EmptyRefuted", "{e}"),
+        Err(Error::OperandSelfIntersects {
+            face_a,
+            face_b,
+            in_other,
+            at,
+        }) => {
+            assert_eq!((face_a, face_b, in_other), (2, 4, false));
+            assert!(at.iter().all(|c| c.is_finite()), "{at:?}");
+        }
         Ok(Some(r)) => {
             let v = volume(&r);
             assert!(v >= vc - vt && v <= vc, "{v} of {vc} less at most {vt}");
@@ -4563,15 +4573,24 @@ fn a_cut_answered_empty_while_the_body_has_a_vertex_outside_the_tool_is_refused(
     }
 }
 
-/// The same missed crossing made a real overlap "empty". It is refused, or is no larger than
-/// the tool.
+/// The same missed crossing made a real overlap "empty". On the empty-refuted path the bounded
+/// self-intersection probe now identifies `front`'s nose fold (faces 49 and 92 crossing
+/// transversely), or an intersection is no larger than the tool.
 #[test]
 fn an_intersection_answered_empty_while_a_vertex_lies_in_the_other_operand_is_refused() {
     all_fixes();
     let body = folded_cavity();
     let tool = body("tool");
     match boolean(body("front"), body("tool"), BooleanOp::Intersect) {
-        Err(e) => assert_eq!(e.name(), "EmptyRefuted", "{e}"),
+        Err(Error::OperandSelfIntersects {
+            face_a,
+            face_b,
+            in_other,
+            at,
+        }) => {
+            assert_eq!((face_a, face_b, in_other), (49, 92, false));
+            assert!(at.iter().all(|c| c.is_finite()), "{at:?}");
+        }
         Ok(Some(r)) => {
             let (v, vt) = (volume(&r), volume(&tool));
             assert!(v > 0.0 && v <= vt, "{v} of at most {vt}");
@@ -4690,14 +4709,18 @@ fn a_refused_empty_cut_names_a_vertex_of_the_body_outside_the_tool() {
     let body = folded_cavity();
     let (vc, vt) = (volume(&body("cavity")), volume(&body("tool")));
     match boolean(body("cavity"), body("tool"), BooleanOp::Subtract) {
-        Err(Error::EmptyRefuted { at }) => {
-            assert_eq!(
-                body("cavity").classify_point(at).unwrap(),
-                PointClass::OnBoundary
-            );
-            assert_eq!(
-                body("tool").classify_point(at).unwrap(),
-                PointClass::Outside
+        Err(Error::OperandSelfIntersects {
+            face_a,
+            face_b,
+            in_other,
+            at,
+        }) => {
+            assert_eq!((face_a, face_b, in_other), (2, 4, false));
+            assert!(
+                (at[0] - 3.8580).abs() <= 0.05
+                    && (at[1] - 16.6684).abs() <= 0.05
+                    && (at[2] - -1.0263).abs() <= 0.05,
+                "crossing point {at:?} moved off the cavity nose fold"
             );
         }
         Ok(Some(r)) => {
@@ -15541,15 +15564,29 @@ fn balls_overlapping_by_less_than_the_tolerance_meet_in_nothing() {
         assert!(near(volume(&d), ball - lens), "h {h:e}: {}", volume(&d));
     }
     // A cap whose middle lies past a face tolerance (1e-5) from the other ball is not on it
-    // over its whole extent, though its rim is: the rule must not delete it, so the common
-    // part is never the empty answer there (main refuses it; a later fix may build the lens).
+    // over its whole extent, though its rim is: it is never deleted, and its middle, inside
+    // the other ball, places it (and the other ball's cap, which has no edge but the rim, in
+    // the result): the lens is built at its closed form, the union and the difference too.
     for h in [1.2e-5, 1.5e-5] {
-        let (a, b, _) = thin_lens(h);
-        let common = boolean(a, b, BooleanOp::Intersect);
+        let (a, b, lens) = thin_lens(h);
+        let common = boolean(a, b, BooleanOp::Intersect).unwrap().unwrap();
+        assert!(common.is_manifold_solid().unwrap(), "h {h:e}");
+        let v = common.volume(1e-12).unwrap();
         assert!(
-            !matches!(common, Ok(None)),
-            "h {h:e}: a cap off the other ball at its middle was deleted"
+            (v - lens).abs() <= 1e-6 * lens,
+            "h {h:e}: {v:e} against {lens:e}"
         );
+        let (a, b, _) = thin_lens(h);
+        let u = boolean(a, b, BooleanOp::Union).unwrap().unwrap();
+        assert!(
+            near(volume(&u), 2.0 * ball - lens),
+            "h {h:e}: {}",
+            volume(&u)
+        );
+        let (a, b, _) = thin_lens(h);
+        let d = boolean(a, b, BooleanOp::Subtract).unwrap().unwrap();
+        assert!(d.is_manifold_solid().unwrap(), "h {h:e}");
+        assert!(near(volume(&d), ball - lens), "h {h:e}: {}", volume(&d));
     }
     for h in [2e-5, 5e-5, 1e-4, 1e-3] {
         let (a, b, lens) = thin_lens(h);
@@ -16386,4 +16423,114 @@ fn a_sphere_cut_by_a_cylinder_touching_its_pole_passes_the_check() {
             "z {z} rho {rho}: volume {got} vs {want}"
         );
     }
+}
+
+/// Loads the 4,558-patch bicubic B-spline solid from tangency-labs/solidcraft#32736
+/// (`tests/data/issue_32736_bspline_slab.record.json.gz`), whose non-adjacent patches 24 and 35
+/// cross transversely around z = 2 while z = 4 has no self-crossing.
+fn issue_32736_bspline_solid() -> Body {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/data/issue_32736_bspline_slab.record.json.gz"
+    );
+    let gz = std::fs::File::open(path).unwrap();
+    let mut text = String::new();
+    flate2::read::GzDecoder::new(gz)
+        .read_to_string(&mut text)
+        .unwrap();
+    let record: solidcore_record::brep::Brep = serde_json::from_str(&text).unwrap();
+    Body::from_record(&record, true).unwrap().0
+}
+
+/// Cutting #32736's self-intersecting B-spline solid with a 100 x 100 x 40 mm box at z = 2
+/// fails on main with `LoopLeftOpen`; the bounded failure-path probe identifies the crossing
+/// non-adjacent patches (faces 24 and 35) and refuses with `Error::OperandSelfIntersects`.
+#[test]
+fn bspline_slab_cut_at_z2_refuses_with_operand_self_intersects_faces_24_and_35() {
+    all_fixes();
+    let solid = issue_32736_bspline_solid();
+    let tolerance = solid.tolerance().unwrap();
+    let (reference, order) = solid.copy_with_order(&solid.own_order()).unwrap();
+    let slab = make_box([-50.0, -50.0, 2.0], [100.0, 100.0, 40.0]).unwrap();
+    let err = boolean(solid, slab, BooleanOp::Subtract).unwrap_err();
+    match err {
+        Error::OperandSelfIntersects {
+            face_a,
+            face_b,
+            in_other,
+            at,
+        } => {
+            assert_eq!((face_a, face_b), (24, 35), "crossing faces: {err}");
+            assert!(!in_other, "first operand self-intersects: {err}");
+            assert!(
+                at.iter().all(|c| c.is_finite()),
+                "crossing point finite: {at:?}"
+            );
+            // Both trimmed patches must contain the witness within the input record tolerance.
+            for face in [24, 35] {
+                assert!(
+                    reference
+                        .point_on_face(&order, face, at, tolerance)
+                        .unwrap()
+                        .is_some(),
+                    "crossing point {at:?} is off original face {face}"
+                );
+            }
+        }
+        other => panic!("expected OperandSelfIntersects naming faces 24 and 35, got: {other:?}"),
+    }
+}
+
+/// Cutting #32736's B-spline solid at z = 4 succeeds on main (no non-adjacent crossing meets the
+/// cut) and must keep cutting as on main, because the self-intersection probe runs only on the
+/// failure path.
+#[test]
+fn bspline_slab_cut_at_z4_still_cuts_as_on_main() {
+    all_fixes();
+    let solid = issue_32736_bspline_solid();
+    let tolerance = solid.tolerance().unwrap();
+    let full_vol = solid.volume(1e-6).unwrap();
+    let slab = make_box([-50.0, -50.0, 4.0], [100.0, 100.0, 40.0]).unwrap();
+    let cut = boolean(solid, slab, BooleanOp::Subtract)
+        .expect("z = 4 cut must succeed as on main")
+        .expect("z = 4 cut leaves bottom piece");
+    assert!(cut.is_manifold_solid().unwrap());
+    assert_eq!(cut.solid_count().unwrap(), 1);
+    let report = cut.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    let [faces, edges, vertices] = cut.counts().unwrap();
+    assert_eq!(
+        [faces, edges, vertices],
+        [1588, 3247, 1661],
+        "z = 4 cut topology must match main exactly"
+    );
+    let (_, upper) = cut.bounds().unwrap();
+    assert!(
+        (upper[2] - 4.0).abs() <= tolerance,
+        "the slab cuts at z = 4, got upper bound {upper:?}"
+    );
+    // Euler characteristic for a genus-0 closed solid: V - E + F = 2.
+    assert_eq!(
+        vertices + faces,
+        edges + 2,
+        "Euler characteristic of z = 4 cut: V={vertices} E={edges} F={faces}"
+    );
+    let vol = cut.volume(1e-6).unwrap();
+    assert!(
+        vol > 0.0 && vol < full_vol,
+        "cut volume {vol} must lie in (0, {full_vol})"
+    );
+}
+
+/// When a boolean fails on clean (non-self-intersecting) operands, the failure-path probe finds
+/// no crossing non-adjacent faces and returns main's existing error unchanged.
+#[test]
+fn clean_body_boolean_failure_keeps_mains_error_unchanged() {
+    all_fixes();
+    let (part, hole, _, _) = issue_19680_first_hole(1.5e-5);
+    let err = boolean(part, hole, BooleanOp::Subtract).unwrap_err();
+    assert!(
+        matches!(err, Error::LoopLeftOpen(_)),
+        "clean body failure must keep main's LoopLeftOpen error unchanged, got: {err:?}"
+    );
 }
