@@ -20205,7 +20205,14 @@ fn with_references(
     // its references on one of them (#34880 review).
     // A part scope is that part's bodies (#34880 review): a pattern's or mirror's copy reads the
     // source feature as stored, with its marker.
-    let named = scope_bodies(st, &f.participants);
+    // A Hole that names no bodies measures on those it cuts by default, its component's own
+    // (`ModelBody::in_default_scope`), as it is placed (#34880 review): not on another component's
+    // body that shares the face. Every body where it cuts none.
+    let named = if f.participants.is_empty() && matches!(f.kind, FeatureKind::Hole { .. }) {
+        std::borrow::Cow::Owned(st.bodies.iter().filter(|b| b.in_default_scope(f)).map(|b| b.name.clone()).collect())
+    } else {
+        scope_bodies(st, &f.participants)
+    };
     let scope: &[String] =
         if matches!(f.kind, FeatureKind::Hole { .. } | FeatureKind::Cylinder { .. } | FeatureKind::Cone { .. }) { &named } else { &[] };
     // A reference circle (#18047): the centre is its centre, moved by the offset.

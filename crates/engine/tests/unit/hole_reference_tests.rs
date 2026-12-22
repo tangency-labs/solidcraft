@@ -1676,3 +1676,77 @@ fn a_hole_naming_no_body_snaps_onto_the_active_components_bodies() {
     assert!((a - 20.0 * 40.0 * 10.0).abs() < 1e-6, "the part's body is not drilled: {a}");
     assert!(s.doc.features.last().unwrap().participants.is_empty(), "the hole still names no bodies");
 }
+
+/// #34880 review: a `participants` list given empty is the hole's scope, as it is stored, ahead of
+/// `targets`. On the scene above (B in the root, A of part P 10 mm above it, the root active) the
+/// hole names no participants and targets A, from (10, 8, 40) with the origin offset (30, 20). It
+/// is stored naming no bodies, so it cuts the root's B, and it is placed on B: drilled at (30, 20)
+/// from B's top. Before, the placement took `targets`: the start went onto A's top, and the
+/// centre (30, 20), off A, was refused.
+#[test]
+fn an_empty_participants_list_places_the_hole_on_the_bodies_it_is_stored_to_cut() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 50, "width": 40, "height": 10, "corner": [0, 0, 0], "body_name": "B"}));
+    run(&mut s, "component.create", json!({"name": "P"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 40, "height": 10, "corner": [0, 0, 20], "body_name": "A"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let r = run(
+        &mut s,
+        "solid.hole",
+        json!({"position": [10, 8, 40], "direction": [0, 0, -1], "depth": 4, "diameter": 5, "participants": [], "targets": ["A"], "references": [{"origin": true, "offset": [30, 20]}]}),
+    );
+    assert_eq!(r["changed_bodies"], json!(["B"]), "{r}");
+    bore_at(&s, 30.0, 20.0, 10.0);
+    assert!(s.doc.features.last().unwrap().participants.is_empty(), "the hole is stored naming no bodies");
+}
+
+/// Part P's plate A (20 x 40 x 10, made first) and the root's plate B (50 x 40 x 10), both from
+/// the origin, so their tops meet at z = 10; the root is active.
+fn plates_sharing_a_top() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "P"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 40, "height": 10, "corner": [0, 0, 0], "operation": "new", "body_name": "A"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "solid.box", json!({"length": 50, "width": 40, "height": 10, "corner": [0, 0, 0], "operation": "new", "body_name": "B"}));
+    s
+}
+
+/// #34880 review: a hole that names no bodies measures its origin reference on the bodies it
+/// cuts, the active component's own, not on another component's body that shares the face. On
+/// [`plates_sharing_a_top`], a hole started in the air at (10, 8, 40), so it names no bodies, is
+/// taken onto the top at z = 10 and moved by the origin offset (30, 20): it is drilled into B at
+/// (30, 20). Before, the origin was measured on A, the first body with a face there, and the
+/// centre (30, 20), off A, was refused. A pick on the shared top itself names A, the other
+/// component's body picked, and is placed on A, as on `main`.
+#[test]
+fn a_hole_naming_no_body_measures_its_origin_on_the_bodies_it_cuts() {
+    let mut s = plates_sharing_a_top();
+    let r = run(
+        &mut s,
+        "solid.hole",
+        json!({"position": [10, 8, 40], "direction": [0, 0, -1], "depth": 4, "diameter": 5, "references": [{"origin": true, "offset": [30, 20]}]}),
+    );
+    assert_eq!(r["changed_bodies"], json!(["B"]), "{r}");
+    assert!(s.doc.features.last().unwrap().participants.is_empty(), "the hole is stored naming no bodies");
+    bore_at(&s, 30.0, 20.0, 10.0);
+}
+
+/// #34880 review: the same when the hole is worked out again. On [`plates_sharing_a_top`], a hole
+/// started in the air at (10, 8, 40) with the origin offset (ox, 20), ox = 10 mm, is drilled at
+/// (10, 20), where the tops meet, into B; with ox changed to 30 mm it moves to (30, 20) in B.
+/// Before, evaluation measured the origin on A (every body counting for a hole that names none),
+/// and the offset, now off A, was refused.
+#[test]
+fn a_hole_naming_no_body_keeps_its_origin_on_the_bodies_it_cuts_when_its_offset_changes() {
+    let mut s = plates_sharing_a_top();
+    run(&mut s, "parameters.add", json!({"name": "ox", "expression": "10 mm"}));
+    let r = run(
+        &mut s,
+        "solid.hole",
+        json!({"position": [10, 8, 40], "direction": [0, 0, -1], "depth": 4, "diameter": 5, "references": [{"origin": true, "offset": ["ox", 20]}]}),
+    );
+    assert_eq!(r["changed_bodies"], json!(["B"]), "{r}");
+    assert!(s.doc.features.last().unwrap().participants.is_empty(), "the hole is stored naming no bodies");
+    run(&mut s, "parameters.change", json!({"name": "ox", "expression": "30 mm"}));
+    bore_at(&s, 30.0, 20.0, 10.0);
+}

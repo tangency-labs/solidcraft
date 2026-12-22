@@ -8163,10 +8163,12 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
     } else {
         None
     };
-    let named = match string_list(cmd, p, "participants")? {
-        v if !v.is_empty() => v,
-        _ if !targets.is_empty() => targets.clone(),
-        _ => implicit.clone().unwrap_or_default(),
+    // An explicit `participants`, an empty one too, is the hole's scope as it is stored below;
+    // else `targets`, else the bodies worked out above (#34880 review).
+    let named = match p.get("participants") {
+        Some(_) => string_list(cmd, p, "participants")?,
+        None if !targets.is_empty() => targets.clone(),
+        None => implicit.clone().unwrap_or_default(),
     };
     // A position in the air is taken onto the face its axis enters first, as evaluation snaps it,
     // before the references move it: measured from the point in the air, an origin offset would
@@ -8175,20 +8177,9 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
         .then(|| {
             let st = s.model.state();
             let scope: Vec<String> = if named.is_empty() {
-                // A hole that names no bodies cuts the active component's own, as evaluation reads
-                // its empty participants (`ModelBody::in_default_scope`), and its start snaps onto
-                // those alone: not onto a body of another component above them (#34880 review).
-                // Where that component has none, the hole is stored with `*` and every body counts.
-                if s.cut_takes_every_body(&st) {
-                    Vec::new()
-                } else {
-                    let own: Vec<String> =
-                        st.bodies.iter().filter(|b| !b.envelope && b.component == s.active_component).map(|b| b.name.clone()).collect();
-                    if own.is_empty() {
-                        return None;
-                    }
-                    own
-                }
+                // its start snaps onto the bodies it cuts alone: not onto a body of another
+                // component above them (#34880 review)
+                default_cut_bodies(s, &st)?
             } else {
                 let scope = solidcraft_doc::scope_bodies(&st, &named);
                 if scope.iter().any(|b| b == "*") { Vec::new() } else { scope.into_owned() }
@@ -8200,7 +8191,12 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
     // whose stored position is still in the air (#34880 review)
     let snapped = entry.map(|e| e.dist(position)).filter(|d| *d > 1e-6);
     let position = entry.unwrap_or(position);
-    let position = if references.is_empty() { position } else { referenced_centre(s, cmd, &references, position, direction, &named)? };
+    // A hole that names no bodies measures its references on the bodies it cuts, as its start is
+    // taken and as evaluation measures them: not on another component's body that shares the face
+    // (#34880 review).
+    let own = if named.is_empty() { default_cut_bodies(s, &s.model.state()) } else { None };
+    let scope = own.as_deref().unwrap_or(named.as_slice());
+    let position = if references.is_empty() { position } else { referenced_centre(s, cmd, &references, position, direction, scope)? };
     // The diameter: given, or the tapped thread's drill as the thread service gives it, or an ISO
     // 273 clearance hole for a bolt size (close, normal or loose fit).
     // A diameter number out of range says so, rather than that none was given (#9625).
@@ -8563,6 +8559,19 @@ fn runout_param(s: &Session, p: &Value, cmd: &str, key: &str) -> Result<Option<s
             Some(solidcraft_doc::ThreadRunout::Length { length: e })
         }
     })
+}
+
+/// The bodies a hole that names none cuts, as evaluation reads its empty participants
+/// (`ModelBody::in_default_scope`): the active component's own, or none named (every body) where
+/// the hole is stored with `*`. `None` where that component has no body. Its start and its
+/// references are taken on these (#34880 review).
+/// Pinned by `a_hole_naming_no_body_measures_its_origin_on_the_bodies_it_cuts`.
+fn default_cut_bodies(s: &Session, st: &solidcraft_doc::ModelState) -> Option<Vec<String>> {
+    if s.cut_takes_every_body(st) {
+        return Some(Vec::new());
+    }
+    let own: Vec<String> = st.bodies.iter().filter(|b| !b.envelope && b.component == s.active_component).map(|b| b.name.clone()).collect();
+    (!own.is_empty()).then_some(own)
 }
 
 /// Where reference edges (#37) put a hole's (or a cylinder's or a cone's) centre picked at `at` on a flat
