@@ -217,20 +217,33 @@ fn outline_with_pocket() -> Session {
 
 /// The two halves of that vertical edge, below and above the floor, rounded together (picked, or
 /// the lower one with its tangent chain) meet the floor's two edges side by side at
-/// (300, 150, 25), where they would end in a step: refused at that point, saying so, with the
-/// part left as it was.
+/// (300, 150, 25). They were refused there as a step; the rounds are now built in turns (#32598),
+/// so both picks give one closed, valid plate with the same volume. A radius r round in a corner
+/// of angle b takes the section r^2 (cot(b/2) - (pi - b)/2) along its length, with no corner
+/// patch at the step. Above the floor (15 mm) the wall x = 300 meets the outline's edge towards
+/// (100, 135) at b = atan2(200, 15) (85.71 deg: 0.574 mm^2); below it (25 mm) the outline's two
+/// edges meet at pi - atan2(15, 200) (175.71 deg: under 0.001 mm^2). The angles are worked out
+/// from the outline, and the volume taken is that sum to 1e-6.
 #[test]
-fn two_rounds_side_by_side_at_a_pocket_floor_corner_are_refused_saying_why() {
+fn two_rounds_side_by_side_at_a_pocket_floor_corner_build_in_turns() {
+    let section = |b: f64| 1.5 * 1.5 * (1.0 / (b / 2.0).det_tan() - (std::f64::consts::PI - b) / 2.0);
+    let above = 200.0_f64.det_atan2(15.0);
+    let below = std::f64::consts::PI - 15.0_f64.det_atan2(200.0);
+    let expected = section(above) * 15.0 + section(below) * 25.0;
+    let mut taken = Vec::new();
     for tangent_chain in [true, false] {
         let mut s = outline_with_pocket();
-        let before = s.doc.to_json();
+        let before = valid_volume(&mut s, "Plate");
         let edges = if tangent_chain { json!([[300, 150, 10]]) } else { json!([[300, 150, 10], [300, 150, 32]]) };
-        let e = s.execute("solid.fillet", &json!({"edges": edges, "radius": 1.5, "tangent_chain": tangent_chain})).unwrap_err().to_string();
-        assert!(e.contains("not supported yet") && e.contains("at (300.000, 150.000, 25.000)"), "{e}");
-        assert!(e.contains("two rounds side by side round a vertex of four edges would meet in a step there"), "{e}");
-        assert!(!e.contains("status 1001") && !e.contains("Fillet Corner Error"), "{e}");
-        assert_eq!(s.doc.to_json(), before);
+        run(&mut s, "solid.fillet", json!({"edges": edges, "radius": 1.5, "tangent_chain": tangent_chain}));
+        let value = run(&mut s, "inspect.measure", json!({"bodies": ["Plate"]}));
+        assert_eq!(value["bodies"][0]["closed"], true, "{value}");
+        taken.push(before - valid_volume(&mut s, "Plate"));
     }
+    for t in &taken {
+        assert!((t - expected).abs() < 1e-6 * expected, "taken {t} mm^3, expected {expected}");
+    }
+    assert!((taken[0] - taken[1]).abs() < 1e-6, "{taken:?}");
 }
 
 /// A cylinder of diameter `d` and height `h` with a square notch cut into its top rim (4.8 x 4.8
@@ -1133,6 +1146,134 @@ fn bench_fillet_edge_index_counts() {
     }
 }
 
+/// Two R5 rounds meet halfway along a 10 mm step. Drafting the entire tangent
+/// chain must certify the neighbouring cones, including their cap corners.
+#[test]
+fn opposite_curvature_tangent_rounds_draft_as_one_chain() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":30,"width":10,"height":10}));
+    run(&mut s, "solid.box", json!({"length":15,"width":10,"height":10,"corner":[15,10,0],"operation":"join"}));
+    run(&mut s, "solid.fillet", json!({"edges":[[15,10,5]],"radius":5}));
+    run(&mut s, "solid.fillet", json!({"edges":[[15,20,5]],"radius":5}));
+    run(
+        &mut s,
+        "solid.draft",
+        json!({
+            "faces":[[5,10,5],[13.5355,11.4645,5],[16.4645,18.5355,5],[25,20,5]],
+            "angle":"1 deg", "neutral":"XY"
+        }),
+    );
+    let measured = run(&mut s, "inspect.measure", json!({"summary":true}));
+    assert_eq!(measured["body_count"], 1, "{measured}");
+    // Before the draft the body is 4500 mm³: the concave R5 round adds
+    // (1 - π/4)·25·10 and the convex one takes the same away. The drafted chain
+    // is 10 + 2·(π/2)·5 + 10 mm long, and each wall moves z·tan(1°) at height z.
+    // Positive draft about XY tilts the outward normal towards +Z: on the
+    // flat walls y = y₀ - z·tan(1°), so the body loses volume. The loss is
+    // the chain length times
+    // ∫₀¹⁰ z·tan(1°) dz = 50·tan(1°), to first order. The rounds' second-order
+    // terms, ±(π/4)·tan²(1°)·1000/3 each, stay below 0.08 mm³.
+    let volume = measured["bodies"][0]["volume_mm3"].as_f64().unwrap_or(f64::NAN);
+    let chain = 20.0 + 5.0 * std::f64::consts::PI;
+    let first_order = chain * 50.0 * 1f64.to_radians().det_tan();
+    assert!((volume - 4500.0 + first_order).abs() < 0.2, "volume {volume}, expected 4500 - {first_order}");
+}
+
+/// #29970: the command-built bore rim coincides with the round's entire inner rail.
+/// The axial section integral removes 100.53881526421513 from 15278.4*pi.
+#[test]
+fn cone_rim_round_lands_on_bore_rim() {
+    for foot_order in [0, 1, 2] {
+        for diameter in [24.4, 20.0, 24.39, 24.4001, 24.41] {
+            if foot_order != 0 && ![24.39, 24.4, 24.41].contains(&diameter) {
+                continue;
+            }
+            let mut s = Session::default();
+            run(&mut s, "solid.cylinder", json!({"radius":40.0,"height":8.0,"base":[0.0,0.0,0.0],"axis":[0,0,1],"operation":"new","body_name":"A"}));
+            run(
+                &mut s,
+                "solid.cone",
+                json!({"radius":20.0,"top_radius":14.6,"height":24.0,"base":[0.0,0.0,8.0],"axis":[0,0,1],"operation":"join","targets":["A"]}),
+            );
+            run(
+                &mut s,
+                "solid.hole",
+                json!({"position":[0.0,0.0,32.0],"direction":[0.0,0.0,-1.0],"diameter":diameter,"targets":["A"],"type":"simple"}),
+            );
+            let foot = json!({"edges":[[12.0,16.0,8.0]],"radius":4.0,"body":"A"});
+            if foot_order == 1 {
+                run(&mut s, "solid.fillet", foot.clone());
+            }
+            run(&mut s, "solid.fillet", json!({"edges":[[8.76,11.68,32.0]],"radius":3.0,"body":"A"}));
+            if foot_order == 2 {
+                run(&mut s, "solid.fillet", foot);
+            }
+            let measured = run(&mut s, "inspect.measure", json!({}));
+            assert_eq!(measured["body_count"], 1);
+            assert_eq!(s.model.state().body("A").unwrap().body.try_record().unwrap().shells.len(), 1);
+            let actual = valid_volume(&mut s, "A");
+            // The disjoint foot round adds the integral of
+            // pi*((23.2-sqrt(16-t²))²-(19.1-0.225*t)²), t=-4..-36/41.
+            let foot_added = if foot_order == 0 { 0.0 } else { 258.666374826613 };
+            let expected = 47897.97038334205 + foot_added - std::f64::consts::PI * 32.0 * ((diameter / 2.0).det_powi(2) - 12.2_f64.det_powi(2));
+            eprintln!("diameter={diameter}, foot_order={foot_order}: volume={actual}");
+            assert!((actual - expected).abs() / expected < 1e-9, "{diameter}: {actual}");
+        }
+    }
+}
+
+/// Replay #29970, including both orders of the boss's top and foot rounds.
+#[test]
+fn issue29970_command_rounds_in_reversed_foot_order() {
+    // +Z is the issue's exact command construction. Also build down -Z, with
+    // the bore drilled up +Z, to exercise the opposite axial orientation.
+    for axis in [1.0, -1.0] {
+        for foot_order in [0, 1, 2] {
+            let mut s = Session::default();
+            run(
+                &mut s,
+                "solid.cylinder",
+                json!({"radius":40.0,"height":8.0,"base":[0.0,0.0,0.0],"axis":[0,0,axis],"operation":"new","body_name":"A"}),
+            );
+            run(
+                &mut s,
+                "solid.cone",
+                json!({"radius":20.0,"top_radius":14.6,"height":24.0,"base":[0.0,0.0,8.0*axis],"axis":[0,0,axis],"operation":"join","targets":["A"]}),
+            );
+            run(
+                &mut s,
+                "solid.hole",
+                json!({"position":[0.0,0.0,32.0*axis],"direction":[0.0,0.0,-axis],"diameter":24.4,"targets":["A"],"type":"simple"}),
+            );
+            let foot = json!({"edges":[[12.0,16.0,8.0*axis]],"radius":4.0,"body":"A"});
+            if foot_order == 1 {
+                run(&mut s, "solid.fillet", foot.clone());
+            }
+            run(&mut s, "solid.fillet", json!({"edges":[[8.76,11.68,32.0*axis]],"radius":3.0,"body":"A"}));
+            if foot_order == 2 {
+                run(&mut s, "solid.fillet", foot);
+            }
+            let measured = run(&mut s, "inspect.measure", json!({"bodies":["A"]}));
+            assert_eq!(measured["body_count"], 1, "axis={axis}, foot_order={foot_order}");
+            assert_eq!(measured["bodies"][0]["closed"], true, "axis={axis}, foot_order={foot_order}");
+            assert_eq!(s.model.state().body("A").unwrap().body.try_record().unwrap().shells.len(), 1);
+            let actual = valid_volume(&mut s, "A");
+            // Before rounding: pi*(40²*8 + 24*(20²+20*14.6+14.6²)/3
+            // - 12.2²*32) = 15278.4*pi. The top rolling circle has centre
+            // (r,z)=(12.2,29) and radius 3. With t=z-29 it removes
+            // integral(pi*((15.275-0.225*t)²-(12.2+sqrt(9-t²))²),
+            // t=27/41..3) = 100.53881526421513 mm³.
+            // The foot circle has centre (23.2,12), radius 4, and adds
+            // integral(pi*((23.2-sqrt(16-t²))²-(19.1-0.225*t)²),
+            // t=-4..-36/41) = 258.666374826613 mm³. The two rounds have
+            // disjoint axial supports, so reversing their order preserves V.
+            // Reversing the axis also preserves these section integrals.
+            let expected = 15278.4 * std::f64::consts::PI - 100.53881526421513 + if foot_order == 0 { 0.0 } else { 258.666374826613 };
+            assert!((actual - expected).abs() / expected < 1e-9, "axis={axis}, foot_order={foot_order}: {actual} versus {expected}");
+        }
+    }
+}
+
 /// A 0.5 mm round with the tangent chain on, on the rim where a flat cut meets a revolved collar
 /// whose outside steps out through a concave arc, a 30° cone line and a convex arc. The cut's
 /// slanted flat runs all but parallel to the cone line, so the chain runs over all three faces;
@@ -1443,6 +1584,86 @@ fn fillet_preview_retries_certified_after_unretried_fast_refusal() {
     });
 }
 
+/// The rail and sleeve of #22150, its 4 mm rounds made after the through holes or before them.
+fn drilled_rail(holes_first: bool) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":120,"width":14,"height":16,"corner":[0,38,-8],"body_name":"Rail"}));
+    run(&mut s, "solid.cylinder", json!({"radius":40,"height":18,"base":[60,0,0],"axis":"X","operation":"join","targets":["Rail"]}));
+    run(&mut s, "solid.cylinder", json!({"radius":32,"height":22,"base":[58,0,0],"axis":"X","operation":"cut","targets":["Rail"]}));
+    let holes = |s: &mut Session| {
+        for x in [8, 28, 96, 112] {
+            run(s, "solid.cylinder", json!({"radius":4,"height":20,"base":[x,45,-10],"axis":"Z","operation":"cut","targets":["Rail"]}));
+        }
+    };
+    if holes_first {
+        holes(&mut s);
+    }
+    run(
+        &mut s,
+        "solid.fillet",
+        json!({"body":"Rail","radius":4,"type":"constant","corner":"rolling","tangent_chain":true,"edges":[[60,52,-8],[60,52,8],[40,38,-8],[90,38,-8],[40,38,8]]}),
+    );
+    if !holes_first {
+        holes(&mut s);
+    }
+    s
+}
+
+/// Cutting a hole and removing a round's swept volume commute: both results are
+/// the rail-and-sleeve solid minus the same union of cutting volumes. In particular,
+/// holes crossing a contact trace do not reduce the requested R4 to the 3 mm land.
+#[test]
+fn narrow_shoulder_round_commutes_with_through_holes() {
+    let mut reference = drilled_rail(false);
+    let expected_volume = valid_volume(&mut reference, "Rail");
+    let expected = run(&mut reference, "inspect.measure", json!({"bodies":["Rail"]}));
+    assert_eq!(expected["body_count"], 1);
+    assert_eq!(expected["bodies"][0]["closed"], true);
+    let mut actual = drilled_rail(true);
+    assert!((valid_volume(&mut actual, "Rail") - expected_volume).abs() < 1e-5);
+    let measured = run(&mut actual, "inspect.measure", json!({"bodies":["Rail"]}));
+    assert_eq!(measured["body_count"], 1);
+    assert_eq!(measured["bodies"][0]["closed"], true);
+    // The sleeve retains radial extrema y,z = ±40; the rail retains
+    // x = 0,120 and the middle of its outer face y = 38 + 14.
+    // All these extrema lie outside the removed volumes.
+    for (key, expected) in [("min", [0.0, -40.0, -40.0]), ("max", [120.0, 52.0, 40.0])] {
+        for (axis, expected) in expected.into_iter().enumerate() {
+            let actual = measured["bodies"][0]["bbox"][key][axis].as_f64().unwrap();
+            assert!((actual - expected).abs() < 1e-6, "{key}[{axis}]: {actual} vs {expected}");
+        }
+    }
+    assert_eq!(measured["bodies"][0]["faces"], expected["bodies"][0]["faces"]);
+}
+
+/// The rail above, drilled before its rounds, saved by SolidCraft 0.69.0 (`solidcraft-cli run
+/// --save --allow-errors`): the rounds built at 1 mm and were then edited to 4 mm, which that
+/// release refused, so the file keeps the rail with its edges sharp. Opening shows it as saved.
+/// The rebuild now makes the rounds, says the body came out differently, and keeps the saved one;
+/// Undo shows it rounded, at the volume of the same rail rounded first and drilled after (the
+/// rounds and the holes take the same material off in either order).
+#[test]
+fn narrow_shoulder_rounds_refused_by_0_69_0_build_when_opened() {
+    let error = |s: &Session| s.model.results.iter().find_map(|r| r.error.clone());
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/src/tests/fixtures/narrow-shoulder-rounds-refused-0.69.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    assert_eq!(s.model.recomputed, 0, "shown as saved at once");
+    let refused = error(&s);
+    assert!(refused.as_deref().is_some_and(|e| e.contains("a contact line leaves the face it rolls on")), "{refused:?}");
+    let saved = valid_volume(&mut s, "Rail");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("Rail came out differently"), "{said}");
+    assert_eq!(error(&s), None, "the rounds build now");
+    assert!((valid_volume(&mut s, "Rail") - saved).abs() < 1e-6, "kept as saved");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(error(&s), None);
+    let rounded = valid_volume(&mut s, "Rail");
+    let expected = valid_volume(&mut drilled_rail(false), "Rail");
+    assert!((rounded - expected).abs() < 1e-5, "{rounded} against {expected}");
+    assert!(rounded < saved - 1.0, "the rounds take material off: {rounded} against {saved}");
+}
+
 /// The cursor is 1.3 mm from B, outside A's 2 * 0.5 + 0.001 mm window.
 /// Its projected foot is only 0.8 mm from B and must not set the ghost observation.
 #[test]
@@ -1491,4 +1712,55 @@ fn a_round_past_a_mitred_slot_end_strip_rolls_onto_the_plane_beyond() {
         let got = valid_volume(&mut s, "Tab");
         assert!((got - expected).abs() < 5e-3, "R{radius}: {got} mm^3, expected {expected}");
     }
+}
+
+fn fixture(name: &str) -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(name)
+}
+
+fn total_volume(s: &mut Session) -> f64 {
+    run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap()
+}
+
+/// `tunnel-rim-round-0.69.0.sc` was saved by SolidCraft 0.69.0: a block cut by a tunnel whose
+/// arch climbs 13 degrees ahead of x = 0, its end cut off by a wall turned 3 degrees, and a
+/// 0.3 mm round on the wall's rim up the tunnel's side and arch, which 0.69.0 refused ("the
+/// fillet is larger than the faces beside its edges allow"): along the sliver behind x = 0 the
+/// ball's contact crosses the seam between the side and the arch. Opened now, the round builds
+/// (each piece of the rim edge rolls over whole): the rebuild says the body came out differently,
+/// keeps it as saved, and Undo shows the rounded one, about 0.1176 mm3 smaller, with the round's
+/// two new faces.
+#[test]
+fn a_rim_round_across_a_climbing_tunnel_seam_saved_by_0_69_0_now_builds() {
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": fixture("tunnel-rim-round-0.69.0.sc")}));
+    let saved = total_volume(&mut opened);
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Body1 came out differently") && said.contains("9 faces saved, 11 rebuilt"), "{said}");
+    assert!((total_volume(&mut opened) - saved).abs() < 1e-9, "kept as saved");
+    run(&mut opened, "edit.undo", json!({}));
+    let round = opened.doc.features.iter().find(|f| f.name == "Rim round").map(|f| f.id).unwrap();
+    assert!(opened.model.result(round).is_some_and(|r| r.error.is_none()));
+    let state = opened.model.state();
+    assert_eq!(state.bodies.len(), 1);
+    assert!(state.bodies[0].body.validity().is_empty(), "{:?}", state.bodies[0].body.validity());
+    drop(state);
+    // the block less both tunnels and the wall, as 0.69.0 saved it without the round
+    let taken = saved - total_volume(&mut opened);
+    assert!((taken - 0.1176).abs() < 0.01, "{taken}");
+}
+
+/// `offset-face-beside-round-0.69.0.sc` was saved by SolidCraft 0.69.0: a 20 x 20 x 10 block, a
+/// 2 mm round on one top edge and the face beside it moved out 1 mm, the round put back on the
+/// moved face. Opened now, it rebuilds as saved: the split at seam crossings never runs for a
+/// put-back round.
+#[test]
+fn an_offset_face_beside_a_round_saved_by_0_69_0_opens_unchanged() {
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": fixture("offset-face-beside-round-0.69.0.sc")}));
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(!said.contains("came out differently"), "{said}");
+    // 20 x 21 x 10, less a quarter-round of 2 mm along 20 mm
+    let expected = 4200.0 - 20.0 * (4.0 - std::f64::consts::PI);
+    assert!((total_volume(&mut opened) - expected).abs() < 1e-6, "{}", total_volume(&mut opened));
 }
