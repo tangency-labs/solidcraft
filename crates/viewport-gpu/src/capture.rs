@@ -753,7 +753,9 @@ fn frame(scene: &Scene, cam: &Camera, [width, height]: [u32; 2], key: u64, acces
     frame_with_slot(scene, cam, [width, height], key, Arc::new(Mutex::new(Some(scene_geometry(scene)))), access)
 }
 
-fn frame_with_slot(
+/// Build a camera frame using the caller's upload slot so a model view can navigate
+/// a captured scene without rebuilding its geometry each time.
+pub fn frame_with_slot(
     scene: &Scene,
     cam: &Camera,
     [width, height]: [u32; 2],

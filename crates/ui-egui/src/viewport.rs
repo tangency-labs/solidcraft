@@ -357,6 +357,8 @@ pub struct ViewportState {
     /// The view being drawn is a card of a tiled window: what belongs to the whole window (the
     /// notices, the legends) is the focused view's to draw, once.
     pub(crate) card: bool,
+    /// Centre of the temporary read-only picture, only while navigating that picture.
+    pub(crate) selection_preview_centre: Option<Vec3>,
     pub(crate) compass_view: Option<u64>,
     /// The free area of a tiled window, where the notices lie instead of the focused view's frame.
     pub(crate) window: Option<Rect>,
@@ -12530,10 +12532,15 @@ impl ViewportState {
 
     pub(crate) fn scene_slot(&mut self) -> Option<u64> {
         let Some(slots) = &mut self.window_scene_slots else { return self.tile };
-        // The lower half belongs to tile ids in the main window and slot 0.
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1 << 63);
-        Some(*slots.entry(self.tile).or_insert_with(|| NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)))
+        Some(*slots.entry(self.tile).or_insert_with(next_picture_slot))
     }
+}
+
+/// Native hosts and transient cards have no persistent view id of their own.
+/// The lower half belongs to tile ids in the main window and slot 0.
+pub(crate) fn next_picture_slot() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1 << 63);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
