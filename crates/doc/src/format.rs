@@ -699,9 +699,13 @@ pub fn read(s: &str) -> Result<Document> {
     decode(v, version, applied.as_deref(), raw_drawings)
 }
 
-/// The most memory one feature may take as a `Value` while [`upgrade_features`] rewrites it: 1 GB,
-/// for a sketch of the most points a design may hold.
-const MAX_FEATURE_VALUE_BYTES: usize = 1 << 30;
+/// The most memory a feature of `len` bytes of text may take as a `Value` while
+/// [`upgrade_features`] rewrites it: 32 times its text, where designs take up to about 20 times and
+/// text made to blow up 80 times or more, and 1 GB at most, for a sketch of the most points a design
+/// may hold. A feature of up to 2 MB may take 64 MB, however it is written.
+fn feature_budget(len: usize) -> usize {
+    len.saturating_mul(32).clamp(64 << 20, 1 << 30)
+}
 
 /// A design's text with the features its upgrade `steps` change rewritten, and every other byte as
 /// it was: no more than one feature is held as a `Value` at a time, so a design needs little more
@@ -732,7 +736,7 @@ fn upgrade_features<'s>(s: &'s str, steps: &[solidcraft_format::FeatureStep<DocE
             continue;
         }
         let mut file = serde_json::json!({});
-        file["features"] = Value::Array(vec![value_to_upgrade(feature, MAX_FEATURE_VALUE_BYTES)?]);
+        file["features"] = Value::Array(vec![value_to_upgrade(feature, feature_budget(feature.len()))?]);
         for (step, _) in due {
             step(&mut file)?;
         }
@@ -4292,6 +4296,11 @@ mod tests {
         assert_eq!(read(&crafted(98)).unwrap().name, "Crafted");
         let why = read(&crafted(60)).unwrap_err().to_string();
         assert!(why.starts_with("this design is too large to open here") && why.contains("more than 256 MB of memory"), "{why}");
+        // So is a small feature made to blow up that a step has to look at, long before 1 GB.
+        let looked_at = format!(r#"{{"format":"solidcraft/98","name":"Crafted","params":[],"features":[{{"rails":[{padding}]}}]}}"#);
+        let why = read(&looked_at).unwrap_err().to_string();
+        assert!(why.contains(&format!("more than {} MB of memory", (32 * padding.len()) >> 20)), "{why}");
+        assert_eq!([feature_budget(0), feature_budget(4 << 20), feature_budget(usize::MAX)], [64 << 20, 128 << 20, 1 << 30]);
         let why = value_to_upgrade(r#"{"rails":[1,2,3]}"#, 64).unwrap_err().to_string();
         assert!(why.starts_with("this design is too large to open here"), "{why}");
     }
