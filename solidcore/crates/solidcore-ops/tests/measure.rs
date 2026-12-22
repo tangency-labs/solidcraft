@@ -1925,6 +1925,59 @@ fn curve_face_gap_bound_bounds_splines_and_conics_and_honours_cancel() {
     assert_eq!(b.counts().unwrap(), [6, 12, 8]);
 }
 
+/// The box 10 × 20 × 30 at (1, −2, 3), each face's UV domain widened past its sides by `below`
+/// and `above` times its width, both ways; an internal point of each face, as its share of the
+/// way across the box along each axis.
+fn internal_points_of_widened_faces(below: f64, above: f64) -> Vec<[f64; 3]> {
+    let (corner, size) = ([1.0, -2.0, 3.0], [10.0, 20.0, 30.0]);
+    let (mut record, _) = make_box(corner, size).unwrap().to_record().unwrap();
+    for d in record.faces.iter_mut().flat_map(|f| f.domain.iter_mut()) {
+        let width = d[1] - d[0];
+        *d = [d[0] - below * width, d[1] + above * width];
+    }
+    let (b, order) = Body::from_record(&record, true).unwrap();
+    let points = b.face_internal_points(&order).unwrap();
+    let share = |p: [f64; 3]| std::array::from_fn(|a| (p[a] - corner[a]) / size[a]);
+    points.into_iter().map(share).collect()
+}
+
+/// Whether `share` (of the way across the box, by axis) is a point of one face, its place across
+/// that face's sides being `places` (each from the nearer side, in either order).
+fn lies_at(share: [f64; 3], places: [f64; 2]) -> bool {
+    let mut from_side = share.map(|s| s.min(1.0 - s));
+    from_side.sort_by(f64::total_cmp);
+    let near = |a: f64, b: f64| (a - b).abs() < 1e-7;
+    near(from_side[0], 0.0) && near(from_side[1], places[0]) && near(from_side[2], places[1])
+}
+
+/// A face whose surface domain reaches far past its trims (a sheet extended long and cut back)
+/// still has an internal point (#24284). Its 20 lines in each direction, spaced over a domain
+/// 1201 times as wide as the face, are 57 widths apart, and none meets it (the ninth lies 42.5
+/// widths before it, the tenth 14.7 past its start). Spaced over the trims, the first inside
+/// them lies 1/21 of the way across, and the point 45 % along it.
+#[test]
+fn a_small_face_of_a_long_domain_has_an_internal_point() {
+    all_fixes();
+    let points = internal_points_of_widened_faces(500.0, 700.0);
+    assert_eq!(points.len(), 6);
+    for (f, p) in points.into_iter().enumerate() {
+        assert!(lies_at(p, [1.0 / 21.0, 0.45]), "face {f}: {p:?}");
+    }
+}
+
+/// A face a line of its domain does meet keeps the point found on it. The domain four times as
+/// wide as the face, from one width before it, has its lines 4/21 of a width apart: the first in
+/// the face is the seventh, 6 · 4/21 − 1 = 1/7 of the way across (the trims' first would be 1/21).
+#[test]
+fn a_face_its_domains_lines_meet_keeps_its_internal_point() {
+    all_fixes();
+    let points = internal_points_of_widened_faces(1.0, 2.0);
+    assert_eq!(points.len(), 6);
+    for (f, p) in points.into_iter().enumerate() {
+        assert!(lies_at(p, [1.0 / 7.0, 0.45]), "face {f}: {p:?}");
+    }
+}
+
 /// `GapFace::same_parameter_gap` bounds a record pcurve's gap from its edge at equal parameters
 /// on a plane whose u axis is 2 mm long, so the record's (u, v) are not the kernel's: the line
 /// from (0, 0, 0) to (4, 2, 0) is the pcurve (2t, 2t), here a quadratic spline. Its middle point

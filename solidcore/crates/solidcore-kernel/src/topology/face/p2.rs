@@ -138,6 +138,9 @@
 //!   gap caches), so what upstream's `const` queries leave on the B-rep stays there.
 //! - **`CreateCurvesByTrimming`** drops its unused `bForceUVClassify` argument; the
 //!   output arrays are asked for with `want_3d` / `want_uv`.
+//! - **`CalculateAnInternalPoint`** spaces its lines over the face's trims when the
+//!   domain's could all miss the face (`line_spacing`, solidcraft#24284); upstream spaces
+//!   them over the domain, and fails for such a face.
 //! - **`CalculateAnInternalPoint` / `CreateCurvesByTrimming`** take the B-rep mutably:
 //!   their classifications run on it in place, so what upstream's `const` queries leave
 //!   on the B-rep stays there. Callers that hold only `&Brep` (the topology solver's
@@ -177,8 +180,8 @@ use crate::nurbs::b_spline_surface::p1::SurfParamType;
 use crate::nurbs::b_spline_surface_n_lib::p2::{EvaluateFlags, OrientType};
 use crate::nurbs::knots::Side;
 use crate::query::face::p2::{
-    curve_on_classify_cached, curve_on_classify_mut, CurveOnClassifyBrep, CurveOnClassifyCache,
-    CurveOnClassifyObjects, FaceBrep,
+    curve_on_classify_cached, curve_on_classify_mut, note_face_surface_cache, CurveOnClassifyBrep,
+    CurveOnClassifyCache, CurveOnClassifyObjects, FaceBrep,
 };
 use crate::query::face::p3 as qf3;
 use crate::surface::offset_surface::{OffsetSurface, SS_UNKNOWN};
@@ -1474,7 +1477,9 @@ pub fn review_start_and_stop_on_seam_crv_classifies<O: ClassObject>(
 
 /// `CalculateAnInternalPoint`: a point of the face inside its boundaries, found by
 /// classifying 20 constant-V then 20 constant-U UV lines across the face's UV domain
-/// and evaluating the first interior interval at 45% of its range.
+/// and evaluating the first interior interval at 45% of its range. The lines are spaced
+/// over the domain or, for a face so small in it that they could all miss, over the
+/// face's trims (not upstream, solidcraft#24284: [`line_spacing`]).
 ///
 /// # Errors
 ///
@@ -1487,8 +1492,8 @@ pub fn calculate_an_internal_point(k: &Kernel, b: &mut Brep, f: FaceId) -> Resul
 
 /// [`calculate_an_internal_point`] for a caller that holds only `&Brep`
 /// (`query::api_queries`' `sm_CountContainedSamples`, whose sample B-rep is borrowed
-/// next to the classified target): the line classifications run on a private copy of
-/// the B-rep ([`qf3::face_classify_uv_line`]), so their lazy edits are dropped.
+/// next to the classified target): it runs on one private copy of the B-rep, so its lazy
+/// edits are dropped.
 ///
 /// # Errors
 ///
@@ -1498,25 +1503,13 @@ pub(crate) fn calculate_an_internal_point_snapshot(
     b: &Brep,
     f: FaceId,
 ) -> Result<Point3> {
-    internal_point(k, b, f)
+    k.work_counters.add_classification_snapshot();
+    internal_point(k, &mut b.clone_sharing_surface_caches(), f)
 }
 
-/// The B-rep forms the face queries `CalculateAnInternalPoint` and
-/// `CreateCurvesByTrimming` classify on: `&mut Brep` in place
+/// The B-rep forms `CreateCurvesByTrimming` classifies on: `&mut Brep` in place
 /// ([`curve_on_classify_mut`]), `&Brep` on the classification's snapshot.
 trait QueryBrep: FaceBrep + Sized {
-    /// `sm_FaceClassifyUVLine` of face `f` with `objects`.
-    #[allow(clippy::too_many_arguments)] // sm_FaceClassifyUVLine's arguments
-    fn classify_uv_line(
-        k: &Kernel,
-        f: FaceId,
-        objects: &mut UvLineObjects<Self>,
-        start: Point2,
-        end: Point2,
-        src_zone_tol_3d: f64,
-        cc: &mut CurveClassification<UvLineHandle>,
-    ) -> Result<()>;
-
     /// [`classify_curve_on_face`] of face `f`.
     #[allow(clippy::too_many_arguments)] // upstream's constructor arguments
     fn classify_curve(
@@ -1531,19 +1524,6 @@ trait QueryBrep: FaceBrep + Sized {
 }
 
 impl QueryBrep for &Brep {
-    fn classify_uv_line(
-        k: &Kernel,
-        f: FaceId,
-        objects: &mut UvLineObjects<Self>,
-        start: Point2,
-        end: Point2,
-        src_zone_tol_3d: f64,
-        cc: &mut CurveClassification<UvLineHandle>,
-    ) -> Result<()> {
-        let b = objects.b;
-        qf3::face_classify_uv_line(k, b, f, objects, start, end, src_zone_tol_3d, cc)
-    }
-
     fn classify_curve(
         &mut self,
         k: &Kernel,
@@ -1558,18 +1538,6 @@ impl QueryBrep for &Brep {
 }
 
 impl QueryBrep for &mut Brep {
-    fn classify_uv_line(
-        k: &Kernel,
-        f: FaceId,
-        objects: &mut UvLineObjects<Self>,
-        start: Point2,
-        end: Point2,
-        src_zone_tol_3d: f64,
-        cc: &mut CurveClassification<UvLineHandle>,
-    ) -> Result<()> {
-        qf3::face_classify_uv_line_mut(k, f, objects, start, end, src_zone_tol_3d, cc)
-    }
-
     fn classify_curve(
         &mut self,
         k: &Kernel,
@@ -1583,8 +1551,8 @@ impl QueryBrep for &mut Brep {
     }
 }
 
-/// `CalculateAnInternalPoint` on `b` (see [`QueryBrep`]).
-fn internal_point<B: QueryBrep>(k: &Kernel, b: B, f: FaceId) -> Result<Point3> {
+/// `CalculateAnInternalPoint` on `b`.
+fn internal_point(k: &Kernel, b: &mut Brep, f: FaceId) -> Result<Point3> {
     interior_line_points(k, b, f, 0.45, true)?
         .into_iter()
         .next()
@@ -1594,6 +1562,7 @@ fn internal_point<B: QueryBrep>(k: &Kernel, b: B, f: FaceId) -> Result<Point3> {
 /// Points inside face `f`, one in every interior interval of `CalculateAnInternalPoint`'s
 /// 20 constant-V then 20 constant-U UV lines, each at the fraction `at` of its interval: the
 /// first only when `first_only` (that routine's point). A face no line meets inside gives none.
+/// The lines are spaced as [`calculate_an_internal_point`]'s.
 ///
 /// # Errors
 ///
@@ -1602,16 +1571,98 @@ pub fn interior_line_samples(k: &Kernel, b: &mut Brep, f: FaceId, at: f64) -> Re
     interior_line_points(k, b, f, at, false)
 }
 
-/// [`interior_line_samples`] on `b` (see [`QueryBrep`]).
-fn interior_line_points<B: QueryBrep>(
+/// The iso-parameter lines [`interior_line_points`] lays in each direction.
+const INTERIOR_LINES: u32 = 20;
+
+/// Where line `line` (from 0) of [`INTERIOR_LINES`] spaced over `lo`..`hi` lies: the first at
+/// `lo`, the last one spacing short of `hi`.
+fn line_at(lo: f64, hi: f64, line: u32) -> f64 {
+    let param = f64::from(line) / f64::from(INTERIOR_LINES + 1);
+    (1.0 - param) * lo + param * hi
+}
+
+/// The extent [`interior_line_points`] spaces its lines over: the face's UV `domain`, or
+/// `trims`, a box whose every side holds a point of the face's trims ([`trim_points_box`]),
+/// when the domain's lines could all miss the face (not upstream, solidcraft#24284). A domain
+/// reaches past the trims by any amount: a cut leaves each piece the domain of the face it cut,
+/// and a surface built long and cut back keeps the long one.
+///
+/// The interior of a face is one connected region, and its trims bound it. So an iso-parameter
+/// line between two points of the trims (in the parameter it holds constant) has the interior
+/// on both its sides, and meets it. The lines spaced over `trims`, but the first, all lie so.
+/// The domain's are kept, and with them the point found, when one of them does too, at least
+/// as far inside `trims` as those.
+///
+/// (A face across its surface's seam with no seam edge is not one region in UV. Its trims lie
+/// at both ends of the domain, so its lines are the domain's.)
+fn line_spacing(domain: &Extent2d, trims: &Extent2d) -> Extent2d {
+    let meets = |[lo, hi]: [f64; 2], [first, last]: [f64; 2]| {
+        let inside = line_at(first, last, 1)..=line_at(first, last, INTERIOR_LINES);
+        (0..INTERIOR_LINES).any(|line| inside.contains(&line_at(lo, hi, line)))
+    };
+    let (u, v) = (
+        |e: &Extent2d| [e.u_min(), e.u_max()],
+        |e: &Extent2d| [e.v_min(), e.v_max()],
+    );
+    if meets(v(domain), v(trims)) || meets(u(domain), u(trims)) {
+        *domain
+    } else {
+        *trims
+    }
+}
+
+/// The box of points on the UV trim curves of face `f`, the ends and quarters of each, within
+/// `domain`. Every side of it holds a point of the trims (or of `domain`). The boxes that hold
+/// the whole trims ([`super::p1::certified_uv_trim_domain`]) do not promise that: their sides
+/// may lie past the trims, where a line misses the face. `None` without trims to read: a face
+/// without edges, or one whose missing trims are not made here (in a Boolean,
+/// [`note_face_surface_cache`] leaves them to the classification).
+fn trim_points_box(
     k: &Kernel,
-    b: B,
+    b: &mut Brep,
+    f: FaceId,
+    domain: &Extent2d,
+) -> Result<Option<Extent2d>> {
+    // the lookup every classification starts with, which makes the missing trims; what it
+    // refuses is the first line's classification to say
+    match note_face_surface_cache(k, b, f) {
+        Ok(()) => {}
+        Err(e) if e.is_unported_or_cancelled() => return Err(e),
+        Err(_) => return Ok(None),
+    }
+    let mut points = Extent2d::new();
+    for lu in super::p4::upward_loopuses(b, f, false, None)? {
+        for eu in eu1::loopuse_edgeuses(b, lu)? {
+            let Some(trim) = eu1::uv_trim_curve(b, eu)?.0 else {
+                return Ok(None);
+            };
+            let over = trim.natural_interval();
+            for at in [0.0, 0.25, 0.5, 0.75, 1.0] {
+                match trim.evaluate_point(k, over.evaluate(at)) {
+                    Ok(p) => points.add_point(Point2::new(p.x, p.y)),
+                    Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                    // left out: the box is of the points there are
+                    Err(_) => {}
+                }
+            }
+        }
+    }
+    if points.is_init() {
+        return Ok(None);
+    }
+    Ok(points.intersect(domain).ok())
+}
+
+/// [`interior_line_samples`], or the first of them.
+fn interior_line_points(
+    k: &Kernel,
+    b: &mut Brep,
     f: FaceId,
     at: f64,
     first_only: bool,
 ) -> Result<Vec<Point3>> {
     // locals
-    let face = b.brep().face(f)?;
+    let face = b.face(f)?;
     let uv_dom = face.uv_domain;
     let u_min = uv_dom.u_min();
     let u_max = uv_dom.u_max();
@@ -1639,28 +1690,31 @@ fn interior_line_points<B: QueryBrep>(
         .into_error());
     }
 
+    // the lines' positions; each line runs across the whole domain
+    let spacing =
+        trim_points_box(k, b, f, &uv_dom)?.map_or(uv_dom, |trims| line_spacing(&uv_dom, &trims));
+
     let mut classification: CurveClassification<UvLineHandle> = CurveClassification::new(k);
     let mut uv_objects = UvLineObjects::new(b, f);
     let mut points = Vec::new();
 
     // first for constant U then V isoparameter lines
     for ii in 0..2 {
-        for jj in 0..20_u32 {
-            let param = f64::from(jj) / 21.0;
+        for jj in 0..INTERIOR_LINES {
             let (start, end) = if ii == 0 {
                 // constant V
-                let v = (1.0 - param) * v_min + (param) * v_max;
+                let v = line_at(spacing.v_min(), spacing.v_max(), jj);
                 (Point2::new(u_min, v), Point2::new(u_max, v))
             } else {
                 // constant U
-                let u = (1.0 - param) * u_min + (param) * u_max;
+                let u = line_at(spacing.u_min(), spacing.u_max(), jj);
                 (Point2::new(u, v_min), Point2::new(u, v_max))
             };
 
             // classify the target UVLine (status ignored upstream; passed on as the fork,
             // tangency-labs/smlib 6997962, except for a line whose image is one point, such
             // as a sphere's pole row: dropping the face's vertices on it fails (#19189))
-            if let Err(e) = B::classify_uv_line(
+            if let Err(e) = qf3::face_classify_uv_line_mut(
                 k,
                 f,
                 &mut uv_objects,
@@ -5999,6 +6053,34 @@ mod tests {
         let k = Kernel::default();
         let mut cc: CurveClassification<H> = CurveClassification::new(&k);
         assert!(review_start_and_stop_on_seam_crv_classifies(&k, &NoGeometry, &mut cc).is_err());
+    }
+
+    /// The internal point's lines are the domain's where one of them, in either direction, lies
+    /// between points of the face's trims, at least as far in as the first and last of the
+    /// trims' own lines, and else the trims' (#24284). Over 0..21 the domain's lie at 0, 1, ...
+    /// 20.
+    #[test]
+    fn internal_point_lines_are_spaced_over_the_trims_where_the_domains_could_miss() {
+        let domain = Extent2d::from_bounds(0.0, 0.0, 21.0, 21.0);
+        let own = |u: [f64; 2], v: [f64; 2]| {
+            let trims = Extent2d::from_bounds(u[0], v[0], u[1], v[1]);
+            let spacing = line_spacing(&domain, &trims);
+            assert!(spacing == domain || spacing == trims, "{spacing:?}");
+            spacing == trims
+        };
+        // between two of the domain's lines, both ways
+        assert!(own([3.1, 3.9], [5.1, 5.9]));
+        // one of them in the middle, one way or the other
+        assert!(!own([2.5, 3.5], [5.1, 5.9]));
+        assert!(!own([3.1, 3.9], [5.5, 6.5]));
+        // one just inside the trims' end, nearer it than the trims' first line, 1/21 of a width in
+        assert!(own([2.999, 3.9], [5.1, 5.9]));
+        // past the domain's last line
+        assert!(own([20.1, 21.0], [20.1, 21.0]));
+        // the whole domain
+        assert!(!own([0.0, 21.0], [0.0, 21.0]));
+        assert_eq!(line_at(0.0, 21.0, 0), 0.0);
+        assert_eq!(line_at(0.0, 21.0, INTERIOR_LINES - 1), 19.0);
     }
 
     /// The ball face of a block joined to a ball (#19189): its internal point and samples

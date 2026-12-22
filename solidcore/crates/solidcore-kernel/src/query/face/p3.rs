@@ -12,8 +12,7 @@
 //! |-----------------------------------------------|---------------------------------------------|
 //! | [`calculate_tight_bounding_box`], [`calculate_tight_bounding_box_into`] | `SmFace::CalculateTightBoundingBox` |
 //! | `face_directed_max` (WR-588), `cell_directed_max`, `cell_rises`, `cell_division` (WR-651) | `sm_FaceDirectedMax`, `sm_CellDirectedMax`, `sm_CellMonotone` (the fork tangency-labs/smlib@9d44c1b), `sm_CellDivision` (tangency-labs/smlib@326de73) |
-//! | [`face_classify_uv_line`]                     | `sm_FaceClassifyUVLine` (file static)       |
-//! | [`face_classify_uv_line_mut`]                 | `sm_FaceClassifyUVLine` (in place)          |
+//! | [`face_classify_uv_line_mut`]                 | `sm_FaceClassifyUVLine` (file static)       |
 //! | [`find_and_classify_loop_bisector`], [`LoopBisector`] | `sms_FindAndClassifyLoopBisector`   |
 //! | [`sector_classify_curve_on`], [`SectorEdgeuse`], [`SectorClassifyInput`], [`SectorClass`] | `SmFace::SectorClassifyCurveOn` |
 //! | [`ClassifyProblem`] (re-export of [`crate::query::face::p1::ClassifyProblem`]) | `SmClassifyProblem` (`SmCurveClass.h`) |
@@ -36,7 +35,7 @@
 //!   missing mate or vertex use) are [`SolidError::InvalidInput`].
 //! - **Classification handles.** The curves a classification classifies are handles
 //!   of the caller's choosing ([`CurveOnClassifyObjects`]); the curves these functions
-//!   make (the UV line of [`face_classify_uv_line`], the curve on surface and UV trim
+//!   make (the UV line of [`face_classify_uv_line_mut`], the curve on surface and UV trim
 //!   line of [`find_and_classify_loop_bisector`]) are handed to the caller's
 //!   [`ClassifyCurveObjects`], which returns their handles and resolves them (upstream:
 //!   pointers the classification or the caller deletes; the `SmObjDelete` cleanups and
@@ -197,9 +196,9 @@ use crate::query::brep::LazyBrep;
 use crate::query::curve_surface_gap::NetSurface;
 use crate::query::edge as qe;
 use crate::query::face::p2::{
-    curve_on_classify, curve_on_classify_cached, curve_on_classify_mut, face_vertices,
-    point_classify, point_classify_prepared, CurveOnClassifyBrep, CurveOnClassifyCache,
-    CurveOnClassifyObjects, PointClassifyOptions,
+    curve_on_classify_cached, curve_on_classify_mut, face_vertices, point_classify,
+    point_classify_prepared, CurveOnClassifyBrep, CurveOnClassifyCache, CurveOnClassifyObjects,
+    PointClassifyOptions,
 };
 use crate::query::r#loop::contains_uv_point;
 use crate::surface::plane::Plane;
@@ -3268,43 +3267,16 @@ impl<O: LoopObject + PartialEq> ClassifyCurveObjects<O> for LoopObjectCurves<'_,
 /// `sm_FaceClassifyUVLine`: classifies the UV line from `uv_start` to `uv_end` (a new
 /// 2D line, handed to `objects`) against face `f` into `cc` (reset, then the line with
 /// its natural interval, zone tolerance `src_zone_tol_3d` and the face's surface as
-/// surface 1, then [`curve_on_classify`] with point classification).
+/// surface 1, then [`curve_on_classify_mut`] with point classification). It runs on the
+/// face's own B-rep in place (`objects`' [`crate::query::face::p2::FaceBrep::brep`]): what
+/// the classification makes on the B-rep stays there, as upstream's `const`
+/// `CurveOnClassify` leaves it.
 ///
 /// # Errors
 ///
 /// [`SolidError::InvalidInput`] for coinciding end points (upstream's `NER` of the
 /// missing line) and a face without surface; those of the classification reset,
-/// `objects` and [`curve_on_classify`] (whose status is returned, `SER`).
-pub fn face_classify_uv_line<O: ClassObject>(
-    k: &Kernel,
-    b: &Brep,
-    f: FaceId,
-    objects: &mut impl ClassifyCurveObjects<O>,
-    uv_start: Point2,
-    uv_end: Point2,
-    src_zone_tol_3d: f64,
-    cc: &mut CurveClassification<O>,
-) -> Result<()> {
-    let line = uv_line(k, uv_start, uv_end, cc)?;
-
-    // Figure a tolerance for the CurveClassification (never read upstream)
-    let surface = face_surface(b, f, OP_UV_LINE)?;
-    approx_derivative_lengths(k, surface, &b.face(f)?.uv_domain)?;
-
-    load_uv_line(k, f, objects, line, src_zone_tol_3d, cc)?;
-
-    // ask the face to classify the curve
-    curve_on_classify(k, b, f, objects, true, cc, false, false, true)?;
-    Ok(())
-}
-
-/// [`face_classify_uv_line`] on the face's own B-rep in place (`objects`'
-/// [`crate::query::face::p2::FaceBrep::brep`], [`curve_on_classify_mut`]): what the classification makes on the
-/// B-rep stays there, as upstream's `const` `CurveOnClassify` leaves it.
-///
-/// # Errors
-///
-/// As [`face_classify_uv_line`].
+/// `objects` and [`curve_on_classify_mut`] (whose status is returned, `SER`).
 pub fn face_classify_uv_line_mut<O: ClassObject>(
     k: &Kernel,
     f: FaceId,

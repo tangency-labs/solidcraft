@@ -240,6 +240,8 @@ mod smlib_boolean;
 mod smlib_sweeps;
 #[cfg(test)]
 mod smlib_sweeps_tests;
+#[cfg(test)]
+mod small_piece_trim_tests;
 mod smooth_edges;
 #[cfg(test)]
 mod sphere_area_tests;
