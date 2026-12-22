@@ -3438,6 +3438,74 @@ pub fn offset_on_surface_over(
     })?
 }
 
+/// The ends of [`offset_on_surface_over`]'s offset over `range`, each the end of its own geodesic,
+/// settled to a tenth of `tolerance`, with no curve fitted between them: whether the geodesics
+/// there stay on the surface, however short the range is. (The offset of a very short range has
+/// its stations nearer each other than they are settled, and can read as folding over itself.)
+///
+/// # Errors
+/// As [`offset_on_surface_over`]'s for one station.
+pub fn offset_ends_on_surface_over(
+    curve: &Curve,
+    range: [f64; 2],
+    sheet: &solidcore_record::brep::Brep,
+    distance: f64,
+    side: OffsetSide,
+    tolerance: f64,
+) -> Result<[[f64; 3]; 2]> {
+    use solidcore::curve::geodesic_offset::{geodesic_end, Side};
+    let positive = |x: f64| x.is_finite() && x > 0.0;
+    if !positive(distance) || !coord_ok(&[distance]) || !positive(tolerance) {
+        return Err(Error::Argument);
+    }
+    if matches!(curve, Curve::SurfaceIntersection { .. })
+        || check_curve(curve, &mut Budget::input()).is_err()
+        || check_interval(&range, curve.natural()).is_err()
+    {
+        return Err(Error::Argument);
+    }
+    let record = solidcore_convert::curve(curve).map_err(|_| Error::Argument)?;
+    let side = match side {
+        OffsetSide::Left => Side::Left,
+        OffsetSide::Right => Side::Right,
+    };
+    let (body, _) = crate::Body::from_record(sheet, true)?;
+    crate::session::read_body("curve::offset_ends_on_surface", &body, |k, b| {
+        let [f] = b.face_list() else {
+            return Ok(Err(Error::Argument));
+        };
+        let face = b.face(*f)?;
+        let Some(surface) = face.surface.as_ref() else {
+            return Ok(Err(Error::Argument));
+        };
+        let made = match from_parameters(k, &record, range) {
+            Ok(made) => made,
+            Err(SolidError::InvalidInput { .. }) => return Ok(Err(Error::Argument)),
+            Err(e) => return Err(e),
+        };
+        let mut ends = [[0.0; 3]; 2];
+        for (end, t) in ends
+            .iter_mut()
+            .zip([made.interval.min(), made.interval.max()])
+        {
+            match geodesic_end(
+                k,
+                surface,
+                &face.uv_domain,
+                &made.curve,
+                t,
+                distance,
+                side,
+                tolerance,
+            ) {
+                Ok((p, _)) => *end = [p.x, p.y, p.z],
+                Err(e) => return Ok(Err(crate::error::status(e.into_solid_error()))),
+            }
+        }
+        Ok(Ok(ends))
+    })?
+}
+
 /// The arc of radius `radius` about `center` along the one-face `sheet`'s surface: every point
 /// the end of the geodesic of that length leaving the centre, its direction turning from `from`
 /// to `to` (each taken into the tangent plane there) the short way round (the kernel's
