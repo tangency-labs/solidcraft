@@ -179,12 +179,6 @@ fn turn_of(i: u32) -> Turn {
     return Turn(textureLoad(pbr_materials, at + vec2<u32>(0u, 2u), 0), textureLoad(pbr_materials, at + vec2<u32>(0u, 3u), 0).xyz);
 }
 
-/// Whether palette entry `i` holds a strip's pattern in place of a finish (`Material::strip`).
-fn has_strip(i: u32) -> bool {
-    let at = material_at(i);
-    return at.y + 3u < textureDimensions(pbr_materials).y && textureLoad(pbr_materials, at, 0).w < -0.5;
-}
-
 /// A palette entry's colour bytes as byte/255 (the old Unorm8x4 conversion, bit for bit).
 fn unpack_color(v: u32) -> vec4<f32> {
     return vec4<f32>(f32(v & 255u), f32((v >> 8u) & 255u), f32((v >> 16u) & 255u), f32((v >> 24u) & 255u)) / 255.0;
@@ -220,25 +214,14 @@ struct TOut {
     // sphere about it; 0 for every vertex shader that gives none), and its direction.
     @location(6) @interpolate(flat) turn_at: vec4<f32>,
     @location(7) @interpolate(flat) turn_along: vec3<f32>,
-    // Where the vertex lies on a long face with a texture along it: along the face (mm) and
-    // across it (-1..1), then the texture's gloss (`textured`).
-    @location(8) strip: vec3<f32>,
-    // 1 + the palette entry that holds the texture (`strip_look`); 0 for a face without one.
-    @location(9) @interpolate(flat) look: u32,
 };
 
 /// A built triangle's vertex: its value word is an f32's bits, or all ones for none
-/// (`NO_VALUE`). In a palette entry with a strip's pattern the word is the vertex's place on its
-/// face (`strip_value` in view.rs).
+/// (`NO_VALUE`).
 @vertex
 fn vs_tri(@location(0) local: vec3<f32>, @location(1) n: vec3<f32>, @location(2) c: u32, @location(3) value: u32) -> TOut {
     var o = tri_vertex(local, n, c);
     let none = value == 0xffffffffu;
-    if (!none && has_strip(c)) {
-        o.strip = vec3<f32>(f32(value >> 11u) / 64.0, f32(value & 2047u) / 1023.0 - 1.0, 0.0);
-        o.look = c + 1u;
-        return o;
-    }
     o.v = select(bitcast<f32>(value), 0.0, none);
     o.hv = select(1u, 0u, none);
     return o;
@@ -408,9 +391,8 @@ fn oit(c: vec4<f32>, z: f32) -> Oit {
 
 @fragment
 fn fs_oit(i: TOut) -> Oit {
-    let t = textured(i, true);
     if (clipped(i.wp)) { discard; }
-    return oit(shade(t), i.pos.z);
+    return oit(shade(i), i.pos.z);
 }
 
 @fragment
@@ -602,9 +584,8 @@ fn solid(i: TOut, front: bool) -> vec4<f32> {
     let k = curvature(i);
     let ndv = dot(normalize(i.n), normalize(u.back.xyz));
     let fw = fwidth(ndv);
-    let t = textured(i, front);
     if (clipped(i.wp)) { discard; }
-    return solid_shaded(t, front, k, ndv, fw);
+    return solid_shaded(i, front, k, ndv, fw);
 }
 
 /// `solid` while no section is shown, so with nothing to cut away: no `discard` in it. A GPU
@@ -615,287 +596,7 @@ fn solid_whole(i: TOut, front: bool) -> vec4<f32> {
     let k = curvature(i);
     let ndv = dot(normalize(i.n), normalize(u.back.xyz));
     let fw = fwidth(ndv);
-    return solid_shaded(textured(i, front), front, k, ndv, fw);
-}
-
-// A texture that follows a long face: a weld bead's process look (`Look::shader_numbers` in
-// crates/doc/src/weld_process.rs). Relief drawn as shading, and colour: never a shape.
-
-/// The pattern palette entry `i` holds. `kind`: 0 none, 1 ripples bowed back at the sides,
-/// 2 ripples as arcs across the whole face, 3 overlapping drops from side to side, 4 pyramid
-/// knurl, 5 lines along, 6 hooked waves, 7 colour bands, 8 rough grain, 9 flutes across,
-/// 10 a tack's round puddles, 11 its teardrops, 12 its puddles with ripples crowded to the front.
-struct StripLook {
-    a: vec4<f32>,
-    b: vec4<f32>,
-    grain: f32,
-    swells: f32,
-    gloss: f32,
-    half_width: f32,
-}
-
-fn strip_look(i: u32) -> StripLook {
-    let at = material_at(i);
-    let a = textureLoad(pbr_materials, at + vec2<u32>(0u, 1u), 0);
-    let b = textureLoad(pbr_materials, at + vec2<u32>(0u, 2u), 0);
-    let c = textureLoad(pbr_materials, at + vec2<u32>(0u, 3u), 0);
-    return StripLook(a, b, c.x, c.y, c.z, max(c.w, 1e-3));
-}
-
-fn strip_hash(p: vec2<f32>) -> f32 {
-    return fract(sin(dot(p, vec2<f32>(12.9898, 78.233))) * 43758.5453);
-}
-
-/// Smooth value noise on the face, -0.5..0.5, one random level per unit.
-fn strip_noise(p: vec2<f32>) -> f32 {
-    let k = floor(p);
-    let f = p - k;
-    let w = f * f * (3.0 - 2.0 * f);
-    let low = mix(strip_hash(k), strip_hash(k + vec2<f32>(1.0, 0.0)), w.x);
-    let high = mix(strip_hash(k + vec2<f32>(0.0, 1.0)), strip_hash(k + vec2<f32>(1.0, 1.0)), w.x);
-    return mix(low, high, w.y) - 0.5;
-}
-
-/// How much of a pattern `pitch` mm long shows where a pixel covers `px` mm: a pattern finer than
-/// the pixels fades out, so a distant bead never shimmers.
-fn strip_fade(pitch: f32, px: f32) -> f32 {
-    return smoothstep(BRUSH_MIN_PX.x, BRUSH_MIN_PX.y, pitch / max(px, 1e-6));
-}
-
-/// Half the widest face one pass lays, mm (half `SINGLE_PASS_FACE_MM` in weld_process.rs), and how
-/// fast the textures grow past it (its `WIDE_GROWTH`): for the noise sized by the face.
-const STRIP_PASS_HALF_WIDTH: f32 = 8.0;
-const STRIP_WIDE_GROWTH: f32 = 0.75;
-/// How strongly a texture's lines are drawn at most.
-const STRIP_INK: f32 = 0.62;
-/// How many times as deep as it is a texture's relief is shaded.
-const STRIP_BUMP: f32 = 3.0;
-
-/// Rough grain at `p`, in cells of its middle size: that, one half as large and one twice.
-fn strip_grain(p: vec2<f32>) -> f32 {
-    return 0.35 * strip_noise(p * 2.0 + 3.5) + 0.5 * strip_noise(p + 7.0) + 0.45 * strip_noise(p / 2.1 + 14.7);
-}
-
-/// The relief (mm) and how dark it is at `p` of a texture that repeats (kinds 1, 2, 4, 5, 6, 9 and
-/// the grain, 8), drawn `coarse` times as large as it is.
-fn strip_pattern(look: StripLook, p: vec2<f32>, coarse: f32) -> vec2<f32> {
-    let kind = u32(look.a.x + 0.5);
-    let pitch = max(look.a.y, 1e-3) * coarse;
-    let across = clamp(p.y / look.half_width, -1.0, 1.0);
-    if (kind == 4u) {
-        // pyramids, dark in the grooves between them
-        let t = abs(fract(p / pitch) - 0.5);
-        let side = max(t.x, t.y);
-        return vec2<f32>(0.5 * pitch * (0.5 - side), smoothstep(0.34, 0.48, side));
-    }
-    if (kind == 5u) {
-        let wave = sin(6.2831853 * p.y / pitch);
-        return vec2<f32>(0.06 * pitch * wave, 0.85 * smoothstep(0.35, 0.95, -wave));
-    }
-    if (kind == 8u) {
-        let n = strip_grain(p / pitch);
-        return vec2<f32>(look.a.z * coarse * n, min(look.a.w * pow(clamp(-2.6 * n, 0.0, 1.0), 1.5), 1.0));
-    }
-    if (kind == 9u) {
-        let t = p.x / pitch + 0.5 * strip_noise(vec2<f32>(p.x / (1.47 * pitch), p.y / (4.0 * pitch)));
-        let bow = abs(sin(3.14159265 * t));
-        return vec2<f32>(look.a.z * coarse * bow, 1.0 - smoothstep(0.0, 0.34, bow));
-    }
-    // a shelf rises slowly and drops at its stop line
-    var back = look.a.w * across * across;
-    var amp = look.a.z * coarse;
-    var sharp = look.b.y;
-    var lines = max(look.b.z, 0.65);
-    if (kind == 2u) { back = look.a.w * look.half_width * (1.0 - sqrt(max(1.0 - across * across, 0.0))); }
-    if (kind == 6u) {
-        amp = 0.12 * pitch;
-        sharp = 1.6;
-        lines = 0.9;
-        back = 0.25 * pitch * sin(6.2831853 * p.y / (1.7 * pitch));
-    }
-    var at = (p.x + back) / pitch;
-    at += look.b.x * 1.5 * strip_noise(vec2<f32>(at * 0.5, across));
-    let f = fract(at);
-    let h = amp * pow(f, max(sharp, 0.5)) * (1.0 - smoothstep(0.9, 1.0, f));
-    return vec2<f32>(h, lines * smoothstep(0.74, 0.89, f) * (1.0 - smoothstep(0.95, 1.0, f)));
-}
-
-/// The drops of a puddle rocking from side to side (kind 3): each pause leaves its rim, the newest
-/// on top. The newest of each side that reaches `p`, and of those two the newer.
-fn strip_drops(look: StripLook, p: vec2<f32>) -> vec2<f32> {
-    let pitch = max(look.a.y, 1e-3);
-    let width = 2.0 * look.half_width;
-    let radius = max(look.a.w * width, 1e-3);
-    var made = vec2<f32>(0.0);
-    var newest = -1e9;
-    for (var k = 0; k < 2; k++) {
-        let y = p.y - (f32(k) * 2.0 - 1.0) * look.a.z * width;
-        let reach = radius * radius - y * y;
-        if (reach <= 0.0) { continue; }
-        // even rocks pause on one side, odd ones on the other
-        let n = 2.0 * floor(((p.x + 1.6 * sqrt(reach)) / pitch - f32(k)) * 0.5) + f32(k);
-        var q = vec2<f32>(p.x - n * pitch, y);
-        if (q.x < 0.0) { q.x = q.x / 1.6; }
-        let d = length(q) / radius;
-        if (d < 1.0 && n > newest) {
-            newest = n;
-            made = vec2<f32>(look.b.x * smoothstep(0.6, 0.93, d) * (1.0 - smoothstep(0.95, 1.0, d)), look.b.y * smoothstep(0.84, 0.95, d));
-        }
-    }
-    return made;
-}
-
-/// A tack's puddles (kinds 10 to 12), `look.b.w` of them along its `look.b.x` mm, each over the one
-/// before: rings in each, a dark rim where it lies on the last, and the crater, `look.b.y` of it
-/// wide, in the last one. `look.b.z`: how dark the rings are.
-fn strip_puddles(look: StripLook, p: vec2<f32>, px: f32) -> vec2<f32> {
-    let kind = u32(look.a.x + 0.5);
-    let tear = kind == 11u;
-    let leaning = kind == 12u;
-    let pitch = max(look.a.y, 1e-3);
-    let whole = max(look.b.x, 1e-3);
-    let count = clamp(look.b.w, 1.0, 24.0);
-    // one fills the dome; more overlap by about as much whatever their number
-    let long = select(select(1.1, 1.3, tear) * whole / (count + 1.0), 0.5 * whole, count < 1.5);
-    let step_on = (whole - 2.0 * long) / max(count - 1.0, 1.0);
-    let wide = 1.05 * look.half_width;
-    let radius = min(long, wide);
-    let uneven = 0.35 * look.a.w * strip_noise(p / (0.9 * look.half_width));
-    let ragged = 0.22 * look.a.w * strip_noise(p / (0.45 * look.half_width) + 5.0);
-    for (var k = i32(count) - 1; k >= 0; k--) {
-        var x = p.x - long - f32(k) * step_on;
-        var off = vec2<f32>(x / long, p.y / wide);
-        if (tear) {
-            // its widest place lies forward, and behind that it narrows to its tail
-            x -= 0.36 * long;
-            let u = x / (select(1.36, 0.64, x > 0.0) * long);
-            let back = clamp(u, -1.0, 0.0);
-            off = vec2<f32>(u, p.y / (1.06 * wide * (1.0 - 0.72 * back * back)));
-        }
-        let d = max(length(off) + ragged, 0.0);
-        // (the first takes what lies outside them all)
-        if (d >= 1.0 && k > 0) { continue; }
-        let last = k == i32(count) - 1;
-        let at = max(d + uneven * smoothstep(0.1, 0.5, d) * (1.0 - smoothstep(0.8, 1.0, d)), 0.0);
-        let shown = strip_fade(pitch, px);
-        var ring = at;
-        // (the middle of the ripples moves forward the smaller they are)
-        if (leaning) { ring = length(vec2<f32>((x - 0.42 * long * (1.0 - d)) / long, p.y / wide)); }
-        let f = fract(ring * radius / pitch);
-        var made = vec2<f32>(look.a.z * f * f * (1.0 - smoothstep(0.9, 1.0, f)), look.b.z * smoothstep(0.72, 0.88, f) * (1.0 - smoothstep(0.95, 1.0, f))) * shown;
-        // (round a drop the metal is plain)
-        if (tear && d >= 1.0) { made = vec2<f32>(0.0); }
-        let c = clamp(look.b.y, 0.05, 0.8);
-        if (leaning) { made *= smoothstep(c - 0.08, c + 0.07, d); }
-        if (count > 1.5 || tear || leaning) {
-            made.x += 1.4 * look.a.z * smoothstep(0.7, 0.92, d) * (1.0 - smoothstep(0.95, 1.0, d));
-            made.y = max(made.y, 0.95 * smoothstep(0.86, 0.96, d) * (1.0 - step(1.0, d)));
-        }
-        if (last && !leaning) {
-            if (at < c) {
-                let in_it = at / c;
-                made = vec2<f32>(-2.2 * look.a.z * (1.0 - in_it * in_it), 0.55 * (1.0 - smoothstep(0.0, 1.0, in_it)));
-            }
-            let rim = (at - c) / 0.05;
-            made.y = max(made.y, 0.9 * exp(-rim * rim));
-        }
-        return made;
-    }
-    return vec2<f32>(0.0);
-}
-
-/// The relief (mm) at `p`, along and across the face in mm, and how dark its lines are there. A
-/// face wider than one pass (`look.b.w` of them, kinds 1 and 3) is that many passes side by side,
-/// each round and with the whole texture, a dark line where two meet.
-fn strip_relief(look: StripLook, p: vec2<f32>, px: f32) -> vec2<f32> {
-    let kind = u32(look.a.x + 0.5);
-    let runs = look.b.w;
-    if ((kind != 1u && kind != 3u) || runs < 1.5) { return strip_run(look, p, px); }
-    var one = look;
-    one.half_width = look.half_width / runs;
-    let width = 2.0 * one.half_width;
-    let run = clamp(floor((p.y + look.half_width) / width), 0.0, runs - 1.0);
-    let y = p.y + look.half_width - (run + 0.5) * width;
-    // (each starts somewhere else along the weld, or their ripples would line up)
-    var made = strip_run(one, vec2<f32>(p.x + width * strip_hash(vec2<f32>(run, 3.7)), y), px);
-    let side = clamp(abs(y) / one.half_width, 0.0, 1.0);
-    let shown = strip_fade(width, px);
-    made.x += 0.22 * one.half_width * (1.0 - side * side) * shown;
-    made.y = max(made.y, smoothstep(0.9, 0.99, side) * shown);
-    return made;
-}
-
-/// [`strip_relief`] of one pass, `p` from its middle.
-fn strip_run(look: StripLook, p: vec2<f32>, px: f32) -> vec2<f32> {
-    let kind = u32(look.a.x + 0.5);
-    let pitch = max(look.a.y, 1e-3);
-    var made = vec2<f32>(0.0);
-    if (kind == 3u) {
-        made = strip_drops(look, p) * strip_fade(2.0 * pitch, px);
-    } else if (kind >= 10u) {
-        made = strip_puddles(look, p, px);
-    } else if (kind != 0u && kind != 7u) {
-        // seen from afar a texture is drawn coarser, up to eight times, or it would fade to nothing
-        let far = clamp(log2(max(4.0 * px / pitch, 1.0)), 0.0, 3.0);
-        let near = exp2(floor(far));
-        made = strip_pattern(look, p, near);
-        if (far > 0.0) { made = mix(made, strip_pattern(look, p, 2.0 * near), fract(far)); }
-        made *= strip_fade(8.0 * pitch, px);
-    }
-    let size = min(look.half_width, STRIP_PASS_HALF_WIDTH) * pow(max(look.half_width / STRIP_PASS_HALF_WIDTH, 1.0), STRIP_WIDE_GROWTH);
-    let grain = 0.1 * size;
-    made.x += look.grain * strip_fade(grain, px) * strip_noise(p / grain);
-    made.x += look.swells * strip_noise(p / (0.8 * size));
-    return made;
-}
-
-/// Fragment `i` with its face's texture: the normal tilted by the relief, the colour with its
-/// bands and stop lines, the gloss in `strip.z`. A face without one, and the inside seen through
-/// a cut, as they are.
-fn textured(i: TOut, front: bool) -> TOut {
-    // Derivatives first, in uniform control flow (`solid`).
-    let dx = dpdx(i.wp);
-    let dy = dpdy(i.wp);
-    let sx = dpdx(i.strip.xy);
-    let sy = dpdy(i.strip.xy);
-    if (i.look == 0u || !front) { return i; }
-    let look = strip_look(i.look - 1u);
-    var o = i;
-    o.strip.z = look.gloss;
-    if (u32(look.a.x + 0.5) == 7u) {
-        // seven colours at even steps from the middle to the side
-        let at = clamp(abs(i.strip.y), 0.0, 1.0) * 6.0;
-        var stops = array<f32, 7>(look.a.y, look.a.z, look.a.w, look.b.x, look.b.y, look.b.z, look.b.w);
-        let k = min(u32(at), 5u);
-        o.c = vec4<f32>(mix(strip_colour(stops[k]), strip_colour(stops[k + 1u]), at - f32(k)), i.c.a);
-    }
-    let n = normalize(i.n);
-    let r1 = cross(dy, n);
-    let r2 = cross(n, dx);
-    let det = dot(dx, r1);
-    if (abs(det) < 1e-20) { return o; }
-    // the directions along and across the face, per mm of each
-    let along = (r1 * sx.x + r2 * sy.x) / det;
-    let across = (r1 * sx.y + r2 * sy.y) * look.half_width / det;
-    let p = vec2<f32>(i.strip.x, i.strip.y * look.half_width);
-    let px = max(max(abs(sx.x), abs(sy.x)), max(abs(sx.y), abs(sy.y)) * look.half_width);
-    let e = max(0.35 * px, 0.004 * look.half_width);
-    let here = strip_relief(look, p, px);
-    let slope = vec2<f32>(strip_relief(look, p + vec2<f32>(e, 0.0), px).x, strip_relief(look, p + vec2<f32>(0.0, e), px).x) - here.x;
-    var tilt = STRIP_BUMP * (along * slope.x + across * slope.y) / e;
-    tilt = tilt / max(length(tilt), 1.0);
-    o.n = normalize(n - tilt);
-    // dark lines, light ones on a colour too dark to show them
-    let bright = dot(o.c.rgb, vec3<f32>(0.299, 0.587, 0.114));
-    let ink = vec3<f32>(0.5 * (1.0 - smoothstep(0.1, 0.28, bright)));
-    o.c = vec4<f32>(mix(o.c.rgb, ink, STRIP_INK * here.y), o.c.a);
-    return o;
-}
-
-/// An sRGB colour packed in a number as 0xRRGGBB.
-fn strip_colour(v: f32) -> vec3<f32> {
-    let c = u32(v + 0.5);
-    return vec3<f32>(f32((c >> 16u) & 255u), f32((c >> 8u) & 255u), f32(c & 255u)) / 255.0;
+    return solid_shaded(i, front, k, ndv, fw);
 }
 
 /// `solid` past its cut: `k`, `ndv` and `fw` its derivatives, taken before.
@@ -1259,9 +960,8 @@ fn clip_hatch(i: TOut, base: vec3<f32>, contrast: vec3<f32>, dir: f32) -> vec3<f
 
 @fragment
 fn fs_tri(i: TOut) -> @location(0) vec4<f32> {
-    let t = textured(i, true);
     if (clipped(i.wp)) { discard; }
-    return shade(t);
+    return shade(i);
 }
 
 fn hover_color(i: TOut) -> vec4<f32> {
@@ -1273,8 +973,7 @@ fn hover_color(i: TOut) -> vec4<f32> {
 /// A hovered body or face, lit over the model in a lifted colour.
 @fragment
 fn fs_hl_hover(i: TOut) -> @location(0) vec4<f32> {
-    let t = textured(i, true);
-    return hover_color(t);
+    return hover_color(i);
 }
 
 @fragment
@@ -1286,11 +985,9 @@ fn fs_hl_hover_flat(i: FOut, @builtin(front_facing) front: bool) -> @location(0)
 /// A whole selected body, lit over the model from its own plan triangles in the selection colour.
 @fragment
 fn fs_hl_selected(i: TOut) -> @location(0) vec4<f32> {
-    let t = textured(i, true);
     if (clipped(i.wp)) { discard; }
-    // The selection colour stays flat and plain, so it reads the same on every finish; only a
-    // strip's relief shows in it.
-    return lit_color(t, 1.0, vec4<f32>(u.sel.rgb, i.c.a), false);
+    // The selection colour stays flat and plain, so it reads the same on every finish.
+    return lit_color(i, 1.0, vec4<f32>(u.sel.rgb, i.c.a), false);
 }
 
 /// Reference planes: shaded like `fs_tri`, but never cut by the section plane.
@@ -1654,9 +1351,7 @@ fn lit_color(i: TOut, visibility: f32, base: vec4<f32>, finish: bool) -> vec4<f3
     let diff = max(dot(n, key), 0.0);
     let fill = max(dot(n, v), 0.0);
     let h = normalize(key + v);
-    // a textured face's own gloss (`textured`), 0.35 being a plain face's
-    let gloss = select(0.25, 0.25 * i.strip.z / 0.35, i.look != 0u);
-    let spec = pow(max(dot(n, h), 0.0), 40.0) * gloss;
+    let spec = pow(max(dot(n, h), 0.0), 40.0) * 0.25;
     if (u32(u.sky.w) & 1u) != 0u {
         return out_color(vec4<f32>(min(sky_lit(base.rgb, n, diff, fill, visibility) + vec3<f32>(spec), vec3<f32>(1.0)), base.a));
     }
@@ -1824,13 +1519,15 @@ struct IOut {
 @group(1) @binding(1) var img_s: sampler;
 
 @vertex
-fn vs_img(@location(0) p: vec3<f32>, @location(1) uv: vec2<f32>, @location(2) a: f32) -> IOut {
+fn vs_img(@location(0) p: vec3<f32>, @location(1) uv: vec2<f32>, @location(2) a: f32, @location(3) s: u32) -> IOut {
     var o: IOut;
-    // On a face it shows over it: the face is pushed back (`FACE_BIAS`).
-    o.pos = u.vp * vec4<f32>(p, 1.0);
+    // On a face it shows over it: the face is pushed back (`FACE_BIAS`). Moved with its body and
+    // placed like its scene, as the face is (`placed_by`).
+    let w = placed_by(placement_motion(s, vec2<u32>(0u)), p);
+    o.pos = u.vp * vec4<f32>(w, 1.0);
     o.uv = uv;
     o.a = a;
-    o.wp = p;
+    o.wp = w;
     return o;
 }
 
