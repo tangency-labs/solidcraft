@@ -125,6 +125,39 @@ pub(crate) fn curve_axis_range(curve: &Curve, interval: [f64; 2], origin: Vec3, 
     range.is_finite().then_some(range)
 }
 
+/// Whether every curve of `a` is proved to keep clear of every curve of `b` by more than their
+/// reaches together ([`solidcore::curve::curve::Curve::proved_apart`], on enclosing hulls, never
+/// samples). Each is a curve, its interval and its reach (how far round it counts as on it).
+/// `false` where a pair is not proved, a curve cannot be made, or there are more than
+/// [`MAX_APART_PAIRS`] pairs.
+pub(crate) fn curves_apart(a: &[(&Curve, [f64; 2], f64)], b: &[(&Curve, [f64; 2], f64)]) -> Result<bool, Error> {
+    if a.len().saturating_mul(b.len()) > MAX_APART_PAIRS {
+        return Ok(false);
+    }
+    let mut kernel = solidcore::kernel::Kernel::default();
+    if let Some(token) = solidcore_ops::cancel::current() {
+        kernel.set_cancel_token(token);
+    }
+    let made = |curves: &[(&Curve, [f64; 2], f64)]| {
+        curves
+            .iter()
+            .map(|&(curve, on, reach)| Some((solidcore::curve::from_parameters::from_parameters(&kernel, &c::curve(curve).ok()?, on).ok()?, reach)))
+            .collect::<Option<Vec<_>>>()
+    };
+    let (Some(a), Some(b)) = (made(a), made(b)) else { return Ok(false) };
+    for (p, p_reach) in &a {
+        for (q, q_reach) in &b {
+            if !p.curve.proved_apart(&kernel, p.interval, &q.curve, q.interval, p_reach + q_reach).map_err(|e| e.to_string())? {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// Most pairs of curves [`curves_apart`] looks at.
+const MAX_APART_PAIRS: usize = 10_000;
+
 /// A record curve over an interval of its parameter, made the kernel's once to drop points onto
 /// ([`Self::nearest`]).
 pub(crate) struct CurveNearest {

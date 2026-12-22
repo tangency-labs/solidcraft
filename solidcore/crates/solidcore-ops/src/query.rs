@@ -302,6 +302,14 @@ impl<'a> Query<'a> {
         (best.map(|(d, f, q)| (d, f, record_vec3(q))), untested)
     }
 
+    /// Whether manifold edge `e` meets its two adjacent faces outward (`Some(true)`, convex) or
+    /// inward (`Some(false)`, concave) by more than `min_angle_rad` radians
+    /// ([`k::Query::sharp_edge_side`]).
+    #[must_use]
+    pub fn sharp_edge_side(&self, e: usize, min_angle_rad: f64, accept: f64) -> Option<bool> {
+        self.inner.sharp_edge_side(e, min_angle_rad, accept)
+    }
+
     /// Parameter spans `[t_lo, t_hi]` along manifold edges whose adjacent faces meet convexly by
     /// more than `min_angle_rad` radians ([`k::Query::sharp_convex_edges`]).
     #[must_use]

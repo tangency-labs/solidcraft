@@ -196,6 +196,24 @@ fn a_low_bump_lost_by_0_69_0_is_kept_as_saved_and_said() {
     }
 }
 
+/// The filleted design again, edited before its rebuild has ended: a box is added to it. The body
+/// is kept as saved then too, the fillet the wall no longer takes is suppressed, and the box stays,
+/// so no step of the design fails.
+#[test]
+fn a_fillet_lost_with_a_bump_is_suppressed_in_a_design_edited_meanwhile() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/extrude-spline-side-narrow-bump-filleted-0.69.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    run(&mut opened, "solid.box", json!({"length": 1, "width": 1, "height": 1, "corner": [20, 0, 0], "operation": "new"}));
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Body1 came out differently") && said.contains("The body as it was saved is kept"), "{said}");
+    assert!(said.contains("Fillet1 can't be rebuilt in this version (") && said.contains("so it is suppressed in the timeline"), "{said}");
+    assert!(opened.model.results.iter().all(|r| r.error.is_none()), "no step fails: {:?}", opened.model.results);
+    let volume = body_volumes(&mut opened).into_iter().map(|(_, v)| v).sum::<f64>();
+    let saved = 320.0 - (1.0 - PI / 4.0) * 0.25 * 8.0;
+    assert!((volume - (saved + 1.0)).abs() < 1e-6, "{volume} against {saved} and the box");
+}
+
 /// A Fillet, Chamfer, Shell or Offset Face on a side with a narrow bump (#36318: the wall above,
 /// the point at x = 2.84 raised 0.3, 0.03 or 0.003) that is refused says where the bump is, half
 /// way up the wall at that point, and what helps. One on another side is made, and one refused
