@@ -603,6 +603,10 @@ fn a_sweep_along_an_edge_saved_by_0_69_0_moved_onto_a_sketch_follows_its_setting
     assert_eq!(kind(&s, "Ring"), (true, false));
     let area = measure(&s, "Ring").area;
     assert!((area - 160.0 * PI).abs() < 160.0 * PI * 1e-6, "{area}");
+    // A redefine keeps what the feature is now: moved back onto the edge, a surface body.
+    let back = json!({"sketch": "Prof", "path_body": "Cyl", "path_edges": [[10, 0, 20]]});
+    run(&mut s, "timeline.redefine", json!({"feature": "RingSweep", "command": "surface.sweep", "params": back}));
+    assert_eq!(kind(&s, "Ring"), (true, false));
 }
 
 /// A 40 x 30 x 10 block with an elliptical hole through it (half-axes 12 along X and 5 along Y,
