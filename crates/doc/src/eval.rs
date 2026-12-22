@@ -1598,8 +1598,14 @@ fn tapered_note(tapers: &[Option<kernel::Taper>]) -> Option<String> {
 /// started from. With `tangent_chain`, each picked edge's tangent chain takes the law
 /// along its whole length in one blend ([`kernel::fillet_variable_spline_chain`]), so the round
 /// runs on into the edges that continue the picked one as a constant round does; a pick on a
-/// chain an earlier pick took is that chain, rounded once. On a closed chain the law starts
-/// at the vertex nearest `start`. Without `tangent_chain` the picked edge alone is rounded.
+/// chain an earlier pick took is that chain, rounded once. Without `tangent_chain` the picked
+/// edge alone is rounded.
+///
+/// A chain that closes on itself (a rim) is rounded one picked edge at a time. Only where a picked
+/// edge's own round is refused, and the first and last radii are equal, does the feature start
+/// again with the law round that edge's whole rim, from the vertex nearest `start`: what builds
+/// edge by edge stays as it is. If that is refused too, the first refusal comes back.
+///
 /// A chain the kernel cannot round with the law (SMLib refuses some laws that vary
 /// along a chain through a curved edge) also takes the
 /// picked edge alone, as before chains were followed, and `warning` says so with the reason.
@@ -1611,37 +1617,93 @@ fn law_by_law(
     tangent_chain: bool,
     warning: &mut Option<String>,
 ) -> Result<(kernel::Body, Traced)> {
+    let level = law.radii.first() == law.radii.last();
+    // the edges of `input` on the rims that take the law whole; each turn of the loop adds a rim
+    let mut whole: Vec<usize> = Vec::new();
+    let mut first = None;
+    loop {
+        let mut note = None;
+        let refused = match law_pass(input.clone(), edges, start, law, tangent_chain, &whole, &mut note)? {
+            Ok(made) => {
+                if let Some(note) = note {
+                    append_warning(warning, note);
+                }
+                return Ok(made);
+            }
+            Err(refused) => refused,
+        };
+        if no_answer(&refused.error) {
+            return Err(refused.error.into());
+        }
+        let LawRefused { error, pick, chain } = refused;
+        let code = kernel::failure::code_for(&error);
+        let (error, code) = first.get_or_insert((error, code)).clone();
+        let mut rim = false;
+        if level && !chain.is_empty() && !chain.iter().any(|e| whole.contains(e)) {
+            rim = match kernel::tangent_chain_closes(&input.body, pick) {
+                Ok(closes) => closes,
+                Err(e) if no_answer(&e) => return Err(e.into()),
+                Err(_) => false,
+            };
+        }
+        if !rim {
+            return Err(kernel::failure::with_code(error, code).into());
+        }
+        whole.extend(chain);
+    }
+}
+
+/// The refusal of one picked edge's round in [`law_pass`], with the edge's tangent chain in the
+/// feature's input (empty without `tangent_chain`).
+struct LawRefused {
+    error: kernel::KernelError,
+    pick: Vec3,
+    chain: Vec<usize>,
+}
+
+/// One pass of [`law_by_law`] over the picked edges, those on the rims in `whole` rounded round
+/// their whole rim.
+fn law_pass(
+    input: Traced,
+    edges: &[Vec3],
+    start: Vec3,
+    law: &kernel::RadiusSpline,
+    tangent_chain: bool,
+    whole: &[usize],
+    warning: &mut Option<String>,
+) -> Result<std::result::Result<(kernel::Body, Traced), LawRefused>> {
     let mut picks = Vec::with_capacity(edges.len());
     let mut taken: Vec<usize> = Vec::new();
     for p in edges {
         if !tangent_chain {
-            picks.push((*p, false, false, Vec::new(), Vec::new()));
+            picks.push((*p, false, Vec::new(), Vec::new()));
             continue;
         }
         let chain = kernel::tangent_chain_edges(&input.body, &[*p])?;
-        let closed = kernel::tangent_chain_closes(&input.body, *p)?;
-        let along = (chain.len() > 1 || closed) && (!closed || law.radii.first() == law.radii.last());
+        let along = chain.len() > 1 && !kernel::tangent_chain_closes(&input.body, *p)?;
         let picked = kernel::pick_edges(&input.body, &[kernel::EdgePick::Point(*p)])?;
-        picks.push((*p, along, closed, chain, picked));
+        picks.push((*p, along, chain, picked));
     }
     let mut b = input;
     let mut from = None;
-    for (p, along, closed, chain, picked) in picks {
+    for (p, along, chain, picked) in picks {
         if picked.iter().any(|e| taken.contains(e)) {
             continue;
         }
+        let rim = chain.iter().any(|e| whole.contains(e));
         let chained =
-            if along { Some(kernel::fillet_variable_spline_chain(&b.body, &kernel::tangent_chain(&b.body, &[p])?, start, law)) } else { None };
+            if along || rim { Some(kernel::fillet_variable_spline_chain(&b.body, &kernel::tangent_chain(&b.body, &[p])?, start, law)) } else { None };
         let made = match chained {
             Some(Ok(made)) => {
                 taken.extend(chain);
                 made
             }
             Some(Err(e @ kernel::KernelError::Internal(_))) => return Err(e.into()),
+            Some(Err(error)) if rim => return Ok(Err(LawRefused { error, pick: p, chain })),
             Some(Err(e)) => {
                 let made = match kernel::fillet_variable_spline(&b.body, p, start, law) {
                     Ok(made) => made,
-                    Err(single) => return Err(if closed { e } else { single }.into()),
+                    Err(error) => return Ok(Err(LawRefused { error, pick: p, chain })),
                 };
                 append_warning(
                     warning,
@@ -1652,16 +1714,25 @@ fn law_by_law(
                 );
                 made
             }
-            None => kernel::fillet_variable_spline(&b.body, p, start, law)?,
+            None => match kernel::fillet_variable_spline(&b.body, p, start, law) {
+                Ok(made) => made,
+                Err(error) => return Ok(Err(LawRefused { error, pick: p, chain })),
+            },
         };
         taken.extend(picked);
         let next = Traced::step(made, &[&b]);
         from = Some(std::mem::replace(&mut b, next));
     }
     match from {
-        Some(prev) => Ok((b.body, prev)),
+        Some(prev) => Ok(Ok((b.body, prev))),
         None => Err(DocError::Invalid("no edges to fillet".into())),
     }
+}
+
+/// Whether `e` is no refusal of the input: stopped work (cancelled or out of fuel) or a caught
+/// panic, which is passed on at once.
+fn no_answer(e: &kernel::KernelError) -> bool {
+    matches!(e, kernel::KernelError::Stopped(_) | kernel::KernelError::Internal(_)) || kernel::watch::cancelled()
 }
 
 /// `Posts` and `1` for `Posts (1)`: the body a split piece was numbered after, and that number.

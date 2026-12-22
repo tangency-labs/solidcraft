@@ -1,1 +1,1 @@
-blend: variable fillets follow closed tangent chains with matching endpoint radii (#29649)
+blend: a variable fillet refused on one edge of a closed smooth rim runs its law round the rim where its first and last radii are equal (#29649)

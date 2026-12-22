@@ -1,1 +1,0 @@
-offset: coupled blend construction measures variable-chain edges using their stored edge tolerance when building curve caches
