@@ -1222,6 +1222,8 @@ fn reversed(section: RunOutSection) -> RunOutSection {
 /// connected, joined the two. A post standing on the band, which the cut would leave loose, or a
 /// step past a groove across the edge's line, whose own edge it would cut, meets the part in a
 /// concave edge there, and the executives' refusal stands.
+/// Material in the prism apart from that piece, another arm's past a gap, is not cut: the
+/// application takes the piece holding [`RunOut::inside`] alone.
 ///
 /// # Errors
 /// The kernel's errors from the wedges, the topology walks and the bounding box.

@@ -1973,17 +1973,40 @@ fn long_edge_chamfered(b: &Body) -> [(Body, Result<(), Error>); 2] {
 /// The plain block is convex, so its long edge's chamfer is cut: with y and u = 10 - z it takes
 /// y + u <= 2 along the block, 2 x 20 = 40, less what the two earlier chamfers had taken of that,
 /// x <= 0.8 - min(y, u): `4 (the integral over m from 0 to 0.8 of (1 - m)(0.8 - m))`, 0.938667.
+///
+/// It takes the same of a part that is not convex where the chamfer does not reach: a U, whose
+/// other arm has an edge on the same line past a gap 5 deep, which stays as it is, and a block with
+/// a wall standing on it 5 back from the edge.
 #[test]
 fn a_chamfer_running_into_two_earlier_ones_cuts_its_half_space() {
     all_fixes();
-    let b = block_with(20.0, None);
-    let before = b.volume(1e-12).unwrap();
+    let gap = make_box([20.0, -1.0, 5.0], [3.0, 12.0, 6.0]).unwrap();
+    let wall = make_box([5.0, 5.0, 10.0], [15.0, 5.0, 10.0]).unwrap();
     let want = 40.0 - 4.0 * (0.64 - 0.576 + 0.512 / 3.0);
-    for (made, r) in long_edge_chamfered(&b) {
-        r.unwrap();
-        assert!(made.check(CheckLevel::All).unwrap().is_valid());
-        let took = before - made.volume(1e-12).unwrap();
-        assert!((took - want).abs() < 1e-9 * before, "{took} vs {want}");
+    for (what, b) in [
+        ("block", block_with(20.0, None)),
+        ("U", block_with(30.0, Some((gap, BooleanOp::Subtract)))),
+        ("wall", block_with(20.0, Some((wall, BooleanOp::Union)))),
+    ] {
+        let before = b.volume(1e-12).unwrap();
+        let shells = b.to_record().unwrap().0.shells.len();
+        for (i, (made, r)) in long_edge_chamfered(&b).into_iter().enumerate() {
+            r.unwrap_or_else(|e| panic!("{what} {i}: {e:?}"));
+            assert!(
+                made.check(CheckLevel::All).unwrap().is_valid(),
+                "{what} {i}"
+            );
+            let took = before - made.volume(1e-12).unwrap();
+            assert!(
+                (took - want).abs() < 1e-9 * before,
+                "{what} {i}: {took} vs {want}"
+            );
+            assert_eq!(
+                made.to_record().unwrap().0.shells.len(),
+                shells,
+                "{what} {i}"
+            );
+        }
     }
 }
 
