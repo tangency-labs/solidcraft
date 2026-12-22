@@ -4625,7 +4625,7 @@ fn a_section_view_inspects_copies_and_draws() {
     let text_centre = (point(&text_box[0]) + point(&text_box[2])) * 0.5;
     assert!((text_centre - Vec2::new(150.0, 40.0)).len() < EPS, "{read}");
     assert!((point(&text_box[0]).y - 38.25).abs() < EPS && (point(&text_box[2]).y - 41.75).abs() < EPS, "{read}");
-    // A change to shading retains the layout. An unsupported aligned section still has none.
+    // Shading without edges leaves no outline to carry the dimension extension lines.
     let aligned = section_of(
         &mut s,
         front,
@@ -4635,7 +4635,17 @@ fn a_section_view_inspects_copies_and_draws() {
     );
     edit_view(&mut s, cut, json!({"visual_style": "shaded"}));
     let shaded = run(&mut s, "drawing.dimension.inspect", json!({"dimension": dimension["dimension"]}));
-    assert_eq!(shaded["layout"], read["layout"]);
+    let mut expected = read["layout"].clone();
+    assert_eq!(expected["extension_lines"], json!([]));
+    expected["extension_lines"] = json!([[[100.0, 36.0], [100.0, 39.25]], [[200.0, 36.0], [200.0, 39.25]]]);
+    assert_eq!(shaded["layout"], expected);
+    // Restoring the edges covers both extensions again. No other part of the layout moves.
+    for style in ["shaded_visible", "shaded_visible_hidden", "visible"] {
+        edit_view(&mut s, cut, json!({"visual_style": style}));
+        let edged = run(&mut s, "drawing.dimension.inspect", json!({"dimension": dimension["dimension"]}));
+        assert_eq!(edged["layout"], read["layout"], "{style}");
+    }
+    // An unsupported aligned section still has no layout.
     s.edit_drawing(EDIT, |d| {
         let at = d.dimensions.iter().position(|r| r.id == id).unwrap();
         Arc::make_mut(&mut d.dimensions[at]).view = aligned;
