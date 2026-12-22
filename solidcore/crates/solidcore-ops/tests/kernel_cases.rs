@@ -90,8 +90,8 @@ use solidcore_ops::extend::{extend_sheet_measured, Continuation, Measure};
 use solidcore_ops::split::{split_faces, Tool};
 use solidcore_ops::stitch::{merge_faces, stitch};
 use solidcore_ops::sweep::{
-    extrude, loft, revolve, screw_sweep, sweep_placed, sweep_stations, Affine, Curve, DraftCorner,
-    Ends, SweepFrame,
+    extrude, loft_with, revolve, screw_sweep, sweep_placed, sweep_stations, Affine, Curve,
+    DraftCorner, Ends, LoftOptions, SweepFrame,
 };
 use solidcore_ops::untrim::{untrim_face, Holes};
 use solidcore_ops::{make_sphere, offset, session, Body, FailureCode, Order};
@@ -108,6 +108,7 @@ const PORTED: &[&str] = &[
     "tagged",
     "transform",
     "make_sphere",
+    "sheet_from_net",
     "shell",
     "offset_faces",
     "offset_sheet",
@@ -604,6 +605,26 @@ fn call_with_copy(
             let r = out.body.transform(&matrix);
             in_place(out, r)
         }
+        "sheet_from_net" => {
+            let degree: [usize; 2] =
+                serde_json::from_value(p["degree"].clone()).map_err(|_| bad("degree"))?;
+            let knots: Option<[Vec<f64>; 2]> =
+                serde_json::from_value(p["knots"].clone()).map_err(|_| bad("knots"))?;
+            let points: Vec<Vec<[f64; 3]>> =
+                serde_json::from_value(p["points"].clone()).map_err(|_| bad("points"))?;
+            let weights: Option<Vec<Vec<f64>>> =
+                serde_json::from_value(p["weights"].clone()).map_err(|_| bad("weights"))?;
+            // as SMLib's wrapper takes it: the record as a body, in the kernel's own order
+            match solidcore_ops::net_sheet::sheet_from_net(
+                degree,
+                knots,
+                &points,
+                weights.as_deref(),
+            ) {
+                Ok((record, _)) => made(Body::from_record(&record, true).map(|(b, _)| b)),
+                Err(why) => Err(why.to_string()),
+            }
+        }
         "make_sphere" => {
             let center = f64s::<3>(&p["center"]).ok_or_else(|| bad("center"))?;
             let radius = p["radius"].as_f64().ok_or_else(|| bad("radius"))?;
@@ -988,7 +1009,12 @@ fn call_with_copy(
                 .and_then(|d| u32::try_from(d).ok())
                 .ok_or_else(|| bad("degree"))?;
             let cap = p["cap"].as_bool().ok_or_else(|| bad("cap"))?;
-            made(loft(&sections, degree, cap))
+            // As recorded: a loft of an older design is spaced as it was then.
+            let options = LoftOptions {
+                homogeneous_spacing: p["homogeneous_spacing"].as_bool().unwrap_or(false),
+                ..LoftOptions::default()
+            };
+            made(loft_with(&sections, degree, cap, options))
         }
         "extrude" => {
             let curves = profile(&p["profile"]).ok_or_else(|| bad("profile"))?;

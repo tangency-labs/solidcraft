@@ -59,7 +59,7 @@ use crate::error::{ignore_status, ignored, EntityRef, Failure};
 use crate::geom::extent3d::Extent3d;
 use crate::geom::global_solver::SolverOperation;
 use crate::geom::object::NotifyOperation;
-use crate::geom::tol::{update_object_tolerance, zone_tol3d, TopologyToUpdate};
+use crate::geom::tol::{update_object_tolerance, within_contact_tol, zone_tol3d, TopologyToUpdate};
 use crate::geom::tree::{NodeGeomType, Tree};
 use crate::kernel::Kernel;
 use crate::math::det;
@@ -442,7 +442,9 @@ pub struct SplitEdges {
 }
 
 /// Not upstream: whether an edge of the body runs from `v`, or from a vertex standing on it,
-/// to `other` or a vertex standing on it, the edge longer than its own tolerance. `gap` is the
+/// to `other` or a vertex standing on it, the edge as long as its own tolerance or longer; or two edges
+/// meeting at a vertex between the two, at least one of them that long (#32548).
+/// Between them is no farther from either than they are from each other. `gap` is the
 /// distance from `v` to `other`, and `near` the vertices the stitch found within its tolerance
 /// of `v` with their distances from it; a vertex stands on `v` (on `other`) within a quarter of
 /// `gap`. A stitch keeping edge ends ([`Stitch::keep_edge_ends`], the offset executive's) asks
@@ -453,7 +455,13 @@ pub struct SplitEdges {
 /// within the stitch's own tolerance is glued as asked. Glued together, four sides
 /// drafted until the top face is two tolerances wide had a corner across the face glued to the
 /// one on this side, the face's short edges joining their copies as long as the tolerances
-/// added, to rounding (a top face 0.00002 wide).
+/// added, to rounding (a top face 0.00002 wide). A square top's opposite corners are two edges
+/// apart: with its sides past the tolerance and its diagonal within the two corners' added,
+/// they were glued and the sides left open. Where one of the two edges is within its
+/// tolerance, its ends are one vertex and the other edge still parts that one from the third
+/// corner. An edge as long as its tolerance, to rounding ([`within_contact_tol`]), counts as
+/// longer: the offset has already dropped a face whose sides are under it, and one that came
+/// this far has four sides that rounding alone would read differently.
 ///
 /// # Errors
 ///
@@ -474,6 +482,7 @@ fn edge_joins(
     );
     for a in ends {
         let here = vertex::point(b, a)?;
+        let size = here.max_dimension().max(there.max_dimension());
         for e in vertex::edges(b, a, None)? {
             let Some(c) = edge::other_vertex(b, e, Some(a))? else {
                 continue;
@@ -482,8 +491,33 @@ fn edge_joins(
                 continue;
             }
             let p = vertex::point(b, c)?;
-            if p.distance(there) < stands && here.distance(p) > edge::tolerance(b, e)? {
-                return Ok(true);
+            let step = here.distance(p);
+            let parts = within_contact_tol(edge::tolerance(b, e)?, step, size);
+            if p.distance(there) < stands {
+                if parts {
+                    return Ok(true);
+                }
+                continue;
+            }
+            // the second edge of two, from a vertex between `v` and `other`
+            if !within_contact_tol(step, gap, size) {
+                continue;
+            }
+            for next in vertex::edges(b, c, None)? {
+                let Some(d) = edge::other_vertex(b, next, Some(c))? else {
+                    continue;
+                };
+                if next == e || d == c {
+                    continue;
+                }
+                let q = vertex::point(b, d)?;
+                let step = p.distance(q);
+                if q.distance(there) < stands
+                    && within_contact_tol(step, gap, size)
+                    && (parts || within_contact_tol(edge::tolerance(b, next)?, step, size))
+                {
+                    return Ok(true);
+                }
             }
         }
     }
@@ -534,6 +568,42 @@ impl Stitch<'_> {
         k.context.set_doing_boolean(old_doing_boolean);
         b.set_editing_enabled(old_editing);
         r.map(|()| out)
+    }
+
+    /// Not upstream: the infinite region of a B-rep that is the one closed solid whose
+    /// maker named a face use on its outside ([`Stitch::outside`]), read off that face use
+    /// instead of found by a ray. It is the region of the face use's shell where:
+    /// - every shell of the B-rep is a closed face-use shell (the caller has seen two
+    ///   regions and no lamina edge): one closed shell, whose two sides bound the two
+    ///   regions, the inside bounded and the outside the infinite one;
+    /// - the face use is still in the B-rep, in one of the two regions;
+    /// - that region is already the infinite one: the glue that closed the shell made it so
+    ///   from the same face use ([`InfiniteHalf::Of`]), and nothing since has moved it.
+    ///
+    /// `None` otherwise, and the stitch's end searches as upstream's does.
+    fn known_outside_region(&self, b: &Brep) -> Result<Option<RegionId>> {
+        let Some(outside) = self.outside else {
+            return Ok(None);
+        };
+        if !every_shell_closed(b)? {
+            return Ok(None);
+        }
+        let region = b
+            .faceuse(outside)
+            .ok()
+            .and_then(|faceuse| faceuse.shell)
+            .and_then(|shell| b.shell(shell).ok())
+            .and_then(|shell| shell.region);
+        let Some(region) = region else {
+            return Ok(None);
+        };
+        let regions = bp1::regions(b, None)?;
+        Ok(
+            (regions.len() == 2
+                && regions.contains(&region)
+                && b.infinite_region() == Some(region))
+            .then_some(region),
+        )
     }
 
     #[allow(clippy::too_many_lines)] // one upstream routine
@@ -1092,14 +1162,28 @@ impl Stitch<'_> {
             };
             let old = b.editing_enabled();
             b.set_editing_enabled(false);
-            let r = find_and_set_infinite_region_with_identity(
-                k,
-                b,
-                self.query_identity,
-                None,
-                void_setting,
-                None,
-            );
+            // (not upstream) one closed solid whose maker named a face use on its outside
+            // (`outside`): the region that face use bounds is the infinite one, and no ray
+            // is fired to find it again
+            let known = if regions == 2 && out.lamina_edges == 0 {
+                self.known_outside_region(b)
+            } else {
+                Ok(None)
+            };
+            let r = known.and_then(|known| match known {
+                Some(region) => {
+                    bp1::reset_infinite_region(k, b, Some(region), void_setting)?;
+                    seam_trims(k, b)
+                }
+                None => find_and_set_infinite_region_with_identity(
+                    k,
+                    b,
+                    self.query_identity,
+                    None,
+                    void_setting,
+                    None,
+                ),
+            });
             b.set_editing_enabled(old);
             r?;
         }
@@ -2144,6 +2228,52 @@ fn find_and_set_infinite_region_with_identity(
         void_setting,
         brep_bbox,
     )
+}
+
+/// Not upstream: the UV trims of the seam edges of `b` (an edge two of whose edge uses,
+/// one of each mated pair, lie on one face), each made where it is missing, as the ray
+/// search for the infinite region makes them when it asks each edge whether it is a seam
+/// (`SmEdge::IsSeam`, which evaluates both uses' trims). A stitch, or the maker of a whole
+/// sphere or torus, that takes its infinite region from a known outside face use fires no
+/// such search, and its seams keep the trims it would have left: a Boolean takes an
+/// operand face's exact trims over whole (tangency-labs/solidcore#488), and a seam check
+/// reads them. A trim that cannot be made stays missing, as the search's own failure
+/// leaves it.
+pub(crate) fn seam_trims(k: &mut Kernel, b: &mut Brep) -> Result<()> {
+    for e in bp1::edges(b, None)? {
+        // (every other edge use, one of each mated pair, as `IsSeam` counts them)
+        let uses: Vec<_> = edge::edgeuses(b, e, None, None)?
+            .into_iter()
+            .step_by(2)
+            .collect();
+        let mut faces = Vec::new();
+        for &eu in &uses {
+            faces.push(crate::topology::edgeuse::p1::face(b, eu)?);
+        }
+        for (i, &eu) in uses.iter().enumerate() {
+            let face = faces.get(i).copied().flatten();
+            let seam = face.is_some()
+                && faces
+                    .iter()
+                    .enumerate()
+                    .any(|(j, other)| j != i && *other == face);
+            if !seam {
+                continue;
+            }
+            let made = crate::topology::edgeuse::p3::get_or_create_uv_trim_curve(
+                k, b, eu, false, false, true,
+            );
+            match made {
+                Ok(fetch) => match fetch.status {
+                    Err(e) if !e.is_failed_routine() => return Err(e),
+                    _ => {}
+                },
+                Err(e) if !e.is_failed_routine() => return Err(e),
+                Err(_) => {}
+            }
+        }
+    }
+    Ok(())
 }
 
 /// `SmFace::IsLamina` (unit `topology.face_p3`).
