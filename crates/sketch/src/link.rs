@@ -3298,6 +3298,12 @@ impl Sketch {
             }
         }
         for group in &mut self.groups {
+            if group.is_open()
+                && let Some(sg) = solved.groups.iter().find(|g| g.id == group.id && g.is_open())
+            {
+                group.curves.clone_from(&sg.curves);
+                group.open.clone_from(&sg.open);
+            }
             if !group.is_open()
                 && group.texts.iter().any(|t| changed_links.contains(&t.link))
                 && let Some(sg) = solved.groups.iter().find(|g| g.id == group.id && !g.is_open())

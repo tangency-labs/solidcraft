@@ -5687,6 +5687,7 @@ fn feature_json(f: &Feature, steps: &ImportDigests) -> String {
 /// upgraded topology, refreshed links) stays out of the stored sketch. A `solved` that does not
 /// match `stored` entity for entity is not adopted.
 fn adopt_solution(stored: &mut solidcraft_sketch::Sketch, solved: &solidcraft_sketch::Sketch) -> bool {
+    // Drawn 3D wires are adopted independently, even when planar entities cannot be paired.
     adopt_wires(stored, solved);
     if stored.patterns != solved.patterns {
         // Rebuild authored copies without storing topology derived from links or offsets.
@@ -5703,16 +5704,29 @@ fn adopt_solution(stored: &mut solidcraft_sketch::Sketch, solved: &solidcraft_sk
         *stored = updated;
         return true;
     }
-    // A text that follows parameters has other words, place or outlines than were stored.
-    if !stored.adopt_texts(solved) {
-        return false;
-    }
-    if stored.points.len() != solved.points.len()
-        || stored.curves.len() != solved.curves.len()
-        || stored.constraints.len() != solved.constraints.len()
-        || stored.constraints.iter().zip(&solved.constraints).any(|(a, b)| a.id != b.id)
+    // Stage text adoption: an identity mismatch must not partially replace the authored sketch.
+    let text_changed = stored
+        .links
+        .iter()
+        .any(|l| matches!(l.source, solidcraft_sketch::LinkSource::Text { .. }) && solved.link(&l.id).is_some_and(|d| d.source != l.source));
+    let mut staged = text_changed.then(|| stored.clone());
+    if let Some(next) = &mut staged
+        && !next.adopt_texts(solved)
     {
         return false;
+    }
+    let candidate = staged.as_ref().unwrap_or(stored);
+    if candidate.points.len() != solved.points.len()
+        || candidate.curves.len() != solved.curves.len()
+        || candidate.constraints.len() != solved.constraints.len()
+        || candidate.points.iter().zip(&solved.points).any(|(a, b)| a.id != b.id)
+        || candidate.curves.iter().zip(&solved.curves).any(|(a, b)| a.id != b.id)
+        || candidate.constraints.iter().zip(&solved.constraints).any(|(a, b)| a.id != b.id)
+    {
+        return false;
+    }
+    if let Some(next) = staged {
+        *stored = next;
     }
     for (p, q) in stored.points.iter_mut().zip(&solved.points) {
         p.pos = q.pos;

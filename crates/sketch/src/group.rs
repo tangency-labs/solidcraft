@@ -1159,7 +1159,9 @@ impl Sketch {
         // only because the group existed.
         let members = self.group_members(&ids, Some(id))?;
         let name = name.map(group_name).transpose()?;
-        self.sync_group_texts();
+        if !self.sync_group_texts() {
+            return Err(SketchError::Invalid("group text pose or size would be out of range".into()));
+        }
         self.rescale_held(index);
         let mut group = self.groups.get(index).cloned().ok_or_else(|| SketchError::Unknown(id.into()))?;
         let old_held = group.held.clone();
@@ -1196,7 +1198,9 @@ impl Sketch {
     /// members and what became of the held constraints.
     pub fn ungroup(&mut self, id: &str) -> Result<(Vec<String>, Released)> {
         let index = self.groups.iter().position(|b| b.id == id).ok_or_else(|| SketchError::Unknown(id.into()))?;
-        self.sync_group_texts();
+        if !self.sync_group_texts() {
+            return Err(SketchError::Invalid("group text pose or size would be out of range".into()));
+        }
         self.rescale_held(index);
         let group = self.groups.remove(index);
         let released = self.release(&group.held);
@@ -1223,7 +1227,9 @@ impl Sketch {
             self.close_group(other)?;
         }
         let index = self.groups.iter().position(|b| b.id == id).ok_or_else(|| SketchError::Unknown(id.into()))?;
-        self.sync_group_texts();
+        if !self.sync_group_texts() {
+            return Err(SketchError::Invalid("group text pose or size would be out of range".into()));
+        }
         self.rescale_held(index);
         let b = self.groups.get(index).cloned().ok_or_else(|| SketchError::Unknown(id.into()))?;
         let held: HashSet<&str> = b.held.iter().map(String::as_str).collect();
