@@ -20,7 +20,7 @@ use std::io::Cursor;
 
 use serde_json::{Value, json};
 use solidcraft_doc::Document;
-use solidcraft_io::{DesignContainerReader, Format};
+use solidcraft_io::{DesignContainerReader, Format, StepAssemblyRoot};
 
 use super::CommandSpec;
 use super::print_face;
@@ -98,6 +98,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "silkscreen?: bool (default true: the silk shapes and text); ",
             "holes?: none|mounting|pads|all (default mounting: the board's mounting holes, every unplated hole and each hole of a MountingHole footprint; pads adds the plated holes of through-hole pads, all adds vias; a hole left out is solid board and closed copper, and a hole that reaches the board's edge or a cutout is always kept); ",
             "color?: \"#rrggbb\" or [r, g, b] (board substrate colour); ",
+            "solder_mask?: none|mesh (front and back solder mask with openings over pads; default none); ",
             "component_bodies?: mesh|solid (STEP component models; default mesh; solid keeps them as exact bodies, and VRML stays mesh); ",
             "representation?: mesh|brep (the board itself; default brep: a solid whose faces can be picked); ",
             "read_only?: bool (a design: saving to its own file is refused, file.save_as keeps the changes elsewhere; read_only: true sets a clean already-open tab read-only when reused, or opens a separate tab if it has unsaved edits); ",
@@ -260,7 +261,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo()
         .contract(&EXPORT_STEP_CONTRACT)
         .output(crate::schema::output_schema_for::<crate::schema::file::ExportResult>)
-        .params("path; bodies?: [names] (default: every body; a design with components then exports as a STEP assembly); visible_only?: bool (default false: true writes only the bodies the view shows, leaving hidden bodies out, and a design with components exports flat when a body is hidden, unless structure is products; refused with bodies, and when no body is visible); structure?: products (one product per placed body under one assembly, without face names, PMI or instance_suffix: false); face_names?: {body: {persistent_face_name: export_name}}; persistent_face_names?: bool (default false; true: every face not in face_names is named by its persistent name, the one model.faces lists); named_selections?: bool (default false; true: use saved face-only selections as names and write a flat STEP file, refusing missing faces or conflicting names); for other named-face exports, a design with components and several bodies lists the placed bodies for flat export; stamp?: bool (default false: the header as before; true: the design's provenance stamp as extra FILE_DESCRIPTION strings, solidcraft:design-hash=<hex> and the like, for file.verify_export, and stamp in the reply); instance_suffix?: bool (default true: keep :1, :2 occurrence index suffixes in STEP assembly exports; false: omit the :n suffix to preserve clean base names) → {path, bytes, format, warnings?, skipped?}: STEP, whatever the path's extension"),
+        .params("path; bodies?: [names] (default: every body; a design with components then exports as a STEP assembly); visible_only?: bool (default false: true writes only the bodies the view shows, leaving hidden bodies out, and a design with components exports flat when a body is hidden, unless structure is products; refused with bodies, and when no body is visible); structure?: products (one product per placed body under one assembly, without instance_suffix: false) or component (use the sole top-level occurrence as the root, with no root bodies, translation, rotation, bodies selection or body hidden under visible_only); both omit face names, named selections and PMI; face_names?: {body: {persistent_face_name: export_name}}; persistent_face_names?: bool (default false; true: every face not in face_names is named by its persistent name, the one model.faces lists); named_selections?: bool (default false; true: use saved face-only selections as names and write a flat STEP file, refusing missing faces or conflicting names); for other named-face exports, a design with components and several bodies lists the placed bodies for flat export; stamp?: bool (default false: the header as before; true: the design's provenance stamp as extra FILE_DESCRIPTION strings, solidcraft:design-hash=<hex> and the like, for file.verify_export, and stamp in the reply); instance_suffix?: bool (default true: keep :1, :2 occurrence index suffixes in STEP assembly exports; false: omit the :n suffix to preserve clean base names) → {path, bytes, format, warnings?, skipped?}: STEP, whatever the path's extension"),
     CommandSpec::new("file.stl_to_step", "Convert STL to STEP", crate::checked!("file.stl_to_step", stl_to_step))
         .any_part()
         .icon("export")
@@ -1807,6 +1808,10 @@ pub(super) fn kicad_options(p: &Value, cmd: &str) -> Result<solidcraft_io::Kicad
             }
         };
     }
+    if let Some(v) = p.get("solder_mask").filter(|v| !v.is_null()) {
+        let refused = || bad(cmd, "`solder_mask` must be \"none\" or \"mesh\"");
+        options.solder_mask = solidcraft_io::KicadSolderMask::parse(v.as_str().ok_or_else(refused)?).ok_or_else(refused)?;
+    }
     if let Some(v) = p.get("component_bodies").filter(|v| !v.is_null()) {
         let refused = || bad(cmd, "`component_bodies` must be \"mesh\" or \"solid\"");
         options.component_bodies = solidcraft_io::KicadComponentBodies::parse(v.as_str().ok_or_else(refused)?).ok_or_else(refused)?;
@@ -1864,6 +1869,7 @@ fn kicad_options_record(options: &solidcraft_io::KicadOptions) -> Value {
     let mut record = json!({
         "components": options.components,
         "copper": options.copper.as_str(),
+        "solder_mask": options.solder_mask.as_str(),
         "silkscreen": options.silkscreen,
         "holes": options.holes.as_str(),
         "component_bodies": options.component_bodies.as_str(),
@@ -4534,6 +4540,7 @@ fn rolled_back_feature_needs_body_names(f: &solidcraft_doc::Feature) -> bool {
         | FeatureKind::Loft { operation: Operation::NewBody, .. }
         | FeatureKind::Sweep { operation: Operation::NewBody, .. }
         | FeatureKind::Pipe { operation: Operation::NewBody, .. }
+        | FeatureKind::SolidSweep { operation: Operation::NewBody, .. }
         | FeatureKind::CableBody { .. }
         | FeatureKind::Coil { operation: Operation::NewBody, .. }
         | FeatureKind::BoundaryFill { operation: Operation::NewBody, .. }
@@ -5002,6 +5009,20 @@ fn stamp_step(s: &Session, cmd: &str, bytes: Vec<u8>) -> Result<(Vec<u8>, Option
     Ok((stamped.into_bytes(), Some(super::export_stamp::report(&stamp, None))))
 }
 
+fn export_step_assembly(s: &Session, cmd: &str, path: &str, stamp: bool, root: StepAssemblyRoot, instance_suffix: bool) -> Result<Value> {
+    let name = std::path::Path::new(path).file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| s.doc.name.clone());
+    let proof_notes = prove_for_export(s, &[])?;
+    let options = solidcraft_io::StepAssemblyOptions { instance_suffix };
+    let painted = solidcraft_profile::scope("export", "painted", || s.doc.painted(&s.model.state()));
+    let (bytes, mut warnings) =
+        solidcraft_profile::scope("export", "write", || solidcraft_io::step_assembly_from(&s.doc, &painted, &name, root, options))?;
+    if s.moved_uncaptured() {
+        warnings.push("a moved component is written where it was before the move: component.capture_position keeps the move".into());
+    }
+    let (bytes, stamped) = if stamp { stamp_step(s, cmd, bytes)? } else { (bytes, None) };
+    write_export_reply(path, Format::Step, &bytes, warnings, proof_notes, stamped)
+}
+
 /// [`export_to`]; a STEP file with `stamp` carries the design's provenance stamp in its header.
 #[allow(clippy::too_many_arguments)]
 fn export_to_stamped(
@@ -5026,6 +5047,10 @@ fn export_to_stamped(
     if written_by_cadmpeg(format) {
         return export_cadmpeg(s, cmd, path, bodies, quality, format, CadmpegChoices::default());
     }
+    // A design with components exports as a STEP assembly; otherwise bodies as placed.
+    if format == Format::Step && !s.doc.occurrences.is_empty() && bodies.is_empty() {
+        return export_step_assembly(s, cmd, path, stamp, StepAssemblyRoot::Design, instance_suffix);
+    }
     let name = std::path::Path::new(path).file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| s.doc.name.clone());
     // What meshing the bodies reported (STL and 3MF): each face the mesh path left short of the
     // smallest angle or the chord tolerance, as the reply's warnings.
@@ -5033,7 +5058,6 @@ fn export_to_stamped(
     // With Certify Geometry on, the blends are proved before the file is written ([`prove_for_export`]);
     // off, the bodies are written as built.
     let proof_notes = if format == Format::Step { prove_for_export(s, bodies)? } else { Vec::new() };
-    // A design with components exports as a STEP assembly; otherwise bodies as placed.
     let bytes = if format == Format::Design {
         check_plugin_data_destination(s, path, false)?;
         warnings.extend(s.doc.plugin_data.summary_warning());
@@ -5041,16 +5065,6 @@ fn export_to_stamped(
             return Err(bad(cmd, "design JSON exports the complete document; omit bodies"));
         }
         solidcraft_io::write_design(&s.design()).map_err(|e| EngineError::Other(format!("{path}: {e}")))?
-    } else if format == Format::Step && !s.doc.occurrences.is_empty() && bodies.is_empty() {
-        let bytes;
-        let painted = solidcraft_profile::scope("export", "painted", || s.doc.painted(&s.model.state()));
-        (bytes, warnings) = solidcraft_profile::scope("export", "write", || {
-            solidcraft_io::step_assembly_with_options(&s.doc, &painted, &name, solidcraft_io::StepAssemblyOptions { instance_suffix })
-        })?;
-        if s.moved_uncaptured() {
-            warnings.push("a moved component is written where it was before the move: component.capture_position keeps the move".into());
-        }
-        bytes
     } else {
         // Bodies carry the colour they are shown in (appearance, material or imported), and the
         // file the design's properties where the format has a place for them.
@@ -5710,7 +5724,25 @@ fn export_step(s: &mut Session, p: &Value) -> Result<Value> {
     let products = match p.get("structure") {
         None | Some(Value::Null) => false,
         Some(Value::String(v)) if v == "products" => true,
-        Some(v) => return Err(bad(cmd, format!("`structure` must be products, not {v}"))),
+        Some(Value::String(v)) if v == "component" => {
+            // The component's whole tree is written, so a hidden body would be written too: the
+            // file cannot leave it out and keep the tree (#26619).
+            if !bodies.is_empty() && visible_only(p, cmd)? {
+                return Err(bad(
+                    cmd,
+                    "`structure: component` writes every body of the component, and a body is hidden: show it, or leave out `visible_only` or `structure`",
+                ));
+            }
+            if !bodies.is_empty() || pmi || persistent || selections || !names.is_empty() {
+                return Err(bad(
+                    cmd,
+                    "`structure: component` cannot be combined with `bodies`, `pmi`, `face_names`, `persistent_face_names` or `named_selections`",
+                ));
+            }
+            let instance_suffix = step_instance_suffix(p, cmd, Format::Step)?;
+            return export_step_assembly(s, cmd, path, stamp, StepAssemblyRoot::Component, instance_suffix);
+        }
+        Some(v) => return Err(bad(cmd, format!("`structure` must be products or component, not {v}"))),
     };
     if products && (pmi || persistent || selections || !names.is_empty()) {
         return Err(bad(cmd, "`structure: products` cannot be combined with `pmi`, `face_names`, `persistent_face_names` or `named_selections`"));
