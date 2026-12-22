@@ -1492,13 +1492,17 @@ pub struct LinkInfo {
     pub ratio: Option<f64>,
     /// In b's units (`unit`).
     pub offset: f64,
+    /// The expression the offset follows, as typed (over the design's parameters, in b's units),
+    /// when it was given as one: a parameter change moves the offset to what it gives.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset_expr: Option<String>,
     /// b's unit.
     pub unit: ValueUnit,
     /// What the ratio is worked out from, for a gear, a rack and pinion, a screw or a cam.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "CouplingShape")]
     pub coupling: Option<Coupling>,
-    /// Why the coupling can't be worked out now.
+    /// Why the coupling, or the offset's expression, can't be worked out now.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     /// A cam's follower travel: `null` when its table is not whole (a hand-edited file). Only for
@@ -3292,8 +3296,8 @@ pub struct MotionLinkParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "FiniteNumber")]
     pub ratio: Option<f64>,
-    /// The offset in b's units (degrees for an angle, mm for a distance), or an expression.
-    /// Default: 0.
+    /// The offset in b's units (degrees for an angle, mm for a distance), or an expression the
+    /// offset then follows when the parameters it names change. Default: 0.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "JointValue")]
     pub offset: Option<JointValue>,
