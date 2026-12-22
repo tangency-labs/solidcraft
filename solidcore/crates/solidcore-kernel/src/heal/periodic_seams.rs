@@ -422,6 +422,40 @@ fn face_seam_problem_dirs(
         prob_v |= vu_v;
     }
 
+    // A merged intersection can end on the opposite sheet from its neighbour
+    // without crossing the seam within either trim (#32499). The seam classifier
+    // then sees no defect. Include discontinuities between consecutive trims;
+    // candidate construction still has to pass every geometric and local check.
+    if !(prob_u && prob_v) {
+        let snap = detect_snap.get_or_insert_with(|| b.clone_sharing_surface_caches());
+        if let Some(fu) = fp2::upward_faceuse(snap, f)? {
+            for lu in snap.faceuse(fu)?.loopuses.clone() {
+                if matches!(
+                    snap.loopuse(lu)?.start,
+                    crate::topology::LoopuseStart::Vertexuse(_)
+                ) {
+                    continue;
+                }
+                let eus = eu1::loopuse_edgeuses(snap, lu)?;
+                let mut ends = Vec::new();
+                for eu in eus {
+                    let uv = crate::topology::trimming_tools::edge_uv_extremes(k, snap, eu)?;
+                    ends.push(uv);
+                }
+                for (previous, current) in ends
+                    .iter()
+                    .zip(ends.iter().cycle().skip(1))
+                    .take(ends.len())
+                {
+                    prob_u |= surface.is_periodic(k, &domain, SurfParamType::U)?
+                        && (previous.end.x - current.start.x).abs() > domain.x_length() * 0.5;
+                    prob_v |= surface.is_periodic(k, &domain, SurfParamType::V)?
+                        && (previous.end.y - current.start.y).abs() > domain.y_length() * 0.5;
+                }
+            }
+        }
+    }
+
     Ok(sp_opt(prob_u, prob_v))
 }
 
