@@ -1871,6 +1871,7 @@ struct LinkRead {
 }
 
 /// What a read of a linked design keeps of its images, without their pictures.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct SourceImages {
     /// Each image's id in the design, with a digest of its picture.
     pictures: Vec<(ObjectId, u64)>,
@@ -2128,9 +2129,14 @@ fn remember_images(
     let key = LinkReadKey { file: absolute(file), configuration, step_names: step_names.map(str::to_string), step_mode };
     let pictures = images.images.iter().map(|image| (image.canvas.id, picture_digest(&image.canvas))).collect();
     let images = std::sync::Arc::new(SourceImages { pictures, unplaced: images.unplaced.clone(), on_faces: images_on_faces(&images.images) });
-    let Ok(mut reads) = reads_cache().lock() else { return };
-    if let Some(read) = reads.peek_mut(&key).filter(|read| read.bytes == bytes) {
+    let read = reads_cache().lock().ok().and_then(|mut reads| {
+        let read = reads.peek_mut(&key).filter(|read| read.bytes == bytes)?;
         read.images = Some(images);
+        Some(read.clone())
+    });
+    // Kept on disk too: after a restart, other pictures on the same bodies are still told apart.
+    if let Some(read) = read {
+        link_reads_cache::store(&key, &read);
     }
 }
 
@@ -5920,8 +5926,8 @@ fn update_links(s: &mut Session, p: &Value) -> Result<Value> {
             )
         }) {
             // The same bodies may carry other pictures: then the design is read again for them.
-            // Disk-restored `READS` entries do not persist `SourceImages`, so skip the cached hit
-            // when this link already carries canvases and `images` is unavailable.
+            // A read kept without its images (its last write to disk failed) is not taken for a
+            // link that brought some.
             let images = remembered_images(file, selected_configuration(link), link.step_names.as_deref(), *step_mode, *bytes_hash);
             let need_images = link.canvases.as_ref().is_some_and(|brought| !brought.is_empty());
             if images.as_ref().map_or(!need_images, |images| images.same_pictures(&s.doc, *comp, link)) {

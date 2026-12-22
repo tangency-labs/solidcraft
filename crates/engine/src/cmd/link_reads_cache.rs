@@ -1,7 +1,8 @@
 //! Persistent on-disk `READS` cache for `component.update_links`.
 //!
 //! Stores evaluated link-read metadata (`LinkRead`: warnings, repair notes, inherited body
-//! properties, design metadata, body names, and content digests) outside design files under
+//! properties, design metadata, body names, content digests, and which images the design has, with
+//! digests of their pictures) outside design files under
 //! [`crate::recovery::cache_dir()`], keyed by canonical read parameters, byte/face/mesh digests,
 //! app version, source commit (`solidcraft_io::source_commit_set()`), and
 //! [`solidcraft_io::import_store_identity()`] (evaluation source + kernel + platform).
@@ -22,11 +23,11 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use solidcraft_doc::Metadata;
 
-use super::{LinkRead, LinkReadKey, READS_SIZE, SourceProperties, StepImportMode};
+use super::{LinkRead, LinkReadKey, READS_SIZE, SourceImages, SourceProperties, StepImportMode};
 
 #[cfg(not(test))]
 const CACHE_SUBDIR: &str = "link-reads";
-const DISK_FORMAT_VERSION: u32 = 2;
+const DISK_FORMAT_VERSION: u32 = 3;
 const MAX_ENTRY_BYTES: usize = 4 * 1024 * 1024;
 const MAX_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
 const PRUNE_CHECK_EVERY: usize = 32;
@@ -134,6 +135,7 @@ struct DiskReadPayload {
     properties: Vec<SourceProperties>,
     metadata: Metadata,
     body_names: Vec<String>,
+    images: Option<SourceImages>,
 }
 
 #[derive(Serialize)]
@@ -221,7 +223,7 @@ pub(super) fn load(key: &LinkReadKey, bytes: u64, step: u64, faces: u64, meshes:
         metadata: payload.metadata,
         meshes: payload.meshes,
         body_names: payload.body_names,
-        images: None,
+        images: payload.images.map(std::sync::Arc::new),
     })
 }
 
@@ -259,6 +261,7 @@ pub(super) fn store(key: &LinkReadKey, read: &LinkRead) {
         properties: read.properties.clone(),
         metadata: read.metadata.clone(),
         body_names: read.body_names.clone(),
+        images: read.images.as_deref().cloned(),
     };
     let Ok(packed) = serde_json::to_vec(&payload) else {
         return;

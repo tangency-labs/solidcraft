@@ -1882,6 +1882,55 @@ fn disk_reads_repairs_inherited_shifted_materials_and_metadata_cold() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The images a design gains or changes on the same bodies are taken by Update Links after a
+/// restart too: the read kept on disk, made when another design read the file, says which pictures
+/// the design has. With the same pictures it still spares the design's evaluation.
+#[test]
+fn disk_reads_tell_a_gained_or_changed_picture_on_the_same_bodies() {
+    let _reads_guard = super::READS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = scratch("disk-pictures");
+    let _disk_guard = super::link_reads_cache::DiskCacheTestGuard::new(dir.join("disk-reads-cache"));
+    let png = |w: u32, h: u32| {
+        let mut b = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        b.extend(w.to_be_bytes());
+        b.extend(h.to_be_bytes());
+        b.extend([8, 6, 0, 0, 0, 0, 0, 0, 0]);
+        crate::tests::image_file(&b)
+    };
+    let file = dir.join("board.sc");
+    let save_board = |picture: Option<String>| {
+        let mut board = Session::default();
+        run(&mut board, "solid.box", json!({"length": 40, "width": 20, "height": 5, "name": "Board"}));
+        if let Some(picture) = picture {
+            run(&mut board, "canvas.decal", json!({"path": picture, "face": [20, 10, 5], "width": 10, "name": "Top"}));
+        }
+        run(&mut board, "file.save", json!({"path": file}));
+    };
+    let restart = || {
+        super::reads_cache().lock().unwrap_or_else(|e| e.into_inner()).clear();
+        super::clear_file_digests();
+    };
+    save_board(None);
+    let mut s = Session::default();
+    run(&mut s, "component.insert_design", json!({"path": file}));
+    assert!(s.doc.canvases.is_empty());
+    for (case, w) in [("gained", 20), ("changed", 30)] {
+        save_board(Some(png(w, 10)));
+        // Another design reads the file, so this one finds a read of the same bodies on disk.
+        run(&mut Session::default(), "component.insert_design", json!({"path": file}));
+        restart();
+        let updated = run(&mut s, "component.update_links", json!({}));
+        assert_eq!(updated["updated"].as_array().map(Vec::len), Some(1), "{case}: {updated}");
+        assert_eq!(s.doc.canvases.iter().map(|c| c.pixels).collect::<Vec<_>>(), [[w, 10]], "{case}");
+    }
+    restart();
+    super::EVALUATED.with(|n| n.replace(0));
+    let again = run(&mut s, "component.update_links", json!({}));
+    assert_eq!(again["updated"], json!([]), "{again}");
+    assert_eq!(super::EVALUATED.with(Cell::get), 0, "the read kept on disk is used for a link with an image");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Named cold-open benchmark: 300 unique filleted leaf `.sc` parts (> old `READS_SIZE = 256`)
 /// saved with embedded bodies in a master assembly, opened cold with empty in-memory `READS` and
 /// `DIGESTS` (warm disk `READS`), followed by `component.update_links {}`.
