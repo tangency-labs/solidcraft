@@ -32,6 +32,8 @@ pub enum Column {
     Suppress(u64),
     /// A joint's suppression (by joint id).
     SuppressJoint(u64),
+    /// A placement in this assembly, independent of other copies of its component.
+    SuppressOccurrence(u64),
     /// A body's physical material (library name, or Default to clear).
     Material(String),
     /// A body's appearance (library name, serialized Look, or empty to clear).
@@ -69,6 +71,9 @@ pub struct ConfigTable {
     pub row_identities: std::sync::Arc<BTreeMap<u64, u64>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active: Option<String>,
+    /// Applied state, independent of edits to the row until the next activation.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub suppressed_occurrences: BTreeSet<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rules: Vec<ConfigRule>,
 }
@@ -374,8 +379,11 @@ impl Document {
                 }
             }),
             Column::Suppress(id) => self.feature(*id).map(|f| f.suppressed.to_string()),
+            Column::SuppressOccurrence(id) => {
+                self.occurrences.iter().find(|o| o.id == *id).map(|_| self.configs.suppressed_occurrences.contains(id).to_string())
+            }
             Column::SuppressJoint(id) => self.joint(*id).map(|j| j.suppressed.to_string()),
-            Column::SuppressWeld(id) => self.welds.iter().any(|w| w.id == *id).then(|| self.suppressed_welds.contains(id).to_string()),
+            Column::SuppressWeld(id) => self.welds.iter().find(|w| w.id == *id).map(|w| w.suppressed.to_string()),
             Column::Material(body) => Some(self.materials.get(body).cloned().unwrap_or_else(|| DEFAULT_MATERIAL.into())),
             Column::Appearance(body) => Some(self.appearances.bodies.get(body).and_then(|look| serde_json::to_string(look).ok()).unwrap_or_default()),
             Column::ComponentAppearance(id) => {
@@ -402,6 +410,7 @@ impl Document {
                     .map_or_else(|| id.to_string(), |f| f.name.clone());
                 format!("suppress:{key}")
             }
+            Column::SuppressOccurrence(id) => format!("suppress_occurrence:{id}"),
             Column::SuppressJoint(id) => {
                 let key = self
                     .joint(*id)
@@ -499,6 +508,16 @@ impl Document {
                     let f = next.feature_mut(*id).ok_or_else(|| DocError::Unknown(format!("configuration `{row}`: feature {id} is gone")))?;
                     f.suppressed = on;
                 }
+                Column::SuppressOccurrence(id) => {
+                    if !next.occurrences.iter().any(|o| o.id == *id) {
+                        return Err(DocError::Unknown(format!("configuration `{row}`: occurrence {id} is gone")));
+                    }
+                    if suppression_cell(v)? {
+                        next.configs.suppressed_occurrences.insert(*id);
+                    } else {
+                        next.configs.suppressed_occurrences.remove(id);
+                    }
+                }
                 Column::SuppressJoint(id) => {
                     let on = suppression_cell(v)?;
                     let j = next.joint_mut(*id).ok_or_else(|| DocError::Unknown(format!("configuration `{row}`: joint {id} is gone")))?;
@@ -506,14 +525,8 @@ impl Document {
                 }
                 Column::SuppressWeld(id) => {
                     let on = suppression_cell(v)?;
-                    if !next.welds.iter().any(|w| w.id == *id) {
-                        return Err(DocError::Unknown(format!("configuration `{row}`: weld {id} is gone")));
-                    }
-                    if on {
-                        next.suppressed_welds.insert(*id);
-                    } else {
-                        next.suppressed_welds.remove(id);
-                    }
+                    let weld = next.welds.iter_mut().find(|w| w.id == *id);
+                    weld.ok_or_else(|| DocError::Unknown(format!("configuration `{row}`: weld {id} is gone")))?.suppressed = on;
                 }
                 Column::Material(body) => match self.material_cell(v)? {
                     Some(material) => {
@@ -833,12 +846,16 @@ impl Document {
                 Some(expected) => self.feature(*id).is_some_and(|f| expected.feature(*id).is_some_and(|exp| f.suppressed == exp.suppressed)),
                 None => suppression_cell(v).is_ok_and(|on| self.feature(*id).is_some_and(|f| f.suppressed == on)),
             },
+            Column::SuppressOccurrence(id) => {
+                self.occurrences.iter().any(|o| o.id == *id)
+                    && suppression_cell(v).is_ok_and(|on| self.configs.suppressed_occurrences.contains(id) == on)
+            }
             Column::SuppressJoint(id) => match expected.as_ref() {
                 Some(expected) => self.joint(*id).is_some_and(|j| expected.joint(*id).is_some_and(|exp| j.suppressed == exp.suppressed)),
                 None => suppression_cell(v).is_ok_and(|on| self.joint(*id).is_some_and(|j| j.suppressed == on)),
             },
             Column::SuppressWeld(id) => {
-                let weld = |d: &Document| d.welds.iter().any(|w| w.id == *id).then(|| d.suppressed_welds.contains(id));
+                let weld = |d: &Document| d.welds.iter().find(|w| w.id == *id).map(|w| w.suppressed);
                 match expected.as_ref() {
                     Some(expected) => weld(self).is_some_and(|on| weld(expected) == Some(on)),
                     None => suppression_cell(v).is_ok_and(|on| weld(self) == Some(on)),
@@ -1121,6 +1138,78 @@ mod tests {
         assert_eq!(d.config_key(&Column::SuppressJoint(10)), "suppress_joint:10");
         assert_eq!(d.config_key(&Column::SuppressJoint(11)), "suppress_joint:11");
         assert_eq!(d.config_key(&Column::SuppressJoint(12)), "suppress_joint:12");
+    }
+
+    /// #33176: a row suppresses one placement and leaves the component's other placement; what
+    /// only suppressed placements reach is not placed either, and a joint on one waits for it; a
+    /// saved value without its column suppresses nothing; and a removed placement takes its column
+    /// and cells with it.
+    #[test]
+    fn suppress_occurrence_column_applies_matches_keys_and_cleans_up() {
+        let mut d = Document::new("OccurrenceConfigs");
+        let frame = d.add_component(Some("Frame"), 0).unwrap();
+        let foot = d.add_component(Some("Foot"), frame).unwrap();
+        let first = d.occurrence_of(frame).unwrap().id;
+        let inner = d.occurrence_of(foot).unwrap().id;
+        let second = d.add_occurrence(frame, 0, crate::IDENTITY).unwrap();
+        let frame = || crate::joints::Snap::Frame { origin: cad_values::Vec3::ZERO, z: cad_values::Vec3::Z, x: None };
+        let mut hold = test_joint(900, "Hold", false);
+        (hold.a, hold.b) = (crate::joints::JointOrigin::new(first, frame()), crate::joints::JointOrigin::new(second, frame()));
+        d.assembly.joints.push(hold);
+        let placed = |d: &Document| d.active_occurrences().map(|o| o.id).collect::<Vec<_>>();
+        assert_eq!(placed(&d), [first, inner, second]);
+        assert_eq!(d.config_key(&Column::SuppressOccurrence(second)), format!("suppress_occurrence:{second}"));
+        assert_eq!(d.config_current(&Column::SuppressOccurrence(second)).as_deref(), Some("false"));
+        assert_eq!(d.config_current(&Column::SuppressOccurrence(second + 100)), None);
+
+        d.configs.columns = vec![Column::SuppressOccurrence(first), Column::SuppressOccurrence(second)];
+        let row =
+            |id: u64, name: &str, cells: [&str; 2]| std::sync::Arc::new(ConfigRow { id, name: name.into(), cells: cells.map(String::from).to_vec() });
+        d.configs.rows = vec![row(1, "Both", ["false", "false"]), row(2, "Second only", ["true", "false"]), row(3, "None", ["true", "true"])];
+        d.apply_configuration("Second only").unwrap();
+        assert!(d.configuration_matches());
+        assert_eq!(d.config_current(&Column::SuppressOccurrence(first)).as_deref(), Some("true"));
+        // The Foot is still placed, through the second Frame, which is where its first placement
+        // placed now runs; the design still has the one through the first Frame.
+        assert_eq!(placed(&d), [inner, second]);
+        assert_eq!((d.first_placed_path(foot), d.first_path(foot)), (vec![second, inner], vec![first, inner]));
+        assert_eq!(d.active_assembly().occurrences.iter().map(|o| o.id).collect::<Vec<_>>(), [inner, second]);
+        // The first Frame and the joint on it are still in the design, for the row that places it
+        // again; the assembly that is solved has neither.
+        assert_eq!((d.occurrences.len(), d.assembly.joints.len()), (3, 1));
+        assert!(d.active_assembly().assembly.joints.is_empty());
+
+        d.apply_configuration("None").unwrap();
+        // Nothing places the Frame now, so nothing places the Foot inside it: no placement
+        // stands in for the first.
+        assert!(placed(&d).is_empty());
+        assert_eq!(d.first_placed_path(foot), [first, inner]);
+        assert!(d.active_assembly().occurrences.is_empty());
+        let back = Document::from_json(&d.to_json()).unwrap();
+        assert!(placed(&back).is_empty() && back.configuration_matches());
+
+        d.apply_configuration("Both").unwrap();
+        assert_eq!(placed(&d), [first, inner, second]);
+        assert_eq!(d.first_placed_path(foot), [first, inner]);
+        assert_eq!(d.active_assembly().assembly.joints.len(), 1);
+        assert!(!d.to_json().contains("suppressed_occurrences"), "nothing suppressed, nothing saved");
+
+        // A value whose column is gone hides nothing: no row could bring the placement back.
+        d.configs.suppressed_occurrences.insert(inner);
+        assert_eq!(placed(&d), [first, inner, second]);
+        d.configs.suppressed_occurrences.clear();
+
+        d.apply_configuration("Second only").unwrap();
+        d.remove_occurrences(&BTreeSet::from([first]));
+        assert_eq!(d.configs.columns, vec![Column::SuppressOccurrence(second)]);
+        assert_eq!(d.configs.rows.iter().map(|row| row.cells.join(",")).collect::<Vec<_>>(), ["false", "false", "true"]);
+        assert!(d.configs.suppressed_occurrences.is_empty());
+        assert_eq!(placed(&d), [inner, second]);
+
+        d.occurrences.retain(|o| o.id != second);
+        let before = d.clone();
+        assert!(d.apply_configuration("Both").is_err());
+        assert_eq!(d, before);
     }
 
     fn test_box(d: &mut Document, name: &str) -> u64 {

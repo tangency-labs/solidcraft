@@ -20,14 +20,6 @@ shows the bead in the theme's error colour, the app's one error red in both them
 The keeping lasts only for the session: nothing new is saved. A weld is built again
 only when its settings or the parts its picks name change.
 
-`weld.suppress {"ids": [...], "suppressed": true}` turns welds off: each keeps its record, number,
-label and symbol, but builds no bead, adds nothing to the model and shows no symbol on it, and
-`weld.status` reports it `suppressed` ("W1 is suppressed"). `"suppressed": false` turns them
-back on, and they build
-again. The welds named change together or not at all, in one undo step; welds already so add
-none. The design saves the suppressed welds as one list, `suppressed_welds`, beside
-the weld records; deleting a weld takes it off the list.
-
 A configuration can suppress welds too: `config.configure {"welds": [id, ...]}` (or
 `config.column {"weld": id}`) adds a column `suppress_weld:W1` (the weld's label when it has one),
 and each row's `true` or `false` turns that weld off or on when the row is activated. Deleting
@@ -84,6 +76,9 @@ groove/area/backing groups and an edge in the other groups. References must
 identify existing exact topology; these are saved references, with no automatic
 reattachment after topology changes in this first step. The `symbol` is a validated `geom::weld::Weld`, built by the panel on every save.
 Butt keeps face, side and process even when penetration `s` is empty.
+A weld on both sides may give its other side a weld of its own in `other_side` (type, groove,
+penetration, face and sizes; ISO 2553:2019 4.4.3 and 5.4.2): each side is built on its own, and
+where the parts cannot take the other side the arrow side is built with a notice saying why.
 
 **Preferences → Design → Weld symbol standard** selects `iso2553_2019_a`
 (default), `iso2553_2019_b` or `aws_a2_4_2020`. JIS, GB and GOST are listed
@@ -214,7 +209,7 @@ carry the same `id`, and `side_count` says how many rows the weld has.
 - `status` and `status_reason` are `null` / empty unless `"with_status": true` or `statuses` is
   given. Then each listed weld is found again on its parts and built on a copy of the design, as
   `weld.status` does, which takes longer: `status` is weld.status's `status` (`built`,
-  `no_longer_fits`, `lost`, `ambiguous`, `failed`, `suppressed`) and `status_reason` its `why`.
+  `no_longer_fits`, `lost`, `ambiguous`, `failed`, `suppressed`, `converted`) and `status_reason` its `why`.
   `statuses: ["built"]` lists only the welds that build. Nothing is saved.
 - `execution_class` is reserved and always `null` / empty: no record holds an execution class.
 - Both sides of a two-sided weld share one set of settings today, so its two sides are equal.
