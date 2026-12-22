@@ -56,7 +56,7 @@ fn a_linear_variable_round_saved_by_0_67_1_is_rebuilt_as_its_cone() {
 /// is 12012.666709110 mm3, 0.69.0's 2.5e-9 over it.
 #[test]
 fn a_shell_open_at_a_variable_round_saved_by_0_69_0_stays() {
-    let closed_form = 12012.666_709_110_48;
+    let closed_form = 12_012.666_709_110_48;
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/shell-open-at-variable-round-0.69.0.sc");
     let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
     run(&mut opened, "doc.open", json!({"path": path}));
