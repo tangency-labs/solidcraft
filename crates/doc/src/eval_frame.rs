@@ -3001,41 +3001,7 @@ pub(super) fn members_at(doc: &Document, st: &ModelState, f: &Feature, bodies: &
             Some(b) => group_member_names(b, &ids, &bases, names),
             None => group_names_with(&|n| st.body(n).is_some_and(|b| b.feature != f.id), st.bodies.len(), &ids, &bases, names),
         };
-        // A later piece of a crossing the joined build cut, with no pin of its own, is named
-        // `<L's name> · <X's name>`, numbered or not: its member is `L>X`, as an ungrouped frame names it.
-        let unnumbered = |x: &str| -> String {
-            match x.rsplit_once(" (") {
-                Some((head, n)) if n.strip_suffix(')').is_some_and(|d| !d.is_empty() && d.chars().all(|c| c.is_ascii_digit())) => head.to_string(),
-                _ => x.to_string(),
-            }
-        };
-        // Member names may hold ` · ` or end in a number of their own, so a name can read as two pieces: then it is
-        // no member's, never the wrong one's.
-        let piece = |body: &str| {
-            let mut found: Option<String> = None;
-            for (l, n) in named.iter().enumerate() {
-                let Some(rest) = body.strip_prefix(n.as_str()).and_then(|r| r.strip_prefix(" · ")) else { continue };
-                let Some(id) = ids.get(l) else { continue };
-                for x in [rest.to_string(), unnumbered(rest)] {
-                    for (k, _) in named.iter().enumerate().filter(|(k, m)| *k != l && **m == x) {
-                        let Some(xid) = ids.get(k) else { continue };
-                        let read = format!("{id}>{xid}");
-                        match &found {
-                            Some(f) if *f != read => return None,
-                            _ => found = Some(read),
-                        }
-                    }
-                }
-            }
-            found
-        };
-        // The piece the build recorded for the body comes first: a name is read only where there is no record.
-        let recorded =
-            |body: &str| st.frame_members.iter().rev().find(|r| r.feature == f.id && r.body == body && r.line.contains('>')).map(|r| r.line.clone());
-        return Ok(bodies
-            .iter()
-            .map(|b| named.iter().position(|n| n == b).and_then(|k| ids.get(k)).cloned().or_else(|| recorded(b)).or_else(|| piece(b)))
-            .collect());
+        return Ok(bodies.iter().map(|b| named.iter().position(|n| n == b).and_then(|k| ids.get(k)).cloned()).collect());
     }
     // The names evaluation gives (`built`): against the bodies of everything but this feature.
     let base = match body_name.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
