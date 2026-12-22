@@ -305,6 +305,15 @@ pub struct ConvertedFace {
     pub now: Option<String>,
     /// Whether it was on a B-spline surface already and is left as it is.
     pub already: bool,
+    /// Always true: the surface is the face's own, written as a B-spline, not a fit of it, so no
+    /// point of the face moved.
+    pub exact: bool,
+    /// The degree along u and v of the surface it is on now; null where its net is too large to
+    /// read.
+    pub degree: Option<Uv<usize>>,
+    /// The spans along u and v of that surface (the knot intervals of non-zero length); null
+    /// where its net is too large to read.
+    pub spans: Option<Uv<usize>>,
     /// The face's exact area before and after, in mm²; null where the kernel gives none.
     pub area_mm2_before: Option<f64>,
     pub area_mm2_after: Option<f64>,

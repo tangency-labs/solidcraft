@@ -28399,7 +28399,10 @@ fn with_named_face_points(doc: &Document, vals: &BTreeMap<String, Value>, state:
         };
         let body = f.kind.face_slot_body(k).or_else(|| f.kind.face_body());
         // Only a thread may find a numbered piece of a round side again as its whole face (#16602).
-        let hit = if let FeatureKind::TransformFace { body, .. } = &f.kind {
+        // A face changed in place (Transform Face, Convert to NURBS) is found only on its own body:
+        // a name another body took over must not move the pick to a point that picks some other
+        // face of the edited body.
+        let hit = if let FeatureKind::TransformFace { body, .. } | FeatureKind::SurfaceConvertToNurbs { body, .. } = &f.kind {
             crate::name_lookup::locate_owned_face(input, body, n, from)
         } else if matches!(f.kind, FeatureKind::SurfaceOffset { .. }) {
             crate::name_lookup::locate_offset_face_on_body(doc, input, body, n, from).map(|(hit, whole_wall)| {
@@ -40700,6 +40703,26 @@ mod named_face_lookup_tests {
         assert!(crate::naming::locate_face(&st, &other, p).is_some());
         doc.feature_mut(id).unwrap().face_names = vec![other];
         assert!(with_named_face_points(&doc, &BTreeMap::new(), &st, doc.feature(id).unwrap()).is_err());
+    }
+
+    /// Convert to NURBS changes a face in place, so its faces, like Transform Face's, are looked
+    /// for on its own body only. A saved name found on that body gives the pick back; a name only
+    /// another body has (the generic lookup would find it there) asks for the face to be picked
+    /// again, for each pick of several.
+    #[test]
+    fn a_conversion_will_not_follow_a_name_onto_another_body() {
+        let st = parts(2);
+        let (top, side) = (Vec3::new(5.0, 5.0, 10.0), Vec3::new(5.0, 0.0, 5.0));
+        let own = [name_at(&st, "Part0", top), name_at(&st, "Part0", side)];
+        let other = name_at(&st, "Part1", Vec3::new(25.0, 5.0, 10.0));
+        assert!(crate::naming::locate_face(&st, &other, top).is_some());
+        let mut doc = Document::new("Owned conversion faces");
+        let id = doc.add_feature(FeatureKind::SurfaceConvertToNurbs { body: "Part0".into(), faces: vec![top.into(), side.into()] }, None).unwrap();
+        for (names, found) in [(own.to_vec(), true), (vec![other.clone(), own[1].clone()], false), (vec![own[0].clone(), other], false)] {
+            doc.feature_mut(id).unwrap().face_names = names.clone();
+            let r = with_named_face_points(&doc, &BTreeMap::new(), &st, doc.feature(id).unwrap());
+            assert_eq!(r.is_ok(), found, "{names:?}");
+        }
     }
 
     /// A copy of a body has its source's face names. Over every body the name finds the face on

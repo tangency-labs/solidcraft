@@ -57,6 +57,17 @@ impl FaceNet {
         }
         i.checked_mul(cols).and_then(|row| row.checked_add(j)).and_then(|n| self.points.get(n)).copied()
     }
+
+    /// The spans along u and v: the knot intervals of non-zero length in the surface's own
+    /// domain, which runs from the knot at index `degree` to the one at index `count` (the knots
+    /// past them, in an unclamped vector, bound no part of the surface).
+    pub fn spans(&self) -> [usize; 2] {
+        let along = |knots: &[f64], degree: usize, count: usize| {
+            knots.get(degree..=count).map_or(0, |own| own.iter().zip(own.iter().skip(1)).filter(|(a, b)| a < b).count())
+        };
+        let ([u, v], [p, q], [m, n]) = (&self.knots, self.degree, self.count);
+        [along(u, p, m), along(v, q, n)]
+    }
 }
 
 /// Why a kernel does not read a face's control net, or why an edit of it would not take the face
@@ -922,6 +933,34 @@ mod tests {
         assert_eq!(net.point(2, 0), None);
         assert_eq!(net.point(0, 3), None);
         assert_eq!(net.point(usize::MAX, usize::MAX), None);
+        // u: one interval, 0 to 1; v: 0 to 0.5 and 0.5 to 1
+        assert_eq!(net.spans(), [1, 2]);
+    }
+
+    /// A full circle as four rational quadratic quarter arcs has 9 points and each inner knot
+    /// twice: 4 spans, a repeated knot bounding no span of its own. A periodic cubic of 4 spans
+    /// has 7 points on the 11 knots -3..=7: its domain is 0 to 4, so the 3 intervals before and
+    /// after it are not spans. A knot vector shorter than its count says has none.
+    #[test]
+    fn spans_are_the_intervals_of_the_surface_s_own_domain() {
+        let mut net = FaceNet {
+            rational: true,
+            trimmed: false,
+            same_sense: Some(true),
+            degree: [2, 3],
+            count: [9, 7],
+            knots: [vec![0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 4.0], (-3..=7).map(f64::from).collect()],
+            clamped: [true, false],
+            periodic: [false, true],
+            domain: [[0.0, 4.0], [0.0, 4.0]],
+            points: vec![[0.0; 3]; 63],
+            weights: Some(vec![1.0; 63]),
+            ties: Vec::new(),
+            editable: Err(NetRefused::Periodic),
+        };
+        assert_eq!(net.spans(), [4, 4]);
+        net.knots[0].truncate(5);
+        assert_eq!(net.spans(), [0, 4]);
     }
 
     #[test]

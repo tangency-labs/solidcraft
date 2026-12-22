@@ -100,9 +100,11 @@ pub static COMMANDS: &[CommandSpec] = &[
              face on its exact NURBS form (rational for the round ones), on the same parameters: the body keeps its faces, \
              edges, trims and names and every point stays where it was, so model.control_net, inspect.control_net_check \
              and the net edits read it. A face already on a B-spline surface is left as it is (the feature's warning \
-             says how many); a blend or sweep face is refused (code definition). → the feature's result, plus body and \
-             faces [{face, face_name, was (plane, cylinder, …), now (spline | rational_spline), already, \
-             area_mm2_before, area_mm2_after}]",
+             says how many); a blend or sweep face is refused (code definition). A later feature that makes the body \
+             again (a thicken, a boolean, a net edit) can put a converted cylinder back on its cylinder: the shape stays \
+             exact, but its control net no longer reads. → the feature's result, plus body and \
+             faces [{face, face_name, was (plane, cylinder, …), now (spline | rational_spline), already, exact (always \
+             true: no fit, no point moved), degree {u,v}, spans {u,v}, area_mm2_before, area_mm2_after}]",
         )),
 ];
 
@@ -276,12 +278,12 @@ fn rebuild(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(out)
 }
 
-/// What face `face` of `body` is on, as its control net reads: `spline` or `rational_spline`, or
-/// the kind of surface that has no net of its own; `None` for a net too large to read, or a face
-/// that does not read.
-fn surface_of(body: &solidcraft_kernel::Body, face: usize) -> Option<&'static str> {
-    use crate::kernel::nets::{MAX_NET_POINTS, NetRefused, face_net};
-    match face_net(body, face, MAX_NET_POINTS) {
+/// What a face whose control net read gave `read` is on: `spline` or `rational_spline`, or the
+/// kind of surface that has no net of its own; `None` for a net too large to read, or a face that
+/// does not read.
+fn surface_of(read: &std::result::Result<crate::kernel::nets::FaceNet, crate::kernel::nets::NetRefused>) -> Option<&'static str> {
+    use crate::kernel::nets::NetRefused;
+    match read {
         Ok(net) if net.rational => Some("rational_spline"),
         Ok(_) => Some("spline"),
         Err(NetRefused::NotSpline { kind }) => Some(kind),
@@ -298,6 +300,7 @@ fn on_spline<T>(read: &std::result::Result<T, crate::kernel::nets::NetRefused>) 
 
 /// `surface.convert_to_nurbs`: the picked faces of one body put on their exact NURBS forms.
 fn convert(s: &mut Session, p: &Value) -> Result<Value> {
+    use crate::kernel::nets::{MAX_NET_POINTS, face_net};
     let cmd = "surface.convert_to_nurbs";
     // Every parameter is read, and refused with its own message, before the model is.
     let body = body_name(p.get("body")).ok_or_else(|| bad(cmd, BODY))?;
@@ -328,14 +331,17 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
     let faces = picked
         .iter()
         .map(|&face| {
-            let was = surface_of(&mb.body, face);
+            let now = face_net(&converted.body, face, MAX_NET_POINTS);
             ConvertedFace {
                 face,
                 face_name: names.get(face).filter(|n| !n.is_empty()).cloned(),
-                was: was.map(str::to_owned),
-                now: surface_of(&converted.body, face).map(str::to_owned),
+                was: surface_of(&face_net(&mb.body, face, MAX_NET_POINTS)).map(str::to_owned),
+                now: surface_of(&now).map(str::to_owned),
                 // a net of one point is never one: a B-spline face is read as too large at once
-                already: on_spline(&crate::kernel::nets::face_net(&mb.body, face, 1)),
+                already: on_spline(&face_net(&mb.body, face, 1)),
+                exact: true,
+                degree: now.as_ref().ok().map(|n| n.degree.into()),
+                spans: now.as_ref().ok().map(|n| n.spans().into()),
                 area_mm2_before: super::measure_exact::face_area(&mb.body, face),
                 area_mm2_after: super::measure_exact::face_area(&converted.body, face),
             }
