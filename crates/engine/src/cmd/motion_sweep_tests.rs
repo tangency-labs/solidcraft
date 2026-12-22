@@ -213,6 +213,9 @@ fn a_sweep_refuses_what_it_cannot_do() {
         json!({"joint": "Hinge", "from": "nan", "to": 90}),
         json!({"joint": "Hinge", "from": 0, "to": 90, "occurrences": ["Door"]}),
         json!({"joint": "Hinge", "from": 0, "to": 90, "against": ["Block"]}),
+        json!({"joint": "Hinge", "from": 0, "to": 90, "against": "*"}),
+        json!({"joint": "Hinge", "from": 0, "to": 90, "occurrences": [], "against": "*"}),
+        json!({"joint": "Hinge", "from": 0, "to": 90, "occurrences": ["Door"], "against": ["*", "Block"]}),
     ] {
         assert!(s.execute("joint.sweep", &p).is_err(), "{p}");
     }
@@ -278,6 +281,63 @@ fn an_excluded_pair_is_not_checked_and_pairs_name_their_place() {
             assert_eq!(part["component"].as_str(), name.split(':').next(), "{by}");
             assert_eq!(part["path_ids"].as_array().map(Vec::len), Some(1), "{by}");
         }
+    }
+}
+
+/// Checking the door and block against the rest skips their mutual collision. Only the
+/// root post and the other placed part are on the far side of the check (#32653).
+#[test]
+fn sweep_against_the_rest_checks_only_cross_pairs() {
+    let mut s = door();
+    block(&mut s, "Far", [200.0, 0.0, 0.0], [1.0; 3]);
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 50, "corner": [20, 60, 0], "body_name": "Post"}));
+    let sweep = |against: Value| json!({"joint": "Hinge", "from": 0, "to": 90, "occurrences": ["Door", "Block"], "against": against});
+    let listed = run(&mut s, "joint.sweep", sweep(json!(["Far", "root"])));
+    assert_eq!(num(&listed["pairs"]), 4.0, "{listed}");
+    for against in [json!("*"), json!(["*"])] {
+        let rest = run(&mut s, "joint.sweep", sweep(against));
+        assert_eq!(rest["pairs"], listed["pairs"]);
+        assert_eq!(rest["stopped_by"], listed["stopped_by"]);
+        assert_eq!(rest["stopped_at"], listed["stopped_at"]);
+    }
+    let find = |against: Value| json!({"joint": "Hinge", "occurrences": ["Door", "Block"], "against": against});
+    let manual = run(&mut s, "joint.find_limits", find(json!(["Far", "root"])));
+    let automatic = run(&mut s, "joint.find_limits", find(json!("*")));
+    assert_eq!(limits(&manual), limits(&automatic));
+}
+
+/// Two stops in one component: excluding the first by body must still stop the door at
+/// the second. Excluding the entire occurrence would miss that collision (#32653).
+#[test]
+fn sweep_excludes_just_the_named_bodies() {
+    let mut s = door();
+    let names: Vec<_> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 50, "corner": [20, 60, 0], "body_name": "Post", "operation": "new"}));
+    let sweep = |excluded: Value| json!({"joint": "Hinge", "from": 0, "to": 90, "exclude_pairs": [excluded]});
+    for pair in [json!([names[0], names[1]]), json!([names[1], "Door:1"])] {
+        let r = run(&mut s, "joint.sweep", sweep(pair));
+        assert!(by_parts(&r["stopped_by"], "Door:1", "Block:1"), "{r}");
+        let expected = (60.0_f64.det_atan2(30.0) - (4.0 / 60.0_f64.det_hypot(30.0)).det_asin()).to_degrees();
+        assert!((num(&r["stopped_at"]) - expected).abs() < 0.01, "{r}");
+    }
+}
+
+/// A placed body name leaves out only that copy. The door meets the original stop
+/// first, then its copy further along the swing.
+#[test]
+fn sweep_excludes_one_placement_of_a_body() {
+    let mut s = door();
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let copy = run(&mut s, "occurrence.copy", json!({"component": "Block", "translate": [-40, 30, 0]}))["occurrence"].as_u64().unwrap();
+    let state = s.model.state();
+    let block = &state.bodies[1];
+    let placed = s.doc.world_body_name(&state, &block.name, s.doc.model_body_component(block), &[copy]);
+    for (name, hit) in [(&block.name, "Block:2"), (&placed, "Block:1")] {
+        let args = json!({"joint": "Hinge", "from": 0, "to": 90, "occurrences": ["Door"], "against": "*", "exclude_pairs": [["Door", name]]});
+        let r = run(&mut s, "joint.sweep", args);
+        assert_eq!(num(&r["pairs"]), 1.0, "{r}");
+        assert!(by_parts(&r["stopped_by"], "Door:1", hit), "{r}");
     }
 }
 
