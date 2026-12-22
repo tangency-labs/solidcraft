@@ -2007,6 +2007,12 @@ mod tests {
         for bad in comparisons {
             let e = ev(bad, Kind::Unitless).unwrap_err().to_string();
             assert!(e.contains("gt(a, b)") && e.contains("if(condition, then, else)"), "{bad}: {e}");
+            // Whole words: `ne` must not pass because the refusal says "unexpected".
+            let words: Vec<&str> = e.split(|c: char| !c.is_ascii_alphanumeric()).collect();
+            for f in ["gt", "lt", "ge", "le", "eq", "ne", "if"] {
+                assert!(words.contains(&f), "{bad}: the hint does not name `{f}`: {e}");
+                assert!(FUNCTIONS.iter().any(|(n, _)| *n == f), "the hint names `{f}`, which is no function");
+            }
         }
         // Any other stray character, and a single `=` (more often meant as "set" than as
         // "compare"), keep the short refusal.
