@@ -5353,7 +5353,7 @@ fn net_patch(net: &Nurbs, [ku, kv]: &[Vec<f64>; 2], a: usize, b: usize) -> Optio
     let (p, q) = (net.p, net.q);
     let (iu, u_ends, u_bezier) = span(&net.u, p, net.nu, ku, a)?;
     let (iv, v_ends, v_bezier) = span(&net.v, q, net.nv, kv, b)?;
-    let mut patch: Vec<[Ivl; 4]> = Vec::new();
+    let mut rows: Vec<Vec<[Ivl; 4]>> = Vec::new();
     for i in iu - p..=iu {
         let at = 4 * i.checked_mul(net.nv)?.checked_add(iv - q)?;
         let row: Vec<[Ivl; 4]> = net
@@ -5362,22 +5362,25 @@ fn net_patch(net: &Nurbs, [ku, kv]: &[Vec<f64>; 2], a: usize, b: usize) -> Optio
             .chunks_exact(4)
             .map(|c| Some([*c.first()?, *c.get(1)?, *c.get(2)?, *c.get(3)?].map(Ivl::from)))
             .collect::<Option<_>>()?;
-        if v_bezier {
-            patch.extend(row);
+        rows.push(if v_bezier {
+            row
         } else {
-            patch.extend(span_points(&row, &net.v, iv, v_ends)?);
-        }
+            span_points(&row, &net.v, iv, v_ends)?
+        });
     }
     if !u_bezier {
         for j in 0..=q {
-            let column: Vec<[Ivl; 4]> = patch.iter().skip(j).step_by(q + 1).copied().collect();
+            let column: Vec<[Ivl; 4]> = rows
+                .iter()
+                .map(|r| r.get(j).copied())
+                .collect::<Option<_>>()?;
             let made = span_points(&column, &net.u, iu, u_ends)?;
-            for (slot, x) in patch.iter_mut().skip(j).step_by(q + 1).zip(made) {
-                *slot = x;
+            for (row, x) in rows.iter_mut().zip(made) {
+                *row.get_mut(j)? = x;
             }
         }
     }
-    Some(patch)
+    Some(rows.concat())
 }
 
 /// The distinct values of the (non-decreasing) knots `k`.
