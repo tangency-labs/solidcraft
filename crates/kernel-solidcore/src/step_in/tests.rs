@@ -1411,21 +1411,20 @@ fn a_ball_with_holes_clear_of_its_seam_written_with_a_pole_vertex_loop_imports_w
         ("one blind hole along -z", origin, vec![([0.0, 0.0, -1.0], [1.0, 0.0, 0.0], Some(6.0))], 3, exact(blind(6.0))),
     ];
     let mut failed = Vec::new();
-    let mut check = |case: &str, text: String, faces: usize, completed: bool, ((v0, v1), (a0, a1)): ((f64, f64), (f64, f64))| match step_import(&text)
-    {
+    let mut check = |case: &str, text: String, faces: usize, ((v0, v1), (a0, a1)): ((f64, f64), (f64, f64))| match step_import(&text) {
         Err(e) => failed.push(format!("{case}: {e}")),
         Ok(imp) => {
             let body = imp.bodies.first();
             let closed = imp.bodies.len() == 1 && body.is_some_and(|b| b.closed && b.refused.is_none());
             let m = body.and_then(|b| measure(&b.body).ok());
             let fits = m.as_ref().is_some_and(|m| m.faces == faces && v0 < m.volume && m.volume < v1 && a0 < m.area && m.area < a1);
-            // The sphere's face is given its seam where its bounds are the pole and patches, and
-            // nothing is left for a repair.
+            // The pole says the face is the sphere less its holes, so nothing about the sphere is
+            // noted, and nothing is left for a repair.
             let noted = imp.warnings.iter().any(|w| w.contains("the outside of their loops given the surface's seams"));
             let sound = !imp.warnings.iter().any(|w| w.contains("needs repair") || w.contains("left out") || w.contains("turned"));
-            if !closed || !fits || noted != completed || !sound {
+            if !closed || !fits || noted || !sound {
                 failed.push(format!(
-                    "{case}: closed {closed}, completed {noted} for {completed}, {:?} against {faces} faces, volume {v0}..{v1}, area {a0}..{a1}: {:?}",
+                    "{case}: closed {closed}, noted {noted}, {:?} against {faces} faces, volume {v0}..{v1}, area {a0}..{a1}: {:?}",
                     m.map(|m| (m.faces, m.volume, m.area)),
                     imp.warnings
                 ));
@@ -1437,14 +1436,14 @@ fn a_ball_with_holes_clear_of_its_seam_written_with_a_pole_vertex_loop_imports_w
         for (d, x, floor) in bores {
             file.bore(d, x, r, floor);
         }
-        check(case, file.file(), faces, !case.starts_with("one blind"), bounds);
+        check(case, file.file(), faces, bounds);
     }
     let s = (radius * radius - 8.0).sqrt();
     let mut file = PoleLoopBall::new(origin, radius);
     file.square_pocket(2.0, 6.0);
     let volume = (ball.0 - 16.0 * (radius - 6.0), ball.0 - 16.0 * (s - 6.0));
     let area = (ball.1 - 16.0 * radius / s + 16.0 * (s - 6.0) + 16.0, ball.1 - 16.0 + 16.0 * (radius - 6.0) + 16.0);
-    check("a square pocket along -y", file.file(), 6, true, (volume, area));
+    check("a square pocket along -y", file.file(), 6, (volume, area));
     assert!(failed.is_empty(), "{failed:#?}");
 }
 

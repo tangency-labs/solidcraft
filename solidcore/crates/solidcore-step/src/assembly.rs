@@ -1299,7 +1299,13 @@ impl<'t> Assembly<'t> {
         self.complete_slits()?;
         // A face on a sphere or torus that is the rest of it round a patch its loop bounds gets
         // the surface's seams, its loop a hole in it.
-        let outsides = self.complete_outsides(&shells)?;
+        // One the file bounds by a vertex at its pole says itself that it is the whole sphere less
+        // its other loops (as SolidCraft writes it): nothing is worked out there, so no note.
+        let poled = |f: &FaceB| matches!(f.surface, BSurface::Sphere { .. }) && f.loops.iter().any(|l| matches!(l, Bound::Vertex(_)));
+        let stated: Vec<usize> = self.faces.iter().enumerate().filter(|(_, f)| poled(f)).map(|(i, _)| i).collect();
+        let completed = self.complete_outsides(&shells)?;
+        let as_stated = stated.iter().filter(|i| self.faces.get(**i).is_some_and(|f| !poled(f))).count();
+        let outsides = completed.saturating_sub(as_stated);
         if outsides > 0 {
             notes.push(format!("{outsides} faces on a sphere or torus that are the outside of their loops given the surface's seams"));
         }
@@ -1318,7 +1324,14 @@ impl<'t> Assembly<'t> {
         self.settle_lunes(&shells, kind)?;
         self.reduce_pole_closed_seams()?;
         self.start_splines_clear_of_faces()?;
+        // A sphere the file bounds by its pole and one round rim gets its seam here, from the rim:
+        // the file left it out rather than lost it, so it is not noted either.
+        let uses = |faces: &[FaceB], f: usize| -> usize {
+            faces.get(f).map_or(0, |f| f.loops.iter().map(|l| if let Bound::Edges(es) = l { es.len() } else { 0 }).sum())
+        };
+        let before: Vec<(usize, usize)> = stated.iter().map(|&f| (f, uses(&self.faces, f))).collect();
         let (seams, split_bands) = self.add_seams(&mut shells)?;
+        let seams = seams.saturating_sub(before.iter().filter(|(f, n)| uses(&self.faces, *f) > *n).count());
         if split_bands > 0 {
             notes.push(format!("{split_bands} faces on a periodic surface with several bands split into one face per band"));
         }
