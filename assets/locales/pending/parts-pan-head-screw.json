@@ -1,0 +1,62 @@
+{
+  "en": {
+    "parts.family.pan_head_screw": "Pan head screw, cross recess",
+    "parts.dimension.crown_radius": "Crown radius",
+    "parts.dimension.recess": "Cross recess size",
+    "parts.dimension.recess_depth": "Cross recess depth"
+  },
+  "ar": {
+    "parts.family.pan_head_screw": "برغي برأس مقلاة بتجويف متصالب",
+    "parts.dimension.crown_radius": "نصف قطر قبة الرأس",
+    "parts.dimension.recess": "مقاس التجويف المتصالب",
+    "parts.dimension.recess_depth": "عمق التجويف المتصالب"
+  },
+  "de": {
+    "parts.family.pan_head_screw": "Flachkopfschraube mit Kreuzschlitz",
+    "parts.dimension.crown_radius": "Kuppenradius",
+    "parts.dimension.recess": "Kreuzschlitzgröße",
+    "parts.dimension.recess_depth": "Kreuzschlitztiefe"
+  },
+  "es": {
+    "parts.family.pan_head_screw": "Tornillo de cabeza alomada con ranura en cruz",
+    "parts.dimension.crown_radius": "Radio de la cabeza",
+    "parts.dimension.recess": "Tamaño de la ranura en cruz",
+    "parts.dimension.recess_depth": "Profundidad de la ranura en cruz"
+  },
+  "fr": {
+    "parts.family.pan_head_screw": "Vis à tête cylindrique bombée à empreinte cruciforme",
+    "parts.dimension.crown_radius": "Rayon de la calotte",
+    "parts.dimension.recess": "Taille de l'empreinte cruciforme",
+    "parts.dimension.recess_depth": "Profondeur de l'empreinte cruciforme"
+  },
+  "he": {
+    "parts.family.pan_head_screw": "בורג ראש מחבת עם שקע צלב",
+    "parts.dimension.crown_radius": "רדיוס כיפת הראש",
+    "parts.dimension.recess": "מידת שקע הצלב",
+    "parts.dimension.recess_depth": "עומק שקע הצלב"
+  },
+  "ja": {
+    "parts.family.pan_head_screw": "十字穴付きなべ小ねじ",
+    "parts.dimension.crown_radius": "頭部の丸み半径",
+    "parts.dimension.recess": "十字穴の大きさ",
+    "parts.dimension.recess_depth": "十字穴の深さ"
+  },
+  "ko": {
+    "parts.family.pan_head_screw": "십자 홈 냄비머리 나사",
+    "parts.dimension.crown_radius": "머리 곡률 반경",
+    "parts.dimension.recess": "십자 홈 크기",
+    "parts.dimension.recess_depth": "십자 홈 깊이"
+  },
+  "vi": {
+    "parts.family.pan_head_screw": "Vít đầu chảo rãnh chữ thập",
+    "parts.dimension.crown_radius": "Bán kính chỏm đầu",
+    "parts.dimension.recess": "Cỡ rãnh chữ thập",
+    "parts.dimension.recess_depth": "Độ sâu rãnh chữ thập"
+  },
+  "zh": {
+    "parts.family.pan_head_screw": "十字槽盘头螺钉",
+    "parts.dimension.crown_radius": "头部球面半径",
+    "parts.dimension.recess": "十字槽尺寸",
+    "parts.dimension.recess_depth": "十字槽深度"
+  }
+}
