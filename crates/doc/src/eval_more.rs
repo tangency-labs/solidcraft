@@ -980,6 +980,7 @@ fn extend_rib_ends(st: &ModelState, ss: &SolvedSketch, pts: &mut Vec<Vec2>, t: f
             pts.push(tip);
         }
     }
+    runs
 }
 
 /// A rib wall along the sketch normal: the curves widened to `t` in the sketch plane, run from
