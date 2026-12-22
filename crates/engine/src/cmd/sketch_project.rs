@@ -1282,6 +1282,7 @@ fn add_link_unless_present(
             return Ok(Added::Present(sk.links_showing(&r.geom, kind)));
         }
         let link = sk.add_link_with_wires(kind, r.source, &r.geom, &r.wires)?;
+        sk.set_link_wire_sources(&link, &r.wire_sources)?;
         sk.set_link_curve_edges(&link, &r.geom, &r.edge_names);
         sk.set_link_wire_curves(&link, &r.exact)?;
         if let Some(l) = sk.links.iter_mut().find(|l| l.id == link) {
@@ -1335,6 +1336,7 @@ fn add_link_unless_present(
         None => Vec::new(),
     };
     let link = sk.add_link_with_wires(kind, r.source, &r.geom, &r.wires)?;
+    sk.set_link_wire_sources(&link, &r.wire_sources)?;
     // A face's curves keep the names of the edges they stand for, which find them again when
     // the face is read in another order (#18711).
     sk.set_link_curve_edges(&link, &r.geom, &r.edge_names);
@@ -1757,7 +1759,7 @@ pub(super) fn relink<T>(
             l.sketch_placements = sketch_placements;
         }
         sk.set_link_lost(link, false);
-        sk.set_link_wires(link, &r.wires)?;
+        sk.set_link_wires_from(link, &r.wires, &r.wire_sources)?;
         sk.set_link_wire_curves(link, &r.exact)?;
         let wires: Vec<String> = sk.link_wires(link).iter().filter_map(|w| sk.wires.get(*w).map(|w| w.id.clone())).collect();
         // Fewer pieces than before (a hole the old curve crossed is now missed): the 3D

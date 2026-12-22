@@ -894,3 +894,107 @@ fn offset_rings_beside_a_smooth_edge_saved_by_0_69_0_keep_what_their_ids_mean() 
     assert_same_wires(&sketch_wires(&opened, "KC"), &post);
     assert!((area(&mut opened, "Collar") - saved).abs() < 1e-6, "{}", area(&mut opened, "Collar"));
 }
+
+/// A solid 20 tall whose front, right-hand corner and right side are smooth, (0, 0)-(20, 0), the
+/// quarter circle R10 about (20, 10) and (30, 10)-(30, 30), with a notch cut from the top down to
+/// z = 5 through the front from x = `n0` to `n1` (parameters). The 3D sketch `C` offsets the front's
+/// bottom edge by 8 (j1) and 10 (j2), above the notch's foot, and the lofts `One` and `Two`, 2 high,
+/// run between the first curves and between the second curves of the two.
+fn notched_front(s: &mut Session, n0: i32, n1: i32) {
+    run(s, "parameters.add", json!({"name": "n0", "expression": n0}));
+    run(s, "parameters.add", json!({"name": "n1", "expression": n1}));
+    run(s, "sketch.create", json!({"plane": "XY", "name": "P"}));
+    run(s, "sketch.line", json!({"points": [[0, 0], [20, 0]]}));
+    let a = arc();
+    run(s, a["command"].as_str().unwrap(), a["params"].clone());
+    run(s, "sketch.line", json!({"points": [[30, 10], [30, 30], [0, 30], [0, 0]]}));
+    run(s, "sketch.finish", json!({}));
+    run(s, "solid.extrude", json!({"sketch": "P", "distance": 20, "body_name": "B"}));
+    run(s, "solid.box", json!({"corner": ["n0", -5, 5], "length": "n1 - n0", "width": 10, "height": 20, "operation": "cut", "body": "B"}));
+    run(s, "sketch.create3d", json!({"name": "C"}));
+    for distance in [8, 10] {
+        let r = run(
+            s,
+            "surface.offset_curve",
+            json!({"face": [2, 0, 2], "body": "B", "from": {"edge": [2, 0, 0]}, "distance": distance, "tolerance": 1e-4}),
+        );
+        assert_eq!(r["wires"].as_array().map(Vec::len), Some(2), "{r}");
+    }
+    run(s, "sketch.finish", json!({}));
+    for (name, wires) in [("One", ["w1", "w3"]), ("Two", ["w2", "w4"])] {
+        let sections: Vec<Value> = wires.iter().map(|w| json!({"sketch": "C", "curves": [w]})).collect();
+        run(s, "surface.loft", json!({"sections": sections, "body_name": name}));
+    }
+}
+
+fn change(s: &mut Session, name: &str, value: i32) {
+    run(s, "parameters.change", json!({"name": name, "expression": value}));
+}
+
+fn has_body(s: &mut Session, name: &str) -> bool {
+    run(s, "inspect.measure", json!({}))["bodies"].as_array().unwrap().iter().any(|b| b["name"] == name)
+}
+
+/// Whether each link of the sketch `C` is lost.
+fn lost_links(s: &Session) -> Vec<bool> {
+    let id = s.doc.find_feature("C").unwrap().id;
+    s.model.state().sketch(id).unwrap().sketch.links.iter().map(|l| l.lost).collect()
+}
+
+/// A curve's id stays with the piece of the source it came from (#34046). With the notch from x = 8
+/// to 12 the front's offset is two curves: x from 0 to 8, and from 12 on round the corner and along
+/// the right side to its end, 8 + 5 π + 20 long; the lofts are 2 · 8 and 2 (28 + 5 π).
+/// - Widened to x = 20 the notch leaves nothing of the front past x = 8. What runs on from it, the
+///   corner's and the side's, is not the second curve: `Two` has lost its curves, as it had before
+///   offsets ran on, and is not built on others.
+/// - From x = -1 to 20 nothing of the front's own offset is left: the reference is lost, as before
+///   offsets ran on, so both lofts keep the last curves, and the sketch says so. The curves that run
+///   on round the corner alone are not given to `One`.
+/// - Back from 8 to 12 all is as it was.
+#[test]
+fn an_offset_curves_id_is_not_given_to_a_curve_of_another_piece() {
+    let mut s = crate::session();
+    notched_front(&mut s, 8, 12);
+    let on = 2.0 * (28.0 + 5.0 * std::f64::consts::PI);
+    let as_made = |s: &mut Session| {
+        assert!((area(s, "One") - 16.0).abs() < 1e-2, "{}", area(s, "One"));
+        assert!((area(s, "Two") - on).abs() < 1e-2, "{}", area(s, "Two"));
+    };
+    as_made(&mut s);
+
+    change(&mut s, "n1", 20);
+    assert!((area(&mut s, "One") - 16.0).abs() < 1e-2, "{}", area(&mut s, "One"));
+    assert!(!has_body(&mut s, "Two"), "built on the corner's curves: {}", area(&mut s, "Two"));
+    let wires = sketch_wires(&s, "C");
+    assert!(wires.iter().all(|w| w.id != "w2" && w.id != "w4"), "{:?}", wires.iter().map(|w| &w.id).collect::<Vec<_>>());
+    assert_eq!(wires.len(), 4, "what runs on past the notch is still there, under its own ids");
+    assert_eq!(lost_links(&s), [false, false]);
+
+    change(&mut s, "n0", -1);
+    assert_eq!(lost_links(&s), [true, true]);
+    as_made(&mut s);
+
+    change(&mut s, "n0", 8);
+    change(&mut s, "n1", 12);
+    assert_eq!(lost_links(&s), [false, false]);
+    as_made(&mut s);
+}
+
+/// A curve of a piece the source runs on along keeps its own id while that piece is there (#34046).
+/// Made with the notch from x = 8 to 20, the second curve is the corner's and the right side's
+/// alone, `Two` 2 (5 π + 20). With the notch from x = 4 the front's own is 4 long, `One` 2 · 4, and
+/// `Two` is what it was. With the notch from 4 to 12 the front's offset runs on into the corner's
+/// again, one curve that is the front's: it isn't the second curve, so `Two` has lost its curves.
+#[test]
+fn an_offset_curve_past_the_picked_edge_keeps_its_id_with_its_piece() {
+    let mut s = crate::session();
+    notched_front(&mut s, 8, 20);
+    let on = 2.0 * (20.0 + 5.0 * std::f64::consts::PI);
+    assert!((area(&mut s, "Two") - on).abs() < 1e-2, "{}", area(&mut s, "Two"));
+    change(&mut s, "n0", 4);
+    assert!((area(&mut s, "One") - 8.0).abs() < 1e-2, "{}", area(&mut s, "One"));
+    assert!((area(&mut s, "Two") - on).abs() < 1e-2, "{}", area(&mut s, "Two"));
+    change(&mut s, "n1", 12);
+    assert!((area(&mut s, "One") - 8.0).abs() < 1e-2, "{}", area(&mut s, "One"));
+    assert!(!has_body(&mut s, "Two"), "{}", area(&mut s, "Two"));
+}

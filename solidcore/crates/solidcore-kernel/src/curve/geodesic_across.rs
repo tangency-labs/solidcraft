@@ -13,7 +13,9 @@
 //! hole, a trim inside the box) or a side with no face to take it on (a crease, the sheet's edge)
 //! ends the station: refused as leaving the surface, the single-face offset's word, so a caller
 //! that keeps the runs whose geodesics stay keeps them here too. Past [`MAX_LEGS`] legs a
-//! station is refused as such, not as leaving.
+//! station is refused as such, not as leaving. Where a geodesic meets a vertex of several faces, the
+//! first face joined there may hold the point and still not take it on (it would leave that face at
+//! once): the faces round the point are then tried in turn, each once, until one does.
 //!
 //! The curve's direction is carried along each leg as the single-face offset carries it (at a
 //! fixed angle to the geodesic's direction, in the tangent plane), its sign kept across each
@@ -306,6 +308,9 @@ impl Across<'_> {
         let (mut face, mut p, mut w, mut carried) = (0usize, p, w, carried);
         let mut left = self.distance;
         let settle = 0.1 * self.tolerance;
+        // the faces round the point reached that the geodesic has been on: the one it came from,
+        // then those that held the point but did not take it on
+        let mut round = vec![face];
         for _ in 0..self.max_legs {
             let (surface, domain) = self.faces.get(face).ok_or_else(leaves)?;
             let (n0, _) = self.normal(face, p)?.ok_or_else(leaves)?;
@@ -338,20 +343,29 @@ impl Across<'_> {
                         .map_err(|_| invalid("a surface singular on the offset's way"))?,
                 ));
             }
-            // at the box's side: the joined face whose surface holds the point, within its trims,
-            // goes on
+            // at the box's side: a face joined to this one whose surface holds the point, within
+            // its trims, goes on. One that the geodesic runs out of within the settling (at a
+            // vertex, the face beside the one it goes into) has not carried it on: the next of the
+            // faces round the point does, each tried once, so that no two pass it back and forth
+            if ran > settle {
+                round = vec![face];
+            }
             let mut next = None;
-            for &g in self.joined.get(face).into_iter().flatten() {
-                if self
-                    .normal(g, q)?
-                    .is_some_and(|(_, gap)| gap <= self.tolerance)
-                    && self.on(g, q)
-                {
-                    next = Some(g);
-                    break;
+            'round: for &f in &round {
+                for &g in self.joined.get(f).into_iter().flatten() {
+                    if !round.contains(&g)
+                        && self
+                            .normal(g, q)?
+                            .is_some_and(|(_, gap)| gap <= self.tolerance)
+                        && self.on(g, q)
+                    {
+                        next = Some(g);
+                        break 'round;
+                    }
                 }
             }
             let Some(g) = next else { return Err(leaves()) };
+            round.push(g);
             *crossed = true;
             left -= ran;
             (face, p, w, carried) = (g, q, along, out);
@@ -359,3 +373,7 @@ impl Across<'_> {
         Err(too_many_legs())
     }
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)] // test helpers
+mod tests;

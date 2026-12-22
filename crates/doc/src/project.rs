@@ -231,6 +231,9 @@ pub struct Resolved {
     /// Each wire's exact curve where its source has one (an included edge or sketch curve),
     /// one list per wire, empty for a curve known only as points ([`solidcraft_sketch::Wire::exact`]).
     pub exact: Vec<Vec<WireCurve>>,
+    /// The piece of its source each wire comes from ([`solidcraft_sketch::Wire::source`]), one per
+    /// wire; empty where each comes from the source itself.
+    pub wire_sources: Vec<String>,
     pub source: LinkSource,
     /// The reference was not exactly where it was and was re-found on the nearest geometry.
     pub moved: bool,
@@ -257,6 +260,7 @@ impl Default for Resolved {
             geom: Vec::new(),
             wires: Vec::new(),
             exact: Vec::new(),
+            wire_sources: Vec::new(),
             source: LinkSource::Body { body: String::new() },
             moved: false,
             face_index: None,
@@ -656,11 +660,10 @@ fn resolved_bytes(value: &Resolved) -> usize {
             })
             .sum::<usize>(),
     );
-    let edge_names = value
-        .edge_names
-        .capacity()
-        .saturating_mul(std::mem::size_of::<String>())
-        .saturating_add(value.edge_names.iter().map(String::capacity).sum::<usize>());
+    let names = |list: &Vec<String>| {
+        list.capacity().saturating_mul(std::mem::size_of::<String>()).saturating_add(list.iter().map(String::capacity).sum::<usize>())
+    };
+    let edge_names = names(&value.edge_names).saturating_add(names(&value.wire_sources));
     geom.saturating_add(wires).saturating_add(exact).saturating_add(edge_names)
 }
 
@@ -1028,6 +1031,7 @@ fn resolve_uncached(
     let mut source = src.clone();
     let mut wires: Vec<Vec<Vec3>> = Vec::new();
     let mut exact: Vec<Vec<WireCurve>> = Vec::new();
+    let mut wire_sources: Vec<String> = Vec::new();
     let geom = match src {
         LinkSource::Edge { body, at } => {
             let (bi, mesh) = body_mesh(st, body, *at)?;
@@ -1304,12 +1308,10 @@ fn resolve_uncached(
         }
         LinkSource::FaceOffset { .. } => {
             let (found, size, offset) = face_offset(st, src)?;
+            // Ids go by the piece of the source a curve comes from, then by place.
+            let pieces = offset_piece_names(st, &found, &offset.pieces);
             source = found;
-            // Curve ids go by place. An offset of the picked source alone keeps the places it has
-            // always had, a ring's piece across its start last (a design saved before #34046
-            // builds on them); one continued onto the joined faces keeps the picked piece's first.
-            let join = if offset.continued { joined_wires_in_place } else { joined_wires };
-            (wires, exact) = join(offset.curves, size * 1e-6)?;
+            (wires, exact, wire_sources) = offset_wires(offset.curves, &pieces, size * 1e-6)?;
             Vec::new()
         }
         LinkSource::Spun { body, origin, dir } => {
@@ -1395,6 +1397,7 @@ fn resolve_uncached(
         geom: merge_split_circles(geom),
         wires,
         exact,
+        wire_sources,
         source,
         moved,
         face_index,
@@ -1674,74 +1677,126 @@ fn first_hits(
 /// joins again there, the second run the other way), each wire its points (for display) and its
 /// exact curves.
 fn joined_wires(curves: Vec<(solidcraft_kernel::api::record::brep::Curve, [f64; 2])>, tol: f64) -> Result<(Vec<Vec<Vec3>>, Vec<Vec<WireCurve>>)> {
-    join_wires_placed(curves, tol, false)
+    let wires = join_wires(single_wires(curves.into_iter().map(|c| (c, "")))?, tol, false);
+    Ok(wires.into_iter().map(|w| (w.pts, w.exact)).unzip())
 }
 
-/// [`joined_wires`] with each joined wire where the earlier of the two it joins was: every wire
-/// sits where its first curve came, so the first curve's wire is the first however the others
-/// join onto it (the picked edge of an offset curve continued along its tangent chain, whose curve
-/// id a refresh keeps by place, #34046).
-fn joined_wires_in_place(
+/// An offset curve's wires (#34046), each with the name of the piece of the source it comes from
+/// (`pieces`, one per curve, empty for the picked source itself). The picked source's curves are
+/// joined on their own first, as [`joined_wires`] joins them, so their wires are in the order they
+/// have always had (a design saved before builds on them by place), a ring's piece across its start
+/// last. The pieces the source runs on along then join onto them where they are. A wire of several
+/// pieces is the picked source's where that is among them, else the first's by name.
+fn offset_wires(
     curves: Vec<(solidcraft_kernel::api::record::brep::Curve, [f64; 2])>,
+    pieces: &[String],
     tol: f64,
-) -> Result<(Vec<Vec<Vec3>>, Vec<Vec<WireCurve>>)> {
-    join_wires_placed(curves, tol, true)
+) -> Result<(Vec<Vec<Vec3>>, Vec<Vec<WireCurve>>, Vec<String>)> {
+    let named = curves.into_iter().enumerate().map(|(i, c)| (c, pieces.get(i).map_or("", String::as_str)));
+    let (picked, onward): (Vec<_>, Vec<_>) = named.partition(|(_, piece)| piece.is_empty());
+    let mut wires = join_wires(single_wires(picked)?, tol, false);
+    wires.extend(single_wires(onward)?);
+    let wires = join_wires(wires, tol, true);
+    let sources = wires.iter().map(|w| w.piece.clone()).collect();
+    let (pts, exact) = wires.into_iter().map(|w| (w.pts, w.exact)).unzip();
+    Ok((pts, exact, sources))
 }
 
-/// [`joined_wires`]; `in_place` keeps a joined wire at the earlier slot of the two.
-fn join_wires_placed(
-    curves: Vec<(solidcraft_kernel::api::record::brep::Curve, [f64; 2])>,
-    tol: f64,
-    in_place: bool,
-) -> Result<(Vec<Vec<Vec3>>, Vec<Vec<WireCurve>>)> {
-    let (mut wires, mut exact): (Vec<Vec<Vec3>>, Vec<Vec<WireCurve>>) = (Vec::new(), Vec::new());
-    for (curve, interval) in curves {
+/// The name of the piece of the source `found` (a [`LinkSource::FaceOffset`]) each of `pieces` is:
+/// empty for the source picked, else the persistent name of the edge it runs on along, or of the
+/// joined face it lies on. One with no name is told by its place among them and their number, so it
+/// is not taken for another when that number changes.
+fn offset_piece_names(st: &ModelState, found: &LinkSource, pieces: &[crate::kernel::OffsetPiece]) -> Vec<String> {
+    use crate::kernel::OffsetPiece;
+    if pieces.iter().all(|p| *p == OffsetPiece::Picked) {
+        return vec![String::new(); pieces.len()];
+    }
+    let mut runs_on: Vec<OffsetPiece> = Vec::new();
+    for p in pieces.iter().filter(|p| **p != OffsetPiece::Picked) {
+        if !runs_on.contains(p) {
+            runs_on.push(*p);
+        }
+    }
+    let body = match found {
+        LinkSource::FaceOffset { body, .. } => st.body(body),
+        _ => None,
+    };
+    let name = |p: &OffsetPiece| {
+        let name = match *p {
+            OffsetPiece::Picked => return String::new(),
+            OffsetPiece::Edge(e) => body.and_then(|b| crate::naming::edge_name_index(b).names.get(e).cloned()),
+            OffsetPiece::Face(f) => body.and_then(|b| crate::naming::face_names(b).get(f).cloned()),
+        };
+        name.filter(|n| !n.is_empty()).unwrap_or_else(|| {
+            let place = runs_on.iter().position(|q| q == p).unwrap_or_default();
+            format!("#{place}/{}", runs_on.len())
+        })
+    };
+    pieces.iter().map(name).collect()
+}
+
+/// A wire being joined: its points, its exact curves and the piece of its source it comes from
+/// ([`offset_wires`]; empty for any other link's).
+struct JoinedWire {
+    pts: Vec<Vec3>,
+    exact: Vec<WireCurve>,
+    piece: String,
+}
+
+/// Each curve a wire of its own, those with no points left out.
+fn single_wires<'a>(curves: impl IntoIterator<Item = ((solidcraft_kernel::api::record::brep::Curve, [f64; 2]), &'a str)>) -> Result<Vec<JoinedWire>> {
+    let mut wires = Vec::new();
+    for ((curve, interval), piece) in curves {
         let pts = crate::kernel::piece_points(&crate::kernel::PointPiece::Spans(crate::kernel::curve_path(&curve, interval)?));
         if pts.is_empty() {
             continue;
         }
-        wires.push(pts);
-        exact.push(vec![WireCurve { curve, interval }]);
+        wires.push(JoinedWire { pts, exact: vec![WireCurve { curve, interval }], piece: piece.to_owned() });
     }
-    // Join a wire onto the one that ends where it starts (or ends, turned round), until no two
-    // meet: each join removes a wire.
+    Ok(wires)
+}
+
+/// Join a wire onto the one that ends where it starts (or ends, turned round), until no two meet:
+/// each join removes a wire. The joined wire goes where the one joined onto was; with `in_place`,
+/// where the earlier of the two was.
+fn join_wires(mut wires: Vec<JoinedWire>, tol: f64, in_place: bool) -> Vec<JoinedWire> {
     'join: loop {
         for i in 0..wires.len() {
             for j in 0..wires.len() {
                 let (Some(a), Some(b)) = (wires.get(i), wires.get(j)) else { continue };
-                let (Some(end), Some(start), Some(last)) = (a.last(), b.first(), b.last()) else { continue };
+                let (Some(end), Some(start), Some(last)) = (a.pts.last(), b.pts.first(), b.pts.last()) else { continue };
                 let turned = if i == j {
                     continue;
                 } else if end.dist(*start) <= tol {
                     false
-                } else if end.dist(*last) <= tol && exact.get(j).is_some_and(|e| e.iter().all(|c| reversed(c).is_some())) {
+                } else if end.dist(*last) <= tol && b.exact.iter().all(|c| reversed(c).is_some()) {
                     true
                 } else {
                     continue;
                 };
-                let (mut w, mut e) = (wires.remove(j), exact.remove(j));
+                let mut w = wires.remove(j);
                 if turned {
-                    w.reverse();
-                    e = e.iter().rev().filter_map(reversed).collect();
+                    w.pts.reverse();
+                    w.exact = w.exact.iter().rev().filter_map(reversed).collect();
                 }
                 let earlier = j < i;
                 let i = if earlier { i - 1 } else { i };
-                if let (Some(into), Some(curves)) = (wires.get_mut(i), exact.get_mut(i)) {
-                    into.extend(w.into_iter().skip(1));
-                    curves.extend(e);
+                if let Some(into) = wires.get_mut(i) {
+                    into.pts.extend(w.pts.into_iter().skip(1));
+                    into.exact.extend(w.exact);
+                    into.piece = std::mem::take(&mut into.piece).min(w.piece);
                 }
                 // the joined wire back where `j` was when that came first
                 if in_place && earlier && i < wires.len() {
-                    let (w, e) = (wires.remove(i), exact.remove(i));
+                    let w = wires.remove(i);
                     wires.insert(j, w);
-                    exact.insert(j, e);
                 }
                 continue 'join;
             }
         }
         break;
     }
-    Ok((wires, exact))
+    wires
 }
 
 /// `c` run the other way: negate its spline/angle parameter (with reversed controls
@@ -3022,6 +3077,7 @@ pub fn resolve_face_indices(
         geom: merge_split_circles(geometry),
         wires,
         exact,
+        wire_sources: Vec::new(),
         source: LinkSource::Face { body: body.name.clone(), at: point },
         moved: false,
         face_index: if indices.len() == 1 { indices.first().copied() } else { None },
@@ -3781,12 +3837,25 @@ pub(crate) fn refresh_sketch_links_with(
                     let seen = placement.seen.filter(|m| is_rigid(m, placement.author.len() + placement.source.len()))?;
                     in_plane_motion(&seen, now, sketch_plane)
                 });
-                let read_into = |sk: &mut Sketch, r: &Resolved, warn: &mut Vec<String>, renew: bool| {
+                let read_into = |sk: &mut Sketch,
+                                 r: &Resolved,
+                                 warn: &mut Vec<String>,
+                                 renew: bool|
+                 -> std::result::Result<solidcraft_sketch::LinkUpdate, solidcraft_sketch::SketchError> {
+                    // An offset curve takes its fresh curves and its source together, or neither:
+                    // curves the sketch cannot take, or that come from another piece of the source
+                    // than those it has, leave the link lost, as it was.
+                    let offset = matches!(r.source, LinkSource::FaceOffset { .. });
+                    if offset {
+                        sk.refresh_link_wires(&l.id, &r.wires, &r.wire_sources, &r.exact)?;
+                    }
                     // Retain the arc's saved pick. The resolved point is on the display polyline.
                     if saved_arc.is_none() && !keep_numbered_pick {
                         sk.set_link_source(&l.id, r.source.clone());
                     }
-                    if let Err(e) = sk.set_link_wires(&l.id, &r.wires).and_then(|()| sk.set_link_wire_curves(&l.id, &r.exact)) {
+                    if offset {
+                        // taken above
+                    } else if let Err(e) = sk.set_link_wires(&l.id, &r.wires).and_then(|()| sk.set_link_wire_curves(&l.id, &r.exact)) {
                         warn.push(format!("projected {}: {e}", l.source.describe_with(&|id| doc.feature_label(id))));
                     }
                     let mut geom = saved_arc.clone().map_or_else(|| r.geom.clone(), |arc| vec![arc]);
@@ -7686,34 +7755,110 @@ mod projection_cache_tests {
         );
         assert!((pts[1].1 - mid_pt).len() < 1e-6, "construction point at t=0.25 drifted: got={:?}, expected={mid_pt:?}", pts[1].1);
     }
+
+    /// An offset curve read again whose curves no longer fit the sketch (its other 3D curves fill
+    /// the million points a sketch stores) is lost whole: neither its curves nor its source change.
+    /// The top rim of a cylinder offset 2 is read at a face point 0.01 above the top, so the source
+    /// found again, on the top, differs from the one held; the curve held is cut to two points and
+    /// the rest of the sketch filled, so the fresh one, with more, does not fit.
+    #[test]
+    fn an_offset_curve_that_no_longer_fits_its_sketch_keeps_its_source_and_is_lost() {
+        let mut doc = Document::new("offset past the budget");
+        doc.add_feature(
+            crate::FeatureKind::Cylinder {
+                base: crate::point_expr(Vec3::ZERO),
+                axis: crate::dir_expr(Vec3::Z),
+                radius: "10".into(),
+                height: "20".into(),
+                operation: crate::Operation::NewBody,
+                references: Vec::new(),
+            },
+            Some("Post"),
+        )
+        .unwrap();
+        let mut model = crate::Model::new();
+        model.evaluate(&doc);
+        let state = model.state();
+        let body = state.bodies[0].name.clone();
+        let source = LinkSource::FaceOffset {
+            body: body.clone(),
+            at: Vec3::new(0.0, 0.0, 20.01),
+            from: Box::new(LinkSource::Edge { body, at: Vec3::new(10.0, 0.0, 20.0) }),
+            distance: 2.0,
+            tolerance: None,
+            flip: false,
+        };
+        let vals = BTreeMap::new();
+        let read = resolve(&doc, &vals, &state, &Plane::XY, LinkKind::Include, &source).unwrap();
+        assert!(read.wires[0].len() > 2 && read.source != source, "{read:?}");
+        let mut sk = solidcraft_sketch::Sketch::new();
+        let link = sk.add_link_with_wires(LinkKind::Include, source, &[], &[vec![Vec3::ZERO, Vec3::X]]).unwrap();
+
+        let mut fits = sk.clone();
+        assert!(refresh_links(&doc, &vals, &state, &Plane::XY, &mut fits).unwrap().is_empty());
+        assert_eq!(fits.link(&link).unwrap().source, read.source);
+        assert!(fits.wires[0].pts.len() > 2);
+
+        let filler = sk.wires[0].clone();
+        let mut left = 1_000_000 - 2;
+        while left > 0 {
+            let n = left.min(solidcraft_sketch::MAX_WIRE_POINTS);
+            let pts = (0..n).map(|i| Vec3::new(i as f64, 0.0, 0.0)).collect();
+            sk.wires.push(solidcraft_sketch::Wire { id: format!("fill{left}"), link: None, pts, ..filler.clone() });
+            left -= n;
+        }
+        let held = (sk.link(&link).unwrap().source.clone(), sk.wires[0].clone());
+        let warned = refresh_links(&doc, &vals, &state, &Plane::XY, &mut sk).unwrap();
+        assert!(warned.iter().any(|w| w.contains("budget")), "{warned:?}");
+        assert!(sk.link(&link).unwrap().lost, "{warned:?}");
+        let wire = sk.wires.iter().find(|w| w.id == held.1.id).unwrap();
+        assert_eq!((&sk.link(&link).unwrap().source, wire), (&held.0, &held.1));
+    }
 }
 
 #[cfg(test)]
-mod joined_wires_in_place_tests {
+mod offset_wires_tests {
     use super::*;
     use solidcraft_kernel::api::record::brep::Curve;
 
-    fn line(a: [f64; 3], b: [f64; 3]) -> (Curve, [f64; 2]) {
-        (Curve::Line { start: a, end: b }, [0.0, 1.0])
+    fn line(a: f64, b: f64) -> (Curve, [f64; 2]) {
+        (Curve::Line { start: [a, 0.0, 0.0], end: [b, 0.0, 0.0] }, [0.0, 1.0])
+    }
+
+    fn spans(wires: &[Vec<Vec3>]) -> Vec<[f64; 2]> {
+        wires.iter().map(|w| [w.first().unwrap().x, w.last().unwrap().x]).collect()
     }
 
     /// An offset curve's picked piece P (x from 10 to 20) first, then a far continuation F
     /// (x from 30 to 40, apart from the rest) and a near one N (x from 0 to 10, ending where P
-    /// starts), as a chain read backward gives them (#34046). N joins onto P's start: in place,
-    /// the joined wire N + P (x from 0 to 20) stays first, where P was, and F second. The plain
-    /// join puts N + P where N was, behind F.
+    /// starts), as a chain read backward gives them (#34046). N joins onto P's start: the joined
+    /// wire N + P (x from 0 to 20) stays first, where P was, and is the picked source's; F is second
+    /// and its own piece's. The plain join, every other link's, puts N + P where N was, behind F.
     #[test]
     fn the_first_curves_wire_stays_first_when_one_joins_onto_its_start() {
-        let curves =
-            vec![line([10.0, 0.0, 0.0], [20.0, 0.0, 0.0]), line([30.0, 0.0, 0.0], [40.0, 0.0, 0.0]), line([0.0, 0.0, 0.0], [10.0, 0.0, 0.0])];
-        let xs = |w: &Vec<Vec3>| (w.first().map(|p| p.x), w.last().map(|p| p.x));
-        let (wires, exact) = joined_wires_in_place(curves.clone(), 1e-9).unwrap();
-        assert_eq!(wires.len(), 2);
-        assert_eq!(xs(&wires[0]), (Some(0.0), Some(20.0)), "{wires:?}");
-        assert_eq!(xs(&wires[1]), (Some(30.0), Some(40.0)), "{wires:?}");
+        let curves = vec![line(10.0, 20.0), line(30.0, 40.0), line(0.0, 10.0)];
+        let (wires, exact, sources) = offset_wires(curves.clone(), &["".into(), "F".into(), "N".into()], 1e-9).unwrap();
+        assert_eq!(spans(&wires), [[0.0, 20.0], [30.0, 40.0]]);
         assert_eq!(exact[0].len(), 2);
-        // the plain join (every other link's) is unchanged
+        assert_eq!(sources, ["", "F"]);
         let (plain, _) = joined_wires(curves, 1e-9).unwrap();
-        assert_eq!(xs(&plain[0]), (Some(30.0), Some(40.0)), "{plain:?}");
+        assert_eq!(spans(&plain), [[30.0, 40.0], [0.0, 20.0]]);
+    }
+
+    /// The picked source's own curves join in the order they do with nothing beside them, whether or
+    /// not the source runs on: a ring cut into R1 (x from 0 to 5), R2 (6 to 9) and R3 (-5 to 0, which
+    /// runs up to R1's start) is R2, then R3 + R1, and a piece C it runs on along (x from 20 to 30)
+    /// comes after both.
+    #[test]
+    fn the_picked_sources_wires_keep_their_places_when_it_runs_on() {
+        let ring = vec![line(0.0, 5.0), line(6.0, 9.0), line(-5.0, 0.0)];
+        let alone = joined_wires(ring.clone(), 1e-9).unwrap().0;
+        assert_eq!(spans(&alone), [[6.0, 9.0], [-5.0, 5.0]]);
+        let names = |more: &[&str]| ["", "", ""].iter().chain(more).map(ToString::to_string).collect::<Vec<_>>();
+        assert_eq!(offset_wires(ring.clone(), &names(&[]), 1e-9).unwrap().0, alone);
+        let on: Vec<_> = ring.into_iter().chain([line(20.0, 30.0)]).collect();
+        let (wires, _, sources) = offset_wires(on, &names(&["C"]), 1e-9).unwrap();
+        assert_eq!(spans(&wires), [[6.0, 9.0], [-5.0, 5.0], [20.0, 30.0]]);
+        assert_eq!(sources, ["", "", "C"]);
     }
 }

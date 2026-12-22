@@ -50,12 +50,27 @@ pub struct MeetingEdge {
     pub points: Vec<Vec3>,
 }
 
+/// The piece of its source one curve of a [`FaceOffset`] was offset from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OffsetPiece {
+    /// The edge picked, or a source curve where it lies on the face picked.
+    Picked,
+    /// Another edge the picked one runs on along onto a joined face (its index in the body).
+    Edge(usize),
+    /// A source curve where it lies on a joined face (its index in the body).
+    Face(usize),
+}
+
 /// An offset of a curve along a face (`offset_on_face`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct FaceOffset {
     /// The offset curve's pieces, each its record curve on its interval: the picked face's
     /// source first, then what it runs on along onto the joined faces, each in the source's order.
     pub curves: Vec<(brep::Curve, [f64; 2])>,
+    /// Which piece of the source each of `curves` was offset from, one each: a refresh keeps a
+    /// curve's id only with a curve from the same piece. All [`OffsetPiece::Picked`] where only
+    /// the offset's geodesics went on onto a joined face.
+    pub pieces: Vec<OffsetPiece>,
     /// The largest distance (mm) found between the curves and the ends of geodesics shot between
     /// the ones they were made through: measured, not proved.
     pub deviation: f64,
@@ -68,11 +83,6 @@ pub struct FaceOffset {
     /// of a piece of the chain that could not be offset; and the ends of
     /// the offset where its geodesics left the faces or their outline cut it.
     pub stopped_at: Vec<Vec3>,
-    /// Some of `curves` were offset from a piece the source runs on along past the picked face (an
-    /// edge's tangent chain, or a curve's part on a joined face), so they come after the picked
-    /// source's own whichever way they meet it. Not set where only the offset's geodesics went on
-    /// onto a joined face: its curves are then the picked source's alone, in its order.
-    pub continued: bool,
     /// Why the offset does not run on everywhere it would, where that is not for want of a face to
     /// run on to (a crease, a corner and the outline are `stopped_at`): the joined faces could not
     /// be read, carrying on across them failed (a fold, too many faces, a fit past the tolerance)

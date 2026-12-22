@@ -28,6 +28,12 @@ fn ends(c: &(brep::Curve, [f64; 2])) -> (Vec3, Vec3) {
     (p[0], p[1])
 }
 
+/// Whether some of an offset's curves come from past the picked face's own source.
+fn continued(r: &FaceOffset) -> bool {
+    assert_eq!(r.pieces.len(), r.curves.len(), "{r:?}");
+    r.pieces.iter().any(|p| *p != OffsetPiece::Picked)
+}
+
 /// The pair of ends in either order matches `(a, b)`.
 fn same_ends((p, q): (Vec3, Vec3), a: Vec3, b: Vec3, tol: f64) -> bool {
     (p.dist(a) <= tol && q.dist(b) <= tol) || (p.dist(b) <= tol && q.dist(a) <= tol)
@@ -369,7 +375,7 @@ fn the_picked_edges_offset_comes_first_in_a_chain() {
     let face = (0..2).find(|&f| crate::iso::FaceTrims::new(&body, f).unwrap().uv_of(at, 1e-6).is_some()).unwrap();
     let r = offset_on_face(&body, face, OffsetFrom::Edge(at), 5.0, Vec3::new(at.x, at.y, 5.0), TOL).unwrap();
     assert_eq!(r.curves.len(), 2, "{r:?}");
-    assert!(r.continued, "{r:?}");
+    assert!(continued(&r), "{r:?}");
     assert!(points(&r.curves[0], 8).iter().all(|p| p.x >= 20.0 - 1e-6 && (p.z - 5.0).abs() < 1e-3), "{r:?}");
     let total: f64 = r.curves.iter().map(length).sum();
     assert!((total - (20.0 + 5.0 * PI)).abs() < 2e-3, "{total}");
@@ -395,7 +401,7 @@ fn an_offset_of_an_offset_that_runs_on_across_a_smooth_edge_runs_on_too() {
     assert!((total - (20.0 + 5.0 * PI)).abs() < 4e-3, "{total} {r:?}");
     assert!(r.curves.iter().all(|c| points(c, 16).iter().all(|p| (p.z - 8.0).abs() < 1e-3)), "{r:?}");
     // the part on the picked plane (x <= 20) comes first, given last too: ids go by place
-    assert!(r.continued, "{r:?}");
+    assert!(continued(&r), "{r:?}");
     let turned: Vec<_> = first.curves.iter().rev().cloned().collect();
     assert!(points(&turned[0], 8).iter().all(|p| p.x >= 20.0 - 1e-6), "the cylinder's part first: {turned:?}");
     let r = offset_on_face(&body, plane, OffsetFrom::Curves(&turned), 3.0, Vec3::new(10.0, 0.0, 9.0), TOL).unwrap();
@@ -403,7 +409,7 @@ fn an_offset_of_an_offset_that_runs_on_across_a_smooth_edge_runs_on_too() {
     assert!(points(&r.curves[r.curves.len() - 1], 8).iter().all(|p| p.x >= 20.0 - 1e-3), "{r:?}");
 }
 
-/// `continued` says some curves come from past the picked face's own source. The quarter cylinder
+/// `pieces` says which curves come from past the picked face's own source. The quarter cylinder
 /// R10 alone: its bottom arc offset 5 is its own. On the issue's sheet (#34046) the plane's left
 /// edge (x = 0) offset 25 has every geodesic run 20 over the plane and 5 on round the cylinder, but
 /// from the picked edge alone (its chain stops at the sheet's corners): one line up z at the arc's
@@ -415,7 +421,7 @@ fn an_offset_from_the_picked_edge_alone_is_not_continued() {
     let lone = extrude_sheet(&Plane::XY, &[vec![quarter]], 0.0, 10.0).unwrap();
     let at = Vec3::new(20.0 + 10.0 * (-0.5f64).det_cos(), 10.0 + 10.0 * (-0.5f64).det_sin(), 0.0);
     let r = offset_on_face(&lone, 0, OffsetFrom::Edge(at), 5.0, Vec3::new(at.x, at.y, 5.0), TOL).unwrap();
-    assert!(!r.curves.is_empty() && !r.continued, "{r:?}");
+    assert!(!r.curves.is_empty() && !continued(&r), "{r:?}");
 
     let body = extrude_sheet(&Plane::XY, &[vec![Seg2::Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(20.0, 0.0) }, quarter]], 0.0, 10.0).unwrap();
     let on_plane = Vec3::new(10.0, 0.0, 5.0);
@@ -425,7 +431,7 @@ fn an_offset_from_the_picked_edge_alone_is_not_continued() {
     assert!(r.curves.iter().all(|c| points(c, 16).iter().all(|p| (p.x - x).abs() < 1e-3)), "{r:?}");
     let total: f64 = r.curves.iter().map(length).sum();
     assert!((total - 10.0).abs() < 2e-3, "{total}");
-    assert!(!r.continued, "{r:?}");
+    assert!(!continued(&r), "{r:?}");
 }
 
 /// Carrying on that fails says so and keeps the face's own offset. A plane 200 long (y = 0) runs
@@ -481,7 +487,7 @@ fn a_piece_of_the_chain_that_folds_is_said() {
     let r = offset_on_face(&body, face, OffsetFrom::Edge(Vec3::new(10.0, 0.0, 0.0)), 5.0, on_a, TOL).unwrap();
     let total: f64 = r.curves.iter().map(length).sum();
     assert!((total - 20.0).abs() < 1e-3 && r.curves.iter().all(|c| points(c, 16).iter().all(|p| (p.y - 5.0).abs() < 1e-6)), "{total} {r:?}");
-    assert!(!r.continued, "{r:?}");
+    assert!(!continued(&r), "{r:?}");
     assert!(r.warnings.iter().any(|w| w.contains("folds over itself")), "{r:?}");
 }
 
@@ -501,13 +507,13 @@ fn a_stop_in_any_part_of_an_offset_comes_back_as_a_stop() {
     let plane = (0..2).find(|&f| crate::iso::FaceTrims::new(&body, f).unwrap().uv_of(on_plane, 1e-6).is_some()).unwrap();
     let edge = || offset_on_face(&body, plane, OffsetFrom::Edge(Vec3::new(10.0, 0.0, 0.0)), 5.0, on_plane, TOL);
     let first = edge().unwrap();
-    assert!(first.continued, "{first:?}");
+    assert!(continued(&first), "{first:?}");
     let curves = || offset_on_face(&body, plane, OffsetFrom::Curves(&first.curves), 3.0, on_plane, TOL);
     let calls: [(&str, &dyn Fn() -> Result<FaceOffset>); 2] = [("edge", &edge), ("curves", &curves)];
     let mut lost = Vec::new();
     for (from, call) in calls {
         let whole = call().unwrap();
-        assert!(whole.continued && whole.warnings.is_empty(), "{from}: {whole:?}");
+        assert!(continued(&whole) && whole.warnings.is_empty(), "{from}: {whole:?}");
         let counting = CancelToken::after_polls(u64::MAX);
         assert_eq!(cancel::within(&counting, call).unwrap(), whole, "{from}");
         let polls = counting.polls().unwrap();
@@ -519,16 +525,22 @@ fn a_stop_in_any_part_of_an_offset_comes_back_as_a_stop() {
                 lost.push(format!("{from}, cancelled at poll {at} of {polls}: {r:?}"));
             }
         }
-        let mut stopped = 0;
+        let (mut stopped, mut enough) = (0, false);
         for limit in std::iter::once(0).chain((0..40).map(|i| 1u64 << i)) {
             match fuel::within(Fuel::Limit(limit), call) {
                 Err(KernelError::Stopped(_)) => stopped += 1,
-                Ok(r) if r == whole => break,
+                Ok(r) if r == whole => {
+                    enough = true;
+                    break;
+                }
                 r => lost.push(format!("{from}, {limit} units a call: {r:?}")),
             }
         }
         if stopped == 0 {
             lost.push(format!("{from}: no limit stopped it"));
+        }
+        if !enough {
+            lost.push(format!("{from}: no limit was enough"));
         }
     }
     assert!(lost.is_empty(), "{} stops lost:\n{}", lost.len(), lost.join("\n"));
@@ -567,4 +579,61 @@ fn an_offset_that_folds_beside_a_smooth_edge_is_made_in_bounded_work() {
     // the reason some of it is missing: a fold, not the outline
     assert!(r.warnings.len() == 1 && r.warnings[0].contains("folds"), "{r:?}");
     assert!(polls <= 500_000, "{polls} polls");
+}
+
+/// The offset of what is picked is refused where none of its own is left, whatever runs on from it
+/// (#34046), as a face alone refuses it. Two coplanar sheets sewn along x = 20: A, x in [0, 20] and
+/// y in [0, 5], and B, x in [20, 40] and y in [0, 20], whose bottom edges run on into each other.
+/// From A's, 3 up, the offset is the line y = 3 over both, 20 on each; 8 up it is off A everywhere,
+/// though B's, the line y = 8, is there. From B's edge that is the picked one's own, and stays.
+#[test]
+fn an_offset_with_nothing_left_of_the_picked_edges_own_is_refused() {
+    let patch = |corners: &[[f64; 2]]| {
+        let corners: Vec<Vec2> = corners.iter().map(|p| Vec2::new(p[0], p[1])).collect();
+        patch_region(&Plane::XY, &Region2 { outer: Loop2::polygon(&corners), holes: vec![] }).unwrap()
+    };
+    let a = patch(&[[0.0, 0.0], [20.0, 0.0], [20.0, 5.0], [0.0, 5.0]]);
+    let b = patch(&[[20.0, 0.0], [40.0, 0.0], [40.0, 20.0], [20.0, 20.0], [20.0, 5.0]]);
+    let body = stitch(&[&a, &b], 1e-6).unwrap();
+    let holding = |p: Vec3| {
+        let holds = |f: usize| {
+            let trims = crate::iso::FaceTrims::new(&body, f).unwrap();
+            trims.uv_of(p, 1e-6).is_some_and(|uv| trims.contains(uv, [1e-6; 2]))
+        };
+        (0..2).find(|&f| holds(f)).unwrap()
+    };
+    let from = |x: f64, distance: f64| {
+        let on = Vec3::new(x, 2.0, 0.0);
+        offset_on_face(&body, holding(on), OffsetFrom::Edge(Vec3::new(x, 0.0, 0.0)), distance, on, TOL)
+    };
+    let both = from(10.0, 3.0).unwrap();
+    assert!(continued(&both), "{both:?}");
+    let total: f64 = both.curves.iter().map(length).sum();
+    assert!((total - 40.0).abs() < 1e-3, "{total} {both:?}");
+    let e = from(10.0, 8.0).unwrap_err().to_string();
+    assert!(e.contains("runs off the face everywhere"), "{e}");
+    let own = from(30.0, 8.0).unwrap();
+    assert!(!continued(&own), "{own:?}");
+    let total: f64 = own.curves.iter().map(length).sum();
+    assert!((total - 20.0).abs() < 1e-3, "{total} {own:?}");
+}
+
+/// Where the whole body cannot be read for the faces that carry on, the offset stays on the face
+/// picked and says why; a body of one face has none, and says nothing. On the issue's sheet
+/// (#34046) the plane's bottom edge offset 5 is then the plane's own, z = 5 and 20 long.
+#[test]
+fn an_offset_on_a_body_that_cannot_be_read_whole_says_why_it_stays() {
+    let line = Seg2::Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(20.0, 0.0) };
+    let quarter = Seg2::Arc { center: Vec2::new(20.0, 10.0), radius: 10.0, start: -PI / 2.0, sweep: PI / 2.0 };
+    for (profile, faces) in [(vec![line, quarter], 2), (vec![line], 1)] {
+        let body = extrude_sheet(&Plane::XY, &[profile], 0.0, 10.0).unwrap();
+        body.ops.refuse(crate::body::OpsRefusal { why: "surface derive failed".into(), internal: false });
+        let on_plane = Vec3::new(10.0, 0.0, 2.0);
+        let plane = (0..faces).find(|&f| crate::iso::FaceTrims::new(&body, f).unwrap().uv_of(on_plane, 1e-6).is_some()).unwrap();
+        let r = offset_on_face(&body, plane, OffsetFrom::Edge(Vec3::new(10.0, 0.0, 0.0)), 5.0, on_plane, TOL).unwrap();
+        let total: f64 = r.curves.iter().map(length).sum();
+        assert!((total - 20.0).abs() < 1e-6, "{total} {r:?}");
+        let said = r.warnings.iter().any(|w| w.contains("could not be read") && w.contains("surface derive failed"));
+        assert_eq!((said, r.warnings.len()), (faces > 1, faces - 1), "{r:?}");
+    }
 }

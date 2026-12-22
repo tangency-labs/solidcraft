@@ -100,6 +100,12 @@ pub struct Wire {
     /// curves). Set when the link is resolved, with `pts`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exact: Vec<WireCurve>,
+    /// Of an offset curve's link (`LinkSource::FaceOffset`): the persistent name of the model edge
+    /// or face the picked source runs on along that this curve comes from. Empty for a curve of the
+    /// picked source itself, and for every other link's. A refresh keeps the curve's id only with a
+    /// curve from the same piece ([`Sketch::refresh_link_wires`]).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub source: String,
 }
 
 /// One exact piece of a 3D sketch curve ([`Wire::exact`]): a record curve on its interval.
@@ -501,16 +507,31 @@ impl Sketch {
 
     /// Replace a link's wires (ids are kept in order; extra wires get new ids).
     pub fn set_link_wires(&mut self, id: &str, wires: &[Vec<Vec3>]) -> Result<()> {
+        self.set_link_wires_from(id, wires, &[])
+    }
+
+    /// [`Self::set_link_wires`] with the piece of the link's source each wire comes from
+    /// ([`Wire::source`], one each; an empty list: each from the source itself). An id is kept, in
+    /// order, only by a wire from the piece it named; the others go, and a wire from a piece the
+    /// link had no curve of gets a new one.
+    pub fn set_link_wires_from(&mut self, id: &str, wires: &[Vec<Vec3>], sources: &[String]) -> Result<()> {
         if self.link(id).is_none() {
             return Err(SketchError::Unknown(id.into()));
         }
         let ws = clean_wires(wires)?;
+        if !sources.is_empty() && sources.len() != ws.len() {
+            return Err(SketchError::Invalid(format!("link {id}: {} 3D curves come from {} pieces", ws.len(), sources.len())));
+        }
         self.wire_budget(Some(id), ws.len(), ws.iter().map(Vec::len).sum())?;
-        let old: Vec<String> = self.link_wires(id).iter().filter_map(|i| self.wires.get(*i).map(|w| w.id.clone())).collect();
+        let mut old: std::collections::BTreeMap<String, std::collections::VecDeque<String>> = std::collections::BTreeMap::new();
+        for w in self.wires.iter().filter(|w| w.link.as_deref() == Some(id)) {
+            old.entry(w.source.clone()).or_default().push_back(w.id.clone());
+        }
         self.wires.retain(|w| w.link.as_deref() != Some(id));
         for (k, pts) in ws.into_iter().enumerate() {
-            let wid = match old.get(k) {
-                Some(o) => o.clone(),
+            let source = sources.get(k).cloned().unwrap_or_default();
+            let wid = match old.get_mut(&source).and_then(std::collections::VecDeque::pop_front) {
+                Some(o) => o,
                 None => self.fresh(if pts.len() == 1 { "q" } else { "w" })?,
             };
             self.wires.push(Wire {
@@ -524,7 +545,40 @@ impl Sketch {
                 arc: None,
                 control: None,
                 exact: Vec::new(),
+                source,
             });
+        }
+        Ok(())
+    }
+
+    /// [`Self::set_link_wires_from`] and [`Self::set_link_wire_curves`] for a link read again, or
+    /// neither: refused, the link as it was, where the fresh wires do not fit the sketch, and where
+    /// none comes from the source itself though the link has a curve of it, or none from any piece
+    /// it has a curve of. The link's reference is lost then: what is left is not what its ids name.
+    pub fn refresh_link_wires(&mut self, id: &str, wires: &[Vec<Vec3>], sources: &[String], exact: &[Vec<WireCurve>]) -> Result<()> {
+        let held: std::collections::BTreeSet<&str> = self.wires.iter().filter(|w| w.link.as_deref() == Some(id)).map(|w| w.source.as_str()).collect();
+        let from = |piece: &str| if sources.is_empty() { piece.is_empty() } else { sources.iter().any(|s| s == piece) };
+        if !held.is_empty() && !wires.is_empty() && ((held.contains("") && !from("")) || !held.iter().any(|&piece| from(piece))) {
+            return Err(SketchError::Invalid("no curve comes from the source its curves came from; last geometry retained".into()));
+        }
+        if exact.len() != wires.len() {
+            return Err(SketchError::Invalid(format!("link {id} has {} 3D curves, not {}", wires.len(), exact.len())));
+        }
+        self.set_link_wires_from(id, wires, sources)?;
+        self.set_link_wire_curves(id, exact)
+    }
+
+    /// Say which piece of its source each of a new link's wires comes from ([`Wire::source`]), in
+    /// their order (an empty list: each from the source itself).
+    pub fn set_link_wire_sources(&mut self, id: &str, sources: &[String]) -> Result<()> {
+        let wires = self.link_wires(id);
+        if !sources.is_empty() && wires.len() != sources.len() {
+            return Err(SketchError::Invalid(format!("link {id}: {} 3D curves come from {} pieces", wires.len(), sources.len())));
+        }
+        for (i, source) in wires.into_iter().zip(sources) {
+            if let Some(w) = self.wires.get_mut(i) {
+                w.source.clone_from(source);
+            }
         }
         Ok(())
     }
@@ -565,6 +619,7 @@ impl Sketch {
             arc: None,
             control: None,
             exact: Vec::new(),
+            source: String::new(),
         });
         Ok(id)
     }
@@ -596,6 +651,7 @@ impl Sketch {
             arc: Some(arc),
             control: None,
             exact: Vec::new(),
+            source: String::new(),
         });
         Ok(id)
     }
@@ -617,6 +673,7 @@ impl Sketch {
             arc: None,
             control: Some(WireControl { degree }),
             exact: Vec::new(),
+            source: String::new(),
         });
         Ok(id)
     }
@@ -1006,6 +1063,47 @@ mod tests {
         assert_eq!(wire.space, WireSpace::Component);
         assert_eq!(sk.legacy_wire_space(wire), WireSpace::World);
         assert_eq!(sk.wires.iter().find(|w| w.id == id).unwrap().space, WireSpace::World);
+    }
+
+    /// The curves of an offset's link by the piece of its source each comes from (#34046): two of
+    /// the picked source's own, w1 and w2, one of the edge N, w3, and one of the edge M, w4.
+    /// - N gone, M keeps w4, though it comes third now, and w3 is not given to another.
+    /// - One of the source's own gone, w2 goes, and the curve of a new piece L gets a new id.
+    /// - Nothing left of the source's own, or nothing of any piece the link had: refused, and the
+    ///   sketch is as it was.
+    /// A link saved before has no pieces: every curve is the source's own, kept by its place.
+    #[test]
+    fn a_links_wires_keep_their_ids_with_the_piece_they_come_from() {
+        let mut sk = Sketch::new();
+        let source = LinkSource::Edge { body: "B".into(), at: Vec3::ZERO };
+        let wire = |x: f64| vec![Vec3::new(x, 0.0, 0.0), Vec3::new(x, 0.0, 1.0)];
+        let link = sk.add_link_with_wires(LinkKind::Include, source, &[], &[wire(0.0), wire(1.0), wire(2.0), wire(3.0)]).unwrap();
+        let names = |list: &[&str]| list.iter().map(ToString::to_string).collect::<Vec<_>>();
+        let held = |sk: &Sketch| sk.wires.iter().map(|w| (w.id.clone(), w.pts[0].x, w.source.clone())).collect::<Vec<_>>();
+        let row = |id: &str, x: f64, piece: &str| (id.to_string(), x, piece.to_string());
+        let refresh = |sk: &mut Sketch, xs: &[f64], pieces: &[&str]| {
+            let wires: Vec<_> = xs.iter().map(|x| wire(*x)).collect();
+            sk.refresh_link_wires(&link, &wires, &names(pieces), &vec![Vec::new(); xs.len()])
+        };
+        let mut saved_before = sk.clone();
+        refresh(&mut saved_before, &[5.0, 6.0, 7.0], &["", "", "N"]).unwrap();
+        assert_eq!(held(&saved_before), [row("w1", 5.0, ""), row("w2", 6.0, ""), row("w5", 7.0, "N")]);
+
+        sk.set_link_wire_sources(&link, &names(&["", "", "N", "M"])).unwrap();
+        let made = sk.clone();
+        refresh(&mut sk, &[0.0, 1.0, 3.0], &["", "", "M"]).unwrap();
+        assert_eq!(held(&sk), [row("w1", 0.0, ""), row("w2", 1.0, ""), row("w4", 3.0, "M")]);
+        refresh(&mut sk, &[0.0, 3.0, 4.0], &["", "M", "L"]).unwrap();
+        assert_eq!(held(&sk), [row("w1", 0.0, ""), row("w4", 3.0, "M"), row("w5", 4.0, "L")]);
+        // the pieces are saved with the sketch
+        let read: Sketch = serde_json::from_value(serde_json::to_value(&sk).unwrap()).unwrap();
+        assert_eq!(held(&read), held(&sk));
+
+        let mut sk = made.clone();
+        for pieces in [["N", "M"], ["L", "K"]] {
+            assert!(refresh(&mut sk, &[8.0, 9.0], &pieces).is_err());
+            assert_eq!(sk, made);
+        }
     }
 
     #[test]

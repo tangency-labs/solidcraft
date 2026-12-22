@@ -48,7 +48,7 @@ const EDGE_STEPS: usize = 48;
 
 pub use solidcraft_kernel_api::op_values::OffsetFrom;
 
-pub use solidcraft_kernel_api::op_values::FaceOffset;
+pub use solidcraft_kernel_api::op_values::{FaceOffset, OffsetPiece};
 
 /// One source curve on its range, the face it lies on (into which an edge's offset goes), and
 /// the side to offset to.
@@ -61,6 +61,8 @@ struct Source {
     /// A piece of an edge's tangent chain other than the edge picked: one that cannot be offset
     /// is left out (the chain stops before it) rather than refusing the offset.
     chained: bool,
+    /// The piece of what was picked it is, which each of its curves is given with.
+    piece: OffsetPiece,
 }
 
 /// The faces an offset runs over: the picked face alone, or it and the faces joined to it across
@@ -271,12 +273,18 @@ pub fn offset_on_face_to(
     let accept = size * 1e-6 + 1e-6;
     // the faces joined to this one across smooth edges, this one first (alone where the walk
     // fails; a stop is passed on)
-    let form = match body.ops_body_result("offset curve", || KernelError::Invalid(String::new())) {
+    let mut warnings: Vec<String> = Vec::new();
+    let form = match body.ops_body_result("offset curve", || KernelError::Invalid("offset curve: a mesh body".into())) {
         Ok(form) => Some(form),
         Err(e @ KernelError::Stopped(_)) => return Err(e),
-        Err(_) => None,
+        Err(e) => {
+            // a lone face has none to run on to
+            if body.record().faces.len() > 1 {
+                warnings.push(not_joined(&why(&e)));
+            }
+            None
+        }
     };
-    let mut warnings: Vec<String> = Vec::new();
     let faces = match &form {
         Some(form) => {
             let (ops, order) = &**form;
@@ -316,6 +324,8 @@ pub fn offset_on_face_to(
     let sheet = crate::surfaces::face_sheet(body, face)?;
     let mut edge_at = None;
     let mut stopped_at = Vec::new();
+    // whether some of the source is the edge picked or lies on the face picked
+    let mut picked = matches!(from, OffsetFrom::Edge(_));
     // the ends of the edge pieces that made a curve: where the chain built stops
     let mut built_ends: Vec<[Vec3; 2]> = Vec::new();
     let sources = match from {
@@ -343,8 +353,7 @@ pub fn offset_on_face_to(
             };
             // a lone face's edge alone, as before; its ends are where its chain stops
             let mut pieces: Vec<(usize, usize)> = if region.ops.is_some() { pieces } else { vec![(index, face)] };
-            // the picked edge's offset first, as before the chain: a refresh that reuses curve
-            // ids by place keeps it where it was (the wires join in any order)
+            // the picked edge's offset first, as before the chain
             pieces.sort_by_key(|&p| p != (index, face));
             let mut out = Vec::with_capacity(pieces.len());
             for (e, f) in pieces {
@@ -386,6 +395,9 @@ pub fn offset_on_face_to(
                         // joined face, or one of its parts on this face) that cannot be sided is
                         // left out; a curve wholly on this face is sided or refused as before
                         let whole = f == face && run == *range;
+                        // a run no longer than the reading of the faces only touches the next one
+                        let lies = whole || longer(curve, run, accept.max(near))?;
+                        picked |= f == face && lies;
                         let side = if whole {
                             curve_side(curve, run, sheet.record(), toward, distance, size, on.accept)?
                         } else {
@@ -395,9 +407,7 @@ pub fn offset_on_face_to(
                                 Ok(side) => side,
                                 Err(e @ KernelError::Stopped(_)) => return Err(e),
                                 Err(e) => {
-                                    // a run no longer than the reading of the faces only touches
-                                    // the next one
-                                    if longer(curve, run, accept.max(near)) {
+                                    if lies {
                                         warnings.push(left_out(&e));
                                     }
                                     continue;
@@ -409,13 +419,13 @@ pub fn offset_on_face_to(
                             (true, OffsetSide::Left) => OffsetSide::Right,
                             (true, OffsetSide::Right) => OffsetSide::Left,
                         };
-                        out.push(Source { curve: curve.clone(), range: run, face: f, side, chained: !whole });
+                        let piece = if f == face { OffsetPiece::Picked } else { OffsetPiece::Face(f) };
+                        out.push(Source { curve: curve.clone(), range: run, face: f, side, chained: !whole, piece });
                     }
                 }
             }
             // the parts on the picked face first, each group in the source's order: a source that
-            // now runs on (an offset curve's own wire) may start on a joined face, and curve ids
-            // go by place
+            // now runs on (an offset curve's own wire) may start on a joined face
             out.sort_by_key(|s| s.face != face);
             out
         }
@@ -424,13 +434,13 @@ pub fn offset_on_face_to(
     // near a face (capped, `on_face_reading`) is on it; on a face alone, main's reading
     let inside = |p: Vec3| region.holds_any(p);
     let mut out =
-        FaceOffset { curves: Vec::new(), deviation: 0.0, clipped: false, edge_at, stopped_at: Vec::new(), continued: false, warnings: Vec::new() };
+        FaceOffset { curves: Vec::new(), pieces: Vec::new(), deviation: 0.0, clipped: false, edge_at, stopped_at: Vec::new(), warnings: Vec::new() };
     for s in sources {
         let mut stayed = None;
         let Runs { left, offsets } = match region.built(&s, distance, tolerance, &mut stayed) {
             Ok(made) => made,
             Err(e) if s.chained && !matches!(e, KernelError::Stopped(_)) => {
-                if longer(&s.curve, s.range, accept.max(near)) {
+                if longer(&s.curve, s.range, accept.max(near))? {
                     warnings.push(left_out(&e));
                 }
                 continue;
@@ -470,13 +480,20 @@ pub fn offset_on_face_to(
             out.curves.extend(pieces.into_iter().map(|r| (curve.clone(), r)));
         }
         if out.curves.len() > before {
-            out.continued |= s.chained;
+            out.pieces.resize(out.curves.len(), s.piece);
             built_ends.extend(ends);
         }
     }
     stopped_at.extend(run_ends(&built_ends, accept));
     if out.curves.is_empty() {
         return Err(KernelError::Invalid(format!("offset curve: at {distance} mm the offset runs off the face everywhere; use a smaller distance")));
+    }
+    // what runs on from the source is not the offset of the source: refused where none of its own
+    // is left, as a face alone refuses it
+    if picked && !out.pieces.contains(&OffsetPiece::Picked) {
+        return Err(KernelError::Invalid(format!(
+            "offset curve: at {distance} mm the offset of the source picked runs off the face everywhere, though the source runs on beyond the face; use a smaller distance"
+        )));
     }
     out.stopped_at = stopped_at;
     // each once, however many pieces it is said of
@@ -488,11 +505,14 @@ pub fn offset_on_face_to(
     Ok(out)
 }
 
-/// Whether `curve` over `range` runs farther than `reach` from its start (at eight points along it).
-fn longer(curve: &brep::Curve, [a, b]: [f64; 2], reach: f64) -> bool {
-    let Ok(c) = ExactCurve::read(curve) else { return true };
-    let Some(start) = c.point(a) else { return true };
-    (1..=8).any(|k| c.point(a + (b - a) * f64::from(k) / 8.0).is_none_or(|p| p.dist(start) > reach))
+/// Whether `curve` over `range` is longer than `reach` (the kernel's arc length; so read where it
+/// has none).
+fn longer(curve: &brep::Curve, range: [f64; 2], reach: f64) -> Result<bool> {
+    match solidcore_ops::curve::arc_length(curve, Some(range)) {
+        Ok(length) => Ok(length > reach),
+        Err(e) if crate::body::ops_stopped(&e) => Err(refused(e)),
+        Err(_) => Ok(true),
+    }
 }
 
 /// The points of a source's two ends, its range's ends on its curve.
@@ -608,7 +628,11 @@ fn edge_source(body: &Body, face: usize, at: Vec3, size: f64) -> Result<(Source,
     }
     let edge = r.edges.get(index).ok_or_else(|| KernelError::Invalid("offset curve: a loop names a missing edge".into()))?;
     let side = if forward { OffsetSide::Left } else { OffsetSide::Right };
-    Ok((Source { curve: edge.parameters().clone(), range: edge.interval, face, side, chained: false }, Vec3::from(p), index))
+    Ok((
+        Source { curve: edge.parameters().clone(), range: edge.interval, face, side, chained: false, piece: OffsetPiece::Picked },
+        Vec3::from(p),
+        index,
+    ))
 }
 
 /// Edge `edge` of face `face` as a source into the face, the side the loop's direction gives
@@ -630,7 +654,7 @@ fn edge_piece(body: &Body, face: usize, edge: usize) -> Result<Source> {
         .ok_or_else(missing)?;
     let e = r.edges.get(edge).ok_or_else(missing)?;
     let side = if forward { OffsetSide::Left } else { OffsetSide::Right };
-    Ok(Source { curve: e.parameters().clone(), range: e.interval, face, side, chained: true })
+    Ok(Source { curve: e.parameters().clone(), range: e.interval, face, side, chained: true, piece: OffsetPiece::Edge(edge) })
 }
 
 /// The side of a curve on the face `toward` lies on: an offset by a small step to the left, and

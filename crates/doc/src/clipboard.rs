@@ -766,6 +766,13 @@ impl crate::Feature {
                         }
                     }
                 }
+                // A name with no copy stays as it is: empty, it would say the curve comes from the
+                // picked source itself.
+                for wire in sketch.wires.iter_mut().filter(|w| !w.source.is_empty()) {
+                    if let Ok(n) = remap_topology_faces(&wire.source, ids, bodies, frozen_faces) {
+                        wire.source = n;
+                    }
+                }
             }
             K::FrameEndCap { ends, .. } => {
                 for end in ends {

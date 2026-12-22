@@ -357,7 +357,19 @@ fn promote_curve(sk: &Sketch, ci: usize, id: &str, plane: Plane, copy: bool) -> 
 }
 
 fn promoted_wire(id: String, pts: Vec<Vec3>, fit: Vec<Vec3>, exact: Vec<WireCurve>) -> Wire {
-    Wire { id, pts, fit, exact, space: WireSpace::Component, link: None, arc: None, control: None, ink_diameter: None, ink_color: None }
+    Wire {
+        id,
+        pts,
+        fit,
+        exact,
+        space: WireSpace::Component,
+        link: None,
+        arc: None,
+        control: None,
+        ink_diameter: None,
+        ink_color: None,
+        source: String::new(),
+    }
 }
 
 fn carry_wire(wire: &mut Wire, matrix: &Matrix) {
