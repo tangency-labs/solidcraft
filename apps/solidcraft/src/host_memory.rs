@@ -38,7 +38,7 @@ pub fn sample_system() -> Option<HostMemory> {
 }
 
 /// Not through `sysinfo`: it lists every process of the computer to read one, which takes
-/// milliseconds, and this runs before every command.
+/// milliseconds, and the crash journal asks for this before each command.
 fn sample_process_private_bytes() -> Option<u64> {
     let counters = winsafe::HPROCESS::GetCurrentProcess().GetProcessMemoryInfo().ok()?;
     Some(counters.PrivateUsage as u64)
