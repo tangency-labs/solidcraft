@@ -33,3 +33,26 @@ fn a_patterned_cylinder_cut_and_planar_trims_0_69_0_saved_rebuild_the_same() {
     let rebuilt = plate(&mut s);
     assert!(rel(rebuilt.0, exact) < 1e-9 && (rebuilt.1, rebuilt.2) == (25, 72), "rebuilt: {rebuilt:?}");
 }
+
+/// `spline-plate-flush-cut-0.69.0.sc`, saved by SolidCraft 0.69.0: the plate of #36480 (2 thick,
+/// between y 3 and a cubic spline that runs along y = 0 in two places), cut by a box with a face on
+/// y = 0 (`Trim`), then a hole of diameter 1 through its top face (`Bore`, feature 5; `Trim` is 4). The higher-order contact
+/// change (#35153, the `*-ssi-higher-order-contact.txt` pending files) rebuilds the cut on open: it
+/// must give the saved body again, not a refusal, and so must building it anew. The volume is the plate's area above y = 0,
+/// 40 + 29/240 less 1.8391885473894636 (integrals of the cubic pieces), twice, less π/2.
+#[test]
+fn a_spline_plate_cut_flush_0_69_0_saved_rebuilds_the_same() {
+    let exact = 2.0 * (40.0 + 29.0 / 240.0 - 1.839_188_547_389_463_6) - std::f64::consts::FRAC_PI_2;
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/spline-plate-flush-cut-0.69.0.sc");
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path}));
+    let saved = plate(&mut s);
+    assert!(rel(saved.0, exact) < 1e-7 && (saved.1, saved.2) == (8, 18), "as 0.69.0 saved it: {saved:?}");
+    let said = s.settle_recheck(true);
+    assert!(said.is_empty(), "nothing to say: {said:?}");
+    for suppressed in [true, false] {
+        run(&mut s, "timeline.suppress", json!({"feature": 4, "suppressed": suppressed}));
+    }
+    let rebuilt = plate(&mut s);
+    assert!(rel(rebuilt.0, exact) < 1e-7 && (rebuilt.1, rebuilt.2) == (8, 18), "rebuilt: {rebuilt:?}");
+}

@@ -532,6 +532,23 @@ fn fillet_max_finds_the_largest_radius_that_works() {
     assert_eq!(fillet_max(&b, &[Vec3::new(500.0, 0.0, 5.0)], 1.0, FilletTurn::Mitre).unwrap_err().to_string(), e.to_string());
 }
 
+/// Two upright edges of a 40 x 30 x 20 block that share no face (#33882). R25 rounds each on its
+/// own: 24000 less (1 − π/4)·25² along 20, twice, 18634.95 mm³. R50 overflows both faces of each
+/// edge, and the two rounds meet past them: SMLib's result encloses no positive volume (turned
+/// inside out), which is refused as too large, never returned as a body.
+#[test]
+fn rounds_of_two_edges_that_would_turn_the_block_inside_out_are_refused() {
+    let b = extrude(&Plane::XY, &[rect(40.0, 30.0)], 0.0, 20.0).unwrap().pop().unwrap();
+    let edges = [Vec3::new(40.0, 0.0, 10.0), Vec3::new(0.0, 30.0, 10.0)];
+    let (fits, gone) = fillet_removing(&b, &edges, 25.0, FilletTurn::Mitre).unwrap();
+    assert!(gone.is_empty(), "{gone:?}");
+    let want = 24000.0 - 2.0 * (1.0 - PI / 4.0) * 625.0 * 20.0;
+    assert!((want - 18634.95).abs() < 0.005, "{want}");
+    assert!(rel(measure(&fits).unwrap().volume, want) < 1e-6, "{}", measure(&fits).unwrap().volume);
+    let e = fillet_removing(&b, &edges, 50.0, FilletTurn::Mitre).unwrap_err();
+    assert!(matches!(e, KernelError::TooLarge(_)), "{e}");
+}
+
 /// T-5606: rounds of both bottom rims of a tube with 1 mm walls (radii 4 and 5) meet at the
 /// wall's middle at 0.5, so R1 on both is refused naming 0.5, which builds. Searching from that
 /// name the search builds it and refuses the next size up (0.501): two blends, where bisecting
@@ -6133,6 +6150,48 @@ fn a_refusal_to_move_faces_keeps_its_cause() {
     assert_eq!(call_error(&solidcraft_smlib::Error::Refused(solidcore_ops::Error::Argument)).offset, None);
     // The words are the library's own, as before.
     assert_eq!(call_error(&refused(Why::EdgeVanishes)).words, refused(Why::EdgeVanishes).to_string());
+}
+
+/// A face SMLib's refusal names, by its index among the faces of the copy it was given, is told
+/// as a face of the body's record: the same index for a copy in the record's own order, the
+/// record face the copy's numbering gives otherwise, and none where the numbering isn't known or
+/// the face isn't the record's. The error keeps its words and its failure code.
+#[test]
+fn a_refusal_names_its_face_in_the_record_s_numbering() {
+    use crate::offset_backend::{on_face, record_face, refused_face};
+    use solidcore_ops::error::OffsetRefusal as Why;
+    use solidcraft_smlib::history::Order;
+    let refused = |face| solidcraft_smlib::Error::Refused(solidcore_ops::Error::OffsetRefused { face, why: Why::EdgeVanishes });
+    assert_eq!(refused_face(&refused(Some(4))), Some(4));
+    assert_eq!(refused_face(&refused(None)), None);
+    let diagnosed = solidcraft_smlib::Error::RefusedWithDiagnostic {
+        refusal: solidcore_ops::Error::OffsetRefused { face: Some(2), why: Why::EdgeVanishes },
+        diagnostic: "a diagnostic".into(),
+    };
+    assert_eq!(refused_face(&diagnosed), Some(2));
+    assert_eq!(refused_face(&solidcraft_smlib::Error::Refused(solidcore_ops::Error::Argument)), None);
+    // numbering: identity, mapped, unknown, past the record
+    let identity = Order::default();
+    let mapped = Order { faces: vec![5, 3, 0, 1, 2, 4], ..Order::default() };
+    assert_eq!(record_face(Some(&identity), 4, 6), Some(4));
+    assert_eq!(record_face(Some(&mapped), 0, 6), Some(5));
+    assert_eq!(record_face(Some(&mapped), 1, 6), Some(3));
+    assert_eq!(record_face(None, 1, 6), None);
+    assert_eq!(record_face(Some(&identity), 6, 6), None);
+    assert_eq!(record_face(Some(&mapped), 6, 6), None);
+    assert_eq!(record_face(Some(&Order { faces: vec![9], ..Order::default() }), 0, 6), None);
+    // the call's error names the face, in its own words and with its code
+    let code = solidcraft_kernel_api::ErrorCode { call: "draft".into(), kind: 3, operation: "offset::draft".into(), class: "refusal".into() };
+    let error = crate::failure::with_code(crate::smlib_error("SMLib draft: operation", refused(Some(1))), Some(code.clone()));
+    let words = error.to_string();
+    let named = on_face(error, Some(3));
+    let KernelError::Wrapper { error: call, .. } = &named else { panic!("{named:?}") };
+    assert_eq!(call.face, Some(3));
+    assert_eq!(named.to_string(), words);
+    assert_eq!(crate::failure::code_for(&named), Some(code));
+    // no face, and any other error, as it was
+    let plain = KernelError::Invalid("no".into());
+    assert_eq!(on_face(plain.clone(), Some(3)), plain);
 }
 
 /// #28696: a body revolved from one Bézier that leaves the axis square to it (a smooth nose)

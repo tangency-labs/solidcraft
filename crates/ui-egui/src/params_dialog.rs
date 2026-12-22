@@ -730,7 +730,7 @@ fn sections<'a>(visible: &[&'a Row], sort: ui_kit::Sort) -> Sections<'a> {
     // every frame (#2733).
     let mut groups: Vec<(&str, Vec<&Row>)> = Vec::new();
     let mut indices = std::collections::HashMap::new();
-    for r in visible.iter().copied().filter(|r| !redesign::named(r)) {
+    for r in visible.iter().copied().filter(|r| redesign::in_dimensions(r)) {
         let index = *indices.entry(r.group.as_str()).or_insert_with(|| {
             groups.push((&r.group, Vec::new()));
             groups.len() - 1
@@ -2803,6 +2803,35 @@ mod tests {
     }
 
     #[test]
+    fn naming_a_sketch_dimension_keeps_it_in_its_sketch() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.call("ui.resize", json!({"width": 1280, "height": 720}));
+        h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [50, 30]})).unwrap();
+        h.app.run("sketch.dimension", json!({"entities": ["l1"], "value": 50})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.start("parameters.change");
+        h.frames(4);
+        h.step(&json!({"click":{"handle":"params:view:dimensions"}})).unwrap();
+        h.frames(3);
+        if crate::scenario::handle_at("param:name_it:d1").is_none() {
+            h.step(&json!({"click":{"handle":"dialog:table:parameters:group:model:Sketch1"}})).unwrap();
+            h.frames(3);
+        }
+        h.step(&json!({"click":{"handle":"param:name_it:d1"}})).unwrap();
+        h.frames(3);
+        h.run(&json!([{"key":"A","cmd":true},{"text":"width"},{"key":"Enter"}])).unwrap();
+        h.frames(3);
+        assert!(h.app.params.as_ref().unwrap().redesign.view == redesign::View::Named);
+        assert!(crate::scenario::handle_at("param:width").is_some());
+        h.step(&json!({"click":{"handle":"params:view:dimensions"}})).unwrap();
+        h.frames(3);
+        assert!(crate::scenario::handle_at("param:width").is_some());
+        assert!(crate::scenario::handle_at("param:d1").is_none());
+    }
+
+    #[test]
     fn params_redesign_star_asks_for_a_name_and_escape_cancels_both() {
         let mut h = redesign_model();
         let row = rows(&mut h.app).into_iter().find(|r| r.source == "feature").unwrap();
@@ -2906,7 +2935,7 @@ mod tests {
         let shown = sections(&visible, ui_kit::Sort::Listed);
         assert_eq!(shown.favorites.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(), ["width"]);
         assert_eq!(shown.users.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(), ["hole_radius"]);
-        assert_eq!(shown.groups[0].1.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(), ["d1"]);
+        assert_eq!(shown.groups[0].1.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(), ["d1", "hole_radius"]);
     }
 
     #[test]
@@ -4245,15 +4274,15 @@ mod tests {
             (vec!["d10", "Alpha", "s_d1"], vec!["width", "d2", "d1", "s_d3", "b_len", "b_h", "s_d2"]),
             "unsorted: the listed order"
         );
-        assert!(groups.is_empty(), "renamed model dimensions belong in Named");
+        assert_eq!(groups, [("Sketch1".to_owned(), vec!["s_d3", "s_d1", "s_d2"])]);
         let (fav, users, groups) = shown(ui_kit::Sort::Ascending);
         assert_eq!(fav, ["Alpha", "d10", "s_d1"]);
         assert_eq!(users, ["b_h", "b_len", "d1", "d2", "s_d2", "s_d3", "width"]);
-        assert!(groups.is_empty());
+        assert_eq!(groups, [("Sketch1".to_owned(), vec!["s_d1", "s_d2", "s_d3"])]);
         let (fav, users, groups) = shown(ui_kit::Sort::Descending);
         assert_eq!(fav, ["s_d1", "d10", "Alpha"]);
         assert_eq!(users, ["width", "s_d3", "s_d2", "d2", "d1", "b_len", "b_h"]);
-        assert!(groups.is_empty());
+        assert_eq!(groups, [("Sketch1".to_owned(), vec!["s_d3", "s_d2", "s_d1"])]);
     }
 
     /// #9706: the Filter box reads expressions too, so a parameter's name lists every parameter
