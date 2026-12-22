@@ -124,6 +124,10 @@ pub(crate) struct Lineage {
     /// a face it did not split. Only the feature's own step has them: a later step's lineage reads
     /// the names they gave.
     pub(crate) pieces: Option<Arc<Vec<Option<String>>>>,
+    /// The faces among `history`'s origins that are parts of one turn of the face they were merged
+    /// into (two half turns joined into a ring, #14423; see [`Traced::step`]): such a face goes on
+    /// answering to each part's name.
+    pub(crate) turned: Vec<FaceOrigin>,
 }
 
 impl Lineage {
@@ -140,7 +144,7 @@ impl Lineage {
 
     /// `body` as it is: every face and edge its own, named as `operand` names them.
     pub(crate) fn of(body: &Body, operand: Operand) -> Lineage {
-        Lineage { history: History::identity(body), operands: vec![Arc::new(operand)], cap_pieces: Vec::new(), pieces: None }
+        Lineage { history: History::identity(body), operands: vec![Arc::new(operand)], cap_pieces: Vec::new(), pieces: None, turned: Vec::new() }
     }
 
     /// The lineage of `result`, made by one kernel operation from operands whose lineages are
@@ -164,7 +168,8 @@ impl Lineage {
             return None;
         }
         let operands: Vec<Arc<Operand>> = inputs.iter().flat_map(|l| l.operands.iter().cloned()).collect();
-        (history.operands == operands.len()).then_some(Lineage { history, operands, cap_pieces: Vec::new(), pieces: None })
+        let turned = placed(inputs).flat_map(|(first, l)| l.turned.iter().filter_map(move |o| moved_up(*o, first))).collect();
+        (history.operands == operands.len()).then_some(Lineage { history, operands, cap_pieces: Vec::new(), pieces: None, turned })
     }
 
     /// This lineage for a moved copy of what feature `feature` built (instance `instance` of a
@@ -189,7 +194,7 @@ impl Lineage {
                 _ => op.clone(),
             })
             .collect();
-        Lineage { history: self.history.clone(), operands, cap_pieces: self.cap_pieces.clone(), pieces: None }
+        Lineage { history: self.history.clone(), operands, cap_pieces: self.cap_pieces.clone(), pieces: None, turned: self.turned.clone() }
     }
 
     /// What the body this is the lineage of is a copy or a change of: its first operand, through
@@ -263,7 +268,13 @@ impl Lineage {
             .iter()
             .map(|piece| {
                 let history = piece.history()?.clone();
-                (history.operands == 1).then(|| Lineage { history, operands: vec![stage.clone()], cap_pieces: Vec::new(), pieces: None })
+                (history.operands == 1).then(|| Lineage {
+                    history,
+                    operands: vec![stage.clone()],
+                    cap_pieces: Vec::new(),
+                    pieces: None,
+                    turned: Vec::new(),
+                })
             })
             .collect()
     }
@@ -279,7 +290,7 @@ impl Lineage {
                 let history = piece.history()?.clone();
                 let body = crate::ModelBody::new(String::new(), whole.clone(), 0);
                 let stage = Arc::new(Operand::Stage(Box::new(Stage { body, lineage: lineage.clone(), names: OnceLock::new(), edge_names: false })));
-                (history.operands == 1).then(|| Lineage { history, operands: vec![stage], cap_pieces: Vec::new(), pieces: None })
+                (history.operands == 1).then(|| Lineage { history, operands: vec![stage], cap_pieces: Vec::new(), pieces: None, turned: Vec::new() })
             })
             .collect()
     }
@@ -437,7 +448,11 @@ impl Traced {
     /// `result`, made by one kernel operation from `inputs` (in its operand order).
     pub fn step(result: Body, inputs: &[&Traced]) -> Traced {
         let lineages: Option<Vec<&Lineage>> = inputs.iter().map(|t| t.lineage.as_ref()).collect();
-        let lineage = lineages.and_then(|l| Lineage::step(&result, &l));
+        let lineage = lineages.and_then(|l| {
+            let mut lineage = Lineage::step(&result, &l)?;
+            lineage.turned = turned_by_step(&result, inputs, &l, std::mem::take(&mut lineage.turned));
+            Some(lineage)
+        });
         Traced { body: result, lineage, recipe: None }
     }
 
@@ -504,10 +519,56 @@ impl Traced {
             }
             let body = crate::ModelBody::new(String::new(), self.body.clone(), 0);
             let stage = Arc::new(Operand::Stage(Box::new(Stage { body, lineage: l.clone(), names: OnceLock::new(), edge_names: named })));
-            Some(Lineage { history, operands: vec![stage], cap_pieces: Vec::new(), pieces: None })
+            Some(Lineage { history, operands: vec![stage], cap_pieces: Vec::new(), pieces: None, turned: Vec::new() })
         });
         Traced { body: result, lineage: staged.or(step.lineage), recipe: None }
     }
+}
+
+/// Each of `inputs` with the place of its first operand among all of theirs.
+fn placed<'a>(inputs: &'a [&'a Lineage]) -> impl Iterator<Item = (usize, &'a Lineage)> {
+    inputs.iter().scan(0, |next, l| {
+        let first = *next;
+        *next += l.operands.len();
+        Some((first, *l))
+    })
+}
+
+/// A face's origin with its operand `first` places on; `None` for any other origin.
+fn moved_up(origin: FaceOrigin, first: usize) -> Option<FaceOrigin> {
+    match origin {
+        FaceOrigin::Face { operand, face } => Some(FaceOrigin::Face { operand: operand + first, face }),
+        _ => None,
+    }
+}
+
+/// [`Lineage::turned`] of `result`, made by one kernel operation from `inputs` (their lineages
+/// `lineages`), `turned` what the inputs bring along. A face of the result merged from several
+/// faces of the inputs is compared with each of them (the kernel's
+/// [`solidcraft_kernel::part_of_turn`]): one that is a part of its turn goes on the list, unless
+/// it was itself merged from faces that are not; one that is not takes what it was made of off.
+/// A face the kernel cannot answer for is no part.
+fn turned_by_step(result: &Body, inputs: &[&Traced], lineages: &[&Lineage], mut turned: Vec<FaceOrigin>) -> Vec<FaceOrigin> {
+    let Some(history) = result.history() else { return turned };
+    let places: Vec<(usize, &Lineage)> = placed(lineages).collect();
+    let mut not: Vec<FaceOrigin> = Vec::new();
+    for (whole, prov) in history.faces.iter().enumerate().filter(|(_, prov)| prov.origins.len() > 1) {
+        for origin in &prov.origins {
+            let FaceOrigin::Face { operand, face } = *origin else { continue };
+            let (Some(input), Some(&(first, lineage))) = (inputs.get(operand), places.get(operand)) else { continue };
+            let Some(made_of) = lineage.history.faces.get(face) else { continue };
+            let made_of = made_of.origins.iter().filter_map(|o| moved_up(*o, first));
+            if !solidcraft_kernel::part_of_turn((&input.body, face), (result, whole)).unwrap_or(false) {
+                not.extend(made_of);
+            } else if let [one] = made_of.collect::<Vec<_>>().as_slice() {
+                turned.push(*one);
+            }
+        }
+    }
+    turned.retain(|o| !not.contains(o));
+    turned.sort_unstable();
+    turned.dedup();
+    turned
 }
 
 /// How the bodies a feature builds from a profile name their faces: what each profile segment's
@@ -1116,6 +1177,7 @@ pub(crate) fn sheet_lineage(before: Option<SheetBefore<'_>>, sheet: &crate::Surf
                         operands: vec![Arc::new(Operand::Body(b.name.to_string()))],
                         cap_pieces: Vec::new(),
                         pieces: None,
+                        turned: Vec::new(),
                     }
                 }
             };
@@ -1197,7 +1259,13 @@ pub(crate) fn sheet_lineage(before: Option<SheetBefore<'_>>, sheet: &crate::Surf
     // tells apart pieces nothing around them may (a round panel's, whose rims are all one curve's).
     let cap_pieces = crate::sheet::fold_cap_roles(sheet);
     let Some(first) = first else {
-        return Some(Lineage { history, operands: vec![Arc::new(Operand::Grown { body: None, faces: grown })], cap_pieces, pieces: None });
+        return Some(Lineage {
+            history,
+            operands: vec![Arc::new(Operand::Grown { body: None, faces: grown })],
+            cap_pieces,
+            pieces: None,
+            turned: Vec::new(),
+        });
     };
     // A face grown from faces of the body as the feature found it is named after their names;
     // where the feature made that body so far, after the faces of the model before them.
@@ -1234,7 +1302,7 @@ pub(crate) fn sheet_lineage(before: Option<SheetBefore<'_>>, sheet: &crate::Surf
     history.substitute(0, &first.history).ok()?;
     let mut operands = first.operands.clone();
     operands.push(Arc::new(Operand::Grown { body: body_name, faces: grown }));
-    (history.operands == operands.len()).then_some(Lineage { history, operands, cap_pieces, pieces: None })
+    (history.operands == operands.len()).then_some(Lineage { history, operands, cap_pieces, pieces: None, turned: Vec::new() })
 }
 
 /// The role of a face a sheet's build made for `part` (see `SheetPart`), the `place`th of the faces

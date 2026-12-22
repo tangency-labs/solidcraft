@@ -377,6 +377,7 @@ fn for_space(tool: &Traced, k: u32) -> Traced {
         // The same body, so the same faces: what a feature split them into stays as it is.
         cap_pieces: l.cap_pieces.clone(),
         pieces: l.pieces.clone(),
+        turned: l.turned.clone(),
     });
     Traced { body: tool.body.clone(), lineage, recipe: None }
 }

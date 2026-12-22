@@ -52,7 +52,8 @@ pub(crate) struct FaceInfo {
     pub aliases: Vec<String>,
     /// Other names of this very face: the roles besides its first of a face the feature that
     /// built it made from several (a side drawn in collinear pieces is one face, made by each).
-    /// A reference by one of them finds the face as its name does.
+    /// A reference by one of them finds the face as its name does. So do the names of the parts of
+    /// one turn joined into it (two half turns that make a ring, #14423).
     pub synonyms: Vec<String>,
     /// The stems of the faces around it: what tells it apart from other pieces of its face.
     pub bounds: BTreeSet<String>,
@@ -124,6 +125,8 @@ struct Named {
     ordinal: Option<usize>,
     /// See [`FaceInfo::former`].
     former: Option<String>,
+    /// Whether it is a part of one turn of the face it is merged into (see [`Lineage::turned`]).
+    turned: bool,
 }
 
 /// Names of a body (`b`, made by `o`'s feature) from its lineage; `None` when the lineage does
@@ -135,7 +138,7 @@ pub(crate) fn derive(b: &ModelBody, o: &NamingOrigin, lineage: &Lineage) -> Opti
     }
     let operands: Vec<OperandNames> = lineage.operands.iter().map(|op| OperandNames::new(op, o)).collect::<Option<_>>()?;
     let fid = o.feature.id;
-    let mut named: Vec<Option<Named>> = h.faces.iter().map(|f| from_origins(f, &operands, fid)).collect();
+    let mut named: Vec<Option<Named>> = h.faces.iter().map(|f| from_origins(f, &operands, &lineage.turned, fid)).collect();
     if named.iter().any(Option::is_none) {
         let geometric = crate::naming::geometric_names(b, o, named.len());
         // A face only a tool without roles made (a thread's groove) is named from geometry, after
@@ -181,7 +184,7 @@ pub(crate) fn derive_exact_no_mesh(b: &ModelBody, o: &NamingOrigin, lineage: &Li
     }
     let operands: Vec<OperandNames> = lineage.operands.iter().map(|op| OperandNames::new_no_mesh(op, o)).collect::<Option<_>>()?;
     let fid = o.feature.id;
-    let named: Vec<Named> = h.faces.iter().map(|f| from_origins(f, &operands, fid)).collect::<Option<_>>()?;
+    let named: Vec<Named> = h.faces.iter().map(|f| from_origins(f, &operands, &lineage.turned, fid)).collect::<Option<_>>()?;
     let named = pushed_faces(named, o, h, &operands);
     let needed_centres = std::cell::Cell::new(false);
     let centres = || {
@@ -208,7 +211,7 @@ pub(crate) fn retired_skin_names(b: &ModelBody, o: &NamingOrigin, lineage: &Line
     let operands = lineage.operands.iter().map(|op| OperandNames::new(op, o)).collect::<Option<Vec<_>>>()?;
     // Do not enter derive's geometric fallback when exact history is incomplete.
     for face in &lineage.history.faces {
-        from_origins(face, &operands, o.feature.id)?;
+        from_origins(face, &operands, &lineage.turned, o.feature.id)?;
     }
     let names = derive(b, o, lineage)?;
     let centres = || crate::naming::face_centres(b).unwrap_or_default();
@@ -239,7 +242,7 @@ fn symmetric_thicken_former_names(
                     *origin = FaceOrigin::Offset { operand, face };
                 }
             }
-            from_origins(&face, operands, o.feature.id)
+            from_origins(&face, operands, &[], o.feature.id)
         })
         .collect();
     let Some(former) = former else { return names };
@@ -530,6 +533,7 @@ impl<'a> OperandNames<'a> {
                 origins: None,
                 ordinal: None,
                 former: info.former.clone(),
+                turned: false,
             })
         };
         match self.operand {
@@ -544,6 +548,7 @@ impl<'a> OperandNames<'a> {
                     origins: None,
                     ordinal: None,
                     former: n.former.as_ref().map(|f| format!("{f}@F{fid}.{instance}")),
+                    turned: false,
                 }
             }),
             Operand::Inner(_) => {
@@ -755,8 +760,9 @@ fn pushed_cap<'a>(roles: &[Vec<String>], sketch: &'a solidcraft_sketch::Sketch, 
     start.then_some((far?, link))
 }
 
-/// A face's name from what it came from; `None` when an origin cannot be named exactly.
-fn from_origins(face: &FaceProv, operands: &[OperandNames], fid: u64) -> Option<Named> {
+/// A face's name from what it came from; `None` when an origin cannot be named exactly. The parts of
+/// one turn (`turned`, see [`Lineage::turned`]) keep their names on the face they were merged into.
+fn from_origins(face: &FaceProv, operands: &[OperandNames], turned: &[FaceOrigin], fid: u64) -> Option<Named> {
     let mut origins: Vec<FaceOrigin> = face.origins.clone();
     origins.sort_unstable();
     let mut names: Vec<Named> = Vec::with_capacity(origins.len());
@@ -785,8 +791,11 @@ fn from_origins(face: &FaceProv, operands: &[OperandNames], fid: u64) -> Option<
             // these, and those come in as `Made` operands.
             FaceOrigin::Profile { .. } | FaceOrigin::Cap { .. } => return None,
         };
-        if !names.iter().any(|n| n.name == named.name) {
-            names.push(named);
+        let named = Named { turned: turned.contains(&origin), ..named };
+        match names.iter_mut().find(|n| n.name == named.name) {
+            // Two faces of one name count as parts of the turn only when both are.
+            Some(same) => same.turned &= named.turned,
+            None => names.push(named),
         }
     }
     merged(names).map(|n| Named { origins: Some(origins), ..n })
@@ -794,7 +803,8 @@ fn from_origins(face: &FaceProv, operands: &[OperandNames], fid: u64) -> Option<
 
 /// One name for a face made of faces with these names: the face they are all pieces of, else the
 /// first (the target's before a tool's); the others become aliases. The synonyms of the face
-/// whose name it takes stay its synonyms.
+/// whose name it takes stay its synonyms. The names of a part of one turn of the face are synonyms
+/// too: a ring joined from two half turns is one wall, and each half's name named that wall (#14423).
 fn merged(names: Vec<Named>) -> Option<Named> {
     let verified = names.iter().all(|n| n.verified);
     // One face's place along its definition; a face made of several has none.
@@ -818,7 +828,13 @@ fn merged(names: Vec<Named>) -> Option<Named> {
         _ => None,
     };
     for n in names {
-        let (kept, merged) = if n.name == name { (n.synonyms, n.aliases) } else { (Vec::new(), [vec![n.name], n.synonyms, n.aliases].concat()) };
+        let (kept, merged) = if n.name == name {
+            (n.synonyms, n.aliases)
+        } else if n.turned {
+            ([vec![n.name], n.synonyms].concat(), n.aliases)
+        } else {
+            (Vec::new(), [vec![n.name], n.synonyms, n.aliases].concat())
+        };
         for synonym in kept {
             if synonym != name && !synonyms.contains(&synonym) {
                 synonyms.push(synonym);
@@ -830,7 +846,7 @@ fn merged(names: Vec<Named>) -> Option<Named> {
             }
         }
     }
-    Some(Named { name, aliases, synonyms, verified, origins: None, ordinal, former })
+    Some(Named { name, aliases, synonyms, verified, origins: None, ordinal, former, turned: false })
 }
 
 /// The name the faces have in common: their stem, the faces their qualifiers share and the

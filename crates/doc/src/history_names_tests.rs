@@ -460,7 +460,7 @@ fn a_top_face_keeps_its_exact_name_after_a_thread_narrows_the_hole() {
     let unnamed = Operand::Made(vec![Vec::new()]);
     let one = OperandNames { operand: &unnamed, body: None, names: Arc::default(), edges: OnceLock::new(), no_mesh: false };
     let only = FaceProv { origins: vec![FaceOrigin::Face { operand: 0, face: 0 }], change: solidcraft_kernel::history::Change::Kept };
-    assert!(from_origins(&only, &[one], 1).is_none());
+    assert!(from_origins(&only, &[one], &[], 1).is_none());
 }
 
 /// The pieces of a round panel's cap a fold parted are named by the fold's role of each
@@ -789,7 +789,7 @@ mod one_pass_lineage {
     /// A lineage over bodies of the model whose history is `history`.
     fn over_bodies(history: History) -> Lineage {
         let operands = (0..history.operands).map(|i| Arc::new(Operand::Body(format!("B{i}")))).collect();
-        Lineage { history, operands, cap_pieces: Vec::new(), pieces: None }
+        Lineage { history, operands, cap_pieces: Vec::new(), pieces: None, turned: Vec::new() }
     }
 
     fn of(body: &Body, name: &str) -> Lineage {

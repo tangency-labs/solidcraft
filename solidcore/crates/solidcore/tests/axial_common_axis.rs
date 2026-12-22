@@ -226,6 +226,28 @@ fn circle(n: usize, r: f64, z: f64, half: bool) -> Vec<Vec3> {
         .collect()
 }
 
+/// Two rims of radius 3 at heights 1 and 5, whole or half round: the half is a part of the whole's
+/// turn; the lower rim alone, a half reaching to 4 only or one of radius 2, and the whole itself are not.
+#[test]
+fn a_part_of_a_turn_reaches_as_far_and_goes_less_far_round() {
+    let (o, z) = (v(1.0, 2.0, 0.0), v(0.0, 0.0, 1.0));
+    let band = |r: f64, top: f64, half: bool| {
+        let points = [circle(97, r, 1.0, half), circle(97, r, top, half)].concat();
+        spread_about_axis(o, z, &points, &[]).unwrap()
+    };
+    let whole = band(3.0, 5.0, false);
+    assert!((whole.low, whole.high) == (1.0, 5.0), "{whole:?}");
+    assert!(band(3.0, 5.0, true).is_part_of_turn(&whole, TOL));
+    for other in [
+        band(3.0, 1.0, false),
+        band(3.0, 4.0, true),
+        band(2.0, 5.0, true),
+        whole,
+    ] {
+        assert!(!other.is_part_of_turn(&whole, TOL), "{other:?}");
+    }
+}
+
 /// Points on a circle about the axis lie at its radius; a full circle of `n` leaves a gap of
 /// one `n`th of a turn, a half circle half a turn; a normal along the axis leans 1, one square
 /// to it 0, one at 60 degrees to it a half (T49, #24786).

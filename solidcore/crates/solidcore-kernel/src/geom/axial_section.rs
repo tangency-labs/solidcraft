@@ -534,7 +534,7 @@ pub fn screw_speed_range(
 /// that winds right round the line, as a thread's flanks do, leaves no wide gap) and the most a
 /// normal leans along it (`|n · axis|` of the unit normal, 0 with none: a wall extruded along the
 /// line never leans, a thread's flank does). A point within `1e-12` of the line's scale of it
-/// counts for the distances only; a normal of no length is skipped. `None` for a number that is
+/// counts for the distances and levels only; a normal of no length is skipped. `None` for a number that is
 /// not finite, a direction of no length or no points.
 #[must_use]
 pub fn spread_about_axis(
@@ -549,6 +549,7 @@ pub fn spread_about_axis(
     }
     let [k, e1, e2] = axis_dir.make_unit_ortho_vectors(None).ok()?;
     let (mut near, mut far) = (f64::INFINITY, f64::NEG_INFINITY);
+    let (mut low, mut high) = (f64::INFINITY, f64::NEG_INFINITY);
     let mut angles = Vec::new();
     for &p in points {
         if !finite(p) {
@@ -557,6 +558,8 @@ pub fn spread_about_axis(
         let w = p - axis_point;
         let r = k.cross(w).length();
         (near, far) = (near.min(r), far.max(r));
+        let level = w.dot(k);
+        (low, high) = (low.min(level), high.max(level));
         if r > 1e-12 * w.length().max(1.0) {
             angles.push(det::atan2(w.dot(e2), w.dot(e1)).rem_euclid(2.0 * PI));
         }
@@ -584,6 +587,8 @@ pub fn spread_about_axis(
         far,
         gap,
         lean,
+        low,
+        high,
     })
 }
 
@@ -598,6 +603,36 @@ pub struct AxisSpread {
     pub gap: f64,
     /// The most a normal leans along the axis: the greatest `|n · axis|` of the unit normals.
     pub lean: f64,
+    /// The least level of a point along the axis, from the axis point.
+    pub low: f64,
+    /// The greatest.
+    pub high: f64,
+}
+
+/// How much more of the turn than the whole a part of it leaves empty, at least (radians): more
+/// than the spacing of the points a face is sampled at round its axis.
+const PART_GAP: f64 = 0.1;
+
+/// How far a part's levels and distances may be from the whole's, over the whole's reach: a
+/// section that bulges between the sampled points is seen short of its end by less than this.
+const PART_REACH: f64 = 5e-3;
+
+impl AxisSpread {
+    /// Whether these points, of a face merged into the face `whole` is of, are a part of one turn
+    /// of it (tangency-labs/solidcraft#14423): both reach as far along the axis and from it, and
+    /// the part goes less of the way round. A face stacked on another along the axis reaches less
+    /// far than the two together; one that goes round as far as the whole is no part of the turn.
+    /// Both about one axis from one point, `tol` the model's tolerance.
+    #[must_use]
+    pub fn is_part_of_turn(&self, whole: &AxisSpread, tol: f64) -> bool {
+        let reach = tol + PART_REACH * ((whole.high - whole.low) + (whole.far - whole.near));
+        let same = |a: f64, b: f64| (a - b).abs() <= reach;
+        same(self.low, whole.low)
+            && same(self.high, whole.high)
+            && same(self.near, whole.near)
+            && same(self.far, whole.far)
+            && self.gap > whole.gap + PART_GAP
+    }
 }
 
 /// `count` points `radius` from the line through `axis_point` along `axis_dir`, at `level` along

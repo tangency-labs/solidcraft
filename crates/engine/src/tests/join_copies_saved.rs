@@ -85,34 +85,92 @@ fn is_ring(s: &mut Session, outer: f64, faces: u64, edges: u64, what: &str) {
     assert_eq!((b["kernel"]["faces"].as_u64(), b["kernel"]["edges"].as_u64()), (Some(faces), Some(edges)), "{what}");
 }
 
+/// Opens `fixture` (saved by 0.69.0) and checks that it shows as saved (`outer`, 6 faces, 12 edges),
+/// that the rebuild says it came out differently and keeps the saved body, and that Undo shows it
+/// rebuilt with every step in place.
+fn opened_and_rebuilt(fixture: &str, saved: impl Fn(&mut Session, &str)) -> Session {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(fixture);
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    saved(&mut opened, "shown as 0.69.0 saved it at first");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("A came out differently"), "{said}");
+    saved(&mut opened, "kept as saved");
+    run(&mut opened, "edit.undo", json!({}));
+    for f in &opened.doc.features {
+        assert_eq!(opened.model.result(f.id).and_then(|r| r.error.clone()), None, "{}", f.name);
+    }
+    opened
+}
+
 /// #14423: 0.69.0 left two half turns joined into a ring with each round wall in two halves (6
 /// faces, 12 edges); joined here, each wall is one face with one seam (4 faces, 6 edges: two rims
 /// and a seam on each wall). Offset Face moved the whole wall from a pick on either half in
 /// 0.69.0, so its saved ring is the one built fresh here, radius 20 + 2 - 1 = 21. The saved offset
-/// names `B`'s half, which is part of `A`'s face now: the design opens as saved, the rebuild says
-/// it came out differently and keeps the saved body, and that body can still be edited. Undo shows
-/// it rebuilt, the first offset asking for its face to be picked again (a merged face answers only
-/// to its own name).
+/// names `B`'s half, a part of the turn that is one wall now, so it still finds that wall: Undo
+/// shows the same ring rebuilt.
 #[test]
 fn half_rings_joined_and_offset_saved_by_0_69_0_keep_their_shape() {
     let mut fresh = Session::default();
     half_rings_joined_then_offset(&mut fresh);
     is_ring(&mut fresh, 21.0, 4, 6, "built here");
+    let mut opened = opened_and_rebuilt("half-rings-joined-offset-0.69.0.sc", |s, what| is_ring(s, 21.0, 6, 12, what));
+    is_ring(&mut opened, 21.0, 4, 6, "rebuilt");
+}
 
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/half-rings-joined-offset-0.69.0.sc");
-    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
-    run(&mut opened, "doc.open", json!({"path": path}));
-    is_ring(&mut opened, 21.0, 6, 12, "shown as 0.69.0 saved it at first");
-    let said = opened.settle_recheck(true).join(" ");
-    assert!(said.contains("A came out differently") && said.contains("6 faces saved, 4 rebuilt"), "{said}");
-    is_ring(&mut opened, 21.0, 6, 12, "kept as saved");
-    run(&mut opened, "solid.offset_face", json!({"faces": [[0, -21, 2.5]], "distance": 1}));
-    is_ring(&mut opened, 22.0, 6, 12, "the kept body offset");
-    run(&mut opened, "edit.undo", json!({}));
-    is_ring(&mut opened, 21.0, 6, 12, "that offset undone");
-    run(&mut opened, "edit.undo", json!({}));
-    let first = opened.doc.find_feature("OffsetFace1").unwrap().id;
-    let error = opened.model.result(first).and_then(|r| r.error.clone()).unwrap_or_default();
-    assert_eq!(solidcraft_doc::reselect_parts(&error), Some(("OffsetFace1", "F3:side:l2")), "{error}");
-    is_ring(&mut opened, 19.0, 4, 6, "rebuilt: only the second offset, 20 - 1");
+/// The same ring, its outer wall offset out by 1 with a pick on each half in one step
+/// (`half-rings-joined-offset-both-0.69.0.sc`): both names lead to the one wall, which moves once,
+/// to radius 21.
+#[test]
+fn half_rings_offset_on_both_halves_at_once_saved_by_0_69_0_move_the_wall_once() {
+    let mut opened = opened_and_rebuilt("half-rings-joined-offset-both-0.69.0.sc", |s, what| is_ring(s, 21.0, 6, 12, what));
+    is_ring(&mut opened, 21.0, 4, 6, "rebuilt");
+}
+
+/// The same ring, the outer edge at `z = 0` rounded by 1 with a pick on the second half's rim
+/// (`half-rings-joined-round-0.69.0.sc`). The round takes the section `1 - pi / 4` at the corner
+/// (20, 0) off all the way round: its centroid lies `(1/2 - (pi / 4) (1 - 4 / (3 pi))) / (1 - pi / 4)`
+/// in from the wall.
+#[test]
+fn half_rings_rounded_on_the_second_half_saved_by_0_69_0_keep_the_round() {
+    let off = 1.0 - PI / 4.0;
+    let inwards = (0.5 - PI / 4.0 * (1.0 - 4.0 / (3.0 * PI))) / off;
+    let want = 5.0 * PI * 300.0 - 2.0 * PI * (20.0 - inwards) * off;
+    let is_rounded = |s: &mut Session, what: &str| {
+        let v = volumes(s);
+        assert!(v.len() == 1 && rel(v[0], want) < 1e-9, "{what}: {v:?} against {want}");
+    };
+    let mut opened = opened_and_rebuilt("half-rings-joined-round-0.69.0.sc", is_rounded);
+    is_rounded(&mut opened, "rebuilt");
+}
+
+/// Only the parts of one turn answer to their old names on the face they were joined into. The
+/// ring's flat top is one face too, but a step that picked one half of it did not pick the rest,
+/// and neither did one that picked one of two like cylinders stacked end to end: those names still
+/// find no face.
+#[test]
+fn only_parts_of_one_turn_keep_their_names_on_a_merged_face() {
+    let found = |s: &Session, name: &str, at: [f64; 3]| {
+        solidcraft_doc::naming::locate_face(&s.model.state(), name, cad_values::Vec3::new(at[0], at[1], at[2])).map(|hit| hit.face)
+    };
+    let mut ring = Session::default();
+    run(&mut ring, "sketch.create", json!({"plane": "XZ", "name": "P"}));
+    run(&mut ring, "sketch.line", json!({"points": [[10, 0], [20, 0], [20, -5], [10, -5]], "closed": true}));
+    run(&mut ring, "sketch.finish", json!({}));
+    run(&mut ring, "solid.revolve", json!({"sketch": "P", "axis": "Z", "angle": "180 deg", "body_name": "A"}));
+    run(&mut ring, "solid.revolve", json!({"sketch": "P", "axis": "Z", "angle": "-180 deg", "body_name": "B"}));
+    run(&mut ring, "solid.combine", json!({"target": "A", "tools": ["B"], "operation": "join"}));
+    is_ring(&mut ring, 20.0, 4, 6, "joined");
+    let wall = found(&ring, "F2:side:l2", [0.0, 20.0, 2.5]);
+    assert!(wall.is_some() && found(&ring, "F3:side:l2", [0.0, -20.0, 2.5]) == wall, "{wall:?}");
+    assert!(found(&ring, "F2:side:l1", [0.0, 15.0, 0.0]).is_some());
+    assert_eq!(found(&ring, "F3:side:l1", [0.0, -15.0, 0.0]), None, "a flat face");
+
+    let mut rod = Session::default();
+    run(&mut rod, "solid.cylinder", json!({"radius": 5, "height": 10, "body_name": "A"}));
+    run(&mut rod, "solid.cylinder", json!({"base": [0, 0, 10], "radius": 5, "height": 10, "body_name": "B"}));
+    run(&mut rod, "solid.combine", json!({"target": "A", "tools": ["B"], "operation": "join"}));
+    assert_eq!(run(&mut rod, "inspect.measure", json!({}))["bodies"][0]["kernel"]["faces"], 3, "one side");
+    assert!(found(&rod, "F1:side", [5.0, 0.0, 5.0]).is_some());
+    assert_eq!(found(&rod, "F2:side", [5.0, 0.0, 15.0]), None, "a cylinder on top");
 }
