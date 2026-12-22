@@ -16446,48 +16446,19 @@ pub(crate) fn refresh_layout(app: &mut SolveApp, ctx: &egui::Context) {
                 return;
             };
             let navigation = if app.ui.show_navigation_bar { crate::navigation_bar_view::measured(app, ctx, rect).rect } else { Rect::NOTHING };
-            let orbit = crate::navigation_bar_view::canvas_caps(app).orbit;
+            let style = crate::view_gizmo::style(app);
+            // A small window's view shows the navigator only while it takes a third of its shorter side.
+            let fits =
+                crate::small_window::navigator_shown(ctx.content_rect().size(), crate::shell::panel_bounds(app, rect).size(), axis_view_size(style));
+            let axis = crate::navigation_bar_view::canvas_caps(app).orbit && fits;
             let position = app.preferences.navigator_position;
             let (usable, full) = usable;
             let layout = if app.viewport.card {
-                crate::viewport_layout::Layout::host_with_axis_at(
-                    rect,
-                    &usable,
-                    crate::view_gizmo::style(app),
-                    position,
-                    egui::Vec2::ZERO,
-                    navigation,
-                    orbit,
-                )
+                crate::viewport_layout::Layout::host_with_axis_at(rect, &usable, style, position, egui::Vec2::ZERO, navigation, axis)
             } else if let Some(confirm) = app.viewport.host_confirm {
-                crate::viewport_layout::Layout::host_with_retained_confirm_at(
-                    rect,
-                    &usable,
-                    crate::view_gizmo::style(app),
-                    position,
-                    confirm,
-                    navigation,
-                    orbit,
-                )
-            } else if orbit {
-                crate::viewport_layout::Layout::host_at(
-                    rect,
-                    &usable,
-                    crate::view_gizmo::style(app),
-                    position,
-                    crate::view_confirm::size(app),
-                    navigation,
-                )
+                crate::viewport_layout::Layout::host_with_retained_confirm_at(rect, &usable, style, position, confirm, navigation, axis)
             } else {
-                crate::viewport_layout::Layout::host_with_axis_at(
-                    rect,
-                    &usable,
-                    crate::view_gizmo::style(app),
-                    position,
-                    crate::view_confirm::size(app),
-                    navigation,
-                    false,
-                )
+                crate::viewport_layout::Layout::host_with_axis_at(rect, &usable, style, position, crate::view_confirm::size(app), navigation, axis)
             };
             let layout = if position == crate::prefs::NavigatorPosition::TopRight {
                 let beside = crate::shell::navigator_clears(app).into_iter().reduce(|a, b| if b.left() < a.left() { b } else { a });
