@@ -1058,10 +1058,7 @@ mod smlib {
         use solidcraft_smlib::Error as SmError;
         let typed = |why| SmError::RefusedWithDiagnostic { refusal: Ops::OffsetRefused { face: None, why }, diagnostic: "offset::…".into() };
         let cases = [
-            (
-                typed(Why::NotCertified { distance: -0.5 }),
-                "the kernel refuses the offset: its offset by -0.5 is neither proved regular nor proved to fold; no largest wall is certified",
-            ),
+            (typed(Why::NotCertified { distance: -0.5 }), "the kernel could not tell whether a face moved in that far would fold over itself"),
             (typed(Why::EdgeVanishes), "an edge of the wall closes to nothing"),
             (SmError::Refused(Ops::OffsetRefused { face: Some(3), why: Why::EdgeVanishes }), "an edge of the wall closes to nothing"),
             (typed(Why::Unsound { what: Unsoundness::NotManifoldSolid }), "the walls offset from this body do not close into a solid"),
@@ -1088,7 +1085,13 @@ mod smlib {
             let e = thinner_shell_hint(2.4, &failure, first.clone(), |w| w <= 0.6).to_string();
             assert!(e.contains(&format!("shell: the kernel refused a wall of 2.4 mm: {why}")) && e.contains("a wall of 0.6 mm builds"), "{e}");
             assert!(!e.contains("curves tighter") && !e.contains("curves too tightly") && !e.contains("offset::"), "{e}");
-            // where no thinner wall builds, the kernel's own refusal, naming its cause
+            // where no thinner wall builds, the kernel's own refusal, naming its cause; a face it
+            // could not settle, in plain words with what to do (#36479)
+            if matches!(&failure, SmError::RefusedWithDiagnostic { refusal: Ops::OffsetRefused { why: Why::NotCertified { .. }, .. }, .. }) {
+                let e = thinner_shell_hint(2.4, &failure, first, |_| false).to_string();
+                assert!(e.contains("a face of the body could not be moved in by 2.4 mm") && e.contains("add that shape after the Shell"), "{e}");
+                continue;
+            }
             assert_eq!(thinner_shell_hint(2.4, &failure, first.clone(), |_| false), first, "{failure:?}");
         }
     }

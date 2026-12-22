@@ -286,7 +286,14 @@ fn in_smlib_order(op: &str, faces: &[usize], order: &Order) -> Result<Vec<usize>
 }
 
 /// [`crate::shell`] through SMLib: walls of `thickness` inside, open at the selected faces.
+#[cfg(test)]
 pub(crate) fn shell(b: &Body, open: &[Vec3], thickness: f64) -> Result<Body> {
+    shell_with_walls(b, open, thickness).map(|(made, _)| made)
+}
+
+/// [`crate::shell`] through SMLib, with each place where a feature it left solid leaves the wall
+/// thicker than asked.
+pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Result<(Body, Vec<solidcraft_kernel_api::ThickWall>)> {
     if !(thickness.is_finite() && thickness > 1e-6) {
         return Err(KernelError::Invalid("shell thickness must be positive".into()));
     }
@@ -301,19 +308,19 @@ pub(crate) fn shell(b: &Body, open: &[Vec3], thickness: f64) -> Result<Body> {
     // alone (the plain call's contract), so this check is the one the result gets.
     let attempt = |t: f64| {
         crate::validation::validating(crate::Validation::EachStep, || {
-            let result = tagged.shell_faces(&opened, -t).map_err(|e| {
+            let (result, walls) = tagged.shell_faces_with_walls(&opened, -t).map_err(|e| {
                 *seen.borrow_mut() = Some(e.clone());
                 refused("shell", Some(t), e)
             })?;
-            finish_run("shell", b, &sb, order.clone(), result)
+            finish_run("shell", b, &sb, order.clone(), result).map(|made| (made, walls))
         })
         .0
     };
-    let (r, h) = match attempt(thickness) {
+    let ((r, h), walls) = match attempt(thickness) {
         Ok(done) => done,
         Err(first) => {
             let code = crate::failure::code_for(&first);
-            let failure = seen.borrow().clone();
+            let failure = seen.borrow().clone().map(|f| naming_the_body_s_face(f, order.as_ref()));
             // A fast run's refusal that the evaluation drops for a certified run of the same
             // shell needs no hint: each wall tried is a whole shell, and the certified run's
             // refusal, the one shown, tries them itself. A fast run says its hint depends on its
@@ -341,7 +348,15 @@ pub(crate) fn shell(b: &Body, open: &[Vec3], thickness: f64) -> Result<Body> {
         }
     };
     let h = h.and_then(|h| with_offsets(&r, b, h, thickness));
-    Ok(r.with_checked_history(h, &record::counts(&[b])))
+    let point = |[x, y, z]: [f64; 3]| Vec3::new(x, y, z);
+    let walls = walls.into_iter().map(|w| solidcraft_kernel_api::ThickWall {
+        face: b.nearest_face(point(w.outside)).map(|(_, face)| face),
+        at: point(w.at),
+        thickness: w.thickness,
+        asked: thickness,
+    });
+    let walls = walls.collect();
+    Ok((r.with_checked_history(h, &record::counts(&[b])), walls))
 }
 
 /// The largest wall a fold refusal names for a wall of `thickness`: the smallest radius the
@@ -375,7 +390,8 @@ pub(crate) fn thinner_walls(thickness: f64, largest: Option<f64>) -> Vec<f64> {
 /// thinner walls that `builds` is the one named, so the wall the message offers does work. Where
 /// none builds and the kernel refused the wall for folding, a face curving tighter than the wall
 /// is thick, the message says the wall is not the obstacle. Any other cause is the kernel's own
-/// refusal, `first`, kept as it is: a result that is not a solid at every wall is not a property
+/// refusal, `first`, kept as it is, but for a face it could not settle ([`not_settled`]), said in
+/// plain words with what to do: a result that is not a solid at every wall is not a property
 /// of the wall or of how the faces curve, and saying it is would blame valid input.
 pub(crate) fn thinner_shell_hint(thickness: f64, failure: &SmError, first: KernelError, mut builds: impl FnMut(f64) -> bool) -> KernelError {
     let largest = match failure {
@@ -399,7 +415,44 @@ pub(crate) fn thinner_shell_hint(thickness: f64, failure: &SmError, first: Kerne
              (a curve cut as many tiny flat pieces, for example); round the tight bend or rebuild the body with smoother faces"
             ))
         }
+        // (#36479) the kernel could settle neither way whether the face's offset folds: a dome's
+        // smooth tip, where the sides of its surface run together in one point
+        KernelError::Invalid(_) | KernelError::Failed(_) | KernelError::Wrapper { .. } if not_settled(failure).is_some() => {
+            let face = not_settled(failure).flatten().map_or_else(|| "a face of the body".to_owned(), |i| format!("face {i}"));
+            KernelError::Invalid(format!(
+                "shell: {face} could not be moved in by {t} mm: the kernel could not tell whether the face would fold over itself there \
+             (a dome's smooth tip can cause this), and no thinner wall it tried builds either; add that shape after the Shell, where it stays \
+             solid, or change the shape of that face"
+            ))
+        }
         other => other,
+    }
+}
+
+/// `failure` with the unsettled face it names ([`not_settled`]) numbered as the body numbers it,
+/// where the kernel's copy has its faces in another order.
+fn naming_the_body_s_face(mut failure: SmError, order: Option<&Order>) -> SmError {
+    use solidcore_ops::{Error as Ops, OffsetRefusal as Why};
+    if let SmError::Refused(Ops::OffsetRefused { face, why: Why::NotCertified { .. } })
+    | SmError::RefusedWithDiagnostic { refusal: Ops::OffsetRefused { face, why: Why::NotCertified { .. } }, .. } = &mut failure
+    {
+        *face = face.and_then(|i| match order {
+            Some(order) if order.faces.is_empty() => Some(i),
+            Some(order) => order.faces.get(i).copied(),
+            None => None,
+        });
+    }
+    failure
+}
+
+/// The face of a refusal that leaves open whether its offset folds, `None` inside where the
+/// refusal names no face; `None` for any other refusal.
+fn not_settled(failure: &SmError) -> Option<Option<usize>> {
+    use solidcore_ops::{Error as Ops, OffsetRefusal as Why};
+    match failure {
+        SmError::Refused(Ops::OffsetRefused { face, why: Why::NotCertified { .. } })
+        | SmError::RefusedWithDiagnostic { refusal: Ops::OffsetRefused { face, why: Why::NotCertified { .. } }, .. } => Some(*face),
+        _ => None,
     }
 }
 
@@ -423,6 +476,7 @@ fn shell_refusal_cause(failure: &SmError) -> String {
         r if r.not_solid_test().is_some() => NOT_SOLID.into(),
         Ops::OffsetRefused { why, .. } => match why {
             Why::Unsound { what: Unsoundness::NotManifoldSolid } => NOT_SOLID.into(),
+            Why::NotCertified { .. } => "the kernel could not tell whether a face moved in that far would fold over itself".into(),
             Why::EdgeVanishes => "an edge of the wall closes to nothing, where the wall is as thick as the part is there \
                                   (a thin crest or ridge, for example)"
                 .into(),
