@@ -7245,7 +7245,7 @@ fn drag_frame(s: &mut Session, p: &Value, live: bool) -> Result<(Value, Option<c
             && let Some(link) = super::sketch_create::text_link(sk, r).map(str::to_owned)
         {
             let moving = sk.link_points(&link).into_iter().filter_map(|i| sk.point(i).map(|p| (i, p))).collect();
-            super::sketch_create::move_text(sk, &link, to - from, 0.0, Vec2::ZERO, false)?;
+            super::sketch_create::move_text(sk, &link, to - from, 0.0, Vec2::ZERO)?;
             return Ok((drag::Dragged { reached: 1.0, moving, ..Default::default() }, Left::Unsolved));
         }
         // The held solves work on the dimensions' current values (a solved step applies them).

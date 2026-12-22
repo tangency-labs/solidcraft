@@ -619,42 +619,20 @@ pub(super) fn text_link<'a>(sk: &'a Sketch, entity: &str) -> Option<&'a str> {
     sk.link(link).filter(|source| source.kind == LinkKind::Text).map(|source| source.id.as_str())
 }
 
-/// Copy a text source onto a copied path curve `copied_path`, leaving the original untouched.
-pub(super) fn copy_text_on_path(
-    sk: &mut Sketch,
-    cmd: &str,
-    link: &str,
-    copied_path: String,
-    place: &impl Fn(Vec2) -> Vec2,
-    rotation: f64,
-) -> Result<Vec<usize>> {
-    let Some(LinkSource::Text { text, at, height, angle, font, mut style, mut exprs }) = sk.link(link).map(|l| l.source.clone()) else {
-        return Err(bad(cmd, "the selected source is not text"));
-    };
-    let new_at = place(at);
-    let new_angle = angle + rotation;
-    if new_at != at {
-        exprs.x = None;
-        exprs.y = None;
-    }
-    if rotation != 0.0 {
-        exprs.angle = None;
-    }
-    style.path = Some(copied_path);
-    let source = LinkSource::Text { text, at: new_at, height, angle: new_angle, font, style, exprs };
-    let geom = sk.text_source_geometry(&source).map_err(|e| bad(cmd, e.to_string()))?;
-    let copied = sk.add_link(LinkKind::Text, source, &geom)?;
-    Ok(sk.link_curves(&copied))
+pub(super) enum TextTarget {
+    InPlace,
+    /// A new text, with its new path ID when its path is also copied.
+    Copy(Option<String>),
 }
 
 /// Transform a text source as a unit; generated outlines remain linked and editable.
-pub(super) fn move_text(sk: &mut Sketch, link: &str, translate: Vec2, rotation: f64, center: Vec2, copy: bool) -> Result<Vec<usize>> {
+pub(super) fn move_text(sk: &mut Sketch, link: &str, translate: Vec2, rotation: f64, center: Vec2) -> Result<Vec<usize>> {
     let (sin, cos) = rotation.det_sin_cos();
     let place = move |q: Vec2| {
         let q = q - center;
         center + Vec2::new(q.x * cos - q.y * sin, q.x * sin + q.y * cos) + translate
     };
-    transform_text(sk, "sketch.move", link, &place, rotation, 1.0, copy)
+    transform_text(sk, "sketch.move", link, &place, rotation, 1.0, TextTarget::InPlace)
 }
 
 /// Place a text source as a unit: its baseline start goes where `place` takes it, its angle
@@ -667,12 +645,15 @@ pub(super) fn transform_text(
     place: &dyn Fn(Vec2) -> Vec2,
     rotation: f64,
     factor: f64,
-    copy: bool,
+    target: TextTarget,
 ) -> Result<Vec<usize>> {
-    let Some(LinkSource::Text { text, at, height, angle, font, style, mut exprs }) = sk.link(link).map(|l| l.source.clone()) else {
+    let Some(LinkSource::Text { text, at, height, angle, font, mut style, mut exprs }) = sk.link(link).map(|l| l.source.clone()) else {
         return Err(bad(cmd, "the selected source is not text"));
     };
-    if style.path.is_some() {
+    let copy = matches!(target, TextTarget::Copy(_));
+    if let TextTarget::Copy(Some(path)) = target {
+        style.path = Some(path);
+    } else if style.path.is_some() {
         return Err(bad(cmd, "a text on a path follows its curve: move the curve, or take the text off it"));
     }
     let moved = place(at);
@@ -690,8 +671,8 @@ pub(super) fn transform_text(
         exprs.height = None;
     }
     let (at, height, angle) = (moved, height * factor, angle + rotation);
-    let geom = solidcraft_sketch::text_geometry_styled(font.as_deref(), &text, at, height, angle, &style, None)?;
     let source = LinkSource::Text { text, at, height, angle, font, style, exprs };
+    let geom = sk.text_source_geometry(&source)?;
     let link = if copy {
         sk.add_link(LinkKind::Text, source, &geom)?
     } else {

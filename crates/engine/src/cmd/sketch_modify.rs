@@ -6958,10 +6958,8 @@ fn move_copy_in_plane(s: &mut Session, p: &Value) -> Result<Value> {
                     .and_then(|&ci| sk.curves.get(ci))
                     .map(|cu| cu.id.clone());
                 let construction: Vec<bool> = sk.link_curves(&link).into_iter().filter_map(|i| sk.curves.get(i).map(|c| c.construction)).collect();
-                let new_cs = match copied_path {
-                    Some(path) => super::sketch_create::copy_text_on_path(sk, cmd, &link, path, &f, ang)?,
-                    None => super::sketch_create::move_text(sk, &link, t, ang, c, true)?,
-                };
+                let target = super::sketch_create::TextTarget::Copy(copied_path);
+                let new_cs = super::sketch_create::transform_text(sk, cmd, &link, &f, ang, 1.0, target)?;
                 for (&index, construction) in new_cs.iter().zip(construction) {
                     if let Some(curve) = sk.curves.get_mut(index) {
                         curve.construction = construction;
@@ -6998,7 +6996,7 @@ fn move_copy_in_plane(s: &mut Session, p: &Value) -> Result<Value> {
         }
         let mut text_curves = Vec::new();
         for link in links {
-            text_curves.extend(super::sketch_create::move_text(sk, &link, t, ang, c, false)?);
+            text_curves.extend(super::sketch_create::move_text(sk, &link, t, ang, c)?);
         }
         with_ellipse_axes(sk, &mut cs);
         let mut groups = groups;
@@ -7098,7 +7096,7 @@ fn transform(s: &mut Session, p: &Value) -> Result<Value> {
         }
         let mut text_curves = Vec::new();
         for link in links {
-            text_curves.extend(super::sketch_create::transform_text(sk, cmd, &link, &f, ang, k, false)?);
+            text_curves.extend(super::sketch_create::transform_text(sk, cmd, &link, &f, ang, k, super::sketch_create::TextTarget::InPlace)?);
         }
         let mut groups = with_groups(sk, &mut cs, &ps, true);
         with_ellipse_axes(sk, &mut cs);
