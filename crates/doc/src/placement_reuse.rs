@@ -563,7 +563,7 @@ fn local_replayed_features(
             if tc != f.component {
                 return false;
             }
-            let (op, targets, scope) = super::copy_targets(before, f, src);
+            let (op, targets, scope) = super::copy_targets(doc, before, f, src);
             if scope.component != f.component || !boolean_targets_local(doc, components, before, &scope, op, &targets) {
                 return false;
             }
@@ -591,9 +591,11 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
     }
     match &f.kind {
         // It reads its anchors' placements from the root.
-        FeatureKind::CableBody { route: _ } => false,
+        FeatureKind::CableBody { .. } => false,
         FeatureKind::Import { file: _, step: _, components: _, skip: _, records: _, body_index: _ }
-        | FeatureKind::MeshImport { file: _, meshes: _ } => no_attachments(f),
+        | FeatureKind::MeshImport { file: _, meshes: _ }
+        // A given net is stored in its component's frame and reads nothing of the model.
+        | FeatureKind::SurfaceFromNet { net: _ } => no_attachments(f),
         FeatureKind::Sketch { plane, sketch } => {
             no_attachments(f)
                 && sketch.links.is_empty()
@@ -774,6 +776,15 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
                     None => modified_or_created_bodies_owned_by(doc, components, before, after, f.component, true),
                 }
         }
+        FeatureKind::PartingDraft { plane, angle: _, method: _, split: _, normal: _, body, exclude: _ } => {
+            no_edge_attachments(f)
+                && local_plane(plane, 0)
+                && face_names_owned_by(doc, components, before, f, f.component)
+                && match body {
+                    Some(name) => body_owned_by(doc, components, before, &name.0, f.component),
+                    None => modified_or_created_bodies_owned_by(doc, components, before, after, f.component, true),
+                }
+        }
         FeatureKind::Draft { faces: _, angle: _, neutral, pull: _, body } => {
             no_edge_attachments(f)
                 && local_plane(neutral, 0)
@@ -864,6 +875,8 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
                 && modified_or_created_bodies_owned_by(doc, components, before, after, f.component, false)
         }
         FeatureKind::Pattern {
+            faces,
+            faces_body: _,
             body_name_template: _,
             body_name_start: _,
             features,
@@ -876,7 +889,8 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
             join: _,
             blend_copies_together: _,
         } => {
-            if !no_attachments(f) || !pat_components.is_empty() || doc.is_component_pattern(f.id) || !placements.is_empty() {
+            // A pattern of picked faces is not reused across placements.
+            if !faces.is_empty() || !no_attachments(f) || !pat_components.is_empty() || doc.is_component_pattern(f.id) || !placements.is_empty() {
                 return false;
             }
             if !local_pattern_kind(doc, before, components, pattern, f.component) {
@@ -936,6 +950,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
             tool_sheet: _,
             tool_faces: _,
             tool_bodies,
+            tool_body_features,
             sketch,
             line: _,
             curves: _,
@@ -955,6 +970,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
             no_edge_attachments(f)
                 && face_names_owned_by(doc, components, before, f, f.component)
                 && body_owned_by(doc, components, before, &body.0, f.component)
+                && tool_body_features.is_empty()
                 && tool_ok
         }
         FeatureKind::Combine {
@@ -1027,7 +1043,20 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
                     None => before.surface_sheets.last().is_some_and(|s| body_owned_by(doc, components, before, &s.body, f.component)),
                 }
         }
-        FeatureKind::SheetFold { sketch, curve: _, a: _, b: _, angle: _, radius: _, position: _, flip: _, fixed: _, stays: _, body } => {
+        FeatureKind::SheetFold {
+            sketch,
+            curve: _,
+            a: _,
+            b: _,
+            angle: _,
+            radius: _,
+            position: _,
+            flip: _,
+            fixed: _,
+            stays: _,
+            side_as_before: _,
+            body,
+        } => {
             no_attachments(f)
                 && sketch.is_none_or(|sk| own_sketch(doc, components, sk.0, f.component))
                 && match body {
@@ -1222,6 +1251,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
         | FeatureKind::Align { .. }
         | FeatureKind::CellGrid { .. }
         | FeatureKind::LivingHinge { .. }
+        | FeatureKind::SolidSweep { .. }
         | FeatureKind::TabSlot { .. }
         | FeatureKind::ShaftSpline { .. }
         | FeatureKind::SheetCornerJoin { .. }
@@ -1252,9 +1282,11 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
         | FeatureKind::SurfaceBlend { .. }
         | FeatureKind::SurfaceBoundary { .. }
         | FeatureKind::SurfaceNetwork { .. }
+        | FeatureKind::SurfaceTspline { .. }
         | FeatureKind::SurfaceMatch { .. }
         | FeatureKind::SurfaceFair { .. }
         | FeatureKind::SurfaceRebuild { .. }
+        | FeatureKind::EditFace { .. }
         | FeatureKind::SurfaceMorph { .. }
         | FeatureKind::SurfaceTrim { .. }
         | FeatureKind::SurfaceFillet { .. }
@@ -1270,6 +1302,9 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
 fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
     let Document {
         load_warnings: _,
+        // Which parts the built beads touch: read from the beads, never an input.
+        weld_touches: _,
+        body_name_log: _,
         newer_file: _,
         render,
         format,
@@ -1318,6 +1353,8 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         // Display only: no feature's geometry depends on it.
         edgeless_bodies: _,
         triangle_edge_bodies: _,
+        // Read only where mass is worked out: no feature's geometry depends on it.
+        massless_bodies: _,
         user_materials,
         appearances,
         body_components,
@@ -1350,8 +1387,11 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         container_generator: _,
         // The route a design was saved on is a record; the process's route builds it.
         kernel: _,
-        // Weld graphics do not feed feature evaluation.
+        // Weld graphics and their sequence do not feed feature evaluation.
+        weld_sequence: _,
         welds: _,
+        weld_bodies: _,
+        weld_symbol_look: _,
         weld_execution_class: _,
         bend_notes: _,
         // The names of deleted features only label error messages.

@@ -1743,7 +1743,7 @@ impl JsonSchema for ToolFace {
     fn json_schema(generator: &mut SchemaGenerator) -> Schema {
         let point = generator.subschema_for::<Point3>();
         json_schema!({
-            "description": "A face of a body, its surface extended: the body's name and a point in mm on the face.",
+            "description": "A face of a body, its surface extended (a plane, a cylinder or a cone runs on by itself; a bounded surface, such as a spline's, is continued straight past the edges where its cut would end inside what it cuts): the body's name and a point in mm on the face.",
             "type": "object",
             "properties": {"body": {"type": "string"}, "point": point},
             "required": ["body", "point"]
@@ -2261,15 +2261,54 @@ impl JsonSchema for AxisLine {
     }
 }
 
-/// Circular Pattern's `axis`, as `features::axis_line_exprs` reads it: an [`AxisLine`], under its
-/// own name so the commands that build an axis from a pick do not take it for one. Kept as given,
-/// for the handler.
+fn deserialize_axis_or_sketch_line<'de, D: Deserializer<'de>>(d: D) -> Result<Value, D::Error> {
+    use crate::cmd::{GeoForm, SketchPart};
+    let v = Value::deserialize(d)?;
+    if !crate::cmd::is_sketch_curve_ref(&v) {
+        return AxisLine::deserialize(v).map(|axis| axis.0).map_err(D::Error::custom);
+    }
+    let problem = geo_problem(&v).or_else(|| match crate::cmd::geo_form(&v) {
+        Ok(GeoForm::Sketch { part: Some(SketchPart::Curve(_)), .. } | GeoForm::Saved(solidcraft_doc::construct::GeoRef::SketchCurve { .. })) => None,
+        _ => Some("a sketch line needs `curve`".to_string()),
+    });
+    match problem {
+        Some(why) => Err(D::Error::custom(why)),
+        None => Ok(v),
+    }
+}
+
+fn axis_or_sketch_line_schema(generator: &mut SchemaGenerator, description: &str) -> Schema {
+    let axis = generator.subschema_for::<AxisLine>();
+    let sketch = generator.subschema_for::<SketchRef>();
+    let vertex = generator.subschema_for::<Point3>();
+    // The forms `geo_form` reads before a sketch's curve.
+    let earlier = json!({"anyOf": [
+        {"required": ["type"]},
+        {"required": ["edge"]},
+        {"required": ["face"]},
+        {"properties": {"vertex": vertex}, "required": ["vertex"]},
+        {"properties": {"point": {"type": "string"}}, "required": ["point"]}
+    ]});
+    json_schema!({
+        "description": description,
+        "anyOf": [
+            axis,
+            {"type": "object", "properties": {"sketch": sketch, "curve": {"type": "string"}}, "required": ["sketch", "curve"], "not": earlier},
+            {"type": "object", "properties": {"type": {"enum": ["sketch_curve"]}}, "required": ["type"]}
+        ]
+    })
+}
+
+/// Circular Pattern's `axis`, as `features::axis_line_exprs` reads it: an [`AxisLine`], or a
+/// sketch line `{sketch, curve}` (or as saved, `{type: "sketch_curve", …}`) that the pattern
+/// follows as the sketch changes (#33822). Under its own name so the commands that build an axis
+/// from a pick do not take it for one. Kept as given, for the handler.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PatternAxis(pub Value);
 
 impl<'de> Deserialize<'de> for PatternAxis {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        AxisLine::deserialize(d).map(|axis| PatternAxis(axis.0))
+        deserialize_axis_or_sketch_line(d).map(PatternAxis)
     }
 }
 
@@ -2278,7 +2317,10 @@ impl JsonSchema for PatternAxis {
         "PatternAxis".into()
     }
     fn json_schema(generator: &mut SchemaGenerator) -> Schema {
-        AxisLine::json_schema(generator)
+        axis_or_sketch_line_schema(
+            generator,
+            "An axis as AxisLine reads it, or a line of a sketch ({\"sketch\": id or name, \"curve\": its id}, or as saved: {\"type\": \"sketch_curve\", \"sketch\", \"curve\"}), which the pattern follows as the sketch changes.",
+        )
     }
 }
 
@@ -2291,21 +2333,7 @@ pub struct PlaneAxis(pub Value);
 
 impl<'de> Deserialize<'de> for PlaneAxis {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        use crate::cmd::{GeoForm, SketchPart};
-        let v = Value::deserialize(d)?;
-        if !crate::cmd::is_sketch_curve_ref(&v) {
-            return AxisLine::deserialize(v).map(|axis| PlaneAxis(axis.0)).map_err(D::Error::custom);
-        }
-        let problem = geo_problem(&v).or_else(|| match crate::cmd::geo_form(&v) {
-            Ok(GeoForm::Sketch { part: Some(SketchPart::Curve(_)), .. } | GeoForm::Saved(solidcraft_doc::construct::GeoRef::SketchCurve { .. })) => {
-                None
-            }
-            _ => Some("a sketch line needs `curve`".to_string()),
-        });
-        match problem {
-            Some(why) => Err(D::Error::custom(why)),
-            None => Ok(PlaneAxis(v)),
-        }
+        deserialize_axis_or_sketch_line(d).map(PlaneAxis)
     }
 }
 
@@ -2314,25 +2342,10 @@ impl JsonSchema for PlaneAxis {
         "PlaneAxis".into()
     }
     fn json_schema(generator: &mut SchemaGenerator) -> Schema {
-        let axis = generator.subschema_for::<AxisLine>();
-        let sketch = generator.subschema_for::<SketchRef>();
-        let vertex = generator.subschema_for::<Point3>();
-        // The forms `geo_form` reads before a sketch's curve.
-        let earlier = json!({"anyOf": [
-            {"required": ["type"]},
-            {"required": ["edge"]},
-            {"required": ["face"]},
-            {"properties": {"vertex": vertex}, "required": ["vertex"]},
-            {"properties": {"point": {"type": "string"}}, "required": ["point"]}
-        ]});
-        json_schema!({
-            "description": "An axis as AxisLine reads it, or a line of a sketch ({\"sketch\": id or name, \"curve\": its id}, or as saved: {\"type\": \"sketch_curve\", \"sketch\", \"curve\"}), which the plane goes through when no `base` is given.",
-            "anyOf": [
-                axis,
-                {"type": "object", "properties": {"sketch": sketch, "curve": {"type": "string"}}, "required": ["sketch", "curve"], "not": earlier},
-                {"type": "object", "properties": {"type": {"enum": ["sketch_curve"]}}, "required": ["type"]}
-            ]
-        })
+        axis_or_sketch_line_schema(
+            generator,
+            "An axis as AxisLine reads it, or a line of a sketch ({\"sketch\": id or name, \"curve\": its id}, or as saved: {\"type\": \"sketch_curve\", \"sketch\", \"curve\"}), which the plane goes through when no `base` is given.",
+        )
     }
 }
 

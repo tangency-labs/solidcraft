@@ -711,6 +711,11 @@ pub struct FilletExecutive<O> {
     /// default, so a session nobody asks rolls past, as designs saved before the option do):
     /// rolls past (`FilletSession::set_keep_edges`).
     pub keep_edges: bool,
+    /// Not upstream (tangency-labs/solidcraft#34108): an Nx1 End whose two side edges lie on
+    /// two faces meeting at the vertex along a straight notch edge is built split along the
+    /// notch's line, each part of its cap on its own face
+    /// (`FilletSession::set_split_ends_at_notches`).
+    pub split_ends_at_notches: bool,
     /// Not upstream (`false` from the constructor): set by `choose_cliff_overflow`
     /// when a blend's rails took the trim of [`Self::concave_overflow_trim`]
     /// (`FilletSession::took_concave_overflow_trim`).
@@ -3553,7 +3558,9 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
                 end_fit = access.geometry_end_sections_fit(k, solver, self)?.0;
             }
             let bounded_cliff = continued && judged.fit && end_fit;
-            unbounded_overflow |= !(bounded_cliff && judged.across_cliff_join);
+            unbounded_overflow |= !(bounded_cliff
+                && (judged.across_cliff_join
+                    || (judged.concave_overflow_trim && !self.roll_over_pass)));
             let crashes = !bounded_cliff
                 && adds_material
                 && judged.into_material
@@ -3599,7 +3606,7 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
             concave = true;
         }
         // whether the other blends add material (concave), when one overflows other than
-        // across a cliff join's rim
+        // across a cliff join's rim or a bounded concave-rim trim
         let mut index = 0;
         while overflow
             && unbounded_overflow

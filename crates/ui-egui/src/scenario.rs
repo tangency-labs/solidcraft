@@ -86,8 +86,8 @@ fn scratch_dir() -> PathBuf {
     d
 }
 
-/// Buttons pinned around a scrolling page (Preferences, a dialog, the sketch palette): a step
-/// clicks them where they are, without scrolling the page under them.
+/// Buttons pinned around a scrolling page (Preferences, a dialog, the sketch palette, the drawing
+/// panel): a step clicks them where they are, without scrolling the page under them.
 const PAGE_CHROME: &[&str] = &[
     "prefs:ok",
     "prefs:apply",
@@ -100,16 +100,29 @@ const PAGE_CHROME: &[&str] = &[
     "sketch_palette:cancel",
     "sketch_palette:look_at",
     "sketch_palette:slice",
+    "drawing:settings:close",
+    "drawing:settings:resize",
 ];
+
+/// Handles drawn inside a scrolling area, by the start of their name, with the area's published
+/// name: a click on one scrolled out of its area scrolls it into view first.
+const SCROLLED_HANDLES: &[(&str, &str)] = &[("sketch_palette:", PALETTE_OPTIONS), ("drawing:settings:", "drawing:panel:body")];
+const PALETTE_OPTIONS: &str = "sketch_palette:options";
 
 /// The sketch palette's options area, when `at` lies in the options content scrolled out of it
 /// (under its pinned footer, or above the area). A point within the scrolled-out content's height
 /// above or below the visible area is taken for an option; accessibility bounds and handles are
 /// not clipped, so such an option may lie outside the palette's card.
 fn palette_options_hiding(at: egui::Pos2) -> Option<egui::Rect> {
-    rect_of("sketch_palette:options").filter(|body| {
-        let scroll = count_of("sketch_palette:options:scroll_y").unwrap_or(0.0);
-        let below = count_of("sketch_palette:options:content_height").unwrap_or(0.0) - scroll - f64::from(body.height());
+    scrolled_out_of(PALETTE_OPTIONS, at)
+}
+
+/// The scrolling area published as `area` (its rect, `:scroll_y` and `:content_height`), when `at`
+/// lies in the content scrolled out of it: within the scrolled-out height above or below what shows.
+fn scrolled_out_of(area: &str, at: egui::Pos2) -> Option<egui::Rect> {
+    rect_of(area).filter(|body| {
+        let scroll = count_of(&format!("{area}:scroll_y")).unwrap_or(0.0);
+        let below = count_of(&format!("{area}:content_height")).unwrap_or(0.0) - scroll - f64::from(body.height());
         let (y, top, bottom) = (f64::from(at.y), f64::from(body.top()), f64::from(body.bottom()));
         (y < top && scroll > 0.5 && y >= top - scroll) || (y > bottom && below > 0.5 && y <= bottom + below)
     })
@@ -421,6 +434,8 @@ impl Harness {
             || self.app.stand_up_later.is_some()
             || self.app.op_check.busy()
             || crate::pattern_skip::busy(&self.app)
+            // The face names the pointer's or a pick's light waits for.
+            || crate::timeline::naming_at_work()
             || !crate::drawing_jobs::idle(&self.app)
             || crate::drawing_workspace::drawing_settings::looking(&self.app)
             // The Form's source curves: their "Updating preview…" line moves the panel's rows.
@@ -646,11 +661,11 @@ impl Harness {
     /// popup layer (a menu, a choice's list) is the popup's and is not scrolled to.
     fn reveal_dialog_handle(&mut self, v: &Value) -> Result<[f64; 2], String> {
         let Some(name) = v.get("handle").and_then(Value::as_str).filter(|name| name.starts_with("dialog:")) else {
-            return self.reveal_palette_handle(v);
+            return self.reveal_scrolled_handle(v);
         };
         let own = name.strip_prefix("dialog:").unwrap_or_default();
         if PAGE_CHROME.contains(&name) || own.starts_with("widget:") || own.starts_with("body:") || self.app.dialog.is_none() {
-            return self.reveal_palette_handle(v);
+            return self.reveal_scrolled_handle(v);
         }
         for _ in 0..32 {
             let field = rect_of(&format!("dialog:widget:{own}")).map(|rect| rect.center());
@@ -686,16 +701,18 @@ impl Harness {
     /// A step's point; a sketch palette handle scrolled out of the palette's options
     /// area (below the navigator the column is shorter, so its last options sit under the pinned
     /// footer) is first scrolled into view with wheel input, as a person scrolls to an option
-    /// before clicking it, like a `widget` step does.
-    fn reveal_palette_handle(&mut self, v: &Value) -> Result<[f64; 2], String> {
-        let Some(name) = v.get("handle").and_then(Value::as_str).filter(|name| name.starts_with("sketch_palette:")) else { return self.at(v) };
-        if PAGE_CHROME.contains(&name) {
-            return self.at(v);
-        }
+    /// before clicking it, like a `widget` step does. So is a Sheet Settings handle scrolled out of
+    /// the drawing panel's body (its last rows lie below what a small window shows); an option in
+    /// a menu open over that panel is clicked where it is.
+    fn reveal_scrolled_handle(&mut self, v: &Value) -> Result<[f64; 2], String> {
+        let named = v.get("handle").and_then(Value::as_str);
+        let scrolled = named.and_then(|name| SCROLLED_HANDLES.iter().find(|(start, _)| name.starts_with(start)).map(|(_, area)| (name, *area)));
+        let Some((name, area)) = scrolled.filter(|(name, _)| !PAGE_CHROME.contains(name)) else { return self.at(v) };
         for _ in 0..32 {
             let point = self.at(v)?;
             let at = egui::pos2(point[0] as f32, point[1] as f32);
-            let Some(body) = palette_options_hiding(at).filter(|body| body.x_range().contains(at.x)) else { return Ok(point) };
+            let in_menu = area != PALETTE_OPTIONS && crate::ui_kit::Menu::contains_point(&self.ctx, at);
+            let Some(body) = scrolled_out_of(area, at).filter(|body| !in_menu && body.x_range().contains(at.x)) else { return Ok(point) };
             self.call("ui.scroll", json!({"x":body.center().x,"y":body.center().y,"delta":if at.y < body.top() {100} else {-100}}));
             // Follow the wheel's actual smoothing, rather than clicking its moving content.
             for _ in 0..120 {
@@ -705,7 +722,7 @@ impl Harness {
                 self.frame();
             }
         }
-        Err(format!("handle `{name}` could not be scrolled into the sketch palette's options"))
+        Err(format!("handle `{name}` could not be scrolled into view in `{area}`"))
     }
 
     /// Centres of the visible widgets whose label or value is `text`, with click targets first.

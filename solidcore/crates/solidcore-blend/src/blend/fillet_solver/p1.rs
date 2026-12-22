@@ -481,15 +481,18 @@ impl FilletSurfaceGenerator {
                 )?;
                 return Ok((Surface::from(s), kept));
             }
-            // A collapsed contact between fitted B-spline supports needs a
-            // certified skin for the extensions used to trim those supports.
-            if solver_type == FilletSolverType::ConstRadius
-                && surfaces.iter().all(|s| {
+            // Refine a collapsed contact for a radius bound on the extension
+            // used to trim a fitted support. At a cusp the first round can be
+            // the only fitted support, opposite an analytic wall (#3750).
+            if solver_type == FilletSolverType::ConstRadius && !ball.square_to_edge() {
+                let has_fitted_support = surfaces.iter().any(|s| {
                     matches!(s.kind(), SurfaceKind::OffsetSurface(offset)
                         if matches!(offset.base_surface().kind(), SurfaceKind::BSpline(_)))
-                })
-            {
-                if let Some([r, _]) = ball.radii.filter(|[a, b]| a == b && *a > approx_tol_3d) {
+                });
+                if let Some([r, _]) = ball
+                    .radii
+                    .filter(|[a, b]| has_fitted_support && a == b && *a > approx_tol_3d)
+                {
                     return g
                         .create_radius_checked_skin(k, approx_tol_3d, r, center, [rail1, rail2])
                         .map(|skin| (Surface::from(skin), None));
@@ -521,6 +524,17 @@ impl FilletSurfaceGenerator {
                     OP,
                     crate::error::surface::SurfaceFailure::NetNotCertified,
                 ));
+            }
+        }
+        // (a round square to its edge: the circles in its stations' planes, about the
+        // centre line through both rails)
+        if let (Self::Circular(g), Some(ball), Some(center)) =
+            (&*self, ball, center_line.as_deref_mut())
+        {
+            if ball.square_to_edge() {
+                return g
+                    .create_surface_of_sections(k, approx_tol_3d, false, center, rail1, rail2)
+                    .map(|s| (Surface::from(s), None));
             }
         }
         let uv = [uv1, uv2];
@@ -2689,6 +2703,13 @@ pub trait FilletSolverOps: AsFilletSolverOps {
         None
     }
 
+    /// Not upstream: the round a variable-radius solver's law builds
+    /// ([`crate::blend::fillet_law::RoundSection`]); the rolling ball for every other
+    /// solver.
+    fn round_section(&self) -> crate::blend::fillet_law::RoundSection {
+        crate::blend::fillet_law::RoundSection::RollingBall
+    }
+
     /// `GetRadiusCornerParameters` (virtual, the fork's 6eecf04): the parameters on the
     /// filleted edge where the radius has a corner. None for the base; the variable radius
     /// solver's [`VariableRadiusFs::radius_corner_parameters`].
@@ -3681,16 +3702,43 @@ pub fn compute_uv_vectors(tsect: &mut TsectPnt) -> Result<()> {
             .ok_or_else(|| invalid("surface index out of range"))?;
         let du = pv[1][0];
         let dv = pv[0][1];
-        let dropped = drop_vectors(du, dv, &[tsect.curve_pv[1]])?;
-        let v = dropped
-            .first()
-            .copied()
-            .ok_or_else(|| invalid("short drop result"))?;
+        let v = match along_the_only_partial(du, dv, tsect.curve_pv[1]) {
+            Some(v) => v,
+            None => drop_vectors(du, dv, &[tsect.curve_pv[1]])?
+                .first()
+                .copied()
+                .ok_or_else(|| invalid("short drop result"))?,
+        };
         if let Some(uvp) = tsect.uv_curve_pv.get_mut(j) {
             uvp[1] = v;
         }
     }
     Ok(())
+}
+
+/// Not upstream (T-7758): the UV tangent of `t` at a point where one of the surface's
+/// partials vanishes and the other does not, as on a boundary that collapses to a point (the
+/// end of a chamfer that pinches out where its faces meet tangentially, a degenerate corner):
+/// there every UV along the collapsed partial is the same 3D point, and `t` moves along the
+/// other partial alone. `smsurf_DropVectors` gives the zero vector there (its tangents must
+/// both be nonzero), so the trace's finite differences from such a corner step nowhere on
+/// that surface, the stepped-off normals stay parallel and the round is not traced. `None`
+/// where both partials or neither vanish (`smsurf_DropVectors`'s own cases).
+///
+/// A partial counts as vanished where it is zero or below `COLLAPSED` of the other: a boundary
+/// collapsed only to within its spline's fit (|Sv| ~ 1e-10 against |Su| ~ 1 at the pinched end
+/// of a chamfer) reads a rate along it of ~1e10 per unit step, which throws the step off the
+/// domain.
+fn along_the_only_partial(du: Vec3, dv: Vec3, t: Vec3) -> Option<Vec2> {
+    /// The ratio of the partials' lengths below which the shorter one has collapsed.
+    const COLLAPSED: f64 = 1.0e-8;
+    let (lu, lv) = (du.length_squared(), dv.length_squared());
+    let gone = |l: f64, other: f64| l < EFF_ZERO_SQ || l < COLLAPSED * COLLAPSED * other;
+    match (gone(lu, lv), gone(lv, lu)) {
+        (false, true) => Some(Vec2::new(t.dot(du) / lu, 0.0)),
+        (true, false) => Some(Vec2::new(0.0, t.dot(dv) / lv)),
+        _ => None,
+    }
 }
 
 /// `SmTol::GetAngTolRad(const SmFilletSolver*)`: the solver's angle tolerance, the
