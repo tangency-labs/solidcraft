@@ -238,7 +238,7 @@ width wide, from the relief depth before the bend line to the relief width past 
 far edge in the flat pattern. The bend and the flange are then free of the base, folded and
 flat. Where the base runs on past the bend's end by less than the relief width, no slot is
 cut: the base is cut back to the bend's tangent line there instead, so that none of it lies
-against the bend's end. A relief that can't be
+against the bend's end. So is a sharp corner whose tip the slot would cut off. A relief that can't be
 cut (a width under 0.01 mm, or a slot that would cut the base apart) is left out, and the
 flange feature reports a warning saying where.
 
