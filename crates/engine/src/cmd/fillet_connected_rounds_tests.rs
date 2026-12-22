@@ -1723,3 +1723,28 @@ fn a_g2_round_at_the_feet_of_two_close_bosses_builds_just_under_the_small_boss()
     let (least, most) = per_square.iter().fold((f64::MAX, f64::MIN), |(a, b), &x| (a.min(x), b.max(x)));
     assert!(most - least < 1e-3 * most, "{per_square:?}");
 }
+
+/// `g2-round-two-close-bosses-0.69.0.sc` was saved by SolidCraft 0.69.0: the part of
+/// [`a_g2_round_at_the_feet_of_two_close_bosses_builds_just_under_the_small_boss`] with its
+/// 0.998 mm round. The families' pending result versions (`*-ssi-runs-on-past-knot-line.txt`)
+/// rebuild it once on open: the same body, with nothing said and nothing unsaved. The round then
+/// takes the size 0.99 mm and its own size back, each with 0.69.0's volume.
+#[test]
+fn a_g2_round_at_two_close_bosses_saved_by_0_69_0_reopens_as_saved_and_takes_another_size() {
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": fixture("g2-round-two-close-bosses-0.69.0.sc")}));
+    let is = |s: &mut Session, when: &str, want: f64| {
+        let got = total_volume(s);
+        assert!((got - want).abs() < 1e-3, "{when}: {got}, 0.69.0 {want}");
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{when}: {:?}", s.model.results);
+    };
+    is(&mut opened, "shown as saved", 130_057.413_83);
+    let said = opened.settle_recheck(true);
+    assert!(said.is_empty() && !opened.is_dirty(), "{said:?}");
+    is(&mut opened, "rebuilt", 130_057.413_83);
+    let round = opened.doc.features.last().map(|f| f.id).unwrap();
+    for (radius, want) in [("0.99 mm", 130_057.250_1), ("0.998 mm", 130_057.413_83)] {
+        run(&mut opened, "timeline.edit", json!({"feature": round, "set": {"radius": radius}}));
+        is(&mut opened, radius, want);
+    }
+}
