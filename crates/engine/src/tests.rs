@@ -1494,6 +1494,7 @@ mod curved_seam_round;
 mod drafted_off_xy_saved;
 mod flush_join_loft;
 mod gltf_import;
+mod hollow_ball_trimmed_block_saved;
 mod import_component;
 mod kernel_pool;
 mod kicad_import;
