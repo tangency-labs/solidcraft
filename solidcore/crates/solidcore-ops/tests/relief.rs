@@ -363,3 +363,112 @@ fn a_relief_is_refused_with_its_reason() {
     let folded = refused(&rod, round.centre, out, dent, fine(0.5, 0.1), &|_| -7.0);
     assert_eq!(folded, ReliefRefused::Folds);
 }
+
+/// A relief never runs through a part of the body it does not see from its own points: a blind hole
+/// from below, a tenth of a span wide or wider, wherever it is; one that ends in a ball; a hollow the
+/// raised face goes right past. One that stays above each is made, at its closed form.
+#[test]
+fn a_relief_sunk_into_a_hidden_hollow_is_refused() {
+    let size = [120.0, 80.0];
+    let rect = Rect {
+        centre: [70.0, 45.0, 10.0],
+        x: [1.0, 0.0, 0.0],
+        size,
+    };
+    let less = |tool: Body| {
+        let plate = make_box([0.0; 3], [140.0, 90.0, 10.0]).unwrap();
+        boolean(plate, tool, BooleanOp::Subtract).unwrap().unwrap()
+    };
+    let sunk = |b: &Body, h: f64| {
+        let top = face_at(b, [5.0, 5.0, 10.0], [0.0, 0.0, 1.0]);
+        raised(b, top, &rect, &fine(1.0, 1e-3), &|_| -h).map(|(body, ..)| volume(&body))
+    };
+    let hole = |x: f64, y: f64, r: f64| less(make_cylinder([x, y, -1.0], r, 9.0).unwrap());
+    let ball = |z: f64, r: f64| less(make_sphere([70.0, 45.0, z], r).unwrap());
+    // each hollow stays clear of a face sunk 1, and is reached or passed by one sunk 3
+    for (name, b) in [
+        ("r 1.5", hole(70.0, 45.0, 1.5)),
+        ("r 0.5", hole(71.0, 46.0, 0.5)),
+        ("r 0.2", hole(71.1, 45.9, 0.2)),
+        ("a ball cut through", ball(7.0, 0.4)),
+        ("a ball gone past", ball(8.5, 0.3)),
+    ] {
+        assert_eq!(sunk(&b, 3.0), Err(ReliefRefused::NotSolid), "{name}");
+        let clear = sunk(&b, 1.0).unwrap();
+        close(clear, volume(&b) - 9600.0 * share(120) * share(80), 1e-3);
+    }
+}
+
+/// A relief over the whole of a round, or reaching its ends, is refused by name.
+#[test]
+fn a_relief_that_reaches_a_cylinders_ends_is_refused() {
+    let b = make_cylinder([0.0; 3], 25.0, 40.0).unwrap();
+    let side = face_at(&b, [0.0, 25.0, 20.0], [0.0, 1.0, 0.0]);
+    let rect = Rect {
+        centre: [0.0, 25.0, 20.0],
+        x: [-1.0, 0.0, 0.0],
+        size: [30.0, 40.0],
+    };
+    let made = raised(&b, side, &rect, &fine(2.0, 1e-3), &|_| 1.0).map(|_| ());
+    assert_eq!(made, Err(ReliefRefused::PastFace));
+}
+
+/// A relief over the whole of a face that runs smoothly into rounds all about it: the rounds share its
+/// sides and lie close beside it, and none of them is taken as met.
+#[test]
+fn a_relief_between_rounds_is_not_taken_as_meeting_them() {
+    let b = plate();
+    let (record, order) = b.to_record().unwrap();
+    let rim: Vec<usize> = (record.edges.iter().enumerate())
+        .filter(|(_, e)| {
+            e.vertices
+                .iter()
+                .all(|&v| record.vertices[usize::try_from(v).unwrap()].point[2] == 10.0)
+        })
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(rim.len(), 4);
+    blend_ordered(
+        &b,
+        &order,
+        Blend::Round,
+        &rim,
+        &[2.0; 4],
+        &[],
+        Corners::Filled,
+        BlendOptions::default(),
+    )
+    .unwrap();
+    let whole = Rect {
+        size: [56.0, 36.0],
+        ..TOP
+    };
+    for h in [1.5, -1.5] {
+        let top = face_at(&b, [30.0, 20.0, 10.0], [0.0, 0.0, 1.0]);
+        let (body, ..) = raised(&b, top, &whole, &fine(1.0, 1e-3), &|_| h).unwrap();
+        close(
+            volume(&body),
+            volume(&b) + h * 2016.0 * share(56) * share(36),
+            1e-3,
+        );
+    }
+}
+
+/// The same on a cylinder: a ball inside it that the face sunk 3 cuts through, and one it goes past.
+#[test]
+fn a_relief_sunk_into_a_cylinders_hidden_hollow_is_refused() {
+    let rect = Rect {
+        centre: [0.0, 25.0, 20.0],
+        x: [-1.0, 0.0, 0.0],
+        size: [30.0, 24.0],
+    };
+    for (name, at) in [("cut through", 22.0), ("gone past", 23.0)] {
+        let whole = make_cylinder([0.0; 3], 25.0, 40.0).unwrap();
+        let ball = make_sphere([0.2, at, 20.3], 0.4).unwrap();
+        let b = boolean(whole, ball, BooleanOp::Subtract).unwrap().unwrap();
+        let side = face_at(&b, [0.0, 25.0, 20.0], [0.0, 1.0, 0.0]);
+        let sunk = |h: f64| raised(&b, side, &rect, &fine(1.0, 1e-3), &|_| -h).map(|_| ());
+        assert_eq!(sunk(3.0), Err(ReliefRefused::NotSolid), "{name}");
+        assert_eq!(sunk(1.0), Ok(()), "{name}");
+    }
+}

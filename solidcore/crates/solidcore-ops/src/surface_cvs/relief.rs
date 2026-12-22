@@ -20,7 +20,7 @@ use solidcore::topology::brep::seam_turn::turn_seam_away;
 use solidcore::topology::brep::sheet::cylinder_patch;
 use solidcore::topology::FaceId;
 use solidcore::Vec3;
-use solidcore_record::brep::{Brep, Face, Loop, Surface};
+use solidcore_record::brep::{Brep, Curve as Edge, Face, Loop, Surface};
 
 use super::{control_net, face_sheet, kernel_surface, splice, untrimmed, Edit};
 use crate::body::Body;
@@ -70,7 +70,8 @@ pub enum ReliefRefused {
     Surface,
     /// The rectangle goes all the way round the cylinder.
     AllRound,
-    /// The rectangle does not lie wholly inside the face, clear of its holes.
+    /// The rectangle does not lie wholly inside the face, clear of its holes; on a cylinder, clear of
+    /// its round edges too.
     PastFace,
     /// The heights have more detail than the most spans follow within the tolerance.
     TooFine {
@@ -187,6 +188,20 @@ fn is_whole(body: &Brep, face: usize, drawn: &Outline) -> bool {
         })
 }
 
+/// Whether every edge round face `face` of `body`, a rectangle of a cylinder, is a line or a polynomial
+/// spline, as [`cut`] draws them. An arc the body had already (the rectangle reaches the face's end)
+/// runs at another pace than the raised face's side, which then does not lie on it.
+fn runs_evenly(body: &Brep, face: usize) -> Result<bool, Error> {
+    let f = body.faces.get(face).ok_or(Error::Argument)?;
+    Ok(f.loops.iter().all(|l| match l {
+        Loop::Edges { edges } => edges.iter().all(|u| {
+            let e = usize::try_from(u.edge).ok().and_then(|e| body.edges.get(e));
+            e.is_some_and(|e| matches!(e.curve, Edge::Line { .. } | Edge::Spline { .. }))
+        }),
+        Loop::Vertex { .. } => false,
+    }))
+}
+
 /// A side of an outline as the curve it is cut along: an arc as a spline that runs evenly round.
 fn side(s: &OutlineSide, tolerance: f64) -> Result<Curve, Error> {
     if let OutlineSide::Line([a, b]) = s {
@@ -284,6 +299,7 @@ fn cut_out(
 /// down to its edges.
 ///
 /// # Errors
+/// [`ReliefRefused::PastFace`] for a cylinder's rectangle that reaches a round edge of its face,
 /// [`ReliefRefused::TooFine`], [`ReliefRefused::Folds`] and [`ReliefRefused::NotSolid`]; the kernel's
 /// errors.
 pub fn raise(
@@ -293,7 +309,11 @@ pub fn raise(
     height: &dyn Fn([f64; 3]) -> f64,
 ) -> Result<(Brep, Raised), ReliefRefused> {
     let (whole, order) = Body::from_record(body, true)?;
-    let surface = base(body, face, &whole, crate::order::face(&order, face)?)?;
+    let id = crate::order::face(&order, face)?;
+    let surface = base(body, face, &whole, id)?;
+    if matches!(surface, ReliefBase::Cylinder(_)) && !runs_evenly(body, face)? {
+        return Err(ReliefRefused::PastFace);
+    }
     let (at, _) = surface.frame(0.5, 0.5).map_err(status)?;
     let outward = whole
         .probe(&order, "relief::raise", |p| p.outward_normal(face, a3(at)))?
@@ -319,7 +339,7 @@ pub fn raise(
         Relief::Folds => return Err(ReliefRefused::Folds),
     };
     if with_body("relief::raise", &whole, |k, b| {
-        moved_face_meets(k, b, &from, &raised, spans)
+        moved_face_meets(k, b, id, &from, &raised, spans)
     })? {
         return Err(ReliefRefused::NotSolid);
     }

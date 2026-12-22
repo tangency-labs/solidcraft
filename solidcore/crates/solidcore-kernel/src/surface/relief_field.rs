@@ -380,7 +380,11 @@ fn deviation(
                         }
                     }
                     let (p, n) = s.facing((number(i)? + ta) / fu, (number(j)? + tb) / fv, sense)?;
-                    worst = worst.max((d - n * height(p)).length());
+                    let h = height(p);
+                    if !h.is_finite() {
+                        return Err(invalid("a height that is not finite"));
+                    }
+                    worst = worst.max((d - n * h).length());
                 }
             }
         }
