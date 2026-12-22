@@ -2944,6 +2944,47 @@ fn a_round_along_a_tunnel_rim_loop_builds_where_its_ball_meets_the_next_edges_fa
     tunnel_rim_rounds(13.0, 0.0, true, &[0.1, 0.2, 0.3]);
 }
 
+/// The whole tunnel of [`tunnel_through_a_tilted_wall`]`(13, 0, true)` with its other rim, on the
+/// block's face x = 1.5, rounded first at r 0.1, then the wall's rim at 0.1, 0.2 and 0.3 (as the
+/// part from the app, its far arch rounded first). The first round's faces run tangentially into
+/// the tunnel's, so the seams of the wall's rim lead over them and round the block to the wall
+/// itself: each side of the wall's rim held the other's own face, and the ball's contact was
+/// looked for on the far round, whose normal there is not enclosed, so the split was not made and
+/// the round was refused at every size. Now a face is the nearer side's, and one too far from the
+/// ball to hold a nearer contact is not evaluated: the round builds, a valid body, nothing
+/// dropped, taking what it takes from the tunnel with its other rim sharp (the two rounds are
+/// apart).
+#[test]
+fn a_round_along_a_tunnel_rim_builds_with_the_other_rim_rounded_first() {
+    all_fixes();
+    let chain = |b: &Body, p: [f64; 3]| {
+        tangent_chain(b, None, &[nearest_edge(b, p)], &[], 2.0_f64.to_radians())
+            .unwrap()
+            .members
+    };
+    let near = [-det::tan(3.0_f64.to_radians()), 0.0, 0.6];
+    let far = [1.5, 0.0, 0.6 + 1.5 * det::tan(13.0_f64.to_radians())];
+    let round = |b: &Body, p: [f64; 3], r: f64| {
+        let edges = chain(b, p);
+        let before = volume(b);
+        let made = blend(b, Blend::Round, &edges, &[r], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("r {r} at {p:?}: {e:?}"));
+        assert!(made.dropped.iter().all(|d| !d), "r {r}: {:?}", made.dropped);
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "r {r}");
+        before - volume(b)
+    };
+    for r in [0.1, 0.2, 0.3] {
+        let alone = round(&tunnel_through_a_tilted_wall(13.0, 0.0, true), near, r);
+        let b = tunnel_through_a_tilted_wall(13.0, 0.0, true);
+        round(&b, far, 0.1);
+        let after = round(&b, near, r);
+        assert!(
+            (after - alone).abs() < 1e-6 * alone,
+            "r {r}: {after}, alone {alone}"
+        );
+    }
+}
+
 /// The wall's rim of [`tunnel_through_a_tilted_wall`]`(ahead, turn, whole)` rounded at each of
 /// `radii` (with `whole`, the rim's whole tangent chain; else its edges up the side, the sliver
 /// arch and the arch ahead):

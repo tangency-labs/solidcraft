@@ -25,6 +25,10 @@
 //! (`blend_corner::join_within_xsect_tolerance_deg`): only those last seams are split at, and
 //! only where the two faces' normals at the contact where it crosses are within that budget
 //! too (the seam's tangency is tested at one parameter of it; its turn may vary along it). A
+//! face both sides reach is the side's that reaches it across fewer edges ([`keep_apart`]), and
+//! a face whose box is too far from the ball's centre to hold a nearer foot than one found is not
+//! evaluated ([`nearest_contact`]): rounds made before join their faces tangentially, and their
+//! seams may lead right round the body. A
 //! contact that changes face across any other edge (a sliver turned a quarter of a degree off
 //! the face beyond) is no seam the ball crosses exactly, and the edge is left whole.
 //!
@@ -48,11 +52,12 @@
 
 use crate::error::EntityRef;
 use crate::error::Result;
+use crate::geom::extent3d::Extent3d;
 use crate::geom::object::ObjectRef;
 use crate::intersect::point_class::{PointClassType, PointClassification};
 use crate::kernel::Kernel;
 use crate::math::{Point2, Point3, Vec3, EFF_ZERO};
-use crate::query::api_queries::face_normal_at_uv;
+use crate::query::api_queries::{face_normal_at_uv, face_reach_box};
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
 use crate::topology::{edge, Brep, EdgeId, FaceId, FaceuseId};
@@ -75,11 +80,57 @@ const NEWTON_STEPS: u32 = 40;
 /// exactly (tangent within the Join budget).
 struct Side {
     faces: Vec<FaceId>,
+    /// For each of `faces`, how many edges it was reached across (0 the edge's own face).
+    steps: Vec<u32>,
+    /// For each of `faces`, the box no point of it is outside ([`face_reach_box`]), `None` where
+    /// it is not found; empty until [`Side::find_boxes`].
+    boxes: Vec<Option<Extent3d>>,
     seams: Vec<(EdgeId, [FaceId; 2])>,
     /// The creases of the round's face steeper than [`ROLL_TANGENCY_DEG`] a contact may lie
     /// past: each edge, a face past it (the face across it, or one reached from that across
     /// seams) and its turn (radians, [`crease_turn`]).
     creases: Vec<(EdgeId, FaceId, f64)>,
+}
+
+impl Side {
+    /// Finds the faces' boxes ([`Side::boxes`]).
+    ///
+    /// # Errors
+    /// A cancellation; any other error leaves that face without a box.
+    fn find_boxes(&mut self, k: &Kernel, b: &Brep) -> Result<()> {
+        self.boxes.clear();
+        for &f in &self.faces {
+            self.boxes.push(match face_reach_box(k, b, f) {
+                Ok(x) => Some(x),
+                Err(e) if e.is_cancelled() => return Err(e),
+                Err(_) => None,
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Takes from each side the faces the other reaches across fewer edges ([`Side::steps`]; its own
+/// face in none): where the sides' seams lead round the body to each other's faces, a face is on
+/// the side of the edge it is nearer to. One reached across as many from both stays on both.
+fn keep_apart(sides: &mut [Side; 2]) {
+    let [s0, s1] = sides;
+    let reach = |s: &Side| -> Vec<(FaceId, u32)> {
+        s.faces
+            .iter()
+            .copied()
+            .zip(s.steps.iter().copied())
+            .collect()
+    };
+    let (r0, r1) = (reach(s0), reach(s1));
+    let kept = |mine: &[(FaceId, u32)], other: &[(FaceId, u32)]| -> (Vec<FaceId>, Vec<u32>) {
+        mine.iter()
+            .filter(|&&(f, n)| !other.iter().any(|&(g, m)| g == f && m < n))
+            .copied()
+            .unzip()
+    };
+    (s0.faces, s0.steps) = kept(&r0, &r1);
+    (s1.faces, s1.steps) = kept(&r1, &r0);
 }
 
 /// A round's edges split at their contact crossings ([`split_at_contact_crossings`]).
@@ -150,7 +201,7 @@ fn crossings_and_roll(
         crate::topology::vertex::corner::xsect_tol_3d_of_brep(k, b),
         ROLL_TANGENCY_DEG,
     );
-    let sides = [
+    let mut sides = [
         side_of(k, b, e, f0, budget_deg)?,
         side_of(k, b, e, f1, budget_deg)?,
     ];
@@ -160,6 +211,11 @@ fn crossings_and_roll(
     {
         return Ok((Some(Vec::new()), Vec::new()));
     }
+    keep_apart(&mut sides);
+    for side in &mut sides {
+        side.find_boxes(k, b)?;
+    }
+    let sides = sides;
     let convex = !crate::blend::fillet_solver::p5::is_concave_edge(k, b, e)?;
     let Some(curve) = edge::evaluation_curve(b, e)? else {
         return Ok((None, Vec::new()));
@@ -230,16 +286,62 @@ fn crossings_and_roll(
         }
         previous = Some((t, contacts));
     }
-    // a crossing within the tolerance of an end is the end's own section
-    let tol = b.tolerance().max(1e-7)
-        / curve
-            .evaluate(k, 0.5 * (t0 + t1), 1, true, false)?
-            .get(1)
-            .map_or(1.0, |d| d.length().max(EFF_ZERO));
-    out.retain(|&(t, _, _)| t - t0 > tol && t1 - t > tol);
+    // a crossing within the tolerance of an end is the end's own section, and so is one so near
+    // it that the piece up to it could not be proved on its face
+    let speed = curve
+        .evaluate(k, 0.5 * (t0 + t1), 1, true, false)?
+        .get(1)
+        .map_or(1.0, |d| d.length().max(EFF_ZERO));
+    let tol = b.tolerance().max(1e-7) / speed;
+    let fit = 4.0 * edge::tolerance(b, e)?;
+    let mut apart = Vec::new();
+    for (t, was, now) in out {
+        // the piece at the start lies on the face crossed from, the one at the end on the other
+        let (near, on) = if t - t0 <= t1 - t {
+            (t - t0, was)
+        } else {
+            (t1 - t, now)
+        };
+        let least = shortest_piece(fit + 2.0 * face_zone(b, on)?) / speed;
+        if near > tol && near > least {
+            apart.push((t, was, now));
+        }
+    }
+    let mut out = apart;
     out.sort_by(|a, c| a.0.total_cmp(&c.0));
     out.dedup_by(|a, c| (a.0 - c.0).abs() <= tol);
     Ok((Some(out), rolled))
+}
+
+/// How far, in gaps, a piece's rail must come clear of the face it ends on before the rest of it
+/// is held off that face, in the proof that the rail lies on its own face
+/// (`fillet_executive::session::tangent_rollover`, `end_inset_clear_of`).
+pub(crate) const END_CLEARANCE: f64 = 1.5;
+
+/// The part of a piece's rail, from its end, that proof looks for that clearance in.
+pub(crate) const END_STUB: f64 = 0.9;
+
+/// The length a piece of a split edge must exceed for its rails to be provable on their faces, at
+/// the gap `gap` the proof holds them off the faces beside (the round's fit and twice the zone of
+/// the face's edges): a rail no longer than this cannot be [`END_CLEARANCE`] gaps from its end
+/// within [`END_STUB`] of its length. A ball that crosses a seam nearer an edge's end than this
+/// is still within the section the blends share there: over that length the seam's faces, tangent
+/// within the Join's budget, stand apart by far less than the fit.
+fn shortest_piece(gap: f64) -> f64 {
+    END_CLEARANCE * gap / END_STUB
+}
+
+/// The largest tolerance of `face`'s edges, at least the body's: how far an edge's curve may lie
+/// from it.
+///
+/// # Errors
+/// The kernel's, reading the topology.
+fn face_zone(b: &Brep, face: FaceId) -> Result<f64> {
+    let mut zone = b.tolerance();
+    for g in crate::topology::face::p4::edges(b, face, None, false, None)? {
+        zone = zone.max(edge::tolerance(b, g)?);
+    }
+    Ok(zone)
 }
 
 /// The parameters of `crossings` (each with the faces its contact crosses from and to) at which
@@ -419,6 +521,7 @@ pub fn split_at_contact_crossings(
 /// across seams tangent within `budget_deg`, recorded as seams.
 fn side_of(k: &Kernel, b: &mut Brep, e: EdgeId, face: FaceId, budget_deg: f64) -> Result<Side> {
     let mut faces = vec![face];
+    let mut steps = vec![0_u32];
     // a side's contact normal stays on its side of the plane halving the round's own turn
     // (where the ball touches both its faces its centre is on that plane): a face across a
     // crease turning half that or more holds no contact of this side
@@ -431,10 +534,12 @@ fn side_of(k: &Kernel, b: &mut Brep, e: EdgeId, face: FaceId, budget_deg: f64) -
         if let Some(beyond) = tangent_beyond(k, b, g, face, ROLL_TANGENCY_DEG)? {
             if !faces.contains(&beyond) {
                 faces.push(beyond);
+                steps.push(1);
             }
         } else if let Some((beyond, turn)) = crease_beyond(k, b, g, face)? {
             if turn < half_own && !faces.contains(&beyond) {
                 faces.push(beyond);
+                steps.push(1);
                 creases.push((g, beyond, turn));
             }
         }
@@ -442,6 +547,7 @@ fn side_of(k: &Kernel, b: &mut Brep, e: EdgeId, face: FaceId, budget_deg: f64) -
     let mut seams = Vec::new();
     let mut at = 0;
     while let Some(&f) = faces.get(at) {
+        let next_step = steps.get(at).copied().unwrap_or(0).saturating_add(1);
         at += 1;
         for g in crate::topology::face::p4::edges(b, f, None, false, None)? {
             if g == e || seams.iter().any(|&(s, _)| s == g) {
@@ -453,6 +559,7 @@ fn side_of(k: &Kernel, b: &mut Brep, e: EdgeId, face: FaceId, budget_deg: f64) -
             seams.push((g, [f, beyond]));
             if !faces.contains(&beyond) && faces.len() < 16 {
                 faces.push(beyond);
+                steps.push(next_step);
                 // a face reached across a seam from one past a crease lies past that crease
                 // too: a contact on it rolls the pieces over the crease
                 let past: Vec<(EdgeId, f64)> = creases
@@ -468,6 +575,8 @@ fn side_of(k: &Kernel, b: &mut Brep, e: EdgeId, face: FaceId, budget_deg: f64) -
     }
     Ok(Side {
         faces,
+        steps,
+        boxes: Vec::new(),
         seams,
         creases,
     })
@@ -604,27 +713,7 @@ fn ball_at(
         centre = next;
         let mut found = [None, None];
         for (rail, side) in sides.iter().enumerate() {
-            let mut best: Option<(f64, Contact, Vec3)> = None;
-            for &face in &side.faces {
-                let Some((foot, n)) = foot_on(k, b, face, centre)? else {
-                    continue;
-                };
-                if !holds(k, b, face, foot)? {
-                    continue;
-                }
-                let miss = ((centre - foot.0).length() - radius).abs();
-                if best.as_ref().is_none_or(|(m, _, _)| miss < *m) {
-                    best = Some((
-                        miss,
-                        Contact {
-                            face,
-                            point: foot.0,
-                        },
-                        n,
-                    ));
-                }
-            }
-            let Some((_, contact, n)) = best else {
+            let Some((contact, n)) = nearest_contact(k, b, side, centre, radius)? else {
                 return Ok(None);
             };
             if let (Some(slot), Some(fs), Some(ns)) = (
@@ -654,6 +743,59 @@ fn ball_at(
         }
     }
     Ok(Some(cs))
+}
+
+/// The contact of the ball of radius `radius` about `centre` on `side`, and its face's normal
+/// there: of the feet of `centre` on the side's faces that hold them, the one whose distance
+/// misses the radius least (the first of equals); `None` where no face holds its foot. The faces
+/// are taken nearest box first, and one is passed over once its box
+/// ([`crate::query::api_queries::face_reach_box`]) is further from `centre` than the radius by
+/// more than the least miss found: every foot it holds is within the body's tolerance of the
+/// face, so none of them misses by less.
+///
+/// # Errors
+/// Those of the drops, the normals and the classifications.
+fn nearest_contact(
+    k: &Kernel,
+    b: &mut Brep,
+    side: &Side,
+    centre: Point3,
+    radius: f64,
+) -> Result<Option<(Contact, Vec3)>> {
+    let slack = b.tolerance();
+    let mut at_least: Vec<(f64, usize, FaceId)> = side
+        .faces
+        .iter()
+        .enumerate()
+        .map(|(i, &face)| {
+            let gap = side.boxes.get(i).and_then(Option::as_ref).map_or(0.0, |x| {
+                x.min_distance(&Extent3d::from_points(centre, centre))
+            });
+            (gap - radius - slack, i, face)
+        })
+        .collect();
+    at_least.sort_by(|a, c| a.0.total_cmp(&c.0).then(a.1.cmp(&c.1)));
+    let mut best: Option<(f64, usize, Contact, Vec3)> = None;
+    for (least, i, face) in at_least {
+        if best.as_ref().is_some_and(|&(miss, ..)| least > miss) {
+            break;
+        }
+        let Some((foot, n)) = foot_on(k, b, face, centre)? else {
+            continue;
+        };
+        if !holds(k, b, face, foot)? {
+            continue;
+        }
+        let miss = ((centre - foot.0).length() - radius).abs();
+        if best
+            .as_ref()
+            .is_none_or(|&(m, j, ..)| miss < m || (miss <= m && i < j))
+        {
+            let point = foot.0;
+            best = Some((miss, i, Contact { face, point }, n));
+        }
+    }
+    Ok(best.map(|(_, _, contact, n)| (contact, n)))
 }
 
 /// Whether the seam between `was` and `now` turns by at most `budget_deg` where rail `rail`'s

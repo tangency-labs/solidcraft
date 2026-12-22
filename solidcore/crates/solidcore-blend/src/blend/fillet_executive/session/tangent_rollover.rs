@@ -36,6 +36,7 @@
 
 use super::ball_regular::{ball_section_at, ball_section_from, set_ball_radius};
 use super::{FilletObject, FilletSession, SessionObjects, SolverObject};
+use crate::blend::contact_crossings::{END_CLEARANCE, END_STUB};
 use crate::blend::edge_support::{
     edge_support, EdgeSupport, FanParameter, CURVE_TOL, LINE_SAMPLES,
 };
@@ -2768,14 +2769,14 @@ fn end_inset_clear_of(
     at_start: bool,
 ) -> Result<Option<f64>> {
     const FRACTIONS: [f64; 7] = [1e-5, 1e-4, 1e-3, 5e-3, 1e-2, 2.5e-2, 5e-2];
-    const SEAM_FRACTIONS: [f64; 5] = [0.1, 0.25, 0.5, 0.75, 0.9];
+    const SEAM_FRACTIONS: [f64; 5] = [0.1, 0.25, 0.5, 0.75, END_STUB];
     const STUB_STEPS: [f64; 3] = [0.25, 0.5, 0.75];
     const SEAM_STUB_STEPS: u32 = 16;
     let span = ctx.hi - ctx.lo;
     if !span.is_finite() || span <= 0.0 {
         return Ok(None);
     }
-    let clear_want = 1.5 * ctx.gap;
+    let clear_want = END_CLEARANCE * ctx.gap;
     let bound_want = 2.0 * ctx.gap;
     let seam: &[f64] = if ctx.seam_split { &SEAM_FRACTIONS } else { &[] };
     for &frac in FRACTIONS.iter().chain(seam) {
