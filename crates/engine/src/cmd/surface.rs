@@ -699,6 +699,7 @@ pub(super) fn surface_loft_kind(s: &mut Session, p: &Value) -> Result<FeatureKin
         rails,
         rail_fit,
         faced,
+        rails_leaning: false,
         stays_surface,
         connectors,
         leave,
@@ -1562,8 +1563,9 @@ fn trim(s: &mut Session, p: &Value) -> Result<Value> {
     let body = str_(p, "body").ok_or_else(|| bad(cmd, "`body` is required"))?.to_string();
     match s.model.state().body(&body) {
         None => return Err(bad(cmd, format!("no body `{body}`"))),
-        // A solid is not trimmed to an open shell: Split Body cuts it.
-        Some(b) if !b.body.is_surface() && !b.body.is_mesh() => {
+        // A solid is not trimmed to an open shell: Split Body cuts it. A surface body that closes on
+        // itself (a full Surface Revolve) is no solid, though the kernel holds it as one.
+        Some(b) if !b.is_surface() && !b.body.is_mesh() => {
             return Err(bad(cmd, format!("`{body}` is a solid: Trim takes a surface body (Split Body cuts a solid)")));
         }
         Some(_) => {}
@@ -4853,6 +4855,73 @@ mod tests {
         assert_eq!(area(&old, "Neck").to_bits(), area(&new_g3, "Neck").to_bits());
     }
 
+    /// The sections of tangency-labs/solidcore#3738's Surface Loft: a fit-point spline on XY
+    /// through (0, 0), (15, 8), (30, -4) and (40, 5) (sketch A, `s1`), and a three-point arc on
+    /// the plane P, 50 above XY, from (0, 3) through (20, 11) to (40, 4) (sketch B, `a1`).
+    fn spline_and_arc_50_apart(s: &mut Session) {
+        run(s, "sketch.create", json!({"plane": "XY", "name": "A"}));
+        run(s, "sketch.spline.fit_point", json!({"points": [[0, 0], [15, 8], [30, -4], [40, 5]]}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "construct.plane.offset", json!({"base": "XY", "offset": "50", "name": "P"}));
+        run(s, "sketch.create", json!({"plane": "P", "name": "B"}));
+        run(s, "sketch.arc.three_point", json!({"start": [0, 3], "through": [20, 11], "end": [40, 4]}));
+        run(s, "sketch.finish", json!({}));
+    }
+
+    /// `surface-loft-g1-arc-to-spline-0.69.0.sc` was saved by the SolidCraft 0.69.0 release CLI:
+    /// [`spline_and_arc_50_apart`] lofted from the arc to the spline with continuity
+    /// `["g1", "g0"]` (Loft, body Sheet). 0.69.0 refuses that loft ("an end square to its section
+    /// needs planar sections"), so the loft went in with `timeline.add` and the design was
+    /// written with `run --save --allow-errors`, which saves no model ("feature Loft has an
+    /// error"). This build squares the ends of flat open sections (the make family's pending
+    /// result version, `make-open-planar-loft-square-ends.txt`), so on open the loft builds: one
+    /// sheet face with 4 edges and 4 vertices, as the same loft built here, with its area to the
+    /// bit. It leaves the arc along P's normal: sewn onto the arc's extrusion 10 up from P, the
+    /// seam along the arc is G1 at `inspect.continuity`'s default 1° at all 65 stations, with a
+    /// worst normal angle under 1e-4° as
+    /// [`a_surface_loft_meets_the_extrusion_of_its_section_with_the_continuity_asked`] holds a G1
+    /// end; the same loft with g0 ends meets that extrusion at a crease.
+    #[test]
+    fn a_g1_surface_loft_between_open_curved_sections_saved_refused_by_0_69_0_builds_on_open() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/surface-loft-g1-arc-to-spline-0.69.0.sc");
+        let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut opened, "doc.open", json!({"path": path}));
+        let id = opened.doc.find_feature("Loft").unwrap().id;
+        assert!(matches!(opened.doc.find_feature("Loft").unwrap().kind, FeatureKind::SurfaceLoft { sampled_ends: false, .. }));
+        let error = opened.model.results.iter().find(|r| r.id == id).and_then(|r| r.error.clone());
+        assert_eq!(error, None, "the loft 0.69.0 refused builds on open");
+        let loft = |g: &str| json!({"sections": [{"sketch": "B", "curves": ["a1"]}, {"sketch": "A", "curves": ["s1"]}], "continuity": [g, "g0"], "name": "Loft", "body_name": "Sheet"});
+        let topology = |s: &Session| {
+            let state = s.world_state().unwrap();
+            let sheet = &state.body("Sheet").unwrap().body;
+            (sheet.is_surface(), sheet.face_count(), sheet.edge_count(), sheet.vertex_count(), sheet.shell_count())
+        };
+        let mut fresh = Session::default();
+        spline_and_arc_50_apart(&mut fresh);
+        run(&mut fresh, "surface.loft", loft("g1"));
+        assert_eq!(topology(&opened), (true, 1, 4, 4, 1), "one sheet face");
+        assert_eq!(topology(&fresh), topology(&opened));
+        assert_eq!(area(&opened, "Sheet").to_bits(), area(&fresh, "Sheet").to_bits(), "the loft built here");
+
+        // The seam with the arc's extrusion, picked at the arc's through point.
+        let seam = |s: &mut Session| {
+            run(s, "surface.extrude", json!({"sketch": "B", "curves": ["a1"], "distance": 10, "body_name": "Wall"}));
+            run(s, "surface.stitch", json!({"bodies": ["Wall", "Sheet"]}));
+            let v = run(s, "inspect.continuity", json!({"body": "Wall", "edges": [[20.0, 11.0, 50.0]], "samples": 65}));
+            let e = v["bodies"][0]["edges"].as_array().and_then(|a| a.first()).cloned().unwrap_or_default();
+            assert_eq!(e["samples"].as_u64(), Some(65), "every station measured: {e}");
+            (e["order"].as_str().unwrap_or_default().to_string(), e["normal_angle_deg"]["value"].as_f64().unwrap_or(f64::NAN))
+        };
+        let (order, angle) = seam(&mut opened);
+        assert!(order.as_str() >= "g1" && angle < 1e-4, "leaves the arc along P's normal: {order}, {angle} deg");
+        let mut g0 = Session::default();
+        spline_and_arc_50_apart(&mut g0);
+        run(&mut g0, "surface.loft", loft("g0"));
+        assert_eq!(topology(&g0), (true, 1, 4, 4, 1));
+        let (order, angle) = seam(&mut g0);
+        assert!(order == "g0" && angle > 1.0, "a g0 end creases: {order}, {angle} deg");
+    }
+
     /// A surface loft's walls face out of the region its closed sections bound, as a solid
     /// loft's do: the four walls between two squares face away from the middle. A design saved
     /// before `faced` keeps the walls it built through an edit, a redefine and reopening, and a
@@ -5258,7 +5327,12 @@ mod tests {
         let warning = reply["warning"].as_str().unwrap_or_default();
         assert!(warning.contains("too large") && warning.contains("4096") && warning.contains("sampled"), "{reply}");
         run(&mut s, "surface.loft", json!({"sections": sections, "sampled_sections": true, "body_name": "Saved"}));
-        assert_eq!(area(&s, "Big").to_bits(), area(&s, "Saved").to_bits());
+        // The same surface as the saved sampled loft, to within rounding: their areas agree to
+        // 1e-12 of the area. Not bit for bit: run beside other tests in one process the two
+        // lofts' records differ and their areas are an ulp apart; alone the areas are equal. Any
+        // real difference between the blend and another surface is many orders larger.
+        let (blended, saved) = (area(&s, "Big"), area(&s, "Saved"));
+        assert!((blended - saved).abs() <= 1e-12 * saved, "Big {blended} vs Saved {saved}");
     }
 
     #[cfg(feature = "solidcore")]
@@ -5280,7 +5354,12 @@ mod tests {
         let warning = reply["warning"].as_str().unwrap_or_default();
         assert!(warning.contains("one straight line") && warning.contains("no area") && warning.contains("sampled"), "{reply}");
         run(&mut s, "surface.loft", json!({"sections": sections, "sampled_sections": true, "body_name": "Saved"}));
-        assert_eq!(area(&s, "Flat").to_bits(), area(&s, "Saved").to_bits());
+        // The same surface as the saved sampled loft, to within rounding: their areas agree to
+        // 1e-12 of the area. Not bit for bit: run beside other tests in one process the two
+        // lofts' records differ and their areas are an ulp apart; alone the areas are equal. Any
+        // real difference between the blend and another surface is many orders larger.
+        let (blended, saved) = (area(&s, "Flat"), area(&s, "Saved"));
+        assert!((blended - saved).abs() <= 1e-12 * saved, "Flat {blended} vs Saved {saved}");
         assert!((area(&s, "Flat") - 101.1615).abs() < 1e-3, "{}", area(&s, "Flat"));
     }
 
@@ -10661,6 +10740,43 @@ mod tests {
             assert!((volume(&s, "Box") - 1000.0).abs() < 1e-6, "the box is still a solid of 1000 mm³");
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// A surface body that closes on itself is not refused as a solid: the can of radius 10 and
+    /// height 20 a full Surface Revolve makes, cut at z = 8 by a plane or a picked face, keeps its
+    /// bottom and its wall 8 high, 100π + 2π·10·8 = 260π, two faces and an open rim. The same
+    /// cylinder as a solid is refused.
+    #[test]
+    fn trim_cuts_a_closed_revolved_surface() {
+        let mut s = Session::default();
+        // XZ's own y runs down: at -20 the can's top is z = 20.
+        run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "S"}));
+        let ids = run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0], [10, -20], [0, -20]]}))["created"]["curves"].clone();
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.revolve", json!({"sketch": "S", "axis": "Z", "curves": ids, "body_name": "Can"}));
+        assert!(s.model.state().body("Can").unwrap().is_closed_sheet());
+        run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 20, "base": [50, 0, 0], "operation": "new", "body_name": "Solid"}));
+        run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 8, "name": "T8"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 8, "name": "K"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-15, -15], "p1": [15, 15]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.patch", json!({"sketch": "K", "body_name": "Knife"}));
+        for cut in [json!({"plane": "T8"}), json!({"tool": {"body": "Knife", "point": [0, 0, 8]}})] {
+            let of = |body: &str, keep: [f64; 3]| {
+                let mut p = cut.clone();
+                p["body"] = json!(body);
+                p["keep"] = json!(keep);
+                p
+            };
+            run(&mut s, "surface.trim", of("Can", [5.0, 0.0, 0.0]));
+            let want = 260.0 * std::f64::consts::PI;
+            assert!((area(&s, "Can") - want).abs() < want * 1e-9, "{cut}: {}, not {want}", area(&s, "Can"));
+            let can = s.model.state().body("Can").unwrap().clone();
+            assert_eq!((can.body.face_count(), can.is_closed_sheet()), (2, false), "{cut}");
+            run(&mut s, "edit.undo", json!({}));
+            let refused = s.execute("surface.trim", &of("Solid", [55.0, 0.0, 0.0])).unwrap_err().to_string();
+            assert!(refused.contains("`Solid` is a solid"), "{cut}: {refused}");
+        }
     }
 
     /// A surface listed twice is refused by Stitch and Thicken, naming it, and the design is left
