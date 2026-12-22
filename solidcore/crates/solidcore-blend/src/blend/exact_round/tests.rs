@@ -163,7 +163,9 @@ fn a_cone_round_s_end_pcurves_are_its_end_arcs() {
                     let on_cone = add(row(0), scale(sub(row(1), row(0)), v));
                     let on_arc = bezier(homogeneous, t).unwrap();
                     let gap = norm(sub(on_cone, on_arc));
-                    assert!(gap < 1e-12, "{wedge} {radii:?} at {t}: {gap:e}");
+                    // rounding goes with the apex's distance and is under 1e-10 at the farthest
+                    // here; the limit is a thousandth of the kernel's tolerance
+                    assert!(gap < 1e-9, "{wedge} {radii:?} at {t}: {gap:e}");
                 }
             }
         }
