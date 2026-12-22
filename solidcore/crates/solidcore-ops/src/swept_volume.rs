@@ -1129,6 +1129,10 @@ pub fn swept_volume_along_curve(body: &Body, path: &[crate::sweep::Curve]) -> Re
 /// ([`Moves`]: a turn and a slide that roll a wheel, a turn carried round by another turn):
 /// everything it passes through. `body` is unchanged.
 ///
+/// Moves that are one simple motion ([`Moves::single`]: a single step, or slides alone) are swept
+/// as that motion, with its exact surfaces ([`swept_volume`]); what follows is for the rest, and
+/// for a body that motion refuses.
+///
 /// A ball keeps no orientation, so what it sweeps is its canal along its centre's path: that
 /// path (a trochoid, transcendental) is the kernel's fit within a ten-millionth of the motion's
 /// size, the exact point at the middle and quarters of every span measured against it
@@ -1142,8 +1146,7 @@ pub fn swept_volume_along_curve(body: &Body, path: &[crate::sweep::Curve]) -> Re
 ///
 /// Any other convex polyhedron sweeps the solid within its envelope: one closed shell of the
 /// faces it leaves and arrives by, its edges' walls and its faces' characteristics, cut where it
-/// passes through itself and proved to be the boundary ([`kernel::tumbled::envelope`]). A single
-/// step that is not swept so is swept as that motion alone ([`swept_volume`]).
+/// passes through itself and proved to be the boundary ([`kernel::tumbled::envelope`]).
 ///
 /// # Errors
 /// - [`Error::Unsupported`] with the reason: a body other than a ball or a convex polyhedron
@@ -1155,6 +1158,14 @@ pub fn swept_volume_along_curve(body: &Body, path: &[crate::sweep::Curve]) -> Re
 /// - those of [`Body::to_record`].
 pub fn swept_volume_moved(body: &Body, moves: &Moves) -> Result<Body> {
     let rigid = moves.rigid().map_err(refused)?;
+    if let Some(motion) = moves.single() {
+        match swept_volume(body, &motion) {
+            Ok(swept) => return Ok(swept),
+            Err(stop @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(stop),
+            Err(_) if crate::cancel::is_cancelled() => return Err(Error::Cancelled),
+            Err(_) => {}
+        }
+    }
     let (record, _) = body.to_record()?;
     if let Some((centre, radius)) = ball_of(&record) {
         let tolerance = kernel::moves::tolerance(&rigid, centre, radius);
@@ -1169,19 +1180,10 @@ pub fn swept_volume_moved(body: &Body, moves: &Moves) -> Result<Body> {
         other => return other,
     };
     let swept = swept_polyhedron(&record, &rigid);
-    if matches!(swept, Ok(_) | Err(Error::Cancelled)) || crate::cancel::is_cancelled() {
-        return swept;
+    if crate::cancel::is_cancelled() {
+        return Err(Error::Cancelled);
     }
-    // one step alone is a motion with exact characteristics of its own
-    if let [step] = moves.steps.as_slice() {
-        if let Ok(swept) = swept_volume(body, step) {
-            return Ok(swept);
-        }
-        if crate::cancel::is_cancelled() {
-            return Err(Error::Cancelled);
-        }
-    }
-    if polyhedron_of(&record).is_some() {
+    if swept.is_ok() || polyhedron_of(&record).is_some() {
         swept
     } else {
         Err(Error::Unsupported(why))

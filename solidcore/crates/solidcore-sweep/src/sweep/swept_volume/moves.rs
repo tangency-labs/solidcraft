@@ -134,6 +134,42 @@ impl Moves {
         Ok(Moves { steps })
     }
 
+    /// The one simple motion that carries every point as these do, where they are plainly one: a
+    /// single step, or slides alone, which done together slide by their sum. A turn or screw the
+    /// other way about its axis is the same one about the axis reversed.
+    #[must_use]
+    pub fn single(&self) -> Option<Motion> {
+        if let [step] = self.steps.as_slice() {
+            return Some(match *step {
+                Motion::Turn { point, axis, angle } if angle < 0.0 => Motion::Turn {
+                    point,
+                    axis: mul(axis, -1.0),
+                    angle: -angle,
+                },
+                Motion::Screw {
+                    point,
+                    axis,
+                    angle,
+                    rise,
+                } if angle < 0.0 => Motion::Screw {
+                    point,
+                    axis: mul(axis, -1.0),
+                    angle: -angle,
+                    rise: -rise,
+                },
+                step => step,
+            });
+        }
+        let mut by = [0.0; 3];
+        for step in &self.steps {
+            let Motion::Slide { by: more } = *step else {
+                return None;
+            };
+            by = add(by, more);
+        }
+        (!self.steps.is_empty()).then_some(Motion::Slide { by })
+    }
+
     /// The motion checked ([`Moves::checked`]), as the [`Rigid`] motion the region a polygon
     /// sweeps is built under: only checked moves are one, so its numbers are finite and its
     /// axes unit.
@@ -1194,5 +1230,34 @@ pub(crate) mod tests {
             }],
         };
         assert_eq!(nan_angle.checked(), Err(Refusal::Motion));
+    }
+
+    /// Slides done together are one slide by their sum, a turn backwards is one about the axis
+    /// reversed, and a turn with a slide is no simple motion.
+    #[test]
+    fn moves_that_are_one_motion() {
+        let slide = |by: V| Motion::Slide { by };
+        let moves = |steps: &[Motion]| Moves {
+            steps: steps.to_vec(),
+        };
+        assert_eq!(
+            moves(&[slide([1.0, 2.0, 3.0]), slide([4.0, -2.0, 0.5])]).single(),
+            Some(slide([5.0, 0.0, 3.5]))
+        );
+        let z = [0.0, 0.0, 1.0];
+        let screw = |axis: V, angle: f64, rise: f64| Motion::Screw {
+            point: [1.0, 0.0, 0.0],
+            axis,
+            angle,
+            rise,
+        };
+        let back = moves(&[screw(z, -0.7, 2.0)]);
+        assert_eq!(back.single(), Some(screw([0.0, 0.0, -1.0], 0.7, -2.0)));
+        let (p, one) = ([2.0, 3.0, 4.0], moves(&[back.single().unwrap()]));
+        for t in [0.3, 1.0] {
+            assert!(norm(sub(one.at(p, t), back.at(p, t))) < 1e-12);
+        }
+        assert_eq!(moves(&[screw(z, 1.0, 0.0), slide(z)]).single(), None);
+        assert_eq!(moves(&[]).single(), None);
     }
 }

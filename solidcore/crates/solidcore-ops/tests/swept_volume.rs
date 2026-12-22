@@ -2510,3 +2510,51 @@ fn a_tumbling_cube_matches_the_bench() {
         35.165_280_050_899_995,
     );
 }
+
+/// A slid box comes back with its twelve planes however the slide is given: as a slide, as one
+/// step of [`Moves`], or as two slides done together ([`a_box_slid_aslant`]'s volume and area).
+/// A drum turned as one step keeps its cylinders and tori.
+#[test]
+fn moves_that_are_one_motion_keep_its_exact_surfaces() {
+    let slide = |by: [f64; 3]| Motion::Slide { by };
+    let b = make_box([0.0; 3], [10.0, 6.0, 4.0]).unwrap();
+    for steps in [
+        vec![slide([8.0, 5.0, 3.0])],
+        vec![slide([8.0, 0.0, 1.0]), slide([0.0, 5.0, 2.0])],
+    ] {
+        let swept = swept_volume_moved(&b, &Moves { steps }).unwrap();
+        matches("box moved aslant", &swept, 812.0, 542.618_931_897_169_2);
+        let (record, _) = swept.to_record().unwrap();
+        assert_eq!(record.faces.len(), 12);
+        for face in &record.faces {
+            assert!(
+                matches!(
+                    face.surface,
+                    solidcore_record::brep::Surface::Plane { .. }
+                        | solidcore_record::brep::Surface::PlaneThrough { .. }
+                ),
+                "{:?}",
+                face.surface
+            );
+        }
+    }
+    let turn = Motion::Turn {
+        point: [0.0; 3],
+        axis: [0.0, 0.0, 1.0],
+        angle: 1.0,
+    };
+    let drum = make_cylinder([10.0, 0.0, 0.0], 1.0, 2.0).unwrap();
+    let kinds = |body: &Body| -> Vec<_> {
+        let (record, _) = body.to_record().unwrap();
+        let mut kinds: Vec<String> = record
+            .faces
+            .iter()
+            .map(|f| format!("{:?}", f.surface).chars().take(5).collect())
+            .collect();
+        kinds.sort();
+        kinds
+    };
+    let exact = swept_volume(&drum, &turn).unwrap();
+    let moved = swept_volume_moved(&drum, &Moves { steps: vec![turn] }).unwrap();
+    assert_eq!(kinds(&moved), kinds(&exact));
+}
