@@ -1345,7 +1345,8 @@ impl ContactGeometry {
     }
 
     /// [`ContactGeometry::depth`] searching at most `pieces` pieces of each boundary. A bracket such a
-    /// search leaves open is not remembered: a full one may close it.
+    /// search leaves open is not remembered here: a full one may close it. (What
+    /// [`ContactGeometry::resting_depths`] settles on is, open or not.)
     fn depth_within(
         &self,
         i: usize,

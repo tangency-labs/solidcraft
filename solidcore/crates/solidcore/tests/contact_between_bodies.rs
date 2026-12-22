@@ -254,10 +254,14 @@ fn a_depth_search_cut_short_keeps_a_certified_bracket() {
     for pieces in [0, 1, 16, 256, usize::MAX] {
         let (lower, upper) = penetration_within(&mut k, &a, &sunk, TOL, pieces).unwrap();
         assert!(lower <= 2.0 && 2.0 <= upper, "{pieces}: [{lower}, {upper}]");
-        assert!(upper - lower <= last, "{pieces}: [{lower}, {upper}]");
+        // Two widths of the same bracket may differ by rounding.
+        assert!(
+            upper - lower <= last + 1e-12,
+            "{pieces}: [{lower}, {upper}] after {last}"
+        );
         last = upper - lower;
     }
-    assert!(last <= TOL / 8.0, "{last}");
+    assert!(last <= TOL / 8.0 + 1e-12, "{last}");
 }
 
 #[test]
