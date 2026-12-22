@@ -585,6 +585,188 @@ fn a_tab_on_a_projected_face_follows_the_face_when_its_projection_is_rebuilt() {
     assert!((reach(&s) - 95.0).abs() < 1e-6, "the tab stays on the plate's grown edge: {}", reach(&s));
 }
 
+/// A 40 x 30 x 10 plate whose corner at the origin is cut by the feature "Corner" (`cut`, of
+/// parameter "corner"), which starts suppressed, and a 2 mm thick "Copy" of its top face offset by 2 mm, towards `side`.
+fn offset_plate(cut: &str, size: u32, side: Value) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 30, "height": 10, "operation": "new", "body_name": "Plate"}));
+    let of = if cut == "solid.fillet" { "radius" } else { "distance" };
+    run(&mut s, "parameters.add", json!({"name": "corner", "expression": format!("{size} mm")}));
+    run(&mut s, cut, json!({"edges": [[0, 0, 5]], of: "corner", "body": "Plate", "name": "Corner"}));
+    run(&mut s, "timeline.suppress", json!({"feature": "Corner", "suppressed": true}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Outline"}));
+    run(&mut s, "sketch.project", json!({"refs": [{"face": [20, 15, 10]}]}));
+    let edges: Vec<Value> = linked_curves(&inspect(&mut s)).iter().map(|c| c["id"].clone()).collect();
+    assert_eq!(edges.len(), 4);
+    run(&mut s, "sketch.construction", json!({"curves": edges, "value": true}));
+    run(&mut s, "sketch.offset", json!({"curves": [edges[0]], "distance": "2 mm", "side": side}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Outline", "distance": 2, "operation": "new", "body_name": "Copy", "name": "Thin"}));
+    s
+}
+
+/// Another body, "Picked", extruded 2 mm from the profile picked at `point` of the sketch, which
+/// has the offset outline only (`ring` false) or the projected one too.
+fn extrude_picked(s: &mut Session, point: Value, ring: bool) {
+    if ring {
+        run(s, "sketch.edit", json!({"sketch": "Outline"}));
+        let edges: Vec<Value> = linked_curves(&inspect(s)).iter().map(|c| c["id"].clone()).collect();
+        run(s, "sketch.construction", json!({"curves": edges, "value": false}));
+        run(s, "sketch.finish", json!({}));
+    }
+    run(s, "solid.extrude", json!({"sketch": "Outline", "profiles": [{"point": point}], "distance": 2, "operation": "new", "body_name": "Picked"}));
+}
+
+/// The volume of the "Copy" of [`offset_plate`], every feature having built.
+fn copy_volume(s: &Session) -> f64 {
+    built_volume(s, "Copy")
+}
+
+/// The volume of `body`, every feature having built.
+fn built_volume(s: &Session, body: &str) -> f64 {
+    let failed: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+    assert!(failed.is_empty(), "{failed:?}");
+    solidcraft_kernel::measure(&s.model.state().body(body).unwrap().body).unwrap().volume
+}
+
+fn cut_corner(s: &mut Session, on: bool) {
+    run(s, "timeline.suppress", json!({"feature": "Corner", "suppressed": !on}));
+}
+
+/// An offset of a projected face follows a corner cut there later: it stopped the sketch for a
+/// chamfer, and for a fillet it kept the sharp corner without a word (#7146).
+#[test]
+fn an_offset_of_a_projected_face_follows_a_corner_cut_later() {
+    let round = 1.0 - std::f64::consts::FRAC_PI_4;
+    let (out, inside) = (json!([-5, -5]), json!([20, 15]));
+    let cases = [
+        // The legs of the offset's cut are 2 * (2 - sqrt 2) longer outside, and shorter inside.
+        ("solid.chamfer", 5, &out, 2992.0, 2.0 * (44.0 * 34.0 - (9.0 - 2.0 * 2f64.sqrt()).powi(2) / 2.0)),
+        ("solid.chamfer", 5, &inside, 1872.0, 2.0 * (36.0 * 26.0 - (1.0 + 2.0 * 2f64.sqrt()).powi(2) / 2.0)),
+        ("solid.fillet", 5, &out, 2992.0, 2.0 * (44.0 * 34.0 - round * 49.0)),
+        ("solid.fillet", 5, &inside, 1872.0, 2.0 * (36.0 * 26.0 - round * 9.0)),
+        // No room for a copy of the cut inside: the offset keeps its corner.
+        ("solid.chamfer", 1, &inside, 1872.0, 1872.0),
+        ("solid.fillet", 1, &inside, 1872.0, 1872.0),
+    ];
+    for (cut, size, side, sharp, want) in cases {
+        let what = format!("{cut} {size}, {side}");
+        let mut s = offset_plate(cut, size, side.clone());
+        assert!((copy_volume(&s) - sharp).abs() < 1e-6, "{what}: {}", copy_volume(&s));
+        cut_corner(&mut s, true);
+        assert!((copy_volume(&s) - want).abs() < 1e-6, "{what}: {} for {want}", copy_volume(&s));
+        // The same after a cold rebuild, and the sharp corner back without the cut.
+        let reopened = Session::new(crate::Document::from_json(&s.doc.to_json()).unwrap());
+        assert!((copy_volume(&reopened) - want).abs() < 1e-6, "{what}, reopened: {}", copy_volume(&reopened));
+        cut_corner(&mut s, false);
+        assert!((copy_volume(&s) - sharp).abs() < 1e-6, "{what}, corner back: {}", copy_volume(&s));
+    }
+}
+
+/// A profile of the offset picked by hand is saved by its curves. It follows the offset when a
+/// corner is cut and when it comes back, alone and as the ring around the projected face (#7146).
+#[test]
+fn a_picked_profile_of_an_offset_follows_a_corner_cut_later() {
+    let round = 1.0 - std::f64::consts::FRAC_PI_4;
+    let (out, inside) = (json!([-5, -5]), json!([20, 15]));
+    let cases = [
+        ("solid.chamfer", 5, &out, 2992.0, 2.0 * (44.0 * 34.0 - (9.0 - 2.0 * 2f64.sqrt()).powi(2) / 2.0)),
+        ("solid.chamfer", 5, &inside, 1872.0, 2.0 * (36.0 * 26.0 - (1.0 + 2.0 * 2f64.sqrt()).powi(2) / 2.0)),
+        ("solid.fillet", 5, &out, 2992.0, 2.0 * (44.0 * 34.0 - round * 49.0)),
+        ("solid.fillet", 5, &inside, 1872.0, 2.0 * (36.0 * 26.0 - round * 9.0)),
+        ("solid.chamfer", 1, &inside, 1872.0, 1872.0),
+        ("solid.fillet", 1, &inside, 1872.0, 1872.0),
+    ];
+    for (cut, size, side, sharp, want) in cases {
+        let what = format!("{cut} {size}, {side}");
+        // Picked before the cut.
+        let mut s = offset_plate(cut, size, side.clone());
+        extrude_picked(&mut s, json!([20, 15]), false);
+        for (on, volume) in [(false, sharp), (true, want), (false, sharp)] {
+            cut_corner(&mut s, on);
+            assert!((built_volume(&s, "Picked") - volume).abs() < 1e-6, "{what}, {on}: {} for {volume}", built_volume(&s, "Picked"));
+        }
+        // Picked with the corner cut.
+        let mut s = offset_plate(cut, size, side.clone());
+        cut_corner(&mut s, true);
+        extrude_picked(&mut s, json!([20, 15]), false);
+        for (on, volume) in [(true, want), (false, sharp), (true, want)] {
+            cut_corner(&mut s, on);
+            assert!((built_volume(&s, "Picked") - volume).abs() < 1e-6, "{what}, cut first, {on}: {}", built_volume(&s, "Picked"));
+        }
+    }
+}
+
+/// Between the projected face and its offset outside it, the picked ring follows both (#7146).
+#[test]
+fn a_picked_ring_around_a_projected_face_follows_a_corner_cut_later() {
+    for (cut, offset, face) in [
+        ("solid.chamfer", 2953.911688, 2.0 * (1200.0 - 12.5)),
+        ("solid.fillet", 2970.969020, 2.0 * (1200.0 - (1.0 - std::f64::consts::FRAC_PI_4) * 25.0)),
+    ] {
+        let mut s = offset_plate(cut, 5, json!([-5, -5]));
+        extrude_picked(&mut s, json!([-1, 15]), true);
+        for (on, volume) in [(false, 2992.0 - 2400.0), (true, offset - face), (false, 2992.0 - 2400.0)] {
+            run(&mut s, "timeline.suppress", json!({"feature": "Corner", "suppressed": !on}));
+            let now = built_volume(&s, "Picked");
+            assert!((now - volume).abs() < 1e-5, "{cut}, {on}: {now} for {volume}");
+        }
+    }
+}
+
+/// With the longer outline saved, a cut made too small for a copy inside the face lets that copy
+/// go, as the offset does that was never edited (#7146).
+#[test]
+fn an_offset_of_a_projected_face_lets_a_corner_go_that_has_no_room_left() {
+    for (cut, want) in [("solid.chamfer", 1857.343146), ("solid.fillet", 1868.137167)] {
+        let mut s = offset_plate(cut, 5, json!([20, 15]));
+        cut_corner(&mut s, true);
+        run(&mut s, "sketch.edit", json!({"sketch": "Outline"}));
+        run(&mut s, "sketch.point", json!({"point": [60, 60]}));
+        run(&mut s, "sketch.finish", json!({}));
+        for (size, volume) in [(5, want), (1, 1872.0), (5, want)] {
+            run(&mut s, "parameters.change", json!({"name": "corner", "expression": format!("{size} mm")}));
+            assert!((copy_volume(&s) - volume).abs() < 1e-5, "{cut} {size}: {} for {volume}", copy_volume(&s));
+        }
+    }
+}
+
+/// A dimension on the copy of the corner's edge stops the sketch, by name, when that copy has to
+/// go: it is not dropped without a word (#7146).
+#[test]
+fn a_dimension_on_a_corner_copy_that_goes_is_named() {
+    let mut s = offset_plate("solid.fillet", 5, json!([-5, -5]));
+    cut_corner(&mut s, true);
+    run(&mut s, "sketch.edit", json!({"sketch": "Outline"}));
+    let si = inspect(&mut s);
+    let projected: Vec<Value> = linked_curves(&si).iter().map(|c| c["id"].clone()).collect();
+    let arc = si["curves"].as_array().unwrap().iter().find(|c| c["type"] == "arc" && !projected.contains(&c["id"])).unwrap()["id"].clone();
+    run(&mut s, "sketch.dimension", json!({"entities": [arc], "driven": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    assert!((copy_volume(&s) - 2970.969020).abs() < 1e-5);
+    cut_corner(&mut s, false);
+    let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+    assert!(errors.iter().any(|e| e.contains("the offset loses") && e.contains(arc.as_str().unwrap())), "{errors:?}");
+}
+
+/// An edit of the sketch saves the longer outline. The offset then lets the corner's edge go when
+/// the corner is sharp again, as it built before the edge was ever there (#7146).
+#[test]
+fn an_offset_of_a_projected_face_lets_a_corner_go_that_was_saved_with_it() {
+    for (cut, want) in [("solid.chamfer", 2953.911688), ("solid.fillet", 2970.969020)] {
+        let mut s = offset_plate(cut, 5, json!([-5, -5]));
+        cut_corner(&mut s, true);
+        run(&mut s, "sketch.edit", json!({"sketch": "Outline"}));
+        run(&mut s, "sketch.line", json!({"points": [[60, 60], [70, 60]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        assert!((copy_volume(&s) - want).abs() < 1e-5, "{cut}, edited: {}", copy_volume(&s));
+        cut_corner(&mut s, false);
+        assert!((copy_volume(&s) - 2992.0).abs() < 1e-6, "{cut}, corner back: {}", copy_volume(&s));
+        cut_corner(&mut s, true);
+        assert!((copy_volume(&s) - want).abs() < 1e-5, "{cut}, cut again: {}", copy_volume(&s));
+    }
+}
+
 #[test]
 fn auto_project_can_be_turned_off() {
     let mut s = Session::default();
