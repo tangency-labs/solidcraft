@@ -101,7 +101,9 @@ pub static COMMANDS: &[CommandSpec] = &[
              junctions and corners); focus?: true draws in-range points in the body's own shading and highlights only \
              clipped out-of-range regions (default false); edge_margin?: a length (default 0) leaving out points within \
              that distance of a sharp convex edge (counted in `near_edge`, not `below_min`, and drawn in the body's own \
-             colour); limits given as expressions follow the parameters they name; clear?: true turns the analysis off. \
+             colour); places?: 1 to 256, lists the thin places (`thin_places` of each body: the thinnest point of every face \
+             that has points under `min`, with its face name and count, thinnest first; default none); limits given as \
+             expressions follow the parameters they name; clear?: true turns the analysis off. \
              Measured on the exact faces within a bounded amount of work (in the desktop app, beside the window; Esc stops \
              it). → method, for each body measured/unmeasured/near_edge counts, thinnest and thickest ({thickness, point, \
              face, center? in ball mode}), below_min/above_max counts, overall thinnest and thickest places, and left_out",
@@ -348,7 +350,8 @@ fn overhang_report(s: &mut Session, p: &Value) -> Result<Value> {
         angle_tolerance_deg: settings.angle_tolerance_deg,
         effective_angle_deg: settings.effective_angle_deg(),
         plate_level_mm,
-        total_area_mm2: faces.iter().map(|f| f.area_mm2).sum(),
+        // An empty f64 sum is -0.0, which the report would print as "-0.0"; an area total is never negative.
+        total_area_mm2: faces.iter().map(|f| f.area_mm2).sum::<f64>().abs(),
         face_count: faces.len(),
         steepest_angle_deg: steepest.map(|f| f.steepest_angle_deg),
         steepest_point_mm: steepest.map(|f| f.steepest_point_mm),
@@ -437,6 +440,14 @@ fn thickness(s: &mut Session, p: &Value) -> Result<Value> {
         None | Some(Value::Null) => 0.0,
         Some(_) => length_mm(s, p, "edge_margin", cmd)?,
     };
+    let places = match p.get("places") {
+        None | Some(Value::Null) => 0,
+        Some(v) => v
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .filter(|n| (1..=MAX_THIN_PLACES).contains(n))
+            .ok_or_else(|| bad(cmd, format!("`places` must be a whole number from 1 to {MAX_THIN_PLACES}")))?,
+    };
     if !(min > 0.0 && min < MAX_THICKNESS) {
         return Err(bad(cmd, format!("`min` must be more than 0 and less than {MAX_THICKNESS} mm")));
     }
@@ -470,7 +481,12 @@ fn thickness(s: &mut Session, p: &Value) -> Result<Value> {
         // A body with nothing to measure (not a closed solid) says so at once, on any thread.
         let map = if window && measurable(b) { s.thickness_kept(b) } else { Some(s.thickness_map_within(b, budget)) };
         match map {
-            Some(m) => bodies.push(body_thickness(&m, min, max)),
+            Some(m) => {
+                // The faces' names are worked out only when the places are asked for and a point is thin.
+                let thin = places > 0 && m.thickness.iter().any(|t| t.is_finite() && *t < min);
+                let names = if thin { solidcraft_doc::naming::face_names(b) } else { Default::default() };
+                bodies.push(body_thickness(&m, min, max, places, &names));
+            }
             None => measuring.push(b.name.clone()),
         }
     }
@@ -488,6 +504,8 @@ fn thickness(s: &mut Session, p: &Value) -> Result<Value> {
         .map_err(|e| bad(cmd, e.to_string()))
 }
 
+/// Most thin places `inspect.thickness` lists for one body.
+const MAX_THIN_PLACES: usize = 256;
 /// The thinnest wall a Thickness analysis looks for when none is given (mm).
 const DEFAULT_THICKNESS: f64 = 1.0;
 /// Thicknesses a Thickness analysis takes stay under this (mm): far past any real part.
@@ -632,7 +650,7 @@ fn expr_mm(s: &Session, e: &str) -> std::result::Result<f64, String> {
 /// What one body's [`crate::ThicknessMap`] says: how many points were measured, the thinnest and
 /// thickest of them, how many are thinner than `min` (and thicker than `max`), and why the
 /// points not measured were not.
-fn body_thickness(m: &crate::ThicknessMap, min: f64, max: Option<f64>) -> contract::BodyThickness {
+fn body_thickness(m: &crate::ThicknessMap, min: f64, max: Option<f64>, places: usize, names: &[String]) -> contract::BodyThickness {
     let place = |i: usize| {
         let at = m.mesh.positions.get(i).copied().unwrap_or_default();
         contract::ThicknessPlace {
@@ -655,8 +673,45 @@ fn body_thickness(m: &crate::ThicknessMap, min: f64, max: Option<f64>) -> contra
         thinnest,
         thickest,
         below_min: measured.iter().filter(|(_, t)| *t < min).count(),
+        thin_places: thin_places(m, &measured, min, places, names),
         above_max: max.map(|max| measured.iter().filter(|(_, t)| *t > max).count()),
     }
+}
+
+/// The thinnest point of each face that has `measured` points thinner than `min`, thinnest first
+/// and at most `places` of them (none when `places` is 0). A wall left thin in two places shows
+/// as two entries, which the one thinnest place of the body cannot say.
+fn thin_places(m: &crate::ThicknessMap, measured: &[(usize, f64)], min: f64, places: usize, names: &[String]) -> Vec<contract::ThinPlace> {
+    if places == 0 {
+        return Vec::new();
+    }
+    // Per face: the index of its thinnest point and how many points are under `min`.
+    let mut faces: std::collections::BTreeMap<u32, (usize, f64, usize)> = std::collections::BTreeMap::new();
+    for &(i, t) in measured.iter().filter(|(_, t)| *t < min) {
+        let Some(&face) = m.face.get(i).filter(|f| **f != u32::MAX) else { continue };
+        let entry = faces.entry(face).or_insert((i, t, 0));
+        if t < entry.1 {
+            entry.0 = i;
+            entry.1 = t;
+        }
+        entry.2 += 1;
+    }
+    let mut found: Vec<(u32, (usize, f64, usize))> = faces.into_iter().collect();
+    found.sort_by(|a, b| a.1.1.total_cmp(&b.1.1).then(a.0.cmp(&b.0)));
+    found
+        .into_iter()
+        .take(places)
+        .map(|(face, (i, thickness, points))| {
+            let at = m.mesh.positions.get(i).copied().unwrap_or_default();
+            contract::ThinPlace {
+                face_name: names.get(face as usize).filter(|n| !n.is_empty()).cloned(),
+                face: face as usize,
+                thickness,
+                point: [at.x, at.y, at.z],
+                points,
+            }
+        })
+        .collect()
 }
 
 impl Session {
@@ -2708,6 +2763,58 @@ mod tests {
         let all = thicknesses(&s);
         assert!(all.iter().all(|t| (t - 2.0).abs() < 1e-6 || (t - 30.0).abs() < 1e-6), "{all:?}");
         assert!((body["thinnest"]["thickness"].as_f64().unwrap() - 2.0).abs() < 1e-6);
+    }
+
+    /// A 10 mm slug with two blind bores from below that stop 0.5 and 0.1 mm short of its top:
+    /// the thinnest place alone names one of them, `places` lists each face that has thin
+    /// points, thinnest first, with where it is and how many points are thin there.
+    #[test]
+    fn places_lists_each_face_that_has_thin_points() {
+        let mut s = Session::default();
+        s.execute("solid.cylinder", &json!({"radius": 10, "height": 10, "base": [0, 0, 0], "axis": "Z"})).unwrap();
+        s.execute("solid.cylinder", &json!({"radius": 2, "height": 9.5, "base": [5, 0, 0], "axis": "Z", "operation": "cut"})).unwrap();
+        s.execute("solid.cylinder", &json!({"radius": 2, "height": 9.9, "base": [-5, 0, 0], "axis": "Z", "operation": "cut"})).unwrap();
+        // Not asked for: the answer is what it was, the counts and the one thinnest place.
+        let plain = thickness_of(&mut s, json!({"min": 1}));
+        assert!(plain.get("thin_places").is_none(), "{plain}");
+        let thin = plain["below_min"].as_u64().unwrap();
+        assert!(thin >= 2, "{plain}");
+        assert!((plain["thinnest"]["thickness"].as_f64().unwrap() - 0.1).abs() < 1e-6, "{plain}");
+
+        let body = thickness_of(&mut s, json!({"min": 1, "places": 10}));
+        let found = body["thin_places"].as_array().expect("thin_places is listed");
+        let mut faces: Vec<u64> = found.iter().map(|p| p["face"].as_u64().unwrap()).collect();
+        faces.sort_unstable();
+        faces.dedup();
+        assert_eq!(faces.len(), found.len(), "one entry for each face: {body}");
+        let thicknesses: Vec<f64> = found.iter().map(|p| p["thickness"].as_f64().unwrap()).collect();
+        assert!(thicknesses.windows(2).all(|w| w[0] <= w[1]), "thinnest first: {thicknesses:?}");
+        assert!(thicknesses.iter().all(|t| *t < 1.0));
+        // Each bore's end face is listed, 2 mm from its axis at most, with a name.
+        for (thickness, x, z) in [(0.1, -5.0, 9.9), (0.5, 5.0, 9.5)] {
+            let place = found
+                .iter()
+                .find(|p| (p["thickness"].as_f64().unwrap() - thickness).abs() < 1e-6 && (p["point"][2].as_f64().unwrap() - z).abs() < 1e-6)
+                .unwrap_or_else(|| panic!("the end face at {z}: {body}"));
+            let at = &place["point"];
+            assert!((at[0].as_f64().unwrap() - x).abs() <= 2.0 + 1e-6, "{place}");
+            assert!(at[1].as_f64().unwrap().abs() <= 2.0 + 1e-6, "{place}");
+            assert!(place["face_name"].as_str().is_some_and(|n| !n.is_empty()), "{place}");
+        }
+        assert!((found[0]["thickness"].as_f64().unwrap() - 0.1).abs() < 1e-6, "{body}");
+        let counted: u64 = found.iter().map(|p| p["points"].as_u64().unwrap()).sum();
+        assert_eq!(counted, thin, "every thin point is on a listed face: {body}");
+
+        // The list is cut at `places`, keeping the thinnest.
+        let one = thickness_of(&mut s, json!({"min": 1, "places": 1}));
+        assert_eq!(one["thin_places"].as_array().map(Vec::len), Some(1), "{one}");
+        assert!((one["thin_places"][0]["thickness"].as_f64().unwrap() - 0.1).abs() < 1e-6);
+        // A wall not thinner than `min` is not listed.
+        let none = thickness_of(&mut s, json!({"min": 0.05, "places": 10}));
+        assert!(none.get("thin_places").is_none(), "{none}");
+        for bad in [json!({"places": 0}), json!({"places": 257}), json!({"places": -1}), json!({"places": 1.5}), json!({"places": "all"})] {
+            assert!(s.execute("inspect.thickness", &bad).is_err(), "{bad}");
+        }
     }
 
     /// The limits take a length expression (a bare number in the design's unit) and refuse what

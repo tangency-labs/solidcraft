@@ -28,6 +28,8 @@ mod weld_tests {
                     length_mm: None,
                     intermittent: None,
                     contour: None,
+                    gap_mm: None,
+                    angle_deg: None,
                 }),
                 other_side: None,
                 all_round: false,
@@ -35,6 +37,8 @@ mod weld_tests {
                 tail: None,
             }),
             symbol_place: None,
+            suppressed: false,
+            symbol_deleted: false,
         }
     }
     #[test]
@@ -59,6 +63,63 @@ mod weld_tests {
         let text = serde_json::to_string(&doc).unwrap();
         assert_eq!(crate::format::read(&text).unwrap().welds, doc.welds);
         assert!(crate::format::read(&text.replace(r#""along":0.3"#, r#""along":1.3"#)).is_err());
+    }
+    /// W87: a suppressed weld and a deleted symbol are saved with the weld and read back; a weld
+    /// with neither saves neither key, so older designs read as before.
+    #[test]
+    fn a_suppressed_weld_and_its_deleted_symbol_round_trip() {
+        let mut doc = Document::new("Suppressed");
+        doc.welds.push(record());
+        // The record alone: the rest of the document has its own "suppressed" keys.
+        let plain = serde_json::to_string(&doc.welds[0]).unwrap();
+        assert!(!plain.contains("suppressed") && !plain.contains("symbol_deleted"));
+        doc.welds[0].suppressed = true;
+        doc.welds[0].symbol_deleted = true;
+        let back = crate::format::read(&serde_json::to_string(&doc).unwrap()).unwrap();
+        assert!(back.welds[0].suppressed && back.welds[0].symbol_deleted);
+    }
+    /// W78: which features hold a converted weld's bodies is saved; a design with none saves nothing.
+    #[test]
+    fn welds_converted_to_bodies_round_trip() {
+        let mut doc = Document::new("Converted");
+        doc.welds.push(record());
+        assert!(!serde_json::to_string(&doc).unwrap().contains("weld_bodies"));
+        doc.weld_bodies.push(crate::weld::WeldBody { weld: 42, feature: 43 });
+        let back = crate::format::read(&serde_json::to_string(&doc).unwrap()).unwrap();
+        assert_eq!(back.weld_bodies, doc.weld_bodies);
+    }
+    /// W79: the design's own look of the weld symbols is saved, and dropped when out of range.
+    #[test]
+    fn weld_symbol_look_round_trips_on_the_design() {
+        use crate::weld_symbol_place::Look;
+        let mut doc = crate::Document::new("Looked");
+        assert!(!serde_json::to_string(&doc).unwrap().contains("weld_symbol_look"), "the view's own look saves nothing");
+        doc.weld_symbol_look = Some(Look { font_size: Some(18.0), ..Default::default() });
+        let text = serde_json::to_string(&doc).unwrap();
+        assert_eq!(crate::format::read(&text).unwrap().weld_symbol_look, doc.weld_symbol_look);
+        assert_eq!(crate::format::read(&text.replace(r#""font_size":18.0"#, r#""font_size":-3.0"#)).unwrap().weld_symbol_look, None);
+    }
+    /// W41: groups of the Welds folder and of the weld symbols are saved and read back, keeping
+    /// the welds that exist and dropping the ones that are gone (a design is pruned as it opens).
+    #[test]
+    fn weld_groups_round_trip_and_drop_welds_that_are_gone() {
+        use crate::document::{BrowserEntry, BrowserGroup};
+        let mut doc = Document::new("Weld groups");
+        doc.welds.push(record());
+        for (id, folder) in [(7, "welds"), (8, "weld_symbols")] {
+            let items = vec![BrowserEntry::item("42"), BrowserEntry::item("43")];
+            doc.browser_groups.push(BrowserGroup {
+                id: ObjectId::numbered(id),
+                name: "Frame".into(),
+                component: 0,
+                folder: folder.into(),
+                parent: None,
+                items,
+            });
+        }
+        let back = Document::from_json(&serde_json::to_string(&doc).unwrap()).unwrap();
+        let kept: Vec<(&str, &[BrowserEntry])> = back.browser_groups.iter().map(|g| (g.folder.as_str(), g.items.as_slice())).collect();
+        assert_eq!(kept, [("welds", &[BrowserEntry::item("42")][..]), ("weld_symbols", &[BrowserEntry::item("42")][..])]);
     }
     #[test]
     fn weld_butt_full_penetration_round_trip() {
@@ -161,6 +222,68 @@ mod weld_tests {
         assert!(crate::weld::source_taken(&doc.welds[..1], &spots(&[Some(("SP1", Some("B"))), None])).is_none());
     }
     #[test]
+    fn a_weld_where_another_already_is_is_found_wherever_its_faces_were_clicked() {
+        // pg2-1 #4: two welds in exactly the same place were both kept
+        use crate::weld::{WeldPick, WeldSettings, place_taken};
+        let pick = |body: &str, index: usize, at: [f64; 3]| WeldPick {
+            point: None,
+            edge: None,
+            face: Some(at),
+            body: Some(body.into()),
+            index: Some(index),
+            name: None,
+            from_edges: None,
+            source: None,
+        };
+        let fillet = |at: f64, edit: &dyn Fn(&mut WeldSettings)| {
+            let mut s = WeldSettings { weld_type: "fillet".into(), ..WeldSettings::default() };
+            s.picks.insert("line".into(), vec![pick("Web", 3, [at, 0.0, 10.0]), pick("Base", 5, [at, 5.0, 0.0])]);
+            edit(&mut s);
+            s
+        };
+        let mut doc = Document::new("Twice");
+        let mut weld = record();
+        (weld.id, weld.number, weld.settings) = (42, 1, fillet(0.0, &|_| ()));
+        doc.welds.push(weld);
+        // the same faces clicked elsewhere on them, on a side W1 covers
+        assert_eq!(place_taken(&doc.welds, &fillet(7.0, &|_| ())).map(|w| w.id), Some(42));
+        assert!(place_taken(&doc.welds, &fillet(7.0, &|s| s.both_sides = true)).is_some());
+        // a From/To inside the whole joint W1 covers: their footprints overlap
+        assert!(place_taken(&doc.welds, &fillet(7.0, &|s| s.extent = Some([0.0, 20.0]))).is_some());
+        // the other side, another type, no picks: free
+        assert!(place_taken(&doc.welds, &fillet(7.0, &|s| s.side = "other".into())).is_none());
+        assert!(place_taken(&doc.welds, &fillet(7.0, &|s| s.weld_type = "butt".into())).is_none());
+        assert!(place_taken(&doc.welds, &fillet(7.0, &|s| s.picks.clear())).is_none());
+        // two From/Tos: clearance c = d − (a + b) below zero overlaps; end to end (c = 0) is free
+        doc.welds[0].settings.extent = Some([0.0, 20.0]);
+        assert!(place_taken(&doc.welds, &fillet(7.0, &|s| s.extent = Some([10.0, 30.0]))).is_some());
+        assert!(place_taken(&doc.welds, &fillet(7.0, &|s| s.extent = Some([20.0, 40.0]))).is_none());
+        // a From/To is saved as [start, length]: 0 to 50 mm and 60 to 90 mm are apart; 100 to 110
+        // and 105 to 305 overlap (read as [start, end], the first came out at -20 and the second +5)
+        doc.welds[0].settings.extent = Some([0.0, 50.0]);
+        assert!(place_taken(&doc.welds, &fillet(7.0, &|s| s.extent = Some([60.0, 30.0]))).is_none());
+        doc.welds[0].settings.extent = Some([100.0, 10.0]);
+        assert!(place_taken(&doc.welds, &fillet(7.0, &|s| s.extent = Some([105.0, 200.0]))).is_some());
+        // spots on one face at two points are two spots
+        let spot = |x: f64| {
+            let mut s = WeldSettings { weld_type: "spot".into(), ..WeldSettings::default() };
+            s.picks.insert("point".into(), vec![pick("Top", 0, [x, 0.0, 1.5])]);
+            s
+        };
+        doc.welds[0].settings = spot(0.0);
+        assert!(place_taken(&doc.welds, &spot(0.0)).is_some());
+        assert!(place_taken(&doc.welds, &spot(20.0)).is_none());
+        // plugs clicked on the plate's face near two holes are two plugs (pg-guide-s2 PL16)
+        let plug = |x: f64| {
+            let mut s = WeldSettings { weld_type: "plug".into(), ..WeldSettings::default() };
+            s.picks.insert("hole".into(), vec![pick("Top", 0, [x, 0.0, 18.0])]);
+            s
+        };
+        doc.welds[0].settings = plug(0.0);
+        assert!(place_taken(&doc.welds, &plug(0.0)).is_some());
+        assert!(place_taken(&doc.welds, &plug(24.0)).is_none());
+    }
+    #[test]
     fn weld_settings_validate_names_sizes_and_spans() {
         use crate::weld::{WeldSettings, WeldSpans};
         let settings = WeldSettings::default();
@@ -213,7 +336,7 @@ mod weld_tests {
             assert!(butt.validate().is_err());
         }
         let mut fillet = settings.clone();
-        fillet.picks.insert("backing".into(), vec![face]);
+        fillet.picks.insert("backing".into(), vec![face.clone()]);
         fillet.root = "backing_permanent".into();
         assert!(fillet.validate().is_err());
         for typ in crate::weld::TYPES {
@@ -221,8 +344,17 @@ mod weld_tests {
             settings.weld_type = (*typ).into();
             for key in crate::weld::SIZE_KEYS {
                 settings.size = [((*key).into(), 1.)].into_iter().collect();
+                settings.picks.remove("line");
+                // a spot's count and inset are for a row along an edge (W48), with its other size
+                if *typ == "spot" && matches!(*key, "n" | "o") {
+                    let edge = crate::weld::WeldPick { edge: Some([0., -8., 60.]), face: None, ..face.clone() };
+                    settings.picks.insert("line".into(), vec![edge]);
+                    settings.size.insert(if *key == "n" { "o" } else { "e" }.into(), 2.);
+                }
                 if *typ == "butt" {
                     settings.penetration = if *key == "s" { "partial" } else { "full" }.into();
+                    // t is a floating groove's thickness: on a butt weld with a path only
+                    settings.path = (*key == "t").then(|| crate::weld::WeldPath { sketch: 1, curves: vec!["c1".into()], contours: Vec::new() });
                 }
                 if *typ == "tack" {
                     settings.size.insert("l".into(), 5.);
@@ -247,6 +379,45 @@ mod weld_tests {
             let settings = WeldSettings { spans: Some(WeldSpans { count, length_mm, pitch_mm }), ..Default::default() };
             assert_eq!(settings.validate().is_ok(), valid);
         }
+        // a From/To: a start of 0 or more and a positive length, finite; none is left out of the file
+        for (extent, valid) in
+            [([0., 10.], true), ([25., 0.5], true), ([-1., 10.], false), ([0., 0.], false), ([f64::NAN, 10.], false), ([0., f64::INFINITY], false)]
+        {
+            let settings = WeldSettings { extent: Some(extent), ..Default::default() };
+            assert_eq!(settings.validate().is_ok(), valid, "{extent:?}");
+        }
+        assert!(serde_json::to_value(WeldSettings::default()).unwrap().get("extent").is_none());
+        // the last end's shape (6c): one of the three; none is left out of the file
+        assert!(WeldSettings { last_end: Some("rounded".into()), ..Default::default() }.validate().is_ok());
+        assert!(WeldSettings { last_end: Some("round".into()), ..Default::default() }.validate().is_err());
+        assert!(serde_json::to_value(WeldSettings::default()).unwrap().get("last_end").is_none());
+        // a row's lengths set on their own (6d): of a row, numbered once a side, saved and read back
+        // as they are; none is left out of the file
+        use crate::weld::WeldSection;
+        let row = Some(WeldSpans { count: 4, length_mm: 30., pitch_mm: 50. });
+        let moved = WeldSection { number: 2, start: Some(65.), length: Some(35.), ends: Some("tapered".into()), ..Default::default() };
+        let skipped = WeldSection { number: 3, skip: true, ..Default::default() };
+        let other = WeldSection { number: 3, other_side: true, skip: true, ..Default::default() };
+        let full = WeldSettings { spans: row.clone(), sections: vec![moved.clone(), skipped.clone(), other], ..Default::default() };
+        full.validate().unwrap();
+        let back: WeldSettings = serde_json::from_value(serde_json::to_value(&full).unwrap()).unwrap();
+        assert_eq!(back, full);
+        for sections in [
+            vec![skipped.clone(), skipped.clone()],
+            vec![WeldSection { number: 0, ..skipped.clone() }],
+            vec![WeldSection { start: Some(-1.), ..moved.clone() }],
+            vec![WeldSection { length: Some(0.), ..moved.clone() }],
+            vec![WeldSection { last_end: Some("round".into()), ..moved.clone() }],
+        ] {
+            assert!(WeldSettings { spans: row.clone(), sections: sections.clone(), ..Default::default() }.validate().is_err(), "{sections:?}");
+        }
+        assert!(WeldSettings { sections: vec![skipped.clone()], ..Default::default() }.validate().is_err(), "no row");
+        // pg2-4: a tack's or a spot's are the ones left out, with no row
+        for (weld_type, sizes) in [("tack", &[("l", 5.0), ("e", 20.0)][..]), ("spot", &[("d", 5.0)][..])] {
+            let size = sizes.iter().map(|&(k, v)| (k.to_string(), v)).collect();
+            WeldSettings { weld_type: weld_type.into(), size, sections: vec![skipped.clone()], ..Default::default() }.validate().unwrap();
+        }
+        assert!(serde_json::to_value(WeldSettings::default()).unwrap().get("sections").is_none());
     }
     #[test]
     fn weld_data_fields_validate_round_trip_and_stay_out_of_older_saves() {
@@ -1713,6 +1884,8 @@ fn a_cut_that_takes_a_whole_body_away_says_so() {
     let pattern = doc
         .add_feature(
             FeatureKind::Pattern {
+                faces: Vec::new(),
+                faces_body: None,
                 body_name_template: None,
                 body_name_start: None,
                 features: vec![FeatureId(mirror)],
@@ -2849,6 +3022,7 @@ fn a_fillet_that_cannot_keep_its_edges_rolls_past_and_says_so() {
                     tangent_chain: true,
                     edge_radii: Vec::new(),
                     overflow,
+                    saved_radii: Vec::new(),
                 },
                 None,
             )
@@ -2888,6 +3062,7 @@ fn box_fillet_cut_timeline() {
             tangent_chain: true,
             edge_radii: Vec::new(),
             overflow: crate::FilletOverflow::RollPast,
+            saved_radii: Vec::new(),
         },
         None,
     )
@@ -2991,6 +3166,7 @@ fn errors_are_reported_not_fatal() {
             tangent_chain: true,
             edge_radii: Vec::new(),
             overflow: crate::FilletOverflow::RollPast,
+            saved_radii: Vec::new(),
         },
         None,
     )
@@ -3047,7 +3223,7 @@ fn a_body_reads_the_material_its_mass_is_computed_with() {
     let usable = [("Walnut", 0.65), ("Mote", f64::MIN_POSITIVE), ("Limit", MAX_DENSITY)];
     let unusable = [("Broken", -3.0), ("Weightless", 0.0), ("Beyond", MAX_DENSITY.next_up())];
     for (name, density) in usable.into_iter().chain(unusable) {
-        doc.user_materials.push(UserMaterial { name: name.into(), density, appearance: None, physical_card: None });
+        doc.user_materials.push(UserMaterial { name: name.into(), density, appearance: None, physical_card: None, origin: None });
     }
     // (body, its assignment as stored, the material it reads and weighs, that material's density)
     let cases = [
@@ -3166,6 +3342,8 @@ fn copy_lineage_resolves_seed_material_and_respects_overrides() {
     let pat_id = doc
         .add_feature(
             FeatureKind::Pattern {
+                faces: Vec::new(),
+                faces_body: None,
                 body_name_template: None,
                 body_name_start: None,
                 features: Vec::new(),
@@ -3253,6 +3431,8 @@ fn copy_lineage_resolves_seed_material_and_respects_overrides() {
     let join_id = doc
         .add_feature(
             FeatureKind::Pattern {
+                faces: Vec::new(),
+                faces_body: None,
                 body_name_template: None,
                 body_name_start: None,
                 features: Vec::new(),
@@ -3341,6 +3521,73 @@ fn copy_lineage_resolves_seed_material_and_respects_overrides() {
     assert_eq!(doc.body_material("AB_mir"), DEFAULT_MATERIAL);
 }
 
+/// #12982: a design material and a look copied from a library keep their receipts through a save
+/// and a reopen, and a design without receipts saves no `origin` key at all.
+#[test]
+fn library_receipts_save_and_read_back_exactly() {
+    use crate::appearance::Look;
+    use crate::library_origin::LibraryOrigin;
+    let hex = |c: char| c.to_string().repeat(64);
+    let mut doc = Document::new("receipts");
+    doc.user_materials.push(UserMaterial { name: "Plain".into(), density: 1.0, origin: None, appearance: None, physical_card: None });
+    assert!(!doc.to_json().contains("\"origin\""), "a design without receipts saves none");
+    let origin = LibraryOrigin::new("user.shop/material-s355", &hex('a'), &hex('b')).unwrap();
+    doc.user_materials.push(UserMaterial { name: "Copied".into(), density: 7.85, origin: Some(origin), appearance: None, physical_card: None });
+    let receipt = LibraryOrigin::new("user.shop/appearance-oak", &hex('c'), &hex('d'));
+    let look = Look { origin: receipt, ..Look::custom([180, 120, 70], 1.0) };
+    doc.appearances.bodies.insert("Body1".into(), look.clone());
+    let back = Document::from_json(&doc.to_json()).unwrap();
+    assert_eq!(back.user_materials, doc.user_materials);
+    assert_eq!(back.appearances.bodies.get("Body1"), Some(&look));
+    let entry = back.user_materials.get(1).and_then(|m| m.origin.as_ref()).map(LibraryOrigin::entry);
+    assert_eq!(entry, Some("user.shop/material-s355"));
+    // A look given by its values finds the copy; the copy's receipt is not found in a plain look.
+    assert!(look.matches(&Look::custom([180, 120, 70], 1.0)));
+    assert!(!Look::custom([180, 120, 70], 1.0).matches(&look));
+}
+
+/// #12982: a receipt a file holds in a shape no receipt has (the wrong length or case of a hash, an
+/// entry of another library, a 10 KB id, a missing or unknown key) never stops the design from
+/// opening and is never trusted: it reads as damaged and the next save leaves it out.
+#[test]
+fn a_damaged_library_receipt_reads_as_damaged_and_is_not_saved() {
+    let hex = "a".repeat(64);
+    let good = serde_json::json!({"library": "user.shop", "entry": "user.shop/material-s355", "revision": hex, "values": hex});
+    let mut damaged = vec![serde_json::json!("a receipt"), serde_json::json!({"library": "user.shop"}), serde_json::json!(7)];
+    let changes = [
+        ("revision", serde_json::json!("a".repeat(63))),
+        ("values", serde_json::json!("A".repeat(64))),
+        ("entry", serde_json::json!("user.other/material-s355")),
+        ("library", serde_json::json!("x".repeat(10_000))),
+        ("entry", serde_json::json!(format!("user.shop/{}", "y".repeat(10_000)))),
+        ("values", serde_json::json!(5)),
+        ("extra", serde_json::json!(true)),
+    ];
+    for (key, value) in changes {
+        let mut origin = good.clone();
+        origin[key] = value;
+        damaged.push(origin);
+    }
+    let mut doc = Document::new("damaged");
+    doc.user_materials.push(UserMaterial { name: "Copied".into(), density: 1.0, origin: None, appearance: None, physical_card: None });
+    doc.appearances.bodies.insert("Body1".into(), crate::appearance::Look::custom([1, 2, 3], 1.0));
+    let saved: serde_json::Value = serde_json::from_str(&doc.to_json()).unwrap();
+    for origin in damaged {
+        let mut file = saved.clone();
+        file["user_materials"][0]["origin"] = origin.clone();
+        file["appearances"]["bodies"]["Body1"]["origin"] = origin.clone();
+        let read = Document::from_json(&file.to_string()).unwrap_or_else(|e| panic!("{origin}: {e}"));
+        let material = read.user_materials.first().and_then(|m| m.origin.as_ref());
+        let look = read.appearances.bodies.get("Body1").and_then(|l| l.origin.as_ref());
+        assert!(material.is_some_and(|o| o.is_damaged()) && look.is_some_and(|o| o.is_damaged()), "{origin}");
+        assert!(!read.to_json().contains("\"origin\""), "{origin}: a damaged receipt is not saved");
+    }
+    let mut file = saved;
+    file["user_materials"][0]["origin"] = good;
+    let read = Document::from_json(&file.to_string()).unwrap();
+    assert!(read.user_materials[0].origin.as_ref().is_some_and(|o| !o.is_damaged()), "the well-formed receipt reads");
+}
+
 #[test]
 fn propagate_copy_appearances_follows_seed_changes_and_preserves_overrides() {
     use crate::appearance::Look;
@@ -3354,6 +3601,8 @@ fn propagate_copy_appearances_follows_seed_changes_and_preserves_overrides() {
     let pat_id = doc
         .add_feature(
             FeatureKind::Pattern {
+                faces: Vec::new(),
+                faces_body: None,
                 features: Vec::new(),
                 pattern: PatternKind::Rectangular {
                     dir1: Dir(Vec3::X),
@@ -3622,6 +3871,8 @@ fn copies_of_a_join_that_lands_apart_say_the_body_is_in_pieces() {
         placements: Vec::new(),
     };
     let pattern = |tab: u64, along: Vec3, spacing: f64| FeatureKind::Pattern {
+        faces: Vec::new(),
+        faces_body: None,
         body_name_template: None,
         body_name_start: None,
         features: vec![FeatureId(tab)],
@@ -4892,6 +5143,7 @@ fn fillet_setbacks_default_to_none_and_round_trip() {
         tangent_chain: true,
         edge_radii: Vec::new(),
         overflow: crate::FilletOverflow::RollPast,
+        saved_radii: Vec::new(),
     };
     let back: FeatureKind = serde_json::from_value(serde_json::to_value(&set).unwrap()).unwrap();
     assert_eq!(back, set);
@@ -4990,6 +5242,7 @@ fn fillet_edge_radii_default_to_none_round_trip_and_are_checked() {
         tangent_chain,
         edge_radii: radii.iter().map(|r| (*r).into()).collect(),
         overflow: crate::FilletOverflow::RollPast,
+        saved_radii: Vec::new(),
     };
     let each = fillet(&["1", "2 mm"], false, Default::default());
     let mut doc = Document::new("edge radii");
@@ -7685,6 +7938,8 @@ fn capture_position_20644_isolation_for_to_object_mirror_pattern_plane_and_joint
     let pattern_pre = doc
         .add_feature(
             FeatureKind::Pattern {
+                faces: Vec::new(),
+                faces_body: None,
                 body_name_template: None,
                 body_name_start: None,
                 features: Vec::new(),
@@ -8272,7 +8527,9 @@ fn painted_with_faces_matches_per_body_appearance_resolution() {
     // Body 0: explicit body look + two overrides on face 0 (later wins) + one on face 1.
     doc.appearances.bodies.insert(name0.clone(), Look::custom([10, 20, 30], 0.8));
     // Component A (owns body 1): named component look.
-    doc.appearances.components.insert(comp_a, Look { name: "Aluminum - Satin".into(), color: [180, 185, 190], opacity: 1.0, pbr: None });
+    doc.appearances
+        .components
+        .insert(comp_a, Look { name: "Aluminum - Satin".into(), color: [180, 185, 190], opacity: 1.0, pbr: None, origin: None });
     // Body 2 (in comp_b): physical material fallback.
     doc.materials.insert(name2.clone(), "Copper".into());
 
@@ -9254,6 +9511,8 @@ pub(crate) mod copy_lineage {
 
     fn pattern(bodies: Vec<BodyName>, join: bool, components: Vec<u64>) -> FeatureKind {
         FeatureKind::Pattern {
+            faces: Vec::new(),
+            faces_body: None,
             body_name_template: None,
             body_name_start: None,
             features: Vec::new(),
@@ -9622,6 +9881,7 @@ fn normal_rib_to_next_face_stops_at_shelled_rounded_cavity() {
                 tangent_chain: false,
                 edge_radii: Vec::new(),
                 overflow: crate::FilletOverflow::RollPast,
+                saved_radii: Vec::new(),
             },
             Some("Round"),
         )
@@ -9667,6 +9927,8 @@ fn normal_rib_to_next_face_stops_at_shelled_rounded_cavity() {
             curves: vec!["l1".into()],
             thickness: "2 mm".into(),
             depth: None,
+            draft: None,
+            pull: None,
             flip: false,
             web: false,
             normal: true,
@@ -9722,6 +9984,8 @@ fn normal_rib_to_next_face_stops_at_shelled_rounded_cavity() {
                 curves: vec!["l1".into()],
                 thickness: "2 mm".into(),
                 depth: None,
+                draft: None,
+                pull: None,
                 flip: false,
                 web: false,
                 normal: true,
@@ -9754,6 +10018,8 @@ fn normal_rib_to_next_face_stops_at_shelled_rounded_cavity() {
                 curves: vec!["l1".into(), "l2".into()],
                 thickness: "2 mm".into(),
                 depth: None,
+                draft: None,
+                pull: None,
                 flip: false,
                 web: true,
                 normal: true,
@@ -9783,6 +10049,8 @@ fn normal_rib_to_next_face_stops_at_shelled_rounded_cavity() {
                 curves: vec!["l1".into()],
                 thickness: "2 mm".into(),
                 depth: Some("5 mm".into()),
+                draft: None,
+                pull: None,
                 flip: false,
                 web: false,
                 normal: true,
@@ -10136,6 +10404,7 @@ fn knife_chamfer_doc(d: f64, measure: crate::ChamferMeasure) -> Document {
             body: None,
             tangent_chain: true,
             measure,
+            corner: crate::ChamferCorner::Mitre,
         },
         None,
     )

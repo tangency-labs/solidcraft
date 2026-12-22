@@ -196,7 +196,7 @@ fn hole_size(app: &SolveApp, family: &str, sel: &Sel) -> Option<(f64, Option<Str
 /// `scale` is the design's length unit per millimetre, for a length typed without a unit.
 pub fn insert_params(lib: &[Family], k: &Pt, holes: &[Sel], scale: f64) -> Result<Value, String> {
     let f = lib.get(k.family).ok_or("the parts library is empty")?;
-    if chosen_length(f, k.length, &k.typed_length, scale).is_err() {
+    if chosen_length(f, k.size, k.length, &k.typed_length, scale).is_err() {
         return Err(tr!("parts.length_unread").to_string());
     }
     let mut p = part_recipe(f, k.size, k.length, &k.typed_length, scale).ok_or("pick a size")?;
@@ -249,15 +249,33 @@ fn default_size(f: &Family) -> usize {
     f.sizes.iter().position(|(_, row)| row.get("default_size") == Some(&Value::Bool(true))).unwrap_or(0)
 }
 
+/// The lengths the Length list offers for a size: the size's own (a tee nut's heights), else
+/// the family's, as Change Part Size reads them.
+fn size_lengths(f: &Family, size: usize) -> Option<Vec<f64>> {
+    match f.sizes.get(size).and_then(|(_, row)| row.get("lengths")).and_then(Value::as_array) {
+        Some(values) => Some(values.iter().filter_map(Value::as_f64).collect()),
+        None => f.lengths.clone(),
+    }
+}
+
+/// Whether a length can be typed for a size: one of a family's list, whose parts are made to any
+/// length. A size with its own lengths (a tee nut's heights) comes in those only.
+fn takes_typed_length(f: &Family, size: usize) -> bool {
+    f.lengths.is_some() && f.sizes.get(size).and_then(|(_, row)| row.get("lengths")).and_then(Value::as_array).is_none()
+}
+
 /// The Length list's entry in use: a listed length, or the entry after them, for a typed length
 /// (#33242). With none chosen, the size's default.
 fn selected_length(f: &Family, size: usize, selected: Option<usize>) -> Option<usize> {
-    f.lengths.as_ref().map(|ls| selected.filter(|i| *i <= ls.len()).unwrap_or_else(|| default_length(f, size, ls)))
+    size_lengths(f, size).map(|ls| {
+        let entries = ls.len() + usize::from(takes_typed_length(f, size));
+        selected.filter(|i| *i < entries).unwrap_or_else(|| default_length(f, size, &ls))
+    })
 }
 
 /// Whether the Length list stands on its last entry, the one for a typed length.
 fn current_length_is_typed(f: &Family, size: usize, selected: Option<usize>) -> bool {
-    f.lengths.as_ref().is_some_and(|ls| selected_length(f, size, selected) == Some(ls.len()))
+    takes_typed_length(f, size) && f.lengths.as_ref().is_some_and(|ls| selected_length(f, size, selected) == Some(ls.len()))
 }
 
 /// The longest length `parts.insert` builds (mm).
@@ -272,22 +290,23 @@ fn typed_length_mm(f: &Family, text: &str, scale: f64) -> Option<f64> {
     crate::prefs::parse_length_mm(text, scale).filter(|mm| *mm > 0.0 && *mm <= MAX_TYPED_LENGTH)
 }
 
-/// The length chosen: `Ok(None)` for a family without lengths, the listed length, or the typed
+/// The length chosen: `Ok(None)` for a size without lengths, the listed length, or the typed
 /// one. `Err` when the typed entry is chosen and its text is not a length.
-fn chosen_length(f: &Family, length: Option<usize>, typed: &str, scale: f64) -> Result<Option<f64>, ()> {
-    let (Some(ls), Some(i)) = (f.lengths.as_ref(), length) else { return Ok(None) };
+fn chosen_length(f: &Family, size: usize, length: Option<usize>, typed: &str, scale: f64) -> Result<Option<f64>, ()> {
+    let (Some(ls), Some(i)) = (size_lengths(f, size), length) else { return Ok(None) };
     match ls.get(i) {
         Some(mm) => Ok(Some(*mm)),
+        None if !takes_typed_length(f, size) => Ok(None),
         None => typed_length_mm(f, typed, scale).map(Some).ok_or(()),
     }
 }
 
 /// The catalog selection shared by the insert command and its preview. None when there is no
 /// such size, or the length typed in is not one.
-fn part_recipe(f: &Family, size: usize, length: Option<usize>, typed: &str, scale: f64) -> Option<Value> {
-    let (size, _) = f.sizes.get(size)?;
+fn part_recipe(f: &Family, size_index: usize, length: Option<usize>, typed: &str, scale: f64) -> Option<Value> {
+    let (size, _) = f.sizes.get(size_index)?;
     let mut params = json!({"family": f.id, "size": size});
-    if let Some(mm) = chosen_length(f, length, typed, scale).ok()? {
+    if let Some(mm) = chosen_length(f, size_index, length, typed, scale).ok()? {
         params["length"] = json!(mm);
     }
     Some(params)
@@ -394,9 +413,10 @@ pub(crate) fn fields(app: &mut SolveApp, k: &mut Pt, inputs: &[SelInput], host: 
     let mut family = current_family;
     let sizes: Vec<_> = f.sizes.iter().map(|(size, _)| size.as_str()).collect();
     let mut size = k.size;
-    let lengths: Vec<_> = f.lengths.iter().flatten().map(|mm| length_label(app, &f.id, *mm)).collect();
-    // After the listed lengths comes one more entry, for a length typed in (#33242).
-    let length_names: Vec<_> = lengths.iter().map(String::as_str).chain(std::iter::once(tr!("parts.length_other"))).collect();
+    let lengths: Vec<_> = size_lengths(f, k.size).iter().flatten().map(|mm| length_label(app, &f.id, *mm)).collect();
+    // After a family's listed lengths comes one more entry, for a length typed in (#33242).
+    let other = takes_typed_length(f, k.size).then(|| tr!("parts.length_other"));
+    let length_names: Vec<_> = lengths.iter().map(String::as_str).chain(other).collect();
     let scale = crate::prefs::unit_scale(&app.session.doc.units).0;
     let typed = current_length_is_typed(f, k.size, k.length);
     let unread = typed && !k.typed_length.trim().is_empty() && typed_length_mm(f, &k.typed_length, scale).is_none();
@@ -445,7 +465,7 @@ pub(crate) fn fields(app: &mut SolveApp, k: &mut Pt, inputs: &[SelInput], host: 
     let dimensions: Vec<_> = row
         .into_iter()
         .flatten()
-        .filter(|(key, _)| !matches!(key.as_str(), "size" | "default_length" | "default_size" | "in_standard"))
+        .filter(|(key, _)| !matches!(key.as_str(), "size" | "default_length" | "default_size" | "in_standard" | "lengths"))
         .map(|(key, value)| {
             let label = dimension_label(key).map_or_else(|| key.replace('_', " "), str::to_string);
             let value = value.as_f64().map(|mm| crate::prefs::show_mm(app, mm, 1)).unwrap_or_else(|| value.to_string());
@@ -510,18 +530,22 @@ pub fn commands(app: &SolveApp, k: &Pt, inputs: &[SelInput]) -> Result<Vec<(Stri
 fn dimension_label(key: &str) -> Option<&'static str> {
     Some(match key {
         "across_flats" => "parts.dimension.across_flats",
+        "barrel_diameter" => "parts.dimension.barrel_diameter",
         "bore" => "parts.dimension.bore",
         "boundary" => "parts.dimension.boundary",
         "crown_radius" => "parts.dimension.crown_radius",
         "d" => "parts.dimension.d",
         "dog_diameter" => "parts.dimension.dog_diameter",
         "dog_length" => "parts.dimension.dog_length",
+        "flange_diameter" => "parts.dimension.flange_diameter",
+        "flange_thickness" => "parts.dimension.flange_thickness",
         "free_height" => "parts.dimension.free_height",
         "head_diameter" => "parts.dimension.head_diameter",
         "head_height" => "parts.dimension.head_height",
         "height" => "parts.dimension.height",
         "id_chamfer" => "parts.dimension.id_chamfer",
         "inner" => "parts.dimension.inner",
+        "lengths" => "parts.dimension.lengths",
         "max_round_length" => "parts.dimension.max_round_length",
         "od_chamfer" => "parts.dimension.od_chamfer",
         "outer" => "parts.dimension.outer",
@@ -738,6 +762,24 @@ mod tests {
         assert_eq!(default_length(&l[0], 1, &ls), 2, "M6 opens on 20");
         assert_eq!(default_length(&l[1], 0, &ls), 0, "a size without one opens on the first length");
         assert_eq!(default_length(&l[0], 99, &ls), 0, "so does a size that is not there");
+    }
+
+    /// A size with its own lengths (a tee nut's heights) offers those, and the insert takes the
+    /// one picked; a family-wide list still serves every size.
+    #[test]
+    fn a_size_s_own_lengths_are_offered() {
+        let l = families(&solidcraft_engine::Session::default().execute("parts.library", &json!({})).unwrap_or_default());
+        let tee = l.iter().find(|f| f.id == "tee_nut").expect("tee_nut in the library");
+        let m6 = tee.sizes.iter().position(|(s, _)| s == "M6").expect("M6");
+        assert!(tee.lengths.is_none());
+        assert_eq!(size_lengths(tee, m6), Some(vec![10.3, 13.3]));
+        assert_eq!(selected_length(tee, m6, None), Some(0), "opens on the lowest");
+        assert_eq!(part_recipe(tee, m6, Some(1), "", 1.0).map(|r| r["length"].clone()), Some(json!(13.3)));
+        assert_eq!(part_recipe(tee, m6, selected_length(tee, m6, Some(5)), "", 1.0).map(|r| r["length"].clone()), Some(json!(10.3)));
+        let shcs = &lib()[0];
+        assert_eq!(size_lengths(shcs, 1), shcs.lengths.clone());
+        // Only a family's list goes on to a typed length (#33242): a tee nut comes in its heights.
+        assert!(takes_typed_length(shcs, 1) && !takes_typed_length(tee, m6));
     }
 
     /// The Size list opens on the size the library marks `default_size`, and on the first size
