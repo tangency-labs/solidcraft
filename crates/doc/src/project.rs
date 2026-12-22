@@ -1828,17 +1828,60 @@ fn projected_wires(
             (from, normal, false)
         }
     };
-    let toward = if (at - from).dot(normal) < 0.0 { normal * -1.0 } else { normal };
-    let curves = match input {
-        SurfaceInput::Sketch { plane, segs, .. } => crate::kernel::project_onto_face(&target.body, at, plane, segs, toward)?,
-        SurfaceInput::Edge { edge, .. } => crate::kernel::project_edge_onto_face(&target.body, at, edge, toward)?,
-    };
+    let side = (at - from).dot(normal);
+    let toward = if side < 0.0 { -normal } else { normal };
     // Each curve without the joints it runs through smoothly: the same curve on fewer control
     // points (the projection gives its rational pieces in Bézier form), the moves within rounding
     // of the body's size, as an intersection curve's pieces are.
     let tolerance = 1e-9 * size.max(1.0);
-    let curves = curves.into_iter().map(|(c, interval)| (crate::project3d::without_smooth_joints(&c, tolerance), interval)).collect();
-    joined_wires(first_hits(target, face, curves, toward, input, whole)?, size * 1e-6)
+    let project = |dir| {
+        let curves = match input {
+            SurfaceInput::Sketch { plane, segs, .. } => crate::kernel::project_onto_face(&target.body, at, plane, segs, dir)?,
+            SurfaceInput::Edge { edge, .. } => crate::kernel::project_edge_onto_face(&target.body, at, edge, dir)?,
+        };
+        let curves = curves.into_iter().map(|(c, interval)| (crate::project3d::without_smooth_joints(&c, tolerance), interval)).collect();
+        first_hits(target, face, curves, dir, input, whole)
+    };
+    let mut kept = project(toward)?;
+    // At a tangency the pick can lie in the source plane. It then tells us no side,
+    // and the sketch normal can point out of the body while the curves lie behind it.
+    if kept.is_empty()
+        && side.abs() <= tolerance
+        && let SurfaceInput::Sketch { plane, .. } = input
+        && solidcraft_kernel::affine::distance_along(plane.origin.into(), plane.normal().into(), at.into()).abs() <= tolerance
+    {
+        kept = project(-toward)?;
+    }
+    joined_wires(kept, size * 1e-6)
+}
+
+/// A fitted projection need not have a tangent exactly parallel to the projecting
+/// lines at the outline. On a cylinder the two outline generators lie in the plane
+/// through its axis perpendicular to the plane of the axis and the projection.
+fn cylinder_outline(target: &crate::ModelBody, face: usize, dir: Vec3) -> Option<Plane> {
+    let crate::kernel::FaceSurface::Cylinder { origin, axis, .. } = crate::kernel::face_surface(&target.body, face)? else { return None };
+    let axis = (origin, axis.vec());
+    let along = crate::kernel::datum::plane_through_lines(axis, (origin, dir)).ok()?;
+    crate::kernel::datum::plane_perpendicular_through_line(&along, axis).ok()
+}
+
+fn outline_cuts(curve: &solidcraft_kernel::api::record::brep::Curve, interval: [f64; 2], plane: &Plane, tol: f64) -> Option<Vec<f64>> {
+    let [a, b] = interval;
+    let (lo, hi) = (a.min(b), a.max(b));
+    let points = solidcraft_kernel::curves::plane_crossings(curve, [lo, hi], plane).ok()?;
+    let mut cuts = Vec::new();
+    for p in points {
+        let hit = solidcraft_kernel::curves::closest_point(curve, plane.to_world(p).into(), tol).ok()??;
+        if hit.distance > tol {
+            return None;
+        }
+        if hit.parameter > lo && hit.parameter < hi {
+            cuts.push(hit.parameter);
+        }
+    }
+    cuts.sort_by(f64::total_cmp);
+    cuts.dedup();
+    Some(cuts)
 }
 
 /// Of the curves a parallel projection along `toward` made on a face of `target`, the ones the
@@ -1909,12 +1952,19 @@ fn first_hits(
         Ok(target.body.fire_ray(start - dir * back, dir)?.is_none_or(|hit| hit.depth >= distance + back - slack))
     };
     let mut kept = Vec::with_capacity(curves.len());
+    let outline = if whole { None } else { cylinder_outline(target, face, dir) };
     // A curve that runs on round the face, past its outline seen along the projection (a line
     // across a whole cylinder, which SMLib gives as one circle), is one piece on the near side
     // and one behind: each piece between the turns is judged on its own.
     for (curve, interval) in curves {
+        use solidcraft_kernel::api::record::brep::Curve;
         let folds = if whole {
             Vec::new()
+        } else if matches!(curve, Curve::Spline { .. } | Curve::RationalSpline { .. })
+            && let Some(plane) = &outline
+            && let Some(cuts) = outline_cuts(&curve, interval, plane, target.body.size().max(1.0) * 1e-9)
+        {
+            cuts
         } else {
             // Turns that could not all be found leave the curve whole, judged by its middle as a
             // curve that runs on past no outline is.

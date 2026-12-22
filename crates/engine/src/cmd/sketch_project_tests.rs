@@ -3292,6 +3292,69 @@ fn a_ring_projected_onto_a_drum_saved_by_0_69_0_stays_a_ring() {
     ring(&mut reopened, "saved by this build");
 }
 
+#[test]
+fn project_to_surface_from_a_tangent_sketch_keeps_the_near_line() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius":20, "height":50}));
+    let src = run(&mut s, "sketch.create", json!({"plane":"XZ", "offset":20}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.line", json!({"points":[[1,-10],[7,-30]], "ids":["line"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane":"XZ", "offset":60}));
+    run(&mut s, "sketch.project_to_surface", json!({"curves":[{"sketch":src,"curve":"line"}], "face":[0,20,20]}));
+    let st = s.model.state();
+    let wires = &st.sketch(s.active_sketch.unwrap()).unwrap().sketch.wires;
+    assert_eq!(wires.len(), 1);
+    let pts = &wires[0].pts;
+    // Projection along Y leaves X and Z alone. The visible branch has y = +sqrt(400 - x²).
+    for (x, z) in [(1., 10.), (7., 30.)] {
+        assert!(pts.iter().any(|p| (p.x - x).abs() < 1e-3 && (p.z - z).abs() < 1e-3));
+    }
+    assert!(pts.iter().all(|p| p.y > 0. && (p.x.det_hypot(p.y) - 20.).abs() < 1e-3));
+}
+
+#[test]
+fn project_to_surface_splits_fitted_circles_at_the_cylinder_outline() {
+    // At x = -20 the first circle meets the outline at z = 25 ± 5. The second runs
+    // into the top rim and the third into the bottom, with sqrt(6² - 3²) above its centre.
+    for (x, z, r, low, high) in [(-20., 25., 5., 20., 30.), (-20., 48., 5., 43., 50.), (-17., 3., 6., 0., 3. + 27f64.sqrt())] {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"radius":20, "height":50}));
+        let src = run(&mut s, "sketch.create", json!({"plane":"XZ", "offset":40}))["sketch"].as_u64().unwrap();
+        run(&mut s, "sketch.circle.center", json!({"center":[x,-z], "radius":r, "id":"rim"}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sketch.create", json!({"plane":"XZ", "offset":60}));
+        run(&mut s, "sketch.project_to_surface", json!({"curves":[{"sketch":src,"curve":"rim"}], "face":[0,20,20]}));
+        let st = s.model.state();
+        let wires = &st.sketch(s.active_sketch.unwrap()).unwrap().sketch.wires;
+        assert_eq!(wires.len(), 1, "z = {z}");
+        let pts = &wires[0].pts;
+        let (a, b) = (pts.first().unwrap(), pts.last().unwrap());
+        assert!((a.z.min(b.z) - low).abs() < 1e-3 && (a.z.max(b.z) - high).abs() < 1e-3, "z = {z}: {a:?} to {b:?}");
+        for p in pts {
+            assert!(p.y > -1e-3 && (p.x.det_hypot(p.y) - 20.).abs() < 1e-3, "{p:?}");
+            assert!(((p.x - x).det_hypot(p.z - z) - r).abs() < 1e-3, "{p:?}");
+        }
+    }
+}
+
+#[test]
+fn project_to_surface_refreshes_a_0_69_0_ring_after_moving_its_source() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/projected-ring-pipe-0.69.0.sc");
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path":path}));
+    run(&mut s, "sketch.edit", json!({"sketch":"Sketch2"}));
+    run(&mut s, "sketch.move", json!({"entities":["l0"], "translate":[0,-5]}));
+    run(&mut s, "sketch.finish", json!({}));
+    // The full ring in that file must move from z = 10 to z = 15, including its far half.
+    let st = s.model.state();
+    let sk = &st.sketches.iter().find(|k| k.name == "Sketch3").unwrap().sketch;
+    assert_eq!(sk.wires.len(), 1);
+    let pts = &sk.wires[0].pts;
+    assert!(pts.iter().all(|p| (p.z - 15.).abs() < 1e-3));
+    assert!(pts.iter().any(|p| p.y < -19.) && pts.iter().any(|p| p.y > 19.));
+    assert!(pts.first().unwrap().dist(*pts.last().unwrap()) < 1e-3);
+}
+
 /// Project to Surface of a fitted spline across a sphere's top: SMLib gives its projection as a
 /// fitted curve of many knot spans, whose part across the projection is fit noise, not the zero
 /// an exact circle's is. The search for where it turns back (it never does: it stays on the
