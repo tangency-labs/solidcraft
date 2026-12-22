@@ -1152,14 +1152,22 @@ pub fn projection_hidden(
     refused("projection hidden")
 }
 
-/// The parameters inside `interval` where the record curve `curve` (a curve
-/// [`project_onto_face`] made), seen along `direction`, turns back on itself: where it crosses
-/// the outline of the face it lies on, seen that way.
+/// A projected curve and where it turns back seen along the projection, as the solidcore build's
+/// `Turning`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Turning {
+    pub curve: solidcraft_kernel_api::record::brep::Curve,
+    pub interval: [f64; 2],
+    /// The parameters inside `interval` where it crosses the outline of the face's surface.
+    pub turns: Vec<f64>,
+}
+
+/// [`project_onto_face`], each curve with its turns.
 ///
 /// # Errors
 /// Always, in the stub build.
-pub fn projection_folds(_curve: &solidcraft_kernel_api::record::brep::Curve, _interval: [f64; 2], _direction: Vec3) -> Result<Vec<f64>> {
-    refused("projection folds")
+pub fn project_onto_face_with_turns(_body: &Body, _face_at: Vec3, _plane: &Plane, _segs: &[Seg2], _direction: Vec3) -> Result<Vec<Turning>> {
+    refused("project onto face with turns")
 }
 
 /// A tool grown for a cut's clearance: the faces of the closed solid `b` (every face, or the

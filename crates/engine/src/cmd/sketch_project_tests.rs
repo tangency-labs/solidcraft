@@ -3458,6 +3458,52 @@ fn project_to_surface_past_the_edge_goes_over_the_seam_and_leaves_the_far_side_o
     }
 }
 
+/// Without `past_edge`, circles that cross the outline of a cylinder of radius 20 and height 50 seen
+/// along y and stay on its wall: each lands as one curve on the near side, up to the outline,
+/// z = 25 ± √(r² − (20 − |x|)²) on x = ±20, whether the wall's surface closes on itself on the way
+/// ((16.357, 11.508), the Cylinder command's) or elsewhere (an extruded circle's). The piece past the
+/// seam was lost whole, most of it being behind (#36676).
+#[test]
+fn project_to_surface_takes_a_circle_over_the_seam_to_the_outline() {
+    for command in [true, false] {
+        for side in [20.0, -20.0] {
+            for (x, r) in [(16.0, 7.0), (-16.0, 7.0), (10.0, 14.0), (17.5, 3.0), (-19.0, 12.0), (4.0, 18.0)] {
+                let mut s = Session::default();
+                if command {
+                    run(&mut s, "solid.cylinder", json!({"radius": 20, "height": 50}));
+                } else {
+                    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+                    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 20}));
+                    run(&mut s, "sketch.finish", json!({}));
+                    run(&mut s, "solid.extrude", json!({"distance": 50}));
+                }
+                let plane = |y: f64| json!({"origin": [0, y, 25], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]});
+                let src = run(&mut s, "sketch.create", json!({"plane": plane(2.0 * side)}))["sketch"].as_u64().unwrap();
+                run(&mut s, "sketch.circle.center", json!({"center": [x, 0], "radius": r, "id": "c"}));
+                run(&mut s, "sketch.finish", json!({}));
+                run(&mut s, "sketch.create", json!({"plane": plane(3.0 * side)}));
+                let made = run(&mut s, "sketch.project_to_surface", json!({"curves": [{"sketch": src, "curve": "c"}], "face": [0, side, 25]}));
+                let what = format!("cylinder command {command}, side {side}, x {x}, r {r}: {made}");
+                let st = s.model.state();
+                let wires = &st.sketch(s.active_sketch.unwrap()).unwrap().sketch.wires;
+                let ends: Vec<_> = wires.iter().map(|w| (*w.pts.first().unwrap(), *w.pts.last().unwrap())).collect();
+                assert_eq!(wires.len(), 1, "{what}: {ends:?}");
+                // Within 1e-4 of the true curve, so the outline is found to sqrt(2 R 1e-4).
+                for p in &wires[0].pts {
+                    assert!((p.x.det_hypot(p.y) - 20.0).abs() < 1e-3 && p.y * side.signum() > -0.07, "{what}: {p:?}");
+                    assert!(((p.x - x).det_hypot(p.z - 25.0) - r).abs() < 1e-3, "{what}: {p:?} is not on the circle");
+                }
+                let (outline, rise) = (20f64.copysign(x), (r * r - (20.0 - x.abs()) * (20.0 - x.abs())).sqrt());
+                let mut got = [ends[0].0, ends[0].1];
+                got.sort_by(|a, b| a.z.total_cmp(&b.z));
+                for (g, z) in got.iter().zip([25.0 - rise, 25.0 + rise]) {
+                    assert!((g.x - outline).abs() < 1e-3 && (g.z - z).abs() < 0.05, "{what}: {got:?} against {z}");
+                }
+            }
+        }
+    }
+}
+
 /// A drum (radius 20, z 0..50) and, when `hook`, a bar standing out of its wall at z 30..35 that
 /// hangs down in front of it to z = 5, 4 thick and 6 wide. A line at z = 10, y = 40, wider than
 /// the drum, is projected onto its wall (past its edge when `past_edge`), and a pipe of 2 mm

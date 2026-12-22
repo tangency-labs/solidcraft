@@ -1609,7 +1609,8 @@ fn edge_section(body: &crate::ModelBody, e: usize, plane: &Plane) -> Result<Edge
 /// kept, it stands for them. The last value says whether a continuation stopped short of its curve's end, where the
 /// surface could not be continued further (always false without `past_edge`).
 /// Where what stands in front hides all of it, the curve is projected as without `past_edge`,
-/// which keeps it whole. `whole`: as [`first_hits`] reads it.
+/// which keeps it whole. `whole` judges every curve whole, as a link saved before curves were cut
+/// at the face's outline was made.
 #[allow(clippy::too_many_arguments)]
 fn projected_wires(
     target: &crate::ModelBody,
@@ -1631,9 +1632,15 @@ fn projected_wires(
     let smooth =
         |(c, interval): (solidcraft_kernel::api::record::brep::Curve, [f64; 2])| (crate::project3d::without_smooth_joints(&c, tolerance), interval);
     let plain = || -> Result<(Vec<Vec<Vec3>>, Vec<Vec<WireCurve>>)> {
-        let curves = crate::kernel::project_onto_face(&target.body, at, &ss.plane, segs, toward)?;
-        let curves = curves.into_iter().map(&smooth).collect();
-        joined_wires(first_hits(target, face, curves, toward, &ss.plane, whole)?, size * 1e-6)
+        let curves = if whole {
+            uncut(crate::kernel::project_onto_face(&target.body, at, &ss.plane, segs, toward)?, &smooth)
+        } else {
+            crate::kernel::project_onto_face_with_turns(&target.body, at, &ss.plane, segs, toward)?
+                .into_iter()
+                .map(|t| (smooth((t.curve, t.interval)), t.turns))
+                .collect()
+        };
+        joined_wires(first_hits(target, face, curves, toward, &ss.plane)?, size * 1e-6)
     };
     if !past_edge {
         let (wires, exact) = plain()?;
@@ -1682,15 +1689,8 @@ fn past_face_wires(
     for piece in crate::kernel::project_past_face(&target.body, at, &ss.plane, segs, toward)? {
         let made = piece.on_face.len();
         let mut kept = Vec::with_capacity(made);
-        for c in first_hits(target, face, piece.on_face.into_iter().map(smooth).collect(), toward, &ss.plane, true)? {
-            // The display mesh `first_hits` reads says nothing near the outline seen along the
-            // projection: the short piece of the far side next to it lies within the mesh's own
-            // tolerance of the near one. Those are told apart on the exact faces.
-            let hidden = match crate::kernel::projection_hidden(&target.body, face as usize, &ss.plane, &c, toward, 4.0 * target.display_tol()) {
-                Ok(hidden) => hidden,
-                Err(e @ solidcraft_kernel::api::KernelError::Stopped(_)) => return Err(e.into()),
-                Err(_) => false,
-            };
+        for c in first_hits(target, face, uncut(piece.on_face, smooth), toward, &ss.plane)? {
+            let hidden = hidden_behind(target, face, &c, toward, &ss.plane)?;
             if !hidden {
                 kept.push(c);
             }
@@ -1719,6 +1719,33 @@ fn past_face_wires(
     Ok((wires, exact, cut))
 }
 
+/// `curves` with no turns, for [`first_hits`] to judge each whole.
+#[allow(clippy::type_complexity)]
+fn uncut(
+    curves: Vec<(solidcraft_kernel::api::record::brep::Curve, [f64; 2])>,
+    smooth: &dyn Fn((solidcraft_kernel::api::record::brep::Curve, [f64; 2])) -> (solidcraft_kernel::api::record::brep::Curve, [f64; 2]),
+) -> Vec<((solidcraft_kernel::api::record::brep::Curve, [f64; 2]), Vec<f64>)> {
+    curves.into_iter().map(|c| (smooth(c), Vec::new())).collect()
+}
+
+/// Whether the body hides the middle of `piece`, a part of a projected curve on one side of the
+/// face's outline, decided on the exact faces: the display mesh [`first_hits`] reads says nothing
+/// near that outline, where a short piece of the far side lies within the mesh's own tolerance of
+/// the near one.
+fn hidden_behind(
+    target: &crate::ModelBody,
+    face: u32,
+    piece: &(solidcraft_kernel::api::record::brep::Curve, [f64; 2]),
+    toward: Vec3,
+    source: &Plane,
+) -> Result<bool> {
+    match crate::kernel::projection_hidden(&target.body, face as usize, source, piece, toward, 4.0 * target.display_tol()) {
+        Ok(hidden) => Ok(hidden),
+        Err(e @ solidcraft_kernel::api::KernelError::Stopped(_)) => Err(e.into()),
+        Err(_) => Ok(false),
+    }
+}
+
 /// Of the curves a parallel projection along `toward` made on a face of `target`, the ones the
 /// projection meets first: SMLib gives every curve where the projecting lines cross the face
 /// (both sides of a sphere), and a projection onto a surface is where they first hit it, going
@@ -1733,20 +1760,19 @@ fn past_face_wires(
 /// only that wall's curve. A line that runs in the source's plane has no start there: it is
 /// followed from outside the body, as when the source is out of reach. A curve that runs on past
 /// the face's outline seen along `toward` is cut where it turns there
-/// ([`crate::kernel::projection_folds`]) and each piece judged on its own, so the half of a line
-/// across a whole cylinder that lies behind it is not kept with the half in front. A curve whose
-/// turns cannot all be found is judged whole, and so is one no piece of which is kept: something
-/// hanging in front of the near piece's middle hides that piece, not the curve. `whole` judges
-/// every curve whole, as a link saved before curves were cut was made.
+/// (the parameters it comes with, [`crate::kernel::project_onto_face_with_turns`]) and each piece
+/// judged on its own, so the half of a line across a whole cylinder that lies behind it is not kept
+/// with the half in front. A curve that comes with no turns is judged whole, and so is one no piece
+/// of which is kept: something hanging in front of the near piece's middle hides that piece, not
+/// the curve.
 fn first_hits(
     target: &crate::ModelBody,
     face: u32,
-    curves: Vec<(solidcraft_kernel::api::record::brep::Curve, [f64; 2])>,
+    curves: Vec<((solidcraft_kernel::api::record::brep::Curve, [f64; 2]), Vec<f64>)>,
     toward: Vec3,
     source: &Plane,
-    whole: bool,
 ) -> Result<Vec<(solidcraft_kernel::api::record::brep::Curve, [f64; 2])>> {
-    let Some(dir) = toward.normalized() else { return Ok(curves) };
+    let Some(dir) = toward.normalized() else { return Ok(curves.into_iter().map(|(c, _)| c).collect()) };
     let mesh = target.mesh();
     let reach = 2.0 * mesh.bounds().diagonal().max(1e-9);
     let slack = 4.0 * target.display_tol();
@@ -1781,17 +1807,7 @@ fn first_hits(
     // A curve that runs on round the face, past its outline seen along the projection (a line
     // across a whole cylinder, which SMLib gives as one circle), is one piece on the near side
     // and one behind: each piece between the turns is judged on its own.
-    for (curve, interval) in curves {
-        let folds = if whole {
-            Vec::new()
-        } else {
-            // Turns that could not all be found leave the curve whole, judged by its middle as a
-            // curve that runs on past no outline is.
-            crate::kernel::projection_folds(&curve, interval, dir).unwrap_or_else(|why| {
-                log::debug!("Project to Surface: a projected curve is judged whole: {why}");
-                Vec::new()
-            })
-        };
+    for ((curve, interval), folds) in curves {
         let before = kept.len();
         if !folds.is_empty() {
             let forward = interval[0] <= interval[1];
@@ -1803,7 +1819,10 @@ fn first_hits(
                 let &[a, b] = w else { continue };
                 let piece = if forward { [a, b] } else { [b, a] };
                 if first(&curve, piece)? {
-                    kept.push((curve.clone(), piece));
+                    let piece = (curve.clone(), piece);
+                    if !hidden_behind(target, face, &piece, dir, source)? {
+                        kept.push(piece);
+                    }
                 }
             }
         }
