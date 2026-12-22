@@ -217,20 +217,33 @@ fn outline_with_pocket() -> Session {
 
 /// The two halves of that vertical edge, below and above the floor, rounded together (picked, or
 /// the lower one with its tangent chain) meet the floor's two edges side by side at
-/// (300, 150, 25), where they would end in a step: refused at that point, saying so, with the
-/// part left as it was.
+/// (300, 150, 25). They were refused there as a step; the rounds are now built in turns (#32598),
+/// so both picks give one closed, valid plate with the same volume. A radius r round in a corner
+/// of angle b takes the section r^2 (cot(b/2) - (pi - b)/2) along its length, with no corner
+/// patch at the step. Above the floor (15 mm) the wall x = 300 meets the outline's edge towards
+/// (100, 135) at b = atan2(200, 15) (85.71 deg: 0.574 mm^2); below it (25 mm) the outline's two
+/// edges meet at pi - atan2(15, 200) (175.71 deg: under 0.001 mm^2). The angles are worked out
+/// from the outline, and the volume taken is that sum to 1e-6.
 #[test]
-fn two_rounds_side_by_side_at_a_pocket_floor_corner_are_refused_saying_why() {
+fn two_rounds_side_by_side_at_a_pocket_floor_corner_build_in_turns() {
+    let section = |b: f64| 1.5 * 1.5 * (1.0 / (b / 2.0).det_tan() - (std::f64::consts::PI - b) / 2.0);
+    let above = 200.0_f64.det_atan2(15.0);
+    let below = std::f64::consts::PI - 15.0_f64.det_atan2(200.0);
+    let expected = section(above) * 15.0 + section(below) * 25.0;
+    let mut taken = Vec::new();
     for tangent_chain in [true, false] {
         let mut s = outline_with_pocket();
-        let before = s.doc.to_json();
+        let before = valid_volume(&mut s, "Plate");
         let edges = if tangent_chain { json!([[300, 150, 10]]) } else { json!([[300, 150, 10], [300, 150, 32]]) };
-        let e = s.execute("solid.fillet", &json!({"edges": edges, "radius": 1.5, "tangent_chain": tangent_chain})).unwrap_err().to_string();
-        assert!(e.contains("not supported yet") && e.contains("at (300.000, 150.000, 25.000)"), "{e}");
-        assert!(e.contains("two rounds side by side round a vertex of four edges would meet in a step there"), "{e}");
-        assert!(!e.contains("status 1001") && !e.contains("Fillet Corner Error"), "{e}");
-        assert_eq!(s.doc.to_json(), before);
+        run(&mut s, "solid.fillet", json!({"edges": edges, "radius": 1.5, "tangent_chain": tangent_chain}));
+        let value = run(&mut s, "inspect.measure", json!({"bodies": ["Plate"]}));
+        assert_eq!(value["bodies"][0]["closed"], true, "{value}");
+        taken.push(before - valid_volume(&mut s, "Plate"));
     }
+    for t in &taken {
+        assert!((t - expected).abs() < 1e-6 * expected, "taken {t} mm^3, expected {expected}");
+    }
+    assert!((taken[0] - taken[1]).abs() < 1e-6, "{taken:?}");
 }
 
 /// A cylinder of diameter `d` and height `h` with a square notch cut into its top rim (4.8 x 4.8
@@ -1619,4 +1632,55 @@ fn a_round_past_a_mitred_slot_end_strip_rolls_onto_the_plane_beyond() {
         let got = valid_volume(&mut s, "Tab");
         assert!((got - expected).abs() < 5e-3, "R{radius}: {got} mm^3, expected {expected}");
     }
+}
+
+fn fixture(name: &str) -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(name)
+}
+
+fn total_volume(s: &mut Session) -> f64 {
+    run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap()
+}
+
+/// `tunnel-rim-round-0.69.0.sc` was saved by SolidCraft 0.69.0: a block cut by a tunnel whose
+/// arch climbs 13 degrees ahead of x = 0, its end cut off by a wall turned 3 degrees, and a
+/// 0.3 mm round on the wall's rim up the tunnel's side and arch, which 0.69.0 refused ("the
+/// fillet is larger than the faces beside its edges allow"): along the sliver behind x = 0 the
+/// ball's contact crosses the seam between the side and the arch. Opened now, the round builds
+/// (each piece of the rim edge rolls over whole): the rebuild says the body came out differently,
+/// keeps it as saved, and Undo shows the rounded one, about 0.1176 mm3 smaller, with the round's
+/// two new faces.
+#[test]
+fn a_rim_round_across_a_climbing_tunnel_seam_saved_by_0_69_0_now_builds() {
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": fixture("tunnel-rim-round-0.69.0.sc")}));
+    let saved = total_volume(&mut opened);
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Body1 came out differently") && said.contains("9 faces saved, 11 rebuilt"), "{said}");
+    assert!((total_volume(&mut opened) - saved).abs() < 1e-9, "kept as saved");
+    run(&mut opened, "edit.undo", json!({}));
+    let round = opened.doc.features.iter().find(|f| f.name == "Rim round").map(|f| f.id).unwrap();
+    assert!(opened.model.result(round).is_some_and(|r| r.error.is_none()));
+    let state = opened.model.state();
+    assert_eq!(state.bodies.len(), 1);
+    assert!(state.bodies[0].body.validity().is_empty(), "{:?}", state.bodies[0].body.validity());
+    drop(state);
+    // the block less both tunnels and the wall, as 0.69.0 saved it without the round
+    let taken = saved - total_volume(&mut opened);
+    assert!((taken - 0.1176).abs() < 0.01, "{taken}");
+}
+
+/// `offset-face-beside-round-0.69.0.sc` was saved by SolidCraft 0.69.0: a 20 x 20 x 10 block, a
+/// 2 mm round on one top edge and the face beside it moved out 1 mm, the round put back on the
+/// moved face. Opened now, it rebuilds as saved: the split at seam crossings never runs for a
+/// put-back round.
+#[test]
+fn an_offset_face_beside_a_round_saved_by_0_69_0_opens_unchanged() {
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": fixture("offset-face-beside-round-0.69.0.sc")}));
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(!said.contains("came out differently"), "{said}");
+    // 20 x 21 x 10, less a quarter-round of 2 mm along 20 mm
+    let expected = 4200.0 - 20.0 * (4.0 - std::f64::consts::PI);
+    assert!((total_volume(&mut opened) - expected).abs() < 1e-6, "{}", total_volume(&mut opened));
 }

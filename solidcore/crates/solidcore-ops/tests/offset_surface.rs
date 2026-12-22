@@ -1787,6 +1787,183 @@ fn issue_32412_offset_face_ball_pocket_and_cavity_breakthrough() {
     );
 }
 
+/// #33018: a 60000 x 40000 x 25000 block with a radius-5000 through-hole drafted inward by
+/// atan(0.2) about its bottom face so the drafted end face cuts shallowly (<= 0.02 mm) into
+/// the hole at the top must build identically regardless of translation along Y (and at the
+/// origin, X-shift, and Z-shift).
+#[test]
+fn issue_33018_draft_cutting_shallowly_into_hole_shifted_along_y() {
+    use solidcore_ops::prism::extrude_planar_regions;
+    use solidcore_ops::sweep::{extrude as sweep_extrude, Curve as SweepCurve, DraftCorner};
+    use solidcore_ops::{draft, pick, BooleanOp, CheckLevel};
+    use solidcore_record::{Loop2, Plane, Region2, Vec2};
+
+    let angle = 11.309932474020215_f64.to_radians();
+    // Analytic volume ignoring the tiny (< 400 mm^3 for cut <= 1.0 mm) wedge where the drafted
+    // face overlaps the hole: 60000*40000*25000 - 0.5*5000*25000*40000 - pi*5000^2*25000.
+    let base_vol = 60_000.0 * 40_000.0 * 25_000.0
+        - 0.5 * 5_000.0 * 25_000.0 * 40_000.0
+        - PI * 5_000.0 * 5_000.0 * 25_000.0;
+
+    let cases: &[(&str, [f64; 3], f64, bool)] = &[
+        ("(0,0,0) cut 0.01", [0.0, 0.0, 0.0], 0.01, false),
+        (
+            "issue (100k,-200k,50k) cut 0.01",
+            [100_000.0, -200_000.0, 50_000.0],
+            0.01,
+            false,
+        ),
+        (
+            "(100k,-200k,50k) cut 0.001",
+            [100_000.0, -200_000.0, 50_000.0],
+            0.001,
+            false,
+        ),
+        (
+            "(100k,-200k,50k) cut 0.005",
+            [100_000.0, -200_000.0, 50_000.0],
+            0.005,
+            false,
+        ),
+        (
+            "(100k,-200k,50k) cut 0.02",
+            [100_000.0, -200_000.0, 50_000.0],
+            0.02,
+            false,
+        ),
+        (
+            "(100k,-200k,50k) cut 0.1",
+            [100_000.0, -200_000.0, 50_000.0],
+            0.1,
+            false,
+        ),
+        (
+            "(100k,-200k,50k) cut 1.0",
+            [100_000.0, -200_000.0, 50_000.0],
+            1.0,
+            false,
+        ),
+        (
+            "(100k,-200k,50k) cut -0.01",
+            [100_000.0, -200_000.0, 50_000.0],
+            -0.01,
+            false,
+        ),
+        ("(0,-200k,0) cut 0.01", [0.0, -200_000.0, 0.0], 0.01, false),
+        ("(100k,0,0) cut 0.01", [100_000.0, 0.0, 0.0], 0.01, false),
+        ("(0,0,50k) cut 0.01", [0.0, 0.0, 50_000.0], 0.01, false),
+        (
+            "(100k,-200k,50k) planar-prism hole cut 0.1",
+            [100_000.0, -200_000.0, 50_000.0],
+            0.1,
+            true,
+        ),
+    ];
+
+    let mut failures = Vec::new();
+    let mut origin_cut_001_vol: Option<f64> = None;
+    for &(label, corner, cut, planar_hole) in cases {
+        let [ox, oy, oz] = corner;
+        let rect = Loop2::polygon(&[
+            Vec2::new(ox, oy),
+            Vec2::new(ox + 60_000.0, oy),
+            Vec2::new(ox + 60_000.0, oy + 40_000.0),
+            Vec2::new(ox, oy + 40_000.0),
+        ]);
+        let block = extrude_planar_regions(
+            &Plane::XY,
+            &[Region2 {
+                outer: rect,
+                holes: vec![],
+            }],
+            oz,
+            oz + 25_000.0,
+        )
+        .unwrap();
+        let hole = if planar_hole {
+            let hole_plane = Plane {
+                origin: solidcore_record::Vec3::new(ox + 50_000.0 + cut, oy + 20_000.0, oz),
+                x: solidcore_record::Vec3::X,
+                y: solidcore_record::Vec3::Y,
+            };
+            extrude_planar_regions(
+                &hole_plane,
+                &[Region2 {
+                    outer: Loop2::circle_from(Vec2::new(0.0, 0.0), 5_000.0, 0.6131),
+                    holes: vec![],
+                }],
+                0.0,
+                25_000.0,
+            )
+            .unwrap()
+        } else {
+            let circle = SweepCurve::Arc {
+                center: [ox + 50_000.0 + cut, oy + 20_000.0, oz],
+                axis: [0.0, 0.0, 1.0],
+                reference: [1.0, 0.0, 0.0],
+                radius: 5_000.0,
+                start: 0.6131,
+                end: 0.6131 + std::f64::consts::TAU,
+            };
+            sweep_extrude(
+                &[circle],
+                [0.0, 0.0, 1.0],
+                25_000.0,
+                0.0,
+                DraftCorner::default(),
+                true,
+            )
+            .unwrap()
+        };
+        let body = solidcore_ops::boolean::boolean(block, hole, BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let face_pt = [ox + 60_000.0, oy + 20_000.0, oz + 12_500.0];
+        let face = pick::faces(&body, &[face_pt], 1.0).unwrap().unwrap()[0];
+        let order = body.own_order();
+        match draft(
+            &body,
+            &order,
+            &[face],
+            corner,
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, 1.0],
+            angle,
+        ) {
+            Ok(()) => {
+                let report = body.check(CheckLevel::All).unwrap();
+                if report.is_valid() {
+                    let vol = body.volume(1e-7).unwrap();
+                    if !vol.is_finite() || (vol - base_vol).abs() > 1e-8 * base_vol {
+                        failures.push(format!("{label}: vol={vol:.4} vs base={base_vol:.4}"));
+                    }
+                    if !planar_hole && (cut - 0.01).abs() < 1e-12 {
+                        if let Some(ref_vol) = origin_cut_001_vol {
+                            if (vol - ref_vol).abs() > 1e-9 * base_vol {
+                                failures.push(format!(
+                                    "{label}: vol={vol:.4} drifted from origin vol={ref_vol:.4}"
+                                ));
+                            }
+                        } else {
+                            origin_cut_001_vol = Some(vol);
+                        }
+                    }
+                } else {
+                    failures.push(format!("{label}: invalid: {}", report.text));
+                }
+            }
+            Err(e) => failures.push(format!("{label}: draft refused: {e:?}")),
+        }
+    }
+
+    assert!(
+        failures.is_empty(),
+        "#33018 failures ({}):\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
 /// `n` equal rational quadratic arcs of the unit circle from angle `a0` to `a1`: the
 /// `2n + 1` homogeneous-free points `(cos, sin)` with their weights (1 at the arcs' ends,
 /// `cos(h/2)` at each middle, which sits at `1 / cos(h/2)`), and the knots, doubled between

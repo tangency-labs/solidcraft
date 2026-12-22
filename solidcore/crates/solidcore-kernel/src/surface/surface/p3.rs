@@ -1787,6 +1787,38 @@ impl Surface {
     ///
     /// Those of the evaluation.
     fn continuation_fold(&self, k: &Kernel, domain: &Extent2d) -> Result<Option<ContinuationFold>> {
+        // An affine plane with out-of-bounds evaluation enabled has identical constant
+        // derivatives `du = x_axis * uv_scale.x`, `dv = y_axis * uv_scale.y` at every grid
+        // sample, and `certify_no_fold` proves every finite positive-width rectangle.
+        if let SurfaceKind::Plane(plane) = self.kind() {
+            if out_of_bounds_enabled(self) == Some(true) {
+                let (lo, hi) = (domain.min(), domain.max());
+                if lo.x.is_finite()
+                    && lo.y.is_finite()
+                    && hi.x.is_finite()
+                    && hi.y.is_finite()
+                    && crate::geom::certified::above(hi.x, lo.x)
+                    && crate::geom::certified::above(hi.y, lo.y)
+                {
+                    let centre = self.step_uv_domain().evaluate(0.5, 0.5);
+                    let [_, du, dv] = plane.first_partials(centre);
+                    let normal = du.cross(dv);
+                    let length = normal.length();
+                    let noise = 2.0 * crate::nurbs::math::gamma(4) * du.length() * dv.length();
+                    let cutoff = EFF_ZERO_SQRT * length;
+                    if length.is_finite()
+                        && noise.is_finite()
+                        && length.partial_cmp(&cutoff) == Some(core::cmp::Ordering::Greater)
+                        && length > noise
+                    {
+                        let unit = normal / length;
+                        if unit.dot(unit).partial_cmp(&0.0) == Some(core::cmp::Ordering::Greater) {
+                            return Ok(None);
+                        }
+                    }
+                }
+            }
+        }
         // The natural domain and the length of the normal at its centre, the scale of the
         // continuation's vanishing-normal cut-off.
         let natural = self.step_uv_domain();
@@ -2531,6 +2563,35 @@ fn cover_step_inversion_in<O: SolutionObject>(
     uv_guess: Option<Point2>,
     context: &mut Option<(&mut dyn SurfaceSolveContext<O>, Option<O>)>,
 ) -> Result<(Point2, LocationType)> {
+    // A plane's STEP inversion is affine and unbounded (no poles, no seams). Solving directly
+    // over `anal_domain` matches `Plane::drop_point_fast` without testing the point against
+    // the covering face's existing trim loops (points of the adjacent face being covered lie
+    // outside those trims, which otherwise discarded `drop_point_fast` and fell through to an
+    // untrimmed global NURBS solve that re-derived the same foot).
+    if let SurfaceKind::Plane(plane) = surface.kind() {
+        let scale = plane.uv_scale();
+        if tol.is_finite()
+            && tol >= 0.0
+            && scale.x.is_finite()
+            && scale.y.is_finite()
+            && scale.x.abs() > EFF_ZERO
+            && scale.y.abs() > EFF_ZERO
+        {
+            let raw_uv = plane.project_point_to_uv_domain(point);
+            if raw_uv.x.is_finite() && raw_uv.y.is_finite() {
+                let uv = anal_domain.clamp_point(raw_uv);
+                let dist = plane.evaluate_point_fast(uv).distance(point);
+                if uv.x.is_finite()
+                    && uv.y.is_finite()
+                    && dist.is_finite()
+                    && anal_domain.contains_point(uv, 0.0)
+                    && dist <= tol
+                {
+                    return Ok((uv, LocationType::Interior));
+                }
+            }
+        }
+    }
     if !k.caches.cover_across_sweeps.get() || !sweeps_in_closed_form(surface) {
         return step_inversion_in(surface, k, anal_domain, point, tol, uv_guess, context);
     }
@@ -3966,5 +4027,116 @@ mod tests {
             .unwrap();
         assert_eq!(sing_rat_exact.singular, SS_VMIN | SS_VMAX);
         assert_eq!(sing_rat_exact.approx_singular, sing_rat_exact.singular);
+    }
+
+    #[test]
+    fn plane_cover_step_inversion_and_continuation_fold_match_general_path() {
+        use crate::geom::axis2_placement::Axis2Placement;
+
+        let k = Kernel::default();
+        // Tilted, scaled plane over [0, 1] x [0, 1].
+        let origin = Point3::new(1.5, -2.0, 0.75);
+        let x_axis = Vec3::new(1.0, 1.0, 0.0).unitize().unwrap();
+        let y_axis = Vec3::new(-1.0, 1.0, 1.0).unitize().unwrap();
+        let frame = Axis2Placement::new(origin, x_axis, y_axis);
+        let mut p1 = Plane::new(
+            frame.origin(),
+            frame.x_axis(),
+            frame.y_axis(),
+            crate::math::Vec2::new(2.0, 3.0),
+            &Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0),
+        );
+        p1.make_nurb().unwrap();
+        let mut s1 = Surface::from(p1.clone());
+
+        // Adjacent coplanar patch strictly outside s1's original domain [0, 1]^2.
+        let mut p2 = Plane::new(
+            frame.origin(),
+            frame.x_axis(),
+            frame.y_axis(),
+            crate::math::Vec2::new(2.0, 3.0),
+            &Extent2d::from_bounds(2.0, -3.0, 4.0, -1.0),
+        );
+        p2.make_nurb().unwrap();
+        let s2 = Surface::from(p2);
+
+        let big = Extent2d::from_bounds(-10.0, -10.0, 10.0, 10.0);
+        let tol = 1e-6;
+        let on_pt = s2.evaluate_point(&k, Point2::new(3.0, -2.0)).unwrap();
+        let (uv_fast, loc_fast) =
+            cover_step_inversion_in::<NoObject>(&s1, &k, &big, on_pt, tol, None, &mut None)
+                .unwrap();
+        let (uv_gen, loc_gen) = s1.step_inversion(&k, &big, on_pt, tol, None).unwrap();
+        assert_eq!(loc_fast, loc_gen);
+        assert!(
+            uv_fast.distance(uv_gen) <= 1e-12,
+            "{uv_fast:?} vs {uv_gen:?}"
+        );
+
+        // Off-plane point is rejected identically.
+        let off_pt = on_pt + frame.z_axis() * 1e-2;
+        assert!(
+            cover_step_inversion_in::<NoObject>(&s1, &k, &big, off_pt, tol, None, &mut None)
+                .is_err()
+        );
+        assert!(s1.step_inversion(&k, &big, off_pt, tol, None).is_err());
+
+        // Covering s2 expands s1's domain cleanly with no continuation fold.
+        let covered = s1
+            .cover_coincident_surface_deferring_trims(&k, &s2, tol, None)
+            .unwrap();
+        assert!(covered.success);
+        assert!(covered.fold.is_none());
+        let dom = s1.step_uv_domain();
+        assert!(dom.min().x <= 0.0 + 1e-9 && dom.max().x >= 4.0 - 1e-9);
+        assert!(dom.min().y <= -3.0 + 1e-9 && dom.max().y >= 1.0 - 1e-9);
+
+        // Degenerate zero-scale plane still falls through in both cover_step_inversion_in
+        // (matching general step_inversion instead of clamping inf to a finite domain edge)
+        // and continuation_fold.
+        let mut degen = Plane::new(
+            frame.origin(),
+            frame.x_axis(),
+            frame.y_axis(),
+            crate::math::Vec2::new(0.0, 1.0),
+            &Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0),
+        );
+        degen.make_nurb().unwrap();
+        let mut s_degen = Surface::from(degen);
+        let degen_pt = frame.origin() + frame.x_axis() * 1e-9 + frame.y_axis() * 0.5;
+        let fast_degen =
+            cover_step_inversion_in::<NoObject>(&s_degen, &k, &big, degen_pt, tol, None, &mut None);
+        let gen_degen = s_degen.step_inversion(&k, &big, degen_pt, tol, None);
+        assert_eq!(fast_degen.is_ok(), gen_degen.is_ok());
+        if let (Ok((uv_f, loc_f)), Ok((uv_g, loc_g))) = (fast_degen, gen_degen) {
+            assert_eq!(loc_f, loc_g);
+            assert!(uv_f.distance(uv_g) <= 1e-12, "{uv_f:?} vs {uv_g:?}");
+        }
+        set_out_of_bounds_enabled(&mut s_degen, true);
+        let fold = s_degen
+            .continuation_fold(&k, &Extent2d::from_bounds(0.0, 0.0, 2.0, 2.0))
+            .unwrap();
+        assert!(fold.is_some());
+
+        // Slightly skewed axes (`|X·Y| = 5e-13 <= EFF_ZERO`) with a distant origin must fall
+        // through to the general solver instead of returning an early PointOffSurface error.
+        let mut skewed = Plane::new(
+            Point3::new(1.0e6, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(5.0e-13, 1.0, 0.0),
+            crate::math::Vec2::new(1.0, 1.0),
+            &Extent2d::from_bounds(-2.0e6, -2.0, 2.0e6, 2.0),
+        );
+        skewed.make_nurb().unwrap();
+        let s_skew = Surface::from(skewed);
+        let skew_dom = s_skew.step_uv_domain();
+        let skew_pt = Point3::new(2.5e-13, 0.5, 0.0);
+        let skew_tol = 1.0e-7;
+        let fast_skew = cover_step_inversion_in::<NoObject>(
+            &s_skew, &k, &skew_dom, skew_pt, skew_tol, None, &mut None,
+        );
+        let gen_skew = s_skew.step_inversion(&k, &skew_dom, skew_pt, skew_tol, None);
+        assert!(gen_skew.is_ok(), "gen_skew={gen_skew:?}");
+        assert!(fast_skew.is_ok(), "fast_skew={fast_skew:?}");
     }
 }
