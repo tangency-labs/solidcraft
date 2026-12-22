@@ -394,6 +394,8 @@ pub struct ViewportState {
     simplified_edges: SimplifiedEdges,
     /// Where each weld bead's mesh lies along and across its run ([`BeadStrips`]).
     bead_strips: BeadStrips,
+    /// The cosmetic thread strokes of the bodies drawn, kept from scene to scene.
+    thread_strokes: solidcraft_engine::cosmetic_threads::Strokes,
     /// The weld beads' meshes as they are shown ([`BeadMeshes`]).
     bead_meshes: BeadMeshes,
     /// The model scene key of the last scene built (`scene_key`).
@@ -4201,6 +4203,7 @@ fn build_scene_published(app: &SolveApp) -> (GpuScene, PublishedBlocks) {
     app.viewport.simplified_edges.prune();
     app.viewport.bead_meshes.prune();
     app.viewport.bead_strips.prune();
+    app.viewport.thread_strokes.prune();
     keep_body_tris(app, &made);
     if let Ok(mut b) = app.viewport.blocks.lock() {
         *b = made;
@@ -4640,8 +4643,8 @@ fn body_scene(
             && resolved.face_looks.values().all(|l| l.opacity >= 0.999)
         {
             let mesh = shown_mesh(app, b, &active_bodies);
-            for (a, c) in thread_markings.segments(b, &mesh) {
-                sc.line(a.to_f32(), c.to_f32(), slots.edge, 0.85, false);
+            for [a, c] in app.viewport.thread_strokes.of(&mut thread_markings, b, &mesh).iter() {
+                sc.line(*a, *c, slots.edge, 0.85, false);
             }
         }
         // Ghost Frame Members: see-through in the plain body colour, whatever its appearance.
@@ -12387,6 +12390,7 @@ impl ViewportState {
         self.look_parts = Default::default();
         self.instanced_edges = Default::default();
         self.simplified_edges = Default::default();
+        self.thread_strokes = Default::default();
         self.repeated = Default::default();
         self.member_ends = Default::default();
         self.mesh_bounds = Default::default();
@@ -27637,6 +27641,25 @@ mod tests {
         app.cam.distance *= 1.5;
         app.cam.yaw += 0.2;
         assert_eq!(scene_key(&app), key, "ordinary camera changes reuse the scene; LOD changes have their own generation");
+        // a scene built again takes the strokes it has
+        let peg = &app.session.world_state().unwrap().bodies[0].clone();
+        let strokes = |app: &SolveApp| {
+            let st = app.session.world_state().unwrap();
+            app.viewport.thread_strokes.of(&mut solidcraft_engine::cosmetic_threads::Markings::new(&st.threads), peg, &shown_mesh(app, peg, &None))
+        };
+        let before = strokes(&app);
+        build_scene(&app);
+        assert!(!before.is_empty() && std::sync::Arc::ptr_eq(&before, &strokes(&app)));
+        // pegs too small on screen for their edges have no strokes either
+        app.viewport.rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 700.0)));
+        let count = |app: &SolveApp| {
+            let lines = build_scene(app).merged().lines;
+            lines.as_chunks::<{ crate::gpu::LINE_SIZE }>().0.iter().filter(|l| l.get(28..32) == Some(0.85f32.to_le_bytes().as_slice())).count()
+        };
+        app.cam.distance = 500.0;
+        assert!(count(&app) > 1000);
+        app.cam.distance = 100_000.0;
+        assert_eq!(count(&app), 0);
     }
 
     #[test]

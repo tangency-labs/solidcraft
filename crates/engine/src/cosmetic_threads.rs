@@ -2,6 +2,7 @@
 //! turn the way the thread does. The segments lie on the displayed triangles, so neither a
 //! separate cylinder nor a helical B-rep is needed.
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 use cad_geom::helix_hatch::{HelixHatch, Wall, hatch_mesh};
 use cad_values::Vec3;
@@ -60,6 +61,62 @@ impl<'a> Markings<'a> {
         let out = hatch_mesh(mesh, &mut hatches, |face| face_wall(body, face), self.left);
         self.left -= out.len();
         out.into_iter().map(|[a, b]| (a.into(), b.into())).collect()
+    }
+}
+
+/// A stroke's ends as a window draws them.
+pub type Stroke = [[f32; 3]; 2];
+
+/// The strokes of the bodies in a window's scene, kept for its next one: dragging a section or
+/// changing a colour builds the scene again, and no stroke moves.
+#[derive(Clone, Default)]
+pub struct Strokes(Arc<Mutex<HashMap<usize, Kept>>>);
+
+/// One body's strokes, by the address of the mesh they lie on, which is held so its address stays
+/// its own.
+struct Kept {
+    mesh: Arc<Mesh>,
+    /// What they were made from besides the mesh.
+    threads: Vec<ThreadInfo>,
+    every: f64,
+    strokes: Arc<Vec<Stroke>>,
+    /// Whether a scene has asked for them since the last [`Strokes::prune`].
+    used: bool,
+}
+
+impl Strokes {
+    /// `body`'s strokes in the scene of `markings` ([`Markings::segments`]), made the first time.
+    pub fn of(&self, markings: &mut Markings, body: &ModelBody, mesh: &Arc<Mesh>) -> Arc<Vec<Stroke>> {
+        let key = Arc::as_ptr(mesh) as usize;
+        let threads = markings.by_body.get(body.name.as_str()).map(Vec::as_slice).unwrap_or_default();
+        if let Ok(mut map) = self.0.lock()
+            && let Some(kept) = map.get_mut(&key)
+            && Arc::ptr_eq(&kept.mesh, mesh)
+            && kept.every == markings.every
+            && kept.threads.iter().eq(threads.iter().copied())
+            && kept.strokes.len() < markings.left
+        {
+            kept.used = true;
+            markings.left -= kept.strokes.len();
+            return kept.strokes.clone();
+        }
+        let threads = threads.iter().map(|t| (*t).clone()).collect();
+        let strokes: Arc<Vec<Stroke>> = Arc::new(markings.segments(body, mesh).into_iter().map(|(a, b)| [a.to_f32(), b.to_f32()]).collect());
+        // Strokes the scene's limit cut short are not this body's in another scene.
+        if markings.left > 0
+            && let Ok(mut map) = self.0.lock()
+        {
+            map.insert(key, Kept { mesh: mesh.clone(), threads, every: markings.every, strokes: strokes.clone(), used: true });
+        }
+        strokes
+    }
+
+    /// Let go of the strokes no scene has asked for since the last call. Undo steps hold the meshes
+    /// of earlier states, so a mesh still in use somewhere does not mean its strokes are.
+    pub fn prune(&self) {
+        if let Ok(mut map) = self.0.lock() {
+            map.retain(|_, kept| std::mem::take(&mut kept.used));
+        }
     }
 }
 
@@ -387,6 +444,51 @@ mod tests {
         let mut threads = st.threads.clone();
         threads.push(ThreadInfo { body: "Hidden".into(), pitch: 1e-12, ..st.threads[0].clone() });
         assert_eq!(crossings(&segments(body, &body.mesh(), &threads), [0.0, 0.0]), with(0));
+    }
+
+    /// A window's kept strokes are the ones made anew, are made again when the thread, the density or
+    /// the mesh changes, and go once a scene no longer asks for them.
+    #[test]
+    fn kept_strokes_follow_the_thread_the_density_and_the_mesh() {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"radius":3,"height":20}));
+        run(&mut s, "solid.thread", json!({"face":[3,0,10],"designation":"M6"}));
+        let st = s.world_state().unwrap();
+        let (body, mesh) = (&st.bodies[0], st.bodies[0].mesh());
+        let kept = Strokes::default();
+        let fresh =
+            |threads: &[ThreadInfo]| -> Vec<Stroke> { segments(body, &mesh, threads).into_iter().map(|(a, b)| [a.to_f32(), b.to_f32()]).collect() };
+        let first = kept.of(&mut Markings::new(&st.threads), body, &mesh);
+        assert_eq!(*first, fresh(&st.threads));
+        let mut markings = Markings::new(&st.threads);
+        assert!(Arc::ptr_eq(&first, &kept.of(&mut markings, body, &mesh)), "kept");
+        assert_eq!(markings.left, MAX_SCENE_SEGMENTS - first.len(), "kept strokes count too");
+        // the other hand, then a scene with so many threads that every second turn is drawn
+        let mut left = st.threads.clone();
+        left[0].hand = ThreadHand::Left;
+        let mut many = st.threads.clone();
+        many.extend((0..1000).map(|i| ThreadInfo { body: format!("Hidden{i}"), ..st.threads[0].clone() }));
+        for threads in [&left, &many] {
+            let got = kept.of(&mut Markings::new(threads), body, &mesh);
+            assert_eq!(*got, fresh(threads));
+            assert_ne!(*got, *first);
+        }
+        // another mesh of the body
+        let other = Arc::new(Mesh::clone(&mesh));
+        kept.of(&mut Markings::new(&st.threads), body, &other);
+        let held = || kept.0.lock().unwrap().values().map(|k| Arc::as_ptr(&k.mesh)).collect::<Vec<_>>();
+        assert_eq!(held().len(), 2);
+        kept.prune();
+        kept.of(&mut Markings::new(&st.threads), body, &other);
+        kept.prune();
+        assert_eq!(held(), [Arc::as_ptr(&other)]);
+        kept.prune();
+        assert!(held().is_empty());
+        // strokes the scene's limit cut short are not kept
+        let mut full = Markings::new(&st.threads);
+        full.left = 10;
+        assert_eq!(kept.of(&mut full, body, &mesh).len(), 10);
+        assert!(held().is_empty() && !full.marks(&body.name));
     }
 
     /// Placed copies of a threaded part are all marked, each from its own thread's record, and a
