@@ -43,6 +43,7 @@ dependencies = [
  "cad-values",
  "libm",
  "serde",
+ "serde_json",
  "solidcore-numerics",
 ]
 
