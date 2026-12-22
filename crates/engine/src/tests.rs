@@ -14408,6 +14408,46 @@ fn variable_fillet_builds_the_cut_sphere_rim() {
     assert!(refused.is_empty(), "{}", refused.join("\n"));
 }
 
+/// Saved by released 0.69.0 (07bd6cc58c56cac64cd2ae1d4b08cfd6dab110d2).
+/// Recipe: R25 sphere at the origin; subtract a 52 x cut_width x 25 box at
+/// (-26,-26,15), initially cut_width=26 mm. On its open rim pick (0,-20,15),
+/// variable round from (20,0,15), radii 1,2,1 at shares 0,1/2,1. Change
+/// cut_width to 52 mm: the rim closes and 0.69.0 saves Fillet1 failed.
+/// The visible unrounded sphere is integral[-25,15] pi*(625-z^2) dz =
+/// pi*56000/3. Here the closed chain builds; its nested rolling balls bound
+/// the volume between constant R1 and R2 rounds, independently of the solver.
+/// For constant r the ball centre in a meridian is (a,b), b=15-r,
+/// a=sqrt(400-20r). Subtract the annulus between sphere and ball from
+/// z=25*b/(25-r) to 15. With t=z-b its antiderivative divided by pi is
+/// F(t)=2r(25-r)t-b*t^2-a*(t*sqrt(r^2-t^2)+r^2*asin(t/r)).
+/// Thus V(r)=pi*(56000/3-F(r)+F(b*r/(25-r))):
+/// V(1)=58638.285548310676, V(2)=58623.036410957 mm3.
+#[test]
+fn a_variable_closed_sphere_rim_saved_by_0_69_0_says_it_came_out_differently() {
+    let saved = PI * 56000.0 / 3.0;
+    let rounded = |r: f64| {
+        let b = 15.0 - r;
+        let a = (400.0 - 20.0 * r).sqrt();
+        let f = |t: f64| {
+            2.0 * r * (25.0 - r) * t
+                - b * t * t
+                - a * (t * (r * r - t * t).max(0.0).sqrt() + r * r * (t / r).det_asin())
+        };
+        PI * (56000.0 / 3.0 - f(r) + f(b * r / (25.0 - r)))
+    };
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/variable-fillet-closed-sphere-rim-0.69.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    assert!((volume(&mut opened) - saved).abs() < 1e-6, "shown as 0.69.0 saved it");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Part came out differently"), "{said}");
+    assert!((volume(&mut opened) - saved).abs() < 1e-6, "kept as saved");
+    run(&mut opened, "edit.undo", json!({}));
+    assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
+    let rebuilt = volume(&mut opened);
+    assert!(rebuilt > rounded(2.0) && rebuilt < rounded(1.0), "{rebuilt} between the R2 and R1 envelopes");
+}
+
 #[test]
 fn variable_fillet_runs_its_radius_along_a_rounded_corner_chain() {
     // #6473: the same line, R10 quarter arc and line, rounded from R2 at the far end of the first
