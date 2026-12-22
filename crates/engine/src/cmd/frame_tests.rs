@@ -11629,23 +11629,75 @@ fn a_joint_plate_saved_before_its_weld_runs_gets_them_on_open() {
     assert!(st.joint_welds.iter().any(|w| w.plate == "Joint plate"), "{:?}", st.joint_welds);
 }
 
-/// A bolt hole must find the member's far wall: a brace trimmed on a slant ends 250 mm from the
-/// joint at its bottom wall and 350 mm at its top, so a hole between them has a near wall to cut
-/// (its faces grow) but no far wall. The plate is refused, naming the brace; a rivet, fastened
-/// into the near wall only, is made.
+/// Opens `fixture`, saved by the 0.69.0 release CLI with a bolted Joint Plate on the members
+/// `Rail` or `Chord` and `other`, one hole line, whose plate alone it drilled. Opened, `other` is
+/// shown whole, as saved, the rebuild says it came out differently and keeps it, and Undo shows it
+/// drilled, no feature failing. Gives what each member lost, in holes through both 5 mm walls
+/// (`pi` 11² 10, on the display mesh, so a little under), and the plate's warning.
+fn opens_a_plate_saved_by_0_69_0(fixture: &str, members: [&str; 2]) -> ([f64; 2], Option<String>) {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(fixture);
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({ "path": path }));
+    let volumes = |s: &Session| members.map(|n| s.model.state().body(n).unwrap().mesh().measure().volume);
+    let whole = volumes(&s);
+    let said = s.settle_recheck(true).join(" ");
+    assert!(members.iter().all(|m| said.contains(&format!("{m} came out differently"))), "{fixture}: {said}");
+    assert_eq!(volumes(&s), whole, "{fixture}: kept as saved");
+    run(&mut s, "edit.undo", json!({}));
+    assert!(errors(&s).is_empty(), "{fixture}: {:?}", errors(&s));
+    let drilled = volumes(&s);
+    let hole = std::f64::consts::PI * 121.0 * 10.0;
+    let plate = s.doc.features.iter().find(|f| matches!(f.kind, solidcraft_doc::FeatureKind::FrameJointPlate { .. })).unwrap().id;
+    let warning = s.model.result(plate).and_then(|r| r.warning.clone());
+    ([(whole[0] - drilled[0]) / hole, (whole[1] - drilled[1]) / hole], warning)
+}
+
+/// A tee (`Chord` −500…500 on x, `Post` up to y 400) and a corner (`Rail` −500…0 on x, `Leg` up to
+/// y 500), SHS 100×100×5, Auto corners, reach 260, t 10: every bolt finds both walls.
 #[test]
-fn joint_plate_bolt_refuses_a_missing_far_wall() {
+fn bolted_plates_saved_by_0_69_0_reopen_with_their_members_drilled() {
+    for (fixture, members, want) in
+        [("joint-plate-tee-0.69.0.sc", ["Chord", "Post"], [6.0, 3.0]), ("joint-plate-corner-0.69.0.sc", ["Rail", "Leg"], [2.0, 2.0])]
+    {
+        let (holes, warning) = opens_a_plate_saved_by_0_69_0(fixture, members);
+        assert!(holes.iter().zip(want).all(|(h, w)| (h / w - 1.0).abs() < 0.01), "{fixture}: {holes:?} holes");
+        assert_eq!(warning, None, "{fixture}");
+    }
+}
+
+/// The corner with `Leg` trimmed on a slant, 250 mm long at the wall under the plate and 150 mm at
+/// the far one, which 0.69.0 built: its holes are 107.5 and 167.5 mm along, and the second has no
+/// far wall. The plate still
+/// builds, the near wall drilled, and its warning names the leg.
+#[test]
+fn a_bolted_plate_past_a_slanted_end_saved_by_0_69_0_still_builds() {
+    let (holes, warning) = opens_a_plate_saved_by_0_69_0("joint-plate-brace-cut-on-a-slant-0.69.0.sc", ["Rail", "Leg"]);
+    // The leg: one hole through both walls and one through the near wall alone.
+    assert!(holes.iter().zip([2.0, 1.5]).all(|(h, w)| (h / w - 1.0).abs() < 0.01), "{holes:?} holes");
+    assert_eq!(warning.as_deref(), Some("a hole misses the far wall of `Leg`: check where the member lies under the plate"));
+}
+
+/// A bolt hole should find the member's far wall: a brace trimmed on a slant ends 250 mm from the
+/// joint at its bottom wall and 350 mm at its top, so a hole between them has a near wall to cut
+/// (its faces grow) but no far wall. The plate is made, as before its members were drilled, with
+/// a warning naming the brace; a rivet, fastened into the near wall only, is made without one.
+#[test]
+fn joint_plate_bolt_warns_of_a_missing_far_wall() {
     let (mut s, members) = joint_plate_k("SHS 100x100x5");
     let at = 300.0 * std::f64::consts::FRAC_1_SQRT_2;
     let normal = [0.5, 0.5, -std::f64::consts::FRAC_1_SQRT_2];
     run(&mut s, "frame.trim", json!({"members": [members[1]], "to": {"plane": {"origin": [at, at, 0], "normal": normal}}, "end": "end"}));
     let mut p = joint_plate_fixing(&s, &members, "bolt", json!({}));
     p["reach"] = json!(380);
-    let r = s.execute("frame.joint_plate", &p);
-    assert!(format!("{r:?}").contains(&format!("a hole misses the far wall of `{}`", members[1])), "{r:?}");
+    let warning = |s: &Session, made: &Value| s.model.result(made["feature"].as_u64().unwrap()).and_then(|r| r.warning.clone()).unwrap_or_default();
+    let missed = format!("a hole misses the far wall of `{}`", members[1]);
+    let made = run(&mut s, "frame.joint_plate", p.clone());
+    assert!(warning(&s, &made).contains(&missed), "{:?}", warning(&s, &made));
+    run(&mut s, "edit.undo", json!({}));
     p["fixing"] = json!("rivet");
     p["hole_diameter"] = json!("11");
-    run(&mut s, "frame.joint_plate", p);
+    let made = run(&mut s, "frame.joint_plate", p);
+    assert!(!warning(&s, &made).contains(&missed), "{:?}", warning(&s, &made));
 }
 
 /// A setscrew's threads go on its own component's members, though another part built alike has
