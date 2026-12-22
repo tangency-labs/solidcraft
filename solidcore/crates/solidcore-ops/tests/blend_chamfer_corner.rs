@@ -2015,7 +2015,8 @@ fn a_chamfer_running_into_two_earlier_ones_cuts_its_half_space() {
 /// The half-space cut takes only what the picked edge's chamfer takes, so it is not made where the
 /// part is not convex all along the edge's line, and the executives' refusal stands, the body as it
 /// was: under a post on the chamfer's band, square or round, which the cut left floating as a piece
-/// of its own, and across a groove past the edge's end, shallower than the chamfer, where the cut
+/// of its own, a round one also half on the band, which the cut left overhanging, and only touching
+/// its far line; across a groove past the edge's end, shallower than the chamfer, where the cut
 /// ran on under the groove and took the edge beyond it, which nobody picked; and past a step down at
 /// the edge's end, lower than the chamfer reaches, where it took the lower block's edge.
 #[test]
@@ -2023,7 +2024,7 @@ fn a_chamfer_is_not_cut_as_its_half_space_under_a_post_or_past_a_groove_or_a_ste
     use solidcore_ops::BooleanOp;
     all_fixes();
     let square = make_box([10.0, 0.4, 9.0], [0.3, 0.3, 6.0]).unwrap();
-    let round = solidcore_ops::make_cylinder([10.0, 0.5, 9.0], 0.2, 6.0).unwrap();
+    let pin = |y: f64| solidcore_ops::make_cylinder([10.0, y, 9.0], 0.2, 6.0).unwrap();
     let groove = |depth: f64| make_box([20.0, -1.0, 10.0 - depth], [3.0, 12.0, 2.0]).unwrap();
     let step = make_box([20.0, -1.0, 9.5], [11.0, 12.0, 2.0]).unwrap();
     for (what, b) in [
@@ -2034,7 +2035,15 @@ fn a_chamfer_is_not_cut_as_its_half_space_under_a_post_or_past_a_groove_or_a_ste
         ),
         (
             "round post",
-            block_with(20.0, Some((round, BooleanOp::Union))),
+            block_with(20.0, Some((pin(0.5), BooleanOp::Union))),
+        ),
+        (
+            "round post across the chamfer's far line",
+            block_with(20.0, Some((pin(2.0), BooleanOp::Union))),
+        ),
+        (
+            "round post touching the chamfer's far line",
+            block_with(20.0, Some((pin(2.2), BooleanOp::Union))),
         ),
         (
             "groove 0.5",
