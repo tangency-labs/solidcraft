@@ -948,6 +948,7 @@ pub fn rename_menu(ui: &mut Ui, value: &mut String, focused: &mut bool) -> Optio
             Menu::heading(ui, "Rename");
             let id = egui::Id::unique("sc_rename_text");
             let response = ui.add(super::fields::text_input(egui::TextEdit::singleline(value).id(id)).desired_width(ui.available_width()));
+            super::text_menu::keep_clipped_mobile_ime(ui, &response, true, false);
             t.input_bevel(ui, &response);
             solidcraft_ui_registry::publish_target("rename:name", response.rect);
             if !*focused {

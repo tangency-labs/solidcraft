@@ -76,6 +76,11 @@ crates to this tree the same way, with
 `[patch.crates-io] egui-wgpu = { path = ".../vendor/egui/crates/egui-wgpu" }` and the same for the others.
 
 SolidCraft changes to egui and eframe:
+- `crates/eframe/src/{epi.rs,native/{run.rs,wgpu_integration.rs,winit_integration.rs}}`,
+  `crates/egui-wgpu/src/winit.rs`, `crates/egui-winit/src/{safe_area.rs,clipboard.rs,lib.rs}`:
+  iOS multi-scene lifecycle (`ios_scene_app_creator` / `IosSceneApps`), full-drawable Metal
+  surface sizing (`outer_size`), window-specific safe-area + docked keyboard layout-guide
+  insets, and native `UIPasteboard` clipboard integration.
 - `crates/egui/src/context.rs`, `crates/epaint/src/mutex.rs`: a `Context` read taken on a thread
   that already holds a read of the same context goes ahead of a waiting writer
   (`RwLock::read_recursive`). parking_lot holds new readers back behind a waiting writer, so a
@@ -199,6 +204,9 @@ tests stay in `src/platform_impl/linux/wayland/seat/pointer/pointer_gesture.rs`
 (`cargo test -p winit --lib -- pointer_gesture`).
 
 SolidCraft changes:
+- `src/platform/ios.rs`, `src/platform/ios/clipboard.rs`, `src/platform_impl/ios/{scene.rs,event_loop.rs,window.rs,view.rs}`, `src/keyboard.rs`:
+  UIKit multi-window `UIWindowScene` session lifecycle and `BackgroundTask` leases,
+  `UIPasteboard` clipboard helpers, and software keyboard Return/Tab key mapping.
 - `src/platform_impl/linux/wayland/seat/pointer/pointer_gesture.rs` (new): bind
   `zwp_pointer_gestures_v1` (versions 1..=3) when the compositor has it, create one pinch
   gesture object per pointer and destroy it before the pointer is released, and turn

@@ -3550,10 +3550,17 @@ pub fn attach_rgba(app: &mut SolveApp, width: usize, height: usize, rgba: &[u8])
 }
 
 /// Attach the picture on the clipboard, if it holds one.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), not(target_os = "ios")))]
 pub fn paste_picture(app: &mut SolveApp) -> std::result::Result<String, String> {
     let image = arboard::Clipboard::new().and_then(|mut c| c.get_image()).map_err(|_| tr!("ui.agent_chat_no_picture").to_string())?;
     attach_rgba(app, image.width, image.height, &image.bytes)
+}
+
+#[cfg(target_os = "ios")]
+pub fn paste_picture(app: &mut SolveApp) -> std::result::Result<String, String> {
+    let png = solidcraft_window_gpu::ios_clipboard_image_png().ok_or_else(|| tr!("ui.agent_chat_no_picture").to_string())?;
+    let image = image::load_from_memory(&png).map_err(|_| tr!("ui.agent_chat_no_picture").to_string())?.to_rgba8();
+    attach_rgba(app, image.width() as usize, image.height() as usize, image.as_raw())
 }
 
 /// Files dropped on the chat attach to the next message; called before the app handles drops, so

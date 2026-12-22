@@ -1,0 +1,26 @@
+{
+  "ar": {
+    "ui.plugins_ipad_beta_disabled": "الإضافات القابلة للتنزيل معطّلة في هذا الإصدار التجريبي الأول لتطبيق iPad، بما فيها الإضافات المثبّتة سابقًا. لا يتوفر اختبار الإضافات إلا في إصدار تطوير محلي منفصل للمحاكي."
+  },
+  "de": {
+    "ui.plugins_ipad_beta_disabled": "Nachladbare Plugins sind in dieser ersten iPad-Beta deaktiviert, auch bereits installierte Plugins. Plugin-Tests sind nur in einem separaten lokalen Entwicklungsbuild für den Simulator verfügbar."
+  },
+  "en": {
+    "ui.plugins_ipad_beta_disabled": "Downloaded plugins are disabled in this first iPad beta, including previously installed plugins. Plugin testing is available only in a separate local simulator development build."
+  },
+  "he": {
+    "ui.plugins_ipad_beta_disabled": "תוספים להורדה מושבתים בגרסת הבטא הראשונה הזו ל-iPad, כולל תוספים שהותקנו בעבר. בדיקת תוספים זמינה רק בגרסת פיתוח מקומית נפרדת לסימולטור."
+  },
+  "ja": {
+    "ui.plugins_ipad_beta_disabled": "この最初のiPadベータ版では、以前にインストールしたものも含め、追加ダウンロードするプラグインは無効です。プラグインのテストは、別途ローカルでビルドしたシミュレータ用開発版でのみ利用できます。"
+  },
+  "ko": {
+    "ui.plugins_ipad_beta_disabled": "이 첫 iPad 베타에서는 이전에 설치한 플러그인을 포함하여 다운로드한 플러그인이 비활성화됩니다. 플러그인 테스트는 별도의 로컬 시뮬레이터 개발 빌드에서만 사용할 수 있습니다."
+  },
+  "vi": {
+    "ui.plugins_ipad_beta_disabled": "Các plugin tải thêm bị vô hiệu hóa trong bản beta iPad đầu tiên này, kể cả plugin đã cài trước đó. Chỉ có thể thử nghiệm plugin trong bản dựng phát triển cục bộ riêng dành cho trình mô phỏng."
+  },
+  "zh": {
+    "ui.plugins_ipad_beta_disabled": "此首个 iPad 测试版已禁用额外下载的插件，包括此前安装的插件。插件测试仅可在单独的本地模拟器开发构建中使用。"
+  }
+}

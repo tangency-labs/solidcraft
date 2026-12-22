@@ -2377,7 +2377,10 @@ fn theme_action(app: &mut SolveApp, ui: &mut egui::Ui, action: Option<&str>, act
         }),
         #[cfg(not(target_arch = "wasm32"))]
         Some("paste") => {
+            #[cfg(not(target_os = "ios"))]
             let text = arboard::Clipboard::new().and_then(|mut c| c.get_text()).unwrap_or_default();
+            #[cfg(target_os = "ios")]
+            let text = solidcraft_window_gpu::ios_clipboard_text().unwrap_or_default();
             if looks_like_theme(&text) {
                 import_theme_text(app, Ok(text));
             } else {
