@@ -2675,7 +2675,11 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
                 return Err(picks_past_marker(cmd, &f.name, "reference edges"));
             } else {
                 s.flush_deferred_edits();
-                nf.edge_names = solidcraft_doc::hole_reference::reference_names(&s.model.state_before(id), position.0, a, &nf.participants);
+                // measured on the bodies the hole is evaluated on: for one that names none, those it
+                // cuts by default, not every body (#34880 review)
+                let st = s.model.state_before(id);
+                let scope = solidcraft_doc::hole_reference::reference_scope(&st, &nf);
+                nf.edge_names = solidcraft_doc::hole_reference::reference_names(&st, position.0, a, &scope);
             }
         }
     }
@@ -4582,7 +4586,9 @@ pub(super) fn matching_input_names(s: &Session, old: &Feature, new: &Feature) ->
             // the body found from the real edges alone, as the refreshed names find it, so a
             // datum's point cannot pull it to another body (#34880 review)
             FeatureKind::Hole { references, position, .. } if missing(references) => {
-                solidcraft_doc::hole_reference::reference_names(&s.model.state_before(old.id), position.0, references, &f.participants)
+                let st = s.model.state_before(old.id);
+                let scope = solidcraft_doc::hole_reference::reference_scope(&st, f);
+                solidcraft_doc::hole_reference::reference_names(&st, position.0, references, &scope)
             }
             FeatureKind::Cylinder { references, base, .. } | FeatureKind::Cone { references, base, .. } if missing(references) => {
                 solidcraft_doc::hole_reference::cylinder_edge_names(&s.doc, &s.model.state_before(old.id), base, references, &f.participants)

@@ -1783,6 +1783,29 @@ fn a_hole_naming_no_body_keeps_its_reference_edge_names_on_the_bodies_it_cuts() 
     assert_eq!(f.edge_names, on_b, "the edge's name is B's, not A's {on_a:?}");
 }
 
+/// #34880 review: an edit that sends a hole's references again keeps the names of its reference
+/// edges on the bodies the hole cuts, as evaluation reads them. On [`plates_sharing_a_top`], the
+/// hole of `a_hole_naming_no_body_keeps_its_reference_edge_names_on_the_bodies_it_cuts` (naming
+/// no bodies, drilled into B 8 mm from the front top edge) gets the same reference again through
+/// `timeline.edit`: the edge keeps B's name. Before, the edit took the name over every body, and
+/// A's edge, made first, gave it.
+#[test]
+fn an_edit_of_a_hole_naming_no_body_keeps_its_reference_edge_names_on_the_bodies_it_cuts() {
+    let mut s = plates_sharing_a_top();
+    let reference = json!([{"edge": [10, 0, 10], "distance": 8}]);
+    run(&mut s, "solid.hole", json!({"position": [10, 8, 40], "direction": [0, 0, -1], "depth": 4, "diameter": 5, "references": reference.clone()}));
+    let name = s.doc.features.last().unwrap().name.clone();
+    run(&mut s, "timeline.edit", json!({"feature": name, "set": {"references": reference}}));
+    let f = s.doc.find_feature(&name).unwrap();
+    assert!(f.participants.is_empty(), "the hole still names no bodies");
+    let st = s.model.state();
+    let edge = [Vec3::new(10.0, 0.0, 10.0)];
+    let on = |body: &str| solidcraft_doc::hole_reference::reference_edge_names(&st, Vec3::new(10.0, 8.0, 10.0), &edge, &[body.to_string()]);
+    let (on_a, on_b) = (on("A"), on("B"));
+    assert!(on_b.len() == 1 && !on_b[0].is_empty() && on_a != on_b, "the plates' edges have names of their own: {on_a:?} {on_b:?}");
+    assert_eq!(f.edge_names, on_b, "after the edit the edge's name is B's, not A's {on_a:?}");
+}
+
 /// #34880 review: a hole on a reference circle measures the circle on a body it names. Discs A
 /// (Ø40 × 10 at the origin, made first) and B (the same, 0.3 mm along +x) both have their top at
 /// (5, 0, 10), and both rims pass within reach of a pick on B's rim at (20.3, 0, 10). A hole that

@@ -8108,9 +8108,11 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
                 // nearest it (planar or curved), as it faces out of its own body. A hole that
                 // names the bodies it drills goes by the face of one of them where one passes
                 // through the position, never that of a body touching it there (#12066).
-                let named = match string_list(cmd, p, "participants")? {
-                    v if v.is_empty() => string_list(cmd, p, "targets")?,
-                    v => v,
+                // An explicit `participants`, an empty one too, wins, as where the hole is placed
+                // and cut below; `targets` only when it is absent (#34880 review).
+                let named = match p.get("participants") {
+                    Some(_) => string_list(cmd, p, "participants")?,
+                    None => string_list(cmd, p, "targets")?,
                 };
                 let scope: &[String] = match (named.iter().any(|b| b == "*"), &picked) {
                     (true, _) => &[],
