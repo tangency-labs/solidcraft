@@ -979,7 +979,10 @@ pub fn plan(k: &Kernel, b: &mut Brep, picked: &[EdgeId], size: f64) -> Result<Ve
 pub const SPHERE_DEPTH: f64 = 2.0;
 
 /// How far past the wall's foot the box of a [`SphereWall`] reaches, in round sizes: its sides
-/// lie on no wall near the sphere.
+/// lie on no wall near the sphere. The box is sized from points sampled on the feet and is a
+/// choice, not a bound on them: where a foot leaves it, a side of the box cuts the sphere's face
+/// within the feet, the outline of [`sphere_faces`] has an edge off the feet, [`on_feet`] says
+/// so and the wall is not carried on.
 const SPHERE_BOX: f64 = 2.0;
 
 /// A wall standing on a sphere beside a picked edge, for the application to carry on into the
@@ -1104,7 +1107,7 @@ fn sphere_wall(
 ) -> Result<Option<SphereWall>> {
     let (center, radius) = ball;
     let mut near = f64::INFINITY;
-    // the longest step between samples: more than an arc between two of them rises off its chord
+    // the longest step between samples, added to the box's margin ([`SPHERE_BOX`]: no bound)
     let mut step = 0.0_f64;
     let mut points = Vec::new();
     for &g in &feet {
