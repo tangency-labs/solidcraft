@@ -198,7 +198,8 @@ impl Drawing {
     /// Keeps the standard `before` this change it read in, when it has something written in one: a
     /// dimension, a feature control frame or a datum feature. A change of paper, or of which sheet is
     /// first, then leaves how those are written alone (#33961). With none of them it still takes its
-    /// standard from its first sheet, as a new drawing does; one already chosen is left as it is.
+    /// standard from its first sheet, as a new drawing does; one already chosen is left as it is. One
+    /// kept is saved like one chosen: it stays when the last dimension, frame or datum is deleted.
     pub fn keep_standard(&mut self, before: &Drawing) {
         let written = !(self.dimensions.is_empty() && self.feature_frames.is_empty() && self.datum_features.is_empty());
         let standard = before.gdt_standard_in_use();
