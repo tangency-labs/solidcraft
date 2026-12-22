@@ -7635,7 +7635,9 @@ pub fn rolled_off_other_face(
 /// between flat faces, no other concave edge at its ends, no two edges' blends in reach of
 /// each other, unless they lie on one line between the same two planes at one size) and its
 /// section is carried along the edge's line. Where that run would remove an unpicked
-/// span, the section ends at the last picked end on that side. On a
+/// span, the section ends at the last picked end on that side. A fill that would weld a
+/// loose solid is built again with that solid's edges on the line as such spans
+/// ([`solidcore::blend::run_out::RunOut::short_of_loose`]). On a
 /// convex edge, of the body's material within the prism, the pieces that hold the plan's point
 /// inside the blend are cut away, any other piece the prism meets further
 /// along its line kept ([`blend_pieces`]); on a concave edge the like pieces of the air
@@ -7714,7 +7716,12 @@ fn blend_running_out(
         return Ok(None);
     };
     let mut built = None;
-    for p in &plans {
+    // The next run is last. A fill that would weld a loose solid is put
+    // back once, stopped short of it.
+    let mut runs = plans;
+    runs.reverse();
+    while let Some(run) = runs.pop() {
+        let p = &run;
         let out: &Body = built.as_ref().unwrap_or(&snapshot);
         // A connected piece may have carried the same section across two picks.
         // Skip the second boolean only where the first built its blend face.
@@ -7786,6 +7793,16 @@ fn blend_running_out(
                 return Ok(None);
             };
             blended = next;
+        }
+        // Unlike a cut, an added piece can touch a loose solid even
+        // away from its on-line edge. Never weld it into the picked one.
+        // Only then does that edge stop the run, at the end of its picks.
+        if p.concave && blended.solid_count()? < out.solid_count()? {
+            let Some(short) = p.short_of_loose() else {
+                return Ok(None);
+            };
+            runs.push(short);
+            continue;
         }
         if let Some(limits) = &limits {
             if !crate::session::run_on(

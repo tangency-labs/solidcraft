@@ -144,6 +144,9 @@ pub struct RunOut {
     stops: [Option<Stop>; 2],
     /// For a round past a strip, the lines of the two edges it replaces.
     strip_stops: Option<[LineStops; 2]>,
+    /// For a concave edge, the stops with the edges of loose solids on the
+    /// line counted too, where they differ ([`RunOut::short_of_loose`]).
+    loose_stops: Option<[Option<Stop>; 2]>,
     /// Whether a preceding pick can carry the same section through to this edge.
     pub shared: bool,
     /// A point within the section at the edge's middle, halfway from the edge to the blend's
@@ -450,7 +453,9 @@ pub fn plan_past_swallowed_edges(
                 one_prism([w, other], [section, d], apart, tolerance).then_some(*other)
             })
             .collect();
-        bound_run(k, b, &group, w, p)?;
+        if !bound_run(k, b, &group, w, p)? {
+            return Ok(None);
+        }
         p.cut_together = true;
     }
     // Two rounds of one radius and nothing else roll off the strip onto
@@ -462,7 +467,9 @@ pub fn plan_past_swallowed_edges(
             if (ra - rc).abs() <= tolerance {
                 if let Some(mut p) = onto_faces_beyond(k, b, [a, c], *strip, *ra, size, tolerance)?
                 {
-                    if !p.limit_to_strip([a, c], [pa, pc]) {
+                    // The corner can itself continue as a straight edge.
+                    // Its line starts at the prism's origin and has a's length.
+                    if !bound_run(k, b, &[*a], a, &mut p)? || !p.limit_to_strip([a, c], [pa, pc]) {
                         return Ok(None);
                     }
                     return Ok(Some(vec![p]));
@@ -618,8 +625,6 @@ fn onto_faces_beyond(
     let to_strip = (a.start - mid).dot(ns) / towards;
     let to_face = (p.face_point - mid).dot(bisector);
     p.inside = mid + bisector * (0.5 * (to_strip + to_face));
-    // The corner itself can continue as a straight edge beyond the strip.
-    bound_run(k, b, &[virtual_wedge], &virtual_wedge, &mut p)?;
     Ok(Some(p))
 }
 
@@ -805,7 +810,9 @@ pub fn plan_past_narrow_side(
         }
     }
     for (p, w) in plans.iter_mut().zip(&wedges) {
-        bound_run(k, b, &wedges, w, p)?;
+        if !bound_run(k, b, &wedges, w, p)? {
+            return Ok(None);
+        }
     }
     Ok(Some(plans))
 }
@@ -1195,7 +1202,9 @@ fn plan_ending(
         }
     }
     for (p, w) in plans.iter_mut().zip(&wedges) {
-        bound_run(k, b, &wedges, w, p)?;
+        if !bound_run(k, b, &wedges, w, p)? {
+            return Ok(None);
+        }
     }
     Ok(Some(plans))
 }
@@ -1270,8 +1279,35 @@ fn line_span(
         return Ok(None);
     };
     k.check_cancelled("run_out")?;
-    let on_line = straight_along(curve, origin, along, tol)?
-        || (matches!(need, Span::Obstacle) && curve.is_linear(k, tol, false)?.linear);
+    let obstacle = matches!(need, Span::Obstacle);
+    let own = edge::interval(b, e)?;
+    // A straight carrier is straight on every trim. Otherwise the edge can
+    // still be straight while its spline bends beyond the trim.
+    let on_line = if straight_along(curve, origin, along, tol)? {
+        true
+    } else if matches!(curve.kind(), crate::curve::curve::CurveKind::BSpline(_))
+        && curve.natural_interval() != own
+    {
+        match edge::create_trimmed_nurbs_curve(k, b, e)? {
+            // Trimming can itself snap an end to a nearby knot. A shortened
+            // part may guard a cut but cannot prove the whole edge straight.
+            // A bend in it is still a bend of the edge.
+            Some(part) => {
+                let got = part.natural_interval();
+                let covers = got.min() <= own.min() && got.max() >= own.max();
+                ((covers || obstacle) && straight_along(&part, origin, along, tol)?)
+                    || (obstacle && part.is_linear(k, tol, false)?.linear)
+            }
+            // With no part to read, only a point off the line rules it out.
+            None => {
+                obstacle
+                    && edge_midpoint(k, b, e)?
+                        .is_none_or(|p| (p - origin).cross(along).length() <= tol)
+            }
+        }
+    } else {
+        obstacle && curve.is_linear(k, tol, false)?.linear
+    };
     if !on_line {
         return Ok(None);
     }
@@ -1279,39 +1315,116 @@ fn line_span(
     Ok(Some([a.min(z), a.max(z)]))
 }
 
+/// The one solid this edge bounds, when the topology says which one.
+/// Keep an uncertain span as an obstacle. A cavity's shell belongs to
+/// the same material as the outside, even though its void is different.
+fn material(b: &Brep, e: EdgeId) -> Result<Option<crate::topology::RegionId>> {
+    let mut solid = None;
+    for id in edge::regions(b, e, None)? {
+        let Some(id) = id else {
+            return Ok(None);
+        };
+        match b.region(id)?.is_void() {
+            1 => {}
+            0 if solid.is_none() && Some(id) != b.infinite_region() => solid = Some(id),
+            _ => return Ok(None),
+        }
+    }
+    Ok(solid)
+}
+
+/// The nearest unpicked span on either side of one run, if present.
+#[derive(Clone, Copy)]
+struct RunEnds {
+    before: f64,
+    after: f64,
+    stops: [Option<Stop>; 2],
+}
+
+impl RunEnds {
+    // At a virtual corner an unpicked edge may begin before the longer
+    // pick ends. No prism can take the pick and leave that overlap sharp.
+    fn keep(&mut self, p: &RunOut, length: f64, [a, z]: [f64; 2]) -> bool {
+        if z > p.tolerance && a < length - p.tolerance {
+            return false;
+        }
+        if z <= p.tolerance && z > self.before {
+            self.before = z;
+            self.stops[0] = Some(Stop {
+                end: 0.,
+                range: [p.from, z],
+            });
+        } else if a >= length - p.tolerance && a < self.after {
+            self.after = a;
+            self.stops[1] = Some(Stop {
+                end: length,
+                range: [a, p.to],
+            });
+        }
+        true
+    }
+
+    /// Extend the cut to every pick between those spans.
+    fn include(&mut self, [a, z]: [f64; 2]) -> bool {
+        let mid = 0.5 * (a + z);
+        if !(self.before < mid && mid < self.after) {
+            return false;
+        }
+        if let Some(stop) = &mut self.stops[0] {
+            stop.end = stop.end.min(a);
+        }
+        if let Some(stop) = &mut self.stops[1] {
+            stop.end = stop.end.max(z);
+        }
+        true
+    }
+}
+
 /// A bore or rib can split one straight edge into several. Find the first
 /// unpicked span on either side, then all picks between them. Those picks
 /// carry one section ([`one_prism`]), in either direction and any pick order.
+/// `false` where an unpicked span overlaps the pick.
 fn bound_run(
     k: &Kernel,
     b: &Brep,
     wedges: &[StraightWedge],
     w: &StraightWedge,
     p: &mut RunOut,
-) -> Result<()> {
+) -> Result<bool> {
     let length = (w.end - w.start).length();
-    let mut before = p.from;
-    let mut after = p.to;
     let along = p.x.cross(p.y);
+    let own = material(b, w.edge)?;
+    let apart = |e: EdgeId| -> Result<bool> {
+        Ok(matches!((own, material(b, e)?), (Some(l), Some(r)) if l != r))
+    };
+    let on_line = |need, e| line_span(need, k, b, e, p.origin, along, p.tolerance);
+    let mut ends = RunEnds {
+        before: p.from,
+        after: p.to,
+        stops: [None, None],
+    };
+    // A loose solid cannot split a through selection. Only a fill
+    // could weld it on. Keep the shorter limits too for that case.
+    let mut short = p.concave.then_some(ends);
     for &e in b.edge_list() {
-        if wedges.iter().any(|q| q.edge == e) {
+        if e == w.edge {
             continue;
         }
-        let Some([a, z]) = line_span(Span::Obstacle, k, b, e, w.start, along, p.tolerance)? else {
+        let Some(span) = on_line(Span::Obstacle, e)? else {
             continue;
         };
-        if z <= p.tolerance && z > before {
-            before = z;
-            p.stops[0] = Some(Stop {
-                end: 0.,
-                range: [p.from, z],
-            });
-        } else if a >= length - p.tolerance && a < after {
-            after = a;
-            p.stops[1] = Some(Stop {
-                end: length,
-                range: [a, p.to],
-            });
+        if !apart(e)? {
+            if wedges.iter().any(|q| q.edge == e) {
+                continue;
+            }
+            if !ends.keep(p, length, span) {
+                return Ok(false);
+            }
+        }
+        if let Some(other) = short.as_mut() {
+            if !other.keep(p, length, span) {
+                short = None;
+            }
         }
     }
     let mut earlier = true;
@@ -1320,22 +1433,20 @@ fn bound_run(
             earlier = false;
             continue;
         }
-        let Some([a, z]) = line_span(Span::Certified, k, b, q.edge, w.start, along, p.tolerance)?
-        else {
+        let Some(span) = on_line(Span::Certified, q.edge)? else {
             continue;
         };
-        let mid = 0.5 * (a + z);
-        if before < mid && mid < after {
-            p.shared |= earlier;
-            if let Some(stop) = &mut p.stops[0] {
-                stop.end = stop.end.min(a);
-            }
-            if let Some(stop) = &mut p.stops[1] {
-                stop.end = stop.end.max(z);
-            }
+        if apart(q.edge)? {
+            continue;
+        }
+        p.shared |= ends.include(span) && earlier;
+        if let Some(other) = short.as_mut() {
+            other.include(span);
         }
     }
-    Ok(())
+    p.stops = ends.stops;
+    p.loose_stops = short.map(|s| s.stops).filter(|stops| *stops != p.stops);
+    Ok(true)
 }
 
 impl RunOut {
@@ -1386,6 +1497,20 @@ impl RunOut {
         self.protected_lines().next().is_some()
     }
 
+    /// The same run with the edges of loose solids on its line as stops
+    /// too: for a fill whose through run was built and welds such a solid.
+    /// It still covers its whole pick. `None` where no such edge changes
+    /// its stops, and for a run already stopped so.
+    #[must_use]
+    pub fn short_of_loose(&self) -> Option<Self> {
+        self.loose_stops.map(|stops| Self {
+            stops,
+            loose_stops: None,
+            shared: false,
+            ..*self
+        })
+    }
+
     /// The section's interior point carried to the plane at `end` along the
     /// edge. On a stopped run this identifies the flat face the prism made.
     #[must_use]
@@ -1395,10 +1520,10 @@ impl RunOut {
         self.inside + along * (end - mid)
     }
 
-    /// The nearest unpicked edges bound the group of picks sharing the cut.
-    /// They may belong to loose pieces. Find *every* span beyond the group
-    /// on the same part `b` that was used to plan it. A pick past an unpicked
-    /// edge has a cut of its own.
+    /// Unpicked edges on the same solid bound the group sharing a cut.
+    /// A pick past such an edge has its own cut. On the body used for
+    /// planning, find every span beyond those stops, including any
+    /// on loose pieces, so the result can be checked against them.
     ///
     /// # Errors
     /// Errors reading the edges or a missing span on the supplied part.
@@ -1542,7 +1667,7 @@ impl ProtectedLine {
                 let Some(curve) = edge::curve(original, e)? else {
                     return Ok(false);
                 };
-                if straight_along(curve, self.origin, self.along, tolerance)? {
+                if span(Span::Certified, original, e)?.is_some() {
                     // Keep even a piece lying wholly in an end's tolerance zone.
                     let (lo, hi) = (a.max(u + tolerance), z.min(v - tolerance));
                     let kept = if lo < hi {
@@ -1674,6 +1799,7 @@ fn one(w: &StraightWedge, kind: RunOutKind, d: f64, size: f64, tolerance: f64) -
         to: length + past,
         stops: [None, None],
         strip_stops: None,
+        loose_stops: None,
         shared: false,
         inside: mid + bisector * (face_at / 2.0),
         face_point: mid + bisector * face_at,
@@ -2107,6 +2233,58 @@ mod tests {
             b.edge_mut(w.edge)?.curve = Some(curve);
             assert_eq!(span(&b)?.is_some(), height == 0.0, "bend {height}");
             assert!(line_span(Span::Obstacle, &k, &b, w.edge, w.start, w.along, 1e-9)?.is_some());
+        }
+        Ok(())
+    }
+
+    /// Trimming to an end just past a knot can drop the sliver between them.
+    /// That must neither hide a straight edge nor take a bent one for straight.
+    #[test]
+    fn trim_snapping_does_not_change_straightness() -> Result<()> {
+        use crate::curve::curve::Curve;
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::nurbs::crv_basic::Curve as NurbCurve;
+        use crate::nurbs::math::{CPoint, NOW};
+        let mut k = Kernel::default();
+        let mut b = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 18.0, 10.0, 10.0)?;
+        let (w, _, _) = top_front(&k, &mut b)?;
+        let carrier = |points: &[(f64, f64)], knots: Vec<f64>| {
+            let controls = points
+                .iter()
+                .map(|&(t, y)| {
+                    let p = w.start + (w.end - w.start) * t;
+                    CPoint::new(p.x, y, p.z, NOW)
+                })
+                .collect();
+            let spline = NurbCurve::new(controls, 1, knots).unwrap();
+            Curve::from(BSplineCurve::from_nurb(spline, 3, false))
+        };
+        let own = carrier(&[(0.0, 0.0), (1.0, 0.0)], vec![0.0, 0.0, 1.0, 1.0]).natural_interval();
+        for eps in [1e-12, 1e-10, 1e-9, 1e-8, 1e-7] {
+            let knot = 1.0 - eps;
+            // The bulge is within the edge, the tail past its end.
+            for (bulge, tail) in [(0.0, 0.0), (3.0, 0.0), (0.0, 3.0)] {
+                let curve = carrier(
+                    &[(0.0, 0.0), (0.5, bulge), (knot, 0.0), (2.0, tail)],
+                    vec![0.0, 0.0, 0.5, knot, 2.0, 2.0],
+                );
+                b.edge_mut(w.edge)?.interval = own;
+                b.edge_mut(w.edge)?.curve = Some(curve);
+                let short = edge::create_trimmed_nurbs_curve(&k, &b, w.edge)?
+                    .is_some_and(|part| part.natural_interval().max() < own.max());
+                assert!(short || eps > 1e-12, "the fixture lost its snap");
+                let on = |need| -> Result<bool> {
+                    let span = line_span(need, &k, &b, w.edge, w.start, w.along, 1e-9)?;
+                    Ok(span.is_some())
+                };
+                let got = [on(Span::Certified)?, on(Span::Obstacle)?];
+                if tail == 0.0 {
+                    assert_eq!(got, [bulge == 0.0; 2], "eps {eps} bulge {bulge}");
+                } else if short {
+                    // The dropped sliver was not read: guarded, not proved.
+                    assert_eq!(got, [false, true], "eps {eps} tail {tail}");
+                }
+            }
         }
         Ok(())
     }
