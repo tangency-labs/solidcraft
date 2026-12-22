@@ -86,6 +86,22 @@ fn with(base: &Value, key: &str, value: Value) -> Value {
 }
 
 #[test]
+fn rib_side_offset_accepts_signed_lengths_and_blank_values() {
+    let schema = input_schema_for::<RibParams>();
+    for id in ["solid.rib", "solid.web"] {
+        for value in [json!(""), json!(" "), json!(null), json!(0), json!("-4 mm")] {
+            let p = with(&rib(), "side_offset", value);
+            assert!(conforms(schema.as_value(), schema.as_value(), &p), "{id} {p}");
+            assert!(crate::schema::issues(id, &p).is_empty(), "{id} {p}");
+        }
+        for value in [json!(false), json!([]), json!(1e12)] {
+            let p = with(&rib(), "side_offset", value);
+            assert!(!crate::schema::issues(id, &p).is_empty(), "{id} {p}");
+        }
+    }
+}
+
+#[test]
 fn schemas_and_the_key_check_agree() {
     assert_keys(
         input_schema_for::<RibParams>(),
@@ -99,6 +115,7 @@ fn schemas_and_the_key_check_agree() {
             "flip",
             "name",
             "participants",
+            "side_offset",
             "sketch",
             "symmetric",
             "thickness",

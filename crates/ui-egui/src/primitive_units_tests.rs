@@ -647,8 +647,8 @@ fn operation_length_defaults_follow_every_design_unit() {
         ("solid.chamfer", &["1", "1"]),
         ("solid.shell", &["2"]),
         ("solid.hole", &["5", "10", "9", "3", "10", "", "", "10", "3"]),
-        ("solid.rib", &["2", ""]),
-        ("solid.web", &["2", ""]),
+        ("solid.rib", &["2", "", ""]),
+        ("solid.web", &["2", "", ""]),
         ("solid.emboss", &["1", "", ""]),
         ("solid.offset_face", &["2"]),
         ("solid.pattern.rectangular", &["20", "20", "100", "100"]),
@@ -872,6 +872,27 @@ fn length_input_expressions_and_computed_values_round_trip_without_display_round
         assert_eq!(crate::length_input::expression(&h.app.session.doc, "45", K::Angle), "45");
         assert_eq!(crate::length_input::expression(&h.app.session.doc, "3", K::Unitless), "3");
         assert_eq!(crate::length_input::expression(&h.app.session.doc, "span / 2", K::Length), "span / 2");
+    }
+}
+
+#[test]
+fn normal_rib_side_offset_uses_the_design_unit_and_stays_out_of_in_plane_walls() {
+    for command in ["solid.rib", "solid.web"] {
+        let mut h = design("in");
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        h.app.run("sketch.line", json!({"points":[[0,0],[40,0]],"ids":["line"]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        let sketch = h.app.session.doc.features.last().unwrap().id;
+        h.app.session.selection = vec![solidcraft_engine::Sel::SketchCurve { id: "line".into(), sketch: Some(sketch) }];
+        h.app.start(command);
+        for along_normal in [true, false] {
+            let d = h.app.dialog.as_mut().unwrap();
+            let Kind::Rib { normal, side_offset, .. } = &mut d.kind else { panic!("{command}") };
+            *normal = along_normal;
+            *side_offset = "-0.25".into();
+            let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+            assert_eq!(commands[0].1.get("side_offset"), along_normal.then(|| json!("-0.25 in")).as_ref(), "{command}");
+        }
     }
 }
 

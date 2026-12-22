@@ -2838,6 +2838,10 @@ pub enum FeatureKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[walk(length = "Depth")]
         depth: Option<Expr>,
+        /// Signed shift of a Normal wall from its line. Positive is left as drawn.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[walk(length = "Side offset")]
+        side_offset: Option<Expr>,
         /// Fill toward the other side of the curves.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         flip: bool,

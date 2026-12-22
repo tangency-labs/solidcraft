@@ -513,6 +513,7 @@ crate::dialog_descriptor::dialog_descriptors! {
             /// A rib (one wall along open curves) or a web (a wall per curve).
             Rib {
                 web: bool,
+                side_offset: String,
                 thickness: String,
                 depth: String,
                 flip: bool,
@@ -1732,6 +1733,7 @@ impl Dialog {
             "solid.rib" | "solid.web" => Dialog::new(
                 Kind::Rib {
                     web: id == "solid.web",
+                    side_offset: String::new(),
                     thickness: length_default(s, "2"),
                     depth: String::new(),
                     flip: false,
@@ -11951,13 +11953,14 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             }
             ("construct.plane.at_angle", p)
         }
-        Kind::Rib { web, thickness, depth, flip, normal, extend, symmetric } => {
+        Kind::Rib { web, thickness, depth, side_offset, flip, normal, extend, symmetric } => {
             need(0, "open sketch curves")?;
             let curves = sels(d, 0).curve_ids();
             let sketch = picks_sketch(app, sels(d, 0), None).ok_or("the curves must be in one sketch")?;
             let mut p = json!({"sketch": sketch, "curves": curves, "thickness": thickness, "flip": flip, "extend": extend});
             if *normal {
                 p["direction"] = json!("normal");
+                put(&mut p, &[("side_offset", side_offset)]);
             }
             if *symmetric {
                 p["symmetric"] = json!(true);
@@ -16346,10 +16349,11 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             }
             d
         }
-        FeatureKind::Rib { sketch, curves, thickness, depth, flip, web, normal, extend, symmetric, .. } => {
+        FeatureKind::Rib { sketch, curves, thickness, depth, side_offset, flip, web, normal, extend, symmetric, .. } => {
             let mut d = start(if *web { "solid.web" } else { "solid.rib" })?;
             d.kind = Kind::Rib {
                 web: *web,
+                side_offset: side_offset.as_deref().map(|e| shown_expr(e, ValueKind::Length)).unwrap_or_default(),
                 thickness: shown_expr(thickness, ValueKind::Length),
                 depth: depth.as_deref().map(|e| shown_expr(e, ValueKind::Length)).unwrap_or_default(),
                 flip: *flip,

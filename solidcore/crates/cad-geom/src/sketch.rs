@@ -942,8 +942,19 @@ pub fn far_side_along(centre: Vec2, other: Vec2, at: Vec2, dir: Vec2) -> Option<
 /// The line from `a` to `b` moved `distance` to its left (negative: to its right), as an offset
 /// copies it; `None` where the two points have no direction between them.
 pub fn line_copy(a: Vec2, b: Vec2, distance: f64) -> Option<(Vec2, Vec2)> {
-    let shift = perp(unit2(b - a)?) * distance;
+    let shift = line_shift(a, b, distance)?;
     Some((a + shift, b + shift))
+}
+
+fn line_shift(a: Vec2, b: Vec2, distance: f64) -> Option<Vec2> {
+    Some(perp(unit2(b - a)?) * distance)
+}
+
+/// Move a sketch frame left of its directed line in the frame's own coordinates.
+/// A negative distance moves right. The frame axes and the source line stay fixed.
+pub fn plane_beside_line(plane: Plane, a: Vec2, b: Vec2, distance: f64) -> Option<Plane> {
+    let origin = plane_to_world(&plane, line_shift(a, b, distance)?);
+    origin.is_finite().then_some(Plane { origin, ..plane })
 }
 
 /// Whether a piece cut to run from `start` to `end` on the line from `a` to `b` still runs the
@@ -1395,6 +1406,21 @@ mod tests {
         );
         assert_eq!(width_across(v(0.0, 0.0), v(10.0, 0.0), v(3.0, 4.0)), 4.0);
         assert_eq!(width_across(v(1.0, 2.0), v(1.0, 6.0), v(4.0, 2.0)), -3.0);
+    }
+
+    #[test]
+    fn side_shift_follows_the_line_in_the_placed_plane() {
+        let plane = Plane {
+            origin: Vec3::new(3., 5., 8.),
+            x: Vec3::Y,
+            y: Vec3::Z,
+        };
+        let a = Vec2::new(1., 2.);
+        let b = Vec2::new(4., 6.);
+        let shifted = plane_beside_line(plane, a, b, 5.).unwrap();
+        assert_eq!(shifted.origin, Vec3::new(3., 1., 11.));
+        assert_eq!(plane_beside_line(plane, b, a, -5.), Some(shifted));
+        assert!(plane_beside_line(plane, a, a, 1.).is_none());
     }
 
     /// A line along +x copies 2 to its left at y = 2 and 2 to its right at y = -2; a copy cut

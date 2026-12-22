@@ -294,7 +294,7 @@ pub fn align_motion(doc: &Document, vals: &BTreeMap<String, Value>, kind: &Featu
 /// moves the rib's sketch first: a pattern's or mirror's copy of the rib is built again where
 /// the copy is, against the bodies there (#4593), as a hole is drilled again at each copy.
 pub(super) fn rib_tools(vals: &BTreeMap<String, Value>, st: &ModelState, f: &Feature, at: Option<&crate::Mat>) -> Result<Vec<Traced>> {
-    let FeatureKind::Rib { sketch, curves, thickness, depth, flip, web, normal, extend, whole_curves, symmetric } = &f.kind else {
+    let FeatureKind::Rib { sketch, curves, thickness, depth, side_offset, flip, web, normal, extend, whole_curves, symmetric } = &f.kind else {
         return Err(DocError::Invalid(format!("{} is not a rib", f.name)));
     };
     let mut ss = st.sketch(sketch.0).ok_or_else(|| DocError::Unknown(format!("sketch {sketch}")))?.clone();
@@ -326,8 +326,23 @@ pub(super) fn rib_tools(vals: &BTreeMap<String, Value>, st: &ModelState, f: &Fea
     } else {
         vec![ss.chain_order(curves).unwrap_or_else(|_| curves.clone())]
     };
+    let offset = side_offset.as_ref().map(|e| val(vals, e, Kind::Length)).transpose()?.unwrap_or_default();
+    if offset != 0.0 && !*normal {
+        return Err(DocError::Invalid("a side offset requires Normal direction".into()));
+    }
+    let plane = ss.plane;
     let mut tools = Vec::new();
     for g in &groups {
+        // Each Web line has its own left side. Always start at the unshifted
+        // frame, including the transformed frame of a mirror or pattern copy.
+        if offset != 0.0 {
+            let line = g.first().and_then(|id| ss.sketch.curve_index(id)).map(|i| ss.sketch.exact_pieces(i));
+            let ([_], Some([Seg2::Line { a, b }])) = (g.as_slice(), line.as_deref()) else {
+                return Err(DocError::Invalid("a side offset needs one straight sketch line per wall".into()));
+            };
+            ss.plane =
+                cad_geom::sketch::plane_beside_line(plane, *a, *b, offset).ok_or_else(|| DocError::Invalid("invalid line or side offset".into()))?;
+        }
         tools.push(if *normal {
             rib_tool_normal(st, &ss, g, t, depth, *flip, *whole_curves, *symmetric)?
         } else {
