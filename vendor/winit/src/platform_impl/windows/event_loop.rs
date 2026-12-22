@@ -22,7 +22,8 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromRect, MonitorFromWindow, RedrawWindow, ScreenToClient,
-    ValidateRect, MONITORINFO, MONITOR_DEFAULTTONULL, RDW_INTERNALPAINT, SC_SCREENSAVE,
+    ValidateRect, HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL,
+    RDW_INTERNALPAINT, SC_SCREENSAVE,
 };
 use windows_sys::Win32::System::Ole::RevokeDragDrop;
 use windows_sys::Win32::System::Threading::{
@@ -1238,7 +1239,13 @@ unsafe fn public_window_callback_inner(
                 // Use `MonitorFromRect` instead of `MonitorFromWindow` to select
                 // the correct monitor here.
                 // See https://github.com/MicrosoftEdge/WebView2Feedback/issues/2549
-                let monitor = unsafe { MonitorFromRect(&params.rgrc[0], MONITOR_DEFAULTTONULL) };
+                // SolidCraft: keep `MonitorFromRect` primary for cross-monitor moves, but fall back
+                // to `MONITOR_DEFAULTTONEAREST` when `params.rgrc[0]` transiently misses every monitor
+                // instead of skipping the work-area clamp and leaving the `WS_THICKFRAME` overhang.
+                let monitor = maximized_nccalcsize_monitor(
+                    unsafe { MonitorFromRect(&params.rgrc[0], MONITOR_DEFAULTTONULL) },
+                    || unsafe { MonitorFromRect(&params.rgrc[0], MONITOR_DEFAULTTONEAREST) },
+                );
                 if let Ok(monitor_info) = monitor::get_monitor_info(monitor) {
                     params.rgrc[0] = monitor_info.monitorInfo.rcWork;
                 }
@@ -2958,6 +2965,16 @@ fn get_pointer_move_kind(
     }
 }
 
+/// SolidCraft: select the monitor to clamp a maximized undecorated window's `WM_NCCALCSIZE`
+/// rect against. Keeps `from_rect` when it matched an intersecting monitor, and otherwise falls
+/// back to `nearest`.
+fn maximized_nccalcsize_monitor(
+    from_rect: HMONITOR,
+    nearest: impl FnOnce() -> HMONITOR,
+) -> HMONITOR {
+    if from_rect != 0 { from_rect } else { nearest() }
+}
+
 /// `WM_DPICHANGED` applies the rect Windows suggests, as is, from Windows 11 on (the first build
 /// is 22000; `None` is a Windows whose version isn't 10.0, or a failed version query).
 ///
@@ -3050,5 +3067,22 @@ mod tests {
 
         // Normal focused path uses synchronous state alone.
         assert_eq!(effective_modifiers(true, shift, None, &mut inherited), shift);
+    }
+
+    #[test]
+    fn maximized_nccalcsize_monitor_falls_back_when_rect_misses_all_monitors() {
+        let mut called = false;
+        assert_eq!(
+            maximized_nccalcsize_monitor(42, || {
+                called = true;
+                99
+            }),
+            42
+        );
+        assert!(!called, "intersecting monitor keeps MonitorFromRect primary");
+
+        assert_eq!(maximized_nccalcsize_monitor(0, || 99), 99);
+        assert_eq!(maximized_nccalcsize_monitor(0, || 0), 0);
+        assert!(monitor::get_monitor_info(0).is_err(), "zero monitor handle errors without panicking");
     }
 }

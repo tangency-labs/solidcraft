@@ -696,6 +696,25 @@ fn an_export_with_only_dimension_parameters_says_why_it_is_empty() {
     }
 }
 
+/// A named driven dimension is a dimension parameter too: a design whose only parameter is one
+/// exports an empty table and says why, counting it (#28815).
+#[test]
+fn an_export_with_only_a_driven_dimension_says_why_it_is_empty() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 30]}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["p1", "p3"], "driven": true, "name": "diag"}));
+    run(&mut s, "sketch.finish", json!({}));
+    let count = |s: &mut Session, filter: &str| run(s, "parameters.list", json!({"filter": filter}))["count"].as_u64().unwrap_or(0);
+    assert_eq!(count(&mut s, "user"), 0);
+    assert_eq!(count(&mut s, "driven"), 1);
+    let dimensions = count(&mut s, "feature") + count(&mut s, "sketch") + 1;
+    let csv = run(&mut s, "parameters.export", json!({"format": "csv"}));
+    assert_eq!(csv["text"], "name,unit,expression,value,comment,favorite\n", "{csv}");
+    assert_eq!(csv["not_exported"], dimensions, "{csv}");
+    assert!(csv["note"].as_str().is_some_and(|n| n.starts_with("No user parameters to export.")), "{csv}");
+}
+
 /// One dimension parameter is named in the singular.
 #[test]
 fn the_export_note_counts_one_dimension_parameter_in_the_singular() {

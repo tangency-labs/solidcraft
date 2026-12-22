@@ -593,7 +593,9 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
         // It reads its anchors' placements from the root.
         FeatureKind::CableBody { .. } => false,
         FeatureKind::Import { file: _, step: _, components: _, skip: _, records: _, body_index: _ }
-        | FeatureKind::MeshImport { file: _, meshes: _ } => no_attachments(f),
+        | FeatureKind::MeshImport { file: _, meshes: _ }
+        // A given net is stored in its component's frame and reads nothing of the model.
+        | FeatureKind::SurfaceFromNet { net: _ } => no_attachments(f),
         FeatureKind::Sketch { plane, sketch } => {
             no_attachments(f)
                 && sketch.links.is_empty()
@@ -873,6 +875,8 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
                 && modified_or_created_bodies_owned_by(doc, components, before, after, f.component, false)
         }
         FeatureKind::Pattern {
+            faces,
+            faces_body: _,
             body_name_template: _,
             body_name_start: _,
             features,
@@ -885,7 +889,8 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
             join: _,
             blend_copies_together: _,
         } => {
-            if !no_attachments(f) || !pat_components.is_empty() || doc.is_component_pattern(f.id) || !placements.is_empty() {
+            // A pattern of picked faces is not reused across placements.
+            if !faces.is_empty() || !no_attachments(f) || !pat_components.is_empty() || doc.is_component_pattern(f.id) || !placements.is_empty() {
                 return false;
             }
             if !local_pattern_kind(doc, before, components, pattern, f.component) {
