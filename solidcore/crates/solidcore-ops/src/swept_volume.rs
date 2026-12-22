@@ -66,9 +66,8 @@ pub fn swept_volume(body: &Body, motion: &Motion) -> Result<Body> {
         (Err(why), None) => return Err(refused(why)),
     };
     match swept_at_once(body, &checked) {
-        Err(Error::Unsupported(why)) if why == CARRIED_ACROSS => {
-            in_parts(body, &checked, Error::Unsupported(why))
-        }
+        // turns that overlap can also leave the union of the whole not a solid
+        Err(why) if !stops(&why) => in_parts(body, &checked, why),
         swept => swept,
     }
 }
@@ -183,12 +182,12 @@ fn swept_by_faces(body: &Body, motion: &Motion) -> Result<Body> {
     let sorted = sort(&cut, motion)?;
     if !sorted.front.contains(&true) {
         // only of a solid: a sheet that runs along itself still sweeps the sheet beyond it
-        if !encloses(&sorted.record) {
+        // and only where no face moves in either: as much of a solid moves out through its
+        // boundary as moves in (the motion keeps volumes), so a face that does was sorted wrong
+        if sorted.enters || !encloses(&sorted.record) {
             return Err(Error::Exception);
         }
-        // No face moves out of the solid. As much of it moves out through its boundary as moves
-        // in (the motion keeps volumes), so none moves in either: the boundary moves along
-        // itself, and the motion carries the solid onto itself throughout.
+        // the boundary moves along itself: the motion carries the solid onto itself throughout
         return body.copy();
     }
     if envelope_embeds(&cut, &sorted, motion)? {
@@ -403,6 +402,8 @@ struct Sorted {
     moved: Record,
     /// Whether each face leaves the solid.
     front: Vec<bool>,
+    /// Whether any face enters it.
+    enters: bool,
     /// Each face's shell and side in it.
     shell_side: BTreeMap<usize, (usize, bool)>,
     /// A point inside each face, and the outward normal there.
@@ -427,6 +428,7 @@ fn sort(cut: &Body, motion: &Motion) -> Result<Sorted> {
     let points = cut.face_internal_points(&order)?;
     let shell_side = face_sides(&record);
     let mut front = Vec::new();
+    let mut enters = false;
     let mut inside = Vec::new();
     for (i, p) in points.iter().enumerate() {
         // the outward normal at the interior point; none where the point is singular (a cone's
@@ -455,12 +457,14 @@ fn sort(cut: &Body, motion: &Motion) -> Result<Sorted> {
         }
         let n = normal.map_or([0.0; 3], |n| n.value);
         front.push(side == Side::Front);
+        enters |= side == Side::Back;
         inside.push((*p, n));
     }
     Ok(Sorted {
         record,
         moved,
         front,
+        enters,
         shell_side,
         inside,
         order,
@@ -1392,8 +1396,10 @@ fn upright_along(
                 "swept volume along a curve: a face of the tool has no normal inside it to judge",
             ));
         };
+        let carrier = face.nurbs.as_ref().map(surface_of).transpose()?;
         if !kernel::faces_off_axis(
             &surface_of(&face.surface)?,
+            carrier.as_ref(),
             face.domain,
             *at,
             normal.value,

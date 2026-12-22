@@ -19,7 +19,9 @@ use solidcore_ops::sweep::{extrude, revolve, Curve, DraftCorner};
 use solidcore_ops::swept_volume::{
     screw_cut, swept_volume, swept_volume_along, swept_volume_along_curve, Motion, PathPiece,
 };
-use solidcore_ops::{affine, make_box, make_cylinder, make_sphere, make_torus, Body, Error};
+use solidcore_ops::{
+    affine, make_box, make_cylinder, make_sphere, make_torus, Body, Error, PointClass,
+};
 
 /// tan 59°, the drill's half angle (the kernel's own trigonometry is not ops').
 const TAN_59: f64 = 1.664_279_482_350_518_3;
@@ -1900,7 +1902,7 @@ fn a_path_of_lines_and_arcs_is_taken_piece_by_piece() {
     };
     is_solid(
         "bend tighter than the ball",
-        swept_volume_along_curve(&ball, &[tight.clone()]),
+        swept_volume_along_curve(&ball, std::slice::from_ref(&tight)),
         91.864_281_298_224_61,
         106.200_449_700_355_16,
     );
@@ -1961,4 +1963,432 @@ fn a_bar_screwed_through_its_own_track() {
             "{turn} at {pitch}: volume {v} (integral {volume})"
         );
     }
+}
+
+/// A torus has a bore though it is one face, and a point inside that face can lie on its outer
+/// half: its section swept along would fill the hole's track only by half. Carried `L` along a
+/// line in its own plane, `L` no less than the ring's diameter `2R`, it leaves nothing of the hole:
+/// at height z it fills the stadium of the disc of radius `R + w`, `w = √(r² - z²)`, so
+/// `V = 4RrL + πr²L + π(2R²r + πRr² + 4r³/3)`, and the area is `dV/dr`, as the ball's above.
+#[test]
+fn a_torus_carried_along_a_line_leaves_no_bore_uncut() {
+    for (big, r, length) in [(1.862, 0.514, 3.84), (3.0, 1.0, 9.0)] {
+        let ring = make_torus([0.0; 3], big, r).unwrap();
+        let path = Curve::Line {
+            start: [0.0; 3],
+            end: [length, 0.0, 0.0],
+        };
+        is_solid(
+            &format!("torus {big} / {r} along {length}"),
+            swept_volume_along_curve(&ring, &[path]),
+            4.0 * big * r * length
+                + PI * r * r * length
+                + PI * (2.0 * big * big * r + PI * big * r * r + 4.0 / 3.0 * r * r * r),
+            4.0 * big * length
+                + 2.0 * PI * r * length
+                + PI * (2.0 * big * big + 2.0 * PI * big * r + 4.0 * r * r),
+        );
+    }
+}
+
+/// A stream of numbers fixed by its seed.
+struct Seeded(u64);
+
+impl Seeded {
+    fn within(&mut self, low: f64, high: f64) -> f64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        let unit = f64::from(u32::try_from(self.0 >> 32).unwrap()) / f64::from(u32::MAX);
+        low + (high - low) * unit
+    }
+
+    fn below(&mut self, n: u32) -> u32 {
+        self.within(0.0, 1.0);
+        u32::try_from(self.0 >> 40).unwrap() % n
+    }
+}
+
+/// A tool beside the z axis, given so that its distance to a point needs no kernel.
+#[derive(Clone, Copy, Debug)]
+enum Tool {
+    Ball {
+        centre: [f64; 3],
+        radius: f64,
+    },
+    Block {
+        corner: [f64; 3],
+        size: [f64; 3],
+    },
+    /// Upright.
+    Drum {
+        base: [f64; 3],
+        radius: f64,
+        height: f64,
+    },
+}
+
+impl Tool {
+    fn body(self) -> Body {
+        match self {
+            Tool::Ball { centre, radius } => make_sphere(centre, radius),
+            Tool::Block { corner, size } => make_box(corner, size),
+            Tool::Drum {
+                base,
+                radius,
+                height,
+            } => make_cylinder(base, radius, height),
+        }
+        .unwrap()
+    }
+
+    /// The box that holds it: its middle and half its size.
+    fn hold(self) -> ([f64; 3], [f64; 3]) {
+        match self {
+            Tool::Ball { centre, radius } => (centre, [radius; 3]),
+            Tool::Block { corner, size } => (
+                [0, 1, 2].map(|i| corner[i] + size[i] / 2.0),
+                size.map(|s| s / 2.0),
+            ),
+            Tool::Drum {
+                base: [x, y, z],
+                radius,
+                height,
+            } => ([x, y, z + height / 2.0], [radius, radius, height / 2.0]),
+        }
+    }
+
+    /// How far `p` is from its boundary, negative inside: no more than one a unit of length
+    /// apart at two points a unit of length apart.
+    fn distance(self, p: [f64; 3]) -> f64 {
+        let (m, h) = self.hold();
+        let q = [0, 1, 2].map(|i| p[i] - m[i]);
+        let beyond = |over: &[f64]| {
+            let out: f64 = over.iter().map(|o| o.max(0.0) * o.max(0.0)).sum();
+            det::sqrt(out)
+                + over
+                    .iter()
+                    .copied()
+                    .fold(f64::NEG_INFINITY, f64::max)
+                    .min(0.0)
+        };
+        match self {
+            Tool::Ball { radius, .. } => {
+                det::sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2]) - radius
+            }
+            Tool::Block { .. } => beyond(&[0, 1, 2].map(|i| q[i].abs() - h[i])),
+            Tool::Drum { radius, .. } => beyond(&[
+                det::sqrt(q[0] * q[0] + q[1] * q[1]) - radius,
+                q[2].abs() - h[2],
+            ]),
+        }
+    }
+}
+
+/// One piece of a tool's motion, over a time from 0 to 1.
+#[derive(Clone, Copy, Debug)]
+enum Step {
+    /// Turned about the z axis, rising.
+    Screw { angle: f64, rise: f64 },
+    /// Slid from `from` by `by`, both from where the tool starts.
+    Line { from: [f64; 3], by: [f64; 3] },
+    /// Slid, never turned, round a level arc about `centre` starting at `reach` from it.
+    Arc {
+        centre: [f64; 3],
+        reach: [f64; 2],
+        angle: f64,
+    },
+}
+
+impl Step {
+    fn turned([x, y]: [f64; 2], angle: f64) -> [f64; 2] {
+        let turn = affine::rotation([0.0; 3], [0.0, 0.0, 1.0], angle).unwrap();
+        let [x, y, _] = affine::apply_point(&turn, [x, y, 0.0]);
+        [x, y]
+    }
+
+    /// The point of the tool as it starts that is at `p` at the time `t`.
+    fn back(self, p: [f64; 3], t: f64) -> [f64; 3] {
+        match self {
+            Step::Screw { angle, rise } => {
+                let [x, y] = Self::turned([p[0], p[1]], -angle * t);
+                [x, y, p[2] - rise * t]
+            }
+            Step::Line { from, by } => [0, 1, 2].map(|i| p[i] - from[i] - by[i] * t),
+            Step::Arc {
+                centre,
+                reach,
+                angle,
+            } => {
+                let [x, y] = Self::turned(reach, angle * t);
+                [p[0] - centre[0] - x, p[1] - centre[1] - y, p[2] - centre[2]]
+            }
+        }
+    }
+
+    /// Where the point `p` of the tool as it starts is at the time `t`.
+    fn on(self, p: [f64; 3], t: f64) -> [f64; 3] {
+        match self {
+            Step::Screw { angle, rise } => {
+                let [x, y] = Self::turned([p[0], p[1]], angle * t);
+                [x, y, p[2] + rise * t]
+            }
+            Step::Line { .. } | Step::Arc { .. } => {
+                let o = self.back([0.0; 3], t);
+                [0, 1, 2].map(|i| p[i] - o[i])
+            }
+        }
+    }
+
+    /// A bound on how fast [`Step::back`] moves `p`.
+    fn speed(self, p: [f64; 3]) -> f64 {
+        let length = |v: &[f64]| det::sqrt(v.iter().map(|x| x * x).sum());
+        match self {
+            Step::Screw { angle, rise } => length(&[angle.abs() * length(&p[..2]), rise]),
+            Step::Line { by, .. } => length(&by),
+            Step::Arc { reach, angle, .. } => angle.abs() * length(&reach),
+        }
+    }
+}
+
+/// Whether `tool` passes through `p`, by nothing but the motion: a time at which `p` is inside
+/// it, or a bound over every span of time that it is not. The distance changes over a span by no
+/// more than the way `p` goes, so a span whose middle is farther than half that way is clear.
+/// `None` within 1e-3 of the boundary.
+fn passes(tool: Tool, steps: &[Step], p: [f64; 3]) -> Option<bool> {
+    let mut near = false;
+    for step in steps {
+        let speed = step.speed(p);
+        let mut spans = vec![(0.0, 1.0)];
+        while let Some((from, to)) = spans.pop() {
+            let middle = (from + to) / 2.0;
+            let away = tool.distance(step.back(p, middle));
+            if away < -1e-3 {
+                return Some(true);
+            }
+            let way = speed * (to - from) / 2.0;
+            if away > way + 1e-3 {
+                continue;
+            }
+            if way < 1e-3 {
+                near = true;
+                continue;
+            }
+            spans.extend([(from, middle), (middle, to)]);
+        }
+    }
+    (!near).then_some(false)
+}
+
+/// The tool, the motion as the test follows it, and what the sweep is asked for: random, the
+/// same for the same `case`.
+fn random_sweep(case: u32) -> (Tool, Vec<Step>, Option<Vec<Curve>>) {
+    let mut r =
+        Seeded(0x9e37_79b9_7f4a_7c15 ^ (u64::from(case) + 1).wrapping_mul(0x1234_5678_9abc_def1));
+    for _ in 0..8 {
+        r.within(0.0, 1.0);
+    }
+    let along = case % 2 == 1;
+    let kind = r.below(3);
+    let tool = match kind {
+        0 => Tool::Ball {
+            centre: [r.within(0.0, 6.0), 0.0, 0.0],
+            radius: r.within(1.0, 3.0),
+        },
+        1 => {
+            let size = [r.within(0.5, 4.0), r.within(0.5, 4.0), r.within(0.5, 3.0)];
+            Tool::Block {
+                corner: [r.within(0.2, 5.0), r.within(-1.0, 1.0) * size[1], 0.0],
+                size,
+            }
+        }
+        _ => {
+            let radius = r.within(0.5, 2.0);
+            Tool::Drum {
+                base: [r.within(0.0, 5.0), 0.0, 0.0],
+                radius,
+                height: r.within(0.5, 3.0),
+            }
+        }
+    };
+    if !along {
+        // up to two turns, half of them flat, the rest rising less than the tool's height a turn
+        // or more: the turns overlap, touch their own track, or stand clear
+        let angle = if r.below(4) == 0 {
+            TAU
+        } else {
+            degrees(r.within(20.0, 720.0))
+        };
+        let rise = if r.below(2) == 0 {
+            0.0
+        } else {
+            r.within(-6.0, 6.0) * angle / TAU
+        };
+        return (tool, vec![Step::Screw { angle, rise }], None);
+    }
+    // legs and arcs that turn sharply between them, back along themselves too
+    let (mut at, mut steps, mut path) = ([0.0; 3], Vec::new(), Vec::new());
+    let level = kind != 0 || r.below(2) == 0;
+    for _ in 0..2 + r.below(4) {
+        if kind != 1 && level && r.below(2) == 0 {
+            let radius = r.within(0.5, 6.0);
+            let (start, angle) = (r.within(0.0, TAU), r.within(0.5, 6.0));
+            let reach = Step::turned([radius, 0.0], start);
+            let centre = [at[0] - reach[0], at[1] - reach[1], at[2]];
+            path.push(Curve::Arc {
+                center: centre,
+                axis: [0.0, 0.0, 1.0],
+                reference: [1.0, 0.0, 0.0],
+                radius,
+                start,
+                end: start + angle,
+            });
+            steps.push(Step::Arc {
+                centre,
+                reach,
+                angle,
+            });
+            let [x, y] = Step::turned(reach, angle);
+            at = [centre[0] + x, centre[1] + y, at[2]];
+        } else {
+            let by = match (steps.last(), r.below(4)) {
+                (Some(Step::Line { by, .. }), 0) => by.map(|b| -b),
+                _ => [
+                    r.within(-9.0, 9.0),
+                    r.within(-9.0, 9.0),
+                    if level { 0.0 } else { r.within(-9.0, 9.0) },
+                ],
+            };
+            let end = [0, 1, 2].map(|i| at[i] + by[i]);
+            path.push(Curve::Line { start: at, end });
+            steps.push(Step::Line { from: at, by });
+            at = end;
+        }
+    }
+    (tool, steps, Some(path))
+}
+
+/// The random sweep `case` checked against the tool's own motion: every point taken lies in the
+/// body where the tool passes through it and outside where it does not ([`passes`]), and the
+/// share of the points spread evenly over a box that the tool passes through, times the box,
+/// is the body's volume within five standard deviations. `Ok(false)` where the sweep is refused.
+fn follows_the_tool(case: u32) -> Result<bool, String> {
+    let (tool, steps, path) = random_sweep(case);
+    let name = format!("{case}: {tool:?} {steps:?}");
+    let body = tool.body();
+    // askew in space: the kernel sees no axis of its own
+    let askew = affine::rotation([1.0, -2.0, 0.5], [2.0, -1.0, 3.0], 1.1).unwrap();
+    let swept = if let Some(path) = &path {
+        swept_volume_along_curve(&body, path).and_then(|s| {
+            s.transform(&askew)?;
+            Ok(s)
+        })
+    } else {
+        let Some(&Step::Screw { angle, rise }) = steps.first() else {
+            return Err(format!("{name}: no motion"));
+        };
+        body.transform(&askew).unwrap();
+        let point = affine::apply_point(&askew, [0.0; 3]);
+        let above = affine::apply_point(&askew, [0.0, 0.0, 1.0]);
+        swept_volume(
+            &body,
+            &Motion::Screw {
+                point,
+                axis: [0, 1, 2].map(|i| above[i] - point[i]),
+                angle,
+                rise,
+            },
+        )
+    };
+    let Ok(swept) = swept else {
+        return Ok(false);
+    };
+    if !swept
+        .check(solidcore_ops::CheckLevel::All)
+        .map_err(|e| format!("{name}: check {e}"))?
+        .is_valid()
+    {
+        return Err(format!("{name}: not valid"));
+    }
+    let mut r = Seeded(u64::from(case) + 77);
+    let (middle, half) = tool.hold();
+    // a box round where the tool goes: the tool's box at many times, and its own size more
+    let (mut low, mut high) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+    let margin = 1.0 + 2.0 * half.iter().copied().fold(0.0, f64::max);
+    for step in &steps {
+        for i in 0..=200_u32 {
+            let p = step.on(middle, f64::from(i) / 200.0);
+            for k in 0..3 {
+                low[k] = low[k].min(p[k] - margin);
+                high[k] = high[k].max(p[k] + margin);
+            }
+        }
+    }
+    let spread = 4000;
+    let mut points: Vec<[f64; 3]> = (0..spread)
+        .map(|_| [0, 1, 2].map(|k| r.within(low[k], high[k])))
+        .collect();
+    for _ in 0..1000 {
+        let step = steps[r.below(u32::try_from(steps.len()).unwrap()) as usize];
+        let p = [0, 1, 2].map(|k| middle[k] + 1.3 * half[k] * r.within(-1.0, 1.0));
+        points.push(step.on(p, r.within(0.0, 1.0)));
+    }
+    let placed: Vec<[f64; 3]> = points
+        .iter()
+        .map(|&p| affine::apply_point(&askew, p))
+        .collect();
+    let classes = swept
+        .classify_points(&placed)
+        .map_err(|e| format!("{name}: points {e}"))?;
+    let (mut hits, mut wrong) = (0.0, Vec::new());
+    for (i, (&p, class)) in points.iter().zip(classes).enumerate() {
+        let through = passes(tool, &steps, p);
+        if i < spread && through != Some(false) {
+            hits += 1.0;
+        }
+        let expected = match through {
+            Some(true) => PointClass::Inside,
+            Some(false) => PointClass::Outside,
+            None => continue,
+        };
+        if class.as_ref().ok() != Some(&expected) {
+            wrong.push(format!("{p:?} {class:?}, by the motion {expected:?}"));
+        }
+    }
+    if !wrong.is_empty() {
+        let first: Vec<_> = wrong.iter().take(3).collect();
+        return Err(format!("{name}: {} points wrong, {first:?}", wrong.len()));
+    }
+    let around: f64 = (0..3).map(|k| high[k] - low[k]).product();
+    let share = hits / 4000.0;
+    let counted = share * around;
+    let deviation = around * det::sqrt(share * (1.0 - share) / 4000.0);
+    let volume = swept
+        .volume(1e-8)
+        .map_err(|e| format!("{name}: volume {e}"))?;
+    if (volume - counted).abs() > 5.0 * deviation {
+        return Err(format!(
+            "{name}: volume {volume}, counted {counted} ± {deviation}"
+        ));
+    }
+    Ok(true)
+}
+
+/// Random balls, blocks and drums turned and screwed up to two turns about an axis near or
+/// through them, and carried along random lines and arcs that cross and double back on
+/// themselves: each solid holds exactly the points its tool passes through. Most build.
+#[test]
+fn a_random_sweep_holds_what_its_tool_passes_through() {
+    const CASES: u32 = 40;
+    let (mut built, mut wrong) = (0, Vec::new());
+    for case in 0..CASES {
+        match follows_the_tool(case) {
+            Ok(true) => built += 1,
+            Ok(false) => println!("refused {case}: {:?}", random_sweep(case)),
+            Err(e) => wrong.push(e),
+        }
+    }
+    println!("built {built} of {CASES}");
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    assert!(4 * built >= 3 * CASES, "only {built} of {CASES} built");
 }
