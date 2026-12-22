@@ -8280,15 +8280,16 @@ mod tests {
         assert!((area(&s, "Floor") - want).abs() < 1e-6, "{} against {want}", area(&s, "Floor"));
     }
 
-    /// The floor of [`mutual_trim_extends_both_ends_of_an_arch_short_of_the_floor`] and an arch
-    /// whose ends stop short of it by very different amounts: radius 5 about z = 4, from −50°
-    /// (z = 4 − 5 sin 50° ≈ 0.17) over the top to 150° (z = 6.5), along y = 2…8, named "Wall".
-    fn floor_and_lopsided_arch(s: &mut Session) {
+    /// A floor (z = 0, x −10…10, y from `y0` to 10 − `y0`, as long as the arch with `y0` 2, else
+    /// longer) and an arch whose ends stop short of it by very different amounts: radius 5 about
+    /// z = 4, from −50° (z = 4 − 5 sin 50° ≈ 0.17) over the top to 150° (z = 6.5), along
+    /// y = 2…8, named "Wall".
+    fn floor_and_lopsided_arch(s: &mut Session, y0: f64) {
         let plane = |y: f64| json!({"origin": [0, y, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]});
-        run(s, "sketch.create", json!({"name": "SF", "plane": plane(10.0)}));
+        run(s, "sketch.create", json!({"name": "SF", "plane": plane(10.0 - y0)}));
         run(s, "sketch.line", json!({"points": [[-10, 0], [10, 0]], "ids": ["f1"]}));
         run(s, "sketch.finish", json!({}));
-        run(s, "surface.extrude", json!({"sketch": "SF", "curves": ["f1"], "distance": 10, "body_name": "Floor"}));
+        run(s, "surface.extrude", json!({"sketch": "SF", "curves": ["f1"], "distance": 10.0 - 2.0 * y0, "body_name": "Floor"}));
         run(s, "sketch.create", json!({"name": "SW", "plane": plane(8.0)}));
         let (c, n) = (50.0_f64.to_radians().det_cos(), 50.0_f64.to_radians().det_sin());
         run(s, "sketch.arc.center_point", json!({"center": [0, 4], "start": [5.0 * c, 4.0 - 5.0 * n], "sweep": 200, "id": "w1"}));
@@ -8297,7 +8298,7 @@ mod tests {
     }
 
     /// Mutual Trim never leaves an arch short at one end silently (#36215): the lopsided arch of
-    /// [`floor_and_lopsided_arch`], whose circle meets the floor at x = ±3 (sin θ = −4/5), can't
+    /// [`floor_and_lopsided_arch`] over the floor y 0…10, whose circle meets the floor at x = ±3 (sin θ = −4/5), can't
     /// be grown down to it at both ends by one extension (its far end, 83.13° of circle away, and
     /// its near end, 3.13°, grown alike wrap past a full turn). So it builds as main builds it,
     /// grown at the near end, the floor 6 × 10 and the arch 30 (5π/6 + asin(4/5)), sewn along one
@@ -8305,7 +8306,7 @@ mod tests {
     #[test]
     fn mutual_trim_warns_when_it_cant_bring_an_arch_down_at_both_ends() {
         let mut s = Session::default();
-        floor_and_lopsided_arch(&mut s);
+        floor_and_lopsided_arch(&mut s, 0.0);
         let trim = json!({"body": "Floor", "with": "Wall", "keep": [0, 5, 0], "keep_with": [0, 5, 9], "extend": true, "stitch": true});
         let out = run(&mut s, "surface.trim", trim);
         let warning = out["warning"].as_str().unwrap_or_default().to_string();
@@ -8314,14 +8315,16 @@ mod tests {
         assert!((area(&s, "Floor") - want).abs() < 1e-6, "{} against {want}", area(&s, "Floor"));
     }
 
-    /// Surface Fillet reaches the same Mutual Trim (#36215): between the floor and the lopsided
-    /// arch of [`floor_and_lopsided_arch`], with `extend`, it still builds, rounding the seam
-    /// under the near end as main does, and warns that the far end is left short, as Surface Trim
-    /// does ([`mutual_trim_warns_when_it_cant_bring_an_arch_down_at_both_ends`]).
+    /// Surface Fillet reaches the same Mutual Trim (#36215): between the lopsided arch of
+    /// [`floor_and_lopsided_arch`] and a floor as long as it (y 2…8, so the seam runs the whole
+    /// length of both cuts and the round ends square at y = 2 and 8), with `extend`, it still
+    /// builds, rounding the seam under the near end as main does, and warns that the far end is
+    /// left short, as Surface Trim does
+    /// ([`mutual_trim_warns_when_it_cant_bring_an_arch_down_at_both_ends`]).
     #[test]
     fn surface_fillet_warns_when_it_cant_bring_an_arch_down_at_both_ends() {
         let mut s = Session::default();
-        floor_and_lopsided_arch(&mut s);
+        floor_and_lopsided_arch(&mut s, 2.0);
         let fillet = json!({"a": {"body": "Floor", "point": [0, 5, 0]}, "b": {"body": "Wall", "point": [0, 5, 9]}, "radius": 0.5, "extend": true});
         let out = run(&mut s, "surface.fillet", fillet);
         let warning = out["warning"].as_str().unwrap_or_default().to_string();
