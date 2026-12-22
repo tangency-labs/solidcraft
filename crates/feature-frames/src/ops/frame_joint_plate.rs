@@ -329,9 +329,10 @@ pub fn find_joints(face: &Plane, lines: &[(Vec3, Vec3)], band: f64, near: Vec3) 
 ///
 /// # Errors
 /// [`Error::Refused`] for a measured body count other than the line count, a hole count to fit
-/// of 0 or without holes, a hole that can't go on a member within its band ([`Band::misfit`]),
-/// and the kernel's refusals (a thickness not positive, finite and within 1e6 mm, a member turned
-/// off square to the plate, a wall over half its member's depth but not all of it, a pilot depth
+/// of 0 or without holes, a timber hole that can't go on a member within its band
+/// ([`Band::misfit`]; one wider than a steel member's flat face leaves it without holes), and the
+/// kernel's refusals (a thickness not positive, finite and within 1e6 mm, a member turned off
+/// square to the plate, a wall over half its member's depth but not all of it, a pilot depth
 /// out of range or meeting the other side's, and a bevel's land or angle out of range among
 /// them); the planar boolean's errors.
 pub fn layout(joint: &Joint, measured: &[Measured], settings: &Settings) -> Result<Layout> {
@@ -350,8 +351,11 @@ pub fn layout(joint: &Joint, measured: &[Measured], settings: &Settings) -> Resu
     let outline_spec = kj::OutlineSpec { edges: settings.edges, setback: settings.setback, cutback: settings.cutback };
     let hole_spec =
         settings.holes.map(|h| kj::HoleSpec { d0: h.d0, edge: h.edge, pitch: h.pitch, end_clear: h.end_clear, lines: h.lines, band: h.band });
-    // The kernel leaves such a member without holes; a typed hole that can't go on it is refused.
-    if let Some(reason) = hole_spec.and_then(|h| members.iter().find_map(|m| h.band.misfit(m, h.d0))) {
+    // The kernel leaves such a member without holes. A hole as wide as a steel member's flat face,
+    // or wider, stays that way (in `bare`), as plates were built before their members were drilled;
+    // a timber hole that can't go on its member is refused.
+    let timber = hole_spec.filter(|h| !matches!(h.band, kj::Band::Flat));
+    if let Some(reason) = timber.and_then(|h| members.iter().find_map(|m| h.band.misfit(m, h.d0))) {
         return Err(refused(reason));
     }
     let (reaches, short) = match (settings.fit_holes, &hole_spec) {

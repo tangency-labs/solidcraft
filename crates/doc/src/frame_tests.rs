@@ -973,6 +973,25 @@ fn joint_plate_k_plate_volume() {
     assert!((bounds.min.z - 50.0).abs() < 1e-6 && (bounds.max.z - 60.0).abs() < 1e-6, "{bounds:?}");
 }
 
+/// A bolted plate whose 30 mm hole is wider than an SHS 40x40x4 brace's flat face builds as it
+/// did before members were drilled: the brace gets no holes and the warning names it, the chord
+/// gets its holes (#31920's review: 478,794 mm³ in 0.69.0).
+#[test]
+fn joint_plate_a_bolt_wider_than_a_flat_leaves_that_member_bare() {
+    let members = [
+        (shs("SHS 100x100x5"), "XY", vec![("chord", (-500.0, 0.0), (500.0, 0.0))]),
+        (shs("SHS 40x40x4"), "XY", vec![("brace", (0.0, 0.0), (0.0, 400.0))]),
+    ];
+    let holes =
+        serde_json::json!({"reach": "200", "lines": "one", "hole_diameter": "30", "edge_distance": "40", "pitch": "90", "end_clearance": "40"});
+    let (_, model, id) = joint_design(&members, &["chord", "brace"], holes);
+    let bodies = joint_plate_bodies(&model, id);
+    let plate = bodies.iter().find(|b| b.0 == "Joint plate").unwrap_or_else(|| panic!("{bodies:?}"));
+    assert!((plate.1 - 478_794.0).abs() <= 1.0, "{bodies:?}");
+    let warning = warning_of(&model, id);
+    assert!(warning.contains("No holes fit on brace") && !warning.contains("No holes fit on chord"), "{warning}");
+}
+
 #[test]
 fn joint_plate_holes_cut_the_plate() {
     let (_, model, id) = k_joint(None, (0.0, 0.0), serde_json::json!({"lines": "one"}));
