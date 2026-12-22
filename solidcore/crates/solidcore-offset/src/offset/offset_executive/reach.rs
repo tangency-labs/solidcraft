@@ -9019,8 +9019,21 @@ mod tests {
         let (_, height) = radical.over(Dv::constant(met));
         let half = radical.allowance(Dv::constant(met), 0.0).unwrap();
         assert!(height.v.mag() > 9e-11 && height.v.mag() <= half + 1e-15);
-        let off = cylinder(Vec3::new(1e-3, 0.0, -5.0), Vec3::Z, 2.0);
-        assert!(quadric::Radical::of(&cone, &off).is_none());
+        // the same for a tilt, 1e-10 about the cone's origin, more than a unit vector's rounding
+        let lean = Vec3::new(1e-10, 0.0, 1.0);
+        let near = cylinder(Vec3::ZERO, lean, 2.0);
+        let radical = quadric::Radical::of(&cone, &near).unwrap();
+        let z = 3.5 - 2.0 * root;
+        let met = Vec3::new(2.0 + 1e-10 * z, 0.0, z - 1e-10 * z);
+        let (_, height) = radical.over(Dv::constant(met));
+        let half = radical.allowance(Dv::constant(met), 0.0).unwrap();
+        assert!(height.v.mag() > 6e-11 && height.v.mag() <= half + 1e-15);
+        for off in [
+            cylinder(Vec3::new(1e-3, 0.0, -5.0), Vec3::Z, 2.0),
+            cylinder(Vec3::ZERO, Vec3::new(1e-6, 0.0, 1.0), 2.0),
+        ] {
+            assert!(quadric::Radical::of(&cone, &off).is_none());
+        }
         let line = cylinder(Vec3::new(0.0, 0.0, -5.0), Vec3::Z, 0.0);
         assert!(quadric::Radical::of(&cone, &line).is_none());
     }

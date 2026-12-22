@@ -191,8 +191,8 @@ pub(super) fn on_nappe(q: &Implicit, x: I3) -> bool {
 ///
 /// Not for cones with unequal absolute slopes, a cone and a cylinder whose axis lines are
 /// farther from one, a cylinder's radius below zero (or a cone's cylinder at radius zero), two
-/// cones whose axes differ in any bit, or two axes that differ by more than rounding: [`meet`]
-/// decides those.
+/// cones whose axes differ in any bit, or two cylinders' axes that differ by more than
+/// rounding: [`meet`] decides those.
 #[derive(Clone, Copy)]
 pub(super) struct Radical {
     origin: Vec3,
@@ -340,10 +340,7 @@ impl Radical {
         let skew = if (b == a || b == -a) && on_one_line(o, o2, a) {
             None
         } else {
-            let second = within_rounding(a, b)?;
-            if !near_one_line(o, o2, second, r2) {
-                return None;
-            }
+            let second = near_one_line(o, a, o2, b, r2)?;
             Some(Skew {
                 first: a,
                 second,
@@ -573,17 +570,23 @@ fn cross(a: I3, b: I3) -> I3 {
     ]
 }
 
-/// Whether the line through `oa` along `axis` passes within a billionth of `radius` of `ob`:
-/// two axis lines meant as one, their origins computed apart. How far off they are is carried
-/// into the plane as a certified bound ([`Radical::allowance`]), so this only keeps that bound
-/// far below any modelling tolerance; it proves nothing itself.
-fn near_one_line(oa: Vec3, ob: Vec3, axis: Vec3, radius: f64) -> bool {
+/// `b` in the sense of `a` where the lines through `oa` along `a` and through `ob` along `b`
+/// are meant as one, computed apart: `ob` within a billionth of `radius` of the first line, and
+/// the axes within a billionth of each other. A frame found from points of a face far from the
+/// origin is off by their rounding over the face's size, so more than a unit vector's own
+/// ([`within_rounding`]). How far off the lines are is carried into the plane as a certified
+/// bound ([`Radical::allowance`]), so this only keeps that bound far below any modelling
+/// tolerance; it proves nothing itself.
+fn near_one_line(oa: Vec3, a: Vec3, ob: Vec3, b: Vec3, radius: f64) -> Option<Vec3> {
     const NEAR: f64 = 1e-9;
     let i = Ivl::from;
-    let w = [i(ob.x) - i(oa.x), i(ob.y) - i(oa.y), i(ob.z) - i(oa.z)];
-    let off = cross([i(axis.x), i(axis.y), i(axis.z)], w);
-    let square = off[0] * off[0] + off[1] * off[1] + off[2] * off[2];
-    square.sqrt().hi <= NEAR * radius
+    let of = |x: Vec3| [i(x.x), i(x.y), i(x.z)];
+    let less = |x: Vec3, y: Vec3| [i(x.x) - i(y.x), i(x.y) - i(y.y), i(x.z) - i(y.z)];
+    let length = |v: I3| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt().hi;
+    let near = length(cross(of(a), less(ob, oa))) <= NEAR * radius;
+    [b, -b]
+        .into_iter()
+        .find(|&c| near && length(less(a, c)) <= NEAR)
 }
 
 /// Whether `n = w − a (a·w)`, `w = ob − oa`, is zero exactly: computed in error-free

@@ -3814,18 +3814,30 @@ mod tests {
     fn a_countersinks_seat_moves_past_its_apex_after_booleans() {
         use std::f64::consts::{PI, SQRT_2};
         let cut = |a: &crate::Body, b: &crate::Body| boolean(a, b, BoolOp::Cut).unwrap().unwrap();
-        let block = box_solid(Vec3::new(-20.0, -15.0, -3.0), Vec3::new(20.0, 15.0, 13.0)).unwrap();
-        let block = cut(&block, &cylinder(Vec3::new(0.0, 0.0, -5.0), Vec3::Z, 2.0, 20.0).unwrap());
-        let block = cut(&block, &cylinder(Vec3::new(0.0, 0.0, -3.0), Vec3::Z, 4.0, 4.5).unwrap());
-        let block = cut(&block, &turned(&[(0.0, 1.5), (4.0, 1.5), (2.0, 3.5), (0.0, 3.5)]));
+        let countersink = |at: Vec3| {
+            use solidcore_record::{Loop2, Plane, Region2, Vec2};
+            use solidcraft_geom::PlaneGeom;
+            let plane = Plane::new(at, Vec3::X, Vec3::Z).unwrap();
+            let profile = [(0.0, 1.5), (4.0, 1.5), (2.0, 3.5), (0.0, 3.5)].map(|(r, z)| Vec2::new(r, z));
+            let region = Region2 { outer: Loop2::polygon(&profile), holes: vec![] };
+            crate::revolve(&plane, &[region], Vec2::ZERO, Vec2::Y, std::f64::consts::TAU).unwrap().pop().unwrap()
+        };
         let whole = 19200.0 - 64.0 * PI;
         let seat = |r: f64| PI * (r - 2.0) / 3.0 * (r * r + 2.0 * r + 4.0) - 4.0 * PI * (r - 2.0);
         let before = whole - 12.0 * PI * 4.5 - seat(4.0);
-        for d in [1.0, 1.4, 1.5, 2.0, 3.0, 3.5] {
-            let moved = crate::offset_faces(&block, &[Vec3::new(0.0, 3.0, 2.5)], d).unwrap_or_else(|e| panic!("{d}: {e}"));
-            let expected = if d < 3.18 { before + 12.0 * PI * d * SQRT_2 } else { whole - seat(8.5 - d * SQRT_2) };
-            let v = moved.volume_at(1e-6).unwrap();
-            assert!((v - expected).abs() < 1e-8 * expected, "{d}: {v} vs {expected}");
+        // at the origin, and far enough from it that the axes' directions differ by more
+        // than a unit vector's rounding
+        for at in [Vec3::ZERO, Vec3::new(123.4, -57.3, 0.0)] {
+            let block = box_solid(at + Vec3::new(-20.0, -15.0, -3.0), at + Vec3::new(20.0, 15.0, 13.0)).unwrap();
+            let block = cut(&block, &cylinder(at + Vec3::new(0.0, 0.0, -5.0), Vec3::Z, 2.0, 20.0).unwrap());
+            let block = cut(&block, &cylinder(at + Vec3::new(0.0, 0.0, -3.0), Vec3::Z, 4.0, 4.5).unwrap());
+            let block = cut(&block, &countersink(at));
+            for d in [1.0, 1.4, 1.5, 2.0, 3.0, 3.5] {
+                let moved = crate::offset_faces(&block, &[at + Vec3::new(0.0, 3.0, 2.5)], d).unwrap_or_else(|e| panic!("{at:?} {d}: {e}"));
+                let expected = if d < 3.18 { before + 12.0 * PI * d * SQRT_2 } else { whole - seat(8.5 - d * SQRT_2) };
+                let v = moved.volume_at(1e-6).unwrap();
+                assert!((v - expected).abs() < 1e-8 * expected, "{at:?} {d}: {v} vs {expected}");
+            }
         }
     }
 
