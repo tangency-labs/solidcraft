@@ -204,6 +204,7 @@
 //! copy formatted a message with its label. Input is hostile: sizes are capped, every
 //! evaluation is checked, and nothing here panics. No recursion.
 
+use crate::error::nurbs::NurbsFailure;
 use crate::error::{Result, SolidError};
 use crate::geom::certified::above;
 use crate::geom::spline_space::{
@@ -792,6 +793,33 @@ pub enum NetworkSurfaceRefusal {
         /// The second.
         b: CurveId,
     },
+    /// The construction's spline space (`geom::spline_space`) failed on the network: a fit or an
+    /// operator whose system is singular, whose knots or parameters it refuses, or that gives
+    /// no finite answer. `failure` is the spline space's reason; `what` is the fit it was making
+    /// where that fit is one curve's (a curve's reparametrisation, or the fit of a curve or of a
+    /// cross-boundary tangent on the shared mesh), and `None` where it is shared by the curves
+    /// of a direction.
+    FitFailed {
+        /// What the fit was fitting, where it is one curve's.
+        what: Option<Fitted>,
+        /// The spline space's reason.
+        failure: NurbsFailure,
+    },
+}
+
+/// The step error `e` of a fit of `what` (`None`: a fit the curves of a direction share): a
+/// failure of the spline space becomes [`NetworkSurfaceRefusal::FitFailed`] with its reason,
+/// so it is not passed on as a bare status; any other step error is passed on unchanged.
+fn fit_failed(e: Stop, what: Option<Fitted>) -> Stop {
+    match e {
+        Stop::Failed(f) if f.operation() == crate::geom::spline_space::OP => {
+            match f.nurbs_failure() {
+                Some(&failure) => Stop::Refused(NetworkSurfaceRefusal::FitFailed { what, failure }),
+                None => Stop::Failed(f),
+            }
+        }
+        other => other,
+    }
 }
 
 /// What stops a construction step: a refusal, or a failure of the kernel.
@@ -1052,7 +1080,9 @@ impl<'a> Track<'a> {
                     .collect::<Step<_>>()?;
                 let (t0, t1, tk, tk1) = (tt(from)?, tt(from + 1)?, tt(k)?, tt(k - 1)?);
                 let slopes = [slope(t0, (t1 - t0) / 64.0)?, slope(tk, -(tk - tk1) / 64.0)?];
-                if let Some(piece) = Piece::new(&nodes, slopes)? {
+                let piece = Piece::new(&nodes, slopes)
+                    .map_err(|e| fit_failed(e.into(), Some(Fitted::Curve(id))))?;
+                if let Some(piece) = piece {
                     pieces.push(piece);
                 }
                 from = k;
@@ -1978,8 +2008,12 @@ fn fit_direction(
                         .ok_or_else(|| internal("a derivative is missing")),
                 })
                 .collect::<Step<_>>()?;
-            let ctrl = fit.interp.fit(&data)?;
-            let responses = lean_responses(fit, tg)?;
+            let what = Some(tg.what);
+            let ctrl = fit
+                .interp
+                .fit(&data)
+                .map_err(|e| fit_failed(e.into(), what))?;
+            let responses = lean_responses(fit, tg).map_err(|e| fit_failed(e, what))?;
             for s in 0..spans {
                 let h = br(s + 1) - br(s);
                 // A lean at the crossing this span ends at, if it accounts for a misfit here:
@@ -2353,8 +2387,9 @@ fn lo_hi(lo: Vec3, hi: Vec3, p: Vec3) -> (Vec3, Vec3) {
 ///
 /// # Errors
 ///
-/// `InvalidInput` for tolerances that are not finite and positive; those of the spline space and
-/// of the surface's construction.
+/// `InvalidInput` for tolerances that are not finite and positive; those of the surface's
+/// construction. A failure of the spline space is not an error but the refusal
+/// [`NetworkSurfaceRefusal::FitFailed`], which keeps its reason.
 pub fn network_surface(
     k: &Kernel,
     u: Vec<NetworkCurve>,
@@ -2372,7 +2407,7 @@ fn surface_within(
     tol: Tolerances,
     extra: usize,
 ) -> Result<std::result::Result<BSplineSurface, NetworkSurfaceRefusal>> {
-    match build(k, u, v, tol, extra) {
+    match build(k, u, v, tol, extra).map_err(|e| fit_failed(e, None)) {
         Ok(s) => Ok(Ok(s)),
         Err(Stop::Refused(r)) => Ok(Err(r)),
         Err(Stop::Failed(e)) => Err(e),
@@ -4648,6 +4683,23 @@ fn orientations(checks: &[FoldCheck]) -> Vec<(bool, f64)> {
     out
 }
 
+/// The surface at strength 1 that [`check_folds`] compares with, from `at_one`'s step. A
+/// refusal of strength 1's geometry leaves `first`'s strength not proved; a failed fit of the
+/// spline space ([`NetworkSurfaceRefusal::FitFailed`]) is the cause and passes on with its
+/// reason (#34253 review), as a failure of the kernel does.
+fn compared_with(one: Step<Made>, first: &FoldCheck) -> Step<Made> {
+    match one {
+        Err(Stop::Refused(r)) if !matches!(r, NetworkSurfaceRefusal::FitFailed { .. }) => {
+            refuse(NetworkSurfaceRefusal::StrengthNotProved {
+                curve: first.curve,
+                strength: first.strength,
+                largest: 1.0,
+            })
+        }
+        other => other,
+    }
+}
+
 /// A tangent strength above 1 that folds the built surface is refused (see the module
 /// documentation for the derivation): [`NetworkSurfaceRefusal::StrengthFolds`] where the
 /// surface is shown to fold at the requested strengths and to be regular at strength 1, with
@@ -4696,11 +4748,7 @@ fn check_folds(
         return Ok(());
     }
     // Against strength 1, both surfaces in one space so that their patches are the same.
-    let one = match at_one() {
-        Ok(m) => m,
-        Err(Stop::Refused(_)) => return not_proved(first, 1.0),
-        Err(e) => return Err(e),
-    };
+    let one = compared_with(at_one(), first)?;
     let (Ok(cu), Ok(cv)) = (
         Space::new(
             made.su.degree(),
@@ -9088,5 +9136,82 @@ mod tests {
                 "{at}: {r:?}"
             );
         }
+    }
+
+    /// A failure of the spline space keeps its reason and the fit it was making (#34253): it
+    /// was passed on as the bare status 1001. Any other failure is passed on as it was.
+    #[test]
+    fn a_failed_spline_space_fit_is_refused_with_its_reason() {
+        use crate::geom::spline_space::{error, Refusal};
+        let what = Some(Fitted::Curve(v_id(1)));
+        let r = fit_failed(Stop::Failed(error(Refusal::Singular)), what);
+        assert!(
+            matches!(
+                r,
+                Stop::Refused(NetworkSurfaceRefusal::FitFailed {
+                    what: Some(Fitted::Curve(id)),
+                    failure: NurbsFailure::Singular,
+                }) if id == v_id(1)
+            ),
+            "{r:?}"
+        );
+        let r = fit_failed(Stop::Failed(error(Refusal::Knots)), None);
+        assert!(
+            matches!(
+                r,
+                Stop::Refused(NetworkSurfaceRefusal::FitFailed {
+                    what: None,
+                    failure: NurbsFailure::Knots,
+                })
+            ),
+            "{r:?}"
+        );
+        let r = fit_failed(Stop::Failed(bad("not the spline space")), what);
+        assert!(matches!(r, Stop::Failed(_)), "{r:?}");
+    }
+
+    /// A failed fit of strength 1's surface, which the fold check compares with, is refused
+    /// with its reason (#34253 review): it was taken for a strength not proved, whose advice is
+    /// a lower strength. A refusal of strength 1's geometry still leaves the strength not
+    /// proved, and a failure of the kernel passes on.
+    #[test]
+    fn a_failed_fit_at_strength_one_passes_through_the_fold_check() {
+        let first = FoldCheck {
+            curve: u_id(0),
+            strength: 2.5,
+            along_u: true,
+            end: 0,
+            tol: 1e-6,
+        };
+        let failed = NetworkSurfaceRefusal::FitFailed {
+            what: None,
+            failure: NurbsFailure::Singular,
+        };
+        let r = compared_with(Err(Stop::Refused(failed)), &first).err();
+        assert!(
+            matches!(
+                r,
+                Some(Stop::Refused(NetworkSurfaceRefusal::FitFailed {
+                    what: None,
+                    failure: NurbsFailure::Singular,
+                }))
+            ),
+            "{r:?}"
+        );
+        let turns = NetworkSurfaceRefusal::TangentTurnsBack { curve: v_id(1) };
+        let r = compared_with(Err(Stop::Refused(turns)), &first).err();
+        assert!(
+            matches!(
+                r,
+                Some(Stop::Refused(NetworkSurfaceRefusal::StrengthNotProved {
+                    curve,
+                    strength,
+                    largest,
+                })) if curve == u_id(0) && strength == 2.5 && largest == 1.0
+            ),
+            "{r:?}"
+        );
+        let r = compared_with(Err(Stop::Failed(bad("not the spline space"))), &first).err();
+        assert!(matches!(r, Some(Stop::Failed(_))), "{r:?}");
     }
 }

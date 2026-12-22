@@ -1748,6 +1748,8 @@ fn old_interference(s: &mut Session, p: &Value) -> Result<Value> {
     s.declare_overlaps(declared);
     let reply = InterferenceResult {
         count: hits.len(),
+        total_volume_mm3: None,
+        omitted: None,
         thread_engagements,
         thread_hand_mismatches,
         interferences: hits,
@@ -1769,6 +1771,7 @@ fn old_interference(s: &mut Session, p: &Value) -> Result<Value> {
         tessellate_ms: round_ms(tessellate_ms),
         slowest,
         ms: round_ms(started.elapsed().as_secs_f64() * 1000.0),
+        note: None,
         param_warnings: Vec::new(),
     };
     serde_json::to_value(reply).map_err(|e| crate::EngineError::Other(e.to_string()))
@@ -1791,11 +1794,12 @@ fn old(s: &mut Session, p: &Value) -> Value {
 }
 
 /// The reply without what timing decides (how long things took and the threads the checks ran
-/// on), as text, so numbers compare to the bit.
+/// on), as text, so numbers compare to the bit. `note` goes too: the reference handler is kept
+/// as it was before the note, which the handler under test adds when no pair is left to check.
 fn answer(v: &Value) -> String {
     let mut v = v.clone();
     if let Some(o) = v.as_object_mut() {
-        for k in ["ms", "boolean_ms", "tessellate_ms", "slowest", "threads"] {
+        for k in ["ms", "boolean_ms", "tessellate_ms", "slowest", "threads", "note"] {
             o.remove(k);
         }
     }
