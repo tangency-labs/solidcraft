@@ -377,11 +377,14 @@ impl PointCloud {
     /// The box `t` as the cloud is trimmed to it: grown on each side by what single precision
     /// rounds a point near that side by. The points are kept in single precision from the
     /// cloud's origin, and changing their units rounds them again, so a point on a side would
-    /// otherwise fall just outside.
+    /// otherwise fall just outside. That rounding grows with the side's distance from the
+    /// origin, not with its distance from the design's origin: a scan far from zero keeps its
+    /// box as tight as the same scan near zero. Adding the offset to the origin in double
+    /// precision rounds once more, by a few units of the larger of the two.
     pub fn trim_room(&self, t: TrimBox) -> TrimBox {
         let o = [self.origin.x, self.origin.y, self.origin.z];
-        let room = |k: usize| f64::from(f32::EPSILON) * (t.min[k].abs().max(t.max[k].abs()) + o[k].abs());
-        TrimBox { min: std::array::from_fn(|k| t.min[k] - room(k)), max: std::array::from_fn(|k| t.max[k] + room(k)) }
+        let room = |side: f64, k: usize| f64::from(f32::EPSILON) * (side - o[k]).abs() + 4.0 * f64::EPSILON * side.abs().max(o[k].abs());
+        TrimBox { min: std::array::from_fn(|k| t.min[k] - room(t.min[k], k)), max: std::array::from_fn(|k| t.max[k] + room(t.max[k], k)) }
     }
     /// The `i`th point in the design (mm).
     pub fn world_point(&self, i: usize) -> Option<Vec3> {

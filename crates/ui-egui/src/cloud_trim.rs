@@ -35,6 +35,9 @@ const FACES: [Face; 6] = [(0, -1), (0, 1), (1, -1), (1, 1), (2, -1), (2, 1)];
 struct Drag {
     /// The design the drag is in (its session's uid): cloud ids repeat across designs.
     doc: u64,
+    /// The window it was taken in: another window's view (a popped-out Model view of another
+    /// design) neither moves, ends nor gives it up.
+    window: egui::ViewportId,
     cloud: ObjectId,
     face: Face,
     start: TrimBox,
@@ -118,18 +121,23 @@ fn along(proj: &Proj, pos: Pos2, from: Vec3, axis: Vec3) -> Option<f64> {
 }
 
 /// A drag starting on a handle (true: the handles took it).
-pub(crate) fn drag_start(app: &SolveApp, proj: &Proj, press: Pos2) -> bool {
+pub(crate) fn drag_start(app: &SolveApp, proj: &Proj, press: Pos2, window: egui::ViewportId) -> bool {
     let Some(face) = hit(app, proj, press) else { return false };
     let Some((cloud, m, t, _)) = handles(app, proj) else { return false };
     let (from, axis) = (apply_point(&m, face_middle(&t, face)), axis_of(&m, face.0));
     // Taken looking straight along its axis, the handle can't be moved, but it holds the press.
     let offset = along(proj, press, from, axis).unwrap_or(0.0);
-    DRAG.with(|d| *d.borrow_mut() = Some(Drag { doc: app.session.uid, cloud, face, start: t, from, axis, offset, live: t }));
+    DRAG.with(|d| *d.borrow_mut() = Some(Drag { doc: app.session.uid, window, cloud, face, start: t, from, axis, offset, live: t }));
     true
 }
 
 pub(crate) fn dragging() -> bool {
     DRAG.with(|d| d.borrow().is_some())
+}
+
+/// Is a drag going on that this window took, in the design it shows?
+pub(crate) fn dragging_in(app: &SolveApp, window: egui::ViewportId) -> bool {
+    DRAG.with(|d| d.borrow().as_ref().is_some_and(|d| d.doc == app.session.uid && d.window == window))
 }
 
 /// `t` with `face` moved by `by` along its axis, staying at least [`MIN_SIDE`] from the
@@ -162,10 +170,14 @@ pub(crate) fn drag_to(proj: &Proj, pos: Pos2, symmetric: bool) {
 }
 
 /// The drag is over: the cloud keeps the box it was dragged to, in the card's one undo step. A
-/// drag whose card closed, or whose design is no longer the one shown, is given up instead.
-pub(crate) fn drag_end(app: &mut SolveApp) {
+/// drag whose card closed is given up instead. Another window's drag, or one in another design,
+/// is left as it is: only its own window ends it.
+pub(crate) fn drag_end(app: &mut SolveApp, window: egui::ViewportId) {
+    if !dragging_in(app, window) {
+        return;
+    }
     let Some(d) = DRAG.with(|d| d.borrow_mut().take()) else { return };
-    if d.live == d.start || d.doc != app.session.uid {
+    if d.live == d.start {
         return;
     }
     let Some(depth) = app.tree.cloud_panel.as_ref().filter(|m| m.cloud == d.cloud).map(|m| m.depth) else { return };
@@ -185,7 +197,9 @@ pub(crate) fn cancel() {
 /// The box's edges and its handles.
 pub(crate) fn show(app: &SolveApp, ui: &egui::Ui, painter: &Painter, proj: &Proj, hover: Option<Pos2>) {
     let Some((_, m, t, at)) = handles(app, proj) else {
-        if dragging() {
+        // Only this window's drag in this design is given up: painting another design's view
+        // leaves a drag going on elsewhere alone.
+        if dragging_in(app, ui.ctx().viewport_id()) {
             cancel();
         }
         return;

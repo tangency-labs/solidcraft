@@ -88,11 +88,20 @@ pub(crate) fn color_range(ctx: &egui::Context, c: &PointCloud) -> Option<[f64; 2
     })
 }
 
+/// The design point a cloud's records are given from: its origin, placed. Each record's points
+/// are offsets from it ([`records`]), and the shaders add it back to draw them.
+fn anchor(c: &PointCloud) -> cad_values::Vec3 {
+    solidcraft_engine::doc::apply_point(&c.transform, c.origin)
+}
+
 fn records(c: &PointCloud) -> Records {
+    let from = anchor(c);
     let world: Vec<[f32; 3]> = (0..c.len())
         .map(|i| {
-            // Placed in double precision: the cloud's origin may be far from the design's.
-            let w = c.world_point(i).unwrap_or_default();
+            // Placed and taken from the anchor in double precision, then rounded: the cloud's
+            // origin may be far from the design's, and the trim box is cut on these offsets, so
+            // a point far out is kept or left out as exactly as one near the design's origin.
+            let w = c.world_point(i).unwrap_or_default() - from;
             [w.x as f32, w.y as f32, w.z as f32]
         })
         .collect();
@@ -238,27 +247,36 @@ fn style(ctx: &egui::Context, c: &PointCloud, playing: impl Fn(usize) -> Option<
         };
     }
     let range = color_range(ctx, &c).unwrap_or([0.0, 1.0]).map(|v| v as f32);
-    let trim = c.trim.map(|t| trim_rows(&c.trim_room(t), &c.transform));
-    CloudStyle { mode, range, filters, point_size: c.point_size as f32, trim, slab: None }
+    let from = anchor(&c);
+    let trim = c.trim.map(|t| trim_rows(&c.trim_room(t), &c.transform, from));
+    CloudStyle { mode, range, filters, point_size: c.point_size as f32, trim, anchor: [from.x as f32, from.y as f32, from.z as f32], slab: None }
 }
 
-/// The rows of the map from the design to the box `t`'s own coordinates, which run from -1 to 1
+/// The rows of the map from a point as a cloud's records give it (its offset from `anchor`, the
+/// cloud's origin placed, [`records`]) to the box `t`'s own coordinates, which run from -1 to 1
 /// across it, for a cloud placed by the rigid move `m` (the box is in the cloud's placement).
-fn trim_rows(t: &TrimBox, m: &Mat) -> [[f32; 4]; 3] {
-    // The view works the map out in single precision from the design point, itself rounded so:
-    // each side has room for that rounding, so a point on it is drawn as the CPU keeps it.
+/// Worked out from the anchor in double precision: a cloud placed far from the design's origin is
+/// cut as exactly as one near it, and the box is not widened by how far it was moved.
+fn trim_rows(t: &TrimBox, m: &Mat, anchor: cad_values::Vec3) -> [[f32; 4]; 3] {
+    // Placement axis `k` in the design: placement coordinate `k` of a design point `w` is
+    // `axis · (w - m[3])`, the move undone; `from[k]` is the anchor's.
+    let axis = |k: usize| [m[k][0], m[k][1], m[k][2]];
+    let from: [f64; 3] = std::array::from_fn(|k| {
+        let a = axis(k);
+        a[0] * (anchor.x - m[3][0]) + a[1] * (anchor.y - m[3][1]) + a[2] * (anchor.z - m[3][2])
+    });
+    // The view maps each offset, rounded to single precision, in single precision: each side has
+    // room for that rounding, which grows with how far the box reaches from the anchor, so a
+    // point on a side is drawn as the CPU keeps it.
     let norm = |v: [f64; 3]| v.iter().map(|x| x * x).sum::<f64>().sqrt();
-    let reach = norm(std::array::from_fn(|k| t.min[k].abs().max(t.max[k].abs()))) + norm([m[3][0], m[3][1], m[3][2]]);
+    let reach = norm(std::array::from_fn(|k| (t.min[k] - from[k]).abs().max((t.max[k] - from[k]).abs())));
     let room = 4.0 * f64::from(f32::EPSILON) * reach;
     std::array::from_fn(|k| {
         let middle = (t.min[k] + t.max[k]) * 0.5;
         // A box no thicker than a point keeps what lies in it, to within single precision.
         let half = ((t.max[k] - t.min[k]) * 0.5 + room).max(1e-6);
-        // Placement axis `k` in the design: placement coordinate `k` of a design point `w` is
-        // `axis · (w - m[3])`, the move undone.
-        let axis = [m[k][0], m[k][1], m[k][2]];
-        let shift = axis[0] * m[3][0] + axis[1] * m[3][1] + axis[2] * m[3][2];
-        [axis[0] / half, axis[1] / half, axis[2] / half, -(shift + middle) / half].map(|v| v as f32)
+        let a = axis(k);
+        [a[0] / half, a[1] / half, a[2] / half, (from[k] - middle) / half].map(|v| v as f32)
     })
 }
 
@@ -283,6 +301,12 @@ pub(crate) fn sketch_slab(app: &SolveApp) -> Option<(cad_values::Plane, f64)> {
     (!ss.sketch.view.three_d).then_some((ss.plane, half))
 }
 
+/// The row the shaders cut a cloud to the sketch slab with, for records given from `anchor`
+/// ([`records`]).
+fn slab_row(plane: &cad_values::Plane, half: f64, anchor: cad_values::Vec3) -> Option<[f32; 4]> {
+    cad_geom::plane_geom::slab_row(plane, half, anchor).map(|row| row.map(|v| v as f32))
+}
+
 /// Whether the sketch slab `slab` ([`sketch_slab`]) leaves point `i` of `c` out.
 pub(crate) fn outside_slab(c: &PointCloud, i: usize, slab: Option<&(cad_values::Plane, f64)>) -> bool {
     slab.is_some_and(|(plane, half)| solidcraft_engine::point_cloud_pick::project_cloud_point(c, i, plane).is_none_or(|p| p.off_plane.abs() > *half))
@@ -301,7 +325,7 @@ pub(crate) fn previewed<'a>(app: &SolveApp, cloud: &'a PointCloud) -> std::borro
 /// The shown point clouds as the GPU draws them.
 pub fn gpu_clouds(app: &SolveApp, ctx: &egui::Context) -> Vec<GpuCloud> {
     let doc = &app.session.doc;
-    let slab = sketch_slab(app).and_then(|(plane, half)| cad_geom::plane_geom::slab_row(&plane, half)).map(|row| row.map(|v| v as f32));
+    let slab = sketch_slab(app);
     EXTENTS.with(|e| e.borrow_mut().retain(|id, _| doc.point_clouds.iter().any(|c| c.id == *id)));
     RECORDS.with(|m| {
         let mut m = m.borrow_mut();
@@ -323,6 +347,10 @@ pub fn gpu_clouds(app: &SolveApp, ctx: &egui::Context) -> Vec<GpuCloud> {
                     }
                 };
                 let playing = |k: usize| app.tree.cloud_panel.as_ref().and_then(|p| p.playing(c.id, k));
+                // The slab's row maps the records' points, offsets from this cloud's anchor: worked
+                // out from it in double precision, so the slab cuts a cloud far from the design's
+                // origin as exactly as one near it, at the width asked.
+                let slab = slab.as_ref().and_then(|(plane, half)| slab_row(plane, *half, anchor(&c)));
                 let style = CloudStyle { slab, ..style(ctx, &c, playing) };
                 GpuCloud { id: c.id.bits(), version, dots, segments, triangles, style }
             })
@@ -407,6 +435,71 @@ mod tests {
         assert!(gpu_clouds(&h.app, &h.ctx).is_empty());
         assert!(solidcraft_engine::view::bounds(&h.app.session).unwrap().is_empty());
         assert!(crate::viewport::model_bounds(&h.app).is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The trim box [-0.5, 0.5]³ about a cloud's origin, the cloud placed at the design's origin
+    /// and moved 1e6 mm along X: either way the shaders keep what the CPU keeps, the points on a
+    /// side (x = ±0.5) shown and the one at x = 0.75 left out. The move must not widen the box.
+    #[test]
+    fn the_trim_box_is_cut_as_exactly_far_from_the_design_origin_as_near_it() {
+        let mut h = crate::scenario::Harness::new();
+        let dir = std::env::temp_dir().join(format!("solidcraft-ui-cloud-trim-far-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("line.xyz");
+        std::fs::write(&path, "0 0 0\n0.5 0 0\n0.75 0 0\n-0.5 0 0\n0.25 0.5 -0.5\n").unwrap();
+        h.app.run("pointcloud.insert", serde_json::json!({"path": path.to_string_lossy()})).unwrap();
+        let size = solidcraft_viewport_gpu::view::CELL_SIZE;
+        for along in [0.0, 1e6] {
+            let mut c = h.app.session.doc.point_clouds[0].clone();
+            c.transform[3][0] = along;
+            c.trim = Some(TrimBox { min: [-0.5; 3], max: [0.5; 3] });
+            let [dots, _, _] = records(&c);
+            let rows = style(&h.ctx, &c, |_| None).trim.unwrap();
+            for i in 0..c.len() {
+                // As the shader reads the record: its point, then each row of the box in single precision.
+                let cell = &dots[i * size..(i + 1) * size];
+                let p: [f32; 3] = std::array::from_fn(|k| f32::from_le_bytes(cell[4 * k..4 * k + 4].try_into().unwrap()));
+                let shown = rows.iter().all(|r| (r[0] * p[0] + r[1] * p[1] + r[2] * p[2] + r[3]).abs() <= 1.0);
+                assert_eq!(shown, !c.trimmed_away(i), "point {i} moved {along}: {p:?} against {rows:?}");
+            }
+            assert!(c.trimmed_away(2) && !c.trimmed_away(1) && !c.trimmed_away(3) && !c.trimmed_away(4), "moved {along}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The sketch slab's row (#8809) as the shaders read it, against the CPU's slab, for a cloud
+    /// far from the design's origin and the same cloud near it. A sample on a plane at
+    /// z = 1e6 + 0.04 is shown by a slab 0.01 either side, and a sample 0.02 mm beside a plane at
+    /// x = 1e6 + 0.02 is not, as at 0.04 and 0.02: the records' points and the row are taken from
+    /// the cloud's anchor, so neither the sample nor the plane is rounded at 1e6 mm, and the slab
+    /// keeps its width.
+    #[test]
+    fn the_sketch_slab_cuts_a_cloud_far_from_the_design_origin_as_near_it() {
+        use cad_values::{Plane, Vec3};
+        let mut h = crate::scenario::Harness::new();
+        let dir = std::env::temp_dir().join(format!("solidcraft-ui-cloud-slab-far-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("one.xyz");
+        std::fs::write(&path, "0 0 0\n").unwrap();
+        h.app.run("pointcloud.insert", serde_json::json!({"path": path.to_string_lossy()})).unwrap();
+        let size = solidcraft_viewport_gpu::view::CELL_SIZE;
+        let half = 0.01;
+        for far in [0.0, 1e6] {
+            // (the sample, the plane through it or beside it, whether the slab shows the sample)
+            let level = Plane { origin: Vec3::new(0.0, 0.0, far + 0.04), x: Vec3::X, y: Vec3::Y };
+            let upright = Plane { origin: Vec3::new(far + 0.02, 0.0, 0.0), x: Vec3::Y, y: Vec3::Z };
+            for (sample, plane, shown) in [(Vec3::new(0.0, 0.0, far + 0.04), level, true), (Vec3::new(far, 0.0, 0.0), upright, false)] {
+                let mut c = h.app.session.doc.point_clouds[0].clone();
+                c.origin = sample;
+                assert_eq!(!outside_slab(&c, 0, Some(&(plane, half))), shown, "the CPU's slab, {far} out: {sample:?}");
+                let [dots, _, _] = records(&c);
+                let row = slab_row(&plane, half, anchor(&c)).unwrap();
+                let p: [f32; 3] = std::array::from_fn(|k| f32::from_le_bytes(dots[4 * k..4 * k + 4].try_into().unwrap()));
+                let gpu = (row[0] * p[0] + row[1] * p[1] + row[2] * p[2] + row[3]).abs() <= 1.0;
+                assert_eq!(gpu, shown, "the shaders' slab, {far} out: {sample:?}, {p:?} against {row:?}");
+            }
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 

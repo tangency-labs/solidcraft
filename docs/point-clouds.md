@@ -102,8 +102,9 @@ Box** off removes it. Segments and triangles are cut exactly where they leave th
 The box is square to the cloud's own axes and saved with the cloud, in its placement, so it moves
 and turns with the cloud. Changing the cloud's units or up axis scales or turns the box with the
 points. Like a filter, a trim box changes only what is drawn: the points the design holds stay,
-and a point outside the box can't be picked or snapped to. The range tracks and the automatic
-colour range count only what the box keeps.
+and a point outside the box can't be picked or snapped to. The range tracks and a property's
+automatic colour range count only what the box keeps. Colouring by height is the exception: its
+automatic range still spans the whole cloud, trimmed or not.
 
 ## Range tracks
 
