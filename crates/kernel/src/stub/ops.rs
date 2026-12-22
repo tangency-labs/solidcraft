@@ -378,6 +378,14 @@ pub fn sweep(_plane: &Plane, _region: &Region2, _path: &[PathSeg]) -> Result<Bod
     refused("sweep")
 }
 
+/// Everything a body passes through as it is carried along a path without turning.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn swept_volume_along(_b: &Body, _path: &[PathSeg]) -> Result<Body> {
+    refused("swept volume")
+}
+
 /// How a smooth sweep's ends finish, cad-geom's, as the solidcore build names it.
 pub use cad_geom::carried::PathEnd;
 
