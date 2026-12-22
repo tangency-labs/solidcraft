@@ -3422,7 +3422,7 @@ mod tests {
     /// each bounding face's tangent plane outside it, and negative distance on the back side.
     #[test]
     fn edge_spine_circle_signed_distance_matches_wedge_geometry() {
-        use crate::blend::edge_support::{edge_support, FanParameter};
+        use crate::blend::edge_support::{edge_support, FanParameter, FanReach};
         use crate::curve::curve::Curve;
         use crate::curve::ellipse::Ellipse;
         use crate::geom::axis2_placement::Axis2Placement;
@@ -3444,7 +3444,7 @@ mod tests {
             0.0,
             50.0,
             1e-9,
-            crate::blend::edge_support::FanReach::Normals,
+            FanReach::Normals,
         )
         .unwrap()
         .unwrap();
@@ -3519,7 +3519,7 @@ mod tests {
     /// outside it.
     #[test]
     fn edge_spine_line_signed_distance_matches_wedge_geometry() {
-        use crate::blend::edge_support::{edge_support, FanParameter};
+        use crate::blend::edge_support::{edge_support, FanParameter, FanReach};
         use crate::curve::curve::Curve;
         use crate::curve::line::Line;
         use crate::math::{Point3, Vec3};
@@ -3528,9 +3528,18 @@ mod tests {
         let line: Curve =
             Line::from_points(Point3::new(0.0, 0.0, 0.0), Point3::new(0.0, 0.0, 20.0), 3).into();
         let ivl = line.natural_interval();
-        let sup = edge_support(&k, &line, ivl, [Vec3::X, Vec3::Y], ivl.min(), 10.0, 1e-9)
-            .unwrap()
-            .unwrap();
+        let sup = edge_support(
+            &k,
+            &line,
+            ivl,
+            [Vec3::X, Vec3::Y],
+            ivl.min(),
+            10.0,
+            1e-9,
+            FanReach::Normals,
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(sup.fan, FanParameter::U);
         let nat = sup.surface.natural_uv_domain_with_nurb(&k).unwrap();
         let spine = super::EdgeSpine::from_surface(&sup.surface, sup.fan, &nat, &nat)

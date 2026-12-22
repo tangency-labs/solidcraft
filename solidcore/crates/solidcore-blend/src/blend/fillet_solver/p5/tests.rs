@@ -579,7 +579,7 @@ fn a_ride_refused_partway_leaves_the_solver_on_its_own_faces() {
             &mut self,
             _: &mut Recovery<'_>,
             _: EdgeuseId,
-            _: usize,
+            _: u64,
             _: bool,
             _: f64,
         ) -> Result<bool> {
@@ -979,11 +979,11 @@ fn offset_copy_uses_the_real_port_and_preserves_base_identity_and_options() {
     assert_eq!(copy.surface.singularities(), source.surface.singularities());
     assert_eq!(
         copy.surface
-            .evaluate_point(&f.k, crate::math::Point2::new(0.2, 0.3))
+            .evaluate_point(&f.k, Point2::new(0.2, 0.3))
             .unwrap(),
         source
             .surface
-            .evaluate_point(&f.k, crate::math::Point2::new(0.2, 0.3))
+            .evaluate_point(&f.k, Point2::new(0.2, 0.3))
             .unwrap()
     );
 }
@@ -1140,7 +1140,7 @@ fn rollover_trim_uses_the_live_solver_at_its_nonzero_id() {
             Vec3::X,
             Vec3::Y,
             crate::math::Vec2::new(1.0, 1.0),
-            &crate::geom::extent2d::Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0),
+            &Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0),
         )
         .into(),
     ));
