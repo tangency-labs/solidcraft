@@ -1302,9 +1302,7 @@ fn maybe_operand_self_intersects(
         .map(|b| face_boxes(k, b, Some(other_orig_slots), MAX_FOCUS_BOXES))
     {
         Some(Ok(boxes)) => boxes,
-        Some(Err(cancel)) if matches!(cancel.root_cause(), SolidError::Cancelled { .. }) => {
-            return cancel;
-        }
+        Some(Err(stop)) if stop.is_cancelled() => return stop,
         None | Some(Err(_)) => Vec::new(),
     };
     let focus_other = match primary
@@ -1312,9 +1310,7 @@ fn maybe_operand_self_intersects(
         .map(|b| face_boxes(k, b, Some(primary_orig_slots), MAX_FOCUS_BOXES))
     {
         Some(Ok(boxes)) => boxes,
-        Some(Err(cancel)) if matches!(cancel.root_cause(), SolidError::Cancelled { .. }) => {
-            return cancel;
-        }
+        Some(Err(stop)) if stop.is_cancelled() => return stop,
         None | Some(Err(_)) => Vec::new(),
     };
 
@@ -1346,9 +1342,7 @@ fn maybe_operand_self_intersects(
                     },
                 );
             }
-            Err(cancel) if matches!(cancel.root_cause(), SolidError::Cancelled { .. }) => {
-                return cancel;
-            }
+            Err(stop) if stop.is_cancelled() => return stop,
             Ok(None) | Err(_) => {}
         }
     }
