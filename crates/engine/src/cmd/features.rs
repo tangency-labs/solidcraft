@@ -1621,7 +1621,13 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
     // evaluation measures them (#34880).
     let names = match &kind {
         FeatureKind::Hole { position, references, .. } if !references.is_empty() => {
-            solidcraft_doc::hole_reference::reference_names(&s.model.state(), position.0, references, &participants)
+            let st = s.model.state();
+            // A hole that names no bodies names its edges on the bodies it cuts by default, as it
+            // is placed (`default_cut_bodies`) and as evaluation reads the names back
+            // (`reference_scope`), not on another component's body that shares the edge; named
+            // participants keep their own scope (#34880 review).
+            let own = if participants.is_empty() { default_cut_bodies(s, &st) } else { None };
+            solidcraft_doc::hole_reference::reference_names(&st, position.0, references, own.as_deref().unwrap_or(participants.as_slice()))
         }
         FeatureKind::Cylinder { base, references, .. } | FeatureKind::Cone { base, references, .. } if !references.is_empty() => {
             solidcraft_doc::hole_reference::cylinder_edge_names(&s.doc, &s.model.state(), base, references, &participants)

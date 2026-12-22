@@ -1751,6 +1751,38 @@ fn a_hole_naming_no_body_keeps_its_origin_on_the_bodies_it_cuts_when_its_offset_
     bore_at(&s, 30.0, 20.0, 10.0);
 }
 
+/// #34880 review: a hole that names no bodies keeps the names of its reference edges on the
+/// bodies it cuts, as it is placed there and as evaluation reads the names back. On
+/// [`plates_sharing_a_top`] (part P's A, made first, and the root's B, their tops meeting at
+/// z = 10 and their front top edges both along y = 0), a hole started in the air at (10, 8, 40),
+/// so it names no bodies, 8 mm from the front top edge at (10, 0, 10), is drilled into B, and the
+/// name it keeps for that edge is B's. Before, the name was taken over every body, and A's edge
+/// gave it.
+#[test]
+fn a_hole_naming_no_body_keeps_its_reference_edge_names_on_the_bodies_it_cuts() {
+    let mut s = plates_sharing_a_top();
+    let r = run(
+        &mut s,
+        "solid.hole",
+        json!({"position": [10, 8, 40], "direction": [0, 0, -1], "depth": 4, "diameter": 5, "references": [{"edge": [10, 0, 10], "distance": 8}]}),
+    );
+    assert_eq!(r["changed_bodies"], json!(["B"]), "{r}");
+    let in_b = |x: f64| {
+        let st = s.model.state();
+        let b = st.bodies.iter().find(|b| b.name == "B").expect("B");
+        b.body.classify_point(Vec3::new(x, 8.0, 8.0)).unwrap() == solidcraft_kernel::PointClass::Inside
+    };
+    assert!(!in_b(10.0) && !in_b(12.0) && in_b(13.0), "B is drilled about (10, 8), where A overlaps it");
+    let f = s.doc.features.last().unwrap();
+    assert!(f.participants.is_empty(), "the hole is stored naming no bodies");
+    let st = s.model.state();
+    let edge = [Vec3::new(10.0, 0.0, 10.0)];
+    let on = |body: &str| solidcraft_doc::hole_reference::reference_edge_names(&st, Vec3::new(10.0, 8.0, 10.0), &edge, &[body.to_string()]);
+    let (on_a, on_b) = (on("A"), on("B"));
+    assert!(on_b.len() == 1 && !on_b[0].is_empty() && on_a != on_b, "the plates' edges have names of their own: {on_a:?} {on_b:?}");
+    assert_eq!(f.edge_names, on_b, "the edge's name is B's, not A's {on_a:?}");
+}
+
 /// #34880 review: a hole on a reference circle measures the circle on a body it names. Discs A
 /// (Ø40 × 10 at the origin, made first) and B (the same, 0.3 mm along +x) both have their top at
 /// (5, 0, 10), and both rims pass within reach of a pick on B's rim at (20.3, 0, 10). A hole that
