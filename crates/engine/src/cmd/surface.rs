@@ -7214,7 +7214,7 @@ mod tests {
         let before = s.doc.features.len();
         for edges in [json!([[15, 10, 0]]), json!([[20, 5, 0], [15, 10, 0]])] {
             let e = s.execute("surface.extend", &json!({"body": "Sheet", "edges": edges, "distance": -2})).unwrap_err().to_string();
-            assert!(e.contains("not supported yet: pulling back the edge at (15") && e.contains("inner corner"), "{edges}: {e}");
+            assert!(e.contains("not supported yet: pulling back the edge at [15, 10, 0]") && e.contains("inner corner"), "{edges}: {e}");
         }
         assert_eq!(s.doc.features.len(), before);
         run(&mut s, "surface.extend", json!({"body": "Sheet", "edges": [[20, 5, 0]], "distance": -2}));
