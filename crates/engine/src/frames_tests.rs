@@ -3776,3 +3776,48 @@ fn a_barrels_side_gives_no_construction_axis_or_centre_as_before_it_was_a_torus(
     assert!(centre.is_err(), "{centre:?}");
     eprintln!("barrel side: axis {:?}; centre {:?}", axis.err().map(|e| e.to_string()), centre.err().map(|e| e.to_string()));
 }
+
+/// An edit's picks matched to the saved ones, one to one and by point, where the saved ones are
+/// shown.
+#[test]
+fn given_picks_are_matched_to_the_saved_ones_by_point() {
+    use super::{KeptPicks, match_saved_picks};
+    use solidcraft_doc::{IDENTITY, Mat, apply_point, mat_inverse};
+    let v = Vec3::new;
+    let (a, b, c) = (v(1.0, 0.0, 0.0), v(2.0, 0.0, 0.0), v(2.0, 5.0, 0.0));
+    let from = |given: &[Vec3], saved: &[Vec3], frames: &[Mat]| match_saved_picks(given, saved, frames).from;
+    let none: [Option<usize>; 0] = [];
+    // as saved, reordered, one taken away, one added
+    assert_eq!(from(&[a, b, c], &[a, b, c], &[IDENTITY]), [Some(0), Some(1), Some(2)]);
+    assert_eq!(from(&[c, a, b], &[a, b, c], &[IDENTITY]), [Some(2), Some(0), Some(1)]);
+    assert_eq!(from(&[c, a], &[a, b, c], &[IDENTITY]), [Some(2), Some(0)]);
+    assert_eq!(from(&[v(9.0, 0.0, 0.0), c], &[a, c], &[IDENTITY]), [None, Some(1)]);
+    // one given twice is the saved pick once
+    assert_eq!(from(&[a, a, b], &[a, b], &[IDENTITY]), [Some(0), None, Some(1)]);
+    assert_eq!(from(&[], &[a], &[IDENTITY]), none);
+    assert_eq!(from(&[a], &[], &[IDENTITY]), [None]);
+    // a micrometre away is another pick; two saved closer together than rounding each keep their
+    // own, whichever is given first
+    assert_eq!(from(&[v(1.000_001, 0.0, 0.0)], &[a], &[IDENTITY]), [None]);
+    let near = v(1.0 + 2e-10, 0.0, 0.0);
+    assert_eq!(from(&[near, a], &[a, near], &[IDENTITY]), [Some(1), Some(0)]);
+    assert_eq!(from(&[near], &[a, near], &[IDENTITY]), [Some(1)]);
+    // shown 1 mm along x, `a` is where `b` is saved: the frame most are found in holds for all,
+    // and the first one where they tie
+    let mut along = IDENTITY;
+    along[3][0] = 1.0;
+    let shown = [a, b, c].map(|p| apply_point(&along, p));
+    assert_eq!(from(&shown, &[a, b, c], &[IDENTITY, along]), [Some(0), Some(1), Some(2)]);
+    assert_eq!(from(&[b], &[a, b], &[along, IDENTITY]), [Some(0)]);
+    assert_eq!(from(&[b], &[a, b], &[IDENTITY, along]), [Some(1)]);
+    // turned 30 degrees and 100 km away, a point saved from the world comes back within rounding,
+    // which is more than 1e-9 mm there
+    let (sin, cos) = 30f64.to_radians().sin_cos();
+    let far: Mat = [[cos, sin, 0.0, 0.0], [-sin, cos, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [1e8, -1e8, 1e8, 1.0]];
+    let back = mat_inverse(&far).unwrap();
+    let world = [a, b, c].map(|p| apply_point(&far, p));
+    let saved = world.map(|p| apply_point(&back, p));
+    let KeptPicks { from, shown } = match_saved_picks(&[world[2], world[0]], &saved, &[far]);
+    assert_eq!(from, [Some(2), Some(0)]);
+    assert!(shown.iter().zip(&world).all(|(p, q)| p.dist(*q) < 1e-6), "{shown:?}");
+}

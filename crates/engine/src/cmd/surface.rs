@@ -7187,11 +7187,9 @@ mod tests {
 
     /// A redefine from the Extend window (one distance box, the first edge's) of #34041's feature
     /// on the 20 × 20 sheet, edges x = 20 by 5 and y = 20 by 10 (750): with the box at 5 and the
-    /// same picks it keeps each edge's own (750); with 7 the first edge moves 7 and the other
-    /// keeps its 10 (27 × 30 = 810); with the picks reordered each keeps its own (750); with the
-    /// edge x = 0 picked too, it takes the box's 5 (30 × 30 = 900, the issue's 5, 10 and 5); with
-    /// y = 20 no longer picked its 10 goes, and the reply's note says so (25 × 20 = 500). A taper
-    /// is kept too, in a
+    /// same picks it keeps each edge's own (750); with 7 every edge moves 7 (27 × 27 = 729; picks
+    /// added, taken away or reordered: [`extend_distances_stay_with_their_picks_through_an_edit`]).
+    /// A taper is kept too, in a
     /// design in centimetres as the stored bare millimetres: x = 20 from 0 at (20, 0) to 10 at
     /// (20, 20), the slanted line x = 20 + y / 2, and y = 20 by 10, the top line y = 30, meeting it
     /// at x = 35: the trapezoid 20 and 35 wide, 30 high, (20 + 35) / 2 · 30 = 825.
@@ -7206,26 +7204,10 @@ mod tests {
             run(&mut s, "timeline.redefine", json!({"feature": "Each", "command": "surface.extend", "params": params(kept, &edges)}));
             assert!((area(&s, "Sheet") - 750.0).abs() < 1e-9, "{}", area(&s, "Sheet"));
         }
-        let redefine = |s: &mut Session, d: Value, edges: Value| {
-            run(s, "timeline.redefine", json!({"feature": "Each", "command": "surface.extend", "params": params(d, &edges)}))
-        };
-        let cases = [
-            (json!(7), edges.clone(), 810.0, None),
-            (json!(5), json!([[10, 20, 0], [20, 10, 0]]), 750.0, None),
-            (json!(5), json!([[20, 10, 0], [10, 20, 0], [0, 10, 0]]), 900.0, None),
-            (json!(5), json!([[20, 10, 0]]), 500.0, Some("the edge picked at (10, 20, 0) is dropped")),
-        ];
-        for (d, picks, want, said) in cases {
-            let reply = redefine(&mut s, d, picks.clone());
-            assert!((area(&s, "Sheet") - want).abs() < 1e-9, "{picks}: {}", area(&s, "Sheet"));
-            let note = reply["note"].as_str().unwrap_or_default();
-            match said {
-                Some(said) => assert!(note.contains(said), "{picks}: {reply}"),
-                None => assert!(note.is_empty(), "{picks}: {reply}"),
-            }
-            run(&mut s, "edit.undo", json!({}));
-            assert!((area(&s, "Sheet") - 750.0).abs() < 1e-9, "{picks}: undone");
-        }
+        // the box changed: every edge by it (27 × 27)
+        run(&mut s, "timeline.redefine", json!({"feature": "Each", "command": "surface.extend", "params": params(json!(7), &edges)}));
+        assert!((area(&s, "Sheet") - 729.0).abs() < 1e-9, "{}", area(&s, "Sheet"));
+        run(&mut s, "edit.undo", json!({}));
 
         let mut t = Session::default();
         sheet_20(&mut t);
@@ -7235,6 +7217,90 @@ mod tests {
         run(&mut t, "document.units", json!({"units": "cm"}));
         run(&mut t, "timeline.redefine", json!({"feature": "Each", "command": "surface.extend", "params": params(json!("0"), &edges)}));
         assert!((area(&t, "Sheet") - 825.0).abs() < 1e-9, "{}", area(&t, "Sheet"));
+    }
+
+    /// Edit Feature of a Surface Extend with a distance per edge (#34041): the window gives the
+    /// picks back where they are shown, and one distance, the first pick's. While that box is left
+    /// as it is, each distance stays with the pick it was set on, and so does its parameter's
+    /// name; a new pick takes the box's. As #34044's Surface Offset does, with the same matching.
+    /// The 20 × 20 sheet ([`sheet_20`]) in a part, at the design's origin and moved and turned a
+    /// quarter turn ([`quarter_turned_part`]), edited with the part and with the root active; its
+    /// edges x = 20, y = 20 and x = 0 picked at (20, 10), (10, 20) and (0, 10):
+    /// - made with x = 20 by 5 and y = 20 by 10, and with nothing changed: 25 × 30 = 750;
+    /// - the picks reordered: 750, the box then showing 10;
+    /// - x = 20's pick taken away: 20 × 30 = 600;
+    /// - x = 0 picked, a new pick, at the box's 10: 30 × 30 = 900;
+    /// - the box changed to 3: every edge, 23 + 3 = 26 wide, 23 high: 598.
+    ///
+    /// None of these warns: a distance goes only with a pick the user took away, or by a new one.
+    /// With the picks reordered the parameters' names go with their picks: a box as long as the
+    /// name y = 20's distance had stays 10 long.
+    #[test]
+    fn extend_distances_stay_with_their_picks_through_an_edit() {
+        const PICKS: [[f64; 3]; 3] = [[20.0, 10.0, 0.0], [10.0, 20.0, 0.0], [0.0, 10.0, 0.0]];
+        for (moved, active) in [(false, "Part"), (true, "Part"), (true, "root")] {
+            let (mut s, frame) = if moved {
+                quarter_turned_part(sheet_20, "Part")
+            } else {
+                let mut s = Session::default();
+                run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+                sheet_20(&mut s);
+                (s, solidcraft_doc::IDENTITY)
+            };
+            let edges = |order: &[usize]| Value::Array(order.iter().map(|&k| shown_at(&frame, PICKS[k])).collect());
+            run(&mut s, "surface.extend", json!({"body": "Sheet", "edges": edges(&[0, 1]), "distance": [5, 10], "name": "Each"}));
+            run(&mut s, "component.activate", json!({"component": active}));
+            let names = s.doc.features.iter().find(|f| f.name == "Each").unwrap().param_names.clone();
+            let check = |s: &Session, what: &str, want: f64, saved: &[&str]| {
+                let what = format!("moved {moved}, {active} active, {what}");
+                let (got, _) = own_area_and_box(s, "Sheet");
+                assert!((got - want).abs() < 1e-6, "{what}: area {got} for {want}");
+                let f = s.doc.features.iter().find(|f| f.name == "Each").unwrap();
+                let FeatureKind::SurfaceExtend { distance, edge_distances, .. } = &f.kind else { panic!("an extension") };
+                let all: Vec<&str> = std::iter::once(distance.as_str()).chain(edge_distances.iter().map(|e| e.as_str())).collect();
+                assert_eq!(all, saved, "{what}");
+            };
+            check(&s, "made", 750.0, &["5", "10"]);
+            for (what, order, distance, want, saved) in [
+                ("nothing changed", &[0usize, 1][..], "5", 750.0, &["5", "10"][..]),
+                ("reordered", &[1, 0], "5", 750.0, &["10", "5"]),
+                ("one taken away", &[1], "10", 600.0, &["10"]),
+                ("one added", &[1, 2], "10", 900.0, &["10"]),
+                ("another distance", &[1, 2, 0], "3", 598.0, &["3"]),
+            ] {
+                let params = json!({"body": "Sheet", "edges": edges(order), "distance": distance});
+                let reply = run(&mut s, "timeline.redefine", json!({"feature": "Each", "command": "surface.extend", "params": params}));
+                check(&s, what, want, saved);
+                assert!(reply.get("warning").is_none(), "{what}: {reply}");
+                if what == "reordered" {
+                    let after = s.doc.features.iter().find(|f| f.name == "Each").unwrap();
+                    assert_eq!(after.param_names[..2], [names[1].clone(), names[0].clone()], "each name goes with its edge");
+                }
+            }
+        }
+    }
+
+    /// Picks on one edge in an edit of a Surface Extend at 5 on x = 20 and 10 on y = 20 of the
+    /// 20 × 20 sheet in a moved and turned part, the box left at 5: y = 20 picked at a new point
+    /// instead of its old one takes the box's 5 (25 × 25 = 625), with a warning that says its 10 is
+    /// dropped. x = 0 picked instead of y = 20 says nothing: the user took y = 20 away
+    /// (30 × 20 = 600).
+    #[test]
+    fn extend_edit_warns_when_an_edge_picked_again_loses_its_distance() {
+        let (mut s, frame) = quarter_turned_part(sheet_20, "Part");
+        let [x20, y20, near_y20, x0] = [[20.0, 10.0, 0.0], [10.0, 20.0, 0.0], [12.0, 20.0, 0.0], [0.0, 10.0, 0.0]].map(|p| shown_at(&frame, p));
+        run(&mut s, "surface.extend", json!({"body": "Sheet", "edges": [x20, y20], "distance": [5, 10], "name": "Each"}));
+        let edit = |s: &mut Session, edges: Value| {
+            let params = json!({"body": "Sheet", "edges": edges, "distance": "5"});
+            run(s, "timeline.redefine", json!({"feature": "Each", "command": "surface.extend", "params": params}))
+        };
+        let reply = edit(&mut s, json!([x20.clone(), near_y20]));
+        assert!(reply["warning"].as_str().unwrap_or_default().contains("its own distance, 10, is dropped"), "{reply}");
+        assert!((own_area_and_box(&s, "Sheet").0 - 625.0).abs() < 1e-6);
+        run(&mut s, "edit.undo", json!({}));
+        let reply = edit(&mut s, json!([x20, x0]));
+        assert!(reply.get("warning").is_none(), "{reply}");
+        assert!((own_area_and_box(&s, "Sheet").0 - 600.0).abs() < 1e-6);
     }
 
     /// `surface-extend-two-features-0.69.0.sc`, saved by the 0.69.0 release CLI: #34041's 20 × 20

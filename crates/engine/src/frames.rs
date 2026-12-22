@@ -363,6 +363,98 @@ pub(crate) fn picks_stay_world(id: &str) -> bool {
     )
 }
 
+/// The placements that take a point saved in a feature of `component` to where Edit Feature shows
+/// it. A pick saved `on_body` is in the frame of the body it is on (`body`, else any body), one
+/// frame per placement of that body; the feature's own component's frame comes last there, for
+/// a command given the point as it is saved. Any other pick is in the component's frame alone.
+pub(crate) fn saved_pick_frames(s: &Session, component: u64, body: Option<&str>, on_body: bool) -> Vec<Mat> {
+    let mut frames: Vec<Mat> = Vec::new();
+    if on_body {
+        for (world, own, m) in s.body_frames().iter() {
+            if body.is_none_or(|body| body == own || body == world) && !frames.contains(m) {
+                frames.push(*m);
+            }
+        }
+    }
+    let m = component_frame(s, component);
+    if !frames.contains(&m) {
+        frames.push(m);
+    }
+    frames
+}
+
+/// Where `component` is shown: at the placement it is edited in while it is the active one, else
+/// at its first.
+pub(crate) fn component_frame(s: &Session, component: u64) -> Mat {
+    if component == s.active_component { s.active_component_frame() } else { s.placed_document().component_transform(component) }
+}
+
+/// Which saved pick each given pick is ([`match_saved_picks`]).
+pub(crate) struct KeptPicks {
+    /// For each given pick, the index of the saved pick it is; `None` for a new one. No saved
+    /// pick is named twice.
+    pub from: Vec<Option<usize>>,
+    /// Where each saved pick is shown.
+    pub shown: Vec<Vec3>,
+}
+
+/// Match the picks an edit gives, as shown in the world, to the feature's saved ones, one to one
+/// and by point, so that what was set on a pick (a distance of its own) stays with it when picks
+/// are added, taken away or reordered. `frames` are the placements the saved points may be shown
+/// through ([`saved_pick_frames`]): the one under which most picks are found is taken, the first
+/// of equals, never one for one pick and another for the next.
+///
+/// Two points are one pick when they differ by no more than the rounding of taking a point into
+/// a frame and back: each coordinate is a sum of four products, so a trip loses a few
+/// `f64::EPSILON` of the sizes added, and 64 of them bound the trips there are (saved, shown by
+/// the window, shown here); never less than 1e-9 mm. The nearest pair is matched first, so saved
+/// picks close together each keep their own.
+pub(crate) fn match_saved_picks(given: &[Vec3], saved: &[Vec3], frames: &[Mat]) -> KeptPicks {
+    let mut best: Option<(usize, KeptPicks)> = None;
+    for m in frames {
+        let shown: Vec<Vec3> = saved.iter().map(|p| apply_point(m, *p)).collect();
+        let from = if given == shown.as_slice() { (0..given.len()).map(Some).collect() } else { nearest_picks(given, saved, &shown, m) };
+        let found = from.iter().flatten().count();
+        if best.as_ref().is_none_or(|(most, _)| found > *most) {
+            best = Some((found, KeptPicks { from, shown }));
+        }
+        if found == given.len().min(saved.len()) {
+            break;
+        }
+    }
+    best.map_or_else(|| KeptPicks { from: vec![None; given.len()], shown: saved.to_vec() }, |(_, kept)| kept)
+}
+
+/// [`match_saved_picks`] with the saved picks `shown` through `m`: the pairs within rounding,
+/// nearest first, each pick in one pair.
+fn nearest_picks(given: &[Vec3], saved: &[Vec3], shown: &[Vec3], m: &Mat) -> Vec<Option<usize>> {
+    let placed = Vec3::new(m[3][0], m[3][1], m[3][2]).len();
+    // (x, saved pick, reach), by x: a given pick is compared only with those near it along x
+    let mut by_x: Vec<(f64, usize, f64)> =
+        saved.iter().zip(shown).enumerate().map(|(i, (p, q))| (q.x, i, (64.0 * f64::EPSILON * (p.len() + q.len() + placed)).max(1e-9))).collect();
+    by_x.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let widest = by_x.iter().map(|(_, _, reach)| *reach).fold(0.0, f64::max);
+    let mut pairs: Vec<(f64, usize, usize)> = Vec::new();
+    for (j, p) in given.iter().enumerate() {
+        let start = by_x.partition_point(|(x, _, _)| *x < p.x - widest);
+        for (_, i, reach) in by_x.iter().skip(start).take_while(|(x, _, _)| *x <= p.x + widest) {
+            if let Some(d) = shown.get(*i).map(|q| q.dist(*p)).filter(|d| d <= reach) {
+                pairs.push((d, j, *i));
+            }
+        }
+    }
+    pairs.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+    let mut from = vec![None; given.len()];
+    let mut taken = vec![false; saved.len()];
+    for (_, j, i) in pairs {
+        if let (Some(slot @ None), Some(taken @ false)) = (from.get_mut(j), taken.get_mut(i)) {
+            *slot = Some(i);
+            *taken = true;
+        }
+    }
+    from
+}
+
 /// The world placement of bodies (name → frame), with moves not captured yet.
 struct Frames {
     /// Worked out on first use: most commands pick no body, and a large assembly's frames cost
