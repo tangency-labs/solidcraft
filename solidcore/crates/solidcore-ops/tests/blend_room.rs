@@ -3196,10 +3196,11 @@ fn a_closed_void_a_strip_s_blends_reach_is_opened() {
     }
 }
 
-/// A boss on the strip itself, or a notch splitting one of its edges with one part of it picked,
-/// leaves both blends refused, the part untouched, as before the strip was planned
-/// (#36478): the boss was left floating, and the part of the edge that was not picked was blended
-/// too.
+/// A boss on the strip itself leaves both blends refused, the part untouched, as before the strip
+/// was planned (#36478): the boss was left floating. So does a notch splitting one of its edges
+/// with one part of it picked, for two rounds of one radius: they are one round of the corner, and
+/// it cannot take the whole of the other edge without the part not picked. Two chamfers each take
+/// their own edge as far as it was picked.
 #[test]
 fn a_strip_with_something_on_it_is_still_refused() {
     all_fixes();
@@ -3224,6 +3225,20 @@ fn a_strip_with_something_on_it_is_still_refused() {
         for (kind, size) in [(Blend::Chamfer, 3.0), (Blend::Round, 6.0)] {
             let edges = [edge_at(&b, [3.0, 20.0, z]), edge_at(&b, [0.0, 17.0, z])];
             let made = blend(&b, kind, &edges, &[size; 2], &[], Corners::Filled);
+            if what == "notch" && kind == Blend::Chamfer {
+                made.unwrap();
+                assert!(b.check(CheckLevel::All).unwrap().is_valid());
+                // both chamfers up to the notch at z = 9; past it only the edge picked whole,
+                // whose section, 3 back along faces 135 degrees apart, stays clear of the notch
+                let one = 0.5 * 3.0 * 3.0 * s;
+                let want = before - 9.0 * strip_blends_taken(3.0, 3.0, true) - 11.0 * one;
+                let got = b.volume(1e-12).unwrap();
+                assert!((got - want).abs() < 1e-9 * want, "{got} vs {want}");
+                // the part of the other edge that was not picked is as sharp as it was
+                let edge = b.classify_point([3.001, 19.998, 16.0]).unwrap();
+                assert_eq!(edge, solidcore_ops::PointClass::Inside);
+                continue;
+            }
             assert!(made.is_err(), "{what}, {kind:?}: {made:?}");
             assert_eq!(b.volume(1e-12).unwrap(), before, "{what}, {kind:?}");
         }
