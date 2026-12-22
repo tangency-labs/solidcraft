@@ -129,6 +129,10 @@ pub struct RevisionTableParams {
     /// The sheet, by id or name.
     #[serde(deserialize_with = "super::drawing_sheet::sheet_ref")]
     pub sheet: String,
+    /// The texts of a first revision, added with the table when the drawing has no revision yet
+    /// (its revision the drawing's first number unless given).
+    #[serde(default)]
+    pub first: Option<super::drawing_revision::RowSet>,
 }
 
 /// What `drawing.table.edit` takes.

@@ -494,7 +494,9 @@ buttons), graphics, units and decimals, the AI page, recent files and window pos
 Switching, like any other change in Preferences, is taken back by Cancel. A setting a profile
 holds but this computer refuses (an interface font that isn't installed) keeps its current value,
 and the message says how many did. Import ignores unknown keys, leaves out values this version
-can't read, and refuses files over 4 MiB. Scripts and agents reach the same actions with the
+can't read, and refuses files over 4 MiB. A file that holds only some settings (a shared view
+navigator, say) changes only those: without keyboard shortcuts, a toolbar or S box favourites in
+it, yours stay as they are. Scripts and agents reach the same actions with the
 `settings.profile.*` commands (`save`, `apply`, `rename`, `delete`, `list`, `export`, `import`).
 
 ## Colour themes

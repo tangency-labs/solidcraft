@@ -458,7 +458,7 @@ fn pattern_direction_group(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolB
         let mut enter = false;
         picks_range(host, d, &app.session, index + 1..index + 2, PickLayout::Inline);
         let distance = pattern_distance(&d.extra, index);
-        let references = !d.pattern_uses_components();
+        let references = !d.pattern_uses_components() && !d.pattern_uses_faces();
         let had_reference = d.pattern_reference_input(index).is_some();
         let reference_choice = SOLID_PATTERN_DISTANCES.len();
         let mut chosen = if references && had_reference {
@@ -1678,7 +1678,7 @@ fn extra_segments(host: &mut impl ToolBody, label: &str, extra: &mut serde_json:
 /// A pattern of bodies or features: Join bodies if possible, which joins the copies with what they
 /// copy where they touch (#21625). A pattern of components places occurrences, which never join.
 fn pattern_join_option(host: &mut impl ToolBody, d: &mut Dialog) {
-    if d.inputs.first().is_some_and(|i| i.items.iter().any(|x| matches!(x, Sel::Occurrence { .. }))) {
+    if d.pattern_uses_faces() || d.inputs.first().is_some_and(|i| i.items.iter().any(|x| matches!(x, Sel::Occurrence { .. }))) {
         d.extra.remove("join");
         return;
     }
@@ -2006,6 +2006,11 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
         return false;
     }
     let mut enter = false;
+    if super::shows_other_side(app, d)
+        && let Kind::Construct { other_side: Some(other_side), .. } = &mut d.kind
+    {
+        return render(host, [Field::toggle("other_side", "Other side", other_side)]);
+    }
     let scale_was_per_axis = matches!(d.kind, Kind::Scale { per_axis: true, .. });
     if let Some(fields) = super::tool_definitions::fields(d) {
         let mut enter = render(host, fields);
@@ -2333,7 +2338,9 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
         }
         k @ Kind::Move { .. } => {
             enter |= crate::dialogs_move::rows(host, k, &move_constraint);
+            enter |= crate::dialogs_move::pivot_rows(host, &d.kind, &d.inputs, &mut d.extra);
             crate::dialogs_move::kept_axis_note(host, &d.inputs, &d.extra);
+            crate::dialogs_move::welded_note(host, app, d);
             if shared {
                 render(
                     host,
