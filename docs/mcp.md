@@ -1052,8 +1052,10 @@ In addition to tools, the MCP server exposes read-only resources, resource templ
 The server advertises `"resources": {"subscribe": true, "listChanged": true}` in its `initialize` capabilities so clients can follow changes with `resources/subscribe` and `resources/unsubscribe`:
 
 - **`resources/subscribe`** (`{"uri": "solidcraft://design"}`) registers the URI for the current
-  session and returns `{}`. Re-subscribing an already subscribed URI is idempotent. Missing or
-  non-string/empty `uri` values fail with JSON-RPC `-32602` (`Invalid params`); unknown URIs fail
+  session and returns `{}`. Any URI `resources/read` serves can be subscribed to, including one
+  made from a resource template (for example `solidcraft://body/{name}`). Re-subscribing an
+  already subscribed URI is idempotent. Missing or non-string/empty `uri` values fail with JSON-RPC
+  `-32602` (`Invalid params`); unknown URIs fail
   with `-32002` (`Resource not found`). Each session allows at most 256 concurrent subscriptions
   (exceeding the limit returns `-32602`).
 - **`resources/unsubscribe`** (`{"uri": "solidcraft://design"}`) removes the URI from the session's
@@ -1065,8 +1067,9 @@ The server advertises `"resources": {"subscribe": true, "listChanged": true}` in
   `undo`, or `redo`).
 - **`notifications/resources/updated`** (`{"jsonrpc":"2.0","method":"notifications/resources/updated","params":{"uri":"solidcraft://design"}}`)
   is emitted for each subscribed design resource affected by a revision change (including parameter
-  edits that keep the same bodies and features). Static resources unaffected by design edits, such
-  as `solidcraft://commands`, do not receive spurious `updated` notifications on design edits.
+  edits that keep the same bodies and features). Resources unaffected by design edits
+  (`solidcraft://commands`, `solidcraft://command/{id}` and `solidcraft://skill/{skill}/{file}`)
+  do not receive spurious `updated` notifications on design edits.
 - **No spurious notifications:** read-only calls (`inspect_design`, `measure`, `body_topology`,
   `list_commands`, `describe_command`, `version`, `running`, `pending`, `skill_reference`,
   `crash_reports`), failed edits, rolled-back batches, and `check_parameters` leave the design
