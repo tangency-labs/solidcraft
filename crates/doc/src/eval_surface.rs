@@ -140,20 +140,26 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 for g in std::iter::once(continuity.all).chain(continuity.edges.iter().map(|e| e.g)) {
                     kernel::built_by(g, kernel::Construction::Patch).map_err(kernel::KernelError::from)?;
                 }
-                let spec = kernel::PatchSpec {
-                    continuity: continuity.all,
-                    edges: continuity.edges.iter().map(|e| (e.edge.0, e.g)).collect(),
-                    points: crate::plain(points),
-                    crown: *crown,
-                };
                 made.push(from_shown(doc, st, f, *shown_pick, |st| {
                     let i = body_at(st, body, &crate::plain(edges))?;
                     let b = st.bodies.get(i).ok_or_else(|| DocError::Invalid("body".into()))?;
+                    // The picks where their edges are now (#33103): the loop's, then the edges
+                    // with a continuity of their own.
+                    let on = patch_pick_bodies(st, i);
+                    let (loop_names, own_names) = f.edge_names.split_at(edges.len().min(f.edge_names.len()));
+                    let own: Vec<crate::Position> = continuity.edges.iter().map(|e| e.edge).collect();
+                    let (edges, own) = (followed(&on, loop_names, edges), followed(&on, own_names, &own));
+                    let spec = kernel::PatchSpec {
+                        continuity: continuity.all,
+                        edges: continuity.edges.iter().zip(own).map(|(e, at)| (at, e.g)).collect(),
+                        points: crate::plain(points),
+                        crown: *crown,
+                    };
                     // The loop's picks may also lie on the other surfaces (#23659): the kernel
                     // sews the ones they lie on to the named body for the fill.
                     let others = st.bodies.iter().enumerate().filter(|(k, o)| *k != i && o.body.is_surface()).map(|(_, o)| &o.body);
                     let bodies: Vec<&kernel::Body> = std::iter::once(&b.body).chain(others).collect();
-                    Ok(kernel::patch_edges_across(&bodies, &crate::plain(edges), &spec)?)
+                    Ok(kernel::patch_edges_across(&bodies, &edges, &spec)?)
                 })?);
             }
             if made.is_empty() {
@@ -704,8 +710,8 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             if !matches!(operation, crate::Operation::NewBody | crate::Operation::Join) {
                 return Err(DocError::Invalid("a boundary surface is a new body or joins the body of its edges".into()));
             }
-            let us = network_sources(doc, vals, st, f, u, "U")?;
-            let vs = network_sources(doc, vals, st, f, v, "V")?;
+            let us = network_sources(doc, vals, st, f, u, ("U", 0))?;
+            let vs = network_sources(doc, vals, st, f, v, ("V", u.iter().map(|c| c.edges.len()).sum()))?;
             let made = kernel::boundary_surface(&network_curves(&us), &network_curves(&vs))?;
             if *operation == crate::Operation::Join {
                 // Into the body of the first curve picked on a body's edges.
@@ -1171,8 +1177,9 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 let mut secs = Vec::with_capacity(sections.len());
                 let mut sketches = Vec::with_capacity(sections.len());
                 let mut joins = Vec::with_capacity(sections.len());
-                for sec in sections {
-                    let (ss, chain) = planar_loft_section(doc, loft_section_sketch(doc, st, sec)?, f, sec)?;
+                for (i, sec) in sections.iter().enumerate() {
+                    let raw = loft_section_sketch(doc, st, sec)?;
+                    let (ss, chain) = planar_loft_section(doc, raw, f, sec).map_err(|e| in_loft_section(e, i, raw))?;
                     joins.push(section_joins(&ss, &chain));
                     secs.push((ss.plane, chain));
                     sketches.push(ss);
@@ -1261,8 +1268,9 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             let mut secs = Vec::with_capacity(sections.len());
             let mut sketches = Vec::with_capacity(sections.len());
             let mut joins = Vec::with_capacity(sections.len());
-            for sec in sections {
-                let (ss, chain) = planar_loft_section(doc, loft_section_sketch(doc, st, sec)?, f, sec)?;
+            for (i, sec) in sections.iter().enumerate() {
+                let raw = loft_section_sketch(doc, st, sec)?;
+                let (ss, chain) = planar_loft_section(doc, raw, f, sec).map_err(|e| in_loft_section(e, i, raw))?;
                 joins.push(section_joins(&ss, &chain));
                 secs.push((ss.plane, chain));
                 sketches.push(ss);
@@ -1797,25 +1805,88 @@ enum NetSource {
     Point(Vec3),
 }
 
+/// The bodies a patch's picked edges are looked for on: the body named or picked (`first`), then
+/// the other surfaces, which its loop may run over (#23659).
+fn patch_pick_bodies(st: &ModelState, first: usize) -> Vec<&ModelBody> {
+    let others = st.bodies.iter().enumerate().filter(|(k, o)| *k != first && o.body.is_surface()).map(|(_, o)| o);
+    st.bodies.get(first).into_iter().chain(others).collect()
+}
+
+/// Points on the edges picked at `picks`, where the edges are now (#33103). A pick whose edge
+/// was named when it was picked (`names`, one a pick, empty for none) is that edge wherever a
+/// change before the feature has moved it: the pick itself while it still lies on the edge, else
+/// the edge's middle. A pick with no name, or whose name finds no edge of `bodies` now, is the
+/// point it was, and the edge nearest that, as before names were kept.
+fn followed(bodies: &[&ModelBody], names: &[String], picks: &[crate::Position]) -> Vec<Vec3> {
+    let now = |name: &String, at: Vec3| bodies.iter().find_map(|b| crate::naming::find_edge(b, name, at).ok());
+    picks.iter().enumerate().map(|(i, p)| names.get(i).filter(|n| !n.is_empty()).and_then(|n| now(n, p.0)).unwrap_or(p.0)).collect()
+}
+
+/// The names of the edges of `bodies` picked at `picks`, one a pick: empty for a pick that lies
+/// on no edge with a name that finds it again.
+fn names_at(bodies: &[&ModelBody], picks: &[crate::Position]) -> Vec<String> {
+    let named = |b: &&ModelBody, at: Vec3| {
+        let name = crate::naming::edge_names_at(b, &[at]).pop().filter(|n| !n.is_empty())?;
+        crate::name_lookup::locate_edge(b, &name, at).is_ok_and(|hit| hit.on_point).then_some(name)
+    };
+    picks.iter().map(|p| bodies.iter().find_map(|b| named(b, p.0)).unwrap_or_default()).collect()
+}
+
+/// The names a patch on a loop of edges, or a boundary surface through edges, keeps of the edges
+/// picked for it in `st` (the model before it), so they are found again when a change before it
+/// moves them (#33103; `Feature::edge_names`). A patch: its loop's edges, then the edges with a
+/// continuity of their own. A boundary surface: the edges of its U curves, then of its V curves.
+/// `component` is the feature's. Empty for every other kind, and where no pick has a name.
+pub fn surface_edge_names(doc: &Document, st: &ModelState, component: u64, kind: &FeatureKind) -> Vec<String> {
+    let names = match kind {
+        FeatureKind::Patch { body, edges, continuity, shown_pick, .. } if !edges.is_empty() => {
+            // In the model the picks were made in, as the patch is built ([`from_shown`]).
+            let shown = if *shown_pick { crate::eval::state_in_frame(doc, st, component).ok() } else { None };
+            let st = shown.as_deref().unwrap_or(st);
+            let Ok(first) = body_at(st, body, &crate::plain(edges)) else { return Vec::new() };
+            let on = patch_pick_bodies(st, first);
+            let own: Vec<crate::Position> = continuity.edges.iter().map(|e| e.edge).collect();
+            let mut names = names_at(&on, edges);
+            names.extend(names_at(&on, &own));
+            names
+        }
+        FeatureKind::SurfaceNetwork { u, v, .. } => u
+            .iter()
+            .chain(v)
+            .flat_map(|c| match c.body.as_ref().and_then(|name| st.body(name)) {
+                Some(b) => names_at(&[b], &c.edges),
+                None => vec![String::new(); c.edges.len()],
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
+    if names.iter().all(String::is_empty) { Vec::new() } else { names }
+}
+
 /// A network curve resolved: its label, its source, its continuity and its tangent strength.
 type Resolved = (String, NetSource, kernel::Continuity, f64);
 
 /// The curves of one direction of a network, resolved: each one sketch chain, 3D sketch chain,
 /// edge chain or point, labelled `U1`, `U2`, … (with `dir` "U") for messages, with its
-/// continuity and its tangent strength (1 where none is given).
+/// continuity and its tangent strength (1 where none is given). `first_name` is where the names
+/// of this direction's picked edges begin in the feature's edge names ([`surface_edge_names`]).
 fn network_sources(
     doc: &Document,
     vals: &BTreeMap<String, Value>,
     st: &ModelState,
     f: &Feature,
     list: &[crate::NetworkCurve],
-    dir: &str,
+    (dir, first_name): (&str, usize),
 ) -> Result<Vec<Resolved>> {
     if list.len() > MAX_NETWORK_CURVES {
         return Err(DocError::Invalid(format!("at most {MAX_NETWORK_CURVES} curves each way")));
     }
     let mut out = Vec::with_capacity(list.len());
+    let mut next_name = first_name;
     for (k, c) in list.iter().enumerate() {
+        let names = f.edge_names.get(next_name..).unwrap_or_default();
+        let names = names.get(..c.edges.len().min(names.len())).unwrap_or_default();
+        next_name += c.edges.len();
         let label = format!("{dir}{}", k + 1);
         let given = [c.sketch.is_some() || !c.curves.is_empty(), c.body.is_some() || !c.edges.is_empty(), c.point.is_some()];
         if given.iter().filter(|g| **g).count() != 1 {
@@ -1828,7 +1899,7 @@ fn network_sources(
                 return Err(DocError::Invalid(format!("{label} needs points on the edges of {name}")));
             }
             let b = st.body(name).ok_or_else(|| DocError::Unknown(format!("body `{name}`")))?;
-            NetSource::Edges(b.body.clone(), crate::plain(&c.edges))
+            NetSource::Edges(b.body.clone(), followed(&[b], names, &c.edges))
         } else {
             let sk = c.sketch.ok_or_else(|| DocError::Invalid(format!("{label} needs the sketch its curves are in")))?;
             if c.curves.is_empty() || c.curves.len() > MAX_CHAIN_CURVES {
@@ -2657,7 +2728,16 @@ pub(super) fn loft_section_sketch<'a>(doc: &Document, st: &'a ModelState, sec: &
 }
 
 fn loft_section_chain_error() -> DocError {
-    DocError::Invalid("each loft section must be one chain: one profile without holes, or curves meeting end to end".into())
+    DocError::Invalid("its curves do not form one chain: pick one profile, or curves that meet end to end".into())
+}
+
+/// The refusal `e` of a surface loft's section, saying which one it is: `i`, its place in the
+/// list from 0, shown from 1, and its sketch `ss`.
+pub(super) fn in_loft_section(e: DocError, i: usize, ss: &SolvedSketch) -> DocError {
+    match e {
+        DocError::Invalid(why) => DocError::Invalid(format!("loft section {} (sketch `{}`): {why}", i.saturating_add(1), ss.name)),
+        e => e,
+    }
 }
 
 /// Which pieces of a section's chain come from the same drawn sketch curve as the piece before
@@ -2692,7 +2772,17 @@ pub(super) fn planar_loft_section_in(doc: &Document, raw: &SolvedSketch, compone
         (p, _) => p.as_ref(),
     };
     let mut chains = sheet_chains(&ss, profiles, &sec.curves)?.into_iter();
-    let (Some(chain), None) = (chains.next(), chains.next()) else { return Err(loft_section_chain_error()) };
+    let (Some(chain), None) = (chains.next(), chains.next()) else {
+        // One profile and nothing else is more than one chain only by its holes.
+        if let (Some(sel), true) = (profiles, sec.curves.is_empty())
+            && solidcraft_sketch::merge_regions(&select_profiles(&ss, sel)?).len() == 1
+        {
+            return Err(DocError::Invalid(
+                "its profile has a hole: pick a profile without a hole, or use Loft, which makes a solid and takes profiles with holes".into(),
+            ));
+        }
+        return Err(loft_section_chain_error());
+    };
     Ok((ss, chain))
 }
 
@@ -2747,7 +2837,7 @@ fn loft_blend(
     }
     let mut pieces = Vec::with_capacity(sections.len());
     let mut centres = Vec::with_capacity(sections.len());
-    for sec in sections {
+    for (i, sec) in sections.iter().enumerate() {
         if let Some(name) = sec.body.as_deref() {
             if sec.edges.is_empty() {
                 return Err(DocError::Invalid("a loft section picked from a body needs a chain of its edges".into()));
@@ -2762,14 +2852,15 @@ fn loft_blend(
             // 3D sketch curves are followed through their points, as a boundary surface's u and v
             // curves are.
             if sec.profiles.is_some() {
-                return Err(loft_section_chain_error());
+                return Err(in_loft_section(loft_section_chain_error(), i, raw));
             }
             let mapped = path_in_frame(doc, raw, f.component)?;
-            let path = path_points(&curves_in(mapped.as_ref(), &sec.curves), Vec3::new(f64::NAN, f64::NAN, f64::NAN))?
-                .ok_or_else(loft_section_chain_error)?;
+            let path = path_points(&curves_in(mapped.as_ref(), &sec.curves), Vec3::new(f64::NAN, f64::NAN, f64::NAN))
+                .and_then(|path| path.ok_or_else(loft_section_chain_error))
+                .map_err(|e| in_loft_section(e, i, raw))?;
             kernel::point_path_points(&path)
         } else {
-            let (ss, chain) = planar_loft_section(doc, raw, f, sec)?;
+            let (ss, chain) = planar_loft_section(doc, raw, f, sec).map_err(|e| in_loft_section(e, i, raw))?;
             chain.iter().flat_map(|s| s.polyline(1e-2)).map(|p| ss.plane.to_world(p)).collect()
         };
         centres.push(pts.iter().fold(cad_values::Vec3::ZERO, |a, p| a + *p) * (1.0 / pts.len().max(1) as f64));
@@ -2847,19 +2938,20 @@ fn space_loft_sections(
 ) -> Result<(Vec<kernel::SpaceLoftSection>, Vec<Vec<bool>>)> {
     let mut secs = Vec::with_capacity(sections.len());
     let mut joins = Vec::with_capacity(sections.len());
-    for sec in sections {
+    for (i, sec) in sections.iter().enumerate() {
         let raw = loft_section_sketch(doc, st, sec)?;
         if section_in_space(st, sec) {
             if sec.profiles.is_some() {
-                return Err(loft_section_chain_error());
+                return Err(in_loft_section(loft_section_chain_error(), i, raw));
             }
             let mapped = path_in_frame(doc, raw, f.component)?;
-            let path = path_points(&curves_in(mapped.as_ref(), &sec.curves), Vec3::new(f64::NAN, f64::NAN, f64::NAN))?
-                .ok_or_else(loft_section_chain_error)?;
+            let path = path_points(&curves_in(mapped.as_ref(), &sec.curves), Vec3::new(f64::NAN, f64::NAN, f64::NAN))
+                .and_then(|path| path.ok_or_else(loft_section_chain_error))
+                .map_err(|e| in_loft_section(e, i, raw))?;
             secs.push(kernel::SpaceLoftSection::Space(path));
             joins.push(Vec::new());
         } else {
-            let (ss, chain) = planar_loft_section(doc, raw, f, sec)?;
+            let (ss, chain) = planar_loft_section(doc, raw, f, sec).map_err(|e| in_loft_section(e, i, raw))?;
             joins.push(section_joins(&ss, &chain));
             secs.push(kernel::SpaceLoftSection::Planar { plane: ss.plane, segs: chain });
         }

@@ -341,9 +341,10 @@ impl PickMode {
     }
 }
 
-/// Something selected in the model.
+/// Something selected in the model. It reads through [`Sel`]'s own `Deserialize`, which takes a
+/// sketch point's `sketch` (`remote = "Self"` keeps the derived reading and writing for it).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[serde(tag = "type", rename_all = "snake_case", remote = "Self")]
 pub enum Sel {
     /// An exact placement, including its containing occurrence placements.
     Occurrence {
@@ -384,6 +385,8 @@ pub enum Sel {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         sketch: Option<u64>,
     },
+    /// A sketch point by id: of the active sketch, or of the sketch `<sketch id>:<point id>`
+    /// names. An item read with a `sketch` has it written into its id that way.
     SketchPoint {
         id: String,
     },
@@ -478,6 +481,66 @@ impl Sel {
             Sel::Face { body, .. } | Sel::Edge { body, .. } | Sel::Vertex { body, .. } if !body.is_empty() => Some(body),
             _ => None,
         }
+    }
+
+    /// The sketch and the point's own id a sketch point id `<sketch id>:<point id>` names.
+    pub fn point_sketch(id: &str) -> Option<(u64, &str)> {
+        id.split_once(':').and_then(|(sketch, point)| Some((sketch.parse::<u64>().ok()?, point)))
+    }
+
+    /// A point of the sketch being edited named with that sketch (`<sketch id>:<point id>`), as
+    /// the commands that edit the sketch name its points: by the point's own id. Only a point the
+    /// sketch has: any other keeps the sketch it names, so no other sketch's point stands in.
+    pub(crate) fn in_edited_sketch(self, s: &Session) -> Sel {
+        let has = |sketch: u64, point: &str| {
+            let edited = if s.active_sketch == Some(sketch) {
+                s.doc.sketch(sketch).ok()
+            } else {
+                s.active_sheet_sketch.as_ref().filter(|entry| entry.sketch == sketch).and_then(|entry| {
+                    s.doc.drawings.iter().find(|drawing| drawing.id == entry.drawing)?.sheet_sketch(sketch).map(|record| &record.sketch)
+                })
+            };
+            edited.is_some_and(|sk| sk.point_index(point).is_some())
+        };
+        match self {
+            Sel::SketchPoint { id } => {
+                let own = Sel::point_sketch(&id).filter(|(sketch, point)| has(*sketch, point)).map(|(_, point)| point.to_string());
+                Sel::SketchPoint { id: own.unwrap_or(id) }
+            }
+            other => other,
+        }
+    }
+}
+
+/// A sketch point read with the sketch it is in (`{"type": "sketch_point", "sketch": 62, "id":
+/// "corner1"}`) is that sketch's point: `sketch` goes into its id as `<sketch id>:<point id>`,
+/// which every reader of a sketch point takes as a point of that sketch, so a point of the same
+/// id in another sketch is never taken for it. An id that already names its sketch is kept, one
+/// that names another is refused. Without `sketch` (or with `null`) an item reads as it always did.
+impl<'de> Deserialize<'de> for Sel {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        use serde::de::Error as _;
+        let mut v = Value::deserialize(d)?;
+        if v.get("type").and_then(Value::as_str) == Some("sketch_point") {
+            let sketch = match v.get("sketch") {
+                None | Some(Value::Null) => None,
+                Some(k) => Some(k.as_u64().ok_or_else(|| D::Error::custom("`sketch` must be a sketch id"))?),
+            };
+            if let (Some(sketch), Some(Value::String(id))) = (sketch, v.get_mut("id")) {
+                match Sel::point_sketch(id) {
+                    Some((named, _)) if named == sketch => {}
+                    Some(_) => return Err(D::Error::custom(format!("`sketch` {sketch} and id `{id}` name different sketches"))),
+                    None => *id = format!("{sketch}:{id}"),
+                }
+            }
+        }
+        Sel::deserialize(v).map_err(D::Error::custom)
+    }
+}
+
+impl Serialize for Sel {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        Sel::serialize(self, s)
     }
 }
 
@@ -4542,11 +4605,7 @@ impl Session {
             return None;
         }
         let solved = cmd::joints::place(self);
-        self.joints_placed();
-        let issues = JointIssues::of(&solved);
-        if *self.joint_issues != issues {
-            self.joint_issues = Arc::new(issues);
-        }
+        self.record_joints_placed(&solved);
         Some(solved)
     }
 
@@ -4562,6 +4621,16 @@ impl Session {
     /// every frame of a joint drag runs.
     pub(crate) fn joints_placed(&mut self) {
         self.joints_settled = Some((self.doc.clone(), Arc::downgrade(&self.model.state())));
+    }
+
+    /// Like [`Session::joints_placed`], and also records the solve's errors and conflicts so
+    /// [`Session::joint_issues`] stays in step when [`Session::solve_joints`] skips re-solving.
+    pub(crate) fn record_joints_placed(&mut self, solved: &solidcraft_doc::joints::Solution) {
+        self.joints_placed();
+        let issues = JointIssues::of(solved);
+        if *self.joint_issues != issues {
+            self.joint_issues = Arc::new(issues);
+        }
     }
 
     /// [`Session::refresh`] after the design changed from `previous`; a change that only renamed
@@ -5461,6 +5530,97 @@ impl Session {
         self.settle_value_edit_as(solved_before, Unsolvable::Refuse)
     }
 
+    /// Pre-check active sketches that do not depend on upstream 3D geometry or driven dimensions
+    /// so a conflicting or collapsed value edit is refused before rebuilding downstream 3D features.
+    /// Stops at the first non-self-contained sketch with value inputs so error order matches a full refresh.
+    fn refuse_conflicting_sketches_before_refresh(
+        &self,
+        solved_before: &SketchValues,
+        solved_geometry: &std::collections::BTreeMap<u64, solidcraft_sketch::Sketch>,
+    ) -> Result<()> {
+        if solved_before.is_empty() {
+            return Ok(());
+        }
+        let marker = self.doc.marker.unwrap_or(self.doc.features.len()).min(self.doc.features.len());
+        let driven_affected = driven_affected_params(&self.doc);
+        let mut vals: Option<std::collections::BTreeMap<String, solidcraft_doc::expr::Value>> = None;
+        for f in self.doc.features.iter().take(marker) {
+            if f.suppressed {
+                continue;
+            }
+            let solidcraft_doc::FeatureKind::Sketch { plane, sketch } = &f.kind else {
+                continue;
+            };
+            let Some(before) = solved_before.get(&f.id) else {
+                continue;
+            };
+            if !sketch_has_value_inputs(sketch) {
+                continue;
+            }
+            let self_contained = plane_is_self_contained(plane)
+                && sketch.links.is_empty()
+                && sketch.wires.is_empty()
+                && sketch.wire_constraints.is_empty()
+                && !sketch.constraints.iter().any(|c| matches!(c.kind, solidcraft_sketch::ConstraintKind::Pierce { .. }))
+                && (driven_affected.is_empty() || (sketch.equations.is_empty() && !sketch_touches_params(f, sketch, &driven_affected)));
+            if !self_contained {
+                break;
+            }
+            let vals = vals.get_or_insert_with(|| self.doc.evaluation_values());
+            let has_offsets = !sketch.offsets.is_empty() || !sketch.freeform_offsets.is_empty() || !sketch.freeform_chain_offsets.is_empty();
+            let Ok(resolved_plane) = self.doc.resolve_plane_in(vals, plane, 0, f.component, None) else {
+                if has_offsets {
+                    break;
+                }
+                continue;
+            };
+            let mut trial = sketch.clone();
+            let applied = self.doc.apply_dimension_values(vals, &mut trial);
+            if own_values(&trial) == *before {
+                continue;
+            }
+            if let Err(e) = applied {
+                if has_offsets {
+                    let msg = e.to_string();
+                    if msg.contains("offset dimension") {
+                        return Err(EngineError::Other(format!("sketch `{}`: {msg}; the values were not changed", f.name)));
+                    }
+                }
+                continue;
+            }
+            let mut sk = sketch.clone();
+            sk.frame = solidcraft_sketch::SketchFrame(Some(resolved_plane));
+            if sk.refresh_offsets().is_err() {
+                if has_offsets {
+                    break;
+                }
+                continue;
+            }
+            let stored = sk.driving_values();
+            let report = match self.doc.solve_sketch(vals, &mut sk, &stored, Some(sketch)) {
+                Ok(report) => report,
+                Err(e) => {
+                    if has_offsets {
+                        return Err(EngineError::Other(format!("sketch `{}`: {e}; the values were not changed", f.name)));
+                    }
+                    continue;
+                }
+            };
+            if sk.validate_periodic_splines().is_err() || own_values(&sk) == *before {
+                continue;
+            }
+            if !report.keeps_orientation() {
+                return Err(sketch_conflict_error(&f.name, before, &sk, &report));
+            }
+            if let Some(before_sketch) = solved_geometry.get(&f.id)
+                && let Some(why) = cmd::collapse_reason(before_sketch, &sk)
+            {
+                return Err(EngineError::Other(format!("sketch `{}`: {why}; the values were not changed", f.name)));
+            }
+        }
+        Ok(())
+    }
+
     /// [`Session::settle_value_edit_with_joints`], with `unsolvable` saying what to do with a
     /// sketch whose constraints the new values make conflict.
     pub(crate) fn settle_value_edit_as(
@@ -5513,6 +5673,9 @@ impl Session {
             if let Some(after) = after {
                 follow_thin_copies(&mut self.doc_mut().features, id, &before, &after);
             }
+        }
+        if unsolvable == Unsolvable::Refuse {
+            self.refuse_conflicting_sketches_before_refresh(solved_before, &solved_geometry)?;
         }
         self.sketch_finish_pending = false;
         let token_current = self.design_token_is_current();
@@ -5592,22 +5755,7 @@ impl Session {
                 // The solve names the constraints it gave up on, which may take in ones the
                 // conflict does not need: the dimensions the value changed, with the constraints
                 // they conflict with (as a refused edit names them), when that set can be found.
-                let mut report = k.report.clone();
-                let now = own_values(&k.sketch);
-                let changed: Vec<String> = k
-                    .sketch
-                    .constraints
-                    .iter()
-                    .filter(|c| now.get(&c.id).is_some_and(|v| before.get(&c.id) != Some(v)))
-                    .map(|c| c.id.clone())
-                    .collect();
-                let probed = if changed.is_empty() { Vec::new() } else { cmd::conflict_probe(&k.sketch, &changed) };
-                if !probed.is_empty() && report.folded.is_empty() {
-                    report.failing =
-                        k.sketch.constraints.iter().filter(|c| changed.contains(&c.id) || probed.contains(&c.id)).map(|c| c.id.clone()).collect();
-                }
-                let why = report.failure(|f| format!("its constraints would conflict ({f})"));
-                return Err(EngineError::Other(format!("sketch `{}`: {why}; the values were not changed", r.name)));
+                return Err(sketch_conflict_error(&r.name, before, &k.sketch, &k.report));
             }
             if let Some(w) = k.report.wires.as_ref().filter(|w| !w.ok && wires_held.contains(&r.id)) {
                 let why = w.failure(|f| format!("its 3D constraints would conflict ({f})"));
@@ -8511,6 +8659,82 @@ fn own_values(sk: &solidcraft_sketch::Sketch) -> std::collections::BTreeMap<Stri
         }
     }
     values
+}
+
+/// Format the refusal error for a sketch whose own parameter values make its constraints conflict.
+fn sketch_conflict_error(
+    name: &str,
+    before: &std::collections::BTreeMap<String, f64>,
+    sketch: &solidcraft_sketch::Sketch,
+    report: &solidcraft_sketch::SolveReport,
+) -> EngineError {
+    let mut report = report.clone();
+    let now = own_values(sketch);
+    let changed: Vec<String> =
+        sketch.constraints.iter().filter(|c| now.get(&c.id).is_some_and(|v| before.get(&c.id) != Some(v))).map(|c| c.id.clone()).collect();
+    let probed = if changed.is_empty() { Vec::new() } else { cmd::conflict_probe(sketch, &changed) };
+    if !probed.is_empty() && report.folded.is_empty() {
+        report.failing = sketch.constraints.iter().filter(|c| changed.contains(&c.id) || probed.contains(&c.id)).map(|c| c.id.clone()).collect();
+    }
+    let why = report.failure(|f| format!("its constraints would conflict ({f})"));
+    EngineError::Other(format!("sketch `{name}`: {why}; the values were not changed"))
+}
+
+/// Whether `plane` resolves from origin/datum planes and expressions alone, without upstream bodies.
+fn plane_is_self_contained(plane: &solidcraft_doc::PlaneRef) -> bool {
+    use solidcraft_doc::PlaneRef;
+    match plane {
+        PlaneRef::Origin { .. } | PlaneRef::Custom { .. } | PlaneRef::Datum { .. } | PlaneRef::Placed { .. } => true,
+        PlaneRef::AtAngle { line: Some(_), .. } | PlaneRef::AtAngle { pivot: Some(_), .. } => false,
+        PlaneRef::Offset { base, .. } | PlaneRef::AtAngle { base, .. } | PlaneRef::Flipped { base, .. } => plane_is_self_contained(base),
+        _ => false,
+    }
+}
+
+/// Whether `sketch` has any value-driven input that `settle_value_edit_as` inspects.
+fn sketch_has_value_inputs(sketch: &solidcraft_sketch::Sketch) -> bool {
+    sketch.constraints.iter().any(|c| c.param.is_some() && !c.driven) || !sketch.wire_constraints.is_empty() || !sketch.patterns.is_empty()
+}
+
+/// Parameter names that are driven sketch dimensions or transitively depend on one.
+fn driven_affected_params(doc: &solidcraft_doc::Document) -> std::collections::HashSet<String> {
+    if !doc.has_driven_params() {
+        return std::collections::HashSet::new();
+    }
+    let mut affected: std::collections::HashSet<String> = doc.driven_params().into_iter().map(|d| d.name).collect();
+    let defs = doc.param_defs();
+    let mut readers: std::collections::HashMap<String, Vec<&str>> = std::collections::HashMap::new();
+    for def in &defs {
+        for r in solidcraft_doc::expr::references(&def.expr) {
+            readers.entry(r).or_default().push(&def.name);
+        }
+    }
+    let mut pending: Vec<String> = affected.iter().cloned().collect();
+    while let Some(changed) = pending.pop() {
+        for reader in readers.get(&changed).into_iter().flatten() {
+            if affected.insert((*reader).to_string()) {
+                pending.push((*reader).to_string());
+            }
+        }
+    }
+    affected
+}
+
+/// Whether a sketch feature or its plane references any parameter in `names`.
+fn sketch_touches_params(f: &solidcraft_doc::Feature, sketch: &solidcraft_sketch::Sketch, names: &std::collections::HashSet<String>) -> bool {
+    if sketch.dimension_params().into_iter().any(|p| names.contains(p)) {
+        return true;
+    }
+    if f.kind.expressions().into_iter().flat_map(solidcraft_doc::expr::references).any(|r| names.contains(&r)) {
+        return true;
+    }
+    sketch
+        .points
+        .iter()
+        .filter_map(|p| p.exprs.as_deref())
+        .flat_map(|e| e.x.iter().chain(&e.y))
+        .flat_map(|e| solidcraft_doc::expr::references(e))
+        .any(|r| names.contains(&r))
 }
 
 /// Whether a saved file is the current design or one of its linked components.

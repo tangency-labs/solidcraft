@@ -399,16 +399,39 @@ fn revolved<T>(
         // The profile must lie on one side of the axis, once its corners are on it.
         let (mut neg, mut pos) = (false, false);
         let mut far = (0.0, r.centroid());
+        // The farthest of these points on either side, to name one in the refusal.
+        let (mut low, mut high) = ((0.0, axis_origin), (0.0, axis_origin));
+        let across = |p: Vec2| d.cross(p - axis_origin);
         for p in given.outer.lp.polyline(1e-3) {
-            let s = d.cross(p - axis_origin);
+            let s = across(p);
             neg |= s < -1e-7;
             pos |= s > 1e-7;
             if s.abs() > far.0 {
                 far = (s.abs(), p);
             }
+            if s < low.0 {
+                low = (s, p);
+            }
+            if s > high.0 {
+                high = (s, p);
+            }
         }
         if neg && pos {
-            return Err(KernelError::Invalid("the profile crosses the revolve axis".into()));
+            // How far the outline itself reaches on either side: the points above fall short of a
+            // curve's farthest. The kernel measures from the plane's origin, `across` from the axis.
+            let outline = Region2 { outer: given.outer.lp.clone(), holes: vec![] };
+            let reach = solidcore_ops::prism::region_extent_along(&outline, Vec2::new(-d.y, d.x), 1e-9)
+                .map(|(lo, hi)| (lo + across(Vec2::ZERO), hi + across(Vec2::ZERO)))
+                .filter(|(lo, hi)| lo.is_finite() && hi.is_finite() && *lo < 0.0 && *hi > 0.0);
+            return Err(match reach {
+                // The side it reaches less far on is the part past the axis: moving the profile
+                // that far is the least that clears the axis.
+                Some((lo, hi)) => {
+                    let (past, near) = if -lo <= hi { (-lo, low.1) } else { (hi, high.1) };
+                    KernelError::ProfileCrossesAxis { past, near: [near.x, near.y] }
+                }
+                None => KernelError::Invalid("the profile crosses the revolve axis".into()),
+            });
         }
         // The side of the axis the profile is on: its point farthest from the axis, once its
         // corners are on it (the centroid of a sliver can lie on the other side).

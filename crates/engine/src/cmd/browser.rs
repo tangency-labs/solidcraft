@@ -199,7 +199,7 @@ pub static COMMANDS: &[CommandSpec] = &[
          or features?: [feature id or name] (the bodies they made; path?: [occurrence ids] for only that placement's); \
          or folder?: bodies|sketches|construction|origin|joints|all (all of it; showing also shows its browser folders and groups, and `all` takes in the occurrence hides too); \
          or tree_folders?: [browser folder or group key: c0/bodies, o:4/sketches, o:4/origin, c0/g7, c0/joints, c0/canvases, c0/point_clouds, c0/annotations, or one kind in it: c0/annotations/dimensions|frames|datums|notes|welds, or one weld's symbol: c0/annotations/welds/<weld id>] (the folder or group itself: its items keep their own state; component origin items use o:4/origin/XY etc. in items), \
-         contents?: bool (with tree_folders of groups, Bodies folders or Sketches folders only, such as c0/g7, c0/bodies or o:4/sketches: also the groups inside them and every item in them, in one step); \
+         contents?: bool (with tree_folders of groups, Bodies folders, Sketches folders or the Canvases folder only, such as c0/g7, c0/bodies, o:4/sketches or c0/canvases: also the groups inside them and every item in them, in one step); \
          or paths?: [[occurrence ids]] (exact placements and descendants), isolate?: bool (with paths or items of bodies, and visible:true: everything else is hidden, other placements as placements); \
          or unisolate?: bool (with visible:true and no target: put back what the isolates since the last unisolate hid, or with none in effect show every body and placement, as folder:bodies does; sketches, construction items and joints stay as they are). \
          A sketch a feature uses is not drawn: the sketch of solid.extrude, solid.revolve, solid.cell_grid, solid.living_hinge, sheet.tab or sheet.bead, \
@@ -208,7 +208,7 @@ pub static COMMANDS: &[CommandSpec] = &[
          Otherwise the sketch just before the history marker is drawn anyway, unless it was hidden with items. \
          Showing a used sketch with items keeps it drawn until it is hidden. \
          Saved with the design and undone like any other change (the camera is not). \
-         → changed: how many hide or show settings really changed (a body, placement, sketch, construction or origin item, joint, joint origin, folder or group already as asked is not counted; not given by an isolate); hidden_by_folder?: [{body, folder}] (bodies asked to show that a hidden browser folder or group still hides; show it with tree_folders)",
+         → changed: how many hide or show settings really changed (a body, placement, sketch, construction or origin item, joint, joint origin, canvas, folder or group already as asked is not counted; not given by an isolate); hidden_by_folder?: [{body, folder}] (bodies asked to show that a hidden browser folder or group still hides; show it with tree_folders)",
     ),
     CommandSpec::new("browser.opacity", "Opacity", crate::checked!("browser.opacity", opacity))
         .icon("style_translucent")
@@ -695,6 +695,8 @@ enum Shown {
     Occurrence(Vec<u64>),
     /// The triad of a named joint origin.
     JointOrigin(String),
+    /// A canvas, by id: its eye is kept in the design, not in `Visibility`.
+    Canvas(ObjectId),
 }
 
 /// One key of `items`: a number is a feature id, as the Browser sends a sketch's eye; text is a
@@ -1372,7 +1374,7 @@ fn visibility(s: &mut Session, p: &Value) -> Result<Value> {
         Some(_) => return Err(bad(cmd, "`contents` must be true or false")),
     };
     if contents && p.get("tree_folders").is_none() {
-        return Err(bad(cmd, "`contents` goes with `tree_folders` of groups, Bodies folders or Sketches folders"));
+        return Err(bad(cmd, "`contents` goes with `tree_folders` of groups, Bodies folders, Sketches folders or the Canvases folder"));
     }
     if bool_(p, "unisolate").unwrap_or(false) {
         return unisolate(s, p, visible);
@@ -1429,7 +1431,8 @@ fn visibility(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
         set_items_visible(s, &items, visible);
-        let changed = Some(before.changed(&s.visibility));
+        let canvases = set_canvases_visible(s, &items, visible);
+        let changed = Some(before.changed(&s.visibility) + canvases);
         s.refresh_display();
         // A group around the shown one can still be hidden.
         let hidden_by_folder = if visible { still_hidden_by_folder(s, &items) } else { Vec::new() };
@@ -1714,7 +1717,8 @@ fn set_items_visible(s: &mut Session, items: &[Shown], visible: bool) {
                     }
                 }
             }
-            Shown::Body(_) | Shown::JointOrigin(_) => {}
+            // Bodies and joint origins are set above, canvases by `set_canvases_visible`.
+            Shown::Body(_) | Shown::JointOrigin(_) | Shown::Canvas(_) => {}
             Shown::Origin(n) => {
                 if visible {
                     v.hidden_origin.retain(|x| x != n);
@@ -1740,6 +1744,19 @@ fn set_items_visible(s: &mut Session, items: &[Shown], visible: bool) {
     }
 }
 
+/// Set each canvas among `items` to `visible`, a locked one too, and return how many changed. The
+/// design is touched only when one does, so a redundant call leaves no undo step.
+fn set_canvases_visible(s: &mut Session, items: &[Shown], visible: bool) -> usize {
+    let ids: HashSet<ObjectId> = items.iter().filter_map(|it| if let Shown::Canvas(id) = it { Some(*id) } else { None }).collect();
+    let changed = s.doc.canvases.iter().filter(|c| c.visible != visible && ids.contains(&c.id)).count();
+    if changed > 0 {
+        for c in s.doc_mut().canvases.iter_mut().filter(|c| ids.contains(&c.id)) {
+            c.visible = visible;
+        }
+    }
+    changed
+}
+
 /// The bodies among `items`, just shown, that a hidden folder or group still keeps out of the view.
 /// A folder keeps its own state, so a body shown in a hidden one is still not drawn (#31170).
 fn still_hidden_by_folder(s: &Session, items: &[Shown]) -> Vec<HiddenByFolder> {
@@ -1754,8 +1771,9 @@ fn still_hidden_by_folder(s: &Session, items: &[Shown]) -> Vec<HiddenByFolder> {
 
 /// `contents` (#26012): the group keys given, each followed by the keys of the groups inside it, and
 /// the items in all of them. A Bodies (#29120) or Sketches (#29117) folder's key stands for the
-/// folder, its groups and its component's bodies (placed names in `o:<ids>`) or sketches. Any other
-/// key is refused. An item the group still lists but the design no longer has is left out.
+/// folder, its groups and its component's bodies (placed names in `o:<ids>`) or sketches; the
+/// Canvases folder's key (#29121) for the folder and the design's canvases. Any other key is
+/// refused. An item the group still lists but the design no longer has is left out.
 fn group_contents(s: &Session, keys: &[String], cmd: &str) -> Result<(Vec<String>, Vec<Shown>)> {
     let world = s.world_state()?;
     let state = s.model.state();
@@ -1832,6 +1850,20 @@ fn group_contents(s: &Session, keys: &[String], cmd: &str) -> Result<(Vec<String
             }
             continue;
         }
+        // The Canvases folder (#29121): the folder and every canvas. Only the design has one, and it
+        // has no groups.
+        if let Some(scope) = key.strip_suffix("/canvases") {
+            if scope != "c0" {
+                return Err(bad(cmd, format!("`{key}` is not a Canvases folder the Browser lists")));
+            }
+            if seen.insert(key.clone()) {
+                groups.push(key.clone());
+                for c in &s.doc.canvases {
+                    push_item(Shown::Canvas(c.id));
+                }
+            }
+            continue;
+        }
         let group = key
             .rsplit_once('/')
             .and_then(|(scope, last)| Some((scope, ObjectId::numbered(last.strip_prefix('g')?.parse::<u64>().ok()?))))
@@ -1840,7 +1872,7 @@ fn group_contents(s: &Session, keys: &[String], cmd: &str) -> Result<(Vec<String
             return Err(bad(
                 cmd,
                 format!(
-                    "`contents` takes the keys of existing groups, such as `c0/g7`, or of Bodies or Sketches folders, such as `c0/bodies` or `c0/sketches`; `{key}` is not one"
+                    "`contents` takes the keys of existing groups, such as `c0/g7`, or of Bodies, Sketches or Canvases folders, such as `c0/bodies`, `c0/sketches` or `c0/canvases`; `{key}` is not one"
                 ),
             ));
         };
@@ -2754,7 +2786,7 @@ pub(crate) fn frame_camera_form(c: &Value) -> std::result::Result<(solidcraft_vi
     solidcraft_viewport::stated_frame(c)?;
     let cam: solidcraft_viewport::Camera = serde_json::from_value(c.clone()).map_err(|e| format!("bad camera: {e}"))?;
     if !cam.is_valid() {
-        return Err("the camera must be finite with a positive distance".into());
+        return Err(camera_problem(&cam).into());
     }
     Ok((cam, has_frame(c)))
 }
@@ -2794,9 +2826,19 @@ pub(crate) fn applied_camera_form(c: &Value) -> std::result::Result<solidcraft_v
     }
     let cam = solidcraft_viewport::Camera { roll: roll.clamp(-std::f64::consts::PI, std::f64::consts::PI), ..camera_of(&v) };
     if !usable_camera(&cam) {
-        return Err("the camera must be finite with a positive distance".into());
+        return Err(camera_problem(&cam).into());
     }
     Ok(cam)
+}
+
+/// Why a camera that is not [`usable_camera`] is refused: its field of view when the camera would be
+/// usable at 0 (orthographic), else the numbers or the distance.
+pub(crate) fn camera_problem(cam: &solidcraft_viewport::Camera) -> &'static str {
+    if (solidcraft_viewport::Camera { fov: 0.0, ..*cam }).is_valid() {
+        "camera `fov` must be a number from 0 up to, but not including, π radians (0 is orthographic)"
+    } else {
+        "the camera must be finite with a positive distance"
+    }
 }
 
 /// A camera the viewport can be put at: finite, with a positive distance and a field of view of
@@ -2989,7 +3031,7 @@ fn view_apply(s: &mut Session, p: &Value) -> Result<Value> {
         },
     };
     if !usable_camera(&cam) {
-        return Err(bad(cmd, "the camera must be finite with a positive distance"));
+        return Err(bad(cmd, camera_problem(&cam)));
     }
     s.camera = Some(cam);
     reply(cmd, CameraReply { camera: cam, param_warnings: Vec::new() })
@@ -4378,8 +4420,10 @@ fn redefine_in_place(s: &mut Session, id: u64, p: &Value, cmd: &str) -> Result<R
             sketch.break_link(&link)?;
         }
     }
-    if let Some(FeatureKind::Sketch { plane: slot, .. }) = trial.doc_mut().feature_mut(id).map(|feature| &mut feature.kind) {
+    if let Some(FeatureKind::Sketch { plane: slot, sketch }) = trial.doc_mut().feature_mut(id).map(|feature| &mut feature.kind) {
         *slot = plane;
+        // Somebody has picked this plane: a sketch started by 3D Sketch now draws on it.
+        sketch.view.no_plane_chosen = false;
     }
     // An offset is an input of the sketch, named as when the sketch is made at one.
     trial.doc_mut().name_feature_inputs(id);
@@ -5026,6 +5070,31 @@ mod tests {
         assert!(!s.body_visible("Stud"));
     }
 
+    /// The first edit after an undo raises the design's id counter past every id the session gave
+    /// out, so the rename it makes is no longer the only difference from the design before it.
+    /// What follows a body through a rename (hidden, see-through, locked) must still find it.
+    #[test]
+    fn the_first_body_rename_after_an_undo_keeps_the_body_hidden_and_see_through() {
+        let after_undo = || {
+            let mut s = Session::default();
+            two_boxes(&mut s);
+            run(&mut s, "browser.visibility", json!({"items": ["A"], "visible": false}));
+            run(&mut s, "browser.opacity", json!({"percent": 40, "bodies": ["B"]}));
+            s.visibility.locked_bodies.push("B".into());
+            run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [20, 0, 0], "body_name": "C"}));
+            run(&mut s, "edit.undo", json!({}));
+            s
+        };
+        let mut s = after_undo();
+        run(&mut s, "body.rename", json!({"body": "A", "name": "Z"}));
+        assert_eq!(s.visibility.hidden_bodies, ["Z"]);
+        assert!(!s.body_visible("Z"), "the renamed body is still hidden");
+        let mut s = after_undo();
+        run(&mut s, "body.rename", json!({"body": "B", "name": "Y"}));
+        assert_eq!(s.display_opacity("Y"), 0.4, "the renamed body is still see-through");
+        assert_eq!(s.visibility.locked_bodies, ["Y"], "and still locked");
+    }
+
     /// Two 5 mm boxes, `A` and `B`, as the #9737 repro script makes them.
     /// A body's hide and see-through go with it when it is deleted: the next body, which takes
     /// its name, starts shown and opaque. Undo brings them back with the body.
@@ -5081,6 +5150,30 @@ mod tests {
                 _ => run(&mut s, command, json!({"feature": "Old"})),
             };
             assert!(s.visibility.hidden_bodies.is_empty(), "{command} suppressed={suppressed}: {:?}", s.visibility.hidden_bodies);
+        }
+    }
+
+    /// The same in a part's other placements for a body whose feature is suppressed at the delete:
+    /// no placement shows the body then, and its name in each is still forgotten. Undo gives the
+    /// hide back.
+    #[test]
+    fn a_delete_forgets_the_hide_of_a_suppressed_body_in_every_placement() {
+        for command in ["timeline.delete", "component.delete"] {
+            let mut s = Session::default();
+            let component = run(&mut s, "component.create", json!({"name": "K"}))["component"].clone();
+            run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "name": "Old", "body_name": "Lid"}));
+            run(&mut s, "component.activate", json!({"component": 0}));
+            run(&mut s, "occurrence.copy", json!({"component": "K", "translate": [20, 0, 0]}));
+            run(&mut s, "browser.visibility", json!({"items": ["Lid (K:2)"], "visible": false}));
+            run(&mut s, "timeline.suppress", json!({"feature": "Old"}));
+            assert_eq!(s.visibility.hidden_bodies, ["Lid (K:2)"], "{command}: a suppressed body keeps its hide");
+            match command {
+                "component.delete" => run(&mut s, command, json!({"component": component})),
+                _ => run(&mut s, command, json!({"feature": "Old"})),
+            };
+            assert!(s.visibility.hidden_bodies.is_empty(), "{command}: {:?}", s.visibility.hidden_bodies);
+            run(&mut s, "edit.undo", json!({}));
+            assert_eq!(s.visibility.hidden_bodies, ["Lid (K:2)"], "{command}: undo gives the hide back");
         }
     }
 
@@ -7895,6 +7988,59 @@ mod tests {
             assert!(s.execute("browser.visibility", &p).is_err(), "{p}");
         }
         assert_eq!(s.visibility, before);
+    }
+
+    /// `contents` of the Canvases folder (#29121): the folder and every canvas in it, a locked one
+    /// too, in one undo step. Only the design has this folder, so a placement's key is refused.
+    #[test]
+    fn the_canvases_folders_contents_show_and_hide_together_in_one_step() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "A"}));
+        let placed = run(&mut s, "component.create", json!({"name": "K"}))["occurrence"].as_u64().unwrap();
+        run(&mut s, "component.activate", json!({"component": 0}));
+        let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        png.extend(40u32.to_be_bytes());
+        png.extend(20u32.to_be_bytes());
+        png.extend([8, 6, 0, 0, 0, 0, 0, 0, 0]);
+        let path = crate::tests::image_file(&png);
+        for name in ["Front", "Side", "Top"] {
+            run(&mut s, "canvas.insert", json!({"path": path.clone(), "plane": "XY", "width": 80, "name": name}));
+        }
+        run(&mut s, "canvas.edit", json!({"canvas": "Top", "locked": true}));
+        // A mixed state: Side hidden itself, and the folder hidden over all three.
+        run(&mut s, "canvas.edit", json!({"canvas": "Side", "visible": false}));
+        run(&mut s, "browser.visibility", json!({"tree_folders": ["c0/canvases"], "visible": false}));
+        run(&mut s, "browser.visibility", json!({"items": ["A"], "visible": false}));
+        let shown = |s: &Session| s.doc.canvases.iter().map(|c| c.visible).collect::<Vec<_>>();
+        let contents = |visible: bool| json!({"tree_folders": ["c0/canvases"], "contents": true, "visible": visible});
+
+        let undo = s.undo.len();
+        let r = s.execute("browser.visibility", &contents(true));
+        assert!(r.is_ok(), "the Canvases folder takes `contents`: {r:?}");
+        assert_eq!(r.unwrap()["changed"], 2, "the folder and Side; Front and Top had their eyes on already");
+        assert_eq!((shown(&s), s.folder_hidden("c0/canvases")), (vec![true, true, true], false));
+        assert_eq!(s.undo.len(), undo + 1, "one undo step");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!((shown(&s), s.folder_hidden("c0/canvases")), (vec![true, false, true], true), "one undo puts the mixed state back");
+
+        run(&mut s, "browser.visibility", contents(true));
+        let undo = s.undo.len();
+        let r = run(&mut s, "browser.visibility", contents(false));
+        assert_eq!(r["changed"], 4, "the folder and three canvases, the locked one too: {r}");
+        assert_eq!((shown(&s), s.folder_hidden("c0/canvases")), (vec![false, false, false], true));
+        assert_eq!(s.visibility.hidden_bodies, ["A"], "bodies keep their state");
+        assert_eq!(s.undo.len(), undo + 1, "one undo step");
+        // Asked for again, nothing changes and there is no undo step.
+        let r = run(&mut s, "browser.visibility", contents(false));
+        assert_eq!((r["changed"].clone(), s.undo.len()), (json!(0), undo + 1));
+
+        // A Canvases folder the Browser does not list is refused, and nothing changes.
+        let before = s.visibility.clone();
+        for key in [format!("o:{placed}/canvases"), "o:999999/canvases".to_string()] {
+            let p = json!({"tree_folders": ["c0/canvases", key], "contents": true, "visible": true});
+            assert!(s.execute("browser.visibility", &p).is_err(), "{p}");
+        }
+        assert_eq!((shown(&s), &s.visibility), (vec![false, false, false], &before));
     }
 
     /// In a placed copy of a component (`o:<ids>`), a group's or Bodies folder's contents are that
