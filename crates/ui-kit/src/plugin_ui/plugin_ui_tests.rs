@@ -93,7 +93,7 @@ fn generated_plugin_ui_files_are_current() {
 #[test]
 fn a_tree_outside_the_kit_is_refused_by_name() {
     assert_eq!(check(&kit_panel(), &declared), Ok(()));
-    assert_eq!(check(&legacy::upgrade(&v2_panel(), "plugin-panel:drill:main").unwrap(), &declared), Ok(()));
+    assert_eq!(checked(&v2_panel(), 2, "plugin-panel:drill:main", &declared).map(drop), Ok(()));
     let refused = |tree: Value| check(&tree, &declared).unwrap_err();
     assert_eq!(refused(json!({"control": "webview", "id": "a"})), Refusal::UnknownControl { control: "webview".into() });
     assert_eq!(
@@ -410,44 +410,127 @@ fn a_picture_is_drawn_when_the_host_has_it() {
 }
 
 /// What version 2 refused is still refused, by the same name, after the rewrite.
+/// What version 2 says of `node`, in its own words; empty when it takes it.
+fn version_2_says(node: &Value) -> String {
+    let entry = |name: &str| V2_ENTRIES.contains(&name);
+    let alone = checked(node, 2, "plugin-panel:x:y", &entry).map(drop);
+    // The panel says and draws the same, and a refused one draws no handle at all.
+    let ctx = context();
+    let mut result = None;
+    solidcraft_ui_registry::clear_handles();
+    frame(&ctx, Vec::new(), |ui| result = Some(draw(ui, node, 2, &host("plugin-panel:x:y", &data), &entry).map(drop)));
+    assert_eq!(result, Some(alone.clone()), "{node}");
+    assert!(alone.is_ok() || solidcraft_ui_registry::rects("plugin-panel:x:y:").is_empty(), "{node}");
+    alone.map_or_else(|refusal| refusal.to_string(), |()| String::new())
+}
+
+/// The kit's text styles by the names a version 3 node gives them.
+fn text_styles() -> Vec<String> {
+    let schema = to_json(&schemars::schema_for!(crate::Text<'static>));
+    let mut names = Vec::new();
+    for style in schema["oneOf"].as_array().unwrap() {
+        names.extend(style["enum"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned));
+        names.extend(style["properties"].as_object().into_iter().flatten().map(|(name, _)| name.clone()));
+    }
+    names
+}
+
+/// Version 2 takes what it took and refuses what it refused, in the same words: nothing the kit has
+/// gained since is open to it.
 #[test]
 fn a_version_2_tree_outside_its_vocabulary_is_still_refused() {
-    let entry = |name: &str| V2_ENTRIES.contains(&name);
-    let checked = |tree: Value| check(&legacy::upgrade(&tree, "plugin-panel:x:y")?, &entry);
-    assert_eq!(checked(v2_manifest_tree()), Ok(()));
-    // `text`, `image` and the like are kit controls, but not version 2's.
-    for control in ["webview", "text", "image", "row", "section", "text_area"] {
+    let took: [(Value, &[&str]); 6] = [
+        (json!({"control": "column", "id": "a"}), &[]),
+        (json!({"control": "line", "id": "a"}), &[]),
+        (json!({"control": "label", "id": "a", "text": "x"}), &["text", "role"]),
+        (json!({"control": "button", "id": "a", "label": "x"}), &["label", "tone", "enabled", "on_press"]),
+        (json!({"control": "checkbox", "id": "a", "label": "x"}), &["label", "value", "on_change"]),
+        (json!({"control": "slider", "id": "a", "label": "x"}), &["label", "value", "min", "max", "step", "on_change"]),
+    ];
+    assert_eq!(version_2_says(&v2_manifest_tree()), "");
+
+    // Every control of the kit that is not one of the six, and names nobody has.
+    let old: Vec<&str> = took.iter().filter_map(|(node, _)| node["control"].as_str()).collect();
+    let newer: Vec<&str> = KIT.iter().map(|export| export.name).filter(|name| !old.contains(name)).chain(["webview", "dialog"]).collect();
+    assert!(newer.contains(&"text") && newer.contains(&"image"), "{newer:?}");
+    for control in newer {
         let tree = json!({"control": "column", "id": "c", "children": [{"control": control, "id": "a"}]});
-        assert_eq!(checked(tree), Err(Refusal::UnknownControl { control: control.into() }));
+        assert_eq!(version_2_says(&tree), format!("ui.unknown-control: `{control}`"));
     }
-    assert_eq!(
-        checked(json!({"control": "button", "id": "a", "label": "Go", "color": "red"})),
-        Err(Refusal::UnknownProp { control: "button".into(), prop: "color".into() })
-    );
-    assert_eq!(checked(json!({"control": "button", "id": "a"})), Err(Refusal::MissingProp { control: "button".into(), prop: "label".into() }));
-    assert_eq!(
-        checked(json!({"control": "button", "id": "a", "label": "Go", "on_press": "format-disk"})),
-        Err(Refusal::UnknownEntry { id: "a".into(), entry: "on_press=format-disk".into() })
-    );
-    assert_eq!(
-        checked(json!({"control": "button", "id": "a", "label": "Go", "children": []})),
-        Err(Refusal::NoChildren { control: "button".into() })
-    );
+
+    // Every prop the kit or another version 2 control has, on each control that did not take it.
+    let of_kit = KIT.iter().flat_map(|export| export.params).filter(|param| !matches!(param.kind, Kind::Id | Kind::Children)).map(|param| param.name);
+    let of_old = took.iter().flat_map(|(_, props)| props.iter().copied());
+    let props: std::collections::BTreeSet<&str> = of_kit.chain(of_old).chain(["on_hover", "color"]).collect();
+    assert!(props.contains("style") && props.contains("options") && props.contains("range"), "{props:?}");
+    for (node, own) in &took {
+        assert_eq!(version_2_says(node), "", "{node}");
+        let name = node["control"].as_str().unwrap();
+        for prop in props.iter().filter(|prop| !own.contains(prop)) {
+            for value in [json!("go"), json!({"error": "x"}), Value::Null] {
+                let mut with = node.clone();
+                with[*prop] = value;
+                assert_eq!(version_2_says(&with), format!("ui.unknown-prop: `{name}` has no `{prop}`"), "{with}");
+            }
+        }
+    }
+
+    // Every text style of the kit is a role version 2 didn't have, but for its three.
+    let styles = text_styles();
+    assert!(styles.iter().any(|style| style == "error") && styles.iter().any(|style| style == "success_report"), "{styles:?}");
+    for role in styles.iter().map(String::as_str).chain(["zzz", "", "Heading"]) {
+        let said = version_2_says(&json!({"control": "label", "id": "a", "text": "x", "role": role}));
+        let known = ["note", "hint", "heading"].contains(&role);
+        assert_eq!(said, if known { String::new() } else { format!("ui.unknown-value: `label.role` can't be `{role}`") });
+    }
+
+    // The rest, with main's messages.
+    let label = |key: &str, value: Value| json!({"control": "label", "id": "a", "text": "x", key: value});
+    let button = |key: &str, value: Value| json!({"control": "button", "id": "a", "label": "x", key: value});
+    let checkbox = |key: &str, value: Value| json!({"control": "checkbox", "id": "a", "label": "x", key: value});
+    let slider = |key: &str, value: Value| json!({"control": "slider", "id": "a", "label": "x", key: value});
+    let bound = || json!({"bind": "/depth"});
+    let rows = [
+        (json!("x"), "ui.not-a-node: each node is an object with a control and an id"),
+        (json!({"control": "label", "text": "x"}), "ui.not-a-node: each node is an object with a control and an id"),
+        (json!({"control": "label", "id": "a"}), "ui.missing-prop: `a` needs `text`"),
+        (json!({"control": "button", "id": "a"}), "ui.missing-prop: `a` needs `label`"),
+        (json!({"control": "checkbox", "id": "a"}), "ui.missing-prop: `a` needs `label`"),
+        (json!({"control": "slider", "id": "a"}), "ui.missing-prop: `a` needs `label`"),
+        (label("text", json!(3)), "ui.bad-value: `a.text` must be text"),
+        (label("text", Value::Null), "ui.bad-value: `a.text` must be text"),
+        (label("text", json!("x".repeat(MAX_TEXT + 1))), "ui.bad-value: `a.text` must be text"),
+        (label("text", json!({"bind": format!("/{}", "x".repeat(1024))})), "ui.bad-value: `a.text` must be text"),
+        (label("role", Value::Null), "ui.bad-value: `a.role` must be one of its choices"),
+        (label("role", bound()), "ui.bad-value: `a.role` must be one of its choices"),
+        (label("children", json!([])), "ui.no-children: `label` holds no other controls"),
+        (button("tone", json!("danger")), "ui.unknown-value: `button.tone` can't be `danger`"),
+        (button("tone", bound()), "ui.bad-value: `a.tone` must be one of its choices"),
+        (button("enabled", json!("yes")), "ui.bad-value: `a.enabled` must be true or false"),
+        (button("on_press", json!("format-disk")), "ui.unknown-entry: `a` names `on_press=format-disk`, which the plugin doesn't declare"),
+        (checkbox("value", json!("yes")), "ui.bad-value: `a.value` must be true or false"),
+        (checkbox("value", Value::Null), "ui.bad-value: `a.value` must be true or false"),
+        (slider("value", json!("2")), "ui.bad-value: `a.value` must be a number"),
+        (slider("value", Value::Null), "ui.bad-value: `a.value` must be a number"),
+        (slider("min", Value::Null), "ui.bad-value: `a.min` must be a number"),
+        (slider("max", json!("10")), "ui.bad-value: `a.max` must be a number"),
+        (slider("step", bound()), "ui.bad-value: `a.step` must be a number"),
+        (json!({"control": "line", "id": "a", "children": 3}), "ui.bad-value: `a.children` must be a list of nodes"),
+        (json!({"control": "line", "id": "a", "children": [{"control": "line", "id": "a"}]}), "ui.duplicate-id: `a`"),
+    ];
+    for (node, said) in rows {
+        assert_eq!(version_2_says(&node), said, "{node}");
+    }
+    let mut crowded = json!({"control": "column", "id": "a"});
+    (0..=legacy::MAX_PROPS + 1).for_each(|index| crowded[format!("p{index}")] = json!(1));
+    assert_eq!(version_2_says(&crowded), format!("limit-exceeded: at most {MAX_NODES} nodes"));
+
     // A slider's row never takes a plugin's id: `depth` and `depth-row` are both the plugin's.
-    assert_eq!(
-        checked(json!({"control": "column", "id": "c", "children": [
-            {"control": "slider", "id": "depth", "label": "Depth"},
-            {"control": "label", "id": "depth-row", "text": "x"}
-        ]})),
-        Ok(())
-    );
-    // A literal of the wrong kind is refused as it is drawn, as version 2 refused it before.
-    let ctx = context();
-    for tree in [json!({"control": "label", "id": "a", "text": 3}), json!({"control": "checkbox", "id": "a", "label": "On", "value": "yes"})] {
-        let mut result = None;
-        frame(&ctx, Vec::new(), |ui| result = Some(draw(ui, &tree, 2, &host("plugin-panel:x:y", &data), &entry)));
-        assert!(matches!(result, Some(Err(Refusal::BadValue { .. }))), "{tree}: {result:?}");
-    }
+    let both = json!({"control": "column", "id": "c", "children": [
+        {"control": "slider", "id": "depth", "label": "Depth"},
+        {"control": "label", "id": "depth-row", "text": "x"}
+    ]});
+    assert_eq!(version_2_says(&both), "");
 }
 
 /// `leaf` under as many columns as leave it on level `level` (the root is level 1).
@@ -483,8 +566,8 @@ fn the_size_limits_count_the_tree_the_plugin_wrote() {
         assert_eq!(drawn(&column_of(count, slider), 2), Ok(count), "{count} sliders");
     }
     for count in [512, 513] {
-        assert_eq!(drawn(&column_of(count, label), 2), Err(Refusal::TooMany), "{count} labels");
-        assert_eq!(drawn(&column_of(count, slider), 2), Err(Refusal::TooMany), "{count} sliders");
+        assert_eq!(drawn(&column_of(count, label), 2), Err(Refusal::Version2(legacy::Refusal::TooMany)), "{count} labels");
+        assert_eq!(drawn(&column_of(count, slider), 2), Err(Refusal::Version2(legacy::Refusal::TooMany)), "{count} sliders");
         assert_eq!(drawn(&column_of(count, button), VERSION), Err(Refusal::TooMany), "{count} kit buttons");
     }
     assert_eq!(drawn(&column_of(511, button), VERSION), Ok(511));
@@ -494,7 +577,7 @@ fn the_size_limits_count_the_tree_the_plugin_wrote() {
         assert_eq!(drawn(&on_level(button(0), level), VERSION), Ok(1), "a kit button on level {level}");
     }
     for leaf in [label(0), slider(0)] {
-        assert_eq!(drawn(&on_level(leaf, MAX_DEPTH + 1), 2), Err(Refusal::TooDeep));
+        assert_eq!(drawn(&on_level(leaf, MAX_DEPTH + 1), 2), Err(Refusal::Version2(legacy::Refusal::TooDeep)));
     }
     assert_eq!(drawn(&on_level(button(0), MAX_DEPTH + 1), VERSION), Err(Refusal::TooDeep));
 }
@@ -506,7 +589,7 @@ fn a_text_of_the_longest_length_still_draws() {
     for length in [MAX_TEXT - 1, MAX_TEXT] {
         assert_eq!(drawn(&label(length), 2), Ok(1), "{length} characters");
     }
-    assert!(matches!(drawn(&label(MAX_TEXT + 1), 2), Err(Refusal::BadValue { .. })));
+    assert!(matches!(drawn(&label(MAX_TEXT + 1), 2), Err(Refusal::Version2(legacy::Refusal::BadValue { .. }))));
 }
 
 /// A screen reader steps a slider that doesn't have the keyboard: the change is sent, as version 2

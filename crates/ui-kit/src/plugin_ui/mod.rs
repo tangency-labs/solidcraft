@@ -93,15 +93,36 @@ pub fn export(name: &str) -> Option<&'static Export> {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Refusal {
     NotANode,
-    UnknownControl { control: String },
-    UnknownProp { control: String, prop: String },
-    BadValue { control: String, prop: String, why: String },
-    MissingProp { control: String, prop: String },
-    NoChildren { control: String },
-    DuplicateId { id: String },
-    UnknownEntry { id: String, entry: String },
+    UnknownControl {
+        control: String,
+    },
+    UnknownProp {
+        control: String,
+        prop: String,
+    },
+    BadValue {
+        control: String,
+        prop: String,
+        why: String,
+    },
+    MissingProp {
+        control: String,
+        prop: String,
+    },
+    NoChildren {
+        control: String,
+    },
+    DuplicateId {
+        id: String,
+    },
+    UnknownEntry {
+        id: String,
+        entry: String,
+    },
     TooMany,
     TooDeep,
+    /// A version 2 tree outside version 2's own vocabulary.
+    Version2(legacy::Refusal),
 }
 
 impl std::fmt::Display for Refusal {
@@ -117,6 +138,7 @@ impl std::fmt::Display for Refusal {
             Self::UnknownEntry { id, entry } => write!(f, "ui.unknown-entry: `{id}` names `{entry}`, which the plugin doesn't declare"),
             Self::TooMany => write!(f, "limit-exceeded: at most {MAX_NODES} nodes"),
             Self::TooDeep => write!(f, "limit-exceeded: at most {MAX_DEPTH} levels"),
+            Self::Version2(refusal) => refusal.fmt(f),
         }
     }
 }
@@ -531,11 +553,16 @@ pub fn package_picture(ui: &egui::Ui, path: &str) -> Option<egui::TextureHandle>
     pictures(ui.ctx(), path)
 }
 
-/// The tree [`draw`] draws for `root`: its size checked as the plugin wrote it, rewritten by [`legacy`]
-/// when the panel is of UI version 2, and its shape checked.
+/// The tree [`draw`] draws for `root`. A panel of UI version 2 is checked against version 2's own
+/// vocabulary and then rewritten by [`legacy`]. The size is that of the tree the plugin wrote.
 pub fn checked<'a>(root: &'a Value, version: u32, prefix: &str, entry: &dyn Fn(&str) -> bool) -> Result<Cow<'a, Value>, Refusal> {
-    check_size(root, 0, &mut 0)?;
-    let root = if version < VERSION { Cow::Owned(legacy::upgrade(root, prefix)?) } else { Cow::Borrowed(root) };
+    let root = if version < VERSION {
+        legacy::check(root, entry).map_err(Refusal::Version2)?;
+        Cow::Owned(legacy::upgrade(root, prefix))
+    } else {
+        check_size(root, 0, &mut 0)?;
+        Cow::Borrowed(root)
+    };
     check(&root, entry)?;
     Ok(root)
 }
