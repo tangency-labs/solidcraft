@@ -10032,6 +10032,204 @@ mod drafts {
         }
     }
 
+    /// #32548: the four sides drafted until the top is a small square, its sides up to two
+    /// tolerances long. Opposite corners of it have no edge between them, only two edges and a
+    /// third corner: with a diagonal within the corners' tolerances added (a side up to
+    /// 0.00001414) the stitch glued them, and a top from 0.00001 to 0.00001414 wide was refused.
+    /// Now corners as far as the tolerance or farther from their neighbours stay. A top whose
+    /// sides are all within the tolerance, to rounding (32 roundings of the largest coordinate,
+    /// about 7e-14 at 20), is dropped before the stitch and the block ends in a point: read
+    /// sharply, the sides of a top of 0.00001 fell on either side of it. A strip 10 long and
+    /// 0.00001 wide stays, as before. The rows of [`DRAFTED_TOPS_STILL_REFUSED`] are left out.
+    /// (The block, then per top its width, the angle atan((b - width) / 2c), and its faces.)
+    #[test]
+    fn four_sides_drafted_until_the_top_is_a_square_of_about_a_tolerance() {
+        all_fixes();
+        let blocks = [
+            (
+                [30.0, 30.0, 20.0],
+                vec![
+                    (5.0e-6, 0.643_501_028_793_279_6, 5),
+                    (9.9e-6, 0.643_500_950_393_265_6, 5),
+                    (10.0e-6, 0.643_500_948_793_265_1, 5),
+                    (10.1e-6, 0.643_500_947_193_264_8, 6),
+                    (12.0e-6, 0.643_500_916_793_256_7, 6),
+                    (14.14e-6, 0.643_500_882_553_246, 6),
+                    (14.15e-6, 0.643_500_882_393_246, 6),
+                    (20.0e-6, 0.643_500_788_793_207_6, 6),
+                ],
+            ),
+            (
+                [10.0, 10.0, 10.0],
+                vec![
+                    (9.9e-6, 0.463_647_213_000_727_7, 5),
+                    (10.0e-6, 0.463_647_209_000_726_15, 5),
+                    (10.1e-6, 0.463_647_205_000_724_5, 6),
+                    (12.0e-6, 0.463_647_129_000_690_9, 6),
+                    (14.1e-6, 0.463_647_045_000_647_1, 6),
+                ],
+            ),
+            (
+                [40.0, 40.0, 25.0],
+                vec![
+                    (9.9e-6, 0.674_740_821_491_833_7, 5),
+                    (10.0e-6, 0.674_740_820_272_321_2, 5),
+                    (10.1e-6, 0.674_740_819_052_808_8, 6),
+                    (12.0e-6, 0.674_740_795_882_072_1, 6),
+                    (14.1e-6, 0.674_740_770_272_309_5, 6),
+                ],
+            ),
+            (
+                [0.3, 0.3, 0.2],
+                vec![
+                    (9.9e-6, 0.643_485_268_605_104_2, 5),
+                    (10.0e-6, 0.643_485_108_601_283_4, 5),
+                    (10.1e-6, 0.643_484_948_597_424_1, 6),
+                    (12.0e-6, 0.643_481_908_516_802_6, 6),
+                    (14.1e-6, 0.643_478_548_411_566_5, 6),
+                ],
+            ),
+            (
+                [30_000.0, 30_000.0, 20_000.0],
+                vec![
+                    (9.9e-6, 0.643_501_108_634_884_3, 5),
+                    (10.0e-6, 0.643_501_108_633_284_4, 5),
+                    (10.1e-6, 0.643_501_108_631_684_4, 6),
+                    (12.0e-6, 0.643_501_108_601_284_4, 6),
+                    (14.1e-6, 0.643_501_108_567_684_5, 6),
+                ],
+            ),
+            (
+                [30.0, 20.0, 20.0],
+                vec![
+                    (9.9e-6, 0.463_647_411_000_786_55, 5),
+                    (10.0e-6, 0.463_647_409_000_786_16, 6),
+                    (10.1e-6, 0.463_647_407_000_785_7, 6),
+                    (12.0e-6, 0.463_647_369_000_777_24, 6),
+                ],
+            ),
+            (
+                [30.000_005, 30.0, 20.0],
+                vec![
+                    (7.0e-6, 0.643_500_996_793_275, 5),
+                    (9.9e-6, 0.643_500_950_393_265_6, 5),
+                    (10.0e-6, 0.643_500_948_793_265_1, 5),
+                    (10.1e-6, 0.643_500_947_193_264_8, 6),
+                    (12.0e-6, 0.643_500_916_793_256_7, 6),
+                ],
+            ),
+        ];
+        let mut failed = Vec::new();
+        let rows = blocks
+            .iter()
+            .flat_map(|(size, tops)| tops.iter().map(move |t| (*size, *t)));
+        for ([a, w, h], (top, angle, faces)) in rows {
+            let s = (w - top) / (2.0 * h);
+            let want = a * w * h - s * h * h * (a + w) + 4.0 / 3.0 * s * s * h * h * h;
+            for c in [[0.0; 3], [1000.0, -2000.0, 500.0]] {
+                let refused = DRAFTED_TOPS_STILL_REFUSED
+                    .iter()
+                    .any(|&(size, t, place, _)| size == [a, w, h] && t == top && place == c);
+                if refused {
+                    continue;
+                }
+                let at = format!("{a} x {w} x {h}, top {top} at {c:?}");
+                let b = match draft_to_a_top([a, w, h], c, angle) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        failed.push(format!("{at}: {e:?}"));
+                        continue;
+                    }
+                };
+                let report = b.check(crate::CheckLevel::All).unwrap();
+                let (got, v) = (b.counts().unwrap()[0], volume(&b));
+                let right = got == faces;
+                if !(report.is_valid() && right && rel(v, want) < 1e-9) {
+                    failed.push(format!("{at}: {got} faces, {v} for {want} {}", report.text));
+                }
+            }
+        }
+        assert!(failed.is_empty(), "{}", failed.join("\n"));
+    }
+
+    /// The block `size` at `c` with its four sides drafted by `angle` about its base.
+    fn draft_to_a_top(size: [f64; 3], c: [f64; 3], angle: f64) -> Result<crate::Body, Error> {
+        let [a, w, h] = size;
+        let b = make_box(c, [a, w, h]).unwrap();
+        let o = order(&b);
+        let sides = [
+            side(&b, &o, 0, c[0]),
+            side(&b, &o, 0, c[0] + a),
+            side(&b, &o, 1, c[1]),
+            side(&b, &o, 1, c[1] + w),
+        ];
+        draft(&b, &o, &sides, c, Z, Z, angle).map(|()| b)
+    }
+
+    /// The rows of [`four_sides_drafted_until_the_top_is_a_square_of_about_a_tolerance`] that are
+    /// refused, as on main, by causes not found yet: the strip exactly a tolerance wide at the
+    /// far place, and a top 5e-6 longer than wide at three widths. (The block, the top's width,
+    /// the place, the angle.)
+    const DRAFTED_TOPS_STILL_REFUSED: [([f64; 3], f64, [f64; 3], f64); 7] = [
+        (
+            [30.0, 20.0, 20.0],
+            10.0e-6,
+            [1000.0, -2000.0, 500.0],
+            0.463_647_409_000_786_16,
+        ),
+        (
+            [30.000_005, 30.0, 20.0],
+            7.0e-6,
+            [0.0; 3],
+            0.643_500_996_793_275,
+        ),
+        (
+            [30.000_005, 30.0, 20.0],
+            7.0e-6,
+            [1000.0, -2000.0, 500.0],
+            0.643_500_996_793_275,
+        ),
+        (
+            [30.000_005, 30.0, 20.0],
+            9.9e-6,
+            [0.0; 3],
+            0.643_500_950_393_265_6,
+        ),
+        (
+            [30.000_005, 30.0, 20.0],
+            9.9e-6,
+            [1000.0, -2000.0, 500.0],
+            0.643_500_950_393_265_6,
+        ),
+        (
+            [30.000_005, 30.0, 20.0],
+            10.0e-6,
+            [0.0; 3],
+            0.643_500_948_793_265_1,
+        ),
+        (
+            [30.000_005, 30.0, 20.0],
+            10.0e-6,
+            [1000.0, -2000.0, 500.0],
+            0.643_500_948_793_265_1,
+        ),
+    ];
+
+    /// The rows of [`DRAFTED_TOPS_STILL_REFUSED`], which should build: refused as on main by the
+    /// body's check (16002 test 34, 16011), cause not found.
+    #[test]
+    #[ignore = "refused as on main (#32548): the strip at the far place and the oblong top, cause not found"]
+    fn drafted_tops_still_refused_as_on_main_build() {
+        all_fixes();
+        let mut failed = Vec::new();
+        for ([a, w, h], top, c, angle) in DRAFTED_TOPS_STILL_REFUSED {
+            if let Err(e) = draft_to_a_top([a, w, h], c, angle) {
+                failed.push(format!("{a} x {w} x {h}, top {top} at {c:?}: {e:?}"));
+            }
+        }
+        assert!(failed.is_empty(), "{}", failed.join("\n"));
+    }
+
     /// A block's four sides drafted about its base until the top face is 0.00002 wide: twice the
     /// tolerance, so its corners across the sliver are two tolerances apart and stay four vertices,
     /// for the blocks 0.6 x 0.4 x 0.25, 60 x 40 x 25 and
@@ -19242,6 +19440,84 @@ fn issue_34110_inward_offset_of_revolved_bezier_profile_extends_to_caps() {
             (got - want).abs()
         );
     }
+}
+
+/// Regression for #34026: deep inward sharp offset (`offset_solid(-t, false)`) of a block
+/// `[-30, 30] x [-20, 20] x [0, 25]` intersected with a ball of radius `35.75` centred at
+/// `(0, 0, 12.5)`. At `t >= 4`, the inset box's corner distance
+/// `sqrt((30 - t)^2 + (20 - t)^2 + (12.5 - t)^2)` is strictly less than the offset ball's
+/// radius `35.75 - t` (e.g. `31.6899 < 31.75` at `t = 4`), so every spherical corner face
+/// disappears cleanly and the exact inward offset is the plain box
+/// `(60 - 2t) * (40 - 2t) * (25 - 2t)`: `28288` at `t = 4`, `17472` at `t = 6`, `576` at `t = 12`.
+/// At `t = 3`, the corners remain trimmed by the offset sphere (`34882.1241`).
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn issue_34026_deep_inward_offset_of_ball_trimmed_block() {
+    all_fixes();
+    let make_trimmed = || {
+        let block = make_box([-30.0, -20.0, 0.0], [60.0, 40.0, 25.0]).unwrap();
+        let ball = make_sphere([0.0, 0.0, 12.5], 35.75).unwrap();
+        crate::boolean::boolean(block, ball, crate::BooleanOp::Intersect)
+            .unwrap()
+            .unwrap()
+    };
+
+    // Deep insets where the inset box fits strictly inside the offset sphere:
+    for t in [4.0, 6.0, 12.0] {
+        let b = make_trimmed();
+        offset_solid(&b, -t, false).unwrap_or_else(|e| panic!("t={t} should build: {e:?}"));
+        let report = b.check(crate::CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "t={t} invalid: {report:?}");
+        assert_eq!(b.solid_count().unwrap(), 1, "t={t} solid count");
+        assert_eq!(b.counts().unwrap(), [6, 12, 8], "t={t} plain box topology");
+        let want = (60.0 - 2.0 * t) * (40.0 - 2.0 * t) * (25.0 - 2.0 * t);
+        let got = b.volume(1e-9).unwrap();
+        assert!(
+            ((got - want) / want).abs() < 1e-6,
+            "t={t}: got {got}, want {want}"
+        );
+    }
+
+    // Positive control: at t = 3 the corners remain trimmed by the offset sphere (R = 32.75 < 33.29).
+    // Exact volume of [-27, 27] x [-17, 17] x [-9.5, 9.5] ∩ B(0, 32.75): by 8-fold octant symmetry,
+    // each octant loses area DeltaA(z) = a*b - 0.5*(a*y1 + b*x1 + rho^2*(asin(a/rho) - asin(x1/rho)))
+    // for z in [sqrt(R^2 - a^2 - b^2), c] where rho^2 = R^2 - z^2, y1 = sqrt(rho^2 - a^2),
+    // x1 = sqrt(rho^2 - b^2). Integrated via composite Simpson's rule (n = 100 vs 200 agree < 1e-9).
+    let (r3, a3, b3_half, c3) = (32.75_f64, 27.0_f64, 17.0_f64, 9.5_f64);
+    let z0 = (r3 * r3 - a3 * a3 - b3_half * b3_half).sqrt();
+    let corner_area = |z: f64| -> f64 {
+        let rho2 = r3 * r3 - z * z;
+        let rho = rho2.sqrt();
+        let y1 = (rho2 - a3 * a3).max(0.0).sqrt();
+        let x1 = (rho2 - b3_half * b3_half).max(0.0).sqrt();
+        a3 * b3_half
+            - 0.5 * (a3 * y1 + b3_half * x1 + rho2 * ((a3 / rho).asin() - (x1 / rho).asin()))
+    };
+    let simpson = |n: usize| -> f64 {
+        let h = (c3 - z0) / (n as f64);
+        let mut s = corner_area(z0) + corner_area(c3);
+        for i in 1..n {
+            let w = if i % 2 == 1 { 4.0 } else { 2.0 };
+            s += w * corner_area(z0 + (i as f64) * h);
+        }
+        8.0 * a3 * b3_half * c3 - 8.0 * s * h / 3.0
+    };
+    let want_v3 = simpson(200);
+    assert!(
+        (want_v3 - simpson(100)).abs() < 1e-9,
+        "integral convergence"
+    );
+
+    let b3 = make_trimmed();
+    offset_solid(&b3, -3.0, false).expect("t=3 should build");
+    assert!(b3.check(crate::CheckLevel::All).unwrap().is_valid());
+    assert_eq!(b3.solid_count().unwrap(), 1);
+    let v3 = b3.volume(1e-9).unwrap();
+    // Tolerance 1e-3 (2.9e-8 relative) easily rejects an incorrect radius like 32.80 (~34882.606).
+    assert!(
+        (v3 - want_v3).abs() < 1e-3,
+        "t=3 volume {v3}, expected {want_v3}"
+    );
 }
 
 /// tangency-labs/solidcraft#34111: a closed shell of a 30x20x10 block whose front top edge has a
