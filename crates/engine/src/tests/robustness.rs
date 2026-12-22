@@ -258,8 +258,14 @@ fn a_shell_leaves_a_wide_dome_solid_only_where_0_69_0_did_and_says_so() {
                 assert!(said.contains("could not be moved in by 3 mm") && said.contains("add that shape after the Shell"), "{case}: {said}");
                 assert!(!said.contains("proved"), "{case}, in plain words: {said}");
                 let body = s.model.state().bodies[0].body.clone();
-                let (_, dome) = body.nearest_face(crate::Vec3::new(0.0, r / 2.0, h / 2.0)).unwrap();
-                assert!(said.contains(&format!("face {dome} could not be moved in")), "{case}, the dome is face {dome}: {said}");
+                // the dome's faces: its flat side, from just outside it, and its round one, from
+                // the tip's height over its middle
+                let sides = [crate::Vec3::new(0.0, -0.1, h / 2.0), crate::Vec3::new(0.0, r / 2.0, h)].map(|p| body.nearest_face(p).unwrap().1);
+                assert!(sides[0] != sides[1], "{case}: {sides:?}");
+                assert!(
+                    sides.iter().any(|f| said.contains(&format!("face {f} could not be moved in"))),
+                    "{case}, the dome is faces {sides:?}: {said}"
+                );
                 let after = domed_plate_after(r, h, smooth, Some(json!({"command": "solid.shell", "params": shell})));
                 let hollow = before - total_volume(&after);
                 assert!((hollow - 54.0 * 54.0 * 14.0).abs() < 1e-6, "{case}, the dome after the shell: a hollow of {hollow}");
