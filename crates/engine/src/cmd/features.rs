@@ -8468,7 +8468,6 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
             }
         }
     }
-    let before = s.model.state();
     let reply = add_feature(
         s,
         &p,
@@ -8514,12 +8513,6 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
     if off_face && measure_from == solidcraft_doc::HoleMeasure::EntryFace && reply.get("note").is_none() {
         return Err(no_face());
     }
-    if let Some(id) = reply.get("feature").and_then(Value::as_u64)
-        && let Some(f) = s.doc.feature(id)
-        && hole_needs_through_recess_check(&f.kind)
-    {
-        check_hole_through_recess(s, &before, f, cmd)?;
-    }
     Ok(reply)
 }
 
@@ -8548,30 +8541,6 @@ pub(super) fn check_hole_tip_angle_on(s: &Session, kind: &FeatureKind, cmd: &str
         }
         _ => Ok(()),
     }
-}
-
-/// Whether a hole feature needs the through-all counterbore / head-clearance exit depth check.
-pub(super) fn hole_needs_through_recess_check(kind: &FeatureKind) -> bool {
-    matches!(
-        kind,
-        FeatureKind::Hole {
-            depth: None,
-            to: None,
-            hole: solidcraft_doc::HoleKind::Counterbore { .. } | solidcraft_doc::HoleKind::Countersink { head_clearance: Some(_), .. },
-            ..
-        }
-    )
-}
-
-/// Refuse a through-all counterbore or countersink head clearance that reaches or passes the far
-/// exit face of the material it cuts (#9088).
-pub(super) fn check_hole_through_recess(
-    s: &Session,
-    before: &solidcraft_doc::ModelState,
-    feature: &solidcraft_doc::Feature,
-    cmd: &str,
-) -> Result<()> {
-    solidcraft_doc::hole_through_recess_check(&s.doc, before, feature).map_err(|e| bad(cmd, e.to_string()))
 }
 
 /// A hole's seat on its far side, where it comes out of the part (#17908): `far` as
