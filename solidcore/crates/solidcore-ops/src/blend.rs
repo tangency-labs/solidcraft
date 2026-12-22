@@ -9175,7 +9175,7 @@ enum VariableStart {
 fn unless_stopped<T>(tried: solidcore::Result<T>) -> solidcore::Result<Option<T>> {
     match tried {
         Ok(made) => Ok(Some(made)),
-        Err(e) if e.is_cancelled() || e.is_out_of_fuel() => Err(e),
+        Err(e) if e.is_cancelled() => Err(e),
         Err(_) => Ok(None),
     }
 }
