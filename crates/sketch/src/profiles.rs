@@ -2871,8 +2871,20 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
     // the other within the tolerance, the two can stay that near all the way between: pieces of
     // them between the same two nodes are one path. Kept both, their directions at the node the
     // end made do not tell which side of each other they are on further along, and the walk
-    // round a region beside them leaves it (#31446).
+    // round a region beside them leaves it (#31446). Between two corners where both curves end,
+    // they are the two sides of what was drawn there (a flat curve closed by its chord), however
+    // thin.
+    let ends_at = |e: &Edge, p: Vec2| {
+        let whole = match e.tag {
+            Some((ci, k, _, _)) => exact.get(&ci).and_then(|ex| ex.get(k)).map(|ex| (ex.start(), ex.end())),
+            None => sk.curves.get(e.curve).and_then(|c| c.kind.ends()).and_then(|(a, b)| sk.point(a).zip(sk.point(b))),
+        };
+        whole.is_some_and(|(from, to)| from.dist(p) <= tol || to.dist(p) <= tol)
+    };
     let shared = |a: &Edge, b: &Edge| {
+        if [a.seg.start(), a.seg.end()].into_iter().all(|p| ends_at(a, p) && ends_at(b, p)) {
+            return false;
+        }
         let key = |e: &Edge| e.tag.map_or((e.curve, 0), |(ci, k, _, _)| (ci, k));
         let course = |e: &Edge| match e.tag {
             Some((ci, k, _, _)) => exact.get(&ci).and_then(|ex| ex.get(k)).and_then(|ex| exact_between(ex, e.seg.start(), e.seg.end(), tol)),
