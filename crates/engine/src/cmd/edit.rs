@@ -6096,6 +6096,13 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
             slot.touching = new.touching;
         }
     }
+    // A literal or a centred wall no longer needs the second side's private
+    // dimension. Never remove a dimension still used by the edited design.
+    if let Some(previous) = s.doc.rib_second_dimension(id)
+        && trial.doc.param_users(&previous.name).is_empty()
+    {
+        trial.doc_mut().remove_param(&previous.name)?;
+    }
     if let (FeatureKind::CapturePosition { joints: old_joints, .. }, Some(FeatureKind::CapturePosition { joints: new_joints, .. })) =
         (&old.kind, trial.doc.feature(id).map(|f| &f.kind))
     {

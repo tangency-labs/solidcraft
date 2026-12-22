@@ -296,11 +296,25 @@ fn rib_like(s: &mut Session, p: &Value, cmd: &str, web: bool) -> Result<Value> {
     // Older editors preserve thickness2 but cannot rewrite its expression when a
     // stored user parameter is renamed. Keep such expressions on a model dimension
     // they already update, just as for driven sketch dimensions.
-    let thickness2 = match thickness2 {
-        Some(e) if solidcraft_doc::expr::references(&e).iter().any(|name| s.doc.param(name).is_some_and(|p| !p.model)) => {
-            Some(s.doc_mut().new_model_param(&e, "mm")?.into())
+    let thickness2 = if let Some(e) = thickness2 {
+        let refs = solidcraft_doc::expr::references(&e);
+        if refs.iter().any(|name| s.doc.param(name).is_some_and(|p| !p.model)) {
+            // Bare terms in a formula (gap + 1) take the parameter's unit.
+            let unit = typed_length_unit(s);
+            let existing = s.redefining.and_then(|id| s.doc.rib_second_dimension(id)).map(|p| p.name.clone());
+            let name = match existing {
+                Some(name) if !refs.contains(&name) => {
+                    s.doc_mut().set_param(&name, &e, Some(&unit), None)?;
+                    name
+                }
+                _ => s.doc_mut().new_model_param(&e, &unit)?,
+            };
+            Some(name.into())
+        } else {
+            Some(e)
         }
-        other => other,
+    } else {
+        None
     };
     add_feature(
         s,

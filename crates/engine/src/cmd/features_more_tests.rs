@@ -800,6 +800,57 @@ fn rib_second_distance_keeps_the_saved_depth_slot() {
 }
 
 #[test]
+fn rib_second_distance_uses_the_same_inch_formula_as_the_first() {
+    for command in ["solid.rib", "solid.web"] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length":40,"width":120,"height":2,"body_name":"Base"}));
+        run(&mut s, "sketch.create", json!({"plane":"XY","offset":12,"name":"Route"}));
+        run(&mut s, "sketch.line", json!({"points":[[5,60],[35,60]],"ids":["line"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "document.units", json!({"units":"in"}));
+        run(&mut s, "parameters.add", json!({"name":"gap","expression":"1 in","unit":"in"}));
+        run(&mut s, command, json!({"sketch":"Route","curves":["line"],"direction":"normal","thickness":"gap + 1","thickness2":"gap + 1"}));
+        let s = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        let st = s.model.state();
+        let body = &st.body("Base").unwrap().body;
+        for y in [60. - 50.8, 60. + 50.8] {
+            assert!(body.face_within(Vec3::new(20., y, 7.), 1e-6).unwrap().is_some(), "{command} at Y={y}");
+        }
+    }
+}
+
+#[test]
+fn rib_second_distance_reuses_and_releases_only_its_own_parameter() {
+    for command in ["solid.rib", "solid.web"] {
+        let mut s = bracket();
+        s.doc_mut().set_param("gap", "1 mm", Some("mm"), None).unwrap();
+        let mut p = json!({"sketch":"RibSketch","curves":["l1"],"thickness":1,"thickness2":"2 * gap"});
+        run(&mut s, command, p.clone());
+        let id = s.doc.features.last().unwrap().id;
+        let name = s.doc.rib_second_dimension(id).unwrap().name.clone();
+        for factor in [3, 4] {
+            let formula = format!("{factor} * gap");
+            p["thickness2"] = json!(formula);
+            run(&mut s, "timeline.redefine", json!({"feature":id,"command":command,"params":p}));
+            let dim = s.doc.rib_second_dimension(id).unwrap();
+            assert_eq!(dim.name, name);
+            assert_eq!(dim.expr, formula);
+            assert_eq!(s.doc.params.len(), 2);
+            assert!(rel(volume(&mut s), 7500. + 200. * (1. + f64::from(factor))) < 1e-8, "{command}");
+        }
+        let mut shared = Session::new((*s.doc).clone());
+        shared.doc_mut().set_param("other", &name, Some("mm"), None).unwrap();
+        p["thickness2"] = json!(2);
+        let edit = json!({"feature":id,"command":command,"params":p});
+        run(&mut s, "timeline.redefine", edit.clone());
+        assert_eq!(s.doc.params.len(), 1);
+        assert!(s.doc.param(&name).is_none());
+        run(&mut shared, "timeline.redefine", edit);
+        assert_eq!(shared.doc.param(&name).unwrap().expr, "4 * gap");
+    }
+}
+
+#[test]
 fn rib_second_distance_follows_a_parameter_rename_in_an_older_editor() {
     fn second_distance(doc: &mut solidcraft_doc::Document) -> &mut Option<solidcraft_doc::Expr> {
         let solidcraft_doc::FeatureKind::Rib { thickness2, .. } = &mut doc.features.last_mut().unwrap().kind else {

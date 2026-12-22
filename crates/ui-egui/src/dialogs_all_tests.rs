@@ -1665,6 +1665,22 @@ fn rib_and_web_send_both_wall_distances() {
     }
 }
 
+#[test]
+fn rib_and_web_reopen_the_second_formula() {
+    for command in ["solid.rib", "solid.web"] {
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"length":40,"width":20,"height":2})).unwrap();
+        h.app.run("sketch.create", json!({"plane":"XY","offset":12,"name":"Route"})).unwrap();
+        h.app.run("sketch.line", json!({"points":[[5,10],[35,10]],"ids":["line"]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("parameters.add", json!({"name":"gap","expression":"1 mm","unit":"mm"})).unwrap();
+        h.app.run(command, json!({"sketch":"Route","curves":["line"],"direction":"normal","thickness":1,"thickness2":"2 * gap"})).unwrap();
+        let id = h.app.session.doc.features.last().unwrap().id;
+        let d = for_feature(&h.app, id, None).unwrap();
+        assert!(matches!(d.kind, Kind::Rib { thickness2, .. } if thickness2 == "2 * gap"), "{command}");
+    }
+}
+
 form_case!(web, "solid.web", ["Direction", "Thickness", "Depth"]);
 form_case!(emboss, "solid.emboss", ["Depth", "Type", "Offset X", "Offset Y", "Angle"]);
 form_case!(

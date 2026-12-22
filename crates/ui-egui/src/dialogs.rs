@@ -16357,7 +16357,12 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             let mut d = start(if *web { "solid.web" } else { "solid.rib" })?;
             d.kind = Kind::Rib {
                 two_sides: thickness2.is_some(),
-                thickness2: thickness2.as_deref().map(|e| shown_expr(e, ValueKind::Length)).unwrap_or_else(|| length_default(s, "1")),
+                thickness2: s
+                    .doc
+                    .rib_second_dimension(id)
+                    .map(|p| p.expr.clone())
+                    .or_else(|| thickness2.as_deref().map(|e| shown_expr(e, ValueKind::Length)))
+                    .unwrap_or_else(|| length_default(s, "1")),
                 web: *web,
                 thickness: shown_expr(thickness, ValueKind::Length),
                 depth: depth.as_deref().map(|e| shown_expr(e, ValueKind::Length)).unwrap_or_default(),
