@@ -2570,6 +2570,9 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         while nf.requested_body_names.last().is_some_and(String::is_empty) {
             nf.requested_body_names.pop();
         }
+        let asked: Vec<&str> = nf.body_names.iter().map(String::as_str).collect();
+        super::kept_body::name_kept_instead(s, cmd, id, &asked)?;
+        super::kept_body::pin_hidden_names(&s.doc, &f, &mut nf);
     }
     // An older script's `coped_butt` is Butt with the frame's Coped ticked, as `frame.member` reads it. A corner's
     // member of this frame itself is saved without the name; another frame's is refused.
@@ -5170,15 +5173,19 @@ fn given_group_name(p: &serde_json::Map<String, Value>, line: &str) -> Option<St
 /// A feature that makes one body and is redefined with a new `body_name` renames that body as
 /// `body.rename` does first, so what names it (a sketch on its face, a later cut's target)
 /// follows it (#31602). A rename `body.rename` refuses is left to the redefinition as before.
-fn rename_the_one_body_first(s: &mut Session, cmd: &str, id: u64, params: &Value) {
+fn rename_the_one_body_first(s: &mut Session, cmd: &str, id: u64, params: &Value) -> Result<()> {
     let Some(name) = params.get("body_name").and_then(Value::as_str).map(str::trim).filter(|n| !n.is_empty()) else {
-        return;
+        return Ok(());
     };
     let Some(f) = s.doc.feature(id) else {
-        return;
+        return Ok(());
     };
     if f.keep_removed || matches!(f.kind, FeatureKind::Pattern { .. } | FeatureKind::FrameMember { .. }) {
-        return;
+        return Ok(());
+    }
+    // Behind a body kept as it was saved, the body shown is renamed, not the one it hides.
+    if super::kept_body::name_kept_instead(s, cmd, id, &[name])? {
+        return Ok(());
     }
     let made: Vec<String> = s
         .model
@@ -5195,6 +5202,7 @@ fn rename_the_one_body_first(s: &mut Session, cmd: &str, id: u64, params: &Value
             s.doc = before;
         }
     }
+    Ok(())
 }
 
 fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
@@ -5257,7 +5265,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, format!("`{cid}` does not make a feature")));
     }
     let mut params = p.get("params").cloned().unwrap_or_else(|| json!({}));
-    rename_the_one_body_first(s, cmd, id, &params);
+    rename_the_one_body_first(s, cmd, id, &params)?;
     let idx = s.doc.feature_index(id).ok_or_else(|| bad(cmd, "feature"))?;
     let old = s.doc.feature(id).cloned().ok_or_else(|| bad(cmd, "feature"))?;
     // What the edit does to the component an extrude belongs to (New Component).
@@ -5940,13 +5948,36 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     })?;
     let mut new = trial.doc.feature(made).cloned().ok_or_else(|| bad(cmd, format!("`{cid}` did not make a feature")))?;
     // A pattern of components redefined by component name (as the Pattern dialog sends it) keeps
-    // each old seed whose component stays in the new list.
-    if let (FeatureKind::Pattern { seeds, .. }, FeatureKind::Pattern { components: after, seeds: copied_from, .. }) = (&old.kind, &mut new.kind)
+    // each old seed whose component stays in the new list. A component it copied from two of its
+    // placements (#34451) is named once, and stays listed once for each of them.
+    if let (FeatureKind::Pattern { seeds, components: before, .. }, FeatureKind::Pattern { components: after, seeds: copied_from, .. }) =
+        (&old.kind, &mut new.kind)
         && copied_from.is_empty()
         && !seeds.is_empty()
         && trial.doc.is_component_pattern(made)
     {
         copied_from.extend(seeds.iter().copied().filter(|seed| trial.doc.occurrences.iter().any(|o| o.id == *seed && after.contains(&o.component))));
+        if solidcraft_doc::Document::lists_a_component_twice(before) {
+            // How many times each named component is listed: as often as before for one named once
+            // that was listed more than once (each of its placements still copied), else as named.
+            let listings = |component: u64| {
+                let times = before.iter().filter(|c| **c == component).count();
+                let named = after.iter().filter(|c| **c == component).count();
+                let placed =
+                    copied_from.iter().filter(|seed| trial.doc.occurrences.iter().any(|o| o.id == **seed && o.component == component)).count();
+                if named == 1 && times > 1 { times.min(placed).max(1) } else { named }
+            };
+            // The listings kept stay in their old order, so the copies of each keep their block
+            // (and their ids and joints) through an edit of the spacing or count; a component newly
+            // named follows them.
+            let mut listed: Vec<u64> = Vec::with_capacity(before.len().max(after.len()));
+            for &component in before.iter().chain(after.iter()) {
+                if after.contains(&component) && listed.iter().filter(|c| **c == component).count() < listings(component) {
+                    listed.push(component);
+                }
+            }
+            *after = listed;
+        }
     }
     // The trial turned to the reference to see that the revolve builds. The feature keeps the
     // reference as it is stored, and its point.
@@ -6226,6 +6257,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
             } else {
                 slot.body_names = new.body_names.clone();
                 slot.requested_body_names = new.requested_body_names.clone();
+                super::kept_body::pin_hidden_names(&s.doc, &old, slot);
             }
         }
         if let Some((names, _)) = cap_names {

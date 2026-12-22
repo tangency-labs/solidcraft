@@ -7360,6 +7360,40 @@ mod tests {
         assert!((area(&s, "Sheet") - 17105.511247615).abs() < 1e-6, "side edge at 30 mm: {}", area(&s, "Sheet"));
     }
 
+    /// A sheet lofted from the line (10, 0, 0) to (20, 0, 0) to the quarter circle of radius 10
+    /// about (10, 30, 5) from (10, 20, 5) to (20, 30, 5), its arc edge (picked at its middle,
+    /// (10 + 5 sqrt 2, 30 - 5 sqrt 2, 5)) extended 20 mm all along: the edge's offset runs
+    /// towards the arc's centre, 10 mm away, so it can't be built that far and the edge is
+    /// extended at its middle only, said with the offset's own reason. 0.68.0 said it in the
+    /// kernel's text ("the offset leaves the surface: a geodesic runs out of its parameter
+    /// box"); #32982 typed that refusal as too far, and the warning said only "the edge's offset
+    /// across the surface does not reach that far". The reason names no distance, so the
+    /// warning names none it builds all along to.
+    #[test]
+    fn extend_at_the_middle_only_says_why_the_offset_is_too_far() {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "A"}));
+        run(&mut s, "sketch.line", json!({"points": [[10, 0], [20, 0]], "infer": false}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 5], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "B"}));
+        let h = 5.0 * std::f64::consts::SQRT_2;
+        run(&mut s, "sketch.arc.three_point", json!({"start": [10, 20], "through": [10.0 + h, 30.0 - h], "end": [20, 30]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(
+            &mut s,
+            "surface.loft",
+            json!({"sections": [{"sketch": "A", "curves": ["l1"]}, {"sketch": "B", "curves": ["a1"]}], "name": "Loft", "body_name": "Sheet"}),
+        );
+        let reply = run(&mut s, "surface.extend", json!({"body": "Sheet", "edges": [[10.0 + h, 30.0 - h, 5.0]], "distance": 20}));
+        assert_eq!(
+            reply["warning"].as_str(),
+            Some(
+                "the edge at [17.071, 22.929, 5] is extended 20 mm at its middle only (the moved edge's offset leaves the surface): the surface can't be extended 20 mm all along that edge"
+            ),
+            "{reply}"
+        );
+    }
+
     /// #32920's sheet, Sheet: lofted (Loft) through fit-point splines on the planes y = 0, 40, 80
     /// and 120, each through x = 0, 30, 60 and 100.
     fn fit_point_loft() -> Session {
