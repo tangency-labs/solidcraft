@@ -1999,6 +1999,8 @@ pub struct Session {
     /// moves its viewport there and takes it; headless renders keep using it until a standard
     /// view is chosen.
     pub camera: Option<solidcraft_viewport::Camera>,
+    /// The host viewport's up axis, used for camera requests in world coordinates.
+    pub view_up_axis: solidcraft_viewport::UpAxis,
     /// The explicit render camera set by `render.camera.set`, `render.camera.fit`, or
     /// `render.settings.apply`, retained after the desktop viewport consumes `camera`.
     pub render_camera: Option<solidcraft_viewport::Camera>,
@@ -2972,6 +2974,7 @@ impl Session {
             opened_import: None,
             visibility,
             camera: None,
+            view_up_axis: Default::default(),
             render_camera: None,
             render_viewport: None,
             render_jobs: Default::default(),
@@ -4606,11 +4609,7 @@ impl Session {
             return None;
         }
         let solved = cmd::joints::place(self);
-        self.joints_placed();
-        let issues = JointIssues::of(&solved);
-        if *self.joint_issues != issues {
-            self.joint_issues = Arc::new(issues);
-        }
+        self.record_joints_placed(&solved);
         Some(solved)
     }
 
@@ -4626,6 +4625,16 @@ impl Session {
     /// every frame of a joint drag runs.
     pub(crate) fn joints_placed(&mut self) {
         self.joints_settled = Some((self.doc.clone(), Arc::downgrade(&self.model.state())));
+    }
+
+    /// Like [`Session::joints_placed`], and also records the solve's errors and conflicts so
+    /// [`Session::joint_issues`] stays in step when [`Session::solve_joints`] skips re-solving.
+    pub(crate) fn record_joints_placed(&mut self, solved: &solidcraft_doc::joints::Solution) {
+        self.joints_placed();
+        let issues = JointIssues::of(solved);
+        if *self.joint_issues != issues {
+            self.joint_issues = Arc::new(issues);
+        }
     }
 
     /// [`Session::refresh`] after the design changed from `previous`; a change that only renamed
@@ -6928,6 +6937,7 @@ impl Session {
             replacements: 0,
             visibility: self.visibility.clone(),
             camera: self.camera,
+            view_up_axis: self.view_up_axis,
             render_camera: self.render_camera,
             render_viewport: self.render_viewport.clone(),
             render_jobs: self.render_jobs.scratch(),
@@ -7211,6 +7221,7 @@ impl Session {
             replacements: 0,
             visibility: Default::default(),
             camera: None,
+            view_up_axis: Default::default(),
             render_camera: None,
             render_viewport: None,
             render_jobs: Default::default(),

@@ -68,6 +68,7 @@ pub use design::read_design_file;
 pub use design::read_design_file_once;
 pub use design::read_design_file_to_open;
 pub use design::read_design_file_to_show;
+pub use design::read_design_for_rebuild;
 pub use design::read_design_geometry;
 pub use design::read_design_kept_links_bytes;
 pub use design::read_design_link_paths;
@@ -127,10 +128,13 @@ pub use native_cad::RecordsRead;
 pub use native_cad::SurfaceMap;
 pub use native_cad::SurfacePlan;
 pub use native_cad::USD_EXTS;
+pub use native_cad::cad_extension;
 pub use native_cad::cadmpeg_export;
 pub use native_cad::cadmpeg_iges_records;
 pub use native_cad::cadmpeg_step_records;
+pub use native_cad::creo_unversioned;
 pub use native_cad::detects_freecad;
+pub use native_cad::is_creo_path;
 pub use native_cad::is_freecad_path;
 pub use native_cad::is_native_cad_path;
 pub use native_cad::is_usd_path;
@@ -795,8 +799,11 @@ pub fn step_import_feature_selection(
     if reader == StepReader::Cadmpeg && is_step_path(file) && !is_native_cad_path(file) {
         return records_import_feature(cadmpeg_step_records(bytes, file).map_err(IoError::Invalid)?, file, names);
     }
-    if reader == StepReader::Cadmpeg && is_native_cad_path(file) {
-        return records_import_feature(native_cad_records(bytes, file).map_err(IoError::Invalid)?, file, names);
+    // A Creo file is read into records whichever reader is chosen: its assembly's parts are files
+    // of their own, which the STEP route cannot follow.
+    if (reader == StepReader::Cadmpeg && is_native_cad_path(file)) || is_creo_path(file) {
+        let unversioned = creo_unversioned(file);
+        return records_import_feature(native_cad_records(bytes, file).map_err(IoError::Invalid)?, &unversioned, names);
     }
     // STEP is 7-bit text with escapes; tolerate stray 8-bit bytes. IGES and the cadmpeg formats
     // are restated as STEP (the feature keeps that STEP text).
@@ -4316,6 +4323,7 @@ mod tests {
                 tangent_chain: true,
                 edge_radii: Vec::new(),
                 overflow: solidcraft_doc::FilletOverflow::RollPast,
+                saved_radii: Vec::new(),
             },
             None,
         )
@@ -4629,6 +4637,7 @@ mod tests {
                 tangent_chain: true,
                 edge_radii: Vec::new(),
                 overflow: solidcraft_doc::FilletOverflow::RollPast,
+                saved_radii: Vec::new(),
             },
             None,
         )

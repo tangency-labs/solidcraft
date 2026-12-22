@@ -906,6 +906,179 @@ fn occurrence_on_path(s: &Session, key: &str, cmd: &str) -> Result<Option<u64>> 
     Ok(Some(id))
 }
 
+/// Parent-scoped active occurrence lookup for path resolution (`Frame:1/Stop:1`).
+struct PathLookup<'a> {
+    by_id: HashMap<(u64, u64), (usize, &'a solidcraft_doc::Occurrence)>,
+    by_name: HashMap<(u64, &'a str), (usize, &'a solidcraft_doc::Occurrence)>,
+}
+
+/// Indexed occurrence resolver matching [`occurrence_id`] for batch commands such as
+/// `joint.rigid_group`, avoiding a linear scan of occurrences and components per entry.
+struct OccurrenceLookup<'a> {
+    session: &'a Session,
+    doc: &'a Document,
+    inactive: BTreeSet<u64>,
+    active_by_id: HashMap<u64, (usize, u64)>,
+    active_by_name: HashMap<&'a str, (usize, u64)>,
+    comp_ids: std::collections::HashSet<u64>,
+    comp_by_name: HashMap<&'a str, Vec<u64>>,
+    first_occ_of_comp: HashMap<u64, &'a solidcraft_doc::Occurrence>,
+    all_by_id: HashMap<u64, &'a solidcraft_doc::Occurrence>,
+    path_lookup: std::cell::OnceCell<PathLookup<'a>>,
+}
+
+impl<'a> OccurrenceLookup<'a> {
+    fn of(session: &'a Session) -> Self {
+        let doc = &session.doc;
+        let inactive = doc.inactive_pattern_occurrences();
+        let mut active_by_id = HashMap::new();
+        let mut active_by_name = HashMap::new();
+        let mut first_occ_of_comp = HashMap::new();
+        let mut all_by_id = HashMap::new();
+        for (idx, o) in doc.occurrences.iter().enumerate() {
+            all_by_id.entry(o.id).or_insert(o);
+            first_occ_of_comp.entry(o.component).or_insert(o);
+            if !inactive.contains(&o.id) {
+                active_by_id.entry(o.id).or_insert((idx, o.id));
+                active_by_name.entry(o.name.as_str()).or_insert((idx, o.id));
+            }
+        }
+        let mut comp_ids = std::collections::HashSet::with_capacity(doc.components.len());
+        let mut comp_by_name: HashMap<&'a str, Vec<u64>> = HashMap::new();
+        for c in &doc.components {
+            comp_ids.insert(c.id);
+            comp_by_name.entry(c.name.as_str()).or_default().push(c.id);
+        }
+        Self {
+            session,
+            doc,
+            inactive,
+            active_by_id,
+            active_by_name,
+            comp_ids,
+            comp_by_name,
+            first_occ_of_comp,
+            all_by_id,
+            path_lookup: std::cell::OnceCell::new(),
+        }
+    }
+
+    fn resolve_value(&self, v: &Value, cmd: &str) -> Result<u64> {
+        let key = match v {
+            Value::Number(n) => n.to_string(),
+            Value::String(x) => x.clone(),
+            _ => return Err(bad(cmd, "an occurrence must be an id or a name")),
+        };
+        self.resolve_key(&key, cmd)
+    }
+
+    fn resolve_u64(&self, id: u64, cmd: &str) -> Result<u64> {
+        if id == 0 {
+            return Ok(0);
+        }
+        let key = id.to_string();
+        let by_name = self.active_by_name.get(key.as_str()).copied();
+        let by_id = self.active_by_id.get(&id).copied();
+        if let Some((_, found)) = match (by_name, by_id) {
+            (Some(a), Some(b)) => Some(if a.0 <= b.0 { a } else { b }),
+            (a, b) => a.or(b),
+        } {
+            return Ok(found);
+        }
+        self.resolve_key(&key, cmd)
+    }
+
+    fn resolve_key(&self, key: &str, cmd: &str) -> Result<u64> {
+        if key == "0" || key.eq_ignore_ascii_case("root") {
+            return Ok(0);
+        }
+        let parsed_id = key.parse::<u64>().ok().filter(|id| id.to_string() == key);
+        let by_name = self.active_by_name.get(key).copied();
+        let by_id = parsed_id.and_then(|id| self.active_by_id.get(&id).copied());
+        if let Some((_, id)) = match (by_name, by_id) {
+            (Some(a), Some(b)) => Some(if a.0 <= b.0 { a } else { b }),
+            (a, b) => a.or(b),
+        } {
+            return Ok(id);
+        }
+        let comp = if let Some(id) = parsed_id.filter(|id| self.comp_ids.contains(id)) {
+            Some(id)
+        } else if let Some(ids) = self.comp_by_name.get(key) {
+            if ids.len() > 1 {
+                let mut sorted = ids.clone();
+                sorted.sort_unstable();
+                let list = sorted.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
+                return Err(bad(cmd, format!("ambiguous component `{key}`; matching IDs: {list}; use a numeric component ID")));
+            }
+            ids.first().copied()
+        } else {
+            (key == self.doc.name).then_some(0)
+        };
+        if let Some(id) = comp.and_then(|c| self.first_occ_of_comp.get(&c).map(|o| o.id)) {
+            return Ok(id);
+        }
+        self.occurrence_on_path(key, cmd)?.ok_or_else(|| bad(cmd, no_occurrence(self.session, key)))
+    }
+
+    fn occurrence_on_path(&self, key: &str, cmd: &str) -> Result<Option<u64>> {
+        if !key.contains('/') {
+            return Ok(None);
+        }
+        let table = self.path_lookup.get_or_init(|| {
+            let mut by_id = HashMap::new();
+            let mut by_name = HashMap::new();
+            for (idx, o) in self.doc.occurrences.iter().enumerate() {
+                if !self.inactive.contains(&o.id) {
+                    by_id.entry((o.parent, o.id)).or_insert((idx, o));
+                    by_name.entry((o.parent, o.name.as_str())).or_insert((idx, o));
+                }
+            }
+            PathLookup { by_id, by_name }
+        });
+        let (mut component, mut path) = (0, Vec::new());
+        for step in key.split('/').map(str::trim) {
+            if path.len() >= solidcraft_doc::MAX_PLACEMENT_DEPTH {
+                return Ok(None);
+            }
+            let by_name = table.by_name.get(&(component, step)).copied();
+            let by_id = step.parse::<u64>().ok().filter(|id| id.to_string() == step).and_then(|id| table.by_id.get(&(component, id)).copied());
+            let Some((_, o)) = (match (by_name, by_id) {
+                (Some(a), Some(b)) => Some(if a.0 <= b.0 { a } else { b }),
+                (a, b) => a.or(b),
+            }) else {
+                return Ok(None);
+            };
+            component = o.component;
+            path.push(o.id);
+        }
+        let Some(&id) = path.last() else { return Ok(None) };
+        if self.occurrence_path(id).as_ref() != Some(&path) {
+            return Err(bad(
+                cmd,
+                format!("`{key}` is inside another copy of its sub-assembly: name the part by its first placement, or the copy itself"),
+            ));
+        }
+        Ok(Some(id))
+    }
+
+    fn occurrence_path(&self, occurrence: u64) -> Option<Vec<u64>> {
+        let mut path = Vec::new();
+        let mut cur = occurrence;
+        while let Some(o) = self.all_by_id.get(&cur).copied() {
+            if path.len() >= 64 {
+                return None;
+            }
+            path.push(o.id);
+            if o.parent == 0 {
+                path.reverse();
+                return Some(path);
+            }
+            cur = self.first_occ_of_comp.get(&o.parent)?.id;
+        }
+        None
+    }
+}
+
 /// The occurrence whose bodies are nearest a world point (0 = root bodies).
 pub(crate) fn occurrence_at(s: &Session, p: Vec3) -> Option<u64> {
     placement_at(s, p).map(|path| path.last().copied().unwrap_or(0))
@@ -2309,10 +2482,15 @@ fn not_placed_by_mirror(s: &Session, side: &JointOrigin, cmd: &str) -> Result<()
 /// bodies of one component (a multi-body STEP import, #1239) say how to get two components.
 fn check_sides(s: &Session, a: &JointOrigin, b: &JointOrigin, cmd: &str) -> Result<()> {
     use joints::Inside;
-    let named = |occurrence: u64| s.doc.occurrences.iter().find(|o| o.id == occurrence).map(|o| o.name.clone()).unwrap_or_default();
     // Where each side is in a linked subassembly, as the solver takes it.
     let inside = if s.doc.links.is_empty() { Vec::new() } else { s.doc.sides_inside(&[a, b]) };
     let (on_a, on_b) = (inside.first().copied().unwrap_or(Inside::Outside), inside.get(1).copied().unwrap_or(Inside::Outside));
+    check_sides_inside(&s.doc, a, b, on_a, on_b, cmd)
+}
+
+fn check_sides_inside(doc: &Document, a: &JointOrigin, b: &JointOrigin, on_a: joints::Inside, on_b: joints::Inside, cmd: &str) -> Result<()> {
+    use joints::Inside;
+    let named = |occurrence: u64| doc.occurrences.iter().find(|o| o.id == occurrence).map(|o| o.name.clone()).unwrap_or_default();
     if let Some(top) = [on_a, on_b].into_iter().find_map(|on| match on {
         Inside::Elsewhere { top } => Some(top),
         _ => None,
@@ -2339,7 +2517,7 @@ fn check_sides(s: &Session, a: &JointOrigin, b: &JointOrigin, cmd: &str) -> Resu
                 ));
             }
             (Inside::With { top }, Inside::With { .. }) => {
-                let flexible = s.doc.links.values().filter_map(|link| link.tree.as_ref()).any(|tree| tree.flexible.contains_key(&top));
+                let flexible = doc.links.values().filter_map(|link| link.tree.as_ref()).any(|tree| tree.flexible.contains_key(&top));
                 return Err(bad(
                     cmd,
                     if flexible {
@@ -2932,12 +3110,123 @@ fn rigid_group(s: &mut Session, p: &Value) -> Result<Value> {
     if list.len() < 2 || list.len() > 1000 {
         return Err(bad(cmd, "`occurrences` must list 2…1000 occurrences"));
     }
-    let ids: Vec<u64> = list.iter().map(|v| occurrence_id(s, Some(v), cmd)).collect::<Result<_>>()?;
+    let lookup = OccurrenceLookup::of(s);
+    let ids: Vec<u64> = list.iter().map(|v| lookup.resolve_value(v, cmd)).collect::<Result<_>>()?;
     let first = ids.first().copied().unwrap_or(0);
-    let mut made = Vec::new();
-    for other in ids.iter().skip(1) {
-        let r = as_built(s, &json!({"type": "rigid", "a": first, "b": other, "name": format!("Rigid Group {first}:{other}")}))?;
-        made.push(r["joint"].as_u64().ok_or_else(|| bad(cmd, "the joint made has no id"))?);
+
+    // Precompute every occurrence's world transform once so building the N - 1 as-built rigid
+    // joints stays linear in the assembly size instead of scanning occurrences and solving per pair.
+    let mut worlds = HashMap::with_capacity(s.doc.occurrences.len());
+    for (o, world) in s.doc.occurrences.iter().zip(joints::occurrence_worlds(&s.doc)) {
+        worlds.entry(o.id).or_insert(world);
+    }
+    let world_of = |occ: u64| if occ == 0 { solidcraft_doc::IDENTITY } else { worlds.get(&occ).copied().unwrap_or(solidcraft_doc::IDENTITY) };
+
+    let count = ids.len().saturating_sub(1);
+    let mut names: Vec<String> = Vec::with_capacity(count);
+    let mut sides: Vec<JointOrigin> = Vec::with_capacity(count * 2);
+    let mut inv_a_cached: Option<(u64, solidcraft_doc::Mat)> = None;
+    for &other in ids.iter().skip(1) {
+        let oa = lookup.resolve_u64(first, "joint.as_built")?;
+        let ob = lookup.resolve_u64(other, "joint.as_built")?;
+        let w = world_of(ob);
+        let inv_a = match inv_a_cached {
+            Some((id, inv)) if id == oa => inv,
+            _ => {
+                let ta = world_of(oa);
+                let inv = solidcraft_doc::mat_inverse(&ta).ok_or_else(|| bad("joint.as_built", "occurrence transform"))?;
+                inv_a_cached = Some((oa, inv));
+                inv
+            }
+        };
+        let inv_b = solidcraft_doc::mat_inverse(&w).ok_or_else(|| bad("joint.as_built", "occurrence transform"))?;
+        let a = JointOrigin::new(oa, joints::frame_snap(&solidcraft_doc::mat_mul(&inv_a, &w)));
+        let b = JointOrigin::new(ob, joints::frame_snap(&solidcraft_doc::mat_mul(&inv_b, &w)));
+        names.push(format!("Rigid Group {first}:{other}"));
+        sides.push(a);
+        sides.push(b);
+    }
+    drop(lookup);
+
+    s.doc.through_subassemblies(&mut sides);
+    let inside = if s.doc.links.is_empty() {
+        Vec::new()
+    } else {
+        let refs: Vec<&JointOrigin> = sides.iter().collect();
+        s.doc.sides_inside(&refs)
+    };
+    let mirrored: std::collections::HashSet<u64> = s.doc.assembly.mirrors.iter().map(|m| m.occurrence).collect();
+    let existing = s.doc.assembly.joints.len();
+    for (k, [a, b]) in sides.as_chunks::<2>().0.iter().enumerate() {
+        if existing + k >= 10_000 {
+            return Err(EngineError::Other("too many joints".into()));
+        }
+        let on_a = inside.get(2 * k).copied().unwrap_or(joints::Inside::Outside);
+        let on_b = inside.get(2 * k + 1).copied().unwrap_or(joints::Inside::Outside);
+        check_sides_inside(&s.doc, a, b, on_a, on_b, "joint.create")?;
+        if !mirrored.is_empty() {
+            for side in [a, b] {
+                for id in std::iter::once(side.occurrence).chain(side.inside.iter().copied()) {
+                    if mirrored.contains(&id) {
+                        super::component::mirror::placed_by_mirror(s, id, "joint.create")?;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut made = Vec::with_capacity(count);
+    {
+        let doc = s.doc_mut();
+        let first_id = doc.allocate_ids(count)?;
+        doc.assembly.joints.reserve(count);
+        let mut side_iter = sides.into_iter();
+        for (k, name) in names.into_iter().enumerate() {
+            let Some(a) = side_iter.next() else { break };
+            let Some(b) = side_iter.next() else { break };
+            let id = first_id + k as u64;
+            made.push(id);
+            doc.assembly.joints.push(Joint {
+                id,
+                name,
+                kind: JointKind::Rigid,
+                a,
+                b,
+                values: Vec::new(),
+                limits: Vec::new(),
+                flip: true,
+                offset: 0.0,
+                angle: 0.0,
+                suppressed: false,
+                exprs: JointExprs::default(),
+                offset_xy: [0.0; 2],
+                captured: None,
+                base_values: None,
+                base_exprs: Vec::new(),
+                starts_at: None,
+                constraint: None,
+                dynamics: Vec::new(),
+            });
+        }
+    }
+    if !s.visibility.hidden_joints.is_empty() {
+        let made_set: std::collections::HashSet<u64> = made.iter().copied().collect();
+        s.visibility.hidden_joints.retain(|h| !made_set.contains(h));
+    }
+
+    reexpress(s);
+    recouple(s);
+    let rev = s.revision;
+    let mut sol = resolve_with_analysis(s, &BTreeMap::new(), joints::Analysis::Placement, true);
+    if !sol.conflicts.is_empty() {
+        for &id in &made {
+            if sol.conflicts.iter().any(|(c, ..)| *c == id) && close_by_half_turn(s, id, &sol) {
+                sol = resolve_with_analysis(s, &BTreeMap::new(), joints::Analysis::Placement, true);
+            }
+        }
+    }
+    if s.revision == rev {
+        s.record_joints_placed(&sol);
     }
     reply(cmd, RigidGroupResult { joints: made, param_warnings: Vec::new() })
 }

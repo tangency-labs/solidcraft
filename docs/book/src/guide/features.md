@@ -62,6 +62,11 @@ does the same.
 | Construct | offset plane (at a distance or through a point), plane at angle, plane along path |
 | Inspect | measure, section analysis, interference, compare bodies, curvature comb and map, zebra, draft, minimum radius, isocurves, centre of mass, surface types |
 
+**Move/Copy** (M) can move several parts in succession. Select a body or component, position it
+and click **Apply**. The window stays open with the selection cleared, ready for the next part.
+To move the same part again, select it again. **Done** applies the last move and closes the
+window. **Cancel** discards the current preview and keeps moves and copies already applied.
+
 **Surface Types** (Solid › Inspect) colours every face by the surface the kernel stores it on, in
 the same colours as Component Colors: a plane keeps the body grey, and a cylinder, cone, sphere,
 torus, B-spline, NURBS surface, revolved profile, blend or sweep each has a colour of its own. Use
@@ -437,8 +442,9 @@ Fillets and chamfers handle straight edges between planar faces, whole smooth lo
 neighbouring edges with mitred or spherical corners, and closed chains of curved edges (a rolling
 ball). See the roadmap's [known limitations](https://github.com/tangency-labs/solidcraft/blob/main/docs/roadmap-detail.md#known-limitations) for the rest.
 
-In **Fillet**, pick a vertex to select the edges that meet there. On a box, one corner
-selects three whole edges. Pick any of those edges again to leave it sharp.
+In **Fillet**, a click at a box corner still picks one edge. To round all three edges,
+press and hold at the corner and choose the vertex in **Select Other**. You can also
+select the vertex before opening Fillet. Pick any of those edges again to leave it sharp.
 **Tangent Chain** applies as it does to individual edge picks.
 
 For example, on a box with a corner at the origin, the following command rounds

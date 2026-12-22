@@ -4178,7 +4178,7 @@ mod tests {
     }
 
     #[test]
-    fn fillet_clicking_a_vertex_with_chain_off_offers_corner_setback() {
+    fn fillet_keeps_a_plain_corner_click_on_one_edge_and_offers_the_vertex_in_select_other() {
         let mut h = Harness::new();
         h.call("ui.resize", json!({"width":1400,"height":1000}));
         sample(&mut h);
@@ -4188,6 +4188,9 @@ mod tests {
         h.frames(4);
         h.step(&json!({"click":{"handle":"dialog:Tangent Chain"}})).unwrap();
         h.step(&json!({"click":{"world":[10,0,5]}})).unwrap();
+        assert_eq!(parameters(&h)["edges"].as_array().unwrap().len(), 1);
+        h.step(&json!({"hold":{"world":[10,0,5]}})).unwrap();
+        h.step(&json!({"click":{"handle":"select_other:0"}})).unwrap();
         h.frames(3);
         let p = parameters(&h);
         assert_eq!(p["tangent_chain"], false);
