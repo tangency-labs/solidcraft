@@ -506,8 +506,9 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             if !(d.is_finite() && d > 0.0) {
                 return Err(DocError::Invalid("Inset Surface: the distance must be more than 0".into()));
             }
-            // The offsets fit within a millionth of the sheet's size, at least 10 nm.
-            let tolerance = (mb.body.size() * 1e-6).max(1e-5);
+            // The offsets fit as Offset Curve's do by default (0.01 mm), closer on a small sheet
+            // (1/2000 of its size) and for a small distance (a hundredth of it), at least 10 nm.
+            let tolerance = 0.01f64.min(mb.body.size() * 5e-4).min(d * 1e-2).max(1e-5);
             let made = kernel::inset_face(&mb.body, 0, d, &crate::plain(keep), tolerance)?;
             let made = Traced::step(made, &[&mb.traced()]);
             if let Some(slot) = st.bodies.get_mut(i) {
