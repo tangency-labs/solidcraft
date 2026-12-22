@@ -120,7 +120,7 @@ fn after_it_the_body_is_a_solid_and_other_sheets_go_on() {
     let (sheet, flat) = (volume(&s, "Plate"), run(&mut s, FLAT, json!({"body": "Plate"})));
     run(&mut s, END, json!({"body": "Plate"}));
     // The gusset stands on the base, short of the bend.
-    let reply = run(&mut s, "solid.box", json!({"origin": [28, 20, T], "length": 4, "width": 10, "height": 6, "operation": "join"}));
+    let reply = run(&mut s, "solid.box", json!({"corner": [28, 20, T], "length": 4, "width": 10, "height": 6, "operation": "join"}));
     assert_eq!(warning(&reply), "", "{reply}");
     assert!(near(volume(&s, "Plate"), sheet + 240.0), "{}", volume(&s, "Plate"));
     assert_eq!(run(&mut s, FLAT, json!({"body": "Plate"})), flat);
@@ -156,7 +156,7 @@ fn moved_and_mirrored_bodies_keep_their_flat() {
 #[test]
 fn what_cannot_go_there_says_why() {
     let mut s = plate();
-    run(&mut s, "solid.box", json!({"origin": [0, 100, 0], "length": 5, "width": 5, "height": 5, "body_name": "Block"}));
+    run(&mut s, "solid.box", json!({"corner": [0, 100, 0], "length": 5, "width": 5, "height": 5, "body_name": "Block"}));
     assert!(refused(&mut s, END, json!({"body": "Block"})).contains("Block"));
     run(&mut s, "sheet.unfold", json!({}));
     assert!(refused(&mut s, END, json!({})).contains("is laid flat: refold it"));
