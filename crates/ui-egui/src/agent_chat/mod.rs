@@ -4225,7 +4225,8 @@ fn toggle_model_changes(app: &mut SolveApp, index: usize) {
 /// The requests the agent's tools sent through the chat's endpoint: each one passes the gate.
 fn pump_tools(app: &mut SolveApp) {
     if let Some(tab) = app.agent_chat.target_tab().filter(|tab| *tab != app.docs.current_tab()) {
-        let SolveApp { agent_chat, docs, preferences, policy, control_held, chat_jobs, .. } = app;
+        let SolveApp { session: shown, agent_chat, docs, preferences, policy, control_held, chat_jobs, .. } = app;
+        let shown_unsaved = has_unsaved_changes(shown);
         if let Some(slot) = docs.slot_for_tab_mut(tab) {
             pump_tools_for(
                 agent_chat,
@@ -4236,11 +4237,18 @@ fn pump_tools(app: &mut SolveApp) {
                 Some(control_held),
                 Some(&mut chat_jobs.held),
                 false,
+                Some(shown_unsaved),
             );
         }
         return;
     }
-    pump_tools_for(&mut app.agent_chat, &mut app.session, &app.preferences, &app.policy, &mut app.chat_jobs.held, None, None, true);
+    pump_tools_for(&mut app.agent_chat, &mut app.session, &app.preferences, &app.policy, &mut app.chat_jobs.held, None, None, true, None);
+}
+
+/// Whether putting another design in place of `session`'s loses work. An import not changed
+/// since it was opened is all in its file.
+fn has_unsaved_changes(session: &solidcraft_engine::Session) -> bool {
+    session.is_dirty() && !session.unchanged_import()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4253,6 +4261,8 @@ fn pump_tools_for(
     mut foreground_held: Option<&mut std::collections::VecDeque<ControlRequest>>,
     mut document_routed_held: Option<&mut std::collections::VecDeque<ControlRequest>>,
     foreground: bool,
+    // `None` while `session` is the design shown; else whether the one shown has unsaved changes.
+    shown_unsaved: Option<bool>,
 ) {
     let Some(rx) = chat.tools_rx.take() else { return };
     let configured = preferences.agent_chat_turn_limit;
@@ -4323,11 +4333,16 @@ fn pump_tools_for(
         // An ACP agent has the machine already: it is asked nothing about files, plugin runs or
         // uploads. An endpoint's model, or an agent not known, is (`gate::Reach`).
         let reach = if chat.running_kind == Some(agents::Kind::Acp) { gate::Reach::OwnFiles } else { gate::Reach::AppOnly };
-        let judged = gate::request_as(&req.method, &req.params, undo_left, reach);
+        // A request that names its design replaces the one shown, if it replaces any.
+        let unsaved = match shown_unsaved {
+            Some(shown) if names_document(&req) => shown,
+            _ => has_unsaved_changes(session),
+        };
+        let judged = gate::request_on(&req.method, &req.params, undo_left, reach, unsaved);
         // A question the gate asks is covered only by answers for each command that asks it (a
         // batch's file steps by their own ids), never by an answer for some other batch.
         let (tool, always) = if matches!(judged, gate::Verdict::Ask(_)) {
-            let keys = gate::asking_keys_as(&req.method, &req.params, undo_left, reach);
+            let keys = gate::asking_keys_on(&req.method, &req.params, undo_left, reach, unsaved);
             let always = policy_mode.is_none() && keys.iter().all(|k| agents::always_allowed(preferences, &chat.running_id, k));
             (keys.join("\n"), always)
         } else {
@@ -4662,7 +4677,7 @@ fn poll_background_chats(app: &mut SolveApp, ctx: &egui::Context) {
                 for (endpoint, models) in chat.models_cache.drain() {
                     agent_chat.models_cache.insert(endpoint, models);
                 }
-                pump_tools_for(&mut chat, session, preferences, policy, &mut chat_jobs.held, Some(control_held), None, false);
+                pump_tools_for(&mut chat, session, preferences, policy, &mut chat_jobs.held, Some(control_held), None, false, None);
             } else if let Some(target_slot) = docs.slot_for_tab_mut(target) {
                 release_idle |= poll_background_events(
                     &mut chat,
@@ -4690,6 +4705,7 @@ fn poll_background_chats(app: &mut SolveApp, ctx: &egui::Context) {
                     Some(control_held),
                     Some(&mut chat_jobs.held),
                     false,
+                    Some(has_unsaved_changes(session)),
                 );
             }
             let target_busy = if target == current_tab {
@@ -4707,7 +4723,8 @@ fn poll_background_chats(app: &mut SolveApp, ctx: &egui::Context) {
             }
             continue;
         }
-        let SolveApp { docs, preferences, policy, agent_chat, control_held, chat_jobs, .. } = app;
+        let SolveApp { session: shown, docs, preferences, policy, agent_chat, control_held, chat_jobs, .. } = app;
+        let shown_unsaved = has_unsaved_changes(shown);
         let Some(slot) = docs.slot_mut(idx) else { continue };
         take_loaded_on(&mut slot.agent_chat, ctx);
         if poll_background_events(&mut slot.agent_chat, &mut slot.session, &slot.cam, preferences, policy, &entries, viewport_dark, show_grid) {
@@ -4729,6 +4746,7 @@ fn poll_background_chats(app: &mut SolveApp, ctx: &egui::Context) {
             (!preferences.agent_follow_opened_tabs).then_some(control_held),
             Some(&mut chat_jobs.held),
             false,
+            Some(shown_unsaved),
         );
         if slot.jobs.chat_jobs.has_chat_work() {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
