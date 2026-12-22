@@ -1431,7 +1431,7 @@ fn add_copy<O: SolutionObject>(sols: &mut SolutionArray<O>, i: usize) -> Result<
 /// # Errors
 ///
 /// Those of the surface evaluation: [`SolidError::Unported`] and cancellation.
-fn start_at_a_pole(
+pub(super) fn start_at_a_pole(
     k: &Kernel,
     surface: &Surface,
     uv: Point2,

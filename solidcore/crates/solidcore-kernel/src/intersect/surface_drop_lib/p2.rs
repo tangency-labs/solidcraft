@@ -70,6 +70,9 @@
 //!   the point the pole point continues (the drop point, the span's start) is on that
 //!   end: upstream's in-domain image of the natural domain could put the point across
 //!   the seam from its curve, out of a drop domain that ends there ([`keep_seam_side`]).
+//! - **A point near a pole.** Not upstream (#29854): a drop point the singularity test
+//!   reads as singular is on the pole only within the larger of the drop's tolerance and
+//!   the zone tolerance of it ([`only_at_a_pole`]), as a drop's start is (#32208).
 //! - **Not ported here.** The `SM_DEBUG_CODE` blocks, the `SM_ASSERT`s and the
 //!   messages (`MSG` at 2000 control points).
 
@@ -84,7 +87,7 @@ use crate::geom::geom_utility::p1::{
 };
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
 use crate::geom::solution_array::SolutionArray;
-use crate::geom::tol::scaled_zero2;
+use crate::geom::tol::{scaled_zero2, ZONE_TOL_3D};
 use crate::geom::vector2d::{Point2, Vec2};
 use crate::geom::vector3d::{Point3, Vec3};
 use crate::kernel::Kernel;
@@ -98,6 +101,7 @@ use crate::surface::offset_surface::OffsetSurface;
 use crate::surface::surface::p1::{map_to_2d_dir, zone_tol_3d};
 use crate::surface::surface::p2::{drop_vectors, SurfaceKind};
 use crate::surface::surface::p4::NoObject;
+use crate::surface::surface::p5::Singularity;
 use crate::surface::surface::p7::{approx_derivative_lengths, drop_vectors_at};
 use crate::surface::surface::Surface;
 use crate::topology::ObjectHandle;
@@ -105,6 +109,7 @@ use crate::topology::ObjectHandle;
 use super::boundary_moves::{fix_boundary_curves_bounded, MoveBound};
 use super::knot_lines::KnotLines;
 use super::p1::{fix_boundary_curves, DropPt, SM_ERR_OUTSIDE_OF_DOMAIN, SM_SUCCESS};
+use super::p3::start_at_a_pole;
 
 /// `SM_ERR_INVALID_INPUT` (`SmMessages.h`).
 pub use crate::error::SM_ERR_INVALID_INPUT;
@@ -348,7 +353,8 @@ fn is_between(c: f64, a: f64, b: f64) -> bool {
 }
 
 /// `crSurface.IsSingularity(uv, eSingularDirection, dTol3d)` (virtual: the plane
-/// override, the base body otherwise; `bPtTestOnly` defaults to `FALSE`).
+/// override, the base body otherwise; `bPtTestOnly` defaults to `FALSE`), only at a pole
+/// (not upstream, [`only_at_a_pole`]).
 fn is_singularity(
     k: &Kernel,
     surface: &Surface,
@@ -356,11 +362,12 @@ fn is_singularity(
     tol: f64,
 ) -> Result<(bool, SurfParamType)> {
     let r = surface.is_singularity(k, uv, tol, false)?;
-    Ok((r.singular, r.direction))
+    only_at_a_pole(k, surface, uv, r, None, tol)
 }
 
 /// `crSurface.IsSingularity(uv, lSingularities, pPolePoints, eSingularDirection,
-/// dTol3d)` (virtual: the plane override, the base body otherwise).
+/// dTol3d)` (virtual: the plane override, the base body otherwise), only at a pole (not
+/// upstream, [`only_at_a_pole`]).
 fn is_singularity_with_poles(
     k: &Kernel,
     surface: &Surface,
@@ -377,7 +384,55 @@ fn is_singularity_with_poles(
         tol,
         false,
     )?;
-    Ok((r.singular, r.direction))
+    let poles = <&[Point3; 4]>::try_from(pole_points).ok();
+    only_at_a_pole(k, surface, uv, r, poles.map(|p| (singularities, p)), tol)
+}
+
+/// Not upstream (#29854): the singularity test's answer `found` for `uv`, kept only where
+/// the surface point lies within the larger of `tol` and the zone tolerance of a pole
+/// ([`start_at_a_pole`], the test of a drop's start). `poles` are the surface's singular
+/// sides and their points, when known.
+///
+/// The test also reads a point as singular by its derivatives alone, in a band that grows
+/// with the surface: on a sphere of radius 100 it holds points 1.5e-4 from the pole. The
+/// drop gives a point on a pole the parameter of its curve's tangent, as the pole is one
+/// point; off the pole that moves it: the end of a circle passing 2e-5 beside a sphere's
+/// pole went to the longitude of its tangent, a quarter turn and 2.8e-5 away.
+///
+/// # Errors
+///
+/// Those of the singularities and the surface evaluation: [`SolidError::Unported`] and
+/// cancellation.
+fn only_at_a_pole(
+    k: &Kernel,
+    surface: &Surface,
+    uv: Point2,
+    found: Singularity,
+    poles: Option<(u32, &[Point3; 4])>,
+    tol: f64,
+) -> Result<(bool, SurfParamType)> {
+    let answer = (found.singular, found.direction);
+    if !found.singular || found.direction == SurfParamType::Neither {
+        return Ok(answer);
+    }
+    let tol = max2(tol, ZONE_TOL_3D);
+    let at_pole = if let Some((sides, points)) = poles {
+        start_at_a_pole(k, surface, uv, sides, points, tol)?
+    } else {
+        // no pole to measure from: the answer stands
+        let Some(s) = ignored(surface.get_singularities(k, true, false))? else {
+            return Ok(answer);
+        };
+        let Some(points) = s.pole_points.filter(|_| s.singular != SS_NONE) else {
+            return Ok(answer);
+        };
+        start_at_a_pole(k, surface, uv, s.singular, &points, tol)?
+    };
+    Ok(if at_pole {
+        answer
+    } else {
+        (false, SurfParamType::Neither)
+    })
 }
 
 /// `crSurface.IsOnSeam(uv, &dTol3d)` (virtual: the plane override, never on a seam;
