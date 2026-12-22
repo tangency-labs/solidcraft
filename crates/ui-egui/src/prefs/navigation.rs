@@ -292,6 +292,7 @@ fn orbit(app: &mut SolveApp, ui: &mut egui::Ui, t: &Tokens) {
             });
         });
         roll_key_row(app, ui, t);
+        level_key::row(app, ui, t);
     });
 }
 

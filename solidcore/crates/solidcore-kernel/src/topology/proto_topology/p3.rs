@@ -525,6 +525,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             };
             let apart = vertex_point(pc1)?.distance(vertex_point(pc2)?);
             if apart.is_nan() || apart > tol {
+                self.apart_vertex_crossings += 1;
                 return Ok((None, false));
             }
         }
@@ -3280,7 +3281,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
     ///
     /// Those of [`edge_piece_in_face_band`]; [`SolidError::InvalidInput`] for a deleted
     /// listed object.
-    fn is_same_edge_face_crossing(
+    pub(super) fn is_same_edge_face_crossing(
         &self,
         k: &Kernel,
         geometry: &impl ProtoBrep<O>,
