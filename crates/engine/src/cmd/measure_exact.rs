@@ -30,7 +30,8 @@ pub(crate) fn patch_area(body: &Body, mesh: &Mesh, patch: &[usize]) -> Option<f6
         }
         FaceSurface::Sphere { radius, .. } => surface_faces(body, patch, radius * 1e-6),
         FaceSurface::Cone { .. } => surface_faces(body, patch, body.size() * 1e-6),
-        FaceSurface::Torus { major, minor, .. } => surface_faces(body, patch, (major + minor) * 1e-6),
+        // A lemon's ring radius is negative (#34092): the torus's size is its ring's length.
+        FaceSurface::Torus { major, minor, .. } => surface_faces(body, patch, (major.abs() + minor) * 1e-6),
     }
 }
 
