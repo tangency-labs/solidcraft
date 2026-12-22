@@ -4717,6 +4717,25 @@ fn a_point_inside_a_joined_pocket_fill_is_not_outside() {
     );
 }
 
+/// #36299: the +x ray from the point above meets the join first at the vertex 4.6 mm away
+/// (2.3, 10.0202, -12.7808), whose edges and faces vote for different regions. The
+/// classification refuses that ray and fires its next one (above); a ray fire, which answers
+/// what the ray meets and not where its start lies, still names the vertex.
+#[test]
+fn a_ray_through_a_vertex_whose_votes_split_still_names_the_vertex() {
+    use solidcore_ops::RayEntity;
+    all_fixes();
+    let joined = traced_operands("issue_36299_run_on_arch_union")("joined");
+    let (_, order) = joined.to_record().unwrap();
+    let p = [-2.3, 10.020204102886728, -12.78078257057836];
+    let hit = joined
+        .fire_ray(&order, p, [1.0, 0.0, 0.0])
+        .unwrap()
+        .unwrap();
+    assert!(matches!(hit.entity, RayEntity::Vertex(_)), "{hit:?}");
+    assert!((hit.distance - 4.6).abs() < 1e-9, "{hit:?}");
+}
+
 #[test]
 fn a_refused_empty_cut_names_a_vertex_of_the_body_outside_the_tool() {
     all_fixes();

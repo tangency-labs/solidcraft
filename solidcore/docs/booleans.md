@@ -252,7 +252,9 @@ interval in turn for A's faces, 0.456789 for B's) and classifies it against the 
   the ray fails too. An edge's two faces bound the space round the vertex only near that edge: a
   ray leaving the vertex across the end of a seam between tangent faces, under the face that ends
   the seam, is on the far side of the seam's faces and still in the material. Every ray failing
-  leaves the point unclassified (`QueryFailure::RegionNotFound`).
+  leaves the point unclassified (`QueryFailure::RegionNotFound`). The split vote is refused only
+  where the region is read (the classification, region nesting): the body's ray fire
+  (`ray_fire_kept`), which answers what the ray meets, returns the vertex hit with no region.
 
 **What reads S.** The hits are roots on the surfaces themselves: a procedural blend is evaluated as
 its net only for the solve's rough guess, and the local solve meets its tolerance on S
