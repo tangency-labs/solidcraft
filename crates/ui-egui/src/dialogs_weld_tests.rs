@@ -1157,13 +1157,20 @@ fn a_row_of_spots_opened_in_the_panel_stays_a_row() {
         h.frames(4);
         assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
         assert_eq!(saved(&h), before, "OK with nothing changed keeps the row");
+        edit(&mut h.app, id);
+        h.frames(2);
+        // An emptied distance is refused, by pitch too: the row never turns into single spots.
+        let d = h.app.dialog.as_mut().unwrap();
+        let Kind::Weld(state) = &mut d.kind else { panic!() };
+        state.panel.size.o.clear();
+        let emptied = request(d).unwrap();
+        assert!(h.app.session.weld_settings(&emptied).is_err(), "{emptied}");
         if row == SpotRow::Pitch {
             continue;
         }
-        edit(&mut h.app, id);
-        h.frames(2);
         let d = h.app.dialog.as_mut().unwrap();
         let Kind::Weld(state) = &mut d.kind else { panic!() };
+        state.panel.size.o = "10".into();
         state.panel.size.n = "6".into();
         d.confirm = true;
         h.frames(4);
@@ -1196,6 +1203,13 @@ fn an_edited_weld_keeps_the_settings_the_panel_does_not_show() {
         assert_eq!(again, saved, "{weld}");
         let mut d = app.dialog.take().unwrap();
         let Kind::Weld(state) = &mut d.kind else { panic!() };
+        // A spot's look stays with the spot: another type starts with its own, and it is back with it.
+        let (kind, look) = (state.panel.weld_type, state.panel.spot_look);
+        use crate::weld_panel::WeldType::{Seam, Spot};
+        state.panel.pick_type(if kind == Seam { Spot } else { Seam });
+        assert_eq!(params(state).unwrap()["spot_look"], "marks", "{weld}");
+        state.panel.pick_type(kind);
+        assert_eq!(state.panel.spot_look, look, "{weld}");
         applied_again(&app, state);
         d.inputs[0].items.clear();
         let new = app.session.weld_settings(&request(&d).unwrap()).unwrap();

@@ -219,6 +219,7 @@ pub struct WeldTypeDraft {
     blend_toes: bool,
     process: String,
     overlap: String,
+    spot_look: usize,
 }
 
 /// A length of an intermittent row on its run (6d): `start` mm from the run's first end and
@@ -1053,6 +1054,7 @@ impl WeldPanelState {
             blend_toes: std::mem::take(&mut self.blend_toes),
             process: std::mem::take(&mut self.process),
             overlap: std::mem::take(&mut self.overlap),
+            spot_look: std::mem::take(&mut self.spot_look),
         });
         // tacks and spots are numbered on their own, not as a row's lengths: no skip carries
         // over to or from them (pg2-4)
@@ -1070,6 +1072,7 @@ impl WeldPanelState {
             self.blend_toes = draft.blend_toes;
             self.process = draft.process;
             self.overlap = draft.overlap;
+            self.spot_look = draft.spot_look;
             return;
         }
         // An edge weld's width is asked only when typed: left empty, the cap spans the stack.

@@ -1141,7 +1141,9 @@ fn panel_params(p: &WeldPanelState) -> Result<Value, String> {
             WeldType::Surfacing => key != "w" || p.surfacing_rows,
             WeldType::Seam | WeldType::Plug | WeldType::Stud | WeldType::Edge => true,
         };
-        if visible && solidcraft_engine::doc::weld::size_keys(weld_type).contains(&key) && !value.trim().is_empty() {
+        // a row's inset goes along also when it is empty, which the weld refuses: without it the row
+        // would be laid as single spots
+        if visible && solidcraft_engine::doc::weld::size_keys(weld_type).contains(&key) && (key == "o" || !value.trim().is_empty()) {
             size.insert(key.into(), json!(value));
         }
     }
