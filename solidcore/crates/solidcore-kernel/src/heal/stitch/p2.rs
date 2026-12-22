@@ -2212,7 +2212,7 @@ pub(crate) fn seam_trims(k: &mut Kernel, b: &mut Brep) -> Result<()> {
             .into_iter()
             .step_by(2)
             .collect();
-        let mut faces = Vec::with_capacity(uses.len());
+        let mut faces = Vec::new();
         for &eu in &uses {
             faces.push(crate::topology::edgeuse::p1::face(b, eu)?);
         }
