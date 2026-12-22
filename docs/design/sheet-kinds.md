@@ -30,7 +30,7 @@ inside radius 3, under a rule with radius 2 and K 0.44 (0.69.0 nightly 20261221.
 | Recognize, from the same solid | a bend, R2 | 76.524 mm |
 
 One part, three flats. Steps 43 and 28 end this: a round is bent at the rule's radius by every
-route, so this one is 76.524 mm. A bend that needs another radius gets a different rule on that bend.
+route, so this one is 76.524 mm. Only a radius the user types for a bend makes it anything else.
 
 The aim is exactly one set of sheet master functions that everything builds on: panels, edges with
 their attributes, the rule, and one update. A tool only turns its inputs into surfaces and
@@ -530,10 +530,11 @@ radius under `ROLL_FROM` thicknesses (about five), is a **bend** at the two pane
 Any other cylinder or cone is a **roll**, and keeps its radius. So a corner is in the bend table,
 unfolds by the rule's K and gets its reliefs whichever tool made it.
 
-The bend takes the **rule's radius**, whatever radius the round was drawn or modeled at, and the
-step's result says so. The rule is the shop's tooling, and bend radii come from it, never from a
-modeled body (#6748). A bend that needs another radius gets it from a different rule on that bend
-(#34077, #35290).
+The bend takes the **rule's radius** by default, whatever radius the round was drawn or modeled at,
+and the step's result says so. The rule is the shop's tooling, and a radius is never read from a sketch
+or a modeled body (#6748, #34077, #35290). A user who wants another radius types it: each bend has an
+optional radius of its own, kept on that bend. Left empty, the bend follows the rule, and changes when
+the rule does.
 
 ### Material
 
