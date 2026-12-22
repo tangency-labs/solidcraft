@@ -602,6 +602,7 @@ fn a_closed_hollow_of_a_tiny_lens_builds_and_measures() {
 /// #36433: a spline side straight but for one raised control point has a bump 0.2 high and four
 /// 0.04 spans wide, between any few points of it. The display mesh the viewport draws and picks on
 /// has the bump: its faces' triangles, and the lines of the side's two edges.
+#[cfg(feature = "solidcore")]
 #[test]
 fn a_narrow_bump_in_a_spline_side_is_in_the_display_mesh() {
     let points: Vec<[f64; 2]> = (0..=200).map(|i| [f64::from(i) * 0.04, if i == 90 { 0.3 } else { 0.0 }]).collect();
