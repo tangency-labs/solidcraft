@@ -9,5 +9,27 @@
     "diagnostic.edge_face_start": "start face of {feature}",
     "diagnostic.edge_face_top": "top face of {feature}",
     "diagnostic.edge_made_by": "edge made by {features}"
+  },
+  "ar": {
+    "diagnostic.edge_between_faces": "الحافة حيث يلتقي {first} مع {second}",
+    "diagnostic.edge_deleted_source": "حافة من ميزة محذوفة",
+    "diagnostic.edge_face_base": "وجه القاعدة لـ {feature}",
+    "diagnostic.edge_face_bottom": "الوجه السفلي لـ {feature}",
+    "diagnostic.edge_face_end": "وجه النهاية لـ {feature}",
+    "diagnostic.edge_face_side": "الوجه الجانبي لـ {feature}",
+    "diagnostic.edge_face_start": "وجه البداية لـ {feature}",
+    "diagnostic.edge_face_top": "الوجه العلوي لـ {feature}",
+    "diagnostic.edge_made_by": "حافة أنشأتها {features}"
+  },
+  "he": {
+    "diagnostic.edge_between_faces": "הקצה שבו {first} פוגשת את {second}",
+    "diagnostic.edge_deleted_source": "קצה מתכונה שנמחקה",
+    "diagnostic.edge_face_base": "פאת הבסיס של {feature}",
+    "diagnostic.edge_face_bottom": "הפאה התחתונה של {feature}",
+    "diagnostic.edge_face_end": "פאת הסיום של {feature}",
+    "diagnostic.edge_face_side": "הפאה הצדדית של {feature}",
+    "diagnostic.edge_face_start": "פאת ההתחלה של {feature}",
+    "diagnostic.edge_face_top": "הפאה העליונה של {feature}",
+    "diagnostic.edge_made_by": "קצה שנוצר על ידי {features}"
   }
 }
