@@ -138,6 +138,29 @@ fn share_an_original(exec: &OffsetExecutive, a: FaceId, b: FaceId) -> bool {
         .any(|original| of_a.contains(original))
 }
 
+/// The copies, among the offset's faces, of the faces the shell opens. Such a copy is not an
+/// inset: it stays on the input's face and keeps that face's side, which points out of the
+/// cavity, where every inset's signed side points into it. Beside an inset that closes the
+/// cavity on the same plane it therefore reads as opposite, though the two close it from the
+/// same side: cancelling them would open the cavity there (solidcraft#32439).
+fn open_face_copies(exec: &OffsetExecutive, original: &Brep) -> Result<BTreeSet<FaceId>> {
+    let open: BTreeSet<FaceId> = exec.shell_faces().iter().copied().collect();
+    let mut copies = BTreeSet::new();
+    if open.is_empty() {
+        return Ok(copies);
+    }
+    for faceuse in exec.faceuse_to_faces.all_firsts() {
+        if original
+            .faceuse(faceuse)?
+            .face
+            .is_some_and(|f| open.contains(&f))
+        {
+            copies.extend(exec.faceuse_to_faces.seconds(faceuse));
+        }
+    }
+    Ok(copies)
+}
+
 struct Sheet {
     source: PlanarFace,
     brep: Brep,
@@ -280,7 +303,9 @@ fn put_sheet(sheets: &mut [Option<Sheet>], index: usize, sheet: Sheet) -> Result
     Ok(())
 }
 
-/// Remove only the shared regions of coincident, oppositely oriented planes.
+/// Remove only the shared regions of coincident, oppositely oriented planes. The copies of
+/// the faces the shell opens take no part ([`open_face_copies`]): the merge resolves what an
+/// inset shares with one.
 /// Copied patch attributes travel through the planar booleans; replacement and
 /// deletion notify under the offset result's caller-owned identities.
 ///
@@ -289,13 +314,18 @@ fn put_sheet(sheets: &mut [Option<Sheet>], index: usize, sheet: Sheet) -> Result
 pub(super) fn coincident_opposites(
     exec: &mut OffsetExecutive,
     k: &mut Kernel,
+    original: &Brep,
     b: &mut Brep,
     notifications: &mut OffsetNotifications<'_>,
 ) -> Result<()> {
     super::spurs::repair(exec, k, b, notifications)?;
     super::empty::remove(k, b, notifications)?;
+    let open_copies = open_face_copies(exec, original)?;
     let mut planes = Vec::new();
     for f in bp1::faces(b, None)? {
+        if open_copies.contains(&f) {
+            continue;
+        }
         if let Some(p) = planar_face(b, f)? {
             planes.push(p);
         }
