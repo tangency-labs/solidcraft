@@ -971,8 +971,8 @@ fn a_fold_in_a_flat_face_cancels_to_the_area_that_is_left() {
 /// A pyramid 6 mm high on a 10 mm square whose base is a fan about one point of its plane. The
 /// fan's signed areas add up to the square wherever the point lies. Beside one side of the
 /// square one triangle of the fan folds back, beside a corner two do, and what sticks out is
-/// covered once each way. Inside it nothing folds: that fan converts so already. The base is the square, in any position: 5 faces, 8 edges, 5
-/// vertices, 200 mm3.
+/// covered once each way. With the point inside the square nothing folds, and that fan converted
+/// before too. The base is the square, in any position: 5 faces, 8 edges, 5 vertices, 200 mm3.
 #[test]
 fn a_flat_fan_about_a_point_outside_its_face_is_that_face() {
     for (x, y) in [(3., 4.), (4., -3.), (13., 14.)] {
