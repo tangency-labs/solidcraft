@@ -2208,6 +2208,13 @@ fn one_reference_along_each_seam(sewn: &kernel::Body, seams: &[Vec<Vec3>], flip:
 /// rounded as between two surfaces. The solid is not changed. With `trim` both or first (alike
 /// for this pair: the solid is never cut) the surface's body is the cut-back surface sewn to every
 /// round; with `none` the surface is as it was and each round alone is a new surface body.
+///
+/// Where that face alone does not build (the seam runs on across an edge of the face onto
+/// others), every face of the solid the seam runs across is taken instead
+/// ([`kernel::faces_crossed_from`]: the picked face and the faces the surface cuts joined to it),
+/// and the round runs across them as it does across a surface's faces, meeting in a mitre where
+/// the seam turns at a sharp edge of the solid. What builds from the one face is never changed.
+/// Where the surface or the faces run on past the other, the round ends partway along the seam.
 fn round_to_solid_face(
     doc: &Document,
     st: &mut ModelState,
@@ -2237,6 +2244,51 @@ fn round_to_solid_face(
         kernel::copy_faces(&solid_shown.body, &[solid.point.0])?
     };
     let face = Traced::step(face, &[&solid_shown]);
+    let one_face = match round_to_faces(st, f, i, &sb, sheet, solid, &face, trim, extend, false, round) {
+        Ok(true) => return Ok(()),
+        Ok(false) => None,
+        Err(e) if stopped(&e) => return Err(e),
+        Err(e) => Some(e),
+    };
+    // The faces the seam runs across, when it runs on past the picked face's edges. Where there
+    // are any, the seam is theirs, and what refuses the round across them (a radius too large) is
+    // the reason. Where there are none, or they can't be told, the seam is the one face's: its
+    // refusal stands, or the round ends partway along the longer cut edge.
+    let crossed = if solid_shown.body.face_count() < 2 {
+        None
+    } else {
+        match kernel::faces_crossed_from(&solid_shown.body, &sb.body, solid.point.0, extend).map_err(DocError::from) {
+            Ok(faces) => faces,
+            Err(e) if stopped(&e) => return Err(e),
+            Err(_) => None,
+        }
+    };
+    let faces = match (crossed, one_face) {
+        (Some(faces), _) => Traced::step(faces, &[&solid_shown]),
+        (None, Some(e)) => return Err(e),
+        (None, None) => face,
+    };
+    round_to_faces(st, f, i, &sb, sheet, solid, &faces, trim, extend, true, round).map(|_| ())
+}
+
+/// [`round_to_solid_face`] with `faces` (copied out of the solid, the face at `solid`'s point
+/// among them) as the second surface: the surface body at `i` (`sb`, picked at `sheet`) and the
+/// faces cut each other, are sewn and rounded, and the result is written to `st` (nothing is
+/// written where it is refused). `false`, and nothing written, where they are not sewn along whole
+/// edges and `partway` does not let the round end there.
+fn round_to_faces(
+    st: &mut ModelState,
+    f: &Feature,
+    i: usize,
+    sb: &ModelBody,
+    sheet: &FaceAt,
+    solid: &FaceAt,
+    faces: &Traced,
+    trim: FilletTrim,
+    extend: bool,
+    partway: bool,
+    round: SeamBlend<'_>,
+) -> Result<bool> {
     let refused = |why: &str| {
         DocError::Invalid(format!(
             "Surface Fillet and Chamfer: `{}` doesn't meet the face of `{}` along whole edges{why}: the surface must reach across the \
@@ -2244,25 +2296,23 @@ fn round_to_solid_face(
             sheet.body, solid.body
         ))
     };
-    // The surface and `faces` (of the solid) cut by each other and sewn, and whether they were
-    // sewn along whole edges: every cut edge sewn to the other's along all its length. A surface
-    // narrower or wider than the faces leaves part of the longer cut edge free (the stitch split it
-    // where the other's ends lie). No seam at all is two that don't meet.
-    let sew = |faces: &Traced| -> Result<(Traced, bool)> {
-        let (ts, tf) =
-            kernel::mutual_trim(&sb.body, &faces.body, kernel::TrimKeep::Side(sheet.point.0), kernel::TrimKeep::Side(solid.point.0), extend)?;
-        let (ts, tf) = (Traced::step(ts, &[&sb.traced()]), Traced::step(tf, &[faces]));
-        let sewn = kernel::stitch(&[&ts.body, &tf.body], 0.0)?;
-        if kernel::sewn_seams(&sewn)?.is_empty() {
-            return Err(refused(""));
-        }
-        let whole = kernel::sewn_along_whole_edges(&sewn)?;
-        Ok((Traced::step(sewn, &[&ts, &tf]), whole))
-    };
-    let (sewn, whole) = sew(&face)?;
-    // Where the surface runs on past the face, the round ends partway along the seam, as on a
-    // larger floor ([`round_the_seam`]); where that round does not build, the refusal says the
-    // surface does not meet the face along whole edges.
+    let (ts, tf) = kernel::mutual_trim(&sb.body, &faces.body, kernel::TrimKeep::Side(sheet.point.0), kernel::TrimKeep::Side(solid.point.0), extend)?;
+    let (ts, tf) = (Traced::step(ts, &[&sb.traced()]), Traced::step(tf, &[faces]));
+    // Sewn along whole edges, every cut edge is sewn to the other's along all its length. A
+    // surface narrower or wider than the faces leaves part of the longer cut edge free (the
+    // stitch split it where the other's ends lie). No seam at all is two that don't meet.
+    let sewn = kernel::stitch(&[&ts.body, &tf.body], 0.0)?;
+    if kernel::sewn_seams(&sewn)?.is_empty() {
+        return Err(refused(""));
+    }
+    let whole = kernel::sewn_along_whole_edges(&sewn)?;
+    if !whole && !partway {
+        return Ok(false);
+    }
+    let sewn = Traced::step(sewn, &[&ts, &tf]);
+    // Where the surface or the faces run on past the other, the round ends partway along the seam,
+    // as on a larger floor ([`round_the_seam`]); where that round does not build, the refusal says
+    // they do not meet along whole edges.
     let rounded = match round_the_seam(&sewn, round) {
         Ok(rounded) => rounded,
         Err(e) if whole || stopped(&e) => return Err(e),
@@ -2272,14 +2322,14 @@ fn round_to_solid_face(
     let piece = rounded.then(piece);
     if trim == FilletTrim::None {
         push_rounds(st, f, &rounded, blends);
-        return Ok(());
+        return Ok(true);
     }
     let blends: Vec<Traced> = blends.into_iter().map(|b| rounded.then(b)).collect();
     let joined = sewn_to_rounds(&piece, &blends)?;
     if let Some(slot) = st.bodies.get_mut(i) {
-        *slot = ModelBody::traced_new(sb.name, joined, sb.feature);
+        *slot = ModelBody::traced_new(sb.name.clone(), joined, sb.feature);
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Mutual Trim: the body at `i` and `other` trimmed by each other (each keeping its picks), the
