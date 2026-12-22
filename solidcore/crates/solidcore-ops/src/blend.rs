@@ -9511,7 +9511,7 @@ pub fn fillet_stations(
     smooth: bool,
     tolerance: f64,
 ) -> Result<(f64, Vec<Option<f64>>)> {
-    use solidcore::blend::fillet_law::RadiusPath;
+    use solidcore::blend::fillet_path::RadiusPath;
     if edges.is_empty()
         || start.iter().any(|x| !x.is_finite())
         || !(tolerance.is_finite() && tolerance >= 0.0)
