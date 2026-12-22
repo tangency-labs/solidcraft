@@ -952,7 +952,8 @@ fn a_side_pulled_back_into_and_past_a_split_round_is_cut() {
 /// The edge y = 10 (x 20 to 10) runs smoothly into (10 - 10t, 10 - 2t^2 + 10t^3), which dips to
 /// 0.012 below y = 10 and then rises to (0, 18): 100 + 100 + 10 (10/4 - 2/3). Pulled back 0.01 it
 /// meets the dip at t = 0.1, (9, 9.99), and takes 0.1 + 10 (0.001 + 0.001/4 - 0.002/3) away;
-/// by 0.1 it passes under the dip, 0.01185 deep (at t = 2/15): too far.
+/// by 0.1 it passes under the dip, 0.011852 deep (at t = 2/15): too far. The longest it names may
+/// pass the dip by the sheet's tolerance, 1e-5, within which the two curves still meet.
 #[test]
 fn a_smooth_neighbour_met_in_a_shallow_dip_is_cut_there() {
     let mut k = Kernel::default();
@@ -978,7 +979,7 @@ fn a_smooth_neighbour_met_in_a_shallow_dip_is_cut_there() {
     match shrink_trim(&mut k, &s.0, s.1, &[e], 0.1) {
         Err(SolidError::ExtendRefused {
             distance: Some(l), ..
-        }) => assert!(l < 0.011_853 && l > 0.0118, "{l}"),
+        }) => assert!(l < 0.011_852 + 1e-5 && l > 0.0118, "{l}"),
         other => panic!("{other:?}"),
     }
 }
