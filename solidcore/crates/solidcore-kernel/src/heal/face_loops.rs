@@ -76,7 +76,7 @@ type LoopOrients = Vec<(LoopId, OrientType)>;
 /// The orientation of each of `f`'s loops, in order; `None` when one cannot be computed.
 fn orientations(k: &Kernel, b: &mut Brep, f: FaceId) -> Result<Option<LoopOrients>> {
     let loops = fp2::loops(b, f, false, None)?;
-    let mut out = Vec::with_capacity(loops.len());
+    let mut out = Vec::new();
     for l in loops {
         match fp3::compute_loop_orientation(k, b, f, l, None, false) {
             Ok(o) => out.push((l, o)),

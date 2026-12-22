@@ -1376,9 +1376,11 @@ pub(crate) fn put_loop_first(b: &mut Brep, l: LoopId) -> Result<()> {
     }
     let f = b.loop_(l)?.face;
     let loops = &mut b.face_mut(f)?.loops;
-    if let Some(pos) = loops.iter().position(|&x| x == l) {
-        loops.remove(pos);
-        loops.insert(0, l);
+    if loops.contains(&l) {
+        let rest = std::mem::take(loops);
+        *loops = std::iter::once(l)
+            .chain(rest.into_iter().filter(|&x| x != l))
+            .collect();
     }
     Ok(())
 }
