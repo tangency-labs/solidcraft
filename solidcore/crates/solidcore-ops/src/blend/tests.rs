@@ -440,3 +440,35 @@ fn sides_in_turns_leave_shared_vertex_refusals_unchanged() {
     let after = blend(&body, Blend::Round, &picks, &[100.0], &[], Corners::Filled).unwrap_err();
     assert_eq!(before, after);
 }
+
+/// A 1 high boss with only its top rounded, at the wall's height too: the foot is still a
+/// crease, the top edge is gone.
+#[test]
+fn an_edge_left_on_a_crease_is_seen_and_a_rounded_one_is_not() {
+    let plate = crate::make_box([-30.0, -30.0, 0.0], [60.0, 60.0, 5.0]).unwrap();
+    let boss = crate::make_cylinder([0.0; 3], 12.0, 6.0).unwrap();
+    let part = crate::boolean::boolean(plate, boss, crate::BooleanOp::Union)
+        .unwrap()
+        .unwrap();
+    let [top, foot] = [6.0, 5.0].map(|z| {
+        measure_body("boss_rim", &part, |k, b| {
+            let q = Vec3::new(0.0, -12.0, z);
+            for (i, e) in b.edge_list().to_vec().into_iter().enumerate() {
+                if runs_through(k, b, e, (q, 1e-6))? {
+                    return Ok(Ok::<_, Error>(Some(i)));
+                }
+            }
+            Ok(Ok(None))
+        })
+        .unwrap()
+        .unwrap()
+        .unwrap()
+    });
+    for r in [0.5, 1.0] {
+        let out = part.copy().unwrap();
+        blend(&out, Blend::Round, &[top], &[r], &[], Corners::Filled).unwrap();
+        assert!(left_sharp(&part, &[foot], &out).unwrap(), "{r}");
+        assert!(left_sharp(&part, &[top, foot], &out).unwrap(), "{r}");
+        assert!(!left_sharp(&part, &[top], &out).unwrap(), "{r}");
+    }
+}
