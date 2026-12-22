@@ -3947,6 +3947,15 @@ impl EvalCache {
                     && held.surface_sheets.shared().map(Arc::as_ptr).eq(state.surface_sheets.shared().map(Arc::as_ptr)))
         })
     }
+
+    /// Keeps of `rows` (a row's index and the key its whole state was stored under) those whose
+    /// state the cache still holds once every row is stored: a later, larger state stored past
+    /// the budget can push an earlier one out, and then itself, so a row held when it was stored
+    /// may be held no longer (#34422 review). Pinned by
+    /// `an_adopted_row_a_later_row_pushes_out_is_not_charged`.
+    fn keep_rows_still_held<'a>(&self, rows: &mut Vec<(usize, u64)>, state: impl Fn(usize) -> Option<&'a Arc<ModelState>>) {
+        rows.retain(|&(i, k)| state(i).is_some_and(|s| self.holds_state(k, s)));
+    }
 }
 
 impl SolvedSketch {

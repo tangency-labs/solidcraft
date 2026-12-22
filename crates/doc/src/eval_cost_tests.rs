@@ -21864,3 +21864,39 @@ fn a_value_the_store_drops_at_once_is_reported_as_not_kept() {
     assert!(store.put(3, 3u8, 600, 5000.0), "worth more: kept, the other dropped");
     assert!(store.get(1).is_none() && store.get(3).is_some());
 }
+
+/// (#34422 review) Adopting a saved model stores its rows' whole states one after another, and a
+/// row counts as charged only if the cache still holds its state once every row is stored. Past
+/// the budget the store drops the values worth least first: here a later, larger row pushes the
+/// first one out and is then dropped itself, while a state worth more stays. Before the review
+/// adoption marked the first row charged as it was stored, so a resumed walk took bytes that no
+/// cache entry held as paid for.
+#[test]
+fn an_adopted_row_a_later_row_pushes_out_is_not_charged() {
+    use super::{CachedEval, EvalCache, Store};
+    let entry = |state: &Arc<ModelState>| CachedEval {
+        error: None,
+        error_code: None,
+        warning: None,
+        import_report: None,
+        repair: None,
+        lost_projections: None,
+        ms: 0.0,
+        state: state.clone(),
+        unchecked: None,
+        results: None,
+    };
+    let states: Vec<Arc<ModelState>> = (0..3).map(|_| Arc::new(ModelState::default())).collect();
+    let mut c = EvalCache { states: Store::new(1000), ..Default::default() };
+    assert!(c.states.put(10, entry(&states[0]), 300, 30_000.0), "worth the most: held");
+    let mut rows = Vec::new();
+    for (i, k, bytes, ms) in [(1, 11, 300, 30.0), (2, 12, 900, 180.0)] {
+        if c.states.put(k, entry(&states[i]), bytes, ms) {
+            rows.push((i, k));
+        }
+    }
+    assert_eq!(rows, vec![(1, 11)], "the first row is held when it is stored; the larger second one pushes it out and goes too");
+    c.keep_rows_still_held(&mut rows, |i| states.get(i));
+    assert!(rows.is_empty(), "a row the cache no longer holds is not charged: {rows:?}");
+    assert!(c.holds_state(10, &states[0]), "the state worth more stays held");
+}

@@ -2157,6 +2157,9 @@ impl Model {
         let feature_components = super::FeatureComponents::new(doc);
         let component_digests = super::ComponentDigests::of(doc);
         let mut pass1_component_keys = HashMap::new();
+        // The rows stored in the first pass's cache, with their keys: charged below, once every
+        // row is stored, if that cache becomes the model's and still holds them (#34422 review).
+        let mut pass1_held = Vec::new();
         let mut any_errored = false;
         let mut skipped_matches_doc = true;
         for (i, (f, r)) in doc.features.iter().zip(features).enumerate() {
@@ -2302,7 +2305,7 @@ impl Model {
                 if !pose_only(f)
                     && let Some(cache) = pass1_cache.as_mut()
                 {
-                    let (reached, stored) = cache_adopted_result(
+                    let (reached, held) = cache_adopted_result(
                         cache,
                         eval_doc,
                         &vals,
@@ -2316,9 +2319,9 @@ impl Model {
                         &component_digests,
                         &feature_components,
                     );
-                    // charged to the cache that becomes the model's; cleared below when it does not
-                    // (#34422 review)
-                    result.charged = stored;
+                    if let Some(k) = held {
+                        pass1_held.push((results.len(), k));
+                    }
                     pass1_component_keys.insert(f.id, reached);
                 }
                 // An errored feature leaves `before` unchanged, so `exact` stays intact for
@@ -2459,7 +2462,7 @@ impl Model {
                     // A pose-only feature's fingerprint leaves its pose out, so its saved result may be
                     // from another pose than `doc`'s: it is no result for `doc`'s key (#12139).
                     if !pose_only(f) {
-                        let (reached, stored) = cache_adopted_result(
+                        let (reached, held) = cache_adopted_result(
                             &mut cache,
                             eval_doc,
                             &vals,
@@ -2473,8 +2476,8 @@ impl Model {
                             &component_digests,
                             &feature_components,
                         );
-                        if stored {
-                            stored_rows.push(i);
+                        if let Some(k) = held {
+                            stored_rows.push((i, k));
                         }
                         model.component_keys.insert(f.id, reached);
                     }
@@ -2487,6 +2490,9 @@ impl Model {
                         s.advance(&mut cache_joints, &vals, f, &prev_state, &before);
                     }
                 }
+                // A row a later, larger one pushed out of the cache again is not held there: it
+                // stays for the next checkpoint to charge (#34422 review).
+                cache.keep_rows_still_held(&mut stored_rows, |i| model.results.get(i).map(|r| &r.state));
             }
             // The rows stored here are charged now: when the tail the evaluation above left is
             // resumed, its next checkpoint charges from the last of them, not from the state
@@ -2495,19 +2501,27 @@ impl Model {
             // A later row the evaluation above already charged (a pose-only feature the rows stored
             // here leave out) stays the baseline: the latest charged state in chain order (#34422
             // review).
-            let last_stored = stored_rows.last().and_then(|&i| model.results.get(i).map(|r| (i, r.state.clone())));
+            let last_stored = stored_rows.last().and_then(|&(i, _)| model.results.get(i).map(|r| (i, r.state.clone())));
             if let (Some((i, state)), Some(tail)) = (last_stored, model.tail.as_mut().map(Arc::make_mut)) {
                 let charged_at = model.results.iter().rposition(|r| Arc::ptr_eq(&r.state, &tail.charged));
                 if charged_at.is_none_or(|c| c < i) {
                     tail.charged = state;
                 }
             }
-            for i in stored_rows {
+            for (i, _) in stored_rows {
                 if let Some(r) = model.results.get_mut(i) {
                     r.charged = true;
                 }
             }
         } else if let Some(cache) = pass1_cache.filter(|_| !stale) {
+            // Charged only while this cache still holds them once every row is stored: a later,
+            // larger row can push an earlier one out again (#34422 review).
+            cache.keep_rows_still_held(&mut pass1_held, |i| model.results.get(i).map(|r| &r.state));
+            for (i, _) in pass1_held {
+                if let Some(r) = model.results.get_mut(i) {
+                    r.charged = true;
+                }
+            }
             model.cache = Arc::new(std::sync::Mutex::new(cache));
             model.component_keys = pass1_component_keys;
         }
@@ -2732,6 +2746,9 @@ fn lost_from(v: &Json) -> Result<Vec<crate::LostProjection>> {
         .collect()
 }
 
+/// Stores adopted row `r`'s results in `cache` under the keys an evaluation would use, and gives
+/// the key reached after it, with the key its whole state is held under when the cache still
+/// holds it.
 #[allow(clippy::too_many_arguments)]
 fn cache_adopted_result(
     cache: &mut EvalCache,
@@ -2746,7 +2763,7 @@ fn cache_adopted_result(
     constructions: &[usize],
     component_digests: &super::ComponentDigests,
     feature_components: &super::FeatureComponents,
-) -> (u64, bool) {
+) -> (u64, Option<u64>) {
     // The pass's one map of the timeline: a set built for each feature mapped the whole timeline
     // again for every feature that read a body, so adopting a large design cost its features
     // squared.
@@ -2766,7 +2783,7 @@ fn cache_adopted_result(
     // A failing feature taken from the file is no result to store: its key is where it was
     // evaluated, and an evaluation finds it in the model's results.
     if r.error.is_some() {
-        return (key.reached, false);
+        return (key.reached, None);
     }
     let whole = CachedEval {
         error: None,
@@ -2801,9 +2818,10 @@ fn cache_adopted_result(
     }
     // Charged only while the cache holds it: a state worth less than every other one is dropped
     // at once, and a row no entry holds must stay for the next checkpoint to charge (#34422
-    // review).
+    // review). The key it is held under goes back, so the caller checks again once every row is
+    // stored.
     let stored = cache.states.put(key.whole, whole, r.state.retained_bytes(), r.ms);
-    (key.reached, stored)
+    (key.reached, stored.then_some(key.whole))
 }
 
 /// Whether `doc` has an in-place Move whose record a later Mirror or Pattern of features reads
