@@ -254,7 +254,8 @@ impl IntoOutcome for egui::Response {
         // egui also marks a change it made itself (a slider clamping a value outside its range,
         // every frame): only a change under the user's pointer or keys counts, and having the
         // keyboard is not using it. A screen reader sets a control without giving it the keyboard.
-        let asked = |event: &egui::Event| matches!(event, egui::Event::AccessKitActionRequest(request) if request.target_node == self.id.accesskit_id());
+        let asked =
+            |event: &egui::Event| matches!(event, egui::Event::AccessKitActionRequest(request) if request.target_node == self.id.accesskit_id());
         let used = || {
             self.is_pointer_button_down_on()
                 || self.ctx.input(|input| input.events.iter().any(asked))
@@ -275,10 +276,7 @@ impl IntoOutcome for egui::Response {
 /// Input that can edit the control with the keyboard: a key, typed or pasted text.
 fn is_edit(event: &egui::Event) -> bool {
     use egui::Event;
-    matches!(
-        event,
-        Event::Key { pressed: true, .. } | Event::Text(_) | Event::Paste(_) | Event::Cut | Event::Ime(_)
-    )
+    matches!(event, Event::Key { pressed: true, .. } | Event::Text(_) | Event::Paste(_) | Event::Cut | Event::Ime(_))
 }
 
 impl IntoOutcome for bool {
