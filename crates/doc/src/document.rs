@@ -7266,7 +7266,7 @@ impl Feature {
     /// places, and its copies the next source's names once it is back. `None` when the pattern
     /// left none out (or `made` does not split evenly into the sources it copied).
     pub fn pattern_pins(&self, made: &[String], left_out: &[usize], layout: Option<&crate::PatternBodyLayout>) -> Option<(Vec<String>, Vec<usize>)> {
-        let FeatureKind::Pattern { bodies, .. } = &self.kind else { return None };
+        let FeatureKind::Pattern { bodies, join, .. } = &self.kind else { return None };
         let sources = bodies.len();
         if let Some(layout) = layout.filter(|layout| {
             layout.made_slots.len() == made.len()
@@ -7288,6 +7288,11 @@ impl Feature {
                     })
                 })
                 .collect();
+            // The pieces a Join leaves take their names from these places again, which an empty
+            // skipped place before the last tells from names stored one after another (#36370).
+            if *join && let Some(last) = layout.made_slots.iter().max() {
+                names.iter_mut().take(*last).for_each(String::clear);
+            }
             for (name, &slot) in made.iter().zip(&layout.made_slots) {
                 names.get_mut(slot)?.clone_from(name);
             }

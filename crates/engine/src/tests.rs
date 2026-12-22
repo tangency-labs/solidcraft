@@ -2273,6 +2273,7 @@ mod flush_join_loft;
 mod gltf_import;
 mod import_component;
 mod join_copies_saved;
+mod joined_pattern_names_saved;
 mod kernel_pool;
 mod kicad_import;
 mod large_step_import;
