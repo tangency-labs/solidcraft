@@ -1355,7 +1355,7 @@ struct ConcaveTrim {
     /// A session of the blend came to a Turn corner ([`FilletSession::met_a_turn`]).
     met_a_turn: std::cell::Cell<bool>,
     /// Lone rounds keep the far edges of faces they are bigger than ([`EdgeOverflow`]).
-    keep_edges: bool,
+    overflow: EdgeOverflow,
     /// Its sessions build an End across a notch split along the notch's line
     /// ([`FilletSession::set_split_ends_at_notches`], #34108): only a round's second try
     /// ([`SplitEnds`]).
@@ -1392,14 +1392,14 @@ impl ConcaveTrim {
             taken: std::cell::Cell::new(false),
             auto_turn_asked: std::cell::Cell::new(false),
             met_a_turn: std::cell::Cell::new(false),
-            keep_edges: true,
+            overflow: EdgeOverflow::KeepEdges,
             split_ends_at_notches: false,
         }
     }
 
     /// This trim, its rounds keeping edges as `overflow` says.
     fn overflowing(mut self, overflow: EdgeOverflow) -> Self {
-        self.keep_edges = overflow == EdgeOverflow::KeepEdges;
+        self.overflow = overflow;
         self
     }
 
@@ -1907,7 +1907,7 @@ fn pass_on(
     let done = {
         let mut s = FilletSession::new(k, b)?;
         // read as the corners are made: a lone round's rims (#30466)
-        s.set_keep_edges(p.trim.keep_edges);
+        s.set_keep_edges(p.trim.overflow == EdgeOverflow::KeepEdges);
         // read as the corners are made: an End split at a notch, only on a round's second try
         // (#34108, [`SplitEnds`])
         s.set_split_ends_at_notches(p.trim.split_ends_at_notches);
