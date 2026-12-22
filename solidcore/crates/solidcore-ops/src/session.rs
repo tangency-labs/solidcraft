@@ -181,16 +181,17 @@ pub fn set_thread_fixes<'a>(
 }
 
 /// Runs `f` with this thread's calls on exactly the fixes `fixes` ([`set_thread_fixes`] for a
-/// scope), putting back the thread's own setting after it, also when `f` panics: for a thread
-/// that work inside a call starts, whose calls run with that call's fixes.
-pub(crate) fn with_thread_fixes<R>(fixes: UpstreamFixes, f: impl FnOnce() -> R) -> R {
+/// scope; `None`: the process's, whatever this thread named), putting back the thread's own
+/// setting after it, also when `f` panics: for a thread that work inside a call starts, whose
+/// calls run with that call's fixes.
+pub(crate) fn with_thread_fixes<R>(fixes: Option<UpstreamFixes>, f: impl FnOnce() -> R) -> R {
     struct Restore(Option<UpstreamFixes>);
     impl Drop for Restore {
         fn drop(&mut self) {
             THREAD_FIXES.with(|f| f.set(self.0));
         }
     }
-    let _restore = Restore(THREAD_FIXES.with(|f| f.replace(Some(fixes))));
+    let _restore = Restore(THREAD_FIXES.with(|f| f.replace(fixes)));
     f()
 }
 
@@ -207,6 +208,62 @@ pub fn certifying<R>(on: bool, f: impl FnOnce() -> R) -> R {
     }
     let _restore = Restore(CERTIFY.with(|c| c.replace(on)));
     f()
+}
+
+/// The settings this thread's calls run with (their stop, fuel, fixes and "Certify geometry"),
+/// for work a heal's caller runs on another thread beside it ([`crate::heal::Join`]): there its
+/// calls run [`ThreadSettings::within`] them, as they would have here.
+pub(crate) struct ThreadSettings {
+    stop: Option<CancelToken>,
+    fuel: crate::fuel::Fuel,
+    fixes: Option<UpstreamFixes>,
+    certify: bool,
+}
+
+impl ThreadSettings {
+    /// This thread's.
+    pub(crate) fn here() -> Self {
+        Self {
+            stop: crate::cancel::current(),
+            fuel: crate::fuel::current(),
+            fixes: THREAD_FIXES.with(Cell::get),
+            certify: certifies(),
+        }
+    }
+
+    /// Whether a poll of the stop is counted or observed: work polled on two threads at once
+    /// would count its polls in another order, so it stays on one.
+    pub(crate) fn counts_polls(&self) -> bool {
+        self.stop.as_ref().is_some_and(CancelToken::counts_polls)
+    }
+
+    /// `f`, its calls run with these settings, stopped also by `also`.
+    pub(crate) fn within_also<R>(&self, also: &CancelToken, f: impl FnOnce() -> R) -> R {
+        let stop = match &self.stop {
+            Some(stop) => also.either(stop),
+            None => also.clone(),
+        };
+        Self {
+            stop: Some(stop),
+            fuel: self.fuel,
+            fixes: self.fixes,
+            certify: self.certify,
+        }
+        .within(f)
+    }
+
+    /// `f`, its calls run with these settings.
+    pub(crate) fn within<R>(&self, f: impl FnOnce() -> R) -> R {
+        let run = || {
+            crate::fuel::within(self.fuel, || {
+                certifying(self.certify, || with_thread_fixes(self.fixes, f))
+            })
+        };
+        match &self.stop {
+            Some(token) => crate::cancel::within(token, run),
+            None => run(),
+        }
+    }
 }
 
 /// Sets this thread's "Certify geometry" for its calls from now on ([`certifying`] for a scope),
@@ -358,7 +415,7 @@ where
         }
     };
     let as_caller = || {
-        with_thread_fixes(fixes, || {
+        with_thread_fixes(Some(fixes), || {
             certifying(certify, || {
                 crate::fuel::within(fuel, || match &token {
                     Some(t) => crate::cancel::within(t, run_loop),

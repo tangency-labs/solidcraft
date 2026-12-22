@@ -644,6 +644,22 @@ fn a_threads_fixes_do_not_reach_other_threads() {
     assert!(beside_is_the_process);
 }
 
+/// Work run under a thread's settings ([`ThreadSettings`]) runs with the process's fixes where
+/// that thread named none, also on a thread that named its own, which has them back after it.
+#[test]
+fn settings_of_a_thread_without_fixes_set_aside_the_worker_threads_own() {
+    let process = FIXES.lock().unwrap().unwrap_or_default();
+    let none = std::thread::spawn(ThreadSettings::here).join().unwrap();
+    std::thread::spawn(move || {
+        all_fixes();
+        let reads = || run("reads its fixes", |k| Ok(k.fixes == process)).unwrap();
+        assert!(none.within(reads));
+        assert_eq!(fixes(), UpstreamFixes::NAMES);
+    })
+    .join()
+    .unwrap();
+}
+
 /// Setting the fixes from inside a kernel call (an application's provenance rule runs in one)
 /// is refused, not a wait on the kernel the call holds.
 #[test]

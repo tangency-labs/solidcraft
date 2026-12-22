@@ -310,7 +310,8 @@ pub struct TrimFace<'a> {
 
 /// A kernel that makes the pcurves of a face's uses that have no closed form, keeping the given
 /// ones: for each loop, every use's pcurve on its edge's interval in its curve's direction.
-pub trait Trims {
+/// A reader may ask for several faces' trims together, on threads its caller starts.
+pub trait Trims: Sync {
     /// The pcurves of every loop's uses.
     ///
     /// # Errors

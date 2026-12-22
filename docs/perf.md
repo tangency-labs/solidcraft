@@ -84,6 +84,92 @@ threads against 3:36 at 8, and the measurements at 8 and 16 threads are identica
 Every file imports the same bodies and triangles, and the measurements of the saved designs are
 identical, each read by the build that saved it.
 
+## STEP import: one large solid's read, check and heal share its work out (2026-12-16)
+
+A file with one large solid imports on one thread for most of its time: the solid is read twice
+(at the tolerance the file states, then at the finer one its smallest feature needs), SMLib checks
+it, and the tolerance heal and then the cusp heal each edit a copy, check it and prove it. Each
+of these is a function of its inputs, so the import now works parts of them out on other threads
+and takes them in the order it always did. Every part worked out ahead is taken only where it
+started from exactly what the import would have given it, and otherwise is made again in order;
+and the check and the heal no longer work out the same answer twice:
+
+- **Trim images.** The certificate that a trim's image on its surface clears a radius or a speed
+  bound is kept in the kernel's certificates, keyed by the trim's and the surface's data, the
+  range and the bound, with the polls its work made; asked again, it is given with as many polls,
+  so a stop that counts them stops where the work would have. A trim whose queued pieces already
+  pass the piece budget, none of which could end the work first, is refused without enclosing
+  them. The next pieces of a queue are enclosed on the kernel's workers.
+- **The check.** The check's list index is a sorted list of packed pairs, made in one pass and
+  read by binary search.
+- **The read.** The read at the finer tolerance starts as soon as the read at the stated one has
+  joined its vertices (that settles the shortest edge, which sets the finer tolerance). It is taken
+  only at that very tolerance (`first_and_fine_ahead`). Each read makes its faces' pcurves on up
+  to 8 copies of the record, a face after every earlier face it shares an edge with
+  (`solidcore_step::assembly::ahead`). A face is taken only where it started from the very
+  tolerances, bit for bit, that the faces before it leave; a face an earlier face reached through
+  a vertex alone is made again in order.
+- **The heal's plans.** A squeeze pass certifies its candidates' neighbours, and the vertex-close
+  pass plans its re-ends, on the kernel's workers (`crate::beside`). Each answer is given only
+  while the B-rep is unwritten since (`write_stamps`), with the work it counted.
+- **The heals beside the checks.** The tolerance heal of the import's one solid runs beside
+  SMLib's check of it. The cusp heal of the healed body runs beside SMLib's check of that body.
+  Each heal's own check of the body, and the proof of its result, run beside its edit
+  (`solidcore_ops::heal::Join`), only in the heals run ahead for the import's one solid; every
+  other heal runs them in turn on its own thread, as before. The proof is worked out ahead only
+  where the check fails the body. Work that the answer beside it shows nobody needs (the solid
+  passes the check, the healed body passes, the edit healed nothing) is stopped through a
+  cancel token of its own and dropped. Work ahead of a body that was written to in the meantime is
+  dropped too. A heal with a fuel limit works nothing out ahead: that work would spend a tank of
+  its own.
+
+Nothing is worked out on the kernel's workers where the stop counts its polls (they would count
+in another order), with one core, or on one of those workers. The read and the heals beside the
+checks share their work out only for a file's one solid: the solids of a file of several already
+share the workers. The import's answer is the same at any number of threads.
+
+Tests:
+
+- `a_trim_image_answer_kept_is_given_again_with_the_polls_of_its_work` and
+  `a_trim_image_its_budget_dooms_is_refused_polling_as_its_work_would` cover the trim images.
+- `a_solid_read_with_work_made_ahead_is_the_solid_read_in_order`,
+  `a_face_whose_making_ahead_panics_is_made_again_in_order`,
+  `faces_made_ahead_give_the_record_made_face_by_face` and
+  `a_face_whose_numbers_moved_after_it_was_made_ahead_is_made_again_in_order` cover the read,
+  `faces_at_one_edge_wait_in_a_chain` which faces wait for which, and
+  `only_a_files_one_solid_under_an_uncounted_stop_is_read_with_work_ahead` when it is shared out.
+- `squeezes_worked_out_ahead_heal_as_without_workers` and
+  `neighbours_worked_out_ahead_are_dropped_after_a_write` cover the heal's plans.
+- `a_heal_whose_check_is_worked_out_beside_it_answers_as_without` and
+  `work_ahead_that_the_edit_does_not_need_is_stopped_and_dropped` (which counts the work done
+  after the stop) cover the heals beside the checks; `only_a_heal_run_ahead_starts_a_thread_beside_its_edit`
+  counts their threads, and `a_body_the_check_passes_has_no_proof_worked_out_ahead` their proofs.
+- `a_heal_with_a_fuel_limit_has_nothing_worked_out_ahead` and
+  `work_ahead_is_dropped_where_the_body_was_written_to_meanwhile` cover the heals that work nothing
+  out ahead or drop it, `an_unneeded_heal_ahead_makes_no_form` one that is not needed any more, and
+  `a_heal_inside_a_kernel_call_is_refused_with_work_beside_it_too` one called from inside another
+  kernel call.
+- `a_panic_beside_is_caught_and_the_callers_work_is_done` covers a panic in the work beside, and
+  `settings_of_a_thread_without_fixes_set_aside_the_worker_threads_own` the settings it runs under.
+
+Cold `solidcraft-cli run` imports of one file each (`SOLIDCRAFT_NO_MODEL_CACHE=1`, `profiling`
+build, then `inspect.measure`), before and after alternating, 3 runs each, on macOS, Apple M2 Max
+(12 cores), 64 GB. Before is #33062 with main merged in, which this change starts from:
+
+| File | Faces | Before | After | Heal before → after | Peak memory before → after |
+|---|---:|---:|---:|---:|---:|
+| A private single-solid part (its tolerance heal is kept) | | 46.9–47.7 s | 14.0–14.3 s | 23.7–24.1 s → 3.3–3.4 s | 1,063–1,068 → 1,296–1,325 MB |
+| A generated ring of 32 × 32 spline faces that fails the check (its heal is kept) | 1,024 | 37.4–37.9 s | 8.3–8.8 s | 12.1–12.2 s → 0.20–0.21 s | 420–431 → 543–548 MB |
+| The same ring, well formed (the check passes, nothing is healed) | 1,024 | 2.04–2.08 s | 1.68–1.71 s | | 184–187 → 237–246 MB |
+
+The CPU time of the private part's import fell too (61.4–61.8 → 52.7–53.6 s): the heal does less
+work over all. That of the rings grew by 14–22%, the work ahead that was stopped. The peak memory
+is that of the work held together: the two reads of the solid, each with up to 8 copies of its
+record (4 copies make the failing ring's import about a fifth slower), and the heal's copies
+beside the check's.
+
+Every run gives the same repairs, the same measurements and the same exported STEP as before.
+
 ## STEP import: the trim-curve check of a body's repair reads each spline once (2026-12-14)
 
 A body's tolerance repair checks each trim curve it cleans against the original

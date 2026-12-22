@@ -42,6 +42,7 @@ use crate::read::R;
 use crate::topology::swept::Extent;
 use solidcore::math::det;
 
+mod ahead;
 mod extend;
 mod exterior_voids;
 mod frames;
@@ -469,6 +470,10 @@ pub struct Assembly<'t> {
     /// are added. Off for a caller that gives pcurves on the edges' own parameters
     /// ([`Assembly::add_face_with_pcurves`]), which a line held anew would no longer match.
     anchor_lines: bool,
+    /// Makes the faces' pcurves together ([`ahead`]); `None` makes them one by one.
+    pub(crate) beside: Option<&'t dyn crate::topology::Beside>,
+    /// The faces' pcurves made ahead ([`ahead`]).
+    ahead: ahead::Ahead,
     /// Whether a cone face within the file's tolerance of its cylinder is simplified to that
     /// cylinder (#33823): a file read from STEP is, a record read back keeps its stored surface
     /// ([`Assembly::cones_as_stored`]).
@@ -505,6 +510,8 @@ impl<'t> Assembly<'t> {
             raised_edges: HashSet::new(),
             anchored_edges: HashSet::new(),
             anchor_lines: false,
+            beside: None,
+            ahead: ahead::Ahead::default(),
             cone_simplification: true,
         }
     }
@@ -1421,8 +1428,9 @@ impl<'t> Assembly<'t> {
         let mut domains = Vec::with_capacity(self.faces.len());
         let mut turned = vec![false; self.faces.len()];
         let (mut failed, mut first_failure, mut failed_faces) = (0usize, None, Vec::new());
+        self.faces_ahead();
         for fi in 0..self.faces.len() {
-            let mut read = self.face_pcurves(fi);
+            let mut read = self.face_in_order(fi);
             // A spline face refused while its edges run past its patch is read on the patch
             // continued to them; where that is refused too, it stays as it was.
             if read.is_err()

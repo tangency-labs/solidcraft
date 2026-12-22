@@ -7,7 +7,7 @@
 //! grows, or a planar loop crossing or missing-seam regression is introduced, the candidate edit
 //! is rolled back cleanly.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::curve::curve::{Curve, CurveKind};
 use crate::curve::line::Line;
@@ -2101,10 +2101,15 @@ fn has_edge_between(b: &Brep, va: VertexId, vb: VertexId) -> Result<bool> {
 /// [`Brep::write_stamps`] unchanged) the same arguments are refused again: a pinched pair is a
 /// candidate from the loop of each face its edges bound, with the same vertices and targets
 /// from both. A write to `b` forgets every refusal.
+///
+/// Not upstream: it also holds the plans worked out ahead on the kernel's workers
+/// ([`RefusedReends::plan_ahead`]), on `b` as it was at `stamps`, each taken once, and only
+/// while `b` is unwritten since.
 #[derive(Default)]
 struct RefusedReends {
     stamps: Option<WriteStamps>,
     refused: HashSet<ReendKey>,
+    ahead: HashMap<ReendKey, crate::beside::Beside<Result<Option<ReendPlan>>>>,
 }
 
 /// [`plan_reend_vertex_group`]'s arguments: `v_keep`, `v_drop`, the target's bits, the edges
@@ -2123,13 +2128,79 @@ impl RefusedReends {
         )
     }
 
-    /// Forgets every refusal when `b` was written since they were noted.
+    /// Forgets every refusal, and every plan worked out ahead, when `b` was written since they
+    /// were noted.
     fn on(&mut self, b: &Brep) {
         let now = b.write_stamps();
         if self.stamps.as_ref() != Some(&now) {
             self.refused.clear();
+            self.ahead.clear();
             self.stamps = Some(now);
         }
+    }
+
+    /// The plan for `key` worked out ahead on `b` as it is, if there is one (taken: a second ask
+    /// is refused or planned as before).
+    fn ahead(
+        &mut self,
+        b: &Brep,
+        key: &ReendKey,
+    ) -> Option<crate::beside::Beside<Result<Option<ReendPlan>>>> {
+        self.on(b);
+        self.ahead.remove(key)
+    }
+
+    /// Every pinched pair's re-end plans ([`plan_reend_vertex_group`] at each of its targets) on
+    /// `b` as it is, worked out ahead on the kernel's workers, each with the work it counted (the
+    /// round takes a plan, and its count, only where it would have worked it out itself).
+    /// Nothing where the workers decline (one thread, a counted stop, the browser build without
+    /// threads).
+    fn plan_ahead(&mut self, k: &Kernel, b: &Brep) -> Result<()> {
+        if crate::beside::declines(k) {
+            return Ok(());
+        }
+        let mut asks: Vec<(ReendKey, VertexId, VertexId, Point3, [EdgeId; 2])> = Vec::new();
+        let mut seen = HashSet::new();
+        for f in p1::faces(b, None)? {
+            k.check_cancelled(OP)?;
+            for loop_id in face2::loops(b, f, false, None)? {
+                let (lu0, Some(_)) = lu1::loop_loopuses(b, loop_id)? else {
+                    continue;
+                };
+                let eus = lu1::edgeuses(b, lu0, None, None)?;
+                if eus.len() < 4 {
+                    continue;
+                }
+                for (i, &eu_a) in eus.iter().enumerate() {
+                    let Some(&eu_b) = eus.get(if i + 1 < eus.len() { i + 1 } else { 0 }) else {
+                        continue;
+                    };
+                    let Ok(Some(c)) = vertex_close(b, eu_a, eu_b) else {
+                        continue;
+                    };
+                    for target in c.targets {
+                        let key = Self::key(c.v_keep, Some(c.v_drop), target, &[c.e_a, c.e_b]);
+                        if seen.insert(key.clone()) {
+                            asks.push((key, c.v_keep, c.v_drop, target, [c.e_a, c.e_b]));
+                        }
+                    }
+                }
+            }
+        }
+        if asks.len() < 2 {
+            return Ok(());
+        }
+        let Some(made) = crate::beside::work_out_beside(k, asks.len(), |wk, i| match asks.get(i) {
+            Some((_, v_keep, v_drop, target, skip)) => {
+                plan_reend_vertex_group(wk, b, *v_keep, Some(*v_drop), *target, skip)
+            }
+            None => Ok(None),
+        }) else {
+            return Ok(());
+        };
+        self.on(b);
+        self.ahead = asks.into_iter().map(|(key, ..)| key).zip(made).collect();
+        Ok(())
     }
 
     fn was_refused(&mut self, b: &Brep, key: &ReendKey) -> bool {
@@ -2278,19 +2349,22 @@ fn eu_vertex(b: &Brep, eu: EdgeuseId) -> Result<Option<VertexId>> {
     vertexuse::vertex(b, vu)
 }
 
-/// Attempts to merge two close opposite vertices `v_a != v_b` of consecutive edges `(eu_a, eu_b)`
-/// meeting at `v_shared`, then immediately folds the resulting equal-endpoint hairpin.
-#[allow(clippy::too_many_arguments)]
-fn try_vertex_close_merge_and_fold(
-    k: &mut Kernel,
-    b: &mut Brep,
-    env: &mut NotifyEnv<'_>,
-    face: FaceId,
-    loop_id: LoopId,
-    eu_a: EdgeuseId,
-    eu_b: EdgeuseId,
-    refused: &mut RefusedReends,
-) -> Result<Option<(f64, bool)>> {
+/// The pinched pair [`try_vertex_close_merge_and_fold`] tries for consecutive edge uses
+/// `(eu_a, eu_b)`: their edges, the two close vertices, which is kept and which dropped, and the
+/// targets tried in order (their midpoint, the kept one's point, the dropped one's).
+struct VertexClose {
+    e_a: EdgeId,
+    e_b: EdgeId,
+    va: VertexId,
+    vb: VertexId,
+    v_keep: VertexId,
+    v_drop: VertexId,
+    targets: [Point3; 3],
+}
+
+/// [`VertexClose`] of `(eu_a, eu_b)` on `b`, which it only reads; `None` where they are not a
+/// pinched pair.
+fn vertex_close(b: &Brep, eu_a: EdgeuseId, eu_b: EdgeuseId) -> Result<Option<VertexClose>> {
     let (Some(e_a), Some(e_b)) = (eu1::edge(b, eu_a)?, eu1::edge(b, eu_b)?) else {
         return Ok(None);
     };
@@ -2336,12 +2410,48 @@ fn try_vertex_close_merge_and_fold(
     let p_mid = midpoint(pa, pb);
     let p_keep = vertex::point(b, v_keep)?;
     let p_drop = vertex::point(b, v_drop)?;
+    Ok(Some(VertexClose {
+        e_a,
+        e_b,
+        va,
+        vb,
+        v_keep,
+        v_drop,
+        targets: [p_mid, p_keep, p_drop],
+    }))
+}
+
+/// Attempts to merge two close opposite vertices `v_a != v_b` of consecutive edges `(eu_a, eu_b)`
+/// meeting at `v_shared`, then immediately folds the resulting equal-endpoint hairpin.
+#[allow(clippy::too_many_arguments)]
+fn try_vertex_close_merge_and_fold(
+    k: &mut Kernel,
+    b: &mut Brep,
+    env: &mut NotifyEnv<'_>,
+    face: FaceId,
+    loop_id: LoopId,
+    eu_a: EdgeuseId,
+    eu_b: EdgeuseId,
+    refused: &mut RefusedReends,
+) -> Result<Option<(f64, bool)>> {
+    let Some(VertexClose {
+        e_a,
+        e_b,
+        va,
+        vb,
+        v_keep,
+        v_drop,
+        targets,
+    }) = vertex_close(b, eu_a, eu_b)?
+    else {
+        return Ok(None);
+    };
     let mut watch = affected_faces(b, &[e_a, e_b], &[va, vb])?;
     if !watch.contains(&face) {
         watch.push(face);
     }
 
-    for target_p in [p_mid, p_keep, p_drop] {
+    for target_p in targets {
         // Certified first, on `b` as it is: a target refused here (most are) costs no rollback
         // snapshot or check of `b` (#32995). An error refuses it, as one inside the guard did.
         // One refused on `b` as it is, from the other face's loop, is refused again unasked.
@@ -2349,8 +2459,11 @@ fn try_vertex_close_merge_and_fold(
         if refused.was_refused(b, &key) {
             continue;
         }
-        let plan = match plan_reend_vertex_group(k, b, v_keep, Some(v_drop), target_p, &[e_a, e_b])
-        {
+        let planned = match refused.ahead(b, &key) {
+            Some(planned) => planned.take(k),
+            None => plan_reend_vertex_group(k, b, v_keep, Some(v_drop), target_p, &[e_a, e_b]),
+        };
+        let plan = match planned {
             Ok(Some(plan)) => plan,
             Err(e) if e.is_cancelled() => return Err(e),
             Ok(None) => {
@@ -2549,6 +2662,7 @@ fn fold_hairpins_round(
 ) -> Result<bool> {
     let mut any = false;
     let mut refused = RefusedReends::default();
+    refused.plan_ahead(k, b)?;
     let faces = p1::faces(b, None)?;
     for f in faces {
         k.check_cancelled(OP)?;

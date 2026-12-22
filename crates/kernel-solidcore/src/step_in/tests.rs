@@ -1699,7 +1699,7 @@ fn parallel_body_preparation_reports_errors_in_place_and_preserves_placement() {
     // The second item is not in the file.
     let jobs: Vec<_> = [solid, 999_999_999, solid, solid]
         .into_iter()
-        .map(|item| parallel::Job { source: parallel::Source::Item { item, units }, placement, check_mesh: true })
+        .map(|item| parallel::Job { source: parallel::Source::Item { item, units }, placement, check_mesh: true, alone: false })
         .collect();
     let serial = parallel::bodies(&ex, &jobs, 1);
     let threaded = parallel::bodies(&ex, &jobs, 4);
@@ -6380,7 +6380,7 @@ fn step_conformance_parts_read_into_smlib() {
         items.sort_unstable();
         let (mut v, mut n) = (0.0, 0);
         for item in items {
-            let (part, _) = parallel::smlib_part(&ex, item, units).unwrap_or_else(|f| panic!("{name}: {}", f.msg));
+            let (part, _) = parallel::smlib_part(&ex, item, units, false).unwrap_or_else(|f| panic!("{name}: {}", f.msg));
             assert_eq!(part.face_origin.len(), part.body.face_count(), "{name}");
             assert!(part.face_origin.iter().all(|f| ex.get(*f).is_some_and(|e| e.name() == "ADVANCED_FACE")), "{name}: {:?}", part.face_origin);
             let m = measure(&part.body).unwrap_or_else(|e| panic!("{name}: {e}"));
@@ -8267,7 +8267,7 @@ fn an_imported_part_whose_check_fails_is_healed_where_it_is_read() {
     assert_eq!(faces, 8);
     let origin: Vec<u64> = (100..100 + faces as u64).collect();
     let part = Part { body, closed: true, file_faces: faces, face_origin: origin.clone(), refused: None, split_edges: 0 };
-    let read = heal(&part, 7, None);
+    let read = heal(&part, 7, None, None);
     assert_eq!(part.body.record(), &source, "the part read stays as it was");
     let Healed::Kept(part, note, check, face_source) = read else { panic!("kept") };
     assert_eq!(part.body.face_count(), 7);
@@ -8307,7 +8307,7 @@ fn an_imported_part_whose_check_fails_is_healed_where_it_is_read() {
     let clean = hair_step_body(3e-3, 1e-3);
     assert_eq!(crate::validation::failing_check(&clean).unwrap(), crate::validation::Checked::Passed);
     let part = Part { body: clean, closed: true, file_faces: 8, face_origin: origin.clone(), refused: None, split_edges: 0 };
-    assert!(matches!(heal(&part, 7, None), Healed::NotKept));
+    assert!(matches!(heal(&part, 7, None, None), Healed::NotKept));
 }
 
 /// Repair heals a part's tolerance-scale defects first: the hair step's riser, its end edges
@@ -8419,7 +8419,7 @@ fn a_stopped_heal_changes_nothing() {
     stop.stop();
     assert_eq!(stop.within(|| crate::heal_tolerance_defects(&hair)).err(), Some(KernelError::Heal(crate::HealFailure::Stopped)));
     let part = Part { closed: true, file_faces: 8, face_origin: (0..8).collect(), refused: None, split_edges: 0, body: hair.clone() };
-    assert!(matches!(stop.within(|| heal(&part, 7, None)), Healed::Stopped));
+    assert!(matches!(stop.within(|| heal(&part, 7, None, None)), Healed::Stopped));
     assert_eq!(part.body.record(), &source);
     // In the import's checks: a stopped run heals nothing and says it was stopped.
     for m in [IDENTITY, translation([10.0, 0.0, 0.0])] {
@@ -8431,7 +8431,7 @@ fn a_stopped_heal_changes_nothing() {
     let repaired = stop.within(|| crate::repair(&hair, &crate::RepairOptions { gap: 0.01, patch_holes: false, heal_first: true }));
     assert_eq!(repaired.err(), Some(KernelError::Heal(crate::HealFailure::Stopped)));
     // Not stopped, the same heal is kept.
-    let Healed::Kept(healed, ..) = heal(&part, 7, None) else { panic!("kept") };
+    let Healed::Kept(healed, ..) = heal(&part, 7, None, None) else { panic!("kept") };
     assert_eq!(healed.body.face_count(), 7);
 }
 
@@ -13138,4 +13138,19 @@ fn benchmark_structure_read() {
     }
     solidcraft_profile::set_enabled(false);
     println!("STEP_BENCH structure_read entities={entities} best_structure_less_parse_ms={best:.1}");
+}
+
+/// A solid's read shares its own work out only for a file's one solid, with workers to spare,
+/// under a stop that does not count its polls: nothing is worked out ahead for a file of two
+/// solids (they share the workers out already), on one worker, or under a counted stop (whose
+/// polls on several threads would count in another order).
+#[test]
+fn only_a_files_one_solid_under_an_uncounted_stop_is_read_with_work_ahead() {
+    assert!(alone(4, 1));
+    assert!(!alone(4, 2));
+    assert!(!alone(1, 1));
+    assert!(!parallel::reads_beside(false));
+    let (counted, _) = solidcraft_smlib::stop::within_polls(u64::MAX, || parallel::reads_beside(true));
+    assert!(!counted);
+    assert_eq!(parallel::reads_beside(true), parallel::workers() >= 2);
 }
