@@ -5578,6 +5578,65 @@ fn shell_cutting_necks(
     }
 }
 
+/// Readies the private `source` of an inward shell with the wall `t` and `open` kept for the
+/// offset of its cavity: rounds too small for the wall are taken off
+/// (`offset_faces::sharpen_inside_rounds`), seams that a bore crosses are moved
+/// (`spline_seams.rs`) and planar triangles get planar charts (`chart_planar_triangles`).
+/// Whether any of these changed it, and whether the last did.
+fn ready_for_cavity(
+    kernel: &mut Kernel,
+    source: &mut Brep,
+    open: &[FaceId],
+    t: f64,
+) -> Result<(bool, bool)> {
+    let sharpened = super::cancel::privately(kernel, |kernel| {
+        crate::offset::offset_faces::sharpen_inside_rounds(kernel, source, open, t)
+    })?;
+    let seams = super::spline_seams::clear_crossed_seams(kernel, source, open, t)?;
+    let triangles = !open.is_empty() && chart_planar_triangles(kernel, source, open)?;
+    Ok((sharpened || seams || triangles, triangles))
+}
+
+/// Not upstream (solidcraft#33991): the private cavity of the inward shell of `source` with
+/// `open` kept, made with the open faces that are pieces of one surface joined
+/// ([`super::open_splits::join`]). `None` where none are joined. `None` too where the join fails,
+/// or where the cavity of the joined faces is refused or is no manifold solid, for any reason
+/// but a cancellation: the caller then makes the cavity from `source` and `open` as they were
+/// picked, as before the join. That second try was asked for in review: a round whose pieces
+/// build can be refused in one face (`open_splits.rs`). `source` is left as it came.
+///
+/// # Errors
+///
+/// A cancellation.
+fn joined_cavity(
+    kernel: &mut Kernel,
+    source: &Brep,
+    open: &[FaceId],
+    options: ShellOptions,
+) -> Result<Option<Brep>> {
+    let t = -options.offset.distance;
+    // a Boolean leaves `doing_boolean` set on its error exits: the second try gets the kernel
+    // as it came, as `past_opening.rs` hands it back
+    let doing_boolean = kernel.context.doing_boolean();
+    let made = (|| -> Result<Option<Brep>> {
+        let Some((mut joined, left)) = super::open_splits::join(kernel, source, open, t)? else {
+            return Ok(None);
+        };
+        let (_, triangles) = ready_for_cavity(kernel, &mut joined, &left, t)?;
+        let cavity =
+            super::isolated::private_cavity(kernel, &mut joined, options, &left, triangles)?;
+        Ok(brep_is_manifold_solid(&cavity)?.then_some(cavity))
+    })();
+    match made {
+        Err(e) if e.is_cancelled() => Err(e),
+        Ok(Some(cavity)) => Ok(Some(cavity)),
+        Ok(None) | Err(_) => {
+            kernel.context.set_doing_boolean(doing_boolean);
+            Ok(None)
+        }
+    }
+}
+
 fn run_shell_offset(
     kernel: &mut Kernel,
     original: &mut Brep,
@@ -5607,17 +5666,15 @@ fn run_shell_offset(
         }
         let clipped = super::consumed::regularize(kernel, &attributed, faces, t)?;
         let was_clipped = clipped.is_some();
-        let (mut source, mut open) = clipped.unwrap_or_else(|| (attributed, faces.to_vec()));
+        let (mut source, open) = clipped.unwrap_or_else(|| (attributed, faces.to_vec()));
         // (not upstream, solidcraft#33991) an open face that ends before a wall's offset meets
-        // its surface, at a split from the next open face on that surface
-        let joined = super::open_splits::join(kernel, &mut source, &mut open, t)?;
-        let sharpened = super::cancel::privately(kernel, |kernel| {
-            crate::offset::offset_faces::sharpen_inside_rounds(kernel, &mut source, &open, t)
-        })?;
-        let seams = super::spline_seams::clear_crossed_seams(kernel, &mut source, &open, t)?;
-        let triangles = !open.is_empty() && chart_planar_triangles(kernel, &mut source, &open)?;
-        (was_clipped || joined || sharpened || seams || triangles)
-            .then_some((source, open, triangles))
+        // its surface, at a split from the next open face on that surface, is joined to it
+        // first; where that is refused, the faces as they were picked are offset below
+        if let Some(cavity) = joined_cavity(kernel, &source, &open, options)? {
+            return super::isolated::adopt(cavity, notifications);
+        }
+        let (readied, triangles) = ready_for_cavity(kernel, &mut source, &open, t)?;
+        (was_clipped || readied).then_some((source, open, triangles))
     } else {
         None
     };

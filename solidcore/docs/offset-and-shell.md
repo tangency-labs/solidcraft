@@ -969,7 +969,13 @@ copy stands only where no wall loses a crossing it had and, where some lacked th
 it; where each edge keeps to ten times the body's tolerance (or its own, if larger); and where the
 joined face passes the trimming check. Otherwise the faces stay as they were
 (`a_capsule_open_at_a_split_dome_keeps_the_dome_up_to_the_inner_wall`,
-`solidcore-ops/src/offset/tests.rs`).
+`solidcore-ops/src/offset/tests.rs`). The joined copy can still be refused where its pieces
+build. A block's round split along its middle, with a wall so thick that the offsets of the two
+walls beside the round cross before they reach it, is refused in one face; in two, each piece's
+wall is bridged where the round begins. So where the join fails, or the cavity of the joined copy
+is refused or is no manifold solid, the cavity is made from the faces as they were picked, as
+before the join (`joined_cavity`). Only a cancellation is passed on
+(`a_block_open_at_its_round_split_in_two_where_the_whole_round_is_refused_shells_each_piece`).
 
 `shell_brep_simple` (`offset_executive/p2.rs`), the entry every caller's shell goes through, first
 turns the seam of each cone or cylinder face whose loops are a band and holes about its axis to
