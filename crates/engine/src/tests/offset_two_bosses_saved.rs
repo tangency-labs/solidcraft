@@ -1,6 +1,7 @@
 //! Offset Face on a plate where two bosses stand close together, rounded at their feet (#36575).
 
 use super::*;
+use cad_geom::det::DetMath;
 use std::f64::consts::PI;
 
 /// The Plate's volume and the names of its faces, sorted.
@@ -16,9 +17,9 @@ fn plate(s: &mut Session) -> (f64, Vec<String>) {
 /// The area two circles of radius `a` and `b` cover, `d` apart and crossing: both discs less
 /// their lens.
 fn two_discs(a: f64, b: f64, d: f64) -> f64 {
-    let half = |r: f64, q: f64| ((d * d + r * r - q * q) / (2.0 * d * r)).acos();
+    let half = |r: f64, q: f64| ((d * d + r * r - q * q) / (2.0 * d * r)).det_acos();
     let (u, v) = (half(a, b), half(b, a));
-    PI * (a * a + b * b) - a * a * (u - u.sin() * u.cos()) - b * b * (v - v.sin() * v.cos())
+    PI * (a * a + b * b) - a * a * (u - u.det_sin() * u.det_cos()) - b * b * (v - v.det_sin() * v.det_cos())
 }
 
 /// The 80 x 80 x 20 plate's top moved `d` with the two rounds of 0.9 following. Each round keeps
