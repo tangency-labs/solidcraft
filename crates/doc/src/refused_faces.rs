@@ -63,6 +63,7 @@ fn facts_or_none(facts: Result<Vec<FaceFacts>, KernelError>, cancelled: bool) ->
             KernelError::Invalid(_)
             | KernelError::CoordinateCeiling
             | KernelError::HalfSpaceOutOfRange
+            | KernelError::ProfileCrossesAxis { .. }
             | KernelError::Failed(_)
             | KernelError::ContactUndecided(_)
             | KernelError::GrazingCut { .. }
