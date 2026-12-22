@@ -875,11 +875,20 @@ fn the_flat_pattern_panel_sets_how_bend_angles_read() {
         h.frames(4);
         let (row, note) = reads(&mut h);
         assert!(row.starts_with("Up 58.0°") && note == "B1 UP 58%%d R1", "{row}, {note}");
+        // Export options open meanwhile, inches chosen.
+        let export = |h: &mut crate::scenario::Harness| match h.app.dialog.as_mut().map(|d| &mut d.kind) {
+            Some(Kind::Sheet(Sm::FlatPattern { export, .. })) => export.take(),
+            _ => panic!("flat pattern"),
+        };
+        if let Some(Kind::Sheet(Sm::FlatPattern { export, .. })) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+            *export = Some(DxfExportOptions { units: 1, ..Default::default() });
+        }
         h.step(&json!({"click": {"handle": "dialog:Angle Display"}})).unwrap();
         h.step(&json!({"click": {"handle": "dialog:Angle Display:Included"}})).unwrap();
         h.frames(4);
         let (row, note) = reads(&mut h);
         assert!(row.starts_with("Up 122.0°") && note == "B1 UP 122%%d R1", "{row}, {note}");
+        assert_eq!(export(&mut h).map(|o| o.units), Some(1), "the flat is the same: its export options stay");
         h.app.run("edit.undo", json!({})).unwrap();
         h.frames(4);
         let (row, note) = reads(&mut h);

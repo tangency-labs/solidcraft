@@ -30,6 +30,8 @@ pub fn step(v: &mut Value) -> crate::Result<()> {
         }
     };
     let made: std::collections::BTreeMap<String, AngleDisplay> = (v.get("features").and_then(Value::as_array).into_iter().flatten())
+        // A suppressed one makes no sheet, so no notes read its rule.
+        .filter(|f| f.get("suppressed").and_then(Value::as_bool) != Some(true))
         .filter(|f| f.get("type").and_then(Value::as_str).is_some_and(|t| MAKE.contains(&t)))
         .map(|f| says(f.get("rule").and_then(Value::as_str)))
         .collect();
@@ -89,6 +91,14 @@ mod tests {
             assert_eq!(v.get("bend_notes_read_otherwise"), (!otherwise.is_empty()).then(|| json!(otherwise)).as_ref(), "{active}, {used:?}");
             assert!(!v.to_string().contains("angle_display"), "{v}");
         }
+    }
+
+    #[test]
+    fn a_suppressed_feature_has_no_say_in_how_the_notes_read() {
+        let mut v = design("Plain", &[Some("Shop"), Some("Plain")]);
+        v["features"][1]["suppressed"] = true.into();
+        super::step(&mut v).unwrap();
+        assert_eq!((v["bend_note_angles"].as_str(), v.get("bend_notes_read_otherwise")), (Some("included"), None));
     }
 
     #[test]

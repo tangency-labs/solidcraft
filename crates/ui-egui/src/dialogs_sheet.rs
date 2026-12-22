@@ -1763,12 +1763,17 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Sm, inputs: &m
             let body = inputs.first().and_then(|i| i.items.first()).and_then(|x| if let Sel::Body { name } = x { Some(name.clone()) } else { None });
             let want = (app.session.revision, body.clone());
             if key.as_ref() != Some(&want) {
-                *export = None;
                 let mut p = json!({});
                 if let Some(b) = &body {
                     p["body"] = json!(b);
                 }
-                *data = Some(app.session.execute("sheet.flat_pattern", &p).map_err(|e| e.to_string()));
+                let now = Some(app.session.execute("sheet.flat_pattern", &p).map_err(|e| e.to_string()));
+                // The export options stay open while the flat they are for does: a change that
+                // leaves it alone, such as how the bends' angles read, keeps what was chosen.
+                if *data != now {
+                    *export = None;
+                }
+                *data = now;
                 *key = Some(want);
             }
             match data {
