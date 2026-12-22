@@ -809,6 +809,23 @@ impl PrimitiveCreationAccess for PrimitiveModel<'_> {
             },
         )
     }
+    fn copy_exact_faces_into(
+        &mut self,
+        source: BrepId,
+        faces: &[FaceId],
+        destination: BrepId,
+    ) -> Result<()> {
+        self.with_breps_mut(
+            source,
+            destination,
+            |k, src, dst, source_key, this_face, _, env| {
+                crate::topology::brep::p7::copy_exact_faces_from(
+                    k, src, faces, dst, source_key, this_face, env,
+                )
+                .map(drop)
+            },
+        )
+    }
     fn attach_offset_map(&mut self, face: FaceRef, map: OffsetMapAttribute) -> Result<()> {
         self.brep(face.0)?.face(face.1)?;
         self.offset_maps.insert(face, map);

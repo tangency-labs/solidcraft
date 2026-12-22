@@ -61,7 +61,7 @@ use crate::primitive::primitive_creation::p3::{
     ruled_wall_from_offset, OffsetRuleOptions, RuledWall,
 };
 use crate::surface::surface::Surface;
-use crate::topology::BrepId;
+use crate::topology::{BrepId, RegionId};
 
 const OP: &str = "primitive::primitive_creation::p2::taper";
 const SURFACE_INTERSECTION_OP: &str =
@@ -446,6 +446,12 @@ fn taper(
 
     let mut empty_offsets = false;
     let mut trim_curves: Vec<Curve> = Vec::new();
+    // Not upstream (#32256): the walls that keep their curvature, or continue as their tangent
+    // planes, are bounded by curves two neighbours share, and the far cap by the walls' own far
+    // edges. Nothing between them is further apart than the tolerance, so they are chained,
+    // capped and stitched within it. At twice it, a far cap 0.00002 wide lost its sides to one
+    // another.
+    let exact_walls = keep_curvature || tangent_planes;
 
     if (keep_curvature || tangent_planes) && (!height.is_finite() || height.abs() <= brep_tol) {
         // the far end lies on the profile within the tolerance (no walls to build), or
@@ -497,9 +503,9 @@ fn taper(
             Err(refusal) => return Ok(Some(refusal)),
             Ok(far_curves) => trim_curves = far_curves,
         }
-        a.stitch_faces(scratch, brep_tol)?;
+        a.stitch_exact_faces(scratch, brep_tol)?;
         let faces = a.faces(scratch)?;
-        a.copy_faces_into(scratch, &faces, brep)?;
+        a.copy_exact_faces_into(scratch, &faces, brep)?;
     } else {
         // offset the composite curve - extend convex joints and intersect concave ones
         let params = OffsetParams {
@@ -646,8 +652,7 @@ fn taper(
     let region = (brep, a.infinite_region(brep)?);
     if end_caps == 1 || end_caps == 3 {
         crvs_cleanup(a.kernel(brep)?, &mut input, brep_tol)?;
-        let mut face = None;
-        match a.planar_face(region, input, brep_tol, &mut face) {
+        match cap(a, region, input, brep_tol, exact_walls) {
             Err(e) if e.is_unported_or_cancelled() => return Err(e),
             _ => {}
         }
@@ -657,8 +662,14 @@ fn taper(
         let chained = fix_chain_curves_list(
             a.kernel(brep)?,
             trim_curves.into_iter().map(Some).collect(),
-            2.0 * zone_tol,
-            true,
+            if exact_walls {
+                zone_tol
+            } else {
+                2.0 * zone_tol
+            },
+            // (the exact walls' far edges are one each: the last side of a square cap was taken
+            // for the one before it, their midpoints within the tolerance)
+            !exact_walls,
         )?;
         let mut rest = chained.curves;
         let mut loops = Vec::new();
@@ -668,8 +679,7 @@ fn taper(
         for mut chain in loops.into_iter().rev() {
             // remove short curves and close resulting gaps from chain list
             crvs_cleanup(a.kernel(brep)?, &mut chain, brep_tol)?;
-            let mut face = None;
-            match a.planar_face(region, chain, brep_tol, &mut face) {
+            match cap(a, region, chain, brep_tol, exact_walls) {
                 Err(e) if e.is_unported_or_cancelled() => return Err(e),
                 _ => {}
             }
@@ -678,8 +688,28 @@ fn taper(
 
     // clean up the Brep
     a.shrink_geometry(brep)?;
-    a.stitch_and_orient(brep)?;
+    if exact_walls && end_caps == 3 {
+        a.stitch_and_orient_exact(brep)?;
+    } else {
+        a.stitch_and_orient(brep)?;
+    }
     Ok(None)
+}
+
+/// The planar cap bounded by `curves`, in `region`; with `exact`, curves that run end to end by
+/// construction (`PrimitiveAccess::exact_planar_face`).
+fn cap(
+    a: &mut impl PrimitiveCreationAccess,
+    region: (BrepId, RegionId),
+    curves: Vec<Curve>,
+    tol: f64,
+    exact: bool,
+) -> Result<()> {
+    if exact {
+        return a.exact_planar_face(region, curves, tol).map(drop);
+    }
+    let mut face = None;
+    a.planar_face(region, curves, tol, &mut face)
 }
 
 /// Where three or more of the trimmed offset pieces `pieces` end at one point (within
