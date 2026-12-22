@@ -30,9 +30,9 @@
 //!   surface's own iso curves ([`natural_sides_are_exact`]) and lift onto it
 //!   ([`natural_sides_lift`]); upstream drops them and projects
 //!   each edge's curve again, a fit. Reprojecting a closed section at a collapsed horn
-//!   rail can choose a different singular parameter. On a net kept for a definition each edge
-//!   covers its trim's proved distance, the net's own bound included
-//!   ([`p2::cover_natural_trims`]).
+//!   rail can choose a different singular parameter. The trims lie on the net their curves
+//!   are read off, so no edge is raised here, on a definition's net either; the stitch
+//!   covers the edges it joins ([`crate::topology::edgeuse::p3::cover_joined_trims`]).
 //! - **Pole partitions.** After continuity splitting, a B-spline patch is also split
 //!   at interior knot iso curves whose positive-weight control points coincide within
 //!   the B-rep tolerance. A horn sweep's collapsed rail then lies on face boundaries,
@@ -106,7 +106,7 @@ use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::brep::p3::{self, DeleteFaceOptions};
 use crate::topology::brep::p5::{self, EdgeInFace};
 use crate::topology::brep::p7::{self, FaceCurvesInput};
-use crate::topology::brep::{p1, p2, p9};
+use crate::topology::brep::{p1, p9};
 use crate::topology::edge::NotifyEnv;
 use crate::topology::face::p2 as face2;
 use crate::topology::loopuse;
@@ -371,9 +371,6 @@ fn create_face_in_region_from_surface_impl(
             .face
             .ok_or_else(|| invalid("MakeFaceWithCurves made no face"))?;
         b.face_mut(face)?.rectangular_trim = 1;
-        if on_a_definition {
-            p2::cover_natural_trims(k, b, face)?;
-        }
 
         Ok(FaceInRegion {
             shell: made.shell,

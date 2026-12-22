@@ -662,34 +662,6 @@ pub(crate) fn cover_kept_uv_trim_curves(k: &Kernel, b: &mut Brep, end_checked: b
     Ok(())
 }
 
-/// Not upstream: each edge of `f`, a new face on its surface's parameter rectangle, has its
-/// tolerance raised to the proved distance of the natural side kept as its trim, the net's own
-/// bound for the definition it is kept for included ([`kept_trim_gap`]). The iso curve is read
-/// off the net, so without it the edge would claim to lie on a surface it is up to that bound
-/// away from (docs/validity-and-tolerances.md §5.2). A side whose distance is not enclosed is
-/// left as it is.
-///
-/// # Errors
-///
-/// Those of [`cover_kept_uv_trim_curves`].
-pub(super) fn cover_natural_trims(k: &Kernel, b: &mut Brep, f: FaceId) -> Result<()> {
-    let mut raises = Vec::new();
-    for e in crate::topology::face::p4::edges(b, f, None, false, None)? {
-        for eu in edge::edgeuses(b, e, None, None)? {
-            k.check_cancelled(COVER_OP)?;
-            if let KeptTrimGap::Bounded(e, gap) = kept_trim_gap(k, b, eu)? {
-                raises.push((e, gap));
-            }
-        }
-    }
-    for (e, gap) in raises {
-        if gap > edge::tolerance(b, e)? {
-            edge::set_tolerance(b, e, gap, true, true)?;
-        }
-    }
-    Ok(())
-}
-
 /// The operation [`cover_kept_uv_trim_curves`] polls cancellation as.
 const COVER_OP: &str = "topology::brep::cover_kept_uv_trim_curves";
 
