@@ -46,6 +46,27 @@ fn a_linear_variable_round_saved_by_0_67_1_is_rebuilt_as_its_cone() {
     assert_eq!(face_types(&mut opened)["cone"], json!(1), "{said}");
 }
 
+/// SolidCraft 0.69.0 saved `shell-open-at-variable-round-0.69.0.sc`: a block 60 x 40 x 20 with its
+/// upright edge at the origin rounded from 3 to 3.5, shelled 1.5 with the round open. The material
+/// beside the round is thinner than the wall, so the walls beside it end square at its rails. With
+/// the round built as a cone the shell is the same one: it opens and rechecks with no error and
+/// nothing said to have come out differently.
+///
+/// Its volume (derived in solidcore-ops' `a_block_shelled_open_through_a_round_thinner_than_its_wall_builds`)
+/// is 12012.666709110 mm3, 0.69.0's 2.5e-9 over it.
+#[test]
+fn a_shell_open_at_a_variable_round_saved_by_0_69_0_stays() {
+    let closed_form = 12012.666_709_110_48;
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/shell-open-at-variable-round-0.69.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(!said.contains("came out differently"), "{said}");
+    assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
+    let got = volume(&mut opened);
+    assert!(((got - closed_form) / closed_form).abs() < 1e-11, "{got} vs {closed_form}");
+}
+
 /// The design of `chamfer-two-distance-inclined-hole-0.67.0.sc`: a 40 x 40 x 10 plate cut by a
 /// hole of radius 5 leaning 30 degrees, its closed rim on the top chamfered 1 on the top (the
 /// face facing up) and 0.8 on the hole's wall. The rim's wedge runs from 60 to 120 degrees.

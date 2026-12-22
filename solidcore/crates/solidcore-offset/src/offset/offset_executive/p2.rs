@@ -5237,6 +5237,11 @@ pub struct SimpleShell {
 /// cancelled; the last retry's own refusal follows its message, so a reader sees how far the
 /// retry got (#22792).
 ///
+/// Last, where a wall was run on to an open face it is tangent to
+/// (`record_open_face_crossings`), the shell is made with those walls ending square at the
+/// opening instead: two walls thicker than the material beside an opened round (its radius times
+/// `1 - 1/√2` at a square corner) meet each other before they reach the round.
+///
 /// # Errors
 ///
 /// Those of [`api_shell_brep_full`]; a cancellation, or an unported step, of a seam's turn.
@@ -5246,8 +5251,29 @@ pub fn shell_brep_simple_reporting(
     options: ShellOptions,
     faces: &[FaceId],
 ) -> Result<SimpleShell> {
-    use crate::offset::shell_seams::Clearance;
+    use super::reach::{opening_crossed, with_openings_bridged};
     kernel.work_counters.add_shell();
+    // (only the shells made here count)
+    let _ = opening_crossed();
+    let refused = match shell_with_clearances(kernel, original, options, faces) {
+        Err(e) if !e.is_unported_or_cancelled() && opening_crossed() => e,
+        r => return r,
+    };
+    match with_openings_bridged(|| shell_with_clearances(kernel, original, options, faces)) {
+        Ok(shell) => Ok(shell),
+        Err(e) if e.is_cancelled() => Err(e),
+        Err(_) => Err(refused),
+    }
+}
+
+/// [`shell_brep_simple_reporting`]'s shell, and its retries with the seams turned.
+fn shell_with_clearances(
+    kernel: &mut Kernel,
+    original: &Brep,
+    options: ShellOptions,
+    faces: &[FaceId],
+) -> Result<SimpleShell> {
+    use crate::offset::shell_seams::Clearance;
     let refused = {
         let (mut source, mut cleared) = cleared_source(kernel, original, faces, Clearance::Holes)?;
         match shell_of_cleared(kernel, &mut source, &mut cleared, options, faces) {

@@ -1137,7 +1137,10 @@ impl OffsetExecutive {
     /// bridge unless the crossing is certified and the open face's other boundary edges
     /// are clear of it, or the walls beyond the edge's ends cut it off there on every such edge
     /// of the open face; an edge not decided keeps the bridge. The case is decided here,
-    /// from the input's geometry, before any edge is built.
+    /// from the input's geometry, before any edge is built. (Two walls whose crossings pass each
+    /// other on the open face, thick walls on both sides of an opened round, meet before they
+    /// reach it: that shell is refused, and made again with every such edge bridged,
+    /// [`super::reach::with_openings_bridged`].)
     ///
     /// Run once every face has its offset (the walls' offset surfaces are read from the
     /// offset body) and before any edge is mated.
@@ -1156,6 +1159,7 @@ impl OffsetExecutive {
             || !self.local_faces.is_empty()
             || !self.inset
             || !self.extend_convex_edges
+            || super::reach::openings_bridged()
         {
             return Ok(());
         }
@@ -1239,6 +1243,7 @@ impl OffsetExecutive {
                 .map(|(_, met)| met),
         );
         if !found.is_empty() {
+            super::reach::note_opening_crossed();
             // An open face has no reach of its own: it is extended by the largest recorded
             // (`original_extension_margin`). The crossings lie inside the open faces, so they
             // ask nothing of them, and the walls' margins raised below must not extend them

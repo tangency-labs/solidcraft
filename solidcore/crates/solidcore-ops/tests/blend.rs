@@ -31594,6 +31594,60 @@ fn a_linear_variable_round_has_its_cone_s_area_at_any_edge_angle() {
     }
 }
 
+/// A block 60 x 40 x 20 with its upright edge at the origin rounded from `r0` to `r1`, shelled
+/// inward with the round open, the wall thicker than the material beside the round (its radius
+/// times `1 - 1/√2`) along some or all of the edge: the insets of the two sides meet before they
+/// reach the round, so their walls end square at its two rails, and the shell is refused no more
+/// than where the round is a net. (Built with the walls run on to the round first, it was
+/// refused: "an edge of the wall closes to nothing".)
+///
+/// The part loses the round's `c r²` at each height (`c` from [`rolling_ball_cut`], which is
+/// `c (r1³ - r0³) / 3g` for a radius growing by `g` per mm), the inset block, and between the
+/// floor and the lid what lies within `r` of both sides, inside the round and outside the inset
+/// block: `(1 - c) r² - (r - d)²`.
+#[test]
+fn a_block_shelled_open_through_a_round_thinner_than_its_wall_builds() {
+    all_fixes();
+    for (r0, r1, wall) in [
+        (4.0, 6.0, 2.0),
+        (3.0, 3.5, 1.5),
+        // thicker than beside the round at its foot (1.17) and thinner at its top (1.76)
+        (4.0, 6.0, 1.5),
+        (5.0, 5.0, 2.0),
+    ] {
+        let case = format!("{r0} to {r1}, wall {wall}");
+        let b = &make_box([0.0; 3], [60.0, 40.0, 20.0]).unwrap();
+        let e = edge_at(b, [0.0, 0.0, 10.0]);
+        let (up, normals) = ([0.0, 0.0, 1.0], [[-1.0, 0.0, 0.0], [0.0, -1.0, 0.0]]);
+        // the integral of `(r - less)²` from height `from` to `to`
+        let squares = |from: f64, to: f64, less: f64| {
+            let r = |z: f64| r0 + (r1 - r0) * z / 20.0 - less;
+            (to - from) / 3.0 * (r(from).powi(2) + r(from) * r(to) + r(to).powi(2))
+        };
+        let c = if r0 == r1 {
+            blend(b, Blend::Round, &[e], &[r0], &[], Corners::Filled).unwrap();
+            1.0 - PI / 4.0
+        } else {
+            fillet_variable_from(b, e, [0.0; 3], 1, &[0.0, 0.0, 1.0, 1.0], &[r0, r1]).unwrap();
+            rolling_ball_cut([0.0; 3], up, 20.0, normals, true, [r0, r1]) / squares(0.0, 20.0, 0.0)
+        };
+        let (_, order) = b.to_record().unwrap();
+        let middle = 0.5 * (r0 + r1) * (1.0 - 0.5_f64.sqrt());
+        let round = b
+            .face_at(&order, [middle, middle, 10.0], 0.1)
+            .unwrap()
+            .unwrap();
+        solidcore_ops::shell(b, &order, &[round], -wall).unwrap_or_else(|e| panic!("{case}: {e}"));
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{case}");
+        let inset = (60.0 - 2.0 * wall) * (40.0 - 2.0 * wall) * (20.0 - 2.0 * wall);
+        let (low, high) = (wall, 20.0 - wall);
+        let opened = (1.0 - c) * squares(low, high, 0.0) - squares(low, high, wall);
+        let want = 48000.0 - inset - c * squares(0.0, 20.0, 0.0) - opened;
+        let got = volume(b);
+        assert!(rel(got, want) < 1e-9, "{case}: volume {got} vs {want}");
+    }
+}
+
 /// A variable round of a linear law on a straight edge between planes is its rolling ball's
 /// envelope, a right circular cone about the balls' centres' line, built in closed form
 /// (`exact_round::cone`): on brep-bench's cube edge (1 to 2, and the same from the edge's other

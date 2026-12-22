@@ -523,6 +523,67 @@ fn rest_of_circle(
     Ok((goes_on(last, from) && goes_on(to, first)).then_some(rest))
 }
 
+/// How the shells made on this thread treat the walls that run smoothly into an open face.
+#[derive(Debug, Clone, Copy, Default)]
+struct Openings {
+    /// [`with_openings_bridged`] is running.
+    bridged: bool,
+    /// A shell made since [`opening_crossed`] last answered ran a wall on to an open face.
+    crossed: bool,
+}
+
+thread_local! {
+    static OPENINGS: std::cell::Cell<Openings> = const {
+        std::cell::Cell::new(Openings { bridged: false, crossed: false })
+    };
+}
+
+/// Whether every wall beside an open face it is tangent to is bridged ([`with_openings_bridged`]).
+pub(in crate::offset) fn openings_bridged() -> bool {
+    OPENINGS.with(|o| o.get().bridged)
+}
+
+/// Notes that a wall is run on to an open face it crosses, for [`opening_crossed`].
+pub(in crate::offset) fn note_opening_crossed() {
+    OPENINGS.with(|o| {
+        o.set(Openings {
+            crossed: true,
+            ..o.get()
+        });
+    });
+}
+
+/// Whether a shell made on this thread since the last call ran a wall on to an open face.
+pub(in crate::offset) fn opening_crossed() -> bool {
+    OPENINGS.with(|o| {
+        o.replace(Openings {
+            crossed: false,
+            ..o.get()
+        })
+        .crossed
+    })
+}
+
+/// `f`, with each wall beside an open face it is tangent to bridged from the edge to its offset,
+/// ending square, wherever it would cross that face further on.
+pub(in crate::offset) fn with_openings_bridged<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let bridged = self.0;
+            OPENINGS.with(|o| o.set(Openings { bridged, ..o.get() }));
+        }
+    }
+    let _restore = Restore(OPENINGS.with(|o| {
+        o.replace(Openings {
+            bridged: true,
+            ..o.get()
+        })
+        .bridged
+    }));
+    f()
+}
+
 /// A certified crossing of a wall's offset with the open face's surface.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(in crate::offset) struct Crossing {
