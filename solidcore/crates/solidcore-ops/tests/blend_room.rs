@@ -2353,23 +2353,6 @@ fn a_strip_with_something_beside_it_is_not_cut_through_that() {
     assert!(rounded >= 5, "{rounded} parts rounded");
 }
 
-/// A strip's end edge picked besides its two sides: the strip goes with its end edge, and the
-/// corner's round alone would leave that pick out without a word, so the round is refused, the
-/// part untouched, as in 0.69.0 (#36478). With the rims either side of the end edge picked too,
-/// the three rounds meet in the corner's ball
-/// (`a_corner_of_rounds_swallows_a_small_cut_of_its_upright_edge`).
-#[test]
-fn a_strip_s_end_edge_picked_with_its_sides_is_not_left_out() {
-    all_fixes();
-    let b = strip_part();
-    let before = b.volume(1e-12).unwrap();
-    let picks = [[3.0, 20.0, 10.0], [0.0, 17.0, 10.0], [1.5, 18.5, 20.0]];
-    let edges: Vec<usize> = picks.iter().map(|&p| edge_at(&b, p)).collect();
-    let made = blend(&b, Blend::Round, &edges, &[6.0; 3], &[], Corners::Filled);
-    assert!(made.is_err(), "{made:?}");
-    assert_eq!(b.volume(1e-12).unwrap(), before);
-}
-
 /// A boss or a hole on the strip itself, or a notch splitting one of its edges with one part of
 /// it picked, leaves both blends refused, the part untouched, as before the strip was planned
 /// (#36478): the boss was left floating, and the part of the edge that was not picked was blended

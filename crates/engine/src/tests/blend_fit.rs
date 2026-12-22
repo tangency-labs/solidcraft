@@ -1390,6 +1390,23 @@ fn a_reduced_strip_round_saved_by_0_69_0_says_it_came_out_differently() {
     assert!(round.error.is_none() && round.warning.is_none(), "rebuilt with nothing reduced: {:?}", round.warning);
 }
 
+/// A strip's end edge picked besides its two sides (#36478: a 20 cube's upright edge chamfered 1,
+/// rounds of 1.722, which the strip is too narrow for). Taking the strip out takes its end edge
+/// with it, and the corner's round alone (8000 - 20 (1 - pi/4) 1.722^2 = 7987.273) left that pick
+/// out without a word: the round is refused, as in 0.69.0, the part as it was.
+#[test]
+fn a_strip_s_end_edge_rounded_with_its_sides_is_not_left_out() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 20, "width": 20, "height": 20}));
+    run(&mut s, "solid.chamfer", json!({"edges": [[0, 20, 10]], "distance": 1}));
+    let before = volume(&mut s);
+    assert!((before - 7990.0).abs() < 1e-6, "{before}");
+    let picks = json!({"edges": [[1, 20, 10], [0, 19, 10], [0.5, 19.5, 20]], "radius": 1.722});
+    let e = s.execute("solid.fillet", &picks).unwrap_err().to_string();
+    assert!(e.contains("larger than the faces beside its edges allow"), "{e}");
+    assert!((volume(&mut s) - before).abs() < 1e-9, "the part stays as it was");
+}
+
 /// Designs saved by the 0.69.0 release (#36478): a 20 cube's upright edge chamfered 3, the strip's
 /// two edges kept only where they do not face each other (one from z = 0 to 8, the other from 12
 /// to 20), both blended wider than half the strip. Each blend stops at its edge's ends: a chamfer
