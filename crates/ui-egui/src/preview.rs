@@ -46,23 +46,6 @@ mod browser_gear;
 #[cfg(target_arch = "wasm32")]
 pub use browser_gear::{BrowserGearOutcome, BrowserGearPreview};
 
-/// Faint tangent lines. Integer steps keep the drawing cache key stable.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
-pub struct TangentLine {
-    pub(crate) opacity: u8,
-    pub(crate) width_tenths: u8,
-}
-
-impl TangentLine {
-    pub(crate) fn width(self) -> f32 {
-        f32::from(self.width_tenths.clamp(5, 30)) / 10.0
-    }
-
-    pub(crate) fn color(self, [r, g, b, a]: [u8; 4]) -> [u8; 4] {
-        [r, g, b, (f32::from(a) * f32::from(self.opacity.clamp(5, 95)) / 100.).round() as u8]
-    }
-}
-
 /// Colours a preview is drawn with (straight sRGBA).
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Colors {
@@ -100,14 +83,12 @@ pub struct Colors {
     /// (Ghost Frame Members: this Frame Member's own new members, #15705).
     pub glass_new: bool,
     /// The view's display style (`app.ui.visual_style`: 0 shaded with edges, 1 shaded, 2
-    /// wireframe, 3 shaded with hidden edges, 4 shaded with sharp edges).
+    /// wireframe, 3 shaded with hidden edges, 4 shaded with sharp edges, 5 shaded with faint tangents).
     /// In wireframe, a Move draws the moving body by its edges alone (`move_preview`),
     /// with no faces (where it has edges) and no ghost, so what is
     /// behind it stays in sight to align with. A part a joint poses is drawn in the style
     /// whatever it is ([`build_motion`]), as the view draws it before and after (#32861).
     pub style: u8,
-    #[serde(default)]
-    pub tangent_line: Option<TangentLine>,
     /// A posed part's edges in wireframe, and its edges behind the model in shaded with hidden
     /// edges: the colours the view draws bodies' edges in for those styles
     /// (`viewport::body_scene`). Read from the theme here, on the window's thread: the preview is
@@ -141,7 +122,6 @@ impl Colors {
             glass_new: false,
             style: 0,
             // The view's side, not `t`'s window text (#34528).
-            tangent_line: None,
             wire_edge: c(crate::viewport::wire_ink()),
             hidden_edge: c(crate::viewport::wire_ink().gamma_multiply(0.35)),
         }
@@ -154,10 +134,7 @@ impl Colors {
 
     /// A preview keeps its outlines, but omits tangent joins when the view shows only sharp edges.
     pub(crate) fn shaded_edges(&self) -> ShadedEdges {
-        match (ShadedEdges::from_style(self.style), self.tangent_line) {
-            (ShadedEdges::Sharp, Some(line)) => ShadedEdges::Faint(line),
-            (style, _) => style,
-        }
+        ShadedEdges::from_style(self.style)
     }
 
     fn for_tool(t: &Tokens, tab: &str, active: bool) -> Colors {
@@ -1233,9 +1210,6 @@ pub(crate) fn colors(app: &SolveApp) -> Colors {
     colors.tint_new = app.preferences.preview_tint_new_faces;
     colors.cut_tint = app.preferences.cut_preview_tint;
     colors.style = app.ui.visual_style;
-    if let ShadedEdges::Faint(line) = ShadedEdges::of(app) {
-        colors.tangent_line = Some(line);
-    }
     // Ghost Frame Members: this feature's new members see-through in the new-body tint, apart
     // from the grey other frame members are drawn in (#15705).
     if crate::viewport::frame_ghosting(app) {
@@ -3272,7 +3246,6 @@ mod tests {
             replaced_ghost: true,
             glass_new: false,
             style: 0,
-            tangent_line: None,
             wire_edge: [8, 8, 8, 255],
             hidden_edge: [9, 9, 9, 255],
         }
@@ -4466,11 +4439,12 @@ mod tests {
             (2, (false, false, true, false)),
             (3, (true, true, false, true)),
             (4, (true, true, false, false)),
+            (5, (true, true, false, false)),
         ] {
             let posed = build_motion(&before, &after, Colors { style, ..c });
             assert_eq!(drawn(&posed), expected, "style {style}");
         }
-        for style in 0..=4 {
+        for style in 0..=5 {
             assert_eq!(drawn(&build(&before, &after, Colors { style, ..c })), (true, true, false, false), "a feature's preview in style {style}");
         }
     }
@@ -4581,6 +4555,9 @@ mod tests {
         assert_eq!(sharp.tris, ordinary.tris, "the round is shaded as before");
         assert!(!sharp.lines.is_empty(), "the plate's corners and the ends of the round remain");
         assert!(sharp.lines.len() < ordinary.lines.len(), "the two tangent sides of the round disappear");
+        let faint = build(&p.before, &p.after, Colors { style: 5, ..colors() }).scene;
+        assert_eq!(faint.lines.len(), ordinary.lines.len());
+        assert_ne!(faint.lines, ordinary.lines, "the preview draws the tangent sides with the faint line");
     }
 
     /// Scale's preview hides the old body and draws no ghost of it, so a body scaled down is not

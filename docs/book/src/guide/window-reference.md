@@ -227,10 +227,9 @@ outlines stay visible. You can still select a hidden tangent edge. Choose
 **Shaded with edges** to see those lines again. The choice carries over to the
 next session and leaves drawing views unchanged.
 
-For lighter lines at smooth transitions, select **Shaded with sharp edges** and
-turn on **Show faint tangent edges** in **Preferences › Graphics**. Adjust the
-line width and opacity there. The initial values are 1 px and 35%. Turning the
-option off hides tangent edges again and keeps the two values.
+Choose **Visual style › Shaded with faint tangents** to show the same transitions
+as light, continuous lines. Only tangent edges use the lighter stroke. Sharp
+edges and outlines keep their usual appearance.
 
 Shaded views omit certified smooth joins between spline spans on extruded
 walls. Real creases, cap outlines and authored face splits remain visible.

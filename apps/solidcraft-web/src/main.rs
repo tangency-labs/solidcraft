@@ -314,46 +314,6 @@ fn prefs_key() -> String {
     channel::key(solidcraft_ui_egui::prefs::STORAGE_KEY)
 }
 
-/// Older tabs rewrite the whole settings record and clamp style 4 to 3. Keep the
-/// distinction in a separate key that those tabs never overwrite.
-#[cfg(target_arch = "wasm32")]
-fn sharp_edges_key() -> String {
-    channel::key("solidcraft.prefs.sharp-edges")
-}
-
-#[cfg(any(target_arch = "wasm32", test))]
-const TANGENT_SETTINGS: [&str; 3] = ["faint_tangent_edges", "tangent_edge_opacity", "tangent_edge_width"];
-
-/// Use the saved values, since a preview in Preferences may still be cancelled.
-#[cfg(any(target_arch = "wasm32", test))]
-fn sharp_edges_marker(prefs: &str) -> String {
-    let Ok(settings) = serde_json::from_str::<serde_json::Value>(prefs) else { return String::new() };
-    let mut marker = serde_json::json!({"sharp":settings["visual_style"] == 4});
-    for key in TANGENT_SETTINGS {
-        if let Some(value) = settings["preferences"].get(key) {
-            marker[key] = value.clone();
-        }
-    }
-    marker.to_string()
-}
-
-#[cfg(any(target_arch = "wasm32", test))]
-fn restore_sharp_edges(prefs: String, marker: Option<&str>) -> String {
-    let Some(marker) = marker.and_then(|m| serde_json::from_str::<serde_json::Value>(m).ok()) else { return prefs };
-    let Ok(mut settings) = serde_json::from_str::<serde_json::Value>(&prefs) else { return prefs };
-    if marker["sharp"] == true && settings["visual_style"] == 3 {
-        settings["visual_style"] = serde_json::json!(4);
-    }
-    if let Some(stored) = settings.get_mut("preferences").and_then(serde_json::Value::as_object_mut) {
-        for key in TANGENT_SETTINGS {
-            if let Some(value) = marker.get(key) {
-                stored.entry(key).or_insert_with(|| value.clone());
-            }
-        }
-    }
-    settings.to_string()
-}
-
 /// Where the browser keeps each design's views for "Reopen a design's views next time it opens"
 /// (#23271): the desktop app keeps them in a file in the user's data folder, which a browser has
 /// not.
@@ -564,15 +524,7 @@ mod web {
     fn hear_settings_from_other_tabs(window: &web_sys::Window, ctx: &egui::Context, inbox: PrefsInbox) {
         let ctx = ctx.clone();
         let on_storage = wasm_bindgen::closure::Closure::<dyn FnMut(web_sys::StorageEvent)>::new(move |e: web_sys::StorageEvent| {
-            // After an older tab saved 3, deliberately selecting 3 in a new tab
-            // may change only the marker. In that case reload the shared record.
-            let key = e.key();
-            let update = if key == Some(crate::sharp_edges_key()) && e.new_value().is_some() {
-                Shell::stored_prefs().ok().flatten()
-            } else {
-                crate::settings_written(&crate::prefs_key(), key.as_deref(), e.new_value())
-            };
-            if let Some(prefs) = update {
+            if let Some(prefs) = crate::settings_written(&crate::prefs_key(), e.key().as_deref(), e.new_value()) {
                 inbox.set(Some(prefs));
                 ctx.request_repaint();
             }
@@ -711,10 +663,7 @@ mod web {
             }
             let Some(prefs) = self.persisted_prefs(Self::stored_prefs) else { return };
             let Some(prefs) = self.prefs_writer.take(prefs) else { return };
-            let stored = web_sys::window().and_then(|w| w.local_storage().ok().flatten()).map(|s| {
-                s.set_item(&crate::prefs_key(), &prefs)?;
-                s.set_item(&crate::sharp_edges_key(), &crate::sharp_edges_marker(&prefs))
-            });
+            let stored = web_sys::window().and_then(|w| w.local_storage().ok().flatten()).map(|s| s.set_item(&crate::prefs_key(), &prefs));
             if !matches!(stored, Some(Ok(()))) {
                 log::warn!("settings: the browser's storage did not take them; they are saved again later");
                 self.prefs_writer.refused();
@@ -725,9 +674,7 @@ mod web {
         /// instead of putting its older copy back (#8644).
         fn load_other_tabs_prefs(&mut self) {
             let Some(prefs) = self.other_tab_prefs.take() else { return };
-            let marker =
-                web_sys::window().and_then(|w| w.local_storage().ok().flatten()).and_then(|s| s.get_item(&crate::sharp_edges_key()).ok().flatten());
-            self.app.load_prefs(&crate::restore_sharp_edges(prefs, marker.as_deref()));
+            self.app.load_prefs(&prefs);
             if let Some(held) = self.persisted_prefs(Self::stored_prefs) {
                 self.prefs_writer.loaded(held);
             }
@@ -1740,9 +1687,7 @@ mod web {
                 return;
             }
             let Some(prefs) = self.persisted_prefs(|| Ok(storage.get_string(&crate::prefs_key()))) else { return };
-            let marker = crate::sharp_edges_marker(&prefs);
             storage.set_string(&crate::prefs_key(), prefs);
-            storage.set_string(&crate::sharp_edges_key(), marker);
             #[cfg(feature = "usage-stats")]
             storage.set_string(&crate::channel::key(solidcraft_ui_egui::usage_stats::STORAGE_KEY), self.app.usage_stats_for_storage());
         }
@@ -1944,8 +1889,7 @@ mod web {
                             hear_settings_from_other_tabs(&window, &cc.egui_ctx, other_tab_prefs.clone());
                         }
                         if launch.persists() && let Some(p) = cc.storage.and_then(|s| solidcraft_ui_egui::prefs::stored(|k| s.get_string(&crate::channel::key(k)))) {
-                            let marker = cc.storage.and_then(|s| s.get_string(&crate::sharp_edges_key()));
-                            app.load_prefs(&crate::restore_sharp_edges(p, marker.as_deref()));
+                            app.load_prefs(&p);
                         }
                         // Before any design opens: it may get its remembered views back (#23271).
                         if launch.persists() {
@@ -2360,31 +2304,6 @@ mod tests {
         writer.loaded(r#"{"a":3}"#.into());
         assert_eq!(writer.take(r#"{"a":3}"#.into()), None, "settings from another tab are not written back");
         assert_eq!(writer.take(r#"{"a":4}"#.into()).as_deref(), Some(r#"{"a":4}"#), "this tab's next change is written");
-    }
-
-    #[test]
-    fn sharp_edges_survive_an_older_tabs_unrelated_write_until_a_new_choice() {
-        let marker = sharp_edges_marker(
-            r#"{"visual_style":4,"grid":true,"preferences":{"faint_tangent_edges":true,"tangent_edge_width":1.5,"tangent_edge_opacity":25}}"#,
-        );
-        // A tab with only the first four styles clamps 4 to 3, then turns the grid off.
-        let old = r#"{"visual_style":3,"grid":false,"preferences":{}}"#;
-        let read = |prefs: &str, marker: &str| serde_json::from_str::<serde_json::Value>(&restore_sharp_edges(prefs.into(), Some(marker))).unwrap();
-        let restored = read(old, &marker);
-        assert_eq!(restored["grid"], false);
-        assert_eq!(restored["visual_style"], 4);
-        assert_eq!(restored["preferences"]["faint_tangent_edges"], true);
-        assert_eq!(restored["preferences"]["tangent_edge_width"], 1.5);
-        assert_eq!(restored["preferences"]["tangent_edge_opacity"], 25);
-        assert_eq!(restore_sharp_edges(old.into(), None), old);
-        assert_eq!(read(old, &sharp_edges_marker(old))["visual_style"], 3);
-        for id in 0..3 {
-            let other = serde_json::json!({"visual_style":id,"preferences":{"faint_tangent_edges":false}});
-            let loaded = read(&other.to_string(), &marker);
-            assert_eq!(loaded["visual_style"], id);
-            assert_eq!(loaded["preferences"]["faint_tangent_edges"], false);
-        }
-        assert_eq!(restore_sharp_edges("invalid".into(), Some(&marker)), "invalid");
     }
 
     /// Only the settings another tab wrote are loaded: not other keys, and not settings taken

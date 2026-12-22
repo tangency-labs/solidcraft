@@ -28,18 +28,20 @@ macro_rules! slot {
     };
 }
 
-/// The engine's style ids in index order (`ui.visual_style` 0..4), with the menu label.
-/// The legacy labels and the new message id both resolve through `tr_label`.
-pub(crate) const VISUAL_STYLES: [(&str, &str); 5] = [
+/// The engine's style ids in index order (`ui.visual_style` 0..5), with the menu label.
+/// The legacy labels and the new message ids both resolve through `tr_label`.
+pub(crate) const VISUAL_STYLES: [(&str, &str); 6] = [
     ("shaded_with_edges", "Shaded with edges"),
     ("shaded", "Shaded"),
     ("wireframe", "Wireframe"),
     ("shaded_with_hidden_edges", "Shaded with hidden edges"),
     ("shaded_with_sharp_edges", "navbar.style.shaded_with_sharp_edges"),
+    ("shaded_with_faint_tangents", "navbar.style.shaded_with_faint_tangents"),
 ];
 
 /// Each visual style's icon, in [`VISUAL_STYLES`] order.
-const VISUAL_STYLE_ICONS: [&str; VISUAL_STYLES.len()] = ["style_shaded_edges", "style_shaded", "style_wireframe", "style_hidden_edges", "style"];
+const VISUAL_STYLE_ICONS: [&str; VISUAL_STYLES.len()] =
+    ["style_shaded_edges", "style_shaded", "style_wireframe", "style_hidden_edges", "style", "style_translucent"];
 
 /// The translated labels and icons of the Visual style dropdown.
 pub(crate) fn visual_style_options() -> [(&'static str, &'static str); VISUAL_STYLES.len()] {

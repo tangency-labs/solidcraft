@@ -667,7 +667,7 @@ pub struct UiState {
     pub lasso_select: bool,
     /// What a click on the model picks (#4255, `select.mode`).
     pub pick_mode: solidcraft_engine::PickMode,
-    /// 0: shaded with edges, 1: shaded, 2: wireframe, 3: shaded with hidden edges, 4: shaded with sharp edges.
+    /// 0: shaded with edges, 1: shaded, 2: wireframe, 3: shaded with hidden edges, 4: shaded with sharp edges, 5: shaded with faint tangents.
     pub visual_style: u8,
     /// The shading to restore when leaving Wireframe. A view opened in Wireframe
     /// starts with Shaded with edges as its return style.
@@ -692,7 +692,7 @@ pub struct UiState {
 impl UiState {
     fn shaded_style(&self) -> u8 {
         match self.visual_style {
-            0 | 1 | 3 | 4 => self.visual_style,
+            0 | 1 | 3 | 4 | 5 => self.visual_style,
             _ => self.last_shaded_style,
         }
     }

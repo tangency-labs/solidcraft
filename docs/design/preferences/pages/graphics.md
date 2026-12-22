@@ -35,9 +35,7 @@ Four toggle tiles (155.6 wide). These are the view toggles that also sit in the 
 | Ground shadow | Toggle tile | `app.ui.ground_shadow` | per session | none | `view-shadow` | |
 | Perspective | Toggle tile | `app.ui.perspective` | per session | none | `view-perspective` | |
 | Ambient occlusion | Toggle tile (moves here from Edges and shading) | `Prefs.ambient_occlusion` | `false` | none | `ao-on` | |
-| Visual style | Dropdown (240 x 30) with the style icon: "Shaded with edges" | `app.ui.visual_style` (0..4: shaded with edges, shaded, wireframe, hidden edges, sharp edges) | 0 | none | `style-shaded-edges` (icon shape; use the app's `style_shaded_edges`, `style_shaded`, `style_wireframe`, `style_hidden_edges`, `style`) | aria-label "Visual style". |
-| Show faint tangent edges | Checkbox in Shaded with sharp edges | `Prefs.faint_tangent_edges` | off | Draw smooth transitions with a lighter line | none | Off hides these lines. |
-| Line width and line opacity | Sliders shown when faint tangent edges are on | `Prefs.tangent_edge_width`, `Prefs.tangent_edge_opacity` | 1 px, 35% | none | none | 0.5–3 px and 5–95%. Sharp edges keep their usual appearance. |
+| Visual style | Dropdown (240 x 30) with the style icon: "Shaded with edges" | `app.ui.visual_style` (0..5: shaded with edges, shaded, wireframe, hidden edges, sharp edges, faint tangents) | 0 | none | `style-shaded-edges` (icon shape; use the app's `style_shaded_edges`, `style_shaded`, `style_wireframe`, `style_hidden_edges`, `style`, `style_translucent`) | aria-label "Visual style". |
 | Field of view | Slider with "34 degrees" readout (44 px column) | `Prefs.perspective_fov` in radians (accepted 15 to 90 degrees) | `0.6` rad (34.4 degrees) | none | none | aria-label "Field of view". |
 
 ## In the view

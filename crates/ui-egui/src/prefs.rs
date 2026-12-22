@@ -5082,12 +5082,6 @@ pub fn migrate(mut p: Prefs) -> Prefs {
     if !accepted::hover_edge_width(&p) {
         p.hover_edge_width = Prefs::default().hover_edge_width;
     }
-    if !accepted::tangent_edge_opacity(&p) {
-        p.tangent_edge_opacity = Prefs::default().tangent_edge_opacity;
-    }
-    if !accepted::tangent_edge_width(&p) {
-        p.tangent_edge_width = Prefs::default().tangent_edge_width;
-    }
     if !accepted::forms_cad_tolerance(&p) {
         p.forms_cad_tolerance = Prefs::default().forms_cad_tolerance;
     }
@@ -5505,12 +5499,6 @@ fn prepare_preferences(
     }
     if !accepted::hover_edge_width(&new) {
         return Err("`hover_edge_width` must be 1…6".into());
-    }
-    if !accepted::tangent_edge_opacity(&new) {
-        return Err("`tangent_edge_opacity` must be 5…95".into());
-    }
-    if !accepted::tangent_edge_width(&new) {
-        return Err("`tangent_edge_width` must be 0.5…3".into());
     }
     if !accepted::forms_cad_tolerance(&new) {
         return Err("`forms_cad_tolerance` must be 0.000001…1 mm".into());

@@ -2227,9 +2227,8 @@ pub(crate) fn ao_settled(app: &SolveApp, ctx: &egui::Context) -> bool {
     !sketch_scene_held(app) && (fine_already || ctx.input(|i| i.time) - app.viewport.ss_view.1 >= SS_SETTLE)
 }
 
-/// Whether the visual style draws placements' edges from their shared edges, whose level
-/// [`edge_px`] picks: the shaded styles with edges. Shaded draws no edges, and wireframe draws
-/// no instances ([`Instances::new`]), so its edges are the bodies' own lines.
+/// Whether [`edge_px`] controls the detail of shared edges. Faint tangents need two
+/// line colours, so each placement draws its own edges ([`Instances::new`]).
 fn draws_instanced_edges(app: &SolveApp) -> bool {
     matches!(app.ui.visual_style, 0 | 3 | 4)
 }
@@ -2241,37 +2240,40 @@ pub(crate) enum ShadedEdges {
     #[default]
     Standard,
     Sharp,
-    Faint(crate::preview::TangentLine),
+    Faint,
 }
 
 impl ShadedEdges {
+    const FAINT_WIDTH: f32 = 1.0;
+
+    fn faint_color([r, g, b, a]: [u8; 4]) -> [u8; 4] {
+        [r, g, b, (f32::from(a) * 0.35).round() as u8]
+    }
+
     pub(crate) fn from_style(style: u8) -> Self {
-        if style == solidcraft_engine::schema::view_navigation::VisualStyle::ShadedWithSharpEdges.index() { Self::Sharp } else { Self::Standard }
+        use solidcraft_engine::schema::view_navigation::VisualStyle;
+        if style == VisualStyle::ShadedWithSharpEdges.index() {
+            Self::Sharp
+        } else if style == VisualStyle::ShadedWithFaintTangents.index() {
+            Self::Faint
+        } else {
+            Self::Standard
+        }
     }
 
     pub(crate) fn of(app: &SolveApp) -> Self {
-        let style = Self::from_style(app.ui.visual_style);
-        if style == Self::Sharp && app.preferences.faint_tangent_edges {
-            return Self::Faint(crate::preview::TangentLine {
-                opacity: app.preferences.tangent_edge_opacity.round() as u8,
-                width_tenths: (app.preferences.tangent_edge_width * 10.).round() as u8,
-            });
-        }
-        style
+        Self::from_style(app.ui.visual_style)
     }
 
     pub(crate) fn visible(self, mesh: &solidcraft_engine::geom::Mesh, index: usize) -> bool {
         match self {
-            Self::Standard | Self::Faint(_) => mesh.shaded_edge_visible(index),
+            Self::Standard | Self::Faint => mesh.shaded_edge_visible(index),
             Self::Sharp => mesh.sharp_edge_visible(index),
         }
     }
 
-    fn faint(self, mesh: &solidcraft_engine::geom::Mesh, index: usize) -> Option<crate::preview::TangentLine> {
-        match self {
-            Self::Faint(line) if mesh.tangent_edges.get(index) == Some(&true) => Some(line),
-            _ => None,
-        }
+    fn faint(self, mesh: &solidcraft_engine::geom::Mesh, index: usize) -> bool {
+        self == Self::Faint && mesh.tangent_edges.get(index) == Some(&true)
     }
 
     pub(crate) fn preview_line(
@@ -2284,10 +2286,10 @@ impl ShadedEdges {
         if !self.visible(mesh, index) {
             return None;
         }
-        if let Some(line) = self.faint(mesh, index)
+        if self.faint(mesh, index)
             && let Some(color) = scene.palette.get(edge)
         {
-            return Some((scene.color(line.color(color)), line.width()));
+            return Some((scene.color(Self::faint_color(color)), Self::FAINT_WIDTH));
         }
         Some((edge, 1.3))
     }
@@ -3418,10 +3420,7 @@ impl BodyDraw {
             }
             // Hidden lines and faint tangent lines are mutually exclusive. Both
             // use the body's second line colour, but only hidden lines bypass depth.
-            let (ink, width) = match self.shaded_edges.faint(m, ei) {
-                Some(line) if shaded => (self.hidden_edge, line.width()),
-                _ => (self.edge, 1.3),
-            };
+            let (ink, width) = if shaded && self.shaded_edges.faint(m, ei) { (self.hidden_edge, ShadedEdges::FAINT_WIDTH) } else { (self.edge, 1.3) };
             let mut emit = |a: [f32; 3], b: [f32; 3]| {
                 out.line(a, b, ink, width);
                 if hidden_edges {
@@ -3712,8 +3711,8 @@ impl Instances {
         // Shared lines have a single width and ink. A two-ink view keeps shared
         // triangles and draws lines from each placement's block.
         let shaded_edges = ShadedEdges::of(app);
-        let edges = (edges && !matches!(shaded_edges, ShadedEdges::Faint(_)) && app.viewport.gpu.is_some_and(|g| g.edges))
-            .then(|| app.viewport.instanced_edges.clone());
+        let edges =
+            (edges && shaded_edges != ShadedEdges::Faint && app.viewport.gpu.is_some_and(|g| g.edges)).then(|| app.viewport.instanced_edges.clone());
         Instances {
             candidates,
             meshes: Vec::new(),
@@ -4502,7 +4501,7 @@ fn thin_edges(
     world: &std::sync::Arc<solidcraft_engine::doc::ModelState>,
 ) -> (u64, std::sync::Arc<std::collections::BTreeSet<String>>) {
     let Some(rect) =
-        app.viewport.rect.filter(|rect| rect.is_positive() && matches!(app.ui.visual_style, 0 | 4) && !crate::render_workspace::active(app))
+        app.viewport.rect.filter(|rect| rect.is_positive() && matches!(app.ui.visual_style, 0 | 4 | 5) && !crate::render_workspace::active(app))
     else {
         return (0, Default::default());
     };
@@ -4625,7 +4624,7 @@ fn body_scene(
     // Vertex markers are an option (#7834), off by default.
     let markers = app.preferences.vertex_markers;
     let hidden_col = match ShadedEdges::of(app) {
-        ShadedEdges::Faint(line) => line.color(edge_col),
+        ShadedEdges::Faint => ShadedEdges::faint_color(edge_col),
         _ => c4(wire_ink().gamma_multiply(0.35)),
     };
     // A mesh body's triangle lines: its edges' colour, half seen through.
@@ -21847,7 +21846,7 @@ mod tests {
         for show_triangles in [false, true] {
             // `body.triangle_edges` on both placements: their triangles drawn faintly, never hidden.
             app.session.doc_mut().triangle_edge_bodies = if show_triangles { names.iter().cloned().collect() } else { Default::default() };
-            for style in 0..=4 {
+            for style in 0..=5 {
                 app.ui.visual_style = style;
                 let scene = build_scene(&app).merged();
                 let lines = if style == 1 { 0 } else { segments * crate::gpu::LINE_SIZE };
@@ -25259,7 +25258,7 @@ mod tests {
         s.execute("solid.box", &json!({"length": 30, "width": 20, "height": 10, "corner": [0, 0, 0], "body_name": "Plate"})).unwrap();
         let mut app = SolveApp::new(s, crate::Services::default());
         app.set_origin_shown(false);
-        for style in 0..=4 {
+        for style in 0..=5 {
             app.ui.visual_style = style;
             app.viewport.hover_bodies.clear();
             build_scene(&app);
@@ -25363,9 +25362,7 @@ mod tests {
         assert!(!sharp.lines.is_empty());
         assert_eq!(sharp.lines.len() + sides * crate::gpu::LINE_SIZE, ordinary.lines.len());
         assert!(sharp.hidden.is_empty());
-        app.preferences.faint_tangent_edges = true;
-        app.preferences.tangent_edge_opacity = 25.0;
-        app.preferences.tangent_edge_width = 0.8;
+        app.ui.visual_style = 5;
         let faint = build_scene(&app).merged();
         assert_eq!(faint.tris, ordinary.tris);
         assert_eq!(faint.lines.len(), ordinary.lines.len());
@@ -25380,12 +25377,13 @@ mod tests {
             assert_eq!(line[..24], normal[..24]);
             let ink = crate::gpu::PaletteIndex(u32::from_le_bytes(line[24..28].try_into().unwrap()));
             let original = crate::gpu::PaletteIndex(u32::from_le_bytes(normal[24..28].try_into().unwrap()));
-            assert!(faint.palette.get(ink).unwrap()[3] < ordinary.palette.get(original).unwrap()[3]);
-            assert_eq!(f32::from_le_bytes(line[28..32].try_into().unwrap()), 0.8);
+            let [r, g, b, a] = ordinary.palette.get(original).unwrap();
+            assert_eq!(faint.palette.get(ink).unwrap(), [r, g, b, (f32::from(a) * 0.35).round() as u8]);
+            assert_eq!(f32::from_le_bytes(line[28..32].try_into().unwrap()), 1.0);
             changed += 1;
         }
         assert_eq!(changed, sides);
-        app.preferences.faint_tangent_edges = false;
+        app.ui.visual_style = 4;
         assert_eq!(build_scene(&app).merged().lines, sharp.lines);
         let index = tangent[0];
         assert!(mesh.edge_pickable(index));
@@ -25414,6 +25412,11 @@ mod tests {
         app.ui.visual_style = 4;
         let sharp = lines(&app);
         assert!(sharp.segments() > 0 && sharp.segments() < ordinary.segments());
+        app.ui.visual_style = 5;
+        let faint = build_scene(&app);
+        assert_eq!(faint.instanced.iter().map(|m| m.count()).sum::<usize>(), 2);
+        assert!(faint.instanced.iter().all(|m| m.edges.is_none()), "two line colours need per-placement edges");
+        assert!(!faint.merged().lines.is_empty());
         app.ui.visual_style = 0;
         assert!(Arc::ptr_eq(&lines(&app), &ordinary));
         app.ui.visual_style = 4;
