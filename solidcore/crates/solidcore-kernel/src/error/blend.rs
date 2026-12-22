@@ -1636,7 +1636,7 @@ impl BlendFailure {
             Self::BadIntersections(_) => ErrorKind::Failed,
             Self::BallTriangleNotOnePatch { .. } => ErrorKind::Unsupported,
             Self::BallsNest { .. } => ErrorKind::BallsFold,
-            Self::BandInputMissing(_) => ErrorKind::Missing,
+            Self::BandInputMissing(_) => ErrorKind::InvalidInput,
             Self::BevelVertexNotFilleted => ErrorKind::InvalidInput,
             Self::BlendingRailEndOffFace { .. } => ErrorKind::NotFound,
             Self::BlendingRailOffFace { .. } => ErrorKind::NotFound,
@@ -1644,7 +1644,7 @@ impl BlendFailure {
             Self::BoundSurfaceRemoved => ErrorKind::InvalidInput,
             Self::ChamferFaceNotOfEdge => ErrorKind::InvalidInput,
             Self::ChamferSizeInvalid => ErrorKind::InvalidInput,
-            Self::CliffInputMissing { .. } => ErrorKind::Missing,
+            Self::CliffInputMissing { .. } => ErrorKind::InvalidInput,
             Self::CliffRailEndsReversed { .. } => ErrorKind::Unsupported,
             Self::CliffSurfaceMissesEdge { .. } => ErrorKind::NotFound,
             Self::ClosedCliffWouldNotSplit { .. } => ErrorKind::Failed,
@@ -1663,14 +1663,14 @@ impl BlendFailure {
             Self::CreaseTrimNotBuilt(stop) => stop.class(),
             Self::CrossSectionOnOneGeometry => ErrorKind::Unsupported,
             Self::CrossSectionTypeUnknown => ErrorKind::InvalidInput,
-            Self::CrossingInputMissing(_) => ErrorKind::Missing,
+            Self::CrossingInputMissing(_) => ErrorKind::InvalidInput,
             Self::CrossingNotFinite => ErrorKind::StageFailed,
             Self::CurveKindNotBuilt { .. } => ErrorKind::Unsupported,
             Self::CurveProjectionEmpty { .. } => ErrorKind::NotFound,
             Self::CurveWithoutNet { .. } => ErrorKind::Unsupported,
             Self::Defect { .. } => ErrorKind::StageFailed,
             Self::EaseGeometryNotBSpline(_) => ErrorKind::Unsupported,
-            Self::EaseInputMissing(_) => ErrorKind::Missing,
+            Self::EaseInputMissing(_) => ErrorKind::InvalidInput,
             Self::EaseNotBuilt(stop) => stop.class(),
             Self::EdgeNotFilletable { .. } => ErrorKind::InvalidInput,
             Self::EdgeNotInTarget { .. } => ErrorKind::InvalidInput,
@@ -1729,7 +1729,7 @@ impl BlendFailure {
             Self::NotConverged(_) => ErrorKind::NotConverged,
             Self::NotWithinTolerance(_) => ErrorKind::NotWithinTolerance,
             Self::OutsideDomain(_) => ErrorKind::OutsideDomain,
-            Self::OverflowInputMissing(_) => ErrorKind::Missing,
+            Self::OverflowInputMissing(_) => ErrorKind::InvalidInput,
             Self::OverflowPointDoesNotDrop(_) => ErrorKind::NotFound,
             Self::ParameterListSizes { .. } => ErrorKind::InvalidInput,
             // built by no library site, and deleted with the other phrase causes (#21566)
@@ -1751,7 +1751,7 @@ impl BlendFailure {
             Self::RailNotBlending { .. } => ErrorKind::InvalidInput,
             Self::RationalRoundOutOfTolerance { .. } => ErrorKind::NotWithinTolerance,
             Self::RationalWeightsUnavailable { .. } => ErrorKind::Unsupported,
-            Self::RemovalInputMissing(_) => ErrorKind::Missing,
+            Self::RemovalInputMissing(_) => ErrorKind::InvalidInput,
             Self::RemovalRefused(reason) => removal_class(*reason),
             Self::RemovalStopped(stop) => stop.class(),
             Self::RibFitCap { .. } => ErrorKind::NotWithinTolerance,
@@ -5019,8 +5019,8 @@ mod tests {
     }
 
     /// #19825: each cause the ease of a round before a setback names is no phrase, replaces
-    /// the status it keeps, has its class (a missing input is `Missing`, neither a defect
-    /// nor a refusal; a stop has its stop's kind), and is worded with its class.
+    /// the status it keeps, has its class (a missing input is `InvalidInput`, neither a
+    /// defect nor a refusal; a stop has its stop's kind), and is worded with its class.
     #[test]
     fn the_ease_causes_keep_their_status_and_class() {
         let mut rows = Vec::new();
@@ -5039,7 +5039,7 @@ mod tests {
         ] {
             rows.push((
                 BlendFailure::EaseInputMissing(input),
-                ErrorKind::Missing,
+                ErrorKind::InvalidInput,
                 SM_ERR_NULL_POINTER,
             ));
         }
@@ -5110,9 +5110,8 @@ mod tests {
     }
 
     /// #19826: each cause the fillet removal names is no phrase, replaces the status it
-    /// keeps, has its class (a missing link of the topology it walks is `Missing`; a stop
-    /// has its stop's kind), is neither a defect nor a refusal, and is worded with its
-    /// class.
+    /// keeps, has its class (a missing input is `InvalidInput`; a stop has its stop's
+    /// kind), is neither a defect nor a refusal, and is worded with its class.
     #[test]
     fn the_removal_causes_keep_their_status_and_class() {
         let mut rows = Vec::new();
@@ -5132,7 +5131,7 @@ mod tests {
         ] {
             rows.push((
                 BlendFailure::RemovalInputMissing(input),
-                ErrorKind::Missing,
+                ErrorKind::InvalidInput,
                 SM_ERR_NULL_POINTER,
             ));
         }
@@ -5265,7 +5264,7 @@ mod tests {
             ),
             (
                 RemovalStop::UvTrimNotMade,
-                ErrorKind::Missing,
+                ErrorKind::InvalidInput,
                 SM_ERR_NULL_POINTER,
             ),
             (
@@ -5306,9 +5305,9 @@ mod tests {
     }
 
     /// #19825: each cause the overflows name is no phrase, replaces the status it
-    /// keeps, has its class (a missing input is `Missing`, neither a defect nor a refusal:
-    /// the overflow's helpers read the caller's body and the executive's sheet alike), and
-    /// is worded with its class.
+    /// keeps, has its class (a missing input is `InvalidInput`, neither a defect nor a
+    /// refusal: the overflow's helpers read the caller's body and the executive's sheet
+    /// alike), and is worded with its class.
     #[test]
     fn the_cliff_overflow_causes_keep_their_status_and_class() {
         let mut rows = Vec::new();
@@ -5321,7 +5320,7 @@ mod tests {
         ] {
             rows.push((
                 BlendFailure::OverflowInputMissing(input),
-                ErrorKind::Missing,
+                ErrorKind::InvalidInput,
                 SM_ERR_NULL_POINTER,
             ));
         }
@@ -5360,7 +5359,7 @@ mod tests {
         }
         assert_eq!(
             BlendFailure::OverflowInputMissing(OverflowInput::FaceSurface).to_string(),
-            "missing: a face a blend's overflow reads has no surface"
+            "invalid_input: a face a blend's overflow reads has no surface"
         );
     }
 
