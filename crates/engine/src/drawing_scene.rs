@@ -2474,14 +2474,21 @@ pub(crate) fn surface_visible(
             return Err("the view break removes this point");
         }
     }
-    let mut found = false;
+    let target = visible
+        .bodies
+        .iter()
+        .find(|p| p.path == surface.face.path && p.body == surface.face.body)
+        .ok_or("the view excludes this face")?;
     for shown in &visible.bodies {
-        let b = &visible.body(shown).ok_or("a shown body is unavailable")?.body;
-        if b.is_mesh() {
-            return Err("surface visibility needs exact model geometry");
+        if shown.reference && !view.reference_hides_model.value && !target.reference {
+            continue;
         }
+        let b = &visible.body(shown).ok_or("a shown body is unavailable")?.body;
         let tol = b.ray_tolerance().max(1e-7);
-        if shown.path == surface.face.path && shown.body == surface.face.body {
+        if shown == target {
+            if b.is_mesh() {
+                return Err("a dot needs a named model face");
+            }
             let face = b.face_at_point(point).map_err(|_| "the face cannot be read")?.ok_or("the face is missing")?;
             let outward = b.face_normal_at(face, point).map_err(|_| "the face has no normal")?.ok_or("the face has no normal")?;
             let facing = cad_geom::vector::dot(outward.into(), normal.into());
@@ -2494,13 +2501,13 @@ pub(crate) fn surface_visible(
                     return Err("the dot would touch a face boundary");
                 }
             }
-            found = true;
         }
+        // Native mesh bodies are valid occluders. The kernel tests their own triangles.
         if b.fire_ray(point + normal * (2.0 * tol), normal).map_err(|_| "surface visibility cannot be established")?.is_some() {
             return Err("the selected face is occluded in this view");
         }
     }
-    if found { Ok(()) } else { Err("the view excludes this face") }
+    Ok(())
 }
 
 pub(crate) fn check_surface(s: &Session, d: &Drawing, balloon: &Balloon, resolved: &mut solidcraft_doc::drawing::balloon::Resolved) {

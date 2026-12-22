@@ -1359,6 +1359,24 @@ fn surface_balloon_refuses_back_face_shared_edge_and_insufficient_clearance() {
     assert_eq!((saved(&s), s.undo.len()), before);
 }
 
+/// An imported mesh beside the pick must leave the solid face usable. Its
+/// triangles cover the second pick, 20 mm to the right of the first one.
+#[test]
+fn a_mesh_body_only_hides_a_surface_balloon_behind_it() {
+    let (mut s, view, [_, occurrence]) = placed();
+    let folder = crate::tests::Folder::new("balloon-mesh-occlusion");
+    let path = folder.path("screen.stl");
+    let mut screen = Session::default();
+    run(&mut screen, "solid.box", json!({"length":10,"width":10,"height":10,"corner":[20,-20,0]}));
+    run(&mut screen, "file.export", json!({"path":path}));
+    in_the_model(&mut s, "file.insert_mesh", json!({"path":path}));
+    let face = |x| json!({"view":ids::encode(view), "face":{"point":[x,0,5],"path":[occurrence]}, "at":[60,40]});
+    ends_at(&run(&mut s, ADD, face(5)), [5.0, 0.0, 5.0]);
+    let before = saved(&s);
+    assert!(refused(&mut s, ADD, face(25)).contains("occluded"));
+    assert_eq!(saved(&s), before);
+}
+
 /// The root cube spans [200, 210] in X and [0, 10] in Y and Z. Moving the
 /// bracket 20 mm behind it hides its dot without deleting the named face.
 #[test]
