@@ -1,9 +1,11 @@
 //! Control-net features: Rebuild Surface (`surface.rebuild`), the B-spline faces of one body
 //! refitted to a degree and a number of spans along u and v, Insert Knot (`surface.insert_knot`)
 //! and Remove Knots (`surface.remove_knots`), knots put into or taken out of one face's net (each
-//! `kernel::nets::edit_nets`), the body keeping its name, its faces, edges and their names; and
-//! Surface from Net (`surface.from_net`), a new sheet of one face on a B-spline surface given as
-//! data (`kernel::nets::sheet_from_net`). Each is one feature and one undo step.
+//! `kernel::nets::edit_nets`), and Convert to NURBS (`surface.convert_to_nurbs`), picked faces of
+//! one body put on their exact NURBS forms (`kernel::nets::convert_to_nurbs`), the body keeping its
+//! name, its faces, edges and their names in all; and Surface from Net (`surface.from_net`), a new
+//! sheet of one face on a B-spline surface given as data (`kernel::nets::sheet_from_net`). Each is
+//! one feature and one undo step.
 //!
 //! Surface from Net takes `model.control_net`'s reply as it prints (`net`), so a face's net read
 //! out can be given back. The handler reads and cross-checks the net and keeps it as given: the
@@ -32,10 +34,10 @@ use crate::kernel::nets::NetShape;
 use crate::params::{bad, expr, expr_problem};
 use crate::schema::control_net::{NetFrame, NetSurface, Uv, body_name};
 use crate::schema::net_edits::{
-    BODY, CONTINUITY, DEGREE, DIRECTION, FACE, FACES, FromNetParams, FromNetResult, InsertKnotParams, KNOTS, KnotAlong, MAX_DEGREE, MAX_POINTS,
-    NetCreaseReply, RebuildContinuity, RebuildFace, RebuildParams, RebuildResult, RebuiltEdge, RebuiltFace, RebuiltNet, RemoveKnotsParams, SPANS,
-    TIMES, TOLERANCE, VALUE, counts_fit, given_net, knot_along, knot_times, knot_value, net_continuity, net_counts, net_knots, rebuild_face,
-    rebuild_faces, tolerance_in_range,
+    BODY, CONTINUITY, ConvertParams, ConvertResult, ConvertedFace, DEGREE, DIRECTION, FACE, FACES, FromNetParams, FromNetResult, InsertKnotParams,
+    KNOTS, KnotAlong, MAX_DEGREE, MAX_POINTS, NetCreaseReply, RebuildContinuity, RebuildFace, RebuildParams, RebuildResult, RebuiltEdge, RebuiltFace,
+    RebuiltNet, RemoveKnotsParams, SPANS, TIMES, TOLERANCE, VALUE, counts_fit, given_net, knot_along, knot_times, knot_value, net_continuity,
+    net_counts, net_knots, rebuild_face, rebuild_faces, tolerance_in_range,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
@@ -52,6 +54,7 @@ macro_rules! edit_reply_words {
          angle_after_deg}]"
     };
 }
+const CONVERT_CONTRACT: TypedContract<ConvertParams> = TypedContract::new();
 const FROM_NET_CONTRACT: TypedContract<FromNetParams> = TypedContract::new();
 
 pub static COMMANDS: &[CommandSpec] = &[
@@ -88,8 +91,8 @@ pub static COMMANDS: &[CommandSpec] = &[
          spans plus degree at most 4096 each way); tolerance: a length, a bare number in the design's unit (0 < t <= 100 mm; \
          inspect.control_net_check's presets: print 0.2 mm, machine 0.05 mm); continuity?: keep (default: an edge that was \
          tangent or curvature continuous stays so) | g0 (position only)",
-        feature_common_doc!(),
-        ". Refits each picked untrimmed B-spline \
+            feature_common_doc!(),
+            ". Refits each picked untrimmed B-spline \
          face to the degree and spans asked for, keeping the body's faces and edges, and refuses where the kernel \
          cannot certify the refit within the tolerance (code past_tolerance), a neighbour that is not rebuilt \
          cannot keep the edge (held_edge), the face is trimmed or no spline (trimmed, not_spline). A face on \
@@ -133,6 +136,28 @@ pub static COMMANDS: &[CommandSpec] = &[
              (held_edge) or the face is rational (rational: surface.rebuild refits it first). ",
             edit_reply_words!()
         )),
+    CommandSpec::new("surface.convert_to_nurbs", "Convert to NURBS", crate::checked!("surface.convert_to_nurbs", convert))
+        .begins_edit()
+        .icon("surface_fair")
+        .contract(&CONVERT_CONTRACT)
+        .output(output_schema_for::<ConvertResult>)
+        .params(concat!(
+            "faces: [[x,y,z] a point on a face | {\"name\": face name from model.faces}] (1…4096, all on one body); \
+             body?: name (narrows the picks to its faces)",
+            feature_common_doc!(),
+            ". Puts each picked plane, cylinder, cone, sphere or torus \
+             face on its exact NURBS form (rational for the round ones): the body keeps its faces, edges and names and every \
+             point stays where it was, so model.control_net, inspect.control_net_check and the net edits read it. The net \
+             is the one model.control_net gives with edit: true and surface.edit_face moves with freeform: true, so an \
+             edit saved on it holds. A plane with a hole, or other than three or four edges, has none: it is converted \
+             trimmed on the rectangle around it, which the net edits refuse. A face already on a B-spline surface is left \
+             as it is (the feature's warning says how many); a blend or sweep face is refused (code definition). A later \
+             feature that makes the body again (a thicken, a boolean, a net edit) can put a converted cylinder back on its \
+             cylinder: the shape stays exact, but its control net no longer reads (surface.edit_face takes it with \
+             freeform: true). → the feature's result, plus body and \
+             faces [{face, face_name, was (plane, cylinder, …), now (spline | rational_spline), already, exact (always \
+             true: no fit, no point moved), degree {u,v}, spans {u,v}, area_mm2_before, area_mm2_after}]",
+        )),
 ];
 
 /// The net `shape` for the reply, its spans read from `body`, whose face `face` is on it.
@@ -171,12 +196,13 @@ pub(crate) fn face_near<'a>(bodies: impl Iterator<Item = &'a solidcraft_doc::Mod
         .map(|(_, b)| b)
 }
 
-/// The faces `faces` picks, all on one body: the body's model name and each pick in that body's
-/// frame. The body is the shown one nearest where the point was picked, so a hidden body never
+/// The model name of the one body `faces` are on (`body` narrows the picks to its faces) and the
+/// point of each pick in that body's frame, refused in `cmd`'s words (`verb` says what is done to
+/// each body). The body is the shown one nearest where a point was picked, so a hidden body never
 /// takes the pick, and the point is read in that body's frame: `frames` took it into the frame of
 /// the body under it, which can be a hidden one in another frame. A name is looked up in the
 /// model, where `model.faces` lists it.
-fn picked_faces(s: &mut Session, cmd: &str, body: Option<&str>, faces: &[RebuildFace]) -> Result<(String, Vec<Vec3>)> {
+fn picked_on_one_body(s: &Session, cmd: &str, body: Option<&str>, faces: &[RebuildFace], verb: &str) -> Result<(String, Vec<Vec3>)> {
     let world = s.world_state()?;
     let model = s.model.state();
     let scoped = |b: &solidcraft_doc::ModelBody| body.is_none_or(|n| b.name == n || b.definition_name() == n);
@@ -211,7 +237,7 @@ fn picked_faces(s: &mut Session, cmd: &str, body: Option<&str>, faces: &[Rebuild
         };
         match &owner {
             Some((first, own)) if *own != model_name => {
-                return Err(bad(cmd, format!("all the faces must be on one body: `{first}` and `{shown}`; rebuild each body on its own")));
+                return Err(bad(cmd, format!("all the faces must be on one body: `{first}` and `{shown}`; {verb} each body on its own")));
             }
             Some(_) => {}
             None => owner = Some((shown, model_name)),
@@ -274,7 +300,7 @@ fn rebuild(s: &mut Session, p: &Value) -> Result<Value> {
         None | Some(Value::Null) => return Err(bad(cmd, TOLERANCE)),
         given => expr(p, "tolerance").ok_or_else(|| bad(cmd, format!("`tolerance` {}", expr_problem(given))))?,
     };
-    let (model_name, picks) = picked_faces(s, cmd, body, &faces)?;
+    let (model_name, picks) = picked_on_one_body(s, cmd, body, &faces, "rebuild")?;
     let model = s.model.state();
     let kind = FeatureKind::SurfaceRebuild {
         body: BodyName::from(model_name.clone()),
@@ -324,7 +350,7 @@ fn knot_direction(along: KnotAlong) -> KnotDirection {
 fn knot_face(s: &mut Session, cmd: &str, p: &Value) -> Result<(String, FacePick)> {
     let body = body_name(p.get("body")).ok_or_else(|| bad(cmd, BODY))?;
     let face = p.get("face").and_then(rebuild_face).ok_or_else(|| bad(cmd, FACE))?;
-    let (model_name, picks) = picked_faces(s, cmd, body, std::slice::from_ref(&face))?;
+    let (model_name, picks) = picked_on_one_body(s, cmd, body, std::slice::from_ref(&face), "edit")?;
     let at = picks.first().copied().ok_or_else(|| bad(cmd, FACE))?;
     Ok((model_name, FacePick(at)))
 }
@@ -392,6 +418,83 @@ fn remove_knots_edit(s: &mut Session, p: &Value) -> Result<Value> {
         },
     };
     add_knot_edit(s, cmd, p, model_name, kind)
+}
+
+/// What a face whose control net read gave `read` is on: `spline` or `rational_spline`, or the
+/// kind of surface that has no net of its own; `None` for a net too large to read, or a face that
+/// does not read.
+fn surface_of(read: &std::result::Result<crate::kernel::nets::FaceNet, crate::kernel::nets::NetRefused>) -> Option<&'static str> {
+    use crate::kernel::nets::NetRefused;
+    match read {
+        Ok(net) if net.rational => Some("rational_spline"),
+        Ok(_) => Some("spline"),
+        Err(NetRefused::NotSpline { kind }) => Some(kind),
+        Err(_) => None,
+    }
+}
+
+/// Whether a face whose net read gave `read` is on a B-spline surface: its net read, or it is a
+/// B-spline whose net is only too large to show. The conversion leaves such a face as it is, so
+/// the reply's `already` does not hang on the size cap of `surface_of`'s read.
+fn on_spline<T>(read: &std::result::Result<T, crate::kernel::nets::NetRefused>) -> bool {
+    matches!(read, Ok(_) | Err(crate::kernel::nets::NetRefused::TooLarge { .. }))
+}
+
+/// `surface.convert_to_nurbs`: the picked faces of one body put on their exact NURBS forms.
+fn convert(s: &mut Session, p: &Value) -> Result<Value> {
+    use crate::kernel::nets::{MAX_NET_POINTS, face_net};
+    let cmd = "surface.convert_to_nurbs";
+    // Every parameter is read, and refused with its own message, before the model is.
+    let body = body_name(p.get("body")).ok_or_else(|| bad(cmd, BODY))?;
+    let faces = rebuild_faces(p.get("faces")).ok_or_else(|| bad(cmd, FACES))?;
+    let (model_name, picks) = picked_on_one_body(s, cmd, body, &faces, "convert")?;
+    let model = s.model.state();
+    let kind = FeatureKind::SurfaceConvertToNurbs { body: BodyName::from(model_name.clone()), faces: picks.into_iter().map(FacePick).collect() };
+    // The feature as it will be evaluated: its picks in the active component's frame.
+    let mut probe = kind.clone();
+    super::component::to_active_frame(s, &mut probe);
+    let FeatureKind::SurfaceConvertToNurbs { faces: local, .. } = &probe else {
+        return Err(bad(cmd, "the conversion was not made"));
+    };
+    let mb = model.body(&model_name).ok_or_else(|| bad(cmd, format!("no body `{model_name}`")))?.clone();
+    // every pick on a face of the body, named in the command's own words before the feature runs
+    let mut picked: Vec<usize> = Vec::new();
+    for pick in local {
+        let face = solidcraft_doc::appearance::one_face_at(&mb, pick.0)
+            .map_err(|held| bad(cmd, solidcraft_doc::appearance::one_face_problem(&model_name, pick.0, &held)))?;
+        if !picked.contains(&face) {
+            picked.push(face);
+        }
+    }
+    let mut out = add_feature(s, p, kind)?;
+    let after = s.model.state();
+    let converted = after.body(&model_name).ok_or_else(|| bad(cmd, format!("no body `{model_name}` after the conversion")))?;
+    let names = solidcraft_doc::naming::face_names(converted);
+    let faces = picked
+        .iter()
+        .map(|&face| {
+            let now = face_net(&converted.body, face, MAX_NET_POINTS);
+            ConvertedFace {
+                face,
+                face_name: names.get(face).filter(|n| !n.is_empty()).cloned(),
+                was: surface_of(&face_net(&mb.body, face, MAX_NET_POINTS)).map(str::to_owned),
+                now: surface_of(&now).map(str::to_owned),
+                // a net of one point is never one: a B-spline face is read as too large at once
+                already: on_spline(&face_net(&mb.body, face, 1)),
+                exact: true,
+                degree: now.as_ref().ok().map(|n| n.degree.into()),
+                spans: now.as_ref().ok().map(|n| n.spans().into()),
+                area_mm2_before: super::measure_exact::face_area(&mb.body, face),
+                area_mm2_after: super::measure_exact::face_area(&converted.body, face),
+            }
+        })
+        .collect::<Vec<_>>();
+    let json = |v: serde_json::Result<Value>| v.map_err(|e| EngineError::Other(e.to_string()));
+    if let Some(o) = out.as_object_mut() {
+        o.insert("body".into(), Value::String(model_name));
+        o.insert("faces".into(), json(serde_json::to_value(faces))?);
+    }
+    Ok(out)
 }
 
 /// `surface.from_net`: a new sheet of one face on the net given. The net is kept as given (in the

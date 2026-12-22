@@ -10,9 +10,10 @@ use solidcraft_kernel_api::ControlNets;
 use solidcraft_kernel_api::OpKind;
 
 pub use solidcraft_kernel_api::nets::{
-    BoxSide, Continuity, CreaseRun, EdgeEdit, EdgeEdited, EditLimits, FaceEdit, FaceEdited, FaceField, FaceNet, FieldLock, FieldLocks, GapLaw,
-    GapOutlier, GapTrend, KnotCheck, KnotSkip, KnotTimes, MAX_NET_LINE_POINTS, MAX_NET_POINTS, NearPair, NetCheck, NetCrease, NetDirection, NetEdit,
-    NetEditRefused, NetEdited, NetInput, NetRefused, NetShape, NetSheet, NetSheetRefused, PointMove, RemovedKnot, RunGap,
+    BoxSide, Continuity, ConvertRefused, CreaseRun, EdgeEdit, EdgeEdited, EditLimits, FaceConverted, FaceEdit, FaceEdited, FaceField, FaceNet,
+    FieldLock, FieldLocks, GapLaw, GapOutlier, GapTrend, KnotCheck, KnotSkip, KnotTimes, MAX_NET_LINE_POINTS, MAX_NET_POINTS, NearPair, NetCheck,
+    NetCrease, NetDirection, NetEdit, NetEditRefused, NetEdited, NetInput, NetRefused, NetShape, NetSheet, NetSheetRefused, PointMove, RemovedKnot,
+    RunGap,
 };
 
 use crate::{Which, which};
@@ -91,6 +92,27 @@ pub fn edit_nets(body: &crate::Body, edits: &[FaceEdit], limits: &EditLimits) ->
         Which::Stub => {
             let _ = (body, limits);
             Err(NetEditRefused::Net { face: edits.first().map_or(0, |e| e.face), why: NetRefused::NoRecord })
+        }
+    }
+}
+
+/// `body` with the faces `faces` names (each by its index in the body's record) on their exact
+/// NURBS forms ([`ControlNets::convert_to_nurbs`]): the same topology in the same order, every
+/// point where it was, a face on a B-spline surface already left as it is. The result counts in
+/// the Offset family, as the net edits do: it changes the surfaces of a body's faces in place.
+///
+/// # Errors
+/// [`ConvertRefused`]: no faces, no such face, a blend or sweep face, a face with no exact NURBS
+/// form, a mesh body, the kernel's failure.
+pub fn convert_to_nurbs(body: &crate::Body, faces: &[usize]) -> Result<(crate::Body, Vec<FaceConverted>), ConvertRefused> {
+    crate::result_versions::mark_family(crate::result_versions::Family::Offset);
+    match which(OpKind::ControlNets) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.convert_to_nurbs(body, faces),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => {
+            let _ = (body, faces);
+            Err(ConvertRefused::NoRecord)
         }
     }
 }

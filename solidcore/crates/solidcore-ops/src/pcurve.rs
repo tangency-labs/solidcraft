@@ -379,6 +379,34 @@ pub fn exact_pcurves(
         .collect())
 }
 
+/// The pcurve of edge use `u` where its edge runs along a side of `surface` from corner to corner:
+/// the straight line between those corners (`ends`, in (u, v), in the edge's own direction) at the
+/// edge's own pace, or `None` where that line is not the edge within the tolerance
+/// ([`solidcore::eval::pcurve::corner_line`]; the larger of `tolerance` and the use's own, as
+/// [`pcurves`] takes it).
+///
+/// # Errors
+/// [`Error::Invalid`] for malformed records, an interval, a corner or a tolerance.
+pub fn corner_line(
+    surface: &Surface,
+    u: EdgeUse<'_>,
+    ends: [[f64; 2]; 2],
+    tolerance: f64,
+) -> Result<Option<Curve2>> {
+    let face = Converted::new(surface, &[vec![u]])?;
+    let Some(used) = face.loops.first().and_then(|l| l.first()) else {
+        return Ok(None);
+    };
+    let line = k::corner_line(
+        &face.surface,
+        &used.curve,
+        used.interval,
+        ends,
+        tolerance.max(used.tolerance),
+    )?;
+    Ok(line.map(solidcore_convert::record_curve2))
+}
+
 /// The proved gaps (mm) of a face's edge uses where the face is the whole polynomial spline patch
 /// `surface` and each use is a whole copy of one of its four boundary curves, one of each, every
 /// one taken by [`exact_pcurves`] as the straight line along it: `None` otherwise

@@ -663,6 +663,72 @@ impl NetEditRefused {
     }
 }
 
+/// What a conversion to NURBS did to one face ([`ControlNets::convert_to_nurbs`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FaceConverted {
+    /// The face, by its index in the body's record.
+    pub face: usize,
+    /// What its surface was (`plane`, `cylinder`, `cone`, `sphere`, `torus`, `spline`, ...).
+    pub was: &'static str,
+    /// What it is now (`spline` or `rational_spline`); `was` for a face that was on a B-spline
+    /// surface already and is left as it is.
+    pub now: &'static str,
+}
+
+impl FaceConverted {
+    /// Whether the face was on a B-spline surface already, and is unchanged.
+    pub fn already(&self) -> bool {
+        self.was == self.now
+    }
+}
+
+/// Why a kernel made no conversion to NURBS ([`ControlNets::convert_to_nurbs`]).
+#[derive(Clone, Debug, PartialEq, thiserror::Error)]
+#[non_exhaustive]
+pub enum ConvertRefused {
+    /// No face was asked for.
+    #[error("no face was asked for")]
+    NoFaces,
+    /// The body has no face of that index.
+    #[error("the body has no face {face} (it has {faces})")]
+    NoFace { face: usize, faces: usize },
+    /// The face is a blend or a sweep by its definition: its net only stands in for that
+    /// definition, so it is not the face's exact surface.
+    #[error("face {face} is a {kind} by its definition, which has no exact NURBS form")]
+    Definition { face: usize, kind: &'static str },
+    /// The face's surface has no exact NURBS form the kernel holds.
+    #[error("face {face} is a {kind} surface with no exact NURBS form")]
+    NoForm { face: usize, kind: &'static str },
+    /// The body has no exact faces (a mesh body).
+    #[error("the body has no exact faces")]
+    NoRecord,
+    /// The kernel does not convert faces.
+    #[error("this kernel does not convert faces to NURBS")]
+    Unsupported,
+    /// The kernel's failure, in its words.
+    #[error("{0}")]
+    Failed(String),
+    /// The work was stopped (cancelled, out of fuel), in the kernel's words.
+    #[error("{0}")]
+    Stopped(String),
+}
+
+impl ConvertRefused {
+    /// The refusal's stable code, for a reply a client reads.
+    pub const fn code(&self) -> &'static str {
+        match self {
+            ConvertRefused::NoFaces => "no_faces",
+            ConvertRefused::NoFace { .. } => "no_face",
+            ConvertRefused::Definition { .. } => "definition",
+            ConvertRefused::NoForm { .. } => "no_form",
+            ConvertRefused::NoRecord => "no_record",
+            ConvertRefused::Unsupported => "unsupported",
+            ConvertRefused::Failed(_) => "failed",
+            ConvertRefused::Stopped(_) => "stopped",
+        }
+    }
+}
+
 /// The most control points a given net has along u or v ([`ControlNets::sheet_from_net`]): a
 /// face of more cannot be picked (the spline ray-pick bound).
 pub const MAX_NET_LINE_POINTS: usize = 16_384;
@@ -828,6 +894,24 @@ pub trait ControlNets: Backend {
     fn edit_nets(&self, body: &Self::Form, edits: &[FaceEdit], limits: &EditLimits) -> Result<(Self::Form, NetEdited), NetEditRefused> {
         let _ = (body, edits, limits);
         Err(NetEditRefused::Unsupported)
+    }
+
+    /// `body` with the faces `faces` names (indices into its record; a repeat is one) on their
+    /// exact NURBS forms: a plane, cylinder, cone, sphere or torus face put on the B-spline surface
+    /// it is, the same faces, edges, vertices and loops in the same order, every point where it
+    /// was. A face [`ControlNets::edit_net`] reads a net of is on that net after, untrimmed, its
+    /// points at the same indices; any other face (a plane with a hole, or of five edges) keeps
+    /// its own box and trims. A face on a B-spline surface already is left as it is. With the
+    /// result, what was done to each face, in the order asked.
+    ///
+    /// A kernel without the conversion refuses it ([`ConvertRefused::Unsupported`]).
+    ///
+    /// # Errors
+    /// [`ConvertRefused`]: no faces, no such face, a blend or sweep face, a face with no exact
+    /// NURBS form, a mesh body, the kernel's failure.
+    fn convert_to_nurbs(&self, body: &Self::Form, faces: &[usize]) -> Result<(Self::Form, Vec<FaceConverted>), ConvertRefused> {
+        let _ = (body, faces);
+        Err(ConvertRefused::Unsupported)
     }
 
     /// A sheet body of one face on the B-spline surface `net` gives, over the surface's whole

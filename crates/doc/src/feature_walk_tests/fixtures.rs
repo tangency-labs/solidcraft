@@ -416,6 +416,7 @@ pub(super) fn fixtures() -> Vec<(&'static str, Value)> {
             json!({"type": "surface_remove_knots", "body": "B", "face": o, "knots": [{"direction": "v", "value": 0.25, "times": 2}],
                 "tolerance": "sremk.tolerance"}),
         ),
+        ("surface_convert_to_nurbs", json!({"type": "surface_convert_to_nurbs", "body": "B", "faces": [o]})),
         (
             "surface_from_net",
             json!({"type": "surface_from_net", "net": {"degree": {"u": 1, "v": 1},

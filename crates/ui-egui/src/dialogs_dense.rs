@@ -1534,6 +1534,13 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             }
             if opts.tapped {
                 enter |= crate::dialogs_thread::hole_rows(host, &app.session.doc, opts);
+                // A recalled size takes its own drill, as a size typed in the rows does.
+                let before = opts.thread.clone();
+                if let Some(r) = opts.custom_rows.as_deref_mut()
+                    && crate::thread_sizes::rows(host, &app.session.doc, &mut app.preferences.thread_sizes, r, &mut opts.thread)
+                {
+                    crate::dialogs_thread::switch_drill(opts, before);
+                }
                 crate::dialogs_thread::hole_hand_row(host, &mut opts.hand);
                 render(
                     host,
@@ -2347,6 +2354,11 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
             let mut modeled = d.extra.get("modeled").and_then(Value::as_bool).unwrap_or(false);
             let before = modeled;
             let (submitted, reset) = crate::dialogs_thread::rows(host, &app.session.doc, designation, suggested, length, options, &mut modeled, side);
+            if let Some(r) = options.custom.as_deref_mut()
+                && crate::thread_sizes::rows(host, &app.session.doc, &mut app.preferences.thread_sizes, r, designation)
+            {
+                *suggested = None;
+            }
             if modeled != before {
                 d.extra.insert("modeled".into(), json!(modeled));
             }

@@ -1,0 +1,316 @@
+//! Faces of a body converted to their exact NURBS forms: a plane, cylinder, cone, sphere, torus,
+//! ball patch or revolution face put on the B-spline surface it is, so that its control net reads
+//! and the net tools take it. The body keeps its faces, edges, vertices and loops in their order,
+//! each converted face its box and its pcurves (but a planar face put on its edges' own net).
+//!
+//! The kernel holds every analytic surface as its exact NURBS form (SMLib's analytic surfaces are
+//! B-spline surfaces; `solidcore::eval::form` builds them on the frame's quarter grid), and a
+//! record face on one carries that form as its `nurbs`, its box and pcurves in the form's own
+//! parameters (`cad_values::brep::Face::nurbs`), proved on the label when the kernel reads it
+//! (`solidcore::surface::face_surface`). Converting such a face is dropping its label: its
+//! surface becomes its form, and every point of it and of its edges stays where it was, a closed
+//! surface's seam and a sphere's poles included (they are the form's own: the seam's two uses lie
+//! on its first and last parameter lines, a pole is a row of one point).
+//!
+//! A plane has many exact nets, and Edit Face already moves one of them: the Coons spline of the
+//! face's edges, for a planar face with no hole and three or four edges ([`super::face_sheet`]).
+//! Such a face is put on that very net ([`on_edit_net`]), made by the same code, so the control
+//! points a client reads before a conversion (`face_edit_net`) are the ones the converted face has,
+//! at the same indices, and an edit kept on them stays on them. Its parameters are then that
+//! net's: the face is its whole box, each edge a side of it. Every other plane keeps its own affine
+//! parameters: a hole, five edges, a circle or an outline whose Coons patch folds has no such net,
+//! and an edge that does not run along its side at an even pace (an arc cut from a longer one) would
+//! leave the face trimmed on it. The plane's form is the kernel's bilinear B-spline on the face's box
+//! ([`solidcore::eval::form::plane`]), on the same parameters, over the box its trims reach
+//! ([`reach`]: its own box, and every pcurve that runs a hair past it), the face trimmed on it.
+//!
+//! Every face the kernel writes on a cylinder, cone, sphere or torus carries its form; a label without one (a record written elsewhere, its pcurves in the
+//! analytic surface's own angles) is refused, never re-parameterised here.
+//!
+//! A face already on a B-spline surface is left as it is. A blend or sweep face is its
+//! definition, and its net only that definition's certified stand-in: it is refused.
+
+use solidcore_record::brep::{Brep, Curve2, Face, Loop, Surface};
+
+use super::{face_sheet_of, surface_kind, untrimmed_face};
+use crate::body::Body;
+use crate::pcurve::{corner_line, EdgeUse};
+use crate::Error;
+
+/// What [`convert_faces`] did to one face.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FaceConverted {
+    /// The face, by its index in the record.
+    pub face: usize,
+    /// What its surface was (`plane`, `cylinder`, ..., `spline`, `rational_spline`).
+    pub was: &'static str,
+    /// What its surface is now: `spline` or `rational_spline`; `was` itself for a face that was
+    /// a B-spline already and is left as it is.
+    pub now: &'static str,
+}
+
+impl FaceConverted {
+    /// Whether the face was on a B-spline surface already, and is unchanged.
+    pub fn already(&self) -> bool {
+        self.was == self.now
+    }
+}
+
+/// Why [`convert_faces`] made nothing.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ConvertRefusal {
+    /// No face was asked for.
+    NoFaces,
+    /// A face is past the record's list of `faces`.
+    NoFace {
+        /// The face asked for.
+        face: usize,
+        /// How many faces the record has.
+        faces: usize,
+    },
+    /// A face is a blend or a sweep by its definition: its net is a certified stand-in for that
+    /// definition, not its exact surface.
+    Definition {
+        /// The face.
+        face: usize,
+        /// Its kind (`blend`, `sweep`).
+        kind: &'static str,
+    },
+    /// A face on an analytic surface whose record carries no exact NURBS form (a label written
+    /// without one, or a kind with none).
+    NoForm {
+        /// The face.
+        face: usize,
+        /// Its kind.
+        kind: &'static str,
+    },
+    /// The kernel's failure, or a cancellation.
+    Failed(Error),
+}
+
+impl From<Error> for ConvertRefusal {
+    fn from(e: Error) -> Self {
+        Self::Failed(e)
+    }
+}
+
+/// How a face's surface is converted.
+enum Plan {
+    /// Already a B-spline surface.
+    Already,
+    /// Its NURBS form, as the record holds it.
+    Form(Surface),
+    /// A plane: the net the net edits move on the face where it has one ([`on_edit_net`]), else
+    /// the kernel's form on the face's box.
+    Plane,
+}
+
+/// The first and last control points of a pcurve: its ends, for a clamped one. `None` for a
+/// rational one (a side of a sheet's box has a polynomial pcurve).
+fn pcurve_ends(c: &Curve2) -> Option<[[f64; 2]; 2]> {
+    match c {
+        Curve2::Spline { points, .. } => Some([*points.first()?, *points.last()?]),
+        Curve2::RationalSpline { .. } => None,
+    }
+}
+
+/// Planar face `face` of `body` on the net of `sheet`, its one-face sheet as the net edits make it
+/// ([`super::face_sheet`]): the sheet's surface and box, and each edge along the side of that box
+/// its place in the loop has, from corner to corner ([`corner_line`]). The sheet lists its edges in
+/// the face's order and its surface faces the way the plane does (the kernel's
+/// `face_spline_sheet`), so the loop and the shells' uses of the face stay as they are. `None`
+/// where an edge does not run along its side at its own pace within the tolerance: the face would
+/// not be the net's whole box, which the net edits ask for.
+fn on_edit_net(body: &Brep, face: usize, sheet: &Brep) -> Option<Face> {
+    let mut f = body.faces.get(face)?.clone();
+    let [net] = sheet.faces.as_slice() else {
+        return None;
+    };
+    let ([Loop::Edges { edges: sides }], [Loop::Edges { edges }]) =
+        (net.loops.as_slice(), f.loops.as_mut_slice())
+    else {
+        return None;
+    };
+    if sides.len() != edges.len() {
+        return None;
+    }
+    for (used, side) in edges.iter_mut().zip(sides) {
+        let e = body.edges.get(usize::try_from(used.edge).ok()?)?;
+        let [a, b] = pcurve_ends(&side.pcurve)?;
+        // both run round the loop the same way, each along or against its own edge
+        let ends = if side.forward == used.forward {
+            [a, b]
+        } else {
+            [b, a]
+        };
+        let of = EdgeUse {
+            edge: used.edge,
+            curve: e.nurbs.as_ref().unwrap_or(&e.curve),
+            interval: e.interval,
+            forward: used.forward,
+            tolerance: e.tolerance,
+            given: None,
+        };
+        // a refused record is no line either: the plane's own form then says what is wrong
+        used.pcurve = corner_line(&net.surface, of, ends, body.tolerance).ok()??;
+    }
+    f.surface = net.surface.clone();
+    f.nurbs.clone_from(&net.nurbs);
+    f.domain = net.domain;
+    untrimmed_face(&f).is_ok().then_some(f)
+}
+
+/// The box face `f`'s trims reach in its surface's parameters ([`solidcore::eval::form::reach`]:
+/// its own box grown to hold every control point of its pcurves). `None` for a pcurve weight not
+/// positive or a point not finite.
+fn reach(f: &Face) -> Option<[[f64; 2]; 2]> {
+    let controls = f
+        .loops
+        .iter()
+        .filter_map(|l| match l {
+            Loop::Edges { edges } => Some(edges),
+            Loop::Vertex { .. } => None,
+        })
+        .flatten()
+        .flat_map(|used| -> Vec<[f64; 3]> {
+            match &used.pcurve {
+                Curve2::Spline { points, .. } => points.iter().map(|&[x, y]| [x, y, 1.0]).collect(),
+                Curve2::RationalSpline { homogeneous, .. } => homogeneous.clone(),
+            }
+        });
+    solidcore::eval::form::reach(f.domain, controls)
+}
+
+/// How face `face` of `body` is converted, or why it is not.
+fn plan(body: &Brep, face: usize) -> Result<Plan, ConvertRefusal> {
+    let f = body.faces.get(face).ok_or(ConvertRefusal::NoFace {
+        face,
+        faces: body.faces.len(),
+    })?;
+    match (&f.surface, &f.nurbs) {
+        (Surface::Spline { .. } | Surface::RationalSpline { .. }, None) => Ok(Plan::Already),
+        (s @ (Surface::Blend { .. } | Surface::Sweep { .. }), _) => {
+            Err(ConvertRefusal::Definition {
+                face,
+                kind: surface_kind(s),
+            })
+        }
+        (_, Some(n @ (Surface::Spline { .. } | Surface::RationalSpline { .. }))) => {
+            Ok(Plan::Form(n.clone()))
+        }
+        (Surface::Plane { .. } | Surface::PlaneThrough { .. }, None) => Ok(Plan::Plane),
+        (s, _) => Err(ConvertRefusal::NoForm {
+            face,
+            kind: surface_kind(s),
+        }),
+    }
+}
+
+/// The body record `body` with each of `faces` (indices into its faces; a repeat is one) on its
+/// exact NURBS form (module docs), with what was done to each, in the order asked. The record's
+/// faces, edges, vertices and loops keep their indices; every face not asked for stays as it is. A
+/// converted face keeps its box and pcurves, but a planar one that [`super::face_edit_net`] reads
+/// a net of, which is put on that net, untrimmed. A face already on a B-spline surface is left as
+/// it is and reported so ([`FaceConverted::already`]).
+///
+/// The result is read by the kernel once before it is given, so a record the kernel would not
+/// take is never returned.
+///
+/// # Errors
+/// [`ConvertRefusal`]: no faces, a face past the list, a blend or sweep face, a face whose
+/// record carries no exact NURBS form, and the kernel's failure to read the result.
+pub fn convert_faces(
+    body: &Brep,
+    faces: &[usize],
+) -> Result<(Brep, Vec<FaceConverted>), ConvertRefusal> {
+    convert_faces_unchecked(body, faces, &[])
+}
+
+/// [`convert_faces`] of a record whose blend faces `unchecked` (record face indices, sorted) were
+/// built with "Certify geometry" off: the result is read as [`Body::from_record_unchecked`] reads
+/// it, those faces taken with their stated bounds, never refused for want of a proof. A blend
+/// face itself is never converted (its definition), so the list is the input's.
+///
+/// # Errors
+/// As [`convert_faces`]; [`Error::Record`] for `unchecked` not sorted.
+pub fn convert_faces_unchecked(
+    body: &Brep,
+    faces: &[usize],
+    unchecked: &[usize],
+) -> Result<(Brep, Vec<FaceConverted>), ConvertRefusal> {
+    if faces.is_empty() {
+        return Err(ConvertRefusal::NoFaces);
+    }
+    let mut asked: Vec<usize> = Vec::new();
+    for &f in faces {
+        if !asked.contains(&f) {
+            asked.push(f);
+        }
+    }
+    let mut plans = Vec::new();
+    for &f in &asked {
+        plans.push(plan(body, f)?);
+    }
+    // the body as the kernel holds it, read once for the planar faces' nets
+    let held = if plans.iter().any(|p| matches!(p, Plan::Plane)) {
+        Some(Body::from_record_unchecked(body, true, unchecked)?)
+    } else {
+        None
+    };
+    let mut out = body.clone();
+    let mut report = Vec::new();
+    for (&f, p) in asked.iter().zip(plans) {
+        let face = out.faces.get_mut(f).ok_or(ConvertRefusal::NoFace {
+            face: f,
+            faces: body.faces.len(),
+        })?;
+        let was = surface_kind(&face.surface);
+        match p {
+            Plan::Already => {}
+            Plan::Form(form) => {
+                face.surface = form;
+                face.nurbs = None;
+            }
+            Plan::Plane => {
+                let sheet = match &held {
+                    Some((kb, order)) => match face_sheet_of(body, kb, order, f) {
+                        Ok(sheet) => Some(sheet),
+                        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => {
+                            return Err(e.into())
+                        }
+                        // no net the net edits take (a hole, five edges, a fold)
+                        Err(_) => None,
+                    },
+                    None => None,
+                };
+                if let Some(on_net) = sheet.and_then(|s| on_edit_net(body, f, &s)) {
+                    *face = on_net;
+                } else {
+                    let plane = solidcore_convert::surface(&face.surface)
+                        .map_err(|e| Error::Record(e.to_string()))?;
+                    let form = reach(face)
+                        .and_then(|r| solidcore::eval::form::plane(&plane, r))
+                        .ok_or(ConvertRefusal::NoForm { face: f, kind: was })?;
+                    face.surface = solidcore_convert::record_surface(form)
+                        .map_err(|e| Error::Record(e.to_string()))?;
+                    face.nurbs = None;
+                }
+            }
+        }
+        report.push(FaceConverted {
+            face: f,
+            was,
+            now: surface_kind(&face.surface),
+        });
+    }
+    // the kernel takes the result as it takes the body
+    Body::from_record_unchecked(&out, true, unchecked)?;
+    Ok((out, report))
+}
+
+#[cfg(test)]
+// The tests measure their fixtures (how far edges lie off a surface, a cone's slant); ops itself
+// computes none.
+#[allow(clippy::disallowed_methods)]
+#[path = "convert_tests.rs"]
+mod tests;
