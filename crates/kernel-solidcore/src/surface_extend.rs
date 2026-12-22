@@ -348,37 +348,54 @@ fn plain_planar(record: &brep::Brep) -> bool {
         && edges.iter().all(|u| record.edges.get(u.edge as usize).is_some_and(|e| matches!(e.curve, brep::Curve::Line { .. })))
 }
 
-/// The picks `at`, one moved where it lies on a vertex that an edge between two faces shares
-/// with the outline and that edge would be taken (where a full cylinder's seam meets its rim,
-/// [r, 0, h]): to the middle of the outline edge there, so that every later pick from the point
-/// finds that edge.
-fn off_seams(record: &brep::Brep, size: f64, at: &[Vec3]) -> Result<Vec<Vec3>> {
-    let on = size * 1e-9 + 1e-9;
-    let curves: Vec<ExactCurve> = record
+/// The record edge nearest `p` by samples along each edge (`curves`, one per edge), and its
+/// distance: the first of equals.
+fn nearest_edge(record: &brep::Brep, curves: &[ExactCurve], p: Vec3) -> Option<(f64, usize)> {
+    let mut best: Option<(f64, usize)> = None;
+    for (i, (e, c)) in record.edges.iter().zip(curves).enumerate() {
+        let [t0, t1] = e.interval;
+        for k in 0..=PICK_SAMPLES {
+            let Some(q) = c.point(t0 + (t1 - t0) * k as f64 / PICK_SAMPLES as f64) else { continue };
+            let d = q.dist(p);
+            if best.is_none_or(|(b, _)| d < b) {
+                best = Some((d, i));
+            }
+        }
+    }
+    best
+}
+
+/// Each record edge's curve.
+fn edge_curves(record: &brep::Brep) -> Result<Vec<ExactCurve>> {
+    record
         .edges
         .iter()
         .enumerate()
-        .map(|(i, e)| ExactCurve::read(e.parameters()).map_err(|err| failed("edge", format!("edge {i}'s curve: {err}"))))
-        .collect::<std::result::Result<_, _>>()?;
+        .map(|(i, e)| ExactCurve::read(e.parameters()).map_err(|err| KernelError::Failed(format!("extend: edge {i}'s curve: {err}"))))
+        .collect()
+}
+
+/// Whether `e` is an edge an extension can grow: one face's, on its outer loop (its first).
+fn on_an_outline(e: &brep::Edge) -> bool {
+    matches!(e.uses.as_slice(), [only] if only.r#loop == 0)
+}
+
+/// The picks `at`, one moved where [`picked_edges`] would take an edge that can't be extended at a
+/// point where an outline edge ends too (where a full cylinder's seam meets its rim, [r, 0, h]):
+/// to the middle of that outline edge, so that every later pick from the point finds it.
+fn off_seams(record: &brep::Brep, size: f64, at: &[Vec3]) -> Result<Vec<Vec3>> {
+    let on = size * 1e-9 + 1e-9;
+    let curves = edge_curves(record)?;
     let mut out = at.to_vec();
     for p in &mut out {
-        // The first edge through the point is the one [`picked_edges`] takes.
-        let mut first = None;
-        for (i, (e, c)) in record.edges.iter().zip(&curves).enumerate() {
-            let [t0, t1] = e.interval;
-            if ![t0, t1].into_iter().filter_map(|t| c.point(t)).any(|q| q.dist(*p) <= on) {
-                continue;
-            }
-            let outline = matches!(e.uses.as_slice(), [only] if only.r#loop == 0);
-            match (first, outline) {
-                (None, true) => break,
-                (None, false) => first = Some(i),
-                (Some(_), true) => {
-                    *p = edge_middle(record, i)?;
-                    break;
-                }
-                (Some(_), false) => {}
-            }
+        let Some((d, taken)) = nearest_edge(record, &curves, *p) else { continue };
+        if d > on || record.edges.get(taken).is_none_or(on_an_outline) {
+            continue;
+        }
+        let ends_here = |(e, c): (&brep::Edge, &ExactCurve)| e.interval.into_iter().filter_map(|t| c.point(t)).any(|q| q.dist(*p) <= on);
+        let rim = record.edges.iter().zip(&curves).position(|(e, c)| on_an_outline(e) && ends_here((e, c)));
+        if let Some(rim) = rim {
+            *p = edge_middle(record, rim)?;
         }
     }
     Ok(out)
@@ -388,27 +405,11 @@ fn off_seams(record: &brep::Brep, size: f64, at: &[Vec3]) -> Result<Vec<Vec3>> {
 /// nearest it (by samples along each edge), within a twentieth of the body's size. An edge two
 /// faces share, or one of a hole, is refused.
 fn picked_edges(record: &brep::Brep, size: f64, at: &[Vec3]) -> Result<Vec<(usize, usize)>> {
-    let curves: Vec<ExactCurve> = record
-        .edges
-        .iter()
-        .enumerate()
-        .map(|(i, e)| ExactCurve::read(e.parameters()).map_err(|err| KernelError::Failed(format!("extend: edge {i}'s curve: {err}"))))
-        .collect::<Result<_>>()?;
+    let curves = edge_curves(record)?;
     let reach = size * 0.05 + 1e-6;
     let mut picked = Vec::with_capacity(at.len());
     for p in at {
-        let mut best: Option<(f64, usize)> = None;
-        for (i, (e, c)) in record.edges.iter().zip(&curves).enumerate() {
-            let [t0, t1] = e.interval;
-            for k in 0..=PICK_SAMPLES {
-                let Some(q) = c.point(t0 + (t1 - t0) * k as f64 / PICK_SAMPLES as f64) else { continue };
-                let d = q.dist(*p);
-                if best.is_none_or(|(b, _)| d < b) {
-                    best = Some((d, i));
-                }
-            }
-        }
-        let (index, edge) = match best {
+        let (index, edge) = match nearest_edge(record, &curves, *p) {
             Some((d, i)) if d <= reach => record.edges.get(i).map(|e| (i, e)),
             _ => None,
         }
