@@ -2192,3 +2192,29 @@ fn a_cylinder_lying_across_the_axis_is_turned() {
     }
     assert!(wrong.is_empty(), "{wrong:?}");
 }
+
+/// A box 10 x 6 x 4 with an edge on the z axis, turned about it by `t`. Every radius up to the
+/// far corner's, `r^2 = 10^2 + 6^2`, is covered over one arc, `t` longer than the box's own: the
+/// volume is the box's and `t r^2 / 2` over the height.
+#[test]
+fn a_box_with_an_edge_on_the_axis_is_turned() {
+    let mut wrong = Vec::new();
+    for turned in [30.0, 90.0, 120.0, 180.0, 200.0, 270.0] {
+        let tool = make_box([0.0; 3], [10.0, 6.0, 4.0]).unwrap();
+        let expected = 4.0 * (60.0 + 0.5 * degrees(turned) * 136.0);
+        for up in [1.0, -1.0] {
+            let motion = Motion::Turn {
+                point: [0.0; 3],
+                axis: [0.0, 0.0, up],
+                angle: degrees(turned),
+            };
+            let made =
+                swept_volume(&tool, &motion).map(|b| (b.volume(1e-9).unwrap(), b.check_solid()));
+            println!("{turned} {up}: {made:?}, expected {expected}");
+            if !matches!(&made, Ok((v, Ok(()))) if (v - expected).abs() < 1e-6) {
+                wrong.push((turned, up));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
+}
