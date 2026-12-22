@@ -4,8 +4,8 @@
 //! ORIENTED_CLOSED_SHELL); the open shells become one SHELL_BASED_SURFACE_MODEL. Faces are ADVANCED_FACEs on their
 //! exact surface, bounded by a FACE_OUTER_BOUND (the loop that runs counter-clockwise in (u, v))
 //! and FACE_BOUNDs of EDGE_LOOPs of ORIENTED_EDGEs, or of VERTEX_LOOPs. A whole sphere's seam is
-//! no edge of the solid: the loop out and back along it is written as a VERTEX_LOOP at a pole
-//! ([`BrepWriter::sphere_pole`]). Each EDGE_CURVE runs on
+//! no edge of the solid: the loop out and back along it, where it is the face's only one, is
+//! written as a VERTEX_LOOP at a pole ([`BrepWriter::sphere_pole`]). Each EDGE_CURVE runs on
 //! its exact curve from the record edge's start vertex (interval min) to its end (max), its
 //! same_sense .T.; an edge one or two faces use is a SURFACE_CURVE (SEAM_CURVE when one face
 //! uses it twice) carrying the PCURVEs of its uses: the record's exact pcurves, in the STEP
@@ -34,7 +34,7 @@ use std::sync::Arc;
 use solidcore::surface::face_surface::{analytic_label, wound_label};
 use solidcore_record::brep::blend::BlendDefinition;
 
-use solidcore_record::brep::{Brep, Curve as BCurve, Curve2, Edge, Face, Frame, Loop, OrientedEdge, Shell, Surface as BSurface};
+use solidcore_record::brep::{Brep, Curve as BCurve, Curve2, Edge, Face, Frame, Loop, Shell, Surface as BSurface};
 
 use super::{GeomWriter, boolean, list, r, s};
 use crate::geom::{
@@ -779,21 +779,23 @@ impl BrepWriter<'_, '_, '_> {
         Ok(self.g.surface_curve(kind, curve_3d, associated, PreferredRep::Curve3d))
     }
 
-    /// The vertex at a pole of the sphere face `f` lies on when `uses`, its `outer` loop, is only
-    /// the seam: one edge from pole to pole along a meridian and back. Such an edge is where the
+    /// The vertex at a pole of the sphere `surface` when `loops`, all the loops of a face on it,
+    /// are only the seam: one edge from pole to pole along a meridian and back. Such an edge is where the
     /// sphere's angle starts, no edge of the solid: the face has the sphere on both sides of it,
     /// and some readers find no face inside a boundary that encloses nothing. ISO 10303-42 has
     /// the VERTEX_LOOP for it (5.5.14; a face may cover an entire sphere, 5.5.21, and its Euler
     /// equation holds with one vertex and one loop as it does with the seam's two and an edge).
     ///
     /// The pole is the one along the placement's axis (latitude 90°), where other systems write
-    /// it. `None`, the seam then written as the edge it is, unless the edge is this loop's alone,
+    /// it. `None`, the seam then written as the edge it is, for a face with any other loop (a
+    /// hole's rim beside the seam: readers find that face), and unless the edge is this loop's alone,
     /// nothing else meets its ends (a face's bounds share no vertex; an edge a split left there
     /// is a real one), it is a meridian of the STEP sphere within its tolerance, and nothing in
     /// the file refers to it ([`BrepWriter::keep_edge`]).
-    fn sphere_pole(&self, surface: &Surface, uses: &[OrientedEdge], outer: bool) -> Option<u32> {
-        let (Surface::Sphere { position, radius }, [first, second]) = (surface, uses) else { return None };
-        if !outer || first.edge != second.edge || first.forward == second.forward || (self.keep_edge)(first.edge as usize) {
+    fn sphere_pole(&self, surface: &Surface, loops: &[Loop]) -> Option<u32> {
+        let (Surface::Sphere { position, radius }, [Loop::Edges { edges }]) = (surface, loops) else { return None };
+        let [first, second] = edges.as_slice() else { return None };
+        if first.edge != second.edge || first.forward == second.forward || (self.keep_edge)(first.edge as usize) {
             return None;
         }
         let edge = self.b.edges.get(first.edge as usize)?;
@@ -843,10 +845,7 @@ impl BrepWriter<'_, '_, '_> {
         let outer = outer_loop(self.b, face);
         let mut bounds = Vec::with_capacity(face.loops.len());
         for (li, l) in face.loops.iter().enumerate() {
-            let outer = outer == Some(li);
-            if let Loop::Edges { edges } = l
-                && let Some(pole) = self.sphere_pole(&step_surface, edges, outer)
-            {
+            if let Some(pole) = self.sphere_pole(&step_surface, &face.loops) {
                 // No outer bound: that one shall separate the face's inside from its outside (ISO
                 // 10303-42, 5.5.18), which a point does not.
                 let lp = self.vertex_loop(pole)?;
@@ -868,7 +867,7 @@ impl BrepWriter<'_, '_, '_> {
                 }
                 Loop::Vertex { vertex } => self.vertex_loop(*vertex)?,
             };
-            let kind = if outer { "FACE_OUTER_BOUND" } else { "FACE_BOUND" };
+            let kind = if outer == Some(li) { "FACE_OUTER_BOUND" } else { "FACE_BOUND" };
             bounds.push(r(self.g.w.add_distinct(kind, &[s(), r(lp), boolean(true)])));
         }
         let same_sense = side == map.keeps_normal();

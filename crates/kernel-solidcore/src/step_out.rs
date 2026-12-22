@@ -215,10 +215,9 @@ mod tests {
     }
 
     /// #36258: whole spheres are written with a pole for their boundary instead of the seam run
-    /// out and back, wherever they are: a ball, a hollow ball, a ball void in a box, and a ball
-    /// whose hole misses the seam. Each reads back with its faces, volume and area, closed. A hole
-    /// across the seam leaves a boundary that is the hole's rim and the rest of the seam, a real
-    /// loop, written as it was.
+    /// out and back, wherever they are: a ball, a hollow ball and a ball void in a box. Each reads
+    /// back with its faces, volume and area, closed. A sphere face with a hole in it keeps its
+    /// edges, whether the hole misses the seam (its rim is a loop of its own) or cuts it.
     #[test]
     fn whole_spheres_are_written_bounded_by_a_pole_and_read_back() {
         use std::f64::consts::PI;
@@ -237,7 +236,7 @@ mod tests {
             ("ball", ball(12.5), (volume(12.5), area(12.5)), 1, 1),
             ("hollow ball", cut(&ball(12.5), &ball(10.0)), (volume(12.5) - volume(10.0), area(12.5) + area(10.0)), 2, 2),
             ("void in a box", cut(&cube, &ball(10.0)), (64_000.0 - volume(10.0), 9600.0 + area(10.0)), 7, 1),
-            ("hole clear of the seam", cut(&ball(radius), &drill(Vec3::Y)), ring, 2, 1),
+            ("hole clear of the seam", cut(&ball(radius), &drill(Vec3::Y)), ring, 2, 0),
             ("hole across the seam", cut(&ball(radius), &drill(Vec3::X)), ring, 2, 0),
         ];
         for (case, body, (volume, area), faces, poles) in cases {
@@ -250,6 +249,30 @@ mod tests {
             assert_eq!(m.faces, faces, "{case}");
             assert!((m.volume - volume).abs() < 1e-6 * volume, "{case}: volume {} for {volume}", m.volume);
             assert!((m.area - area).abs() < 1e-6 * area, "{case}: area {} for {area}", m.area);
+        }
+    }
+
+    /// #36258: a sphere face that has any boundary besides its seam is written to the byte as it
+    /// was before whole spheres got a pole for theirs, which is how every edge is written when it
+    /// is asked for: a ball drilled clear of its seam or across it, and a ball on the end of a rod,
+    /// its rim beside the seam. A whole ball, which does change, shows the comparison can tell.
+    #[test]
+    fn spheres_with_a_hole_are_written_as_they_were() {
+        let ball = crate::sphere(Vec3::ZERO, 10.5).unwrap();
+        let rod = |along: Vec3, from: f64| crate::cylinder(along * from, along, 3.0, 40.0).unwrap();
+        let with = |tool: &Body, op: crate::BoolOp| crate::boolean(&ball, tool, op).unwrap().unwrap();
+        let cases = [
+            ("hole clear of the seam", with(&rod(Vec3::Y, -20.0), crate::BoolOp::Cut), true),
+            ("hole across the seam", with(&rod(Vec3::X, -20.0), crate::BoolOp::Cut), true),
+            ("ball on a rod", with(&rod(Vec3::Y, 0.0), crate::BoolOp::Union), true),
+            ("whole ball", ball.clone(), false),
+        ];
+        for (case, body, same) in cases {
+            let bodies = [ExportBody { name: "Ball".into(), body: &body, color: None }];
+            let written = |keep: bool| export_bodies_keeping(&bodies, &StepHeader::default(), |_, _| String::new(), |_, _| keep).unwrap().text;
+            let (now, before) = (written(false), written(true));
+            assert_eq!(now == before, same, "{case}: {now}");
+            assert_eq!(before.matches("VERTEX_LOOP(").count(), 0, "{case}");
         }
     }
 
