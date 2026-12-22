@@ -2989,6 +2989,93 @@ fn curved_setback_growth_uncertified_within_rail_reach_is_refused_as_data() {
     }
 }
 
+/// `R`, `d`, `x_back` and `H` of the prism, and the radii but the far round's, of the two tests
+/// below: two, so that they run side by side (together they were the longest test of the workspace).
+const ARC_RAIL_PRISM: (f64, f64, f64, f64) = (30.0, 2.5, 20.0, 15.0);
+const ARC_RAIL_RADII: (f64, f64, f64) = (1.0, 1.5, 2.0);
+
+/// Where the far round of radius `r_far` cuts the arc round's rail, along the arc from `V`.
+fn arc_rail_cut(r_far: f64) -> f64 {
+    let (rr, d, _, _) = ARC_RAIL_PRISM;
+    let (_, _, r_arc) = ARC_RAIL_RADII;
+    rr * (det::asin(d / rr) + det::asin((d - r_far) / (rr - r_arc)))
+}
+
+/// The prism with its far round's radius `r_far`, the four picked edges and what to check.
+fn arc_rail_case(r_far: f64) -> (Kernel, Brep, Vec<EdgeId>, Case) {
+    let (rr, d, x_back, hh) = ARC_RAIL_PRISM;
+    let (r_flat, r_up, r_arc) = ARC_RAIL_RADII;
+    let x_end = (rr * rr - d * d).sqrt();
+    let x_pick = 0.5 * (x_back + x_end);
+    let y_up_c = d - r_up;
+    let x_up_c = ((rr - r_up) * (rr - r_up) - y_up_c * y_up_c).sqrt();
+    let mut k = all_fixes();
+    let b = double_d_prism(&mut k, [0.0, 0.0, 0.0], rr, d, x_back, hh);
+    let edges: Vec<EdgeId> = [
+        [x_pick, -d, hh],
+        [x_end, -d, 0.5 * hh],
+        [rr, 0.0, hh],
+        [x_pick, d, hh],
+    ]
+    .iter()
+    .map(|&p| pick(&k, &b, p))
+    .collect();
+    let phi_mid = -0.004f64;
+    let on_rounds = vec![
+        middle(
+            [x_back + 2.0, -(d - r_flat), hh - r_flat],
+            [0.0, -1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            r_flat,
+        ),
+        middle(
+            [x_up_c, -y_up_c, 3.0],
+            [0.0, -1.0, 0.0],
+            [x_up_c / (rr - r_up), -y_up_c / (rr - r_up), 0.0],
+            r_up,
+        ),
+        middle(
+            [
+                (rr - r_arc) * det::cos(phi_mid),
+                (rr - r_arc) * det::sin(phi_mid),
+                hh - r_arc,
+            ],
+            [0.0, 0.0, 1.0],
+            [det::cos(phi_mid), det::sin(phi_mid), 0.0],
+            r_arc,
+        ),
+        middle(
+            [x_back + 4.0, d - r_far, hh - r_far],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            r_far,
+        ),
+    ];
+    let case = Case {
+        name: "asked growth bounded by arc rail reach",
+        v: Point3::new(x_end, -d, hh),
+        reach: arc_rail_cut(r_far) + 2.0,
+        convex: true,
+        inside: Point3::new(x_pick, 0.0, 0.5 * hh),
+        faces: vec![
+            CurvedFace::plane([0.0, 0.0, hh], [0.0, 0.0, 1.0]),
+            CurvedFace::plane([0.0, -d, 0.0], [0.0, -1.0, 0.0]),
+            CurvedFace {
+                kind: Kind::Cylinder,
+                at: Point3::new(0.0, 0.0, 0.0),
+                axis: Vec3::Z,
+                radius: rr,
+                slope: 0.0,
+                side: 1.0,
+            },
+        ],
+        on_rounds,
+        k: 0.0,
+        faces_want: 16,
+    };
+    (k, b, edges, case)
+}
+
 /// #13647: an asked setback on a curved Setback corner whose growth is bounded below twice
 /// the asked setback by a far Mitre cutting the arc round's rail (`double_d_prism`, `R = 30`,
 /// `d = 2.5`, `x_back = 20`, `H = 15`, radii `[1.0, 1.5, 2.0, 2.5]`, asked `2.2`).
@@ -2998,90 +3085,14 @@ fn curved_setback_growth_uncertified_within_rail_reach_is_refused_as_data() {
 /// `want = L_cut - 1000 * tol_arc ~ 2.492903` (`2.2 < 2.2176 < want < 4.4 = 2 * asked`).
 /// Bounding growth at the rail reach finds the certifying setback (`<= want`) and returns
 /// `SetbackTooShort { why: ConcaveFill }` naming a setback that builds cleanly with exact
-/// topology, G1 seams, exact round definitions and re-certified Setback patches. With the far
-/// round at `2.758` the reach falls between grid steps, and the setback named is the reach.
+/// topology, G1 seams, exact round definitions and re-certified Setback patches.
 #[test]
 fn curved_setback_asked_growth_bounded_by_arc_rail_reach_names_and_builds() {
-    let (rr, d, x_back, hh) = (30.0f64, 2.5f64, 20.0f64, 15.0f64);
-    let (r_flat, r_up, r_arc, r_far) = (1.0f64, 1.5f64, 2.0f64, 2.5f64);
-    let alpha = det::asin(d / rr);
-    let x_end = (rr * rr - d * d).sqrt();
-    let x_pick = 0.5 * (x_back + x_end);
-    let y_up_c = d - r_up;
-    let x_up_c = ((rr - r_up) * (rr - r_up) - y_up_c * y_up_c).sqrt();
-    // where the far round at `r_far` cuts the arc round's rail, along the arc from `V`
-    let cut_at = |r_far: f64| rr * (alpha + det::asin((d - r_far) / (rr - r_arc)));
-    let l_cut = cut_at(r_far);
+    let (r_flat, r_up, r_arc) = ARC_RAIL_RADII;
+    let r_far = 2.5f64;
+    let l_cut = arc_rail_cut(r_far);
 
-    let build_case = |r_far: f64| {
-        let mut k = all_fixes();
-        let b = double_d_prism(&mut k, [0.0, 0.0, 0.0], rr, d, x_back, hh);
-        let edges: Vec<EdgeId> = [
-            [x_pick, -d, hh],
-            [x_end, -d, 0.5 * hh],
-            [rr, 0.0, hh],
-            [x_pick, d, hh],
-        ]
-        .iter()
-        .map(|&p| pick(&k, &b, p))
-        .collect();
-        let phi_mid = -0.004f64;
-        let on_rounds = vec![
-            middle(
-                [x_back + 2.0, -(d - r_flat), hh - r_flat],
-                [0.0, -1.0, 0.0],
-                [0.0, 0.0, 1.0],
-                r_flat,
-            ),
-            middle(
-                [x_up_c, -y_up_c, 3.0],
-                [0.0, -1.0, 0.0],
-                [x_up_c / (rr - r_up), -y_up_c / (rr - r_up), 0.0],
-                r_up,
-            ),
-            middle(
-                [
-                    (rr - r_arc) * det::cos(phi_mid),
-                    (rr - r_arc) * det::sin(phi_mid),
-                    hh - r_arc,
-                ],
-                [0.0, 0.0, 1.0],
-                [det::cos(phi_mid), det::sin(phi_mid), 0.0],
-                r_arc,
-            ),
-            middle(
-                [x_back + 4.0, d - r_far, hh - r_far],
-                [0.0, 1.0, 0.0],
-                [0.0, 0.0, 1.0],
-                r_far,
-            ),
-        ];
-        let case = Case {
-            name: "asked growth bounded by arc rail reach",
-            v: Point3::new(x_end, -d, hh),
-            reach: cut_at(r_far) + 2.0,
-            convex: true,
-            inside: Point3::new(x_pick, 0.0, 0.5 * hh),
-            faces: vec![
-                CurvedFace::plane([0.0, 0.0, hh], [0.0, 0.0, 1.0]),
-                CurvedFace::plane([0.0, -d, 0.0], [0.0, -1.0, 0.0]),
-                CurvedFace {
-                    kind: Kind::Cylinder,
-                    at: Point3::new(0.0, 0.0, 0.0),
-                    axis: Vec3::Z,
-                    radius: rr,
-                    slope: 0.0,
-                    side: 1.0,
-                },
-            ],
-            on_rounds,
-            k: 0.0,
-            faces_want: 16,
-        };
-        (k, b, edges, case)
-    };
-
-    let (mut k, mut b, edges, case) = build_case(r_far);
+    let (mut k, mut b, edges, case) = arc_rail_case(r_far);
     let v = vertex_at(&b, case.v);
     let arc_tol = edge::tolerance(&b, edges[2]).unwrap();
     let want = l_cut - 1000.0 * arc_tol;
@@ -3110,7 +3121,7 @@ fn curved_setback_asked_growth_bounded_by_arc_rail_reach_names_and_builds() {
     assert!((r.fit - named).abs() <= 1e-12, "fit {}", r.fit);
 
     // the least on the grid of thousandths of 2.2: asking one step below is refused too short
-    let (mut k1, mut b1, edges1, case1) = build_case(r_far);
+    let (mut k1, mut b1, edges1, case1) = arc_rail_case(r_far);
     let below = named - 0.001 * 2.2;
     let r1 = round_asked(
         &mut k1,
@@ -3129,7 +3140,7 @@ fn curved_setback_asked_growth_bounded_by_arc_rail_reach_names_and_builds() {
     );
 
     // Asking the named setback builds cleanly with exact topology and re-certified fill.
-    let (mut k2, mut b2, edges2, case2) = build_case(r_far);
+    let (mut k2, mut b2, edges2, case2) = arc_rail_case(r_far);
     let r2 = round_asked(
         &mut k2,
         &mut b2,
@@ -3152,16 +3163,24 @@ fn curved_setback_asked_growth_bounded_by_arc_rail_reach_names_and_builds() {
     graded(&mut k2, &mut b2, &case2, 3);
     kept_definitions(&k2, &b2, &case2, 3);
     springs_are_the_fills(&k2, &b2, &r2, case2.name, 3);
+}
+
+/// The same corner with the far round at `2.758`: the reach falls between grid steps, and the
+/// setback named is the reach.
+#[test]
+fn curved_setback_asked_growth_held_at_the_arc_rail_reach_names_the_reach_and_builds() {
+    let (r_flat, r_up, r_arc) = ARC_RAIL_RADII;
 
     // Held at the reach: with the far round at 2.758 the arc's certified reach,
-    // `cut_at(2.758) - 1000 * tol_arc ~ 2.216470`, lies between the least setback that
+    // `arc_rail_cut(2.758) - 1000 * tol_arc ~ 2.216470`, lies between the least setback that
     // certifies (about 2.215849, found by asking setbacks directly) and the next step of the
     // grid of thousandths of 2.18 above it (1.017 * 2.18 = 2.21706). The growth from 2.18 is
     // held at the reach, so it names the reach itself, not that grid step, and it builds.
     let r_held = 2.758f64;
-    let want_held = cut_at(r_held) - 1000.0 * arc_tol;
     let radii_held = [r_flat, r_up, r_arc, r_held];
-    let (mut k3, mut b3, edges3, case3) = build_case(r_held);
+    let (mut k3, mut b3, edges3, case3) = arc_rail_case(r_held);
+    let arc_tol = edge::tolerance(&b3, edges3[2]).unwrap();
+    let want_held = arc_rail_cut(r_held) - 1000.0 * arc_tol;
     let r3 = round_asked(&mut k3, &mut b3, &edges3, &radii_held, case3.v, Some(2.18));
     assert!(!r3.ok, "asked 2.18 built");
     let held = match r3.refusal {
@@ -3176,7 +3195,7 @@ fn curved_setback_asked_growth_bounded_by_arc_rail_reach_names_and_builds() {
         }
         other => panic!("expected SetbackTooShort, got {other:?}: {}", r3.reason),
     };
-    let (mut k4, mut b4, edges4, case4) = build_case(r_held);
+    let (mut k4, mut b4, edges4, case4) = arc_rail_case(r_held);
     let r4 = round_asked(&mut k4, &mut b4, &edges4, &radii_held, case4.v, Some(held));
     assert!(r4.ok, "asked the reach {held}: {}", r4.reason);
     assert_eq!(r4.setbacks, vec![held; 3]);
