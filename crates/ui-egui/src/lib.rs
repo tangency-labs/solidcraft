@@ -323,6 +323,7 @@ mod boundary_dialog_tests;
 pub(crate) mod display_lod;
 mod drawing_balloon_tool_panel;
 mod drawing_center_line_tool_panel;
+mod drawing_check_job;
 mod drawing_detail_tool_panel;
 pub mod drawing_jobs;
 mod drawing_parts_list_tool_panel;
@@ -1087,6 +1088,10 @@ pub struct SolveApp {
     pub(crate) thickness_measuring: Option<thickness_job::Measuring>,
     /// A drawing view being drawn on a worker (see [`drawing_jobs`]).
     drawing_job: Option<drawing_jobs::Drawing>,
+    /// Check Drawing checking beside the window ([`drawing_check_job`]).
+    drawing_check: Option<drawing_check_job::Checking>,
+    /// A dropped check's worker, still running.
+    drawing_check_dropped: Option<std::sync::mpsc::Receiver<drawing_check_job::Checked>>,
     /// A drawing being read for the Insert SVG/DXF window, on a worker (see
     /// [`dialogs_insert_drawing`]); the operations panel shows it while it runs.
     pub(crate) insert_read: Option<dialogs_insert_drawing::InsertRead>,
@@ -1305,6 +1310,8 @@ pub struct SolveApp {
     pub import_options: Option<import_options::Ask>,
     /// Files waiting for the current import dialog, in the order they were received.
     pub(crate) import_options_waiting: std::collections::VecDeque<import_options::Prompt>,
+    /// The picks of several files in File > Open that wait for a file's answer.
+    pub(crate) open_picks: Vec<import_options::Pick>,
     /// A linked design waiting for the configuration chosen in its saved file.
     pub(crate) insert_design_options: Option<insert_design_options::Ask>,
     /// Keep its components, as last chosen in Insert Design's panel (`dialogs_insert_design`):
@@ -1665,6 +1672,8 @@ impl SolveApp {
             verifying: None,
             thickness_measuring: None,
             drawing_job: None,
+            drawing_check: None,
+            drawing_check_dropped: None,
             insert_read: None,
             dropped_pick: None,
             starting_drop: false,
@@ -1768,6 +1777,7 @@ impl SolveApp {
             revision_dialog: None,
             import_options: None,
             import_options_waiting: Default::default(),
+            open_picks: Vec::new(),
             insert_design_options: None,
             insert_design_keeps_components: false,
             plugin_menu: Default::default(),
@@ -5556,18 +5566,19 @@ impl SolveApp {
         let _ = file_load::begin_request(self, request);
     }
 
-    /// Ask for a file to open: a design, a CAD or mesh file, or a KiCad board.
+    /// Ask for one or more files to open: designs, CAD or mesh files, or KiCad boards.
     pub fn pick_open_file(&mut self) {
-        self.pick_open(|app, path| {
-            if let Some(path) = path {
-                if app.asks_svg_placement(&path) {
-                    dialogs_insert_drawing::start_open(app, path);
+        self.pick_open_many_for(&[], |app, paths| match paths.as_slice() {
+            [] => app.file_load.home_at_start = false,
+            [path] => {
+                if app.asks_svg_placement(path) {
+                    dialogs_insert_drawing::start_open(app, path.clone());
                 } else {
-                    app.open_chosen_file(&path);
+                    app.open_chosen_file(path);
                 }
-            } else {
-                app.file_load.home_at_start = false;
             }
+            // Several: each asks what it asks when picked alone, and they open in the order picked.
+            _ => import_options::open_several(app, paths),
         });
     }
 
@@ -6271,6 +6282,7 @@ impl SolveApp {
         also_export::tick(self, ctx);
         verify_job::tick(self);
         thickness_job::tick(self, ctx);
+        drawing_check_job::tick(self, ctx);
         timeline::tick_import_checks(self, ctx);
         timeline::tick_open_rebuild(self, ctx);
         timeline::tick_feature_checks(self, ctx);
