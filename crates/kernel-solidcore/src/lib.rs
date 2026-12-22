@@ -73,7 +73,7 @@ pub use splitface::{
 pub use surface_trim::trim_keep;
 pub use surfaces::thicken;
 pub use surfaces::{loft_sheet_end_frames, loft_shown};
-pub use swept_volume::swept_volume;
+pub use swept_volume::{swept_volume, swept_volume_along};
 #[cfg(test)]
 mod chamfer_sides_curved_tests;
 #[cfg(test)]
@@ -315,7 +315,7 @@ pub use blend::tangent_chain_closes;
 pub use blend::tangent_chain_edges;
 pub use blend::with_fit_note;
 pub use blend::without_fit_note;
-pub use blend::{FilletOverflow, chamfers_as_before_scope, fillet_overflow_scope};
+pub use blend::{ChamferCorner, FilletOverflow, chamfer_corner_scope, chamfers_as_before_scope, fillet_overflow_scope};
 pub use blend_corner::fillet_radii;
 pub use blend_variable::RadiusSpline;
 pub use blend_variable::Taper;
@@ -483,6 +483,7 @@ pub use fair::fair_surface;
 pub use fill::PATCH_ANGLE_TOL_DEG;
 pub use fill::PatchReport;
 pub use fill::PatchSpec;
+pub use fill::crown_loop_sheet;
 pub use fill::patch_edges_across;
 pub use fill::patch_edges_crowned;
 pub use fill::patch_edges_report;
@@ -584,6 +585,7 @@ pub use point_path::piece_points;
 pub use point_path::piece_spans;
 pub use point_path::point_path_points;
 pub use point_path::project_onto_face;
+pub use point_path::projection_folds;
 pub use point_path::sketch_record_curve;
 pub use polybool::faceted_boolean;
 pub use polyhedron::HalfSpace;
@@ -592,8 +594,11 @@ pub use polyhedron::offset_solid;
 pub use polyhedron::offset_tool;
 pub use prism::PLANAR_FIT_TOL;
 pub use prism::bridge_walls;
+pub use prism::buffer_planar_path;
 pub use prism::fill_channel;
 pub use prism::fill_margin;
+pub use prism::offset_planar_regions;
+pub use prism::subtract_planar_openings;
 pub use prism::{
     BoundaryLoop, InputBoundary, RegionWithHistory, parallel_faces, planar_faces_on, planar_regions_boolean, planar_regions_boolean_with_history,
     plane_section_regions, region_place, region_reach_lower, regions_overlap,
@@ -647,6 +652,8 @@ pub use solidcraft_kernel_api::body_values::{SeamExtreme, SeamExtremes};
 pub use solidcraft_kernel_api::measure::ParallelTurnError;
 pub use solidcraft_kernel_api::op_values::{Contact, ContactKind, OpenStretch, RunArc};
 pub use solidcraft_kernel_api::op_values::{Straight, StraightBy};
+/// What [`chamfer_corner_scope`] holds.
+pub use solidcraft_smlib::ChamferCornerScope;
 /// What [`fillet_overflow_scope`] holds.
 pub use solidcraft_smlib::OverflowScope as OverflowScopeHandle;
 pub use solidcraft_smlib::hold_a_kernel;

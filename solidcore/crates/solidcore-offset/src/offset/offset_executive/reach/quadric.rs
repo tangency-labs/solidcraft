@@ -171,15 +171,24 @@ pub(super) fn on_nappe(q: &Implicit, x: I3) -> bool {
 /// ([`Radical::quadric`]), in closed form; Newton started at the old edge would converge on
 /// the other nappe once the moved cone's apex passed the edge.
 ///
+/// Two cones with equal absolute slopes also have the same quadratic part. Express
+/// the second slope `s` along the first axis, set `w = o₂ − o₁`, `z = a·w`,
+/// `R = r₂ − s z`. Subtracting their polynomials cancels the quadratic terms:
+/// `n = w − a z + a (s R − t r₁)`, `h = (r₁² + w·w − z² − R²)/2`.
+/// Every meeting is on this plane and the first cone. The latter can include points
+/// on the second cone's other nappe; retaining them only enlarges the reach bound.
+/// In particular this bounds tangent generators of opposite-slope drafted rounds,
+/// where the two-equation Jacobian is singular.
+///
 /// Two cylinders whose stored axes differ, but only within the rounding of a unit vector
 /// ([`within_rounding`]), have their plane built on the first axis: it holds the meeting
 /// only with an allowance for the difference, bounded near the points it is used at
 /// ([`Radical::allowance`]).
 ///
-/// Not for two cones, a cone and a cylinder whose axis lines are not certified one, a
-/// cylinder's radius below zero (or a cone's cylinder at radius zero), a cone and a cylinder
-/// whose axes differ in any bit, or two cylinders whose axes differ by more than rounding:
-/// [`meet`] decides those.
+/// Not for cones with unequal absolute slopes, a cone and a cylinder whose axis lines are not
+/// certified one, a cylinder's radius below zero (or a cone's cylinder at radius zero), two
+/// cones or a cone and a cylinder whose axes differ in any bit, or two cylinders whose axes
+/// differ by more than rounding: [`meet`] decides those.
 #[derive(Clone, Copy)]
 pub(super) struct Radical {
     origin: Vec3,
@@ -293,7 +302,27 @@ impl Radical {
                 ra,
                 *a,
             ),
-            (false, false) => None,
+            (false, false) => {
+                let tb = if ab == aa { tb } else { -tb };
+                if !(ta == tb || ta == -tb) {
+                    return None;
+                }
+                let (ra, rb, ta, tb) = (
+                    Di::constant(ra),
+                    Di::constant(rb),
+                    Di::constant(ta),
+                    Di::constant(tb),
+                );
+                let r = rb - tb * z;
+                Some(Self {
+                    origin: oa,
+                    normal: w.sub(axis.scale(z)).add(axis.scale(tb * r - ta * ra)),
+                    height: (ra * ra + w.dot(w) - z * z - r * r) * Di::constant(0.5),
+                    on: *a,
+                    crossing: false,
+                    skew: None,
+                })
+            }
         }
     }
 

@@ -621,6 +621,8 @@ impl Builder {
                 let dir = axis.map(|a| a.1).or_else(|| resolved_vec(p.pointer("/first/direction"), None));
                 let dir = dir.map(|d| rotate(&self.frame, d)).and_then(Vec3::normalized).ok_or_else(|| format!("{name}: no direction"))?;
                 FeatureKind::Pattern {
+                    faces: Vec::new(),
+                    faces_body: None,
                     body_name_template: None,
                     body_name_start: None,
                     features,
@@ -686,6 +688,8 @@ impl Builder {
                 let origin = apply(&self.frame, at.ok_or_else(|| format!("{name}: no axis"))?);
                 let axis = along.map(|d| rotate(&self.frame, d)).and_then(Vec3::normalized).ok_or_else(|| format!("{name}: no axis"))?;
                 FeatureKind::Pattern {
+                    faces: Vec::new(),
+                    faces_body: None,
                     body_name_template: None,
                     body_name_start: None,
                     features,
@@ -833,6 +837,7 @@ impl Builder {
                     body: Some(body.into()),
                     tangent_chain: true,
                     measure: solidcraft_doc::ChamferMeasure::NEW,
+                    corner: solidcraft_doc::ChamferCorner::Mitre,
                 }
             };
             let label = if groups.len() > 1 { format!("{name} {}", i + 1) } else { name.to_string() };
