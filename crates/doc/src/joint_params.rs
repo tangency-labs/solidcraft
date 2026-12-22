@@ -177,6 +177,7 @@ impl Document {
             .flat_map(expr::references)
             .collect();
         for l in self.assembly.links.iter().filter(|l| l.b == j.id && l.ib == index) {
+            out.extend(l.offset_expr.as_deref().into_iter().flat_map(expr::references));
             for size in l.coupling.as_ref().map(joints::Coupling::sizes).unwrap_or_default() {
                 if let joints::Size::Expr(e) = size {
                     out.extend(expr::references(e));

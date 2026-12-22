@@ -1417,6 +1417,36 @@ fn joint_value_preview_frames_leave_evaluations_unchanged_and_the_release_evalua
     assert!((joint_value_volume(&mut s) - volume - 16.0 * 9.0).abs() < 1e-6);
 }
 
+/// A motion link's offset can be an expression, so it can read a named joint value: the linked
+/// joint follows in every frame of a drag and on the release, and an offset that reads the value
+/// it sets is refused.
+#[test]
+fn joint_value_in_a_motion_link_offset_moves_the_linked_joint_in_each_frame() {
+    let mut s = rail_and_reader();
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    for (name, x) in [("LeadPart", 200.0), ("TrailPart", 250.0)] {
+        part(&mut s, name, [x, -1.0, -1.0]);
+    }
+    pin(&mut s, "slider", "Lead", "Base", "LeadPart", Vec3::ZERO, Vec3::X);
+    pin(&mut s, "slider", "Trail", "Base", "TrailPart", Vec3::ZERO, Vec3::X);
+    run(&mut s, "joint.motion_link", json!({"a": "Lead", "b": "Trail", "ratio": 1, "offset": "slide"}));
+    let value = |doc: &solidcraft_doc::Document, name: &str| doc.assembly.joints.iter().find(|j| j.name == name).map_or(f64::NAN, |j| j.values[0]);
+    let st = s.model.state();
+    let rail = s.doc.assembly.joints.iter().find(|j| j.name == "Rail").map_or(0, |j| j.id);
+    let mut frame = (*s.doc).clone();
+    for wanted in [2.0, 7.0] {
+        super::drive_preview(&mut frame, &st, rail, 0, wanted);
+        assert!((value(&frame, "Trail") - value(&frame, "Lead") - wanted).abs() < 1e-6, "at {wanted}: {}", value(&frame, "Trail"));
+    }
+    run(&mut s, "joint.drive", json!({"joint": "Rail", "value": 9}));
+    assert!((value(&s.doc, "Trail") - value(&s.doc, "Lead") - 9.0).abs() < 1e-6, "{}", value(&s.doc, "Trail"));
+
+    let before = s.doc.to_json();
+    let e = s.execute("joint.motion_link", &json!({"a": "Lead", "b": "Rail", "ratio": 1, "offset": "slide + 1 mm"})).unwrap_err().to_string();
+    assert!(e.contains("circular") && e.contains("slide"), "{e}");
+    assert_eq!(s.doc.to_json(), before, "the design is as it was");
+}
+
 #[test]
 fn joint_value_frames_on_the_design_do_not_rebuild_readers_and_the_ui_release_does() {
     let mut s = rail_and_reader();
