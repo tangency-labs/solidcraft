@@ -1083,6 +1083,14 @@ keyword_param!(
     "What fills a corner where three rounded edges meet: rolling (the default), the rolling ball's sphere, or g2, a set-back patch meeting the rounds to the second order (type: constant, fit: exact only). Matching ignores case."
 );
 keyword_param!(
+    /// `solid.chamfer`'s `corner`.
+    ChamferCornerParam,
+    "corner",
+    &["mitre", "miter", "chamfer"],
+    "mitre or chamfer",
+    "How the chamfers close a corner where every edge meeting it is chamfered, such as a box corner with its three edges picked: mitre (the default; miter is an alias) runs the chamfer faces on until they meet in a point; chamfer cuts the corner itself off with a flat face through the points where the chamfers' edges cross (a triangle where three chamfers meet). Equal-distance chamfers only: not with `distance2` or `angle`. Matching ignores case."
+);
+keyword_param!(
     /// `solid.fillet`'s `overflow`.
     FilletOverflowParam,
     "overflow",
@@ -1743,7 +1751,7 @@ impl JsonSchema for ToolFace {
     fn json_schema(generator: &mut SchemaGenerator) -> Schema {
         let point = generator.subschema_for::<Point3>();
         json_schema!({
-            "description": "A face of a body, its surface extended: the body's name and a point in mm on the face.",
+            "description": "A face of a body, its surface extended (a plane, a cylinder or a cone runs on by itself; a bounded surface, such as a spline's, is continued straight past the edges where its cut would end inside what it cuts): the body's name and a point in mm on the face.",
             "type": "object",
             "properties": {"body": {"type": "string"}, "point": point},
             "required": ["body", "point"]
