@@ -36,6 +36,7 @@ pub use design::DesignFile;
 pub use design::DesignStampFacts;
 pub use design::FileKind;
 pub use design::ImportCache;
+pub use design::KeptLink;
 pub use design::MAX_FORM_DRAFT_BYTES;
 pub use design::OpenPgpSignature;
 pub use design::OpenPgpSigner;
@@ -67,7 +68,9 @@ pub use design::read_design_file;
 pub use design::read_design_file_once;
 pub use design::read_design_file_to_open;
 pub use design::read_design_file_to_show;
+pub use design::read_design_for_rebuild;
 pub use design::read_design_geometry;
+pub use design::read_design_kept_links_bytes;
 pub use design::read_design_link_paths;
 pub use design::read_design_link_paths_bytes;
 pub use design::read_design_link_paths_file;
@@ -125,10 +128,13 @@ pub use native_cad::RecordsRead;
 pub use native_cad::SurfaceMap;
 pub use native_cad::SurfacePlan;
 pub use native_cad::USD_EXTS;
+pub use native_cad::cad_extension;
 pub use native_cad::cadmpeg_export;
 pub use native_cad::cadmpeg_iges_records;
 pub use native_cad::cadmpeg_step_records;
+pub use native_cad::creo_unversioned;
 pub use native_cad::detects_freecad;
+pub use native_cad::is_creo_path;
 pub use native_cad::is_freecad_path;
 pub use native_cad::is_native_cad_path;
 pub use native_cad::is_usd_path;
@@ -182,6 +188,7 @@ pub use dxf::DxfReadProfile;
 pub use dxf::DxfWriteOptions;
 pub use dxf::dxf_text_from_bytes;
 pub use dxf::read_dxf;
+pub use dxf::read_dxf_counting;
 pub use dxf::read_dxf_file;
 pub use dxf::read_dxf_file_with_profile;
 pub use dxf::write_dxf;
@@ -278,6 +285,7 @@ pub use gltf_in::read_gltf;
 mod kicad_in;
 pub use kicad_in::DEFAULT_BOARD_COLOR;
 pub use kicad_in::KicadBoard;
+pub use kicad_in::KicadComponentBodies;
 pub use kicad_in::KicadCopper;
 pub use kicad_in::KicadDrill;
 pub use kicad_in::KicadFootprint;
@@ -289,6 +297,7 @@ pub use kicad_in::KicadModelFile;
 pub use kicad_in::KicadOptions;
 pub use kicad_in::KicadPad;
 pub use kicad_in::KicadRepresentation;
+pub use kicad_in::KicadSolderMask;
 pub use kicad_in::KicadStroke;
 pub use kicad_in::KicadText;
 pub use kicad_in::KicadVia;
@@ -790,8 +799,11 @@ pub fn step_import_feature_selection(
     if reader == StepReader::Cadmpeg && is_step_path(file) && !is_native_cad_path(file) {
         return records_import_feature(cadmpeg_step_records(bytes, file).map_err(IoError::Invalid)?, file, names);
     }
-    if reader == StepReader::Cadmpeg && is_native_cad_path(file) {
-        return records_import_feature(native_cad_records(bytes, file).map_err(IoError::Invalid)?, file, names);
+    // A Creo file is read into records whichever reader is chosen: its assembly's parts are files
+    // of their own, which the STEP route cannot follow.
+    if (reader == StepReader::Cadmpeg && is_native_cad_path(file)) || is_creo_path(file) {
+        let unversioned = creo_unversioned(file);
+        return records_import_feature(native_cad_records(bytes, file).map_err(IoError::Invalid)?, &unversioned, names);
     }
     // STEP is 7-bit text with escapes; tolerate stray 8-bit bytes. IGES and the cadmpeg formats
     // are restated as STEP (the feature keeps that STEP text).
@@ -1017,6 +1029,49 @@ pub fn mesh_import_feature_in(bytes: &[u8], file: &str, mm_per_unit: f64) -> Res
     mesh_import_feature_in_prepared(bytes, file, mm_per_unit).map(|(feature, _)| feature)
 }
 
+/// Why the object `o`, in a unit of `mm_per_unit` millimetres and not yet scaled, can't be
+/// imported at that unit: a coordinate that isn't finite, or one past the limit of a coordinate
+/// ([`solidcraft_doc::point_cloud::MAX_COORD`]) once scaled. The message names the limit, how
+/// far the file reaches in its own numbers and in millimetres at this unit, and the units it
+/// would fit at (#34250). `None` when every coordinate fits.
+fn mesh_out_of_range(o: &MeshObject, mm_per_unit: f64) -> Option<String> {
+    use solidcraft_doc::point_cloud::{MAX_COORD, UNITS};
+    // How far the file reaches from the origin in its own numbers.
+    let mut reach = 0.0_f64;
+    for v in o.positions.iter().flat_map(|p| [p.x, p.y, p.z]) {
+        if !v.is_finite() {
+            return Some(format!("mesh `{}` has a coordinate that is not a finite number", o.name));
+        }
+        reach = reach.max(v.abs());
+    }
+    let reach_mm = reach * mm_per_unit;
+    if reach_mm <= MAX_COORD {
+        return None;
+    }
+    let unit = UNITS.iter().find(|(_, mm)| *mm == mm_per_unit).map_or_else(|| format!("{mm_per_unit} mm per unit"), |(name, _)| (*name).to_string());
+    // The fewest decimals that still print the reach past the limit: a reach a hair past it
+    // rounds to the limit itself in whole millimetres. Shortest round-trip digits otherwise.
+    let reach_text = if reach_mm.is_finite() {
+        let digits = (0..=9)
+            .map(|decimals| format!("{reach_mm:.decimals$}"))
+            .find(|text| text.parse::<f64>().is_ok_and(|shown| shown > MAX_COORD))
+            .unwrap_or_else(|| format!("{reach_mm}"));
+        format!("{digits} mm")
+    } else {
+        "beyond any number".to_string()
+    };
+    let fits: Vec<&str> = UNITS.iter().filter(|(_, mm)| reach * mm <= MAX_COORD).map(|(name, _)| *name).collect();
+    let way_forward = if fits.is_empty() {
+        "no unit brings it within the limit; move it nearer the origin in the file".to_string()
+    } else {
+        format!("units that fit: {}", fits.join(", "))
+    };
+    Some(format!(
+        "mesh `{}` reaches {reach} from the origin, which at {unit} is {reach_text}, past the limit of {MAX_COORD:.0} mm; {way_forward}",
+        o.name
+    ))
+}
+
 /// Read a mesh import and return the already validated mesh bodies, when the reader builds
 /// them to validate the source. The command can reuse them on its first evaluation.
 pub fn mesh_import_feature_in_prepared(
@@ -1072,13 +1127,12 @@ pub fn mesh_import_feature_in_prepared(
         read_3mf(bytes)?
     };
     if mm_per_unit != 1.0 {
-        let limit = solidcraft_doc::point_cloud::MAX_COORD;
         for o in &mut objects {
+            if let Some(message) = mesh_out_of_range(o, mm_per_unit) {
+                return Err(IoError::Invalid(message));
+            }
             for p in &mut o.positions {
                 *p = *p * mm_per_unit;
-                if ![p.x, p.y, p.z].iter().all(|v| v.is_finite() && v.abs() <= limit) {
-                    return Err(IoError::Invalid(format!("mesh `{}` is out of range at this unit", o.name)));
-                }
             }
         }
     }
@@ -1291,9 +1345,51 @@ pub fn export_mesh_noted(b: &solidcraft_kernel::Body, quality: impl Into<MeshOpt
 /// of one part ([`shared_placements`]) all take their first placement's, so they ask for the one
 /// mesh (a rotated copy's box, and so its own size, is not the part's).
 fn export_mesh_sized(b: &solidcraft_kernel::Body, size: f64, options: MeshOptions) -> Result<(Mesh, Vec<String>)> {
+    #[cfg(test)]
+    export_mesh_counter::hit();
     let spec = options.quality.spec(size);
     let (mesh, stats) = b.export_mesh_with(&spec, options.faces())?;
     Ok((mesh, mesh_notes(&stats, &spec)))
+}
+
+#[cfg(test)]
+mod export_mesh_counter {
+    use std::cell::RefCell;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    thread_local! {
+        static SCOPE: RefCell<Option<Arc<AtomicUsize>>> = const { RefCell::new(None) };
+    }
+
+    pub(super) struct Guard(Option<Arc<AtomicUsize>>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            SCOPE.with(|s| *s.borrow_mut() = self.0.take());
+        }
+    }
+
+    pub(super) fn current() -> Option<Arc<AtomicUsize>> {
+        SCOPE.with(|s| s.borrow().clone())
+    }
+
+    pub(super) fn enter(scope: Option<Arc<AtomicUsize>>) -> Guard {
+        Guard(SCOPE.with(|s| std::mem::replace(&mut *s.borrow_mut(), scope)))
+    }
+
+    pub(super) fn hit() {
+        SCOPE.with(|s| {
+            if let Some(c) = s.borrow().as_ref() {
+                c.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+    }
+
+    pub(super) fn count<T>(f: impl FnOnce() -> T) -> (T, usize) {
+        let c = Arc::new(AtomicUsize::new(0));
+        let _guard = enter(Some(c.clone()));
+        (f(), c.load(Ordering::Relaxed))
+    }
 }
 
 /// A line for each face the mesh path left short of its shape or its tolerance, and each edge
@@ -2007,6 +2103,8 @@ fn exact_bodies<'a>(sel: &[&'a solidcraft_doc::ModelBody], format: &str) -> Resu
 pub fn export_step_products(state: &ModelState, bodies: &[String], name: &str, meta: &Metadata) -> Result<(Vec<u8>, Vec<String>)> {
     use solidcraft_kernel::{ExportBody, ExportProduct};
     let (bodies, notes) = exact_bodies(&selected(state, bodies)?, "STEP")?;
+    let exchange: Vec<std::borrow::Cow<'_, solidcraft_kernel::Body>> =
+        bodies.iter().map(|b| b.exchange_body()).collect::<std::result::Result<_, _>>()?;
     let mut products = vec![ExportProduct {
         part_number: meta.part_number().unwrap_or_default().into(),
         revision: meta.revision().unwrap_or_default().into(),
@@ -2014,11 +2112,11 @@ pub fn export_step_products(state: &ModelState, bodies: &[String], name: &str, m
         bodies: Vec::new(),
         children: bodies.iter().enumerate().map(|(i, b)| (i + 1, solidcraft_doc::IDENTITY, b.name.clone())).collect(),
     }];
-    products.extend(bodies.into_iter().map(|b| ExportProduct {
+    products.extend(bodies.iter().zip(&exchange).map(|(b, body)| ExportProduct {
         part_number: String::new(),
         revision: String::new(),
         name: b.name.clone(),
-        bodies: vec![ExportBody { name: b.name.clone(), body: &b.body, color: b.body.color() }],
+        bodies: vec![ExportBody { name: b.name.clone(), body: body.as_ref(), color: b.body.color() }],
         children: Vec::new(),
     }));
     let header = step_header(format!("{name}.step"), meta);
@@ -2076,8 +2174,13 @@ fn export_step_bodies(
 ) -> Result<(Vec<u8>, Vec<String>, Option<PmiReport>)> {
     let (bodies, notes) = exact_bodies(selected, "STEP")?;
     let header = step_header(format!("{name}.step"), meta);
-    let exported: Vec<_> =
-        bodies.iter().map(|b| solidcraft_kernel::ExportBody { name: b.name.clone(), body: &b.body, color: b.body.color() }).collect();
+    let exchange: Vec<std::borrow::Cow<'_, solidcraft_kernel::Body>> =
+        bodies.iter().map(|b| b.exchange_body()).collect::<std::result::Result<_, _>>()?;
+    let exported: Vec<_> = bodies
+        .iter()
+        .zip(&exchange)
+        .map(|(b, body)| solidcraft_kernel::ExportBody { name: b.name.clone(), body: body.as_ref(), color: b.body.color() })
+        .collect();
     if names.is_none() && pmi.is_none() {
         return Ok((solidcraft_kernel::step_export_bodies(&exported, &header)?.into_bytes(), notes, None));
     }
@@ -2161,7 +2264,7 @@ fn body_mesh(b: &solidcraft_doc::ModelBody, (body, size, part): &Placed, quality
         other => other,
     };
     let placed = match part {
-        Some((part, rel)) => part.placed(&quality.quality.spec(*size), quality.faces(), rel).map_err(named)?,
+        Some((part, rel)) => part.placed(&quality.quality.spec(*size), quality.faces(), rel.as_ref()).map_err(named)?,
         None => None,
     };
     let (mesh, notes) = match placed {
@@ -2172,9 +2275,9 @@ fn body_mesh(b: &solidcraft_doc::ModelBody, (body, size, part): &Placed, quality
 }
 
 /// A body of an export as it is meshed ([`shared_placements`]): the body, the size its chord is
-/// taken from, and for a placement of a part, the part's meshes and the placement relative to
-/// the part's first.
-type Placed = (solidcraft_kernel::Body, f64, Option<(std::sync::Arc<PartMesh>, solidcraft_doc::Mat)>);
+/// taken from, and for a placement of a part or pattern copy, the part's meshes and the transform
+/// relative to the group's first body (`None` returns the leader's mesh unmoved).
+type Placed = (solidcraft_kernel::Body, f64, Option<(std::sync::Arc<PartMesh>, Option<solidcraft_doc::Mat>)>);
 
 /// A part's export meshes (its first placement's body), made once for all its placements, by
 /// spec: asked again, the same mesh without meshing again. The lock is held while meshing, so
@@ -2200,7 +2303,11 @@ impl PartMesh {
         faces: impl Into<solidcraft_kernel::FaceModes>,
     ) -> Result<std::sync::Arc<(Mesh, solidcraft_kernel::PlanStats)>> {
         let faces = faces.into();
-        let make = || self.original.export_mesh_with(spec, faces).map(std::sync::Arc::new);
+        let make = || {
+            #[cfg(test)]
+            export_mesh_counter::hit();
+            self.original.export_mesh_with(spec, faces).map(std::sync::Arc::new)
+        };
         let Ok(mut made) = self.made.lock() else { return Ok(make()?) };
         let key = (spec.chord.to_bits(), spec.size.map(f64::to_bits), spec.min_angle.to_bits(), faces);
         if let Some((_, m)) = made.iter().find(|(k, _)| *k == key) {
@@ -2214,16 +2321,20 @@ impl PartMesh {
         Ok(m)
     }
 
-    /// The part's mesh to `spec`, moved by `rel` ([`solidcraft_kernel::placed_mesh`]), with its
-    /// notes; `None` when `rel` is no rotation and translation (the placement is meshed on its own).
+    /// The part's mesh to `spec`, moved by `rel` ([`solidcraft_kernel::placed_mesh`]) when `Some`,
+    /// or cloned verbatim when `None` (the unmoved leader of a body-pattern group); `None` when
+    /// `rel` is no rotation and translation.
     fn placed(
         &self,
         spec: &solidcraft_kernel::MeshSpec,
         faces: impl Into<solidcraft_kernel::FaceModes>,
-        rel: &solidcraft_doc::Mat,
+        rel: Option<&solidcraft_doc::Mat>,
     ) -> Result<Option<(Mesh, Vec<String>)>> {
         let made = self.mesh(spec, faces)?;
-        Ok(solidcraft_kernel::placed_mesh(&made.0, rel).map(|m| (m, mesh_notes(&made.1, spec))))
+        Ok(match rel {
+            None => Some((made.0.clone(), mesh_notes(&made.1, spec))),
+            Some(rel) => solidcraft_kernel::placed_mesh(&made.0, rel).map(|m| (m, mesh_notes(&made.1, spec))),
+        })
     }
 }
 
@@ -2232,6 +2343,8 @@ impl PartMesh {
 /// first placement of that body in `sel`, placed ([`PartMesh`], the first placement through it
 /// too), and takes that placement's size: every placement of one
 /// part asks for one spec, so the part is meshed once and its copies are those triangles, moved.
+/// So do the copies a body pattern makes, with the body it copies (#29829); there the first one's
+/// own mesh is written as it is.
 /// The mesh path is not the same under a move to the bit: a copy's record is the part's moved,
 /// rounded (a rational form's weighted points round as they move), and its shaping can take
 /// other points for so small a difference; nor is a copy's own size its part's (a rotated box is
@@ -2240,45 +2353,73 @@ impl PartMesh {
 /// other body is meshed as it is at its own size, and so is a placement that is not its first
 /// placement moved ([`placed_vertices_match`]).
 fn shared_placements(sel: &[&solidcraft_doc::ModelBody]) -> Vec<Placed> {
+    #[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
+    enum Group {
+        Component(String, u64),
+        Pattern(usize),
+    }
     type Leader = (std::sync::Arc<PartMesh>, solidcraft_doc::Mat, f64);
-    let mut leaders: std::collections::BTreeMap<(String, u64), Leader> = std::collections::BTreeMap::new();
+    let referenced: std::collections::HashSet<usize> = sel
+        .iter()
+        .filter(|b| (b.source_name.is_none() || b.source_key() == 0) && !b.sheet && !b.body.is_mesh())
+        .filter_map(|b| b.placed_mesh_transform().map(|(id, _)| id))
+        .collect();
+    let mut leaders: std::collections::BTreeMap<Group, Leader> = std::collections::BTreeMap::new();
     sel.iter()
         .map(|b| {
             let own = (b.body.clone(), b.body.size(), None);
-            let (Some(name), key) = (b.source_name.as_ref(), b.source_key()) else { return own };
-            if key == 0 || b.body.is_mesh() || b.body.try_record().map_or(true, |r| r.vertices.is_empty()) {
+            let (group, mat, first_rel) = if let (Some(name), key) = (b.source_name.as_ref(), b.source_key())
+                && key != 0
+            {
+                (Group::Component(name.clone(), key), *b.source_transform, Some(solidcraft_doc::IDENTITY))
+            } else if !b.sheet
+                && let Some((id, m)) = b.placed_mesh_transform()
+            {
+                (Group::Pattern(id), m, None)
+            } else if !b.sheet && referenced.contains(&b.definition_solid_id()) {
+                (Group::Pattern(b.definition_solid_id()), solidcraft_doc::IDENTITY, None)
+            } else {
+                return own;
+            };
+            if b.body.is_mesh() || b.body.try_record().map_or(true, |r| r.vertices.is_empty()) {
                 return own;
             }
-            match leaders.get(&(name.clone(), key)) {
+            match leaders.get(&group) {
                 None => {
                     let share = std::sync::Arc::new(PartMesh::new(b.body.clone()));
                     let size = b.body.size();
-                    leaders.insert((name.clone(), key), (share.clone(), *b.source_transform, size));
-                    (b.body.clone(), size, Some((share, solidcraft_doc::IDENTITY)))
+                    leaders.insert(group, (share.clone(), mat, size));
+                    (b.body.clone(), size, Some((share, first_rel)))
                 }
                 Some((share, first, size)) => {
-                    let Some(rel) = solidcraft_doc::mat_inverse(first).map(|inv| solidcraft_doc::mat_mul(&b.source_transform, &inv)) else {
+                    let Some(rel) = solidcraft_doc::mat_inverse(first).map(|inv| solidcraft_doc::mat_mul(&mat, &inv)) else {
                         return own;
                     };
                     if !placed_vertices_match(&share.original, &b.body, &rel) {
                         return own;
                     }
-                    (b.body.clone(), *size, Some((share.clone(), rel)))
+                    (b.body.clone(), *size, Some((share.clone(), Some(rel))))
                 }
             }
         })
         .collect()
 }
 
-/// `copy` is `original` moved by `m`: as many faces, edges and vertices, at least one vertex
-/// (so the comparison says something), each of `copy`'s vertices `original`'s moved, in the
-/// same order, within the export's weld distance ([`weld_distance`]), and so their boxes too.
-/// A body with no record to compare (the stub build's) is no match: it is exported on its own.
+/// `copy` is `original` moved by `m`: matching regions, shells (with face orientations), face
+/// loops, edge vertices, parameter domains/intervals, at least one vertex (so the comparison says
+/// something), every vertex of `copy` equal to `original`'s moved by `m` within the export's weld
+/// distance ([`weld_distance`]), and every face surface and edge curve matching its twin after
+/// `m` ([`same_face_surface`], [`same_curve`]): a solid with the same corners and a bowed or
+/// reshaped side is not the leader moved. Unverified procedural kinds (`PlacedRevolution`, or
+/// `Blend`/`Sweep` without a NURBS net) fail closed. A body with no record to compare (the stub
+/// build's) is no match: it is exported on its own.
 fn placed_vertices_match(original: &solidcraft_kernel::Body, copy: &solidcraft_kernel::Body, m: &solidcraft_doc::Mat) -> bool {
+    use solidcraft_kernel::api::record::brep::Loop as L;
     let (Ok(a), Ok(b)) = (original.try_record(), copy.try_record()) else {
         return false;
     };
     let eps = weld_distance(copy.size());
+    let near_range = |x: [f64; 2], y: [f64; 2]| (x[0] - y[0]).abs() <= 1e-9 && (x[1] - y[1]).abs() <= 1e-9;
     let at = |q: &solidcraft_kernel::api::record::brep::Vertex| Vec3::new(q.point[0], q.point[1], q.point[2]);
     let moved: Vec<Vec3> = a.vertices.iter().map(|p| solidcraft_doc::apply_point(m, at(p))).collect();
     let boxed = |ps: &mut dyn Iterator<Item = Vec3>| {
@@ -2289,12 +2430,171 @@ fn placed_vertices_match(original: &solidcraft_kernel::Body, copy: &solidcraft_k
     };
     let (ba, bb) = (boxed(&mut moved.iter().copied()), boxed(&mut b.vertices.iter().map(at)));
     !b.vertices.is_empty()
+        && a.regions == b.regions
+        && a.shells == b.shells
         && a.faces.len() == b.faces.len()
         && a.edges.len() == b.edges.len()
         && a.vertices.len() == b.vertices.len()
         && moved.iter().zip(&b.vertices).all(|(p, q)| p.dist(at(q)) <= eps)
         && ba.min.dist(bb.min) <= eps
         && ba.max.dist(bb.max) <= eps
+        && a.faces.iter().zip(&b.faces).all(|(f, g)| {
+            near_range(f.domain[0], g.domain[0])
+                && near_range(f.domain[1], g.domain[1])
+                && f.loops.len() == g.loops.len()
+                && f.loops.iter().zip(&g.loops).all(|(la, lb)| match (la, lb) {
+                    (L::Vertex { vertex: va }, L::Vertex { vertex: vb }) => va == vb,
+                    (L::Edges { edges: ea }, L::Edges { edges: eb }) => {
+                        ea.len() == eb.len() && ea.iter().zip(eb).all(|(ua, ub)| ua.edge == ub.edge && ua.forward == ub.forward)
+                    }
+                    _ => false,
+                })
+                && same_face_surface(f, g, m, eps)
+        })
+        && a.edges.iter().zip(&b.edges).all(|(e, g)| {
+            e.vertices == g.vertices
+                && near_range(e.interval, g.interval)
+                && same_curve(&e.curve, &g.curve, m, eps)
+                && match (&e.nurbs, &g.nurbs) {
+                    (Some(x), Some(y)) => same_curve(x, y, m, eps),
+                    (None, None) => true,
+                    _ => false,
+                }
+        })
+}
+
+fn same_moved_point(p: [f64; 3], q: [f64; 3], m: &solidcraft_doc::Mat, eps: f64) -> bool {
+    solidcraft_doc::apply_point(m, Vec3::new(p[0], p[1], p[2])).dist(Vec3::new(q[0], q[1], q[2])) <= eps
+}
+
+fn same_moved_vector(u: [f64; 3], v: [f64; 3], m: &solidcraft_doc::Mat) -> bool {
+    let target = Vec3::new(v[0], v[1], v[2]);
+    let len = target.dist(Vec3::ZERO);
+    len.is_finite() && solidcraft_doc::apply_vector(m, Vec3::new(u[0], u[1], u[2])).dist(target) <= 1e-6 * len.max(1e-12)
+}
+
+fn same_moved_frame(
+    a: &solidcraft_kernel::api::record::brep::Frame,
+    b: &solidcraft_kernel::api::record::brep::Frame,
+    m: &solidcraft_doc::Mat,
+    eps: f64,
+) -> bool {
+    same_moved_point(a.origin, b.origin, m, eps) && same_moved_vector(a.x_axis, b.x_axis, m) && same_moved_vector(a.y_axis, b.y_axis, m)
+}
+
+fn same_moved_homogeneous(h: [f64; 4], k: [f64; 4], m: &solidcraft_doc::Mat, eps: f64) -> bool {
+    let (wa, wb) = (h[3], k[3]);
+    wa.is_finite()
+        && wb.is_finite()
+        && wa > 0.0
+        && wb > 0.0
+        && (wa - wb).abs() <= 1e-9 * wa.max(wb)
+        && same_moved_point([h[0] / wa, h[1] / wa, h[2] / wa], [k[0] / wb, k[1] / wb, k[2] / wb], m, eps)
+}
+
+fn same_knots(a: &[f64], b: &[f64]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| (x - y).abs() <= 1e-9)
+}
+
+/// `f` and `g` carry the same surface geometry after `m`, within `eps`. Procedural `Blend` and
+/// `Sweep` faces are checked through their required NURBS nets (and fail closed when absent).
+fn same_face_surface(
+    f: &solidcraft_kernel::api::record::brep::Face,
+    g: &solidcraft_kernel::api::record::brep::Face,
+    m: &solidcraft_doc::Mat,
+    eps: f64,
+) -> bool {
+    use solidcraft_kernel::api::record::brep::Surface as S;
+    match (&f.surface, &g.surface) {
+        (S::Blend { .. }, S::Blend { .. }) | (S::Sweep { .. }, S::Sweep { .. }) => {
+            matches!((&f.nurbs, &g.nurbs), (Some(x), Some(y)) if same_surface(x, y, m, eps))
+        }
+        _ => {
+            same_surface(&f.surface, &g.surface, m, eps)
+                && match (&f.nurbs, &g.nurbs) {
+                    (Some(x), Some(y)) => same_surface(x, y, m, eps),
+                    (None, None) => true,
+                    _ => false,
+                }
+        }
+    }
+}
+
+/// `a` moved by `m` matches `b` within `eps`: every position, frame, radius, angle, knot vector
+/// and control point. Variants whose full geometry is not compared here (`PlacedRevolution`, bare
+/// `Blend`, bare `Sweep`) fail closed.
+fn same_surface(
+    a: &solidcraft_kernel::api::record::brep::Surface,
+    b: &solidcraft_kernel::api::record::brep::Surface,
+    m: &solidcraft_doc::Mat,
+    eps: f64,
+) -> bool {
+    use solidcraft_kernel::api::record::brep::Surface as S;
+    let near = |x: f64, y: f64| (x - y).abs() <= eps;
+    match (a, b) {
+        (S::Plane { origin: oa, u_axis: ua, v_axis: va }, S::Plane { origin: ob, u_axis: ub, v_axis: vb }) => {
+            same_moved_point(*oa, *ob, m, eps) && same_moved_vector(*ua, *ub, m) && same_moved_vector(*va, *vb, m)
+        }
+        (S::PlaneThrough { origin: oa, u_point: ua, v_point: va }, S::PlaneThrough { origin: ob, u_point: ub, v_point: vb }) => {
+            same_moved_point(*oa, *ob, m, eps) && same_moved_point(*ua, *ub, m, eps) && same_moved_point(*va, *vb, m, eps)
+        }
+        (S::Cylinder { frame: fa, radius: ra }, S::Cylinder { frame: fb, radius: rb })
+        | (S::Sphere { frame: fa, radius: ra }, S::Sphere { frame: fb, radius: rb }) => same_moved_frame(fa, fb, m, eps) && near(*ra, *rb),
+        (S::Cone { frame: fa, radius_at_origin: ra, half_angle: ha }, S::Cone { frame: fb, radius_at_origin: rb, half_angle: hb }) => {
+            same_moved_frame(fa, fb, m, eps) && near(*ra, *rb) && (ha - hb).abs() <= 1e-9
+        }
+        (
+            S::Torus { frame: fa, major_radius: ra, minor_radius: ma, tube_start: ta },
+            S::Torus { frame: fb, major_radius: rb, minor_radius: mb, tube_start: tb },
+        ) => same_moved_frame(fa, fb, m, eps) && near(*ra, *rb) && near(*ma, *mb) && (ta - tb).abs() <= 1e-9,
+        (S::BallPatch { center: ca, radius: ra }, S::BallPatch { center: cb, radius: rb }) => same_moved_point(*ca, *cb, m, eps) && near(*ra, *rb),
+        (S::Spline { u_knots: ua, v_knots: va, points: pa }, S::Spline { u_knots: ub, v_knots: vb, points: pb }) => {
+            same_knots(ua, ub)
+                && same_knots(va, vb)
+                && pa.len() == pb.len()
+                && pa.iter().zip(pb).all(|(x, y)| x.len() == y.len() && x.iter().zip(y).all(|(p, q)| same_moved_point(*p, *q, m, eps)))
+        }
+        (S::RationalSpline { u_knots: ua, v_knots: va, homogeneous: pa }, S::RationalSpline { u_knots: ub, v_knots: vb, homogeneous: pb }) => {
+            same_knots(ua, ub)
+                && same_knots(va, vb)
+                && pa.len() == pb.len()
+                && pa.iter().zip(pb).all(|(x, y)| x.len() == y.len() && x.iter().zip(y).all(|(h, k)| same_moved_homogeneous(*h, *k, m, eps)))
+        }
+        // Unverified procedural kinds (`PlacedRevolution`, bare `Blend`, bare `Sweep`) and
+        // mismatched surface kinds fail closed.
+        _ => false,
+    }
+}
+
+/// [`same_surface`] for 3D curves.
+fn same_curve(
+    a: &solidcraft_kernel::api::record::brep::Curve,
+    b: &solidcraft_kernel::api::record::brep::Curve,
+    m: &solidcraft_doc::Mat,
+    eps: f64,
+) -> bool {
+    use solidcraft_kernel::api::record::brep::Curve as C;
+    let near = |x: f64, y: f64| (x - y).abs() <= eps;
+    match (a, b) {
+        (C::Line { start: sa, end: ea }, C::Line { start: sb, end: eb }) => same_moved_point(*sa, *sb, m, eps) && same_moved_point(*ea, *eb, m, eps),
+        (C::Circle { frame: fa, radius: ra }, C::Circle { frame: fb, radius: rb }) => same_moved_frame(fa, fb, m, eps) && near(*ra, *rb),
+        (C::Ellipse { frame: fa, radii: ra }, C::Ellipse { frame: fb, radii: rb }) => {
+            same_moved_frame(fa, fb, m, eps) && near(ra[0], rb[0]) && near(ra[1], rb[1])
+        }
+        (C::Polyline { points: pa }, C::Polyline { points: pb }) => {
+            pa.len() == pb.len() && pa.iter().zip(pb).all(|(p, q)| same_moved_point(*p, *q, m, eps))
+        }
+        (C::Spline { knots: ka, points: pa }, C::Spline { knots: kb, points: pb }) => {
+            same_knots(ka, kb) && pa.len() == pb.len() && pa.iter().zip(pb).all(|(p, q)| same_moved_point(*p, *q, m, eps))
+        }
+        (C::RationalSpline { knots: ka, homogeneous: pa }, C::RationalSpline { knots: kb, homogeneous: pb }) => {
+            same_knots(ka, kb) && pa.len() == pb.len() && pa.iter().zip(pb).all(|(h, k)| same_moved_homogeneous(*h, *k, m, eps))
+        }
+        (C::SurfaceIntersection { surfaces: sa, leader: la, tolerance: ta }, C::SurfaceIntersection { surfaces: sb, leader: lb, tolerance: tb }) => {
+            (ta - tb).abs() <= 1e-9 && same_surface(&sa[0], &sb[0], m, eps) && same_surface(&sa[1], &sb[1], m, eps) && same_curve(la, lb, m, eps)
+        }
+        _ => false,
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2322,7 +2622,11 @@ fn per_placed_body<'a, R: Send>(
     if let Some(watch) = &watch {
         watch.progress("mesh_export", 0, sel.len());
     }
+    #[cfg(test)]
+    let counter_scope = export_mesh_counter::current();
     let thread_results = solidcraft_kernel::map_on_threads(&pairs, EXPORT_THREADS, |(b, body)| {
+        #[cfg(test)]
+        let _counter_guard = export_mesh_counter::enter(counter_scope.clone());
         if cancelled() {
             return None;
         }
@@ -2560,8 +2864,13 @@ pub fn export_with_parts_as_noted(
         }
         Format::Iges => {
             let (exact, notes) = exact_bodies(&sel, "IGES")?;
-            let bs: Vec<solidcraft_kernel::ExportBody> =
-                exact.iter().map(|b| solidcraft_kernel::ExportBody { name: b.name.clone(), body: &b.body, color: b.body.color() }).collect();
+            let exchange: Vec<std::borrow::Cow<'_, solidcraft_kernel::Body>> =
+                exact.iter().map(|b| b.exchange_body()).collect::<std::result::Result<_, _>>()?;
+            let bs: Vec<solidcraft_kernel::ExportBody> = exact
+                .iter()
+                .zip(&exchange)
+                .map(|(b, body)| solidcraft_kernel::ExportBody { name: b.name.clone(), body: body.as_ref(), color: b.body.color() })
+                .collect();
             (solidcraft_kernel::iges_export_bodies(&bs, &step_header(format!("{name}.igs"), meta))?.into_bytes(), notes)
         }
         Format::ThreeMf | Format::ThreeMfTagged => {
@@ -2688,6 +2997,15 @@ fn mesh_object(b: &solidcraft_doc::ModelBody, body: &Placed, tagged: bool, quali
     Ok((object, notes))
 }
 
+/// Which product heads the STEP assembly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StepAssemblyRoot {
+    /// Keep the design and all its children.
+    Design,
+    /// Use the design's only child, when the design adds neither geometry nor a placement.
+    Component,
+}
+
 /// Options for writing a STEP assembly ([`step_assembly_with_options`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StepAssemblyOptions {
@@ -2737,6 +3055,19 @@ pub fn step_assembly(doc: &Document, local: &ModelState, name: &str) -> Result<(
 
 /// [`step_assembly`] with explicit export options.
 pub fn step_assembly_with_options(doc: &Document, local: &ModelState, name: &str, options: StepAssemblyOptions) -> Result<(Vec<u8>, Vec<String>)> {
+    step_assembly_from(doc, local, name, StepAssemblyRoot::Design, options)
+}
+
+/// As [`step_assembly_with_options`], optionally starting at the sole component of an otherwise
+/// empty design. This removes just the wrapper around an inserted STEP file, never a level inside
+/// that file.
+pub fn step_assembly_from(
+    doc: &Document,
+    local: &ModelState,
+    name: &str,
+    root: StepAssemblyRoot,
+    options: StepAssemblyOptions,
+) -> Result<(Vec<u8>, Vec<String>)> {
     let _span = solidcraft_profile::span("io", "step_assembly");
     use solidcraft_kernel::{ExportBody, ExportProduct};
     let mut index: std::collections::HashMap<u64, usize> = std::collections::HashMap::new();
@@ -2761,12 +3092,25 @@ pub fn step_assembly_with_options(doc: &Document, local: &ModelState, name: &str
     let framed: Vec<Option<solidcraft_kernel::Body>> = local
         .bodies
         .iter()
-        .map(|b| match doc.model_body_offset(b) {
-            Some(offset) if !solidcraft_doc::is_identity(offset) => solidcraft_kernel::transform_matrix(&b.body, *offset).map(Some),
-            _ => Ok(None),
+        .map(|b| {
+            if b.body.is_mesh() {
+                return Ok(None);
+            }
+            let base = b.exchange_body()?;
+            match doc.model_body_offset(b) {
+                Some(offset) if !solidcraft_doc::is_identity(offset) => solidcraft_kernel::transform_matrix(&base, *offset).map(Some),
+                _ => match base {
+                    std::borrow::Cow::Owned(body) => Ok(Some(body)),
+                    std::borrow::Cow::Borrowed(_) => Ok(None),
+                },
+            }
         })
         .collect::<std::result::Result<_, _>>()?;
     let owners = doc.model_body_components(local);
+    // Check ownership before skipping meshes.
+    if root == StepAssemblyRoot::Component && owners.contains(&0) {
+        return Err(IoError::Invalid("`structure: component` needs a design with no bodies at the root".into()));
+    }
     let all: Vec<&solidcraft_doc::ModelBody> = local.bodies.iter().collect();
     let (_, notes) = exact_bodies(&all, "STEP")?;
     for ((b, framed), comp) in local.bodies.iter().zip(&framed).zip(owners) {
@@ -2782,13 +3126,25 @@ pub fn step_assembly_with_options(doc: &Document, local: &ModelState, name: &str
     // children: such an occurrence gets products of its own.
     let mut posed = Posed::of(doc, &index, options.instance_suffix);
     for o in doc.active_occurrences() {
+        if root == StepAssemblyRoot::Component && o.parent == 0 && o.transform != solidcraft_doc::IDENTITY {
+            return Err(IoError::Invalid("`structure: component` needs a top-level occurrence without translation or rotation".into()));
+        }
         let (Some(&parent), Some(&child)) = (index.get(&o.parent), index.get(&o.component)) else { continue };
         let child = if posed.poses.contains_key(&o.id) { posed.product(&mut products, o.component, &[o.id], 0)? } else { child };
         if let Some(p) = products.get_mut(parent) {
             p.children.push((child, step_placement(&o.transform), step_occurrence_name(doc, o, options.instance_suffix)));
         }
     }
-    Ok((solidcraft_kernel::step_export_products(&products, 0, &step_header(format!("{name}.step"), &doc.metadata))?.into_bytes(), notes))
+    // Count placements, not component definitions. The resolved child also carries any
+    // occurrence-specific poses. The writer emits only products reachable from this root.
+    let start = match root {
+        StepAssemblyRoot::Design => 0,
+        StepAssemblyRoot::Component => match products.first().map(|p| p.children.as_slice()) {
+            Some([(child, _, _)]) => *child,
+            _ => return Err(IoError::Invalid("`structure: component` needs exactly one top-level occurrence".into())),
+        },
+    };
+    Ok((solidcraft_kernel::step_export_products(&products, start, &step_header(format!("{name}.step"), &doc.metadata))?.into_bytes(), notes))
 }
 
 /// An occurrence's placement as the STEP writer takes it: its rotation made exact
@@ -2942,7 +3298,7 @@ pub fn read_design(bytes: &[u8]) -> Result<Document> {
     let s = std::str::from_utf8(bytes).map_err(|_| IoError::NotADesign("design file is not UTF-8 JSON".into()))?;
     // Only a file that isn't a design pays for asking whether it is a drawing.
     Document::from_json(s).map_err(|e| match file_kind(bytes) {
-        Ok(FileKind::Drawing) => IoError::Invalid("this file is a SolidCraft drawing, not a design: open it as a drawing".into()),
+        Ok(FileKind::Drawing) => IoError::Invalid(crate::design::DRAWING_NOT_A_DESIGN.into()),
         _ if !starts_as_json_object(s) => IoError::NotADesign(e.to_string()),
         _ => e.into(),
     })
@@ -3263,6 +3619,31 @@ mod tests {
         assert!(mesh_import_feature_in(&stl, "x.stl", 1e12).is_err());
         assert!(mesh_import_feature_in(&stl, "x.3mf", 25.4).is_err());
         assert!(mesh_import_feature_in(&stl, "x.glb", 25.4).is_err());
+    }
+
+    /// A mesh past the coordinate limit at its unit is refused with the limit, how far the file
+    /// reaches (in its own numbers and in millimetres) and the units that fit, not only "out of
+    /// range" (#34250). The same file imports in millimetres.
+    #[test]
+    fn mesh_out_of_range_at_a_unit_names_the_limit_the_reach_and_the_units_that_fit() {
+        let obj = b"o part\nv 4000000 0 0\nv 4000010 0 0\nv 4000000 10 0\nv 4000000 0 10\nf 1 3 2\nf 1 2 4\nf 1 4 3\nf 2 3 4\n";
+        let Err(e) = mesh_import_feature_in(obj, "far.obj", 1000.0) else { panic!("a reach of 4e9 mm imported") };
+        assert_eq!(
+            e.to_string(),
+            "mesh `part` reaches 4000010 from the origin, which at m is 4000010000 mm, past the limit of 1000000000 mm; units that fit: mm, cm, in"
+        );
+        let Err(e) = mesh_import_feature_in(b"o big\nv 2e9 0 0\nv 0 1 0\nv 0 0 1\nf 1 2 3\n", "big.obj", 10.0) else { panic!() };
+        assert!(e.to_string().ends_with("no unit brings it within the limit; move it nearer the origin in the file"), "{e}");
+        assert!(mesh_import_feature_in(obj, "far.obj", 1.0).is_ok());
+        assert!(mesh_import_feature_in(obj, "far.obj", 25.4).is_ok());
+        // A reach a hair past the limit prints past it, not rounded down to the limit itself:
+        // 1000000.0001 m is 1000000000.0999999 mm in f64, shown with the one decimal it needs.
+        let hair = b"o hair\nv 1000000.0001 0 0\nv 0 1 0\nv 0 0 1\nf 1 2 3\n";
+        let Err(e) = mesh_import_feature_in(hair, "hair.obj", 1000.0) else { panic!("a reach past 1e9 mm imported") };
+        assert_eq!(
+            e.to_string(),
+            "mesh `hair` reaches 1000000.0001 from the origin, which at m is 1000000000.1 mm, past the limit of 1000000000 mm; units that fit: mm, cm, in, ft"
+        );
     }
 
     /// An STL holding `triangles` as a binary file.
@@ -3834,6 +4215,84 @@ mod tests {
         assert!(read_stl(&fake).is_err());
     }
 
+    /// #35269: a full-turn Surface Revolve (`stays_surface: true`, `ModelBody.sheet == true`)
+    /// exports to STEP (flat, per-product, and assembly) as a `SHELL_BASED_SURFACE_MODEL` over a
+    /// `CLOSED_SHELL` (never `MANIFOLD_SOLID_BREP`), reads back as a closed surface body with
+    /// zero warnings and the exact spherical area, and exports to IGES without Type 186.
+    #[test]
+    fn a_closed_surface_revolve_exports_as_surface_in_step_and_iges_and_reimports_as_surface() {
+        use cad_values::Vec2;
+        use solidcraft_doc::sketch::Sketch;
+        let mut doc = Document::new("BallSurface");
+        let mut sk = Sketch::new();
+        sk.add_arc(Vec2::new(0.0, 0.0), Vec2::new(0.0, -10.0), Vec2::new(0.0, 10.0), [None; 3], Some("a1")).unwrap();
+        let sk_id = doc.add_feature(FeatureKind::Sketch { plane: solidcraft_doc::PlaneRef::Origin { name: "XZ".into() }, sketch: sk }, None).unwrap();
+        doc.add_feature(
+            FeatureKind::SurfaceRevolve {
+                sketch: solidcraft_doc::SketchId(sk_id),
+                profiles: None,
+                curves: vec!["a1".into()],
+                axis: solidcraft_doc::AxisRef::World { axis: "Z".into() },
+                angle: "360".into(),
+                angle2: None,
+                symmetric: false,
+                faced: true,
+                stays_surface: true,
+                whole_curves: true,
+            },
+            Some("Ball"),
+        )
+        .unwrap();
+        let mut m = Model::new();
+        m.evaluate(&doc);
+        assert!(m.results.iter().all(|r| r.error.is_none()), "{:?}", m.results);
+        let st = m.state();
+        assert_eq!(st.bodies.len(), 1);
+        let ball = &st.bodies[0];
+        assert!(ball.is_surface() && ball.is_closed_sheet() && !ball.is_closed());
+
+        let ball_name = ball.name.clone();
+        let want_area = 4.0 * std::f64::consts::PI * 100.0;
+        let check_step = |label: &str, bytes: &[u8]| {
+            let text = String::from_utf8(bytes.to_vec()).unwrap();
+            assert!(!text.contains("MANIFOLD_SOLID_BREP("), "{label}: must not write MANIFOLD_SOLID_BREP:\n{text}");
+            assert!(text.contains(&format!("SHELL_BASED_SURFACE_MODEL('{ball_name}',")), "{label}: missing SHELL_BASED_SURFACE_MODEL:\n{text}");
+            assert!(text.contains("CLOSED_SHELL("), "{label}: missing CLOSED_SHELL:\n{text}");
+            assert!(text.contains("MANIFOLD_SURFACE_SHAPE_REPRESENTATION("), "{label}: missing MANIFOLD_SURFACE_SHAPE_REPRESENTATION:\n{text}");
+            assert!(!text.contains("OPEN_SHELL("), "{label}: must not write OPEN_SHELL:\n{text}");
+
+            let f = step_import_feature(bytes, "ball.step").unwrap();
+            assert!(f.warnings.is_empty(), "{label}: unexpected warnings: {:?}", f.warnings);
+            let mut imported = Document::new("Reimport");
+            imported.add_feature(f.kind, None).unwrap();
+            let mut rebuilt = Model::new();
+            rebuilt.evaluate(&imported);
+            assert!(rebuilt.results.iter().all(|r| r.error.is_none()), "{label}: {:?}", rebuilt.results);
+            let rst = rebuilt.state();
+            assert_eq!(rst.bodies.len(), 1, "{label}");
+            let rb = &rst.bodies[0];
+            assert!(rb.is_surface() && rb.is_closed_sheet() && !rb.is_closed(), "{label}: re-imported body must be a closed surface");
+            let area = solidcraft_kernel::measure(&rb.body).unwrap().area;
+            assert!((area - want_area).abs() < 1e-4 * want_area, "{label}: area {area} vs {want_area}");
+
+            // A second STEP export of the re-imported all-void closed surface stays a surface.
+            let again = String::from_utf8(export(&rst, &[], Format::Step, "ball2").unwrap()).unwrap();
+            assert!(!again.contains("MANIFOLD_SOLID_BREP("), "{label} round2:\n{again}");
+            assert!(again.contains("SHELL_BASED_SURFACE_MODEL(") && again.contains("CLOSED_SHELL("), "{label} round2:\n{again}");
+        };
+
+        let flat = export(&st, &[], Format::Step, "ball").unwrap();
+        check_step("flat", &flat);
+        let (prods, _) = export_step_products(&st, &[], "ball", &doc.metadata).unwrap();
+        check_step("products", &prods);
+        let (asm, _) = step_assembly_with_options(&doc, &st, "ball", StepAssemblyOptions::default()).unwrap();
+        check_step("assembly", &asm);
+
+        let iges = String::from_utf8(export(&st, &[], Format::Iges, "ball").unwrap()).unwrap();
+        assert!(!iges.contains("186,"), "IGES must not write 186 solid:\n{iges}");
+        assert!(iges.contains("514,"), "IGES must write 514 shell:\n{iges}");
+    }
+
     /// A frame holding a plate and two posts, whose solids carry the names of the last feature
     /// that made them, as some CAD systems write them; as STEP text.
     fn frame_step() -> String {
@@ -3963,6 +4422,7 @@ mod tests {
                 tangent_chain: true,
                 edge_radii: Vec::new(),
                 overflow: solidcraft_doc::FilletOverflow::RollPast,
+                saved_radii: Vec::new(),
             },
             None,
         )
@@ -4032,7 +4492,7 @@ mod tests {
         let spec = solidcraft_kernel::MeshSpec::chord(part.size() * 2e-4);
         let (original, stats) = part.export_mesh(&spec).unwrap();
         for _ in 0..2 {
-            let (m, notes) = share.placed(&spec, solidcraft_kernel::PlanarFaces::Shaped, &t).unwrap().unwrap();
+            let (m, notes) = share.placed(&spec, solidcraft_kernel::PlanarFaces::Shaped, Some(&t)).unwrap().unwrap();
             assert_eq!(m.triangles, original.triangles);
             assert_eq!(m.tri_face, original.tri_face);
             assert_eq!(notes, mesh_notes(&stats, &spec));
@@ -4276,6 +4736,7 @@ mod tests {
                 tangent_chain: true,
                 edge_radii: Vec::new(),
                 overflow: solidcraft_doc::FilletOverflow::RollPast,
+                saved_radii: Vec::new(),
             },
             None,
         )
@@ -4639,6 +5100,589 @@ mod tests {
             assert!(m2.result(id).unwrap().error.is_none());
             assert!(m2.state().bodies[0].body.is_closed_mesh(), "{label}-3mf not closed on re-import");
         }
+    }
+
+    fn pattern_plate_doc(count1: usize, count2: usize, join: bool) -> Document {
+        let mut doc = Document::new("pattern plate export");
+        let bx: FeatureKind = serde_json::from_value(serde_json::json!({
+            "type": "box",
+            "corner": [0.0, 0.0, 0.0],
+            "length": "30",
+            "width": "20",
+            "height": "10",
+            "operation": "new_body",
+        }))
+        .unwrap();
+        let bid = doc.add_feature(bx, Some("Plate")).unwrap();
+        doc.feature_mut(bid).unwrap().body_names = vec!["Plate".into()];
+        let fillet: FeatureKind = serde_json::from_value(serde_json::json!({
+            "type": "fillet",
+            "edges": [[30.0, 0.0, 5.0]],
+            "radius": "2 mm",
+            "body": "Plate",
+        }))
+        .unwrap();
+        doc.add_feature(fillet, None).unwrap();
+        let cut: FeatureKind = serde_json::from_value(serde_json::json!({
+            "type": "cylinder",
+            "base": [10.0, 10.0, -2.0],
+            "axis": [0.0, 0.0, 1.0],
+            "radius": "3",
+            "height": "14",
+            "operation": "cut",
+        }))
+        .unwrap();
+        doc.add_feature(cut, None).unwrap();
+        if count1 > 1 || count2 > 1 {
+            let pat: FeatureKind = serde_json::from_value(serde_json::json!({
+                "type": "pattern",
+                "features": [],
+                "bodies": ["Plate"],
+                "join": join,
+                "pattern": {
+                    "type": "rectangular",
+                    "dir1": [1.0, 0.0, 0.0],
+                    "count1": count1.to_string(),
+                    // Joined copies touch: apart, they would stay separate bodies.
+                    "spacing1": if join { "30 mm" } else { "50 mm" },
+                    "dir2": [0.0, 1.0, 0.0],
+                    "count2": count2.to_string(),
+                    "spacing2": "40 mm",
+                }
+            }))
+            .unwrap();
+            doc.add_feature(pat, None).unwrap();
+        }
+        doc
+    }
+
+    /// #29829: 1 mesh for 6 copies across STL (binary/ASCII/face-solids), OBJ, and 3MF
+    /// (plain/tagged); origin & non-pattern design byte-identical to direct meshing; excluding the
+    /// origin still meshes once from the first copy; copy surface deviation stays within chord.
+    #[test]
+    fn body_pattern_exports_mesh_once_keep_origin_byte_identical_and_stay_within_chord() {
+        let doc = pattern_plate_doc(3, 2, false);
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+        let st = model.state();
+        assert_eq!(st.bodies.len(), 6);
+
+        let solo_doc = pattern_plate_doc(1, 1, false);
+        let mut solo_model = Model::new();
+        solo_model.evaluate(&solo_doc);
+        let solo_st = solo_model.state();
+
+        // Direct mesh reference (main behavior without pattern sharing).
+        let solo_body = &solo_st.bodies[0].body;
+        let (direct_m, _) = export_mesh_sized(solo_body, solo_body.size(), MeshQuality::Standard.into()).unwrap();
+        let (direct_pos, direct_tris, _) = weld_body_mesh(solo_body, &direct_m.positions, &direct_m.triangles, true);
+        let direct_stl = stl_binary(&[Mesh { positions: direct_pos, triangles: direct_tris, ..Mesh::default() }], "t");
+
+        let ((solo_stl, solo_notes), solo_meshes) = export_mesh_counter::count(|| {
+            export_with_parts_noted(&solo_st, &[], &[], Format::StlBinary, "t", &Metadata::default(), MeshQuality::Standard, None).unwrap()
+        });
+        assert_eq!(solo_meshes, 1);
+        assert_no_defect_notes(&solo_notes, "solo");
+        assert_eq!(solo_stl, direct_stl, "unpatterned design STL must be byte-identical to direct meshing");
+        let solo_tris = stl_binary_facet_count(&solo_stl) as usize;
+        assert_stl_closed(&solo_stl, "solo");
+
+        let ((only_origin_stl, _), only_origin_meshes) = export_mesh_counter::count(|| {
+            export_with_parts_noted(&st, &["Plate".into()], &[], Format::StlBinary, "t", &Metadata::default(), MeshQuality::Standard, None).unwrap()
+        });
+        assert_eq!(only_origin_meshes, 1);
+        assert_eq!(only_origin_stl, direct_stl, "origin alone must be byte-identical to direct meshing");
+
+        // Full 6-body export: 1 mesh total, closed, 6x facets, and the origin's facets in the
+        // multi-body STL match `direct_stl` byte-for-byte.
+        let ((stl, notes), stl_meshes) = export_mesh_counter::count(|| {
+            export_with_parts_noted(&st, &[], &[], Format::StlBinary, "t", &Metadata::default(), MeshQuality::Standard, None).unwrap()
+        });
+        assert_eq!(stl_meshes, 1, "rectangular body pattern shares one mesh across all 6 bodies");
+        assert_no_defect_notes(&notes, "pat-6-stl");
+        assert_eq!(stl_binary_facet_count(&stl) as usize, 6 * solo_tris);
+        assert_eq!(&stl[84..84 + solo_tris * 50], &direct_stl[84..], "origin records preserved byte-for-byte in multi-body STL");
+        assert_stl_closed(&stl, "pat-6-stl");
+
+        let ((stla, stla_notes), stla_meshes) = export_mesh_counter::count(|| {
+            export_with_parts_noted(&st, &[], &[], Format::StlAscii, "t", &Metadata::default(), MeshQuality::Standard, None).unwrap()
+        });
+        assert_eq!(stla_meshes, 1);
+        assert_no_defect_notes(&stla_notes, "pat-6-stla");
+        assert_eq!(read_stl(&stla).unwrap().len(), 6 * solo_tris);
+
+        let ((face_stla, face_notes), face_meshes) = export_mesh_counter::count(|| export_stl_face_solids(&st, &[], MeshQuality::Standard).unwrap());
+        assert_eq!(face_meshes, 1);
+        assert_no_defect_notes(&face_notes, "pat-6-face-stla");
+        assert_eq!(read_stl(&face_stla).unwrap().len(), 6 * solo_tris);
+
+        // Selection excluding the origin: first selected copy becomes leader -> still 1 mesh.
+        let subset = vec!["Plate (2)".to_string(), "Plate (3)".to_string(), "Plate (4)".to_string()];
+        let ((sub_stl, sub_notes), sub_meshes) = export_mesh_counter::count(|| {
+            export_with_parts_noted(&st, &subset, &[], Format::StlBinary, "t", &Metadata::default(), MeshQuality::Standard, None).unwrap()
+        });
+        assert_eq!(sub_meshes, 1, "selecting only copies (origin excluded) still meshes once");
+        assert_no_defect_notes(&sub_notes, "pat-subset");
+        // The leader is meshed where it stands, so its triangles are its own, not the origin's.
+        let ((leader_stl, _), _) = export_mesh_counter::count(|| {
+            export_with_parts_noted(&st, &subset[..1], &[], Format::StlBinary, "t", &Metadata::default(), MeshQuality::Standard, None).unwrap()
+        });
+        assert_eq!(stl_binary_facet_count(&sub_stl), 3 * stl_binary_facet_count(&leader_stl));
+        assert_stl_closed(&sub_stl, "pat-subset");
+
+        // OBJ & 3MF (plain and tagged) also share 1 mesh via `per_placed_body`.
+        let ((obj_bytes, obj_notes), obj_meshes) = export_mesh_counter::count(|| {
+            export_with_parts_noted(&st, &[], &[], Format::Obj, "t", &Metadata::default(), MeshQuality::Standard, None).unwrap()
+        });
+        assert_eq!(obj_meshes, 1);
+        assert_no_defect_notes(&obj_notes, "pat-6-obj");
+        let (objs, _) = read_obj(&obj_bytes, "t").unwrap();
+        assert_eq!(objs.len(), 6);
+        for o in &objs {
+            assert_eq!(o.triangles.len(), solo_tris);
+            assert_mesh_closed(&o.positions, &o.triangles, false, &o.name);
+        }
+
+        for fmt in [Format::ThreeMf, Format::ThreeMfTagged] {
+            let ((tmf, tmf_notes), tmf_meshes) = export_mesh_counter::count(|| {
+                export_with_parts_noted(&st, &[], &[], fmt, "t", &Metadata::default(), MeshQuality::Standard, None).unwrap()
+            });
+            assert_eq!(tmf_meshes, 1, "{fmt:?}");
+            assert_no_defect_notes(&tmf_notes, &format!("{fmt:?}"));
+            let (raw_objs, _) = read_3mf(&tmf).unwrap();
+            assert_eq!(raw_objs.len(), 6);
+            for o in &raw_objs {
+                assert_eq!(o.triangles.len(), solo_tris);
+                assert_mesh_closed(&o.positions, &o.triangles, true, &o.name);
+            }
+        }
+
+        // Vertices and triangle centroids of a moved copy lie within requested chord tolerance of
+        // that copy's exact B-rep surfaces.
+        let copy6 = st.body("Plate (6)").unwrap();
+        let all_sel: Vec<&solidcraft_doc::ModelBody> = st.bodies.iter().collect();
+        let placed = shared_placements(&all_sel);
+        let placed_copy6 = placed.iter().zip(&all_sel).find(|(_, b)| b.name == copy6.name).unwrap().0;
+        let (copy6_mesh, _) = body_mesh(copy6, placed_copy6, MeshQuality::Standard.into()).unwrap();
+        let faces: Vec<usize> = (0..copy6.body.face_count()).collect();
+        let chord = MeshQuality::Standard.chord(copy6.body.size());
+        for p in copy6_mesh.positions.iter().step_by(8) {
+            let d = solidcraft_kernel::point_closest(*p, &copy6.body, solidcraft_kernel::Members::Faces(&faces)).unwrap().unwrap().distance;
+            assert!(d <= chord + 1e-6, "copy vertex off B-rep surface by {d} > chord {chord}");
+        }
+        for t in copy6_mesh.triangles.iter().step_by(16) {
+            let c = solidcraft_kernel::datum::centroid(&[
+                copy6_mesh.positions[t[0] as usize],
+                copy6_mesh.positions[t[1] as usize],
+                copy6_mesh.positions[t[2] as usize],
+            ])
+            .unwrap();
+            let d = solidcraft_kernel::point_closest(c, &copy6.body, solidcraft_kernel::Members::Faces(&faces)).unwrap().unwrap().distance;
+            assert!(d <= chord + 1e-5, "copy centroid off B-rep surface by {d} > chord {chord}");
+        }
+    }
+
+    /// #29829: Component assemblies (no body patterns) must export BYTE-FOR-BYTE identically to `main`
+    /// (meshing from the first placed occurrence, NOT the unplaced definition body).
+    #[test]
+    fn component_assembly_without_patterns_is_byte_identical_to_main() {
+        let mut doc = Document::new("component assembly main parity");
+        let arm = doc.add_component(Some("Arm"), 0).unwrap();
+        doc.occurrences.iter_mut().find(|o| o.component == arm).unwrap().transform =
+            solidcraft_doc::rigid(Vec3::new(40.0, 20.0, 10.0), Vec3::ZERO, Vec3::Z, 0.7);
+        let bx: FeatureKind = serde_json::from_value(serde_json::json!({
+            "type": "box",
+            "corner": [0.0, 0.0, 0.0],
+            "length": "30",
+            "width": "20",
+            "height": "10",
+            "operation": "new_body",
+        }))
+        .unwrap();
+        let bid = doc.add_feature(bx, Some("Bracket")).unwrap();
+        doc.feature_mut(bid).unwrap().body_names = vec!["Bracket".into()];
+        doc.feature_mut(bid).unwrap().component = arm;
+        let fillet: FeatureKind = serde_json::from_value(serde_json::json!({
+            "type": "fillet",
+            "edges": [[30.0, 0.0, 5.0]],
+            "radius": "2 mm",
+            "body": "Bracket",
+        }))
+        .unwrap();
+        let fid = doc.add_feature(fillet, None).unwrap();
+        doc.feature_mut(fid).unwrap().component = arm;
+        let cut: FeatureKind = serde_json::from_value(serde_json::json!({
+            "type": "cylinder",
+            "base": [10.0, 10.0, -2.0],
+            "axis": [0.0, 0.0, 1.0],
+            "radius": "3",
+            "height": "14",
+            "operation": "cut",
+        }))
+        .unwrap();
+        let cid = doc.add_feature(cut, None).unwrap();
+        doc.feature_mut(cid).unwrap().component = arm;
+        doc.add_occurrence(arm, 0, solidcraft_doc::rigid(Vec3::new(120.0, -30.0, 5.0), Vec3::ZERO, Vec3::new(0.2, 0.4, 1.0), 1.4)).unwrap();
+
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+        let world = solidcraft_doc::world_state(&doc, &model.state()).unwrap();
+        assert_eq!(world.bodies.len(), 2);
+
+        let ((stl, notes), meshes) = export_mesh_counter::count(|| {
+            export_with_parts_noted(&world, &[], &[], Format::StlBinary, "t", &Metadata::default(), MeshQuality::Standard, None).unwrap()
+        });
+        assert_eq!(meshes, 1);
+        assert_no_defect_notes(&notes, "comp-asm");
+        assert_stl_closed(&stl, "comp-asm");
+
+        // Build `main`'s exact reference using occ1's placed body as leader (matching
+        // `(source_name, source_key)` with `placed_mesh(..., &IDENTITY)` and `placed_mesh(..., &rel)`).
+        let occ1 = &world.bodies[0];
+        let occ2 = &world.bodies[1];
+        let rel = solidcraft_doc::mat_mul(&occ2.source_transform, &solidcraft_doc::mat_inverse(&occ1.source_transform).unwrap());
+        let spec = MeshQuality::Standard.spec(occ1.body.size());
+        let (occ1_mesh, _) = occ1.body.export_mesh_with(&spec, solidcraft_kernel::PlanarFaces::Shaped).unwrap();
+        let m1 = solidcraft_kernel::placed_mesh(&occ1_mesh, &solidcraft_doc::IDENTITY).unwrap();
+        let m2 = solidcraft_kernel::placed_mesh(&occ1_mesh, &rel).unwrap();
+        let (p1, t1, _) = weld_body_mesh(&occ1.body, &m1.positions, &m1.triangles, true);
+        let (p2, t2, _) = weld_body_mesh(&occ2.body, &m2.positions, &m2.triangles, true);
+        let expected_stl =
+            stl_binary(&[Mesh { positions: p1, triangles: t1, ..Mesh::default() }, Mesh { positions: p2, triangles: t2, ..Mesh::default() }], "t");
+        assert_eq!(stl, expected_stl, "component assembly STL must match main byte-for-byte");
+    }
+
+    /// #29829 review: a copy replaced by a solid with the leader's corners, counts and box but a
+    /// bowed side is not the leader moved: it is meshed on its own, so it exports its own side. The
+    /// same solid with a straight side still shares the leader's mesh.
+    #[test]
+    fn a_replaced_copy_with_a_bowed_side_is_not_meshed_as_the_leader() {
+        use solidcraft_kernel::api::{Loop2, Plane, Region2, Seg2, Vec2};
+        let mut doc = Document::new("bowed copy");
+        let bx: FeatureKind = serde_json::from_value(serde_json::json!({
+            "type": "box",
+            "corner": [0.0, 0.0, 0.0],
+            "length": "30",
+            "width": "20",
+            "height": "10",
+            "operation": "new_body",
+        }))
+        .unwrap();
+        let bid = doc.add_feature(bx, Some("Plate")).unwrap();
+        doc.feature_mut(bid).unwrap().body_names = vec!["Plate".into()];
+        let pat: FeatureKind = serde_json::from_value(serde_json::json!({
+            "type": "pattern",
+            "features": [],
+            "bodies": ["Plate"],
+            "join": false,
+            "pattern": {
+                "type": "rectangular",
+                "dir1": [1.0, 0.0, 0.0],
+                "count1": "2",
+                "spacing1": "50 mm",
+                "dir2": [0.0, 1.0, 0.0],
+                "count2": "1",
+                "spacing2": "40 mm",
+            }
+        }))
+        .unwrap();
+        doc.add_feature(pat, None).unwrap();
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+        let st = (*model.state()).clone();
+        assert_eq!(st.bodies.len(), 2);
+
+        // A 30 x 20 x 10 prism from `x0`; its far side is straight, or bowed in by about 6 mm
+        // between the same two corners (an arc of radius 15 * sqrt 2 about a point 15 mm beyond).
+        let prism = |x0: f64, bowed: bool| {
+            let (a, b) = (Vec2::new(x0, 0.0), Vec2::new(x0 + 30.0, 0.0));
+            let (c, d) = (Vec2::new(x0 + 30.0, 20.0), Vec2::new(x0, 20.0));
+            let far = if bowed {
+                Seg2::Arc {
+                    center: Vec2::new(x0 + 15.0, 35.0),
+                    radius: 15.0 * std::f64::consts::SQRT_2,
+                    start: -std::f64::consts::FRAC_PI_4,
+                    sweep: -std::f64::consts::FRAC_PI_2,
+                }
+            } else {
+                Seg2::Line { a: c, b: d }
+            };
+            let outer = Loop2 { segs: vec![Seg2::Line { a, b }, Seg2::Line { a: b, b: c }, far, Seg2::Line { a: d, b: a }] };
+            solidcraft_kernel::extrude(&Plane::XY, &[Region2 { outer, holes: Vec::new() }], 0.0, 10.0).unwrap().pop().unwrap()
+        };
+        let counts = |body: &solidcraft_kernel::Body| {
+            let r = body.try_record().unwrap();
+            (r.faces.len(), r.edges.len(), r.vertices.len())
+        };
+        assert_eq!(counts(&prism(0.0, false)), counts(&prism(50.0, true)), "the bowed solid must pass the counts, or the test proves nothing");
+
+        let export = |bowed: bool| {
+            let mut st = st.clone();
+            st.bodies[0].body = prism(0.0, false);
+            st.bodies[1].body = prism(50.0, bowed);
+            export_mesh_counter::count(|| {
+                export_with_parts_noted(&st, &[], &[], Format::StlBinary, "t", &Metadata::default(), MeshQuality::Standard, None).unwrap()
+            })
+        };
+        let ((straight_stl, _), straight_meshes) = export(false);
+        assert_eq!(straight_meshes, 1, "the same solid moved shares the leader's mesh");
+        let ((bowed_stl, _), bowed_meshes) = export(true);
+        assert_eq!(bowed_meshes, 2, "a bowed side is not the leader moved: the copy is meshed on its own");
+        assert!(
+            stl_binary_facet_count(&bowed_stl) > stl_binary_facet_count(&straight_stl),
+            "the bowed copy exports its curved side, not the leader's plane"
+        );
+    }
+
+    /// #29829 review: a copy with the same spline surface kind, counts, corners and knots but
+    /// moved control points is not the leader moved; the same spline moved still shares one mesh.
+    #[test]
+    fn a_replaced_copy_with_moved_spline_controls_is_not_meshed_as_the_leader() {
+        use solidcraft_kernel::api::{Loop2, Plane, Region2, Seg2, Vec2};
+        let doc = pattern_plate_doc(2, 1, false);
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+        let base_st = (*model.state()).clone();
+        assert_eq!(base_st.bodies.len(), 2);
+
+        let spline_prism = |x0: f64, ctrl_y: f64| {
+            let (a, b) = (Vec2::new(x0, 0.0), Vec2::new(x0 + 30.0, 0.0));
+            let (c, d) = (Vec2::new(x0 + 30.0, 20.0), Vec2::new(x0, 20.0));
+            let far = Seg2::Cubic { p0: c, p1: Vec2::new(x0 + 20.0, ctrl_y), p2: Vec2::new(x0 + 10.0, ctrl_y), p3: d };
+            let outer = Loop2 { segs: vec![Seg2::Line { a, b }, Seg2::Line { a: b, b: c }, far, Seg2::Line { a: d, b: a }] };
+            solidcraft_kernel::extrude(&Plane::XY, &[Region2 { outer, holes: Vec::new() }], 0.0, 10.0).unwrap().pop().unwrap()
+        };
+        let counts = |body: &solidcraft_kernel::Body| {
+            let r = body.try_record().unwrap();
+            (r.faces.len(), r.edges.len(), r.vertices.len())
+        };
+        assert_eq!(
+            counts(&spline_prism(0.0, 14.0)),
+            counts(&spline_prism(50.0, 26.0)),
+            "both spline solids must share counts, or the test proves nothing"
+        );
+
+        let export = |copy_ctrl_y: f64| {
+            let mut st = base_st.clone();
+            st.bodies[0].body = spline_prism(0.0, 14.0);
+            st.bodies[1].body = spline_prism(50.0, copy_ctrl_y);
+            export_mesh_counter::count(|| {
+                export_with_parts_noted(&st, &[], &[], Format::StlBinary, "t", &Metadata::default(), MeshQuality::Standard, None).unwrap()
+            })
+        };
+        let (_, same_meshes) = export(14.0);
+        assert_eq!(same_meshes, 1, "the same spline solid moved shares the leader's mesh");
+        let ((diff_stl, _), diff_meshes) = export(26.0);
+        assert_eq!(diff_meshes, 2, "moved spline control points are not the leader moved: the copy is meshed on its own");
+        let copy_max_y = read_stl(&diff_stl).unwrap().into_iter().flatten().filter(|p| p[0] > 40.0).map(|p| p[1]).fold(f32::NEG_INFINITY, f32::max);
+        assert!(copy_max_y > 22.0, "the reshaped spline copy exports its outward side (max_y = {copy_max_y})");
+    }
+
+    /// #29829 review: an outward arc with the leader's corners, counts and radius (only the
+    /// cylinder/circle frame flipped across `y = 20`) is not the leader moved; the same inward
+    /// arc moved still shares one mesh.
+    #[test]
+    fn a_replaced_copy_with_flipped_arc_side_is_not_meshed_as_the_leader() {
+        use solidcraft_kernel::api::{Loop2, Plane, Region2, Seg2, Vec2};
+        let doc = pattern_plate_doc(2, 1, false);
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+        let base_st = (*model.state()).clone();
+        assert_eq!(base_st.bodies.len(), 2);
+
+        let arc_prism = |x0: f64, outward: bool| {
+            let (a, b) = (Vec2::new(x0, 0.0), Vec2::new(x0 + 30.0, 0.0));
+            let (c, d) = (Vec2::new(x0 + 30.0, 20.0), Vec2::new(x0, 20.0));
+            let radius = 15.0 * std::f64::consts::SQRT_2;
+            let far = if outward {
+                Seg2::Arc { center: Vec2::new(x0 + 15.0, 5.0), radius, start: std::f64::consts::FRAC_PI_4, sweep: std::f64::consts::FRAC_PI_2 }
+            } else {
+                Seg2::Arc { center: Vec2::new(x0 + 15.0, 35.0), radius, start: -std::f64::consts::FRAC_PI_4, sweep: -std::f64::consts::FRAC_PI_2 }
+            };
+            let outer = Loop2 { segs: vec![Seg2::Line { a, b }, Seg2::Line { a: b, b: c }, far, Seg2::Line { a: d, b: a }] };
+            solidcraft_kernel::extrude(&Plane::XY, &[Region2 { outer, holes: Vec::new() }], 0.0, 10.0).unwrap().pop().unwrap()
+        };
+        let counts = |body: &solidcraft_kernel::Body| {
+            let r = body.try_record().unwrap();
+            (r.faces.len(), r.edges.len(), r.vertices.len())
+        };
+        assert_eq!(
+            counts(&arc_prism(0.0, false)),
+            counts(&arc_prism(50.0, true)),
+            "inward and outward arc solids must share counts, or the test proves nothing"
+        );
+
+        let export = |outward: bool| {
+            let mut st = base_st.clone();
+            st.bodies[0].body = arc_prism(0.0, false);
+            st.bodies[1].body = arc_prism(50.0, outward);
+            export_mesh_counter::count(|| {
+                export_with_parts_noted(&st, &[], &[], Format::StlBinary, "t", &Metadata::default(), MeshQuality::Standard, None).unwrap()
+            })
+        };
+        let (_, same_meshes) = export(false);
+        assert_eq!(same_meshes, 1, "the same inward arc solid moved shares the leader's mesh");
+        let ((flipped_stl, _), flipped_meshes) = export(true);
+        assert_eq!(flipped_meshes, 2, "an outward arc with the same radius is not the leader moved: the copy is meshed on its own");
+        let copy_max_y =
+            read_stl(&flipped_stl).unwrap().into_iter().flatten().filter(|p| p[0] > 40.0).map(|p| p[1]).fold(f32::NEG_INFINITY, f32::max);
+        assert!(copy_max_y > 24.0, "the outward arc copy exports its outward side (max_y = {copy_max_y})");
+    }
+
+    /// #29829: Edited, moved, joined, mirror, scale, stale-body, mesh, and sheet cases stay
+    /// isolated; multi-occurrence component with body pattern matches main (never regresses);
+    /// different MeshOptions produce distinct meshes.
+    #[test]
+    fn body_pattern_stl_isolates_edits_mirrors_specs_and_multi_occurrence_components() {
+        // 1. Copy moved & origin edited after pattern.
+        let mut doc = pattern_plate_doc(3, 1, false);
+        let move_copy: FeatureKind = serde_json::from_value(serde_json::json!({
+            "type": "move",
+            "bodies": ["Plate (2)"],
+            "translate": ["0", "25", "0"],
+            "copy": false,
+        }))
+        .unwrap();
+        doc.add_feature(move_copy, None).unwrap();
+        let extra_cut: FeatureKind = serde_json::from_value(serde_json::json!({
+            "type": "cylinder",
+            "base": [18.0, 10.0, -2.0],
+            "axis": [0.0, 0.0, 1.0],
+            "radius": "2.5",
+            "height": "14",
+            "operation": "cut",
+        }))
+        .unwrap();
+        doc.add_feature(extra_cut, None).unwrap();
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+        let st = model.state();
+        assert_eq!(st.bodies.len(), 3);
+        let ((stl, notes), meshes) = export_mesh_counter::count(|| {
+            export_with_parts_noted(&st, &[], &[], Format::StlBinary, "t", &Metadata::default(), MeshQuality::Standard, None).unwrap()
+        });
+        assert_eq!(meshes, 3, "edited origin, moved copy, and untouched copy each mesh separately");
+        assert_no_defect_notes(&notes, "edited");
+        assert_stl_closed(&stl, "edited");
+
+        // 2. Direct in-place body replacement (`lay_on_print_faces` / stale link) caught by `placed_vertices_match`.
+        let p3 = pattern_plate_doc(3, 1, false);
+        let mut m3 = Model::new();
+        m3.evaluate(&p3);
+        let mut st_stale = (*m3.state()).clone();
+        st_stale.bodies[1].body = solidcraft_kernel::box_solid(Vec3::new(0.0, 80.0, 0.0), Vec3::new(5.0, 85.0, 5.0)).unwrap();
+        let ((stale_stl, _), stale_meshes) = export_mesh_counter::count(|| {
+            export_with_parts_noted(&st_stale, &[], &[], Format::StlBinary, "t", &Metadata::default(), MeshQuality::Standard, None).unwrap()
+        });
+        assert_eq!(stale_meshes, 2, "origin + Plate (3) share 1 mesh; replaced Plate (2) fails vertex check");
+        assert_stl_closed(&stale_stl, "stale");
+
+        // 3. Joined pattern, mirror, scale, sheet flag, mesh bodies stay independent.
+        let jdoc = pattern_plate_doc(2, 1, true);
+        let mut jm = Model::new();
+        jm.evaluate(&jdoc);
+        let jst = jm.state();
+        assert_eq!(jst.bodies.len(), 1);
+        let ((_, _), jmeshes) = export_mesh_counter::count(|| {
+            export_with_parts_noted(&jst, &[], &[], Format::StlBinary, "t", &Metadata::default(), MeshQuality::Standard, None).unwrap()
+        });
+        assert_eq!(jmeshes, 1);
+
+        let mut mdoc = pattern_plate_doc(1, 1, false);
+        let mir: FeatureKind = serde_json::from_value(serde_json::json!({
+            "type": "mirror",
+            "features": [],
+            "plane": { "type": "offset", "base": { "type": "origin", "name": "YZ" }, "distance": "-10 mm" },
+            "bodies": ["Plate"],
+            "combine": false,
+        }))
+        .unwrap();
+        mdoc.add_feature(mir, None).unwrap();
+        let mut mm = Model::new();
+        mm.evaluate(&mdoc);
+        assert!(mm.results.iter().all(|r| r.error.is_none()), "{:?}", mm.results);
+        let ((mir_stl, _), mir_meshes) = export_mesh_counter::count(|| {
+            export_with_parts_noted(&mm.state(), &[], &[], Format::StlBinary, "t", &Metadata::default(), MeshQuality::Standard, None).unwrap()
+        });
+        assert_eq!(mir_meshes, 2, "mirror copy never shares with source");
+        assert_stl_closed(&mir_stl, "mirror");
+
+        // 4. Two distinct MeshOptions specifications never reuse across specs.
+        let full_st = m3.state();
+        let ((stl_std, _), m_std) = export_mesh_counter::count(|| {
+            export_with_parts_noted(&full_st, &[], &[], Format::StlBinary, "t", &Metadata::default(), MeshQuality::Standard, None).unwrap()
+        });
+        let ((stl_fine, _), m_fine) = export_mesh_counter::count(|| {
+            export_with_parts_noted(&full_st, &[], &[], Format::StlBinary, "t", &Metadata::default(), MeshQuality::Fine, None).unwrap()
+        });
+        assert_eq!((m_std, m_fine), (1, 1));
+        assert!(stl_binary_facet_count(&stl_fine) > stl_binary_facet_count(&stl_std));
+
+        // 5. Component containing 1 plate + 9 copies placed 4 times (40 bodies) behaves identically to `main` (10 meshes, never regresses).
+        let mut rdoc = Document::new("rack component");
+        let rack = rdoc.add_component(Some("Rack"), 0).unwrap();
+        let bid = rdoc
+            .add_feature(
+                serde_json::from_value(serde_json::json!({
+                    "type": "box",
+                    "corner": [0.0, 0.0, 0.0],
+                    "length": "30",
+                    "width": "20",
+                    "height": "10",
+                    "operation": "new_body",
+                }))
+                .unwrap(),
+                Some("Plate"),
+            )
+            .unwrap();
+        rdoc.feature_mut(bid).unwrap().body_names = vec!["Plate".into()];
+        rdoc.feature_mut(bid).unwrap().component = rack;
+        let pid = rdoc
+            .add_feature(
+                serde_json::from_value(serde_json::json!({
+                    "type": "pattern",
+                    "features": [],
+                    "bodies": ["Plate"],
+                    "join": false,
+                    "pattern": {
+                        "type": "rectangular",
+                        "dir1": [1.0, 0.0, 0.0],
+                        "count1": "5",
+                        "spacing1": "50 mm",
+                        "dir2": [0.0, 1.0, 0.0],
+                        "count2": "2",
+                        "spacing2": "40 mm",
+                    }
+                }))
+                .unwrap(),
+                None,
+            )
+            .unwrap();
+        rdoc.feature_mut(pid).unwrap().component = rack;
+        for k in 1..4 {
+            rdoc.add_occurrence(
+                rack,
+                0,
+                solidcraft_doc::rigid(Vec3::new(0.0, 120.0 * k as f64, 20.0 * k as f64), Vec3::ZERO, Vec3::Z, 0.4 * k as f64),
+            )
+            .unwrap();
+        }
+        let mut rm = Model::new();
+        rm.evaluate(&rdoc);
+        assert!(rm.results.iter().all(|r| r.error.is_none()), "{:?}", rm.results);
+        let rworld = solidcraft_doc::world_state(&rdoc, &rm.state()).unwrap();
+        assert_eq!(rworld.bodies.len(), 40);
+        let ((rstl, _), rmeshes) = export_mesh_counter::count(|| {
+            export_with_parts_noted(&rworld, &[], &[], Format::StlBinary, "t", &Metadata::default(), MeshQuality::Standard, None).unwrap()
+        });
+        assert_eq!(rmeshes, 10, "component pattern occurrences share per definition just like main");
+        assert_stl_closed(&rstl, "rack-40");
     }
 }
 

@@ -15,7 +15,8 @@ use serde_json::{Map, Value, json};
 use solidcraft_geom::Vec3Geom;
 
 use super::check::whole;
-use super::motion::{JointRef, PartList, require, some_study, study_ref_schema};
+use super::motion::{Against, ExcludeRef, JointRef, PartList, require, some_study, study_ref_schema};
+use super::motion_play::UnmovedJoint;
 
 /// The most samples either command takes (`MAX_SAMPLES` in `cmd/motion_analysis.rs`).
 const MAX_SAMPLES: f64 = 1000.0;
@@ -96,17 +97,17 @@ pub struct InterferenceParams {
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "PartList")]
     pub occurrences: Option<PartList>,
-    /// The parts that must be missed: each of `occurrences` is checked only against these.
+    /// Check the selected occurrences against these parts, or "*" for the rest of the design.
     /// Default (or `null`): none.
     #[serde(default)]
-    pub against: Option<PartList>,
+    pub against: Option<Against>,
     /// Check the pairs of the design's contact sets instead (not with `occurrences`).
     #[serde(default)]
     pub contact_sets: Option<bool>,
-    /// Pairs left out, such as a pin in its hole: `[a, b]`, each an occurrence's id or name; a
-    /// pair of bodies is left out when one is under `a` and the other under `b`. Default: none.
+    /// Pairs left out: `[a, b]`, each an occurrence id or name (all bodies under it)
+    /// or a placed body name. Occurrence names take precedence. Default: none.
     #[serde(default)]
-    pub exclude_pairs: Option<Vec<[super::motion::PartRef; 2]>>,
+    pub exclude_pairs: Option<Vec<[ExcludeRef; 2]>>,
     /// How many samples, from 2 to 1000 (rounded). Default: the study's steps + 1.
     #[serde(default, deserialize_with = "interference_samples", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "interference_samples_schema")]
@@ -346,6 +347,11 @@ pub struct MotionPlot {
     pub stop: StudyStop,
     /// Where two parts in a contact set touched and stopped it, or `null`.
     pub stopped_by_contact: Option<Map<String, Value>>,
+    /// The keyed joints classified as unable to move parts at the first sample, such as a chain
+    /// joined to nothing grounded, as `motion.play` says. Their series still hold the values the
+    /// study asks for.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unmoved: Vec<UnmovedJoint>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
