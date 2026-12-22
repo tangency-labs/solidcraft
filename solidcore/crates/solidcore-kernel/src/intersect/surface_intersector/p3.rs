@@ -106,6 +106,7 @@
 use crate::blend::blend_corner::on_face::{bezier_pieces, pieces_rounding, Hom};
 use crate::blend::fillet_law::FilletLaw;
 use crate::curve::curve::Curve;
+use crate::curve::hermite_curve::HermiteCurve;
 use crate::error::intersect::IntersectFailure;
 use crate::error::{Failure, Result, SolidError};
 use crate::geom::axis2_placement::axes_are_orthonormal;
@@ -120,17 +121,20 @@ use crate::geom::solution_array::{
 use crate::geom::tol::{is_zero, ZONE_TOL_3D};
 use crate::geom::vector2d::{Point2, Vec2};
 use crate::geom::vector3d::{Point3, Vec3};
-use crate::intersect::surface_drop_lib::knot_lines::KnotLines;
+use crate::intersect::surface_drop_lib::knot_lines::{KnotLine, KnotLines};
 use crate::kernel::Kernel;
 use crate::math::{max2, EFF_ZERO, EFF_ZERO_SQRT};
 use crate::nurbs::b_spline_curve::p2::BoundingBoxRequest;
 use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_curve_n_lib::TrimMode;
 use crate::nurbs::b_spline_surface::SurfParamType;
+use crate::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
 use crate::nurbs::knots::Side;
 use crate::nurbs::math::gamma;
 use crate::surface::implicit::AnalyticSupport::{self, Cylinder, Torus};
-use crate::surface::surface::p1::{LentSurfaceCache, SurfaceSolveContext};
+use crate::surface::surface::p1::{
+    evaluate_1st_derivatives, LentSurfaceCache, SurfaceSolveContext,
+};
 use crate::surface::surface::p2::surface_cache;
 use crate::surface::surface::p2::TsectCurveType;
 use crate::surface::surface::{Surface, SurfaceKind};
@@ -155,6 +159,23 @@ const OP_UPDATE: &str =
 const OP_TEST: &str = "intersect::surface_intersector::p3::SurfaceIntersector::test_point";
 const OP_ALONG: &str =
     "intersect::surface_intersector::p3::SurfaceIntersector::runs_along_boundary";
+
+/// Solved `C0` knot-line crossing: UV positions on both surfaces, 3D point, and arriving
+/// evaluation sides.
+struct KnotCrossing {
+    uvs: [Point2; 2],
+    pos: Point3,
+    sides: [(Side, Side); 2],
+}
+
+/// One evaluation of the crossing surface (along the knot line) and the other surface.
+struct KnotEval {
+    pc: Point3,
+    dc_dw: Vec3,
+    po: Point3,
+    duo: Vec3,
+    dvo: Vec3,
+}
 
 /// The step to a pole of [`SurfaceIntersector::pole_corner_step`] (not upstream) and the
 /// degenerate boundary it reaches.
@@ -206,7 +227,7 @@ pub struct NextPoint {
     /// `rdAngleFoundRad`: the angle between the two curve tangents; `None` when
     /// upstream leaves it unset.
     pub angle_found_rad: Option<f64>,
-    /// `rbClipped`: the step was shortened to keep the next point in both domains.
+    /// `rbClipped`: the step was shortened at a domain boundary or a C0 knot line.
     pub clipped: bool,
     /// `rbBoundaryHit`: the step leaves a domain (or the next point could not be
     /// evaluated); the trace ends.
@@ -266,6 +287,32 @@ fn ignored<T>(r: Result<T>) -> Result<Option<T>> {
     }
 }
 
+/// How far along a side of a surface's domain, as a part of its length, [`shared_boundary_end`]
+/// looks whether the side runs on along the other surface's: far enough that two circles that
+/// touch are apart by more than the tolerance.
+const SHARED_SIDE_STEP: f64 = 1.0 / 32.0;
+
+/// The least sine of the angle at which two surfaces' sides count as crossing in a point
+/// ([`shared_boundary_end`]), 5.7 degrees: two circles that touch within the tolerance still
+/// meet at the square root of tolerance over radius (0.03 at 4e-5 on a radius of 0.1).
+const SIDES_CROSS_SINE: f64 = 0.1;
+
+/// The unit tangent at `uv` of the side of `surface`'s domain that runs through it, along v
+/// where `along_v` and else along u; `None` where the side is collapsed into a point there or
+/// the surface has no first partial.
+///
+/// # Errors
+///
+/// [`SolidError::Unported`] and a cancellation.
+fn side_tangent(k: &Kernel, surface: &Surface, uv: Point2, along_v: bool) -> Result<Option<Vec3>> {
+    let (du, dv) = (usize::from(!along_v), usize::from(along_v));
+    let partials = ignored(surface.evaluate(k, uv, du, dv, EvaluateFlags::default()))?;
+    Ok(partials
+        .as_ref()
+        .and_then(|rows| rows.get(du)?.get(dv))
+        .and_then(|d| d.unitize().ok()))
+}
+
 /// Not upstream (tangency-labs/solidcore#3718): the end of a trace that runs into a side of one
 /// surface's domain whose curve lies on the other surface: a boundary the two surfaces share.
 ///
@@ -283,7 +330,11 @@ fn ignored<T>(r: Result<T>) -> Result<Option<T>> {
 /// was), and the side's point there lies on a side of the other surface's domain within `tol`; ten times `tol`
 /// where `next` is a tangent or singular point, which the corrector solves to that (the
 /// issue's step lands 1.25e-5 above the circle at a tolerance of 5e-6, the surfaces' planes
-/// 5e-7 rad apart). The end is that
+/// 5e-7 rad apart). And the two sides run along each other from there, or cross there: two
+/// circles that only touch there are no shared boundary, and the trace runs on. Where the
+/// sides cross (a round's rail that ends on the edge of the wall it runs into, on a thickened
+/// loft, #36577), the trace goes through the point where they do and runs along at most one of
+/// them, so it leaves the domain of the other there: the corner is its end. The end is that
 /// point, with both surfaces' parameters and `prev`'s tangent, the branch the trace is on (at
 /// the junction the surfaces' normals are parallel and give none), as at a junction of two
 /// traced branches ([`super::p4`]'s `end_on_previous_tangent`, #26766). `None` otherwise.
@@ -390,14 +441,60 @@ fn shared_boundary_end<'s, V: super::p4::IntersectorVirtuals<'s> + ?Sized>(
             // (a round's contact edge on the cylinder it leaves, #15417's G2 joins) is a curve
             // the trace may run beside, not an end
             let mut on_other_side = false;
-            for q in sides_of(&other_domain, other_uv) {
-                if ignored(other.evaluate_point(k, q))?.is_some_and(|q| q.distance(on_side) <= tol)
-                {
-                    on_other_side = true;
-                    break;
+            // whether one of them crosses this side there, rather than runs along or touches it
+            let mut crosses = false;
+            let own = side_tangent(k, surface, side, out.x != 0.0)?;
+            for (q, across) in sides_of(&other_domain, other_uv).into_iter().zip(outward) {
+                if ignored(other.evaluate_point(k, q))?.is_none_or(|q| q.distance(on_side) > tol) {
+                    continue;
+                }
+                on_other_side = true;
+                if let (Some(own), Some(its)) = (own, side_tangent(k, other, q, across.x != 0.0)?) {
+                    crosses |= own.cross(its).length() > SIDES_CROSS_SINE;
                 }
             }
             if !on_other_side {
+                continue;
+            }
+            // and the side runs on along it: two sides that only touch at this point (a round's
+            // foot circle that just reaches the foot of the boss beside it) are no boundary the
+            // surfaces share, and the trace crosses there
+            let mut runs_on = crosses;
+            for step in [-SHARED_SIDE_STEP, SHARED_SIDE_STEP] {
+                if runs_on {
+                    break;
+                }
+                let mut uv = side;
+                if out.x == 0.0 {
+                    uv.x += step * (domain.max().x - domain.min().x);
+                } else {
+                    uv.y += step * (domain.max().y - domain.min().y);
+                }
+                if !domain.contains_point(uv, 0.0) {
+                    continue;
+                }
+                // a side collapsed into a point (a cone's apex) runs along nothing
+                let Some(further) =
+                    ignored(surface.evaluate_point(k, uv))?.filter(|q| q.distance(on_side) > tol)
+                else {
+                    continue;
+                };
+                let solved = super::p1::surface_local_point_solve(
+                    k,
+                    other,
+                    &other_domain,
+                    further,
+                    other_uv,
+                );
+                let Some((true, [a, b])) = ignored(solved)? else {
+                    continue;
+                };
+                for q in sides_of(&other_domain, Point2::new(a, b)) {
+                    runs_on |= ignored(other.evaluate_point(k, q))?
+                        .is_some_and(|q| q.distance(further) <= tol);
+                }
+            }
+            if !runs_on {
                 continue;
             }
             let uvs = match s {
@@ -1566,6 +1663,7 @@ impl SurfaceIntersector<'_> {
                 "the next point is the previous point",
             ));
         }
+        self.knot_departure = None;
         let prev_tsp = self.point(prev)?.clone();
         self.point(next)?;
         let s0 = SrfIndex::First;
@@ -1747,14 +1845,58 @@ impl SurfaceIntersector<'_> {
             }
         }
 
+        let mut eval_sides = [(Side::Left, Side::Left); 2];
+        let smooth_knot = self.crossing_at_smooth_knot(k, &prev_tsp, next_uvs)?;
+        let search_uvs = smooth_knot.as_ref().map_or(next_uvs, |(arriving, _)| {
+            [
+                arriving.uv_pos(SrfIndex::First),
+                arriving.uv_pos(SrfIndex::Second),
+            ]
+        });
+        // If the step strictly crossed a C0 knot line of either surface where a first derivative
+        // jumps (and earlier than any smooth knot line crossing), stop on the earliest such line
+        // (evaluated from the arriving side) and mark the step clipped so the marcher turns a
+        // corner there instead of bending through the line within a single smooth span.
+        if let Some(KnotCrossing {
+            uvs: on_uvs,
+            pos: on_pos,
+            sides: came_sides,
+        }) = self.cross_knot_line(k, &prev_tsp, search_uvs)?
+        {
+            let dist_3d = on_pos.distance(prev_tsp.crv_pos());
+            if dist_3d > 0.0 {
+                step_size = dist_3d;
+            }
+            next_uvs = on_uvs;
+            eval_sides = came_sides;
+            res.clipped = true;
+        } else if let Some((arriving, mut departing)) = smooth_knot {
+            res.clipped = true;
+            let knot_deviation = arriving.deviation;
+            let mut step = self.check_next_span(k, prev, next, &prev_tsp, arriving, res)?;
+            if step.found_good_point {
+                step.deviation_found =
+                    Some(step.deviation_found.unwrap_or_default().max(knot_deviation));
+                departing.curve_parameter = self.point(next)?.curve_parameter;
+                self.knot_departure = Some((next, departing));
+            }
+            return Ok(step);
+        }
+
         // set NextTSP values given its surface UV values (a next point: with the
         // previous point). Reset `point_type` to `Unknown` before evaluating a freshly
         // refined point so a reused `next` slot cannot inherit a stale `Singularity`
         // flag (and frozen tangent) from an earlier trial step.
         let mut next_tsp = self.point(next)?.clone();
         next_tsp.point_type = IntersectionPointType::Unknown;
-        let r =
-            self.compute_point_values(k, next_uvs, &mut next_tsp, Some(&prev_tsp), Some(step_size));
+        let r = self.compute_point_values_on(
+            k,
+            next_uvs,
+            &mut next_tsp,
+            Some(&prev_tsp),
+            Some(step_size),
+            eval_sides,
+        );
         if ignored(r)?.is_none() {
             *self.point_mut(next)? = next_tsp;
             res.boundary_hit = true; // causes termination of current tracing
@@ -1771,6 +1913,275 @@ impl SurfaceIntersector<'_> {
         }
 
         self.check_next_span(k, prev, next, &prev_tsp, next_tsp, res)
+    }
+
+    /// Where a crossing step traverses a smooth C0 line, solve on the line itself. The
+    /// curve in space is smooth but its UV tangent changes with the surface derivatives.
+    /// One Hermite span across the line makes that change over a small, finite distance,
+    /// producing a false curvature spike. Each span must use its own side of the line.
+    fn crossing_at_smooth_knot(
+        &mut self,
+        k: &Kernel,
+        prev: &TsectPnt,
+        next_uvs: [Point2; 2],
+    ) -> Result<Option<(TsectPnt, TsectPnt)>> {
+        if prev.point_type != IntersectionPointType::Crossing || self.doing_self_intersection {
+            return Ok(None);
+        }
+        let surfaces = [SrfIndex::First, SrfIndex::Second];
+        for surface in surfaces {
+            if at(&self.trace_knot_lines, surface).is_none() {
+                let lines = KnotLines::for_crossing(
+                    k,
+                    self.surface(surface),
+                    at(&self.uv_domains, surface),
+                )?;
+                *at_mut(&mut self.trace_knot_lines, surface) = Some(lines);
+            }
+        }
+        let from = surfaces.map(|s| prev.uv_pos(s));
+        let mut first: Option<(f64, TsectPnt, TsectPnt)> = None;
+        for surface in surfaces {
+            let a = *at(&from, surface);
+            let b = *at(&next_uvs, surface);
+            let Some(lines) = at(&self.trace_knot_lines, surface) else {
+                continue;
+            };
+            for line in lines.crossed_lines(a, b, true) {
+                k.check_cancelled(OP_NEXT)?;
+                if let Some((arriving, departing)) =
+                    self.smooth_knot_station(k, prev, next_uvs, surface, line, line.fraction(a, b))?
+                {
+                    let distance = arriving.crv_pos().distance(prev.crv_pos());
+                    if first.as_ref().is_none_or(|(best, ..)| distance < *best) {
+                        first = Some((distance, arriving, departing));
+                    }
+                }
+            }
+        }
+        Ok(first.map(|(_, arriving, departing)| (arriving, departing)))
+    }
+
+    fn smooth_knot_station(
+        &self,
+        k: &Kernel,
+        prev: &TsectPnt,
+        next_uvs: [Point2; 2],
+        surface: SrfIndex,
+        line: KnotLine,
+        fraction: f64,
+    ) -> Result<Option<(TsectPnt, TsectPnt)>> {
+        let surfaces = [SrfIndex::First, SrfIndex::Second];
+        let from = surfaces.map(|s| prev.uv_pos(s));
+        let guesses = [
+            from[0] + (next_uvs[0] - from[0]) * fraction,
+            from[1] + (next_uvs[1] - from[1]) * fraction,
+        ];
+        let Some(end) = ignored(
+            self.surface(surface)
+                .evaluate_point(k, *at(&next_uvs, surface)),
+        )?
+        else {
+            return Ok(None);
+        };
+        let reach = end.distance(prev.crv_pos());
+        if !reach.is_finite() {
+            return Ok(None);
+        }
+        // Use the step's length to size the root residual in the local frame.
+        let tolerance = (EFF_ZERO * (1.0 + reach)).min(self.this_approx_tol_3d);
+        let Some(mut uvs) = self.solve_on_knot(k, surface, line, guesses, tolerance)? else {
+            return Ok(None);
+        };
+        let mut arriving_sides = [(Side::Left, Side::Left); 2];
+        let mut departing_sides = arriving_sides;
+        for s in surfaces {
+            let uv = at_mut(&mut uvs, s);
+            let Some(lines) = at(&self.trace_knot_lines, s) else {
+                continue;
+            };
+            let (on, [smooth_u, smooth_v]) = lines.settle(k, self.surface(s), *uv)?;
+            let (a, b) = (*at(&from, s), *at(&next_uvs, s));
+            let sides = |a, b, knot, smooth| {
+                if smooth && a < knot && knot <= b {
+                    (Side::Right, Side::Left)
+                } else if smooth && b <= knot && knot < a {
+                    (Side::Left, Side::Right)
+                } else {
+                    (Side::Left, Side::Left)
+                }
+            };
+            let ((u0, u1), (v0, v1)) = (
+                sides(a.x, b.x, on.x, smooth_u),
+                sides(a.y, b.y, on.y, smooth_v),
+            );
+            if u0 != u1 {
+                uv.x = on.x;
+            }
+            if v0 != v1 {
+                uv.y = on.y;
+            }
+            *at_mut(&mut arriving_sides, s) = (u0, v0);
+            *at_mut(&mut departing_sides, s) = (u1, v1);
+        }
+        let (a, b) = (
+            *at(&arriving_sides, surface),
+            *at(&departing_sides, surface),
+        );
+        let crosses = if line.direction == SurfParamType::U {
+            a.0 != b.0
+        } else {
+            a.1 != b.1
+        };
+        if !crosses {
+            return Ok(None);
+        }
+
+        let evaluate = |previous: &TsectPnt, sides| -> Result<Option<TsectPnt>> {
+            let mut p = TsectPnt::new();
+            if ignored(self.compute_point_values_on(k, uvs, &mut p, Some(previous), None, sides))?
+                .is_none()
+            {
+                return Ok(None);
+            }
+            let directed =
+                |d, a, b| a == b || (a == Side::Right && d > 0.0) || (a == Side::Left && d < 0.0);
+            let goes_across = surfaces
+                .into_iter()
+                .zip(arriving_sides)
+                .zip(departing_sides)
+                .all(|((s, (u0, v0)), (u1, v1))| {
+                    let d = p.uv_deriv(s);
+                    directed(d.x, u0, u1) && directed(d.y, v0, v1)
+                });
+            let kept = surfaces
+                .into_iter()
+                .zip(uvs)
+                .all(|(s, uv)| p.uv_pos(s) == uv);
+            Ok(
+                (goes_across && kept && p.point_type == IntersectionPointType::Crossing)
+                    .then_some(p),
+            )
+        };
+        let Some(mut arriving) = evaluate(prev, arriving_sides)? else {
+            return Ok(None);
+        };
+        let to_knot = arriving.crv_pos() - prev.crv_pos();
+        let forward = to_knot.dot(prev.crv_deriv());
+        if !(forward.is_finite()
+            && forward > 0.0
+            && to_knot.length() <= reach + self.this_approx_tol_3d)
+        {
+            return Ok(None);
+        }
+        let Some(mut departing) = evaluate(&arriving, departing_sides)? else {
+            return Ok(None);
+        };
+        // A shared station models a change of parametrization with the same tangent
+        // plane. Even a shallow geometric crease changes the intersection in space.
+        let same_tangent_planes = surfaces.into_iter().all(|s| {
+            let a = arriving.srf_eval_matrix(s)[2][2];
+            let b = departing.srf_eval_matrix(s)[2][2];
+            a.dot(b) > 0.0 && a.cross(b).length() <= EFF_ZERO
+        });
+        if !same_tangent_planes {
+            return Ok(None);
+        }
+        let gap = |p: &TsectPnt| {
+            p.srf_pos(SrfIndex::First)
+                .distance(p.srf_pos(SrfIndex::Second))
+        };
+        let (before_gap, after_gap) = (gap(&arriving), gap(&departing));
+        let [first_gap, second_gap] =
+            surfaces.map(|s| arriving.crv_pos().distance(departing.srf_pos(s)));
+        // Both traces must meet at one point even if both surfaces cross knot lines.
+        if !(before_gap <= tolerance
+            && after_gap <= tolerance
+            && first_gap <= tolerance
+            && second_gap <= tolerance)
+        {
+            return Ok(None);
+        }
+        arriving.deviation = before_gap.max(after_gap).max(first_gap).max(second_gap);
+        departing.deviation = arriving.deviation;
+        departing.curve_pv[0] = arriving.crv_pos();
+        departing.corner = true;
+        Ok(Some((arriving, departing)))
+    }
+
+    fn solve_on_knot(
+        &self,
+        k: &Kernel,
+        surface: SrfIndex,
+        line: KnotLine,
+        mut uv: [Point2; 2],
+        tolerance: f64,
+    ) -> Result<Option<[Point2; 2]>> {
+        let other = match surface {
+            SrfIndex::First => SrfIndex::Second,
+            SrfIndex::Second => SrfIndex::First,
+        };
+        let Some(iso) = ignored(self.surface(surface).create_iso_parametric_curve(
+            k,
+            line.direction,
+            line.knot,
+            tolerance,
+            Some(at(&self.uv_domains, surface)),
+            false,
+        ))?
+        else {
+            return Ok(None);
+        };
+        let constant_u = line.direction == SurfParamType::U;
+        let start = at(&uv, surface);
+        let guess = if constant_u { start.y } else { start.x };
+        let interval = iso.curve.natural_interval();
+        let Some(Some(root)) = ignored(self.surface(other).local_curve_intersect(
+            k,
+            at(&self.uv_domains, other),
+            &iso.curve,
+            &interval,
+            tolerance,
+            *at(&uv, other),
+            guess,
+        ))?
+        else {
+            return Ok(None);
+        };
+        *at_mut(&mut uv, surface) = if constant_u {
+            Point2::new(line.knot, root.t)
+        } else {
+            Point2::new(root.t, line.knot)
+        };
+        *at_mut(&mut uv, other) = root.uv;
+        let [a, b] = [SrfIndex::First, SrfIndex::Second];
+        let Some((p, q)) = ignored(self.surface(a).evaluate_point(k, uv[0]))?
+            .zip(ignored(self.surface(b).evaluate_point(k, uv[1]))?)
+        else {
+            return Ok(None);
+        };
+        Ok((p.distance(q) <= tolerance).then_some(uv))
+    }
+
+    /// Keep the departing side only when the arriving station survived endpoint snapping.
+    pub(super) fn append_knot_departure(&mut self, arrival: TsectId) -> Result<Option<TsectId>> {
+        let Some((id, mut departure)) = self.knot_departure.take() else {
+            return Ok(None);
+        };
+        let p = self.point(arrival)?;
+        if id != arrival
+            || p.curve_parameter != departure.curve_parameter
+            || p.crv_pos() != departure.crv_pos()
+            || [SrfIndex::First, SrfIndex::Second]
+                .into_iter()
+                .any(|s| p.uv_pos(s) != departure.uv_pos(s))
+        {
+            return Ok(None);
+        }
+        departure.deviation = p.deviation;
+        let next = self.alloc_point(departure);
+        self.add_point_to_curve(next)?;
+        Ok(Some(next))
     }
 
     fn check_next_span(
@@ -2389,6 +2800,516 @@ impl SurfaceIntersector<'_> {
         Ok(Some(corner))
     }
 
+    /// Interior `C0` knot lines for both surfaces over the current `uv_domains`, cached across
+    /// trace steps while `uv_domains` is unchanged.
+    fn trace_knot_lines(&mut self, k: &Kernel) -> Result<[KnotLines; 2]> {
+        if let Some((doms, lines)) = &self.knot_lines {
+            if *doms == self.uv_domains {
+                return Ok(lines.clone());
+            }
+        }
+        let lines = [
+            KnotLines::of_trace(k, self.surface(SrfIndex::First), &self.uv_domains[0])?,
+            KnotLines::of_trace(k, self.surface(SrfIndex::Second), &self.uv_domains[1])?,
+        ];
+        self.knot_lines = Some((self.uv_domains, lines.clone()));
+        Ok(lines)
+    }
+
+    /// Arriving-side `(u_side, v_side)` for both surfaces when `prev_uvs` approaches `at_uvs`
+    /// onto any `C0` knot line within parameter zero of `at_uvs`.
+    fn arriving_sides(
+        lines: &[KnotLines; 2],
+        prev_uvs: [Point2; 2],
+        at_uvs: [Point2; 2],
+    ) -> [(Side, Side); 2] {
+        let mut sides = [(Side::Left, Side::Left); 2];
+        for ((kl, prev_uv), (at_uv, side)) in lines
+            .iter()
+            .zip(prev_uvs)
+            .zip(at_uvs.into_iter().zip(&mut sides))
+        {
+            let [u_line, v_line] = kl.within_zero(at_uv);
+            if let Some(line) = u_line {
+                let off = line.offset(prev_uv);
+                let zero = kl.zero(line.direction);
+                if off < -zero {
+                    side.0 = Side::Right;
+                } else if off > zero {
+                    side.0 = Side::Left;
+                }
+            }
+            if let Some(line) = v_line {
+                let off = line.offset(prev_uv);
+                let zero = kl.zero(line.direction);
+                if off < -zero {
+                    side.1 = Side::Right;
+                } else if off > zero {
+                    side.1 = Side::Left;
+                }
+            }
+        }
+        sides
+    }
+
+    /// Where the step from `prev_tsp` to `next_uvs` strictly crosses one or more `C0` knot
+    /// lines of either surface across which a first derivative jumps, solves for the crossing
+    /// point on the earliest such line and returns its UV positions and arriving evaluation
+    /// sides.
+    fn cross_knot_line(
+        &mut self,
+        k: &Kernel,
+        prev_tsp: &TsectPnt,
+        next_uvs: [Point2; 2],
+    ) -> Result<Option<KnotCrossing>> {
+        if prev_tsp.point_type != IntersectionPointType::Crossing {
+            return Ok(None);
+        }
+        let lines = self.trace_knot_lines(k)?;
+        if lines[0].is_empty() && lines[1].is_empty() {
+            return Ok(None);
+        }
+        let prev_uvs = [
+            prev_tsp.uv_pos(SrfIndex::First),
+            prev_tsp.uv_pos(SrfIndex::Second),
+        ];
+        let mut target_uvs = next_uvs;
+        let mut solved_pos = None;
+        // At most a few retries if curving onto one knot line reveals an earlier crossing on
+        // the other surface or direction.
+        for _ in 0..4 {
+            let mut candidates: Vec<(f64, SrfIndex, KnotLine)> = Vec::new();
+            for (s, kl, prev_uv, next_uv) in [
+                (SrfIndex::First, &lines[0], prev_uvs[0], target_uvs[0]),
+                (SrfIndex::Second, &lines[1], prev_uvs[1], target_uvs[1]),
+            ] {
+                for (frac, line) in kl.crossed_sorted(prev_uv, next_uv) {
+                    candidates.push((frac, s, line));
+                }
+            }
+            if candidates.is_empty() {
+                break;
+            }
+            candidates.sort_by(|(fa, _, _), (fb, _, _)| fa.total_cmp(fb));
+            let mut solved_this_round = None;
+            for (frac, srf, line) in candidates {
+                let (p_uv, t_uv) = match srf {
+                    SrfIndex::First => (prev_uvs[0], target_uvs[0]),
+                    SrfIndex::Second => (prev_uvs[1], target_uvs[1]),
+                };
+                let guess_uv = line.put_on(p_uv + (t_uv - p_uv) * frac);
+                if !line.jumps_at(k, self.surface(srf), guess_uv)? {
+                    continue;
+                }
+                if let Some((on_uvs, on_pos)) =
+                    self.solve_knot_line_crossing(k, prev_tsp, target_uvs, srf, line, frac)?
+                {
+                    let on_uv = match srf {
+                        SrfIndex::First => on_uvs[0],
+                        SrfIndex::Second => on_uvs[1],
+                    };
+                    if line.jumps_at(k, self.surface(srf), on_uv)? {
+                        solved_this_round = Some((on_uvs, on_pos));
+                        break;
+                    }
+                }
+            }
+            let Some((on_uvs, on_pos)) = solved_this_round else {
+                break;
+            };
+            target_uvs = on_uvs;
+            solved_pos = Some(on_pos);
+        }
+        let Some(pos) = solved_pos else {
+            return Ok(None);
+        };
+        let came_sides = Self::arriving_sides(&lines, prev_uvs, target_uvs);
+        Ok(Some(KnotCrossing {
+            uvs: target_uvs,
+            pos,
+            sides: came_sides,
+        }))
+    }
+
+    /// Solves `S_cross(knot, w) = S_other(u', v')` by 3x3 Newton starting from linear
+    /// interpolation at `frac` along the UV chord from `prev_tsp` to `next_uvs`, keeping the
+    /// crossing surface's coordinate fixed on `line.knot` and evaluating on the arriving side.
+    fn solve_knot_line_crossing(
+        &self,
+        k: &Kernel,
+        prev_tsp: &TsectPnt,
+        next_uvs: [Point2; 2],
+        cross_srf: SrfIndex,
+        line: KnotLine,
+        frac: f64,
+    ) -> Result<Option<([Point2; 2], Point3)>> {
+        let other_srf = match cross_srf {
+            SrfIndex::First => SrfIndex::Second,
+            SrfIndex::Second => SrfIndex::First,
+        };
+        let prev_c = prev_tsp.uv_pos(cross_srf);
+        let prev_o = prev_tsp.uv_pos(other_srf);
+        let (next_c, next_o, cross_dom, other_dom) = match cross_srf {
+            SrfIndex::First => (
+                next_uvs[0],
+                next_uvs[1],
+                self.uv_domains[0],
+                self.uv_domains[1],
+            ),
+            SrfIndex::Second => (
+                next_uvs[1],
+                next_uvs[0],
+                self.uv_domains[1],
+                self.uv_domains[0],
+            ),
+        };
+        let came_side = if line.offset(prev_c) < 0.0 {
+            Side::Right
+        } else {
+            Side::Left
+        };
+        let (u_side, v_side) = if line.direction == SurfParamType::U {
+            (came_side, Side::Left)
+        } else {
+            (Side::Left, came_side)
+        };
+        let mut w = if line.direction == SurfParamType::U {
+            prev_c.y + (next_c.y - prev_c.y) * frac
+        } else {
+            prev_c.x + (next_c.x - prev_c.x) * frac
+        };
+        let mut uo = prev_o.x + (next_o.x - prev_o.x) * frac;
+        let mut vo = prev_o.y + (next_o.y - prev_o.y) * frac;
+
+        let w_ivl = if line.direction == SurfParamType::U {
+            cross_dom.v_interval()
+        } else {
+            cross_dom.u_interval()
+        };
+        let make_c = |w_val: f64| {
+            if line.direction == SurfParamType::U {
+                Point2::new(line.knot, w_val)
+            } else {
+                Point2::new(w_val, line.knot)
+            }
+        };
+        let s_cross = self.surface(cross_srf);
+        let s_other = self.surface(other_srf);
+        let eval_pair = |w_val: f64, uo_val: f64, vo_val: f64| -> Result<Option<KnotEval>> {
+            let Some((pc, duc, dvc)) = ignored(evaluate_1st_derivatives(
+                k,
+                s_cross,
+                make_c(w_val),
+                u_side,
+                v_side,
+            ))?
+            else {
+                return Ok(None);
+            };
+            let Some((po, duo, dvo)) = ignored(evaluate_1st_derivatives(
+                k,
+                s_other,
+                Point2::new(uo_val, vo_val),
+                Side::Left,
+                Side::Left,
+            ))?
+            else {
+                return Ok(None);
+            };
+            let dc_dw = if line.direction == SurfParamType::U {
+                dvc
+            } else {
+                duc
+            };
+            Ok(Some(KnotEval {
+                pc,
+                dc_dw,
+                po,
+                duo,
+                dvo,
+            }))
+        };
+
+        let Some(mut state) = eval_pair(w, uo, vo)? else {
+            return Ok(None);
+        };
+        let w_margin = EFF_ZERO_SQRT * (1.0 + w_ivl.length());
+        let uo_margin = EFF_ZERO_SQRT * (1.0 + other_dom.u_interval().length());
+        let vo_margin = EFF_ZERO_SQRT * (1.0 + other_dom.v_interval().length());
+        let target_for =
+            |p: Point3| (1e-12 * (1.0 + p.max_dimension())).max(self.this_approx_tol_3d * 1e-4);
+
+        let mut converged = false;
+        for _ in 0..16 {
+            k.check_cancelled(OP_NEXT)?;
+            let KnotEval {
+                pc,
+                dc_dw: c0,
+                po,
+                duo,
+                dvo,
+            } = state;
+            let f = pc - po;
+            let err = f.length();
+            let target = target_for(pc);
+            if err <= target {
+                converged = true;
+                break;
+            }
+            let c1 = -duo;
+            let c2 = -dvo;
+            let cross12 = c1.cross(c2);
+            let det = c0.dot(cross12);
+            let scale = c0.length() * c1.length() * c2.length();
+            if !(det.is_finite() && scale > 0.0 && det.abs() > EFF_ZERO * scale) {
+                break;
+            }
+            let rhs = -f;
+            let dw = rhs.dot(cross12) / det;
+            let duo_step = c0.dot(rhs.cross(c2)) / det;
+            let dvo_step = c0.dot(c1.cross(rhs)) / det;
+            if !(dw.is_finite() && duo_step.is_finite() && dvo_step.is_finite()) {
+                break;
+            }
+            let mut accepted = false;
+            for lambda in [1.0, 0.5, 0.25, 0.125] {
+                let w1 = w + lambda * dw;
+                let uo1 = uo + lambda * duo_step;
+                let vo1 = vo + lambda * dvo_step;
+                if w1 < w_ivl.min() - w_margin
+                    || w1 > w_ivl.max() + w_margin
+                    || uo1 < other_dom.u_min() - uo_margin
+                    || uo1 > other_dom.u_max() + uo_margin
+                    || vo1 < other_dom.v_min() - vo_margin
+                    || vo1 > other_dom.v_max() + vo_margin
+                {
+                    continue;
+                }
+                let Some(next_state) = eval_pair(w1, uo1, vo1)? else {
+                    continue;
+                };
+                let err1 = (next_state.pc - next_state.po).length();
+                if err1 < err || err1 <= target {
+                    (w, uo, vo) = (w1, uo1, vo1);
+                    state = next_state;
+                    accepted = true;
+                    break;
+                }
+            }
+            if !accepted {
+                break;
+            }
+        }
+        if !converged {
+            let err = (state.pc - state.po).length();
+            if err <= target_for(state.pc) {
+                converged = true;
+            }
+        }
+        if !converged {
+            return Ok(None);
+        }
+
+        if !w_ivl.contains_value(w, EFF_ZERO)
+            || !other_dom.contains_point(Point2::new(uo, vo), EFF_ZERO)
+        {
+            return Ok(None);
+        }
+        w = w_ivl.clamp_value(w);
+        let uv_c = make_c(w);
+        let uv_o = other_dom.clamp_point(Point2::new(uo, vo));
+        let Some(KnotEval { pc, po, .. }) = eval_pair(w, uv_o.x, uv_o.y)? else {
+            return Ok(None);
+        };
+        if pc.distance(po) > target_for(pc) {
+            return Ok(None);
+        }
+        // Keep the crossing forward from `prev_tsp` and within a modest multiple of the
+        // step that crossed the line, so Newton cannot jump to an unrelated branch.
+        let prev_pos = prev_tsp.crv_pos();
+        let on_pos = (pc + po) * 0.5;
+        let forward = line_closest_point(prev_pos, prev_tsp.crv_deriv(), on_pos);
+        if !(forward.is_finite() && forward > 0.0) {
+            return Ok(None);
+        }
+        let Some(next_pos) = ignored(s_cross.evaluate_point(k, next_c))? else {
+            return Ok(None);
+        };
+        if on_pos.distance(prev_pos) > next_pos.distance(prev_pos) * 2.0 + self.this_approx_tol_3d {
+            return Ok(None);
+        }
+        let out = match cross_srf {
+            SrfIndex::First => [uv_c, uv_o],
+            SrfIndex::Second => [uv_o, uv_c],
+        };
+        Ok(Some((out, on_pos)))
+    }
+
+    /// When the latest trace span ending at `at` landed on one or more `C0` knot lines of
+    /// either surface across which a first derivative jumps, ensures `at` carries the arriving
+    /// side's tangents and returns the partner corner point evaluated from the departing side
+    /// (`corner = true`) at the same curve parameter.
+    ///
+    /// Reads the immediate predecessor of `at` from `self.curve_points`, so any midpoint
+    /// inserted by `approach_certified` is used as the arriving span's start. When `at` lies
+    /// at the intersection of multiple `C0` knot lines, any line that the trace only touches
+    /// without crossing stays on its arriving side instead of cancelling lines that are truly
+    /// crossed.
+    pub(crate) fn corner_at_crossing(
+        &mut self,
+        k: &Kernel,
+        at: TsectId,
+    ) -> Result<Option<TsectPnt>> {
+        let prev = match self.curve_points.as_slice() {
+            [.., before, last_id] if *last_id == at => *before,
+            _ => return Ok(None),
+        };
+        let prev_pt = self.point(prev)?.clone();
+        let at_pt = self.point(at)?.clone();
+        if at_pt.point_type != IntersectionPointType::Crossing || at_pt.corner {
+            return Ok(None);
+        }
+        let lines = self.trace_knot_lines(k)?;
+        if lines[0].is_empty() && lines[1].is_empty() {
+            return Ok(None);
+        }
+        let surfaces = [SrfIndex::First, SrfIndex::Second];
+        let mut uvs = surfaces.map(|s| at_pt.uv_pos(s));
+        let mut came = [(Side::Left, Side::Left); 2];
+        let mut goes = came;
+        let mut leaving: [(Option<f64>, Option<f64>); 2] = [(None, None); 2];
+        for ((((s, kl), uv), (came, goes)), leaving) in surfaces
+            .into_iter()
+            .zip(&lines)
+            .zip(uvs.iter_mut())
+            .zip(came.iter_mut().zip(goes.iter_mut()))
+            .zip(leaving.iter_mut())
+        {
+            let prev_uv = prev_pt.uv_pos(s);
+            let [u_line, v_line] = kl.within_zero(*uv);
+            if let Some(line) = u_line {
+                let off = line.offset(prev_uv);
+                if off.abs() > kl.zero(line.direction) && line.jumps_at(k, self.surface(s), *uv)? {
+                    let (from, to, sign) = if off < 0.0 {
+                        (Side::Right, Side::Left, 1.0)
+                    } else {
+                        (Side::Left, Side::Right, -1.0)
+                    };
+                    (came.0, goes.0, leaving.0) = (from, to, Some(sign));
+                    *uv = line.put_on(*uv);
+                }
+            }
+            if let Some(line) = v_line {
+                let off = line.offset(prev_uv);
+                if off.abs() > kl.zero(line.direction) && line.jumps_at(k, self.surface(s), *uv)? {
+                    let (from, to, sign) = if off < 0.0 {
+                        (Side::Right, Side::Left, 1.0)
+                    } else {
+                        (Side::Left, Side::Right, -1.0)
+                    };
+                    (came.1, goes.1, leaving.1) = (from, to, Some(sign));
+                    *uv = line.put_on(*uv);
+                }
+            }
+        }
+        if leaving == [(None, None); 2] {
+            return Ok(None);
+        }
+
+        let tol = self.this_approx_tol_3d;
+        let evaluate =
+            |previous: &TsectPnt, sides: [(Side, Side); 2]| -> Result<Option<TsectPnt>> {
+                let mut p = at_pt.clone();
+                match self.compute_point_values_on(k, uvs, &mut p, Some(previous), None, sides) {
+                    Ok(()) => {}
+                    Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                    Err(_) => return Ok(None),
+                }
+                let kept = surfaces
+                    .into_iter()
+                    .zip(uvs)
+                    .all(|(s, uv)| p.uv_pos(s) == uv);
+                let gap = p
+                    .srf_pos(SrfIndex::First)
+                    .distance(p.srf_pos(SrfIndex::Second));
+                p.curve_parameter = at_pt.curve_parameter;
+                p.deviation = at_pt.deviation;
+                p.corner = false;
+                Ok(
+                    (kept && gap <= tol && p.point_type == IntersectionPointType::Crossing)
+                        .then_some(p),
+                )
+            };
+        let Some(mut on) = evaluate(&prev_pt, came)? else {
+            return Ok(None);
+        };
+        // Drop any candidate line that the departing derivative does not cross (e.g. a second
+        // knot line only touched tangentially at the same point), keeping it on its arriving
+        // side while turning the corner across the lines that are truly crossed.
+        let mut corner_opt = None;
+        for _ in 0..4 {
+            let Some(cand) = evaluate(&on, goes)? else {
+                return Ok(None);
+            };
+            let mut dropped = false;
+            for ((s, (came_s, goes_s)), (lu, lv)) in surfaces
+                .into_iter()
+                .zip(came.iter().zip(goes.iter_mut()))
+                .zip(leaving.iter_mut())
+            {
+                let d = cand.uv_deriv(s);
+                if let Some(sign) = *lu {
+                    if d.x * sign <= 0.0 {
+                        *lu = None;
+                        goes_s.0 = came_s.0;
+                        dropped = true;
+                    }
+                }
+                if let Some(sign) = *lv {
+                    if d.y * sign <= 0.0 {
+                        *lv = None;
+                        goes_s.1 = came_s.1;
+                        dropped = true;
+                    }
+                }
+            }
+            if leaving == [(None, None); 2] {
+                return Ok(None);
+            }
+            if !dropped {
+                corner_opt = Some(cand);
+                break;
+            }
+        }
+        let Some(mut corner) = corner_opt else {
+            return Ok(None);
+        };
+        // Only re-test the arriving span when `at` was moved or had non-arriving tangents
+        // (e.g. snapped by `trace_test` onto a through point on the knot line).
+        let changed = on.uv_pos(SrfIndex::First) != at_pt.uv_pos(SrfIndex::First)
+            || on.uv_pos(SrfIndex::Second) != at_pt.uv_pos(SrfIndex::Second)
+            || on.uv_deriv(SrfIndex::First) != at_pt.uv_deriv(SrfIndex::First)
+            || on.uv_deriv(SrfIndex::Second) != at_pt.uv_deriv(SrfIndex::Second);
+        if changed {
+            on.corner = at_pt.corner;
+            *self.point_mut(at)? = on;
+            let acc = match self.test_span_accuracy(k, prev, at) {
+                Ok(acc) => Some(acc),
+                Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                Err(_) => None,
+            };
+            let Some(acc) = acc.filter(|acc| acc.found_good_point) else {
+                *self.point_mut(at)? = at_pt;
+                return Ok(None);
+            };
+            if let Some(d) = acc.deviation_found {
+                self.point_mut(at)?.deviation = d;
+            }
+        }
+        corner.corner = true;
+        Ok(Some(corner))
+    }
+
     /// Not upstream (solidcraft#19261): the intersection point beside a seam, for the
     /// corrected UV points `uvs` of a trace step from `prev`, when they lie on the seam of a
     /// closed direction that runs along the curve there
@@ -2792,6 +3713,138 @@ pub fn update_tsect_point_at_with<'s, V: super::p4::IntersectorVirtuals<'s> + ?S
     Ok(())
 }
 
+/// Snap a trace step to a target, keeping a knot station's arriving evaluation.
+/// A target inside the arriving span may shorten it if the new span passes the same tests.
+fn snap_trace_point<'s, V: super::p4::IntersectorVirtuals<'s> + ?Sized>(
+    v: &mut V,
+    k: &Kernel,
+    prev: TsectId,
+    next: TsectId,
+    target: TsectId,
+    uvs: Option<[Point2; 2]>,
+) -> Result<bool> {
+    let si = v.intersector_mut();
+    let target_point = si.point(target)?;
+    let surfaces = [SrfIndex::First, SrfIndex::Second];
+    let uvs = uvs.unwrap_or_else(|| surfaces.map(|s| target_point.uv_pos(s)));
+    if si.knot_departure.as_ref().is_none_or(|(id, _)| *id != next) {
+        update_tsect_point_at_with(v, k, prev, next, target, uvs)?;
+        return Ok(true);
+    }
+
+    let mut snapped = si.point(next)?.clone();
+    snapped.user_doubles = target_point.user_doubles;
+    snapped.user_pointer.clone_from(&target_point.user_pointer);
+    let uv_tol = si.trace_uv_tolerances();
+    let at_station = surfaces.into_iter().all(|s| {
+        snapped.uv_pos(s).distance(*at(&uvs, s)) <= *at(&uv_tol, s)
+            && snapped.crv_pos().distance(target_point.srf_pos(s)) <= si.this_approx_tol_3d
+    });
+    if !at_station {
+        let from = si.point(prev)?;
+        let (station_pos, station_deriv, station_param) = (
+            snapped.crv_pos(),
+            snapped.crv_deriv(),
+            snapped.curve_parameter,
+        );
+        // A target on or over a knot line belongs to that station or to the departing span.
+        if surfaces.into_iter().any(|s| {
+            at(&si.trace_knot_lines, s).as_ref().is_some_and(|lines| {
+                let prev_uv = from.uv_pos(s);
+                let station_uv = snapped.uv_pos(s);
+                let target_uv = *at(&uvs, s);
+                lines.crossed_lines(prev_uv, station_uv, true).any(|line| {
+                    let a = line.offset(prev_uv);
+                    let b = line.offset(target_uv);
+                    line.offset(station_uv) == 0.0
+                        && !((a < 0.0 && b < 0.0) || (a > 0.0 && b > 0.0))
+                })
+            })
+        }) {
+            return Ok(false);
+        }
+        let side = |a, b| if a < b { Side::Right } else { Side::Left };
+        let sides = surfaces.map(|s| {
+            let a = from.uv_pos(s);
+            let b = at(&uvs, s);
+            (side(a.x, b.x), side(a.y, b.y))
+        });
+        si.compute_point_values_on(k, uvs, &mut snapped, Some(from), None, sides)?;
+        // A target after the station belongs to the departing span.
+        let delta = snapped.crv_pos() - from.crv_pos();
+        snapped.curve_parameter = from.curve_parameter + delta.length();
+        let gap = snapped
+            .srf_pos(SrfIndex::First)
+            .distance(snapped.srf_pos(SrfIndex::Second));
+        if !(delta.dot(from.crv_deriv()) > 0.0
+            && (snapped.crv_pos() - station_pos).dot(station_deriv) < 0.0
+            && from.curve_parameter < snapped.curve_parameter
+            && snapped.curve_parameter < station_param)
+        {
+            return Ok(false);
+        }
+        if !gap.is_finite() || gap > si.this_approx_tol_3d {
+            return Err(SolidError::intersect(
+                OP_UPDATE,
+                IntersectFailure::ApproachNotCertified { points: 0 },
+            ));
+        }
+        check_snapped_span_domains(si, from, &snapped, uv_tol)?;
+        let original = std::mem::replace(si.point_mut(next)?, snapped.clone());
+        let accuracy = si.test_span_accuracy(k, prev, next);
+        *si.point_mut(next)? = original;
+        let accuracy = accuracy?;
+        if !accuracy.found_good_point {
+            return Err(SolidError::intersect(
+                OP_UPDATE,
+                IntersectFailure::ApproachNotCertified { points: 0 },
+            ));
+        }
+        snapped.deviation = snapped
+            .deviation
+            .max(accuracy.deviation_found.unwrap_or_default());
+    }
+    let parameter = snapped.curve_parameter;
+    *si.point_mut(next)? = snapped;
+    let target_point = si.point_mut(target)?;
+    if target_point.curve_parameter < 0.0 {
+        target_point.curve_parameter = parameter;
+    }
+    Ok(true)
+}
+
+/// Check the extrema of each UV Hermite span before the sampled accuracy test can clamp them.
+fn check_snapped_span_domains(
+    si: &SurfaceIntersector<'_>,
+    from: &TsectPnt,
+    to: &TsectPnt,
+    uv_tol: [f64; 2],
+) -> Result<()> {
+    let step = to.curve_parameter - from.curve_parameter;
+    for (i, s) in [SrfIndex::First, SrfIndex::Second].into_iter().enumerate() {
+        let uv_span = HermiteCurve::from_2d(
+            from.uv_pos(s),
+            from.uv_deriv(s) * step,
+            to.uv_pos(s),
+            to.uv_deriv(s) * step,
+            2,
+        );
+        let mut bounds = Extent3d::new();
+        uv_span.calculate_bounding_box(Some(&mut bounds), None, None)?;
+        let lo = Point2::new(bounds.min_at(0), bounds.min_at(1));
+        let hi = Point2::new(bounds.max_at(0), bounds.max_at(1));
+        let domain = at(&si.uv_domains, s);
+        let tolerance = *at(&uv_tol, s);
+        if !domain.contains_point(lo, tolerance) || !domain.contains_point(hi, tolerance) {
+            return Err(SolidError::intersect(
+                OP_UPDATE,
+                IntersectFailure::PointOutsideDomain { surface: i },
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Not upstream (#17218): the through point's uv on each surface, moved by whole periods
 /// (where `si` has one) to the image nearest `prev`'s uv.
 ///
@@ -2869,18 +3922,16 @@ pub fn test_point_with<'s, V: super::p4::IntersectorVirtuals<'s> + ?Sized>(
         let mut shifted = through_tsp;
         *shifted.uv_pos_mut(SrfIndex::First) = uvs[0];
         *shifted.uv_pos_mut(SrfIndex::Second) = uvs[1];
-        if on_through
+        if (on_through
             || is_point_on_tsect_curve(
                 k,
                 &shifted,
                 v.intersector().point(p1)?,
                 v.intersector().point(next)?,
                 tol,
-            )?
+            )?)
+            && snap_trace_point(v, k, p1, next, through, Some(uvs))?
         {
-            // modify the rNextTSP to correspond to the through point
-            update_tsect_point_at_with(v, k, p1, next, through, uvs)?;
-
             // remove the through point from the list - we're done with it
             unlink(&mut v.intersector_mut().through_points, through);
 
@@ -2937,10 +3988,8 @@ pub fn test_point_with<'s, V: super::p4::IntersectorVirtuals<'s> + ?Sized>(
             v.intersector().point(p1)?,
             v.intersector().point(next)?,
             tol,
-        )? {
-            // Modify the rNextTSP to correspond to that start point
-            update_tsect_point_with(v, k, p1, next, start)?;
-
+        )? && snap_trace_point(v, k, p1, next, start, None)?
+        {
             // Remove the start point we just crossed (not singular or tangent ones)
             let next_type = v.intersector().point(next)?.point_type;
             let start_tsp = v.intersector().point(start)?.clone();
@@ -3023,9 +4072,9 @@ pub fn test_point_with<'s, V: super::p4::IntersectorVirtuals<'s> + ?Sized>(
                         v.intersector().point(next)?,
                         tol,
                     )?)
+                && snap_trace_point(v, k, p1, next, sp, None)?
             {
                 // Have found loop around
-                update_tsect_point_with(v, k, p1, next, sp)?;
                 v.intersector_mut().curve_is_closed = true;
                 return Ok(Some(true));
             }
@@ -3054,8 +4103,7 @@ pub fn test_point_with<'s, V: super::p4::IntersectorVirtuals<'s> + ?Sized>(
                     on_seam = true;
                 }
             }
-            if !on_seam {
-                update_tsect_point_with(v, k, p1, next, ep)?;
+            if !on_seam && snap_trace_point(v, k, p1, next, ep, None)? {
                 return Ok(Some(true));
             }
         }
@@ -3635,6 +4683,163 @@ mod tests {
         assert_eq!(p.point_type, IntersectionPointType::Undefined);
         assert_eq!(p.uv_param_type, [[ExtentPointType::Start; 2]; 2]);
         assert_eq!(p.crv_pos(), Vec3::ZERO);
+    }
+
+    /// The intersection is the straight line x = y, z = 0. Its first surface parameter
+    /// changes speed at v = 1/2, where y = 1/4. The arriving Hermite span must end at that
+    /// line so it uses the tangent from the arriving side at both ends.
+    #[test]
+    fn a_crossing_step_lands_on_a_smooth_surface_knot() {
+        trace_across_a_smooth_surface_knot(None);
+    }
+
+    #[test]
+    fn a_through_point_on_a_smooth_knot_preserves_the_incoming_trim() {
+        trace_across_a_smooth_surface_knot(Some(0.0));
+    }
+
+    #[test]
+    fn a_rounded_through_point_on_a_smooth_knot_keeps_the_departure() {
+        trace_across_a_smooth_surface_knot(Some(EFF_ZERO / 8.0));
+    }
+
+    fn trace_across_a_smooth_surface_knot(snap: Option<f64>) {
+        use crate::curve::curve::CurveKind;
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+
+        let k = Kernel::default();
+        let net = [0.0, 1.0].map(|x| {
+            [0.0, 0.25, 1.0]
+                .map(|y| CPoint::new(x, y, 0.0, NOW))
+                .to_vec()
+        });
+        let surface = Surface::from(
+            BSplineSurface::from_data(
+                1,
+                2,
+                1,
+                1,
+                3,
+                4,
+                &net,
+                &[0.0, 0.0, 1.0, 1.0],
+                &[0.0, 0.0, 0.5, 1.0, 1.0],
+            )
+            .expect("surface"),
+        );
+        let diagonal = std::f64::consts::FRAC_1_SQRT_2;
+        let z = if snap.is_some() { -1.0 } else { 1.0 };
+        let cutter = plane(
+            [0.0, 0.0, -0.5 * z],
+            [diagonal, diagonal, 0.0],
+            [0.0, 0.0, z],
+        );
+        let mut si = intersector(&k, &surface, &cutter);
+        si.this_approx_tol_3d = 1e-5;
+        let mut direction = TsectPnt::new();
+        direction.curve_pv[1] = Vec3::new(1.0, 1.0, 0.0);
+        let mut start = TsectPnt::new();
+        si.compute_point_values(
+            &k,
+            [Point2::new(0.2, 0.4), Point2::new(0.2 / diagonal, 0.5)],
+            &mut start,
+            Some(&direction),
+            None,
+        )
+        .expect("start");
+        assert!(start.crv_deriv().x > 0.0);
+        let exactly_on_knot = [Point2::new(0.25, 0.5), Point2::new(0.25 / diagonal, 0.5)];
+        assert!(si
+            .crossing_at_smooth_knot(&k, &start, exactly_on_knot)
+            .expect("step ending on the line")
+            .is_some());
+
+        let prev = si.alloc_point(start);
+        let next = si.alloc_point(TsectPnt::new());
+        let step = si.compute_next_point(&k, prev, 0.15, next).expect("step");
+        assert!(step.found_good_point, "{step:?}");
+        let end = si.point(next).expect("arrival point");
+        assert_eq!(end.uv_pos(SrfIndex::First).y, 0.5);
+        assert!(end.crv_pos().distance(Vec3::new(0.25, 0.25, 0.0)) < 1e-12);
+        let arriving = end.uv_deriv(SrfIndex::First);
+        assert!((arriving.y - 2.0 * arriving.x).abs() < 1e-12);
+
+        let through = snap.map(|roundoff| {
+            let mut uvs = exactly_on_knot;
+            uvs[1].x -= roundoff;
+            let mut point = TsectPnt::new();
+            si.compute_point_values(&k, uvs, &mut point, None, None)
+                .expect("through point");
+            assert!(point.crv_deriv().x < 0.0);
+            let id = si.alloc_point(point);
+            if roundoff > 0.0 {
+                let station = si.point(next).unwrap().curve_parameter;
+                assert!(snap_trace_point(&mut si, &k, prev, next, id, None).unwrap());
+                assert_eq!(
+                    si.point(next).unwrap().curve_parameter,
+                    station,
+                    "rounding in the other chart must leave the solved station in place"
+                );
+            }
+            si.add_through_point(id).expect("register through point");
+            id
+        });
+        si.trace_curve(&k, prev, &[])
+            .expect("trace across the line");
+        if let Some(id) = through {
+            assert!(
+                !si.through_points.contains(&id),
+                "trace must snap to the through point"
+            );
+        }
+        let mut curves = TsectCurves::default();
+        si.flush_curve(&k, &mut curves).expect("flush the trace");
+        assert_eq!(curves.curves_3d.len(), 1);
+        let uv = &curves.uv_curves[0][0];
+        let CurveKind::BSpline(spline) = uv.kind() else {
+            panic!("expected a B-spline trim");
+        };
+        let (knots, _) = spline.knots(None).expect("trim knots");
+        let stations: Vec<_> = knots
+            .iter()
+            .copied()
+            .filter(|&t| {
+                uv.evaluate_point(&k, t)
+                    .expect("trim point")
+                    .distance(Vec3::new(0.25, 0.5, 0.0))
+                    < 1e-12
+            })
+            .collect();
+        let [station] = stations.as_slice() else {
+            panic!("expected one knot station, got {stations:?}");
+        };
+        let before_knot = knots.iter().rev().copied().find(|t| t < station).unwrap();
+        let t = (before_knot + station) / 2.0;
+        let spatial = curves.curves_3d[0].evaluate_point(&k, t).unwrap();
+        for (support, trims) in [&surface, &cutter].into_iter().zip(&curves.uv_curves) {
+            let trim = &trims[0];
+            let trim = trim.evaluate_point(&k, t).unwrap();
+            let image = support
+                .evaluate_point(&k, Point2::new(trim.x, trim.y))
+                .unwrap();
+            let error = image.distance(spatial);
+            assert!(
+                error <= si.this_approx_tol_3d,
+                "incoming trim error {error}"
+            );
+        }
+        let before = uv.evaluate(&k, *station, 1, false, false).unwrap()[1];
+        let after = uv.evaluate(&k, *station, 1, true, false).unwrap()[1];
+        assert!(before.x > 0.0 && after.x > 0.0);
+        assert!((before.y / before.x - 2.0).abs() < 1e-10);
+        assert!((after.y / after.x - 2.0 / 3.0).abs() < 1e-10);
+        assert!(
+            curves.curves_3d[0]
+                .evaluate_point(&k, *station)
+                .unwrap()
+                .distance(Vec3::new(0.25, 0.25, 0.0))
+                < 1e-12
+        );
     }
 
     #[test]
@@ -4431,5 +5636,232 @@ mod tests {
                 used[mate.expect("checked")] = true;
             }
         }
+    }
+
+    /// #32914: crossing an interior `C0` knot line of a B-spline surface where `S_v` jumps
+    /// (smooth normal, 5x speed jump at `v = 1`) must end a span on `v = 1` and turn the UV
+    /// corner there instead of bending smoothly across it, while a `C1` knot line with
+    /// matching derivatives inserts no corner.
+    #[test]
+    fn crossing_a_c0_knot_line_turns_a_corner_without_notching_the_uv_trim() {
+        use crate::curve::curve::CurveKind;
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::math::CPoint;
+        use crate::nurbs::srf_basic::Surface as NlSurface;
+        use crate::surface::plane::Plane;
+
+        let k = Kernel::default();
+        let make_sheet = |y_mid: f64| -> Surface {
+            // Degree (2, 2) B-spline on u in [0, 10], v in [0, 2] with an interior double
+            // knot at v = 1 (multiplicity 2 = degree). z = 0.05 * (u - 5)^2 is quadratic in u;
+            // y is piecewise linear in v: [0, y_mid] on v in [0, 1], [y_mid, 12] on v in [1, 2].
+            let u_vals = [0.0, 5.0, 10.0];
+            let z_vals = [1.25, -1.25, 1.25];
+            let y_vals = [0.0, 0.5 * y_mid, y_mid, 0.5 * (y_mid + 12.0), 12.0];
+            let rows: Vec<Vec<CPoint>> = u_vals
+                .iter()
+                .zip(z_vals)
+                .map(|(&u, z)| y_vals.iter().map(|&y| CPoint::new(u, y, z, 1.0)).collect())
+                .collect();
+            let net = NlSurface::new(
+                rows,
+                2,
+                2,
+                vec![0.0, 0.0, 0.0, 10.0, 10.0, 10.0],
+                vec![0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 2.0],
+            )
+            .expect("sheet net");
+            Surface::from(BSplineSurface::from_nurb(net, false))
+        };
+
+        // Oblique plane x = y, normal (1, -1, 0) / sqrt(2), spanning x = y in [-1, 13], z in [-5, 5].
+        let plane = Surface::from(Plane::new(
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 1.0, 0.0).unitize().expect("u"),
+            Vec3::new(0.0, 0.0, 1.0),
+            Vec2::new(1.0, 1.0),
+            &Extent2d::from_bounds(-2.0, -5.0, 20.0, 5.0),
+        ));
+
+        // Case 1: 5x speed jump across v = 1 (y in [0, 2] then [2, 12]).
+        let c0_sheet = make_sheet(2.0);
+        let d0 = c0_sheet.natural_uv_domain_with_nurb(&k).expect("d0");
+        let d1 = plane.natural_uv_domain_with_nurb(&k).expect("d1");
+        let sols = c0_sheet
+            .global_surface_intersect(&k, &d0, &plane, &d1, [true, true], Some(1e-5), None)
+            .expect("intersect");
+        assert_eq!(sols.curves_3d.len(), 1, "expected one intersection curve");
+        let uv_curve = sols.surface1_uv_curves[0].as_ref().expect("uv1");
+        let CurveKind::BSpline(uv_trim) = uv_curve.kind() else {
+            panic!("expected B-spline UV trim");
+        };
+        let (knots, _) = uv_trim.knots(None).expect("knots");
+        let mut found_corner_at_v1 = false;
+        for &knot in &knots {
+            if knot > knots[0] && knot < *knots.last().expect("last") {
+                let pt = uv_trim.evaluate_point(knot).expect("eval knot");
+                if (pt.y - 1.0).abs() < 1e-9 && (pt.x - 2.0).abs() < 1e-6 {
+                    let left = uv_trim.evaluate(knot, 1, false, false).expect("left")[1]
+                        .unitize()
+                        .expect("u_left");
+                    let right = uv_trim.evaluate(knot, 1, true, false).expect("right")[1]
+                        .unitize()
+                        .expect("u_right");
+                    // Exact slopes du/dv = 2 and du/dv = 10 have cosine (2*10 + 1) / sqrt(5 * 101) ~ 0.934.
+                    assert!(
+                        left.dot(right) < 0.95,
+                        "expected sharp UV tangent turn at (u=2, v=1), got dot={}",
+                        left.dot(right)
+                    );
+                    found_corner_at_v1 = true;
+                }
+            }
+        }
+        assert!(
+            found_corner_at_v1,
+            "expected knot with sharp UV corner at (u=2, v=1); knots={knots:?}"
+        );
+        // Verify the UV trim tracks the exact piecewise-linear locus u = 2v (v<=1) and
+        // u = 2 + 10(v-1) (v>=1) with zero smoothing notch across v = 1.
+        let ivl = uv_trim.natural_interval();
+        for i in 0..=200 {
+            let t = ivl.min() + (f64::from(i) / 200.0) * ivl.length();
+            let uv = uv_trim.evaluate_point(t).expect("sample");
+            let expected_u = if uv.y <= 1.0 {
+                2.0 * uv.y
+            } else {
+                2.0 + 10.0 * (uv.y - 1.0)
+            };
+            assert!(
+                (uv.x - expected_u).abs() < 1e-5,
+                "at t={t} uv=({},{}) expected u={expected_u}",
+                uv.x,
+                uv.y
+            );
+        }
+
+        // Case 2: C1 double knot at v = 1 (y_mid = 6 -> constant speed 6 on both sides).
+        let c1_sheet = make_sheet(6.0);
+        let d0_c1 = c1_sheet.natural_uv_domain_with_nurb(&k).expect("d0_c1");
+        let sols_c1 = c1_sheet
+            .global_surface_intersect(&k, &d0_c1, &plane, &d1, [true, true], Some(1e-5), None)
+            .expect("intersect c1");
+        assert_eq!(sols_c1.curves_3d.len(), 1);
+        let uv_c1_curve = sols_c1.surface1_uv_curves[0].as_ref().expect("uv1 c1");
+        let CurveKind::BSpline(uv_c1) = uv_c1_curve.kind() else {
+            panic!("expected B-spline UV trim");
+        };
+        let (knots_c1, _) = uv_c1.knots(None).expect("knots c1");
+        for &knot in &knots_c1 {
+            if knot > knots_c1[0] && knot < *knots_c1.last().expect("last") {
+                let left = uv_c1.evaluate(knot, 1, false, false).expect("left c1")[1]
+                    .unitize()
+                    .expect("u_left c1");
+                let right = uv_c1.evaluate(knot, 1, true, false).expect("right c1")[1]
+                    .unitize()
+                    .expect("u_right c1");
+                assert!(
+                    left.dot(right) > 1.0 - 1e-9,
+                    "C1 double knot should keep smooth UV tangents at knot {knot}, got dot={}",
+                    left.dot(right)
+                );
+            }
+        }
+    }
+
+    /// Regression for #32914 follow-ups:
+    /// 1. A step starting within parameter zero of a `C0` knot line is leaving that line, not
+    ///    crossing it, so `crossed_sorted` must not clip it back onto the knot.
+    /// 2. At the intersection of two `C0` knot lines (`u = 1` and `v = 1`), touching `v = 1`
+    ///    tangentially while crossing `u = 1` must still turn the corner across `u = 1`.
+    #[test]
+    fn touched_knot_line_does_not_cancel_crossed_corner_and_starting_on_knot_leaves() {
+        use crate::curve::curve::CurveKind;
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::math::CPoint;
+        use crate::nurbs::srf_basic::Surface as NlSurface;
+
+        let k = Kernel::default();
+        // Flat B-spline sheet on u, v in [0, 2] with C0 double knots at u = 1 and v = 1:
+        // x(u) = 2u on [0, 1], 2 + 4(u - 1) on [1, 2]; y(v) = 2v on [0, 1], 2 + 4(v - 1) on [1, 2].
+        let xs = [0.0, 1.0, 2.0, 4.0, 6.0];
+        let ys = [0.0, 1.0, 2.0, 4.0, 6.0];
+        let rows: Vec<Vec<CPoint>> = xs
+            .iter()
+            .map(|&x| ys.iter().map(|&y| CPoint::new(x, y, 0.0, 1.0)).collect())
+            .collect();
+        let net = NlSurface::new(
+            rows,
+            2,
+            2,
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 2.0],
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 2.0],
+        )
+        .expect("sheet net");
+        let sheet = Surface::from(BSplineSurface::from_nurb(net, false));
+        let d0 = sheet.natural_uv_domain_with_nurb(&k).expect("d0");
+
+        // 1. Starting within parameter zero of v = 1 must not report a crossing of v = 1.
+        let kl = KnotLines::of_trace(&k, &sheet, &d0).expect("kl");
+        assert!(
+            kl.crossed_sorted(Point2::new(0.5, 1.0 + 1e-13), Point2::new(0.5, 0.2))
+                .is_empty(),
+            "departing from within zero of a knot line must not clip back onto it"
+        );
+        assert_eq!(
+            kl.crossed_sorted(Point2::new(0.5, 0.2), Point2::new(0.5, 1.5))
+                .len(),
+            1
+        );
+
+        // 2. Parabolic cylinder y = 2 - 0.25 * (x - 2)^2 extruded in z in [-1, 1].
+        // Exact quadratic Bezier for x in [0, 4]: (0, 1), (2, 3), (4, 1) -> midpoint (2, 2).
+        let p_rows: Vec<Vec<CPoint>> = [(0.0, 1.0), (2.0, 3.0), (4.0, 1.0)]
+            .iter()
+            .map(|&(x, y)| {
+                [-1.0, 1.0]
+                    .iter()
+                    .map(|&z| CPoint::new(x, y, z, 1.0))
+                    .collect()
+            })
+            .collect();
+        let p_net = NlSurface::new(
+            p_rows,
+            2,
+            1,
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            vec![0.0, 0.0, 1.0, 1.0],
+        )
+        .expect("parabola net");
+        let para = Surface::from(BSplineSurface::from_nurb(p_net, false));
+        let d1 = para.natural_uv_domain_with_nurb(&k).expect("d1");
+
+        let sols = sheet
+            .global_surface_intersect(&k, &d0, &para, &d1, [true, true], Some(1e-5), None)
+            .expect("intersect");
+        assert_eq!(sols.curves_3d.len(), 1, "expected one intersection curve");
+        let uv_curve = sols.surface1_uv_curves[0].as_ref().expect("uv1");
+        let CurveKind::BSpline(uv_trim) = uv_curve.kind() else {
+            panic!("expected B-spline UV trim");
+        };
+        let (knots, _) = uv_trim.knots(None).expect("knots");
+        let mut found_speed_jump = false;
+        for &knot in &knots {
+            if knot > knots[0] && knot < *knots.last().expect("last") {
+                let pt = uv_trim.evaluate_point(knot).expect("eval knot");
+                if (pt.x - 1.0).abs() < 1e-8 && (pt.y - 1.0).abs() < 1e-6 {
+                    let dl = uv_trim.evaluate(knot, 1, false, false).expect("left")[1].length();
+                    let dr = uv_trim.evaluate(knot, 1, true, false).expect("right")[1].length();
+                    let ratio = dl.max(dr) / dl.min(dr).max(1e-30);
+                    if ratio > 1.8 && ratio < 2.2 {
+                        found_speed_jump = true;
+                    }
+                }
+            }
+        }
+        assert!(
+            found_speed_jump,
+            "crossing u = 1 while touching v = 1 must keep the 2x UV speed jump corner at (1, 1); knots={knots:?}"
+        );
     }
 }

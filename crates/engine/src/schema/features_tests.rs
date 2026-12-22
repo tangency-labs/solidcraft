@@ -24,6 +24,7 @@ fn schemas_and_the_key_check_agree() {
             "angle",
             "axis",
             "bodies",
+            "body_features",
             "body_name",
             "body_names",
             "carry",
@@ -93,6 +94,7 @@ fn schemas_and_the_key_check_agree() {
             "symmetric_offset",
             "taper",
             "taper2",
+            "target_features",
             "targets",
             "thickness",
             "thickness2",
@@ -136,6 +138,7 @@ fn schemas_and_the_key_check_agree() {
             "profiles",
             "sketch",
             "symmetric",
+            "target_features",
             "targets",
             "to",
             "touching",
@@ -238,19 +241,20 @@ fn schemas_and_the_key_check_agree() {
             "path_body",
             "path_edges",
             "path_sketch",
+            "target_features",
             "targets",
             "wall",
         ],
     );
     assert_keys(
         input_schema_for::<BoundingSolidParams>(),
-        &["bodies", "body_name", "body_names", "component", "margin", "margins", "name", "participants"],
+        &["bodies", "body_features", "body_name", "body_names", "component", "margin", "margins", "name", "participants"],
     );
-    assert_keys(input_schema_for::<ScaleParams>(), &["about", "bodies", "factor", "factors", "name", "origin", "participants"]);
-    assert_keys(input_schema_for::<OffsetPlaneParams>(), &["base", "centred", "name", "offset", "participants", "through"]);
+    assert_keys(input_schema_for::<ScaleParams>(), &["about", "bodies", "body_features", "factor", "factors", "name", "origin", "participants"]);
+    assert_keys(input_schema_for::<OffsetPlaneParams>(), &["base", "centred", "name", "offset", "participants", "reverse", "through"]);
     assert_keys(
         input_schema_for::<PlaneAtAngleParams>(),
-        &["angle", "axis", "base", "direction_only", "name", "participants", "pivot", "through_axis"],
+        &["angle", "axis", "base", "direction_only", "name", "participants", "pivot", "reverse", "through_axis"],
     );
     assert_keys(
         input_schema_for::<MirrorParams>(),
@@ -303,7 +307,7 @@ fn schemas_and_the_key_check_agree() {
     );
     assert_keys(
         input_schema_for::<ChamferParams>(),
-        &["angle", "body", "body_name", "body_names", "distance", "distance2", "edges", "flip", "name", "participants", "tangent_chain"],
+        &["angle", "body", "body_name", "body_names", "corner", "distance", "distance2", "edges", "flip", "name", "participants", "tangent_chain"],
     );
 }
 
@@ -326,6 +330,7 @@ fn combine_schema_and_the_key_check_agree() {
             "participants",
             "placement",
             "target",
+            "tool_features",
             "tools",
             "touching",
         ],
@@ -356,6 +361,7 @@ fn combine_schema_and_the_key_check_agree() {
             "participants",
             "series",
             "single_face_selection",
+            "start_on_face",
             "starts",
             "steep_flank",
             "tip",
@@ -526,7 +532,7 @@ fn strict_keeps_todays_errors() {
         ("solid.thread", json!({"face": [3, 0, 5], "steep_flank": "middle"})),
         ("solid.thread", json!({"face": [3, 0, 5], "steep_flank": "end"})),
         ("solid.thread", json!({"face": [3, 0, 5], "tip": "chamfer"})),
-        ("solid.thread", json!({"face": [3, 0, 5], "tip": "end"})),
+        ("solid.thread", json!({"face": [3, 0, 5], "tip": "middle"})),
         ("solid.thread", json!({"face": [3, 0, 5], "chamfer_angle": 30})),
         ("solid.thread", json!({"face": [3, 0, 5], "ease_in": 1})),
         ("solid.thread", json!({"face": [3, 0, 5], "ease_out": true})),
@@ -680,6 +686,7 @@ fn sweep_schemas_and_the_key_check_agree() {
         "path_sketch",
         "profiles",
         "sketch",
+        "target_features",
         "targets",
         "touching",
         "whole_curves",
@@ -1155,7 +1162,8 @@ fn fillet_replies_match_its_output_schema() {
     );
     run(json!({"edges": boss, "radius": "1 mm", "turn": "Swept"}));
     run(json!({"edges": boss, "radius": 1, "turn": "swept", "fit": "reduce"}));
-    let reduced = run(json!({"edges": [[20, 0, 10]], "radius": 15, "fit": "reduce"}));
+    // the boss's four top edges at 6, wider than its 5 high sides and 10 wide top: reduced
+    let reduced = run(json!({"edges": [[20, 10, 15], [25, 15, 15], [20, 20, 15], [15, 15, 15]], "radius": 6, "fit": "reduce"}));
     assert!(reduced.get("radius_applied").is_some_and(Value::is_number) && reduced.get("radii_applied").is_some_and(Value::is_array), "{reduced}");
     run(json!({"edges": [[20, 0, 10]], "radius": 1, "type": "chord"}));
     run(json!({"edges": [[20, 0, 10]], "type": "two_distance", "distance": 1, "distance2": "2 mm", "flip": true}));
@@ -1186,6 +1194,10 @@ fn chamfer_check_takes_what_the_schema_allows() {
         (json!({"edges": [[0, 0, 0]], "distance": 1, "angle": "30 deg", "flip": true, "tangent_chain": false, "body": "B", "name": "Bevel"}), true),
         (json!({"edges": [[0, 0, 0]], "distance": 1, "distance2": null, "angle": null, "flip": null, "body": null, "tangent_chain": null}), true),
         (json!({"edges": [[0, 0, 0]], "distance": 1, "distance2": 1, "angle": 30}), true),
+        (json!({"edges": [[0, 0, 0]], "distance": 1, "corner": "chamfer"}), true),
+        (json!({"edges": [[0, 0, 0]], "distance": 1, "corner": null}), true),
+        (json!({"edges": [[0, 0, 0]], "distance": 1, "corner": "round"}), false),
+        (json!({"edges": [[0, 0, 0]], "distance": 1, "corner": 1}), false),
         (json!({"edges": [[0, 0, 0]]}), false),
         (json!({"distance": 1}), false),
         (json!({"edges": [], "distance": 1}), false),
@@ -1230,7 +1242,10 @@ fn chamfer_replies_with_feature_result() {
     run(json!({"edges": boss, "distance": 1, "distance2": "0.5 mm", "flip": true, "tangent_chain": true, "body": "B", "name": "Bevel"}));
     run(json!({"edges": [[40, 15, 10]], "distance": "1 mm", "angle": "30 deg"}));
     run(json!({"edges": [{"body": "B", "index": 0}], "distance": 0.5, "tangent_chain": false}));
-    run(json!({"edges": [[20, 30, 10]], "distance": 1, "distance2": null, "angle": null, "flip": null, "body": null, "tangent_chain": null}));
+    run(
+        json!({"edges": [[20, 30, 10]], "distance": 1, "distance2": null, "angle": null, "flip": null, "body": null, "tangent_chain": null, "corner": null}),
+    );
+    run(json!({"edges": boss, "distance": 1, "corner": "chamfer"}));
 }
 
 /// #12893: Mirror's contract takes what its input schema allows: each call's check finds no issue
@@ -1596,12 +1611,14 @@ fn circular_pattern_schema_and_the_key_check_agree() {
             "angle",
             "axis",
             "bodies",
+            "body",
             "body_name",
             "body_name_start",
             "body_name_template",
             "body_names",
             "components",
             "count",
+            "faces",
             "features",
             "join",
             "name",
@@ -1735,6 +1752,7 @@ fn pattern_schemas_and_the_key_check_agree() {
             "alignment",
             "alignment2",
             "bodies",
+            "body",
             "body_name",
             "body_name_start",
             "body_name_template",
@@ -1750,6 +1768,7 @@ fn pattern_schemas_and_the_key_check_agree() {
             "distance2",
             "extent1",
             "extent2",
+            "faces",
             "features",
             "join",
             "name",
@@ -1932,6 +1951,7 @@ fn the_pattern_checks_take_what_the_schemas_allow() {
         (with(row(), json!({"dir2": [0, 1, 0], "count2": 2, "spacing2": 8, "alignment2": "center", "reversed2": true})), true),
         (with(row(), json!({"dir2": null, "count2": null, "spacing2": null})), true),
         (with(without(row(), "spacing1"), json!({"distance1": "count_extent", "extent1": "80 mm"})), true),
+        (with(without(row(), "spacing1"), json!({"distance1": "count_total", "extent1": "59.74 mm"})), true),
         (with(without(row(), "count1"), json!({"distance1": "spacing_extent", "extent1": 80, "copy_at_end1": true})), true),
         (with(row(), json!({"dir2": [0, 1, 0], "distance2": "spacing_extent", "spacing2": 8, "extent2": 30, "copy_at_end2": false})), true),
         (with(row(), json!({"distance1": null, "distance2": null, "extent1": null, "copy_at_end1": null})), true),
@@ -2317,6 +2337,17 @@ fn mirror_placements_schema_and_contract_agree() {
         let issues = crate::schema::issues("solid.mirror", &p);
         assert_eq!(issues.is_empty(), takes, "{p}: {issues:?}");
         assert_eq!(conforms(schema, schema, &p), takes, "{p}");
+    }
+}
+
+#[test]
+fn thread_end_chamfer_matches_the_input_schema() {
+    let schema = input_schema_for::<ThreadParams>();
+    let schema = schema.as_value();
+    for (tip, valid) in [("end", true), ("middle", false)] {
+        let p = json!({"face": [3, 0, 5], "designation": "M6", "tip": tip, "offset": 2, "from": [3, 0, 10]});
+        assert_eq!(crate::schema::issues("solid.thread", &p).is_empty(), valid, "{p}");
+        assert_eq!(conforms(schema, schema, &p), valid, "{p}");
     }
 }
 
