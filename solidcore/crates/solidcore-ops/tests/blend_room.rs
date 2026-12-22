@@ -3128,7 +3128,7 @@ fn the_edges_of_a_strip_a_few_thousandths_wide_are_chamfered() {
             b = with_tool(b, prism_in(plane, outline, -5.0, 10.0), BooleanOp::Subtract);
         }
         let whole = b.volume(1e-12).unwrap();
-        let edges = picks.map(|p| solidcore_ops::pick::edges(&b, &[p], 1e-4).unwrap()[0]);
+        let edges = picks.map(|p| pick::edges(&b, &[p], 1e-4).unwrap().unwrap()[0]);
         blend(&b, Blend::Chamfer, &edges, &[d; 2], &[], Corners::Filled).unwrap();
         assert!(b.check(CheckLevel::All).unwrap().is_valid());
         let taken = whole - b.volume(1e-12).unwrap();
