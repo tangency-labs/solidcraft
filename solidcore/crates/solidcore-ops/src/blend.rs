@@ -4954,6 +4954,7 @@ fn crossing_in_turns(
             caps: None,
             whole: kind == Blend::Chamfer,
             strips: 0,
+            measured: false,
         };
         if let Some((out, made, _)) = in_turns(body, turned, &sequence)? {
             body.take_from(&out);
@@ -5325,6 +5326,7 @@ fn pinched_wall_in_turns(
             caps: None,
             whole: false,
             strips: 0,
+            measured: false,
         };
         if let Some((out, made, seen)) = in_turns(body, turned, &sequence)? {
             if !body.take_from_unchanged(&out, seen) {
@@ -5493,6 +5495,7 @@ fn turned_over_in_turns(
         caps: None,
         whole: false,
         strips: 0,
+        measured: false,
     };
     match in_turns(body, turned, &[0, 1]) {
         Ok(Some((out, made, _))) => {
@@ -5610,6 +5613,7 @@ fn sides_turned_over_in_turns(
         caps: None,
         whole: false,
         strips: 0,
+        measured: false,
     };
     match in_turns(body, turned, &[0, 1]) {
         Ok(Some((out, ..))) => {
@@ -5636,6 +5640,8 @@ struct Turned<'a> {
     /// (tangency-labs/solidcraft#36478) How many of the turns, from the first, are each the two
     /// long edges of a strip their blends swallow ([`strips_then_the_rest`]).
     strips: usize,
+    /// Whether what the turns after them take is measured even where the strips cut no edge back.
+    measured: bool,
 }
 
 /// How each turn of [`in_turns`] builds its asked edges.
@@ -5711,6 +5717,7 @@ fn in_turns(
         caps,
         whole,
         strips,
+        measured,
     } = turned;
     let (out, seen) = body.copy_counted()?;
     let mut ends_of = Vec::new();
@@ -5751,7 +5758,7 @@ fn in_turns(
             .filter(|&i| turn_of.get(i).copied().flatten() == Some(t))
             .collect();
         let later = sequence.first() != Some(&t);
-        let mut cut_back = false;
+        let mut cut_back = measured;
         let found = with_body("blend_in_turns", &out, |k, b| {
             let (mut at, mut sizes, mut turns_for_at, mut along) =
                 (Vec::new(), Vec::new(), Vec::new(), Vec::new());
@@ -6094,6 +6101,7 @@ fn full_round_in_turns(
         caps: Some(radius),
         whole: false,
         strips: 0,
+        measured: false,
     };
     match in_turns(body, turned, &[0, 1]) {
         Ok(Some((out, made, _))) => {
@@ -8270,8 +8278,8 @@ fn blend_running_out(
 ) -> Result<Option<Vec<usize>>> {
     use solidcore::blend::run_out::{
         plan, plan_past_narrow_ends, plan_past_narrow_side, plan_past_overlapping_strips,
-        plan_past_swallowed_edges, plan_past_swallowed_strip, plan_past_swallowed_strips,
-        swallowed_strips, RunOutKind,
+        plan_past_swallowed_chain, plan_past_swallowed_strip, plan_past_swallowed_strips,
+        RunOutKind,
     };
     let kind = match kind {
         Blend::Chamfer => RunOutKind::Chamfer,
@@ -8302,12 +8310,7 @@ fn blend_running_out(
         let planned = match which {
             RunOutPlan::PastNarrowEnds => plan_past_narrow_ends(k, b, &picked, kind, each)?,
             // bands that overlap on a strip are the strip plans' to hold to what they take
-            RunOutPlan::PastSwallowedEdges
-                if !swallowed_strips(k, b, &picked, kind, each)?.is_empty() =>
-            {
-                None
-            }
-            RunOutPlan::PastSwallowedEdges => plan_past_swallowed_edges(k, b, &picked, kind, each)?,
+            RunOutPlan::PastSwallowedEdges => plan_past_swallowed_chain(k, b, &picked, kind, each)?,
             RunOutPlan::PastOverlappingStrips => {
                 plan_past_overlapping_strips(k, b, &picked, kind, each)?
             }
@@ -8601,7 +8604,7 @@ fn strips_then_the_rest(
     kind: Blend,
     options: BlendOptions,
 ) -> Result<Option<Vec<usize>>> {
-    use solidcore::blend::run_out::{swallowed_strips, RunOutKind};
+    use solidcore::blend::run_out::{overlaps_past_pairs, swallowed_strips, RunOutKind};
     let Asked {
         order,
         edges,
@@ -8634,9 +8637,12 @@ fn strips_then_the_rest(
             .map(|e| native.iter().position(|n| n == e))
             .collect();
         let pairs = swallowed_strips(k, b, &picked, run_out, each)?;
-        Ok(Ok(places.map(|places| (places, pairs))))
+        // two chamfers side by side past a strip's pair: the later one is held to its bar
+        let measured = run_out == RunOutKind::Chamfer
+            && overlaps_past_pairs(k, b, &picked, run_out, each, &pairs)?;
+        Ok(Ok(places.map(|places| (places, pairs, measured))))
     })??;
-    let Some((places, pairs)) = found else {
+    let Some((places, pairs, measured)) = found else {
         return Ok(None);
     };
     if pairs.is_empty() {
@@ -8666,6 +8672,7 @@ fn strips_then_the_rest(
         caps: None,
         whole: kind == Blend::Round,
         strips: pairs.len(),
+        measured,
     };
     let sequence: Vec<usize> = (0..turns).collect();
     let note = crate::session::note();
@@ -8703,7 +8710,7 @@ enum RunOutPlan {
     /// into a curved one ([`solidcore::blend::run_out::plan_past_narrow_ends`]).
     PastNarrowEnds,
     /// Before the executives: a convex chain whose mitred bands swallow one of its edges
-    /// ([`solidcore::blend::run_out::plan_past_swallowed_edges`]).
+    /// ([`solidcore::blend::run_out::plan_past_swallowed_chain`]).
     PastSwallowedEdges,
     /// The two long edges of a narrow flat strip their blends swallow, rounds before the
     /// executives and chamfers after they refused ([`solidcore::blend::run_out::plan_past_swallowed_strip`]).

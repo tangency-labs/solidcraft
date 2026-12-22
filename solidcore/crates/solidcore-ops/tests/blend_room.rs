@@ -2865,19 +2865,40 @@ fn kept(ring: &[[f64; 2]], side: impl Fn([f64; 2]) -> f64) -> Vec<[f64; 2]> {
 #[test]
 fn an_edge_between_two_narrow_faces_is_chamfered_with_the_edges_beyond_both() {
     all_fixes();
-    let outline = [
+    let uneven = [
         [0.0, 0.0],
         [17.0, 0.0],
         [20.0, 2.0],
         [20.0, 12.0],
         [0.0, 12.0],
     ];
-    let part = || prism(&outline.map(|[x, y]| (x, y)), 20.0);
-    for (d, named) in [(4.9, None), (5.1, Some(4203.438259)), (6.0, None)] {
+    // the chamfers of the strip's edge and of the third overlap across the face between them
+    let left = [
+        [0.0, 0.0],
+        [12.1, 0.0],
+        [12.1, 9.0],
+        [1.13, 9.0],
+        [0.0, 5.77],
+    ];
+    let below = [
+        [0.0, 0.0],
+        [6.93, 0.0],
+        [10.3, 1.13],
+        [10.3, 13.1],
+        [0.0, 13.1],
+    ];
+    for (outline, picked, d, named) in [
+        (uneven, [1, 2, 3], 4.9, None),
+        (uneven, [1, 2, 3], 5.1, Some(4203.438259)),
+        (uneven, [1, 2, 3], 6.0, None),
+        (left, [3, 4, 0], 3.7714, None),
+        (below, [1, 2, 0], 3.6588, None),
+    ] {
+        let part = || prism(&outline.map(|[x, y]| (x, y)), 20.0);
         let mut ring = outline.to_vec();
-        for i in 1..4 {
+        for i in picked {
             let v = outline[i];
-            let [a, c] = [outline[i - 1], outline[i + 1]].map(|to| {
+            let [a, c] = [outline[(i + 4) % 5], outline[(i + 1) % 5]].map(|to| {
                 let (x, y) = (to[0] - v[0], to[1] - v[1]);
                 let l = det::sqrt(x * x + y * y);
                 [v[0] + x / l * d, v[1] + y / l * d]
@@ -2890,7 +2911,8 @@ fn an_edge_between_two_narrow_faces_is_chamfered_with_the_edges_beyond_both() {
             .map(|(p, q)| p[0] * q[1] - q[0] * p[1])
             .sum();
         let want = 10.0 * twice;
-        for order in [[1, 2, 3], [3, 2, 1], [2, 3, 1]] {
+        let [p, q, s] = picked;
+        for order in [[p, q, s], [s, q, p], [q, s, p]] {
             let b = part();
             let edges = order.map(|i: usize| edge_at(&b, [outline[i][0], outline[i][1], 10.0]));
             blend(&b, Blend::Chamfer, &edges, &[d; 3], &[], Corners::Filled).unwrap();
@@ -2901,6 +2923,54 @@ fn an_edge_between_two_narrow_faces_is_chamfered_with_the_edges_beyond_both() {
                 assert!((got - named).abs() < 1e-5, "{got} vs {named}");
             }
         }
+    }
+}
+
+/// A strip's top edge picked with its two long ones, a small boss in the band's way (#36478): the
+/// chain's own construction builds it, as in 0.69.0, whose volumes these are.
+#[test]
+fn a_strip_with_its_end_edge_beside_a_boss_is_blended_as_in_0_69_0() {
+    all_fixes();
+    for (c, size, kind, [x, y], r, named) in [
+        (
+            1.0,
+            1.309,
+            Blend::Chamfer,
+            [2.12, 19.89],
+            0.11,
+            7967.913992065221,
+        ),
+        (
+            3.0,
+            8.087,
+            Blend::Round,
+            [9.06, 19.67],
+            0.33,
+            7761.013820990624,
+        ),
+    ] {
+        let cut = [
+            (0.0, 0.0),
+            (20.0, 0.0),
+            (20.0, 20.0),
+            (c, 20.0),
+            (0.0, 20.0 - c),
+        ];
+        let boss = placed(
+            make_cylinder([0.0; 3], r, 4.0).unwrap(),
+            [x, y, 19.0],
+            [0.0, 0.0, 1.0],
+        );
+        let b = with_tool(prism(&cut, 20.0), boss, BooleanOp::Union);
+        let edges = [
+            edge_at(&b, [c, 20.0, 5.0]),
+            edge_at(&b, [0.0, 20.0 - c, 5.0]),
+            edge_at(&b, [c / 2.0, 20.0 - c / 2.0, 20.0]),
+        ];
+        blend(&b, kind, &edges, &[size; 3], &[], Corners::Filled).unwrap();
+        assert!(b.check(CheckLevel::All).unwrap().is_valid());
+        let got = b.volume(1e-12).unwrap();
+        assert!((got - named).abs() < 1e-6, "{kind:?}: {got} vs {named}");
     }
 }
 
@@ -3259,12 +3329,19 @@ fn a_strip_with_an_opening_in_it_is_blended_round_the_opening() {
     let hole = || bar([5.0, 15.0, 10.0], 20.0);
     let pit = || bar([1.7, 18.3, 10.0], 20.0);
     let slot = || make_box([-1.0, 6.0, 9.0], [30.0, 20.0, 2.0]).unwrap();
+    // across the line the round ends on, where two rounds meeting in a crease end short of it
+    let pocket = || make_box([5.0, 19.0, 9.0], [2.0, 5.0, 1.0]).unwrap();
     for (what, tool, z, height) in [
         ("hole", &hole as &dyn Fn() -> Body, 10.0, 20.0),
         ("pit", &pit, 10.0, 20.0),
         ("slot", &slot, 4.0, 9.0),
+        ("pocket", &pocket, 4.0, 20.0),
     ] {
         for (kind, size) in [(Blend::Chamfer, 3.0), (Blend::Round, 6.0)] {
+            // a chamfer whose contact line a pocket cuts is refused, as in 0.69.0
+            if what == "pocket" && kind == Blend::Chamfer {
+                continue;
+            }
             let b = with_tool(strip_part(), tool(), BooleanOp::Subtract);
             let before = b.volume(1e-12).unwrap();
             let edges = [edge_at(&b, [3.0, 20.0, z]), edge_at(&b, [0.0, 17.0, z])];

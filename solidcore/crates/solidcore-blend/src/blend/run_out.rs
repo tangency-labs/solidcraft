@@ -550,6 +550,33 @@ pub fn plan_past_swallowed_edges(
     kind: RunOutKind,
     each: &[f64],
 ) -> Result<Option<Vec<RunOut>>> {
+    plan_swallowed(k, b, edges, kind, each, true)
+}
+
+/// [`plan_past_swallowed_edges`] for a chain's short edge alone: `None` where two bands overlap
+/// on a strip and no edge of the chain is swallowed.
+///
+/// # Errors
+/// The kernel's errors from the wedges, the topology walks and the bounding box.
+pub fn plan_past_swallowed_chain(
+    k: &Kernel,
+    b: &mut Brep,
+    edges: &[EdgeId],
+    kind: RunOutKind,
+    each: &[f64],
+) -> Result<Option<Vec<RunOut>>> {
+    plan_swallowed(k, b, edges, kind, each, false)
+}
+
+/// [`plan_past_swallowed_edges`], with bands that overlap on a strip planned only if `on_strips`.
+fn plan_swallowed(
+    k: &Kernel,
+    b: &mut Brep,
+    edges: &[EdgeId],
+    kind: RunOutKind,
+    each: &[f64],
+    on_strips: bool,
+) -> Result<Option<Vec<RunOut>>> {
     if edges.len() < 2 || edges.len() != each.len() {
         return Ok(None);
     }
@@ -574,7 +601,11 @@ pub fn plan_past_swallowed_edges(
         };
         plans.push(p);
     }
-    let strips = overlapping_strips(&wedges, &plans, tolerance);
+    let strips = if on_strips {
+        overlapping_strips(&wedges, &plans, tolerance)
+    } else {
+        Vec::new()
+    };
     if !swallows(&wedges, &plans, tolerance) && strips.is_empty() {
         return Ok(None);
     }
@@ -658,7 +689,8 @@ pub fn plan_past_swallowed_edges(
 
 /// [`plan_past_swallowed_edges`] where bands overlap on a strip ([`swallowed_strips`]) and what
 /// they take is not known in closed form ([`plan_past_swallowed_strip`]): strips side by side
-/// round a prism, or one that a notch splits. Each run-out knows the flat faces its picks end on,
+/// round a prism, or one that a notch splits. Two rounds of one radius that roll off their strip onto
+/// the faces beyond it as one ([`rolls_off_one`]) are not left meeting in a crease. Each run-out knows the flat faces its picks end on,
 /// which its pieces may not reach past ([`RunOut::within_picks`]). `None` where there is no such
 /// strip or plan, or a pick does not end on one flat face at each end.
 ///
@@ -699,7 +731,8 @@ pub fn plan_past_overlapping_strips(
         p.on_end = on_end.max(p.tolerance);
         return Ok(Some(plans));
     }
-    if plans.len() != ends.len() {
+    if plans.len() != ends.len() || (kind == RunOutKind::Round && rolls_off_one(k, b, edges, each)?)
+    {
         return Ok(None);
     }
     for (p, planes) in plans.iter_mut().zip(ends) {
@@ -707,6 +740,49 @@ pub fn plan_past_overlapping_strips(
         p.on_end = on_end.max(p.tolerance);
     }
     Ok(Some(plans))
+}
+
+/// Whether two of `edges` rounded at one radius overlap on a strip between them whose corner has
+/// room for one round instead: the faces beyond the strip reach as far as its contact lines. Round
+/// a prism whose every upright is rounded so, no face beyond is left to roll onto.
+fn rolls_off_one(k: &Kernel, b: &mut Brep, edges: &[EdgeId], each: &[f64]) -> Result<bool> {
+    let size = calculate_bounding_box(k, &mut *b, BoundingBoxOptions::default())?
+        .size()
+        .length();
+    let kind = RunOutKind::Round;
+    let Some((wedges, tolerance)) = convex_bands(k, b, edges, kind, each)? else {
+        return Ok(false);
+    };
+    for (n, (i, a, ra)) in wedges.iter().enumerate() {
+        for (j, c, rc) in wedges.iter().skip(n + 1) {
+            let (Some(&r), Some(&other)) = (each.get(*i), each.get(*j)) else {
+                continue;
+            };
+            if (r - other).abs() > tolerance {
+                continue;
+            }
+            let Some((_, corner)) = swallowed_strip([a, c], ra + rc, tolerance) else {
+                continue;
+            };
+            let Some(round) = one(&corner.wedge(a), kind, r, size, tolerance) else {
+                continue;
+            };
+            let mut room = true;
+            for (face, into) in corner.faces.into_iter().zip(corner.into) {
+                let mut far = 0.0_f64;
+                for e in face_edges(b, face)? {
+                    for p in edge_hull(k, b, e, tolerance)? {
+                        far = far.max((p - corner.corner).dot(into));
+                    }
+                }
+                room = room && far >= round.reach - tolerance;
+            }
+            if room {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// The pairs of `edges` (by place, the lower first) that are the two long edges of a narrow flat
@@ -724,21 +800,9 @@ pub fn swallowed_strips(
     kind: RunOutKind,
     each: &[f64],
 ) -> Result<Vec<[usize; 2]>> {
-    let size = calculate_bounding_box(k, &mut *b, BoundingBoxOptions::default())?
-        .size()
-        .length();
-    if !(size > 0.0 && size.is_finite()) || edges.len() != each.len() {
+    let Some((wedges, tolerance)) = convex_bands(k, b, edges, kind, each)? else {
         return Ok(Vec::new());
-    }
-    let tolerance = (size * 1e-9).max(1e-9);
-    let mut wedges = Vec::new();
-    for (i, (&e, &d)) in edges.iter().zip(each).enumerate() {
-        if let Some(w) = straight_wedge(k, b, e, tolerance)? {
-            if let (false, Some(p)) = (w.concave, one(&w, kind, d, size, tolerance)) {
-                wedges.push((i, w, p.reach));
-            }
-        }
-    }
+    };
     let mut strips: Vec<(f64, [usize; 2])> = Vec::new();
     for (n, (i, a, ra)) in wedges.iter().enumerate() {
         for (j, c, rc) in wedges.iter().skip(n + 1) {
@@ -757,6 +821,69 @@ pub fn swallowed_strips(
         }
     }
     Ok(pairs)
+}
+
+/// Whether a band of `edges` overlaps, on a face they share, the band of a parallel edge it is
+/// not in one of `pairs` with ([`swallowed_strips`]): blended after them, what it takes has to be
+/// measured.
+///
+/// # Errors
+/// The kernel's errors from the wedges and the bounding box.
+pub fn overlaps_past_pairs(
+    k: &Kernel,
+    b: &mut Brep,
+    edges: &[EdgeId],
+    kind: RunOutKind,
+    each: &[f64],
+    pairs: &[[usize; 2]],
+) -> Result<bool> {
+    let Some((wedges, tolerance)) = convex_bands(k, b, edges, kind, each)? else {
+        return Ok(false);
+    };
+    for (n, (i, a, ra)) in wedges.iter().enumerate() {
+        for (j, c, rc) in wedges.iter().skip(n + 1) {
+            let apart = line_distance(a.start, a.along, c.start, c.along);
+            if !pairs.contains(&[*i, *j])
+                && a.along.cross(c.along).length() <= ONE_PRISM_ANGLE
+                && a.faces.iter().any(|f| c.faces.contains(f))
+                && apart > tolerance
+                && ra + rc > apart + tolerance
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// An edge's place among those asked, its wedge and how far its band reaches.
+type Band = (usize, StraightWedge, f64);
+
+/// The straight convex ones of `edges` between flat faces and the tolerance they were read at;
+/// `None` for a part without a size.
+fn convex_bands(
+    k: &Kernel,
+    b: &mut Brep,
+    edges: &[EdgeId],
+    kind: RunOutKind,
+    each: &[f64],
+) -> Result<Option<(Vec<Band>, f64)>> {
+    let size = calculate_bounding_box(k, &mut *b, BoundingBoxOptions::default())?
+        .size()
+        .length();
+    if !(size > 0.0 && size.is_finite()) || edges.len() != each.len() {
+        return Ok(None);
+    }
+    let tolerance = (size * 1e-9).max(1e-9);
+    let mut wedges = Vec::new();
+    for (i, (&e, &d)) in edges.iter().zip(each).enumerate() {
+        if let Some(w) = straight_wedge(k, b, e, tolerance)? {
+            if let (false, Some(p)) = (w.concave, one(&w, kind, d, size, tolerance)) {
+                wedges.push((i, w, p.reach));
+            }
+        }
+    }
+    Ok(Some((wedges, tolerance)))
 }
 
 /// The prism of each of `edges`' blends at the sizes `each`, wherever the edge ends: `None` unless
@@ -1615,6 +1742,23 @@ struct BeyondCorner {
     strip_normal: Vec3,
 }
 
+impl BeyondCorner {
+    /// The wedge of the two faces at the corner, along the edge `a` of the strip.
+    fn wedge(&self, a: &StraightWedge) -> StraightWedge {
+        StraightWedge {
+            edge: a.edge,
+            start: self.corner,
+            end: self.corner + (a.end - a.start),
+            along: a.along,
+            into: self.into,
+            normals: self.normals,
+            faces: self.faces,
+            vertices: a.vertices,
+            concave: false,
+        }
+    }
+}
+
 /// The convex corner the faces beyond `strip` (each of `a`'s and `c`'s other face) make past it:
 /// their planes meet behind both edges, each face against the other's outward normal. `None`
 /// where they make none (faces parallel, as a box end's sides, or turning away), where the
@@ -1675,30 +1819,20 @@ fn onto_faces_beyond(
     size: f64,
     tolerance: f64,
 ) -> Result<Option<RunOut>> {
-    let Some(BeyondCorner {
+    let Some(beyond) = beyond_corner([a, c], strip, tolerance) else {
+        return Ok(None);
+    };
+    let virtual_wedge = beyond.wedge(a);
+    let BeyondCorner {
         corner,
         back,
         ahead,
         faces: [fa, fc],
         into: [ia, ic],
-        normals: [na, nc],
         strip_normal: ns,
-    }) = beyond_corner([a, c], strip, tolerance)
-    else {
-        return Ok(None);
-    };
+        ..
+    } = beyond;
     let length = (a.end - a.start).length();
-    let virtual_wedge = StraightWedge {
-        edge: a.edge,
-        start: corner,
-        end: corner + a.along * length,
-        along: a.along,
-        into: [ia, ic],
-        normals: [na, nc],
-        faces: [fa, fc],
-        vertices: a.vertices,
-        concave: false,
-    };
     let Some(mut p) = one(&virtual_wedge, RunOutKind::Round, r, size, tolerance) else {
         return Ok(None);
     };
