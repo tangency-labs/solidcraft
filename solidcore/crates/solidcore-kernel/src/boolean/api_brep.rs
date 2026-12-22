@@ -1297,18 +1297,20 @@ fn maybe_operand_self_intersects(
         return err;
     }
 
-    let focus_primary = match other
-        .as_deref()
-        .map(|b| face_boxes(k, b, Some(other_orig_slots), MAX_FOCUS_BOXES))
-    {
+    let focus_primary = match other.as_deref().map(|b| {
+        k.with_diagnostic_query(|query| {
+            face_boxes(query, b, Some(other_orig_slots), MAX_FOCUS_BOXES)
+        })
+    }) {
         Some(Ok(boxes)) => boxes,
         Some(Err(stop)) if stop.is_cancelled() => return stop,
         None | Some(Err(_)) => Vec::new(),
     };
-    let focus_other = match primary
-        .as_deref()
-        .map(|b| face_boxes(k, b, Some(primary_orig_slots), MAX_FOCUS_BOXES))
-    {
+    let focus_other = match primary.as_deref().map(|b| {
+        k.with_diagnostic_query(|query| {
+            face_boxes(query, b, Some(primary_orig_slots), MAX_FOCUS_BOXES)
+        })
+    }) {
         Some(Ok(boxes)) => boxes,
         Some(Err(stop)) if stop.is_cancelled() => return stop,
         None | Some(Err(_)) => Vec::new(),
@@ -1327,7 +1329,8 @@ fn maybe_operand_self_intersects(
             .with_max_pair_tests(DEFAULT_MAX_PAIR_TESTS)
             .with_max_face_slot(Some(max_slot))
             .with_focus_boxes(focus);
-        let probed = find_non_adjacent_crossing(k, brep, &opts);
+        let probed =
+            k.with_diagnostic_query(|query| find_non_adjacent_crossing(query, brep, &opts));
         brep.set_editing_enabled(edit);
         match probed {
             Ok(Some(hit)) => {

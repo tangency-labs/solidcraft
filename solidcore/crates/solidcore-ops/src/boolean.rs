@@ -338,12 +338,12 @@ fn radial_sector_failure(error: &SolidError) -> bool {
 fn diagnose_exhausted_retry(k: &Kernel, a: &Body, b: &Body, original: SolidError) -> SolidError {
     const MAX_FOCUS_BOXES: usize = 64;
     for (body, peer, in_other) in [(a, b, false), (b, a, true)] {
-        let hit = (|| {
+        let hit = k.with_diagnostic_query(|query| {
             let mut operand = read_locked(body, |b| b.clone_for_trial_keeping_definitions())?;
-            let focus = read_locked(peer, |b| face_boxes(k, b, None, MAX_FOCUS_BOXES))?;
+            let focus = read_locked(peer, |b| face_boxes(query, b, None, MAX_FOCUS_BOXES))?;
             let options = SelfIntersectionProbeOptions::default().with_focus_boxes(focus);
-            find_non_adjacent_crossing(k, &mut operand, &options)
-        })();
+            find_non_adjacent_crossing(query, &mut operand, &options)
+        });
         match hit {
             Ok(Some(hit)) => {
                 let [face_a, face_b] = hit.faces();
@@ -357,9 +357,7 @@ fn diagnose_exhausted_retry(k: &Kernel, a: &Body, b: &Body, original: SolidError
                     },
                 );
             }
-            Err(error) if matches!(error.root_cause(), SolidError::Cancelled { .. }) => {
-                return error;
-            }
+            Err(error) if error.is_cancelled() => return error,
             Ok(None) | Err(_) => {}
         }
     }
@@ -518,13 +516,14 @@ fn finish_or_refute_empty(
             Ok(done)
         }
         Err((err @ (Error::NotSolid | Error::NotSolidBecause(..)), mut refused)) => {
-            match probe_not_solid_operands(k, &mut refused, primary_orig_slots, &mut witnesses) {
+            let found = k.with_diagnostic_query(|query| {
+                probe_not_solid_operands(query, &mut refused, primary_orig_slots, &mut witnesses)
+            });
+            match found {
                 Ok(Some(failure)) => {
                     Err(SolidError::boolean("boolean::api_brep::boolean", failure))
                 }
-                Err(cancel) if matches!(cancel.root_cause(), SolidError::Cancelled { .. }) => {
-                    Err(cancel)
-                }
+                Err(stop) if stop.is_cancelled() => Err(stop),
                 Ok(None) | Err(_) => Ok(Done::Refused(err)),
             }
         }

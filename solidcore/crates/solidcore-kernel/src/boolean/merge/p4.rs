@@ -3812,34 +3812,17 @@ fn probe_operands_self_intersection(
     };
 
     const MAX_FOCUS_BOXES: usize = 64;
-    if kernels
-        .primary
-        .cancel_token()
-        .is_some_and(crate::kernel::CancelToken::counts_polls)
-        || kernels
-            .other()
-            .cancel_token()
-            .is_some_and(crate::kernel::CancelToken::counts_polls)
-    {
-        return Ok(None);
-    }
     let mut primary = primary.clone_for_trial_keeping_definitions()?;
     let mut other = other.clone_for_trial_keeping_definitions()?;
     primary.set_editing_enabled(false);
     other.set_editing_enabled(false);
 
-    let focus_primary = face_boxes(
-        kernels.other(),
-        &other,
-        Some(other_orig_slots),
-        MAX_FOCUS_BOXES,
-    )?;
-    let focus_other = face_boxes(
-        kernels.primary,
-        &primary,
-        Some(primary_orig_slots),
-        MAX_FOCUS_BOXES,
-    )?;
+    let focus_primary = kernels.other().with_diagnostic_query(|query| {
+        face_boxes(query, &other, Some(other_orig_slots), MAX_FOCUS_BOXES)
+    })?;
+    let focus_other = kernels.primary.with_diagnostic_query(|query| {
+        face_boxes(query, &primary, Some(primary_orig_slots), MAX_FOCUS_BOXES)
+    })?;
     for (kernel, operand, original_slots, focus, in_other) in [
         (
             &*kernels.primary,
@@ -3860,7 +3843,9 @@ fn probe_operands_self_intersection(
             .with_max_pair_tests(DEFAULT_MAX_PAIR_TESTS)
             .with_max_face_slot(Some(original_slots))
             .with_focus_boxes(focus);
-        if let Some(hit) = find_non_adjacent_crossing(kernel, operand, &options)? {
+        if let Some(hit) = kernel
+            .with_diagnostic_query(|query| find_non_adjacent_crossing(query, operand, &options))?
+        {
             let [face_a, face_b] = hit.faces();
             return Ok(Some(BooleanFailure::OperandSelfIntersects {
                 face_a,
