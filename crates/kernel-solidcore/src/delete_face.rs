@@ -3802,6 +3802,33 @@ mod tests {
         assert!(e.contains(NO_ROUND), "{e}");
     }
 
+    /// A countersunk screw hole cut by booleans (block 40 x 30 x 16, hole r 2, well r 4 up to
+    /// z = 1.5, a 45 degree seat between): the seat's axis and the hole's are one line only
+    /// within rounding, as each boolean computes its own. The seat moved `d` off the material
+    /// is `r + z = 5.5 - d√2`, so both its circles drop `d√2` and the ring r 2 to 4 gains
+    /// `12 pi d√2`. Past `d = √2` its apex is below the hole's edge, where the two were met on
+    /// the cone's other nappe and the offset refused. At 3.5 the seat passes the well's foot
+    /// (z = -3) and meets the underside at `R = 8.5 - 3.5√2`: the block less the hole and a
+    /// frustum from R to 2 over `R - 2`.
+    #[test]
+    fn a_countersinks_seat_moves_past_its_apex_after_booleans() {
+        use std::f64::consts::{PI, SQRT_2};
+        let cut = |a: &crate::Body, b: &crate::Body| boolean(a, b, BoolOp::Cut).unwrap().unwrap();
+        let block = box_solid(Vec3::new(-20.0, -15.0, -3.0), Vec3::new(20.0, 15.0, 13.0)).unwrap();
+        let block = cut(&block, &cylinder(Vec3::new(0.0, 0.0, -5.0), Vec3::Z, 2.0, 20.0).unwrap());
+        let block = cut(&block, &cylinder(Vec3::new(0.0, 0.0, -3.0), Vec3::Z, 4.0, 4.5).unwrap());
+        let block = cut(&block, &turned(&[(0.0, 1.5), (4.0, 1.5), (2.0, 3.5), (0.0, 3.5)]));
+        let whole = 19200.0 - 64.0 * PI;
+        let seat = |r: f64| PI * (r - 2.0) / 3.0 * (r * r + 2.0 * r + 4.0) - 4.0 * PI * (r - 2.0);
+        let before = whole - 12.0 * PI * 4.5 - seat(4.0);
+        for d in [1.0, 1.4, 1.5, 2.0, 3.0, 3.5] {
+            let moved = crate::offset_faces(&block, &[Vec3::new(0.0, 3.0, 2.5)], d).unwrap_or_else(|e| panic!("{d}: {e}"));
+            let expected = if d < 3.18 { before + 12.0 * PI * d * SQRT_2 } else { whole - seat(8.5 - d * SQRT_2) };
+            let v = moved.volume_at(1e-6).unwrap();
+            assert!((v - expected).abs() < 1e-8 * expected, "{d}: {v} vs {expected}");
+        }
+    }
+
     /// A drafted post's chamfer over its drafted wall: two cones, so neither is told from the
     /// other by kind, and the chamfer keeps the curved-neighbour refusal as the wall does.
     #[test]
