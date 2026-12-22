@@ -209,6 +209,14 @@ pub fn loft_to_point(_plane: &Plane, _lp: &Loop2, _apex: Vec3) -> Result<Body> {
     refused("loft to point")
 }
 
+/// A loft through two or more closed planar `sections` closing at `apex` past the last.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn loft_sections_to_point(_sections: &[(Plane, Loop2)], _joins: &[bool], _apex: Vec3, _rails: &[Vec<Vec3>], _fit: RailFit) -> Result<Body> {
+    refused("loft through sections to a point")
+}
+
 /// `loft_to_point` with a tangent tip: the solid closes in a dome instead of a point, its walls
 /// reaching the apex tangent to the plane through it parallel to `plane`.
 ///
@@ -976,6 +984,14 @@ pub fn behind_planes(_body: &Body, _planes: &[Plane]) -> Result<(Option<Body>, O
 /// # Errors
 /// Always, in the stub build.
 pub fn half_space(_body: &Body, _plane: &Plane, _positive: bool) -> Result<(Option<Body>, Body)> {
+    refused("half space")
+}
+
+/// [`half_space`] without returning the auxiliary half-space box.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn half_space_part(_body: &Body, _plane: &Plane, _positive: bool) -> Result<Option<Body>> {
     refused("half space")
 }
 
@@ -2411,6 +2427,14 @@ pub fn sewn_along_whole_edges(_sewn: &Body) -> Result<bool> {
     refused("whether a seam is sewn along whole edges")
 }
 
+/// The faces of `solid` a seam with `sheet` runs across, from the face at `at`, as one surface body.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn faces_crossed_from(_solid: &Body, _sheet: &Body, _at: Vec3, _extend: bool) -> Result<Option<Body>> {
+    refused("the faces a seam crosses")
+}
+
 /// The seams two surface bodies were sewn along in `sewn`, each as its edges.
 ///
 /// # Errors
@@ -2426,4 +2450,9 @@ pub fn sewn_seams(_sewn: &Body) -> Result<Vec<Vec<usize>>> {
 /// Always, in the stub build.
 pub fn sewn_seam_changing_chamfer_side(_sewn: &Body, _seams: &[Vec<Vec3>], _flip: bool) -> Result<Option<usize>> {
     refused("chamfer sides")
+}
+
+/// `f` as it is: the stub refuses every blend.
+pub fn with_voids_kept<T>(f: impl FnOnce() -> T) -> T {
+    f()
 }
