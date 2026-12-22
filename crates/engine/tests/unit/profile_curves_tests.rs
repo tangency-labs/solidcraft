@@ -159,6 +159,182 @@ fn a_cut_above_crossing_splines_leaves_the_surrounding_square_alone() {
     }
 }
 
+fn plate_with_square() -> Session {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 600, "width": 600, "height": 10, "corner": [-300, -300, -10]}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.line", json!({"points": [[-40, -40], [60, -40], [60, 60], [-40, 60]], "closed": true}));
+    s
+}
+
+fn cut_material(s: &mut Session) {
+    run(s, "solid.extrude", json!({"sketch": "S", "distance": 2, "direction": "negative", "operation": "cut"}));
+    assert_eq!(last_error(s), None);
+}
+
+/// The fit spline doubles back on y = x/2 + 2.5. It crosses the left side but encloses no area.
+#[test]
+fn a_retraced_fit_spline_does_not_stop_a_cut_across_both_lenses() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 100, "height": 10, "corner": [-50, -50, -10]}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.spline.control_point", json!({"points": [[0, 0], [8, 5], [14, 4], [20, 0]]}));
+    run(&mut s, "sketch.spline.control_point", json!({"points": [[0, 0], [6.4, 4], [15, 5], [20, 0]]}));
+    run(&mut s, "sketch.spline.fit_point", json!({"points": [[3, 4], [9, 7], [-3, 1]]}));
+    run(&mut s, "sketch.line", json!({"points": [[20, 0], [10, 30], [0, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    assert_eq!(s.model.state().sketches[0].profiles.len(), 3);
+    cut_material(&mut s);
+    // The triangle less the integral under the first cubic, plus the lens below it on the left.
+    let removed = 100_000. - exact_volumes(&s)[0];
+    assert!((removed - 2. * (300. - 44.7 + 0.744_879_527_277)).abs() < 1e-5, "{removed}");
+
+    // Rounding the fit controls far from the origin must not create another region.
+    let mut translated = s.model.state().sketches[0].sketch.clone();
+    for p in &mut translated.points {
+        p.pos.y += 10_000.;
+    }
+    let result = solidcraft_sketch::find_profiles_checked(&translated);
+    assert!(result.unresolved_curves.is_empty());
+    assert_eq!(result.profiles.len(), 3);
+}
+
+#[test]
+fn a_fit_spline_across_a_thin_lens_keeps_the_whole_hole_in_a_default_cut() {
+    let mut s = plate_with_square();
+    run(&mut s, "sketch.spline.control_point", json!({"points": [[0, 0], [7.263, 2.9897], [12.6037, 4.2005], [20, 0]]}));
+    run(&mut s, "sketch.spline.control_point", json!({"points": [[0, 0], [6.8298, 2.9416], [12.6037, 4.2005], [20, 0]]}));
+    run(&mut s, "sketch.spline.fit_point", json!({"points": [[8.5, 10.9], [4, 10.3], [18.6, 1.2], [20.9, 15.3], [3.7, -0.3]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let profiles = &s.model.state().sketches[0].profiles;
+    assert_eq!(profiles.len(), 9);
+    for p in profiles {
+        assert!(p.interior_probe().is_some_and(|q| p.contains(q)), "no interior point for {} mm²", p.area);
+    }
+    cut_material(&mut s);
+    // Integrating y dx around the eight inner regions gives their combined area.
+    let removed = 3_600_000. - exact_volumes(&s)[0];
+    assert!((removed - 2. * (10_000. - 160.991_297_712_34)).abs() < 1e-5, "{removed}");
+    let body = &s.model.state().bodies[0].body;
+    assert_eq!(body.classify_point(cad_values::Vec3::new(19., 0.54074, -1.)).unwrap(), solidcraft_kernel::PointClass::Inside);
+}
+
+#[test]
+fn a_circle_crossing_both_splines_near_their_common_end_keeps_the_point_pick() {
+    let mut s = plate_with_square();
+    run(&mut s, "sketch.line", json!({"points": [[20, 0], [10.965936587888269, 26.561779498083474], [0, 0]]}));
+    run(
+        &mut s,
+        "sketch.spline.control_point",
+        json!({"points": [[0, 0], [3.4457773775756166, 5.032129059966737], [10.838093351804831, -1.784501915423155], [20, 0]]}),
+    );
+    run(&mut s, "sketch.circle.center", json!({"center": [1.030315374948933, 2.6038693586170023], "radius": 2.795820210393384}));
+    run(
+        &mut s,
+        "sketch.spline.control_point",
+        json!({"points": [[0, 0], [4.117540734004351, 6.013155846347292], [10.995746586136816, -1.7074326588282123], [20, 0]]}),
+    );
+    run(&mut s, "sketch.finish", json!({}));
+    // At x = 0.002 the splines pass through y = 0.002918774 and 0.002919354.
+    // The short arc between the two crossings closes a lens outside the circle.
+    let profiles = &s.model.state().sketches[0].profiles;
+    let mut hits = profiles.iter().filter(|p| p.contains(cad_values::Vec2::new(0.002, 0.002_919_064)));
+    let lens = hits.next().unwrap();
+    assert!(hits.next().is_none());
+    assert!(lens.area > 0. && lens.area < 1e-9, "{}", lens.area);
+    assert_eq!(profiles.iter().filter(|p| p.contains(cad_values::Vec2::new(-20., 15.))).count(), 1);
+    let pick = [12.162523802550043, 10.957118204194172];
+    run(&mut s, "solid.extrude", cut_at(pick));
+    assert_eq!(last_error(&s), None);
+    // The two sides, the circle arc and the upper cubic bound the cut.
+    let removed = 3_600_000. - exact_volumes(&s)[0];
+    assert!((removed - 2. * 239.863_272_869_439).abs() < 1e-5, "{removed}");
+    let body = &s.model.state().bodies[0].body;
+    assert_eq!(body.classify_point(cad_values::Vec3::new(pick[0], pick[1], -1.)).unwrap(), solidcraft_kernel::PointClass::Outside);
+    assert_eq!(body.classify_point(cad_values::Vec3::new(2.5, 4., -1.)).unwrap(), solidcraft_kernel::PointClass::Inside);
+}
+
+fn extruded_lens(h: f64, g: f64) -> Session {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    for y in [h, g] {
+        run(&mut s, "sketch.spline.control_point", json!({"points": [[0, 0], [1, y], [2, 0], [3, 0]]}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "S", "profiles": [{"curves": ["s1", "s2"]}], "distance": 2}));
+    s
+}
+
+#[test]
+fn a_line_across_a_saved_spline_lens_keeps_both_parts_of_the_extrusion() {
+    for (h, g, line) in [
+        // The horizontal line cuts the upper spline above all its sampled chords.
+        (0.0025_f64, -0.0025, [[-1., 0.001], [4., 0.001]]),
+        // The chords of the two halves miss the interior of this thin lens.
+        (0.0025, 0.00255, [[1.5, -1.], [1.5, 1.]]),
+    ] {
+        let mut s = extruded_lens(h, g);
+        let saved = extrude_kind(&s);
+        // The integral of y = h x (3 - x)² / 9 from 0 to 3 is 3h/4.
+        let volume = 2. * 0.75 * (h - g).abs();
+        assert!((exact_volumes(&s)[0] - volume).abs() < 1e-10);
+        run(&mut s, "sketch.edit", json!({"sketch": "S"}));
+        run(&mut s, "sketch.line", json!({"points": line}));
+        run(&mut s, "sketch.finish", json!({}));
+        let ss = &s.model.state().sketches[0];
+        assert!(solidcraft_doc::profile_selection_indices(ss, &saved).is_err());
+        let (pieces, notes) = solidcraft_doc::profile_selection_indices_lenient(ss, &saved).unwrap();
+        assert_eq!(pieces.len(), 2);
+        assert!(notes.iter().any(|note| note.contains("cut by another curve now")));
+        assert_eq!(last_error(&s), None);
+        assert!((exact_volumes(&s).iter().sum::<f64>() - volume).abs() < 1e-10);
+    }
+}
+
+#[test]
+fn a_split_lens_needs_both_halves_but_no_point_in_a_separate_lens() {
+    let separate =
+        [[[0., 0.1], [0.03225, 0.103225], [0.06225, 0.102776], [0.09, 0.1]], [[0., 0.1], [0.0285, 0.10285], [0.0585, 0.10315], [0.09, 0.1]]];
+    // Two nearly coincident curves leave the left half with an unresolved hole.
+    let hole = [0.7497, 0.7497001].map(|x| [[0.749, 0.001065234375], [x, 0.001066234375], [0.7504, 0.001065234375], [0.751, 0.001065234375]]);
+    for (curves, inside) in [(separate, false), (hole, true)] {
+        let mut s = extruded_lens(0.0025, 0.00255);
+        run(&mut s, "sketch.edit", json!({"sketch": "S"}));
+        run(&mut s, "sketch.line", json!({"points": [[1.5, -1.], [1.5, 1.]]}));
+        for points in curves {
+            run(&mut s, "sketch.spline.control_point", json!({"points": points}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        if inside {
+            assert!(s.model.state().sketches[0].profiles.iter().any(|p| p.unresolved_boundary));
+            assert!(last_error(&s).is_some_and(|e| e.contains("no profile of S is bounded by exactly")));
+        } else {
+            assert_eq!(last_error(&s), None);
+            assert!((exact_volumes(&s).iter().sum::<f64>() - 0.000075).abs() < 1e-10);
+        }
+    }
+}
+
+/// The 0.69.0 release CLI saved the pick at (10, 15) in #31524 as the four sides of the square.
+#[test]
+fn a_crossing_spline_cut_saved_by_0_69_0_keeps_the_saved_body_until_undo() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/crossing-splines-0.69.0.sc");
+    let mut s = crate::session();
+    s.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+    run(&mut s, "doc.open", json!({"path": path}));
+    let saved = exact_volumes(&s)[0];
+    assert!((saved - 87_201.974_639_660_4).abs() < 1e-5, "{saved}");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("Body1 came out differently") && said.contains("Undo"), "{said}");
+    assert!((exact_volumes(&s)[0] - saved).abs() < 1e-6);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(last_error(&s), None);
+    // The rebuilt square excludes the triangle down to the lower of the two splines.
+    let hole = 300. - 25.5 + 0.493_570_545_558_63;
+    let rebuilt = exact_volumes(&s)[0];
+    assert!((rebuilt - (100_000. - 2. * (6400. - hole))).abs() < 1e-5, "{rebuilt}");
+}
+
 fn check_saved_cut_stops(s: &mut Session, reason: &str) {
     s.refresh();
     let mut reopened = crate::session_new(solidcraft_doc::format::read(&s.doc.to_json()).unwrap());

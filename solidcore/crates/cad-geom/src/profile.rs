@@ -31,6 +31,28 @@ pub fn cubic_on_chord(seg: &Seg2) -> bool {
     roundoff.is_finite() && cubic_near_chord([p0, p1, p2, p3], p0, p3, roundoff, 0)
 }
 
+/// Whether the whole span lies on the line through its ends, to rounding.
+/// A fit spline can turn back along that line beyond the end of its chord.
+/// The control hull bounds the perpendicular distance on the entire span.
+pub fn cubic_on_line(seg: &Seg2) -> bool {
+    let Seg2::Cubic { p0, p1, p2, p3 } = *seg else {
+        return false;
+    };
+    let chord = p3 - p0;
+    // The fitted controls are rounded in sketch coordinates. Account for
+    // that rounding as well as the cross product in the local frame.
+    let scale = [p0, p1, p2, p3]
+        .into_iter()
+        .map(|p| p.x.abs().max(p.y.abs()))
+        .fold(0., f64::max);
+    let roundoff = f64::EPSILON * (64. * chord.len2() + scale * (chord.x.abs() + chord.y.abs()));
+    roundoff > 0.
+        && roundoff.is_finite()
+        && [p1, p2]
+            .into_iter()
+            .all(|p| (p - p0).cross(chord).abs() <= roundoff)
+}
+
 fn in_chord_frame(s: &Seg2, origin: Vec2, axis: Vec2) -> Seg2 {
     s.map_controls(|p| {
         let v = p - origin;
@@ -1663,15 +1685,23 @@ pub fn interior_point_with(region: &Region2, contains: impl Fn(Vec2) -> bool) ->
             }
         }
     }
-    // Both chords can miss the interior of a thin, curved lens. A cut
-    // can add edges between its two cubics. Try opposite directions
-    // and test each point against the full region.
+    // Both chords can miss the interior of a thin, curved lens. Another
+    // spline can cut across it, adding short cubics at either end. Try
+    // the two longest chords' cubics in opposite directions. Only the
+    // containment test on the full region can accept a point.
     let mut cubics = region
         .outer
         .segs
         .iter()
         .filter(|s| matches!(s, Seg2::Cubic { .. }));
-    if let (Some(a), Some(b), None) = (cubics.next(), cubics.next(), cubics.next()) {
+    if let (Some(mut a), Some(mut b)) = (cubics.next(), cubics.next()) {
+        let chord = |s: &Seg2| s.start().dist(s.end());
+        for c in cubics {
+            let shorter = if chord(a) < chord(b) { &mut a } else { &mut b };
+            if chord(c) > chord(shorter) {
+                *shorter = c;
+            }
+        }
         for t in [0.5, 0.25, 0.75] {
             let (u, v) = (a.point_at(t), b.point_at(1. - t));
             let p = (u + v) * 0.5;

@@ -8,7 +8,9 @@
 //! rectangle with a hole, and the disc.
 
 use cad_geom::det::DetMath;
-use cad_geom::profile::{CubicCrossings, circle_crossings_on_cubic, clockwise_turn, cubic_crossing_candidate, cubic_crossings, cubic_on_chord};
+use cad_geom::profile::{
+    CubicCrossings, circle_crossings_on_cubic, clockwise_turn, cubic_crossing_candidate, cubic_crossings, cubic_on_chord, cubic_on_line,
+};
 use solidcraft_geom::prelude::*;
 use std::collections::HashSet;
 use std::f64::consts::TAU;
@@ -198,13 +200,13 @@ fn same_circle(c: Vec2, r: f64, c2: Vec2, r2: f64, tol: f64) -> bool {
 /// round-off in their directions would make the turns at their ends disagree, so the regions on
 /// both sides would be lost (#635). Each piece left out is given as the kept piece it lies on, so
 /// the curve it belongs to still bounds the regions beside it (#20503).
-fn without_overlaps(edges: &[Edge], tol: f64, straight_cubic: impl Fn(usize) -> bool) -> Vec<Option<usize>> {
+fn without_overlaps(edges: &[Edge], tol: f64, straight_cubic: impl Fn(&Edge, usize) -> bool) -> Vec<Option<usize>> {
     // Between the same nodes, two pieces of lines run along one path, and so do two pieces of
     // arcs or circles on one circle through the same middle (not the two halves of a circle). A
     // line and an arc never do. A sampled chord can stand for a line only
     // when the original curve is straight.
     let same_path = |a: &Edge, b: &Edge| match (a.seg, b.seg) {
-        _ if (!a.analytic && !straight_cubic(a.curve)) || (!b.analytic && !straight_cubic(b.curve)) => false,
+        _ if (!a.analytic && !straight_cubic(a, b.curve)) || (!b.analytic && !straight_cubic(b, a.curve)) => false,
         (Seg2::Line { .. }, Seg2::Line { .. }) => true,
         (Seg2::Arc { center, radius, .. }, Seg2::Arc { center: c2, radius: r2, .. }) => {
             same_circle(center, radius, c2, r2, tol) && a.seg.mid().dist(b.seg.mid()) <= 2.0 * tol
@@ -422,6 +424,8 @@ enum Cut {
     /// A crossing next to another curve's end that lies on only one of the two, or an exact chord's
     /// crossing on a full circle: one cut only with a cut within the tolerance of it.
     Apart,
+    /// An intersection computed on a paired cubic and the original boundary.
+    Spline,
 }
 
 /// A stretch of a profile loop: plain segments, or (part of) an exact free-form segment.
@@ -2525,7 +2529,12 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
         crossings.extend(boundary_cuts.values().flatten().copied().filter(|&p| !endpoints.contains(p)));
     }
     crossings.sort_by(|a, b| a.y.total_cmp(&b.y));
-    let cubic_nodes = CurveEndIndex::new(&crossings, MERGE_TOL);
+    // Two branches can cross the same boundary closer than the ordinary node
+    // tolerance. Keep the two hits separate down to the intersection tolerance.
+    let cubic_nodes = CurveEndIndex::new(&crossings, ON_CARRIER_TOL);
+    let has_crossings = |ci: usize| paired_curves.contains(&ci) || boundary_cuts.get(&ci).is_some_and(|cuts| !cuts.is_empty());
+    let keep_piece =
+        |a: Vec2, b: Vec2, length: f64| length > MERGE_TOL || (length > ON_CARRIER_TOL && cubic_nodes.contains(a) && cubic_nodes.contains(b));
     curve_ends.extend(&crossings);
     let paired_boundary = |i: usize, j: usize| i != j && paired_curves.contains(&i) && boundary_cuts.contains_key(&j);
     curve_ends.sort_by(|a, b| a.x.total_cmp(&b.x));
@@ -2569,12 +2578,16 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
             _ => match cubics.get(&ci).map(|s| vec![*s]).or_else(|| sk.exact_segs(ci)) {
                 Some(ex) => {
                     let mut spans = Vec::with_capacity(ex.len());
+                    // Insert the hits into the existing chords on both curves.
+                    // Resampling between two close hits can split the edge into
+                    // pieces too short to survive on the crossing spline.
+                    let keep_spans = has_crossings(ci);
                     for (k, seg) in ex.iter().enumerate() {
-                        let poly = polyline_through(seg, &curve_ends, tol, paired_curves.contains(&ci));
+                        let poly = polyline_through(seg, &curve_ends, tol, keep_spans);
                         let n = poly.len().saturating_sub(1);
                         spans.push(n);
                         for (j, w) in poly.windows(2).enumerate() {
-                            if w[0].dist(w[1]) > MERGE_TOL {
+                            if keep_piece(w[0], w[1], w[0].dist(w[1])) {
                                 shapes.push((ci, Shape::Line { a: w[0], b: w[1] }));
                                 tags.resize(shapes.len() - 1, None);
                                 tags.push(Some((ci, k, j, n)));
@@ -2697,7 +2710,7 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
             && let Some(points) = boundary_cuts.get(ci)
             && let Some(cu) = cuts.get_mut(i)
         {
-            cu.extend(points.iter().filter_map(|&p| sh.param_on(p, tol).map(|t| (t, Cut::Apart))));
+            cu.extend(points.iter().filter_map(|&p| sh.param_on(p, tol).map(|t| (t, Cut::Spline))));
         }
         let cand: Vec<usize> = match grid.cells(b) {
             Some(cs) => cs.iter().flat_map(|c| end_cells.get(c).map(Vec::as_slice).unwrap_or(&[])).copied().collect(),
@@ -2923,7 +2936,12 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
             for dy in -1..=1 {
                 if let Some(v) = grid.get(&(cx + dx, cy + dy))
                     && let Some(i) = v.iter().copied().find(|i| {
-                        nodes.get(*i).is_some_and(|q| q.dist(p) <= tol && (*q == p || sources.get(*i).is_none_or(|&other| !paired(ci, other))))
+                        nodes.get(*i).is_some_and(|q| {
+                            let gap = q.dist(p);
+                            gap <= tol
+                                && (*q == p || sources.get(*i).is_none_or(|&other| !paired(ci, other)))
+                                && (gap <= ON_CARRIER_TOL || !cubic_nodes.contains(p) || !cubic_nodes.contains(*q))
+                        })
                     })
                 {
                     if let Some(group) = group {
@@ -2972,7 +2990,13 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
         // (#20661). Only cuts at one point are one cut.
         let same = |a: (f64, Cut), b: (f64, Cut), gap: f64| {
             let both_weak = a.1 == Cut::Weak && b.1 == Cut::Weak;
-            if a.1 == Cut::Apart || b.1 == Cut::Apart || both_weak { gap <= at_point } else { gap < close }
+            if a.1 == Cut::Spline && b.1 == Cut::Spline {
+                gap * scale <= ON_CARRIER_TOL
+            } else if a.1 >= Cut::Apart || b.1 >= Cut::Apart || both_weak {
+                gap <= at_point
+            } else {
+                gap < close
+            }
         };
         ts.dedup_by(|a, b| {
             let same = same(*a, *b, (a.0 - b.0).abs());
@@ -3024,7 +3048,7 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
                 let coverage = split_coverage(ps.len() - 1);
                 for (piece, w) in ps.windows(2).enumerate() {
                     let (p, q) = (w[0], w[1]);
-                    if p.dist(q) > MERGE_TOL {
+                    if keep_piece(p, q, p.dist(q)) {
                         let first = piece == 0;
                         let last = piece + 2 == ps.len();
                         let u = node(*ci, p, first.then(|| endpoints.map(|(a, _)| a)).flatten());
@@ -3073,10 +3097,10 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
                 let coverage = split_coverage(bounds.len() - 1);
                 for (piece, w) in bounds.windows(2).enumerate() {
                     let (t0, t1) = (w[0], w[1]);
-                    if (t1 - t0) * r <= MERGE_TOL {
+                    let seg = Seg2::Arc { center: c, radius: r, start: start + t0, sweep: t1 - t0 };
+                    if !keep_piece(seg.start(), seg.end(), (t1 - t0) * r) {
                         continue;
                     }
-                    let seg = Seg2::Arc { center: c, radius: r, start: start + t0, sweep: t1 - t0 };
                     let first = !full && piece == 0;
                     let last = !full && piece + 2 == bounds.len();
                     let u = node(*ci, seg.start(), first.then(|| endpoints.map(|(a, _)| a)).flatten());
@@ -3133,8 +3157,17 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
     });
     let n = nodes.len();
     // One edge where pieces overlap, then prune dangling edges.
-    let twins =
-        without_overlaps(&edges, tol, |ci| !pairs.is_empty() && exact.get(&ci).is_some_and(|s| matches!(s.as_slice(), [seg] if cubic_on_chord(seg))));
+    // A fit spline can retrace a straight span. Test the span that supplied
+    // each piece before pruning, even when the spline has several spans.
+    let twins = without_overlaps(&edges, tol, |e, other| {
+        if pairs.is_empty() {
+            return false;
+        }
+        if e.curve == other {
+            return e.tag.and_then(|(ci, k, ..)| exact.get(&ci)?.get(k)).is_some_and(cubic_on_line);
+        }
+        exact.get(&e.curve).is_some_and(|s| matches!(s.as_slice(), [seg] if cubic_on_chord(seg)))
+    });
     let mut alive: Vec<bool> = twins.iter().map(Option::is_none).collect();
     // The curves of the pieces left out on each kept piece (a side drawn on a projected edge).
     let mut also: Vec<Vec<String>> = vec![Vec::new(); edges.len()];
@@ -3370,16 +3403,17 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
             // sliver of 5e-11 mm squared that is 3e-6 mm wide (#20992). Only a loop thinner than
             // that (round-off) is no region.
             let has_width = area > 0.0 && 2.0 * area / perimeter.max(1e-12) > MERGE_TOL;
-            // A lens between two proven intersections also bounds the
-            // adjacent faces. Dropping it gives its area to the outer loop.
-            let lens = !pairs.is_empty()
-                && area > 0.
-                && lp.segs.len() == 2
-                && hs
-                    .first()
-                    .and_then(|h| edges.get(h / 2))
-                    .is_some_and(|e| hs.iter().any(|h| edges.get(h / 2).is_some_and(|f| paired(e.curve, f.curve))));
-            if area > 1e-9 || has_width || lens {
+            // A lens can end in a short edge between two proven crossings.
+            // Dropping it gives its area to the outer loop.
+            let lens = || {
+                lp.segs.len() == 2
+                    && hs
+                        .first()
+                        .and_then(|h| edges.get(h / 2))
+                        .is_some_and(|e| hs.iter().any(|h| edges.get(h / 2).is_some_and(|f| paired(e.curve, f.curve))))
+            };
+            let between_hits = || lp.segs.iter().any(|s| cubic_nodes.contains(s.start()) && cubic_nodes.contains(s.end()));
+            if area > 1e-9 || has_width || (!pairs.is_empty() && area > 0. && (lens() || between_hits())) {
                 let c = edges.get(start / 2).map(|e| find(&mut comp, e.u)).unwrap_or(0);
                 let curve = edges.get(start / 2).map(|e| e.curve).unwrap_or(usize::MAX);
                 let complete = whole_graph_complete.then(|| complete_loop(&coverage_tags, &expected, sk)).flatten();
@@ -3623,6 +3657,7 @@ const SAMPLE_TOL: f64 = 1e-3;
 /// the side away from the chord, ended short of the polyline and never met it, so the regions
 /// it closes were not found (#12324). Each such end is a sample of the polyline instead.
 fn polyline_through(seg: &Seg2, ends: &[Vec2], tol: f64, keep_spans: bool) -> Vec<Vec2> {
+    let hit_tol = if keep_spans { ON_CARRIER_TOL } else { tol };
     let poly = seg.polyline(SAMPLE_TOL);
     let bounds = poly
         .iter()
@@ -3645,7 +3680,7 @@ fn polyline_through(seg: &Seg2, ends: &[Vec2], tol: f64, keep_spans: bool) -> Ve
         }
         let s = seg.closest_param(e);
         let q = seg.point_at(s);
-        if (1e-9..1.0 - 1e-9).contains(&s) && q.dist(e) <= tol && q.dist(seg.start()) > tol && q.dist(seg.end()) > tol {
+        if (1e-9..1.0 - 1e-9).contains(&s) && q.dist(e) <= hit_tol && q.dist(seg.start()) > hit_tol && q.dist(seg.end()) > hit_tol {
             on.push((s, e));
         }
     }
@@ -3653,7 +3688,7 @@ fn polyline_through(seg: &Seg2, ends: &[Vec2], tol: f64, keep_spans: bool) -> Ve
         return poly;
     }
     on.sort_by(|a, b| a.0.total_cmp(&b.0));
-    on.dedup_by(|a, b| a.1.dist(b.1) <= tol);
+    on.dedup_by(|a, b| a.1.dist(b.1) <= hit_tol);
     if keep_spans {
         // Saved picks can count the pieces of each spline to distinguish
         // two faces with the same curves. Split only the chords with a cut.
@@ -3662,12 +3697,11 @@ fn polyline_through(seg: &Seg2, ends: &[Vec2], tol: f64, keep_spans: bool) -> Ve
         let mut cuts = on.into_iter().peekable();
         for (i, p) in poly.into_iter().enumerate() {
             while let Some((_, q)) = cuts.next_if(|(t, _)| t * n as f64 <= i as f64) {
-                if out.last().is_some_and(|last: &Vec2| last.dist(q) <= tol) {
-                    out.pop();
-                }
                 out.push(q);
             }
-            if out.last().is_none_or(|last| last.dist(p) > tol) {
+            // A sample between two close hits can split their edge into
+            // two pieces below the merge tolerance. Only the sample can go.
+            if i == 0 || i == n || (out.last().is_none_or(|last| last.dist(p) > tol) && cuts.peek().is_none_or(|(_, q)| q.dist(p) > tol)) {
                 out.push(p);
             }
         }
@@ -5231,6 +5265,36 @@ mod tests {
             cubic(&mut sk, [(0., 0.), (1., y), (2., 0.), (3., 0.)]);
         }
         sk
+    }
+
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn a_crossing_keeps_both_parts_of_a_lens_even_when_the_tip_spans_several_chords() {
+        for (height, gap, x, fit) in [
+            (0.023, 0.0001, 2.7, true),
+            (0.023, 0.0001, 2.85, true),
+            // The fit spline has a sample at y = 0, between the two hits.
+            (-0.00005, 0.0001, 2.8, true),
+            (200., 0.02, 2.994, false),
+        ] {
+            let mut sk = Sketch::new();
+            for h in [height, height + gap] {
+                cubic(&mut sk, [(0., 0.), (1., h), (2., 0.), (3., 0.)]);
+            }
+            if fit {
+                let pts = [-1., 1., 2.].map(|y| sk.add_point(Vec2::new(x, y), None).unwrap()).to_vec();
+                sk.add_curve(CurveKind::Spline { pts, control: false, degree: 3, periodic: false, nurbs: None, handles: Vec::new() }, None).unwrap();
+            } else {
+                sk.add_line(Vec2::new(x, -1.), Vec2::new(x, 1.), None, None, None).unwrap();
+            }
+            let result = find_profiles_checked(&sk);
+            assert!(result.unresolved_curves.is_empty());
+            assert_eq!(result.profiles.len(), 2);
+            // Integrate the difference in y = h x (3 - x)² / 9 from x to the shared end.
+            let d = 3. - x;
+            let tip = gap * d * d * d * (4. - d) / 36.;
+            assert!(result.profiles.iter().any(|p| (p.area - tip).abs() < 1e-14));
+        }
     }
 
     #[cfg(feature = "solidcore")]

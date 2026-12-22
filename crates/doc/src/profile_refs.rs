@@ -477,9 +477,10 @@ fn fallback_loop(ss: &SolvedSketch, curves: &[String], unresolved: &OnceCell<Has
         }
         let loops = search.profiles;
         if let Ok(index) = solidcraft_sketch::profile_by_curves(&loops, curves)
-            && let Some(region) = loops.get(index).map(|profile| &profile.region)
+            && let Some(region) = loops.get(index)
         {
-            let pieces = joined_pieces(ss, |profile| region.outer.contains(profile.region.interior_point()), |id| stored.contains(id));
+            // Both the original curve and a thin piece can lie beyond their chords.
+            let pieces = joined_pieces(ss, |piece| Some(region.contains(piece.interior_probe()?)), |id| stored.contains(id))?;
             if !pieces.is_empty() {
                 let note = format!(
                     "the profile of {} bounded by {} is cut by another curve now; using the {} pieces inside it ({ISLANDS})",
@@ -1165,39 +1166,50 @@ fn alone_sketch(sketch: &solidcraft_sketch::Sketch, keep: impl Fn(&str) -> bool)
 /// What the notes of [`joined_pieces`]' callers say of islands.
 const ISLANDS: &str = "islands inside it stay holes";
 
-/// The profiles of `ss` that `inside` places in the region the saved curves alone bound and that
+/// The profiles of `ss` that lie inside the region the saved curves alone bound and that
 /// join up with those curves: a profile is taken when its outer loop has a saved curve, or a curve
 /// of the outer loop of a profile taken. A piece bounded only by new curves (a middle cell where
 /// new curves cross) shares them with the pieces around it, so it is taken. An island inside the
 /// region (a loop touching none of the curves around it, such as a hole the picked region had)
 /// shares no curve with an outer loop outside it, so it and everything inside it stay out: holes
 /// stay holes. Only curve ids are compared; the order is the profiles' order.
-fn joined_pieces(ss: &SolvedSketch, inside: impl Fn(&solidcraft_sketch::Profile) -> bool, saved: impl Fn(&str) -> bool) -> Vec<usize> {
+fn joined_pieces(
+    ss: &SolvedSketch,
+    inside: impl Fn(&solidcraft_sketch::Profile) -> Option<bool>,
+    saved: impl Fn(&str) -> bool,
+) -> Option<Vec<usize>> {
     use std::collections::BTreeMap;
-    let candidates: Vec<usize> = ss.profiles.iter().enumerate().filter(|(_, profile)| inside(profile)).map(|(index, _)| index).collect();
-    let outer = |index: usize| ss.profiles.get(index).map(|profile| profile.outer_curves.as_slice()).unwrap_or_default();
     let mut by_curve: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
-    for &index in &candidates {
-        for id in outer(index) {
+    let mut queue = Vec::new();
+    for (index, profile) in ss.profiles.iter().enumerate() {
+        if profile.outer_curves.iter().any(|id| saved(id)) {
+            queue.push(index);
+        }
+        for id in &profile.outer_curves {
             by_curve.entry(id.as_str()).or_default().push(index);
         }
     }
-    let mut queue: Vec<usize> = candidates.iter().copied().filter(|&index| outer(index).iter().any(|id| saved(id))).collect();
-    let mut taken = BTreeSet::new();
-    let mut reached = BTreeSet::new();
+    let mut visited = BTreeSet::new();
+    let mut taken = Vec::new();
     while let Some(index) = queue.pop() {
-        if !taken.insert(index) {
+        if !visited.insert(index) {
             continue;
         }
-        for id in outer(index) {
-            if reached.insert(id.as_str())
-                && let Some(next) = by_curve.get(id.as_str())
-            {
-                queue.extend(next.iter().copied().filter(|other| !taken.contains(other)));
+        // A failed probe must not drop a piece of the pick. A disconnected
+        // profile needs no probe and cannot stop this pick.
+        let profile = ss.profiles.get(index)?;
+        if !inside(profile)? {
+            continue;
+        }
+        taken.push(index);
+        for id in &profile.outer_curves {
+            if let Some(next) = by_curve.remove(id.as_str()) {
+                queue.extend(next);
             }
         }
     }
-    taken.into_iter().collect()
+    taken.sort_unstable();
+    Some(taken)
 }
 
 /// The pieces a sided pick's region was cut into, with a note saying so: when the curves of
@@ -1226,7 +1238,7 @@ fn sided_pieces(ss: &SolvedSketch, want: &std::collections::BTreeMap<&str, Curve
     if regions.next().is_some() {
         return None;
     }
-    let pieces = joined_pieces(ss, |profile| region.contains(profile.region.interior_point()), |id| want.contains_key(id));
+    let pieces = joined_pieces(ss, |profile| Some(region.contains(profile.region.interior_point())), |id| want.contains_key(id))?;
     if pieces.is_empty() {
         return None;
     }
