@@ -44,7 +44,7 @@ use crate::blend::blend_corner::end::END_RUNS_ON_PAST_END_FACE;
 use crate::blend::fillet_corner::p1::keeping_cause;
 use crate::blend::fillet_executive::p1::ExecutiveObjects;
 use crate::blend::fillet_executive::session::ball_regular::{BallCheck, BallStation};
-use crate::blend::fillet_executive::session::CORNER_FIT_SIZED;
+use crate::blend::fillet_executive::session::{CORNER_EDGES_FIT_SIZED, CORNER_FIT_SIZED};
 use crate::blend::fillet_geom::p1::{FilStatus, FilletCornerType, FilletEdgeType, FilletErrorType};
 use crate::blend::fillet_geom::p5::SIDE_FACE_INTERSECTION_FAILED;
 use crate::blend::fillet_solver::p1::FilletSurfaceGenerator;
@@ -4374,7 +4374,9 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
     /// and `blend_room`'s
     /// `a_round_whose_corner_edge_misses_the_drum_names_where_it_stays_on_its_faces` and
     /// `a_round_into_a_tall_round_end_names_where_it_stays_on_its_faces`: without it, those
-    /// radii are refused with no size.
+    /// radii are refused with no size. The refusal at the corner's edges has its own comment
+    /// ([`CORNER_EDGES_FIT_SIZED`]), so a face move keeps the explanation it gave before #10843;
+    /// the smooth corner's keeps `main`'s ([`CORNER_FIT_SIZED`]), a bare `NoRoom` there.
     ///
     /// # Errors
     /// The refusal, or `failed`; those of the sizing.
@@ -4450,6 +4452,8 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
             NoRoomReason::RailLeavesFace,
             if runs_on {
                 END_RUNS_ON_PAST_END_FACE
+            } else if edges {
+                CORNER_EDGES_FIT_SIZED
             } else {
                 CORNER_FIT_SIZED
             },
@@ -4465,8 +4469,11 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
     /// that bound by more than its edge's tolerance, and that blend: within the tolerance of
     /// the bound the blend is at it, not past it. A bound at a cliff counts only with
     /// `any_bound`, else only one at a smooth edge of the face ([`FaceFit::smooth_bound`]).
-    /// `None` where every blend lies within its bound or none is sized; a NaN size or bound
-    /// refuses nothing. Shared by the corner's refusal ([`Self::refuse_corner_past_its_fit`],
+    /// The least is the least size noted, the bound less the blend's fit margin as
+    /// [`Self::note_open_fit`] takes it off, so the size named lies within every such blend's
+    /// noted size, not only within the least raw bound's (#36093 review); the bound itself is
+    /// returned. `None` where every blend lies within its bound or none is sized; a NaN size,
+    /// bound or margin refuses nothing. Shared by the corner's refusal ([`Self::refuse_corner_past_its_fit`],
     /// #26589) and the trim's (#10843), so both name the same size for the same rails.
     ///
     /// # Errors
@@ -4477,7 +4484,7 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
         solvers: &[O],
         any_bound: bool,
     ) -> Result<Option<(f64, O)>> {
-        let mut least: Option<(f64, O)> = None;
+        let mut least: Option<(f64, f64, O)> = None;
         for &solver in solvers {
             let Some(fit) = access.creation_solver_fit(solver)? else {
                 continue;
@@ -4501,11 +4508,16 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
             if radius.partial_cmp(&(limit + fit.tolerance)) != Some(std::cmp::Ordering::Greater) {
                 continue;
             }
-            if least.is_none_or(|(l, _)| limit < l) {
-                least = Some((limit, solver));
+            // ordered by the size `note_open_fit` notes for it
+            let noted = limit - fit.fit_margin;
+            if noted.is_nan() {
+                continue;
+            }
+            if least.is_none_or(|(_, l, _)| noted < l) {
+                least = Some((limit, noted, solver));
             }
         }
-        Ok(least)
+        Ok(least.map(|(limit, _, solver)| (limit, solver)))
     }
 
     /// Refuse blends whose bands on a face they share overlap, away from any corner that

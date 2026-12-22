@@ -132,12 +132,19 @@ mod two_offsets;
 /// explanation it gave before it was sized (`offset_faces`'s `put_back_has_no_room`).
 pub const BOUNDARY_OVERFLOW_SIZED: &str = "Fillet Error: a blend past its faces lies on the body's boundary away from its creases: a blend whose rails stay on its faces builds";
 
-/// (#10843) The comment of the refusal of a round meeting a corner whose geometry failed at its
-/// edges, sized by where its rails leave their faces (`FilletErrorType::NoRoom`,
-/// `NoRoomReason::RailLeavesFace`; `FilletExecutive::refuse_corner_past_its_fit`). A face move's
-/// put-back keeps its explanation, as it keeps [`BOUNDARY_OVERFLOW_SIZED`]'s: before it was
-/// sized, the corner's failure was a blend not put back.
+/// The comment of the refusal of a round meeting a corner whose geometry could not be computed
+/// ("Fillet Corner Error: Unable to Compute Geometry"), sized by where its rails leave their
+/// faces at a smooth edge (`FilletErrorType::NoRoom`, `NoRoomReason::RailLeavesFace`;
+/// `FilletExecutive::refuse_corner_past_its_fit`), as on `main`: a face move's put-back reads it
+/// as a bare `NoRoom`, as it did before #10843 (`offset_faces`'s `put_back_has_no_room`).
 pub const CORNER_FIT_SIZED: &str = "Fillet Error: a round meeting a corner whose geometry failed is larger than its faces allow: its rail leaves the face it rolls on";
+
+/// (#10843) The comment of the refusal of a round meeting a corner whose edges could not be
+/// computed (a vertex there, or an edge where a round meets a side face), sized the same way
+/// ([`CORNER_FIT_SIZED`]). A face move's put-back keeps its explanation, as it keeps
+/// [`BOUNDARY_OVERFLOW_SIZED`]'s: before it was sized, the corner's failure was a blend not put
+/// back (#36093 review).
+pub const CORNER_EDGES_FIT_SIZED: &str = "Fillet Error: a round meeting a corner whose edges could not be computed is larger than its faces allow: its rail leaves the face it rolls on";
 
 thread_local! {
     /// [`with_open_chains_one_offset`] is running on this thread.

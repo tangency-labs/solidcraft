@@ -124,7 +124,7 @@ use crate::blend::feature_executive::{
 };
 use crate::blend::fillet_executive::p1::is_radius_supported;
 use crate::blend::fillet_executive::session::{
-    FilletSession, BOUNDARY_OVERFLOW_SIZED, CORNER_FIT_SIZED,
+    FilletSession, BOUNDARY_OVERFLOW_SIZED, CORNER_EDGES_FIT_SIZED,
 };
 use crate::blend::fillet_geom::p1::FilletErrorType;
 use crate::blend::fillet_removal::ring::RingFilletRemoval;
@@ -5754,15 +5754,19 @@ fn round_reaches(
 /// back, is a refusal for want of room ([`OffsetFacesRefusal::NoRoom`], a bare `NoRoom` to the
 /// caller) rather than a blend not put back, whose explanation the caller keeps. The crease
 /// trim's sized boundary overflow ([`BOUNDARY_OVERFLOW_SIZED`]) and the sized refusal of a
-/// round at a corner whose geometry failed ([`CORNER_FIT_SIZED`]) are `NoRoom` since #10843
-/// only so a fillet can name the size that builds; here the blend keeps its own size, so they
-/// stay a blend not put back, with their explanation, as before (#36093 review). Pinned by
-/// `the_sized_boundary_overflow_keeps_its_explanation_in_a_face_move` and
-/// `the_sized_corner_refusal_keeps_its_explanation_in_a_face_move`.
+/// round at a corner whose edges could not be computed ([`CORNER_EDGES_FIT_SIZED`]) are
+/// `NoRoom` since #10843 only so a fillet can name the size that builds; here the blend keeps
+/// its own size, so they stay a blend not put back, with their explanation, as before (#36093
+/// review). The smooth corner's sized refusal
+/// ([`CORNER_FIT_SIZED`](crate::blend::fillet_executive::session::CORNER_FIT_SIZED)) was a
+/// bare `NoRoom` on `main` already and stays one. Pinned by
+/// `the_sized_boundary_overflow_keeps_its_explanation_in_a_face_move`,
+/// `the_sized_corner_refusal_keeps_its_explanation_in_a_face_move` and
+/// `the_smooth_corner_refusal_stays_no_room_in_a_face_move`.
 fn put_back_has_no_room(code: i32, comment: &str) -> bool {
     code == FilletErrorType::NoRoom as i32
         && comment != BOUNDARY_OVERFLOW_SIZED
-        && comment != CORNER_FIT_SIZED
+        && comment != CORNER_EDGES_FIT_SIZED
 }
 
 #[cfg(test)]
@@ -5771,6 +5775,7 @@ mod tests {
 
     use super::*;
     use crate::blend::fillet_executive::api::fillet_edges;
+    use crate::blend::fillet_executive::session::CORNER_FIT_SIZED;
     use crate::boolean::api_brep::boolean_union;
     use crate::geom::attribute::AttributeStore;
     use crate::math::{Point3, Vec3};
@@ -5796,18 +5801,31 @@ mod tests {
         ));
     }
 
-    /// (#36093 review) The sized refusal of a round at a corner whose geometry failed keeps its
-    /// explanation in a face move too: before #10843 sized it, that corner's failure (code 3, or
-    /// code 5 where the corner's edge missed a side face) was a blend not put back. On the old
-    /// classification it is a bare `NoRoom`.
+    /// (#36093 review) The sized refusal of a round at a corner whose edges could not be
+    /// computed keeps its explanation in a face move too: before #10843 sized it, that corner's
+    /// failure (code 3, or code 5 where the corner's edge missed a side face) was a blend not put
+    /// back. On the old classification it is a bare `NoRoom`.
     #[test]
     fn the_sized_corner_refusal_keeps_its_explanation_in_a_face_move() {
         let no_room = FilletErrorType::NoRoom as i32;
-        assert!(!put_back_has_no_room(no_room, CORNER_FIT_SIZED));
+        assert!(!put_back_has_no_room(no_room, CORNER_EDGES_FIT_SIZED));
         assert!(!put_back_has_no_room(
             FilletErrorType::BadMerge as i32,
-            CORNER_FIT_SIZED
+            CORNER_EDGES_FIT_SIZED
         ));
+    }
+
+    /// (#36093 review) The smooth corner's sized refusal ([`CORNER_FIT_SIZED`], a corner whose
+    /// geometry could not be computed, past a bound at a smooth edge) was a bare `NoRoom` in a
+    /// face move on `main`, and stays one: only the corner-edge refusal #10843 sized keeps its
+    /// explanation. When one comment served both, this refusal turned into a blend not put back.
+    #[test]
+    fn the_smooth_corner_refusal_stays_no_room_in_a_face_move() {
+        assert_ne!(CORNER_FIT_SIZED, CORNER_EDGES_FIT_SIZED);
+        assert!(
+            put_back_has_no_room(FilletErrorType::NoRoom as i32, CORNER_FIT_SIZED),
+            "the smooth corner's refusal is a bare NoRoom in a face move, as on main"
+        );
     }
 
     /// The codes of `e`'s mark (empty without one).
