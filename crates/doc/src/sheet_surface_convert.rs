@@ -1819,8 +1819,7 @@ fn read_surfaces(
             met.insert(group);
         }
     }
-    let touches_across =
-        |g: usize, h: usize| one_face.get(h).is_some_and(|group| met_groups.get(g).is_some_and(|met| met.contains(group)));
+    let touches_across = |g: usize, h: usize| one_face.get(h).is_some_and(|group| met_groups.get(g).is_some_and(|met| met.contains(group)));
     let rim = |f: usize, g: usize| -> bool {
         let Some((_, h, _)) = behind(f) else { return false };
         touches_across(g, h) && (!thick(g) || behind(g).is_some_and(|(_, inside, _)| touches_across(f, inside)))
