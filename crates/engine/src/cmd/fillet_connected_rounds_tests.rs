@@ -1647,21 +1647,26 @@ fn total_volume(s: &mut Session) -> f64 {
 /// 0.3 mm round on the wall's rim up the tunnel's side and arch, which 0.69.0 refused ("the
 /// fillet is larger than the faces beside its edges allow"): along the sliver behind x = 0 the
 /// ball's contact crosses the seam between the side and the arch. Opened now, the round builds
-/// (each piece of the rim edge rolls over whole), taking about 0.1176 mm3.
+/// (each piece of the rim edge rolls over whole): the rebuild says the body came out differently,
+/// keeps it as saved, and Undo shows the rounded one, about 0.1176 mm3 smaller, with the round's
+/// two new faces.
 #[test]
 fn a_rim_round_across_a_climbing_tunnel_seam_saved_by_0_69_0_now_builds() {
     let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
     run(&mut opened, "doc.open", json!({"path": fixture("tunnel-rim-round-0.69.0.sc")}));
-    let _ = opened.settle_recheck(true);
-    let failing = run(&mut opened, "timeline.inspect", json!({"feature": "Rim round"}));
-    assert!(failing["error"].is_null(), "{failing}");
+    let saved = total_volume(&mut opened);
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Body1 came out differently") && said.contains("9 faces saved, 11 rebuilt"), "{said}");
+    assert!((total_volume(&mut opened) - saved).abs() < 1e-9, "kept as saved");
+    run(&mut opened, "edit.undo", json!({}));
+    let round = opened.doc.features.iter().find(|f| f.name == "Rim round").map(|f| f.id).unwrap();
+    assert!(opened.model.result(round).is_some_and(|r| r.error.is_none()));
     let state = opened.model.state();
     assert_eq!(state.bodies.len(), 1);
     assert!(state.bodies[0].body.validity().is_empty(), "{:?}", state.bodies[0].body.validity());
     drop(state);
     // the block less both tunnels and the wall, as 0.69.0 saved it without the round
-    let unrounded = 20.997_207_948_225_49;
-    let taken = unrounded - total_volume(&mut opened);
+    let taken = saved - total_volume(&mut opened);
     assert!((taken - 0.1176).abs() < 0.01, "{taken}");
 }
 
