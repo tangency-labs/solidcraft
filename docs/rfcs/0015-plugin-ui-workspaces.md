@@ -780,7 +780,7 @@ what such a plugin still can't do, as sixteen separate additive capabilities. Ea
 changes, a host without the capability refuses it with the existing message, and each one is shown
 on the install confirmation.
 
-The rule from section 1 still holds for all nine: **data in, commands out.** The plugin describes,
+The rule from section 1 still holds for all sixteen: **data in, commands out.** The plugin describes,
 and the host draws and acts. None of these lets a plugin pass as host UI, edit from an event, or run
 when the user hasn't opened it.
 
