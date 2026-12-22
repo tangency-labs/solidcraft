@@ -6372,6 +6372,26 @@ fn a_dimension_alone_snaps_to_the_part_offset_and_its_middle() {
     assert_eq!(snaps["extensions_mm"].as_array().map(Vec::len), Some(2), "{snaps}");
 }
 
+/// In a drawing with a dimension spacing of its own, the part offset is that spacing, where a new
+/// dimension is placed: a dimension dragged there stands that far from the part, and one still being
+/// placed is offered the same place. Set back to the default it is 10 mm again (#35993).
+#[test]
+fn a_dragged_dimension_snaps_to_the_drawings_own_spacing() {
+    let (mut s, view) = front_view();
+    let id = top_edge(&mut s, view, 23.0);
+    let kind = json!({"linear": {"a": [0, 0, 30], "b": [80, 0, 30], "direction": "horizontal"}});
+    let params = json!({"view": ids::encode(view), "kind": kind, "offset_mm": 30});
+    for spacing in [14.0, 10.0] {
+        s.execute(SPACING, &json!({"offset_mm": spacing})).unwrap();
+        let snaps = snaps_of(&mut s, &id);
+        let at = snap_point(&snaps, "part_offset", None);
+        let placing = preview_snaps(&s, &params).unwrap();
+        assert!((snap_point(&placing, "part_offset", None) - at).len() < 1e-9, "{spacing}: {placing}");
+        let offset = offset_dragged_to(&mut s, &id, at);
+        assert!((offset - spacing).abs() < 1e-9, "{spacing}: snapped {offset}: {snaps}");
+    }
+}
+
 /// A drag the sheet shows where it goes hasn't moved its dimension: asked with the way so far
 /// (`by_mm`), its snaps are those it has once moved that far, across the part as well, and asking
 /// moves nothing.

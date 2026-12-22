@@ -312,6 +312,18 @@ fn an_override_at_three_ends_flips_the_long_and_short() {
     assert_eq!((p.corners[0].long, p.corners[0].short), ((a, true), (c, true)));
     // It stands off by the override's gap.
     assert_eq!(p.fits, [Fit { member: b, at_start: false, against: vec![a, c], gap: Some(0.0), coped: None }]);
+    // It is coped as the override says, but for a Mitre, which has no Coped.
+    for (corner, coped, want) in [
+        (CornerType::Auto, Some(true), Some(true)),
+        (CornerType::Auto, Some(false), Some(false)),
+        (CornerType::Butt, Some(true), Some(true)),
+        (CornerType::Butt, None, None),
+        (CornerType::Mitre, Some(true), None),
+    ] {
+        let o = Override { corner, coped, ..auto(&["c", "a", "b"], false) };
+        let p = planned(&segs, &[o]).unwrap();
+        assert_eq!(p.fits, [Fit { member: b, at_start: false, against: vec![a, c], gap: Some(0.0), coped: want }], "{corner:?} {coped:?}");
+    }
     // A Mitre override has nothing to flip.
     let mitre = Override { corner: CornerType::Mitre, ..auto(&["a", "b", "c"], true) };
     let corner = &planned(&segs, &[mitre]).unwrap().corners[0];

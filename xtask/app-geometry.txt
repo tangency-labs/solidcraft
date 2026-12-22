@@ -1327,10 +1327,6 @@ crates/geom/src/drawing_sheet.rs:SheetLayout::frame_labels components=4
 crates/geom/src/drawing_view.rs:basis_looking cross=2,dot=1,normalized=2
 crates/geom/src/drawing_view.rs:iso cross=1
 crates/geom/src/drawing_view.rs:projected_basis cross=1
-crates/geom/src/fill.rs:Grid::fit solve=1
-crates/geom/src/fill.rs:LoopFill::point_over dot=2
-crates/geom/src/fill.rs:fit_once dot=3
-crates/geom/src/fill.rs:loop_frame cross=2,dot=2,normalized=2
 crates/geom/src/fill_general.rs:Net::frame cross=1,normalized=1
 crates/geom/src/fill_general.rs:check_folds cross=1,dot=1
 crates/geom/src/fill_general.rs:crown dot=1

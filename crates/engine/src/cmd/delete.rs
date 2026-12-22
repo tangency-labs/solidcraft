@@ -116,7 +116,9 @@ fn delete_in_drawing(s: &mut Session, p: &Value, items: &[Sel]) -> Result<Value>
             .iter()
             .map(|item| match item {
                 Sel::SketchCurve { id, sketch: target } if target.is_none() || *target == sketch => Ok(id.clone()),
-                Sel::SketchPoint { id } | Sel::SketchConstraint { id } => Ok(id.clone()),
+                // A point named in another sketch (`<sketch id>:<point id>`) is refused as a curve is.
+                Sel::SketchPoint { id } if Sel::point_sketch(id).is_none_or(|(named, _)| Some(named) == sketch) => Ok(id.clone()),
+                Sel::SketchConstraint { id } => Ok(id.clone()),
                 _ => Err(bad(cmd, "sketch geometry must belong to the active sheet sketch")),
             })
             .collect::<Result<Vec<_>>>()?;
@@ -321,6 +323,67 @@ pub(crate) fn in_drawing(s: &Session, p: &Value) -> bool {
     named || s.sheet_sketching()
 }
 
+/// How many of the selected edges a refusal looks up the faces of: a box select can hold
+/// thousands, and a front end shows the first reason.
+const MAX_NAMED_EDGES: usize = 16;
+
+/// Why edge `index` of `body`, picked at `point`, isn't deleted, naming the faces beside it to
+/// pick instead (#36037): a hole's wall for the hole's rim, else the two faces by their kind.
+/// `None` when the pick is no longer on that edge or a face beside it has no useful name.
+fn edge_refusal(s: &Session, body: &str, index: usize, point: Vec3) -> Option<String> {
+    let world = s.world_state().ok()?;
+    let body = &world.body(body)?.body;
+    if !solidcraft_kernel::points::stored_edge(body, index, [point.x, point.y, point.z]).ok()? {
+        return None;
+    }
+    let topology = body.topology();
+    let faces = topology.edge_faces(index);
+    // A whole circle between two faces, one of them the inside of a cylinder. The foot of a boss
+    // is such a circle too, on the cylinder's outside.
+    let whole_circle = topology.edge_vertices(index).is_some_and(|[a, b]| a == b) && solidcraft_kernel::edge_circle(body, index).is_some();
+    if whole_circle && faces.len() == 2 && faces.iter().any(|&f| solidcraft_kernel::cylinder_between_rims(body, f).is_some_and(|c| c.internal)) {
+        return Some(
+            "an edge can't be deleted on its own: select the hole's wall, the cylindrical face inside the hole, and delete that instead".into(),
+        );
+    }
+    let names = faces.iter().map(|&f| face_in_words(body, f)).collect::<Option<Vec<_>>>()?;
+    let pick = match names.as_slice() {
+        [one] => format!("the {one} it is on"),
+        [a, b] if a == b => format!("either {a} beside it"),
+        [a, b] => format!("the {a} or the {b} beside it"),
+        _ => return None,
+    };
+    Some(format!("an edge can't be deleted on its own: select {pick}, and delete that instead"))
+}
+
+/// Face `face` of `body` as a user finds it in the view: its kind, and the axis a flat one faces
+/// along. `None` for a surface with no everyday name.
+fn face_in_words(body: &solidcraft_kernel::Body, face: usize) -> Option<String> {
+    use solidcraft_kernel::{FaceSurface, FaceSurfaceKind};
+    const AXES: [(&str, [f64; 3]); 6] = [
+        ("+X", [1.0, 0.0, 0.0]),
+        ("-X", [-1.0, 0.0, 0.0]),
+        ("+Y", [0.0, 1.0, 0.0]),
+        ("-Y", [0.0, -1.0, 0.0]),
+        ("+Z", [0.0, 0.0, 1.0]),
+        ("-Z", [0.0, 0.0, -1.0]),
+    ];
+    let FaceSurfaceKind::Analytic(surface) = solidcraft_kernel::face_surface_kind(body, face) else { return None };
+    Some(match surface {
+        FaceSurface::Plane { normal, .. } => {
+            let n = normal.vec();
+            match AXES.iter().find(|(_, axis)| solidcraft_kernel::points::same_direction([n.x, n.y, n.z], *axis)) {
+                Some((name, _)) => format!("flat face facing {name}"),
+                None => "sloping flat face".into(),
+            }
+        }
+        FaceSurface::Cylinder { .. } => "cylindrical face".into(),
+        FaceSurface::Cone { .. } => "conical face".into(),
+        FaceSurface::Sphere { .. } => "spherical face".into(),
+        FaceSurface::Torus { .. } => "torus face".into(),
+    })
+}
+
 /// The delete itself, on `s`: the session, or for `dry_run` a scratch copy of it, which is why
 /// it is apart from `delete`. When nothing could be deleted, the error is the first reason
 /// something was skipped.
@@ -340,7 +403,7 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
         // Any items named beside the scope go too.
         if let Some(Value::Array(a)) = p.get("items") {
             for v in a.iter().take(10_000) {
-                let x: Sel = serde_json::from_value(v.clone()).map_err(|e| bad(cmd, format!("bad item {v}: {e}")))?;
+                let x = serde_json::from_value::<Sel>(v.clone()).map_err(|e| bad(cmd, format!("bad item {v}: {e}")))?.in_edited_sketch(s);
                 if !items.contains(&x) {
                     items.push(x);
                 }
@@ -350,9 +413,10 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         match p.get("items") {
             None | Some(Value::Null) => Vec::new(),
-            Some(Value::Array(a)) if a.len() <= 10_000 => {
-                a.iter().map(|v| serde_json::from_value(v.clone()).map_err(|e| bad(cmd, format!("bad item {v}: {e}")))).collect::<Result<_>>()?
-            }
+            Some(Value::Array(a)) if a.len() <= 10_000 => a
+                .iter()
+                .map(|v| serde_json::from_value::<Sel>(v.clone()).map(|x| x.in_edited_sketch(s)).map_err(|e| bad(cmd, format!("bad item {v}: {e}"))))
+                .collect::<Result<_>>()?,
             Some(_) => return Err(bad(cmd, "`items` must be a list of selection items")),
         }
     };
@@ -427,6 +491,15 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
         Some(id) => Ok(s.doc.feature(id)),
         None => super::construct::construction_feature(s, name, what, cmd),
     };
+    // An edge or vertex of a body that goes, or loses a face, in this delete needs no other pick.
+    let going: BTreeSet<&str> = items
+        .iter()
+        .filter_map(|x| match x {
+            Sel::Body { name } | Sel::Face { body: name, .. } => Some(name.as_str()),
+            _ => None,
+        })
+        .collect();
+    let mut edges_refused = 0;
     for x in &items {
         match x {
             Sel::Face { body, .. } if mesh_names.contains(body) => bodies.push(body.clone()),
@@ -464,7 +537,19 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
                 Some((_, ps)) => ps.push(*point),
                 None => faces.push((body.clone(), vec![*point])),
             },
-            Sel::Edge { .. } | Sel::Vertex { .. } => skip("edges and vertices are deleted with their body or face".into()),
+            Sel::Edge { body, .. } | Sel::Vertex { body, .. } if going.contains(body.as_str()) => {
+                skip("edges and vertices are deleted with their body or face".into());
+            }
+            Sel::Edge { body, index, point } => {
+                edges_refused += 1;
+                let named = if edges_refused <= MAX_NAMED_EDGES { edge_refusal(s, body, *index, *point) } else { None };
+                skip(
+                    named.unwrap_or_else(|| {
+                        "an edge can't be deleted on its own: select a face beside it, or its body, and delete that instead".into()
+                    }),
+                );
+            }
+            Sel::Vertex { .. } => skip("a vertex can't be deleted on its own: select a face beside it, or its body, and delete that instead".into()),
             Sel::PointCloudPoint { .. } => skip("points belong to their point cloud".into()),
             // In the sketch being edited, a profile stands for the curves around it, but not those it
             // shares with another region (#7107, #29415);
@@ -1108,6 +1193,71 @@ mod tests {
         run(&mut s, "selection.delete", json!({"items": [{"type": "plane", "name": "Mid"}]}));
         assert!(s.doc.feature(left).is_some(), "Left's `Mid` stays");
         assert!(s.doc.feature(right).is_none(), "the active component's own `Mid` goes");
+    }
+
+    /// The edge of the first body all of whose points satisfy `on`, as a pick.
+    fn edge_pick(s: &Session, on: impl Fn(cad_values::Vec3) -> bool) -> Value {
+        let world = s.world_state().unwrap();
+        let body = &world.bodies[0];
+        let mesh = body.mesh();
+        let index = mesh.edges.iter().position(|e| e.iter().all(|p| on(*p))).expect("edge");
+        let points = &mesh.edges[index];
+        json!({"type": "edge", "body": body.name, "index": index, "point": points[points.len() / 2]})
+    }
+
+    /// An edge has no Delete of its own, so its refusal says which face to pick instead (#36037):
+    /// a hole's wall for its rim, else the faces beside the edge by their kind and the way a flat
+    /// one faces.
+    #[test]
+    fn a_refused_edge_names_the_face_to_delete_instead() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Block"}));
+        run(&mut s, "solid.hole", json!({"position": [20, 15, 10], "diameter": 8}));
+        let why = |s: &mut Session, items: Value| s.execute("selection.delete", &json!({"items": items})).unwrap_err().to_string();
+        let near = |a: f64, b: f64| (a - b).abs() < 1e-6;
+        for z in [0.0, 10.0] {
+            let rim = edge_pick(&s, |p| near(p.z, z) && p.x > 15.0 && p.x < 25.0 && p.y > 10.0 && p.y < 20.0);
+            let e = why(&mut s, json!([rim]));
+            assert!(e.contains("select the hole's wall, the cylindrical face inside the hole, and delete that instead"), "{e}");
+        }
+        let side = edge_pick(&s, |p| near(p.x, 40.0) && near(p.z, 10.0));
+        let e = why(&mut s, json!([side]));
+        assert!(e.contains("the flat face facing +X") && e.contains("the flat face facing +Z") && !e.contains("hole"), "{e}");
+
+        // No face is named for a vertex, a pick that is no longer on its edge or an edge that is not there.
+        let mut stale = side.clone();
+        stale["point"] = json!([20, 15, 5]);
+        let mut gone = side.clone();
+        gone["index"] = json!(usize::MAX);
+        let vertex = json!({"type": "vertex", "body": "Block", "point": [40, 30, 10]});
+        for (item, what) in [(stale, "an edge"), (gone, "an edge"), (vertex, "a vertex")] {
+            let e = why(&mut s, json!([item]));
+            assert!(e.contains(&format!("{what} can't be deleted on its own")) && e.contains("or its body") && !e.contains("facing"), "{e}");
+        }
+
+        // With its body picked too, the edge goes with the body: there is nothing else to pick.
+        let dry = run(&mut s, "selection.delete", json!({"items": [side, {"type": "body", "name": "Block"}], "dry_run": true}));
+        assert_eq!(dry["skipped"], json!(["edges and vertices are deleted with their body or face"]), "{dry}");
+
+        // Doing what the rim's refusal says closes the hole: 40 x 30 x 10.
+        let wall = json!({"type": "face", "body": "Block", "index": 0, "point": [24, 15, 5]});
+        run(&mut s, "selection.delete", json!({"items": [wall]}));
+        let state = s.model.state();
+        assert_eq!(state.bodies[0].body.face_count(), 6);
+        let volume = solidcraft_kernel::measure(&state.bodies[0].body).unwrap().volume;
+        assert!((volume - 12000.0).abs() < 1e-6, "{volume}");
+    }
+
+    /// The foot of a round boss is a closed circle on a cylinder too, but the cylinder is the
+    /// boss's outside: it is not called a hole.
+    #[test]
+    fn a_refused_edge_at_a_boss_is_not_called_a_hole() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Block"}));
+        run(&mut s, "solid.cylinder", json!({"base": [20, 15, 10], "radius": 4, "height": 6, "operation": "join"}));
+        let foot = edge_pick(&s, |p| (p.z - 10.0).abs() < 1e-6 && p.x > 15.0 && p.x < 25.0 && p.y > 10.0 && p.y < 20.0);
+        let e = s.execute("selection.delete", &json!({"items": [foot]})).unwrap_err().to_string();
+        assert!(e.contains("the cylindrical face") && e.contains("the flat face facing +Z") && !e.contains("hole"), "{e}");
     }
 
     #[test]
