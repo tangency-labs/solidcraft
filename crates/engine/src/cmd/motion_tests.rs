@@ -1159,6 +1159,20 @@ fn a_study_leaves_a_suppressed_joint_as_it_was() {
     assert!((b_x(&s) - 40.0).abs() < 1e-6, "{}", b_x(&s));
 }
 
+/// A plot of a study that keys a suppressed joint names the joint, as playing it does: its series
+/// stand still, and nothing said why.
+#[test]
+fn a_plot_names_a_keyed_joint_that_can_move_nothing() {
+    let mut s = rail();
+    run(&mut s, "motion.study", json!({"name": "Push", "steps": 10, "keys": [{"joint": "Rail", "points": [[0, 10], [10, 30]]}]}));
+    let moving = run(&mut s, "motion.plot", json!({"study": "Push", "joints": ["Rail"]}));
+    assert!(moving.get("unmoved").is_none(), "a joint that moves is not listed: {moving}");
+    run(&mut s, "joint.edit", json!({"joint": "Rail", "suppressed": true}));
+    let r = run(&mut s, "motion.plot", json!({"study": "Push", "joints": ["Rail"]}));
+    assert_eq!(r["unmoved"][0]["name"], "Rail", "{r}");
+    assert_eq!(r["unmoved"][0]["reason"], "Rail is suppressed", "{r}");
+}
+
 /// Two keys for one joint value used to be taken, the later winning without a word, however the
 /// joint was named. The refusal names the study and the two keys, and a saved study stays as it was.
 #[test]
