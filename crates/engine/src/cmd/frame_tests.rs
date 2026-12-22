@@ -557,6 +557,53 @@ fn the_section_view_sits_at_the_active_occurrence_with_its_pending_move() {
     assert!(near3([v.end.x, v.end.y, v.end.z], [1025.0, 30.0, 40.0]), "{v:?}");
 }
 
+/// A member moved from its anchor by `offset` keeps that distance when a parameter changes its
+/// section (#36638), mirrored and in a group too.
+#[test]
+fn an_offset_member_keeps_its_distance_from_the_anchor_when_a_parameter_changes_the_section() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "W", "expression": "40 mm"}));
+    run(&mut s, "parameters.add", json!({"name": "H", "expression": "120 mm"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Rail"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [1000, 0]]}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 500], [1000, 500]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let bar = json!({"kind": "bar", "width": "W", "height": "H"});
+    // The first beam's top right corner is 10 inside its line and 30 below it; the second is
+    // mirrored, its bottom 5 above its line.
+    let groups = json!([
+        {"lines": ["l1"], "anchor": "top_right", "offset": [-10, -30]},
+        {"lines": ["l2"], "anchor": "bottom", "offset": [0, 5], "mirror": true}
+    ]);
+    run(&mut s, "frame.member", json!({"sketch": "Rail", "profile": bar, "groups": groups}));
+    let check = |s: &mut Session, w: f64, h: f64| {
+        let b = bodies(s);
+        assert!(near3(b[0].2, [0.0, -10.0 - w, -30.0 - h]) && near3(b[0].3, [1000.0, -10.0, -30.0]), "{w} x {h}: {b:?}");
+        assert!(near3(b[1].2, [0.0, 500.0 - w / 2.0, 5.0]) && near3(b[1].3, [1000.0, 500.0 + w / 2.0, 5.0 + h]), "{w} x {h}: {b:?}");
+    };
+    check(&mut s, 40.0, 120.0);
+    run(&mut s, "parameters.change", json!({"name": "W", "expression": "60 mm"}));
+    run(&mut s, "parameters.change", json!({"name": "H", "expression": "200 mm"}));
+    check(&mut s, 60.0, 200.0);
+
+    // Saved and reopened, it still does.
+    let mut s = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    check(&mut s, 60.0, 200.0);
+
+    // Bad offsets, and an offset beside a located point, are refused with the reason.
+    for (bad, says) in [
+        (json!({"offset": [1]}), "`offset`"),
+        (json!({"offset": ["a", 0]}), "`offset`"),
+        (json!({"offset": [0, 1e9]}), "`offset`"),
+        (json!({"offset": [0, 0], "locate": [0, 0]}), "not both"),
+    ] {
+        let mut p = json!({"sketch": "Rail", "profile": {"kind": "bar", "width": 40, "height": 40}});
+        p.as_object_mut().unwrap().extend(bad.as_object().unwrap().clone());
+        let err = s.execute("frame.member", &p).unwrap_err().to_string();
+        assert!(err.contains(says), "{bad}: {err}");
+    }
+}
+
 #[test]
 fn a_located_member_keeps_its_profile_point_on_the_line_when_the_section_changes() {
     let place = |width: f64, height: f64, locate: Value| {

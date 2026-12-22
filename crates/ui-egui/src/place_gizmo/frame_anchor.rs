@@ -330,6 +330,7 @@ fn set_anchor(d: &mut Dialog, index: usize) {
         m.anchor = index;
         m.offset = Default::default();
         m.locate = None;
+        m.from_anchor = None;
     }
     d.error = None;
 }
@@ -346,6 +347,7 @@ fn set_offset(app: &SolveApp, d: &mut Dialog, view: &SectionView, off: [f64; 2],
         }
     }
     m.locate = Some(at);
+    m.from_anchor = Some(off);
     d.error = None;
     true
 }
