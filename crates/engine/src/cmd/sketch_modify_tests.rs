@@ -3758,7 +3758,7 @@ fn tight_font() -> std::path::PathBuf {
 
 /// The volume of `area` font units, `height` mm high and 3 mm deep.
 fn tight_volume(area: f64, height: f64) -> f64 {
-    area * (height / 700.0).powi(2) * 3.0
+    area * (height / 700.0).det_powi(2) * 3.0
 }
 
 /// Each body's faces and volume, largest first.
