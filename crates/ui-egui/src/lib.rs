@@ -3589,7 +3589,7 @@ impl SolveApp {
         let id = if id == "solid.scale" && brush_3d::has_stroke_selection(self) { brush_3d::SCALE } else { id };
         if solidcraft_engine::panels::commands::is_command(id) {
             if let Err(why) = self.run(id, json!({})) {
-                self.set_status(why, true);
+                self.report_layout_error(id, &why);
             }
             return;
         }
@@ -5274,19 +5274,23 @@ impl SolveApp {
     /// model (a plane inside a body stays visible), even when the browser hides it — except the
     /// origin planes for Project ([`SolveApp::picking_project_geometry`], #10778), which keep a
     /// hidden Origin hidden. While a dialog picks an axis ([`SolveApp::picking_axis`]) the origin
-    /// axes are shown the same way (#28555); the planes stay as they are. Measure (#31093) and
-    /// Joint (#32218) never bring a hidden Origin back.
+    /// axes are shown the same way (#28555); the planes stay as they are. Measure (#31093),
+    /// Joint (#32218), and Joint Origin (#35040) never bring a hidden Origin back.
     pub fn origin_visible(&self) -> bool {
         self.origin_shown() || ((self.picking_plane() || self.picking_axis()) && !self.keeps_hidden_origin())
     }
 
     /// Does the open dialog leave a hidden Origin completely hidden (planes, axes and origin
-    /// point)? Measure (#31093) and Joint (#32218) both accept planes and axes among their picks,
-    /// so without this they would force a hidden Origin back into the view whenever opened.
+    /// point)? Measure (#31093), Joint (#32218), and Joint Origin (#35040) all accept planes and
+    /// axes among their picks, so without this they would force a hidden Origin back into the view
+    /// whenever opened.
     fn keeps_hidden_origin(&self) -> bool {
-        self.dialog
-            .as_ref()
-            .is_some_and(|d| matches!(d.kind, dialogs::Kind::Measure { .. } | dialogs::Kind::Assembly(dialogs_assembly::Asm::Joint(_))))
+        self.dialog.as_ref().is_some_and(|d| {
+            matches!(
+                d.kind,
+                dialogs::Kind::Measure { .. } | dialogs::Kind::Assembly(dialogs_assembly::Asm::Joint(_) | dialogs_assembly::Asm::JointOrigin { .. })
+            )
+        })
     }
 
     /// Is a dialog waiting for an axis: one whose active input takes origin axes (Circular
@@ -5321,8 +5325,8 @@ impl SolveApp {
     }
 
     /// Does the open dialog take origin planes without bringing hidden ones back? Project
-    /// (#10778), Measure (#25368), and Joint (#32218), whose picks accept origin planes and axes
-    /// without forcing a hidden Origin visible.
+    /// (#10778), Measure (#25368), Joint (#32218), and Joint Origin (#35040), whose picks accept
+    /// origin planes and axes without forcing a hidden Origin visible.
     pub fn keeps_hidden_origin_planes(&self) -> bool {
         self.picking_project_geometry() || self.keeps_hidden_origin()
     }
@@ -7744,7 +7748,11 @@ pub fn display_user_path(path: &str) -> &str {
 
 /// An engine error with the command's label instead of its id: "Shell: offset must be …".
 /// The command label and catalogued engine messages follow the interface language.
+/// A panel or layout command's structured error reads as a sentence, not as its JSON (#31020).
 pub fn friendly_error(id: &str, e: &str) -> String {
+    if let Some(message) = panel_runtime::panel_command_message(id, e) {
+        return message;
+    }
     let label = solidcraft_ui_text::tr_command(id, command_label(id));
     let msg = e.replace(&format!("invalid parameters for `{id}`: "), "").replace(&format!("{id}: "), "").replace(&format!("`{id}`"), label);
     let msg = i18n::tr_engine_error(&msg);

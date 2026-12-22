@@ -1024,8 +1024,10 @@ pub struct Dialog {
     pub refused: Option<Refused>,
     /// Create Sketch opened by a sketch tool's shortcut: that tool starts once the sketch is open.
     pub then_start: Option<&'static str>,
-    /// Edges picked by hand in a Fillet or Chamfer dialog, before tangent-chain expansion.
+    /// Edges and faces picked in Fillet or Chamfer, before expanding chains or sheet corners.
     pub(crate) picked_edges: Vec<Sel>,
+    /// This dialog's selection mode only. The feature saves ordinary edge picks.
+    sheet_corners: bool,
     /// The saved edges of an edited Fillet or Chamfer that no longer exist, at the points they were
     /// picked at (#26245). They are not in `inputs[0]` and are never sent: the Edges list shows them
     /// first, in red, each removable, and OK asks to drop them before it applies.
@@ -1539,6 +1541,7 @@ impl Dialog {
             refused: None,
             then_start: None,
             picked_edges: Vec::new(),
+            sheet_corners: false,
             missing_edges: Vec::new(),
             chain_applied,
             other_objects: Default::default(),
@@ -3157,12 +3160,24 @@ impl Dialog {
     /// sweep's path may never be a curve of the profile's own sketch, so such a curve is
     /// never a valid pick for the path (#2216). `None` when the dialog is not a sweep's
     /// path input, or when the profile is not picked yet.
-    fn sweep_path_profile_sketch(&self, s: &Session) -> Option<u64> {
+    pub(crate) fn sweep_path_profile_sketch(&self, s: &Session) -> Option<u64> {
         let sweep = matches!(self.kind, Kind::Sweep { .. }) || matches!(self.kind, Kind::Surface(crate::dialogs_surface::Surf::Sweep(_)));
         if !sweep || self.active != 1 {
             return None;
         }
         crate::dialogs_sweep::profile_sketch(&self.inputs.first()?.items, s.active_sketch)
+    }
+
+    /// Inputs that take a whole run of sketch curves: paths, guide rails (including a loft's
+    /// centerline) and Surface Loft sections. A sweep's profile and direction are separate picks.
+    pub(crate) fn accepts_sketch_path(&self) -> bool {
+        use crate::dialogs_surface::Surf;
+        self.active_input().is_some_and(|input| input.accept & CURVES != 0)
+            && match self.kind {
+                Kind::Sweep { .. } | Kind::Surface(Surf::Sweep(_)) => self.active != 0,
+                Kind::Pipe { .. } | Kind::Loft { .. } | Kind::Surface(Surf::Loft { .. }) => true,
+                _ => false,
+            }
     }
 
     /// The selection a hit would add to the active input, given the face under the cursor
@@ -3429,8 +3444,8 @@ impl Dialog {
         self.restore_value_focus = true;
     }
 
-    /// A sketch clicked in the Browser or History while a profile-based feature form is open
-    /// (#6106): Profiles takes every profile of what was drawn (`drawn_profiles`), as when the
+    /// A sketch clicked in the Browser or History fills a path or rail with its curves.
+    /// Profiles takes every profile of what was drawn (`drawn_profiles`, #6106), as when the
     /// sketch is selected before the command starts. The island inside another profile's hole is
     /// left out, or it would fill the hole. Sweep and the surface Extrude, Revolve and Sweep take
     /// the sketch the same way (#7381); both lofts add its profiles as sections after the ones
@@ -3458,19 +3473,33 @@ impl Dialog {
                 | Kind::Sweep { .. }
                 | Kind::Surface(Surf::Extrude { .. } | Surf::Revolve { .. } | Surf::Sweep(_))
         );
-        if self.active != 0 || !(sections || one_sketch) || !self.inputs.first().is_some_and(|i| i.accept & PROFILES != 0) {
+        let takes_profiles = self.active == 0 && (sections || one_sketch) && self.active_input().is_some_and(|i| i.accept & PROFILES != 0);
+        if !takes_profiles && !self.accepts_sketch_path() {
             return false;
         }
         // A sweep's path is never in its profile's sketch (#2216): the sketch the path is already
         // drawn in is no profile for it, and the command would refuse the pair.
         let sweep = matches!(self.kind, Kind::Sweep { .. } | Kind::Surface(Surf::Sweep(_)));
         if sweep
+            && takes_profiles
             && self.inputs.get(1).is_some_and(|path| path.items.iter().any(|x| matches!(x, Sel::SketchCurve { sketch: Some(k), .. } if *k == id)))
         {
             return false;
         }
-        let profiles = sketch_profiles(s, id);
+        let profiles = if takes_profiles { sketch_profiles(s, id) } else { Vec::new() };
         if profiles.is_empty() {
+            // Surface Loft keeps taking closed profiles first. An open sketch adds its chains
+            // as further sections. A path or one rail replaces that row's previous picks.
+            if self.accepts_sketch_path() && self.sweep_path_profile_sketch(s) != Some(id) {
+                let curves = sketch_path_curves(s, id);
+                if curves.is_empty() {
+                    return false;
+                }
+                self.take_box(s, curves, sections && self.active == 0);
+                self.focus = true;
+                self.error = None;
+                return true;
+            }
             if matches!(self.kind, Kind::Revolve { .. })
                 && let Some(input) = self.inputs.first_mut()
             {
@@ -3706,15 +3735,24 @@ impl Dialog {
         // print faces: a click on one takes it out, not the other pieces of its surface in.
         let sel = if measure { crate::viewport::measurement_selection(s, &sel) } else { sel };
         let chain = matches!(self.kind, Kind::Fillet { chain: true, .. });
+        let is_fillet = matches!(self.kind, Kind::Fillet { .. }) && self.active == 0;
         let single = if self.picks_whole() { crate::viewport::picked_selection(s, &sel) } else { vec![sel.clone()] };
         // Tangent chain: an edge brings the edges that continue it smoothly.
-        let picked = if chain { fillet_edges(s, &sel, true) } else { single.clone() };
+        let picked = if is_fillet
+            && self.sheet_corners
+            && let Some(corners) = sheet_face_corners(s, &sel)
+        {
+            corners
+        } else if chain {
+            fillet_edges(s, &sel, true)
+        } else {
+            single.clone()
+        };
         // Extrude and revolve take profiles of one sketch; both lofts take sections
         // from several sketches and must keep their pick order.
         if let Some(inp) = self.inputs.get_mut(self.active) {
             retain_profile_sketch(&self.kind, inp, &sel);
         }
-        let is_fillet = matches!(self.kind, Kind::Fillet { .. }) && self.active == 0;
         // A body picked into Target Bodies is a choice by hand.
         targets::stop_choosing(self);
         clear_hole_saved_targets(self, self.active);
@@ -3723,7 +3761,7 @@ impl Dialog {
         if is_fillet {
             self.chain_applied = chain;
             if picked.iter().all(|p| inp.items.iter().any(|x| selection::same_item(x, p))) {
-                self.picked_edges.retain(|x| !picked.iter().any(|p| selection::same_item(x, p)));
+                remove_fillet_picks(s, &mut self.picked_edges, &picked, self.sheet_corners);
             } else {
                 for p in single {
                     if !self.picked_edges.iter().any(|x| selection::same_item(x, &p)) {
@@ -3949,7 +3987,7 @@ impl Dialog {
                 if !self.picked_edges.iter().any(|y| selection::same_item(y, &x)) {
                     self.picked_edges.push(x.clone());
                 }
-                for y in fillet_edges(s, &x, chain) {
+                for y in fillet_picks(s, &x, chain, self.sheet_corners) {
                     if !inp.items.iter().any(|z| selection::same_item(z, &y)) {
                         inp.items.push(y);
                     }
@@ -4001,10 +4039,22 @@ impl Dialog {
         self.chain_applied = *chain;
         // Ticked or unticked here, the box decides over an edited feature's saved choice.
         self.extra.remove("tangent_chain");
+        self.rebuild_fillet_picks(s);
+    }
+
+    fn set_sheet_corners(&mut self, s: &Session, enabled: bool) {
+        if self.sheet_corners != enabled {
+            self.sheet_corners = enabled;
+            self.rebuild_fillet_picks(s);
+        }
+    }
+
+    fn rebuild_fillet_picks(&mut self, s: &Session) {
+        let Kind::Fillet { chain, .. } = &self.kind else { return };
         let Some(inp) = self.inputs.first_mut() else { return };
         let mut items = Vec::new();
         for pick in &self.picked_edges {
-            for x in fillet_edges(s, pick, *chain) {
+            for x in fillet_picks(s, pick, *chain, self.sheet_corners) {
                 if !items.iter().any(|y| selection::same_item(y, &x)) {
                     items.push(x);
                 }
@@ -4028,7 +4078,8 @@ impl Dialog {
     pub fn sync_input_chains(&mut self, s: &Session) {
         // a weld's chain is the sketch's it floats on: the edges of parts its builder follows
         let weld = matches!(self.kind, Kind::Weld(_));
-        for inp in &mut self.inputs {
+        let boundary = matches!(self.kind, Kind::Surface(crate::dialogs_surface::Surf::Boundary { .. }));
+        for (index, inp) in self.inputs.iter_mut().enumerate() {
             if inp.chain != Some(true) || inp.items == inp.chain_written {
                 continue;
             }
@@ -4055,7 +4106,7 @@ impl Dialog {
                         continue;
                     }
                     None if weld => crate::dialogs_weld::tangent_curves(s, &x),
-                    None => curve_edges(s, &x),
+                    None => input_curve_chain(s, &x, boundary && index == 0),
                 };
                 if old && chain.iter().any(|y| gone.contains(y)) {
                     continue;
@@ -4167,7 +4218,7 @@ impl Dialog {
             _ => {
                 inp.items.retain(|x| !gone.iter().any(|g| selection::same_item(x, g)));
                 if i == 0 {
-                    self.picked_edges.retain(|x| !gone.iter().any(|g| selection::same_item(x, g)));
+                    remove_fillet_picks(s, &mut self.picked_edges, &gone, self.sheet_corners);
                 }
             }
         }
@@ -4189,6 +4240,56 @@ impl Dialog {
             crate::dialogs_frame::prompt(self);
         }
         self.sync_thread(s);
+    }
+}
+
+/// A sheet panel stands for its free through-thickness corners only on request.
+#[cfg(feature = "solidcore")]
+fn sheet_face_corners(s: &Session, sel: &Sel) -> Option<Vec<Sel>> {
+    let Sel::Face { body, index, .. } = sel else { return None };
+    let state = s.model.state();
+    if state.surface_sheets.is_empty() {
+        return None;
+    }
+    let world = crate::open_meshing::session_world(s);
+    let placed = world.body(body)?;
+    let source = placed.source_name.as_deref().unwrap_or(&placed.name);
+    let sheet = state.surface_sheets.iter().find(|sheet| sheet.body == source)?;
+    let corners = sheet.panel_corner_edges(&placed.body, *index)?;
+    Some(corners.into_iter().map(|(index, point)| Sel::Edge { body: body.clone(), index, point }).collect())
+}
+
+#[cfg(not(feature = "solidcore"))]
+fn sheet_face_corners(_: &Session, _: &Sel) -> Option<Vec<Sel>> {
+    None
+}
+
+fn fillet_picks(s: &Session, sel: &Sel, chain: bool, sheet_corners: bool) -> Vec<Sel> {
+    if sheet_corners && let Some(corners) = sheet_face_corners(s, sel) {
+        return corners;
+    }
+    fillet_edges(s, sel, chain)
+}
+
+/// Keep a whole face pick reversible until one of its corners is removed. Then
+/// keep the remaining corners as individual picks, even across option changes.
+fn remove_fillet_picks(s: &Session, picks: &mut Vec<Sel>, gone: &[Sel], sheet_corners: bool) {
+    let removed = |x: &Sel| gone.iter().any(|g| selection::same_item(x, g));
+    let mut remaining = Vec::new();
+    picks.retain(|pick| {
+        if sheet_corners
+            && let Some(edges) = sheet_face_corners(s, pick)
+            && edges.iter().any(removed)
+        {
+            remaining.extend(edges.into_iter().filter(|edge| !removed(edge)));
+            return false;
+        }
+        !removed(pick)
+    });
+    for edge in remaining {
+        if !picks.iter().any(|x| selection::same_item(x, &edge)) {
+            picks.push(edge);
+        }
     }
 }
 
@@ -4240,6 +4341,30 @@ pub(crate) fn curve_edges(s: &Session, sel: &Sel) -> Vec<Sel> {
                 out.push(Sel::Edge { body: body.clone(), index: i, point: polyline_mid(e) });
             }
         }
+    }
+    out
+}
+
+/// Keep the pick first for paths. Boundary's first input can form a loop and needs
+/// the sketch curves in walking order even when the pick was in the middle.
+fn input_curve_chain(s: &Session, sel: &Sel, loop_order: bool) -> Vec<Sel> {
+    let mut out = curve_edges(s, sel);
+    let (id, source) = match sel {
+        Sel::SketchCurve { id, sketch } => (id, sketch.or(s.active_sketch).or_else(|| curves_sketch_in(s, std::slice::from_ref(id), None))),
+        Sel::ExternalSketchCurve { id, sketch } => (id, Some(*sketch)),
+        _ => return out,
+    };
+    if let Some(source) = source {
+        let state = crate::open_meshing::session_world(s);
+        let chain = solidcraft_engine::doc::construct::sketch_curve_chain(&state, source, id);
+        // Preserve the active sketch's unnamed picks and Project's external references.
+        if loop_order {
+            out.clear();
+        }
+        out.extend(chain.into_iter().filter(|other| loop_order || other != id).map(|id| match sel {
+            Sel::SketchCurve { sketch, .. } => Sel::SketchCurve { id, sketch: *sketch },
+            _ => Sel::ExternalSketchCurve { id, sketch: source },
+        }));
     }
     out
 }
@@ -4445,6 +4570,18 @@ fn outermost_profiles(profiles: &[solidcraft_engine::sketch::Profile]) -> impl I
     };
     let holes: Vec<Vec<String>> = profiles.iter().flat_map(|p| p.hole_curves.iter().map(|h| key(h))).collect();
     (0..profiles.len()).filter(move |&i| profiles.get(i).is_some_and(|p| !holes.contains(&key(&p.outer_curves))))
+}
+
+/// Curves a whole sketch contributes to a path. The sketch row is available even if the sketch
+/// itself is hidden. Leave out construction geometry and individual hidden references.
+pub(crate) fn sketch_path_curves(s: &Session, id: u64) -> Vec<Sel> {
+    let st = crate::open_meshing::session_world(s);
+    let Some(ss) = st.sketch(id) else { return Vec::new() };
+    let sk = &ss.sketch;
+    let shown = solidcraft_engine::view::sketch_curves_visible(sk);
+    let planar = sk.curves.iter().zip(shown).filter(|(c, visible)| *visible && !c.construction && !c.centerline && !c.infinite).map(|(c, _)| &c.id);
+    let wires = sk.wires.iter().filter(|w| selection::path_wire(sk, w)).map(|w| &w.id);
+    planar.chain(wires).map(|curve| selection::curve_pick(curve, id, s.active_sketch)).collect()
 }
 
 /// The Profiles picks a whole sketch `id` stands for (`drawn_profiles`); none when it is no sketch.
@@ -5216,6 +5353,8 @@ fn repeatable(d: &Dialog) -> bool {
     match &d.kind {
         Kind::SketchModify(k) => crate::sketch_modify_ui::repeatable(k),
         Kind::Extrude { .. } => !press_pull_extrude(d),
+        // Paste opens Move/Copy just to place the component it made.
+        Kind::Move { .. } => !crate::dialogs_move::pasted(d),
         Kind::Revolve { .. } | Kind::Fillet { .. } | Kind::Hole { .. } | Kind::Weld(_) => true,
         // A new section: Apply keeps it and leaves the dialog open, its plane cleared, for the next one.
         Kind::Section { add, .. } => *add,
@@ -8033,9 +8172,9 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     // lower half, so its first measure is of its contents and not of the room it was given.
     let along_bottom = crate::small_window::card_at_bottom(ctx.content_rect().width(), placement.width(), card_width(&d));
     let full_height = crate::ui_kit::Panel::last_full_height(ctx, window_id);
+    let gap = crate::ui_kit::Container::for_layout(app.ui.layout, crate::ui_kit::Surface::Feature).gap();
     let top = if along_bottom {
-        let gap = crate::ui_kit::Container::for_layout(app.ui.layout, crate::ui_kit::Surface::Feature).gap();
-        (placement.bottom() - gap - full_height.unwrap_or(f32::INFINITY)).max(placement.center().y)
+        crate::small_window::card_top(placement, gap, full_height)
     } else if takes_full_height(&d.kind) {
         crate::shell::content_rect(app, placement).top()
     } else {
@@ -8048,18 +8187,31 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     }
     let drag_key = side.dialog_offset_key();
     let moved = crate::frame::dock_offset_of(ctx, drag_key, d.opened);
-    let edge = egui::pos2(side.anchor_x(placement), top);
     let drag_bounds = crate::shell::tool_drag_rect(app, vp);
     // Endplate Connector's dialog ends above History (the shared bounds let a tool sheet cover it).
     let drag_bounds = if matches!(d.kind, Kind::EndPlate(_)) { crate::shell::bottom_readout_rect(app, drag_bounds) } else { drag_bounds };
+    // In a window too low for the card to show a field between its header and OK, it starts higher.
+    let low = ctx.content_rect().height() < crate::small_window::FULL_LAYOUT.y;
+    let roof = ctx.content_rect().top() + crate::app_bar::HEIGHT;
+    let raised = low.then(|| {
+        // The card ends above a history docked under it, as `height_bottom` below holds it.
+        let right = side.anchor_x(placement);
+        let left = if along_bottom { placement.left() } else { right - card_width(&d) };
+        let view = crate::shell::bottom_readout_under(app, drag_bounds, egui::Rangef::new(left, right));
+        crate::small_window::raised_top(top, view, roof, gap, full_height)
+    });
+    let raised = raised.filter(|raised| *raised < top.max(drag_bounds.top()));
+    let edge = egui::pos2(side.anchor_x(placement), raised.unwrap_or(top));
+    let drag_bounds = raised.map_or(drag_bounds, |top| drag_bounds.with_min_y(drag_bounds.top().min(top)));
     let dock_key = bar_dock_key(&d);
-    // A card along the bottom docks beside the navigation bar again only once the window is large
-    // enough, and it does not follow a drag.
-    let by_bar = if along_bottom { None } else { bar_docked(app, ctx, dock_key, window_id, drag_bounds, egui::vec2(card_width(&d), 300.0)) };
+    // A card along the bottom, or a raised one, docks beside the navigation bar again only once
+    // the window is large enough, and it does not follow a drag.
+    let placed_low = along_bottom || raised.is_some();
+    let by_bar = if placed_low { None } else { bar_docked(app, ctx, dock_key, window_id, drag_bounds, egui::vec2(card_width(&d), 300.0)) };
     let docked = by_bar.map_or(edge, |b| b.at);
     // Held level with the bar while it sits there; dragged, it moves as any dialog does.
     let card_room = by_bar.filter(|_| moved == egui::Vec2::ZERO).map_or(drag_bounds, |b| b.room);
-    let anchor = if along_bottom { edge } else { crate::frame::offset_anchor(docked, moved, drag_bounds, side) };
+    let anchor = if placed_low { edge } else { crate::frame::offset_anchor(docked, moved, drag_bounds, side) };
     let mut keep = true;
     let mut ok = false;
     let mut applied = false;
@@ -8296,8 +8448,9 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         }
         app.viewport.dialog_rect = response.filter(|_| painted).map(|r| r.response.rect);
         settle_bar_docked(ctx, by_bar, moved, app.viewport.dialog_rect);
-        // A card along the bottom stayed where it was, so where a drag let go of it docks nothing.
-        if !along_bottom && let (Some(by), Some(rect)) = (crate::frame::dock_dropped(ctx, drag_key), app.viewport.dialog_rect) {
+        // A card along the bottom, or a raised one, stayed where it was, so where a drag let go of
+        // it docks nothing.
+        if !placed_low && let (Some(by), Some(rect)) = (crate::frame::dock_dropped(ctx, drag_key), app.viewport.dialog_rect) {
             let offset = crate::frame::dock_offset_of(ctx, drag_key, d.opened);
             bar_drop(app, ctx, (dock_key, drag_key), drag_bounds, rect.translate(by), offset, docked - edge);
         }
@@ -8314,9 +8467,9 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         }
         app.viewport.corner_ok = ok_enabled;
     }
-    // A card on the bottom edge stood on last frame's height: when this frame's differs by more
-    // than a point, the next frame stands it on the edge again.
-    if along_bottom
+    // A card on the bottom edge, or a raised one, stood on last frame's height: when this frame's
+    // differs by more than a point, the next frame places it again.
+    if placed_low
         && let Some(now) = crate::ui_kit::Panel::last_full_height(ctx, window_id)
         && full_height.is_none_or(|before| (before - now).abs() > 1.0)
     {
@@ -8603,6 +8756,11 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         d.error = None;
         d.refused = None;
         d.repeat_after_apply = false;
+        // Keep the visible Move/Copy settings, but never replay the transform accumulated
+        // by switching move types on the next selection (#32956).
+        if matches!(d.kind, Kind::Move { .. }) {
+            d.extra.retain(|key, _| matches!(key.as_str(), "object" | "copy" | "capture" | "keep_axes" | "order"));
+        }
         // The next section starts square to its plane, turning about the view's centre.
         if let Kind::Section { rx, ry, .. } = &mut d.kind {
             (*rx, *ry) = ("0 deg".into(), "0 deg".into());
@@ -18812,6 +18970,147 @@ mod fillet_chain_pick_tests {
     use super::*;
     use crate::scenario::Harness;
     use cad_geom::det::DetMath;
+
+    fn plate() -> Harness {
+        let mut h = Harness::new();
+        h.app.run("sheet.manage_rules", json!({"name": "AL2", "thickness": "2 mm", "bend_radius": "2 mm", "active": true})).unwrap();
+        h.app.run("sketch.create", json!({"plane":"XY","name":"Base"})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[100,60]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("sheet.flange", json!({"sketch":"Base","body_name":"Plate"})).unwrap();
+        h.app.session.selection.clear();
+        h
+    }
+
+    fn face_at(h: &Harness, point: Vec3) -> Sel {
+        let index = h.app.session.model.state().body("Plate").unwrap().body.face_at(point, 1e-6).unwrap();
+        Sel::Face { body: "Plate".into(), index, point }
+    }
+
+    #[test]
+    fn sheet_face_keeps_boundary_selection_until_corners_are_requested() {
+        let mut h = plate();
+        let face = face_at(&h, Vec3::new(50., 30., 2.));
+        h.app.session.selection = vec![face.clone()];
+        for command in ["solid.fillet", "solid.chamfer"] {
+            let mut d = Dialog::for_command(&h.app, command).unwrap();
+            assert!(!d.sheet_corners);
+            assert_eq!(d.inputs[0].items.as_slice(), std::slice::from_ref(&face), "preselection");
+            d.pick(&h.app.session, face.clone());
+            assert!(d.inputs[0].items.is_empty());
+            d.pick(&h.app.session, face.clone());
+            assert_eq!(d.inputs[0].items.as_slice(), std::slice::from_ref(&face), "click");
+            d.take_box(&h.app.session, vec![face.clone()], false);
+            assert_eq!(d.inputs[0].items.as_slice(), std::slice::from_ref(&face), "marquee");
+            d.set_sheet_corners(&h.app.session, true);
+            assert_eq!(d.inputs[0].items.len(), 4);
+            d.set_sheet_corners(&h.app.session, false);
+            assert_eq!(d.inputs[0].items.as_slice(), std::slice::from_ref(&face));
+            d.set_sheet_corners(&h.app.session, true);
+            let first = d.inputs[0].items[0].clone();
+            d.remove_listed(&h.app.session, 0, 0, &first);
+            d.set_sheet_corners(&h.app.session, false);
+            assert_eq!(d.inputs[0].items.len(), 3);
+            assert!(d.inputs[0].items.iter().all(|x| matches!(x, Sel::Edge { .. }) && !selection::same_item(x, &first)));
+        }
+    }
+
+    #[test]
+    fn sheet_face_excludes_the_convex_corner_inside_a_converted_l_shaped_hole() {
+        let mut h = Harness::new();
+        h.app.run("sheet.manage_rules", json!({"name": "AL2", "thickness": "2 mm", "bend_radius": "2 mm", "active": true})).unwrap();
+        h.app.run("solid.box", json!({"length":100,"width":60,"height":2,"body_name":"Plate"})).unwrap();
+        // The hole turns inward at (30,20), making the material there convex.
+        for (length, width) in [(20, 10), (10, 20)] {
+            h.app
+                .run("solid.box", json!({"corner":[20,10,-1],"length":length,"width":width,"height":4,"operation":"cut","targets":["Plate"]}))
+                .unwrap();
+        }
+        h.app.run("sheet.convert", json!({"body":"Plate","face":[50,30,2]})).unwrap();
+        h.app.session.selection.clear();
+        let state = h.app.session.model.state();
+        let plate = &state.body("Plate").unwrap().body;
+        assert!(plate.face_at(Vec3::new(30., 25., 1.), 1e-6).is_some(), "the converted plate still has the inner wall");
+        for z in [0., 2.] {
+            let face = face_at(&h, Vec3::new(50., 30., z));
+            let mut d = Dialog::for_command(&h.app, "solid.chamfer").unwrap();
+            d.set_sheet_corners(&h.app.session, true);
+            d.pick(&h.app.session, face);
+            assert_eq!(d.inputs[0].items.len(), 4);
+            for (x, y) in [(0., 0.), (100., 0.), (100., 60.), (0., 60.)] {
+                assert!(d.inputs[0].items.iter().any(|item| matches!(item, Sel::Edge { point, .. } if point.dist(Vec3::new(x,y,1.)) < 1e-6)));
+            }
+        }
+    }
+
+    #[test]
+    fn sheet_face_picks_the_four_base_corners() {
+        for command in ["solid.fillet", "solid.chamfer"] {
+            let mut h = plate();
+            let top = face_at(&h, Vec3::new(50., 30., 2.));
+            let bottom = face_at(&h, Vec3::new(50., 30., 0.));
+            h.app.session.selection = vec![top.clone(), bottom.clone()];
+            let mut d = Dialog::for_command(&h.app, command).unwrap();
+            d.set_sheet_corners(&h.app.session, true);
+            assert_eq!(d.inputs[0].items.len(), 4, "both caps give the same corners");
+            for (x, y) in [(0., 0.), (100., 0.), (100., 60.), (0., 60.)] {
+                assert!(d.inputs[0].items.iter().any(|item| matches!(item, Sel::Edge { point, .. } if point.dist(Vec3::new(x,y,1.)) < 1e-6)));
+            }
+            d.pick(&h.app.session, bottom);
+            assert!(d.inputs[0].items.is_empty());
+            d.pick(&h.app.session, top.clone());
+            let first = d.inputs[0].items[0].clone();
+            d.pick(&h.app.session, first);
+            assert_eq!(d.inputs[0].items.len(), 3);
+            d.pick(&h.app.session, top);
+            if let Kind::Fillet { chain, .. } = &mut d.kind {
+                *chain = false;
+            }
+            d.sync_fillet_chain(&h.app.session);
+            let cmds = preview_commands(&h.app, &d).unwrap();
+            let (id, params) = &cmds[0];
+            assert_eq!(id, command);
+            assert_eq!(params["edges"].as_array().unwrap().len(), 4);
+            assert!(params.get("faces").is_none());
+            h.app.session.execute(id, params).unwrap();
+            h.app.session.execute("sheet.flat_pattern", &json!({})).unwrap();
+        }
+    }
+
+    #[test]
+    fn sheet_face_picks_the_two_free_flange_corners() {
+        let mut h = plate();
+        h.app.run("sheet.flange", json!({"edges":[[50,0,2]],"height":20})).unwrap();
+        h.app.session.selection.clear();
+        let front = face_at(&h, Vec3::new(50., 0., 12.));
+        for command in ["solid.fillet", "solid.chamfer"] {
+            let mut d = Dialog::for_command(&h.app, command).unwrap();
+            d.set_sheet_corners(&h.app.session, true);
+            d.pick(&h.app.session, front.clone());
+            assert_eq!(d.inputs[0].items.len(), 2);
+            d.take_box(&h.app.session, vec![front.clone()], false);
+            d.take_box(&h.app.session, vec![front.clone()], true);
+            assert_eq!(d.inputs[0].items.len(), 2);
+            for x in [0., 100.] {
+                assert!(d.inputs[0].items.iter().any(|item| matches!(item, Sel::Edge { point, .. } if point.dist(Vec3::new(x,1.,20.)) < 1e-6)));
+            }
+            d.pick(&h.app.session, front.clone());
+            assert!(d.inputs[0].items.is_empty());
+        }
+    }
+
+    #[test]
+    fn sheet_face_keeps_plain_body_face_intent() {
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"length":100,"width":60,"height":2,"body_name":"Plate"})).unwrap();
+        let face = face_at(&h, Vec3::new(50., 30., 2.));
+        h.app.session.selection = vec![face.clone()];
+        for command in ["solid.fillet", "solid.chamfer"] {
+            let mut d = Dialog::for_command(&h.app, command).unwrap();
+            d.set_sheet_corners(&h.app.session, true);
+            assert_eq!(d.inputs[0].items.as_slice(), std::slice::from_ref(&face));
+        }
+    }
 
     #[test]
     fn fillet_and_chamfer_dialogs_accept_tangent_chain_through_a_small_chamfer_fillet_arc() {

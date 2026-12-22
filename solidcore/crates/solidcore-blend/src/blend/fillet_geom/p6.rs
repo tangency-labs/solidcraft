@@ -4530,8 +4530,10 @@ mod tests {
     }
 
     /// `CalcFilletEnd` on a body whose side edge's curve stops at the fillet vertex: a
-    /// quadratic whose first two control points coincide has a zero first derivative at
-    /// its start, so the side tangent there has no direction. The fillet end is refused
+    /// curve of degree 6 whose first six control points coincide has no derivative of order
+    /// 1 to 5 at its start, so the side tangent there has no direction the evaluation finds
+    /// (a curve that only stalls there, with a second derivative, has one since #33566, the
+    /// way it leaves the point, and is not refused). The fillet end is refused
     /// at that edge and parameter, a refusal no size decides (`SideEdgeDegenerate`), under
     /// upstream's `SM_ERR`; at an interior parameter the same curve has a tangent and the
     /// refusal is not raised.
@@ -4539,8 +4541,8 @@ mod tests {
     fn fillet_end_refuses_a_side_edge_whose_tangent_vanishes() {
         let k = Kernel::default();
 
-        // the body: a side edge from (0, 0, 0) to (0, 0, 1) on a quadratic with its first
-        // control point repeated, and an edge use the fillet vertices are classified to
+        // the body: a side edge from (0, 0, 0) to (0, 0, 1) on a curve of degree 6 with its
+        // first control point six times, and an edge use the fillet vertices are classified to
         let mut target = Brep::new();
         let o = Point3::new(0.0, 0.0, 0.0);
         let top = Point3::new(0.0, 0.0, 1.0);
@@ -4549,10 +4551,10 @@ mod tests {
         let te = target.add_edge(ta, tb).unwrap();
         let stalled = BSplineCurve::create_canonical(&CanonicalData {
             dim: 3,
-            degree: 2,
-            control_points: &[o, o, top],
+            degree: 6,
+            control_points: &[o, o, o, o, o, o, top],
             form: BSplineCurveForm::Unspecified,
-            knot_multiplicities: &[3, 3],
+            knot_multiplicities: &[7, 7],
             knots: &[0.0, 1.0],
             knot_type: KnotType::Unspecified,
             weights: None,
