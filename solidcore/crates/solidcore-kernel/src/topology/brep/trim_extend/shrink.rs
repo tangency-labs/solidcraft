@@ -135,7 +135,8 @@ fn too_far(refusal: ExtendRefusal) -> SolidError {
 ///   cannot be offset, a picked edge with a corner within it, a neighbour the edge runs on into
 ///   smoothly that never meets the moved edge, a face rebuilt that is not valid for any other
 ///   reason;
-/// - `NotConverged`: an offset or a geodesic not within a tenth of the body's tolerance;
+/// - `NotConverged`: an offset or a geodesic not within a tenth of the body's tolerance, or a moved
+///   edge not proved clear of itself;
 /// - those of the curve, intersection and face constructors.
 pub fn shrink_trim(
     k: &mut Kernel,
@@ -1346,16 +1347,26 @@ fn crosses(k: &Kernel, a: &Curve, b: &Curve, corners: &[Point3], tol: f64) -> Re
 /// turns back, and, moved, for a crossing with itself.
 const PIECES_PER_SPAN: usize = 4;
 
-/// The most times a piece of a curve is halved for its turn ([`crosses_itself`]).
-const TURN_HALVINGS: usize = 12;
+/// The most times a piece of a curve is halved for its turn ([`pieces_by_turn`]).
+const TURN_HALVINGS: u32 = 24;
 
-/// The pieces of `c` ([`pieces_of`]) halved until none turns more than an eighth of a turn from
-/// either end to its middle: two that follow one another then turn less than half a turn
-/// together, always running forward along one direction, and do not cross.
-fn pieces_by_turn(k: &Kernel, c: &Curve, ivl: &Extent1d) -> Result<Vec<f64>> {
-    let along = |t: f64, at_max: bool| -> Result<Option<Vec3>> {
-        let d = c.evaluate(k, t, 1, at_max, true)?;
-        Ok(d.get(1).and_then(|d| d.unitize().ok()))
+/// The pieces of `c` ([`pieces_of`]) halved until every tangent of each lies within an eighth of a
+/// turn of one direction, enclosed by its control hull ([`Curve::tangent_cone`]), not sampled.
+/// Every tangent of two that follow one another is then within a quarter turn of the one where
+/// they join, so the two run forward along it and do not cross, nor either itself. A piece whose
+/// hull lies within a ball of the tolerance is a point, whatever its tangents.
+///
+/// # Errors
+///
+/// `NotConverged` where a piece still has no such cone after [`TURN_HALVINGS`] (a cusp longer than
+/// the tolerance, a curve without a hull): whether it crosses itself is not known.
+fn pieces_by_turn(k: &Kernel, c: &Curve, ivl: &Extent1d, tol: f64) -> Result<Vec<f64>> {
+    let settled = |a: f64, z: f64| -> Result<bool> {
+        let cone = c.tangent_cone(a, z)?;
+        if cone.is_some_and(|c| c.half_angle < std::f64::consts::FRAC_PI_4) {
+            return Ok(true);
+        }
+        Ok(c.piece_ball(a, z)?.is_some_and(|(_, r)| r <= tol))
     };
     let mut out = pieces_of(k, c, ivl)?;
     for _ in 0..TURN_HALVINGS {
@@ -1363,24 +1374,20 @@ fn pieces_by_turn(k: &Kernel, c: &Curve, ivl: &Extent1d) -> Result<Vec<f64>> {
         for w in out.windows(2) {
             let [a, z] = w else { continue };
             next.push(*a);
-            let middle = 0.5 * (a + z);
-            let turns = match (along(*a, false)?, along(middle, false)?, along(*z, true)?) {
-                (Some(p), Some(q), Some(r)) => {
-                    p.dot(q).min(q.dot(r)) < std::f64::consts::FRAC_1_SQRT_2
-                }
-                _ => true,
-            };
-            if turns && middle > *a && middle < *z {
-                next.push(middle);
+            if z > a && !settled(*a, *z)? {
+                next.push(0.5 * (a + z));
             }
         }
         next.push(ivl.max());
         if next.len() == out.len() {
-            break;
+            return Ok(out);
         }
         out = next;
     }
-    Ok(out)
+    Err(SolidError::NotConverged {
+        operation: OP,
+        iterations: TURN_HALVINGS,
+    })
 }
 
 /// Whether the moved edge `c` crosses itself: some two of its pieces ([`pieces_by_turn`]) that do
@@ -1395,9 +1402,10 @@ fn crosses_itself(k: &Kernel, c: &Curve, tol: f64) -> Result<bool> {
     }
     let ivl = c.natural_interval();
     let mut breaks: Vec<(f64, Point3)> = Vec::new();
-    for t in pieces_by_turn(k, c, &ivl)? {
+    for t in pieces_by_turn(k, c, &ivl, tol)? {
         let p = c.evaluate_point(k, t)?;
-        // a piece no longer than the tolerance's joining distance is part of the one before
+        // a piece no longer than the tolerance's joining distance is part of the one before (its
+        // tangents within its cone, it is no longer than its chord by more than a root of two)
         if t < ivl.max()
             && breaks
                 .last()

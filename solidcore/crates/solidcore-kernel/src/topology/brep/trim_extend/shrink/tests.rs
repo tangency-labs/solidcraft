@@ -1200,15 +1200,23 @@ fn a_curve_that_crosses_itself_is_told() {
     };
     let looped = cubic([[0.0, 0.0], [10.0, 10.0], [-6.0, 10.0], [4.0, 0.0]]);
     assert!(crosses_itself(&k, &looped, TOL).unwrap());
-    // x = 1000 (t - 0.05) (t - 0.15), y = x (t - 0.1): crosses at t = 0.05 and 0.15, both in the
-    // first quarter of its one span
-    let small = cubic([
-        [7.5, -0.75],
-        [7.5 - 200.0 / 3.0, -0.75 + 27.5 / 3.0],
-        [7.5 + 200.0, -0.75 + 55.0 / 3.0 - 100.0],
-        [807.5, 726.75],
-    ]);
+    // the control points of the cubic with these coefficients of 1, t, t^2 and t^3
+    let power = |x: [f64; 4], y: [f64; 4]| {
+        let points =
+            |[a, b, c, d]: [f64; 4]| [a, a + b / 3.0, a + 2.0 * b / 3.0 + c / 3.0, a + b + c + d];
+        let (x, y) = (points(x), points(y));
+        cubic([0, 1, 2, 3].map(|i| [x[i], y[i]]))
+    };
+    // two that cross within the first quarter of their one span: x = 1000 (t - 0.05) (t - 0.15),
+    // y = x (t - 0.1) at t = 0.05 and 0.15; and, with s = t - 1/16, x = s^2 - 1/1024, y = 1024 s x
+    // at s = -1/32 and 1/32, whose tangents at the quarter's ends and middle are nearly one
+    let small = power([7.5, -200.0, 1000.0, 0.0], [-0.75, 27.5, -300.0, 1000.0]);
     assert!(crosses_itself(&k, &small, TOL).unwrap());
+    let thin = power(
+        [3.0 / 1024.0, -0.125, 1.0, 0.0],
+        [-0.1875, 11.0, -192.0, 1024.0],
+    );
+    assert!(crosses_itself(&k, &thin, TOL).unwrap());
     let arch = cubic([[0.0, 0.0], [0.0, 10.0], [10.0, 10.0], [10.0, 0.0]]);
     assert!(!crosses_itself(&k, &arch, TOL).unwrap());
     assert!(!crosses_itself(&k, &arc(0.0, 0.0, 5.0, 0.0, 360.0), TOL).unwrap());
