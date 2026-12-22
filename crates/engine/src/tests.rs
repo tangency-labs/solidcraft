@@ -2292,6 +2292,7 @@ mod match_surface_gap_saved;
 mod midsurface_blend_pairs_saved;
 mod mirror_placed;
 mod mirror_planes;
+mod narrow_bevelled_end_chamfer_saved;
 #[cfg(not(target_arch = "wasm32"))]
 mod native_cad_import;
 mod nudge_slivers;
