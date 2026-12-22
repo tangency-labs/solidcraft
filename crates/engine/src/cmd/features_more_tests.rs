@@ -8855,7 +8855,7 @@ fn a_surface_loft_through_a_3d_arc_and_a_spline_labels_each_point_on_its_curve()
     for p in &outline[..outline.len() - 2] {
         let [x, _, z] = at(p);
         assert_eq!(p["curve"], arc, "{p}");
-        assert!((p["fraction"].as_f64().unwrap() - z.atan2(x) / std::f64::consts::FRAC_PI_2).abs() < 1e-6, "{p}");
+        assert!((p["fraction"].as_f64().unwrap() - z.det_atan2(x) / std::f64::consts::FRAC_PI_2).abs() < 1e-6, "{p}");
     }
     assert!(near(joint, [0.0, 0.0, 20.0]) && joint["curve"] == line && joint["fraction"] == json!(1.0), "{joint}");
     assert_eq!(joint["before"], json!({"curve": arc, "fraction": 1.0}), "{joint}");
