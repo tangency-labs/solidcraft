@@ -24,6 +24,7 @@
 
 use std::sync::{Arc, OnceLock};
 
+use solidcraft_kernel_api::body_values::Penetration;
 use solidcraft_kernel_api::{BackendError, BackendId, ClassifiedPoint, Exported, FaceHit, HeldBody, HeldCurve, HeldMesh, HeldPlane, HeldSurface};
 
 use crate::body::Body;
@@ -438,6 +439,10 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
         fit: solidcraft_kernel_api::RailFit,
     ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
         Self::held(crate::held_kernel::bypassed(|| crate::loft_sheet_with_rails(sections, rails, fit)))
+    }
+
+    fn as_surface(&self, body: &dyn HeldBody) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        Self::held(crate::as_surface(Self::own(body)?))
     }
 
     fn copy_faces(&self, body: &dyn HeldBody, at: &[solidcore_record::Vec3]) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
@@ -1300,6 +1305,14 @@ impl HeldBody for Loopback {
         Some(Ok(crate::distance::interiors_disjoint(&self.body, &other.body)))
     }
 
+    fn penetration(&self, other: &dyn HeldBody, tol: f64, remaining: &mut usize) -> Option<Result<Penetration, BackendError>> {
+        let other = other.as_any().downcast_ref::<Loopback>()?;
+        Some(crate::distance::penetration(&self.body, &other.body, tol, remaining).map_err(|e| match e {
+            crate::KernelError::Stopped(message) => BackendError::Cancelled(message),
+            e => BackendError::from(e),
+        }))
+    }
+
     fn closest_to_point(&self, point: [f64; 3], faces: &[u64], edges: &[u64]) -> Option<Result<Option<([f64; 3], f64)>, BackendError>> {
         // solidcore's exact nearest point on its own body; ids are its record's indices.
         let (Some(faces), Some(edges)) = (LoopbackKernel::indices(faces), LoopbackKernel::indices(edges)) else {
@@ -1827,6 +1840,21 @@ mod tests {
             assert_eq!(given.record(), want.record(), "{what}");
             assert_eq!(given.history(), want.history(), "{what}: the same history over the body");
         }
+    }
+
+    /// #32339: a body adopted from a held kernel's result keeps the lines the body it was made from
+    /// was split along on purpose, as solidcore's own operations keep them.
+    #[test]
+    fn a_body_adopted_from_a_held_result_keeps_the_split_lines_of_its_source() {
+        let line = vec![Vec3::new(0.0, 0.0, 15.0), Vec3::new(10.0, 0.0, 15.0)];
+        let split = boxed().with_split_lines(Some(Arc::new(vec![line.clone()])));
+        let identity = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+        let held = hold(boxed());
+        let made = held.held_body().unwrap().transformed(identity).unwrap().unwrap();
+        let from_one = crate::adopt::made_from(made.clone(), &split).unwrap();
+        assert_eq!(from_one.split_keep(), &[line.clone()][..], "made_from");
+        let from_many = crate::adopt::made_of(made, &[&split]).unwrap();
+        assert_eq!(from_many.split_keep(), &[line][..], "made_of");
     }
 
     /// A held body's face areas are its kernel's integration ([`HeldBody::face_area`]), the same
@@ -2521,6 +2549,18 @@ mod tests {
         let made = LoopbackKernel::own(&*made).unwrap();
         assert_eq!(want.face_count(), 10);
         assert_eq!(made.record(), want.record());
+    }
+
+    #[test]
+    fn held_boxes_return_their_exact_penetration() {
+        let size = Vec3::new(10.0, 10.0, 10.0);
+        let offset = Vec3::new(8.0, 2.0, 2.0);
+        let a = LoopbackKernel::hold_made(crate::box_solid(Vec3::ZERO, size).unwrap());
+        let b = LoopbackKernel::hold_made(crate::box_solid(offset, offset + size).unwrap());
+        let mut remaining = usize::MAX;
+        let depth = a.penetration(&*b, 0.001, &mut remaining).unwrap().unwrap();
+        let Penetration::Bracket([lower, upper]) = depth else { panic!("{depth:?}") };
+        assert!(lower <= 2.0 && 2.0 <= upper && upper <= lower + 0.001 / 8.0, "{depth:?}");
     }
 
     /// A face the loopback split stays in two pieces on its own form: Offset Face on one piece

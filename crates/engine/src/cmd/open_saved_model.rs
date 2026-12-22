@@ -8,18 +8,22 @@
 //! saved copy in front of it would stop its component following the file through Update Links.
 //! A design whose rebuild matches is left exactly as it opened.
 //!
-//! The comparison is on the exact geometry, within the bodies' own tolerances: topology counts
-//! and every vertex's place first, then every edge and face. One held the same way in the same
-//! place is the same. Any other must be one of the other body's held the same way nearby, or lie
-//! on one nearby: its points (along the edge, spread over the face) on that member by the kernel's
-//! exact queries (on its surface and inside its loops). A point no nearby member holds is put to
-//! the exact closest-point solve against all of them. Both ways round, so a face or edge held
-//! another way (a plane by another of its points) still matches while a moved hole, a mirrored
+//! The comparison is on the exact geometry, within the bodies' own tolerances: topology counts and
+//! every vertex's place first, then every edge and face. A vertex that only splits one curve in two
+//! (two edges end there, both between the same two faces) is no difference in shape: one kernel may
+//! cut a curve short a little way off a face it touches, where another ends it on that face, so the
+//! counts are compared without such vertices and the geometry decides. One held the same way in the
+//! same place is the same. Any other must be one of the other body's held the same way nearby, or
+//! lie on one nearby: its points (along the edge, spread over the face) on that member by the
+//! kernel's exact queries (on its surface and inside its loops). A point no nearby member holds is
+//! put to the exact closest-point solve against all of them. Both ways round, so a face or edge
+//! held another way (a plane by another of its points) still matches while a moved hole, a mirrored
 //! feature or a body turned in place does not. Members are found near a point through a grid of
 //! their sample points, so the comparison stays near linear in the number of faces. Rounding that
 //! differs between builds and operating systems stays far inside the tolerances.
 
 use cad_geom::det::DetMath;
+use solidcraft_doc::display_quality::DisplayQuality;
 use solidcraft_doc::{BodyName, Document, FeatureKind, ModelBody, ModelState, SavedModel};
 use solidcraft_geom::Vec3Geom as _;
 
@@ -48,7 +52,10 @@ pub(crate) fn difference(saved: &ModelBody, rebuilt: Option<&ModelBody>) -> Opti
     }
     let counts = |x: &solidcraft_kernel::Body| (x.face_count(), x.edge_count(), x.vertex_count(), x.shell_count());
     let (ca, cb) = (counts(a), counts(b));
-    if ca != cb {
+    let split = if ca == cb { (Vec::new(), Vec::new()) } else { (split_vertices(a), split_vertices(b)) };
+    // Each vertex that only splits a curve adds one edge and one vertex, and nothing else.
+    let net = |c: (usize, usize, usize, usize), s: usize| (c.0, c.1.saturating_sub(s), c.2.saturating_sub(s), c.3);
+    if net(ca, split.0.len()) != net(cb, split.1.len()) {
         let mut parts = Vec::new();
         for (what, x, y) in [("faces", ca.0, cb.0), ("edges", ca.1, cb.1), ("vertices", ca.2, cb.2), ("shells", ca.3, cb.3)] {
             if x != y {
@@ -57,7 +64,7 @@ pub(crate) fn difference(saved: &ModelBody, rebuilt: Option<&ModelBody>) -> Opti
         }
         return Some(with_volume(parts.join(", "), saved, rebuilt));
     }
-    if let Some(moved) = moved_vertex(a, b) {
+    if let Some(moved) = moved_vertex(a, b, [&split.0, &split.1]) {
         return Some(with_volume(moved, saved, rebuilt));
     }
     // Then every edge and face: one held the same way in the same place is the same; any other
@@ -67,6 +74,32 @@ pub(crate) fn difference(saved: &ModelBody, rebuilt: Option<&ModelBody>) -> Opti
         return Some(with_volume(what, saved, rebuilt));
     }
     None
+}
+
+/// The vertices of `body` that only split one curve in two: two edges end there, each once, and
+/// both lie between the same two faces. Where one kernel ends a curve on a face it touches at a
+/// point (a slot's side tangent to a bore where the bore leaves another face), another may cut it
+/// a few hundredths of a micrometre short and join the rest on as a second edge; the shape is the
+/// same either way.
+fn split_vertices(body: &solidcraft_kernel::Body) -> Vec<usize> {
+    let topology = body.topology();
+    let mut ends: Vec<Vec<usize>> = vec![Vec::new(); body.vertex_count()];
+    for e in 0..body.edge_count() {
+        let Some(vertices) = topology.edge_vertices(e) else { continue };
+        for v in vertices {
+            if let Some(list) = usize::try_from(v).ok().and_then(|v| ends.get_mut(v)) {
+                list.push(e);
+            }
+        }
+    }
+    let faces = |e: usize| topology.edge_face_pair(e).map(|[f, g]| [f.min(g), f.max(g)]);
+    ends.iter()
+        .enumerate()
+        .filter_map(|(v, edges)| match edges.as_slice() {
+            [e, f] if e != f && faces(*e).is_some() && faces(*e) == faces(*f) => Some(v),
+            _ => None,
+        })
+        .collect()
 }
 
 /// Points of edge `edge` of `body`, exactly: at a quarter, half and three quarters of it.
@@ -222,7 +255,9 @@ fn moved_edge(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body, tol: f64
         !pa.is_empty() && pa.len() == pb.len() && pa.iter().zip(&pb).all(|(p, q)| dist(*p, *q) <= tol + BASE_TOL)
     };
     let mut targets: Option<(Target, Target)> = None;
-    for i in 0..a.edge_count() {
+    // Every edge of either body: where a vertex splits a curve in one of them only, they have not
+    // the same number.
+    for i in 0..a.edge_count().max(b.edge_count()) {
         if same_place(i) {
             continue;
         }
@@ -299,7 +334,8 @@ fn on_surface(body: &solidcraft_kernel::Body, face: usize, edges_of: &[Vec<usize
 /// Whether face `face` of `body` is a plane, cylinder, cone, sphere or torus: one that agrees with
 /// another of its kind at points spread over it is the same surface, and cannot bulge between them.
 fn analytic(body: &solidcraft_kernel::Body, face: usize) -> bool {
-    matches!(solidcraft_kernel::face_surface_kind(body, face), solidcraft_kernel::FaceSurfaceKind::Analytic(_))
+    // A lemon (a turned barrel's side, #34092) is held as a spline and is checked as one.
+    matches!(solidcraft_kernel::face_surface_kind(body, face), solidcraft_kernel::FaceSurfaceKind::Analytic(s) if !s.is_lemon())
 }
 
 /// Whether face `i` of `a` and face `m` of `b` have the same area by the kernel's exact boundary
@@ -370,9 +406,12 @@ fn mesh_difference(saved: &ModelBody, rebuilt: &ModelBody) -> Option<String> {
 }
 
 /// A vertex of either body with none of the other's within their tolerances, said in plain words.
-fn moved_vertex(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) -> Option<String> {
-    let points = |x: &solidcraft_kernel::Body| -> Option<Vec<([f64; 3], f64)>> {
+/// The vertices in `skip` (of `a`, then of `b`) only split a curve, and are left out: the edges
+/// either side of one are compared as edges.
+fn moved_vertex(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body, skip: [&[usize]; 2]) -> Option<String> {
+    let points = |x: &solidcraft_kernel::Body, skip: &[usize]| -> Option<Vec<([f64; 3], f64)>> {
         (0..x.vertex_count())
+            .filter(|i| !skip.contains(i))
             .map(|i| {
                 let p = x.vertex_point(i)?;
                 let tol = x.vertex_tolerance(i).filter(|t| t.is_finite() && *t >= 0.0).unwrap_or(0.0);
@@ -380,7 +419,7 @@ fn moved_vertex(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) -> Opt
             })
             .collect()
     };
-    let (Some(pa), Some(pb)) = (points(a), points(b)) else { return Some("its vertices could not be read".into()) };
+    let (Some(pa), Some(pb)) = (points(a, skip[0]), points(b, skip[1])) else { return Some("its vertices could not be read".into()) };
     let unmatched = |from: &[([f64; 3], f64)], to: &[([f64; 3], f64)]| -> Option<[f64; 3]> {
         // Sorted along x, so each vertex looks only at those within reach of it along x.
         let mut sorted: Vec<&([f64; 3], f64)> = to.iter().collect();
@@ -578,7 +617,7 @@ pub(crate) fn keep_saved_model(s: &mut Session, saved: &SavedModel) -> Vec<Strin
                 removed.remove(&body.name);
             }
             let removed: Vec<BodyName> = removed.into_iter().map(BodyName).collect();
-            match keep_body(&mut doc, body, &removed, frozen) {
+            match keep_body(&mut doc, &before.doc, body, &removed, frozen) {
                 Ok(k) => kept.push(Kept { index: i, why: why.clone(), ..k }),
                 Err(e) => {
                     warnings.push(not_kept(&body.name, why, &e.to_string()));
@@ -671,8 +710,10 @@ struct Kept {
 
 /// Put the saved `body` (`frozen`) in `doc` where the history marker is, as adding a feature
 /// does: a Remove feature for the rebuilt body and its newly separated pieces, and a base
-/// feature with its B-rep. All or nothing: on an error `doc` is as it was.
-fn keep_body(doc: &mut Document, body: &ModelBody, removed: &[BodyName], frozen: &Frozen) -> crate::Result<Kept> {
+/// feature with its B-rep. A body that had no material of its own took its copy seed's in
+/// `opened` (the design as it opened); the base feature makes it no copy any more, so that
+/// material becomes its own. All or nothing: on an error `doc` is as it was.
+fn keep_body(doc: &mut Document, opened: &Document, body: &ModelBody, removed: &[BodyName], frozen: &Frozen) -> crate::Result<Kept> {
     let (step, records) = match &frozen.payload {
         FrozenPayload::Records(r) => (std::sync::Arc::from(""), Some(r.clone())),
         FrozenPayload::Step(st) => (st.clone(), None),
@@ -683,7 +724,7 @@ fn keep_body(doc: &mut Document, body: &ModelBody, removed: &[BodyName], frozen:
     let mut added = Vec::new();
     if !removed.is_empty() {
         let name = free(&next, format!("Remove {}", body.name));
-        added.push(next.add_feature(FeatureKind::Remove { bodies: removed.to_vec() }, Some(&name))?);
+        added.push(next.add_feature(FeatureKind::Remove { bodies: removed.to_vec(), body_features: Vec::new() }, Some(&name))?);
     }
     let base_name = free(&next, format!("{} Saved Model", body.name));
     let base = next.add_feature(
@@ -710,6 +751,14 @@ fn keep_body(doc: &mut Document, body: &ModelBody, removed: &[BodyName], frozen:
         map.entry(old.clone()).and_modify(|previous| *previous = None).or_insert(new);
     }
     map.retain(|_, new| new.is_some());
+    if !opened.materials.contains_key(&body.name)
+        && let Some(material) = opened.resolved_body_material(&body.name)
+    {
+        next.materials.insert(body.name.clone(), material.to_string());
+        if opened.material_from_file(&body.name) {
+            next.file_materials.insert(body.name.clone(), material.to_string());
+        }
+    }
     *doc = next;
     Ok(Kept { index: 0, body: body.name.clone(), why: String::new(), base: base_name, base_id: base, map })
 }
@@ -729,11 +778,41 @@ pub struct Recheck {
     /// The rebuild once it ended (`Some(None)` when it was cut short), with the bodies of it that
     /// differ from what the design showed (name, feature, how), and its end's signal.
     done: Arc<(Mutex<Option<Option<Rebuilt>>>, Condvar)>,
+    /// What a window draws the rebuild from, made on the rebuild's thread before the window takes it.
+    display: Arc<RebuiltDisplay>,
     /// Called once, on the rebuild's thread, when it ends: the window asks for a frame.
     on_end: Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>,
     /// The rebuild until it starts ([`Session::begin_recheck`]): the window starts it once it
     /// is idle, so it never competes with what the user does first.
     waiting: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+/// The display meshes and plans of a rebuild's bodies. Its bodies are new ones, with none made,
+/// and a window that took them so made every body's on its own thread, in one frame.
+#[derive(Default)]
+struct RebuiltDisplay {
+    /// The display quality the window draws at; `None` while no window asked, and none is made.
+    quality: Mutex<Option<DisplayQuality>>,
+    /// They are made, or none will be: the window may take the rebuild.
+    made: std::sync::atomic::AtomicBool,
+}
+
+impl RebuiltDisplay {
+    /// Make what a window draws `state` from, if one asked, until `go_on` says no.
+    fn make(&self, state: &ModelState, go_on: impl Fn() -> bool + Sync) {
+        let quality = self.quality.lock().ok().and_then(|q| *q);
+        if let Some(quality) = quality {
+            state.warm_display_at(quality, go_on);
+        }
+    }
+
+    fn end(&self) {
+        self.made.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    fn ended(&self) -> bool {
+        self.made.load(std::sync::atomic::Ordering::Acquire)
+    }
 }
 
 /// Whether the design `now` is another one than `rebuilt` for the rebuild: anything but its name
@@ -786,7 +865,9 @@ impl Recheck {
         let progress = Arc::new(solidcraft_doc::progress::Progress::default());
         let done: Arc<(Mutex<Option<Option<Rebuilt>>>, Condvar)> = Default::default();
         let on_end: Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>> = Default::default();
+        let display: Arc<RebuiltDisplay> = Arc::default();
         let (watched, design, ended, slot, against) = (progress.clone(), doc.clone(), on_end.clone(), done.clone(), saved);
+        let drawn = display.clone();
         let rebuild = move || {
             // Evaluated as an open that rebuilds first evaluates it ([`Session::opened_validating`]),
             // which first brings the stored body names of its imports in line with this version's
@@ -821,27 +902,34 @@ impl Recheck {
                 Rebuilt { model, realigned, differs, hardware, kept }
             });
             let rebuilt = rebuilt.filter(|_| !watched.is_cancelled());
+            let state = rebuilt.as_ref().map(|r| r.kept.as_ref().map_or(&r.model, |(_, model, _)| model).state());
             if let Ok(mut done) = slot.0.lock() {
                 *done = Some(rebuilt);
             }
             slot.1.notify_all();
+            // After the rebuild is handed out: a save waiting for it draws nothing.
+            if let Some(state) = state {
+                drawn.make(&state, || !watched.is_cancelled());
+            }
+            drawn.end();
             if let Some(wake) = ended.lock().ok().and_then(|f| f.clone()) {
                 wake();
             }
         };
-        let failed = done.clone();
+        let failed = (done.clone(), display.clone());
         let spawn = move || {
             if let Err(e) = std::thread::Builder::new().name("open-rebuild".into()).spawn(rebuild) {
                 log::info!("the design is not rebuilt beside the window: {e}");
                 // Nothing to wait for: the design keeps the model it shows.
-                if let Ok(mut done) = failed.0.lock() {
+                if let Ok(mut done) = failed.0.0.lock() {
                     *done = Some(None);
                 }
-                failed.1.notify_all();
+                failed.0.1.notify_all();
+                failed.1.end();
             }
         };
         let waiting: Box<dyn FnOnce() + Send> = Box::new(spawn);
-        Some(Arc::new(Recheck { doc, progress, done, on_end, waiting: Mutex::new(Some(waiting)) }))
+        Some(Arc::new(Recheck { doc, progress, done, display, on_end, waiting: Mutex::new(Some(waiting)) }))
     }
 
     /// Start the rebuild, once.
@@ -856,9 +944,12 @@ impl Recheck {
         self.waiting.lock().map(|w| w.is_none()).unwrap_or(true)
     }
 
-    /// The rebuild: `None` while it runs (with `wait`, waiting for it to end first), `Some(None)`
-    /// when it was cut short.
+    /// The rebuild: `None` while it runs or its display is made (with `wait`, waiting for the
+    /// rebuild alone to end first), `Some(None)` when it was cut short.
     fn rebuilt(&self, wait: bool) -> Option<Option<Rebuilt>> {
+        if !wait && !self.display.ended() {
+            return None;
+        }
         let (slot, ended) = &*self.done;
         let mut done = slot.lock().ok()?;
         while wait && done.is_none() {
@@ -880,6 +971,18 @@ impl Session {
     pub fn begin_recheck(&self) {
         if let Some(recheck) = &self.recheck {
             recheck.begin();
+        }
+    }
+
+    /// Have the rebuild make what a window drawing at `quality` draws its bodies from, on its own
+    /// threads, before [`Session::settle_recheck`] gives it to the window (one that waits for the
+    /// rebuild, a save's, does not wait for this). Asked before the rebuild starts, and again
+    /// while it runs when the quality may have changed.
+    pub fn draw_recheck_at(&self, quality: DisplayQuality) {
+        if let Some(recheck) = &self.recheck
+            && let Ok(mut asked) = recheck.display.quality.lock()
+        {
+            *asked = Some(quality);
         }
     }
 
@@ -956,7 +1059,8 @@ impl Session {
     /// the window, and compared with what it shows then. Nothing during a live edit or an open
     /// sketch, which a refresh would end (a later call does it). Returns what to say: empty when
     /// nothing differed or nothing was taken. Taking a rebuild that matches costs the window
-    /// only a refresh that reuses every result.
+    /// only a refresh that reuses every result, and the bodies' display is made already when the
+    /// window asked for it ([`Session::draw_recheck_at`]).
     pub fn settle_recheck(&mut self, wait: bool) -> Vec<String> {
         let Some(recheck) = self.recheck.take() else { return Vec::new() };
         if self.live_links.is_some() || self.active_sketch.is_some() || self.provisional {
@@ -981,6 +1085,7 @@ impl Session {
             self.recheck = Recheck::start(self.doc.clone(), None, self.model.state(), self.validation());
             return if wait { self.settle_recheck(true) } else { Vec::new() };
         }
+        log::info!("the design rebuilt beside the window is taken ({} bodies)", rebuilt.state().bodies.len());
         if let Some(realigned) = realigned {
             // Its imports' body names as this version's reader numbers them: the design as an
             // open that rebuilt first opens it, so nothing unsaved is made of it.
@@ -1133,6 +1238,7 @@ mod tests {
                 extent: serde_json::from_value(json!({"distance": "10"})).unwrap(),
                 operation: Operation::NewBody,
                 targets: Vec::new(),
+                target_features: Vec::new(),
             },
             None,
         )
@@ -1219,7 +1325,7 @@ mod tests {
                 t.elapsed().as_secs_f64() * 1000.0
             };
             let vertices = step(&|| {
-                let _ = super::moved_vertex(x, y);
+                let _ = super::moved_vertex(x, y, [&[], &[]]);
             });
             let edges = step(&|| {
                 let _ = super::moved_edge(x, y, tol);

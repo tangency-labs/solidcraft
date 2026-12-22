@@ -165,7 +165,7 @@ impl Notices {
                 n.dismiss();
             });
         }
-        if let Some(since) = app.computing_since().filter(|_| !(app.preferences.operations_panel && app.operations.rect.is_some())) {
+        if let Some(since) = app.computing_shown_since().filter(|_| !(app.preferences.operations_panel && app.operations.rect.is_some())) {
             let seconds = ((frame.now_ms - since) / 1000.0).floor().max(0.0);
             let text = Text::Msg { id: MessageId("dialog.computing".into()), args: [("seconds".into(), Arg::Text(format!("{seconds:.0}")))].into() };
             add(&format!("computing:{}:{}", app.session.uid, since.to_bits()), text, Persistent, &|n| {
@@ -174,6 +174,10 @@ impl Notices {
                 }
                 n.dismiss();
             });
+        }
+        // weld beads built off the window thread after a change: the welds drawn meanwhile are the old ones
+        if app.computing_since().is_none() && app.session.weld_beads_building() {
+            add(&format!("welds_rebuilding:{}", app.session.uid), message("ui.weld.beads_rebuilding"), Persistent, &|_| {});
         }
         for (window, event) in app.sketch_notices.entries(app.session.uid) {
             let text = Text::Msg { id: MessageId("sketch_finish.finished".into()), args: [("name".into(), Arg::Text(event.name.clone()))].into() };
