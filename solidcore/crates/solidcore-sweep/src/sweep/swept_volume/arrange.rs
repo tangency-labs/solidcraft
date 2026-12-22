@@ -8,54 +8,37 @@
 //! A piece's sides are told apart by points a little way either side of its middle: a point
 //! lies in the region where the motion carries some point of the polygon onto it, found as the
 //! largest signed distance into the polygon of the point carried back by the motion, over the
-//! motion's fractions (sampled, then refined by golden section about the best few).
+//! motion's fractions ([`Cover::covers`]).
 //!
 //! Two curves may lie along each other over a stretch: corners at one distance from the centre
 //! of a whole turn trace one circle. Each is then cut where the other's ends lie on it, so their
 //! pieces along each other end together and one of them is kept; no crossings are looked for
-//! between them. Pieces kept as boundary that no loop takes, joined end to end into a chain
-//! of three or more longer than [`SMALLEST`] joining tolerances, or any longer than [`LOST`],
-//! mean a loop that did not close: the region is refused, not built without it. Pieces too
-//! short to take part in a loop (a hole not far larger than the joining tolerance is made of
-//! such) are held to the same: a chain of them the region lies on one side of refuses it.
+//! between them.
+//!
+//! Nothing here is proved: which crossings are found, which side of a piece is judged in and
+//! which pieces a loop takes rest on samples and on the joining tolerance. A piece no loop takes
+//! is left out without a word. [`super::certify`] shows the loops right, or the region is not
+//! built.
 //!
 //! Upstream: none (not in SMLib).
 //!
 //! Deviations: no upstream counterpart.
 
-use super::planar::{after, Flat, Seg, P2};
+use super::certify::Cover;
+use super::planar::{after, Seg, P2};
 
-/// Samples of the motion a point is carried back at, at the least.
-const LEAST_SAMPLES: usize = 1024;
-/// Samples per interval of the motion.
-const SAMPLES_PER_INTERVAL: usize = 64;
-/// Best samples refined.
-const REFINED: usize = 16;
-/// Golden-section steps.
-const GOLDEN: usize = 60;
-/// The longest a kept piece no loop takes may be, in joining tolerances.
-const LOST: f64 = 100.0;
-/// The longest a chain of [`CHAIN`] or more such pieces may be, in joining tolerances: near a
-/// tangential join sides are judged wrongly a piece or two at a time, so more joined end to end
-/// are a loop's.
-const SMALLEST: f64 = 10.0;
-/// The pieces from which a chain is held to [`SMALLEST`].
-const CHAIN: usize = 3;
-/// The shortest a piece's sides are told apart at, in joining tolerances: a few times the fits'
-/// own tolerance.
-const TELLABLE: f64 = 0.1;
 /// Samples of a Bézier before the point nearest a given one is refined by Newton's steps.
 const NEAREST_SAMPLES: usize = 32;
 /// Subdivisions of two Béziers before their crossing is refined by Newton's steps.
 const DEEPEST: usize = 48;
 
-fn sub2(a: P2, b: P2) -> P2 {
+pub(super) fn sub2(a: P2, b: P2) -> P2 {
     [a[0] - b[0], a[1] - b[1]]
 }
-fn len2(a: P2) -> f64 {
+pub(super) fn len2(a: P2) -> f64 {
     crate::math::det::sqrt(a[0] * a[0] + a[1] * a[1])
 }
-fn cross2(a: P2, b: P2) -> f64 {
+pub(super) fn cross2(a: P2, b: P2) -> f64 {
     a[0] * b[1] - a[1] * b[0]
 }
 
@@ -272,59 +255,9 @@ fn crossings(a: &[P2; 4], b: &[P2; 4], eps: f64) -> Vec<(f64, f64)> {
     out
 }
 
-/// Whether `q` lies in the region: the largest signed distance into the polygon of `q` carried
-/// back by the motion, over its fractions, is positive. `samples` are fractions from 0 to 1 in
-/// order, the peaks among them refined: a sample no less than those beside it, so that many
-/// close together (where the motion turns quickly) do not crowd out a lower one far from any.
-fn inside(flat: &Flat<'_>, polygon: &[P2], q: P2, samples: &[f64]) -> bool {
-    let depths: Vec<f64> = samples
-        .iter()
-        .map(|&t| signed_depth(polygon, flat.back(q, t)))
-        .collect();
-    let depth = |t: f64| signed_depth(polygon, flat.back(q, t));
-    if depths.iter().any(|&d| d > 0.0) {
-        return true;
-    }
-    let at = |k: usize| samples.get(k).copied().unwrap_or(1.0);
-    let beside = |k: usize| depths.get(k).copied().unwrap_or(f64::NEG_INFINITY);
-    let mut best: Vec<(f64, usize)> = depths
-        .iter()
-        .enumerate()
-        .filter(|&(k, &d)| d >= beside(k + 1) && (k == 0 || d >= beside(k - 1)))
-        .map(|(k, &d)| (d, k))
-        .collect();
-    best.sort_by(|x, y| y.0.total_cmp(&x.0));
-    let r = 0.618_033_988_749_894_9;
-    for &(_, k) in best.iter().take(REFINED) {
-        let (mut lo, mut hi) = (at(k.saturating_sub(1)), at(k + 1));
-        let (mut x1, mut x2) = (hi - r * (hi - lo), lo + r * (hi - lo));
-        let (mut f1, mut f2) = (depth(x1), depth(x2));
-        for _ in 0..GOLDEN {
-            if f1.max(f2) > 0.0 {
-                return true;
-            }
-            if f1 > f2 {
-                hi = x2;
-                (x2, f2) = (x1, f1);
-                x1 = hi - r * (hi - lo);
-                f1 = depth(x1);
-            } else {
-                lo = x1;
-                (x1, f1) = (x2, f2);
-                x2 = lo + r * (hi - lo);
-                f2 = depth(x2);
-            }
-        }
-        if f1.max(f2) > 0.0 {
-            return true;
-        }
-    }
-    false
-}
-
 /// The signed distance of `p` into `polygon`: positive inside (by its winding), the distance
 /// to its nearest edge.
-fn signed_depth(polygon: &[P2], p: P2) -> f64 {
+pub(super) fn signed_depth(polygon: &[P2], p: P2) -> f64 {
     let n = polygon.len();
     let mut nearest = f64::INFINITY;
     let mut winding = 0i32;
@@ -361,13 +294,10 @@ fn signed_depth(polygon: &[P2], p: P2) -> f64 {
 /// where it crosses another (or itself), each piece kept, inside on its left, where the region
 /// lies on one side of it only; the pieces chained end to end. Outer loops run
 /// counter-clockwise, holes clockwise. `size` scales the tolerances: `eps` for crossings and
-/// joins, `offset` for the points either side of a piece; `grid` the fractions the motion is cut
-/// at ([`super::moves::Rigid::intervals`]).
+/// joins, `offset` for the points either side of a piece.
 pub(super) fn loops(
-    flat: &Flat<'_>,
-    polygon: &[P2],
+    cover: &mut Cover<'_>,
     curves: &[Vec<Seg>],
-    grid: &[f64],
     eps: f64,
     offset: f64,
 ) -> Option<Vec<Vec<Seg>>> {
@@ -434,45 +364,24 @@ pub(super) fn loops(
             }
         }
     }
-    // every interval sampled alike, however short
-    let mut each = SAMPLES_PER_INTERVAL;
-    while grid.len().saturating_sub(1).max(1).saturating_mul(each) < LEAST_SAMPLES {
-        each += 1;
-    }
-    let mut samples = vec![0.0];
-    for w in grid.windows(2) {
-        let (&a, &b) = (w.first()?, w.get(1)?);
-        #[allow(clippy::cast_precision_loss)] // small counts
-        samples.extend((1..=each).map(|k| a + (b - a) * (k as f64 / each as f64)));
-    }
     // the pieces kept, inside on their left
     let mut kept: Vec<[P2; 4]> = Vec::new();
     // the pieces not kept, for bridging a loop's gap below
     let mut passed: Vec<[P2; 4]> = Vec::new();
-    // the pieces too short to join, the region on one side of each
-    let mut short: Vec<[P2; 4]> = Vec::new();
     for (i, c) in segs.iter().enumerate() {
         let mut cs = cuts.get(i)?.clone();
         cs.sort_by(|x, y| x.0.total_cmp(&y.0));
         cs.dedup_by(|x, y| (x.0 - y.0).abs() <= 1e-12 || len2(sub2(x.1, y.1)) <= eps);
-        // a segment no longer than eps, its two ends taken as one: whole, to be looked at below
-        if cs.len() < 2 {
-            cs = cuts.get(i)?.iter().take(2).copied().collect();
-        }
         for w in cs.windows(2) {
             let (&(u0, p0), &(u1, p1)) = (w.first()?, w.get(1)?);
             let chord = len2(sub2(p1, p0));
-            if chord <= TELLABLE * eps {
+            if chord <= eps {
                 continue;
             }
             let mut piece = part(c, u0, u1);
             piece[0] = p0;
             piece[3] = p1;
-            let h = if chord <= eps {
-                0.25 * chord
-            } else {
-                offset.min(0.1 * chord)
-            };
+            let h = offset.min(0.1 * chord);
             // each side looked at a few places along the piece, the most common verdict kept:
             // near a join where two curves meet tangentially one look may straddle both
             let mut votes: Vec<((bool, bool), usize)> = Vec::new();
@@ -485,10 +394,7 @@ pub(super) fn loops(
                 }
                 let left = [m[0] - d[1] / l * h, m[1] + d[0] / l * h];
                 let right = [m[0] + d[1] / l * h, m[1] - d[0] / l * h];
-                let verdict = (
-                    inside(flat, polygon, left, &samples),
-                    inside(flat, polygon, right, &samples),
-                );
+                let verdict = (cover.covers(left, 0.0), cover.covers(right, 0.0));
                 match votes.iter_mut().find(|(v, _)| *v == verdict) {
                     Some((_, n)) => *n += 1,
                     None => votes.push((verdict, 1)),
@@ -497,12 +403,6 @@ pub(super) fn loops(
             let Some(&(verdict, _)) = votes.iter().max_by_key(|(_, n)| *n) else {
                 continue;
             };
-            if chord <= eps {
-                if verdict.0 != verdict.1 {
-                    short.push(piece);
-                }
-                continue;
-            }
             match verdict {
                 (true, false) => kept.push(piece),
                 (false, true) => kept.push([piece[3], piece[2], piece[1], piece[0]]),
@@ -585,7 +485,6 @@ pub(super) fn loops(
     // leads nowhere is taken back and the next tried (where a curve leaves another tangentially
     // the side test near the join may keep a piece of both). A piece no loop takes is left out.
     let mut used = vec![false; kept.len()];
-    let mut in_loop = vec![false; kept.len()];
     let mut out = Vec::new();
     let nexts = |at: usize, used: &[bool], start: usize| -> Vec<usize> {
         let Some(c) = kept.get(at) else {
@@ -675,116 +574,41 @@ pub(super) fn loops(
             Seg::Line(a, b) => len2(sub2(*b, *a)) > 1e-9,
         });
         if lp.len() >= 2 {
-            for (k, _) in &path {
-                if let Some(l) = in_loop.get_mut(*k) {
-                    *l = true;
-                }
-            }
             out.push(lp);
         }
     }
-    let left: Vec<[P2; 4]> = kept
-        .iter()
-        .zip(&in_loop)
-        .filter_map(|(c, &l)| (!l).then_some(*c))
-        .collect();
-    (!lost(&left, eps) && !lost(&short, eps)).then_some(out)
+    Some(out)
 }
 
-/// Whether the kept pieces no loop takes hold a loop that did not close. A lone piece no loop
-/// takes is short where a side was judged wrongly near a tangential join; pieces that join end
-/// to end into a chain longer than [`LOST`] joining tolerances belong to a loop that did not
-/// close (a hole), and the region without it would be wrong; so do [`CHAIN`] or more in a chain
-/// longer than [`SMALLEST`]. The chain is measured whole, so a small hole whose pieces are each
-/// short is not dropped.
-fn lost(left: &[[P2; 4]], eps: f64) -> bool {
-    let near = |a: P2, b: P2| len2(sub2(a, b)) <= 10.0 * eps;
-    // a piece's length: its arc's, by chords between eight points along it
-    let length = |c: &[P2; 4]| {
-        (0..8_i32)
-            .map(|k| {
-                let (u0, u1) = (f64::from(k) / 8.0, f64::from(k + 1) / 8.0);
-                len2(sub2(eval(c, u1), eval(c, u0)))
-            })
-            .sum::<f64>()
+/// `loops` with every piece no longer than `short` left out, the next moved at its start (its
+/// first two control points, so its direction there stays) to where the one before ends. `None`
+/// where there is none to leave out, or a loop would be left with fewer than three.
+pub(super) fn tidied(loops: &[Vec<Seg>], short: f64) -> Option<Vec<Vec<Seg>>> {
+    let is_short = |s: &Seg| {
+        let [a, _, _, d] = cubic(s);
+        len2(sub2(d, a)) <= short
     };
-    // chains: pieces joined where an end of one is near an end of another, either way round
-    // (a side judged wrongly may have kept a piece reversed), each chain named by its root
-    let n = left.len();
-    let mut up: Vec<usize> = (0..n).collect();
-    for i in 0..n {
-        for j in (i + 1)..n {
-            let (Some(a), Some(b)) = (left.get(i), left.get(j)) else {
-                continue;
-            };
-            if [a[0], a[3]].iter().any(|&p| near(p, b[0]) || near(p, b[3])) {
-                let (ri, rj) = (root(&up, i), root(&up, j));
-                if let Some(r) = up.get_mut(ri) {
-                    *r = rj;
-                }
-            }
-        }
+    if !loops.iter().flatten().any(is_short) {
+        return None;
     }
-    let mut total = vec![(0usize, 0.0f64); n];
-    for (k, c) in left.iter().enumerate() {
-        if let Some(t) = total.get_mut(root(&up, k)) {
-            t.0 += 1;
-            t.1 += length(c);
-        }
-    }
-    total
+    loops
         .iter()
-        .any(|&(pieces, t)| t > LOST * eps || (pieces >= CHAIN && t > SMALLEST * eps))
-}
-
-/// The root of `k`'s chain: `up` followed until it points at itself.
-fn root(up: &[usize], mut k: usize) -> usize {
-    while let Some(&u) = up.get(k) {
-        if u == k {
-            break;
-        }
-        k = u;
-    }
-    k
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn line(a: P2, b: P2) -> [P2; 4] {
-        cubic(&Seg::Line(a, b))
-    }
-
-    /// A small hole whose loop did not close, one of its four sides cut out: each side left is
-    /// shorter than [`LOST`] joining tolerances (so no one piece shows it), but the three join
-    /// end to end into a chain longer than that, and the region is refused.
-    #[test]
-    fn a_small_hole_that_did_not_close_is_lost() {
-        let eps = 1e-5;
-        let side = 0.6 * LOST * eps;
-        let [a, b, c, d] = [[0.0, 0.0], [side, 0.0], [side, side], [0.0, side]];
-        // clockwise, as a hole runs; the side from d to a cut out
-        let left = [line(a, d), line(d, c), line(c, b)];
-        assert!(left.iter().all(|p| len2(sub2(p[3], p[0])) <= LOST * eps));
-        assert!(lost(&left, eps));
-        // one piece reversed (a side judged wrongly) still joins the chain
-        let turned = [line(a, d), line(c, d), line(c, b)];
-        assert!(lost(&turned, eps));
-    }
-
-    /// Lone short pieces apart from each other (sides judged wrongly near tangential joins)
-    /// are not a lost loop.
-    #[test]
-    fn lone_short_pieces_are_not_lost() {
-        let eps = 1e-5;
-        let side = 0.6 * LOST * eps;
-        let left = [
-            line([0.0, 0.0], [side, 0.0]),
-            line([1.0, 0.0], [1.0, side]),
-            line([0.0, 1.0], [side, 1.0]),
-        ];
-        assert!(!lost(&left, eps));
-        assert!(!lost(&[], eps));
-    }
+        .map(|lp| {
+            let long: Vec<[P2; 4]> = lp.iter().filter(|s| !is_short(s)).map(cubic).collect();
+            if long.len() < 3 {
+                return None;
+            }
+            let ends = long.iter().map(|c| c[3]);
+            let before = ends.clone().skip(long.len() - 1).chain(ends);
+            Some(
+                long.iter()
+                    .zip(before)
+                    .map(|([a, b, c, d], from)| {
+                        let by = sub2(from, *a);
+                        Seg::Cubic([from, [b[0] + by[0], b[1] + by[1]], *c, *d])
+                    })
+                    .collect(),
+            )
+        })
+        .collect()
 }

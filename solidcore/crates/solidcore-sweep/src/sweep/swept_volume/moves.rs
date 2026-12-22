@@ -1,15 +1,14 @@
 //! A rigid motion made of simple motions done together ([`Moves`]): at each instant `t` a
 //! point is moved by each step's motion at `t` in turn, so a turn and a slide together roll a
 //! wheel, and a turn about a point carried round by another turn is a planet's motion. The paths
-//! of such motions are transcendental (trochoids), so a point's path is fitted: a cubic through
-//! the exact points, refined until the exact point at the middle and quarters of every span
-//! lies within the tolerance of the fit, with the largest distance measured returned.
+//! of such motions are transcendental (trochoids), so a point's path is fitted: cubic pieces
+//! through its exact points and velocities, halved until a bound from the motion's fourth
+//! derivative, not samples, holds them within the tolerance.
 //!
 //! Upstream: none (not in SMLib).
 //!
 //! Deviations: no upstream counterpart.
 
-use super::traced::{fit, nearest_on_span, parameters};
 use super::{add, cross, dot, finite, mul, norm, sub, turn, unit, Motion, Refusal, V};
 use crate::eval::geometry::Curve;
 use crate::eval::spline::EvalCurve;
@@ -32,8 +31,9 @@ const JUMP: f64 = 1e-8;
 pub trait Rigid {
     /// `p` moved by the fraction `t` of the motion.
     fn at(&self, p: V, t: f64) -> V;
-    /// `p` carried back by the fraction `t`: the point the motion moves onto `p`.
-    fn back(&self, p: V, t: f64) -> V;
+    /// Bounds over the stretch from `t0` to `t1`, within one of [`Rigid::intervals`], on the
+    /// points of the body that start within `radius` of `p`.
+    fn bounds(&self, p: V, radius: f64, t0: f64, t1: f64) -> Bounds;
     /// `p` moved by the fraction `t`, and its velocity there (per unit `t`).
     fn at_with_velocity(&self, p: V, t: f64) -> (V, V);
     /// The fractions it is cut at, from 0 to 1, so that between two of them it is smooth and
@@ -50,9 +50,9 @@ pub trait Rigid {
     fn keeps_plane(&self, n: V) -> bool;
 }
 
-/// Steps of a [`Moves`] path's first fit.
-const FIRST: usize = 32;
-/// The most points a path is fitted through.
+/// The pieces a [`Moves`] path is first fitted in.
+const FIRST: usize = 8;
+/// The most pieces.
 const MOST: usize = 8192;
 
 /// A rigid motion made of steps done together, from the body's place (`t = 0`) to its end
@@ -64,7 +64,86 @@ pub struct Moves {
     pub steps: Vec<Motion>,
 }
 
+/// Bounds on a rigid motion over a stretch of it, holding at every instant of the stretch: per
+/// unit of the motion's fraction for the speeds, and per its square for the acceleration.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Bounds {
+    /// The speed of a point.
+    pub speed: f64,
+    /// The acceleration of a point.
+    pub acceleration: f64,
+    /// The rate the body turns at, radians.
+    pub turn: f64,
+}
+
 impl Moves {
+    /// Bounds over the stretch from `t0` to `t1` on the points of the body that start within
+    /// `radius` of `p` ([`Moves::derivatives`]).
+    #[must_use]
+    pub fn bounds(&self, p: V, radius: f64, t0: f64, t1: f64) -> Bounds {
+        let [speed, acceleration, _, _] = self.derivatives(p, radius, t0, t1);
+        let turn = self
+            .steps
+            .iter()
+            .map(|m| match *m {
+                Motion::Turn { angle, .. } | Motion::Screw { angle, .. } => angle.abs(),
+                Motion::Slide { .. } => 0.0,
+            })
+            .sum();
+        Bounds {
+            speed,
+            acceleration,
+            turn,
+        }
+    }
+
+    /// The most the first four derivatives, by the motion's fraction, of the place of any point
+    /// of the body that starts within `radius` of `p` come to over the stretch from `t0` to `t1`.
+    ///
+    /// Step by step, for a disc that holds where the steps so far have brought those points at
+    /// any instant of the stretch: a slide adds its velocity to the first; a turn at the rate `w`
+    /// about an axis at most `r` from the disc's points carries the `m`th derivative so far into
+    /// the `n`th `C(n, m) wⁿ⁻ᵐ` times over, and the point itself, `r` from the axis, `wⁿ` times
+    /// over. The disc's centre is where `p` is at the stretch's middle, so over half the stretch
+    /// `h` a turn widens it by `w h` times the centre's distance from the axis, and a slide by
+    /// the slide's length times `h`.
+    #[must_use]
+    pub fn derivatives(&self, p: V, radius: f64, t0: f64, t1: f64) -> [f64; 4] {
+        let (m, h) = (0.5 * (t0 + t1), 0.5 * (t1 - t0).abs());
+        let (mut q, mut r) = (p, radius);
+        let mut d = [0.0f64; 4];
+        for step in &self.steps {
+            if let Motion::Turn { point, axis, angle }
+            | Motion::Screw {
+                point, axis, angle, ..
+            } = *step
+            {
+                if let Some(a) = unit(axis) {
+                    let w = angle.abs();
+                    let arm = norm(cross(a, sub(q, point)));
+                    let (far, [d1, d2, d3, d4]) = (arm + r, d);
+                    let (w2, w3) = (w * w, w * w * w);
+                    d = [
+                        d1 + w * far,
+                        d2 + 2.0 * w * d1 + w2 * far,
+                        d3 + 3.0 * w * d2 + 3.0 * w2 * d1 + w3 * far,
+                        d4 + 4.0 * w * d3 + 6.0 * w2 * d2 + 4.0 * w3 * d1 + w3 * w * far,
+                    ];
+                    r += w * h * arm;
+                }
+            }
+            let along = match *step {
+                Motion::Slide { by } => norm(by),
+                Motion::Screw { rise, .. } => rise.abs(),
+                Motion::Turn { .. } => 0.0,
+            };
+            d[0] += along;
+            r += along * h;
+            q = step.at(q, m);
+        }
+        d
+    }
+
     /// The motion, its numbers finite and each turn's and screw's axis made unit length (an
     /// axis may be given at any length but zero, as for [`Motion`]: [`Motion::at`] turns about
     /// a unit axis, and a screw's rise is along it).
@@ -116,8 +195,8 @@ impl Moves {
     }
 
     /// `p` moved by the fraction `t` of the motion. Each turn's and screw's axis is taken at
-    /// unit length (one of no length is no turn), as [`Moves::back`] and
-    /// [`Moves::at_with_velocity`] take it, so the three agree on unchecked moves too.
+    /// unit length (one of no length is no turn), as
+    /// [`Moves::at_with_velocity`] takes it, so the two agree on unchecked moves too.
     #[must_use]
     pub fn at(&self, p: V, t: f64) -> V {
         self.steps.iter().fold(p, |q, m| match *m {
@@ -139,28 +218,6 @@ impl Moves {
                     rise,
                 }
                 .at(q, t),
-                None => q,
-            },
-        })
-    }
-
-    /// `p` carried back by the fraction `t` of the motion: the point it moves onto `p`, each
-    /// step undone in turn from the last.
-    #[must_use]
-    pub fn back(&self, p: V, t: f64) -> V {
-        self.steps.iter().rev().fold(p, |q, m| match *m {
-            Motion::Slide { by } => sub(q, mul(by, t)),
-            Motion::Turn { point, axis, angle } => match unit(axis) {
-                Some(a) => turn(point, a, -angle * t, q),
-                None => q,
-            },
-            Motion::Screw {
-                point,
-                axis,
-                angle,
-                rise,
-            } => match unit(axis) {
-                Some(a) => turn(point, a, -angle * t, sub(q, mul(a, rise * t))),
                 None => q,
             },
         })
@@ -229,8 +286,8 @@ impl Rigid for CheckedMoves {
     fn at(&self, p: V, t: f64) -> V {
         self.0.at(p, t)
     }
-    fn back(&self, p: V, t: f64) -> V {
-        self.0.back(p, t)
+    fn bounds(&self, p: V, radius: f64, t0: f64, t1: f64) -> Bounds {
+        self.0.bounds(p, radius, t0, t1)
     }
     fn at_with_velocity(&self, p: V, t: f64) -> (V, V) {
         self.0.at_with_velocity(p, t)
@@ -282,6 +339,8 @@ pub struct Framed {
     tangent: V,
     /// Where it is cut ([`Rigid::intervals`]).
     grid: Vec<f64>,
+    /// The most its third derivative by the fraction comes to between each two of them.
+    third: Vec<f64>,
     /// Its knots strictly inside the range, as fractions of it.
     breaks: Vec<f64>,
 }
@@ -363,6 +422,20 @@ impl Framed {
         // about a point of its own, so its place far from the origin costs no digits
         let near = EvalCurve::new(degree, knots.to_vec(), homogeneous);
         let (grid, breaks) = turning_grid(&near, [r0, r1], up).ok_or(Refusal::Motion)?;
+        let third = grid
+            .windows(2)
+            .map(|w| {
+                let (a, b) = (*w.first()?, *w.get(1)?);
+                let at = |t: f64| r0 + (r1 - r0) * t;
+                // a rounded end may lie over the knot: the span's own piece from the middle out
+                third_derivative(&near.bezier(at(a), at(b)).or_else(|| {
+                    let inner = (b - a) * 1e-9;
+                    near.bezier(at(a + inner), at(b - inner))
+                })?)
+                .map(|d| d * (1.0 + 1e-6) / ((b - a) * (b - a) * (b - a)))
+            })
+            .collect::<Option<Vec<_>>>()
+            .ok_or(Refusal::Motion)?;
         let mut f = Framed {
             curve,
             range: [r0, r1],
@@ -370,6 +443,7 @@ impl Framed {
             start: [0.0; 3],
             tangent: [0.0; 3],
             grid,
+            third,
             breaks,
         };
         let (c, d1, _) = f.frame(0.0).ok_or(Refusal::Motion)?;
@@ -413,14 +487,40 @@ impl Rigid for Framed {
         };
         add(c, self.rotate(sub(p, self.start), cs, sn))
     }
-    fn back(&self, p: V, t: f64) -> V {
-        let Some((c, d1, _)) = self.frame(t) else {
-            return p;
+    /// The curve's third derivative is bounded over each of [`Rigid::intervals`]
+    /// ([`third_derivative`]), so over a half stretch `h` about its middle `m` its second is
+    /// within that times `h` of the one at `m`, and its first in turn. The tangent turns at
+    /// `φ′ = (c′ × c″) · up / |c′|²`, at most `|c″| / |c′|`, and that changes at most at
+    /// `|c‴| / |c′| + 2 |c″|² / |c′|²`; a point `r` from the frame's origin has speed at most
+    /// `|c′| + φ′ r` and acceleration at most `|c″| + φ″ r + φ′² r`.
+    fn bounds(&self, p: V, radius: f64, t0: f64, t1: f64) -> Bounds {
+        // no bound, but a number: a shorter stretch has one, the tangent nowhere zero
+        const NONE: Bounds = Bounds {
+            speed: 1e30,
+            acceleration: 1e30,
+            turn: 1e30,
         };
-        let Some((cs, sn)) = self.turned(d1) else {
-            return p;
+        let (m, h) = (0.5 * (t0 + t1), 0.5 * (t1 - t0).abs());
+        let k = self.grid.partition_point(|g| *g <= m).max(1) - 1;
+        let (Some(&third), Some((_, d1, d2))) = (self.third.get(k), self.frame(m)) else {
+            return NONE;
         };
-        add(self.start, self.rotate(sub(p, c), cs, -sn))
+        let second = norm(d2) + third * h;
+        let least = norm(d1) - second * h;
+        if least <= 0.0 {
+            return NONE;
+        }
+        let arm = norm(sub(p, self.start)) + radius;
+        let turn = second / least;
+        let change = third / least + 2.0 * turn * turn;
+        let acceleration = second + change * arm + turn * turn * arm;
+        let (_, v) = self.at_with_velocity(p, m);
+        Bounds {
+            speed: (norm(d1) + second * h + turn * arm)
+                .min(norm(v) + acceleration * h + turn * radius),
+            acceleration,
+            turn,
+        }
     }
     fn at_with_velocity(&self, p: V, t: f64) -> (V, V) {
         let Some((c, d1, d2)) = self.frame(t) else {
@@ -447,6 +547,64 @@ impl Rigid for Framed {
     fn keeps_plane(&self, n: V) -> bool {
         norm(cross(n, self.up)) <= 1e-12 * norm(n)
     }
+}
+
+/// A bound on the third derivative, by a parameter from 0 to 1 over it, of the rational Bézier
+/// curve through `pts` (homogeneous, as [`EvalCurve::bezier`] gives them, each with a bound on
+/// its rounding): `c = N / w`, about a point of its own, has `c⁽ⁿ⁾ = (N⁽ⁿ⁾ − Σ C(n, k) w⁽ᵏ⁾
+/// c⁽ⁿ⁻ᵏ⁾) / w`, and a derivative of `N` or `w` lies among its own control points, `p! / (p − k)!`
+/// times the `k`th differences of theirs. `None` where the weight is not shown above zero.
+fn third_derivative(pts: &[([f64; 4], [f64; 4])]) -> Option<f64> {
+    let (first, _) = pts.first()?;
+    let base = [
+        first[0] / first[3],
+        first[1] / first[3],
+        first[2] / first[3],
+    ];
+    let mut rounding = 0.0f64;
+    let mut least = f64::INFINITY;
+    let mut now: Vec<[f64; 4]> = Vec::new();
+    for (a, e) in pts {
+        now.push([
+            a[0] - base[0] * a[3],
+            a[1] - base[1] * a[3],
+            a[2] - base[2] * a[3],
+            a[3],
+        ]);
+        let about = 1.0 + norm(base);
+        rounding = e.iter().fold(rounding, |m, x| m.max(x.abs() * about * 2.0));
+        least = least.min(a[3] - e[3]);
+    }
+    if least.is_nan() || least <= 0.0 {
+        return None;
+    }
+    // the largest of `N`'s and of `w`'s derivatives, from the zeroth to the third
+    let mut most = [[0.0f64; 2]; 4];
+    #[allow(clippy::cast_precision_loss)] // a degree
+    let mut left = pts.len() as f64 - 1.0;
+    let mut by = 1.0;
+    for m in &mut most {
+        for q in &now {
+            m[0] = m[0].max(by * (norm([q[0], q[1], q[2]]) + 2.0 * rounding));
+            m[1] = m[1].max(by * (q[3].abs() + rounding));
+        }
+        now = now
+            .windows(2)
+            .filter_map(|w| {
+                let (a, b) = (w.first()?, w.get(1)?);
+                Some([b[0] - a[0], b[1] - a[1], b[2] - a[2], b[3] - a[3]])
+            })
+            .collect();
+        rounding *= 2.0;
+        by *= left.max(0.0);
+        left -= 1.0;
+    }
+    let [[n0, _], [n1, w1], [n2, w2], [n3, w3]] = most;
+    let c0 = n0 / least;
+    let c1 = (n1 + w1 * c0) / least;
+    let c2 = (n2 + 2.0 * w1 * c1 + w2 * c0) / least;
+    let c3 = (n3 + 3.0 * w1 * c2 + 3.0 * w2 * c1 + w3 * c0) / least;
+    c3.is_finite().then_some(c3)
 }
 
 /// Whether `curve` runs on at every knot strictly inside `range`: no knot there taken more than
@@ -722,56 +880,183 @@ pub fn tolerance(moves: &dyn Rigid, p: V, radius: f64) -> f64 {
     1e-7 * size.max(1.0)
 }
 
-/// The path of `p` under `moves`, fitted: a cubic through the exact points at even fractions of
-/// the motion, doubled until the exact point at the middle and both quarters of every span lies
-/// within `tolerance` of the fit's span. The curve and the largest distance measured.
+/// The path of `p` under `moves`, fitted: cubic pieces that meet with one tangent, each through
+/// the exact points and velocities at the ends of its stretch of the motion. The curve, by the
+/// motion's fraction, and a bound on its distance from the exact path at the same fraction: a
+/// cubic through the ends and end velocities of a stretch `h` long is nowhere further from the
+/// path than `h⁴ / 384` times the most its fourth derivative comes to there
+/// ([`Moves::derivatives`]). Each stretch is halved until that is within `tolerance`.
 ///
 /// # Errors
-/// [`Refusal::Motion`] for a motion that does not move `p` or whose path does not fit within
-/// the tolerance on [`MOST`] points.
+/// [`Refusal::Motion`] for a motion that moves `p` nowhere further than `tolerance` or whose path
+/// does not fit within it on [`MOST`] pieces.
 pub fn path(moves: &Moves, p: V, tolerance: f64) -> Result<(Curve, f64), Refusal> {
     let moves = moves.checked()?;
-    if norm(sub(moves.at(p, 1.0), p)) <= tolerance && norm(sub(moves.at(p, 0.5), p)) <= tolerance {
+    let (first, _) = moves.at_with_velocity(p, 0.0);
+    let mut knots = vec![0.0; 4];
+    let mut points = vec![first];
+    let mut last = first;
+    let mut worst = 0.0f64;
+    #[allow(clippy::cast_precision_loss)] // a small count
+    let mut todo: Vec<[f64; 2]> = (0..FIRST)
+        .rev()
+        .map(|k| [k as f64 / FIRST as f64, (k + 1) as f64 / FIRST as f64])
+        .collect();
+    while let Some([a, b]) = todo.pop() {
+        let h = b - a;
+        let [_, _, _, fourth] = moves.derivatives(p, 0.0, a, b);
+        let off = fourth * h * h * h * h / 384.0;
+        // not `off > tolerance`: a bound that is not a number is not within it
+        let fits = off <= tolerance;
+        if !fits {
+            if points.len() + 2 * todo.len() > 2 * MOST {
+                return Err(Refusal::Motion);
+            }
+            let m = 0.5 * (a + b);
+            todo.push([m, b]);
+            todo.push([a, m]);
+            continue;
+        }
+        worst = worst.max(off);
+        let ((qa, va), (qb, vb)) = (moves.at_with_velocity(p, a), moves.at_with_velocity(p, b));
+        // the point two pieces meet at is the mean of those either side, not a control point
+        points.push(add(qa, mul(va, h / 3.0)));
+        points.push(sub(qb, mul(vb, h / 3.0)));
+        knots.extend([b, b]);
+        last = qb;
+    }
+    points.push(last);
+    knots.extend([1.0, 1.0]);
+    // the curve lies among its control points
+    if points.iter().all(|q| norm(sub(*q, first)) <= tolerance) {
         return Err(Refusal::Motion);
     }
-    let mut n = FIRST;
-    while n <= MOST {
-        #[allow(clippy::cast_precision_loss)] // counts far below 2^52
-        let at = |k: f64| moves.at(p, k / n as f64);
-        #[allow(clippy::cast_precision_loss)]
-        let pts: Vec<V> = (0..=n).map(|k| at(k as f64)).collect();
-        let (knots, ctrl) = fit(&pts).ok_or(Refusal::Motion)?;
-        let params = parameters(&pts).ok_or(Refusal::Motion)?;
-        let mut worst = 0.0f64;
-        for k in 0..n {
-            let span = [
-                *params.get(k).ok_or(Refusal::Motion)?,
-                *params.get(k + 1).ok_or(Refusal::Motion)?,
-            ];
-            for f in [0.25, 0.5, 0.75] {
-                #[allow(clippy::cast_precision_loss)]
-                let q = at(k as f64 + f);
-                let e = nearest_on_span(&knots, &ctrl, span, q).ok_or(Refusal::Motion)?;
-                worst = worst.max(e);
-            }
-        }
-        if worst <= tolerance {
-            return Ok((
-                Curve::Spline {
-                    knots,
-                    points: ctrl,
-                },
-                worst,
-            ));
-        }
-        n = n.saturating_mul(2);
-    }
-    Err(Refusal::Motion)
+    Ok((Curve::Spline { knots, points }, worst))
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::math::det;
+
+    /// The bounds over a stretch hold at every instant of it for points anywhere within the
+    /// radius: the first four derivatives by differences of the points' places, for a slide, a
+    /// screw and two turns done together.
+    #[test]
+    fn the_bounds_hold_over_the_stretch() {
+        let moves = Moves {
+            steps: vec![
+                Motion::Turn {
+                    point: [1.0, 2.0, 0.0],
+                    axis: [0.0, 0.0, 1.0],
+                    angle: -9.0,
+                },
+                Motion::Slide {
+                    by: [3.0, -1.0, 2.0],
+                },
+                Motion::Screw {
+                    point: [0.0, -4.0, 1.0],
+                    axis: [0.0, 1.0, 0.0],
+                    angle: 5.0,
+                    rise: 2.0,
+                },
+                Motion::Turn {
+                    point: [-3.0, 0.0, 0.0],
+                    axis: [0.6, 0.0, 0.8],
+                    angle: 4.0,
+                },
+            ],
+        }
+        .checked()
+        .unwrap();
+        let p = [0.5, 1.0, -1.0];
+        for radius in [0.0, 1.5] {
+            for (t0, t1) in [(0.0, 1.0), (0.2, 0.3), (0.7, 0.701)] {
+                let of = moves.bounds(p, radius, t0, t1);
+                let ds = moves.derivatives(p, radius, t0, t1);
+                assert_eq!([of.speed, of.acceleration], [ds[0], ds[1]]);
+                let mut most = [0.0f64; 4];
+                for k in 0..=40 {
+                    let t = t0 + (t1 - t0) * f64::from(k) / 40.0;
+                    for a in 0..12 {
+                        let a = f64::from(a) * 0.55;
+                        let d = [det::cos(a) * 0.6, det::sin(a), det::cos(a) * 0.8];
+                        let q = add(p, mul(d, radius));
+                        let h = 1e-3;
+                        // central differences at five places, each good to some h² of itself
+                        let x = |j: i32| moves.at(q, t + h * f64::from(j));
+                        let sum = |w: [f64; 5]| {
+                            (-2..=2)
+                                .zip(w)
+                                .fold([0.0; 3], |s, (j, w)| add(s, mul(x(j), w)))
+                        };
+                        for (m, (w, by)) in most.iter_mut().zip([
+                            ([0.0, -0.5, 0.0, 0.5, 0.0], h),
+                            ([0.0, 1.0, -2.0, 1.0, 0.0], h * h),
+                            ([-0.5, 1.0, 0.0, -1.0, 0.5], h * h * h),
+                            ([1.0, -4.0, 6.0, -4.0, 1.0], h * h * h * h),
+                        ]) {
+                            *m = m.max(norm(sum(w)) / by);
+                        }
+                    }
+                }
+                for (m, d) in most.iter().zip(ds) {
+                    assert!(*m <= d * (1.0 + 1e-3), "{most:?} {ds:?}");
+                }
+                assert!((of.turn - 18.0).abs() <= 1e-12);
+            }
+        }
+    }
+
+    /// A point turned 128 whole turns, 0.2 from the axis, while slid 25 along it or
+    /// square to it: a tight curl.
+    /// Every 1/128 of the motion it is back on a straight line, which a path judged by points
+    /// at even fractions once took for the whole of it. At every instant the fit is within its
+    /// tolerance of the point.
+    #[test]
+    fn a_tight_curl_is_not_taken_for_a_line() {
+        for by in [[0.0, 0.0, 25.0], [25.0, 0.0, 0.0]] {
+            let moves = Moves {
+                steps: vec![
+                    Motion::Turn {
+                        point: [0.0; 3],
+                        axis: [0.0, 0.0, 1.0],
+                        angle: 256.0 * core::f64::consts::PI,
+                    },
+                    Motion::Slide { by },
+                ],
+            };
+            let (curve, error) = path(&moves, [0.2, 0.0, 0.0], 1e-6).unwrap();
+            assert!(error <= 1e-6, "{error}");
+            let Curve::Spline { knots, points } = &curve else {
+                panic!("a spline");
+            };
+            for k in 0..=20_011 {
+                let t = f64::from(k) / 20_011.0;
+                let q = super::super::traced::spline_at(knots, points, t).unwrap();
+                let off = norm(sub(q, moves.at([0.2, 0.0, 0.0], t)));
+                assert!(off <= error + 1e-12, "{t}: {off} {error}");
+            }
+        }
+    }
+
+    /// Two whole turns bring a point back to where it was at the start, the middle and the end:
+    /// it is moved all the same. One on the axis is not.
+    #[test]
+    fn two_whole_turns_move_a_point_off_the_axis_only() {
+        let moves = Moves {
+            steps: vec![Motion::Turn {
+                point: [0.0; 3],
+                axis: [0.0, 0.0, 1.0],
+                angle: 4.0 * core::f64::consts::PI,
+            }],
+        };
+        assert!(path(&moves, [3.0, 0.0, 0.0], 1e-7).is_ok());
+        assert_eq!(
+            path(&moves, [0.0, 0.0, 2.0], 1e-7).err(),
+            Some(Refusal::Motion)
+        );
+    }
 
     /// A point turned half a turn about z while slid 25 along x (brep-bench
     /// swept/ball-turned-while-slid's centre): a curtate trochoid, fitted within its tolerance,
@@ -848,10 +1133,10 @@ pub(crate) mod tests {
         );
     }
 
-    /// Unchecked moves with an axis of length 2: `at` takes the axis at unit length, as `back`
-    /// and `at_with_velocity` do, so `back` undoes `at` and they agree with the checked moves.
+    /// Unchecked moves with an axis of length 2: `at` takes the axis at unit length, as
+    /// `at_with_velocity` does, so the two agree, and with the checked moves.
     #[test]
-    fn at_and_back_are_inverses_on_unchecked_moves() {
+    fn unchecked_moves_go_where_checked_ones_do() {
         let moves = Moves {
             steps: vec![
                 Motion::Turn {
@@ -875,7 +1160,6 @@ pub(crate) mod tests {
         for t in [0.0, 0.3, 0.5, 0.9, 1.0] {
             let q = moves.at(p, t);
             assert!(norm(sub(q, checked.at(p, t))) <= 1e-12, "{t}");
-            assert!(norm(sub(moves.back(q, t), p)) <= 1e-12, "{t}");
             let (qv, _) = moves.at_with_velocity(p, t);
             assert!(norm(sub(qv, q)) <= 1e-12, "{t}");
         }
@@ -952,7 +1236,7 @@ pub(crate) mod tests {
     /// Four quarter arcs of a circle of `radius` from the origin, x their first tangent, after a
     /// line of 2 and before one of `run`: degree 2, its knots by length.
     pub(crate) fn line_loop_line(radius: f64, run: f64) -> (Vec<f64>, Vec<[f64; 4]>) {
-        let w = crate::math::det::sqrt(0.5);
+        let w = det::sqrt(0.5);
         let line = |a: f64, b: f64| [[0.5 * (a + b), 0.0, 0.0, 1.0], [b, 0.0, 0.0, 1.0]];
         let mut points = vec![[-2.0, 0.0, 0.0, 1.0]];
         points.extend(line(-2.0, 0.0));
@@ -980,6 +1264,71 @@ pub(crate) mod tests {
         (knots, points)
     }
 
+    /// A frame's bounds hold over any stretch of its intervals, for points anywhere within the
+    /// radius: the speed as given, the acceleration by differences of it. Along lines, arcs
+    /// (one a thousandth of the path long) and a cubic with uneven weights; and over a short
+    /// stretch they are close to what is there, not just over it.
+    #[test]
+    fn a_frame_s_bounds_hold_over_the_stretch() {
+        let mut frames: Vec<Framed> = [(0.05, 400.0), (3.0, 2.0)]
+            .iter()
+            .map(|&(radius, run)| {
+                let (knots, points) = line_loop_line(radius, run);
+                Framed::new(2, &knots, &points, [0.0, 0.0, 1.0]).unwrap()
+            })
+            .collect();
+        frames.push(
+            Framed::new(
+                3,
+                &[0.0, 0.0, 0.0, 0.0, 0.3, 1.0, 1.0, 1.0, 1.0],
+                &[
+                    [100.0, 0.0, 5.0, 1.0],
+                    [103.0, 4.0, 5.0, 0.4],
+                    [108.0, 5.0, 5.0, 2.5],
+                    [111.0, -2.0, 5.0, 0.7],
+                    [118.0, 1.0, 5.0, 1.5],
+                ],
+                [0.0, 0.0, 1.0],
+            )
+            .unwrap(),
+        );
+        for f in &frames {
+            let grid = f.intervals().unwrap();
+            let p = add(f.start, [0.4, -0.7, 0.0]);
+            for w in grid.windows(2) {
+                for (from, part) in [(0.0, 1.0), (0.25, 0.5), (0.4, 0.01)] {
+                    let t0 = w[0] + (w[1] - w[0]) * from;
+                    let t1 = t0 + (w[1] - w[0]) * part;
+                    for radius in [0.0, 0.3] {
+                        let of = f.bounds(p, radius, t0, t1);
+                        let mut most = [0.0f64; 2];
+                        for k in 1..20 {
+                            let t = t0 + (t1 - t0) * f64::from(k) / 20.0;
+                            let h = 1e-3 * (t1 - t0);
+                            for a in 0..6 {
+                                let a = f64::from(a) * 1.1;
+                                let q = add(p, [radius * det::cos(a), radius * det::sin(a), 0.0]);
+                                let v = |t: f64| f.at_with_velocity(q, t).1;
+                                most[0] = most[0].max(norm(v(t)));
+                                let change = norm(sub(v(t + h), v(t - h))) / (2.0 * h);
+                                most[1] = most[1].max(change);
+                            }
+                        }
+                        assert!(most[0] <= of.speed * (1.0 + 1e-6), "{most:?} {of:?}");
+                        let rounding = 1e-9 * of.speed / (t1 - t0);
+                        assert!(
+                            most[1] <= of.acceleration * (1.0 + 1e-3) + rounding,
+                            "{most:?} {of:?}"
+                        );
+                        if part < 0.1 && radius == 0.0 {
+                            assert!(of.speed <= 1.1 * most[0], "{most:?} {of:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// Between two of a frame's intervals its tangent turns through at most 15°, however short
     /// the stretch it turns in: here a whole turn in a 13 000th of the path, between two of
     /// 1024 even samples, which saw no turn at all. Each quarter arc needs six.
@@ -997,7 +1346,7 @@ pub(crate) mod tests {
                 let end = w[1] - 1e-9 * (w[1] - w[0]);
                 let (a, b) = (f.frame(w[0]).unwrap().1, f.frame(end).unwrap().1);
                 let (a, b) = (unit(a).unwrap(), unit(b).unwrap());
-                let turned = crate::math::det::asin(dot(cross(a, b), f.up));
+                let turned = det::asin(dot(cross(a, b), f.up));
                 assert!(turned.abs() <= TURN_PER_INTERVAL + 1e-9, "{turned}");
                 assert!(dot(a, b) > 0.9);
                 whole += turned;
