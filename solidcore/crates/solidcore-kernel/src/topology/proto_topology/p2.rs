@@ -2838,7 +2838,8 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
     /// proto vertices, whichever way its curve turns between them. Two short lines that join
     /// the same two proto vertices may stand at an obtuse angle, and their tangents then say
     /// the opposite of their ends. `None` where the ends do not tell: a proto edge from a
-    /// proto vertex back to itself, or ends that are not each nearer another of the two.
+    /// proto vertex back to itself, or ends that are not each nearer another of the two, or
+    /// farther from it than the capture distance, within which points share a proto vertex.
     ///
     /// # Errors
     ///
@@ -2871,11 +2872,14 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         let (curve, ivl) = (curve_of(brep, d.xsect_curve_3d())?, d.xsect_interval());
         let first = curve.evaluate_point(k, ivl.min())?;
         let last = curve.evaluate_point(k, ivl.max())?;
-        let nearer_start = |p: Point3| p.distance(start) < p.distance(end);
-        let nearer_end = |p: Point3| p.distance(end) < p.distance(start);
-        Ok(if nearer_start(first) && nearer_end(last) {
+        let reach = self.capture_distance();
+        let at = |p: Point3, own: Point3, other: Point3| {
+            let d = p.distance(own);
+            d < p.distance(other) && d <= reach
+        };
+        Ok(if at(first, start, end) && at(last, end, start) {
             Some(false)
-        } else if nearer_end(first) && nearer_start(last) {
+        } else if at(first, end, start) && at(last, start, end) {
             Some(true)
         } else {
             None
