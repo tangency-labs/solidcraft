@@ -1038,6 +1038,85 @@ fn a_rib_on_a_slanted_wall_saved_by_0_63_0_says_it_came_out_differently() {
     assert!(volume(&mut opened) - saved > 1.0, "{} then {saved}", volume(&mut opened));
 }
 
+/// This original design was saved by 0.69.0, whose rib used cylinder mesh chords.
+/// At each z in [-4,4] the new material runs from y=-10+sqrt(25-z²) to y=3,
+/// for one mm along x. Its volume is 104 - (12 + 25 asin(4/5)); the cylinder
+/// contributes 4 pi 5². Check the rebuilt design even if opening retained its saved shape.
+#[test]
+fn a_rib_on_a_cylinder_saved_by_0_69_0_rebuilds_from_exact_faces() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/rib-cylinder-0.69.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let saved = volume(&mut opened);
+    let said = opened.settle_recheck(true).join(" ");
+    if said.contains("Cylinder came out differently") {
+        assert!((volume(&mut opened) - saved).abs() < 1e-6, "kept as saved");
+        run(&mut opened, "edit.undo", json!({}));
+    } else {
+        assert!(said.is_empty(), "{said}");
+    }
+    let want = 100.0 * std::f64::consts::PI + 92.0 - 25.0 * 0.8_f64.det_asin();
+    assert!((volume(&mut opened) - want).abs() < 1e-5, "{} versus {want}", volume(&mut opened));
+}
+
+/// STL walls remain triangle-defined: x spans 0..20, the wall enters at -4
+/// and leaves at -6 along the growth axis. A unit curve has four in-plane
+/// intervals, giving overlap 2*(1/4)=0.5; normal growth overlaps t/2=1.
+/// An unrelated STL must also leave exact-body probing available.
+#[test]
+fn ribs_and_webs_build_beside_and_onto_imported_mesh_bodies() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-rib-mesh-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for command in ["solid.rib", "solid.web"] {
+        for normal in [false, true] {
+            for onto_mesh in [false, true] {
+                let stl = dir.join(format!("wall-{normal}-{onto_mesh}.stl"));
+                let mut source = Session::default();
+                let x = if onto_mesh { 0 } else { 100 };
+                let corner = if normal { json!([x, -5, -6]) } else { json!([x, -6, -5]) };
+                let size = if normal { [20, 10, 2] } else { [20, 2, 10] };
+                run(&mut source, "solid.box", json!({"corner":corner,"length":size[0],"width":size[1],"height":size[2]}));
+                run(&mut source, "file.export", json!({"path":stl}));
+                let mut s = Session::default();
+                run(&mut s, "file.insert_mesh", json!({"path":stl}));
+                run(&mut s, "component.activate", json!({"component":"root"}));
+                let x = if onto_mesh { 100 } else { 0 };
+                let corner = if normal { json!([x, -5, -6]) } else { json!([x, -6, -5]) };
+                run(&mut s, "solid.box", json!({"corner":corner,"length":20,"width":size[1],"height":size[2],"body_name":"Exact"}));
+                run(&mut s, "sketch.create", json!({"plane":"XY","name":"RibSketch"}));
+                run(&mut s, "sketch.line", json!({"points":[[9.5,0],[10.5,0]],"ids":["l1"]}));
+                run(&mut s, "sketch.finish", json!({}));
+                run(
+                    &mut s,
+                    command,
+                    json!({"sketch":"RibSketch","curves":["l1"],"thickness":2,"direction":if normal { "normal" } else { "in_plane" }}),
+                );
+                assert!(s.model.state().bodies.iter().any(|b| b.body.is_mesh()));
+                let state = s.model.state();
+                let rib = state
+                    .bodies
+                    .iter()
+                    .find(|b| {
+                        !b.body.is_mesh() && b.body.exact_bounds().is_ok_and(|bb| if normal { bb.max.z.abs() < 1e-8 } else { bb.max.y.abs() < 1e-8 })
+                    })
+                    .expect("the rib built");
+                let bb = rib.body.exact_bounds().unwrap();
+                let end = if normal { bb.min.z } else { bb.min.y };
+                // A join onto the exact wall includes its full depth. A mesh wall is kept
+                // separately, so the new exact rib's bound shows main's overlap directly.
+                let want = if !onto_mesh {
+                    -6.0
+                } else if normal {
+                    -5.0
+                } else {
+                    -4.5
+                };
+                assert!((end - want).abs() < 1e-7, "normal={normal}, mesh={onto_mesh}: {bb:?}");
+            }
+        }
+    }
+}
+
 /// An Emboss on a picked face keeps the name of the face's body, and a design file refuses a
 /// name with a control character there. Body names took one (`Lid<TAB>Top`), so the design saved
 /// with the emboss was refused ("this design would not open again"). A body name with a control

@@ -2,6 +2,11 @@
 //! surfaces rather than a tessellation; the exact box; how far an edge lies from a face's surface;
 //! where a point lies against a body.
 
+use std::borrow::Borrow;
+use std::sync::Arc;
+
+use solidcore_ops::BodyQueries;
+
 use crate::{Brep, Result, core};
 
 /// The accuracy [`Brep::mass_properties`] and [`Brep::area`] use unless told otherwise: the
@@ -41,6 +46,38 @@ pub enum PointClass {
     Inside,
     /// Within the body's tolerance of a face, an edge or a vertex.
     OnBoundary,
+}
+
+/// Points classified against one body one after another ([`Brep::classify_point`]), where each may
+/// depend on the last answer: the copy of the body and the search structures a classification
+/// builds are made for the first point and kept for the rest, as [`Brep::classify_points`] shares
+/// them among points known up front.
+#[derive(Debug)]
+pub struct PointQueries {
+    brep: Arc<Brep>,
+    queries: BodyQueries<Held>,
+}
+
+/// A handle that keeps the body its queries are of.
+#[derive(Debug)]
+struct Held(Arc<Brep>);
+
+impl Borrow<core::Body> for Held {
+    fn borrow(&self) -> &core::Body {
+        self.0.core()
+    }
+}
+
+impl PointQueries {
+    /// The queries of `brep`; nothing is made until the first point.
+    pub fn new(brep: Arc<Brep>) -> PointQueries {
+        PointQueries { queries: BodyQueries::new(Held(Arc::clone(&brep))), brep }
+    }
+
+    /// [`Brep::classify_point`] of the body.
+    pub fn classify_point(&mut self, p: [f64; 3]) -> Result<PointClass> {
+        core::classify_next(&mut self.queries, self.brep.core(), p)
+    }
 }
 
 impl Brep {

@@ -7,7 +7,8 @@
 use cad_values::Vec3;
 use solidcore_record::brep::{Brep, Surface};
 
-use crate::Backend;
+use crate::body_values::PointClass;
+use crate::{Backend, KernelError};
 
 /// One stretch of an edge on a body's outline ([`Queries::query_outline_stretches`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -83,6 +84,24 @@ pub struct FaceHit {
     pub point: [f64; 3],
     /// The distance from the ray's origin to the point, along the ray.
     pub distance: f64,
+}
+
+/// One body asked many questions in a row, where each may depend on the last answer: where rays
+/// meet its faces and where points lie (the router's `Body::queries`). Each answer is the one the
+/// body's own call gives; a kernel keeps what a question sets up for the next. A question that
+/// fails leaves the others as they were.
+pub trait BodyQueries {
+    /// Every point where the ray from `origin` along `direction` meets a face, nearest first.
+    ///
+    /// # Errors
+    /// Those of the router's `Body::face_hits_by_ray`.
+    fn face_hits_by_ray(&mut self, origin: [f64; 3], direction: [f64; 3]) -> Result<Vec<FaceHit>, KernelError>;
+
+    /// Where `point` lies against the body.
+    ///
+    /// # Errors
+    /// Those of the router's `Body::classify_point`.
+    fn classify_point(&mut self, point: Vec3) -> Result<PointClass, KernelError>;
 }
 
 /// What a wall between two faces may be (the router's `Body::offset_walls`).

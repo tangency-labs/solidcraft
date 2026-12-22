@@ -276,7 +276,7 @@ pub struct Outward {
 /// ([`crate::session::set_fixes`], [`crate::session::set_thread_fixes`]), so they can differ
 /// between two operations; a proof made under other settings is not taken.
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct Settings {
+pub(crate) struct Settings {
     tolerances: solidcore::kernel::Tolerances,
     fixes: solidcore::kernel::UpstreamFixes,
     /// The context's stored model size estimate, size ratio and zone tolerance, by their bits.
@@ -284,7 +284,7 @@ struct Settings {
 }
 
 impl Settings {
-    fn of(k: &Kernel) -> Settings {
+    pub(crate) fn of(k: &Kernel) -> Settings {
         Settings {
             tolerances: k.tolerances,
             fixes: k.fixes,
@@ -2531,6 +2531,208 @@ mod tests {
         assert!(
             wrote_again.is_empty(),
             "rays meeting a face wrote again: {wrote_again:#?}"
+        );
+    }
+
+    /// `b` with every UV trim curve dropped: the solves of its rays and points make them.
+    fn without_trims(mut b: Brep) -> Brep {
+        let uses: Vec<_> = b.edgeuses().ids().collect();
+        for eu in uses {
+            b.edgeuse_mut(eu).unwrap().uv_trim_curve = None;
+        }
+        b
+    }
+
+    /// The body's B-rep, its caches left out, as a copy of it holds it.
+    fn written_out(body: &Body) -> String {
+        let copy = body.lock().clone_standing_for_self().unwrap();
+        format!("{:?}", copy.snapshot().unwrap())
+    }
+
+    /// A copy of the body as it stands, with nothing kept beside it.
+    fn as_it_stands(body: &Body) -> Body {
+        Body::new(body.lock().clone_standing_for_self().unwrap())
+    }
+
+    /// Hits to the bit: each one's face, point and distance.
+    type HitBits = Vec<(usize, [u64; 3], u64)>;
+
+    /// The hits of a ray by the kernel's one-ray query, which keeps nothing from any other ray,
+    /// in the order [`Body::face_hits_by_ray`] gives them.
+    fn hits_of_one_ray(body: &Body, o: [f64; 3], d: [f64; 3]) -> HitBits {
+        use solidcore::query::brep::{face_hits, Ray};
+        let v = |a: [f64; 3]| Vec3::new(a[0], a[1], a[2]);
+        let ray = Ray::new(v(o), v(d)).unwrap();
+        let order = body.own_order();
+        let mut hits: Vec<_> = with_body("one ray", body, |k, b| face_hits(k, b, ray))
+            .unwrap()
+            .into_iter()
+            .map(|h| {
+                let face = order.faces.iter().position(|&f| f == h.face).unwrap();
+                (face, [h.point.x, h.point.y, h.point.z], h.distance)
+            })
+            .collect();
+        hits.sort_by(|p, q| p.2.total_cmp(&q.2).then(p.0.cmp(&q.0)));
+        hits.into_iter()
+            .map(|(face, point, distance)| (face, point.map(f64::to_bits), distance.to_bits()))
+            .collect()
+    }
+
+    fn hit_bits(hits: &[crate::measure::FaceHit]) -> HitBits {
+        hits.iter()
+            .map(|h| (h.face, h.point.map(f64::to_bits), h.distance.to_bits()))
+            .collect()
+    }
+
+    /// Rays and points asked of one body in turn through [`BodyQueries`] answer, to the bit, as
+    /// each does alone of a copy of the body as it stands with nothing kept, and leave the same
+    /// B-rep: on a box, a cylinder and a plate with three blind holes, and on the plate without
+    /// its UV trims, which the rays then make. A refused question between two others changes
+    /// neither. The distances and classes are the shapes' own: the plate is 60 x 20 x 8 with
+    /// holes of radius 2 at x = 6, 14 and 22 down to z = 3.
+    #[test]
+    fn queries_of_one_body_answer_as_each_alone_to_the_bit() {
+        use crate::{BodyQueries, PointClass, PointClass::*};
+        type Asked = (
+            Vec<([f64; 3], [f64; 3], Vec<f64>)>,
+            Vec<([f64; 3], PointClass)>,
+        );
+        let mut k = Kernel::default();
+        let (down, along) = ([0.0, 0.0, -1.0], [1.0, 0.0, 0.0]);
+        let plate_asked: Asked = (
+            vec![
+                ([6.0, 10.0, 20.0], down, vec![17.0, 20.0]),
+                ([10.0, 10.0, 20.0], down, vec![12.0, 20.0]),
+                (
+                    [-5.0, 10.0, 6.0],
+                    along,
+                    vec![5.0, 9.0, 13.0, 17.0, 21.0, 25.0, 29.0, 65.0],
+                ),
+                ([10.0, 10.0, 6.0], along, vec![2.0, 6.0, 10.0, 14.0, 50.0]),
+                ([30.0, 50.0, 20.0], down, vec![]),
+            ],
+            vec![
+                ([6.0, 10.0, 5.0], Outside),
+                ([6.0, 10.0, 1.0], Inside),
+                ([6.0, 10.0, 3.0], OnBoundary),
+                ([10.0, 10.0, 5.0], Inside),
+                ([8.0, 10.0, 5.0], OnBoundary),
+            ],
+        );
+        let plate = holed_plate(&mut k, 3);
+        let bodies: Vec<(&str, Brep, Asked)> = vec![
+            (
+                "box",
+                primitives::create_box(&mut k, Vec3::ZERO, 10.0, 10.0, 10.0).unwrap(),
+                (
+                    vec![
+                        ([3.0, 4.0, 20.0], down, vec![10.0, 20.0]),
+                        ([5.0, 5.0, 5.0], along, vec![5.0]),
+                        ([10.0, 4.0, 20.0], down, vec![10.0, 10.0, 20.0, 20.0]),
+                        ([50.0, 50.0, 20.0], down, vec![]),
+                    ],
+                    vec![
+                        ([3.0, 4.0, 5.0], Inside),
+                        ([3.0, 4.0, 10.0], OnBoundary),
+                        ([3.0, 4.0, 11.0], Outside),
+                    ],
+                ),
+            ),
+            (
+                "cylinder",
+                primitives::create_cylinder(&mut k, Vec3::ZERO, 5.0, 10.0).unwrap(),
+                (
+                    vec![
+                        ([-20.0, 3.0, 4.0], along, vec![16.0, 24.0]),
+                        ([-20.0, 0.0, 4.0], along, vec![15.0, 25.0]),
+                        ([1.0, 2.0, 20.0], down, vec![10.0, 20.0]),
+                        ([9.0, 9.0, 20.0], down, vec![]),
+                    ],
+                    vec![
+                        ([1.0, 2.0, 5.0], Inside),
+                        ([3.0, 4.0, 5.0], OnBoundary),
+                        ([4.0, 4.0, 5.0], Outside),
+                    ],
+                ),
+            ),
+            (
+                "plate",
+                plate.clone_standing_for_self().unwrap(),
+                plate_asked.clone(),
+            ),
+            ("plate without trims", without_trims(plate), plate_asked),
+        ];
+        for (name, brep, (rays, points)) in bodies {
+            let body = Body::new(brep);
+            let order = body.own_order();
+            let mut queries = BodyQueries::new(&body);
+            for pass in 0..2 {
+                for (i, (o, d, distances)) in rays.iter().enumerate() {
+                    let at = format!("{name}, pass {pass}, ray {i}");
+                    let alone = as_it_stands(&body);
+                    let hits = queries.face_hits_by_ray(&order, *o, *d).unwrap();
+                    assert_eq!(hit_bits(&hits), hits_of_one_ray(&alone, *o, *d), "{at}");
+                    assert_eq!(written_out(&body), written_out(&alone), "{at}: the body");
+                    assert_eq!(hits.len(), distances.len(), "{at}: {hits:?}");
+                    for (hit, want) in hits.iter().zip(distances) {
+                        assert!((hit.distance - want).abs() < 1e-6, "{at}: {hits:?}");
+                    }
+                    // refused, between two that are answered
+                    assert_eq!(
+                        queries.face_hits_by_ray(&order, *o, [0.0; 3]),
+                        Err(Error::Argument)
+                    );
+                    assert_eq!(
+                        queries.classify_point([f64::NAN, 0.0, 0.0]),
+                        Err(Error::Argument)
+                    );
+                    for (p, want) in points.iter().cycle().skip(i).take(2) {
+                        let class = queries.classify_point(*p);
+                        assert_eq!(class, as_it_stands(&body).classify_point(*p), "{at}, {p:?}");
+                        assert_eq!(class, Ok(*want), "{at}, {p:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// A question cancelled part way leaves the body as it was, and the questions after it answer
+    /// as if it had not been asked: at doubling numbers of the kernel's checks for a cancel, on a
+    /// plate without its UV trims, which the ray makes.
+    #[test]
+    fn queries_of_one_body_go_on_as_before_after_a_cancelled_one() {
+        use crate::cancel::{within, CancelToken};
+        use crate::{BodyQueries, PointClass};
+        let mut k = Kernel::default();
+        let plate = without_trims(holed_plate(&mut k, 1));
+        let (o, d) = ([-5.0, 10.0, 6.0], [1.0, 0.0, 0.0]);
+        let p = [6.0, 10.0, 1.0];
+        let (mut rays, mut points) = (0, 0);
+        for polls in (0..=14).map(|n| 1_u64 << n) {
+            let body = Body::new(plate.clone_standing_for_self().unwrap());
+            let order = body.own_order();
+            let before = written_out(&body);
+            let mut queries = BodyQueries::new(&body);
+            let stopped = within(&CancelToken::after_polls(polls), || {
+                queries.face_hits_by_ray(&order, o, d)
+            });
+            if stopped == Err(Error::Cancelled) {
+                rays += 1;
+                assert_eq!(written_out(&body), before, "{polls} checks: the body");
+            }
+            let alone = as_it_stands(&body);
+            let hits = queries.face_hits_by_ray(&order, o, d).unwrap();
+            assert_eq!(hit_bits(&hits), hits_of_one_ray(&alone, o, d), "{polls}");
+            assert_eq!(written_out(&body), written_out(&alone), "{polls}: after");
+            let stopped = within(&CancelToken::after_polls(polls), || {
+                queries.classify_point(p)
+            });
+            points += usize::from(stopped == Err(Error::Cancelled));
+            assert_eq!(queries.classify_point(p), Ok(PointClass::Inside), "{polls}");
+        }
+        assert!(
+            rays > 0 && points > 0,
+            "{rays} rays, {points} points cancelled"
         );
     }
 

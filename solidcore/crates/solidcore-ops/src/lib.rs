@@ -282,6 +282,7 @@ pub use measure::point_displacement;
 pub use measure::point_distance;
 pub use measure::points_meet;
 pub use measure::unit_direction;
+pub use measure::BodyQueries;
 pub use measure::ClassifiedPoint;
 pub use measure::Distance;
 pub use measure::EdgeCurve;

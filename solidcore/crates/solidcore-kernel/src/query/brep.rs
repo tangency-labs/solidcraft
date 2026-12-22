@@ -117,9 +117,7 @@ use crate::geom::extent3d::Extent3d;
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
 use crate::geom::object::ObjectRef;
 use crate::geom::tol::{brep_zone_tol_3d, SmallTopoType};
-use crate::intersect::api_intersectors::{
-    intersect_curve_face_keeping, CurveHits, CURVE_TOLERANCE,
-};
+use crate::intersect::api_intersectors::{intersect_curve_face_on, CurveHits, CURVE_TOLERANCE};
 use crate::intersect::point_class::{PointClassType, PointClassification};
 use crate::intersect::topology_solver::p1::TopologySolver;
 use crate::intersect::topology_solver::p2::TopologySolveOptions;
@@ -1130,6 +1128,22 @@ pub fn face_hits_kept(
     ray: Ray,
     kept: &mut KeptRays,
 ) -> Result<Vec<FaceHit>> {
+    face_hits_lent(k, &mut BrepEdit::new(b), ray, kept)
+}
+
+/// [`face_hits_kept`] of a lent B-rep: the UV trim curves the solves make are written through
+/// [`BrepEdit::edit`], so under [`Brep::with_rollback_on_write`] a ray that makes none copies
+/// nothing.
+///
+/// # Errors
+///
+/// [`face_hits`]'.
+pub fn face_hits_lent(
+    k: &Kernel,
+    b: &mut BrepEdit<'_>,
+    ray: Ray,
+    kept: &mut KeptRays,
+) -> Result<Vec<FaceHit>> {
     let faces = bp1::faces(b, None)?;
     let body = b.value_identity();
     if kept.body.as_ref() != Some(&body) || kept.faces != faces {
@@ -1142,7 +1156,8 @@ pub fn face_hits_kept(
     let (corners, tolerance) = if let Some(frame) = kept.frame {
         frame
     } else {
-        let corners = calculate_bounding_box(k, &mut *b, BoundingBoxOptions::default())?.corners();
+        // (the loose box writes nothing)
+        let corners = calculate_bounding_box(k, &**b, BoundingBoxOptions::default())?.corners();
         let frame = (corners, brep_zone_tol_3d(k, b, SmallTopoType::NormalSize));
         kept.frame = Some(frame);
         frame
@@ -1193,14 +1208,19 @@ pub fn face_hits_kept(
         // each solve passed over where the segment is clear of a cylinder by its tolerance
         let within = !segment_clear_of_cylinder(b, f, ray.origin, far_end, tolerance)?;
         let plain = !segment_clear_of_cylinder(b, f, ray.origin, far_end, CURVE_TOLERANCE)?;
-        // the face's trimmed cache, made by the first solve for the second
-        let mut caches = FaceCaches::new();
-        let found = if within {
-            let first = intersect_curve_face_keeping(k, &segment, b, f, tolerance, &mut caches);
-            solved(first)?
-        } else {
-            None
+        // the face's trimmed cache, the costly part of a solve on a blend, is made by the first
+        // solve of the face and kept for its others, this ray's and the next's
+        let query = kept.query.get_or_insert_with(|| BrepQuery::of_brep(b));
+        let mut solve = |tolerance: f64| {
+            solved(
+                query
+                    .face_caches()
+                    .with_services(k, b.reborrow(), |services| {
+                        intersect_curve_face_on(k, &segment, services, f, tolerance)
+                    }),
+            )
         };
+        let found = if within { solve(tolerance)? } else { None };
         if let Some(found) = found {
             for curve in &found.curves {
                 let interval = curve.natural_interval();
@@ -1219,10 +1239,7 @@ pub fn face_hits_kept(
         // the 0.001 solve finds the shallow crossings the zone-tolerance one misses; its
         // points off the body fail the boundary check below
         if plain {
-            // (on the cache the first made of the face, the costly part of a solve on a blend)
-            let second =
-                intersect_curve_face_keeping(k, &segment, b, f, CURVE_TOLERANCE, &mut caches);
-            if let Some(found) = solved(second)? {
+            if let Some(found) = solve(CURVE_TOLERANCE)? {
                 points.extend(found.points.into_iter().map(|p| (f, p, false)));
             }
         }
@@ -1251,7 +1268,7 @@ pub fn face_hits_kept(
         let entity = query.entity_at(k, b, end, tolerance)?;
         let seam_or_pole = match entity {
             Some(EntityRef::Edge(e)) => edge::face_on_both_sides(b, e, f)?,
-            Some(EntityRef::Vertex(v)) => vertex::is_on_pole(k, b, v)?,
+            Some(EntityRef::Vertex(v)) => vertex::is_on_pole(k, b.edit()?, v)?,
             _ => false,
         };
         let crossing = if seam_or_pole {
@@ -1309,7 +1326,7 @@ pub fn face_hits_kept(
 /// A cancellation.
 fn face_class(
     k: &Kernel,
-    b: &mut Brep,
+    b: &mut BrepEdit<'_>,
     f: FaceId,
     point: Point3,
     tolerance: f64,
@@ -1335,8 +1352,14 @@ fn face_class(
         src_zone_tol_3d: source,
         ..Default::default()
     };
-    let classified = qf1::probe(crate::query::face::p2::point_classify(
-        k, b, f, uv, &mut pc, options,
+    let classified = qf1::probe(crate::query::face::p2::point_classify_live(
+        k,
+        b.reborrow(),
+        f,
+        uv,
+        &mut pc,
+        options,
+        None,
     ))?;
     Ok(classified.map(|()| pc.point_class()))
 }
@@ -1886,19 +1909,12 @@ impl<'a> BrepQuery<'a> {
     fn entity_at(
         &self,
         k: &Kernel,
-        b: &mut Brep,
+        b: &mut BrepEdit<'_>,
         point: Point3,
         tolerance: f64,
     ) -> Result<Option<EntityRef>> {
         let cache = self.cache(k, b)?;
-        self.entity_at_in(
-            k,
-            &mut BrepEdit::new(b),
-            cache,
-            &self.face_caches,
-            point,
-            tolerance,
-        )
+        self.entity_at_in(k, b, cache, &self.face_caches, point, tolerance)
     }
 
     /// [`Self::entity_at`] walking `cache` and `faces` ([`Self::first_face_hit_in`]'s).
@@ -2296,8 +2312,17 @@ impl Target<'_> {
 /// every point through it: the copy and the cache are made once.
 #[derive(Debug)]
 pub struct BrepClassifier<'a, 'b> {
-    query: BrepQuery<'a>,
     source: &'b Brep,
+    made: ClassifierState<'a>,
+}
+
+/// What a [`BrepClassifier`] made of its B-rep, without the borrow of it
+/// ([`BrepClassifier::into_state`]): the private copy and the caches. For a caller that
+/// lets go of the B-rep between classifications and takes them up again
+/// ([`BrepClassifier::resume`]).
+#[derive(Debug)]
+pub struct ClassifierState<'a> {
+    query: BrepQuery<'a>,
     copy: Option<Brep>,
 }
 
@@ -2314,11 +2339,8 @@ impl<'b> BrepClassifier<'static, 'b> {
     /// ([`BrepQuery::of_brep_with_id`]).
     #[must_use]
     pub fn of_brep_with_id(brep_id: BrepId, brep: &'b Brep) -> Self {
-        Self {
-            query: BrepQuery::of_brep_with_id(brep_id, brep),
-            source: brep,
-            copy: None,
-        }
+        let query = BrepQuery::of_brep_with_id(brep_id, brep);
+        Self::resume(brep, ClassifierState { query, copy: None })
     }
 }
 
@@ -2327,23 +2349,42 @@ impl<'a, 'b> BrepClassifier<'a, 'b> {
     #[must_use]
     pub const fn new(brep: &'b Brep, identity: BrepIdentity<'a>) -> Self {
         Self {
-            query: BrepQuery::new(identity),
             source: brep,
-            copy: None,
+            made: ClassifierState {
+                query: BrepQuery::new(identity),
+                copy: None,
+            },
         }
+    }
+
+    /// The classifier of `brep` that made `state`, going on from where it was. `brep` must be
+    /// the B-rep that classifier was of, unchanged since ([`Brep::write_stamps`]), and the
+    /// kernel's settings the same.
+    #[must_use]
+    pub const fn resume(brep: &'b Brep, state: ClassifierState<'a>) -> Self {
+        Self {
+            source: brep,
+            made: state,
+        }
+    }
+
+    /// What the classifier has made, to [`resume`](Self::resume) it with.
+    #[must_use]
+    pub fn into_state(self) -> ClassifierState<'a> {
+        self.made
     }
 
     /// The B-rep the classifications run on (the private copy once made; its regions
     /// are the caller's).
     #[must_use]
     pub fn brep(&self) -> &Brep {
-        self.copy.as_ref().unwrap_or(self.source)
+        self.made.copy.as_ref().unwrap_or(self.source)
     }
 
     /// Whether a classification has copied the B-rep.
     #[must_use]
     pub const fn has_copied(&self) -> bool {
-        self.copy.is_some()
+        self.made.copy.is_some()
     }
 
     /// [`BrepQuery::point_3d_classify`] on the B-rep, copied when a face boundary solve
@@ -2361,9 +2402,9 @@ impl<'a, 'b> BrepClassifier<'a, 'b> {
     ) -> Result<PointClassification<EntityRef>> {
         let target = Target::Shared {
             source: self.source,
-            copy: &mut self.copy,
+            copy: &mut self.made.copy,
         };
-        self.query.classify(
+        self.made.query.classify(
             k,
             target,
             point,
@@ -3123,13 +3164,15 @@ mod tests {
                         (Point3::new(a, c, 10.0), Vec3::new(1.0, 1.0, 0.5)),
                     ] {
                         for hit in face_hits(&k, &mut b, Ray::new(o, d).unwrap()).unwrap() {
-                            let faces =
-                                match query.entity_at(&k, &mut b, hit.point, tolerance).unwrap() {
-                                    Some(EntityRef::Face(f)) => vec![f],
-                                    Some(EntityRef::Edge(e)) => edge::faces(&b, e, None).unwrap(),
-                                    Some(EntityRef::Vertex(v)) => vertex::faces(&b, v).unwrap(),
-                                    other => panic!("{hit:?} from {o:?} along {d:?}: {other:?}"),
-                                };
+                            let faces = match query
+                                .entity_at(&k, &mut BrepEdit::new(&mut b), hit.point, tolerance)
+                                .unwrap()
+                            {
+                                Some(EntityRef::Face(f)) => vec![f],
+                                Some(EntityRef::Edge(e)) => edge::faces(&b, e, None).unwrap(),
+                                Some(EntityRef::Vertex(v)) => vertex::faces(&b, v).unwrap(),
+                                other => panic!("{hit:?} from {o:?} along {d:?}: {other:?}"),
+                            };
                             assert!(
                                 faces.contains(&hit.face),
                                 "{hit:?} from {o:?} along {d:?}: {faces:?}"

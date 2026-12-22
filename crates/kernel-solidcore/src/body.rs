@@ -4,6 +4,7 @@ use solidcore_record::Vec3;
 use solidcore_record::brep::{self, Brep, Curve, Loop, Shell, Surface};
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::{Aabb3, Mesh};
+use solidcraft_kernel_api::BodyQueries as _;
 
 use crate::form_cell::FormCell;
 use crate::history::BodyHistory;
@@ -1017,6 +1018,92 @@ fn point_class(c: solidcraft_smlib::PointClass) -> PointClass {
         solidcraft_smlib::PointClass::Inside => PointClass::Inside,
         solidcraft_smlib::PointClass::Outside => PointClass::Outside,
         solidcraft_smlib::PointClass::OnBoundary => PointClass::OnBoundary,
+    }
+}
+
+/// Refuses a point to classify with a coordinate that is not finite.
+fn finite_point(p: Vec3) -> Result<()> {
+    if p.x.is_finite() && p.y.is_finite() && p.z.is_finite() {
+        return Ok(());
+    }
+    Err(KernelError::Invalid(format!("point classification: the point {p} is not finite")))
+}
+
+/// The body behind [`Body::queries`]. [`Body::face_hits_by_ray`] and [`Body::classify_point`] are
+/// this for one question; what a call sets up of the kernel's forms of the body (its search
+/// structures, its faces' caches, the classifier) is kept for the next.
+#[derive(Debug)]
+struct QueriesOf<'a> {
+    body: &'a Body,
+    /// The form the rays are cast at, held so that the caches it keeps last as long as this.
+    rays: Option<OpsForm>,
+    points: Option<solidcraft_smlib::PointQueries>,
+}
+
+impl<'a> QueriesOf<'a> {
+    fn new(body: &'a Body) -> QueriesOf<'a> {
+        QueriesOf { body, rays: None, points: None }
+    }
+}
+
+impl solidcraft_kernel_api::BodyQueries for QueriesOf<'_> {
+    fn face_hits_by_ray(&mut self, origin: [f64; 3], direction: [f64; 3]) -> Result<Vec<solidcraft_kernel_api::FaceHit>> {
+        let body = self.body;
+        if body.held_body().is_some() {
+            let finite = origin.iter().chain(&direction).all(|v| v.is_finite());
+            if !finite || direction.iter().all(|v| *v == 0.0) {
+                return Err(KernelError::Invalid("faces along a ray: the ray is not a finite point and direction".into()));
+            }
+        }
+        if let Some(hits) = body.held_answer(|h| h.ray(origin, direction)) {
+            // Nearest first, finite only, as solidcore's answer is.
+            let mut hits: Vec<_> = hits
+                .map_err(KernelError::from)?
+                .into_iter()
+                .filter(|h| h.distance.is_finite() && h.point.iter().all(|v| v.is_finite()))
+                .map(|h| {
+                    let face = body
+                        .held_face_index(h.face)
+                        .ok_or_else(|| KernelError::Invalid(format!("a ray met face {}, which the body does not have", h.face)))?;
+                    Ok(solidcraft_kernel_api::FaceHit { face, ..h })
+                })
+                .collect::<Result<_>>()?;
+            hits.sort_by(|a, b| a.distance.total_cmp(&b.distance));
+            return Ok(hits);
+        }
+        let form = match &mut self.rays {
+            Some(form) => form,
+            none => none.insert(body.exact_form("faces along a ray")?),
+        };
+        let (body, order) = &**form;
+        let hits = body.face_hits_by_ray(order, origin, direction).map_err(|e| ops_failure("faces along a ray", e))?;
+        Ok(hits.into_iter().map(|h| solidcraft_kernel_api::FaceHit { face: h.face, point: h.point, distance: h.distance }).collect())
+    }
+
+    fn classify_point(&mut self, p: Vec3) -> Result<PointClass> {
+        let body = self.body;
+        if body.mesh.is_some() {
+            return body.classify_point(p);
+        }
+        let _span = solidcraft_profile::span("kernel", "classify_point");
+        finite_point(p)?;
+        if let Some(class) = body.held_answer(|h| h.classify([p.x, p.y, p.z])) {
+            return Ok(match class? {
+                solidcraft_kernel_api::ClassifiedPoint::Inside => PointClass::Inside,
+                solidcraft_kernel_api::ClassifiedPoint::Outside => PointClass::Outside,
+                solidcraft_kernel_api::ClassifiedPoint::On { .. } => PointClass::OnBoundary,
+            });
+        }
+        // Its kernel's side of the point, with no face named, before its record is made.
+        if let Some(class) = body.held_answer(|h| h.point_class([p.x, p.y, p.z])) {
+            return class.map_err(KernelError::from);
+        }
+        let points = match &mut self.points {
+            Some(points) => points,
+            none => none.insert(solidcraft_smlib::PointQueries::new(body.smlib()?)),
+        };
+        let class = points.classify_point([p.x, p.y, p.z]).map_err(|e| crate::smlib_error("SMLib point classification", e))?;
+        Ok(point_class(class))
     }
 }
 
@@ -4649,38 +4736,24 @@ impl Body {
     /// within the record's tolerance of a triangle, else inside when rays from the point cross
     /// it an odd number of times.
     pub fn classify_point(&self, p: Vec3) -> Result<PointClass> {
+        let Some(m) = &self.mesh else {
+            return QueriesOf::new(self).classify_point(p);
+        };
         let _span = solidcraft_profile::span("kernel", "classify_point");
-        if !(p.x.is_finite() && p.y.is_finite() && p.z.is_finite()) {
-            return Err(KernelError::Invalid(format!("point classification: the point {p} is not finite")));
-        }
-        if let Some(m) = &self.mesh {
-            let mesh = m.to_mesh();
-            let near = mesh
-                .triangles
-                .iter()
-                .filter_map(|t| mesh.tri(t))
-                .any(|[a, b, c]| solidcraft_geom::compare::closest_on_triangle(p, a, b, c).dist(p) <= self.record.tolerance);
-            return Ok(if near {
-                PointClass::OnBoundary
-            } else if mesh.contains(p) {
-                PointClass::Inside
-            } else {
-                PointClass::Outside
-            });
-        }
-        if let Some(class) = self.held_answer(|h| h.classify([p.x, p.y, p.z])) {
-            return Ok(match class? {
-                solidcraft_kernel_api::ClassifiedPoint::Inside => PointClass::Inside,
-                solidcraft_kernel_api::ClassifiedPoint::Outside => PointClass::Outside,
-                solidcraft_kernel_api::ClassifiedPoint::On { .. } => PointClass::OnBoundary,
-            });
-        }
-        // Its kernel's side of the point, with no face named, before its record is made.
-        if let Some(class) = self.held_answer(|h| h.point_class([p.x, p.y, p.z])) {
-            return class.map_err(KernelError::from);
-        }
-        let class = self.smlib()?.classify_point([p.x, p.y, p.z]).map_err(|e| crate::smlib_error("SMLib point classification", e))?;
-        Ok(point_class(class))
+        finite_point(p)?;
+        let mesh = m.to_mesh();
+        let near = mesh
+            .triangles
+            .iter()
+            .filter_map(|t| mesh.tri(t))
+            .any(|[a, b, c]| solidcraft_geom::compare::closest_on_triangle(p, a, b, c).dist(p) <= self.record.tolerance);
+        Ok(if near {
+            PointClass::OnBoundary
+        } else if mesh.contains(p) {
+            PointClass::Inside
+        } else {
+            PointClass::Outside
+        })
     }
 
     /// Areas of a planar face's boundary loops and whether each bounds an opening.
@@ -5270,32 +5343,13 @@ impl Body {
     /// [`KernelError::Invalid`] for a coordinate that is not finite or a direction of no length;
     /// [`KernelError::Failed`] for a mesh body and the kernel's failure.
     pub fn face_hits_by_ray(&self, origin: [f64; 3], direction: [f64; 3]) -> Result<Vec<solidcraft_kernel_api::FaceHit>> {
-        if self.held_body().is_some() {
-            let finite = origin.iter().chain(&direction).all(|v| v.is_finite());
-            if !finite || direction.iter().all(|v| *v == 0.0) {
-                return Err(KernelError::Invalid("faces along a ray: the ray is not a finite point and direction".into()));
-            }
-        }
-        if let Some(hits) = self.held_answer(|h| h.ray(origin, direction)) {
-            // Nearest first, finite only, as solidcore's answer is.
-            let mut hits: Vec<_> = hits
-                .map_err(KernelError::from)?
-                .into_iter()
-                .filter(|h| h.distance.is_finite() && h.point.iter().all(|v| v.is_finite()))
-                .map(|h| {
-                    let face = self
-                        .held_face_index(h.face)
-                        .ok_or_else(|| KernelError::Invalid(format!("a ray met face {}, which the body does not have", h.face)))?;
-                    Ok(solidcraft_kernel_api::FaceHit { face, ..h })
-                })
-                .collect::<Result<_>>()?;
-            hits.sort_by(|a, b| a.distance.total_cmp(&b.distance));
-            return Ok(hits);
-        }
-        let form = self.exact_form("faces along a ray")?;
-        let (body, order) = &*form;
-        let hits = body.face_hits_by_ray(order, origin, direction).map_err(|e| ops_failure("faces along a ray", e))?;
-        Ok(hits.into_iter().map(|h| solidcraft_kernel_api::FaceHit { face: h.face, point: h.point, distance: h.distance }).collect())
+        QueriesOf::new(self).face_hits_by_ray(origin, direction)
+    }
+
+    /// Many rays and points asked of this body in a row, each as [`Body::face_hits_by_ray`] and
+    /// [`Body::classify_point`] answer it.
+    pub fn queries(&self) -> Box<dyn solidcraft_kernel_api::BodyQueries + '_> {
+        Box::new(QueriesOf::new(self))
     }
 
     /// The faces among `among` flush with face `face`: one plane, their outward sides the same way

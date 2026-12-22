@@ -4632,6 +4632,9 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // Saved ribs predating an end that follows a slanted wall (#31260) rebuild once, so a
         // design that comes out differently says so.
         "rib-end-fill-31260".hash(&mut h);
+        // Exact body bounds, containment, and face rays replace display-mesh probes in both
+        // growth directions (including webs). Rebuild cached tools made with mesh crossings.
+        "rib-exact-body-probes".hash(&mut h);
     }
     if matches!(&f.kind, FeatureKind::Dogbone { edges, .. } if !edges.is_empty()) {
         // Saved dogbones on picked edges predating #32693 could sit on an edge beside the one

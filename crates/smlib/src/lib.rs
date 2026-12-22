@@ -30,6 +30,7 @@ pub use check::CheckReport;
 pub use measure::MEASURE_ACCURACY;
 pub use measure::MassProperties;
 pub use measure::PointClass;
+pub use measure::PointQueries;
 pub use ops::Blend;
 pub use ops::BooleanOp;
 pub use ops::ChamferCorner;

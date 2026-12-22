@@ -96,9 +96,63 @@ impl RayFrame {
     }
 }
 
+/// Successive nearest crossings, including the first beyond `limit`. Advance by `tol`
+/// after each hit so the same surface is not returned again. `maximum` bounds work for
+/// hostile or open triangle soups. The caller supplies its existing nearest-hit index.
+pub fn crossing_distances(
+    origin: cad_values::Vec3,
+    direction: cad_values::Vec3,
+    limit: f64,
+    tol: f64,
+    maximum: usize,
+    nearest: impl Fn(cad_values::Vec3, cad_values::Vec3) -> Option<f64>,
+) -> Vec<f64> {
+    let mut out = Vec::new();
+    let mut from = 0.0;
+    for _ in 0..maximum.min(4096) {
+        let Some(distance) = nearest(origin + direction * from, direction) else {
+            break;
+        };
+        from += distance;
+        out.push(from);
+        if !(from <= limit) {
+            break;
+        }
+        from += tol;
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::RayFrame;
+
+    #[test]
+    fn indexed_crossings_keep_the_first_beyond_the_limit_and_bound_work() {
+        // Planes at x=1 and x=3: after advancing from the first by tolerance,
+        // the next nearest distance is 2-tolerance, so its global distance is 3.
+        let nearest = |o: cad_values::Vec3, _: cad_values::Vec3| {
+            [1.0, 3.0].into_iter().find(|x| *x > o.x).map(|x| x - o.x)
+        };
+        let hits = super::crossing_distances(
+            cad_values::Vec3::ZERO,
+            cad_values::Vec3::X,
+            2.0,
+            1e-7,
+            4096,
+            nearest,
+        );
+        assert_eq!(hits, vec![1.0, 3.0]);
+        let hits = super::crossing_distances(
+            cad_values::Vec3::ZERO,
+            cad_values::Vec3::X,
+            4.0,
+            1e-7,
+            1,
+            nearest,
+        );
+        assert_eq!(hits, vec![1.0]);
+    }
 
     #[test]
     fn a_ray_down_z_hits_the_triangle_under_it_at_its_height_and_misses_beside_it() {
