@@ -29,7 +29,8 @@ pub(super) struct Fields {
     operation: usize,
     component_name: String,
     projection_direction: usize,
-    projection_controls: bool,
+    /// Align points acts on control points (Flatten, Straighten, Pull).
+    pub(super) projection_controls: bool,
 }
 impl Default for Fields {
     fn default() -> Self {
@@ -88,31 +89,47 @@ fn array(app: &SolveApp, values: &[String; 3], kind: Kind) -> Option<[f64; 3]> {
 }
 pub(super) fn load(app: &mut SolveApp) {
     let Some(form) = app.session.forms_prototype.as_ref() else { return };
-    if let Some(solidcraft_engine::doc::FeatureKind::Form { tolerance, operation, .. }) =
+    if let Some(solidcraft_engine::doc::FeatureKind::Form { tolerance, .. }) =
         form.editing_feature.and_then(|id| app.session.doc.feature(id)).map(|feature| &feature.kind)
     {
         app.forms_prototype.controls.tolerance = tolerance.as_str().to_owned();
-        app.forms_prototype.controls.operation = match operation {
-            solidcraft_engine::doc::Operation::NewBody => 0,
-            solidcraft_engine::doc::Operation::Join => 1,
-            solidcraft_engine::doc::Operation::Cut => 2,
-            solidcraft_engine::doc::Operation::Intersect => 3,
-        };
     }
-    // A Form that started a component opens on New Component, with its name.
+    // A Form that started a component opens with its name.
     let doc = &app.session.doc;
-    if let Some(component) = form.editing_feature.and_then(|id| doc.component_started_by(id)) {
-        app.forms_prototype.controls.operation = NEW_COMPONENT;
-        if let Some(component) = doc.components.iter().find(|c| c.id == component) {
-            app.forms_prototype.controls.component_name.clone_from(&component.name);
-        }
+    if let Some(component) = form.editing_feature.and_then(|id| doc.component_started_by(id))
+        && let Some(component) = doc.components.iter().find(|c| c.id == component)
+    {
+        app.forms_prototype.controls.component_name.clone_from(&component.name);
     }
-    let fields = &mut app.forms_prototype.controls;
     if let Some(tolerance) = &form.finish_options.tolerance {
-        fields.tolerance.clone_from(tolerance);
+        app.forms_prototype.controls.tolerance.clone_from(tolerance);
     }
-    if let Some(operation) = form.finish_options.operation.as_deref().and_then(|name| OPERATIONS.iter().position(|&value| value == name)) {
-        fields.operation = operation;
+    load_operation(app);
+}
+/// The operation Finish uses: the staged one, else the saved Form's. Undo and Redo of Make
+/// Independent Form change the staged one.
+pub(super) fn load_operation(app: &mut SolveApp) {
+    let Some(form) = app.session.forms_prototype.as_ref() else { return };
+    let doc = &app.session.doc;
+    let staged = form.finish_options.operation.as_deref().and_then(|name| OPERATIONS.iter().position(|&value| value == name));
+    let saved = || {
+        let id = form.editing_feature?;
+        // A Form that started a component opens on New Component.
+        if doc.component_started_by(id).is_some() {
+            return Some(NEW_COMPONENT);
+        }
+        match &doc.feature(id)?.kind {
+            solidcraft_engine::doc::FeatureKind::Form { operation, .. } => Some(match operation {
+                solidcraft_engine::doc::Operation::NewBody => 0,
+                solidcraft_engine::doc::Operation::Join => 1,
+                solidcraft_engine::doc::Operation::Cut => 2,
+                solidcraft_engine::doc::Operation::Intersect => 3,
+            }),
+            _ => None,
+        }
+    };
+    if let Some(operation) = staged.or_else(saved) {
+        app.forms_prototype.controls.operation = operation;
     }
 }
 pub(super) fn sync(app: &mut SolveApp) {
@@ -187,7 +204,7 @@ pub(super) fn transform_frame(app: &mut SolveApp, ui: &mut egui::Ui) {
         _ => Axis::View,
     };
 }
-/// The choice in the symmetry row that only shows another plane.
+/// The choice in the symmetry row that only shows another plane or a circular symmetry.
 const OTHER_SYMMETRY: usize = 4;
 /// The symmetry row's choice: 0 off, 1 to 3 the Form's own YZ, XZ and XY planes.
 fn symmetry_choice(symmetry: Option<&solidcraft_feature_forms::symmetry::Symmetry>) -> usize {
@@ -195,13 +212,17 @@ fn symmetry_choice(symmetry: Option<&solidcraft_feature_forms::symmetry::Symmetr
 }
 pub(super) fn symmetry(app: &mut SolveApp, ui: &mut egui::Ui) {
     let symmetry = app.session.forms_prototype.as_ref().and_then(|f| f.symmetry.as_ref());
+    let sectors = symmetry.and_then(|s| s.circular).map(|c| c.sectors);
     let current = symmetry_choice(symmetry);
     let mut selected = current;
     let mut labels: Vec<String> = [msg!("forms.prototype.off"), msg!("forms.prototype.yz"), msg!("forms.prototype.xz"), msg!("forms.prototype.xy")]
         .map(|s| app.tr(s).to_owned())
         .into();
     if current == OTHER_SYMMETRY {
-        labels.push(tr!(app, "forms.symmetry.other_plane").to_owned());
+        labels.push(match sectors {
+            Some(sectors) => tr!(app, "forms.circular.current", sectors = &sectors.to_string()),
+            None => tr!(app, "forms.symmetry.other_plane").to_owned(),
+        });
     }
     let label = tr!(app, "forms.prototype.symmetry").to_owned();
     crate::ui_kit::choice_row(ui, &label, "forms_symmetry", &mut selected, &labels.iter().map(String::as_str).collect::<Vec<_>>());
@@ -212,6 +233,11 @@ pub(super) fn symmetry(app: &mut SolveApp, ui: &mut egui::Ui) {
     crate::scenario::publish_handle("forms_make_symmetric", r.rect.center());
     if r.clicked() {
         tool_panel::start(app, tool_panel::Mode::MakeSymmetric);
+    }
+    let r = crate::ui_kit::button(ui, tr!(app, "forms.circular.make_circular_button"), crate::ui_kit::Button::Normal);
+    crate::scenario::publish_handle("forms_make_circular", r.rect.center());
+    if r.clicked() {
+        tool_panel::start(app, tool_panel::Mode::MakeCircular);
     }
     ui.horizontal(|ui| {
         if crate::ui_kit::button(ui, tr!(app, "forms.prototype.pivot"), crate::ui_kit::Button::Normal).clicked() {
@@ -331,6 +357,15 @@ pub(super) fn numeric(app: &mut SolveApp, ui: &mut egui::Ui) {
     }
 }
 pub(super) fn output(app: &mut SolveApp, ui: &mut egui::Ui) {
+    // Edit Face in Form mode makes an Edit Face, not a Form: no fit tolerance or boolean.
+    // Its preview's refusal (a neighbour that can't follow, a lock) shows here before Finish.
+    if app.session.forms_prototype.as_ref().is_some_and(|f| f.edit_face.is_some()) {
+        if let Some(Err(error)) = combine_preview::result(app) {
+            let detail = tr!("forms.prototype.combination_error", error = error);
+            crate::ui_kit::text(ui, &detail, crate::ui_kit::Text::Note("form_combination_error"));
+        }
+        return;
+    }
     let previous = (app.forms_prototype.controls.tolerance.clone(), app.forms_prototype.controls.operation);
     let profile = app.session.forms_prototype.as_ref().is_some_and(|f| f.profile.is_some());
     let tolerance = tr!(app, "forms.prototype.tolerance").to_owned();
@@ -366,11 +401,36 @@ pub(super) fn output(app: &mut SolveApp, ui: &mut egui::Ui) {
     let update = FinishOptions {
         tolerance: (fields.tolerance != previous.0 && self::tolerance(app).is_some()).then(|| fields.tolerance.clone()),
         operation: if !profile && fields.operation != previous.1 { OPERATIONS.get(fields.operation).map(|name| (*name).to_owned()) } else { None },
+        result: None,
     };
     if (update.tolerance.is_some() || update.operation.is_some())
         && let Err(error) = app.session.execute("form.prototype.finish_options", &json!(update))
     {
         app.set_status(error.to_string(), true);
+    }
+}
+/// What Finish makes, Solid or Surface: the Model tab's Create Form starts on Solid, the Surface
+/// tab's on Surface. A Form saved before the choice shows what its cage makes. Shown at the top of
+/// the card, under the selection modes and the insertion switches, so the entry's choice is in view.
+pub(super) fn result(app: &mut SolveApp, ui: &mut egui::Ui) {
+    use solidcraft_engine::doc::forms::FormResult;
+    let closed = source_closed(app);
+    let Some(form) = app.session.forms_prototype.as_ref() else { return };
+    let now = form.result.unwrap_or(if closed == Some(false) { FormResult::Surface } else { FormResult::Solid });
+    let label = tr!(app, "forms.prototype.result").to_owned();
+    let options = [tr!(app, "forms.prototype.result_solid").to_owned(), tr!(app, "forms.prototype.result_surface").to_owned()];
+    let mut choice = usize::from(now == FormResult::Surface);
+    let response = crate::ui_kit::choice_row(ui, &label, "forms_result", &mut choice, &options.iter().map(String::as_str).collect::<Vec<_>>());
+    crate::scenario::publish_handle("forms_result", response.rect.center());
+    let picked = if choice == 1 { FormResult::Surface } else { FormResult::Solid };
+    if picked != now
+        && let Err(error) = app.session.execute("form.prototype.finish_options", &json!({"result": picked.name()}))
+    {
+        app.set_status(error.to_string(), true);
+    }
+    if picked == FormResult::Solid && closed == Some(false) {
+        let note = tr!(app, "forms.prototype.result_needs_closed").to_owned();
+        crate::ui_kit::text(ui, &note, crate::ui_kit::Text::Note("form_result_needs_closed"));
     }
 }
 /// A cap removal rebuilds and validates CAD on the same worker as Finish.
@@ -398,6 +458,8 @@ pub(super) fn topology(app: &mut SolveApp, ui: &mut egui::Ui) {
             ("extrude_faces", "forms.prototype.extrude_faces"),
             ("extrude_edges", "forms.prototype.extrude_edges"),
             ("delete_faces", "forms.prototype.delete_faces"),
+            ("delete_edges", "forms.prototype.delete_edges"),
+            ("delete_points", "forms.prototype.delete_points"),
             ("dissolve", "forms.prototype.dissolve"),
             ("fill_hole", "forms.prototype.fill_hole"),
             ("erase_and_fill", "forms.prototype.erase_and_fill"),
@@ -436,15 +498,21 @@ pub(super) fn topology(app: &mut SolveApp, ui: &mut egui::Ui) {
         }
         let faces: Vec<_> = surface::selected_faces(app).into_iter().collect();
         let edges: Vec<_> = app.forms_prototype.elements.iter().filter_map(|e| if let Element::Edge(v) = e { Some(*v) } else { None }).collect();
-        let vertices: Vec<_> = if matches!(tool, "crease" | "uncrease") && !edges.is_empty() {
+        // Delete Edges and Delete Points are one command; both send the picked edges and points
+        // (not the ends of the picked edges).
+        let deleting = matches!(tool, "delete_edges" | "delete_points");
+        let tool = if deleting { "delete_edges" } else { tool };
+        let vertices: Vec<_> = if deleting {
+            app.forms_prototype.elements.iter().filter_map(|e| if let Element::Vertex(v) = e { Some(*v) } else { None }).collect()
+        } else if matches!(tool, "crease" | "uncrease") && !edges.is_empty() {
             Vec::new()
         } else {
             app.forms_prototype.selected.iter().copied().collect()
         };
         let distance = match tool {
-            "uncrease" => Some(0.0),
+            "extrude_faces" | "extrude_edges" => number(app, &app.forms_prototype.controls.distance, Kind::Length),
             "crease" => number(app, &app.forms_prototype.controls.sharpness, Kind::Unitless),
-            _ => number(app, &app.forms_prototype.controls.distance, Kind::Length),
+            _ => Some(0.0),
         };
         if let Some(distance) = distance {
             if matches!(tool, "extrude_faces" | "extrude_edges") {
@@ -499,19 +567,25 @@ pub(super) fn project(app: &mut SolveApp, ui: &mut egui::Ui) {
     crate::ui_kit::checkbox(ui, &label, &mut app.forms_prototype.controls.projection_controls);
     let mut action = None;
     ui.horizontal(|ui| {
-        let r = crate::ui_kit::button(ui, tr!(app, "forms.prototype.flatten"), crate::ui_kit::Button::Normal);
-        crate::scenario::publish_handle("forms_flatten", r.rect.center());
-        if r.clicked() {
-            action = Some("flatten");
-        }
-        let r = crate::ui_kit::button(ui, tr!(app, "forms.prototype.straighten"), crate::ui_kit::Button::Normal);
-        crate::scenario::publish_handle("forms_straighten", r.rect.center());
-        if r.clicked() {
-            action = Some("straighten");
+        for (label, handle, mode) in [
+            (tr!(app, "forms.prototype.flatten"), "forms_flatten", tool_panel::Mode::Flatten),
+            (tr!(app, "forms.prototype.straighten"), "forms_straighten", tool_panel::Mode::Straighten),
+            (tr!(app, "forms.smooth.smooth"), "forms_smooth", tool_panel::Mode::Smooth),
+        ] {
+            let r = crate::ui_kit::button(ui, label, crate::ui_kit::Button::Normal);
+            crate::scenario::publish_handle(handle, r.rect.center());
+            if r.clicked() {
+                action = Some(mode);
+            }
         }
     });
-    if let Some(tool) = action {
-        tool_panel::start(app, if tool == "flatten" { tool_panel::Mode::Flatten } else { tool_panel::Mode::Straighten });
+    let r = crate::ui_kit::button(ui, tr!(app, "forms.pull.pull_button"), crate::ui_kit::Button::Normal);
+    crate::scenario::publish_handle("forms_pull", r.rect.center());
+    if r.clicked() {
+        action = Some(tool_panel::Mode::Pull);
+    }
+    if let Some(mode) = action {
+        tool_panel::start(app, mode);
     }
 }
 pub(super) fn projection_settings(app: &SolveApp) -> (usize, bool) {
@@ -626,6 +700,32 @@ mod tests {
         app.run("form.prototype.make_symmetric", json!({"plane":{"origin":[5,0,0],"normal":[1,0,0]}})).unwrap();
         assert_eq!(app.session.forms_prototype.as_ref().unwrap().symmetry.as_ref().map(|s| (s.axis, s.origin)), Some((0, 5.0)));
         assert_eq!(choice(&app), OTHER_SYMMETRY);
+        app.run("form.prototype.make_circular", json!({"axis":0,"sectors":2})).unwrap();
+        assert_eq!(choice(&app), OTHER_SYMMETRY);
+    }
+
+    #[test]
+    fn undo_and_redo_of_an_independent_form_show_the_finish_operation_they_bring_back() {
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        app.run("solid.box", json!({"length":10,"width":10,"height":2,"body_name":"Support","operation":"new"})).unwrap();
+        let body = app.session.model.state().bodies[0].body.clone();
+        let top = (0..body.face_count()).find(|&i| body.planar_face(i).is_some_and(|p| p.normal().z > 0.99)).unwrap();
+        app.run("form.prototype.create", json!({"primitive":"box","size":4})).unwrap();
+        app.run("form.prototype.finish_options", json!({"operation":"cut"})).unwrap();
+        let operation = |app: &SolveApp| commit_params(app).unwrap()["operation"].clone();
+        assert_eq!(operation(&app), "cut");
+        app.run("form.surface", json!({"body":"Support","face":top,"segments":[2,2]})).unwrap();
+        app.run("form.prototype.detach_surface", json!({})).unwrap();
+        assert_eq!(operation(&app), "new");
+        for _ in 0..2 {
+            app.run("edit.undo", json!({})).unwrap();
+        }
+        assert_eq!(app.session.forms_prototype.as_ref().unwrap().parameters.kind, "box");
+        assert_eq!(operation(&app), "cut");
+        for _ in 0..2 {
+            app.run("edit.redo", json!({})).unwrap();
+        }
+        assert_eq!(operation(&app), "new");
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -726,6 +826,43 @@ mod tests {
         assert!(app.session.forms_prototype.as_ref().unwrap().cage.edge_creases.is_empty());
     }
 
+    /// The Delete edges button on a picked loop is in the scenario `forms_delete_edges`.
+    #[test]
+    fn delete_points_takes_a_mixed_pick_and_delete_edges_sends_only_the_picked_edge() {
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        app.run("form.prototype.create", json!({"primitive":"box","dimensions":[40,20,20],"segments":[2,1,1],"levels":0})).unwrap();
+        let source = app.session.forms_prototype.as_ref().unwrap().cage.clone();
+        let middle: Vec<_> = (0..source.points.len()).filter(|&v| source.points[v].x == 0.0).collect();
+        let seams: Vec<_> = source.edges().unwrap().into_iter().filter(|e| e.iter().all(|v| middle.contains(v))).collect();
+        let (edges, points) = (Some("forms.prototype.select_edges_for_tool"), Some("forms.prototype.select_points_for_tool"));
+        let reasons = |app: &SolveApp| ["delete_edges", "delete_points"].map(|tool| tool_panel::topology_unavailable(app, tool));
+        assert_eq!(reasons(&app), [edges, points]);
+        // Neither button reads the Distance field.
+        app.forms_prototype.controls.distance.clear();
+        // One picked edge sends that edge only, not its two ends as points: the cage then names the six-sided
+        // face, where the two ends would have been refused for keeping three edges.
+        let ctx = egui::Context::default();
+        app.forms_prototype.elements.insert(Element::Edge(seams[0]));
+        selection::sync(&mut app);
+        assert_eq!(reasons(&app), [None, points]);
+        click_topology(&mut app, &ctx, "delete_edges");
+        let status = format!("{:?}", app.status);
+        assert!(status.contains("6 sides"), "{status}");
+        app.forms_prototype.elements.clear();
+        app.forms_prototype.elements.extend(middle.iter().map(|&v| Element::Vertex(v)));
+        assert_eq!(reasons(&app), [edges, None]);
+        app.forms_prototype.elements.insert(Element::Edge(seams[0]));
+        selection::sync(&mut app);
+        click_topology(&mut app, &ctx, "delete_points");
+        assert!(app.forms_prototype.elements.is_empty() && app.forms_prototype.selected.is_empty());
+        let cage = &app.session.forms_prototype.as_ref().unwrap().cage;
+        assert_eq!((cage.points.len(), cage.faces.len()), (8, 6), "{:?}", app.status);
+        app.run("form.prototype.refine", json!({"faces":[0],"counts":[2,2]})).unwrap();
+        app.forms_prototype.elements.insert(Element::Vertex(0));
+        selection::sync(&mut app);
+        assert_eq!(tool_panel::topology_unavailable(&app, "delete_points"), Some("forms.prototype.base_tool_required"));
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn opening_topology_keeps_the_panel_width_and_the_refined_fill_button_clickable() {
@@ -743,6 +880,8 @@ mod tests {
         app.forms_prototype.elements.insert(Element::Edge(edge));
         selection::sync(&mut app);
         assert!(tool_panel::topology_unavailable(&app, "fill_hole").is_none());
+        // Topology is under the card's More.
+        app.forms_prototype.more_open_by_default = true;
 
         let ctx = egui::Context::default();
         crate::fonts::setup_bundled_fonts(&ctx);
@@ -752,14 +891,22 @@ mod tests {
             let _ = crate::test_support::frame(
                 &ctx,
                 egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(1600.0, 1150.0))),
+                    // Tall enough that the whole Topology section is in view: with Form Extrude's
+                    // button and Smooth's above it, Fill Hole lies near y = 1300, and a click past
+                    // the window's bottom edge finds nothing.
+                    screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(1600.0, 1400.0))),
                     focused: true,
                     events,
                     ..Default::default()
                 },
                 |ui| {
-                    panel::show(app, ui);
-                    viewport = ui.available_rect_before_wrap();
+                    // The Form card's column at the right, as the shell places it; the view is
+                    // what is left of it.
+                    let column = egui::Rect::from_min_max(egui::pos2(1600.0 - 340.0, 0.0), egui::pos2(1600.0, 1150.0));
+                    let mut card = ui.new_child(egui::UiBuilder::new().max_rect(column));
+                    card.set_clip_rect(column);
+                    panel::show(app, &mut card);
+                    viewport = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(column.left(), 1150.0));
                 },
             );
             viewport
@@ -770,9 +917,9 @@ mod tests {
         draw(&mut app, crate::test_support::pointer(header, true));
         draw(&mut app, crate::test_support::pointer(header, false));
         let opened = draw(&mut app, Vec::new());
-        assert!((opened.right() - closed.right()).abs() < 1.0, "opening Topology must keep the allocated panel width");
+        assert!((opened.right() - closed.right()).abs() < 1.0, "opening Topology must keep the card's width");
         let actions: std::collections::BTreeMap<_, _> = crate::scenario::rects("forms_topology_").into_iter().collect();
-        assert_eq!(actions.len(), 15);
+        assert_eq!(actions.len(), 17);
         assert!(actions.values().all(|rect| rect.left() >= opened.right() - 1.0 && rect.right() <= 1600.0));
         let first_row = actions.values().next().unwrap().top();
         assert!(actions.values().any(|rect| (rect.top() - first_row).abs() > 1.0));

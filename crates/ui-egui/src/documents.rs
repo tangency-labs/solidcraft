@@ -156,6 +156,8 @@ fn free_forms_off_window(forms: Vec<solidcraft_kernel::LetGoForm>) {
 /// preference the toolbar tab is still kept (`remember_toolbar_tab`), once the dialog and tool
 /// are gone, so it is a tab they leave behind.
 fn take_work(app: &mut SolveApp, presenting: bool) -> DocWork {
+    // Points of a 3D curve half drawn stay in the design they were clicked in.
+    crate::sketch3d::clear_chain();
     let bom = app.bom.take();
     // Parameters and Design Properties hold no part of a feature still computing, so they follow
     // the preference alone. Without it they close as their close buttons close them: what was
@@ -962,8 +964,10 @@ pub fn switch(app: &mut SolveApp, i: usize) {
     // A network question pending for the old design is about its links; its answer must not act
     // on this one.
     app.network_prompt = None;
+    crate::open_meshing::resume_if_cold(app, false);
     if fit && !app.docs.restore_views {
         app.fit_view();
+        crate::open_meshing::frame_on_finish(app);
     }
     let a = app.docs.active;
     if let Some(s) = app.docs.slots.get_mut(a) {

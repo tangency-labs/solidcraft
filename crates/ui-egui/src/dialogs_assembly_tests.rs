@@ -2025,6 +2025,141 @@ fn edit_joint_names_the_side_of_a_joint_in_error_until_it_is_picked_again() {
     }
 }
 
+/// A side whose alignment face is gone names that alignment, not the component, which is still
+/// found (#32614). Another face for the component leaves the line, as the joint still has the lost
+/// alignment; another alignment, or none, takes it away, and the joint holds again.
+#[test]
+fn edit_joint_names_a_lost_alignment_until_it_is_picked_again_or_cleared() {
+    let mut h = crate::scenario::Harness::new();
+    *h.app = two_boxes();
+    h.app.home.open = false;
+    // Too short for the whole form: the preview's own refusal, last in it, must not scroll the
+    // line out of view.
+    h.call("ui.resize", json!({"width": 1280, "height": 720}));
+    h.app.run("component.activate", json!({"component": "A"})).unwrap();
+    h.app.run("solid.box", json!({"length": 6, "width": 6, "height": 3, "corner": [2, 2, 9], "operation": "join", "name": "Pad"})).unwrap();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    h.app.start("joint.create");
+    let mut d = h.app.dialog.take().unwrap();
+    // The top of A and the bottom of B, then B's side and the side of A's pad as alignments.
+    for p in [Vec3::new(15.0, 15.0, 10.0), Vec3::new(40.0, 10.0, 0.0), Vec3::new(40.0, 20.0, 5.0), Vec3::new(8.0, 5.0, 11.5)] {
+        d.pick(&h.app.session, face_sel(&h.app.session, p).unwrap());
+    }
+    for (id, p) in apply_commands(&h.app, &d).unwrap() {
+        h.app.run(&id, p).unwrap();
+    }
+    let id = h.app.session.doc.assembly.joints[0].id;
+    // The line must be inside the dialog's visible fields, not only drawn: the text is collected
+    // whether or not it is scrolled out of view.
+    let in_view = |when: &str| {
+        let viewport = crate::scenario::rect_of("dialog:body:viewport").expect("the dialog's fields");
+        let line = crate::scenario::rect_of("dialog:joint_error_0").expect("the line");
+        assert!(viewport.contains_rect(line), "{when}: {line:?} out of {viewport:?}");
+    };
+    // Edit Joint open and scrolled to its end when the alignment is lost: the line, above, is
+    // brought into view.
+    h.app.dialog = edit_joint(&h.app, id);
+    h.settle();
+    let viewport = crate::scenario::rect_of("dialog:body:viewport").expect("the dialog's fields");
+    h.call("ui.scroll", json!({"x": viewport.center().x, "y": viewport.center().y, "delta": -100_000}));
+    h.frames(40);
+    assert!(crate::scenario::count_of("dialog:body:scroll_y").is_some_and(|y| y > 0.0), "the form is taller than the dialog");
+    h.app.run("timeline.suppress", json!({"feature": "Pad"})).unwrap();
+    assert!(h.app.session.joint_issues().errors.contains_key(&id), "the lost alignment leaves the joint out");
+    h.settle();
+    h.frames(30);
+    in_view("lost while open and scrolled down");
+    let errors = |h: &crate::scenario::Harness| -> Vec<String> { harness_text(h).into_iter().filter(|t| t.contains(" is in error")).collect() };
+    let names_the_alignment = |shown: Vec<String>, when: &str| {
+        let [line] = shown.as_slice() else { panic!("{when}: one line: {shown:?}") };
+        assert!(line.contains("Pick Alignment") && !line.contains("Component"), "{when}: {line}");
+        in_view(when);
+    };
+    // Open Edit Joint, then change it with `change`, which gets the row A's alignment is in.
+    let open = |h: &mut crate::scenario::Harness, change: &dyn Fn(&Session, &mut Dialog, usize)| {
+        h.app.dialog = None;
+        h.settle();
+        h.app.dialog = edit_joint(&h.app, id);
+        h.settle();
+        names_the_alignment(errors(h), "opened");
+        let mut d = h.app.dialog.take().unwrap();
+        let row = (2..4).find(|row| alignment_side(&d.kind, *row) == Some(0)).unwrap();
+        change(&h.app.session, &mut d, row);
+        h.app.dialog = Some(d);
+        h.settle();
+    };
+    open(&mut h, &|s, d, _| {
+        d.active = 0;
+        d.pick(s, face_sel(s, Vec3::new(0.0, 10.0, 5.0)).unwrap());
+    });
+    names_the_alignment(errors(&h), "another face of A");
+    let fixes: [&dyn Fn(&Session, &mut Dialog, usize); 2] = [&|_, d, row| clear_alignment(&mut d.kind, row), &|s, d, row| {
+        d.active = row;
+        d.pick(s, face_sel(s, Vec3::new(20.0, 10.0, 5.0)).unwrap());
+    }];
+    for (i, fix) in fixes.into_iter().enumerate() {
+        open(&mut h, fix);
+        assert_eq!(errors(&h), [""; 0], "fix {i}");
+        for (id, p) in apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap() {
+            h.app.run(&id, p).unwrap();
+        }
+        assert!(h.app.session.joint_issues().is_empty(), "fix {i}: {:?}", h.app.session.joint_issues());
+        h.app.dialog = None;
+        h.app.run("edit.undo", json!({})).unwrap();
+    }
+}
+
+/// An alignment the joint has can be picked again in its row, also the second one on its own and
+/// when neither part is held: Edit Joint asks for it when it is lost (#32614).
+#[test]
+fn edit_joint_lets_a_saved_alignment_be_picked_again_in_its_row() {
+    for free in [false, true] {
+        let mut app = two_boxes();
+        let (a, b) = (occ(&app, "A"), occ(&app, "B"));
+        if free {
+            app.run("occurrence.ground", json!({"occurrence": a, "grounded": false})).unwrap();
+            app.run("occurrence.ground", json!({"occurrence": b, "grounded": false})).unwrap();
+        }
+        let side = face_sel(&app.session, Vec3::new(20.0, 10.0, 5.0)).unwrap();
+        let alignment = alignment_pick(&app.session, &side, false).unwrap();
+        let joint = json!({"type": "rigid", "a": {"occurrence": a, "face": [10, 10, 10]}, "b": {"occurrence": b, "face": [40, 10, 0]},
+            "a_alignment": alignment});
+        app.run("joint.create", joint).unwrap();
+        app.dialog = edit_joint(&app, app.session.doc.assembly.joints[0].id);
+        update_alignment_order(&mut app);
+        let d = app.dialog.as_ref().unwrap();
+        let row = (2..4).find(|row| alignment_side(&d.kind, *row) == Some(0)).unwrap();
+        assert!(alignment_input_available(d, row), "free {free}: the row of the saved alignment");
+    }
+}
+
+/// A side lost while an offset is half typed is named at once, though the preview waits for the
+/// offset to be finished (#32614).
+#[test]
+fn edit_joint_names_a_side_lost_while_an_offset_is_half_typed() {
+    let mut h = crate::scenario::Harness::new();
+    *h.app = two_boxes();
+    h.app.home.open = false;
+    h.app.run("component.activate", json!({"component": "B"})).unwrap();
+    h.app.run("solid.box", json!({"length": 6, "width": 6, "height": 3, "corner": [32, 2, -2], "operation": "join", "name": "Pad"})).unwrap();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    let (a, b) = (occ(&h.app, "A"), occ(&h.app, "B"));
+    let glue = json!({"type": "rigid", "name": "Glue", "a": {"occurrence": a, "face": [10, 10, 10]}, "b": {"occurrence": b, "face": [35, 5, -2]}});
+    h.app.run("joint.create", glue).unwrap();
+    h.app.dialog = edit_joint(&h.app, h.app.session.doc.assembly.joints[0].id);
+    h.settle();
+    h.step(&json!({"click":{"handle":"dialog:Offset Y"}})).unwrap();
+    h.step(&json!({"key":"A","cmd":true})).unwrap();
+    h.step(&json!({"text":"-"})).unwrap();
+    h.frames(3);
+    assert!(pending_offset(&h.app, &h.ctx));
+    h.app.run("timeline.suppress", json!({"feature": "Pad"})).unwrap();
+    h.frames(3);
+    assert!(pending_offset(&h.app, &h.ctx), "the offset is still half typed");
+    let text = harness_text(&h);
+    assert!(text.iter().any(|t| t.starts_with("Glue is in error. Pick Component 2 again")), "{text:?}");
+}
+
 /// A joint in error over something other than a side (here an offset whose parameter is gone)
 /// gives the solver's reason and asks for no pick (#32614).
 #[test]
@@ -3796,6 +3931,69 @@ fn joint_origin_triads_follow_occurrence_visibility() {
     assert!(origin_drawn(&app.session, "Top of B"));
 }
 
+/// #32080: Edit Feature on a pattern of picked faces whose body is in a component moved since it
+/// was made selects the faces where they are shown, whether the pattern was made in that component
+/// or in the root. Before, the picks of the component's own were placed twice and found no face.
+#[test]
+fn edit_feature_on_a_face_pattern_in_a_moved_component_selects_its_faces() {
+    for active in ["Part", "root"] {
+        let mut s = solidcraft_engine_app::session();
+        s.execute("component.create", &json!({"name":"Part","grounded":false})).unwrap();
+        s.execute("solid.box", &json!({"length":120,"width":120,"height":10,"center":[0,0,5],"body_name":"Plate"})).unwrap();
+        s.execute("sketch.create", &json!({"plane":"XY","offset":10})).unwrap();
+        s.execute("sketch.rectangle.center", &json!({"center":[40,0],"corner":[50,5]})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        s.execute("solid.extrude", &json!({"distance":4,"direction":"reverse","operation":"cut","name":"Pocket"})).unwrap();
+        s.execute("occurrence.move", &json!({"occurrence":"Part:1","translate":[200,0,0]})).unwrap();
+        s.execute("component.activate", &json!({"component":active})).unwrap();
+        let faces = json!([[240, 0, 6], [230, 0, 8], [250, 0, 8], [240, -5, 8], [240, 5, 8]]);
+        let made = s.execute("solid.pattern.rectangular", &json!({"faces":faces,"dir1":[0,1,0],"count1":2,"spacing1":30})).unwrap();
+        let id = made["feature"].as_u64().unwrap();
+        // Moved again since: the faces are 30 further along y.
+        s.execute("occurrence.move", &json!({"occurrence":"Part:1","translate":[0,30,0]})).unwrap();
+        let app = SolveApp::new(s, Services::default());
+        let d = crate::dialogs::for_feature(&app, id, None).unwrap();
+        assert!(d.pattern_uses_faces(), "{active}");
+        let items = &d.inputs[0].items;
+        assert_eq!(items.len(), 5, "{active}: {items:?}");
+        for item in items {
+            let Sel::Face { body, point, .. } = item else { panic!("{active}: {item:?}") };
+            assert_eq!(body, "Plate", "{active}");
+            assert!((point.x - 240.0).abs() < 11.0 && (point.y - 30.0).abs() < 6.0, "{active}: {point:?} is not on the pocket where it is shown");
+        }
+        let commands = apply_commands(&app, &d).unwrap();
+        assert_eq!(commands.last().and_then(|(_, p)| p["params"]["faces"].as_array()).map(Vec::len), Some(5), "{active}: {commands:?}");
+    }
+}
+
+/// The same for a pattern made in a component on the faces of a body outside it: the picks are in
+/// that body's frame, not the component's, so the component moving does not move them.
+#[test]
+fn edit_feature_on_a_face_pattern_made_in_a_moved_component_on_a_root_body_selects_its_faces() {
+    let mut s = solidcraft_engine_app::session();
+    s.execute("solid.box", &json!({"length":120,"width":120,"height":10,"center":[0,0,5],"body_name":"Slab"})).unwrap();
+    s.execute("sketch.create", &json!({"plane":"XY","offset":10})).unwrap();
+    s.execute("sketch.rectangle.center", &json!({"center":[40,0],"corner":[50,5]})).unwrap();
+    s.execute("sketch.finish", &json!({})).unwrap();
+    s.execute("solid.extrude", &json!({"distance":4,"direction":"reverse","operation":"cut","name":"Pocket"})).unwrap();
+    s.execute("component.create", &json!({"name":"Part","grounded":false})).unwrap();
+    s.execute("solid.box", &json!({"length":10,"width":10,"height":10,"corner":[300,0,0],"body_name":"Peg"})).unwrap();
+    s.execute("occurrence.move", &json!({"occurrence":"Part:1","translate":[0,100,0]})).unwrap();
+    let faces = json!([[40, 0, 6], [30, 0, 8], [50, 0, 8], [40, -5, 8], [40, 5, 8]]);
+    let made = s.execute("solid.pattern.rectangular", &json!({"faces":faces,"dir1":[0,1,0],"count1":2,"spacing1":30})).unwrap();
+    let id = made["feature"].as_u64().unwrap();
+    s.execute("occurrence.move", &json!({"occurrence":"Part:1","translate":[0,30,0]})).unwrap();
+    let app = SolveApp::new(s, Services::default());
+    let d = crate::dialogs::for_feature(&app, id, None).unwrap();
+    let items = &d.inputs[0].items;
+    assert_eq!(items.len(), 5, "{items:?}");
+    for item in items {
+        let Sel::Face { body, point, .. } = item else { panic!("{item:?}") };
+        assert_eq!(body, "Slab");
+        assert!((point.x - 40.0).abs() < 11.0 && point.y.abs() < 6.0, "{point:?} is not on the pocket of the root body");
+    }
+}
+
 /// Edit Feature on a moved component: the dialog shows the feature's picks where the
 /// component is (its stored points are in the component's frame).
 #[test]
@@ -3810,6 +4008,42 @@ fn edit_feature_on_a_moved_component_refills_in_the_world() {
     let Some(Sel::Edge { body, point, .. }) = items.first() else { panic!("{items:?}") };
     assert_eq!(body, "Body2");
     assert!(point.dist(Vec3::new(40.0, 0.0, 25.0)) < 1e-6, "{point:?}");
+}
+
+/// A pattern made in one moved component on the faces of a body in another moved component: the
+/// picks are placed by that body's frame, not the pattern's component's and not left as saved, so
+/// with the body's component away from the origin both mistakes find no face.
+#[test]
+fn edit_feature_on_a_face_pattern_on_a_body_in_another_moved_component_selects_its_faces() {
+    let mut s = solidcraft_engine_app::session();
+    s.execute("component.create", &json!({"name":"D","grounded":false})).unwrap();
+    s.execute("solid.box", &json!({"length":120,"width":120,"height":10,"center":[0,0,5],"body_name":"Slab"})).unwrap();
+    s.execute("sketch.create", &json!({"plane":"XY","offset":10})).unwrap();
+    s.execute("sketch.rectangle.center", &json!({"center":[40,0],"corner":[50,5]})).unwrap();
+    s.execute("sketch.finish", &json!({})).unwrap();
+    s.execute("solid.extrude", &json!({"distance":4,"direction":"reverse","operation":"cut","name":"Pocket"})).unwrap();
+    s.execute("component.activate", &json!({"component":"root"})).unwrap();
+    s.execute("component.create", &json!({"name":"Part","grounded":false})).unwrap();
+    s.execute("solid.box", &json!({"length":10,"width":10,"height":10,"corner":[600,0,0],"body_name":"Peg"})).unwrap();
+    s.execute("occurrence.move", &json!({"occurrence":"D:1","translate":[300,0,0]})).unwrap();
+    s.execute("occurrence.move", &json!({"occurrence":"Part:1","translate":[0,100,0]})).unwrap();
+    let faces = json!([[340, 0, 6], [330, 0, 8], [350, 0, 8], [340, -5, 8], [340, 5, 8]]);
+    let made = s.execute("solid.pattern.rectangular", &json!({"faces":faces,"dir1":[0,1,0],"count1":2,"spacing1":30})).unwrap();
+    let id = made["feature"].as_u64().unwrap();
+    // Both components move again: the pocket is at (340, 50) now.
+    s.execute("occurrence.move", &json!({"occurrence":"Part:1","translate":[0,30,0]})).unwrap();
+    s.execute("occurrence.move", &json!({"occurrence":"D:1","translate":[0,50,0]})).unwrap();
+    let app = SolveApp::new(s, Services::default());
+    let d = crate::dialogs::for_feature(&app, id, None).unwrap();
+    let items = &d.inputs[0].items;
+    assert_eq!(items.len(), 5, "{items:?}");
+    for item in items {
+        let Sel::Face { body, point, .. } = item else { panic!("{item:?}") };
+        assert_eq!(body, "Slab");
+        assert!((point.x - 340.0).abs() < 11.0 && (point.y - 50.0).abs() < 6.0, "{point:?} is not on the pocket where it is shown");
+    }
+    let commands = apply_commands(&app, &d).unwrap();
+    assert_eq!(commands.last().and_then(|(_, p)| p["params"]["faces"].as_array()).map(Vec::len), Some(5), "{commands:?}");
 }
 
 /// Edit Feature of a face feature in a moved component shows its faces on the feature's own
@@ -6116,17 +6350,40 @@ fn joint_kind_changes_keep_limits_for_each_type() {
     let mut form = JointForm::new(false, doc);
     let rotary = TYPES.iter().position(|name| *name == "revolute").unwrap();
     let linear = TYPES.iter().position(|name| *name == "slider").unwrap();
-    form.select_kind(rotary);
+    form.select_kind(rotary, doc);
     form.fit_limits(doc);
     form.limits[0] = (true, "25 deg".into(), "64 deg".into());
-    form.select_kind(linear);
+    form.select_kind(linear, doc);
     form.fit_limits(doc);
-    assert_ne!(form.limits[0].1, "25 deg");
+    assert_ne!(form.limits[0].1, "25 deg", "an angle limit is not a length limit");
     form.limits[0] = (true, "7 mm".into(), "45 mm".into());
-    form.select_kind(rotary);
+    form.select_kind(rotary, doc);
     assert_eq!(form.limits[0], (true, "25 deg".into(), "64 deg".into()));
-    form.select_kind(linear);
+    form.select_kind(linear, doc);
     assert_eq!(form.limits[0], (true, "7 mm".into(), "45 mm".into()));
+}
+
+/// Owner, 2026-12-17: changing a tool's mode keeps the value typed. A Cylindrical joint has a
+/// Revolute's angle and a Slider's distance: the limits typed for those stay when the type
+/// changes to Cylindrical; a value of another kind (an angle and a length) never crosses.
+#[test]
+fn joint_kind_changes_keep_the_limits_of_a_value_both_types_have() {
+    let app = two_boxes();
+    let doc = &app.session.doc;
+    let mut form = JointForm::new(false, doc);
+    let at = |name: &str| TYPES.iter().position(|t| *t == name).unwrap();
+    form.select_kind(at("revolute"), doc);
+    form.fit_limits(doc);
+    form.limits[0] = (true, "25 deg".into(), "64 deg".into());
+    form.select_kind(at("cylindrical"), doc);
+    assert_eq!(form.limits[0], (true, "25 deg".into(), "64 deg".into()), "Cylindrical's angle");
+    assert!(!form.limits[1].0, "its distance was never limited");
+    form.select_kind(at("slider"), doc);
+    form.fit_limits(doc);
+    assert!(!form.limits[0].0 && form.limits[0].1 != "25 deg", "no angle on a slider's distance");
+    form.limits[0] = (true, "7 mm".into(), "45 mm".into());
+    form.select_kind(at("cylindrical"), doc);
+    assert_eq!(form.limits, [(true, "25 deg".into(), "64 deg".into()), (true, "7 mm".into(), "45 mm".into())]);
 }
 
 #[test]
@@ -6309,7 +6566,10 @@ fn edit_circular_pattern_about_a_straight_edge_keeps_its_edge_reference() {
             let saved = |app: &SolveApp| {
                 let axis_ref = match &app.session.doc.feature(id).unwrap().kind {
                     solidcraft_engine::doc::FeatureKind::Pattern {
-                        pattern: solidcraft_engine::doc::PatternKind::Circular { axis_ref, .. }, ..
+                        faces: _,
+                        faces_body: _,
+                        pattern: solidcraft_engine::doc::PatternKind::Circular { axis_ref, .. },
+                        ..
                     } => axis_ref.clone(),
                     other => panic!("{other:?}"),
                 };
@@ -6988,6 +7248,9 @@ fn interference_window_unmarks_a_saved_occurrence_pair_and_not_a_session_one() {
     h.settle();
     h.step(&json!({"widget": "Compute"})).unwrap();
     h.settle();
+    // The window lists the body pair, and says Unmark removes the whole occurrence's contact.
+    let scope = "Unmark removes the saved contact Wire:1 · BoardBody, with every pair of bodies under its occurrence";
+    assert!(h.widget(scope).is_some(), "the contact Unmark removes is named");
     h.step(&json!({"widget": "Unmark"})).unwrap();
     h.settle();
     assert!(h.app.session.doc.assembly.intended_contacts.is_empty(), "the occurrence-side contact is removed");
@@ -6997,4 +7260,74 @@ fn interference_window_unmarks_a_saved_occurrence_pair_and_not_a_session_one() {
     h.settle();
     assert!(h.widget("Unmark").is_none(), "nothing saved to unmark");
     assert!(h.widget("Mark intended").is_none(), "it is intended already");
+}
+
+/// #32248 review: a pair both saved and declared for the session keeps its Unmark (the saved
+/// contact is there to remove), and the window says the session declaration keeps it intended
+/// after that. A body pair saved by name has no note about an occurrence.
+#[test]
+fn interference_window_unmarks_a_pair_saved_and_declared_for_the_session() {
+    let mut h = crate::scenario::Harness::new();
+    for (name, corner) in [("One", [0, 0, 0]), ("Two", [5, 0, 0])] {
+        h.app.run("solid.box", json!({"corner": corner, "length": 10, "width": 10, "height": 10, "operation": "new", "body_name": name})).unwrap();
+    }
+    h.app.run("assembly.intended_contact.add", json!({"a": "One", "b": "Two", "reason": "pressed"})).unwrap();
+    h.app.run("inspect.interference", json!({"exclude_pairs": [["One", "Two", "for now"]]})).unwrap();
+    h.app.start("inspect.interference");
+    h.settle();
+    h.step(&json!({"widget": "Compute"})).unwrap();
+    h.settle();
+    let too = "Also declared intended for this session (inspect.interference exclude_pairs): after Unmark it stays intended until the session ends";
+    assert!(h.widget(too).is_some(), "the session declaration is named");
+    assert!(h.widget("Declared intended for this session only (inspect.interference exclude_pairs); not saved in the design").is_none());
+    assert!(h.widget("Unmark").is_some(), "the saved contact can be unmarked");
+    h.step(&json!({"widget": "Unmark"})).unwrap();
+    h.settle();
+    assert!(h.app.session.doc.assembly.intended_contacts.is_empty(), "the saved contact is removed");
+}
+
+/// #32248 review: after Undo takes back a Mark intended, the result the window showed is for a
+/// design that is gone: it is dropped, with its Intended row and Unmark, and Compute runs again.
+#[test]
+fn interference_window_drops_its_result_after_undo() {
+    let mut h = crate::scenario::Harness::new();
+    for name in ["One", "Two"] {
+        h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"operation":"new","body_name":name})).unwrap();
+    }
+    h.app.start("inspect.interference");
+    h.settle();
+    h.step(&json!({"widget": "Compute"})).unwrap();
+    h.settle();
+    h.step(&json!({"click": {"handle": "dialog:Why it is meant"}})).unwrap();
+    h.frames(2);
+    h.step(&json!({"text": "pressed together"})).unwrap();
+    h.settle();
+    h.step(&json!({"widget": "Mark intended"})).unwrap();
+    h.settle();
+    assert!(h.widget("Unmark").is_some(), "marked: the pair can be unmarked");
+    h.app.run("edit.undo", json!({})).unwrap();
+    h.settle();
+    assert!(h.app.session.doc.assembly.intended_contacts.is_empty(), "undo took the mark back");
+    assert!(h.widget("Unmark").is_none(), "no Unmark for a contact the design no longer has");
+    let result = match h.app.dialog.as_ref().map(|d| &d.kind) {
+        Some(Kind::Assembly(Asm::Interference { result, .. })) => result.clone(),
+        _ => None,
+    };
+    assert!(result.is_none(), "the stale result is dropped: {result:?}");
+    assert!(h.widget("Compute").is_some(), "Compute runs the check again");
+}
+
+/// #32248 review: a check with more clashes than the Pair choice offers still offers its
+/// intended pairs, so each can be unmarked.
+#[test]
+fn intended_pairs_stay_in_the_pair_choice_beside_many_clashes() {
+    let overlaps: Vec<Value> = (0..super::MAX_PAIR_CHOICES + 50).map(|i| json!({"a": format!("A{i}"), "b": "B"})).collect();
+    let r =
+        json!({"overlaps": overlaps, "intended": [{"a": "W", "b": "B", "reason": "soldered", "saved": {"a": {"body": "W"}, "b": {"body": "B"}}}]});
+    let pairs = super::listed_pairs(&r);
+    assert_eq!(pairs.iter().filter(|(_, _, l)| matches!(l, super::Listed::Clash)).count(), super::MAX_PAIR_CHOICES);
+    assert!(
+        pairs.iter().any(|(a, b, l)| (a, b) == (&"W".to_string(), &"B".to_string()) && matches!(l, super::Listed::Intended { .. })),
+        "the intended pair is offered"
+    );
 }

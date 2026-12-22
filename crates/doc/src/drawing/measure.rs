@@ -86,9 +86,38 @@ pub fn linear(basis: &Plane, a: Vec3, b: Vec3, direction: LinearDirection, readi
             shown.dot(along).abs()
         }
     };
-    require(value > EPS, "the dimension would read 0: the points line up across the direction it measures")?;
+    require(value > EPS, reads_zero(direction, shown))?;
     Ok(Measured { value, foreshortened: out_of_plane(basis, d) })
 }
+
+/// Why a linear dimension measuring `direction` between points `shown` apart on the view reads 0
+/// (#34609): the direction it measured along, and what to measure instead. The app shows these in
+/// the interface language: each is the English text of a `diagnostic.drawing_dimension_reads_zero_*`
+/// message, so a change here changes that message too.
+pub fn reads_zero(direction: LinearDirection, shown: Vec2) -> &'static str {
+    if shown.len() <= EPS {
+        return READS_ZERO_END_ON;
+    }
+    match direction {
+        LinearDirection::Horizontal => READS_ZERO_HORIZONTAL,
+        LinearDirection::Vertical => READS_ZERO_VERTICAL,
+        LinearDirection::Aligned => READS_ZERO_END_ON,
+        LinearDirection::Along(_) => READS_ZERO_ALONG,
+    }
+}
+
+/// A horizontal dimension between points one above the other on the view.
+pub const READS_ZERO_HORIZONTAL: &str =
+    "a horizontal dimension here would read 0: the points are one above the other in this view. Use a vertical or aligned dimension instead";
+/// A vertical dimension between points side by side on the view.
+pub const READS_ZERO_VERTICAL: &str =
+    "a vertical dimension here would read 0: the points are side by side in this view. Use a horizontal or aligned dimension instead";
+/// A dimension along a given direction between points in line square to it on the view.
+pub const READS_ZERO_ALONG: &str =
+    "a dimension along this direction would read 0: the points line up square to it in this view. Use an aligned dimension instead";
+/// Any dimension between points the view shows as one point: one is behind the other.
+pub const READS_ZERO_END_ON: &str =
+    "the dimension would read 0: one point is behind the other in this view. Pick points that are apart in this view, or measure in another view";
 
 /// What a chain of linear dimensions reads: one member from each point to the next, and the
 /// overall from the first to the last, which the members add up to.
