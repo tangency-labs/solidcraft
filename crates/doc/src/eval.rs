@@ -5280,12 +5280,6 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // face got no tabs, or no holes in the face it bolts to.
         "faces-in-closed-cavity-32517".hash(&mut h);
     }
-    if matches!(f.kind, FeatureKind::FrameMember { .. }) {
-        // Saved frame members rebuild once (#33294): a member cut at both ends is now cut by one
-        // boolean with both corner planes, where it was cut at each end in turn, so a frame that
-        // comes out differently says so.
-        "frame-corner-cuts-one-boolean-33294".hash(&mut h);
-    }
     if matches!(f.kind, FeatureKind::SheetHem { .. }) {
         // Saved hems predating one beside a contour flange's bend stopping where the bend starts
         // (#29606) rebuild once, so a design that comes out differently says so.

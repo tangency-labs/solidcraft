@@ -1078,9 +1078,11 @@ fn cut_members(
     // Precompute each segment's placement planes so independent members can build in parallel.
     let placements: Vec<(Plane, Option<Plane>)> = segments.iter().enumerate().map(|(m, (_, a, _))| (placed(m, *a), unreversed(m, *a))).collect();
     // Member m built out at its cut ends and cut there, from `regions`.
-    // When both ends carry cut planes, combine their half-space boxes first via `behind_planes` so
-    // the member body pays 1 boolean instead of 2, while preserving `corner_start` / `corner_end`
-    // face roles.
+    // When both ends carry cut planes, a member made with `whole_sides` combines their half-space
+    // boxes first via `behind_planes`, so its body pays 1 boolean instead of 2, keeping the
+    // `corner_start` / `corner_end` face roles. A saved member keeps its two cuts: a coped end's
+    // tool is numbered in the kernel's face order, which one boolean changes, and the faces later
+    // features stand on would get other names (#33294).
     let build = |m: usize, regions: &[Region2]| -> Result<Traced> {
         let (((id, a, b), [start, end]), &(plane, unrev)) =
             segments.get(m).zip(ends.get(m)).zip(placements.get(m)).ok_or_else(|| DocError::Invalid(format!("no member {m}")))?;
@@ -1098,7 +1100,8 @@ fn cut_members(
             }
             _ => None,
         };
-        if let (Some(ps), Some(pe)) = (start_plane, end_plane)
+        if faces.whole_sides
+            && let (Some(ps), Some(pe)) = (start_plane, end_plane)
             && let (Some(ps_neg), Some(pe_neg)) = (Plane::from_normal(ps.origin, -ps.normal()), Plane::from_normal(pe.origin, -pe.normal()))
         {
             let combined = {

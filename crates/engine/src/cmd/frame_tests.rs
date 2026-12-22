@@ -13684,11 +13684,11 @@ fn faces_and_volumes(s: &Session) -> Vec<(String, f64, Vec<String>)> {
     out
 }
 
-/// Opens `fixture`, written by the 0.66.0 release CLI, and builds its design again from scratch in
-/// this build: every body has the volume and the face names 0.66.0 saved, and the rebuild beside
+/// Opens `fixture`, written by a release CLI (0.66.0 or 0.69.0), and builds its design again from
+/// scratch in this build: every body has the volume and the face names the release saved, and the rebuild beside
 /// the window says nothing came out differently. The saved and rebuilt bodies, as
 /// [`faces_and_volumes`] gives them.
-fn reopens_as_0_66_0_saved_it(fixture: &str) -> Vec<(String, f64, Vec<String>)> {
+fn reopens_as_the_release_saved_it(fixture: &str) -> Vec<(String, f64, Vec<String>)> {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(fixture);
     let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
     run(&mut opened, "doc.open", json!({ "path": path }));
@@ -13704,18 +13704,29 @@ fn reopens_as_0_66_0_saved_it(fixture: &str) -> Vec<(String, f64, Vec<String>)> 
 }
 
 /// #33294: `frame-mitred-0.66.0.sc`, a Mitre frame of [`tube`] on [`rectangle_frame`]. Each member
-/// is cut at both ends, which 0.66.0 did one end at a time and this build does with one boolean of
-/// both corner planes: the members keep their volumes and their `corner_start` and `corner_end`
-/// faces' names.
+/// is cut at both ends one end at a time, as 0.66.0 did: one boolean of both corner planes is only
+/// for a member made by this build (`section_whole_sides`). The members keep their volumes and
+/// their `corner_start` and `corner_end` faces' names.
 #[test]
 fn a_mitred_frame_saved_by_0_66_0_rebuilds_with_the_faces_it_saved() {
-    let saved = reopens_as_0_66_0_saved_it("frame-mitred-0.66.0.sc");
+    let saved = reopens_as_the_release_saved_it("frame-mitred-0.66.0.sc");
     assert_eq!(saved.len(), 4, "{saved:?}");
     for (name, _, faces) in &saved {
         for role in ["corner_start", "corner_end"] {
             assert!(faces.iter().any(|n| n.contains(role)), "{name}: {role} in {faces:?}");
         }
     }
+}
+
+/// #33294: `frame-coped-auto-0.69.0.sc`, an Auto frame of [`tube`] on [`rectangle_frame`] with
+/// `coped: true` and 16 Mounting Plates, most on the two coped members. Their copes are cut with the
+/// through member as a tool, whose faces are numbered in the kernel's order. A frame saved before
+/// `section_whole_sides` keeps its two corner cuts, so the coped members keep the face names the
+/// plates stand on and every plate builds again.
+#[test]
+fn a_coped_auto_frame_saved_by_0_69_0_keeps_its_plates() {
+    let saved = reopens_as_the_release_saved_it("frame-coped-auto-0.69.0.sc");
+    assert_eq!(saved.len(), 20, "4 members and 16 plates: {saved:?}");
 }
 
 /// #33294: `frame-spline-section-0.66.0.sc`, a member along a 400 mm line whose section is one
@@ -13725,7 +13736,7 @@ fn a_mitred_frame_saved_by_0_66_0_rebuilds_with_the_faces_it_saved() {
 /// member made now has fewer faces.
 #[test]
 fn a_spline_section_frame_saved_by_0_66_0_keeps_a_face_per_segment() {
-    let saved = reopens_as_0_66_0_saved_it("frame-spline-section-0.66.0.sc");
+    let saved = reopens_as_the_release_saved_it("frame-spline-section-0.66.0.sc");
     let [(_, volume, faces)] = saved.as_slice() else { panic!("one member: {saved:?}") };
     let mut s = Session::default();
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Section"}));

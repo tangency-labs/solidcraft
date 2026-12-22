@@ -852,20 +852,20 @@ fn show_sketch_canvas_and_list(
 
     ui.add_space(t.space_4);
 
-    // Overall combined Width, Height, and Net Area readout strip (rounded to 2 decimal places).
+    // Overall combined Width, Height, and Net Area readout strip, in the design's units.
     let net_area: f64 = selected.iter().filter_map(|&i| sketch.profiles.get(i).map(|p| p.area)).sum();
     if let Some(bb) = sel_bounds {
         let sz = bb.size();
         let w_text = format_dim(&app.session.doc, sz.x);
         let h_text = format_dim(&app.session.doc, sz.y);
         let summary = format!(
-            "{}: {}   ·   {}: {}   ·   {}: {:.2} mm²",
+            "{}: {}   ·   {}: {}   ·   {}: {}",
             tr!(app, "ui.frame_section.overall_width"),
             w_text,
             tr!(app, "ui.frame_section.overall_height"),
             h_text,
             tr!(app, "ui.frame_section.net_area"),
-            net_area
+            crate::prefs::show_mm(app, net_area, 2)
         );
         status_line(ui, &summary, StatusTone::Dim);
     } else {
@@ -893,7 +893,7 @@ fn show_sketch_canvas_and_list(
                 tr!(app, "ui.frame_section.kind_face")
             };
             let title = tr!(app, "ui.frame_section.area_item", n = &(i + 1).to_string());
-            let row_text = format!("{title} — {kind}  ({:.2} mm²)", pr.area);
+            let row_text = format!("{title} — {kind}  ({})", crate::prefs::show_mm(app, pr.area, 2));
             let resp = list_picker(ui, &format!("frame_section_region_{i}"), &row_text, is_sel);
             if resp.hovered() {
                 list_hover = Some(i);
