@@ -1,0 +1,1 @@
+offset: Surface Match keeps a corner cut or a notch where the face's outer boundary leaves the kept side, reading that side whole (#34302)

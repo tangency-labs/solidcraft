@@ -281,4 +281,70 @@ mod tests {
         assert!((area - 484.0).abs() < 1e-3, "area {area}");
         assert_eq!(edges, 8, "four sides, y = 0 in two pieces, and the notch's three");
     }
+    #[cfg(feature = "solidcore")]
+    /// The issue's sheet with the 4 × 4 trimmed out of its corner (0, 0) instead of the middle of
+    /// its edge y = 0 (rectangle (−1, −1)–(4, 4)): 384 mm², 6 kernel edges; and the coplanar sheet
+    /// `Tg` whose edge x = 25 a match picks.
+    fn corner_bite(s: &mut Session) {
+        run(s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 20]}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "surface.patch", json!({"sketch": "S", "body_name": "A"}));
+        run(s, "sketch.create", json!({"plane": "XY", "name": "N"}));
+        run(s, "sketch.rectangle.two_point", json!({"p0": [-1, -1], "p1": [4, 4]}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "surface.trim", json!({"body": "A", "curves": {"sketch": "N"}, "keep": [10, 10, 0]}));
+        run(s, "sketch.create", json!({"plane": "XY", "name": "T"}));
+        run(s, "sketch.rectangle.two_point", json!({"p0": [25, 0], "p1": [35, 20]}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "surface.patch", json!({"sketch": "T", "body_name": "Tg"}));
+    }
+
+    #[cfg(feature = "solidcore")]
+    /// #34302: a corner cut at the side a match keeps is kept. The sheet of [`corner_bite`] leaves
+    /// its kept side x = 0 at (0, 4), between that side's corners. The match reads that side whole
+    /// (x = 0 from y = 0 to 20), so the rebuilt surface between the two coplanar edges is the plane
+    /// over x ∈ [0, 25], y ∈ [0, 20] (500 mm²), and the bite drops onto it where it was:
+    /// 500 − 16 = 484 mm², its two cut lines (8 mm) each within the drop's tolerance (a millionth
+    /// of the ~40 mm size, 4e-5 mm), so within 8·4e-5 < 1e-3 mm²; 6 kernel edges (four sides, x = 0
+    /// and y = 0 each cut short, the bite's two), and no warning. 0.69.0 rebuilt the side y = 0
+    /// from (0, 4) to (25, 0) instead: 25·20 − ½·25·4 = 450 mm², 4 edges.
+    #[test]
+    fn surface_match_keeps_a_corner_cut_at_the_kept_side() {
+        let mut s = Session::default();
+        corner_bite(&mut s);
+        let (before, before_edges) = area_and_edges(&mut s);
+        assert!((before - 384.0).abs() < 1e-6, "the bitten sheet: {before} mm²");
+        assert_eq!(before_edges, 6);
+        let r = run(&mut s, "surface.match", json!({"body": "A", "target": "Tg", "edges": [[25, 10, 0]], "order": "g1"}));
+        assert!(r["warning"].is_null(), "{r}");
+        let (area, edges) = area_and_edges(&mut s);
+        println!("#34302 corner: matched {area} mm², {edges} kernel edges");
+        assert!((area - 484.0).abs() < 1e-3, "area {area}");
+        assert_eq!(edges, 6, "four sides, two cut short, and the bite's two");
+    }
+
+    #[cfg(feature = "solidcore")]
+    /// `match-kept-corner-bite-0.69.0.sc` was saved by the SolidCraft 0.69.0 release CLI: the
+    /// design of [`surface_match_keeps_a_corner_cut_at_the_kept_side`], matched. 0.69.0 lost the
+    /// bite and saved sheet `A` at 25·20 − ½·25·4 = 450 mm² (its side y = 0 rebuilt from (0, 4) to
+    /// (25, 0)). Opened now, the rebuild says the match came out differently and keeps the saved
+    /// body; Undo shows it rebuilt with the bite, 500 − 16 = 484 mm² (within 1e-3, as there).
+    #[test]
+    fn a_corner_cut_match_saved_by_0_69_0_says_it_came_out_differently() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/match-kept-corner-bite-0.69.0.sc");
+        let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut opened, "doc.open", json!({"path": path}));
+        let (saved, _) = area_and_edges(&mut opened);
+        assert!((saved - 450.0).abs() < 1e-6, "shown as 0.69.0 saved it at first: {saved}");
+        let said = opened.settle_recheck(true).join(" ");
+        assert!(said.contains("came out differently") && said.contains("Undo"), "{said}");
+        let (kept, _) = area_and_edges(&mut opened);
+        assert!((kept - saved).abs() < 1e-6, "kept as saved: {kept} vs {saved}");
+        run(&mut opened, "edit.undo", json!({}));
+        let (rebuilt, edges) = area_and_edges(&mut opened);
+        println!("#34302 fixture: saved {saved} mm², rebuilt {rebuilt} mm², {edges} edges");
+        assert!((rebuilt - 484.0).abs() < 1e-3, "rebuilt with the bite: {rebuilt}");
+        assert_eq!(edges, 6);
+    }
 }
