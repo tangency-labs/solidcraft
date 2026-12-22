@@ -8142,6 +8142,8 @@ struct ModelChange {
     bodies: Arc<[Changed]>,
     sketch: Option<Arc<SolvedSketch>>,
     body_counter: usize,
+    /// The joined mirror pieces it recorded as absorbed ([`ModelState::merged_mirror_pieces`]).
+    merged_mirror_pieces: Vec<(String, String)>,
     /// A fillet's or chamfer's records of the edges it blended and the radii it used.
     blend: Option<Vec<Vec3>>,
     fitted: Option<Vec<f64>>,
@@ -8240,6 +8242,7 @@ impl Change {
                     + c.sketch.as_ref().map_or(0, |s| s.retained_bytes())
                     + c.added_threads.len() * 128
                     + c.modelled_threads.as_ref().map_or(0, |t| t.len()) * 128
+                    + c.merged_mirror_pieces.iter().map(|(a, b)| a.len() + b.len() + 48).sum::<usize>()
             }
             Change::Import(c) => {
                 let made: usize = c.bodies.iter().map(|b| b.body.retained_bytes()).sum();
@@ -8265,6 +8268,17 @@ impl Change {
         match self {
             Change::Model(c) => c.relative.as_ref(),
             Change::Import(_) => None,
+        }
+    }
+}
+
+/// Older joined mirrors stored a name for a disconnected reflected piece. When the exact union of
+/// `source` and its image is one region, that piece belongs to `source`. Only the mirror's own
+/// stored copy names (`stored`) are recorded.
+fn record_merged_pieces(st: &mut ModelState, stored: &[String], source: &str) {
+    for name in stored {
+        if split_unique_suffix(name).is_some_and(|(base, _)| base == source) {
+            st.merged_mirror_pieces.insert(name.clone(), source.to_string());
         }
     }
 }
@@ -8647,6 +8661,7 @@ impl ModelState {
             && (sketch.is_some() || kept.len() == before.sketches.len())
             && if sketch.is_some() { others_same(&self.sketch_keys, &before.sketch_keys, feature) } else { self.sketch_keys == before.sketch_keys }
             && self.construct == before.construct
+            && before.merged_mirror_pieces.keys().all(|name| self.merged_mirror_pieces.contains_key(name))
             && others_same(&self.blend_edges, &before.blend_edges, feature)
             && others_same(&self.fitted, &before.fitted, feature)
             && self.tapered.keys().filter(|k| **k != feature).eq(before.tapered.keys().filter(|k| **k != feature))
@@ -8724,6 +8739,12 @@ impl ModelState {
             bodies: bodies.into(),
             sketch,
             body_counter: self.body_counter,
+            merged_mirror_pieces: self
+                .merged_mirror_pieces
+                .iter()
+                .filter(|(name, base)| before.merged_mirror_pieces.get(*name) != Some(*base))
+                .map(|(name, base)| (name.clone(), base.clone()))
+                .collect(),
             blend: self.blend_edges.get(&feature).cloned(),
             fitted: self.fitted.get(&feature).cloned(),
             tapered: self.tapered.get(&feature).cloned(),
@@ -8851,6 +8872,7 @@ impl ModelState {
             next.sketches.push(s.clone());
         }
         next.body_counter = body_counter;
+        next.merged_mirror_pieces.extend(change.merged_mirror_pieces.iter().cloned());
         if !change.added_threads.is_empty() {
             next.threads.extend(change.added_threads.iter().cloned());
         }
@@ -34648,7 +34670,7 @@ fn eval_feature(
     };
     match &mut resolved.kind {
         FeatureKind::OffsetFace { body: Some(body), .. } => resolve(body),
-        FeatureKind::Combine { target, tools, operation, .. } => {
+        FeatureKind::Combine { target, tools, tool_features, operation, .. } => {
             resolve(target);
             for tool in tools.iter_mut() {
                 resolve(tool);
@@ -34657,7 +34679,16 @@ fn eval_feature(
                 && matches!(&f.kind, FeatureKind::Combine { target: old_target, tools: old_tools, .. } if old_tools.iter().all(|tool| tool != old_target) && (old_target != target || old_tools != tools))
             {
                 tools.retain(|tool| tool != target);
-                if tools.is_empty() {
+                // A feature picked as a tool may hold live bodies of its own, and the body the
+                // pieces merged into: resolve them all here, leaving out the target.
+                if !tool_features.is_empty() && st.body(target).is_some() {
+                    let mut inputs = vec![target.clone()];
+                    inputs.append(tools);
+                    *tools = resolve_body_inputs(doc, st, f, &inputs, tool_features, warning)?;
+                    tools.retain(|tool| tool != target);
+                    tool_features.clear();
+                }
+                if tools.is_empty() && tool_features.is_empty() {
                     return Ok(());
                 }
             }
@@ -36376,15 +36407,8 @@ fn eval_feature_kind(
                 for (p, res) in prepped.into_iter().zip(results) {
                     match res? {
                         MirrorOut::Combined(parts) => {
-                            // Older joined mirrors stored a name for a disconnected reflected
-                            // piece. If the exact union now has one region, that piece belongs to
-                            // the retained source. Only recognise this mirror's stored copy names.
                             if parts.len() == 1 {
-                                for name in &f.body_names {
-                                    if split_unique_suffix(name).is_some_and(|(base, _)| base == p.mb.name) {
-                                        st.merged_mirror_pieces.insert(name.clone(), p.mb.name.clone());
-                                    }
-                                }
+                                record_merged_pieces(st, &f.body_names, &p.mb.name);
                             }
                             let was_surface = p.mb.is_surface();
                             let threads = copied_threads(st, &p.mb.name, &p.mb.name, f.id, &p.own, true)?;
@@ -36443,6 +36467,9 @@ fn eval_feature_kind(
                     let joined = Traced::step(joined, &[&mb.traced(), &mirrored]);
                     let pieces = joined.body.lumps()?;
                     let lineages = crate::lineage::Lineage::lumps(&joined.body, joined.lineage.as_ref(), &pieces);
+                    if pieces.len() == 1 {
+                        record_merged_pieces(st, &f.body_names, &mb.name);
+                    }
                     let threads = copied_threads(st, &mb.name, &mb.name, f.id, &p.own, true)?;
                     copy_modelled_threads(st, &mb.name, &mb.name, f.id, &p.own, true)?;
                     st.threads.extend(threads);

@@ -915,3 +915,83 @@ fn joined_mirror_saved_piece_survives_merging_and_rebuild() {
         assert!((measured.volume - 84.0).abs() < 1e-6, "{}", measured.volume);
     }
 }
+
+/// A box beside the YZ plane, joined with its mirror image as two pieces, `Block` and `Block (2)`.
+fn two_piece_mirror(s: &mut Session) {
+    run(s, "solid.box", json!({"corner": [2, 0, 0], "length": 2, "width": 4, "height": 3, "body_name": "Block", "name": "Seed"}));
+    run(s, "solid.mirror", json!({"bodies": ["Block"], "plane": "YZ", "combine": true, "name": "Twin"}));
+    assert!(s.model.state().body("Block (2)").is_some());
+}
+
+/// Widen the seed across the mirror plane: the union then spans x = -3..3, y = 0..4, z = 0..3.
+fn merge_the_pieces(s: &mut Session) {
+    run(s, "timeline.edit", json!({"feature": "Seed", "set": {"corner": [-1, 0, 0], "length": "4"}}));
+}
+
+fn assert_one_block(s: &Session, volume: f64) {
+    for f in &s.doc.features {
+        assert_eq!(s.model.result(f.id).unwrap().error, None, "{}", f.name);
+    }
+    let state = s.model.state();
+    assert_eq!(state.bodies.len(), 1);
+    let body = &state.body("Block").unwrap().body;
+    let measured = solidcraft_kernel::measure(body).unwrap();
+    assert!((measured.volume - volume).abs() < 1e-6, "{}", measured.volume);
+}
+
+#[test]
+fn a_tool_feature_still_joins_after_the_named_mirror_piece_merges() {
+    let mut s = Session::default();
+    two_piece_mirror(&mut s);
+    // 1 mm cube that stands 1 mm above the widened block, so it adds 1 mm³ to 6 x 4 x 3 = 72.
+    run(
+        &mut s,
+        "solid.box",
+        json!({"corner": [0, 0, 2], "length": 1, "width": 1, "height": 2, "operation": "new", "body_name": "Peg", "name": "PegBox"}),
+    );
+    run(
+        &mut s,
+        "solid.combine",
+        json!({"target": "Block", "tools": ["Block (2)"], "tool_features": ["PegBox"], "operation": "join", "name": "Together"}),
+    );
+    merge_the_pieces(&mut s);
+    assert_one_block(&s, 73.0);
+}
+
+#[test]
+fn a_replayed_mirror_still_knows_the_piece_it_merged() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [100, 0, 0], "length": 1, "width": 1, "height": 1, "body_name": "Post", "name": "PostBox"}));
+    two_piece_mirror(&mut s);
+    run(&mut s, "solid.offset_face", json!({"body": "Block (2)", "faces": [[-4, 2, 1]], "distance": 1, "name": "Grow"}));
+    merge_the_pieces(&mut s);
+    // The mirror does not read the post: its cached change is replayed. Then Grow is rebuilt.
+    run(&mut s, "timeline.edit", json!({"feature": "PostBox", "set": {"length": "2"}}));
+    run(&mut s, "timeline.edit", json!({"feature": "Grow", "set": {"distance": "2"}}));
+    for f in &s.doc.features {
+        assert_eq!(s.model.result(f.id).unwrap().error, None, "{}", f.name);
+    }
+    // 6 x 4 x 3 = 72, and the 4 x 3 wall pushed 2 mm adds 24.
+    let body = &s.model.state().body("Block").unwrap().body;
+    let measured = solidcraft_kernel::measure(body).unwrap();
+    assert!((measured.volume - 96.0).abs() < 1e-6, "{}", measured.volume);
+}
+
+#[test]
+fn a_mirror_listing_a_body_twice_records_the_piece_it_merged() {
+    let mut s = Session::default();
+    two_piece_mirror(&mut s);
+    run(&mut s, "solid.offset_face", json!({"body": "Block (2)", "faces": [[-4, 2, 1]], "distance": 1, "name": "Grow"}));
+    // The command refuses a body listed twice; a saved design can hold one.
+    let mut doc = (*s.doc).clone();
+    for f in &mut doc.features {
+        if let solidcraft_doc::FeatureKind::Mirror { bodies, .. } = &mut f.kind {
+            let again = bodies.first().cloned();
+            bodies.extend(again);
+        }
+    }
+    let mut s = Session::new(doc);
+    merge_the_pieces(&mut s);
+    // 6 x 4 x 3 = 72, and the 4 x 3 wall pushed 1 mm adds 12.
+    assert_one_block(&s, 84.0);
+}
