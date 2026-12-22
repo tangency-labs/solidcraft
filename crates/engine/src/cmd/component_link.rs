@@ -175,7 +175,8 @@ pub static COMMANDS: &[CommandSpec] = &[
          no history and keeps its bodies. A link that keeps the design's components is the exception: its components \
          are already components of this design, so they stay as ordinary components with the bodies the link read \
          and its history is not brought in (its components would come a second time; a notice says so), after every \
-         flexible occurrence is made rigid. Returns path, history (whether it came in), features, components, \
+         flexible occurrence is made rigid: warnings name the joints that removes, and say that the components, held by \
+         the link before, can now move on their own. Returns path, history (whether it came in), features, components, \
          parameters, renamed_parameters [{from, to}], nested_links, notices and warnings",
     ),
     CommandSpec::new("component.extract", "Extract to File", crate::checked!("component.extract", extract::extract))
@@ -8484,19 +8485,39 @@ fn take_design(
 fn break_link(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "component.break_link";
     let comp = component_key(s, p, "component", cmd)?;
+    // Whether the link kept the design's components: they move as the link says (as one, or by
+    // the design's joints) until it is broken, and on their own afterwards (#34020).
+    let kept_components = s.doc.links.get(&comp).and_then(|link| link.tree.as_ref()).is_some_and(|tree| !tree.occurrences.is_empty());
     // A flexible occurrence's joints and its pose are on its own copy of the linked design's
     // parts. Without the link those parts are the component's own, the same in each of its
     // occurrences: every occurrence shows them as the design was saved, and the design's own
     // joints come in from its history where the history can come in.
+    let mut removed: Vec<String> = Vec::new();
     for occurrence in flexible_occurrences(s, comp) {
+        let before: Vec<(u64, String)> = s.doc.assembly.joints.iter().map(|j| (j.id, j.name.clone())).collect();
         let joints = tree::forget_placement(s.doc_mut(), comp, occurrence);
+        removed.extend(
+            before.into_iter().filter(|(id, _)| joints.contains(id) && !s.doc.assembly.joints.iter().any(|j| j.id == *id)).map(|(_, name)| name),
+        );
         s.visibility.hidden_joints.retain(|h| !joints.contains(h));
     }
     // Read again after the placements were forgotten: what the link keeps for a flexible
     // occurrence is no longer in it.
     let link = s.doc.links.get(&comp).cloned().ok_or_else(|| bad(cmd, "that component is not linked to a design"))?;
     let path = stored(s.path.as_deref(), &resolve(s.path.as_deref(), &link.path));
-    let brought = extract::break_link(s, comp, &link)?;
+    let mut brought = extract::break_link(s, comp, &link)?;
+    let name = s.doc.components.iter().find(|c| c.id == comp).map(|c| c.name.clone()).unwrap_or_default();
+    if !removed.is_empty() {
+        let list = removed.iter().map(|j| format!("`{j}`")).collect::<Vec<_>>().join(", ");
+        brought.warnings.push(format!(
+            "Break Link removed the joints that {name}'s linked design gave its flexible occurrences: {list}. Its components stay as ordinary components, without these joints"
+        ));
+    }
+    if kept_components {
+        brought.warnings.push(format!(
+            "the link no longer holds {name}'s components together: each of them can now move on its own; add joints to hold them again"
+        ));
+    }
     reply(cmd, BreakLinkResult { component: comp, path, param_warnings: Vec::new(), ..brought })
 }
 

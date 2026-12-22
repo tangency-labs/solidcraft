@@ -2863,6 +2863,25 @@ fn namespace_component_copy_avoids_existing_text_names() {
 }
 
 #[test]
+fn a_copy_of_a_component_kept_out_of_the_history_bar_is_kept_out_too() {
+    let mut s = Session::default();
+    let knob = component(&mut s, "Knob");
+    box2(&mut s);
+    let inner = component(&mut s, "Shaft");
+    run(&mut s, "component.hide_history", json!({"component": knob}));
+    run(&mut s, "component.hide_history", json!({"component": inner}));
+    let copied = copy(&mut s, knob);
+    let new = copied["component"].as_u64().unwrap();
+    let hidden = |s: &Session, id: u64| s.doc.components.iter().find(|c| c.id == id).unwrap().history_hidden;
+    assert!(hidden(&s, new), "the copy of a hidden-history component shows its history");
+    let copies: Vec<u64> = s.doc.components.iter().filter(|c| c.id != knob && c.id != inner && c.id != new).map(|c| c.id).collect();
+    assert!(copies.iter().all(|c| hidden(&s, *c)), "{copies:?}");
+    // Showing the copy's history leaves the original's hidden.
+    run(&mut s, "component.show_history", json!({"component": new}));
+    assert!(hidden(&s, knob) && !hidden(&s, new));
+}
+
+#[test]
 fn a_copy_of_a_component_shows_its_sketches_and_planes_as_the_original_does() {
     let mut s = Session::default();
     let knob = component(&mut s, "Knob");
