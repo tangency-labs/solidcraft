@@ -737,6 +737,31 @@ fn copy_boundary_match_allows_different_vertex_tolerances() {
 }
 
 #[test]
+fn copy_boundary_match_accepts_a_surface_with_different_vertex_tolerances() {
+    use cad_values::Vec3;
+    use solidcraft_kernel::PointClass;
+    let cube = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10., 10., 10.)).unwrap();
+    let a = solidcraft_kernel::copy_faces(&cube, &[Vec3::new(5., 5., 0.)]).unwrap();
+    assert!(a.is_surface());
+    assert_eq!((a.face_count(), a.edge_count()), (1, 4));
+    let mut record = a.try_record().unwrap().clone();
+    record.vertices.iter_mut().find(|vertex| vertex.point == [0.; 3]).unwrap().tolerance = 1e-4;
+    let b = solidcraft_kernel::Body::from_record(record).unwrap();
+    // 0.000056 mm outside the shared corner, only the raised tolerance reaches the point.
+    let p = Vec3::new(-2.5e-5, -5e-5, 0.);
+    assert_eq!(a.classify_point(p).unwrap(), PointClass::Outside);
+    assert_eq!(b.classify_point(p).unwrap(), PointClass::OnBoundary);
+    let reach = a.tolerance() + b.tolerance();
+    assert!(super::material_probes_match(&a, &b, &[p], reach).unwrap());
+    // A surface moved by 1 mm has no wall at that corner.
+    let moved_cube = solidcraft_kernel::box_solid(Vec3::new(1., 0., 0.), Vec3::new(11., 10., 10.)).unwrap();
+    let moved = solidcraft_kernel::copy_faces(&moved_cube, &[Vec3::new(6., 5., 0.)]).unwrap();
+    assert!(!super::material_probes_match(&moved, &b, &[p], reach).unwrap());
+    // Nor does a surface stand in for the solid it was copied from.
+    assert!(!super::material_probes_match(&cube, &b, &[p], reach).unwrap());
+}
+
+#[test]
 fn boundary_material_proof_requires_resolvable_stock_and_void() {
     use cad_values::Vec3;
     use solidcraft_kernel::PointClass::{Inside, OnBoundary, Outside};
