@@ -886,8 +886,72 @@ impl ProtoBrep<H> for ArenaPair<'_> {
             return Err(invalid("not a face handle"));
         }
         let b = self.brep_m(face)?;
-        b.face(fid(face))
-            .map_err(|_| invalid("unknown face handle"))?;
+        let f = fid(face);
+        b.face(f).map_err(|_| invalid("unknown face handle"))?;
+        // Fast path for a planar face with a single outer loop and inner holes whose outer
+        // loop already carries UV trim curves: every inner hole loop lies inside the planar
+        // outer loop, so the outer loop's UV box equals the union over all loops without
+        // walking hundreds of hole loops on every split.
+        if let Some(surf) = fp2::surface(b, f)? {
+            if matches!(surf.kind(), crate::surface::surface::SurfaceKind::Plane(_)) {
+                if let Some(up_fu) = fp2::upward_faceuse(b, f)? {
+                    let loopuses = &b.faceuse(up_fu)?.loopuses;
+                    if loopuses.len() > 1 {
+                        if let Some((&lu0, rest)) = loopuses.split_first() {
+                            let sole_outer = b.loopuse(lu0)?.orientation == OrientType::Same
+                                && rest.iter().all(|&lu| {
+                                    b.loopuse(lu)
+                                        .is_ok_and(|l| l.orientation == OrientType::Opposite)
+                                });
+                            if sole_outer {
+                                let eus = crate::topology::edgeuse::p1::loopuse_edgeuses(b, lu0)?;
+                                if !eus.is_empty() {
+                                    let req = BoundingBoxRequest {
+                                        normal: true,
+                                        pseudo: false,
+                                        polar: false,
+                                    };
+                                    let mut domain = Extent2d::new();
+                                    let mut all_have_trims = true;
+                                    for (jj, &eu) in eus.iter().enumerate() {
+                                        let Some(curve) =
+                                            crate::topology::edgeuse::p1::uv_trim_curve(b, eu)?.0
+                                        else {
+                                            all_have_trims = false;
+                                            break;
+                                        };
+                                        let Some(uv_box) = curve
+                                            .calculate_bounding_box(
+                                                k,
+                                                &curve.natural_interval(),
+                                                req,
+                                                true,
+                                            )?
+                                            .normal
+                                        else {
+                                            all_have_trims = false;
+                                            break;
+                                        };
+                                        let uv_crv_box = Extent2d::from_extent3d(&uv_box);
+                                        domain = if jj == 0 {
+                                            uv_crv_box
+                                        } else {
+                                            domain.union(&uv_crv_box)
+                                        };
+                                    }
+                                    if all_have_trims {
+                                        let surf_domain = surf.natural_uv_domain_with_nurb(k)?;
+                                        if let Ok(clamped) = domain.intersect(&surf_domain) {
+                                            return Ok(clamped);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let mut output = crate::topology::face::p1::UvDomainFromTrim {
             domain: Extent2d::new(),
             max_uv_loop_gap: 0.0,
@@ -896,7 +960,7 @@ impl ProtoBrep<H> for ArenaPair<'_> {
         let result = crate::topology::face::p1::calculate_uv_domain_from_uv_trim_curves_into(
             k,
             b,
-            fid(face),
+            f,
             true,
             false,
             false,
@@ -999,7 +1063,21 @@ impl ProtoBrep<H> for ArenaPair<'_> {
             }
             _ => None,
         };
-        let edges = crate::topology::face::p4::edges(b, fid(face), None, false, None)?;
+        let common = vx::common_edges(b, vid(start), Some(vid(end)), None)?;
+        let mut incident = Vec::new();
+        for e in common {
+            if ed::is_connected_to_face(b, e, Some(fid(face)))? {
+                incident.push(e);
+            }
+        }
+        if incident.is_empty() {
+            return Ok(None);
+        }
+        let edges = if incident.len() == 1 {
+            incident
+        } else {
+            crate::topology::face::p4::edges(b, fid(face), None, false, None)?
+        };
         let query = crate::geom::tools::CoincidentEdgeQuery {
             start_vertex: vid(start),
             end_vertex: vid(end),
@@ -1039,7 +1117,21 @@ impl ProtoBrep<H> for ArenaPair<'_> {
             return Err(invalid("not a face and two of its B-rep's vertices"));
         }
         let b = self.brep_r(face)?;
-        let edges = crate::topology::face::p4::edges(b, fid(face), None, false, None)?;
+        let common = vx::common_edges(b, vid(start), Some(vid(end)), None)?;
+        let mut incident = Vec::new();
+        for e in common {
+            if ed::is_connected_to_face(b, e, Some(fid(face)))? {
+                incident.push(e);
+            }
+        }
+        if incident.is_empty() {
+            return Ok(None);
+        }
+        let edges = if incident.len() == 1 {
+            incident
+        } else {
+            crate::topology::face::p4::edges(b, fid(face), None, false, None)?
+        };
         let query = crate::geom::tools::CoincidentEdgeQuery {
             start_vertex: vid(start),
             end_vertex: vid(end),
