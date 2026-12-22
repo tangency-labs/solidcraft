@@ -1353,6 +1353,35 @@ fn a_reduced_top_round_saved_by_0_67_1_keeps_its_size() {
     stays_as_saved_until_its_size_changes("cut-corner-top-round-reduce-0.67.1.sc", "Top round", 0.853, saved_volume, now);
 }
 
+/// `mitred-end-round-0.69.0.sc` was saved by SolidCraft 0.69.0: a bar lofted under a top that
+/// bends inside one smooth face, its end mitred 20 degrees, and a 1 mm round along the end's top
+/// edge. The ball's contact on the top turns where the top starts to bend, and 0.69.0 refused the
+/// round for that kink ("SMLib's result is not a closed solid"). Opened now, the round is split
+/// there and builds: the rebuild says the body came out differently, keeps it as saved, and Undo
+/// shows the rounded one with the round's two faces, 5.637 mm3 smaller (as
+/// `a_round_is_split_where_a_mitred_end_turns_its_rail` in solidcore measures it).
+#[test]
+fn a_round_kinked_by_a_mitred_end_saved_by_0_69_0_now_builds() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/mitred-end-round-0.69.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path.to_string_lossy()}));
+    let saved = volume(&mut opened);
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently") && said.contains("6 faces saved, 8 rebuilt"), "{said}");
+    assert!((volume(&mut opened) - saved).abs() < 1e-9, "kept as saved");
+    run(&mut opened, "edit.undo", json!({}));
+    let round = opened.model.results.iter().find(|r| r.name == "End round").expect("the round");
+    // (a warning is left: the parameter that mitred the end moved the edge picked, so it was found
+    // by its geometry)
+    assert!(round.error.is_none(), "{:?}", round.error);
+    let state = opened.model.state();
+    assert_eq!(state.bodies.len(), 1);
+    assert!(state.bodies[0].body.validity().is_empty(), "{:?}", state.bodies[0].body.validity());
+    drop(state);
+    let taken = saved - volume(&mut opened);
+    assert!((taken - 5.636797).abs() < 1e-3, "{taken}");
+}
+
 /// The design of `cut-corner-consume-reduce-0.67.1.sc`: a 20 cube whose front-right upright
 /// edge is chamfered 0.2, its top front, chamfer and right edges and the chamfer's two uprights
 /// then rounded 1 with fit reduce.
@@ -1484,7 +1513,7 @@ fn the_patterned_copies_of_a_reduced_round_saved_by_0_69_0_keep_its_size() {
 /// `reduced-prism-*-0.69.0.sc`, saved by SolidCraft 0.69.0: a prism of n sides, its corners on a
 /// circle of radius R, 31 high, its uprights rounded with fit reduce (a hexagon on 10 asked 9 and
 /// got 8.66, a pentagon on 7.7 asked 6.3 and got 6.229), then its top moved out 1. This version
-/// builds what was asked, and the pentagon's last step fails on that. Opened, the design is live
+/// builds what was asked. Opened, the design is live
 /// (no saved body stands in for it) and has the saved size; a taller prism has other edges and
 /// faces, so its round is worked out again, and says so; undone, it has the saved size again. The
 /// section is n R^2 sin(2 pi / n) / 2 - r^2 (n tan(pi / n) - pi).

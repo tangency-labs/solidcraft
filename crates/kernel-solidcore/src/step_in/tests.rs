@@ -4306,6 +4306,73 @@ fn assembly_cycles_are_bounded() {
     assert_eq!(imp.bodies.len(), 1);
 }
 
+/// Three products and the usages given: a file whose products no top-level product may reach.
+fn unreached_file(usages: &str) -> StepImport {
+    let mut t = String::from(HEAD);
+    t += "#8=PRODUCT_DEFINITION_CONTEXT('part definition',#9,'design');\n#9=APPLICATION_CONTEXT('');\n";
+    t += &cube_entities();
+    t += &context(20, "(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))");
+    t += &product(50, "A");
+    t += &product(70, "B");
+    t += &product(90, "Top");
+    t += "#60=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#101),#20);\n#61=SHAPE_DEFINITION_REPRESENTATION(#54,#60);\n";
+    t += usages;
+    t += TAIL;
+    step_import(&t).unwrap()
+}
+
+fn unreached_warning(imp: &StepImport) -> String {
+    imp.warnings.iter().find(|w| w.contains("not reachable from any top-level product")).cloned().unwrap_or_default()
+}
+
+/// Products that are components of one another, with nothing above them, have no structure to read: the solid
+/// comes in, and the warning says the structure was left out and that they contain one another.
+#[test]
+fn an_assembly_cycle_with_no_top_level_product_is_said() {
+    let imp =
+        unreached_file("#190=NEXT_ASSEMBLY_USAGE_OCCURRENCE('1','','',#50,#70,$);\n#191=NEXT_ASSEMBLY_USAGE_OCCURRENCE('2','','',#70,#50,$);\n");
+    assert_eq!(imp.bodies.len(), 1);
+    let w = unreached_warning(&imp);
+    assert!(
+        w.starts_with("2 product definition(s) are not reachable from any top-level product, and some of them are components of one another"),
+        "{w}"
+    );
+    assert!(w.contains("(first #50, \"A\")"), "{w}");
+}
+
+/// A product that hangs off such a loop is cut off too, and the loop is still named.
+#[test]
+fn a_product_under_a_rootless_cycle_is_counted_and_the_cycle_named() {
+    let imp = unreached_file(
+        "#190=NEXT_ASSEMBLY_USAGE_OCCURRENCE('1','','',#50,#70,$);\n#191=NEXT_ASSEMBLY_USAGE_OCCURRENCE('2','','',#70,#50,$);\n#192=NEXT_ASSEMBLY_USAGE_OCCURRENCE('3','','',#70,#90,$);\n",
+    );
+    let w = unreached_warning(&imp);
+    assert!(
+        w.starts_with("3 product definition(s) are not reachable from any top-level product, and some of them are components of one another"),
+        "{w}"
+    );
+}
+
+/// A chain under a product the file does not define is cut off without any loop: the warning must not say one.
+#[test]
+fn an_orphan_chain_is_not_called_a_cycle() {
+    let imp =
+        unreached_file("#190=NEXT_ASSEMBLY_USAGE_OCCURRENCE('1','','',#999,#50,$);\n#191=NEXT_ASSEMBLY_USAGE_OCCURRENCE('2','','',#50,#70,$);\n");
+    assert_eq!(imp.bodies.len(), 1);
+    let w = unreached_warning(&imp);
+    assert!(w.starts_with("2 product definition(s) are not reachable from any top-level product (first #50, \"A\")"), "{w}");
+    assert!(!w.contains("one another"), "{w}");
+}
+
+/// The same loop under a top-level product is walked and has its own warning: nothing is cut off.
+#[test]
+fn a_cycle_under_a_top_level_product_is_not_called_unreachable() {
+    let imp = unreached_file(
+        "#190=NEXT_ASSEMBLY_USAGE_OCCURRENCE('1','','',#50,#70,$);\n#191=NEXT_ASSEMBLY_USAGE_OCCURRENCE('2','','',#70,#50,$);\n#192=NEXT_ASSEMBLY_USAGE_OCCURRENCE('3','','',#90,#50,$);\n",
+    );
+    assert_eq!(unreached_warning(&imp), "");
+}
+
 #[test]
 fn exponential_assemblies_are_bounded() {
     // P0 uses P1 twice, P1 uses P2 twice, … 30 levels: 2^30 occurrences if followed blindly.
@@ -7133,7 +7200,9 @@ fn a_refused_solid_with_a_cavity_comes_in_as_surfaces() {
     assert!(!can.face_origin.contains(&45));
     assert!(imp.warnings.iter().any(|w| w.contains("'Can': imported as surfaces: ")), "{:?}", imp.warnings);
     assert!(imp.warnings.iter().any(|w| w.contains("'Can': left out: ") && w.contains("face #45")), "{:?}", imp.warnings);
-    assert!(!imp.warnings.iter().any(|w| w.contains("not imported")), "{:?}", imp.warnings);
+    // Only the lid is not imported: the recovery read left it out, so it is named; the solid is not lost.
+    let lost: Vec<&str> = imp.warnings.iter().map(String::as_str).filter(|w| w.contains("not imported")).collect();
+    assert_eq!(lost, ["solid 'Can': face #45 not imported: excluded while recovering the remaining faces"], "{:?}", imp.warnings);
     // The bottom, the wall and the cavity's ball.
     let mut kept = can.face_origin.clone();
     kept.sort_unstable();
@@ -13009,6 +13078,40 @@ mod kept_decode_on_threads {
             assert!(crate::step_in::store::DECODED_ON_HELPERS.load(Ordering::Relaxed) > helpers_before, "no B-rep was decoded on a helper thread");
         }
     }
+}
+
+/// A spline profile keeps its knot parameter even when the boundary window is
+/// unwrapped to another period. A complete ring torus has V=2π²Rr², A=4π²Rr.
+#[test]
+fn spline_revolution_trim_box_uses_the_retained_profile_domain() {
+    use std::f64::consts::PI;
+    let w = std::f64::consts::FRAC_1_SQRT_2;
+    let points = [(9., 0.), (9., 2.), (7., 2.), (5., 2.), (5., 0.), (5., -2.), (7., -2.), (9., -2.), (9., 0.)];
+    let mut text = String::from(HEAD);
+    text += "#1=CARTESIAN_POINT('',(0.,0.,0.));\n#2=DIRECTION('',(0.,0.,1.));\n#3=DIRECTION('',(1.,0.,0.));\n#4=AXIS2_PLACEMENT_3D('',#1,#2,#3);\n";
+    for (i, (x, z)) in points.iter().enumerate() {
+        text += &format!("#{}=CARTESIAN_POINT('',({x},0.,{z}));\n", 101 + i);
+    }
+    text += "#100=(BOUNDED_CURVE()B_SPLINE_CURVE(2,(#101,#102,#103,#104,#105,#106,#107,#108,#109),.UNSPECIFIED.,.T.,.F.)B_SPLINE_CURVE_WITH_KNOTS((3,2,2,2,3),(10.,11.,12.,13.,14.),.UNSPECIFIED.)CURVE()GEOMETRIC_REPRESENTATION_ITEM()";
+    text += &format!("RATIONAL_B_SPLINE_CURVE((1.,{w:.16},1.,{w:.16},1.,{w:.16},1.,{w:.16},1.))REPRESENTATION_ITEM(''));\n");
+    text += "#5=AXIS1_PLACEMENT('',#1,#2);\n#6=SURFACE_OF_REVOLUTION('',#100,#5);\n#7=VERTEX_POINT('',#101);\n#8=CIRCLE('',#4,9.);\n#9=EDGE_CURVE('',#7,#7,#100,.T.);\n#10=EDGE_CURVE('',#7,#7,#8,.T.);\n";
+    text += "#11=ORIENTED_EDGE('',*,*,#10,.T.);\n#12=ORIENTED_EDGE('',*,*,#9,.T.);\n#13=ORIENTED_EDGE('',*,*,#10,.F.);\n#14=ORIENTED_EDGE('',*,*,#9,.F.);\n#15=EDGE_LOOP('',(#11,#12,#13,#14));\n#16=FACE_OUTER_BOUND('',#15,.T.);\n#17=ADVANCED_FACE('',(#16),#6,.T.);\n#18=CLOSED_SHELL('',(#17));\n#19=MANIFOLD_SOLID_BREP('Ring',#18);\n#20=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#19),#80);\n";
+    text += &context(80, "(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))");
+    text += TAIL;
+    assert_closed_measures(&text, 2. * PI * PI * 7. * 4., 4. * PI * PI * 7. * 2., &[], false);
+}
+
+/// Recovery must identify an unreadable face even when the rest of the solid imports.
+#[test]
+fn an_unbuildable_step_face_is_named_in_recovery_warnings() {
+    let text = WASHER.replace("#50=CARTESIAN_POINT('',(0.0,0.0,0.0));", "#50=CARTESIAN_POINT('',(0.0,0.0,-5.0));");
+    let imported = step_import(&text).unwrap();
+    assert!(imported.bodies.iter().any(|b| !b.closed));
+    assert!(
+        imported.warnings.iter().any(|w| w.contains("face #") && (w.contains("not imported") || w.contains("left out"))),
+        "{:?}",
+        imported.warnings,
+    );
 }
 
 /// Exact circular rims on a rational periodic wall exercise seam splitting with

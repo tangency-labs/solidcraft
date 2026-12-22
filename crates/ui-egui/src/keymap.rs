@@ -538,8 +538,69 @@ fn keys_for_spec<'a>(app: &'a SolveApp, command: &CommandSpec) -> Vec<&'a str> {
     }
 }
 
+/// The key every menu row, tooltip and command search row shows beside `id`, as the platform
+/// names it (#35620). Every place that shows a command's key asks here, never the registered key.
 pub fn display_for(app: &SolveApp, id: &str) -> Option<String> {
-    effective(app, id).map(|key| crate::ui_kit::chord_label(&key))
+    shown_key(app, id).map(|key| crate::ui_kit::chord_label(&key))
+}
+
+/// The key shown beside `id`: its first key now (the user's own, else the keyboard profile's,
+/// else its registered one), passing over a key that ANOTHER command takes where the view is now
+/// (in a sketch M runs Sketch Move, so the model's Move/Copy shows no M there) and a key that Keep
+/// model keys out of sketches keeps from running in the open sketch. A key whose command is merely
+/// not available here (disabled, or Erase Stroke outside the 3D Brush) is still shown, as on a
+/// greyed row: it names the key the command has. `None` when the command has no key left, as when
+/// the user gave its key to another command. A display that keeps shown keys between frames keeps
+/// [`KeyContext`] beside the bindings and is rebuilt when either changes.
+pub(crate) fn shown_key(app: &SolveApp, id: &str) -> Option<String> {
+    keys(app, id).into_iter().find(|key| match command_here(app, key, |other| solidcraft_engine::find_command(other).is_some()) {
+        Some(other) => other == id,
+        // No other command takes the key here. It stays this command's, unless Keep model keys out
+        // of sketches keeps a model command's key from running in the open sketch.
+        None => !kept_out_of_the_sketch(app, id),
+    })
+}
+
+/// Everything besides the bindings, the keyboard profile and the sketch variants that decides
+/// the key [`shown_key`] gives: where the view is (render, sketch or model; the drawing workspace;
+/// the 3D Brush) and Keep model keys out of sketches. A cached display of keys compares it, as it
+/// compares the bindings.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct KeyContext {
+    here: Scope,
+    model_view: bool,
+    brush: bool,
+    sketch_keys_only: bool,
+}
+
+impl KeyContext {
+    pub(crate) fn read(app: &SolveApp) -> Self {
+        let (here, model_view) = view_here(app);
+        Self { here, model_view, brush: crate::brush_3d::active(app), sketch_keys_only: app.preferences.sketch_keys_only }
+    }
+}
+
+/// Where the view is for keys: render, sketch or model; and whether it shows the model (not the
+/// render or drawing workspace).
+fn view_here(app: &SolveApp) -> (Scope, bool) {
+    let here = if crate::render_workspace::active(app) {
+        Scope::Render
+    } else if app.session.active_sketch.is_some() {
+        Scope::Sketch
+    } else {
+        Scope::Model
+    };
+    (here, here != Scope::Render && !crate::drawing_workspace::active(app))
+}
+
+/// Whether Preferences › Shortcuts › Keep model keys out of sketches keeps `id`'s keys from
+/// running now: a model command in an open sketch ([`command_for`]).
+fn kept_out_of_the_sketch(app: &SolveApp, id: &str) -> bool {
+    app.preferences.sketch_keys_only
+        && app.session.active_sketch.is_some()
+        && !crate::render_workspace::active(app)
+        && scope(id) != Scope::Sketch
+        && !runs_everywhere(id)
 }
 
 /// The key a sketch shape's menu shows beside `id` (#22247): a family's key starts the variant
@@ -607,14 +668,15 @@ fn runs_everywhere(id: &str) -> bool {
 /// everywhere: a model command's key pressed in a sketch (E, F) runs nothing, nor a sketch
 /// tool's in the model.
 pub fn command_for(app: &SolveApp, key: &str) -> Option<&'static str> {
-    let here = if crate::render_workspace::active(app) {
-        Scope::Render
-    } else if app.session.active_sketch.is_some() {
-        Scope::Sketch
-    } else {
-        Scope::Model
-    };
-    let model_view = here != Scope::Render && !crate::drawing_workspace::active(app);
+    command_here(app, key, |id| {
+        solidcraft_engine::find_command(id).is_some_and(|c| crate::render_workspace::interactive_command_info(app, c).enabled)
+    })
+}
+
+/// [`command_for`] with `may_run` saying which commands may run: the key's command where the view
+/// is now. [`shown_key`] asks it with every command enabled.
+fn command_here(app: &SolveApp, key: &str, may_run: impl Fn(&'static str) -> bool) -> Option<&'static str> {
+    let (here, model_view) = view_here(app);
     let enabled: Vec<&'static str> = commands_for(app, key)
         .into_iter()
         .filter(|id| {
@@ -628,9 +690,7 @@ pub fn command_for(app: &SolveApp, key: &str) -> Option<&'static str> {
                 },
             };
             // Shared panel bindings run only in the host's late input path.
-            available
-                && solidcraft_engine::panels::ContextualPanelAction::from_command_id(id).is_none()
-                && solidcraft_engine::find_command(id).is_some_and(|c| crate::render_workspace::interactive_command_info(app, c).enabled)
+            available && solidcraft_engine::panels::ContextualPanelAction::from_command_id(id).is_none() && may_run(id)
         })
         .collect();
     let brush_shortcut = enabled.iter().any(|&id| matches!(id, crate::brush_3d::COMMAND | crate::brush_3d::ERASE));

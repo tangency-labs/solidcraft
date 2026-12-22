@@ -1660,9 +1660,15 @@ pub fn face_count_message(sent: usize) -> String {
 }
 
 /// The refusal for an `edges` list of `sent` items, when it is empty or longer than
-/// [`MAX_EDGE_PICKS`]. The handler (`features::edge_points`) and [`EdgeRefs`] both give it.
+/// [`MAX_EDGE_PICKS`]. The handler (`features::edge_points`) and [`EdgeRefs`] both give it, and
+/// the Fillet and Chamfer windows show it before OK: a face pick stands for every edge of the
+/// face, so a list that is too long names its length, the limit and the way out (#35866).
 pub fn edge_count_message(sent: usize) -> String {
-    format!("select 1…{MAX_EDGE_PICKS} edges, not {sent}")
+    if sent == 0 {
+        format!("select 1…{MAX_EDGE_PICKS} edges")
+    } else {
+        format!("the selection has {sent} edges and one feature takes at most {MAX_EDGE_PICKS}: select fewer edges, or one face at a time")
+    }
 }
 
 /// The most edges one fillet or chamfer takes in an `edges` list (#35335): the kernel's

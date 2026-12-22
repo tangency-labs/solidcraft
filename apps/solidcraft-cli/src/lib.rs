@@ -908,15 +908,14 @@ fn read_input(path: &str, InputOptions { check, validation, fail_on_import_warni
         session.param_check = check;
         return Ok(session);
     }
-    let v: Value = serde_json::from_slice(&bytes).map_err(|e| format!("{path}: {e}"))?;
-    if v.get("format").and_then(Value::as_str).is_some_and(|f| solidcraft_engine::doc::format::version_of(f).is_some()) {
+    if says_design(&bytes).map_err(|e| format!("{path}: {e}"))? {
         let opened = s.execute("doc.open", &json!({"path": path})).map_err(|e| e.to_string())?;
         for warning in opened["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str) {
             warn(warning);
         }
     } else {
         script_path(path)?;
-        let script = script_of(v)?;
+        let script = script_of(serde_json::from_slice(&bytes).map_err(|e| format!("{path}: {e}"))?)?;
         run_script_warning(&mut s, path, &script)?;
     }
     Ok(s)
@@ -1128,8 +1127,69 @@ fn is_script(path: &str) -> bool {
     if solidcraft_engine::io::is_design_container(&bytes) {
         return false;
     }
-    serde_json::from_slice::<Value>(&bytes)
-        .is_ok_and(|v| !v.get("format").and_then(Value::as_str).is_some_and(|f| solidcraft_engine::doc::format::version_of(f).is_some()))
+    says_design(&bytes).is_ok_and(|design| !design)
+}
+
+/// Whether JSON is a saved design, by its `format`; an error when it isn't JSON. Everything else in
+/// it is passed over rather than kept: a design's own reader holds it to a memory limit, which
+/// building the whole file here first would get round.
+fn says_design(bytes: &[u8]) -> serde_json::Result<bool> {
+    use serde::de::{DeserializeSeed, Deserializer, Error, IgnoredAny, MapAccess, SeqAccess, Visitor};
+
+    /// The text of the file's `format` (`top`), or of that value itself; `None` for anything else.
+    struct Format {
+        top: bool,
+    }
+    impl<'de> DeserializeSeed<'de> for Format {
+        type Value = Option<String>;
+        fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+            d.deserialize_any(self)
+        }
+    }
+    impl<'de> Visitor<'de> for Format {
+        type Value = Option<String>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("any JSON value")
+        }
+        fn visit_bool<E: Error>(self, _: bool) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_i64<E: Error>(self, _: i64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_u64<E: Error>(self, _: u64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_f64<E: Error>(self, _: f64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_unit<E: Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_str<E: Error>(self, text: &str) -> Result<Self::Value, E> {
+            Ok((!self.top).then(|| text.to_owned()))
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            while seq.next_element::<IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut format = None;
+            while let Some(key) = map.next_key::<String>()? {
+                if self.top && key == "format" {
+                    format = map.next_value_seed(Format { top: false })?;
+                } else {
+                    map.next_value::<IgnoredAny>()?;
+                }
+            }
+            Ok(format)
+        }
+    }
+
+    let mut json = serde_json::Deserializer::from_slice(bytes);
+    let format = Format { top: true }.deserialize(&mut json)?;
+    json.end()?;
+    Ok(format.is_some_and(|f| solidcraft_engine::doc::format::version_of(&f).is_some()))
 }
 
 /// `--json-out FILE`: where the JSON a command prints goes instead of stdout.
@@ -2848,8 +2908,39 @@ mod tests {
 
     use super::{
         MCP_SWITCH_FLAGS, MCP_VALUED_FLAGS, SCRIPT_ON_A_DESIGN, eval_problems, export_chord, known_args, measure_ok, one_positional, parse_exec_args,
-        parse_mcp_http_args, read_session, skipped_body_lines,
+        parse_mcp_http_args, read_session, says_design, skipped_body_lines,
     };
+
+    /// A file is a design by its own `format` alone, wherever that stands in it, and is read to its
+    /// end: a cut-off file or one with text after it is neither a design nor a script.
+    #[test]
+    fn a_design_is_told_from_a_script_by_its_format() {
+        for design in [
+            r#"{"format":"solidcraft/98","name":"A","features":[]}"#,
+            r#"{"name":"A","features":[{"format":1}],"format":"solidcraft/1"}"#,
+            r#"{"format":"solvecraft/3"}"#,
+            r#"{"format":"solidcraft/9999"}"#,
+        ] {
+            assert!(says_design(design.as_bytes()).unwrap(), "{design}");
+        }
+        for script in [
+            r#"{"commands":[{"command":"sketch.create","params":{"plane":"XY"}}]}"#,
+            r#"{"commands":[],"format":"mine/1"}"#,
+            r#"{"commands":[],"format":{"format":"solidcraft/98"}}"#,
+            r#"{"nested":{"format":"solidcraft/98"}}"#,
+            r#"["solidcraft/98"]"#,
+            r#""solidcraft/98""#,
+            r#"{"format":["solidcraft/98"]}"#,
+            "null",
+            "-1",
+            "1.5",
+        ] {
+            assert!(!says_design(script.as_bytes()).unwrap(), "{script}");
+        }
+        for broken in ["", "{", r#"{"format":"solidcraft/98""#, r#"{"format":"solidcraft/98"} x"#, "ISO-10303-21;"] {
+            assert!(says_design(broken.as_bytes()).is_err(), "{broken}");
+        }
+    }
 
     /// An argument that is not valid Unicode is refused, by name, never a crash (`std::env::args`
     /// panics on it) and never read with `�` in its bad part, which as a file to write would be
