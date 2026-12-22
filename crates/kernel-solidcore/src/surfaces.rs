@@ -1507,7 +1507,7 @@ pub fn thicken_opposite_sides(body: &Body, thickness: f64) -> Result<(Body, Hist
 /// Two offsets are sewn only along whole edges, and only where the faces they came from share
 /// an edge (#33587): one whose moved edge or corner only lands on another's is not welded to it
 /// ([`Sewing`]). Where the stitch sews otherwise, the faces are stitched again in the groups its
-/// sound seams join, put side by side unsewn.
+/// sound seams join, put side by side unsewn; where that fails, the first stitch stands.
 pub fn offset_faces(body: &Body, picked: &[usize], distance: f64, tolerance: f64) -> Result<Body> {
     offset_faces_sewn(body, picked, distance, tolerance, true)
 }
@@ -1529,7 +1529,14 @@ fn offset_faces_sewn(body: &Body, picked: &[usize], distance: f64, tolerance: f6
         let sewing = Sewing::of(body, picked, distance, tol, &c, &offsets, result.record(), h.as_ref());
         if !sewing.faithful {
             let groups = if regroup { sewing.groups(picked.len()) } else { (0..picked.len()).map(|k| vec![k]).collect() };
-            return offsets_apart(body, picked, &groups, distance, tolerance);
+            match offsets_apart(body, picked, &groups, distance, tolerance) {
+                Ok(apart) => return Ok(apart),
+                // Where the groups cannot be put apart, the stitch of all of them stands; a stop
+                // is passed on.
+                Err(e) => {
+                    unless_stopped(e)?;
+                }
+            }
         }
     }
     let offset = |k: usize, _: usize| FaceOrigin::Offset { operand: 0, face: picked.get(k).copied().unwrap_or(0) };
@@ -1545,15 +1552,17 @@ fn offset_faces_sewn(body: &Body, picked: &[usize], distance: f64, tolerance: f6
 /// on its own ([`offset_faces_sewn`], face by face where that stitch sews what the sources do not
 /// join either), and the groups put side by side unsewn: no group's faces share an edge with
 /// another's in `body` along which they were sewn soundly. A group whose own stitch fails goes
-/// face by face: the stitch of all the faces succeeded, so the fallback refuses nothing main built
-/// for want of a group's stitch.
+/// face by face; where a face cannot be offset on its own either, or the groups cannot be put side
+/// by side, this is an error and the caller keeps the stitch of all the faces, so nothing that
+/// stitch built is refused. A stop is passed on at once.
 fn offsets_apart(body: &Body, picked: &[usize], groups: &[Vec<usize>], distance: f64, tolerance: f64) -> Result<Body> {
     let mut made = Vec::new();
     for g in groups {
         let faces: Vec<usize> = g.iter().filter_map(|k| picked.get(*k).copied()).collect();
         match offset_faces_sewn(body, &faces, distance, tolerance, false) {
             Ok(m) => made.push(m),
-            Err(_) if faces.len() > 1 => {
+            Err(e) if faces.len() > 1 => {
+                unless_stopped(e)?;
                 for f in &faces {
                     made.push(offset_faces_sewn(body, &[*f], distance, tolerance, false)?);
                 }
