@@ -148,7 +148,9 @@ supported yet. Chamfer cuts a corner with an arc, a conic or a spline side the s
 side is cut back exactly, on its own curve, to its point at the chamfer distance from the corner,
 and a line joins the two cut ends. Fillet and chamfer take
 several corners at once: pick the corners, set the size once, and every corner is rounded or
-cut alike in one undo step.
+cut alike in one undo step. A fillet radius that needs the whole length of a line removes that
+line, as when both ends of a slot are rounded. A message names the line and offers **Undo**,
+because a smaller radius later does not bring the line back.
 
 Line draws a chain: each click adds a segment from the last point, and a right-click or Esc
 ends the chain. A click on the chain's first point closes the outline and ends the chain; the
@@ -342,7 +344,7 @@ constrain and dimension the sketch's own geometry to it. The constraint tools an
 take a model edge or vertex directly, and another sketch's curve too: the click projects it
 into the sketch first (the status line says so) and uses the projection. Projected points
 carry their projection or lost colours, Break Link sits with the projection's actions, and
-projections are listed under their sketch in the browser and history.
+projections are listed under their sketch in the browser; the history lists them too with "Show sketch contents" in its ⋯ menu.
 A consistent constraint only between projections is kept and reported as redundant, as on
 other fixed geometry. Commands can request `if_redundant: "refuse"` to refuse it instead.
 A conflicting constraint is always refused. A dimension on projected geometry alone can
@@ -583,8 +585,18 @@ kind of spline as a path or a rail.
 **3D Sketch**, in the menu of the Model tab's Sketch panel, starts such a sketch in one step: it
 asks for no plane, turns 3D Sketch on and starts 3D Line, and the view stays as it is. The sketch
 rests on the XY origin plane of the active component, so a click in empty space lands there. To
-leave that plane, snap to a vertex, edge or face of the model or to a point already drawn in 3D,
-or finish the line, click one of its points and drag the X, Y or Z arrow.
+leave that plane, press Tab for another one (see 3D Line below), snap to a vertex, edge or face of
+the model or to a point already drawn in 3D, or finish the line, click one of its points and drag
+the X, Y or Z arrow.
+
+**3D Line** draws in a plane. A click that snaps to nothing lands on that plane, at any angle,
+as a line does in a flat sketch. The plane starts parallel to the sketch plane and passes
+through the last point you clicked, or through the sketch origin before the first. Press Tab to
+step it through XY, YZ and ZX: draw the segments that lie in one plane, press Tab where the path
+turns into the next, and carry on. They are the active component's planes, so in a component you
+turned they turn with it. The status bar and a label beside the cursor name the plane.
+It stays as it is after each point and while you orbit, pan or zoom, until you press Tab again
+or start the tool again. In a flat sketch, and in every other tool, Tab does what it did before.
 
 **Fillet** rounds the corner where two 3D lines share an end point, for the bends of a tube or
 pipe path: pick the two lines and give the radius. Both lines are shortened and a 3D arc in

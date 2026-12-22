@@ -202,6 +202,9 @@ pub enum Asm {
         /// The listed pair chosen to mark intended or unmark (#32248), and why, as typed.
         pick: usize,
         reason: String,
+        /// The design the result is for: a result for a design since changed (undo, a script)
+        /// is dropped, so its Mark intended and Unmark never act on pairs it no longer lists.
+        design: std::sync::Weak<solidcraft_engine::doc::Document>,
     },
     /// Socket Reach (#21884): a socket's space about a picked circular edge, and the parts in it.
     SocketReach {
@@ -344,9 +347,10 @@ pub struct JointForm {
     /// Primary-origin resolution is reused until the authored picks or source revision change.
     alignment_primary_key: Option<u64>,
     alignment_primary_cache: [Option<JointOrigin>; 2],
-    /// Edit Joint, per side, kept with `alignment_primary_cache`: why the joint's own origin
-    /// can't be found, and why the side as the dialog has it now can't (#32614).
+    /// Edit Joint, per side: why the joint's own origin can't be found, and what to pick again
+    /// for it (#32614). Worked out again when the picks, the alignments or the design change.
     lost_sides: [LostSide; 2],
+    lost_sides_key: Option<u64>,
     /// Backend A/B -> primary UI row, captured when this creation dialog opens.
     pub primary_order: [usize; 2],
     /// As-built: each component picked whole (its Browser row, or the component selected when
@@ -359,7 +363,16 @@ pub struct JointForm {
 #[derive(Clone, Debug, Default)]
 struct LostSide {
     saved: Option<String>,
-    now: Option<String>,
+    now: Option<(LostPick, String)>,
+}
+
+/// What of a lost side is to be picked again.
+#[derive(Clone, Copy, Debug)]
+enum LostPick {
+    /// The side's own reference, the Component row.
+    Component,
+    /// The side's alignment, in this of the two Alignment rows.
+    Alignment(usize),
 }
 
 #[derive(Clone, Debug, Default)]
@@ -408,23 +421,38 @@ impl JointForm {
             alignment_primary_key: None,
             alignment_primary_cache: [None, None],
             lost_sides: Default::default(),
+            lost_sides_key: None,
             primary_order: [0, 1],
             whole_components: Vec::new(),
         }
     }
 
-    fn select_kind(&mut self, kind: usize) {
+    fn select_kind(&mut self, kind: usize, doc: &solidcraft_engine::doc::Document) {
         if self.kind == kind {
             return;
         }
         (self.search, self.found_note, self.searched) = (None, None, None);
         self.found.clear();
+        let (old, old_index) = (self.joint_kind(), self.kind);
         let draft = JointValueDraft { limits: std::mem::take(&mut self.limits), dynamics: std::mem::take(&mut self.dynamics) };
-        self.value_drafts.insert(self.kind, draft);
         let saved = self.value_drafts.remove(&kind).unwrap_or_default();
         self.limits = saved.limits;
         self.dynamics = saved.dynamics;
         self.kind = kind;
+        self.fit_limits(doc);
+        // A value both types have under the same name (a Revolute's and a Cylindrical's angle, a
+        // Slider's and a Cylindrical's distance) means the same thing in both: the limits and
+        // dynamics typed for it stay (owner, 2026-12-17). An angle never becomes a length.
+        for (i, name) in self.joint_kind().dofs().iter().enumerate() {
+            let Some(from) = old.dofs().iter().position(|n| n == name) else { continue };
+            if let Some(row) = draft.limits.get(from).filter(|row| row.0) {
+                self.limits[i] = row.clone();
+            }
+            if let Some(row) = draft.dynamics.get(from).filter(|row| row.iter().any(|v| !v.trim().is_empty())) {
+                self.dynamics[i] = row.clone();
+            }
+        }
+        self.value_drafts.insert(old_index, draft);
     }
 
     pub(crate) fn length_fields(&mut self) -> Vec<&mut String> {
@@ -564,6 +592,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
                 check: None,
                 pick: 0,
                 reason: String::new(),
+                design: std::sync::Weak::new(),
             },
             vec![SelInput::new("Bodies (all if none)", BODIES, true)],
         ),
@@ -1175,7 +1204,12 @@ pub fn edit_link(app: &SolveApp, index: usize) -> Option<Dialog> {
         let scale = unit(is_angle(l.b, l.ib)) / unit(is_angle(l.a, l.ia));
         let pos = |id: u64| s.doc.assembly.joints.iter().position(|j| j.id == id);
         let (Some(a), Some(b)) = (pos(l.a), pos(l.b)) else { return None };
-        let offset = if is_angle(l.b, l.ib) { num(l.offset.to_degrees(), "deg") } else { crate::length_input::model(&s.doc, l.offset) };
+        // An offset typed as an expression comes back as typed, so applying keeps it following.
+        let offset = match &l.offset_expr {
+            Some(e) => e.clone(),
+            None if is_angle(l.b, l.ib) => num(l.offset.to_degrees(), "deg"),
+            None => crate::length_input::model(&s.doc, l.offset),
+        };
         let ratio = crate::dialogs_coupling::trim(l.ratio / scale);
         return Some(Dialog::new(
             Kind::Assembly(Asm::MotionLink { drafts: Default::default(), a, b, ia: l.ia, ib: l.ib, ratio, offset, editing: Some(index) }),
@@ -2150,13 +2184,15 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
                     let _ = app.run("occurrence.ground", json!({ "occurrence":held.occurrence,"grounded":false }));
                 }
             }
+            refresh_lost_sides(&app.session, f, inputs);
             for (i, line) in joint_error_lines(app, f).iter().enumerate() {
-                host.show([Field::error_status(&format!("joint_error_{i}"), line)]);
+                let target = format!("dialog:joint_error_{i}");
+                host.show([Field::error_status(&format!("joint_error_{i}"), line).target(&target)]);
             }
             let mut selected = f.kind;
             host.show([Field::choice("jt_type", "Type", &mut selected, &TYPE_LABELS)]);
             kind_icons(host, &mut selected);
-            f.select_kind(selected);
+            f.select_kind(selected, &app.session.doc);
             let hint = default_joint_name(&app.session.doc, f.joint_kind());
             enter |= host.show([Field::text("name", "Name", &mut f.name, &hint)]);
             f.fit_limits(&app.session.doc);
@@ -2452,7 +2488,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
         Asm::Coupling(f) => enter |= crate::dialogs_coupling::rows(app, host, f, inputs),
         Asm::Cam(f) => enter |= crate::dialogs_coupling::cam::rows(app, host, f, inputs),
         Asm::Constrain(f) => enter |= crate::dialogs_constrain::rows(app, host, f, inputs, active),
-        Asm::Interference { result, overlaps, of, clearance, check, pick, reason } => {
+        Asm::Interference { result, overlaps, of, clearance, check, pick, reason, design } => {
             let picked: Vec<Sel> = inputs.first().map(|i| i.items.clone()).unwrap_or_default();
             if let Some(c) = check.take() {
                 match c.reply.lock().map(|mut r| r.take()).map_err(|_| ()) {
@@ -2464,12 +2500,17 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
                     // channel, undo). A poisoned lock (its thread panicked) leaves nothing.
                     Ok(Some((r, o))) => {
                         if c.design.upgrade().is_some_and(|d| std::sync::Arc::ptr_eq(&d, &app.session.doc)) {
-                            (*result, *overlaps, *of) = (Some(r), o, c.of);
+                            (*result, *overlaps, *of, *design) = (Some(r), o, c.of, c.design);
                         }
                         host.request_frame_after(std::time::Duration::ZERO);
                     }
                     Err(()) => {}
                 }
+            }
+            // A result for a design since changed (undo, a script, an agent) is dropped with its
+            // shapes, as Socket Reach's: Compute runs it again.
+            if result.is_some() && !design.upgrade().is_some_and(|d| std::sync::Arc::ptr_eq(&d, &app.session.doc)) {
+                (*result, *overlaps) = (None, Vec::new());
             }
             enter |= host.show([Field::expr("clearance", "Clearance", clearance, "")]);
             let mut action = false;
@@ -2952,36 +2993,41 @@ const MAX_PAIR_CHOICES: usize = 200;
 enum Listed {
     /// A clash or a near miss: it can be marked intended.
     Clash,
-    /// Intended, with why, and the saved contact's sides to unmark it by (`None`: declared for
-    /// this session only, which is not saved and has nothing to unmark).
-    Intended { reason: String, saved: Option<(Value, Value)> },
+    /// Intended, with why, the saved contact's sides to unmark it by (`None`: declared for this
+    /// session only, which is not saved and has nothing to unmark), and whether the session
+    /// declares it too (it then stays intended after Unmark until the session ends).
+    Intended { reason: String, saved: Option<(Value, Value)>, session: bool },
 }
 
 /// The pairs an `inspect.clearance` reply lists that can be marked intended (`overlaps` and
-/// `near`) or unmarked (`intended`), each once, in the reply's order, at most
-/// [`MAX_PAIR_CHOICES`] of them.
+/// `near`) or unmarked (`intended`), each once, in the reply's order: at most
+/// [`MAX_PAIR_CHOICES`] clashes and as many intended pairs, so a check with a great many
+/// clashes still offers every intended pair it can to unmark.
 fn listed_pairs(r: &Value) -> Vec<(String, String, Listed)> {
     let text = |v: &Value, k: &str| v[k].as_str().unwrap_or_default().to_string();
     // A saved side as `assembly.intended_contact.remove` takes it: the body's name or the occurrence's id.
-    let side = |v: &Value| v.get("body").cloned().or_else(|| v.get("occurrence").cloned());
+    let side = |v: &Value| v.get("body").or_else(|| v.get("occurrence")).or_else(|| v.get("gone_body")).cloned();
     let mut seen: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
     let mut pairs = Vec::new();
-    for key in ["overlaps", "near", "intended"] {
-        for hit in r[key].as_array().into_iter().flatten() {
-            if pairs.len() >= MAX_PAIR_CHOICES {
-                return pairs;
+    for keys in [&["overlaps", "near"][..], &["intended"][..]] {
+        let mut taken = 0;
+        for hit in keys.iter().flat_map(|key| r[*key].as_array().into_iter().flatten().map(move |hit| (*key, hit))) {
+            if taken >= MAX_PAIR_CHOICES {
+                break;
             }
+            let (key, hit) = hit;
             let (a, b) = (text(hit, "a"), text(hit, "b"));
             if !seen.insert((a.clone(), b.clone())) {
                 continue;
             }
             let listed = if key == "intended" {
                 let saved = hit.get("saved").and_then(|s| Some((side(&s["a"])?, side(&s["b"])?)));
-                Listed::Intended { reason: text(hit, "reason"), saved }
+                Listed::Intended { reason: text(hit, "reason"), saved, session: hit["session"].as_bool().unwrap_or(false) }
             } else {
                 Listed::Clash
             };
             pairs.push((a, b, listed));
+            taken += 1;
         }
     }
     pairs
@@ -3000,13 +3046,27 @@ fn intended_controls(app: &mut SolveApp, host: &mut impl ToolBody, r: &Value, pi
     let Some((a, b, listed)) = pairs.get(*pick) else { return false };
     let mut clicked = false;
     let (command, params) = match listed {
-        Listed::Intended { reason: why, saved } => {
+        Listed::Intended { reason: why, saved, session } => {
             host.show([Field::value("intended_saved_reason", tr!("dialog.intended_reason"), why)]);
             let Some((sa, sb)) = saved else {
                 // Declared for this session by `inspect.interference`: nothing saved to unmark.
                 host.show([Field::hint("intended_session", tr!("dialog.intended_session"))]);
                 return false;
             };
+            if *session {
+                // Saved, and declared for this session too: Unmark removes the saved contact only.
+                host.show([Field::hint("intended_session_too", tr!("dialog.intended_session_too"))]);
+            }
+            // A saved side that is an occurrence means every body under it: Unmark removes the
+            // whole contact, so say which, before it is pressed.
+            if sa.is_u64() || sb.is_u64() {
+                let name = |v: &Value| match v.as_u64() {
+                    Some(id) => app.session.doc.occurrences.iter().find(|o| o.id == id).map_or_else(|| id.to_string(), |o| o.name.clone()),
+                    None => v.as_str().unwrap_or_default().to_string(),
+                };
+                let contact = format!("{} · {}", name(sa), name(sb));
+                host.show([Field::hint("intended_unmark_scope", &tr!("dialog.intended_unmark_scope", contact = &contact))]);
+            }
             host.show([Field::action("intended_unmark", tr!("dialog.intended_unmark"), true, &mut clicked)]);
             ("assembly.intended_contact.remove", json!({ "a": sa, "b": sb }))
         }
@@ -3222,22 +3282,69 @@ fn resolve_primary_alignment_origin(s: &Session, f: &JointForm, inputs: &[SelInp
     s.joint_origin_for_alignment(&snap.param).ok()
 }
 
-/// Which sides of the joint being edited can't be found, with `f.alignment_primary_cache` just
-/// resolved. A side that was lost stays so until a pick in its place is found.
-fn lost_sides(s: &Session, f: &JointForm) -> [LostSide; 2] {
+/// A joint origin's alignment, for the origins that can have one.
+fn origin_alignment(o: &mut JointOrigin) -> Option<&mut Option<XRef>> {
+    match &mut o.snap {
+        Snap::FaceCenter { x, .. } | Snap::CircleCenter { x, .. } | Snap::Plane { x, .. } | Snap::Axis { x, .. } | Snap::SketchPoint { x, .. } => {
+            Some(x)
+        }
+        _ => None,
+    }
+}
+
+/// Which sides of the joint being edited can't be found, as the joint has them and as OK would
+/// leave them. A side that was lost stays so until what is picked in its place is found: the
+/// side's own reference first, then the alignment it keeps.
+fn lost_sides(s: &Session, f: &JointForm, inputs: &[SelInput]) -> [LostSide; 2] {
     let Some(j) = f.editing.and_then(|id| s.doc.assembly.joints.iter().find(|j| j.id == id)) else { return Default::default() };
     let st = s.model.state();
     let why = |o: &JointOrigin| solidcraft_engine::doc::joints::resolve_origin(&s.doc, &st, o).err().map(|e| e.to_string());
-    let side = |saved: &JointOrigin, now: &Option<JointOrigin>| {
-        let Some(lost) = why(saved) else { return LostSide::default() };
-        let now = match now {
-            Some(o) if o != saved => why(o),
-            _ => Some(lost.clone()),
+    std::array::from_fn(|side| {
+        let mut saved = if side == 0 { j.a.clone() } else { j.b.clone() };
+        let Some(lost) = why(&saved) else { return LostSide::default() };
+        let Some(mut origin) = alignment_primary_origin(s, f, inputs, side) else {
+            return LostSide { saved: Some(lost.clone()), now: Some((LostPick::Component, lost)) };
         };
+        // The alignment the joint follows, and whether OK keeps it: it was neither cleared nor
+        // picked again.
+        let alignment = origin_alignment(&mut saved).and_then(Option::take).filter(|x| matches!(x, XRef::Planar { .. } | XRef::Reference { .. }));
+        let row = f.alignment_order.iter().position(|at| *at == side).unwrap_or(side);
+        let kept = f.alignment[side].is_some() && sel_items(inputs, f.alignment_base() + row).is_empty();
+        if alignment.is_some()
+            && let Some(x) = origin_alignment(&mut origin)
+        {
+            *x = None;
+        }
+        let mut now = why(&origin).map(|reason| (LostPick::Component, reason));
+        if now.is_none()
+            && kept
+            && alignment.is_some()
+            && let Some(x) = origin_alignment(&mut origin)
+        {
+            *x = alignment;
+            now = why(&origin).map(|reason| (LostPick::Alignment(row), reason));
+        }
         LostSide { saved: Some(lost), now }
-    };
-    let [a, b] = &f.alignment_primary_cache;
-    [side(&j.a, a), side(&j.b, b)]
+    })
+}
+
+/// Bring `f.lost_sides` up to date for a joint in error. Apart from the preview, which waits while
+/// an offset is half typed.
+fn refresh_lost_sides(s: &Session, f: &mut JointForm, inputs: &[SelInput]) {
+    use std::hash::{Hash, Hasher};
+    if !f.editing.is_some_and(|id| s.joint_issues().errors.contains_key(&id)) {
+        return;
+    }
+    let mut key = std::collections::hash_map::DefaultHasher::new();
+    (alignment_primary_key(s, f, inputs), f.alignment_order, f.alignment.each_ref().map(Option::is_some)).hash(&mut key);
+    for input in inputs.iter().skip(f.alignment_base()) {
+        input.items.is_empty().hash(&mut key);
+    }
+    let key = Some(key.finish());
+    if f.lost_sides_key != key {
+        f.lost_sides = lost_sides(s, f, inputs);
+        f.lost_sides_key = key;
+    }
 }
 
 /// What Edit Joint says of a joint the last solve left out (#32614): each side still to be picked
@@ -3254,10 +3361,22 @@ fn joint_error_lines(app: &SolveApp, f: &JointForm) -> Vec<String> {
         .into_iter()
         .zip(&f.lost_sides)
         .filter_map(|(side, lost)| {
-            let reason = crate::i18n::tr_diagnostic(lost.now.as_ref()?);
-            Some(tr!("joint.pick_side_again", joint = &crate::i18n::tr_name(&j.name), side = solidcraft_ui_text::tr_label(side), reason = &reason))
+            let (pick, reason) = lost.now.as_ref()?;
+            let pick = match pick {
+                LostPick::Component => solidcraft_ui_text::tr_label(side),
+                LostPick::Alignment(0) => solidcraft_ui_text::tr_by_id("dialog.alignment_1_optional"),
+                LostPick::Alignment(_) => solidcraft_ui_text::tr_by_id("dialog.alignment_2_optional"),
+            };
+            let reason = crate::i18n::tr_diagnostic(reason);
+            Some(tr!("joint.pick_side_again", joint = &crate::i18n::tr_name(&j.name), side = pick, reason = &reason))
         })
         .collect()
+}
+
+/// Whether Edit Joint already says, beside its picks, what to pick again for the refusal `error`.
+pub(crate) fn names_lost_pick(d: &Dialog, error: &str) -> bool {
+    let Kind::Assembly(Asm::Joint(f)) = &d.kind else { return false };
+    f.editing.is_some() && f.lost_sides.iter().filter_map(|side| side.now.as_ref()).any(|(_, reason)| error.contains(reason.as_str()))
 }
 
 fn alignment_occurrences(s: &Session, f: &JointForm, inputs: &[SelInput]) -> Option<[u64; 2]> {
@@ -3275,7 +3394,6 @@ pub(crate) fn resolve_alignment_order(s: &Session, d: &mut Dialog, interaction: 
     let key = alignment_primary_key(s, f, &d.inputs);
     if f.alignment_primary_key != Some(key) {
         f.alignment_primary_cache = std::array::from_fn(|side| resolve_primary_alignment_origin(s, f, &d.inputs, side));
-        f.lost_sides = lost_sides(s, f);
         f.alignment_primary_key = Some(key);
     }
     let supported = (0..2).all(|side| {
@@ -3374,10 +3492,13 @@ pub(crate) fn update_alignment_order(app: &mut SolveApp) {
 }
 
 pub(crate) fn alignment_input_available(d: &Dialog, index: usize) -> bool {
-    if alignment_side(&d.kind, index).is_none() {
+    let Some(side) = alignment_side(&d.kind, index) else { return true };
+    let Kind::Assembly(Asm::Joint(f)) = &d.kind else { return false };
+    // One the joint already has can be picked again whatever the other row holds: when it is
+    // lost, Edit Joint asks for that (#32614).
+    if f.alignment[side].is_some() && f.alignment_origin_problem.is_none() {
         return true;
     }
-    let Kind::Assembly(Asm::Joint(f)) = &d.kind else { return false };
     if !f.alignment_order_ready {
         return false;
     }
@@ -5163,21 +5284,30 @@ pub fn browser_joints(app: &mut SolveApp, rows: &mut crate::ui_kit::browser::Row
     use crate::browser::{Row, Spec, is_open, node_row, toggle};
     let mut joints: Vec<(u64, String, JointKind, bool, Option<Constraint>)> =
         app.session.doc.assembly.joints.iter().map(|j| (j.id, j.name.clone(), j.kind, j.suppressed, j.constraint)).collect();
+    let mut origins: Vec<String> = app.session.doc.assembly.origins.iter().map(|o| o.name.clone()).collect();
     app.tree.picked_joints.retain(|p| joints.iter().any(|j| j.0 == *p));
     // A search keeps the joints that match (the folder's eye stays the folder's own), from every
     // level: the subassemblies' Joints rows aren't drawn while searching.
     let searching = app.tree.search.on();
     if let Some(hits) = app.tree.search.hits() {
         joints.retain(|j| hits.joint(j.0));
+        origins.retain(|name| hits.joint_origin(name));
     }
-    if joints.is_empty() {
+    if joints.is_empty() && origins.is_empty() {
         return None;
     }
-    // Otherwise it lists the design's own joints; a subassembly lists the joints inside it. The
-    // row stays while any joint has a glyph, for its eye, which hides them all.
+    // Otherwise it lists the joints of the assembly being edited: the design's own, or while a
+    // subassembly is edited in place, that subassembly's. Each subassembly lists its own joints
+    // in its own row. The row stays while any joint has a glyph, for its eye, which hides them all.
     if !searching {
         let doc = app.session.doc.clone();
-        joints.retain(|j| design_owns_joint(&doc, j.0));
+        match edited_assembly(&app.session) {
+            Some((path, component)) => {
+                let owned: HashSet<u64> = owned_joints(&doc, &path, component).into_iter().map(|j| j.id).collect();
+                joints.retain(|j| owned.contains(&j.0));
+            }
+            None => joints.retain(|j| design_owns_joint(&doc, j.0)),
+        }
     }
     // Drawn like every other browser node (its fold, eye and rows publish `fold:Joints`,
     // `eye:Joints`, `row:<name>`). The folder's eye is its own: hiding it hides every joint's
@@ -5216,6 +5346,8 @@ pub fn browser_joints(app: &mut SolveApp, rows: &mut crate::ui_kit::browser::Row
     let mut dialog: Option<Dialog> = None;
     let mut hovered = None;
     let hidden = joint_eye_note(folder_shown);
+    // A match on an origin alone does not bring unrelated motion links into the search.
+    let links = if searching && joints.is_empty() { Vec::new() } else { link_rows(&app.session) };
     for (id, name, kind, suppressed, constraint) in joints {
         let visible = app.session.joint_visible(id);
         let selected = app.tree.picked_joints.contains(&id);
@@ -5223,6 +5355,8 @@ pub fn browser_joints(app: &mut SolveApp, rows: &mut crate::ui_kit::browser::Row
         let emphasis = app.tree.search.hits().and_then(|h| h.span(&name));
         let (icon, tip) = joint_look(kind, constraint);
         let status_tip = joint_status_tip(app, id, &name, &tip, "");
+        // The two placements it joins, as the placements' own folders name them.
+        let joined = joined_names(&app.session.doc, id);
         let r = node_row(
             rows,
             Spec { key: &joint_key, item: true, class: crate::browser::class::JOINT, ..Default::default() },
@@ -5231,6 +5365,7 @@ pub fn browser_joints(app: &mut SolveApp, rows: &mut crate::ui_kit::browser::Row
                 eye: Some(visible),
                 icon,
                 label: &name,
+                secondary: &joined,
                 name: true,
                 rename: true,
                 selected,
@@ -5274,9 +5409,9 @@ pub fn browser_joints(app: &mut SolveApp, rows: &mut crate::ui_kit::browser::Row
             crate::context_menu::open_for(app, at, crate::context_menu::Target::Joint { id });
         }
     }
+    crate::browser::joint_origin_rows(app, rows, depth + 1, origins, hidden.as_deref());
     // Then a row per motion link (Motion Link, Gear, Rack and Pinion, Screw and Cam): the links
     // were only ever in `joint.list`, so they could not be seen, changed or deleted here (#6825).
-    let links = link_rows(&app.session);
     let n = app.session.doc.assembly.links.len();
     app.tree.picked_links.retain(|i| *i < n);
     for (index, label, icon, tip) in links {
@@ -5638,6 +5773,21 @@ pub(crate) fn owned_joints(doc: &std::sync::Arc<solidcraft_engine::doc::Document
     .unwrap_or_default()
 }
 
+/// The subassembly being edited in place, as its placement path and component: the active
+/// component when it places parts of its own, else the nearest assembly above it (a part edited
+/// in place inside a subassembly is in that subassembly). `None` when that is the design itself.
+pub(crate) fn edited_assembly(s: &Session) -> Option<(Vec<u64>, u64)> {
+    let doc = &s.doc;
+    if s.active_component == 0 {
+        return None;
+    }
+    let path = s.active_occurrence_path.clone().unwrap_or_else(|| doc.first_path(s.active_component));
+    (1..=path.len()).rev().find_map(|depth| {
+        let component = doc.occurrences.iter().find(|o| o.id == path[depth - 1])?.component;
+        doc.occurrences.iter().any(|o| o.parent == component).then(|| (path[..depth].to_vec(), component))
+    })
+}
+
 /// Whether joint `id` belongs to the design itself rather than to a subassembly inside it
 /// (one of its sides is a placement of the design's own, or a part reached through one).
 pub(crate) fn design_owns_joint(doc: &std::sync::Arc<solidcraft_engine::doc::Document>, id: u64) -> bool {
@@ -5676,6 +5826,14 @@ struct JointIndex {
     design: std::collections::HashSet<u64>,
     /// The name of each subassembly placement that owns a joint, for its "Joints in …" folders.
     owner_names: std::collections::HashMap<u64, String>,
+    /// Per joint: the two placements it joins, one level below its owner ("Base:1 – Arm:1"),
+    /// shown beside it in its owner's Joints row.
+    joined: std::collections::HashMap<u64, String>,
+}
+
+/// The two placements joint `id` joins in the assembly that owns it ("Base:1 – Arm:1").
+pub(crate) fn joined_names(doc: &std::sync::Arc<solidcraft_engine::doc::Document>, id: u64) -> String {
+    with_joint_index(doc, |index| index.joined.get(&id).cloned()).unwrap_or_default()
 }
 
 /// The name of the subassembly placed at `owner`, which owns some of the design's joints.
@@ -5699,7 +5857,12 @@ fn placement_joint_index(doc: &solidcraft_engine::doc::Document) -> JointIndex {
     let mut index = JointIndex::default();
     let mut attach: HashMap<u64, Vec<PlacementJoint>> = HashMap::new();
     for (order, j) in doc.assembly.joints.iter().enumerate() {
-        let owner = j.owner(doc);
+        // A joint attaches, on each side, the placement one level below the assembly that owns
+        // it: a part or subassembly placed in that assembly. A part deeper down lists only the
+        // joints of the assembly it is placed in, never those of an assembly further up. A side
+        // on the owner's own bodies attaches nothing, and is named after the owner's placement.
+        let (owned_at, at_a, at_b) = j.attaches(doc);
+        let owner = owned_at.last().copied().unwrap_or(0);
         if owner != 0 && !index.owner_names.contains_key(&owner) {
             let name = component_of.get(&owner).and_then(|c| component_names.get(c)).map(|n| (*n).to_string()).unwrap_or_default();
             index.owner_names.insert(owner, name);
@@ -5713,19 +5876,23 @@ fn placement_joint_index(doc: &solidcraft_engine::doc::Document) -> JointIndex {
             other: other.to_string(),
             owner,
         };
+        let (name_a, name_b) = (name_of(at_a.unwrap_or(j.a.occurrence)), name_of(at_b.unwrap_or(j.b.occurrence)));
+        // The assembly's own rows name both placements the joint joins, as a placement's folder
+        // names the one it joins that placement to.
+        let joined = [name_a.as_str(), name_b.as_str()].into_iter().filter(|n| !n.is_empty()).collect::<Vec<_>>().join(" – ");
         if owner == 0 {
             index.design.insert(j.id);
         } else if linked.contains(&j.id) {
-            index.owned_by_occurrence.entry(owner).or_default().push((order, joint("")));
+            index.owned_by_occurrence.entry(owner).or_default().push((order, joint(&joined)));
         } else if let Some(component) = component_of.get(&owner) {
-            index.owned_by_component.entry(*component).or_default().push((order, joint("")));
+            index.owned_by_component.entry(*component).or_default().push((order, joint(&joined)));
         }
-        // The folders of the joints that attach a placement leave out those it owns itself.
-        if j.a.occurrence != owner {
-            attach.entry(j.a.occurrence).or_default().push(joint(&name_of(j.b.occurrence)));
+        index.joined.insert(j.id, joined);
+        if let Some(at) = at_a {
+            attach.entry(at).or_default().push(joint(&name_b));
         }
-        if j.b.occurrence != j.a.occurrence && j.b.occurrence != owner {
-            attach.entry(j.b.occurrence).or_default().push(joint(&name_of(j.a.occurrence)));
+        if let Some(at) = at_b.filter(|b| Some(*b) != at_a) {
+            attach.entry(at).or_default().push(joint(&name_a));
         }
     }
     index.attach = attach.into_iter().map(|(o, list)| (o, list.into())).collect();
@@ -5743,18 +5910,7 @@ mod pick_tests;
 /// Is a named joint origin's triad drawn: its occurrence shown (with its parents), and the
 /// Joints folder shown in the design and on that placement. Hidden hardware keeps no triad.
 pub fn origin_drawn(s: &Session, name: &str) -> bool {
-    let Some(o) = s.doc.assembly.origins.iter().find(|o| o.name == name) else { return false };
-    if s.folder_hidden("c0/joints") {
-        return false;
-    }
-    if o.origin.occurrence == 0 {
-        return true;
-    }
-    let Some(occ) = s.doc.occurrences.iter().find(|x| x.id == o.origin.occurrence) else { return false };
-    // The origin's own placement, not its component's first one (copies hide separately).
-    let mut path = s.doc.first_path(occ.parent);
-    path.push(occ.id);
-    s.occurrence_visible(&path) && !s.folder_hidden(&format!("{}/joints", Session::folder_scope(&path)))
+    s.joint_origin_drawn(name)
 }
 
 /// Named joint origins in the viewport: a small triad where each sits.
@@ -5772,7 +5928,9 @@ pub fn origins(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
                 painter.line_segment([c, tip], Stroke::new(2.0, col));
             }
         }
-        painter.circle(c, 4.5, t.panel, Stroke::new(1.5, t.text));
+        let picked = app.session.selection.iter().any(|s| matches!(s, Sel::JointOrigin { name: n } if *n == name));
+        let rim = if picked { Stroke::new(2.5, t.sel_edge) } else { Stroke::new(1.5, t.text) };
+        painter.circle(c, 4.5, t.panel, rim);
     }
 }
 
@@ -5797,9 +5955,25 @@ pub fn drawn_joints(app: &SolveApp) -> Vec<(u64, bool)> {
         .collect()
 }
 
+struct ProvisionalOccurrenceSizes {
+    rev: u64,
+    world: std::sync::Weak<solidcraft_engine::doc::ModelState>,
+    cold_indices: Vec<usize>,
+    sizes: std::collections::HashMap<u64, f64>,
+}
+
 thread_local! {
     /// The size (box diagonal) of each occurrence's bodies, for the design revision it was found in.
     static OCCURRENCE_SIZES: std::cell::RefCell<Option<(u64, std::collections::HashMap<u64, f64>)>> = const { std::cell::RefCell::new(None) };
+    /// Provisional outline-backed occurrence sizes for a revision that still has cold bodies,
+    /// reused across frames at the same revision as long as none of those cold bodies became meshed.
+    static PROVISIONAL_OCCURRENCE_SIZES: std::cell::RefCell<Option<ProvisionalOccurrenceSizes>> = const { std::cell::RefCell::new(None) };
+    #[cfg(test)]
+    static OCCURRENCE_SIZES_COMPUTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn body_is_meshed(b: &solidcraft_engine::doc::ModelBody) -> bool {
+    b.mesh_bounds_made() || b.mesh_in_place_made() || b.cached_mesh().is_some()
 }
 
 /// The size (box diagonal, mm) of each occurrence's bodies, including those of the occurrences
@@ -5810,23 +5984,55 @@ fn occurrence_sizes(s: &Session) -> std::collections::HashMap<u64, f64> {
     if let Some(v) = OCCURRENCE_SIZES.with(|o| o.borrow().as_ref().filter(|(k, _)| *k == rev).map(|(_, v)| v.clone())) {
         return v;
     }
-    let model = s.model.state();
     let Ok(world) = s.world_state() else { return std::collections::HashMap::new() };
-    let bodies = crate::preview::by_name(&world);
+    if let Some(v) = PROVISIONAL_OCCURRENCE_SIZES.with(|p| {
+        let borrow = p.borrow();
+        let cached = borrow.as_ref()?;
+        let same_world = cached.world.upgrade().is_some_and(|w| std::sync::Arc::ptr_eq(&w, &world));
+        if cached.rev == rev && same_world && cached.cold_indices.iter().all(|&idx| world.bodies.get(idx).is_some_and(|b| !body_is_meshed(b))) {
+            Some(cached.sizes.clone())
+        } else {
+            None
+        }
+    }) {
+        return v;
+    }
+    #[cfg(test)]
+    OCCURRENCE_SIZES_COMPUTES.with(|c| c.set(c.get() + 1));
+    let model = s.model.state();
+    let bodies: std::collections::HashMap<&str, (usize, &solidcraft_engine::doc::ModelBody)> =
+        world.bodies.iter().enumerate().rev().map(|(i, b)| (b.name.as_str(), (i, b))).collect();
     let mut boxes: std::collections::HashMap<u64, Aabb3> = std::collections::HashMap::new();
+    let mut cold_indices: Vec<usize> = Vec::new();
     for (name, _, path, _) in s.doc.body_frames(&model) {
-        let Some(b) = bodies.get(name.as_str()) else { continue };
+        let Some(&(idx, b)) = bodies.get(name.as_str()) else { continue };
         // The box the body keeps: a placed copy's mesh is its part's every triangle moved, and
-        // this runs while a frame is drawn, after each click.
-        let bb = b.mesh_bounds();
+        // this runs while a frame is drawn, after each click. Never trigger cold tessellation on
+        // the window thread: fall back to outline bounds until the body is meshed, and keep a
+        // provisional cache keyed by revision + cold body indices until any of them meshes.
+        let bb = if body_is_meshed(b) {
+            b.mesh_bounds()
+        } else {
+            cold_indices.push(idx);
+            b.outline_bounds()
+        };
         let owners: Vec<u64> = if path.is_empty() { vec![0] } else { path.clone() };
         for o in owners {
             let e = boxes.entry(o).or_default();
             *e = e.union(&bb);
         }
     }
+    cold_indices.sort_unstable();
+    cold_indices.dedup();
     let v: std::collections::HashMap<u64, f64> = boxes.into_iter().filter(|(_, b)| !b.is_empty()).map(|(o, b)| (o, b.diagonal())).collect();
-    OCCURRENCE_SIZES.with(|o| *o.borrow_mut() = Some((rev, v.clone())));
+    if cold_indices.is_empty() {
+        OCCURRENCE_SIZES.with(|o| *o.borrow_mut() = Some((rev, v.clone())));
+        PROVISIONAL_OCCURRENCE_SIZES.with(|p| *p.borrow_mut() = None);
+    } else {
+        PROVISIONAL_OCCURRENCE_SIZES.with(|p| {
+            *p.borrow_mut() = Some(ProvisionalOccurrenceSizes { rev, world: std::sync::Arc::downgrade(&world), cold_indices, sizes: v.clone() });
+        });
+    }
     v
 }
 
@@ -5856,16 +6062,73 @@ pub(crate) struct JointGlyph {
 /// ones. Each is sized to the view and to the parts it joins; one whose centre falls inside a
 /// glyph planned before it is faded, unless it is picked. A badge style
 /// (`joint_symbols`) reaches as far as its badge, the same wherever the joint sits.
+///
+/// The pick, the paint and the quiet-motion check each ask for the plan in one frame, with the
+/// same projection and joints (#31636): the last plan is kept with what it was made from, and
+/// handed out again while all of that is unchanged.
 pub(crate) fn joint_glyph_plan(app: &SolveApp, proj: &Proj) -> Vec<JointGlyph> {
     // Sizing joint markers needs the bounds of every occurrence. Wait until
-    // the editable design lands so this draw never tessellates pending parts.
-    if crate::file_load::browser_preview(app) {
+    // the editable design lands and background open meshing finishes so this
+    // draw never tessellates pending parts on the window thread.
+    if crate::file_load::browser_preview(app) || crate::open_meshing::framing(app) {
         return Vec::new();
     }
     let drawn = drawn_joints(app);
     if drawn.is_empty() {
         return Vec::new();
     }
+    let s = &app.session;
+    let key = GlyphPlanKey {
+        revision: s.revision,
+        design: std::sync::Arc::as_ptr(&s.doc),
+        model: std::sync::Arc::as_ptr(&s.model.state()),
+        pending: s.pending_moves.clone(),
+        drag: s.drag_moves().clone(),
+        vp: proj.vp,
+        rect: proj.rect,
+        half_height: app.cam.half_height(),
+        badge: crate::joint_symbols::badge_reach(app.preferences.joint_symbols),
+        drawn,
+    };
+    if let Some(plan) = GLYPH_PLAN.with_borrow(|kept| kept.as_ref().filter(|(k, _)| *k == key).map(|(_, plan)| plan.clone())) {
+        return plan;
+    }
+    #[cfg(test)]
+    GLYPH_PLANS_MADE.with(|n| n.set(n.get() + 1));
+    let plan = plan_joint_glyphs(app, proj, key.drawn.clone());
+    GLYPH_PLAN.set(Some((key, plan.clone())));
+    plan
+}
+
+/// What a joint glyph plan is made from ([`joint_glyph_plan`]): the design and its revision, the
+/// moves shown, the projection, the view's height, the mark style and the joints drawn.
+#[derive(PartialEq)]
+struct GlyphPlanKey {
+    revision: u64,
+    design: *const solidcraft_engine::doc::Document,
+    model: *const solidcraft_engine::doc::ModelState,
+    pending: std::collections::BTreeMap<u64, solidcraft_engine::doc::Mat>,
+    drag: std::collections::BTreeMap<u64, solidcraft_engine::doc::Mat>,
+    vp: solidcraft_viewport::Mat4,
+    rect: egui::Rect,
+    half_height: f64,
+    badge: Option<f32>,
+    drawn: Vec<(u64, bool)>,
+}
+
+thread_local! {
+    /// The last joint glyph plan, with what it was made from.
+    static GLYPH_PLAN: std::cell::RefCell<Option<(GlyphPlanKey, Vec<JointGlyph>)>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many joint glyph plans were made, not handed out again.
+    pub(crate) static GLYPH_PLANS_MADE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// [`joint_glyph_plan`] made afresh, for the joints `drawn`.
+fn plan_joint_glyphs(app: &SolveApp, proj: &Proj, drawn: Vec<(u64, bool)>) -> Vec<JointGlyph> {
     let frames = joint_frames_world(&app.session);
     let sizes = occurrence_sizes(&app.session);
     let view_len = app.cam.half_height() * 2.0 * GLYPH_VIEW_SHARE;
@@ -6154,3 +6417,46 @@ mod joint_glyph_tests;
 #[cfg(test)]
 #[path = "joint_browser_tests.rs"]
 mod joint_browser_tests;
+
+#[cfg(test)]
+mod provisional_occurrence_tests {
+    use super::*;
+
+    #[test]
+    fn provisional_occurrence_sizes_cached_without_recompute_until_cold_body_meshes() {
+        OCCURRENCE_SIZES.with(|o| *o.borrow_mut() = None);
+        PROVISIONAL_OCCURRENCE_SIZES.with(|p| *p.borrow_mut() = None);
+        let mut s = solidcraft_engine_app::session();
+        s.execute("component.create", &serde_json::json!({"name": "Masked", "grounded": true})).unwrap();
+        s.execute("solid.box", &serde_json::json!({"length": 12.0, "width": 8.0, "height": 6.0})).unwrap();
+        s.execute("component.activate", &serde_json::json!({"component": "root"})).unwrap();
+        s.execute("component.create", &serde_json::json!({"name": "Visible"})).unwrap();
+        s.execute("solid.cylinder", &serde_json::json!({"base": [40.0, 0.0, 0.0], "radius": 5.0, "height": 10.0})).unwrap();
+        s.execute("component.activate", &serde_json::json!({"component": "root"})).unwrap();
+        let doc = (*s.doc).clone();
+        let saved = s.model.saved(&s.doc).unwrap();
+        let cold = Session::opened(doc, Some(&saved));
+        let world = cold.world_state().unwrap();
+        assert_eq!(world.bodies.len(), 2);
+        let _ = world.bodies[1].mesh_bounds();
+        assert!(!body_is_meshed(&world.bodies[0]), "masked body must remain cold");
+
+        OCCURRENCE_SIZES_COMPUTES.with(|c| c.set(0));
+        let first = occurrence_sizes(&cold);
+        for _ in 0..9 {
+            let next = occurrence_sizes(&cold);
+            assert_eq!(next, first);
+        }
+        assert_eq!(OCCURRENCE_SIZES_COMPUTES.with(|c| c.get()), 1, "provisional cache must avoid recomputes while cold body stays unmeshed");
+        assert!(!body_is_meshed(&world.bodies[0]), "occurrence_sizes must never mesh cold bodies");
+
+        // Warming the lone cold body invalidates the provisional entry and promotes to exact OCCURRENCE_SIZES.
+        let _ = world.bodies[0].mesh_bounds();
+        let exact = occurrence_sizes(&cold);
+        assert_eq!(OCCURRENCE_SIZES_COMPUTES.with(|c| c.get()), 2);
+        assert!(OCCURRENCE_SIZES.with(|o| o.borrow().as_ref().is_some_and(|(r, _)| *r == cold.revision)));
+        let exact_cached = occurrence_sizes(&cold);
+        assert_eq!(exact, exact_cached);
+        assert_eq!(OCCURRENCE_SIZES_COMPUTES.with(|c| c.get()), 2);
+    }
+}

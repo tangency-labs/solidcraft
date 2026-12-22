@@ -2497,6 +2497,170 @@ fn a_fillet_just_past_a_side_names_the_largest_radius() {
     }
 }
 
+/// #35963's L-shaped outline, 20 x 20 with a 10 x 5 foot: its sides' ids. Its area is 450, and
+/// `l[1]` is the 5 mm wall at x = 30.
+fn outline_with_a_short_wall(s: &mut Session) -> Vec<String> {
+    let points = json!([[0, 0], [30, 0], [30, 5], [20, 5], [20, 20], [0, 20]]);
+    ids(&run(s, "sketch.line", json!({"points": points, "closed": true}))["curves"])
+}
+
+/// Every constraint a fillet's reply lists is one the sketch has.
+fn assert_constraints_exist(s: &Session, f: &Value) {
+    let sk = sketch(s);
+    for id in ids(&f["constraints"]) {
+        assert!(sk.constraints.iter().any(|c| c.id == id), "{id} is not in the sketch: {f}");
+    }
+}
+
+/// #35963: a fillet that needs the whole of a line removes the line, and its reply says so: just
+/// under the wall's 5 mm the wall keeps a stub and nothing is said, at 5 mm the wall and the
+/// construction line in its place are named, and just over 5 mm is refused with nothing changed.
+/// At the square corner (30, 0) a radius r touches the sides at (30 - r, 0) and (30, r), and takes
+/// r^2 (1 - pi / 4) off the outline's 450.
+#[test]
+fn a_fillet_names_the_line_its_radius_uses_up() {
+    for (r, lines, stub) in [(4.9, 6, Some(0.1)), (5.0, 5, None)] {
+        let mut s = new_sketch();
+        let l = outline_with_a_short_wall(&mut s);
+        let f = run(&mut s, "sketch.fillet", json!({"a": l[0], "b": l[1], "radius": r}));
+        assert_eq!(f["sketch"]["solved"], true, "{f}");
+        assert_constraints_exist(&s, &f);
+        let sk = sketch(&s);
+        assert_eq!(non_construction_counts(&sk), (lines, 1), "{r}: {:?}", line_lengths(&sk));
+        let arc = sk.curve_index(f["curves"][0].as_str().unwrap()).unwrap();
+        let (a, b) = sk.curves[arc].kind.ends().unwrap();
+        let (a, b) = (sk.point(a).unwrap(), sk.point(b).unwrap());
+        assert!(a.dist(Vec2::new(30.0 - r, 0.0)) < 1e-6 && b.dist(Vec2::new(30.0, r)) < 1e-6, "{r}: {a:?} {b:?}");
+        let area = profiles(&s);
+        assert!(area.len() == 1 && close(area[0], 450.0 - r * r * (1.0 - std::f64::consts::FRAC_PI_4)), "{r}: {area:?}");
+        let construction: Vec<_> = sk.curves.iter().filter(|c| c.construction).collect();
+        if let Some(stub) = stub {
+            assert!(close(line_lengths(&sk)[0], stub), "{:?}", line_lengths(&sk));
+            assert!(construction.is_empty(), "{f}");
+            assert!(["used_up_lines", "released", "warning"].iter().all(|k| f.get(k).is_none()), "nothing was used up: {f}");
+            continue;
+        }
+        let [wall] = construction[..] else { panic!("one construction line in the wall's place: {f}") };
+        let (a, b) = wall.kind.ends().unwrap();
+        let (a, b) = (sk.point(a).unwrap(), sk.point(b).unwrap());
+        assert!(a.dist(Vec2::new(30.0, 0.0)) < 1e-6 && b.dist(Vec2::new(30.0, 5.0)) < 1e-6, "{a:?} {b:?}");
+        assert!(sk.curve_index(&l[1]).is_none(), "the wall is gone");
+        assert_eq!(f["used_up_lines"], json!([{"line": l[1], "construction": wall.id}]), "{f}");
+        assert!(f.get("released").is_none(), "the wall had no constraints of its own: {f}");
+        let warning = f["warning"].as_str().unwrap_or_default();
+        assert!(warning.contains(&format!("`{}`", l[1])) && warning.contains("smaller radius"), "{f}");
+        // One undo brings the wall back.
+        run(&mut s, "edit.undo", json!({}));
+        assert!(sketch(&s).curve_index(&l[1]).is_some());
+        assert!(close(profiles(&s)[0], 450.0), "{:?}", profiles(&s));
+    }
+    let mut s = new_sketch();
+    let l = outline_with_a_short_wall(&mut s);
+    let err = s.execute("sketch.fillet", &json!({"a": l[0], "b": l[1], "radius": 5.1})).expect_err("longer than the wall").to_string();
+    assert!(err.contains("the largest radius is 5 mm"), "{err}");
+    assert_eq!(non_construction_counts(&sketch(&s)), (6, 0));
+}
+
+/// #35963: of the constraints on a line a fillet uses up, one that sets its direction moves to the
+/// construction line in its place, and the others go with the line. The reply names those.
+#[test]
+fn a_fillet_names_the_constraints_that_go_with_a_line_it_uses_up() {
+    let mut s = new_sketch();
+    let l = outline_with_a_short_wall(&mut s);
+    let vertical = run(&mut s, "sketch.constraint.vertical", json!({"line": l[1]}))["constraint"].as_str().unwrap().to_string();
+    let held = run(&mut s, "sketch.point", json!({"point": format!("on:{}:30,2", l[1])}));
+    let held = ids(&held["created"]["constraints"]);
+    assert_eq!(held.len(), 1, "the point is held on the wall");
+    let f = run(&mut s, "sketch.fillet", json!({"a": l[0], "b": l[1], "radius": 5}));
+    assert_eq!(f["released"], json!([{"id": held[0], "kind": "Coincident"}]), "{f}");
+    let sk = sketch(&s);
+    assert!(!sk.constraints.iter().any(|c| c.id == held[0]), "it went with the wall");
+    let on = sk.constraints.iter().find(|c| c.id == vertical).map(|c| c.kind.clone());
+    let copy = sk.curve_index(f["used_up_lines"][0]["construction"].as_str().unwrap()).unwrap();
+    assert_eq!(on, Some(ConstraintKind::Vertical { l: copy }), "the direction stays, on the construction line");
+}
+
+/// #35963: a 20 x 10 rectangle rounded with r = 5 at all four corners in one call is a slot: both
+/// 10 mm ends are used up, each by the second of its two rounds, so the arcs run into each other
+/// and no construction line is left. The reply names both ends and the Vertical each had, and lists
+/// no tangency that an end took with it.
+#[test]
+fn a_slot_made_by_filleting_names_both_ends_it_uses_up() {
+    let mut s = new_sketch();
+    let l = ids(&run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 10]}))["curves"]);
+    let on_ends: Vec<Value> = {
+        let sk = sketch(&s);
+        let ends = [sk.curve_index(&l[1]).unwrap(), sk.curve_index(&l[3]).unwrap()];
+        let on = |k: &ConstraintKind| matches!(k, ConstraintKind::Vertical { l } if ends.contains(l));
+        sk.constraints.iter().filter(|c| on(&c.kind)).map(|c| json!({"id": c.id, "kind": "Vertical"})).collect()
+    };
+    assert_eq!(on_ends.len(), 2, "each end is held vertical");
+    let f = run(&mut s, "sketch.fillet", json!({"points": ["l1.start", "l1.end", "l2.end", "l3.end"], "radius": 5}));
+    assert_constraints_exist(&s, &f);
+    assert_eq!(f["used_up_lines"], json!([{"line": l[1]}, {"line": l[3]}]), "{f}");
+    assert_eq!(f["released"], Value::Array(on_ends), "{f}");
+    let area = profiles(&s);
+    assert!(area.len() == 1 && close(area[0], 100.0 + std::f64::consts::PI * 25.0), "{area:?}");
+}
+
+/// #35963: a later corner of the same call may name, as `a`, the construction line an earlier one
+/// leaves. When it uses that line up too, the reply names only the user's own line, with the
+/// construction line that is in the sketch at the end.
+#[test]
+fn a_used_up_lines_construction_line_is_one_the_sketch_has() {
+    // The id the construction line gets, from the same first corner alone.
+    let mut s = new_sketch();
+    let l = outline_with_a_short_wall(&mut s);
+    let f = run(&mut s, "sketch.fillet", json!({"a": l[0], "b": l[1], "radius": 5}));
+    let first = f["used_up_lines"][0]["construction"].as_str().unwrap().to_string();
+    let mut s = new_sketch();
+    let l = outline_with_a_short_wall(&mut s);
+    let f = run(&mut s, "sketch.fillet", json!({"points": [{"a": l[0], "b": l[1]}, {"a": first, "b": l[2]}], "radius": 5}));
+    let sk = sketch(&s);
+    assert!(sk.curve_index(&first).is_none(), "the second corner used it up: {f}");
+    let used = f["used_up_lines"].as_array().unwrap();
+    assert_eq!(used.len(), 1, "one line of the user's went: {f}");
+    assert_eq!(used[0]["line"], json!(l[1]), "{f}");
+    let left = used[0]["construction"].as_str().unwrap();
+    assert!(sk.curve_index(left).is_some_and(|c| sk.curves[c].construction), "`{left}` is in the sketch: {f}");
+    assert!(!f["warning"].as_str().unwrap().contains(&first), "{f}");
+}
+
+/// A radius refused for a square 25.4 mm (1 in) on a side, in a design of `units`: by a rounded rectangle on a copy of
+/// it, or by a fillet of its corner.
+fn radius_refused(units: &str, rounded: bool, radius: &str) -> String {
+    let mut s = Session::default();
+    s.doc_mut().units = units.into();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    let square = json!({"p0": ["0 mm", "0 mm"], "p1": ["25.4 mm", "25.4 mm"]});
+    let l = ids(&run(&mut s, "sketch.rectangle.two_point", square)["curves"]);
+    let corner = shared_corner(&sketch(&s), &l[0], &l[1]);
+    let (id, params) = if rounded {
+        ("sketch.rectangle.rounded", json!({"p0": ["0 mm", "30 mm"], "p1": ["25.4 mm", "55.4 mm"], "radius": radius}))
+    } else {
+        ("sketch.fillet", json!({"points": [corner], "radius": radius}))
+    };
+    s.execute(id, &params).expect_err("a radius past the side is refused").to_string()
+}
+
+/// A rounded rectangle refuses a radius past half its shorter side in the design's length unit: half of 25.4 mm is
+/// 12.7 mm in a millimetre design and 0.5 in in an inch design.
+#[test]
+fn a_rounded_rectangles_refused_radius_names_half_its_side_in_the_designs_unit() {
+    let (mm, inch) = (radius_refused("mm", true, "13 mm"), radius_refused("in", true, "13 mm"));
+    assert!(mm.contains("(12.700 mm)"), "{mm}");
+    assert!(inch.contains("(0.5 in)") && !inch.contains("mm"), "{inch}");
+}
+
+/// A fillet refuses a radius too large for its corner in the design's length unit: 25.5 mm needs 25.5 mm of each line,
+/// which an inch design says as 1.00393701 in, of a largest radius of 25.4 mm, which it says as 1 in.
+#[test]
+fn a_fillets_refused_radius_names_the_lengths_in_the_designs_unit() {
+    let (mm, inch) = (radius_refused("mm", false, "25.5 mm"), radius_refused("in", false, "25.5 mm"));
+    assert!(mm.contains("needs 25.500 mm of each line") && mm.contains("largest radius is 25.4 mm"), "{mm}");
+    assert!(inch.contains("needs 1.00393701 in of each line") && inch.contains("largest radius is 1 in") && !inch.contains("mm"), "{inch}");
+}
+
 /// A rectangle drawn as four separate lines (each its own points, the corners held by
 /// coincident constraints) offsets as one closed shape, every side the same way. Its lines used
 /// to be offset one by one, each to the left of the way it was drawn: both horizontals moved up
@@ -6796,6 +6960,72 @@ fn fillet_releases_an_offset_with_an_arc() {
     run(&mut s, "parameters.change", json!({"name": rounded["param"], "expression": "8 mm"}));
     let (source, output) = radii(&s);
     assert!((source - 8.0).abs() < 1e-7 && ((source - output).abs() - 2.0).abs() < 1e-7, "{source} {output}");
+}
+
+/// #34674: an outline with rounded corners, offset inward by more than its corner radius, has
+/// sharp corners: the rounds are used up (retired roles of the offset's topology). Such an offset
+/// of a smooth convex outline keeps a topology, and `release_corner_offsets` released only
+/// offsets without one, so `refuse_offset_corner` refused a fillet on those corners ("is an
+/// offset, and its corners follow its source curves") and Break was the only way round it. The
+/// fillet now releases it like any other offset: each line stays parallel to its source at the
+/// offset's distance and follows the distance parameter, and the round sits in the corner.
+#[test]
+fn fillet_releases_the_sharp_corner_of_a_rounded_outlines_inset() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 30]}));
+    run(&mut s, "sketch.fillet", json!({"points": ["l1.start", "l1.end", "l2.end", "l3.end"], "radius": "1 mm"}));
+    let chain: Vec<String> = sketch(&s).curves.iter().map(|c| c.id.clone()).collect();
+    // 3 mm inside a 40 × 30 mm outline with 1 mm rounds: the lines y = 3, x = 37, y = 27 and
+    // x = 3, meeting at sharp corners.
+    let offset = run(&mut s, "sketch.offset", json!({"curves": chain, "distance": "3 mm", "side": [20, 15]}));
+    let distance = offset["param"].as_str().unwrap().to_string();
+    let out = ids(&offset["curves"]);
+    let sk = sketch(&s);
+    assert_eq!(out.len(), 4, "{offset}");
+    let topology = sk.offsets.last().and_then(|o| o.topology.as_ref()).expect("a rounded outline's offset keeps a topology");
+    assert_eq!(topology.roles.iter().filter(|role| role.retired).count(), 4, "the inset uses up every round");
+    let line = |s: &Session, id: &str| {
+        let sk = sketch(s);
+        match sk.shape(sk.curve_index(id).unwrap()).unwrap() {
+            Shape::Line { a, b } => (a, b),
+            other => panic!("{id}: {other:?}"),
+        }
+    };
+    // The bottom line (y = 3) and the left one (x = 3), which meet at (3, 3).
+    let find = |s: &Session, horizontal: bool, at: f64| {
+        out.iter()
+            .find(|id| {
+                let (a, b) = line(s, id);
+                if horizontal { (a.y - at).abs() < 1e-7 && (b.y - at).abs() < 1e-7 } else { (a.x - at).abs() < 1e-7 && (b.x - at).abs() < 1e-7 }
+            })
+            .unwrap_or_else(|| panic!("an offset line at {at}"))
+            .clone()
+    };
+    let (bottom, left) = (find(&s, true, 3.0), find(&s, false, 3.0));
+
+    let f = run(&mut s, "sketch.fillet", json!({"a": bottom, "b": left, "radius": "2 mm"}));
+    assert_eq!(f["sketch"]["solved"], json!(true), "{f}");
+    let mut released = ids(&f["offset_released"]);
+    released.sort();
+    let mut expected = out.clone();
+    expected.sort();
+    assert_eq!(released, expected, "{f}");
+    let sk = sketch(&s);
+    assert!(sk.offsets.is_empty(), "the offset association is released");
+    let arc = sk.curve_index(&ids(&f["curves"])[0]).unwrap();
+    let CurveKind::Arc { c, .. } = sk.curves[arc].kind else { panic!("a round") };
+    assert!((sk.radius(arc).unwrap() - 2.0).abs() < 1e-7);
+    // The round is tangent to y = 3 and x = 3 inside the corner, so its centre is at (5, 5).
+    assert!(sk.point(c).unwrap().dist(Vec2::new(5.0, 5.0)) < 1e-6, "{:?}", sk.point(c));
+    // The released lines follow the distance: at 4 mm they are y = 4 and x = 4.
+    for d in [3.0, 4.0] {
+        if d == 4.0 {
+            run(&mut s, "parameters.change", json!({"name": distance, "expression": "4 mm"}));
+        }
+        let ((b0, b1), (l0, l1)) = (line(&s, &bottom), line(&s, &left));
+        assert!((b0.y - d).abs() < 1e-7 && (b1.y - d).abs() < 1e-7, "{bottom} at {d}: {b0:?} {b1:?}");
+        assert!((l0.x - d).abs() < 1e-7 && (l1.x - d).abs() < 1e-7, "{left} at {d}: {l0:?} {l1:?}");
+    }
 }
 
 /// #4681: a fillet radius typed as `=name` (a leading equals sign, as in a spreadsheet) is the
@@ -11757,6 +11987,66 @@ fn only_missing_glyphs_path_text_and_whitespace_font_warn_once_through_roundtrip
     let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
     let reopened_warn = reopened.model.result(sketch_id).and_then(|res| res.warning.as_deref()).unwrap_or_default();
     assert_eq!(reopened_warn, warn);
+}
+
+/// A coordinate of 1e12 is the right shape for a point, so the refusal names its size, not its
+/// shape. A scale factor outside 1e-9..1e6 is positive, so the refusal names the limits.
+#[test]
+fn a_point_or_scale_factor_out_of_range_is_named_as_out_of_range() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]]}));
+    let refusal = |s: &mut Session, id: &str, p: Value| s.execute(id, &p).expect_err("refused").to_string();
+    let size = "of numbers (each below 1e9 in size)";
+    for (id, p, key) in [
+        ("sketch.move", json!({"entities": ["l1"], "translate": [1e12, 0]}), "translate"),
+        ("sketch.circle.two_point", json!({"p0": [1e12, 0], "p1": [5, 5]}), "p0"),
+    ] {
+        let err = refusal(&mut s, id, p);
+        assert!(err.contains(key) && err.contains(size), "{id}: {err}");
+    }
+    let limits = "between 1e-9 and 1e6";
+    for factor in [1e12, 1e-12, 1e6] {
+        let err = refusal(&mut s, "sketch.scale", json!({"entities": ["l1"], "factor": factor}));
+        assert!(err.contains(limits), "sketch.scale {factor}: {err}");
+        let err = refusal(&mut s, "sketch.transform", json!({"entities": ["l1"], "scale_x": factor}));
+        assert!(err.contains(limits), "sketch.transform {factor}: {err}");
+    }
+    // Not a size problem: zero, a negative and a word are still "positive".
+    for factor in [json!(0), json!(-2), json!("big")] {
+        let err = refusal(&mut s, "sketch.scale", json!({"entities": ["l1"], "factor": factor}));
+        assert!(err.contains("must be a positive number"), "{factor}: {err}");
+    }
+}
+
+/// A size the commands cannot take for being too large is refused as too large. A circle's
+/// `radius` of 1e12 said "`radius` must be a number", a slot's `width` the same, and an offset's
+/// `distance` said "must be a length expression"; each one was a number.
+#[test]
+fn a_size_too_large_for_a_sketch_command_is_refused_as_too_large_not_as_no_number() {
+    let mut s = new_sketch();
+    let c = run(&mut s, "sketch.circle.center", json!({"center": [5, 5], "radius": 2}));
+    let c1 = ids(&c["curves"])[0].clone();
+    let n = sketch(&s).curves.len();
+    let range = "must be a number between -1e9 and 1e9";
+    let cases = [
+        ("sketch.circle.center", json!({"center": [0, 0], "radius": 1e12}), format!("`radius` {range}")),
+        ("sketch.circle.center", json!({"center": [0, 0], "diameter": 1e12}), format!("`diameter` {range}")),
+        ("sketch.circle.center", json!({"center": [0, 0], "radius": "1e9"}), "radius must be less than 1e8".to_string()),
+        ("sketch.polygon.inscribed", json!({"center": [0, 0], "radius": 1e12, "sides": 6}), format!("`radius` {range}")),
+        ("sketch.slot.overall", json!({"p0": [0, 0], "p1": [20, 0], "width": 1e12}), format!("`width` {range}")),
+        ("sketch.slot.overall", json!({"p0": [0, 0], "p1": [20, 0], "width": "1e12"}), "`width` must be less than 1e9".to_string()),
+        ("sketch.offset", json!({"curves": [c1], "distance": 1e12}), format!("`distance` {range}")),
+        // What is no number is still said not to be one, and a size that is too small is still not positive.
+        ("sketch.circle.center", json!({"center": [0, 0], "radius": true}), "`radius` must be a number".to_string()),
+        ("sketch.circle.center", json!({"center": [0, 0], "radius": 0}), "radius must be positive".to_string()),
+        ("sketch.slot.overall", json!({"p0": [0, 0], "p1": [20, 0], "width": -1}), "`width` must be positive".to_string()),
+        ("sketch.offset", json!({"curves": [c1], "distance": true}), "`distance` must be a length expression".to_string()),
+    ];
+    for (cmd, p, want) in cases {
+        let e = s.execute(cmd, &p).unwrap_err().to_string();
+        assert!(e.ends_with(&want), "{cmd} {p}: {e}");
+        assert_eq!(sketch(&s).curves.len(), n, "{cmd} {p}");
+    }
 }
 
 #[test]
