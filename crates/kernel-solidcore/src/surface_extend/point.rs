@@ -46,7 +46,8 @@ struct Leaving {
 /// it (not past it by more than the body's tolerance in that direction: a plane there would trim
 /// the face back, and a point target only ever extends), a point on the surface that a natural
 /// extension meets the plane before reaching, and an edge with no direction or a face with no
-/// normal at that point; and [`super::extend_surface`]'s, up to that plane.
+/// normal at that point; [`KernelError::Failed`] where the point's distance from a curved
+/// extension could not be measured; and [`super::extend_surface`]'s, up to that plane.
 pub fn extend_up_to_point(body: &Body, at: &[Vec3], point: Vec3, mode: ExtendMode, neighbours: bool, angle: f64) -> Result<(Body, Vec<ExtendNote>)> {
     body.require_brep("extend")?;
     let (plane, leaving) = up_to_point_plane(body, at, point, mode, angle)?;
@@ -56,11 +57,12 @@ pub fn extend_up_to_point(body: &Body, at: &[Vec3], point: Vec3, mode: ExtendMod
         return Ok((out, notes));
     }
     let on = body.tolerance().max(body.size() * 1e-6);
-    // The result holds the sheet, so the point is no farther from it than from the edge.
+    // The result holds the sheet, so the point is no farther from it than from the edge: no face
+    // within that reach is a distance that could not be measured, and whether the extension
+    // stops short of the point is then not known.
     let reach = leaving.at.dist(point) * (1.0 + 1e-9) + on;
     let Some((distance, _)) = out.face_and_dist_at(point, reach) else {
-        log::debug!("Surface Extend: the point's distance from the extension could not be read");
-        return Ok((out, notes));
+        return Err(KernelError::Failed("extend: whether the extension reaches the point could not be measured".into()));
     };
     if distance > on {
         // Where the extension follows the surface (it holds the surface's points just before the

@@ -1142,7 +1142,7 @@ pub fn locate_vertex(b: &ModelBody, name: &str, near: Vec3) -> Result<VertexHit,
 /// faces are named otherwise now, the vertex their history leads to, at the same point.
 pub(crate) fn numbered_vertex_in_place(b: &ModelBody, name: &str, near: Vec3) -> Option<Vec3> {
     let tolerance = saved_point_tolerance(b);
-    let in_place = |p: &Vec3| p.dist(near) <= tolerance;
+    let in_place = |p: &Vec3| solidcraft_kernel::points::points_meet((*p).into(), near.into(), tolerance).unwrap_or(false);
     let faces = strip_edge_number(name);
     let index = naming::vertex_name_index(b);
     let mut on =
