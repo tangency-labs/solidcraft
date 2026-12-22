@@ -1333,6 +1333,19 @@ pub fn drawn_serial(s: &Session) -> u64 {
     s.drawing_scenes.serial
 }
 
+/// Keeps in `s` the views `read` drew, a [`Session::scratch_as_shown`] copy of it that has since
+/// read the drawing open (`drawing.check`): the next read of an unchanged view draws nothing.
+/// Nothing when `s` has moved on from what the copy was made of.
+pub(crate) fn take_read(s: &mut Session, read: Session) {
+    if read.open_drawing != s.open_drawing || read.revision != s.revision {
+        return;
+    }
+    forget_closed(s);
+    let (Ok(d), Ok(state)) = (s.drawing(CMD).cloned(), s.world_state()) else { return };
+    catch_up(s, &d, read.drawing_scenes.views.keys().copied(), &state);
+    s.drawing_scenes.take_views(read.drawing_scenes, &state);
+}
+
 /// `d`, the drawing open, is deferred and the model has moved on from its last [`update`].
 pub(crate) fn held(s: &Session, d: &Drawing) -> bool {
     s.world_state().is_ok_and(|state| s.drawing_scenes.holds(d, &state))
@@ -1955,7 +1968,14 @@ fn wall_outlines(
             .map(|(plane, edge)| {
                 let project = |p| frame.basis().to_local(plane.to_world(p));
                 let seg = frame.seg_to_paper(&edge.mapped(project, ArcMap::rigid(project)));
-                Item::Stroke { path: vec![seg], closed: false, width_mm: visible_width, pattern: None }
+                let path = if crate::drawing_view::paper_arc_fits(&seg) {
+                    vec![seg]
+                } else {
+                    let mut chords = Vec::new();
+                    crate::drawing_view::flatten_paper_arc(seg, request.chord_mm, &mut chords);
+                    chords
+                };
+                Item::Stroke { path, closed: false, width_mm: visible_width, pattern: None }
             })
             .collect());
     }
@@ -2811,9 +2831,9 @@ pub(crate) fn label_box(s: &Session, sessions: &mut ViewSessions, d: &Drawing, i
     let beside = match d.resolve_view(id) {
         Ok(view) if !wanted.is_empty() => {
             let frame = crate::drawing_view::view_frame(&view, &placed.extents.model, Vec2::ZERO, CMD).ok();
-            // An ordinate set keeps clear of the view's lines, as on the sheet: read only for one.
-            let ordinate = |a: &Annotation| matches!(a, Annotation::Dimension(r) if matches!(r.kind, DimensionKind::Ordinate { .. }));
-            let lines = if wanted.iter().any(ordinate) { view_shape_now(s, d, id) } else { None };
+            // The view's lines, as on the sheet: read only for a dimension laid out from them.
+            let reads = |a: &Annotation| matches!(a, Annotation::Dimension(r) if crate::drawing_dimension_paper::reads_view_lines(&r.kind));
+            let lines = if wanted.iter().any(reads) { view_shape_now(s, d, id) } else { None };
             let shape = |_| ShapeNow::shape(lines.as_ref());
             let drawn = draw_dimensions(s, Some(sessions), d, &wanted, |_| Some((frame?, view.line_group.value)), shape, false);
             drawn.iter().filter_map(|one| Some(group_bounds(one.group.as_deref()?, &one.fonts))).collect()
@@ -4257,8 +4277,33 @@ impl Cache {
             updated: source.updated.clone(),
             serial: source.serial,
             kept: self.kept.copy_of(open),
+            // The inputs the sketches and fills above were solved from, so the copy compares the same
+            // `Arc`s and does not call an unchanged one out of date.
+            source: source.source.clone(),
+            context: source.context.clone(),
             ..Cache::default()
         }
+    }
+
+    /// Takes from `read`, the cache of a copy that read the drawing beside the window, each view it
+    /// drew of `state` that this cache doesn't hold as it draws now, with that view's dimensions and
+    /// notes, numbered again from this cache's serial.
+    fn take_views(&mut self, read: Cache, state: &Arc<ModelState>) {
+        for (id, mut entry) in read.views {
+            if !Arc::ptr_eq(&entry.state, state) || self.fresh(id, state, &entry.view) {
+                continue;
+            }
+            let was = entry.serial;
+            self.serial = self.serial.wrapping_add(1);
+            let view_serial = self.serial;
+            entry.serial = view_serial;
+            entry.pixels = self.views.remove(&id).map(|held| held.pixels).unwrap_or_default();
+            self.views.insert(id, entry);
+            for (record, held) in read.dimensions.iter().filter(|(_, held)| held.view_serial == was && held.record.view() == id) {
+                self.dimensions.insert(*record, DimensionEntry { view_serial, serial: view_serial, ..held.clone() });
+            }
+        }
+        self.keep_within(SHEET_KEPT_BYTES);
     }
 
     /// Drawing `drawing`'s entries kept when it closed, back as its views' and dimensions', numbered

@@ -41,6 +41,7 @@ pub mod clamped;
 pub mod form_fill;
 pub mod interpolation;
 pub mod knot_cut;
+pub mod net;
 pub mod ordered_solve;
 pub mod parameter_line;
 // solidcore's plan evaluator (`solidcore::eval::plan` re-exports it), on the plain value vector;
