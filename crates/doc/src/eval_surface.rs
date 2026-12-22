@@ -1167,7 +1167,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             if space_connected && !connectors.is_empty() {
                 let (secs, joins) = space_loft_sections(doc, st, f, sections)?;
                 let points = space_connector_points(doc, st, f, sections, connectors)?;
-                let body = kernel::loft_sheet_space_connected(&secs, &joins, &points, *faced)?;
+                let body = kernel::loft_sheet_space_connected(&secs, &joins, &points, *faced).map_err(space_connected_failure)?;
                 let name = new_name(st, f, 0);
                 st.bodies.push(ModelBody::new(name, body, f.id));
                 stays_a_surface(st, *stays_surface);
@@ -2634,6 +2634,19 @@ pub(super) fn planar_loft_section_in(doc: &Document, raw: &SolvedSketch, compone
     let mut chains = sheet_chains(&ss, profiles, &sec.curves)?.into_iter();
     let (Some(chain), None) = (chains.next(), chains.next()) else { return Err(loft_section_chain_error()) };
     Ok((ss, chain))
+}
+
+/// The error of a Surface Loft with connectors through 3D sketch sections in the user's words. A
+/// loft the kernel fails on is blended when it has no connectors ([`space_loft_blend_note`]), but
+/// the blend takes none, so what failed and what to do is said here. Its refusals, which say so
+/// themselves, and a stop are passed on.
+fn space_connected_failure(e: kernel::KernelError) -> DocError {
+    let refused = e.failed_words().is_none_or(|why| why.starts_with("not supported yet"));
+    DocError::Kernel(if refused || matches!(e, kernel::KernelError::Stopped(_)) {
+        e
+    } else {
+        e.failed_and("; the loft through the sections' own curves failed, and connectors need it: remove them, or redraw the sections so that their curves meet exactly")
+    })
 }
 
 /// Why a Surface Loft through 3D sketch sections without guide rails is blended after all, as

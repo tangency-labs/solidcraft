@@ -3322,10 +3322,36 @@ fn space_section_spans(k: usize, sec: &SpaceLoftSection, joins: &[Vec<bool>]) ->
                 return Err(invalid("a loft section has no curves"));
             }
             let joined = (0..segs.len()).map(|i| i > 0 && segs.get(i - 1).zip(segs.get(i)).is_some_and(|(a, b)| a.1 == b.1)).collect();
-            Ok((segs.into_iter().map(|(s, _)| s).collect(), joined))
+            let mut spans: Vec<crate::PathSeg> = segs.into_iter().map(|(s, _)| s).collect();
+            close_gaps(&mut spans);
+            Ok((spans, joined))
         }
     }
 }
+
+/// Put `spans`, which meet within [`solidcraft_kernel_api::PATH_JOIN`], end to end, as SMLib's
+/// wires need them: a span after a gap moves to start where the one before ends, or that one to
+/// end where it starts, whichever keeps every point within that distance. A gap neither closes (between two
+/// arcs of nearly a full turn) stays, and the loft fails on it.
+fn close_gaps(spans: &mut [crate::PathSeg]) {
+    let most = solidcraft_kernel_api::PATH_JOIN;
+    for i in 1..spans.len() {
+        let Some([before, after]) = spans.get_mut(i - 1..=i) else { continue };
+        let (end, start) = (before.end(), after.start());
+        if end.dist(start) <= SPAN_GAP {
+            continue;
+        }
+        if let Some(moved) = after.starting_at(end, most) {
+            *after = moved;
+        } else if let Some(moved) = before.reversed().starting_at(start, most) {
+            *before = moved.reversed();
+        }
+    }
+}
+
+/// How far apart (mm) two spans' ends may be and count as one point: rounding of what an arc's
+/// end is worked out to.
+const SPAN_GAP: f64 = 1e-9;
 
 /// The point at `fraction` (0 to 1) of a 3D sketch curve held as `path` (its drawn direction),
 /// as a loft connector's point on it is placed: each span of the curve takes the same part of
@@ -3340,10 +3366,10 @@ pub fn space_loft_curve_point(path: &crate::PointPath, fraction: f64) -> Result<
 }
 
 /// How far from a section of total length `length` (mm) a loft connector's point may lie and
-/// still be on it: a millionth of the length, at least a millionth of a millimetre (as on planar
-/// sections).
+/// still be on it: a millionth of the length, as on planar sections, and at least as far as a
+/// curve may be moved to meet the one before it ([`close_gaps`]).
 fn space_connector_gap(length: f64) -> f64 {
-    1e-6 * length.max(1.0)
+    (1e-6 * length).max(solidcraft_kernel_api::PATH_JOIN)
 }
 
 /// Open 3D sections and the connectors on them as solidcore's match takes them.
@@ -3537,7 +3563,7 @@ pub fn loft_space_paired(
 ///
 /// # Errors
 /// As [`loft_sheet_space_with_rails_joined`]; invalid input for a connector point off its section
-/// (more than a millionth of the section's length away) or with not one point a section; the connector refusals of planar
+/// (further than [`space_connector_gap`] away) or with not one point a section; the connector refusals of planar
 /// sections (crossing, meeting on one section only) as sentences; not supported yet
 /// ([`KernelError::Failed`]) for closed sections.
 pub fn loft_sheet_space_connected(

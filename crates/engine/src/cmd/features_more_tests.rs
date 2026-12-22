@@ -8875,6 +8875,67 @@ fn a_connector_where_a_section_crosses_itself_is_on_the_curve_it_names() {
     }
 }
 
+/// Curves of a section meet up to 0.001 mm apart, and a connector on either side of such a gap is
+/// taken like one where they meet exactly, whatever the curve after the gap is, whichever way round
+/// the section's curves are listed. A is the line (0,0,0) to (10,0,2), then a line, an arc or a
+/// spline from (10,gap,2) to (20,0,0), then the line to (30,5,6); B is three lines 20 to 25 mm
+/// away. Closing the gap moves no point more than 0.001 mm, so the area moves by less than that
+/// times the sections' 70 mm. Where the gap cannot be closed (two arcs of 350 degrees, whose far
+/// sides would move eleven times the gap), the refusal says what to do.
+#[test]
+fn connectors_are_taken_beside_a_small_gap_between_a_3d_sections_curves() {
+    let sections = |s: &mut Session, name: &str, curves: &[(&str, Value)]| {
+        run(s, "sketch.create3d", json!({"name": name}));
+        for (id, p) in curves {
+            run(s, id, p.clone());
+        }
+        run(s, "sketch.finish", json!({}));
+    };
+    let area = |kind: &str, gap: f64, at: f64, turned: bool| {
+        let mut s = Session::default();
+        let middle = match kind {
+            "line" => ("sketch.line3d", json!({"points": [[10, gap, 2], [20, 0, 0]]})),
+            "arc" => ("sketch.arc3d", json!({"start": [10, gap, 2], "through": [16, 1, 4], "end": [20, 0, 0]})),
+            _ => ("sketch.spline3d", json!({"points": [[10, gap, 2], [14, 1, 3], [20, 0, 0]]})),
+        };
+        let a =
+            [("sketch.line3d", json!({"points": [[0, 0, 0], [10, 0, 2]]})), middle, ("sketch.line3d", json!({"points": [[20, 0, 0], [30, 5, 6]]}))];
+        sections(&mut s, "A", &a);
+        sections(&mut s, "B", &[("sketch.line3d", json!({"points": [[0, 20, 0], [10, 20, 2], [20, 20, 0], [30, 25, 6]]}))]);
+        let curves = if turned { json!(["w3", "w2", "w1"]) } else { json!(["w1", "w2", "w3"]) };
+        let p = json!({
+            "sections": [{"sketch": "A", "curves": curves}, {"sketch": "B", "curves": ["w1", "w2", "w3"]}],
+            "connectors": [[{"curve": "w2", "at": at}, {"curve": "w2", "at": at}]],
+            "body_name": "L"
+        });
+        let made = s.execute("surface.loft", &p).unwrap_or_else(|e| panic!("{kind}, gap {gap}, at {at}, turned {turned}: {e}"));
+        assert!(made["warning"].is_null(), "{made}");
+        run(&mut s, "inspect.measure", json!({"bodies": ["L"]}))["bodies"][0]["area_mm2"].as_f64().unwrap()
+    };
+    for kind in ["line", "arc", "spline"] {
+        for at in [0.0, 0.5] {
+            let met = area(kind, 0.0, at, false);
+            for (gap, turned) in [(0.0, true), (0.00001, false), (0.0003, false), (0.0009, false), (0.0009, true)] {
+                let apart = area(kind, gap, at, turned);
+                assert!((apart - met).abs() < 0.07, "{kind}, gap {gap}, at {at}, turned {turned}: {apart} vs {met}");
+            }
+        }
+    }
+
+    let mut s = Session::default();
+    let (sin, cos) = 5f64.to_radians().det_sin_cos();
+    let round = |x: f64, z: f64| json!({"start": [x + 5.0 * cos, 5.0 * sin, z], "through": [x - 5.0, 0, z], "end": [x + 5.0 * cos, -5.0 * sin, z]});
+    let second = json!({"start": [5.0 * cos, -5.0 * sin, 0.0009], "through": [10.0 * cos + 5.0, -10.0 * sin, 0.0009], "end": [5.0 * cos, -15.0 * sin, 0.0009]});
+    sections(&mut s, "A", &[("sketch.arc3d", round(0.0, 0.0)), ("sketch.arc3d", second)]);
+    sections(&mut s, "B", &[("sketch.line3d", json!({"points": [[0, 0, 20], [10, 0, 22], [20, 0, 20]]}))]);
+    let p = json!({
+        "sections": [{"sketch": "A", "curves": ["w1", "w2"]}, {"sketch": "B", "curves": ["w1", "w2"]}],
+        "connectors": [[{"curve": "w1", "at": 0.5}, {"curve": "w1", "at": 0.5}]]
+    });
+    let refused = s.execute("surface.loft", &p).unwrap_err().to_string();
+    assert!(refused.contains("connectors need it: remove them"), "{refused}");
+}
+
 /// What connectors on 3D sketch sections are refused with, as on planar sections: a curve the
 /// section does not have, not one point a section, and two connectors that come along the
 /// sections in opposite orders (the walls would cross).
