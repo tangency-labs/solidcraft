@@ -15564,15 +15564,29 @@ fn balls_overlapping_by_less_than_the_tolerance_meet_in_nothing() {
         assert!(near(volume(&d), ball - lens), "h {h:e}: {}", volume(&d));
     }
     // A cap whose middle lies past a face tolerance (1e-5) from the other ball is not on it
-    // over its whole extent, though its rim is: the rule must not delete it, so the common
-    // part is never the empty answer there (main refuses it; a later fix may build the lens).
+    // over its whole extent, though its rim is: it is never deleted, and its middle, inside
+    // the other ball, places it (and the other ball's cap, which has no edge but the rim, in
+    // the result): the lens is built at its closed form, the union and the difference too.
     for h in [1.2e-5, 1.5e-5] {
-        let (a, b, _) = thin_lens(h);
-        let common = boolean(a, b, BooleanOp::Intersect);
+        let (a, b, lens) = thin_lens(h);
+        let common = boolean(a, b, BooleanOp::Intersect).unwrap().unwrap();
+        assert!(common.is_manifold_solid().unwrap(), "h {h:e}");
+        let v = common.volume(1e-12).unwrap();
         assert!(
-            !matches!(common, Ok(None)),
-            "h {h:e}: a cap off the other ball at its middle was deleted"
+            (v - lens).abs() <= 1e-6 * lens,
+            "h {h:e}: {v:e} against {lens:e}"
         );
+        let (a, b, _) = thin_lens(h);
+        let u = boolean(a, b, BooleanOp::Union).unwrap().unwrap();
+        assert!(
+            near(volume(&u), 2.0 * ball - lens),
+            "h {h:e}: {}",
+            volume(&u)
+        );
+        let (a, b, _) = thin_lens(h);
+        let d = boolean(a, b, BooleanOp::Subtract).unwrap().unwrap();
+        assert!(d.is_manifold_solid().unwrap(), "h {h:e}");
+        assert!(near(volume(&d), ball - lens), "h {h:e}: {}", volume(&d));
     }
     for h in [2e-5, 5e-5, 1e-4, 1e-3] {
         let (a, b, lens) = thin_lens(h);

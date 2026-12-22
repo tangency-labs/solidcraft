@@ -1,0 +1,1 @@
+offset: a body with a tangent chain round built in closed form offsets and shells from its exact cylinders and tori (#34646)
