@@ -807,7 +807,10 @@ A record of a *material*'s engineering values, each with its source and the cond
 measured under.
 
 A card is checked when it is read and never changes the density used for mass. Schema 2 adds a
-*value basis*, a direction and a test method to each value, and more kinds of value.
+*value basis*, a direction and a test method to each value, and more kinds of value. Schema 3
+adds the design values of wrought metal: grain directions across the rolling direction,
+compressive yield and bearing strength, compression and shear modulus, and the product form and thickness
+range a value holds for.
 
 - **In SolidCraft:** `solidcraft_doc::physical_material::MaterialCard`; the `physical_card` key of
   `material.create`, `material.edit` and `user_materials`; `material.properties.validate`.
