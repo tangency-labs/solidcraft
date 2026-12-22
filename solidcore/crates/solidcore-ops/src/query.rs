@@ -59,6 +59,20 @@ pub fn kernel_record(record: &Brep) -> k::Record {
         .iter()
         .zip(forward)
         .map(|(f, forward)| k::Face {
+            deviation: match &f.surface {
+                solidcore_record::brep::Surface::Blend { definition } => {
+                    use solidcore_record::brep::blend::BlendDefinition;
+                    match definition.as_ref() {
+                        BlendDefinition::Procedural(d) => Some(d.bound),
+                        BlendDefinition::ExactRound(_) => Some(0.0),
+                        BlendDefinition::Offset(d) => Some(d.bound),
+                        // net_bound compares against the offset of B, not of S.
+                        BlendDefinition::BlendOffset(_) => None,
+                    }
+                }
+                solidcore_record::brep::Surface::Sweep { definition } => Some(definition.bound),
+                _ => Some(0.0),
+            },
             parameters: solidcore_convert::surface(f.parameters()).ok(),
             surface: solidcore_convert::surface(&f.surface).ok(),
             domain: f.domain,
@@ -252,6 +266,26 @@ impl<'a> Query<'a> {
         )
     }
 
+    /// Partial wall-segment answer using certified enclosures for unreadable faces.
+    #[must_use]
+    pub fn ray_known_in_segment(
+        &self,
+        o: Vec3,
+        d: Vec3,
+        accept: f64,
+        reach: f64,
+    ) -> (Vec<(f64, usize, Vec3)>, Option<usize>) {
+        let (hits, untested) = self
+            .inner
+            .ray_known_in_segment(vec3(o), vec3(d), accept, reach);
+        (
+            hits.into_iter()
+                .map(|(s, f, q)| (s, f, record_vec3(q)))
+                .collect(),
+            untested,
+        )
+    }
+
     /// Nearest point on the body's analytic faces strictly inside the ball about `center` of
     /// radius `radius`, and the untested non-analytic faces whose enclosing boxes may enter it
     /// ([`k::Query::closest_in_ball_known`]).
@@ -280,6 +314,23 @@ impl<'a> Query<'a> {
     #[must_use]
     pub fn point_near_edges(&self, edges: &[(usize, [f64; 2])], p: Vec3, margin: f64) -> bool {
         self.inner.point_near_edges(edges, vec3(p), margin)
+    }
+
+    /// Cylinder frame, radius, boundary extent, and side from exact geometry.
+    #[must_use]
+    pub fn cylinder_face(
+        &self,
+        f: usize,
+        tolerance: f64,
+    ) -> Option<(Vec3, Vec3, f64, [f64; 2], bool)> {
+        let (origin, axis, radius, range, internal) = self.inner.cylinder_face(f, tolerance)?;
+        Some((
+            record_vec3(origin),
+            record_vec3(axis),
+            radius,
+            range,
+            internal,
+        ))
     }
 
     /// Whether cylinder face `f`'s parameterisation puts the angle round its axis in `v` and the

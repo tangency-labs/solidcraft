@@ -89,35 +89,36 @@ serde_json = { workspace = true }
 log = { workspace = true }
 rfd = { workspace = true }
 # Checks eframe's settings file (app.ron) before eframe reads it (src/startup.rs).
-ron = "0.12"
+ron = { workspace = true }
 # Waits for wgpu's adapter list when choosing the graphics backend before the window opens.
 pollster = { workspace = true }
 # The update check (docs/updates.md): HTTPS with rustls, certificates from the operating system.
-ureq = { version = "3.4", default-features = false, features = ["rustls-no-provider", "platform-verifier"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+ureq = { workspace = true, default-features = false, features = ["rustls-no-provider", "platform-verifier"] }
+rustls = { workspace = true, default-features = false, features = ["ring", "std", "tls12", "logging"] }
 # API keys of the agent chat's API agents (docs/agent-chat.md) live in the system keychain:
 # Keychain on macOS, Credential Manager on Windows, the Secret Service (pure-Rust D-Bus) elsewhere.
-keyring = { version = "3.6", default-features = false, features = ["apple-native", "windows-native", "async-secret-service", "async-io", "crypto-rust"] }
+keyring = { workspace = true, default-features = false, features = ["apple-native", "windows-native", "async-secret-service", "async-io", "crypto-rust"] }
 
 # Opening a design while SolidCraft runs hands it to that window (src/single_instance.rs): a Unix
 # domain socket on Linux and macOS, a named pipe on Windows, both local to the user.
-interprocess = "2.4"
+interprocess = { workspace = true }
 
 [target.'cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))'.dependencies]
 quick-xml = { workspace = true }
 # The window events eframe asks the app about before painting (`App::repaint_on_window_event`);
 # already in the tree through eframe.
-winit = { version = "0.30", default-features = false }
+winit = { workspace = true, default-features = false }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-hidapi = { version = "2.6.7", default-features = false, features = ["windows-native"] }
+hidapi = { workspace = true, default-features = false, features = ["windows-native"] }
 # The main window's handle for src/native_frame.rs (already in the tree through eframe and winit).
-raw-window-handle = "0.6"
+raw-window-handle = { workspace = true }
 # Native crash capture (src/native_crash.rs): the exception filter, the faulting module, a minidump.
 # The window's resize border, DPI size, class icon and DWM frame (src/native_frame.rs): the window
 # procedure, hit test, DPI, the exe's icon, the shadow.
 # Finding 3D mice through Plug and Play without asking other devices anything (src/space_mouse/windows_hid.rs).
-windows-sys = { version = "0.61", features = [
+# The local time zone's offset for a new drawing revision's date (src/local_zone.rs).
+windows-sys = { workspace = true, features = [
     "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_Devices_HumanInterfaceDevice",
     "Win32_Devices_Properties",
@@ -133,65 +134,63 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
     "Win32_System_Threading",
+    "Win32_System_Time",
     "Win32_UI_Controls",
     "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
-winreg = "0.56"
+winreg = { workspace = true }
 # The vendored winit's quiet window move (nothing drawn while the window is dragged by its title
 # bar), set from Preferences > Layout's `windows_smooth_window_drag` (src/native_frame.rs; already
 # in the tree through eframe).
-winit = { version = "0.30", default-features = false }
+winit = { workspace = true, default-features = false }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-muda = { version = "0.21.2", default-features = false }
+muda = { workspace = true, default-features = false }
 # The 3D mouse through the 3Dconnexion driver, which keeps the device to itself (src/space_mouse.rs).
 solidcraft-3dx-client = { workspace = true }
 # The 3D mouse (src/space_mouse.rs), in the shared-device open mode so that a running 3DxWare
 # driver does not shut the app out.
-hidapi = { version = "2.6.7", default-features = false, features = ["macos-shared-device"] }
+hidapi = { workspace = true, default-features = false, features = ["macos-shared-device"] }
 # Files opened from Finder and the Dock (src/open_documents.rs), and the full-screen title bar's
 # window (src/lib.rs); all already come with eframe and rfd.
-objc2 = "0.6"
+objc2 = { workspace = true }
 # The main window's view for src/native_titlebar_macos.rs (already in the tree through eframe and winit).
-raw-window-handle = "0.6"
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSAccessibility", "NSApplication", "NSButton", "NSControl", "NSResponder", "NSView", "NSWindow", "NSWorkspace"] }
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "block2", "NSArray", "NSNotification", "NSOperation", "NSProcessInfo", "NSString", "NSURL"] }
-block2 = "0.6"
+raw-window-handle = { workspace = true }
+objc2-app-kit = { workspace = true, default-features = false, features = ["std", "NSAccessibility", "NSApplication", "NSButton", "NSControl", "NSResponder", "NSView", "NSWindow", "NSWorkspace"] }
+objc2-foundation = { workspace = true, default-features = false, features = ["std", "block2", "NSArray", "NSNotification", "NSOperation", "NSProcessInfo", "NSString", "NSURL"] }
+block2 = { workspace = true }
 # Native crash capture (src/native_crash_macos.rs): the signal handler, the faulting module
 # (already in the tree through many crates).
-libc = "0.2"
+libc = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 # A shutdown's SIGTERM closes the app cleanly (src/system_quit.rs), through a safe API (no unsafe);
 # its signal-hook-registry is already in the tree.
-signal-hook = { version = "0.4.5", default-features = false, features = ["iterator"] }
+signal-hook = { workspace = true, default-features = false, features = ["iterator"] }
 
 [target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
-winit = { version = "0.30", default-features = false, features = ["x11"] }
+winit = { workspace = true, default-features = false, features = ["x11"] }
 # Bringing the window forward on X11 when a close asks about unsaved designs (src/come_forward.rs):
 # the window's id, and the window manager request winit doesn't send; the pen and mouse devices
 # through XInput2 (src/x11_pointers.rs) (MIT OR Apache-2.0; both already in the tree through eframe
 # and winit, which uses x11rb's xinput too).
-raw-window-handle = "0.6"
-x11rb = { version = "0.13", default-features = false, features = ["xinput"] }
+raw-window-handle = { workspace = true }
+x11rb = { workspace = true, default-features = false, features = ["xinput"] }
 # The crash watchdog passes a stop signal on to the app it runs (src/watchdog.rs), through a safe
 # API (no unsafe); already in the tree through crates/io (MIT OR Apache-2.0).
-rustix = { version = "1", default-features = false, features = ["std", "process"] }
+rustix = { workspace = true, default-features = false, features = ["std", "process"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # The desktop's dark or light preference through the XDG Desktop Portal (src/desktop_theme.rs,
 # #7944); already in the tree through eframe's accessibility support (accesskit_unix).
-zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
+zbus = { workspace = true, default-features = false, features = ["async-io", "blocking-api"] }
 # smed's client API (src/space_mouse/smed.rs): the message types of the SpaceMouse Enterprise
 # driver daemon (https://github.com/thomschlie/smed, MIT OR Apache-2.0), and since 0.2 those of
 # its display (src/space_mouse/lcd.rs); serde, serde_json and base64, all already in the tree.
-smed-client = "0.2.1"
-
-[build-dependencies]
-embed-resource = "3.0.11"
+smed-client = { workspace = true }
 
 [dev-dependencies]
 # Every command family installed when a test binary loads (engine-app's `test-support`), so no
