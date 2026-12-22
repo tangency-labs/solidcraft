@@ -3744,20 +3744,31 @@ fn radius_spline_handles(
     let t = Tokens::get();
     let Kind::Fillet { chamfer: false, .. } = d.kind else { return false };
     let st = crate::open_meshing::session_world(&app.session);
-    let edges: Vec<(std::sync::Arc<Mesh>, usize, Vec3, Vec3)> = d
-        .inputs
-        .first()
-        .into_iter()
-        .flat_map(|i| &i.items)
+    let picks: &[Sel] = d.inputs.first().map(|i| i.items.as_slice()).unwrap_or_default();
+    let edge_of = |body: &str, index: usize| -> Option<(std::sync::Arc<Mesh>, usize, Vec3, Vec3)> {
+        let m = st.body(body)?.mesh();
+        let (a, b) = m.edges.get(index).and_then(|e| Some((*e.first()?, *e.last()?)))?;
+        Some((m, index, a, b))
+    };
+    let mut edges: Vec<(std::sync::Arc<Mesh>, usize, Vec3, Vec3)> = picks
+        .iter()
         .filter_map(|x| match x {
-            Sel::Edge { body, index, .. } => {
-                let m = st.body(body)?.mesh();
-                let (a, b) = m.edges.get(*index).and_then(|e| Some((*e.first()?, *e.last()?)))?;
-                Some((m, *index, a, b))
-            }
+            Sel::Edge { body, index, .. } => edge_of(body, *index),
             _ => None,
         })
         .collect();
+    // A spline fillet on faces alone: the edges they round, the first face's first one holding
+    // the start (as the dialog sends it), so its curve and handles show where it starts and Swap
+    // Ends moves them (#34073).
+    if edges.is_empty() && d.extra.get("type").and_then(Value::as_str) == Some("spline") {
+        for x in picks {
+            if let Sel::Face { body, index, .. } = x
+                && let Some(b) = st.body(body)
+            {
+                edges.extend(crate::dialogs::face_round_edges(b, *index).into_iter().filter_map(|e| edge_of(body, e)));
+            }
+        }
+    }
     let Some(&(_, _, a0, b0)) = edges.first() else { return false };
     let eval = |e: &str| crate::length_input::eval(&app.session.doc, e, ValueKind::Length).ok().filter(|v| v.is_finite());
     let style = d.extra.get("type").and_then(Value::as_str).unwrap_or("constant").to_string();
@@ -3773,7 +3784,8 @@ fn radius_spline_handles(
         };
         let spline = solidcraft_engine::doc::FilletStyle::spline(&knots, radii);
         let swap = d.extra.get("swap_ends").and_then(Value::as_bool).unwrap_or(false);
-        let start = if swap { b0 } else { a0 };
+        // Where the command starts it: an edited fillet's saved start at neither end too (#34073).
+        let start = crate::dialogs::fillet_start(d, Some((a0, b0))).unwrap_or(a0);
         // Each edge runs from its end nearest the start, as the fillet builds it.
         let laws = edges.iter().map(|(_, _, a, b)| Some((spline.clone(), if start.dist(*a) <= start.dist(*b) { *a } else { *b }))).collect();
         (laws, Some(spline), swap, false)
