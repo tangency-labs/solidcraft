@@ -7121,7 +7121,9 @@ fn render_workspace_shots_thumbnails_bound_invalidate_and_never_replace_results_
         std::thread::sleep(Duration::from_millis(2));
     }
     assert_eq!(h.app.render_workspace.thumbnails.entries.len(), 16);
-    assert!(h.app.render_workspace.thumbnails.entries.values().all(|texture| texture.as_ref().is_some_and(|texture| texture.resolution() == [104, 60])));
+    assert!(
+        h.app.render_workspace.thumbnails.entries.values().all(|texture| texture.as_ref().is_some_and(|texture| texture.resolution() == [104, 60]))
+    );
     assert_eq!(h.app.render_workspace.image.as_ref().unwrap().1.as_ref().unwrap().id(), retained);
     assert_eq!(h.app.render_workspace.view.completed, Some(id));
     assert_eq!(h.app.session.render_job_handle(id).unwrap().frame().unwrap().unwrap().png(), png);
@@ -15624,7 +15626,8 @@ fn host_bounded_results_and_comparison_actions_are_visible_and_clickable() {
         click(&mut h, "render:result-copy");
         let mut copied = false;
         for _ in 0..4 {
-            copied |= h.output.commands.iter().any(|command| matches!(command, egui::OutputCommand::CopyImage(image) if image.resolution() == [16, 16]));
+            copied |=
+                h.output.commands.iter().any(|command| matches!(command, egui::OutputCommand::CopyImage(image) if image.resolution() == [16, 16]));
             h.frame();
         }
         assert!(copied, "Copy must receive a real pointer click inside the card");
