@@ -1011,12 +1011,12 @@ fn path_flange_replies_match_the_output_schema() {
 }
 
 /// The keys of `v`, at any depth, that the schema node `node` of `root` does not describe (by
-/// their path), following `$ref`, `anyOf`, `properties` and `items`.
+/// their path), following `$ref`, `anyOf`, `oneOf`, `properties` and `items`.
 fn undescribed(root: &Value, node: &Value, v: &Value, path: &str, out: &mut Vec<String>) {
     if let Some(name) = node.get("$ref").and_then(Value::as_str).and_then(|r| r.strip_prefix("#/$defs/")) {
         return undescribed(root, &root["$defs"][name], v, path, out);
     }
-    if let Some(branches) = node.get("anyOf").and_then(Value::as_array) {
+    if let Some(branches) = node.get("anyOf").or_else(|| node.get("oneOf")).and_then(Value::as_array) {
         // The branch that describes the most of `v`.
         let mut best: Option<Vec<String>> = None;
         for b in branches {
