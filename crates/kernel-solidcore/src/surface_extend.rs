@@ -141,10 +141,12 @@ pub fn extend_surface(body: &Body, at: &[Vec3], opts: &ExtendOptions) -> Result<
 /// middle of the side its edge runs along only where it could not be met all along the edge
 /// ([`ExtendNote::MiddleOnly`], one for each such edge); a tangent extension of an edge trimmed
 /// within a curved surface that could not run off flat and grew along the surface
-/// ([`ExtendNote::TangentFollowsSurface`]); and a one-face sheet's extension by a distance that
+/// ([`ExtendNote::TangentFollowsSurface`]); a one-face sheet's extension by a distance that
 /// could not be checked for running back through the face it extends
-/// ([`ExtendNote::SelfCrossingUnchecked`]). Otherwise the limits stop where they are asked to (a
-/// target, the bounds, each other), and say nothing.
+/// ([`ExtendNote::SelfCrossingUnchecked`]); and a face back on its bounds
+/// ([`ExtendLimit::Bounds`]) that could not be sewn back to the faces beside it and is left
+/// apart from them ([`ExtendNote::BoundsLeftApart`]). Otherwise the limits stop where they are
+/// asked to (a target, the bounds, each other), and say nothing.
 pub fn extend_surface_noted(body: &Body, at: &[Vec3], opts: &ExtendOptions) -> Result<(Body, Vec<ExtendNote>)> {
     let mut notes = Vec::new();
     let (out, _) = extend_meeting(body, at, opts, &mut notes)?;
@@ -245,7 +247,7 @@ fn extend_meeting(body: &Body, at: &[Vec3], opts: &ExtendOptions, notes: &mut Ve
     let out = match opts.limit {
         ExtendLimit::Bounds => {
             let faces: BTreeSet<usize> = picked.iter().map(|(_, f)| *f).collect();
-            back_to_bounds(body, &faces.into_iter().collect::<Vec<_>>()).map(alone)
+            back_to_bounds(body, &faces.into_iter().collect::<Vec<_>>(), notes).map(alone)
         }
         // Not returned early: a tangent refusal is taken below.
         ExtendLimit::Distance(d) => continued(body, at, &picked, d, opts.mode, true).map_err(KernelError::from).and_then(|(out, _, free, said)| {
@@ -2339,16 +2341,24 @@ fn nearest_boundary_edge(b: &Body, p: Vec3) -> Result<Option<(usize, f64)>> {
 /// several faces ([`sewn_back_to_bounds`]) each picked face is untrimmed alone and the faces are
 /// sewn back where they shared edges, so that a trim undone across a seam leaves the seam
 /// joined. Where that can't be sewn for one face alone, the face is untrimmed in place as
-/// before (left apart from the faces beside it), so what built before still builds; work
-/// stopped is passed on. A face already on its bounds is refused.
-fn back_to_bounds(body: &Body, faces: &[usize]) -> Result<Body> {
+/// before, so what built before still builds, and `notes` says when that left it apart from the
+/// faces beside it ([`ExtendNote::BoundsLeftApart`]); work stopped is passed on. A face already
+/// on its bounds is refused.
+fn back_to_bounds(body: &Body, faces: &[usize], notes: &mut Vec<ExtendNote>) -> Result<Body> {
     if body.face_count() == 1 {
         let [face] = faces else { return Err(KernelError::Invalid("pick edges of the sheet's one face".into())) };
         return untrimmed_in_place(body, *face);
     }
     match (sewn_back_to_bounds(body, faces), faces) {
         (Ok(out), _) => Ok(out),
-        (Err(e), [face]) if falls_back(&e) => untrimmed_in_place(body, *face),
+        (Err(e), [face]) if falls_back(&e) => {
+            let out = untrimmed_in_place(body, *face)?;
+            // A face that shared no edge has none to lose, and is not said to be left apart.
+            if joints(out.record()) < joints(body.record()) {
+                notes.push(ExtendNote::BoundsLeftApart { why: e.failed_words().unwrap_or_else(|| e.to_string()) });
+            }
+            Ok(out)
+        }
         (Err(e), _) => Err(e),
     }
 }
@@ -2386,8 +2396,9 @@ fn already_on_bounds() -> KernelError {
 /// ([`crate::surfaces::sewn_split`]), so a face untrimmed past the end of the edge it shared
 /// with a face left trimmed is sewn to it along that edge and runs on free past its end. Where
 /// two faces' new boundaries no longer meet along the edge they shared (a face whose trim ran
-/// across its surface there, not along its box), they are left apart, as SMLib's untrim of one
-/// face leaves it. Faces that shared no edge are not sewn.
+/// across its surface there, not along its box), or an untrimmed face now lies along another's
+/// edges, it is refused: nothing is left apart here ([`back_to_bounds`] does that, for one face
+/// alone). Faces that shared no edge are not sewn.
 fn sewn_back_to_bounds(body: &Body, faces: &[usize]) -> Result<Body> {
     let r = body.record();
     let mut back: BTreeMap<usize, Piece> = BTreeMap::new();
@@ -2427,10 +2438,15 @@ fn sewn_back_to_bounds(body: &Body, faces: &[usize]) -> Result<Body> {
         .collect();
     if shared_pairs(out.record(), |f| was.get(f).copied().flatten()) != shared_pairs(r, Some) {
         return Err(KernelError::Invalid(
-            "the faces' bounds don't meet again along the edges they shared: back on their bounds the faces would part, or lie along each other (go back one face at a time)".into(),
+            "the faces' bounds don't meet again along the edges they shared: back on their bounds the faces would part, or lie along each other (a face picked alone goes back, left apart from the others)".into(),
         ));
     }
     Ok(out)
+}
+
+/// How many edges of `r` join two different faces.
+fn joints(r: &brep::Brep) -> usize {
+    shared_pairs(r, Some).iter().filter(|((a, b), _)| a != b).map(|(_, n)| n).sum()
 }
 
 /// How many edges each two faces of `r` share, the faces named by `name` (a face it names none
@@ -3691,7 +3707,8 @@ mod tests {
     /// [`extended_back_to_the_surfaces_bounds`] cut at x = 5 into halves sewn along the cut. One
     /// half back on its bounds is the whole saddle, lying over the other half: it can't be sewn
     /// back along the cut, so it is untrimmed apart from it as before (two shells, area the saddle
-    /// and the other half). Both halves back together would lie on each other: refused.
+    /// and the other half) and said to be. Both halves back together would lie on each other:
+    /// refused. A face sewn back says nothing.
     #[test]
     fn faces_whose_bounds_part_are_untrimmed_apart_or_refused() {
         let front = (Plane::XZ, vec![Seg2::Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(10.0, 0.0) }]);
@@ -3703,12 +3720,17 @@ mod tests {
         let sewn = crate::surfaces::stitch(&[&a, &b], 1e-4).unwrap();
         assert_eq!((sewn.face_count(), sewn.shell_count()), (2, 1));
         let bounds = with(ExtendMode::Natural, ExtendLimit::Bounds, true);
-        let one = extend_surface(&sewn, &[Vec3::new(0.0, 5.0, 0.0)], &bounds).unwrap();
+        let (one, said) = extend_surface_noted(&sewn, &[Vec3::new(0.0, 5.0, 0.0)], &bounds).unwrap();
         assert_eq!((one.face_count(), one.shell_count()), (2, 2));
+        assert!(matches!(said.as_slice(), [ExtendNote::BoundsLeftApart { .. }]), "{said:?}");
+        assert_eq!((joints(sewn.record()), joints(one.record())), (1, 0));
         let want = area(&saddle) + area(&b);
         assert!(rel(area(&one), want) < 1e-7, "{} vs {want}", area(&one));
         let both = extend_surface(&sewn, &[Vec3::new(0.0, 5.0, 0.0), Vec3::new(10.0, 5.0, 5.0)], &bounds).unwrap_err();
         assert!(both.to_string().contains("don't meet again along the edges they shared"), "{both}");
+        let (half, _) = parabola_pair();
+        let (_, said) = extend_surface_noted(&half, &[Vec3::new(12.0, 3.0, 10.0)], &bounds).unwrap();
+        assert_eq!(said, Vec::new(), "sewn back");
     }
 
     /// Three cubic spans of a spline meeting tangent, extruded 0…20 along Z: a sheet of three

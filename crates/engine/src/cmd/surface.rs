@@ -6953,6 +6953,43 @@ mod tests {
         assert_eq!(sheet_topology(&cold, "P"), (2, 7, 1));
     }
 
+    /// #34039: a face whose bounds no longer meet its neighbour's is left apart from it, and the
+    /// user is told. One parabola span of [`parabola_pair_trimmed`] extruded 0…20 twice, one copy
+    /// cut to z 0…10 and the other to 10…20, the two stitched along the cut (2 · 10 L, one shell,
+    /// 4 + 4 − 1 = 7 edges). The low one back to its bounds is the whole 0…20, lying over the high
+    /// one, so it can't be sewn along the cut again: 20 L + 10 L in two shells of 4 edges each, as
+    /// 0.69.0 built it without a word. Opened again, the warning is still there. A face that is
+    /// sewn back gives none.
+    #[test]
+    fn a_face_back_on_its_bounds_left_apart_from_its_neighbour_says_so() {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.spline.control_point", json!({"points": [[0, 0], [8, 4], [16, 4], [24, 0]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        for (name, z) in [("Low", 5), ("High", 15)] {
+            run(&mut s, "surface.extrude", json!({"sketch": "S", "curves": ["s1"], "distance": 20, "body_name": name}));
+            run(&mut s, "surface.trim", json!({"body": name, "plane": {"origin": [0, 0, 10], "normal": [0, 0, 1]}, "keep": [12, 3, z]}));
+        }
+        run(&mut s, "surface.stitch", json!({"bodies": ["Low", "High"]}));
+        let l = 6.0 * 5f64.sqrt() + 24.0 * 0.5f64.asinh();
+        assert!((area(&s, "Low") - 20.0 * l).abs() < 1e-6, "{}", area(&s, "Low"));
+        assert_eq!(sheet_topology(&s, "Low"), (2, 7, 1));
+        let reply = run(&mut s, "surface.extend", json!({"body": "Low", "edges": [[12, 3, 0]], "up_to": "bounds"}));
+        assert!((area(&s, "Low") - 30.0 * l).abs() < 1e-6, "{} vs {}", area(&s, "Low"), 30.0 * l);
+        assert_eq!(sheet_topology(&s, "Low"), (2, 8, 2));
+        let apart =
+            "the face is back on its bounds but could not be sewn back to the faces beside it, so it is left apart from them, its edges there open";
+        assert_eq!(reply["warning"], apart, "{reply}");
+        let cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        let extend = cold.doc.features.last().unwrap().id;
+        assert_eq!(cold.model.result(extend).unwrap().warning.as_deref(), Some(apart));
+
+        let mut sewn = Session::default();
+        parabola_pair_trimmed(&mut sewn);
+        let reply = run(&mut sewn, "surface.extend", json!({"body": "P", "edges": [[12, 3, 10]], "up_to": "bounds"}));
+        assert!(reply["warning"].is_null(), "{reply}");
+    }
+
     /// `extend-bounds-one-face-of-two-0.69.0.sc` was saved by the SolidCraft 0.69.0 release CLI
     /// from [`parabola_pair_trimmed`] with only the first face's top edge (12, 3, 10) back to the
     /// bounds. 0.69.0 untrimmed that face apart from the other: 10 L + 20 L = 30 L in two shells

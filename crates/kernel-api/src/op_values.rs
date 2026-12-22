@@ -252,6 +252,13 @@ pub enum ExtendNote {
     /// (flat strips off the picked edges would not meet), so the trim grew along the surface
     /// instead and the extension bends with it.
     TangentFollowsSurface,
+    /// A face of a sheet of several went back to its surface's bounds but could not be sewn back
+    /// to the faces it shared edges with (its bounds no longer meet theirs there, say), so it is
+    /// left apart from them, its edges there open (#34039).
+    BoundsLeftApart {
+        /// Why it was not sewn back, in the kernel's words.
+        why: String,
+    },
 }
 
 // Copied as references are, whatever `B` is (a derive would ask `B: Copy`).
