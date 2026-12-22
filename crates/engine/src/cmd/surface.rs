@@ -1562,8 +1562,9 @@ fn trim(s: &mut Session, p: &Value) -> Result<Value> {
     let body = str_(p, "body").ok_or_else(|| bad(cmd, "`body` is required"))?.to_string();
     match s.model.state().body(&body) {
         None => return Err(bad(cmd, format!("no body `{body}`"))),
-        // A solid is not trimmed to an open shell: Split Body cuts it.
-        Some(b) if !b.body.is_surface() && !b.body.is_mesh() => {
+        // A solid is not trimmed to an open shell: Split Body cuts it. A surface body that closes on
+        // itself (a full Surface Revolve) is no solid, though the kernel holds it as one.
+        Some(b) if !b.is_surface() && !b.body.is_mesh() => {
             return Err(bad(cmd, format!("`{body}` is a solid: Trim takes a surface body (Split Body cuts a solid)")));
         }
         Some(_) => {}
@@ -5325,7 +5326,12 @@ mod tests {
         let warning = reply["warning"].as_str().unwrap_or_default();
         assert!(warning.contains("too large") && warning.contains("4096") && warning.contains("sampled"), "{reply}");
         run(&mut s, "surface.loft", json!({"sections": sections, "sampled_sections": true, "body_name": "Saved"}));
-        assert_eq!(area(&s, "Big").to_bits(), area(&s, "Saved").to_bits());
+        // The same surface as the saved sampled loft, to within rounding: their areas agree to
+        // 1e-12 of the area. Not bit for bit: run beside other tests in one process the two
+        // lofts' records differ and their areas are an ulp apart; alone the areas are equal. Any
+        // real difference between the blend and another surface is many orders larger.
+        let (blended, saved) = (area(&s, "Big"), area(&s, "Saved"));
+        assert!((blended - saved).abs() <= 1e-12 * saved, "Big {blended} vs Saved {saved}");
     }
 
     #[cfg(feature = "solidcore")]
@@ -5347,7 +5353,12 @@ mod tests {
         let warning = reply["warning"].as_str().unwrap_or_default();
         assert!(warning.contains("one straight line") && warning.contains("no area") && warning.contains("sampled"), "{reply}");
         run(&mut s, "surface.loft", json!({"sections": sections, "sampled_sections": true, "body_name": "Saved"}));
-        assert_eq!(area(&s, "Flat").to_bits(), area(&s, "Saved").to_bits());
+        // The same surface as the saved sampled loft, to within rounding: their areas agree to
+        // 1e-12 of the area. Not bit for bit: run beside other tests in one process the two
+        // lofts' records differ and their areas are an ulp apart; alone the areas are equal. Any
+        // real difference between the blend and another surface is many orders larger.
+        let (blended, saved) = (area(&s, "Flat"), area(&s, "Saved"));
+        assert!((blended - saved).abs() <= 1e-12 * saved, "Flat {blended} vs Saved {saved}");
         assert!((area(&s, "Flat") - 101.1615).abs() < 1e-3, "{}", area(&s, "Flat"));
     }
 
@@ -10806,6 +10817,43 @@ mod tests {
             assert!((volume(&s, "Box") - 1000.0).abs() < 1e-6, "the box is still a solid of 1000 mm³");
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// A surface body that closes on itself is not refused as a solid: the can of radius 10 and
+    /// height 20 a full Surface Revolve makes, cut at z = 8 by a plane or a picked face, keeps its
+    /// bottom and its wall 8 high, 100π + 2π·10·8 = 260π, two faces and an open rim. The same
+    /// cylinder as a solid is refused.
+    #[test]
+    fn trim_cuts_a_closed_revolved_surface() {
+        let mut s = Session::default();
+        // XZ's own y runs down: at -20 the can's top is z = 20.
+        run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "S"}));
+        let ids = run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0], [10, -20], [0, -20]]}))["created"]["curves"].clone();
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.revolve", json!({"sketch": "S", "axis": "Z", "curves": ids, "body_name": "Can"}));
+        assert!(s.model.state().body("Can").unwrap().is_closed_sheet());
+        run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 20, "base": [50, 0, 0], "operation": "new", "body_name": "Solid"}));
+        run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 8, "name": "T8"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 8, "name": "K"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-15, -15], "p1": [15, 15]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.patch", json!({"sketch": "K", "body_name": "Knife"}));
+        for cut in [json!({"plane": "T8"}), json!({"tool": {"body": "Knife", "point": [0, 0, 8]}})] {
+            let of = |body: &str, keep: [f64; 3]| {
+                let mut p = cut.clone();
+                p["body"] = json!(body);
+                p["keep"] = json!(keep);
+                p
+            };
+            run(&mut s, "surface.trim", of("Can", [5.0, 0.0, 0.0]));
+            let want = 260.0 * std::f64::consts::PI;
+            assert!((area(&s, "Can") - want).abs() < want * 1e-9, "{cut}: {}, not {want}", area(&s, "Can"));
+            let can = s.model.state().body("Can").unwrap().clone();
+            assert_eq!((can.body.face_count(), can.is_closed_sheet()), (2, false), "{cut}");
+            run(&mut s, "edit.undo", json!({}));
+            let refused = s.execute("surface.trim", &of("Solid", [55.0, 0.0, 0.0])).unwrap_err().to_string();
+            assert!(refused.contains("`Solid` is a solid"), "{cut}: {refused}");
+        }
     }
 
     /// A surface listed twice is refused by Stitch and Thicken, naming it, and the design is left
