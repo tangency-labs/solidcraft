@@ -34,7 +34,6 @@ use solidcore_ops::curve::OffsetSide;
 use solidcore_ops::eval_curve::ExactCurve;
 use solidcore_record::Vec3;
 use solidcore_record::brep;
-use solidcraft_geom::prelude::*;
 
 use crate::body::Body;
 use crate::iso::FaceTrims;
