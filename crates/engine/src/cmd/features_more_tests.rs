@@ -673,6 +673,95 @@ fn inclined_rib_follows_an_edited_axis_and_a_saved_edge() {
 }
 
 #[test]
+fn inclined_rib_rebuilds_an_older_model_instead_of_freezing_its_fallback() {
+    let mut s = inclined_rib_plate();
+    run(&mut s, "solid.rib", json!({"name":"Wall","sketch":"R","curves":["l1"],"thickness":2,"direction":"custom","growth":[0,3,-4]}));
+    let live = s.model.saved(&s.doc).unwrap();
+    assert_eq!(live.records["rib_growth_records"], 1);
+    let mut older = inclined_rib_plate();
+    run(&mut older, "solid.rib", json!({"name":"Wall","sketch":"R","curves":["l1"],"thickness":2,"direction":"normal"}));
+    let fallback = older.model.saved(&older.doc).unwrap();
+    assert!(fallback.supports_wall_directions(&older.doc));
+    assert!(!fallback.supports_wall_directions(&s.doc));
+    assert!(solidcraft_doc::Model::adopt(&s.doc, &fallback).is_err());
+    let before = s.doc.to_json();
+    let warnings = crate::cmd::open_saved_model::keep_saved_model(&mut s, &fallback);
+    assert!(!warnings.is_empty());
+    assert_eq!(s.doc.to_json(), before);
+    assert!(rel(volume(&mut s), 8500.) < 1e-6);
+    let name = s.doc.features.last().unwrap().param_names[0].clone();
+    run(&mut s, "parameters.change", json!({"name":name,"expression":"4 mm"}));
+    assert!(rel(volume(&mut s), 9000.) < 1e-6);
+}
+
+#[test]
+fn inclined_rib_reach_ignores_distant_nonparticipants() {
+    let mut s = inclined_rib_plate();
+    // Through All with its 2% margin would exceed the 10,000,000 mm limit
+    // if the unrelated body were included in the travel.
+    run(&mut s, "solid.box", json!({"corner":[0,0,-9900000],"length":5,"width":5,"height":5,"body_name":"Far"}));
+    run(&mut s, "solid.rib", json!({"sketch":"R","curves":["l1"],"thickness":2,"direction":"custom","growth":[0,0,-1],"participants":["Base"]}));
+    let st = s.model.state();
+    assert_eq!(st.bodies.len(), 2);
+    for (name, expected) in [("Base", 8400.), ("Far", 125.)] {
+        let body = &st.body(name).unwrap().body;
+        assert!(body.validity().is_empty());
+        assert!(rel(solidcraft_kernel::measure(body).unwrap().volume, expected) < 1e-6);
+    }
+}
+
+#[test]
+fn inclined_rib_web_with_fixed_depth_can_leave_a_wall_apart() {
+    let mut s = inclined_rib_plate();
+    let mut p = json!({"sketch":"R","curves":["l1","miss"],"thickness":2,"direction":"custom","growth":[0,3,-4]});
+    assert!(s.execute("solid.web", &p).is_err_and(|e| e.to_string().contains("miss")));
+    p["depth"] = json!(14);
+    run(&mut s, "solid.web", p);
+    assert_eq!(s.model.state().bodies.len(), 2);
+    // One wall reaches the plate after 12.5 mm. The other travels all 14 mm in air.
+    assert!(rel(volume(&mut s), 8000. + 20. * 2. * (12.5 + 14.)) < 1e-6);
+}
+
+#[test]
+fn inclined_rib_copies_keep_an_edge_consumed_by_the_seed_join() {
+    let mut s = inclined_rib_plate();
+    // The short post is wholly inside the finished wall. Its vertical
+    // edge can only be resolved before the wall joins the plate.
+    run(&mut s, "solid.box", json!({"corner":[12,9.5,0],"length":2,"width":1,"height":6,"operation":"join","targets":["Base"]}));
+    run(
+        &mut s,
+        "solid.rib",
+        json!({"name":"Wall","sketch":"R","curves":["l1"],"thickness":2,"depth":11,"direction":"custom","growth":{"edge":[12,9.5,3]},"flip":true}),
+    );
+    assert!(s.model.state().body("Base").unwrap().body.face_within(Vec3::new(12., 9.5, 3.), 1e-6).unwrap().is_none());
+    for (command, p) in [
+        ("solid.mirror", json!({"features":["Wall"],"plane":{"origin":[0,20,0],"normal":[0,1,0]}})),
+        ("solid.pattern.rectangular", json!({"features":["Wall"],"dir1":[0,1,0],"count1":2,"reference1":{"face":[20,40,-2.5]},"offset1":10})),
+    ] {
+        let mut copy = s.scratch();
+        run(&mut copy, command, p);
+        assert_eq!(copy.model.state().bodies.len(), 1);
+        assert!(rel(volume(&mut copy), 8800.) < 1e-6);
+    }
+}
+
+#[test]
+fn inclined_rib_pattern_reference_uses_the_wall_above_the_plate() {
+    let mut s = inclined_rib_plate();
+    run(&mut s, "solid.rib", json!({"name":"Wall","sketch":"R","curves":["l1"],"thickness":2,"direction":"custom","growth":[0,3,-4]}));
+    run(&mut s, "solid.pattern.rectangular", json!({"features":["Wall"],"dir1":[0,1,0],"count1":2,"reference1":{"face":[20,40,-2.5]},"offset1":10}));
+    // At the datum the low Y corner is 10 - 0.8. At Z=0 the high Y
+    // corner is 17.5 + 1.25. Position that box's centre at Y=40-10.
+    // Rebuilding against the joined material instead would include the
+    // plate's 5 mm of thickness and shift the copy along Y.
+    let shift = 30. - (9.2 + 18.75) / 2.;
+    let st = s.model.state();
+    let body = &st.body("Base").unwrap().body;
+    assert!(body.face_within(Vec3::new(20., 10. + shift, 10.), 1e-6).unwrap().is_some());
+    assert_eq!(body.classify_point(Vec3::new(20., 17.5 + shift, 0.)).unwrap(), solidcraft_kernel::PointClass::Inside);
+}
+
+#[test]
 fn inclined_rib_mirror_reflects_the_growth_vector_and_keeps_it_unitless() {
     let mut s = inclined_rib_plate();
     run(&mut s, "document.units", json!({"units":"cm"}));

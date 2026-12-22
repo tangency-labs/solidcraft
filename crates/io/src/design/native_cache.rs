@@ -8,6 +8,13 @@ use sha2::{Digest, Sha256};
 use solidcraft_doc::{ModelState, SavedModel};
 
 const FORMAT: &str = "solidcraft-model-cache/10";
+
+/// Keep Saved Model on a reader without custom wall directions would replace
+/// a live wall with a fixed import. That reader must miss even the stale cache.
+fn model_format(records: &Value) -> &'static str {
+    if records.get("rib_growth_records").and_then(Value::as_u64) == Some(1) { "solidcraft-model-cache/11" } else { FORMAT }
+}
+
 const PRODUCER: &str = "solidcraft-truck-adapter/4";
 const MANIFEST: &str = "cache/model.json";
 const PAYLOAD: &str = "cache/bodies.bin";
@@ -772,7 +779,7 @@ impl Encoded {
             } else {
                 evaluation()
             },
-            format: FORMAT,
+            format: model_format(records),
             kernel: &kernel,
             model: records,
             payload: digest(&data),
@@ -834,7 +841,8 @@ pub enum CacheStanding {
 fn standing(manifest: &Value, document: &[u8]) -> Option<CacheStanding> {
     let kernel = solidcraft_kernel::persistent_cache_kernel()?;
     let is = |key: &str, value: &str| manifest.get(key).and_then(Value::as_str) == Some(value);
-    if !(is("format", FORMAT) && is("producer", PRODUCER) && is("kernel", &kernel) && is("document", &digest(document))) {
+    if !(is("format", model_format(manifest.get("model")?)) && is("producer", PRODUCER) && is("kernel", &kernel) && is("document", &digest(document)))
+    {
         return None;
     }
     let ours =

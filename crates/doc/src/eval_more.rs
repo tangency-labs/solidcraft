@@ -96,12 +96,19 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             }
             Ok(())
         }
-        FeatureKind::Rib { .. } => {
+        FeatureKind::Rib { growth, .. } => {
             // The rib is built against the bodies where its sketch is drawn: a body of another,
             // moved component is met where it is shown (#17655), whether it takes part or only
             // stops the wall.
             let shown = targets_as_shown(st, f, &["*".to_string()])?;
-            let tools = rib_tools(doc, vals, &shown, f, None)?;
+            let tools = rib_tools(doc, vals, &shown, f, None, None)?;
+            if growth.is_some() {
+                let mut bounds = Aabb3::EMPTY;
+                for tool in &tools {
+                    bounds = bounds.union(&tool.body.exact_bounds()?);
+                }
+                st.rib_bounds.insert(f.id, bounds);
+            }
             apply_traced(doc, st, f, tools, Operation::Join, &[])
         }
         FeatureKind::ReplaceFace { faces, target, body } => {
@@ -299,6 +306,7 @@ pub(super) fn rib_tools(
     st: &ModelState,
     f: &Feature,
     at: Option<&crate::Mat>,
+    seed_direction: Option<Vec3>,
 ) -> Result<Vec<Traced>> {
     let FeatureKind::Rib { sketch, curves, thickness, depth, flip, web, normal, growth, extend, whole_curves, symmetric } = &f.kind else {
         return Err(DocError::Invalid(format!("{} is not a rib", f.name)));
@@ -330,7 +338,10 @@ pub(super) fn rib_tools(
         if !*web && curves.len() != 1 {
             return Err(DocError::Invalid("a custom rib direction needs one straight line. Use Web for several lines".into()));
         }
-        let direction = rib_direction(doc, vals, st, f.component, growth)?;
+        let direction = match seed_direction {
+            Some(dir) => dir,
+            None => rib_direction(doc, vals, st, f.component, growth)?,
+        };
         // A pattern or mirror copies the direction as well as the run. Resolve the
         // original reference once, before applying the placement to that vector.
         let direction = at.map_or(direction, |m| crate::apply_vector(m, direction));
@@ -377,7 +388,13 @@ pub(super) fn rib_tools(
 
 /// A picked direction in the wall's frame. An oriented axis keeps its sense,
 /// while an unoriented edge uses a stable sense independent of the order of its vertices.
-fn rib_direction(doc: &Document, vals: &BTreeMap<String, Value>, st: &ModelState, component: u64, growth: &crate::RibGrowth) -> Result<Vec3> {
+pub(super) fn rib_direction(
+    doc: &Document,
+    vals: &BTreeMap<String, Value>,
+    st: &ModelState,
+    component: u64,
+    growth: &crate::RibGrowth,
+) -> Result<Vec3> {
     use crate::construct::{GeoRef, straight_direction};
     let line = match growth {
         crate::RibGrowth::Vector { dir } => {
@@ -415,7 +432,12 @@ fn directed_rib(
     let travel = match depth {
         Some(d) => d,
         None if supports.is_empty() => return Err(missed()),
-        None => through_all_distance(st, &wall.start, 0.0, &[])?,
+        None => {
+            // Size the prism against the bodies that can stop it. A distant,
+            // excluded body could otherwise push it beyond the extrusion limit.
+            let names: Vec<_> = supports.iter().map(|b| b.name.clone()).collect();
+            through_all_distance(st, &wall.start, 0.0, &names)?
+        }
     };
     extrude_within_reach([0.0, travel])?;
     let half = thickness / 2.0;

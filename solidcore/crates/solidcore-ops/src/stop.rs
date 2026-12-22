@@ -24,18 +24,18 @@ use solidcore::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use solidcore::query::api_queries::{
     edgeuse_binormal_away_from, unit_direction, vertex_match_tolerance,
 };
-use solidcore::query::tangent_edge::{SideAlong, side_along};
+use solidcore::query::tangent_edge::{side_along, SideAlong};
 use solidcore::topology::edgeuse::p1 as eu1;
-use solidcore::topology::{EdgeId, edge, face};
+use solidcore::topology::{edge, face, EdgeId};
 use solidcore::{EntityRef, Point3, Vec3};
 use solidcore_record::brep::Brep as Record;
 
 use crate::body::Body;
-use crate::boolean::{BooleanOp, boolean, imprint, imprint_edges, intersect_copies, union_all};
+use crate::boolean::{boolean, imprint, imprint_edges, intersect_copies, union_all, BooleanOp};
 use crate::measure::{box_max_distance_to_point, points_meet};
 use crate::order::{self, Order};
 use crate::pick::{self, Miss};
-use crate::provenance::{self, Carrier, FIRST_ID, Provenance};
+use crate::provenance::{self, Carrier, Provenance, FIRST_ID};
 use crate::session::with_body;
 use crate::trim::remove_faces;
 use crate::{Error, Result};
@@ -1142,7 +1142,7 @@ fn starting(body: Body) -> Result<Option<Kept>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sweep::{Curve, DraftCorner, extrude};
+    use crate::sweep::{extrude, Curve, DraftCorner};
     use crate::{make_box, make_cone, make_cylinder, session};
 
     fn all_fixes() {
@@ -1210,11 +1210,9 @@ mod tests {
         }
         // A body out of the way cuts nothing.
         let aside = make_box([40.0, 40.0, 0.0], [10.0, 10.0, 10.0]).unwrap();
-        assert!(
-            stop_at_bodies(&wall, &order, &[&aside], &starts, up)
-                .unwrap()
-                .is_none()
-        );
+        assert!(stop_at_bodies(&wall, &order, &[&aside], &starts, up)
+            .unwrap()
+            .is_none());
         // A block over the left half only, from z = 20 to 22, under a sheet across at z = 30:
         // the piece beside the block runs on over it up to z = 30. That is refused, never kept.
         let half = make_box([-1.0, -1.0, 20.0], [6.0, 2.0, 2.0]).unwrap();
@@ -1398,11 +1396,9 @@ mod tests {
         let half = folded(&[[-20.0, 10.0], [0.0, 20.0]], 20.0);
         let aside = folded(&[[40.0, 10.0], [60.0, 20.0]], 20.0);
         for body in [&half, &aside] {
-            assert!(
-                stop_extension(&long, &order, &short, &inside, body)
-                    .unwrap()
-                    .is_none()
-            );
+            assert!(stop_extension(&long, &order, &short, &inside, body)
+                .unwrap()
+                .is_none());
         }
         // A roof through the ring itself.
         let low = folded(&[[-20.0, 1.0], [20.0, 1.0]], 20.0);
@@ -1444,11 +1440,9 @@ mod tests {
         assert!((area - want).abs() < 1e-6 * want, "{area} vs {want}");
         assert!((b.bounds().unwrap().1[0] - 30.0).abs() < 1e-6);
         let part = make_box([30.0, 0.0, -5.0], [10.0, 5.0, 10.0]).unwrap();
-        assert!(
-            stop_extension(&long, &order, &short, &inside, &part)
-                .unwrap()
-                .is_none()
-        );
+        assert!(stop_extension(&long, &order, &short, &inside, &part)
+            .unwrap()
+            .is_none());
     }
 
     /// An edge through corners of the surface is the far end where nothing plainly far meets it:
@@ -1530,11 +1524,9 @@ mod tests {
         let faces = |m: &[MetFirst]| m.iter().map(|m| m.face).collect::<Vec<_>>();
         let stop = make_box([30.0, 5.0, -2.0], [4.0, 6.0, 4.0]).unwrap();
         let (_, stop_order) = stop.to_record().unwrap();
-        assert!(
-            stop_extension(&long, &order, &short, &inside, &stop)
-                .unwrap()
-                .is_none()
-        );
+        assert!(stop_extension(&long, &order, &short, &inside, &stop)
+            .unwrap()
+            .is_none());
         let near = stop
             .face_at(&stop_order, [30.0, 8.0, 0.0], 1e-6)
             .unwrap()

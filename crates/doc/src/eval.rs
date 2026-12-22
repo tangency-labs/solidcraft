@@ -2049,6 +2049,9 @@ pub struct ModelState {
     /// Not in the digest (the definitions before a pattern, which its key covers, decide them).
     /// Saved models share these points between states, keeping copies editable after reopening.
     named_faces: BTreeMap<u64, Vec<Vec3>>,
+    /// Bounds of a wall before its join changes the supports it meets. Reference-driven
+    /// patterns measure from the wall the seed made, in its sketch's frame.
+    rib_bounds: BTreeMap<u64, solidcraft_geom::Aabb3>,
     /// The radius per edge a fillet used when it reduced a radius too large for some of its edges
     /// (by feature id, see `FilletFit::Reduce`).
     fitted: BTreeMap<u64, Vec<f64>>,
@@ -2288,6 +2291,7 @@ impl ModelState {
             sketch_keys,
             blend_edges,
             named_faces,
+            rib_bounds,
             fitted,
             tapered,
             kept_separate,
@@ -2334,6 +2338,7 @@ impl ModelState {
             sketch_keys: sketch_keys.clone(),
             blend_edges: blend_edges.clone(),
             named_faces: named_faces.clone(),
+            rib_bounds: rib_bounds.clone(),
             fitted: fitted.clone(),
             tapered: tapered.clone(),
             kept_separate: kept_separate.clone(),
@@ -8149,6 +8154,7 @@ struct ModelChange {
     member_ends: Option<Vec<crate::frame_corners::MemberEnds>>,
     /// Where the feature found its named faces.
     named_faces: Option<Vec<Vec3>>,
+    rib_bounds: Option<solidcraft_geom::Aabb3>,
     /// Cosmetic threads appended by this feature (`t.feature == feature`), in order.
     added_threads: Arc<[ThreadInfo]>,
     /// Modelled threads this feature made (`t.feature == feature`), in order.
@@ -8581,6 +8587,7 @@ impl ModelState {
             && self.moved == before.moved
             && self.member_ends == before.member_ends
             && self.named_faces == before.named_faces
+            && self.rib_bounds == before.rib_bounds
             && self.modelled_threads == before.modelled_threads
             && self.cut_extents.len() == before.cut_extents.len();
         if !same_rest || self.bodies.len() < before.bodies.len() || self.threads.len() < before.threads.len() {
@@ -8643,6 +8650,7 @@ impl ModelState {
             && others_same(&self.pattern_body_layouts, &before.pattern_body_layouts, feature)
             && others_same(&self.member_ends, &before.member_ends, feature)
             && others_same(&self.named_faces, &before.named_faces, feature)
+            && others_same(&self.rib_bounds, &before.rib_bounds, feature)
             && others_same(&self.feature_bodies, &before.feature_bodies, feature)
             && others_same(&self.modelled_threads, &before.modelled_threads, feature);
         if !same_rest {
@@ -8719,6 +8727,7 @@ impl ModelState {
             pattern_body_layout: self.pattern_body_layouts.get(&feature).cloned(),
             member_ends: self.member_ends.get(&feature).cloned(),
             named_faces: self.named_faces.get(&feature).cloned(),
+            rib_bounds: self.rib_bounds.get(&feature).copied(),
             added_threads: Arc::from(added_threads.to_vec()),
             modelled_threads: self.modelled_threads.get(&feature).cloned(),
             clear_of: Arc::from(clear_boxes),
@@ -8900,6 +8909,10 @@ impl ModelState {
         next.named_faces.remove(&feature);
         if let Some(p) = &change.named_faces {
             next.named_faces.insert(feature, p.clone());
+        }
+        next.rib_bounds.remove(&feature);
+        if let Some(bounds) = change.rib_bounds {
+            next.rib_bounds.insert(feature, bounds);
         }
         next
     }
@@ -26482,6 +26495,12 @@ pub fn pattern_marker_info_within(
                     markers.push(copy.slot.marker(FeatureId(src.id), index, key.clone(), positions));
                 }
             }
+        } else if let FeatureKind::Rib { curves, web, .. } = &src.kind {
+            // Walls have no individual marker identity. As in source_keys, count them
+            // without resolving a reference that the join may have consumed.
+            let count = copies.len().saturating_mul(if *web { curves.len() } else { 1 });
+            unavailable_members = unavailable_members.saturating_add(count);
+            budget(markers.len().checked_add(unavailable_members))?;
         } else {
             let seed = pattern_tool_positions(doc, &vals, st, component, src)?;
             budget(copies.len().checked_mul(seed.len()).and_then(|count| count.checked_add(markers.len() + unavailable_members)))?;
@@ -26565,10 +26584,14 @@ fn pattern_seed_center(
                 bounds = bounds.union(&seed);
                 continue;
             } else if matches!(src.kind, FeatureKind::Rib { .. }) {
-                // A rib is built against the bodies its sketch's frame shows, as its copies are.
-                let shown = targets_as_shown(st, src, &["*".to_string()])?;
-                for tool in more::rib_tools(doc, vals, &shown, src, None)? {
-                    seed = seed.union(&tool.body.exact_bounds()?);
+                if let Some(bounds) = st.rib_bounds.get(&src.id) {
+                    seed = *bounds;
+                } else {
+                    // A rib is built against the bodies its sketch's frame shows, as its copies are.
+                    let shown = targets_as_shown(st, src, &["*".to_string()])?;
+                    for tool in more::rib_tools(doc, vals, &shown, src, None, None)? {
+                        seed = seed.union(&tool.body.exact_bounds()?);
+                    }
                 }
             } else {
                 let moved = pattern_source_at_faces(doc, vals, st, st, src)?;
@@ -29547,10 +29570,6 @@ fn pattern_tool_positions(
             .filter(|body| body.feature == src.id)
             .map(|body| Ok((Some(pattern_members::body_key(&body.name, &[])), pattern_markers::tool_positions(doc, st, src, &body.body)?)))
             .collect(),
-        FeatureKind::Rib { .. } => {
-            let tools = more::rib_tools(doc, vals, st, src, None)?;
-            tools.iter().map(|tool| Ok((None, pattern_markers::tool_positions(doc, st, src, &tool.body)?))).collect()
-        }
         _ => {
             let moved = pattern_source_at_faces(doc, vals, st, st, src)?;
             let tools = feature_tools_with_constructor(
@@ -30788,14 +30807,24 @@ fn replay_planned(
                 }
             }
             cut_slots = slot_stride.unwrap_or(1);
-        } else if let FeatureKind::Rib { .. } = &src.kind {
+        } else if let FeatureKind::Rib { growth, .. } = &src.kind {
             // A rib is built again at each copy of its sketch, against the bodies there (#4593):
             // its walls run until they meet the body, which may not lie the same way there. It
             // meets every body where its sketch's frame shows it (#17655).
             let shown = targets_as_shown(st, src, &["*".to_string()])?;
+            // The join can consume the edge defining the seed's direction. Resolve
+            // that vector once before the join, but stop each copy on today's bodies.
+            let direction = if let Some(growth @ crate::RibGrowth::Reference { .. }) = growth {
+                let before = inputs.before(sources, src)?;
+                let _frames = ToolFrames::install(doc, src, before);
+                let original = targets_as_shown(before, src, &["*".to_string()])?;
+                Some(more::rib_direction(doc, vals, &original, src.component, growth)?)
+            } else {
+                None
+            };
             for placement in placements {
                 let m = transform(placement)?;
-                for t in more::rib_tools(doc, vals, &shown, src, Some(&m))? {
+                for t in more::rib_tools(doc, vals, &shown, src, Some(&m), direction)? {
                     // Each copy's faces are named as the rib's, with the instance.
                     copies.push(Traced { lineage: t.lineage.map(|l| l.copied(src.id, placement.instance)), body: t.body, recipe: None });
                 }
