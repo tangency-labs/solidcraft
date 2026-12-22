@@ -2040,15 +2040,19 @@ pub(crate) fn stitch_faces_with_identity(
     stitch_faces_with_context(k, b, xsect_tol_3d, faces, allow_spine_edges, identity, None)
 }
 
-/// Pass-1 stitch for linear sweeps whose walls and caps are built from identical profile curves:
+/// Pass-1 stitch for sweeps whose walls and caps are built from identical profile curves:
 /// matches vertices and edges strictly within `xsect_tol_3d` (no widening to `v1.tol + v2.tol`),
-/// without squeezing small profile edges, removing narrow walls, or splitting edges at nearby
-/// vertices. Keeps valid edges and parallel-wall gaps in `(tol, 2 * tol]` intact.
-pub(crate) fn stitch_faces_exact_sweep(
+/// without squeezing small profile edges or removing narrow walls. When
+/// `split_edges_with_vertices` is false, nearby vertices do not split edges either; set it to true
+/// when joined multi-turn walls meet segmented cylinder pieces along shared helix curves. Keeps
+/// valid edges and parallel-wall gaps in `(tol, 2 * tol]` intact.
+pub(crate) fn stitch_faces_exact_sweep_with(
     k: &mut Kernel,
     b: &mut Brep,
     xsect_tol_3d: f64,
     identity: Option<crate::query::brep::BrepIdentity<'_>>,
+    split_edges_with_vertices: bool,
+    remove_laminar_slivers: bool,
 ) -> Result<StitchOutcome> {
     let mut lockit = LockBrepBox::new(k, b)?;
     let b = lockit.brep();
@@ -2058,11 +2062,38 @@ pub(crate) fn stitch_faces_exact_sweep(
     stitch.fast_edge_compare = true;
     stitch.ignore_problems = true;
     stitch.squeeze_small_edges = false;
-    stitch.split_edges_with_vertices = false;
+    stitch.split_edges_with_vertices = split_edges_with_vertices;
     stitch.making_manifold_solid = true;
-    stitch.remove_laminar_slivers = true;
+    stitch.remove_laminar_slivers = remove_laminar_slivers;
     stitch.strict_tolerance = true;
     do_stitching(k, b, &mut stitch, None, None)
+}
+
+/// Sew at an explicitly requested gap limit. Unlike construction stitching, entity
+/// tolerances do not widen the distance at which vertices and edges can be paired.
+///
+/// # Errors
+/// Those of [`stitch_faces`].
+pub fn stitch_faces_at_requested_tolerance(
+    k: &mut Kernel,
+    b: &mut Brep,
+    tolerance: f64,
+    allow_spine_edges: bool,
+) -> Result<StitchOutcome> {
+    let mut callback = DefaultStitchCallback::new();
+    stitch_faces_configured(
+        k,
+        b,
+        tolerance,
+        None,
+        allow_spine_edges,
+        None,
+        None,
+        &mut callback,
+        None,
+        false,
+        true,
+    )
 }
 
 /// [`stitch_faces_with_identity`] of every face of a B-rep that holds one solid's faces
@@ -2087,6 +2118,7 @@ pub(crate) fn stitch_one_solid_with_identity(
         None,
         &mut callback,
         Some(outside),
+        false,
         false,
     )
 }
@@ -2140,6 +2172,7 @@ pub fn stitch_faces_splitting_candidates_with_context<'a>(
         &mut callback,
         None,
         true,
+        false,
     )
 }
 
@@ -2173,6 +2206,7 @@ pub fn stitch_faces_with_callback<'a, C: StitchCallback>(
         callback,
         None,
         false,
+        false,
     )
 }
 
@@ -2190,6 +2224,7 @@ fn stitch_faces_configured<'a, C: StitchCallback>(
     callback: &mut C,
     outside: Option<FaceuseId>,
     per_entity_candidate_split: bool,
+    strict_tolerance: bool,
 ) -> Result<StitchOutcome> {
     // lock brep bounding box, until goes out of scope
     let mut lockit = LockBrepBox::new(k, b)?;
@@ -2208,6 +2243,7 @@ fn stitch_faces_configured<'a, C: StitchCallback>(
     stitch.making_manifold_solid = !allow_spine_edges;
     stitch.remove_laminar_slivers = true;
     stitch.per_entity_candidate_split = per_entity_candidate_split;
+    stitch.strict_tolerance = strict_tolerance;
 
     let mut lists = None;
     if let Some(faces) = faces {
