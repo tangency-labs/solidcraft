@@ -102,13 +102,12 @@ fn leave_behind(k: &mut Kernel, stopped: &mut Stopped, trim: &ConcaveTrim) {
     trim.taken.set(true);
     trim.auto_turn_asked.set(true);
     trim.met_a_turn.set(true);
-    trim.unmapped_edge.set(true);
     stopped.overflow = Some(Vec::new());
     crate::session::note_back(Some((1, "turned", crate::ErrorClass::Refusal, "x")));
 }
 
 /// What `kept_or_put_back` left: (sessions logged, the trim's notes, overflow stopped, a note).
-fn left(k: &Kernel, stopped: &Stopped, trim: &ConcaveTrim) -> (usize, [bool; 4], bool, bool) {
+fn left(k: &Kernel, stopped: &Stopped, trim: &ConcaveTrim) -> (usize, [bool; 3], bool, bool) {
     (
         k.blend_face_log.as_ref().unwrap().sessions.len(),
         trim.noted(),
@@ -142,11 +141,36 @@ fn a_discarded_turned_pass_puts_back_what_it_left_behind() {
         .unwrap();
         assert_eq!(r.is_some(), kept);
         let expected = if kept {
-            (1, [true; 4], true, true)
+            (1, [true; 3], true, true)
         } else {
-            (0, [false; 4], false, false)
+            (0, [false; 3], false, false)
         };
         assert_eq!(left(&k, &stopped, &trim), expected, "kept {kept}");
     }
     crate::session::note_back(None);
+}
+
+/// Whether a pass met an edge it could not map is put back with the rest: a discarded pass
+/// leaves it as it was given, set or not, and one that built keeps its own.
+#[test]
+fn a_discarded_turned_pass_puts_back_the_unmapped_edge_note() {
+    for given in [false, true] {
+        for kept in [false, true] {
+            let (mut k, mut stopped) = (Kernel::default(), Stopped::default());
+            let trim = ConcaveTrim::on();
+            trim.unmapped_edge.set(given);
+            let r = kept_or_put_back(&mut k, &mut stopped, &trim, |_, _| {
+                trim.unmapped_edge.set(!given);
+                Ok(if kept { Ok(()) } else { Err(()) })
+            })
+            .unwrap();
+            assert_eq!(r.is_some(), kept);
+            let expected = if kept { !given } else { given };
+            assert_eq!(
+                trim.unmapped_edge.get(),
+                expected,
+                "given {given}, kept {kept}"
+            );
+        }
+    }
 }
