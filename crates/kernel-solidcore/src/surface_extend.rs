@@ -2858,8 +2858,8 @@ const PROBE_REACH: f64 = 0.05;
 /// is clear of the edge it leaves.
 const PROBE_CLEARANCE: f64 = 8.0;
 
-/// How many times [`off_the_body`] halves a probe that does not build (one folding sooner, on a
-/// tightly curved edge) before it leaves the question to the strip itself.
+/// How many times at most [`off_the_body`] halves a probe that lies on the body, or does not
+/// build (one folding sooner, on a tightly curved edge).
 const PROBE_HALVINGS: usize = 8;
 
 /// Refuses a law strip off edges between two faces (picked by `at`) that would lie on a face of
@@ -2869,27 +2869,35 @@ const PROBE_HALVINGS: usize = 8;
 /// from the body's ([`keeps_far_edge`] skips edges that end on the body). A short strip, its
 /// own length whatever the strip asked for (a strip shorter than the tolerance would find its
 /// edge's faces beside every point of it), is built and a point inside each of its faces asked
-/// whether it lies on the body. A probe that does not build (it folds sooner, on a tightly
-/// curved edge) is halved while its inside stays clear of its edge by more than the tolerance:
-/// one that never builds proves nothing, and the strip asked for answers for itself.
+/// whether it lies on the body. One that does is halved and asked again, while its inside stays
+/// clear of its edge by more than the tolerance: a copy of the face beside its edges lies on it
+/// however short it is, where one that only runs over another face farther off soon stops short
+/// of that. A probe that does not build (it folds sooner, on a tightly curved edge) is halved
+/// the same way: one that never builds proves nothing, and the strip asked for answers for
+/// itself.
 fn off_the_body(body: &Body, at: &[Vec3], angle: f64, face: Option<Vec3>) -> Result<()> {
     let mut reach = body.size().max(1e-6) * PROBE_REACH;
     let tol = far_tolerance(body.size(), reach);
-    let mut built = law_strip(body, at, angle, reach, face);
-    for _ in 0..PROBE_HALVINGS {
-        if built.is_ok() || reach / 2.0 < PROBE_CLEARANCE * tol {
+    let mut on_the_body = false;
+    for _ in 0..=PROBE_HALVINGS {
+        if let Ok(probe) = law_strip(body, at, angle, reach, face) {
+            on_the_body = false;
+            for f in 0..probe.face_count() {
+                on_the_body |= body.face_at(probe.point_inside_face(f)?, tol).is_some();
+            }
+            if !on_the_body {
+                return Ok(());
+            }
+        }
+        if reach / 2.0 < PROBE_CLEARANCE * tol {
             break;
         }
         reach /= 2.0;
-        built = law_strip(body, at, angle, reach, face);
     }
-    let Ok(probe) = built else { return Ok(()) };
-    for f in 0..probe.face_count() {
-        if body.face_at(probe.point_inside_face(f)?, tol).is_some() {
-            return Err(KernelError::Invalid(
-                "the law strip would lie on a face of the body beside the picked edges: use another angle or reference face".into(),
-            ));
-        }
+    if on_the_body {
+        return Err(KernelError::Invalid(
+            "the law strip would lie on a face of the body beside the picked edges: use another angle or reference face".into(),
+        ));
     }
     Ok(())
 }
@@ -4981,6 +4989,29 @@ mod tests {
         if let Err(e) = extend_surface_noted(&b, &at, &law_from(0.0, ExtendLimit::Distance(3e-4), top)) {
             assert!(!e.to_string().contains("would lie on a face of the body"), "{e}");
         }
+    }
+
+    /// A floor 20 wide (z = 0, y 0…20) with a wall 10 tall at y = 20, and a shelf in the floor's
+    /// plane past a gap (y 20.4…22), hung from the wall's top. A strip tangent off the floor over
+    /// their edge clears the shelf at 0.1 long (20 × 0.1 = 2 mm²) and up to y = 20.2 (4 mm²),
+    /// though a longer one would run over it: it builds. One turned onto the wall is a copy of
+    /// it: still refused.
+    #[test]
+    fn a_law_strip_that_stops_short_of_a_face_farther_off_is_not_refused() {
+        let path = [[0.0, 0.0], [20.0, 0.0], [20.0, 10.0], [20.4, 10.0], [20.4, 0.0], [22.0, 0.0]].map(|p| Vec2::new(p[0], p[1]));
+        let segs: Vec<Seg2> = path.windows(2).map(|w| Seg2::Line { a: w[0], b: w[1] }).collect();
+        let b = crate::extrude_sheet(&Plane::YZ, &[segs], 0.0, 20.0).unwrap();
+        assert_eq!(b.face_count(), 5);
+        let at = [Vec3::new(10.0, 20.0, 0.0)];
+        let floor = Some(Vec3::new(10.0, 10.0, 0.0));
+        let near = SplitTool::Plane(Plane::from_normal(Vec3::new(0.0, 20.2, 0.0), Vec3::Y).unwrap());
+        for (limit, want) in [(ExtendLimit::Distance(0.1), 2.0), (ExtendLimit::UpTo(&near), 4.0)] {
+            let (out, _) = extend_surface_noted(&b, &at, &law_from(0.0, limit, floor)).unwrap();
+            assert!(rel(area(&out), want) < 1e-9, "{} not {want}", area(&out));
+        }
+        let turned = [-90.0, 90.0].map(|a| extend_surface_noted(&b, &at, &law_from(a, ExtendLimit::Distance(0.1), floor)));
+        let refused = turned.iter().filter(|r| r.as_ref().is_err_and(|e| e.to_string().contains("would lie on a face of the body"))).count();
+        assert_eq!((refused, turned.iter().filter(|r| r.is_ok()).count()), (1, 1));
     }
 
     /// A tall thin cylinder (radius 1, 1000 tall), its top rim, the wall the reference, -60°: the

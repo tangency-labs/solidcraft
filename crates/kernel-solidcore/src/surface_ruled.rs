@@ -405,7 +405,7 @@ fn normal_at(surface: &ExactSurface, forward: bool, p: Vec3) -> Option<Vec3> {
 
 /// The edge `e` of `r` as a NURBS curve with homogeneous control points, run the way the chain
 /// runs along it (`forward`), its parameter the curve's own (an arc's rational quadratic form,
-/// one span per quarter turn or less).
+/// one span per quarter turn or less), only the part of it the edge uses.
 fn base_curve(r: &Brep, e: usize, forward: bool) -> Result<CurveN<4>> {
     let edge = r.edges.get(e).ok_or_else(|| KernelError::Invalid("an edge reference".into()))?;
     // On the curve itself: a conic's angles (its NURBS form, if any, is parameterised otherwise).
@@ -435,7 +435,24 @@ fn base_curve(r: &Brep, e: usize, forward: bool) -> Result<CurveN<4>> {
             return Err(KernelError::Invalid("not supported yet: a ruled surface on a traced intersection edge".into()));
         }
     };
+    let c = on_interval(c, [t0, t1])?;
     Ok(if forward { c } else { reversed(&c) })
+}
+
+/// The piece of `c` on `[t0, t1]`, the interval its edge uses of it: an imported edge may lie on
+/// a spline that runs on past both of its ends. An end within rounding of the curve's own is the
+/// curve's.
+fn on_interval(c: CurveN<4>, [t0, t1]: [f64; 2]) -> Result<CurveN<4>> {
+    let [a, z] = range(&c);
+    let near = 1e-12 * (z - a);
+    let from = if t0 - a > near { t0 } else { a };
+    let to = if z - t1 > near { t1 } else { z };
+    if from == a && to == z {
+        return Ok(c);
+    }
+    let (knots, points) = solidcraft_geom::bspline::segment(c.degree, &c.knots, &hpoints(&c), from, to)
+        .map_err(|e| KernelError::Failed(format!("the part of its curve an edge uses: {e}")))?;
+    Ok(CurveN { degree: c.degree, knots, ctrl: points.iter().map(|h| [h.x, h.y, h.z, h.w]).collect() })
 }
 
 /// A straight edge's NURBS (degree 1, one span: its two ends) as the cubic Bézier it also is,
@@ -1501,6 +1518,30 @@ mod tests {
     fn area(b: &Body) -> f64 {
         measure(b).unwrap().area
     }
+    /// An edge that uses the middle half of its curve, the parabola (40t, 40t(1 - t)) for t from
+    /// 1/4 to 3/4 (an imported edge may): from (10, 7.5) to (30, 7.5) through (20, 10), either
+    /// way, as a spline or a rational one of the same points. Used whole it is the curve itself.
+    #[test]
+    fn an_edge_on_part_of_its_spline_is_that_part() {
+        let points = vec![[0.0, 0.0, 0.0], [20.0, 20.0, 0.0], [40.0, 0.0, 0.0]];
+        let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let homogeneous = points.iter().map(|p| [2.0 * p[0], 2.0 * p[1], 2.0 * p[2], 2.0]).collect();
+        let mut r = box_solid(Vec3::ZERO, Vec3::new(1.0, 1.0, 1.0)).unwrap().record().clone();
+        for curve in [b::Curve::Spline { knots: knots.clone(), points }, b::Curve::RationalSpline { knots: knots.clone(), homogeneous }] {
+            r.edges[0].curve = curve;
+            r.edges[0].nurbs = None;
+            for ([t0, t1], forward) in [([0.25, 0.75], true), ([0.25, 0.75], false), ([0.0, 1.0], true)] {
+                r.edges[0].interval = [t0, t1];
+                let c = base_curve(&r, 0, forward).unwrap();
+                for f in [0.0, 0.3, 0.5, 1.0] {
+                    let t = if forward { t0 + (t1 - t0) * f } else { t1 - (t1 - t0) * f };
+                    let want = Vec3::new(40.0 * t, 40.0 * t * (1.0 - t), 0.0);
+                    assert!(point(&c, f).unwrap().dist(want) < 1e-12, "{t0} to {t1}, {forward}, {f}: {:?}", point(&c, f));
+                }
+            }
+        }
+    }
+
     /// How many faces use each edge of a body.
     fn uses(b: &Body) -> HashMap<usize, usize> {
         b.record().edges.iter().enumerate().map(|(i, e)| (i, e.uses.len())).collect()
