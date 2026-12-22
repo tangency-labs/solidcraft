@@ -45,6 +45,12 @@ macro_rules! navigation_preferences {
             invert_navigator_arrows: bool = false, PAGE_NAVIGATION;
             /// The face under the pointer keeps its highlight while the view moves under it (#2130).
             keep_hover_while_navigating: bool = true, PAGE_NAVIGATION;
+            /// A key that, held during a free orbit drag or two-finger orbit, keeps the horizon level
+            /// while it is held: sideways motion turns about the world's up axis and the view does not
+            /// roll; up and down still go on over the top (#29141). `none` (default), `alt`, `ctrl` or a
+            /// key's name. A key the mouse mapping, a shortcut, `free_orbit_key` or
+            /// `roll_key` has is refused when chosen; one taken later does nothing.
+            level_key: String = "none".into(), PAGE_NAVIGATION;
             /// View changes (axis view, Look At, Home) animate; `look_at_speed` scales how fast.
             look_at_anim: bool = true, PAGE_NAVIGATION => check("Animate view changes", "ui.look_at_anim_desc");
             look_at_speed: f32 = 1.0, PAGE_NAVIGATION, accept(0.25..=4.0) => enabled_slider(look_at_anim, "Animation speed", 0.5..=3.0, 0.25, |v| format!("{v:.2}×"));
@@ -76,6 +82,8 @@ macro_rules! navigation_preferences {
             navigator_fit: bool = false, PAGE_NAVIGATION;
             /// The custom view gizmo has the Home button beside it.
             navigator_home: bool = true, PAGE_NAVIGATION;
+            /// Which corner of the 3D viewport shows the view navigator (#28233). Top right by default.
+            navigator_position: NavigatorPosition = NavigatorPosition::default(), PAGE_NAVIGATION;
             /// View orientation widget: original signed axes (default) or a custom body.
             navigator_style: NavigatorStyle = NavigatorStyle::default(), PAGE_NAVIGATION;
             /// The custom view gizmo's colours: the theme's (themed) or the body's own (modeled).

@@ -261,6 +261,68 @@ fn a_driven_dimension_is_named_from_its_right_click_menu() {
     crate::dim_view::cancel();
 }
 
+/// #35213: a value typed where a driven dimension's name is asked for (`38`, to set its size) was
+/// refused as "not a valid parameter name". The prompt says that the dimension only measures and
+/// which command makes it take a value; it stays open, and a name typed next is taken.
+#[test]
+fn a_value_typed_as_a_driven_dimensions_name_says_how_the_dimension_takes_one() {
+    use crate::context_menu::{Target, items, run_item};
+    let mut h = line([20., 0.]);
+    let r = h.app.run("sketch.dimension", json!({"entities":["l1.start","l1.end"],"driven":true,"text_at":[10,20]})).unwrap();
+    let driven = r["created"]["dimensions"][0].as_str().expect("the driven dimension's id").to_owned();
+    let sketch = h.app.session.active_sketch.expect("the sketch being edited");
+    let name_of =
+        |h: &Harness| h.app.session.doc.sketch(sketch).unwrap().constraints.iter().find(|c| c.id == driven).and_then(|c| c.driven_param.clone());
+    let told = |value: &str| {
+        format!(
+            "`{value}` is a value, not a name. A driven dimension only measures. To give it a value, first use Toggle Driven Dimension in its right-click menu."
+        )
+    };
+    h.settle();
+    // From the dimension's right-click menu.
+    h.app.session.selection = vec![solidcraft_engine::Sel::SketchConstraint { id: driven.clone() }];
+    let menu = items(&h.app, &Target::Viewport);
+    let item = menu.iter().find(|i| i.id == "ui.nameDimension").expect("an unnamed driven dimension offers Name Dimension");
+    run_item(&mut h.app, item, egui::pos2(0.0, 0.0));
+    h.frames(5);
+    for value in ["38", "38 mm", "12.5"] {
+        type_value(&mut h, value);
+        h.step(&json!({"key":"Enter"})).unwrap();
+        h.frames(3);
+        assert!(h.widget(&told(value)).is_some(), "{value}: the prompt says what to do instead");
+        assert_eq!(name_of(&h), None, "{value}: nothing is named");
+    }
+    // Text that is no value keeps the reason it had.
+    type_value(&mut h, "2nd");
+    h.step(&json!({"key":"Enter"})).unwrap();
+    h.frames(3);
+    assert!(h.widget(&told("2nd")).is_none());
+    assert!(h.widget("Name the driven dimension").is_some(), "a refused name keeps the prompt");
+    h.step(&json!({"key":"Escape"})).unwrap();
+    h.frames(3);
+    // From a click on the dimension while another value is typed.
+    h.app.run("sketch.line", json!({"points":[[0,-10],[12,-10]],"infer":false})).unwrap();
+    h.app.run("sketch.dimension", json!({"entities":["l2"],"value":12,"text_at":[6,-16]})).unwrap();
+    let param =
+        h.app.session.doc.sketch(sketch).unwrap().constraints.iter().find_map(|c| c.param.clone()).expect("the driving dimension's parameter");
+    h.settle();
+    crate::dim_view::edit_param(&h.app, &param);
+    h.frames(5);
+    type_value(&mut h, "2 * ");
+    h.step(&json!({"click":{"dimension":driven}})).unwrap();
+    h.frames(40);
+    type_value(&mut h, "38");
+    h.step(&json!({"key":"Enter"})).unwrap();
+    h.frames(3);
+    assert!(h.widget(&told("38")).is_some(), "the same prompt says the same");
+    assert_eq!(name_of(&h), None);
+    type_value(&mut h, "span");
+    h.step(&json!({"key":"Enter"})).unwrap();
+    h.frames(3);
+    assert_eq!(name_of(&h).as_deref(), Some("span"), "a name typed next is taken: {:?}", h.app.status);
+    crate::dim_view::cancel();
+}
+
 /// A new dimension's value keeps what was typed when a driven dimension is named from it: the
 /// naming changes the design the draft was made on, and the draft was dropped with its value.
 /// Esc in the prompt goes back to the value and names nothing.
@@ -3025,6 +3087,48 @@ fn edit_dimensions_shows_an_extrudes_distance_to_drag_or_type() {
     assert_eq!(h.app.viewport.edit_feature, None);
 }
 
+/// A click on a value shown on the model opens its box with the value selected: typing replaces
+/// it rather than adding to it (T-7754).
+#[test]
+fn a_value_box_opened_on_the_model_selects_its_value() {
+    let (mut h, distance) = plate_values_shown();
+    for typed in ["8", "6"] {
+        let text = crate::scenario::handle_at(&format!("feature_value_text:{distance}")).unwrap();
+        h.step(&json!({"click": [text.x, text.y]})).unwrap();
+        h.frames(2);
+        assert!(crate::feature_dims::editing(), "a click on the value opens the box");
+        h.step(&json!({"text": typed})).unwrap();
+        h.step(&json!({"key": "Enter"})).unwrap();
+        h.settle();
+        assert_eq!(plate_height(&h), typed.parse::<f64>().unwrap(), "typing {typed} replaced the value, each time the box opens");
+    }
+}
+
+/// A value box on the model opened, closed with Escape before anything is typed, and opened
+/// again still has its value selected: typing 8 makes the value 8, not "12mm8" (T-7754).
+#[test]
+fn a_value_box_reopened_after_escape_selects_its_value_again() {
+    let (mut h, distance) = plate_values_shown();
+    let before = plate_height(&h);
+    assert_ne!(before, 8.0, "the plate starts at another height");
+    let open = |h: &mut Harness| {
+        let text = crate::scenario::handle_at(&format!("feature_value_text:{distance}")).unwrap();
+        h.step(&json!({"click": [text.x, text.y]})).unwrap();
+        h.frames(2);
+        assert!(crate::feature_dims::editing(), "a click on the value opens the box");
+    };
+    open(&mut h);
+    h.step(&json!({"key": "Escape"})).unwrap();
+    h.settle();
+    assert!(!crate::feature_dims::editing(), "Escape closes the box");
+    assert_eq!(plate_height(&h), before, "Escape leaves the value as it was");
+    open(&mut h);
+    h.step(&json!({"text": "8"})).unwrap();
+    h.step(&json!({"key": "Enter"})).unwrap();
+    h.settle();
+    assert_eq!(plate_height(&h), 8.0, "typing 8 into the reopened box replaced the value");
+}
+
 /// The Selection mode menu's "Show dimensions on click" row, ticked or not.
 fn dimensions_on_click_row(h: &Harness) -> crate::ui_kit::Item {
     crate::context_menu::items(&h.app, &crate::context_menu::Target::SelectionMode)
@@ -3216,6 +3320,11 @@ fn a_click_on_a_body_nobody_named_shows_its_values_once_the_names_are_known() {
         let hole = h.app.run("solid.hole", json!({"position": [30, 20, 10], "diameter": 8, "depth": "10 mm", "name": "Drill"})).unwrap()["feature"]
             .as_u64()
             .unwrap();
+        // Exact names of the cut can already be resolved when its evaluation is cached.
+        // An in-place Move retains its naming history instead of detaching it for the cache,
+        // giving the click a genuinely unnamed body while keeping the hole as the wall's maker.
+        let body = crate::open_meshing::still_world(&h.app).bodies.first().unwrap().name.clone();
+        h.app.run("solid.move", json!({"bodies": [body], "translate": [1, 0, 0]})).unwrap();
         (h, hole)
     };
     // The hole's wall, found on a second plate, so nobody asks the first one for its names.
@@ -3230,7 +3339,8 @@ fn a_click_on_a_body_nobody_named_shows_its_values_once_the_names_are_known() {
     crate::timeline::finish_naming();
     let world = crate::open_meshing::still_world(&h.app);
     let body = world.bodies.first().unwrap();
-    let pick = solidcraft_engine::Sel::Face { body: body.name.clone(), index: wall, point: cad_values::Vec3::new(34.0, 20.0, 5.0) };
+    assert!(face_names_ready(body).is_none(), "the fixture must be unnamed before the click");
+    let pick = solidcraft_engine::Sel::Face { body: body.name.clone(), index: wall, point: cad_values::Vec3::new(35.0, 20.0, 5.0) };
     h.app.session.selection = vec![pick.clone()];
     crate::feature_dims::clicked(&mut h.app, Some(&pick), None);
     assert!(face_names_ready(body).is_none(), "the click worked the names out");

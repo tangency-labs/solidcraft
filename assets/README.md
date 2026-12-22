@@ -32,8 +32,8 @@ assets/
 
 ## Editing and regeneration
 
-[UI artwork](icons/ui/README.md) identifies the drawing masters and their consumers.
-Read the mandatory [UI style guide](icons/ui/STYLE_GUIDE.md) before editing an icon.
+[UI artwork](../crates/look/icons/README.md) identifies the drawing masters and their consumers.
+Read the mandatory [UI style guide](../crates/look/icons/STYLE_GUIDE.md) before editing an icon.
 Edit SVG geometry and its command/UI assignments together; inspect both themes
 and small sizes. Temporary media and generated reports belong in ignored target/. Palettes and model presets are also editable Rust data.
 
