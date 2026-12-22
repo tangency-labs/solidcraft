@@ -14,7 +14,10 @@ use solidcraft_sketch::{ConstraintKind, Curve, CurveKind, Shape, Sketch, TwoCirc
 use super::sketch::{add_c, coincident_points, dof_now, edit, ids_of, line_or_axis_ref, mark_construction, solve_current};
 use super::sketch_store;
 use super::{CommandSpec, in_sketch};
-use crate::params::{bad, bool_, expr, num, number_problem, out_of_range, req_expr, req_move2, req_vec2, str_, string_list, vec2, vec2_list};
+use crate::params::{
+    bad, bool_, expr, num, number_problem, out_of_range, req_expr, req_move2, req_vec2, scale_in_range, scale_problem, str_, string_list, vec2,
+    vec2_list,
+};
 use crate::schema::sketch_modify::{
     BreakParams, BreakResult, ChamferDistanceAngleParams, ChamferEqualParams, ChamferResult, ChamferTwoParams, CircularPatternParams, ExtendParams,
     ExtendResult, FilletParams, FilletResult, MAX_BREAK_POINTS, MAX_COPIES, MAX_INSTANCES, MAX_PATH_POINTS, MirrorParams, MirrorResult, MoveParams,
@@ -868,7 +871,7 @@ fn pick_point(v: &Value) -> Option<solidcraft_sketch::WirePick> {
 }
 
 fn req_pick_point(cmd: &str, p: &Value, k: &str) -> Result<solidcraft_sketch::WirePick> {
-    p.get(k).and_then(pick_point).ok_or_else(|| bad(cmd, format!("`{k}` must be a point [x, y]")))
+    p.get(k).and_then(pick_point).ok_or_else(|| bad(cmd, format!("`{k}` must be a point [x, y] of numbers (each below 1e9 in size)")))
 }
 
 /// Resolve a `WirePick` onto the sketch plane for a 2D planar curve.
@@ -7015,7 +7018,7 @@ fn move_copy_in_plane(s: &mut Session, p: &Value) -> Result<Value> {
 fn transform(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.transform";
     let factor = |key: &str, default: f64| match p.get(key) {
-        Some(v) => v.as_f64().filter(|k| *k > 1e-9 && *k < 1e6).ok_or_else(|| bad(cmd, format!("`{key}` must be a positive number"))),
+        Some(v) => v.as_f64().filter(|k| scale_in_range(*k)).ok_or_else(|| bad(cmd, scale_problem(key, Some(v)))),
         None => Ok(default),
     };
     let k = factor("factor", 1.0)?;
@@ -7368,7 +7371,8 @@ fn broken_at(sk: &Sketch, kind: &ConstraintKind) -> f64 {
 
 fn scale(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.scale";
-    let k = num(p, "factor").filter(|k| *k > 1e-9 && *k < 1e6).ok_or_else(|| bad(cmd, "`factor` must be a positive number"))?;
+    let k =
+        p.get("factor").and_then(Value::as_f64).filter(|k| scale_in_range(*k)).ok_or_else(|| bad(cmd, scale_problem("factor", p.get("factor"))))?;
     let (out, info) = edit(s, p, cmd, false, |sk, doc| {
         let (mut cs, ps) = entities(sk, p, cmd)?;
         let mut groups = with_groups(sk, &mut cs, &ps, true);

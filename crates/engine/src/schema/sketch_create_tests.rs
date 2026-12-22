@@ -65,8 +65,8 @@ fn the_check_words_its_own_refusals() {
     for (p, message) in [
         (json!({"curve": 5, "at": [10, 6]}), "`curve` must be a spline id"),
         (json!({"curve": null, "at": [10, 6]}), "`curve` must be a spline id"),
-        (json!({"curve": "s1", "at": "nope"}), "`at` must be a point [x, y]"),
-        (json!({"curve": "s1", "at": [10]}), "`at` must be a point [x, y]"),
+        (json!({"curve": "s1", "at": "nope"}), "`at` must be a point [x, y] of numbers (each below 1e9 in size)"),
+        (json!({"curve": "s1", "at": [10]}), "`at` must be a point [x, y] of numbers (each below 1e9 in size)"),
         (json!({"curve": "s1", "at": [10, 6], "end": "middle"}), "`end` must be start or end"),
         (json!({"curve": "s1", "at": [10, 6], "end": 4}), "`end` must be start or end"),
     ] {
@@ -93,7 +93,7 @@ fn the_check_words_its_own_refusals() {
     assert_eq!(refusal(ParamCheck::Off, json!({"at": [10, 6]})), "invalid parameters for `sketch.spline.insert_point`: `curve` must be a spline id");
     assert_eq!(refusal(ParamCheck::Strict, json!({"at": [10, 6]})), "invalid parameters for `sketch.spline.insert_point`: `curve` is required");
     assert!(refusal(ParamCheck::Strict, json!([])).contains("parameters must be an object"));
-    assert!(refusal(ParamCheck::Off, json!([])).contains("`at` must be a point [x, y]"));
+    assert!(refusal(ParamCheck::Off, json!([])).contains("`at` must be a point [x, y] of numbers (each below 1e9 in size)"));
 }
 
 /// A real spline given a point between its neighbours, and a new end: the answer is the new point's
@@ -615,7 +615,10 @@ fn keys_read_only_in_some_cases_are_checked_only_then() {
     ok("sketch.slot.arc_center", slot(json!({"sweep": 90, "end": "nowhere"})));
     ok("sketch.slot.arc_center", slot(json!({"sweep": 90, "end": null})));
     ok("sketch.slot.arc_center", slot(json!({"end": [0, 5]})));
-    assert_eq!(issues("sketch.slot.arc_center", slot(json!({"end": "nowhere"}))), ["`end` must be a point [x, y]"]);
+    assert_eq!(
+        issues("sketch.slot.arc_center", slot(json!({"end": "nowhere"}))),
+        ["`end` must be a point [x, y] of numbers (each below 1e9 in size)"]
+    );
     assert_eq!(issues("sketch.slot.arc_center", slot(json!({"sweep": null, "end": [0, 5]}))), ["`sweep` must be finite degrees"]);
     // minor_radius wins over minor, an expression too, and a minor_radius that is neither a
     // number nor text is not read when there is a minor.

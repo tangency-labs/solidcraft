@@ -94,7 +94,9 @@ pub struct PlainPoint(pub Vec2);
 
 impl<'de> Deserialize<'de> for PlainPoint {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        params::vec2(&Value::deserialize(d)?).map(PlainPoint).ok_or_else(|| D::Error::custom("must be a point [x, y]"))
+        params::vec2(&Value::deserialize(d)?)
+            .map(PlainPoint)
+            .ok_or_else(|| D::Error::custom("must be a point [x, y] of numbers (each below 1e9 in size)"))
     }
 }
 
@@ -208,7 +210,11 @@ impl<'de> Deserialize<'de> for PointOrSnap {
             };
             return if coordinate(x) && coordinate(y) { Ok(PointOrSnap(v)) } else { Err(D::Error::custom(whole(POINT_MUST))) };
         }
-        if params::vec2(&v).is_some() { Ok(PointOrSnap(v)) } else { Err(D::Error::custom("must be a point [x, y]")) }
+        if params::vec2(&v).is_some() {
+            Ok(PointOrSnap(v))
+        } else {
+            Err(D::Error::custom("must be a point [x, y] of numbers (each below 1e9 in size)"))
+        }
     }
 }
 
@@ -716,7 +722,7 @@ impl<'de> Deserialize<'de> for CornerPoint {
         if typed {
             return crate::cmd::point_arg_form(&v, false).map(|()| CornerPoint(v)).map_err(|why| D::Error::custom(whole(why)));
         }
-        Err(D::Error::custom("must be a point [x, y]"))
+        Err(D::Error::custom("must be a point [x, y] of numbers (each below 1e9 in size)"))
     }
 }
 

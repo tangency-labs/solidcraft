@@ -850,7 +850,7 @@ reads!(navigate_free_orbit -> bool, "free_orbit must be a boolean");
 /// A pan or orbit's `delta` and an orbit's `viewport` are read in two steps, as the handler
 /// does: a point, then its bounds, each with its own message.
 fn bounded_point_key<'de, D: Deserializer<'de>>(d: D, key: &str, in_bounds: fn(Vec2) -> bool, out_of_bounds: &str) -> Result<Option<Vec2>, D::Error> {
-    let point = read_with(d, &format!("`{key}` must be a point [x, y]"), crate::params::vec2)?;
+    let point = read_with(d, &format!("`{key}` must be a point [x, y] of numbers (each below 1e9 in size)"), crate::params::vec2)?;
     match point {
         Some(p) if !in_bounds(p) => Err(serde::de::Error::custom(whole(out_of_bounds))),
         point => Ok(point),
