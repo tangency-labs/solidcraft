@@ -15,6 +15,70 @@ pub struct Update {
     pub warning: Option<String>,
 }
 
+/// The root schema annotation of an entry whose dialog hook is told why its form calls it. Only a
+/// hook that asks gets the extra keys: an older plugin may refuse a key it does not know.
+pub const HOOK_REASON_KEY: &str = "x-solidcraft-hook-reason";
+const REASON: &str = "reason";
+const RESTORED: &str = "restored";
+
+/// Why an open form calls its entry's dialog hook.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HookReason {
+    /// The first call since the form was opened.
+    #[default]
+    Open,
+    /// The form's fields, its file or the design changed.
+    Change,
+    /// The first call since **Restore defaults** was clicked.
+    Restore,
+}
+
+/// What a form tells a dialog hook that asks for it ([`HOOK_REASON_KEY`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HookCall {
+    pub reason: HookReason,
+    /// **Restore defaults** was clicked since the form was opened. A hook keeps nothing between
+    /// calls, so on a later change this alone says which defaults the form is to keep.
+    pub restored: bool,
+}
+
+impl HookCall {
+    /// Add this call's reason to the hook's `input`, when the entry's `schema` asks for it.
+    pub fn tell(self, schema: &Value, input: &mut Value) {
+        if schema.get(HOOK_REASON_KEY) != Some(&Value::Bool(true)) {
+            return;
+        }
+        if let Some(input) = input.as_object_mut() {
+            let reason = match self.reason {
+                HookReason::Open => "open",
+                HookReason::Change => "change",
+                HookReason::Restore => "restore",
+            };
+            input.insert(REASON.into(), json!(reason));
+            input.insert(RESTORED.into(), json!(self.restored));
+        }
+    }
+}
+
+/// Check an entry's [`HOOK_REASON_KEY`]. A `dialog_hook` entry's hook gets the form's values and the
+/// reason side by side, so none of its properties may have the name of either key.
+pub(crate) fn validate_hook_reason(schema: &Value, dialog_hook: bool, field: &str) -> Result<()> {
+    match schema.get(HOOK_REASON_KEY) {
+        None => return Ok(()),
+        Some(Value::Bool(true)) => {}
+        Some(_) => return Err(invalid(format!("{field}.{HOOK_REASON_KEY}"), "must be true when present")),
+    }
+    for key in [REASON, RESTORED] {
+        if dialog_hook && schema.get("properties").and_then(|properties| properties.get(key)).is_some() {
+            return Err(invalid(
+                format!("{field}.properties.{key}"),
+                format!("the dialog hook gets its own `{key}` with {HOOK_REASON_KEY}: rename this property"),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn bad(field: &str, reason: &str) -> HostError {
     HostError::InvalidInput { field: format!("params.{field}"), reason: reason.into() }
 }

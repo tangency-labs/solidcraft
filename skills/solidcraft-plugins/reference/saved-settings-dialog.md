@@ -9,6 +9,11 @@ The hook is read-only; save settings from an edit entry using `storage.set`, dec
 in `runtime.commands`. User-edited fields win over hook defaults, and the hook may
 run repeatedly as inputs change.
 
+**Restore defaults** calls the hook too. Set `"x-solidcraft-hook-reason": true` on the entry's
+root `input_schema`: the hook's input then has `reason` (`open`, `change` or `restore`) and
+`restored`. Return the saved settings while `restored` is false and `{}` once it is true. Scripts
+and MCP calls get neither key.
+
 For personal settings shared across designs, use the existing `user-storage@0.1`
 capability and interface instead; do not request file access. Follow the bounded store,
 transaction and removal rules in [Plugins](../../../docs/plugins.md#per-user-settings-user-storage01).

@@ -715,6 +715,34 @@ fn preview_annotation_only_accepts_false() {
 }
 
 #[test]
+fn hook_reason_annotation_only_accepts_true_and_keeps_its_keys_free_in_a_general_hooks_values() {
+    let mut value = manifest();
+    value["capabilities"] = json!(["commands@0.1", "dialog@0.1"]);
+    value["runtime"]["entries"] = json!([{"name":"make","dialog_hook":true,"input_schema":{"type":"object","properties":{
+        "width":{"type":"number"},"reason":{"type":"string"},"restored":{"type":"boolean"}
+    }}}]);
+    assert!(parse(&value).is_ok(), "a plugin that does not ask keeps its field names");
+    for asks in [json!(false), json!("true"), json!(1), Value::Null, json!({})] {
+        value["runtime"]["entries"][0]["input_schema"]["x-solidcraft-hook-reason"] = asks.clone();
+        assert!(
+            matches!(parse(&value), Err(HostError::InvalidManifest { field, reason })
+                if field == "runtime.entries.make.input_schema.x-solidcraft-hook-reason" && reason.contains("true")),
+            "invalid hook reason annotation: {asks}"
+        );
+    }
+    value["runtime"]["entries"][0]["input_schema"]["x-solidcraft-hook-reason"] = json!(true);
+    for key in ["reason", "restored"] {
+        assert!(
+            matches!(parse(&value), Err(HostError::InvalidManifest { field, .. })
+                if field == format!("runtime.entries.make.input_schema.properties.{key}")),
+            "the hook's input could not hold both the field and the host's `{key}`"
+        );
+        value["runtime"]["entries"][0]["input_schema"]["properties"].as_object_mut().unwrap().remove(key);
+    }
+    assert!(parse(&value).is_ok());
+}
+
+#[test]
 fn network_permission_is_a_typed_refusal() {
     let mut value = manifest();
     value["runtime"]["permissions"] = json!({"net":true});

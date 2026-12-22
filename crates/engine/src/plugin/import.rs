@@ -250,7 +250,7 @@ fn run_importer<R>(
     let schema = conditions::bind_file_conditions(&declared.input_schema, facts.as_ref())?;
     let prepared = if declared.dialog_hook {
         let protected = options.as_object().map(|v| v.keys().cloned().collect()).unwrap_or_default();
-        let update = update_dialog_with_schema(session, &package, &importer.entry, options, &protected, true, &schema)?;
+        let update = update_dialog_with_schema(session, &package, &importer.entry, options, &protected, true, &schema, None)?;
         if let Some(warning) = update.warning {
             session.echo(warning);
         }
@@ -475,7 +475,8 @@ pub struct ImportDialog {
 }
 
 /// Read the selected file's facts and, only for an explicit interactive form, run its bounded
-/// dialog hook. Direct file imports, scripts and MCP never call this function.
+/// dialog hook, which is told why (`call`) when it asks. Direct file imports, scripts and MCP never
+/// call this function.
 #[allow(clippy::too_many_arguments)]
 pub fn import_dialog(
     session: &Session,
@@ -485,6 +486,7 @@ pub fn import_dialog(
     path: &str,
     generation: u64,
     values: &Value,
+    call: dialog::HookCall,
 ) -> Result<ImportDialog> {
     let package = with_installed(session, folder, || read_package(folder))?;
     if package.approval != approval || session.disabled_plugins.contains(&package.manifest.id) {
@@ -531,7 +533,8 @@ pub fn import_dialog(
             user_data: None,
         };
         let request = craft_plugin_wasm::ImportRequest { path: PathBuf::from(path), input_folder: false };
-        let context = json!({"values":values,"file":file});
+        let mut context = json!({"values":values,"file":file});
+        call.tell(&schema, &mut context);
         let stack = runtime.limits.stack_kib.map_or(512 * 1024, |kib| kib as usize * 1024).saturating_add(8 << 20);
         let update = std::thread::scope(|scope| {
             std::thread::Builder::new()
@@ -548,6 +551,7 @@ pub fn import_dialog(
     }
     #[cfg(not(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64"))))]
     {
+        let _ = call;
         Err(error("dialog hooks need the desktop app"))
     }
 }

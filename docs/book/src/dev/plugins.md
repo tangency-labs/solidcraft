@@ -112,6 +112,18 @@ geometry picked in the viewport, a dropdown, or a picture per option: see
 [Plugins](https://github.com/tangency-labs/solidcraft/blob/main/docs/plugins.md#integration-apis). `slots` place the entry in a ribbon tab or the
 File or Help menu; every entry is in the Plugins menu anyway.
 
+A form can also open on values the plugin works out, such as the user's last settings: an entry with
+`"dialog_hook": true` exports a function, `update-fields`, that SolidCraft calls with the form's values.
+Add `"x-solidcraft-hook-reason": true` to its `input_schema` and those values come with two more keys:
+
+- `reason` says why SolidCraft calls it: `"open"` (the form was opened), `"change"` (a field, the file
+  or the design changed) or `"restore"` (the user clicked **Restore defaults**).
+- `restored` is `true` once **Restore defaults** was clicked in this form.
+
+Return the last settings while `restored` is `false`, and `{}` once it is `true`: the form then opens on
+the last settings and **Restore defaults** brings back the schema's. See
+[Why the form calls its hook](https://github.com/tangency-labs/solidcraft/blob/main/docs/plugins.md#why-the-form-calls-its-hook).
+
 ## Step 2: the crate
 
 Create the crate beside the package folder:
