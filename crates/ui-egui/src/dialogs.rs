@@ -515,6 +515,8 @@ crate::dialog_descriptor::dialog_descriptors! {
                 web: bool,
                 thickness: String,
                 depth: String,
+                draft: String,
+                pull: String,
                 flip: bool,
                 /// Grow along the sketch normal rather than across the plane.
                 normal: bool,
@@ -1737,6 +1739,8 @@ impl Dialog {
                     web: id == "solid.web",
                     thickness: length_default(s, "2"),
                     depth: String::new(),
+                    draft: String::new(),
+                    pull: String::new(),
                     flip: false,
                     normal: false,
                     extend: false,
@@ -2601,9 +2605,8 @@ impl Dialog {
         }
     }
 
-    /// Is a required pick still missing after others were made? Then the next input asked for is a
-    /// pick, so no value field (the optional Offset, say) takes the keyboard yet (#25925). Combine
-    /// needs both its Target Body and its Tool Bodies.
+    /// Is a required pick still missing? Then the next input asked for is a pick, so no value
+    /// field (Combine's optional Offset, #25925; Joint's Angle, #35034) takes the keyboard yet.
     pub(crate) fn awaits_required_pick(&self) -> bool {
         match &self.kind {
             Kind::Combine { .. } => {
@@ -2611,6 +2614,7 @@ impl Dialog {
                 let required = &self.inputs[..self.inputs.len().min(2)];
                 required.iter().any(|i| i.items.is_empty()) && required.iter().any(|i| !i.items.is_empty())
             }
+            Kind::Assembly(crate::dialogs_assembly::Asm::Joint(f)) => f.awaits_required_pick(&self.inputs),
             _ => false,
         }
     }
@@ -4078,7 +4082,8 @@ impl Dialog {
     pub fn sync_input_chains(&mut self, s: &Session) {
         // a weld's chain is the sketch's it floats on: the edges of parts its builder follows
         let weld = matches!(self.kind, Kind::Weld(_));
-        for inp in &mut self.inputs {
+        let boundary = matches!(self.kind, Kind::Surface(crate::dialogs_surface::Surf::Boundary { .. }));
+        for (index, inp) in self.inputs.iter_mut().enumerate() {
             if inp.chain != Some(true) || inp.items == inp.chain_written {
                 continue;
             }
@@ -4105,7 +4110,7 @@ impl Dialog {
                         continue;
                     }
                     None if weld => crate::dialogs_weld::tangent_curves(s, &x),
-                    None => curve_edges(s, &x),
+                    None => input_curve_chain(s, &x, boundary && index == 0),
                 };
                 if old && chain.iter().any(|y| gone.contains(y)) {
                     continue;
@@ -4340,6 +4345,30 @@ pub(crate) fn curve_edges(s: &Session, sel: &Sel) -> Vec<Sel> {
                 out.push(Sel::Edge { body: body.clone(), index: i, point: polyline_mid(e) });
             }
         }
+    }
+    out
+}
+
+/// Keep the pick first for paths. Boundary's first input can form a loop and needs
+/// the sketch curves in walking order even when the pick was in the middle.
+fn input_curve_chain(s: &Session, sel: &Sel, loop_order: bool) -> Vec<Sel> {
+    let mut out = curve_edges(s, sel);
+    let (id, source) = match sel {
+        Sel::SketchCurve { id, sketch } => (id, sketch.or(s.active_sketch).or_else(|| curves_sketch_in(s, std::slice::from_ref(id), None))),
+        Sel::ExternalSketchCurve { id, sketch } => (id, Some(*sketch)),
+        _ => return out,
+    };
+    if let Some(source) = source {
+        let state = crate::open_meshing::session_world(s);
+        let chain = solidcraft_engine::doc::construct::sketch_curve_chain(&state, source, id);
+        // Preserve the active sketch's unnamed picks and Project's external references.
+        if loop_order {
+            out.clear();
+        }
+        out.extend(chain.into_iter().filter(|other| loop_order || other != id).map(|id| match sel {
+            Sel::SketchCurve { sketch, .. } => Sel::SketchCurve { id, sketch: *sketch },
+            _ => Sel::ExternalSketchCurve { id, sketch: source },
+        }));
     }
     out
 }
@@ -12084,7 +12113,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             }
             ("construct.plane.at_angle", p)
         }
-        Kind::Rib { web, thickness, depth, flip, normal, extend, symmetric } => {
+        Kind::Rib { web, thickness, depth, draft, pull, flip, normal, extend, symmetric } => {
             need(0, "open sketch curves")?;
             let curves = sels(d, 0).curve_ids();
             let sketch = picks_sketch(app, sels(d, 0), None).ok_or("the curves must be in one sketch")?;
@@ -12095,7 +12124,10 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             if *symmetric {
                 p["symmetric"] = json!(true);
             }
-            put(&mut p, &[("depth", depth)]);
+            put(&mut p, &[("depth", depth), ("draft", draft)]);
+            if !draft.trim().is_empty() && !pull.trim().is_empty() {
+                p["pull"] = serde_json::from_str::<Value>(pull).ok().filter(|v| v.is_array() || v.is_object()).unwrap_or_else(|| json!(pull.trim()));
+            }
             (if *web { "solid.web" } else { "solid.rib" }, p)
         }
         Kind::Emboss { offset_x, offset_y, angle, .. } => {
@@ -16479,12 +16511,14 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             }
             d
         }
-        FeatureKind::Rib { sketch, curves, thickness, depth, flip, web, normal, extend, symmetric, .. } => {
+        FeatureKind::Rib { sketch, curves, thickness, depth, draft, pull, flip, web, normal, extend, symmetric, .. } => {
             let mut d = start(if *web { "solid.web" } else { "solid.rib" })?;
             d.kind = Kind::Rib {
                 web: *web,
                 thickness: shown_expr(thickness, ValueKind::Length),
                 depth: depth.as_deref().map(|e| shown_expr(e, ValueKind::Length)).unwrap_or_default(),
+                draft: draft.as_deref().map(|e| shown_expr(e, ValueKind::Angle)).unwrap_or_default(),
+                pull: pull.map(|d| pt3(solidcraft_engine::doc::apply_vector(&feature_frame(s, f.component), d.0)).to_string()).unwrap_or_default(),
                 flip: *flip,
                 normal: *normal,
                 extend: *extend,
@@ -19135,5 +19169,60 @@ mod fillet_chain_pick_tests {
             let created = &h.app.session.doc.features.last().unwrap().kind;
             assert_eq!(matches!(created, FeatureKind::Chamfer { .. }), expect_chamfer, "{command}: {created:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod saved_radii_window_tests {
+    use super::*;
+    use crate::scenario::Harness;
+
+    /// A pentagonal prism saved by SolidCraft 0.69.0, its uprights asked for 6.3 and reduced to
+    /// 6.229: OK in the Fillet window with nothing changed changes nothing, also after the prism
+    /// got lower, when the window sends other points of the same edges. Another radius drops the
+    /// saved size, and the window says so.
+    #[test]
+    fn ok_in_the_fillet_window_keeps_a_saved_reduced_round() {
+        for height in [None, Some(12), Some(40)] {
+            let mut h = Harness::new();
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../engine/src/tests/fixtures/reduced-prism-5-sides-asked-6.3-offset-top-0.69.0.sc");
+            h.app.run("doc.open", json!({"path": path})).unwrap();
+            if let Some(z) = height {
+                h.app.run("timeline.edit", json!({"feature": "Extrude1", "set": {"extent.distance": z}})).unwrap();
+            }
+            h.frames(3);
+            let volume = |h: &mut Harness| h.app.session.execute("inspect.measure", &json!({})).unwrap()["total"]["volume_mm3"].as_f64().unwrap();
+            let kept = |h: &Harness| match &h.app.session.doc.find_feature("R").unwrap().kind {
+                FeatureKind::Fillet { saved_radii, .. } => saved_radii.len(),
+                other => panic!("{other:?}"),
+            };
+            let before = volume(&mut h);
+            if height.is_none() {
+                assert!((before - 3901.2698).abs() < 1e-3, "{before}");
+            }
+            assert_eq!(kept(&h), 1);
+            let feature = h.app.session.doc.find_feature("R").unwrap().id;
+            h.app.edit_feature(feature);
+            h.frames(2);
+            h.step(&json!({"key": "Enter"})).unwrap();
+            h.frames(3);
+            assert!(h.app.dialog.is_none(), "{height:?}: closed");
+            assert!((volume(&mut h) - before).abs() < 1e-6, "{height:?}: {} vs {before}", volume(&mut h));
+            assert_eq!(kept(&h), 1, "{height:?}");
+        }
+    }
+
+    /// The note of an edit that drops the saved size is shown as the window's status.
+    #[test]
+    fn a_radius_changed_in_the_app_says_the_saved_size_is_gone() {
+        let mut h = Harness::new();
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../engine/src/tests/fixtures/strip-round-reduce-0.69.0.sc");
+        h.app.run("doc.open", json!({"path": path})).unwrap();
+        let f = serde_json::to_value(h.app.session.doc.find_feature("Strip round").unwrap()).unwrap();
+        let params = json!({"edges": f["edges"], "radius": "0.2", "fit": "reduce", "turn": f["turn"]});
+        h.app.run("timeline.redefine", json!({"feature": "Strip round", "command": "solid.fillet", "params": params})).unwrap();
+        let status = h.app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
+        assert!(status.contains("the smaller radius it was saved with"), "{status}");
     }
 }
