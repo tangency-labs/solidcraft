@@ -334,7 +334,7 @@ impl Radical {
         else {
             return None;
         };
-        if !(r2 > 0.0) {
+        if r2 <= 0.0 || r2.is_nan() {
             return None;
         }
         let skew = if (b == a || b == -a) && on_one_line(o, o2, a) {

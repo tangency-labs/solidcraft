@@ -2263,6 +2263,7 @@ mod blend_fit;
 mod chamfer_open_rim_saved;
 mod chamfer_two_distance_saved;
 mod component_frames;
+mod countersink_seat_saved;
 mod curvature_mitre_saved;
 mod curvature_radius;
 mod curved_seam_round;
