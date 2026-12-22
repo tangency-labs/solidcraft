@@ -430,7 +430,8 @@ no growth is valid whatever the gap.
 
 **Where the code stands.** `Fix_TolSizes` and `validate_and_update_tolerances` take 20-sample gaps, and
 the stitch grows vertices to the glued gap: those are imported data, where the gap is the data's own
-error. In a construction the topology intersector bounds each tolerance update by the entity's current
+error. A vertex that `validate_and_update_tolerances` grows gets twice its gap plus the rounding of
+measuring it again (`vertex_tol_covering_gap`), because the check measures the gap afresh. In a construction the topology intersector bounds each tolerance update by the entity's current
 (or inherited) tolerance plus the other entity's, `max(current, this_tol) + neighbour_tol` (a current
 tolerance of 1 and a neighbour of 2 give a bound of 3), and refuses a measured gap past it
 (`update_object_tolerance_within` in `geom/tol.rs`);

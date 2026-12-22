@@ -1,0 +1,1 @@
+make: a vertex tolerance a sweep grows over a gap also covers the rounding of measuring that gap again (#32351)

@@ -1,0 +1,1 @@
+boolean: a vertex tolerance grown over a gap also covers the rounding of measuring that gap again, so a cut whose vertex sits that far off a face is no longer refused by the check (#32351)
