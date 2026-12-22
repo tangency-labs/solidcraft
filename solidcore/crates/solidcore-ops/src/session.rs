@@ -663,16 +663,21 @@ thread_local! {
 /// that recovers and refuses with something else, or types another kernel error last, leaves
 /// none. Outside a call it does nothing.
 pub(crate) fn keep_words(e: &SolidError) {
+    keep_words_as(e.kind().code(), e.operation(), e.to_string());
+}
+
+/// [`keep_words`] for a kernel error already taken apart: its kind's code, its operation and
+/// the words to keep.
+pub(crate) fn keep_words_as(kind: u16, operation: &'static str, words: String) {
     if in_call() {
         // (a thread being torn down keeps nothing)
-        let _ =
-            WORDS.try_with(|w| w.replace(Some((e.kind().code(), e.operation(), e.to_string()))));
+        let _ = WORDS.try_with(|w| w.replace(Some((kind, operation, words))));
     }
 }
 
 /// The words [`keep_words`] kept, for a call that refused with `failed`: only where `failed` is a
-/// bare status and the last kernel error the call noted ([`noted`]) is the one the words are of,
-/// typed into that status.
+/// bare status or a blend's unsized [`Error::NoRoom`], and the last kernel error the call noted
+/// ([`noted`]) is the one the words are of, typed into that refusal.
 fn kept_words(
     failed: Option<&Error>,
     noted: Note,
@@ -683,7 +688,7 @@ fn kept_words(
     else {
         return None;
     };
-    (e.is_generic_kernel_failure()
+    ((e.is_generic_kernel_failure() || matches!(e, Error::NoRoom))
         && typed == e.name()
         && kind == of_kind
         && operation == of_operation)

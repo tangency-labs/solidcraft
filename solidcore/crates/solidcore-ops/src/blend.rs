@@ -902,6 +902,16 @@ fn blend_failure(
         Err(e) => (session_failure(s, &e).unwrap_or_else(|| status(e)), None),
     };
     let error = narrowed(s, error);
+    // an unsized refusal names no reason: the session's own stays in the call's failure detail
+    if matches!(error, Error::NoRoom) {
+        let info = s.error_info();
+        let words = format!(
+            "{operation}: no room ({:?}): {}",
+            info.no_room_reason(),
+            info.comment
+        );
+        crate::session::keep_words_as(kind, operation, words);
+    }
     (
         crate::session::noted_as(kind, operation, class, error),
         edge,
