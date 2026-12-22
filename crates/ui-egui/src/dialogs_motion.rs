@@ -2765,8 +2765,9 @@ mod tests {
         assert!(drawn.iter().all(|&(cuts, plain)| cuts == 2 && plain), "every frame: the slice's two cuts, plain: {drawn:?}");
     }
 
-    /// A design with no joint that moves: Motion Study's OK waits, and Enter says to create a
-    /// joint, plainly, not to add a key that can't be added, with Create Issue (#36349).
+    /// A design with no joint that moves: Motion Study's OK waits, so no refusal with Create
+    /// Issue comes up, and the study says to create a joint, not to add a key that can't be
+    /// added (#36349).
     #[test]
     fn a_study_without_a_moving_joint_says_to_create_one() {
         let mut h = crate::scenario::Harness::new();
@@ -2774,11 +2775,7 @@ mod tests {
         h.frames(2);
         let Some(Kind::Motion(k)) = h.app.dialog.as_ref().map(|d| &d.kind) else { panic!("Motion Study opens") };
         assert!(!ready(&h.app, k), "nothing to save");
-        h.step(&json!({"key":"Enter"})).unwrap();
-        h.frames(2);
-        let d = h.app.dialog.as_ref().expect("the dialog stays open");
-        assert_eq!(d.error.as_deref(), Some(tr!("motion.no_moving_joint")));
-        assert!(crate::scenario::handle_at("dialog:create_issue").is_none(), "no Create Issue for a missing joint");
+        assert_eq!(study_params(&h.app.session, "Study1", None, "100", &[], &[], &[]), Err(tr!("motion.no_moving_joint").to_owned()));
     }
 
     #[test]

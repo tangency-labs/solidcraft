@@ -6771,12 +6771,7 @@ fn missing_pick(error: &str) -> bool {
 /// report (#10181): the command is not available here, the pick is in the sketch already, or
 /// Frame Member took back a pick that would make it fail.
 fn context_refusal(app: &SolveApp, d: &Dialog, error: &str) -> bool {
-    already_linked(error)
-        || command_disabled(app, d, error)
-        || crate::dialogs_frame::refused_pick(error)
-        || feature_pick_refusal(error)
-        // A Motion Study with nothing to save says what comes first, a joint or a key (#36349).
-        || matches!(&d.kind, Kind::Motion(k) if !crate::dialogs_motion::ready(app, k))
+    already_linked(error) || command_disabled(app, d, error) || crate::dialogs_frame::refused_pick(error) || feature_pick_refusal(error)
 }
 
 /// A body-or-feature input's refusal of a feature that produces no bodies or comes at or after the
@@ -8083,7 +8078,8 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         Kind::Material { editor, .. } => !editor.editing() && apply_commands(app, &d).is_ok(),
         Kind::SaveMesh(k) => crate::dialogs_save_mesh::ready_for(k, &d.inputs),
         // A study with nothing keyed has nothing to save: OK waits, and the study's rows say why
-        // (no joint that moves, or no key yet) instead of an error with Create Issue (#36349).
+        // (no joint that moves, or no key yet), so no refusal with Create Issue comes up (#36349).
+        // Enter never runs OK here ([`enter_applies`]).
         Kind::Motion(k) => crate::dialogs_motion::ready(app, k),
         Kind::StepExport { .. } => crate::toolbar::FileAction::Export("step").enabled(app),
         Kind::Split { trim: true, .. } => apply_commands(app, &d).is_ok() && app.preview.error.is_none(),
