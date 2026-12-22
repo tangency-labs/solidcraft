@@ -1578,6 +1578,13 @@ pub enum FeatureKind {
         /// `format/pending/chamfer-measure.rs`), so it rebuilds as it was.
         #[serde(default = "ChamferMeasure::missing")]
         measure: ChamferMeasure,
+        /// How the chamfers close a corner where every edge meeting it is chamfered (#14244):
+        /// `mitre`, the chamfer faces running on until they meet in a point, or `chamfer`, the
+        /// corner cut off by a flat face through the points where the chamfers' edges cross. A
+        /// chamfer saved without it, as every chamfer before the option, is mitred
+        /// (`format/pending/chamfer-corner.rs`). Equal-distance chamfers only.
+        #[serde(default, skip_serializing_if = "ChamferCorner::is_mitre")]
+        corner: ChamferCorner,
     },
     /// Chamfered vertices (#24590): each picked corner where three straight edges meet is cut
     /// off by the plane through the points `distance` along its edges from the vertex, leaving
@@ -4417,6 +4424,15 @@ pub enum FeatureKind {
         #[serde(default, skip_serializing_if = "NetContinuity::is_keep")]
         continuity: NetContinuity,
     },
+    /// A sheet body of one face on the B-spline surface `net` gives, over the surface's whole
+    /// natural box (`surface.from_net`): the net as it was given, in the feature's component's
+    /// frame. A polynomial net's knots and points are the face's exactly; a rational one's are
+    /// the products `x·w` (one rounding each); unclamped knots are clamped first by knot insertion
+    /// (no refit). The net is data, not
+    /// expressions: it does not follow the design's parameters.
+    SurfaceFromNet {
+        net: SharedNet,
+    },
     /// The B-spline face at `face` of `body` edited in place (Edit Face, `surface.edit_face`): its
     /// surface displaced by `field`, an offset field over the face's normalised parameter box,
     /// added again every time the design is evaluated, so an upstream change to the face carries
@@ -4824,6 +4840,46 @@ impl ChamferMeasure {
     }
 }
 
+/// Why a chamfered corner is refused with `distance2` or `angle`, and what a design that asks for
+/// one there builds instead.
+pub const CHAMFER_CORNER_EQUAL_ONLY: &str = "a chamfered corner (`corner: chamfer`) is built for equal-distance chamfers only: a chamfer of two distances or an angle meets at its corners in a mitre";
+
+/// How a Chamfer's chamfers close a corner where every edge meeting it is chamfered (#14244).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChamferCorner {
+    /// The chamfer faces run on until they meet in a point. What a chamfer saved without the
+    /// field reads as, and what a new chamfer gets until a maintainer decides the default.
+    #[default]
+    Mitre,
+    /// The corner itself is chamfered: cut off by a flat face through the points where the
+    /// chamfers' edges cross (a triangle where three chamfers meet).
+    Chamfer,
+}
+
+impl ChamferCorner {
+    /// Whether it is the mitre (not saved: what a chamfer without the field reads as).
+    pub fn is_mitre(&self) -> bool {
+        *self == ChamferCorner::Mitre
+    }
+
+    /// The word `solid.chamfer`'s `corner` takes and a design saves.
+    pub fn word(self) -> &'static str {
+        match self {
+            ChamferCorner::Mitre => "mitre",
+            ChamferCorner::Chamfer => "chamfer",
+        }
+    }
+
+    /// The kernel's corner type ([`solidcraft_kernel::chamfer_corner_scope`]).
+    pub fn kernel(self) -> solidcraft_kernel::ChamferCorner {
+        match self {
+            ChamferCorner::Mitre => solidcraft_kernel::ChamferCorner::Mitre,
+            ChamferCorner::Chamfer => solidcraft_kernel::ChamferCorner::Facet,
+        }
+    }
+}
+
 /// Why per-edge radii are refused with a fillet's other options: the kernel rounds each picked
 /// edge at its own constant radius, exactly, rolling and mitred at the corners, and the radii
 /// follow the picks one for one.
@@ -4858,6 +4914,28 @@ pub struct NetCounts {
     pub v: u32,
 }
 
+/// A B-spline surface given as data, as Surface from Net saves it: `control_points[i][j]` the
+/// point (mm) of u index `i` and v index `j`, the degrees along u and v, the full knot vectors
+/// (`None`: clamped uniform, made by the kernel at each evaluation) and each point's weight for a
+/// rational surface. Saved as given, so the evaluation is a function of exactly what the user
+/// gave.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct NetData {
+    pub degree: NetCounts,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub knots: Option<NetKnots>,
+    pub control_points: Vec<Vec<Vec3>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weights: Option<Vec<Vec<f64>>>,
+}
+
+/// A net's full knot vectors along u and v.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct NetKnots {
+    pub u: Vec<f64>,
+    pub v: Vec<f64>,
+}
+
 /// An Edit Face's offset field ([`FeatureKind::EditFace`]): a B-spline displacement over the
 /// face's normalised `[0, 1] x [0, 1]` parameter box, `degree` and `count` along u and v, the u
 /// and v `knots` on `[0, 1]`, and `count.u * count.v` displacement `vectors` (in mm, the body's
@@ -4876,6 +4954,10 @@ pub struct EditKnots {
     pub u: Vec<f64>,
     pub v: Vec<f64>,
 }
+
+/// A net shared by every copy of the design (undo states, previews): a net of 65 536 points is
+/// held once, as an Import's STEP text is.
+pub type SharedNet = std::sync::Arc<NetData>;
 
 /// The face an Edit Face was made on: its net's degrees and point counts along u and v, and
 /// whether the face ran with its surface's normal (`None` where it was not read).
@@ -6242,6 +6324,7 @@ impl FeatureKind {
             FeatureKind::SurfaceMatch { .. } => "MatchFeature",
             FeatureKind::SurfaceFair { .. } => "FairFeature",
             FeatureKind::SurfaceRebuild { .. } => "RebuildFeature",
+            FeatureKind::SurfaceFromNet { .. } => "NetSurfaceFeature",
             FeatureKind::EditFace { .. } => "EditFaceFeature",
             FeatureKind::SurfaceMorph { .. } => "MorphFeature",
             FeatureKind::Stitch { .. } => "StitchFeature",
@@ -6367,6 +6450,7 @@ impl FeatureKind {
             FeatureKind::SurfaceMatch { .. } => "surface_match",
             FeatureKind::SurfaceFair { .. } => "surface_fair",
             FeatureKind::SurfaceRebuild { .. } => "surface_rebuild",
+            FeatureKind::SurfaceFromNet { .. } => "surface_from_net",
             FeatureKind::EditFace { .. } => "edit_face",
             FeatureKind::SurfaceMorph { .. } => "surface_morph",
             FeatureKind::SurfaceTrim { .. } => "surface_trim",
@@ -6479,6 +6563,7 @@ impl FeatureKind {
             "MatchFeature" => "surface_match",
             "FairFeature" => "surface_fair",
             "RebuildFeature" => "surface_rebuild",
+            "NetSurfaceFeature" => "surface_from_net",
             "EditFaceFeature" => "edit_face",
             "MorphFeature" => "surface_morph",
             "StitchFeature" => "stitch",
@@ -6611,6 +6696,7 @@ impl FeatureKind {
             FeatureKind::SurfaceMatch { .. } => DefaultFeatureKind::Match,
             FeatureKind::SurfaceFair { .. } => DefaultFeatureKind::Fair,
             FeatureKind::SurfaceRebuild { .. } => DefaultFeatureKind::Rebuild,
+            FeatureKind::SurfaceFromNet { .. } => DefaultFeatureKind::NetSurface,
             FeatureKind::EditFace { .. } => DefaultFeatureKind::EditFace,
             FeatureKind::SurfaceMorph { .. } => DefaultFeatureKind::Morph,
             FeatureKind::Stitch { .. } => DefaultFeatureKind::Stitch,
@@ -6870,6 +6956,7 @@ define_default_feature_kinds!(
     Match => ("Match", "feature_name.Match", Some("cmd.surface_match")),
     Fair => ("Fair", "feature_name.Fair", Some("cmd.surface_fair")),
     Rebuild => ("Rebuild", "feature_name.Rebuild", Some("cmd.surface_rebuild")),
+    NetSurface => ("NetSurface", "feature_name.NetSurface", Some("cmd.surface_from_net")),
     EditFace => ("EditFace", "feature_name.EditFace", Some("cmd.surface_edit_face")),
     Morph => ("Morph", "feature_name.Morph", Some("cmd.surface.morph")),
     Stitch => ("Stitch", "feature_name.Stitch", Some("cmd.surface_stitch")),
