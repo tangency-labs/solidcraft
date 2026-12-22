@@ -910,12 +910,18 @@ pub fn begin(app: &mut SolveApp, path: &str, insert: bool) {
     if crate::import_options::ask(app, path, insert) {
         return;
     }
-    let mut request = Request::new(path, if insert { Kind::Insert } else { Kind::Open });
-    if !insert && app.preferences.verify_opened_designs && solidcraft_engine::io::is_design_path(path) {
+    let request = if insert { Request::new(path, Kind::Insert) } else { open_request(app, path) };
+    let _ = begin_request(app, request);
+}
+
+/// The request that opens `path` as a person's own open does: a design with the Verify preference.
+pub(crate) fn open_request(app: &SolveApp, path: &str) -> Request {
+    let mut request = Request::new(path, Kind::Open);
+    if app.preferences.verify_opened_designs && solidcraft_engine::io::is_design_path(path) {
         request.options.insert("verify".into(), json!(true));
         request.auto_verify = true;
     }
-    let _ = begin_request(app, request);
+    request
 }
 
 /// Insert PCB: insert the board the picked `path` is, or belongs to, beside the window. A KiCad
@@ -5432,8 +5438,8 @@ M30
             ..Default::default()
         };
         let picture = saved_picture(preview).unwrap().picture;
-        assert_eq!(picture.size, solidcraft_engine::thumbnail::SIZE);
-        assert!(picture.pixels.iter().any(|p| u16::from(p.r()) > u16::from(p.g()) * 2));
+        assert_eq!(picture.resolution(), solidcraft_engine::thumbnail::SIZE);
+        assert!(picture.pixels().iter().any(|p| u16::from(p.r()) > u16::from(p.g()) * 2));
     }
 
     #[cfg(not(target_arch = "wasm32"))]

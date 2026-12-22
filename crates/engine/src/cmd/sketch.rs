@@ -12,7 +12,7 @@ use solidcraft_sketch::{
 
 use super::drawing_dimension::tolerance_in;
 use super::{CommandSpec, in_sketch};
-use crate::params::{bad, bool_, direction2, direction3, expr, move2, num, req_expr, req_vec2, str_, string_list, vec2, vec3};
+use crate::params::{bad, bool_, direction2, direction3, expr, move2, num, number_problem, req_expr, req_vec2, str_, string_list, vec2, vec3};
 use crate::schema::drawing_dimension::ToleranceParam;
 use crate::schema::frame::SketchSolve;
 use crate::schema::sketch::{
@@ -38,7 +38,7 @@ use crate::schema::sketch_shapes::{
     RectSides, RectThreePointParams, RectTwoPointParams, RoundedRectResult, SlotCenterToCenterParams, SlotOverallParams,
 };
 use crate::schema::{TypedContract, output_schema_for};
-use crate::{EngineError, Result, Session, SketchEntry, Snapshot};
+use crate::{EngineError, Result, Sel, Session, SketchEntry, Snapshot};
 use solidcraft_sketch::DimensionRole;
 use solidcraft_sketch::tolerance::check_annotation;
 
@@ -145,7 +145,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("sketch_cancel")
         .enabled(super::has_sketch_edit)
         .contract(&EXIT_CONTRACT).output(output_schema_for::<crate::schema::drawing_sketch::CancelResult>)
-        .params("Leaves the sketch without keeping what changed since it was created or opened for editing: the design goes back to how it was then (a new sketch is removed), as one step that Undo brings back. Refused when the undo history no longer leads back to that point (use Undo instead). restore_marker?: bool (default true); false transfers the temporary marker to another editor"),
+        .params("Leaves the sketch without keeping what changed since it was created or opened for editing: the design goes back to how it was then (a new sketch is removed), as one step that Undo brings back. Refused when the undo history no longer leads back to that point (use Finish Sketch instead: it leaves the sketch as it is now, and removes one opened in the window that has nothing in it). restore_marker?: bool (default true); false transfers the temporary marker to another editor"),
     CommandSpec::new("sketch.line", "Line", crate::checked!("sketch.line", draw_line))
         .in_sketch_part()
         .at("SKETCH", "CREATE")
@@ -1370,7 +1370,7 @@ const POINT_MUST: &str = "a point's coordinates must be numbers or expressions o
 pub(crate) const CORNER_MUST: &str = "must be a point [x, y] or a snap: \"mid:<line>\", \"on:<curve>:x,y\", \"x:<a>+<b>:x,y\", \"vertex:x,y,z\", {vertex: [x,y,z]} or {on_edge: [x,y,z]}";
 
 /// What a point argument must be, when it is none of the forms [`parg`] reads.
-const POINT_ARG_MUST: &str = "a point must be [x, y], a point id like \"l1.end\", or {at, ref}";
+const POINT_ARG_MUST: &str = "a point must be [x, y] of numbers (each below 1e9 in size), a point id like \"l1.end\", or {at, ref}";
 
 /// Whether `v` is a point argument [`parg`] reads, looking only at the JSON: what the design
 /// decides (an unknown point id, an expression naming no parameter) stays the handler's. `snaps`:
@@ -1748,16 +1748,25 @@ fn new_sketch(s: &mut Session, p: &Value) -> Result<CreateResult> {
         Some(_) => return Err(bad(cmd, "`activate_part` must be true or false")),
     };
     let frame = plane_frame(p, cmd)?;
-    let plane = plane_ref(s, p, cmd)?;
     // On a face of another component's body, `activate_part` activates that component at the
     // picked placement first, as `component.activate` would, and the sketch is made there. It
     // stays active, as after an explicit activate, so what is built from the sketch lands in the
     // same part. On an error the active component goes back to what it was.
     let owner = match p.get("plane") {
-        Some(value) if activate && face::is_face(p) => face::pick_owner(s, value, &plane, cmd)?,
+        Some(value) if activate && face::is_face(p) => {
+            // Only the face's owner is read here: the component active now is not the one the
+            // sketch is made in, so it is not checked as the author (an exploded view may move
+            // it, #31065). The root stands in for it while the face is found.
+            let active = (s.active_component, s.active_occurrence_path.take());
+            s.active_component = 0;
+            let found = plane_ref(s, p, cmd).and_then(|plane| face::pick_owner(s, value, &plane, cmd));
+            (s.active_component, s.active_occurrence_path) = active;
+            found?
+        }
         _ => None,
     };
     let Some((component, path)) = owner.filter(|(component, _)| *component != s.active_component) else {
+        let plane = plane_ref(s, p, cmd)?;
         return create_sketch_on(s, p, plane, frame, cmd);
     };
     let before = (s.active_component, s.active_occurrence_path.clone());
@@ -1838,6 +1847,16 @@ pub(super) fn sketch_on_plane(s: &mut Session, p: &Value, mut plane: PlaneRef, i
     let comp = s.active_component;
     let id = s.doc_mut().add_feature_in(kind, name, comp)?;
     s.active_sketch = Some(id);
+    if !s.selection.is_empty() {
+        let mut selection = Vec::with_capacity(s.selection.len());
+        for item in std::mem::take(&mut s.selection) {
+            let item = item.in_edited_sketch(s);
+            if !selection.contains(&item) {
+                selection.push(item);
+            }
+        }
+        s.selection = selection;
+    }
     s.sketching_view = Some(sketching_view);
     s.sketch_entry = Some(SketchEntry { sketch: id, ..before });
     let name = s.doc.feature(id).map(|f| f.name.clone()).unwrap_or_default();
@@ -1948,6 +1967,16 @@ fn edit_sketch(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     s.active_sketch = Some(id);
+    if !s.selection.is_empty() {
+        let mut selection = Vec::with_capacity(s.selection.len());
+        for item in std::mem::take(&mut s.selection) {
+            let item = item.in_edited_sketch(s);
+            if !selection.contains(&item) {
+                selection.push(item);
+            }
+        }
+        s.selection = selection;
+    }
     s.sketching_view = Some(sketching_view);
     s.revision += 1;
     Ok(json!({"sketch": id, "sketching_view": sketching_view, "name": name}))
@@ -1983,7 +2012,7 @@ fn restore_on_exit(cmd: &str, p: &Value) -> Result<bool> {
 /// Cancel Sketch (#3838): the design as it was when the open sketch was entered. The entry is
 /// used only while the undo history still runs through it: the same steps before it, and every
 /// step since taken in this sketch. Otherwise the steps since can't be told apart from others,
-/// and Undo is the way back.
+/// and Finish Sketch is the way out.
 fn cancel_sketch(s: &mut Session, p: &Value) -> Result<Value> {
     if s.sheet_sketching() {
         return super::drawing_sketch::cancel(s, p);
@@ -2034,7 +2063,12 @@ fn cancel_sketch(s: &mut Session, p: &Value) -> Result<Value> {
             && since.iter().enumerate().all(|(i, snap)| snap.active_sketch == Some(id) || (i == 0 && entry_state(&snap.doc)))
     });
     let Some(entry) = current else {
-        return Err(bad(cmd, "the undo history no longer leads back to where this sketch was opened: use Undo to go back"));
+        let way_out = if goes_when_finished(s, id) {
+            "use Finish Sketch to leave it, which removes the sketch because it is empty now"
+        } else {
+            "use Finish Sketch to leave it as it is now"
+        };
+        return Err(bad(cmd, format!("the undo history no longer leads back to where this sketch was opened: {way_out}")));
     };
     let created = entry.doc.feature(id).is_none();
     let marker = if restore { entry.restore_marker.unwrap_or(entry.doc.marker) } else { s.doc.marker };
@@ -2059,6 +2093,13 @@ fn finish_sketch(s: &mut Session, p: &Value) -> Result<Value> {
         return super::drawing_sketch::finish(s, p);
     }
     finish_model_edit(s, restore, true)
+}
+
+/// Whether Finish Sketch removes the sketch `id` instead of keeping it. Only a sketch a person
+/// entered from the UI goes when nothing was drawn in it; one a script or an agent made stays, so
+/// a command that creates it and edits it later still finds it.
+fn goes_when_finished(s: &Session, id: u64) -> bool {
+    s.sketch_by_person == Some(id) && sketch_store::read(&s.doc, id).is_ok_and(crate::edit_start::empty_geometry)
 }
 
 /// Finish the model receiver even when another window has a drawing open. `fold` groups the
@@ -2086,18 +2127,40 @@ pub(crate) fn finish_model_edit(s: &mut Session, restore: bool, fold: bool) -> R
             }
         }
         s.selection.clear();
+    } else if let Some(sketch) = id {
+        qualify_selected_sketch_points(s, sketch);
     }
-    // Only a sketch a person entered from the UI goes when nothing was drawn in it; one a script or an
-    // agent made stays, so a command that creates it and edits it later still finds it.
-    let by_person = s.sketch_by_person.take();
-    if let Some(id) = id
-        && by_person == Some(id)
-        && sketch_store::read(&s.doc, id).is_ok_and(crate::edit_start::empty_geometry)
-    {
+    let goes = id.filter(|id| goes_when_finished(s, *id));
+    s.sketch_by_person = None;
+    if let Some(id) = goes {
         s.doc_mut().delete_feature(id)?;
     }
     s.revision += 1;
     Ok(json!({"sketch": id, "profiles": profiles}))
+}
+
+/// Bare `SketchPoint` selections that belong to the sketch just finished keep their sketch id
+/// (`<sketch>:<point>`) when the edit ends without clearing the selection, so later reads
+/// (`selection.get`, Measure) still resolve to this sketch rather than a later sketch with the
+/// same point id (#32101).
+pub(crate) fn qualify_selected_sketch_points(s: &mut Session, sketch: u64) {
+    if !s.selection.iter().any(|item| matches!(item, Sel::SketchPoint { id } if Sel::point_sketch(id).is_none())) {
+        return;
+    }
+    let Ok(sk) = sketch_store::read(&s.doc, sketch) else { return };
+    let mut out = Vec::with_capacity(s.selection.len());
+    for mut item in std::mem::take(&mut s.selection) {
+        if let Sel::SketchPoint { id } = &mut item
+            && Sel::point_sketch(id).is_none()
+            && sk.point_index(id).is_some()
+        {
+            *id = format!("{sketch}:{id}");
+        }
+        if !out.contains(&item) {
+            out.push(item);
+        }
+    }
+    s.selection = out;
 }
 
 /// Where the steps of this sketch's edit begin in the history: the step after the one that held
@@ -2180,6 +2243,7 @@ fn finish_edit_history(s: &mut Session, entry: &SketchEntry, marker: Option<usiz
             last_capture_state: entry.last_capture_state.clone(),
             visibility: entry.visibility.clone(),
             part: None,
+            numbers: Vec::new(),
             section,
             evaluated: None,
         });
@@ -2504,7 +2568,7 @@ fn rect_result(sk_out: (Vec<String>, Vec<String>), (sides, corners): (RectSides,
 /// coordinate typed as an expression (as a `sketch.line` point is): where it is now and the
 /// expressions that place it.
 pub(super) fn corner_arg(doc: &solidcraft_doc::Document, sk: &Sketch, p: &Value, k: &str, cmd: &str, paper: bool) -> Result<(Vec2, PointExprs)> {
-    let v = p.get(k).ok_or_else(|| bad(cmd, format!("`{k}` must be a point [x, y]")))?;
+    let v = p.get(k).ok_or_else(|| bad(cmd, format!("`{k}` must be a point [x, y] of numbers (each below 1e9 in size)")))?;
     match expr_point_in(doc, sk, v, cmd, paper)? {
         Some((at, exprs)) => Ok((at, exprs.unwrap_or_default())),
         None => Ok((req_vec2(cmd, p, k)?, PointExprs::default())),
@@ -2681,7 +2745,8 @@ fn rect_rounded(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let half = 0.5 * (a.x - b.x).abs().min((a.y - b.y).abs());
     if half > 1e-9 && r >= half - 1e-9 {
-        return Err(bad(cmd, format!("the radius must be less than half the shorter side ({half:.3} mm)")));
+        let shown = super::sketch_modify::length_shown(&s.doc, half, || format!("{half:.3} mm"));
+        return Err(bad(cmd, format!("the radius must be less than half the shorter side ({shown})")));
     }
     let mut rect = p.clone();
     if let Some(o) = rect.as_object_mut() {
@@ -2961,12 +3026,15 @@ pub(super) fn radius_arg(p: &Value, cmd: &str) -> Result<f64> {
     let r = match (num(p, "radius"), num(p, "diameter")) {
         (Some(r), _) => r,
         // `radius` wins over `diameter` whatever its form, so a bad one is not passed over.
-        (None, _) if p.get("radius").is_some_and(|v| !v.is_null()) => return Err(bad(cmd, "`radius` must be a number")),
+        (None, _) if p.get("radius").is_some_and(|v| !v.is_null()) => return Err(bad(cmd, format!("`radius` {}", number_problem(p.get("radius"))))),
         (None, Some(d)) => d / 2.0,
         // A value that is there but is no number is not a missing one.
         _ => {
             let given = ["radius", "diameter"].into_iter().find(|k| p.get(k).is_some_and(|v| !v.is_null()));
-            return Err(bad(cmd, given.map_or_else(|| "needs `radius` or `diameter`".to_string(), |k| format!("`{k}` must be a number"))));
+            return Err(bad(
+                cmd,
+                given.map_or_else(|| "needs `radius` or `diameter`".to_string(), |k| format!("`{k}` {}", number_problem(p.get(k)))),
+            ));
         }
     };
     if r > 1e-9 { Ok(r) } else { Err(bad(cmd, "radius must be positive")) }
@@ -2985,7 +3053,10 @@ fn circle_size(s: &Session, p: &Value, cmd: &str) -> Result<(f64, Option<(String
     }
     let (v, e) = length_expr(s, p, key, cmd)?;
     let r = if key == "diameter" { v / 2.0 } else { v };
-    if !(r > 1e-9 && r < 1e8) {
+    if r >= 1e8 {
+        return Err(bad(cmd, "radius must be less than 1e8"));
+    }
+    if r.is_nan() || r <= 1e-9 {
         return Err(bad(cmd, "radius must be positive"));
     }
     Ok((r, e.map(|e| (e, key == "diameter"))))
@@ -3052,10 +3123,13 @@ pub(super) fn slot_width(s: &Session, p: &Value, cmd: &str) -> Result<(f64, Opti
             (w, driven.then_some(e))
         }
         // A value that is there but is no number is not a missing one.
-        Some(v) if !v.is_null() && num(p, "width").is_none() => return Err(bad(cmd, "`width` must be a number")),
+        Some(v) if !v.is_null() && num(p, "width").is_none() => return Err(bad(cmd, format!("`width` {}", number_problem(Some(v))))),
         _ => (num(p, "width").unwrap_or(0.0), None),
     };
-    if w > 1e-9 && w < 1e9 { Ok((w, driven)) } else { Err(bad(cmd, "`width` must be positive")) }
+    if w >= 1e9 {
+        return Err(bad(cmd, "`width` must be less than 1e9"));
+    }
+    if w > 1e-9 { Ok((w, driven)) } else { Err(bad(cmd, "`width` must be positive")) }
 }
 
 /// The diameter dimension on round end `cap` that a slot whose width was typed as `driven` (an
@@ -4864,6 +4938,10 @@ fn c_collinear(s: &mut Session, p: &Value) -> Result<Value> {
 }
 fn c_midpoint(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.constraint.midpoint";
+    if let Some(reply) = super::sketch_3d::midpoint_3d(s, p, cmd)? {
+        return Ok(reply);
+    }
+    midpoint_ids_known(s, p, cmd)?;
     let p = &super::sketch_project::project_operands(s, p, cmd, &["a", "b", "point", "line"])?;
     let p = &line_stays(s, p, cmd);
     let pick = |sk: &mut Sketch| -> Result<ConstraintKind> {
@@ -4930,6 +5008,45 @@ fn c_midpoint(s: &mut Session, p: &Value) -> Result<Value> {
         }
         Ok(k)
     })
+}
+
+/// Refuses a MidPoint id that names nothing in the sketch, with the reference that names another
+/// sketch's curve or point (#29512). Ids repeat from one sketch to the next, so the command never
+/// picks the sketch itself; the refusal names one only when no other sketch has the id.
+fn midpoint_ids_known(s: &Session, p: &Value, cmd: &str) -> Result<()> {
+    // A sheet sketch takes no geometry of other sketches.
+    if s.sheet_sketching() {
+        return Ok(());
+    }
+    let target = sketch_store::target(s, p, cmd)?;
+    let sk = sketch_store::read(&s.doc, target)?;
+    // Each key, and whether it takes a curve and a point.
+    let keys = if p.get("a").is_none() && p.get("b").is_none() {
+        [("point", false, true), ("line", true, false)]
+    } else {
+        [("a", true, true), ("b", true, true)]
+    };
+    for (key, curve, point) in keys {
+        let Some(id) = p.get(key).and_then(Value::as_str) else { continue };
+        if sk.resolve_point(id).is_some() || sk.curve_index(id).is_some() || super::sketch_3d::is_3d(sk, id) {
+            continue;
+        }
+        let mut owners = s.doc.features.iter().filter(|f| f.id != target).filter_map(|f| match &f.kind {
+            FeatureKind::Sketch { sketch, .. } if curve && sketch.curve_index(id).is_some() => Some((f, "curve")),
+            FeatureKind::Sketch { sketch, .. } if point && sketch.resolve_point(id).is_some() => Some((f, "point")),
+            _ => None,
+        });
+        let how = match (owners.next(), owners.next()) {
+            (Some((f, kind)), None) => format!("sketch `{}` has it, so give it as {{\"sketch\": {}, \"{kind}\": \"{id}\"}}", f.name, f.id),
+            _ => {
+                let kind = if curve { "curve" } else { "point" };
+                format!("give a {kind} of another sketch as {{\"sketch\": <its id or name>, \"{kind}\": \"<{kind} id>\"}}")
+            }
+        };
+        let here = if p.get("sketch").is_some_and(|v| !v.is_null()) { "the sketch that `sketch` names" } else { "the sketch being edited" };
+        return Err(bad(cmd, format!("unknown sketch point or curve `{id}`: it is not in {here}; {how}")));
+    }
+    Ok(())
 }
 
 /// A point and a line picked for MidPoint, the point first: the line first instead, so the point
@@ -7114,10 +7231,12 @@ fn move_points(s: &mut Session, p: &Value) -> Result<Value> {
         // Every point is found before any moves, so `near` reads the sketch as it was.
         let mut picked = Vec::with_capacity(moves.len());
         for (k, m) in moves.iter().enumerate() {
-            let to = req_vec2(cmd, m, "to").map_err(|_| bad(cmd, format!("moves[{k}]: `to` must be a point [x, y]")))?;
+            let to = req_vec2(cmd, m, "to")
+                .map_err(|_| bad(cmd, format!("moves[{k}]: `to` must be a point [x, y] of numbers (each below 1e9 in size)")))?;
             let q = match m.get("near") {
                 Some(v) => {
-                    let at = vec2(v).ok_or_else(|| bad(cmd, format!("moves[{k}]: `near` must be a point [x, y]")))?;
+                    let at =
+                        vec2(v).ok_or_else(|| bad(cmd, format!("moves[{k}]: `near` must be a point [x, y] of numbers (each below 1e9 in size)")))?;
                     let mut d: Vec<(f64, usize)> = (0..sk.points.len()).filter_map(|i| Some((sk.point(i)?.dist(at), i))).collect();
                     d.sort_by(|a, b| a.0.total_cmp(&b.0));
                     match d.as_slice() {
@@ -7185,7 +7304,7 @@ fn drag_frame(s: &mut Session, p: &Value, live: bool) -> Result<(Value, Option<c
     let to = req_vec2(cmd, p, "to")?;
     let from = match p.get("from") {
         None | Some(Value::Null) => to,
-        Some(v) => vec2(v).ok_or_else(|| bad(cmd, "`from` must be a point [x, y]"))?,
+        Some(v) => vec2(v).ok_or_else(|| bad(cmd, "`from` must be a point [x, y] of numbers (each below 1e9 in size)"))?,
     };
     if s.sheet_sketching() {
         // The drawing editor publishes a complete gesture once. Live frames remain

@@ -1182,6 +1182,63 @@ fn a_body_hides_its_edge_lines_and_the_others_keep_theirs() {
     }
 }
 
+/// A body left out of the mass (`body.mass`), such as a cable drawn along its route, keeps its
+/// material and look but weighs nothing: the component and the assembly weigh what they did
+/// without it, with the same centre of mass, and Measure gives it 0 g. Saved in the design, kept
+/// across a rename, one undo step; refused without a body or a yes or no.
+#[test]
+fn a_body_left_out_of_the_mass_weighs_nothing() {
+    let mut s = Session::default();
+    let (component, _, _) = box_at(&mut s, "Link", 0.0);
+    let assembly_kg = |s: &mut Session| -> f64 {
+        let r = run(s, "assembly.mass_properties", json!({}));
+        r["occurrences"].as_array().unwrap().iter().filter_map(|o| o["mass"]["mass_kg"].as_f64()).sum()
+    };
+    let without = run(&mut s, "component.properties", json!({"component": component}));
+    let assembly_without = assembly_kg(&mut s);
+    run(&mut s, "solid.box", json!({"length": 40, "width": 2, "height": 2, "corner": [20, 0, 0], "body_name": "Cable", "operation": "new"}));
+    run(&mut s, "material.assign", json!({"bodies": ["Cable"], "material": "Steel"}));
+    let with = run(&mut s, "component.properties", json!({"component": component}));
+    let cable_g = 160.0 * s.doc.density("Cable") / 1000.0;
+    close(&with["total"]["mass_g"], without["total"]["mass_g"].as_f64().unwrap() + cable_g);
+
+    let out = run(&mut s, "body.mass", json!({"body": "Cable", "include": false}));
+    assert_eq!(out, json!({"bodies": ["Cable"], "include": false}));
+    let left_out = run(&mut s, "component.properties", json!({"component": component}));
+    close(&left_out["total"]["mass_g"], without["total"]["mass_g"].as_f64().unwrap());
+    for axis in 0..3 {
+        close(&left_out["total"]["center_of_mass"][axis], without["total"]["center_of_mass"][axis].as_f64().unwrap());
+    }
+    assert!((assembly_kg(&mut s) - assembly_without).abs() < 1e-12, "the assembly weighs what it did without the cable");
+    let measured = run(&mut s, "inspect.measure", json!({"bodies": ["Cable"]}));
+    assert_eq!((measured["bodies"][0]["material"].as_str(), measured["bodies"][0]["mass_g"].as_f64()), (Some("Steel"), Some(0.0)), "{measured}");
+
+    let reopened = solidcraft_doc::format::read(&s.doc.to_json()).unwrap();
+    assert!(!reopened.adds_mass("Cable") && reopened.adds_mass("Cable2"), "saved in the design");
+    run(&mut s, "body.rename", json!({"body": "Cable", "name": "Tendon"}));
+    assert_eq!(s.doc.massless_bodies.iter().collect::<Vec<_>>(), ["Tendon"], "follows the rename");
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.doc.massless_bodies.is_empty(), "one undo counts it again");
+    run(&mut s, "body.mass", json!({"component": component, "include": false}));
+    assert_eq!(s.doc.massless_bodies.len(), 2, "a component sets all its own bodies");
+    run(&mut s, "body.mass", json!({"bodies": ["Cable"], "include": true}));
+    assert!(s.doc.adds_mass("Cable"));
+    let before = s.doc.to_json();
+    for bad in [
+        json!({"include": false}),
+        json!({"body": "Cable"}),
+        json!({"body": "Cable", "include": "no"}),
+        json!({"body": "Nope", "include": false}),
+        json!({"body": "Cable", "bodies": ["Cable"], "include": false}),
+        json!({"bodies": [], "include": false}),
+        json!({"body": 42, "component": component, "include": false}),
+    ] {
+        assert!(s.execute("body.mass", &bad).is_err(), "{bad}");
+    }
+    assert_eq!(s.doc.to_json(), before);
+}
+
 /// A mesh body shows its triangle edges when set to, the other bodies keep their look, and a
 /// solid is refused: it has no triangles of its own. Saved in the design, kept across a rename,
 /// one undo step.

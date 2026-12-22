@@ -408,8 +408,6 @@ impl Model {
         if let Ok(fb) = self.frame_bodies.lock() {
             fb.take_kernel_forms(&mut forms);
         }
-        // The welds' beads are drawn but are not in the state.
-        self.beads.take_kernel_forms(&mut forms);
         forms
     }
 }
