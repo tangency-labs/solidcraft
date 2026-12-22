@@ -500,9 +500,15 @@ move when you edit the angle. At 0° they follow the silhouette.
 
 Use a version that supports **Tangent** to edit and export the design. If an older version
 offers **Undo** because it kept the saved shape, close without saving and reopen the original
-in a supporting version. Saving the recovered shape can leave a fixed copy at the end of
-History. If you already saved it, go back to the version before recovery and check that
-changing the draft angle changes the final body before exporting.
+in a supporting version. Saving the recovered shape can leave a fixed copy in History
+that still replaces the drafted body after a rebuild.
+
+If you already saved the recovery, use the original file if available. Otherwise, work on
+a copy in a version that supports **Tangent**. For a body named Roll, for example,
+[suppress](timeline-2d.md#suppressing-features) **Roll Saved Model**, then the **Remove Roll**
+step immediately before it. Check any later features that depend on the saved copy.
+Before exporting, change the draft angle, confirm the final body changes, then restore
+the intended angle.
 
 Use the outer cylindrical faces of a convex, uniform extrusion with a line-and-arc profile,
 a whole sphere or a ring torus. Pull perpendicular to the plane, across the extrusion or
