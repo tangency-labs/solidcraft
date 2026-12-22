@@ -1185,6 +1185,9 @@ that every rail lies on the surface, piece by piece.
   any other is made over the whole surface, as before.
 - Each closest point on a section made the section's curve again (`SectionProbe` in
   `solidcore-sweep`'s `loft_rails.rs`).
+- Where a rail crosses a section was searched span by span of the rail. Neighbouring spans near
+  the section are now searched together, and one by one only where that finds no crossing within
+  the tolerance or fails.
 
 The bounds are proved as before; where a search starts only decides where a rail is cut. The
 finished lofts' areas agree with those from before to 13 digits.
