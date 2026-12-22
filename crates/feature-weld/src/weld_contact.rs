@@ -1284,6 +1284,7 @@ fn shrunk(r: &Region2, k: f64) -> Region2 {
         Seg2::Cubic { p0, p1, p2, p3 } => Seg2::Cubic { p0: v(p0), p1: v(p1), p2: v(p2), p3: v(p3) },
         Seg2::Conic { a, apex, b, w } => Seg2::Conic { a: v(a), apex: v(apex), b: v(b), w },
         Seg2::Bezier { n, p } => Seg2::Bezier { n, p: p.map(&v) },
+        Seg2::Rational { n, p, w } => Seg2::Rational { n, p: p.map(&v), w },
     };
     let shrink = |l: &Loop2| Loop2 { segs: l.segs.iter().map(seg).collect() };
     Region2 { outer: shrink(&r.outer), holes: r.holes.iter().map(shrink).collect() }
