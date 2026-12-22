@@ -3362,7 +3362,7 @@ fn write(
     // rather than answered with the bare operating-system error of the write (#33816).
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(folder) = missing_save_folder(path) {
-        return Err(bad(cmd, &format!("the folder {folder} no longer exists: give another `path` (file.save_as), or create the folder")));
+        return Err(bad(cmd, format!("the folder {folder} no longer exists: give another `path` (file.save_as), or create the folder")));
     }
     check_plugin_data_destination(s, path, true)?;
     // A move not captured yet isn't in the document a file holds: refuse, rather than write the
