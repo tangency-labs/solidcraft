@@ -294,7 +294,8 @@ fn rib_like(s: &mut Session, p: &Value, cmd: &str, web: bool) -> Result<Value> {
             // Older editors preserve the new field but only rename references
             // in dimensions they understand.
             if solidcraft_doc::expr::references(&shift).iter().any(|name| s.doc.param(name).is_some_and(|p| !p.model)) {
-                Some(s.doc_mut().new_model_param(&shift, "mm")?.into())
+                let unit = solidcraft_doc::expr::length_unit_or_mm(&s.doc.units).to_owned();
+                Some(s.doc_mut().new_model_param(&shift, &unit)?.into())
             } else {
                 Some(shift)
             }

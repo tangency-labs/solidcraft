@@ -603,6 +603,27 @@ fn normal_rib_side_offset_moves_the_center_independently_of_thickness() {
 }
 
 #[test]
+fn normal_rib_side_offset_preserves_bare_terms_in_an_inch_formula() {
+    for command in ["solid.rib", "solid.web"] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length":40,"width":50,"height":2,"corner":[0,0,0],"body_name":"Base"}));
+        run(&mut s, "sketch.create", json!({"plane":"XY","offset":12,"name":"Route"}));
+        run(&mut s, "sketch.line", json!({"points":[[5,10],[35,10]],"ids":["line"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "document.units", json!({"units":"in"}));
+        run(&mut s, "parameters.add", json!({"name":"gap","expression":"1 mm","unit":"mm"}));
+        run(&mut s, command, json!({"sketch":"Route","curves":["line"],"direction":"normal","side_offset":"gap + 1","thickness":"2 mm"}));
+        let s = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        let state = s.model.state();
+        let wall = &state.body("Base").unwrap().body;
+        // The bare 1 is an inch. The wall center must be at 10 + 1 + 25.4 mm.
+        for (y, expected) in [(36.4, solidcraft_kernel::PointClass::Inside), (12., solidcraft_kernel::PointClass::Outside)] {
+            assert_eq!(wall.classify_point(Vec3::new(20., y, 7.)).unwrap(), expected, "{command} at Y={y}");
+        }
+    }
+}
+
+#[test]
 fn normal_web_side_offset_follows_each_directed_line() {
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"length":40,"width":40,"height":2,"corner":[0,0,0],"body_name":"Base"}));
