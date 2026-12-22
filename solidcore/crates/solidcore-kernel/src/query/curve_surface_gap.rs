@@ -15957,8 +15957,14 @@ mod tests {
         use crate::nurbs::srf_basic::Surface as NlSurface;
         let (r, k4) = (10.0, 0.552_284_749_830_793_4);
         let at = |q: usize| {
-            let a = std::f64::consts::FRAC_PI_2 * q as f64;
-            ([r * a.cos(), r * a.sin()], [-a.sin(), a.cos()])
+            // the cosine and sine of `q` quarter turns
+            let (c, s) = match q {
+                1 => (0.0, 1.0),
+                2 => (-1.0, 0.0),
+                3 => (0.0, -1.0),
+                _ => (1.0, 0.0),
+            };
+            ([r * c, r * s], [-s, c])
         };
         // 13 control points round the circle, the last the first
         let mut ring: Vec<[f64; 2]> = vec![at(0).0];
