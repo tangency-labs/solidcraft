@@ -81,7 +81,8 @@ pub fn offset_on_face_to(
     let trims = FaceTrims::new(body, face)?;
     let sheet = crate::surfaces::face_sheet(body, face)?;
     let size = body.size().max(1e-9);
-    let on = OnFace { trims: &trims, accept: size * 1e-6 + 1e-6, eps: trims.widths(size * 1e-6 + 1e-7) };
+    let accept = size * 1e-6 + 1e-6;
+    let on = OnFace { trims: &trims, accept, strays: accept, eps: trims.widths(size * 1e-6 + 1e-7) };
     let mut edge_at = None;
     let sources = match from {
         OffsetFrom::Edge(at) => {
@@ -127,7 +128,10 @@ pub(crate) fn offset_edge_into_face(body: &Body, face: usize, edge: usize, forwa
     let trims = FaceTrims::new(body, face)?;
     let sheet = crate::surfaces::face_sheet(body, face)?;
     let size = body.size().max(1e-9);
-    let on = OnFace { trims: &trims, accept: size * 1e-6 + 1e-6, eps: trims.widths(size * 1e-6 + 1e-7) };
+    // The fit leaves the surface by up to the tolerance between the geodesics' ends: an offset cut
+    // where it does would be in pieces, none of which reaches the face's boundary.
+    let accept = size * 1e-6 + 1e-6;
+    let on = OnFace { trims: &trims, accept, strays: accept.max(tolerance), eps: trims.widths(size * 1e-6 + 1e-7) };
     let e = body.record().edges.get(edge).ok_or_else(|| KernelError::Invalid(format!("offset curve: the body has no edge {edge}")))?;
     let mut s = Source { curve: e.parameters().clone(), range: e.interval, side: if forward { OffsetSide::Left } else { OffsetSide::Right } };
     s.side = on.edge_side(&s, sheet.record(), (size * 1e-3).min(0.5 * distance))?;
@@ -338,6 +342,8 @@ struct OnFace<'a> {
     trims: &'a FaceTrims<'a>,
     /// How far from the surface a point may lie and still be on it (mm).
     accept: f64,
+    /// How far from the surface a point of an offset may lie and still be on it (mm).
+    strays: f64,
     /// The (u, v) widths of the boundary's tolerance.
     eps: [f64; 2],
 }
@@ -370,7 +376,12 @@ impl OnFace<'_> {
     }
 
     fn inside(&self, p: Vec3) -> bool {
-        self.trims.uv_of(p, self.accept).is_some_and(|uv| self.trims.contains(uv, self.eps))
+        self.within(p, self.accept)
+    }
+
+    /// Whether `p`, within `accept` of the surface, lies on the face.
+    fn within(&self, p: Vec3, accept: f64) -> bool {
+        self.trims.uv_of(p, accept).is_some_and(|uv| self.trims.contains(uv, self.eps))
     }
 
     /// Refused unless the curve lies on the face at every sample.
@@ -395,7 +406,7 @@ impl OnFace<'_> {
     fn cut(&self, curve: &brep::Curve, [a, b]: [f64; 2]) -> Result<(Vec<[f64; 2]>, bool)> {
         let c = ExactCurve::read(curve).map_err(|e| KernelError::Failed(format!("offset curve: {e}")))?;
         let at = |k: usize| a + (b - a) * k as f64 / SAMPLES as f64;
-        let inside = |t: f64| c.point(t).is_some_and(|p| self.inside(p));
+        let inside = |t: f64| c.point(t).is_some_and(|p| self.within(p, self.strays));
         let valid: Vec<bool> = (0..=SAMPLES).map(|k| inside(at(k))).collect();
         let edge = |out: f64, inn: f64| {
             let (mut out, mut inn) = (out, inn);

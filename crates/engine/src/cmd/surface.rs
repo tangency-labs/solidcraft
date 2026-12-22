@@ -6463,6 +6463,144 @@ mod tests {
         assert!(s.execute("surface.inset", &json!({"body": "Box", "distance": 1, "keep": [5, 5, 10]})).is_err(), "a solid");
     }
 
+    /// Inset Surface on freeform sheets (#34969): lofts through two fit-point splines, and a
+    /// cylinder wall of radius 5 cut off by a slanting plane. A geodesic of length d on a surface
+    /// that curves at most k has a chord between d (1 - (k d)^2 / 24) and d, so that is how far
+    /// every point of the new outline lies from the old one, and no point lies nearer, within the
+    /// offsets' fit (at most 0.01 mm). A spline through (0, 0), (10, 3), (20, 0) curves about
+    /// 0.09, the others less, and the lofts' twist adds under 0.03: k = 0.15 covers them all, and
+    /// the cylinder's is 0.2. The wall's curves keep the surface they were on: one face, inside
+    /// the old outline's box.
+    #[test]
+    fn inset_trims_lofted_and_slanted_sheets_back_from_their_edges() {
+        type P = [f64; 3];
+        fn apart(line: &[P], p: P) -> f64 {
+            let mut best = f64::INFINITY;
+            for w in line.windows(2) {
+                let d: P = std::array::from_fn(|i| w[1][i] - w[0][i]);
+                let dd: f64 = d.iter().map(|x| x * x).sum();
+                let t = if dd > 0.0 { ((0..3).map(|i| (p[i] - w[0][i]) * d[i]).sum::<f64>() / dd).clamp(0.0, 1.0) } else { 0.0 };
+                best = best.min((0..3).map(|i| (p[i] - w[0][i] - t * d[i]).det_powi(2)).sum::<f64>().sqrt());
+            }
+            best
+        }
+        let edges = |s: &Session| -> Vec<Vec<P>> {
+            let st = s.world_state().unwrap();
+            let lines = st.body("Sheet").unwrap().body.edge_polylines(1e-5).unwrap();
+            lines.into_iter().map(|l| l.into_iter().map(|p| [p.x, p.y, p.z]).collect()).collect()
+        };
+        let lofted = |first: [[f64; 2]; 3], last: [[f64; 2]; 3], y: f64| {
+            let mut s = Session::default();
+            run(&mut s, "construct.plane.offset", json!({"base": "XZ", "offset": y, "name": "Far"}));
+            // The sketches' y is -z.
+            for (plane, name, points) in [("XZ", "First", first), ("Far", "Last", last)] {
+                let points = points.map(|[x, z]| [x, -z]);
+                run(&mut s, "sketch.create", json!({"plane": plane, "name": name}));
+                run(&mut s, "sketch.spline.fit_point", json!({"points": points, "ids": ["s1"]}));
+                run(&mut s, "sketch.finish", json!({}));
+            }
+            run(
+                &mut s,
+                "surface.loft",
+                json!({"sections": [{"sketch": "First", "curves": ["s1"]}, {"sketch": "Last", "curves": ["s1"]}], "body_name": "Sheet"}),
+            );
+            s
+        };
+        let wall = || {
+            let mut s = Session::default();
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Half"}));
+            let arc = run(&mut s, "sketch.arc.three_point", json!({"start": [5, 0], "end": [-5, 0], "through": [0, 5]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.extrude", json!({"sketch": "Half", "curves": arc["created"]["curves"], "distance": 12, "body_name": "Sheet"}));
+            run(&mut s, "surface.trim", json!({"body": "Sheet", "plane": {"origin": [0, 0, 8], "normal": [0.4, 0, 1]}, "keep": [0, 5, 1]}));
+            s
+        };
+        let cases: [(&str, Session, P, &[f64], f64); 4] = [
+            (
+                "wavy",
+                lofted([[0.0, 0.0], [10.0, 3.0], [20.0, 0.0]], [[0.0, 2.0], [10.0, -1.0], [20.0, 2.0]], 20.0),
+                [10.0, 10.0, 1.0],
+                &[0.2, 1.0, 2.0, 3.5, 5.0, 6.0],
+                0.15,
+            ),
+            (
+                "narrowing",
+                lofted([[0.0, 0.0], [20.0, 4.0], [40.0, 0.0]], [[8.0, 0.0], [20.0, 3.0], [32.0, 0.0]], 40.0),
+                [20.0, 20.0, 3.5],
+                &[0.4, 2.0, 4.0, 10.0],
+                0.15,
+            ),
+            (
+                "shallow",
+                lofted([[0.0, 0.0], [10.0, 0.5], [20.0, 0.0]], [[0.0, 0.0], [10.0, 0.8], [20.0, 0.0]], 20.0),
+                [10.0, 10.0, 0.65],
+                &[0.2, 1.0, 2.0, 5.0],
+                0.15,
+            ),
+            ("slanted wall", wall(), [0.0, 5.0, 4.0], &[0.05, 0.4, 1.25], 0.2),
+        ];
+        for (name, mut s, keep, distances, k) in cases {
+            let old = edges(&s);
+            for &d in distances {
+                let what = format!("{name}, inset {d}");
+                run(&mut s, "surface.inset", json!({"body": "Sheet", "distance": d, "keep": keep}));
+                assert_eq!(s.world_state().unwrap().body("Sheet").unwrap().body.face_count(), 1, "{what}");
+                let new = edges(&s);
+                let least = d * (1.0 - (k * d).det_powi(2) / 24.0);
+                let fit = 0.01f64.min(d * 1e-2) + 1e-4;
+                for p in new.iter().flatten() {
+                    let far = old.iter().map(|l| apart(l, *p)).fold(f64::INFINITY, f64::min);
+                    assert!(far > least - fit && far < d + fit, "{what}: {p:?} lies {far} from the old outline");
+                }
+                // Its outline closes: half a millimetre thick (half to each side) it is a solid of
+                // its area times that, to the third order in the thickness.
+                run(&mut s, "surface.thicken", json!({"bodies": ["Sheet"], "thickness": 0.5, "symmetric": true, "body_name": "Slab"}));
+                let sheet = area(&s, "Sheet");
+                let slab = solidcraft_kernel::measure(&s.world_state().unwrap().body("Slab").unwrap().body).unwrap().volume;
+                assert!((slab - 0.5 * sheet).abs() < 5e-3 * sheet, "{what}: {slab} thick, {sheet} flat");
+                run(&mut s, "edit.undo", json!({}));
+                run(&mut s, "edit.undo", json!({}));
+            }
+        }
+    }
+
+    /// Inset Surface by 2 on a cylinder, a cone and a sphere (#34969), against what each unrolls
+    /// or turns to: a quarter wall of radius 10, 20 high, (5 pi - 4) x 16; a cone from radius 4 to
+    /// 10 over 8 (10 along its side), the band 2 to 8 along it, pi (5.2 + 8.8) 6; a hemisphere of
+    /// radius 10, the cap from 0.2 rad above its rim, 200 pi (1 - sin 0.2). The offsets fit within
+    /// 0.01 mm, so an area is off by that times the outline's length at most.
+    #[test]
+    fn inset_on_a_cylinder_a_cone_and_a_sphere_keeps_their_closed_forms() {
+        let pi = std::f64::consts::PI;
+        let turned = |command: &str, params: Value| {
+            let mut s = Session::default();
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Half"}));
+            let made = run(&mut s, command, params);
+            run(&mut s, "sketch.finish", json!({}));
+            run(
+                &mut s,
+                "surface.revolve",
+                json!({"sketch": "Half", "curves": made["created"]["curves"], "axis": "X", "angle": "360 deg", "body_name": "Sheet"}),
+            );
+            s
+        };
+        let mut quarter = Session::default();
+        quarter_cylinder(&mut quarter, "Sheet");
+        let r = 10.0 / 2f64.sqrt();
+        let cone = turned("sketch.line", json!({"points": [[0, 4], [8, 10]]}));
+        let dome = turned("sketch.arc.three_point", json!({"start": [0, 10], "end": [10, 0], "through": [r, r]}));
+        let cap = 0.2f64;
+        for (name, mut s, keep, want, outline) in [
+            ("cylinder", quarter, [r, r, 10.0], (5.0 * pi - 4.0) * 16.0, 10.0 * pi + 24.0),
+            ("cone", cone, [4.0, 0.0, 7.0], 84.0 * pi, 28.0 * pi),
+            ("sphere", dome, [r, 0.0, r], 200.0 * pi * (1.0 - cap.det_sin()), 20.0 * pi),
+        ] {
+            run(&mut s, "surface.inset", json!({"body": "Sheet", "distance": 2, "keep": keep}));
+            let got = area(&s, "Sheet");
+            assert!((got - want).abs() < 0.01 * outline, "{name}: {got} vs {want}");
+        }
+    }
+
     /// A 40 × 20 × 2 plate with three holes of radius 2 through it at x = 10, 20, 30 on y = 10.
     fn plate_with_three_holes(s: &mut Session) {
         run(s, "solid.box", json!({"length": 40, "width": 20, "height": 2, "body_name": "Plate"}));
