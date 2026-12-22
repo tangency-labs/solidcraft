@@ -2283,7 +2283,8 @@ fn strip_obstacles(part: impl Fn() -> Body) -> Vec<(&'static str, Body, Vec<[f64
 ///   and a third edge gets its own; with a boss there they are refused, the part untouched;
 /// - two rounds of 6, whose ball stays clear of the strip (`r >= c / (2 - sqrt 2)`), are the round
 ///   of the part's corner as if it were never cut: the same volume as that round on the same part
-///   with its corner whole, or refused where that is.
+///   with its corner whole, or refused where that is; with a bore or a pocket, the volume of the
+///   whole cube rounded first and opened after.
 #[test]
 fn a_strip_with_something_beside_it_is_not_cut_through_that() {
     all_fixes();
@@ -2291,11 +2292,18 @@ fn a_strip_with_something_beside_it_is_not_cut_through_that() {
     let at = |b: &Body, picks: &[[f64; 3]]| -> Vec<usize> {
         picks.iter().map(|&p| edge_at(b, p)).collect()
     };
+    let rounded_whole = || {
+        let b = whole();
+        let edge = edge_at(&b, [0.0, 20.0, 10.0]);
+        blend(&b, Blend::Round, &[edge], &[6.0], &[], Corners::Filled).unwrap();
+        b
+    };
     let strip = [[3.0, 20.0, 10.0], [0.0, 17.0, 10.0]];
     let mut rounded = 0;
-    for ((what, part, more), (_, uncut, _)) in strip_obstacles(strip_part)
+    for (((what, part, more), (_, uncut, _)), (_, opened, _)) in strip_obstacles(strip_part)
         .into_iter()
         .zip(strip_obstacles(whole))
+        .zip(strip_obstacles(rounded_whole))
     {
         let picks = [&strip[..], &more].concat();
         let b = part.copy().unwrap();
@@ -2348,14 +2356,20 @@ fn a_strip_with_something_beside_it_is_not_cut_through_that() {
         );
         let corner = [&[[0.0, 20.0, 10.0]][..], &more].concat();
         let sizes = vec![6.0; corner.len()];
-        let want = blend(
-            &uncut,
-            Blend::Round,
-            &at(&uncut, &corner),
-            &sizes,
-            &[],
-            Corners::Filled,
-        );
+        let opening = what.starts_with("bore") || what.starts_with("pocket");
+        let (uncut, want) = if opening {
+            (opened, Ok(()))
+        } else {
+            let made = blend(
+                &uncut,
+                Blend::Round,
+                &at(&uncut, &corner),
+                &sizes,
+                &[],
+                Corners::Filled,
+            );
+            (uncut, made.map(|_| ()))
+        };
         assert_eq!(
             made.is_ok(),
             want.is_ok(),
