@@ -7857,6 +7857,37 @@ fn prompts_list_and_get_cover_cad_workflows_and_validate_arguments() {
     assert_eq!(bad_arg["error"]["code"], -32602, "{bad_arg}");
 }
 
+/// An agent sees only the tools a server lists, and a client such as Claude Code calls only those.
+/// So every tool a workflow prompt names is listed next to it, and every command id it names is real.
+#[test]
+fn workflow_prompts_name_only_listed_tools_and_real_commands() {
+    let names = |s: &mut Server| -> Vec<String> {
+        let listed = call(s, 1, "tools/list", json!({}));
+        listed["result"]["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).map(str::to_owned).collect()
+    };
+    let every_tool = names(&mut server());
+    let core = server().with_options(crate::Options { core_tools: true, ..Default::default() });
+    for mut s in [core, conjure_server(false)] {
+        let listed = names(&mut s);
+        let prompts = call(&mut s, 2, "prompts/list", json!({}))["result"]["prompts"].as_array().unwrap().clone();
+        for prompt in prompts {
+            let name = prompt["name"].as_str().unwrap();
+            let got = call(&mut s, 3, "prompts/get", json!({"name": name, "arguments": {}}));
+            let text = got["result"]["messages"][0]["content"]["text"].as_str().unwrap().to_owned();
+            // Each word of a `code` span is a tool, a command id, or something else (a field, a value).
+            let words =
+                text.split('`').skip(1).step_by(2).flat_map(|span| span.split([' ', '{', '(', ')', ',']).map(str::to_owned).collect::<Vec<_>>());
+            for word in words.filter(|w| w.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '.')) {
+                if word.contains('.') {
+                    assert!(solidcraft_engine_app::find_command(&word).is_some(), "the `{name}` prompt names `{word}`, which is no command");
+                } else if every_tool.contains(&word) {
+                    assert!(listed.contains(&word), "the `{name}` prompt calls `{word}`, which this server does not list: {listed:?}");
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn completion_suggests_bodies_sketches_features_commands_skills_and_prompt_args() {
     let mut s = server();
