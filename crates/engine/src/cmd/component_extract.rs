@@ -202,12 +202,10 @@ fn take_part_properties(source: &Document, comp: u64, metadata: &mut Metadata) {
     }
     // A design holds no free properties of its own: they go where an imported part's are kept,
     // which a design that links or inserts this one reads.
-    if c.properties.is_empty() {
-        metadata.0.remove("step.properties");
-    } else {
-        let properties: serde_json::Map<String, Value> = c.properties.iter().map(|(k, v)| (k.clone(), Value::String(v.clone()))).collect();
-        metadata.0.insert("step.properties".to_string(), Value::Object(properties));
-    }
+    // Also when there are none: a missing mirror lets a link fall back to the first
+    // subcomponent's properties, as for an imported STEP file.
+    let properties: serde_json::Map<String, Value> = c.properties.iter().map(|(k, v)| (k.clone(), Value::String(v.clone()))).collect();
+    metadata.0.insert("step.properties".to_string(), Value::Object(properties));
 }
 
 /// Remove the parameters nothing in `doc` uses any more, directly or through other parameters.
@@ -225,6 +223,11 @@ fn prune_params(doc: &mut Document) {
         }
         used.extend(doc.assembly.exprs().into_iter().flat_map(|(_, _, e)| references(e)));
         used.extend(doc.occurrences.iter().flat_map(|o| &o.expressed_moves).flat_map(|m| m.exprs()).flat_map(|(_, e)| references(e)));
+        // A quantity and a built part number name parameters too.
+        for m in std::iter::once(&doc.metadata).chain(doc.components.iter().map(|c| &c.metadata)) {
+            used.extend(m.bom_quantity().into_iter().flat_map(references));
+            used.extend(m.text(solidcraft_doc::metadata::PART_NUMBER_EXPRESSION).into_iter().flat_map(solidcraft_doc::text_params::references));
+        }
         used.extend(doc.params.iter().flat_map(|p| references(&p.expr)));
         used.extend(doc.text_params.iter().filter(|p| p.built).flat_map(|p| solidcraft_doc::text_params::references(&p.text)));
         let before = doc.params.len();
@@ -2141,6 +2144,37 @@ mod tests {
         run(&mut s, "component.activate", json!({"component": 0}));
         run(&mut s, "occurrence.move", json!({"occurrence": plate_occ, "translate": [100, 0, 0]}));
         (s, plate, other)
+    }
+
+    #[test]
+    fn the_new_design_keeps_the_parameters_its_parts_quantities_and_part_numbers_name() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-extract-parameters-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "span", "expression": "500 mm"}));
+        run(&mut s, "parameters.add", json!({"name": "code", "expression": "7 mm"}));
+        run(&mut s, "parameters.add", json!({"name": "unused", "expression": "3 mm"}));
+        let unit = run(&mut s, "component.create", json!({"name": "Unit"}))["component"].as_u64().unwrap();
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
+        let cable = run(&mut s, "component.create", json!({"name": "Cable", "parent": unit, "virtual": true, "bom_quantity": "2 * span + 50 mm"}))
+            ["component"]
+            .clone();
+        run(&mut s, "component.metadata.set", json!({"component": cable, "part_number_expression": "'CAB-' + number(code, 0)"}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        let path = dir.join("unit.solidcraft");
+        run(&mut s, "component.extract", json!({"component": unit, "path": path}));
+
+        let mut new = Session::default();
+        run(&mut new, "doc.open", json!({"path": path}));
+        let row = |new: &mut Session| run(new, "assembly.bom", json!({}))["rows"][0].clone();
+        let cable = row(&mut new);
+        assert_eq!((&cable["quantity"], &cable["part_number"]), (&json!(1050.0), &json!("CAB-7")), "{cable}");
+        // They still follow the parameters there.
+        run(&mut new, "parameters.change", json!({"name": "span", "expression": "700 mm"}));
+        run(&mut new, "parameters.change", json!({"name": "code", "expression": "9 mm"}));
+        let cable = row(&mut new);
+        assert_eq!((&cable["quantity"], &cable["part_number"]), (&json!(1450.0), &json!("CAB-9")), "{cable}");
+        assert!(!new.doc.params.iter().any(|p| p.name == "unused"), "a parameter nothing names still stays behind");
     }
 
     /// The extracted component's own placement keeps its display opacity; those of the placements
@@ -4623,5 +4657,29 @@ mod tests {
         let bom = run(&mut other, "assembly.bom", json!({}));
         let row = &bom["rows"][0];
         assert_eq!((&row["part_number"], &row["description"], &row["properties"]["vendor"]), (&json!("UNIT-7"), &json!(""), &json!("Acme")), "{bom}");
+    }
+
+    /// A component with no free properties of its own gives its link none: the link does not take
+    /// them from the first subcomponent of the new design.
+    #[test]
+    fn a_component_without_free_properties_links_with_none_not_its_subcomponents() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-extract-no-properties-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = Session::default();
+        let unit = run(&mut s, "component.create", json!({"name": "Unit"}))["component"].as_u64().unwrap();
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
+        let pin = run(&mut s, "component.create", json!({"name": "Pin", "parent": unit}))["component"].as_u64().unwrap();
+        run(&mut s, "solid.box", json!({"length": 2, "width": 2, "height": 2, "corner": [20, 0, 0]}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        run(&mut s, "component.metadata.set", json!({"component": pin, "properties": {"vendor": "Acme"}}));
+        let path = dir.join("unit.solidcraft");
+        run(&mut s, "component.extract", json!({"component": unit, "path": path}));
+
+        let mut other = Session::default();
+        run(&mut other, "component.insert_design", json!({"path": path, "name": "Unit"}));
+        let bom = run(&mut other, "assembly.bom", json!({}));
+        let vendors: Vec<_> = bom["rows"].as_array().unwrap().iter().map(|r| r["properties"]["vendor"].clone()).collect();
+        assert!(vendors.iter().all(Value::is_null), "the Unit has no vendor, only its Pin does: {bom}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
