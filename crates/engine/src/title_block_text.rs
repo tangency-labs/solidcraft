@@ -156,8 +156,8 @@ impl<'a> SheetValues<'a> {
                 _ => None,
             })
             .collect();
-        let reads_mass = component_keys.iter().any(|key| *key == "mass");
-        let weighs = reads_mass || component_keys.iter().any(|key| *key == "material");
+        let reads_mass = component_keys.contains(&"mass");
+        let weighs = reads_mass || component_keys.contains(&"material");
         let sheets = component_keys.iter().any(|key| SHEET_METAL.contains(key));
         // What the model says of the component it documents: a component since deleted, or of a design
         // that can't be read, has nothing.
