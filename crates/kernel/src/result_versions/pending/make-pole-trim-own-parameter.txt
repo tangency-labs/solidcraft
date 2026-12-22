@@ -1,0 +1,1 @@
+make: a trim whose end span is thrown out of its surface at a pole, by the rounding of a corner stored far from the origin, runs into the pole at the trim's own parameter, so an operation that was refused for that trim can build (#32235)

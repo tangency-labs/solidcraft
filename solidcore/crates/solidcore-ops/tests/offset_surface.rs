@@ -598,8 +598,12 @@ fn issue_32347_shell_chamfered_cylinder_far_from_origin() {
 /// coordinates near `1e5`; the ball's length test allows one rounding of its points'
 /// coordinates as well as `MEET` of the goal, so it is met. The corpus's four parts:
 /// 60 x 40 x 25 round 5 wall 3 and the 20 cube round 8 wall 2, each also at a hundredth.
-/// The 20 cube builds at both places; the 60 block only at the origin here, as it is still
-/// refused far out after its balls' length test is met (#32235 stays open for it).
+/// Far out, two more checks refused the 60 block. At full size a ball side's length was
+/// solved on the angle between its ends and accepted on their chord, 6.9e-11 to 1.2e-10
+/// apart there against a stop of 5.3e-11; it is now settled on the chord's. At a hundredth
+/// the circle certificate's extraction budget was sized on the world coordinates (1.7e7) and
+/// covered the plane's own minor; it now moves the net into the ball's frame first. So both
+/// parts build at both places.
 ///
 /// The volumes by hand. A box rounded by `r` on every edge is its inner box `p x q x s`
 /// (each side less `2r`) swept by a ball of radius `r`:
@@ -620,29 +624,15 @@ fn issue_32235_shell_fully_rounded_block_far_from_origin() {
     };
 
     let far = [100_000.0, -200_000.0, 50_000.0];
-    // (size, round, wall, volume) at a scale of 1, and whether it is tried far out
+    // (size, round, wall, volume) at a scale of 1
     let parts = [
-        ([60.0, 40.0, 25.0], 5.0, 3.0, 16200.0 + 2151.0 * PI, false),
-        (
-            [20.0, 20.0, 20.0],
-            8.0,
-            2.0,
-            192.0 + 2192.0 / 3.0 * PI,
-            true,
-        ),
+        ([60.0, 40.0, 25.0], 5.0, 3.0, 16200.0 + 2151.0 * PI),
+        ([20.0, 20.0, 20.0], 8.0, 2.0, 192.0 + 2192.0 / 3.0 * PI),
     ];
     let mut failures = Vec::new();
-    for (size, round, wall, volume, far_too) in parts {
-        let places = [
-            (1.0, [0.0; 3], false),
-            (1.0, far, true),
-            (0.01, [0.0; 3], false),
-            (0.01, far, true),
-        ];
-        for (s, corner, is_far) in places {
-            if is_far && !far_too {
-                continue;
-            }
+    for (size, round, wall, volume) in parts {
+        let places = [(1.0, [0.0; 3]), (1.0, far), (0.01, [0.0; 3]), (0.01, far)];
+        for (s, corner) in places {
             let [a, b, c] = size.map(|l| l * s);
             let (r, t, want) = (round * s, wall * s, volume * s * s * s);
             let [x, y, z] = corner;
@@ -674,7 +664,8 @@ fn issue_32235_shell_fully_rounded_block_far_from_origin() {
                 Ok(()) => {
                     let body = rt(&body);
                     let report = body.check(CheckLevel::All).unwrap();
-                    let got = body.volume(1e-9).unwrap();
+                    // the integrator's own stop; the value it gives is held to 1e-9 below
+                    let got = body.volume(1e-7).unwrap_or(f64::NAN);
                     if !report.is_valid() {
                         failures.push(format!("{label}: invalid: {}", report.text));
                     } else if !got.is_finite() || (got - want).abs() > 1e-9 * want {
