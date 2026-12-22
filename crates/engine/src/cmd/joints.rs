@@ -2995,6 +2995,7 @@ fn new_joint(s: &mut Session, p: &Value, kind: JointKind, a: JointOrigin, b: Joi
         base_exprs: Vec::new(),
         starts_at: None,
         constraint: None,
+        center_faces: false,
         dynamics: Vec::new(),
     };
     // No angle given: B keeps its turn about the joint's axis where a half turn would otherwise
@@ -3068,6 +3069,7 @@ fn as_built(s: &mut Session, p: &Value) -> Result<Value> {
         base_exprs: Vec::new(),
         starts_at: None,
         constraint: None,
+        center_faces: false,
         dynamics: Vec::new(),
     };
     add_joint(s, j, p, cmd)
@@ -3205,6 +3207,7 @@ fn rigid_group(s: &mut Session, p: &Value) -> Result<Value> {
                 base_exprs: Vec::new(),
                 starts_at: None,
                 constraint: None,
+                center_faces: false,
                 dynamics: Vec::new(),
             });
         }

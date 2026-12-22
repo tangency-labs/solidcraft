@@ -474,8 +474,8 @@ fn emboss_face_at<'a>(
 /// instead (#21423): the picked face's own refusal ("not fitting") hides the change the text
 /// needs. Any other error, a parameter's or the kernel's, is kept as it is.
 fn with_round_refusal(e: EngineError, why: Option<String>) -> EngineError {
-    let by_face =
-        matches!(e, EngineError::Other(_) | EngineError::Feature(_)) && solidcraft_feature_plastic::emboss::refused_by_picked_face(&e.to_string());
+    let by_face = matches!(e, EngineError::Other(_) | EngineError::Feature(_) | EngineError::RefusedFaces(_))
+        && solidcraft_feature_plastic::emboss::refused_by_picked_face(&e.to_string());
     match why {
         Some(why) if by_face => {
             bad("solid.emboss", format!("{why}: the text lies on the round wall its sketch is tangent to, not on the picked face"))
