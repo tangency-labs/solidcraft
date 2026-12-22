@@ -1,0 +1,86 @@
+{
+  "id": "material-borosilicate-glass",
+  "look": "appearance-glass-clear",
+  "card": {
+    "schema_version": 2,
+    "designation": "Borosilicate glass",
+    "family": "glass",
+    "description": "SCHOTT's own float borosilicate glass BOROFLOAT® 33. No basis word on the page; the optical tables are marked \"Reference values, not guaranteed values\". The thermal expansion is a graph only, and the Knoop hardness has no card scale; neither is on the card.",
+    "designations": [
+      "BOROFLOAT® 33"
+    ],
+    "sources": [
+      {
+        "id": "NEW-24",
+        "title": "SCHOTT AG, \"Technical details of BOROFLOAT®\", live page",
+        "kind": "public_reference",
+        "license": "Facts cited from SCHOTT AG's public page; the page is not copied or redistributed.",
+        "reference": "https://www.schott.com/en-gb/products/borofloat/technical-details"
+      }
+    ],
+    "properties": [
+      {
+        "data": {
+          "kind": "density",
+          "kg_m3": 2230
+        },
+        "source_id": "NEW-24",
+        "conditions": {
+          "temperature_k": 298.15,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; \"Density ρ (25° C)\""
+        }
+      },
+      {
+        "data": {
+          "kind": "elasticity",
+          "model": {
+            "symmetry": "isotropic",
+            "young_modulus_pa": 64000000000,
+            "poisson_ratio": 0.2
+          }
+        },
+        "source_id": "NEW-24",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; both \"according to DIN 13316\"; no temperature printed; E printed in kN/mm2",
+          "method": "DIN 13316"
+        }
+      },
+      {
+        "data": {
+          "kind": "specific_heat",
+          "j_kg_k": 830
+        },
+        "source_id": "NEW-24",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; \"cp (20–100 °C)\""
+        }
+      },
+      {
+        "data": {
+          "kind": "thermal_conductivity",
+          "w_m_k": [
+            1.2,
+            1.2,
+            1.2
+          ],
+          "axes": "material123"
+        },
+        "source_id": "NEW-24",
+        "conditions": {
+          "temperature_k": 363.15,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; \"λ (90 °C)\""
+        }
+      }
+    ]
+  }
+}

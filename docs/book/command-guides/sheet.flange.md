@@ -40,8 +40,10 @@ solid edge does not become a sheet metal edge just by selecting Flange.
 
 #### Tips and common mistakes
 
-- **Do** expect adjoining walls to close together at a shared corner (a mitre
-  with the rule's gap), whether one feature or separate features made them. To
+- **Do** expect adjoining walls to meet at a shared corner in a rip: each is
+  cut back square, with the rule's gap between them, whether one feature or
+  separate features made them. Pick **Overlap** in the corner's card to have one
+  wall cover the other instead. To
   keep a flange off a corner, set its **Start Set-back** or **End Set-back**
   (`start_setback`/`end_setback`) under Advanced.
 - **Do** inspect warnings and the flat pattern; a relief that cannot fit may be

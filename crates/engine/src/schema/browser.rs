@@ -297,8 +297,8 @@ const MAX_PATH: usize = 64;
 /// `body.rename` take, in characters.
 const MAX_NAME_CHARS: usize = 128;
 
-/// The folders the browser lists items in, which a group or a move is in.
-const FOLDERS: [&str; 3] = ["bodies", "sketches", "construction"];
+/// The folders the browser lists items in, which a group, move or order is in (`components`: the placed sub-components).
+const GROUP_FOLDERS: [&str; 6] = ["bodies", "sketches", "construction", "welds", "weld_symbols", "components"];
 /// The folders `browser.visibility` takes whole.
 const VISIBILITY_FOLDERS: [&str; 6] = ["bodies", "sketches", "construction", "origin", "joints", "all"];
 
@@ -363,15 +363,15 @@ fn some_group<'de, D: Deserializer<'de>>(d: D) -> Result<Option<GroupId>, D::Err
     GroupId::deserialize(d).map(Some)
 }
 
-/// One of the three browser folders a group or an item list is in.
+/// One of the browser folders a group, move or item list is in.
 #[derive(Clone, Debug, PartialEq)]
 pub struct BrowserFolder(pub String);
 
 impl<'de> Deserialize<'de> for BrowserFolder {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         match Value::deserialize(d)? {
-            Value::String(f) if FOLDERS.contains(&f.as_str()) => Ok(BrowserFolder(f)),
-            _ => Err(D::Error::custom(whole("`folder` must be bodies, sketches or construction"))),
+            Value::String(f) if GROUP_FOLDERS.contains(&f.as_str()) => Ok(BrowserFolder(f)),
+            _ => Err(D::Error::custom(whole("`folder` must be bodies, sketches, construction, welds, weld_symbols or components"))),
         }
     }
 }
@@ -381,19 +381,19 @@ impl JsonSchema for BrowserFolder {
         "BrowserFolder".into()
     }
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
-        json_schema!({"description": "A browser folder: bodies, sketches or construction.", "type": "string", "enum": FOLDERS})
+        json_schema!({"description": "A browser folder: bodies, sketches, construction, welds (the Welds folder), weld_symbols (the Annotations folder's weld symbols) or components (the placed sub-components).", "type": "string", "enum": GROUP_FOLDERS})
     }
 }
 
-/// `browser.order`'s folder: one of the three, or `components`, the placed sub-components.
+/// `browser.order`'s folder: one of those.
 #[derive(Clone, Debug, PartialEq)]
 pub struct OrderFolder(pub String);
 
 impl<'de> Deserialize<'de> for OrderFolder {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         match Value::deserialize(d)? {
-            Value::String(f) if f == "components" || FOLDERS.contains(&f.as_str()) => Ok(OrderFolder(f)),
-            _ => Err(D::Error::custom(whole("`folder` must be bodies, sketches or construction"))),
+            Value::String(f) if GROUP_FOLDERS.contains(&f.as_str()) => Ok(OrderFolder(f)),
+            _ => Err(D::Error::custom(whole("`folder` must be bodies, sketches, construction, welds, weld_symbols or components"))),
         }
     }
 }
@@ -404,9 +404,9 @@ impl JsonSchema for OrderFolder {
     }
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
         json_schema!({
-            "description": "A browser folder: bodies, sketches, construction or components.",
+            "description": "A browser folder: bodies, sketches, construction, welds, weld_symbols or components.",
             "type": "string",
-            "enum": ["bodies", "sketches", "construction", "components"]
+            "enum": GROUP_FOLDERS
         })
     }
 }
@@ -662,7 +662,7 @@ pub enum EntryKey {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct BrowserGroupParams {
-    /// The folder: bodies, sketches or construction. Needed unless `parent` gives it.
+    /// The folder: bodies, sketches, construction, welds, weld_symbols or components. Needed unless `parent` gives it.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "BrowserFolder")]
     pub folder: Option<BrowserFolder>,
@@ -1093,6 +1093,17 @@ pub struct BrowserIsolateParams {
     /// End the Isolate in effect, as `browser.unisolate` does.
     #[serde(default)]
     pub clear: Option<bool>,
+}
+
+/// `browser.swap_visibility`: the app's Origin preference, for a design that keeps no Origin
+/// choice of its own.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct BrowserSwapParams {
+    /// Whether the design's Origin folder shows while the design keeps no choice of its own
+    /// (the app's Origin preference); default true.
+    #[serde(default)]
+    pub origin_shown: Option<bool>,
 }
 
 /// `browser.toggle_planes`, `browser.toggle_reference` and `browser.unisolate` take no
@@ -1542,6 +1553,14 @@ pub struct BrowserFoldParams {
     #[schemars(with = "FoldGroup")]
     pub group: Option<FoldGroup>,
 }
+
+/// Rows in one fold reply. Every placement row the Browser can list may bring its six fixed
+/// rows (itself, Origin, Bodies, Sketches, Construction, Features); the rest is room for groups,
+/// patterned sketches and the document's own rows.
+pub const MAX_FOLD_KEYS: usize = 6 * solidcraft_doc::MAX_PLACEMENTS + 10_000;
+/// Keep long paths within the control client's 64 MiB reply limit. Keys contain only
+/// unescaped ASCII, so 4 MiB covers quotes, separators and the response envelope.
+pub const MAX_FOLD_KEY_BYTES: usize = 60 << 20;
 
 /// What `browser.expand_all`, `browser.expand_visible`, and `browser.collapse_all` return: which
 /// Browser rows start open and which closed.

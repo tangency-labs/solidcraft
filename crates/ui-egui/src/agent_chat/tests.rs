@@ -7342,7 +7342,7 @@ fn attached_pictures_of_any_format_are_decoded_in_the_background() {
         h.frames(2);
         assert!(until_decoded(&mut h, &picture), "{format:?} was decoded");
         let texture = picture.decode.texture.get().and_then(|t| t.as_ref()).unwrap_or_else(|| panic!("{format:?} is a texture"));
-        assert_eq!(texture.size()[0], width as usize, "{format:?} keeps its width");
+        assert_eq!(texture.resolution()[0], width as usize, "{format:?} keeps its width");
         assert!(solidcraft_ui_registry::handle_at("agent_chat:picture:0:0").is_some(), "{format:?} has its thumbnail");
     }
     // Bytes that are no picture: the name where the thumbnail would be, and nothing breaks.
