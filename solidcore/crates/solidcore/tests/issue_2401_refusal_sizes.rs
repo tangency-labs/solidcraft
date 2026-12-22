@@ -237,10 +237,12 @@ fn slab_into_a_drum_volume(r: f64) -> f64 {
 const FRONT_TOP: Point3 = Point3::new(10.0, 0.0, 10.0);
 
 /// #10843: past r = 3 the round's rail on the top runs off the strip's far edge, and the
-/// crease trim refuses the piece it cannot build (it lies on the body's boundary away from
-/// its creases). The refusal names where the round stays on its faces, the strip's width
-/// less the fit margin, as an overflow's refusals do (generic-blend.md §3.5). Without the
-/// size it was refused as not supported, with nothing to type in.
+/// crease trim refuses the piece it cannot build, a face of the round's sheet that lies on the
+/// body's boundary away from its creases (not the round's own face: the end the sheet has
+/// where the round meets the drum). The refusal names where the round beside it stays on its
+/// faces, the strip's width less the fit margin, as an overflow's refusals do
+/// (generic-blend.md §3.5). Without the size it was refused as not supported, with nothing to
+/// type in.
 #[test]
 fn an_overflow_into_a_wider_drum_names_where_the_round_stays_on_its_faces() {
     for r in [3.1, 4.0, 5.0] {

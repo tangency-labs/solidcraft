@@ -69,7 +69,7 @@ use crate::blend::fillet_cliff_overflow::{
     Refusal, SectionEnd,
 };
 use crate::blend::fillet_corner::p3::FilletCorner;
-use crate::blend::fillet_executive::p3::NoRoomReason;
+use crate::blend::fillet_executive::p3::{BrepCreationAccess, NoRoomReason};
 use crate::blend::fillet_geom::p1::{
     FilletEdgeType, FilletErrorType, FilletGeomId, FilletSurfaceStorage,
 };
@@ -201,6 +201,33 @@ const SOLVER_OFFSET: &str = "a solver that rolls a ball has no offset surface: t
      set-up gives each rail the offset of its face's surface before the solver is loaded";
 
 /// `smos_Max` of two doubles.
+/// Not the fork's (#10843): the rounds of the sheet's faces beside `s` across its edges, each
+/// once, in the order met: the rounds a cap or corner face of the sheet joins (#33398's
+/// continued walls, and the rounds an overflow piece of such a face comes from).
+///
+/// # Errors
+/// Those of the topology reads.
+fn rounds_beside(
+    sheet: &Brep,
+    s: FaceId,
+    round_of: &BTreeMap<FaceId, usize>,
+) -> Result<Vec<usize>> {
+    let mut rounds = Vec::new();
+    for e in face::p4::edges(sheet, s, None, false, None)? {
+        for nb in edge::faces(sheet, e, None)? {
+            if nb == s {
+                continue;
+            }
+            if let Some(&i) = round_of.get(&nb) {
+                if !rounds.contains(&i) {
+                    rounds.push(i);
+                }
+            }
+        }
+    }
+    Ok(rounds)
+}
+
 fn smos_max(a: f64, b: f64) -> f64 {
     if a > b {
         a
@@ -2548,22 +2575,14 @@ impl FilletSession<'_> {
                 if round_of.contains_key(&s) {
                     continue;
                 }
-                let mut adj = Vec::new();
-                for e in face::p4::edges(&sheet, s, None, false, None)? {
-                    for nb in edge::faces(&sheet, e, None)? {
-                        if nb == s {
-                            continue;
-                        }
-                        if let Some(&i) = round_of.get(&nb) {
-                            if solvers.get(i).is_some_and(|sol| {
-                                self.executive.continued_cliffs.contains_key(sol)
-                            }) && !adj.contains(&i)
-                            {
-                                adj.push(i);
-                            }
-                        }
-                    }
-                }
+                let adj: Vec<usize> = rounds_beside(&sheet, s, &round_of)?
+                    .into_iter()
+                    .filter(|&i| {
+                        solvers
+                            .get(i)
+                            .is_some_and(|sol| self.executive.continued_cliffs.contains_key(sol))
+                    })
+                    .collect();
                 if !adj.is_empty() {
                     adjacent_cliff_solvers.insert(s, adj);
                 }
@@ -2908,23 +2927,45 @@ impl FilletSession<'_> {
                                 *site = Some((edge_id, mid));
                             }
                         }
-                        // #10843 (generic-blend.md §3.5): an overflow the trim cannot build is
-                        // absent below the size at which the round's rails stay on its faces,
-                        // so that size (open), as the other refusals of an overflow name it;
-                        // where no such size is found the refusal stays as it was
-                        if let Some(&solver) = solvers.get(i) {
-                            if self
-                                .executive
-                                .note_fit_on_its_faces(k, &mut self.objects, solver)?
-                                .is_some()
-                            {
-                                return refuse_no_room(
-                                    note,
-                                    NoRoomReason::RailLeavesFace,
-                                    "Fillet Error: a blend past its faces lies on the body's boundary away from its creases: a blend whose rails stay on its faces builds",
-                                );
-                            }
+                    }
+                    // #10843 (generic-blend.md §3.5): an overflow the trim cannot build is
+                    // absent below the size at which the rails of the rounds it comes from
+                    // stay on their faces: the piece's own round, or the rounds beside a cap
+                    // or corner face of the sheet. That size (open) is named, as the other
+                    // refusals of an overflow name it, when each of those rounds has one;
+                    // otherwise the refusal stays as it was
+                    let rounds = match round_of.get(&s) {
+                        Some(&i) => vec![i],
+                        None => rounds_beside(&sheet, s, &round_of)?,
+                    };
+                    let mut fits = Vec::new();
+                    for &i in &rounds {
+                        let Some(&solver) = solvers.get(i) else {
+                            break;
+                        };
+                        let Some(fit) = self
+                            .objects
+                            .creation_largest_size_on_its_faces(k, solver, None)?
+                        else {
+                            break;
+                        };
+                        fits.push((solver, fit));
+                    }
+                    if !fits.is_empty() && fits.len() == rounds.len() {
+                        for (solver, fit) in fits {
+                            self.executive.note_open_fit(
+                                &self.objects,
+                                true,
+                                fit.size,
+                                fit.kind,
+                                solver,
+                            )?;
                         }
+                        return refuse_no_room(
+                            note,
+                            NoRoomReason::RailLeavesFace,
+                            "Fillet Error: a blend past its faces lies on the body's boundary away from its creases: a blend whose rails stay on its faces builds",
+                        );
                     }
                     return refuse(
                         note,
