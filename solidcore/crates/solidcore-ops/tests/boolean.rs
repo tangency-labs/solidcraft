@@ -222,12 +222,14 @@ fn shallow_band_judge(
 /// The edges within 0.1 of `at` that each of two operands has once the other is imprinted on
 /// it: their ends from `at`, tolerance and faces.
 fn shallow_band_trace(a: &Body, b: &Body, at: [f64; 3]) -> String {
+    use std::fmt::Write as _;
+
     let mut out = String::new();
     for (name, body, tool) in [("body", a, b), ("tool", b, a)] {
         let imprinted = match imprint_edges(round_tripped(body), round_tripped(tool)) {
             Ok((imprinted, _)) => imprinted,
             Err(e) => {
-                out.push_str(&format!("  {name}: {e:?}\n"));
+                writeln!(out, "  {name}: {e:?}").unwrap();
                 continue;
             }
         };
@@ -241,10 +243,12 @@ fn shallow_band_trace(a: &Body, b: &Body, at: [f64; 3]) -> String {
                 continue;
             }
             let faces: Vec<_> = e.uses.iter().map(|u| u.face).collect();
-            out.push_str(&format!(
-                "  {name} edge {i}: {ends:?} tolerance {:e} faces {faces:?}\n",
+            writeln!(
+                out,
+                "  {name} edge {i}: {ends:?} tolerance {:e} faces {faces:?}",
                 e.tolerance
-            ));
+            )
+            .unwrap();
         }
     }
     out
