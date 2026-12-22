@@ -19,6 +19,18 @@ pub struct Saving {
     /// An agent's save (#29137): answered once it is taken up. Boxed: a save still under way is
     /// handed back by `take_outcome`, and most saves are the window's own.
     request: Option<Box<ControlSave>>,
+    /// Where the window's Save As is writing.
+    save_as: Option<String>,
+}
+
+/// How the window's Save As ended, for the host's file dialogs
+/// ([`crate::Services::save_as_ended`]).
+#[derive(Clone, Debug, PartialEq)]
+pub enum SaveAsEnd {
+    /// Written to this path.
+    Written(String),
+    /// The chosen folder can't take the file; the message named this folder to try instead.
+    Refused { try_folder: String },
 }
 
 /// What an agent's save, sent through the control channel, is answered and taken up with.
@@ -70,7 +82,7 @@ impl Saving {
         done: Receiver<(Session, solidcraft_engine::Result<Value>)>,
         progress: std::sync::Arc<solidcraft_engine::doc::progress::Progress>,
     ) -> Self {
-        Self { command, done: SaveDone::Single(done), progress, request: None }
+        Self { command, done: SaveDone::Single(done), progress, request: None, save_as: None }
     }
 }
 
@@ -114,7 +126,7 @@ impl Saving {
     }
 
     fn take_outcome(self, wait: bool) -> Result<(SaveFinished, Option<Box<ControlSave>>), Self> {
-        let Self { command, done, progress, request } = self;
+        let Self { command, done, progress, request, save_as } = self;
         match done {
             SaveDone::Single(rx) => {
                 let outcome = if wait {
@@ -123,7 +135,7 @@ impl Saving {
                     match rx.try_recv() {
                         Ok(outcome) => Some(outcome),
                         Err(TryRecvError::Empty) => {
-                            return Err(Self { command, done: SaveDone::Single(rx), progress, request });
+                            return Err(Self { command, done: SaveDone::Single(rx), progress, request, save_as });
                         }
                         Err(TryRecvError::Disconnected) => None,
                     }
@@ -137,7 +149,7 @@ impl Saving {
                     match done.try_recv() {
                         Ok(outcomes) => Some(outcomes),
                         Err(TryRecvError::Empty) => {
-                            return Err(Self { command, done: SaveDone::All { done, skipped }, progress, request });
+                            return Err(Self { command, done: SaveDone::All { done, skipped }, progress, request, save_as });
                         }
                         Err(TryRecvError::Disconnected) => None,
                     }
@@ -155,7 +167,7 @@ pub fn start(app: &mut SolveApp, command: &'static str, mut params: Value) -> bo
     // A plain-JSON save of a design holding images is refused before any save starts: the
     // refusal depends only on the design, so it never waits behind a save worker (#28675).
     if let Some(e) = json_refused(app, &params) {
-        finish_result(app, command, &Err(e));
+        finish_result(app, command, &Err(e), None);
         return false;
     }
     // An assembly reading its links for a part edited in place takes them up when the read is
@@ -179,11 +191,12 @@ pub fn start(app: &mut SolveApp, command: &'static str, mut params: Value) -> bo
         return match start_host(app, command, params, None, None) {
             Ok(()) => true,
             Err(e) => {
-                finish_result(app, command, &Err(e));
+                finish_result(app, command, &Err(e), None);
                 false
             }
         };
     }
+    let save_as = params.get("path").and_then(Value::as_str).filter(|_| command == "file.save_as").map(str::to_owned);
     // A save keeps print faces only when the user keeps them (#11512).
     crate::print_face_ui::sync(&mut app.session, &app.preferences);
     #[cfg(not(target_arch = "wasm32"))]
@@ -207,7 +220,7 @@ pub fn start(app: &mut SolveApp, command: &'static str, mut params: Value) -> bo
             let _ = tx.send((copy, result));
         });
         if job.is_ok() {
-            app.saving = Some(Saving::single(command, rx, progress));
+            app.saving = Some(Saving { save_as, ..Saving::single(command, rx, progress) });
             return true;
         }
         // No worker could start: check before the synchronous save so it can still offer a copy.
@@ -220,6 +233,12 @@ pub fn start(app: &mut SolveApp, command: &'static str, mut params: Value) -> bo
         let _language = solidcraft_ui_text::scope(&app.preferences.language);
         app.run(command, params)
     };
+    if let Some(path) = &save_as
+        && let Some(folder) = save_as_ended(app, path, r.as_ref().err().map(String::as_str))
+        && let Err(e) = &r
+    {
+        say_try_folder(app, &crate::friendly_error(command, e), &folder);
+    }
     offer_container(app, &r);
     false
 }
@@ -283,7 +302,7 @@ pub(crate) fn start_control(app: &mut SolveApp, command: &'static str, req: &cra
             return false;
         }
         let request = ControlSave { reply: req.reply.clone(), params, check, scope, chat_turn: req.chat_turn.clone() };
-        app.saving = Some(Saving { command, done: SaveDone::Single(rx), progress, request: Some(Box::new(request)) });
+        app.saving = Some(Saving { command, done: SaveDone::Single(rx), progress, request: Some(Box::new(request)), save_as: None });
         true
     })
 }
@@ -518,6 +537,7 @@ pub fn tick(app: &mut SolveApp, wait: bool) {
     tick_host(app);
     let Some(saving) = app.saving.take() else { return };
     let command = saving.command;
+    let save_as = saving.save_as.clone();
     let finished = match saving.take_outcome(wait) {
         Ok((SaveFinished::Single(outcome), Some(request))) => return finish_control(app, command, *outcome, *request),
         Ok((finished, _)) => finished,
@@ -567,12 +587,13 @@ pub fn tick(app: &mut SolveApp, wait: bool) {
                 Err(e) => crate::operations::Outcome::Failed(crate::friendly_error(command, e)),
             };
             crate::operations::ended(app, &format!("save:{command}"), outcome);
+            let try_folder = save_as.filter(|_| !cancelled).and_then(|path| save_as_ended(app, &path, r.as_ref().err().map(String::as_str)));
             if cancelled {
                 // Not an error: the file is as it was, and the design still has its changes to save.
                 let name = solidcraft_ui_text::tr_command(command, crate::command_label(command)).to_string();
                 app.set_status(tr!("operations.cancelled", name = &name), false);
             } else if active_outcome {
-                finish_result(app, command, &r);
+                finish_result(app, command, &r, try_folder.as_deref());
             } else {
                 report_off_screen(app, command, &r, background_saved_path.as_deref());
             }
@@ -870,7 +891,7 @@ pub fn start_all(app: &mut SolveApp) -> bool {
             let _ = tx.send(outcomes);
         });
         if job.is_ok() {
-            app.saving = Some(Saving { command: "file.save_all", done: SaveDone::All { done: rx, skipped }, progress, request: None });
+            app.saving = Some(Saving { command: "file.save_all", done: SaveDone::All { done: rx, skipped }, progress, request: None, save_as: None });
             return true;
         }
         false
@@ -1030,8 +1051,49 @@ fn json_refused(app: &SolveApp, params: &Value) -> Option<String> {
     app.session.json_save_refusal(path).map(|why| format!("{path}: {why}"))
 }
 
-fn finish_result(app: &mut SolveApp, command: &str, result: &Result<Value, String>) {
-    app.finish_command(command, result);
+/// The window's Save As to `path` ended, with `error` when it failed. The host's file dialogs are
+/// told: only a folder that took the file is remembered (#36253). Returns the folder to try when
+/// the chosen one can't take the file.
+pub(crate) fn save_as_ended(app: &SolveApp, path: &str, error: Option<&str>) -> Option<String> {
+    let try_folder = error.and_then(|error| folder_to_try(app, path, error));
+    let end = match (error, &try_folder) {
+        (None, _) => SaveAsEnd::Written(path.to_owned()),
+        (Some(_), Some(folder)) => SaveAsEnd::Refused { try_folder: folder.clone() },
+        (Some(_), None) => return None,
+    };
+    if let Some(ended) = &app.services.save_as_ended {
+        ended(end);
+    }
+    try_folder
+}
+
+/// The folder to suggest when a save to `path` failed because of its folder: no permission to
+/// write there, or no such folder. The Designs folder of Preferences, else the home folder. None
+/// for any other failure (a full disk), which another folder may not cure.
+fn folder_to_try(app: &SolveApp, path: &str, error: &str) -> Option<String> {
+    let refused = std::path::Path::new(path).parent()?;
+    if !error.contains(solidcraft_engine::io::safe_write::WRITE_DENIED) && refused.is_dir() {
+        return None;
+    }
+    let designs = std::path::PathBuf::from(app.preferences.designs_folder.trim());
+    first_other_folder(refused, [Some(designs), crate::home::home_folder()])
+}
+
+/// The first of `folders` that exists and is not `refused`.
+fn first_other_folder(refused: &std::path::Path, folders: [Option<std::path::PathBuf>; 2]) -> Option<String> {
+    let found = folders.into_iter().flatten().find(|f| f.is_absolute() && f.as_path() != refused && f.is_dir())?;
+    Some(found.to_string_lossy().into_owned())
+}
+
+/// Show a failed save's message with the folder to try instead.
+pub(crate) fn say_try_folder(app: &mut SolveApp, error: &str, folder: &str) {
+    let error = crate::i18n::tr_diagnostic(error);
+    let text = tr!(app, "ui.save_try_folder", error = &error, folder = folder);
+    app.set_localized_status(text, true);
+}
+
+fn finish_result(app: &mut SolveApp, command: &str, result: &Result<Value, String>, try_folder: Option<&str>) {
+    app.finish_save(command, result, try_folder);
     offer_container(app, result);
     show_warning(app, result);
 }
@@ -1636,6 +1698,92 @@ mod tests {
         // Any other message takes the offer away.
         h.app.set_status("Saved", false);
         assert!(!h.app.status_save_sc);
+    }
+
+    /// Save As, with the dialog answering `path`, until the save has ended.
+    fn save_as_to(h: &mut crate::scenario::Harness, path: &std::path::Path) {
+        let chosen = path.to_string_lossy().into_owned();
+        h.app.services.pick_save = Some(Box::new(move |_, _| Box::pin(std::future::ready(Some(chosen.clone())))));
+        crate::toolbar::save_as_named(&mut h.app, "Part", "sc");
+        crate::file_picker::tick(&mut h.app, &h.ctx);
+        super::tick(&mut h.app, true);
+        assert!(!h.app.file_picker_busy(), "the save has ended");
+    }
+
+    /// #36253: a Save As its folder can't take names a folder to try, writes nothing there itself
+    /// and leaves the design unsaved. The chosen "folder" is a file, which no system saves into.
+    #[test]
+    fn a_save_as_its_folder_refuses_names_a_folder_to_try() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        let designs = h.dir.join("Designs");
+        std::fs::create_dir_all(&designs).unwrap();
+        h.app.preferences.designs_folder = designs.to_string_lossy().into_owned();
+        let not_a_folder = h.dir.join("notes.txt");
+        std::fs::write(&not_a_folder, "notes").unwrap();
+
+        save_as_to(&mut h, &not_a_folder.join("Part.sc"));
+        let (text, _, error) = h.app.status.clone().unwrap();
+        assert!(error && text.contains("notes.txt"), "the message still names the file: {text}");
+        assert!(text.contains(&*designs.to_string_lossy()), "and a folder to try: {text}");
+        assert!(h.app.session.is_dirty() && h.app.session.path.is_none(), "the design is still unsaved");
+        assert_eq!(std::fs::read_dir(&designs).unwrap().count(), 0, "nothing is saved there unasked");
+
+        // A save that works says where it went and suggests nothing.
+        let saved = h.dir.join("Part.sc");
+        save_as_to(&mut h, &saved);
+        let (text, _, error) = h.app.status.clone().unwrap();
+        assert!(!error && saved.is_file(), "{text}");
+        assert!(!text.contains(&*designs.to_string_lossy()), "{text}");
+    }
+
+    /// #36253: the host's file dialogs hear of a Save As once it has ended: the path when it was
+    /// written, the folder to try when its folder refused it, nothing for any other failure.
+    #[test]
+    fn the_file_dialogs_are_told_how_a_save_as_ended() {
+        use super::SaveAsEnd;
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        let designs = h.dir.join("Designs");
+        std::fs::create_dir_all(&designs).unwrap();
+        let designs = designs.to_string_lossy().into_owned();
+        h.app.preferences.designs_folder.clone_from(&designs);
+        let told = Rc::new(RefCell::new(Vec::new()));
+        let heard = told.clone();
+        h.app.services.save_as_ended = Some(Box::new(move |end| heard.borrow_mut().push(end)));
+
+        let not_a_folder = h.dir.join("notes.txt");
+        std::fs::write(&not_a_folder, "notes").unwrap();
+        save_as_to(&mut h, &not_a_folder.join("Part.sc"));
+        let saved = h.dir.join("Part.sc");
+        save_as_to(&mut h, &saved);
+        let written = SaveAsEnd::Written(saved.to_string_lossy().into_owned());
+        assert_eq!(*told.borrow(), [SaveAsEnd::Refused { try_folder: designs.clone() }, written]);
+
+        // No permission is the folder's refusal; a full disk is not.
+        let path = saved.to_string_lossy().into_owned();
+        let denied = format!("can't write {path}: {}", solidcraft_engine::io::safe_write::WRITE_DENIED);
+        assert_eq!(super::save_as_ended(&h.app, &path, Some(&denied)), Some(designs));
+        told.borrow_mut().clear();
+        assert_eq!(super::save_as_ended(&h.app, &path, Some("no space left on device")), None);
+        assert!(told.borrow().is_empty());
+    }
+
+    /// The folder that refused the save is never the one suggested, nor is one that isn't there.
+    #[test]
+    fn the_folder_to_try_exists_and_is_not_the_one_that_refused() {
+        let h = crate::scenario::Harness::new();
+        let (first, second) = (h.dir.join("First"), h.dir.join("Second"));
+        std::fs::create_dir_all(&first).unwrap();
+        std::fs::create_dir_all(&second).unwrap();
+        let name = |f: &std::path::Path| Some(f.to_string_lossy().into_owned());
+        let try_first = |refused: &std::path::Path| super::first_other_folder(refused, [Some(first.clone()), Some(second.clone())]);
+        assert_eq!(try_first(&h.dir), name(&first));
+        assert_eq!(try_first(&first), name(&second));
+        let unusable = [Some(std::path::PathBuf::new()), Some(h.dir.join("Gone"))];
+        assert_eq!(super::first_other_folder(&h.dir, unusable), None);
     }
 
     #[test]

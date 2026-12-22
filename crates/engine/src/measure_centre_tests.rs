@@ -1166,6 +1166,54 @@ fn a_sketch_spline_is_refused_by_name() {
     assert!(err.contains("a sketch spline can't be measured yet"), "{err}");
 }
 
+/// Two sketches with a point `corner5` each, a `corner1` in the first only and a `corner9` in the
+/// second only.
+pub(crate) fn two_sketches_sharing_a_point_id(s: &mut Session) -> (u64, u64) {
+    let first = run(s, "sketch.create", json!({"plane": "XY", "name": "First"}))["sketch"].as_u64().unwrap();
+    run(s, "sketch.point", json!({"point": [10, 20], "id": "corner1", "connect": false}));
+    run(s, "sketch.point", json!({"point": [30, 40], "id": "corner5", "connect": false}));
+    run(s, "sketch.finish", json!({}));
+    let second = run(s, "sketch.create", json!({"plane": "XY", "offset": 50, "name": "Second"}))["sketch"].as_u64().unwrap();
+    run(s, "sketch.point", json!({"point": [70, 80], "id": "corner5", "connect": false}));
+    run(s, "sketch.point", json!({"point": [90, 10], "id": "corner9", "connect": false}));
+    run(s, "sketch.finish", json!({}));
+    (first, second)
+}
+
+/// A sketch point measured with its `sketch` is that sketch's point: never the point of the same
+/// id in another sketch, and a point the sketch doesn't have is refused, naming the sketch.
+#[test]
+fn a_sketch_point_measured_with_its_sketch_is_that_sketchs_point() {
+    let mut s = Session::default();
+    let (first, second) = two_sketches_sharing_a_point_id(&mut s);
+    let point = |sketch: Value, id: &str| json!({"type": "sketch_point", "sketch": sketch, "id": id});
+    let at = |s: &mut Session, item: Value| measure(s, vec![item])["items"][0]["position"].clone();
+    let near = |v: &Value, want: [f64; 3]| v.as_array().is_some_and(|a| a.len() == 3 && a.iter().zip(want).all(|(x, w)| close(x, w, 1e-9)));
+
+    let own = at(&mut s, point(json!(first), "corner5"));
+    assert!(near(&own, [30.0, 40.0, 0.0]), "the first sketch's corner5, not the second's: {own}");
+    let other = at(&mut s, point(json!(second), "corner5"));
+    assert!(near(&other, [70.0, 80.0, 50.0]), "{other}");
+    // An id that already names the same sketch is taken as it is.
+    let named = at(&mut s, point(json!(first), &format!("{first}:corner5")));
+    assert!(near(&named, [30.0, 40.0, 0.0]), "{named}");
+    // Without a sketch, the point is found as before: the latest sketch that has it.
+    let found = at(&mut s, json!({"type": "sketch_point", "id": "corner5"}));
+    assert!(near(&found, [70.0, 80.0, 50.0]), "{found}");
+
+    // A sketch without that point refuses it; the first sketch's corner1 does not stand in.
+    let measure_err = |s: &mut Session, item: Value| s.execute("inspect.measure", &json!({"items": [item]})).unwrap_err().to_string();
+    let err = measure_err(&mut s, point(json!(second), "corner1"));
+    assert!(err.contains(&format!("sketch {second} has no point `corner1`")), "{err}");
+    let err = measure_err(&mut s, point(json!(999_999), "corner1"));
+    assert!(err.contains("no sketch 999999"), "{err}");
+    let err = measure_err(&mut s, point(json!("first"), "corner1"));
+    assert!(err.contains("`sketch` must be a sketch id"), "{err}");
+    // An id naming another sketch than `sketch` is refused, not read as a point of `sketch`.
+    let err = measure_err(&mut s, point(json!(first), &format!("{second}:corner5")));
+    assert!(err.contains(&format!("`sketch` {first} and id `{second}:corner5` name different sketches")), "{err}");
+}
+
 /// A circle against a datum plane is measured along its drawn polyline, and says so: a sketch
 /// circle and a body's rim alike, standing off the plane or cut by it.
 #[test]
