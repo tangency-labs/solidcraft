@@ -875,9 +875,9 @@ impl Sketch {
             }
         }
         // Nothing refers to the old entities any more: they go without taking anything along.
-        // A rebuild of a closed group's text is not a user deletion: keep the group and its axis
-        // intact while replacing its outlines, then recapture the rebuilt text into the group.
-        let keep_groups = self.is_closed_group_text_link(id).then(|| std::mem::take(&mut self.groups));
+        // A rebuild of grouped text is not a user deletion: preserve its group and axis.
+        // Closed groups recapture the outline; open groups keep its replacement member IDs.
+        let keep_groups = self.groups.iter().any(|b| b.texts.iter().any(|t| t.link == id)).then(|| std::mem::take(&mut self.groups));
         let chain_offsets = self.freeform_chain_offsets.clone();
         self.remove_curves(curves);
         // A rebuild is not a user deletion. An unresolved source must still
@@ -895,7 +895,19 @@ impl Sketch {
         self.links = keep;
         if let Some(groups) = keep_groups {
             self.groups = groups;
-            self.recapture_group_text(id);
+            let rebuilt: Vec<String> = self.link_curves(id).into_iter().filter_map(|i| self.curves.get(i).map(|c| c.id.clone())).collect();
+            let existing: BTreeSet<&str> = self.curves.iter().map(|c| c.id.as_str()).collect();
+            for group in self.groups.iter_mut().filter(|b| b.is_open() && b.texts.iter().any(|t| t.link == id)) {
+                group.curves.retain(|cid| existing.contains(cid.as_str()));
+                for cid in &rebuilt {
+                    if !group.curves.contains(cid) {
+                        group.curves.push(cid.clone());
+                    }
+                }
+            }
+            if !self.try_recapture_group_text(id) {
+                return Err(crate::SketchError::Invalid("rebuilt text cannot be captured by its group".into()));
+            }
         }
         Ok(())
     }

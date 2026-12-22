@@ -2095,7 +2095,7 @@ impl Sketch {
 
     /// [`Sketch::update_link`], also reporting constraints removed by a rebuild.
     pub fn update_link_detail(&mut self, id: &str, geom: &[LinkGeom]) -> Result<LinkUpdate> {
-        self.update_link_read(id, geom, false, &[], false, None, false).map(|(update, _)| update)
+        self.update_link_read_checked(id, geom, false, &[], false, None, false).map(|(update, _)| update)
     }
 
     /// Record which model edge each curve of link `id` stands for: `names[i]` is the persistent
@@ -2262,7 +2262,7 @@ impl Sketch {
         if let Some(pairs) = by_face {
             identities = pairs;
         }
-        let (update, read) = self.update_link_read(id, &geom, by_name.is_some(), &identities, moved_by_face, precomputed_lay, picked)?;
+        let (update, read) = self.update_link_read_checked(id, &geom, by_name.is_some(), &identities, moved_by_face, precomputed_lay, picked)?;
         let edges: Vec<String> = match read {
             Some(read) if names.len() == geom.len() => read.iter().filter_map(|j| names.get(*j).cloned()).collect(),
             _ => Vec::new(),
@@ -2531,6 +2531,34 @@ impl Sketch {
     /// `geom` one for one). `in_name_order`: `geom` was put in the order of the link's curves by
     /// their edges' names ([`Sketch::update_link_named`]). `picked`: `geom` is a new source picked
     /// on purpose, so a boundary that can't be matched is rebuilt, not refused ([`Sketch::relink`]).
+    fn update_link_read_checked(
+        &mut self,
+        id: &str,
+        geom: &[LinkGeom],
+        in_name_order: bool,
+        identities: &[(usize, usize)],
+        by_face: bool,
+        precomputed_lay: Option<Layout>,
+        picked: bool,
+    ) -> Result<(LinkUpdate, Option<Vec<usize>>)> {
+        // A closed group's replacement outline and captured frame are one edit, including
+        // same-shape updates that keep their IDs and bypass rebuild_link's transaction.
+        let saved = self.is_closed_group_text_link(id).then(|| self.clone());
+        let result = self.update_link_read(id, geom, in_name_order, identities, by_face, precomputed_lay, picked);
+        let result = result.and_then(|updated| {
+            if saved.is_some() && !updated.0.rebuilt && !self.try_recapture_group_text(id) {
+                return Err(SketchError::Invalid("updated text cannot be captured by its group".into()));
+            }
+            Ok(updated)
+        });
+        if result.is_err()
+            && let Some(saved) = saved
+        {
+            *self = saved;
+        }
+        result
+    }
+
     fn update_link_read(
         &mut self,
         id: &str,

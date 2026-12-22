@@ -9268,6 +9268,9 @@ fn double_click_group_member(app: &mut SolveApp) -> bool {
     let id = match app.viewport.hover.clone() {
         Some(Hit::SketchCurve { sketch, id, .. } | Hit::SketchPoint { sketch, id, .. }) if sketch == active => id,
         Some(Hit::Profile { sketch, index }) if sketch == active => {
+            if !crate::sketch_text::is_letter(&app.session, sketch, index) {
+                return false;
+            }
             let state = crate::open_meshing::session_world(&app.session);
             let Some(ss) = state.sketch(sketch) else { return false };
             let Some(profile) = ss.profiles.get(index) else { return false };

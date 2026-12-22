@@ -7001,7 +7001,9 @@ fn move_copy_in_plane(s: &mut Session, p: &Value) -> Result<Value> {
         ps.extend(riding);
         let held = holding(sk, &involved_points(sk, &cs, &ps), false);
         transform_in_place(sk, &cs, &ps, &f, 1.0, cmd)?;
-        sk.sync_group_texts();
+        if !sk.sync_group_texts() {
+            return Err(bad(cmd, "group text pose or size would be out of range"));
+        }
         // Broken external holds must not make the rectangle's replacement relations look redundant.
         released = release_broken(sk, &held);
         if rotate_constraints {
@@ -7110,7 +7112,9 @@ fn transform(s: &mut Session, p: &Value) -> Result<Value> {
         transform_in_place(sk, &cs, &ps, &f, k, cmd)?;
         place_stretched_ellipses(sk, axes);
         sk.scale_group_lengths(&groups, k)?;
-        sk.sync_group_texts();
+        if !sk.sync_group_texts() {
+            return Err(bad(cmd, "group text pose or size would be out of range"));
+        }
         let moved = involved_points(sk, &cs, &ps);
         let before: Vec<String> = sk.constraints.iter().map(|c| c.id.clone()).collect();
         let _ = rotate_axis_constraints(sk, doc, &moved, ang)?;
@@ -7419,7 +7423,9 @@ fn scale(s: &mut Session, p: &Value) -> Result<Value> {
         let held = holding(sk, &involved_points(sk, &cs, &ps), false);
         transform_in_place(sk, &cs, &ps, &f, k, cmd)?;
         sk.scale_group_lengths(&groups, k)?;
-        sk.sync_group_texts();
+        if !sk.sync_group_texts() {
+            return Err(bad(cmd, "group text pose or size would be out of range"));
+        }
         // The dimensions go with the geometry, else the solve pulls it back to the old sizes (#14411).
         let moved = involved_points(sk, &cs, &ps);
         scale_dimensions(sk, doc, &cs, &moved, k)?;

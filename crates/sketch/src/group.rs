@@ -435,7 +435,7 @@ impl Sketch {
                 }
                 let new_ls = if gt.letter_spacing != 0.0 {
                     let v = gt.letter_spacing * scale_len;
-                    if !v.is_finite() {
+                    if !(v.is_finite() && v.abs() <= 1e5) {
                         return false;
                     }
                     Some(v)
@@ -480,11 +480,15 @@ impl Sketch {
     /// (for example when a text parameter changed its words or a path text was relayed): the group
     /// takes the link's current curves, points and radii while keeping its frame and held constraints.
     pub fn recapture_group_text(&mut self, link_id: &str) {
+        self.try_recapture_group_text(link_id);
+    }
+
+    /// Refuse an outline that cannot be captured, leaving the group and held dimensions unchanged.
+    pub(crate) fn try_recapture_group_text(&mut self, link_id: &str) -> bool {
         let Some(index) = self.groups.iter().position(|b| !b.is_open() && b.texts.iter().any(|t| t.link == link_id)) else {
-            return;
+            return true;
         };
-        self.rescale_held(index);
-        let Some(b) = self.groups.get(index).cloned() else { return };
+        let Some(b) = self.groups.get(index).cloned() else { return false };
         let mut members: Vec<usize> = b
             .curves
             .iter()
@@ -497,10 +501,10 @@ impl Sketch {
             }
         }
         if members.is_empty() || members.len() > MAX_GROUP_CURVES {
-            return;
+            return false;
         }
         let loose = self.loose_points(&b);
-        let saved_length = b.length;
+        let saved_length = self.axis_length(&b).filter(|l| l.is_finite() && *l > 0.0).unwrap_or(b.length);
         let saved_held = b.held.clone();
         let mut next = b.clone();
         if self.capture(&mut next, &members, &loose).is_ok() {
@@ -508,12 +512,15 @@ impl Sketch {
             if b.scale == GroupScale::Fixed && (next.length - saved_length).abs() <= 1e-6 * saved_length.max(1.0) {
                 next.length = saved_length;
             }
-            if check_group(&next).is_ok()
-                && let Some(slot) = self.groups.get_mut(index)
-            {
-                *slot = next;
+            if check_group(&next).is_ok() {
+                self.rescale_held(index);
+                if let Some(slot) = self.groups.get_mut(index) {
+                    *slot = next;
+                    return true;
+                }
             }
         }
+        false
     }
 
     /// The group that has curve `id` as a member, or as its axis.
@@ -892,10 +899,18 @@ impl Sketch {
         for b in self.groups.iter().filter(|b| ids.contains(&b.id)) {
             let new_len = b.length * factor;
             check_length(&b.id, new_len)?;
+            if b.texts.is_empty() {
+                continue;
+            }
+            let text_len = if b.scale == GroupScale::Free {
+                self.axis_frame(&b.axis).map(|(_, len)| len).ok_or_else(|| SketchError::Invalid(format!("group `{}` has an invalid axis", b.id)))?
+            } else {
+                new_len
+            };
             for gt in &b.texts {
-                let new_height = gt.height * new_len;
-                let new_ls = gt.letter_spacing * new_len;
-                if !(new_height.is_finite() && new_height > 1e-6 && new_height < 1e5 && new_ls.is_finite()) {
+                let new_height = gt.height * text_len;
+                let new_ls = gt.letter_spacing * text_len;
+                if !(new_height.is_finite() && new_height > 1e-6 && new_height < 1e5 && new_ls.is_finite() && new_ls.abs() <= 1e5) {
                     return Err(SketchError::Invalid(format!("group `{}` text size would be out of range", b.id)));
                 }
             }

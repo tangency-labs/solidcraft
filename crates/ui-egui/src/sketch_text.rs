@@ -153,6 +153,11 @@ pub(crate) fn is_counter(s: &solidcraft_engine::Session, sketch: u64, index: usi
     matches!(classify(s, sketch, index, false), Some(Part::Counter))
 }
 
+/// Whether a profile lies inside a letter, including pieces split by other curves.
+pub(crate) fn is_letter(s: &solidcraft_engine::Session, sketch: u64, index: usize) -> bool {
+    matches!(classify(s, sketch, index, false), Some(Part::Letters(_)))
+}
+
 /// What a profile of a sketch is to the text that bounds it.
 enum Part {
     /// A letter: the profiles of all the text's letters, the picked one first.

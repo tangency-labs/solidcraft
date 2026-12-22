@@ -140,6 +140,8 @@ pub struct SketchClip {
     /// Text sources (their outlines are made again on paste). A path, when kept, is the index of
     /// a clipboard curve.
     pub texts: Vec<(LinkSource, Option<usize>)>,
+    /// Construction flags in each text source's outline order.
+    pub text_construction: Vec<Vec<bool>>,
     /// The groups copied whole.
     pub groups: Vec<ClipGroup>,
     /// Lone points (not used by a copied curve), as indices into `points`.
@@ -464,6 +466,7 @@ fn clip_of(doc: &Document, sk: &Sketch, id: u64, ids: &[String], whole: bool, cm
         if path.is_none() {
             style.path = None;
         }
+        clip.text_construction.push(sk.link_curves(t).into_iter().filter_map(|i| sk.curves.get(i).map(|c| c.construction)).collect());
         clip.texts.push((src, path));
     }
     // Bounds of everything copied, as drawn.
@@ -815,7 +818,7 @@ fn paste_clip(sk: &mut Sketch, doc: &mut Document, clip: &SketchClip, t: Vec2, s
     }
     let mut curve_ids: Vec<String> = made.iter().filter_map(|i| sk.curves.get(*i).map(|c| c.id.clone())).collect();
     let mut pasted_texts: Vec<Vec<String>> = Vec::with_capacity(clip.texts.len());
-    for (src, path) in &clip.texts {
+    for (text_index, (src, path)) in clip.texts.iter().enumerate() {
         let mut src = src.clone();
         let LinkSource::Text { at, style, exprs, .. } = &mut src else {
             pasted_texts.push(Vec::new());
@@ -828,6 +831,13 @@ fn paste_clip(sk: &mut Sketch, doc: &mut Document, clip: &SketchClip, t: Vec2, s
         exprs.y = None;
         let geom = sk.text_source_geometry(&src)?;
         let link = sk.add_link(LinkKind::Text, src, &geom)?;
+        if let Some(flags) = clip.text_construction.get(text_index) {
+            for (index, construction) in sk.link_curves(&link).into_iter().zip(flags) {
+                if let Some(curve) = sk.curves.get_mut(index) {
+                    curve.construction = *construction;
+                }
+            }
+        }
         let ids_for_text: Vec<String> = sk.link_curves(&link).into_iter().filter_map(|i| sk.curves.get(i).map(|c| c.id.clone())).collect();
         curve_ids.extend(ids_for_text.iter().cloned());
         pasted_texts.push(ids_for_text);
