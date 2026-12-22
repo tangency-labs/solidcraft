@@ -978,9 +978,9 @@ crates/solidcore-kernel/src/query/face/p4.rs	is_odd	int-rem	1	proven	n % 2	const
 crates/solidcore-kernel/src/query/face/p4.rs	set_classify_loop_ios_size	Vec::split_off	1	proven	split_off(size)	size <= old + slack.len() in this branch and all contains both lists
 crates/solidcore-kernel/src/query/loop.rs	WindingHull::of	windows	1	proven	windows(2)	constant non-zero size
 crates/solidcore-kernel/src/query/loop.rs	contains_uv_point_with_topology	f64::clamp	1	proven	clamp(0.0, 1.0)	constant bounds, min <= max
-crates/solidcore-kernel/src/query/moved_face.rs	moved_face_meets	int-div	1	proven	div_ceil(MOST)	constant non-zero divisor MOST (40)
-crates/solidcore-kernel/src/query/moved_face.rs	moved_face_meets	step_by	1	proven	step_by(bu)	block() is div_ceil(MOST).max(1), at least 1
-crates/solidcore-kernel/src/query/moved_face.rs	moved_face_meets	step_by	2	proven	step_by(bv)	block() is div_ceil(MOST).max(1), at least 1
+crates/solidcore-kernel/src/query/moved_face.rs	a_way_meets	int-div	1	proven	div_ceil(MOST)	constant non-zero divisor MOST (40)
+crates/solidcore-kernel/src/query/moved_face.rs	a_way_meets	step_by	1	proven	step_by(bu)	block() is div_ceil(MOST).max(1), at least 1
+crates/solidcore-kernel/src/query/moved_face.rs	a_way_meets	step_by	2	proven	step_by(bv)	block() is div_ceil(MOST).max(1), at least 1
 crates/solidcore-kernel/src/query/poly.rs	PolyBrep::cpoly_remove_poly_face	Vec::remove	1	proven	remove(i)	i is position() in members; fallback found checked against members.len()
 crates/solidcore-kernel/src/query/poly.rs	PolyBrep::cpoly_remove_poly_face	Vec::remove	2	proven	remove(found)	i is position() in members; fallback found checked against members.len()
 crates/solidcore-kernel/src/query/poly.rs	PolyBrep::face_normal	int-rem	1	proven	(ii + 1) % total	inside total > 3 branch
