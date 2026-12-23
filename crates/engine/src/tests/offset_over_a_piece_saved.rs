@@ -21,7 +21,7 @@ fn faces_0_69_0_moved_over_a_whole_piece_make_one_block_when_the_step_runs_again
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/offset-over-a-whole-piece-0.69.0.sc");
     let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
     run(&mut s, "doc.open", json!({"path": path}));
-    let (cube, blocks) = (|side: f64| side.powi(3), [35.0 * 20.0 * 20.0, 50.0 * 50.0 * 50.0]);
+    let (cube, blocks) = (|side: f64| side * side * side, [35.0 * 20.0 * 20.0, 50.0 * 50.0 * 50.0]);
     let saved = [blocks[0] - cube(5.0), blocks[1] - cube(40.0) + cube(20.0)];
     holds(&mut s, saved, "shown as 0.69.0 saved them");
     let said = s.settle_recheck(true).join(" ");
@@ -30,4 +30,32 @@ fn faces_0_69_0_moved_over_a_whole_piece_make_one_block_when_the_step_runs_again
     run(&mut s, "edit.undo", json!({}));
     holds(&mut s, blocks, "rebuilt");
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+}
+
+/// Two pieces that end up crossing are not one inside the other, and neither is dropped. In `N`
+/// the inner 10 cube's underside goes 25 down, out through the outer cube's floor: the walls
+/// (64000 - 8000), the bar in the hollow (100 x 15) and the bar below the cube (100 x 10). In `P`
+/// the small cube's near side goes 8 into the big one, which is refused.
+#[test]
+fn a_piece_moved_part_way_into_another_is_not_dropped() {
+    let new = |s: &mut Session, name: &str, at: [f64; 3], side: f64| {
+        run(s, "solid.box", json!({"corner": at, "length": side, "width": side, "height": side, "operation": "new", "body_name": name}));
+    };
+    let volume = |s: &mut Session| run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+    let mut s = Session::default();
+    new(&mut s, "N", [0.0; 3], 40.0);
+    run(&mut s, "solid.box", json!({"corner": [10, 10, 10], "length": 20, "width": 20, "height": 20, "operation": "cut", "targets": ["N"]}));
+    new(&mut s, "I", [15.0; 3], 10.0);
+    run(&mut s, "solid.combine", json!({"target": "N", "tools": ["I"], "operation": "join"}));
+    run(&mut s, "solid.offset_face", json!({"faces": [[18, 18, 15]], "distance": 25, "body": "N"}));
+    let (got, want) = (volume(&mut s), 56_000.0 + 1500.0 + 1000.0);
+    assert!(rel(got, want) < 1e-9, "{got} not {want}");
+    let mut s = Session::default();
+    new(&mut s, "P", [0.0; 3], 20.0);
+    new(&mut s, "Q", [25.0, 5.0, 5.0], 5.0);
+    run(&mut s, "solid.combine", json!({"target": "P", "tools": ["Q"], "operation": "join"}));
+    let moved = s.execute("solid.offset_face", &json!({"faces": [[25, 7, 7]], "distance": 8, "body": "P"}));
+    assert!(moved.is_err(), "{moved:?}");
+    let got = volume(&mut s);
+    assert!(rel(got, 8000.0 + 125.0) < 1e-9, "{got}");
 }

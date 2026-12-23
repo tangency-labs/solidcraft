@@ -31,7 +31,7 @@ use crate::topology::edge;
 use crate::topology::edgeuse::p1 as eu;
 use crate::topology::face::p2 as face_p2;
 use crate::topology::topology_traverser::face_edges;
-use crate::topology::{Brep, FaceId, RegionId};
+use crate::topology::{Brep, FaceId, RegionId, ShellId};
 
 use super::p1::OffsetExecutive;
 use super::p2::OffsetNotifications;
@@ -155,8 +155,19 @@ fn detect_breakthrough(
                 continue;
             }
             let s2_owned = s2.clone();
-            if faces_cross_transversally_inside(kernel, built, m, &s1, &bm, u, &s2_owned, &bu, tol)?
-            {
+            let crossing = faces_cross_transversally_inside(
+                kernel,
+                built,
+                m,
+                &s1,
+                &bm,
+                u,
+                &s2_owned,
+                &bu,
+                tol,
+                &CROSSING_AT,
+            )?;
+            if crossing == Some(true) {
                 return Ok(true);
             }
         }
@@ -369,6 +380,13 @@ fn boxes_overlap(a: &Extent3d, b: &Extent3d, tol: f64) -> bool {
         && bmin.z <= amax.z + tol
 }
 
+/// Where along each intersection curve [`detect_breakthrough`] looks for a crossing.
+/// Non-cardinal fractions avoid landing directly on a periodic sphere/cylinder seam.
+const CROSSING_AT: [f64; 4] = [0.17, 0.37, 0.61, 0.83];
+
+/// Whether faces `m` and `u` of `built` cross at an angle inside both, looked for at the
+/// fractions `at` of each curve their surfaces meet in. `None` where the surfaces'
+/// intersection could not be found.
 #[allow(clippy::too_many_arguments)]
 fn faces_cross_transversally_inside(
     kernel: &Kernel,
@@ -380,15 +398,16 @@ fn faces_cross_transversally_inside(
     s2: &Surface,
     bu: &Extent3d,
     tol: f64,
-) -> Result<bool> {
+    at: &[f64],
+) -> Result<Option<bool>> {
     let dom1 = built.face(m)?.uv_domain;
     let dom2 = built.face(u)?.uv_domain;
     // Fast exact analytic plane-plane intersection clipped to `bm ∩ bu`, avoiding SSI entirely.
     if let (SurfaceKind::Plane(p1), SurfaceKind::Plane(p2)) = (s1.kind(), s2.kind()) {
         if let Some(crossed) = plane_plane_cross_inside(
-            kernel, built, m, s1, p1, &dom1, bm, u, s2, p2, &dom2, bu, tol,
+            kernel, built, m, s1, p1, &dom1, bm, u, s2, p2, &dom2, bu, tol, at,
         )? {
-            return Ok(crossed);
+            return Ok(Some(crossed));
         }
     }
     let angle_tol = 20.0 * PI / 180.0;
@@ -402,7 +421,7 @@ fn faces_cross_transversally_inside(
         Some(angle_tol),
     ))?
     else {
-        return Ok(false);
+        return Ok(None);
     };
 
     for (idx, curve) in ssi.curves_3d.iter().enumerate() {
@@ -426,8 +445,7 @@ fn faces_cross_transversally_inside(
         }
         let uv_c1 = ssi.surface1_uv_curves.get(idx).and_then(Option::as_ref);
         let uv_c2 = ssi.surface2_uv_curves.get(idx).and_then(Option::as_ref);
-        // Non-cardinal fractions avoid landing directly on a periodic sphere/cylinder seam.
-        for frac in [0.17_f64, 0.37, 0.61, 0.83] {
+        for &frac in at {
             let t = ivl.evaluate(frac);
             let Some(p3) = ignored(curve.evaluate_point(kernel, t))? else {
                 continue;
@@ -453,11 +471,11 @@ fn faces_cross_transversally_inside(
             }
             let c2 = ignored(face_classify_uv(kernel, built, u, uv2))?;
             if c2 == Some(PointClassType::Face) {
-                return Ok(true);
+                return Ok(Some(true));
             }
         }
     }
-    Ok(false)
+    Ok(Some(false))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -475,6 +493,7 @@ fn plane_plane_cross_inside(
     dom2: &crate::geom::extent2d::Extent2d,
     bu: &Extent3d,
     tol: f64,
+    at: &[f64],
 ) -> Result<Option<bool>> {
     let (Some((o1, n1)), Some((o2, n2))) = (plane_unit_normal(p1), plane_unit_normal(p2)) else {
         return Ok(None);
@@ -530,7 +549,7 @@ fn plane_plane_cross_inside(
     if !(t_lo.is_finite() && t_hi.is_finite()) || t_hi - t_lo <= 2.0 * tol {
         return Ok(Some(false));
     }
-    for frac in [0.17_f64, 0.37, 0.61, 0.83] {
+    for &frac in at {
         let p3 = p0 + dir * (t_lo + (t_hi - t_lo) * frac);
         let Some(uv1) = curve_uv(kernel, None, s1, dom1, 0.0, p3)? else {
             continue;
@@ -717,13 +736,15 @@ pub(super) fn void_sides(
 /// past the hollow it lies in, or a wall moved past a hollow. The skins are then nested another
 /// way than before, so a region counts by its winding number, not by how deep it lies: 2 in a
 /// piece inside another is material, and -1 in a hollow outside every piece is not. `None` where
-/// every region is 0 or 1, no skin having moved over another, and where the winding cannot be
-/// read (a face `sides`, from [`void_sides`], does not know).
+/// every region is 0 or 1, no skin having moved over another; where the winding cannot be read (a
+/// face `sides`, from [`void_sides`], does not know); and where two skins cross ([`skins_cross`]),
+/// one being neither inside nor outside the other: the later checks see both and refuse them.
 ///
 /// # Errors
-/// Those of the face, face use and shell queries.
+/// Those of the face, face use and shell queries, and of [`skins_cross`].
 pub(super) fn material_past_swallowed_skins(
-    result: &Brep,
+    kernel: &Kernel,
+    result: &mut Brep,
     sides: &BTreeMap<FaceId, OrientType>,
 ) -> Result<Option<Vec<RegionId>>> {
     if sides.is_empty() {
@@ -741,10 +762,56 @@ pub(super) fn material_past_swallowed_skins(
         }
         Err(e) => return Err(e),
     };
-    if winding.values().all(|w| matches!(w, 0 | 1)) {
+    if winding.values().all(|w| matches!(w, 0 | 1)) || skins_cross(kernel, result)? {
         return Ok(None);
     }
     Ok(Some(material(winding)))
+}
+
+/// Whether two closed skins of `built` cross: a face of one meets a face of the other at an angle
+/// inside both. A pair that cannot be decided counts as crossing.
+///
+/// # Errors
+/// Cancellation, unported dependencies, and those of the topology queries.
+fn skins_cross(kernel: &Kernel, built: &mut Brep) -> Result<bool> {
+    let at: Vec<f64> = (0..32u8).map(|i| (f64::from(i) + 0.47) / 32.0).collect();
+    let tol = built.tolerance();
+    // each face with its skin, named by the shells of its two sides (the
+    // same two for all faces of a skin), its surface and its box
+    let mut faces: Vec<([Option<ShellId>; 2], FaceId, Surface, Extent3d)> = Vec::new();
+    for f in bp1::faces(built, None)? {
+        kernel.check_cancelled(OP_WINDING)?;
+        let (Some(a), Some(b)) = face_p2::faceuses(built, f)? else {
+            return Ok(true);
+        };
+        let mut skin = [built.faceuse(a)?.shell, built.faceuse(b)?.shell];
+        skin.sort_unstable();
+        let surface = built.face(f)?.surface.clone();
+        let bounds = ignored(face_bounding_box(kernel, built, f, false))?;
+        let (Some(surface), Some(bounds)) = (surface, bounds) else {
+            return Ok(true);
+        };
+        faces.push((skin, f, surface, bounds));
+    }
+    for (i, (skin, m, s1, bm)) in faces.iter().enumerate() {
+        for (other, u, s2, bu) in faces.iter().skip(i + 1) {
+            kernel.check_cancelled(OP_WINDING)?;
+            if skin == other
+                || !boxes_overlap(bm, bu, tol)
+                || !surfaces_can_cross_transversally(s1, s2, tol)
+                || !surface_can_meet_box(s2, bm, tol)
+                || !surface_can_meet_box(s1, bu, tol)
+            {
+                continue;
+            }
+            let crossing =
+                faces_cross_transversally_inside(kernel, built, *m, s1, bm, *u, s2, bu, tol, &at)?;
+            if crossing != Some(false) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// The regions a winding number above 0 makes material.

@@ -3070,9 +3070,11 @@ impl OffsetExecutive {
                         super::breakthrough::material_regions_by_winding(&result, notifications);
                     super::breakthrough::clear_void_side_orientations(&result, notifications)?;
                     (winding?, true)
-                } else if let Some(material) =
-                    super::breakthrough::material_past_swallowed_skins(&result, &void_sides)?
-                {
+                } else if let Some(material) = super::breakthrough::material_past_swallowed_skins(
+                    kernel,
+                    &mut result,
+                    &void_sides,
+                )? {
                     // (not upstream, #37378) a skin moved over another whole
                     self.set_skin_swallowed();
                     (material, true)
