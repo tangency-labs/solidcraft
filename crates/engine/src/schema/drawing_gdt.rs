@@ -158,6 +158,7 @@ pub struct DatumRefParam {
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct FrameAddParams {
+    /// An existing view id (priority), saved Browser name, printed label text, or structural label in the open drawing; text is trimmed, case-sensitive, and must identify exactly one view across all forms.
     pub view: ViewIdParam,
     pub controls: ControlsParam,
     /// The frame's lower-left corner, in millimetres of paper from the view's centre.
@@ -217,6 +218,7 @@ pub struct FrameParams {
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct DatumAddParams {
+    /// An existing view id (priority), saved Browser name, printed label text, or structural label in the open drawing; text is trimmed, case-sensitive, and must identify exactly one view across all forms.
     pub view: ViewIdParam,
     pub controls: ControlsParam,
     /// The middle of the box's lower side, in millimetres of paper from the view's centre.
