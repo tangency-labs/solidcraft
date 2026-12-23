@@ -2365,7 +2365,10 @@ fn text_key_mode(text: &str, body_index: Option<usize>, mode: StepReadMode) -> I
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     text.hash(&mut h);
-    mode.hash(&mut h);
+    // The default reading's key is the text's own hash, which `records_digest` streams.
+    if mode != StepReadMode::default() {
+        mode.hash(&mut h);
+    }
     (h.finish(), text.len(), body_index)
 }
 
