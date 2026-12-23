@@ -34,12 +34,13 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("surface_fair")
         .contract(&EDIT_FACE_CONTRACT)
         .output(output_schema_for::<EditFaceResult>)
-        .params(
+        .params(concat!(
             "face: [x,y,z] a point on the face | {\"name\": face name from model.faces}; body?: name (narrows the pick to its \
          faces); moves: [{at: [i, j] the point's u and v index in the face's net (inspect.control_net), by: [x,y,z] its \
          displacement in mm, in the body's frame}] (1…4096); locks?: {u_min?, u_max?, v_min?, v_max?: free (default) | g0 \
-         (the side's edge stays) | g1 (and the tangent across it) | g2 (and the curvature)}, u_min being net row 0; name?. \
-         Keeps the moves as an offset field over the face, added again whenever the design is evaluated, so the edit \
+         (the side's edge stays) | g1 (and the tangent across it) | g2 (and the curvature)}, u_min being net row 0",
+            feature_common_doc!(),
+            ". Keeps the moves as an offset field over the face, added again whenever the design is evaluated, so the edit \
          follows the face through upstream changes, and fails naming what changed where it cannot (the face gone, \
          split, merged, reversed, trimmed, or its net changed under a moved side: net_changed). An analytic face \
          (plane, cylinder, cone, sphere, torus) needs freeform: true (Convert to freeform, the user's choice; else \
@@ -49,7 +50,7 @@ pub static COMMANDS: &[CommandSpec] = &[
          face with no net (not_spline: a blend by its definition), a trimmed spline face (trimmed), a move outside the \
          net or held by a lock. → the feature's result, plus body, face, face_name, degree {u,v}, count {u,v} \
          and largest_move_mm",
-        ),
+        )),
     CommandSpec::new("form.edit_face", "Convert to Freeform", crate::checked!("form.edit_face", open_in_form))
         .begins_edit()
         .noundo()
@@ -217,6 +218,8 @@ fn open_in_form(s: &mut Session, p: &Value) -> Result<Value> {
         symmetry: None,
         hierarchy: None,
         frozen: Default::default(),
+        // Finish makes an Edit Face, not a Form: there is no Solid or Surface to choose.
+        result: None,
     };
     let mut form = crate::forms_prototype::Form::from_definition(definition, 2, None).map_err(|e| bad(cmd, e.to_string()))?;
     form.authoring_component = s.active_component;
