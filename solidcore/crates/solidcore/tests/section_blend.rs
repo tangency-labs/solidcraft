@@ -6,9 +6,11 @@
     clippy::indexing_slicing
 )]
 
+use solidcore::curve::curve::Curve;
 use solidcore::geom::axis2_placement::Axis2Placement;
 use solidcore::math::det;
 use solidcore::math::{Point2, Point3, Vec3};
+use solidcore::nurbs::b_spline_curve::BSplineCurve;
 use solidcore::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
 use solidcore::surface::procedural_blend::convert::{
     section_blend_from_record, section_blend_rebuild, section_blend_to_record,
@@ -16,7 +18,8 @@ use solidcore::surface::procedural_blend::convert::{
 use solidcore::surface::procedural_blend::record::SectionBlendRecord;
 use solidcore::surface::surface::Surface;
 use solidcore::sweep::section_blend::{
-    closed_section_blend_surface, section_blend, section_blend_surface, EndOrder, SectionFrame,
+    closed_section_blend_surface, section_blend, section_blend_surface, ClosedSection, EndOrder,
+    SectionFrame,
 };
 use solidcore::Kernel;
 
@@ -576,6 +579,31 @@ fn closed_sections_run_smoothly_over_the_seam() {
     let mut ajar = closed_sections();
     ajar[1][8].p.x += 1e-3;
     assert!(closed_section_blend_surface(ajar, ends, [0.0, 0.0]).is_err());
+}
+
+/// A square drawn as four lines, one of them the other way round, is a closed section. With its
+/// second line set 1 off the first, its two outer ends still meet, but it is refused.
+#[test]
+fn a_closed_section_with_a_gap_inside_is_refused() {
+    let k = Kernel::default();
+    let square = |gap: f64| {
+        let lines = [
+            [(0.0, 0.0), (10.0, 0.0)],
+            [(10.0, gap), (10.0, 10.0)],
+            [(0.0, 10.0), (10.0, 10.0)],
+            [(0.0, 10.0), (0.0, 0.0)],
+        ];
+        let curves = lines
+            .map(|[a, b]| {
+                let [a, b] = [a, b].map(|(x, y)| Point3::new(x, y, 0.0));
+                Curve::from(BSplineCurve::create_line_segment(3, a, b).unwrap())
+            })
+            .to_vec();
+        ClosedSection::of_curves(&k, curves, &[])
+    };
+    assert!(square(0.0).is_ok());
+    let refusal = square(1.0).err().unwrap().to_string();
+    assert!(refusal.contains("do not meet"), "{refusal}");
 }
 
 /// A net one ulp off its definition's is refused, as is a record that drops a motion or moves

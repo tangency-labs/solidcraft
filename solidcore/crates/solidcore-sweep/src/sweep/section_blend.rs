@@ -69,6 +69,12 @@ fn closed_invalid(reason: &'static str) -> SolidError {
     SolidError::invalid_input(OP_CLOSED, reason)
 }
 
+/// How far apart two ends of a closed section `total` long may be and still meet.
+fn join_tol(k: &Kernel, total: f64) -> f64 {
+    let zone = crate::geom::tol::zone_tol_3d(k, crate::geom::tol::SmallTopoType::NormalSize);
+    zone.max(1e-6 * total)
+}
+
 /// How near an end of a curve a station is that end, as a share of the section's length. Arc
 /// lengths are read to about a hundred-millionth of it, so a seam matched to a rim's own vertex
 /// lands this near it. Left there, it gives the sheet a second vertex beside the rim's once the
@@ -118,8 +124,8 @@ impl ClosedSection {
     /// corner, however far the chords turn there.
     ///
     /// # Errors
-    /// `InvalidInput` for no curves or a run that does not close; those of the lengths and
-    /// evaluations; a cancelled call.
+    /// `InvalidInput` for no curves, curves that do not meet or a run that does not close; those
+    /// of the lengths and evaluations; a cancelled call.
     pub fn of_curves(k: &Kernel, curves: Vec<Curve>, chords: &[bool]) -> Result<Self> {
         let mut ends = Vec::new();
         for c in &curves {
@@ -146,7 +152,16 @@ impl ClosedSection {
                 backwards,
             });
         }
-        Self::read(k, legs, chords.to_vec(), false)
+        let section = Self::read(k, legs, chords.to_vec(), false)?;
+        let most = join_tol(k, section.total);
+        for (before, after) in section.legs.iter().zip(section.legs.iter().skip(1)) {
+            let from = before.curve.evaluate_point(k, end_of(before, true))?;
+            let to = after.curve.evaluate_point(k, end_of(after, false))?;
+            if from.distance(to) > most {
+                return Err(closed_invalid("a section whose curves do not meet"));
+            }
+        }
+        Ok(section)
     }
 
     /// `closes`: the run is known to close, so its two ends are not measured.
@@ -166,8 +181,7 @@ impl ClosedSection {
         };
         let start = first.curve.evaluate_point(k, end_of(first, false))?;
         let end = last.curve.evaluate_point(k, end_of(last, true))?;
-        let zone = crate::geom::tol::zone_tol_3d(k, crate::geom::tol::SmallTopoType::NormalSize);
-        if !closes && start.distance(end) > zone.max(1e-6 * total) {
+        if !closes && start.distance(end) > join_tol(k, total) {
             return Err(closed_invalid("a section that does not close"));
         }
         section.corners = section.find_corners(k)?;
