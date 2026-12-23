@@ -84,6 +84,9 @@ pub struct HomeState {
     /// closes ([`finish_pictures`]): closing must not wait for every cold recent file (#8398).
     #[cfg(not(target_arch = "wasm32"))]
     stop: std::sync::Arc<solidcraft_engine::doc::progress::Progress>,
+    /// What building recent designs for their cards may still take this launch, and the one being built.
+    #[cfg(not(target_arch = "wasm32"))]
+    cold: std::sync::Arc<ColdPictures>,
     /// The same for the selected sample's design. Apart from `stop`, which also ends when the recent
     /// files have had their time ([`COLD_PICTURES`]): a sample still opens after that.
     #[cfg(not(target_arch = "wasm32"))]
@@ -274,6 +277,94 @@ fn pictures_dir() -> Option<std::path::PathBuf> {
     dir
 }
 
+/// Building the recent designs that have no picture: the time the launch has left for it, whatever number of lists
+/// they are asked for in, and the mark of the design being built ([`no_picture_mark`]). The picture thread
+/// and the closing app share it, so a mark is never written, or left behind, once the app is closing.
+#[cfg(not(target_arch = "wasm32"))]
+struct ColdPictures(std::sync::Mutex<Cold>);
+
+#[cfg(not(target_arch = "wasm32"))]
+struct Cold {
+    left: std::time::Duration,
+    /// The time ran out: the design being built then keeps its mark.
+    late: bool,
+    closing: bool,
+    mark: Option<std::path::PathBuf>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Default for ColdPictures {
+    fn default() -> Self {
+        Self::lasting(COLD_PICTURES)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl ColdPictures {
+    fn lasting(left: std::time::Duration) -> Self {
+        Self(std::sync::Mutex::new(Cold { left, late: false, closing: false, mark: None }))
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Cold> {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn left(&self) -> std::time::Duration {
+        self.lock().left
+    }
+
+    /// Marks a design before it is built, so one that ends the app is not built again. → whether it may be built: not
+    /// once the time is up or the app is closing.
+    fn start(&self, mark: Option<std::path::PathBuf>) -> bool {
+        let mut cold = self.lock();
+        if cold.closing || cold.left.is_zero() {
+            return false;
+        }
+        if let Some(dir) = mark.as_ref().and_then(|m| m.parent())
+            && std::fs::create_dir_all(dir).is_ok()
+            && let Some(mark) = &mark
+        {
+            let _ = std::fs::write(mark, b"");
+        }
+        cold.mark = mark;
+        true
+    }
+
+    /// The design started last is done: with a `picture` it needs no mark.
+    fn built(&self, picture: bool) {
+        let mark = self.lock().mark.take();
+        if picture && let Some(mark) = mark {
+            let _ = std::fs::remove_file(mark);
+        }
+    }
+
+    /// The time is up; the design being built has used it, and keeps its mark.
+    fn time_up(&self) {
+        let mut cold = self.lock();
+        cold.left = std::time::Duration::ZERO;
+        cold.late = true;
+    }
+
+    /// `spent` of the time went on a list of designs.
+    fn spend(&self, spent: std::time::Duration) {
+        let mut cold = self.lock();
+        cold.left = cold.left.saturating_sub(spent);
+    }
+
+    /// The app is closing. That says nothing about a design cut off before its time was up, so its mark goes now: the
+    /// build may outlast the process (a file being read does not notice that it is stopped), and the next start may
+    /// already be waiting to read it.
+    fn close(&self) {
+        let mut cold = self.lock();
+        cold.closing = true;
+        if !cold.late
+            && let Some(mark) = cold.mark.take()
+        {
+            let _ = std::fs::remove_file(mark);
+        }
+    }
+}
+
 /// The mark kept in place of a design's picture once building it for its card gave none (it is too
 /// large to draw, took too long, or ended the app). It goes by the file's identity like the picture,
 /// so a changed file is tried again, and [`clean_old_pictures`] deletes it as it does a picture.
@@ -371,6 +462,15 @@ fn remember_at(s: &Session, key: &str, #[cfg(not(target_arch = "wasm32"))] ident
     Some(preview_image(&drawn))
 }
 
+/// Tells the threads drawing Home pictures to stop, without waiting for them, and takes back the mark of a recent
+/// design cut off by it ([`ColdPictures::close`]).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn stop_pictures(h: &HomeState) {
+    h.cold.close();
+    h.stop.cancel();
+    h.sample_stop.cancel();
+}
+
 /// Waits up to `within` for the threads drawing Home pictures, and drops what they made: the
 /// window is going, and a picture still on the GPU as the process exits can crash the driver.
 /// They are told to stop first: the design being built stops at its next feature and the cold
@@ -378,8 +478,7 @@ fn remember_at(s: &Session, key: &str, #[cfg(not(target_arch = "wasm32"))] ident
 /// recent design to be imported and rebuilt (#8398).
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn finish_pictures(h: &mut HomeState, within: std::time::Duration) {
-    h.stop.cancel();
-    h.sample_stop.cancel();
+    stop_pictures(h);
     let end = std::time::Instant::now() + within;
     let remembering = std::mem::take(&mut h.remembering).into_iter().map(|(_, rx)| rx);
     for rx in [h.rx.take(), h.sample_rx.take()].into_iter().flatten().chain(remembering) {
@@ -581,36 +680,31 @@ fn read_then_sweep(mut keys: Vec<String>, tx: &std::sync::mpsc::Sender<Made>, sw
 
 #[cfg(not(target_arch = "wasm32"))]
 fn start_jobs(h: &mut HomeState) {
-    start_jobs_within(h, COLD_PICTURES);
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn start_jobs_within(h: &mut HomeState, within: std::time::Duration) {
     if h.rx.is_some() || h.queued.is_empty() {
         return;
     }
     let keys = std::mem::take(&mut h.queued);
     let (tx, rx) = std::sync::mpsc::channel();
-    let stop = h.stop.clone();
+    let (stop, budget) = (h.stop.clone(), h.cold.clone());
     let spawned = std::thread::Builder::new().name("thumbnails".into()).spawn(move || {
         let Some(cold) = read_then_sweep(keys, &tx, clean_old_pictures) else { return };
-        build_cold(cold, &tx, &stop, within);
+        build_cold(cold, &tx, &stop, &budget);
     });
     if spawned.is_ok() {
         h.rx = Some(rx);
     }
 }
 
-/// Build the recent designs that have no picture, one after another, for at most `within` together,
-/// and send what each gave. The one being built when the time is up stops there, and the rest keep
-/// their placeholder. A design that gave no picture is not built again until its file changes
-/// ([`no_picture_mark`]). It is marked before it is built, so one that ends the app is not either.
+/// Build the recent designs that have no picture, one after another, for as long as the launch has
+/// left for them (`budget`), and send what each gave. The one being built when the time is up stops
+/// there, and the rest keep their placeholder. A design that gave no picture is not built again
+/// until its file changes ([`no_picture_mark`]).
 #[cfg(not(target_arch = "wasm32"))]
 fn build_cold(
     cold: Vec<String>,
     tx: &std::sync::mpsc::Sender<Made>,
     stop: &std::sync::Arc<solidcraft_engine::doc::progress::Progress>,
-    within: std::time::Duration,
+    budget: &std::sync::Arc<ColdPictures>,
 ) {
     let cold: Vec<String> = {
         let (marked, fresh): (Vec<_>, Vec<_>) = cold.into_iter().partition(|k| no_picture_mark(k).is_some_and(|m| m.exists()));
@@ -625,47 +719,35 @@ fn build_cold(
         return;
     }
     // The time is for the designs: a slow graphics start must not use it up.
-    solidcraft_engine::capture::wait_for_renderer(std::time::Duration::from_secs(60));
-    let late = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    solidcraft_engine::capture::wait_for_renderer_unless(std::time::Duration::from_secs(60), &|| stop.is_cancelled());
+    let started = std::time::Instant::now();
+    let left = budget.left();
     let (ended, end) = std::sync::mpsc::channel::<()>();
     let limit = {
-        let (late, stop) = (late.clone(), stop.clone());
+        let (budget, stop) = (budget.clone(), stop.clone());
         std::thread::Builder::new().name("thumbnails limit".into()).spawn(move || {
-            if end.recv_timeout(within) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
-                late.store(true, std::sync::atomic::Ordering::SeqCst);
+            if end.recv_timeout(left) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+                budget.time_up();
                 stop.cancel();
             }
         })
     };
     for key in cold {
-        let late = || late.load(std::sync::atomic::Ordering::SeqCst);
         // The time is up (an earlier list may have used it), or the app is closing: every card left
         // still gets its answer, so none waits for a picture for ever.
-        if limit.is_err() || stop.is_cancelled() {
-            if tx.send((key, None, None)).is_err() {
-                return;
-            }
-            continue;
-        }
-        let mark = no_picture_mark(&key);
-        if let Some(mark) = &mark
-            && let Some(dir) = mark.parent()
-            && std::fs::create_dir_all(dir).is_ok()
-        {
-            let _ = std::fs::write(mark, b"");
-        }
-        let made = make_watched(&key, stop);
-        // A picture came out, or the app is closing before the design had its time: no mark stays.
-        if (made.1.is_some() || (stop.is_cancelled() && !late()))
-            && let Some(mark) = &mark
-        {
-            let _ = std::fs::remove_file(mark);
-        }
+        let made = if limit.is_err() || stop.is_cancelled() || !budget.start(no_picture_mark(&key)) {
+            (key, None, None)
+        } else {
+            let made = make_watched(&key, stop);
+            budget.built(made.1.is_some());
+            made
+        };
         if tx.send(made).is_err() {
-            return;
+            break;
         }
     }
     drop(ended);
+    budget.spend(started.elapsed());
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -2091,10 +2173,11 @@ mod tests {
     #[test]
     fn building_recent_designs_for_their_cards_stops_when_the_time_is_up() {
         let keys = cold_recents("time-is-up", 3);
-        let mut h = HomeState { queued: keys[..2].to_vec(), ..HomeState::default() };
+        let cold = std::sync::Arc::new(ColdPictures::lasting(std::time::Duration::from_millis(50)));
+        let mut h = HomeState { queued: keys[..2].to_vec(), cold, ..HomeState::default() };
         // The first design waits before its first feature until stopped: only the limit can end it.
         h.stop.hold_at(0);
-        start_jobs_within(&mut h, std::time::Duration::from_millis(50));
+        start_jobs(&mut h);
         for ((key, picture, session), asked) in answers(&mut h, &keys[..2]).into_iter().zip(&keys) {
             assert!(key == *asked && picture.is_none() && session.is_none(), "{key}");
         }
@@ -2113,15 +2196,80 @@ mod tests {
         }
     }
 
+    /// The time is for the launch, not for each list of recent designs: a design saved later asks for its picture in
+    /// a list of its own, and that one starts with what the first left (#36829 review). Two lists of one design each take
+    /// it down twice, by less than a second's design would, and a list asked for once it is all gone builds nothing.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_later_list_of_recent_designs_has_only_the_time_the_first_left() {
+        let keys = cold_recents("one-budget", 3);
+        let whole = std::time::Duration::from_secs(600);
+        let mut h = HomeState { cold: std::sync::Arc::new(ColdPictures::lasting(whole)), ..HomeState::default() };
+        let mut left = whole;
+        for key in &keys[..2] {
+            h.queued = vec![key.clone()];
+            start_jobs(&mut h);
+            let rx = h.rx.take().unwrap();
+            let asked = std::time::Instant::now();
+            assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(60)).expect("the card gets an answer").0, *key);
+            // the thread has accounted for the list once its channel is closed
+            assert!(rx.recv_timeout(std::time::Duration::from_secs(60)).is_err());
+            let now = h.cold.left();
+            assert!(now < left, "{key}: {now:?} left of {left:?}");
+            assert!(left - now <= asked.elapsed() + std::time::Duration::from_secs(5), "{key}: {:?} counted", left - now);
+            left = now;
+        }
+        // with a graphics adapter a design built for its card has its picture, without one its mark
+        let kept = |key: &String| [cache_path(key).unwrap(), no_picture_mark(key).unwrap()];
+        let built = |key: &String| kept(key).iter().any(|p| p.exists());
+        assert!(keys[..2].iter().all(built), "both lists were built");
+        h.cold.spend(left);
+        h.queued = keys[2..].to_vec();
+        start_jobs(&mut h);
+        assert!(answers(&mut h, &keys[2..])[0].1.is_none());
+        assert!(!built(&keys[2]), "nothing is built once the time is gone, so this one keeps its chance");
+        for key in &keys {
+            for path in kept(key) {
+                let _ = std::fs::remove_file(path);
+            }
+            std::fs::remove_file(key).unwrap();
+        }
+    }
+
+    /// A build may outlast the app's close: reading a file does not notice that it is stopped. So closing takes back the
+    /// mark of the design being built by itself, and none is written afterwards, while a design that had used the
+    /// time up keeps its own (#36829 review).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn closing_takes_back_the_mark_of_the_design_being_built_without_waiting_for_it() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-cold-marks-{}", std::process::id()));
+        let [cut_off, late] = ["cut-off.none", "late.none"].map(|n| dir.join(n));
+        let whole = std::time::Duration::from_secs(600);
+        let cold = ColdPictures::lasting(whole);
+        assert!(cold.start(Some(cut_off.clone())) && cut_off.exists());
+        cold.close();
+        assert!(!cut_off.exists(), "gone though the design is still being built");
+        cold.built(false);
+        assert!(!cold.start(Some(cut_off.clone())) && !cut_off.exists(), "none is written while closing");
+        let cold = ColdPictures::lasting(whole);
+        assert!(cold.start(Some(late.clone())));
+        cold.time_up();
+        cold.close();
+        cold.built(false);
+        assert!(late.exists(), "it had its time");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// Closing the app soon after its start says nothing about the design being built: it is not
     /// marked, so the next launch tries it again.
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn closing_before_the_time_is_up_leaves_the_recent_design_to_the_next_launch() {
         let keys = cold_recents("closing-early", 1);
-        let mut h = HomeState { queued: keys.clone(), ..HomeState::default() };
+        let cold = std::sync::Arc::new(ColdPictures::lasting(std::time::Duration::from_secs(600)));
+        let mut h = HomeState { queued: keys.clone(), cold, ..HomeState::default() };
         h.stop.hold_at(0);
-        start_jobs_within(&mut h, std::time::Duration::from_secs(600));
+        start_jobs(&mut h);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         while h.stop.features().1 == 0 && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(5));

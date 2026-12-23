@@ -721,6 +721,7 @@ impl App {
 
     /// The next start, after a lost device or into an update or a graphics restart, if one is due.
     fn start_next(&mut self) {
+        self.solve.stop_home_pictures();
         // A successor started below with design files would otherwise hand them back to this
         // closing window and end (#19340).
         single_instance::stop();
