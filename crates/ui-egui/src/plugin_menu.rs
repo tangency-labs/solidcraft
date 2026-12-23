@@ -1644,6 +1644,9 @@ struct HookState {
     submitted: Option<u64>,
     pending: Option<PendingHook>,
     note: bool,
+    /// Run was refused once because the hook failed, with a message: the next press runs with the
+    /// values shown. An answer resets it.
+    told: bool,
 }
 
 /// Untouched fields send their value from before the hook, so the hook sees the same inputs while
@@ -1677,6 +1680,7 @@ fn apply_hook_reply(dialog: &mut EntryDialog, generation: u64, update: solidcraf
     }
     let Some(fields) = &mut dialog.fields else { return false };
     hook.note = update.warning.is_some();
+    hook.told &= hook.note;
     hook.submitted = Some(generation);
     for (field, input) in fields.iter_mut() {
         field.hook = update.fields.get(&field.key).cloned();
@@ -1967,6 +1971,7 @@ fn open_entry_at(app: &mut SolveApp, p: usize, e: usize, source: Option<String>,
         submitted: None,
         pending: None,
         note: false,
+        told: false,
     });
     let no_preview = !entry.offers_preview();
     app.plugin_menu.dialogs.push(EntryDialog {
@@ -3054,6 +3059,16 @@ pub(crate) fn run_dialog(app: &mut SolveApp, id: u64) -> Result<(), String> {
     }
     if waits {
         return Ok(());
+    }
+    // Without the hook's answer the form still shows the values from before it. Say so instead of
+    // using them unseen; pressed again, they are the user's choice.
+    if let Some(dialog) = app.plugin_menu.dialogs.iter_mut().find(|d| d.id == id)
+        && let Some(hook) = dialog.hook.as_mut().filter(|hook| hook.note && !hook.told)
+    {
+        hook.told = true;
+        let message = tr!(app, "ui.plugin_hook_no_answer").to_owned();
+        app.set_status(message.clone(), true);
+        return Err(message);
     }
     // The picks are sent as they are now: picking stops while the entry runs.
     if picking(app) == Some(id)

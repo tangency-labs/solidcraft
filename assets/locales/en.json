@@ -8835,6 +8835,7 @@
   "ui.plugin_edit_revalidated": "The design changed. Review the fields, then press Apply again.",
   "ui.plugin_edit_unknown": "This plugin command is unavailable.",
   "ui.plugin_edit_unset": "Unset",
+  "ui.plugin_hook_no_answer": "The plugin did not send its own values. Check the values shown, then press the button again to use them.",
   "ui.plugin_hook_unavailable": "Plugin field update unavailable. Using the declared fields.",
   "ui.plugin_hook_waiting": "Updating plugin fields…",
   "ui.plugin_importer_remember": "Remember these options",

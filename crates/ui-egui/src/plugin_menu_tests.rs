@@ -1997,7 +1997,7 @@ fn export_save_callback_queues_for_the_dialogs_original_session() {
 
 /// Run pressed before the dialog hook has answered waits for it and sends the values it gives, not
 /// those the form opened with (a plugin's 5 mm depth became 1.5 mm, with no message). A hook that
-/// fails lets the form's own values run, and Cancel runs nothing.
+/// fails stops the run with a message, and pressed again it uses the values shown. Cancel runs nothing.
 #[test]
 fn run_waits_for_the_dialog_hooks_answer() {
     for (answer, width) in [(Some(true), Some(24.0)), (Some(false), Some(1.0)), (None, None)] {
@@ -2022,6 +2022,13 @@ fn run_waits_for_the_dialog_hooks_answer() {
         send.send(if answered { Ok(update) } else { Err("the hook failed".into()) }).unwrap();
         poll_hooks(&mut h.app, &h.ctx);
         run_settled(&mut h.app);
+        if !answered {
+            let dialog = h.app.plugin_menu.dialog().unwrap();
+            assert_eq!(dialog.error.as_deref(), Some(tr!(h.app, "ui.plugin_hook_no_answer")), "the form says why nothing ran");
+            assert!(!dialog.busy() && h.app.control_held.is_empty(), "the values from before the hook are not used unseen");
+            h.frames(2);
+            h.step(&json!({"click":{"handle":"plugin_dialog:run"}})).unwrap();
+        }
         let request = h.app.control_held.pop_back().expect("the run is sent once the hook has answered");
         assert_eq!(request.params["params"]["params"]["width"].as_f64(), width, "{}", request.params);
         let dialog = h.app.plugin_menu.dialog().unwrap();
