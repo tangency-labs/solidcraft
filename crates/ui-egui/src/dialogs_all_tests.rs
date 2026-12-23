@@ -2333,7 +2333,8 @@ fn sweep_fixture(placed: &str) -> Harness {
 }
 /// A sweep is saved, and sent by OK, in its component's coordinates; its Axis row is the world's.
 /// Edited again and again by another row only, it keeps its axis and point to the letter,
-/// expressions included, and its Axis row stands still. X or Z picked there is the world's.
+/// expressions included, and its Axis row stands still. X or Z picked there is the world's. The
+/// preview is given the axis OK is, and a new sweep's window sends the world's.
 #[test]
 fn edited_solid_sweep_in_a_placed_component_keeps_its_axis() {
     use crate::dialogs::SAVED_AXIS;
@@ -2344,6 +2345,18 @@ fn edited_solid_sweep_in_a_placed_component_keeps_its_axis() {
     };
     for placed in ["as modelled", "quarter turn", "nested", "second placement"] {
         let mut h = sweep_fixture(placed);
+        let mut new = representative(&h, "solid.solid_sweep");
+        let Kind::SolidSweep { motion, axis, .. } = &mut new.kind else { panic!("no solid sweep") };
+        (*motion, *axis) = (2, 0);
+        new.inputs[0].items = vec![Sel::Body { name: "Cutter".into() }];
+        let p = &apply_commands(&h.app, &new).unwrap()[0].1;
+        assert_eq!((p["axis"].clone(), p.get("origin")), (json!([1, 0, 0]), None), "{placed}: {p}");
+        let previewed = |h: &Harness, d: &Dialog, sent: &Value| {
+            let shown = &crate::dialogs::preview_commands(&h.app, d).unwrap()[0].1["params"];
+            for key in ["direction", "axis", "origin"] {
+                assert_eq!(shown.get(key), sent["params"].get(key), "{placed}: {key} in the preview");
+            }
+        };
         for (params, row) in [
             (json!({"motion": "slide", "direction": [1, 0, 0], "distance": 30}), 0),
             (json!({"motion": "slide", "direction": [-1, 0, 0], "distance": 30}), SAVED_AXIS),
@@ -2370,6 +2383,7 @@ fn edited_solid_sweep_in_a_placed_component_keeps_its_axis() {
                 *distance = format!("{} mm", 20 + turn);
                 *angle = format!("{} deg", 20 + turn);
                 let (command, sent) = apply_commands(&h.app, &d).unwrap().remove(0);
+                previewed(&h, &d, &sent);
                 if placed == "as modelled" && row == SAVED_AXIS {
                     let word = |v: &Value| v.as_str().map(str::to_string);
                     let (now, was) = (&sent["params"], &params);
@@ -2383,6 +2397,7 @@ fn edited_solid_sweep_in_a_placed_component_keeps_its_axis() {
             let Kind::SolidSweep { axis, .. } = &mut d.kind else { panic!("no solid sweep") };
             *axis = picked;
             let (command, sent) = apply_commands(&h.app, &d).unwrap().remove(0);
+            previewed(&h, &d, &sent);
             h.app.run(&command, sent).unwrap_or_else(|e| panic!("{placed}: {picked} picked for {params}: {e}"));
             let d = crate::dialogs::for_feature(&h.app, id, None).unwrap();
             assert!(
