@@ -425,7 +425,7 @@ pub fn outside_convex(boundary: &Loop2, corners: &[Vec2], margin: f64) -> Vec<Lo
     for (a, b) in corners.iter().zip(corners.iter().cycle().skip(1)) {
         let out = -(*b - *a).perp();
         let length = out.length();
-        if !(length > EPS) {
+        if length.is_nan() || length <= EPS {
             continue;
         }
         let at = *a + out * (margin / length);
