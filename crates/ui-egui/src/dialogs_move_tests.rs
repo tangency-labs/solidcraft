@@ -2010,8 +2010,10 @@ fn move_coordinates_browser_origins_preserve_orientation_and_prior_steps() {
     let placement = h.app.session.occurrence_placement(&[other]).unwrap().world;
     assert!(!joints::placement_moved(&picked_frame(&h.app, &d, &origin(other)).unwrap(), &placement));
     *d.primary().unwrap().2 = "12 mm".into();
-    switch_type(&h.app, &mut d, TRANSLATE);
+    // Translate keeps the editable offsets. Switching to Rotate completes the translation.
+    switch_type(&h.app, &mut d, ROTATE);
     switch_type(&h.app, &mut d, FREE);
+    assert!(chain(&d).is_some());
     for pick in [origin(part), occurrence(&[part]), body("Peg")] {
         let m = picked_frame(&h.app, &d, &pick).unwrap();
         assert!((apply_point(&m, Vec3::ZERO) - Vec3::X * 12.).len() < 1e-8);
