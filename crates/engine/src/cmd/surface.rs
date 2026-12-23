@@ -9516,7 +9516,8 @@ mod tests {
     /// is picked: the strip, or the half behind it under either foot. A ball of radius 0.5 touches
     /// the arch at β = asin(1/9) below its axis, so the arch keeps 30 (π + 2β) and each round is
     /// 3 (π/2 − β), as on the top in one face. (Taking only the faces under the nearer foot left
-    /// the other round ending at the split line, which was refused.)
+    /// the other round ending at the split line, which was refused.) A radius of 20 is refused for its
+    /// size from each pick, also under the farther foot, whose face the nearer foot doesn't meet.
     #[test]
     fn surface_fillet_brings_both_feet_of_an_arch_down_onto_a_split_top() {
         let pi = std::f64::consts::PI;
@@ -9531,6 +9532,10 @@ mod tests {
             assert!(!out["warning"].as_str().unwrap_or_default().contains("at one side only"), "{pick:?}: {out}");
             one_surface(&s, "Wall", 3, 30.0 * (pi + 2.0 * beta) + 6.0 * (pi / 2.0 - beta), &format!("picked at {pick:?}"));
             assert!((volume(&s, "Box") - 960.0).abs() < 1e-9, "the box is not changed");
+            run(&mut s, "edit.undo", json!({}));
+            let fillet = json!({"a": {"body": "Wall", "point": [0, 4, 6]}, "b": {"body": "Box", "point": pick}, "radius": 20, "extend": true});
+            let e = s.execute("surface.fillet", &fillet).unwrap_err().to_string();
+            assert!(e.contains("larger than the faces beside its edges allow"), "{pick:?}: {e}");
         }
     }
 
@@ -9666,6 +9671,29 @@ mod tests {
             let e = made(20.0).1.unwrap_err();
             assert!(e.contains("larger than the faces beside its edges allow, at the edge at (-4.330, 5.000, -2.500)"), "solid {solid}: {e}");
             assert!(e.contains("it builds at a radius of"), "solid {solid}: {e}");
+        }
+    }
+
+    /// The lopsided arch of [`floor_and_lopsided_arch`] over a box x −20…2, y 2…8 with its top z = 0
+    /// split at y = 5 (#36215). Its nearer end would come down at x = 3, beside the box, and can't be
+    /// extended together with the farther one, which comes down at x = −3 across both halves of the
+    /// top. That end is rounded over its whole width, whichever half is picked: a ball of radius 0.5
+    /// touches the arch at β = asin(7/9) below its axis, so the arch keeps 30 (23π/18 + β) and the
+    /// round is 3 (π/2 − β).
+    #[test]
+    fn surface_fillet_rounds_the_far_end_of_an_arch_across_a_split_top_beside_the_near_one() {
+        let pi = std::f64::consts::PI;
+        let beta = (7.0_f64 / 9.0).det_asin();
+        for y in [3.0, 6.5] {
+            let mut s = Session::default();
+            floor_and_lopsided_arch(&mut s, 0.0);
+            run(&mut s, "solid.box", json!({"length": 22, "width": 6, "height": 10, "corner": [-20, 2, -10], "body_name": "Box"}));
+            let split = json!({"body": "Box", "faces": [[0, 3, 0]], "plane": {"origin": [0, 5, 0], "normal": [0, 1, 0]}});
+            run(&mut s, "solid.split_face", split);
+            let fillet = json!({"a": {"body": "Wall", "point": [0, 5, 9]}, "b": {"body": "Box", "point": [0, y, 0]}, "radius": 0.5, "extend": true});
+            let out = run(&mut s, "surface.fillet", fillet);
+            assert!(!out["warning"].as_str().unwrap_or_default().contains("at one side only"), "picked at y = {y}: {out}");
+            one_surface(&s, "Wall", 2, 30.0 * (23.0 * pi / 18.0 + beta) + 3.0 * (pi / 2.0 - beta), &format!("picked at y = {y}"));
         }
     }
 

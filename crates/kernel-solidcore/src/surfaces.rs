@@ -1162,8 +1162,9 @@ pub fn faces_crossed_from(
     let mut grown = if extend { crate::surface_trim::extended_to_face(sheet, &picked)? } else { None };
     let mut further = None;
     // Which other sides of the sheet come down depends on the faces cut, and which faces are
-    // crossed on the sides that came down: no side is let go here, so each pass adds one and this
-    // ends. (A side that meets none of the faces found adds none; the trim lets it go.)
+    // crossed on the sides that came down: each pass adds a side and keeps those before, so this
+    // ends. (A side that meets none of the faces found adds none; the trim lets it go.) Only the
+    // first pass may let the nearest go, where it can't be grown together with the others.
     // What refuses a further side leaves the faces found before it, as the nearest side's stand alone.
     let mut found: Option<Vec<usize>> = None;
     let faces = loop {
@@ -1174,7 +1175,7 @@ pub fn faces_crossed_from(
         };
         let Some(g) = grown.as_ref().filter(|_| sides == ShortSides::Every) else { break faces };
         let taken = if faces.len() < 2 { picked.clone() } else { copied(solid, &faces)? };
-        let Some((on, first)) = crate::surface_trim::grown_on_for(sheet, g, &picked, &taken, at)? else { break faces };
+        let Some((on, first)) = crate::surface_trim::grown_on_for(sheet, g, &picked, &taken, at, further.is_none())? else { break faces };
         found = Some(faces);
         grown = Some(on);
         further = further.or(Some(FurtherSide { surface: "first", at: Some(first), left_short: None, nearest_let_go: false }));
@@ -6563,6 +6564,27 @@ mod tests {
         assert!((crate::measure(&near).unwrap().area - 96.0).abs() < 1e-9);
         let halves = split(&bx, Vec3::ZERO, across_x);
         assert!(faces_crossed_from(&halves, &arch, Vec3::new(-2.0, 1.0, 0.0), top, true, ShortSides::Every).unwrap().is_none());
+    }
+
+    /// An arch whose nearer end comes down beside the box, and can't be brought down together with
+    /// the farther one (#36215): radius 5 about z = 4, y −4…4, from −50° over the top to 150°, over a
+    /// box x −20…2 with its top z = 0 split at y = 0. The −50° end comes down at x = 3, the other at
+    /// x = −3, and one extension of both would wrap past a full turn. The farther end alone crosses
+    /// both halves of the top (22 × 8 = 176), and it is the side told, at (−5 cos 30°, 0, 6.5).
+    #[test]
+    fn faces_crossed_from_takes_the_faces_under_the_far_end_where_the_near_one_cant_come_down_too() {
+        let bx = box_solid(Vec3::new(-20.0, -4.0, -10.0), Vec3::new(2.0, 4.0, 0.0)).unwrap();
+        let across = crate::splitface::SplitTool::Plane(Plane::new(Vec3::ZERO, Vec3::X, Vec3::Z).unwrap());
+        let bx = crate::split_faces(&bx, &[nearest_face(&bx, Vec3::ZERO).unwrap()], &across).unwrap();
+        let arc = vec![Seg2::Arc { center: Vec2::new(0.0, 4.0), radius: 5.0, start: -50.0_f64.to_radians(), sweep: 200.0_f64.to_radians() }];
+        let arch = extrude_sheet(&Plane::new(Vec3::ZERO, Vec3::X, Vec3::Z).unwrap(), &[arc], -4.0, 4.0).unwrap();
+        for y in [-2.0, 2.0] {
+            let (pick, top) = (Vec3::new(0.0, y, 0.0), Vec3::new(0.0, -1.0, 9.0));
+            let (taken, further) = faces_crossed_from(&bx, &arch, pick, top, true, ShortSides::Every).unwrap().expect("both halves of the top");
+            assert_eq!(taken.face_count(), 2, "{y}");
+            assert!((crate::measure(&taken).unwrap().area - 176.0).abs() < 1e-9, "{y}");
+            assert!((further.unwrap().at.unwrap() - Vec3::new(-2.5 * 3.0_f64.sqrt(), 0.0, 6.5)).len() < 1e-9, "{y}");
+        }
     }
 
     /// The faces of a 10 mm box at `points`, each alone, sewn into one surface body.

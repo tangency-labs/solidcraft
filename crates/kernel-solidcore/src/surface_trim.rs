@@ -957,17 +957,25 @@ pub(crate) fn extended_to_face(x: &Body, face: &Body) -> Result<Option<Grown>> {
 /// `keep`, would grow it at ([`every_short_side`]): those facing a line `other` is cut along that
 /// `grown` doesn't reach; with the middle of the first of them. The sides `grown` grew at stay
 /// grown, also one that meets none of `other`: it may come down on a face of the solid not taken
-/// yet. `None` where there is no such side, and where `other` isn't cut by it,
-/// or a side can't be continued, so that the mutual trim leaves it short as well.
-pub(crate) fn grown_on_for(x: &Body, grown: &Grown, face: &Body, other: &Body, keep: Vec3) -> Result<Option<(Grown, Vec3)>> {
+/// yet. Only where they can't all be grown together, `grown` meets none of `other` and it `may_let_go`
+/// are the others grown without it, as the mutual trim grows them. `None` where there is no such
+/// side, and where `other` isn't cut by it, or a side can't be continued.
+pub(crate) fn grown_on_for(x: &Body, grown: &Grown, face: &Body, other: &Body, keep: Vec3, may_let_go: bool) -> Result<Option<(Grown, Vec3)>> {
     let read = || -> Result<Option<(Grown, Vec3)>> {
         let Meet::Cut(cut) = meet(other, &grown.body, on_one_surface(&grown.body), TrimKeep::Side(keep), "second")? else { return Ok(None) };
         let tool = SplitTool::Face { body: face, face: 0 };
         let target = Target { one: true, tool: &tool, sheet: face };
         let Some(found) = other_short_sides(x, grown, &target, other, &cut)? else { return Ok(None) };
+        let first = found.first;
         let at = found.at_with(grown);
-        let body = crate::extend_surface(x, &at, &natural(target.limit()))?;
-        Ok(Some((Grown { body, at }, found.first)))
+        match crate::extend_surface(x, &at, &natural(target.limit())) {
+            Ok(body) => Ok(Some((Grown { body, at }, first))),
+            Err(e) if halted(&e) || !may_let_go || found.nearest_meets(grown, other)? => Err(e),
+            Err(_) => {
+                let body = crate::extend_surface(x, &found.at, &natural(target.limit()))?;
+                Ok(Some((Grown { body, at: found.at }, first)))
+            }
+        }
     };
     match read() {
         Err(e) if !halted(&e) => Ok(None),
@@ -1031,7 +1039,7 @@ fn every_short_side(
     };
     let read = other_short_sides(x, grown, target, other, &cut).and_then(|found| match found {
         Some(found) => {
-            let nearest_meets = found.reached || ends_on(&grown.body, other)?;
+            let nearest_meets = found.nearest_meets(grown, other)?;
             Ok(Some((found, nearest_meets)))
         }
         None => Ok(None),
@@ -1093,6 +1101,11 @@ impl OtherSides<'_> {
     /// The edges to grow at with those `grown` grew at, those first.
     fn at_with(&self, grown: &Grown) -> Vec<Vec3> {
         grown.at.iter().chain(&self.at).copied().collect()
+    }
+
+    /// Whether the surface as first grown (`grown`) meets `other` anywhere.
+    fn nearest_meets(&self, grown: &Grown, other: &Body) -> Result<bool> {
+        Ok(self.reached || ends_on(&grown.body, other)?)
     }
 }
 

@@ -2047,15 +2047,18 @@ fn boundary_frames(
 pub(super) struct SeamSides {
     take: kernel::ShortSides,
     further: std::cell::RefCell<Vec<kernel::FurtherSide>>,
+    /// Whether any trim let the nearest side go, a try for the picked face alone included.
+    let_go: std::cell::Cell<bool>,
 }
 
 impl SeamSides {
     pub(super) fn new(take: kernel::ShortSides) -> Self {
-        Self { take, further: std::cell::RefCell::default() }
+        Self { take, further: std::cell::RefCell::default(), let_go: std::cell::Cell::default() }
     }
 
     /// Keeps what a trim made of the further sides, in place of an earlier try's.
     fn told(&self, further: Vec<kernel::FurtherSide>) {
+        self.let_go.set(self.let_go.get() || further.iter().any(|side| side.nearest_let_go));
         *self.further.borrow_mut() = further;
     }
 
@@ -2089,10 +2092,10 @@ impl SeamSides {
         if stopped(refused) || matches!(refused, DocError::Kernel(kernel::KernelError::Internal(_))) {
             return None;
         }
-        let further = self.further.borrow();
-        if further.iter().any(|side| side.nearest_let_go) {
+        if self.let_go.get() {
             return None;
         }
+        let further = self.further.borrow();
         let why = refused.to_string();
         let why = why.lines().next().unwrap_or_default().trim_start_matches("the operation failed: ").trim_end_matches(':');
         let short = |side: &kernel::FurtherSide| {

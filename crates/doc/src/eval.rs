@@ -36110,7 +36110,8 @@ fn eval_feature(
     // other is cut along. Whether the seams of them all can be blended is known only once they
     // are, so where that is refused the feature is evaluated with the side nearest the other
     // alone, as it was before it took them all, saying which it left short and why: what built
-    // then still builds, and what is refused is refused as it was (#36215). (The snapshot is
+    // then still builds, and what is refused is refused as it was (#36215). Where the nearest side
+    // comes down beside the other, it alone never built, and the refusal stands. (The snapshot is
     // shallow, as the one above.)
     let extending = matches!(&f.kind, FeatureKind::SurfaceFillet { extend: true, .. } | FeatureKind::SurfaceChamfer { extend: true, .. });
     let before_every_side = extending.then(|| (st.clone(), warning.clone()));
