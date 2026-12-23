@@ -1635,6 +1635,7 @@ pub fn plan_to_square_ends(
         return Ok(None);
     }
     let tolerance = (size * 1e-9).max(1e-9);
+    let zone = brep_zone_tol_3d(k, b, SmallTopoType::default()).max(tolerance);
     let mut wedges = Vec::new();
     let mut plans = Vec::new();
     let mut missed = false;
@@ -1648,7 +1649,12 @@ pub fn plan_to_square_ends(
         let Some(mut p) = one(&w, RunOutKind::Round, r, size, tolerance) else {
             return Ok(None);
         };
-        match ends_square(k, b, &w, p.reach, tolerance)? {
+        // faces so nearly level that the round leaves the edge where it is, to the zone tolerance
+        let depth = (p.face_point - (w.start + w.end) * 0.5).length();
+        if depth.is_nan() || depth <= zone || p.reach <= zone {
+            return Ok(None);
+        }
+        match ends_square(k, b, &w, p.reach, [tolerance, zone])? {
             Some(misses) => missed |= misses,
             None => return Ok(None),
         }
@@ -1672,7 +1678,9 @@ pub fn plan_to_square_ends(
 
 /// Whether every face at `w`'s ends but its own two is flat and square to it, to the tolerance
 /// over the blend's `reach`, and then whether at either end such faces miss a contact point,
-/// `reach` in from the edge along one of its faces. `None` where a face there is not so.
+/// `reach` in from the edge along one of its faces. `None` where a face there is not so, or where
+/// such a point lies off those faces by less than `zone`: the face's side then runs a hair from
+/// the round's, and the strip between them is too thin to hold.
 ///
 /// # Errors
 /// The kernel's errors from the topology walk.
@@ -1681,7 +1689,7 @@ fn ends_square(
     b: &mut Brep,
     w: &StraightWedge,
     reach: f64,
-    tolerance: f64,
+    [tolerance, zone]: [f64; 2],
 ) -> Result<Option<bool>> {
     let mut missed = false;
     for (v, at) in w.vertices.into_iter().zip([w.start, w.end]) {
@@ -1694,9 +1702,14 @@ fn ends_square(
             }
         }
         for into in w.into {
-            let mut held = false;
+            let (mut held, mut near) = (false, false);
             for &f in &ends {
-                held = held || point_on_face(k, b, f, at + into * reach, tolerance)?.is_some();
+                let contact = at + into * reach;
+                held = held || point_on_face(k, b, f, contact, tolerance)?.is_some();
+                near = near || point_on_face(k, b, f, contact, zone)?.is_some();
+            }
+            if near && !held {
+                return Ok(None);
             }
             missed |= !held;
         }

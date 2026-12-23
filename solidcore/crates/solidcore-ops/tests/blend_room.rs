@@ -3677,6 +3677,44 @@ fn a_round_ends_partly_under_a_slab_and_partly_on_the_top_beside_it() {
         }
         assert_eq!(faces(&b), faces(&first), "slab from {x}, r {r}");
     }
+    // corners of 60 and 120 degrees: the round takes `r t - (pi / 2 - half) r^2` per length, `t`
+    // the reach along each face
+    for (degrees, r) in [(60.0_f64, 1.0), (120.0, 3.0)] {
+        let half = degrees.to_radians() / 2.0;
+        let (sin, cos) = (det::sin(2.0 * half), det::cos(2.0 * half));
+        let corner = prism(&[(0.0, 0.0), (20.0, 0.0), (20.0 * cos, 20.0 * sin)], 10.0);
+        let b = union(
+            corner,
+            make_box([-20.0, -10.0, 10.0], [21.0, 40.0, 2.0]).unwrap(),
+        );
+        round(&b, &[[0.0, 0.0, 5.0]], r);
+        let taken = r * r / det::tan(half) - (PI / 2.0 - half) * r * r;
+        let want = 200.0 * sin * 10.0 + 21.0 * 40.0 * 2.0 - taken * 10.0;
+        let got = volume(&b);
+        assert!(
+            (got - want).abs() < 1e-6,
+            "{degrees} degrees: {got} vs {want}"
+        );
+    }
+    // a slab whose side lies a hair from where the round meets the block's face: the right solid
+    // or a refusal that leaves the body as it was, never another solid
+    for off in [-1e-4, -1e-7, 0.0, 1e-7, 1e-5, 1e-4] {
+        let b = union(block(), slab(13.5 + off));
+        let sharp = volume(&b);
+        let e = edge_at(&b, upright);
+        let made = blend(&b, Blend::Round, &[e], &[2.5], &[], Corners::Filled);
+        let taken = if made.is_ok() {
+            (1.0 - PI / 4.0) * 6.25 * 20.0
+        } else {
+            0.0
+        };
+        let got = volume(&b);
+        assert!(
+            (got - (sharp - taken)).abs() < 1e-6,
+            "off {off}: {got}, {made:?}"
+        );
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "off {off}");
+    }
     // a plate with an opening over the middle of a block: all four uprights end so
     let plate = less(
         make_box([-5.0, -5.0, 20.0], [50.0, 40.0, 2.0]).unwrap(),
