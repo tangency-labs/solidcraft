@@ -7,6 +7,7 @@
 //! `SM_API/SmApiFillets`.
 
 pub mod apex_cone;
+pub mod ball_filled;
 pub mod band_islands;
 pub mod band_room;
 pub mod blend_corner;
@@ -46,6 +47,7 @@ pub use solidcore_kernel::blend::hcr;
 pub mod identify_fillet;
 pub use solidcore_kernel::blend::ids;
 pub mod law_corners;
+pub mod paired_riser;
 pub mod past_opening;
 pub mod pinched_wall;
 pub mod rim_cone;
