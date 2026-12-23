@@ -297,6 +297,9 @@ pub struct OffsetExecutive {
     /// Not upstream (#36429, #37284): the tori and other revolved arcs that stay which a local
     /// operation carries on round their tubes ([`super::reach::carries_round`]).
     pub(super) carries_round: super::reach::Rounds,
+    /// Not upstream (#38089): whether a local operation's reach reads a face held as a net that is
+    /// a torus, or another revolved arc, as that ([`Self::read_tori`]).
+    reads_tori: bool,
     /// Not upstream: the original edges of a local operation that keep their geometry
     /// (their faces, and every face at their vertices, keep their surfaces), and their
     /// edge uses ([`Self::keep_unmoved_edges`]).
@@ -342,6 +345,9 @@ pub struct OffsetExecutive {
     /// inverted (its neighbours' offsets crossed over it; `TrimmedEdge`), which
     /// `resolve_crossing_loops` resolves when they have one loop.
     pub(super) inverted_faces: BTreeSet<FaceId>,
+    /// Not upstream (solidcraft#32440): `resolve_crossing_loops` rebuilt a face with a seam, so
+    /// the merged inset is checked for edges left unjoined (`merge::leaves_doubled_edge`).
+    pub(super) rebuilt_with_seam: bool,
     /// Genuine endpoints beyond a periodic chart seam, resolved before gap closure.
     pub(super) periodic_boundary_ends: Vec<super::periodic_boundary::BoundaryEnd>,
     /// Not in the fork (solidcore#3329): each wall carried on past a region of a face its
@@ -461,6 +467,7 @@ impl OffsetExecutive {
             covered_recesses: Vec::new(),
             moved_faces: Vec::new(),
             carries_round: super::reach::Rounds::default(),
+            reads_tori: false,
             kept_edges: BTreeSet::new(),
             kept_edgeuses: BTreeSet::new(),
             kept_faceuses: BTreeSet::new(),
@@ -473,6 +480,7 @@ impl OffsetExecutive {
             eliminated_bands: Vec::new(),
             band_opposites: BTreeMap::new(),
             inverted_faces: BTreeSet::new(),
+            rebuilt_with_seam: false,
             periodic_boundary_ends: Vec::new(),
             wall_extensions: Vec::new(),
             walls_cut_through: Vec::new(),
@@ -650,6 +658,12 @@ impl OffsetExecutive {
     pub fn find_carries_round(&mut self, kernel: &Kernel, original: &Brep) -> Result<()> {
         self.carries_round = super::reach::carries_round(kernel, original, &self.moved_faces)?;
         Ok(())
+    }
+
+    /// Not upstream (#38089): a local operation's reach reads a face held as a net that is a torus
+    /// to its rounding as that torus, not as the net.
+    pub fn read_tori(&mut self) {
+        self.reads_tori = true;
     }
 
     /// Not upstream (solidcraft#19904): in a local operation, the faces the move closes
@@ -1134,6 +1148,7 @@ impl OffsetExecutive {
                 self.tangency_tol_radians,
                 &mut self.edge_bounds,
                 &self.carries_round,
+                self.reads_tori,
             )?;
             for &e in found.iter().flat_map(|r| &r.crossing) {
                 self.crossing_edgeuses

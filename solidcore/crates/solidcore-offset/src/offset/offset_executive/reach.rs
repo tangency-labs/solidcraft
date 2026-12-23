@@ -58,7 +58,7 @@ use crate::nurbs::math::{CPoint, NOW, NOZ};
 use crate::nurbs::nurbs_crv::create_bez_segments;
 use crate::surface::extend::{round_the_axis, ExtendedSides, SideExtension};
 use crate::surface::implicit::{self, AnalyticSupport, Implicit};
-use crate::surface::recognise::{analytic_of, revolved_arc_of};
+use crate::surface::recognise::{analytic_of, proved_arc_of, revolved_arc_of};
 use crate::surface::side::BoxSide;
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::edgeuse::{p1 as eu, p3 as eu3};
@@ -511,10 +511,44 @@ fn arc_carried_on(k: &Kernel, base: &Surface, arc: &Implicit, margin: f64) -> Re
             at = now;
         }
     }
-    match arc_of(k, &grown, 0.1 * ARC_TOL)? {
-        Some(now) if same_arc(&now, arc) => Ok(grown),
-        _ => Ok(base.clone()),
+    Ok(if stays_on(k, &grown, arc)? {
+        grown
+    } else {
+        base.clone()
+    })
+}
+
+/// How many steps each way of a surface are held against its arc ([`stays_on`]).
+const ARC_STEPS: u32 = 12;
+
+/// Whether every point of a grid of `surface` lies on the revolved `arc` to a tenth of [`ARC_TOL`],
+/// and more by the rounding of an arc so flat that its radius is far larger. The points are held,
+/// not the centre and radius read off them, which so flat an arc does not give to that size.
+///
+/// # Errors
+///
+/// Those of the evaluations.
+fn stays_on(k: &Kernel, surface: &Surface, arc: &Implicit) -> Result<bool> {
+    let &Implicit::Torus { major, minor, .. } = arc else {
+        return Ok(false);
+    };
+    let tolerance = 0.1 * ARC_TOL + 16.0 * f64::EPSILON * (major.abs() + minor);
+    let mut carrier = surface;
+    while let SurfaceKind::OffsetSurface(o) = carrier.kind() {
+        carrier = o.base_surface();
     }
+    let domain = carrier.natural_uv_domain_with_nurb(k)?;
+    let part = |i: u32| f64::from(i) / f64::from(ARC_STEPS);
+    for i in 0..=ARC_STEPS {
+        for j in 0..=ARC_STEPS {
+            let at = carrier.evaluate_point(k, domain.evaluate(part(i), part(j)))?;
+            let off = arc.distance(at);
+            if off.is_nan() || off > tolerance {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
 }
 
 /// Which of the walls that stay a local operation carries on round their arcs
@@ -736,6 +770,48 @@ fn as_torus<'a>(k: &Kernel, base: &'a Surface) -> Result<Option<std::borrow::Cow
     Ok(Some(Cow::Borrowed(base)))
 }
 
+/// Whether a move of the faces `moved` (each with its new surface) out of `b` would make a wall
+/// beside it run on straight where it ought to go on curving: a face that stays, held as a net,
+/// that is neither a plane, a quadric nor proved a revolved arc ([`exact_class_reading`]), beside a face
+/// that does not move into the body as a plane. Moved in, such a wall only gets shorter.
+///
+/// # Errors
+///
+/// Those of the topology's queries, the classes and the outward normal.
+pub fn lengthens_a_net(k: &Kernel, b: &Brep, moved: &[(FaceId, &Surface)]) -> Result<bool> {
+    let tolerance = b.tolerance();
+    for &(face, new) in moved {
+        let inward = match (
+            AnalyticSupport::of(new).map(|s| s.implicit()),
+            crate::offset::offset_faces::outward_normal(k, b, face)?,
+        ) {
+            (Some(Implicit::Plane { origin, normal }), Some((at, out))) => {
+                let across = normal.dot(out);
+                across != 0.0 && (origin - at).dot(normal) / across <= 0.0
+            }
+            _ => false,
+        };
+        if inward {
+            continue;
+        }
+        for e in crate::topology::face::p4::edges(b, face, None, false, None)? {
+            for beside in edge::faces(b, e, None)? {
+                if moved.iter().any(|(f, _)| *f == beside) {
+                    continue;
+                }
+                let Some(surface) = crate::topology::face::p2::surface(b, beside)? else {
+                    continue;
+                };
+                match exact_class_reading(k, surface, tolerance, true)? {
+                    Some(Exact::Plane(_) | Exact::Quadric(_) | Exact::Torus(_)) => {}
+                    Some(Exact::Net(_)) | None => return Ok(true),
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// A lower bound of the distance from each extended side of `base`'s B-spline to the same
 /// side of `extended`, over the side's stations on `base`'s box: `None` where `base` is no
 /// B-spline or the offset of one, a side's two rows differ in weights, or the bound is not positive. Each row is a
@@ -887,6 +963,35 @@ enum Exact {
 /// on its form is [`Exact::Torus`]. Returns `None` when neither the label nor the net
 /// supplies an exact form.
 fn exact_class(k: &Kernel, surface: &Surface, tolerance: f64) -> Result<Option<Exact>> {
+    exact_class_reading(k, surface, tolerance, false)
+}
+
+/// [`exact_class`]; with `tori`, a net proved to be a torus to its rounding ([`analytic_of`],
+/// exact) is that torus and not a net (#38089). A torus's wall an earlier move carried on round
+/// its tube is held as such a net, one that runs on past the wall's edges, so they lie along its
+/// inner knots, where a meeting on a net is not bounded.
+///
+/// # Errors
+///
+/// Those of the net and the recognition.
+fn exact_class_reading(
+    k: &Kernel,
+    surface: &Surface,
+    tolerance: f64,
+    tori: bool,
+) -> Result<Option<Exact>> {
+    if tori && AnalyticSupport::of(surface).is_none() {
+        if let Some(found) = analytic_of(k, surface, 0.0)? {
+            if found.exact && matches!(found.implicit, Implicit::Torus { .. }) {
+                return Ok(Some(Exact::Torus(found.implicit)));
+            }
+        }
+        // an arc whose centre is past the axis too, its `major` negative: the meeting is
+        // certified on its tube's own circle, or on the equation, which holds `major` squared
+        if let Some(arc) = proved_arc_of(k, surface)? {
+            return Ok(Some(Exact::Torus(arc)));
+        }
+    }
     let Some(support) = AnalyticSupport::of(surface) else {
         return Ok(net::Net::of(k, surface, tolerance)?.map(|n| Exact::Net(std::rc::Rc::new(n))));
     };
@@ -3362,6 +3467,56 @@ fn quadric_net_piece(
     })
 }
 
+/// The certified upper bound of the reach over a piece of an edge that two nets join along,
+/// each running on into the other (`rows`, [`net::joined_rows`]): their new surfaces hold one
+/// row, the new edge, so every point `p(t)` of the piece is within
+/// `|row − p(t_m)| + |p(t) − p(t_m)|` of it, the second term by the mean-value form. The first
+/// term alone steers the halving. `None` where the nets share no row at the piece's middle:
+/// one of them moved without the other, or they meet at an angle. `rows` carries the rows
+/// from piece to piece, so they are proved one curve once.
+///
+/// # Errors
+///
+/// A cancel.
+fn joined_nets_piece(
+    k: &Kernel,
+    over: (Dv, Dv),
+    mid: (Dv, Dv),
+    dt: Ivl,
+    (a, b): (&net::Net, &net::Net),
+    rows: &std::cell::Cell<Option<[usize; 2]>>,
+    tolerance: f64,
+) -> Result<Option<PieceBound>> {
+    let (p, at_middle) = (over.0, mid.0);
+    let at = Vec3::new(
+        at_middle.x.v.mid(),
+        at_middle.y.v.mid(),
+        at_middle.z.v.mid(),
+    );
+    let joined = if let Some(joined) = rows.get() {
+        joined
+    } else {
+        let Some(joined) = net::joined_rows(k, a, b, at, tolerance)? else {
+            return Ok(None);
+        };
+        rows.set(Some(joined));
+        joined
+    };
+    let Some(distance) = net::joined_row_distance(a, b, joined, at)? else {
+        return Ok(Some(PieceBound::Unknown));
+    };
+    let along = net::length_bound([
+        at_middle.x.v - Ivl::from(at.x) + p.x.d * dt,
+        at_middle.y.v - Ivl::from(at.y) + p.y.d * dt,
+        at_middle.z.v - Ivl::from(at.z) + p.z.d * dt,
+    ]);
+    Ok(Some(PieceBound::Value {
+        upper: round_up(distance + along),
+        lower: distance,
+        crosses: false,
+    }))
+}
+
 /// A piece's point and tangent with their rates, as the net certificates take them.
 fn moving_of((p, t): (Dv, Dv)) -> net::Moving {
     net::Moving {
@@ -4779,6 +4934,13 @@ fn kept_straight_edge_corner(
 /// are one surface or parallel (a thread's root cylinder in half-turn pieces) meet a net
 /// in no one point, and the edges' meetings stand.
 ///
+/// Two offset nets that run on into each other across an edge (a helical wall stored in
+/// half-turn pieces) store no row in common, and are tangent along it: where the normal
+/// sections prove nothing, both hold the row they are proved to join along, so where both
+/// moved alike the new edge is that row ([`net::joined_rows`], [`joined_nets_piece`]), and at
+/// the edge's end a quadric meets them where the row, continued, crosses it
+/// ([`net::quadric_and_joined_nets_meet`]).
+///
 /// A quadric and a net: the edge's normal section, the plane through `p` across the edge's
 /// tangent, meets both at a point proved by Krawczyk's operator for every section of a piece
 /// of the edge's parameters, on the quadric's own nappe and on the net as built
@@ -4836,6 +4998,7 @@ pub fn local_extension_reach(
         tangency_tol_radians,
         bounds,
         &Rounds::ALL,
+        false,
     )
 }
 
@@ -4843,7 +5006,8 @@ pub fn local_extension_reach(
 /// neighbours: a band the move closes, `set_eliminated_bands`): across an edge onto such a
 /// band, the surface met is the band's other neighbour's, which the face's new surface meets
 /// directly once the band is gone (solidcraft#19904). `round`: the tori and other revolved arcs
-/// the operation carries on round their tubes ([`carries_round`]).
+/// the operation carries on round their tubes ([`carries_round`]). `tori`: whether a face held as
+/// a net that is a torus, or another revolved arc, is read as that ([`exact_class_reading`]).
 ///
 /// # Errors
 ///
@@ -4859,6 +5023,7 @@ pub fn local_extension_reach_across(
     tangency_tol_radians: f64,
     bounds: &mut EdgeBounds,
     round: &Rounds,
+    tori: bool,
 ) -> Result<Option<LocalReach>> {
     let tangent_sine = det::sin(tangency_tol_radians.abs().min(crate::math::PI / 2.0));
     let tolerance = b.tolerance();
@@ -4888,12 +5053,19 @@ pub fn local_extension_reach_across(
             .chain(kept)
             .find(|(f, _)| *f == face)
             .map(|(_, s)| *s);
-        let c = match given {
-            Some(s) => exact_class(k, s, tolerance)?,
-            None => match crate::topology::face::p2::surface(b, face)? {
-                Some(s) => exact_class(k, s, tolerance)?,
-                None => None,
+        let surface = match given {
+            Some(s) => Some(s),
+            None => crate::topology::face::p2::surface(b, face)?,
+        };
+        let c = match surface {
+            Some(s) => match exact_class_reading(k, s, tolerance, tori)? {
+                // (solidcraft#11377) a swept wall the move keeps, a spring's flank beside
+                // a moved wall: the executive extends its net
+                None if !is_moved(Some(face)) => net::Net::of_kept_sweep(k, s, tolerance)?
+                    .map(|n| Exact::Net(std::rc::Rc::new(n))),
+                found => found,
             },
+            None => None,
         };
         classes.push((face, c.clone()));
         c.ok_or_else(uncertified)
@@ -5255,13 +5427,24 @@ pub fn local_extension_reach_across(
                     // own certified net): the meeting is bounded in the normal sections,
                     // along the row they share where they are tangent, in the pair's id order
                     let guess = std::cell::Cell::new(None);
+                    let rows = std::cell::Cell::new(None);
                     let (first, second) = if own_face <= other_face {
                         (a, c)
                     } else {
                         (c, a)
                     };
                     let piece = |over: (Dv, Dv), mid: (Dv, Dv), dt: Ivl| {
-                        net_pair_piece(over, mid, dt, first, second, &guess)
+                        let found = net_pair_piece(over, mid, dt, first, second, &guess)?;
+                        // offset nets share no stored row (a helical wall in half-turn
+                        // pieces, every piece moved): the row they are proved to join along
+                        if !(matches!(found, PieceBound::Unknown)
+                            && (first.is_offset() || second.is_offset()))
+                        {
+                            return Ok(found);
+                        }
+                        let nets = (&**first, &**second);
+                        let joined = joined_nets_piece(k, over, mid, dt, nets, &rows, tolerance)?;
+                        Ok(joined.unwrap_or(found))
                     };
                     let pair =
                         EdgeQuantity::Meeting(own_face.min(other_face), own_face.max(other_face));
@@ -5625,7 +5808,7 @@ fn two_parallel(quadrics: &[Implicit], tolerance: f64, p: Vec3) -> Option<Vec<Ho
 
 /// Whether `e` is the reach's refusal without a reason of its own
 /// ([`OffsetFailure::ReachUncertified`]).
-fn reach_uncertified(e: &SolidError) -> bool {
+pub fn reach_uncertified(e: &SolidError) -> bool {
     matches!(
         e.offset_failure(),
         Some(OffsetFailure::ReachUncertified { .. })
@@ -5933,7 +6116,8 @@ struct Corner {
 /// The reach and the move at a vertex of the face ([`local_extension_reach`]): where a face
 /// there moves, every face there must be of a class (`class_of`), and the meetings of the
 /// face's surface with every two others (three planes; two planes and a quadric or a net; a
-/// plane, a quadric and a net; a plane and two nets; two quadrics and a net, nowhere for
+/// plane, a quadric and a net; a plane and two nets; a quadric and two nets that share a
+/// boundary row; two quadrics and a net, nowhere for
 /// one or parallel quadrics; a plane and two quadrics, on a kept
 /// straight edge where present and its third's new surface a plane, nowhere for parallel
 /// quadrics, on the radical plane of two
@@ -6202,6 +6386,14 @@ fn corner(
                         }
                         nearest
                     };
+                    Some(meeting.ok_or_else(refuse)?)
+                }
+                // a quadric and two nets that run on into each other (solidcraft#11377: a
+                // spring's helical walls, stored in half-turn pieces, at the seam between two
+                // of them): where the row the nets share crosses the quadric; nets that share
+                // no row at the vertex stay refused
+                (&[], [q], [m, n]) => {
+                    let meeting = net::quadric_and_joined_nets_meet(m, n, q, p, at.tolerance)?;
                     Some(meeting.ok_or_else(refuse)?)
                 }
                 // two quadrics and a net: where the net crosses the quadrics' meeting; one

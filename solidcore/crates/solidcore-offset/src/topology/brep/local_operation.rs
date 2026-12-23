@@ -86,6 +86,7 @@ use crate::nurbs::knots::Side;
 use crate::nurbs::math::{CPoint, NOW};
 use crate::offset::offset_executive::p1::{EliminatedBand, OffsetExecutive, OffsetOperation};
 use crate::offset::offset_executive::p2::OffsetNotifications;
+use crate::offset::offset_executive::reach::{lengthens_a_net, reach_uncertified};
 use crate::query::brep::{calculate_bounding_box, BoundingBoxOptions};
 use crate::surface::implicit::{self, AnalyticSupport};
 use crate::surface::plane::Plane;
@@ -1595,6 +1596,7 @@ pub(crate) fn local_operation_for_thread(
     // before, and its result or refusal is the one given.
     let blunt_end = Cell::new(false);
     let before = surfaces.clone();
+    let last = surfaces.clone();
     let first = attempted(
         k,
         b,
@@ -1652,6 +1654,24 @@ pub(crate) fn local_operation_for_thread(
             Ok(None) | Err(_) => {}
         }
     }
+    // (not upstream, tangency-labs/solidcraft#38089) a torus's wall that an earlier move carried on
+    // round its tube is held as a net, whose reach on a part turn is not always certified: refused
+    // every other way, it is read as the torus it is.
+    if reach_uncertified(&refused) {
+        match attempted(
+            k,
+            b,
+            faces,
+            last,
+            notifications,
+            Attempt::NetsReadAsTori,
+            rounded_seam_joined,
+        ) {
+            Ok(Some(())) => return Ok(()),
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Ok(None) | Err(_) => {}
+        }
+    }
     Err(refused)
 }
 
@@ -1671,6 +1691,10 @@ enum Attempt<'a> {
     /// As given, a cone's or cylinder's trims taken off their seam by up to the seam edge's
     /// tolerance ([`seams_kept`]).
     TrimsOffTheirSeam,
+    /// As given, the reach of a face held as a net that is a torus read off that torus
+    /// ([`OffsetExecutive::read_tori`]); not tried where the move makes another net longer
+    /// ([`lengthens_a_net`]).
+    NetsReadAsTori,
 }
 
 /// One `attempt` of [`local_operation`]. (not upstream) A refusal or a failure leaves `b` as it
@@ -1757,7 +1781,7 @@ fn away_from_axis(
 
 /// [`local_operation`] on the copy of `b` it edits. [`Attempt::SeamsTurnedClear`] turns
 /// periodic cone, cylinder and torus seams clear first and returns `Ok(None)` without running
-/// the executive if no seam was turned.
+/// the executive if no seam was turned, [`Attempt::NetsReadAsTori`] where it is not tried.
 fn local_operation_on(
     k: &mut Kernel,
     b: &mut Brep,
@@ -2008,8 +2032,23 @@ fn local_operation_on(
         })?;
         executive.set_thread_reach(reach, rounded_seam_joined);
     }
+    // (another wall may still run on straight, which the refusals before kept out)
+    if attempt == Attempt::NetsReadAsTori {
+        let moves: Vec<(FaceId, &Surface)> = all_faces
+            .iter()
+            .copied()
+            .zip(&new_list)
+            .filter(|(face, _)| moved.contains(face))
+            .collect();
+        if lengthens_a_net(k, b, &moves)? {
+            return Ok(None);
+        }
+    }
     executive.set_local_surfaces(&all_faces, new_list, &moved);
     executive.find_carries_round(k, b)?;
+    if attempt == Attempt::NetsReadAsTori {
+        executive.read_tori();
+    }
     executive.set_eliminated_bands(&bands);
     if matches!(attempt, Attempt::BluntEndsExact(_)) {
         executive.set_exact_blunt_ends();

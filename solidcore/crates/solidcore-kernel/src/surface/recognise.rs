@@ -34,6 +34,7 @@
 //! | [`analytic_of`]      | (none)   |
 //! | [`analytic_of_form`] | (none)   |
 //! | [`revolved_arc_of`]  | (none)   |
+//! | [`proved_arc_of`]    | (none)   |
 //! | [`Recognised`]       | (none)   |
 //!
 //! Deviations: none (no upstream counterpart). No recursion.
@@ -45,7 +46,7 @@ use crate::math::{Point2, Vec3};
 use crate::nurbs::b_spline_surface::{BSplineSurface, SurfParamType};
 use crate::nurbs::knots::Side;
 use crate::surface::implicit::{lies_on, plane_of_net, AnalyticSupport, Implicit, SupportKind};
-use crate::surface::surface::Surface;
+use crate::surface::surface::{Surface, SurfaceKind};
 
 /// A recognised analytic surface.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -217,6 +218,80 @@ pub fn revolved_arc_of(k: &Kernel, s: &Surface, tol: f64) -> Result<Option<Impli
         return Ok(None);
     };
     Ok(within(&form, &arc, tol)?.then_some(arc))
+}
+
+/// [`revolved_arc_of`]'s arc where every patch of the form is proved to lie on it ([`lies_on`]),
+/// not only the samples; `major` signed as there. Its numbers are the fitted ones, or where those
+/// are not close enough, the axis read off the form's control circles and the circle through three
+/// points of the whole arc, so a first patch that is a sliver of the wall does not decide them.
+///
+/// # Errors
+///
+/// Those of [`revolved_arc_of`] and of [`lies_on`]; for the axis only a cancellation.
+pub fn proved_arc_of(k: &Kernel, s: &Surface) -> Result<Option<Implicit>> {
+    let Some(fitted) = revolved_arc_of(k, s, 0.0)? else {
+        return Ok(None);
+    };
+    let Some(form) = crate::blend::fillet_section::station::as_b_spline(k, s)? else {
+        return Ok(None);
+    };
+    if lies_on(&form, &fitted)? {
+        return Ok(Some(fitted));
+    }
+    let turned = match AnalyticSupport::derive_revolution(k, &form) {
+        Err(e) if e.is_cancelled() => return Err(e),
+        found => found.ok(),
+    };
+    let Some(SurfaceKind::SurfOfRevolution(turned)) = turned.as_ref().map(Surface::kind) else {
+        return Ok(None);
+    };
+    let (origin, Ok(axis)) = (
+        turned.position().origin(),
+        turned.position().z_axis().unitize(),
+    ) else {
+        return Ok(None);
+    };
+    let domain = form.natural_uv_domain();
+    for along_u in [true, false] {
+        let mut meridian = [(0.0, 0.0); 3];
+        for (at, t) in meridian.iter_mut().zip([0.0, 0.5, 1.0]) {
+            let uv = if along_u {
+                domain.evaluate(t, 0.5)
+            } else {
+                domain.evaluate(0.5, t)
+            };
+            let d = form.evaluate_point(uv)? - origin;
+            let h = d.dot(axis);
+            *at = (h, (d - axis * h).length());
+        }
+        let Some((h, major, minor)) = circle_through(meridian) else {
+            continue;
+        };
+        let arc = Implicit::Torus {
+            centre: origin + axis * h,
+            axis,
+            major,
+            minor,
+        };
+        if lies_on(&form, &arc)? {
+            return Ok(Some(arc));
+        }
+    }
+    Ok(None)
+}
+
+/// The centre and radius of the circle through three points of a plane; `None` where they are on a
+/// line.
+fn circle_through(points: [(f64, f64); 3]) -> Option<(f64, f64, f64)> {
+    let [a, b, c] = points;
+    // from the middle point, so the squares are of the arc's own size
+    let (p, q) = ((a.0 - b.0, a.1 - b.1), (c.0 - b.0, c.1 - b.1));
+    let twice = 2.0 * (p.0 * q.1 - p.1 * q.0);
+    let (pp, qq) = (p.0 * p.0 + p.1 * p.1, q.0 * q.0 + q.1 * q.1);
+    let x = (q.1 * pp - p.1 * qq) / twice;
+    let y = (p.0 * qq - q.0 * pp) / twice;
+    let radius = (x * x + y * y).sqrt();
+    (radius.is_finite() && radius > 0.0).then_some((b.0 + x, b.1 + y, radius))
 }
 
 /// Whether every point of a grid of at least four samples per control point (and [`GRID`])
