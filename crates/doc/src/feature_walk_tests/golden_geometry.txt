@@ -8,11 +8,15 @@ frame_end_plate_mating
 frame_member_turn
 form
   moves: definition.placement.axes[0][0], definition.placement.axes[0][1], definition.placement.axes[1][1], definition.placement.axes[1][2], definition.placement.axes[2][0], definition.placement.axes[2][2], definition.placement.origin[0], definition.placement.origin[1], definition.placement.origin[2]
+surface_tspline
+  moves: definition.placement.axes[0][0], definition.placement.axes[0][1], definition.placement.axes[1][1], definition.placement.axes[1][2], definition.placement.axes[2][0], definition.placement.axes[2][2], definition.placement.origin[0], definition.placement.origin[1], definition.placement.origin[2]
 dogbone
   moves: along[0], along[2], edges[0][0], edges[0][1], edges[0][2], faces[0][0], faces[0][1], faces[0][2]
   face points: [0, 0, 0]
 frame_gusset
   moves: supports[0].plane.axis_dir[0], supports[0].plane.axis_dir[1], supports[0].plane.axis_origin[0], supports[0].plane.axis_origin[1], supports[0].plane.axis_origin[2], supports[1].plane.axis_dir[0], supports[1].plane.axis_dir[1], supports[1].plane.axis_origin[0], supports[1].plane.axis_origin[1], supports[1].plane.axis_origin[2]
+frame_joint_plate
+  moves: joints[0].plane.axis_dir[0], joints[0].plane.axis_dir[1], joints[0].plane.axis_origin[0], joints[0].plane.axis_origin[1], joints[0].plane.axis_origin[2]
 body_transfer
 sketch
   moves: plane.axis_dir[0], plane.axis_dir[1], plane.axis_origin[0], plane.axis_origin[1], plane.axis_origin[2]
@@ -119,6 +123,9 @@ dome
 draft
   moves: faces[0][0], faces[0][1], faces[0][2], neutral.axis_dir[0], neutral.axis_dir[1], neutral.axis_origin[0], neutral.axis_origin[1], neutral.axis_origin[2], pull[0], pull[2]
   face points: [0, 0, 0]
+parting_draft
+  moves: exclude[0][0], exclude[0][1], exclude[0][2], normal[0], normal[2], plane.axis_dir[0], plane.axis_dir[1], plane.axis_origin[0], plane.axis_origin[1], plane.axis_origin[2]
+  face points: [0, 0, 0]
 construction_plane
   moves: plane.axis_dir[0], plane.axis_dir[1], plane.axis_origin[0], plane.axis_origin[1], plane.axis_origin[2]
 construction_plane_square_to_line
@@ -152,6 +159,9 @@ delete_face
 bounding_solid
 pipe
 cable_body
+solid_sweep
+  moves: axis[0], axis[1], axis[2], origin[0], origin[1], origin[2]
+  placement: solid_sweep.x, solid_sweep.y, solid_sweep.z
 frame_member
   moves: pairs[0].b.at[0], pairs[0].b.at[1], pairs[0].b.at[2]
 frame_member_sketch
@@ -273,6 +283,11 @@ surface_fair
   face points: [0, 0, 0]
 surface_rebuild
   moves: faces[0][0], faces[0][1], faces[0][2]
+  face points: [0, 0, 0]
+surface_from_net
+  moves: net.control_points[0][0][0], net.control_points[0][0][1], net.control_points[0][0][2], net.control_points[0][1][0], net.control_points[0][1][1], net.control_points[0][1][2], net.control_points[1][0][0], net.control_points[1][0][1], net.control_points[1][0][2], net.control_points[1][1][0], net.control_points[1][1][1], net.control_points[1][1][2]
+edit_face
+  moves: face[0], face[1], face[2], field.vectors[2][0], field.vectors[2][2], field.vectors[3][0], field.vectors[3][2]
   face points: [0, 0, 0]
 surface_morph
   moves: base_face[0], base_face[1], base_face[2], control_face[0], control_face[1], control_face[2], faces[0][0], faces[0][1], faces[0][2], projection.dir[0], projection.dir[1]

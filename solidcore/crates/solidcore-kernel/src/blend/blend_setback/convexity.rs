@@ -669,7 +669,7 @@ pub(super) fn sector_pieces(
     if kp >= 0.0 {
         theta.push(kp);
     }
-    theta.sort_by(|a, b| a.partial_cmp(b).unwrap_or(core::cmp::Ordering::Equal));
+    theta.sort_by(f64::total_cmp);
     theta.push(el(&theta, 0)? + PI);
     let (mut big_p, mut big_q) = (0, 0);
     for t in q0p {

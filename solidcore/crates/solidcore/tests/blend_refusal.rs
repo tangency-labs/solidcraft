@@ -27,7 +27,7 @@
 
 use solidcore::blend::blend_refusal::{
     chain_continuation, round_too_small, tangent_chain, BlendRefusal, NotBlendable,
-    SetbackTooLongWhy, SetbackTooShortWhy,
+    SetbackTooLongWhy, SetbackTooShortWhy, SetbackUncertifiedWhy,
 };
 use solidcore::blend::fillet_executive::api::fillet_edges;
 use solidcore::blend::fillet_executive::session::FilletSession;
@@ -221,6 +221,64 @@ fn a_box_edge_is_its_own_chain() {
         tangent_chain(&k, &mut b, &[e], 0.5_f64.to_radians()).unwrap(),
         vec![e]
     );
+}
+
+/// A circular rim split into a thousand exact arcs is one tangent chain. The chain grouping
+/// labels every rim edge alike, and a seed expands in the topology's edge order: the previous
+/// arc at the start vertex, then the next arc at the end vertex, outwards from both sides.
+#[test]
+fn a_thousand_edge_rim_preserves_chain_labels_and_order() {
+    const EDGES: usize = 1_000;
+    const HEIGHT: f64 = 2.0;
+    let mut k = kernel(|_| {});
+    let curves: Vec<_> = (0..EDGES)
+        .map(|i| {
+            let a = 2.0 * PI * i as f64 / EDGES as f64;
+            let b = 2.0 * PI * (i + 1) as f64 / EDGES as f64;
+            arc((0.0, 0.0), 25.0, a, b)
+        })
+        .collect();
+    let refs: Vec<Option<&Curve>> = curves.iter().map(Some).collect();
+    let mut b = create_linear_sweep(&mut k, &refs, Vec3::new(0.0, 0.0, 1.0), HEIGHT, true).unwrap();
+    let mut rim: Vec<EdgeId> = solidcore::topology::brep::p1::edges(&b, None)
+        .unwrap()
+        .into_iter()
+        .filter(|&e| end_heights(&b, e) == [HEIGHT, HEIGHT])
+        .collect();
+    assert_eq!(
+        rim.len(),
+        EDGES,
+        "the cap must have one edge per profile arc"
+    );
+    rim.sort_by_key(|&e| {
+        let at = b
+            .vertex(edge::start_vertex(&b, e).unwrap().unwrap())
+            .unwrap()
+            .point;
+        let angle = det::atan2(at.y, at.x).rem_euclid(2.0 * PI);
+        (angle * 1_000_000_000.0).round() as u64
+    });
+    let tangency = 0.5_f64.to_radians();
+    let labels = solidcore::blend::blend_refusal::chains_among(&k, &mut b, &rim, tangency).unwrap();
+    assert_eq!(labels, vec![0; EDGES]);
+
+    let chain = tangent_chain(&k, &mut b, std::slice::from_ref(&rim[0]), tangency).unwrap();
+    let mut expected = vec![rim[0]];
+    let neighbours = |e: EdgeId| {
+        let i = rim.iter().position(|&candidate| candidate == e).unwrap();
+        [rim[(i + EDGES - 1) % EDGES], rim[(i + 1) % EDGES]]
+    };
+    let mut next = 0;
+    let mut seen = std::collections::HashSet::from([rim[0]]);
+    while let Some(&e) = expected.get(next) {
+        next += 1;
+        for f in neighbours(e) {
+            if seen.insert(f) {
+                expected.push(f);
+            }
+        }
+    }
+    assert_eq!(chain, expected);
 }
 
 /// The seam where the corner's cylinder runs into the tab's flat side has no blend: its faces
@@ -522,6 +580,90 @@ fn a_setback_asked_that_does_not_fit_or_stops_short_is_refused() {
         "{err:?}"
     );
     run(8.0).0.unwrap();
+}
+
+/// The top corner of a `size` box, its three edges rounded at `radii` (along x, y and z) and,
+/// where `asked`, set back that far: the filleting's result, the setback it names and the
+/// corner's vertex.
+fn box_corner_rounded(
+    size: [f64; 3],
+    radii: [f64; 3],
+    asked: Option<f64>,
+) -> (Result<(), SolidError>, f64, VertexId) {
+    let [x, y, z] = size;
+    let mut k = kernel(|_| {});
+    let mut b = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), x, y, z).unwrap();
+    let edges: Vec<EdgeId> = [[0.5 * x, y, z], [x, 0.5 * y, z], [x, y, 0.5 * z]]
+        .iter()
+        .map(|&p| pick(&k, &b, p))
+        .collect();
+    let corner = Point3::new(x, y, z);
+    let v = b
+        .vertices()
+        .ids()
+        .find(|&v| b.vertex(v).unwrap().point.distance(corner) < 1e-9)
+        .unwrap();
+    let xs = vec![FilletSurfaceGeneratorType::Circular; 3];
+    let mut s = FilletSession::new(&mut k, &mut b).unwrap();
+    s.prepare_per_edge_constant_radius(&mut k, &edges, &radii, &xs, 1, 1.0)
+        .unwrap();
+    if let Some(asked) = asked {
+        s.set_set_back_fill(v, asked, 0.0, false);
+    }
+    s.create_corners(&k, None).unwrap();
+    let result = s.do_filleting(&mut k, None);
+    (result, s.fit_setback(), v)
+}
+
+/// Rounds of 2, 3 and 4 at a box corner: the rule's setbacks, max(1.5 r, crossing + r / 4),
+/// are 4.5, 4.75 and 6, and their fill is convex only from 1.056 times them (`certified_scale`'s
+/// own test, which also holds them there and finds no scale). The box's edges are 5, 5.5 and 7
+/// long, so less the quarter radius kept free they are exactly the rule's setbacks: each fits
+/// and none can grow. No setback is certified: refused at the corner's vertex, naming none.
+#[test]
+fn a_box_corner_with_no_room_for_a_convex_fill_is_refused_at_its_vertex() {
+    let (result, fit, v) = box_corner_rounded([5.0, 5.5, 7.0], [2.0, 3.0, 4.0], None);
+    let err = result.unwrap_err();
+    assert_eq!(err.sm_status(), Some(SM_ERR));
+    assert_eq!(fit, 0.0);
+    assert!(
+        matches!(
+            err,
+            SolidError::BlendRefused {
+                refusal: BlendRefusal::SetbackUncertified {
+                    vertex,
+                    why: SetbackUncertifiedWhy::ConvexFill,
+                },
+                ..
+            } if vertex == v
+        ),
+        "{err:?}"
+    );
+}
+
+/// Rounds of 3 at a box corner asked a setback of 3.5: the fill is convex only from 3.5595
+/// (1.017 times it, `issue_2365_nxn_setback_corners`), and the upright edge is 3.55 long. The
+/// setback asked fits there, the one that builds does not: refused at the corner's vertex,
+/// naming none.
+#[test]
+fn a_setback_that_builds_only_past_its_edge_is_refused_at_its_vertex() {
+    let (result, fit, v) = box_corner_rounded([40.0, 30.0, 3.55], [3.0; 3], Some(3.5));
+    let err = result.unwrap_err();
+    assert_eq!(err.sm_status(), Some(SM_ERR));
+    assert_eq!(fit, 0.0);
+    assert!(
+        matches!(
+            err,
+            SolidError::BlendRefused {
+                refusal: BlendRefusal::SetbackUncertified {
+                    vertex,
+                    why: SetbackUncertifiedWhy::PastRoom,
+                },
+                ..
+            } if vertex == v
+        ),
+        "{err:?}"
+    );
 }
 
 /// A setback asked with an ease past where a far corner cuts a round (#2835). The box's top

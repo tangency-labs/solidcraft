@@ -66,6 +66,7 @@
 //! lifts to one edge, where it was refused as a seam opened.
 
 use crate::math::det;
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::blend::fillet_section::interval::Ivl;
@@ -276,6 +277,90 @@ pub fn offset_complete_cylinder(
     f: FaceId,
     distance: f64,
 ) -> Result<Option<()>> {
+    let Some(ring) = complete_cylinder_ring(k, b, f, distance)? else {
+        return Ok(None);
+    };
+    apply_cylinder_rings(k, b, vec![ring]).map(Some)
+}
+
+/// (not upstream) Several complete cylinder walls `faces`, each as
+/// [`offset_complete_cylinder`] takes one, moved `distance` together: each wall's ring is
+/// built from the body as it is, then all are added or all taken away. Where two rings
+/// overlap (two holes grown until they meet) the Booleans merge them, as moving the walls
+/// at once merges what they cross; the general move leaves crossing walls uncut
+/// (`OffsetFacesRefusal`: its results are not merged). Material taken away or added is the
+/// union of the rings either way, so their order does not matter.
+///
+/// `None` unless every face is such a wall, every move adds (or every move removes), and two of
+/// the rings reach each other (by their boxes); the caller moves the faces the general way. The body is as it was then, and on an error.
+///
+/// # Errors
+///
+/// Those of building the rings and of the Booleans (the body rolled back).
+pub fn offset_complete_cylinders(
+    k: &mut Kernel,
+    b: &mut Brep,
+    faces: &[FaceId],
+    distance: f64,
+) -> Result<Option<()>> {
+    let mut rings = Vec::new();
+    for &f in faces {
+        let Some(ring) = complete_cylinder_ring(k, b, f, distance)? else {
+            return Ok(None);
+        };
+        rings.push(ring);
+    }
+    let Some(first) = rings.first() else {
+        return Ok(None);
+    };
+    let adds = first.adds;
+    if rings.iter().any(|r| r.adds != adds) {
+        return Ok(None);
+    }
+    // Only where two rings reach each other: walls whose rings stay apart are moved the
+    // general way, as before, which crosses nothing it has to merge.
+    let mut boxes = Vec::new();
+    for ring in &mut rings {
+        boxes.push(calculate_bounding_box(
+            k,
+            &mut ring.tool,
+            BoundingBoxOptions::default(),
+        )?);
+    }
+    let tol = b.tolerance();
+    let meet = boxes.iter().enumerate().any(|(i, one)| {
+        boxes
+            .iter()
+            .skip(i + 1)
+            .any(|other| one.min_distance(other) <= tol)
+    });
+    if !meet {
+        return Ok(None);
+    }
+    apply_cylinder_rings(k, b, rings).map(Some)
+}
+
+/// A complete cylinder wall's ring ([`complete_cylinder_ring`]): the solid between the
+/// wall's old and new radii over its height, the wall's and its rims' attributes on the
+/// ring's wall at the new radius and its rims, and whether the move adds it to the body
+/// (else it is taken away).
+struct CylinderRing {
+    tool: Brep,
+    adds: bool,
+}
+
+/// The ring of [`offset_complete_cylinder`] for wall `f` moved `distance`, built from `b`
+/// without changing it; `None` where `f` is not such a wall.
+///
+/// # Errors
+///
+/// Those of the sweep that builds the ring and of carrying the attributes.
+fn complete_cylinder_ring(
+    k: &mut Kernel,
+    b: &Brep,
+    f: FaceId,
+    distance: f64,
+) -> Result<Option<CylinderRing>> {
     use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
     if !(distance.is_finite() && distance != 0.0) {
         return Ok(None);
@@ -381,33 +466,46 @@ pub fn offset_complete_cylinder(
         (old.copy(k)?, new.copy(k)?)
     };
     let adds = distance > 0.0;
+    let (mut tool, inner, outer) =
+        radial_sweep(k, &outer_s, &inner_s, &slab, b.tolerance(), Some(range))?;
+    // the wall at the new radius: the ring's outer wall where the wall grows
+    let wall = if grows { outer } else { inner };
+    let mut pairs = vec![(EntityRef::Face(f), EntityRef::Face(wall))];
+    let new_rims = rims_by_end(&tool, wall, axis, &[])?;
+    for (from, onto) in old_rims.iter().zip(&new_rims) {
+        let ([e], [to]) = (from.as_slice(), onto.as_slice()) else {
+            // the swept wall's rims are its two whole end circles
+            return Err(SolidError::topology(
+                OP,
+                TopologyFailure::RadialRimWithoutEdge,
+            ));
+        };
+        pairs.push((EntityRef::Edge(*e), EntityRef::Edge(*to)));
+    }
+    crate::offset::offset_executive::p2::copy_local_sweep_attributes(k, b, &pairs, &mut tool)?;
+    Ok(Some(CylinderRing { tool, adds }))
+}
+
+/// `rings` (all adding or all taking away) added to or taken from `b` by one Boolean each,
+/// in turn, and the result put in `b`'s place, as [`offset_complete_cylinder`] does with
+/// one; `b` rolled back on an error, or where the result fails the body's own check.
+///
+/// # Errors
+///
+/// Those of the Booleans and of the result's check.
+fn apply_cylinder_rings(k: &mut Kernel, b: &mut Brep, rings: Vec<CylinderRing>) -> Result<()> {
+    let count = rings.len();
     b.with_rollback_untouched(
         |b| {
             let mut input = InputStanding::of(b)?;
-            let (mut tool, inner, outer) =
-                radial_sweep(k, &outer_s, &inner_s, &slab, b.tolerance(), Some(range))?;
-            // the wall at the new radius: the ring's outer wall where the wall grows
-            let wall = if grows { outer } else { inner };
-            let mut pairs = vec![(EntityRef::Face(f), EntityRef::Face(wall))];
-            let new_rims = rims_by_end(&tool, wall, axis, &[])?;
-            for (from, onto) in old_rims.iter().zip(&new_rims) {
-                let ([e], [to]) = (from.as_slice(), onto.as_slice()) else {
-                    // the swept wall's rims are its two whole end circles
-                    return Err(SolidError::topology(
-                        OP,
-                        TopologyFailure::RadialRimWithoutEdge,
-                    ));
+            let mut result = b.clone_standing_for_self()?;
+            for ring in rings {
+                result = if ring.adds {
+                    crate::boolean::api_brep::boolean_union(k, result, ring.tool)?
+                } else {
+                    crate::boolean::api_brep::boolean_difference(k, result, ring.tool)?
                 };
-                pairs.push((EntityRef::Edge(*e), EntityRef::Edge(*to)));
             }
-            crate::offset::offset_executive::p2::copy_local_sweep_attributes(
-                k, b, &pairs, &mut tool,
-            )?;
-            let mut result = if adds {
-                crate::boolean::api_brep::boolean_union(k, b.clone_standing_for_self()?, tool)?
-            } else {
-                crate::boolean::api_brep::boolean_difference(k, b.clone_standing_for_self()?, tool)?
-            };
             let editing = b.editing_enabled();
             b.set_editing_enabled(true);
             let moved = move_faces(k, b, &mut result);
@@ -419,8 +517,10 @@ pub fn offset_complete_cylinder(
         Result::is_ok,
     )?;
     // (counted here, and taken back by the caller's rollback where the call is not kept)
-    k.work_counters.add_cylinder_ring();
-    Ok(Some(()))
+    for _ in 0..count {
+        k.work_counters.add_cylinder_ring();
+    }
+    Ok(())
 }
 
 /// The heights `[low, high]` on its cylinder `c`'s axis between which `f` is the whole of `c`
@@ -1490,15 +1590,33 @@ pub(crate) fn local_operation_for_thread(
                 .is_some_and(|s| matches!(s.kind(), SurfaceKind::Cone(_) | SurfaceKind::Torus(_)))
         })
         .then(|| surfaces.clone());
-    let refused = match attempted(
+    // (not upstream, tangency-labs/solidcraft#36673) moved edges end on the kept edge of two
+    // faces that meet nearly tangentially first; refused so, the operation is tried as it was
+    // before, and its result or refusal is the one given.
+    let blunt_end = Cell::new(false);
+    let before = surfaces.clone();
+    let first = attempted(
         k,
         b,
         faces,
         surfaces,
         notifications,
-        Attempt::AsGiven,
+        Attempt::BluntEndsExact(&blunt_end),
         rounded_seam_joined,
-    ) {
+    );
+    let first = match first {
+        Err(e) if blunt_end.get() && !e.is_cancelled() => attempted(
+            k,
+            b,
+            faces,
+            before,
+            notifications,
+            Attempt::AsGiven,
+            rounded_seam_joined,
+        ),
+        r => r,
+    };
+    let refused = match first {
         Ok(Some(())) => return Ok(()),
         Ok(None) => {
             return Err(broken(
@@ -1539,7 +1657,11 @@ pub(crate) fn local_operation_for_thread(
 
 /// How [`local_operation`] tries to build.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Attempt {
+enum Attempt<'a> {
+    /// As given, each moved edge ended on the kept edge of two faces that meet nearly
+    /// tangentially at its end ([`OffsetExecutive::set_exact_blunt_ends`]); the cell tells
+    /// whether one was.
+    BluntEndsExact(&'a Cell<bool>),
     /// The faces' surfaces and seams as they came in.
     AsGiven,
     /// Periodic cone and cylinder seams turned clear of features first ([`clear_cone_seams`]),
@@ -1561,7 +1683,7 @@ fn attempted(
     faces: &[FaceId],
     surfaces: Vec<Surface>,
     notifications: &mut OffsetNotifications<'_>,
-    attempt: Attempt,
+    attempt: Attempt<'_>,
     rounded_seam_joined: bool,
 ) -> Result<Option<()>> {
     use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
@@ -1642,7 +1764,7 @@ fn local_operation_on(
     faces: &[FaceId],
     surfaces: Vec<Surface>,
     notifications: &mut OffsetNotifications<'_>,
-    attempt: Attempt,
+    attempt: Attempt<'_>,
     rounded_seam_joined: bool,
 ) -> Result<Option<()>> {
     // (not upstream) the input as it was before anything changes, its standing measured only
@@ -1887,7 +2009,11 @@ fn local_operation_on(
         executive.set_thread_reach(reach, rounded_seam_joined);
     }
     executive.set_local_surfaces(&all_faces, new_list, &moved);
+    executive.find_carries_round(k, b)?;
     executive.set_eliminated_bands(&bands);
+    if matches!(attempt, Attempt::BluntEndsExact(_)) {
+        executive.set_exact_blunt_ends();
+    }
     // the shell faces get copied without being offset: none
     executive.set_shell_faces(&[]);
     // extend/intersect to fill new convex edge gaps rather than adding a fillet
@@ -1911,6 +2037,9 @@ fn local_operation_on(
     // whose status is then `SM_ERR`) the offset's error is the operation's, with its own
     // status and reason, as the reach's and the final gate's refusals are
     let offset = executive.do_extended_offset(k, Some(&mut *b), notifications);
+    if let Attempt::BluntEndsExact(made) = attempt {
+        made.set(executive.blunt_end_made());
+    }
     drop(executive);
     let new_brep = offset.and_then(|mut new_brep| {
         // the offset B-rep's objects carry what the offset gave them
@@ -4322,6 +4451,11 @@ pub struct FaceMotion {
     translate: Vec3,
     angle: f64,
     placement: Axis2Placement,
+    /// The point the rotation axis passes through, and the axis as the unit vector the
+    /// placement turns about: what a fraction of the motion needs
+    /// ([`super::local_events`]).
+    origin: Vec3,
+    unit: Vec3,
 }
 
 impl FaceMotion {
@@ -4351,7 +4485,15 @@ impl FaceMotion {
             translate,
             angle,
             placement,
+            origin,
+            unit,
         })
+    }
+
+    /// The motion's parts as given and checked: the translation, the point the axis passes
+    /// through, the unit axis and the angle in radians. The rotation comes first.
+    pub(crate) const fn parts(&self) -> (Vec3, Vec3, Vec3, f64) {
+        (self.translate, self.origin, self.unit, self.angle)
     }
 }
 
