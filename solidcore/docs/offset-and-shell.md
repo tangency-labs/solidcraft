@@ -685,7 +685,9 @@ to. The meeting leaves the face almost along it there, so its ends are held to t
 within the body's tolerance, not the offset's approximation tolerance; and where one wall's seam
 crosses the meeting inside the other wall, the cut in that wall runs to a vertex made at the
 joint and on from it. Walls tangent to each other through the vertex (a cylinder touching a block's side along a
-line) keep the one vertex: their offsets meet in one point.
+line) keep the one vertex: their offsets meet in one point. Parallel walls that stop just short of
+each other meet the moved face in no point; where their axes differ by a rounding, the reach
+proves that within a ball that must hold the extended face (`reach::corner_missed_near`).
 
 **A wall moved through a side.** A bore's wall moved sideways until it breaks through a side of
 the block leaves a slot. On the top and on the bottom the moved rim crosses the side's edge twice,
@@ -997,6 +999,17 @@ the far side's cavity ending under material whose own inset left none there, a w
 than the one asked for. From the wall at which N1's and N2's insets no longer meet at all
 (5/8 in the example) the near side's inset is refused: its faces part along E, which is the
 arrangement's job (§5.1).
+
+**Holes in line whose offsets overlap.** Two slots of one width in line grow by the wall
+w until, the bridge between them thinner than 2w, they overlap with their sides on one line: on
+the face they open through, the two holes' loops run along one another the same way. The face is
+bounded by the holes' union, whose boundary holds the shared stretch once: one hole's copy is
+kept, the other's goes with the two ends inside one another (`SharedRuns::join`,
+`offset_executive/crossing_loops.rs`), and the merge unites the walls behind them, which lie on
+one surface. The bridge is solid. Only a merged offset does this; holes that run along one
+another in opposite directions (a bridge of exactly 2w), or along the face's outer loop, are
+refused (`WallContact::RunAlong`)
+(`slotted_half_cylinder_shell_merges_overlapping_bridges`, `solidcore-ops/src/offset/tests.rs`).
 
 **An open face split into pieces of one surface** (`offset_executive/open_splits.rs`). A wall's
 offset that runs straight on into an open face is mated to the one open face beside it (§5.2). A

@@ -3831,7 +3831,7 @@ pub fn cleanup_noise(uv: Point2) -> Point2 {
 /// surface (upstream dereferences them); [`BlendFailure::FilletSetUpInvalid`]
 /// ([`FilletSetUp::RailOffsetSurface`], `SM_ERR_NULL_POINTER`) when the adjusting path
 /// needs a solver the caller did not pass in `solvers`; `SM_ERR` when both surfaces
-/// need adjusting; those of the rail drop onto the solver's offset surface
+/// need adjusting and one does not hold both vertices; those of the rail drop onto the solver's offset surface
 /// (`SmSurface::DropCurve`, unit `intersect.surface_drop_lib_p3`; a failed drop only
 /// skips the rail, [`SolidError::Unported`] propagates).
 pub fn examine_n_fix_fillet_geoms(
@@ -3921,13 +3921,16 @@ pub fn examine_n_fix_fillet_geoms_with_solvers(
     // Determine which fillet surface need be adjusted
     let mut adjust_surf = [true, true];
     let mut orient = [OrientType::Same, OrientType::Same];
+    // the corners of each surface's end row the two vertices are matched with
+    let mut matched = [[Point2::new(0.0, 0.0); 2]; 2];
 
     // iter each Surface
-    for (((&geom, &at_start), adjust), orient_i) in geoms
+    for ((((&geom, &at_start), adjust), orient_i), matched_i) in geoms
         .iter()
         .zip(&at_start_of_geom)
         .zip(adjust_surf.iter_mut())
         .zip(orient.iter_mut())
+        .zip(matched.iter_mut())
     {
         let surface = fb
             .geom(geom)?
@@ -3956,6 +3959,7 @@ pub fn examine_n_fix_fillet_geoms_with_solvers(
             *orient_i = OrientType::Opposite;
             (start_uv, end_uv) = (uv2, uv1);
         }
+        *matched_i = [start_uv, end_uv];
 
         if start_dist < dist_tol && end_dist < dist_tol {
             *adjust = false;
@@ -3969,20 +3973,12 @@ pub fn examine_n_fix_fillet_geoms_with_solvers(
             // onto it and proved against the edge by the cross section's step; moving the
             // end row onto it would move the round off its definition by the first-order
             // distance.
-            let mut held = true;
-            for (pnt, uv, dist) in [
-                (start_pnt, start_uv, start_dist),
-                (end_pnt, end_uv, end_dist),
-            ] {
-                held = held
-                    && (dist < dist_tol
-                        || crate::blend::blend_corner::foot_on_surface(k, surface, pnt, uv)?
-                            .filter(|&foot| domain.contains_point(foot, 0.0))
-                            .map(|foot| surface.evaluate_point(k, foot))
-                            .transpose()?
-                            .is_some_and(|on| pnt.distance(on) < dist_tol));
-            }
-            if held {
+            if holds_both(
+                k,
+                surface,
+                [(start_pnt, start_uv), (end_pnt, end_uv)],
+                dist_tol,
+            )? {
                 *adjust = false;
                 crossed = Some(geom);
             }
@@ -3990,6 +3986,31 @@ pub fn examine_n_fix_fillet_geoms_with_solvers(
     }
 
     let [adjust0, adjust1] = adjust_surf;
+    if (crossed.is_some() && (adjust0 || adjust1)) || (adjust0 && adjust1) {
+        // Not upstream (solidcraft#36730): where both surfaces hold both vertices, the section
+        // runs across both, short of either's end row: two rounds meeting at a slight angle,
+        // each with a vertex at its own end (a small round along a chamfer that turns by a
+        // fraction of a degree where its edge runs on into an arc). Neither end row moves. The
+        // section is drawn on one and lifted onto the other, proved within the tolerance.
+        let mut both = geom1 != geom2;
+        for (&geom, uv) in geoms.iter().zip(matched) {
+            let surface = fb
+                .geom(geom)?
+                .fillet_surface(None)?
+                .ok_or_else(|| broken_link(OP_EXAMINE, GEOM_NO_SURFACE))?;
+            let [start_uv, end_uv] = uv;
+            both = both
+                && holds_both(
+                    k,
+                    surface,
+                    [(start_pnt, start_uv), (end_pnt, end_uv)],
+                    dist_tol,
+                )?;
+        }
+        if both {
+            return Ok(crossed.or(Some(geom2)));
+        }
+    }
     if crossed.is_some() && (adjust0 || adjust1) {
         // the section is the end row of neither round: there is no row to share
         return Err(SolidError::Unsupported {
@@ -4107,6 +4128,30 @@ pub fn examine_n_fix_fillet_geoms_with_solvers(
     }
 
     Ok(crossed)
+}
+
+/// Whether `surface` holds each of `points` within `tol`, inside its domain: at the parameters
+/// given with it, or at its foot on the surface sought from there.
+fn holds_both(
+    k: &Kernel,
+    surface: &Surface,
+    points: [(Point3, Point2); 2],
+    tol: f64,
+) -> Result<bool> {
+    let domain = surface.natural_uv_domain_with_nurb(k)?;
+    for (pnt, uv) in points {
+        if surface.evaluate_point(k, uv)?.distance(pnt) < tol {
+            continue;
+        }
+        let on = crate::blend::blend_corner::foot_on_surface(k, surface, pnt, uv)?
+            .filter(|&foot| domain.contains_point(foot, 0.0))
+            .map(|foot| surface.evaluate_point(k, foot))
+            .transpose()?;
+        if !on.is_some_and(|on| pnt.distance(on) < tol) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// `sm_ExamineNFixFilletGeoms`'s copy of the good fillet's end row (`from_row`) into the

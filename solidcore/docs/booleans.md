@@ -1082,6 +1082,18 @@ What the port does today:
   tolerance each band takes the class of the point a hundred intersection tolerances off its
   middle, away from the other band. There is no lower bound: the circles are imprinted below the
   contact tolerance too.
+  The same proof holds for any two coaxial surfaces whose meridians are a line and a circle or
+  two circles (#34750): a torus about the axis of a cylinder, a cone, a plane square to it or a
+  ball centred on it, and two tori. Each circle meridian passes through both of the circles'
+  points, so its centre lies on the chord's bisector and its arc lies off the chord's middle by
+  its sagitta on the side away from its centre; the bands lie at most the difference of the two
+  offsets apart (a sagitta against a line, their sum for a lens, their difference for a
+  crescent). A torus's face between two of its circles may be either arc of the tube, so it
+  must hold the middle of the short one. The ring a cylinder of radius 22000.00002 keeps of the
+  30000/8000 torus was refused as empty, and the 30/8 torus cut from 7.99998 up was not a closed
+  solid. Not yet: a band that a torus's seam circle splits (the same torus inside a cylinder of
+  radius 37999.99998, which the check refuses), and a ball against a torus, whose crossing
+  circles the intersection does not find.
   Two planes crossing at a small angle θ leave the same kind of strip where one stops a hair
   inside the other (#32349, `plane_strip_witness`): a block's side drafted until its top edge
   stops g inside a box's wall crosses the wall g / sin θ below that edge, and between the
