@@ -101,6 +101,9 @@ pub(crate) struct Counts {
     pub prefetched_taken: usize,
     /// Historical states whose bodies `Model::release_left` had to scan.
     pub release_states_scanned: usize,
+    /// Bodies whose display units `Model::release_left` read to tell which meshes the design
+    /// holds, before charging the cache for the others (#34467).
+    pub release_display_bodies_read: usize,
     /// Timelines mapped to find the component of a body's feature ([`super::FeatureComponents`]).
     pub feature_maps: usize,
     /// Prior feature states whose bodies `Model::evaluate` read to know which solids they hold
@@ -114,6 +117,12 @@ pub(crate) struct Counts {
     /// Bodies whose edges a blend's pick was measured against ([`super::edge_within_reach`],
     /// [`super::edge_through`]).
     pub edge_searches: usize,
+    /// Pairs of face surfaces compared to tell whether a cut left a body unchanged
+    /// ([`super::has_a_new_surface`]).
+    pub surface_compares: usize,
+    /// Edges whose sampled points a blend's edge picks were measured against to find their
+    /// edges on the body (`resolve_edges`).
+    pub pick_edge_measures: usize,
 }
 
 thread_local! {
@@ -166,11 +175,14 @@ thread_local! {
             driven_step_evals: 0,
             prefetched_taken: 0,
             release_states_scanned: 0,
+            release_display_bodies_read: 0,
             feature_maps: 0,
             held_states_read: 0,
             literal_reads: 0,
             refingerprint_values: 0,
             edge_searches: 0,
+            surface_compares: 0,
+            pick_edge_measures: 0,
         })
     };
 }
@@ -390,11 +402,14 @@ pub(crate) fn add(delta: Counts) {
         driven_step_evals,
         prefetched_taken,
         release_states_scanned,
+        release_display_bodies_read,
         feature_maps,
         held_states_read,
         literal_reads,
         refingerprint_values,
         edge_searches,
+        surface_compares,
+        pick_edge_measures,
     } = delta;
     count(|c| {
         c.moved += moved;
@@ -444,11 +459,14 @@ pub(crate) fn add(delta: Counts) {
         c.driven_step_evals += driven_step_evals;
         c.prefetched_taken += prefetched_taken;
         c.release_states_scanned += release_states_scanned;
+        c.release_display_bodies_read += release_display_bodies_read;
         c.feature_maps += feature_maps;
         c.held_states_read += held_states_read;
         c.literal_reads += literal_reads;
         c.refingerprint_values += refingerprint_values;
         c.edge_searches += edge_searches;
+        c.surface_compares += surface_compares;
+        c.pick_edge_measures += pick_edge_measures;
     });
 }
 
@@ -500,6 +518,7 @@ fn joint_face_measurements_are_shared_across_motion_samples_and_snap_kinds() {
         base_exprs: Vec::new(),
         starts_at: None,
         constraint: None,
+        center_faces: false,
         dynamics: Vec::new(),
     });
     // One body supplies both old nearest-face snaps and persistent named-face snaps.
@@ -687,6 +706,26 @@ fn face_measurements_are_made_once_per_body_and_tolerance() {
         }
     });
     assert_eq!(work.faces_at, 1, "only the replaced body is measured, and the snapshot keeps its own: {work:?}");
+}
+
+#[test]
+fn stopped_face_measurements_can_be_retried() {
+    struct StopNow;
+    impl kernel::watch::Watch for StopNow {
+        fn cancelled(&self) -> bool {
+            true
+        }
+
+        fn progress(&self, _: &'static str, _: usize, _: usize) {}
+    }
+
+    let body = ModelBody::new("Block".into(), kernel::box_solid(Vec3::ZERO, Vec3::new(2.0, 3.0, 4.0)).unwrap(), 0);
+    kernel::watch::watching(std::sync::Arc::new(StopNow), || {
+        assert!(body.joint_faces().is_err());
+        assert!(matches!(body.faces_at(0.01), Err(kernel::KernelError::Stopped(_))));
+    });
+    assert_eq!(body.joint_faces().unwrap().len(), 6);
+    assert!((measured_area(&body, 0.01) - 52.0).abs() < 1e-8);
 }
 
 /// Face measurements take any tolerance and stay bounded: a hostile tolerance answers as the
@@ -2572,6 +2611,38 @@ fn plate_with_holes(doc: &mut Document, comp: u64, tools: u64, holes: usize) -> 
     body
 }
 
+/// #6478: a plate of `holes` square holes ([`plate_with_holes`]) with one top edge of each hole
+/// chamfered 0.5, picked at its middle with no body named: the plate's volume and the work.
+fn plate_chamfered_by_picks(holes: usize) -> (f64, Counts) {
+    let mut doc = Document::new("picked chamfer");
+    let body = plate_with_holes(&mut doc, 0, 0, holes);
+    let edges: Vec<[f64; 3]> = (0..holes).map(|k| [10.0 * k as f64 + 5.0, 4.0, 4.0]).collect();
+    let chamfer = serde_json::json!({"type": "chamfer", "edges": edges, "distance": "0.5"});
+    doc.add_feature(serde_json::from_value(chamfer).unwrap(), None).unwrap();
+    let mut model = Model::new();
+    let work = counted(|| model.evaluate(&doc));
+    assert!(model.results.iter().all(|r| r.error.is_none() && r.warning.is_none()), "{:?}", model.results);
+    (volume(&model, &body), work)
+}
+
+/// #6478: a blend's edge picks that lie on their edges measure only the edges whose sampled
+/// points' box reaches them, not every edge of the body listed before theirs. On a plate of 4 and
+/// of 16 square holes, each pick measures at most two edges; without the box test the 4 picks of
+/// 4 holes measured 48 edges, a number that grows with the square of the holes. The chamfers are all
+/// made: each hole loses a prism of 0.5 x 0.5 / 2 over its 2 mm edge, so the plate holds
+/// `10 n x 10 x 4 - n (2 x 2 x 4 + 0.25)` mm³.
+#[test]
+fn blend_picks_on_their_edges_measure_only_the_edges_near_them() {
+    for holes in [4, 16] {
+        let (v, work) = plate_chamfered_by_picks(holes);
+        let n = holes as f64;
+        let want = 400.0 * n - n * (16.0 + 0.25);
+        assert!((v - want).abs() <= 1e-6 * want, "{holes} holes: volume {v} vs {want}");
+        assert!(work.pick_edge_measures > 0, "{holes} holes: no pick was measured: {work:?}");
+        assert!(work.pick_edge_measures <= 2 * holes, "{holes} holes: {} edge measures for {holes} picks", work.pick_edge_measures);
+    }
+}
+
 fn place(doc: &mut Document, comp: u64, m: Mat) {
     doc.occurrences.iter_mut().find(|o| o.component == comp).unwrap().transform = m;
 }
@@ -2627,6 +2698,7 @@ fn a_cams_profile_is_meshed_once() {
         base_exprs: Vec::new(),
         starts_at: None,
         constraint: None,
+        center_faces: false,
     };
     let profile = CamProfile::Edges { occurrence, picks: vec![Vec3::new(5.0, 0.0, 10.0)], names: Vec::new() };
     let work = counted(|| {
@@ -3012,6 +3084,30 @@ fn placed_bodies_taken_as_before_keep_their_measure() {
     let centroid = before.bodies[0].measure().unwrap().centroid;
     let again = world_state_reusing(&doc, &state, &mut cache).unwrap();
     assert_eq!(counted(|| assert_eq!(again.bodies[0].measure().unwrap().centroid, centroid)).measures, 0);
+}
+
+/// #35999: a closed surface body (a closed shell marked as a sheet) moved by a placement or into
+/// a feature's frame is still a sheet, placed afresh and taken as before.
+#[test]
+fn placed_and_framed_closed_sheets_stay_sheets() {
+    let mut doc = Document::new("placed sheet");
+    let component = doc.add_component(Some("Part"), 0).unwrap();
+    doc.body_components.insert("Can".into(), component);
+    let moved = rigid(Vec3::new(40.0, 0.0, 0.0), Vec3::ZERO, Vec3::Z, 0.0);
+    doc.occurrences[0].transform = moved;
+    let mut state = ModelState::default();
+    let mut can = ModelBody::new("Can".into(), kernel::cylinder(Vec3::ZERO, Vec3::Z, 10.0, 20.0).unwrap(), 1);
+    can.sheet = true;
+    assert!(can.is_closed_sheet());
+    state.bodies.push(can.clone());
+    let mut cache = PlacedBodies::default();
+    for _ in 0..2 {
+        let world = world_state_reusing(&doc, &state, &mut cache).unwrap();
+        let placed = world.bodies.iter().find(|b| b.source_name.as_deref() == Some("Can")).unwrap();
+        assert!(placed.sheet && placed.is_closed_sheet() && !placed.is_closed());
+    }
+    let framed = state.body_in_frame(&can, &moved).unwrap();
+    assert!(framed.sheet && framed.is_closed_sheet());
 }
 
 /// #7961 review: a placed body taken as before keeps the whole edges' table a hover made, so the
@@ -3661,6 +3757,7 @@ fn a_mirror_of_a_round_with_nothing_placed_measures_no_box() {
         tangent_chain: false,
         edge_radii: Vec::new(),
         overflow: crate::FilletOverflow::RollPast,
+        saved_radii: Vec::new(),
     };
     let round = doc.add_feature(kind, None).unwrap();
     let mut model = Model::new();
@@ -3695,6 +3792,7 @@ fn the_first_edit_after_opening_keeps_the_features_of_other_bodies() {
         tangent_chain: false,
         edge_radii: Vec::new(),
         overflow: crate::FilletOverflow::RollPast,
+        saved_radii: Vec::new(),
     };
     doc.add_feature(kind, None).unwrap();
     let mut model = Model::new();
@@ -3819,6 +3917,48 @@ fn a_cut_that_takes_nothing_is_known_without_measuring() {
     let result = model.result(cut).unwrap();
     assert!(result.error.is_none() && result.warning.is_none(), "{:?} {:?}", result.error, result.warning);
     assert!((volume(&model, "A") - (2000.0 - 16.0)).abs() < 1e-6, "{}", volume(&model, "A"));
+}
+
+/// A hole cut through a plate with many holes is told to take material by comparing each face it
+/// split or kept with the plate's face it came from, not with every face of the plate (#35894):
+/// the work of the check grows with the plate's faces, not with their square. The hole still
+/// says nothing, and takes its material.
+#[test]
+fn a_cut_compares_a_face_it_kept_with_its_own_face_first() {
+    let hole = |doc: &mut Document, k: usize| {
+        let base = Vec3::new(10.0 * k as f64 + 10.0, 5.0, 0.0);
+        let kind = FeatureKind::Cylinder {
+            base: point_expr(base),
+            axis: crate::dir_expr(Vec3::Z),
+            radius: "2".into(),
+            height: "2".into(),
+            operation: Operation::Cut,
+            references: Vec::new(),
+        };
+        doc.add_feature(kind, Some("Hole")).unwrap()
+    };
+    let n = 30;
+    let mut doc = Document::new("holes");
+    block(&mut doc, "A", Vec3::ZERO, [10.0 * n as f64 + 20.0, 10.0, 2.0]);
+    for k in 0..n {
+        hole(&mut doc, k);
+    }
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let before = model.state().body("A").unwrap().body.face_count();
+    let last = hole(&mut doc, n);
+    let work = counted(|| model.evaluate(&doc));
+    let result = model.result(last).unwrap();
+    assert!(result.error.is_none() && result.warning.is_none(), "{:?} {:?}", result.error, result.warning);
+    let after = model.state().body("A").unwrap().body.face_count();
+    assert_eq!((before, after), (6 + n, 7 + n));
+    // Each face kept or split is compared once with its own face; the new wall, which no face of
+    // the plate lies on, with every face of the plate.
+    assert!(work.surface_compares > 0, "{work:?}");
+    assert!(work.surface_compares <= before + 2 * after, "{} compares for {after} faces", work.surface_compares);
+    let plate = (10.0 * n as f64 + 20.0) * 10.0 * 2.0;
+    let holes = (n + 1) as f64 * std::f64::consts::PI * 4.0 * 2.0;
+    assert!((volume(&model, "A") - (plate - holes)).abs() < 1e-3 * plate, "{}", volume(&model, "A"));
 }
 
 /// `comps` parts, each with `bodies` boxes, `sketches` sketches and `taps` taps, placed `copies`
@@ -4331,7 +4471,7 @@ fn reshape(doc: &mut Document, id: u64, at: Vec3, size: [f64; 3]) {
 
 /// `model` holds what a fresh evaluation of `doc` makes, its warnings and notes too.
 fn assert_as_fresh(model: &Model, doc: &Document, what: &str) {
-    let said = |m: &Model| -> Vec<_> { m.results.iter().map(|r| (r.error.clone(), r.warning.clone(), r.info_note())).collect() };
+    let said = |m: &Model| -> Vec<_> { m.results.iter().map(|r| (r.error.clone(), r.warning.clone(), r.info_note(doc))).collect() };
     let cold = cold_model(doc);
     assert!(model.results.iter().all(|r| r.error.is_none()), "{what}: {:?}", said(model));
     assert_eq!(said(model), said(&cold), "{what}");
@@ -5945,9 +6085,9 @@ fn copies_of_a_hole_that_come_close_are_cut_one_by_one() {
 
 #[test]
 fn many_copies_cut_in_groups_leave_what_one_cut_leaves() {
-    // 48 holes on a 40 mm circle, 5.2 mm apart: the 47 copies are more than one joined tool
-    // takes, so they are cut as two (#8765). The disc comes out as cutting all of them in one go
-    // leaves it: the same volume, the same faces, named the same.
+    // 48 holes on a 40 mm circle, 5.2 mm apart: the 47 copies exceed the historical
+    // group cap, but their separation now allows one cut. Compare both the default and
+    // unlimited cap with forced individual cuts: volume, faces and names must agree.
     let disc = |limit: usize| {
         super::JOINED_TOOLS_LIMIT.with(|l| l.set(limit));
         let mut doc = Document::new("perforated");
@@ -5964,8 +6104,12 @@ fn many_copies_cut_in_groups_leave_what_one_cut_leaves() {
     };
     let (volume, faces, names, tools) = disc(super::MAX_JOINED_TOOLS);
     let (one_volume, one_faces, one_names, one_tools) = disc(usize::MAX);
-    assert_eq!((tools, one_tools), (2, 1));
+    let (separate_volume, separate_faces, separate_names, _) = disc(1);
+    assert_eq!((tools, one_tools), (1, 1));
+    assert_eq!(faces, separate_faces);
+    assert_eq!(names, separate_names);
     let hole = std::f64::consts::PI * 1.75 * 1.75 * 1.5;
+    assert!((volume - separate_volume).abs() < 1e-6 * hole, "{volume} vs {separate_volume}");
     assert!((volume - one_volume).abs() < 1e-6 * hole, "{volume} vs {one_volume}");
     assert!((one_volume - (std::f64::consts::PI * 2500.0 * 1.5 - 48.0 * hole)).abs() < 1e-3 * hole, "{one_volume}");
     assert_eq!(faces, one_faces);
@@ -6332,22 +6476,93 @@ fn plate_with_hole_pattern(count1: usize, count2: usize) -> (f64, f64, Counts) {
     (disc_volume(&model), std::f64::consts::PI, work)
 }
 
-/// 512 identical through holes from a feature pattern of one hole (#261): each copy was cut into
-/// an ever more complex plate, so 128 took 30 s and 512 did not finish in 150 s. The copies are
-/// apart, so they are joined into tools of at most [`super::MAX_JOINED_TOOLS`] pieces and the
-/// plate is cut once for each tool: the 127 copies of a 16 x 8 grid in 4 cuts and the 511 of a
-/// 32 x 16 grid in 16, four times the cuts for four times the copies (a cut for each copy would
-/// be 127 and 511). Counted, not timed (#14587): each of those cuts still works on the whole
-/// plate, so their time grows with the holes cut before them, and a load on the machine moves
-/// the ratio of two times past any limit that still tells a cut a copy from a cut a tool.
+/// Whole-set exact separation must bypass the historical cap, while an
+/// overlapping set retains its original tools and order.
 #[test]
-fn a_pattern_of_512_holes_cuts_the_plate_once_for_each_joined_tool() {
-    for (count1, count2, cuts) in [(16, 8, 4), (32, 16, 16)] {
+fn rectangular_cut_tools_batch_beyond_cap_only_when_exactly_apart() {
+    use super::Traced;
+    let _guard = JoinedToolsLimitGuard::set(8);
+    for spacing in [3.0, 0.5] {
+        let tools: Vec<_> = (0..4)
+            .flat_map(|y| (0..6).map(move |x| (x, y)))
+            .map(|(x, y)| {
+                let corner = Vec3::new(f64::from(x) * spacing, f64::from(y) * spacing, 0.0);
+                Traced::unnamed(kernel::box_solid(corner, corner + Vec3::new(1.0, 1.0, 1.0)).unwrap())
+            })
+            .collect();
+        let mut result = Vec::new();
+        let work = counted(|| result = super::clear_tools_as_one(tools).unwrap());
+        if spacing > 1.0 {
+            assert_eq!(result.len(), 1);
+            assert_eq!(work.joined_apart, 1);
+            assert_eq!(work.cut_tools, 1);
+        } else {
+            assert_eq!(result.len(), 24);
+            assert_eq!(work.joined_apart, 0);
+            assert_eq!(work.cut_tools, 24);
+        }
+    }
+}
+
+/// 512 identical through holes from a feature pattern of one hole (#261): each copy was cut into
+/// an ever more complex plate, so 128 took 30 s and 512 did not finish in 150 s. At a 6 mm
+/// pitch the 2 mm diameter tools have a 4 mm gap, so all 127 or 511 pattern copies are
+/// exactly apart. The whole-set union bypasses the historical 32-tool cap: each grid must
+/// cut the plate once, rather than in 4 or 16 batches. Counted, not timed (#14587).
+#[test]
+fn a_pattern_of_512_holes_cuts_the_plate_once() {
+    for (count1, count2) in [(16, 8), (32, 16)] {
         let (v, hole, work) = plate_with_hole_pattern(count1, count2);
         let n = (count1 * count2) as f64;
         assert!((v - (20_000.0 - n * hole)).abs() < 1e-6 * n * hole, "{n} holes: {v}");
-        assert_eq!((work.cut_tools, work.miss_intersects), (cuts, 0), "{n} holes: {work:?}");
+        assert_eq!((work.cut_tools, work.miss_intersects), (1, 0), "{n} holes: {work:?}");
+        assert_eq!(work.joined_apart, 1, "{n} holes: {work:?}");
     }
+}
+
+/// A refused whole-set boolean must restart with the historical capped groups.
+#[test]
+fn a_refused_whole_set_cut_retries_capped_groups() {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            super::WHOLE_SET_CUT_ERROR.with(|e| e.borrow_mut().take());
+        }
+    }
+    let _reset = Reset;
+    let (normal, hole, normal_work) = plate_with_hole_pattern(16, 8);
+    super::WHOLE_SET_CUT_ERROR.with(|e| {
+        *e.borrow_mut() = Some(DocError::Kernel(kernel::KernelError::Failed("forced whole-set cut failure".into())));
+    });
+    let (retried, _, work) = plate_with_hole_pattern(16, 8);
+    assert!(super::WHOLE_SET_CUT_ERROR.with(|e| e.borrow().is_none()), "the whole-set cut must be attempted");
+    // The seed is already cut; the 127 copies retry in four groups of at most 32.
+    assert_eq!(work.cut_tools, normal_work.cut_tools + 4, "{work:?}");
+    // 200 x 100 x 1 plate minus 128 cylinders of radius 1 and depth 1.
+    assert!((retried - (20_000.0 - 128.0 * hole)).abs() < 1e-6 * 128.0 * hole, "{retried}");
+    assert!((retried - normal).abs() < 1e-6 * hole, "{retried} versus {normal}");
+}
+
+/// A kernel stop is not a refusal and must not spend work on capped retries.
+#[test]
+fn a_stopped_whole_set_cut_does_not_retry() {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            super::WHOLE_SET_CUT_ERROR.with(|e| e.borrow_mut().take());
+        }
+    }
+    let _reset = Reset;
+    let mut doc = Document::new("stopped pattern");
+    disc_with_hole_pattern(&mut doc, 40.0, 48);
+    super::WHOLE_SET_CUT_ERROR.with(|e| {
+        *e.borrow_mut() = Some(DocError::Kernel(kernel::KernelError::Stopped("forced stop".into())));
+    });
+    let mut model = Model::new();
+    let work = counted(|| model.evaluate(&doc));
+    assert!(super::WHOLE_SET_CUT_ERROR.with(|e| e.borrow().is_none()));
+    assert!(model.results.iter().any(|r| r.error.as_ref().is_some_and(|e| e.contains("forced stop"))), "{:?}", model.results);
+    assert_eq!(work.cut_tools, 1, "a stopped cut must not prepare retry groups: {work:?}");
 }
 
 /// A copy of a hole with material just above its spot, which is cut out of its tools there, has
@@ -7582,6 +7797,7 @@ fn round_of_every_edge(doc: &mut Document, body: &kernel::Body, radius: &str) ->
         tangent_chain: true,
         edge_radii: Vec::new(),
         overflow: crate::FilletOverflow::RollPast,
+        saved_radii: Vec::new(),
     };
     doc.add_feature(kind, None).unwrap()
 }
@@ -7618,6 +7834,7 @@ fn a_round_too_large_is_refused_once_with_certify_geometry_off() {
             tangent_chain: true,
             edge_radii: Vec::new(),
             overflow: crate::FilletOverflow::RollPast,
+            saved_radii: Vec::new(),
         };
         let fillet = doc.add_feature(kind, None).unwrap();
         // Evaluated apart from the preview (no shared cache): the fast run alone.
@@ -7683,6 +7900,7 @@ fn a_refused_round_that_names_no_radius_to_try_does_not_search_for_one() {
         tangent_chain: true,
         edge_radii: Vec::new(),
         overflow: crate::FilletOverflow::RollPast,
+        saved_radii: Vec::new(),
     };
     let fillet = doc.add_feature(kind, None).unwrap();
     let work = counted(|| model.evaluate(&doc));
@@ -7794,6 +8012,7 @@ fn a_round_refused_into_a_hollow_searches_for_the_largest_radius_that_fits() {
         tangent_chain: true,
         edge_radii: Vec::new(),
         overflow: crate::FilletOverflow::RollPast,
+        saved_radii: Vec::new(),
     };
     let fillet = doc.add_feature(kind, None).unwrap();
     let work = counted(|| model.evaluate(&doc));
@@ -7859,6 +8078,7 @@ fn a_refused_fillet_keeping_its_edges_is_built_again_only_where_it_kept_edges() 
             tangent_chain: true,
             edge_radii: Vec::new(),
             overflow,
+            saved_radii: Vec::new(),
         };
         let fillet = doc.add_feature(kind, None).unwrap();
         let work = counted(|| model.evaluate(&doc));
@@ -8214,7 +8434,10 @@ fn multi_target_join_batches_same_target_apart_tools_and_keeps_sheet_identity() 
 /// Snapshot of a model's evaluated state for verifying cached incremental replay matches a cold
 /// `no_cache` evaluation identically (bodies, volume, exact bounds via `m.bbox`, face counts, face
 /// names, cosmetic threads, body counter, and resolved named face points).
-fn full_eval_snapshot(model: &Model) -> (Vec<(String, u64, i64, [i64; 6], usize, Vec<String>)>, Vec<ThreadInfo>, usize, Vec<(u64, Vec<[u64; 3]>)>) {
+/// What [`full_eval_snapshot`] compares of a model.
+type EvalSnapshot = (Vec<(String, u64, i64, [i64; 6], usize, Vec<String>)>, Vec<ThreadInfo>, usize, Vec<(u64, Vec<[u64; 3]>)>);
+
+fn full_eval_snapshot(model: &Model) -> EvalSnapshot {
     let st = model.state();
     let bodies = st
         .bodies
@@ -8869,6 +9092,7 @@ fn unrelated_earlier_edits_keep_downstream_shell_scale_mirror_and_extrude_patter
                 tangent_chain: false,
                 edge_radii: Vec::new(),
                 overflow: crate::FilletOverflow::RollPast,
+                saved_radii: Vec::new(),
             },
             Some("FilletC"),
         )
@@ -9655,6 +9879,7 @@ fn release_left_skips_historical_state_scans_while_appending_and_releases_depart
     let mut model = Model::new();
     model.evaluate(&doc);
     model.release_left();
+    let mut display_reads = Vec::new();
     for k in 1..20 {
         doc.add_feature(
             FeatureKind::Box {
@@ -9672,7 +9897,16 @@ fn release_left_skips_historical_state_scans_while_appending_and_releases_depart
         model.evaluate(&doc);
         let work = counted(|| model.release_left());
         assert_eq!(work.release_states_scanned, 0, "step {k}: appending must prove every noted solid held via its witness");
+        let again = counted(|| model.release_left());
+        display_reads.push((model.state().bodies.len(), work.release_display_bodies_read, again.release_display_bodies_read));
     }
+    // Charging the cache for the meshes the design does not hold reads the bodies of the one
+    // state the feature added, not every body of every earlier state, and none when nothing
+    // changed (#34467).
+    assert!(
+        display_reads.iter().all(|&(bodies, read, again)| read <= bodies && again == 0),
+        "per step (bodies in the new state, bodies read, bodies read again with nothing changed): {display_reads:?}"
+    );
     assert_eq!(model.state().bodies.len(), 20);
     // Editing the first feature replaces every historical state, so old solids actually depart.
     let FeatureKind::Box { length, .. } = &mut doc.feature_mut(first).unwrap().kind else { panic!("box") };
@@ -10264,6 +10498,7 @@ fn parallel_pattern_mirror_fillet_scale_move_and_cut_are_deterministic() {
             tangent_chain: false,
             edge_radii: Vec::new(),
             overflow: crate::FilletOverflow::RollPast,
+            saved_radii: Vec::new(),
         },
         None,
     )
@@ -10602,6 +10837,7 @@ fn saved_model_states_share_origin_frames() {
         base_exprs: Vec::new(),
         starts_at: None,
         constraint: None,
+        center_faces: false,
     });
     model.evaluate(&doc);
     let saved = model.saved(&doc).expect("saved model");
@@ -10805,6 +11041,7 @@ fn capture_position_lazy_step_joints_match_cold_and_reduce_solves() {
         base_exprs: Vec::new(),
         starts_at: None,
         constraint: None,
+        center_faces: false,
     });
 
     doc.add_feature(
@@ -11032,6 +11269,7 @@ fn capture_position_preserves_last_valid_joint_pose_when_body_removed() {
         base_exprs: Vec::new(),
         starts_at: None,
         constraint: None,
+        center_faces: false,
     });
 
     // Remove the only box in jointed component B without any intervening placement-reading feature.
@@ -11106,6 +11344,7 @@ fn capture_position_keeps_the_centered_pose_after_a_wall_is_removed() {
         base_exprs: Vec::new(),
         starts_at: None,
         constraint: Some(Constraint::Center),
+        center_faces: false,
     });
 
     // No intervening feature reads the pose. The solve must still see both walls once.
@@ -11204,6 +11443,7 @@ fn capture_position_revolute_joint_on_built_faces_matches_eager_solve() {
         base_exprs: Vec::new(),
         starts_at: None,
         constraint: None,
+        center_faces: false,
     });
 
     doc.add_feature(
@@ -11318,6 +11558,7 @@ fn capture_position_resolves_sketch_point_joint_when_sketch_appears() {
         base_exprs: Vec::new(),
         starts_at: None,
         constraint: None,
+        center_faces: false,
     });
 
     let mut model = Model::new();
@@ -11458,6 +11699,7 @@ fn capture_position_flushes_joints_for_foreign_revolve_axis_in_adopt() {
         base_exprs: Vec::new(),
         starts_at: None,
         constraint: None,
+        center_faces: false,
     });
 
     let mut model = Model::new();
@@ -11877,6 +12119,7 @@ fn shared_evaluation_reuses_component_local_parametric_features_across_joint_dri
                 tangent_chain: false,
                 edge_radii: Vec::new(),
                 overflow: crate::FilletOverflow::RollPast,
+                saved_radii: Vec::new(),
             },
             Some("BaseFillet"),
         )
@@ -11894,6 +12137,8 @@ fn shared_evaluation_reuses_component_local_parametric_features_across_joint_dri
                 body: Some("BasePlate".into()),
                 tangent_chain: false,
                 measure: crate::ChamferMeasure::NEW,
+                corner: crate::ChamferCorner::Mitre,
+                overflow: crate::FilletOverflow::NEW_CHAMFER,
             },
             Some("BaseChamfer"),
         )
@@ -12004,6 +12249,7 @@ fn shared_evaluation_reuses_component_local_parametric_features_across_joint_dri
                 tangent_chain: false,
                 edge_radii: Vec::new(),
                 overflow: crate::FilletOverflow::RollPast,
+                saved_radii: Vec::new(),
             },
             Some("ArmFillet"),
         )
@@ -12021,6 +12267,8 @@ fn shared_evaluation_reuses_component_local_parametric_features_across_joint_dri
                 body: Some("ArmBar".into()),
                 tangent_chain: false,
                 measure: crate::ChamferMeasure::NEW,
+                corner: crate::ChamferCorner::Mitre,
+                overflow: crate::FilletOverflow::NEW_CHAMFER,
             },
             Some("ArmChamfer"),
         )
@@ -12099,6 +12347,7 @@ fn shared_evaluation_reuses_component_local_parametric_features_across_joint_dri
         base_exprs: Vec::new(),
         starts_at: None,
         constraint: None,
+        center_faces: false,
         dynamics: Vec::new(),
     });
 
@@ -12317,6 +12566,7 @@ fn shared_evaluation_falls_back_on_cross_component_parametric_dependencies() {
                     tangent_chain: false,
                     edge_radii: Vec::new(),
                     overflow: crate::FilletOverflow::RollPast,
+                    saved_radii: Vec::new(),
                 },
                 None,
             )
@@ -12627,6 +12877,7 @@ fn bench_placement_reuse_parametric() {
                     tangent_chain: false,
                     edge_radii: Vec::new(),
                     overflow: crate::FilletOverflow::RollPast,
+                    saved_radii: Vec::new(),
                 },
                 Some(&format!("Fillet{i}")),
             )
@@ -12644,6 +12895,8 @@ fn bench_placement_reuse_parametric() {
                     body: Some(body_name.into()),
                     tangent_chain: false,
                     measure: crate::ChamferMeasure::NEW,
+                    corner: crate::ChamferCorner::Mitre,
+                    overflow: crate::FilletOverflow::NEW_CHAMFER,
                 },
                 Some(&format!("Chamfer{i}")),
             )
@@ -12911,6 +13164,8 @@ fn planar_loft_rail_in_moved_component_recomputes_and_matches_fresh() {
                 connectors: Vec::new(),
                 leave: [None, None],
                 continuity: [kernel::Continuity::G0; 2],
+                rails_leaning: false,
+                measured_spacing: true,
             },
             None,
         )
@@ -12999,12 +13254,15 @@ fn planar_surface_loft_rail_in_moved_component_recomputes_and_matches_fresh() {
                 crown: [0.0, 0.0],
                 rails: vec![SweepRail { sketch: SketchId(rail), curves: vec!["arc".into()] }],
                 rail_fit: RailFit::Stretch,
+                centerline: None,
                 faced: true,
                 stays_surface: true,
                 connectors: Vec::new(),
                 leave: [None, None],
                 sampled_ends: false,
                 sampled_sections: false,
+                rails_leaning: false,
+                measured_spacing: true,
             },
             None,
         )
@@ -13574,6 +13832,62 @@ fn a_mirror_of_a_combine_with_a_torus_tool_is_salted() {
     assert_eq!(now, mirror_fingerprint_before_salt(&doc, id, &model) ^ super::mirror_torus_salt());
 }
 
+/// #33713: a Thread with `cone_tip` and chamfered ends no longer leaves a ring ledge where an end
+/// opens into a countersink, so one saved before rebuilds once (its fingerprint is the old one
+/// XOR the salt). A thread without chamfered ends, or without `cone_tip`, keeps its key and its
+/// saved result.
+#[test]
+fn a_thread_with_cone_tips_is_salted_and_one_without_is_not() {
+    use crate::thread_forms::ThreadTip;
+    let fingerprints = |cone_tip: bool, tip: ThreadTip| {
+        let mut doc = holed_plate();
+        let at = tapped_spots()[0];
+        let mut kind = marking(Vec3::new(at.x + 2.0, at.y, 5.0));
+        if let FeatureKind::Thread { cone_tip: c, tip: t, .. } = &mut kind {
+            (*c, *t) = (cone_tip, tip);
+        }
+        let id = doc.add_feature(kind, None).unwrap();
+        let model = built(&doc);
+        (model.result(id).unwrap().fingerprint, fingerprint_before_salts(&doc, id, &model))
+    };
+    let (now, old) = fingerprints(true, ThreadTip::Both);
+    assert_eq!(now, old ^ super::thread_cone_tip_salt());
+    assert_ne!(now, old);
+    // A saved thread keeps its result with the salted key and is evaluated again under the old one.
+    let saved_with = |cone_tip: bool, key: Option<u64>| {
+        let mut doc = holed_plate();
+        let at = tapped_spots()[0];
+        let mut kind = marking(Vec3::new(at.x + 2.0, at.y, 5.0));
+        if let FeatureKind::Thread { cone_tip: c, tip: t, .. } = &mut kind {
+            (*c, *t) = (cone_tip, ThreadTip::Both);
+        }
+        let id = doc.add_feature(kind, None).unwrap();
+        let model = built(&doc);
+        let mut saved = model.saved(&doc).unwrap();
+        let old = fingerprint_before_salts(&doc, id, &model);
+        if let Some(key) = key {
+            saved.records["features"].as_array_mut().unwrap().last_mut().unwrap()["fingerprint"] = serde_json::json!(format!("{key:016x}"));
+        }
+        let kept = Model::adopt(&doc, &saved).is_ok();
+        (kept, old, built(&doc).result(id).unwrap().fingerprint)
+    };
+    let (kept, old, rebuilt) = saved_with(true, None);
+    assert!(kept, "a result saved with the salt is kept");
+    assert_eq!(rebuilt, old ^ super::thread_cone_tip_salt(), "a rebuild stores the salted key");
+    let (kept, ..) = saved_with(true, Some(old));
+    assert!(!kept, "a cone-tip thread saved under the old fingerprint is evaluated again");
+    let (kept, old, _) = saved_with(false, None);
+    assert!(kept, "a thread without cone_tip is kept");
+    let (kept, ..) = saved_with(false, Some(old));
+    assert!(kept, "and its old fingerprint is still its own");
+    let (now, old) = fingerprints(true, ThreadTip::Start);
+    assert_eq!(now, old ^ super::thread_cone_tip_salt());
+    for (cone_tip, tip) in [(true, ThreadTip::None), (false, ThreadTip::Both), (false, ThreadTip::None)] {
+        let (now, old) = fingerprints(cone_tip, tip);
+        assert_eq!(now, old, "cone_tip {cone_tip}, tip {tip:?} keeps its fingerprint");
+    }
+}
+
 /// Feature `id`'s chain fingerprint without the salts that read the model, after the result of
 /// the feature before it in `model`.
 fn fingerprint_before_salts(doc: &Document, id: u64, model: &Model) -> u64 {
@@ -13642,6 +13956,60 @@ fn an_edge_flange_on_a_sheet_with_a_cut_across_a_bend_is_salted_and_one_before_t
     assert!(Model::adopt(&doc, &saved).is_err(), "an edge flange saved under the old fingerprint is evaluated again");
 }
 
+/// #35449: a Refold on a sheet with flat cuts is salted so a saved design rebuilds once and keeps
+/// a bend whose tangent edge a cut corner nudged within boolean tolerance; a Refold with no cut
+/// keeps its unsalted fingerprint.
+#[test]
+fn a_refold_on_a_sheet_with_a_flat_cut_is_salted_and_a_refold_without_a_cut_is_not() {
+    let mut doc = Document::new("refold with and without flat cut");
+    flat_sheet(&mut doc, Vec2::new(0.0, 0.0), 200.0, 100.0);
+    doc.add_feature(edge_flange(Vec3::new(100.0, 100.0, 2.5), "30 mm"), None).unwrap();
+    let unfold_plain = doc.add_feature(FeatureKind::SheetUnfold { body: None, refold: false, fixed: None }, None).unwrap();
+    let refold_plain = doc.add_feature(FeatureKind::SheetUnfold { body: None, refold: true, fixed: None }, None).unwrap();
+    let unfold_cut = doc.add_feature(FeatureKind::SheetUnfold { body: None, refold: false, fixed: None }, None).unwrap();
+    let cutter = FeatureKind::Box {
+        corner: point_expr(Vec3::new(150.0, 80.0, -1.0)),
+        length: "51".into(),
+        width: "80".into(),
+        height: "4".into(),
+        operation: Operation::Cut,
+        centred: false,
+        turn: None,
+    };
+    doc.add_feature(cutter, None).unwrap();
+    let refold_cut = doc.add_feature(FeatureKind::SheetUnfold { body: None, refold: true, fixed: None }, None).unwrap();
+    let model = built(&doc);
+    let refold_cut_idx = doc.features.iter().position(|f| f.id == refold_cut).unwrap();
+    let before_refold_cut = &model.results[refold_cut_idx - 1].state;
+    assert!(before_refold_cut.surface_sheets.iter().any(|s| !s.sheet.cuts.is_empty()), "the cut crosses the wall's bend");
+
+    assert_eq!(
+        model.result(unfold_plain).unwrap().fingerprint,
+        fingerprint_before_salts(&doc, unfold_plain, &model),
+        "no cut yet: unfold not salted"
+    );
+    assert_eq!(
+        model.result(refold_plain).unwrap().fingerprint,
+        fingerprint_before_salts(&doc, refold_plain, &model),
+        "no cut yet: refold not salted"
+    );
+    assert_eq!(
+        model.result(unfold_cut).unwrap().fingerprint,
+        fingerprint_before_salts(&doc, unfold_cut, &model),
+        "no cut yet: second unfold not salted"
+    );
+
+    let old = fingerprint_before_salts(&doc, refold_cut, &model);
+    let now = model.result(refold_cut).unwrap().fingerprint;
+    assert_eq!(now, old ^ super::refold_cut_salt());
+    assert_ne!(now, old);
+
+    let mut saved = model.saved(&doc).unwrap();
+    assert!(Model::adopt(&doc, &saved).is_ok(), "a result saved with the salt is kept");
+    saved.records["features"].as_array_mut().unwrap().last_mut().unwrap()["fingerprint"] = serde_json::json!(format!("{old:016x}"));
+    assert!(Model::adopt(&doc, &saved).is_err(), "a refold saved under the old fingerprint is evaluated again");
+}
+
 // Reproduce the previous hash without the tapped hole's thread marker.
 fn fingerprint_before_hole_thread_note(
     doc: &Document,
@@ -13684,6 +14052,11 @@ fn fingerprint_before_hole_thread_note(
         && rails.len() >= 3
     {
         "loft-many-rails-joined-25084".hash(&mut h);
+    }
+    if let FeatureKind::Loft { rails, rails_leaning: false, .. } | FeatureKind::SurfaceLoft { rails, rails_leaning: false, .. } = &f.kind
+        && rails.len() >= 3
+    {
+        "loft-rails-upright".hash(&mut h);
     }
     if let FeatureKind::Loft { sections, .. } = &f.kind
         && sections.iter().any(|s| doc.feature(s.sketch.0).is_some_and(|g| g.component != f.component))
@@ -14143,6 +14516,8 @@ fn circle_loft(connectors: Vec<LoftConnector>, leave: [Option<LoftEndLeave>; 2])
                 connectors,
                 leave,
                 continuity: [kernel::Continuity::G0; 2],
+                rails_leaning: false,
+                measured_spacing: true,
             },
             None,
         )
@@ -14388,6 +14763,7 @@ fn shared_evaluation_reuses_body_transfers_and_falls_back_when_crossed() {
                     tangent_chain: false,
                     edge_radii: Vec::new(),
                     overflow: crate::FilletOverflow::RollPast,
+                    saved_radii: Vec::new(),
                 },
                 Some("ArmFillet"),
             )
@@ -14413,6 +14789,7 @@ fn shared_evaluation_reuses_body_transfers_and_falls_back_when_crossed() {
             base_exprs: Vec::new(),
             starts_at: None,
             constraint: None,
+            center_faces: false,
             dynamics: Vec::new(),
         });
 
@@ -14652,6 +15029,7 @@ fn grounded_and_turned_parts(name: &str) -> (Document, u64, u64) {
         base_exprs: Vec::new(),
         starts_at: None,
         constraint: None,
+        center_faces: false,
         dynamics: Vec::new(),
     });
     (doc, fixed, turned)
@@ -15271,6 +15649,7 @@ fn imports_stay_cached_while_their_feature_is_in_the_design() {
         import_report: None,
         repair: None,
         lost_projections: None,
+        refused_faces: None,
         ms: 1.0,
         state: Change::Import(ImportChange {
             bodies: Arc::from(Vec::new()),
@@ -15309,6 +15688,7 @@ fn kept_results_are_bounded_by_bytes() {
         import_report: None,
         repair: None,
         lost_projections: None,
+        refused_faces: None,
         ms: 1.0,
         state: Arc::new(ModelState::default()),
         unchecked: None,
@@ -15339,6 +15719,7 @@ fn rebuilt_kept_results_share_one_byte_budget() {
         import_report: None,
         repair: None,
         lost_projections: None,
+        refused_faces: None,
         ms: 1.0,
         state: Arc::new(ModelState::default()),
         unchecked: None,
@@ -15376,6 +15757,7 @@ fn a_rename_gives_the_bytes_it_forgets_back_to_the_shared_budget() {
         import_report: None,
         repair: None,
         lost_projections: None,
+        refused_faces: None,
         ms: 1.0,
         state: Arc::new(ModelState::default()),
         unchecked: None,
@@ -15823,6 +16205,7 @@ fn eval_cut_join_and_certified_retry_stay_identical_without_quadratic_body_scans
                     tangent_chain: true,
                     edge_radii: Vec::new(),
                     overflow: crate::FilletOverflow::RollPast,
+                    saved_radii: Vec::new(),
                 },
                 Some("TooLargeFillet"),
             )
@@ -15837,6 +16220,23 @@ fn eval_cut_join_and_certified_retry_stay_identical_without_quadratic_body_scans
         assert_eq!(notes(&fast), notes(&certified));
         assert!(fast.results.last().unwrap().error.is_some());
     });
+}
+
+/// A fast run's refusal that listed faces is the result in place of the certified run's only where
+/// the certified run failed and says less (no list of its own). A certified success, a list of its
+/// own, a panic the kernel caught, a run it stopped before answering (cancelled or out of fuel, the
+/// `Stopped` its error no longer says) and a cancelled job each stand: the stop is the reason the
+/// certified run gave no refusal, not a refusal that says less.
+#[test]
+fn a_fast_refusal_stands_in_only_for_a_certified_failure_that_says_less() {
+    let failed: std::result::Result<(), kernel::KernelError> = Err(kernel::KernelError::Failed("pull side: solidcore failed".into()));
+    assert!(super::fast_refusal_stands(&failed, false, false, false), "a failure with no list says less");
+    assert!(!super::fast_refusal_stands(&Ok::<(), kernel::KernelError>(()), false, false, false), "a certified success stands");
+    assert!(!super::fast_refusal_stands(&failed, true, false, false), "a certified list of its own stands");
+    let panicked: std::result::Result<(), kernel::KernelError> = Err(kernel::KernelError::Internal("caught".into()));
+    assert!(!super::fast_refusal_stands(&panicked, false, false, false), "a caught panic stands");
+    assert!(!super::fast_refusal_stands(&failed, false, true, false), "a stopped run stands");
+    assert!(!super::fast_refusal_stands(&failed, false, false, true), "a cancelled job stands");
 }
 
 #[test]
@@ -16346,6 +16746,7 @@ fn filleted_plate_with_lugs(lug_centers: &[[f64; 2]]) -> Document {
         tangent_chain: false,
         edge_radii: Vec::new(),
         overflow: crate::FilletOverflow::RollPast,
+        saved_radii: Vec::new(),
     };
     doc.add_feature(fillet, Some("CornerFillets")).unwrap();
     for (idx, &[x, y]) in lug_centers.iter().enumerate() {
@@ -17320,6 +17721,7 @@ fn plate_of_rounded_holes(count: usize) -> Document {
         tangent_chain: false,
         edge_radii: Vec::new(),
         overflow: crate::FilletOverflow::RollPast,
+        saved_radii: Vec::new(),
     };
     let round = doc.add_feature(round, Some("HoleFloor")).unwrap();
     let pattern: FeatureKind = serde_json::from_value(serde_json::json!({
@@ -17580,8 +17982,9 @@ fn only_a_new_pattern_blends_its_copies_together_and_both_build_one_body() {
     assert_eq!(new_shape, old_shape);
 }
 
-/// [`super::parallel_tapped_wall`] as it was before #28618, which read the extent of every
-/// cylindrical face of a body from its mesh before testing it; and how many faces it read.
+/// The full scan [`super::parallel_tapped_wall`] used before #28618, and how many cylinder faces
+/// it reached. These fixtures have square rims, so each rim's centre gives the axial coordinate
+/// every vertex on it had. Retain the old requirement for mesh triangles.
 fn tapped_wall_before(st: &ModelState, entry: Vec3, inward: Vec3, radius: f64, reach: f64) -> (Vec<(f64, f64, Vec3)>, usize) {
     let tol = (radius * 1e-6).max(1e-6);
     let (mut walls, mut read): (Vec<(f64, f64, Vec3)>, usize) = (Vec::new(), 0);
@@ -17592,8 +17995,14 @@ fn tapped_wall_before(st: &ModelState, entry: Vec3, inward: Vec3, radius: f64, r
         }
         let mesh = body.mesh();
         for face in 0..body.body.face_count() {
-            read += usize::from(matches!(kernel::face_surface(&body.body, face), Some(kernel::FaceSurface::Cylinder { .. })));
-            let Some(c) = kernel::cylinder_face(&body.body, &mesh, face) else { continue };
+            if !matches!(kernel::face_surface(&body.body, face), Some(kernel::FaceSurface::Cylinder { .. })) {
+                continue;
+            }
+            read += 1;
+            if !u32::try_from(face).is_ok_and(|index| mesh.tri_face.contains(&index)) {
+                continue;
+            }
+            let Some(c) = kernel::cylinder_between_rims(&body.body, face) else { continue };
             let offset = entry - c.axis_point;
             if !c.internal
                 || (c.radius - radius).abs() > tol
@@ -17639,9 +18048,9 @@ fn holed_plate_sized(radius: impl Fn(usize) -> f64) -> (Model, Vec<(Vec3, f64)>)
     (model, holes)
 }
 
-/// A tapped hole reads from the mesh only the faces on its own axis and of its own radius: it
-/// read every cylindrical face of the body, each a scan of all the body's triangles, so a part
-/// with many holes took a time growing with the square of their number (#28618).
+/// A tapped hole measures only the faces on its own axis and of its own radius. Before #28618
+/// it read every cylindrical face of the body, each a scan of all the body's triangles, so a
+/// part with many holes took a time growing with the square of their number.
 #[test]
 fn a_tapped_wall_reads_only_the_faces_on_its_axis() {
     let (model, holes) = holed_plate_sized(|_| 2.5);
@@ -17720,9 +18129,8 @@ fn a_tapped_wall_is_found_as_before() {
         let (old, _) = tapped_wall_before(&st, entry, inward, radius, reach);
         assert_eq!(walls.len(), old.len(), "at {entry:?} along {inward:?}, radius {radius}, reach {reach}");
         for ((lo, hi, p), (old_lo, old_hi, old_p)) in walls.iter().zip(&old) {
-            // The fixture's rims are planar, so tessellation introduces no axial
-            // approximation. It does round their coordinates and the subsequent
-            // subtract/dot/reconstruct operations. Bound 32 rounded operations by
+            // Both paths read the same square rims. Bound the coordinate and projection
+            // round-off from 32 operations by
             // gamma(32) < 64*EPSILON, allowing another factor two for both paths.
             // Use the fixture's 120 mm span as well as the entry's magnitude to
             // cover cancellation (notably the exact 10 - 7 = 3 mm counterbore).
@@ -18177,6 +18585,7 @@ mod placement_component_table {
                 tangent_chain: false,
                 edge_radii: Vec::new(),
                 overflow: crate::FilletOverflow::RollPast,
+                saved_radii: Vec::new(),
             }),
             1 => json(serde_json::json!({"type": "chamfer", "edges": [[x + 10.0, y + 5.0, 4.0]], "distance": "0.5"})),
             2 => json(serde_json::json!({"type": "shell", "faces": [[x + 5.0, y + 5.0, 4.0]], "thickness": "1"})),
@@ -19558,6 +19967,8 @@ fn a_chamfer_of_many_lost_edge_names_looks_each_name_up_a_fixed_number_of_times(
                 body: None,
                 tangent_chain: false,
                 measure: crate::ChamferMeasure::NEW,
+                corner: crate::ChamferCorner::Mitre,
+                overflow: crate::FilletOverflow::NEW_CHAMFER,
             },
             Some("Chamfer1"),
         )
@@ -20141,6 +20552,7 @@ fn stacked_capture_design(parts: usize) -> (Document, u64) {
             base_exprs: Vec::new(),
             starts_at: None,
             constraint: None,
+            center_faces: false,
         });
     }
     let loose_occ = occ(&doc, loose);
@@ -20289,6 +20701,7 @@ fn cam_profile_uses_retained_curves() {
         base_exprs: Vec::new(),
         starts_at: None,
         constraint: None,
+        center_faces: false,
     };
     let profile = CamProfile::Edges { occurrence, picks: vec![Vec3::new(5.0, 0.0, 10.0)], names: Vec::new() };
     let (points, placed, _) = crate::joints::cam::profile_points(&doc, &st, &profile, &joint, (&crate::IDENTITY, &crate::IDENTITY)).unwrap();
@@ -20946,6 +21359,8 @@ fn twin_chamfer(doc: &mut Document, comp: u64, p: Vec3, name: String) -> u64 {
             body: Some("Screw".into()),
             tangent_chain: false,
             measure: crate::ChamferMeasure::NEW,
+            corner: crate::ChamferCorner::Mitre,
+            overflow: crate::FilletOverflow::NEW_CHAMFER,
         },
         "Cham",
         None,
@@ -21080,23 +21495,40 @@ fn twin_edit(g: &TwinScene, what: &str) -> Document {
     d
 }
 
-/// The model takes `d` and is the one a fresh evaluation of `d` makes, notes and errors included.
-fn twin_step(label: &str, d: &Document, model: &mut Model) {
-    model.evaluate(d);
-    twin_same(label, d, model);
+/// The errors and warnings of a model's features: name, error, warning.
+type TwinNotes = Vec<(String, Option<String>, Option<String>)>;
+
+fn twin_notes(model: &Model) -> TwinNotes {
+    model.results.iter().filter(|r| r.error.is_some() || r.warning.is_some()).map(|r| (r.name.clone(), r.error.clone(), r.warning.clone())).collect()
+}
+
+/// What a fresh evaluation of a document makes. A test that comes back to a document it had
+/// before keeps this: the screws' modelled threads take seconds to evaluate.
+struct TwinFresh {
+    notes: TwinNotes,
+    snapshot: EvalSnapshot,
+}
+
+impl TwinFresh {
+    fn of(d: &Document) -> TwinFresh {
+        let cold = cold_model(d);
+        TwinFresh { notes: twin_notes(&cold), snapshot: full_eval_snapshot(&cold) }
+    }
+
+    /// The face names of the body `body`.
+    fn names(&self, body: &str) -> &[String] {
+        self.snapshot.0.iter().find(|b| b.0 == body).map(|b| b.5.as_slice()).unwrap_or_default()
+    }
+
+    /// `model` is the one the fresh evaluation made, notes and errors included.
+    fn same(&self, label: &str, model: &Model) {
+        assert_eq!(twin_notes(model), self.notes, "{label}: notes");
+        assert!(full_eval_snapshot(model) == self.snapshot, "{label}: the kept model differs from a fresh evaluation");
+    }
 }
 
 fn twin_same(label: &str, d: &Document, model: &Model) {
-    let cold = cold_model(d);
-    let notes = |m: &Model| {
-        m.results
-            .iter()
-            .filter(|r| r.error.is_some() || r.warning.is_some())
-            .map(|r| (r.name.clone(), r.error.clone(), r.warning.clone()))
-            .collect::<Vec<_>>()
-    };
-    assert_eq!(notes(model), notes(&cold), "{label}: notes");
-    assert!(full_eval_snapshot(model) == full_eval_snapshot(&cold), "{label}: the kept model differs from a fresh evaluation");
+    TwinFresh::of(d).same(label, model);
 }
 
 /// Twin screws with the same thread in the same place, before the screw and the tube it stands in,
@@ -21107,28 +21539,38 @@ fn twin_same(label: &str, d: &Document, model: &Model) {
 #[test]
 fn a_thread_named_beside_twin_screws_matches_a_fresh_evaluation_after_each_change() {
     let g = twin_scene(2);
-    let names = |d: &Document| twin_names(d, "Screw");
+    let start = TwinFresh::of(&g.doc);
+    let swapped_doc = twin_edit(&g, "twins swapped");
+    let swapped = TwinFresh::of(&swapped_doc);
     // The neighbours do take part: other names without them, other names in the other order.
     let mut bare = g.doc.clone();
     for (screw, thread) in &g.twins {
         bare.feature_mut(*screw).unwrap().suppressed = true;
         bare.feature_mut(*thread).unwrap().suppressed = true;
     }
-    assert_ne!(names(&g.doc), names(&bare), "the twins name the thread's faces");
-    assert_ne!(names(&g.doc), names(&twin_edit(&g, "twins swapped")), "the order of the twins is what names them");
+    assert!(!start.names("Screw").is_empty(), "the screw has named faces");
+    assert_ne!(start.names("Screw"), twin_names(&bare, "Screw"), "the twins name the thread's faces");
+    assert_ne!(start.names("Screw"), swapped.names("Screw"), "the order of the twins is what names them");
 
     let mut model = Model::new();
-    twin_step("first evaluation", &g.doc, &mut model);
+    let step = |label: &str, d: &Document, fresh: &TwinFresh, model: &mut Model| {
+        model.evaluate(d);
+        fresh.same(label, model);
+    };
+    step("first evaluation", &g.doc, &start, &mut model);
     assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results.iter().find(|r| r.error.is_some()));
-    for what in ["twins swapped", "first twin thread changed", "first twin suppressed", "screw first", "tube suppressed"] {
-        twin_step(what, &twin_edit(&g, what), &mut model);
-        twin_step(&format!("{what}, and back"), &g.doc, &mut model);
+    step("twins swapped", &swapped_doc, &swapped, &mut model);
+    step("twins swapped, and back", &g.doc, &start, &mut model);
+    for what in ["first twin thread changed", "first twin suppressed", "screw first", "tube suppressed"] {
+        let d = twin_edit(&g, what);
+        step(what, &d, &TwinFresh::of(&d), &mut model);
+        step(&format!("{what}, and back"), &g.doc, &start, &mut model);
     }
     // Saved, opened, then changed.
     let saved = model.saved(&g.doc).unwrap();
     let mut reopened = Model::adopt(&g.doc, &saved).unwrap();
-    twin_step("opened", &g.doc, &mut reopened);
-    twin_step("opened, twins swapped", &twin_edit(&g, "twins swapped"), &mut reopened);
+    step("opened", &g.doc, &start, &mut reopened);
+    step("opened, twins swapped", &swapped_doc, &swapped, &mut reopened);
 }
 
 /// The same with the screw and its neighbours in different parts, on several cores: a first
