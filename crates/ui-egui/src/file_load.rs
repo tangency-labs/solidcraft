@@ -910,12 +910,18 @@ pub fn begin(app: &mut SolveApp, path: &str, insert: bool) {
     if crate::import_options::ask(app, path, insert) {
         return;
     }
-    let mut request = Request::new(path, if insert { Kind::Insert } else { Kind::Open });
-    if !insert && app.preferences.verify_opened_designs && solidcraft_engine::io::is_design_path(path) {
+    let request = if insert { Request::new(path, Kind::Insert) } else { open_request(app, path) };
+    let _ = begin_request(app, request);
+}
+
+/// The request that opens `path` as a person's own open does: a design with the Verify preference.
+pub(crate) fn open_request(app: &SolveApp, path: &str) -> Request {
+    let mut request = Request::new(path, Kind::Open);
+    if app.preferences.verify_opened_designs && solidcraft_engine::io::is_design_path(path) {
         request.options.insert("verify".into(), json!(true));
         request.auto_verify = true;
     }
-    let _ = begin_request(app, request);
+    request
 }
 
 /// Insert PCB: insert the board the picked `path` is, or belongs to, beside the window. A KiCad
@@ -1178,7 +1184,10 @@ pub(crate) fn export_command(app: &mut SolveApp, path: &str, command: &'static s
 fn say_export(app: &mut SolveApp, request: &Request, r: &Result<Value, String>) {
     let Kind::Export { status_error, .. } = request.kind else { return };
     match r {
-        Ok(result) => crate::toolbar::exported(app, &request.path, result),
+        Ok(result) => {
+            let visible_only = request.options.get("visible_only").and_then(Value::as_bool).unwrap_or(false);
+            crate::toolbar::exported(app, &request.path, result, visible_only)
+        }
         Err(e) if status_error => app.set_status(e.clone(), true),
         Err(_) => {}
     }
@@ -1297,7 +1306,8 @@ fn reuse_open(app: &mut SolveApp, request: &Request) -> Option<Result<(), String
             };
             let s = crate::documents::session_at(app, &design).unwrap_or(&app.session);
             let path = s.path.as_deref().unwrap_or(&request.path);
-            let mut reply = match crate::documents::reused_open_reply(s, path) {
+            let asked = request.options.get("read_only").and_then(Value::as_bool) == Some(true);
+            let mut reply = match crate::documents::reused_open_reply(s, path, asked) {
                 Ok(reply) => reply,
                 Err(e) => {
                     request.answer(Err(e.clone()));
@@ -3136,12 +3146,18 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                         let left_out = crate::print_face_ui::left_out_names(app, &made.result)
                             .map(|bodies| tr!(app, "file_load.print_faces_left_out", bodies = &bodies));
                         if made.result.get("read_only").and_then(Value::as_bool) == Some(true) {
-                            app.set_status(tr!("document.opened_read_only").to_string(), false);
+                            let said = if made.result.get("read_only_on_disk").and_then(Value::as_bool) == Some(true) {
+                                tr!("document.opened_read_only_on_disk")
+                            } else {
+                                tr!("document.opened_read_only")
+                            };
+                            app.set_status(said.to_string(), false);
                             if let Some(text) = left_out {
                                 crate::print_face_ui::say_left_out(app, text, false);
                             }
                         } else if let Some(summary) = crate::timeline::import_warning_status(app, &made.result) {
                             app.set_status(summary, false);
+                            crate::timeline::offer_rebuilt(app, &made.result);
                             if let Some(text) = left_out {
                                 crate::print_face_ui::say_left_out(app, text, false);
                             }
@@ -4240,6 +4256,53 @@ M30
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A design whose file is read-only on disk (a PDM's checked-in file) opens read-only from a
+    /// plain Open and says why; Save then asks for a new file and the read-only file stays byte
+    /// for byte (#35308).
+    #[test]
+    fn a_design_read_only_on_disk_opens_read_only_and_save_asks_for_a_new_file() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-read-only-on-disk-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("checked-in.sc");
+        let mut part = solidcraft_engine_app::session();
+        part.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        part.execute("file.save", &json!({"path": path, "cache": false})).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&path, permissions.clone()).unwrap();
+
+        let mut app = SolveApp::new(Session::default(), Default::default());
+        app.open_chosen_file(&path.to_string_lossy());
+        let ctx = crate::fonts::test_context();
+        for _ in 0..5000 {
+            if app.file_load.running.is_none() && app.file_load.queued.is_empty() {
+                break;
+            }
+            tick(&mut app, &ctx);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(app.session.read_only, "{:?}", app.status);
+        let said = tr!("document.opened_read_only_on_disk").to_string();
+        assert!(app.status.as_ref().is_some_and(|(text, _, error)| *text == said && !error), "{:?}", app.status);
+
+        app.run("solid.sphere", json!({"diameter": 4})).unwrap();
+        let copy = dir.join("checked-in copy.sc");
+        let chosen = copy.to_string_lossy().into_owned();
+        app.services.pick_save = Some(Box::new(move |_, _| Box::pin(std::future::ready(Some(chosen.clone())))));
+        crate::toolbar::save(&mut app);
+        // The picker's answer, then the save it starts, written on a worker.
+        crate::file_picker::tick(&mut app, &ctx);
+        crate::save_job::tick(&mut app, true);
+        assert!(copy.is_file(), "Save went to a new file: {:?}", app.status);
+        assert_eq!(std::fs::read(&path).unwrap(), before, "the read-only file is untouched");
+
+        #[allow(clippy::permissions_set_readonly_false)]
+        permissions.set_readonly(false);
+        std::fs::set_permissions(&path, permissions).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A design under a name no format claims (the `.bak` a save keeps) is still read as a design,
     /// so `--read-only` must not open it for writing.
     #[test]
@@ -4464,6 +4527,46 @@ M30
         crate::documents::switch(&mut h.app, 0);
         assert!(h.app.session.is_dirty() && !h.app.session.read_only, "dirty tab keeps its unsaved edits and writable state");
         assert_eq!(h.app.session.doc.features.len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A clean tab whose file became read-only on disk after it opened turns read-only when the
+    /// design is opened again, and the reply says the disk is why; asked for read-only, it doesn't
+    /// (#35308).
+    #[test]
+    fn doc_open_of_a_tab_whose_file_became_read_only_reuses_it_read_only() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-read-only-on-disk-reuse-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("checked-in.sc").to_string_lossy().into_owned();
+        let mut part = solidcraft_engine_app::session();
+        part.execute("solid.box", &json!({"length": 3, "width": 4, "height": 5})).unwrap();
+        part.execute("file.save_as", &json!({"path": file})).unwrap();
+        let mut permissions = std::fs::metadata(&file).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&file, permissions.clone()).unwrap();
+
+        for (asked, on_disk) in [(json!(null), json!(true)), (json!(true), json!(null))] {
+            let mut app = SolveApp::new(Session::default(), Default::default());
+            app.session.path = Some(file.clone());
+            crate::documents::new_tab(&mut app);
+            let (req, rx) = crate::control::ControlRequest::new(
+                "engine.execute",
+                json!({"command": "doc.open", "params": {"path": file, "new_tab": false, "read_only": asked}}),
+            );
+            assert!(control(&mut app, req).is_none());
+            tick(&mut app, &egui::Context::default());
+            let reply = rx.try_recv().unwrap();
+            assert_eq!(reply["result"]["already_open"], true, "{reply}");
+            assert_eq!(reply["result"]["read_only"], true, "{reply}");
+            assert_eq!(reply["result"].get("read_only_on_disk").cloned().unwrap_or(Value::Null), on_disk, "{reply}");
+            assert_eq!((app.docs.count(), app.docs.active), (2, 0));
+            assert!(app.session.read_only);
+        }
+
+        #[allow(clippy::permissions_set_readonly_false)]
+        permissions.set_readonly(false);
+        std::fs::set_permissions(&file, permissions).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -5432,8 +5535,8 @@ M30
             ..Default::default()
         };
         let picture = saved_picture(preview).unwrap().picture;
-        assert_eq!(picture.size, solidcraft_engine::thumbnail::SIZE);
-        assert!(picture.pixels.iter().any(|p| u16::from(p.r()) > u16::from(p.g()) * 2));
+        assert_eq!(picture.resolution(), solidcraft_engine::thumbnail::SIZE);
+        assert!(picture.pixels().iter().any(|p| u16::from(p.r()) > u16::from(p.g()) * 2));
     }
 
     #[cfg(not(target_arch = "wasm32"))]

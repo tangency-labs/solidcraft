@@ -13,7 +13,7 @@ use super::CommandSpec;
 use crate::params::{bad, bool_, str_, string_list, vec3};
 use crate::schema::inspect::{
     BodiesDetail, BodyDistance, ClassifiedPoint, ClassifyPointsParams, ClassifyPointsResult, DistanceToBodyParams, DistanceToBodyResult,
-    DocumentBodies, GeometryDefect, MEASURE_ITEMS_NO_PAGING, TimelineDetail, TimelineFolder, TimelineRow, read_limit, read_offset,
+    DocumentBodies, GeometryDefect, HistoryStep, MEASURE_ITEMS_NO_PAGING, TimelineDetail, TimelineFolder, TimelineRow, read_limit, read_offset,
 };
 use crate::schema::inspect::{
     BodyCount, BodyFailure, BodyFeaturesParams, BodyFigures, BodyListParams, BodyMeasurement, BodyName, BodyNames, BodyOutcome, BoundingBox,
@@ -121,6 +121,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<DocumentInspectResult>)
         .params(
             "measure?: bool (include body measurements); sketch_counts?: bool (each sketch also gives its plane and its number of points and constraints); \
+             history?: bool (also undo_history and redo_history: the labels of the steps edit.undo and edit.redo would take, next first, with how many commands each takes back; nothing is undone); \
              timeline?: true (default) | \"summary\" (each feature as id, name, type, with error, warning, suppressed and rolled_back only when set) | false (left out); \
              bodies?: true (default) | \"names\" (only the body names, nothing measured) | false (left out); \
              limit?: integer (>=1, at most this many entries in bodies and in timeline; adds bodies_total, bodies_truncated, timeline_total, timeline_truncated, offset and truncated); \
@@ -392,6 +393,20 @@ pub(super) fn measure_region(p: &Value, cmd: &str) -> Result<Option<(solidcraft_
     Ok(Some((bounds, inside)))
 }
 
+/// The feature that failed to build the body `name`, and its error: (feature name, error). The
+/// name may be the body's own or, for a component placed more than once, its name in a placement
+/// (`Box (Part:2)`), which the design gives it as it gives the bodies that are built (#30248).
+pub(super) fn unbuilt_body<'a>(s: &'a Session, name: &str) -> Option<(&'a str, &'a str)> {
+    let definitions = s.model.state();
+    let placements = s.doc.placements();
+    let names = |f: &solidcraft_doc::Feature| {
+        f.body_names.iter().any(|own| {
+            own == name || placements.iter().any(|(c, path, _)| *c == f.component && s.doc.world_body_name(&definitions, own, *c, path) == name)
+        })
+    };
+    s.doc.features.iter().filter(|f| !f.suppressed && names(f)).find_map(|f| Some((f.name.as_str(), s.model.result(f.id)?.error.as_deref()?)))
+}
+
 fn measure(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "inspect.measure";
     if let Some(items) = p.get("items") {
@@ -417,21 +432,10 @@ fn measure(s: &mut Session, p: &Value) -> Result<Value> {
     let mut selected: Vec<_> = st.bodies.iter().filter(|b| want.is_empty() || want.contains(&b.name)).collect();
     if !want.is_empty() && selected.len() != want.len() {
         // A body its feature failed to build is named by the feature's error, not as unknown
-        // (a Cable body at a pose its sweep failed at, #30248). The name asked for may be the
-        // body's own or, for a component placed more than once, its name in a placement
-        // (`Box (Part:2)`), which the design gives it as it gives the bodies that are built.
-        let placements = s.doc.placements();
-        let names = |f: &solidcraft_doc::Feature, name: &str| {
-            f.body_names.iter().any(|own| {
-                own == name || placements.iter().any(|(c, path, _)| *c == f.component && s.doc.world_body_name(&definitions, own, *c, path) == name)
-            })
-        };
+        // (a Cable body at a pose its sweep failed at, #30248).
         let missing = want.iter().filter(|name| !selected.iter().any(|b| &b.name == *name));
         let failed = missing.into_iter().find_map(|name| {
-            s.doc.features.iter().filter(|f| !f.suppressed && names(f, name)).find_map(|f| {
-                let error = s.model.result(f.id)?.error.as_ref()?;
-                Some(format!("body `{name}` is not built: feature `{}` failed: {error}", f.name))
-            })
+            unbuilt_body(s, name).map(|(feature, error)| format!("body `{name}` is not built: feature `{feature}` failed: {error}"))
         });
         return Err(bad(cmd, failed.unwrap_or_else(|| "unknown body name".into())));
     }
@@ -801,6 +805,10 @@ pub(crate) struct Followed {
     /// Held weakly: a design something holds weakly is never changed in place (`Arc::make_mut`
     /// moves it), and its address can't go to another design meanwhile.
     doc: Weak<solidcraft_doc::Document>,
+    /// The same design at another address, which the revision names too: the copy a command works
+    /// on after only its id counter was raised (#35773). The design at `doc` keeps the revision
+    /// whether the command keeps the copy or puts it back.
+    alias: Weak<solidcraft_doc::Document>,
     visibility: crate::Visibility,
     pending_moves: BTreeMap<u64, solidcraft_doc::Mat>,
     revision: u64,
@@ -812,16 +820,27 @@ impl Session {
     /// no new one: the design is the one that revision named.
     pub fn design_revision(&mut self) -> u64 {
         let seen = |f: &Followed| {
-            std::ptr::eq(f.doc.as_ptr(), Arc::as_ptr(&self.doc)) && f.visibility == self.visibility && f.pending_moves == self.pending_moves
+            let at = Arc::as_ptr(&self.doc);
+            (std::ptr::eq(f.doc.as_ptr(), at) || std::ptr::eq(f.alias.as_ptr(), at))
+                && f.visibility == self.visibility
+                && f.pending_moves == self.pending_moves
         };
         match self.followed.as_ref().filter(|f| seen(f)) {
             Some(f) => f.revision,
             None => {
                 let revision = solidcraft_doc::ids::next_design_revision();
                 let (doc, visibility, pending_moves) = (Arc::downgrade(&self.doc), self.visibility.clone(), self.pending_moves.clone());
-                self.followed = Some(Followed { doc, visibility, pending_moves, revision });
+                self.followed = Some(Followed { doc, alias: Weak::new(), visibility, pending_moves, revision });
                 revision
             }
+        }
+    }
+
+    /// Give the document held now, the same design as the one at `from` at another address, the
+    /// revision `from` has. Nothing to share when the revision last given names another document.
+    pub(crate) fn share_design_revision(&mut self, from: *const solidcraft_doc::Document) {
+        if let Some(followed) = self.followed.as_mut().filter(|f| std::ptr::eq(f.doc.as_ptr(), from)) {
+            followed.alias = Arc::downgrade(&self.doc);
         }
     }
 }
@@ -892,6 +911,7 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
     let offset = read_offset(p.get("offset")).map_err(|e| bad("document.inspect", e))?;
     let paged = limit.is_some() || offset.is_some();
     let req_offset = offset.unwrap_or(0);
+    let history = bool_(p, "history").unwrap_or(false);
     let st = s.model.state();
     let (vals, perr) = s.doc.param_values();
     let params: Vec<DocumentParam> = s
@@ -1072,10 +1092,18 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
             selection: serde_json::to_value(&s.selection).unwrap_or_default(),
             undo: s.undo.len(),
             redo: s.redo.len(),
+            undo_history: if history { history_steps(&s.undo, s.history_part()) } else { Vec::new() },
+            redo_history: if history { history_steps(&s.redo, s.history_part()) } else { Vec::new() },
             hidden_origin: s.visibility.hidden_origin.clone(),
             param_warnings: Vec::new(),
         },
     )
+}
+
+/// The labels of the `steps` that `edit.undo` or `edit.redo` takes in `part` (the open drawing,
+/// else the model), the next one first: those it would reach, as it reaches them.
+fn history_steps(steps: &[crate::Snapshot], part: Option<u64>) -> Vec<HistoryStep> {
+    steps.iter().rev().filter(|step| step.part == part).map(|step| HistoryStep { label: step.label.clone(), steps: step.steps }).collect()
 }
 
 fn body_of<'a>(st: &'a solidcraft_doc::ModelState, p: &Value, cmd: &str) -> Result<&'a solidcraft_doc::ModelBody> {
