@@ -665,6 +665,27 @@ fn project_edges_bodies_sketches_and_origin() {
     assert!(s.execute("sketch.project", &json!({"refs": [{"plane": "XY"}]})).is_err(), "parallel plane projects to nothing");
 }
 
+/// #34442: a sketch made on a selected construction plane, then Project with that plane still in
+/// the selection next to a face. The plane has no line on itself, and it refused the whole
+/// projection ("the Plane1 plane projects to nothing on this sketch plane"), the face too. The
+/// face projects its four edges and the plane is named as left out; picked alone, the plane is
+/// refused as before.
+#[test]
+fn the_sketchs_own_plane_picked_with_a_face_leaves_the_face_projected() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10}));
+    run(&mut s, "construct.plane.offset", json!({"base": "xy", "offset": "5"}));
+    run(&mut s, "sketch.create", json!({"plane": "Plane1"}));
+    let alone = s.execute("sketch.project", &json!({"refs": [{"plane": "Plane1"}]})).unwrap_err().to_string();
+    assert!(alone.contains("projects to nothing on this sketch plane"), "{alone}");
+    let r = run(&mut s, "sketch.project", json!({"refs": [{"plane": "Plane1"}, {"body": "Body1", "face": [0, 0, 10]}], "projection_link": true}));
+    let links = r["links"].as_array().unwrap();
+    assert_eq!(links.len(), 1, "{r}");
+    assert_eq!(links[0]["curves"].as_array().unwrap().len(), 4, "{r}");
+    assert_eq!(r["projects_to_nothing"], json!(["Plane1 plane"]), "{r}");
+    assert!(r.get("already_projected").is_none(), "{r}");
+}
+
 /// A construction axis projects as an origin axis does, as its line in the sketch plane, and stays
 /// linked to it: the projection follows when the axis moves and when it is renamed. The report's
 /// steps (#9324): the axis made after the sketch, then moved before it.
@@ -1724,6 +1745,61 @@ fn a_reference_whose_body_is_gone_fails_its_sketch_naming_the_lost_projection() 
     let listed = format!("projected edge of Body1 (curve l1; made by {box_name})");
     assert_eq!(read, Some((r.name.as_str(), 1, listed.as_str())), "{r:?}");
     assert!(!error.contains(&name), "{error}");
+}
+
+/// #25835: a design saved when a join took a sweep's two collinear walls into the face beside
+/// them named the projected edge past them by that face. A sweep saved before `whole_curves`
+/// sweeps a wall per profile segment, and its join leaves the outer one, a strip, a face of its
+/// own between them: the projection is found again on the edge at its saved point, past the
+/// strip, not on the strip's edge beside the block's face.
+#[test]
+fn a_projection_saved_past_an_old_sweep_s_coplanar_strip_is_found_again() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.line", json!({"infer": false, "points": [[0, 0], [20, 0], [20, 10], [0, 10], [0, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": "10 mm", "body_name": "Block"}));
+    // A ledge along the block's front wall (y = 0), on the block's side of it: its profile's two
+    // lines on the wall's plane run from z 9 to 12 and from 12 to 12.6, the ledge's top.
+    run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "Ledge profile"}));
+    run(&mut s, "sketch.line", json!({"infer": false, "points": [[0, 9], [0, 12], [0, 12.6], [3, 12.6], [3, 9], [0, 9]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Ledge path"}));
+    run(&mut s, "sketch.line", json!({"infer": false, "points": [[0, 0], [20, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let path = s.doc.features.last().unwrap().id;
+    run(
+        &mut s,
+        "solid.sweep",
+        json!({"sketch": "Ledge profile", "path_sketch": path, "path": ["l1"], "operation": "join", "targets": ["Block"], "name": "Ledge"}),
+    );
+    let ledge = s.doc.features.last().unwrap().id;
+    // The front edge of the ledge's top, seen from the front: it projects at z 12.6, the strip's
+    // edge beside the block's wall at z 12.
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Front"}));
+    run(&mut s, "sketch.project", json!({"refs": [{"edge": [10, 0, 12.6], "body": "Block"}]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let front = s.doc.features.last().unwrap().id;
+    let name = s.doc.sketch(front).unwrap().links[0].edge_name.clone().unwrap();
+    // A wall per straight run of the profile: the block's front wall reaches the ledge's top.
+    assert!(!name.contains("side:l2"), "{name}");
+    let heights = |s: &Session| {
+        let state = s.model.state();
+        let ss = state.sketch(front).unwrap();
+        let link = &ss.sketch.links[0];
+        assert!(!link.lost);
+        ss.sketch.link_points(&link.id).into_iter().map(|i| ss.plane.to_world(ss.sketch.points[i].pos).z).collect::<Vec<_>>()
+    };
+    assert!(heights(&s).iter().all(|z| (z - 12.6).abs() < 1e-9), "{:?}", heights(&s));
+    // Swept a wall per segment, as a design saved before `whole_curves` sweeps it: the wall from
+    // 12 to 12.6 is a face of its own now, between the block's wall and the ledge's top.
+    let solidcraft_doc::FeatureKind::Sweep { whole_curves, .. } = &mut s.doc_mut().feature_mut(ledge).unwrap().kind else {
+        panic!("the ledge is a sweep");
+    };
+    *whole_curves = false;
+    s.refresh();
+    assert_eq!(error_of(&s, "Front"), None);
+    assert!(heights(&s).iter().all(|z| (z - 12.6).abs() < 1e-9), "{:?}", heights(&s));
 }
 
 #[test]
@@ -4958,6 +5034,7 @@ fn a_saved_offset_of_a_shelled_major_arc_reopens_with_its_sources() {
                     outputs: outputs.clone(),
                     distance: 0.8,
                     closed: true,
+                    free_ends: false,
                     topology: None,
                 });
                 outputs
