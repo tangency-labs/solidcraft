@@ -4794,6 +4794,35 @@ fn blend_routes(
             }
             Err(refused)
         }
+        // the chamfers of such strips where the kernel's own came out as no closed solid, or were
+        // refused for anything else but the picks: nothing above is tried for those
+        Err(refused)
+            if kind == Blend::Chamfer
+                && in_turn == InTurn::No
+                && corners == Corners::Filled
+                && setbacks.is_empty()
+                && !any_swept(turn, edge_turns)
+                && !matches!(
+                    refused,
+                    Error::Cancelled
+                        | Error::OutOfFuel { .. }
+                        | Error::ChangedMeanwhile
+                        | Error::Argument
+                        | Error::EdgeNotBlendable { .. }
+                ) =>
+        {
+            let asked = Asked {
+                order,
+                edges,
+                each: &each,
+                edge_turns,
+                split,
+            };
+            match blend_swallowed_strips(body, asked, kind, options)? {
+                Some(blended) => return Ok(blended),
+                None => Err(refused),
+            }
+        }
         other => other,
     };
     match blended {

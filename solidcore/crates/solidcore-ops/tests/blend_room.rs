@@ -4462,3 +4462,41 @@ fn a_ball_rolls_off_two_strips_below_a_gap_and_one_edge_is_rounded_above_it() {
     let got = part.volume(1e-12).unwrap();
     assert!((got - want).abs() < 5e-5, "{got} vs {want}");
 }
+
+/// A corner cut 3 x 4.673 with a pocket across each of the strip's long edges, one edge picked above
+/// the pockets and the other below them, both chamfered 3.97: wide enough together to swallow the
+/// strip, but at no height do both run (tangency-labs/solidcraft#36478, found in review). Each takes its corner off
+/// the part over its own edge's length and no more.
+#[test]
+fn strip_edges_at_different_heights_are_each_chamfered_over_their_own_length() {
+    all_fixes();
+    let block = [
+        (3.0, 0.0),
+        (20.0, 0.0),
+        (20.0, 20.0),
+        (0.0, 20.0),
+        (0.0, 4.673),
+    ];
+    let one = make_box([1.95, -1.0, 4.57], [4.029, 2.868, 3.41]).unwrap();
+    let other = make_box([-1.0, 3.037, 4.57], [2.193, 6.753, 3.41]).unwrap();
+    let b = with_tool(prism(&block, 20.0), one, BooleanOp::Subtract);
+    let b = with_tool(b, other, BooleanOp::Subtract);
+    let before = b.volume(1e-12).unwrap();
+    let edges = [
+        edge_at(&b, [0.0, 4.673, 13.99]),
+        edge_at(&b, [3.0, 0.0, 2.285]),
+    ];
+    blend(&b, Blend::Chamfer, &edges, &[3.97; 2], &[], Corners::Filled).unwrap();
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    // the triangle between the edge and the contacts 3.97 along each face, twice its area
+    // d^2 sin(angle), the angle's sine a leg of the cut over its hypotenuse
+    let long = (3.0_f64 * 3.0 + 4.673 * 4.673).sqrt();
+    let corner = |sine: f64, length: f64| 0.5 * 3.97 * 3.97 * sine * length;
+    let taken = corner(3.0 / long, 20.0 - 7.98) + corner(4.673 / long, 4.57);
+    let left = b.volume(1e-12).unwrap();
+    assert!(
+        (left - (before - taken)).abs() < 1e-9 * before,
+        "{left} vs {}",
+        before - taken
+    );
+}
