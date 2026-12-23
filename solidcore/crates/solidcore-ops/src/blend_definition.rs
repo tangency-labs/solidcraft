@@ -7,7 +7,7 @@ use solidcore::kernel::Kernel;
 use solidcore::surface::procedural_blend::convert::{
     adopt_definitions, adopt_unchecked_definitions, face_definition, offset_record_bound,
 };
-use solidcore::surface::surface::SurfaceKind;
+use solidcore::surface::surface::{Surface, SurfaceKind};
 use solidcore::{Brep, SolidError};
 use solidcore_record::brep::blend::{BlendDefinition, OffsetDefinitionRecord};
 
@@ -47,7 +47,7 @@ pub fn offset_faces(b: &Brep) -> Result<Vec<usize>> {
     for (i, &f) in b.face_list().iter().enumerate() {
         let surface = b.face(f).map_err(status)?.surface.as_ref();
         if matches!(
-            surface.map(|s| s.kind()),
+            surface.map(Surface::kind),
             Some(SurfaceKind::OffsetSurface(_))
         ) {
             out.push(i);
@@ -149,7 +149,7 @@ pub(crate) fn is_unchecked(b: &Brep, f: solidcore::topology::FaceId) -> solidcor
     Ok(b.face(f)?.surface.as_ref().is_some_and(|s| {
         matches!(
             s.kind(),
-            solidcore::surface::surface::SurfaceKind::ProceduralBlend(pb) if pb.is_uncertified()
+            SurfaceKind::ProceduralBlend(pb) if pb.is_uncertified()
         ) || s
             .offset_definition()
             .is_some_and(solidcore::surface::offset_definition::OffsetDefinition::is_uncertified)
@@ -159,7 +159,7 @@ pub(crate) fn is_unchecked(b: &Brep, f: solidcore::topology::FaceId) -> solidcor
 
 /// Whether `s` is a weld bead's face in a shaped end's zone: its net sampled, its bound stated
 /// ([`solidcore::blend::foot_blend::FootBlendDefinition::is_uncertified`]).
-fn is_unproved_bead(s: &solidcore::surface::surface::Surface) -> bool {
+fn is_unproved_bead(s: &Surface) -> bool {
     s.procedural_blend()
         .and_then(|b| b.foot_blend())
         .is_some_and(solidcore::blend::foot_blend::FootBlendDefinition::is_uncertified)
@@ -216,9 +216,7 @@ impl crate::body::Body {
                 let proof = if let Some(proof) = sheet {
                     proof
                 } else {
-                    let solidcore::surface::surface::SurfaceKind::ProceduralBlend(pb) =
-                        surface.kind_mut()
-                    else {
+                    let SurfaceKind::ProceduralBlend(pb) = surface.kind_mut() else {
                         continue;
                     };
                     pb.prove_in_place(k)?
