@@ -17,16 +17,23 @@ use crate::{KernelError, OffsetCorners, OffsetKeptApart, Result};
 /// sharp edge they come apart ([`OffsetCorners::Apart`]). `tolerance`: how far apart two
 /// offsets' edges may be and still be one edge. A distance of zero copies the faces. The
 /// history is over `[body]`: each face is the offset of the one it came from.
+///
+/// Where the stitch of the moved faces fails, that is the answer
+/// (`surfaces::offset_faces_as_stitched`): the callers (Frame Trim's cope) have their own
+/// way past a refused offset. Surface Offset ([`offset_surface_with`]) offsets faces whose sources
+/// share no edge apart instead (#34218).
 pub fn offset_surface(body: &Body, faces: &[usize], distance: f64, tolerance: f64) -> Result<Body> {
     let picked = picked(body, faces, distance, tolerance)?;
-    crate::surfaces::offset_faces(body, &picked, distance, tolerance)
+    crate::surfaces::offset_faces_as_stitched(body, &picked, distance, tolerance)
 }
 
 /// [`offset_surface`] with the picked faces' sharp edges as `corners` says: kept, each face
 /// extended or trimmed to meet its neighbour ([`OffsetCorners::Extended`]), or opened, each face
-/// on its own ([`OffsetCorners::Apart`], [`offset_surface`] itself). With the body, the faces
-/// extended corners could not join and moved apart instead, each said by an
-/// [`OffsetKeptApart`] (none for [`OffsetCorners::Apart`]).
+/// on its own ([`OffsetCorners::Apart`], as [`offset_surface`] moves them). In both, faces whose
+/// sources share no edge and whose offsets the stitch refuses together (a block's top and bottom
+/// moved onto one plane, #34218) come out side by side unsewn ([`crate::surfaces::offset_faces`]).
+/// With the body, the faces extended corners could not join and moved apart instead, each said
+/// by an [`OffsetKeptApart`] (none for [`OffsetCorners::Apart`]).
 pub fn offset_surface_with(
     body: &Body,
     faces: &[usize],
@@ -611,10 +618,11 @@ mod tests {
 
     /// A box's top and bottom (100 × 60, 20 apart) moved in by 10 both land on z = 10 with one
     /// outline: the two moved faces lie on each other entirely. SMLib's stitch, which runs before
-    /// the sewing check, refuses that (status 1001), as main and 0.66.0 do ("SMLib stitch: SMLib
-    /// failed (status 1001)"): an error, not a panic and not a body.
+    /// the sewing check, refuses that (status 1001), as 0.66.0 does ("SMLib stitch: SMLib failed
+    /// (status 1001)"). The plain [`offset_surface`] keeps that answer: an error, not a panic and
+    /// not a body ([`offset_surface_with`] puts the two side by side, #34218).
     #[test]
-    fn faces_whose_offsets_lie_on_each_other_are_refused_by_the_stitch_as_on_main() {
+    fn faces_whose_offsets_lie_on_each_other_are_refused_by_the_plain_offsets_stitch() {
         let b = box_solid(Vec3::ZERO, Vec3::new(100.0, 60.0, 20.0)).unwrap();
         let faces = [face_at(&b, Vec3::new(50.0, 30.0, 20.0)), face_at(&b, Vec3::new(50.0, 30.0, 0.0))];
         let e = offset_surface(&b, &faces, -10.0, 0.01).unwrap_err().to_string();
@@ -878,5 +886,56 @@ mod tests {
         let (lo, hi) = gaps(&solid, inner);
         assert!((lo - 1.0).abs() <= 1e-6 && (hi - 1.0).abs() <= 1e-6, "thickened: {lo} to {hi}");
         eprintln!("offset again and thickened in {:?}", started.elapsed());
+    }
+
+    /// #34218: a 100 × 60 × 20 block's top (z = 20, normal +z) and bottom (z = 0, normal −z)
+    /// moved in by 10 both land on z = 10 with the same 100 × 60 outline, exactly on each other.
+    /// Their sources share no edge, so they come out side by side unsewn, as at any other
+    /// distance: 2 faces, 2 shells, 4 + 4 edges, 2 · 100 · 60 = 12000 mm², every point at z = 10,
+    /// each face the offset of its own. The stitch of both at once refused them (SMLib status
+    /// 1001); each alone stitches. Both corner modes give it, and it passes the feature's end
+    /// check. The ends (x = 0 and x = 100, normals ∓x) moved in by 50 both land on x = 50:
+    /// 2 · 60 · 20 = 2400 mm². [`offset_surface`] (Frame Trim's cope, which has its own way past
+    /// a refused offset) keeps the stitch's refusal.
+    #[test]
+    fn faces_moved_onto_each_other_come_out_side_by_side() {
+        use crate::history::FaceOrigin;
+        use crate::validation::{Validation, check_kept, validating};
+        let b = box_solid(Vec3::ZERO, Vec3::new(100.0, 60.0, 20.0)).unwrap();
+        let (top, bottom) = (face_at(&b, Vec3::new(50.0, 30.0, 20.0)), face_at(&b, Vec3::new(50.0, 30.0, 0.0)));
+        let sources = |out: &Body| {
+            let mut from: Vec<usize> = out
+                .history()
+                .expect("the offset's history")
+                .faces
+                .iter()
+                .map(|f| match f.origins.as_slice() {
+                    [FaceOrigin::Offset { operand: 0, face }] => *face,
+                    o => panic!("not one offset face: {o:?}"),
+                })
+                .collect();
+            from.sort_unstable();
+            from
+        };
+        let mut want_from = vec![top, bottom];
+        want_from.sort_unstable();
+        for corners in [OffsetCorners::Apart, OffsetCorners::Extended] {
+            let (made, _) = validating(Validation::EachFeature, || offset_surface_with(&b, &[top, bottom], -10.0, 0.01, corners));
+            let (out, notes) = made.unwrap_or_else(|e| panic!("{corners:?}: {e}"));
+            assert!(notes.is_empty(), "{corners:?}: {notes:?}");
+            assert_eq!((out.face_count(), out.shell_count(), edges(&out)), (2, 2, 8), "{corners:?}");
+            assert!(out.is_surface(), "{corners:?}");
+            let m = measure(&out).unwrap();
+            assert!(rel(m.area, 12000.0) < 1e-9, "{corners:?}: {m:?}");
+            assert!((m.bbox.min.z - 10.0).abs() < 1e-9 && (m.bbox.max.z - 10.0).abs() < 1e-9, "{corners:?}: {m:?}");
+            assert_eq!(sources(&out), want_from, "{corners:?}");
+            validating(Validation::EachFeature, || check_kept(&out)).0.unwrap_or_else(|e| panic!("{corners:?}, the kept offset: {e}"));
+        }
+        let ends = [face_at(&b, Vec3::new(0.0, 30.0, 10.0)), face_at(&b, Vec3::new(100.0, 30.0, 10.0))];
+        let (out, _) = offset_surface_with(&b, &ends, -50.0, 0.01, OffsetCorners::Apart).unwrap();
+        let m = measure(&out).unwrap();
+        assert_eq!((out.face_count(), out.shell_count()), (2, 2));
+        assert!(rel(m.area, 2400.0) < 1e-9 && (m.bbox.min.x - 50.0).abs() < 1e-9 && (m.bbox.max.x - 50.0).abs() < 1e-9, "{m:?}");
+        assert!(offset_surface(&b, &[top, bottom], -10.0, 0.01).is_err(), "the cope's offset keeps its refusal");
     }
 }
