@@ -37,7 +37,7 @@ use solidcore::heal::stitch::p1::api_stitch_into_solid;
 use solidcore::kernel::Kernel;
 use solidcore::nurbs::b_spline_curve::{BSplineCurve, BSplineCurveForm, CanonicalData, KnotType};
 use solidcore::sweep::api_brep::{
-    ClosingPart as KPart, CornerRefusal, OffsetCornerType, TaperExtrude, create_linear_sweep, create_rotational_sweep, create_taper_extrude_along,
+    CornerRefusal, OffsetCornerType, TaperExtrude, create_linear_sweep, create_rotational_sweep, create_taper_extrude_along,
 };
 use solidcore::topology::brep::p1 as brep_p1;
 use solidcore::topology::brep::p2::{ArenaNotifyState, is_manifold_solid};
@@ -48,7 +48,7 @@ use solidcore::topology::brep::p8::{FaceBuildEnv, create_planar_faces_with_3d_cu
 use solidcore::topology::topology_traverser::Marks;
 use solidcore::topology::{Brep, FaceId};
 use solidcore::{EntityRef, SolidError};
-use solidcore_ops::sweep::skin_with_round_walls;
+use solidcore_ops::sweep::{ClosingPart as KPart, skin_with_round_walls};
 
 use super::blend::status;
 use super::{Body, run};
