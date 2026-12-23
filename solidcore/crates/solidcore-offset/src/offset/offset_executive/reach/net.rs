@@ -77,7 +77,7 @@ use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_surface::{BSplineSurface, SurfParamType};
 use crate::nurbs::srf_basic::Direction;
 use crate::nurbs::srf_tool::p1::extract_iso_crv;
-use crate::surface::implicit::Implicit;
+use crate::surface::implicit::{curve_off_bound, Implicit};
 use crate::surface::side::BoxSide;
 use crate::surface::surface::{Surface, SurfaceKind};
 
@@ -172,6 +172,16 @@ enum Part {
     Beyond { at: f64, a: f64, b: f64 },
 }
 
+/// A circle about `axis` through `origin`: its radius `rho` and its height `h` along the
+/// axis from `origin`, enclosed ([`Net::meeting_circle`]).
+#[derive(Debug, Clone, Copy)]
+pub(super) struct MeetingCircle {
+    pub(super) origin: Vec3,
+    pub(super) axis: Vec3,
+    pub(super) rho: Ivl,
+    pub(super) h: Ivl,
+}
+
 /// A bare B-spline net (module docs).
 #[derive(Debug, Clone)]
 pub(super) struct Net {
@@ -204,6 +214,9 @@ pub(super) struct Net {
     offset: Option<f64>,
     /// The base B-spline surface's NURB form, kept for boundary-on-quadric certificates.
     nurb: crate::nurbs::srf_basic::Surface,
+    /// For the net of a surface of revolution (or an offset of one): a point of its axis,
+    /// the axis's unit direction, and the parameter direction round it (0 = u, 1 = v).
+    axis: Option<(Vec3, Vec3, usize)>,
     /// The points of the stations ([`Net::nearest_on_knots`]) the first time they are asked
     /// for: the same for every point looked for, so enclosed once, not once per piece of an
     /// edge (a thread's flank winds many turns: its stations are thousands, and on every
@@ -361,8 +374,18 @@ impl Net {
                     .map(|k| hi.x - k),
             ),
         ];
+        let axis = match surface.kind() {
+            SurfaceKind::SurfOfRevolution(r) => r
+                .position
+                .z_axis()
+                .unitize()
+                .ok()
+                .map(|a| (r.position.origin(), a, usize::from(r.swap_uv()))),
+            _ => None,
+        };
         Ok(Some(Self {
             cn,
+            axis,
             range: [(lo.x, hi.x), (lo.y, hi.y)],
             closed,
             extends,
@@ -1095,6 +1118,185 @@ impl Net {
         };
         let finite = |a: Vec3| a.x.is_finite() && a.y.is_finite() && a.z.is_finite();
         (finite(pt) && finite(su) && finite(sv)).then_some((pt, su, sv))
+    }
+
+    /// Where a surface of revolution closed round its axis crosses a plane, cylinder, cone,
+    /// sphere or torus `q` turned about the same line: a circle about that line, the one
+    /// nearest `near`. Every point of that circle is a meeting, so the distance of a point
+    /// from it is the same however the point is turned about the axis, and no normal section
+    /// of an edge has to be solved.
+    ///
+    /// `q` is taken as coaxial where its axis (a plane's normal; a sphere's centre) is the
+    /// net's within [`super::quadric::near_one_line`]'s rounding. The meeting is proved in
+    /// the meridian through `near`'s foot on the net: one equation, `q` of the net's point,
+    /// in the profile's parameter, by Krawczyk's operator, on `q`'s own nappe and on the
+    /// surface's own profile (not past its ends). That the net's row through it is a circle
+    /// about the axis is proved on the row's control points, not taken from the surface's
+    /// label ([`curve_off_bound`] from the plane across the axis and the cylinder about it,
+    /// each within [`Net::tolerance`]); those bounds widen the radius and height.
+    ///
+    /// `None` for any other net or `q`, or where a step is not proved.
+    ///
+    /// # Errors
+    ///
+    /// A cancel, or those of the row's extraction and of its Bézier decomposition.
+    #[allow(clippy::too_many_lines)] // the meeting's proof and the circle's
+    pub(super) fn meeting_circle(&self, q: &Implicit, near: I3) -> Result<Option<MeetingCircle>> {
+        let Some((origin, axis, round)) = self.axis else {
+            return Ok(None);
+        };
+        if !self.closed.get(round).is_some_and(|&c| c) {
+            return Ok(None);
+        }
+        let x = middle(near);
+        let reach = (x - origin).cross(axis).length();
+        let coaxial = |centre: Vec3, direction: Vec3| {
+            super::quadric::near_one_line(origin, axis, centre, direction, reach).is_some()
+        };
+        let taken = match *q {
+            Implicit::Plane { normal, .. } => normal.unitize().is_ok_and(|n| coaxial(origin, n)),
+            Implicit::Cone {
+                origin: o, axis: a, ..
+            } => coaxial(o, a),
+            Implicit::Sphere { centre, .. } => coaxial(centre, axis),
+            Implicit::Torus {
+                centre, axis: a, ..
+            } => coaxial(centre, a),
+        };
+        if !taken {
+            return Ok(None);
+        }
+        let equation = |p: I3| match *q {
+            Implicit::Plane { origin: o, normal } => {
+                Some((dot(sub(p, point(o)), point(normal)), point(normal)))
+            }
+            _ => quadric_value_and_gradient(q, p),
+        };
+        let Some([u, v]) = self.foot(x, None)? else {
+            return Ok(None);
+        };
+        // `s` runs along the profile, `turn` round the axis
+        let (s0, turn, profile) = if round == 0 { (v, u, 1) } else { (u, v, 0) };
+        let Some(&(low, high)) = self.range.get(profile) else {
+            return Ok(None);
+        };
+        let turn_at = Ivl::from(turn);
+        let uv = |s: Ivl| {
+            if round == 0 {
+                (turn_at, s)
+            } else {
+                (s, turn_at)
+            }
+        };
+        let at = |y: [f64; 1]| -> Result<Linearised<1>> {
+            let [s] = y;
+            let (u, v) = uv(Ivl::from(s));
+            let Some(jet) = self.jet_near(u, v, x)? else {
+                return Ok(None);
+            };
+            let ds = if round == 0 { jet.sv } else { jet.su };
+            Ok(equation(jet.p).map(|(f, g)| ([f.mid()], [[dot(g, ds).mid()]])))
+        };
+        let inverse = |j: &[[f64; 1]; 1]| {
+            let [[a]] = *j;
+            (a.is_finite() && a != 0.0).then(|| [[1.0 / a]])
+        };
+        let Some([root]) = newton([s0], &at, &inverse)? else {
+            return Ok(None);
+        };
+        let Some((_, j)) = at([root])? else {
+            return Ok(None);
+        };
+        let Some(c) = inverse(&j) else {
+            return Ok(None);
+        };
+        let s_root = Ivl::from(root);
+        let value = |_: [Ivl; 1]| -> Result<Option<[Ivl; 1]>> {
+            let (u, v) = uv(s_root);
+            let Some(jet) = self.jet_near(u, v, x)? else {
+                return Ok(None);
+            };
+            Ok(equation(jet.p).map(|(f, _)| [f]))
+        };
+        let jacobian = |y: [Ivl; 1]| -> Result<Option<[[Ivl; 1]; 1]>> {
+            let [ds] = y;
+            let (u, v) = uv(s_root + ds);
+            let Some(jet) = self.jet_near(u, v, x)? else {
+                return Ok(None);
+            };
+            let along = if round == 0 { jet.sv } else { jet.su };
+            Ok(equation(jet.p).map(|(_, g)| [[dot(g, along)]]))
+        };
+        let Some([ds]) = krawczyk([0.0], c, &value, &jacobian)? else {
+            return Ok(None);
+        };
+        let s = s_root + ds;
+        if !(low <= s.lo && s.hi <= high) {
+            return Ok(None);
+        }
+        let (u, v) = uv(s);
+        let Some(met) = self.jet_as_built(u, v, x)? else {
+            return Ok(None);
+        };
+        let on_nappe = matches!(q, Implicit::Plane { .. }) || super::quadric::on_nappe(q, met.p);
+        if !on_nappe {
+            return Ok(None);
+        }
+        // the net's own row through the meeting (an offset's base row: a circle about the
+        // axis is offset to another)
+        let (u, v) = uv(s_root);
+        let Some(base) = self
+            .part_jet_of(
+                Part::On(u.lo, u.hi),
+                Part::On(v.lo, v.hi),
+                Form::Lines,
+                None,
+                None,
+            )?
+            .map(|j| middle(j.p))
+        else {
+            return Ok(None);
+        };
+        let height = (base - origin).dot(axis);
+        let radius = (base - origin - axis * height).length();
+        let direction = if round == 0 {
+            Direction::U
+        } else {
+            Direction::V
+        };
+        let row = BSplineCurve::from_nurb(extract_iso_crv(&self.nurb, root, direction)?, 3, false);
+        let across = Implicit::Plane {
+            origin: origin + axis * height,
+            normal: axis,
+        };
+        let around = Implicit::Cone {
+            origin,
+            axis,
+            radius,
+            tan_angle: 0.0,
+        };
+        let (Some(dh), Some(dr)) = (
+            curve_off_bound(&row, &across)?,
+            curve_off_bound(&row, &around)?,
+        ) else {
+            return Ok(None);
+        };
+        if !(dh <= self.tolerance && dr <= self.tolerance) {
+            return Ok(None);
+        }
+        let from = sub(met.p, point(origin));
+        let h = dot(from, point(axis));
+        let radial = sub(from, scale(point(axis), h));
+        let square = dot(radial, radial);
+        if !(square.lo > 0.0 && square.is_finite() && h.is_finite()) {
+            return Ok(None);
+        }
+        Ok(Some(MeetingCircle {
+            origin,
+            axis,
+            rho: square.sqrt() + Ivl::new(-dr, dr),
+            h: h + Ivl::new(-dh, dh),
+        }))
     }
 
     /// Whether the net closes in at least one parameter direction (e.g. a periodic spline
