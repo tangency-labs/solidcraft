@@ -33446,6 +33446,117 @@ mod pinched_floor {
     }
 }
 
+/// A slab whose end at x = 4 is an upright cylinder of `radius` round an axis `off` to the side,
+/// with a tunnel lofted along x through it and its floor: an arch over sides that lean 4.7
+/// degrees off upright at the back and lean the other way at the front, so they meet the arch at
+/// about 1.2 degrees at the curved wall. Returns it and a point on the arch's edge on that wall.
+fn arch_into_a_curved_wall(radius: f64, off: f64) -> (Body, [f64; 3]) {
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+    let (length, spring) = (4.0, 2.05);
+    let slab = make_box([0.0, -6.0, 0.0], [length + 10.0, 12.0, 8.0]).unwrap();
+    let centre_x = length - det::sqrt(radius * radius - off * off);
+    let wall = make_cylinder([centre_x, -off, -1.0], radius, 10.0).unwrap();
+    let slab = boolean(slab, wall, BooleanOp::Intersect).unwrap().unwrap();
+    let section = |x: f64, lean_degrees: f64, w: f64| {
+        let foot = w + (spring + 1.5) * det::tan(lean_degrees.to_radians());
+        vec![
+            Curve::Line {
+                start: [x, foot, -1.5],
+                end: [x, w, spring],
+            },
+            Curve::Arc {
+                center: [x, 0.0, spring],
+                axis: [1.0, 0.0, 0.0],
+                reference: [0.0, 1.0, 0.0],
+                radius: w,
+                start: 0.0,
+                end: PI,
+            },
+            Curve::Line {
+                start: [x, -w, spring],
+                end: [x, -foot, -1.5],
+            },
+            Curve::Line {
+                start: [x, -foot, -1.5],
+                end: [x, foot, -1.5],
+            },
+        ]
+    };
+    let (back, front) = (-1.0, length + 3.0);
+    let tunnel = solidcore_ops::sweep::loft(
+        &[section(back, 4.725, 2.5), section(front, -1.075, 2.4)],
+        1,
+        true,
+    )
+    .unwrap();
+    let body = boolean(slab, tunnel, BooleanOp::Subtract).unwrap().unwrap();
+    let top = spring + 2.5 - 0.1 * (length - back) / (front - back);
+    (body, [length, 0.0, top])
+}
+
+/// A round of the arch and the sides of a lofted tunnel where it runs into a curved wall
+/// (`arch_into_a_curved_wall`). Each edge of the chain is rounded as its own
+/// face; where two meet, at a station on the line between the arch and a side, the arch's
+/// round crosses the crease between the two a few tolerances before the section they share,
+/// so its rail has a piece on the side face between the zone tolerance and twice it long. The
+/// face's builder matched both its ends to the one vertex and made it an edge from that vertex
+/// to itself, on one face only, and the blend was refused as not a solid at r 0.15 to 0.3. The
+/// piece now ends at a vertex of its own (`topology::brep::p7::make_face_with_curves`), the
+/// stitch of the fillet's faces squeezes it, and the merge covers its ends within the vertex's
+/// tolerance, so the result is a closed valid solid, and each face the round made bends at 1/r.
+#[test]
+fn a_round_of_an_arch_running_into_a_curved_wall_closes_where_its_faces_meet() {
+    use solidcore_ops::face_surface::{Exact, FaceSurface};
+    all_fixes();
+    for (radius, off, r) in [
+        (6.6, 0.8, 0.15),
+        (6.6, 0.8, 0.2),
+        (6.6, 0.6, 0.3),
+        (6.0, 0.8, 0.3),
+    ] {
+        let (b, on_arch) = arch_into_a_curved_wall(radius, off);
+        let arch = solidcore_ops::pick::edges(&b, &[on_arch], 0.3)
+            .unwrap()
+            .unwrap()[0];
+        let chain = tangent_chain(&b, None, &[arch], &[], 2.0_f64.to_radians()).unwrap();
+        assert!(chain.members.len() >= 3, "{radius} {off} r {r}: {chain:?}");
+        let before = volume(&b);
+        let made = blend(&b, Blend::Round, &chain.members, &[r], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("{radius} {off} r {r}: {e:?}"));
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{radius} {off} r {r}: {report}");
+        assert_eq!(b.solid_count().unwrap(), 1, "{radius} {off} r {r}");
+        assert!(
+            volume(&b) < before,
+            "{radius} {off} r {r}: nothing taken off"
+        );
+        let (record, _) = b.to_record().unwrap();
+        assert!(!made.made.is_empty(), "{radius} {off} r {r}");
+        let mut rounds = 0;
+        for &f in &made.made {
+            let round = FaceSurface::of(&record, f).unwrap();
+            // (the faces it trimmed are among those made too)
+            if !matches!(round.exact(), Exact::Blend { .. }) {
+                continue;
+            }
+            rounds += 1;
+            let [du, dv] = round.domain();
+            let k = round
+                .principal_curvatures([(du[0] + du[1]) / 2.0, (dv[0] + dv[1]) / 2.0])
+                .unwrap();
+            let off_round = k
+                .iter()
+                .map(|k| (k.abs() * r - 1.0).abs())
+                .fold(f64::INFINITY, f64::min);
+            assert!(
+                off_round < 1e-6,
+                "{radius} {off} r {r}: face {f} bends {k:?}"
+            );
+        }
+        assert!(rounds > 0, "{radius} {off} r {r}: no round made");
+    }
+}
+
 /// tangency-labs/solidcraft#34107: rounding the rim of an off-axis cylinder cut (`r = 15`,
 /// `z = 10.1`) through a sphere (`R = 25` at origin) must succeed at `r = 2`, `r = 6`, and
 /// `r = 8` (instead of refusing `r = 6` and `r = 8` with `TooLarge { size: 3.714875 }` where
