@@ -1644,8 +1644,8 @@ impl FilletSession<'_> {
         // does. Where the chain's edges between planes ask for another offset, taking theirs
         // makes it another size (#36730): it keeps its own, and the chain's other edges are held
         // station by station, as between two edges between planes that differ. Two distances are
-        // held or refused, never built with one offset for the chain: at a strongly slanted end
-        // that took the straight edge several times too deep, or not at all (#37207). An angle or
+        // held or refused, never built with one offset for the chain: at a slanted end
+        // that took the straight edge up to several times too deep, or not at all (#37207). An angle or
         // a chord has no station solve, and may still be built so, as before.
         if !conic {
             let one_offset = super::open_chains_one_offset();

@@ -9786,7 +9786,8 @@ fn held_or_one_offset<T>(body: &Body, attempt: impl Fn() -> Result<T>) -> Result
         Err(_) if open_chains_held_stationwise() == before => made,
         // a refusal as too large for its faces (the room checks of a chamfer held at every
         // station: its band's room, its ends' side edges) stands only where main's one offset
-        // is refused too: a size main builds is never refused here. Then the held chamfer's
+        // is refused too: a size main builds is never refused here, but where the straight edge
+        // keeps its own distances (above). Then the held chamfer's
         // refusal, naming its own fit, is the answer
         Err(Error::TooLarge { .. }) => match again() {
             Ok(built) => Ok(built),
