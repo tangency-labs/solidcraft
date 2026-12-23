@@ -619,10 +619,8 @@ fn a_result_that_fails_more_of_the_check_is_refused() {
     let Err(ConvertRefusal::Check { tests }) = stays_valid(&cube, &after, &[]) else {
         panic!("a corner off its edges passed")
     };
-    assert!(
-        !tests.is_empty() && tests.iter().all(|t| t.contains("::Test #")),
-        "{tests:?}"
-    );
+    // the edges no longer end where their curves do; the pointer check finds that and stops there
+    assert_eq!(tests, ["SmBrep::Test #61 Valid", "AssertValid skipped"]);
     assert_eq!(stays_valid(&moved, &after, &[]), Ok(()));
     // converted as it came, the cube with the loose corner fails no more than it did
     let far = (0..moved.faces.len())
