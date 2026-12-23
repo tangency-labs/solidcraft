@@ -551,7 +551,9 @@ fn fitted(
     notes.push(Note::Fit(Warning::TooLong));
     // Letters this size would fill the box, rows and all, and a quarter more: none larger fit, and the largest
     // that do are seldom under half of it, however long the text is.
-    let (long, pitch) = (own.lines.iter().map(|(_, wide)| wide).sum::<f64>().max(EPS) / cap_mm, own.pitch / cap_mm);
+    // The length is that of its rows end to end, which have one space for each run of them.
+    let end_to_end = fonts.rows(value, cap_mm, ONE_ROW_MM, style)?;
+    let (long, pitch) = (end_to_end.lines.iter().map(|(_, wide)| wide).sum::<f64>().max(EPS) / cap_mm, own.pitch / cap_mm);
     let filled = (width * pitch + ((width * pitch).powi(2) + 4.0 * pitch * long * width * value_box.size().y).sqrt()) / (2.0 * pitch * long);
     let mut high = (filled * 1.25).min(least);
     let rows = loop {
@@ -572,6 +574,9 @@ fn fitted(
         }
     }
 }
+
+/// A width no text reaches, in millimetres: a paragraph stays on one row.
+const ONE_ROW_MM: f64 = 1e9;
 
 /// How many sizes [`fitted`] tries between the largest that fits and the smallest that doesn't: the last is
 /// less than 0.01 mm from it.

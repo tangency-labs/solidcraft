@@ -1443,6 +1443,26 @@ fn the_narrowest_box_and_the_longest_text_are_whole_and_noted() {
     assert!(widest(&lines) <= 3.0 + 1e-6 && at.y - lines.pitch * (lines.lines.len() - 1) as f64 >= -1e-6, "{} rows", lines.lines.len());
 }
 
+/// Words pasted with runs of spaces between them are as large as the same words with one, too long or not
+/// (#22084): a row has one space for a run.
+#[test]
+fn runs_of_spaces_make_no_letters_smaller() {
+    let fonts = solidcraft_sketch::PaperFonts::new("", "en", true);
+    let block = solidcraft_geom::title_block::default_block();
+    let CellKind::Text(text) = &block.cells.iter().find(|c| c.name == "general_tolerances").unwrap().kind else { panic!("a text cell") };
+    let value_box = Aabb2 { min: Vec2::ZERO, max: Vec2::new(65.5, 5.4) };
+    for words in [18, 300] {
+        let set = |space: &str| {
+            let mut notes = Vec::new();
+            let (lines, _) = value_lines(text, value_box, &fonts, &vec!["Wm"; words].join(space), false, false, &mut notes).unwrap();
+            (lines.lines, lines.pitch, notes)
+        };
+        let one = set(" ");
+        assert_eq!(one.2.contains(&Note::Fit(Warning::TooLong)), words == 300, "{:?}", one.2);
+        assert_eq!(set(&" ".repeat(10)), one, "{words} words");
+    }
+}
+
 /// A Japanese or Chinese text has no spaces to break at, and still takes the second row of a box as wide as the
 /// general tolerances' and two rows high, broken between characters: it isn't too long while a row stands
 /// empty (#22084). A drawing that prints as it was saved breaks at spaces alone, as before. The
