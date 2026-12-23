@@ -19762,6 +19762,12 @@ fn blend_raw(
     // And what it does at the far edge of a face it is bigger than (#36390), for the same reason.
     let _overflow_scope = match &f.kind {
         FeatureKind::Chamfer { overflow, .. } => Some(kernel::fillet_overflow_scope(overflow.kernel())),
+        // A fillet's only where it rolls past and carries a low wall on (#27370). One keeping the
+        // edges is left to the scope around the feature: its retry holds another choice there. Its
+        // copies, and those of the other choices, build the same with none held.
+        FeatureKind::Fillet { overflow: crate::FilletOverflow::RollPast, .. } => {
+            Some(kernel::fillet_overflow_scope(kernel::FilletOverflow::RollPast))
+        }
         _ => None,
     };
     #[cfg(test)]

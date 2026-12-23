@@ -590,6 +590,62 @@ fn a_round_past_a_low_wall_rolling_past_saved_by_0_62_0_reopens_as_saved() {
     assert_opens_with_the_edge_contact_round(&mut scripted, "roll_past_keep_wall_edges");
 }
 
+/// `fillet-low-wall-0.70.0.sc`, saved by the 0.70.0 release (format 99) from the same three commands
+/// as `fillet-low-wall-0.62.0.sc`. 0.70.0 built the edge-contact round too and saved
+/// `overflow: roll_past`, so the format step must read it as well: the design opens as saved,
+/// nothing is said to have come out differently, and a wider plate keeps that round.
+#[test]
+fn a_round_past_a_low_wall_rolling_past_saved_by_0_70_0_reopens_as_saved() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/fillet-low-wall-0.70.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(!said.contains("came out differently"), "{said}");
+    assert_opens_with_the_edge_contact_round(&mut s, "roll_past_keep_wall_edges");
+    run(&mut s, "timeline.edit", json!({"feature": "Box1", "set": {"length": "50 mm"}}));
+    let (got, want) = (volume(&mut s), 5160.0 + 1200.0 + 24.0 * edge_contact_section(2.0, 1.0));
+    assert!((got - want).abs() < 1e-6, "{got} vs {want}");
+}
+
+/// Rolling past, every copy of a fillet beside a low wall carries its wall on as the original does,
+/// and so does the round on every body of one fillet over two (#27370): a step 24 long and 1 high right
+/// across its plate, its foot rounded 2, adds `carried_on_section(2, 1)` along 24 wherever it is built. With the other
+/// choices each keeps its wall's top edge.
+#[test]
+fn every_copy_of_a_round_past_a_low_wall_carries_its_wall_on() {
+    let choices = [
+        ("roll_past", 24.0 * carried_on_section(2.0, 1.0)),
+        ("roll_past_keep_wall_edges", 24.0 * edge_contact_section(2.0, 1.0)),
+        ("keep_edges", 24.0 * edge_contact_section(2.0, 1.0)),
+    ];
+    for (overflow, round) in choices {
+        for (copy, params) in [
+            ("solid.pattern.rectangular", json!({"features": ["Step", "Round"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 50})),
+            ("solid.mirror", json!({"features": ["Step", "Round"], "plane": {"origin": [50, 0, 0], "normal": [1, 0, 0]}})),
+        ] {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"length": 100, "width": 24, "height": 5, "body_name": "Main"}));
+            let step = json!({"length": 15, "width": 24, "height": 1, "corner": [0, 0, 5], "operation": "join", "targets": ["Main"], "name": "Step"});
+            run(&mut s, "solid.box", step);
+            run(&mut s, "solid.fillet", json!({"edges": [[15, 12, 5]], "radius": 2, "overflow": overflow, "name": "Round"}));
+            run(&mut s, copy, params);
+            let (got, want) = (volume(&mut s), 12_000.0 + 2.0 * (360.0 + round));
+            assert!((got - want).abs() < 1e-6, "{overflow}, {copy}: {got} vs {want}");
+        }
+        let mut s = Session::default();
+        for (body, x) in [("A", 0), ("B", 100)] {
+            run(&mut s, "solid.box", json!({"length": 40, "width": 24, "height": 5, "corner": [x, 0, 0], "operation": "new", "body_name": body}));
+            let step = json!({"length": 15, "width": 24, "height": 1, "corner": [x, 0, 5], "operation": "join", "targets": [body]});
+            run(&mut s, "solid.box", step);
+        }
+        run(&mut s, "solid.fillet", json!({"edges": [[15, 12, 5], [115, 12, 5]], "radius": 2, "overflow": overflow}));
+        for body in ["A", "B"] {
+            let got = solidcraft_kernel::measure(&s.model.state().body(body).unwrap().body).unwrap().volume;
+            assert!((got - 5160.0 - round).abs() < 1e-6, "{overflow}, body {body}: {got}");
+        }
+    }
+}
+
 /// `fillet-keep-edge-convex-0.55.0.sc`, saved by the 0.55.0 release (format 78) with its model from
 /// the commands `solid.box` 40 x 30 x 10 and `solid.fillet` of the top front edge (20, 0, 10), r 15,
 /// `fit: keep_edge`. The round is bigger than the 10 mm front face; 0.55.0 rolled past it and saved
