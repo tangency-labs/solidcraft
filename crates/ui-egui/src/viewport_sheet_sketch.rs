@@ -346,3 +346,7 @@ fn paint(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "viewport_sheet_sketch_tests.rs"]
+mod tests;
