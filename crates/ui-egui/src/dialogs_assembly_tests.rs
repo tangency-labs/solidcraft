@@ -7028,6 +7028,40 @@ fn edit_surface_change_made_from_the_root_on_a_moved_part_keeps_its_points() {
     }
 }
 
+/// Edit Feature of a Surface Fillet made with the root active on a wall in a moved part (8 along
+/// y) and saved by 0.70.0, whose points are in the root's frame (#37978): the form opens with both
+/// surfaces, and OK on it unchanged puts the round where they meet, with the points now kept on
+/// their bodies. The floor is 40 by 33 and the wall 40 by 20, 15 from the floor's edge: the round
+/// alone is `40 pi`, y 15 to 17, and both trimmed are `520 + 720 + 40 pi`.
+#[test]
+fn edit_surface_fillet_saved_by_0_70_0_on_a_moved_part_opens_and_rounds_the_corner() {
+    let round = 40.0 * std::f64::consts::PI;
+    for (file, body, area, low, high) in [
+        ("surface-fillet-both-moved-part-0.70.0.sc", "Wall", 1240.0 + round, 15.0, 30.0),
+        ("surface-fillet-round-alone-moved-part-0.70.0.sc", "Round", round, 15.0, 17.0),
+    ] {
+        let mut h = crate::scenario::Harness::new();
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../engine/src/tests/fixtures").join(file);
+        h.app.run("doc.open", json!({ "path": path })).unwrap();
+        h.app.session.settle_recheck(true);
+        let id = h.app.session.doc.features.iter().find(|f| matches!(f.kind, solidcraft_engine::doc::FeatureKind::SurfaceFillet { .. })).unwrap().id;
+        h.app.edit_feature(id);
+        let d = h.app.dialog.take().unwrap_or_else(|| panic!("{file}: no dialog"));
+        crate::dialogs::run_dialog(&mut h.app, &d).unwrap_or_else(|e| panic!("{file}: {e}"));
+        let state = h.app.session.world_state().unwrap();
+        let shown = state.bodies.iter().find(|b| b.name == body).unwrap_or_else(|| panic!("{file}: no {body}"));
+        let m = solidcraft_engine::kernel::measure(&shown.body).unwrap();
+        let got = m.area;
+        assert!((got - area).abs() < 1e-3, "{file}: area {got}, not {area}");
+        let (min, max) = (m.bbox.min, m.bbox.max);
+        assert!((min.y - low).abs() < 1e-3 && (max.y - high).abs() < 1e-3, "{file}: y {} to {}", min.y, max.y);
+        let solidcraft_engine::doc::FeatureKind::SurfaceFillet { picks_on_bodies, .. } = &h.app.session.doc.feature(id).unwrap().kind else {
+            unreachable!()
+        };
+        assert!(*picks_on_bodies, "{file}: the points are kept on their bodies");
+    }
+}
+
 /// Edit Feature of a pattern or a mirror of bodies made before its part was placed: OK on an
 /// unchanged form pinned the feature to the first placement the shown body name resolves to, so
 /// the part's other placements lost their copies.
