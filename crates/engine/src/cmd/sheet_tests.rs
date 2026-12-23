@@ -14033,19 +14033,21 @@ fn a_trapezoid_profile_flange_leans_across_its_bend_and_unfolds() {
     // A rectangle: 2 × (100 × 46 + 100 × (w + 16)) = 12400 + 300π.
     //
     // The trapezoid 0…100 on the edge and 20…80 at 20 moves in 1 for each mm out. Past the bend it
-    // is as drawn: 92 wide at 4 out and 60 at 20, 76 × 16 = 1216. In the bend, a point d in from
-    // the flange's tangent line toward the sharp lies s = 3·atan(d / r) along the zone, r the
-    // radius of the sheet's surface, and the side there is u = 4 − d in from the bend's end.
-    // Turning up (r = R + T = 4) the side reaches the sharp at s = 3π/4 = w/2, so each side takes
-    // ∫₀^{3π/4} (4 − 4·tan(s/3)) ds = 3π − 12·ln √2 = 3π − 6 ln 2.
-    // Turning down (flipped) the sheet's surface is the inside, r = R = 2, and its sharp lies
-    // T = 2 short of the drawn edge: ∫₀^{3π/4} (4 − 2·tan(s/3)) ds = 3π − 6·ln √2 = 3π − 3 ln 2.
+    // is as drawn: 92 wide at 4 out and 60 at 20, 76 × 16 = 1216. In the bend the side is carried
+    // along the rays from the bend's axis onto the sheet's surface, of radius r: the ray φ round
+    // from the flange's tangent line meets it r·tan φ toward the sharp, where the side is
+    // u = 4 − r·tan φ in from the bend's end, s = 3 φ along the zone, up to φ = π/4 (s = 3π/4 =
+    // w/2). Each side takes ∫₀^{3π/4} (4 − r·tan(s/3)) ds = 3π − 3 r·ln √2.
+    // Turning up (not flipped) the sheet's surface is the base's top face, the inside of the
+    // bend: r = R = 2, 3π − 3 ln 2 a side, and its sharp lies T = 2 past the drawn edge, where the
+    // side is still 2 in. Turning down (flipped) it is the outside, r = R + T = 4: 3π − 6 ln 2,
+    // and the side reaches its sharp at the bend's end.
     // Area = 4600 + (100 w − 2 × side) + 1216.
     let trapezoid = [[0.0, 0.0], [100.0, 0.0], [80.0, 20.0], [20.0, 20.0]];
     let square = [[0.0, 0.0], [100.0, 0.0], [100.0, 20.0], [0.0, 20.0]];
     let ln2 = 2f64.det_ln();
     let w = 1.5 * PI;
-    for (flip, side) in [(false, 3.0 * PI - 6.0 * ln2), (true, 3.0 * PI - 3.0 * ln2)] {
+    for (flip, side) in [(false, 3.0 * PI - 3.0 * ln2), (true, 3.0 * PI - 6.0 * ln2)] {
         let what = format!("flip {flip}");
         let mut rectangle = redrawn_profile_flange(&square, flip);
         assert!((volume(&mut rectangle) - (12400.0 + 300.0 * PI)).abs() < 1e-2, "{what}: {}", volume(&mut rectangle));
@@ -14057,14 +14059,14 @@ fn a_trapezoid_profile_flange_leans_across_its_bend_and_unfolds() {
         assert!(body.validity().is_empty() && body.shell_count() == 1, "{what}: {:?}", body.validity());
         // The flat's corners, in the base sketch's frame: the base, the zone's middle where the
         // two halves of each end meet, the flange's tangent line 4 in from each end, and its top.
-        // Turned down, the drawn side meets the sharp of the sheet's surface 2 in.
+        // Turned up, the drawn side meets the sharp of the sheet's surface 2 in.
         let f = flat(&mut s);
         let got: Vec<(f64, f64)> = f["outline"][0]
             .as_array()
             .map(|l| l.iter().map(|p| (p[0].as_f64().unwrap_or(f64::NAN), p[1].as_f64().unwrap_or(f64::NAN))).collect())
             .unwrap_or_default();
         let (mid, far, top) = (4.0 - w / 2.0, 4.0 - w, 4.0 - w - 16.0);
-        let in_at_sharp = if flip { 2.0 } else { 0.0 };
+        let in_at_sharp = if flip { 0.0 } else { 2.0 };
         for (x, y) in [(0.0, 50.0), (in_at_sharp, mid), (4.0, far), (20.0, top)] {
             for x in [x, 100.0 - x] {
                 assert!(got.iter().any(|q| (q.0 - x).abs() < 1e-6 && (q.1 - y).abs() < 1e-6), "{what}: no corner at ({x}, {y}) in {f}");
@@ -14084,11 +14086,12 @@ fn a_profile_flange_with_sides_leaning_in_or_out_builds() {
     // Where the base runs on past an end it has a relief 2.5 wide and 6.25 deep.
     //
     // A side that moves 0.5 for each mm out takes (leaning in) or adds (leaning out):
-    // past the bend ∫₅²⁰ 0.5 h dh = 93.75 of area, × 2.5 = 234.375; in the bend, at s along the
-    // zone from the flange's tangent line, 0.5 × (5 − 5·tan(s / 3.6)) for s up to 3.6 π/4, the
-    // area 2.5 × (0.9π − 1.8 ln 2), and the metal for each flat area there is
-    // 4.6875π / 1.8π of it: 11.71875 × (π/2 − ln 2) in all.
-    let side = 234.375 + 11.71875 * (PI / 2.0 - 2f64.det_ln());
+    // past the bend ∫₅²⁰ 0.5 h dh = 93.75 of area, × 2.5 = 234.375. In the bend the side is
+    // carried along the rays from the bend's axis onto the sheet's surface, the inside of this
+    // bend, of radius R = 2.5: at s = 3.6 φ along the zone from the flange's tangent line it is
+    // 0.5 × (5 − 2.5·tan φ), for φ up to π/4. That is 2.5 × (0.9π − 0.9 ln 2) of area, and the
+    // metal for each flat area there is 4.6875π / 1.8π of it: 5.859375 × (π − ln 2) in all.
+    let side = 234.375 + 5.859375 * (PI - 2f64.det_ln());
     // Each profile, its bottom line's length, the reliefs, and the sides leaning out less those in.
     let cases: [([[f64; 2]; 4], f64, f64, f64); 4] = [
         ([[20.0, 0.0], [80.0, 0.0], [70.0, 20.0], [30.0, 20.0]], 60.0, 2.0, -2.0),
