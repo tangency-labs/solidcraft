@@ -135,10 +135,12 @@ solidcraft-cli run part.sc --param width=30mm --param depth=width/2 --out part.s
 `run` checks each step against its command's parameter contract, for the commands that have one
 (`describe_command` in the MCP server shows them). A misspelt optional key, such as `operaton` for
 `solid.box`'s `operation`, is ignored, and the step builds without it, so `run` prints
-``script.json: step 1: unknown key `operaton`; did you mean `operation`?`` on stderr. The model,
-stdout and the exit status stay as they are without the check. `--param-check off` checks nothing;
-`--param-check strict` stops the run at that step, and nothing is written; `--param-check warn`, given
-by name, also adds the warnings to the step's result (`param_warnings`) with `--results`.
+``script.json: step 1: unknown key `operaton`; did you mean `operation`?`` on stderr. The model
+and the exit status stay as they are without the check, and with `--results` the step's result has
+the warnings too (`param_warnings`), for a program that reads only the JSON. On stderr a script gets
+20 such lines at most, then one that says how many more there were; `--param-check warn` prints them
+all. `--param-check off` checks nothing, and `--param-check strict` stops the run at that step, and
+nothing is written.
 
 ## Results, timings and profiles
 
