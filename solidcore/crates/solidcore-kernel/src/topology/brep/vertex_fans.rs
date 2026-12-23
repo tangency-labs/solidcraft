@@ -40,6 +40,7 @@ use crate::geom::object::NotifyOperation;
 use crate::kernel::Kernel;
 use crate::math::Vec3;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
+use crate::surface::surface::p5::DropPointOptions;
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::{
     vertex, vertexuse, Brep, EdgeId, EdgeuseId, EdgeuseOwner, FaceId, FaceuseId, Loop, Loopuse,
@@ -536,7 +537,7 @@ pub fn join_faces_at_corner(
             k,
             vertex::point(b, w)?,
             &whole,
-            &Default::default(),
+            &DropPointOptions::default(),
         )?;
         if !dropped.success || dropped.gap > vertex::tolerance(b, w)? {
             return Ok(false);
