@@ -740,6 +740,30 @@ fn the_search_key_opens_the_box_in_its_own_window_only() {
         to(&mut h, children[1], closes);
         assert!(!h.app.ui.palette_open && shown(&h).is_empty(), "input in another window closes it");
     }
+    // S in another window moves the open box there.
+    to(&mut h, children[0], type_key(egui::Key::S, "s"));
+    to(&mut h, children[1], type_key(egui::Key::S, "s"));
+    assert_eq!(shown(&h), vec![children[1]], "S moves the open box");
+    to(&mut h, children[1], type_key(egui::Key::Escape, ""));
+
+    // In clean view the box takes Esc and a click first; the next Esc leaves clean view.
+    let ids = crate::documents::view_window_ids(&h.app);
+    let (tab, clean) = ids.into_iter().find(|(tab, id)| crate::view_windows::viewport_id(*tab, *id) == children[1]).unwrap();
+    h.app.run("tab.window.clean", json!({"window": clean, "on": true})).unwrap();
+    let is_clean = |h: &Harness| h.app.view_windows.clean.contains(&(tab, clean));
+    for (opened, closes) in [
+        (children[1], type_key(egui::Key::Escape, "")),
+        (children[0], type_key(egui::Key::Escape, "")),
+        (children[0], click(egui::pos2(500.0, 400.0), egui::PointerButton::Primary)),
+    ] {
+        to(&mut h, opened, type_key(egui::Key::S, "s"));
+        assert_eq!(shown(&h), vec![opened]);
+        to(&mut h, children[1], closes);
+        assert!(!h.app.ui.palette_open && is_clean(&h), "it closes the box opened in {opened:?} and clean view stays");
+    }
+    to(&mut h, children[1], type_key(egui::Key::Escape, ""));
+    assert!(!is_clean(&h), "Esc with no box open leaves clean view");
+
     to(&mut h, children[0], type_key(egui::Key::S, "s"));
     assert_eq!(shown(&h), vec![children[0]]);
     let ids = crate::documents::view_window_ids(&h.app);

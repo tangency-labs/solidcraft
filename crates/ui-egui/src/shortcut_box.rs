@@ -325,6 +325,15 @@ pub(crate) fn open_here(app: &SolveApp) -> bool {
     app.ui.palette_open && app.sbox.window == this_window(app)
 }
 
+/// Closes the box open in another window on a click or Esc in this one, as a click outside it does
+/// there.
+pub(crate) fn dismiss_elsewhere(app: &mut SolveApp, ctx: &egui::Context) {
+    if app.ui.palette_open && !open_here(app) && ctx.input(|i| i.pointer.any_pressed() || i.key_pressed(egui::Key::Escape)) {
+        close(app);
+        ctx.request_repaint();
+    }
+}
+
 /// Closes the box when the view window it is open in is gone.
 pub(crate) fn retain_window(app: &mut SolveApp, windows: &[(u64, WindowId)]) {
     if app.ui.palette_open && app.sbox.window.is_some_and(|window| !windows.contains(&window)) {
@@ -385,11 +394,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let t = Tokens::get();
     let screen = ctx.content_rect();
     let open = open_here(app);
-    // Open in another window: a click or Esc in this one closes it, as a click outside it does there.
-    if app.ui.palette_open && !open && ctx.input(|i| i.pointer.any_pressed() || i.key_pressed(egui::Key::Escape)) {
-        close(app);
-        ctx.request_repaint();
-    }
+    dismiss_elsewhere(app, ctx);
     let elsewhere = app.ui.palette_open && !open;
     // Respect egui's instant/reduced animation policy, with a 120 ms upper bound.
     let progress = ctx.animate_bool_with_time_and_easing(

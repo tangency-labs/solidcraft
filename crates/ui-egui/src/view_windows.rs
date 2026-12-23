@@ -34,7 +34,7 @@ pub(crate) struct Windows {
     choices: Vec<WindowChoice>,
     foreign_views: Vec<(WindowId, DesignView)>,
     strip_order: std::collections::BTreeMap<u64, Vec<u64>>,
-    clean: std::collections::BTreeSet<(u64, WindowId)>,
+    pub(crate) clean: std::collections::BTreeSet<(u64, WindowId)>,
     root_placement: Option<WindowPlacement>,
     pending_root_placement: Option<(u64, WindowPlacement)>,
     pending_child_placements: std::collections::BTreeSet<(u64, WindowId)>,
@@ -879,6 +879,8 @@ pub(crate) fn show_clean(app: &mut SolveApp, ui: &mut Ui) {
     // Search commands opened by its key; without a ribbon there is no closed field to draw.
     if crate::shortcut_box::open_here(app) {
         crate::shortcut_box::show(app, ui.ctx());
+    } else {
+        crate::shortcut_box::dismiss_elsewhere(app, ui.ctx());
     }
 }
 

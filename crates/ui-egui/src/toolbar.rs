@@ -3542,8 +3542,10 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
     }
     crate::sketch3d::follow_view(app);
     crate::sketch3d::tab_shortcut(app, ctx);
-    // Insert Design's options panel and configuration picker handle Escape before clean view.
+    // Insert Design's options panel and configuration picker, and an open Search commands box,
+    // handle Escape before clean view.
     if crate::view_windows::is_clean(app)
+        && !app.ui.palette_open
         && app.insert_design_options.is_none()
         && !matches!(app.dialog.as_ref().map(|dialog| &dialog.kind), Some(crate::dialogs::Kind::InsertDesign(_)))
         && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
@@ -3684,11 +3686,14 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
             return;
         }
     }
+    // Search commands open in another window takes only Escape here, which closes it: S moves it to
+    // this window (#36860).
+    let search_has_key = crate::shortcut_box::open_here(app) || (app.ui.palette_open && ctx.input(|input| input.key_pressed(egui::Key::Escape)));
     if popup_owner
         || inline_editor
         || chat_owner
         || crate::ui_kit::text_edit_owned_escape(ctx)
-        || (crate::viewport_status::enabled(app) && app.ui.palette_open)
+        || (crate::viewport_status::enabled(app) && search_has_key)
         || (ctx.egui_wants_keyboard_input() && !(crate::viewport_status::enabled(app) && app.viewport_status.owns_focus(ctx)))
     {
         if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
