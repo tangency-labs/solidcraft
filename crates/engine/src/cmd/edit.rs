@@ -2089,7 +2089,7 @@ fn command_profiles(s: &mut Session, set: &Value, before: &Value, cmd: &str) -> 
 
 /// Fields of a stored feature left out of its definition: bookkeeping timeline.edit recomputes, and
 /// the name and suppression, which timeline.rename and timeline.suppress change.
-const NOT_EDITABLE: &[&str] = &["id", "type", "name", "suppressed", "param_names", "edge_refs", "edge_names", "face_names"];
+const NOT_EDITABLE: &[&str] = &["id", "type", "name", "suppressed", "param_names", "edge_refs", "edge_names", "face_names", "face_name_face_counts"];
 
 /// A construction reference given in part (`{"name": "B"}`, from `axis.name`) takes the `type` of
 /// the stored one at the same place, so [`resolve_feature_names`] reads its name (#28953).
@@ -3001,11 +3001,14 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     if nf.kind.face_points() != f.kind.face_points() || f.kind.face_point_fields().iter().any(|path| sets_path(set, path)) {
         if nf.kind.face_points().is_empty() {
             nf.face_names.clear();
+            nf.face_name_face_counts.clear();
         } else if unbuilt_before {
             return Err(picks_past_marker(cmd, &f.name, "picked faces"));
         } else {
             s.flush_deferred_edits();
-            nf.face_names = solidcraft_doc::face_point_names(&s.doc, &s.model.state_before(id), &nf.kind, nf.component)?;
+            let state = s.model.state_before(id);
+            nf.face_names = solidcraft_doc::face_point_names(&s.doc, &state, &nf.kind, nf.component)?;
+            nf.face_name_face_counts = solidcraft_doc::numbered_face_counts(&state, &nf.face_names);
             nf.plain_face_names = false;
             nf.piece_face_names = false;
         }
@@ -5104,13 +5107,13 @@ fn keep_object_refs(old: &Feature, new: &mut Feature, given: [bool; 3]) {
             let from_at = usize::from(named[0]);
             let to2_at = from_at + usize::from(named[1]);
             if named[2] && !now[2] && to2_at < new.face_names.len() {
-                new.face_names.remove(to2_at);
+                remove_face_name(new, to2_at);
             }
             if named[1] && !now[1] && from_at < new.face_names.len() {
-                new.face_names.remove(from_at);
+                remove_face_name(new, from_at);
             }
             if named[0] && !now[0] && !new.face_names.is_empty() {
-                new.face_names.remove(0);
+                remove_face_name(new, 0);
             }
         }
         (FeatureKind::Revolve { to: a, to_ref: was, .. }, FeatureKind::Revolve { to: b, to_ref: is, .. }) if !given[0] => {
@@ -5118,7 +5121,7 @@ fn keep_object_refs(old: &Feature, new: &mut Feature, given: [bool; 3]) {
             *is = if same(*a, *b) { was.clone() } else { None };
             // A revolve's only face pick is `to`, so its name is the first.
             if named && is.is_some() && !new.face_names.is_empty() {
-                new.face_names.remove(0);
+                remove_face_name(new, 0);
             }
         }
         (FeatureKind::Hole { to: a, to_ref: was, .. }, FeatureKind::Hole { to: b, to_ref: is, points, .. }) if !given[0] => {
@@ -5127,10 +5130,23 @@ fn keep_object_refs(old: &Feature, new: &mut Feature, given: [bool; 3]) {
             // The names follow the picks: the position, when it is one, then To.
             let to_at = usize::from(points.is_none());
             if named && is.is_some() && to_at < new.face_names.len() {
-                new.face_names.remove(to_at);
+                remove_face_name(new, to_at);
             }
         }
         _ => {}
+    }
+}
+
+/// Removes the face name at `at` and the count saved with it ([`Feature::face_name_face_counts`]).
+fn remove_face_name(f: &mut Feature, at: usize) {
+    if at < f.face_names.len() {
+        f.face_names.remove(at);
+    }
+    if at < f.face_name_face_counts.len() {
+        f.face_name_face_counts.remove(at);
+    }
+    while f.face_name_face_counts.last() == Some(&0) {
+        f.face_name_face_counts.pop();
     }
 }
 
@@ -6227,8 +6243,24 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
             *at = was_at.clone();
             // The entry face's name the snapped point took would move the position back onto
             // the face at every rebuild: the position keeps the name it had (its slot is first).
-            if let Some(name) = new.face_names.get_mut(0) {
-                *name = old.face_names.first().cloned().unwrap_or_default();
+            if !new.face_names.is_empty() {
+                let was = old.face_names.first().cloned().unwrap_or_default();
+                let count = if was.is_empty() { 0 } else { old.face_name_face_counts.first().copied().unwrap_or(0) };
+                new.face_names[0] = was;
+                if count != 0 {
+                    let len = new.face_names.len();
+                    if new.face_name_face_counts.len() < len {
+                        new.face_name_face_counts.resize(len, 0);
+                    }
+                    new.face_name_face_counts[0] = count;
+                } else {
+                    if let Some(slot) = new.face_name_face_counts.first_mut() {
+                        *slot = 0;
+                    }
+                    while new.face_name_face_counts.last() == Some(&0) {
+                        new.face_name_face_counts.pop();
+                    }
+                }
             }
         }
     }
@@ -6461,6 +6493,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         slot.edge_refs = new.edge_refs;
         slot.edge_names = new.edge_names;
         slot.face_names = new.face_names;
+        slot.face_name_face_counts = new.face_name_face_counts;
         slot.plain_face_names = new.plain_face_names;
         slot.piece_face_names = new.piece_face_names;
         slot.param_names = param_names;

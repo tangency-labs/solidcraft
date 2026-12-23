@@ -5506,6 +5506,41 @@ pub(crate) fn local_operation_simple_for_thread(
     result
 }
 
+/// (not upstream) The first, as-given attempt of [`local_operation_simple`] alone, with no
+/// complete-cone contraction and no seam-clearing retry: for a caller checking that attempt's
+/// own refusal.
+pub fn local_operation_simple_as_given(
+    kernel: &mut Kernel,
+    b: &mut Brep,
+    faces: &[FaceId],
+    surfaces: Vec<crate::surface::surface::Surface>,
+) -> Result<()> {
+    let saved_key = b.key();
+    b.set_key(attributes::original_key(EntityRef::Brep(BrepId::from_index(0))).key);
+    let mut records = attributes::simple_records(b);
+    let mut store = AttributeStore::default();
+    let mut notifications = OffsetNotifications {
+        records: &mut records,
+        attributes: &mut store,
+        original_key_of: &attributes::original_key,
+        result_key_of: &attributes::result_key,
+        original_curve_ref: &attributes::original_curve,
+        result_curve_ref: &attributes::result_curve,
+        boolean_source_lists: &attributes::source_lists,
+        result_brep: attributes::result_key(EntityRef::Brep(BrepId::from_index(0))),
+        merge_identities: Some(&attributes::SimpleIdentities),
+    };
+    let result = crate::topology::brep::local_operation::local_operation_as_given(
+        kernel,
+        b,
+        faces,
+        surfaces,
+        &mut notifications,
+    );
+    b.set_key(saved_key);
+    result
+}
+
 /// Carries the own attributes of each entity of `source` in `pairs` (the selected face, and
 /// its rims on the ends the sweep caps) onto its partner of a static local operation's swept
 /// tool (its wall, and the wall's rims on those ends), using the normal Copy handlers and

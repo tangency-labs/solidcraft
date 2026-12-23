@@ -16,6 +16,10 @@
 //! where it lies, so a split one is the piece the reference's point lies on (see
 //! [`locate_level_face_on_body`], #22281). A face whose name was worked out from
 //! geometry, found where the reference's point no longer lies, is reported: only geometry decided.
+//! So is a face named only by its place among a feature's faces (`F2:face:41`), except that a
+//! rebuild which renumbered the feature's faces finds it where the saved pick lies
+//! ([`numbered_face_at`]); a face a file numbered (a linked or imported body's) keeps its number,
+//! which Update Links keeps meaning the same face.
 //! Saved numbered Project links also have a compatibility check for a whole face that
 //! contains the saved pick and comes directly from its original construction feature.
 //! This check is local to manual sketch projection. A thread alone also finds a round side
@@ -2197,6 +2201,38 @@ fn numbered_face_name(name: &str) -> Option<&str> {
     (stem.strip_prefix('F').is_some_and(digits) && digits(k)).then_some(stem)
 }
 
+/// How many faces of the feature each numbered face name in `names` names (`F2:face:41` → the
+/// faces named `F2:…`) in `st`: 0 for any other name, or a name that finds no face there. A
+/// design saves these beside a feature's `face_names`, so a later lookup can tell whether the
+/// feature's faces were renumbered since the name was saved (see [`numbered_face_renumbered`]).
+pub fn numbered_face_counts(st: &ModelState, names: &[String]) -> Vec<u32> {
+    naming::warm_names(st.bodies.iter().filter(|b| !b.body.is_mesh()));
+    let mut counts: Vec<u32> = names.iter().map(|name| count_faces_under_stem(st, name)).collect();
+    while counts.last() == Some(&0) {
+        counts.pop();
+    }
+    counts
+}
+
+/// The number of faces named under the feature stem of `name` (`F2:face:41` → the faces named
+/// `F2:…`) on the body of `st` where `name` finds its face; 0 when `name` is not numbered or
+/// finds no face.
+fn count_faces_under_stem(st: &ModelState, name: &str) -> u32 {
+    let Some(stem) = numbered_face_name(name) else { return 0 };
+    let Some(body) = st.bodies.iter().find(|b| {
+        if b.body.is_mesh() {
+            return false;
+        }
+        let names = naming::names(b);
+        (0..names.faces.len()).any(|face| crate::history_names::matches(&names, face, name).is_some_and(exactly))
+    }) else {
+        return 0;
+    };
+    let names = naming::names(body);
+    let count = names.faces.iter().filter(|own| own.split_once(':').is_some_and(|(s, _)| s == stem)).count();
+    u32::try_from(count).unwrap_or(u32::MAX)
+}
+
 /// A face of a sheet saved by its number among the faces its feature made (`F2:face:1`), as builds
 /// before the sheet was made from surfaces (#6748) named every face of a sheet feature. A sheet
 /// feature names its faces after what made each now (`F2:top`, `F2:side:l1`,
@@ -2277,6 +2313,56 @@ fn recover_numbered_sphere_face<'a>(bodies: impl Iterator<Item = (usize, &'a Mod
         }
     }
     found.ok_or(Miss::Gone)
+}
+
+/// Whether face `face` of `b` is a file's own, read by an import or a link: a STEP part numbers
+/// its faces by their place in the file, and Update Links keeps a number meaning the same face as
+/// the part changes (and says when it cannot vouch for it), so a rebuild never renumbers it.
+fn face_from_file(b: &ModelBody, face: usize) -> bool {
+    b.body
+        .face_sources()
+        .and_then(|sources| sources.get(face))
+        .is_some_and(|source| matches!(source, Some(solidcraft_kernel::FaceSource::Imported { .. })))
+}
+
+/// Whether feature `stem` (`F6`) of a numbered face name is a rib, or a pattern or mirror
+/// that reaches one: such a number is read by the rib's own rule ([`renumbered_rib_face`]),
+/// which replaces it only when the face at the saved pick has a different shape, so another
+/// copy moved onto the old pick does not take it (#33935).
+fn numbered_face_is_a_rib(b: &ModelBody, name: &str) -> bool {
+    numbered_face_feature(name).is_some_and(|fid| !rib_face_makers(b, fid).is_empty())
+}
+
+/// Whether feature `stem`'s faces were renumbered since `name` (`F2:face:41`) was saved: the
+/// count of faces named `stem:…` on `b` differs from the count saved with the name. `true` when
+/// no count was saved (a design before it had only the saved pick to go by).
+fn numbered_face_renumbered(b: &ModelBody, name: &str, stem: &str) -> bool {
+    let Some(saved) = saved_face_count(name) else { return true };
+    let names = naming::names(b);
+    let now = names.faces.iter().filter(|own| own.split_once(':').is_some_and(|(s, _)| s == stem)).count();
+    u32::try_from(now) != Ok(saved)
+}
+
+/// The one face of feature `stem` (`F2`) that a saved pick lies on, when a face named only by
+/// its place among that feature's faces (`F2:face:41`) no longer is the face it was: a rebuild
+/// renumbered the feature's faces, and the pick is all the old name still says. `None` when no
+/// face of the feature lies under the pick, or several do (the numbered name then stands).
+fn numbered_face_at<'a>(bodies: impl Iterator<Item = (usize, &'a ModelBody)>, stem: &str, pick: Vec3) -> Option<FaceHit> {
+    let mut found: Option<FaceHit> = None;
+    for (body, b) in bodies.filter(|(_, b)| !b.body.is_mesh() && b.body.face_count() <= MAX_PROJECTION_RECOVERY_FACES) {
+        let names = naming::names(b);
+        for (face, own) in names.faces.iter().enumerate() {
+            if !own.split_once(':').is_some_and(|(s, _)| s == stem) {
+                continue;
+            }
+            let Some((_, point)) = on_face(b, face, pick) else { continue };
+            if found.is_some() {
+                return None;
+            }
+            found = Some(FaceHit { body, face, point, verified: names.verified(face), on_point: true });
+        }
+    }
+    found
 }
 
 /// An edge touching a sphere face saved by its old boolean result index. If the name has such
@@ -3331,6 +3417,39 @@ impl Drop for PlainFaceNames {
     }
 }
 
+thread_local! {
+    /// The face count saved with each numbered face name (`F2:face:41`) of the feature whose
+    /// names are being resolved, set around its evaluation by [`face_name_baselines`].
+    static FACE_NAME_BASELINES: std::cell::RefCell<Vec<(String, u32)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Remember the face counts that `names`' numbered names were saved against while the returned
+/// guard lives: a rebuild that renumbers the faces of the feature they number changes that count,
+/// and only then may the saved pick stand for the numbered face (see [`numbered_face_renumbered`]).
+pub(crate) fn face_name_baselines(names: &[String], counts: &[u32]) -> FaceNameBaselines {
+    let pairs: Vec<(String, u32)> =
+        names.iter().zip(counts).filter(|(name, count)| **count != 0 && !name.is_empty()).map(|(name, count)| (name.clone(), *count)).collect();
+    FaceNameBaselines(FACE_NAME_BASELINES.with(|b| b.replace(pairs)))
+}
+
+/// Restores what [`face_name_baselines`] replaced when it is dropped.
+pub(crate) struct FaceNameBaselines(Vec<(String, u32)>);
+
+impl Drop for FaceNameBaselines {
+    fn drop(&mut self) {
+        let old = std::mem::take(&mut self.0);
+        FACE_NAME_BASELINES.with(|b| {
+            let _ = b.replace(old);
+        });
+    }
+}
+
+/// The face count `name` (`F2:face:41`) was saved against, when its feature's names are being
+/// resolved with a baseline; `None` when no baseline was saved (a design before it).
+fn saved_face_count(name: &str) -> Option<u32> {
+    FACE_NAME_BASELINES.with(|b| b.borrow().iter().find(|(saved, _)| saved == name).map(|(_, count)| *count))
+}
+
 /// [`locate_face`] among `bodies` (with their indices): the one face the name finds there.
 fn locate_in<'a>(bodies: impl Iterator<Item = (usize, &'a ModelBody)> + Clone, name: &str, pick: Option<Vec3>) -> Result<FaceHit, Miss> {
     if legacy_name(name).is_some() {
@@ -3362,7 +3481,26 @@ fn locate_in<'a>(bodies: impl Iterator<Item = (usize, &'a ModelBody)> + Clone, n
         return resuffixed_face(&stem, name, pick, found).map_or_else(|| recover_numbered_sphere_face(bodies, name, pick), Ok);
     };
     if let [one] = faces.as_slice() {
-        return found(*one).ok_or(Miss::Gone);
+        let hit = found(*one).ok_or(Miss::Gone)?;
+        // A face named only by its place among feature `F2`'s faces (`F2:face:41`) says
+        // nothing more than that place. A rebuild that renumbers the feature's faces (an exact
+        // circle can split one face in two) changes the count of faces named after it, and the
+        // saved pick is then the only thing left that says which face the design meant. While
+        // the count is as it was where the name was saved, the feature was not renumbered and
+        // the number keeps its face even when an edit moved a pick onto another face of it. A
+        // file's own faces keep their numbers (see [`face_from_file`]), and a design saved
+        // without the count keeps the saved pick as it always had.
+        if !hit.on_point
+            && !face_from_file(one.1, one.2)
+            && let Some(stem) = numbered_face_name(name)
+            && let Some(p) = pick.filter(|p| p.is_finite())
+            && !numbered_face_is_a_rib(one.1, name)
+            && numbered_face_renumbered(one.1, name, stem)
+            && let Some(hit) = numbered_face_at(bodies.clone(), stem, p)
+        {
+            return Ok(hit);
+        }
+        return Ok(hit);
     }
     // The very face on several bodies (a body and its copies, whose faces keep their names): the
     // one the reference's point lies on. Pieces of one face on one body are never told apart by
@@ -4496,6 +4634,120 @@ mod tests {
             let name = format!("F3:side:l4#[{bound},F3:start]#1");
             assert!(locate(name.as_str(), Some(Vec3::new(10., 3., 2.))).is_none(), "a bound the piece never had: {bound}");
         }
+    }
+
+    #[test]
+    fn a_face_numbered_by_its_place_is_found_where_its_saved_pick_lies() {
+        use crate::history_names::FaceInfo;
+        let solid = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10., 6., 4.)).unwrap();
+        let mut body = ModelBody::new("Block".into(), solid, 1);
+        let faces = body.body.faces(0.01).unwrap();
+        let mut names = Names::default();
+        names.info.resize(faces.len(), FaceInfo::default());
+        let names_of_faces = Arc::make_mut(&mut names.faces);
+        names_of_faces.resize(faces.len(), String::new());
+        let at = |want: Vec3| faces.iter().find(|f| f.plane_normal.is_some_and(|n| n.dot(want) > 0.9)).unwrap().index;
+        let (minus_x, plus_x, plus_y) = (at(-Vec3::X), at(Vec3::X), at(Vec3::Y));
+        names_of_faces[minus_x] = "F2:face:41".into();
+        names_of_faces[plus_x] = "F2:face:50".into();
+        names_of_faces[plus_y] = "F2:face:51".into();
+        body.names = NameCell::saved(Arc::new(names), None);
+        let locate = |name: &str, p: Vec3| locate_in(std::iter::once((0, &body)), name, Some(p)).ok();
+        // The number names -x, but the saved pick lies on +x: the pick says which face it was.
+        let hit = locate("F2:face:41", Vec3::new(10., 3., 2.)).expect("the face under the saved pick");
+        assert_eq!(hit.face, plus_x);
+        assert!(hit.on_point && !hit.verified);
+        // A pick still on the numbered face keeps that face.
+        assert_eq!(locate("F2:face:41", Vec3::new(0., 3., 2.)).unwrap().face, minus_x);
+        // The pick on the shared edge of two faces of the feature is ambiguous: the number stands.
+        assert_eq!(locate("F2:face:41", Vec3::new(10., 6., 2.)).unwrap().face, minus_x);
+        // A pick on no face of the feature leaves the numbered face as it was.
+        let hit = locate("F2:face:41", Vec3::new(10., 30., 2.)).unwrap();
+        assert_eq!(hit.face, minus_x);
+        assert!(!hit.on_point);
+        // A face of another feature under the pick is not the numbered feature's face.
+        let saved = naming::names(&body);
+        let mut other_names = Names::default();
+        other_names.faces = saved.faces.clone();
+        other_names.info = saved.info.clone();
+        Arc::make_mut(&mut other_names.faces)[plus_x] = "F3:face:50".into();
+        let mut other = body.clone();
+        other.names = NameCell::saved(Arc::new(other_names), None);
+        let hit = locate_in(std::iter::once((0, &other)), "F2:face:41", Some(Vec3::new(10., 3., 2.))).unwrap();
+        assert_eq!(hit.face, minus_x);
+    }
+
+    #[test]
+    fn a_numbered_face_keeps_its_number_while_the_features_face_count_is_unchanged() {
+        use crate::history_names::FaceInfo;
+        let solid = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10., 6., 4.)).unwrap();
+        let mut body = ModelBody::new("Block".into(), solid, 1);
+        let faces = body.body.faces(0.01).unwrap();
+        let mut names = Names::default();
+        names.info.resize(faces.len(), FaceInfo::default());
+        let names_of_faces = Arc::make_mut(&mut names.faces);
+        names_of_faces.resize(faces.len(), String::new());
+        let at = |want: Vec3| faces.iter().find(|f| f.plane_normal.is_some_and(|n| n.dot(want) > 0.9)).unwrap().index;
+        let (minus_x, plus_x, plus_y) = (at(-Vec3::X), at(Vec3::X), at(Vec3::Y));
+        names_of_faces[minus_x] = "F2:face:41".into();
+        names_of_faces[plus_x] = "F2:face:50".into();
+        names_of_faces[plus_y] = "F2:face:51".into();
+        body.names = NameCell::saved(Arc::new(names), None);
+        let locate = |name: &str, p: Vec3| locate_in(std::iter::once((0, &body)), name, Some(p)).ok();
+        // The feature still has its three `F2:...` faces, so it was not renumbered: the number
+        // keeps its face even though the saved pick lies on another face of the feature, and the
+        // face is reported unverified rather than moved to the pick.
+        {
+            let _guard = face_name_baselines(&["F2:face:41".to_string()], &[3]);
+            let hit = locate("F2:face:41", Vec3::new(10., 3., 2.)).expect("the numbered face keeps its number");
+            assert_eq!(hit.face, minus_x);
+            assert!(!hit.on_point);
+            assert!(!hit.verified);
+            assert!(hit.note("F2:face:41").is_some(), "a face found off the pick without exact history is reported");
+        }
+        // A different count of `F2:...` faces means the feature was renumbered: the saved pick
+        // chooses among its faces again.
+        {
+            let _guard = face_name_baselines(&["F2:face:41".to_string()], &[2]);
+            let hit = locate("F2:face:41", Vec3::new(10., 3., 2.)).expect("the face under the saved pick");
+            assert_eq!(hit.face, plus_x);
+            assert!(hit.on_point);
+        }
+        // The counts saved beside a feature's names are those of the numbered names' stems.
+        let st = ModelState::default().with_bodies(vec![body.clone()]);
+        let all = vec!["F2:face:41".to_string(), "F2:face:50".to_string(), "F2:face:51".to_string()];
+        assert_eq!(numbered_face_counts(&st, &all), vec![3, 3, 3]);
+        let mixed = vec!["F2:face:41".to_string(), "F2:top".to_string(), "F3:face:1".to_string()];
+        assert_eq!(numbered_face_counts(&st, &mixed), vec![3], "a name not numbered and one finding no face trim to nothing");
+    }
+
+    #[test]
+    fn a_face_a_file_numbered_keeps_its_number_though_the_saved_pick_moved_off_it() {
+        use crate::history_names::FaceInfo;
+        // A STEP part numbers its faces by their place in the file, and Update Links keeps a
+        // number meaning the same face as the part changes: a joint on a hole that moved still
+        // points at the hole, and the saved pick, which did not move, lies on another face.
+        let text = std::fs::read_to_string(solidcraft_kernel::STEP_BLOCK_EDGE_OFF_ITS_FACE_PATH).unwrap();
+        let solid = solidcraft_kernel::step_import(&text).unwrap().bodies.remove(0).body;
+        let mut body = ModelBody::new("Plate".into(), solid, 7);
+        assert!(
+            body.body.face_sources().is_some_and(|s| s.iter().flatten().any(|s| matches!(s, solidcraft_kernel::FaceSource::Imported { .. }))),
+            "a STEP body's faces are the file's"
+        );
+        let faces = body.body.faces(0.01).unwrap();
+        let mut names = Names::default();
+        names.info.resize(faces.len(), FaceInfo::default());
+        let names_of_faces = Arc::make_mut(&mut names.faces);
+        names_of_faces.resize(faces.len(), String::new());
+        let at = |want: Vec3| faces.iter().find(|f| f.plane_normal.is_some_and(|n| n.dot(want) > 0.9)).unwrap().index;
+        let (kept, moved) = (at(-Vec3::X), at(Vec3::X));
+        names_of_faces[kept] = "F7:face:41".into();
+        names_of_faces[moved] = "F7:face:50".into();
+        body.names = NameCell::saved(Arc::new(names), None);
+        let pick = crate::naming::face_spots(&body)[moved].as_ref().unwrap().point;
+        let hit = locate_in(std::iter::once((0, &body)), "F7:face:41", Some(pick)).unwrap();
+        assert_eq!(hit.face, kept, "the file's number still names its face");
+        assert!(!hit.on_point);
     }
 
     #[test]

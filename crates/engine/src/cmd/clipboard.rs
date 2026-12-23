@@ -486,6 +486,20 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     s.refresh();
+    let state = s.model.state();
+    for pasted in &made {
+        let counts = s
+            .doc
+            .feature(pasted.id)
+            .filter(|f| matches!(f.kind, FeatureKind::Emboss { face: Some(_), .. }) && !f.face_names.is_empty())
+            .map(|f| solidcraft_doc::numbered_face_counts(&state, &f.face_names));
+        if let Some(counts) = counts
+            && let Some(f) = s.doc_mut().feature_mut(pasted.id)
+        {
+            f.face_name_face_counts = counts;
+        }
+    }
+    drop(state);
     let errors: Vec<PasteError> = made
         .iter()
         .map(|m| m.id)

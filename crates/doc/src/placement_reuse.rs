@@ -1476,6 +1476,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         edge_refs,
         edge_names,
         face_names,
+        face_name_face_counts,
         plain_face_names,
         piece_face_names,
         participants,
@@ -1508,6 +1509,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         && *edge_refs == b.edge_refs
         && *edge_names == b.edge_names
         && *face_names == b.face_names
+        && *face_name_face_counts == b.face_name_face_counts
         && *plain_face_names == b.plain_face_names
         && *piece_face_names == b.piece_face_names
         && *participants == b.participants

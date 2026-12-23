@@ -161,8 +161,27 @@ fn drop_legacy_reference_point_names(raw: &mut Map<String, Value>) {
     if gone.is_empty() || names.len() != picks {
         return;
     }
-    for i in gone.into_iter().rev() {
-        names.remove(i);
+    for i in gone.iter().rev() {
+        if let Some(names) = raw.get_mut("face_names").and_then(Value::as_array_mut)
+            && i < &names.len()
+        {
+            names.remove(*i);
+        }
+    }
+    let mut counts_emptied = false;
+    if let Some(counts) = raw.get_mut("face_name_face_counts").and_then(Value::as_array_mut) {
+        for i in gone.into_iter().rev() {
+            if i < counts.len() {
+                counts.remove(i);
+            }
+        }
+        while counts.last().and_then(Value::as_u64) == Some(0) {
+            counts.pop();
+        }
+        counts_emptied = counts.is_empty();
+    }
+    if counts_emptied {
+        raw.remove("face_name_face_counts");
     }
 }
 
@@ -450,6 +469,7 @@ fn capture_pick_names(s: &mut Session, step_raw: &Map<String, Value>, f: &mut Fe
         if let Some(names) = names
             && names.iter().any(|n| !n.is_empty())
         {
+            f.face_name_face_counts = solidcraft_doc::numbered_face_counts(&st, &names);
             f.face_names = names;
         }
     }

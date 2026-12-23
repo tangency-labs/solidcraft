@@ -3919,6 +3919,8 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
         #[serde(default)]
         face_names: Vec<String>,
         #[serde(default)]
+        face_name_face_counts: Vec<u32>,
+        #[serde(default)]
         plain_face_names: bool,
         #[serde(default)]
         piece_face_names: bool,
@@ -3961,6 +3963,7 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 edge_refs: w.edge_refs,
                 edge_names: w.edge_names,
                 face_names: w.face_names,
+                face_name_face_counts: w.face_name_face_counts,
                 plain_face_names: w.plain_face_names,
                 piece_face_names: w.piece_face_names,
                 participants: w.participants,
@@ -4008,6 +4011,8 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
         edge_names: Vec<String>,
         #[serde(default)]
         face_names: Vec<String>,
+        #[serde(default)]
+        face_name_face_counts: Vec<u32>,
         #[serde(default)]
         plain_face_names: bool,
         #[serde(default)]
@@ -4061,6 +4066,7 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 edge_refs: w.edge_refs,
                 edge_names: w.edge_names,
                 face_names: w.face_names,
+                face_name_face_counts: w.face_name_face_counts,
                 plain_face_names: w.plain_face_names,
                 piece_face_names: w.piece_face_names,
                 participants: w.participants,
@@ -4116,6 +4122,8 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
         #[serde(default)]
         face_names: Vec<String>,
         #[serde(default)]
+        face_name_face_counts: Vec<u32>,
+        #[serde(default)]
         plain_face_names: bool,
         #[serde(default)]
         piece_face_names: bool,
@@ -4158,6 +4166,7 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 edge_refs: w.edge_refs,
                 edge_names: w.edge_names,
                 face_names: w.face_names,
+                face_name_face_counts: w.face_name_face_counts,
                 plain_face_names: w.plain_face_names,
                 piece_face_names: w.piece_face_names,
                 participants: w.participants,

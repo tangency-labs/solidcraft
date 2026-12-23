@@ -434,7 +434,7 @@ fn linked_rename(old: &ModelState, old_bodies: &[&ModelBody], new: &[&ModelBody]
 fn rename_picks_of_linked_bodies(next: &mut Session, old: &ModelState, old_bodies: &[&ModelBody], ids: &BTreeSet<u64>) {
     let state = next.model.state();
     let now: Vec<&ModelBody> = state.bodies.iter().filter(|b| ids.contains(&b.feature)).collect();
-    let mut features: Vec<(u64, Vec<String>, Vec<String>)> = Vec::new();
+    let mut features: Vec<(u64, Vec<String>, Vec<String>, Option<Vec<u32>>)> = Vec::new();
     for f in next.doc.features.iter().filter(|f| !ids.contains(&f.id)) {
         if f.face_names.is_empty() && f.edge_names.is_empty() {
             continue;
@@ -453,7 +453,8 @@ fn rename_picks_of_linked_bodies(next: &mut Session, old: &ModelState, old_bodie
             .map(|(i, n)| linked_rename(old, old_bodies, &now, n, f.edge_refs.get(i).map_or(Vec3::ZERO, |r| r.min)).unwrap_or_else(|| n.clone()))
             .collect();
         if faces != f.face_names || edges != f.edge_names {
-            features.push((f.id, faces, edges));
+            let counts = (faces != f.face_names).then(|| solidcraft_doc::numbered_face_counts(&state, &faces));
+            features.push((f.id, faces, edges, counts));
         }
     }
     let mut selections = next.doc.named_selections.clone();
@@ -486,9 +487,12 @@ fn rename_picks_of_linked_bodies(next: &mut Session, old: &ModelState, old_bodie
     }
     drop(state);
     let d = next.doc_mut();
-    for (id, faces, edges) in features {
+    for (id, faces, edges, counts) in features {
         if let Some(f) = d.features.iter_mut().find(|f| f.id == id) {
             f.face_names = faces;
+            if let Some(counts) = counts {
+                f.face_name_face_counts = counts;
+            }
             f.edge_names = edges;
         }
     }

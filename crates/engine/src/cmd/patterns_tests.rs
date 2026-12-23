@@ -4355,6 +4355,7 @@ fn a_saved_offset_still_finds_a_numbered_wall_of_a_patterned_to_object_cut() {
         let mut doc = (*edited.doc).clone();
         // The same point with the name saved by the unpatched release, before cold reopening.
         doc.features.last_mut().unwrap().face_names = vec![format!("F7:side:l4#[F1:side,F7:start]#{rank}")];
+        doc.features.last_mut().unwrap().face_name_face_counts.clear();
         let mut reopened = Session::new(solidcraft_doc::Document::from_json(&doc.to_json()).unwrap());
         let result = reopened.model.results.last().unwrap();
         assert!(result.error.is_none(), "{:?}", result.error);
@@ -4398,6 +4399,7 @@ fn a_respaced_pattern_offset_follows_the_numbered_wall_not_the_old_place() {
     run(&mut edited, "solid.offset_face", json!({"faces":[[46.0, 0.0, 2.5835622624235026]],"distance":0.25,"body":"Plate"}));
     let mut doc = (*edited.doc).clone();
     doc.features.last_mut().unwrap().face_names = vec!["F7:side:l4#[F1:side,F7:start]#2".to_string()];
+    doc.features.last_mut().unwrap().face_name_face_counts.clear();
     let mut reopened = Session::new(solidcraft_doc::Document::from_json(&doc.to_json()).unwrap());
     assert!(reopened.model.results.last().unwrap().error.is_none());
     run(&mut reopened, "timeline.edit", json!({"feature":"Copied","set":{"pattern.count1":4,"pattern.spacing1":"50 / 3"}}));
@@ -4480,6 +4482,7 @@ fn a_bare_name_of_a_mirrored_cap_resolves_only_the_way_it_was_saved() {
     run(&mut edited, "solid.offset_face", json!({"faces":[pick],"distance":0.25,"body":"Plate"}));
     let mut doc = (*edited.doc).clone();
     doc.features.last_mut().unwrap().face_names = vec!["F1:side".to_string()];
+    doc.features.last_mut().unwrap().face_name_face_counts.clear();
     let mut reopened = Session::new(solidcraft_doc::Document::from_json(&doc.to_json()).unwrap());
     let result = reopened.model.results.last().unwrap();
     let error = result.error.as_ref().map(|e| format!("{e:?}")).unwrap_or_default();

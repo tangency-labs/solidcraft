@@ -7146,6 +7146,11 @@ pub struct Feature {
     /// Persistent names of the faces at the feature's face points (`FeatureKind::face_points`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub face_names: Vec<String>,
+    /// For each entry of `face_names` in turn (parallel index, trailing zeros trimmed), the number
+    /// of faces named after that feature stem (`F2:face:41` -> faces `F2:...`) when the name was
+    /// saved, so a later lookup can tell whether the feature's faces were renumbered.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub face_name_face_counts: Vec<u32>,
     /// The stored face names were saved before a mirror's or pattern's copy could split the face
     /// they name into pieces (before `format/pending/plain-face-names.rs`): a name that now
     /// matches several pieces of one face still means the one piece its saved point lies on, as
@@ -10326,6 +10331,7 @@ impl Document {
             edge_refs: Vec::new(),
             edge_names: Vec::new(),
             face_names: Vec::new(),
+            face_name_face_counts: Vec::new(),
             plain_face_names: false,
             piece_face_names: false,
             participants: Vec::new(),

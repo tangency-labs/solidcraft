@@ -1,0 +1,1 @@
+blend: a chamfer cone meets a coaxial cylinder in an exact circle where their generators meet, so a chamfer or round that crosses one builds on that circle

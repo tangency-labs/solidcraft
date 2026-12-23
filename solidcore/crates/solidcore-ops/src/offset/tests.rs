@@ -12123,6 +12123,143 @@ mod drafts {
         );
     }
 
+    /// solidcraft#27457 (review Ask 3): a cylinder r 10 x 20 with a blind radial hole r 2 at
+    /// mid height whose mouth passes 1e-5 from the +x seam, drafted 3 degrees about z = 0.
+    /// Its first, as-given attempt in the local operation is refused: the build cannot trim
+    /// the drafted wall (`FaceTrimsUnavailable`, `query::brep::ray`, the wall) with its seam
+    /// hair-close to the hole's mouth. Turning the wall's seam clear of the hole, the retry,
+    /// builds it. The test checks that as-given attempt itself
+    /// (`local_operation_simple_as_given`) before the retry builds the body. The drafted wall
+    /// is the cone r 10 at z = 0 to r 10 - 20 tan 3 degrees = 8.95184441433918 at z = 20, its
+    /// seam opposite the hole (azimuth 191.8 degrees, the middle of the widest gap the hole
+    /// leaves), not the input's +x seam (0 degrees) the as-given attempt would have kept. The
+    /// body is that cone less the hole: the cylinder
+    /// r 2 (axis along x at y = 2 + 1e-5, z = 10, floor at x = 6) from its floor to the cone,
+    /// whose section at height z spans y = 2 + 1e-5 +- sqrt(4 - (z - 10)^2), to
+    /// x = sqrt(R^2 - y^2), R = 10 - z tan 3 degrees. Its volume is the frustum
+    /// pi 20 / 3 (10^2 + 10 r + r^2) = 5647.619385306187 less integral over z in [8, 12] of
+    /// F(R, y+) - F(R, y-) - 6 (y+ - y-), F(R, y) = (y sqrt(R^2 - y^2) + R^2 asin(y / R)) / 2:
+    /// 40.281918432358, so 5607.337466873829; 5 faces, 6 edges and 4 vertices.
+    #[test]
+    #[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+    fn a_hole_hair_off_the_seam_drafts_on_the_turned_seam_retry() {
+        use solidcore::kernel::Kernel;
+        use solidcore::math::det;
+        use solidcore::offset::offset_executive::p2::local_operation_simple_as_given;
+        all_fixes();
+        let (r, h, hole_r, off) = (10.0_f64, 20.0_f64, 2.0_f64, 2.0_f64 + 1e-5);
+        let cylinder = make_cylinder([0.0; 3], r, h).unwrap();
+        let drill = make_cylinder([0.0; 3], hole_r, 8.0).unwrap();
+        // the drill's z = 0 to 8 maps to x = 6 to 14, its axis to (y, z) = (off, 10).
+        drill
+            .transform(&[
+                [0.0, 0.0, -1.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0, 0.0],
+                [6.0, off, 10.0, 1.0],
+            ])
+            .unwrap();
+        let b = crate::boolean::boolean(cylinder, drill, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let o = order(&b);
+        let wall = crate::pick::faces(&b, &[[-r, 0.0, 10.0]], 1e-3)
+            .unwrap()
+            .unwrap()[0];
+        let angle = 3.0 * PI / 180.0;
+        // the wall's drafted support as `draft_with` makes it, given to the local operation's
+        // first, as-given attempt directly (no seam clearing): that attempt is refused
+        let wall_face = o.faces[wall];
+        let the_draft = solidcore::offset::draft::Draft::new(
+            solidcore::Vec3::new(0.0, 0.0, 0.0),
+            solidcore::Vec3::new(0.0, 0.0, 1.0),
+            solidcore::Vec3::new(0.0, 0.0, 1.0),
+            angle,
+        )
+        .unwrap();
+        let drafted = {
+            let k = Kernel::default();
+            let brep = b.lock();
+            solidcore::offset::draft::draft_surface(&k, &brep, wall_face, &the_draft)
+                .unwrap()
+                .unwrap()
+        };
+        let mut as_given = None;
+        crate::session::with_body("LocalOperation", &b, |k, brep| {
+            as_given = Some(local_operation_simple_as_given(
+                k,
+                brep,
+                &[wall_face],
+                vec![drafted],
+            ));
+            Ok(false)
+        })
+        .unwrap();
+        let as_given = as_given.unwrap();
+        assert!(
+            matches!(
+                &as_given,
+                Err(solidcore::error::SolidError::FaceTrimsUnavailable { .. })
+            ),
+            "the as-given attempt should be refused for the wall's trims: {as_given:?}"
+        );
+        draft(&b, &o, &[wall], [0.0; 3], Z, Z, angle).unwrap();
+
+        let tan3 = det::tan(angle);
+        let top = r - h * tan3;
+        let frustum = PI * h / 3.0 * (r * r + r * top + top * top);
+        let radius = |z: f64| r - z * tan3;
+        let antiderivative = |z: f64, y: f64| {
+            let radius = radius(z);
+            0.5 * (y * (radius * radius - y * y).sqrt() + radius * radius * det::asin(y / radius))
+        };
+        let removed = super::integral(10.0 - hole_r, 10.0 + hole_r, |z| {
+            let half = (hole_r * hole_r - (z - 10.0) * (z - 10.0)).max(0.0).sqrt();
+            let (low, high) = (off - half, off + half);
+            antiderivative(z, high) - antiderivative(z, low) - 6.0 * (high - low)
+        });
+        let want = frustum - removed;
+        assert!(
+            rel(want, 5_607.337_466_873_829) < 1e-12,
+            "the closed form {want}"
+        );
+        let got = volume(&b);
+        assert!(rel(got, want) < 1e-9, "{got} vs {want}");
+        assert_eq!(b.counts().unwrap(), [5, 6, 4]);
+        assert!(b.is_manifold_solid().unwrap());
+        let report = b.check(crate::CheckLevel::All).unwrap();
+        assert_eq!(report.failures, 0, "{}", report.text);
+
+        let (record, _) = b.to_record().unwrap();
+        let cones: Vec<_> = record
+            .faces
+            .iter()
+            .filter_map(|f| match &f.surface {
+                solidcore_record::brep::Surface::Cone {
+                    frame,
+                    radius_at_origin,
+                    half_angle,
+                } => Some((frame, *radius_at_origin, *half_angle)),
+                _ => None,
+            })
+            .collect();
+        let [(frame, at_origin, half_angle)] = cones.as_slice() else {
+            panic!("one drafted cone wall, found {}", cones.len());
+        };
+        assert!(rel(*at_origin, r) < 1e-12, "radius at z = 0: {at_origin}");
+        assert!(
+            (*half_angle + angle).abs() < 1e-12,
+            "half angle {half_angle}, want -{angle}"
+        );
+        let seam = det::atan2(frame.x_axis[1], frame.x_axis[0]);
+        assert!(
+            frame.x_axis[0] < -0.9,
+            "the wall's seam should be turned clear of the hole (about 192 degrees, opposite \
+             it), not kept at the input's +x seam: x_axis {:?}, azimuth {seam}",
+            frame.x_axis
+        );
+    }
+
     /// A boss r 10 about (20, 20), z 10 to 20, drawn as two faces: a circle extruded as two
     /// half arcs, so its wall is split along the rulings through (10, 20) and (30, 20) and its
     /// top has a vertex on each, where the two wall faces and the top meet.

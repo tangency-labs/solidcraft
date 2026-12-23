@@ -851,7 +851,7 @@ fn form_attachment_changed(old: &crate::doc::FeatureKind, new: &crate::doc::Feat
         _ => true,
     }
 }
-fn reattached_face_names(s: &Session, feature: &crate::doc::Feature, kind: &crate::doc::FeatureKind) -> Result<Vec<String>> {
+fn reattached_face_names(s: &Session, feature: &crate::doc::Feature, kind: &crate::doc::FeatureKind) -> Result<(Vec<String>, Vec<u32>)> {
     let state = s.model.state_before(feature.id);
     let mut state = crate::doc::face_point_state(&s.doc, &state, kind, feature.component)?.into_owned();
     if let crate::doc::FeatureKind::Form { definition, .. } = kind
@@ -864,7 +864,9 @@ fn reattached_face_names(s: &Session, feature: &crate::doc::Feature, kind: &crat
             return Err(EngineError::Other("the reattached Form support body is missing".into()));
         }
     }
-    Ok(crate::doc::face_point_names(&s.doc, &state, kind, feature.component)?)
+    let names = crate::doc::face_point_names(&s.doc, &state, kind, feature.component)?;
+    let counts = solidcraft_doc::numbered_face_counts(&state, &names);
+    Ok((names, counts))
 }
 fn commit(s: &mut Session, p: &Value) -> Result<Value> {
     if s.forms_prototype.as_ref().is_some_and(|f| f.edit_face.is_some()) {
@@ -1027,8 +1029,9 @@ fn commit_in_author(s: &mut Session, p: &Value, ownership: &super::extrude_compo
         let feature =
             s.doc_mut().features.iter_mut().find(|f| f.id == id).ok_or_else(|| EngineError::Other("the edited Form feature was removed".into()))?;
         feature.kind = kind;
-        if let Some(names) = recaptured {
+        if let Some((names, counts)) = recaptured {
             feature.face_names = names;
+            feature.face_name_face_counts = counts;
         }
         // Moves the Form between components first: a Join or Cut leaving its component only
         // evaluates once it is back with its targets.
@@ -4662,6 +4665,7 @@ mod tests {
             assert!(s.model.result(child).unwrap().error.is_none());
             let feature = s.doc_mut().feature_mut(child).unwrap();
             feature.face_names.clear(); // The legal positional schema of older designs.
+            feature.face_name_face_counts.clear();
             if vertex {
                 let at: solidcraft_kernel::api::Vec3 = serde_json::from_value(point).unwrap();
                 feature.kind = crate::doc::FeatureKind::ConstructionPoint {

@@ -138,7 +138,8 @@ fn circle_pt(c: Vec3, x: Vec3, y: Vec3, r: f64, angle: f64) -> (Vec3, Vec3) {
 
 /// Quadratic (degree 2) NURBS circle or circular arc with double interior knots
 /// (`N_CreateQuadraticArcTol`). The ends are snapped together when the sweep exceeds
-/// `360 - at` degrees.
+/// `360 - at` degrees; the snapped arc is built as `narcs` equal parts of a full turn,
+/// so closing it does not move it off its circle.
 ///
 /// # Errors
 ///
@@ -177,7 +178,16 @@ fn quadratic_arc_min_arcs_with_work(
     let (ae, n) = (cd.ae, 2 * narcs);
     let m = n + cd.p + 1;
     let theta = ae - as_deg;
-    let dtheta = theta / narcs as f64;
+    // A sweep within the angle tolerance of a whole turn is closed below by copying the
+    // start point onto the end. Its parts are then the parts of a full turn: taken as
+    // `theta / narcs` the last part would be a sliver short, and the copied end would pull
+    // that part off the circle by a share of the shortfall.
+    let closed = theta > 360.0 - angle_tol_deg;
+    let dtheta = if closed {
+        360.0 / narcs as f64
+    } else {
+        theta / narcs as f64
+    };
 
     if let Some(work) = work {
         // Actual quadratic N<=9,K<=12. Payload/headers, initialization/writes
@@ -238,7 +248,7 @@ fn quadratic_arc_min_arcs_with_work(
     }
 
     // Ensure closure if theta = 360 degrees.
-    if theta > 360.0 - angle_tol_deg {
+    if closed {
         *slot(&mut pw, n, OP)? = get(&pw, 0, OP)?;
     }
 
@@ -795,6 +805,18 @@ mod tests {
             assert_eq!(pw[0], pw[cur.n()]);
             assert_on_circle(&cur, &arc);
         }
+    }
+
+    /// A sweep starting a hair off zero and ending exactly at 360 (a whole turn by the
+    /// closure tolerance) closes on its own circle: taken as `theta / narcs` the last part
+    /// is a sliver short, and the copied end pulled the curve off the circle
+    /// (solidcore-ops' countersunk-hole offset reads such a circle).
+    #[test]
+    fn a_full_turn_starting_a_hair_off_zero_closes_on_its_circle() {
+        // 1e-6 radians, the countersunk bore's rim start angle.
+        let arc = unit_arc(5.729_577_951_308_232e-5, 360.0);
+        let cur = circ_arc(&arc, ConicType::Quadratic).unwrap();
+        assert_on_circle(&cur, &arc);
     }
 
     #[test]

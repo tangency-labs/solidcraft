@@ -1569,6 +1569,7 @@ fn a_to_vertex_saved_with_the_walls_name_still_ends_at_its_height() {
     assert_eq!(wall, ["F1:+x"]);
     let mut doc: solidcraft_doc::Document = (*s.doc).clone();
     doc.features.last_mut().unwrap().face_names = wall;
+    doc.features.last_mut().unwrap().face_name_face_counts.clear();
     let mut cold = Session::new(solidcraft_doc::Document::from_json(&doc.to_json()).unwrap());
     let b = body(&mut cold, "T");
     let z = |k: &str| b["bbox"][k][2].as_f64().unwrap_or(f64::NAN);
@@ -3719,6 +3720,76 @@ fn revolve_to_the_cut_face_of_a_split_turns_to_it() {
     run(&mut s, "solid.revolve", json!({"sketch": "S", "axis": "Z", "to": [10, 10, 5], "operation": "new", "body_name": "Arc"}));
     let volume = volume_of(&mut s, "Arc");
     assert!((volume - expected).abs() < 1e-3 * expected, "volume {volume}, expected {expected}");
+}
+
+/// #22887: a dimension edit of a stepped thin extrude moves its other side under a To pick saved on
+/// its outer side face. The step's face count is unchanged, so the post's reference must stay on the
+/// numbered face it was made on, not fall to the face now under the pick.
+#[test]
+fn a_step_wall_moved_under_a_saved_side_face_pick_keeps_the_post_on_that_face() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "step_base", "expression": "0 mm"}));
+    run(&mut s, "parameters.add", json!({"name": "step_height", "expression": "10 mm"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Step"}));
+    let line = run(
+        &mut s,
+        "sketch.line",
+        json!({
+            "points": [["0", "step_base"], ["50", "step_base"], ["50", "step_base + step_height"], ["100", "step_base + step_height"]],
+            "construction": true
+        }),
+    );
+    let curves: Vec<String> = line["curves"].as_array().cloned().unwrap_or_default().iter().filter_map(|c| c.as_str().map(str::to_string)).collect();
+    assert_eq!(curves.len(), 3, "{line}");
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Step", "thin": true, "curves": curves, "thickness": 2, "distance": 10, "body_name": "Wall"}));
+    // The step's top run is at y 10, its outer side face at y 11: every upright face is numbered,
+    // as the sketch's curves are construction and name none of them.
+    let outer_face = |s: &mut Session| {
+        let faces = run(s, "model.faces", json!({"body": "Wall"}))["faces"].as_array().cloned().unwrap_or_default();
+        let face = faces
+            .iter()
+            .filter(|f| f["plane_normal"][1].as_f64().is_some_and(|n| n > 0.99))
+            .max_by(|a, b| a["point"][1].as_f64().unwrap_or(f64::NEG_INFINITY).total_cmp(&b["point"][1].as_f64().unwrap_or(f64::NEG_INFINITY)))
+            .unwrap_or_else(|| panic!("no +y face: {faces:?}"));
+        let name = face["name"].as_str().unwrap_or_default().to_string();
+        let pick = [
+            face["point"][0].as_f64().unwrap_or(f64::NAN),
+            face["point"][1].as_f64().unwrap_or(f64::NAN),
+            face["point"][2].as_f64().unwrap_or(f64::NAN),
+        ];
+        (name, pick)
+    };
+    let (name, pick) = outer_face(&mut s);
+    assert!(name.contains(":face:"), "the wall's side face is numbered: {name}");
+    // A post from y 50 runs to the pick on that face.
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 50, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "PostSketch"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [pick[0] - 1.0, pick[2] - 1.0], "p1": [pick[0] + 1.0, pick[2] + 1.0]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let post = run(&mut s, "solid.extrude", json!({"sketch": "PostSketch", "to": pick, "operation": "new", "body_name": "Post"}))["feature"]
+        .as_u64()
+        .unwrap_or_default();
+    let post_feature = s.doc.feature(post).cloned().unwrap();
+    assert_eq!(post_feature.face_names, vec![name.clone()], "the post names the face it was made on");
+    assert_eq!(post_feature.face_name_face_counts.len(), 1, "{:?}", post_feature.face_name_face_counts);
+    assert!(post_feature.face_name_face_counts[0] > 0, "{:?}", post_feature.face_name_face_counts);
+    let bottom = |s: &mut Session| body(s, "Post")["bbox"]["min"][1].as_f64().unwrap();
+    assert!((bottom(&mut s) - 11.0).abs() < 1e-6, "the post starts on the wall's outer side at y 11: {}", bottom(&mut s));
+    // Moving the step up 2 mm moves that face to y 13 and its other side to the saved pick's y 11.
+    run(&mut s, "parameters.change", json!({"name": "step_base", "expression": "2 mm"}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    let (moved_name, moved_pick) = outer_face(&mut s);
+    assert_eq!(moved_name, name, "the face keeps its number");
+    assert!((moved_pick[1] - 13.0).abs() < 1e-6, "the named face moved to y 13: {moved_pick:?}");
+    let b = body(&mut s, "Post");
+    let (start, volume) = (b["bbox"]["min"][1].as_f64().unwrap(), b["volume_mm3"].as_f64().unwrap());
+    assert!((start - 13.0).abs() < 1e-6, "the post must stay on the face it was made on, at y 13: {start}, the pick's level 11");
+    assert!((volume - 2.0 * 2.0 * (50.0 - 13.0)).abs() < 1e-6, "volume {volume}, want {}", 2.0 * 2.0 * 37.0);
+    let warning = s.model.result(post).and_then(|r| r.warning.clone()).unwrap_or_default();
+    assert!(
+        warning.contains("was found by geometry, not exact history"),
+        "the moved reference is reported unverified rather than moved: {warning:?}"
+    );
 }
 
 /// Three 1 × 0.5 × 0.2 mm pads have volume 0.3 mm³, whether named together or apart.

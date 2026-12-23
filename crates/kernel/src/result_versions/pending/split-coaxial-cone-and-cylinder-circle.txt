@@ -1,0 +1,1 @@
+split: a cone tool meeting a coaxial cylinder or cone keeps their exact intersection circle instead of a fitted cubic, so a split across one keeps that circle's trims (#22887)

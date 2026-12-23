@@ -148,6 +148,7 @@ fn a_face_pick_beside_a_round_wall_relieves_the_face_it_is_exactly_nearest() {
     {
         *faces = vec![FacePick(Vec3::new(pick[0], pick[1], pick[2]))];
         f.face_names.clear();
+        f.face_name_face_counts.clear();
     }
     at.refresh();
     let report = at.model.result(id).and_then(|r| r.state.dogbone_report(id)).cloned().unwrap();
