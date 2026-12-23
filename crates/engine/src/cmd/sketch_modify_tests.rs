@@ -12191,8 +12191,22 @@ fn overlapping_letters_keep_the_regions_they_share() {
     let mut opened = Session::default();
     run(&mut opened, "doc.open", json!({"path": path}));
     assert!((measured(&opened) - saved_volume).abs() < 1e-9, "shown as 0.69.0 saved it at first");
+    let waiting = opened.rechecking();
     let said = opened.settle_recheck(true).join(" ");
-    assert!(said.contains("came out differently"), "{said}");
+    // The count and area of the regions an extrusion with nothing picked takes.
+    let regions = |s: &Session| {
+        let state = s.model.state();
+        let sketch = &state.sketch(1).unwrap().sketch;
+        let taken = solidcraft_sketch::without_text_counters(sketch, solidcraft_sketch::find_profiles(sketch));
+        (taken.len(), taken.iter().map(|p| p.region.area()).sum::<f64>())
+    };
+    assert!(
+        said.contains("came out differently"),
+        "rebuild waiting: {waiting}; said: {said:?}; {} mm³ shown; regions of the saved sketch {:?}, of a fresh one {:?}",
+        measured(&opened),
+        regions(&opened),
+        regions(&fresh)
+    );
     assert!((measured(&opened) - saved_volume).abs() < 1e-9, "kept as saved");
     run(&mut opened, "edit.undo", json!({}));
     let got = measured(&opened);

@@ -2254,7 +2254,8 @@ fn chord_crossings(p: &[Vec2], q: &[Vec2], tol: f64) -> Vec<Vec2> {
                 continue;
             }
             for at in intersections_within(&x, y, tol) {
-                if found.iter().all(|f| f.dist(at) > tol * 100.0) {
+                // Two lines meet as unbounded lines: only what is on both chords counts.
+                if x.dist(at) <= tol && y.dist(at) <= tol && found.iter().all(|f| f.dist(at) > tol * 100.0) {
                     found.push(at);
                 }
             }
