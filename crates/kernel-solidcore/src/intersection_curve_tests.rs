@@ -261,6 +261,33 @@ fn a_web_with_a_stepped_foot_meets_the_base_along_its_whole_length_in_either_ord
     }
 }
 
+/// #37151: two boxes that touch over part of a face each. The upper is [0, 10]² by z from 0 to 10,
+/// the lower [5, 15]² by z from -10 to 0, so they touch over the square [5, 10]² at z = 0. Its sides
+/// x = 5 and y = 5 are the lower box's edges and x = 10 and y = 10 the upper one's, each 5 long. The
+/// sides on the second box's edges are new to the first and come first, then those on its own.
+#[test]
+fn boxes_that_touch_over_part_of_a_face_meet_along_all_four_sides_in_either_order() {
+    use solidcore_record::Vec3;
+    let upper = crate::box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+    let lower = crate::box_solid(Vec3::new(5.0, 5.0, -10.0), Vec3::new(15.0, 15.0, 0.0)).unwrap();
+    // For each order, the coordinate its own two sides lie at, and the other box's.
+    for (order, a, b, own, other) in [("upper first", &upper, &lower, 10.0, 5.0), ("lower first", &lower, &upper, 5.0, 10.0)] {
+        let edges = crate::intersection::meeting_edges(a, None, b, None, 1e-2).unwrap();
+        let flags: Vec<bool> = edges.iter().map(|e| e.on_own_edge).collect();
+        assert_eq!(flags, [false, false, true, true], "{order}: {edges:?}");
+        let ends_at = |e: &crate::intersection::MeetingEdge, s: Vec3, t: Vec3| {
+            let (p, q) = (*e.points.first().unwrap(), *e.points.last().unwrap());
+            p.dist(s).max(q.dist(t)).min(p.dist(t).max(q.dist(s))) < 1e-5
+        };
+        for (pair, c) in [(&edges[..2], other), (&edges[2..], own)] {
+            let sides = [[Vec3::new(c, 5.0, 0.0), Vec3::new(c, 10.0, 0.0)], [Vec3::new(5.0, c, 0.0), Vec3::new(10.0, c, 0.0)]];
+            for [s, t] in sides {
+                assert_eq!(pair.iter().filter(|e| ends_at(e, s, t)).count(), 1, "{order}, {s:?} to {t:?}: {edges:?}");
+            }
+        }
+    }
+}
+
 /// Imprinting each by the other (#37151) finds no curve where there is none: a web 1 mm above the
 /// base, and a web whose foot is the base's own side (that base runs over y from 0 to 50, both
 /// over x from -40 to 40), an edge of each, so a new edge of neither.

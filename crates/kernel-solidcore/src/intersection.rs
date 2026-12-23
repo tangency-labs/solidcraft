@@ -1,9 +1,12 @@
-//! Where two bodies meet, each whole or one face of it: the edges SMLib's imprint of the first by
-//! the second makes (`capi/include/smlib.h`, "Imprint": each face the tool meets is cut along the
+//! Where two bodies meet, each whole or one face of it: the edges SMLib's imprint of each by the
+//! other makes (`capi/include/smlib.h`, "Imprint": each face the tool meets is cut along the
 //! intersection). SMLib intersects the faces' surfaces and trims each curve to both faces, so an
 //! edge it makes is exactly where they meet: its record curve (a B-spline SMLib fitted within its
 //! tolerance, or the line, circle or ellipse it is) on its interval. Which edges are new comes from
 //! the imprint's own history: an edge no edge of either operand became.
+
+use solidcore_record::brep::Edge;
+use solidcraft_geom::Aabb3;
 
 use crate::body::{Body, MeshTolerance};
 use crate::{KernelError, Result};
@@ -74,10 +77,12 @@ pub(crate) fn imprinted_edges(a: &Body, a_face: Option<&[usize]>, b: &Body, b_fa
 /// makes, with a polyline for drawing it at the requested `chord` tolerance. Empty where they
 /// do not meet, or only along edges both already have.
 ///
-/// The imprint of `a` makes no edge where `a` ends on `b`, as they meet along `a`'s own edge there;
-/// in `b`'s face the same line is new. So the edges `a`'s imprint makes come first, in its order,
-/// then those only `b`'s shows ([`along_own_edges`]), and either order of the two bodies gives the
-/// whole curve (#37151). Where only the second imprint fails, the first's edges are the answer.
+/// The imprint of `a` makes no edge where `a` ends inside a face of `b`, as they meet along `a`'s
+/// own edge there; in `b`'s face the same line is new. So the edges `a`'s imprint makes come first,
+/// in its order, then those only `b`'s shows ([`along_own_edges`]): either order of the two bodies
+/// gives every edge that is new to one of them (#37151). A line both have an edge on is new to
+/// neither, so no order gives it. Where only the second imprint fails, the first's edges are the
+/// answer.
 pub fn meeting_edges(a: &Body, a_face: Option<&[usize]>, b: &Body, b_face: Option<&[usize]>, chord: f64) -> Result<Vec<MeetingEdge>> {
     let first = imprinted_edges(a, a_face, b, b_face)?;
     let mut out = match &first {
@@ -111,7 +116,8 @@ fn along_own_edges(
     let tol = crate::surface_extend::on_tolerance(a, b);
     let mut kept = Vec::new();
     for at in indices {
-        if !lies_on(&cut, at, &own, &edges, tol)? || lies_on(&cut, at, body, new, tol)? {
+        // An ordinary crossing is one of the first's edges, so those are asked first.
+        if lies_on(&cut, at, body, new, tol)? || !lies_on(&cut, at, &own, &edges, tol)? {
             continue;
         }
         let mut shown = false;
@@ -126,12 +132,28 @@ fn along_own_edges(
 }
 
 /// Whether edge `at` of `cut` lies within `tol` of one of the edges `edges` of `body` over its whole
-/// interval.
+/// interval. Edges whose box is out of reach of its own are not asked: the kernel cuts a pair it
+/// can't prove into many pieces before it gives up, as it does for two parallel lines far apart.
 fn lies_on(cut: &Body, at: usize, body: &Body, edges: &[usize], tol: f64) -> Result<bool> {
     let e = cut.record().edges.get(at).ok_or_else(|| failed("history", format!("edge {at} is not in the imprinted body")))?;
+    let hold = edge_box(e);
+    // Twice the tolerance: room for rounding, so no edge the kernel would accept is left out.
+    let apart = |other: &Edge| hold.zip(edge_box(other)).is_some_and(|(x, y)| crate::body::shell_groups::boxes_separate(x, y, 2.0 * tol));
+    let near: Vec<usize> = edges.iter().copied().filter(|&i| !body.record().edges.get(i).is_some_and(apart)).collect();
+    if near.is_empty() {
+        return Ok(false);
+    }
     let form = body.ops_body_result("SMLib intersection curve", || failed("edges", "the body has no solidcore form"))?;
     let (ops, order) = &*form;
-    ops.curve_on_edges(order, edges, e.parameters(), e.interval, tol).map_err(|e| crate::body::ops_failure("SMLib intersection curve: edges", e))
+    ops.curve_on_edges(order, &near, e.parameters(), e.interval, tol).map_err(|e| crate::body::ops_failure("SMLib intersection curve: edges", e))
+}
+
+/// A box holding edge `e`; `None` where none is proved (an intersection curve, solved off its
+/// leader).
+fn edge_box(e: &Edge) -> Option<Aabb3> {
+    let mut b = Aabb3::EMPTY;
+    crate::body::edge_curve_bounds(e.parameters(), e.interval, &mut b)?;
+    Some(b)
 }
 
 /// Whether `e` is work that was stopped, or came while it was being stopped: no answer.
