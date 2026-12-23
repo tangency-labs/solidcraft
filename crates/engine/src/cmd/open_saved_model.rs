@@ -779,7 +779,7 @@ fn keep_bodies(s: &mut Session, saved_state: &ModelState, edited: Option<&[(Stri
     };
     // Each body as saved, frozen once. A body a link made is its linked file's: a saved copy in
     // front of it would hide what Update Links brings from the file, so it is shown as rebuilt.
-    let mut candidates: Vec<(&ModelBody, String, bool, Frozen)> = Vec::new();
+    let mut candidates: Vec<(&ModelBody, String, bool, Frozen, std::collections::BTreeSet<String>)> = Vec::new();
     for (body, why, still_built) in changes {
         let why = why.unwrap_or_default();
         let linked = linked_component(&before.doc, body).or_else(|| rebuilt.body(&body.name).and_then(|b| linked_component(&before.doc, b)));
@@ -797,14 +797,13 @@ fn keep_bodies(s: &mut Session, saved_state: &ModelState, edited: Option<&[(Stri
             continue;
         }
         match freeze(s, body) {
-            Ok(frozen) => candidates.push((body, why, still_built, frozen)),
+            Ok(frozen) => candidates.push((body, why, still_built, frozen, stands_for(&s.model, saved_state, &rebuilt, &body.name))),
             Err(e) => warnings.push(not_kept(&body.name, &why, &e.to_string())),
         }
     }
     if candidates.is_empty() {
         return (warnings, BTreeMap::new());
     }
-    let stood_for: Vec<_> = candidates.iter().map(|(body, ..)| stands_for(&s.model, saved_state, &rebuilt, &body.name)).collect();
     // Put them in the design as it opened; one whose saved shape does not come back keeps its
     // rebuild, and the rest are put in again from the design as it opened, so nothing of it
     // stays (its features, its face references).
@@ -814,10 +813,10 @@ fn keep_bodies(s: &mut Session, saved_state: &ModelState, edited: Option<&[(Stri
         let mut failed: Vec<usize> = Vec::new();
         // The new bodies taken away so far: one that two saved bodies contain goes once.
         let mut gone = std::collections::BTreeSet::new();
-        for (i, (body, why, still_built, frozen)) in candidates.iter().enumerate() {
+        for (i, (body, why, still_built, frozen, stood_for)) in candidates.iter().enumerate() {
             // Replacing the saved whole must also remove pieces that exist only
             // because this rebuild separated it. Bodies already saved separately stay.
-            let mut removed = stood_for[i].clone();
+            let mut removed = stood_for.clone();
             removed.retain(|name| !gone.contains(name));
             if !*still_built {
                 removed.remove(&body.name);
