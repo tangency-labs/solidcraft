@@ -128,6 +128,7 @@ mod resize;
 mod rim_cone;
 mod room;
 mod round_into_wall;
+mod taken_whole;
 mod wall_carried_down;
 pub use band_features::BandFeatureKind;
 pub use carry_on::{
@@ -1363,6 +1364,9 @@ struct ConcaveTrim {
     auto_turn_asked: std::cell::Cell<bool>,
     /// A session of the blend came to a Turn corner ([`FilletSession::met_a_turn`]).
     met_a_turn: std::cell::Cell<bool>,
+    /// A session of the blend refused it for taking polygon faces whole exactly at their limit
+    /// ([`FilletSession::polygons_taken_at_their_limit`]).
+    at_limit: std::cell::Cell<bool>,
     /// Lone rounds keep the far edges of faces they are bigger than ([`EdgeOverflow`]).
     keep_edges: bool,
     /// Its sessions build an End across a notch split along the notch's line
@@ -1400,6 +1404,7 @@ impl ConcaveTrim {
             taken: std::cell::Cell::new(false),
             auto_turn_asked: std::cell::Cell::new(false),
             met_a_turn: std::cell::Cell::new(false),
+            at_limit: std::cell::Cell::new(false),
             keep_edges: true,
             split_ends_at_notches: false,
         }
@@ -2058,6 +2063,9 @@ fn pass_on(
         }
         if s.met_a_turn() {
             p.trim.met_a_turn.set(true);
+        }
+        if s.polygons_taken_at_their_limit() {
+            p.trim.at_limit.set(true);
         }
         ran
     };
@@ -4279,6 +4287,9 @@ fn blend_routes(
     // whether a session came to a Turn corner, the one corner whose making reads the turns
     // ([`FilletSession::met_a_turn`])
     let met_a_turn = std::cell::Cell::new(false);
+    // whether a session refused the blend for taking polygon faces whole exactly at their
+    // limit ([`taken_whole::at_limit_apart`])
+    let at_limit = std::cell::Cell::new(false);
     let first = crate::attempts::run("ops.blend.session", || {
         blend_session(
             body,
@@ -4293,6 +4304,7 @@ fn blend_routes(
             &mut crossing,
             &auto_turn_asked,
             &met_a_turn,
+            &at_limit,
             split,
         )
     });
@@ -4332,6 +4344,7 @@ fn blend_routes(
                     &mut crossing,
                     &auto_turn_asked,
                     &met_a_turn,
+                    &at_limit,
                     split,
                 )
             }) {
@@ -4415,6 +4428,7 @@ fn blend_routes(
                     &mut crossing,
                     &std::cell::Cell::new(false),
                     &std::cell::Cell::new(false),
+                    &at_limit,
                     split,
                 );
                 tried.end(&session);
@@ -4755,6 +4769,40 @@ fn blend_routes(
                 let note = crate::session::note();
                 match crate::attempts::run_opt("ops.blend.round_past_opening", || {
                     past_opening::round_past_opening(body, order, edges, &each, options, split)
+                }) {
+                    Ok(Some(made)) => {
+                        return Ok(Blended {
+                            dropped: vec![false; edges.len()],
+                            holes: Vec::new(),
+                            made,
+                        });
+                    }
+                    Err(
+                        e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile),
+                    ) => return Err(e),
+                    Ok(None) | Err(_) => crate::session::note_back(note),
+                }
+            }
+            // a polygon face its blends take whole exactly at its limit (a point or a segment
+            // within the edges' tolerance): each blend alone, the bodies intersected, which
+            // builds the face's limiting topology (a roof's ridge, a pyramid's apex)
+            // ([`taken_whole::at_limit_apart`])
+            let taken_at_limit = in_turn == InTurn::No
+                && at_limit.get()
+                && corners == Corners::Filled
+                && edge_turns.is_empty()
+                && !any_swept(turn, edge_turns)
+                && matches!(
+                    refused,
+                    Error::TooLarge {
+                        why: Some(RoomReason::FaceConsumed),
+                        ..
+                    }
+                );
+            if taken_at_limit {
+                let note = crate::session::note();
+                match crate::attempts::run_opt("ops.blend.taken_whole_at_limit", || {
+                    taken_whole::at_limit_apart(body, order, kind, edges, &each, options)
                 }) {
                     Ok(Some(made)) => {
                         return Ok(Blended {
@@ -6192,6 +6240,7 @@ fn blend_session(
     crossing: &mut Vec<[usize; 2]>,
     auto_turn_asked: &std::cell::Cell<bool>,
     met_a_turn: &std::cell::Cell<bool>,
+    at_limit: &std::cell::Cell<bool>,
     split: SplitEnds,
 ) -> Result<Blended> {
     let run = |crossing: &mut Vec<[usize; 2]>, trim: &ConcaveTrim| {
@@ -6206,6 +6255,9 @@ fn blend_session(
         }
         if trim.met_a_turn.get() {
             met_a_turn.set(true);
+        }
+        if trim.at_limit.get() {
+            at_limit.set(true);
         }
         ran?
     };

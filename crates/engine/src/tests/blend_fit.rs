@@ -2019,6 +2019,66 @@ fn a_round_at_a_spheres_pole_saved_by_0_69_0_rebuilds_as_saved() {
     assert!((volume(&mut fresh) - saved).abs() < 1e-3, "built fresh: {}", volume(&mut fresh));
 }
 
+/// The design of `top-round-ridge-reduce-0.69.0.sc`: a 30 x 20 x 15 block's four top edges
+/// rounded 10, half its width, with fit reduce.
+fn top_round_ridge(s: &mut Session) {
+    run(s, "solid.box", json!({"corner": [0, 0, 0], "length": 30, "width": 20, "height": 15, "body_name": "Block"}));
+    run(
+        s,
+        "solid.fillet",
+        json!({"edges": [[15, 0, 15], [15, 20, 15], [0, 10, 15], [30, 10, 15]], "radius": 10, "fit": "reduce", "name": "Top round"}),
+    );
+}
+
+/// SolidCraft 0.69.0 saved `top-round-ridge-reduce-0.69.0.sc` from the design above. It refused
+/// the rounds of 10 (each long side's round takes the top whole) and reduced them to 9.99 (the
+/// block then 7240.603590157383). This build builds the limit (the blend family's pending result
+/// version, `blend-exact-fit-limit.txt`): the top is gone, the long rounds meet along a ridge and
+/// the end rounds mitre into it, nothing reduced. Above z = 5 the section across the length is a
+/// half disc of 10 over the middle 10 and, at each end, the common part of two crossed
+/// cylinders, 2 (100 - t^2) at height t: 600 x 5 + 50 pi x 10 + 2 x 4000 / 3. The saved rounds
+/// keep their size until they are given another.
+#[test]
+fn a_reduced_top_round_at_half_the_width_saved_by_0_69_0_keeps_its_size() {
+    let saved_volume = 7240.603590157383;
+    let ridge = 30.0 * 20.0 * 5.0 + 50.0 * PI * 10.0 + 2.0 * 4000.0 / 3.0;
+    let mut fresh = Session::default();
+    top_round_ridge(&mut fresh);
+    let now = volume(&mut fresh);
+    assert!((now - ridge).abs() < 1e-6 * ridge, "the ridge: {now} vs {ridge}");
+    let round = fresh.model.results.iter().find(|r| r.name == "Top round").expect("the round");
+    assert!(round.error.is_none() && round.warning.is_none(), "nothing reduced: {:?}", round.warning);
+
+    stays_as_saved_until_its_size_changes("top-round-ridge-reduce-0.69.0.sc", "Top round", 9.99, saved_volume, now);
+}
+
+/// `top-round-ridge-reduce-then-*-0.69.0.sc`, saved by SolidCraft 0.69.0: the design of
+/// `top-round-ridge-reduce-0.69.0.sc` with one more step on its reduced round, none of which
+/// builds on the ridge: Delete Face on all four rounds (the plain block again), Offset Face 0.2
+/// on one long round (0.69.0's volume), and Offset Face 0.5 on the strip of top 0.02 wide that
+/// the ridge has not (the block 0.5 higher, 30 x 20 x 0.5 more). The round keeps its size, so
+/// each builds as saved: opened, from the design alone, and after an edit elsewhere.
+#[test]
+fn the_steps_after_a_reduced_top_round_saved_by_0_69_0_still_build() {
+    for (then, want) in [("delete", 9000.0), ("long", 7260.3491761701725), ("strip", 7240.603590157383 + 300.0)] {
+        let (mut s, said) = opened_as_saved(&format!("top-round-ridge-reduce-then-{then}-0.69.0.sc"));
+        assert!(!said.contains("differently"), "{then}: {said}");
+        let is = |s: &mut Session, when: &str, want: f64| {
+            let failed: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+            assert!(failed.is_empty(), "{then}, {when}: {failed:?}");
+            assert!((volume(s) - want).abs() < 1e-6, "{then}, {when}: {} vs {want}", volume(s));
+        };
+        is(&mut s, "opened", want);
+        let mut again = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        is(&mut again, "from the design alone", want);
+        run(&mut s, "timeline.roll_to", json!({"position": 1}));
+        run(&mut s, "solid.box", json!({"corner": [500, 0, 0], "length": 1, "width": 1, "height": 1, "body_name": "Beside"}));
+        let end = s.doc.features.len();
+        run(&mut s, "timeline.roll_to", json!({"position": end}));
+        is(&mut s, "after an edit elsewhere", want + 1.0);
+    }
+}
+
 fn drafted_tray_fixture(name: &str) -> String {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(name).to_string_lossy().into_owned()
 }
