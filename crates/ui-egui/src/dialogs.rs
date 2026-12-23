@@ -1232,11 +1232,16 @@ struct DialogComputation {
     editing: Option<EditingState>,
 }
 
+fn check_dialog_files(app: &SolveApp) -> Result<(), String> {
+    if app.file_load_holds() || app.file_picker_busy() {
+        return Err("a file operation is in progress".into());
+    }
+    Ok(())
+}
+
 impl DialogComputation {
     fn new(app: &SolveApp, d: &Dialog) -> Result<Self, String> {
-        if app.file_load_holds() || app.file_picker_busy() {
-            return Err("a file operation is in progress".into());
-        }
+        check_dialog_files(app)?;
         let cmds = apply_commands(app, d)?;
         let mut session = app.session.scratch();
         // The window's operation check already evaluated this Join (#6901).
@@ -1272,9 +1277,7 @@ impl DialogComputation {
 }
 
 fn adopt_dialog(app: &mut SolveApp, mut prepared: solidcraft_engine::ComputedCommands, d: &Dialog) -> Result<(), String> {
-    if app.file_load_holds() || app.file_picker_busy() {
-        return Err("a file operation is in progress".into());
-    }
+    check_dialog_files(app)?;
     // Move/Copy with Capture All Positions runs `occurrence.move(..., capture: false)` followed by
     // `component.capture_position`: coalesce into one Undo step so one Undo restores the pre-move state.
     if matches!(d.kind, Kind::Move { .. }) {
@@ -10576,6 +10579,8 @@ pub(crate) fn run_dialog(app: &mut SolveApp, d: &Dialog) -> Result<(), String> {
         return crate::dialogs_save_mesh::run(app, k, &d.inputs);
     }
     if let Kind::Recognize(form) = &d.kind {
+        // A save can start after the check. Keep its result in the form until OK can use it.
+        check_dialog_files(app)?;
         let prepared = form.take(&app.session, sels(d, 0))?;
         return adopt_dialog(app, prepared, d);
     }

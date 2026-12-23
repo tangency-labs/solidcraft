@@ -209,6 +209,18 @@ struct Trial {
     skipped: Vec<(String, String)>,
 }
 
+impl Trial {
+    fn is_current(&self, s: &Session) -> bool {
+        self.prepared.lock().is_ok_and(|v| v.as_ref().is_some_and(|p| p.is_current(s)))
+    }
+
+    fn needs_recheck(&self, s: &Session) -> bool {
+        // A failed acceptance consumes its transaction. A partial result also has no
+        // transaction, but must wait for the user to confirm the proposed subset.
+        self.skipped.is_empty() && !self.is_current(s)
+    }
+}
+
 fn check(s: Session, params: Value, quality: DisplayQuality) -> Result<Trial, String> {
     let expected = params["candidates"].clone();
     let prepared = s.compute_commands(&[(COMMAND.to_owned(), params)], None).map_err(|e| e.to_string())?;
@@ -262,7 +274,7 @@ impl Review {
         let current = self.current(s, picks);
         if current
             && let Some(Ok(trial)) = self.trial.as_ref().and_then(|j| j.result.get())
-            && trial.prepared.lock().is_ok_and(|v| v.as_ref().is_some_and(|p| !p.is_current(s)))
+            && trial.needs_recheck(s)
         {
             // A change of active component can invalidate a transaction without changing the model.
             self.trial = None;
@@ -313,7 +325,7 @@ impl Review {
     fn checked(&self, s: &Session, picks: &[Sel]) -> Result<&Trial, String> {
         if self.current(s, picks)
             && let Some(Ok(trial)) = self.trial.as_ref().and_then(|j| j.result.get())
-            && trial.prepared.lock().is_ok_and(|v| v.as_ref().is_some_and(|p| p.is_current(s)))
+            && trial.is_current(s)
         {
             return Ok(trial);
         }
@@ -547,6 +559,16 @@ mod tests {
         assert_eq!(list.rows[0].depth.as_deref(), Some("4 mm"));
         assert!(!list.rows[0].fillet);
         assert!(list.skipped.iter().any(|message| message.contains("Fillet")), "{list:?}");
+    }
+
+    #[test]
+    fn recognize_rechecks_a_consumed_trial_but_waits_for_subset_confirmation() {
+        let h = crate::scenario::Harness::new();
+        let s = &h.app.session;
+        let mut trial = Trial { prepared: Mutex::new(None), skipped: vec![] };
+        assert!(trial.needs_recheck(s));
+        trial.skipped.push(("id".into(), "No support".into()));
+        assert!(!trial.needs_recheck(s));
     }
 
     #[test]

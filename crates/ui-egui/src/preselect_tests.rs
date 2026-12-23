@@ -7726,6 +7726,15 @@ fn recognize_imported_corner_in_the_timeline() {
     stale.inputs[0].items.clear();
     assert!(apply_commands(&h.app, &stale).is_err());
     assert_eq!(h.app.session.doc.to_json(), before, "the preview has no document changes");
+
+    // A save prompt can start after validation. A refused OK must leave the very same
+    // transaction available immediately, without a frame, another check or a row toggle.
+    let dialog = dialog.clone();
+    h.app.disk_prompt = true;
+    assert!(crate::dialogs::run_dialog(&mut h.app, &dialog).unwrap_err().contains("file operation"));
+    h.app.disk_prompt = false;
+    assert_eq!(h.app.session.doc.to_json(), before);
+    assert_eq!(apply_commands(&h.app, &dialog).unwrap(), commands);
     h.step(&json!({"key":"Enter"})).unwrap();
     h.frames(3);
     assert!(h.app.dialog.is_none());
