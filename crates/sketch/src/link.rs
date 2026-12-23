@@ -468,6 +468,12 @@ pub struct Link {
     /// name no edge has any more makes the link lost.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub omit_edges: Vec<String>,
+    /// A section linked to a flat-shaded mesh after scan-aware arc fitting was introduced
+    /// (#34018): its loose fit keeps rounded corners as arcs. Absent (`false`) on sections linked
+    /// before this change, which keep the older fit so saved curves and downstream features still
+    /// follow edits.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub scan_fit: bool,
 }
 
 /// Most members one link may leave out.
@@ -534,6 +540,7 @@ impl Link {
             frozen: false,
             hidden: false,
             omit_edges: Vec::new(),
+            scan_fit: false,
         }
     }
 }
