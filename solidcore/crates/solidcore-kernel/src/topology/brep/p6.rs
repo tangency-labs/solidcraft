@@ -2723,9 +2723,9 @@ pub fn misplaced_skins(
     brep: &mut Brep,
     depth: &std::collections::BTreeMap<RegionId, usize>,
 ) -> Result<Option<Vec<(ShellId, RegionId)>>> {
-    let Some(infinite) = brep.infinite_region() else {
+    if brep.infinite_region().is_none() {
         return Ok(None);
-    };
+    }
     let Some(skins) = closed_skins(k, brep, depth)? else {
         return Ok(None);
     };
@@ -2733,8 +2733,26 @@ pub fn misplaced_skins(
         let query = qbrep::BrepQuery::of_brep(brep);
         skin_containers(k, brep, &query, &skins)?
     };
+    skins_to_move(brep, &skins, &containers)
+}
+
+/// The skins of `skins` ([`closed_skins`]) that are not in the region they lie in, each by its shell
+/// on the outside, with that region; `containers` has the places of those each lies inside. `None`
+/// where a skin lies in two others neither of which is in the other.
+///
+/// # Errors
+///
+/// Those of the shell query.
+pub fn skins_to_move(
+    brep: &Brep,
+    skins: &[(RegionId, ShellId, ShellId)],
+    containers: &[Vec<usize>],
+) -> Result<Option<Vec<(ShellId, RegionId)>>> {
+    let Some(infinite) = brep.infinite_region() else {
+        return Ok(None);
+    };
     let mut moves = Vec::new();
-    for (&(_, _, outer), inside) in skins.iter().zip(&containers) {
+    for (&(_, _, outer), inside) in skins.iter().zip(containers) {
         // the skin right around it is the one that lies in all the others it lies in
         let levels = |j: &usize| containers.get(*j).map_or(0, Vec::len);
         let around = inside.iter().max_by_key(|j| levels(j));

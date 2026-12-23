@@ -21892,6 +21892,8 @@ fn a_face_moved_over_a_piece_exactly_onto_a_face_leaves_no_hollow() {
     let with = |a: Body, b: Body| op(a, b, crate::BooleanOp::Union);
     let small = [2.0, 5.0, 5.0];
     let two = || with(with(block(20.0), slab(22.0, small)), slab(25.0, small));
+    // the same, its faces in another order
+    let two_back = || with(slab(25.0, small), with(slab(22.0, small), block(20.0)));
     let hollowed = || {
         op(
             block(30.0),
@@ -21916,6 +21918,20 @@ fn a_face_moved_over_a_piece_exactly_onto_a_face_leaves_no_hollow() {
             25.0 * 400.0 + piece,
         ),
         ("far face of the second", two(), 20.0, 7.0, 27.0 * 400.0),
+        (
+            "near face, pieces first",
+            two_back(),
+            20.0,
+            5.0,
+            25.0 * 400.0 + piece,
+        ),
+        (
+            "far face, pieces first",
+            two_back(),
+            20.0,
+            7.0,
+            27.0 * 400.0,
+        ),
         (
             "far face of the only one",
             with(block(20.0), slab(22.0, small)),

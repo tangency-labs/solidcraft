@@ -957,11 +957,10 @@ pub(super) fn material_past_swallowed_skins(
 /// that cannot be told, or a skin to be moved could cross another, nothing is moved.
 ///
 /// One point of a skin tells where it lies, and that point can be on another skin where the two lie
-/// on each other. Then the skins stay, and are where they belong if points clear of each other say
-/// so ([`skins_are_nested`]).
+/// on each other. Then points of each clear of the other tell ([`clear_containers`]).
 ///
 /// # Errors
-/// Those of the region query, of [`skins_touching`] and of [`skins_are_nested`], cancellation and
+/// Those of the region query, of [`skins_touching`] and of [`clear_containers`], cancellation and
 /// unported dependencies.
 fn nest_loose_skins(
     kernel: &mut Kernel,
@@ -982,23 +981,14 @@ fn nest_loose_skins(
         let Some(skins) = body_skins(kernel, result, sides, &depth)? else {
             return Ok(false);
         };
-        let doubted = |i: &usize| {
-            moves.as_ref().is_none_or(|moves| {
-                let outer = skins.list.get(*i).map(|s| s.2);
-                moves.iter().any(|m| Some(m.0) == outer)
-            })
+        let Some(containers) = clear_containers(kernel, result, &skins)? else {
+            return Ok(false);
         };
-        let all = 0..skins.list.len();
-        let pairs = all
-            .clone()
-            .filter(doubted)
-            .flat_map(|a| {
-                all.clone()
-                    .filter(move |&b| a != b)
-                    .map(move |b| (a.min(b), a.max(b)))
-            })
-            .collect();
-        return skins_are_nested(kernel, result, &skins, &pairs);
+        let Some(moves) = p6::skins_to_move(result, &skins.list, &containers)? else {
+            return Ok(false);
+        };
+        p6::place_skins(kernel, result, &moves)?;
+        return Ok(true);
     }
     let Some(moves) = moves else {
         return Ok(false);
@@ -1155,13 +1145,10 @@ fn body_skins(
 }
 
 /// Whether the two skins of each of `pairs` are one inside the other or apart, as the regions of
-/// `built` have them, no part of either going into the other. It is asked where no face of one
-/// crosses a face of the other inside both ([`skins_touching`]), so a part that did would be bounded
-/// by edges of the other lying on the face: [`clear_points`] looks at both sides of those and all
-/// over each face. Not so where a point cannot be told, or one skin lies all over the other.
+/// `built` have them, no part of either going into the other ([`lies_within`]).
 ///
 /// # Errors
-/// Cancellation, unported dependencies, and those of the topology queries.
+/// Those of [`lies_within`] and of the shell query.
 fn skins_are_nested(
     kernel: &mut Kernel,
     built: &mut Brep,
@@ -1170,22 +1157,92 @@ fn skins_are_nested(
 ) -> Result<bool> {
     for &(a, b) in pairs {
         for (what, against) in [(a, b), (b, a)] {
-            let (Some(of), Some(other), Some(&(region, inner, _)), Some(within)) = (
-                skins.faces.get(what),
-                skins.faces.get(against),
-                skins.list.get(against),
-                nested_in(built, &skins.list, what, against)?,
-            ) else {
-                return Ok(false);
-            };
-            let points = clear_points(kernel, built, of, other)?;
-            let found = p6::points_in_skin(kernel, built, (region, inner), &points)?;
-            if found.is_empty() || found.iter().any(|&p| p != Some(within)) {
+            let within = nested_in(built, &skins.list, what, against)?;
+            if within.is_none() || lies_within(kernel, built, skins, what, against)? != within {
                 return Ok(false);
             }
         }
     }
     Ok(true)
+}
+
+/// For each of `skins`, the places of those it lies inside ([`lies_within`]). `None` where that
+/// cannot be told of two whose boxes meet.
+///
+/// # Errors
+/// Those of [`lies_within`].
+fn clear_containers(
+    kernel: &mut Kernel,
+    built: &mut Brep,
+    skins: &BodySkins,
+) -> Result<Option<Vec<Vec<usize>>>> {
+    let tol = built.tolerance();
+    let mut containers = Vec::new();
+    for (what, of) in skins.faces.iter().enumerate() {
+        let mut inside = Vec::new();
+        for (against, other) in skins.faces.iter().enumerate() {
+            // a skin inside another is all of it in the other's box
+            let near = |f: &SkinFace| other.iter().any(|g| boxes_overlap(&f.2, &g.2, tol));
+            if what == against || (!of.iter().any(near) && !in_box_of(of, other, tol)) {
+                continue;
+            }
+            match lies_within(kernel, built, skins, what, against)? {
+                Some(true) => inside.push(against),
+                Some(false) => {}
+                None => return Ok(None),
+            }
+        }
+        containers.push(inside);
+    }
+    Ok(Some(containers))
+}
+
+/// Whether the box around the faces `of` lies in the one around `other`.
+fn in_box_of(of: &[SkinFace], other: &[SkinFace], tol: f64) -> bool {
+    let around = |faces: &[SkinFace]| {
+        let boxes = faces.iter().filter_map(|f| valid_box(&f.2));
+        boxes.reduce(|(lo, hi), (l, h)| {
+            (
+                Point3::new(lo.x.min(l.x), lo.y.min(l.y), lo.z.min(l.z)),
+                Point3::new(hi.x.max(h.x), hi.y.max(h.y), hi.z.max(h.z)),
+            )
+        })
+    };
+    let (Some((lo, hi)), Some((l, h))) = (around(of), around(other)) else {
+        return true;
+    };
+    let within = |lo: f64, hi: f64, l: f64, h: f64| l - tol <= lo && hi <= h + tol;
+    within(lo.x, hi.x, l.x, h.x) && within(lo.y, hi.y, l.y, h.y) && within(lo.z, hi.z, l.z, h.z)
+}
+
+/// Whether skin `what` of `skins` lies inside skin `against`, or on it, and not outside it (`false`:
+/// outside or on it, and not inside). `None` where part of it is inside and part outside, all of it
+/// is on the other, or a point cannot be told.
+///
+/// It is asked where no face of one crosses a face of the other inside both ([`skins_touching`]), so
+/// a part on the other side would be bounded by edges of the other lying on the face:
+/// [`clear_points`] looks at both sides of those and all over each face.
+///
+/// # Errors
+/// Cancellation, unported dependencies, and those of the topology queries.
+fn lies_within(
+    kernel: &mut Kernel,
+    built: &mut Brep,
+    skins: &BodySkins,
+    what: usize,
+    against: usize,
+) -> Result<Option<bool>> {
+    let (Some(of), Some(other), Some(&(region, inner, _))) = (
+        skins.faces.get(what),
+        skins.faces.get(against),
+        skins.list.get(against),
+    ) else {
+        return Ok(None);
+    };
+    let points = clear_points(kernel, built, of, other)?;
+    let found = p6::points_in_skin(kernel, built, (region, inner), &points)?;
+    let first = found.first().copied().flatten();
+    Ok(first.filter(|_| found.iter().all(|&p| p == first)))
 }
 
 /// Whether two faces of `touching` that lie on each other would be left with material between them
