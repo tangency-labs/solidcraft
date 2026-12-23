@@ -110,11 +110,11 @@ fn as_records(s: &Session, body: &ModelBody, records: FrozenPayload) -> Frozen {
     }
 }
 
-/// The records of a body its check fails (or SMLib refuses), saying so; `None` when nothing is
-/// known to be wrong with it, or the records do not read back.
+/// The records of a body its check fails (or SMLib refuses), saying so; `None` when they would not
+/// say it needs repair (its check passed, or was stopped before it could tell), or do not read back.
 fn flawed_records(s: &Session, body: &ModelBody) -> Option<FrozenPayload> {
     let issues = super::component_link::record_issues(&s.model, &body.name, &body.body, true);
-    if issues.is_empty() {
+    if !issues.iter().any(|issue| issue.kind == solidcraft_kernel::IssueKind::NeedsRepair) {
         return None;
     }
     let entry = solidcraft_kernel::NativeRecordBody { name: body.name.clone(), body: &body.body, issues };
