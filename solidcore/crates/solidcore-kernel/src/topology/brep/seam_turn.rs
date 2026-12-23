@@ -80,8 +80,9 @@ pub fn store_exact_seam_curves(k: &mut Kernel, b: &mut Brep) -> Result<()> {
 ///
 /// An edge with no such form (its net's bound past the edge's tolerance), whose form cannot be
 /// made, or whose trims do not come back from it ([`trims_come_back`]), keeps its curve. That is
-/// found on a copy: finding the form makes the trims an edge lacks, and the repairs that follow a
-/// merge read whether a trim is there, so `b` is edited only for an edge that is stored. The edits
+/// tried and then put back ([`Brep::with_rollback`]): finding the form makes the trims an edge
+/// lacks, and the repairs that follow a merge read whether a trim is there, so `b` is left edited
+/// only for an edge that is stored. The edits
 /// notify through `env`, or through a store of their own without one.
 ///
 /// # Errors
@@ -103,15 +104,26 @@ pub(crate) fn store_exact_iso_edges(
     if on_surface.is_empty() {
         return Ok(());
     }
-    let mut trial = b.clone();
-    let mut forms = Vec::new();
-    for e in on_surface {
-        match iso_form_that_holds(k, &mut trial, e) {
-            Ok(Some(form)) => forms.push((e, form)),
-            Err(err) if err.is_cancelled() => return Err(err),
-            Ok(None) | Err(_) => {}
-        }
-    }
+    let tried = b.with_rollback(
+        |trial| {
+            let mut forms = Vec::new();
+            for e in on_surface {
+                match iso_form_that_holds(k, trial, e) {
+                    Ok(Some(form)) => forms.push((e, form)),
+                    Err(err) if err.is_cancelled() => return Err(err),
+                    Ok(None) | Err(_) => {}
+                }
+            }
+            Ok(forms)
+        },
+        |_| false,
+    );
+    let forms = match tried {
+        Ok(forms) => forms,
+        Err(err) if err.is_cancelled() => return Err(err),
+        // a body that cannot be put back is not tried on
+        Err(_) => return Ok(()),
+    };
     if forms.is_empty() {
         return Ok(());
     }
@@ -127,7 +139,7 @@ pub(crate) fn store_exact_iso_edges(
 }
 
 /// The form [`store_exact_iso_edges`] gives edge `e` of `trial`, tried on it: `None` for an edge
-/// that has none or whose trims do not come back. `trial` is a copy to be thrown away.
+/// that has none or whose trims do not come back. `trial` is left edited, for the caller to put back.
 ///
 /// # Errors
 /// Those of the form ([`face1::exact_iso_form`]), of storing it and of the trims.
