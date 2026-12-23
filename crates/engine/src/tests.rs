@@ -16411,18 +16411,20 @@ fn step_evaluation_byte_budget_bounds_unshared_states_and_keeps_undo_exact() {
 
     // Renaming the first body rebuilds every downstream `Arc<ModelState>` while preserving
     // `NamingOrigin::before` links to the original states. A second rename replaces the first
-    // renamed states (which nothing in the live model points to any more), so all 8 of them
-    // (36 body slots) are charged as unshared containers.
+    // renamed states from the second on (which nothing in the live model points to any more). The
+    // states share the bodies a rename leaves alone (#27041), so beside the model those 7 hold
+    // themselves, their lists of bodies (35 slots) and two records of the second body: as its
+    // feature made it, and as the features after it see it.
     run(&mut s, "body.rename", json!({"body": "Box0", "name": "Box0Renamed"}));
     run(&mut s, "body.rename", json!({"body": "Box1", "name": "Box1Renamed"}));
     assert_eq!(s.undo.iter().filter(|step| step.evaluated.is_some()).count(), 2);
 
     let newest = s.undo.last().and_then(|step| step.evaluated.as_ref()).expect("second rename kept evaluation");
     let newest_bytes = s.model.step_evaluation_ledger().try_charge(newest, usize::MAX).expect("unbounded charge succeeds");
-    assert!(
-        newest_bytes >= 36 * std::mem::size_of::<solidcraft_doc::ModelBody>(),
-        "expected unshared container bytes for 8 rebuilt states (36 body slots), got {newest_bytes}"
-    );
+    let body = std::mem::size_of::<solidcraft_doc::ModelBody>();
+    let own = 7 * std::mem::size_of::<solidcraft_doc::ModelState>() + 35 * std::mem::size_of::<usize>() + 2 * body;
+    assert!(newest_bytes >= own, "expected the bytes of 7 rebuilt states, their 35 slots and 2 bodies ({own}), got {newest_bytes}");
+    assert!(newest_bytes < 35 * body, "Speed #27041 (S3): the step holds a body for each of its 35 slots again: {newest_bytes} bytes");
 
     // A budget sized for only the newest step keeps it and drops the older one, and a zero
     // budget drops both.
