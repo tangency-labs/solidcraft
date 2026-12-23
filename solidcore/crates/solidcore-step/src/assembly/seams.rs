@@ -2416,10 +2416,12 @@ impl Assembly<'_> {
     /// the face, which gets the sphere's whole seam as its outer bound, clear of the loops
     /// ([`Self::sphere_seam_clear_of`]).
     ///
-    /// Returns whether the face was completed. A face with a vertex loop among its bounds is
-    /// [`Self::complete_sphere_round_holes`]'s: the vertex says which side of its loops the face is,
-    /// so no neighbour has to. One with a slit among them is [`Self::complete_sphere_round_slit`]'s,
-    /// for the same reason.
+    /// Returns whether the face was completed. A face with a vertex loop at a pole among its bounds
+    /// is [`Self::complete_sphere_round_holes`]'s: the vertex says which side of its loops the face
+    /// is, so no neighbour has to. One with a slit among them is
+    /// [`Self::complete_sphere_round_slit`]'s, for the same reason. A vertex loop off the poles
+    /// takes nothing from the face, wherever it lies: the face is completed as without it, and
+    /// keeps it (#38243).
     fn complete_sphere_outside(
         &mut self,
         fi: usize,
@@ -2429,12 +2431,25 @@ impl Assembly<'_> {
         sides: &HashMap<usize, bool>,
     ) -> R<bool> {
         let Some(face) = self.faces.get(fi) else { return Ok(false) };
-        if face.loops.iter().any(|l| matches!(l, Bound::Vertex(_))) {
-            return self.complete_sphere_round_holes(fi, frame, radius);
-        }
-        let Some(loops) = rims(face) else { return self.complete_sphere_round_slit(fi, frame, radius, users) };
         let o = Vec3::from(frame.origin);
         let (x, y) = (Vec3::from(frame.x_axis), Vec3::from(frame.y_axis));
+        // The edge loops, and each one's place among the face's bounds.
+        let (mut loops, mut places, mut points) = (Vec::new(), Vec::new(), false);
+        for (place, l) in face.loops.iter().enumerate() {
+            match l {
+                Bound::Vertex(v) if self.sphere_pole(*v, o, x.cross(y), radius)?.is_some() => {
+                    return self.complete_sphere_round_holes(fi, frame, radius);
+                }
+                Bound::Vertex(_) => points = true,
+                Bound::Edges(es) => {
+                    loops.push(es.clone());
+                    places.push(place);
+                }
+            }
+        }
+        if loops.is_empty() || loops.iter().any(|es| es.is_empty() || super::seam_only(es)) {
+            return if points { Ok(false) } else { self.complete_sphere_round_slit(fi, frame, radius, users) };
+        }
         let z = x.cross(y) * radius;
         let mut patches = Vec::new();
         for l in &loops {
@@ -2485,7 +2500,8 @@ impl Assembly<'_> {
                 (&[(_, -1)], &[(k, 1)]) => k,
                 _ => continue,
             };
-            if loops.len() > 1 && self.blocked_angles(fi, li, opposite, &ax)?.is_none_or(|b| b.widest_clear().is_none()) {
+            let (Some(&at), Some(&beyond)) = (places.get(li), places.get(opposite)) else { continue };
+            if loops.len() > 1 && self.blocked_angles(fi, at, beyond, &ax)?.is_none_or(|b| b.widest_clear().is_none()) {
                 continue;
             }
             if !proved(self) {
@@ -2494,7 +2510,7 @@ impl Assembly<'_> {
             let Some(face) = self.faces.get_mut(fi) else { return Ok(false) };
             face.surface = surface;
             face.extent = None;
-            face.outer = Some(li);
+            face.outer = Some(at);
             return Ok(true);
         }
         let Some(ax) = axis(&BSurface::Sphere { frame: frame.clone(), radius }) else { return Ok(false) };
@@ -2798,9 +2814,8 @@ impl Assembly<'_> {
     /// out and back, through the pole's vertex ([`Assembly::whole_sphere`]), and the vertex
     /// loops leave it. The seam is kept clear of the loops ([`Self::sphere_seam_clear_of`]).
     ///
-    /// Every other mix is left as read: a vertex loop off the poles (one round rim beside it
-    /// has turned the sphere's axis into its hole in [`Assembly::add_face`], and gets its seam
-    /// to the pole), a loop round the axis, a loop running counter-clockwise, or loops that
+    /// Every other mix is left as read: a vertex loop at a pole beside one off them (with none at
+    /// a pole, [`Self::complete_sphere_outside`] passes over it), a loop round the axis, a loop running counter-clockwise, or loops that
     /// leave no angle clear between them. Returns whether the face was completed.
     fn complete_sphere_round_holes(&mut self, fi: usize, frame: &Frame, radius: f64) -> R<bool> {
         let Some(face) = self.faces.get(fi) else { return Ok(false) };

@@ -1817,8 +1817,8 @@ fn ball_with_pole_loop(pole: [f64; 3], rims: &[([f64; 3], bool)]) -> (Assembly<'
 /// where the rims miss it, and where one lies across it the frame is turned about its axis to
 /// angles no rim reaches (a rim of radius 3 on the ball of 10.5 reaches asin(3 / 10.5) either
 /// side of its centre). Every other mix is left as read, nothing refused: a rim running
-/// counter-clockwise (the face would be its patch), a rim round the axis (it gets a seam to
-/// the pole instead), and a vertex loop off the poles.
+/// counter-clockwise (the face would be its patch), and a rim round the axis (it gets a seam to
+/// the pole instead).
 #[test]
 fn a_sphere_face_bounded_by_its_pole_and_holes_gets_the_spheres_seam() {
     let shells = vec![vec![(0, true)]];
@@ -1853,13 +1853,30 @@ fn a_sphere_face_bounded_by_its_pole_and_holes_gets_the_spheres_seam() {
     for (case, pole, rims) in [
         ("a rim running counter-clockwise", north, [(y, true), (down, false)]),
         ("a rim round the axis", north, [(y, true), ([0.0, 0.0, -1.0], true)]),
-        ("a vertex loop off the poles", [0.0, 6.3, 8.4], [(x, true), (down, true)]),
     ] {
         let (mut asm, bounds) = ball_with_pole_loop(pole, &rims);
         let before = asm.faces[0].surface.clone();
         assert_eq!(asm.complete_outsides(&shells), Ok(0), "{case}: nothing completed, nothing refused");
         assert_eq!((&asm.faces[0].surface, &asm.faces[0].loops, asm.faces[0].outer), (&before, &bounds, None), "{case}: the face is kept as read");
     }
+}
+
+/// #38243: a vertex loop off the poles takes nothing from a sphere face: with it or without it, the
+/// face between two holes' rims is the sphere less both patches, each rim running clockwise with
+/// the other on its left. It is completed the same way, on the same surface, and keeps the point.
+#[test]
+fn a_point_off_the_poles_changes_nothing_about_a_sphere_face_between_rims() {
+    let shells = vec![vec![(0, true)]];
+    let rims = [([1.0, 0.0, 0.0], true), ([0.0, -1.0, 0.0], true)];
+    let (mut with, bounds) = ball_with_pole_loop([0.0, 6.3, 8.4], &rims);
+    let (mut without, _) = ball_with_pole_loop([0.0, 6.3, 8.4], &rims);
+    without.faces[0].loops.remove(0);
+    assert_eq!((with.complete_outsides(&shells), without.complete_outsides(&shells)), (Ok(1), Ok(1)));
+    let (with, without) = (&with.faces[0], &without.faces[0]);
+    assert_eq!(with.surface, without.surface);
+    assert_eq!(with.loops, bounds, "the point stays, the rims as written");
+    assert_eq!(with.loops[1..], without.loops[..]);
+    assert_eq!(with.outer, without.outer.map(|outer| outer + 1), "the same rim is the outer bound");
 }
 
 /// #34295: a slit among the bounds of a sphere face, beside holes' rims. One that runs from pole to

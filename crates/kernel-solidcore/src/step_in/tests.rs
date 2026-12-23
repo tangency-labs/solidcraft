@@ -1929,6 +1929,27 @@ fn a_domed_peg_whose_domes_rim_is_written_the_wrong_way_keeps_its_dome() {
     }
 }
 
+/// Two parts of a ball joined to the whole ball, as SolidCraft writes it (#38243): one face's
+/// outline passes both poles of its sphere, and beside it the face has a single point as a bound,
+/// at (-6, 0, 0), off its poles, left there by the join. The point takes nothing from the face, but
+/// with it there nothing worked out which side of the outline the face is on, and the ball came in
+/// closed with no volume. It is the ball of radius 6: 288π mm³, 144π mm².
+#[test]
+fn a_ball_face_with_a_point_beside_its_outline_is_read_whole() {
+    use std::f64::consts::PI;
+    for text in [
+        include_str!("../../../../tests/step-regressions/ball_joined_with_a_point_off_its_poles_122.step"),
+        include_str!("../../../../tests/step-regressions/ball_joined_with_a_point_off_its_poles_448.step"),
+    ] {
+        let imp = step_import(text).unwrap();
+        assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
+        assert!(imp.bodies[0].closed, "{:?}", imp.warnings);
+        let m = measure(&imp.bodies[0].body).unwrap();
+        assert!(rel(m.volume, 288.0 * PI) < 1e-9, "volume {}", m.volume);
+        assert!(rel(m.area, 144.0 * PI) < 1e-6, "area {}", m.area);
+    }
+}
+
 /// A 30 × 30 × 10 block with a Ø14 hole through it, its top edge rounded at 1 mm, as SolidCraft
 /// 0.30.1 wrote it after reading its own file (#17929): the round on a SURFACE_OF_REVOLUTION of
 /// a rational circle, which got no pcurves, so the block came in open. The round reads as a

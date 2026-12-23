@@ -1,0 +1,1 @@
+exchange: a STEP file's ball face with a single point beside its outline, off the ball's poles, is read as without the point, so the ball has its volume (#38243)
