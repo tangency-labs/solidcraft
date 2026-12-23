@@ -17,8 +17,8 @@ use solidcore::math::det;
 use solidcore_ops::boolean::{boolean, BooleanOp};
 use solidcore_ops::sweep::{extrude, revolve, Curve, DraftCorner};
 use solidcore_ops::swept_volume::{
-    screw_cut, swept_volume, swept_volume_along, swept_volume_along_curve, swept_volume_moved,
-    Motion, Moves, PathPiece,
+    screw_cut, swept_volume, swept_volume_along, swept_volume_along_curve, swept_volume_framed,
+    swept_volume_moved, Motion, Moves, PathPiece,
 };
 use solidcore_ops::{affine, make_box, make_cylinder, make_sphere, make_torus, Body, Error};
 
@@ -297,6 +297,48 @@ fn a_square_bar_on_its_edge_swung() {
         137.097_335_529_232_57,
         181.888_016_947_725_6,
     );
+}
+
+/// A creased bar (brep-bench's convex polyhedron with corners `a u + b v + h n`, `h` in -4, 0, 4,
+/// `a` from `10 + |h| tan 2°` to `13 - |h| tan 2°`, `|b| ≤ 2 - |h| tan 2°`, `u = x`,
+/// `v = (0, cos 20°, -sin 20°)`, `n = (0, sin 20°, cos 20°)`) built as a degree-1 loft of its
+/// three rectangles, turned 280° about z: no corner is on the axis and the turn is short of a
+/// whole one. The bar is convex, so each section square to z is a convex polygon and the swept
+/// solid's section is the area that polygon sweeps; integrated over height that is 1609.881864
+/// (the slice truth of tangency-labs/scx's catalogue, `creased-bar-turned-refused`).
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's bar and closed form, not ops computing geometry
+fn a_creased_bar_turned_280_degrees() {
+    let t = det::tan(degrees(2.0));
+    let (s, c) = det::sin_cos(degrees(20.0));
+    let rectangle = |h: f64| {
+        let d = h.abs() * t;
+        let corner = |a: f64, b: f64| [a, b * c + h * s, -b * s + h * c];
+        polygon(&[
+            corner(10.0 + d, -2.0 + d),
+            corner(13.0 - d, -2.0 + d),
+            corner(13.0 - d, 2.0 - d),
+            corner(10.0 + d, 2.0 - d),
+        ])
+    };
+    let bar =
+        solidcore_ops::sweep::loft(&[rectangle(-4.0), rectangle(0.0), rectangle(4.0)], 1, true)
+            .unwrap();
+    let v = bar.volume(1e-10).unwrap();
+    assert!((v - 88.385_868_831).abs() <= 1e-6 * v, "bar volume {v}");
+    let swept = swept_volume(
+        &bar,
+        &Motion::Turn {
+            point: [0.0; 3],
+            axis: [0.0, 0.0, 1.0],
+            angle: degrees(280.0),
+        },
+    )
+    .unwrap();
+    let report = swept.check(solidcore_ops::check::CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    let v = swept.volume(1e-10).unwrap();
+    assert!((v - 1_609.881_864).abs() <= 1e-6 * v, "swept volume {v}");
 }
 
 /// swept/drum-swung-partway-into-ring-sector: 80π/3 − (πr²/2 + (π/6)·2Dr)·1.
@@ -2167,7 +2209,8 @@ fn box_without_walls(open: usize) -> Body {
 }
 
 /// A body with walls missing is refused for being open, not swept as if it were filled; the
-/// whole box slid by (3, 1) sweeps `2 (4 + 2 · 3 + 2 · 1) = 24`.
+/// whole box slid by (3, 1) sweeps `2 (4 + 2 · 3 + 2 · 1) = 24`, and carried 5 along a line
+/// `2 · 2 (2 + 5) = 28`.
 #[test]
 fn a_box_with_walls_missing_is_not_swept_as_a_solid() {
     let moves = Moves {
@@ -2177,12 +2220,25 @@ fn a_box_with_walls_missing_is_not_swept_as_a_solid() {
     };
     let whole = swept_volume_moved(&box_without_walls(0), &moves).unwrap();
     assert!((whole.volume(1e-10).unwrap() - 24.0).abs() < 1e-6);
+    let line = Curve::Line {
+        start: [0.0; 3],
+        end: [5.0, 0.0, 0.0],
+    };
+    let up = [0.0, 0.0, 1.0];
+    let whole = swept_volume_framed(&box_without_walls(0), &line, up).unwrap();
+    assert!((whole.volume(1e-10).unwrap() - 28.0).abs() < 1e-6);
     for open in 1..=4 {
-        match swept_volume_moved(&box_without_walls(open), &moves) {
-            Err(Error::Unsupported(why)) => {
-                assert!(why.contains("not one closed solid"), "{open}: {why}");
+        let tool = box_without_walls(open);
+        for made in [
+            swept_volume_moved(&tool, &moves),
+            swept_volume_framed(&tool, &line, up),
+        ] {
+            match made {
+                Err(Error::Unsupported(why)) => {
+                    assert!(why.contains("not one closed solid"), "{open}: {why}");
+                }
+                other => panic!("{open} walls missing: {other:?}"),
             }
-            other => panic!("{open} walls missing: {other:?}"),
         }
     }
 }
@@ -2327,6 +2383,176 @@ fn a_plus_cut_wheel_is_built_with_its_hole() {
     let swept = swept_volume_moved(&plus, &moves).unwrap();
     let v = swept.volume(1e-9).unwrap();
     assert!((v - 170_515.0).abs() <= 15.0, "{v}");
+}
+
+/// A key (the box (−1.5, −0.8, −1.5) to (1.5, 0.8, 2.5)) carried by a frame along a quarter
+/// circle of radius 10 in z = 0, from the origin turning left about (0, 10): the frame turns with
+/// the curve, so the key is turned a quarter turn about the centre. Its section sweeps the region
+/// whose area, by an independent integral over the distance `r` from the centre, is
+/// `∫ r (π/2 + 2 asin(x(r)/r)) dr` from 9.2 to √(1.5² + 10.8²), `x(r) = min(1.5, √(r² − 9.2²))`
+/// (the section at distance `r` spans `2 asin(x(r)/r)` of angle, turned through π/2):
+/// 31.907423249. Its boundary is the arc of the near edge's middle (radius 9.2, a quarter turn),
+/// the far corners' arc (radius √118.89, a quarter turn and twice atan(1.5/10.8)), the trailing
+/// and leading edges (1.6 each) and the near edge's halves where it starts and ends (1.5
+/// each): 40.788313622. Height 4.
+#[test]
+fn a_key_carried_along_an_arc_is_turned_about_its_centre() {
+    let key = make_box([-1.5, -0.8, -1.5], [3.0, 1.6, 4.0]).unwrap();
+    let w = det::sqrt(0.5);
+    let arc = Curve::Nurbs {
+        degree: 2,
+        points: vec![
+            [0.0, 0.0, 0.0, 1.0],
+            [10.0, 0.0, 0.0, w],
+            [10.0, 10.0, 0.0, 1.0],
+        ],
+        knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+    };
+    let swept = swept_volume_framed(&key, &arc, [0.0, 0.0, 1.0]).unwrap();
+    let (area, perimeter) = (31.907_423_249, 40.788_313_622);
+    matches(
+        "key carried along an arc",
+        &swept,
+        4.0 * area,
+        2.0 * area + 4.0 * perimeter,
+    );
+}
+
+/// A block wholly ahead of its frame and to one side of it, carried along the same spline: where
+/// the path's bend changes hand, all of a side runs along itself at once and bounds what is
+/// swept. And an L along a hairpin, whose way back just touches its way out along a line where it
+/// started. Each volume is three times the area swept, counted apart from the kernel: along
+/// 20 000 lines aslant, the union of what the hulls of 8000 pairs of neighbouring places of the
+/// tool's convex parts cut from each, good to some 2e-5 of the area.
+#[test]
+fn tools_off_their_frame_are_carried_along_splines() {
+    let prism = |corners: &[[f64; 2]]| {
+        let n = corners.len();
+        let side = |i: usize| {
+            let ([a, b], [c, d]) = (corners[i], corners[(i + 1) % n]);
+            Curve::Line {
+                start: [a, b, -1.0],
+                end: [c, d, -1.0],
+            }
+        };
+        let sides: Vec<Curve> = (0..n).map(side).collect();
+        extrude(
+            &sides,
+            [0.0, 0.0, 1.0],
+            3.0,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap()
+    };
+    let block = prism(&[[4.0, 3.0], [6.0, 3.0], [6.0, 4.0], [4.0, 4.0]]);
+    let ell = prism(&[
+        [0.0, 0.0],
+        [3.0, 0.0],
+        [3.0, 1.0],
+        [1.0, 1.0],
+        [1.0, 2.5],
+        [0.0, 2.5],
+    ]);
+    for (name, tool, points, swept_area) in [
+        (
+            "a block off its frame along a spline",
+            block,
+            [[0.0, 0.0], [10.0, 0.0], [20.0, 20.0], [30.0, 20.0]],
+            54.601_546,
+        ),
+        (
+            "an L along a hairpin",
+            ell,
+            [[0.0, 0.0], [14.0, 0.0], [14.0, 5.0], [0.0, 5.0]],
+            60.637_167,
+        ),
+    ] {
+        let path = Curve::Nurbs {
+            degree: 3,
+            points: points.iter().map(|p| [p[0], p[1], 0.0, 1.0]).collect(),
+            knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+        };
+        let swept = swept_volume_framed(&tool, &path, [0.0, 0.0, 1.0]).unwrap();
+        let v = swept.volume(1e-10).unwrap();
+        assert!((v / (3.0 * swept_area) - 1.0).abs() <= 1e-6, "{name}: {v}");
+        swept.check_solid().unwrap();
+    }
+}
+
+/// A path with a corner, with a cusp or climbing out of the plane is refused as that.
+#[test]
+fn a_path_no_frame_follows_is_refused_with_the_reason() {
+    let key = make_box([-1.5, -0.8, -1.5], [3.0, 1.6, 4.0]).unwrap();
+    let line = [0.0, 0.0, 0.5, 1.0, 1.0];
+    let cubic = [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+    for (degree, knots, points, why) in [
+        (
+            1,
+            line.to_vec(),
+            vec![[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [10.0, 10.0, 0.0]],
+            "corner",
+        ),
+        (
+            3,
+            cubic.to_vec(),
+            vec![
+                [0.0; 3],
+                [10.0, 10.0, 0.0],
+                [0.0, 10.0, 0.0],
+                [10.0, 0.0, 0.0],
+            ],
+            "cusp",
+        ),
+        (
+            1,
+            vec![0.0, 0.0, 1.0, 1.0],
+            vec![[0.0; 3], [10.0, 0.0, 5.0]],
+            "leaves the plane",
+        ),
+    ] {
+        let path = Curve::Nurbs {
+            degree,
+            points: points.iter().map(|p| [p[0], p[1], p[2], 1.0]).collect(),
+            knots,
+        };
+        let r = swept_volume_framed(&key, &path, [0.0, 0.0, 1.0]);
+        assert!(
+            matches!(&r, Err(Error::Unsupported(e)) if e.contains(why)),
+            "{why}: {:?}",
+            r.err()
+        );
+    }
+}
+
+/// swept/key-carried-along-a-spline: a block, the box (−6, −6, −8) to (36, 26, 0), less what a
+/// key (the box (−1.5, −0.8, −1.5) to (1.5, 0.8, 2.5), drawn in the frame where the curve
+/// starts) fills as a frame carries it along the cubic Bézier (0, 0, 0), (10, 0, 0), (20, 20, 0),
+/// (30, 20, 0): its x axis the curve's tangent, its z axis up. The key turns about z as the
+/// curve turns, so it moves in the plane of its section: its section's region extruded. The
+/// bench's value is two kernels' agreement.
+#[test]
+fn a_key_carried_along_a_spline() {
+    let block = make_box([-6.0, -6.0, -8.0], [42.0, 32.0, 8.0]).unwrap();
+    let key = make_box([-1.5, -0.8, -1.5], [3.0, 1.6, 4.0]).unwrap();
+    let path = Curve::Nurbs {
+        degree: 3,
+        points: vec![
+            [0.0, 0.0, 0.0, 1.0],
+            [10.0, 0.0, 0.0, 1.0],
+            [20.0, 20.0, 0.0, 1.0],
+            [30.0, 20.0, 0.0, 1.0],
+        ],
+        knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+    };
+    let swept = swept_volume_framed(&key, &path, [0.0, 0.0, 1.0]).unwrap();
+    matches(
+        "key carried along a spline",
+        &cut(block, swept),
+        10_652.879_989_1,
+        3_996.725_031_465,
+    );
 }
 
 /// swept/rack-cut-tooth-space: a rack tooth (the trapezoid with corners (18, ±0.842856) and

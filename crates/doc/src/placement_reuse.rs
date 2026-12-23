@@ -764,7 +764,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
             overflow: _,
             saved_radii: _,
         }
-        | FeatureKind::Chamfer { edges: _, distance: _, distance2: _, angle: _, flip: _, body, tangent_chain: _, measure: _, corner: _ } => {
+        | FeatureKind::Chamfer { edges: _, distance: _, distance2: _, angle: _, flip: _, body, tangent_chain: _, measure: _, corner: _, overflow: _ } => {
             no_face_attachments(f)
                 && match body {
                     Some(name) => body_owned_by(doc, components, before, &name.0, f.component),
@@ -1305,6 +1305,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
 fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
     let Document {
         load_warnings: _,
+        faces_renumbered: _,
         // Which parts the built beads touch: read from the beads, never an input.
         weld_touches: _,
         body_name_log: _,

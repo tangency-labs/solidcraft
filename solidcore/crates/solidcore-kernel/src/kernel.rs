@@ -351,7 +351,7 @@ impl Caches {
 }
 
 /// How many counters [`WorkCounters`] holds.
-const COUNTERS: usize = 91;
+const COUNTERS: usize = 92;
 
 /// Counts taken from a kernel's [`WorkCounters`] ([`WorkCounters::take_counted`]): each
 /// counter that was not zero, by its place in the struct, with its count. Kept per answer
@@ -462,6 +462,7 @@ pub struct WorkCounters {
     flat_wall_snapshots: Cell<u64>,
     heal_candidate_snapshots: Cell<u64>,
     heal_candidate_checks: Cell<u64>,
+    inner_shell_ray_solves: Cell<u64>,
 }
 
 impl WorkCounters {
@@ -1217,6 +1218,14 @@ impl WorkCounters {
         self.heal_candidate_checks.get()
     }
 
+    /// Lines intersected with a face to tell which side of a shell is its inside
+    /// ([`is_inner_shell`](crate::topology::topology_traverser::is_inner_shell),
+    /// SolidCraft#36481). Not the fork's.
+    #[must_use]
+    pub fn inner_shell_ray_solves(&self) -> u64 {
+        self.inner_shell_ray_solves.get()
+    }
+
     /// Zeroes every count (`SmWorkCounters::Reset`).
     pub fn reset(&self) {
         self.face_pairs.set(0);
@@ -1310,6 +1319,7 @@ impl WorkCounters {
         self.flat_wall_snapshots.set(0);
         self.heal_candidate_snapshots.set(0);
         self.heal_candidate_checks.set(0);
+        self.inner_shell_ray_solves.set(0);
     }
 
     /// Counts one solve of an edge curve's tight box.
@@ -1675,6 +1685,12 @@ impl WorkCounters {
             .set(self.heal_candidate_checks.get().saturating_add(1));
     }
 
+    /// Counts one line intersected with a face to tell which side of a shell is its inside.
+    pub(crate) fn add_inner_shell_ray_solve(&self) {
+        self.inner_shell_ray_solves
+            .set(self.inner_shell_ray_solves.get().saturating_add(1));
+    }
+
     /// Counts one evaluation of a mass-property iso-curve integrand.
     pub(crate) fn add_mass_iso_evaluation(&self) {
         self.mass_iso_evaluations
@@ -1788,6 +1804,7 @@ impl WorkCounters {
             flat_wall_snapshots,
             heal_candidate_snapshots,
             heal_candidate_checks,
+            inner_shell_ray_solves,
         } = self;
         [
             face_pairs,
@@ -1881,6 +1898,7 @@ impl WorkCounters {
             flat_wall_snapshots,
             heal_candidate_snapshots,
             heal_candidate_checks,
+            inner_shell_ray_solves,
         ]
     }
 
@@ -2348,7 +2366,8 @@ impl CancelToken {
     /// [`Self::after_polls`], [`Self::with_fuel`], or a proof observer), here or in a token
     /// it was joined with: work polled on several threads at once would count its polls in
     /// another order, so such work runs on one thread.
-    pub(crate) fn counts_polls(&self) -> bool {
+    #[must_use]
+    pub fn counts_polls(&self) -> bool {
         self.polls.is_some()
             || self.observer.is_some()
             || self.also.as_deref().is_some_and(CancelToken::counts_polls)
