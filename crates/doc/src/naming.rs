@@ -1095,7 +1095,10 @@ pub(crate) fn geometric_names(b: &ModelBody, o: &NamingOrigin, nf: usize) -> Vec
     if matches!(o.feature.kind, FeatureKind::Combine { offset_edges: crate::OffsetEdges::Round, .. }) {
         let bounds = b.body.exact_bounds().ok();
         for (fi, name) in names.iter_mut().enumerate() {
-            let (Some(proposed), Some(surface)) = (name.as_ref(), solidcraft_kernel::face_surface(&b.body, fi)) else { continue };
+            // A lemon (a turned barrel's side, #34092) keeps its name, as before it was read as a torus.
+            let (Some(proposed), Some(surface)) = (name.as_ref(), solidcraft_kernel::face_surface(&b.body, fi).filter(|s| !s.is_lemon())) else {
+                continue;
+            };
             let inherited = inputs.iter().any(|(input, _, source_names)| {
                 source_names.iter().enumerate().any(|(source, source_name)| {
                     source_name == proposed
@@ -1320,10 +1323,12 @@ pub(crate) fn along_spread(cs: Vec<(usize, Vec3)>) -> Vec<usize> {
     order.into_iter().map(|(j, _)| j).collect()
 }
 
-/// Each face's centre: the area-weighted centroid from the kernel.
+/// Each face's centre on its mesh, which only orders the pieces of a face ([`along_spread`]). Saved
+/// designs hold the numbers these centres gave, and where two axes tie the last bits decide them, so
+/// they stay the mesh's: the exact centroids ([`solidcraft_kernel::Body::faces`]) would renumber the
+/// pieces and move a saved feature to another one (#34710).
 pub(crate) fn face_centres(b: &ModelBody) -> solidcraft_kernel::Result<Vec<Vec3>> {
-    let fs = b.body.faces(0.01)?;
-    Ok(fs.into_iter().map(|f| f.centroid).collect())
+    b.body.mesh_face_centres(0.01)
 }
 
 /// The name of a face new to `f` (a feature that went through `eval::naming_feature`).
