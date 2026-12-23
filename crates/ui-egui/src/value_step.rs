@@ -122,6 +122,60 @@ pub(crate) fn step(ui: &egui::Ui, resp: &egui::Response, text: &mut String) -> b
     true
 }
 
+/// Up and down arrows at the right edge of a value field holding a plain number, while stepping
+/// is on (#6477): a click steps the number as Up or Down does, ten with Shift, a tenth with Alt,
+/// keeping its unit and decimal mark. They show only while the pointer is over the field or the
+/// field has the focus, so a dialog at rest looks as before. An expression, an empty field, a
+/// disabled one, one too narrow to spare the column or one whose editor did not keep the
+/// column clear of its text (a table cell, a value typed on the canvas) shows none. The arrows
+/// take no keyboard focus: Up and Down in the field step it. Each field's arrows take ids
+/// under the field's own id, so two fields of one row never share them. Returns whether the
+/// text changed.
+pub(crate) fn arrows(ui: &mut egui::Ui, resp: &egui::Response, text: &mut String) -> bool {
+    let width = column_width();
+    if !enabled(ui.ctx())
+        || !ui.is_enabled()
+        || plain(text).is_none()
+        || resp.rect.width() < 4.0 * width
+        || crate::ui_kit::has_own_arrows(ui.ctx(), resp.id)
+        || !crate::ui_kit::keeps_step_column(ui.ctx(), resp.id)
+    {
+        return false;
+    }
+    if !(resp.has_focus() || ui.rect_contains_pointer(resp.rect)) {
+        return false;
+    }
+    // Modifiers with no step (Ctrl, Cmd, Shift+Alt) leave the value as Up and Down do, and the
+    // arrows' accessible name says the step a click makes now.
+    let tenths = ui.input(|i| tenths_for(i.modifiers));
+    let step = match tenths {
+        Some(100) => "10",
+        Some(1) => "0.1",
+        _ => "1",
+    };
+    let row = crate::ui_kit::row_label(ui).to_owned();
+    let now = text.as_str();
+    // A child that takes no room in the row, so the dialog keeps its layout as they come and go.
+    let mut child = ui.new_child(egui::UiBuilder::new().id_salt(resp.id).max_rect(resp.rect));
+    let new = crate::ui_kit::pointer_step_arrows(&mut child, resp.rect, width, &row, step, |delta| {
+        tenths.and_then(|t| stepped(now, delta.saturating_mul(t)))
+    });
+    let Some(new) = new else {
+        return false;
+    };
+    *text = new;
+    // The click on the arrow took the keyboard from the field: it goes back, so Up, Down and
+    // typing go on in the field the arrow stepped.
+    ui.memory_mut(|m| m.request_focus(resp.id));
+    ui.ctx().request_repaint();
+    true
+}
+
+/// The width of the arrows' column, which a value field keeps clear while stepping is on.
+pub(crate) fn column_width() -> f32 {
+    (solidcraft_theme::Tokens::get().control_height * 0.75).round()
+}
+
 /// This frame's step count (one per press/notch, ten with Shift, a tenth with Alt) for a
 /// drag-or-type number field (`DragValue`) when `step_values` is on, covering focused arrow/wheel
 /// stepping and hovered wheel stepping. Handled arrow events are consumed so `DragValue` does not
