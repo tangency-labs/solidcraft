@@ -1426,7 +1426,9 @@ impl SurfaceIntersector<'_> {
         };
         // the span after the corner as it is flushed: from the first corner's point to the control
         // point its second end's tangent gives
-        let third = (next.curve_parameter - first.curve_parameter) / 3.0;
+        let mut start = second.clone();
+        start.curve_parameter = first.curve_parameter;
+        let third = span_speed(&start, next) / 3.0;
         let leaving = second.crv_pos() + second.crv_deriv() * third - first.crv_pos();
         let straight = |a: Vec3, b: Vec3| match (a.unitize(), b.unitize()) {
             (Ok(a), Ok(b)) => a.dot(b) > COSINE_TOL,
@@ -1465,7 +1467,7 @@ impl SurfaceIntersector<'_> {
 /// all lie within `pole_tol` of `p1` (the exact condition checked by
 /// `BSplineCurve::has_internal_pole` / `SmBSplineCurve::Test #15 Bad Repeated CPts`).
 fn span_is_internal_pole(a: &TsectPnt, b: &TsectPnt, pole_tol: f64) -> bool {
-    let scale = b.curve_parameter - a.curve_parameter;
+    let scale = span_speed(a, b);
     if !scale.is_finite() {
         return false;
     }
