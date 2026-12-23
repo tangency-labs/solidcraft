@@ -1,7 +1,7 @@
 //! Free 3D curves: the curves of a file's geometric sets that no edge uses. The import takes
 //! solids and surfaces, so these are left out, and it says so.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use super::p21::{Entity, Exchange, Param};
 use super::usable_identifier;
@@ -11,7 +11,7 @@ const NAMES: usize = 3;
 const NAME_CHARS: usize = 60;
 
 /// The curve entities a geometric set may list (a complex instance says `CURVE` itself).
-const CURVES: [&str; 20] = [
+const CURVES: &[&str] = &[
     "LINE",
     "CIRCLE",
     "ELLIPSE",
@@ -32,12 +32,13 @@ const CURVES: [&str; 20] = [
     "SEAM_CURVE",
     "INTERSECTION_CURVE",
     "BOUNDED_CURVE",
+    "BOUNDED_SURFACE_CURVE",
 ];
 
 pub(super) struct FreeCurves {
     count: usize,
     names: Vec<String>,
-    /// Whether the sets list nothing but curves and points.
+    /// Whether the representations hold no geometry but these curves and points.
     pub(super) only: bool,
 }
 
@@ -60,14 +61,20 @@ impl FreeCurves {
 pub(super) fn find<'a>(ex: &Exchange, reps: impl Iterator<Item = &'a [u64]>) -> Option<FreeCurves> {
     let mut curves: BTreeMap<u64, u64> = BTreeMap::new(); // curve → the first set listing it
     let mut only = true;
-    let sets: std::collections::BTreeSet<u64> = reps.flatten().copied().collect();
-    for set in sets {
-        let Some(e) = ex.get(set).filter(|e| matches!(e.name(), "GEOMETRIC_CURVE_SET" | "GEOMETRIC_SET")) else { continue };
-        for id in e.params().get(1).and_then(Param::as_list).into_iter().flatten().filter_map(Param::as_ref_id) {
+    let listed: BTreeSet<u64> = reps.flatten().copied().collect();
+    for set in listed {
+        let Some(e) = ex.get(set) else { continue };
+        if !(e.has("GEOMETRIC_SET") || e.has("GEOMETRIC_CURVE_SET")) {
+            only &= is_point(e) || holds_no_geometry(e);
+            continue;
+        }
+        // A complex instance keeps the list in its `GEOMETRIC_SET` record, without the name.
+        let elements = if e.is_complex() { e.record("GEOMETRIC_SET").and_then(|p| p.first()) } else { e.params().get(1) };
+        for id in elements.and_then(Param::as_list).into_iter().flatten().filter_map(Param::as_ref_id) {
             let Some(item) = ex.get(id) else { continue };
             if item.has("CURVE") || CURVES.contains(&item.name()) {
                 curves.entry(id).or_insert(set);
-            } else if !(item.has("POINT") || item.name().ends_with("POINT")) {
+            } else if !is_point(item) {
                 only = false;
             }
         }
@@ -95,18 +102,38 @@ pub(super) fn find<'a>(ex: &Exchange, reps: impl Iterator<Item = &'a [u64]>) -> 
     Some(FreeCurves { count: curves.len(), names, only })
 }
 
-/// The curves the file's edges lie on: each `EDGE_CURVE`'s geometry, and the 3D curve of one
-/// that is a surface or seam curve.
+fn is_point(e: &Entity) -> bool {
+    e.has("POINT") || e.name().ends_with("POINT")
+}
+
+/// Whether a representation's item places or describes something and draws nothing itself.
+fn holds_no_geometry(e: &Entity) -> bool {
+    let name = e.name();
+    name.starts_with("AXIS")
+        || name.starts_with("CARTESIAN_TRANSFORMATION_OPERATOR")
+        || name == "MAPPED_ITEM"
+        || name.ends_with("STYLED_ITEM")
+        || name.ends_with("REPRESENTATION_ITEM")
+        || e.has("MEASURE_REPRESENTATION_ITEM")
+}
+
+/// The curves the file's edges lie on: each `EDGE_CURVE`'s geometry and, through trimmed,
+/// surface and replica curves, the curves that one is made from.
 fn edge_curves(ex: &Exchange) -> HashSet<u64> {
     let mut used = HashSet::new();
     for e in ex.entities.values().filter(|e| e.name() == "EDGE_CURVE") {
-        let Some(id) = e.params().get(3).and_then(Param::as_ref_id) else { continue };
-        used.insert(id);
-        if let Some(on) = ex.get(id).filter(|c| matches!(c.name(), "SURFACE_CURVE" | "SEAM_CURVE" | "INTERSECTION_CURVE")) {
-            used.extend(on.params().get(1).and_then(Param::as_ref_id));
+        let mut next = e.params().get(3).and_then(Param::as_ref_id);
+        // A curve seen before ends the walk, so a cycle does too.
+        while let Some(id) = next.filter(|id| used.insert(*id)) {
+            next = ex.get(id).filter(|c| wraps_a_curve(c.name())).and_then(|c| c.params().get(1)).and_then(Param::as_ref_id);
         }
     }
     used
+}
+
+/// Whether a curve of this name is made from the curve its second attribute names.
+fn wraps_a_curve(name: &str) -> bool {
+    matches!(name, "SURFACE_CURVE" | "SEAM_CURVE" | "INTERSECTION_CURVE" | "BOUNDED_SURFACE_CURVE" | "TRIMMED_CURVE" | "CURVE_REPLICA")
 }
 
 /// The name the file gives an item, when it says something.

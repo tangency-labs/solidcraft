@@ -2797,8 +2797,9 @@ impl LiveReading {
         }
         // Curves on their own are left out: the import takes solids and surfaces only.
         let free = free_curves::find(&ex, rd.reps.values().map(|(items, _)| items.as_slice()));
-        if let Some(free) = &free {
-            rd.warn(format!("{} not imported: curves that belong to no face or edge can't be imported yet", free.counted()));
+        let note = free.as_ref().map(|free| format!("{} not imported: curves that belong to no face or edge can't be imported yet", free.counted()));
+        if let Some(note) = &note {
+            rd.warn(note.clone());
         }
         let warnings: Vec<String> = rd.warnings.iter().map(|(m, n)| if n.times > 1 { format!("{m} (×{})", n.times) } else { m.clone() }).collect();
         let single_root = if self.body_index.is_some() { self.source_single_root } else { tree.len() == 1 };
@@ -2843,7 +2844,8 @@ impl LiveReading {
             let why = if let Some(free) = only_curves {
                 format!("the file holds only free curves, which can't be imported yet: {}", free.counted())
             } else if failures.is_empty() {
-                warnings.into_iter().next().unwrap_or_else(|| "the file has no solids".into())
+                // The note on free curves is not why nothing was built.
+                warnings.into_iter().find(|w| note.as_ref() != Some(w)).unwrap_or_else(|| "the file has no solids".into())
             } else {
                 failures.join("; ")
             };
