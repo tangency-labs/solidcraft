@@ -580,6 +580,7 @@ impl<'a> OperandNames<'a> {
                 verified: info.verified,
                 origins: None,
                 ordinal: None,
+                edge: None,
                 former: info.former.clone(),
             })
         };
@@ -594,6 +595,7 @@ impl<'a> OperandNames<'a> {
                     verified: n.verified,
                     origins: None,
                     ordinal: None,
+                    edge: None,
                     former: n.former.as_ref().map(|f| format!("{f}@F{fid}.{instance}")),
                 }
             }),
