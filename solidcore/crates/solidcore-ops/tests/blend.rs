@@ -11929,7 +11929,7 @@ fn a_smaller_round_between_leaning_walls_runs_on_along_the_rim_rounds_mitre() {
             let bound = 1e-10 * (was + now) + walls.len() as f64 * error;
             let made = after.counts().unwrap()[0];
             let off = (was - now - want).abs();
-            if off.is_nan() || off >= bound || made != faces {
+            if off.is_nan() || bound.is_nan() || off >= bound || made != faces {
                 wrong.push(format!(
                     "{at}: {} off against {want}, within {bound:.1e}; {made} faces against {faces}",
                     was - now
@@ -12019,7 +12019,7 @@ fn a_smaller_round_between_a_drafted_pocket_s_walls_fills_what_the_ball_leaves()
             let want = walls.len() as f64 * corner;
             let bound = 1e-10 * (was + now) + walls.len() as f64 * error;
             let off = (now - was - want).abs();
-            if off.is_nan() || off >= bound {
+            if off.is_nan() || bound.is_nan() || off >= bound {
                 wrong.push(format!(
                     "{at}: {} added against {want}, within {bound:.1e}",
                     now - was
