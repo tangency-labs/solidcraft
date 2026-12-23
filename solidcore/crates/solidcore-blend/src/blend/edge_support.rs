@@ -154,7 +154,7 @@ fn clip_at_fold(major: f64, radius: f64, lo: f64, hi: f64) -> Option<(f64, f64)>
     let mut parts = [(-fold, fold), (360.0 - fold, 360.0 + fold)]
         .into_iter()
         .map(|(a, b)| (lo.max(a), hi.min(b)))
-        .filter(|(a, b)| a <= b);
+        .filter(|(a, b)| a < b);
     match (parts.next(), parts.next()) {
         (Some(part), None) => Some(part),
         _ => None,
@@ -413,6 +413,21 @@ mod tests {
 
     fn k() -> Kernel {
         Kernel::default()
+    }
+
+    #[test]
+    fn a_fold_boundary_touch_has_no_width() {
+        let fold = atan2(3.0_f64.sqrt(), -1.0).to_degrees();
+        assert_eq!(clip_at_fold(1.0, 2.0, fold, 180.0), None);
+    }
+
+    #[test]
+    fn a_wrapped_fold_touch_does_not_hide_a_valid_interval() {
+        let major: f64 = 1.0;
+        let radius: f64 = 1.01;
+        let fold = atan2((radius * radius - major * major).sqrt(), -major).to_degrees();
+        let part = clip_at_fold(major, radius, 50.0, 360.0 - fold);
+        assert_eq!(part, Some((50.0, fold)));
     }
 
     /// The support's point at each of 9 parameter pairs and its offset pipe's point, with the
