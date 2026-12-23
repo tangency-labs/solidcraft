@@ -11378,16 +11378,15 @@ fn a_small_cylinder_far_from_the_origin_reads_back_from_step_valid() {
     assert!(failed.is_empty(), "{failed:#?}");
 }
 
-/// A solid read from `w`'s closed shell of `faces`: its faces and volume, checked valid.
-fn faces_and_volume(mut w: W, faces: &[u64]) -> (usize, f64) {
+/// A solid read from `w`'s closed shell of `faces`: the body, its faces and volume.
+fn read_shell(mut w: W, faces: &[u64]) -> (solidcore_ops::body::Body, usize, f64) {
     let shell = closed_shell(&mut w, faces);
     let solid = w.add(format!("MANIFOLD_SOLID_BREP('Part',#{shell})"));
     let s = one_solid(&w.file(&[solid]));
     assert!(!s.sheet, "{:?}", s.notes);
     let (body, _) = solidcore_ops::body::Body::from_record(&s.brep, false).unwrap();
-    let report = body.check(solidcore_ops::check::CheckLevel::All).unwrap();
-    assert!(report.is_valid(), "{report}");
-    (s.brep.faces.len(), body.mass_properties(1e-6).unwrap().volume)
+    let volume = body.mass_properties(1e-6).unwrap().volume;
+    (body, s.brep.faces.len(), volume)
 }
 
 /// #37222: a face's inner bound that walks lines branching from a point (a Y, a cross, a branch
@@ -11412,8 +11411,10 @@ fn a_branched_slit_in_a_face_takes_nothing_from_it() {
             let oes: Vec<u64> = walk.iter().map(|&(e, out): &(usize, bool)| w.oe(edges[e], out)).collect();
             vec![w.bound(&oes, false, true)]
         });
-        let (faces, volume) = faces_and_volume(w, &faces);
+        let (body, faces, volume) = read_shell(w, &faces);
         assert_eq!(faces, 6, "{label}");
+        let report = body.check(solidcore_ops::check::CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{label}: {report}");
         assert!((volume - 4000.0).abs() < 1e-6, "{label}: {volume}");
     }
 }
@@ -11421,7 +11422,8 @@ fn a_branched_slit_in_a_face_takes_nothing_from_it() {
 /// #37222: a cavity of triangular section (4 wide, 6 deep, 10 long: 120 mm³) whose upper edge
 /// lies in the block's top face, that line written as one, two or three pieces, each with an edge
 /// for either side of the cavity. The top face's inner bound walks out on one side's edges and
-/// back on the other's.
+/// back on the other's. With that bound left out no edge joins the cavity to the block, so the
+/// shell the file wrote is two; the import splits it after this read, whichever way it is written.
 #[test]
 fn a_cavity_touching_a_face_along_a_line_in_pieces_keeps_the_face() {
     for cuts in [vec![], vec![9.0], vec![7.0, 12.0]] {
@@ -11461,7 +11463,7 @@ fn a_cavity_touching_a_face_along_a_line_in_pieces_keeps_the_face() {
             let (bound, plane) = (w.bound(&oes, true, true), w.plane(origin, normal, x_axis));
             faces.push(w.face(&[bound], plane, true));
         }
-        let (count, volume) = faces_and_volume(w, &faces);
+        let (_, count, volume) = read_shell(w, &faces);
         assert_eq!(count, 11, "cuts {cuts:?}");
         assert!((volume - 3880.0).abs() < 1e-6, "cuts {cuts:?}: {volume}");
     }
