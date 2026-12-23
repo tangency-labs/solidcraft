@@ -981,6 +981,16 @@ impl BSplineSurface {
         }
     }
 
+    /// The surface over a compact copy of `gw_nurb` on its own knots, none merged or moved:
+    /// for a net whose control points were made for exactly those breaks.
+    #[must_use]
+    pub(crate) fn keeping_knots(gw_nurb: &Surface) -> Self {
+        Self {
+            nurb: Some(copy_nurb_surface(gw_nurb)).into(),
+            ..Self::new()
+        }
+    }
+
     /// Whether the copy constructor leaves all inputs to the geometric queries unchanged.
     pub(crate) fn copies_as_is_for_queries(&self) -> bool {
         self.nurb.copies_as_is() && !self.continues_past_domain()
