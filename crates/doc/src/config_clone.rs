@@ -344,6 +344,22 @@ mod tests {
         assert!(original_copy.clone_targets(&collision).is_err());
         assert_eq!(original_copy, original);
     }
+    /// The welds of a linked design are not copied, so a column that suppresses one is left out and
+    /// named, and the cells after it stay with their columns.
+    #[test]
+    fn an_imported_table_leaves_out_and_names_a_weld_column() {
+        let mut source = Document::default();
+        source.configs.columns = vec![Column::SuppressWeld(7), Column::Param("w".into())];
+        source.add_configuration_row("Small".into(), vec!["true".into(), "10 mm".into()]).unwrap();
+        source.add_configuration_row("Large".into(), vec!["false".into(), "40 mm".into()]).unwrap();
+        let maps = ConfigCloneMaps { parameters: BTreeMap::from([("w".into(), "w_2".into())]), ..Default::default() };
+        let mut target = Document::default();
+        let left_out = target.import_configuration_table(&source, &maps, &BTreeMap::new()).unwrap();
+        assert_eq!(left_out, ["column `suppress_weld:7`"]);
+        assert_eq!(target.configs.columns, [Column::Param("w_2".into())]);
+        let rows: Vec<_> = target.configs.rows.iter().map(|row| (row.name.as_str(), row.cells.as_slice())).collect();
+        assert_eq!(rows, [("Small", &["10 mm".to_string()][..]), ("Large", &["40 mm".to_string()][..])]);
+    }
     #[test]
     fn foreign_strict_lineage_failure_is_atomic() {
         let mut table = ConfigTable {

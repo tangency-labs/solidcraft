@@ -726,7 +726,7 @@ is not brought in (it would add its components a second time; the reply's notice
 any configuration table stays in the linked file). A
 [configuration table](../../../configurations.md) of the linked design comes in too when the
 assembly has none, with the link's row active. The reply's notices name anything that could not
-be carried over (folder and placement suppression columns, for one), or, when the assembly has a
+be carried over (folder, placement and weld suppression columns, for one), or, when the assembly has a
 table already, the rows that stay behind in the linked file. One
 undo step. `component.links` lists the links, whether their files are found, and whether they changed since
 the assembly last read them (`changed`). When a file can't be reached it also gives a

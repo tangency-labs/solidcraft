@@ -139,8 +139,8 @@ saved state keep that row selected while still picking up shared edits.
 
 **Break Link** brings the linked design's configuration table with its history when this design
 has no table: its rows, columns and rules, pointing at the copies (a parameter renamed to `w_2`
-is the one the rows set), with the link's row active. Folder and placement suppression columns,
-and anything else with no copy, are left out and named in the reply's notices. A design that has
+is the one the rows set), with the link's row active. Folder, placement and weld suppression
+columns, and anything else with no copy, are left out and named in the reply's notices. A design that has
 a table keeps it unchanged, and the notice names the rows that stay in the linked file. **File >
 Package** does the same, so the first linked design with a table gives the package its table.
 
