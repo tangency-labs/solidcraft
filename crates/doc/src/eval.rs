@@ -5094,6 +5094,10 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // Saved ribs predating an end that follows a slanted wall (#31260) rebuild once, so a
         // design that comes out differently says so.
         "rib-end-fill-31260".hash(&mut h);
+        if matches!(&f.kind, FeatureKind::Rib { normal: false, depth: None, .. }) {
+            // Recompute the wall at its actual tips when it starts on a corner.
+            "rib-plate-corner-22902".hash(&mut h);
+        }
     }
     if matches!(f.kind, FeatureKind::Rib { symmetric: true, .. }) {
         // Saved symmetric ribs predating #32930 had a face for every sample along a side that
@@ -5264,6 +5268,8 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // So do the features after them saved by 0.70.0, where a cut beside a bend's end lost the
         // strip it left there (#37295).
         "sheet-cut-beside-bend-end-37295".hash(&mut h);
+        // And flanges put on beside such a strip, cut before them.
+        "sheet-bend-end-beside-a-cut-37295".hash(&mut h);
     }
     if matches!(f.kind, FeatureKind::TabSlot { .. } | FeatureKind::FrameEndPlate { mating: Some(_), .. }) {
         // Saved tabs and slots, and end plates with a Mating Surface, predating a face that stands
@@ -5279,6 +5285,17 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
     if matches!(f.kind, FeatureKind::Emboss { .. }) {
         // Saved embosses predating the normal summed about the ring's first point (#29926) rebuild once.
         "emboss-newell-local".hash(&mut h);
+    }
+    if matches!(
+        f.kind,
+        FeatureKind::SheetFlange { .. }
+            | FeatureKind::SheetConvert { .. }
+            | FeatureKind::SheetSurfaceConvert { .. }
+            | FeatureKind::SheetRecognize { .. }
+    ) {
+        // Saved flanges that meet at an inside corner stood nearer each other than the rule's gap
+        // once folded: they rebuild once, so a design that comes out differently says so.
+        "sheet-inside-corner-gap".hash(&mut h);
     }
     if matches!(&f.kind, FeatureKind::SurfaceTrim { with: None, tool, tool_body, curves, .. } if tool.is_some() || tool_body.is_some() || curves.is_some())
         && !(doc.occurrences.is_empty() && doc.body_offsets.is_empty())
@@ -18309,7 +18326,9 @@ fn faces_near(st: &ModelState, p: Vec3, reach: f64, scope: &[String]) -> Vec<Nea
         if b.body.exact_bounds().is_ok_and(|bounds| !bounds.inflated(reach).contains(p)) {
             continue;
         }
-        for face in 0..b.body.face_count() {
+        for face in faces_to_measure(b, p, reach) {
+            #[cfg(test)]
+            cost_tests::count(|c| c.faces_measured += 1);
             let Ok(Some(closest)) = kernel::point_closest(p, &b.body, kernel::Members::Faces(&[face])) else { continue };
             if closest.distance > reach {
                 continue;
@@ -18320,6 +18339,19 @@ fn faces_near(st: &ModelState, p: Vec3, reach: f64, scope: &[String]) -> Vec<Nea
     }
     out.sort_by(|a, b| a.0.total_cmp(&b.0));
     out
+}
+
+/// The faces of `b` that may lie within `reach` of `p`, in face order. One question to the kernel
+/// finds them; measuring each face of a detailed body on its own takes far longer. It is asked a
+/// hair further than `reach`, so rounding never drops a face that is just within it. Every face
+/// when the reach has no limit or the kernel can't tell.
+fn faces_to_measure(b: &ModelBody, p: Vec3, reach: f64) -> Vec<usize> {
+    let all = || (0..b.body.face_count()).collect();
+    if !reach.is_finite() || !p.is_finite() {
+        return all();
+    }
+    let further = reach + (reach + b.body.size() + p.len()) * 1e-9;
+    b.body.faces_within(p, further).map_or_else(|_| all(), |near| near.into_iter().map(|(face, _)| face).collect())
 }
 
 /// A face of [`faces_near`]: its distance from the point, its body, its index and the outward
@@ -18392,17 +18424,18 @@ fn hole_faces_near(st: &ModelState, p: Vec3, reach: f64, on: f64, scope: &[Strin
 /// of the bodies in `scope` (the bodies the hole drills; empty for every body) decide.
 pub fn hole_direction_at(st: &ModelState, p: Vec3, scope: &[String]) -> Option<Vec3> {
     let size = st.bodies.iter().map(|b| b.body.size()).fold(1.0, f64::max);
+    let on = size * 1e-4;
+    // The nearest face answers when `p` lies on it, as nearly every hole's point does: look only
+    // that far first. Measuring every face of every body to find it takes far longer.
+    if let Some(nearest) = hole_faces_near(st, p, on, on, scope).first() {
+        return Some(-face_through(st, p, *nearest).1);
+    }
     // Every face of the model, nearest first; each surface is classified only when the rules
     // below reach it. Classifying all of them first took most of a hole's time in an assembly
     // of hundreds of parts, where the nearest face nearly always answers.
-    let near = hole_faces_near(st, p, f64::INFINITY, size * 1e-4, scope);
+    let near = hole_faces_near(st, p, f64::INFINITY, on, scope);
     let mut faces = near.iter().map(|c| face_through(st, p, *c));
     let first = faces.next();
-    if let Some((d, n, _, _)) = first
-        && d <= size * 1e-4
-    {
-        return Some(-n);
-    }
     // A point on a plane's surface counts wherever it is on it. One on a curved surface counts
     // where it is near that face's mesh: the mesh passes inside the surface, so a point on a
     // round wall is a chord's depth from it, not on it, and must not give way to the plane of
@@ -25672,6 +25705,13 @@ pub(crate) fn wire_piece(wire: &solidcraft_sketch::Wire) -> Result<kernel::Point
 /// linked curve known only as points as those points ([`wire_piece`]). `None` when the path is all
 /// planar curves.
 fn path_points(curves: &[PathCurve], start: Vec3) -> Result<Option<kernel::PointPath>> {
+    Ok(path_points_from(curves, start)?.map(|(path, _)| path))
+}
+
+/// [`path_points`], with the curve each piece of the path is (its place in `curves`) and whether
+/// the path runs against its drawn direction.
+#[allow(clippy::type_complexity)]
+fn path_points_from(curves: &[PathCurve], start: Vec3) -> Result<Option<(kernel::PointPath, Vec<(usize, bool)>)>> {
     if !curves.iter().any(|c| c.ss.sketch.wire_index(&c.id).is_some()) {
         return Ok(None);
     }
@@ -25691,19 +25731,19 @@ fn path_points(curves: &[PathCurve], start: Vec3) -> Result<Option<kernel::Point
     // Pieces are put end to end from the end nearest `start`, whatever order they were picked
     // in (#16168); they must meet within the sketches' tolerance (projected curves are only
     // that close).
-    let tol = 1e-3;
+    let tol = kernel::PATH_JOIN;
     let ends = |p: &kernel::PointPiece| {
         let pts = kernel::piece_points(p);
         (pts.first().copied().unwrap_or_default(), pts.last().copied().unwrap_or_default())
     };
-    let mut rest: Vec<kernel::PointPiece> = pieces;
+    let mut rest: Vec<(usize, kernel::PointPiece)> = pieces.into_iter().enumerate().collect();
     // The chain starts at a free end of the run, the one nearest `start`: a middle pick would
     // otherwise chain only onward from it and refuse the other side (#16168). A ring has no
     // free end; its first piece stays first.
     let near_start = |p: Vec3| if start.is_finite() { p.dist(start) } else { 0.0 };
     if rest.len() > 1 {
         let touches = |i: usize, p: Vec3| {
-            rest.iter().enumerate().any(|(j, q)| {
+            rest.iter().enumerate().any(|(j, (_, q))| {
                 j != i && {
                     let (x, y) = ends(q);
                     x.dist(p) <= tol || y.dist(p) <= tol
@@ -25711,36 +25751,37 @@ fn path_points(curves: &[PathCurve], start: Vec3) -> Result<Option<kernel::Point
             })
         };
         let free = |i: usize| {
-            let (a, b) = ends(&rest[i]);
+            let (a, b) = ends(&rest[i].1);
             (!touches(i, a) || !touches(i, b)).then_some(i)
         };
         let end_dist = |i: usize| {
-            let (a, b) = ends(&rest[i]);
+            let (a, b) = ends(&rest[i].1);
             near_start(a).min(near_start(b))
         };
         if let Some(i) = (0..rest.len()).filter_map(free).min_by(|&x, &y| end_dist(x).total_cmp(&end_dist(y))) {
             rest.swap(0, i);
         }
     }
-    let Some(first) = rest.first().cloned() else { return Ok(None) };
+    let Some((first_curve, first)) = rest.first().cloned() else { return Ok(None) };
     rest.remove(0);
     let (a, b) = ends(&first);
     let flip = if start.is_finite() {
         b.dist(start) < a.dist(start)
     } else {
-        rest.first().is_some_and(|n| {
+        rest.first().is_some_and(|(_, n)| {
             let (na, nb) = ends(n);
             na.dist(a).min(nb.dist(a)) < na.dist(b).min(nb.dist(b))
         })
     };
     let first = if flip { first.reversed() } else { first };
     let mut chain = vec![first];
+    let mut from = vec![(first_curve, flip)];
     let mut last = ends(&chain[0]).1;
     while !rest.is_empty() {
         // The unused piece with the end nearest where the chain stands, reversed where the
         // chain runs against it.
         let mut best: Option<(usize, bool, f64)> = None;
-        for (i, p) in rest.iter().enumerate() {
+        for (i, (_, p)) in rest.iter().enumerate() {
             let (a, b) = ends(p);
             let (da, db) = (a.dist(last), b.dist(last));
             if best.is_none_or(|(_, _, bd)| da.min(db) < bd) {
@@ -25751,14 +25792,15 @@ fn path_points(curves: &[PathCurve], start: Vec3) -> Result<Option<kernel::Point
         if d > tol {
             return Err(DocError::Invalid("the path curves are not connected end to end".into()));
         }
-        let mut p = rest.swap_remove(i);
+        let (curve, mut p) = rest.swap_remove(i);
         if reverse {
             p = p.reversed();
         }
         last = ends(&p).1;
         chain.push(p);
+        from.push((curve, reverse));
     }
-    Ok(Some(kernel::PointPath { pieces: chain }))
+    Ok(Some((kernel::PointPath { pieces: chain }, from)))
 }
 
 fn path_segments(ps: &SolvedSketch, ids: &[String], start: Vec3) -> Result<Vec<kernel::PathSeg>> {
@@ -36375,6 +36417,7 @@ fn eval_feature(
     {
         append_warning(warning, crate::CHAMFER_CORNER_EQUAL_ONLY.to_string());
     }
+    let result = result.map_err(|e| crate::bump_note::with_bump_note(f, st, e));
     let Err(error @ DocError::WorldRevolveAxisOutsideSketchPlane { axis: world @ ("X" | "Y") }) = &result else {
         return result;
     };
