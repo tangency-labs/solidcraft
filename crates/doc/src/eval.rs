@@ -19181,8 +19181,42 @@ pub fn lost_blend_picks(doc: &Document, st: &ModelState, f: &Feature) -> Result<
         FeatureKind::Fillet { edges, body, .. } | FeatureKind::Chamfer { edges, body, .. } => (edges, body),
         _ => return Ok(Vec::new()),
     };
+    Ok(resolve_saved_picks(doc, st, f, edges, body)?.0)
+}
+
+/// Where each corner setback of the fillet `f` is on the bodies in `st`, the model as it was
+/// before `f`, as its evaluation finds it: the vertex where the picked edges that met there meet
+/// now. `None` where they do not say, and the saved point stands. The Fillet editor shows and
+/// sends these, not the points saved before the part changed.
+pub fn followed_setbacks(doc: &Document, st: &ModelState, f: &Feature) -> Result<Vec<Option<Vec3>>> {
+    let FeatureKind::Fillet { edges, body, setbacks, .. } = &f.kind else { return Ok(Vec::new()) };
+    let mut out = vec![None; setbacks.len()];
+    if setbacks.is_empty() {
+        return Ok(out);
+    }
+    for (ti, points) in resolve_saved_picks(doc, st, f, edges, body)?.1 {
+        let Some(mb) = st.bodies.get(ti) else { continue };
+        for (slot, at) in out.iter_mut().zip(setback_corners(&mb.body, f, &points)) {
+            *slot = slot.or(at);
+        }
+    }
+    Ok(out)
+}
+
+/// The saved picks of blend `f` on the bodies in `st`: those lost, and per body those found, each
+/// (index into `edges`, the point on its edge now).
+type SavedPicks = (Vec<usize>, Vec<(usize, Vec<(usize, Vec3)>)>);
+
+fn resolve_saved_picks(
+    doc: &Document,
+    st: &ModelState,
+    f: &Feature,
+    edges: &[crate::Position],
+    body: &Option<crate::BodyName>,
+) -> Result<SavedPicks> {
     let (targets, _, _) = blend_bodies(doc, st, f, body, &crate::plain(edges))?;
     let mut lost = Vec::new();
+    let mut found = Vec::new();
     let mut groups: Vec<(usize, Vec<usize>)> = Vec::new();
     for (i, target) in targets.into_iter().enumerate() {
         match target {
@@ -19198,11 +19232,13 @@ pub fn lost_blend_picks(doc: &Document, st: &ModelState, f: &Feature) -> Result<
     for (ti, idx) in &groups {
         let Some(mb) = st.bodies.get(*ti) else { continue };
         let placed = bodies_placed_before(doc, f, mb);
-        lost.extend(blend_edges_on(doc, mb, f, edges, idx, placed, single_solid && !mb.body.is_mesh(), true)?.lost);
+        let res = blend_edges_on(doc, mb, f, edges, idx, placed, single_solid && !mb.body.is_mesh(), true)?;
+        lost.extend(res.lost);
+        found.push((*ti, res.points));
     }
     lost.sort_unstable();
     lost.dedup();
-    Ok(lost)
+    Ok((lost, found))
 }
 
 fn trusted_blend_names<'a>(f: &'a Feature, edges: &[crate::Position]) -> Vec<&'a str> {
@@ -30001,6 +30037,65 @@ fn copy_instances(
     Ok(all)
 }
 
+/// Where each corner setback of the fillet `f` belongs on `body`, the model before it: the vertex
+/// where the picked edges that met at the saved point now meet. `picks` are (index into the saved
+/// `edges`, a point on that edge now). Those that met there are the straight ones whose saved line
+/// ([`Feature::edge_refs`]) runs through the point; the point only decides between vertices that as
+/// many of them reach. `None` where fewer than two say: the kernel then takes the point as saved.
+fn setback_corners(body: &Body, f: &Feature, picks: &[(usize, Vec3)]) -> Vec<Option<Vec3>> {
+    let FeatureKind::Fillet { edges, setbacks, .. } = &f.kind else { return Vec::new() };
+    if setbacks.is_empty() {
+        return Vec::new();
+    }
+    let tight = (body.size() * 2e-3).max(1e-3);
+    let Ok(ends) = body.edge_ends(tight) else { return vec![None; setbacks.len()] };
+    // Each pick's edge now, by its two ends.
+    let now: Vec<(usize, [Vec3; 2])> = picks
+        .iter()
+        .filter_map(|&(i, q)| {
+            let e = *kernel::blend_edges(body, &[q]).ok()?.first()?;
+            Some((i, *ends.get(e)?))
+        })
+        .collect();
+    setbacks
+        .iter()
+        .map(|c| {
+            let v = c.vertex.0;
+            let met: Vec<[Vec3; 2]> = now
+                .iter()
+                .filter(|(i, _)| {
+                    let (Some(p), Some(r)) = (edges.get(*i), f.edge_refs.get(*i)) else { return false };
+                    r.dir.len() > 0.5 && cad_geom::vec_geom::line_point_distance(p.0, r.dir, v) <= (r.min.dist(r.max) * 2e-3).max(1e-3)
+                })
+                .map(|(_, ends)| *ends)
+                .collect();
+            let reaching = |at: Vec3| met.iter().filter(|e| e.iter().any(|x| x.dist(at) <= tight)).count();
+            met.iter()
+                .flatten()
+                .map(|&at| (reaching(at), at))
+                .filter(|(n, _)| *n >= 2)
+                .min_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.dist(v).total_cmp(&b.1.dist(v))))
+                .map(|(_, at)| at)
+        })
+        .collect()
+}
+
+/// `f` with each corner setback's vertex moved to where [`setback_corners`] found its corner.
+fn with_setbacks_at<'a>(f: &'a Feature, corners: &[Option<Vec3>]) -> std::borrow::Cow<'a, Feature> {
+    if corners.iter().all(Option::is_none) {
+        return std::borrow::Cow::Borrowed(f);
+    }
+    let mut moved = f.clone();
+    if let FeatureKind::Fillet { setbacks, .. } = &mut moved.kind {
+        for (c, at) in setbacks.iter_mut().zip(corners) {
+            if let Some(at) = at {
+                c.vertex.0 = *at;
+            }
+        }
+    }
+    std::borrow::Cow::Owned(moved)
+}
+
 /// Blend `src` (a fillet or chamfer) as its copy placed by `m` reads it: the points its radius
 /// law starts from and its corner setbacks' vertices moved with its edges.
 fn moved_blend(src: &Feature, m: &Mat) -> Feature {
@@ -32654,8 +32749,16 @@ fn replay_planned(
                         // setbacks, at the copied edges (#16912): a curvature or spline fillet's
                         // copy was a constant-radius round. Its notes are the original's.
                         _ => {
+                            let copy = moved_blend(src, m);
+                            // The blended edges begin with the picks, in order, unless one is lost.
+                            let on_copy: Vec<(usize, Vec3)> = if found.len() >= edges.len() {
+                                idx.iter().filter(|i| **i < edges.len()).filter_map(|&i| Some((i, *moved_all.get(i)?))).collect()
+                            } else {
+                                Vec::new()
+                            };
+                            let at_corners = with_setbacks_at(&copy, &setback_corners(&mb.body, src, &on_copy));
                             let (nb, from, _, _) =
-                                blend_raw(vals, &moved_blend(src, m), &mb, &moved, r, &mut None).map_err(|e| copied_edge_missing(e, src, f))?;
+                                blend_raw(vals, &at_corners, &mb, &moved, r, &mut None).map_err(|e| copied_edge_missing(e, src, f))?;
                             // A copy blends edges the pattern's own copies made: named after the
                             // body so far.
                             from.then(nb)
@@ -37965,6 +38068,8 @@ fn eval_feature_kind(
             // Each pick carried to the nearest edge by distance alone: (body, the pick as saved, the
             // point on the edge it went to).
             let mut resolved_picks: Vec<(usize, Vec3, Vec3)> = Vec::new();
+            // Every pick found: (body, its index, the point on its edge), for the corner setbacks.
+            let mut found_picks: Vec<(usize, usize, Vec3)> = Vec::new();
             // Per-edge radii: each resolved edge point, on its body, keyed (exactly) to its pick and
             // radius. The smooth-edge filter below only drops picks, so the keys survive it.
             let key = |ti: usize, p: &Vec3| (ti, [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()]);
@@ -38003,6 +38108,7 @@ fn eval_feature_kind(
                 }
                 let carried = res.points.iter().filter(|(i, _)| res.by_proximity.contains(i));
                 resolved_picks.extend(carried.filter_map(|&(i, q)| Some((*ti, edges.get(i)?.0, q))));
+                found_picks.extend(res.points.iter().map(|&(i, q)| (*ti, i, q)));
                 picks.push((*ti, res.points.into_iter().map(|(_, p)| p).collect()));
             }
             // Face picks retain their intent: cuts earlier in the timeline can add new
@@ -38131,7 +38237,10 @@ fn eval_feature_kind(
                     each_r.as_ref().map(|_| edges.iter().map(|e| radius_of.get(&key(ti, e)).map_or(r, |(_, x)| *x)).collect());
                 let started = now();
                 let mut own = saved.map(|(saved, count)| SavedForBody { saved, count, shapes: None });
-                let (nb, used, tapered) = blend_body(vals, f, mb, &edges, r, each.as_deref(), own.as_mut(), &mut note).map_err(|e| {
+                // Each corner setback stays on its corner as the edge picks do.
+                let on_body: Vec<(usize, Vec3)> = found_picks.iter().filter(|(t, ..)| *t == ti).map(|&(_, i, q)| (i, q)).collect();
+                let at_corners = with_setbacks_at(f, &setback_corners(&mb.body, f, &on_body));
+                let (nb, used, tapered) = blend_body(vals, &at_corners, mb, &edges, r, each.as_deref(), own.as_mut(), &mut note).map_err(|e| {
                     let e = with_failing_edge_hint(e, vals, f, &mb.body, picked_edges, chain, r, each.is_some(), started.elapsed());
                     let here: Vec<(Vec3, Vec3)> = resolved_picks.iter().filter(|(t, ..)| *t == ti).map(|&(_, p, q)| (p, q)).collect();
                     let e = with_moved_picks_hint(e, &here);

@@ -15293,12 +15293,15 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                 });
                 let shown = |p: Vec3| shown_on.as_deref().map_or(p, |b| stored_on(&frames, b, p));
                 let uniform = setbacks.iter().all(|c| c.distance == first.distance);
-                let at_corners =
-                    corners.len() == setbacks.len() && setbacks.iter().all(|c| corners.iter().any(|v| v.dist(shown(c.vertex.0)) < VERTEX_TOLERANCE));
+                // Each vertex where its corner is now, as the fillet's evaluation finds it.
+                let followed = solidcraft_engine::doc::followed_setbacks(&s.doc, &s.model.state_before(f.id), &f).unwrap_or_default();
+                let now: Vec<Vec3> =
+                    setbacks.iter().enumerate().map(|(i, c)| shown(followed.get(i).copied().flatten().unwrap_or(c.vertex.0))).collect();
+                let at_corners = corners.len() == setbacks.len() && now.iter().all(|p| corners.iter().any(|v| v.dist(*p) < VERTEX_TOLERANCE));
                 match &mut d.kind {
                     Kind::Fillet { setback, .. } if !corner.is_rolling() && uniform && at_corners => *setback = Some(first.distance.to_string()),
                     _ => {
-                        let saved = setbacks.iter().map(|c| json!({"vertex": pt3(shown(c.vertex.0)), "distance": c.distance.to_string()}));
+                        let saved = setbacks.iter().zip(&now).map(|(c, p)| json!({"vertex": pt3(*p), "distance": c.distance.to_string()}));
                         d.extra.insert("setbacks".into(), Value::Array(saved.collect()));
                     }
                 }
