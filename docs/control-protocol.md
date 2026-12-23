@@ -792,8 +792,10 @@ returns its current placement without moving it. Moving the last view out of a p
 window and sets `closed_source`. Closing a pop-out directly returns its live views to the main
 window. Window changes leave the design and its undo history untouched. A design can have eight
 pop-outs. Opening a ninth returns `too_many_windows`. Trying to move the last main-window view
-returns `last_view_of_main_window`. Closing window `0` returns `cannot_close_main_window`. Invalid ids
-return `no_such_view` or `no_such_window`, and invalid geometry returns `bad_geometry`.
+returns `last_view_of_main_window`. Closing window `0` returns `cannot_close_main_window`, and renaming it returns
+`cannot_rename_main_window`. The window options commands return `main_window_has_no_options` for window `0` and
+`no_pop_out_window` when no window is given and none has focus. Invalid ids
+return `no_such_view` or `no_such_window` (`window_not_found` for the options commands), and invalid geometry returns `bad_geometry`.
 A browser host returns `windows_unavailable` when asked to open a native window.
 A headless tab host reports its virtual windows with `display: null`.
 
