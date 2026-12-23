@@ -506,7 +506,8 @@ pub fn hidden(name: &std::ffi::OsStr) -> bool {
 /// Whether `relative`, a path inside `folder`, passes through a [`hidden`] name. `folder` itself may
 /// lie anywhere. Windows opens a folder under other spellings too (a short name such as `APPDAT~1`,
 /// or dots and spaces at the end), so there the names the disk gives count as well as the ones typed,
-/// and a `:` (a stream, never part of a file's name) counts as hidden.
+/// and a `:` (a stream, never part of a file's name) counts as hidden. Reading those names follows
+/// links, even to a network share, so the caller refuses links in `relative` first.
 pub fn hidden_beneath(folder: &std::path::Path, relative: &std::path::Path) -> bool {
     let through = |p: &std::path::Path| p.components().any(|c| hidden(c.as_os_str()));
     if through(relative) {

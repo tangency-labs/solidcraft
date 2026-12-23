@@ -777,16 +777,21 @@ impl<H: PluginHost> State<H> {
         let plain = path.len() <= 4096
             && !relative.as_os_str().is_empty()
             && relative.components().count() <= MAX_PATH_COMPONENTS
-            && relative.components().all(|c| matches!(c, PathComponent::Normal(_)))
-            && self.import.as_ref().is_some_and(|import| !self.host.hidden_beside_import(&import.folder, &relative));
+            && relative.components().all(|c| matches!(c, PathComponent::Normal(_)));
+        let not_plain = || HostError::PermissionDenied { permission: format!("input_folder: {path} is not a plain path inside the folder") };
         if !plain {
-            return Err(self.fail(HostError::PermissionDenied { permission: format!("input_folder: {path} is not a plain path inside the folder") }));
+            return Err(self.fail(not_plain()));
         }
         let Some(import) = self.import.as_ref() else {
             return Err(self.fail(HostError::Cancelled));
         };
         if let Err(error) = refuse_links(&import.dir, &relative) {
             return Err(self.fail(HostError::PermissionDenied { permission: format!("input_folder: {error}") }));
+        }
+        // Only now: the host may resolve the path, which follows links, and a link can lead to a
+        // network share.
+        if self.host.hidden_beside_import(&import.folder, &relative) {
+            return Err(self.fail(not_plain()));
         }
         Ok(relative)
     }
