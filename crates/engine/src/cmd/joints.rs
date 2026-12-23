@@ -5215,6 +5215,11 @@ pub(super) fn delete_joints(doc: &mut solidcraft_doc::Document, ids: &[u64]) {
     }
     doc.assembly.joints.retain(|joint| !ids_set.contains(&joint.id));
     doc.assembly.links.retain(|link| !ids_set.contains(&link.a) && !ids_set.contains(&link.b));
+    // A motion study keeps no key on a joint the design no longer has: listed, it would show the
+    // joint's number for its name and read its angles as millimetres.
+    for study in &mut doc.assembly.studies {
+        study.keys.retain(|key| !ids_set.contains(&key.joint));
+    }
     for group in &mut doc.timeline_groups {
         group.joints.retain(|id| !ids_set.contains(id));
     }
@@ -5265,6 +5270,7 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, why));
     }
     delete_joints(s.doc_mut(), &[id]);
+    s.visibility.hidden_joints.retain(|hidden| *hidden != id);
     let sol = resolve(s);
     reply(cmd, DeleteJointResult { deleted: JointDeleted::Joint { solved: solve_report(&sol, p), deleted: id }, param_warnings: Vec::new() })
 }

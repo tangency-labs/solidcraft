@@ -13178,6 +13178,9 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     let (canv_pressed, canv_down) =
         if app.viewport.primary_nav.is_none() && mode.is_none() { (primary_pressed, primary_down) } else { (false, false) };
     let canvas_dragging = crate::browser_canvas::drag(app, &proj, hover.filter(|_| inside), canv_pressed, canv_down);
+    if let Some(icon) = hover.filter(|_| inside && !navigating).and_then(|p| crate::browser_canvas::cursor(app, &proj, p)) {
+        ui.ctx().set_cursor_icon(icon);
+    }
     list_hover(app);
     let over_preview = hover.filter(|_| inside && !navigating && !skip_picking && !held).map(|p| proj.ray(p));
     let feedback = (!(primary_down || resp.clicked())).then_some(ui.ctx());
@@ -13200,6 +13203,11 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             && app.dialog.is_none()
             && form.is_none()
             && !joint_handle_pointer
+            // Edit Canvas owns a press on its image or grips and the drag that follows, release
+            // frame included: ink under the image stays still. An ink move already under way may
+            // still pass over the image.
+            && !canvas_dragging
+            && (!canvas_handle_pointer || app.viewport.ink_move.is_some())
             && ui.is_enabled()
             && !held
             && primary_nav.is_none()
@@ -13217,6 +13225,8 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         && !layered
         && !held
         && !ink_drag
+        // A pointer moving onto Edit Canvas's image draws a frame, which sets the move cursor.
+        && !crate::browser_canvas::grips_shown(app)
         && !flat
         && !corner_hovered
         && !manipulator_dragging
