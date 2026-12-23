@@ -24139,7 +24139,11 @@ fn feature_tools_with_constructor(
             let ctl = sweep_control(vals, orientation, twist, scale, rails, *rail_fit)?;
             // A path through 3D sketch curves: its drawn splines exactly, the rest as points.
             if let Some(path) = points {
-                return regions.iter().map(|r| Ok(tool(r, kernel::sweep_point_path_with(&ss.plane, r, &path, &ctl)?))).collect();
+                let plane = match ctl.orientation {
+                    kernel::SweepOrientation::Direction(axis) if helices => plane_square_to_helix(&ss.plane, &curves, start, &path, axis)?,
+                    _ => ss.plane,
+                };
+                return regions.iter().map(|r| Ok(tool(r, kernel::sweep_point_path_with(&plane, r, &path, &ctl)?))).collect();
             }
             regions.iter().map(|r| Ok(tool(r, swept_region(ss, r, &segs, &ctl, *whole_curves)?))).collect()
         }
@@ -24370,6 +24374,28 @@ fn start_of_path(path: &kernel::PointPath) -> Result<(Vec3, Vec3)> {
         return Err(DocError::Invalid("empty path".into()));
     };
     Ok((a, b - a))
+}
+
+/// The plane of a profile swept along `path`, in which an equation curve that traces a helix is
+/// that helix ([`equation_helix`]), its turn fixed by `axis`. The curve is drawn as a spline that
+/// runs straight at its ends, so it starts a degree or two off the helix's direction, and a plane
+/// made square to it there is as far off. Such a plane is turned to stand square to the helix, as
+/// it stood to the curve: a sweep along the drawn curve turns the profile back as it goes, but a
+/// screw motion would carry the lean all the way (#29376). Any other plane is kept.
+fn plane_square_to_helix(plane: &Plane, curves: &[PathCurve], start: Vec3, path: &kernel::PointPath, axis: Vec3) -> Result<Plane> {
+    let arr = |v: Vec3| [v.x, v.y, v.z];
+    let vec = |[x, y, z]: [f64; 3]| Vec3::new(x, y, z);
+    let Some(drawn) = path_points(curves, start)? else { return Ok(*plane) };
+    let ((_, drawn), (at, tangent)) = (start_of_path(&drawn)?, start_of_path(path)?);
+    // The first curve is no helix, or is drawn as the helix runs; or the plane is not at its start.
+    if cad_geom::helix::along_axis(arr(drawn), arr(tangent), 1e-12) || plane.height(at).abs() > 1e-6 {
+        return Ok(*plane);
+    }
+    let local = plane.to_local(at);
+    let turned = cad_geom::helix::turned_with_tangent([arr(plane.x), arr(plane.y)], arr(drawn), arr(tangent), arr(axis))
+        .map(|[x, y]| (vec(x), vec(y)))
+        .and_then(|(x, y)| Plane::new(at - x * local.x - y * local.y, x, y));
+    Ok(turned.unwrap_or(*plane))
 }
 
 /// A pipe's section: a circle of radius `r`, hollow when it has a wall.

@@ -1005,6 +1005,42 @@ fn a_sweep_along_a_helix_keeping_its_turn_to_the_axis_is_the_screw_sweep() {
     assert_eq!(face_names(&mut s, "Coil"), face_names(&mut s, "Turning"));
 }
 
+/// A circle on the plane square to an equation curve's start, swept along it: the curve is a
+/// helix (radius 30, pitch 8, 1.5 turns), drawn as a spline that starts a degree or two off the
+/// helix's direction, and the plane leans as far. The coil is that of a circle square to the
+/// helix all the way (area · the helix's length, by Pappus), as the sweep that turns with the
+/// path makes it. On the helix's own normal plane, the circle is swept as drawn.
+#[test]
+fn a_profile_on_a_plane_square_to_an_equation_curve_is_swept_square_to_its_helix() {
+    let rise = 8.0 / (2.0 * PI);
+    let slant = 30f64.hypot(rise);
+    let want = PI * 4.0 * 1.5 * 2.0 * PI * slant;
+    let square =
+        json!({"origin": [30, 0, 0], "normal": [0, -30.0 / slant, -rise / slant], "x_dir": [1, 0, 0], "y_dir": [0, -rise / slant, 30.0 / slant]});
+    for (plane, orientation, within) in
+        [(json!("p0"), json!([0, 0, 1]), 1e-6), (square, json!([0, 0, 1]), 1e-6), (json!("p0"), json!("perpendicular"), 1e-5)]
+    {
+        let mut s = crate::session();
+        run(&mut s, "sketch.create3d", json!({"name": "H"}));
+        run(
+            &mut s,
+            "sketch.equation_curve",
+            json!({"sketch": "H", "x": "30 * cos(t * 360)", "y": "30 * sin(t * 360)", "z": "8 * t", "start": 0, "end": 1.5}),
+        );
+        run(&mut s, "construct.plane.along_path", json!({"name": "p0", "path": {"curve": "w1", "sketch": "H"}, "t": 0}));
+        run(&mut s, "sketch.create", json!({"plane": plane, "name": "C"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 2, "id": "c"}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(
+            &mut s,
+            "solid.sweep",
+            json!({"sketch": "C", "path_sketch": "H", "path": [{"curve": "w1", "sketch": "H"}], "operation": "new", "body_name": "Coil", "orientation": orientation}),
+        );
+        let got = measure(&s, "Coil").volume;
+        assert!((got - want).abs() < within * want, "{plane} {orientation}: {got} vs {want}");
+    }
+}
+
 /// #29376: a bead swept along a helix of an equation curve, its turn fixed by the axis, joined to
 /// the cylinder the helix winds on. The equation curve is a spline through the formulas' points
 /// that strays from them by up to 0.01 mm, so the bead's walls skinned along it wove about the

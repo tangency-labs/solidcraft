@@ -518,6 +518,39 @@ pub fn along_axis(direction: [f64; 3], axis: [f64; 3], sine: f64) -> bool {
     }
 }
 
+/// The axes `[x, y]` of a plane square to a curve's tangent `drawn`, turned with the tangent to
+/// `tangent`: they keep their attitude to the tangent and to `axis`, so a plane whose x axis is
+/// square to `axis` keeps it so. For a plane made square to a curve drawn near a helix, carried
+/// to the helix itself. `None` for a plane that is not square to `drawn` (within an angle whose
+/// sine is 1e-7), or a tangent along the axis or of no length.
+#[must_use]
+pub fn turned_with_tangent(
+    [x, y]: [[f64; 3]; 2],
+    drawn: [f64; 3],
+    tangent: [f64; 3],
+    axis: [f64; 3],
+) -> Option<[[f64; 3]; 2]> {
+    if !along_axis(cross(x, y), drawn, 1e-7) {
+        return None;
+    }
+    let frame = |t: [f64; 3]| {
+        let t = unit(t)?;
+        if along_axis(axis, t, 1e-7) {
+            return None;
+        }
+        let side = unit(cross(axis, t))?;
+        Some([t, side, cross(t, side)])
+    };
+    let (from, to) = (frame(drawn)?, frame(tangent)?);
+    let turned = |v: [f64; 3]| {
+        from.iter()
+            .zip(&to)
+            .fold([0.0; 3], |sum, (f, g)| add(sum, scaled(*g, dot(v, *f))))
+    };
+    let axes = [turned(x), turned(y)];
+    axes.iter().flatten().all(|c| c.is_finite()).then_some(axes)
+}
+
 /// The axis a helix through `local` turns about, from the turn of its bend from each point to
 /// the next: the sum of the cross products of successive curvature vectors.
 fn bend_axis(local: &[[f64; 3]]) -> Option<[f64; 3]> {
@@ -1170,6 +1203,30 @@ mod tests {
         assert!(helix_through_sized(&moved, 1e-6, 1e-9).is_none());
         assert!(helix_through_sized(&moved, 1e-3, 1e-9).is_some());
         assert!(helix_through_sized(&[[f64::NAN; 3]; 10], 1e-6, 1e-9).is_none());
+    }
+
+    #[test]
+    fn a_plane_square_to_a_tangent_turns_with_it() {
+        let (rise, z) = (0.02_f64, [0.0, 0.0, 1.0]);
+        let level = |t: [f64; 3]| {
+            let x = unit(cross(z, t)).unwrap();
+            [x, cross(unit(t).unwrap(), x)]
+        };
+        let yaw = 0.03_f64;
+        let drawn = [-yaw.sin(), yaw.cos(), rise];
+        let tangent = [0.0, 1.0, rise];
+        let got = turned_with_tangent(level(drawn), drawn, tangent, z).unwrap();
+        for (g, want) in got.iter().zip(level(tangent)) {
+            for (a, b) in g.iter().zip(want) {
+                assert!((a - b).abs() < 1e-14, "{got:?}");
+            }
+        }
+        // A plane that is not square to the drawn tangent is not one made from it.
+        assert!(turned_with_tangent(level(tangent), drawn, tangent, z).is_none());
+        assert!(turned_with_tangent(level(drawn), drawn, z, z).is_none());
+        assert!(turned_with_tangent(level(drawn), drawn, [0.0; 3], z).is_none());
+        assert!(turned_with_tangent(level(drawn), drawn, [f64::NAN; 3], z).is_none());
+        assert!(turned_with_tangent([[0.0; 3]; 2], drawn, tangent, z).is_none());
     }
 
     #[test]
