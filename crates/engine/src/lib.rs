@@ -1881,6 +1881,9 @@ pub struct Session {
     /// design matches it). A row is taken off only by building it without problems (#28994). The
     /// session's only, never saved.
     pub(crate) row_failures: std::collections::BTreeMap<u64, crate::schema::config::RowProblems>,
+    /// The designs each configuration row's last build answers for, by row id: a row none of them
+    /// matches is `unchecked` ([`Session::unchecked_rows`]). The session's only, never saved.
+    pub(crate) row_checks: std::collections::BTreeMap<u64, cmd::config::RowCheck>,
     /// The sketches the last value edit left in their stored shape instead of refusing it, as
     /// `<name>: <why>`: a configuration switched to anyway (#28994). Empty after any other edit.
     pub(crate) kept_sketches: Vec<String>,
@@ -2978,6 +2981,7 @@ impl Session {
             study_model_baseline: None,
             row_models: Vec::new(),
             row_failures: std::collections::BTreeMap::new(),
+            row_checks: std::collections::BTreeMap::new(),
             kept_sketches: Vec::new(),
             drag_preview: None,
             play_preview: None,
@@ -3062,6 +3066,7 @@ impl Session {
         };
         session.sync_capture_position_state();
         session.saved = session.doc.clone();
+        session.assume_rows_checked();
         session
     }
 
@@ -5462,13 +5467,17 @@ impl Session {
     }
 
     /// A fingerprint of what each configuration row's last rebuild left wrong (`config.table`'s
-    /// `failures`, `warnings` and `sketches`): it changes when they do, without the design's
+    /// `failures`, `warnings`, `sketches` and `unchecked`): it changes when they do, without the design's
     /// revision changing, as after `config.rebuild_all` (#28994). For a view that keeps the
     /// table until something it shows changes.
     pub fn config_problems_stamp(&self) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         self.row_failures.hash(&mut hasher);
+        for (id, check) in &self.row_checks {
+            id.hash(&mut hasher);
+            check.hash_into(&mut hasher);
+        }
         hasher.finish()
     }
 
@@ -5976,7 +5985,12 @@ impl Session {
     }
 
     fn execute_registered(&mut self, spec: &CommandSpec, params: &Value) -> Result<Value> {
-        self.run_copy_command(spec.id, params, |session| session.execute_registered_inner(spec, params))
+        // Switching rows changes the design only to the row, and a save only what it writes down:
+        // the rows checked before stay checked.
+        let switches = spec.id == "config.activate";
+        let keeps = switches || matches!(spec.id, "file.save" | "file.save_as");
+        let run = |session: &mut Self| session.run_copy_command(spec.id, params, |session| session.execute_registered_inner(spec, params));
+        if keeps { self.keeping_row_checks(switches, run) } else { run(self) }
     }
 
     fn execute_registered_inner(&mut self, spec: &CommandSpec, params: &Value) -> Result<Value> {
@@ -6970,6 +6984,7 @@ impl Session {
             study_model_baseline: None,
             row_models: self.row_models.clone(),
             row_failures: self.row_failures.clone(),
+            row_checks: self.row_checks.clone(),
             kept_sketches: self.kept_sketches.clone(),
             drag_preview: None,
             play_preview: None,
@@ -7258,6 +7273,7 @@ impl Session {
             study_model_baseline: None,
             row_models: Vec::new(),
             row_failures: std::collections::BTreeMap::new(),
+            row_checks: std::collections::BTreeMap::new(),
             kept_sketches: Vec::new(),
             drag_preview: None,
             play_preview: None,
@@ -8214,6 +8230,7 @@ impl Session {
         self.study_model_baseline = computed.study_model_baseline;
         self.row_models = computed.row_models;
         self.row_failures = computed.row_failures;
+        self.row_checks = computed.row_checks;
         self.kept_sketches = computed.kept_sketches;
         merge_view(&mut self.visibility, &start, own);
         self.sketch_finish_pending = computed.sketch_finish_pending;

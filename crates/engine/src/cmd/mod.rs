@@ -313,7 +313,7 @@ mod component_link;
 pub(crate) use component_link::kept_changed;
 pub use component_link::resolve_design_links;
 pub use design_link::resolve as resolve_design_link_path;
-mod config;
+pub(crate) mod config;
 mod design_link;
 mod documents;
 mod file;

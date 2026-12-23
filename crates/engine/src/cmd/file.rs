@@ -4213,6 +4213,8 @@ impl Session {
         }
         session.follow_design_token();
         session.saved = session.doc.clone();
+        // With the names just pinned: opening is no change.
+        session.assume_rows_checked();
         session
     }
 
@@ -4403,6 +4405,14 @@ impl Session {
     }
 
     fn adopt_save_state(&mut self, done: &Session, adopt_name: bool) {
+        // Taking up what the save wrote down leaves every configuration row building as it did.
+        let _ = self.keeping_row_checks(false, |s| {
+            s.adopt_saved(done, adopt_name);
+            Ok(())
+        });
+    }
+
+    fn adopt_saved(&mut self, done: &Session, adopt_name: bool) {
         let base_unmodified = done.scratch_doc.as_ref().is_some_and(|base| std::sync::Arc::ptr_eq(base, &self.doc));
         if adopt_name && done.doc.name != self.doc.name {
             let (from, to) = (self.doc.name.clone(), done.doc.name.clone());

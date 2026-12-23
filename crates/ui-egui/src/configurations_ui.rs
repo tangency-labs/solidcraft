@@ -237,6 +237,10 @@ pub(super) fn configurations_rows(
             swapped
         })
         .inner;
+    // Above Rebuild All, which clears it.
+    if tb.rows.iter().any(|(name, _)| unchecked(v, name)) {
+        ui_kit::check_status_line(ui, "config:unchecked", tr!("config.rows_not_rebuilt"), ui_kit::CheckStatus::Warning);
+    }
     ui.add_space(solidcraft_theme::Tokens::get().space_6);
     if swapped {
         swapped_table(app, ui, error, rule_editor, Shown { tb, v, labels: &labels, materials: &material_names });
@@ -311,7 +315,16 @@ pub(super) fn configurations_rows(
                         });
                     });
                 });
-                // Under its Activate button: what its last rebuild left wrong (#28994).
+                // Under its Activate button: whether that is older than the design, and what its
+                // last rebuild left wrong (#28994).
+                if unchecked(v, name) {
+                    table.row(ui, &format!("{name}:unchecked"), false, |row| {
+                        row.cell(|ui| unchecked_line(ui, name));
+                        for _ in 0..=tb.columns.len() {
+                            row.cell(|_| {});
+                        }
+                    });
+                }
                 for (kind, line) in PROBLEM_KINDS.iter().zip(problem_lines(v, name)) {
                     let Some(line) = line else { continue };
                     table.row(ui, &format!("{name}:problem:{kind}"), false, |row| {
@@ -938,6 +951,16 @@ fn problem_lines(v: &Value, name: &str) -> [Option<ProblemLine>; 3] {
     })
 }
 
+/// Whether configuration `name` hasn't been built since the design or its cells last changed.
+fn unchecked(v: &Value, name: &str) -> bool {
+    v["rows"].as_array().into_iter().flatten().any(|r| r["name"].as_str() == Some(name) && r["unchecked"].as_bool() == Some(true))
+}
+
+/// The line under a configuration that is [`unchecked`].
+fn unchecked_line(ui: &mut egui::Ui, name: &str) {
+    ui_kit::check_status_line(ui, &format!("config:unchecked:{name}"), tr!("config.not_rebuilt"), ui_kit::CheckStatus::Warning);
+}
+
 /// Draw configuration `name`'s problem line of kind `kind`.
 fn problem_line(ui: &mut egui::Ui, name: &str, kind: &str, line: &ProblemLine) {
     ui_kit::check_status_line(ui, &format!("config:problem:{name}:{kind}"), &line.text, line.status).backing_on_hover_text(line.messages.as_str());
@@ -1219,6 +1242,19 @@ fn swapped_table(
         // Under each Activate button: what that configuration's last rebuild left wrong, a row
         // per kind of problem any of them has (#28994).
         let lines: Vec<[Option<ProblemLine>; 3]> = names.iter().map(|name| problem_lines(v, name)).collect();
+        if names.iter().any(|name| unchecked(v, name)) {
+            table.row(ui, "unchecked", false, |row| {
+                row.cell(|_| {});
+                for name in &names {
+                    row.cell(|ui| {
+                        if unchecked(v, name) {
+                            unchecked_line(ui, name);
+                        }
+                    });
+                }
+                row.cell(|_| {});
+            });
+        }
         for (index, kind) in PROBLEM_KINDS.iter().enumerate() {
             if lines.iter().all(|of| of[index].is_none()) {
                 continue;
