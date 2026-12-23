@@ -1162,6 +1162,15 @@ impl Body {
         Body { unchecked: Some(std::sync::Arc::new(unchecked)), ..self }
     }
 
+    /// [`Body::left_unchecked`] for a result valid by construction ([`crate::validation::Unchecked::proved`]):
+    /// the feature's end makes its SMLib form beside the evaluation, as its check would have,
+    /// and checks it only where SMLib's import refuses its record.
+    pub(crate) fn left_proved(self, what: &str) -> Body {
+        let mut unchecked = crate::validation::Unchecked::new(&self.record, what, &[]);
+        unchecked.proved = true;
+        Body { unchecked: Some(std::sync::Arc::new(unchecked)), ..self }
+    }
+
     /// Leave the subtract's check for the feature, preserving its target identity.
     pub(crate) fn left_cut_unchecked(self, what: &str, operands: &[&Body], target_id: usize) -> Body {
         let mut unchecked = crate::validation::Unchecked::new(&self.record, what, operands);

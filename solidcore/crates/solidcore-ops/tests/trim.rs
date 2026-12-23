@@ -342,6 +342,86 @@ fn a_complete_sheet_splits_a_closed_sheet_into_open_regions() {
     assert_eq!(closed.counts().unwrap()[0], 6, "the target stays as it was");
 }
 
+/// A closed sheet that holds nothing (the box [0, 10]^3 with its inside void) is trimmed as an
+/// open one: by the plane z = 4 it keeps its bottom and the four walls' lower 40 each, 260, or
+/// its top and the walls' upper 60 each, 340, five faces with an open rim. It cuts as a sheet
+/// too: the plane, 20 x 20, keeps the 100 inside the box or the 300 outside. The same box as a
+/// solid stays refused, as the body and as the cutter.
+#[test]
+fn a_closed_sheet_with_nothing_inside_trims_and_is_trimmed() {
+    let solid = solidcore_ops::make_box([0.0; 3], [10.0; 3]).unwrap();
+    let (mut record, _) = solid.to_record().unwrap();
+    assert_eq!(record.regions.len(), 2);
+    record.regions[1].void = true;
+    let (closed, _) = Body::from_record(&record, true).unwrap();
+    let plane = planar_faces(&polygon(&[
+        [-5.0, -5.0, 4.0],
+        [15.0, -5.0, 4.0],
+        [15.0, 15.0, 4.0],
+        [-5.0, 15.0, 4.0],
+    ]))
+    .unwrap();
+    for (at, want) in [([5.0, 5.0, 0.0], 260.0), ([5.0, 5.0, 10.0], 340.0)] {
+        let kept = trim_sheet(&closed, &plane, &[at]).unwrap();
+        assert!(rel(area(&kept), want) < 1e-9, "{} vs {want}", area(&kept));
+        assert_eq!(kept.counts().unwrap()[0], 5, "a box's open half");
+        assert!(!kept.is_manifold_solid().unwrap(), "open again");
+    }
+    for (at, want) in [([5.0, 5.0, 4.0], 100.0), ([-4.0, -4.0, 4.0], 300.0)] {
+        let kept = trim_sheet(&plane, &closed, &[at]).unwrap();
+        assert!(rel(area(&kept), want) < 1e-9, "{} vs {want}", area(&kept));
+        assert_eq!(kept.counts().unwrap()[0], 1);
+    }
+    for (a, b) in [(&solid, &plane), (&plane, &solid)] {
+        assert_eq!(
+            trim_sheet(a, b, &[[5.0, 5.0, 4.5]]).err(),
+            Some(Error::Argument)
+        );
+    }
+}
+
+/// A body of an open and a closed sheet is one to trim and to cut with. Two boxes that hold
+/// nothing, [0, 10]^3 and the same 20 along x, are one body of 1200; a square across the first
+/// alone at z = 4 takes its lower 260 away and leaves 340 beside the other's 600. That body is
+/// trimmed again on either piece, and cuts a wide sheet with both. With material in the closed
+/// box it is refused, as the body and as the cutter.
+#[test]
+fn an_open_and_a_closed_sheet_in_one_body_trim_and_are_trimmed() {
+    let boxes = [0.0, 20.0].map(|x| solidcore_ops::make_box([x, 0.0, 0.0], [10.0; 3]).unwrap());
+    let both = solidcore_ops::stitch::gather(&[&boxes[0], &boxes[1]]).unwrap();
+    let void = |b: &Body, void: bool| {
+        let (mut record, _) = b.to_record().unwrap();
+        assert!(record.regions.len() > 1);
+        for region in record.regions.iter_mut().skip(1) {
+            region.void = void;
+        }
+        Body::from_record(&record, true).unwrap().0
+    };
+    let across = |x0: f64, x1: f64, z: f64| {
+        let at = [[x0, -5.0, z], [x1, -5.0, z], [x1, 15.0, z], [x0, 15.0, z]];
+        planar_faces(&polygon(&at)).unwrap()
+    };
+    let (top, other) = ([5.0, 5.0, 10.0], [25.0, 5.0, 10.0]);
+    let mixed = trim_sheet(&void(&both, true), &across(-5.0, 15.0, 4.0), &[top, other]).unwrap();
+    assert!(rel(area(&mixed), 940.0) < 1e-9, "{}", area(&mixed));
+    assert_eq!(mixed.counts().unwrap()[0], 11);
+    for (cutter, want) in [
+        (across(-5.0, 15.0, 6.0), 100.0 + 160.0 + 600.0),
+        (across(15.0, 35.0, 6.0), 340.0 + 100.0 + 160.0),
+        (across(-5.0, 35.0, 6.0), 2.0 * (100.0 + 160.0)),
+    ] {
+        let again = trim_sheet(&mixed, &cutter, &[top, other]).unwrap();
+        assert!(rel(area(&again), want) < 1e-9, "{} vs {want}", area(&again));
+    }
+    let wide = across(-5.0, 35.0, 6.0);
+    let inside = trim_sheet(&wide, &mixed, &[[5.0, 5.0, 6.0], [25.0, 5.0, 6.0]]).unwrap();
+    assert!(rel(area(&inside), 200.0) < 1e-9, "{}", area(&inside));
+    let filled = void(&mixed, false);
+    for (a, b) in [(&filled, &wide), (&wide, &filled)] {
+        assert_eq!(trim_sheet(a, b, &[top]).err(), Some(Error::Argument));
+    }
+}
+
 /// A split refuses what a whole-sheet trim refuses: a cutter that separates nothing, a solid
 /// cutter and the same sheet twice. A closed target the cutter misses separates nothing.
 #[test]
