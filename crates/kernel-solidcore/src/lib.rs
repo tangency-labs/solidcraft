@@ -73,7 +73,7 @@ pub use splitface::{
 pub use surface_trim::trim_keep;
 pub use surfaces::thicken;
 pub use surfaces::{loft_sheet_end_frames, loft_shown};
-pub use swept_volume::{swept_parts, swept_volume, swept_volume_along};
+pub use swept_volume::{swept_parts, swept_volume, swept_volume_along, swept_volume_direct};
 #[cfg(test)]
 mod chamfer_sides_curved_tests;
 #[cfg(test)]
@@ -311,6 +311,7 @@ pub use blend::largest_fit_note;
 pub use blend::named_blend_fit;
 pub use blend::named_fit;
 pub use blend::names_largest_fit;
+pub use blend::paired_riser_rounds;
 pub use blend::scale_fit_note;
 pub use blend::sewn_seam_changing_chamfer_side;
 pub use blend::smooth_picks;
