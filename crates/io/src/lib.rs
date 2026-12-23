@@ -63,6 +63,7 @@ pub use design::has_form_recovery_draft;
 pub use design::inspect_design_links_and_content_sha256;
 pub use design::is_design_container;
 pub use design::large_file_text;
+pub use design::max_model_records;
 pub use design::read_container_bytes;
 pub use design::read_design_file;
 pub use design::read_design_file_once;
@@ -452,11 +453,7 @@ pub const MAX_STEP_BYTES: usize = 512 << 20;
 /// Is this a CAD file read as an Import base feature: STEP (`.step` / `.stp`), IGES
 /// (`.igs` / `.iges`) or a format read through cadmpeg ([`is_native_cad_path`]), any case?
 pub fn is_step_path(path: &str) -> bool {
-    std::path::Path::new(path)
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| ["step", "stp", "igs", "iges"].iter().any(|x| e.eq_ignore_ascii_case(x)))
-        || is_native_cad_path(path)
+    formats::target_of(path) == Some(formats::ImportTarget::Brep)
 }
 
 /// Is this an IGES file name (`.igs` / `.iges`, any case)?
@@ -697,7 +694,7 @@ fn iges_encoding(bytes: &[u8]) -> &'static encoding_rs::Encoding {
     detector.guess(None, true)
 }
 
-fn iges_decoder(bytes: &[u8]) -> impl Fn(&[u8]) -> String {
+pub(crate) fn iges_decoder(bytes: &[u8]) -> impl Fn(&[u8]) -> String {
     let encoding = iges_encoding(bytes);
     move |value| encoding.decode_without_bom_handling(value).0.into_owned()
 }
@@ -794,28 +791,31 @@ pub fn step_import_feature_selection(
         return Err(IoError::Invalid("`body_index` requires a STEP file and the SolidCraft reader".into()));
     }
     let _span = solidcraft_profile::span("import", "step_import_feature_named");
-    limits::check(limits::Kind::Step, bytes.len() as u64).map_err(IoError::Invalid)?;
-    if reader == StepReader::Cadmpeg && is_iges_path(file) {
-        return records_import_feature(cadmpeg_iges_records(bytes, file).map_err(IoError::Invalid)?, file, names);
+    // A name of no CAD format holds STEP text (a link keeps the name of the file it came from).
+    if !is_step_path(file) {
+        limits::check(limits::Kind::Step, bytes.len() as u64).map_err(IoError::Invalid)?;
+        return step_text_import_feature(bytes, file, names, body_index);
     }
-    if reader == StepReader::Cadmpeg && is_step_path(file) && !is_native_cad_path(file) {
-        return records_import_feature(cadmpeg_step_records(bytes, file).map_err(IoError::Invalid)?, file, names);
-    }
-    // A Creo file is read into records whichever reader is chosen: its assembly's parts are files
-    // of their own, which the STEP route cannot follow.
-    if (reader == StepReader::Cadmpeg && is_native_cad_path(file)) || is_creo_path(file) {
-        let unversioned = creo_unversioned(file);
-        return records_import_feature(native_cad_records(bytes, file).map_err(IoError::Invalid)?, &unversioned, names);
-    }
-    // STEP is 7-bit text with escapes; tolerate stray 8-bit bytes. IGES and the cadmpeg formats
-    // are restated as STEP (the feature keeps that STEP text).
-    let (text, iges_warnings) = if is_native_cad_path(file) {
-        native_cad_to_step(bytes, file).map_err(IoError::Invalid)?
-    } else if is_iges_path(file) {
-        solidcraft_kernel::iges_to_step_bytes(bytes, &iges_decoder(bytes)).map_err(IoError::Invalid)?
-    } else {
-        (step_text(bytes), Vec::new())
-    };
+    let options = formats::ReadOptions { names, reader, body_index, ..Default::default() };
+    formats::read_brep(bytes, file, &options).map(|read| read.feature)
+}
+
+/// STEP bytes read by SolidCraft's own reader. STEP is 7-bit text with escapes; stray 8-bit bytes
+/// are tolerated.
+pub(crate) fn step_text_import_feature(bytes: &[u8], file: &str, names: StepNames, body_index: Option<usize>) -> Result<StepFeature> {
+    restated_import_feature(step_text(bytes), Vec::new(), bytes, file, names, body_index)
+}
+
+/// An Import feature that keeps `text`: a STEP file's own, or the STEP that `file` (`bytes`) was
+/// restated as, with the `restated` warnings of that.
+pub(crate) fn restated_import_feature(
+    text: String,
+    restated: Vec<String>,
+    bytes: &[u8],
+    file: &str,
+    names: StepNames,
+    body_index: Option<usize>,
+) -> Result<StepFeature> {
     // The limit of a file being imported is the limit of its format, not the design file's
     // (#2721): the restated text is checked against the import limit, and the design file
     // limit applies to the design that is saved, which refuses it there.
@@ -861,7 +861,7 @@ pub fn step_import_feature_selection(
             records: None,
             body_index,
         },
-        warnings: iges_warnings.into_iter().chain(imp.warnings.iter().cloned()).collect(),
+        warnings: restated.into_iter().chain(imp.warnings.iter().cloned()).collect(),
         import: imp,
     })
 }
@@ -907,7 +907,7 @@ pub fn usd_import_feature(bytes: &[u8], file: &str, names: StepNames) -> Result<
 /// shows only through its body's own shape) are not built, unless nothing else is; a Rhino file's
 /// hidden objects are its user's own choice, so they are built and start hidden. The format is
 /// the one cadmpeg detects in the contents, not the file's name.
-fn records_import_feature(read: RecordsRead, file: &str, names: StepNames) -> Result<StepFeature> {
+pub(crate) fn records_import_feature(read: RecordsRead, file: &str, names: StepNames) -> Result<StepFeature> {
     let RecordsRead { records, warnings: decode_warnings, freecad, preprocessor, description } = read;
     design::check_step_importable_bytes(solidcraft_kernel::records_digest(&records)?.bytes)?;
     let mut imp = solidcraft_kernel::records_import_shared(&records)?;
@@ -940,6 +940,14 @@ fn records_import_feature(read: RecordsRead, file: &str, names: StepNames) -> Re
         _ => stem,
     };
     let file_name = std::path::Path::new(file).file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| file.to_string());
+    // A part that came in as surfaces and an assumed unit come before what the decoder says, which
+    // can be hundreds of notes: a caller that shows only the first warning shows one that matters.
+    let main = |w: &String| {
+        use solidcraft_kernel::IssueKind::{ImportedAsSurfaces, PositionUnitAssumed, UnitAssumed};
+        imp.report.issues.iter().any(|i| matches!(i.kind, ImportedAsSurfaces | UnitAssumed | PositionUnitAssumed) && i.detail == *w)
+    };
+    let (first, rest): (Vec<String>, Vec<String>) = imp.warnings.iter().cloned().partition(main);
+    let warnings = first.into_iter().chain(decode_warnings).chain(rest).collect();
     Ok(StepFeature {
         name,
         body_names,
@@ -952,7 +960,7 @@ fn records_import_feature(read: RecordsRead, file: &str, names: StepNames) -> Re
             records: Some(solidcraft_kernel::SharedRecords::new(records)),
             body_index: None,
         },
-        warnings: decode_warnings.into_iter().chain(imp.warnings.iter().cloned()).collect(),
+        warnings,
         import: imp,
     })
 }
@@ -1000,11 +1008,7 @@ pub fn native_records_import_feature(design_name: &str, bodies: &[solidcraft_ker
 /// Is this a mesh file we import (`.3mf`, `.stl`, `.obj`, `.glb`, `.gltf`, or OpenUSD's `.usd`,
 /// `.usda`, `.usdc` and `.usdz`, any case)?
 pub fn is_mesh_path(path: &str) -> bool {
-    std::path::Path::new(path)
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| ["3mf", "stl", "obj", "glb", "gltf"].iter().any(|x| e.eq_ignore_ascii_case(x)))
-        || is_usd_path(path)
+    formats::target_of(path) == Some(formats::ImportTarget::Mesh)
 }
 
 /// A 3MF, STL, OBJ, glTF or OpenUSD file read as a mesh import feature.
@@ -1082,52 +1086,28 @@ pub fn mesh_import_feature_in_prepared(
     mm_per_unit: f64,
 ) -> Result<(MeshFeature, Option<solidcraft_doc::PreparedMeshImport>)> {
     let _span = solidcraft_profile::span("import", "mesh_import_feature");
-    if !mm_per_unit.is_finite() || mm_per_unit <= 0.0 {
-        return Err(IoError::Invalid("the unit must be a positive number of millimetres".into()));
-    }
-    let own_units = |what: &str| {
-        if mm_per_unit == 1.0 {
-            Ok(())
-        } else {
-            Err(IoError::Invalid(format!("a {what} file states its own units; a unit applies to STL, OBJ and PLY files")))
-        }
-    };
-    if is_gltf_path(file) {
-        own_units("glTF")?;
-        let mut no_files = |name: &str| Err(format!("`{name}` can't be read here"));
-        let mut g = read_gltf(bytes, file, &mut no_files)?;
-        g.flatten();
-        return Ok((g.feature, None));
-    }
-    if is_usd_path(file) {
-        own_units("OpenUSD")?;
-        let (mut g, _) = read_usd(bytes, file)?;
-        g.flatten();
-        return Ok((g.feature, None));
-    }
-    // A mesh file is read up to the limit for STEP and import files, which Preferences raise
-    // (#17446, #14548).
-    limits::check(limits::Kind::Step, bytes.len() as u64).map_err(IoError::Invalid)?;
-    let path = std::path::Path::new(file);
-    let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "Mesh".into());
-    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-    let (mut objects, warnings) = if ext == "obj" {
-        obj::read_obj(bytes, &stem)?
-    } else if ext == "ply" {
-        ply::read_ply_mesh(bytes, &stem)?
-    } else if ext == "stl" {
-        let tris = read_stl(bytes)?;
-        if tris.is_empty() {
-            return Err(IoError::Invalid("STL has no triangles".into()));
-        }
-        let positions: Vec<Vec3> = tris.iter().flatten().map(|v| Vec3::new(v[0] as f64, v[1] as f64, v[2] as f64)).collect();
-        let n = u32::try_from(tris.len()).map_err(|_| IoError::Invalid("STL too large".into()))?;
-        let triangles = (0..n).map(|i| [i * 3, i * 3 + 1, i * 3 + 2]).collect();
-        (vec![MeshObject { name: stem.clone(), positions, triangles, ..Default::default() }], Vec::new())
-    } else {
-        own_units("3MF")?;
-        read_3mf(bytes)?
-    };
+    let options = formats::ReadOptions { mm_per_unit, ..Default::default() };
+    let mut no_files = |name: &str| Err(format!("`{name}` can't be read here"));
+    let mut read = formats::read_mesh(bytes, file, &options, &mut no_files)?;
+    read.import.flatten();
+    Ok((read.import.feature, read.prepared))
+}
+
+/// A mesh file's name without its folders and extension, for what the file leaves unnamed.
+pub(crate) fn mesh_stem(file: &str) -> String {
+    let stem = std::path::Path::new(file).file_stem().map(|s| s.to_string_lossy().to_string());
+    stem.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "Mesh".into())
+}
+
+/// The MeshImport feature of the `objects` read from `file`, scaled to millimetres, with the bodies
+/// built to check them. `flat`: every triangle has corners of its own (STL).
+pub(crate) fn mesh_objects_read(
+    mut objects: Vec<MeshObject>,
+    warnings: Vec<String>,
+    file: &str,
+    mm_per_unit: f64,
+    flat: bool,
+) -> Result<formats::Imported> {
     if mm_per_unit != 1.0 {
         for o in &mut objects {
             if let Some(message) = mesh_out_of_range(o, mm_per_unit) {
@@ -1140,7 +1120,7 @@ pub fn mesh_import_feature_in_prepared(
     }
     let name = match objects.as_slice() {
         [only] if !only.name.trim().is_empty() => only.name.clone(),
-        _ => stem,
+        _ => mesh_stem(file),
     };
     // Drop the decoded arrays before building a body from the packed arrays.
     let mut meshes: Vec<_> = objects
@@ -1156,18 +1136,19 @@ pub fn mesh_import_feature_in_prepared(
         .collect();
     // Check every mesh now, so the command fails rather than the timeline.
     let prepared = match meshes.as_mut_slice() {
-        [mesh] if ext == "stl" => solidcraft_doc::PreparedMeshImport::build_indexed_flat(mesh),
+        [mesh] if flat => solidcraft_doc::PreparedMeshImport::build_indexed_flat(mesh),
         meshes => solidcraft_doc::PreparedMeshImport::build(meshes),
     }
     .map_err(|e| IoError::Invalid(e.to_string()))?;
-    let file_name = path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| file.to_string());
+    let file_name = std::path::Path::new(file).file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| file.to_string());
     let feature = MeshFeature {
         name,
         body_names: meshes.iter().map(|m| m.name.clone()).collect(),
         kind: solidcraft_doc::FeatureKind::MeshImport { file: file_name, meshes },
         warnings,
     };
-    Ok((feature, Some(prepared)))
+    let import = GltfImport { feature, plan: MeshPlan::default(), looks: Vec::new() };
+    Ok(formats::Imported::Mesh(Box::new(formats::MeshRead { import, y_up: None, prepared: Some(prepared) })))
 }
 
 /// Export formats.
@@ -3285,6 +3266,11 @@ pub(crate) fn is_dwg(bytes: &[u8]) -> bool {
     bytes.starts_with(b"AC1")
 }
 
+/// The bytes of a UTF-8 text file without the byte order mark an editor may have put in front.
+pub(crate) fn without_byte_order_mark(bytes: &[u8]) -> &[u8] {
+    bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes)
+}
+
 /// Read a design file's bytes.
 pub fn read_design(bytes: &[u8]) -> Result<Document> {
     let _span = solidcraft_profile::span("io", "read_design");
@@ -3297,6 +3283,9 @@ pub fn read_design(bytes: &[u8]) -> Result<Document> {
             "this is a DWG file, which SolidCraft can't read: export the model as STEP and open that, or the drawing as DXF and use Insert DXF in a sketch".into(),
         ));
     }
+    // A .json design saved by an editor that writes a byte order mark (Windows Notepad) opens as it
+    // would without it; the mark is not part of the JSON.
+    let bytes = without_byte_order_mark(bytes);
     let s = std::str::from_utf8(bytes).map_err(|_| IoError::NotADesign("design file is not UTF-8 JSON".into()))?;
     // Only a file that isn't a design pays for asking whether it is a drawing.
     Document::from_json(s).map_err(|e| match file_kind(bytes) {
@@ -3345,11 +3334,25 @@ pub fn read_stl(bytes: &[u8]) -> Result<Vec<[[f32; 3]; 3]>> {
     // with "solid" too); ASCII when the text has facets.
     let count = bytes.get(80..84).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize);
     let binary_size = count.is_some_and(|n| bytes.len() == 84 + n.saturating_mul(50));
+    // A text file saved as UTF-16 (Notepad's "Unicode", a PowerShell redirect) starts with its byte
+    // order mark: read it as the text it is.
+    if !binary_size && (bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF])) {
+        let big = bytes.starts_with(&[0xFE, 0xFF]);
+        let units = bytes[2..].as_chunks::<2>().0.iter().map(|c| if big { u16::from_be_bytes(*c) } else { u16::from_le_bytes(*c) });
+        let text: String = char::decode_utf16(units).map(|c| c.unwrap_or('\u{FFFD}')).collect();
+        // Only text that says it is an STL: a binary header may start with the same two bytes, and
+        // spell `solid` after them.
+        if text.trim_start().get(..5).is_some_and(|word| word.eq_ignore_ascii_case("solid")) && has_facet_line(text.as_bytes()) {
+            return read_stl(text.as_bytes());
+        }
+    }
     // A text file saved as "UTF-8 with BOM" (Windows Notepad) starts with the byte order mark,
     // which is not whitespace (#33776). The binary test above reads the file as it is.
     let text = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
     let head = String::from_utf8_lossy(text.get(..text.len().min(512)).unwrap_or_default()).to_string();
-    let ascii = !binary_size && head.trim_start().starts_with("solid") && String::from_utf8_lossy(text).contains("facet");
+    // Keywords are lower case in the format and some writers use capitals (`SOLID`, `FACET NORMAL`).
+    // A line that starts with `facet` is what makes it text: a binary header may say `solid facet`.
+    let ascii = !binary_size && head.trim_start().get(..5).is_some_and(|word| word.eq_ignore_ascii_case("solid")) && has_facet_line(text);
     let mut tris = Vec::new();
     let ok = |v: &[f32; 3]| v.iter().all(|x| x.is_finite() && x.abs() < 1e9);
     if ascii {
@@ -3357,7 +3360,7 @@ pub fn read_stl(bytes: &[u8]) -> Result<Vec<[[f32; 3]; 3]>> {
         let mut cur: Vec<[f32; 3]> = Vec::new();
         for l in s.lines() {
             let mut it = l.split_whitespace();
-            match it.next() {
+            match it.next().map(stl_keyword) {
                 Some("vertex") => {
                     let v: Vec<f32> = it.filter_map(|x| x.parse().ok()).collect();
                     if let [x, y, z] = v[..] {
@@ -3381,7 +3384,12 @@ pub fn read_stl(bytes: &[u8]) -> Result<Vec<[[f32; 3]; 3]>> {
         }
         return Ok(tris);
     }
-    let n = count.ok_or_else(|| IoError::Invalid("short STL".into()))?;
+    let n = count.ok_or_else(|| {
+        IoError::Invalid(format!(
+            "the file is {} byte(s), too short for an STL: a binary STL has an 84 byte header, and an ASCII one starts with `solid` and holds `facet` lines",
+            bytes.len()
+        ))
+    })?;
     // A wrong count in the header (some writers leave 0): use the triangles that are there.
     let room = bytes.len().saturating_sub(84) / 50;
     let n = if n == 0 || n > room { room } else { n };
@@ -3403,6 +3411,19 @@ pub fn read_stl(bytes: &[u8]) -> Result<Vec<[[f32; 3]; 3]>> {
         }
     }
     Ok(tris)
+}
+
+/// Whether some line of `text` starts with the word `facet`, in any case.
+fn has_facet_line(text: &[u8]) -> bool {
+    text.split(|b| matches!(b, b'\n' | b'\r')).any(|line| {
+        let line = line.trim_ascii_start();
+        line.get(..5).is_some_and(|word| word.eq_ignore_ascii_case(b"facet")) && line.get(5).is_none_or(u8::is_ascii_whitespace)
+    })
+}
+
+/// An ASCII STL's keyword in the lower case the format writes it, whatever case the file uses.
+fn stl_keyword(word: &str) -> &str {
+    ["vertex", "endfacet"].into_iter().find(|keyword| word.eq_ignore_ascii_case(keyword)).unwrap_or(word)
 }
 
 /// Most triangles we read from one STL file.
@@ -3739,6 +3760,62 @@ mod tests {
         for b in [&b""[..], b"solid", &[0u8; 83], &[0xff; 200], &cube_stl(&[], b"x", Some(u32::MAX), [0.0; 3])[..]] {
             let r = std::panic::catch_unwind(|| read_stl(b).map(|t| t.len()));
             assert!(r.is_ok());
+        }
+    }
+
+    /// An ASCII STL is read whatever case its keywords are in and whether it is saved as UTF-8 or
+    /// as UTF-16 (with its byte order mark), and a file too short to be an STL says how long it is.
+    #[test]
+    fn ascii_stl_in_capitals_or_utf16_is_read() {
+        let facet =
+            |a: &str, b: &str, c: &str| format!("facet normal 0 0 1\n outer loop\n  vertex {a}\n  vertex {b}\n  vertex {c}\n endloop\nendfacet\n");
+        let lower = format!("solid t\n{}{}endsolid t\n", facet("0 0 0", "1 0 0", "0 1 0"), facet("0 0 1", "1 0 1", "0 1 1"));
+        let want = read_stl(lower.as_bytes()).unwrap();
+        assert_eq!(want.len(), 2);
+        // Capitals, and a mixture of the two.
+        assert_eq!(read_stl(lower.to_uppercase().as_bytes()).unwrap(), want);
+        assert_eq!(read_stl(lower.replace("vertex", "Vertex").replace("solid", "Solid").as_bytes()).unwrap(), want);
+        // UTF-16 in both byte orders, as Notepad and PowerShell write it.
+        let little: Vec<u8> = [0xFEFF_u16].into_iter().chain(lower.encode_utf16()).flat_map(u16::to_le_bytes).collect();
+        let big: Vec<u8> = [0xFEFF_u16].into_iter().chain(lower.encode_utf16()).flat_map(u16::to_be_bytes).collect();
+        assert_eq!(read_stl(&little).unwrap(), want);
+        assert_eq!(read_stl(&big).unwrap(), want);
+        // Through the import, with the volume of the cube it is.
+        let mut cube = String::from("SOLID cube\n");
+        for t in read_stl(&cube_stl(&[], b"x", None, [0.0; 3])).unwrap() {
+            let v = |k: usize| format!("{} {} {}", t[k][0], t[k][1], t[k][2]);
+            cube += &facet(&v(0), &v(1), &v(2)).to_uppercase();
+        }
+        assert!((mesh_volume(cube.as_bytes()) - 1000.0).abs() < 1e-6);
+        // A binary file whose header starts with `SOLID`, or with the bytes of a byte order mark, is still binary.
+        for header in [&b"SOLID exported by something"[..], b"\xFF\xFEbinary header"] {
+            for count in [None, Some(0)] {
+                assert!((mesh_volume(&cube_stl(&[], header, count, [0.0; 3])) - 1000.0).abs() < 1e-6);
+            }
+        }
+        // So is one whose header says `solid facet` or starts with a byte order mark and spells `solid`, with a count
+        // of 0: only a line that starts with `facet` makes a file text.
+        let triangle = |header: &[u8]| {
+            let mut file = header.to_vec();
+            file.resize(80, 0);
+            file.extend([0; 4 + 12]);
+            for v in [[0.0f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]] {
+                file.extend(v.iter().flat_map(|x| x.to_le_bytes()));
+            }
+            file.extend([0; 2]);
+            file
+        };
+        let utf16_solid: Vec<u8> = [0xFEFF_u16].into_iter().chain("solid".encode_utf16()).flat_map(u16::to_le_bytes).collect();
+        for header in [&utf16_solid[..], b"SOLID facet normals", b"solid facet normals"] {
+            assert_eq!(read_stl(&triangle(header)).unwrap().len(), 1, "{header:?}");
+            assert!((mesh_volume(&cube_stl(&[], header, Some(0), [0.0; 3])) - 1000.0).abs() < 1e-6, "{header:?}");
+        }
+        // The text of a file too short to be an STL says its length.
+        for (bytes, length) in
+            [(&b""[..], "0 byte(s)"), (&b"solid"[..], "5 byte(s)"), (&b"solid x\nendsolid x\n"[..], "19 byte(s)"), (&utf16_solid[..], "12 byte(s)")]
+        {
+            let error = read_stl(bytes).unwrap_err().to_string();
+            assert!(error.contains(length) && error.contains("too short for an STL"), "{error}");
         }
     }
 

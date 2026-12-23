@@ -606,6 +606,36 @@ fn read_with<'a>(
     }
 }
 
+/// The notes with the faces left out for one reason named together: a part with many narrow
+/// faces says so once, not once for each, so the import's other warnings stay in sight.
+fn one_note_per_reason(notes: Vec<String>) -> Vec<String> {
+    /// Faces named by their number; the rest are counted.
+    const NAMED: usize = 10;
+    let mut out: Vec<(Option<String>, Vec<String>)> = Vec::new();
+    for note in notes {
+        let face = note.strip_prefix("face #").and_then(|rest| rest.split_once(" not imported: ")).map(|(id, why)| (id.to_owned(), why.to_owned()));
+        let Some((id, why)) = face else {
+            out.push((None, vec![note]));
+            continue;
+        };
+        match out.iter_mut().find(|(reason, _)| reason.as_deref() == Some(why.as_str())) {
+            Some((_, ids)) => ids.push(id),
+            None => out.push((Some(why), vec![id])),
+        }
+    }
+    out.into_iter()
+        .map(|(why, ids)| match why {
+            None => ids.concat(),
+            Some(why) if ids.len() == 1 => format!("face #{} not imported: {why}", ids.concat()),
+            Some(why) => {
+                let named = ids.iter().take(NAMED).map(|id| format!("#{id}")).collect::<Vec<_>>().join(", ");
+                let more = if ids.len() > NAMED { format!(" and {} more", ids.len() - NAMED) } else { String::new() };
+                format!("{} faces not imported: {why} (faces {named}{more})", ids.len())
+            }
+        })
+        .collect()
+}
+
 fn read_at<'a>(
     ex: &'a Exchange,
     reader: &mut Reader<'a>,
@@ -658,6 +688,7 @@ fn read_at<'a>(
                     solid.notes.push(format!("{prefix} {reason}"));
                 }
             }
+            solid.notes = one_note_per_reason(std::mem::take(&mut solid.notes));
             solid
         },
     );
