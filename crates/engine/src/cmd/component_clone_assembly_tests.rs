@@ -454,6 +454,28 @@ fn a_copied_joint_offset_follows_a_parameter_only_in_its_own_design() {
     run(&mut target, "component.paste_from_design", json!({}));
     let joint = &target.doc.assembly.joints[0];
     assert_eq!((joint.offset, joint.exprs.offset.as_deref()), (10.0, Some("Gap_2")));
+    // Capture Position keeps its own copy of a joint's expressions, and the value from before it.
+    let mut captured = crate::Session::new((*s.doc).clone());
+    run(&mut captured, "component.activate", json!({"component":parent}));
+    run(&mut captured, "component.capture_position", json!({"joints":[{"joint":rail,"values":[0],"exprs":["Gap"]}]}));
+    captured.doc_mut().assembly.joints[0].base_values = Some(vec![1.0]);
+    captured.doc_mut().assembly.joints[0].base_exprs = vec![Some("Gap".into())];
+    let mut target = crate::Session::default();
+    run(&mut target, "parameters.add", json!({"name":"Gap","expression":"100 mm"}));
+    target.foreign_copy = Some(std::sync::Arc::new(crate::ForeignCopy::of(&captured, Vec::new(), vec![vec![placed]]).unwrap()));
+    run(&mut target, "component.paste_from_design", json!({}));
+    let held = target
+        .doc
+        .features
+        .iter()
+        .find_map(|f| match &f.kind {
+            solidcraft_doc::FeatureKind::CapturePosition { joints, .. } => joints.first().cloned(),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!((held.values, held.exprs.iter().flatten().count()), (vec![10.0], 0));
+    let joint = &target.doc.assembly.joints[0];
+    assert_eq!((joint.values.clone(), joint.base_values.clone()), (vec![10.0], Some(vec![10.0])));
     // Within the design, the copy follows Gap as the original does.
     run(&mut s, "component.paste_new", json!({"component":parent,"translate":[20,0,0]}));
     let joints = &s.doc.assembly.joints;
