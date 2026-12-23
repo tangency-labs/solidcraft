@@ -858,7 +858,7 @@ pub trait ControlNets: Backend {
     /// The points a move of `picks` with `falloff` takes on a net of `count` points, each with its
     /// weight: 1 at a pick, less at each step from the nearest one. The points of each of `ties`
     /// are one point ([`FaceNet::ties`]), so a closed face has no end at its seam. A point `locks`
-    /// holds stays, unless it is a pick.
+    /// holds stays, and so do the points tied to it, unless it is a pick.
     ///
     /// A kernel without field edits refuses ([`NetEditRefused::Unsupported`]).
     ///

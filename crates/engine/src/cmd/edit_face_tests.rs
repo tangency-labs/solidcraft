@@ -833,6 +833,35 @@ fn a_falloff_moves_the_next_line_by_its_weight() {
     }
 }
 
+/// A lock on one side of a cylinder's seam holds the seam, both its ends, against a falloff that
+/// reaches it. The side's net is a ring of four quarter arcs at the top and one at the base. With
+/// X taken through the seam, the corner at (10, -10) of the top goes 4 mm along -Y, and by the
+/// linear weight one step out (1/2) the base's corner and both ends of the line at (0, -10) go 2
+/// mm. An arc of fixed weight cuts off its chord k = pi/2 - 1 of its corner triangle (as for the
+/// circle), so with the corner a mean of 3 mm out over the height the mean section is the
+/// quadrilateral of the joints, 220 mm2, and k times the triangles, 50 + 50 + 50 + 65 mm2.
+#[test]
+fn a_lock_on_one_side_of_a_seam_holds_the_whole_seam_against_a_falloff() {
+    let k = std::f64::consts::FRAC_PI_2 - 1.0;
+    let want = 20.0 * (220.0 + 215.0 * k);
+    for end in ["min", "max"] {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 20, "base": [0, 0, 0], "axis": "Z", "body_name": "Can"}));
+        let points = edit_points(&mut s, "Can", [10.0, 0.0, 10.0]);
+        let index = |p: [f64; 3]| points.iter().filter(|(_, q)| near(p, *q)).map(|(at, _)| *at).collect::<Vec<_>>();
+        let start = points.iter().map(|(_, p)| *p).find(|p| p[2] > 10.0 && index(*p).len() == 2).unwrap();
+        let (x, y) = ([start[0] / 10.0, start[1] / 10.0], [-start[1] / 10.0, start[0] / 10.0]);
+        let (seam, corner) = (index(start), index([10.0 * (x[0] - y[0]), 10.0 * (x[1] - y[1]), 20.0]));
+        assert_eq!((seam.len(), corner.len()), (2, 1), "{points:?}");
+        let along = if seam[0][0] == seam[1][0] { "v" } else { "u" };
+        let locks = json!({format!("{along}_{end}"): "g0"});
+        let moves = json!([{"at": corner[0], "by": [-4.0 * y[0], -4.0 * y[1], 0], "falloff": {"radius": 1, "shape": "linear"}}]);
+        run(&mut s, "surface.edit_face", json!({"face": [10, 0, 10], "body": "Can", "freeform": true, "locks": locks, "moves": moves}));
+        let got = volume(&s, "Can");
+        assert!((got - want).abs() <= 1e-6 * want, "{locks}: {got}, want {want}");
+    }
+}
+
 /// A falloff leaves a locked side where it is, though it reaches it; a wrong one is refused.
 #[test]
 fn a_falloff_stops_at_a_locked_side_and_a_wrong_one_is_refused() {

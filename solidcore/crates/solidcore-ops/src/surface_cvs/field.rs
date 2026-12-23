@@ -81,8 +81,8 @@ pub fn field_plus(
 /// 1 at a pick, and with `falloff` less at each index step from the nearest one
 /// ([`falloff_weight`]), a step going to any of a point's eight neighbours. Points tied together
 /// (`ties`, as [`super::Net::ties`] lists them) are one point, so the steps go on over a closed
-/// face's seam and tied points weigh the same. A point `locks` holds stays where it is, unless it
-/// is a pick (which the field then refuses).
+/// face's seam and tied points weigh the same. A point `locks` holds stays where it is, and so
+/// does every point tied to it, unless it is a pick (which the field then refuses).
 ///
 /// # Errors
 /// [`Error::Argument`] for no picks, a pick outside the net, or a net of no points or more than
@@ -120,6 +120,13 @@ pub fn soft_points(
             }
         }
     };
+    // Whether a lock holds point `n` or a point tied to it: they are one point.
+    let held = |n: usize| {
+        let tied = group_of.get(n).and_then(|&g| ties.get(g));
+        std::iter::once((n / cols, n % cols))
+            .chain(tied.into_iter().flatten().copied())
+            .any(|at| locks.holds(at, (rows, cols)))
+    };
     let mut front = Vec::new();
     for &at in picks {
         mark(place(at).ok_or(Error::Argument)?, 0, &mut steps, &mut front);
@@ -147,9 +154,8 @@ pub fn soft_points(
         }
         points.extend(
             next.iter()
-                .map(|&n| (n / cols, n % cols))
-                .filter(|&at| !locks.holds(at, (rows, cols)))
-                .map(|at| (at, weight)),
+                .filter(|&&n| !held(n))
+                .map(|&n| ((n / cols, n % cols), weight)),
         );
         front = next;
     }
@@ -378,6 +384,28 @@ mod soft_tests {
         assert!(got[3] > got[4] && got[4] > 0.0);
         let held = weights([5, 1], &[], &[(0, 0)], 0, Shape::Linear, locks);
         assert_eq!(held, [1.0, 0.0, 0.0, 0.0, 0.0]);
+    }
+
+    /// A net closed along v with a lock on one side of its seam only: neither end of the seam
+    /// weighs anything, whichever side the lock is on, and the steps still go on past it.
+    #[test]
+    fn a_lock_on_one_side_of_a_seam_holds_both_its_ends() {
+        let ties = vec![vec![(0, 0), (0, 8)]];
+        let (min, max) = (
+            Locks {
+                v_min: Lock::G0,
+                ..Locks::default()
+            },
+            Locks {
+                v_max: Lock::G0,
+                ..Locks::default()
+            },
+        );
+        for locks in [min, max] {
+            let got = weights([1, 9], &ties, &[(0, 7)], 2, Shape::Linear, locks);
+            assert_eq!((got[0], got[8], got[7]), (0.0, 0.0, 1.0), "{got:?}");
+            assert!(got[1] > 0.0 && got[6] > got[5] && got[5] > 0.0, "{got:?}");
+        }
     }
 
     #[test]
