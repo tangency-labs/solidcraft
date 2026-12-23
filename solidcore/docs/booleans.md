@@ -246,7 +246,15 @@ interval in turn for A's faces, 0.456789 for B's) and classifies it against the 
   ray that grazes the curved edge it hits (`ray_grazes_edge`), and one that reaches the edge it hits
   in the surface of one of the edge's faces (`QueryFailure::RayAlongFace`): stepping back from the
   hit then runs on the boundary between two of the edge's sectors, and the edge's sectoring without
-  the force finds that face coincident instead of taking a side by rounding.
+  the force finds that face coincident instead of taking a side by rounding. A vertex hit is
+  classified by a vote of the edges and faces round the vertex, each reading the ray against its
+  own faces alone; when the votes name more than one region (`QueryFailure::VertexSectorsDisagree`)
+  the ray fails too. An edge's two faces bound the space round the vertex only near that edge: a
+  ray leaving the vertex across the end of a seam between tangent faces, under the face that ends
+  the seam, is on the far side of the seam's faces and still in the material. Every ray failing
+  leaves the point unclassified (`QueryFailure::RegionNotFound`). The split vote is refused only
+  where the region is read (the classification, region nesting): the body's ray fire
+  (`ray_fire_kept`), which answers what the ray meets, returns the vertex hit with no region.
 
 **What reads S.** The hits are roots on the surfaces themselves: a procedural blend is evaluated as
 its net only for the solve's rough guess, and the local solve meets its tolerance on S
@@ -393,7 +401,22 @@ the line to rounding is its own drop and stays with upstream's vertex/edge class
 their intersection tolerance of each other, end for end, are one coincident interval (points at the
 same fraction along both are an affine distance apart, so the ends bound it), and a point where the
 two cross gets no vertex definition (`coincident_line_edges`;
-`ProtoTopologyManager::set_coincident_edges`). An interval of a straight intersection curve whose
+`ProtoTopologyManager::set_coincident_edges`). That holds for the crossing of the two edges and for
+the end of a curve that runs along them: a curve at an angle φ to the pair is placed along it only to
+tol / sin φ. The end of a face pair's curve that crosses both edges at a clear angle is an event of
+its own (`crosses_edges_clear`): `Curve::crossing_reach` encloses a stretch about the end on which
+every tangent of the curve makes at least 10° with each edge, so a curve that bends to run along the
+pair near its end is not taken. A face that holds one edge of the pair and passes through the other
+edge's face plane along that curve (a twisted face above a cut whose edge lies on the body's edge) is
+then split along it, and the curve's end gets its vertex on both edges. The rule reads the curve the
+surface intersection gave. Two such faces touch at that point, so with the faces a little apart
+within the tolerance their curve turns before the pair and has no end on it; the rule does not see
+that curve. Measured on the twisted-leg case of `solidcore-ops/tests/boolean.rs`: the cut moved back
+by up to five times the tolerance, or down by up to the same, is built with the closed-form volume;
+moved up by 5e-7 to 1e-4 mm it is refused (the leg's remnant below the cut is thinner than the
+tolerance); moved forward into the body by 5e-7 to 1.5e-5 mm it removes nothing, which is wrong, and
+moved down by 5e-6 mm the result fails the check with a slow point on one 2D curve. The last three
+are open. An interval of a straight intersection curve whose
 ends lie on one straight face edge is classified on that edge when both ends lie within the
 intersection tolerance of its line (`CurveClassification::classify_edge_interval`). Such a certified
 run is coincident, not "maybe": upstream's `AreCoincidentMaybe` would remove it as mislabelled when
