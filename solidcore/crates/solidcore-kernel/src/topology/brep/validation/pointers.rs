@@ -1048,9 +1048,9 @@ fn check_edges(
         r.value(
             b,
             59,
-            tol < b.tolerance() * 1000.0,
+            tol < b.tolerance() * tol::LARGE_SMALL_SIZE_RATIO,
             EntityRef::Edge(e),
-            b.tolerance() * 1000.0,
+            b.tolerance() * tol::LARGE_SMALL_SIZE_RATIO,
             tol,
         )?;
         r.value(

@@ -1757,6 +1757,17 @@ impl SavedModel {
         self.records.get("unchecked").and_then(Json::as_bool) == Some(true)
     }
 
+    /// The features this model built when it was saved: neither skipped nor failed.
+    pub fn built_features(&self) -> std::collections::BTreeSet<u64> {
+        let features = self.records.get("features").and_then(Json::as_array);
+        features
+            .into_iter()
+            .flatten()
+            .filter(|f| f.get("skipped").and_then(Json::as_bool) == Some(false) && f.get("errored").and_then(Json::as_bool) != Some(true))
+            .filter_map(|f| f.get("id").and_then(Json::as_u64))
+            .collect()
+    }
+
     /// The model's final state (what a picture of it shows), without checking that it is a
     /// document's evaluation.
     pub fn final_state(&self) -> Result<Arc<ModelState>> {
@@ -1775,6 +1786,31 @@ impl SavedModel {
                 .ok_or_else(|| bad("saved model: state")),
             None => Ok(Arc::new(ModelState::default())),
         }
+    }
+
+    /// The features of `doc` that this model has built and that fail in `model`, the same design
+    /// evaluated by this build (#36318), in history order, each with the state this model has just
+    /// before it (`None` when that state was not kept).
+    #[must_use]
+    pub fn no_longer_building(&self, doc: &Document, model: &Model) -> Vec<(u64, Option<Arc<ModelState>>)> {
+        let Some(features) = self.records.get("features").and_then(Json::as_array) else { return Vec::new() };
+        let built = |r: &Json| r.get("skipped").and_then(Json::as_bool) == Some(false) && r.get("errored").and_then(Json::as_bool) != Some(true);
+        let failing: Vec<(usize, u64)> = doc
+            .features
+            .iter()
+            .enumerate()
+            .filter(|(i, f)| features.get(*i).is_some_and(built) && model.result(f.id).is_some_and(|r| r.error.is_some()))
+            .map(|(i, f)| (i, f.id))
+            .collect();
+        if failing.is_empty() {
+            return Vec::new();
+        }
+        let states = self.states().unwrap_or_default();
+        let before = |at: usize| {
+            let last = features.get(..at)?.iter().rev().find(|r| built(r))?;
+            states.get(usize::try_from(last.get("state")?.as_u64()?).ok()?).cloned()
+        };
+        failing.into_iter().map(|(i, id)| (id, before(i))).collect()
     }
 
     /// This model with fewer states, for a design file without room for all of them (#3220): the
