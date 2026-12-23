@@ -5936,9 +5936,10 @@ pub(crate) fn align_components(app: &SolveApp, d: &Dialog) -> Result<Vec<Vec<u64
     let matching = crate::dialogs_align::frames::enabled(d);
     if matching
         && paths.is_empty()
-        && let Some(Sel::Occurrence { path }) = sels(d, 1).first()
+        && let Some(path) = sels(d, 1).first().and_then(|pick| crate::dialogs_align::frames::owner(app, pick))
+        && !path.is_empty()
     {
-        paths.push(path.clone());
+        paths.push(path);
     }
     if paths.is_empty() {
         let body = body_of(1).ok_or("select components first")?;
@@ -5952,7 +5953,7 @@ pub(crate) fn align_components(app: &SolveApp, d: &Dialog) -> Result<Vec<Vec<u64
         paths.push(path.ok_or_else(|| tr!("ui.align_faces_not_a_part").to_string())?);
     }
     if matching
-        && let Some(Sel::Occurrence { path }) = sels(d, 2).first()
+        && let Some(path) = sels(d, 2).first().and_then(|pick| crate::dialogs_align::frames::owner(app, pick))
         && paths.iter().any(|m| path.starts_with(m))
     {
         return Err(tr!("ui.align_faces_same_part").into());

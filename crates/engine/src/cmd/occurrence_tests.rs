@@ -5344,6 +5344,26 @@ fn occurrence_align_frame_match_turns_only_the_requested_copy() {
 }
 
 #[test]
+fn occurrence_align_frame_match_rejects_a_target_attached_to_the_moving_parent() {
+    let mut s = Session::default();
+    let (_, parent) = created(&mut s, "Holder");
+    let (_, child) = created(&mut s, "Pin");
+    run(&mut s, "solid.box", json!({"length":4,"width":6,"height":10}));
+    run(&mut s, "component.activate", json!({"component":"root"}));
+    let frame = json!({"origin":[5,3,2],"x":[1,0,0],"z":[0,0,1]});
+    run(&mut s, "joint.origin", json!({"name":"Seat","occurrence":child,"frame":frame}));
+    let before = s.doc.clone();
+    for target in [json!("Seat"), json!({"occurrence":child,"frame":frame})] {
+        let p = json!({"path":[parent],"flip":true,
+            "from_frame":{"occurrence":parent,"frame":{"origin":[0,0,0],"x":[1,0,0],"z":[0,0,1]}},
+            "to_frame":target,"match_axes":[true,true,true,true,true,true]});
+        let err = s.execute("occurrence.align", &p).unwrap_err();
+        assert!(err.to_string().contains("outside the moving components"), "{err}");
+        assert_eq!(s.doc, before);
+    }
+}
+
+#[test]
 fn occurrence_align_frame_match_keeps_the_parent_rotation_and_child_standoff() {
     let mut s = Session::default();
     let (_, parent) = created(&mut s, "Frame");

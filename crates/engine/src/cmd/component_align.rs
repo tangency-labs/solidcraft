@@ -186,6 +186,13 @@ pub(super) fn align(s: &mut Session, p: &Value) -> Result<Value> {
         }
         let world = |key: &str| -> Result<_> {
             let origin = super::super::joints::origin_param(s, p.get(key), cmd)?;
+            if key == "to_frame" && origin.occurrence != 0 {
+                let mut target = s.doc.occurrence_path(origin.occurrence).ok_or_else(|| bad(cmd, "missing target occurrence"))?;
+                target.extend_from_slice(&origin.inside);
+                if paths.iter().any(|moving| target.starts_with(moving)) {
+                    return Err(bad(cmd, "pick a target frame outside the moving components"));
+                }
+            }
             solidcraft_doc::joints::resolve_for_align(&s.placed_document(), &s.model.state(), &origin, true).map_err(|e| bad(cmd, e.to_string()))
         };
         let angle = if p.get("angle").is_some() {

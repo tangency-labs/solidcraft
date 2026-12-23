@@ -816,8 +816,15 @@ fn align_frame_match_rejects_the_browser_target_when_the_source_face_moves_it() 
     d.kind = Kind::Align { flip: false, components: true, axes: [true; 3], angle: String::new() };
     d.extra.insert("match_axes".into(), json!([true, true, true, true, true, true]));
     d.inputs[1].items = vec![from];
-    d.inputs[2].items = vec![Sel::Occurrence { path: vec![second] }];
-    assert!(crate::dialogs::align_components(&h.app, h.app.dialog.as_ref().unwrap()).is_err());
-    h.app.dialog.as_mut().unwrap().inputs[2].items = vec![Sel::Occurrence { path: vec![first] }];
+    let origin = |id| Sel::ConstructionPoint { name: solidcraft_engine::origins::key(&[id], "O"), feature: None };
+    for target in [Sel::Occurrence { path: vec![second] }, origin(second)] {
+        h.app.dialog.as_mut().unwrap().inputs[2].items = vec![target];
+        assert!(crate::dialogs::align_components(&h.app, h.app.dialog.as_ref().unwrap()).is_err());
+    }
+    for target in [Sel::Occurrence { path: vec![first] }, origin(first)] {
+        h.app.dialog.as_mut().unwrap().inputs[2].items = vec![target];
+        assert_eq!(crate::dialogs::align_components(&h.app, h.app.dialog.as_ref().unwrap()).unwrap(), vec![vec![second]]);
+    }
+    h.app.dialog.as_mut().unwrap().inputs[1].items = vec![origin(second)];
     assert_eq!(crate::dialogs::align_components(&h.app, h.app.dialog.as_ref().unwrap()).unwrap(), vec![vec![second]]);
 }

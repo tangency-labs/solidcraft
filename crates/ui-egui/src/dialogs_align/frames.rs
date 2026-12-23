@@ -16,6 +16,28 @@ pub(crate) fn picking(d: &Dialog) -> bool {
     matches!(&d.kind, Kind::Align { .. }) && matches!(d.active, 1 | 2) && enabled(d)
 }
 
+/// Keep the ownership of a Browser pick until after the moving paths
+/// have been determined. Converting a frame to world coordinates loses it.
+pub(crate) fn owner(app: &SolveApp, pick: &Sel) -> Option<Vec<u64>> {
+    let s = &app.session;
+    match pick {
+        Sel::Occurrence { path } => Some(path.clone()),
+        Sel::JointOrigin { name } => {
+            let origin = s.joint_origin_for_alignment(&json!(name)).ok()?;
+            let mut path = s.doc.occurrence_path(origin.occurrence)?;
+            path.extend(origin.inside);
+            Some(path)
+        }
+        Sel::ConstructionPoint { name, feature: None } | Sel::Axis { name, feature: None } | Sel::Plane { name, feature: None } => {
+            solidcraft_engine::origins::datum(name).map(|d| d.path)
+        }
+        Sel::ConstructionPoint { feature: Some(id), .. } | Sel::Axis { feature: Some(id), .. } | Sel::Plane { feature: Some(id), .. } => {
+            Some(s.feature_path(s.doc.feature(*id)?.component))
+        }
+        _ => None,
+    }
+}
+
 pub(crate) fn axes(d: &Dialog) -> [bool; 6] {
     d.extra.get("match_axes").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or([true; 6])
 }
@@ -71,7 +93,7 @@ fn reference(app: &SolveApp, d: &Dialog, i: usize) -> Result<Value, String> {
             }
             value
         }
-        _ => assembly::snap_of(s, pick).ok_or(tr!("align.frame_pick"))?.param,
+        _ => assembly::snap_in(app, d.inputs.get(i).ok_or(tr!("align.frame_pick"))?, pick).ok_or(tr!("align.frame_pick"))?.param,
     };
     if let Some(extra) = sels(d, i + 2).first() {
         if !["face", "circle", "plane", "axis"].iter().any(|k| origin.get(k).is_some()) {
