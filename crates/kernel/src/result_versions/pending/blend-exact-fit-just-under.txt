@@ -1,0 +1,1 @@
+blend: blends within the tolerance of the size that takes a polygon face whole build its ridge or apex (rounds at that size), and a little further under each blend alone is intersected where the traced build fails
