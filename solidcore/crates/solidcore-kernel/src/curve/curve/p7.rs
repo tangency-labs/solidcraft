@@ -1701,6 +1701,8 @@ mod tests {
     /// 45 degrees), and at the circle's closing point (square to the axis), where the two lie
     /// either side of its ends and are kept at any depth. A plane under the tolerance keeps one
     /// at a knot, as does one that touches the circle there or at its closing point.
+    /// So does one whose readings the rounding of a circle 3e9 from the origin could account for:
+    /// at `g` 1e-4 they are 7.5e-5 and 1e-4, and a point's bound there is 9e-5.
     #[test]
     fn a_plane_just_inside_a_large_circle_keeps_both_crossings() {
         use crate::surface::torus::{Torus, TorusOptions};
@@ -1771,6 +1773,10 @@ mod tests {
                     wrong.push(format!("r {r} normal {normal:?} depth {depth}: {found:?}"));
                 }
             }
+        }
+        let far = crossings(3e9, 8000.0, knot, 1e-4);
+        if far.len() != 1 {
+            wrong.push(format!("3e9 from the origin: {far:?}"));
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }

@@ -230,6 +230,7 @@ use crate::nurbs::b_spline_curve::{
 };
 use crate::nurbs::b_spline_curve_n_lib::TrimMode;
 use crate::nurbs::b_spline_surface::SurfParamType;
+use crate::nurbs::math::gamma;
 use crate::surface::surface::p2::{Surface, SurfaceEvaluate};
 use crate::topology::database_io::DatabaseReader;
 
@@ -4817,13 +4818,22 @@ impl<O: SolutionObject> CurvePropertyGs<'_, O> {
     /// at two points 2.5 apart, 5.6e-5 of the interval, and one of the two was lost, with it one
     /// of the two circles the plane cuts from a torus.
     ///
-    /// The bound is the intersection tolerance ([`xsect_tol_3d`]), or the solve's own where that
-    /// is larger, and the curve must pass it at all of 1/4, 1/2 and 3/4 of the way, so a thinner stretch keeps the one solution it had. All three is
-    /// a measured choice, not a proved one: with the bound passed at the middle alone, a plane
-    /// 2.02e-5 to 2.2e-5 inside a torus of tube radius 8000 gave both circles and the boolean
-    /// then refused, where it had left the torus whole. It fits how a boolean places faces, by
-    /// stepping off the crossing into the stretch beside it, where faces no farther apart than
-    /// the bound read as lying on each other.
+    /// **What proves it.** The limit is the intersection tolerance ([`xsect_tol_3d`]), or the
+    /// solve's own where that is larger. A point of the curve between the two crossings that is
+    /// farther from the plane than the limit proves that the curve leaves the plane's tolerance
+    /// band between them, so they are not one contact. A reading counts only where it passes the
+    /// limit by more than its rounding: the evaluated point's
+    /// ([`Curve::point_error_bound`]) and the four rounded terms of its distance from the plane
+    /// ([`gamma`]: Higham, *Accuracy and Stability of Numerical Algorithms*, §3.1). Nothing is
+    /// ever read from a point that is not past the limit: with any such reading, or a curve
+    /// kind without a rounding bound, the two stay one solution, as before.
+    ///
+    /// Any one reading is a proof. All of 1/4, 1/2 and 3/4 of the way are asked for only to keep
+    /// more thin stretches as they were: with the middle alone, a plane 2.02e-5 to 2.2e-5
+    /// inside a torus of tube radius 8000 gave both circles and the boolean then refused, where
+    /// it had left the torus whole. It fits how a boolean places faces, by stepping off the
+    /// crossing into the stretch beside it, where faces no farther apart than the limit read as
+    /// lying on each other.
     ///
     /// On a closed curve two crossings either side of its ends have parameters a whole interval
     /// apart and are never called identical, so the way between them never runs through the
@@ -4842,11 +4852,22 @@ impl<O: SolutionObject> CurvePropertyGs<'_, O> {
         let bound = xsect_tol_3d(k, SmallTopoType::NormalSize).max(self.base.tolerance_3d);
         let (t1, t2) = (sol1.start.param(0)?, sol2.start.param(0)?);
         for f in [0.25, 0.5, 0.75] {
-            let Some(point) = ignored(curve.evaluate_point(k, t1 + (t2 - t1) * f))? else {
+            let t = t1 + (t2 - t1) * f;
+            let Some(point) = ignored(curve.evaluate_point(k, t))? else {
+                return Ok(false);
+            };
+            let Some(error) = curve.point_error_bound(t) else {
                 return Ok(false);
             };
             let gap = (point.dot(normal) + offset).abs();
-            if !(gap.is_finite() && gap > bound) {
+            // (`error` is a bound on each coordinate's)
+            let terms = (point.x * normal.x).abs()
+                + (point.y * normal.y).abs()
+                + (point.z * normal.z).abs()
+                + offset.abs();
+            let along = normal.x.abs() + normal.y.abs() + normal.z.abs();
+            let rounding = (error * along + gamma(4) * terms) * (1.0 + gamma(8));
+            if !(gap.is_finite() && gap > bound + rounding) {
                 return Ok(false);
             }
         }

@@ -8910,7 +8910,8 @@ fn a_torus_cut_a_hair_inside_its_seams_tangency_keeps_its_half() {
 /// 1e-3 of it, so the ring is proved by its two faces, the two circles and its middle instead.
 ///
 /// The same plane 1.2e-5 below the top is within the intersection tolerance (2e-5) of the torus
-/// all over the ring, which no boolean can place: the torus is left whole, as before.
+/// all over the ring, which no boolean can place: the torus is left whole, as before, its one
+/// face and all of its volume (the ring there would be 1.32151, by the same formula).
 #[test]
 #[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
 fn a_plane_a_hair_below_a_large_toruss_top_cuts_its_ring() {
@@ -8973,7 +8974,9 @@ fn a_plane_a_hair_below_a_large_toruss_top_cuts_its_ring() {
     let thin = r - 1.2e-5;
     assert!(cut([0.0; 3], false, thin, BooleanOp::Intersect).is_none());
     let left = cut([0.0; 3], false, thin, BooleanOp::Subtract).unwrap();
-    assert!((volume(&left) - whole).abs() <= 1e-9 * whole);
+    // (the ring there is 1.32, so losing it would show)
+    assert!((volume(&left) - whole).abs() <= 0.1);
+    assert_eq!(left.counts().unwrap()[0], 1);
 }
 
 /// The blind coaxial cut in issue #29913 leaves one connected solid. Its two cylinder walls,
