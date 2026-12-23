@@ -123,6 +123,7 @@ fn schemas_and_the_key_check_agree() {
             "origin",
             "overwrite",
             "path",
+            "pmi",
             "read_only",
             "reader",
             "representation",

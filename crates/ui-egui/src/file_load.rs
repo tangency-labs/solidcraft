@@ -984,6 +984,9 @@ pub(crate) fn preferred_options(app: &SolveApp, path: &str) -> serde_json::Map<S
     let cadmpeg_reads = step || solidcraft_engine::io::is_iges_path(path) || solidcraft_engine::io::is_native_cad_path(path);
     if cadmpeg_reads && app.preferences.cadmpeg_import {
         out.insert("reader".into(), json!("cadmpeg"));
+    } else if step && crate::toolbar::STEP_PMI_BY_DEFAULT {
+        // Only SolidCraft's own reader reads it.
+        out.insert("pmi".into(), json!(true));
     }
     out
 }
@@ -1085,7 +1088,11 @@ pub fn begin_request(app: &mut SolveApp, mut request: Request) -> Result<(), Str
                 r
             }
             Kind::Open => {
-                let r = app.open_path_with(&request.path, &request.options);
+                let r = if let Some(name) = request.linked_name.take() {
+                    app.open_linked_path_with(&request.path, &request.options, name)
+                } else {
+                    app.open_path_with(&request.path, &request.options)
+                };
                 // Opened in place of the blank tab it made, with no switch to it.
                 crate::edit_in_place::attach(app);
                 r.map(|()| Value::Null)
@@ -2535,7 +2542,7 @@ pub(crate) fn run_after_rebuild(app: &mut SolveApp) {
 /// A design just opened from a link is a clean copy under the link's name: its saved state is
 /// the loaded state, so the tab shows no unsaved mark and the autosave (kept only while the
 /// design is dirty) records nothing until the first edit (#17519).
-fn adopt_linked_design(session: &mut solidcraft_engine::Session, name: String) {
+pub(crate) fn adopt_linked_design(session: &mut solidcraft_engine::Session, name: String) {
     session.path = None;
     session.doc_mut().name = name;
     session.mark_saved();
@@ -2799,11 +2806,11 @@ fn again(app: &mut SolveApp, mut running: Running) {
     app.file_load.queued.push_front(request);
 }
 
-/// The `note` of a `doc.open` the Assistant sent while Follow tabs opened by the Assistant is off:
-/// the design opened behind the one shown, and the turn goes on with it there.
+/// The `note` of a `doc.open` or `file.import` the Assistant sent while Follow tabs opened by the
+/// Assistant is off: the design opened behind the one shown, and the turn goes on with it there.
 const OPENED_IN_BACKGROUND: &str = "Opened behind the shown design: Follow tabs opened by the Assistant is off, so the window \
      keeps showing the design the person is on. Your next commands act on this design in its background tab, where commands \
-     that need it on screen (component.insert_design, inserting a file, picking in the viewport, ui.screenshot) are \
+     that need it on screen (inserting a file, picking in the viewport, ui.screenshot) are \
      refused. Ask the person to show this tab, or to turn that setting on, before such a command.";
 
 /// Add `background: true` and its `note` to a `doc.open` reply whose design the Assistant's turn
@@ -3019,7 +3026,7 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                     if request.kind == Kind::ReloadCloud
                         && let Some(panel) = app.tree.cloud_panel.as_mut()
                     {
-                        panel.depth = app.session.undo.len();
+                        panel.start = crate::undo_merge::GestureStart::of(&app.session.undo);
                     }
                     if request.kind == Kind::ChangeConfiguration {
                         if let Ok(result) = &r {
@@ -3189,6 +3196,7 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                                 crate::print_face_ui::say_left_out(app, text, true);
                             }
                         }
+                        crate::toolbar::say_pmi_read(app, &made.result, true);
                         if !request.insert() {
                             app.say_newer_file();
                             app.say_plugin_data();

@@ -86,12 +86,7 @@ pub(super) struct Send<'a> {
 }
 
 fn format_name(f: Format) -> &'static str {
-    match f {
-        Format::StlBinary | Format::StlAscii => "stl",
-        Format::ThreeMfTagged => "3mf-tagged",
-        Format::Step => "step",
-        _ => "3mf",
-    }
+    if f == Format::THREE_MF_TAGGED { "3mf-tagged" } else { f.extension() }
 }
 
 /// Send the bodies to the target named by `r.spec`.
@@ -186,7 +181,7 @@ fn export_for(s: &Session, r: &Send<'_>) -> Result<Exported> {
         let bytes = super::design_copy_bytes(s, r.cmd, &at.to_string_lossy())?;
         return Ok(Exported { bytes, ext: "sc", fell_back: false, bodies: Vec::new(), laid: Default::default() });
     }
-    if r.format == Format::Step {
+    if r.format == Format::STEP {
         let mut bodies = r.bodies.clone();
         if bodies.is_empty() {
             bodies = s.selected_items()?.into_iter().filter_map(|x| if let crate::Sel::Body { name } = x { Some(name) } else { None }).collect();
@@ -199,7 +194,7 @@ fn export_for(s: &Session, r: &Send<'_>) -> Result<Exported> {
             &doc,
             &bodies,
             &[],
-            Format::Step,
+            Format::STEP,
             &s.doc.name,
             &s.doc.metadata,
             solidcraft_io::MeshQuality::Standard,
@@ -406,7 +401,7 @@ mod tests {
             spec: "x",
             bodies: Vec::new(),
             parts: Vec::new(),
-            format: Format::ThreeMf,
+            format: Format::THREE_MF,
             quality: Default::default(),
             dest: Dest::Folder,
             name: None,
@@ -447,7 +442,7 @@ mod tests {
         let out = write_in_folder(&mut s, &design_send(copy(true))).unwrap();
         assert_eq!(file(&out), "_Aux.sc", "{out}");
         let mut mesh = design_send(copy(true));
-        (mesh.design, mesh.format, mesh.bodies) = (false, Format::StlBinary, vec!["nul".into()]);
+        (mesh.design, mesh.format, mesh.bodies) = (false, Format::STL_BINARY, vec!["nul".into()]);
         let out = write_in_folder(&mut s, &mesh).unwrap();
         assert_eq!(file(&out), "_nul.stl", "{out}");
         // A numbered copy is no device and keeps the name it always had.
