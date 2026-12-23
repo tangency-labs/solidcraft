@@ -3,8 +3,9 @@
 //! prefiltered for image-based lighting (split-sum): a specular map whose mip `k` is the studio
 //! seen through a GGX lobe of perceptual roughness `k / (SPECULAR_LEVELS - 1)`, and a small diffuse
 //! irradiance map (cosine-weighted), plus the GGX environment-BRDF table (`dfg`) the shader weights
-//! them with. A face looking up gets about unit light, upright faces a quarter to a half of it, and
-//! a metal reflects bright panels against dark walls, so a part reads by its shading (#19994).
+//! them with. A face looking up gets about unit light and upright faces a quarter to a half of it, so
+//! a part reads by its shading (#19994). Reflections see the same panels before a light that is
+//! brightest at the horizon, not the dark walls, so a flat metal face is not near-black (#21976).
 //!
 //! Both maps are equirectangular in the shader's frame, the view's (x right, y up, z toward the
 //! eye): a direction `(x, y, z)` sits at `u = 0.5 + atan2(x, -z) / 2π`, `v = acos(y) / π`.
@@ -208,48 +209,67 @@ fn studio_radiance(d: [f32; 3]) -> f32 {
     l
 }
 
-/// The studio as an equirectangular map in the view's frame, each texel the mean of 2 × 2 samples.
-fn studio() -> Equirect {
+/// What a reflection sees behind the panels: this much light at the horizon, falling off with the
+/// square of the way to straight up and straight down. A metal has no diffuse light, so a flat
+/// upright face in the iso view, which mirrors one patch of the floor about 35° down, is drawn in
+/// that patch's light alone (#21976).
+const REFLECTED_HORIZON: f32 = 1.0;
+const REFLECTED_ZENITH: f32 = 0.12;
+const REFLECTED_NADIR: f32 = 0.3;
+
+/// The radiance a reflection shows along the unit direction `d`: the studio's panels with its even
+/// walls and floor replaced by the horizon light.
+fn reflected_radiance(d: [f32; 3]) -> f32 {
+    let (even, end) = if d[1] < 0.0 { (STUDIO_FLOOR, REFLECTED_NADIR) } else { (STUDIO_WALL, REFLECTED_ZENITH) };
+    let near = (1.0 - d[1].abs()).clamp(0.0, 1.0);
+    studio_radiance(d) - even + end + (REFLECTED_HORIZON - end) * near * near
+}
+
+/// `radiance` as an equirectangular map in the view's frame, each texel the mean of 2 × 2 samples.
+fn drawn(radiance: fn([f32; 3]) -> f32) -> Equirect {
     let fine = 2 * STUDIO_WIDTH;
     let mut rgb = Vec::with_capacity(STUDIO_WIDTH * STUDIO_WIDTH / 2);
     for y in 0..STUDIO_WIDTH / 2 {
         for x in 0..STUDIO_WIDTH {
-            let l = [(0, 0), (1, 0), (0, 1), (1, 1)].iter().map(|(i, j)| studio_radiance(direction(2 * x + i, 2 * y + j, fine))).sum::<f32>() / 4.0;
+            let l = [(0, 0), (1, 0), (0, 1), (1, 1)].iter().map(|(i, j)| radiance(direction(2 * x + i, 2 * y + j, fine))).sum::<f32>() / 4.0;
             rgb.push([l; 3]);
         }
     }
     Equirect { width: STUDIO_WIDTH, rgb }
 }
 
-/// The specular mips (`SPECULAR_LEVELS`, mip 0 at `SPECULAR_WIDTH`) and the irradiance map of
-/// `studio`.
-pub(crate) fn prefilter(studio: Equirect) -> (Vec<Equirect>, Equirect) {
-    let mut pyramid = vec![studio];
+/// `source` and its halvings down to the irradiance map's width.
+fn pyramid(source: Equirect) -> Vec<Equirect> {
+    let mut pyramid = vec![source];
     while pyramid.last().is_some_and(|e| e.width > IRRADIANCE_WIDTH) {
         if let Some(next) = pyramid.last().map(Equirect::halved) {
             pyramid.push(next);
         }
     }
-    // The source a level reads: twice its width where there is one, so a lobe narrower than
-    // a texel of the level still averages several.
-    let source = |width: usize| {
-        pyramid
-            .iter()
-            .rev()
-            .find(|e| e.width >= 2 * width)
-            .or(pyramid.first())
-            .cloned()
-            .unwrap_or_else(|| Equirect { width: 4, rgb: vec![[0.0; 3]; 8] })
-    };
-    let mut levels = Vec::new();
-    for k in 0..SPECULAR_LEVELS {
-        let width = (SPECULAR_WIDTH >> k).max(4);
-        let level =
-            if k == 0 { resampled(&source(width), width) } else { prefiltered(&source(width), k as f32 / (SPECULAR_LEVELS - 1) as f32, width) };
-        levels.push(level);
-    }
-    let diffuse = irradiance(&source(IRRADIANCE_WIDTH / 2), IRRADIANCE_WIDTH);
-    (levels, diffuse)
+    pyramid
+}
+
+/// The map of `pyramid` that a level of `width` reads: twice its width where there is one, so a
+/// lobe narrower than a texel of the level still averages several.
+fn source_for(pyramid: &[Equirect], width: usize) -> Equirect {
+    pyramid.iter().rev().find(|e| e.width >= 2 * width).or(pyramid.first()).cloned().unwrap_or_else(|| Equirect { width: 4, rgb: vec![[0.0; 3]; 8] })
+}
+
+/// The specular mips of `reflected` (`SPECULAR_LEVELS`, mip 0 at `SPECULAR_WIDTH`).
+fn specular(reflected: Equirect) -> Vec<Equirect> {
+    let pyramid = pyramid(reflected);
+    (0..SPECULAR_LEVELS)
+        .map(|k| {
+            let width = (SPECULAR_WIDTH >> k).max(4);
+            let source = source_for(&pyramid, width);
+            if k == 0 { resampled(&source, width) } else { prefiltered(&source, k as f32 / (SPECULAR_LEVELS - 1) as f32, width) }
+        })
+        .collect()
+}
+
+/// The irradiance map of `studio`.
+fn diffuse(studio: Equirect) -> Equirect {
+    irradiance(&source_for(&pyramid(studio), IRRADIANCE_WIDTH / 2), IRRADIANCE_WIDTH)
 }
 
 /// The split-sum environment BRDF at (`nv`, perceptual `roughness`): the scale A and bias B on
@@ -315,8 +335,7 @@ pub(crate) struct Tables {
 /// Draw and prefilter the studio and build the environment-BRDF table: about 0.23 s of CPU (M-series,
 /// release), so the renderer builds them beside its pipelines ([`Environment::set`]).
 pub(crate) fn tables() -> Tables {
-    let (levels, diffuse) = prefilter(studio());
-    Tables { levels, diffuse, dfg: dfg() }
+    Tables { levels: specular(drawn(reflected_radiance)), diffuse: diffuse(drawn(studio_radiance)), dfg: dfg() }
 }
 
 /// The prefiltered studio and the environment-BRDF table on the GPU, with the sampler that
@@ -475,7 +494,8 @@ mod tests {
 
     #[test]
     fn a_furnace_comes_back_white_at_every_mip_and_in_the_irradiance() {
-        let (levels, diffuse) = prefilter(Equirect { width: 64, rgb: vec![[1.0; 3]; 64 * 32] });
+        let white = Equirect { width: 64, rgb: vec![[1.0; 3]; 64 * 32] };
+        let (levels, diffuse) = (specular(white.clone()), diffuse(white));
         assert_eq!(levels.len(), SPECULAR_LEVELS as usize);
         for (k, e) in levels.iter().chain([&diffuse]).enumerate() {
             for p in &e.rgb {
@@ -489,7 +509,7 @@ mod tests {
         // A face looking up gets about unit light, so PBR Neutral shows it in its assigned colour;
         // upright faces the eye can see get a third to a half of that, the bottom less (#19994: the
         // old room lit every side alike, 0.92 to 0.98, and parts looked flat and self-lit).
-        let (_, diffuse) = prefilter(studio());
+        let diffuse = diffuse(drawn(studio_radiance));
         let at = |d: [f32; 3]| diffuse.sample(normalized(d))[0];
         let up = at([0.0, 1.0, 0.0]);
         let sides = [[0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [-1.0, 0.0, 0.0]].map(at);
@@ -501,11 +521,11 @@ mod tests {
     }
 
     #[test]
-    fn a_mirror_sees_bright_panels_on_dark_walls() {
+    fn a_mirror_sees_bright_panels_against_a_darker_room() {
         // Metals look like metal when what they reflect has contrast: panels many times the walls.
         // An upright mirror in the iso view looks about 35° below the horizon, at the floor, which
         // stays above black so its edges still read.
-        let (levels, _) = prefilter(studio());
+        let levels = specular(drawn(reflected_radiance));
         let mirror = &levels[0].rgb;
         let (lo, hi) = mirror.iter().fold((f32::MAX, 0.0f32), |(lo, hi), p| (lo.min(p[0]), hi.max(p[0])));
         let e = (-35f32).to_radians();
@@ -515,6 +535,31 @@ mod tests {
         eprintln!("mirror from {lo} to {hi}; at -35° {seen}; a flat top reflects {top}");
         assert!(hi > 20.0 * lo, "{lo} {hi}");
         assert!(seen > 0.05, "{seen}");
+    }
+
+    #[test]
+    fn an_upright_metal_face_in_the_iso_view_is_not_near_black() {
+        // #21976: metallic 1, roughness 0.4, on a box in the iso view. A side face looks 45° off the
+        // eye and level, and the eye is 35.26° up, so it mirrors the direction 35.26° down. A metal
+        // shows its colour times the light it reflects, and the studio's floor alone gave 0.3 there.
+        // Without panels the horizon light at that angle is 0.3 + 0.7 (1 - sin 35.26°)² = 0.425, and
+        // a rough lobe takes in some of the brighter horizon. The panels only add light.
+        let levels = specular(drawn(reflected_radiance));
+        let at = |d: [f32; 3], rough: f32| levels[(rough * (SPECULAR_LEVELS - 1) as f32).round() as usize].sample(normalized(d))[0];
+        // With v the eye's direction and n the face's, the mirrored direction is 2 (n·v) n - v.
+        let pitch = (1.0f32 / 3.0f32.sqrt()).asin();
+        for side in [-45f32, 45.0] {
+            let v = [0.0, pitch.sin(), pitch.cos()];
+            let n = [side.to_radians().sin(), 0.0, side.to_radians().cos()];
+            let nv = dot(n, v);
+            let d = [2.0 * nv * n[0] - v[0], 2.0 * nv * n[1] - v[1], 2.0 * nv * n[2] - v[2]];
+            assert!((d[1] + pitch.sin()).abs() < 1e-6, "{d:?}");
+            for rough in [0.0, 0.4] {
+                let seen = at(d, rough);
+                eprintln!("side {side} at roughness {rough}: {seen}");
+                assert!(seen > 0.4, "side {side} at roughness {rough}: {seen}");
+            }
+        }
     }
 
     #[test]
@@ -546,7 +591,7 @@ mod tests {
 
     #[test]
     fn the_studio_prefilters_to_finite_levels() {
-        let (levels, diffuse) = prefilter(studio());
+        let Tables { levels, diffuse, .. } = tables();
         assert_eq!(levels.first().map(|l| l.width), Some(SPECULAR_WIDTH));
         assert!(levels.iter().chain([&diffuse]).all(|l| l.rgb.iter().flatten().all(|c| c.is_finite() && *c >= 0.0)));
     }
