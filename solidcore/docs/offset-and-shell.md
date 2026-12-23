@@ -591,6 +591,27 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   that has the input's face one wall behind it and none with it one wall ahead (a point solve
   along the normal). If all or none are cavity, every region is kept. This is a local test, not
   S4's winding number.
+- **A wall whose loop crosses itself** (`offset_executive/crossing_loops.rs`,
+  `resolve_crossing_loops`) is rebuilt before the merge, which does not cut a loop against
+  itself. Where a blind hole breaks into a through hole, the inset of the blind floor can lie
+  below the cavity's floor. The notch it leaves in the through hole's inset then reaches below
+  that inset's foot, and the loop crosses itself there. The loop is cut at its crossings, and the
+  regions that wind the right way are kept. The seam of a closed wall bounds that wall on both
+  sides, so the wall of an inset is rebuilt with its seam
+  (`a_plate_whose_blind_hole_breaks_into_a_through_hole_is_hollowed_whole`,
+  `solidcore-ops/src/offset/tests.rs`). A face of several loops that cross, or one with an
+  inverted edge, is refused if it has a seam. After such a rebuild the merged offset is searched
+  for two edges in one place (`merge::leaves_doubled_edge`). They mean that the merge left the
+  cavity open, and the offset is refused. The regions kept are then tried against points that
+  every correct shell hollows (`cavity::solid_where_hollow`). A point inside a wall is stepped
+  the wall and a margin into the body along the wall's normal. It is kept where every wall is
+  farther than the wall and a margin from it, and no two walls have their nearest points to it
+  in one place, as they have in the mitre at a concave edge; the distances are solved on the
+  exact trimmed faces. The material of a correct shell lies within the wall of a wall or in such
+  a mitre, so a kept point lies in every correct cavity. If one lies in the body and outside the
+  regions kept, a pocket of the cavity was lost, and the offset is refused. The margin is ten
+  times the largest tolerance at stake (the offsets' approximation tolerance, and the body's and
+  the offset's tolerances). A lost pocket that no point reaches still passes.
 - **The loop gaps** (`offset_executive/step_gaps.rs`, `close_loop_gaps`): where an input vertex's
   faces' offsets do not meet in one point, a face's loop has a gap between its two edges at the
   vertex. Where the gap's end lies on the other edge, that edge is trimmed to it and the vertex
@@ -607,6 +628,11 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   thickened sheet's rim the segments are closed through the corner, where the two side walls end on
   the straight lines to their offset edges' ends. A face's segments are oriented by the input's face use, so
   faces whose surfaces face opposite ways chain into one polygon.
+  In a local operation a flat face at most the tolerance wide, to rounding, closes to nothing here
+  (`closes_to_nothing`): its short sides are squeezed out and the face is deleted. Where its two long
+  sides are straight and do not coincide, the faces next to it are made to meet on its middle line
+  (`centre_closed_strip`), so each lies at most half the width off the ridge they share. A strip
+  with a curved side is deleted without that.
 
 Without `extend_convex_edges` the rounded offset closes convex edges with cylinders and vertices
 with spheres (`edgeuse_offset`, `vertex_offset`, `offset_geometry_creation.rs`).
@@ -680,7 +706,9 @@ to. The meeting leaves the face almost along it there, so its ends are held to t
 within the body's tolerance, not the offset's approximation tolerance; and where one wall's seam
 crosses the meeting inside the other wall, the cut in that wall runs to a vertex made at the
 joint and on from it. Walls tangent to each other through the vertex (a cylinder touching a block's side along a
-line) keep the one vertex: their offsets meet in one point.
+line) keep the one vertex: their offsets meet in one point. Parallel walls that stop just short of
+each other meet the moved face in no point; where their axes differ by a rounding, the reach
+proves that within a ball that must hold the extended face (`reach::corner_missed_near`).
 
 **A wall moved through a side.** A bore's wall moved sideways until it breaks through a side of
 the block leaves a slot. On the top and on the bottom the moved rim crosses the side's edge twice,
@@ -993,6 +1021,17 @@ than the one asked for. From the wall at which N1's and N2's insets no longer me
 (5/8 in the example) the near side's inset is refused: its faces part along E, which is the
 arrangement's job (§5.1).
 
+**Holes in line whose offsets overlap.** Two slots of one width in line grow by the wall
+w until, the bridge between them thinner than 2w, they overlap with their sides on one line: on
+the face they open through, the two holes' loops run along one another the same way. The face is
+bounded by the holes' union, whose boundary holds the shared stretch once: one hole's copy is
+kept, the other's goes with the two ends inside one another (`SharedRuns::join`,
+`offset_executive/crossing_loops.rs`), and the merge unites the walls behind them, which lie on
+one surface. The bridge is solid. Only a merged offset does this; holes that run along one
+another in opposite directions (a bridge of exactly 2w), or along the face's outer loop, are
+refused (`WallContact::RunAlong`)
+(`slotted_half_cylinder_shell_merges_overlapping_bridges`, `solidcore-ops/src/offset/tests.rs`).
+
 **An open face split into pieces of one surface** (`offset_executive/open_splits.rs`). A wall's
 offset that runs straight on into an open face is mated to the one open face beside it (§5.2). A
 dome split into a band and a cap below the crossing did not hold it, and one split upright into
@@ -1159,9 +1198,12 @@ local operation.
   own distance (§5.2) hide the touch, so the second builds, and the first with "Certify geometry"
   off. But then a Form Quadball is refused at 1.0 to 1.5, and with "Certify geometry" off a Form Box
   of 3 x 3 x 3 faces at 2.1 comes out with a wrong volume.
-- A symmetric thicken of an open sheet offsets an offset, which has no certified net
-  (`certified_offset_net`). The app's export fits it densely instead, which on spline patches of
-  20 and more knots a side takes many minutes.
+- A symmetric thicken of an open sheet leaves the skin behind on implicit offsets, as a sheet
+  offset does. The app's export writes the certified net of such a face (`certified_offset_net`),
+  except one with a `C0` knot not proved smooth, which a later offset can refuse as a crease:
+  that face is fitted densely, which on spline patches of 20 and more knots a side takes many
+  minutes. Only where the fit ends above the tolerance is that net written, and a later offset of
+  the face can then be refused.
 
 ## 10. If you're stuck
 

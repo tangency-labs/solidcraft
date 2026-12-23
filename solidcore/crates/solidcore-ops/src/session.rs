@@ -48,7 +48,9 @@ use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use solidcore::blend::fillet_section::definition::StationMemo;
-use solidcore::kernel::{CancelToken, ContactReadings, Kernel, KernelOptions, UpstreamFixes};
+use solidcore::kernel::{
+    CancelToken, ContactReading, ContactReadings, Kernel, KernelOptions, NodeEnds, UpstreamFixes,
+};
 use solidcore::topology::brep::p3::{brep_copy, brep_copy_mapped};
 use solidcore::topology::proto_topology::p1::CopyBrepMap;
 use solidcore::topology::BrepEdit;
@@ -253,21 +255,59 @@ fn reading_contacts<R>(readings: ContactReadings, f: impl FnOnce() -> R) -> R {
 /// ([`solidcore::kernel::ContactReading`], tangency-labs/solidcraft#36480). Near the tolerance
 /// the two cannot always be told apart, so where the first answer does not stand (`stands`) and
 /// some contact was in doubt, the operation runs again with every such contact read the other
-/// way. The first answer that stands is returned, and the first of all where none does, with
-/// its failure's words and code for [`take_failure_detail`] and [`take_failure_code`].
+/// way. A coil's wall that only touches a cylinder is first given the exact helix they meet along
+/// ([`ContactReading::Exact`], tangency-labs/solidcraft#36481); where that answer does not stand,
+/// the operation runs again as if that had not been given, and what it answers then is settled as
+/// above. The first answer that stands is returned, and the first of all (not the exact helix's)
+/// where none does, with its failure's words and code for [`take_failure_detail`] and
+/// [`take_failure_code`].
 ///
 /// `stands` is asked of an answer only where a contact was in doubt. It is to be `true` for
 /// stopped work, which is then passed on and not tried again.
 pub fn settling_contacts<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T) -> bool) -> T {
+    let mut readings = ContactReadings::by(ContactReading::Exact);
+    let mut first = reading_contacts(readings.clone(), &mut attempt);
+    if readings.gave_exact() {
+        if stands(&first) {
+            return first;
+        }
+        // (its failure's words and code are not the next answer's)
+        let _ = (take_failure_detail(), take_failure_code());
+        readings = ContactReadings::default();
+        first = reading_contacts(readings.clone(), &mut attempt);
+    }
+    let others = readings.others().map(ContactReadings::by).collect();
+    settling(first, others, attempt, stands)
+}
+
+/// Runs `attempt`, and once more where its answer does not stand (`stands`) and an intersection
+/// drew the end of a curve straight at a point where two surfaces touch, though that turned it
+/// away from the curve it runs on into there: then with such ends as traced
+/// ([`solidcore::kernel::NodeEnds`], tangency-labs/solidcraft#36869). Which answer is returned,
+/// and what `stands` is to be, are as for [`settling_contacts`].
+pub fn settling_node_ends<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T) -> bool) -> T {
     let readings = ContactReadings::default();
     let first = reading_contacts(readings.clone(), &mut attempt);
-    let mut others = readings.others().peekable();
-    if others.peek().is_none() || stands(&first) {
+    let paired = readings
+        .turned_a_pair()
+        .then(|| ContactReadings::drawing(NodeEnds::Paired));
+    settling(first, paired.into_iter().collect(), attempt, stands)
+}
+
+/// `first`, or where it does not stand the first answer of `attempt` by the readings `others`
+/// that does ([`settling_contacts`]).
+fn settling<T>(
+    first: T,
+    others: Vec<ContactReadings>,
+    mut attempt: impl FnMut() -> T,
+    stands: impl Fn(&T) -> bool,
+) -> T {
+    if others.is_empty() || stands(&first) {
         return first;
     }
     let (words, code) = (take_failure_detail(), take_failure_code());
     for other in others {
-        let answer = reading_contacts(ContactReadings::by(other), &mut attempt);
+        let answer = reading_contacts(other, &mut attempt);
         if stands(&answer) {
             return answer;
         }
@@ -287,7 +327,7 @@ pub fn fixes() -> Vec<&'static str> {
         .collect()
 }
 
-fn current_fixes() -> UpstreamFixes {
+pub(crate) fn current_fixes() -> UpstreamFixes {
     if let Some(fixes) = THREAD_FIXES.with(Cell::get) {
         return fixes;
     }
@@ -376,6 +416,7 @@ where
     let force_serial = PROFILES.with(|p| p.borrow().is_some());
     #[cfg(not(feature = "profile"))]
     let force_serial = false;
+    let force_serial = force_serial || crate::fuel::is_counting();
     // a panic in `work` is the item's Error::Internal here as on the workers
     let guarded = |item: T| {
         catch_unwind(AssertUnwindSafe(|| work(item))).unwrap_or_else(|p| {
@@ -1052,6 +1093,56 @@ fn run_with<T: Answer>(
     before: bool,
     f: impl FnOnce(&mut Kernel) -> solidcore::Result<T>,
 ) -> Result<T> {
+    let mut work = Once {
+        f: Some(f),
+        answer: None,
+    };
+    run_work(call, inputs, before, &mut work)?;
+    work.answer
+        .ok_or_else(|| Error::Internal(format!("{call}: no answer")))
+}
+
+/// A call's own work, as [`run_work`] sees it: without the types of its closure and its answer,
+/// so that the session's part of a call is compiled once and not again for every operation.
+trait Work {
+    /// Runs the work and holds its answer.
+    fn run(&mut self, k: &mut Kernel) -> solidcore::Result<()>;
+    /// The refusal the held answer carries, if it is one ([`Answer::refusal`]).
+    fn refusal(&self) -> Option<Error>;
+    /// Drops the held answer.
+    fn discard(&mut self);
+}
+
+/// The [`Work`] of a closure, which runs once.
+struct Once<T, F> {
+    f: Option<F>,
+    answer: Option<T>,
+}
+
+impl<T: Answer, F: FnOnce(&mut Kernel) -> solidcore::Result<T>> Work for Once<T, F> {
+    fn run(&mut self, k: &mut Kernel) -> solidcore::Result<()> {
+        if let Some(f) = self.f.take() {
+            self.answer = Some(f(k)?);
+        }
+        Ok(())
+    }
+
+    fn refusal(&self) -> Option<Error> {
+        self.answer.as_ref().and_then(Answer::refusal)
+    }
+
+    fn discard(&mut self) {
+        self.answer = None;
+    }
+}
+
+/// [`run_with`] for work of any type. On `Ok`, `work` holds the answer.
+fn run_work(
+    call: &'static str,
+    inputs: Inputs<'_>,
+    before: bool,
+    work: &mut dyn Work,
+) -> Result<()> {
     /// The call ends on this thread, by its return or a panic.
     struct Depth;
     impl Drop for Depth {
@@ -1072,7 +1163,11 @@ fn run_with<T: Answer>(
     // its own change no result, only the work, so what they hold, which depends on the calls that
     // ran on it before (other threads' among them), would change the count. The memos kernels
     // share it shares as every call does: the application's, or this thread's.
-    let counted = token.as_ref().is_some_and(|c| c.polls().is_some());
+    let counting_fuel = crate::fuel::is_counting();
+    let fuel_limit = crate::fuel::limit(call);
+    let counted = counting_fuel
+        || fuel_limit.is_some()
+        || token.as_ref().is_some_and(|c| c.polls().is_some());
     let mut k = if counted { fresh() } else { take() };
     if let Some(memos) = thread_memos() {
         k.share_memos(&memos);
@@ -1084,7 +1179,11 @@ fn run_with<T: Answer>(
     k.set_contact_readings(CONTACTS.with(|c| c.borrow().clone()));
     // The call's fuel: a tank the kernel's checks spend, joined with the application's token
     // so that either stops it. Counting changes nothing the kernel computes.
-    let tank = crate::fuel::limit(call).map(CancelToken::with_fuel);
+    let tank = match fuel_limit {
+        Some(limit) => Some(CancelToken::with_fuel(limit)),
+        None if counting_fuel => Some(CancelToken::after_polls(u64::MAX)),
+        None => None,
+    };
     k.cancel = match (&tank, &token) {
         (Some(t), Some(c)) => Some(t.either(c)),
         (Some(t), None) => Some(t.clone()),
@@ -1118,7 +1217,7 @@ fn run_with<T: Answer>(
     let caught = catch_unwind(AssertUnwindSafe(|| {
         #[cfg(feature = "profile")]
         let _scope = profiling.then(|| k.profiler.scope(call));
-        f(&mut k)
+        work.run(&mut k)
     }));
     // (its scope closed with the closure, a panic's unwinding included)
     #[cfg(feature = "profile")]
@@ -1141,6 +1240,11 @@ fn run_with<T: Answer>(
     let empty = EMPTY
         .with(Cell::take)
         .map_or_else(|| tank.as_ref().and_then(CancelToken::out_of_fuel), |e| e.0);
+    if counting_fuel {
+        if let Some(spent) = tank.as_ref().and_then(CancelToken::polls) {
+            crate::fuel::add_spent(spent);
+        }
+    }
     TANK.with(|t| t.replace(None));
     let noted = NOTED.with(Cell::take);
     let words = WORDS.with(std::cell::RefCell::take);
@@ -1157,6 +1261,8 @@ fn run_with<T: Answer>(
                 Err(e) if e.is_out_of_fuel() => e.operation(),
                 _ => "OutOfFuel",
             };
+            // it may hold a body the report reads
+            work.discard();
             let e = Error::OutOfFuel {
                 op: call,
                 spent,
@@ -1171,7 +1277,7 @@ fn run_with<T: Answer>(
             });
             (Err(e), false)
         }
-        Ok(Ok(v)) => (Ok(v), true),
+        Ok(Ok(())) => (Ok(()), true),
         Ok(Err(e)) => {
             DETAIL.with(|d| d.replace(Some(e.to_string())));
             kernel_code = Some(e.failure_code(call));
@@ -1191,7 +1297,7 @@ fn run_with<T: Answer>(
     // A cancellation is the application's own: no failure to report.
     let failed = match &r {
         Err(Error::Cancelled) => None,
-        Ok(v) => v.refusal(),
+        Ok(()) => work.refusal(),
         Err(e) => Some(e.clone()),
     };
     // a bare status the call typed from a kernel error itself: the kernel's words it kept, as a
@@ -1457,12 +1563,18 @@ pub(crate) fn with_body_rays<T: Answer>(
 /// call not cancelled part way and not out of fuel (such a call returns no result
 /// ([`run_with`]): its edit goes too).
 fn kept<T: Answer>(r: &solidcore::Result<T>) -> bool {
+    let finished = finished();
+    r.as_ref().is_ok_and(|v| v.refusal().is_none()) && finished
+}
+
+/// Whether the running call is neither cancelled nor out of fuel, noted for its end ([`run_work`]).
+fn finished() -> bool {
     let stopped = crate::cancel::is_cancelled();
     STOPPED.with(|d| d.set(Some(stopped)));
     // out of fuel part way: no result either, so the edit goes
     let empty = TANK.with(|t| t.borrow().as_ref().and_then(CancelToken::out_of_fuel));
     EMPTY.with(|d| d.set(Some(Empty(empty))));
-    r.as_ref().is_ok_and(|v| v.refusal().is_none()) && !stopped && empty.is_none()
+    !stopped && empty.is_none()
 }
 
 /// Runs a measure with a read-only form on the kernel, under one lock of `body`: `read`

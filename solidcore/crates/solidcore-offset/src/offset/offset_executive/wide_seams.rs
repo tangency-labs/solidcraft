@@ -175,7 +175,9 @@ pub(super) fn mate_wide_seams(
             }
         }
     }
-    Ok(())
+    // a stop that a surface's extension read as one side it could not extend left its seam as it
+    // was: it is passed on here, also after the last one (#34749 review)
+    kernel.check_cancelled("offset::offset_executive::wide_seams")
 }
 
 /// [`mate_wide_seams`] on one edge: its two faces, now holding their extensions, each with how
@@ -210,7 +212,7 @@ fn mate_seam(
         if let Some(&reach) = extended.get(&f).filter(|&&reach| reach >= margin) {
             return Ok((s, reach));
         }
-        // (#34749 probe) the boundary span's polynomial continued, smooth in the parameters
+        // the boundary span's polynomial continued, smooth in the parameters
         let grown = |distance: f64| {
             s.extended_sides_keeping_parameters(
                 k,

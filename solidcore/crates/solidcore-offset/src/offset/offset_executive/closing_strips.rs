@@ -1,0 +1,1185 @@
+//! Strips whose inset closes along a part of their length, split there on the private copy a
+//! cavity is made from (solidcraft#34749).
+//!
+//! Not upstream. A strip is a face of four edges, each shared with one other face, between two
+//! opposite ones (its rails) on two kept neighbours N1 and N2: the low upright band a loft's
+//! straight foot leaves under its curved wall. Its inset P' lies between the lines P' ∩ N1' and
+//! P' ∩ N2', and is as wide there as the strip less what the wall takes at its two rails. Where
+//! the wall above a 3 mm foot leans, that width changes along the foot, and a wall about as thick
+//! as the foot is high closes the inset along one part of the strip and leaves it open along the
+//! rest. The offset cannot tell the two apart in one face: the inset's loop crosses itself at the
+//! end of the open part, at a fraction of a degree, and the walls beside the closed part, which
+//! meet each other there, were trimmed to a face that does not exist.
+//!
+//! **What is done.** In each section across the strip the two corners P' ∩ N1' and P' ∩ N2' are
+//! worked out from the surfaces ([`Shape::width`]). The sections are square to the rail along it
+//! and lean onto the strip's two ends ([`End`]), so they run over its inset, no less and no more.
+//! The closed parts are where the width is at most the body's tolerance. The strip is split
+//! across at each end of such a part, on the private copy only, so each piece is closed along its
+//! whole length or open along it. A closed piece gets no offset face: its neighbours' offsets are
+//! mated across it, as across a plane strip that closes whole (`eliminated_strip`). The open
+//! pieces are offset as any face. A strip closed along its whole length is not split.
+//!
+//! The split lies in the section of its corner, on the strip's own surface: it only says which
+//! neighbours meet across the piece. At the corner where the open part ends the three insets
+//! cross at a fraction
+//! of a degree, so the point is worked out from all three here ([`Splits::corners`]) and every
+//! edge there ends at it. A part so short, or so narrow, that the neighbours' insets run on past
+//! it meet within the tolerance of the strip's has no face of its own and counts as closed
+//! ([`Shape::is_thin`]). The body the cavity is taken from keeps its strip in one piece.
+//!
+//! **When.** Only for an inward shell refused without it (`shell_brep_simple_reporting`): what
+//! builds today is made as before.
+//!
+//! References: O. Aichholzer, F. Aurenhammer, D. Alberts, B. Gärtner, "A novel type of skeleton
+//! for polygons", J. UCS 1(12) (1995) 752–761 (the edge event; see `eliminated_strip`).
+//!
+//! Bounds: no recursion; [`SECTIONS`] sections a strip (its two ends where the strip and its
+//! neighbours are planes: the width then changes evenly along it), [`STEPS`] steps a corner,
+//! [`HALVINGS`] halvings an end. A closed part shorter than the space between two sections can
+//! be missed: such a shell is refused as before.
+
+use super::p2::select_offset_faceuse;
+use crate::curve::curve::Curve;
+use crate::error::{ignored, Result};
+use crate::geom::extent1d::Extent1d;
+use crate::geom::extent2d::Extent2d;
+use crate::heal::stitch::p1::make_vertex_split_edge;
+use crate::kernel::Kernel;
+use crate::math::{Point2, Point3, Vec3};
+use crate::nurbs::b_spline_surface::p1::SurfParamType;
+use crate::nurbs::b_spline_surface_n_lib::p2::{EvaluateFlags, OrientType};
+use crate::surface::surface::exact_pieces::trim_unsnapped;
+use crate::surface::surface::{Surface, SurfaceKind};
+use crate::topology::brep::p5::{make_edge_in_face_with_uv_curve, EdgeInFace};
+use crate::topology::edgeuse::{p1 as eu, p2 as eu2, p3 as eu3};
+use crate::topology::face::p2 as face2;
+use crate::topology::{edge, Brep, EdgeId, EdgeuseId, FaceId, VertexId};
+
+const OP: &str = "offset::offset_executive::closing_strips";
+
+/// The sections a strip's width is worked out in, evenly spaced along it.
+const SECTIONS: u32 = 64;
+/// The most steps the point at the wall's distance from two faces is worked out in.
+const STEPS: usize = 48;
+/// The halvings that find where between two sections a strip closes.
+const HALVINGS: usize = 40;
+/// The sections the part of a strip between its end and a closed run is looked at in.
+const THIN_SECTIONS: u32 = 8;
+/// The sine under which two faces are parallel in a section: the corner of their offsets then
+/// lies far from the strip, or nowhere.
+const PARALLEL: f64 = 1e-7;
+/// The part of the body's tolerance a corner may still move by when its steps have settled.
+const SETTLED: f64 = 1e-3;
+/// The cosine between a strip's rail and the normal of the face at its end under which the strip
+/// does not end on that face: it runs on into it.
+const ENDS: f64 = 0.1;
+/// How many times the body's tolerance long a part at a strip's end must be to be a piece of its
+/// own. A shorter one is no wider than the tolerance unless its rails part at once.
+const SHORTEST: f64 = 10.0;
+
+/// What the splits of a copy's closing strips leave to its offset.
+#[derive(Default)]
+pub(super) struct Splits {
+    /// Each piece closed along its whole length, and its rails: the edges its neighbours'
+    /// offsets are mated across.
+    pub(super) closed: Vec<(FaceId, [EdgeId; 2])>,
+    /// For the two ends of each split, the point inside at the wall's distance from the strip
+    /// and from both its neighbours: the one corner where the offsets of the three meet. They
+    /// cross there at a fraction of a degree, so a crossing found from two of them alone lies
+    /// up to hundredths of a millimetre along the edge from the other two's.
+    pub(super) corners: Vec<(VertexId, Point3)>,
+}
+
+/// A strip that may close: its face, its two rails, and the two edges at its ends.
+struct Strip {
+    face: FaceId,
+    rails: [Rail; 2],
+    ends: [Rail; 2],
+}
+
+/// An edge of a strip, and the face across it.
+#[derive(Clone, Copy)]
+struct Rail {
+    edge: EdgeId,
+    /// The edge's use on the strip, and its use on the face across it.
+    uses: [EdgeuseId; 2],
+    beside: FaceId,
+}
+
+/// The surface of a face of the copy, and the way the inset moves it along its own normal.
+struct Side {
+    surface: Surface,
+    domain: Extent2d,
+    inward: f64,
+}
+
+impl Side {
+    /// The point at `uv`, the surface's two directions there and its unit normal, turned the way
+    /// the inset moves it. `None` where the normal vanishes.
+    fn at(&self, k: &Kernel, uv: Point2) -> Result<Option<(Point3, [Vec3; 2], Vec3)>> {
+        let d = self
+            .surface
+            .evaluate(k, uv, 1, 1, EvaluateFlags::default())?;
+        let get = |i: usize, j: usize| d.get(i).and_then(|row| row.get(j)).copied();
+        let (Some(s), Some(su), Some(sv)) = (get(0, 0), get(1, 0), get(0, 1)) else {
+            return Ok(None);
+        };
+        Ok(su
+            .cross(sv)
+            .unitize()
+            .ok()
+            .map(|n| (s, [su, sv], n * self.inward)))
+    }
+
+    /// One step from the foot `uv` towards that of `p`, held in the surface's domain: past its
+    /// boundary the surface goes on along its tangent plane there, as an offset face is extended.
+    fn step(&self, uv: Point2, s: Point3, [su, sv]: [Vec3; 2], p: Point3) -> Point2 {
+        let r = p - s;
+        let (e, f, g) = (su.dot(su), su.dot(sv), sv.dot(sv));
+        let det = e * g - f * f;
+        if det.is_nan() || det <= 0.0 {
+            return uv;
+        }
+        let (a, b) = (r.dot(su), r.dot(sv));
+        self.domain.clamp_point(Point2::new(
+            uv.x + (a * g - b * f) / det,
+            uv.y + (b * e - a * f) / det,
+        ))
+    }
+}
+
+/// A section across a strip: the plane through `through` square to the unit `along`.
+#[derive(Clone, Copy)]
+struct Section {
+    through: Point3,
+    along: Vec3,
+}
+
+/// The point of `section` at `wall` inside both `sides`, by Newton's method on their signed
+/// distances (whose gradients are the normals at the feet) from the feet `from`. `None` where the
+/// sides are parallel in the section and do not run on into each other, or the steps do not
+/// settle.
+fn corner(
+    k: &Kernel,
+    sides: [&Side; 2],
+    from: [Point2; 2],
+    section: Section,
+    wall: f64,
+    tol: f64,
+) -> Result<Option<Point3>> {
+    let Section { through, along } = section;
+    let [side_a, side_b] = sides;
+    let [mut uv_a, mut uv_b] = from;
+    let mut last: Option<Point3> = None;
+    for _ in 0..STEPS {
+        let (Some((s_a, d_a, n_a)), Some((s_b, d_b, n_b))) =
+            (side_a.at(k, uv_a)?, side_b.at(k, uv_b)?)
+        else {
+            return Ok(None);
+        };
+        let det = n_a.dot(n_b.cross(along));
+        if det.is_nan() || det.abs() <= PARALLEL {
+            // faces that run on smoothly into each other here: the corner is the rail's offset
+            let (a, b) = (s_a + n_a * wall, s_b + n_b * wall);
+            return Ok((a.distance(b) <= tol).then_some((a + b) * 0.5));
+        }
+        let c_a = wall + n_a.dot(s_a - through);
+        let c_b = wall + n_b.dot(s_b - through);
+        let p = through + (n_b.cross(along) * c_a + along.cross(n_a) * c_b) / det;
+        if ![p.x, p.y, p.z].iter().all(|x| x.is_finite()) {
+            return Ok(None);
+        }
+        if last.is_some_and(|q| q.distance(p) <= tol * SETTLED) {
+            return Ok(Some(p));
+        }
+        last = Some(p);
+        uv_a = side_a.step(uv_a, s_a, d_a, p);
+        uv_b = side_b.step(uv_b, s_b, d_b, p);
+    }
+    Ok(None)
+}
+
+/// The strip of face `f` of the copy `b`: four edges of one loop, each shared with one other
+/// face, two opposite ones with two different faces that are not `open`, neither tangent to `f`.
+/// Both pairs can be such; each is a strip of its own to look at. Empty for any other face.
+fn strips(
+    k: &Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    open: &[FaceId],
+    tan_tol: f64,
+) -> Result<Vec<Strip>> {
+    let mut found = Vec::new();
+    if open.contains(&f) {
+        return Ok(found);
+    }
+    let Some(fu) = face2::outer_faceuse(b, f)? else {
+        return Ok(found);
+    };
+    let [lu] = b.faceuse(fu)?.loopuses.clone()[..] else {
+        return Ok(found);
+    };
+    let uses = eu::loopuse_edgeuses(b, lu)?;
+    let mut rails = Vec::new();
+    for &u in &uses {
+        let Some(e) = eu::edge(b, u)? else {
+            return Ok(found);
+        };
+        let faces = edge::faces(b, e, None)?;
+        let beside = match faces.as_slice() {
+            [g, h] if *g == f && *h != f => *h,
+            [g, h] if *h == f && *g != f => *g,
+            _ => return Ok(found),
+        };
+        let Some(across) = eu::radial(b, u)? else {
+            return Ok(found);
+        };
+        rails.push(Rail {
+            edge: e,
+            uses: [u, across],
+            beside,
+        });
+    }
+    let [r0, r1, r2, r3] = rails[..] else {
+        return Ok(found);
+    };
+    for (pair, ends) in [([r0, r2], [r1, r3]), ([r1, r3], [r0, r2])] {
+        let [p, q] = pair;
+        if p.edge == q.edge
+            || p.beside == q.beside
+            || open.contains(&p.beside)
+            || open.contains(&q.beside)
+            || eu2::is_tangent_sector(k, b, p.uses[0], tan_tol, false, true)?
+            || eu2::is_tangent_sector(k, b, q.uses[0], tan_tol, false, true)?
+        {
+            continue;
+        }
+        found.push(Strip {
+            face: f,
+            rails: pair,
+            ends,
+        });
+    }
+    Ok(found)
+}
+
+/// The surface of a face of the copy: a copy of its own, so that the body can be split while the
+/// strip is read.
+fn side(k: &Kernel, b: &Brep, f: FaceId) -> Result<Option<Side>> {
+    let Some(surface) = face2::surface(b, f)?.cloned() else {
+        return Ok(None);
+    };
+    // the sign `OffsetGeometryCreation` offsets the surface with
+    let faceuse = select_offset_faceuse(b, f, true, true, OP)?;
+    let inward = if eu::faceuse_orientation(b, faceuse)? == OrientType::Opposite {
+        -1.0
+    } else {
+        1.0
+    };
+    let domain = surface.natural_uv_domain_with_nurb(k)?;
+    Ok(Some(Side {
+        surface,
+        domain,
+        inward,
+    }))
+}
+
+/// A rail's curve and the part of it the rail runs over.
+struct Path {
+    curve: Curve,
+    span: Extent1d,
+}
+
+impl Path {
+    fn of(b: &Brep, e: EdgeId) -> Result<Option<Self>> {
+        let span = edge::interval(b, e)?;
+        Ok(edge::curve(b, e)?.map(|curve| Self {
+            curve: curve.clone(),
+            span,
+        }))
+    }
+
+    /// The point and the direction at `t`.
+    fn at(&self, k: &Kernel, t: f64) -> Result<Option<(Point3, Vec3)>> {
+        let d = self
+            .curve
+            .evaluate(k, t, 1, self.span.t_left_eval(t), true)?;
+        Ok(match d.as_slice() {
+            [p, d, ..] => Some((*p, *d)),
+            _ => None,
+        })
+    }
+
+    /// Where the rail crosses `section`; its nearer end where it does not reach it.
+    fn meets(&self, k: &Kernel, section: Section) -> Result<f64> {
+        let Section { through, along } = section;
+        let (t, _) = crossing(self.span, |t| {
+            Ok(self
+                .at(k, t)?
+                .map_or(f64::NAN, |(p, _)| (p - through).dot(along)))
+        })?;
+        Ok(t)
+    }
+}
+
+/// The parameter in `span` where `f` changes its sign, by halving; the end where it is smaller
+/// when it has one sign at both, with `false`.
+fn crossing(span: Extent1d, mut f: impl FnMut(f64) -> Result<f64>) -> Result<(f64, bool)> {
+    let (mut lo, mut hi) = (span.min(), span.max());
+    let (at_lo, at_hi) = (f(lo)?, f(hi)?);
+    if (at_lo > 0.0) == (at_hi > 0.0) {
+        return Ok((if at_lo.abs() <= at_hi.abs() { lo } else { hi }, false));
+    }
+    for _ in 0..HALVINGS {
+        let mid = 0.5 * (lo + hi);
+        if (f(mid)? > 0.0) == (at_hi > 0.0) {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    Ok((0.5 * (lo + hi), true))
+}
+
+/// The feet of the point of `rail` at its parameter `t`, on the strip and on the face across.
+fn feet(k: &Kernel, b: &mut Brep, rail: &Rail, t: f64) -> Result<[Point2; 2]> {
+    let [own, across] = rail.uses;
+    let options = eu3::BinormalOptions::default();
+    let on_strip = eu3::evaluate_binormal(k, b, own, t, false, &options)?.uv;
+    let beside = eu3::evaluate_binormal(k, b, across, t, false, &options)?.uv;
+    Ok([on_strip, beside])
+}
+
+/// Where a strip's inset ends, at one end of its first rail: on the face across the strip's end
+/// there, read as its tangent plane at the rail's end, which the wall moves in unless the shell
+/// opens the face. Where the rail meets that face at a slant, the section square to the rail
+/// leaves out a part of the inset beside the face, or runs past it.
+#[derive(Clone, Copy)]
+struct End {
+    /// The plane's normal, on the rail's side, less the rail's own direction there.
+    lean: Vec3,
+    /// How far a wall 1 thick moves the plane.
+    moved: Vec3,
+}
+
+impl End {
+    /// The end of a strip that runs on into the face at its end ([`ENDS`]): the section square to
+    /// the rail stands for it.
+    const SQUARE: Self = Self {
+        lean: Vec3::ZERO,
+        moved: Vec3::ZERO,
+    };
+
+    /// The end of `strip` at the start of its first rail `path`, or at its end (`last`).
+    fn of(
+        k: &Kernel,
+        b: &mut Brep,
+        strip: &Strip,
+        path: &Path,
+        last: bool,
+        open: &[FaceId],
+    ) -> Result<Self> {
+        let at = if last {
+            path.span.max()
+        } else {
+            path.span.min()
+        };
+        let Some((p, d)) = path.at(k, at)? else {
+            return Ok(Self::SQUARE);
+        };
+        let Ok(direction) = d.unitize() else {
+            return Ok(Self::SQUARE);
+        };
+        // the end edge, and its end, nearest to the rail's
+        let mut nearest: Option<(f64, Rail, f64)> = None;
+        for end in strip.ends {
+            let Some(across) = Path::of(b, end.edge)? else {
+                continue;
+            };
+            for s in [across.span.min(), across.span.max()] {
+                let Some((q, _)) = across.at(k, s)? else {
+                    continue;
+                };
+                let gap = p.distance(q);
+                if nearest.is_none_or(|(least, ..)| gap < least) {
+                    nearest = Some((gap, end, s));
+                }
+            }
+        }
+        let Some((_, end, s)) = nearest else {
+            return Ok(Self::SQUARE);
+        };
+        let [_, uv] = feet(k, b, &end, s)?;
+        let Some(face) = side(k, b, end.beside)? else {
+            return Ok(Self::SQUARE);
+        };
+        let Some((_, _, inward)) = face.at(k, uv)? else {
+            return Ok(Self::SQUARE);
+        };
+        let normal = if last { -inward } else { inward };
+        if normal.dot(direction) > ENDS {
+            Ok(Self {
+                lean: normal - direction,
+                moved: if open.contains(&end.beside) {
+                    Vec3::ZERO
+                } else {
+                    inward
+                },
+            })
+        } else {
+            Ok(Self::SQUARE)
+        }
+    }
+}
+
+/// What a strip's inset is worked out from.
+struct Shape {
+    strip: Strip,
+    own: Side,
+    beside: [Side; 2],
+    rails: [Path; 2],
+    /// Where the inset starts along the first rail, and where it ends.
+    ends: [End; 2],
+}
+
+/// A strip's inset in one section.
+struct Inset {
+    /// Where the section crosses the first rail.
+    on_first: f64,
+    /// Its corners with the insets of the faces across the first rail and across the second;
+    /// `None` for one that is not found, as between two insets that are nearly parallel.
+    corners: [Option<Point3>; 2],
+    /// The strip's own direction from the first rail to the second.
+    across: Vec3,
+    /// Where the insets of those two faces, run on past the strip's, meet; `None` where they do
+    /// not.
+    meet: Option<Point3>,
+}
+
+/// Where a strip is split across: the corner of the three insets there, the parameters on the
+/// strip's two rails, and the line of its surface between the two points: the parameter it
+/// keeps, the value kept and those it runs between.
+struct Cut {
+    corner: Point3,
+    on_rails: [f64; 2],
+    kept: SurfParamType,
+    value: f64,
+    from_to: [f64; 2],
+}
+
+/// A piece of a strip, and its part of each rail.
+#[derive(Clone, Copy)]
+struct Piece {
+    face: FaceId,
+    rails: [EdgeId; 2],
+}
+
+impl Shape {
+    /// `strip` of the copy `b`, for a shell open at `open`. `None` where a face of it has no
+    /// surface, or a rail no curve.
+    fn of(k: &Kernel, b: &mut Brep, strip: Strip, open: &[FaceId]) -> Result<Option<Self>> {
+        let [first, second] = &strip.rails;
+        let (Some(own), Some(n1), Some(n2), Some(r1), Some(r2)) = (
+            side(k, b, strip.face)?,
+            side(k, b, first.beside)?,
+            side(k, b, second.beside)?,
+            Path::of(b, first.edge)?,
+            Path::of(b, second.edge)?,
+        ) else {
+            return Ok(None);
+        };
+        let ends = [
+            End::of(k, b, &strip, &r1, false, open)?,
+            End::of(k, b, &strip, &r1, true, open)?,
+        ];
+        Ok(Some(Self {
+            strip,
+            own,
+            beside: [n1, n2],
+            rails: [r1, r2],
+            ends,
+        }))
+    }
+
+    /// The section at `u`, from 0 where the strip's inset by `wall` starts along the first rail to
+    /// 1 where it ends: square to the rail, but for the lean that brings it onto the strip's two
+    /// ends. `None` where the rail has no direction.
+    fn section(&self, k: &Kernel, wall: f64, u: f64) -> Result<Option<Section>> {
+        let [first, _] = &self.rails;
+        let [start, end] = &self.ends;
+        let Some((p, d)) = first.at(k, first.span.evaluate(u))? else {
+            return Ok(None);
+        };
+        let Ok(direction) = d.unitize() else {
+            return Ok(None);
+        };
+        let leaning = direction + start.lean * (1.0 - u) + end.lean * u;
+        Ok(leaning.unitize().ok().map(|along| Section {
+            through: p + (start.moved * (1.0 - u) + end.moved * u) * wall,
+            along,
+        }))
+    }
+
+    /// The inset by `wall` in the section at `u`. `None` where the strip has none to measure.
+    fn inset(
+        &self,
+        k: &Kernel,
+        b: &mut Brep,
+        wall: f64,
+        u: f64,
+        tol: f64,
+    ) -> Result<Option<Inset>> {
+        let [first, second] = &self.rails;
+        let [n1, n2] = &self.beside;
+        let [rail1, rail2] = &self.strip.rails;
+        let Some(section) = self.section(k, wall, u)? else {
+            return Ok(None);
+        };
+        let (t, s) = (first.meets(k, section)?, second.meets(k, section)?);
+        let (Some((p, _)), Some((q, _))) = (first.at(k, t)?, second.at(k, s)?) else {
+            return Ok(None);
+        };
+        let (r, along) = (q - p, section.along);
+        let Ok(across) = (r - along * along.dot(r)).unitize() else {
+            return Ok(None);
+        };
+        let at_first = feet(k, b, rail1, t)?;
+        let at_second = feet(k, b, rail2, s)?;
+        let a = corner(k, [&self.own, n1], at_first, section, wall, tol)?;
+        let c = corner(k, [&self.own, n2], at_second, section, wall, tol)?;
+        let ([_, beside1], [_, beside2]) = (at_first, at_second);
+        let meet = corner(k, [n1, n2], [beside1, beside2], section, wall, tol)?;
+        Ok(Some(Inset {
+            on_first: t,
+            corners: [a, c],
+            across,
+            meet,
+        }))
+    }
+
+    /// How wide the inset by `wall` is in that section; negative where its corners have changed
+    /// sides, `None` where one of them is not found.
+    fn width(&self, k: &Kernel, b: &mut Brep, wall: f64, u: f64, tol: f64) -> Result<Option<f64>> {
+        Ok(match self.inset(k, b, wall, u, tol)? {
+            Some(Inset {
+                corners: [Some(a), Some(c)],
+                across,
+                ..
+            }) => Some((c - a).dot(across)),
+            _ => None,
+        })
+    }
+
+    /// The parts of the strip, in the sections' `u` ([`Self::inset`]), along which its inset by
+    /// `wall` is closed: no wider than `tol`.
+    fn closed(&self, k: &Kernel, b: &mut Brep, wall: f64, tol: f64) -> Result<Vec<Extent1d>> {
+        let mut runs = Vec::new();
+        // the walls at the strip's two ends meet before its inset starts: it has none
+        let (Some(start), Some(end)) = (self.section(k, wall, 0.0)?, self.section(k, wall, 1.0)?)
+        else {
+            return Ok(runs);
+        };
+        if (end.through - start.through).dot(start.along) <= 0.0 {
+            return Ok(runs);
+        }
+        let mut from: Option<f64> = None;
+        let mut last: Option<(f64, bool)> = None;
+        let sections = if self.is_flat() { 1 } else { SECTIONS };
+        for i in 0..=sections {
+            k.check_cancelled(OP)?;
+            let u = f64::from(i) / f64::from(sections);
+            let now = self.is_closed(k, b, wall, u, tol)?;
+            match last {
+                None if now => from = Some(u),
+                Some((before, was)) if was != now => {
+                    let end = self.end(k, b, wall, [before, u], now, tol)?;
+                    if now {
+                        from = Some(end);
+                    } else if let Some(start) = from.take() {
+                        runs.push(Extent1d::from_min_max(start, end));
+                    }
+                }
+                _ => {}
+            }
+            last = Some((u, now));
+        }
+        if let Some(start) = from {
+            runs.push(Extent1d::from_min_max(start, 1.0));
+        }
+        // the open parts at the strip's ends, before the first run and after the last
+        if let Some(run) = runs.first_mut() {
+            if run.min() > 0.0 && self.is_nothing(k, b, wall, [0.0, run.min()], tol)? {
+                *run = Extent1d::from_min_max(0.0, run.max());
+            }
+        }
+        if let Some(run) = runs.last_mut() {
+            if run.max() < 1.0 && self.is_nothing(k, b, wall, [run.max(), 1.0], tol)? {
+                *run = Extent1d::from_min_max(run.min(), 1.0);
+            }
+        }
+        // a run too short to be a piece is left in the open part beside it
+        let mut kept = Vec::new();
+        for run in runs {
+            if !self.is_short(k, wall, [run.min(), run.max()], tol)? {
+                kept.push(run);
+            }
+        }
+        Ok(kept)
+    }
+
+    /// Whether the open part of the strip between the sections `from` and `to` has no face of its
+    /// own in the inset: it is too short ([`Self::is_short`]) or too thin ([`Self::is_thin`]).
+    fn is_nothing(
+        &self,
+        k: &Kernel,
+        b: &mut Brep,
+        wall: f64,
+        part: [f64; 2],
+        tol: f64,
+    ) -> Result<bool> {
+        Ok(self.is_short(k, wall, part, tol)? || self.is_thin(k, b, wall, part, tol)?)
+    }
+
+    /// Whether two sections are no further than [`SHORTEST`] tolerances apart along the strip.
+    fn is_short(&self, k: &Kernel, wall: f64, [from, to]: [f64; 2], tol: f64) -> Result<bool> {
+        let sections = (self.section(k, wall, from)?, self.section(k, wall, to)?);
+        let (Some(from), Some(to)) = sections else {
+            return Ok(false);
+        };
+        Ok(from.through.distance(to.through) < SHORTEST * tol)
+    }
+
+    /// Whether the strip and both its neighbours are planes: its inset's width is then linear
+    /// along the rail, and closes between two sections only where it is closed in one of them.
+    fn is_flat(&self) -> bool {
+        let [n1, n2] = &self.beside;
+        [&self.own, n1, n2]
+            .into_iter()
+            .all(|side| matches!(side.surface.kind(), SurfaceKind::Plane(_)))
+    }
+
+    /// Whether the strip's inset by `wall` is no wider than a sliver between the sections `from`
+    /// and `to`: its neighbours' insets, run on past it, meet within `tol` of it all along. A
+    /// strip that closes beside its end leaves such a sliver there, as narrow as the wall is
+    /// thinner than the strip is high.
+    fn is_thin(
+        &self,
+        k: &Kernel,
+        b: &mut Brep,
+        wall: f64,
+        [from, to]: [f64; 2],
+        tol: f64,
+    ) -> Result<bool> {
+        let part = Extent1d::from_min_max(from, to);
+        for i in 0..=THIN_SECTIONS {
+            let u = part.evaluate(f64::from(i) / f64::from(THIN_SECTIONS));
+            let Some(Inset {
+                corners: [a, c],
+                meet: Some(meet),
+                ..
+            }) = self.inset(k, b, wall, u, tol)?
+            else {
+                return Ok(false);
+            };
+            // one corner beside that point is enough: the other, between two insets that are
+            // nearly parallel, may be anywhere along them
+            let beside = |p: Option<Point3>| p.is_some_and(|p| p.distance(meet) <= tol);
+            if beside(a) || beside(c) {
+                continue;
+            }
+            let (Some(a), Some(c)) = (a, c) else {
+                return Ok(false);
+            };
+            let run = c - a;
+            let s = (meet - a).dot(run) / run.dot(run);
+            let on = s > 0.0 && s < 1.0 && (a + run * s).distance(meet) <= tol;
+            if !on {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn is_closed(&self, k: &Kernel, b: &mut Brep, wall: f64, u: f64, tol: f64) -> Result<bool> {
+        Ok(self.width(k, b, wall, u, tol)?.is_some_and(|w| w <= tol))
+    }
+
+    /// Where between two sections, one closed and one open, the strip closes; `closes` where the
+    /// second is the closed one.
+    fn end(
+        &self,
+        k: &Kernel,
+        b: &mut Brep,
+        wall: f64,
+        [mut lo, mut hi]: [f64; 2],
+        closes: bool,
+        tol: f64,
+    ) -> Result<f64> {
+        for _ in 0..HALVINGS {
+            let mid = 0.5 * (lo + hi);
+            if self.is_closed(k, b, wall, mid, tol)? == closes {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+        Ok(0.5 * (lo + hi))
+    }
+
+    /// The split across the strip at the section `u`, where its inset by `wall` closes: along the
+    /// line of its surface that keeps the parameter the rails run along. `None` where that line
+    /// does not reach the second rail.
+    fn cut(&self, k: &Kernel, b: &mut Brep, wall: f64, u: f64, tol: f64) -> Result<Option<Cut>> {
+        let Some(Inset {
+            on_first: t,
+            corners: [Some(a), Some(c)],
+            ..
+        }) = self.inset(k, b, wall, u, tol)?
+        else {
+            return Ok(None);
+        };
+        let [first, second] = &self.rails;
+        let [rail1, rail2] = &self.strip.rails;
+        let [start, _] = feet(k, b, rail1, first.span.min())?;
+        let [end, _] = feet(k, b, rail1, first.span.max())?;
+        let domain = &self.own.domain;
+        let along_u = (end.x - start.x).abs() * domain.v_interval().length()
+            >= (end.y - start.y).abs() * domain.u_interval().length();
+        // the parameter along the rails, and the one across
+        let read = |p: Point2| if along_u { (p.x, p.y) } else { (p.y, p.x) };
+        let [at_first, _] = feet(k, b, rail1, t)?;
+        let (value, from) = read(at_first);
+        let (s, met) = crossing(second.span, |s| {
+            let [p, _] = feet(k, b, rail2, s)?;
+            Ok(read(p).0 - value)
+        })?;
+        if !met {
+            return Ok(None);
+        }
+        let [at_second, _] = feet(k, b, rail2, s)?;
+        let (_, to) = read(at_second);
+        Ok(Some(Cut {
+            corner: (a + c) * 0.5,
+            on_rails: [t, s],
+            kept: if along_u {
+                SurfParamType::U
+            } else {
+                SurfParamType::V
+            },
+            value,
+            from_to: [from, to],
+        }))
+    }
+
+    /// Splits the strip across at the ends of its closed `runs` and adds to `out` the pieces
+    /// closed along their whole length and the corners at the splits. `false` where it cannot be
+    /// split so: the copy may then hold a part of the split, and is no use.
+    fn split(
+        &self,
+        k: &mut Kernel,
+        b: &mut Brep,
+        wall: f64,
+        runs: &[Extent1d],
+        out: &mut Splits,
+    ) -> Result<bool> {
+        let tol = b.tolerance();
+        let [rail1, rail2] = &self.strip.rails;
+        let ends = runs.iter().flat_map(|r| [r.min(), r.max()]);
+        let at: Vec<f64> = ends.filter(|&u| u > 0.0 && u < 1.0).collect();
+        let mut cuts = Vec::new();
+        for &u in &at {
+            let Some(cut) = self.cut(k, b, wall, u, tol)? else {
+                return Ok(false);
+            };
+            cuts.push(cut);
+        }
+        let mut rest = Piece {
+            face: self.strip.face,
+            rails: [rail1.edge, rail2.edge],
+        };
+        let mut pieces = Vec::new();
+        for cut in &cuts {
+            let editing = b.editing_enabled();
+            b.set_editing_enabled(true);
+            let made = self.split_piece(k, b, rest, cut);
+            b.set_editing_enabled(editing);
+            let Some(([before, after], at)) = ignored(made)?.flatten() else {
+                return Ok(false);
+            };
+            pieces.push(before);
+            rest = after;
+            out.corners.extend(at.map(|v| (v, cut.corner)));
+        }
+        pieces.push(rest);
+        // the pieces lie one after another between the splits
+        let starts = core::iter::once(0.0).chain(at.iter().copied());
+        let stops = at.iter().copied().chain(core::iter::once(1.0));
+        for (piece, (start, stop)) in pieces.into_iter().zip(starts.zip(stops)) {
+            let middle = 0.5 * (start + stop);
+            if runs.iter().any(|r| r.contains_value(middle, 0.0)) {
+                out.closed.push((piece.face, piece.rails));
+            }
+        }
+        Ok(true)
+    }
+
+    /// Splits `piece` across at `cut`: the piece before it along the first rail and the one after,
+    /// and the vertices the split runs between.
+    fn split_piece(
+        &self,
+        k: &mut Kernel,
+        b: &mut Brep,
+        piece: Piece,
+        cut: &Cut,
+    ) -> Result<Option<([Piece; 2], [VertexId; 2])>> {
+        let tol = b.tolerance();
+        let ([e1, e2], [t, s]) = (piece.rails, cut.on_rails);
+        let (Some(a1), Some(a2), Some(v1)) = make_vertex_split_edge(k, b, e1, t)? else {
+            return Ok(None);
+        };
+        let (Some(c1), Some(c2), Some(v2)) = make_vertex_split_edge(k, b, e2, s)? else {
+            return Ok(None);
+        };
+        let mut line = self.own.surface.create_iso_parametric_curve(
+            k,
+            cut.kept,
+            cut.value,
+            tol,
+            Some(&self.own.domain),
+            true,
+        )?;
+        let [from, to] = cut.from_to;
+        let between = Extent1d::from_min_max(from.min(to), from.max(to));
+        // The line between the rails alone. A plane's runs on across its whole chart, and an
+        // offset face's loop is copied from the trims of its face: it would run out along such a
+        // line and back.
+        for part in core::iter::once(&mut line.curve).chain(line.uv_iso_curve.as_mut()) {
+            trim_unsnapped(k, part, between, OP)?;
+        }
+        let ends = if from < to { [v1, v2] } else { [v2, v1] };
+        let [start, end] = ends;
+        let mut made = EdgeInFace::default();
+        make_edge_in_face_with_uv_curve(
+            k,
+            b,
+            true,
+            Some(piece.face),
+            Some(start),
+            Some(end),
+            line.curve,
+            line.uv_iso_curve,
+            between,
+            OrientType::Same,
+            tol.max(line.max_gap_3d),
+            &mut made,
+            None,
+        )?;
+        let Some(other) = made.face else {
+            return Ok(None);
+        };
+        let on = |b: &Brep, e: EdgeId, f: FaceId| -> Result<bool> {
+            Ok(edge::faces(b, e, None)?.contains(&f))
+        };
+        // the part of the first rail before the split
+        let (before, after) = if edge::interval(b, a1)?.mid() < t {
+            (a1, a2)
+        } else {
+            (a2, a1)
+        };
+        let (near, far) = if on(b, before, piece.face)? {
+            (piece.face, other)
+        } else {
+            (other, piece.face)
+        };
+        let (near_edge, far_edge) = if on(b, c1, near)? { (c1, c2) } else { (c2, c1) };
+        if !(on(b, before, near)?
+            && on(b, after, far)?
+            && on(b, near_edge, near)?
+            && on(b, far_edge, far)?)
+        {
+            return Ok(None);
+        }
+        let pieces = [
+            Piece {
+                face: near,
+                rails: [before, near_edge],
+            },
+            Piece {
+                face: far,
+                rails: [after, far_edge],
+            },
+        ];
+        Ok(Some((pieces, [v1, v2])))
+    }
+}
+
+/// Splits each strip of the copy `b` whose inset by `wall` closes along a part of its length
+/// (`open`: the shell's open faces), and names the strips closed along all of it. `None` where no
+/// strip closes, or one that does cannot be split: the copy is then no use, and the shell would
+/// be refused as it was without the splits.
+///
+/// # Errors
+///
+/// Those of reading the body; a cancellation.
+pub(super) fn split(
+    k: &mut Kernel,
+    b: &mut Brep,
+    open: &[FaceId],
+    wall: f64,
+    tan_tol: f64,
+) -> Result<Option<Splits>> {
+    let mut out = Splits::default();
+    for f in b.face_list().to_vec() {
+        for strip in strips(k, b, f, open, tan_tol)? {
+            k.check_cancelled(OP)?;
+            let Some((shape, runs)) = closing(k, b, strip, open, wall)? else {
+                continue;
+            };
+            if !shape.split(k, b, wall, &runs, &mut out)? {
+                return Ok(None);
+            }
+            break;
+        }
+    }
+    Ok((!out.closed.is_empty()).then_some(out))
+}
+
+/// Whether the inset by `wall` of a strip of `original` closes along a part of its length or all
+/// of it (`open`: the shell's open faces).
+///
+/// # Errors
+///
+/// Those of [`split`], and of copying `original`.
+pub(super) fn any(
+    k: &mut Kernel,
+    original: &Brep,
+    open: &[FaceId],
+    wall: f64,
+    tan_tol: f64,
+) -> Result<bool> {
+    let mut b = original.clone_standing_for_self_keeping_definitions()?;
+    for f in b.face_list().to_vec() {
+        for strip in strips(k, &mut b, f, open, tan_tol)? {
+            k.check_cancelled(OP)?;
+            if closing(k, &mut b, strip, open, wall)?.is_some() {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// The shape of `strip` and the parts of it that close at `wall`. `None` where none does, and for
+/// a strip that cannot be measured: it is then left as it is.
+fn closing(
+    k: &Kernel,
+    b: &mut Brep,
+    strip: Strip,
+    open: &[FaceId],
+    wall: f64,
+) -> Result<Option<(Shape, Vec<Extent1d>)>> {
+    let tol = b.tolerance();
+    let Some(shape) = ignored(Shape::of(k, b, strip, open))?.flatten() else {
+        return Ok(None);
+    };
+    let runs = ignored(shape.closed(k, b, wall, tol))?.unwrap_or_default();
+    Ok((!runs.is_empty()).then_some((shape, runs)))
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use super::{any, split, Splits};
+    use crate::boolean::api_brep::boolean_difference;
+    use crate::curve::curve::Curve;
+    use crate::kernel::Kernel;
+    use crate::math::{Point3, Vec3};
+    use crate::primitive::api_curves::create_line_segment;
+    use crate::primitive::api_primitives::create_box;
+    use crate::sweep::api_brep::create_linear_sweep;
+    use crate::topology::brep::p1 as bp1;
+    use crate::topology::face::p4 as face4;
+    use crate::topology::{edge, Brep, FaceId};
+
+    /// The chamfer's legs at `x = 0`, and what they gain over each millimetre of `x`.
+    const LEGS: f64 = 2.0;
+    pub(in crate::offset) const GAIN: f64 = 0.05;
+    /// The angle, in degrees, up to which an edge is smooth (the shell's own default).
+    const SMOOTH: f64 = 0.5;
+
+    /// A 40 x 30 x 30 block whose edge along `x` is cut off by the plane `y + z = 2 + x / 20`:
+    /// a flat strip between the faces `y = 0` and `z = 0` that widens from `x = 0` to `x = 40`.
+    pub(in crate::offset) fn widening_chamfer(k: &mut Kernel) -> Brep {
+        let block = create_box(k, Point3::ZERO, 40.0, 30.0, 30.0).unwrap();
+        // the corner cut off: a triangle in the plane x = -1, swept along the chamfer
+        let legs = LEGS - GAIN;
+        let outline = [
+            Point3::new(-1.0, -10.0, -10.0),
+            Point3::new(-1.0, legs + 10.0, -10.0),
+            Point3::new(-1.0, -10.0, legs + 10.0),
+        ];
+        let sides: Vec<Curve> = (0..3)
+            .map(|i| Curve::from(create_line_segment(outline[i], outline[(i + 1) % 3]).unwrap()))
+            .collect();
+        let refs: Vec<Option<&Curve>> = sides.iter().map(Some).collect();
+        let along = Vec3::new(1.0, 0.5 * GAIN, 0.5 * GAIN);
+        let cutter = create_linear_sweep(
+            k,
+            &refs,
+            along.unitize().unwrap(),
+            42.0 * along.length(),
+            true,
+        )
+        .unwrap();
+        boolean_difference(k, block, cutter).unwrap()
+    }
+
+    /// Where along `x` the chamfer's inset by `wall` closes: its neighbours' insets meet in the
+    /// line `y = z = wall`, and its own is `y + z = 2 + x / 20 + wall sqrt(2 + 1 / 400)`.
+    pub(in crate::offset) fn closes_at(wall: f64) -> f64 {
+        (wall * (2.0 - (2.0 + GAIN * GAIN).sqrt()) - LEGS) / GAIN
+    }
+
+    /// The wall that closes the chamfer's inset at `x`: [`closes_at`] the other way round.
+    fn wall_closing_at(x: f64) -> f64 {
+        (LEGS + GAIN * x) / (2.0 - (2.0 + GAIN * GAIN).sqrt())
+    }
+
+    fn corners_of(b: &Brep, f: FaceId) -> Vec<Point3> {
+        let mut out = Vec::new();
+        for e in face4::edges(b, f, None, false, None).unwrap() {
+            let (start, end) = edge::start_end_vertices(b, e).unwrap();
+            out.extend([start, end].map(|v| b.vertex(v.unwrap()).unwrap().point));
+        }
+        out
+    }
+
+    /// The face in the plane `x = at`.
+    pub(in crate::offset) fn end_face(b: &Brep, at: f64) -> FaceId {
+        bp1::faces(b, None)
+            .unwrap()
+            .into_iter()
+            .find(|&f| corners_of(b, f).iter().all(|p| (p.x - at).abs() < 1e-9))
+            .unwrap()
+    }
+
+    /// What `split` makes of the chamfered block, and how many faces, edges and vertices the
+    /// block gains; `any` must say beforehand whether it makes anything.
+    fn split_at(wall: f64, open_at: f64) -> (Option<Splits>, Brep, [usize; 3]) {
+        let mut k = Kernel::default();
+        let b = widening_chamfer(&mut k);
+        let open = [end_face(&b, open_at)];
+        let count = |b: &Brep| {
+            [
+                bp1::faces(b, None).unwrap().len(),
+                bp1::edges(b, None).unwrap().len(),
+                bp1::vertices(b, None).unwrap().len(),
+            ]
+        };
+        let before = count(&b);
+        assert_eq!(before, [7, 15, 10], "a block with one edge cut off");
+        let closes = any(&mut k, &b, &open, wall, SMOOTH).unwrap();
+        assert_eq!(count(&b), before, "`any` leaves the body alone");
+        let mut copy = b.clone_standing_for_self_keeping_definitions().unwrap();
+        let made = split(&mut k, &mut copy, &open, wall, SMOOTH).unwrap();
+        assert_eq!(made.is_some(), closes, "wall {wall}");
+        let after = count(&copy);
+        let gained = [0, 1, 2].map(|i| after[i] - before[i]);
+        (made, copy, gained)
+    }
+
+    /// #34749: a flat strip is split where its inset closes. A 5 mm wall closes the chamfer's
+    /// inset from the narrow end to `x = 18.4903`; there the insets of the chamfer and of its two
+    /// neighbours meet in one point, `(18.4903, 5, 5)`. The narrow part is the one closed piece,
+    /// and both ends of the split take that point: within the tolerance over the strip's
+    /// widening, since a strip counts as closed while it is no wider than the tolerance.
+    #[test]
+    fn a_strip_is_split_where_its_inset_closes() {
+        let wall = 5.0;
+        let x = closes_at(wall);
+        assert!((x - 18.4903).abs() < 1e-4, "{x}");
+        let (made, b, gained) = split_at(wall, 40.0);
+        let made = made.unwrap();
+        // the new edge and its two ends, which halve the two rails
+        assert_eq!(gained, [1, 3, 2]);
+        assert_eq!(made.closed.len(), 1);
+        let (piece, _) = made.closed[0];
+        let corners = corners_of(&b, piece);
+        assert!(corners.iter().any(|p| p.x.abs() < 1e-9), "{corners:?}");
+        assert!(corners.iter().all(|p| p.x < x + 0.5), "{corners:?}");
+        assert_eq!(made.corners.len(), 2);
+        let want = Point3::new(x, wall, wall);
+        for &(v, corner) in &made.corners {
+            assert!(corner.distance(want) < 20.0 * b.tolerance(), "{corner:?}");
+            let at = b.vertex(v).unwrap().point;
+            assert!((at.x - x).abs() < 0.5, "{at:?}");
+        }
+    }
+
+    /// A strip that stays open along its whole length, or closes along all of it, is not split:
+    /// at 3 mm the chamfer's inset is open everywhere (it would close at `x = -4.9`), and nothing
+    /// is to do; at 8 mm it is closed everywhere (`x = 53.6`), and the chamfer itself is the one
+    /// closed piece, with no corner.
+    #[test]
+    fn a_strip_open_or_closed_along_its_whole_length_is_not_split() {
+        assert!(closes_at(3.0) < 0.0 && closes_at(8.0) > 40.0);
+        let (open, _, gained) = split_at(3.0, 40.0);
+        assert!(open.is_none());
+        assert_eq!(gained, [0; 3]);
+        let (closed, _, gained) = split_at(8.0, 40.0);
+        let closed = closed.unwrap();
+        assert_eq!((closed.closed.len(), closed.corners.len()), (1, 0));
+        assert_eq!(gained, [0; 3]);
+    }
+
+    /// A strip's inset ends on the insets of the faces at its ends, or on the faces the shell
+    /// opens, not in a section square to its rail, which meets the end plane at a slant here (the
+    /// chamfer's rail turns 1 mm in 20).
+    ///
+    /// - 3.6 mm closes the chamfer up to `x = 2.1`. With the narrow end closed the inset starts at
+    ///   `x = 3.6`, so nothing of it closes; with that end open it starts at 0 and is split.
+    /// - The wall that closes it up to `x = 39.95` leaves 0.05 mm open at an open wide end, past
+    ///   the last section square to the rail (`x = 39.86` at the corner): it is split there too.
+    ///   With the wide end closed the inset ends at `x = 33.2`, and is closed all along.
+    #[test]
+    fn a_strip_is_measured_over_its_inset_and_no_further() {
+        let x = closes_at(3.6);
+        assert!((x - 2.113).abs() < 1e-3, "{x}");
+        assert!(split_at(3.6, 40.0).0.is_none());
+        let (made, b, _) = split_at(3.6, 0.0);
+        let made = made.unwrap();
+        assert_eq!((made.closed.len(), made.corners.len()), (1, 2));
+        for (_, corner) in made.corners {
+            let want = Point3::new(x, 3.6, 3.6);
+            assert!(corner.distance(want) < 20.0 * b.tolerance(), "{corner:?}");
+        }
+
+        let wall = wall_closing_at(39.95);
+        let (made, b, _) = split_at(wall, 40.0);
+        let made = made.unwrap();
+        assert_eq!((made.closed.len(), made.corners.len()), (1, 2));
+        for (_, corner) in made.corners {
+            let want = Point3::new(39.95, wall, wall);
+            assert!(corner.distance(want) < 20.0 * b.tolerance(), "{corner:?}");
+        }
+        let (made, _, gained) = split_at(wall, 0.0);
+        assert_eq!(made.unwrap().corners.len(), 0);
+        assert_eq!(gained, [0; 3]);
+    }
+
+    /// An open part at the end of a strip whose inset is thinner than the tolerance has no face of
+    /// its own: its neighbours' insets, run on past it, meet within the tolerance of it. The
+    /// chamfer's inset `d` past the point where it closes is `d / (20 sqrt 2)` from the line where
+    /// its neighbours meet, so 26 tolerances of `x` leave a sliver (0.92 of a tolerance) and 100
+    /// leave a face (3.5 tolerances).
+    #[test]
+    fn a_sliver_at_the_end_of_a_strip_counts_as_closed() {
+        let tol = widening_chamfer(&mut Kernel::default()).tolerance();
+        for (left, corners) in [(26.0, 0), (100.0, 2)] {
+            let (made, _, _) = split_at(wall_closing_at(40.0 - left * tol), 40.0);
+            let made = made.unwrap();
+            assert_eq!(made.closed.len(), 1, "{left}");
+            assert_eq!(made.corners.len(), corners, "{left} tolerances open");
+        }
+    }
+}

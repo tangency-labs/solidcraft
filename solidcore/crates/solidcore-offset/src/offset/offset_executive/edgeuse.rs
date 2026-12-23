@@ -1484,6 +1484,15 @@ impl CreatorExecutive<Handle> for Executive<'_> {
         self.inner.refined_rounded_thread_corners()
     }
 
+    fn known_corner(&self, vertex: Handle) -> Option<Point3> {
+        match vertex.object {
+            Object::Topology(Arena::Original, EntityRef::Vertex(v)) => {
+                self.inner.strip_corners.get(&v).copied()
+            }
+            _ => None,
+        }
+    }
+
     fn exact_blunt_ends(&self) -> bool {
         self.inner.exact_blunt_ends()
     }
@@ -1879,6 +1888,7 @@ pub(super) fn work_out_mates_ahead(
         if solidcore_kernel::works_alone(kernel) {
             return Ok(());
         }
+        let round = exec.carries_round;
         let Some(made) = solidcore_kernel::work_out_beside(kernel, mates.len(), |wk, i| {
             let mate = mates.get(i)?;
             // the extensions as the mate holds them: copies of the executive's, each with
@@ -1892,7 +1902,9 @@ pub(super) fn work_out_mates_ahead(
             {
                 let copy = match extension {
                     Some(made) => made.clone(),
-                    None => super::p1::extension_of(wk, surface, margin).ok()?.clone(),
+                    None => super::p1::extension_of(wk, surface, margin, round)
+                        .ok()?
+                        .clone(),
                 };
                 if copy.face().ok()?.is_some() {
                     return None;

@@ -157,26 +157,39 @@ impl FaceSet {
     }
 
     /// `nearest`: the distance from `p` to the nearest face, with the nearest point; infinite
-    /// when none answers (a face whose solve ends in an operation failure is skipped). A face
-    /// whose box is farther than the nearest face so far is skipped.
+    /// when none answers (a face whose solve ends in an operation failure is skipped). The
+    /// faces are solved nearest box first, so that a near face is found early, up to the first
+    /// whose box is farther than the nearest face so far: no face past it can be nearer. Of
+    /// faces as near as each other the first in the set answers, whatever the order solved.
     fn nearest(
         &self,
         k: &Kernel,
         live: &LiveBrepObjects<'_, '_>,
         p: Point3,
     ) -> Result<(f64, Option<Point3>)> {
-        let (mut best, mut at) = (f64::INFINITY, None);
-        for ((&f, bx), shape) in self.faces.iter().zip(&self.boxes).zip(&self.shapes) {
-            if box_distance(bx, p) >= best {
-                continue;
+        let mut order: Vec<(f64, usize)> = self
+            .boxes
+            .iter()
+            .enumerate()
+            .map(|(i, bx)| (box_distance(bx, p), i))
+            .collect();
+        order.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        let (mut best, mut first, mut at) = (f64::INFINITY, usize::MAX, None);
+        for (d, i) in order {
+            if d > best {
+                break;
             }
+            let (Some(&f), Some(shape)) = (self.faces.get(i), self.shapes.get(i)) else {
+                continue;
+            };
             let c = match face_closest_point_in_shape(k, shape, live, (ONE, f), p) {
                 Ok(c) => c,
                 Err(e) if e.is_operation_failure() => continue,
                 Err(e) => return Err(e),
             };
-            if c.distance.is_finite() && c.distance < best {
+            if c.distance.is_finite() && (c.distance < best || (c.distance == best && i < first)) {
                 best = c.distance;
+                first = i;
                 at = Some(c.point);
             }
         }
@@ -712,6 +725,9 @@ fn wall_room(
     // never more than a hundredth of the tolerance, so a large part still closes in on its
     // middle to well within the tolerance.
     let creep = |d: f64| (1e-9 * d).min(0.01 * tol);
+    // with no face open the offset faces are all the faces, in the same order: the depth is the
+    // ball's own radius, not asked for a second time
+    let all_offset = walls.faces == all.faces;
     for &(s, n, _) in &samples {
         let mut seed = initial_seed;
         let mut start = ball(s, n, seed)?;
@@ -725,15 +741,18 @@ fn wall_room(
         let Some((mut c, mut r, mut boundary)) = start else {
             continue;
         };
-        let depth_at = |p: Point3| {
+        // (the depth of a point `p` whose nearest face of all is `r` away, at `boundary`)
+        let depth_at = |p: Point3, r: f64, boundary: Point3| {
             if planar_face_offset.is_some() {
                 Ok(((p - s).dot(n), None))
+            } else if all_offset {
+                Ok((r, Some(boundary)))
             } else {
                 walls.nearest(k, &objects, p)
             }
         };
         let mut chain = vec![c];
-        let (mut d, mut q) = depth_at(c)?;
+        let (mut d, mut q) = depth_at(c, r, boundary)?;
         let mut stride = 0.9;
         let (mut steps, mut halvings) = (0, 0);
         // the chain's length when it was last certified: once at the first point past the
@@ -765,7 +784,7 @@ fn wall_room(
             let Some(nearest) = nearest.filter(|_| above(rn, 0.0) && rn.is_finite()) else {
                 break;
             };
-            let (dn, qn) = depth_at(next)?;
+            let (dn, qn) = depth_at(next, rn, nearest)?;
             if dn <= d + creep(d) {
                 halvings += 1;
                 if halvings > HALVINGS {
@@ -1068,6 +1087,47 @@ mod tests {
                 &Exact::of(inflated).sub(&Exact::of(lower)),
                 &Exact::of(gap_of(step, lower)),
             );
+        }
+    }
+
+    /// The nearest face solved nearest box first is the one a solve of every face in the set's
+    /// order gives, bit for bit, inside and outside a block with a hole, at its centre too,
+    /// where several faces are as near as each other.
+    #[test]
+    fn the_nearest_face_is_the_one_every_face_solved_in_order_gives() {
+        let mut k = Kernel::default();
+        let block = create_box(&mut k, Point3::ZERO, 20.0, 20.0, 20.0).unwrap();
+        let pin = crate::primitive::api_primitives::create_cylinder(
+            &mut k,
+            Point3::new(5.0, 5.0, -5.0),
+            2.0,
+            30.0,
+        )
+        .unwrap();
+        let mut b = crate::boolean::api_brep::boolean_difference(&mut k, block, pin).unwrap();
+        let mut set = FaceSet::new();
+        for f in brep_p1::faces(&b, None).unwrap() {
+            assert!(set.add(&mut k, &b, f).unwrap());
+        }
+        assert!(set.faces.len() >= 7);
+        let query = BrepQuery::of_brep(&b);
+        let identity = query.effective_identity();
+        let live = LiveBrepObjects::new(&mut b, &identity, None).unwrap();
+        let grid = [-3.0, 1.0, 5.0, 10.0, 14.5, 20.0, 26.0];
+        for x in grid {
+            for y in grid {
+                for z in [2.0, 10.0, 19.0, 23.0] {
+                    let p = Point3::new(x, y, z);
+                    let (mut best, mut at) = (f64::INFINITY, None);
+                    for (&f, shape) in set.faces.iter().zip(&set.shapes) {
+                        let c = face_closest_point_in_shape(&k, shape, &live, (ONE, f), p).unwrap();
+                        if c.distance < best {
+                            (best, at) = (c.distance, Some(c.point));
+                        }
+                    }
+                    assert_eq!(set.nearest(&k, &live, p).unwrap(), (best, at), "{p:?}");
+                }
+            }
         }
     }
 

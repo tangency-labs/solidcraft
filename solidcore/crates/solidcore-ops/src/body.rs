@@ -1607,8 +1607,8 @@ impl std::fmt::Debug for FinishJudge {
 }
 
 /// `judge`'s verdict on a copy of `b` ([`FinishJudge`]), on a thread of its own whose calls
-/// run as `k`'s call runs: its stop token and fuel, its fixes and its "Certify geometry".
-/// `None` where it cannot say or its thread panicked.
+/// run as `k`'s call runs: its stop token and fuel, its fixes and its "Certify geometry"
+/// ([`judged_apart`]). `None` where it cannot say or its thread panicked.
 ///
 /// # Errors
 /// The kernel's, from the copy; the blend's stop or its fuel running out
@@ -1616,9 +1616,43 @@ impl std::fmt::Debug for FinishJudge {
 fn judged(k: &mut Kernel, b: &Brep, judge: FinishJudge) -> solidcore::Result<Option<bool>> {
     let copy = Body::from_kernel(brep_copy(k, b)?);
     let stop = k.cancel.clone();
+    let verdict = judged_apart(copy, judge, stop, k.fixes, k.certify_geometry);
+    k.check_cancelled("blend finish judge")?;
+    Ok(verdict)
+}
+
+/// `judge`'s verdict on `body`, taken apart, asked between a blend's kernel calls: on a thread
+/// of its own whose calls run as this thread's do ([`judged_apart`]), so what this thread keeps
+/// of the blend's last failure (its code and words, [`crate::session::take_failure_code`]) stays
+/// the blend's. `None` where it cannot say or its thread panicked.
+///
+/// # Errors
+/// [`Error::Cancelled`] where this thread's calls were stopped meanwhile.
+pub(crate) fn judged_between_calls(body: Body, judge: FinishJudge) -> Result<Option<bool>> {
+    let verdict = judged_apart(
+        body,
+        judge,
+        crate::cancel::current(),
+        crate::session::current_fixes(),
+        crate::session::certifies(),
+    );
+    if crate::cancel::is_cancelled() {
+        return Err(Error::Cancelled);
+    }
+    Ok(verdict)
+}
+
+/// `judge` on `copy` on a thread of its own, its calls under `stop`, this thread's fuel, the
+/// `fixes` and "Certify geometry" `certify`. `None` where it cannot say or its thread panicked.
+fn judged_apart(
+    copy: Body,
+    judge: FinishJudge,
+    stop: Option<solidcore::kernel::CancelToken>,
+    fixes: solidcore::kernel::UpstreamFixes,
+    certify: bool,
+) -> Option<bool> {
     let fuel = crate::fuel::current();
-    let (fixes, certify) = (k.fixes, k.certify_geometry);
-    let verdict = std::thread::scope(|s| {
+    std::thread::scope(|s| {
         // A thread the system refuses (the browser build has none) is a judge that cannot say:
         // the result goes to the level-2 check, as before there was a judge.
         std::thread::Builder::new()
@@ -1639,9 +1673,7 @@ fn judged(k: &mut Kernel, b: &Brep, judge: FinishJudge) -> solidcore::Result<Opt
             .join()
             .ok()
             .flatten()
-    });
-    k.check_cancelled("blend finish judge")?;
-    Ok(verdict)
+    })
 }
 
 /// Where `expect` holds the result to its input's validity ([`Expect::with_valid`]), the test
@@ -1902,6 +1934,39 @@ pub fn make_torus(center: [f64; 3], major_radius: f64, minor_radius: f64) -> Res
             },
         )
     })
+}
+
+/// A standalone point body holding one vertex shell at `at` (#30918).
+///
+/// # Errors
+/// [`Error::Argument`] for a coordinate that is not finite.
+pub fn make_point(at: [f64; 3]) -> Result<Body> {
+    let p = point(at)?;
+    run("create_point", |k| primitives::create_point(k, p)).map(Body::new)
+}
+
+/// A standalone wire body built from one connected chain of `curves`, open or closed (#30918).
+///
+/// Consecutive curves must meet end-to-start within the B-rep tolerance; if the last curve's
+/// end meets the first curve's start within that tolerance (including a single closed curve),
+/// the wire closes on its starting vertex.
+///
+/// # Errors
+/// [`Error::Argument`] for an empty or invalid curve list; [`Error::Refused`] when a curve is
+/// shorter than the B-rep tolerance or the curves do not form a connected chain.
+pub fn make_wire(curves: &[crate::sweep::Curve]) -> Result<Body> {
+    if curves.is_empty() {
+        return Err(Error::Argument);
+    }
+    run("create_wire", |k| {
+        let parsed = match crate::sweep::kernel_curves(k, curves) {
+            Ok(c) => c,
+            Err(e) => return Ok(Err(e)),
+        };
+        Ok(primitives::create_wire(k, &parsed)
+            .map(Body::new)
+            .map_err(status))
+    })?
 }
 
 #[cfg(test)]
@@ -2956,6 +3021,270 @@ mod tests {
                 (a * 1.99..=a * 2.01).contains(&b),
                 "expected 2x scaled tol: {a:e} -> {b:e}"
             );
+        }
+    }
+
+    #[test]
+    fn make_point_round_trips_transforms_bounds_and_measures() {
+        use solidcore_record::brep::Shell;
+
+        let p = make_point([3.0, -4.0, 5.0]).unwrap();
+        let (rec, order) = p.to_record().unwrap();
+        assert!(rec.faces.is_empty());
+        assert!(rec.edges.is_empty());
+        assert_eq!(rec.vertices.len(), 1);
+        assert_eq!(rec.vertices[0].point, [3.0, -4.0, 5.0]);
+        assert!(matches!(
+            rec.shells.as_slice(),
+            [Shell::Vertex { vertex: 0 }]
+        ));
+
+        let (lo, hi) = p.bounds().unwrap();
+        assert_eq!(lo, [3.0, -4.0, 5.0]);
+        assert_eq!(hi, [3.0, -4.0, 5.0]);
+
+        let dist = p.vertex_distance(&order, 0, [6.0, 0.0, 5.0]).unwrap();
+        assert!((dist.value - 5.0).abs() < 1e-12, "dist {dist:?}");
+
+        // Round-trip through the record and transform.
+        let (rt, _) = Body::from_record(&rec, true).unwrap();
+        let shift = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [10.0, 2.0, -5.0, 1.0],
+        ];
+        rt.transform(&shift).unwrap();
+        let (rec2, _) = rt.to_record().unwrap();
+        assert_eq!(rec2.vertices[0].point, [13.0, -2.0, 0.0]);
+        let (lo2, hi2) = rt.bounds().unwrap();
+        assert_eq!(lo2, [13.0, -2.0, 0.0]);
+        assert_eq!(hi2, [13.0, -2.0, 0.0]);
+
+        assert_eq!(
+            make_point([f64::NAN, 0.0, 0.0]).err(),
+            Some(Error::Argument)
+        );
+        assert_eq!(
+            make_point([0.0, f64::INFINITY, 0.0]).err(),
+            Some(Error::Argument)
+        );
+    }
+
+    #[test]
+    fn make_wire_builds_open_closed_and_circle_chains_and_refuses_disconnected() {
+        use crate::sweep::Curve as SweepCurve;
+        use solidcore_record::brep::Shell;
+
+        // Open 2-segment wire.
+        let open = make_wire(&[
+            SweepCurve::Line {
+                start: [0.0, 0.0, 0.0],
+                end: [10.0, 0.0, 0.0],
+            },
+            SweepCurve::Line {
+                start: [10.0, 0.0, 0.0],
+                end: [10.0, 5.0, 0.0],
+            },
+        ])
+        .unwrap();
+        let (rec, order) = open.to_record().unwrap();
+        assert!(rec.faces.is_empty());
+        assert_eq!(rec.edges.len(), 2);
+        assert_eq!(rec.vertices.len(), 3);
+        assert!(matches!(
+            rec.shells.as_slice(),
+            [Shell::Wire { edges }] if edges.len() == 2
+        ));
+        let (lo, hi) = open.bounds().unwrap();
+        assert_eq!(lo, [0.0, 0.0, 0.0]);
+        assert_eq!(hi, [10.0, 5.0, 0.0]);
+        let closest = open
+            .edge_closest_point(&order, 0, [4.0, 3.0, 0.0])
+            .unwrap()
+            .unwrap();
+        assert!((closest.distance - 3.0).abs() < 1e-9, "{closest:?}");
+
+        let (rt, _) = Body::from_record(&rec, true).unwrap();
+        let shift = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [1.0, 2.0, 3.0, 1.0],
+        ];
+        rt.transform(&shift).unwrap();
+        let (lo2, hi2) = rt.bounds().unwrap();
+        assert_eq!(lo2, [1.0, 2.0, 3.0]);
+        assert_eq!(hi2, [11.0, 7.0, 3.0]);
+
+        // Closed 3-segment triangle wire: 3 edges, 3 vertices (closed on start vertex).
+        let tri = make_wire(&[
+            SweepCurve::Line {
+                start: [0.0, 0.0, 0.0],
+                end: [6.0, 0.0, 0.0],
+            },
+            SweepCurve::Line {
+                start: [6.0, 0.0, 0.0],
+                end: [3.0, 4.0, 0.0],
+            },
+            SweepCurve::Line {
+                start: [3.0, 4.0, 0.0],
+                end: [0.0, 0.0, 0.0],
+            },
+        ])
+        .unwrap();
+        let (tri_rec, _) = tri.to_record().unwrap();
+        assert!(tri_rec.faces.is_empty());
+        assert_eq!(tri_rec.edges.len(), 3);
+        assert_eq!(tri_rec.vertices.len(), 3);
+        let (tri_rt, _) = Body::from_record(&tri_rec, true).unwrap();
+        assert_eq!(tri_rt.to_record().unwrap().0.edges.len(), 3);
+
+        // Single closed circle wire: 1 edge, 1 vertex.
+        let circle = make_wire(&[SweepCurve::Arc {
+            center: [0.0, 0.0, 0.0],
+            axis: [0.0, 0.0, 1.0],
+            reference: [1.0, 0.0, 0.0],
+            radius: 5.0,
+            start: 0.0,
+            end: std::f64::consts::TAU,
+        }])
+        .unwrap();
+        let (circ_rec, _) = circle.to_record().unwrap();
+        assert!(circ_rec.faces.is_empty());
+        assert_eq!(circ_rec.edges.len(), 1);
+        assert_eq!(circ_rec.vertices.len(), 1);
+        let (clo, chi) = circle.bounds().unwrap();
+        assert!((clo[0] + 5.0).abs() < 1e-6 && (chi[0] - 5.0).abs() < 1e-6);
+
+        // Empty, too-short, and disconnected wires are refused with typed errors.
+        assert_eq!(make_wire(&[]).err(), Some(Error::Argument));
+        let short_single = make_wire(&[SweepCurve::Line {
+            start: [0.0, 0.0, 0.0],
+            end: [1e-8, 0.0, 0.0],
+        }]);
+        assert!(
+            matches!(short_single, Err(Error::Refused { .. })),
+            "expected Refused for too-short single wire edge, got {short_single:?}"
+        );
+        let short_in_chain = make_wire(&[
+            SweepCurve::Line {
+                start: [0.0, 0.0, 0.0],
+                end: [5.0, 0.0, 0.0],
+            },
+            SweepCurve::Line {
+                start: [5.0, 0.0, 0.0],
+                end: [5.0 + 1e-8, 0.0, 0.0],
+            },
+        ]);
+        assert!(
+            matches!(short_in_chain, Err(Error::Refused { .. })),
+            "expected Refused for too-short segment in wire chain, got {short_in_chain:?}"
+        );
+        // Near-threshold closed circles: a circle of radius 1.62e-6 has exact circumference
+        // 2*pi*1.62e-6 ~= 1.018e-5 > 1e-5 (accepted even though its 5-chord length is < 1e-5),
+        // while radius 1.5e-6 has circumference ~= 9.425e-6 <= 1e-5 (refused).
+        let near_above = make_wire(&[SweepCurve::Arc {
+            center: [0.0, 0.0, 0.0],
+            axis: [0.0, 0.0, 1.0],
+            reference: [1.0, 0.0, 0.0],
+            radius: 1.62e-6,
+            start: 0.0,
+            end: std::f64::consts::TAU,
+        }])
+        .unwrap();
+        let (na_rec, _) = near_above.to_record().unwrap();
+        assert_eq!(na_rec.edges.len(), 1);
+        assert_eq!(na_rec.vertices.len(), 1);
+        let near_below = make_wire(&[SweepCurve::Arc {
+            center: [0.0, 0.0, 0.0],
+            axis: [0.0, 0.0, 1.0],
+            reference: [1.0, 0.0, 0.0],
+            radius: 1.5e-6,
+            start: 0.0,
+            end: std::f64::consts::TAU,
+        }]);
+        assert!(
+            matches!(near_below, Err(Error::Refused { .. })),
+            "expected Refused for sub-tolerance closed circle, got {near_below:?}"
+        );
+        // Length boundary on a line: below tolerance is refused as too short, exact tolerance
+        // (inconclusive rounding bracket straddling tol) is refused with the distinct unproved
+        // refusal rather than constructing an edge of length == tol, and above tolerance succeeds.
+        let tol = 1e-5_f64;
+        let line_below = make_wire(&[SweepCurve::Line {
+            start: [0.0, 0.0, 0.0],
+            end: [0.5 * tol, 0.0, 0.0],
+        }]);
+        assert!(
+            matches!(
+                line_below,
+                Err(Error::Refused {
+                    reason: "wire curve is shorter than tolerance",
+                    ..
+                })
+            ),
+            "expected WireCurveTooShort below tolerance, got {line_below:?}"
+        );
+        let line_exact = make_wire(&[SweepCurve::Line {
+            start: [0.0, 0.0, 0.0],
+            end: [tol, 0.0, 0.0],
+        }]);
+        assert!(
+            matches!(
+                line_exact,
+                Err(Error::Refused {
+                    reason: "wire curve length could not be proved greater than tolerance",
+                    ..
+                })
+            ),
+            "expected WireCurveLengthNotProved at exact tolerance, got {line_exact:?}"
+        );
+        let line_above = make_wire(&[SweepCurve::Line {
+            start: [0.0, 0.0, 0.0],
+            end: [2.0 * tol, 0.0, 0.0],
+        }])
+        .unwrap();
+        let (la_rec, _) = line_above.to_record().unwrap();
+        assert_eq!(la_rec.edges.len(), 1);
+        assert_eq!(la_rec.vertices.len(), 2);
+        let gap = make_wire(&[
+            SweepCurve::Line {
+                start: [0.0, 0.0, 0.0],
+                end: [5.0, 0.0, 0.0],
+            },
+            SweepCurve::Line {
+                start: [6.0, 0.0, 0.0],
+                end: [10.0, 0.0, 0.0],
+            },
+        ]);
+        assert!(
+            matches!(gap, Err(Error::Refused { .. })),
+            "expected Refused for disconnected wire, got {gap:?}"
+        );
+
+        // Closure boundary on single-curve wires matches multi-curve wires: exact endpoint gap
+        // <= tol closes (1 vertex), gap > tol stays open (2 vertices).
+        for (label, gap_len, want_vertices) in [
+            ("below tol", 0.5 * tol, 1_usize),
+            ("equal tol", tol, 1_usize),
+            ("above tol", 2.0 * tol, 2_usize),
+        ] {
+            // Clamped cubic NURBS with exact endpoints [0, 0, 0] and [gap_len, 0, 0].
+            let loop_curve = SweepCurve::Nurbs {
+                degree: 3,
+                points: vec![
+                    [0.0, 0.0, 0.0, 1.0],
+                    [5.0, 5.0, 0.0, 1.0],
+                    [10.0, 0.0, 0.0, 1.0],
+                    [gap_len, 0.0, 0.0, 1.0],
+                ],
+                knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+            };
+            let w = make_wire(&[loop_curve]).unwrap();
+            let (w_rec, _) = w.to_record().unwrap();
+            assert_eq!(w_rec.edges.len(), 1, "{label}: edge count");
+            assert_eq!(w_rec.vertices.len(), want_vertices, "{label}: vertex count");
         }
     }
 }

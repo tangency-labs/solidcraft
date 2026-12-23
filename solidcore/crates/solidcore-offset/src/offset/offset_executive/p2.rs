@@ -102,6 +102,7 @@ use crate::kernel::Kernel;
 use crate::math::Vec3;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::query::api_queries::{brep_is_closed_manifold, brep_is_manifold_solid, BrepRef};
+use crate::query::trim_onto_domain::trim_onto_domain;
 
 use crate::topology::brep::p1 as bp1;
 use crate::topology::brep::p3 as bp3;
@@ -213,6 +214,60 @@ fn thread_cylinder_extension_trims(
     }
     Ok(trims)
 }
+
+/// Whether the trims of `face`, on its extended surface, pass its original domain `original` by
+/// no more than its coordinates' rounding: put back on the domain they are proved to move, over
+/// their whole length, by at most [`ROUNDING_ULPS`] of the largest coordinate at the domain's
+/// corners, the smaller of two opposite ones ([`trim_onto_domain`]). `false` where that is not proved, and where no trim passes a side
+/// across which the net of `own`, the face's surface before it was extended, is curved.
+///
+/// Such a trim is on the side: far from the origin the curve is stored no closer. Kept on the
+/// extension it would run in the first strip past the side, 1e-5 of the domain wide, whose
+/// derivatives are differences of points stored to the same rounding: at 2e5 they are off by 4e-4
+/// of their size there, and the body's volume, though right, did not converge at the 1e-8 the
+/// applications ask (solidcraft#32235). Across a side where the net is of degree 1 (a plane's, a
+/// cylinder's ends) the extension is the same line made longer, with no such strip, and the face
+/// stays on it.
+///
+/// # Errors
+///
+/// Those of the face's trims, its surface and its net.
+fn passes_by_rounding(
+    k: &Kernel,
+    b: &Brep,
+    face: FaceId,
+    own: &crate::surface::surface::Surface,
+    original: &Extent2d,
+) -> Result<bool> {
+    use crate::nurbs::b_spline_surface::p1::SurfParamType;
+    let surface = present(
+        b.face(face)?.surface.as_ref(),
+        OP_EXTENDED,
+        OFFSET_FACE_NO_SURFACE,
+    )?;
+    let (lo, hi) = (
+        surface.evaluate_point(k, original.min())?,
+        surface.evaluate_point(k, original.max())?,
+    );
+    let size = |p: crate::math::Point3| p.x.abs().max(p.y.abs()).max(p.z.abs());
+    let allowed = ROUNDING_ULPS * f64::EPSILON * size(lo).min(size(hi));
+    let mut past = [false; 2];
+    for (_, trim) in face_trims(b, face, |_| true)? {
+        match trim_onto_domain(k, surface, &trim, original)? {
+            Some(onto) if onto.shift <= allowed => {
+                past = [past[0] || onto.past[0], past[1] || onto.past[1]];
+            }
+            _ => return Ok(false),
+        }
+    }
+    Ok((past[0] && own.degree_with_nurb(k, SurfParamType::U)? > 1)
+        || (past[1] && own.degree_with_nurb(k, SurfParamType::V)? > 1))
+}
+
+/// The rounding [`passes_by_rounding`] allows, in units of the largest coordinate's last place:
+/// a point of a rational surface is a quotient of sums of nine or more rounded products, each
+/// stored to half a unit, and two such points are compared.
+const ROUNDING_ULPS: f64 = 8.0;
 
 /// Recover the trims on a certified thread-end round when the fitted UV
 /// curve extends past the original net. A clamped nonrational control
@@ -625,11 +680,75 @@ fn face_regularity(
     uv_box: [f64; 4],
     least: Option<crate::offset::construction::sheets::LeastWall>,
 ) -> Result<crate::offset::construction::sheets::Regularity> {
-    use crate::offset::construction::sheets::{certify_regular_knowing, certify_regular_on};
-    Ok(match TrimmedFace::of(kernel, original, face, uv_box)? {
-        Some(region) => certify_regular_on(kernel, base, distance, Some(uv_box), &region, None)?,
-        None => certify_regular_knowing(kernel, base, distance, Some(uv_box), least)?,
-    })
+    use crate::offset::construction::sheets::{
+        certify_regular_knowing, certify_regular_on, fold_at_least_wall, FaceRegion,
+    };
+    let trimmed = TrimmedFace::of(kernel, original, face, uv_box)?;
+    let region = trimmed.as_ref().map(|t| t as &dyn FaceRegion);
+    // the box's least radius, where its point is the face's own and the offset is proved to fold
+    // there, is the whole answer: neither the forms nor a second search for the radius
+    if let Some(folds) = least.and_then(|least| fold_at_least_wall(base, distance, region, least)) {
+        return Ok(folds);
+    }
+    match region {
+        Some(region) => certify_regular_on(kernel, base, distance, Some(uv_box), region, None),
+        None => certify_regular_knowing(kernel, base, distance, Some(uv_box), least),
+    }
+}
+
+/// Not upstream (#36794): whether the offset of `face` by an executive's `distance` (negative
+/// inwards) is a sheet proved to fold at the point where the face curves tightest on that side.
+/// Such an offset is refused ([`refuse_singular_or_folding_offset`]), so a net fitted to it is work
+/// thrown away. A face that gets no sheet (a round thinner than the wall, which closes and is mated
+/// across) is `false`: its body is still built. `false` says nothing more.
+///
+/// # Errors
+///
+/// A cancel or an empty fuel tank. A face that cannot be tested here is `false`.
+pub(super) fn offset_proved_to_fold(
+    kernel: &Kernel,
+    original: &Brep,
+    face: FaceId,
+    distance: f64,
+    extended: bool,
+) -> Result<bool> {
+    use crate::offset::construction::sheets::{fold_at_least_wall, least_wall_at, FaceRegion};
+    let test = || -> Result<bool> {
+        let creator = crate::offset::offset_geometry_creation::OffsetGeometryCreation::new(
+            distance.abs(),
+            original.tolerance(),
+        );
+        let faceuse = select_offset_faceuse(original, face, extended, distance < 0.0, OP_EXTENDED)?;
+        let (surface, _) = super::face::build(kernel, &creator, original, faceuse, true)?;
+        let Some(crate::surface::surface::SurfaceKind::OffsetSurface(offset)) =
+            surface.as_ref().map(crate::surface::surface::Surface::kind)
+        else {
+            return Ok(false);
+        };
+        let Some(nurb) = crate::topology::brep::p3::with_nurb(kernel, offset.base_surface())?
+        else {
+            return Ok(false);
+        };
+        let Some(base) = nurb.gw_nurb() else {
+            return Ok(false);
+        };
+        let signed = offset.offset_distance();
+        let domain = crate::topology::face::p2::uv_domain(original, face)?;
+        let uv_box = [domain.min.x, domain.max.x, domain.min.y, domain.max.y];
+        let Some(least) = least_wall_at(kernel, base, signed, Some(uv_box))?
+            .filter(|least| least.radius < signed.abs())
+        else {
+            return Ok(false);
+        };
+        // as [`face_regularity`] takes it: the whole box where the trims cannot be bounded
+        let trimmed = TrimmedFace::of(kernel, original, face, uv_box)?;
+        let region = trimmed.as_ref().map(|t| t as &dyn FaceRegion);
+        Ok(fold_at_least_wall(base, signed, region, least).is_some())
+    };
+    match test() {
+        Err(e) if e.is_cancelled() || e.is_out_of_fuel() => Err(e),
+        tested => Ok(tested.unwrap_or(false)),
+    }
 }
 
 /// Not upstream (solidcraft#36479): whether the inset by `wall` (> 0) of face `face` of the
@@ -1782,7 +1901,13 @@ pub fn offset_brep(
     let mut executive = configured_executive(original, options);
     // (not upstream) a runaway fit's offset is built to a coarser tolerance, which its result
     // states ([`super::p1::runaway_fit_tolerance`]); any other keeps the body's
-    let runaway = super::p1::runaway_fit_tolerance(kernel, original, options.distance, &[])?;
+    let runaway = super::p1::runaway_fit_tolerance(
+        kernel,
+        original,
+        options.distance,
+        options.extend_convex_edges,
+        &[],
+    )?;
     if let Some(coarse) = runaway {
         executive.set_approximation_tol_3d(coarse);
     }
@@ -3010,6 +3135,15 @@ impl OffsetExecutive {
                 super::breakthrough::mark_void_side_orientations(self, original, notifications)?;
                 self.set_merge_results(true);
             }
+            // (not upstream) stitched, not merged, a local operation's faces keep their ids
+            let moved_skin = if self.operation() == OffsetOperation::LocalOperation
+                && !self.merge_results()
+                && brep_is_manifold_solid(original)?
+            {
+                super::breakthrough::skin_of_moved(self, original)?
+            } else {
+                BTreeMap::new()
+            };
 
             let mut result = self.piecewise_merge(kernel, original, Some(&mut *notifications))?;
             // (WR-341: this also runs for a solid input whatever `m_bCreateOffsetSolid`
@@ -3030,6 +3164,17 @@ impl OffsetExecutive {
             // WR-455 (#855; tangency-labs/smlib@601d804): [`stitch_merged_offset`].
             let to_be_solid = self.create_offset_solid() || brep_is_manifold_solid(original)?;
             stitch_merged_offset(kernel, &mut result, to_be_solid)?;
+            // (not upstream, solidcraft#32440) The merge can fail on a face rebuilt with its seam
+            // (`resolve_crossing_loops`), as where a wall only just dips through an open face's
+            // plane: it leaves two edges in one place, and the cavity is open there.
+            // `make_manifold` then drops the walls of the open part without a message, so the
+            // body is refused here, as it was before such a face was rebuilt.
+            if self.rebuilt_with_seam
+                && super::merge::leaves_doubled_edge(kernel, &result, 10.0 * original.tolerance())?
+            {
+                let what = crate::error::offset::Unsoundness::NotManifoldSolid;
+                return Err(Failure::new(OP_EXTENDED, OffsetFailure::Unsound { what }).into_error());
+            }
             // (not upstream, #34749) seams welded past the body's limit: one curve between
             // their two faces ([`super::wide_seams`]). Not for a local operation: its kept
             // edges and their vertices must not move, so it keeps `main`'s result (#34749
@@ -3134,6 +3279,39 @@ impl OffsetExecutive {
                 if !material.is_empty() {
                     crate::topology::brep::p5::set_alternating_void_flags(&mut result)?;
                 }
+                // (not upstream) the outer skin did not close and was dropped, and the hollows
+                // of the body or its other pieces were kept as the body: refused as the same skin
+                // alone is
+                if super::breakthrough::moved_skin_lost(&result, &moved_skin)? {
+                    let what = crate::error::offset::Unsoundness::NotManifoldSolid;
+                    return Err(SolidError::offset(
+                        OP_EXTENDED,
+                        OffsetFailure::Unsound { what },
+                    ));
+                }
+            }
+            // (not upstream, solidcraft#32440) After a face is rebuilt with its seam, the merge
+            // can still lose a pocket of the cavity and close the rest into a sound body: where
+            // the open face's copy comes out with a wrong outline, the pocket stays solid and
+            // nothing else says so. Points that every correct shell hollows are tried against
+            // the regions kept (`cavity::solid_where_hollow`); where one is solid, the body is
+            // refused, as it was before such a face was rebuilt.
+            if self.rebuilt_with_seam
+                && manifold_ok
+                && self.operation() == OffsetOperation::SolidOffset
+                && brep_is_manifold_solid(original)?
+                && super::cavity::solid_where_hollow(
+                    kernel,
+                    original,
+                    self.shell_faces(),
+                    self.offset_distance().abs(),
+                    self.approximation_tol_3d(),
+                    &result,
+                )?
+                .is_some()
+            {
+                let what = crate::error::offset::Unsoundness::NotManifoldSolid;
+                return Err(Failure::new(OP_EXTENDED, OffsetFailure::Unsound { what }).into_error());
             }
             let _ = self.take_offset_brep();
             Ok(result)
@@ -3618,6 +3796,7 @@ impl OffsetExecutive {
         }
         let surfaces = &self.local_surfaces;
         let faces = &self.local_faces;
+        let round = self.carries_round;
         let mut moves = |k: &Kernel, b: &Brep, f: FaceId, v: VertexId| -> Result<f64> {
             let Some(surface) = faces
                 .iter()
@@ -3668,7 +3847,8 @@ impl OffsetExecutive {
                             None => return Ok(false),
                         },
                     };
-                    let extended = match super::reach::extended_by_margin(k, wall, margin) {
+                    let extended = match super::reach::carried_on_by_margin(k, wall, margin, round)
+                    {
                         Ok(extended) => extended,
                         Err(e) if e.is_unported_or_cancelled() => return Err(e),
                         Err(_) => return Ok(false),
@@ -4245,7 +4425,8 @@ impl OffsetExecutive {
         // (`eliminate_closed_bands`)
         if self.is_collapsed_face(id)
             && (self.operation() == OffsetOperation::LocalOperation
-                || self.eliminated_bands.iter().any(|&(f, _)| f == id))
+                || self.eliminated_bands.iter().any(|&(f, _)| f == id)
+                || self.eliminated_strips.contains_key(&id))
         {
             return Ok(());
         }
@@ -4924,8 +5105,22 @@ impl OffsetExecutive {
                 } else {
                     None
                 };
+                // (not upstream, solidcraft#32235: trims that pass the original domain by their
+                // rounding alone are on its side, and are made again on it)
                 let (trim_domain, kept_trims) = match &round_trims {
                     Some(trims) => (&original_domain, trims),
+                    None if trim_domain
+                        .is_contained_by(&extension_domain, crate::math::EFF_ZERO)
+                        && passes_by_rounding(
+                            kernel,
+                            &temporary,
+                            id,
+                            &original_surface,
+                            &original_domain,
+                        )? =>
+                    {
+                        (&original_domain, &kept_trims)
+                    }
                     None => (&trim_domain, &kept_trims),
                 };
                 let _ = choose_extended_domain(
@@ -5396,18 +5591,24 @@ pub(crate) fn copy_local_sweep_attributes(
 
 /// (not upstream) [`shell_brep_simple_reporting`]'s body, without its report of the seam
 /// turns that failed: such a turn moves no point of the body (`shell_seams`), so a caller
-/// that only takes the body loses nothing of it.
+/// that only takes the body loses nothing of it. Where the parted tangent edges are mated
+/// ([`Kernel::mate_parted_tangent_edges`]), the shell's sharp trims are mended too
+/// (`mend_sharp_trims`).
 ///
 /// # Errors
 ///
-/// Those of [`shell_brep_simple_reporting`].
+/// Those of [`shell_brep_simple_reporting`]; a cancellation of the mending.
 pub fn shell_brep_simple(
     kernel: &mut Kernel,
     original: &Brep,
     options: ShellOptions,
     faces: &[FaceId],
 ) -> Result<Brep> {
-    shell_brep_simple_reporting(kernel, original, options, faces).map(|made| made.shell)
+    let mut made = shell_brep_simple_reporting(kernel, original, options, faces)?.shell;
+    if kernel.mate_parted_tangent_edges {
+        super::step_gaps::mend_sharp_trims(kernel, &mut made)?;
+    }
+    Ok(made)
 }
 
 /// A shell of [`shell_brep_simple_reporting`]: the body, and the seam turns that failed.
@@ -5463,6 +5664,25 @@ pub fn shell_brep_simple_reporting(
     if options.offset.distance >= 0.0 {
         return Err(refused);
     }
+    // (not upstream, solidcraft#34749) a strip whose inset closes along a part of its length is
+    // split there (`closing_strips`), and the shell tried again; where that is refused too, the
+    // first refusal stands
+    if options.offset.extend_convex_edges {
+        let tan_tol = tangency_tol_of(kernel, original, options, faces);
+        let wall = -options.offset.distance;
+        let closes = super::closing_strips::any(kernel, original, faces, wall, tan_tol);
+        let retried = closes.and_then(|closes| {
+            let splits = OpenSplits::JoinedStripsSplit;
+            closes
+                .then(|| shell_trying_clearances(kernel, original, options, faces, splits))
+                .transpose()
+        });
+        match retried {
+            Ok(Some(shell)) => return Ok(shell),
+            Err(e) if e.is_cancelled() => return Err(e),
+            Ok(None) | Err(_) => {}
+        }
+    }
     match super::open_splits::any(kernel, original, faces) {
         Ok(false) => return Err(refused),
         Err(e) if e.is_cancelled() => return Err(e),
@@ -5473,6 +5693,19 @@ pub fn shell_brep_simple_reporting(
         Err(e) if !e.is_cancelled() => Err(refused),
         r => r,
     }
+}
+
+/// The tangency tolerance, in degrees, the offset that shells `original` works with
+/// ([`OffsetExecutive::use_creator_tangency_tol`]): what `closing_strips` tells a smooth edge by.
+fn tangency_tol_of(
+    kernel: &Kernel,
+    original: &Brep,
+    options: ShellOptions,
+    faces: &[FaceId],
+) -> f64 {
+    let mut executive = configured_shell_executive(original, options, faces);
+    executive.use_creator_tangency_tol(kernel);
+    executive.tangency_tol_degrees()
 }
 
 /// [`shell_brep_simple_reporting`] with the open faces' pieces as `splits` says: the shell,
@@ -5825,7 +6058,15 @@ fn shell_cutting_necks(
     else {
         return Ok(None);
     };
-    match super::isolated::shell_offset(kernel, &mut source, options, &open, false, notifications) {
+    match super::isolated::shell_offset(
+        kernel,
+        &mut source,
+        options,
+        &open,
+        false,
+        &super::closing_strips::Splits::default(),
+        notifications,
+    ) {
         Ok(made) if brep_is_manifold_solid(&made)? => Ok(Some(made)),
         Err(e) if e.is_cancelled() => Err(e),
         _ => Ok(None),
@@ -5865,25 +6106,40 @@ fn run_shell_offset(
         let (mut source, mut open) = clipped.unwrap_or_else(|| (attributed, faces.to_vec()));
         // (not upstream, solidcraft#33991) an open face that ends before a wall's offset meets
         // its surface, at a split from the next open face on that surface
-        let joined = splits == OpenSplits::Joined
+        let joined = splits != OpenSplits::Apart
             && super::open_splits::join(kernel, &mut source, &mut open, t)?;
         let sharpened = super::cancel::privately(kernel, |kernel| {
             crate::offset::offset_faces::sharpen_inside_rounds(kernel, &mut source, &open, t)
         })?;
         let seams = super::spline_seams::clear_crossed_seams(kernel, &mut source, &open, t)?;
         let triangles = !open.is_empty() && chart_planar_triangles(kernel, &mut source, &open)?;
-        (was_clipped || joined || sharpened || seams || triangles)
-            .then_some((source, open, triangles))
+        // (not upstream, solidcraft#34749) a strip whose inset closes along a part of its length
+        // is split there, and its closed pieces are taken out; with nothing split the shell
+        // would be refused as it was at first, and that refusal is the one shown
+        let strips = if splits == OpenSplits::JoinedStripsSplit {
+            let tan_tol = tangency_tol_of(kernel, &source, options, &open);
+            let nothing = OffsetFailure::LoopGapUncertified { face: None };
+            super::closing_strips::split(kernel, &mut source, &open, t, tan_tol)?
+                .ok_or_else(|| Failure::new(OP_SHELL, nothing).into_error())?
+        } else {
+            super::closing_strips::Splits::default()
+        };
+        (was_clipped || joined || sharpened || seams || triangles || !strips.closed.is_empty())
+            .then_some((source, open, triangles, strips))
     } else {
         None
     };
-    let Some((mut source, open, triangles)) = regularized else {
+    let Some((mut source, open, triangles, strips)) = regularized else {
         let mut executive = configured_shell_executive(original, options, faces);
         // (not upstream) a runaway fit's offset is built to a coarser tolerance, which its
         // result states ([`super::p1::runaway_fit_tolerance`]); any other keeps the body's
-        if let Some(coarse) =
-            super::p1::runaway_fit_tolerance(kernel, original, options.offset.distance, faces)?
-        {
+        if let Some(coarse) = super::p1::runaway_fit_tolerance(
+            kernel,
+            original,
+            options.offset.distance,
+            options.offset.extend_convex_edges,
+            faces,
+        )? {
             executive.set_approximation_tol_3d(coarse);
         }
         executive.use_creator_tangency_tol(kernel);
@@ -5900,6 +6156,7 @@ fn run_shell_offset(
         options,
         &open,
         triangles,
+        &strips,
         notifications,
     )
 }
@@ -9731,6 +9988,51 @@ mod tests {
             (volume - expected).abs() < 1e-6 * expected,
             "volume {volume}"
         );
+    }
+
+    /// #34749: a shell whose strip is split where its inset closes has the cavity its planes give.
+    /// The block's chamfer widens along `x` (`closing_strips::tests::widening_chamfer`). Inset by
+    /// `t`, the block's other faces bound a box `x0..x1` by `30 - 2 t` square, whose edge
+    /// `y = z = t` the chamfer's inset cuts off from `c` on, where it closes: a section there is a
+    /// triangle with legs `(x - c) / 20`, so `(x1 - c)^3 / 2400` in all. The block itself is
+    /// 36,000 less the chamfer's `(4^3 - 2^3) / 0.3`. With the wide end open, 5 mm (closed up to
+    /// `x = 18.49`); with the narrow end open, 3.6 mm (up to `x = 2.11`).
+    ///
+    /// The split is asked for here; a shell of planes builds without it, to the same volume.
+    #[test]
+    fn a_shell_with_a_strip_split_has_the_volume_of_its_planes() {
+        use super::super::closing_strips::tests::{closes_at, end_face, widening_chamfer};
+        use crate::mass::integrator::properties::brep_volume_default;
+
+        for (t, open_at, x0, x1) in [(5.0, 40.0, 5.0, 40.0), (3.6, 0.0, 0.0, 36.4)] {
+            let mut k = Kernel::default();
+            let b = widening_chamfer(&mut k);
+            let open = [end_face(&b, open_at)];
+            let options = ShellOptions {
+                offset: OffsetOptions {
+                    distance: -t,
+                    extend_convex_edges: true,
+                    merge_results: true,
+                },
+                create_offset_solid: false,
+                merge_sheet_side_walls: false,
+            };
+            let left = 30.0 - 2.0 * t;
+            let open_part = x1 - closes_at(t);
+            let cavity = (x1 - x0) * left * left - open_part * open_part * open_part / 2400.0;
+            let want = 36_000.0 - (64.0 - 8.0) / 0.3 - cavity;
+            for splits in [OpenSplits::JoinedStripsSplit, OpenSplits::Joined] {
+                let mut made = shell_trying_clearances(&mut k, &b, options, &open, splits)
+                    .unwrap_or_else(|e| panic!("{t} {splits:?}: {e}"))
+                    .shell;
+                assert!(brep_is_manifold_solid(&made).unwrap(), "{t} {splits:?}");
+                let got = brep_volume_default(&k, &mut made, 1e-9).unwrap();
+                assert!(
+                    (got - want).abs() < 1e-7 * want,
+                    "{t} {splits:?}: {got} against {want}"
+                );
+            }
+        }
     }
 
     /// Adds to `b` the six faces of the box `lo..hi`, each a separate face of the infinite

@@ -34,6 +34,10 @@
 //!      (never exceeding `edge.tolerance`, or the original certified gap if already larger).
 //! 4. Install the replacement trim with `max_dist_to_surface = 0.0` so no tolerance grows.
 //!
+//! ## Short bridges
+//! [`heal_trim_cusps`] puts a short cubic bridge over each sharp place of a trim, and of its edge's
+//! curve where that is sharp too, before it refits a whole trim ([`bridges`]).
+//!
 //! ## A split where the construction gives the parameter
 //! [`split_sharp_edge_at`] is the exact edge split above for one edge at a parameter its
 //! construction names (the end of a knee known in closed form), where the search of
@@ -76,6 +80,8 @@ use crate::topology::face::p2 as face2;
 use crate::topology::{
     loopuse as lu1, vertex, vertexuse, Brep, EdgeId, EdgeuseId, FaceId, VertexId,
 };
+
+mod bridges;
 
 const OP: &str = "heal::curve_cusps";
 
@@ -169,22 +175,29 @@ pub fn heal_curve_cusps(
 ) -> Result<CurveCuspHealed> {
     let mut out = CurveCuspHealed::default();
     heal_3d_edge_cusps(k, b, env, &mut out)?;
-    heal_2d_uv_trim_cusps(k, b, env, &mut out)?;
+    heal_2d_uv_trim_cusps(k, b, None, env, &mut out)?;
     Ok(out)
 }
 
-/// [`heal_curve_cusps`] for the UV trims alone (`SmBSplineCurve::Test #13`): no edge is split or
-/// refitted, so the body keeps every face, edge and vertex, and only trims change.
+/// Heals the UV trims of `b` that turn too sharply (`SmBSplineCurve::Test #13`), and the curves of
+/// their edges where those do too: no edge is split and none added, so the body keeps every face,
+/// edge and vertex.
+///
+/// In this order, each proved before it is kept: a short bridge over the sharp place within the
+/// edge's tolerance ([`bridges`]); the refit of the whole trim, as in [`heal_curve_cusps`]; the
+/// bridge again, allowed a gap of `most`, which raises the edge's tolerance to the gap it proves.
+/// `most` is the most a caller lets a tolerance grow to; 0 for not at all.
 ///
 /// # Errors
 /// Cancellation and arena/geometry evaluation failures.
 pub fn heal_trim_cusps(
     k: &mut Kernel,
     b: &mut Brep,
+    most: f64,
     env: &mut NotifyEnv<'_>,
 ) -> Result<CurveCuspHealed> {
     let mut out = CurveCuspHealed::default();
-    heal_2d_uv_trim_cusps(k, b, env, &mut out)?;
+    heal_2d_uv_trim_cusps(k, b, Some(most), env, &mut out)?;
     Ok(out)
 }
 
@@ -2001,10 +2014,12 @@ fn try_refit_3d_cusp_edge(
     Ok(None)
 }
 
-/// Phase 2: repairs 2D UV trim curves failing `SmBSplineCurve::Test #13`.
+/// Phase 2: repairs 2D UV trim curves failing `SmBSplineCurve::Test #13`; with `bridges`, by a
+/// short bridge first, and last by one allowed that gap ([`heal_trim_cusps`]).
 fn heal_2d_uv_trim_cusps(
     k: &mut Kernel,
     b: &mut Brep,
+    bridges: Option<f64>,
     env: &mut NotifyEnv<'_>,
     out: &mut CurveCuspHealed,
 ) -> Result<()> {
@@ -2065,6 +2080,9 @@ fn heal_2d_uv_trim_cusps(
                 out.trimmed_edges.push(e);
                 continue;
             }
+            if bridge_trims(k, b, e, bridges.map(|_| 0.0), env, out)? {
+                continue;
+            }
             let edge_tol = edge::tolerance(b, e)?;
             let Some(edge_curve) = b.edge(e)?.curve.as_ref() else {
                 out.refused_trims.push((e, f, CuspRefusal::MissingGeometry));
@@ -2116,13 +2134,35 @@ fn heal_2d_uv_trim_cusps(
                     });
                 }
                 None => {
-                    out.refused_trims
-                        .push((e, f, CuspRefusal::NotCertifiedWithinTolerance));
+                    if !bridge_trims(k, b, e, bridges, env, out)? {
+                        out.refused_trims
+                            .push((e, f, CuspRefusal::NotCertifiedWithinTolerance));
+                    }
                 }
             }
         }
     }
     Ok(())
+}
+
+/// Bridges the sharp places of `e`'s trims ([`bridges`]) within the edge's tolerance, or within
+/// `most` where that is more, and notes the trims healed. Whether it healed any; with no `most`,
+/// nothing is tried.
+fn bridge_trims(
+    k: &Kernel,
+    b: &mut Brep,
+    e: EdgeId,
+    most: Option<f64>,
+    env: &mut NotifyEnv<'_>,
+    out: &mut CurveCuspHealed,
+) -> Result<bool> {
+    let Some(most) = most else {
+        return Ok(false);
+    };
+    let made = bridges::bridge_sharp_places(k, b, e, most, env)?;
+    let healed = !made.is_empty();
+    out.healed_trims.extend(made);
+    Ok(healed)
 }
 
 /// UV domain constraints for clamping closest-point projections.

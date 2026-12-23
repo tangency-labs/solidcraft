@@ -2009,6 +2009,7 @@ fn local_operation_on(
         executive.set_thread_reach(reach, rounded_seam_joined);
     }
     executive.set_local_surfaces(&all_faces, new_list, &moved);
+    executive.find_carries_round(k, b)?;
     executive.set_eliminated_bands(&bands);
     if matches!(attempt, Attempt::BluntEndsExact(_)) {
         executive.set_exact_blunt_ends();
@@ -2194,8 +2195,8 @@ fn refuse_unsound(k: &mut Kernel, b: &Brep, input: &mut InputStanding) -> Result
 ///   tolerance in a radius far below the edge's size: on the outward shell of a flat loft from a
 ///   rounded rectangle into a circle, 0.0001 mm where a wall runs out into the corner beside it,
 ///   where the meeting itself turns nowhere.
-///   [`heal_trim_cusps`](crate::heal::curve_cusps::heal_trim_cusps) fits it again without the
-///   turn, within the same tolerance;
+///   [`heal_trim_cusps`](crate::heal::curve_cusps::heal_trim_cusps) bridges the turn or fits the
+///   trim again without it, within the same tolerance;
 /// - an edge or a vertex a little off its face or its edge (`SmBrep::Test #0` to `#4`): 0.0001 mm
 ///   against a tolerance of 0.00002 on the outward shell of a loft from a square with cut corners
 ///   into a circle. [`heal_bad_gaps`](crate::heal::bad_gaps::heal_bad_gaps) proves how far off it
@@ -2227,7 +2228,10 @@ fn sound_or_healed(k: &mut Kernel, b: &mut Brep, input: &mut InputStanding) -> R
             Some((B_SPLINE_CURVE_TYPE, 13)) if !trims => {
                 trims = true;
                 edit_brep(k, b, |k, b, scope| {
-                    Ok(!heal_trim_cusps(k, b, scope.env)?.healed_trims.is_empty())
+                    // 0: no tolerance is raised here.
+                    Ok(!heal_trim_cusps(k, b, 0.0, scope.env)?
+                        .healed_trims
+                        .is_empty())
                 })
             }
             Some((BREP_TYPE, 0..=4)) if !gaps => {
