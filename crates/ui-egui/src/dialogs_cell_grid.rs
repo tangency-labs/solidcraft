@@ -360,7 +360,9 @@ pub(crate) fn sync_direction(app: &SolveApp, d: &mut crate::dialogs::Dialog) {
     }
     let picked = crate::selection::items(&d.inputs, PROFILES_INPUT).profiles();
     let Some(sketch) = picked.first().map(|(sketch, _)| *sketch) else { return };
-    let profiles: Vec<usize> = picked.iter().filter(|(s, _)| *s == sketch).map(|(_, index)| *index).collect();
+    let mut profiles: Vec<usize> = picked.iter().filter(|(s, _)| *s == sketch).map(|(_, index)| *index).collect();
+    // The order they were picked in never matters, also where only some are looked at.
+    profiles.sort_unstable();
     let mut probe = json!({"sketch": sketch, "profiles": profiles, "distance": PROBE});
     let picked_bodies = crate::selection::items(&d.inputs, BODIES_INPUT);
     // The picked bodies, or those on screen: a hidden body doesn't choose the side.

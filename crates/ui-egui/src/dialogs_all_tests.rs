@@ -1974,6 +1974,14 @@ fn cell_grid_direction_looks_at_every_profile_and_target() {
             assert_eq!(direction(&h), 0, "mode {mode}: material on both sides");
         }
     }
+    // More profiles than are looked at: the order they are picked in still changes nothing.
+    let many: Vec<Sel> = (0..70).map(|i| drawn[usize::from(i == 69)].clone()).collect();
+    let many_turned: Vec<Sel> = many.iter().rev().cloned().collect();
+    let [forward, back] = [many, many_turned].map(|profiles| {
+        open(&mut h, &profiles, Vec::new(), 1);
+        direction(&h)
+    });
+    assert_eq!(forward, back, "70 profiles, first and last to be picked");
     // Only the lower box, picked as its feature: a cut goes down into it.
     open(&mut h, &drawn, vec![Sel::Feature { id: below }], 0);
     assert_eq!(direction(&h), 1, "the target is picked as its feature");
