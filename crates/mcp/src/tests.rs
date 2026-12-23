@@ -4161,6 +4161,38 @@ fn bridged_screenshot_checks_for_labels_before_moving_the_view_or_writing() {
     }
 }
 
+/// `threads: false` goes only to an app that advertises it: an older one would draw the marks
+/// all the same. `threads: true` is what such an app does anyway, so it is sent on.
+#[test]
+fn bridged_screenshot_refuses_threads_false_for_an_older_app() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("shot.png");
+    for supports_threads in [false, true] {
+        std::fs::write(&path, b"existing picture").unwrap();
+        let (addr, seen) = scripted_app(move |req| match req["method"].as_str() {
+            Some("control.capabilities") => json!({"ok": true, "result": {"screenshot_threads": supports_threads}}),
+            Some("ui.render") => {
+                std::fs::write(req["params"]["path"].as_str().unwrap(), b"\x89PNG").unwrap();
+                json!({"ok": true, "result": {}})
+            }
+            _ => json!({"ok": false, "error": "unexpected request"}),
+        });
+        let mut remote = crate::Remote::connect_with_token(&addr, Some("0123456789abcdef0123456789abcdef")).unwrap();
+        let reply = crate::tools::call_tool(&mut remote, "screenshot", &json!({"threads": false, "path": path}));
+        assert_eq!(reply["isError"] == true, !supports_threads, "{reply}");
+        if supports_threads {
+            assert_eq!(seen.lock().unwrap().1, ["control.capabilities", "ui.render"]);
+        } else {
+            assert!(reply["content"][0]["text"].as_str().unwrap().contains("does not take `threads: false`"), "{reply}");
+            assert_eq!(seen.lock().unwrap().1, ["control.capabilities"]);
+            assert_eq!(std::fs::read(&path).unwrap(), b"existing picture");
+            let reply = crate::tools::call_tool(&mut remote, "screenshot", &json!({"threads": true, "path": path}));
+            assert_ne!(reply["isError"], true, "{reply}");
+            assert_eq!(seen.lock().unwrap().1, ["control.capabilities", "ui.render"]);
+        }
+    }
+}
+
 /// `fit: true` asks the app for one fit after the view it turns to: also after `home`, which keeps
 /// a saved home camera as it is, never twice after a standard view, which already fits.
 #[test]

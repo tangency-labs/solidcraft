@@ -207,6 +207,9 @@ pub(crate) const BODY_LABELS_NOT_ADVERTISED: &str = "screenshot: the connected a
 
 pub(crate) const PICTURE_SHOWN_NOT_ADVERTISED: &str = "screenshot: the connected app does not take `isolate`, `hide` and `opacity` for one picture; update it, or set them with browser.visibility and browser.opacity";
 
+pub(crate) const THREADS_NOT_ADVERTISED: &str =
+    "screenshot: the connected app does not take `threads: false` and would draw the thread marks; update it, or leave `threads` out";
+
 /// What a call refused at the app's connection limit says (#10967): the app ran nothing, so
 /// `batch` says that, not that the steps may have run.
 pub(crate) const REFUSED_UNRUN: &str = "refused this call without running it";

@@ -1024,7 +1024,8 @@ drawn from a copy: the design, what it shows and its undo history stay as they a
 that names nothing is an error. The control channel's `ui.render` takes the same keys. An app
 too old to take them ignores them, so a client checks `control.capabilities` for
 `screenshot_shown` first; the bridged MCP server does, and refuses them for such an app rather
-than drawing the design as it is.
+than drawing the design as it is. It refuses `threads: false` in the same way for an app that
+does not advertise `screenshot_threads`, as that app would draw the thread marks.
 
 ### Resources, subscriptions, prompts, and completions
 
