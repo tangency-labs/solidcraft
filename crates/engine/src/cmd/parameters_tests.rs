@@ -3098,6 +3098,37 @@ fn a_mate_conflict_warning_gives_the_gap_in_the_designs_unit_and_undo_is_unchang
     assert_eq!(expr_of(&mut s, "G"), "0.3 in");
 }
 
+#[test]
+fn a_parameter_change_that_stops_a_mate_working_altogether_says_so() {
+    let mut s = Session::default();
+    plate_and_block(&mut s, "5 mm");
+    // 5 mm while G is 5 mm; a division by zero, so the mate is not applied, once G is 8 mm.
+    second_mate(&mut s, "10 mm / (G - 8 mm) * 1 mm + 5 mm + (10/3) * 1 mm");
+    let changed = run(&mut s, "parameters.change", json!({"name": "G", "expression": "8 mm"}));
+    let listed = run(&mut s, "joint.list", json!({}));
+    let warnings = changed["mate_warnings"].as_array().unwrap_or_else(|| panic!("no mate_warnings in {changed}; joint.list: {listed}"));
+    assert_eq!(warnings.len(), 1, "{changed}");
+    let line = warnings[0].as_str().unwrap_or_default();
+    for part in ["D2", "Plate", "Block", "no longer holds", "joint.list shows the error"] {
+        assert!(line.contains(part), "`{part}` missing from: {line}");
+    }
+    // Still not applied after another change: it did not hold before that one either.
+    let again = run(&mut s, "parameters.change", json!({"name": "G", "expression": "8 mm"}));
+    assert!(again.get("mate_warnings").is_none(), "{again}");
+}
+
+#[test]
+fn a_parameter_change_to_an_already_broken_mate_does_not_say_it_broke_again() {
+    let mut s = Session::default();
+    plate_and_block(&mut s, "5 mm");
+    second_mate(&mut s, "10 mm - G");
+    // 6 mm apart, then 4 mm: the second change brings the mates closer, it breaks nothing.
+    let broke = run(&mut s, "parameters.change", json!({"name": "G", "expression": "8 mm"}));
+    assert_eq!(broke["mate_warnings"].as_array().map(Vec::len), Some(1), "{broke}");
+    let closer = run(&mut s, "parameters.change", json!({"name": "G", "expression": "7 mm"}));
+    assert!(closer.get("mate_warnings").is_none(), "{closer}");
+}
+
 /// A group id is kept only up to the format's largest id. An explicit id near it left no room,
 /// and a later group was accepted, then dropped when the design was reopened.
 #[test]
