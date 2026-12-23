@@ -11,6 +11,7 @@ use egui::Pos2;
 use solidcraft_engine::geom::prelude::*;
 
 use crate::SolveApp;
+use crate::sketch_view::tool_sketch;
 use crate::viewport::Proj;
 
 /// How near (screen points) the pointer reads a sketch point's exact place: the reach the
@@ -40,10 +41,10 @@ pub(crate) fn idle_point(app: &SolveApp, proj: &Proj, pointer: Pos2) -> Option<V
     if !app.preferences.sketch_cursor_coordinates || app.tool.is_some() {
         return None;
     }
-    let sid = app.session.active_sketch?;
-    let world = crate::open_meshing::shown_world(app);
+    let hand = tool_sketch(app)?;
+    let world = hand.shown_world(app);
     // A 3D sketch's points leave its plane: X and Y on it would not say where the pointer is.
-    let ss = world.sketch(sid).filter(|ss| !ss.sketch.view.three_d)?;
+    let ss = world.sketch(hand.id()).filter(|ss| !ss.sketch.view.three_d)?;
     // The nearest shown point under the pointer, from the sketch as drawn this frame: not the
     // selection hover, which a selection filter can turn off and which can hold a dragged
     // point's place from before the drag.

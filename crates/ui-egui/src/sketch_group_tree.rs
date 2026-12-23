@@ -13,6 +13,7 @@ use crate::{
     SolveApp,
     browser::{Row, Spec, node_row},
     context_menu::Target,
+    sketch_view::{InHand, tool_sketch},
     ui_kit::browser::{How, Rows},
 };
 
@@ -107,8 +108,7 @@ pub(crate) fn select_members(app: &mut SolveApp, group: &str) {
 
 /// The member curves of group `group` of the sketch being edited, as selection items.
 fn members(app: &SolveApp, group: &str) -> Option<Vec<Sel>> {
-    let sketch = app.session.active_sketch?;
-    let sk = app.session.doc.sketch(sketch).ok()?;
+    let sk = tool_sketch(app)?.record(&app.session)?;
     Some(sk.groups.iter().find(|b| b.id == group)?.curves.iter().map(|id| Sel::SketchCurve { id: id.clone(), sketch: None }).collect())
 }
 
@@ -129,8 +129,7 @@ pub(crate) fn select_range(app: &mut SolveApp, sketch: u64, how: Option<&How>, r
 
 /// A member curve of group `group` in the sketch being edited, as a selection item.
 pub(crate) fn a_member(app: &SolveApp, group: &str) -> Option<Sel> {
-    let sketch = app.session.active_sketch?;
-    let sk = app.session.doc.sketch(sketch).ok()?;
+    let sk = tool_sketch(app)?.record(&app.session)?;
     let id = sk.groups.iter().find(|b| b.id == group)?.curves.first()?.clone();
     Some(Sel::SketchCurve { id, sketch: None })
 }
@@ -200,9 +199,8 @@ pub(crate) fn close_contents(app: &mut SolveApp, group: &str) {
 
 /// Group `group`'s label in the sketch being edited.
 fn group_label(app: &SolveApp, group: &str) -> String {
-    app.session
-        .active_sketch
-        .and_then(|id| app.session.doc.sketch(id).ok())
+    tool_sketch(app)
+        .and_then(|hand| hand.record(&app.session))
         .and_then(|sk| sk.groups.iter().find(|b| b.id == group).map(label))
         .unwrap_or_else(|| group.to_string())
 }
@@ -242,7 +240,7 @@ fn member_sels(group: &solidcraft_engine::sketch::SketchGroup) -> impl Iterator<
 /// edited put in place of all the group's members: a click takes a group whole, never one of its
 /// members. A group open for editing its contents is not taken whole.
 pub(crate) fn whole_groups(session: &solidcraft_engine::Session, items: Vec<Sel>) -> Vec<Sel> {
-    let Some(sk) = session.active_sketch.and_then(|id| session.doc.sketch(id).ok()) else { return items };
+    let Some(sk) = InHand::of(session).and_then(|hand| hand.record(session)) else { return items };
     if sk.groups.iter().all(|b| b.is_open()) {
         return items;
     }
@@ -265,7 +263,7 @@ pub(crate) fn whole_groups(session: &solidcraft_engine::Session, items: Vec<Sel>
 /// not at all: a window or a lasso (`crossing` false) takes a group when it takes every one of
 /// its shown curves, a crossing box when it takes any of its curves or points.
 pub(crate) fn box_groups(session: &solidcraft_engine::Session, items: Vec<Sel>, crossing: bool) -> Vec<Sel> {
-    let Some(sk) = session.active_sketch.and_then(|id| session.doc.sketch(id).ok()) else { return items };
+    let Some(sk) = InHand::of(session).and_then(|hand| hand.record(session)) else { return items };
     if sk.groups.iter().all(|b| b.is_open()) {
         return items;
     }
@@ -299,6 +297,6 @@ pub(crate) fn box_groups(session: &solidcraft_engine::Session, items: Vec<Sel>, 
 
 /// The label of the group open in the sketch being edited, and its id.
 pub(crate) fn open_group(app: &SolveApp) -> Option<(String, String)> {
-    let sk = app.session.active_sketch.and_then(|id| app.session.doc.sketch(id).ok())?;
+    let sk = tool_sketch(app)?.record(&app.session)?;
     sk.open_group_now().map(|b| (label(b), b.id.clone()))
 }

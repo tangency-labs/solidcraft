@@ -254,7 +254,7 @@ pub(crate) fn switcher_available(app: &crate::SolveApp) -> bool {
     app.applying.is_none()
         && app.pending_feature_edit.is_none()
         && app.editing_state.is_none()
-        && (app.dialog.is_none() || app.session.active_sketch.is_some())
+        && (app.dialog.is_none() || crate::sketch_view::InHand::of(&app.session).is_some())
         && !app.file_load_holds()
 }
 

@@ -116,11 +116,7 @@ fn follow(app: &mut SolveApp, ui: &mut egui::Ui, canvas: &Canvas<'_>, input: &Ca
         sketch_drag::drag(app, ui, resp, proj, drag_at, hover, mods);
     }
     end_lost_sketch_drag(app, ui);
-    let box_free = primary_nav.is_none()
-        && mode.is_none()
-        && (hold_box || (app.tool.is_none() && !held))
-        && !app.dialog.as_ref().is_some_and(crate::sketch_move_ui::placing_anchor)
-        && !sketch_dragging(app);
+    let box_free = primary_nav.is_none() && mode.is_none() && (hold_box || (app.tool.is_none() && !held)) && !sketch_dragging(app);
     if box_free {
         tools.box_drag(app, hold_box);
     } else {
@@ -167,9 +163,7 @@ fn clicks(app: &mut SolveApp, tools: &tool_input::ToolInput<'_>, p: Pos2, clicke
     let held = crate::tool_modifiers::Held::from_modifiers(mods);
     let (add, toggle) = crate::tool_modifiers::selection_click(held, app.preferences.selection_shift_add_only);
     if resp.clicked() && !taken && !accepted {
-        if crate::sketch_move_ui::anchor_click(app, proj, p) {
-            // Setting the anchor must never replace the entity selection.
-        } else if crate::pencil::tap_ends_chain(app, proj, p) {
+        if crate::pencil::tap_ends_chain(app, proj, p) {
             crate::tools::finish(app);
         } else if app.tool.is_some() {
             crate::tools::on_click(app, proj, p, mods.shift);
@@ -178,7 +172,7 @@ fn clicks(app: &mut SolveApp, tools: &tool_input::ToolInput<'_>, p: Pos2, clicke
                 Some((hit, Some(sel))) => dialog_click(app, &hit, sel, add),
                 _ => dialog_missed(app, proj, p, clicked.hits),
             }
-        } else if !crate::sketch_text_handles::over(app, proj, p) {
+        } else {
             select_at(app, proj, p, clicked.candidate, (add, toggle), double);
         }
         crate::dim_view::tap_size::note_selection(app, ui.ctx());
@@ -206,24 +200,15 @@ fn select_at(app: &mut SolveApp, proj: &Proj, p: Pos2, candidate: Candidate, (ad
     crate::select_other::note_click(app, p, sel.filter(|_| !add));
 }
 
-/// Opens what a double-click edits: a pattern, a dimension's value, a group or a text, else selects
-/// the chain joined to the curve.
+/// Opens what a double-click edits: a dimension's value or a group, else selects the chain joined to
+/// the curve. A sheet's sketch has no patterns and no text.
 fn double_click(app: &mut SolveApp, p: Pos2, add: bool) {
     if app.dialog.is_some() {
         crate::sketch_modify_ui::double_click_entities(app);
         return;
     }
-    let edits = !crate::dim_view::editing()
-        && (crate::sketch_modify_ui::double_click_pattern(app, p)
-            || crate::dim_view::double_click(app, p)
-            || crate::sketch_group_canvas::double_click(app, p));
-    if edits {
-        return;
-    }
-    if let Some(entity) = crate::sketch_text::selected_entity(app) {
-        crate::sketch_text::open(app, &entity);
-    }
-    if !double_click_group_member(app) {
+    let edits = !crate::dim_view::editing() && (crate::dim_view::double_click(app, p) || crate::sketch_group_canvas::double_click(app, p));
+    if !edits && !double_click_group_member(app) {
         select_chain(app, add);
     }
 }
@@ -257,14 +242,10 @@ fn draw(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &P
     crate::select_other::show_area_chips(app, ui.ctx());
     crate::dim_view::tap_size::show(app, ui, proj);
     crate::dim_view::show(app, ui, painter, proj);
-    crate::sketch_text_handles::show(app, ui, painter, proj, pointer);
     let escaped = app.esc_handled || ui.input(|i| i.key_pressed(egui::Key::Escape));
     crate::inference::track_and_show(app, painter, proj, pointer.filter(|_| !escaped));
     crate::inference::show(app, painter, proj);
-    crate::sketch_transform_ui::refresh(app);
     crate::sketch_modify_ui::refresh_move(app);
-    crate::sketch_move_ui::refresh(app);
-    crate::sketch_transform_ui::show(app, ui, proj);
     hover_highlight(app, painter, proj);
     if let Some(bx) = &app.viewport.boxsel {
         paint_box_selection(painter, bx, true);

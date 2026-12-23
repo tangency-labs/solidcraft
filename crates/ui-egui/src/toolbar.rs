@@ -3911,7 +3911,9 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                     app.last_escape = None;
                     // A sketch left blank is taken away instead, in one undo step, so no empty
                     // sketch stays behind.
-                    let blank = app.session.doc.sketch(sketch).is_ok_and(crate::sketch_palette::is_blank);
+                    // A drawing's sketch is numbered apart: its number is no feature to delete.
+                    let blank =
+                        app.session.active_sketch == Some(sketch) && app.session.doc.sketch(sketch).is_ok_and(crate::sketch_palette::is_blank);
                     let depth = app.session.undo.len();
                     app.finish_sketch();
                     if blank

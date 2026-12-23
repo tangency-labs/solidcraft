@@ -85,7 +85,8 @@ const PLACEHOLDER: &str = "Text";
 
 /// Resolve an outline or filled letter only when all its boundaries belong to one text.
 pub(crate) fn entity_for_selection(app: &SolveApp, selection: &Sel) -> Option<String> {
-    let sid = app.session.active_sketch?;
+    // The model's sketch, when it is the one in hand: a drawing's sketch holds no text.
+    let sid = app.session.active_sketch.filter(|_| !app.session.sheet_sketching())?;
     let state = crate::open_meshing::session_world(&app.session);
     let ss = state.sketch(sid)?;
     let ids = match selection {
@@ -165,6 +166,10 @@ enum Part {
 
 /// `list_letters` false leaves a letter's list empty, for a caller that only asks what it is.
 fn classify(s: &solidcraft_engine::Session, sketch: u64, index: usize, list_letters: bool) -> Option<Part> {
+    // A drawing's sketch holds no text, and its number can be a model sketch's too.
+    if s.sheet_sketching() {
+        return None;
+    }
     let state = crate::open_meshing::session_world(s);
     let ss = state.sketch(sketch)?;
     // The one text bounding a profile, with or without other curves.

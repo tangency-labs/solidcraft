@@ -39,7 +39,7 @@ use crate::SolveApp;
 use crate::dialogs::tool_body::{ToolBody, render};
 use crate::dialogs::{CHAMFER_TYPES, Dialog, Kind};
 use crate::selection::{AXES, CURVES, PROFILES, SKETCH_POINTS, SelInput};
-use crate::sketch_view::{tool_sketch, tool_solved};
+use crate::sketch_view::{InHand, tool_sketch, tool_solved};
 use crate::tool_form::{Control, Field};
 use crate::tool_modifiers::{Audit, Scope, ToolModifiers};
 use crate::viewport::{Hit, Proj};
@@ -512,7 +512,7 @@ pub(crate) fn pick_candidate(d: &Dialog, session: &solidcraft_engine::Session, h
 /// being dropped without a word (#11700). Once the user explicitly activates that input
 /// (`d.awaiting_pick`), clicks stay with it instead of adding to Entities (#25647).
 pub(crate) fn entities_candidate(d: &Dialog, session: &solidcraft_engine::Session, hit: &Hit) -> Option<Sel> {
-    let active = session.active_sketch?;
+    let active = InHand::of(session)?.id();
     let shared = matches!(
         &d.kind,
         Kind::SketchModify(
@@ -540,12 +540,13 @@ pub(crate) fn picks_entity(d: &Dialog, session: &solidcraft_engine::Session, hit
 /// sketch being edited. Origin axes remain valid rectangular-pattern directions, while Hole
 /// continues using its separate POINTS mask.
 pub fn candidate(d: &Dialog, session: &solidcraft_engine::Session, hit: &Hit) -> Option<Sel> {
-    let active = session.active_sketch?;
+    let hand = InHand::of(session)?;
+    let active = hand.id();
     match hit {
         Hit::SketchCurve { sketch, .. } | Hit::SketchPoint { sketch, .. } | Hit::Profile { sketch, .. } if *sketch != active => None,
         Hit::SketchCurve { id, .. } if matches!(d.kind, Kind::SketchModify(Mod::Corner { .. })) => {
-            let state = crate::open_meshing::session_world(session);
-            let sk = &state.sketch(active)?.sketch;
+            let solved = hand.solved(session)?;
+            let sk = &solved.sketch;
             // Fillet rounds the corner of two drawn 3D lines (#21319); it takes no other 3D
             // curve, and Chamfer takes none.
             let line_3d = matches!(d.kind, Kind::SketchModify(Mod::Corner { chamfer: false, .. })) && sk.is_drawn_line(id);
@@ -562,8 +563,7 @@ pub fn candidate(d: &Dialog, session: &solidcraft_engine::Session, hit: &Hit) ->
         // opens the shape again, and so does a curve of a shape apart from the closed one.
         Hit::SketchCurve { id, .. } if matches!(d.kind, Kind::SketchModify(Mod::Offset { .. })) => {
             let follow = matches!(d.kind, Kind::SketchModify(Mod::Offset { chain: true, .. }));
-            let state = crate::open_meshing::session_world(session);
-            if solidcraft_engine::cmd::offset_leaves_out(&state.sketch(active)?.sketch, &curve_ids(session, &d.inputs, 0), id, follow) {
+            if solidcraft_engine::cmd::offset_leaves_out(&hand.solved(session)?.sketch, &curve_ids(session, &d.inputs, 0), id, follow) {
                 return None;
             }
             d.active_input()?.accepts(hit, Some(active), |_, _| false)
@@ -1311,23 +1311,27 @@ fn items(inputs: &[SelInput], i: usize) -> &[Sel] {
 pub(crate) fn point_id<'a>(session: &solidcraft_engine::Session, sel: &'a Sel) -> Option<&'a str> {
     let Sel::SketchPoint { id } = sel else { return None };
     let Some((owner, point)) = id.split_once(':') else { return Some(id) };
-    let active = session.active_sketch?;
+    let hand = InHand::of(session)?;
     // Custom local ids may themselves contain ':'. Preserve them before interpreting a
     // legacy qualified selection, whose owner must match the sketch being edited.
-    if crate::open_meshing::session_world(session).sketch(active).is_some_and(|sk| sk.sketch.point_index(id).is_some()) {
+    if hand.solved(session).is_some_and(|sk| sk.sketch.point_index(id).is_some()) {
         Some(id)
     } else {
-        (owner.parse::<u64>().ok() == Some(active)).then_some(point)
+        // A qualified id names a sketch of the model.
+        (owner.parse::<u64>().ok().map(InHand::Model) == Some(hand)).then_some(point)
     }
 }
 
 /// Whether `sel` belongs to another sketch than the one being edited, so no sketch-modify
 /// command takes it into an input (preselection, marquee or direct picks; #33394).
 pub(crate) fn from_other_sketch(session: &solidcraft_engine::Session, sel: &Sel) -> bool {
-    let active = session.active_sketch;
+    let hand = InHand::of(session);
     match sel {
-        Sel::ExternalSketchCurve { sketch, .. } | Sel::ExternalSketchPoint { sketch, .. } | Sel::Profile { sketch, .. } => active != Some(*sketch),
-        Sel::SketchCurve { sketch: Some(sketch), .. } => active != Some(*sketch),
+        // Numbered, a curve or point is in a sketch of the model.
+        Sel::ExternalSketchCurve { sketch, .. } | Sel::ExternalSketchPoint { sketch, .. } | Sel::SketchCurve { sketch: Some(sketch), .. } => {
+            hand != Some(InHand::Model(*sketch))
+        }
+        Sel::Profile { sketch, .. } => hand.map(InHand::id) != Some(*sketch),
         Sel::SketchPoint { .. } => point_id(session, sel).is_none(),
         Sel::PlacedSketchPoint { .. } => true,
         _ => false,
@@ -1350,11 +1354,9 @@ pub(crate) fn entity_ids(app: &SolveApp, inputs: &[SelInput], i: usize) -> Vec<S
         match x {
             Sel::SketchCurve { id, .. } => out.push(id.clone()),
             Sel::Profile { sketch, index } => {
-                if let Some(ids) = crate::open_meshing::session_world(session)
-                    .sketch(*sketch)
-                    .and_then(|ss| ss.profiles.get(*index))
-                    .map(|p| if holes { p.curve_ids() } else { p.outer_curves.clone() })
-                {
+                // Its own sketch's profile: another's was passed over above.
+                let solved = InHand::of(session).filter(|hand| hand.id() == *sketch).and_then(|hand| hand.solved(session));
+                if let Some(ids) = solved.and_then(|ss| ss.profiles.get(*index).map(|p| if holes { p.curve_ids() } else { p.outer_curves.clone() })) {
                     out.extend(ids);
                 }
             }
