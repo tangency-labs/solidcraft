@@ -243,12 +243,13 @@ fn torus_labels(exact: &Exact, form: &Surface) -> Option<[Surface; 2]> {
 }
 
 /// Whether `e` says the parts of a sweep did not join into one solid: the kernel failed on them,
-/// what it made is no solid, or it lost a part ([`NOT_JOINED`]). The other refusals name what a
+/// what it made is no solid, the curves where they meet do not close, or it lost a part
+/// ([`NOT_JOINED`]). The other refusals name what a
 /// face or the motion is, which cutting the tool does not change.
 fn unjoined(e: &Error) -> bool {
     match e {
         Error::Unsupported(why) => *why == NOT_JOINED,
-        Error::NotSolid | Error::NotSolidBecause(_) | Error::Empty => true,
+        Error::NotSolid | Error::NotSolidBecause(_) | Error::LoopLeftOpen(_) | Error::Empty => true,
         e => e.is_generic_kernel_failure(),
     }
 }

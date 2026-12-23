@@ -2962,8 +2962,10 @@ fn a_slide_that_does_not_join_directly_is_refused_directly() {
     assert!((v - whole).abs() < 1e-6 * whole, "{v}");
 }
 
-/// Flat rings slid in their plane, within 2 degrees of where their surface starts and ends: only
-/// the union with one prism for the faces side by side on the ring builds these. The volumes are
+/// Flat rings slid in their plane, within 2 degrees of where their surface starts and ends: no
+/// union with a prism for each face builds these. In the last, of radii 9.382 and 3.475, the
+/// curves where the faces' prisms meet do not close, and the other ways round are tried for that
+/// too. The volumes are
 /// the integral of [`a_standing_ring_moved_a_little_is_whole`], 2 (outer radius) times the slide
 /// more than the ring's outer disc at each height less the lens its hole keeps (none once the
 /// slide is longer than the hole is wide), the same to 1e-12 at 2000 and 200 000 steps.
@@ -2996,6 +2998,16 @@ fn a_ring_slid_almost_along_its_seam() {
                 0.0,
             ],
             13_075.520_623_960_5,
+        ),
+        (
+            9.382,
+            3.475,
+            [
+                -0.014_288_471_277_190_335 * 10.5462,
+                -0.999_897_914_583_564_4 * 10.5462,
+                0.0,
+            ],
+            4_869.198_395_792,
         ),
     ] {
         let ring = make_torus([0.0; 3], big, r).unwrap();
