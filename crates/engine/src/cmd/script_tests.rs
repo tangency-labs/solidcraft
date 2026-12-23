@@ -958,6 +958,53 @@ fn an_assembly_with_a_joint_and_a_motion_link_replays() {
     same(&mut s, &mut t);
 }
 
+/// A motion link's offset typed as an expression is written as it was typed, and the replayed
+/// link still follows the parameter (#36412): between two sliders (mm) and between two revolute
+/// joints (stored in radians, typed in degrees), one that comes to 0 now included. An offset
+/// given as a number is written as a number, in degrees between revolute joints.
+#[test]
+fn a_motion_link_offset_keeps_its_expression_through_the_replay() {
+    for (kind, value, zero, changed, typed) in [("slider", "10 mm", "0 mm", "25 mm", 7.0), ("revolute", "10 deg", "0 deg", "25 deg", 7.0)] {
+        let unit = if kind == "slider" { 1.0 } else { 1f64.to_radians() };
+        for (offset, now, after) in [(json!("Phase"), 10.0, 25.0), (json!("Rest"), 0.0, 25.0), (json!(typed), typed, typed)] {
+            let mut s = Session::default();
+            run(&mut s, "parameters.add", json!({"name": "Phase", "expression": value}));
+            run(&mut s, "parameters.add", json!({"name": "Rest", "expression": zero}));
+            run(&mut s, "component.create", json!({"name": "Base", "grounded": true, "activate": false}));
+            for part in ["Driver", "Follower"] {
+                run(&mut s, "component.create", json!({"name": part, "activate": false}));
+                let frame = json!({"origin": [0, 0, 0], "z": [0, 0, 1], "x": [1, 0, 0]});
+                run(
+                    &mut s,
+                    "joint.create",
+                    json!({"type": kind, "name": format!("{part} joint"), "a": {"occurrence": "Base:1", "frame": frame},
+                    "b": {"occurrence": format!("{part}:1"), "frame": frame}}),
+                );
+            }
+            run(&mut s, "joint.motion_link", json!({"a": "Driver joint", "b": "Follower joint", "ratio": 1, "offset": offset}));
+
+            let script = script(&mut s);
+            let link = script["commands"].as_array().unwrap().iter().find(|c| c["command"] == "joint.motion_link").unwrap();
+            match offset.as_str() {
+                Some(_) => assert_eq!(link["params"]["offset"], offset, "{kind}: {link}"),
+                None => assert!((link["params"]["offset"].as_f64().unwrap() - typed).abs() < 1e-9, "{kind}: {link}"),
+            }
+            let mut t = replay(&script);
+            same(&mut s, &mut t);
+            let follower = |t: &Session| {
+                let j = t.doc.assembly.joints.iter().find(|j| j.name == "Follower joint").unwrap();
+                (t.doc.assembly.links[0].offset / unit, j.values[0] / unit)
+            };
+            let near = |got: (f64, f64), want: f64| (got.0 - want).abs() < 1e-9 && (got.1 - want).abs() < 1e-6;
+            assert!(near(follower(&t), now), "{kind} {offset}: {:?}", follower(&t));
+            for name in ["Phase", "Rest"] {
+                run(&mut t, "parameters.change", json!({"name": name, "expression": changed}));
+            }
+            assert!(near(follower(&t), after), "{kind} {offset} changed: {:?}", follower(&t));
+        }
+    }
+}
+
 /// Feature ownership follows the replayed components even when creation
 /// interleaves and ids leave gaps.
 #[test]
