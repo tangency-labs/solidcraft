@@ -2128,6 +2128,57 @@ fn saved_arc_on_circle(sk: &Sketch, link: &Link, pick: Vec2, center: Vec2, radiu
     None
 }
 
+/// The edge a numbered edge name meant when its number now finds edge `found`, which does not
+/// run the way the link's straight line does. Numbers follow the axis along which the pieces
+/// spread most, so a change of proportions renumbers them (#37144). It is the one edge with that
+/// number along another axis that runs the way the line does. `None`, keeping `found`, when
+/// `found` runs that way, when the link is not one straight line, or when no one edge does.
+#[allow(clippy::too_many_arguments)]
+fn edge_numbered_before_spread_turned(
+    st: &ModelState,
+    plane: &Plane,
+    sk: &Sketch,
+    link: &Link,
+    body: &str,
+    name: &str,
+    found: usize,
+    at: Vec3,
+) -> Option<usize> {
+    let wires: Vec<Vec<Vec3>> = sk.link_wires(&link.id).into_iter().filter_map(|i| sk.wires.get(i).map(|w| w.pts.clone())).collect();
+    let geom: Vec<LinkGeom> = sk.link_curves(&link.id).into_iter().filter_map(|i| sk.curve_link_geom(i)).collect();
+    let held = straight_direction(&wires, &geom)?;
+    let in_space = link.kind == LinkKind::Include && !wires.is_empty();
+    let runs_as_held = |edge: usize| {
+        resolve_named_edge(st, plane, link.kind, body, edge, at, in_space)
+            .ok()
+            .and_then(|r| straight_direction(&r.wires, &r.geom))
+            .is_some_and(|d| cad_geom::affine::directions_parallel(d.into(), held.into(), cad_geom::affine::PARALLEL_ANGLE))
+    };
+    if runs_as_held(found) {
+        return None;
+    }
+    let target = st.body(body)?;
+    let mut others = crate::naming::edges_numbered_along_any_axis(target, name).into_iter().filter(|e| *e != found && runs_as_held(*e));
+    let one = others.next()?;
+    others.next().is_none().then_some(one)
+}
+
+/// The direction of a link's reading that is one straight line: a 3D wire, or a line on the
+/// sketch plane (in its coordinates). `None` for anything else.
+fn straight_direction(wires: &[Vec<Vec3>], geom: &[LinkGeom]) -> Option<Vec3> {
+    let d = match (wires, geom) {
+        ([wire], []) => {
+            let (a, b) = (*wire.first()?, *wire.last()?);
+            let d = b - a;
+            let tol = 1e-9 * d.len() * (1.0 + d.len());
+            wire.iter().all(|p| cad_geom::vector::length(cad_geom::vector::cross((*p - a).into(), d.into())) <= tol).then_some(d)?
+        }
+        ([], [LinkGeom::Line(a, b)]) => Vec3::new(b.x - a.x, b.y - a.y, 0.0),
+        _ => return None,
+    };
+    (d.len() > 0.0).then_some(d)
+}
+
 /// A numbered revolve rim may have moved normal to the projection plane since it was
 /// picked. Recover only the unique whole edge with the same verified face names, and only
 /// when its exact projection still carries the saved arc. Distance in 3D is deliberately
@@ -3656,7 +3707,7 @@ pub(crate) fn refresh_sketch_links_with(
                     recover_projected_numbered_arc(doc, st, plane, sk, l).or_else(|| recover_old_extruded_rim(doc, st, plane, sk, l, &source));
             }
             if recovered_rim.is_none() {
-                let Some((body, hit)) = found else {
+                let Some((body, mut hit)) = found else {
                     // An edge between two pieces of a face its feature now builds whole (#25084)
                     // lies inside that face: no edge is taken for it, the projection keeps the
                     // curve it had, and the sketch builds.
@@ -3671,6 +3722,12 @@ pub(crate) fn refresh_sketch_links_with(
                     lost_by_name.push(lose_named(doc, sk, l, name, lost_names, &mut warn));
                     continue;
                 };
+                if relative.is_none()
+                    && !hit.on_point
+                    && let Some(edge) = edge_numbered_before_spread_turned(st, plane, sk, l, &body, name, hit.edge, *at)
+                {
+                    hit.edge = edge;
+                }
                 // Recovery depends on the exact saved point, not the display chord's
                 // nearest point. Keep the old name and its evidence through edits.
                 keep_numbered_pick = l.kind == LinkKind::Project

@@ -3341,6 +3341,32 @@ fn a_ring_projected_onto_a_drum_saved_by_0_69_0_stays_a_ring() {
     ring(&mut reopened, "saved by this build");
 }
 
+/// `included-sheet-top-edge-0.70.0.sc` was saved by SolidCraft 0.70.0: a line from (0, 0) to
+/// (W, 0), W = 100, extruded as a sheet H = 60 high, and the sheet's top edge included in sketch
+/// K. The edge's saved name is its number among the four free edges, sorted along the axis their
+/// middles spread most: along X, the top, (50, 0, 60), is third. Once H > W that axis is Z, and
+/// third is the right edge, x = W. The link stays on the top edge, from (0, 0, H) to (W, 0, H).
+#[test]
+fn an_included_sheet_edge_saved_by_0_70_0_stays_on_it_when_the_sheet_grows_tall() {
+    use solidcraft_kernel::api::Vec3;
+    let top_edge = |s: &Session, h: f64| {
+        let st = s.model.state();
+        let sk = &st.sketches.iter().find(|k| k.name == "K").unwrap().sketch;
+        assert_eq!(sk.wires.len(), 1, "H = {h}");
+        let (a, b) = (*sk.wires[0].pts.first().unwrap(), *sk.wires[0].pts.last().unwrap());
+        let (a, b) = if a.x <= b.x { (a, b) } else { (b, a) };
+        assert!(a.dist(Vec3::new(0.0, 0.0, h)) < 1e-6 && b.dist(Vec3::new(100.0, 0.0, h)) < 1e-6, "H = {h}: {a:?} to {b:?}");
+    };
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/included-sheet-top-edge-0.70.0.sc");
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path}));
+    top_edge(&s, 60.0);
+    for h in [99, 101, 140, 60] {
+        run(&mut s, "parameters.change", json!({"name": "H", "expression": format!("{h} mm")}));
+        top_edge(&s, f64::from(h));
+    }
+}
+
 /// Project to Surface of a fitted spline across a sphere's top: SMLib gives its projection as a
 /// fitted curve of many knot spans, whose part across the projection is fit noise, not the zero
 /// an exact circle's is. The search for where it turns back (it never does: it stays on the
