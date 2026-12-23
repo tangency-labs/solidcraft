@@ -760,16 +760,14 @@ impl Canvas<'_> {
         let groups = preview_moves(self.drawing, self.objects, &owners, way);
         if let Some(marks) = &page.marks {
             let ppp = self.painter.ctx().pixels_per_point();
+            let gpu = app.mesh_pictures.as_ref();
             for (slot, (went, group)) in groups.iter().enumerate() {
                 let shifted = OnScreen { target: self.at.target - *went, ..self.at };
                 let visible = shifted.visible(self.painter.clip_rect());
                 // The first group goes the whole way, with a label dragged by itself; the others go as
                 // their views went.
-                if slot == 0 {
-                    marks.paint_dragged(self.painter, &shifted, visible, ppp, &page.pictures, self.objects, group, &labels, t.accent);
-                } else {
-                    marks.paint_dragged_group(self.painter, &shifted, visible, ppp, &page.pictures, self.objects, group, &[], t.accent, slot);
-                }
+                let labels: &[u64] = if slot == 0 { &labels } else { &[] };
+                marks.paint_dragged_group(self.painter, &shifted, visible, ppp, &page.pictures, self.objects, group, labels, t.accent, slot, gpu);
             }
             marks.keep_dragged_groups(groups.len());
         }
