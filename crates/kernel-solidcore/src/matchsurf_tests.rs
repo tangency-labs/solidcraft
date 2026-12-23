@@ -219,6 +219,162 @@ fn a_target_that_jumps_in_curvature_supplies_only_g1() {
     assert!(match_surface(&sheet, &pick, &target, &plain_picks, Continuity::G3).is_ok());
 }
 
+/// Regression test for #34799: a target edge parallel to Y crossing over a 20x20 XY plate must
+/// move the aligned X side (`x = 20` when `x = 12`, `x = 0` when `x = 6`) rather than a
+/// perpendicular Y side that happens to cross under the target, and must refuse when the target
+/// sits midway between the two opposite sides (`x = 10`).
+#[test]
+fn target_edge_crossing_plate_moves_aligned_side_and_refuses_ambiguous_midpoint() {
+    let planar_sheet = |p00: Vec3, p10: Vec3, p01: Vec3, p11: Vec3| -> Body {
+        let mut a = Vec::new();
+        let mut b = Vec::new();
+        for i in 0..5 {
+            let t = i as f64 / 4.0;
+            let pa = p00 + (p01 - p00) * t;
+            let pb = p10 + (p11 - p10) * t;
+            let dir = (pb - pa).normalized().unwrap();
+            a.push(Frame { p: pa, leave: dir, bend: Vec3::ZERO, bend_change: Vec3::ZERO });
+            b.push(Frame { p: pb, leave: dir * -1.0, bend: Vec3::ZERO, bend_change: Vec3::ZERO });
+        }
+        bridge::bridge(&a, &b, [Continuity::G1, Continuity::G1], [0.0, 0.0]).unwrap()
+    };
+
+    let plate = planar_sheet(Vec3::new(0.0, 0.0, 0.0), Vec3::new(20.0, 0.0, 0.0), Vec3::new(0.0, 20.0, 0.0), Vec3::new(20.0, 20.0, 0.0));
+    let target_at = |x: f64| planar_sheet(Vec3::new(x, -5.0, 3.0), Vec3::new(x, -5.0, 13.0), Vec3::new(x, 25.0, 3.0), Vec3::new(x, 25.0, 13.0));
+
+    // x = 14, 12 -> side x = 20 moves, side x = 0 stays fixed; x = 8, 6 -> side x = 0 moves, side x = 20 stays fixed.
+    for (x, kept_x) in [(14.0, 0.0), (12.0, 0.0), (8.0, 20.0), (6.0, 20.0)] {
+        let tgt = target_at(x);
+        let made = match_surface(&plate, &[Vec3::new(10.0, 10.0, 0.0)], &tgt, &[Vec3::new(x, 10.0, 3.0)], Continuity::G1)
+            .unwrap_or_else(|e| panic!("x={x}: expected match to succeed, got {e}"));
+        let drift = far_drift(&made, &plate, Vec3::new(kept_x, 10.0, 0.0));
+        assert!(drift < 1e-6, "x={x}: kept side x={kept_x} must not move (drift={drift})");
+        let (gap, deg, order) = seam_continuity(&made, &tgt, &[Vec3::new(x, 10.0, 3.0)]).unwrap();
+        assert!(gap < 1e-5 && deg < 0.05 && order.conditions() >= Continuity::G1.conditions(), "x={x}: gap={gap} deg={deg} order={order:?}");
+        let patch = Patch::of(made.record(), 0).unwrap();
+        let (mut min_y, mut max_y) = (f64::INFINITY, f64::NEG_INFINITY);
+        for i in 0..=8 {
+            let u = patch.ranges[0].0 + (patch.ranges[0].1 - patch.ranges[0].0) * i as f64 / 8.0;
+            for j in 0..=8 {
+                let v = patch.ranges[1].0 + (patch.ranges[1].1 - patch.ranges[1].0) * j as f64 / 8.0;
+                let p = patch.surface.point([u, v]).unwrap();
+                min_y = min_y.min(p.y);
+                max_y = max_y.max(p.y);
+            }
+        }
+        assert!(min_y >= -5.05 && max_y <= 25.05, "x={x}: y bounds must not overshoot/twist: [{min_y}, {max_y}]");
+    }
+
+    // x = 10 sits midway between x = 0 and x = 20: refuse instead of guessing or twisting a perpendicular side.
+    let tgt_mid = target_at(10.0);
+    let err = match_surface(&plate, &[Vec3::new(10.0, 10.0, 0.0)], &tgt_mid, &[Vec3::new(10.0, 10.0, 3.0)], Continuity::G1)
+        .expect_err("target midway between opposite sides must be refused");
+    assert!(matches!(err, KernelError::Invalid(_)), "expected Invalid refusal, got {err:?}");
+
+    // A 45-degree diagonal crossing through the plate's centre is equally close to all four sides: refuse.
+    let diag = planar_sheet(Vec3::new(-5.0, -5.0, 3.0), Vec3::new(-5.0, -5.0, 13.0), Vec3::new(25.0, 25.0, 3.0), Vec3::new(25.0, 25.0, 13.0));
+    let diag_err = match_surface(&plate, &[Vec3::new(10.0, 10.0, 0.0)], &diag, &[Vec3::new(10.0, 10.0, 3.0)], Continuity::G1)
+        .expect_err("centred 45-degree diagonal target must be refused as ambiguous");
+    assert!(matches!(diag_err, KernelError::Invalid(_)), "expected Invalid refusal, got {diag_err:?}");
+
+    // Curved targets along side y = 0 (arch standing in XZ, in-plane arc in XY, arc offset to
+    // z = 5, and S-wave of amplitude 6) must move y = 0 and keep the opposite side y = 20 fixed.
+    let curved_target = |pts: &[Vec3], extrude_dir: Vec3| -> Body {
+        let mut a = Vec::new();
+        let mut b = Vec::new();
+        for &p in pts {
+            a.push(Frame { p, leave: extrude_dir, bend: Vec3::ZERO, bend_change: Vec3::ZERO });
+            b.push(Frame { p: p + extrude_dir * 5.0, leave: extrude_dir * -1.0, bend: Vec3::ZERO, bend_change: Vec3::ZERO });
+        }
+        bridge::bridge(&a, &b, [Continuity::G1, Continuity::G1], [0.0, 0.0]).unwrap()
+    };
+    let n = 16;
+    let arch_xz: Vec<Vec3> = (0..=n)
+        .map(|i| {
+            let a = std::f64::consts::PI * (i as f64) / (n as f64);
+            Vec3::new(10.0 - 10.0 * cad_geom::det::cos(a), 0.0, 10.0 * cad_geom::det::sin(a))
+        })
+        .collect();
+    let arc_xy: Vec<Vec3> = (0..=n)
+        .map(|i| {
+            let a = std::f64::consts::PI * (i as f64) / (n as f64);
+            Vec3::new(10.0 - 10.0 * cad_geom::det::cos(a), 10.0 * cad_geom::det::sin(a), 0.0)
+        })
+        .collect();
+    let arc_z5: Vec<Vec3> = arc_xy.iter().map(|&p| Vec3::new(p.x, p.y, 5.0)).collect();
+    let s_wave: Vec<Vec3> = (0..=n)
+        .map(|i| {
+            let t = (i as f64) / (n as f64);
+            Vec3::new(20.0 * t, 6.0 * cad_geom::det::sin(2.0 * std::f64::consts::PI * t), 0.0)
+        })
+        .collect();
+
+    for (label, pts, ext_dir, max_gap) in [
+        ("arch_xz", &arch_xz, Vec3::new(0.0, -1.0, 0.0), 1e-4),
+        ("arc_xy", &arc_xy, Vec3::new(0.0, -1.0, 0.0), 1e-4),
+        ("arc_z5", &arc_z5, Vec3::new(0.0, -1.0, 0.0), 1e-4),
+        ("s_wave", &s_wave, Vec3::new(0.0, -1.0, 0.0), 0.05),
+    ] {
+        let tgt = curved_target(pts, ext_dir);
+        let pick = pts[n / 2];
+        let made = match_surface(&plate, &[Vec3::new(10.0, 10.0, 0.0)], &tgt, &[pick], Continuity::G1)
+            .unwrap_or_else(|e| panic!("{label}: expected curved target match to succeed, got {e}"));
+        let kept_drift = far_drift(&made, &plate, Vec3::new(10.0, 20.0, 0.0));
+        assert!(kept_drift < 1e-6, "{label}: opposite side y = 20 must stay fixed (drift={kept_drift})");
+        let (gap, _, _) = seam_continuity(&made, &tgt, &[pick]).unwrap();
+        assert!(gap < max_gap, "{label}: seam gap={gap} > {max_gap}");
+    }
+}
+
+/// Regression test for #34799 when the target edge is much longer than the face side:
+/// - A 100 x 2 strip matched G1 to a 300-long edge 1 mm beside its long side (y = -1) and 3 mm
+///   up must move side y = 0 and keep side y = 2 fixed (not refuse as ambiguous).
+/// - A quarter cylinder sheet (r = 10, z in [0, 20]) matched G1 to a full circular rim (r = 12
+///   at z = 25) must move the top arc z = 20 and keep the bottom arc z = 0 fixed (not refuse as
+///   unaligned).
+#[test]
+fn long_target_edge_matches_narrow_strip_and_quarter_cylinder_sheet() {
+    // 1. 100 x 2 strip on XY, target edge 300 long at y = -1, z = 3.
+    let strip = plate(rect(0.0, 0.0, 100.0, 2.0), vec![]);
+    let target_plane = Plane { origin: Vec3::new(-100.0, -1.0, 3.0), x: Vec3::new(1.0, 0.0, 0.0), y: Vec3::new(0.0, 0.0, 1.0) };
+    let strip_target = crate::patch_region(&target_plane, &Region2 { outer: rect(0.0, 0.0, 300.0, 10.0), holes: vec![] }).unwrap();
+    let strip_pick = [Vec3::new(50.0, -1.0, 3.0)];
+    let strip_made = match_surface(&strip, &[Vec3::new(50.0, 1.0, 0.0)], &strip_target, &strip_pick, Continuity::G1)
+        .expect("100 x 2 strip with 300-long target edge must build");
+    let strip_kept_drift = far_drift(&strip_made, &strip, Vec3::new(50.0, 2.0, 0.0));
+    assert!(strip_kept_drift < 1e-6, "strip kept side y = 2 drifted {strip_kept_drift:e} mm");
+    let (gap, deg, order) = seam_continuity(&strip_made, &strip_target, &strip_pick).unwrap();
+    assert!(gap < 1e-4 && deg < 0.05 && order.conditions() >= Continuity::G1.conditions(), "strip seam: gap={gap} deg={deg} order={order:?}");
+
+    // 2. Quarter cylinder sheet (r = 10, z in [0, 20]), target full circular rim r = 12 at z = 25.
+    let quarter_arc = vec![Seg2::Arc { center: Vec2::ZERO, radius: 10.0, start: 0.0, sweep: std::f64::consts::FRAC_PI_2 }];
+    let quarter = crate::extrude_sheet(&Plane::XY, &[quarter_arc], 0.0, 20.0).unwrap();
+    let full_circle = vec![Seg2::Arc { center: Vec2::ZERO, radius: 12.0, start: 0.0, sweep: std::f64::consts::TAU }];
+    let rim_cyl = crate::extrude_sheet(&Plane::XY, &[full_circle], 25.0, 35.0).unwrap();
+    let mid_angle = std::f64::consts::FRAC_PI_4;
+    let quarter_pick = [at(mid_angle, 10.0, 10.0)];
+    let rim_pick = [Vec3::new(0.0, 12.0, 25.0)];
+    let cyl_made = match_surface(&quarter, &quarter_pick, &rim_cyl, &rim_pick, Continuity::G1)
+        .expect("quarter cylinder sheet with full circular rim target must build");
+    let cyl_patch = Patch::of(cyl_made.record(), 0).unwrap();
+    let ((u0, u1), (v0, v1)) = (cyl_patch.ranges[0], cyl_patch.ranges[1]);
+    for k in 0..=8 {
+        let u = u0 + (u1 - u0) * k as f64 / 8.0;
+        let kept = cyl_patch.surface.point([u, v1]).unwrap();
+        assert!(
+            kept.z.abs() < 1e-6 && (kept.x.det_hypot(kept.y) - 10.0).abs() < 1e-4 && kept.x >= -1e-6 && kept.y >= -1e-6,
+            "quarter cylinder kept bottom arc drifted at k={k}: {kept:?}"
+        );
+        let moved = cyl_patch.surface.point([u, v0]).unwrap();
+        assert!(
+            (moved.z - 25.0).abs() < 1e-4 && (moved.x.det_hypot(moved.y) - 12.0).abs() < 1e-4,
+            "quarter cylinder matched top arc off rim at k={k}: {moved:?}"
+        );
+    }
+    let (gap, deg, _) = seam_continuity(&cyl_made, &rim_cyl, &rim_pick).unwrap();
+    assert!(gap < 0.05 && deg < 0.2, "quarter cyl seam: gap={gap} deg={deg}");
+}
+
 // ---- Holes (#34058) -------------------------------------------------------------------------
 
 /// A rectangle in XY from `(x0, y0)` to `(x1, y1)`.

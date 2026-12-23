@@ -69,6 +69,7 @@ pub enum GroundShadowStyle {
 pub const UNITS: &[&str] = &["mm", "cm", "m", "in", "ft"];
 pub const OPENSCAD_NAV: &str = "openscad";
 pub const TOUCHPAD_NAV: &str = "touchpad";
+pub const FREECAD_GESTURE_NAV: &str = "freecad-gesture";
 /// A mouse button that can drag the camera.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NavButton {
@@ -269,7 +270,7 @@ pub struct NavPreset {
     /// #14589). `None`: letting go goes back to the middle drag's own mode.
     pub chord_release: Option<NavMode>,
     /// A middle click (no drag) brings the point under the pointer to the middle of the view,
-    /// which the next orbit then turns about (CATIA, #14589).
+    /// which the next orbit then turns about (CATIA and FreeCAD Gesture).
     pub middle_click_centres: bool,
 }
 
@@ -505,6 +506,23 @@ pub const NAV_PRESETS: &[NavPreset] = &[
         chord_release: None,
         middle_click_centres: false,
     },
+    // FreeCAD's public Gesture navigation guide describes left drag to rotate, right drag to
+    // pan, wheel zoom and a middle click to choose the rotation centre. In an edit mode, Alt
+    // takes the left drag for rotation. No FreeCAD code or assets are used.
+    // https://github.com/FreeCAD/FreeCAD-documentation/blob/main/wiki/Mouse_navigation.md
+    NavPreset {
+        id: FREECAD_GESTURE_NAV,
+        label_id: "nav.preset.freecad_gesture",
+        help: "Left drag orbits, right drag pans, left+right sideways drag tilts, wheel or two-finger scroll zooms; in a sketch hold Alt and left drag to orbit; middle click sets the rotation center",
+        reverse_zoom: false,
+        reverse_drag_zoom: false,
+        middle_double_click: None,
+        right_drag_orbits: None,
+        bindings: &[bind(Left, NavKeys::ALT, Orbit), bind(Left, NavKeys::NONE, Orbit), bind(Right, NavKeys::NONE, Pan)],
+        chords: &[],
+        chord_release: None,
+        middle_click_centres: true,
+    },
     NavPreset {
         id: "hfss",
         label_id: "nav.preset.hfss",
@@ -556,6 +574,7 @@ impl NavPreset {
         match self.id {
             "catia" => tr!("nav.catia.help"),
             "creo" => tr!("nav.creo.help"),
+            FREECAD_GESTURE_NAV => tr!("nav.freecad-gesture.help"),
             "right-drag-orbit" => tr!("nav.right-drag-orbit.help"),
             _ => solidcraft_ui_text::tr_label(self.help),
         }
@@ -600,9 +619,10 @@ impl Prefs {
         self.browser_scroll_wheel == BrowserScrollWheel::AlwaysZoom
     }
 
-    /// Touchpad scroll zooms without overwriting the user's preference for other presets.
+    /// Touchpad scroll zooms in presets where two fingers mean zoom, without overwriting the
+    /// user's preference for other presets.
     pub fn trackpad_pans(&self) -> bool {
-        self.nav != TOUCHPAD_NAV && self.trackpad_pan
+        self.nav != TOUCHPAD_NAV && self.nav != FREECAD_GESTURE_NAV && self.trackpad_pan
     }
 
     /// The 3D view's own background: `viewport_background` alone gives one colour (#7688), with
@@ -2911,7 +2931,7 @@ pub fn nav_chord_release(app: &SolveApp) -> Option<NavMode> {
     nav_preset(&app.preferences.nav).chord_release
 }
 
-/// Whether a middle click centres the view on the point under the pointer (CATIA, #14589). Off
+/// Whether a middle click centres the view on the point under the pointer. Off
 /// when the middle button is mapped to something of the user's own in Preferences.
 pub fn middle_click_centres(app: &SolveApp) -> bool {
     nav_choice(&app.preferences, NavButton::Middle).is_none() && nav_preset(&app.preferences.nav).middle_click_centres
@@ -2956,19 +2976,26 @@ pub fn zoom_sign(app: &SolveApp) -> f64 {
     if app.preferences.zoom_reverse { -1.0 } else { 1.0 }
 }
 
-/// The point of a face, vertex, edge or sketch curve under a screen position; `None` over empty space.
+/// The point of a face, vertex, edge or sketch curve under a screen position, or of a section's
+/// cut face there; `None` over empty space.
 pub(crate) fn model_point_under(app: &SolveApp, proj: &crate::viewport::Proj, at: Pos2) -> Option<Vec3> {
     use crate::viewport::Hit;
-    crate::viewport::pick(app, proj, at).into_iter().find_map(|h| match h {
-        Hit::Face { point, .. } | Hit::Vertex { point, .. } | Hit::Edge { point, .. } | Hit::SketchCurve { point, .. } => Some(point),
-        _ => None,
-    })
+    crate::viewport::pick(app, proj, at)
+        .into_iter()
+        .find_map(|h| match h {
+            Hit::Face { point, .. } | Hit::Vertex { point, .. } | Hit::Edge { point, .. } | Hit::SketchCurve { point, .. } => Some(point),
+            _ => None,
+        })
+        // A section's cut face is no hit of the picker: its point under the pointer, so a turn that
+        // starts on the cut material does not count as one over empty space.
+        .or_else(|| crate::view_pick::section_cap_point(app, proj, at))
 }
 
 /// The model point under a screen position: on a face, vertex, edge or sketch curve, the point
 /// the cursor is on (on an edge or a curve too, not its middle, which can be far off along a long
-/// one). Over empty space: the centre of the visible bodies and sketches (what Fit frames), or
-/// the view's centre when nothing is visible.
+/// one). On a section's cut face, the point of the cut under the cursor. Over empty space: the
+/// centre of the visible bodies and sketches (what Fit frames), or the view's centre when nothing
+/// is visible.
 pub(crate) fn pivot_under(app: &SolveApp, proj: &crate::viewport::Proj, at: Pos2) -> Vec3 {
     if let Some(point) = model_point_under(app, proj, at) {
         return point;
@@ -4006,6 +4033,41 @@ fn button_job_picker(
     picked_job(jobs, &chosen)
 }
 
+/// The settings of a request that can be taken when it is refused as a whole, what they make of
+/// the preferences, and why each of the others is refused (one sentence). None when none can be
+/// taken. Settings that depend on each other are found in whatever order they were sent.
+fn without_refused(
+    asked: &serde_json::Map<String, serde_json::Value>,
+    prepare: impl Fn(&serde_json::Map<String, serde_json::Value>) -> Result<Prefs, String>,
+) -> Option<(Prefs, serde_json::Map<String, serde_json::Value>, String)> {
+    let mut taken = serde_json::Map::new();
+    let mut new = None;
+    let mut waiting: Vec<_> = asked.iter().map(|(key, value)| (key, value, String::new())).collect();
+    loop {
+        let before = waiting.len();
+        waiting.retain_mut(|(key, value, why)| {
+            taken.insert((*key).clone(), (*value).clone());
+            match prepare(&taken) {
+                Ok(prefs) => {
+                    new = Some(prefs);
+                    false
+                }
+                Err(error) => {
+                    taken.remove(*key);
+                    *why = error;
+                    true
+                }
+            }
+        });
+        if waiting.is_empty() || waiting.len() == before {
+            break;
+        }
+    }
+    let refused: Vec<_> =
+        waiting.iter().map(|(key, _, why)| if why.contains(key.as_str()) { why.clone() } else { format!("`{key}`: {why}") }).collect();
+    Some((new?, taken, refused.join("; ")))
+}
+
 /// The control channel's `ui.prefs`: `open` (a page name) opens the dialog there, `button`
 /// presses OK, Cancel, Apply or Restore Defaults, `stand_up: true` answers the stand-up offer,
 /// dialog or note (`false` leaves the file as it is, like "Leave it"), `theme_import` (a theme file's JSON or
@@ -4015,9 +4077,17 @@ fn button_job_picker(
 /// `open: "Interface/Navigation bar"` opens Interface and scrolls to its bar editor.
 /// Returns them all, the open page, the offer (and whether it is the note), the theme ids and the
 /// followed file (`theme_followed`, `theme_follow_error`).
+/// A setting that can't be taken doesn't stop the others: they are set, and the call then fails
+/// with an error that names the refused one. Nothing is done when none can be taken, or when the
+/// call also restarts the graphics, answers the offer, or changes themes or their options.
 pub fn control(app: &mut SolveApp, p: &serde_json::Value) -> Result<serde_json::Value, String> {
     // Stage every fallible preference operation before dialogs, document actions or writes.
     let mut rest = p.as_object().cloned().ok_or("preferences must be an object")?;
+    // These go with the settings sent beside them, all or nothing.
+    let whole_only = ["stand_up", "forget_stand_up", "theme_import", "theme_remove", "theme_follow", "theme_options", "custom_themes"]
+        .iter()
+        .any(|key| rest.contains_key(*key))
+        || rest.get("button").and_then(serde_json::Value::as_str) == Some("restart_graphics");
     let page = rest
         .remove("open")
         .map(|page| {
@@ -4121,10 +4191,28 @@ pub fn control(app: &mut SolveApp, p: &serde_json::Value) -> Result<serde_json::
         }
     };
     let export = rest.remove("theme_export").and_then(|v| v.as_bool()).unwrap_or(false);
-    let mut new = prepare_preferences(app, &staged, followed_theme(&staged, &follow), &serde_json::Value::Object(rest.clone()))?;
-    if let Some(key) = rest.get("level_key") {
-        level_key::check_request(app, &new, &json!({ "level_key": key }))?;
-    }
+    let followed = followed_theme(&staged, &follow);
+    let prepare = |asked: &serde_json::Map<String, serde_json::Value>| {
+        let new = prepare_preferences(app, &staged, followed, &serde_json::Value::Object(asked.clone()))?;
+        if let Some(key) = asked.get("level_key") {
+            level_key::check_request(app, &new, &json!({ "level_key": key }))?;
+        }
+        Ok(new)
+    };
+    let (mut new, refused) = match prepare(&rest) {
+        Ok(new) => (new, None),
+        Err(whole) if whole_only => return Err(whole),
+        Err(whole) => {
+            let Some((new, taken, refused)) = without_refused(&rest, prepare) else { return Err(whole) };
+            // Picking a theme has stopped the followed one above; a refused pick must not.
+            let follows = app.prefs_window.follow.path(&app.preferences.theme_follow);
+            if rest.contains_key("theme") && !taken.contains_key("theme") && follow.path(&staged.theme_follow) != follows {
+                return Err(whole);
+            }
+            rest = taken;
+            (new, Some(refused))
+        }
+    };
     if let Some(hex) = &legacy_accent {
         fold_legacy_accent(&mut new, hex, app.prefs_window.system_theme_dark.unwrap_or(app.ui.dark));
     }
@@ -4209,7 +4297,10 @@ pub fn control(app: &mut SolveApp, p: &serde_json::Value) -> Result<serde_json::
             o.insert("theme_file".into(), current_theme_file(app));
         }
     }
-    Ok(out)
+    match refused {
+        Some(refused) => Err(format!("{refused} (the other settings were applied)")),
+        None => Ok(out),
+    }
 }
 
 /// Read stored theme identity/base tables with the existing serde contract, then normalize only
@@ -5050,6 +5141,12 @@ pub fn migrate(mut p: Prefs) -> Prefs {
         p.escape_twice_finishes_sketch = false;
         p.escape_twice_migrated = true;
     }
+    // Every file saved while ambient occlusion was off by default carries it off, chosen or not;
+    // it reads as the new default, on, once. Turned off from then on, it stays off.
+    if !p.ambient_occlusion_migrated {
+        p.ambient_occlusion = true;
+        p.ambient_occlusion_migrated = true;
+    }
     let valid_resource = |(kind, id): &(String, String)| !kind.is_empty() && kind.len() <= 64 && !id.is_empty() && id.len() <= 4096;
     p.render_library_favorites = p.render_library_favorites.into_iter().filter(valid_resource).take(256).collect();
     p.render_library_recent = p.render_library_recent.into_iter().filter(valid_resource).take(32).collect();
@@ -5288,6 +5385,7 @@ pub fn lenient(saved: &serde_json::Value) -> Prefs {
         o.insert("agent_chat_turn_limit_migrated".into(), serde_json::Value::Bool(false));
         o.insert("navigator_texture_migrated".into(), serde_json::Value::Bool(false));
         o.insert("escape_twice_migrated".into(), serde_json::Value::Bool(false));
+        o.insert("ambient_occlusion_migrated".into(), serde_json::Value::Bool(false));
         for (k, v) in src.iter().take(1000) {
             // Keys this version doesn't have are ignored anyway.
             if !o.contains_key(k) && !LEGACY_PANEL_FIELDS.contains(&k.as_str()) {
@@ -6604,8 +6702,8 @@ mod tests {
             json!({"idle":10}),
             json!({"unknown":true}),
         ] {
-            assert!(super::control(&mut h.app, &json!({"navigation_bar":bad,"zoom_reverse":true})).is_err());
-            assert_eq!(h.app.preferences, before, "failed updates are atomic");
+            assert!(super::control(&mut h.app, &json!({"navigation_bar":bad})).is_err());
+            assert_eq!(h.app.preferences, before, "a refused bar changes nothing");
         }
         let mut restored = crate::SolveApp::new(Default::default(), Default::default());
         restored.load_prefs(&h.app.prefs());
@@ -8651,6 +8749,30 @@ mod tests {
     /// `ui.prefs` refuses a mass unit that isn't one and more decimals than a mass shows, and the
     /// Design page shows the most it accepts without changing it (#4866).
     #[test]
+    fn ui_prefs_sets_the_good_settings_and_names_the_refused_one() {
+        let mut h = crate::scenario::Harness::new();
+        let out = h.call("ui.prefs", json!({"length_decimals": 4, "mass_unit": "oz", "zoom_reverse": true, "no_such_setting": 1}));
+        let error = out["error"].as_str().unwrap_or_default();
+        assert!(error.contains("mass_unit") && error.contains("no_such_setting") && error.contains("other settings were applied"), "{out}");
+        assert!(!error.contains("length_decimals") && !error.contains("zoom_reverse"), "{out}");
+        let now = &h.app.preferences;
+        assert_eq!((now.length_decimals, now.zoom_reverse, now.mass_unit.as_str()), (4, true, "kg"));
+
+        // The same with the dialog's Apply in the call.
+        let out = h.call("ui.prefs", json!({"length_decimals": 5, "mass_unit": "oz", "open": "Design", "button": "apply"}));
+        assert!(out["error"].as_str().is_some_and(|error| error.contains("mass_unit")), "{out}");
+        assert_eq!((h.app.preferences.length_decimals, h.app.preferences.mass_unit.as_str()), (5, "kg"));
+
+        // Nothing to take, or an action that goes with its settings: nothing changes.
+        let before = h.app.preferences.clone();
+        for refused in [json!({"mass_unit": "oz", "no_such_setting": 1}), json!({"length_decimals": 2, "mass_unit": "oz", "forget_stand_up": true})] {
+            let out = h.call("ui.prefs", refused);
+            assert!(out["error"].as_str().is_some_and(|error| !error.contains("were applied")), "{out}");
+            assert_eq!(h.app.preferences, before);
+        }
+    }
+
+    #[test]
     fn ui_prefs_refuses_a_mass_unit_or_decimals_it_cant_show() {
         let mut h = crate::scenario::Harness::new();
         h.app.home.open = false;
@@ -8851,6 +8973,8 @@ mod tests {
         assert!(!h.app.preferences.extrude_view_isometric && !h.app.preferences.extrude_view_return);
     }
 
+    /// Each listed preference, set away from its default, goes back to it only when the page that
+    /// now owns it is reset.
     #[test]
     fn moved_preferences_reset_only_on_their_new_page() {
         use super::*;
@@ -8948,7 +9072,6 @@ mod tests {
             ("auto_operation", json!(false), PAGE_TOOLS),
             ("new_body_default", json!(true), PAGE_TOOLS),
             ("placement_handles", json!(true), PAGE_TOOLS),
-            ("assembly_move_handles", json!(false), PAGE_TOOLS),
             ("joint_rotation_coarse", json!(12.0), PAGE_TOOLS),
             ("joint_rotation_fine", json!(0.2), PAGE_TOOLS),
             ("drive_joints_ghost", json!(false), PAGE_TOOLS),
@@ -12817,6 +12940,57 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// The Graphics card row says "Restart needed" only while a card chosen since this window
+    /// started waits for the next start: not when nothing was changed, not after the restart, and
+    /// not once the start's choice is back.
+    #[test]
+    fn graphics_card_says_restart_needed_only_while_a_choice_waits() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-graphics-card-restart-badge-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut h = crate::scenario::Harness::new();
+        h.app.services.graphics_path = Some(dir.join("graphics.json").to_string_lossy().into_owned());
+        h.app.services.graphics_adapters = vec![
+            ("NVIDIA GeForce RTX 3080".to_string(), "NVIDIA GeForce RTX 3080 (DiscreteGpu, Dx12)".to_string()),
+            ("Microsoft Basic Render Driver".to_string(), "Microsoft Basic Render Driver (Cpu, Dx12)".to_string()),
+        ];
+        h.app.viewport.adapter = "Dx12 · NVIDIA GeForce RTX 3080".into();
+        h.call("ui.prefs", json!({"open":"Graphics"}));
+        super::reveal_preference(&mut h, "prefs:graphics_card");
+        for (at_start, chosen, badge) in [
+            (Some(""), "", false),
+            (Some(""), "NVIDIA GeForce RTX 3080", true),
+            (Some("NVIDIA GeForce RTX 3080"), "NVIDIA GeForce RTX 3080", false),
+            (Some("NVIDIA GeForce RTX 3080"), "Microsoft Basic Render Driver", true),
+            (Some("NVIDIA GeForce RTX 3080"), "", true),
+            // Saved under OpenGL's name for the card, which is the same card.
+            (Some("NVIDIA GeForce RTX 3080/PCIe/SSE2"), "NVIDIA GeForce RTX 3080", false),
+            // A host that does not say which card the window started with.
+            (None, "NVIDIA GeForce RTX 3080", false),
+        ] {
+            h.app.services.graphics_adapter_at_start = at_start.map(str::to_string);
+            h.app.preferences.graphics_adapter = chosen.into();
+            let texts = painted_texts(&mut h);
+            assert!(texts.iter().any(|t| t == "Graphics card"), "the row is on screen: {texts:?}");
+            assert_eq!(texts.iter().any(|t| t == "Restart needed"), badge, "{at_start:?} -> {chosen:?}: {texts:?}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Anti-aliasing's "Restart needed" compares the levels the device draws: on WebGL, whose
+    /// only level is 1x, Off chosen over the default 4x changes nothing drawn and needs no
+    /// restart; elsewhere another level does.
+    #[test]
+    fn msaa_restart_badge_compares_the_levels_drawn() {
+        use super::graphics::msaa_restart_pending as pending;
+        assert!(!pending(Some(4), 1, &[1]), "WebGL draws 1x either way");
+        assert!(!pending(Some(4), 4, &[1, 2, 4, 8]));
+        assert!(pending(Some(4), 1, &[1, 2, 4, 8]));
+        assert!(pending(Some(4), 2, &[1, 2, 4]));
+        assert!(!pending(Some(8), 4, &[1, 4]), "8x is drawn at 4x on this device");
+        assert!(pending(Some(4), 1, &[]), "unknown counts: the levels as chosen");
+        assert!(!pending(None, 1, &[1, 2, 4, 8]), "a host that does not say");
+    }
+
     #[test]
     fn graphics_card_preference_persists_cancels_and_resets_without_changing_backend() {
         let dir = std::env::temp_dir().join(format!("solidcraft-graphics-card-{}", std::process::id()));
@@ -13556,8 +13730,8 @@ mod tests {
         restored.load_prefs(&h.app.prefs());
         assert_eq!(restored.preferences.navigator_style, NavigatorStyle::Axes, "a change that was not applied is not saved (#9730)");
         let before = h.app.preferences.clone();
-        assert!(control(&mut h.app, &json!({"navigator_style":"unknown", "nav":"solidworks"})).is_err());
-        assert_eq!(h.app.preferences, before, "invalid settings must fail atomically");
+        assert!(control(&mut h.app, &json!({"navigator_style":"unknown"})).is_err());
+        assert_eq!(h.app.preferences, before, "a refused style changes nothing");
         h.call("ui.prefs", json!({"button":"cancel"}));
         assert_eq!(h.app.preferences.navigator_style, NavigatorStyle::Axes);
         h.call("ui.prefs", json!({"open":"Navigation","navigator_style":"custom"}));
@@ -13730,8 +13904,8 @@ mod tests {
         restored.load_prefs(&h.app.prefs());
         assert_eq!(restored.preferences.origin_plane_names, TopFrontRight, "the choice is saved");
         let before = h.app.preferences.clone();
-        assert!(control(&mut h.app, &json!({"origin_plane_names":"top", "nav":"solidworks"})).is_err());
-        assert_eq!(h.app.preferences, before, "an unknown naming fails atomically");
+        assert!(control(&mut h.app, &json!({"origin_plane_names":"top"})).is_err());
+        assert_eq!(h.app.preferences, before, "an unknown naming changes nothing");
         h.call("ui.prefs", json!({"open":"Design","origin_plane_names":"xyz"}));
         h.call("ui.prefs", json!({"button":"cancel"}));
         assert_eq!(h.app.preferences.origin_plane_names, TopFrontRight, "Cancel takes it back");
@@ -13782,8 +13956,8 @@ mod tests {
         restored.load_prefs(&h.app.prefs());
         assert_eq!(restored.preferences.hide_origin, Shown, "the choice is saved");
         let before = h.app.preferences.clone();
-        assert!(control(&mut h.app, &json!({"hide_origin":"sometimes", "zoom_reverse":true})).is_err());
-        assert_eq!(h.app.preferences, before, "an unknown choice fails atomically");
+        assert!(control(&mut h.app, &json!({"hide_origin":"sometimes"})).is_err());
+        assert_eq!(h.app.preferences, before, "an unknown choice changes nothing");
         h.call("ui.prefs", json!({"open":"Design","hide_origin":true}));
         assert_eq!(h.app.preferences.hide_origin, Hidden, "the old value still sets it");
         h.call("ui.prefs", json!({"button":"cancel"}));
@@ -14026,10 +14200,25 @@ mod tests {
         // The user's own middle drag wins over the preset's two-button gestures.
         app.preferences.nav_button_map.insert(NavButton::Middle.id().to_owned(), "orbit".to_owned());
         assert_eq!((nav_chord(&app, NavButton::Right), nav_chord_release(&app), middle_click_centres(&app)), (None, None, false));
-        // No other preset zooms on letting a button go, or centres on a middle click.
+        // No other preset zooms on letting a button go.
         for preset in NAV_PRESETS.iter().filter(|p| p.id != "catia") {
-            assert_eq!((preset.chord_release, preset.middle_click_centres), (None, false), "{}", preset.id);
+            assert_eq!(preset.chord_release, None, "{}", preset.id);
+            assert_eq!(preset.middle_click_centres, preset.id == "freecad-gesture", "{}", preset.id);
         }
+    }
+
+    #[test]
+    fn freecad_gesture_preset_maps_mouse_buttons_without_changing_the_default() {
+        assert_eq!(NAV_PRESETS[0].id, "fusion");
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        choose_nav_preset(&mut app.preferences, nav_preset("freecad-gesture"));
+        assert_eq!(nav_mode(&app, NavButton::Left, Modifiers::NONE), Some(NavMode::Orbit));
+        assert_eq!(nav_mode(&app, NavButton::Left, Modifiers::ALT), Some(NavMode::Orbit));
+        assert_eq!(nav_mode(&app, NavButton::Right, Modifiers::NONE), Some(NavMode::Pan));
+        assert_eq!(nav_mode(&app, NavButton::Middle, Modifiers::NONE), None);
+        assert!(middle_click_centres(&app));
+        assert!(app.preferences.right_drag_orbits, "the right-orbit preference stays available for other presets");
+        assert!(!app.preferences.trackpad_pans(), "two-finger scrolling zooms in Gesture navigation");
     }
 
     #[test]
@@ -14401,6 +14590,7 @@ mod tests {
         assert!(!Prefs::default().radial_context_menu);
         let old: Prefs = serde_json::from_value(json!({"nav":"solidworks","zoom_reverse":true})).unwrap();
         assert!(!old.radial_context_menu && old.zoom_reverse && old.nav == "solidworks");
+        assert_eq!(old.radial_tools, crate::radial_context::Config::default());
         let mut h = crate::scenario::Harness::new();
         h.call("ui.prefs", json!({"open":"Navigation"}));
         for _ in 0..16 {
@@ -14419,11 +14609,14 @@ mod tests {
         h.call("ui.prefs", json!({"button":"cancel"}));
         assert!(!h.app.preferences.radial_context_menu, "Cancel restores the default-off setting");
         h.call("ui.prefs", json!({"open":"Navigation","radial_context_menu":true}));
+        h.app.preferences.radial_tools.set_tools(false, vec!["undo".into()]);
         h.call("ui.prefs", json!({"button":"apply"}));
         h.call("ui.prefs", json!({"button":"defaults"}));
         assert!(!h.app.preferences.radial_context_menu, "Navigation defaults disable the ring");
+        assert_eq!(h.app.preferences.radial_tools, crate::radial_context::Config::default());
         h.call("ui.prefs", json!({"button":"cancel"}));
         assert!(h.app.preferences.radial_context_menu, "Cancel restores the last Apply");
+        assert_eq!(h.app.preferences.radial_tools.tools(false), ["undo"]);
     }
 
     #[test]
@@ -16007,6 +16200,24 @@ mod tests {
     }
 
     #[test]
+    fn ambient_occlusion_is_on_once_for_older_preferences() {
+        assert!(Prefs::default().ambient_occlusion);
+        // Saved while it was off by default: every such file says `false`, chosen or not, so it
+        // reads as on once, on the strict read and on the one that drops a value it doesn't understand.
+        for saved in [json!({}), json!({"ambient_occlusion": false}), json!({"ambient_occlusion": false, "msaa": "lots"})] {
+            let read = lenient(&saved);
+            assert!(read.ambient_occlusion && read.ambient_occlusion_migrated, "{saved}");
+        }
+        // Turned off since, it stays off across a save and a restart.
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        control(&mut app, &json!({"ambient_occlusion": false})).unwrap();
+        let mut restored = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        restored.load_prefs(&app.prefs());
+        assert!(!restored.preferences.ambient_occlusion, "off, chosen after the migration, stays off");
+        assert!(!lenient(&json!({"ambient_occlusion": false, "ambient_occlusion_migrated": true, "msaa": "lots"})).ambient_occlusion);
+    }
+
+    #[test]
     fn double_esc_finishing_a_sketch_is_off_once_for_older_preferences() {
         assert!(!Prefs::default().escape_twice_finishes_sketch);
         assert!(!lenient(&json!({})).escape_twice_finishes_sketch);
@@ -16327,33 +16538,32 @@ mod ambient_occlusion_tests {
 
     #[test]
     fn ambient_occlusion_is_optional_persistent_and_cancelable() {
-        let old: Prefs = serde_json::from_value(json!({"msaa": 4})).unwrap();
-        assert!(!old.ambient_occlusion);
         let mut h = crate::scenario::Harness::new();
+        assert!(h.app.preferences.ambient_occlusion, "on by default");
         let camera = h.app.cam;
         let design = h.app.session.doc.to_json();
         h.call("ui.prefs", json!({"open":"Graphics"}));
         super::reveal_preference(&mut h, "view:ambient_occlusion");
         let checkbox = crate::scenario::handle_at("view:ambient_occlusion").unwrap();
         h.call("ui.click", json!({"x":checkbox.x,"y":checkbox.y}));
-        assert!(h.app.preferences.ambient_occlusion);
+        assert!(!h.app.preferences.ambient_occlusion);
         let mut restored = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
         restored.load_prefs(&h.app.prefs());
-        assert!(!restored.preferences.ambient_occlusion, "a change that was not applied is not saved (#9730)");
+        assert!(restored.preferences.ambient_occlusion, "a change that was not applied is not saved (#9730)");
         h.call("ui.prefs", json!({"button":"cancel"}));
-        assert!(!h.app.preferences.ambient_occlusion);
-        h.call("ui.prefs", json!({"open":"Graphics", "ambient_occlusion":true}));
+        assert!(h.app.preferences.ambient_occlusion);
+        h.call("ui.prefs", json!({"open":"Graphics", "ambient_occlusion":false}));
         h.call("ui.prefs", json!({"button":"apply"}));
         h.call("ui.prefs", json!({"button":"defaults"}));
-        assert!(!h.app.preferences.ambient_occlusion);
+        assert!(h.app.preferences.ambient_occlusion);
         h.call("ui.prefs", json!({"button":"cancel"}));
+        assert!(!h.app.preferences.ambient_occlusion);
+        h.call("engine.execute", json!({"command":"view.ambient_occlusion","params":{"enabled":true}}));
         assert!(h.app.preferences.ambient_occlusion);
-        h.call("engine.execute", json!({"command":"view.ambient_occlusion","params":{"enabled":false}}));
-        assert!(!h.app.preferences.ambient_occlusion);
-        h.call("engine.execute", json!({"command":"view.ambient_occlusion","params":{"enabled":"yes"}}));
-        assert!(!h.app.preferences.ambient_occlusion);
+        h.call("engine.execute", json!({"command":"view.ambient_occlusion","params":{"enabled":"no"}}));
+        assert!(h.app.preferences.ambient_occlusion);
         h.app.start("view.ambient_occlusion");
-        assert!(h.app.preferences.ambient_occlusion);
+        assert!(!h.app.preferences.ambient_occlusion);
         assert_eq!(h.app.cam, camera);
         assert_eq!(h.app.session.doc.to_json(), design);
         assert!(h.app.session.undo.is_empty());
@@ -16645,6 +16855,7 @@ mod graphics_preset_tests {
             std::fs::write(&path, r#"{"backend":"vulkan","msaa":4}"#).unwrap();
             h.app.services.graphics_path = Some(path.to_string_lossy().into_owned());
             h.app.msaa_supported = vec![1, 2, 4];
+            h.app.msaa_at_setup = Some(4);
             let active_samples = h.app.viewport.gpu.as_ref().map(|gpu| gpu.samples);
             h.call("ui.prefs", json!({"theme":theme,"language":"en","frame_rate_details":true}));
             h.call("ui.prefs", json!({"open":"Graphics"}));
@@ -16652,9 +16863,14 @@ mod graphics_preset_tests {
             assert!(!h.app.preferences.adaptive_mesh_detail);
             click_graphics(&mut h, "Anti-aliasing", "prefs:msaa:8");
             assert_eq!(h.app.preferences.msaa, 4, "an unavailable card cannot coerce MSAA");
-            assert!(h.widget("Restart needed").is_some());
+            assert!(h.widget("Restart needed").is_none(), "nothing chosen waits for a restart");
             let tree = h.output.accesskit_update.as_ref().unwrap();
             assert!(tree.nodes.iter().any(|(_, node)| node.role() == Role::RadioButton && node.label() == Some("8×") && node.is_disabled()));
+            click_graphics(&mut h, "Anti-aliasing", "prefs:msaa:2");
+            assert_eq!(h.app.preferences.msaa, 2);
+            assert!(h.widget("Restart needed").is_some());
+            click_graphics(&mut h, "Anti-aliasing", "prefs:msaa:4");
+            assert!(h.widget("Restart needed").is_none(), "back to the level in use");
             click_graphics(&mut h, "Anti-aliasing", "prefs:msaa:2");
             assert_eq!(h.app.preferences.msaa, 2);
             let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
@@ -16730,6 +16946,7 @@ mod graphics_preset_tests {
         let camera = h.app.cam;
         let design = h.app.session.doc.to_json();
         let msaa = h.app.preferences.msaa;
+        h.call("engine.execute", json!({"command":"view.graphics_preset","params":{"preset":"performance"}}));
         h.call("ui.prefs", json!({"open":"Graphics"}));
         for handle in ["view:graphics_preset", "view:graphics_preset:quality"] {
             let pos = crate::scenario::handle_at(handle).unwrap();
@@ -16772,6 +16989,8 @@ mod graphics_preset_tests {
         assert_eq!(graphics_preset(&restored.preferences), "quality");
         h.call("ui.prefs", json!({"open":"Graphics"}));
         h.call("ui.prefs", json!({"button":"defaults"}));
+        assert_eq!(graphics_preset(&h.app.preferences), "custom", "the defaults are Performance with ambient occlusion on");
+        h.call("ui.prefs", json!({"ambient_occlusion":false}));
         assert_eq!(graphics_preset(&h.app.preferences), "performance");
         h.call("ui.prefs", json!({"button":"ok"}));
         assert_eq!(h.app.preferences.msaa, msaa);
