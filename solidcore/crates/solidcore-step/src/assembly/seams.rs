@@ -2471,7 +2471,7 @@ impl Assembly<'_> {
 
     /// Points along loop `l`, [`SAMPLES`] of each edge from its start.
     fn loop_samples(&self, l: &[(u32, bool)]) -> R<Vec<Vec3>> {
-        let mut points = Vec::with_capacity(l.len() * SAMPLES);
+        let mut points = Vec::new();
         for &(e, forward) in l {
             let edge = self.edges.get(e as usize).ok_or("edge reference")?;
             let c = CurveEval::new(&edge.curve).map_err(|m| m.to_string())?;
