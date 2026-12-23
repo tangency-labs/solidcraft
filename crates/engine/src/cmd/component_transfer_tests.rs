@@ -186,6 +186,37 @@ fn transformed_pending_destination_repeated_transfer_preserves_world_pose() {
     assert!(reopened.world_state().unwrap().body("Block").unwrap().mesh().bounds().min.dist(Vec3::ZERO) < 1e-6);
 }
 
+/// #37344: Move Bodies keeps a closed surface body a surface: no volume, the can's area of 600π
+/// (its bottom 100π, its side 400π, its top 100π), in a component left in place, in a moved and
+/// turned one, and back in the root.
+#[test]
+fn a_closed_surface_moved_into_a_component_stays_a_surface() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane":"XZ","name":"S"}));
+    run(&mut s, "sketch.line", json!({"points":[[0,0],[10,0],[10,20],[0,20]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.revolve", json!({"sketch":"S","axis":"Z","curves":["l1","l2","l3"],"body_name":"Can"}));
+    let check = |s: &mut Session, at: &str| {
+        let r = run(s, "inspect.measure", json!({"bodies":["Can"]}));
+        let can = &r["bodies"][0];
+        assert_eq!(can["closed"], false, "{at}: {r}");
+        assert!(can["volume_mm3"].is_null(), "{at}: {r}");
+        let area = can["area_mm2"].as_f64().unwrap();
+        assert!((area - 600.0 * std::f64::consts::PI).abs() < 1e-3, "{at}: {r}");
+    };
+    check(&mut s, "as made");
+    let still = run(&mut s, "component.create", json!({"name":"Still"}))["component"].as_u64().unwrap();
+    run(&mut s, "component.move_bodies", json!({"component":still,"bodies":["Can"]}));
+    check(&mut s, "in a component left in place");
+    let turned = run(&mut s, "component.create", json!({"name":"Turned","grounded":false}));
+    let (component, occurrence) = (turned["component"].as_u64().unwrap(), turned["occurrence"].as_u64().unwrap());
+    run(&mut s, "occurrence.move", json!({"occurrence":occurrence,"translate":[30,20,0],"angle":90,"axis":[0,0,1],"capture":false}));
+    run(&mut s, "component.move_bodies", json!({"component":component,"bodies":["Can"]}));
+    check(&mut s, "in a moved and turned component");
+    run(&mut s, "component.move_bodies", json!({"component":0,"bodies":["Can"]}));
+    check(&mut s, "back in the root");
+}
+
 #[test]
 fn shared_destination_refuses_without_mutating_document_or_session() {
     let mut s = Session::default();

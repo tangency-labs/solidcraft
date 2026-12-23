@@ -95,6 +95,8 @@ pub(crate) fn evaluate(doc: &Document, st: &mut ModelState, bodies: &[String], f
         let mut body = ModelBody::new(old.name.clone(), shape, old.feature);
         body.component = to;
         body.transferred = true;
+        // Moving a body keeps what it is: a closed surface stays a surface (#37344).
+        body.sheet = old.sheet;
         body.separated_from = old.separated_from.clone();
         body.source_name = old.source_name.clone();
         body.source_transform = crate::mat_mul(&transform, &old.source_transform).into();
@@ -280,6 +282,29 @@ mod tests {
             let expected = if independent_axis { 11. } else { 21. };
             let after = half_width(&mut model, &doc);
             assert!((after - expected).abs() < 1e-6, "independent axis: {independent_axis}, half width: {after}");
+        }
+    }
+
+    /// #37344: a transfer keeps what the body is, in the same place and through a placement: a
+    /// closed surface stays a surface, a solid stays a solid.
+    #[test]
+    fn a_transferred_closed_surface_stays_a_surface() {
+        use cad_values::Vec3;
+
+        let mut doc = Document::default();
+        let to = doc.add_component(Some("Part"), 0).unwrap();
+        for transform in [crate::IDENTITY, crate::rigid(Vec3::new(40., 0., 0.), Vec3::ZERO, Vec3::X, 90.)] {
+            let cylinder = solidcraft_kernel::cylinder(Vec3::ZERO, Vec3::Z, 10., 20.).unwrap();
+            let mut can = ModelBody::new("Can".into(), cylinder.clone(), 1);
+            can.sheet = true;
+            let mut st = ModelState::default();
+            st.bodies.push(can);
+            st.bodies.push(ModelBody::new("Rod".into(), cylinder, 1));
+            evaluate(&doc, &mut st, &["Can".into(), "Rod".into()], 0, to, transform).unwrap();
+            let (can, rod) = (st.body("Can").unwrap(), st.body("Rod").unwrap());
+            assert_eq!((can.component, rod.component), (to, to));
+            assert!(can.is_closed_sheet() && !can.is_closed());
+            assert!(rod.is_closed() && !rod.is_surface());
         }
     }
 
