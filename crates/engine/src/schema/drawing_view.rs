@@ -723,6 +723,10 @@ pub struct ViewSet {
     #[serde(deserialize_with = "super::present")]
     #[schemars(with = "String")]
     pub name: Option<String>,
+    /// The sheet metal body whose flat a flat pattern view shows, by name (#37216).
+    #[serde(deserialize_with = "super::present")]
+    #[schemars(with = "String")]
+    pub body: Option<String>,
 }
 
 /// The parts of a view's label `drawing.view.edit` changes, each only when given (#13044).

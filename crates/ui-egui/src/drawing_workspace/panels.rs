@@ -299,12 +299,14 @@ pub(super) struct ViewEdit {
     tangent: TangentEdges,
     /// The state of its assembly it sets itself; none: its parent's.
     exploded: Option<Exploded>,
-    /// The view's scale, visual style, tangent edges, assembly state and base orientation the
-    /// fields above were read from. When an Apply, an undo or another command changes them, the
+    /// The view's scale, visual style, tangent edges, assembly state, base orientation, name and flat's
+    /// body the fields above were read from. When an Apply, an undo or another command changes them, the
     /// fields are read again, so OK never writes back a value the view no longer has.
-    read: (ViewScale, VisualStyle, TangentEdges, Option<Exploded>, Option<ViewDirection>, String),
+    read: (ViewScale, VisualStyle, TangentEdges, Option<Exploded>, Option<ViewDirection>, String, Option<String>),
     /// What the person named the view, as the Name field shows it; empty: the name the app gives it.
     name: String,
+    /// The sheet metal body whose flat it shows, as chosen in the Body list; none for any other view.
+    flat_body: Option<String>,
     /// The components and bodies the view's source places, each ticked when the view draws it
     /// (#22107). Read once as the panel opens, and again when what it was read from changes.
     bodies: Option<Bodies>,
@@ -458,13 +460,14 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
                 own: view.settings.scale.is_some(),
                 sheet: if has_parent { None } else { drawing.own_scale(view.sheet) },
             };
-            (view.id, scale, display, from, inherited, settings.flat.is_some(), has_parent, exploded, base_direction, names)
+            (view.id, scale, display, from, inherited, settings.flat.map(|flat| flat.body), has_parent, exploded, base_direction, names)
         })
     });
     // A flat pattern view draws one body's flat, not the model's bodies: it has no list to choose from.
-    let Some((view, scale, (style, tangent), from, inherited, flat, has_parent, exploded, base_direction, (name, given_name))) = resolved else {
+    let Some((view, scale, (style, tangent), from, inherited, flat_body, has_parent, exploded, base_direction, (name, given_name))) = resolved else {
         return ui_kit::button(ui, tr!("ui.cancel"), Button::Normal).clicked();
     };
+    let flat = flat_body.is_some();
     // The press-in hardware holes a flat pattern view can have a callout of (#20112).
     let holes = app
         .session
@@ -475,7 +478,7 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
     let mut callout = None;
     let mut orient_apply = false;
     let mut current_direction = base_direction;
-    let read = (scale, style, tangent, exploded, base_direction, name.clone());
+    let read = (scale, style, tangent, exploded, base_direction, name.clone(), flat_body.clone());
     let mut edit = app.drawing_workspace.view_edit.take().filter(|edit| edit.view == view && edit.read == read).unwrap_or_else(|| {
         let (orientation, angle) = match base_direction.and_then(|direction| direction.named_and_angle()) {
             Some((named, degrees)) => (Some(named), super::placement::format_angle_deg(degrees)),
@@ -484,6 +487,7 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
         ViewEdit {
             view,
             name: name.clone(),
+            flat_body: flat_body.clone(),
             orientation,
             angle,
             scale: scale.text(),
@@ -519,6 +523,9 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
             field.request_focus();
         }
         clip_to_bytes(&mut edit.name, MAX_VIEW_NAME_BYTES);
+        if let Some(body) = &mut edit.flat_body {
+            flat_body_row(ui, app, body);
+        }
         if base_direction.is_some() {
             ui_kit::section_heading(ui, tr!("ui.drawing_panel.orientation"));
             let pick = super::placement::orientation_picker(ui, "drawing:edit", &mut edit.orientation, &mut edit.angle);
@@ -640,6 +647,9 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
     if edit.name.trim() != name {
         settings.insert("name".into(), json!(edit.name.trim()));
     }
+    if edit.flat_body != flat_body {
+        settings.insert("body".into(), json!(edit.flat_body));
+    }
     if let Some(original) = current_direction
         && let Some(named) = edit.orientation
         && let Some(degrees) = super::placement::parse_angle_deg(&edit.angle)
@@ -697,6 +707,27 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
             app.set_status(error, true);
             false
         }
+    }
+}
+
+/// The sheet metal body whose flat a flat pattern view shows, chosen from the design's (#37216), when
+/// there is another to choose. A `body` the design no longer has by that name is listed too, so the view
+/// keeps it until another is chosen.
+fn flat_body_row(ui: &mut egui::Ui, app: &SolveApp, body: &mut String) {
+    let state = app.session.model.state();
+    let mut bodies: Vec<&str> = state.surface_sheets.iter().map(|sheet| sheet.body.as_str()).collect();
+    let mut chosen = bodies.iter().position(|sheet| *sheet == body.as_str()).unwrap_or(bodies.len());
+    let gone = body.clone();
+    if chosen == bodies.len() {
+        bodies.push(&gone);
+    }
+    if bodies.len() < 2 {
+        return;
+    }
+    let row = ui_kit::choice_row(ui, tr!("Body"), "drawing:edit:body", &mut chosen, &bodies);
+    crate::scenario::publish_handle("drawing:edit:body", row.rect.right_center() - egui::vec2(12.0, 0.0));
+    if let Some(picked) = bodies.get(chosen) {
+        *body = (*picked).to_owned();
     }
 }
 

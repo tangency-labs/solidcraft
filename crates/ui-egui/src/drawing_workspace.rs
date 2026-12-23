@@ -485,14 +485,21 @@ fn runs_for_the_sheet(id: &str) -> bool {
     )
 }
 
-/// Runs `id`'s command: Flat Pattern View on the sheet shown, Model Dimensions on the view selected
-/// on it, Update, Check Drawing and Revision Table on the open drawing. A refusal, Check Drawing's
-/// answer or what Model Dimensions added goes on the status line.
+/// Runs `id`'s command: Flat Pattern View on the sheet shown, with Edit View open on it when the design
+/// has other sheet metal bodies to choose from (#37216), Model Dimensions on the view selected on it,
+/// Update, Check Drawing and Revision Table on the open drawing. A refusal, Check Drawing's answer or
+/// what Model Dimensions added goes on the status line.
 fn run_for_the_sheet(app: &mut SolveApp, id: &str) {
     let encode = solidcraft_engine::doc::ids::encode;
     if id == "drawing.view.flat_pattern" {
-        if let Err(why) = app.run("drawing.view.flat", serde_json::json!({"sheet": active_sheet(app).map(encode)})) {
-            app.set_status(why, true);
+        match app.run("drawing.view.flat", serde_json::json!({"sheet": active_sheet(app).map(encode)})) {
+            Ok(made) => {
+                let view = made["view"].as_str().and_then(solidcraft_engine::doc::ids::decode);
+                if let Some(view) = view.filter(|_| app.session.model.state().surface_sheets.len() > 1) {
+                    edit_object(app, "view", view);
+                }
+            }
+            Err(why) => app.set_status(why, true),
         }
         return;
     }
@@ -3103,8 +3110,46 @@ mod tests {
         crate::test_support::click(&mut h, "button:drawing.view.flat_pattern");
         assert_eq!(flats(&h), 1, "a flat pattern view on the sheet shown: {:?}", h.app.status);
         assert!(status(&h).is_none_or(|(_, error)| !error), "{:?}", h.app.status);
+        assert!(h.app.drawing_workspace.options.is_none(), "one sheet metal body leaves nothing to choose");
         h.app.run("edit.undo", json!({})).unwrap();
         assert_eq!(flats(&h), 0, "in one undo step");
+    }
+
+    /// With several sheet metal bodies, Flat Pattern View places the last one's flat with Edit View open on
+    /// it, and Edit View's Body list changes which one it shows (#37216).
+    #[test]
+    fn a_flat_pattern_views_body_is_chosen_in_edit_view() {
+        use serde_json::json;
+        use solidcraft_engine::doc::drawing::view::ViewKind;
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        for (body, x) in [("Plate", 0), ("Lid", 200)] {
+            h.app.run("sketch.create", json!({"plane": "XY", "name": body})).unwrap();
+            h.app.run("sketch.rectangle.two_point", json!({"p0": [x, 0], "p1": [x + 100, 60]})).unwrap();
+            h.app.run("sketch.finish", json!({})).unwrap();
+            h.app.run("sheet.flange", json!({"type": "base", "sketch": body, "body_name": body})).unwrap();
+        }
+        enter(&mut h.app, true).unwrap();
+        h.app.run("drawing.create", json!({})).unwrap();
+        h.app.ui.tab = "DRAWING ANNOTATE".into();
+        h.frames(6);
+        let shown = |h: &Harness| -> Vec<(u64, String)> {
+            let drawing = h.app.session.drawing("drawing.inspect").unwrap();
+            let body = |kind: &ViewKind| if let ViewKind::Flat { body, .. } = kind { Some(body.clone()) } else { None };
+            drawing.views.iter().filter_map(|view| Some((view.id, body(&view.kind)?))).collect()
+        };
+        crate::test_support::click(&mut h, "button:drawing.view.flat_pattern");
+        h.frames(4);
+        let [(view, body)] = &shown(&h)[..] else { panic!("one flat pattern view: {:?}", h.app.status) };
+        assert_eq!((body.as_str(), h.app.drawing_workspace.options), ("Lid", Some(Tool::Edit(Some(*view)))));
+        h.step(&json!({"click": {"handle": "drawing:edit:body"}})).unwrap();
+        h.frames(2);
+        h.step(&json!({"widget": "Plate"})).unwrap();
+        h.frames(2);
+        h.step(&json!({"widget": "OK"})).unwrap();
+        h.frames(2);
+        assert_eq!(shown(&h), [(*view, "Plate".to_owned())], "{:?}", h.app.status);
+        assert!(h.app.drawing_workspace.options.is_none(), "OK closes the panel");
     }
 
     /// A drawing's views and notes are picked, selected all, cleared and deleted with the model's

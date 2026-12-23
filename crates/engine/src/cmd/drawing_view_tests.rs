@@ -5942,6 +5942,59 @@ fn a_flat_view_of_a_body_that_isnt_sheet_metal_is_refused() {
     assert!(strokes.is_empty() && status.reason().is_some_and(|why| why.contains("`Plate` is not a sheet metal body")), "{status:?}");
 }
 
+/// Editing a flat view's `body` shows that body's flat where the view was, at its scale, in one undo step
+/// (#37216). It is how a view of a body renamed since is mended, too. Refused with nothing changed: a body
+/// that isn't sheet metal, a view that isn't a flat pattern's, and a view whose dimension measures the flat
+/// it shows now.
+#[test]
+fn a_flat_view_changes_the_body_it_shows() {
+    let mut s = sheet_plate();
+    with_the_model(&mut s, |s| {
+        run(s, "sketch.create", json!({"plane": "XY", "name": "Second"}));
+        run(s, "sketch.rectangle.two_point", json!({"p0": [200, 0], "p1": [230, 45]}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "sheet.flange", json!({"type": "base", "sketch": "Second", "body_name": "Lid"}));
+        run(s, "solid.box", json!({"name": "Block", "length": 10, "width": 10, "height": 10, "center": [400, 0, 0]}));
+    });
+    let (id, _) = flat_view(&mut s, json!({"sheet": "Sheet 1", "body": "Plate", "scale": "1:1", "position_mm": [200, 150]}));
+    let view = ids::encode(id);
+    let size = |s: &mut Session| boundary(&inspect_view(s, id)).0;
+    let plate = size(&mut s);
+
+    let steps = s.undo.len();
+    let reply = run(&mut s, EDIT, json!({"view": view, "set": {"body": "Lid"}}));
+    assert_eq!((reply["changed"].clone(), s.undo.len()), (json!(["body"]), steps + 1), "{reply}");
+    // The lid is a 30 x 45 mm plate with no bend, so that is its flat, and its size at 1:1.
+    assert!((size(&mut s) - Vec2::new(30.0, 45.0)).len() < 1e-6, "{:?}", size(&mut s));
+    assert_eq!(s.drawing("test").unwrap().view_centre(id).unwrap(), Vec2::new(200.0, 150.0), "it stays where it was");
+
+    for (body, why) in [("Block", "`Block` is not a sheet metal body"), ("Nothing", "`Nothing` is not a sheet metal body")] {
+        let error = s.execute(EDIT, &json!({"view": view, "set": {"body": body}})).unwrap_err().to_string();
+        assert!(error.contains(why), "{error}");
+    }
+    let base = run(&mut s, BASE, json!({"sheet": "Sheet 1", "scale": "1:1", "position_mm": [60, 60]}));
+    let error = s.execute(EDIT, &json!({"view": base["view"], "set": {"body": "Lid"}})).unwrap_err().to_string();
+    assert!(error.contains("only a flat pattern view"), "{error}");
+
+    // A renamed body leaves its view with nothing to draw until the body is chosen again.
+    with_the_model(&mut s, |s| {
+        run(s, "body.rename", json!({"body": "Lid", "name": "Cover"}));
+    });
+    assert!(flat_strokes(&s, id).0.is_empty());
+    run(&mut s, EDIT, json!({"view": view, "set": {"body": "Cover"}}));
+    assert!((size(&mut s) - Vec2::new(30.0, 45.0)).len() < 1e-6, "{:?}", size(&mut s));
+
+    // A dimension of this flat has no place on another body's.
+    run(&mut s, EDIT, json!({"view": view, "set": {"body": "Plate"}}));
+    assert!((size(&mut s) - plate).len() < 1e-6);
+    run(&mut s, "drawing.dimension.add", json!({"view": view, "kind": {"flat_length": {"line": {"bend": 1}}}}));
+    let before = s.drawing("test").unwrap().clone();
+    let error = s.execute(EDIT, &json!({"view": view, "set": {"body": "Cover"}})).unwrap_err().to_string();
+    assert!(error.contains("the dimensions on this view read the flat of `Plate`"), "{error}");
+    assert_eq!(*s.drawing("test").unwrap(), before, "nothing changes");
+    run(&mut s, EDIT, json!({"view": view, "set": {"body": "Plate", "scale": "1:2"}}));
+}
+
 /// A flat view follows the model: a taller flange and a smaller K-factor each change its size by what
 /// the flat pattern's size changes.
 #[test]
