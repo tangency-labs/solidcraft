@@ -113,7 +113,7 @@ use crate::body::{
     finish, finish_under, judged_between_calls, Body, Contract, Expect, FinishJudge, Proof,
 };
 use crate::error::{reads_alike, status};
-use crate::session::{answer, measure_body, read_body, with_body};
+use crate::session::{answer, ask_body, measure_body, read_body, with_body};
 use crate::tangent::Chain;
 use crate::{Error, FitKind, Result, RoomReason, Unblendable};
 
@@ -5469,7 +5469,7 @@ fn crossing_in_turns(
     // (#19967) a chamfer's tangent chain is one turn: an edge of it alone cannot end its
     // chamfer where the chain runs on
     let chain_of = if kind == Blend::Chamfer {
-        with_body("blend_in_turns", body, |k, b| {
+        ask_body("blend_in_turns", body, |k, b| {
             let native = b.edge_list().to_vec();
             let at: Option<Vec<EdgeId>> = places.iter().map(|&p| native.get(p).copied()).collect();
             let Some(at) = at else {
@@ -6001,7 +6001,7 @@ fn native_places(
     order: Option<&crate::Order>,
     edges: &[usize],
 ) -> Result<Option<Vec<usize>>> {
-    with_body("blend_in_turns", body, |_, b| {
+    ask_body("blend_in_turns", body, |_, b| {
         let edge_order = order.map_or_else(|| b.edge_list().to_vec(), |o| o.edges.clone());
         let native = b.edge_list();
         let places: Option<Vec<usize>> = edges
@@ -6162,7 +6162,7 @@ fn sides_turned_over_in_turns(
     };
     // each edge's first face, as the one-step chamfer takes it ([`first_faces`]), by its place
     // in the body's native face list (a copy keeps it)
-    let faces = with_body("chamfer_sides_turns", body, |k, b| {
+    let faces = ask_body("chamfer_sides_turns", body, |k, b| {
         let native = b.edge_list().to_vec();
         let picked: Option<Vec<EdgeId>> = places.iter().map(|&p| native.get(p).copied()).collect();
         let Some(picked) = picked else {
@@ -6577,7 +6577,7 @@ fn full_round_in_turns(
     if each.iter().any(|&r| r != radius) {
         return Ok(None);
     }
-    let shorts = with_body("full_round_in_turns", body, |k, b| {
+    let shorts = ask_body("full_round_in_turns", body, |k, b| {
         let edge_order = order.map_or_else(|| b.edge_list().to_vec(), |o| o.edges.clone());
         let Ok(picked) = each_once(&edge_order, edges) else {
             return Ok(Ok::<_, Error>(None));
