@@ -1252,6 +1252,7 @@ impl FilletCorner {
                         ref_point: None,
                         closed_by_start_direction: false,
                         heading_side_only: false,
+                        closed_leaving: None,
                     },
                 )?;
 

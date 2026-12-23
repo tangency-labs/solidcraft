@@ -1,0 +1,1 @@
+blend: a round at the foot of a ball that hangs over the plate's side keeps the part of the ball past the side, whatever the round's size: its end follows the ball's circle on from the old edge, not the long way round (#38019)

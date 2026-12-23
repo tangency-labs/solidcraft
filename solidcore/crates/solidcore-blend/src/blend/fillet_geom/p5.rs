@@ -42,7 +42,10 @@
 //!   turned-back rail's cap edge (`FilletCorner::turned_back_arcs`) from the foot edge N's
 //!   vertex, against N's own tangent there, with `SrfSrfOptions::closed_by_start_direction`
 //!   (`turned_back_arc`): a closed foot curve is taken the way round that continues N, of
-//!   any length and also across the face's seam.
+//!   any length and also across the face's seam. Any other cap edge past the vertex keeps its
+//!   chord as the start direction, and of a closed section (a ball's circle on a flat end face)
+//!   takes the way round that continues the original edge (`SrfSrfOptions::closed_leaving`,
+//!   solidcraft#38019).
 //! - **Near-knot rail trims (not upstream).** As the fork does (WR-664,
 //!   tangency-labs/smlib@7d79866), `TrimRailCurves` trims a rail at its knot next to a
 //!   vertex's drop when the rail between the two is no longer than the target B-rep's zone
@@ -893,6 +896,7 @@ pub(crate) fn turned_back_arc(
             ref_point: None,
             closed_by_start_direction: true,
             heading_side_only: false,
+            closed_leaving: None,
         },
     )?
     .curve_3d;
@@ -2775,8 +2779,10 @@ impl FilletBrep {
         // (tangency-labs/smlib@d5ebcb3, WR-457). The end face is the one the corner's topology
         // picked: the fork takes the edge's first face with an extended surface, which is the
         // other face where another corner of the session ends on it (#17605).
+        let mut on_own_faces = true;
         if let Some(side) = self.fillet_edge(e)?.original_face() {
             if !faces.contains(&side) {
+                on_own_faces = false;
                 let end_face = the_corner
                     .end_face
                     .ok_or_else(|| broken_link(OP_EXT_EDGE, NO_EXTENDED_END_FACE))?;
@@ -2869,26 +2875,73 @@ impl FilletBrep {
                 angle_tol,
             )?
         } else {
-            srf_srf_intersection(
+            // Not upstream (solidcraft#38019): the way round a closed section (a ball's circle
+            // on a flat end face) is the one that continues the original edge past its vertex
+            let closed_leaving = if on_own_faces {
+                self.leaving_past_vertex(k, target, orig_edge, [start_fv, end_fv])?
+            } else {
+                None
+            };
+            super::p2::srf_srf_intersection(
                 k,
-                self,
-                Some(start_fv),
-                Some(end_fv),
+                Some(ends[0]),
+                Some(ends[1]),
                 Some(&mut dir),
                 None,
                 &surface1,
                 &surface2,
                 tol,
                 angle_tol,
-                false,
-                None,
+                super::p2::SrfSrfOptions {
+                    closed_leaving,
+                    ..super::p2::SrfSrfOptions::default()
+                },
             )?
             .curve_3d
+            .filter(|curve| b_spline_part(curve).is_some())
         };
         let curve = curve_3d.ok_or_else(|| broken_link(OP_EXT_EDGE, SSI_NO_CURVE))?;
         // both UV curves are deleted
         set_edge_curve(self.brep_mut(), e, Some(curve))?;
         Ok(())
+    }
+
+    /// Not upstream (solidcraft#38019): the direction in which the cap edge between the fillet
+    /// vertices `ends` leaves the original vertex it starts or ends on, where its other end is
+    /// where the rail meets the extension of `orig_edge` past that vertex
+    /// ([`FilletVertexType::RailXExtendedEdgeuse`]): against `orig_edge`'s own tangent there, which
+    /// it continues. `None` for a cap edge of any other kind.
+    ///
+    /// # Errors
+    /// Those of the fillet vertex lookups and of the edge's tangent.
+    fn leaving_past_vertex(
+        &self,
+        k: &Kernel,
+        target: &Brep,
+        orig_edge: EdgeId,
+        ends: [VertexId; 2],
+    ) -> Result<Option<super::p2::LeavingEnd>> {
+        let [start, end] = ends;
+        for (at, other, at_end) in [(start, end, false), (end, start, true)] {
+            let Some(EntityRef::Vertex(vertex)) =
+                self.fillet_vertex(at)?.point_classification().object()
+            else {
+                continue;
+            };
+            if self.fillet_vertex(other)?.fillet_vertex_type()
+                != FilletVertexType::RailXExtendedEdgeuse
+            {
+                continue;
+            }
+            let along = crate::blend::fillet_corner::topology::nx1_end::tangent_leaving(
+                k, target, orig_edge, vertex,
+            )?;
+            return Ok(along.map(|along| super::p2::LeavingEnd {
+                at_end,
+                dir: -along,
+            }));
+        }
+        Ok(None)
     }
 
     /// `SmFilletEdge::CalcEdgeOnTangentSeam` (the fork's tangency-labs/smlib@856b54e,

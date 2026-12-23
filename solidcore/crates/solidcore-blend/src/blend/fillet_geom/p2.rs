@@ -45,7 +45,9 @@
 //!   start direction is taken (`closure_ends`, `through_closure`); one run through the closure
 //!   has no UV curve on a surface whose seam it crosses. A curve that leaves the start
 //!   against it, traced or a candidate, is passed over (`leaves_along`), and with none left
-//!   the intersection fails (`BlendFailure::SrfSrfHeadingNotFollowed`).
+//!   the intersection fails (`BlendFailure::SrfSrfHeadingNotFollowed`). A caller that has only
+//!   the side the curve leaves one end on gives `SrfSrfOptions::closed_leaving`: it chooses the
+//!   way round a closed candidate and changes nothing else (`closed_way`, solidcraft#38019).
 //! - **A rail's end at a side edge starts from the round's corner section (#13538).**
 //!   `CalcRailIntEdgeuse`'s first guess on the side edge is where the ball's section through
 //!   the filleted edge's end there touches it ([`edge_section`]), not upstream's fraction of
@@ -1640,6 +1642,24 @@ pub struct SrfSrfOptions {
     /// kept only where the joined curve leaves on that side. For a caller whose heading is
     /// exact but whose curve may be approximated (an End's cap edge, `calc_end_cap_edges`).
     pub heading_side_only: bool,
+    /// Not upstream (solidcore-native, solidcraft#38019): the side the curve leaves one of its
+    /// ends on, for a caller that knows it there but gives the chord as the start direction. It
+    /// decides one thing: which way round a closed candidate runs between the two points
+    /// (`closed_way`). Every other candidate, and the tracers, are as without it. Not read with
+    /// `closed_by_start_direction`, whose heading decides that and more.
+    pub closed_leaving: Option<LeavingEnd>,
+}
+
+/// Not upstream (solidcore-native): the direction a curve between two points leaves one of them
+/// in ([`SrfSrfOptions::closed_leaving`]). Only its side is read (the sign of a dot product with
+/// the curve's tangent there).
+#[derive(Debug, Clone, Copy)]
+pub struct LeavingEnd {
+    /// The end is the curve's end point, and `dir` runs from it back into the curve; else its
+    /// start point.
+    pub at_end: bool,
+    /// The direction from that end into the curve.
+    pub dir: Vec3,
 }
 
 /// One candidate curve of the selection loop.
@@ -1818,6 +1838,47 @@ fn closure_ends(
         return Ok(Some(ClosureEnds::Through(params[0], params[1])));
     }
     Ok(None)
+}
+
+/// Not upstream (solidcore-native, solidcraft#38019): how the candidate `curve` over `ivl` runs
+/// between the given start and end `points` (dropped to `params`) where the caller knows the
+/// side it leaves one of them on ([`SrfSrfOptions::closed_leaving`]). A plane cuts a sphere in a
+/// whole circle, whose parameter starts at a point of its own; two points either side of that
+/// point have the whole rest of the circle between their parameters. Of the two ways round a
+/// closed curve, which leave a point in opposite directions, the one on the caller's side is
+/// taken ([`closure_ends`]). The span as dropped stays for a curve that is not closed, and where
+/// neither way is told apart (`leaving` square to the curve).
+///
+/// # Errors
+/// Those of the closure test and of [`closure_ends`].
+fn closed_way(
+    k: &Kernel,
+    curve: &Curve,
+    ivl: &Extent1d,
+    points: [Point3; 2],
+    params: [f64; 2],
+    leaving: LeavingEnd,
+    tol: f64,
+) -> Result<ClosureEnds> {
+    let [from, to] = params;
+    let dropped = ClosureEnds::Span(from, to);
+    if !curve.is_closed(k, ivl, tol)? {
+        return Ok(dropped);
+    }
+    let heading = Heading {
+        dir: leaving.dir,
+        cos_tol: 0.0,
+    };
+    let way = if leaving.at_end {
+        let [start, end] = points;
+        closure_ends(k, curve, ivl, [end, start], [to, from], heading, tol)?.map(|way| match way {
+            ClosureEnds::Span(a, b) => ClosureEnds::Span(b, a),
+            ClosureEnds::Through(a, b) => ClosureEnds::Through(b, a),
+        })
+    } else {
+        closure_ends(k, curve, ivl, points, params, heading, tol)?
+    };
+    Ok(way.unwrap_or(dropped))
 }
 
 /// Not upstream (solidcore-native, with `SrfSrfOptions::closed_by_start_direction`): whether
@@ -2924,18 +2985,34 @@ pub fn srf_srf_intersection_with_context(
 
         // Not upstream: on a closed curve, the curve between the points that leaves the start
         // in the start direction, when the caller asks for it (`closure_ends`); a candidate
-        // with no way between them that does is passed over as one off the points is
+        // with no way between them that does is passed over as one off the points is. A caller
+        // that knows the side it leaves one end on has only that way round chosen (`closed_way`)
         let mut through = None;
-        if let (Some(start_pnt), Some(end_pnt), Some(heading)) = (start, end, wanted_heading) {
-            match closure_ends(
-                k,
-                &new_3d_curve,
-                &trim_ivl,
-                [start_pnt, end_pnt],
-                [param1, param2],
-                heading,
-                approx_tol,
-            )? {
+        if let (Some(start_pnt), Some(end_pnt)) = (start, end) {
+            let points = [start_pnt, end_pnt];
+            let params = [param1, param2];
+            let way = match (wanted_heading, opts.closed_leaving) {
+                (Some(heading), _) => closure_ends(
+                    k,
+                    &new_3d_curve,
+                    &trim_ivl,
+                    points,
+                    params,
+                    heading,
+                    approx_tol,
+                )?,
+                (None, Some(leaving)) => Some(closed_way(
+                    k,
+                    &new_3d_curve,
+                    &trim_ivl,
+                    points,
+                    params,
+                    leaving,
+                    approx_tol,
+                )?),
+                (None, None) => Some(ClosureEnds::Span(param1, param2)),
+            };
+            match way {
                 None => {
                     headed_away = true;
                     candidates.push(Candidate {
