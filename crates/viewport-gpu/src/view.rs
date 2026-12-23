@@ -9798,8 +9798,8 @@ mod glass_tests {
     }
 
     /// A raised line lying on a sloping face shows its whole width however finely the frame is
-    /// supersampled. The faces' own push back shrinks with the frame's pixels, so a plain line
-    /// loses part of its width there (a Form's patch lines broke into dashes).
+    /// supersampled. Face bias covers ordinary edges, but a thick highlight still needs its
+    /// own lift on steep faces. Keep both the narrow Form line and the thick highlight covered.
     #[test]
     fn a_raised_line_on_a_sloping_face_stays_whole_when_supersampled() {
         let (_, device, queue) = match crate::open_headless(crate::test_env::policy()) {
@@ -9818,7 +9818,7 @@ mod glass_tests {
             OnTop,
         }
         let mut key = 0;
-        let mut drawn = |tilt: f32, ssaa: f32, line: Line| -> i64 {
+        let mut drawn = |tilt: f32, ssaa: f32, width: f32, line: Line| -> i64 {
             let slope = tilt.to_radians().tan();
             let normal = [0.0, -tilt.to_radians().sin(), tilt.to_radians().cos()];
             let mut scene = GpuScene::default();
@@ -9829,9 +9829,12 @@ mod glass_tests {
             let ends = [[-4.0, 0.4, 0.4 * slope], [4.0, 0.7, 0.7 * slope]];
             match line {
                 Line::None => {}
-                Line::Plain => scene.line(ends[0], ends[1], black, 1.4, false),
-                Line::Raised => scene.lifted_line(ends[0], ends[1], black, 1.4, [[0.0; 3]; 2]),
-                Line::OnTop => scene.line(ends[0], ends[1], black, 1.4, true),
+                Line::Plain => scene.line(ends[0], ends[1], black, width, false),
+                Line::Raised => {
+                    let normals = if width > 2.0 { [normal; 2] } else { [[0.0; 3]; 2] };
+                    scene.lifted_line(ends[0], ends[1], black, width, normals)
+                }
+                Line::OnTop => scene.line(ends[0], ends[1], black, width, true),
             }
             key += 1;
             let mut frame = test_frame(scene, ssaa);
@@ -9840,14 +9843,20 @@ mod glass_tests {
         };
         for tilt in [0.0, 45.0, 70.0, 80.0] {
             for ssaa in [1.0, 2.0] {
-                let bare = drawn(tilt, ssaa, Line::None);
-                let whole = bare - drawn(tilt, ssaa, Line::OnTop);
-                assert!(whole > 1000, "tilt {tilt}, {ssaa}x: the line itself ({whole})");
-                let raised = bare - drawn(tilt, ssaa, Line::Raised);
-                assert!(raised * 10 >= whole * 9, "tilt {tilt}, {ssaa}x: {raised} of {whole} drawn");
-                if tilt > 60.0 && ssaa > 1.0 {
-                    let plain = bare - drawn(tilt, ssaa, Line::Plain);
-                    assert!(plain * 10 < whole * 9, "tilt {tilt}, {ssaa}x: a plain line is whole too, so this shows nothing: {plain} of {whole}");
+                for width in [1.4, 3.5] {
+                    let bare = drawn(tilt, ssaa, width, Line::None);
+                    let whole = bare - drawn(tilt, ssaa, width, Line::OnTop);
+                    assert!(whole > 1000, "tilt {tilt}, {ssaa}x, {width} px: the line itself ({whole})");
+                    let raised = bare - drawn(tilt, ssaa, width, Line::Raised);
+                    assert!(raised * 10 >= whole * 9, "tilt {tilt}, {ssaa}x, {width} px: {raised} of {whole} drawn");
+                    if tilt > 60.0 && ssaa > 1.0 {
+                        let plain = bare - drawn(tilt, ssaa, width, Line::Plain);
+                        if width > 2.0 {
+                            assert!(plain * 10 < whole * 9, "tilt {tilt}, {ssaa}x: the thick line needs a lift: {plain} of {whole}");
+                        } else {
+                            assert!(plain * 10 >= whole * 9, "tilt {tilt}, {ssaa}x: the ordinary line draws whole: {plain} of {whole}");
+                        }
+                    }
                 }
             }
         }
