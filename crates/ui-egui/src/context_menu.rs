@@ -1247,6 +1247,7 @@ fn feature_items(app: &SolveApp, id: u64) -> Vec<Item> {
         items.extend(crate::timeline::convert_blend_items(&f.kind, id));
         items.extend(crate::timeline::transfer_items(&f.kind, id));
         items.extend(crate::timeline::kept_items(&app.session.doc, id));
+        items.extend(crate::timeline::touching_items(f));
     }
     // With the history in the browser its rows put features in timeline folders, as the
     // History's feature menu does (#7221).
