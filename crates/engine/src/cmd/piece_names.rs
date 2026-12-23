@@ -6,8 +6,8 @@
 //! As such a design opens, its pieces are compared with the bodies saved after the same step. Where
 //! each saved body is one of the pieces, the join stores which piece keeps the name, as one made now
 //! does ([`solidcraft_doc::Feature::name_kept_by`]): it holds from then on, whatever is undone or
-//! edited. Where that cannot be told, nothing is stored and the later steps to check
-//! are named.
+//! edited. Where that cannot be told, the join stores the names as this build gives them, so no later
+//! edit moves them, and the later steps to check are named.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -56,6 +56,11 @@ pub(crate) fn settle(s: &mut Session, saved: Option<&SavedModel>) -> Vec<String>
             }
         }
     }
+    // The pieces that cannot be told keep the names they are shown with, right or to be checked. With
+    // nothing stored, a change of a count alone could give the name to another piece.
+    for (id, split) in &unsure {
+        keep_as_named(s, *id, split);
+    }
     s.doc_mut().pieces_named_before = false;
     if clean {
         s.saved = s.doc.clone();
@@ -71,14 +76,7 @@ pub(crate) fn settle(s: &mut Session, saved: Option<&SavedModel>) -> Vec<String>
         return Vec::new();
     }
     if saved.filter(|m| !m.is_unchecked()).is_some_and(same) {
-        // So the pieces have the names they were saved with too: stored, a size or a count changes none.
-        for (id, split) in &unsure {
-            keep_as_named(s, *id, split);
-        }
-        if clean {
-            s.saved = s.doc.clone();
-            s.forget_dirty_answer();
-        }
+        // So the pieces have the names they were saved with too.
         return Vec::new();
     }
     // One line for each body, however many steps split it.
