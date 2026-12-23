@@ -85,3 +85,22 @@ fn a_step_on_the_short_part_of_a_round_saved_by_0_70_0_asks_for_a_new_pick() {
     let refused: Vec<(&str, &str)> = s.model.results.iter().filter_map(|r| Some((r.name.as_str(), r.error.as_deref()?))).collect();
     assert!(matches!(refused[..], [("Copy", why)] if why.contains("no longer exists as it was picked; reselect it")), "{refused:?}");
 }
+
+/// `rod-round-short-rim-0.70.0.sc`: `Fin` is a strip 1 wide on the short edge on top, at
+/// (4.29, 1.36, 20). That edge is part of the whole circle of radius 4.5 now, and the pick lies on
+/// it: rebuilt, `Fin` stands on the whole circle, not on the flat's edge beside it.
+#[test]
+fn a_strip_on_the_short_edge_of_a_round_saved_by_0_70_0_takes_the_whole_circle() {
+    let (rod, _) = rod_and_round();
+    let mut s = opened("rod-round-short-rim-0.70.0.sc");
+    let saved = [("Rod", rod, 6), ("Fin", 2.7589466842313533, 1)];
+    holds(&mut s, "shown as saved", &saved);
+    let said = s.settle_recheck(true).join(" ");
+    for body in ["Rod", "Fin"] {
+        assert!(said.contains(&format!("{body} came out differently")), "{body}: {said}");
+    }
+    holds(&mut s, "kept as saved", &saved);
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    holds(&mut s, "rebuilt", &[("Rod", rod, 5), ("Fin", 9.0 * PI, 1)]);
+}
