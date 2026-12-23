@@ -10925,6 +10925,29 @@ fn a_sketch_on_a_wing_of_a_recognized_plate_never_moves_to_the_other_wing() {
     assert_eq!((attached_at(&s, near), attached_at(&s, far)), (Some(at_near), Some(at_far)));
 }
 
+/// #38345: a copied component's sketches are on the copy's wings, each on the wing its original is on.
+#[test]
+fn a_copy_of_a_recognized_plate_keeps_the_sketches_on_its_wings() {
+    let mut s = Session::default();
+    let part = run(&mut s, "component.create", json!({"name": "Part"}))["component"].as_u64().unwrap();
+    run(&mut s, "component.activate", json!({"component": part}));
+    recognized_u(&mut s);
+    let originals = [0, 100].map(|x| {
+        let made = run(&mut s, "sketch.create", json!({"plane": {"face": [x, 30, -10]}}));
+        run(&mut s, "sketch.finish", json!({}));
+        made["sketch"].as_u64().unwrap()
+    });
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let copied = run(&mut s, "component.paste_new", json!({"component": part, "translate": [0, 200, 0]}))["component"].as_u64().unwrap();
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results.iter().filter_map(|r| r.error.clone()).collect::<Vec<_>>());
+    let copies: Vec<u64> = s.doc.features.iter().filter(|f| f.component == copied && attached_at(&s, f.id).is_some()).map(|f| f.id).collect();
+    assert_eq!(copies.len(), 2, "both sketches on wings are attached in the copy");
+    for (original, copy) in originals.into_iter().zip(copies) {
+        let ((from, way), (to, copy_way)) = (attached_at(&s, original).unwrap(), attached_at(&s, copy).unwrap());
+        assert!((to - from).cross(cad_values::Vec3::Y).len() < 1e-9 && copy_way.dot(way) > 1.0 - 1e-9, "{from:?} to {to:?}");
+    }
+}
+
 /// #38345: a design saved before held the faces of such wings by their numbers (`F4:top#1` on the
 /// wing at `x = 0`, `F4:top#2` on the one at `x = 100`). Each still finds its own wing, wherever the
 /// saved point lies now.

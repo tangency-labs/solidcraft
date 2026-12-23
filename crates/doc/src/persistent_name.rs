@@ -359,7 +359,10 @@ impl FaceName {
         body: &mut impl FnMut(&str) -> Option<String>,
     ) -> Option<FaceName> {
         let base = match &self.base {
-            Base::Made { feature, role } => Base::Made { feature: f(*feature, place)?, role: role.clone() },
+            Base::Made { feature, role } => {
+                let feature = f(*feature, place)?;
+                Base::Made { feature, role: role.map_in(place, f, body)? }
+            }
             Base::Blend { feature, rounds } => {
                 let rounds = match rounds {
                     Rounds::Edge(e) => Rounds::Edge(Box::new(e.map_in(place, f, body)?)),
@@ -389,6 +392,36 @@ impl FaceName {
             });
         }
         Some(FaceName { base, suffixes })
+    }
+}
+
+/// The opening (`relief(`) and the rest of a role that holds an edge between two faces in
+/// parentheses (see `lineage::sheet_role`).
+fn nested_edge_role(role: &str) -> Option<(&str, &str)> {
+    ["relief(", "side("].iter().find(|opening| role.starts_with(**opening)).map(|opening| role.split_at(opening.len()))
+}
+
+impl Role {
+    /// The role with the names inside it mapped as [`FaceName::map`] does: the edge a sheet's relief
+    /// wall or converted rim is named after, and the rim a panel was bent up from.
+    fn map_in(
+        &self,
+        place: Place,
+        f: &mut impl FnMut(FeatureId, Place) -> Option<FeatureId>,
+        body: &mut impl FnMut(&str) -> Option<String>,
+    ) -> Option<Role> {
+        let Role::Other(text) = self else { return Some(self.clone()) };
+        if let Some((opening, rest)) = nested_edge_role(text)
+            && let Some(Ok(edge)) = rest.strip_suffix(')').map(EdgeName::parse)
+        {
+            return Some(Role::Other(format!("{opening}{})", edge.map_in(place, &mut *f, &mut *body)?)));
+        }
+        if let Some(Ok(rim)) = text.strip_prefix("edge:").map(FaceName::parse)
+            && rim.made_by().is_some()
+        {
+            return Some(Role::Other(format!("edge:{}", rim.map_in(place, &mut *f, &mut *body)?)));
+        }
+        Some(self.clone())
     }
 }
 
