@@ -7628,8 +7628,11 @@ mod tests {
             let len = edges.iter().map(|ps| length(ps)).sum::<f64>();
             (area(&s, "Sheet"), edges.concat(), len)
         };
-        // the pins: 12 mm, and the issue's 1 mm on the same edge
-        for (d, want) in [(12.0, 14197.3410881104), (1.0, 12876.066080069)] {
+        // the pins: 12 mm, and the issue's 1 mm on the same edge. The 12 mm one is integrated
+        // apart from the kernel's measure: Green's theorem over the face with 12-point Gauss
+        // sums on every knot span of the trims and the surface, each trim moved to the foot of
+        // its 3D edge
+        for (d, want) in [(12.0, 14197.3410896269), (1.0, 12876.066080069)] {
             let (a, far_points, l_d) = far(d);
             let interior: Vec<f64> = far_points
                 .iter()
@@ -7714,7 +7717,7 @@ mod tests {
     /// result: opened, it is shown as saved, the rebuild says the sheet came out differently and
     /// keeps it, and Undo shows it rebuilt, as the design built fresh here.
     ///
-    /// The rebuilt area, 14197.3410881104, is the pin of
+    /// The rebuilt area, 14197.3410896269, is the pin of
     /// [`extend_a_lofted_sheet_s_edge_in_curvature_mode_at_any_distance`], derived there: in
     /// coordinates along the old edge and across the surface from it (distance `t`), the new
     /// strip's area is `∫₀ᵈ L(t) dt`, with `L(t)` the length of the curve at distance `t`, which
@@ -7724,7 +7727,7 @@ mod tests {
     /// it, and that test then pins the area to 1e-6, the tolerance held here.
     #[test]
     fn a_curvature_extension_of_a_lofted_edge_saved_by_0_67_0_says_it_came_out_differently() {
-        let (saved, rebuilt) = (14502.493509956439, 14197.3410881104);
+        let (saved, rebuilt) = (14502.493509956439, 14197.3410896269);
         let mut fresh = fit_point_loft();
         run(&mut fresh, "surface.extend", json!({"body": "Sheet", "edges": [[30.0, 120.0, 10.0]], "distance": 12, "mode": "curvature"}));
         let now = area(&fresh, "Sheet");

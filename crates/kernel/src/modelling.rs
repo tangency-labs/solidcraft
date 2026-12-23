@@ -1059,6 +1059,17 @@ pub fn swept_volume(b: &Body, motion: &solidcraft_kernel_api::sweep::SolidMotion
     }
 }
 
+/// [`swept_volume`] where the kernel joins it directly, refused where only a slower way round
+/// would: for asking what the motion meets, with [`swept_parts`] where it is refused.
+///
+/// # Errors
+/// The kernel's refusal (a motion it cannot follow, parts that do not join directly).
+pub fn swept_volume_direct(b: &Body, motion: &solidcraft_kernel_api::sweep::SolidMotion) -> Result<Body> {
+    match which(OpKind::Sweep) {
+        Which::Solidcore => crate::held_kernel::reran(OpKind::Sweep.name(), || Solidcore.swept_volume_direct(b, motion)),
+    }
+}
+
 /// Bodies that together are [`swept_volume`], not joined: for asking what the motion meets where
 /// they do not join into one solid.
 ///
