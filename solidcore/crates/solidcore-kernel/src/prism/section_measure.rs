@@ -59,12 +59,15 @@ pub struct RegionMeasure {
     pub centroid_bound: f64,
 }
 
-/// One region of a body's section, measured ([`section_measure`]).
+/// One region of a body's section, measured ([`section_measure`]). Its bounds are on the measuring
+/// of the region as [`plane_section_regions`] reads it, not on the reading: a section curve within
+/// the tolerance of a line is read as that line, and what that moves is in no bound.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SectionRegion {
     /// Its measures, in the plane's coordinates.
     pub measure: RegionMeasure,
-    /// Its centroid in the world.
+    /// Its centroid in the world: [`RegionMeasure::centroid_bound`] does not hold the rounding of
+    /// placing it there, which grows with the frame's distance from the origin.
     pub centroid: Point3,
     /// How many holes it has.
     pub holes: usize,

@@ -392,6 +392,7 @@ inspect.machinability             read-only query: tested in crates/engine/tests
 inspect.overhang                  display analysis: tested in crates/engine/tests/unit/schema/surface_analysis_tests.rs
 inspect.overhang.report           read-only query: tested in crates/engine/tests/unit/schema/surface_analysis_tests.rs
 inspect.parameter_variants        inspect: independent rebuilds and regressions in crates/engine/tests/unit/cmd/parameter_sweep_tests.rs
+inspect.section.measure           exact read query: solidcore-kernel prism::section_measure, solidcore-ops prism tests and crates/engine/src/tests.rs section measure
 inspect.silhouette                display analysis: outline
 inspect.socket_reach              read-only clearance query: tested in crates/engine/src/cmd/clearance_tests.rs
 inspect.surface_types             display: face colours by surface kind, crates/engine/src/view_display_tests.rs
@@ -947,7 +948,6 @@ inspect.parameter_sweep           inspect: results rebuilt over a parameter rang
 inspect.section                   inspect: the number or curves it reports
 inspect.section.delete            display: saved Section Analyses; crates/engine/src/tests.rs saved sections
 inspect.section.list              display: saved Section Analyses; crates/engine/src/tests.rs saved sections
-inspect.section.measure           read-only section measure: solidcore-ops prism tests and crates/engine/src/tests.rs saved sections
 inspect.section.rename            display: saved Section Analyses; crates/engine/src/tests.rs saved sections
 inspect.section.save              display: saved Section Analyses; crates/engine/src/tests.rs saved sections
 inspect.section.show              display: saved Section Analyses; crates/engine/src/tests.rs saved sections

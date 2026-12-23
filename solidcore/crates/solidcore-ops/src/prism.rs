@@ -1783,7 +1783,8 @@ pub fn plane_section_regions(body: &Body, plane: &Plane, tolerance: f64) -> Resu
 }
 
 /// One region of a body's section, measured ([`section_measure`]): each value with the bound the
-/// kernel proves on its error.
+/// kernel proves on its measuring of the region as [`plane_section_regions`] reads it. A section
+/// curve within the tolerance of a line is read as that line, and what that moves is in no bound.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SectionRegion {
     /// Its area, its holes taken away.
@@ -1796,7 +1797,8 @@ pub struct SectionRegion {
     pub perimeter_bound: f64,
     /// Its centroid, in the world.
     pub centroid: Vec3,
-    /// How far from [`SectionRegion::centroid`] the exact centroid may lie in the plane.
+    /// How far from [`SectionRegion::centroid`] the exact centroid may lie in the plane, before the
+    /// rounding of placing it in the world, which grows with the plane's distance from the origin.
     pub centroid_bound: f64,
     /// How many holes it has.
     pub holes: usize,

@@ -716,7 +716,8 @@ so a positive offset cuts more away; `at` is a world coordinate on a named plane
 from the exact faces, without showing a section or changing the one on show. For each body it
 lists the area, the perimeter and the number of separate regions, and each region's area,
 perimeter, centroid and holes. `bodies` names the bodies to measure; without it, every visible
-body the plane cuts is measured.
+body the plane cuts is measured. Mesh bodies, open bodies and sections that can't be read exactly
+are listed in `unmeasured` with the reason, and are not part of the total.
 
 A design can keep several named sections and switch between them. In the Section Analysis
 dialog, **Saved sections** lists them: click one to show it in place of the section on show,
