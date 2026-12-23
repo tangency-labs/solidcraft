@@ -249,6 +249,15 @@ impl<'a> HeldQuery<'a> {
         (closest, untested)
     }
 
+    /// Whether manifold edge `e` meets its two adjacent faces outward (`Some(true)`, convex) or
+    /// inward (`Some(false)`, concave) by more than `min_angle_rad` radians. `None` when the edge
+    /// cannot be classified or the kernel gives no answer.
+    #[must_use]
+    pub fn sharp_edge_side(&self, e: usize, min_angle_rad: f64, accept: f64) -> Option<bool> {
+        let id = self.edge_id(e)?;
+        self.ask("sharp edge side", None, |q| q.sharp_edge_side(id, min_angle_rad, accept))
+    }
+
     /// Parameter spans `[t_lo, t_hi]` along manifold edges whose adjacent faces meet convexly by
     /// more than `min_angle_rad` radians.
     #[must_use]
@@ -344,6 +353,9 @@ mod tests {
         }
         fn closest_in_ball_known(&self, _: [f64; 3], _: f64, _: f64) -> (Option<(f64, u64, [f64; 3])>, Vec<u64>) {
             (None, Vec::new())
+        }
+        fn sharp_edge_side(&self, _: u64, _: f64, _: f64) -> Option<bool> {
+            None
         }
         fn sharp_convex_edges(&self, _: f64, _: f64) -> Vec<(u64, [f64; 2])> {
             Vec::new()

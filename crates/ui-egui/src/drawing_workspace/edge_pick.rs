@@ -34,6 +34,7 @@ pub(super) struct Hover {
     at: Vec2,
     /// Whether places of a flat pattern view's flat were picked too ([`pick_with_flat`]).
     flat: bool,
+    prefer_hidden: bool,
     hit: Option<(u64, Picked)>,
 }
 
@@ -220,8 +221,16 @@ impl Picked {
 /// A click and a hover both read the sheet as it shows, so neither draws a view on the window's
 /// thread: a view out of date has no lines until it is drawn beside the window ([`say_if_waiting`]).
 pub(super) fn pick(app: &mut SolveApp, sheet: u64, point: Vec2, band: f64) -> Result<Option<(u64, Picked)>, String> {
-    let hit = drawing_scene::line_shown_at(&mut app.session, sheet, point, band).map_err(|error| error.to_string())?;
-    let Some(hit) = hit else { return Ok(None) };
+    pick_line(app, sheet, point, band, false)
+}
+
+fn pick_line(app: &mut SolveApp, sheet: u64, point: Vec2, band: f64, prefer_hidden: bool) -> Result<Option<(u64, Picked)>, String> {
+    let line = if prefer_hidden {
+        drawing_scene::line_preferring_hidden(&mut app.session, sheet, point, band, false)
+    } else {
+        drawing_scene::line_shown_at(&mut app.session, sheet, point, band)
+    };
+    let Some(hit) = line.map_err(|error| error.to_string())? else { return Ok(None) };
     let of = match hit.source {
         Source::Edge { edge, .. } => Of::Edge(edge),
         Source::Silhouette { face } => Of::Outline(face),
@@ -256,7 +265,8 @@ pub(super) fn say_if_waiting(app: &mut SolveApp, sheet: u64, point: Vec2, band: 
 /// [`pick`], and on a flat pattern view, which draws no model lines, a place of its body's flat
 /// (#19754): what the Dimension tool picks. The other tools never pick a flat's place.
 pub(super) fn pick_with_flat(app: &mut SolveApp, sheet: u64, point: Vec2, band: f64) -> Result<Option<(u64, Picked)>, String> {
-    if let Some(hit) = pick(app, sheet, point, band)? {
+    let prefer_hidden = app.drawing_workspace.prefer_hidden_dimension;
+    if let Some(hit) = pick_line(app, sheet, point, band, prefer_hidden)? {
         return Ok(Some(hit));
     }
     let flat = drawing_scene::flat_line_at(&mut app.session, sheet, point, band, false).map_err(|error| error.to_string())?;
@@ -318,6 +328,7 @@ fn hovered_in(app: &mut SolveApp, at: OnScreen, sheet: u64, point: Vec2, band: f
     }
     let revision = app.session.revision;
     let drawn = drawing_scene::drawn_serial(&app.session);
+    let prefer_hidden = flat && app.drawing_workspace.prefer_hidden_dimension;
     let kept = app
         .drawing_workspace
         .edge_hover
@@ -330,11 +341,12 @@ fn hovered_in(app: &mut SolveApp, at: OnScreen, sheet: u64, point: Vec2, band: f
                 && h.revision == revision
                 && h.drawn == drawn
                 && h.flat == flat
+                && h.prefer_hidden == prefer_hidden
                 && h.hit.is_some()
                 && h.at.dist(point) * at_scale(at) <= RELAYOUT_PX
         });
     let looked_up = |app: &mut SolveApp| if flat { pick_with_flat(app, sheet, point, band) } else { pick(app, sheet, point, band) };
-    let hover = kept.unwrap_or_else(|| Hover { sheet, revision, drawn, at: point, flat, hit: looked_up(app).ok().flatten() });
+    let hover = kept.unwrap_or_else(|| Hover { sheet, revision, drawn, at: point, flat, prefer_hidden, hit: looked_up(app).ok().flatten() });
     let hit = hover.hit.clone();
     app.drawing_workspace.edge_hover = Some(hover);
     hit
