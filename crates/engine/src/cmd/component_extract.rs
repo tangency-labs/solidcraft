@@ -202,12 +202,10 @@ fn take_part_properties(source: &Document, comp: u64, metadata: &mut Metadata) {
     }
     // A design holds no free properties of its own: they go where an imported part's are kept,
     // which a design that links or inserts this one reads.
-    if c.properties.is_empty() {
-        metadata.0.remove("step.properties");
-    } else {
-        let properties: serde_json::Map<String, Value> = c.properties.iter().map(|(k, v)| (k.clone(), Value::String(v.clone()))).collect();
-        metadata.0.insert("step.properties".to_string(), Value::Object(properties));
-    }
+    // Also when there are none: a missing mirror lets a link fall back to the first
+    // subcomponent's properties, as for an imported STEP file.
+    let properties: serde_json::Map<String, Value> = c.properties.iter().map(|(k, v)| (k.clone(), Value::String(v.clone()))).collect();
+    metadata.0.insert("step.properties".to_string(), Value::Object(properties));
 }
 
 /// Remove the parameters nothing in `doc` uses any more, directly or through other parameters.
@@ -225,6 +223,11 @@ fn prune_params(doc: &mut Document) {
         }
         used.extend(doc.assembly.exprs().into_iter().flat_map(|(_, _, e)| references(e)));
         used.extend(doc.occurrences.iter().flat_map(|o| &o.expressed_moves).flat_map(|m| m.exprs()).flat_map(|(_, e)| references(e)));
+        // A quantity and a built part number name parameters too.
+        for m in std::iter::once(&doc.metadata).chain(doc.components.iter().map(|c| &c.metadata)) {
+            used.extend(m.bom_quantity().into_iter().flat_map(references));
+            used.extend(m.text(solidcraft_doc::metadata::PART_NUMBER_EXPRESSION).into_iter().flat_map(solidcraft_doc::text_params::references));
+        }
         used.extend(doc.params.iter().flat_map(|p| references(&p.expr)));
         used.extend(doc.text_params.iter().filter(|p| p.built).flat_map(|p| solidcraft_doc::text_params::references(&p.text)));
         let before = doc.params.len();
@@ -769,8 +772,15 @@ fn placed_only_inside(s: &Session, comp: u64, subtree: &mut BTreeSet<u64>) {
 fn scope(s: &Session, comp: u64, cmd: &str) -> Result<Scope> {
     let source = &s.doc;
     let name = source.components.iter().find(|c| c.id == comp).map(|c| c.name.clone()).ok_or_else(|| bad(cmd, "pick a component, not the design"))?;
-    if source.links.contains_key(&comp) {
-        return Err(bad(cmd, format!("{name} is linked to a design file already")));
+    if let Some(link) = source.links.get(&comp) {
+        // Replace with Link would swap a link for a link: Relink Source changes its file, for a
+        // design's link only (it refuses an imported file's).
+        let relink = if cmd == "component.replace_with_link" && link.is_design() {
+            ": to point it at another file, use Relink Source (component.relink)"
+        } else {
+            ""
+        };
+        return Err(bad(cmd, format!("{name} is linked to a design file already{relink}")));
     }
     if let Some(why) = super::kept_component_refusal(s, comp) {
         return Err(bad(cmd, why));
@@ -1056,6 +1066,7 @@ fn part_design(s: &Session, sc: &Scope, stem: &str, cmd: &str) -> Result<(Sessio
     keep_component_looks(&mut part, &sc.owners, &BTreeSet::from([comp]));
     part.materials.retain(|b, _| property_bodies.contains(b));
     part.collision_shapes.retain(|b, _| property_bodies.contains(b));
+    part.massless_bodies.retain(|b| property_bodies.contains(b));
     part.appearances.bodies.retain(|b, _| property_bodies.contains(b));
     part.appearances.faces.retain(|f| property_bodies.contains(&f.body));
     // A later body can reuse the name and have its own look. Discard that override before
@@ -1224,6 +1235,7 @@ fn clear_history(s: &mut Session, sc: &Scope) {
         c.parent = up;
     }
     d.remove_configuration_components(children);
+    d.remove_configuration_occurrences(inner);
     d.occurrences.retain(|o| !inner.contains(&o.id));
     d.body_components.retain(|_, c| !sc.subtree.contains(c));
     d.body_offsets.retain(|b, _| !sc.bodies.contains(b));
@@ -1686,16 +1698,9 @@ pub(super) fn replace_with_link(s: &mut Session, p: &Value) -> Result<Value> {
         d.components.retain(|c| c.id != t);
         d.remove_configuration_components(&[t]);
         d.appearances.components.remove(&t);
-        d.materials.retain(|b, _| !sc.bodies.contains(b));
-        d.collision_shapes.retain(|b, _| !sc.bodies.contains(b));
-        // What else was set on its bodies by name: a later body given one of those names must
-        // not take it up.
-        d.edgeless_bodies.retain(|b| !sc.bodies.contains(b));
-        d.triangle_edge_bodies.retain(|b| !sc.bodies.contains(b));
-        d.print_faces.retain(|b, _| !sc.bodies.contains(b));
-        d.plastic.assigned.retain(|b, _| !sc.bodies.contains(b));
-        d.appearances.bodies.retain(|b, _| !sc.bodies.contains(b));
-        d.appearances.faces.retain(|f| !sc.bodies.contains(&f.body));
+        // What was set on its bodies by name (materials, looks, offsets, configuration columns and
+        // the like): a later body given one of those names must not take it up.
+        d.forget_bodies(&sc.bodies);
         d.browser_groups.retain(|g| g.component != t);
         d.browser_order.retain(|key, _| key.split_once('/').is_none_or(|(c, _)| c != t.to_string()));
         if s.active_component == t {
@@ -2148,6 +2153,37 @@ mod tests {
         (s, plate, other)
     }
 
+    #[test]
+    fn the_new_design_keeps_the_parameters_its_parts_quantities_and_part_numbers_name() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-extract-parameters-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "span", "expression": "500 mm"}));
+        run(&mut s, "parameters.add", json!({"name": "code", "expression": "7 mm"}));
+        run(&mut s, "parameters.add", json!({"name": "unused", "expression": "3 mm"}));
+        let unit = run(&mut s, "component.create", json!({"name": "Unit"}))["component"].as_u64().unwrap();
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
+        let cable = run(&mut s, "component.create", json!({"name": "Cable", "parent": unit, "virtual": true, "bom_quantity": "2 * span + 50 mm"}))
+            ["component"]
+            .clone();
+        run(&mut s, "component.metadata.set", json!({"component": cable, "part_number_expression": "'CAB-' + number(code, 0)"}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        let path = dir.join("unit.solidcraft");
+        run(&mut s, "component.extract", json!({"component": unit, "path": path}));
+
+        let mut new = Session::default();
+        run(&mut new, "doc.open", json!({"path": path}));
+        let row = |new: &mut Session| run(new, "assembly.bom", json!({}))["rows"][0].clone();
+        let cable = row(&mut new);
+        assert_eq!((&cable["quantity"], &cable["part_number"]), (&json!(1050.0), &json!("CAB-7")), "{cable}");
+        // They still follow the parameters there.
+        run(&mut new, "parameters.change", json!({"name": "span", "expression": "700 mm"}));
+        run(&mut new, "parameters.change", json!({"name": "code", "expression": "9 mm"}));
+        let cable = row(&mut new);
+        assert_eq!((&cable["quantity"], &cable["part_number"]), (&json!(1450.0), &json!("CAB-9")), "{cable}");
+        assert!(!new.doc.params.iter().any(|p| p.name == "unused"), "a parameter nothing names still stays behind");
+    }
+
     /// The extracted component's own placement keeps its display opacity; those of the placements
     /// that went into the new design go with them.
     #[test]
@@ -2182,6 +2218,25 @@ mod tests {
         assert_eq!(part.visibility.disabled_occurrences, vec![vec![inner]], "in the new design");
     }
 
+    /// A configuration column that suppresses a placement inside the extracted component goes
+    /// with that placement (#33176): a column left for it would refuse every row afterwards.
+    #[test]
+    fn extract_drops_the_suppression_column_of_a_placement_that_leaves() {
+        use solidcraft_doc::config::Column;
+        let dir = folder("occurrence-column");
+        let (mut s, plate, _) = assembly();
+        let outer = s.doc.occurrence_of(plate).unwrap().id;
+        let inner = s.doc.occurrences.iter().find(|o| o.parent == plate).unwrap().id;
+        run(&mut s, "file.save", json!({"path": dir.join("asm.solidcraft")}));
+        run(&mut s, "config.configure", json!({"occurrences": [inner, outer]}));
+        run(&mut s, "config.row", json!({"name": "Bare", "values": {format!("suppress_occurrence:{inner}"): true}}));
+        run(&mut s, "component.extract", json!({"component": "Plate", "path": dir.join("plate.solidcraft")}));
+        assert_eq!(s.doc.configs.columns, [Column::SuppressOccurrence(outer)]);
+        assert!(s.doc.configs.rows.iter().all(|row| row.cells == ["false"]), "{:?}", s.doc.configs.rows);
+        run(&mut s, "config.activate", json!({"row": "Bare"}));
+        assert_eq!(s.doc.active_occurrences().filter(|o| o.id == outer).count(), 1);
+    }
+
     #[test]
     fn extract_keeps_inserted_step_placements_and_joint() {
         use solidcraft_kernel::{ExportBody, ExportProduct, StepHeader, box_solid, step_export_products};
@@ -2193,12 +2248,16 @@ mod tests {
         let beam = box_solid(Vec3::ZERO, Vec3::new(20.0, 4.0, 4.0)).unwrap();
         let pin = box_solid(Vec3::ZERO, Vec3::new(2.0, 2.0, 10.0)).unwrap();
         let part = |name: &str, body| ExportProduct {
+            part_number: String::new(),
+            revision: String::new(),
             name: name.into(),
             bodies: vec![ExportBody { name: name.into(), body, color: None }],
             children: Vec::new(),
         };
         let products = [
             ExportProduct {
+                part_number: String::new(),
+                revision: String::new(),
                 name: "Rig".into(),
                 bodies: Vec::new(),
                 children: vec![
@@ -2210,6 +2269,8 @@ mod tests {
             },
             part("Base", &plate),
             ExportProduct {
+                part_number: String::new(),
+                revision: String::new(),
                 name: "Arm".into(),
                 bodies: Vec::new(),
                 children: vec![(3, at(0.0, 0.0, 0.0), "Beam-1".into()), (4, at(18.0, 1.0, 4.0), "Pin-1".into())],
@@ -2281,8 +2342,20 @@ mod tests {
         let step = dir.path().join("rig.step");
         let beam = box_solid(Vec3::ZERO, Vec3::new(20.0, 4.0, 4.0)).unwrap();
         let products = [
-            ExportProduct { name: "Rig".into(), bodies: Vec::new(), children: vec![(1, solidcraft_doc::IDENTITY, "Beam-1".into())] },
-            ExportProduct { name: "Beam".into(), bodies: vec![ExportBody { name: "Beam".into(), body: &beam, color: None }], children: Vec::new() },
+            ExportProduct {
+                part_number: String::new(),
+                revision: String::new(),
+                name: "Rig".into(),
+                bodies: Vec::new(),
+                children: vec![(1, solidcraft_doc::IDENTITY, "Beam-1".into())],
+            },
+            ExportProduct {
+                part_number: String::new(),
+                revision: String::new(),
+                name: "Beam".into(),
+                bodies: vec![ExportBody { name: "Beam".into(), body: &beam, color: None }],
+                children: Vec::new(),
+            },
         ];
         std::fs::write(&step, step_export_products(&products, 0, &StepHeader::default()).unwrap()).unwrap();
 
@@ -2323,9 +2396,27 @@ mod tests {
         let at = |x| [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [x, 0.0, 0.0, 1.0]];
         let beam = box_solid(Vec3::ZERO, Vec3::new(20.0, 4.0, 4.0)).unwrap();
         let products = [
-            ExportProduct { name: "Rig".into(), bodies: Vec::new(), children: vec![(1, at(10.0), "Arm-1".into())] },
-            ExportProduct { name: "Arm".into(), bodies: Vec::new(), children: vec![(2, at(0.0), "Beam-1".into()), (2, at(25.0), "Beam-2".into())] },
-            ExportProduct { name: "Beam".into(), bodies: vec![ExportBody { name: "Beam".into(), body: &beam, color: None }], children: Vec::new() },
+            ExportProduct {
+                part_number: String::new(),
+                revision: String::new(),
+                name: "Rig".into(),
+                bodies: Vec::new(),
+                children: vec![(1, at(10.0), "Arm-1".into())],
+            },
+            ExportProduct {
+                part_number: String::new(),
+                revision: String::new(),
+                name: "Arm".into(),
+                bodies: Vec::new(),
+                children: vec![(2, at(0.0), "Beam-1".into()), (2, at(25.0), "Beam-2".into())],
+            },
+            ExportProduct {
+                part_number: String::new(),
+                revision: String::new(),
+                name: "Beam".into(),
+                bodies: vec![ExportBody { name: "Beam".into(), body: &beam, color: None }],
+                children: Vec::new(),
+            },
         ];
         let step = dir.join("rig.step");
         std::fs::write(&step, step_export_products(&products, 0, &StepHeader::default()).unwrap()).unwrap();
@@ -3842,6 +3933,29 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Replace with Link takes the replaced bodies' configuration columns and file material with
+    /// them: a body made later under one of their names is not set by a column of the old body.
+    #[test]
+    fn replace_with_link_leaves_no_column_or_file_material_of_the_replaced_bodies_behind() {
+        let dir = folder("replace-columns");
+        let file = dir.join("plate.solidcraft");
+        let mut part = Session::default();
+        run(&mut part, "solid.box", json!({"length": 10, "width": 20, "height": 5, "body_name": "Plate"}));
+        run(&mut part, "file.save", json!({"path": file}));
+        let mut s = Session::default();
+        let linked = run(&mut s, "component.insert_design", json!({"path": file}))["component"].as_u64().unwrap();
+        run(&mut s, "component.create", json!({"name": "Copy", "grounded": false}));
+        run(&mut s, "solid.box", json!({"length": 10, "width": 20, "height": 5, "body_name": "Nub"}));
+        run(&mut s, "config.column", json!({"material": "Nub"}));
+        run(&mut s, "config.column", json!({"appearance": "Nub"}));
+        s.doc_mut().file_materials.insert("Nub".into(), "Brass".into());
+        run(&mut s, "component.activate", json!({"component": 0}));
+        run(&mut s, "component.replace_with_link", json!({"component": "Copy", "with": linked}));
+        assert!(s.doc.configs.columns.is_empty(), "{:?}", s.doc.configs.columns);
+        assert!(!s.doc.file_materials.contains_key("Nub"), "{:?}", s.doc.file_materials);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A placement Replace with Link moves onto the linked component takes a name no other
     /// placement has, as a new placement does: after the link's first placement was deleted,
     /// `plate:2` is still taken.
@@ -4550,5 +4664,29 @@ mod tests {
         let bom = run(&mut other, "assembly.bom", json!({}));
         let row = &bom["rows"][0];
         assert_eq!((&row["part_number"], &row["description"], &row["properties"]["vendor"]), (&json!("UNIT-7"), &json!(""), &json!("Acme")), "{bom}");
+    }
+
+    /// A component with no free properties of its own gives its link none: the link does not take
+    /// them from the first subcomponent of the new design.
+    #[test]
+    fn a_component_without_free_properties_links_with_none_not_its_subcomponents() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-extract-no-properties-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = Session::default();
+        let unit = run(&mut s, "component.create", json!({"name": "Unit"}))["component"].as_u64().unwrap();
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
+        let pin = run(&mut s, "component.create", json!({"name": "Pin", "parent": unit}))["component"].as_u64().unwrap();
+        run(&mut s, "solid.box", json!({"length": 2, "width": 2, "height": 2, "corner": [20, 0, 0]}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        run(&mut s, "component.metadata.set", json!({"component": pin, "properties": {"vendor": "Acme"}}));
+        let path = dir.join("unit.solidcraft");
+        run(&mut s, "component.extract", json!({"component": unit, "path": path}));
+
+        let mut other = Session::default();
+        run(&mut other, "component.insert_design", json!({"path": path, "name": "Unit"}));
+        let bom = run(&mut other, "assembly.bom", json!({}));
+        let vendors: Vec<_> = bom["rows"].as_array().unwrap().iter().map(|r| r["properties"]["vendor"].clone()).collect();
+        assert!(vendors.iter().all(Value::is_null), "the Unit has no vendor, only its Pin does: {bom}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

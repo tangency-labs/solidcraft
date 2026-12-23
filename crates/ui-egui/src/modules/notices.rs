@@ -152,10 +152,12 @@ impl Notices {
                 if *error {
                     n.severity = Severity::Error;
                 }
-                if app.status_undo {
+                if app.offers_undo() {
                     n.action("undo", message("Undo"), ActionRef::Command { id: "edit.undo".into(), params: Some(serde_json::json!({})) }, None, None);
                 } else {
-                    if app.status_save_sc {
+                    if app.offers_rebuilt() {
+                        n.respond("use_rebuilt", message("cmd.timeline.use_rebuilt"), primary, Some(message("kept_body.use_rebuilt_tip")));
+                    } else if app.status_save_sc {
                         n.respond("save", message("document.save_as_sc"), primary, None);
                     } else if *error && crate::issue_report::toast_offers_report(app) {
                         n.respond("report", message("report.report_action"), None, None);
@@ -165,7 +167,7 @@ impl Notices {
                 n.dismiss();
             });
         }
-        if let Some(since) = app.computing_since().filter(|_| !(app.preferences.operations_panel && app.operations.rect.is_some())) {
+        if let Some(since) = app.computing_shown_since().filter(|_| !(app.preferences.operations_panel && app.operations.rect.is_some())) {
             let seconds = ((frame.now_ms - since) / 1000.0).floor().max(0.0);
             let text = Text::Msg { id: MessageId("dialog.computing".into()), args: [("seconds".into(), Arg::Text(format!("{seconds:.0}")))].into() };
             add(&format!("computing:{}:{}", app.session.uid, since.to_bits()), text, Persistent, &|n| {
@@ -174,6 +176,10 @@ impl Notices {
                 }
                 n.dismiss();
             });
+        }
+        // weld beads built off the window thread after a change: the welds drawn meanwhile are the old ones
+        if app.computing_since().is_none() && app.session.weld_beads_building() {
+            add(&format!("welds_rebuilding:{}", app.session.uid), message("ui.weld.beads_rebuilding"), Persistent, &|_| {});
         }
         for (window, event) in app.sketch_notices.entries(app.session.uid) {
             let text = Text::Msg { id: MessageId("sketch_finish.finished".into()), args: [("name".into(), Arg::Text(event.name.clone()))].into() };
@@ -310,6 +316,16 @@ fn respond(app: &mut SolveApp, id: &NodeId, button: &str) -> Outcome {
             let name = app.session.save_as_name();
             crate::toolbar::save_as_named(app, &name, solidcraft_engine::io::DESIGN_EXT);
         }
+        ("status", "use_rebuilt") => {
+            let offered = app.offers_rebuilt();
+            app.status = None;
+            app.status_use_rebuilt = false;
+            let bodies = std::mem::take(&mut app.status_rebuilt_bodies);
+            let params = if bodies.is_empty() { serde_json::json!({}) } else { serde_json::json!({ "bodies": bodies }) };
+            if offered && app.run_heavy("timeline.use_rebuilt", params).is_ok() {
+                undo = UndoClass::Document;
+            }
+        }
         ("status", "report") => {
             crate::notice_host::report_status(app);
         }
@@ -317,6 +333,7 @@ fn respond(app: &mut SolveApp, id: &NodeId, button: &str) -> Outcome {
             app.status = None;
             app.status_undo = false;
             app.status_save_sc = false;
+            app.status_use_rebuilt = false;
             app.status_sticky_at = None;
         }
         ("placement", "dismiss") => app.notice_frame.dismissed_placement = Some(id.clone()),
