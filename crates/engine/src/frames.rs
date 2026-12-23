@@ -215,7 +215,7 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
         "solid.coil" => &[("base", Make), ("center", Make), ("axis", Axis)],
         // A fillet by faces picks faces; a variable or spline fillet's `start` lies near an end of
         // its edges, in their frame; a corner setback's `vertex` is a corner of the body.
-        "solid.fillet" => &[("edges", Picks), ("faces", Picks), ("start", Plane), ("setbacks", Picks), ("body", Body)],
+        "solid.fillet" => &[("edges", Picks), ("faces", Picks), ("between_faces", Picks), ("start", Plane), ("setbacks", Picks), ("body", Body)],
         "solid.chamfer" => &[("edges", Picks), ("body", Body)],
         "solid.vertex_chamfer" => &[("vertices", Picks), ("body", Body)],
         // Press-in hardware drills its mounting hole as a hole does (`features::hole_with`).
@@ -2390,6 +2390,25 @@ fn map_local_with_input(
                     position.as_array().is_some_and(|coordinates| coordinates.iter().any(Value::is_string))
                         || (body.is_some() && crate::params::vec3(position).is_some_and(|p| frame_at(s, world, &m.f, p, None, None).is_none()))
                 })));
+    // Two placements of one component have the same definition body. Compare
+    // their displayed names before either point is mapped into that definition.
+    if id == "solid.fillet"
+        && body.is_none()
+        && let Some([a, b]) = obj.get("between_faces").and_then(Value::as_array).map(Vec::as_slice)
+    {
+        let placement = |face: &Value| {
+            let Ok(crate::cmd::FaceRefForm::Point(point)) = crate::cmd::face_ref_form(face) else { return None };
+            let mut shown = Vec::new();
+            frame_at(s, world, &m.f, point, None, Some(&mut shown))?;
+            Some(shown)
+        };
+        if let (Some(first), Some(second)) = (placement(a), placement(b))
+            && (first.len() != 1 || first != second)
+        {
+            refuse("pick both faces on one solid in the same placement or give `body`");
+            return None;
+        }
+    }
     if id == "solid.vertex_chamfer"
         && obj.get("body").is_none_or(Value::is_null)
         && let Some(verts) = obj.get("vertices").and_then(Value::as_array)

@@ -201,6 +201,7 @@ pub mod thread_forms;
 pub mod tolerance;
 pub mod tspline_surface;
 pub mod weld_beads;
+pub mod weld_copy;
 pub mod weld_follow;
 // The weld builders live in solidcraft-feature-weld; doc keeps the paths they always had.
 pub use solidcraft_feature_weld::{
