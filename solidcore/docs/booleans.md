@@ -853,16 +853,6 @@ Read with the tolerance the vertex had when the circle was asked (1e-5), the two
 second edges and the two slivers of the box face between them (5.5e-10 each) faces of the
 intersection and the difference, whose edges the face check takes for coincident.
 
-The question is asked once for a pair of edges. Where the end faces of two cylinders lie in one
-plane, rim E of one runs in the other's end face beside its rim F, and F runs in the first's end
-face beside E: two definitions, E against one face and F against the other, each ask whether E
-and F are one edge. Two rims 2e-5 apart, the sum of the tolerances, were proved one edge by the
-second and two by the first, each with its own copy of the curve and its own rounding. E was then
-related to the edge made for it beside F and asked for F too, and the boolean was refused.
-The first of the two definitions imprinted decides, and the
-other takes its answer (`mirror_decision`, `proto_topology/p2.rs`): either both faces get the
-second edge, or neither does.
-
 **An edge in a face, off it by more than the zone tolerance.** An edge of one operand can lie in
 a face of the other within its own tolerance but further than the system zone tolerance from it:
 a revolved tool's rim (radius 2.1000073) in a 2.1 mm hole's wall, the revolve axis 1.2e-5 off the

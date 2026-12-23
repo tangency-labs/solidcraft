@@ -1,1 +1,0 @@
-boolean: two edges side by side in each other's faces are one edge or two by one decision, so solids overlapping by exactly the tolerance sum are cut, joined and intersected instead of refused (#32156)
