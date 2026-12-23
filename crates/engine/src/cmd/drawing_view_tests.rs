@@ -7895,3 +7895,38 @@ fn a_projected_view_placed_on_the_wrong_side_of_its_parent_warns() {
     let (made, _) = create(&mut s, "drawing.view.projected", json!({"parent": parent, "side": "above"}));
     assert!(made.get("warnings").is_none() && made["boundary_mm"]["min"][1].as_f64().unwrap() > 148.5, "{made}");
 }
+
+/// A section view's automatic centre marks are only for what its cut keeps: a blind hole on the face
+/// the cut takes away has no mark, whichever way the arrows point, and the one on the face it keeps does.
+/// Centre lines follow the same rule, and a bore the cut runs through along its axis keeps its line.
+#[test]
+fn a_section_view_marks_no_hole_the_cut_takes_away() {
+    let mut s = block();
+    for (name, x, radius) in [("Near", 90, 4), ("Far", -1, 3)] {
+        let p = json!({"radius": radius, "height": 11, "base": [x, 25, 10], "axis": "X", "operation": "cut", "targets": ["Block"], "name": name});
+        run(&mut s, "solid.cylinder", p);
+    }
+    for (name, x) in [("Cut through", 50), ("Upright", 80)] {
+        let p = json!({"radius": 5, "height": 22, "base": [x, 25, -1], "operation": "cut", "targets": ["Block"], "name": name});
+        run(&mut s, "solid.cylinder", p);
+    }
+    run(&mut s, "drawing.create", json!({}));
+    let sheet = ids::encode(s.drawing("test").unwrap().sheets[0].id);
+    let base = run(&mut s, BASE, json!({"sheet": sheet, "view": "front", "scale": "1:1", "position_mm": [100, 150]}));
+    // Seen along the arrows: left looks at -X and keeps x < 50 (Far's face); right keeps x > 50.
+    for (arrows, kept_radius, kept_lines) in [("left", 3.0, vec![50.0]), ("right", 4.0, vec![50.0, 80.0])] {
+        let line = json!({"kind": "full", "points": [[50, -10], [50, 30]], "arrows": arrows});
+        let made = run(&mut s, SECTION, json!({"parent": base["view"], "line": line, "place": {"at": [260.0, 150.0]}}));
+        let id = ids::decode(made["view"].as_str().unwrap()).unwrap();
+        run(&mut s, "drawing.auto_center_mark.set", json!({"view": made["view"], "enabled": true}));
+        let (marks, lines) = crate::drawing_scene::automatic_mark_candidates(&s, id).unwrap();
+        let radii: Vec<f64> = marks.iter().map(|mark| mark.radius).collect();
+        assert!(radii.len() == 1 && (radii[0] - kept_radius).abs() < 1e-9, "{arrows}: {radii:?}");
+        let mut axes: Vec<f64> = lines.iter().map(|line| line.ends[0].x).collect();
+        axes.sort_by(f64::total_cmp);
+        let near = axes.iter().zip(&kept_lines).all(|(a, b)| (a - b).abs() < 1e-9);
+        assert!(axes.len() == kept_lines.len() && near, "{arrows}: {axes:?}");
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "edit.undo", json!({}));
+    }
+}
