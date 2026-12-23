@@ -1832,6 +1832,76 @@ fn numbered_face_at(b: &crate::ModelBody, p: Vec3) -> String {
     format!("{}:face:{}", b.name, b.body.face_at_point(p).unwrap().unwrap())
 }
 
+/// #38339: a rod with a flat, made after 400 features. Its wall and its flat meet along two edges
+/// and at two corners of each end, which designs saved while its faces were named by their numbers
+/// tell apart by a number of their own (`Rod:face:0|Rod:face:3~2`). Each such name finds the edge or
+/// corner it was given to though the saved point is elsewhere now, a projected edge deleted by such a
+/// name stays the only one left out, and a support bound by them keeps its curves.
+#[test]
+fn numbered_edges_and_corners_saved_past_the_naming_limit_are_found_as_they_were() {
+    let mut features: Vec<serde_json::Value> = (0..400)
+        .map(|i| {
+            serde_json::json!({
+                "id": i + 1, "name": format!("B{i}"), "type": "box", "body_names": [format!("B{i}")], "corner": [20 * i, 0, 0],
+                "length": "10", "width": "10", "height": "10", "operation": "new_body"
+            })
+        })
+        .collect();
+    features.push(serde_json::json!({
+        "id": 401, "name": "Rod", "type": "cylinder", "body_names": ["Rod"], "base": [0, 100, 0], "axis": [0, 0, 1],
+        "radius": "10", "height": "20", "operation": "new_body"
+    }));
+    features.push(serde_json::json!({
+        "id": 402, "name": "Flat", "type": "box", "corner": [5, 80, -1], "length": "10", "width": "40", "height": "30", "operation": "cut"
+    }));
+    let doc = Document { features: serde_json::from_value(serde_json::Value::Array(features)).unwrap(), ..Document::default() };
+    let mut model = crate::Model::new();
+    model.evaluate(&doc);
+    assert!(model.result(402).unwrap().error.is_none(), "{:?}", model.result(402).unwrap().error);
+    let state = model.state();
+    let rod = state.body("Rod").unwrap();
+    assert!(crate::naming::face_names(rod).iter().all(|n| !n.contains(":face:")), "{:?}", crate::naming::face_names(rod));
+
+    let numbers: Vec<String> = (0..rod.body.face_count()).map(|k| format!("Rod:face:{k}")).collect();
+    let edges = crate::naming::edge_names_from(rod, &numbers);
+    assert_eq!(edges.iter().filter(|n| n.contains('~')).count(), 2, "{edges:?}");
+    let elsewhere = Vec3::new(3000., 3000., 3000.);
+    for (i, name) in edges.iter().enumerate() {
+        let hit = crate::name_lookup::locate_edge(rod, name, elsewhere).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!((hit.edge, hit.verified, hit.on_point), (i, false, false), "{name}");
+    }
+    let incident = crate::naming::vertex_incident_faces(rod.body.topology());
+    let vertices = crate::naming::vertex_names_of(&rod.body, &incident, &numbers);
+    assert_eq!(vertices.iter().filter(|n| n.contains('~')).count(), 4, "{vertices:?}");
+    for (i, name) in vertices.iter().enumerate().filter(|(_, name)| !name.is_empty()) {
+        let hit = crate::name_lookup::locate_vertex(rod, name, elsewhere).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!((hit.vertex, hit.verified, hit.on_point), (i, false, false), "{name}");
+    }
+
+    // A whole family is left out, as before: both edges between the wall and the flat.
+    for name in &edges {
+        let family = crate::project::omit_name(name);
+        let same: std::collections::BTreeSet<usize> = (0..edges.len()).filter(|i| crate::project::omit_name(&edges[*i]) == family).collect();
+        assert_eq!(crate::project::omitted_edges(rod, std::slice::from_ref(name)).unwrap(), same, "{name}");
+    }
+
+    let flat = rod.body.face_at_point(Vec3::new(5., 100., 10.)).unwrap().unwrap();
+    let source = crate::forms::SupportRef::face(rod, flat).unwrap();
+    let (support, binding) = source.resolve_bound(state, false, None).unwrap();
+    let mut saved = serde_json::to_string(&binding).unwrap();
+    let names = crate::naming::edge_names(rod);
+    // The longer names first: one can begin another.
+    let mut by_length: Vec<usize> = (0..names.len()).collect();
+    by_length.sort_by_key(|i| std::cmp::Reverse(names[*i].len()));
+    for i in by_length {
+        saved = saved.replace(&names[i], &edges[i]);
+    }
+    assert!(!saved.contains("F401:") && !saved.contains("F402:"), "{saved}");
+    let saved = serde_json::from_str(&saved).unwrap();
+    let (again, _) = source.resolve_bound(state, false, Some(&saved)).unwrap();
+    assert_eq!(again.indices, support.indices);
+}
+
 #[test]
 fn a_pick_named_by_position_past_the_depth_limit_survives_deleting_unrelated_features() {
     // #20956: 400 unrelated boxes put the naming depth past its limit. The box made after them

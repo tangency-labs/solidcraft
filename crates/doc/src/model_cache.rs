@@ -611,9 +611,9 @@ impl Writer {
         });
         if let Some(depth) = b.names.depth() {
             r["depth"] = json!(depth);
-            if b.names.chain() != depth {
-                r["chain"] = json!(b.names.chain());
-            }
+        }
+        if b.names.chain() != b.names.depth().unwrap_or(1) {
+            r["chain"] = json!(b.names.chain());
         }
         if let Some(source) = &b.source_name {
             r["source_name"] = json!(source);

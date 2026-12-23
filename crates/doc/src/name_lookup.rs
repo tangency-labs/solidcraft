@@ -1147,8 +1147,11 @@ pub fn locate_vertex(b: &ModelBody, name: &str, near: Vec3) -> Result<VertexHit,
     let faces = naming::names(b);
     let reach = pick_reach(b);
     let pos = |v: usize| b.body.vertex_point(v).filter(|p| p.is_finite());
+    // The numbers of the vertex's faces say only which places they have, however they are named now.
+    let by_numbers = split_top_level_bars(strip_edge_number(name)).into_iter().any(|part| positional_face(b, part).is_some());
     let verified = |v: usize| {
-        incident.get(v).is_some_and(|fs| !fs.is_empty() && fs.iter().all(|f| faces.verified(*f as usize)))
+        !by_numbers
+            && incident.get(v).is_some_and(|fs| !fs.is_empty() && fs.iter().all(|f| faces.verified(*f as usize)))
             && vertices.names.get(v).is_some_and(|n| strip_edge_number(n).len() == n.len())
     };
     let hit = |v: usize| -> Result<VertexHit, String> {

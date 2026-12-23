@@ -43,6 +43,9 @@ pub(crate) struct EdgeNameIndex {
     pub(crate) by_name: HashMap<String, usize>,
     /// Whether any cached edge name uses the older colon-nested form (`:blend:` / `:inner:`).
     has_old_form: bool,
+    /// The names the edges had in designs saved while the body's faces were named by their numbers
+    /// (see [`numbered_too`]), in the same order; empty on any other body.
+    pub(crate) by_numbers: Vec<String>,
 }
 
 impl EdgeNameIndex {
@@ -53,12 +56,17 @@ impl EdgeNameIndex {
             has_old_form |= crate::persistent_name::in_old_form(n);
             by_name.entry(n.clone()).or_insert(i);
         }
-        Self { names, by_name, has_old_form }
+        Self { names, by_name, has_old_form, by_numbers: Vec::new() }
     }
 
     /// The first edge whose name matches `name` (in either text form), matching
-    /// `names.iter().position(|n| same_edge(n, name))` in O(1) for current names.
+    /// `names.iter().position(|n| same_edge(n, name))` in O(1) for current names; else the edge
+    /// that had it while the body's faces were named by their numbers.
     pub(crate) fn find_exact(&self, name: &str) -> Option<usize> {
+        self.find_current(name).or_else(|| self.by_numbers.iter().position(|n| n == name))
+    }
+
+    fn find_current(&self, name: &str) -> Option<usize> {
         if !self.has_old_form {
             if let Some(&i) = self.by_name.get(name) {
                 return Some(i);
@@ -80,13 +88,15 @@ pub(crate) struct VertexNameIndex {
     pub(crate) names: Vec<String>,
     pub(crate) by_name: HashMap<String, usize>,
     pub(crate) incident: Vec<Vec<u32>>,
+    /// As [`EdgeNameIndex::by_numbers`].
+    pub(crate) by_numbers: Vec<String>,
     /// Whether any cached vertex name uses the older colon-nested form (`:blend:` / `:inner:`).
     has_old_form: bool,
 }
 
 impl VertexNameIndex {
     fn empty() -> Self {
-        Self { names: Vec::new(), by_name: HashMap::new(), incident: Vec::new(), has_old_form: false }
+        Self { names: Vec::new(), by_name: HashMap::new(), incident: Vec::new(), by_numbers: Vec::new(), has_old_form: false }
     }
 
     fn from_parts(names: Vec<String>, incident: Vec<Vec<u32>>) -> Self {
@@ -98,15 +108,20 @@ impl VertexNameIndex {
                 by_name.entry(n.clone()).or_insert(i);
             }
         }
-        Self { names, by_name, incident, has_old_form }
+        Self { names, by_name, incident, by_numbers: Vec::new(), has_old_form }
     }
 
     /// The first non-orphan vertex whose name matches `name` (in either text form), matching
-    /// the linear `same_edge` scan in O(1) for current names.
+    /// the linear `same_edge` scan in O(1) for current names; else the vertex that had it while the
+    /// body's faces were named by their numbers.
     pub(crate) fn find_exact(&self, name: &str) -> Option<usize> {
         if name.is_empty() {
             return None;
         }
+        self.find_current(name).or_else(|| self.by_numbers.iter().position(|n| n == name))
+    }
+
+    fn find_current(&self, name: &str) -> Option<usize> {
         if !self.has_old_form {
             if let Some(&v) = self.by_name.get(name) {
                 return Some(v);
@@ -168,9 +183,10 @@ impl NameCell {
     pub(crate) fn traced(origin: Option<Arc<NamingOrigin>>, lineage: Option<Arc<Lineage>>) -> Self {
         let chain = match (origin.as_deref(), lineage.as_deref()) {
             (Some(o), Some(lineage)) => chain_through(&o.before, lineage) + 1,
-            // Named from any body before it, or, past the limit, by position.
-            (Some(o), None) if o.depth < MAX_DEPTH => o.depth,
-            _ => 1,
+            // Named from any body before it, or, past the limit, by position: no chain of its own to
+            // count, so what is made from it past the limit is named by position too.
+            (Some(_), None) => MAX_DEPTH,
+            (None, _) => 1,
         };
         NameCell {
             origin,
@@ -422,6 +438,20 @@ fn numbered_too(b: &ModelBody, names: Names) -> Option<Names> {
         face.synonyms.push(by_number(&b.name, k));
     }
     Some(Names::new(Arc::unwrap_or_clone(names.faces), info))
+}
+
+/// The numbers `b`'s faces answer to beside their names (see [`numbered_too`]), in their order;
+/// `None` for a body whose faces do not.
+fn answering_numbers(b: &ModelBody) -> Option<Vec<String>> {
+    let names = names(b);
+    let number = |(k, face): (usize, &crate::history_names::FaceInfo)| Some(by_number(&b.name, k)).filter(|own| face.synonyms.contains(own));
+    if names.info.is_empty() { None } else { names.info.iter().enumerate().map(number).collect() }
+}
+
+/// The edge of `b` with exactly the name `name`, or with it in a design saved while the body's faces
+/// were named by their numbers. [`locate_edge`] finds an edge by less than that.
+pub fn edge_named(b: &ModelBody, name: &str) -> Option<usize> {
+    edge_name_index(b).find_exact(name)
 }
 
 /// How deep the bodies a feature makes on `before` are in the chain of features that named them.
@@ -1621,7 +1651,11 @@ fn polyline_dist(pts: &[Vec2], q: Vec2) -> f64 {
 pub(crate) fn edge_name_index(b: &ModelBody) -> Arc<EdgeNameIndex> {
     let build = || {
         let faces = face_names(b);
-        Arc::new(EdgeNameIndex::from_names(edge_names_from(b, &faces)))
+        let mut index = EdgeNameIndex::from_names(edge_names_from(b, &faces));
+        if let Some(numbers) = answering_numbers(b) {
+            index.by_numbers = edge_names_from(b, &numbers);
+        }
+        Arc::new(index)
     };
     let (body, index) = b.names.edge_names.get_or_init(|| (b.body.clone(), build()));
     if body.same_shape(&b.body) { index.clone() } else { build() }
@@ -1693,7 +1727,10 @@ pub(crate) fn vertex_name_index(b: &ModelBody) -> Arc<VertexNameIndex> {
         let incident = vertex_incident_faces(b.body.topology());
         let faces = face_names(b);
         let names = vertex_names_of(&b.body, &incident, &faces);
-        Arc::new(VertexNameIndex::from_parts(names, incident))
+        let by_numbers = answering_numbers(b).map(|numbers| vertex_names_of(&b.body, &incident, &numbers));
+        let mut index = VertexNameIndex::from_parts(names, incident);
+        index.by_numbers = by_numbers.unwrap_or_default();
+        Arc::new(index)
     };
     let (body, index) = b.names.vertex_names.get_or_init(|| (b.body.clone(), build()));
     if body.same_shape(&b.body) { index.clone() } else { build() }
