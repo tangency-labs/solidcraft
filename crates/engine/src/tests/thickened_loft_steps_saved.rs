@@ -49,8 +49,28 @@ fn a_round_on_a_thickened_lofts_rim_saved_by_0_69_0_rebuilds() {
 /// One outer face of a tube, split along its sides and thickened 3.2 mm, copied out 0.7 mm: the
 /// face's trim along its surface's side passes the surface's corner 2e-9 outside it. The areas are
 /// 0.69.0's.
+///
+/// 0.69.0 started the loft's closed sections 0, 0.017 and 0.010 of the way along their splines. Each
+/// now starts where its spline does (#33254), so the design says its bodies came out differently,
+/// and Undo shows what 0.69.0 makes of it with a connector through the splines' starts. With one
+/// through its own starts, the steps build again to what it saved.
 #[test]
 fn an_offset_of_a_split_thickened_lofts_face_saved_by_0_69_0_rebuilds() {
-    let change = ("lift", "1 mm", 12078.467029799018);
-    rebuilds("thickened-loft-offset-surface-0.69.0.sc", "Body3", "area_mm2", 1, 11944.781999369694, change);
+    let mut s = open("thickened-loft-offset-surface-0.69.0.sc");
+    let area = |s: &mut Session, want: f64| last_body(s, "Body3", "area_mm2", want, 1);
+    area(&mut s, 11944.781999369694);
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("Body3 came out differently"), "{said}");
+    area(&mut s, 11944.781999369694);
+    run(&mut s, "edit.undo", json!({}));
+    let its_own = json!([[{"curve": "s1", "at": 0.0}, {"curve": "s1", "at": 0.0169978550225195}, {"curve": "s1", "at": 0.010044515667283347}]]);
+    for (connectors, saved, lifted) in [(json!([]), 12208.036454218109, 12346.897905593427), (its_own, 11944.781999369694, 12078.467029799018)] {
+        let params = json!({"sections": [{"sketch": "Sketch1"}, {"sketch": "Sketch2"}, {"sketch": "Sketch3"}], "connectors": connectors, "name": "SurfaceLoft1", "body_name": "Body1"});
+        run(&mut s, "timeline.redefine", json!({"feature": "SurfaceLoft1", "command": "surface.loft", "params": params}));
+        for (lift, want) in [("0.7 mm", saved), ("1 mm", lifted)] {
+            run(&mut s, "parameters.change", json!({"name": "lift", "expression": lift}));
+            assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+            area(&mut s, want);
+        }
+    }
 }

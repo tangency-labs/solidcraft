@@ -56,12 +56,12 @@
 //! they pair among themselves, so a section keeps as many as the section with more, not the
 //! vertices of every section paired before it), starts the pairing at the
 //! first section with a feature, starts a section that is one smooth run at its point nearest the
-//! start of the section it is paired with, or at the end of that point's span where pairing the
-//! two starts there costs no more than cutting the span ([`start_on_span_end`]: sections whose
-//! spans line up then keep the knots they share) (or, where the walls from there would fold
-//! through themselves and the start of another does not, at the start whose walls turn least,
-//! [`folds`]), and gives the runs to [`runs`], which joins each into one curve at the speed its
-//! pieces meet with.
+//! start of the section it is paired with, or at the end of that point's span where that is near
+//! along the span and pairing the two starts there costs no more than cutting the span
+//! ([`start_on_span_end`]: sections whose spans line up then keep the knots they share) (or,
+//! where the walls from there would fold through themselves and the start of another does not, at
+//! the start whose walls turn least, [`folds`]), and gives the runs to [`runs`], which joins each
+//! into one curve at the speed its pieces meet with.
 //!
 //! **Folds.** Two sections in parallel planes whose ruled walls, paired as matched, would fold
 //! through themselves are refused ([`SweepFailure::LoftWallsFold`]): the skin would build a wall
@@ -99,6 +99,11 @@ const TURN: f64 = 1.0;
 /// mismatch, so a sharp corner pairs with a sharp corner, but enough that two points which line
 /// up pair rather than both splitting the other section.
 const UNPAIRED: f64 = 0.1;
+/// The most of a span's length that a smooth section's start moves along it to the span's end
+/// ([`start_on_span_end`]). Less than half: a section that is its own mirror image in a line
+/// through its start is cut half way along a span or starts on a span end already, so it keeps
+/// its mirror image. The spans that line up in #33254 need 0.30.
+const START_MOVE: f64 = 1.0 / 3.0;
 /// The most cells the grid of a pairing may have ((m + 1) by (n + 1): two sections of about 2000
 /// segments each). Each start's search stores one byte a cell, and the search over every start
 /// visits about log2(n) times the grid. Two sections with a larger grid are paired from one start
@@ -4548,27 +4553,30 @@ fn nearest_place(l: &Traced, q: Vec2) -> Option<(usize, f64)> {
 
 /// Where the closed loop `l` (one smooth run) starts, given the start rule's point `(e, t)`
 /// nearest the start `at` of the section it pairs with (`at` in the shared frame, `l` placed in
-/// it by `frame`): the end of segment `e` nearer `at`, where pairing `at` with that vertex costs
-/// no more than the cut at `t`, else the point itself.
+/// it by `frame`): an end of segment `e` no more than [`START_MOVE`] of its length from the point,
+/// where pairing `at` with that vertex costs no more than the cut at `t`, else the point itself.
 ///
 /// A cut is a point of `l` that pairs with `at` alone, and in the pairing a point alone costs
 /// [`UNPAIRED`] more than two points that line up ([`Grid`]): a span end within that much of the
 /// nearest point is the start. Sections whose spans line up (closed splines of one count) then
 /// start on span ends, and their runs keep the knots they share. Cut a little way into a span,
 /// each section's knots were shifted by its own cut, and the skin took them all (#33254). The
-/// cost is measured by distance alone, as the start rule's point is found.
+/// cost is measured by distance alone, as the start rule's point is found. Further along the span
+/// the start stays: moved up to half a span, it twisted the loft (#33256).
 fn start_on_span_end(l: &Traced, frame: &Frame, at: Vec2, (e, t): (usize, f64)) -> (usize, f64) {
     let Some(seg) = l.segs.get(e) else {
         return (e, t);
     };
-    let off = |q: Vec2| dist(frame.point(q), at);
-    let cut = off(seg.point_at(t));
-    let (end, by) = if off(seg.start()) <= off(seg.end()) {
-        (0.0, off(seg.start()))
+    let share = length_to(seg, t) / length(seg);
+    let (end, vertex) = if share <= START_MOVE {
+        (0.0, seg.start())
+    } else if share >= 1.0 - START_MOVE {
+        (1.0, seg.end())
     } else {
-        (1.0, off(seg.end()))
+        return (e, t);
     };
-    if by <= cut + UNPAIRED {
+    let off = |q: Vec2| dist(frame.point(q), at);
+    if off(vertex) <= off(seg.point_at(t)) + UNPAIRED {
         (e, end)
     } else {
         (e, t)
@@ -6465,10 +6473,27 @@ mod tests {
         }
     }
 
+    /// The Bézier spans of the closed uniform cubic B-spline over the control points `cv`.
+    fn closed_spline(cv: &[Vec2]) -> Vec<Seg2> {
+        let n = cv.len();
+        let c = |i: usize| cv[i % n];
+        (0..n)
+            .map(|i| {
+                let (a, b, e, d) = (c(i), c(i + 1), c(i + 2), c(i + 3));
+                Seg2::Cubic {
+                    p0: (a + b * 4.0 + e) * (1.0 / 6.0),
+                    p1: (b * 2.0 + e) * (1.0 / 3.0),
+                    p2: (b + e * 2.0) * (1.0 / 3.0),
+                    p3: (b + e * 4.0 + d) * (1.0 / 6.0),
+                }
+            })
+            .collect()
+    }
+
     /// Closed control point splines of one count (#33254): uniform cubic B-splines of 40 spans,
     /// a dome over a flatter base that shrinks and changes its proportions from section to
     /// section. The point nearest the start of the section before lies a little way into a span,
-    /// up to about a quarter of one. Started there, each section's knots were shifted by its own
+    /// up to 0.30 of its length. Started there, each section's knots were shifted by its own
     /// cut, and the skin's curves took every section's. Each section now starts on the span end
     /// beside that point, so the runs keep the 40 equal spans the sections share.
     #[test]
@@ -6491,20 +6516,7 @@ mod tests {
                         p(a * det::cos(t), if s > 0.0 { up } else { down } * s)
                     })
                     .collect();
-                let c = |i: usize| cv[i % n];
-                // The Bézier spans of the closed uniform cubic B-spline over `cv`.
-                let segs = (0..n)
-                    .map(|i| {
-                        let (a, b, e, d) = (c(i), c(i + 1), c(i + 2), c(i + 3));
-                        Seg2::Cubic {
-                            p0: (a + b * 4.0 + e) * (1.0 / 6.0),
-                            p1: (b * 2.0 + e) * (1.0 / 3.0),
-                            p2: (b + e * 2.0) * (1.0 / 3.0),
-                            p3: (b + e * 4.0 + d) * (1.0 / 6.0),
-                        }
-                    })
-                    .collect();
-                at(z, segs)
+                at(z, closed_spline(&cv))
             })
             .collect();
         let joins: Vec<Vec<bool>> = given.iter().map(|g| vec![true; g.segs.len()]).collect();
@@ -6554,6 +6566,46 @@ mod tests {
                 assert!((u - want).abs() < 1e-9, "knot {k} at {u}, not {want}");
             }
         }
+    }
+
+    /// Closed splines of 8 and 12 control points, each its own mirror image in x = 0 (#33256). The
+    /// lower one starts on that line, and the upper one's nearest point is on it too, half way
+    /// along a span whose ends lie at x = ±4.94. Started at an end, the loft was twisted. It starts
+    /// at the point itself: with the span's control points b, c mirrored to c, b, that is
+    /// y = (b.y + 23 c.y + 23 c.y + b.y) / 48.
+    #[test]
+    fn a_symmetric_section_starts_half_way_along_a_span_not_on_its_end() {
+        let ring = |n: usize, first: f64, rx: f64, ry: f64| -> Vec<Vec2> {
+            (0..n)
+                .map(|i| {
+                    let t = first + std::f64::consts::TAU * i as f64 / n as f64;
+                    p(rx * det::cos(t), ry * det::sin(t))
+                })
+                .collect()
+        };
+        let eighth = std::f64::consts::FRAC_PI_4;
+        let lower = ring(8, eighth, 30.0, 20.0);
+        let upper = ring(12, eighth, 20.0, 30.0);
+        let want = (2.0 * upper[0].y + 46.0 * upper[1].y) / 48.0;
+        let given = [
+            at(0.0, closed_spline(&lower)),
+            at(30.0, closed_spline(&upper)),
+        ];
+        let joins: Vec<Vec<bool>> = given.iter().map(|g| vec![true; g.segs.len()]).collect();
+        let m = match_loft_section_runs(&given, &joins, &[], &[], 1000).unwrap();
+        sound(&m.sections);
+        traces_the_given(&given, &joins, &m.sections);
+        let starts = [0, 1].map(|k| m.sections[k].segs[0].start());
+        assert!(
+            starts[0].x.abs() < 1e-9,
+            "the lower one starts at {:?}",
+            starts[0]
+        );
+        assert!(
+            dist(starts[1], p(0.0, want)) < 1e-6,
+            "the upper one starts at {:?}, not (0, {want})",
+            starts[1]
+        );
     }
 
     /// The spread pairing's partner of a short vertex: evenly among the long ones, increasing,

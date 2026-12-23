@@ -1,1 +1,1 @@
-make: a loft starts a smooth closed section on the span end beside the point nearest the start of the section before, where that costs no more than cutting the span, so sections whose spans line up keep the knots they share (#33254)
+make: a loft starts a smooth closed section on the span end beside the point nearest the start of the section before, where that end is within a third of the span and costs no more than cutting the span, so sections whose spans line up keep the knots they share (#33254)

@@ -173,3 +173,26 @@ fn a_shifted_loft_saved_by_0_69_0_keeps_its_shape_and_a_new_one_does_not_shrink(
     assert!((shifted - at_origin).abs() < 1e-5 * at_origin, "new at z = 1000 {shifted}, at z = 0 {at_origin}");
     assert!((shifted - saved).abs() > 10.0, "0.69.0's was {saved}, a new one is {shifted}");
 }
+
+/// `loft-closed-splines-0.69.0.sc` was saved by SolidCraft 0.69.0's CLI: #33254's dome, a surface
+/// loft through four closed splines of 40 points. 0.69.0 started each section a little way into a
+/// span, so the sheet has 4 by 163 control points. Opened now, the user is told the loft came out
+/// differently and the saved sheet is kept; Undo shows the rebuilt one, whose sections start on span
+/// ends and share their 40 spans: 4 by 43.
+#[test]
+fn a_loft_through_closed_splines_saved_by_0_69_0_says_it_came_out_differently() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/loft-closed-splines-0.69.0.sc");
+    let mut opened = crate::session();
+    opened.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let net = |s: &mut Session| run(s, "model.control_net", json!({"body": "Dome", "face": {"index": 0}}))["count"].clone();
+    let (as_saved, rebuilt) = (json!({"u": 4, "v": 163}), json!({"u": 4, "v": 43}));
+    assert_eq!(net(&mut opened), as_saved, "shown as saved at first");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Dome came out differently") && said.contains("The body as it was saved is kept"), "{said}");
+    assert_eq!(net(&mut opened), as_saved, "kept as saved");
+    run(&mut opened, "edit.undo", json!({}));
+    assert_eq!(net(&mut opened), rebuilt, "Undo shows the rebuilt loft");
+    run(&mut opened, "edit.redo", json!({}));
+    assert_eq!(net(&mut opened), as_saved, "kept again");
+}
