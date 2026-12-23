@@ -2824,6 +2824,10 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         // Otherwise a distinct grazing crossing captured into this proto vertex via
         // overlapping uncertainty regions gets its own definition so `resolve_proto_vertex`
         // can recenter/merge them cleanly (#27975) or leave both vertices separate (#33617).
+        // From that limit up to `GROWTH_PAST_RATIO` times it `Test #82` still takes a vertex
+        // that clears what it does not bound, while two vertices can leave a piece of edge
+        // shorter than its own tolerance: each gets its own there, noted, and an operation that
+        // fails with them is done again with one (`ContactReading::OneVertex`, #37636).
         // A point with no position (neither classification has its parameters, or the object
         // cannot be evaluated there) measures no distance to tell two crossings apart by: the
         // first matching definition stands for it, as before #33617.
@@ -2850,13 +2854,17 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                         VD_TOL_FACTOR
                     };
                 let limit = self.result_wide_vertex_limit();
+                let most = crate::topology::brep::validation::GROWTH_PAST_RATIO * limit;
+                let one_vertex = k.contact_readings().takes_one_vertex();
+                let mut in_doubt = false;
                 let mut closest: Option<(f64, VertexDefId)> = None;
                 for &vd in &matching {
                     let v = self.vd_ref(vd)?;
                     let dist = new_pos.distance(v.position());
                     let within_combine = dist <= factor * (v.tolerance(k) + new_tol);
-                    let within_limit =
-                        crate::geom::tol::vertex_tol_covering_gap(dist, v.position()) < limit;
+                    let covering = crate::geom::tol::vertex_tol_covering_gap(dist, v.position());
+                    in_doubt |= covering >= limit && covering < most;
+                    let within_limit = covering < if one_vertex { most } else { limit };
                     if (within_combine || within_limit)
                         && closest.is_none_or(|(best, _)| dist < best)
                     {
@@ -2866,6 +2874,9 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                 if closest.is_none() && self.is_same_edge_face_crossing(k, brep, pv, pc1, pc2)? {
                     matching.first().copied()
                 } else {
+                    if closest.is_none() && in_doubt {
+                        k.contact_readings().note_apart();
+                    }
                     closest.map(|(_, vd)| vd)
                 }
             } else {
@@ -4882,6 +4893,7 @@ mod tests {
     use super::*;
     use crate::curve::line::Line;
     use crate::intersect::point_class::{ClassGeometry, ClassObjectKind};
+    use crate::kernel::{ContactReading, ContactReadings};
     use crate::surface::surface::Surface;
     use crate::surface::volume::Volume;
     use crate::topology::Brep;
@@ -8646,6 +8658,22 @@ mod tests {
             .unwrap();
         assert!(!created);
         assert_eq!(reused, d1);
+
+        // Past it, under twice it (0.008 -> covering tol ~ 0.016 < 0.02): a definition of its own,
+        // noted, and d1 again where one vertex is asked for (#37636; on copies, dropped here).
+        let near_twice = |k: &Kernel| {
+            let (mut a, mut b) = (edge_pc(e0, 0.008), edge_pc(e1, 0.008));
+            m.clone()
+                .add_vertex_definition_from_pcs(k, &geo, pv, &mut a, &mut b)
+                .unwrap()
+        };
+        assert_eq!(k.contact_readings().others().count(), 0);
+        assert!(near_twice(&k).1);
+        let others: Vec<_> = k.contact_readings().others().collect();
+        assert_eq!(others, [ContactReading::OneVertex]);
+        k.set_contact_readings(ContactReadings::by(ContactReading::OneVertex));
+        assert_eq!(near_twice(&k), (d1, false));
+        k.set_contact_readings(ContactReadings::default());
 
         // Past wide-vertex ratio limit (dist = 0.015 -> covering tol ~ 0.03 >= 0.01): creates d2.
         let mut pc1_far = edge_pc(e0, 0.015);

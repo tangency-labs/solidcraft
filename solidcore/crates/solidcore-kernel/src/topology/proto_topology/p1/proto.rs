@@ -6292,7 +6292,10 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
 
     /// Not upstream: `Test #82`'s ratio limit at the coarser operand's tolerance
     /// (`LARGE_SMALL_SIZE_RATIO * max(tol1, tol2)`), used when deciding whether a second
-    /// crossing on the same source topology can still reuse an existing vertex definition.
+    /// crossing on the same source topology can still reuse an existing vertex definition. A
+    /// tolerance up to `GROWTH_PAST_RATIO` times it is decided by what the vertex's ball reaches,
+    /// so up to there either answer may give the body
+    /// ([`crate::kernel::ContactReading::OneVertex`]).
     #[must_use]
     pub(crate) fn result_wide_vertex_limit(&self) -> f64 {
         crate::geom::tol::LARGE_SMALL_SIZE_RATIO * self.max_brep_tol

@@ -2332,6 +2332,7 @@ mod solid_sweep_saved;
 mod sphere_lens;
 mod spiral_join;
 mod spline_corner_side_saved;
+mod spline_touch_then_cross_cut_refused_saved;
 mod split_openings_shelled_saved;
 mod step_ball_blind_hole_saved;
 mod step_import_options;

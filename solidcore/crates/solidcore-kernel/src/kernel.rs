@@ -149,6 +149,11 @@ pub enum ContactReading {
     /// curves. For an operation that is done again by [`ContactReading::Measured`] where its
     /// result is refused.
     Exact,
+    /// As [`ContactReading::Measured`], and where an edge meets a face at two points so close
+    /// that one vertex may stand for both, though its tolerance is then past the size ratio of
+    /// the body check (`Test #82`), one vertex does (tangency-labs/solidcraft#37636). The other
+    /// readings take a vertex for each there.
+    OneVertex,
 }
 
 /// The [`ContactReading`] an operation's intersections use, and which readings
@@ -164,6 +169,7 @@ impl ContactReadings {
     const COINCIDENT: u8 = 1;
     const TOUCHING: u8 = 2;
     const EXACT: u8 = 4;
+    const APART: u8 = 8;
 
     /// Readings by `reading`, with none given yet.
     #[must_use]
@@ -206,6 +212,18 @@ impl ContactReadings {
         self.given.load(Ordering::Relaxed) & Self::EXACT != 0
     }
 
+    /// Whether one vertex is taken for two crossings it may stand for
+    /// ([`ContactReading::OneVertex`]).
+    pub(crate) fn takes_one_vertex(&self) -> bool {
+        self.reading == ContactReading::OneVertex
+    }
+
+    /// Notes that two crossings one vertex may stand for were each given a vertex
+    /// ([`ContactReading::OneVertex`] takes one).
+    pub(crate) fn note_apart(&self) {
+        self.given.fetch_or(Self::APART, Ordering::Relaxed);
+    }
+
     /// The readings that would have read some contact otherwise than it was measured: none where
     /// no contact was in doubt.
     pub fn others(&self) -> impl Iterator<Item = ContactReading> {
@@ -213,6 +231,7 @@ impl ContactReadings {
         [
             (Self::TOUCHING, ContactReading::Coincident),
             (Self::COINCIDENT, ContactReading::Touching),
+            (Self::APART, ContactReading::OneVertex),
         ]
         .into_iter()
         .filter(move |(bit, _)| given & bit != 0)

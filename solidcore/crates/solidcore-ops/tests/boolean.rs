@@ -17866,6 +17866,70 @@ fn issue_33617_tilted_grazing_cylinder_cut_produces_valid_solid() {
     }
 }
 
+/// A plate from y = 0 up to `top`, 2 high, whose lower side is the cubic Bezier with the heights
+/// `y` over `[0, l]` (its x is `l t`), and the box that holds all of it below y = 0.
+#[allow(clippy::disallowed_methods)] // the test's operand geometry, not ops computing it
+fn spline_sided_plate_and_box(l: f64, y: [f64; 4], top: f64, deep: f64) -> (Body, Body) {
+    let [y0, _, _, y3] = y;
+    let line = |a: [f64; 2], b: [f64; 2]| Curve::Line {
+        start: [a[0], a[1], 0.0],
+        end: [b[0], b[1], 0.0],
+    };
+    let points = y
+        .iter()
+        .zip([0.0, 1.0, 2.0, 3.0])
+        .map(|(&y, i)| [l * i / 3.0, y, 0.0, 1.0])
+        .collect();
+    let outline = [
+        Curve::Nurbs {
+            degree: 3,
+            points,
+            knots: vec![0.0, 0.0, 0.0, 0.0, l, l, l, l],
+        },
+        line([l, y3], [l, top]),
+        line([l, top], [0.0, top]),
+        line([0.0, top], [0.0, y0]),
+    ];
+    let up = [0.0, 0.0, 1.0];
+    let plate = extrude(&outline, up, 2.0, 0.0, DraftCorner::default(), true).unwrap();
+    let tool = make_box([-1.0, -deep, -1.0], [l + 2.0, deep, 4.0]).unwrap();
+    (plate, tool)
+}
+
+/// solidcraft#37636: a plate whose spline side touches the tool's flat face and crosses it 0.04
+/// further on, within 3.1e-8 of the face between the two. An edge of the plate then meets the
+/// face at two points a few thousandths apart. A vertex for each leaves an edge shorter than its
+/// own tolerance and the cut is refused; done again with one vertex for both
+/// ([`session::settling_contacts`]) it builds.
+///
+/// The side is `y = sum B_i(t) Y_i`, `x = L t`. The plate goes up to y = 3 and is 2 high, and the
+/// box takes what lies below y = 0, so `2 L (3 - integral of max(y, 0) dt)` is left. With the one
+/// root where y changes sign, at t = `0.439_039_411`, that is `29.830_212_470`.
+#[test]
+fn a_spline_side_that_touches_the_tools_face_and_then_crosses_it_is_cut() {
+    all_fixes();
+    let y = [
+        0.027_980_934_417_363_21,
+        -0.036_578_833_404_575_34,
+        0.047_812_549_922_721_326,
+        -0.062_488_068_441_300_094,
+    ];
+    let valid = |body: &Body| body.check(CheckLevel::All).unwrap().is_valid();
+    let cut = session::settling_contacts(
+        || {
+            let (plate, tool) = spline_sided_plate_and_box(4.976_731_381_640_748, y, 3.0, 5.0);
+            boolean(plate, tool, BooleanOp::Subtract)
+        },
+        |r| r.as_ref().is_ok_and(|b| b.as_ref().is_some_and(valid)),
+    )
+    .unwrap()
+    .unwrap();
+    let report = cut.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    let got = volume(&cut);
+    assert!((got - 29.830_212_470).abs() < 1e-7, "{got}");
+}
+
 /// #34272: a Boolean whose face building finds no radial sector of an edge for a new face's edge
 /// use fails in `topology::brep::p6` with `TopologyFailure::NoSectorForNewEdgeuse`, caused by
 /// `topology::edge`'s `NoRadialSectorBetween` (the union of the coincident skins in
