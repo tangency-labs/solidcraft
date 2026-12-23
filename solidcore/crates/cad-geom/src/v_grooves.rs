@@ -329,7 +329,7 @@ mod tests {
         assert!(region.holes.is_empty());
         assert_eq!(region.outer.segs.len(), 9);
         let land_sweep = TAU / 3.0 - 2.0 * p.mouth();
-        for sector in region.outer.segs.chunks_exact(3) {
+        for sector in region.outer.segs.as_chunks::<3>().0 {
             let [
                 Seg2::Line { b, .. },
                 Seg2::Line { a, .. },
