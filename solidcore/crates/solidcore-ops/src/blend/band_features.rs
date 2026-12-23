@@ -102,12 +102,12 @@ pub fn lost_beside(
             let bands = round_bands(k, b, kind, &[e], &[reach])?;
             picked.extend(bands.into_iter().map(|band| (e, band)));
         }
-        islands_in_band(k, b, &picked)
+        islands_in_band(k, b, &picked).map(Some)
     });
     let islands = match islands {
-        Ok(islands) => islands,
+        Ok(Some(islands)) => islands,
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
-        Err(_) => return Ok(None),
+        Ok(None) | Err(_) => return Ok(None),
     };
     let watched = watch(&copy, islands)?;
     Ok(first_lost(made, &watched)?.map(|w| (w.kind, [w.at.x, w.at.y, w.at.z])))
