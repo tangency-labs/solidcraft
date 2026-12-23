@@ -184,6 +184,7 @@ use crate::topology::brep::p5::{make_edge_in_face_in, EdgeInFace};
 use crate::topology::VertexId;
 
 mod imprint_ends;
+mod probe_lines; // PROBE37808 (temporary)
 
 use super::p1::proto::{
     are_connected, can_imprint, find_position_from_pcs, seam_curve, topo_dimension, ED_TOL_FACTOR,
@@ -2071,6 +2072,25 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         brep: &impl ProtoBrep<O>,
         pv: ProtoVertexId,
     ) -> Result<()> {
+        // PROBE37808 (temporary)
+        self.probe_proto_vertex(k, brep, pv, "before resolve");
+        let resolved = self.resolve_proto_vertex_unprobed(k, brep, pv);
+        let stage = if resolved.is_ok() {
+            "after resolve"
+        } else {
+            "after refused resolve"
+        };
+        self.probe_proto_vertex(k, brep, pv, stage);
+        resolved
+    }
+
+    /// PROBE37808 (temporary): [`Self::resolve_proto_vertex`] without its printing.
+    fn resolve_proto_vertex_unprobed(
+        &mut self,
+        k: &Kernel,
+        brep: &impl ProtoBrep<O>,
+        pv: ProtoVertexId,
+    ) -> Result<()> {
         let pv = self.pv_live(Some(pv))?;
         let mut vds: Vec<Option<VertexDefId>> = self
             .proto_vertex(pv)
@@ -2135,6 +2155,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                     .and_then(|factor| {
                         let which = self
                             .can_combine_vertex_definitions_within(k, brep, vd1, vd2, factor)?;
+                        self.probe_pair(k, vd1, vd2, factor, which); // PROBE37808 (temporary)
                         if which == 0 {
                             return Ok(0);
                         }
@@ -2555,6 +2576,21 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         drop: VertexDefId,
         dist: f64,
     ) -> Result<bool> {
+        // PROBE37808 (temporary)
+        let answer = self.recenter_unprobed(k, brep, keep, drop, dist);
+        self.probe_recentre_answer(keep, drop, &answer);
+        answer
+    }
+
+    /// PROBE37808 (temporary): [`Self::recenter_same_contact_definition`] without its printing.
+    fn recenter_unprobed(
+        &mut self,
+        k: &Kernel,
+        brep: &impl ProtoBrep<O>,
+        keep: VertexDefId,
+        drop: VertexDefId,
+        dist: f64,
+    ) -> Result<bool> {
         let limit = self.wide_vertex_limit();
         let ceiling = crate::topology::brep::validation::GROWTH_PAST_RATIO * limit;
         let (keep_pos, keep_tol, keep_pv, mut pc1, mut pc2) = {
@@ -2622,6 +2658,16 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                     && reach.is_finite()
                     && crate::geom::tol::vertex_tol_covering_gap(reach, found.position) < ceiling
                     && self.attached_ends_fit_within_limit(k, brep, pv, pv_after, limit)?;
+                // PROBE37808 (temporary)
+                self.probe_recentred(
+                    k,
+                    brep,
+                    [keep, drop],
+                    found.position,
+                    [reach, ceiling],
+                    pv_after,
+                    ok_pos,
+                );
                 if ok_pos
                     && !self.growth_reaches_another(
                         k,
@@ -2812,6 +2858,24 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         pc1: &mut PointClassification<O>,
         pc2: &mut PointClassification<O>,
     ) -> Result<(VertexDefId, bool)> {
+        // PROBE37808 (temporary)
+        let probing = crate::probe37808::on() && self.probe_add(k, brep, pv, pc1, pc2);
+        let made = self.add_vertex_definition_unprobed(k, brep, pv, pc1, pc2);
+        if probing {
+            self.probe_added(pv, &made);
+        }
+        made
+    }
+
+    /// PROBE37808 (temporary): [`Self::add_vertex_definition_from_pcs`] without its printing.
+    fn add_vertex_definition_unprobed(
+        &mut self,
+        k: &Kernel,
+        brep: &impl ProtoBrep<O>,
+        pv: ProtoVertexId,
+        pc1: &mut PointClassification<O>,
+        pc2: &mut PointClassification<O>,
+    ) -> Result<(VertexDefId, bool)> {
         let off = || SolidError::topology(OP_ADD_VD, TopologyFailure::ClassificationOffTopology);
         let topo1 = as_topology(pc1.object()).ok_or_else(off)?;
         let topo2 = as_topology(pc2.object()).ok_or_else(off)?;
@@ -2843,8 +2907,14 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                     } else {
                         VD_TOL_FACTOR
                     };
-                let ceiling = crate::topology::brep::validation::GROWTH_PAST_RATIO
-                    * self.result_wide_vertex_limit();
+                // PROBE37808 (temporary): the ratio limit itself, the rule before the change, when
+                // the probe asks for it
+                let ceiling = if crate::probe37808::old_rule() {
+                    self.result_wide_vertex_limit()
+                } else {
+                    crate::topology::brep::validation::GROWTH_PAST_RATIO
+                        * self.result_wide_vertex_limit()
+                };
                 let mut closest: Option<(f64, VertexDefId)> = None;
                 for &vd in &matching {
                     let v = self.vd_ref(vd)?;
@@ -3907,6 +3977,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
 
         let pv = self.new_proto_vertex_with_pcs(k, brep, pc1, pc2, found.position, tol)?;
         self.add_proto_vertex(pv);
+        self.probe_proto_vertex(k, brep, pv, "created"); // PROBE37808 (temporary)
         Ok(Some(pv))
     }
 

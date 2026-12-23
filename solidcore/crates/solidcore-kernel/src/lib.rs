@@ -59,6 +59,7 @@ pub mod nurbs;
 pub mod offset;
 pub mod primitive;
 pub mod prism;
+pub mod probe37808; // PROBE37808 (temporary)
 pub mod profile;
 pub mod query;
 pub mod surface;

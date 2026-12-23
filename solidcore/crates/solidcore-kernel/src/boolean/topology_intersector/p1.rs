@@ -2536,6 +2536,11 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
             deleted.extend(mgr.drop_loose_edge_in_face_pieces(k)?);
         }
 
+        // PROBE37808 (temporary)
+        for &pv in mgr.proto_vertices() {
+            mgr.probe_proto_vertex(k, &*brep, pv, "all resolved");
+        }
+
         // all done
         Ok(deleted)
     }
