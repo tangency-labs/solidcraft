@@ -2284,6 +2284,7 @@ mod flush_join_loft;
 mod g2_setback_corner_saved;
 mod gltf_import;
 mod graze_side_saved;
+mod hole_across_two_breaks_saved;
 mod hollow_ball_trimmed_block_saved;
 mod import_component;
 mod import_loose_edge_saved;
