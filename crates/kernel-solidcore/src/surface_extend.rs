@@ -389,10 +389,12 @@ fn off_seams(record: &brep::Brep, size: f64, at: &[Vec3]) -> Result<Vec<Vec3>> {
     let mut out = at.to_vec();
     for p in &mut out {
         let Some((d, taken)) = nearest_edge(record, &curves, *p) else { continue };
-        if d > on || record.edges.get(taken).is_none_or(on_an_outline) {
+        let ends_here = |(e, c): (&brep::Edge, &ExactCurve)| e.interval.into_iter().filter_map(|t| c.point(t)).any(|q| q.dist(*p) <= on);
+        // Only a pick at an end of the unextendable edge moves: one along its middle is on it.
+        let at_its_end = record.edges.get(taken).zip(curves.get(taken)).is_some_and(|(e, c)| !on_an_outline(e) && ends_here((e, c)));
+        if d > on || !at_its_end {
             continue;
         }
-        let ends_here = |(e, c): (&brep::Edge, &ExactCurve)| e.interval.into_iter().filter_map(|t| c.point(t)).any(|q| q.dist(*p) <= on);
         let rim = record.edges.iter().zip(&curves).position(|(e, c)| on_an_outline(e) && ends_here((e, c)));
         if let Some(rim) = rim {
             *p = edge_middle(record, rim)?;
@@ -3049,6 +3051,23 @@ mod tests {
         ));
         assert!(matches!(join_refusal(solidcore_ops::Error::Cancelled), Err(KernelError::Failed(_))));
         assert_eq!(join_refusal(solidcore_ops::Error::Unsupported("turns")), Ok(()));
+    }
+
+    /// A pick along the middle of a tube's seam stays there, though an outline edge ends at it.
+    #[test]
+    fn a_pick_along_a_seam_stays_where_an_outline_edge_ends_on_it() {
+        let circle = vec![Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 5.0, start: 0.0, sweep: 2.0 * PI }];
+        let tube = crate::extrude_sheet(&Plane::XY, &[circle], 0.0, 10.0).unwrap();
+        let mut record = crate::native::brep_record(&tube).unwrap();
+        let mid = Vec3::new(5.0, 0.0, 5.0);
+        assert_eq!(off_seams(&record, tube.size(), &[mid]).unwrap(), vec![mid]);
+        // Another sheet's outline edge ending at the seam's middle (only its curve and use matter).
+        let mut fin = record.edges.iter().find(|e| on_an_outline(e)).unwrap().clone();
+        fin.curve = brep::Curve::Line { start: [5.0, 0.0, 5.0], end: [8.0, 0.0, 5.0] };
+        fin.nurbs = None;
+        fin.interval = [0.0, 1.0];
+        record.edges.push(fin);
+        assert_eq!(off_seams(&record, tube.size(), &[mid]).unwrap(), vec![mid]);
     }
 
     /// The kernel's refusal of `distance` as too far for `why`, naming no length.
