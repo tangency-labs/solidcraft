@@ -25,7 +25,7 @@ use crate::geom::extent2d::Extent2d;
 use crate::geom::object::Shape;
 use crate::intersect::point_class::PointClassType;
 use crate::kernel::Kernel;
-use crate::math::{Point3, Vec3};
+use crate::math::{Point3, Vec3, EFF_ZERO_SQRT};
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::knots::Side;
 use crate::nurbs::math::gamma;
@@ -36,17 +36,20 @@ use crate::query::distance_bound::{
     face_distance_lower_bound, measurable, plane_distance_lower_bound,
     plane_side_distance_lower_bound, sphere_distance_lower_bound, BezierPatches,
 };
+use crate::query::edge::closest_point;
 use crate::surface::implicit::AnalyticSupport;
 use crate::surface::surface::SurfaceKind;
 use crate::topology::brep::is_outward_solid;
 use crate::topology::brep::p1 as brep_p1;
 use crate::topology::brep::p2::is_manifold_solid;
+use crate::topology::edgeuse::p1 as eu1;
+use crate::topology::edgeuse::p3::{evaluate_binormal, BinormalOptions};
 use crate::topology::face::{
     p1::certified_uv_trim_domain,
     p2::{interior_line_samples, outer_faceuse},
 };
 use crate::topology::trimming_tools::create_uv_trim_curves;
-use crate::topology::{edge, Brep, BrepId, FaceId};
+use crate::topology::{edge, loopuse, Brep, BrepId, EdgeId, EdgeuseId, FaceId};
 use crate::{Result, SolidError};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -364,6 +367,9 @@ pub(crate) fn feature_wall_room(
 /// between two or three square faces its sharp corner reaches 1.42 or 1.74 walls.
 const CLEAR_OF_WALLS: f64 = 2.0;
 
+/// How much farther than worked out a wall's sharp corner is taken to reach ([`SharpCorner`]).
+const CORNER_MARGIN: f64 = 1.05;
+
 /// The angle in degrees up to which a wall runs on over an open face for longer than
 /// [`CLEAR_OF_WALLS`]: at the angle `a` its inner side meets the face `1 / sin a` walls in.
 const SHALLOW: f64 = 30.0;
@@ -403,11 +409,170 @@ fn under_a_wide_rim(k: &mut Kernel, b: &mut Brep, open: &[FaceId]) -> Result<BTr
     }
 }
 
+/// The corner the wall keeps behind an inside edge of the body, such as a notch's, where the
+/// insets of the two faces meet sharply: at the angle `a` between the faces it reaches
+/// `1 / sin(a / 2)` walls from the edge, and farther where the edge ends on a leaning face. It
+/// ends a wall past a face that closes the notch off inside the body.
+struct SharpCorner {
+    /// The edge, for a corner all along it; else the corner is about `at`.
+    edge: Option<EdgeId>,
+    /// A point of the edge.
+    at: Point3,
+    /// How far it reaches, [`CORNER_MARGIN`] included.
+    reach: f64,
+    /// The two faces, where both are planes, and the planes closing the notch off: a point on
+    /// each and the direction into the body square to it.
+    planes: Vec<(Point3, Vec3)>,
+}
+
+impl SharpCorner {
+    /// Whether `p` can lie in the corner, whose wall is `wall` thick: near enough, and less
+    /// than a wall behind each of the planes.
+    fn may_hold(&self, k: &Kernel, b: &Brep, p: Point3, wall: f64) -> Result<bool> {
+        let behind = |&(on, n): &(Point3, Vec3)| n.dot(p - on) < CORNER_MARGIN * wall;
+        if !self.planes.iter().all(behind) {
+            return Ok(false);
+        }
+        if (p - self.at).length() <= self.reach {
+            return Ok(true);
+        }
+        let Some(e) = self.edge else {
+            return Ok(false);
+        };
+        Ok(closest_point(k, b, e, p)?.is_none_or(|c| c.distance <= self.reach))
+    }
+}
+
+/// How far, in walls, the insets of two faces and of a third one reach from the point the three
+/// meet at: the faces' directions into the body `m`, the third left where it is if it is `open`.
+/// `None` where the third gives the corner no end of its own.
+fn corner_reach(m: [Vec3; 3], open: bool) -> Option<f64> {
+    let [a, b, c] = m;
+    let along = a.cross(b);
+    let det = along.dot(c);
+    if det.abs() < 1e-6 {
+        return None;
+    }
+    let third = if open { 0.0 } else { 1.0 };
+    Some((b.cross(c) + c.cross(a) + along * third).length() / det.abs())
+}
+
+/// The corners of the solid `b`, shelled `wall` with the faces `open` left out, that reach
+/// [`CLEAR_OF_WALLS`] or farther ([`SharpCorner`]).
+///
+/// # Errors
+/// Those of the topology and of evaluating the faces at their edges.
+fn sharp_corners(k: &Kernel, b: &mut Brep, open: &[FaceId], wall: f64) -> Result<Vec<SharpCorner>> {
+    /// A face at a point of one of its edges: the point, the direction into the body square to
+    /// the face, and the one into the face square to the edge.
+    type At = (Point3, Vec3, Vec3);
+    /// An inside edge, whether both its faces are planes, and the two at points along it.
+    type Inside = (EdgeId, bool, Vec<(At, At)>);
+    let at = |b: &mut Brep, eu: EdgeuseId, t: f64| -> Result<Option<At>> {
+        let r = evaluate_binormal(k, b, eu, t, false, &BinormalOptions::default())?;
+        let unit = |v: Vec3| v.length_and_unit().map(|(_, u)| u);
+        Ok(unit(r.face_normal)
+            .zip(unit(r.binormal))
+            .map(|(n, into)| (r.point, -n, into)))
+    };
+    let plane = |b: &Brep, f: FaceId| -> Result<bool> {
+        let surface = b.face(f)?.surface.as_ref();
+        Ok(surface.is_some_and(|s| matches!(s.kind(), SurfaceKind::Plane(_))))
+    };
+    // every face at the ends of its edges, whether it is open and whether it is a plane
+    let mut ends: Vec<(Point3, Vec3, bool, bool)> = Vec::new();
+    let mut inside: Vec<Inside> = Vec::new();
+    let mut seen = BTreeSet::new();
+    for f in brep_p1::faces(b, None)? {
+        k.check_cancelled(OP)?;
+        let (is_open, is_plane) = (open.contains(&f), plane(b, f)?);
+        let Some(fu) = outer_faceuse(b, f)? else {
+            continue;
+        };
+        for lu in eu1::faceuse_loopuses(b, fu, false, None)? {
+            for eu in loopuse::edgeuses(b, lu, None, None)? {
+                let Some(e) = eu1::edge(b, eu)? else {
+                    continue;
+                };
+                let ivl = b.edge(e)?.interval;
+                let stations = [0.0, 0.5, 1.0].map(|s| ivl.evaluate(s));
+                for t in [stations[0], stations[2]] {
+                    if let Some((p, m, _)) = at(b, eu, t)? {
+                        ends.push((p, m, is_open, is_plane));
+                    }
+                }
+                let Some(other) = eu1::radial(b, eu)? else {
+                    continue;
+                };
+                let Some(g) = eu1::face(b, other)? else {
+                    continue;
+                };
+                if is_open || g == f || open.contains(&g) || !seen.insert(e) {
+                    continue;
+                }
+                let mut pairs = Vec::new();
+                for t in stations {
+                    let (one, two) = (at(b, eu, t)?, at(b, other, t)?);
+                    pairs.extend(one.zip(two).filter(|(one, two)| {
+                        // each face runs on outside the other: an inside edge
+                        one.1.dot(two.2) < -EFF_ZERO_SQRT && two.1.dot(one.2) < -EFF_ZERO_SQRT
+                    }));
+                }
+                if !pairs.is_empty() {
+                    inside.push((e, is_plane && plane(b, g)?, pairs));
+                }
+            }
+        }
+    }
+    let near = 10.0 * b.tolerance();
+    let mut found = Vec::new();
+    for (e, flat, pairs) in &inside {
+        k.check_cancelled(OP)?;
+        let mut planes = Vec::new();
+        for (one, two) in pairs.iter().filter(|_| *flat).take(1) {
+            planes.extend([(one.0, one.1), (two.0, two.1)]);
+        }
+        // a plane at an end of the edge that the edge runs away from on the outside of the body
+        for (one, _) in pairs {
+            for &(at, m, _, _) in ends.iter().filter(|end| !end.2 && end.3) {
+                let before = |(other, _): &(At, At)| m.dot(other.0 - at) < -near;
+                if (at - one.0).length() <= near && pairs.iter().any(before) {
+                    planes.push((at, m));
+                }
+            }
+        }
+        let mut keep = |edge, at: Point3, reach: f64| {
+            let reach = CORNER_MARGIN * reach;
+            if reach >= CLEAR_OF_WALLS {
+                found.push(SharpCorner {
+                    edge,
+                    at,
+                    reach: reach * wall,
+                    planes: planes.clone(),
+                });
+            }
+        };
+        for (one, two) in pairs {
+            // the directions into the faces, at the angle `a`, end `2 sin(a / 2)` apart
+            keep(Some(*e), one.0, 2.0 / (one.2 - two.2).length());
+            for &(at, m, open, _) in &ends {
+                if (at - one.0).length() <= near {
+                    if let Some(reach) = corner_reach([one.1, two.1, m], open) {
+                        keep(None, one.0, reach);
+                    }
+                }
+            }
+        }
+    }
+    Ok(found)
+}
+
 /// (not upstream, solidcraft#37404) Whether the inward shell `made` of the solid `b` left one of
 /// the faces `open` closed where the wall leaves room for an opening: the face has points
 /// [`CLEAR_OF_WALLS`] walls or more from every offset face, and each of them sampled still lies on
 /// `made`. The hollow behind that face was lost on the way, though what is left is a sound solid.
-/// Faces [`under_a_wide_rim`] are not judged.
+/// Faces [`under_a_wide_rim`] are not judged, and points in a [`SharpCorner`] of the wall show
+/// nothing.
 ///
 /// Samples as [`shell_wall_room`]'s. `false` is no claim that the hollow is whole.
 ///
@@ -462,11 +627,12 @@ pub(crate) fn opening_lost(
         near.push((f, (bx.min(), bx.max()), None::<Shape>));
     }
     let result_objects = LiveBrepObjects::new(&mut result, &result_identity, None)?;
+    let mut corners: Option<Vec<SharpCorner>> = None;
     for (i, face) in open.iter().enumerate() {
         if wide.contains(face) {
             continue;
         }
-        let mut closed = false;
+        let mut closed = Vec::new();
         let mut opened = false;
         for &(p, _, _) in samples.iter().filter(|s| s.2 == i) {
             k.check_cancelled(OP)?;
@@ -498,10 +664,34 @@ pub(crate) fn opening_lost(
                 opened = true;
                 break;
             }
-            closed = true;
+            closed.push(p);
         }
-        if closed && !opened {
-            return Ok(true);
+        if closed.is_empty() || opened {
+            continue;
+        }
+        if corners.is_none() {
+            let mut read = b.clone_standing_for_self_keeping_definitions()?;
+            corners = match sharp_corners(k, &mut read, open, wall) {
+                Ok(found) => Some(found),
+                Err(e) if e.is_operation_failure() => return Ok(false),
+                Err(e) => return Err(e),
+            };
+        }
+        for p in closed {
+            let mut held = false;
+            for corner in corners.iter().flatten() {
+                held = match corner.may_hold(k, b, p, wall) {
+                    Ok(held) => held,
+                    Err(e) if e.is_operation_failure() => true,
+                    Err(e) => return Err(e),
+                };
+                if held {
+                    break;
+                }
+            }
+            if !held {
+                return Ok(true);
+            }
         }
     }
     Ok(false)

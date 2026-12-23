@@ -151,3 +151,82 @@ fn a_shell_that_leaves_its_open_face_closed_is_refused() {
         }
     }
 }
+
+/// A 16 x 16 x 12 block with one V notch 4 deep right through it, the top open, walls of 2. The
+/// wall keeps a sharp corner behind the notch's tip, `2 / sin(a / 2)` long at the tip angle `a`:
+/// 4 at 60 degrees, 11.5 at 20. A point of the top there is far from every face of the block and
+/// still on the wall, which was taken for a closed top. By hand: the notch takes `16 tan(a / 2)`
+/// off the block's 256 and the hollow is the 12 x 12 square less the notch moved out by the wall,
+/// 10 high.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_block_with_a_sharp_notch_is_hollowed() {
+    let (side, h, wall, deep) = (16.0, 12.0, 2.0, 4.0);
+    for angle in [20.0_f64, 40.0, 60.0, 75.0, 90.0] {
+        let half = 0.5 * angle.to_radians();
+        let (slope, tip) = (half.tan(), deep + wall / half.sin());
+        let out = (deep + 5.0) * slope;
+        let notch = [[8.0 - out, -5.0], [8.0 + out, -5.0], [8.0, deep]];
+        let block = make_box([0.0; 3], [side, side, h]).unwrap();
+        let b = boolean(block, prism(&notch, -1.0, h + 2.0), BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        // the moved notch over the hollow's near side, 14 deep at most: a triangle, its tip cut
+        // off by the far side and its corners by the hollow's sides
+        let wide = |y: f64| (2.0 * (tip - y).max(0.0) * slope).min(side - 2.0 * wall);
+        let steps = 200_000;
+        let dy = (side - 2.0 * wall) / f64::from(steps);
+        let gone: f64 = (0..steps)
+            .map(|i| wide(wall + (f64::from(i) + 0.5) * dy) * dy)
+            .sum();
+        let hollow = ((side - 2.0 * wall) * (side - 2.0 * wall) - gone) * (h - wall);
+        let want = (side * side - deep * deep * slope) * h - hollow;
+        if angle == 60.0 {
+            assert!((want - 1728.995).abs() < 1e-3, "{want}");
+        }
+        let got = shelled(&b, [0.6, 15.4, h], wall);
+        assert!(
+            got.as_ref().is_ok_and(|v| (v - want).abs() < 1e-3),
+            "{angle}: {got:?}, not {want}"
+        );
+    }
+}
+
+/// A 14.2 x 21.2 x 15.8 block with a leaning V notch that ends inside it, about 3 below the open
+/// top. The hollow runs on over the notch's end, so the wall's corner behind the notch does not
+/// reach the top there: with the insets cut where they cross again the whole block came back, and
+/// has to be seen as closed for the shell to be made without the cuts. By hand (the block's
+/// planes moved in by the wall, the notch's five moved out by it) 2431.98 of 4636.11 is left.
+#[test]
+fn a_block_with_a_leaning_notch_that_ends_under_the_top_is_hollowed() {
+    let x = [0.997_093_744_872_770_4, 0.0, 0.076_184_407_430_882_5];
+    let y = [
+        -0.010_891_962_872_214_408,
+        0.989_727_253_571_936,
+        0.142_552_897_837_058_55,
+    ];
+    let up = [
+        x[1] * y[2] - x[2] * y[1],
+        x[2] * y[0] - x[0] * y[2],
+        x[0] * y[1] - x[1] * y[0],
+    ];
+    let outline = [
+        [3.573_975_785_273_600_3, 5.44],
+        [-2.127_126_753_779_362_6, -5.0],
+        [7.609_377_148_497_01, -5.0],
+    ];
+    let at = |i: usize| {
+        let [u, v] = outline[i % 3];
+        [0, 1, 2].map(|a| u * x[a] + v * y[a] - if a == 2 { 1.0 } else { 0.0 })
+    };
+    let sides = [0, 1, 2].map(|i| Curve::Line {
+        start: at(i),
+        end: at(i + 1),
+    });
+    let notch = extrude(&sides, up, 13.41, 0.0, DraftCorner::Curvature, true).unwrap();
+    let block = make_box([0.0; 3], [14.2, 21.2, 15.8]).unwrap();
+    let b = boolean(block, notch, BooleanOp::Subtract).unwrap().unwrap();
+    assert!((b.volume(1e-10).unwrap() - 4_636.105_881).abs() < 1e-4);
+    let got = shelled(&b, [0.3, 20.9, 15.8], 2.0).unwrap();
+    assert!((got - 2431.98).abs() < 0.01, "{got}");
+}
