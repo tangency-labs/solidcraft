@@ -1715,7 +1715,7 @@ fn a_reduced_tunnel_round_saved_by_0_69_0_keeps_its_size_and_the_steps_after_it(
 
 /// The designs above made 3.675 wide, so the round's size is worked out again and is the 0.3 asked
 /// for. The step after it builds on the whole round: a face moved in 0.01 takes its area times that.
-/// - top: a trapezium 4.2 long, its ends 1.675 and 1.675 + 0.15722 less 0.06289 at the other.
+/// - top: a trapezium 4.2 long, 1.83222 wide at one end and 1.675 - 0.06289 at the other.
 /// - side: the 5 high wall opposite, 1.83222 wide, less the sliver the slanted wall beside it leaves.
 /// - bottom: five corners about the floor and the round's circular segment.
 ///
@@ -1724,8 +1724,8 @@ fn a_reduced_tunnel_round_saved_by_0_69_0_keeps_its_size_and_the_steps_after_it(
 #[test]
 fn the_steps_after_a_whole_tunnel_round_build() {
     let taper = 0.157_223_337_849_123_9 + 0.062_889_335_139_649_12;
-    let top = (1.832_223_337_849_123_9 + 1.675 - 0.062_889_335_139_649_12) / 2.0 * 4.2;
-    let side = 5.0 * 1.832_223_337_849_123_9 - 0.005 * 5.0 * taper / 4.2;
+    let top = (1.832_223_337_849_124 + 1.675 - 0.062_889_335_139_649_12) / 2.0 * 4.2;
+    let side = 5.0 * 1.832_223_337_849_124 - 0.005 * 5.0 * taper / 4.2;
     let bottom = 3.542_553_946_343_4;
     for (file, area) in [("offset-top", top), ("offset-side", side), ("offset-bottom", bottom)] {
         let (mut s, _) = opened_as_saved(&format!("reduced-tunnel-round-{file}-0.69.0.sc"));
