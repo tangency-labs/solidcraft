@@ -6635,6 +6635,45 @@ fn a_ball_a_hair_past_touching_the_wall_round_it_cuts_the_body_in_two() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// tangency-labs/solidcraft#34750 (#31836): a 30000/8000 torus about Z and a coaxial cylinder of
+/// radius 22000.00002, 2e-5 past touching the tube's inner side. The two cross in two circles,
+/// and between them the torus's band lies within the tube's sagitta over their chord, 2e-5, of
+/// the cylinder all round (docs/booleans.md §6): the bands are proved the same way as a ball's
+/// on a cone's axis. The intersection is the ring inside the cylinder, the segment of the tube
+/// past d = 7999.99998 from its centre turned about the axis. With w = √(b² − d²) the
+/// segment's half chord, its area is A = b² (2θ − sin 2θ) / 2, sin θ = w / b, and its centroid
+/// lies (2/3) w³ / A inside the tube's centre: the ring is 2π (a A − (2/3) w³). It was refused
+/// as empty.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's operands and closed form, not ops geometry
+fn a_torus_a_hair_past_a_coaxial_cylinder_keeps_its_band() {
+    all_fixes();
+    let (a, b, r): (f64, f64, f64) = (30000.0, 8000.0, 22000.00002);
+    let d = a - r;
+    let w = ((b - d) * (b + d)).sqrt();
+    // 2θ − sin 2θ as its series: θ is under 1e-4
+    let x = 2.0 * det::asin(w / b);
+    let x_less_sin = x.powi(3) / 6.0 - x.powi(5) / 120.0 + x.powi(7) / 5040.0;
+    let area = 0.5 * b * b * x_less_sin;
+    let ring = 2.0 * PI * (a * area - 2.0 / 3.0 * w * w * w);
+    let got = boolean(
+        solidcore_ops::make_torus([0.0; 3], a, b).unwrap(),
+        solidcore_ops::make_cylinder([0.0, 0.0, -16000.0], r, 32000.0).unwrap(),
+        BooleanOp::Intersect,
+    )
+    .unwrap_or_else(|e| panic!("{e:?}"))
+    .expect("the ring");
+    let report = got.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    assert_eq!(got.solid_count().unwrap(), 1);
+    // the ring's faces lie 22000 from the axis: its volume is read to about 1e-7 of it
+    assert!(
+        (volume(&got) - ring).abs() <= 1e-6 * ring,
+        "{}, closed form {ring}",
+        volume(&got)
+    );
+}
+
 /// The record index of the face of `r` all of whose vertices have coordinate `axis` at `at`.
 fn flat_record_face(r: &Record, axis: usize, at: f64) -> usize {
     (0..r.faces.len())
