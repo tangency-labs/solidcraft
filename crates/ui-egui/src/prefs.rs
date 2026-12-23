@@ -4033,6 +4033,41 @@ fn button_job_picker(
     picked_job(jobs, &chosen)
 }
 
+/// The settings of a request that can be taken when it is refused as a whole, what they make of
+/// the preferences, and why each of the others is refused (one sentence). None when none can be
+/// taken. Settings that depend on each other are found in whatever order they were sent.
+fn without_refused(
+    asked: &serde_json::Map<String, serde_json::Value>,
+    prepare: impl Fn(&serde_json::Map<String, serde_json::Value>) -> Result<Prefs, String>,
+) -> Option<(Prefs, serde_json::Map<String, serde_json::Value>, String)> {
+    let mut taken = serde_json::Map::new();
+    let mut new = None;
+    let mut waiting: Vec<_> = asked.iter().map(|(key, value)| (key, value, String::new())).collect();
+    loop {
+        let before = waiting.len();
+        waiting.retain_mut(|(key, value, why)| {
+            taken.insert((*key).clone(), (*value).clone());
+            match prepare(&taken) {
+                Ok(prefs) => {
+                    new = Some(prefs);
+                    false
+                }
+                Err(error) => {
+                    taken.remove(*key);
+                    *why = error;
+                    true
+                }
+            }
+        });
+        if waiting.is_empty() || waiting.len() == before {
+            break;
+        }
+    }
+    let refused: Vec<_> =
+        waiting.iter().map(|(key, _, why)| if why.contains(key.as_str()) { why.clone() } else { format!("`{key}`: {why}") }).collect();
+    Some((new?, taken, refused.join("; ")))
+}
+
 /// The control channel's `ui.prefs`: `open` (a page name) opens the dialog there, `button`
 /// presses OK, Cancel, Apply or Restore Defaults, `stand_up: true` answers the stand-up offer,
 /// dialog or note (`false` leaves the file as it is, like "Leave it"), `theme_import` (a theme file's JSON or
@@ -4042,9 +4077,17 @@ fn button_job_picker(
 /// `open: "Interface/Navigation bar"` opens Interface and scrolls to its bar editor.
 /// Returns them all, the open page, the offer (and whether it is the note), the theme ids and the
 /// followed file (`theme_followed`, `theme_follow_error`).
+/// A setting that can't be taken doesn't stop the others: they are set, and the call then fails
+/// with an error that names the refused one. Nothing is done when none can be taken, or when the
+/// call also restarts the graphics, answers the offer, or changes themes or their options.
 pub fn control(app: &mut SolveApp, p: &serde_json::Value) -> Result<serde_json::Value, String> {
     // Stage every fallible preference operation before dialogs, document actions or writes.
     let mut rest = p.as_object().cloned().ok_or("preferences must be an object")?;
+    // These go with the settings sent beside them, all or nothing.
+    let whole_only = ["stand_up", "forget_stand_up", "theme_import", "theme_remove", "theme_follow", "theme_options", "custom_themes"]
+        .iter()
+        .any(|key| rest.contains_key(*key))
+        || rest.get("button").and_then(serde_json::Value::as_str) == Some("restart_graphics");
     let page = rest
         .remove("open")
         .map(|page| {
@@ -4148,10 +4191,28 @@ pub fn control(app: &mut SolveApp, p: &serde_json::Value) -> Result<serde_json::
         }
     };
     let export = rest.remove("theme_export").and_then(|v| v.as_bool()).unwrap_or(false);
-    let mut new = prepare_preferences(app, &staged, followed_theme(&staged, &follow), &serde_json::Value::Object(rest.clone()))?;
-    if let Some(key) = rest.get("level_key") {
-        level_key::check_request(app, &new, &json!({ "level_key": key }))?;
-    }
+    let followed = followed_theme(&staged, &follow);
+    let prepare = |asked: &serde_json::Map<String, serde_json::Value>| {
+        let new = prepare_preferences(app, &staged, followed, &serde_json::Value::Object(asked.clone()))?;
+        if let Some(key) = asked.get("level_key") {
+            level_key::check_request(app, &new, &json!({ "level_key": key }))?;
+        }
+        Ok(new)
+    };
+    let (mut new, refused) = match prepare(&rest) {
+        Ok(new) => (new, None),
+        Err(whole) if whole_only => return Err(whole),
+        Err(whole) => {
+            let Some((new, taken, refused)) = without_refused(&rest, prepare) else { return Err(whole) };
+            // Picking a theme has stopped the followed one above; a refused pick must not.
+            let follows = app.prefs_window.follow.path(&app.preferences.theme_follow);
+            if rest.contains_key("theme") && !taken.contains_key("theme") && follow.path(&staged.theme_follow) != follows {
+                return Err(whole);
+            }
+            rest = taken;
+            (new, Some(refused))
+        }
+    };
     if let Some(hex) = &legacy_accent {
         fold_legacy_accent(&mut new, hex, app.prefs_window.system_theme_dark.unwrap_or(app.ui.dark));
     }
@@ -4236,7 +4297,10 @@ pub fn control(app: &mut SolveApp, p: &serde_json::Value) -> Result<serde_json::
             o.insert("theme_file".into(), current_theme_file(app));
         }
     }
-    Ok(out)
+    match refused {
+        Some(refused) => Err(format!("{refused} (the other settings were applied)")),
+        None => Ok(out),
+    }
 }
 
 /// Read stored theme identity/base tables with the existing serde contract, then normalize only
@@ -5077,6 +5141,12 @@ pub fn migrate(mut p: Prefs) -> Prefs {
         p.escape_twice_finishes_sketch = false;
         p.escape_twice_migrated = true;
     }
+    // Every file saved while ambient occlusion was off by default carries it off, chosen or not;
+    // it reads as the new default, on, once. Turned off from then on, it stays off.
+    if !p.ambient_occlusion_migrated {
+        p.ambient_occlusion = true;
+        p.ambient_occlusion_migrated = true;
+    }
     let valid_resource = |(kind, id): &(String, String)| !kind.is_empty() && kind.len() <= 64 && !id.is_empty() && id.len() <= 4096;
     p.render_library_favorites = p.render_library_favorites.into_iter().filter(valid_resource).take(256).collect();
     p.render_library_recent = p.render_library_recent.into_iter().filter(valid_resource).take(32).collect();
@@ -5315,6 +5385,7 @@ pub fn lenient(saved: &serde_json::Value) -> Prefs {
         o.insert("agent_chat_turn_limit_migrated".into(), serde_json::Value::Bool(false));
         o.insert("navigator_texture_migrated".into(), serde_json::Value::Bool(false));
         o.insert("escape_twice_migrated".into(), serde_json::Value::Bool(false));
+        o.insert("ambient_occlusion_migrated".into(), serde_json::Value::Bool(false));
         for (k, v) in src.iter().take(1000) {
             // Keys this version doesn't have are ignored anyway.
             if !o.contains_key(k) && !LEGACY_PANEL_FIELDS.contains(&k.as_str()) {
@@ -6631,8 +6702,8 @@ mod tests {
             json!({"idle":10}),
             json!({"unknown":true}),
         ] {
-            assert!(super::control(&mut h.app, &json!({"navigation_bar":bad,"zoom_reverse":true})).is_err());
-            assert_eq!(h.app.preferences, before, "failed updates are atomic");
+            assert!(super::control(&mut h.app, &json!({"navigation_bar":bad})).is_err());
+            assert_eq!(h.app.preferences, before, "a refused bar changes nothing");
         }
         let mut restored = crate::SolveApp::new(Default::default(), Default::default());
         restored.load_prefs(&h.app.prefs());
@@ -8677,6 +8748,30 @@ mod tests {
 
     /// `ui.prefs` refuses a mass unit that isn't one and more decimals than a mass shows, and the
     /// Design page shows the most it accepts without changing it (#4866).
+    #[test]
+    fn ui_prefs_sets_the_good_settings_and_names_the_refused_one() {
+        let mut h = crate::scenario::Harness::new();
+        let out = h.call("ui.prefs", json!({"length_decimals": 4, "mass_unit": "oz", "zoom_reverse": true, "no_such_setting": 1}));
+        let error = out["error"].as_str().unwrap_or_default();
+        assert!(error.contains("mass_unit") && error.contains("no_such_setting") && error.contains("other settings were applied"), "{out}");
+        assert!(!error.contains("length_decimals") && !error.contains("zoom_reverse"), "{out}");
+        let now = &h.app.preferences;
+        assert_eq!((now.length_decimals, now.zoom_reverse, now.mass_unit.as_str()), (4, true, "kg"));
+
+        // The same with the dialog's Apply in the call.
+        let out = h.call("ui.prefs", json!({"length_decimals": 5, "mass_unit": "oz", "open": "Design", "button": "apply"}));
+        assert!(out["error"].as_str().is_some_and(|error| error.contains("mass_unit")), "{out}");
+        assert_eq!((h.app.preferences.length_decimals, h.app.preferences.mass_unit.as_str()), (5, "kg"));
+
+        // Nothing to take, or an action that goes with its settings: nothing changes.
+        let before = h.app.preferences.clone();
+        for refused in [json!({"mass_unit": "oz", "no_such_setting": 1}), json!({"length_decimals": 2, "mass_unit": "oz", "forget_stand_up": true})] {
+            let out = h.call("ui.prefs", refused);
+            assert!(out["error"].as_str().is_some_and(|error| !error.contains("were applied")), "{out}");
+            assert_eq!(h.app.preferences, before);
+        }
+    }
+
     #[test]
     fn ui_prefs_refuses_a_mass_unit_or_decimals_it_cant_show() {
         let mut h = crate::scenario::Harness::new();
@@ -13635,8 +13730,8 @@ mod tests {
         restored.load_prefs(&h.app.prefs());
         assert_eq!(restored.preferences.navigator_style, NavigatorStyle::Axes, "a change that was not applied is not saved (#9730)");
         let before = h.app.preferences.clone();
-        assert!(control(&mut h.app, &json!({"navigator_style":"unknown", "nav":"solidworks"})).is_err());
-        assert_eq!(h.app.preferences, before, "invalid settings must fail atomically");
+        assert!(control(&mut h.app, &json!({"navigator_style":"unknown"})).is_err());
+        assert_eq!(h.app.preferences, before, "a refused style changes nothing");
         h.call("ui.prefs", json!({"button":"cancel"}));
         assert_eq!(h.app.preferences.navigator_style, NavigatorStyle::Axes);
         h.call("ui.prefs", json!({"open":"Navigation","navigator_style":"custom"}));
@@ -13809,8 +13904,8 @@ mod tests {
         restored.load_prefs(&h.app.prefs());
         assert_eq!(restored.preferences.origin_plane_names, TopFrontRight, "the choice is saved");
         let before = h.app.preferences.clone();
-        assert!(control(&mut h.app, &json!({"origin_plane_names":"top", "nav":"solidworks"})).is_err());
-        assert_eq!(h.app.preferences, before, "an unknown naming fails atomically");
+        assert!(control(&mut h.app, &json!({"origin_plane_names":"top"})).is_err());
+        assert_eq!(h.app.preferences, before, "an unknown naming changes nothing");
         h.call("ui.prefs", json!({"open":"Design","origin_plane_names":"xyz"}));
         h.call("ui.prefs", json!({"button":"cancel"}));
         assert_eq!(h.app.preferences.origin_plane_names, TopFrontRight, "Cancel takes it back");
@@ -13861,8 +13956,8 @@ mod tests {
         restored.load_prefs(&h.app.prefs());
         assert_eq!(restored.preferences.hide_origin, Shown, "the choice is saved");
         let before = h.app.preferences.clone();
-        assert!(control(&mut h.app, &json!({"hide_origin":"sometimes", "zoom_reverse":true})).is_err());
-        assert_eq!(h.app.preferences, before, "an unknown choice fails atomically");
+        assert!(control(&mut h.app, &json!({"hide_origin":"sometimes"})).is_err());
+        assert_eq!(h.app.preferences, before, "an unknown choice changes nothing");
         h.call("ui.prefs", json!({"open":"Design","hide_origin":true}));
         assert_eq!(h.app.preferences.hide_origin, Hidden, "the old value still sets it");
         h.call("ui.prefs", json!({"button":"cancel"}));
@@ -16105,6 +16200,24 @@ mod tests {
     }
 
     #[test]
+    fn ambient_occlusion_is_on_once_for_older_preferences() {
+        assert!(Prefs::default().ambient_occlusion);
+        // Saved while it was off by default: every such file says `false`, chosen or not, so it
+        // reads as on once, on the strict read and on the one that drops a value it doesn't understand.
+        for saved in [json!({}), json!({"ambient_occlusion": false}), json!({"ambient_occlusion": false, "msaa": "lots"})] {
+            let read = lenient(&saved);
+            assert!(read.ambient_occlusion && read.ambient_occlusion_migrated, "{saved}");
+        }
+        // Turned off since, it stays off across a save and a restart.
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        control(&mut app, &json!({"ambient_occlusion": false})).unwrap();
+        let mut restored = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        restored.load_prefs(&app.prefs());
+        assert!(!restored.preferences.ambient_occlusion, "off, chosen after the migration, stays off");
+        assert!(!lenient(&json!({"ambient_occlusion": false, "ambient_occlusion_migrated": true, "msaa": "lots"})).ambient_occlusion);
+    }
+
+    #[test]
     fn double_esc_finishing_a_sketch_is_off_once_for_older_preferences() {
         assert!(!Prefs::default().escape_twice_finishes_sketch);
         assert!(!lenient(&json!({})).escape_twice_finishes_sketch);
@@ -16425,33 +16538,32 @@ mod ambient_occlusion_tests {
 
     #[test]
     fn ambient_occlusion_is_optional_persistent_and_cancelable() {
-        let old: Prefs = serde_json::from_value(json!({"msaa": 4})).unwrap();
-        assert!(!old.ambient_occlusion);
         let mut h = crate::scenario::Harness::new();
+        assert!(h.app.preferences.ambient_occlusion, "on by default");
         let camera = h.app.cam;
         let design = h.app.session.doc.to_json();
         h.call("ui.prefs", json!({"open":"Graphics"}));
         super::reveal_preference(&mut h, "view:ambient_occlusion");
         let checkbox = crate::scenario::handle_at("view:ambient_occlusion").unwrap();
         h.call("ui.click", json!({"x":checkbox.x,"y":checkbox.y}));
-        assert!(h.app.preferences.ambient_occlusion);
+        assert!(!h.app.preferences.ambient_occlusion);
         let mut restored = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
         restored.load_prefs(&h.app.prefs());
-        assert!(!restored.preferences.ambient_occlusion, "a change that was not applied is not saved (#9730)");
+        assert!(restored.preferences.ambient_occlusion, "a change that was not applied is not saved (#9730)");
         h.call("ui.prefs", json!({"button":"cancel"}));
-        assert!(!h.app.preferences.ambient_occlusion);
-        h.call("ui.prefs", json!({"open":"Graphics", "ambient_occlusion":true}));
+        assert!(h.app.preferences.ambient_occlusion);
+        h.call("ui.prefs", json!({"open":"Graphics", "ambient_occlusion":false}));
         h.call("ui.prefs", json!({"button":"apply"}));
         h.call("ui.prefs", json!({"button":"defaults"}));
-        assert!(!h.app.preferences.ambient_occlusion);
+        assert!(h.app.preferences.ambient_occlusion);
         h.call("ui.prefs", json!({"button":"cancel"}));
+        assert!(!h.app.preferences.ambient_occlusion);
+        h.call("engine.execute", json!({"command":"view.ambient_occlusion","params":{"enabled":true}}));
         assert!(h.app.preferences.ambient_occlusion);
-        h.call("engine.execute", json!({"command":"view.ambient_occlusion","params":{"enabled":false}}));
-        assert!(!h.app.preferences.ambient_occlusion);
-        h.call("engine.execute", json!({"command":"view.ambient_occlusion","params":{"enabled":"yes"}}));
-        assert!(!h.app.preferences.ambient_occlusion);
+        h.call("engine.execute", json!({"command":"view.ambient_occlusion","params":{"enabled":"no"}}));
+        assert!(h.app.preferences.ambient_occlusion);
         h.app.start("view.ambient_occlusion");
-        assert!(h.app.preferences.ambient_occlusion);
+        assert!(!h.app.preferences.ambient_occlusion);
         assert_eq!(h.app.cam, camera);
         assert_eq!(h.app.session.doc.to_json(), design);
         assert!(h.app.session.undo.is_empty());
@@ -16834,6 +16946,7 @@ mod graphics_preset_tests {
         let camera = h.app.cam;
         let design = h.app.session.doc.to_json();
         let msaa = h.app.preferences.msaa;
+        h.call("engine.execute", json!({"command":"view.graphics_preset","params":{"preset":"performance"}}));
         h.call("ui.prefs", json!({"open":"Graphics"}));
         for handle in ["view:graphics_preset", "view:graphics_preset:quality"] {
             let pos = crate::scenario::handle_at(handle).unwrap();
@@ -16876,6 +16989,8 @@ mod graphics_preset_tests {
         assert_eq!(graphics_preset(&restored.preferences), "quality");
         h.call("ui.prefs", json!({"open":"Graphics"}));
         h.call("ui.prefs", json!({"button":"defaults"}));
+        assert_eq!(graphics_preset(&h.app.preferences), "custom", "the defaults are Performance with ambient occlusion on");
+        h.call("ui.prefs", json!({"ambient_occlusion":false}));
         assert_eq!(graphics_preset(&h.app.preferences), "performance");
         h.call("ui.prefs", json!({"button":"ok"}));
         assert_eq!(h.app.preferences.msaa, msaa);

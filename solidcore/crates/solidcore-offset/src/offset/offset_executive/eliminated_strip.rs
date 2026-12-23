@@ -324,7 +324,7 @@ fn clipped_plane_rails(
 
 /// The face beyond edge use `u` of face `p`, where its edge lies on `p` and that one other
 /// face only.
-fn neighbour(b: &Brep, p: FaceId, u: EdgeuseId) -> Result<Option<(EdgeId, FaceId)>> {
+pub(super) fn neighbour(b: &Brep, p: FaceId, u: EdgeuseId) -> Result<Option<(EdgeId, FaceId)>> {
     let Some(e) = eu::edge(b, u)? else {
         return Ok(None);
     };
@@ -698,6 +698,10 @@ pub(super) fn rails(
         };
         if e1 == e2 || f1 == f2 || unmoved.contains(&f1) || unmoved.contains(&f2) {
             continue;
+        }
+        // (solidcraft#37004) one of its corners is reentrant
+        if super::short_wall::closes(k, b, p, [ua, ub], d, parallel)? {
+            return Ok(Some(Eliminated::Mated([e1, e2])));
         }
         let (Some(strip), Some(n1), Some(n2)) = (plane(b, p)?, plane(b, f1)?, plane(b, f2)?) else {
             let Some(ridge) = closed_section(k, b, [p, f1, f2], d, tan_tol_deg)? else {
