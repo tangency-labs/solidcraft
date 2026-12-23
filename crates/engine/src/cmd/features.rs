@@ -6834,8 +6834,11 @@ fn path_pattern_input(s: &Session, p: &Value) -> Result<PatternInput> {
         (None, Some(x)) => (x, true),
         (None, None) => return Err(bad(cmd, "give `spacing` (between instances) or `distance` (first to last)")),
     };
-    check_expr(s, &spacing, Kind::Length, cmd, "spacing")?;
-    refuse_zero_spacing(s, cmd, &count, &spacing, if extent { "distance" } else { "spacing" })?;
+    // Even spacing computes the step from the path. Its stored zero is a placeholder.
+    if !even_spacing {
+        check_expr(s, &spacing, Kind::Length, cmd, "spacing")?;
+        refuse_zero_spacing(s, cmd, &count, &spacing, if extent { "distance" } else { "spacing" })?;
+    }
     let orient = match str_(p, "orientation") {
         None | Some("identical") => false,
         Some("path" | "path_direction" | "along_path") => true,
