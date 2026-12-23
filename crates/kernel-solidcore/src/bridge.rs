@@ -20,8 +20,9 @@ use cad_geom::det::DetMath;
 use cad_geom::rim_pairing;
 use solidcore_ops::eval_curve::ExactCurve;
 use solidcore_ops::eval_surface::ExactSurface;
+use solidcore_ops::query::Query;
 use solidcore_record::Vec3;
-use solidcore_record::brep::{Brep, EdgeUseRef, Loop};
+use solidcore_record::brep::Brep;
 use solidcraft_geom::bspline::{CurveN, HPoint, NurbsSurface};
 use solidcraft_geom::prelude::*;
 
@@ -405,14 +406,6 @@ enum Leave {
 struct Side {
     face: usize,
     forward: Option<bool>,
-}
-
-/// Whether the loop of the face use `u` names runs along its edge from the edge's start.
-fn loop_forward(r: &Brep, u: &EdgeUseRef) -> Option<bool> {
-    match r.faces.get(u.face as usize)?.loops.get(u.r#loop as usize)? {
-        Loop::Edges { edges } => edges.get(u.position as usize).map(|o| o.forward),
-        Loop::Vertex { .. } => None,
-    }
 }
 
 /// The support surface's frames along `chain` (a chain of edges of `body`'s face `face`), for a
@@ -1209,33 +1202,23 @@ fn boundary_gap(made: &Body, line: &ChainLine, at_end: bool, params: &[f64]) -> 
 /// towards `leave`. A chain may run along several faces (a tube's rim along the halves of its
 /// wall).
 fn support_faces(r: &Brep, chain: &Chain, leave: Vec3, size: f64) -> Result<Vec<Side>> {
+    let query = Query::new(r);
     let mut out = Vec::with_capacity(chain.len());
     for &(e, _) in chain {
         let edge = r.edges.get(e).ok_or_else(|| KernelError::Invalid("an edge reference".into()))?;
-        let (mid, tangent) = ExactCurve::read(edge.parameters())
-            .ok()
-            .and_then(|c| c.derivs(0.5 * (edge.interval[0] + edge.interval[1])))
-            .ok_or_else(|| KernelError::Failed("bridge: an edge has no point".into()))?;
-        let mut best: Option<(f64, f64, Side)> = None;
-        for u in &edge.uses {
-            let face = u.face as usize;
-            let Some(forward) = loop_forward(r, u) else { continue };
-            let Some(surf) = r.faces.get(face).and_then(|f| ExactSurface::new(f.parameters()).ok()) else { continue };
-            let Some(uv) = surf.project(mid, None, size * 1e-6 + 1e-9) else { continue };
-            let Some(n) = surf.derivs(uv[0], uv[1]).and_then(|(_, su, sv)| su.cross(sv).normalized()) else { continue };
-            let Some(past) = (if forward { tangent } else { tangent * -1.0 }).cross(n).normalized() else { continue };
-            let score = past.dot(leave);
-            if best.is_none_or(|(b, _, _)| score > b) {
-                best = Some((score, (leave - n * leave.dot(n)).len(), Side { face, forward: Some(forward) }));
-            }
+        let mid = 0.5 * (edge.interval[0] + edge.interval[1]);
+        if query.edge_at(e, mid).is_none() {
+            return Err(KernelError::Failed("bridge: an edge has no point".into()));
         }
-        let (_, held, side) = best.ok_or_else(|| KernelError::Invalid("no face of the body holds a picked edge".into()))?;
-        if held < 0.2 {
+        let past = query
+            .face_past_edge(e, mid, leave, size * 1e-6 + 1e-9)
+            .ok_or_else(|| KernelError::Invalid("no face of the body holds a picked edge".into()))?;
+        if past.held < 0.2 {
             return Err(KernelError::Invalid(
                 "the direction towards the other boundary lies in no face at the picked edges: give `align` points to leave by".into(),
             ));
         }
-        out.push(side);
+        out.push(Side { face: past.face, forward: Some(past.forward) });
     }
     Ok(out)
 }
