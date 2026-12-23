@@ -2072,8 +2072,9 @@ pub fn picked_outline(s: &Session, view: u64, body: &str, face: usize, path: &[u
 
 /// The outermost point of circle or arc edge `edge` of body `body` (placed through `path`) along
 /// `axis`, a direction on view `view`'s own axes: the farthest that way with `high`, else the least
-/// far. What a dimension across that edge ends at (#35223). `None` when the view can't be placed or
-/// the edge doesn't reach that point.
+/// far. What a dimension across that edge ends at (#35223). Where the model splits the round into
+/// several edges, the point may lie on one that runs on from `edge` round the same circle. `None`
+/// when the view can't be placed or none of them reaches that point.
 pub fn picked_extreme(s: &Session, view: u64, body: &str, edge: usize, path: &[u64], axis: Vec2, high: bool) -> Option<Vec3> {
     let basis = s.drawing(ADD).ok()?.resolve_view(view).ok()?.basis;
     let along = along_view(&basis, LinearDirection::Along(axis))?;

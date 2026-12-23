@@ -8596,3 +8596,85 @@ fn a_round_edges_near_and_far_sides_are_dimensioned_to() {
         reads_about(&run(&mut s, INSPECT, json!({"dimension": added["dimension"]})), value);
     }
 }
+
+/// The indices of `Stop`'s edges on its front face along the circle of radius 20 about (20, 0, 30),
+/// above that centre.
+fn top_arcs(s: &Session) -> Vec<usize> {
+    let state = s.model.state();
+    let mesh = state.body("Stop").unwrap().mesh();
+    let on = |p: &Vec3| p.y.abs() < 1e-9 && p.z > 30.0 - 1e-9 && (p.dist(Vec3::new(20.0, 0.0, 30.0)) - 20.0).abs() < 1e-6;
+    (0..mesh.edges.len()).filter(|&i| mesh.edges[i].iter().all(on)).collect()
+}
+
+/// The least and the greatest x of edge `edge` of `Stop`.
+fn x_range(s: &Session, edge: usize) -> [f64; 2] {
+    let state = s.model.state();
+    let mesh = state.body("Stop").unwrap().mesh();
+    mesh.edges[edge].iter().fold([f64::INFINITY, f64::NEG_INFINITY], |[lo, hi], p| [lo.min(p.x), hi.max(p.x)])
+}
+
+/// A half-round top the model splits into two edges is one arc in the drawing, so its far side is
+/// found from either piece (#35223). A block 2 `T` = 40 wide and `H` = 30 high with a round top of
+/// radius `T` = 20 made by joining a cylinder: the arc is split where the cylinder's wall starts and
+/// ends, left of the top. From the bottom edge the far side reads `H` + `T`: 30 + 20 = 50 from each
+/// piece, 35 + 20 = 55 with `H` at 35, and 35 + 25 = 60 with `T` at 25 too.
+#[test]
+fn a_split_arcs_far_side_is_dimensioned_to_from_either_piece() {
+    let mut s = Session::default();
+    for (name, value) in [("T", "20"), ("H", "30")] {
+        run(&mut s, "parameters.add", json!({"name": name, "expression": value, "unit": "mm"}));
+    }
+    run(&mut s, "solid.box", json!({"length": "2*T", "width": 10, "height": "H", "body_name": "Stop"}));
+    let top = json!({"radius": "T", "height": 10, "base": ["T", 0, "H"], "axis": "Y", "operation": "join", "targets": ["Stop"]});
+    run(&mut s, "solid.cylinder", top);
+    let (mut s, front) = drawn_from_the_front(s);
+
+    let arcs = top_arcs(&s);
+    assert!(arcs.len() > 1, "the model splits the arc: {arcs:?}");
+    let short = arcs.iter().filter(|&&e| x_range(&s, e)[1] < 19.0 || x_range(&s, e)[0] > 21.0).count();
+    assert_eq!(short, arcs.len() - 1, "one piece reaches the top, x = 20, and the others stop short of it");
+    let up = Vec2::new(0.0, 1.0);
+    let mut added = Vec::new();
+    for &arc in &arcs {
+        let far = picked_extreme(&s, front, "Stop", arc, &[], up, true).unwrap();
+        assert!(far.dist(Vec3::new(20.0, 0.0, 50.0)) < 1e-9, "edge {arc}: {far:?}");
+        assert_eq!(picked_extreme(&s, front, "Stop", arc, &[], up, false), None, "no piece reaches the circle's lowest point");
+        let reply = add(&mut s, front, json!({"linear": {"a": [far.x, far.y, far.z], "b": [0, 0, 0], "direction": "vertical"}}));
+        reads_about(&reply, 50.0);
+        assert_eq!(reply["record"]["kind"]["linear"]["a"]["extreme"], json!("high"), "{reply}");
+        added.push(reply["dimension"].clone());
+    }
+
+    let drawing = ids::encode(s.drawing("test").unwrap().id);
+    for (name, value, height) in [("H", "35", 55.0), ("T", "25", 60.0)] {
+        run(&mut s, "drawing.close", json!({}));
+        run(&mut s, "parameters.change", json!({"name": name, "expression": value}));
+        run(&mut s, "drawing.open", json!({"drawing": drawing}));
+        for dimension in &added {
+            reads_about(&run(&mut s, INSPECT, json!({"dimension": dimension})), height);
+        }
+    }
+}
+
+/// An arc of the same circle across a gap isn't the arc picked (#35223): a slot 4 wide from x = 26
+/// to 30, cut down through the doorstop's round top, leaves an arc on its right from x = 30, where
+/// the circle is 30 + sqrt(400 - 100) = 47.3 high, down to x = 40. It doesn't reach the top at
+/// (20, 50), so it has no far side; every piece left of the slot has it.
+#[test]
+fn an_arc_across_a_gap_doesnt_lend_its_far_side() {
+    let (mut s, front) = doorstop();
+    let drawing = ids::encode(s.drawing("test").unwrap().id);
+    run(&mut s, "drawing.close", json!({}));
+    let slot = json!({"length": 4, "width": 12, "height": 20, "corner": [26, -1, 40], "operation": "cut", "targets": ["Stop"]});
+    run(&mut s, "solid.box", slot);
+    run(&mut s, "drawing.open", json!({"drawing": drawing}));
+    let (right, left): (Vec<usize>, Vec<usize>) = top_arcs(&s).into_iter().partition(|&e| x_range(&s, e)[0] > 28.0);
+    assert!(!right.is_empty() && !left.is_empty(), "the slot leaves an arc on each side: {left:?}, {right:?}");
+    let far = |edge: usize| picked_extreme(&s, front, "Stop", edge, &[], Vec2::new(0.0, 1.0), true);
+    for edge in right {
+        assert_eq!(far(edge), None, "edge {edge}, right of the slot");
+    }
+    for edge in left {
+        assert!(far(edge).unwrap().dist(Vec3::new(20.0, 0.0, 50.0)) < 1e-9, "edge {edge}, left of the slot");
+    }
+}
