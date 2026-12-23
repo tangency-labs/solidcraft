@@ -2424,3 +2424,22 @@ fn leaning_slot_round_reports_its_curvature_limit_through_commands() {
     let after = volume(&mut s);
     assert!(after > 0.0 && after < want, "{after}, original exact volume {want}");
 }
+
+/// #37602: a 24 × 24 × 18 block with a hole of radius 1.7 through it, 3 from the front, its back
+/// face taken off, and a round of 2.5 on the front bottom edge, which reaches into the hole
+/// (y from 1.3). Trimming that round took every face of the body. It is refused, and the sheet
+/// keeps its six faces: front, left and right 24 × 18 each, top and bottom 24 × 24 less the hole,
+/// and the hole's wall 2π·1.7 × 18, together 3·432 + 2·(576 − 2.89π) + 61.2π = 2448 + 55.42π.
+#[test]
+fn a_sheet_round_cutting_into_a_hole_keeps_the_faces() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 24, "width": 24, "height": 18, "operation": "new", "body_name": "A"}));
+    run(&mut s, "solid.cylinder", json!({"base": [12, 3, -1], "radius": 1.7, "height": 20, "operation": "cut", "targets": ["A"]}));
+    run(&mut s, "surface.unstitch", json!({"body": "A", "faces": [[12, 24, 9]]}));
+    assert!(s.execute("solid.fillet", &json!({"edges": [[2, 0, 0]], "radius": 2.5, "body": "A"})).is_err());
+    let found = run(&mut s, "model.select", json!({"kind": "face"}));
+    let areas: Vec<f64> = found["matches"].as_array().unwrap().iter().filter(|f| f["body"] == "A").map(|f| f["area"].as_f64().unwrap()).collect();
+    assert_eq!(areas.len(), 6, "{found}");
+    let total: f64 = areas.iter().sum();
+    assert!(rel(total, 2448.0 + 55.42 * PI) < 1e-6, "{total}");
+}
