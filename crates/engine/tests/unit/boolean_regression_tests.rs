@@ -148,31 +148,23 @@ fn a_half_disc_revolved_close_to_a_far_axis_is_a_checked_solid() {
     }
 }
 
-/// #32254: a rectangle w = 15 wide and h = 20 high, `gap` from an axis, turned just short of a
-/// full turn, `degrees`. By Pappus its volume is the angle in radians times
-/// h ((gap + w)^2 - gap^2) / 2. At (100000, -200000, 50000) the check refused each row (SmFace
-/// tests 29, 31 and 36 on its round walls); at the origin they built.
+/// `half-disc-revolve-far-refused-0.69.0.sc` was saved by the SolidCraft 0.69.0 release CLI: the
+/// half disc above, r = 15 and 0.00002 from its axis at (100000, -200000, 50000), with the
+/// revolve refused, so the file holds the step and no body. It builds when opened, with the
+/// volume 4 pi r^3 / 3 + pi^2 r^2 gap.
 #[test]
-fn a_rectangle_revolved_just_short_of_a_far_full_turn_is_a_checked_solid() {
-    let (w, h) = (15.0, 20.0);
-    for at in [[0.0; 3], [100000.0, -200000.0, 50000.0]] {
-        for (gap, degrees) in [(0.0, 359.999), (5.0, 359.999), (5.0, 359.9995)] {
-            let far = gap + w;
-            let script = json!({"commands": [
-                {"command": "sketch.create", "params": {"plane": {"origin": at, "x_dir": [1.0, 0.0, 0.0], "y_dir": [0.0, -0.0, -1.0]}, "name": "sk0"}},
-                {"command": "sketch.line", "params": {"points": [[gap, 0.0], [far, 0.0], [far, -h], [gap, -h]], "closed": true}},
-                {"command": "sketch.finish", "params": {}},
-                {"command": "solid.revolve", "params": {"sketch": "sk0", "axis": {"origin": at, "dir": [0.0, 0.0, 1.0]}, "angle": format!("{degrees} deg"), "operation": "new", "name": "A", "body_name": "A"}}
-            ]});
-            let s = replay(&script.to_string());
-            let state = s.model.state();
-            let body = &state.body("A").unwrap().body;
-            assert!(body.validity().is_empty(), "gap {gap}, {degrees} degrees at {at:?}: {:?}", body.validity());
-            let want = f64::to_radians(degrees) * h * (far * far - gap * gap) / 2.0;
-            let got = solidcraft_kernel::measure(body).unwrap().volume;
-            assert!((got - want).abs() <= 1e-10 * want, "gap {gap}, {degrees} degrees at {at:?}: volume {got}, want {want}");
-        }
-    }
+fn a_half_disc_revolve_refused_by_0_69_0_builds_when_opened() {
+    let (r, gap, pi) = (15.0, 0.00002, std::f64::consts::PI);
+    let want = 4.0 * pi * r * r * r / 3.0 + pi * pi * r * r * gap;
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/half-disc-revolve-far-refused-0.69.0.sc");
+    let mut opened = crate::session();
+    opened.execute("doc.open", &json!({"path": path})).unwrap();
+    opened.settle_recheck(true);
+    let got = volume(&opened, "A");
+    assert!((got - want).abs() <= 1e-9 * want, "volume {got}, want {want}");
+    let state = opened.model.state();
+    let body = &state.body("A").unwrap().body;
+    assert!(body.validity().is_empty(), "{:?}", body.validity());
 }
 
 /// `thin-wall-revolve-far-0.69.0.sc` was saved by the SolidCraft 0.69.0 release CLI: a

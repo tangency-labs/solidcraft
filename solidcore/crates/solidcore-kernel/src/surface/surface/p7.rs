@@ -169,7 +169,7 @@ use crate::geom::local_solve_nd::{BoundaryHandler, LocalSolveNd};
 use crate::geom::polar_box::PolarBox;
 use crate::geom::pseudo_box::{Planar, PseudoBox};
 use crate::geom::solution_array::{Solution, SolutionArray, SolutionEnd, SolutionObject};
-use crate::geom::tol::{scaled_zero, xsect_tol3d, USE_DEFAULT};
+use crate::geom::tol::scaled_zero;
 use crate::geom::tree::{AuxDataType, Tree};
 use crate::geom::vector2d::Vec2;
 use crate::geom::vector3d::sqrt as sm_sqrt;
@@ -579,8 +579,7 @@ pub fn base_evaluate_normal<S: SurfaceEvaluate + ?Sized>(
 /// The C0 closure (and optionally the continuity across the seam) of a surface over
 /// `uv_domain` in direction `param` (the `SmSurface::IsClosed` body): six points along
 /// the domain diagonal must match their partners on the opposite boundary within
-/// `opt_tol` (default `1000 * SM_EFF_ZERO * (1 + |P|)`, for this gap at most the system
-/// intersection tolerance), and the iso-curve through each
+/// `opt_tol` (default `1000 * SM_EFF_ZERO * (1 + |P|)`), and the iso-curve through each
 /// pair must not be a short, large-radius arc. A `param` other than `U` and `Both`
 /// tests `V`, as upstream.
 ///
@@ -697,13 +696,9 @@ pub fn base_is_closed<S: SurfaceEvaluate + ?Sized>(
             let scaled_zero = EFF_ZERO * 1000.0 * (1.0 + p_max.max_dimension());
             let tol = opt_tol.unwrap_or(scaled_zero);
 
-            // when the startPoint/endPoint gap is too big - not closed. The default
-            // allowance grows with the distance from the origin (2e-4 at 2e5); ends
-            // farther apart than the distance within which two points are one are not
-            // joined by it. The short-curve test below keeps `tol`.
-            let end_tol = opt_tol.unwrap_or_else(|| tol.min(xsect_tol3d(k, USE_DEFAULT)));
+            // when the startPoint/endPoint gap is too big - not closed
             let vec_diff = p_min - p_max;
-            if vec_diff.length_squared() > end_tol * end_tol {
+            if vec_diff.length_squared() > tol * tol {
                 return Ok((false, discontinuous));
             }
 

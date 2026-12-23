@@ -177,8 +177,8 @@ use crate::geom::polar_box::PolarBox;
 use crate::geom::pseudo_box::PseudoBox;
 use crate::geom::solution_array::{ObjectKind, SolutionObject};
 use crate::geom::tol::{
-    is_zero_to_tol, scaled_zero2, tol3d, xsect_tol3d, zone_tol_3d as kernel_zone_tol_3d,
-    ScaledZero, SmallTopoType, ANG_TOL_RAD, USE_DEFAULT,
+    is_zero_to_tol, scaled_zero2, tol3d, zone_tol_3d as kernel_zone_tol_3d, ScaledZero,
+    SmallTopoType, ANG_TOL_RAD,
 };
 use crate::geom::tree::{AuxDataType, NodeClass, NodeData, Tree, TreeNode, TreeOwner};
 use crate::geom::vector2d::{Point2, Vec2};
@@ -3200,9 +3200,7 @@ impl Surface {
     /// directions (to the angle tolerance, checked again unitised). A surface whose
     /// squared gap exceeds `SM_EFF_ZERO` (the allowance at the origin) must also reach
     /// farther than the scaled zero from the seam somewhere (its squared chord to the
-    /// middle of the domain across it exceeds it at some sample, #18634). Sides farther
-    /// apart than the system intersection tolerance are not a seam, however large the
-    /// scaled zero.
+    /// middle of the domain across it exceeds it at some sample, #18634).
     ///
     /// Upstream ignores the evaluation statuses and goes on with what a failed
     /// evaluation left; here, as the fork (WR-663, tangency-labs/smlib 21dcf69), a
@@ -3222,7 +3220,6 @@ impl Surface {
 
         // locals
         let ang_tol_rad_sq = ANG_TOL_RAD * ANG_TOL_RAD;
-        let one_point = xsect_tol3d(k, USE_DEFAULT);
         let mut wide = false;
         let mut gap_square = 0.0_f64;
 
@@ -3256,12 +3253,9 @@ impl Surface {
 
             let scaled_zero = p_max[0][0].scaled_zero();
 
-            // Check position difference. Far from the origin the squared allowance grows
-            // past the square of the distance within which two points are one (4.5e-4
-            // against 2e-5 at 2e5), and a surface turned just short of a full turn was
-            // taken for closed: sides farther apart than that distance are not a seam.
+            // Check position difference.
             let gap = (p_min[0][0] - p_max[0][0]).length_squared();
-            if gap > scaled_zero.min(one_point * one_point) {
+            if gap > scaled_zero {
                 return Ok(false);
             }
             gap_square = gap_square.max(gap);
