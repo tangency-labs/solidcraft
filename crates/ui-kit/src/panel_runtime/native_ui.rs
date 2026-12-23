@@ -100,7 +100,7 @@ pub fn paint(
                         }
                     }
                     if !section.collapsed {
-                        content.native_header_end(ui, outer.size, min);
+                        content.native_header_end(ui, outer.size);
                     }
                 });
             }

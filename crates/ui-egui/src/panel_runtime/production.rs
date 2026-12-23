@@ -2016,9 +2016,9 @@ impl ProductionFrame<'_> {
 
 impl FramePanelContent for ProductionFrame<'_> {
     #[cfg(not(target_arch = "wasm32"))]
-    fn native_header_end(&mut self, ui: &mut egui::Ui, outer: Size, min: Size) {
+    fn native_header_end(&mut self, ui: &mut egui::Ui, outer: Size) {
         if let Some(window) = &mut self.history_window {
-            window.header(ui, outer, min);
+            window.header(ui, outer);
         }
     }
 

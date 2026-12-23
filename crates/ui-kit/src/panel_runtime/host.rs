@@ -226,7 +226,7 @@ pub enum ContentSlot {
 pub trait FramePanelContent {
     /// Window-only controls at the end of the native action row.
     #[cfg(not(target_arch = "wasm32"))]
-    fn native_header_end(&mut self, _ui: &mut egui::Ui, _outer: Size, _min: Size) {}
+    fn native_header_end(&mut self, _ui: &mut egui::Ui, _outer: Size) {}
 
     fn header_action_context_menu(&mut self, _instance: &InstanceId, _at: egui::Pos2) {}
 

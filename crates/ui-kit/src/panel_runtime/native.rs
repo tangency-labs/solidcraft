@@ -167,15 +167,7 @@ impl DesktopNativeAdapter {
         let max = egui::vec2(bounds.1.width, bounds.1.height);
         let size = saved.map_or(default, |p| p.size).clamp(min, max);
         let (size, position) = self.0.borrow().fit_window(ctx, instance, saved, size, min);
-        // OuterPosition is interpreted using the current window's pixel scale,
-        // even when the destination monitor has a different scale.
-        let position = position
-            .map(|(point, scale)| {
-                let current = ctx.native_pixels_per_point().filter(|s| s.is_finite() && *s > 0.0).unwrap_or(scale);
-                point * (scale / current)
-            })
-            .filter(|point| point.is_finite());
-        Some(NativeResize { size, position })
+        Some(NativeResize { size, min, position })
     }
 
     /// Ask the integration to create the OS window first. Immediate viewports
@@ -341,8 +333,15 @@ impl DesktopNativeAdapter {
 
 /// A monitor-fitted resize for an existing viewport.
 pub struct NativeResize {
+    min: egui::Vec2,
     size: egui::Vec2,
-    position: Option<egui::Pos2>,
+    position: Option<(egui::Pos2, f32)>,
+}
+
+// AppKit interprets the desktop in logical points. Elsewhere egui-winit
+// converts positions to physical pixels using the current window scale.
+fn viewport_position(point: egui::Pos2, target: f32, current: f32) -> egui::Pos2 {
+    if cfg!(target_os = "macos") { point } else { point * (target / current) }
 }
 
 impl NativeResize {
@@ -350,17 +349,99 @@ impl NativeResize {
         self.size
     }
 
-    pub fn send(self, ctx: &egui::Context) {
-        if ctx.input(|i| i.viewport().fullscreen == Some(true)) {
+    pub fn send(self, ctx: &egui::Context) -> PendingResize {
+        let (origin, fullscreen, maximized) = ctx.input(|i| {
+            let v = i.viewport();
+            (v.outer_rect.map(|r| r.min), v.fullscreen == Some(true), v.maximized == Some(true))
+        });
+        if fullscreen {
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
         }
-        if ctx.input(|i| i.viewport().maximized == Some(true)) {
+        if maximized {
             ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
         }
-        if let Some(position) = self.position {
-            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(position));
+        let current = ctx.native_pixels_per_point().filter(|s| s.is_finite() && *s > 0.0);
+        let mut destination = None;
+        let mut corner = None;
+        if let Some((point, scale)) = self.position {
+            // OuterPosition uses the source viewport's scale. InnerSize must
+            // wait for the OS to report the new scale on a mixed-DPI move.
+            let position = viewport_position(point, scale, current.unwrap_or(scale));
+            if position.is_finite() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(position));
+                corner = origin.zip(current);
+                destination = current.filter(|s| (*s - scale).abs() > 0.001).map(|_| scale);
+            }
         }
-        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(self.size));
+        if destination.is_none() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(self.size));
+        }
+        PendingResize {
+            min: self.min,
+            size: self.size,
+            destination,
+            corner,
+            fullscreen,
+            maximized,
+            deadline: PendingResize::deadline(ctx, fullscreen || maximized),
+        }
+    }
+}
+
+/// A move may complete before the window system accepts the new size.
+pub struct PendingResize {
+    min: egui::Vec2,
+    size: egui::Vec2,
+    destination: Option<f32>,
+    corner: Option<(egui::Pos2, f32)>,
+    fullscreen: bool,
+    maximized: bool,
+    deadline: f64,
+}
+
+impl PendingResize {
+    fn deadline(ctx: &egui::Context, changing_mode: bool) -> f64 {
+        // Allow time for the native full-screen exit animation.
+        let timeout = Duration::from_millis(if changing_mode { 1500 } else { 500 });
+        ctx.request_repaint_after(timeout);
+        ctx.input(|i| i.time) + timeout.as_secs_f64()
+    }
+
+    pub fn timed_out(&self, ctx: &egui::Context) -> bool {
+        ctx.input(|i| i.time) >= self.deadline
+    }
+
+    /// Send the logical size once, on the destination display.
+    pub fn arrived(&mut self, ctx: &egui::Context) -> bool {
+        if let Some(scale) = self.destination {
+            if !ctx.native_pixels_per_point().is_some_and(|s| (s - scale).abs() <= 0.001) {
+                return false;
+            }
+            self.destination = None;
+            self.deadline = Self::deadline(ctx, false);
+            // The previous physical minimum may prevent shrinking on a lower-DPI display.
+            ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(self.min));
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(self.size));
+        }
+        (self.size - ctx.content_rect().size()).abs().max_elem() <= 1.0
+    }
+
+    /// Undo the move and mode changes on refusal. Leave the actual size
+    /// under the window manager's control instead of retrying the resize.
+    pub fn restore(&self, ctx: &egui::Context) {
+        if let Some(((corner, original), scale)) = self.corner.zip(ctx.native_pixels_per_point())
+            && scale > 0.0
+            && scale.is_finite()
+            && viewport_position(corner, original, scale).is_finite()
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(viewport_position(corner, original, scale)));
+        }
+        if self.maximized {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+        }
+        if self.fullscreen {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
+        }
     }
 }
 

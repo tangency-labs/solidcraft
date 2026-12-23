@@ -738,7 +738,7 @@ impl AppPanelRuntime {
                             }
                             desktop.observe(ui.ctx(), &host, active);
                             if let Some(window) = &mut content.history_window
-                                && window.prepare(ui.ctx(), &desktop, active, (min, max))
+                                && window.prepare(ui.ctx(), &desktop, active, parent_width, (min, max))
                             {
                                 self.fit_window.take_if(|(fit, _)| fit == active);
                             }
@@ -757,7 +757,7 @@ impl AppPanelRuntime {
                                 Ok(action)
                             });
                             if let Some(window) = &mut content.history_window {
-                                window.apply(ui.ctx(), &desktop, active, parent_width, (min, max));
+                                window.apply(ui.ctx(), &desktop, active, (min, max));
                             }
                             // A window dropped before its panel measured its content fits
                             // it once measured, as the app's side cards do.
