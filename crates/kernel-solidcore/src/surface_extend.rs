@@ -1519,15 +1519,15 @@ struct Turn {
 /// built (it folds past the edge's radius of curvature, say) and the distance is met at its middle
 /// only, the surface grows past it. That needs the face to be its surface's whole box, and leaves
 /// it so. Any other side moves by its offset: the face grows its trim, needs no whole box, and
-/// leaves none. So the sides that grow the surface come first, then those that grow the trim, each
-/// in the order picked: which of them are met at their middle does not depend on that order, and
-/// a side that needs the whole box finds it.
+/// leaves none. So the sides that grow the surface come first, in the order picked (where the
+/// middle of one lies depends on those before it), then those that grow the trim, in the order
+/// picked.
 ///
-/// Whether a side's offset can be built is asked of the side as long as it will be: on the sheet
-/// with the other picked sides grown. They are grown at their middles there, so near a corner that
-/// differs a little from the face it meets in its turn; a side found to build here and refused
-/// there is refused with its reason. With one such side only nothing is asked: it comes last, on
-/// a face that is still the whole box, as it would alone.
+/// How a side that no one distance fits is met is asked of it as long as it will be: on the sheet
+/// with the other picked sides grown ([`met_with_the_others`]). They are grown at their middles
+/// there, so near a corner that can differ from the face it meets in its turn. A side refused both
+/// ways there keeps its picked place among those that grow the surface: beside a cone's rim, a
+/// straight side may be continued before the rim has grown towards the apex, and not after.
 ///
 /// An edge picked twice, or one that is not all of a side of the box (a face trimmed within its
 /// surface), leaves the picks in the order they were made, all along each.
@@ -1543,36 +1543,34 @@ fn in_turn(body: &Body, sheet: &solidcraft_smlib::Brep, at: &[Vec3], reach: f64,
     if uniform.len() != at.len() {
         return Ok((0..at.len()).map(|pick| Turn { pick, measure: Measure::AllAlong, note: None }).collect());
     }
-    let asked = uniform.iter().filter(|u| !**u).count() > 1;
     let (mut first, mut last) = (Vec::new(), Vec::new());
     for (pick, uniform) in uniform.into_iter().enumerate() {
-        let all_along = Turn { pick, measure: Measure::AllAlongItsSide, note: None };
-        if uniform {
-            first.push(all_along);
-            continue;
-        }
-        let met = if asked { met_with_the_others(sheet, at, pick, reach, distance, how)? } else { None };
+        let met = if uniform { Met::ByTheSurface } else { met_with_the_others(sheet, at, pick, reach, distance, how)? };
         match met {
-            Some(note) => first.push(Turn { pick, measure: Measure::AtMiddle, note: Some(note) }),
-            None => last.push(all_along),
+            Met::ByTheSurface => first.push(Turn { pick, measure: Measure::AllAlongItsSide, note: None }),
+            Met::AtItsMiddle(note) => first.push(Turn { pick, measure: Measure::AtMiddle, note: Some(note) }),
+            Met::ByItsOffset => last.push(Turn { pick, measure: Measure::AllAlongItsSide, note: None }),
         }
     }
     first.append(&mut last);
     Ok(first)
 }
 
-/// What is said of the edge at `at[pick]` extended with the other picked sides of `sheet` grown,
-/// each at its middle: that its distance is met at its middle only, or nothing where it is met all
-/// along ([`in_turn`]). A side whose surface goes no farther is left as it is: it is refused in its
-/// own turn, or grows its trim there.
-fn met_with_the_others(
-    sheet: &solidcraft_smlib::Brep,
-    at: &[Vec3],
-    pick: usize,
-    reach: f64,
-    distance: f64,
-    how: Continuation,
-) -> Attempted<Option<solidcraft_smlib::trim::ExtendNote>> {
+/// How the distance of one of several picked sides is met ([`in_turn`]).
+enum Met {
+    /// The surface grows past it, or nothing builds with the others grown: it takes its turn among
+    /// the sides that need the whole box.
+    ByTheSurface,
+    /// At its middle only, the surface growing past it, and what is said of that.
+    AtItsMiddle(solidcraft_smlib::trim::ExtendNote),
+    /// All along it, the face growing its trim.
+    ByItsOffset,
+}
+
+/// How the edge at `at[pick]` is extended with the other picked sides of `sheet` grown, each at
+/// its middle ([`in_turn`]). A side whose surface goes no farther is left as it is: it is refused
+/// in its own turn, or grows its trim there.
+fn met_with_the_others(sheet: &solidcraft_smlib::Brep, at: &[Vec3], pick: usize, reach: f64, distance: f64, how: Continuation) -> Attempted<Met> {
     let mut grown: Option<solidcraft_smlib::Brep> = None;
     let extended = |on: &solidcraft_smlib::Brep, p: Vec3, measure| {
         on.extend_sheet_measured([p.x, p.y, p.z], &[], reach, distance, how, measure).map_err(|e| refusal(e, p, distance))
@@ -1585,12 +1583,12 @@ fn met_with_the_others(
             Err(_) => {}
         }
     }
-    let Some(p) = at.get(pick) else { return Ok(None) };
+    let Some(p) = at.get(pick) else { return Ok(Met::ByTheSurface) };
     match extended(grown.as_ref().unwrap_or(sheet), *p, Measure::AllAlong) {
-        Ok((_, note)) => Ok(note),
+        Ok((_, Some(note))) => Ok(Met::AtItsMiddle(note)),
+        Ok((_, None)) => Ok(Met::ByItsOffset),
         Err(r) if r.halts() => Err(r),
-        // refused both ways here: its own turn says why
-        Err(_) => Ok(None),
+        Err(_) => Ok(Met::ByTheSurface),
     }
 }
 

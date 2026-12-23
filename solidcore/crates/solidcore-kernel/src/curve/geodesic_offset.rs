@@ -519,10 +519,31 @@ const KNOT_COPIES: u32 = 4;
 /// How far apart a parameter at `x` and a knot line of `knots` may lie by rounding alone: the
 /// spacing of the numbers a parameter there is worked out from (as large as `x` or the largest
 /// knot, whichever is larger; not `x`'s own spacing, which vanishes beside a knot at 0),
-/// [`ROUNDINGS`] times.
-fn rounding(x: f64, knots: &[f64]) -> f64 {
-    let largest = knots.iter().fold(x.abs(), |m, kn| m.max(kn.abs()));
-    ROUNDINGS * f64::EPSILON * largest
+/// [`ROUNDINGS`] times. Beside a knot so far off that this is no small part of the span `x` lies
+/// in (more than [`CUT_MARGIN`] of the way between the lines either side of it), it is that part,
+/// or the roundings of numbers as large as those lines where that is more: a distant knot does not
+/// make a span near `x` a rounding wide.
+fn rounding(x: f64, knots: &[f64], period: f64) -> f64 {
+    let (mut largest, mut behind, mut ahead) = (x.abs(), f64::NEG_INFINITY, f64::INFINITY);
+    for &kn in knots {
+        largest = largest.max(kn.abs());
+        // on a periodic parameter, the knot's copies either side of `x`
+        let (low, high) = if period > 0.0 {
+            let turns = (x - kn) / period;
+            (kn + turns.floor() * period, kn + turns.ceil() * period)
+        } else {
+            (kn, kn)
+        };
+        if low < x {
+            behind = behind.max(low);
+        }
+        if high > x {
+            ahead = ahead.min(high);
+        }
+    }
+    let lines = x.abs().max(behind.abs()).max(ahead.abs());
+    let near = (CUT_MARGIN * (ahead - behind)).max(ROUNDINGS * f64::EPSILON * lines);
+    (ROUNDINGS * f64::EPSILON * largest).min(near)
 }
 
 /// Where a step's way first meets a knot line ([`knot_ahead`]) that is not the one it starts on:
@@ -558,7 +579,7 @@ fn knot_ahead(
         return Ok(None);
     }
     let far = x0 + reach * dx;
-    let same = rounding(x0, knots);
+    let same = rounding(x0, knots, period);
     let mut best: Option<(f64, f64)> = None;
     let mut take = |at: f64| {
         let f = (at - x0) / dx;
@@ -605,7 +626,7 @@ fn onto_line(x: f64, rate: f64, knots: &[f64], period: f64) -> f64 {
     if !x.is_finite() {
         return on;
     }
-    let same = rounding(x, knots);
+    let same = rounding(x, knots, period);
     for &kn in knots {
         let at = if period > 0.0 {
             kn + ((x - kn) / period).round() * period
@@ -1151,7 +1172,7 @@ impl Shoot<'_> {
         let [u0, v0, _, _] = s;
         let [u1, v1, _, _] = next;
         let first = |axis, from, to, knots: &[f64], period| -> Result<Option<(f64, Line)>> {
-            let same = rounding(from, knots);
+            let same = rounding(from, knots, period);
             let met = knot_on_way(from, to, reach, knots, period)?;
             Ok(met.map(|(f, at)| {
                 let line = Line {

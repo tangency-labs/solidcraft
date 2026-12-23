@@ -7609,6 +7609,32 @@ mod tests {
         }
     }
 
+    /// Part of a cone's wall about z, radius 30 at z = 0 and 12 at z = 20, its straight side at
+    /// y = 0 and its small rim extended together, the side picked first. The rim's distance is one
+    /// all along it, so the surface grows past it; the side's offset leaves the surface, so the
+    /// surface grows past it too, by the distance at its middle. That middle is nearer the apex once
+    /// the rim has grown: 308° round and 15 mm the side then goes round into the other, and 300° and
+    /// 12 mm the sheet comes out larger (3927.28 mm²). So the two keep the order picked, and both
+    /// come out as 0.69.2 built them.
+    #[test]
+    fn two_sides_that_both_grow_the_surface_keep_the_order_picked() {
+        for (angle, distance, want) in [(308.0_f64, 15.0, 4078.9763906659587), (300.0, 12.0, 3838.0444984563933)] {
+            let mut s = Session::default();
+            run(&mut s, "sketch.create", json!({"name": "S", "plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}}));
+            run(&mut s, "sketch.line", json!({"points": [[30, 0], [12, 20]]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.revolve", json!({"sketch": "S", "curves": ["l1"], "axis": "Z", "angle": angle, "body_name": "Sheet"}));
+            let (sin, cos) = (0.5 * angle).to_radians().sin_cos();
+            let edges = json!([[21, 0, 10], [12.0 * cos, -12.0 * sin, 20]]);
+            let reply = run(&mut s, "surface.extend", json!({"body": "Sheet", "edges": edges, "mode": "natural", "distance": distance}));
+            let said = reply["warning"].as_str().unwrap_or_default();
+            assert_eq!(said.matches("at its middle only").count(), 1, "{angle}: {reply}");
+            assert!(said.contains("the edge at [21, 0, 10]"), "{angle}: {said}");
+            let got = area(&s, "Sheet");
+            assert!((got - want).abs() < 1e-4, "{angle}: {got}");
+        }
+    }
+
     /// `extend-loft-side-knot-line-0.69.2.sc` was saved by the SolidCraft 0.69.2 release CLI from
     /// [`bowed_loft`] with its side x = 0 extended 6.5 mm (#37096's script). 0.69.2 fell back to
     /// extending it at its middle only, 937.2584522495124 mm², with a warning. This build meets

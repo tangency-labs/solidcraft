@@ -1045,6 +1045,26 @@ fn a_parameter_a_rounding_before_a_knot_is_on_it() {
     assert_eq!(onto_line(-e, 1.0, &ring, 1.0), 0.0);
 }
 
+/// A knot far off does not make the spans near a parameter a rounding wide. Four roundings of
+/// 1e16 are 8.9: by them 0.5 would be on the line at 2, and no line between would be met. It is on
+/// neither line beside it and meets the one at 1, half its way on; a rounding before that line it is
+/// on it as ever.
+#[test]
+fn a_distant_knot_does_not_put_a_parameter_on_a_line_a_span_away() {
+    let e = f64::EPSILON;
+    let knots = [0.0, 1.0, 2.0, 1e16];
+    for (x, rate, want) in [
+        (0.5, 1.0, 0.5),
+        (0.5, -1.0, 0.5),
+        (1.0 - 0.5 * e, 1.0, 1.0),
+        (1.0 + 2.0 * e, -1.0, 1.0),
+    ] {
+        assert_eq!(onto_line(x, rate, &knots, 0.0), want, "{x:e} at {rate:e}");
+    }
+    let (f, at) = knot_on_way(0.5, 1.5, 1.0, &knots, 0.0).unwrap().unwrap();
+    assert!(at == 1.0 && (f - 0.5).abs() <= 1e-9, "{f} {at}");
+}
+
 /// The line a step starts on, or a rounding off, is not on its way, so a step along it is not
 /// cut there: from 2 roundings past 1 to 2 before it, the way's middle was a crossing. A line
 /// more than a rounding off is met however small a part of the way off it lies: 1e-12 of a step.

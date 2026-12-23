@@ -718,11 +718,17 @@ fn a_second_side_runs_off_flat_past_what_was_a_side_of_the_box() {
 #[test]
 fn a_side_says_whether_one_step_extends_it_alike() {
     let how = Continuation::Natural;
-    let (wall, order) = skin(&[
-        vec![quarter([10.0, 0.0], [10.0, 10.0], [0.0, 10.0], 0.0)],
-        vec![quarter([10.0, 0.0], [10.0, 10.0], [0.0, 10.0], 20.0)],
-    ]);
-    let top = edge_through(&wall, &order, [10.0 * W, 10.0 * W, 20.0]);
+    let wall = extrude(
+        &[half_circle([0.0, 0.0, 0.0], 10.0)],
+        [0.0, 0.0, 1.0],
+        20.0,
+        0.0,
+        DraftCorner::default(),
+        false,
+    )
+    .unwrap();
+    let (_, order) = wall.to_record().unwrap();
+    let top = edge_through(&wall, &order, [0.0, 10.0, 20.0]);
     assert_eq!(side_is_uniform(&wall, &order, top, how), Ok(Some(true)));
     let (loft, order) = issue_loft();
     let far = edge_through(&loft, &order, [50.0, 120.0, 2.25]);
