@@ -1250,9 +1250,9 @@ fn remember_proof(k: &Kernel, key: ContentId, bound: f64) {
     certificates::keep(k, Some(key), bound);
 }
 
-/// What [`proved_remembered`] proves for a procedural blend's record.
+/// What [`recertify_remembered`] proves for a procedural blend's record.
 const PROOF_PROCEDURAL: Proof = Proof::ProceduralBlend;
-/// What it proves for an exact round's record.
+/// What [`proved_remembered`] proves for an exact round's record.
 const PROOF_EXACT: Proof = Proof::ExactRound;
 
 /// `pb`'s [`ProceduralBlend::recertify`], from the kernel's certificates
