@@ -2416,6 +2416,73 @@ fn a_cone_to_its_tip_whose_edge_turns_back_gets_its_seam_where_the_edge_passes_o
     assert!(angle > 20.0 * deg && angle < 350.0 * deg, "the seam at {angle} rad starts where the edge turns back");
 }
 
+/// A round wall about z between a circle at z = 0 and one at z = `h`, on a cylinder, a cone or a cone
+/// to its tip, closed by its flat ends. Its seam bends: up at angle 0 to `mid`, round the
+/// axis by `turn` along the circle there, then up to the top, each edge used out and back by the
+/// wall. The wall goes once round, but its loop is a turn and `turn` wide, and it was read as one
+/// that winds: a cylinder or cone became a rational spline, and the cone to its tip was left out of
+/// the part. It keeps its surface, its seam one edge from end to end, and the volume under a wall
+/// of radius r0 to r1 linear in z is `π h (r0² + r0 r1 + r1²) / 3`.
+#[test]
+fn a_round_wall_whose_bent_seam_goes_part_way_round_keeps_its_surface() {
+    const R: f64 = 5.0;
+    let h = 6.0;
+    for (name, top) in [("cylinder", 5.0), ("cone", 2.0), ("cone to its tip", 0.0)] {
+        let volume = PI * h * (R * R + R * top + top * top) / 3.0;
+        let radius = |z: f64| R + (top - R) * z / h;
+        for turn in [PI / 3.0, -2.0] {
+            let label = format!("{name}, seam round by {turn}");
+            let at = |a: f64, z: f64| [radius(z) * det::cos(a), radius(z) * det::sin(a), z];
+            let mut w = W::default();
+            let mid = 0.5 * h;
+            let [foot, low, high, end] = [(0.0, 0.0), (0.0, mid), (turn, mid), (turn, h)].map(|(a, z)| (w.vertex(at(a, z)), at(a, z)));
+            let (first, second) = (w.line_edge(foot, low, true, 1.0), w.line_edge(high, end, true, 1.0));
+            // The arc runs +u, from the lower of the two angles.
+            let (from, to) = if turn > 0.0 { (low.0, high.0) } else { (high.0, low.0) };
+            let across = arc_about_z(&mut w, (from, to), radius(mid), mid);
+            let ring = |w: &mut W, v: u64, z: f64| arc_about_z(w, (v, v), radius(z), z);
+            let bottom = ring(&mut w, foot.0, 0.0);
+            let lid = (top > 0.0).then(|| ring(&mut w, end.0, h));
+            // Outward: the foot +u, the seam up, the top -u, the seam back.
+            let mut uses = vec![(bottom, true), (first, true), (across, turn > 0.0), (second, true)];
+            uses.extend(lid.map(|e| (e, false)));
+            uses.extend([(second, false), (across, turn < 0.0), (first, false)]);
+            let uses: Vec<u64> = uses.into_iter().map(|(e, o)| w.oe(e, o)).collect();
+            let bound = w.bound(&uses, true, true);
+            // STEP's cone opens along its axis, so it looks down.
+            let axis = w.axis([0.0; 3], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0]);
+            let surface = if name == "cylinder" {
+                w.add(format!("CYLINDRICAL_SURFACE('',#{axis},{})", real(R)))
+            } else {
+                w.add(format!("CONICAL_SURFACE('',#{axis},{},{})", real(R), real(det::atan2(R - top, h))))
+            };
+            let mut faces = vec![w.face(&[bound], surface, true)];
+            for (e, z, forward) in [(Some(bottom), 0.0, false), (lid, h, true)] {
+                let Some(e) = e else { continue };
+                let use_ = w.oe(e, forward);
+                let bound = w.bound(&[use_], true, true);
+                let plane = w.plane([0.0, 0.0, z], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+                faces.push(w.face(&[bound], plane, forward));
+            }
+            let shell = closed_shell(&mut w, &faces);
+            let solid = w.add(format!("MANIFOLD_SOLID_BREP('',#{shell})"));
+            let s = one_solid(&w.file(&[solid]));
+            assert!(!s.sheet, "{label}");
+            assert!(!s.notes.iter().any(|n| n.contains("seam")), "{label}: a seam moved is no warning: {:?}", s.notes);
+            let wall = s.brep.faces.iter().find(|f| !matches!(f.surface, BSurface::Plane { .. })).unwrap();
+            let kept =
+                if name == "cylinder" { matches!(wall.surface, BSurface::Cylinder { .. }) } else { matches!(wall.surface, BSurface::Cone { .. }) };
+            assert!(kept, "{label}: {:?}", wall.surface);
+            // The seam is one edge the wall uses twice.
+            let seams = s.brep.edges.iter().filter(|e| matches!(e.uses.as_slice(), [a, b] if a.face == b.face)).count();
+            assert_eq!(seams, 1, "{label}");
+            let (body, _) = solidcore_ops::body::Body::from_record(&s.brep, false).unwrap();
+            let got = body.mass_properties(1e-9).unwrap().volume;
+            assert!((got - volume).abs() < 1e-7 * volume, "{label}: {got} vs {volume}");
+        }
+    }
+}
+
 /// A piece of a thread's edge that comes within its pad of a ruling's angle without crossing it
 /// (a near miss) may meet the ruling anywhere over its hull's heights, not only at the end nearer
 /// in angle (`wound_band_seam` asks `seams::meets` of every piece of every loop): here both ends
