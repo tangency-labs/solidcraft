@@ -5036,6 +5036,17 @@ fn section_analysis_refuses_a_flag_it_cannot_read() {
         }
     }
     assert!(s.section.is_empty(), "a refused section leaves none on show: {:?}", s.section);
+    // A flag that cannot be read is refused beside `clear: true` too, and the section is not cleared.
+    run(&mut s, "inspect.section", json!({"plane": "XY"}));
+    let shown = s.section.clone();
+    for key in ["flip", "hatch", "add"] {
+        let why = refused(&mut s, json!({"plane": "XY", "clear": true, key: "yes"}));
+        assert!(why.contains(&format!("`{key}` must be true or false")), "clear with {key}: {why}");
+        assert_eq!(s.section, shown, "a refused clear with {key} leaves the whole plane as it was");
+    }
+    assert_eq!(s.section.len(), 1, "a refused clear leaves the section as it was: {:?}", s.section);
+    run(&mut s, "inspect.section", json!({"clear": true}));
+    assert!(s.section.is_empty());
     // Not given: left out or null.
     let made = run(&mut s, "inspect.section", json!({"plane": "XY", "flip": null, "hatch": null}));
     assert_eq!((made["section"]["normal"].clone(), made["section"]["hatch"].clone()), (json!([0.0, 0.0, 1.0]), json!(true)), "{made}");
@@ -6260,6 +6271,48 @@ fn a_pipe_wall_of_zero_or_less_is_refused_as_not_positive() {
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
     assert!(s.model.state().bodies.is_empty(), "a refused pipe leaves no body");
+}
+
+/// A size past what SMLib builds was refused with its own "invalid argument for SMLib" (Thicken, Shell) or a bare "status 1001"
+/// (a pipe wall a hair under the radius). The refusal names the option and the limit, and the design is left as it was.
+#[test]
+fn a_size_past_the_kernels_limit_is_refused_naming_the_limit() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "corner": [0, 0, 0], "body_name": "B"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [100, 0], "p1": [110, 10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.patch", json!({"sketch": "S", "body_name": "P"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Path"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 50], [30, 50]], "ids": ["l1"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let before = s.doc.features.len();
+    let thick = "the thickness must be at most 1000000 mm either way";
+    let shelled = "shell: the thickness must be at most 1000000 mm";
+    let bore = "the wall must be thinner than the radius by more than 0.000001 mm";
+    let mut wrong = Vec::new();
+    for (command, params, want) in [
+        ("surface.thicken", json!({"bodies": ["P"], "thickness": 1000001}), thick),
+        ("surface.thicken", json!({"bodies": ["P"], "thickness": -2e6, "symmetric": true}), thick),
+        ("solid.shell", json!({"faces": [], "body": "B", "thickness": 1000001}), shelled),
+        ("solid.shell", json!({"faces": [[20, 15, 20]], "thickness": 2e6}), shelled),
+        // The diameter 8 makes the radius 4.
+        ("solid.pipe", json!({"path_sketch": "Path", "path": ["l1"], "diameter": 8, "wall": "3.9999995 mm"}), bore),
+        ("solid.pipe", json!({"path_sketch": "Path", "path": ["l1"], "diameter": 8, "wall": "3.99999999 mm"}), bore),
+    ] {
+        match s.execute(command, &params) {
+            Ok(_) => wrong.push(format!("{command} {params}: was accepted")),
+            Err(e) if e.to_string().contains(want) => {}
+            Err(e) => wrong.push(format!("{command} {params}: {e}")),
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    assert_eq!(s.doc.features.len(), before);
+    // A spline path builds a bore this small, and still does.
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Curve"}));
+    run(&mut s, "sketch.spline.fit_point", json!({"points": [[0, 90], [54, 101], [108, 90]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.pipe", json!({"path_sketch": "Curve", "path": ["s1"], "diameter": 8, "wall": "3.9999995 mm"}));
 }
 
 /// A Bounding Solid of listed bodies (no `contents`), as every saved design has it, keeps the box

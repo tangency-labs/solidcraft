@@ -4221,6 +4221,38 @@ fn feature_inserted_at_a_marker_inside_a_timeline_folder_joins_it() {
     assert!(Document::from_json(&doc.to_json()).is_ok(), "the inserted feature must leave a reopenable design");
 }
 
+/// Folder 1 holds feature 10 and folders 2 (20) and 3 (30); folder 4 (40) stands alone, 5 and 6 are
+/// each other's parent and 7's parent is missing.
+#[test]
+fn the_common_timeline_folder_is_the_innermost_that_holds_everything() {
+    let id = ObjectId::numbered;
+    let folder =
+        |n: u64, parent: Option<u64>| TimelineGroup { id: id(n), name: "f".into(), parent: parent.map(id), features: vec![n * 10], joints: vec![] };
+    let groups =
+        [folder(1, None), folder(2, Some(1)), folder(3, Some(1)), folder(4, None), folder(5, Some(6)), folder(6, Some(5)), folder(7, Some(99))];
+    for (features, inner, expected) in [
+        (vec![20], vec![], Some(2)),
+        (vec![20, 30], vec![], Some(1)),
+        (vec![10, 20, 30], vec![], Some(1)),
+        (vec![], vec![2], Some(1)),
+        (vec![], vec![2, 3], Some(1)),
+        (vec![20], vec![2], Some(1)),
+        (vec![20, 40], vec![], None),
+        (vec![20, 99], vec![], None),
+        (vec![20], vec![4], None),
+        (vec![], vec![1], None),
+        (vec![], vec![], None),
+        (vec![50], vec![], None),
+        (vec![20, 50], vec![], None),
+        (vec![70], vec![], Some(7)),
+        (vec![70, 20], vec![], None),
+        (vec![], vec![7], None),
+    ] {
+        let inner: Vec<ObjectId> = inner.into_iter().map(id).collect();
+        assert_eq!(common_timeline_group(&groups, &features, &inner), expected.map(id), "{features:?} {inner:?}");
+    }
+}
+
 /// #9373: a timeline folder that names a feature or joint the design doesn't have, or a feature
 /// a folder already lists, no longer stops the design opening. Those entries are dropped and
 /// everything else is kept. Editing a feature inside a folder used to save such entries.
