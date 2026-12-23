@@ -2309,6 +2309,24 @@ pub fn slide_onto(from: V, to: V) -> V {
     sub(to, from)
 }
 
+/// The two frames a torus about the line through `centre` along `axis` can have where the NURBS
+/// form it is given by starts at the homogeneous point `corner`: its longitude measured from the
+/// corner's direction, the form's seam, and turning about `axis` or against it. `None` for a
+/// corner on the axis or numbers that give no direction.
+#[must_use]
+pub fn torus_frames_from_seam(centre: V, axis: V, corner: [f64; 4]) -> Option<[Frame; 2]> {
+    let [x, y, z, w] = corner;
+    let a = unit(axis)?;
+    let out = sub([x / w, y / w, z / w], centre);
+    let x_axis = unit(sub(out, mul(a, dot(out, a))))?;
+    let y_axis = cross(a, x_axis);
+    Some([y_axis, mul(y_axis, -1.0)].map(|y_axis| Frame {
+        origin: centre,
+        x_axis,
+        y_axis,
+    }))
+}
+
 /// Whether a solid with faces on `surfaces` is a solid of revolution about one line parallel to
 /// `axis`: planes square to it, and cylinders, cones, spheres and tori about a common line along
 /// it. Such a solid slid without turning round an arc about a line along `axis` (its own line
@@ -2824,6 +2842,20 @@ mod tests {
     }
 
     use super::*;
+
+    /// The seam's direction is the corner's, square to the axis, whatever its weight and height.
+    #[test]
+    fn a_torus_frame_starts_at_its_forms_corner() {
+        let [with, against] =
+            torus_frames_from_seam([1.0, 2.0, 3.0], [0.0, 0.0, 2.0], [0.5, 2.5, 2.0, 0.5]).unwrap();
+        // the corner is (1, 5, 4): along y from the centre
+        assert_eq!(with.x_axis, [0.0, 1.0, 0.0]);
+        assert_eq!(with.y_axis, [-1.0, 0.0, 0.0]);
+        assert_eq!(against.x_axis, with.x_axis);
+        assert_eq!(against.y_axis, [1.0, 0.0, 0.0]);
+        // on the axis there is no direction
+        assert!(torus_frames_from_seam([0.0; 3], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0, 1.0]).is_none());
+    }
 
     /// A turn's or a screw's end matrix is a rotation to rounding however far its axis is, and
     /// moves a point where the motion does.
