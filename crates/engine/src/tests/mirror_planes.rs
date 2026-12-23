@@ -120,6 +120,30 @@ fn section_plane_replies_have_no_negative_zero() {
     assert!(signed.is_empty(), "negative zero in a section reply: {signed:?}");
 }
 
+/// A plane the session already holds with a negative zero in its normal (a section saved before
+/// the new planes were cleaned of it) is read with plain zeros in every reply that lists it: the
+/// list of planes, and the state the plane kept as a saved section reports.
+#[test]
+fn a_stored_section_planes_negative_zero_is_not_in_the_replies() {
+    let mut s = Session::default();
+    let stored = Vec3::new(-0.0, 0.0, 1.0);
+    s.section.push(SectionPlane { id: 1, origin: Vec3::new(0.0, 0.0, 5.0), normal: stored });
+    s.section_hidden.push(SectionPlane { id: 2, origin: Vec3::new(0.0, 0.0, 9.0), normal: Vec3::new(0.0, -0.0, 1.0) });
+    let r = run(&mut s, "inspect.section", json!({"plane": "XZ", "at": 3, "add": true}));
+    assert_eq!(r["planes"].as_array().map(Vec::len), Some(3), "the stored planes stay and the new one joins them: {r}");
+    let mut signed = Vec::new();
+    for (k, plane) in r["planes"].as_array().unwrap().iter().enumerate() {
+        for c in plane["normal"].as_array().unwrap() {
+            let x = c.as_f64().unwrap();
+            if x == 0.0 && x.is_sign_negative() {
+                signed.push(format!("planes[{k}].normal: {}", plane["normal"]));
+                break;
+            }
+        }
+    }
+    assert!(signed.is_empty(), "negative zero in a stored plane's reply: {signed:?} of {r}");
+}
+
 /// Refs #6206: mirror both a revolve and its rectangular pattern, rather than substituting
 /// two unrelated extrudes. Each annular cylinder has volume π(4² − 2²) × 4 = 48π.
 #[test]
@@ -886,4 +910,96 @@ fn an_offset_face_naming_its_body_is_mirrored_where_that_body_is_now() {
     let m = solidcraft_kernel::measure(&b).unwrap();
     assert!((m.volume - 41_600.0).abs() < 1e-3, "{}", m.volume);
     assert!((m.bbox.min.x - 18.0).abs() < 1e-6 && (m.bbox.max.x - 122.0).abs() < 1e-6, "{:?}", m.bbox);
+}
+
+/// #32727: a Mirror of a Mirror of a body Pattern whose seed alone is moved between the two
+/// Mirrors must copy where the inner Mirror placed its bodies, not where the seed is now.
+/// Seed box at x = 5..15 (centre 10), body Pattern copy at +20 (x = 25..35, centre 30), inner
+/// Mirror over YZ (centres -10 and -30), Move seed alone by +10 (seed now at centre 20), outer
+/// Mirror of the inner Mirror over YZ: expected outer copies at centres 10 and 30.
+#[test]
+fn a_mirror_of_a_mirror_of_a_body_pattern_ignores_a_later_move_of_the_seed_alone() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [5, 0, 0], "length": 10, "width": 10, "height": 10}));
+    run(&mut s, "solid.pattern.rectangular", json!({"bodies": ["Body1"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 20}));
+    let pat = s.doc.features.last().map(|f| f.name.clone()).unwrap();
+    run(&mut s, "solid.mirror", json!({"features": [pat], "plane": "YZ"}));
+    let inner = s.doc.features.last().map(|f| f.name.clone()).unwrap();
+    run(&mut s, "solid.move", json!({"bodies": ["Body1"], "translate": [10, 0, 0]}));
+    let before = s.model.state().bodies.len();
+    run(&mut s, "solid.mirror", json!({"features": [inner], "plane": "YZ"}));
+    let st = s.model.state();
+    assert_eq!(st.bodies.len(), before + 2);
+    let mut centres: Vec<f64> = st.bodies[before..].iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().centroid.x).collect();
+    centres.sort_by(f64::total_cmp);
+    assert!((centres[0] - 10.0).abs() < 1e-6 && (centres[1] - 30.0).abs() < 1e-6, "expected outer Mirror centres at [10, 30], got {centres:?}");
+}
+
+/// #32727: when a body Pattern's two bodies are moved differently after an inner Mirror AND
+/// the inner Mirror's own copies are moved together by +4 in X (to centres -6 and -26), a
+/// second Mirror over YZ puts its copies at centres +6 and +26, and preview markers for a
+/// Pattern of the inner Mirror land at the moved inner Mirror copies' patterned positions.
+#[test]
+fn a_nested_mirror_and_pattern_markers_track_per_body_moves_after_inner_mirror() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [5, 0, 0], "length": 10, "width": 10, "height": 10}));
+    run(&mut s, "solid.pattern.rectangular", json!({"bodies": ["Body1"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 20}));
+    let pat_copy = s.model.state().bodies.last().map(|b| b.name.clone()).unwrap();
+    let pat = s.doc.features.last().map(|f| f.name.clone()).unwrap();
+    let before_inner = s.model.state().bodies.len();
+    run(&mut s, "solid.mirror", json!({"features": [pat], "plane": "YZ"}));
+    let inner_bodies: Vec<String> = s.model.state().bodies[before_inner..].iter().map(|b| b.name.clone()).collect();
+    let inner = s.doc.features.last().map(|f| f.name.clone()).unwrap();
+    let inner_id = s.doc.features.last().map(|f| f.id).unwrap();
+    // Move the Pattern's two bodies differently, and move the inner Mirror's copies together by +4.
+    run(&mut s, "solid.move", json!({"bodies": ["Body1"], "translate": [10, 0, 0]}));
+    run(&mut s, "solid.move", json!({"bodies": [pat_copy], "translate": [-5, 0, 0]}));
+    run(&mut s, "solid.move", json!({"bodies": inner_bodies, "translate": [4, 0, 0]}));
+    // Preview markers for a Pattern shifting the inner Mirror by +100 in Y: centres at x = -26 and -6.
+    let pattern: solidcraft_doc::PatternKind =
+        serde_json::from_value(serde_json::json!({"type": "rectangular", "dir1": [0, 1, 0], "count1": "2", "spacing1": "100"})).unwrap();
+    let st = s.model.state();
+    let info = solidcraft_doc::pattern_marker_info(&s.doc, &st, 0, &pattern, &[solidcraft_doc::FeatureId(inner_id)], &[], &[]).unwrap();
+    let mut marker_xs: Vec<f64> = info.markers.iter().map(|m| m.positions[0].x).collect();
+    marker_xs.sort_by(f64::total_cmp);
+    assert_eq!(marker_xs.len(), 2, "{marker_xs:?}");
+    assert!((marker_xs[0] + 26.0).abs() < 1e-6 && (marker_xs[1] + 6.0).abs() < 1e-6, "expected markers at [-26, -6], got {marker_xs:?}");
+    // Outer Mirror over YZ places its copies at centres +6 and +26.
+    let before = s.model.state().bodies.len();
+    run(&mut s, "solid.mirror", json!({"features": [inner], "plane": "YZ"}));
+    let st = s.model.state();
+    assert_eq!(st.bodies.len(), before + 2);
+    let mut centres: Vec<f64> = st.bodies[before..].iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().centroid.x).collect();
+    centres.sort_by(f64::total_cmp);
+    assert!((centres[0] - 6.0).abs() < 1e-6 && (centres[1] - 26.0).abs() < 1e-6, "expected outer Mirror centres at [6, 26], got {centres:?}");
+}
+
+/// `nested-mirror-after-seed-move-0.65.0.sc` was saved by SolidCraft 0.65.0 (which includes
+/// #32381) from the design in
+/// [`a_mirror_of_a_mirror_of_a_body_pattern_ignores_a_later_move_of_the_seed_alone`] (#32727),
+/// when the outer Mirror replayed the body Pattern after the seed-only Move of Body1 (+10) and
+/// shifted the outer copy of Body1 to x = 20 (leaving the outer copies at x = 20 and 30). Opened
+/// now, the saved model is shown as it was, the rebuild beside the window says the shifted outer
+/// copy came out differently and keeps it as saved, and Undo gives the new placement at [10, 30].
+#[test]
+fn a_nested_mirror_after_a_seed_move_saved_by_0_65_0_says_it_came_out_differently() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/nested-mirror-after-seed-move-0.65.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let outer_centres = |s: &Session| -> Vec<f64> {
+        let st = s.model.state();
+        assert_eq!(st.bodies.len(), 6, "expected 6 bodies");
+        let mut xs: Vec<f64> = st.bodies[4..].iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().centroid.x).collect();
+        xs.sort_by(f64::total_cmp);
+        xs
+    };
+    let saved = outer_centres(&opened);
+    assert!((saved[0] - 20.0).abs() < 1e-6 && (saved[1] - 30.0).abs() < 1e-6, "shown as 0.65.0 saved it at first: {saved:?}");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said}");
+    let kept = outer_centres(&opened);
+    assert!((kept[0] - saved[0]).abs() < 1e-6 && (kept[1] - saved[1]).abs() < 1e-6, "kept as saved: {kept:?} vs {saved:?}");
+    run(&mut opened, "edit.undo", json!({}));
+    let rebuilt = outer_centres(&opened);
+    assert!((rebuilt[0] - 10.0).abs() < 1e-6 && (rebuilt[1] - 30.0).abs() < 1e-6, "after Undo, outer copies sit at [10, 30]: {rebuilt:?}");
 }
