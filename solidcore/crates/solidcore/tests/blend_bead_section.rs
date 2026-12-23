@@ -45,8 +45,8 @@ use solidcore::primitive::api_primitives::{create_box, create_cylinder};
 use solidcore::query::api_queries::edge_closest_point;
 use solidcore::surface::procedural_blend::bead::{
     equal_legs_for_throat, half_bound, half_rows, half_sagitta_bound, legs_for_throat,
-    other_face_bound, sagitta_bound, section_area_of, throat_of, BeadArc, BeadDefinition, BeadFace,
-    BeadSpan,
+    other_face_bound, sagitta_bound, sagitta_fit_at_throats, section_area_of, throat_of, BeadArc,
+    BeadDefinition, BeadFace, BeadSpan,
 };
 use solidcore::surface::procedural_blend::chamfer::{ChamferDefinition, ChamferSize};
 use solidcore::surface::procedural_blend::convert::exact_to_record;
@@ -1417,6 +1417,37 @@ fn legs_for_throat_of_an_arc_is_equal_legs_for_throat() {
         );
     }
     assert!(legs_for_throat(3.0, FRAC_PI_2, BeadFace::Halves([0.0, f64::NAN])).is_err());
+}
+
+/// The deepest concave arc at a throat `a` is `a sin(alpha / 2)` (#31456): with `t = tan((pi -
+/// alpha) / 4)` the legs for `a` bound the dip `h` by `(a + h) (1 - t^2) / 2`, met at
+/// `a (1 - t^2) / (1 + t^2)`, the cosine of `(pi - alpha) / 2`. It comes out the same from any
+/// deeper sagitta's refusal, and its bead is within its own bound; with two throats the smaller
+/// one's is taken.
+#[test]
+fn the_fit_of_a_concave_arc_at_a_throat_is_its_closed_form() {
+    let bead = |a: f64, alpha: f64, h: f64| {
+        let z = legs_for_throat(a, alpha, BeadFace::Arc(-h)).unwrap();
+        let chamfer = ChamferDefinition::new(ChamferSize::Distances([z; 2]), alpha).unwrap();
+        BeadDefinition::new(chamfer, -h)
+    };
+    for alpha in [FRAC_PI_3, FRAC_PI_2, 2.0 * FRAC_PI_3] {
+        for a in [0.5, 3.0] {
+            let want = a * det::sin(alpha / 2.0);
+            for asked in [1.01 * want, 2.0 * a, 20.0 * a] {
+                let fit = bead(a, alpha, asked).unwrap_err().fit().unwrap().size;
+                let face = BeadFace::Arc(-asked);
+                for throats in [vec![(a, alpha)], vec![(2.0 * a, alpha), (a, alpha)]] {
+                    let h = sagitta_fit_at_throats(face, 0, fit, &throats).unwrap();
+                    assert!(
+                        (h - want).abs() <= 1e-8 * want,
+                        "{alpha} {a} {asked}: {h} against {want}"
+                    );
+                    assert!(bead(a, alpha, h).is_ok(), "{alpha} {a} {asked}: {h}");
+                }
+            }
+        }
+    }
 }
 
 // ---- the weld's bead body (`weld_bead::bead_body`, on the foot blend) ----
@@ -3926,7 +3957,9 @@ fn the_bound_enclosed_over_a_joint_is_below_the_bound_at_every_parameter() {
                     blend.bound_at(&k, t, legs, h).unwrap()
                 })
                 .fold(f64::INFINITY, f64::min);
-            println!("{what}, sagitta {h}: enclosed {enclosed:?}, least of 2001 parameters {least}, {took:?}");
+            println!(
+                "{what}, sagitta {h}: enclosed {enclosed:?}, least of 2001 parameters {least}, {took:?}"
+            );
             if let Ok((lower, _)) = enclosed {
                 // the lower end is below the bound at every parameter; the reference is
                 // `bound_at` in floats at 2001 of them, a few last places off the bound
