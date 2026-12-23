@@ -319,6 +319,39 @@ fn the_sheet_writes_a_frames_tolerance_in_the_drawings_units() {
     assert_ne!(drawn(0.127, "in"), drawn(0.127, "mm"), "not 0.127");
 }
 
+/// A view copied to a sheet brings its feature control frames, as it brings its dimensions, each on
+/// the copy and a frame on a size on the copy's dimension. A datum feature isn't copied: its letter
+/// names one feature on the drawing, and the copied frames still name it.
+#[test]
+fn a_view_copied_to_a_sheet_takes_its_feature_control_frames() {
+    let (mut s, view, top, hole) = fixture();
+    run(&mut s, DATUM_ADD, json!({"view": view, "controls": edge(top), "at": [0, 30]}));
+    let dimension = run(
+        &mut s,
+        "drawing.dimension.add",
+        json!({"view": view, "kind": {"radial": {"edge": {"body": "Box", "index": hole}}}, "text_to_mm": [30, 30]}),
+    )["dimension"]
+        .clone();
+    let frame = |controls: Value, characteristic: &str| json!({"view": view, "controls": controls, "at": [20, 20], "characteristic": characteristic, "tolerance_mm": 0.1, "datums": [{"letters": "A"}]});
+    run(&mut s, FRAME_ADD, frame(edge(top), "parallelism"));
+    run(&mut s, FRAME_ADD, frame(json!({"dimension": dimension}), "position"));
+    let sheet = run(&mut s, "drawing.sheet.add", json!({}))["sheet"].clone();
+    let before = s.drawing("test").unwrap().to_json().unwrap();
+    let copy = run(&mut s, "drawing.view.copy_to_sheet", json!({"view": view, "sheet": sheet}))["view"].clone();
+
+    let d = s.drawing("test").unwrap().clone();
+    let copy = ids::decode(copy.as_str().unwrap()).unwrap();
+    let copied: Vec<_> = d.feature_frames.iter().filter(|f| f.view == copy).collect();
+    assert_eq!(copied.len(), 2, "both frames are on the copy");
+    let size = d.dimensions.iter().find(|x| x.view == copy).unwrap().id;
+    assert_eq!(copied.iter().filter_map(|f| f.controls.dimension()).collect::<Vec<_>>(), [size]);
+    assert_eq!(d.feature_frames.len(), 4, "the originals stay");
+    assert_eq!(d.datum_features.len(), 1, "a datum letter names one feature");
+    assert!(d.gdt_findings().is_empty(), "{:?}", d.gdt_findings());
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), before);
+}
+
 /// The fixture's box and hole, with no drawing: model annotations (RFC 0025) need none.
 fn model_fixture() -> Session {
     let mut s = Session::default();
@@ -710,6 +743,30 @@ fn step_export_with_pmi_writes_datums_and_frames_on_their_faces_and_lists_the_re
     std::fs::remove_dir_all(&dir).unwrap();
     assert!(!plain_text.contains("DATUM"));
     assert!(refused(&mut s, "file.export_step", json!({"path": plain.to_string_lossy(), "pmi": "yes"})).contains("`pmi` must be true or false"));
+}
+
+/// #34415: a STEP export with PMI writes no notes (they are personal documentation, not PMI),
+/// and its reply says how many it left out, one `not_written` line, so a manufacturing
+/// instruction kept as a note is never dropped unseen. Before the fix the reply had no
+/// `not_written` at all: nothing in the export looked at the design's notes.
+#[test]
+fn step_export_with_pmi_lists_the_notes_it_leaves_out() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10}));
+    let dir = std::env::temp_dir().join(format!("solidcraft-pmi-notes-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("Noted.step");
+    // No notes: nothing is left out, as before.
+    let reply = run(&mut s, "file.export_step", json!({"path": path.to_string_lossy(), "pmi": true}));
+    assert!(reply["pmi"].get("not_written").is_none(), "{reply}");
+    run(&mut s, "note.add", json!({"text": "Ream after plating", "anchor": [10, 5, 10]}));
+    let reply = run(&mut s, "file.export_step", json!({"path": path.to_string_lossy(), "pmi": true}));
+    assert_eq!(reply["pmi"]["not_written"], json!(["1 note: notes are not written to STEP"]), "{reply}");
+    assert!(!std::fs::read_to_string(&path).unwrap().contains("Ream after plating"));
+    run(&mut s, "note.add", json!({"text": "Deburr", "anchor": [0, 0, 10], "hidden": true}));
+    let reply = run(&mut s, "file.export_step", json!({"path": path.to_string_lossy(), "pmi": true}));
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(reply["pmi"]["not_written"], json!(["2 notes: notes are not written to STEP"]), "{reply}");
 }
 
 /// RFC 0025 S4: export with PMI, insert the file with `pmi: true`, export again: the datums
@@ -1220,7 +1277,11 @@ fn the_annotations_type_filter_hides_one_kind_by_its_key() {
     // Weld symbols are a kind of the folder too (RFC 0025 §4.6), so their key is taken.
     run(&mut s, "browser.visibility", json!({"tree_folders": ["c0/annotations/welds"], "visible": false}));
     assert!(s.folder_hidden("c0/annotations/welds"));
-    for key in ["c0/annotations/widgets", "c0/annotations/frames/x", "o:4/annotations/frames"] {
+    // and so is one weld's symbol, by its weld's id (W87)
+    run(&mut s, "browser.visibility", json!({"tree_folders": ["c0/annotations/welds/3"], "visible": false}));
+    assert!(s.folder_hidden("c0/annotations/welds/3"));
+    let wrong = ["c0/annotations/widgets", "c0/annotations/frames/x", "o:4/annotations/frames", "c0/annotations/welds/x", "c0/annotations/frames/3"];
+    for key in wrong {
         refused(&mut s, "browser.visibility", json!({"tree_folders": [key], "visible": false}));
     }
 }
@@ -1254,4 +1315,24 @@ fn a_turned_views_frames_and_datums_turn_with_it() {
         run(&mut s, "drawing.view.edit", json!({"view": view, "set": {"rotation": rotation}}));
         assert_eq!(places(&s), want, "{rotation}");
     }
+}
+
+#[test]
+fn a_plane_dimensions_text_reads_in_the_designs_unit_as_the_window_does() {
+    // The same hole in a millimetre and an inch design: its Ø12 mm is `Ø12` in the one and
+    // 12 / 25.4 = `Ø0.4724` in the other, and a tolerance typed as 0.05 in the inch design (1.27 mm)
+    // reads `±0.05`, not `±1.27` beside a diameter in inches.
+    let text = |units: &str| {
+        let mut s = model_fixture();
+        run(&mut s, "document.units", json!({"units": units}));
+        let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+        run(
+            &mut s,
+            "sketch.dimension",
+            json!({"sketch": plane, "entities": [{"edge": [46, 0, 15], "body": "Box"}], "type": "diameter", "text_at": [60, 30], "tolerance": {"plus": 0.05, "minus": 0.05}}),
+        );
+        run(&mut s, "annotation.list", json!({"kind": "dimension"}))["items"][0]["text"].as_str().map(str::to_string)
+    };
+    assert_eq!(text("mm").as_deref(), Some("Ø12 ±0.05"));
+    assert_eq!(text("in").as_deref(), Some("Ø0.4724 ±0.05"));
 }
