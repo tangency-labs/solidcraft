@@ -356,12 +356,10 @@ fn extend_side_world(
                 "the extension moved the source's net",
             ));
         }
-        if !super::knot_fixup_preserves(out.u_knots())
-            || !super::knot_fixup_preserves(out.v_knots())
-        {
+        let Some(made) = super::extension_surface(net, &out) else {
             return Ok(Built::NotExact);
-        }
-        Ok(Built::Surface(BSplineSurface::from_gw_nurb(&out), bound))
+        };
+        Ok(Built::Surface(made, bound))
     };
     // the iso across the side at its middle, from the side (0) to the extension's end (1)
     let from_end = side.at(&dom);

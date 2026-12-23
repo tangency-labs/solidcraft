@@ -37,6 +37,7 @@ mod records;
 #[cfg(test)]
 mod tests;
 mod usd_meshes;
+mod usd_names;
 mod validation;
 
 #[doc(hidden)]
@@ -383,7 +384,10 @@ fn read_bodies(
     // decides when they say nothing, and a `.usd` layer is binary unless it says otherwise.
     let ext = if ext == "usd" { String::from("usdc") } else { ext };
     let (_, decoded) = decode::decode(name, &ext, bytes, &[format.codec()], options.max_bytes)?;
-    let (ir, report, _) = decoded.into_parts();
+    let (mut ir, report, _) = decoded.into_parts();
+    if format == Format::Usd {
+        usd_names::show_display_names(&mut ir);
+    }
     let y_up = format == Format::Usd && decode::says_y_up(&ir);
     // A Rhino object's colour is often its layer's default (black), which is not how Rhino
     // shades it; IGES's, OpenUSD's and Creo's colours are how the part looks. Where OpenUSD gives a
