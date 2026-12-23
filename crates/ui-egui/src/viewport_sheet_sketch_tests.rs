@@ -117,6 +117,39 @@ fn a_views_sketch_is_seen_at_its_views_scale_and_turn() {
     assert!(close([up.x - origin.x, up.y - origin.y], [-20.0 * sin, 20.0 * cos], 0.01), "{origin:?} {up:?}");
 }
 
+/// In a view's sketch the Line tool takes the ends and middles of the edges the view draws, which
+/// links the edge in the line's own step, and Project takes an edge clicked. The plate's front view
+/// draws it 40 wide and 3 high. A sheet's own sketch has no edges, so Project is greyed there.
+#[test]
+fn a_views_sketch_takes_the_edges_its_view_draws() {
+    let linked = |h: &Harness| {
+        let solved = crate::sketch_view::tool_solved(&h.app).expect("a sketch is open");
+        solved.sketch.links.len()
+    };
+    for place in [Place::View("1:1", 0.0), Place::View("1:2", 17.5)] {
+        let mut h = sketching(place);
+        let steps = h.app.session.undo.len();
+        h.run(&json!([
+            {"start": "sketch.line"}, {"move": at([39.0, 2.9])}, {"frames": 2}, {"click": at([39.0, 2.9])},
+            {"click": at([60.0, 40.0])}, {"key": "Escape"}, {"frames": 3}
+        ]))
+        .unwrap();
+        assert_eq!((linked(&h), h.app.session.undo.len()), (1, steps + 1), "{place:?}: linked in the line's own step");
+        let drawn = lines(&h);
+        assert!(drawn.iter().any(|line| close(line[0], [40.0, 3.0], 1e-6) && line[1][1] > 30.0), "{place:?}: from the corner: {drawn:?}");
+
+        h.run(&json!([{"key": "Escape"}, {"start": "sketch.project"}, {"move": at([10.0, 0.0])}, {"frames": 2}])).unwrap();
+        assert!(crate::drawing_workspace::sheet_sketch::snap_edge(&h.app).is_some(), "{place:?}: the edge is lit before the click");
+        h.run(&json!([{"click": at([10.0, 0.0])}, {"key": "Escape"}, {"frames": 3}])).unwrap();
+        assert_eq!(linked(&h), 2, "{place:?}");
+        let bottom = lines(&h).iter().any(|line| line.iter().all(|end| end[1].abs() < 1e-6));
+        assert!(bottom, "{place:?}: the bottom edge is projected: {:?}", lines(&h));
+    }
+    let mut h = sketching(Place::Sheet);
+    let why = h.app.run("sketch.project", json!({"refs": ["origin"]})).unwrap_err();
+    assert!(why.contains("sketch on a view"), "{why}");
+}
+
 /// With a sheet's sketch open, a click and a box drag pick only from it: not the views and marks of
 /// the sheet, and never the model's sketch.
 #[test]

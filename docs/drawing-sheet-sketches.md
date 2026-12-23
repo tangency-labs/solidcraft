@@ -364,7 +364,8 @@ point and the same constraints as in a model sketch, in the same undo step as th
 geometry drawn from them. `vertex:`, `vertex` and `on_edge` name model geometry and
 are refused before a model sketch is read or changed. This includes malformed
 marker objects that also contain an `at` fallback. In a view's sketch, model
-edges come in with [Project](#project-in-a-views-sketch).
+edges come in with [Project](#project-in-a-views-sketch), or by
+[drawing on them](#draw-on-a-views-edges).
 
 Original synthetic tests use a deliberate model/sheet local-id collision,
 independently calculated circle centres/radii and signed arc endpoints,
@@ -731,6 +732,10 @@ A finished sketch is an object of its sheet, like a note.
 `sketch.project` in a view's sketch takes edges that the view draws:
 `{"refs": [{"edge": [x, y, z], "path"?: [...]}]}`, picked as `drawing.dimension.add`
 picks an edge. Each one comes in as a linked curve, where the view sees the edge.
+With the mouse, start **Project** and click an edge; the edge under the pointer lights up.
+The outline of a curved face is not an edge, so it is not taken. A reference can also be
+an edge's name, `"edge/<path>/<index>/<body>"`: the edge's index in its body, and the
+occurrence ids of the path joined by dots.
 
 - The link saves the edge by name. When the model, the view or a drawing's position,
   configuration or exploded view changes, the curve moves with it, in the same undo
@@ -748,3 +753,17 @@ picks an edge. Each one comes in as a linked curve, where the view sees the edge
 - These are refused, with the reason: a reference that is not an edge, an edge the
   view does not draw or sees end on, a section view, a flat pattern view, a view of
   another design file, and a sheet's own sketch.
+
+### Draw on a view's edges
+
+In a view's sketch the drawing tools snap to the edges that the view draws: to an end,
+to the middle of a straight edge, to the centre of a round one, or along the edge. The
+edge lights up under the pointer. After the pointer leaves a round edge, its centre stays
+marked so that it can be reached.
+
+- The click links the edge as Project does, in the same undo step as what is drawn, and
+  the point is held on it. The point follows the edge when the model changes.
+- An edge is linked once, however many points are drawn on it.
+- Hold the key that turns off snapping to draw next to an edge without linking it.
+- A script names the edge where a snap names a curve: `mid:<edge>`, `on:<edge>:x,y`, and
+  `vertex:<edge>:x,y` for the end or centre nearest x,y.

@@ -6623,6 +6623,59 @@ fn view_edge_on_an_exploded_view_reads_where_the_view_draws_it() {
     }
 }
 
+/// A point drawn on an edge the view draws (#19046) links the edge in the command's own undo step and
+/// is held on it: at its end, at its middle or along it, following the edge when the part changes.
+/// The edge is linked once however many points name it, by the same name Project takes. A sheet's own
+/// sketch, a name that is no edge and an edge the model hasn't got are refused, changing nothing.
+#[test]
+fn a_snap_to_a_views_edge_links_it_in_the_same_step() {
+    let (mut s, _, _, sketch) = view_sketch_of_a_box();
+    let sheet = open_one(&s).sheets[0].id;
+    // The box is 80 x 30 in view, at 1:2 about 200, 150: its right edge is at 220 on paper.
+    let hit = crate::drawing_scene::line_at(&mut s, sheet, cad_values::Vec2::new(220.0, 150.0), 0.5).unwrap().unwrap();
+    let solidcraft_kernel::hlr::Source::Edge { edge, .. } = hit.source else { panic!("{hit:?} is an edge") };
+    let name = crate::cmd::view_edge_name(&hit.body.body, edge, &hit.body.path);
+    let steps = s.undo.len();
+    let points = json!([format!("vertex:{name}:79,29"), [120, 40], format!("mid:{name}")]);
+    run(&mut s, "sketch.line", json!({"points": points}));
+    assert_eq!(s.undo.len(), steps + 1, "one undo step");
+    // The links, and the ends of the lines drawn, in order.
+    let drawn = |s: &Session| {
+        let sk = open_one(s).sheet_sketch(sketch).unwrap().sketch.clone();
+        let at = |i: usize| [sk.points[i].pos.x, sk.points[i].pos.y].map(|v| (v * 1000.0).round() / 1000.0);
+        let free = sk.curves.iter().filter(|c| c.link.is_none());
+        (sk.links.len(), free.filter_map(|c| c.kind.ends()).map(|(a, b)| [at(a), at(b)]).collect::<Vec<_>>())
+    };
+    assert_eq!(drawn(&s), (1, vec![[[80.0, 30.0], [120.0, 40.0]], [[120.0, 40.0], [80.0, 15.0]]]));
+    run(&mut s, "sketch.line", json!({"points": [format!("on:{name}:80,10"), [100, 10]]}));
+    assert_eq!(drawn(&s).0, 1, "the edge is linked once");
+    let again = refused(&mut s, "sketch.project", json!({"refs": [name.clone()]}));
+    assert!(again.contains("already projected"), "{again}");
+
+    with_the_model(&mut s, |s| {
+        run(s, "parameters.change", json!({"name": "Len", "expression": "90 mm"}));
+    });
+    let (_, lines) = drawn(&s);
+    assert_eq!([lines[0][0], lines[1][1]], [[90.0, 30.0], [90.0, 15.0]], "the end and the middle follow the edge");
+    assert_eq!(lines[2][0][0], 90.0, "a point along the edge stays on it");
+
+    run(&mut s, "drawing.sketch.edit", json!({"sketch": ids::encode(sketch)}));
+    let doc = s.doc.clone();
+    for (point, why) in [
+        (format!("on:edge//{edge}/Nothing:0,0"), "Nothing"),
+        ("vertex:edge//x/Box".to_string(), "not supported yet"),
+        ("on:edge//x/Box:0,0".to_string(), "unknown curve"),
+    ] {
+        let e = refused(&mut s, "sketch.line", json!({"points": [point, [5, 5]]}));
+        assert!(e.contains(why), "{e}");
+    }
+    assert!(Arc::ptr_eq(&s.doc, &doc), "nothing changed");
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "drawing.sketch.create", json!({"owner": ids::encode(sheet)}));
+    let e = refused(&mut s, "sketch.line", json!({"points": [format!("on:{name}:0,0"), [5, 5]]}));
+    assert!(e.contains("has no view"), "{e}");
+}
+
 /// What a view's sketch can't link to is refused with its reason, changing nothing: an edge the view
 /// sees end on, a reference that isn't an edge, a sheet's own sketch, a view of a design file the
 /// drawing can't read yet, a section view's cut edges, and a flat pattern view, whose lines aren't

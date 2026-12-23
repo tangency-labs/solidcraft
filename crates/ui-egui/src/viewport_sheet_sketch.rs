@@ -57,6 +57,7 @@ fn follow(app: &mut SolveApp, ui: &mut egui::Ui, canvas: &Canvas<'_>, input: &Ca
         || mode.is_some();
     let over = hover.filter(|_| inside && !navigating);
 
+    crate::drawing_workspace::sheet_sketch::follow_edge(app, over);
     let hits =
         over.filter(|_| app.viewport.boxsel.is_none() && !sketch_dragging(app))
             .map(|p| {
@@ -235,6 +236,11 @@ fn right_click(app: &mut SolveApp, p: Pos2, mods: egui::Modifiers) {
 fn draw(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, pointer: Option<Pos2>, mods: egui::Modifiers) {
     let viewport = ui.ctx().viewport_id();
     paint(app, painter, proj);
+    if pointer.is_some()
+        && let Some(solved) = tool_solved(app)
+    {
+        crate::drawing_workspace::sheet_sketch::paint_edge(app, painter, proj, &solved.plane);
+    }
     crate::preview::paint_sketches(app, painter, proj);
     open_sketch_overlay(app, painter, proj);
     if !ui.input(|i| i.pointer.primary_down() || i.pointer.primary_pressed()) {

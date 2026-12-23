@@ -172,12 +172,16 @@ fn snap_form(v: &Value) -> Option<bool> {
     let finite3 = |n: &[f64]| matches!(n, [x, y, z] if x.is_finite() && y.is_finite() && z.is_finite());
     let vertex =
         v.get("vertex").and_then(params::vec3).is_some() || text.and_then(|t| t.strip_prefix("vertex:")).is_some_and(|t| finite3(&numbers(t)));
+    let near = |prefix: &str| {
+        text.and_then(|t| t.strip_prefix(prefix))
+            .and_then(|t| t.rsplit_once(':'))
+            .is_some_and(|(_, xy)| matches!(numbers(xy)[..], [x, y] if x.is_finite() && y.is_finite()))
+    };
+    // A drawing view's edge by name, its end or centre (`view_edge_name`).
+    let vertex = vertex || near("vertex:edge/");
     let edge = v.get("on_edge").and_then(params::vec3).is_some();
     let mid = text.is_some_and(|t| t.starts_with("mid:") || t.starts_with("x:"));
-    let on = text
-        .and_then(|t| t.strip_prefix("on:"))
-        .and_then(|t| t.rsplit_once(':'))
-        .is_some_and(|(_, xy)| matches!(numbers(xy)[..], [x, y] if x.is_finite() && y.is_finite()));
+    let on = near("on:");
     Some(vertex || edge || mid || on)
 }
 

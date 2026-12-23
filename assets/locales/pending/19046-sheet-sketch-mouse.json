@@ -4,6 +4,7 @@
     "sketch_sheet.sizes_in_view": "Sizes are the model’s, drawn at the view’s scale.",
     "sketch_sheet.sizes_on_paper": "Sizes are the printed ones.",
     "sketch_sheet.view_not_drawn": "This sketch’s view isn’t drawn, so the sketch can’t be shown.",
+    "ui.drawing_sheet_sketch_tool.outline": "That line is the outline of a curved face. Pick an edge.",
     "ui.drawing_sheet_sketch_tool.pick": "Click a view to sketch on it, or the sheet beside it. Hold {key} to sketch on the sheet over a view."
   },
   "ar": {
@@ -11,6 +12,7 @@
     "sketch_sheet.sizes_in_view": "المقاسات هي مقاسات النموذج، وتُرسم بمقياس المسقط.",
     "sketch_sheet.sizes_on_paper": "المقاسات كما تُطبع على الورقة.",
     "sketch_sheet.view_not_drawn": "لم يُرسم مسقط هذا الرسم، لذا لا يمكن إظهار الرسم.",
+    "ui.drawing_sheet_sketch_tool.outline": "هذا الخط هو الحد الظاهري لوجه منحنٍ. اختر حافة.",
     "ui.drawing_sheet_sketch_tool.pick": "انقر على مسقط للرسم عليه، أو على الورقة بجانبه. اضغط مع الاستمرار على {key} للرسم على الورقة فوق مسقط."
   },
   "he": {
@@ -18,6 +20,7 @@
     "sketch_sheet.sizes_in_view": "המידות הן של המודל, ומצוירות בקנה המידה של התצוגה.",
     "sketch_sheet.sizes_on_paper": "המידות הן כפי שיודפסו על הגיליון.",
     "sketch_sheet.view_not_drawn": "התצוגה של הסקיצה הזו לא מצוירת, ולכן אי אפשר להציג את הסקיצה.",
+    "ui.drawing_sheet_sketch_tool.outline": "הקו הזה הוא קו המתאר של פאה מעוקלת. יש לבחור מקצוע.",
     "ui.drawing_sheet_sketch_tool.pick": "יש ללחוץ על מבט כדי לשרטט עליו, או על הגיליון לצידו. יש להחזיק {key} כדי לשרטט על הגיליון מעל מבט."
   },
   "ja": {
@@ -25,6 +28,7 @@
     "sketch_sheet.sizes_in_view": "寸法はモデルの大きさで、ビューの尺度で描かれます。",
     "sketch_sheet.sizes_on_paper": "寸法はシートに印刷される大きさです。",
     "sketch_sheet.view_not_drawn": "このスケッチのビューが描画されていないため、スケッチを表示できません。",
+    "ui.drawing_sheet_sketch_tool.outline": "この線は曲面の輪郭です。エッジを選択してください。",
     "ui.drawing_sheet_sketch_tool.pick": "スケッチするビュー、またはその横のシートをクリックします。{key} を押しながらクリックすると、ビューの上でもシートにスケッチします。"
   },
   "vi": {
@@ -32,6 +36,7 @@
     "sketch_sheet.sizes_in_view": "Kích thước là của mô hình, được vẽ theo tỷ lệ của hình chiếu.",
     "sketch_sheet.sizes_on_paper": "Kích thước là kích thước in trên tờ bản vẽ.",
     "sketch_sheet.view_not_drawn": "Hình chiếu của phác thảo này chưa được vẽ nên không thể hiển thị phác thảo.",
+    "ui.drawing_sheet_sketch_tool.outline": "Đường này là đường bao của một mặt cong. Hãy chọn một cạnh.",
     "ui.drawing_sheet_sketch_tool.pick": "Nhấp vào một hình chiếu để phác thảo trên đó, hoặc vào tờ bản vẽ bên cạnh. Giữ {key} để phác thảo trên tờ bản vẽ ở chỗ có hình chiếu."
   },
   "zh": {
@@ -39,6 +44,7 @@
     "sketch_sheet.sizes_in_view": "尺寸为模型的大小，按视图比例绘制。",
     "sketch_sheet.sizes_on_paper": "尺寸为图纸上打印的大小。",
     "sketch_sheet.view_not_drawn": "此草图所在的视图未绘制，因此无法显示草图。",
+    "ui.drawing_sheet_sketch_tool.outline": "该线是曲面的轮廓。请选择一条边。",
     "ui.drawing_sheet_sketch_tool.pick": "单击视图可在其上绘制草图，单击视图旁的图纸则在图纸上绘制。按住 {key} 可在视图处的图纸上绘制。"
   },
   "de": {
@@ -46,6 +52,7 @@
     "sketch_sheet.sizes_in_view": "Maße sind die des Modells, gezeichnet im Maßstab der Ansicht.",
     "sketch_sheet.sizes_on_paper": "Maße gelten so, wie sie gedruckt werden.",
     "sketch_sheet.view_not_drawn": "Die Ansicht dieser Skizze ist nicht gezeichnet, daher kann die Skizze nicht angezeigt werden.",
+    "ui.drawing_sheet_sketch_tool.outline": "Diese Linie ist der Umriss einer gekrümmten Fläche. Wählen Sie eine Kante.",
     "ui.drawing_sheet_sketch_tool.pick": "Klicken Sie auf eine Ansicht, um darauf zu skizzieren, oder auf das Blatt daneben. Halten Sie {key} gedrückt, um über einer Ansicht auf dem Blatt zu skizzieren."
   },
   "ko": {
@@ -53,6 +60,7 @@
     "sketch_sheet.sizes_in_view": "치수는 모델의 크기이며 뷰의 축척으로 그려집니다.",
     "sketch_sheet.sizes_on_paper": "치수는 시트에 인쇄되는 크기입니다.",
     "sketch_sheet.view_not_drawn": "이 스케치의 뷰가 그려지지 않아 스케치를 표시할 수 없습니다.",
+    "ui.drawing_sheet_sketch_tool.outline": "이 선은 곡면의 윤곽선입니다. 모서리를 선택하세요.",
     "ui.drawing_sheet_sketch_tool.pick": "스케치할 뷰 또는 그 옆의 시트를 클릭하세요. 뷰 위에서도 시트에 스케치하려면 {key} 키를 누른 채 클릭하세요."
   }
 }

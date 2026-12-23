@@ -17,7 +17,7 @@ use solidcraft_engine::kernel::Continuity;
 
 use crate::SolveApp;
 use crate::selection::nearest_glyph;
-use crate::sketch_view::{InHand, tool_sketch, tool_solved};
+use crate::sketch_view::{InHand, on_sheet, tool_sketch, tool_solved};
 use crate::tool_modifiers::{Audit, Binding, Match, ModAction, ModifierCombo, Scope, ToolModifiers, Trigger};
 use crate::tools::{Kind, Tool};
 use crate::viewport::{Hit, Proj, pick_for_tool as pick, sketch_point_at};
@@ -1002,6 +1002,14 @@ pub fn refine_snap(
             locked = Some((m, "Mid", Some(format!("mid:{id}")), vec![SnapTarget::Curve(id)], None));
         }
     }
+    // In a sketch on a drawing's view, the end, centre or middle of an edge the view draws (#19046).
+    let view_edge = if on_sheet(app) { crate::drawing_workspace::sheet_sketch::snap_edge(app) } else { None };
+    if locked.is_none()
+        && let Some(edge) = view_edge
+        && let Some((at, label, snap)) = crate::drawing_workspace::sheet_sketch::snap_place(edge, lp, tol, mid_tol, mid_only)
+    {
+        locked = Some((at, label, Some(snap), vec![SnapTarget::Point(at)], None));
+    }
     // A shown point-cloud sample under the cursor (#14352), when the Sketch Palette asks for it:
     // the point goes where the sample projects straight onto the sketch plane, not where the
     // cursor's ray meets the plane. The model's vertices and the sketch's own crossings and
@@ -1146,19 +1154,23 @@ pub fn refine_snap(
         }
     };
 
-    let mut best_on: Option<(f64, usize, String, Vec2)> = None;
+    // The nearest curve: one of the sketch's own, or of the view's edge under the pointer, which is
+    // named by its edge.
+    let mut best_on: Option<(f64, &solidcraft_engine::sketch::Sketch, usize, String, Vec2)> = None;
     if !mid_only {
-        for (i, c) in sk.curves.iter().enumerate() {
-            let (d, q) = match sk.shape(i) {
-                Some(sh) => (sh.dist(lp), sh.project(lp)),
-                None if c.kind.is_freeform() => {
-                    let Some(q) = nearest_on_polyline(&sk.polyline(i), lp) else { continue };
-                    (q.dist(lp), q)
+        for (sk, edge) in std::iter::once((sk, None)).chain(view_edge.map(|(name, lines)| (lines, Some(name)))) {
+            for (i, c) in sk.curves.iter().enumerate() {
+                let (d, q) = match sk.shape(i) {
+                    Some(sh) => (sh.dist(lp), sh.project(lp)),
+                    None if c.kind.is_freeform() => {
+                        let Some(q) = nearest_on_polyline(&sk.polyline(i), lp) else { continue };
+                        (q.dist(lp), q)
+                    }
+                    None => continue,
+                };
+                if d < tol * 0.8 && best_on.as_ref().is_none_or(|x| d < x.0) {
+                    best_on = Some((d, sk, i, edge.unwrap_or(&c.id).to_string(), q));
                 }
-                None => continue,
-            };
-            if d < tol * 0.8 && best_on.as_ref().is_none_or(|x| d < x.0) {
-                best_on = Some((d, i, c.id.clone(), q));
             }
         }
     }
@@ -1203,9 +1215,9 @@ pub fn refine_snap(
         .min_by(|a, b| a.0.dist(lp).total_cmp(&b.0.dist(lp)))
     };
 
-    if let Some((_, ci, cid, q_on)) = best_on {
+    if let Some((_, on, ci, cid, q_on)) = best_on {
         if let Some((axis_label, origin, dir)) = axis_from_prev
-            && let Some(q) = solidcraft_engine::sketch::intersect_curve_with_line(sk, ci, origin, dir, lp, tol * 1.4)
+            && let Some(q) = solidcraft_engine::sketch::intersect_curve_with_line(on, ci, origin, dir, lp, tol * 1.4)
         {
             let mut state = SnapState::new(q);
             state.push_label(axis_label);
@@ -1216,7 +1228,7 @@ pub fn refine_snap(
         }
         if let (Some(mut inf), Some((origin, dir))) = (dir_inf.clone(), dir_line)
             && inf.curve != cid
-            && let Some(q) = solidcraft_engine::sketch::intersect_curve_with_line(sk, ci, origin, dir, lp, tol * 1.4)
+            && let Some(q) = solidcraft_engine::sketch::intersect_curve_with_line(on, ci, origin, dir, lp, tol * 1.4)
         {
             inf.at = q;
             inf.guide.1 = q;
@@ -1231,7 +1243,7 @@ pub fn refine_snap(
         }
         if let (Some(mut ext), Some((origin, dir))) = (ext_cand.clone(), ext_line)
             && ext.curve != cid
-            && let Some(q) = solidcraft_engine::sketch::intersect_curve_with_line(sk, ci, origin, dir, lp, tol * 1.4)
+            && let Some(q) = solidcraft_engine::sketch::intersect_curve_with_line(on, ci, origin, dir, lp, tol * 1.4)
             && (q - origin).dot(dir) > 1e-6
         {
             ext.at = q;
@@ -1247,10 +1259,10 @@ pub fn refine_snap(
         }
         let align_hit = [
             level.as_ref().and_then(|l| {
-                solidcraft_engine::sketch::intersect_curve_with_line(sk, ci, l.at, Vec2::X, lp, tol * 1.4).map(|q| (q.dist(lp), q, l.clone(), "H"))
+                solidcraft_engine::sketch::intersect_curve_with_line(on, ci, l.at, Vec2::X, lp, tol * 1.4).map(|q| (q.dist(lp), q, l.clone(), "H"))
             }),
             plumb.as_ref().and_then(|pl| {
-                solidcraft_engine::sketch::intersect_curve_with_line(sk, ci, pl.at, Vec2::Y, lp, tol * 1.4).map(|q| (q.dist(lp), q, pl.clone(), "V"))
+                solidcraft_engine::sketch::intersect_curve_with_line(on, ci, pl.at, Vec2::Y, lp, tol * 1.4).map(|q| (q.dist(lp), q, pl.clone(), "V"))
             }),
         ]
         .into_iter()
@@ -1789,7 +1801,15 @@ fn project_click(app: &mut SolveApp, proj: &Proj, pos: Pos2, hits: &[Hit]) {
         Hit::Vertex { .. } | Hit::Edge { .. } | Hit::Face { .. } | Hit::SketchCurve { .. } | Hit::SketchPoint { .. } => model_ref(app, h),
         _ => None,
     });
-    let refs = if let Some(r) = picked {
+    let refs = if on_sheet(app) {
+        match crate::drawing_workspace::sheet_sketch::project_ref(app, pos) {
+            Ok(edge) => vec![edge],
+            Err(why) => {
+                app.set_status(why, true);
+                return;
+            }
+        }
+    } else if let Some(r) = picked {
         vec![r]
     } else if let Some(rim) = hole_under_cursor(app, proj, pos) {
         rim
@@ -1840,7 +1860,8 @@ pub(crate) fn start_repair(app: &mut SolveApp, link: &str) {
 /// occurrence references and link-preserving deletes. Shared by dialog preview, deferred
 /// requests and immediate commands; an explicit caller's choice is kept.
 pub(crate) fn projection_policy(app: &SolveApp, command: &str, params: &mut Value) {
-    if matches!(command, "sketch.project" | "sketch.intersect" | "sketch.include_3d") {
+    // A drawing's sketch projects the edges its view draws, each named with its own path.
+    if matches!(command, "sketch.project" | "sketch.intersect" | "sketch.include_3d") && !app.session.sheet_sketching() {
         if let Some(object) = params.as_object_mut() {
             object.entry("strict_occurrence_references").or_insert(json!(true));
         }

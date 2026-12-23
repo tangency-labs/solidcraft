@@ -535,10 +535,14 @@ pub(crate) fn parts_list_under(app: &SolveApp) -> Option<u64> {
 /// page's hover uses: the view it is in and the body that drew it. Returns `None` over empty
 /// canvas or before the sheet has been drawn.
 pub(crate) fn line_under(app: &mut SolveApp, at: Pos2) -> Option<(u64, solidcraft_engine::drawing_view::Shown)> {
-    let (sheet, on_screen) = app.drawing_workspace.page.drawn_at?;
-    let point = on_screen.paper(at);
-    let band = HOVER_BAND / on_screen.scale;
+    let (sheet, on_screen) = page_shown(app)?;
+    let (point, band) = on_screen.pick_at(at);
     drawing_scene::line_at(&mut app.session, sheet, point, band).ok().flatten().map(|hit| (hit.view, hit.body))
+}
+
+/// The sheet shown and where it lies on screen, as the page last drew it.
+pub(crate) fn page_shown(app: &SolveApp) -> Option<(u64, OnScreen)> {
+    app.drawing_workspace.page.drawn_at
 }
 
 /// The sheet shown and the point on its paper under screen point `at`, as the page last drew it.
@@ -639,6 +643,12 @@ impl OnScreen {
         let x = f64::from(self.centre.x) + (p.x - self.target.x) * self.scale;
         let y = f64::from(self.centre.y) - (p.y - self.target.y) * self.scale;
         pos2(x as f32, y as f32)
+    }
+
+    /// The point on paper under screen point `at`, and how far from it a pick reaches, in
+    /// millimetres.
+    pub(crate) fn pick_at(self, at: Pos2) -> (Vec2, f64) {
+        (self.paper(at), HOVER_BAND / self.scale)
     }
 
     fn paper(self, p: Pos2) -> Vec2 {

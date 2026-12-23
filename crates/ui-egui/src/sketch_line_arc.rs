@@ -116,11 +116,13 @@ pub(crate) fn chain_point(sketch: &Sketch, id: &str, picked: Vec2) -> Option<Vec
     if let Some(point) = sketch.resolve_point(id).and_then(|p| sketch.point(p)) {
         return Some(point);
     }
+    // An edge a drawing's view draws is linked by the drawing command, so no curve has its name yet.
+    let is_there = |curve: &str| curve.starts_with(solidcraft_engine::cmd::VIEW_EDGE) || sketch.curve_index(curve).is_some();
     let exists = if let Some(curve) = id.strip_prefix("mid:") {
-        sketch.curve_index(curve).is_some()
+        is_there(curve)
     } else if let Some(snap) = id.strip_prefix("on:") {
         let (curve, _) = snap.rsplit_once(':')?;
-        sketch.curve_index(curve).is_some()
+        is_there(curve)
     } else if let Some(snap) = id.strip_prefix("x:") {
         let (curves, _) = snap.rsplit_once(':')?;
         let (a, b) = curves.split_once('+')?;

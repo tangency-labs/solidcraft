@@ -4459,6 +4459,7 @@ impl SolveApp {
         }
         if id == "sketch.project"
             && self.preferences.project_options_dialog
+            && !self.session.sheet_sketching()
             && let Some(mut d) = dialogs::Dialog::for_command(self, id)
         {
             if let Some(sketch) = finished_sketch {
@@ -4515,6 +4516,7 @@ impl SolveApp {
                 return;
             }
             if id == "sketch.project"
+                && !self.session.sheet_sketching()
                 && let Some(refs) = tools::projection_preselection(&self.session.selection)
             {
                 if self.run(id, json!({"refs":refs})).is_ok() {

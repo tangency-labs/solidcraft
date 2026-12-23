@@ -67,6 +67,8 @@ pub struct State {
     export_last: Option<export::ExportForm>,
     dimension: Option<dimension::Draft>,
     edge_hover: Option<edge_pick::Hover>,
+    /// The view's edge a tool can use in the view's open sketch (#19046).
+    sketch_edge: Option<sheet_sketch::Edge>,
     dimension_edit: Option<panels::DimensionEdit>,
     balloon: Option<balloon::Draft>,
     balloon_edit: Option<balloon::Edit>,
@@ -153,6 +155,7 @@ pub fn enter(app: &mut SolveApp, drawing: bool) -> Result<(), String> {
         app.drawing_workspace.breaks = None;
         app.drawing_workspace.dimension = None;
         app.drawing_workspace.edge_hover = None;
+        app.drawing_workspace.sketch_edge = None;
         app.drawing_workspace.dimension_edit = None;
         app.drawing_workspace.centre_line = None;
         app.drawing_workspace.balloon = None;
@@ -573,6 +576,7 @@ pub fn close_panel(app: &mut SolveApp) -> bool {
     app.drawing_workspace.export = None;
     app.drawing_workspace.dimension = None;
     app.drawing_workspace.edge_hover = None;
+    app.drawing_workspace.sketch_edge = None;
     app.drawing_workspace.dimension_edit = None;
     app.drawing_workspace.centre_line = None;
     app.drawing_workspace.balloon = None;

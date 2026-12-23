@@ -459,6 +459,7 @@ pub(crate) use sketch::created as sketch_created;
 pub(crate) use sketch::custom_plane_form;
 pub(crate) use sketch::is_snap;
 pub(crate) use sketch::point_arg_form;
+pub use sketch_project::{VIEW_EDGE, snap_points_of, view_edge_name};
 mod canvas_sketch;
 mod canvas_svg;
 mod sketch_3d;

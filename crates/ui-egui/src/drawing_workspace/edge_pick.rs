@@ -142,6 +142,11 @@ impl Picked {
         json!({"body": self.body, "index": self.index(), "path": self.path})
     }
 
+    /// The edge by the name a view's sketch gives it in a snap or a reference.
+    pub(super) fn name(&self) -> String {
+        solidcraft_engine::cmd::view_edge_name(&self.body, self.index(), &self.path)
+    }
+
     pub(super) fn centre(&self) -> Value {
         self.centre_of(self.index())
     }
