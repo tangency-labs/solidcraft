@@ -7,7 +7,7 @@
 //! the innermost loop containing it, so a circle inside a rectangle gives two profiles: the
 //! rectangle with a hole, and the disc.
 
-use cad_geom::curve_crossings::{control_box, curve_crossings, joined_smoothly, runs_within};
+use cad_geom::curve_crossings::{chords_stand_for, control_box, curve_crossings, joined_smoothly, runs_within};
 use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use std::collections::HashSet;
@@ -347,9 +347,9 @@ fn restore_exact(segs: Vec<Seg2>, tags: &[Option<(Piece, bool)>], exact: &std::c
         // ending on a curve within the join tolerance, or a chord of the polyline): where the
         // search finds none near the junction, the junction itself is the crossing, moved onto
         // the exact curve.
-        let crossing = refine_crossing(ra, rb, p0).filter(|(p, ..)| p.dist(p0) < 1e-2).or_else(|| project_junction(ra, rb, p0));
+        let crossing = refine_crossing(ra, rb, p0).filter(|(p, ..)| p.dist(p0) < CROSSING_REACH).or_else(|| project_junction(ra, rb, p0));
         match crossing {
-            Some((p, ta, tb)) if p.dist(p0) < 1e-2 => {
+            Some((p, ta, tb)) if p.dist(p0) < CROSSING_REACH => {
                 if let Some(x) = runs.get_mut(a) {
                     x.set_end(p, ta);
                 }
@@ -1266,7 +1266,10 @@ pub fn text_counters(sk: &Sketch, profiles: &[Profile]) -> Vec<bool> {
     let polys: Vec<Ring<Vec2>> = text_indices.iter().filter_map(|&i| profiles.get(i).map(|p| p.region.outer.polyline(1e-3))).collect();
     let boxes: Vec<solidcraft_geom::Aabb2> = polys.iter().map(|pl| pl.bounds()).collect();
     let areas: Vec<f64> = text_indices.iter().filter_map(|&i| profiles.get(i).map(|p| p.region.outer.signed_area().abs())).collect();
-    let probes: Vec<Option<Vec2>> = text_indices.iter().map(|&i| profiles.get(i).and_then(|p| p.region.outer.segs.first()).map(Seg2::mid)).collect();
+    // A point inside each region, not on its boundary: letters that overlap leave regions sharing
+    // sides, and whether a point of a shared side lies inside the neighbour is left to round-off,
+    // which took the overlap of two letters for a counter and left it out.
+    let probes: Vec<Option<Vec2>> = text_indices.iter().map(|&i| profiles.get(i).map(|p| p.region.interior_point())).collect();
     if areas.iter().any(|a| !a.is_finite()) {
         for (i, &orig_i) in text_indices.iter().enumerate() {
             let Some(probe) = probes.get(i).copied().flatten() else { continue };
@@ -2138,22 +2141,26 @@ type SegKey = (usize, usize);
 /// A segment of a search with its key, its box, and whether it is free-form.
 type BoxedSeg = (SegKey, Seg2, Aabb2, bool);
 
+/// How far from the chords' junction the curves' crossing is looked for ([`restore_exact`]).
+const CROSSING_REACH: f64 = 1e-2;
+
 /// Where the free-form segments of a search cross each other and its lines, on the curves
-/// themselves. Their chords stray from them by up to [`SAMPLE_TOL`]: outlines nearer than that to
-/// each other (the joined letters of a cursive word, along the baseline) have chords that cross
-/// where the outlines do not and miss where they do, and a region traced from those keeps chords
-/// in its boundary, which neither the region beside it nor the kernel can match (#31446).
+/// themselves, for the segments whose chords get that wrong. Their chords stray from them by up to
+/// [`SAMPLE_TOL`]: outlines nearer than that to each other (the joined letters of a cursive word,
+/// along the baseline) have chords that cross where the outlines do not and miss where they do,
+/// and a region traced from those keeps chords in its boundary, which neither the region beside it
+/// nor the kernel can match (#31446). Where the chords' crossings stand for the curves'
+/// ([`chords_stand_for`]) the chords are left as they are: a saved pick lists a free-form curve
+/// once for each chord along its region, so one more sample would lose the pick.
 struct ExactCrossings {
-    /// The segments looked at, and whether each is free-form.
-    known: std::collections::HashMap<SegKey, bool>,
-    /// The crossings of the pairs whose boxes meet, the lesser key first; `None` where the search
-    /// on the curves does not settle them (a touch, a shared stretch).
-    at: std::collections::HashMap<(SegKey, SegKey), Option<Vec<Vec2>>>,
+    /// The crossings of each pair taken from the curves, the lesser key first.
+    at: std::collections::HashMap<(SegKey, SegKey), Vec<Vec2>>,
 }
 
 impl ExactCrossings {
-    /// The crossings between the free-form segments `exact` (by curve) and between them and `lines`.
-    fn new(exact: &std::collections::HashMap<usize, Vec<Seg2>>, lines: &[(usize, Seg2)], tol: f64) -> ExactCrossings {
+    /// The crossings between the free-form segments `exact` (by curve) and between them and
+    /// `lines`, where their chords through the curve ends `ends` miss or misplace them.
+    fn new(exact: &std::collections::HashMap<usize, Vec<Seg2>>, lines: &[(usize, Seg2)], ends: &[Vec2], tol: f64) -> ExactCrossings {
         let mut segs: Vec<BoxedSeg> = Vec::new();
         let free = exact.iter().flat_map(|(ci, ex)| ex.iter().enumerate().map(|(k, seg)| ((*ci, k), *seg, true)));
         for (key, seg, free_form) in free.chain(lines.iter().map(|(ci, seg)| ((*ci, 0), *seg, false))) {
@@ -2166,7 +2173,9 @@ impl ExactCrossings {
         // Two lines cross where their chords do, so a line is compared with the free-form segments
         // alone: a drawing of lines looks at no pair, however many they are.
         let free_form: Vec<_> = segs.iter().filter(|s| s.3).collect();
-        let mut at = std::collections::HashMap::new();
+        let mut chords = std::collections::HashMap::<SegKey, Vec<Vec2>>::new();
+        let mut settled = Vec::new();
+        let mut looked_at = 0;
         for (i, (ka, a, ba, fa)) in segs.iter().enumerate() {
             let later: Box<dyn Iterator<Item = &BoxedSeg>> = if *fa {
                 Box::new(segs.iter().skip(i + 1))
@@ -2174,33 +2183,84 @@ impl ExactCrossings {
                 let before = free_form.partition_point(|s| s.2.min.x.total_cmp(&ba.min.x).then(s.0.cmp(ka)).is_le());
                 Box::new(free_form.iter().skip(before).copied())
             };
-            for (kb, b, bb, _) in later.take_while(|s| s.2.min.x <= ba.max.x) {
+            for (kb, b, bb, fb) in later.take_while(|s| s.2.min.x <= ba.max.x) {
                 if ka.0 == kb.0 || !ba.meets(bb) {
                     continue;
                 }
-                if at.len() >= EXACT_PAIRS {
-                    return ExactCrossings { known: std::collections::HashMap::new(), at: std::collections::HashMap::new() };
+                looked_at += 1;
+                if looked_at > EXACT_PAIRS {
+                    return ExactCrossings { at: std::collections::HashMap::new() };
                 }
-                let found = if joined_smoothly(a, b, tol, TANGENT_ANGLE_TOL) { None } else { curve_crossings(a, b, tol) };
-                at.insert((*ka.min(kb), *ka.max(kb)), found);
+                if joined_smoothly(a, b, tol, TANGENT_ANGLE_TOL) {
+                    continue;
+                }
+                let Some(found) = curve_crossings(a, b, tol) else { continue };
+                for (key, seg, free_form) in [(ka, a, fa), (kb, b, fb)] {
+                    chords.entry(*key).or_insert_with(|| if *free_form { polyline_through(seg, ends, tol) } else { vec![seg.start(), seg.end()] });
+                }
+                let (Some(p), Some(q)) = (chords.get(ka), chords.get(kb)) else { continue };
+                // What happens at a segment's own end is the ends' business, not a crossing.
+                let inner = |x: &Vec2| [a.start(), a.end(), b.start(), b.end()].iter().all(|e| e.dist(*x) > tol);
+                let crossed: Vec<Vec2> = chord_crossings(p, q, tol).into_iter().filter(inner).collect();
+                let on_curves: Vec<Vec2> = found.iter().copied().filter(inner).collect();
+                settled.push(((*ka, *fa), (*kb, *fb), found, on_curves, crossed));
             }
         }
-        ExactCrossings { known: segs.iter().map(|s| (s.0, s.3)).collect(), at }
+        let mut all: Vec<Vec2> = settled.iter().flat_map(|s| s.3.iter().copied()).collect();
+        all.sort_by(|a, b| a.x.total_cmp(&b.x).then(a.y.total_cmp(&b.y)));
+        // A segment with one crossing the chords get wrong takes every crossing from the curves:
+        // the samples at them change its chords.
+        let missed: HashSet<SegKey> = settled
+            .iter()
+            .filter(|(.., on_curves, crossed)| !chords_stand_for(on_curves, crossed, &all, CROSSING_REACH, tol))
+            .flat_map(|(a, b, ..)| [a, b].into_iter().filter(|s| s.1).map(|s| s.0))
+            .collect();
+        let at = settled
+            .into_iter()
+            .filter(|(a, b, ..)| missed.contains(&a.0) || missed.contains(&b.0))
+            .map(|(a, b, found, ..)| ((a.0.min(b.0), a.0.max(b.0)), found))
+            .collect();
+        ExactCrossings { at }
     }
 
     /// Every crossing of `a` and `b`, or `None` where the chords' crossings are all there is.
     fn between(&self, a: SegKey, b: SegKey) -> Option<&[Vec2]> {
-        let free_form = *self.known.get(&a)? | *self.known.get(&b)?;
-        if a.0 == b.0 || !free_form {
-            return None;
-        }
-        // A pair whose boxes are apart has no crossing.
-        self.at.get(&(a.min(b), a.max(b))).map_or(Some(&[]), |found| found.as_deref())
+        self.at.get(&(a.min(b), a.max(b))).map(Vec::as_slice)
     }
 
     fn points(&self) -> impl Iterator<Item = Vec2> + '_ {
-        self.at.values().flatten().flatten().copied()
+        self.at.values().flatten().copied()
     }
+}
+
+/// Where the chords of the polyline `p` meet those of `q`, each point once.
+fn chord_crossings(p: &[Vec2], q: &[Vec2], tol: f64) -> Vec<Vec2> {
+    let boxed = |line: &[Vec2]| -> Vec<(Shape, Aabb2)> {
+        line.windows(2)
+            .filter_map(|w| match *w {
+                [a, b] => Some((Shape::Line { a, b }, [a, b].into_iter().collect::<Aabb2>().inflated(tol))),
+                _ => None,
+            })
+            .collect()
+    };
+    let mut other = boxed(q);
+    other.sort_by(|a, b| a.1.min.x.total_cmp(&b.1.min.x));
+    let widest = other.iter().map(|(_, b)| b.max.x - b.min.x).fold(0.0, f64::max);
+    let mut found: Vec<Vec2> = Vec::new();
+    for (x, bx) in boxed(p) {
+        let from = other.partition_point(|(_, b)| b.min.x < bx.min.x - widest);
+        for (y, by) in other.iter().skip(from).take_while(|(_, b)| b.min.x <= bx.max.x) {
+            if !bx.meets(by) {
+                continue;
+            }
+            for at in intersections_within(&x, y, tol) {
+                if found.iter().all(|f| f.dist(at) > tol * 100.0) {
+                    found.push(at);
+                }
+            }
+        }
+    }
+    found
 }
 
 fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
@@ -2243,12 +2303,10 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
         })
         .filter_map(|(ci, a, b)| Some((ci, Seg2::Line { a: sk.point(a)?, b: sk.point(b)? })))
         .collect();
-    let crossed = ExactCrossings::new(&exact, &lines, tol);
-    let crossing_points: Vec<Vec2> = crossed.points().collect();
     let mut whole_graph_complete = true;
     let mut expected = std::collections::HashMap::<usize, Vec<usize>>::new();
-    // End points of the profile curves and their crossings, by x: free-form polylines pass
-    // through those lying on them ([`polyline_through`]).
+    // End points of the profile curves, by x: free-form polylines pass through those lying on
+    // them ([`polyline_through`]), and through the crossings their chords get wrong.
     let mut curve_ends: Vec<Vec2> = curves
         .iter()
         .filter_map(|ci| sk.curves.get(*ci))
@@ -2256,10 +2314,14 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
         .filter_map(|c| c.kind.ends())
         .flat_map(|(a, b)| [sk.point(a), sk.point(b)])
         .flatten()
-        .chain(crossing_points.iter().copied())
         .filter(|p| p.is_finite())
         .collect();
-    curve_ends.sort_by(|a, b| a.x.total_cmp(&b.x).then(a.y.total_cmp(&b.y)));
+    curve_ends.sort_by(|a, b| a.x.total_cmp(&b.x));
+    let crossed = ExactCrossings::new(&exact, &lines, &curve_ends, tol);
+    let mut crossing_points: Vec<Vec2> = crossed.points().collect();
+    crossing_points.sort_by(|a, b| a.x.total_cmp(&b.x).then(a.y.total_cmp(&b.y)));
+    curve_ends.extend(&crossing_points);
+    curve_ends.sort_by(|a, b| a.x.total_cmp(&b.x));
     for &ci in curves {
         let Some(c) = sk.curves.get(ci) else { continue };
         if c.construction || c.centerline || c.infinite {

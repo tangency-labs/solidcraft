@@ -12117,3 +12117,84 @@ fn near_parallel_outlines_extrude_as_drawn() {
         }
     }
 }
+
+/// Two closed splines that cross at four points, their regions picked by number and extruded:
+/// 0.69.0 saved `two-splines-picked-by-number-0.69.0.sc` from the commands below. A saved pick
+/// lists a free-form curve once for each chord along its region, so curves that cross plainly
+/// must keep the chords they had, or the pick is lost (#31446).
+#[test]
+fn a_pick_of_crossing_splines_saved_by_0_69_0_opens_as_saved() {
+    // The union of the two splines' areas by Green's theorem on their cubic pieces (periodic
+    // chord-length interpolation, Gauss quadrature, exact for cubics), each cut where it crosses
+    // the other: 326.683506763 mm², times 3.
+    let volume = 980.050520288;
+    let first = json!([[13.1536, -2.8236], [1.9156, 7.7018], [-9.2238, -2.8236], [1.9156, -10.1079], [13.1536, -2.8236]]);
+    let second = json!([
+        [11.8201, -1.3388],
+        [12.0211, 6.9435],
+        [2.9678, 6.2237],
+        [-0.1602, 1.6075],
+        [-5.3738, -6.7357],
+        [3.4518, -7.3419],
+        [10.9734, -7.1379],
+        [11.8201, -1.3388]
+    ]);
+    let mut fresh = new_sketch();
+    for points in [first, second] {
+        run(&mut fresh, "sketch.spline.fit_point", json!({"points": points, "periodic": true}));
+    }
+    run(&mut fresh, "sketch.finish", json!({}));
+    run(&mut fresh, "solid.extrude", json!({"profiles": [0, 1, 2, 3, 4], "distance": 3, "operation": "new"}));
+
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/two-splines-picked-by-number-0.69.0.sc");
+    let mut opened = Session::default();
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.is_empty(), "{said}");
+    // The same pick, with each curve as many times as then.
+    let loops = |s: &Session| serde_json::from_str::<Value>(&s.doc.to_json()).unwrap()["features"][1]["profiles"]["loops"].clone();
+    assert_eq!(loops(&opened).as_array().map(Vec::len), Some(5));
+    assert_eq!(loops(&fresh), loops(&opened));
+    for s in [&opened, &fresh] {
+        let bodies = &s.model.state().bodies;
+        assert_eq!(bodies.len(), 1);
+        let got = solidcraft_kernel::measure(&bodies[0].body).unwrap().volume;
+        assert!((got - volume).abs() < 1e-6, "{got}, not {volume}");
+    }
+}
+
+/// The letters "vS" overlapping: their outlines are lines and parabolas, and extruded with
+/// nothing picked they are one body of the outlines' joint area times 3. Whether a region was a
+/// letter's counter was asked at a point on a side it shares with its neighbours, so round-off
+/// took the overlap of the letters, or a piece next to it, for a counter and left it out. 0.69.0
+/// saved `text-overlapping-letters-0.69.0.sc` so, without a piece of 0.003 mm².
+#[test]
+fn overlapping_letters_keep_the_regions_they_share() {
+    // By Green's theorem on the outlines (Gauss quadrature, exact for lines and parabolas), each
+    // cut where it crosses the other: v 1.693941059 mm², plus S 2.893132572 mm², less their
+    // overlap 0.158566308 mm², is 4.428507323 mm²; times 3.
+    let volume = 13.285521968;
+    let saved_volume = 13.275973182282232;
+    let measured = |s: &Session| {
+        let bodies = &s.model.state().bodies;
+        assert_eq!(bodies.len(), 1);
+        solidcraft_kernel::measure(&bodies[0].body).unwrap().volume
+    };
+    let mut fresh = new_sketch();
+    run(&mut fresh, "sketch.text", json!({"text": "vS", "at": [0, 0], "height": 3, "letter_spacing": -0.8}));
+    run(&mut fresh, "sketch.finish", json!({}));
+    run(&mut fresh, "solid.extrude", json!({"distance": 3, "operation": "new"}));
+    let got = measured(&fresh);
+    assert!((got - volume).abs() < 1e-6, "{got}, not {volume}");
+
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/text-overlapping-letters-0.69.0.sc");
+    let mut opened = Session::default();
+    run(&mut opened, "doc.open", json!({"path": path}));
+    assert!((measured(&opened) - saved_volume).abs() < 1e-9, "shown as 0.69.0 saved it at first");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said}");
+    assert!((measured(&opened) - saved_volume).abs() < 1e-9, "kept as saved");
+    run(&mut opened, "edit.undo", json!({}));
+    let got = measured(&opened);
+    assert!((got - volume).abs() < 1e-6, "rebuilt: {got}, not {volume}");
+}

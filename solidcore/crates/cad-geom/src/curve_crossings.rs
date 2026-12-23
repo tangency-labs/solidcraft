@@ -211,6 +211,44 @@ pub fn curve_crossings(a: &Seg2, b: &Seg2, tol: f64) -> Option<Vec<Vec2>> {
     Some(found)
 }
 
+/// Whether the points `chords`, where two polylines cross, stand for `curves`, where the curves
+/// they sample cross: as many of them, and each off by no more than `reach` and by less than half
+/// the way to the next crossing in `all` (every curve crossing of the drawing, sorted by x), so the
+/// crossings keep their places among each other. Points within `tol` of each other are one.
+#[must_use]
+pub fn chords_stand_for(
+    curves: &[Vec2],
+    chords: &[Vec2],
+    all: &[Vec2],
+    reach: f64,
+    tol: f64,
+) -> bool {
+    if curves.len() != chords.len() {
+        return false;
+    }
+    let mut left: Vec<Option<Vec2>> = chords.iter().copied().map(Some).collect();
+    curves.iter().all(|x| {
+        let nearest = left
+            .iter_mut()
+            .filter_map(|q| {
+                let off = (*q)?.dist(*x);
+                Some((q, off))
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1));
+        let Some((taken, off)) = nearest else {
+            return false;
+        };
+        *taken = None;
+        let from = all.partition_point(|y| y.x < x.x - 2.0 * off);
+        off <= reach
+            && !all
+                .iter()
+                .skip(from)
+                .take_while(|y| y.x <= x.x + 2.0 * off)
+                .any(|y| (tol..=2.0 * off).contains(&y.dist(*x)))
+    })
+}
+
 /// The box round the control points of `seg`, which holds the curve and every chord of it.
 /// `None` where [`curve_crossings`] takes no such segment.
 #[must_use]
@@ -354,6 +392,25 @@ mod tests {
             &line([2.0, 0.0], [3.0, 0.0]),
             1e-6,
             1e-6
+        ));
+    }
+
+    /// Crossings at x = 0 and x = 1. Chords crossing 0.001 from each stand for them; one of them
+    /// missing, or 0.02 off (past the reach of 0.01), does not. With a third crossing at x = 0.0015,
+    /// 0.001 is more than half the way to it.
+    #[test]
+    fn chord_crossings_stand_for_the_curves_only_near_and_in_their_places() {
+        let at = |x: f64| Vec2::new(x, 0.0);
+        let curves = [at(0.0), at(1.0)];
+        let all = [at(0.0), at(1.0)];
+        let stand =
+            |chords: &[Vec2], all: &[Vec2]| chords_stand_for(&curves, chords, all, 0.01, 1e-5);
+        assert!(stand(&[at(1.001), at(-0.001)], &all));
+        assert!(!stand(&[at(-0.001)], &all));
+        assert!(!stand(&[at(-0.001), at(1.02)], &all));
+        assert!(!stand(
+            &[at(-0.001), at(1.001)],
+            &[at(0.0), at(0.0015), at(1.0)]
         ));
     }
 }
