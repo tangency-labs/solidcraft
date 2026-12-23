@@ -505,3 +505,120 @@ fn the_fuzz_round_near_a_focal_distance_builds_within_its_budget() {
     let v = body.volume(1e-8).unwrap();
     assert!((v - 5_550.953_986_400).abs() <= 1e-6 * v, "{v}");
 }
+
+/// tangency-labs/solidcraft#37198: a bar 30 long (x from -15 to 15) whose side leans out, turns up
+/// through an arc of radius 4.35 and goes on as an upright wall at y = 20.35; with `stepped`, its
+/// end x = 15 is cut back above z = 32, across the arc, by a step leaning 45 degrees.
+fn bar_with_a_narrow_round(stepped: bool) -> Body {
+    use solidcore_ops::sweep::{extrude, Curve, DraftCorner};
+    let along_x = |points: &[[f64; 2]]| -> Vec<Curve> {
+        points
+            .windows(2)
+            .map(|w| Curve::Line {
+                start: [-15.0, w[0][0], w[0][1]],
+                end: [-15.0, w[1][0], w[1][1]],
+            })
+            .collect()
+    };
+    let mut profile = along_x(&[[-4.0, 9.0], [-0.85, 9.0], [19.15, 30.0]]);
+    profile.push(Curve::Arc {
+        center: [-15.0, 16.0, 33.0],
+        axis: [1.0, 0.0, 0.0],
+        reference: [0.0, 1.0, 0.0],
+        radius: 4.35,
+        start: -(3.0_f64.atan2(3.15)),
+        end: 0.0,
+    });
+    profile.extend(along_x(&[
+        [20.35, 33.0],
+        [20.35, 56.0],
+        [-4.0, 56.0],
+        [-4.0, 9.0],
+    ]));
+    let bar = extrude(
+        &profile,
+        [1.0, 0.0, 0.0],
+        30.0,
+        0.0,
+        DraftCorner::default(),
+        true,
+    )
+    .unwrap();
+    if stepped {
+        cut_step(bar)
+    } else {
+        bar
+    }
+}
+
+/// `bar` ([`bar_with_a_narrow_round`]) with its step cut.
+fn cut_step(bar: Body) -> Body {
+    use solidcore_ops::sweep::{extrude, Curve, DraftCorner};
+    let corners = [
+        [10.0, 37.0],
+        [10.0, 57.0],
+        [16.0, 57.0],
+        [16.0, 31.0],
+        [10.0, 37.0],
+    ];
+    let profile: Vec<Curve> = corners
+        .windows(2)
+        .map(|w| Curve::Line {
+            start: [w[0][0], -5.0, w[0][1]],
+            end: [w[1][0], -5.0, w[1][1]],
+        })
+        .collect();
+    let step = extrude(
+        &profile,
+        [0.0, 1.0, 0.0],
+        27.0,
+        0.0,
+        DraftCorner::default(),
+        true,
+    )
+    .unwrap();
+    solidcore_ops::boolean::boolean(bar, step, solidcore_ops::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap()
+}
+
+/// tangency-labs/solidcraft#37198: the end edges of the leaning side and of the arc over it, rounded
+/// together. At 2.3 and 2.4 the leaning side's round runs out past the arc's edge into the step, so
+/// it went first, took that edge whole and left the arc's end sharp, a success with the arc's pick
+/// `dropped`. The arc's own round does not fit there, so the call is refused and names it. At 1 both
+/// are rounded: the same volume as the bar without its step, its whole end outline rounded on that
+/// side, and the step cut after.
+#[test]
+fn a_round_that_runs_on_into_an_arc_does_not_leave_the_arc_sharp() {
+    use solidcore_ops::Error;
+    session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
+    let leaning = [15.0, 9.15, 19.5];
+    let on_arc = [15.0, 19.825, 30.928];
+    for r in [2.3, 2.4] {
+        let b = bar_with_a_narrow_round(true);
+        let edges = edges_at(&b.to_smb(false).unwrap(), &[on_arc, leaning]);
+        match blend(&b, Blend::Round, &edges, &[r], &[], Corners::Filled) {
+            Err(Error::TooLarge { at: Some(p), .. }) => assert!(
+                p.iter().zip(on_arc).all(|(a, b)| (a - b).abs() < 1e-2),
+                "r {r}: the edge named is at {p:?}"
+            ),
+            other => panic!("r {r}: {other:?}"),
+        }
+    }
+    let b = bar_with_a_narrow_round(true);
+    let edges = edges_at(&b.to_smb(false).unwrap(), &[on_arc, leaning]);
+    let made = blend(&b, Blend::Round, &edges, &[1.0], &[], Corners::Filled).unwrap();
+    assert_eq!(made.dropped, vec![false, false]);
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    let whole = bar_with_a_narrow_round(false);
+    let outline = edges_at(
+        &whole.to_smb(false).unwrap(),
+        &[on_arc, leaning, [15.0, 20.35, 45.0]],
+    );
+    blend(&whole, Blend::Round, &outline, &[1.0], &[], Corners::Filled).unwrap();
+    let (v, want) = (
+        b.volume(1e-8).unwrap(),
+        cut_step(whole).volume(1e-8).unwrap(),
+    );
+    assert!((v - want).abs() <= 1e-8 * want, "{v}, want {want}");
+}

@@ -2584,8 +2584,8 @@ fn mixed_saddle_passes(
 /// edges carrying its tag, rounded at its size in a second pass that is handed the faces the
 /// first made, so it meets the first rounds as one blend. An asked edge with nothing left is
 /// `dropped`, unless a first round runs on into it, which then does not go first
-/// ([`chain_as_one`]). Two rounds coupled at a mitre or an overflowing end go first together. Where none goes
-/// first, or all do, the edges are rounded together as before. Every pass turns as `turn`. The
+/// ([`chain_as_one`]). Two rounds coupled at a mitre or an overflowing end go first together.
+/// Where none goes first, or all do, the edges are rounded together as before. Every pass turns as `turn`. The
 /// result is `fresh`, untagged.
 #[allow(clippy::too_many_arguments)] // the C API's overflow_first
 fn overflow_first(
@@ -2803,8 +2803,8 @@ fn overflow_first(
 /// The picks `all` (edges of `b`, sizes, turns) in one pass on `whole` (the untouched input, a
 /// copy in `b`'s order), where the round going first took pick `i` whole that it runs on into
 /// ([`rounds_run_into`]): a ball rolled along both leaves neither sharp. Where that does not
-/// build, a refusal: that of pick `i` alone where it is too large there, which names the pick and
-/// the size that fits (#37198).
+/// build, a refusal that names the pick it is too large at: the pass's own, else that of pick `i`
+/// alone (#37198).
 #[allow(clippy::too_many_arguments)] // as overflow_first
 fn chain_as_one(
     k: &mut Kernel,
@@ -2840,7 +2840,7 @@ fn chain_as_one(
             untagged(&mut whole)?;
             return Ok(Ok(whole));
         }
-        Err(e @ Error::TooLarge { .. }) => return Ok(Err(e)),
+        Err(e @ Error::TooLarge { at: Some(_), .. }) => return Ok(Err(e)),
         Err(e) => e,
     };
     let (Some(e), Some(size)) = (edges.get(i), sizes.get(i)) else {
@@ -2856,10 +2856,26 @@ fn chain_as_one(
         trim,
     );
     let alone = b.with_rollback_untouched(|probe| pass_or_refuse(k, probe, alone), |_| false)?;
-    Ok(Err(match alone {
+    let named = match alone {
+        Err(e @ Error::TooLarge { at: Some(_), .. }) => return Ok(Err(e)),
         Err(e @ Error::TooLarge { .. }) => e,
-        _ => refused,
-    }))
+        // no size is known to fit, but the pick with no room is
+        Err(Error::NoRoom) => Error::TooLarge {
+            size: 0.0,
+            kind: match section(sizes) {
+                Section::Chord(_) => FitKind::Chord,
+                Section::Chamfer { .. } | Section::Conic { .. } => FitKind::Distance,
+                _ => FitKind::Radius,
+            },
+            at: None,
+            face: None,
+            why: None,
+            builds: false,
+            below: None,
+        },
+        _ => return Ok(Err(refused)),
+    };
+    Ok(Err(sized_on(k, b, Some(*e), named)?))
 }
 
 /// What the Roll-over's second pass asked on its own is asked ([`chain_alone`]).
