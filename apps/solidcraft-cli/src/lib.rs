@@ -1007,8 +1007,7 @@ fn script_may_undo(script: &Value) -> bool {
 }
 
 /// [`run_script_warning`], also keeping in `lost` what each `component.update_links` step
-/// warned about (a feature that newly fails after the update, as `<feature>: <error>`), and naming
-/// on stderr each link the step could not update.
+/// warned about (a feature that newly fails after the update, as `<feature>: <error>`).
 fn run_script_noting(s: &mut Session, path: &str, script: &Value, lost: &mut Vec<String>) -> Result<Vec<Value>, String> {
     let prev = s.keep_step_evaluations();
     if !script_may_undo(script) {
