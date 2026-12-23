@@ -10,7 +10,8 @@ use solidcraft_engine::doc::Mat;
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::sketch::CurveKind;
 use solidcraft_engine::view::{
-    GridFade, GridPlane, colors, grid_ext, grid_lines_with, grid_plane, sketch_grid_step_with, sketch_lines_in_own_color, sketch_lines_with_sampler,
+    GridFade, GridPlane, colors, grid_ext, grid_lines_with, grid_plane, sketch_grid_step_with, sketch_lines_in_own_color_and_text,
+    sketch_lines_with_sampler,
 };
 use solidcraft_engine::{SectionPlane, Sel};
 use solidcraft_viewport::{Camera, Mat4, Rgb};
@@ -217,9 +218,13 @@ pub struct ViewportState {
     /// The faces the modelling kernel refuses that the window points at (a failed operation's
     /// message, a "needs repair" row under the pointer): ringed in the error colour. What this
     /// frame asks for ([`crate::refused_part::ring`]) is drawn from the next one on, so the ring
-    /// goes when nothing asks for it any more.
-    pub(crate) refused_ring: Vec<(String, usize)>,
-    pub(crate) refused_ring_next: Vec<(String, usize)>,
+    /// goes when nothing asks for it any more. Each is the body, the face, and whether a
+    /// refused-faces list asks for it ([`crate::refused_part::ring_listed`]): only those are
+    /// tinted through the body.
+    pub(crate) refused_ring: Vec<(String, usize, bool)>,
+    pub(crate) refused_ring_next: Vec<(String, usize, bool)>,
+    /// The window was drawn since the ring was last handed over ([`crate::refused_part::next_frame`]).
+    pub(crate) refused_ring_drawn: bool,
     /// A drag on the handles of the drawing being placed (Insert SVG / DXF).
     pub(crate) insert_drag: Option<crate::insert_handles::Drag>,
     /// A drag on the handles of the Transform window's box.
@@ -5456,25 +5461,30 @@ pub(crate) fn build_sketch_scene(app: &SolveApp, proj: &Proj) -> GpuScene {
         // The sketch's own colour (#18115) is read from the design: the solved copy may hold an
         // older one, as a colour rebuilds nothing. None while the sketch is edited, in any view.
         let own = app.session.doc.sketch_color(sid).filter(|_| app.session.active_sketch != Some(sid));
-        let lines = sketch_lines_in_own_color(&ss.sketch, &ss.plane, active, &ss.report.curve_determined, own, |_, index, plane| {
-            let parts = if here {
-                typed_curves.remove(&index).unwrap_or_default()
-            } else {
-                crate::sketch_display::curve_sample(app, sid, index, plane, proj).parts.clone()
-            };
-            owners.extend(std::iter::repeat_n(index, parts.len()));
-            parts
-        });
+        // A text's own colour likewise.
+        let edited = app.session.active_sketch == Some(sid);
+        let text_colors = if edited { Vec::new() } else { solidcraft_engine::view::sketch_text_colors(&app.session.doc, sid, &ss.sketch) };
+        let lines =
+            sketch_lines_in_own_color_and_text(&ss.sketch, &ss.plane, active, &ss.report.curve_determined, own, &text_colors, |_, index, plane| {
+                let parts = if here {
+                    typed_curves.remove(&index).unwrap_or_default()
+                } else {
+                    crate::sketch_display::curve_sample(app, sid, index, plane, proj).parts.clone()
+                };
+                owners.extend(std::iter::repeat_n(index, parts.len()));
+                parts
+            });
         for (k, (pts, col, cons)) in lines.into_iter().enumerate() {
             let conflicting = owners.get(k).is_some_and(|&curve| conflict.curve(curve));
             let (mode, phase) = owners
                 .get(k)
                 .map_or((u8::from(cons), 0.0), |&curve| crate::sketch_display::stroke_pattern_drawn(app, sid, &ss.sketch, curve, &ss.plane, &pts));
             let segs = sketch_segments(&pts, mode, unit, phase);
+            let ink = sketch_color(&tk, col);
             let haloed = (app.preferences.sketch_halo && !active && !faded && col != colors::SKETCH_PROJECTED && col != colors::SKETCH_LOST)
                 || (app.preferences.dimension_rim && !faded && col == colors::SKETCH_FIXED)
-                || (!conflicting && !faded && col != colors::SKETCH_LOST && host.is_some_and(|body| blends_into(sketch_color(&tk, col), body)));
-            let colour = if conflicting { c4(tk.sketch_conflict) } else { sketch_color(&tk, col) };
+                || (!conflicting && !faded && col != colors::SKETCH_LOST && host.is_some_and(|body| blends_into(ink, body)));
+            let colour = if conflicting { c4(tk.sketch_conflict) } else { ink };
             // Lost projections and constraint conflicts keep their diagnostic colour while another sketch is edited.
             let colour = if faded && !conflicting && col != colors::SKETCH_LOST { faded_colour(colour) } else { colour };
             strokes.push((segs, sc.color(colour), if cons { 1.2 } else { 2.0 }, haloed));
@@ -10067,6 +10077,15 @@ pub(crate) fn moved_body_outline(sc: &mut GpuScene, mesh: &solidcraft_engine::ge
     }
 }
 
+/// Whether the hover lights this whole body and a Move/Copy dialog moves it.
+fn moved_hover(
+    b: &solidcraft_engine::doc::ModelBody,
+    hovered_whole: &std::collections::HashSet<&str>,
+    moved: &std::collections::HashSet<String>,
+) -> bool {
+    hovered_whole.contains(b.name.as_str()) && moved.contains(&b.name)
+}
+
 fn edge_lines(sc: &mut GpuScene, e: &[Vec3], cols: EdgeColours, w: f32, normals: &[[[f32; 3]; 2]]) {
     seen_edge_lines(sc, e, cols, w, normals);
     hidden_edge_lines(sc, e, cols, w);
@@ -11489,15 +11508,19 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
     // in the error colour, over the shading (and dimmed where the model hides it), like the
     // selection's outline.
     // The face itself tinted (a face whose edges are two small circles still reads as one),
-    // `fill` the mesh the body is shaded with, `m` the one its edges are drawn from.
+    // `fill` the mesh the body is shaded with, `m` the one its edges are drawn from; `tint`
+    // false where the face is tinted through the body instead (below).
     let ring = |sc: &mut GpuScene,
                 fill: &solidcraft_engine::geom::Mesh,
                 m: &solidcraft_engine::geom::Mesh,
                 face: usize,
                 ink: Color32,
                 k: f32,
-                width: f32| {
-        face_tris(sc, fill, face, c4(ink.gamma_multiply(0.35 * k)), false);
+                width: f32,
+                tint: bool| {
+        if tint {
+            face_tris(sc, fill, face, c4(ink.gamma_multiply(0.35 * k)), false);
+        }
         let hidden = sc.color(c4(ink.gamma_multiply(0.45 * k)));
         let colours = EdgeColours { halo: sc.color(c4(ink.gamma_multiply(0.5 * k))), core: sc.color(c4(ink.gamma_multiply(k))), hidden };
         for (ei, e) in m.edges.iter().enumerate() {
@@ -11506,9 +11529,11 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
             }
         }
     };
-    for (body, face) in &app.viewport.refused_ring {
+    // A face a refused-faces list rings is tinted through the body (below), not over it as well.
+    let listed = app.preview.refused.is_some() && app.ui.visual_style != 2;
+    for (body, face, from_list) in &app.viewport.refused_ring {
         let Some(b) = st.body(body).filter(|_| crate::viewport::body_shown(app, body)) else { continue };
-        ring(&mut sc, &shown(b), &drawn_mesh(app, b), *face, t.error, 1.0, 3.0);
+        ring(&mut sc, &shown(b), &drawn_mesh(app, b), *face, t.error, 1.0, 3.0, !(listed && *from_list));
     }
     // The member ends an open Endplate Connector editor would fit: the same ring in the
     // selection's colour, fainter than a pick. Their faces are numbered as the preview built the
@@ -11526,7 +11551,7 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
             Some(face)
         };
         if let Some(face) = face {
-            ring(&mut sc, &shown(b), &drawn_mesh(app, b), face, t.sel_edge, 0.7, 2.0);
+            ring(&mut sc, &shown(b), &drawn_mesh(app, b), face, t.sel_edge, 0.7, 2.0, true);
         }
     }
     // The hovered row or profile face stays visible through the covering body.
@@ -11539,6 +11564,15 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
     {
         let fill = sc.color(c4(t.hover_profile));
         mesh_faces(&shown(body), |index| index as usize == face, |p, n| sc.xray_tri(p, n, fill));
+    }
+    // A face a refused-faces list rings, tinted through the body too: a hole inside the part,
+    // whose only edges are its end circles (seen edge-on from some views), still reads as one.
+    // Only for that list's rings (Repair Part's ring is as it was), and not in wireframe.
+    for (body, face, _) in app.viewport.refused_ring.iter().filter(|(_, _, from_list)| listed && *from_list) {
+        if let Some(b) = st.body(body).filter(|_| crate::viewport::body_shown(app, body)) {
+            let fill = sc.color(c4(t.error.gamma_multiply(0.35)));
+            mesh_faces(&shown(b), |index| index as usize == *face, |p, n| sc.xray_tri(p, n, fill));
+        }
     }
     // Through-body triangles share the same always-visible pass as Select Other.
     // The cached opaque feedback block only carries depth-tested triangles and lines.
@@ -12091,6 +12125,18 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
         let stand_ins: Vec<&std::sync::Arc<solidcraft_engine::geom::Mesh>> =
             if stood_in { app.preview.outlines.iter().filter(|(name, _)| *name == b.name).map(|(_, m)| m).collect() } else { Vec::new() };
         if stood_in && stand_ins.is_empty() {
+            // A body Move/Copy moves has no outline in the preview: its row in the Selection list
+            // lights its edges where it stands, as picking outlines it (#35555).
+            if moved_hover(b, &hovered_whole, &move_outlined) {
+                let base = base_shown(b);
+                if has_pickable_outline(&base) {
+                    let m = carry(b).unwrap_or(solidcraft_engine::doc::IDENTITY);
+                    for (_, e) in base.edges.iter().enumerate().filter(|(ei, _)| base.edge_pickable(*ei)) {
+                        let moved: Vec<Vec3> = e.iter().map(|p| solidcraft_engine::doc::apply_point(&m, *p)).collect();
+                        whole_body_edge_lines(&mut feedback, &moved, hover_edge, 1.5);
+                    }
+                }
+            }
             continue;
         }
         let whole = hovered_whole.contains(b.name.as_str());

@@ -672,7 +672,7 @@ fn handles_of(
 /// `at`, when given, asks for a new connector through that point ([`LoftHandles::proposed`]).
 pub fn loft_handles(doc: &Document, st: &ModelState, kind: &FeatureKind, component: u64, at: Option<&LoftHandleAt>) -> Result<LoftHandles> {
     match kind {
-        FeatureKind::Loft { sections, rails, centerline, connectors, leave, continuity, .. } => {
+        FeatureKind::Loft { sections, rails, centerline, connectors, leave, continuity, measured_spacing, .. } => {
             if sections.iter().any(|s| s.point.is_some()) {
                 return Err(DocError::Invalid("a loft to a point has no connectors or end arrows".into()));
             }
@@ -700,12 +700,14 @@ pub fn loft_handles(doc: &Document, st: &ModelState, kind: &FeatureKind, compone
             // with holes or rails takes no end angle, and has none).
             let plain = rails.is_empty() && !holes;
             let flat: Vec<bool> = joins.iter().flatten().copied().collect();
+            let homogeneous_spacing = !*measured_spacing;
             let frames: EndFrames = Box::new(move |shape: &kernel::LoftShape, secs: &[(Plane, Vec<Seg2>)]| {
                 if !plain {
                     return None;
                 }
                 let outlines: Vec<(Plane, Loop2)> = secs.iter().map(|(p, segs)| (*p, Loop2 { segs: segs.clone() })).collect();
-                kernel::loft_end_frames(&outlines, &flat, shape).ok()
+                let shape = kernel::LoftShape { homogeneous_spacing, ..shape.clone() };
+                kernel::loft_end_frames(&outlines, &flat, &shape).ok()
             });
             let refused = if !rails.is_empty() {
                 LeaveRefused::both(RAILS_TAKE_NO_LEAVE)
@@ -720,7 +722,7 @@ pub fn loft_handles(doc: &Document, st: &ModelState, kind: &FeatureKind, compone
             };
             handles_of(&sections, &joins, &rails, connectors, leave, frames, &refused, at)
         }
-        FeatureKind::SurfaceLoft { sections, rails, rail_fit, connectors, leave, continuity, .. } => {
+        FeatureKind::SurfaceLoft { sections, rails, rail_fit, connectors, leave, continuity, measured_spacing, .. } => {
             let mut found = Vec::with_capacity(sections.len());
             for (i, sec) in sections.iter().enumerate() {
                 if sec.body.is_some() || super::surface::section_in_space(st, sec) {
@@ -741,8 +743,10 @@ pub fn loft_handles(doc: &Document, st: &ModelState, kind: &FeatureKind, compone
             // The frames of the sheet as it is built, through the same sections and rails.
             let fit = super::kernel_rail_fit(*rail_fit);
             let (frame_joins, frame_rails) = (joins.clone(), rails.clone());
+            let homogeneous_spacing = !*measured_spacing;
             let frames: EndFrames = Box::new(move |shape: &kernel::LoftShape, secs: &[(Plane, Vec<Seg2>)]| {
-                kernel::loft_sheet_end_frames(secs, &frame_joins, &frame_rails, fit, shape).ok()
+                let shape = kernel::LoftShape { homogeneous_spacing, ..shape.clone() };
+                kernel::loft_sheet_end_frames(secs, &frame_joins, &frame_rails, fit, &shape).ok()
             });
             let refused = if !rails.is_empty() {
                 LeaveRefused::both(RAILS_TAKE_NO_LEAVE)

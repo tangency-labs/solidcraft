@@ -1199,6 +1199,14 @@ fn line_parameters(
 /// fired. The abandoned ray's hits are still solved, so the B-rep's trims are made as
 /// before. Every other hit is counted as before, whatever its contact.
 ///
+/// (Not upstream, SolidCraft#36481) A face with both sides in `faceuses` (one that lies inside
+/// the shell) adds two for each hit, so it never changes a count's parity, which is all that
+/// decides a ray. Each ray is fired at the other faces first, and at the doubled ones only
+/// where those counts decide it: there a limit root of a doubled face still abandons it. The
+/// answer is the one of firing at them all, but for the counts an undecided shell's error
+/// names, which leave the doubled faces out. A shell a Boolean's merge had closed wrongly, 220
+/// of its 224 faces with both sides in it, took a minute to come out undecided.
+///
 /// The rays and face samples run on `b` itself, so the UV trim curves their face
 /// classifications create stay on the B-rep, as upstream's `const` queries leave them.
 /// The samples' dithers come from one generator the call makes from the kernel's seed
@@ -1222,6 +1230,7 @@ pub fn is_inner_shell(k: &mut Kernel, b: &mut Brep, faceuses: &[FaceuseId]) -> R
     // this call's own draws, from the start of the seed's sequence: each face use's sample
     // dithers take the next draws, in the order of `faceuses`
     let mut rng = k.seeded_rng();
+    let (single, doubled) = ray_targets(b, faceuses)?;
     for &source in faceuses {
         let source = b.faceuse(source)?;
         let (f, orientation) = (link(source.face, NO_FACE)?, source.orientation);
@@ -1237,24 +1246,67 @@ pub fn is_inner_shell(k: &mut Kernel, b: &mut Brep, faceuses: &[FaceuseId]) -> R
             let (Some(&origin), Some(&direction)) = (pair.first(), pair.get(1)) else {
                 continue;
             };
-            // each target face's hits, with its tolerance
-            let mut faces: Vec<(f64, Vec<(f64, bool)>)> = Vec::new();
-            for &target in faceuses {
-                let f = link(b.faceuse(target)?.face, NO_FACE)?;
-                let tol = b.face(f)?.tolerance;
-                let held = caches.entry(f).or_default();
-                match line_parameters(k, b, f, held, origin, direction) {
-                    Ok(parameters) => faces.push((tol, parameters)),
-                    Err(e) if e.is_unported_or_cancelled() => return Err(e),
-                    Err(_) => (),
+            let mut count = ray_count(&ray_hits(k, b, &single, &mut caches, origin, direction)?);
+            if count.decides().is_some() && !doubled.is_empty() {
+                let twice = ray_hits(k, b, &doubled, &mut caches, origin, direction)?;
+                if ray_count(&twice) == RayCount::Abandoned {
+                    count = RayCount::Abandoned;
                 }
             }
-            if let Some(inner) = rays.ray(ray_count(&faces)) {
+            if let Some(inner) = rays.ray(count) {
                 return Ok(inner);
             }
         }
     }
     rays.after_samples()
+}
+
+/// A target face's tolerance and the hits on it of a ray of [`is_inner_shell`]: each its line
+/// parameter and whether it is a limit root.
+type FaceHits = (f64, Vec<(f64, bool)>);
+
+/// The faces of `faceuses` a ray of [`is_inner_shell`] is fired at, in the order of their first
+/// use: those listed an odd number of times, and the others, whose hits count an even number of
+/// times.
+fn ray_targets(b: &Brep, faceuses: &[FaceuseId]) -> Result<(Vec<FaceId>, Vec<FaceId>)> {
+    let mut odd: BTreeMap<FaceId, bool> = BTreeMap::new();
+    let mut order = Vec::new();
+    for &faceuse in faceuses {
+        let f = link(b.faceuse(faceuse)?.face, NO_FACE)?;
+        if let Some(odd) = odd.get_mut(&f) {
+            *odd = !*odd;
+        } else {
+            odd.insert(f, true);
+            order.push(f);
+        }
+    }
+    Ok(order
+        .into_iter()
+        .partition(|f| odd.get(f).copied().unwrap_or(false)))
+}
+
+/// Each face's tolerance and the hits on it of the line through `origin` along `direction`
+/// ([`line_parameters`]); a face whose intersection fails is skipped, as upstream.
+fn ray_hits(
+    k: &Kernel,
+    b: &mut Brep,
+    targets: &[FaceId],
+    caches: &mut BTreeMap<FaceId, HeldSolveCache<RaySurface>>,
+    origin: Vec3,
+    direction: Vec3,
+) -> Result<Vec<FaceHits>> {
+    let mut faces = Vec::new();
+    for &f in targets {
+        let tol = b.face(f)?.tolerance;
+        let held = caches.entry(f).or_default();
+        k.work_counters.add_inner_shell_ray_solve();
+        match line_parameters(k, b, f, held, origin, direction) {
+            Ok(parameters) => faces.push((tol, parameters)),
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Err(_) => (),
+        }
+    }
+    Ok(faces)
 }
 
 /// What one ray of [`is_inner_shell`] counts.
@@ -1266,10 +1318,25 @@ enum RayCount {
     Abandoned,
 }
 
+impl RayCount {
+    /// Whether the shell is inner, when this ray decides it: an odd count on one side and an
+    /// even one on the other.
+    const fn decides(self) -> Option<bool> {
+        match self {
+            Self::Counts { forward, backward } => match (forward % 2, backward % 2) {
+                (1, 0) => Some(true),
+                (0, 1) => Some(false),
+                _ => None,
+            },
+            Self::Abandoned => None,
+        }
+    }
+}
+
 /// The count of one ray of [`is_inner_shell`] from each target face's `(tolerance, hits)`
 /// (each hit its line parameter and whether it is a limit root): a hit within its face's
 /// tolerance of the start is not counted, and a counted limit root abandons the ray.
-fn ray_count(faces: &[(f64, Vec<(f64, bool)>)]) -> RayCount {
+fn ray_count(faces: &[FaceHits]) -> RayCount {
     let (mut forward, mut backward) = (0_u64, 0_u64);
     let mut limit = false;
     for (tol, hits) in faces {
@@ -1308,22 +1375,7 @@ impl ShellRays {
         };
         self.forward = forward;
         self.backward = backward;
-        if count == RayCount::Abandoned {
-            return None;
-        }
-        if forward == 1 && backward == 0 {
-            return Some(true);
-        }
-        if forward == 0 && backward == 1 {
-            return Some(false);
-        }
-        if forward % 2 != 0 && backward % 2 == 0 {
-            return Some(true);
-        }
-        if forward % 2 == 0 && backward % 2 != 0 {
-            return Some(false);
-        }
-        None
+        count.decides()
     }
 
     /// The answer when no ray decided, from the last ray's counts (upstream's checks after
