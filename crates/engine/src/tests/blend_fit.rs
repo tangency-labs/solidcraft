@@ -2444,6 +2444,36 @@ fn a_sheet_round_cutting_into_a_hole_keeps_the_faces() {
     assert!(rel(total, 2448.0 + 55.42 * PI) < 1e-6, "{total}");
 }
 
+/// `sheet-round-into-a-hole-0.70.0.sc` was saved by SolidCraft 0.70.0 (`solidcraft-cli run
+/// --save`) from the sheet and the round above, `A` the sheet and `Body1` the face taken off it:
+/// the release built the round and kept nothing of the sheet but its two faces. Opened now (the
+/// blend family's pending result version), it is shown as saved, the rebuild says the sheet came
+/// out differently and keeps it, and Undo shows the round failed and the sheet's six faces,
+/// summed as above: 3 faces of 24 × 18 = 1296, 2 of 576 − π·1.7² = 1152 − 5.78π, and the hole's
+/// wall 61.2π, together 2448 + 55.42π.
+#[test]
+fn a_sheet_round_into_a_hole_saved_by_0_70_0_is_said_and_refused_when_rebuilt() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/sheet-round-into-a-hole-0.70.0.sc");
+    let areas = |s: &mut Session| -> Vec<f64> {
+        let found = run(s, "model.select", json!({"kind": "face"}));
+        found["matches"].as_array().unwrap().iter().filter(|f| f["body"] == "A").map(|f| f["area"].as_f64().unwrap()).collect()
+    };
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let saved = areas(&mut opened);
+    assert_eq!(saved.len(), 2, "shown as 0.70.0 saved it: {saved:?}");
+    assert!(opened.rechecking(), "the saved round must be rechecked");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("A came out differently") && said.contains("Undo shows the rebuilt one"), "{said}");
+    assert_eq!(areas(&mut opened), saved, "kept as 0.70.0 saved it");
+    run(&mut opened, "edit.undo", json!({}));
+    assert!(feature_error(&opened, "Fillet1").is_some(), "{:?}", opened.model.results);
+    let rebuilt = areas(&mut opened);
+    assert_eq!(rebuilt.len(), 6, "{rebuilt:?}");
+    let total: f64 = rebuilt.iter().sum();
+    assert!(rel(total, 2448.0 + 55.42 * PI) < 1e-6, "{total}");
+}
+
 /// #37602: a bar of radius 12 and height 24 with a blind hole of radius 0.24, 1.06 deep, in its
 /// bottom, 6.22 from the axis. Rounds of 12 on both rims make the bar a ball centred 12 up, whose
 /// surface is at least 1.9 above the bottom as far out as the hole reaches (6.46:
