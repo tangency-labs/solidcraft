@@ -463,6 +463,26 @@ pub fn set_tolerance(
     Ok(())
 }
 
+/// Every face of `b` whose tolerance is below the body's (not upstream), raised to it with its
+/// edges ([`set_tolerance`], tolerances only grow): the check holds a face's tolerance at the
+/// body's or above (`SmBrep` Test #6). A body whose tolerance an offset raised to cover a net it
+/// fitted coarser (a runaway fit of an imported loft's offset) keeps its other faces, the ones
+/// the operation copied from its input, at the tolerance they had; this states them at the
+/// body's. No face of a body whose faces already are is touched.
+///
+/// # Errors
+///
+/// Those of the face walk and [`set_tolerance`].
+pub fn raise_faces_to_body_tolerance(b: &mut Brep) -> Result<()> {
+    let body = b.tolerance();
+    for f in crate::topology::brep::p1::faces(b, None)? {
+        if b.face(f)?.tolerance < body {
+            set_tolerance(b, f, body, true, true)?;
+        }
+    }
+    Ok(())
+}
+
 /// `delete pFace`: `~SmFace` notifies `SM_NO_DESTRUCTION` (`Notify(op, this, NULL,
 /// NULL)` through the face's context, `GetContext()`: the environment's, else `k`'s;
 /// no trim cache), whose status it ignores ([`SolidError::Unported`] propagates); the
@@ -556,12 +576,116 @@ pub fn notify_loops(
             // the walk over the face's edge uses is skipped. It ran once per edge added
             // to a face, over every edge use of that face: building the cap of an
             // outline of N lines cost O(N²).
-            let listened = env.context.as_deref().is_some_and(|c| {
-                c.user_notify_callback().is_some() || c.sys_notify_callback().is_some()
-            });
-            let eus = if operation == N::PostEdit && !listened {
-                Vec::new()
-            } else {
+            let listened = env
+                .context
+                .as_deref()
+                .is_some_and(crate::geom::context::Context::has_notify_observers);
+            if operation == N::PostEdit && !listened {
+                // (not upstream, #14329) An edge use's `PostEdit` changes nothing of it,
+                // and `topo::notify` -> `a_object::notify` -> `object::notify` is a pure
+                // no-op on `PostEdit` with no notify callback. Walk only the selected
+                // loopuses inline (zero Vec allocation when no cached gaps are initialized)
+                // and reset only vertex uses whose gaps are initialized (or dangling, so
+                // error ordering matches `vu1::notify`).
+                let mut reset_vus: Vec<VertexuseId> = Vec::new();
+                {
+                    let Some(fu) = b.face(f)?.faceuse else {
+                        return Ok(());
+                    };
+                    let max_steps = b.edgeuses().len();
+                    let visit_lu =
+                        |lu: LoopuseId, reset_vus: &mut Vec<VertexuseId>| -> Result<()> {
+                            use crate::topology::LoopuseStart;
+                            match b.loopuse(lu)?.start {
+                                LoopuseStart::Vertexuse(Some(vu)) => {
+                                    #[cfg(test)]
+                                    tests::VERTEX_USE_NOTICES.with(|n| n.set(n.get() + 1));
+                                    match b.vertexuse(vu) {
+                                        Ok(r)
+                                            if !r.vertex_edge_gap.is_init()
+                                                && !r.vertex_face_gap.is_init() => {}
+                                        _ => reset_vus.push(vu),
+                                    }
+                                }
+                                LoopuseStart::Vertexuse(None) => {
+                                    return Err(SolidError::invalid_input(
+                                        "topology::face::p4",
+                                        "GetUpwardVertexuses: edge use without vertex use",
+                                    ));
+                                }
+                                LoopuseStart::Unknown | LoopuseStart::Edgeuse(None) => {}
+                                LoopuseStart::Edgeuse(Some(start)) => {
+                                    let mut steps = 0usize;
+                                    let mut eu = Some(start);
+                                    while let Some(cur) = eu {
+                                        if steps > max_steps {
+                                            return Err(SolidError::invalid_input(
+                                                "topology::loopuse",
+                                                "loop use CCW chain does not close",
+                                            ));
+                                        }
+                                        steps += 1;
+                                        let rec = b.edgeuse(cur)?;
+                                        let Some(vu) = rec.vertexuse else {
+                                            return Err(SolidError::invalid_input(
+                                                "topology::face::p4",
+                                                "GetUpwardVertexuses: edge use without vertex use",
+                                            ));
+                                        };
+                                        #[cfg(test)]
+                                        tests::VERTEX_USE_NOTICES.with(|n| n.set(n.get() + 1));
+                                        match b.vertexuse(vu) {
+                                            Ok(r)
+                                                if !r.vertex_edge_gap.is_init()
+                                                    && !r.vertex_face_gap.is_init() => {}
+                                            _ => reset_vus.push(vu),
+                                        }
+                                        eu = rec.ccw;
+                                        if eu == Some(start) {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            Ok(())
+                        };
+                    let faceuse = b.faceuse(fu)?;
+                    if let Some(target_loops) = loops {
+                        for &l in target_loops {
+                            let lu = b.loop_(l)?.loopuse.ok_or_else(|| {
+                                SolidError::invalid_input(
+                                    "topology::edgeuse::p1",
+                                    "GetLoopuses: loop without loop use",
+                                )
+                            })?;
+                            if b.loopuse(lu)?.faceuse == Some(fu) {
+                                visit_lu(lu, &mut reset_vus)?;
+                                continue;
+                            }
+                            let other = b.loopuse(lu)?.mate.ok_or_else(|| {
+                                SolidError::invalid_input(
+                                    "topology::edgeuse::p1",
+                                    "GetLoopuses: loop use without other loop use",
+                                )
+                            })?;
+                            if b.loopuse(other)?.faceuse == Some(fu) {
+                                visit_lu(other, &mut reset_vus)?;
+                            }
+                        }
+                    } else {
+                        for &lu in &faceuse.loopuses {
+                            visit_lu(lu, &mut reset_vus)?;
+                        }
+                    }
+                }
+                for vu in reset_vus {
+                    let r = b.vertexuse_mut(vu)?;
+                    r.vertex_edge_gap.reset();
+                    r.vertex_face_gap.reset();
+                }
+                return Ok(());
+            }
+            let eus = {
                 #[cfg(test)]
                 tests::EDGE_USE_WALKS.with(|n| n.set(n.get() + 1));
                 upward_edgeuses(b, f, loops)?
@@ -893,7 +1017,9 @@ impl LoopOrientationSampler<'_> {
 
 /// The orientation of the closed UV loop of `uv_curves` (curve `i` taken backwards where
 /// `senses[i]` is false) from the sign of its certified signed area
-/// ([`loop_area_sign`]): `Same` above 0, `Opposite` below, `Unknown` where the enclosure
+/// ([`loop_area_sign`]; first from the control polygons of the curves' Bézier pieces where
+/// they decide it, [`crate::mass::loop_area::bezier_hull_area_sign`], the same sign without
+/// a Taylor model per span): `Same` above 0, `Opposite` below, `Unknown` where the enclosure
 /// holds 0 or a curve has no NURBS form. With `bounds`, it receives the samples of
 /// upstream's `ComputeProjectedLoopOrientation` walk, as before (the box only; its
 /// orientation is not used).
@@ -927,6 +1053,14 @@ pub fn uv_loop_orientation(
         return Err(null("ComputeLoopOrientation: fewer senses than curves"));
     }
     let lp: Vec<(&NurbsCurve, bool)> = nurbs.iter().zip(senses.iter().copied()).collect();
+    // the control polygons first: a sign they decide is the area's, so the one certified
+    if let Some(positive) = crate::mass::loop_area::bezier_hull_area_sign(&lp) {
+        return Ok(if positive {
+            OrientType::Same
+        } else {
+            OrientType::Opposite
+        });
+    }
     Ok(match loop_area_sign(k, &lp)? {
         LoopAreaSign::Positive(_) => OrientType::Same,
         LoopAreaSign::Negative(_) => OrientType::Opposite,
@@ -3817,5 +3951,238 @@ mod tests {
         };
         // the hole's four corners, once, as it goes back on
         assert_eq!([2, 16].map(notices), [4, 4]);
+    }
+
+    #[test]
+    fn make_vertex_loop_and_unheard_notify_loops_are_local_reset_gaps_and_notify_listeners() {
+        let make_plate = |n: usize| {
+            let line = |a: (f64, f64), b: (f64, f64)| {
+                Curve::from(
+                    create_line_segment(
+                        crate::math::Vec3::new(a.0, a.1, 0.0),
+                        crate::math::Vec3::new(b.0, b.1, 0.0),
+                    )
+                    .unwrap(),
+                )
+            };
+            let square = |x: f64, y: f64, w: f64| {
+                let c = [(x, y), (x + w, y), (x + w, y + w), (x, y + w), (x, y)];
+                c.windows(2).map(|s| line(s[0], s[1])).collect::<Vec<_>>()
+            };
+            let w = 10.0 * (n + 1) as f64;
+            let mut curves = square(0.0, 0.0, w);
+            for i in 0..n {
+                curves.extend(square(10.0 * (i + 1) as f64 - 2.0, w / 2.0 - 2.0, 4.0));
+            }
+            let mut k = Kernel::default();
+            let b = create_planar_faces(&mut k, &curves).unwrap();
+            let face = b.faces().ids().next().unwrap();
+            (b, face)
+        };
+
+        // 1. Unheard `make_vertex_loop` notifies only the new loop's single vertexuse,
+        //    independent of how many existing loops the face already holds.
+        let unheard_notices = |n: usize| {
+            let (mut b, face) = make_plate(n);
+            let key_of = |e: EntityRef| notify_ref(e);
+            let mut records = NotifyRecords::new();
+            let mut attributes = AttributeStore::default();
+            let mut quiet = Context::default();
+            let mut env = NotifyEnv {
+                records: &mut records,
+                attributes: &mut attributes,
+                context: Some(&mut quiet),
+                key_of: &key_of,
+            };
+            EDGE_USE_WALKS.with(|w| w.set(0));
+            VERTEX_USE_NOTICES.with(|v| v.set(0));
+            crate::topology::brep::p9::make_vertex_loop(
+                &mut b,
+                face,
+                crate::math::Point3::new(1.0, 1.0, 0.0),
+                super::OrientType::Same,
+                &mut env,
+            )
+            .unwrap();
+            assert_eq!(EDGE_USE_WALKS.with(Cell::get), 0);
+            VERTEX_USE_NOTICES.with(Cell::get)
+        };
+        assert_eq!([2, 16].map(unheard_notices), [1, 1]);
+
+        // 2. When a listener is installed, `make_vertex_loop` keeps full face notification.
+        let (mut b, face) = make_plate(6);
+        let key_of = |e: EntityRef| notify_ref(e);
+        let heard = Arc::new(AtomicU64::new(0));
+        let mut records = NotifyRecords::new();
+        let mut attributes = AttributeStore::default();
+        let mut listened = Context::default();
+        listened.set_user_notify_callback(Some(Box::new(Listener(heard.clone()))));
+        let mut env = NotifyEnv {
+            records: &mut records,
+            attributes: &mut attributes,
+            context: Some(&mut listened),
+            key_of: &key_of,
+        };
+        EDGE_USE_WALKS.with(|w| w.set(0));
+        VERTEX_USE_NOTICES.with(|v| v.set(0));
+        crate::topology::brep::p9::make_vertex_loop(
+            &mut b,
+            face,
+            crate::math::Point3::new(1.0, 1.0, 0.0),
+            super::OrientType::Same,
+            &mut env,
+        )
+        .unwrap();
+        assert_eq!(EDGE_USE_WALKS.with(Cell::get), 1);
+        // 1 outer loop (4 vus) + 6 holes (24 vus) + 1 new vertex loop (1 vu) = 29 vertex uses.
+        assert_eq!(VERTEX_USE_NOTICES.with(Cell::get), 29);
+        assert!(heard.load(Ordering::Relaxed) > 29);
+
+        // 3. Unheard `notify_loops(PostEdit)` resets initialized gaps on selected loops only,
+        //    then resets all loops when `loops == None`, and preserves dangling NotFound errors.
+        let (mut b, face) = make_plate(2);
+        let loops = crate::topology::face::p2::loops(&b, face, false, None).unwrap();
+        let vus_a = super::upward_vertexuses(&b, face, Some(&[loops[1]])).unwrap();
+        let vus_b = super::upward_vertexuses(&b, face, Some(&[loops[2]])).unwrap();
+        for &vu in vus_a.iter().chain(vus_b.iter()) {
+            let r = b.vertexuse_mut(vu).unwrap();
+            r.vertex_edge_gap.vertexuse = Some(vu);
+            r.vertex_edge_gap.gap_3d = 0.25;
+            r.vertex_face_gap.vertexuse = Some(vu);
+            r.vertex_face_gap.gap_3d = 0.5;
+            assert!(r.vertex_edge_gap.is_init());
+            assert!(r.vertex_face_gap.is_init());
+        }
+        let mut records = NotifyRecords::new();
+        let mut attributes = AttributeStore::default();
+        let mut env = NotifyEnv {
+            records: &mut records,
+            attributes: &mut attributes,
+            context: None,
+            key_of: &key_of,
+        };
+        super::notify_loops(
+            &mut b,
+            face,
+            &mut env,
+            None,
+            NotifyOperation::PostEdit,
+            [None; 3],
+            Some(&[loops[1]]),
+        )
+        .unwrap();
+        for &vu in &vus_a {
+            let r = b.vertexuse(vu).unwrap();
+            assert!(!r.vertex_edge_gap.is_init());
+            assert!(!r.vertex_face_gap.is_init());
+        }
+        for &vu in &vus_b {
+            let r = b.vertexuse(vu).unwrap();
+            assert!(r.vertex_edge_gap.is_init());
+            assert!(r.vertex_face_gap.is_init());
+        }
+        super::notify_loops(
+            &mut b,
+            face,
+            &mut env,
+            None,
+            NotifyOperation::PostEdit,
+            [None; 3],
+            None,
+        )
+        .unwrap();
+        for &vu in &vus_b {
+            let r = b.vertexuse(vu).unwrap();
+            assert!(!r.vertex_edge_gap.is_init());
+            assert!(!r.vertex_face_gap.is_init());
+        }
+
+        // Dangling vertexuse referenced by an edgeuse still surfaces NotFound.
+        let eus = super::upward_edgeuses(&b, face, Some(&[loops[1]])).unwrap();
+        b.edgeuse_mut(eus[0]).unwrap().vertexuse =
+            Some(crate::topology::VertexuseId::from_index(99_999));
+        let err = super::notify_loops(
+            &mut b,
+            face,
+            &mut env,
+            None,
+            NotifyOperation::PostEdit,
+            [None; 3],
+            Some(&[loops[1]]),
+        )
+        .unwrap_err();
+        assert!(matches!(err, crate::error::SolidError::NotFound { .. }));
+
+        // 4. MetadataRelay and open_candidate (`pending_notifications`) both count as active
+        //    observers even when local user/sys notify callbacks are `None`.
+        let (mut b_relay, face_relay) = make_plate(4);
+        let mut k = Kernel::default();
+        let work = crate::geom::context::ProofWork::new(64_000);
+        let relay = crate::geom::context::MetadataRelay::new(work.clone()).unwrap();
+        EDGE_USE_WALKS.with(|w| w.set(0));
+        VERTEX_USE_NOTICES.with(|v| v.set(0));
+        Context::with_metadata_relay(&mut k, Some(relay.clone()), |k| {
+            assert!(k.context.user_notify_callback().is_none());
+            assert!(k.context.sys_notify_callback().is_none());
+            let mut records = NotifyRecords::new();
+            let mut attributes = AttributeStore::default();
+            let mut env = NotifyEnv {
+                records: &mut records,
+                attributes: &mut attributes,
+                context: Some(&mut k.context),
+                key_of: &key_of,
+            };
+            crate::topology::brep::p9::make_vertex_loop(
+                &mut b_relay,
+                face_relay,
+                crate::math::Point3::new(1.0, 1.0, 0.0),
+                super::OrientType::Same,
+                &mut env,
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(EDGE_USE_WALKS.with(Cell::get), 1);
+        // 1 outer loop (4 vus) + 4 holes (16 vus) + 1 new vertex loop (1 vu) = 21 vertex uses.
+        assert_eq!(VERTEX_USE_NOTICES.with(Cell::get), 21);
+        let relayed = Arc::new(AtomicU64::new(0));
+        let mut dest = Context::default();
+        dest.set_proof_work(Some(work));
+        dest.set_user_notify_callback(Some(Box::new(Listener(relayed.clone()))));
+        relay.drain_into(&mut dest);
+        assert!(relayed.load(Ordering::Relaxed) > 21);
+
+        // Candidate scope (`open_candidate`) buffers notifications before a callback is bound.
+        let (mut b_cand, face_cand) = make_plate(2);
+        let mut pending_ctx = Context::default();
+        let scope = pending_ctx.open_candidate();
+        EDGE_USE_WALKS.with(|w| w.set(0));
+        VERTEX_USE_NOTICES.with(|v| v.set(0));
+        {
+            let mut records = NotifyRecords::new();
+            let mut attributes = AttributeStore::default();
+            let mut env = NotifyEnv {
+                records: &mut records,
+                attributes: &mut attributes,
+                context: Some(&mut pending_ctx),
+                key_of: &key_of,
+            };
+            super::notify_loops(
+                &mut b_cand,
+                face_cand,
+                &mut env,
+                None,
+                NotifyOperation::PostEdit,
+                [None; 3],
+                None,
+            )
+            .unwrap();
+        }
+        assert_eq!(EDGE_USE_WALKS.with(Cell::get), 1);
+        assert_eq!(VERTEX_USE_NOTICES.with(Cell::get), 12);
+        let deferred = Arc::new(AtomicU64::new(0));
+        pending_ctx.set_user_notify_callback(Some(Box::new(Listener(deferred.clone()))));
+        pending_ctx.close_candidate(scope, true);
+        assert!(deferred.load(Ordering::Relaxed) > 12);
     }
 }

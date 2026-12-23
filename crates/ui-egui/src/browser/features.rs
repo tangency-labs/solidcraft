@@ -239,7 +239,7 @@ pub(super) fn rows(app: &mut SolveApp, rows: &mut Rows<'_>, component: u64, path
                 let _ = feature_row(app, rows, acts, &here, index, depth + 1, None, mark(app, index), None);
                 window.catch_up(rows.ui());
             } else {
-                pass_over(app, rows, &here, index, &mut window, &mut key);
+                pass_over(app, rows, &here, (index, depth + 1), &mut window, &mut key);
             }
         }
         window.catch_up(rows.ui());
@@ -342,7 +342,7 @@ pub(super) fn rows(app: &mut SolveApp, rows: &mut Rows<'_>, component: u64, path
             }
             window.catch_up(rows.ui());
         } else {
-            pass_over(app, rows, &here, index, &mut window, &mut key);
+            pass_over(app, rows, &here, (index, depth + 1), &mut window, &mut key);
         }
         if fold != Some(true) {
             continue;
@@ -354,7 +354,7 @@ pub(super) fn rows(app: &mut SolveApp, rows: &mut Rows<'_>, component: u64, path
                 let _ = feature_row(app, rows, acts, &here, index, depth + 2, None, mark(app, index), Some(&mut dragged));
                 window.catch_up(rows.ui());
             } else {
-                pass_over(app, rows, &here, index, &mut window, &mut key);
+                pass_over(app, rows, &here, (index, depth + 2), &mut window, &mut key);
             }
         }
     }
@@ -452,12 +452,12 @@ impl Window {
 
 /// A feature row out of view, passed over: it takes its place, its order key is remembered (so a
 /// Shift range across it is whole), and a reveal waiting for it scrolls to where it is.
-fn pass_over(app: &mut SolveApp, rows: &mut Rows<'_>, here: &Here, index: usize, window: &mut Window, key: &mut String) {
+fn pass_over(app: &mut SolveApp, rows: &mut Rows<'_>, here: &Here, (index, depth): (usize, usize), window: &mut Window, key: &mut String) {
     let Some(id) = app.session.doc.features.get(index).map(|f| f.id) else { return };
     let rect = window.pass(rows.ui());
     write_order_key(here, id, key);
     app.tree.remember(key);
-    rows.pass(node_id(key), Selectable::Yes(0));
+    rows.pass(node_id(key), depth, Selectable::Yes(0), rect);
     if app.tree.reveal_feature.is_some() || app.tree.timeline_reveal.is_some() {
         acknowledge_reveals(app, rows.ui(), here.path, id, rect);
     }
@@ -610,7 +610,7 @@ fn folder_row(app: &mut SolveApp, rows: &mut Rows<'_>, folders: &[TimelineGroup]
     };
     let r = node_row(
         rows,
-        Spec { key: &key, ..Default::default() },
+        Spec { key: &key, item: true, class: crate::browser::class::HISTORY_FOLDER, ..Default::default() },
         Row {
             depth,
             fold: Some(open),
@@ -640,7 +640,7 @@ fn folder_row(app: &mut SolveApp, rows: &mut Rows<'_>, folders: &[TimelineGroup]
     } else if r.slow_rename || r.double {
         start_inline_rename(app, what.clone(), r.name_at());
     } else if r.clicked || (r.secondary.is_some() && !selected) {
-        pick_folder(app, rows.ui(), folder.id);
+        pick_folder(app, rows.ui(), folder.id, r.keyed);
     }
     inline_rename(app, rows.ui(), r.name_at(), &folder.name);
     if let Some(resp) = &r.resp
@@ -661,9 +661,9 @@ fn folder_row(app: &mut SolveApp, rows: &mut Rows<'_>, folders: &[TimelineGroup]
 }
 
 /// Pick a folder as the vertical History does: on its own, or added and taken away with Ctrl.
-fn pick_folder(app: &mut SolveApp, ui: &egui::Ui, folder: ObjectId) {
+fn pick_folder(app: &mut SolveApp, ui: &egui::Ui, folder: ObjectId, keyed: bool) {
     let mods = ui.input(|i| i.modifiers);
-    if mods.command || mods.ctrl {
+    if !keyed && (mods.command || mods.ctrl) {
         if let Some(at) = app.tree.picked_timeline_groups.iter().position(|id| *id == folder) {
             app.tree.picked_timeline_groups.remove(at);
         } else {
@@ -764,7 +764,7 @@ fn search_rows(app: &mut SolveApp, rows: &mut Rows<'_>, component: u64, path: &[
             let _ = feature_row(app, rows, acts, &here, index, depth + 1, None, Mark::None, None);
             window.catch_up(rows.ui());
         } else {
-            pass_over(app, rows, &here, index, &mut window, &mut order_key);
+            pass_over(app, rows, &here, (index, depth + 1), &mut window, &mut order_key);
         }
     }
     window.catch_up(rows.ui());
@@ -816,7 +816,9 @@ fn feature_row(
         app.session.item_hiding_folder(&solidcraft_engine::Session::folder_scope(path), component, folder, &id.to_string())
     };
     let (has_bodies, visible, hiding) = if is_sketch {
-        (false, crate::browser::sketch_visible(app, id), item_folder("sketches"))
+        // The open sketch is drawn even in a hidden folder.
+        let drawn_open = solidcraft_engine::view::open_sketch_drawn_at(&app.session, id, path);
+        (false, crate::browser::sketch_visible(app, id), item_folder("sketches").filter(|_| !drawn_open))
     } else if is_construction {
         (false, !app.session.visibility.hidden_origin.contains(&label), item_folder("construction"))
     } else {

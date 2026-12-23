@@ -1,0 +1,223 @@
+{
+  "area": "surfaces",
+  "bodies": {
+    "b2": {
+      "keeping_splines": false,
+      "trusted": true
+    },
+    "b4": {
+      "keeping_splines": false,
+      "trusted": true
+    },
+    "b6": {
+      "keeping_splines": false,
+      "trusted": true
+    },
+    "b8": {
+      "keeping_splines": false,
+      "trusted": true
+    }
+  },
+  "calls": [
+    {
+      "inputs": [],
+      "op": "extrude",
+      "outputs": [
+        "b1"
+      ],
+      "params": {
+        "cap": false,
+        "corner": "curvature",
+        "direction": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "distance": 40.0,
+        "draft": 0.0,
+        "profile": [
+          {
+            "line": {
+              "end": [
+                0.0,
+                0.0,
+                0.0
+              ],
+              "start": [
+                35.35533905932737,
+                35.35533905932737,
+                0.0
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                80.0,
+                0.0,
+                0.0
+              ],
+              "start": [
+                0.0,
+                0.0,
+                0.0
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "inputs": [
+        "b2"
+      ],
+      "op": "tagged",
+      "outputs": [
+        "b3"
+      ],
+      "params": {
+        "operand": 0
+      }
+    },
+    {
+      "code": {
+        "call": "offset::offset_sheet_joined",
+        "kind": 204,
+        "operation": "offset::construction::extract_sheet"
+      },
+      "continued": true,
+      "error": "the offset is refused at face 0: its offset by -21 is trimmed away by its neighbours' offsets across their sharp edges, so nothing of it is left; use a smaller distance, or offset each face on its own",
+      "inputs": [
+        "b3"
+      ],
+      "op": "offset_sheet_joined",
+      "params": {
+        "distance": -21.0
+      }
+    },
+    {
+      "inputs": [
+        "b4"
+      ],
+      "op": "offset_sheet",
+      "outputs": [
+        "b5"
+      ],
+      "params": {
+        "distance": -21.0
+      }
+    },
+    {
+      "inputs": [
+        "b6"
+      ],
+      "op": "offset_sheet",
+      "outputs": [
+        "b7"
+      ],
+      "params": {
+        "distance": -21.0
+      }
+    },
+    {
+      "inputs": [
+        "b8"
+      ],
+      "op": "tagged",
+      "outputs": [
+        "b9"
+      ],
+      "params": {
+        "operand": 0
+      }
+    },
+    {
+      "inputs": [
+        "b9"
+      ],
+      "op": "stitch",
+      "outputs": [
+        "b10"
+      ],
+      "params": {
+        "tolerance": 0.01
+      }
+    }
+  ],
+  "case": "32027-offset-l-sheet-45-past-its-limit-kept-apart",
+  "expected": {
+    "area_mm2": 5200.0,
+    "bbox": {
+      "max": [
+        80,
+        21,
+        40
+      ],
+      "min": [
+        0,
+        -14.849242404917497,
+        0
+      ]
+    },
+    "body_count": 1,
+    "boundary_edges": 8,
+    "faces": 2,
+    "method": "past 20.7107 = 50 tan 22.5 deg, leg b's offset trims away all of leg a's. Surface Offset then moves each face on its own (as corners apart) and says so in a note: two planes of 50 x 40 and 80 x 40, area 5200, in two open shells of 4 free edges each. Leg b at y = 21, x 0..80; leg a moved 21 along (1, -1)/sqrt 2, from (14.849242, -14.849242) to (50.204581, 20.506097). The L itself is removed.",
+    "shells": 2,
+    "source": "analytic",
+    "sources": [
+      "tangency-labs/solidcraft#32027"
+    ],
+    "surface_types": [
+      "plane"
+    ],
+    "valid": false,
+    "what": "an L sheet of two walls at 45 deg (50 and 80 long, 40 high) offset -21 into its wedge, where the joined offset would leave nothing of the 50 leg: the faces are kept apart, each moved on its own"
+  },
+  "expressible": true,
+  "operation_expressible": true,
+  "outcome": {
+    "ran": true,
+    "raw_counts": {
+      "edges": 8,
+      "faces": 2,
+      "vertices": 8
+    }
+  },
+  "records": "32027-offset-l-sheet-45-past-its-limit-kept-apart.bodies.json.gz",
+  "result": [
+    {
+      "body": "Off",
+      "made": "b10"
+    }
+  ],
+  "rig": {
+    "error": null,
+    "known_failing": null,
+    "measured": {
+      "area_mm2": 5200.0,
+      "body_count": 1,
+      "edges": 2,
+      "faces": 2,
+      "vertices": 2,
+      "volume_mm3": 0.0
+    },
+    "refused_with": null,
+    "status": "pass"
+  },
+  "sources": [
+    "tangency-labs/solidcraft#32027"
+  ],
+  "traced_ops": [
+    "extrude",
+    "tagged",
+    "offset_sheet_joined",
+    "offset_sheet",
+    "offset_sheet",
+    "tagged",
+    "stitch"
+  ],
+  "ungraded": [],
+  "what": "an L sheet of two walls at 45 deg (50 and 80 long, 40 high) offset -21 into its wedge, where the joined offset would leave nothing of the 50 leg: the faces are kept apart, each moved on its own",
+  "why_not": []
+}
