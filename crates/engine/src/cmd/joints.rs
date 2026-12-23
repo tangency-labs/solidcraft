@@ -347,6 +347,8 @@ fn reexpress_and_recouple(doc: &mut Document, st: &ModelState) {
     set_reexpressed_studies(doc, changed);
     let changed = recoupled(doc, st);
     set_recoupled(doc, changed);
+    let offsets = relinked_offsets(doc);
+    set_relinked_offsets(doc, offsets);
 }
 
 fn reexpressed_studies(doc: &Document) -> Vec<(usize, usize, Vec<(f64, f64)>)> {
@@ -415,11 +417,15 @@ fn recouple(s: &mut Session) {
     }
     let offsets = relinked_offsets(&s.doc);
     if !offsets.is_empty() {
-        let doc = s.doc_mut();
-        for (i, o) in offsets {
-            if let Some(l) = doc.assembly.links.get_mut(i) {
-                l.offset = o;
-            }
+        set_relinked_offsets(s.doc_mut(), offsets);
+    }
+}
+
+/// Store the offsets [`relinked_offsets`] worked out.
+fn set_relinked_offsets(doc: &mut Document, offsets: Vec<(usize, f64)>) {
+    for (i, o) in offsets {
+        if let Some(l) = doc.assembly.links.get_mut(i) {
+            l.offset = o;
         }
     }
 }

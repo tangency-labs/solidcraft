@@ -1015,8 +1015,9 @@ const COPIES_IN_A_QUIET_FRAME: usize = 3;
 /// copy of the session with those values stored and solved has them, to the last bit, and the
 /// values the solve leaves are the same: on a rail with a cross slide, the same with the rail's
 /// offset an expression, then with limits on the rail that a value tried past them is held to, then
-/// with the cross slide's value an expression that a value tried for it goes back to, and a
-/// four-bar, whose loop the solve closes again.
+/// with the cross slide's value an expression that a value tried for it goes back to, with the cross slide
+/// linked to the rail by an offset that is an expression, and a four-bar, whose loop the solve
+/// closes again.
 #[test]
 fn a_joint_tried_alone_places_the_design_as_a_copy_of_the_session_does() {
     use std::collections::BTreeMap;
@@ -1060,6 +1061,15 @@ fn a_joint_tried_alone_places_the_design_as_a_copy_of_the_session_does() {
         j.exprs.set_value(0, Some("gap * 4".into()));
     }
     super::resolve_uncaptured(&mut s, solidcraft_doc::joints::Analysis::Placement);
+    check(&s, &slides);
+    // The cross slide linked to the rail by an offset given as an expression, the offset stored
+    // another than the expression's: both work it out again before they solve.
+    let mut s = blocks_on_a_rail_with_a_cross_slide();
+    run(&mut s, "parameters.add", json!({"name": "gap", "expression": "1.5 mm"}));
+    run(&mut s, "joint.motion_link", json!({"a": "Rail", "b": "Cross", "ratio": 1, "offset": "gap"}));
+    for l in &mut s.doc_mut().assembly.links {
+        l.offset = 40.0;
+    }
     check(&s, &slides);
     let (s, _, _) = four_bar();
     let turns: [&[(&str, Vec<f64>)]; 3] = [&[("Crank", vec![0.3])], &[("Crank", vec![-1.1])], &[("Rocker", vec![0.2])]];
