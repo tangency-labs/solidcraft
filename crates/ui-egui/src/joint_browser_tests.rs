@@ -213,7 +213,18 @@ fn drivable_joints_exclude_rigid_suppressed_self_and_zero_dof_pairs() {
         j.limits = vec![Some((-1.0, 1.0)); limits];
         j
     };
-    let link = |a: u64, b: u64| MotionLink { a, ia: 0, b, ib: 0, ratio: 1.0, offset: 0.0, coupling: None, lift: Vec::new(), carried_cam: false };
+    let link = |a: u64, b: u64| MotionLink {
+        a,
+        ia: 0,
+        b,
+        ib: 0,
+        ratio: 1.0,
+        offset: 0.0,
+        coupling: None,
+        lift: Vec::new(),
+        carried_cam: false,
+        offset_expr: None,
+    };
     let pair = (ground.min(part), ground.max(part));
     let other_pair = (part.min(other), part.max(other));
     let dof = BTreeMap::from([(ground, 0), (part, 1), (other, 2)]);
@@ -1988,6 +1999,58 @@ fn weld_symbols_find_again_only_the_joints_a_change_touches() {
     h.app.run("edit.undo", json!({})).unwrap();
     assert_eq!(places(&h), first, "back where it was");
     assert!(crate::model_weld_symbols::tie_calls() <= calls + 2, "the undone weld alone is found again");
+}
+
+/// A configuration row that turns a weld off leaves no symbol for it on the model, and turning it
+/// back on brings the symbol back where it was (#24180 W36).
+#[test]
+fn a_weld_a_configuration_suppresses_shows_no_symbol() {
+    let mut h = Harness::new();
+    let ids = plated_base(&mut h, 2, 20.0, false);
+    let first = places(&h);
+    assert_eq!(first.iter().map(|p| p.0).collect::<Vec<_>>(), ids, "both symbols");
+    h.app.run("config.configure", json!({"welds": [ids[0]]})).unwrap();
+    h.app.run("config.row", json!({"name": "Without W1", "values": {"suppress_weld:W1": true}})).unwrap();
+
+    // (a suppressed weld is listed with its place, but not drawn)
+    let drawn = |h: &Harness| crate::model_weld_symbols::worked(&h.app).iter().filter(|w| !w.suppressed).map(|w| w.id).collect::<Vec<_>>();
+    h.app.run("config.activate", json!({"row": "Without W1"})).unwrap();
+    assert_eq!(drawn(&h), [ids[1]], "W1 is off: no symbol");
+    h.app.run("config.activate", json!({"row": "Default"})).unwrap();
+    assert_eq!((drawn(&h), places(&h)), (ids, first), "W1 is on again: its symbol is back");
+}
+
+/// A weld column in the configurations panel works like the other suppression columns: its heading
+/// says what it does, its cells are check boxes, and × takes it out with its cells.
+#[test]
+fn a_weld_column_in_the_configurations_panel_has_boxes_and_can_be_removed() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.call("ui.resize", json!({"width": 1600, "height": 1200}));
+    let ids = plated_base(&mut h, 2, 20.0, false);
+    h.app.run("config.configure", json!({"welds": ids})).unwrap();
+    h.app.run("config.row", json!({"name": "Bare"})).unwrap();
+    h.app.start("config.table");
+    h.frames(4);
+
+    h.step(&json!({"click": {"handle": "config:cell:Bare:suppress_weld:W1"}})).unwrap();
+    h.frames(2);
+    let suppressed = |h: &Harness| h.app.session.doc.welds.iter().map(|w| w.suppressed).collect::<Vec<_>>();
+    h.step(&json!({"click": {"handle": "config:activate:Bare"}})).unwrap();
+    h.frames(4);
+    assert_eq!(suppressed(&h), [true, false], "the box ticked for W1 alone");
+    h.step(&json!({"click": {"handle": "config:activate:Default"}})).unwrap();
+    h.frames(4);
+
+    let heading = crate::scenario::rect_of("dialog:column:configuration_table:Suppress Weld: W1").unwrap();
+    h.step(&json!({"move": [heading.center().x, heading.center().y]})).unwrap();
+    h.frames(2);
+    let remove = crate::scenario::rect_of("dialog:button:Suppress Weld: W1:×").unwrap();
+    h.step(&json!({"click": [remove.center().x, remove.center().y]})).unwrap();
+    h.frames(4);
+    let configs = &h.app.session.doc.configs;
+    assert_eq!(configs.columns, [solidcraft_engine::doc::config::Column::SuppressWeld(ids[1])]);
+    assert!(configs.rows.iter().all(|row| row.cells.len() == 1), "its cells went with it");
 }
 
 /// Moving a symbol by `weld.symbol.place` asks the kernel for nothing: the joint is where it was.

@@ -105,6 +105,7 @@ mod concave_nxn;
 mod corner_marks;
 mod ease;
 mod edge_refusals;
+mod end_rib_knees;
 pub(crate) mod finish;
 pub mod fit_size;
 mod keep_features;
@@ -122,6 +123,7 @@ mod tangent_rollover;
 mod touching_rails;
 mod trace_reach;
 mod trim_at_creases;
+pub(in crate::blend) use trim_at_creases::straight_seam;
 mod two_offsets;
 
 thread_local! {
@@ -581,6 +583,9 @@ struct SessionObjects<'target> {
     /// station, which main keeps on one offset: the held chamfer's room checks
     /// (`check_station_room`) are theirs alone.
     open_held_chamfers: Vec<EdgeId>,
+    /// (not upstream, #36730) The edges beside a curved face that keep their own offset where
+    /// their chain's edges between planes have another (`steady_beside_planes`).
+    own_offset_chamfers: Vec<EdgeId>,
     /// (not upstream) How knife edges take a chamfer's distances
     /// ([`FilletSession::set_chamfers_as_before`]).
     measure: ChamferMeasure,
@@ -1550,6 +1555,83 @@ fn end_passing_over_end_face(
     Ok(failure.into_error())
 }
 
+/// The approximation tolerance of the live solver `id`.
+///
+/// # Errors
+/// [`SolidError::InvalidInput`] for a solver that is not live.
+fn approximation_tolerance(solvers: &[Option<SolverObject>], id: FilletSolverId) -> Result<f64> {
+    solvers
+        .get(id.0 as usize)
+        .and_then(Option::as_ref)
+        .map(|solver| solver.base().this_approx_tol_3d())
+        .ok_or_else(|| invalid("solver is not live in this session"))
+}
+
+/// Not upstream: the failure `error` of End `failed`'s vertices, where it is a rail that does not
+/// meet the end face's surface, and that rail meets the surface nowhere even closed round its
+/// axis ([`reach::a_rail_passes_over_the_closed_face`]): the blend refused as too large
+/// (`EndPassesOverEndFace`), noted at the End's vertex, with no size. Asked after
+/// [`end_passing_over_end_face`], which names the size where it can. `error` as it is otherwise,
+/// or where the test fails.
+///
+/// [`reach::a_rail_passes_over_the_closed_face`]: crate::blend::fillet_corner::topology::nx1_end::reach::a_rail_passes_over_the_closed_face
+///
+/// # Errors
+/// [`SolidError::Unported`] and a cancellation from the test.
+#[allow(clippy::too_many_arguments)] // the session's borrowed object stores
+fn end_missing_its_closed_end_face(
+    k: &Kernel,
+    target: &Brep,
+    pseudo: &FilletBrep,
+    solvers: &[Option<SolverObject>],
+    extended_surfaces: &BTreeMap<FaceId, Surface>,
+    corners: &[FilletCorner],
+    failed: usize,
+    executive: &mut FilletExecutive<FilletObject>,
+    error: SolidError,
+) -> Result<SolidError> {
+    use crate::blend::fillet_executive::NoRoomReason;
+    use crate::error::blend::BlendFailure;
+    let (Some(corner), Some(BlendFailure::RailMissesEndSurface { .. })) =
+        (corners.get(failed), error.root_cause().blend_failure())
+    else {
+        return Ok(error);
+    };
+    match crate::blend::fillet_corner::topology::nx1_end::reach::a_rail_passes_over_the_closed_face(
+        k,
+        target,
+        pseudo,
+        corner,
+        |id| approximation_tolerance(solvers, id),
+        extended_surfaces,
+    ) {
+        Ok(true) => {}
+        Err(e) if e.is_unported_or_cancelled() => return Err(e),
+        Ok(false) | Err(_) => return Ok(error),
+    }
+    let vertex = corner.filleted_vertex();
+    let location = match vertex {
+        Some(v) => crate::topology::vertex::point(target, v).ok(),
+        None => None,
+    };
+    executive.error.note_vertex_error(
+        vertex.map(|v| FilletObject::Topology(FilletBody::Target, EntityRef::Vertex(v))),
+        location,
+        crate::blend::fillet_geom::p1::FilStatus::Failure,
+        crate::blend::fillet_geom::p1::FilletErrorType::NoRoom,
+        Some("Fillet Error: the blend's contact line passes over the whole of the face the blend ends on, so no section of that face ends it (the blend is larger than the faces allow)"),
+    );
+    executive.error.no_room = Some(NoRoomReason::EndPassesOverEndFace);
+    let mut failure = crate::error::Failure::new(
+        error.operation(),
+        BlendFailure::NoRoom(NoRoomReason::EndPassesOverEndFace),
+    );
+    if let Some(v) = vertex {
+        failure = failure.at(EntityRef::Vertex(v));
+    }
+    Ok(failure.caused_by(error).into_error())
+}
+
 /// Not the fork's (#3465): the failure `error` of End `failed`'s edges, where it is no refusal
 /// already and a rail of the End runs past the end of its side edge onto the face its end face
 /// runs on into tangentially ([`end_face_runs_on_past_a_side_edge`]), as the refusal of a
@@ -2275,6 +2357,7 @@ impl<'target> FilletSession<'target> {
                 band_cut_cache: None,
                 knife_chamfers: Vec::new(),
                 open_held_chamfers: Vec::new(),
+                own_offset_chamfers: Vec::new(),
                 measure: ChamferMeasure::Exact,
                 bands_crossing_past_ends: Vec::new(),
                 run_ons_along_rails: Vec::new(),
@@ -2867,6 +2950,7 @@ impl<'target> FilletSession<'target> {
         let set_back_vertices = &*set_back_vertices;
         let set_back_fills = &*set_back_fills;
         let expected_corners = self.executive.filleted_vertices.len();
+        let split_ends_at_notches = self.executive.split_ends_at_notches;
         let mut completed_corners = 0;
         let mut unclassified_roll_over = false;
         let mut roll_over_refusal = None;
@@ -3106,6 +3190,8 @@ impl<'target> FilletSession<'target> {
                 // chain meets the cliff, looks for rail ends across the cliff's tangent seam;
                 // its other corners are made as in any pass
                 corner.roll_over = roll_over_ends.contains(&vertex);
+                // (#34108) the End split along a notch's line, as the session's caller asked
+                corner.split_at_notch = split_ends_at_notches;
                 // #22151: the Mixed corner of a round is a Coons fill, no rolling ball's
                 // surface: refused at its vertex, and noted as the Roll-over's cusp, which the
                 // caller builds in two passes, B1 first (`rollover::classify_cusp`). Two
@@ -3963,6 +4049,16 @@ impl<'target> FilletSession<'target> {
         self.objects.roll_over_ends = ends;
     }
 
+    /// Not upstream: the session builds the pieces of edges split where their ball's contact
+    /// crosses a tangent seam ([`crate::blend::contact_crossings`]). Only then do its solvers
+    /// take the roll-over's and corners' handling of a piece's end on that seam
+    /// ([`crate::blend::fillet_solver::p1::FilletSolver::seam_split`]); every other session
+    /// rolls over and builds corners as before. Off by default. Set it before
+    /// [`Self::create_corners`], which rolls the rounds over.
+    pub fn set_seam_split(&mut self, on: bool) {
+        self.executive.seam_split = on;
+    }
+
     /// Not the fork's (owner 2026-12-06: overflow builds): whether a concave blend (one that
     /// adds material) whose rail runs off its face across convex rims is trimmed by the
     /// planar walls beyond them (keep-surface overflow) instead of refused as a concave
@@ -3989,6 +4085,16 @@ impl<'target> FilletSession<'target> {
     /// [`Self::create_corners`], which decides it.
     pub fn set_keep_edges(&mut self, keep: bool) {
         self.executive.keep_edges = keep;
+    }
+
+    /// Not upstream (tangency-labs/solidcraft#34108): whether an Nx1 End whose two side edges
+    /// lie on two faces meeting at the vertex along a straight notch edge is built split along
+    /// the notch's line, each part of its cap on its own face. Off (the default): the End keeps
+    /// its cap on one face, as every round that builds so is built. A caller turns it on to
+    /// build again a round whose first construction left no valid body (the ops blend, after
+    /// its pointer check failed). Set it before [`Self::create_corners`], which reads it.
+    pub fn set_split_ends_at_notches(&mut self, split: bool) {
+        self.executive.split_ends_at_notches = split;
     }
 
     /// Whether chamfers are made as designs saved before their sizes were measured exactly were
@@ -4181,6 +4287,22 @@ impl<'target> FilletSession<'target> {
         self.executive.fit_open_limit()
     }
 
+    /// Not the fork's: whether the blends were refused for taking polygon faces whole
+    /// exactly at their limit ([`FilletExecutive::polygons_at_their_limit`]): every such face
+    /// a point or a segment within the edges' tolerance, none taken past it.
+    #[must_use]
+    pub fn polygons_taken_at_their_limit(&self) -> bool {
+        self.executive.polygons_at_their_limit
+    }
+
+    /// Not the fork's: whether the blends take some polygon face nearly whole, a strip of it
+    /// narrower than the fit margin left, none past its limit
+    /// ([`FilletExecutive::polygons_near_their_limit`]).
+    #[must_use]
+    pub fn polygons_near_their_limit(&self) -> bool {
+        self.executive.polygons_near_their_limit
+    }
+
     /// `GetFitRadius`, `GetFitEdge`, `GetFitKind` (the fork's, tangency-labs/smlib#79
     /// a3d6d81): with a refusal as too large ([`ErrorInfo::no_room_reason`]), the largest
     /// size that builds the refused blend and its edge, computed from the refusal's cause;
@@ -4270,6 +4392,15 @@ impl<'target> FilletSession<'target> {
     /// it, so set it after preparing the edges.
     pub fn set_do_piecewise_merge(&mut self, do_piecewise_merge: bool) {
         self.executive.options.piecewise_merge = do_piecewise_merge;
+    }
+
+    /// Not upstream: whether `DoFilleting` also keeps the pins and holes standing in the band
+    /// of a concave round, which fills the corner over them: a pin's own walls cut the round,
+    /// and a hole's walls are continued up to it. Without it such a feature is left to the
+    /// merge, which may take it out with no error. `SetFilletParameters` resets it, so set it
+    /// after preparing the edges.
+    pub fn set_keep_features_in_fills(&mut self, keep: bool) {
+        self.executive.options.keep_in_fills = keep;
     }
 
     /// `SmEdge::GetBlendEdgeuse` of a target edge.
@@ -4397,6 +4528,31 @@ impl<'target> FilletSession<'target> {
 const OP_NOTE_OPEN_END: &str = "blend::fillet_executive::session::note_open_end";
 
 impl CornerEdgeAccess<FilletObject> for SessionObjects<'_> {
+    fn edges_reach_rail_ends(&mut self, k: &Kernel) -> Result<bool> {
+        let Self {
+            target,
+            pseudo,
+            solvers,
+            corners,
+            extended_surfaces,
+            ..
+        } = self;
+        // A search that fails keeps the end faces as the topology continued them, as before this
+        // step, so it cannot refuse a blend that built without it: only a cancel or an unported
+        // path passes through. A blend too large for its end face (`false`) is still refused.
+        match crate::blend::fillet_corner::topology::nx1_end::reach::reach_rail_ends(
+            k,
+            target,
+            pseudo,
+            corners,
+            |id| approximation_tolerance(solvers, id),
+            extended_surfaces,
+        ) {
+            Err(e) if e.is_unported_or_cancelled() => Err(e),
+            Err(_) => Ok(true),
+            reached => reached,
+        }
+    }
     fn edges_adjust_tangent(
         &mut self,
         _k: &mut Kernel,
@@ -4496,7 +4652,15 @@ impl CornerEdgeAccess<FilletObject> for SessionObjects<'_> {
                 if !exact {
                     use crate::blend::blend_corner::section_mitre;
                     if let Some(pair) = section_mitre::section_pair(k, pseudo, e)? {
-                        section_mitre::section_mitre_curve(k, target, pseudo, corner, e, pair)?;
+                        // a G2 pair keeps its trace, as on main, wherever the section mitre
+                        // is not made (not proved, or any other failure but a cancel: pseudo
+                        // is written only once the mitre is made)
+                        let g2 = pair.order() == 2;
+                        match section_mitre::section_mitre_curve(k, target, pseudo, corner, e, pair)
+                        {
+                            Err(err) if g2 && !err.is_cancelled() => {}
+                            made => made?,
+                        }
                     }
                 }
             }
@@ -4720,6 +4884,7 @@ impl CornerEdgeAccess<FilletObject> for SessionObjects<'_> {
                 executive.options.global_merge = true;
             }
         }
+        corner.place_run_into_end_face(target, pseudo)?;
         let mut context = SessionCornerEdgeContext {
             k: &mut *k,
             target,
@@ -6466,7 +6631,13 @@ impl FaceShrinkAccess<FilletObject> for SessionObjects<'_> {
             .intermediate
             .as_mut()
             .ok_or_else(|| invalid("intermediate body is not allocated"))?;
-        crate::topology::brep::p3::seed_records(&mut self.notification_records, body, &key_of);
+        crate::topology::brep::p3::seed_records_since(
+            &mut self.notification_records,
+            body,
+            &key_of,
+        );
+        k.work_counters
+            .add_fillet_record_visits(self.notification_records.take_visits());
         crate::topology::brep::p3::with_lent_context(k, |k, context| {
             let mut env = crate::topology::edge::NotifyEnv {
                 records: &mut self.notification_records,
@@ -7389,7 +7560,13 @@ impl SessionObjects<'_> {
             .notify_serial()
             .ok_or_else(|| invalid("intermediate body has no kernel identity"))?;
         let key_of = |entity| crate::topology::brep::p3::topology_ref(serial, entity);
-        crate::topology::brep::p3::seed_records(&mut self.notification_records, body, &key_of);
+        crate::topology::brep::p3::seed_records_since(
+            &mut self.notification_records,
+            body,
+            &key_of,
+        );
+        k.work_counters
+            .add_fillet_record_visits(self.notification_records.take_visits());
         crate::topology::brep::p3::with_lent_context(k, |k, context| {
             let mut env = crate::topology::edge::NotifyEnv {
                 records: &mut self.notification_records,
@@ -10198,7 +10375,7 @@ impl FilletParametersAccess<FilletObject> for SessionObjects<'_> {
 ///
 /// # Errors
 /// Those of the topology walks and the seam and tangency tests.
-pub(crate) fn runs_on_across_seams(
+pub fn runs_on_across_seams(
     k: &Kernel,
     target: &mut Brep,
     edges: &[EdgeId],
@@ -11589,7 +11766,7 @@ impl CornerVertexAccess<FilletObject> for SessionObjects<'_> {
                     extended_surfaces,
                     ..
                 } = self;
-                Err(end_passing_over_end_face(
+                let e = end_passing_over_end_face(
                     k,
                     target,
                     pseudo,
@@ -11598,6 +11775,17 @@ impl CornerVertexAccess<FilletObject> for SessionObjects<'_> {
                     corners.as_slice(),
                     id.0 as usize,
                     true,
+                    executive,
+                    e,
+                )?;
+                Err(end_missing_its_closed_end_face(
+                    k,
+                    target,
+                    pseudo,
+                    solvers.as_slice(),
+                    extended_surfaces,
+                    corners.as_slice(),
+                    id.0 as usize,
                     executive,
                     e,
                 )?)

@@ -1356,6 +1356,35 @@ fn move_loopuse_first(
     Ok(())
 }
 
+/// (not upstream) Makes `l` its face's first loop: its two loop uses go to the head of their
+/// face uses' lists, as [`fix_trim_loop_order`] moves the outer loop, and the face's loop list
+/// follows. Nothing else changes.
+///
+/// # Errors
+///
+/// `SM_ERR_NULL_POINTER` for a loop without both loop uses or a loop use without face use;
+/// those of the topology reads.
+pub(crate) fn put_loop_first(b: &mut Brep, l: LoopId) -> Result<()> {
+    let (lu_a, lu_b) = lu1::loop_loopuses(b, l)?;
+    let lu_b = lu_b.ok_or_else(|| null("loop without second loop use"))?;
+    for lu in [lu_a, lu_b] {
+        let fu = b
+            .loopuse(lu)?
+            .faceuse
+            .ok_or_else(|| broken_link(LU_NO_FU))?;
+        move_loopuse_first(b, fu, lu)?;
+    }
+    let f = b.loop_(l)?.face;
+    let loops = &mut b.face_mut(f)?.loops;
+    if loops.contains(&l) {
+        let rest = std::mem::take(loops);
+        *loops = std::iter::once(l)
+            .chain(rest.into_iter().filter(|&x| x != l))
+            .collect();
+    }
+    Ok(())
+}
+
 /// Why a loop use of a face's loop has no face use.
 const LU_NO_FU: &str = "a loop use of the face's loop has no face use, though a face's loop \
                         uses sit in its face uses";
