@@ -1635,6 +1635,78 @@ fn remate_edges_beside(
     Ok(())
 }
 
+/// How many times its tolerance a common edge must be long to be read with the others
+/// ([`short_edges_last`]).
+const SHORT_EDGE: f64 = 100.0;
+
+/// Not upstream (#38141): the common edges with their mates, in the merge's order, but with those
+/// no longer than [`SHORT_EDGE`] times their tolerance after all others. The first edge a face is
+/// met at gives its class, and that class floods every face joined to it, so the order decides
+/// which edge is believed. Where two walls part by about the tolerance, they cross in edges hardly
+/// longer than it, and the radial sector there can read either side. A disc 1e-5 wider than a
+/// screwed groove, ramped along it, met the groove's wall in an edge 2.2e-4 long at a tolerance
+/// of 2e-5: read first, it kept every face of the part and dropped the disc, and the cut came
+/// back as no cut, where the edges millimetres long beside it read right. Read only where the
+/// merge's own order is proved wrong ([`undivided`]): elsewhere a short edge can be the one that
+/// reads right (two boxes overlapping in a strip 1e-5 deep).
+///
+/// # Errors
+///
+/// A dangling edge; those of evaluating an edge's curve.
+fn short_edges_last(
+    kernels: &BooleanKernels<'_>,
+    primary: &Brep,
+    other: &Brep,
+    state: &ManifoldState,
+) -> Result<Vec<(EdgeId, EdgeId)>> {
+    let mut pairs = Vec::with_capacity(state.edges.len());
+    let mut short = Vec::new();
+    for (&e, &oe) in state.edges.iter().zip(&state.other_edges) {
+        let edge = primary.edge(e)?;
+        let tolerance = edge.tolerance.max(other.edge(oe)?.tolerance);
+        let is_short = match edge.curve.as_ref() {
+            Some(curve) => {
+                let at =
+                    |t: f64| curve.evaluate_point(&*kernels.primary, edge.interval.evaluate(t));
+                let (start, middle, end) = (at(0.0)?, at(0.5)?, at(1.0)?);
+                (middle - start).length() + (end - middle).length() <= SHORT_EDGE * tolerance
+            }
+            None => false,
+        };
+        if is_short {
+            short.push((e, oe));
+        } else {
+            pairs.push((e, oe));
+        }
+    }
+    pairs.append(&mut short);
+    Ok(pairs)
+}
+
+/// Which common edges the merge reads its classes from first (#38141).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EdgeOrder {
+    /// The order they come in.
+    Merge,
+    /// The short ones last ([`short_edges_last`]).
+    ShortLast,
+    /// The order they come in, for good: the other settled nothing.
+    MergeAgain,
+}
+
+/// Whether the classes in `faces` make the result one operand whole, or nothing, though the
+/// operands have common edges: none of the second operand's faces is kept and the first's are
+/// all kept or all deleted, or, in a union or an intersection, the reverse. (A difference whose
+/// walls all come from the second operand is no such result: it keeps those faces.)
+fn undivided(operation: BooleanOperation, faces: &Faces) -> bool {
+    let first_or_nothing =
+        faces.other_keep.is_empty() && (faces.delete.is_empty() || faces.keep.is_empty());
+    let second = operation != BooleanOperation::Difference
+        && faces.keep.is_empty()
+        && faces.other_delete.is_empty();
+    first_or_nothing || second
+}
+
 // One direction of the common-edge face classification. Coincidence is always
 // recorded primary-to-other, including when reached from an other edge use.
 fn classify_edge_faces(
@@ -4085,6 +4157,8 @@ fn editing_stages(
     let other_adjacent_solids = adjacent_solid_regions(other, true, intersector)?;
     let marks = (lock.mark_type1(), lock.mark_type2());
     let mut settled = false;
+    let mut order = EdgeOrder::Merge;
+    let mut contradicted = None;
     for _ in 0..10 {
         for &f in faces.keep.iter().chain(&faces.delete) {
             if let Some(of) = intersector.face_mate(f) {
@@ -4128,12 +4202,16 @@ fn editing_stages(
         let mut done = true;
         // A snapshot is required: coincidence repair can invalidate the current
         // common-edge lists and forces a new outer iteration before continuing.
-        let edge_pairs: Vec<_> = state
-            .edges
-            .iter()
-            .copied()
-            .zip(state.other_edges.iter().copied())
-            .collect();
+        let edge_pairs = if order == EdgeOrder::ShortLast {
+            short_edges_last(kernels, primary, other, state)?
+        } else {
+            state
+                .edges
+                .iter()
+                .copied()
+                .zip(state.other_edges.iter().copied())
+                .collect()
+        };
         for (e, oe) in edge_pairs {
             if !classify_edge_faces(
                 kernels,
@@ -4167,6 +4245,32 @@ fn editing_stages(
             }
         }
         if done {
+            // Not upstream (#38141): classes that make the result one operand whole, one of them
+            // contradicted by a point (`sector_conflict`), came from an edge read wrong: they are
+            // read once more (`short_edges_last`). That reading stands only where it divides an
+            // operand and no point contradicts it; otherwise the merge's own is taken again, and
+            // refused at the end if it still divides neither.
+            match order {
+                EdgeOrder::Merge if !state.edges.is_empty() && undivided(operation, faces) => {
+                    contradicted =
+                        open_loop_evidence(kernels, primary, other, state, operation, faces)?;
+                    if contradicted.is_some() {
+                        order = EdgeOrder::ShortLast;
+                        continue;
+                    }
+                }
+                EdgeOrder::ShortLast => {
+                    if undivided(operation, faces)
+                        || open_loop_evidence(kernels, primary, other, state, operation, faces)?
+                            .is_some()
+                    {
+                        order = EdgeOrder::MergeAgain;
+                        continue;
+                    }
+                    contradicted = None;
+                }
+                EdgeOrder::Merge | EdgeOrder::MergeAgain => {}
+            }
             settled = true;
             break;
         }
@@ -4191,6 +4295,8 @@ fn editing_stages(
     if operation != BooleanOperation::ExtractSeparate {
         repair_lists(primary, other, operation, faces)?;
     }
+    // The stages above can still divide an operand; where they do not, the contradiction stands.
+    let contradicted = contradicted.filter(|_| undivided(operation, faces));
     if operation == BooleanOperation::ImprintClassify || options.imprint_and_classify_faces {
         label_classification(state, intersector, faces, attributes)?;
         return Ok(true);
@@ -4399,7 +4505,7 @@ fn editing_stages(
             );
         }
     }
-    if let Some(conflict) = open_loop {
+    if let Some(conflict) = open_loop.or(contradicted) {
         if let Some(crossing) = crossing {
             return Err(SolidError::boolean(OP, crossing));
         }

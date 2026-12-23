@@ -404,7 +404,9 @@ pub enum BooleanFailure {
     /// operand's boundary, found off another common edge, `edge`, where its radial sector
     /// gives the other class
     /// (`docs/booleans.md` §8, "an intersection loop stays open across a cut"): the flood
-    /// crossed a gap in the cut, so its class is wrong for part of the set. The face and edge
+    /// crossed a gap in the cut, so its class is wrong for part of the set. Also where the loop
+    /// counts as closed, but the classes divide neither operand and such a point contradicts one
+    /// (#38141: an operand would come back whole, or be lost). The face and edge
     /// stay in the fields; the message names neither, and is the one [`Self::LOOP_LEFT_OPEN`] of
     /// both refusals of an open loop, so it reads the same however the B-rep's arenas are
     /// numbered and whichever refusal a platform reaches first. Class `failed`.
