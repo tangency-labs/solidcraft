@@ -6429,6 +6429,85 @@ fn transform_face_refuses_an_inverted_box_and_restores_its_input() {
     assert!(rel(volume(&b), ABC) <= 1e-9);
 }
 
+/// solidcraft#36753: a block of 60 x 50 x 20 with a pocket, a bore through the pocket's floor and a
+/// closed hollow (a ball) under it. The bore keeps the turned floor from closing, so the move
+/// is refused as it is without the hollow; the block's open skin was dropped and the hollow,
+/// filled, came back as the part. A separate piece (a cube beside the block, or one inside a box
+/// hollow) was left the same way, and the move is refused with it too. With no bore and a move that stops short of the ball, the floor
+/// goes down 1 at its middle line and the move builds: the block less the pocket, now
+/// 15.64 + 1 deep on average, and the ball.
+#[test]
+fn transform_face_does_not_keep_a_hollow_as_the_part() {
+    all_fixes();
+    let cut = |a: Body, b: Body| {
+        crate::boolean::boolean(a, b, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap()
+    };
+    let pocketed = || {
+        let pocket = make_box([16.44, 10.52, 4.36], [13.86, 11.39, 20.0]).unwrap();
+        cut(make_box([0.0; 3], [60.0, 50.0, 20.0]).unwrap(), pocket)
+    };
+    let hollowed = |b: Body| cut(b, make_sphere([24.49, 16.685, 2.18], 0.45).unwrap());
+    let bored = |b: Body| {
+        let bore = make_cylinder([0.0; 3], 0.91, 52.0).unwrap();
+        let along_y = crate::affine::rotation([0.0; 3], [1.0, 0.0, 0.0], -PI / 2.0).unwrap();
+        bore.transform(&along_y).unwrap();
+        let to = crate::affine::translation([29.79, -1.0, 4.03]).unwrap();
+        bore.transform(&to).unwrap();
+        cut(b, bore)
+    };
+    let middle = [23.37, 16.215, 4.36];
+    let turn = |b: &Body, by: f64, degrees: f64| {
+        let o = order(b);
+        let floor = through(b, &o, middle);
+        transform_face(
+            b,
+            &o,
+            floor,
+            [0.0, 0.0, by],
+            middle,
+            [0.0, 1.0, 0.0],
+            degrees * PI / 180.0,
+        )
+    };
+    let joined = |b: Body, corner: [f64; 3]| {
+        let cube = make_box(corner, [5.0; 3]).unwrap();
+        crate::boolean::boolean(b, cube, crate::BooleanOp::Union)
+            .unwrap()
+            .unwrap()
+    };
+    let beside = |b: Body| joined(b, [80.0, 0.0, 0.0]);
+    let boxed = |b: Body| {
+        let hollow = make_box([40.0, 34.0, 4.0], [12.0; 3]).unwrap();
+        joined(cut(b, hollow), [43.0, 37.0, 7.0])
+    };
+    for b in [
+        bored(pocketed()),
+        hollowed(bored(pocketed())),
+        beside(bored(pocketed())),
+        beside(hollowed(bored(pocketed()))),
+        boxed(bored(pocketed())),
+    ] {
+        let (whole, counts) = (volume(&b), b.counts().unwrap());
+        let moved = turn(&b, -5.95, 8.64);
+        assert!(moved.is_err(), "{moved:?}: {}", volume(&b));
+        assert_eq!(b.counts().unwrap(), counts);
+        assert!(rel(volume(&b), whole) <= 1e-12);
+        b.check_solid().unwrap();
+    }
+    let ball = 4.0 / 3.0 * PI * 0.45 * 0.45 * 0.45;
+    let block = 60_000.0 - 13.86 * 11.39 * 16.64;
+    for (b, want) in [
+        (hollowed(pocketed()), block - ball),
+        (beside(hollowed(pocketed())), block - ball + 125.0),
+        (boxed(pocketed()), block - 1728.0 + 125.0),
+    ] {
+        assert!(turn(&b, -1.0, 3.0).unwrap());
+        assert!(rel(volume(&b), want) <= 1e-9, "{} not {want}", volume(&b));
+    }
+}
+
 #[test]
 fn transform_face_checks_inputs_before_accepting_identity() {
     all_fixes();
