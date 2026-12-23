@@ -1560,9 +1560,13 @@ fn the_button_that_ends_a_mode_is_no_surface_finish_in_any_language() {
         assert_eq!(button("de", id), "Fertigstellen");
         for catalog in crate::i18n::LOCALES {
             let surface = solidcraft_ui_text::Locale::for_language(catalog.id).text("ui.design_properties.finish");
-            // A language without a text of its own shows the English one for both.
-            if surface != "Finish" {
-                assert_ne!(button(catalog.id, id), surface, "{id} in {}", catalog.id);
+            let button = button(catalog.id, id);
+            // Where the button is in English, so may the surface be. Elsewhere an English "Finish"
+            // for the surface is no text of its own: a table heading looks its label up as a
+            // message, and shows the button's word for it.
+            if button != "Finish" {
+                assert_ne!(surface, "Finish", "{}", catalog.id);
+                assert_ne!(button, surface, "{id} in {}", catalog.id);
             }
         }
     }
