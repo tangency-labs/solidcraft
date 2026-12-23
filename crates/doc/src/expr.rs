@@ -651,11 +651,20 @@ fn lex_spans(s: &str) -> Result<Vec<(Tok, usize, usize)>, DocError> {
             out.push((Tok::Op(c), at(i), at(i + 1)));
             i += 1;
         } else {
-            return Err(DocError::Expr(format!("unexpected `{c}`")));
+            // Comparisons are functions here, not operators: name them, or `if(n > 0, …)` reads
+            // as if expressions could not choose at all.
+            let equals = |k: usize| cs.get(k).is_some_and(|(_, d)| *d == '=');
+            let compares = matches!(c, '<' | '>' | '!') || (c == '=' && (equals(i + 1) || i.checked_sub(1).is_some_and(equals)));
+            let hint = if compares { COMPARE_HINT } else { "" };
+            return Err(DocError::Expr(format!("unexpected `{c}`{hint}")));
         }
     }
     Ok(out)
 }
+
+/// Follows the refusal of a comparison operator (`<`, `>`, `!`, `==`).
+const COMPARE_HINT: &str =
+    ": compare with functions, gt(a, b), lt, ge, le, eq or ne (1 when true, else 0), and choose with if(condition, then, else)";
 
 /// The ASCII character a full-width form stands for, as Japanese, Chinese and Korean input
 /// methods type them (#25525): the digits, `.` and `,`, the operators `+ - * / ^ %`, the
@@ -2028,6 +2037,30 @@ mod tests {
         assert_eq!(ev("le(2, 2) + gt(2, 2)", Kind::Unitless).unwrap(), 1.0);
         for bad in ["if(1, 2)", "if(1 mm, 2, 3)", "lt(1 mm, 2 deg)", "lt(1)", "eq(1, 2, 3)"] {
             assert!(ev(bad, Kind::Unitless).is_err(), "{bad}");
+        }
+    }
+
+    /// A comparison typed as an operator is refused with the functions that compare and choose,
+    /// so the refusal does not read as "expressions cannot compare".
+    #[test]
+    fn a_comparison_operator_is_refused_with_the_functions_that_compare() {
+        let comparisons =
+            ["if(width > 30 mm, 1, 2)", "width < 3 mm", "width >= 3 mm", "width <> 3 mm", "width == 40 mm", "==40", "!count", "width != 3 mm"];
+        for bad in comparisons {
+            let e = ev(bad, Kind::Unitless).unwrap_err().to_string();
+            assert!(e.contains("gt(a, b)") && e.contains("if(condition, then, else)"), "{bad}: {e}");
+            // Whole words: `ne` must not pass because the refusal says "unexpected".
+            let words: Vec<&str> = e.split(|c: char| !c.is_ascii_alphanumeric()).collect();
+            for f in ["gt", "lt", "ge", "le", "eq", "ne", "if"] {
+                assert!(words.contains(&f), "{bad}: the hint does not name `{f}`: {e}");
+                assert!(FUNCTIONS.iter().any(|(n, _)| *n == f), "the hint names `{f}`, which is no function");
+            }
+        }
+        // Any other stray character, and a single `=` (more often meant as "set" than as
+        // "compare"), keep the short refusal.
+        for (bad, refusal) in [("1 $ 2", "unexpected `$`"), ("2 = 3", "unexpected `=`")] {
+            let e = ev(bad, Kind::Unitless).unwrap_err().to_string();
+            assert!(e.ends_with(refusal), "{bad}: {e}");
         }
     }
 
