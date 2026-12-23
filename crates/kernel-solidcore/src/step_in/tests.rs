@@ -14055,6 +14055,98 @@ fn a_loose_part_reads_the_same_with_certify_geometry_off() {
     }
 }
 
+/// A bar 20 wide and 10 high from x = 0 into a boss of radius 20 and height 20 about x = 70, whose
+/// wall's seam bends as some files write it: from the bar's top corner at 150° round the boss along
+/// the circle at z = 10 to angle 0, then straight up, both edges used twice by the wall. The wall
+/// came in as a rational spline, and a chamfer that ended on it could be refused. It is a cylinder,
+/// and the bar's top edge at y = 10 takes a chamfer that runs out on it.
+///
+/// Across the bar the wall is at x = 70 − √(400 − y²), and with
+/// `F(y) = ∫ √(400 − y²) dy = (y √(400 − y²)) / 2 + 200 asin(y / 20)`:
+/// - the bar is `10 ∫ (70 − √(400 − y²)) dy` over −10 to 10, so `10 (1400 − 2 F(10))`, and the
+///   boss `8000 π`;
+/// - a 1 mm chamfer takes the height `y − 9` over y from 9 to 10 along the bar to the wall:
+///   `∫ (y − 9)(70 − √(400 − y²)) dy = 35 − [−(400 − y²)^(3/2) / 3 − 9 F(y)]` from 9 to 10.
+#[test]
+fn a_boss_with_a_bent_seam_imports_as_a_cylinder_and_takes_a_chamfer_beside_it() {
+    let mut w = Entities::default();
+    let near = 70.0 - 300.0_f64.sqrt();
+    let points = |w: &mut Entities, x: f64, y: f64| [0.0, 10.0].map(|z| (w.vertex([x, y, z]), [x, y, z]));
+    let [a, b, p, q] = [(0.0, -10.0), (0.0, 10.0), (near, -10.0), (near, 10.0)].map(|(x, y)| points(&mut w, x, y));
+    let [s, t] = [10.0, 20.0].map(|z| (w.vertex([90.0, 0.0, z]), [90.0, 0.0, z]));
+    let line = |w: &mut Entities, (from, a): (usize, [f64; 3]), (to, b): (usize, [f64; 3])| {
+        let d = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+        let o = w.add(format!("CARTESIAN_POINT('',({:?},{:?},{:?}))", a[0], a[1], a[2]));
+        let dir = w.add(format!("DIRECTION('',({:?},{:?},{:?}))", d[0], d[1], d[2]));
+        let v = w.add(format!("VECTOR('',#{dir},1.0)"));
+        let l = w.add(format!("LINE('',#{o},#{v})"));
+        w.add(format!("EDGE_CURVE('',#{from},#{to},#{l},.T.)"))
+    };
+    // Counter-clockwise about the boss from `from` to `to`.
+    let arc = |w: &mut Entities, from: usize, to: usize, z: f64| {
+        let axis = w.axis([70.0, 0.0, z], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+        let c = w.add(format!("CIRCLE('',#{axis},20.0)"));
+        w.add(format!("EDGE_CURVE('',#{from},#{to},#{c},.T.)"))
+    };
+    let [av, bv, pv, qv] = [a, b, p, q].map(|[low, high]| line(&mut w, low, high));
+    let [end0, end1] = [0, 1].map(|k| line(&mut w, a[k], b[k]));
+    let [ap0, ap1] = [0, 1].map(|k| line(&mut w, a[k], p[k]));
+    let [bq0, bq1] = [0, 1].map(|k| line(&mut w, b[k], q[k]));
+    let foot = arc(&mut w, p[0].0, q[0].0, 0.0);
+    let shoulder = arc(&mut w, q[1].0, p[1].0, 10.0);
+    let bend = arc(&mut w, s.0, q[1].0, 10.0);
+    let rise = line(&mut w, s, t);
+    let rim = arc(&mut w, t.0, t.0, 20.0);
+    let plane = |w: &mut Entities, o: [f64; 3], z: [f64; 3], x: [f64; 3]| {
+        let axis = w.axis(o, z, x);
+        w.add(format!("PLANE('',#{axis})"))
+    };
+    let (ex, ey, ez) = ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]);
+    let bottom = plane(&mut w, [0.0; 3], [0.0, 0.0, -1.0], ex);
+    let bottom = w.face(&[(end0, true), (bq0, true), (foot, false), (ap0, false)], bottom);
+    let end = plane(&mut w, [0.0; 3], [-1.0, 0.0, 0.0], ey);
+    let end = w.face(&[(av, true), (end1, true), (bv, false), (end0, false)], end);
+    let right = plane(&mut w, [0.0, -10.0, 0.0], [0.0, -1.0, 0.0], ex);
+    let right = w.face(&[(ap0, true), (pv, true), (ap1, false), (av, false)], right);
+    let left = plane(&mut w, [0.0, 10.0, 0.0], ey, ex);
+    let left = w.face(&[(bv, true), (bq1, true), (qv, false), (bq0, false)], left);
+    let top = plane(&mut w, [0.0, 0.0, 10.0], ez, ex);
+    let top = w.face(&[(ap1, true), (shoulder, false), (bq1, false), (end1, false)], top);
+    let lid = plane(&mut w, [70.0, 0.0, 20.0], ez, ex);
+    let lid = w.face(&[(rim, true)], lid);
+    let axis = w.axis([70.0, 0.0, 0.0], ez, ex);
+    let wall = w.add(format!("CYLINDRICAL_SURFACE('',#{axis},20.0)"));
+    let wall = w.face(
+        &[(foot, true), (qv, true), (bend, false), (rise, true), (rim, false), (rise, false), (bend, true), (shoulder, true), (pv, false)],
+        wall,
+    );
+    let text = w.solid(&[bottom, end, right, left, top, lid, wall]);
+
+    let area = |y: f64| 0.5 * y * (400.0 - y * y).sqrt() + 200.0 * (y / 20.0).det_asin();
+    let volume = 8000.0 * std::f64::consts::PI + 10.0 * (1400.0 - 2.0 * area(10.0));
+    let moment = |y: f64| -(400.0 - y * y) * (400.0 - y * y).sqrt() / 3.0 - 9.0 * area(y);
+    let taken = 35.0 - (moment(10.0) - moment(9.0));
+
+    let imp = step_import(&text).unwrap();
+    assert!(imp.warnings.is_empty(), "{:?}", imp.warnings);
+    let [body] = imp.bodies.as_slice() else { panic!("{} bodies", imp.bodies.len()) };
+    assert!(body.closed && body.refused.is_none());
+    let body = &body.body;
+    let faces = measure(body).unwrap().faces;
+    let round = (0..faces)
+        .filter(|&f| matches!(crate::face_surface_kind(body, f), crate::FaceSurfaceKind::Analytic(crate::FaceSurface::Cylinder { radius, .. }) if (radius - 20.0).abs() < 1e-9))
+        .count();
+    assert_eq!((faces, round), (7, 1), "the boss's wall is its cylinder");
+    let got = body.volume_at(1e-4).unwrap();
+    assert!(rel(got, volume) < 1e-7, "volume {got} vs {volume}");
+
+    let made = crate::chamfer(body, &[Vec3::new(25.0, 10.0, 10.0)], 1.0).unwrap();
+    assert!(made.validity().is_empty(), "{:?}", made.validity());
+    assert_eq!(measure(&made).unwrap().faces, 8);
+    let got = made.volume_at(1e-4).unwrap();
+    assert!((got - (volume - taken)).abs() < 1e-3, "chamfered {got} vs {}", volume - taken);
+}
+
 /// The queue's workers read the parts of a design saved before #35269 too: the reader takes what
 /// they made and does not read each part a second time.
 #[cfg(not(target_arch = "wasm32"))]

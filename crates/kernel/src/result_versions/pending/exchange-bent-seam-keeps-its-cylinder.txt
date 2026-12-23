@@ -1,0 +1,1 @@
+exchange: a cylinder or cone wall in a file whose seam goes part of the way round its axis (along a rim's arc, then straight up) keeps its surface and gets a straight seam, where it became a rational spline, and a cone's wall to its tip is no longer left out (#37938)
