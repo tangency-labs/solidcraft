@@ -2961,8 +2961,16 @@ fn a_copied_import_that_needs_repair_is_the_same_body() {
     let name = body_names(&s).remove(0);
     let part = run(&mut s, "component.create", json!({"name":"Part","grounded":false,"activate":false}));
     let (component, occurrence) = (part["component"].as_u64().unwrap(), part["occurrence"].as_u64().unwrap());
+    // The component stands elsewhere, so its body has an offset in it, which the copy's does not.
+    run(&mut s, "occurrence.move", json!({"occurrence":occurrence,"translate":[7,-3,11],"capture":true}));
     run(&mut s, "component.move_bodies", json!({"component":component,"bodies":[name]}));
-    let source = s.model.state().body(&name).unwrap().body.clone();
+    let placed = |s: &Session, body: &solidcraft_doc::ModelBody| {
+        let offset = s.doc.model_body_offset(body).copied().unwrap_or(solidcraft_doc::IDENTITY);
+        solidcraft_kernel::transform_matrix(&body.body, offset).unwrap()
+    };
+    let body = s.model.state().body(&name).unwrap().clone();
+    assert!(s.doc.model_body_offset(&body).is_some_and(|m| *m != solidcraft_doc::IDENTITY), "the source body has an offset");
+    let source = placed(&s, &body);
     let needs_repair = |s: &mut Session, body: &str| {
         let defects = run(s, "document.inspect", json!({"bodies":"names"}))["defects"].clone();
         defects.as_array().is_some_and(|all| all.iter().any(|d| d["body"] == body && d["kind"] == "needs_repair"))
@@ -2972,11 +2980,11 @@ fn a_copied_import_that_needs_repair_is_the_same_body() {
     let check = |s: &mut Session, component: u64| {
         let state = s.model.state();
         let copy = state.bodies.iter().find(|b| s.doc.model_body_component(b) == component).unwrap().clone();
-        assert!(copy.body.same_content(&source), "the copy holds the source's own record");
+        assert!(placed(s, &copy).same_content(&source), "the copy holds the source's own record");
         assert!(needs_repair(s, &copy.name), "the copy is marked as the source is");
         // The design saved and opened again holds the same body.
         let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
-        assert!(reopened.model.state().body(&copy.name).unwrap().body.same_content(&source));
+        assert!(placed(&reopened, reopened.model.state().body(&copy.name).unwrap()).same_content(&source));
     };
     let copied = copy(&mut s, component)["component"].as_u64().unwrap();
     check(&mut s, copied);
