@@ -107,9 +107,64 @@ pub fn copy_is_inside_the_same_carrier(
     }
 }
 
+/// Whether the straight edges among `edges` run in two directions or more, at least about 6 degrees
+/// apart. A copy whose straight edges all lie on the moved source's lines is then in its place:
+/// along one direction alone it could have slid.
+#[must_use]
+pub fn straight_edges_fix_the_place(edges: impl IntoIterator<Item = EdgeCarrier>) -> bool {
+    /// The sine of the least angle between two directions that count as two.
+    const APART: f64 = 0.1;
+    let mut directions: Vec<[f64; 3]> = Vec::new();
+    for edge in edges {
+        let EdgeCarrier::Line([a, b]) = edge else {
+            continue;
+        };
+        let Some(d) = unit(sub(b, a)) else {
+            continue;
+        };
+        if directions.iter().any(|e| length(cross(*e, d)) > APART) {
+            return true;
+        }
+        directions.push(d);
+    }
+    false
+}
+
 #[cfg(test)]
 mod edge_carrier_tests {
     use super::{EdgeCarrier, copy_is_inside_the_same_carrier};
+
+    #[test]
+    fn straight_edges_fix_a_place_only_where_they_run_in_two_directions() {
+        let fix =
+            |edges: &[EdgeCarrier]| super::straight_edges_fix_the_place(edges.iter().copied());
+        let line = |to: [f64; 3]| {
+            EdgeCarrier::Line([[1.0, 2.0, 3.0], [1.0 + to[0], 2.0 + to[1], 3.0 + to[2]]])
+        };
+        let round = EdgeCarrier::Circle {
+            centre: [0.0; 3],
+            on_axis: [0.0, 0.0, 1.0],
+            radius: 2.0,
+        };
+        assert!(!fix(&[]) && !fix(&[round, round]) && !fix(&[line([5.0, 0.0, 0.0]), round]));
+        // The two sides of a slot with round ends, run either way.
+        assert!(!fix(&[
+            line([5.0, 0.0, 0.0]),
+            round,
+            line([-7.0, 0.0, 0.0])
+        ]));
+        // About 4 degrees to either side of the first: they are 8 apart, in any order.
+        let fan = [[1.0, 0.0, 0.0], [1.0, 0.07, 0.0], [1.0, -0.07, 0.0]].map(line);
+        assert!(fix(&fan) && fix(&[fan[1], fan[0], fan[2]]) && !fix(&fan[..2]));
+        // About 3 degrees apart is still one direction, a right angle is two.
+        assert!(!fix(&[line([1.0, 0.0, 0.0]), line([1.0, 0.05, 0.0])]));
+        assert!(fix(&[
+            line([5.0, 0.0, 0.0]),
+            round,
+            line([-7.0, 0.0, 0.0]),
+            line([0.0, 4.0, 0.0])
+        ]));
+    }
 
     #[test]
     fn a_copied_blend_may_be_off_by_a_small_part_of_itself_and_of_the_way_to_the_next_edge() {

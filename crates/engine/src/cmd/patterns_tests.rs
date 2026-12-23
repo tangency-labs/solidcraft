@@ -13336,6 +13336,155 @@ fn chamfer_pattern_copies_saved_by_0_65_0_on_the_nearest_edges_say_they_came_out
     }
 }
 
+/// An 80 x 50 x 10 plate with two 20 x 16 pockets 4 mm deep, 40 mm apart along X, their upright
+/// corners rounded with the radii `corners`.
+fn plate_with_two_pockets(corners: [f64; 2]) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner":[-20,-25,0],"length":80,"width":50,"height":10,"body_name":"P"}));
+    for (x, r) in [0.0, 40.0].into_iter().zip(corners) {
+        run(&mut s, "solid.box", json!({"corner":[x-10.0,-8,6],"length":20,"width":16,"height":5,"operation":"cut","targets":["P"]}));
+        let edges = [[x - 10.0, -8.0, 8.0], [x - 10.0, 8.0, 8.0], [x + 10.0, -8.0, 8.0], [x + 10.0, 8.0, 8.0]];
+        run(&mut s, "solid.fillet", json!({"edges":edges,"radius":r,"body":"P","tangent_chain":false}));
+    }
+    s
+}
+
+/// What a 1 mm chamfer round the top of one of [`plate_with_two_pockets`]' pockets takes off. At
+/// the height t under full depth it reaches t out from an outline of length L with four rounded
+/// corners, which adds L t + pi t^2 to the opening: over t from 0 to 1, L / 2 + pi / 3.
+fn pocket_chamfer_removes(corner: f64) -> f64 {
+    let outline = 72.0 - 8.0 * corner + 2.0 * PI * corner;
+    outline / 2.0 + PI / 3.0
+}
+
+/// A chamfer or round that follows its tangent chain is copied onto a pocket with other corner
+/// radii, both by a Pattern and a Mirror: the copy goes round that pocket's own corners, and is the
+/// blend picked there directly (#38136). The chamfered volume is the plate's less the two pockets'
+/// own chamfers.
+#[test]
+fn a_blend_round_a_pocket_is_copied_onto_one_with_other_corners() {
+    for corners in [[2.0, 3.0], [3.0, 2.0], [1.5, 6.0], [6.0, 1.5]] {
+        for (blend, size) in [("solid.chamfer", "distance"), ("solid.fillet", "radius")] {
+            let plate = volume(&mut plate_with_two_pockets(corners));
+            let mut direct = plate_with_two_pockets(corners);
+            run(&mut direct, blend, json!({"edges":[[-10,0,10],[30,0,10]],size:1,"tangent_chain":true}));
+            let direct = volume(&mut direct);
+            if blend == "solid.chamfer" {
+                let removed: f64 = corners.into_iter().map(pocket_chamfer_removes).sum();
+                assert!((direct - (plate - removed)).abs() < 1e-6, "{corners:?}: {direct}, expected {}", plate - removed);
+            }
+            for (copy, params) in [
+                ("solid.pattern.rectangular", json!({"features":["Rim"],"dir1":[1,0,0],"count1":2,"spacing1":40})),
+                ("solid.mirror", json!({"features":["Rim"],"plane":{"origin":[20,0,0],"normal":[1,0,0]}})),
+            ] {
+                let mut s = plate_with_two_pockets(corners);
+                run(&mut s, blend, json!({"edges":[[-10,0,10]],size:1,"tangent_chain":true,"name":"Rim"}));
+                let result = run(&mut s, copy, params);
+                assert!(result["warning"].is_null(), "{corners:?} {blend} {copy}: {result}");
+                let got = volume(&mut s);
+                assert!((got - direct).abs() < 1e-6, "{corners:?} {blend} {copy}: {got}, picked there directly {direct}");
+            }
+        }
+    }
+}
+
+/// The same chamfer at a pitch 2 mm too long misses the second pocket: its long sides still lie on
+/// the pocket's, its short ones do not. The copy is skipped and named, not cut 2 mm aside. So is
+/// one of a slot with round ends whose copy slides along its two straight sides, which alone do
+/// not say where along them it belongs.
+#[test]
+fn a_blend_round_a_pocket_is_not_copied_beside_another() {
+    let mut s = plate_with_two_pockets([2.0, 3.0]);
+    run(&mut s, "solid.chamfer", json!({"edges":[[0,-8,10]],"distance":1,"tangent_chain":true,"name":"Rim"}));
+    let mut slots = Session::default();
+    run(&mut slots, "solid.box", json!({"corner":[-20,-25,0],"length":80,"width":50,"height":10,"body_name":"P"}));
+    for x in [0.0, 40.0] {
+        run(&mut slots, "solid.box", json!({"corner":[x-6.0,-4,6],"length":12,"width":8,"height":5,"operation":"cut","targets":["P"]}));
+        for end in [x - 6.0, x + 6.0] {
+            run(&mut slots, "solid.cylinder", json!({"base":[end,0,6],"axis":[0,0,1],"radius":4,"height":5,"operation":"cut","targets":["P"]}));
+        }
+    }
+    run(&mut slots, "solid.chamfer", json!({"edges":[[0,-4,10]],"distance":1,"tangent_chain":true,"name":"Rim"}));
+    for (what, mut s) in [("pocket", s), ("slot", slots)] {
+        let before = volume(&mut s);
+        let result = run(&mut s, "solid.pattern.rectangular", json!({"features":["Rim"],"dir1":[1,0,0],"count1":2,"spacing1":42}));
+        let warning = result["warning"].as_str().unwrap_or_default();
+        assert!(warning.contains("Rim copy 2 skipped: copied edges do not match"), "{what}: {result}");
+        assert!((volume(&mut s) - before).abs() < 1e-8, "{what}: only the original chamfer is cut");
+    }
+}
+
+/// A 1.6 mm hole close beside the larger corner of the second pocket is nearer to where the small
+/// corner's chamfer would land than that corner is. The copy follows the pocket's own rim, and the
+/// hole's edge stays sharp.
+#[test]
+fn a_blend_copied_onto_other_corners_leaves_a_hole_beside_them_sharp() {
+    let mut s = plate_with_two_pockets([1.5, 6.0]);
+    // The small corner's middle is 0.44 mm in from the pocket's square corner along each side, the
+    // large one's 1.76 mm.
+    run(&mut s, "solid.cylinder", json!({"base":[29.0,-9.0,-1],"axis":[0,0,1],"radius":0.8,"height":12,"operation":"cut","targets":["P"]}));
+    let plate = volume(&mut s);
+    run(&mut s, "solid.chamfer", json!({"edges":[[-10,0,10]],"distance":0.2,"tangent_chain":true,"name":"Rim"}));
+    let result = run(&mut s, "solid.pattern.rectangular", json!({"features":["Rim"],"dir1":[1,0,0],"count1":2,"spacing1":40}));
+    assert!(result["warning"].is_null(), "{result}");
+    // As in `pocket_chamfer_removes`, over t from 0 to 0.2.
+    let removed: f64 = [1.5, 6.0].map(|r| (72.0 - 8.0 * r + 2.0 * PI * r) * 0.02 + PI * 0.008 / 3.0).iter().sum();
+    let got = volume(&mut s);
+    assert!((got - (plate - removed)).abs() < 1e-6, "{got}, expected {}", plate - removed);
+}
+
+/// One chamfer round a pocket and round a hole beside it, copied to a pocket with other corners.
+/// Without a hole there too the copy is skipped and named, not cut round the pocket alone. With one,
+/// both rims are chamfered.
+#[test]
+fn a_blend_round_a_pocket_and_a_hole_is_not_copied_without_the_hole() {
+    let hole = |s: &mut Session, x: f64| {
+        run(s, "solid.cylinder", json!({"base":[x,16,-1],"axis":[0,0,1],"radius":3,"height":12,"operation":"cut","targets":["P"]}));
+    };
+    for both in [false, true] {
+        let mut s = plate_with_two_pockets([2.0, 3.0]);
+        hole(&mut s, 0.0);
+        if both {
+            hole(&mut s, 40.0);
+        }
+        let plate = volume(&mut s);
+        run(&mut s, "solid.chamfer", json!({"edges":[[-10,0,10],[3,16,10]],"distance":1,"tangent_chain":true,"name":"Rim"}));
+        let result = run(&mut s, "solid.pattern.rectangular", json!({"features":["Rim"],"dir1":[1,0,0],"count1":2,"spacing1":40}));
+        let warning = result["warning"].as_str().unwrap_or_default();
+        // As in `pocket_chamfer_removes`, with the hole's outline of 6 pi.
+        let mut removed = pocket_chamfer_removes(2.0) + 3.0 * PI + PI / 3.0;
+        if both {
+            assert!(result["warning"].is_null(), "{result}");
+            removed += pocket_chamfer_removes(3.0) + 3.0 * PI + PI / 3.0;
+        } else {
+            assert!(warning.contains("Rim copy 2 skipped: copied edges do not match"), "{result}");
+        }
+        let got = volume(&mut s);
+        assert!((got - (plate - removed)).abs() < 1e-6, "hole {both}: {got}, expected {}", plate - removed);
+    }
+}
+
+/// `copied-chamfer-other-corners-0.70.0.sc` was saved by SolidCraft 0.70.0: the plate of
+/// [`plate_with_two_pockets`] with corners of 2 and 3 mm, a 1 mm chamfer round the first pocket and
+/// its copy round the second. It opens as saved, says nothing, and rebuilds to the same plate.
+#[test]
+fn a_chamfer_copied_onto_other_corners_saved_by_0_70_0_rebuilds_the_same() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/copied-chamfer-other-corners-0.70.0.sc");
+    let pocket = |r: f64| 4.0 * (320.0 - (4.0 - PI) * r * r) + pocket_chamfer_removes(r);
+    let expected = 40000.0 - pocket(2.0) - pocket(3.0);
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let shown = volume(&mut s);
+    assert!((shown - expected).abs() < 1e-6, "as saved: {shown}, expected {expected}");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(!said.contains("differently"), "{said}");
+    run(&mut s, "timeline.compute_all", json!({}));
+    let rebuilt = volume(&mut s);
+    assert!((rebuilt - expected).abs() < 1e-6, "rebuilt: {rebuilt}, expected {expected}");
+    let copies = s.doc.features.last().unwrap().id;
+    assert!(s.model.result(copies).unwrap().warning.is_none(), "{:?}", s.model.result(copies).unwrap().warning);
+}
+
 /// A grounded `Frame`, a `Plate` on a slider joint `Rail` along X, and a `Shaft` part whose first
 /// placement stands free while its second, 200 mm higher, is joined rigidly to the plate. Returns
 /// the plate's placement, the shaft's component and its two placements.
