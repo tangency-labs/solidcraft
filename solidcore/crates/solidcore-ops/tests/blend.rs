@@ -33307,10 +33307,10 @@ fn a_cancel_during_the_chamfer_through_a_bore_stands() {
 /// at x = 0 rounded to 8 about (8, l); on it a wall 8 tall, x 0..30, y 10..40, its corner rounded
 /// to 5 about (5, 15). So the floor left at z = 4 has its edge along y = l - 8, round the 8, and
 /// `straight` along x = 0 up to (0, 15), where the wall's round starts tangent to x = 0.
-/// At the distance s in from the edge x = 0 the wall's round is sqrt(10 s - s^2) before y = 15:
-/// 3 for a chamfer of 1. Where that is more than `straight`, the chamfer's plane is continued
-/// to the rib's far end, which is then a corner of the plane's domain; the rib there was
-/// refused as not certified (1016 spans halved, 1025 stations).
+/// At the distance s in from the edge x = 0 the wall's round is at y = 15 - sqrt(10 s - s^2),
+/// past the straight edge's far end where that is under l, from s = 5 - sqrt(25 - `straight`^2):
+/// 0.4174 for 2 mm of straight edge and 0.1010 for 1 mm. A chamfer wider than that was refused:
+/// the end curve on the wall leaves the straight edge's chamfer for the arc's.
 ///
 /// The volume: a chamfer of d takes d - s off at the distance s in from the edge, over the floor
 /// only, so the integral over s in 0..d of (d - s) times the length on the floor of the curve s
@@ -33319,6 +33319,10 @@ fn a_cancel_during_the_chamfer_through_a_bore_stands() {
 /// y = l, the straight has `straight` - sqrt(10 s - s^2) and phi = 0; past it none, and phi is
 /// where the arc's point (8 - r cos phi, l - r sin phi) is 5 from (5, 15):
 /// 6 r cos phi - 2 `straight` r sin phi = m^2 + r^2 - 25, m^2 = 9 + `straight`^2.
+/// That gives, in mm^3: 1.597117 for 0.3, 3.565049 for 0.45 and 17.191876 for 1 on 2 mm of
+/// straight edge, and 16.615670 for 1 on 1 mm.
+///
+/// A chamfer of 5 has no room: the side face it runs down is the plate's, 4 tall.
 #[test]
 fn a_chamfer_running_under_a_round_wall_past_its_straight_edge_builds() {
     use solidcore_ops::{boolean::boolean, BooleanOp};
@@ -33388,11 +33392,22 @@ fn a_chamfer_running_under_a_round_wall_past_its_straight_edge_builds() {
         }
         sum
     };
-    // under the round for less than the straight, then for more than it (by 1 and by 2)
-    for (straight, d) in [(2.0, 0.3), (2.0, 1.0), (1.0, 1.0)] {
+    let part = |straight: f64| {
         let plate = rounded_block(7.0 - straight, 8.0, 0.0, 4.0);
         let wall = rounded_block(10.0, 5.0, 4.0, 8.0);
-        let body = boolean(plate, wall, BooleanOp::Union).unwrap().unwrap();
+        boolean(plate, wall, BooleanOp::Union).unwrap().unwrap()
+    };
+    // under the round for less than the straight edge, then past its end: just past it, and
+    // by 1 and 2 mm
+    for (straight, d, about) in [
+        (2.0, 0.3, 1.597_117),
+        (2.0, 0.45, 3.565_049),
+        (2.0, 1.0, 17.191_876),
+        (1.0, 1.0, 16.615_670),
+    ] {
+        let want = taken_off(straight, d);
+        assert!((want - about).abs() < 1e-6, "{straight} {d}: {want}");
+        let body = part(straight);
         let before = volume(&body);
         let picked = edge_at(&body, [20.0, 7.0 - straight, 4.0]);
         let chain = tangent_chain(&body, None, &[picked], &[], PI / 360.0).unwrap();
@@ -33410,18 +33425,28 @@ fn a_chamfer_running_under_a_round_wall_past_its_straight_edge_builds() {
             &[],
             Corners::Filled,
         )
-        .unwrap_or_else(|e| {
-            // the typed refusal drops the kernel's reason: keep it in the failure's text
-            let detail = solidcore_ops::session::take_failure_detail();
-            panic!("{straight} {d}: {e}; kernel: {detail:?}")
-        });
+        .unwrap_or_else(|e| panic!("{straight} {d}: {e}"));
         let report = body.check(CheckLevel::All).unwrap();
         assert!(report.is_valid(), "{straight} {d}: {}", report.text);
         assert_eq!(body.solid_count().unwrap(), 1, "{straight} {d}");
-        let (removed, want) = (before - volume(&body), taken_off(straight, d));
+        let removed = before - volume(&body);
         assert!(
             (removed - want).abs() < 1e-6,
             "{straight} {d}: {removed} against {want}"
         );
     }
+    let body = part(2.0);
+    let before = volume(&body);
+    let picked = edge_at(&body, [20.0, 5.0, 4.0]);
+    let chain = tangent_chain(&body, None, &[picked], &[], PI / 360.0).unwrap();
+    let refused = blend(
+        &body,
+        Blend::Chamfer,
+        &chain.members,
+        &[5.0],
+        &[],
+        Corners::Filled,
+    );
+    assert!(refused.is_err(), "a chamfer past the side face was built");
+    assert!((volume(&body) - before).abs() < 1e-9);
 }

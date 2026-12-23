@@ -1,10 +1,14 @@
-//! Not upstream (tangency-labs/solidcraft#29160): a constant round on edges of a flat face that
-//! run tangentially into the foot of a taller wall standing on it, the contact line still under
-//! the wall past the edge that touches it, which the blend executives refuse as running into the
-//! material. That is an event of the geometry, read before the executives run: the kernel
+//! Not upstream (tangency-labs/solidcraft#29160, and #15082 for an equal chamfer): a constant
+//! round or an equal chamfer on edges of a flat face that run tangentially into the foot of a
+//! taller wall standing on it, the contact line still under the wall past the edge that touches
+//! it, which the blend executives refuse. That is an event of the geometry, read before the
+//! executives run: the kernel
 //! decides whether it holds and lays out the construction's tools
 //! ([`solidcore::blend::wall_carried_down`], whose note gives the construction); where it holds,
-//! this builds the round from the kernel's own blends and booleans, and nothing else is tried:
+//! this builds the blend from the kernel's own blends and booleans. A round is built this way
+//! first and nothing else is tried; a chamfer only after every other route has refused it, and
+//! where this does not build either, that refusal stands. In the list below, a chamfer of the
+//! same size stands where a round is named:
 //! - at each touch point, the round of a local model of the three surfaces that meet there,
 //!   which the executives build with its tangent end, kept inside a small wedge;
 //! - everywhere else, what the round takes off the body less everything above the face it rolls
@@ -136,6 +140,7 @@ fn end_piece(
     body: &Body,
     plan: &WallCarriedDown,
     end: &TangentEnd,
+    kind: Blend,
     size: f64,
     options: BlendOptions,
     split: SplitEnds,
@@ -166,7 +171,7 @@ fn end_piece(
     let made = blend_impl_in(
         &model,
         None,
-        Blend::Round,
+        kind,
         &[place],
         &[size],
         &[],
@@ -221,24 +226,27 @@ fn refusal(plan: &WallCarriedDown, size: f64) -> Error {
     }
 }
 
-/// (#29160) The round of `asked` where the event of the module doc holds, read before the
-/// executives run: built as that doc says, on a copy of `body` taken before anything else is
+/// (#29160) The blend of `asked`, a round or an equal chamfer as `kind` says, where the event of
+/// the module doc holds: built as that doc says, on a copy of `body` taken before anything else is
 /// tried, and `body` takes the result. The faces the rounds made, by index in the result's face
 /// list, are [`Blended::made`]. A cheap read of `body`'s topology ([`may_apply`]) comes first,
 /// so a round of any other edges costs no copy.
 ///
-/// `None`, `body` untouched, only where the event does not hold: the sizes differ, an index is
-/// past the edge list, or the kernel has no plan. Then the blend goes on as before.
+/// `None`, `body` untouched, where the event does not hold (the sizes differ, an index is past
+/// the edge list, or the kernel has no plan), and, for a chamfer, where the construction does
+/// not build. Then the blend goes on as before.
 ///
 /// # Errors
-/// Once the event holds, `body` untouched: [`Error::TooLarge`] ([`refusal`]) where a step does
-/// not build, the round takes nothing off, the result is not a solid that fails no test of the
+/// Once the event holds, `body` untouched: for a round, [`Error::TooLarge`] ([`refusal`])
+/// where a step does not build, the round takes nothing off, the result is not a solid that
+/// fails no test of the
 /// model check the body passes, or the blends' finish contract (the caller's judge with it)
 /// refuses it. A cancellation, and a session running out of fuel; [`Error::ChangedMeanwhile`]
 /// where another call changed `body` since the copy.
-pub(super) fn round_ending_under_a_wall(
+pub(super) fn blend_ending_under_a_wall(
     body: &Body,
     asked: Asked<'_>,
+    kind: Blend,
     options: BlendOptions,
 ) -> Result<Option<Blended>> {
     let Asked {
@@ -304,17 +312,19 @@ pub(super) fn round_ending_under_a_wall(
         return Ok(None);
     };
     // from here the event holds: this is the round's one construction, and where it does not
-    // build that is the answer
+    // build that is the answer; a chamfer keeps the refusal it already has
     let laid = Laid {
         snapshot: &snapshot,
         plan: &plan,
         places: &places,
         edge_turns,
+        kind,
         size,
     };
     let (out, made) = match build(laid, options, expect, split) {
         Ok(Some(built)) => built,
         Err(e) if stops(&e) => return Err(e),
+        Ok(None) | Err(_) if kind == Blend::Chamfer => return Ok(None),
         Ok(None) | Err(_) => return Err(refusal(&plan, size)),
     };
     if !body.take_from_unchanged(&out, seen) {
@@ -329,17 +339,18 @@ pub(super) fn round_ending_under_a_wall(
 
 /// What [`build`] builds from: the copy of the body, the kernel's plan, the edges to round (by
 /// place in the copy's native edge list, each with the index of its picked edge), the asked
-/// turns of the picked edges, and the radius.
+/// turns of the picked edges, the kind of blend and its size.
 #[derive(Clone, Copy)]
 struct Laid<'a> {
     snapshot: &'a Body,
     plan: &'a WallCarriedDown,
     places: &'a [(usize, usize)],
     edge_turns: &'a [EdgeTurn],
+    kind: Blend,
     size: f64,
 }
 
-/// The construction of [`round_ending_under_a_wall`] on its copy, the result checked: the
+/// The construction of [`blend_ending_under_a_wall`] on its copy, the result checked: the
 /// result and the faces the rounds made, by index in its face list. `None` where a step does
 /// not build or the result is not taken. The kernel's blends inside it build bodies that are
 /// not kept (the local models, the body less everything above the face), so they run without
@@ -357,6 +368,7 @@ fn build(
         plan,
         places,
         edge_turns,
+        kind,
         size,
     } = laid;
     let contract = options.contract;
@@ -367,7 +379,8 @@ fn build(
     // the pieces at the touch points, and their wedges
     let (mut pieces, mut wedges) = (Vec::new(), Vec::new());
     for end in &plan.ends {
-        let Some((piece, wedge)) = end_piece(snapshot, plan, end, size, options, split)? else {
+        let Some((piece, wedge)) = end_piece(snapshot, plan, end, kind, size, options, split)?
+        else {
             return Ok(None);
         };
         pieces.push(piece);
@@ -449,7 +462,7 @@ fn build(
     let made = blend_impl_in(
         &rounded,
         None,
-        Blend::Round,
+        kind,
         &at,
         &sizes,
         &turns,
