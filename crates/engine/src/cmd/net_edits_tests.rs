@@ -778,3 +778,35 @@ fn a_sheet_from_a_net_is_redefined_in_place_where_it_is_shown() {
     let back = shown(&s);
     assert!(near(back.min, moved.min) && near(back.max, moved.max), "{back:?} vs {moved:?}");
 }
+
+/// #36719: a rebuild leaves its face's u, v, and sense as they were, so a later rebuild puts its
+/// spans along the same direction with the earlier one suppressed. The loft between two cubics is
+/// 2 (u, across the sections) x 4; "Same net" keeps that, and 6 cubic spans along u give 9 x 4.
+#[test]
+fn a_rebuild_keeps_the_face_s_directions_so_an_earlier_one_can_be_suppressed() {
+    let mut s = Session::default();
+    run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 30, "name": "Up"}));
+    let mut curves = Vec::new();
+    for (plane, name, points) in
+        [("XY", "S1", json!([[0, 0], [10, 10], [20, -10], [30, 0]])), ("Up", "S2", json!([[0, 5], [10, -3], [20, 7], [30, 0]]))]
+    {
+        run(&mut s, "sketch.create", json!({"plane": plane, "name": name}));
+        let c = run(&mut s, "sketch.spline.control_point", json!({"points": points}))["curves"][0].clone();
+        run(&mut s, "sketch.finish", json!({}));
+        curves.push(json!({"sketch": name, "curves": [c]}));
+    }
+    run(&mut s, "surface.loft", json!({"sections": curves, "body_name": "Skin"}));
+    let net = |s: &mut Session| {
+        let r = run(s, "model.control_net", json!({"body": "Skin", "face": {"index": 0}}));
+        (r["count"].clone(), r["same_sense"].clone())
+    };
+    assert_eq!(net(&mut s), (json!({"u": 2, "v": 4}), json!(false)));
+    let same = json!({"faces": [[0, 0, 0]], "degree": {"u": 1, "v": 3}, "spans": {"u": 1, "v": 1}, "tolerance": 0.001, "name": "Same net"});
+    run(&mut s, "surface.rebuild", same);
+    assert_eq!(net(&mut s), (json!({"u": 2, "v": 4}), json!(false)));
+    let finer = json!({"faces": [[0, 0, 0]], "degree": {"u": 3, "v": 3}, "spans": {"u": 6, "v": 1}, "tolerance": 0.001});
+    run(&mut s, "surface.rebuild", finer);
+    assert_eq!(net(&mut s), (json!({"u": 9, "v": 4}), json!(false)));
+    run(&mut s, "timeline.suppress", json!({"feature": "Same net", "suppressed": true}));
+    assert_eq!(net(&mut s), (json!({"u": 9, "v": 4}), json!(false)));
+}

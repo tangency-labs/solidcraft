@@ -413,6 +413,10 @@ pub struct EditLimits {
     /// parameter, by the kernel's certified bound: positive and finite.
     pub tolerance: f64,
     pub continuity: Continuity,
+    /// Each edited face keeps its u, v, and sense, as it keeps its edges. Without it, as the
+    /// edits saved before were made, a face that a sheet's shell uses backward comes back with
+    /// its u and v swapped and its sense turned (the same surface, read the other way round).
+    pub keep_directions: bool,
 }
 
 /// A net's degrees and control-point counts along u and v.
@@ -786,14 +790,15 @@ pub trait ControlNets: Backend {
     /// the same order. The face must be on a B-spline surface of its own and be that surface's
     /// whole box; an analytic face is refused (not supported yet). A side the field does not move
     /// keeps its edge exactly; a side it moves is followed by the face across it.
+    /// `keep_directions` is as [`EditLimits::keep_directions`].
     ///
     /// A kernel without field edits refuses ([`NetEditRefused::Unsupported`]).
     ///
     /// # Errors
     /// [`NetEditRefused`]: a face the edit does not take, a field that does not fit its knots, a
     /// moved side the faces across it cannot follow.
-    fn field_face(&self, body: &Self::Form, face: usize, field: &FaceField) -> Result<Self::Form, NetEditRefused> {
-        let _ = (body, face, field);
+    fn field_face(&self, body: &Self::Form, face: usize, field: &FaceField, keep_directions: bool) -> Result<Self::Form, NetEditRefused> {
+        let _ = (body, face, field, keep_directions);
         Err(NetEditRefused::Unsupported)
     }
 

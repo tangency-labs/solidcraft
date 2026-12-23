@@ -120,13 +120,13 @@ pub fn sheet_from_net(net: &NetInput) -> Result<(crate::Body, NetSheet), NetShee
 ///
 /// # Errors
 /// As [`solidcraft_kernel_api::ControlNets::field_face`].
-pub fn field_face(body: &crate::Body, face: usize, field: &FaceField) -> Result<crate::Body, NetEditRefused> {
+pub fn field_face(body: &crate::Body, face: usize, field: &FaceField, keep_directions: bool) -> Result<crate::Body, NetEditRefused> {
     match which(OpKind::ControlNets) {
         #[cfg(feature = "solidcore")]
-        Which::Solidcore => Solidcore.field_face(body, face, field),
+        Which::Solidcore => Solidcore.field_face(body, face, field, keep_directions),
         #[cfg(not(feature = "solidcore"))]
         Which::Stub => {
-            let _ = (body, field);
+            let _ = (body, field, keep_directions);
             Err(NetEditRefused::Net { face, why: NetRefused::NoRecord })
         }
     }

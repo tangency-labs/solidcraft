@@ -101,7 +101,7 @@ fn refused(why: NetEditRefused, made_on: &EditFaceBase, now: NetCounts) -> DocEr
 
 /// `EditFace`: the face of `body` at the feature's pick displaced by its field.
 pub(super) fn eval(f: &Feature, st: &mut ModelState, warning: &mut Option<String>) -> Result<()> {
-    let FeatureKind::EditFace { body, face, field, made_on, freeform } = &f.kind else {
+    let FeatureKind::EditFace { body, face, field, made_on, freeform, keeps_directions } = &f.kind else {
         return Err(DocError::Invalid("Edit Face: not an Edit Face".into()));
     };
     if let Some(why) = field_problem(field) {
@@ -128,7 +128,7 @@ pub(super) fn eval(f: &Feature, st: &mut ModelState, warning: &mut Option<String
     }
     let as_counts = |c: [usize; 2]| NetCounts { u: u32::try_from(c[0]).unwrap_or(u32::MAX), v: u32::try_from(c[1]).unwrap_or(u32::MAX) };
     let (now_count, now_degree) = (as_counts(net.count), as_counts(net.degree));
-    let edited = kernel::nets::field_face(&mb.body, fi, &kernel_field(field)).map_err(|why| refused(why, made_on, now_count))?;
+    let edited = kernel::nets::field_face(&mb.body, fi, &kernel_field(field), *keeps_directions).map_err(|why| refused(why, made_on, now_count))?;
     if now_count != made_on.count || now_degree != made_on.degree {
         let note = format!(
             "Edit Face followed a changed face: its net was {} points, now {}; the edit's shape is kept over the new net",
