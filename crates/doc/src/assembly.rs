@@ -913,10 +913,13 @@ impl FeatureKind {
         }
         // So does a Move of bodies: its `translate` is how far the bodies go, in the frame it is
         // in, not a point.
-        if let FeatureKind::Move { translate, rotate_axis, .. } = self
+        if let FeatureKind::Move { translate, rotate_axis, follows_bodies, .. } = self
             && m[..3] != IDENTITY[..3]
         {
             map_vector_expr(m, translate);
+            if let Some(off) = follows_bodies {
+                *off = apply_vector(m, Vec3::from(*off)).into();
+            }
             if linear_determinant(m) < 0.0
                 && let Some(axis) = rotate_axis
             {

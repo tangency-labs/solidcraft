@@ -138,7 +138,7 @@ fn switch_type(app: &SolveApp, d: &mut Dialog, m: usize) {
         i.items = bodies;
     }
     // A kept turn (`axis`, `angle`, `origin`) is in `chain` now; keeping it would turn twice.
-    for key in ["pivot", "origin", "order", "axis", "angle", "about", "pivot_x", "pivot_y", "pivot_z", PIVOT_SAVED] {
+    for key in ["pivot", "origin", "order", "axis", "angle", "about", "pivot_x", "pivot_y", "pivot_z", PIVOT_SAVED, FOLLOW_OFFSET] {
         d.extra.remove(key);
     }
     d.active = if bodies_empty(d) { 0 } else { 1.min(d.inputs.len() - 1) };
@@ -943,6 +943,10 @@ pub fn commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, Stri
     }
     let moves_bodies = p.get("bodies").and_then(Value::as_array).is_some_and(|b| !b.is_empty()) || p.get("occurrences").is_some();
     if moves_bodies || places.is_empty() {
+        let mut p = p;
+        if places.is_empty() && p.get("occurrences").is_none() && p.get("angle").is_some() && turns_about_bodies(app, d) {
+            p["follow_bodies"] = json!(true);
+        }
         out.push(("solid.move".to_string(), p));
     }
     Ok(out)
@@ -1342,7 +1346,20 @@ fn pivot(app: &SolveApp, d: &Dialog) -> Option<Vec3> {
     if let Some(a) = d.extra.get("pivot").and_then(|v| serde_json::from_value::<[f64; 3]>(v.clone()).ok()) {
         return Some(Vec3::new(a[0], a[1], a[2]));
     }
-    bodies_center(app, d)
+    // An edited turn that follows its bodies keeps its place relative to their centre.
+    let off = d.extra.get(FOLLOW_OFFSET).and_then(|v| serde_json::from_value::<[f64; 3]>(v.clone()).ok());
+    bodies_center(app, d).map(|c| c + off.map_or(Vec3::ZERO, Vec3::from))
+}
+
+/// Whether the turn is about the bodies themselves, no point picked, typed or kept: the move then
+/// saves that, and follows them when an earlier step moves them. Welded parts a move takes along
+/// are not in the centre shown, so their turn stays where it is shown.
+fn turns_about_bodies(app: &SolveApp, d: &Dialog) -> bool {
+    matches!(d.kind, Kind::Move { mode: FREE, .. })
+        && items(d, 1).is_empty()
+        && chain(d).is_none()
+        && (saved_pivot_cleared(d) || !(d.extra.contains_key("origin") || d.extra.contains_key("pivot")))
+        && (copies(d) || app.session.doc.welded_to(&bodies_of(app, d)).is_empty())
 }
 
 /// Whether the move turns about the origin an edited move stored: its stored values, expressions
@@ -1777,6 +1794,8 @@ fn show_saved_pivot(doc: &solidcraft_engine::doc::Document, d: &mut Dialog, orig
 const PIVOT_KEYS: [&str; 3] = ["pivot_x", "pivot_y", "pivot_z"];
 /// `extra` key of what an edit filled Pivot X, Y and Z with.
 const PIVOT_SAVED: &str = "pivot_saved";
+/// Where an edited turn that follows its bodies goes through, from their centre.
+const FOLLOW_OFFSET: &str = "follow_offset";
 
 /// Rotate's typed Pivot X, Y and Z, under its Angle (empty: no pivot typed), and an edited Free
 /// Move turn's. Returns true when Enter was pressed in one.
@@ -2169,6 +2188,7 @@ pub fn for_feature(
         copy,
         carry,
         leave,
+        follows_bodies,
         ..
     } = feature
     else {
@@ -2186,6 +2206,13 @@ pub fn for_feature(
         axis = solidcraft_engine::doc::apply_vector(frame, axis);
     }
     let world = [Vec3::X, Vec3::Y, Vec3::Z].iter().position(|w| axis.cross(*w).len() < 1e-9 && axis.dot(*w) > 0.0);
+    // A turn about the bodies' own centre opens as a new one does, about where they are now; its
+    // stored point is where they were. One whose angle cannot be shown keeps the stored values.
+    let follows =
+        follows_bodies.filter(|_| angle.as_ref().is_some_and(|a| world.is_some() || doc.eval(a, ValueKind::Angle).is_ok_and(f64::is_finite)));
+    if follows.is_some() {
+        origin = None;
+    }
     // No translation, and none that a parameter could bring back: Rotate does not keep one.
     let still = translate
         .iter()
@@ -2198,7 +2225,9 @@ pub fn for_feature(
     let saved_pivot = origin.clone().filter(|_| angle.is_some() && about.is_none()).map(|o| o.map(String::from));
     // A move that only translates reopens in Translate, whichever type made it: the move keeps no
     // type, and Free Move would show the same values beside angles it doesn't have.
-    let mode = if angle.is_some() && (world.is_none() || about.is_some()) && still {
+    let mode = if follows.is_some() {
+        FREE
+    } else if angle.is_some() && (world.is_none() || about.is_some()) && still {
         ROTATE
     } else if angle.is_none() && origin.is_none() {
         TRANSLATE
@@ -2240,7 +2269,10 @@ pub fn for_feature(
                 },
             }
         }
-        if angle.is_some() || origin.is_some() {
+        if let Some(off) = follows {
+            let off = solidcraft_engine::doc::apply_vector(frame, Vec3::from(off));
+            d.extra.insert(FOLLOW_OFFSET.into(), json!(<[f64; 3]>::from(off)));
+        } else if angle.is_some() || origin.is_some() {
             let origin = origin.unwrap_or_else(|| solidcraft_engine::doc::point_expr(Vec3::ZERO));
             let pivot = origin.iter().map(|e| doc.eval(e, solidcraft_engine::doc::expr::Kind::Length)).collect::<Result<Vec<_>, _>>();
             if let Ok(pivot) = pivot {

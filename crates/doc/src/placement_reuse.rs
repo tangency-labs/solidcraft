@@ -927,6 +927,8 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
             copy_frames: _,
             carry,
             leave,
+            // A turn about the bodies' centre is found from their own geometry.
+            follows_bodies: _,
         } => {
             no_attachments(f)
                 && body_features.is_empty()

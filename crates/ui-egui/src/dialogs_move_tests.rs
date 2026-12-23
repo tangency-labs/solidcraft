@@ -4851,3 +4851,45 @@ fn rotate_pivot_takes_a_sketch_point_on_another_copy() {
     let got = sel_point(&h.app, d, Some(&Sel::PlacedSketchPoint { sketch, id: "q".into(), path: vec![copy] })).expect("a point");
     near(got, Vec3::new(5.0, 45.0, 10.0));
 }
+
+/// #36706: a turn made with no point picked is about the bodies' centre, and follows them. The
+/// box at x 0..40 moved by 250 is at 250..290; turned half round its centre and moved -100, the
+/// copy is at 150..190. With the box at 280..320 it is at 180..220, and so it stays when the turn
+/// is opened and confirmed again.
+#[test]
+fn a_turn_about_the_bodies_centre_is_saved_as_following_them() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("solid.box", json!({"length": 40, "width": 20, "height": 10})).unwrap();
+    let first = h.app.run("solid.move", json!({"bodies": ["Body1"], "translate": [250, 0, 0]})).unwrap()["feature"].as_u64().unwrap();
+    h.app.start("solid.move");
+    {
+        let d = h.app.dialog.as_mut().unwrap();
+        d.inputs[0].items = vec![Sel::Body { name: "Body1".into() }];
+        d.extra.insert("copy".into(), json!(true));
+        if let Kind::Move { x, rz, .. } = &mut d.kind {
+            (*x, *rz) = ("-100 mm".into(), "180 deg".into());
+        }
+    }
+    h.settle();
+    let d = h.app.dialog.clone().unwrap();
+    let made = commands(&h.app, &d).unwrap();
+    let [(id, p)] = made.as_slice() else { panic!("one command: {made:?}") };
+    assert_eq!(p["follow_bodies"], json!(true), "{p}");
+    let turn = h.app.run(id, p.clone()).unwrap()["feature"].as_u64().unwrap();
+    let copy_x = |h: &crate::scenario::Harness| {
+        let st = crate::open_meshing::session_world(&h.app.session);
+        let b = st.bodies.iter().find(|b| b.name != "Body1").expect("the copy").mesh().bounds();
+        (b.min.x, b.max.x)
+    };
+    let close = |got: (f64, f64), min: f64, max: f64| assert!((got.0 - min).abs() < 1e-6 && (got.1 - max).abs() < 1e-6, "{got:?}");
+    close(copy_x(&h), 150.0, 190.0);
+    h.app.run("timeline.edit", json!({"feature": first, "set": {"translate": ["280 mm", "0 mm", "0 mm"]}})).unwrap();
+    close(copy_x(&h), 180.0, 220.0);
+
+    let d = crate::dialogs::for_feature(&h.app, turn, None).unwrap();
+    let again = crate::dialogs::apply_commands(&h.app, &d).unwrap();
+    let [(id, redefine)] = again.as_slice() else { panic!("one command: {again:?}") };
+    assert_eq!(redefine["params"]["follow_bodies"], json!(true), "{redefine}");
+    h.app.run(id, redefine.clone()).unwrap();
+    close(copy_x(&h), 180.0, 220.0);
+}

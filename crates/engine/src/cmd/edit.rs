@@ -2706,6 +2706,14 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     }
     solidcraft_doc::normalise_box_turn(&mut nf.kind).map_err(|e| bad(cmd, e.to_string()))?;
 
+    // A turn point given by an edit is where the turn goes, no longer one that follows the bodies.
+    if let FeatureKind::Move { follows_bodies, .. } = &mut nf.kind
+        && ["origin", "rotate_about"].iter().any(|k| sets_path(set, k))
+        && !sets_path(set, "follows_bodies")
+    {
+        *follows_bodies = None;
+    }
+
     // A removed pair's id is never given again: `next_pair` can't go down, and every pair's id is
     // a `pair<N>` below it, given once.
     if let (FeatureKind::FrameMember { next_pair: was, .. }, FeatureKind::FrameMember { next_pair, pairs, .. }) = (&f.kind, &nf.kind) {
