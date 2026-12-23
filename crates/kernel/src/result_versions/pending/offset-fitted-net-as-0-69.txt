@@ -1,1 +1,0 @@
-offset: a certified offset keeps the net 0.69 fitted where the certificate proves it, so an edit of its control net still follows (#37180)
