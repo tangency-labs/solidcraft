@@ -1082,6 +1082,153 @@ fn a_boss_overhanging_a_block_edge_by_the_tolerance_sum_is_valid() {
     }
 }
 
+/// #32156: a rod penetrates a plate by 2e-5 mm at either model scale.
+/// The end caps are circular segments, not coincident chord/arc pairs.
+/// Expected volumes are the issue's closed-form segment areas times rod length;
+/// the absolute penetration stays fixed when the other dimensions scale.
+#[test]
+fn issue_32156_thin_circular_segments_keep_their_volume() {
+    all_fixes();
+    for (scale, want) in [(1.0, 1.13137017e-5), (1000.0, 0.3577708761853038)] {
+        let block = make_box([0.0; 3], [60.0 * scale, 40.0 * scale, 25.0 * scale]).unwrap();
+        // Use SolidCraft's cylinder seam, rather than an axis-aligned cap seam.
+        let rod = extrude(
+            &[Curve::Arc {
+                center: [15.0 * scale, 20.0 * scale, 30.0 * scale - 2e-5],
+                axis: [1.0, 0.0, 0.0],
+                reference: [0.0, 1.0, 0.0],
+                radius: 5.0 * scale,
+                start: 0.6131,
+                end: 0.6131 + TAU,
+            }],
+            [1.0, 0.0, 0.0],
+            30.0 * scale,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap();
+        let common = boolean(block, rod, BooleanOp::Intersect)
+            .unwrap_or_else(|e| panic!("rod scale {scale}: {e:?}"))
+            .expect("the circular segment must survive");
+        let report = common.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "rod scale {scale}: {}", report.text);
+        assert_eq!(common.solid_count().unwrap(), 1);
+        assert_eq!(common.counts().unwrap()[0], 4);
+        let got = volume(&common);
+        // The 1000x case subtracts coordinates near 30000 to resolve 2e-5.
+        // Allow 1 ppm for that rounding, far below losing the sliver entirely.
+        assert!(
+            (got - want).abs() <= want * 1e-6,
+            "rod scale {scale}: {got} vs {want}"
+        );
+    }
+}
+
+/// The lens two cylinders of radius `r` and height `h` share when their parallel axes stand
+/// `2 r - overlap` apart. Each circle's segment is `r² (t - sin t cos t)`, `t` half its angle,
+/// `sin(t / 2) = sqrt(overlap / (4 r))`, and `t - sin t cos t = 2 t³/3 - 2 t⁵/15 + 4 t⁷/315 -
+/// ...`. The first two terms leave less than `t⁴ / 50` of the sum out (under 1e-12 here, `t`
+/// at most 2e-3), without the cancellation the closed form has for so thin a lens.
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops geometry
+fn thin_lens_volume(r: f64, h: f64, overlap: f64) -> f64 {
+    let t = 2.0 * det::asin((overlap / (4.0 * r)).sqrt());
+    let t3 = t * t * t;
+    2.0 * r * r * h * (2.0 / 3.0 * t3 - 2.0 / 15.0 * t3 * t * t)
+}
+
+/// Every boolean of two cylinders along z that overlap by 2e-5, in either order, against the
+/// closed forms: what each gave that is not one valid solid of the right volume. The overlap is
+/// the one the operands' doubles have (`b.x - a.x`), known to a few units in the last place of
+/// the largest coordinate, which moves the lens by 3/2 of its relative size.
+///
+/// At scale 1000 the bound on the union and the difference, 1e-9 of a whole cylinder, is far
+/// over the lens, so an uncut cylinder or the two left apart would be within it: `topology`
+/// gives the faces of the right result of an order and operation, and its edges where they are
+/// settled, to tell those apart.
+fn thin_lens_failures(
+    make: impl Fn([f64; 3], f64, f64) -> Body,
+    scale: f64,
+    at: [f64; 3],
+    topology: impl Fn(&str, BooleanOp) -> Option<(usize, Option<usize>)>,
+) -> Vec<String> {
+    let (r, h) = (5.0 * scale, 20.0 * scale);
+    let far = [at[0] + (2.0 * r - 2e-5), at[1], at[2]];
+    let overlap = 2.0 * r - (far[0] - at[0]);
+    let lens = thin_lens_volume(r, h, overlap);
+    let whole = PI * r * r * h;
+    let size = at
+        .iter()
+        .fold(2.0 * r + h, |m, c| m.max(c.abs() + 2.0 * r + h));
+    let lens_error = lens * (1e-6 + 1.5 * 4.0 * f64::EPSILON * size / overlap);
+    let mut wrong = Vec::new();
+    for (order, first, second) in [("a, b", at, far), ("b, a", far, at)] {
+        for (op, want, error) in [
+            (BooleanOp::Intersect, lens, lens_error),
+            (BooleanOp::Union, 2.0 * whole - lens, 1e-9 * whole),
+            (BooleanOp::Subtract, whole - lens, 1e-9 * whole),
+        ] {
+            let what = format!("scale {scale} at {at:?}, {order}, {op:?}");
+            let got = match boolean(make(first, r, h), make(second, r, h), op) {
+                Ok(Some(got)) => got,
+                other => {
+                    wrong.push(format!("{what}: {other:?}"));
+                    continue;
+                }
+            };
+            let report = got.check(CheckLevel::All).unwrap();
+            let (solids, v) = (got.solid_count().unwrap(), volume(&got));
+            let [faces, edges, _] = got.counts().unwrap();
+            let shaped =
+                topology(order, op).is_none_or(|(f, e)| faces == f && e.is_none_or(|e| edges == e));
+            // Written to accept: a NaN volume fails.
+            let sized = v.is_finite() && (v - want).abs() <= error;
+            if !report.is_valid() || solids != 1 || !shaped || !sized {
+                wrong.push(format!(
+                    "{what}: {solids} solids of {v}, closed form {want}, {faces} faces and \
+                     {edges} edges: {}",
+                    report.text
+                ));
+            }
+        }
+    }
+    wrong
+}
+
+/// #32156 (N3MI-DG's comment): two cylinders with SolidCraft's seam, overlapping by 2e-5, the
+/// sum of their edges' tolerances. The lens's end faces lie between an arc of either rim, 2e-5
+/// apart at the middle. Each rim is asked whether it is the other one, in the other's end face;
+/// moved to (100000, -200000, 50000) at a radius of 5000 the two proofs rounded apart, one rim
+/// was given an edge of its own and the other was not, and the boolean was refused ("another
+/// entity is already related to the other one"). One decision holds for both now.
+///
+/// Neither seam is in the lens. A wall cut there no longer goes round, so its seam, which the
+/// boolean keeps as an edge, parts it into two faces; the two caps at each end are one plane.
+/// The walls cross in two lines. Union: two faces of each wall and the two caps, 6 faces; the
+/// 2 lines, the 2 seams and, at each end, each rim's arc in two at its seam, 12 edges. Subtract:
+/// two faces of the first wall, the second's part inside the first and the two caps, 5 faces;
+/// the 2 lines, the first's seam and, at each end, the first rim's two arcs and the second's
+/// one, 9 edges.
+#[test]
+fn issue_32156_two_cylinders_overlapping_by_the_tolerance_sum() {
+    all_fixes();
+    let wrong: Vec<String> = [
+        (1.0, [0.0; 3]),
+        (1000.0, [0.0; 3]),
+        (1000.0, [100_000.0, -200_000.0, 50_000.0]),
+    ]
+    .into_iter()
+    .flat_map(|(scale, at)| {
+        thin_lens_failures(rod, scale, at, |_, op| match op {
+            BooleanOp::Union => Some((6, Some(12))),
+            BooleanOp::Subtract => Some((5, Some(9))),
+            BooleanOp::Intersect => None,
+        })
+    })
+    .collect();
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// A 0.68 mm sphere and a box whose edge runs 1.5e-4 inside it, 4.2e-6 deep, across the
 /// sphere's seam, with a corner 9.8e-6 outside the sphere (`ub175` of the kernel's golden unit
 /// `boolean.api_brep`). The vertex on the seam stands for three points up to 2.17e-5 apart and
@@ -4842,6 +4989,95 @@ fn a_refused_empty_cut_names_a_vertex_of_the_body_outside_the_tool() {
             assert!(v >= vc - vt && v <= vc, "{v} of {vc} less at most {vt}");
         }
         other => panic!("{:?}", other.map(|r| r.is_some())),
+    }
+}
+
+/// The volume of a tube of radius 1 swept 20 along +x from a circle on a plane turned `deg`
+/// about z from square to x, joined to a ball of radius 1 centred on the far cap's centre
+/// (#35905). The tube is an oblique cylinder: its volume is the disc's area times its height
+/// along the disc's normal, 20 pi cos a. A point of it is `c + rho u + t x` with `u` a unit
+/// vector of the cap's plane at angle `th`, `u . x = -sin a sin th`, and `t <= 0` from the far
+/// cap, so it lies in the ball where `rho^2 + t^2 - 2 t rho sin a sin th <= 1`: for `t` between
+/// the roots, of product `rho^2 - 1 <= 0`, the length on `t <= 0` is
+/// `sqrt(1 - rho^2 (1 - s^2 sin^2 th)) - rho s sin th` (`s = sin a`). The second term
+/// integrates to 0 over a turn, and with the volume element `cos a rho` the overlap is
+/// `cos a Int_0^2pi (1 - |s sin th|^3) / (3 (1 - s^2 sin^2 th)) dth` (2 pi / 3, half the ball,
+/// at 0), taken by Simpson's rule over a quarter turn (a smooth integrand there; 2000
+/// intervals leave an error far below 1e-12). Returns (tube, union).
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn tilted_tube_and_ball(deg: f64) -> (f64, f64) {
+    let (s, c) = det::sin_cos(deg.to_radians());
+    let f = |th: f64| {
+        let q = s * det::sin(th);
+        (1.0 - det::powi(q, 3)) / (3.0 * (1.0 - q * q))
+    };
+    let n: u32 = 2000;
+    let h = PI / 2.0 / f64::from(n);
+    let mut sum = f(0.0) + f(PI / 2.0);
+    for i in 1..n {
+        sum += f(f64::from(i) * h) * if i % 2 == 1 { 4.0 } else { 2.0 };
+    }
+    let overlap = c * 4.0 * sum * h / 3.0;
+    let tube = 20.0 * PI * c;
+    (tube, tube + 4.0 * PI / 3.0 - overlap)
+}
+
+/// #35905: a ball joined onto the far end of a tube swept with its circle 0.75°, 1° or 1.5° off
+/// square to its path (the app's bodies, `data/issue_35905_tilted_tube_and_ball.bodies.json.gz`)
+/// came back as the ball alone, 4 pi / 3, with no error: the kernel missed where the tube's
+/// side crosses the ball beside the cap's circle, which lies on the ball, and dropped every
+/// face of the tube. A union holds all of both operands, so the result is the closed form or
+/// a refusal naming a vertex of an operand the result left outside; never a body smaller than
+/// the tube.
+#[test]
+fn a_ball_on_the_end_of_a_slightly_tilted_tube_joins_or_is_refused() {
+    all_fixes();
+    let body = traced_operands("issue_35905_tilted_tube_and_ball");
+    for (key, deg) in [
+        ("tube_0_75deg", 0.75),
+        ("tube_1deg", 1.0),
+        ("tube_1_5deg", 1.5),
+    ] {
+        let (tube, want) = tilted_tube_and_ball(deg);
+        assert!(
+            near(volume(&body(key)), tube),
+            "{deg}°: tube {}",
+            volume(&body(key))
+        );
+        let tries = [
+            (
+                "boolean",
+                boolean(body(key), body("ball"), BooleanOp::Union),
+            ),
+            ("union_copies", union_copies(&body(key), &body("ball"))),
+            (
+                "union_all",
+                union_all(vec![body(key), body("ball")]).map(Some),
+            ),
+        ];
+        for (call, r) in tries {
+            match r {
+                Ok(Some(u)) => {
+                    let v = volume(&u);
+                    assert!(
+                        (v - want).abs() <= 1e-6 * want,
+                        "{deg}° {call}: {v}, want {want}"
+                    );
+                    assert_eq!(u.solid_count().unwrap(), 1, "{deg}° {call}");
+                }
+                Err(Error::UnionLostMaterial { at }) => {
+                    let (t, b) = (body(key), body("ball"));
+                    let on = |c: PointClass| c == PointClass::OnBoundary;
+                    assert!(
+                        on(t.classify_point(at).unwrap()) || on(b.classify_point(at).unwrap()),
+                        "{deg}° {call}: {at:?} is no operand's vertex"
+                    );
+                }
+                // the kernel's own refusals of this family (#35904) leave the tube as it was
+                Err(e) => println!("{deg}° {call}: refused: {e}"),
+                Ok(None) => panic!("{deg}° {call}: an empty union of two solids"),
+            }
+        }
     }
 }
 
@@ -16219,6 +16455,201 @@ fn cone_united_with_tangent_rod_cut_keeps_both_solids() {
             }
         }
     }
+}
+
+/// #33520: a boolean with a body that has two solid regions (a 20 x 20 x 20 box with a 5 x 5 x 5
+/// box merged inside it via `boolean_merge`, volume 8000, `solid_count` 2) and a cylinder of
+/// radius 5 at (14, 14) from z = -1 to z = 21 must keep all material in the inner solid region
+/// rather than flipping it to a void cavity:
+/// - Union (both operand orders): total volume 20^3 + 2 * 25 * pi = 8157.07963268 mm^3,
+///   [7.5, 7.5, 7.5] Inside.
+/// - Difference: total volume 20^3 - 20 * 25 * pi = 6429.20367321 mm^3, [7.5, 7.5, 7.5] Inside.
+/// - Control with a genuine void cavity (5 x 5 x 5 subtracted instead of merged):
+///   Union keeps the cavity hollow, volume 7875 + 2 * 25 * pi = 8032.07963268 mm^3,
+///   [7.5, 7.5, 7.5] Outside.
+#[test]
+fn issue_33520_union_with_multi_region_body_keeps_all_material() {
+    use solidcore::boolean::api_brep::boolean_merge;
+    use solidcore::math::Point3;
+    use solidcore::primitive::api_primitives::create_box;
+
+    all_fixes();
+    let make_regions = || {
+        common::built(|k| {
+            let outer = create_box(k, Point3::new(0.0, 0.0, 0.0), 20.0, 20.0, 20.0)?;
+            let inner = create_box(k, Point3::new(5.0, 5.0, 5.0), 5.0, 5.0, 5.0)?;
+            boolean_merge(k, outer, inner)
+        })
+    };
+    let want_union = 8000.0 + 2.0 * 25.0 * PI;
+    let want_diff = 8000.0 - 20.0 * 25.0 * PI;
+    // Closed-form topology:
+    // - outer box (6 F, 12 E, 8 V) + inner box (6 F, 12 E, 8 V)
+    // - Union adds two protruding cylinder ends (+4 F, +6 E, +4 V) => [16, 30, 20]
+    // - Difference adds one through-hole cylinder wall (+1 F, +3 E, +2 V) => [13, 27, 18]
+    // Every vertex must lie on the outer box corners, the inner box corners, or the cylinder
+    // seam at z in {-1, 0, 20, 21} within 1e-9.
+    let assert_vertices_on_surfaces = |label: &str, body: &Body| {
+        let g = body.lock();
+        for (idx, &vid) in g.vertex_list().iter().enumerate() {
+            let p = g.vertex(vid).unwrap().point;
+            let (x, y, z) = (p.x, p.y, p.z);
+            let on_outer_corner = (x.abs() < 1e-9 || (x - 20.0).abs() < 1e-9)
+                && (y.abs() < 1e-9 || (y - 20.0).abs() < 1e-9)
+                && (z.abs() < 1e-9 || (z - 20.0).abs() < 1e-9);
+            let on_inner_corner = ((x - 5.0).abs() < 1e-9 || (x - 10.0).abs() < 1e-9)
+                && ((y - 5.0).abs() < 1e-9 || (y - 10.0).abs() < 1e-9)
+                && ((z - 5.0).abs() < 1e-9 || (z - 10.0).abs() < 1e-9);
+            let cyl_r2_err = ((x - 14.0) * (x - 14.0) + (y - 14.0) * (y - 14.0) - 25.0).abs();
+            let on_cyl_rim = cyl_r2_err < 1e-8
+                && [-1.0, 0.0, 20.0, 21.0]
+                    .iter()
+                    .any(|&zr| (z - zr).abs() < 1e-9);
+            assert!(
+                on_outer_corner || on_inner_corner || on_cyl_rim,
+                "{label}: vertex {idx} ({x}, {y}, {z}) off exact surfaces (cyl_r2_err={cyl_r2_err})"
+            );
+        }
+    };
+
+    for (label, first_is_regions) in [("regions_first", true), ("regions_second", false)] {
+        let regions = make_regions();
+        assert!(near(volume(&regions), 8000.0), "{label}: regions volume");
+        assert_eq!(regions.solid_count().unwrap(), 2, "{label}: solid_count");
+        let tool = solidcore_ops::make_cylinder([14.0, 14.0, -1.0], 5.0, 22.0).unwrap();
+        let r = if first_is_regions {
+            boolean(regions, tool, BooleanOp::Union).unwrap().unwrap()
+        } else {
+            boolean(tool, regions, BooleanOp::Union).unwrap().unwrap()
+        };
+        let report = r.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{label}: invalid: {}", report.text);
+        assert_eq!(r.solid_count().unwrap(), 2, "{label}: result solid_count");
+        assert_eq!(r.counts().unwrap(), [16, 30, 20], "{label}: [F, E, V]");
+        assert_vertices_on_surfaces(label, &r);
+        let got = volume(&r);
+        assert!(
+            near(got, want_union),
+            "{label}: volume {got:.6} != expected {want_union:.6} (lost {:.3} mm^3)",
+            want_union - got
+        );
+        assert_eq!(
+            r.classify_point([7.5, 7.5, 7.5]).unwrap(),
+            PointClass::Inside,
+            "{label}: inner region center should be Inside"
+        );
+    }
+
+    // Difference on the multi-region body must also keep the inner solid region.
+    let regions = make_regions();
+    let tool = solidcore_ops::make_cylinder([14.0, 14.0, -1.0], 5.0, 22.0).unwrap();
+    let diff = boolean(regions, tool, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let report = diff.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "difference invalid: {}", report.text);
+    assert_eq!(diff.solid_count().unwrap(), 2, "difference solid_count");
+    assert_eq!(diff.counts().unwrap(), [13, 27, 18], "difference [F, E, V]");
+    assert_vertices_on_surfaces("difference", &diff);
+    let got_diff = volume(&diff);
+    assert!(
+        near(got_diff, want_diff),
+        "difference: volume {got_diff:.6} != expected {want_diff:.6}"
+    );
+    assert_eq!(
+        diff.classify_point([7.5, 7.5, 7.5]).unwrap(),
+        PointClass::Inside,
+        "difference: inner region center should be Inside"
+    );
+
+    // Control: a genuine subtracted cavity stays hollow after union.
+    let outer = make_box([0.0, 0.0, 0.0], [20.0, 20.0, 20.0]).unwrap();
+    let cavity = make_box([5.0, 5.0, 5.0], [5.0, 5.0, 5.0]).unwrap();
+    let hollow = boolean(outer, cavity, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let tool = solidcore_ops::make_cylinder([14.0, 14.0, -1.0], 5.0, 22.0).unwrap();
+    let hollow_union = boolean(hollow, tool, BooleanOp::Union).unwrap().unwrap();
+    let report = hollow_union.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "hollow union invalid: {}", report.text);
+    assert_eq!(
+        hollow_union.solid_count().unwrap(),
+        1,
+        "hollow union solid_count"
+    );
+    assert_eq!(
+        hollow_union.counts().unwrap(),
+        [16, 30, 20],
+        "hollow union [F, E, V]"
+    );
+    assert_vertices_on_surfaces("hollow_union", &hollow_union);
+    let want_hollow = 7875.0 + 2.0 * 25.0 * PI;
+    let got_hollow = volume(&hollow_union);
+    assert!(
+        near(got_hollow, want_hollow),
+        "hollow union: volume {got_hollow:.6} != expected {want_hollow:.6}"
+    );
+    assert_eq!(
+        hollow_union.classify_point([7.5, 7.5, 7.5]).unwrap(),
+        PointClass::Outside,
+        "hollow union: genuine cavity center must stay Outside"
+    );
+
+    // Intersect with the multi-region body as the second operand keeps the inner solid region.
+    let regions = make_regions();
+    let cover = make_box([0.0, 0.0, 0.0], [20.0, 20.0, 20.0]).unwrap();
+    let inter = boolean(cover, regions, BooleanOp::Intersect)
+        .unwrap()
+        .unwrap();
+    let report = inter.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "intersect invalid: {}", report.text);
+    assert_eq!(inter.solid_count().unwrap(), 2, "intersect solid_count");
+    assert!(
+        near(volume(&inter), 8000.0),
+        "intersect volume {}",
+        volume(&inter)
+    );
+    assert_eq!(
+        inter.classify_point([7.5, 7.5, 7.5]).unwrap(),
+        PointClass::Inside,
+        "intersect: inner region center must stay Inside"
+    );
+
+    // #33558 review regression: joining a bar flush with a closed cavity wall on a hollow
+    // box (T1 = [5,5,3] + (5,2,6) joined with P = [1,1,1] + (8,8,11) minus T0 = [4,3,3] +
+    // (2,4,1)) must build one solid with one cavity (volume 710 mm^3), relying on the nesting
+    // reset for non-multi-region operands.
+    let p_box = make_box([1.0, 1.0, 1.0], [8.0, 8.0, 11.0]).unwrap();
+    let t0 = make_box([4.0, 3.0, 3.0], [2.0, 4.0, 1.0]).unwrap();
+    let p_hollow = boolean(p_box, t0, BooleanOp::Subtract).unwrap().unwrap();
+    let t1 = make_box([5.0, 5.0, 3.0], [5.0, 2.0, 6.0]).unwrap();
+    let joined = boolean(t1, p_hollow, BooleanOp::Union).unwrap().unwrap();
+    let report = joined.check(CheckLevel::All).unwrap();
+    assert!(
+        report.is_valid(),
+        "flush cavity join invalid: {}",
+        report.text
+    );
+    assert_eq!(
+        joined.solid_count().unwrap(),
+        1,
+        "flush cavity join solid_count"
+    );
+    let got_joined = volume(&joined);
+    assert!(
+        near(got_joined, 710.0),
+        "flush cavity join volume {got_joined:.6} != 710.0"
+    );
+    assert_eq!(
+        joined.classify_point([4.5, 4.0, 3.5]).unwrap(),
+        PointClass::Outside,
+        "flush cavity join: remaining cavity must stay Outside"
+    );
+    assert_eq!(
+        joined.classify_point([5.5, 6.0, 3.5]).unwrap(),
+        PointClass::Inside,
+        "flush cavity join: bar fill inside old cavity must be Inside"
+    );
 }
 
 /// #32800: inward Viviani cylinder cut from a sphere at scale 1000 (`R = 10_000`, `r = 5_000`,

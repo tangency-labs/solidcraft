@@ -32356,6 +32356,44 @@ fn chord_and_curvature_rounds_keep_what_they_do_not_lose() {
     }
 }
 
+/// #36825: a round of 3 at the step's foot of [`stepped_block`] over a boss of radius 0.5 whose
+/// axis is 1 from the wall. The round is `3 - sqrt(9 - (3 - t)^2)` high at `t` from the wall:
+/// 0.764 on the axis and 0.402 at the far side. A boss 0.6 high is covered on its axis and sticks
+/// out at the far side, and that piece was dropped with no error: refused, whichever the section.
+/// One 0.8 high is refused as before.
+#[test]
+fn a_round_that_would_drop_the_far_side_of_a_short_boss_is_refused() {
+    all_fixes();
+    for height in [0.6, 0.8] {
+        let b = solidcore_ops::boolean::boolean(
+            stepped_block(),
+            make_cylinder([20.0, 11.0, 20.0], 0.5, height).unwrap(),
+            solidcore_ops::BooleanOp::Union,
+        )
+        .unwrap()
+        .unwrap();
+        let before = volume(&b);
+        let foot = edge_at(&b, [5.0, 10.0, 20.0]);
+        for (kind, size) in [
+            (Blend::Round, 3.0),
+            (Blend::Chord, 3.0 * 2.0_f64.sqrt()),
+            (Blend::Curvature, 3.0),
+        ] {
+            match blend(&b, kind, &[foot], &[size], &[], Corners::Filled) {
+                Err(Error::BandFeatureLost {
+                    kind: blend::BandFeatureKind::Boss,
+                    at,
+                }) => {
+                    let d = (at[0] - 20.0).hypot(at[1] - 11.0).hypot(at[2] - 20.0);
+                    assert!(d < 1e-6, "{kind:?} {height}: {at:?}");
+                }
+                other => panic!("{kind:?} {height}: {other:?}"),
+            }
+            assert_eq!(volume(&b).to_bits(), before.to_bits(), "{kind:?} {height}");
+        }
+    }
+}
+
 /// A radial hole drilled into a cylinder's side inside its top rim's round band (#33618's
 /// body before its draft): a cylinder of radius 20 and height 60 with a hole of radius 0.5
 /// along x from (10, 0, 59) out through the side, the top rim rounded 2 (its band on the side
@@ -35539,6 +35577,119 @@ fn a_cancel_during_the_chamfer_through_a_bore_stands() {
     assert_eq!(r, Err(Error::Cancelled));
     assert_eq!(token.polls(), Some(m + 1), "polled after the cancel");
     assert_eq!(volume(&b), before, "cancelled, yet changed");
+}
+
+/// A planar link between two tangent bends. The R20 wall and R5 ramp
+/// change support at y = -9.603 and -9.024 respectively. The ball centre
+/// reaches them at -9.172 and -9.377 for R1.5, in the opposite order.
+#[test]
+fn short_planar_links_transfer_both_contacts_to_rounds() {
+    for (radius, reverse) in [(0.5, false), (1.5, false), (1.5, true)] {
+        check_link(radius, reverse);
+    }
+}
+
+fn check_link(radius: f64, reverse: bool) {
+    use solidcore_ops::{boolean::boolean, BooleanOp::Intersect};
+    fn prism(points: &[[f64; 3]], axis: [f64; 3], len: f64) -> Body {
+        let lines: Vec<_> = points
+            .iter()
+            .zip(points.iter().cycle().skip(1))
+            .map(|(&start, &end)| Curve::Line { start, end })
+            .collect();
+        extrude(&lines, axis, len, 0., DraftCorner::default(), true).unwrap()
+    }
+    all_fixes();
+    let y = -5.2;
+    let z = 20.;
+    let yz = prism(
+        &[
+            [-15., -30., -26.],
+            [-15., -30., 26.],
+            [-15., y, z],
+            [-15., y, -z],
+        ],
+        [1., 0., 0.],
+        40.,
+    );
+    let xy = prism(
+        &[
+            [-15., -30., -75.],
+            [4.2, -30., -75.],
+            [15., -12., -75.],
+            [27.6, 30., -75.],
+            [-15., 30., -75.],
+        ],
+        [0., 0., 1.],
+        150.,
+    );
+
+    let round = |body: &Body, point, r| {
+        blend(
+            body,
+            Blend::Round,
+            &[edge_at(body, point)],
+            &[r],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap()
+    };
+    round(&xy, [15., -12., 0.], 20.);
+    let q = boolean(yz, xy, Intersect).unwrap().unwrap();
+    for level in [z, -z] {
+        round(&q, [0., y, level], 5.);
+    }
+    let before = volume(&q);
+    let seed = edge_at(&q, [18.6 + y * 0.3, y, 0.]);
+    let mut ids = tangent_chain(&q, None, &[seed], &[], 2_f64.to_radians())
+        .unwrap()
+        .members;
+    assert_eq!(ids.len(), 9);
+    if reverse {
+        ids.reverse();
+    }
+    let made = solidcore_ops::blend_with_turns(
+        &q,
+        Blend::Round,
+        &ids,
+        &[radius; 9],
+        &[],
+        &[],
+        Corners::Filled,
+        BlendOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(made.made.len(), 9);
+
+    assert!(q.check(CheckLevel::All).unwrap().is_valid());
+    assert!(volume(&q) < before);
+    // The middle of the chain touches y = -5.2. Its centre also lies
+    // one radius inside the plane x - 0.3y = 18.6.
+    let cx = 18.6 + (y - radius) * 0.3 - radius * 1.09_f64.sqrt();
+    let _ = edge_at(&q, [cx, y, 0.]);
+    if radius == 1.5 {
+        // Between the reversed stations both contacts lie on
+        // cylinders. Intersect their inward offsets at y = -9.25,
+        // then project the centre radially back to each cylinder.
+        let station = -9.25;
+        let wy = (20. * (1.36_f64.sqrt() - 1.09_f64.sqrt()) - 3.6) / 0.3;
+        let wx = 18.6 + 0.3 * wy - 20. * 1.09_f64.sqrt();
+        let slope = 6. / (30. + y);
+        let ry = y - 5.;
+        let rz = z + 5. * (slope - slope.hypot(1.));
+        let foot = |r: f64, dy: f64| {
+            let a = r - radius;
+            let dx = (a * a - dy * dy).sqrt();
+            (dx, r * dx / a, r * dy / a)
+        };
+        let (dx, ux, uy) = foot(20., station - wy);
+        let (dz, vz, vy) = foot(5., station - ry);
+        for sign in [-1., 1.] {
+            edge_at(&q, [wx + ux, wy + uy, sign * (rz + dz)]);
+            edge_at(&q, [wx + dx, ry + vy, sign * (rz + vz)]);
+        }
+    }
 }
 
 /// Asserts that `members` form a single connected closed cycle of at least two edges on `part`.

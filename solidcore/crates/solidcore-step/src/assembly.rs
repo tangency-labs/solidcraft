@@ -1340,7 +1340,7 @@ impl<'t> Assembly<'t> {
         }
         // A torus face's seams where its torus starts, so its (u, v) box is read whole.
         self.seat_torus_seams()?;
-        let slits = self.drop_inner_slits();
+        let slits = self.drop_inner_slits()?;
         if slits > 0 {
             notes.push(format!("{slits} slits of no area left out of the faces they lie in"));
         }
@@ -2197,12 +2197,14 @@ impl<'t> Assembly<'t> {
         Ok(redirect.len())
     }
 
-    /// A two-edge loop that runs out along one line on one edge and back on another edge of the
-    /// same vertices, curve record and interval (a bore that touches a flat face along a line
-    /// writes the loop so), where each of the two edges is also used by exactly one other face.
-    /// The loop is a slit of no area, so it is rewritten to use one edge twice, and the other
-    /// faces then share the other edge: the pairing a file that writes the slit as one edge has.
-    /// Without this the loop is not seen as a slit and the shell reads as contradictory.
+    /// A loop that walks a line, or lines that branch like a tree, out and back, where the way out
+    /// is on one edge and the way back on another of the same vertices, curve record and interval
+    /// (a bore or a cavity that touches a flat face along a line writes the loop so), and each of
+    /// the two edges is also used by exactly one other face. The loop is a slit of no area, so it
+    /// is rewritten to use one edge of each two twice, and the other faces then share the other
+    /// edge: the pairing a file that writes the slit as one edge has. Without this the loop is not
+    /// seen as a slit and the shell reads as contradictory. The line may be in several pieces, each
+    /// with two edges of its own (#37222); a piece may also be one edge walked both ways.
     /// Returns how many loops were rewritten.
     fn pair_slit_edges(&mut self) -> R<usize> {
         let mut uses: HashMap<u32, Vec<(usize, usize, usize)>> = HashMap::new();
@@ -2215,63 +2217,84 @@ impl<'t> Assembly<'t> {
                 }
             }
         }
-        // (face, loop, the loop's use of x, the loop's use of y, x, y, y runs against x)
-        let mut work: Vec<(usize, usize, usize, usize, u32, u32, bool)> = Vec::new();
+        let mut work: Vec<SlitTwins> = Vec::new();
         let mut touched: HashSet<u32> = HashSet::new();
+        let mut count = 0;
         for (fi, face) in self.faces.iter().enumerate() {
             for (li, l) in face.loops.iter().enumerate() {
                 let Bound::Edges(es) = l else { continue };
-                let [(x, dx), (y, dy)] = es.as_slice() else { continue };
-                let (x, y) = (*x, *y);
-                if x == y {
+                let Some(pairs) = self.slit_twins(es)? else { continue };
+                let mut found = Vec::new();
+                for (at, x, y, against) in pairs {
+                    let (Some(ux), Some(uy)) = (uses.get(&x), uses.get(&y)) else { break };
+                    if ux.len() != 2 || uy.len() != 2 || touched.contains(&x) || touched.contains(&y) {
+                        break;
+                    }
+                    // Each edge's other use is a different face's, and not this loop's twin.
+                    let other = |u: &Vec<(usize, usize, usize)>| u.iter().find(|&&(f, l, _)| !(f == fi && l == li)).copied();
+                    let (Some(ox), Some(oy)) = (other(ux), other(uy)) else { break };
+                    if ox.0 == fi || oy.0 == fi || ox.0 == oy.0 {
+                        break;
+                    }
+                    found.push(SlitTwins { at: (fi, li, at), other: oy, x, y, against });
+                }
+                // All of the loop's pieces or none: half a slit is no slit.
+                if found.len().saturating_mul(2) != es.len().saturating_sub(walked_twice(es)) {
                     continue;
                 }
-                let (ex, ey) = (self.edges.get(x as usize).ok_or("edge reference")?, self.edges.get(y as usize).ok_or("edge reference")?);
-                let [a, b] = ex.vertices;
-                let against = ex.vertices[0] != ey.vertices[0];
-                let same_ends = a != b && ((ey.vertices == [a, b]) || (ey.vertices == [b, a]));
-                if !same_ends || ex.curve != ey.curve || ex.interval != ey.interval {
-                    continue;
-                }
-                // Out along one, back along the other: the two uses run against each other on
-                // the line.
-                if (dx == dy) != against {
-                    continue;
-                }
-                let (Some(ux), Some(uy)) = (uses.get(&x), uses.get(&y)) else { continue };
-                if ux.len() != 2 || uy.len() != 2 || touched.contains(&x) || touched.contains(&y) {
-                    continue;
-                }
-                // Each edge's other use is a different face's, and not this loop's twin.
-                let other = |u: &Vec<(usize, usize, usize)>| u.iter().find(|&&(f, l, _)| !(f == fi && l == li)).copied();
-                let (Some(ox), Some(oy)) = (other(ux), other(uy)) else { continue };
-                if ox.0 == fi || oy.0 == fi || ox.0 == oy.0 {
-                    continue;
-                }
-                touched.insert(x);
-                touched.insert(y);
-                work.push((fi, li, 0, 1, x, y, against));
+                touched.extend(found.iter().flat_map(|t| [t.x, t.y]));
+                work.extend(found);
+                count += 1;
             }
         }
-        let count = work.len();
-        for (fi, li, px, _py, x, y, against) in work {
-            let Some(oy) = uses.get(&y).and_then(|u| u.iter().find(|&&(f, l, _)| !(f == fi && l == li)).copied()) else { continue };
-            // The other face that used y now uses x, run the way its vertices run against x's.
-            let face = self.faces.get_mut(oy.0).ok_or("face reference")?;
-            if let Some(Bound::Edges(es)) = face.loops.get_mut(oy.1)
-                && let Some(u) = es.get_mut(oy.2)
-            {
-                *u = (x, u.1 != against);
-            }
-            // This loop's use of x becomes a use of y, so the loop is y out and y back.
-            let face = self.faces.get_mut(fi).ok_or("face reference")?;
-            if let Some(Bound::Edges(es)) = face.loops.get_mut(li)
-                && let Some(u) = es.get_mut(px)
-            {
-                *u = (y, u.1 != against);
+        for SlitTwins { at, other, x, y, against } in work {
+            // The other face that used y now uses x, run the way its vertices run against x's, and
+            // this loop's use of x becomes a use of y, so the loop is y out and y back.
+            for ((fi, li, pos), edge) in [(other, x), (at, y)] {
+                let face = self.faces.get_mut(fi).ok_or("face reference")?;
+                if let Some(Bound::Edges(es)) = face.loops.get_mut(li)
+                    && let Some(u) = es.get_mut(pos)
+                {
+                    *u = (edge, u.1 != against);
+                }
             }
         }
         Ok(count)
+    }
+
+    /// The pairs of edges the loop `es` runs out on one and back on the other of (the place of the
+    /// first in the loop, the two edges, whether the second runs against the first), where the loop
+    /// with each pair made one edge walks a tree out and back ([`Self::walks_a_tree`]); `None`
+    /// where it has no such pair or is another loop.
+    fn slit_twins(&self, es: &[(u32, bool)]) -> R<Option<Vec<(usize, u32, u32, bool)>>> {
+        let mut between: HashMap<[u32; 2], Vec<usize>> = HashMap::new();
+        for (at, (e, _)) in es.iter().enumerate() {
+            let [a, b] = self.edges.get(*e as usize).ok_or("edge reference")?.vertices;
+            between.entry([a.min(b), a.max(b)]).or_default().push(at);
+        }
+        let mut pairs = Vec::new();
+        let mut one = es.to_vec();
+        for (ends, ats) in between {
+            let [i, j] = ats.as_slice() else { return Ok(None) };
+            let (Some(&(x, dx)), Some(&(y, dy))) = (es.get(*i), es.get(*j)) else { return Ok(None) };
+            if x == y {
+                continue;
+            }
+            let (ex, ey) = (self.edges.get(x as usize).ok_or("edge reference")?, self.edges.get(y as usize).ok_or("edge reference")?);
+            let against = ex.vertices[0] != ey.vertices[0];
+            // Only the same curve record over the same interval: the two edges then coincide
+            // exactly. Out along one, back along the other: the two uses run against each other
+            // on the line.
+            if ends[0] == ends[1] || ex.curve != ey.curve || ex.interval != ey.interval || (dx == dy) != against {
+                return Ok(None);
+            }
+            if let Some(u) = one.get_mut(*j) {
+                *u = (x, dy != against);
+            }
+            pairs.push((*i, x, y, against));
+        }
+        pairs.sort_unstable();
+        Ok((!pairs.is_empty() && self.walks_a_tree(&one)?).then_some(pairs))
     }
 
     /// Orient a closed manifold shell by exact shared-edge parity. Across an edge,
@@ -3311,6 +3334,26 @@ fn bounded_by(s: &BSurface, extent: [[f64; 2]; 2], tol: f64) -> Option<[[f64; 2]
         };
     }
     Some(out)
+}
+
+/// Two edges on one line that a loop of no area runs out and back on ([`Assembly::slit_twins`]):
+/// the loop's use of `x` and the other face's use of `y`, each as face, loop and place in the loop.
+struct SlitTwins {
+    at: (usize, usize, usize),
+    other: (usize, usize, usize),
+    x: u32,
+    y: u32,
+    /// `y` runs against `x`.
+    against: bool,
+}
+
+/// How many uses in the loop are of an edge the loop uses more than once.
+fn walked_twice(uses: &[(u32, bool)]) -> usize {
+    let mut times: HashMap<u32, usize> = HashMap::new();
+    for (e, _) in uses {
+        *times.entry(*e).or_default() += 1;
+    }
+    times.into_values().filter(|n| *n > 1).sum()
 }
 
 /// Every edge of the loop is used in it exactly twice, once each way: a loop of seam uses alone.
