@@ -2,7 +2,7 @@
 //! planar geometry — included 3D edges, curves projected onto surfaces, intersection curves.
 //! They are reference geometry: drawn and usable as paths, not part of profiles or the solver.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 
 use cad_geom::det::DetMath;
 use cad_values::{Plane, Vec2, Vec3};
@@ -102,12 +102,33 @@ pub struct Wire {
     /// curves). Set when the link is resolved, with `pts`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exact: Vec<WireCurve>,
-    /// Of an offset curve's link (`LinkSource::FaceOffset`): the persistent name of the model edge
-    /// or face the picked source runs on along that this curve comes from. Empty for a curve of the
-    /// picked source itself, and for every other link's. A refresh keeps the curve's id only with a
-    /// curve from the same piece ([`Sketch::refresh_link_wires`]).
+    /// Of an offset curve's link (`LinkSource::FaceOffset`): what this curve comes from. A refresh
+    /// keeps the curve's id only with a curve from the same piece and place
+    /// ([`Sketch::refresh_link_wires`]). Empty for every other link's.
+    #[serde(default, skip_serializing_if = "WireSource::is_empty")]
+    pub source: WireSource,
+}
+
+/// What one curve of an offset curve's link comes from ([`Wire::source`]).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct WireSource {
+    /// The persistent name of the model edge or face the picked source runs on along that the curve
+    /// comes from. Empty for a curve of the picked source itself.
     #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub source: String,
+    pub piece: String,
+    /// The parts of that piece it comes from, each from and to, in mm from the piece's start, and the
+    /// length of the whole piece: they tell two curves of one piece apart. Empty where not known (a
+    /// design saved before they were kept).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub spans: Vec<[f64; 3]>,
+}
+
+impl WireSource {
+    /// Whether it says nothing.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.piece.is_empty() && self.spans.is_empty()
+    }
 }
 
 /// One exact piece of a 3D sketch curve ([`Wire::exact`]): a record curve on its interval.
@@ -412,47 +433,185 @@ fn check_wire_budget(count: usize, points: usize) -> Result<()> {
     Ok(())
 }
 
-/// The id each of a link's new wires keeps of the wires `held`, by the piece of the source it comes
-/// from (`sources`; [`Sketch::set_link_wires_from`]). `None`: a new one.
-fn ids_by_piece(held: &[&Wire], sources: &[String]) -> Vec<Option<String>> {
-    let mut by_piece: BTreeMap<&str, VecDeque<&Wire>> = BTreeMap::new();
-    for w in held {
-        by_piece.entry(&w.source).or_default().push_back(w);
+/// The pieces of its source a curve of an offset's link is joined from, by name, and where along each
+/// it lies ([`WireSource::spans`]).
+pub type WirePieces = BTreeMap<String, Vec<[f64; 3]>>;
+
+/// How a place along a piece is told in another reading of the piece, which may be longer or shorter:
+/// by its share of the whole, by its distance from the start, or by that from the end.
+const READINGS: [fn([f64; 3]) -> [f64; 2]; 3] =
+    [|[from, to, whole]| [from / whole, to / whole], |[from, to, _]| [from, to], |[from, to, whole]| [whole - to, whole - from]];
+
+/// How well two curves lie in the same place along the pieces they share, told by `read`: the part
+/// of the shorter one that the other has too, in thousandths. `None` under a half: what the two
+/// share says no more than that they are near each other.
+fn same_place(a: &WirePieces, b: &WirePieces, read: fn([f64; 3]) -> [f64; 2]) -> Option<u64> {
+    let length = |spans: &[[f64; 3]]| spans.iter().map(|s| read(*s)).map(|[lo, hi]| (hi - lo).max(0.0)).sum::<f64>();
+    let common = |a: [f64; 2], b: [f64; 2]| (a[1].min(b[1]) - a[0].max(b[0])).max(0.0);
+    let (mut shared, mut of_a, mut of_b) = (0.0, 0.0, 0.0);
+    for (piece, a) in a {
+        let Some(b) = b.get(piece) else { continue };
+        shared += a.iter().flat_map(|a| b.iter().map(|b| common(read(*a), read(*b)))).sum::<f64>();
+        of_a += length(a);
+        of_b += length(b);
     }
-    sources.iter().map(|s| by_piece.get_mut(s.as_str())?.pop_front().map(|w| w.id.clone())).collect()
+    let part = shared / of_a.min(of_b);
+    (part >= 0.5).then(|| (part * 1000.0).round() as u64)
+}
+
+/// What a choice of curves that go on comes to: how many do, what they share, and how many of them
+/// are at the place they were.
+type Best = (usize, u64, usize);
+
+/// Which of the curves `was` each of `now` goes on from, both of the same pieces and in their order
+/// along them. A curve goes on only where it was ([`same_place`]), in order: as many as can, then
+/// those that share the most, then place for place where there are as many as before, then the first.
+/// So a gap that moves, opens or closes leaves the curves beside it theirs, one that goes does not
+/// pass its id to the next, and one found nowhere near where it was goes. Those left are then matched
+/// in any order (on a ring a gap may pass its start, and the curve across that is the last). Where
+/// the piece is longer or shorter than it was, its curves may have kept their distance from one of
+/// its ends and not their share of it: the reading by which most go on is taken, and a curve that
+/// two such readings find different ones for goes on from none. Where a curve does not say where it
+/// lies (a design saved before they did), all go by their order alone, as they did then.
+fn goes_on_from(was: &[&WirePieces], now: &[&WirePieces]) -> Vec<Option<usize>> {
+    let says = |pieces: &&WirePieces| !pieces.is_empty() && pieces.values().all(|spans| !spans.is_empty());
+    if !was.iter().chain(now).all(says) {
+        return (0..now.len()).map(|k| (k < was.len()).then_some(k)).collect();
+    }
+    let read = READINGS.map(|read| goes_on_read(was, now, read));
+    let count = |found: &Vec<Option<usize>>| found.iter().flatten().count();
+    let most = read.iter().map(count).max().unwrap_or_default();
+    let best: Vec<_> = read.iter().filter(|found| count(found) == most).collect();
+    let agreed = |k: usize| {
+        let mut said = best.iter().map(|found| found.get(k).copied().flatten());
+        let first = said.next().flatten();
+        first.filter(|_| said.all(|at| at == first))
+    };
+    (0..now.len()).map(agreed).collect()
+}
+
+/// [`goes_on_from`] by one reading of the places.
+fn goes_on_read(was: &[&WirePieces], now: &[&WirePieces], read: fn([f64; 3]) -> [f64; 2]) -> Vec<Option<usize>> {
+    // the best that the curves from `i` and from `j` on come to
+    let mut best: BTreeMap<(usize, usize), Best> = BTreeMap::new();
+    let mut goes: BTreeSet<(usize, usize)> = BTreeSet::new();
+    let at = |best: &BTreeMap<(usize, usize), Best>, i: usize, j: usize| best.get(&(i, j)).copied().unwrap_or_default();
+    for (i, a) in was.iter().enumerate().rev() {
+        for (j, b) in now.iter().enumerate().rev() {
+            let mut most = at(&best, i + 1, j).max(at(&best, i, j + 1));
+            if let Some(shared) = same_place(a, b, read) {
+                let (count, sum, placed) = at(&best, i + 1, j + 1);
+                let on = (count + 1, sum + shared, placed + usize::from(was.len() == now.len() && i == j));
+                if on >= most {
+                    most = on;
+                    goes.insert((i, j));
+                }
+            }
+            best.insert((i, j), most);
+        }
+    }
+    let mut found = vec![None; now.len()];
+    let (mut i, mut j) = (0, 0);
+    while i < was.len() && j < now.len() {
+        if goes.contains(&(i, j)) {
+            if let Some(k) = found.get_mut(j) {
+                *k = Some(i);
+            }
+            (i, j) = (i + 1, j + 1);
+        } else if at(&best, i + 1, j) >= at(&best, i, j + 1) {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    for (j, b) in now.iter().enumerate() {
+        let on = |i: usize| was.get(i).and_then(|a| same_place(a, b, read));
+        let left = (0..was.len()).filter(|i| !found.contains(&Some(*i)) && on(*i).is_some());
+        let most = left.max_by_key(|i| (on(*i), std::cmp::Reverse(*i)));
+        if let Some(k) = found.get_mut(j).filter(|k| k.is_none()) {
+            *k = most;
+        }
+    }
+    found
+}
+
+/// [`goes_on_from`] of each group of curves, a group those with the same `key`: for each of `now` the
+/// place in `was`.
+fn goes_on_by<K: Ord>(was: &[WirePieces], now: &[WirePieces], key: impl Fn(&WirePieces) -> K) -> Vec<Option<usize>> {
+    let mut groups: BTreeMap<K, [Vec<usize>; 2]> = BTreeMap::new();
+    for (k, pieces) in was.iter().enumerate() {
+        groups.entry(key(pieces)).or_default()[0].push(k);
+    }
+    for (k, pieces) in now.iter().enumerate() {
+        groups.entry(key(pieces)).or_default()[1].push(k);
+    }
+    let mut found = vec![None; now.len()];
+    for [w, n] in groups.into_values() {
+        let from: Vec<&WirePieces> = w.iter().filter_map(|k| was.get(*k)).collect();
+        let to: Vec<&WirePieces> = n.iter().filter_map(|k| now.get(*k)).collect();
+        let on = goes_on_from(&from, &to);
+        for (k, i) in n.into_iter().zip(on) {
+            if let Some(at) = found.get_mut(k) {
+                *at = i.and_then(|i| w.get(i).copied());
+            }
+        }
+    }
+    found
+}
+
+/// The id each of a link's new wires keeps of the wires `held`, by the piece of the source it comes
+/// from and where along it (`sources`; [`Sketch::set_link_wires_from`]). `None`: a new one.
+fn ids_by_piece(held: &[&Wire], sources: &[WireSource]) -> Vec<Option<String>> {
+    let piece = |s: &WireSource| WirePieces::from([(s.piece.clone(), s.spans.clone())]);
+    let was: Vec<WirePieces> = held.iter().map(|w| piece(&w.source)).collect();
+    let now: Vec<WirePieces> = sources.iter().map(piece).collect();
+    let name = |pieces: &WirePieces| pieces.keys().next().cloned();
+    goes_on_by(&was, &now, name).into_iter().map(|at| held.get(at?).map(|w| w.id.clone())).collect()
 }
 
 /// [`ids_by_piece`] where the source is picked anew ([`Sketch::set_link_wires_repicked`]): `was`
-/// names all the pieces of each of `held`, `now` those of each new wire.
-fn ids_of_repicked(held: &[&Wire], was: &[BTreeSet<String>], sources: &[String], now: &[BTreeSet<String>]) -> Vec<Option<String>> {
+/// has all the pieces of each of `held`, `now` those of each new wire.
+fn ids_of_repicked(held: &[&Wire], was: &[WirePieces], sources: &[WireSource], now: &[WirePieces]) -> Vec<Option<String>> {
     // with nothing known of the wires held, each one's piece is what it says, the old pick's none
-    let said: Vec<BTreeSet<String>>;
+    let said: Vec<WirePieces>;
     let was = if was.len() == held.len() {
         was
     } else {
-        said = held.iter().map(|w| Some(w.source.clone()).filter(|s| !s.is_empty()).into_iter().collect()).collect();
+        let said_of = |s: &WireSource| (!s.piece.is_empty()).then(|| (s.piece.clone(), s.spans.clone())).into_iter().collect();
+        said = held.iter().map(|w| said_of(&w.source)).collect();
         &said
     };
-    // of the same pieces, in order
-    let mut same: BTreeMap<&BTreeSet<String>, VecDeque<usize>> = BTreeMap::new();
-    for (at, pieces) in was.iter().enumerate().filter(|(_, pieces)| !pieces.is_empty()) {
-        same.entry(pieces).or_default().push_back(at);
-    }
-    let mut found: Vec<Option<usize>> = now.iter().map(|pieces| same.get_mut(pieces)?.pop_front()).collect();
+    // of the same pieces, where they were along them
+    let mut found = goes_on_by(was, now, |pieces| pieces.keys().cloned().collect::<Vec<_>>());
     found.resize(sources.len(), None);
+    // one of no known piece is not known to go on from another such
+    let known = |all: &[WirePieces], at: usize| all.get(at).is_some_and(|pieces| !pieces.is_empty());
+    for (k, at) in found.iter_mut().enumerate() {
+        *at = at.filter(|_| known(now, k));
+    }
     let mut left: BTreeSet<usize> = (0..held.len()).filter(|at| !found.contains(&Some(*at))).collect();
-    // of most of the same pieces
+    // of most of the same pieces, there too
     for (k, pieces) in found.iter_mut().zip(now).filter(|(k, _)| k.is_none()) {
-        let shared = |at: &usize| was.get(*at).map_or(0, |w| w.intersection(pieces).count());
-        *k = left.iter().copied().filter(|at| shared(at) > 0).max_by_key(|at| (shared(at), std::cmp::Reverse(*at)));
+        let shared = |at: &usize| {
+            let w = was.get(*at)?;
+            let on = goes_on_from(&[w], &[pieces]).first().copied().flatten().is_some();
+            let both = w.keys().filter(|piece| pieces.contains_key(*piece)).count();
+            (both > 0 && on).then_some(both)
+        };
+        *k = left.iter().copied().filter(|at| shared(at).is_some()).max_by_key(|at| (shared(at), std::cmp::Reverse(*at)));
         k.iter().for_each(|at| _ = left.remove(at));
     }
-    // the ids whose pieces are gone: the pick's to the pick's, then in order
-    for (k, _) in found.iter_mut().zip(sources).filter(|(k, s)| k.is_none() && s.is_empty()) {
-        *k = left.iter().copied().find(|at| held.get(*at).is_some_and(|w| w.source.is_empty()));
+    // the ids whose pieces are gone, to the curves of pieces the link had none of: the pick's to the
+    // pick's, then in order
+    let had = |pieces: &WirePieces| was.iter().any(|w| w.keys().any(|piece| pieces.contains_key(piece)));
+    let has = |pieces: &WirePieces| now.iter().any(|n| n.keys().any(|piece| pieces.contains_key(piece)));
+    left.retain(|at| !was.get(*at).is_some_and(has));
+    let mut fresh: Vec<_> = found.iter_mut().zip(sources).zip(now).filter(|((k, _), pieces)| k.is_none() && !had(pieces)).map(|(k, _)| k).collect();
+    for (k, _) in fresh.iter_mut().filter(|(_, s)| s.piece.is_empty()) {
+        **k = left.iter().copied().find(|at| held.get(*at).is_some_and(|w| w.source.piece.is_empty()));
         k.iter().for_each(|at| _ = left.remove(at));
     }
-    for (k, at) in found.iter_mut().filter(|k| k.is_none()).zip(left) {
+    for ((k, _), at) in fresh.into_iter().filter(|(k, _)| k.is_none()).zip(left) {
         *k = Some(at);
     }
     found.into_iter().map(|at| held.get(at?).map(|w| w.id.clone())).collect()
@@ -558,32 +717,34 @@ impl Sketch {
         self.set_link_wires_from(id, wires, &[])
     }
 
-    /// [`Self::set_link_wires`] with the piece of the link's source each wire comes from
-    /// ([`Wire::source`], one each; an empty list: each from the source itself). An id is kept, in
-    /// order, only by a wire from the piece it named; the others go, and a wire from a piece the
-    /// link had no curve of gets a new one. Refused, the link's wires are as they were.
-    pub fn set_link_wires_from(&mut self, id: &str, wires: &[Vec<Vec3>], sources: &[String]) -> Result<()> {
+    /// [`Self::set_link_wires`] with what each wire comes from ([`Wire::source`], one each; an empty
+    /// list: each from the source itself, not known where along it). An id is kept, in order, only by
+    /// a wire from the piece it named that lies along it where that one did, over at least half of
+    /// the shorter of the two; the others go, and a wire that keeps none gets a new one. Where the
+    /// link's wires do not say where they lie, those of a piece keep theirs in order alone. Refused,
+    /// the link's wires are as they were.
+    pub fn set_link_wires_from(&mut self, id: &str, wires: &[Vec<Vec3>], sources: &[WireSource]) -> Result<()> {
         self.replace_link_wires(id, wires, sources, None)
     }
 
-    /// [`Self::set_link_wires_from`] for a link whose source is picked anew: `was` names all the
+    /// [`Self::set_link_wires_from`] for a link whose source is picked anew: `was` has all the
     /// pieces of the source each wire it has is joined from, in their order (empty: not known), and
     /// `now` those of each new one, the pick's too, however [`Wire::source`] leaves it out. A curve
-    /// of the same pieces keeps its id though the pick has moved onto it or off it, then one of
-    /// most of them; an id whose pieces are gone goes on to a curve with none, the pick's to the
-    /// pick's first, then in order.
+    /// of the same pieces, where it was along them, keeps its id though the pick has moved onto it
+    /// or off it, then one of most of them; an id whose pieces are all gone goes on to a curve of
+    /// none the link had, the pick's to the pick's first, then in order.
     pub fn set_link_wires_repicked(
         &mut self,
         id: &str,
         wires: &[Vec<Vec3>],
-        sources: &[String],
-        was: &[BTreeSet<String>],
-        now: &[BTreeSet<String>],
+        sources: &[WireSource],
+        was: &[WirePieces],
+        now: &[WirePieces],
     ) -> Result<()> {
         self.replace_link_wires(id, wires, sources, Some([was, now]))
     }
 
-    fn replace_link_wires(&mut self, id: &str, wires: &[Vec<Vec3>], sources: &[String], repicked: Option<[&[BTreeSet<String>]; 2]>) -> Result<()> {
+    fn replace_link_wires(&mut self, id: &str, wires: &[Vec<Vec3>], sources: &[WireSource], repicked: Option<[&[WirePieces]; 2]>) -> Result<()> {
         if self.link(id).is_none() {
             return Err(SketchError::Unknown(id.into()));
         }
@@ -592,7 +753,7 @@ impl Sketch {
             return Err(SketchError::Invalid(format!("link {id}: {} 3D curves come from {} pieces", ws.len(), sources.len())));
         }
         self.wire_budget(Some(id), ws.len(), ws.iter().map(Vec::len).sum())?;
-        let sources: Vec<String> = (0..ws.len()).map(|k| sources.get(k).cloned().unwrap_or_default()).collect();
+        let sources: Vec<WireSource> = (0..ws.len()).map(|k| sources.get(k).cloned().unwrap_or_default()).collect();
         let held: Vec<&Wire> = self.wires.iter().filter(|w| w.link.as_deref() == Some(id)).collect();
         let kept = match repicked {
             Some([was, now]) => ids_of_repicked(&held, was, &sources, now),
@@ -626,9 +787,10 @@ impl Sketch {
     /// neither: refused, the link as it was, where the fresh wires do not fit the sketch, and where
     /// none comes from the source itself though the link has a curve of it, or none from any piece
     /// it has a curve of. The link's reference is lost then: what is left is not what its ids name.
-    pub fn refresh_link_wires(&mut self, id: &str, wires: &[Vec<Vec3>], sources: &[String], exact: &[Vec<WireCurve>]) -> Result<()> {
-        let held: std::collections::BTreeSet<&str> = self.wires.iter().filter(|w| w.link.as_deref() == Some(id)).map(|w| w.source.as_str()).collect();
-        let from = |piece: &str| if sources.is_empty() { piece.is_empty() } else { sources.iter().any(|s| s == piece) };
+    pub fn refresh_link_wires(&mut self, id: &str, wires: &[Vec<Vec3>], sources: &[WireSource], exact: &[Vec<WireCurve>]) -> Result<()> {
+        let held: std::collections::BTreeSet<&str> =
+            self.wires.iter().filter(|w| w.link.as_deref() == Some(id)).map(|w| w.source.piece.as_str()).collect();
+        let from = |piece: &str| if sources.is_empty() { piece.is_empty() } else { sources.iter().any(|s| s.piece == piece) };
         if !held.is_empty() && !wires.is_empty() && ((held.contains("") && !from("")) || !held.iter().any(|&piece| from(piece))) {
             return Err(SketchError::Invalid("no curve comes from the source its curves came from; last geometry retained".into()));
         }
@@ -639,16 +801,16 @@ impl Sketch {
         self.set_link_wire_curves(id, exact)
     }
 
-    /// Say which piece of its source each of a new link's wires comes from ([`Wire::source`]), in
-    /// their order (an empty list: each from the source itself).
-    pub fn set_link_wire_sources(&mut self, id: &str, sources: &[String]) -> Result<()> {
+    /// Say what each of a new link's wires comes from ([`Wire::source`]), in their order (an empty
+    /// list: each from the source itself, whatever they said before).
+    pub fn set_link_wire_sources(&mut self, id: &str, sources: &[WireSource]) -> Result<()> {
         let wires = self.link_wires(id);
         if !sources.is_empty() && wires.len() != sources.len() {
             return Err(SketchError::Invalid(format!("link {id}: {} 3D curves come from {} pieces", wires.len(), sources.len())));
         }
-        for (i, source) in wires.into_iter().zip(sources) {
+        for (k, i) in wires.into_iter().enumerate() {
             if let Some(w) = self.wires.get_mut(i) {
-                w.source.clone_from(source);
+                w.source = sources.get(k).cloned().unwrap_or_default();
             }
         }
         Ok(())
@@ -690,7 +852,7 @@ impl Sketch {
             arc: None,
             control: None,
             exact: Vec::new(),
-            source: String::new(),
+            source: WireSource::default(),
         });
         Ok(id)
     }
@@ -722,7 +884,7 @@ impl Sketch {
             arc: Some(arc),
             control: None,
             exact: Vec::new(),
-            source: String::new(),
+            source: WireSource::default(),
         });
         Ok(id)
     }
@@ -744,7 +906,7 @@ impl Sketch {
             arc: None,
             control: Some(WireControl { degree }),
             exact: Vec::new(),
-            source: String::new(),
+            source: WireSource::default(),
         });
         Ok(id)
     }
@@ -1161,8 +1323,7 @@ mod tests {
         let source = LinkSource::Edge { body: "B".into(), at: Vec3::ZERO };
         let wire = |x: f64| vec![Vec3::new(x, 0.0, 0.0), Vec3::new(x, 0.0, 1.0)];
         let link = sk.add_link_with_wires(LinkKind::Include, source, &[], &[wire(0.0), wire(1.0), wire(2.0), wire(3.0)]).unwrap();
-        let names = |list: &[&str]| list.iter().map(ToString::to_string).collect::<Vec<_>>();
-        let held = |sk: &Sketch| sk.wires.iter().map(|w| (w.id.clone(), w.pts[0].x, w.source.clone())).collect::<Vec<_>>();
+        let held = |sk: &Sketch| sk.wires.iter().map(|w| (w.id.clone(), w.pts[0].x, w.source.piece.clone())).collect::<Vec<_>>();
         let row = |id: &str, x: f64, piece: &str| (id.to_string(), x, piece.to_string());
         let refresh = |sk: &mut Sketch, xs: &[f64], pieces: &[&str]| {
             let wires: Vec<_> = xs.iter().map(|x| wire(*x)).collect();
@@ -1202,8 +1363,18 @@ mod tests {
         (0..n).map(|k| vec![Vec3::new(k as f64, 0.0, 0.0), Vec3::new(k as f64, 0.0, 1.0)]).collect()
     }
 
-    fn names(pieces: &[&str]) -> Vec<String> {
-        pieces.iter().map(ToString::to_string).collect()
+    /// Curves of these pieces, not known where along them, as in a design saved before that was kept.
+    fn names(pieces: &[&str]) -> Vec<WireSource> {
+        pieces.iter().map(|piece| WireSource { piece: (*piece).into(), spans: Vec::new() }).collect()
+    }
+
+    /// Curves each of `piece`, 100 long, from and to these shares of it.
+    fn along(piece: &str, at: &[[f64; 2]]) -> Vec<WireSource> {
+        at.iter().map(|span| WireSource { piece: piece.into(), spans: vec![of_100(*span)] }).collect()
+    }
+
+    fn of_100([from, to]: [f64; 2]) -> [f64; 3] {
+        [100.0 * from, 100.0 * to, 100.0]
     }
 
     fn ids(sk: &Sketch) -> Vec<&str> {
@@ -1244,9 +1415,106 @@ mod tests {
         assert_eq!(sk, held);
     }
 
-    /// The pieces of each wire, one letter each.
-    fn pieces(wires: &[&str]) -> Vec<BTreeSet<String>> {
-        wires.iter().map(|w| w.chars().map(String::from).collect()).collect()
+    /// The curves of one piece keep their ids by where they lie along it (#34046), whichever piece
+    /// it is, the pick's own too: `was` had w1, w2 and so on, read again as `now`.
+    /// - The first of two gone, the second keeps w2, and w1 is not given to it. So with one that
+    ///   comes back where the other was, and one that is gone while the other parts in two, which
+    ///   keeps w2 at the place it was.
+    /// - A gap that moves, past where it was too, or closes, or opens another, leaves the curves
+    ///   beside it theirs; those that become one are the first's; a new one gets a new id.
+    /// - What is left between two that each shared a sixth of it is neither's. A curve between two
+    ///   gaps goes on while they move it by up to half its length, and past that cannot be told from
+    ///   one of the last curve's: it goes, and the two at the ends, which can, stay.
+    /// - The one across a ring's start, [0.8, 1] and [0, 0.2], is the last, and goes on as that.
+    #[test]
+    fn the_curves_of_one_piece_keep_their_ids_by_where_they_lie_along_it() {
+        let read = |piece: &str, was: &[WireSource], now: &[WireSource]| {
+            let (mut sk, link) = link_of_pieces(&vec![piece; was.len()]);
+            sk.set_link_wire_sources(&link, was).unwrap();
+            sk.refresh_link_wires(&link, &at_xs(now.len()), now, &vec![Vec::new(); now.len()]).unwrap();
+            assert!(sk.wires.iter().map(|w| &w.source).eq(now));
+            ids(&sk).join(" ")
+        };
+        let two = [[0.0, 0.4], [0.6, 1.0]];
+        let three = [[0.0, 0.2], [0.3, 0.5], [0.6, 1.0]];
+        let cases: [(&[[f64; 2]], &[[f64; 2]], &str); 14] = [
+            (&two, &two[1..], "w2"),
+            (&two, &two[..1], "w1"),
+            (&two[1..], &two[..1], "w2"),
+            (&two, &[[0.6, 0.75], [0.85, 1.0]], "w3 w2"),
+            (&two, &[[0.0, 0.1], [0.3, 1.0]], "w1 w2"),
+            (&two, &[[0.0, 0.85], [0.95, 1.0]], "w1 w2"),
+            (&two, &[[0.0, 1.0]], "w1"),
+            (&[[0.0, 1.0]], &two, "w1 w2"),
+            (&two, &[[0.0, 0.4], [0.6, 0.7], [0.8, 1.0]], "w1 w2 w3"),
+            (&two, &[[0.35, 0.65]], "w3"),
+            (&three, &[[0.0, 0.2], [0.6, 1.0]], "w1 w3"),
+            (&three, &[[0.0, 0.29], [0.39, 0.59], [0.69, 1.0]], "w1 w2 w3"),
+            (&three, &[[0.0, 0.55], [0.65, 0.75], [0.85, 1.0]], "w1 w4 w3"),
+            (&three, &[[0.0, 0.1], [0.15, 0.2], [0.3, 0.5], [0.6, 1.0]], "w1 w4 w2 w3"),
+        ];
+        for piece in ["", "N"] {
+            for (was, now, ids) in cases {
+                assert_eq!(read(piece, &along(piece, was), &along(piece, now)), ids, "{was:?} {now:?}");
+            }
+            let ring = |near: &[[f64; 2]], across: [[f64; 2]; 2]| {
+                let mut all = along(piece, near);
+                all.push(WireSource { piece: piece.into(), spans: across.map(of_100).to_vec() });
+                all
+            };
+            let was = ring(&[[0.3, 0.7]], [[0.8, 1.0], [0.0, 0.2]]);
+            assert_eq!(read(piece, &was, &ring(&[], [[0.75, 1.0], [0.0, 0.1]])), "w2");
+            // both gaps turned back by 0.12 of it, one past the start: each shares 0.18 of 0.3
+            let was = along(piece, &[[0.1, 0.4], [0.6, 0.9]]);
+            assert_eq!(read(piece, &was, &ring(&[[0.48, 0.78]], [[0.98, 1.0], [0.0, 0.28]])), "w2 w1");
+            // 110 long with gaps at 20 to 30, 50 to 60 and 80 to 90, made 160 long at its end or at
+            // its start: the gaps stay where they were from the other, and every curve is still there
+            let at = |whole: f64, by: f64, ends: [f64; 2]| {
+                let spans = [[ends[0], 20.0 + by], [30.0 + by, 50.0 + by], [60.0 + by, 80.0 + by], [90.0 + by, ends[1]]];
+                spans.map(|[from, to]| WireSource { piece: piece.into(), spans: vec![[from, to, whole]] })
+            };
+            let was = at(110.0, 0.0, [0.0, 110.0]);
+            assert_eq!(read(piece, &was, &at(160.0, 0.0, [0.0, 160.0])), "w1 w2 w3 w4");
+            assert_eq!(read(piece, &was, &at(160.0, 50.0, [0.0, 160.0])), "w1 w2 w3 w4");
+            // longer at its end with the second gone: by its share the one at 60 to 80 is the second,
+            // by its distance from the start the third, so it is neither's
+            let less = [0, 2, 3].map(|k| at(160.0, 0.0, [0.0, 160.0])[k].clone());
+            assert_eq!(read(piece, &was, &less), "w1 w5 w4");
+            // not known where: by their order, as before
+            assert_eq!(read(piece, &names(&[piece, piece]), &along(piece, &two[1..])), "w1");
+        }
+    }
+
+    /// Picked anew, two curves of one piece are told apart the same way. The edge A runs on along B,
+    /// cut into two (w2, w3). Picked on B with the first of them gone, the second is still w3, though
+    /// it is the pick's now, and w2 is not given to it, nor to the one of a piece D the link had
+    /// none of: B is still there. A's is w1.
+    #[test]
+    fn a_link_picked_anew_tells_the_curves_of_one_piece_by_where_they_lie() {
+        let at = |piece: &str, span: [f64; 2]| WirePieces::from([(piece.to_string(), vec![of_100(span)])]);
+        let was = [at("A", [0.0, 1.0]), at("B", [0.0, 0.4]), at("B", [0.6, 1.0])];
+        let (made, link) = link_of_pieces(&["", "B", "B"]);
+        let mut sk = made.clone();
+        sk.set_link_wires_repicked(&link, &at_xs(2), &names(&["", "A"]), &was, &[was[2].clone(), was[0].clone()]).unwrap();
+        assert_eq!(ids(&sk), ["w3", "w1"]);
+        let mut sk = made.clone();
+        let now = [was[2].clone(), was[0].clone(), at("D", [0.0, 1.0])];
+        sk.set_link_wires_repicked(&link, &at_xs(3), &names(&["", "A", "D"]), &was, &now).unwrap();
+        assert_eq!(ids(&sk), ["w3", "w1", "w4"]);
+    }
+
+    /// An empty list says each wire comes from the source itself, whatever it said before.
+    #[test]
+    fn wires_said_to_come_from_nothing_else_come_from_the_source_itself() {
+        let (mut sk, link) = link_of_pieces(&["", "F"]);
+        sk.set_link_wire_sources(&link, &[]).unwrap();
+        assert!(sk.wires.iter().all(|w| w.source.is_empty()));
+        assert!(sk.set_link_wire_sources(&link, &names(&["F"])).is_err());
+    }
+
+    /// The pieces of each wire, one letter each, not known where along them.
+    fn pieces(wires: &[&str]) -> Vec<WirePieces> {
+        wires.iter().map(|w| w.chars().map(|piece| (piece.to_string(), Vec::new())).collect()).collect()
     }
 
     /// A link picked on the edge A that runs on along B and C (w1, w2, w3), picked anew:
@@ -1265,7 +1533,7 @@ mod tests {
         let repicked = |known: &[&str], sources: &[&str], now: &[&str]| {
             let mut sk = made.clone();
             sk.set_link_wires_repicked(&link, &at_xs(now.len()), &names(sources), &pieces(known), &pieces(now)).unwrap();
-            assert!(sk.wires.iter().map(|w| w.source.as_str()).eq(sources.iter().copied()));
+            assert!(sk.wires.iter().map(|w| w.source.piece.as_str()).eq(sources.iter().copied()));
             ids(&sk).join(" ")
         };
         let known = ["A", "B", "C"];

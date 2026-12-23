@@ -232,16 +232,17 @@ pub struct Resolved {
     /// Each wire's exact curve where its source has one (an included edge or sketch curve),
     /// one list per wire, empty for a curve known only as points ([`solidcraft_sketch::Wire::exact`]).
     pub exact: Vec<Vec<WireCurve>>,
-    /// The piece of its source each wire comes from ([`solidcraft_sketch::Wire::source`]), one per
-    /// wire; empty where each comes from the source itself.
-    pub wire_sources: Vec<String>,
+    /// The piece of its source each wire comes from and where along it
+    /// ([`solidcraft_sketch::Wire::source`]), one per wire; empty where each comes from the source
+    /// itself.
+    pub wire_sources: Vec<solidcraft_sketch::WireSource>,
     /// Of an offset curve: the name of the piece picked, which `wire_sources` leaves empty
     /// ([`offset_repicked`]). Computed metadata only.
     pub picked_piece: String,
-    /// Of an offset curve: the names of all the pieces each wire is joined from, the pick's too, so
-    /// that another pick finds the curves this one had (`wire_sources` says one of them). Computed
-    /// metadata only.
-    pub wire_pieces: Vec<std::collections::BTreeSet<String>>,
+    /// Of an offset curve: all the pieces each wire is joined from, the pick's too, and where along
+    /// each, so that another pick finds the curves this one had (`wire_sources` says one of them).
+    /// Computed metadata only.
+    pub wire_pieces: Vec<solidcraft_sketch::WirePieces>,
     /// Why the geometry is less than what was asked for though it was made (an offset curve that
     /// could not be carried on): said with the sketch each time the link is read.
     pub notes: Vec<String>,
@@ -678,11 +679,15 @@ fn resolved_bytes(value: &Resolved) -> usize {
     let names = |list: &Vec<String>| {
         list.capacity().saturating_mul(std::mem::size_of::<String>()).saturating_add(list.iter().map(String::capacity).sum::<usize>())
     };
+    let named =
+        |name: &String, spans: &Vec<[f64; 3]>| name.capacity().saturating_add(spans.capacity().saturating_mul(std::mem::size_of::<[f64; 3]>()));
     let edge_names = names(&value.edge_names)
-        .saturating_add(names(&value.wire_sources))
+        .saturating_add(value.wire_sources.iter().map(|s| std::mem::size_of_val(s).saturating_add(named(&s.piece, &s.spans))).sum::<usize>())
         .saturating_add(names(&value.notes))
         .saturating_add(value.picked_piece.capacity())
-        .saturating_add(value.wire_pieces.iter().flatten().map(|n| n.capacity().saturating_add(std::mem::size_of::<String>())).sum::<usize>());
+        .saturating_add(
+            value.wire_pieces.iter().flatten().map(|(n, spans)| named(n, spans).saturating_add(std::mem::size_of::<String>())).sum::<usize>(),
+        );
     geom.saturating_add(wires).saturating_add(exact).saturating_add(edge_names)
 }
 
@@ -1056,7 +1061,7 @@ fn resolve_uncached(
     let mut source = src.clone();
     let mut wires: Vec<Vec<Vec3>> = Vec::new();
     let mut exact: Vec<Vec<WireCurve>> = Vec::new();
-    let mut wire_sources: Vec<String> = Vec::new();
+    let mut wire_sources: Vec<solidcraft_sketch::WireSource> = Vec::new();
     let mut picked_piece = String::new();
     let mut wire_pieces = Vec::new();
     let mut notes: Vec<String> = Vec::new();
@@ -1336,7 +1341,7 @@ fn resolve_uncached(
         }
         LinkSource::FaceOffset { .. } => {
             let (found, size, offset) = face_offset(st, src)?;
-            // Ids go by the piece of the source a curve comes from, then by place.
+            // Ids go by the piece of the source a curve comes from, then by where along it.
             let pieces = offset_piece_names(st, &found, &offset.pieces);
             // One with no name is told by its place in the body: these are compared in one model only.
             let told = |piece: crate::kernel::OffsetPiece| offset_piece_name(st, &found, piece).unwrap_or_else(|| format!("{piece:?}"));
@@ -1346,8 +1351,17 @@ fn resolve_uncached(
             notes = offset.warnings;
             source = found;
             let joined;
-            (wires, exact, wire_sources, joined) = offset_wires(offset.curves, &pieces, size * 1e-6)?;
-            wire_pieces = joined.iter().map(|from| from.iter().filter_map(|&i| all.get(i).cloned()).collect()).collect();
+            (wires, exact, wire_sources, joined) = offset_wires(offset.curves, &pieces, &offset.spans, size * 1e-6)?;
+            wire_pieces = joined
+                .iter()
+                .map(|from| {
+                    let mut on = solidcraft_sketch::WirePieces::new();
+                    for (piece, span) in from.iter().filter_map(|&i| all.get(i).zip(offset.spans.get(i))) {
+                        on.entry(piece.clone()).or_default().push(*span);
+                    }
+                    on
+                })
+                .collect();
             Vec::new()
         }
         LinkSource::Spun { body, origin, dir } => {
@@ -1777,24 +1791,29 @@ fn joined_wires(curves: Vec<(solidcraft_kernel::api::record::brep::Curve, [f64; 
     Ok(wires.into_iter().map(|w| (w.pts, w.exact)).unzip())
 }
 
-/// An offset curve's wires (#34046), each with the name of the piece of the source it comes from
-/// (`pieces`, one per curve, empty for the picked source itself). The picked source's curves are
-/// joined on their own first, as [`joined_wires`] joins them, so their wires are in the order they
-/// have always had (a design saved before builds on them by place), a ring's piece across its start
-/// last. The pieces the source runs on along then join onto them where they are. A wire of several
-/// pieces is the picked source's where that is among them, else the first's by name. Last, which of
-/// `curves` each wire is joined from.
+/// An offset curve's wires (#34046), each with the piece of the source it comes from and where along
+/// it (`pieces` and `spans`, one per curve, a piece empty for the picked source itself). The picked
+/// source's curves are joined on their own first, as [`joined_wires`] joins them, so their wires are
+/// in the order they have always had (a design saved before builds on them by place), a ring's piece
+/// across its start last. The pieces the source runs on along then join onto them where they are. A
+/// wire of several pieces is the picked source's where that is among them, else the first's by name.
+/// Last, which of `curves` each wire is joined from.
 fn offset_wires(
     curves: Vec<(solidcraft_kernel::api::record::brep::Curve, [f64; 2])>,
     pieces: &[String],
+    spans: &[[f64; 3]],
     tol: f64,
-) -> Result<(Vec<Vec<Vec3>>, Vec<Vec<WireCurve>>, Vec<String>, Vec<Vec<usize>>)> {
+) -> Result<(Vec<Vec<Vec3>>, Vec<Vec<WireCurve>>, Vec<solidcraft_sketch::WireSource>, Vec<Vec<usize>>)> {
     let named = curves.into_iter().enumerate().map(|(i, c)| (c, pieces.get(i).map_or("", String::as_str), i));
     let (picked, onward): (Vec<_>, Vec<_>) = named.partition(|(_, piece, _)| piece.is_empty());
     let mut wires = join_wires(single_wires(picked)?, tol, false);
     wires.extend(single_wires(onward)?);
     let wires = join_wires(wires, tol, true);
-    let sources = wires.iter().map(|w| w.piece.clone()).collect();
+    let source = |w: &JoinedWire| {
+        let own = w.from.iter().filter(|&&i| pieces.get(i).is_some_and(|piece| *piece == w.piece));
+        solidcraft_sketch::WireSource { piece: w.piece.clone(), spans: own.filter_map(|&i| spans.get(i).copied()).collect() }
+    };
+    let sources = wires.iter().map(source).collect();
     let joined = wires.iter().map(|w| w.from.clone()).collect();
     let (pts, exact) = wires.into_iter().map(|w| (w.pts, w.exact)).unzip();
     Ok((pts, exact, sources, joined))
@@ -8137,10 +8156,13 @@ mod offset_wires_tests {
     #[test]
     fn the_first_curves_wire_stays_first_when_one_joins_onto_its_start() {
         let curves = vec![line(10.0, 20.0), line(30.0, 40.0), line(0.0, 10.0)];
-        let (wires, exact, sources, joined) = offset_wires(curves.clone(), &["".into(), "F".into(), "N".into()], 1e-9).unwrap();
+        let at = [[0.0, 5.0, 10.0], [2.0, 7.0, 10.0], [0.0, 10.0, 10.0]];
+        let (wires, exact, sources, joined) = offset_wires(curves.clone(), &["".into(), "F".into(), "N".into()], &at, 1e-9).unwrap();
         assert_eq!(spans(&wires), [[0.0, 20.0], [30.0, 40.0]]);
         assert_eq!(exact[0].len(), 2);
-        assert_eq!(sources, ["", "F"]);
+        // where along the piece it is of, not along the one that joined onto it
+        let source = |piece: &str, at: [f64; 3]| solidcraft_sketch::WireSource { piece: piece.into(), spans: vec![at] };
+        assert_eq!(sources, [source("", at[0]), source("F", at[1])]);
         assert_eq!(joined, [vec![2, 0], vec![1]]);
         let (plain, _) = joined_wires(curves, 1e-9).unwrap();
         assert_eq!(spans(&plain), [[30.0, 40.0], [0.0, 20.0]]);
@@ -8153,14 +8175,16 @@ mod offset_wires_tests {
     #[test]
     fn the_picked_sources_wires_keep_their_places_when_it_runs_on() {
         let ring = vec![line(0.0, 5.0), line(6.0, 9.0), line(-5.0, 0.0)];
+        let at = [[0.0, 3.0, 10.0], [4.0, 6.0, 10.0], [7.0, 10.0, 10.0], [0.0, 10.0, 10.0]];
         let alone = joined_wires(ring.clone(), 1e-9).unwrap().0;
         assert_eq!(spans(&alone), [[6.0, 9.0], [-5.0, 5.0]]);
         let names = |more: &[&str]| ["", "", ""].iter().chain(more).map(ToString::to_string).collect::<Vec<_>>();
-        assert_eq!(offset_wires(ring.clone(), &names(&[]), 1e-9).unwrap().0, alone);
+        assert_eq!(offset_wires(ring.clone(), &names(&[]), &at, 1e-9).unwrap().0, alone);
         let on: Vec<_> = ring.into_iter().chain([line(20.0, 30.0)]).collect();
-        let (wires, _, sources, _) = offset_wires(on, &names(&["C"]), 1e-9).unwrap();
+        let (wires, _, sources, _) = offset_wires(on, &names(&["C"]), &at, 1e-9).unwrap();
         assert_eq!(spans(&wires), [[6.0, 9.0], [-5.0, 5.0], [20.0, 30.0]]);
-        assert_eq!(sources, ["", "", "C"]);
+        assert_eq!(sources.iter().map(|s| s.piece.as_str()).collect::<Vec<_>>(), ["", "", "C"]);
+        assert_eq!(sources.iter().map(|s| s.spans.clone()).collect::<Vec<_>>(), [vec![at[1]], vec![at[2], at[0]], vec![at[3]]]);
     }
 
     /// An offset curve's distance expression that comes to no distance leaves the distance it had and

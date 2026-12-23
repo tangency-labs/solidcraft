@@ -1789,7 +1789,14 @@ pub(super) fn relink<T>(
         let was = if picks { reading_before(s, &doc, captured, id, &old, (&vals, &plane, frame.as_ref()))? } else { None };
         if picks && solidcraft_doc::project::offset_repicked(was.as_ref(), &r) {
             let held = was.map(|was| was.wire_pieces).unwrap_or_default();
-            sk.set_link_wires_repicked(link, &r.wires, &r.wire_sources, &held, &r.wire_pieces)?;
+            // A place along one drawn curve says nothing of one along another: those go by their
+            // order alone.
+            let drawn = matches!(&r.source, LinkSource::FaceOffset { from, .. } if matches!(**from, LinkSource::SketchCurve { .. }));
+            let mut now = r.wire_pieces.clone();
+            if drawn {
+                now.iter_mut().flat_map(|pieces| pieces.values_mut()).for_each(Vec::clear);
+            }
+            sk.set_link_wires_repicked(link, &r.wires, &r.wire_sources, &held, &now)?;
         } else {
             sk.set_link_wires_from(link, &r.wires, &r.wire_sources)?;
         }

@@ -321,6 +321,8 @@ pub use wire::Wire;
 pub use wire::WireArc;
 pub use wire::WireControl;
 pub use wire::WireCurve;
+pub use wire::WirePieces;
+pub use wire::WireSource;
 pub use wire::WireSpace;
 pub use wire::arc_from_3_points;
 pub use wire::arc_polyline;

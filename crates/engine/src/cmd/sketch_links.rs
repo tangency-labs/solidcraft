@@ -873,7 +873,7 @@ fn repair_link(s: &mut Session, p: &Value) -> Result<Value> {
     geom.extend(scratch.link_points(&fresh).into_iter().filter(|q| !used.contains(q)).filter_map(|q| scratch.point(q)).map(LinkGeom::Point));
     let made: Vec<_> = scratch.link_wires(&fresh).into_iter().filter_map(|w| scratch.wires.get(w)).collect();
     let wires: Vec<Vec<cad_values::Vec3>> = made.iter().map(|w| w.pts.clone()).collect();
-    let sources: Vec<String> = made.iter().map(|w| w.source.clone()).collect();
+    let sources: Vec<solidcraft_sketch::WireSource> = made.iter().map(|w| w.source.clone()).collect();
     if let Some(l) = sk.links.iter_mut().find(|l| l.id == link) {
         l.source = new.source;
         l.face_name = new.face_name;
@@ -890,7 +890,11 @@ fn repair_link(s: &mut Session, p: &Value) -> Result<Value> {
         l.omit_edges.clear();
         l.curve_edges.clear();
     }
-    sk.set_link_wires_from(&link, &wires, &sources)?;
+    // The repaired reference may be another edge, where a place along the old one says nothing: the
+    // ids go by the pieces and their order alone.
+    let placeless: Vec<_> = sources.iter().map(|s| solidcraft_sketch::WireSource { piece: s.piece.clone(), spans: Vec::new() }).collect();
+    sk.set_link_wires_from(&link, &wires, &placeless)?;
+    sk.set_link_wire_sources(&link, &sources)?;
     let update = sk.relink(&link, &geom, &new.curve_edges)?;
     sketch_store::write(&mut doc, id, sk)?;
     s.set_doc(doc);

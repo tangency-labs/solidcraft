@@ -85,7 +85,8 @@ pub struct BoundaryChain {
 /// (`solidcore::curve::geodesic_across::StationEnd`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct StationEnd {
-    /// The station's parameter on the offset.
+    /// The station's parameter on the offset, the kernel's form of the curve's
+    /// ([`crate::curve::offset_source_parameter`]).
     pub t: f64,
     /// The geodesic's end.
     pub point: [f64; 3],
@@ -340,11 +341,13 @@ fn offset_across_faces_legs(
 
 /// Where the geodesics of [`offset_across_faces`] end at `params` of its offset over `range`, in
 /// that order, for a caller that asks between the stations it was made from
-/// ([`AcrossOffset::ends`]); none for one that leaves the region.
+/// ([`AcrossOffset::ends`]); none for one that leaves the region. `params` are the offset's own
+/// parameters, which are those of the kernel's form of `curve`: `range` is the record's, and on a
+/// circle or an ellipse the two differ ([`crate::curve::offset_source_parameter`]).
 ///
 /// # Errors
 /// As [`offset_across_faces`], but the fit's and a geodesic's leaving; [`Error::Argument`] for a
-/// parameter outside `range`. `measure` as [`offset_across_faces_measured`]'s.
+/// parameter outside the offset's own interval. `measure` as [`offset_across_faces_measured`]'s.
 #[allow(clippy::too_many_arguments)]
 pub fn ends_across_faces(
     body: &Body,

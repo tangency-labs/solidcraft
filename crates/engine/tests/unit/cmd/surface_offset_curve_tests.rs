@@ -1387,6 +1387,73 @@ fn an_offset_curves_id_is_not_given_to_a_curve_of_another_piece() {
     as_made(&mut s);
 }
 
+/// Two curves of one edge the source runs on along are told apart by where they lie along it
+/// (#34046). A solid as [`notched_front`]'s with no notch there but two in its right side, down to
+/// z = 5: from y = 14 to `m1`, and from 20 to 22. The front's edge offset by 8 and by 10 is three
+/// curves each: the front's, the corner's and the side's up to y = 14; the side's from `m1` to 20;
+/// and the side's from 22 to 30. `Two` and `Three`, 2 high, are lofted between the second and the
+/// third of each: with `m1` 16, 2 · 4 and 2 · 8.
+/// - To 17 or to 15 the second is 3 or 5 long and all else stays.
+/// - To 23 the second is gone and the third is the side's from 23 on, 7 long: `Three` is 14, `Two`
+///   has lost its curves and is not built on the third's, and the sketch names the two that went.
+/// - Back to 16 all is as it was.
+#[test]
+fn an_offset_curves_id_is_not_given_to_another_curve_of_its_piece() {
+    let mut s = crate::session();
+    let s = &mut s;
+    run(s, "parameters.add", json!({"name": "m1", "expression": 16}));
+    run(s, "sketch.create", json!({"plane": "XY", "name": "P"}));
+    run(s, "sketch.line", json!({"points": [[0, 0], [20, 0]]}));
+    let a = arc();
+    run(s, a["command"].as_str().unwrap(), a["params"].clone());
+    run(s, "sketch.line", json!({"points": [[30, 10], [30, 30], [0, 30], [0, 0]]}));
+    run(s, "sketch.finish", json!({}));
+    run(s, "solid.extrude", json!({"sketch": "P", "distance": 20, "body_name": "B"}));
+    for (from, width) in [(20, json!(2)), (14, json!("m1 - 14"))] {
+        run(s, "solid.box", json!({"corner": [25, from, 5], "length": 10, "width": width, "height": 20, "operation": "cut", "body": "B"}));
+    }
+    run(s, "sketch.create3d", json!({"name": "C"}));
+    for distance in [8, 10] {
+        let r = run(
+            s,
+            "surface.offset_curve",
+            json!({"face": [2, 0, 2], "body": "B", "from": {"edge": [2, 0, 0]}, "distance": distance, "tolerance": 1e-4}),
+        );
+        assert_eq!(r["wires"].as_array().map(Vec::len), Some(3), "{r}");
+    }
+    run(s, "sketch.finish", json!({}));
+    // each link's side curves by where they start and end along y
+    let wires = sketch_wires(s, "C");
+    let on_side = |id: &str, y: [f64; 2]| {
+        let w = wires.iter().find(|w| w.id == id).unwrap();
+        let (a, b) = (w.pts[0].y, w.pts[w.pts.len() - 1].y);
+        assert!((a.min(b) - y[0]).abs() < 1e-2 && (a.max(b) - y[1]).abs() < 1e-2, "{id}: {a} {b}");
+    };
+    for id in ["w2", "w5"] {
+        on_side(id, [16.0, 20.0]);
+    }
+    for id in ["w3", "w6"] {
+        on_side(id, [22.0, 30.0]);
+    }
+    for (name, wires) in [("Two", ["w2", "w5"]), ("Three", ["w3", "w6"])] {
+        let sections: Vec<Value> = wires.iter().map(|w| json!({"sketch": "C", "curves": [w]})).collect();
+        run(s, "surface.loft", json!({"sections": sections, "body_name": name}));
+    }
+    for (m1, two, three) in [(17, 6.0, 16.0), (15, 10.0, 16.0), (23, 0.0, 14.0), (16, 8.0, 16.0)] {
+        change(s, "m1", m1);
+        assert!((area(s, "Three") - three).abs() < 1e-2, "{m1}: {}", area(s, "Three"));
+        let said = sketch_warning(s, "C");
+        if two > 0.0 {
+            assert!((area(s, "Two") - two).abs() < 1e-2, "{m1}: {}", area(s, "Two"));
+            assert_eq!(said, "", "{m1}");
+        } else {
+            assert!(!has_body(s, "Two"), "{m1}: built on the third's curves");
+            assert!(said.contains("no longer gives the 3D curve w2") && said.contains("no longer gives the 3D curve w5"), "{said}");
+        }
+        assert_eq!(lost_links(s), [false, false]);
+    }
+}
+
 /// A curve of a piece the source runs on along keeps its own id while that piece is there (#34046).
 /// Made with the notch from x = 8 to 20, the second curve is the corner's and the right side's
 /// alone, `Two` 2 (5 π + 20). With the notch from x = 4 the front's own is 4 long, `One` 2 · 4, and

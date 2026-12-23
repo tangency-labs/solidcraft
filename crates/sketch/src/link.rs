@@ -3368,7 +3368,7 @@ impl Sketch {
         for w in &mut self.wires {
             if w.link.as_deref() == Some(id) {
                 w.link = None;
-                w.source.clear();
+                w.source = crate::WireSource::default();
                 if w.pts.len() == 1 && w.fit.is_empty() {
                     w.fit = w.pts.clone();
                 }
