@@ -5192,6 +5192,12 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // number to say so.
         "sheet-cut-under-bend-20684".hash(&mut h);
     }
+    if matches!(f.kind, FeatureKind::SheetUnfold { refold: false, .. }) {
+        // Saved sheets cut while unfolded, beside a bend folded past about 150°, took the cut for
+        // the next panel's too and left a slit in the bend (#37412): they rebuild once, with the
+        // features after them.
+        "sheet-unfolded-cut-on-own-panel-37412".hash(&mut h);
+    }
     if matches!(f.kind, FeatureKind::SurfaceExtend { up_to: Some(crate::ExtendTo::Body(_) | crate::ExtendTo::Face(_)), .. })
         && !(doc.occurrences.is_empty() && doc.body_offsets.is_empty())
     {
