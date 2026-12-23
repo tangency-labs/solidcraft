@@ -1,0 +1,1 @@
+offset: a union of two bodies whose box does not reach a vertex of an operand, or an intersection with a vertex outside an operand's box, is refused as a missed intersection instead of returned (#35758)
