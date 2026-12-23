@@ -758,7 +758,6 @@ fn validate_and_update_body(
     only: Option<&BTreeSet<EdgeId>>,
     mut net_gaps: Option<&mut super::NetGapCache>,
 ) -> Result<(bool, ToleranceGaps)> {
-    const WINDOW: usize = 128;
     // init outputs
     let mut out = ToleranceGaps::default();
 
@@ -797,16 +796,8 @@ fn validate_and_update_body(
     let mut tube_reaches: BTreeMap<EdgeId, bool> = BTreeMap::new();
     let need = rep.need(0);
 
-    // Only read ahead in a whole-body check. A local check has its own edge
-    // filter, and an update can change tolerances between two edge uses.
-    let ahead = validate_only
-        && only.is_none()
-        && k.memoize_curve_caches
-        && faces.len() >= WINDOW
-        && !crate::beside::declines(k);
-    let mut pending = BTreeMap::new();
-    let mut until = 0;
-    for (i, &f) in faces.iter().enumerate() {
+    // for every face
+    for f in faces {
         let Some(fu) = crate::topology::face::p2::upward_faceuse(b, f)? else {
             return Err(super::super::invalid("face without faceuse"));
         };
@@ -1070,17 +1061,9 @@ fn validate_and_update_body(
             } else {
                 None
             };
-            let max_gap = if let Some(upper) = sampled_net_max_gap {
-                upper
-            } else {
-                // Start a window only on a miss. A repeated check can read
-                // every stored gap without listing any face a second time.
-                if ahead && i >= until && !eu1::is_max_edge_face_gap_init(b, eu)? {
-                    until = faces.len().min(i.saturating_add(WINDOW));
-                    pending = eu1::samples_ahead(k, b, faces.get(i..until).unwrap_or_default());
-                }
-                eu1::max_edge_face_gap_with(k, b, eu, false, pending.remove(&eu))?
-                    .map_or(0.0, |g| g.gap_3d)
+            let max_gap = match sampled_net_max_gap {
+                Some(upper) => upper,
+                None => eu1::max_edge_face_gap(k, b, eu, false)?.map_or(0.0, |g| g.gap_3d),
             };
 
             // when edge/surface gaps are bad: remember the violation and, when asked,

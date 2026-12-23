@@ -946,116 +946,12 @@ pub fn max_edge_face_gap(
     eu: EdgeuseId,
     force_calc: bool,
 ) -> Result<Option<EdgeFaceGap>> {
-    max_edge_face_gap_with(k, b, eu, force_calc, None)
-}
-
-/// A successful read-only sample, pending the serial walk's decision to use it.
-pub(crate) struct PendingGap {
-    key: crate::geom::content::ContentId,
-    at: crate::beside::Beside<(f64, Point2)>,
-}
-
-/// Work ahead on independent curve/surface pairs. Nothing is installed here.
-/// The caller still handles mates, errors, tolerance tests and memo writes in order.
-/// A missing answer (including a failed sample) takes the normal serial path.
-pub(crate) fn samples_ahead(
-    k: &Kernel,
-    b: &Brep,
-    faces: &[FaceId],
-) -> std::collections::BTreeMap<EdgeuseId, PendingGap> {
-    // A single face may have arbitrarily many trims. Leave the excess to
-    // the serial walk rather than allocating a worker slot for every trim.
-    const MAX_JOBS: usize = 2048;
-    let mut pending = std::collections::BTreeMap::new();
-    if cfg!(target_arch = "wasm32") || crate::beside::declines(k) {
-        return pending;
-    }
-    let mut jobs = Vec::new();
-    'faces: for &f in faces {
-        if k.check_cancelled(OP).is_err() {
-            return pending;
-        }
-        if crate::geom::check_memo::face_tolerances_clean(k, f) {
-            continue;
-        }
-        let Some(surface) = b.face(f).ok().and_then(|face| face.surface.as_ref()) else {
-            continue;
-        };
-        // These have their own net and rail shortcuts in the serial pass.
-        if matches!(
-            surface.kind(),
-            crate::surface::surface::SurfaceKind::ProceduralBlend(_)
-        ) || surface.procedural_sweep().is_some()
-        {
-            continue;
-        }
-        let Ok(Some(fu)) = crate::topology::face::p2::upward_faceuse(b, f) else {
-            continue;
-        };
-        let Ok(uses) = faceuse_edgeuses(b, fu, false, None) else {
-            continue;
-        };
-        for eu in uses {
-            if matches!(is_max_edge_face_gap_init(b, eu), Ok(false)) {
-                jobs.push(eu);
-                if jobs.len() == MAX_JOBS {
-                    break 'faces;
-                }
-            }
-        }
-    }
-    if jobs.len() < crate::beside::one_round() {
-        return pending;
-    }
-    let Some(answers) = crate::beside::work_out_beside(k, jobs.len(), |wk, i| {
-        let eu = *jobs.get(i)?;
-        wk.check_cancelled(OP).ok()?;
-        let e = edge(b, eu).ok()??;
-        let f = face(b, eu).ok()??;
-        let key = crate::topology::edgeuse::p3::gap_sample_key(wk, b, e, f).ok()??;
-        if wk.caches.fit_gap_memo.lock().ok()?.sample(key).is_some() {
-            return None;
-        }
-        let record = b.edge(e).ok()?;
-        if record.interval.min() == record.interval.max() {
-            return None;
-        }
-        let curve = record.curve.as_ref()?;
-        let surface = b.face(f).ok()?.surface.as_ref()?;
-        let tol = context_xsect_tol_3d(wk, None, SmallTopoType::NormalSize);
-        let at = max_gap_sample_at(wk, tol, curve, &record.interval, surface).ok()?;
-        Some((key, at))
-    }) else {
-        return pending;
-    };
-    for (eu, answer) in jobs.into_iter().zip(answers) {
-        if let Some((key, at)) = *answer.answer() {
-            pending.insert(
-                eu,
-                PendingGap {
-                    key,
-                    at: answer.map(|_| at),
-                },
-            );
-        }
-    }
-    pending
-}
-
-/// As [`max_edge_face_gap`], with a speculative sample for a validation pass.
-pub(crate) fn max_edge_face_gap_with(
-    k: &Kernel,
-    b: &mut Brep,
-    eu: EdgeuseId,
-    force_calc: bool,
-    pending: Option<PendingGap>,
-) -> Result<Option<EdgeFaceGap>> {
     // no work - no Gap
     if !has_edge_face_gap(b, eu)? {
         return Ok(None);
     }
     if force_calc || !b.edgeuse(eu)?.max_edge_face_gap.is_init() {
-        ignore_status(calc_gap_with(k, b, eu, true, pending))?;
+        ignore_status(calc_max_edge_face_gap(k, b, eu, true))?;
     }
     Ok(Some(b.edgeuse(eu)?.max_edge_face_gap))
 }
@@ -1115,16 +1011,6 @@ pub fn calc_max_edge_face_gap(
     b: &mut Brep,
     eu: EdgeuseId,
     cache: bool,
-) -> Result<EdgeFaceGap> {
-    calc_gap_with(k, b, eu, cache, None)
-}
-
-fn calc_gap_with(
-    k: &Kernel,
-    b: &mut Brep,
-    eu: EdgeuseId,
-    cache: bool,
-    pending: Option<PendingGap>,
 ) -> Result<EdgeFaceGap> {
     // init output
     let out = EdgeFaceGap::new();
@@ -1204,12 +1090,7 @@ fn calc_gap_with(
             .surface
             .as_ref()
             .ok_or_else(|| null("CalcMaxEdgeFaceGap: face without surface"))?;
-        // A preceding use may have populated the memo. Only consume work on a
-        // miss and for the exact key the original calculation would have used.
-        let at = match pending.filter(|p| Some(p.key) == key) {
-            Some(p) => p.at.take(k),
-            None => max_gap_sample_at(k, xsect_tol, curve, &interval, surface)?,
-        };
+        let at = max_gap_sample_at(k, xsect_tol, curve, &interval, surface)?;
         if let Some(key) = key {
             memo().insert_sample(key, at);
         }
@@ -2540,64 +2421,6 @@ mod tests {
         b.edgeuse_mut(a0).unwrap().uv_trim_curve = None;
         b.edge_mut(EdgeId::from_index(0)).unwrap().curve = None;
         assert!(start_point_uv_loop_gap(&Kernel::default(), &b, a0).is_err());
-    }
-
-    /// A staged sample is only a witness. The normal walk must still compute
-    /// the gap and write the same values to the use and its mate.
-    #[test]
-    fn staged_gap_samples_preserve_the_serial_walk() {
-        let make = || {
-            let mut b = crate::primitive::api_primitives::create_box(
-                &mut Kernel::default(),
-                Point3::ZERO,
-                10.0,
-                9.0,
-                8.0,
-            )
-            .unwrap();
-            let faces = b.face_list().to_vec();
-            let mut uses = Vec::new();
-            for f in faces {
-                let fu = crate::topology::face::p2::upward_faceuse(&b, f)
-                    .unwrap()
-                    .unwrap();
-                for eu in faceuse_edgeuses(&b, fu, false, None).unwrap() {
-                    let other = mate(&b, eu).unwrap().unwrap();
-                    b.edgeuse_mut(eu).unwrap().max_edge_face_gap.reset();
-                    b.edgeuse_mut(other).unwrap().max_edge_face_gap.reset();
-                    uses.push(eu);
-                }
-            }
-            (b, uses)
-        };
-        let (mut b, uses) = make();
-        let k = Kernel {
-            memoize_curve_caches: true,
-            ..Kernel::default()
-        };
-        let mut faces = b.face_list().to_vec();
-        while faces.len() < crate::beside::one_round() {
-            faces.extend_from_within(..);
-        }
-        let mut staged = samples_ahead(&k, &b, &faces);
-        let (mut serial, serial_uses) = make();
-        let serial_kernel = Kernel::default();
-        for (u, v) in uses.into_iter().zip(serial_uses) {
-            assert!(!is_max_edge_face_gap_init(&b, u).unwrap());
-            let expected = max_edge_face_gap(&serial_kernel, &mut serial, v, false)
-                .unwrap()
-                .unwrap();
-            let got = max_edge_face_gap_with(&k, &mut b, u, false, staged.remove(&u))
-                .unwrap()
-                .unwrap();
-            assert_eq!(got, expected);
-            let other = mate(&b, u).unwrap().unwrap();
-            assert_eq!(
-                cached_max_edge_face_gap(&b, other).unwrap(),
-                cached_max_edge_face_gap(&serial, other).unwrap()
-            );
-        }
-        assert!(samples_ahead(&k, &b, &faces).is_empty());
     }
 
     #[test]

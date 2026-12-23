@@ -1821,45 +1821,6 @@ mod tests {
         out
     }
 
-    /// Exercise a full window and a short tail. Validation with caching disabled
-    /// is the serial reference. Compare stored gaps, both mates, tolerances and
-    /// the report, including a second pass over already initialized uses.
-    #[test]
-    fn large_body_gap_validation_matches_the_uncached_walk() {
-        let (mut k, mut body) = checked_box(true);
-        for i in 1..22 {
-            let other = crate::primitive::api_primitives::create_box(
-                &mut k,
-                crate::math::Point3::new(f64::from(i) * 20.0, 0.0, 0.0),
-                9.0,
-                8.0,
-                7.0,
-            )
-            .unwrap();
-            body = crate::boolean::api_brep::boolean_union(&mut k, body, other).unwrap();
-        }
-        assert_eq!(body.face_list().len(), 132);
-        let uses = body.edgeuses().ids().collect::<Vec<_>>();
-        for u in uses {
-            body.edgeuse_mut(u).unwrap().max_edge_face_gap.reset();
-        }
-        let mut serial = body.clone_standing_for_self_keeping_definitions().unwrap();
-        let check = |b: &mut Brep, memoize| {
-            let mut k = Kernel {
-                memoize_curve_caches: memoize,
-                ..Kernel::default()
-            };
-            let mut reports = AssertArray::new();
-            let gaps =
-                validate_and_update_tolerances(&mut k, b, true, Some(&mut reports), 2).unwrap();
-            format!("{gaps:?} {reports:?}")
-        };
-        for _ in 0..2 {
-            assert_eq!(check(&mut serial, false), check(&mut body, true));
-            assert_eq!(written_fields(&serial), written_fields(&body));
-        }
-    }
-
     /// #21131: the first check of a body whose faces have no UV trims yet checks those faces
     /// on a copy standing for the body and writes nothing to the body in its first pointer
     /// pass, so the second pass is skipped. The check, and the body after it, are those of the
