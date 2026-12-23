@@ -16,7 +16,8 @@
 //! same place is the same. Any other must be one of the other body's held the same way nearby, or
 //! lie on one nearby: its points (along the edge, spread over the face) on that member by the
 //! kernel's exact queries (on its surface and inside its loops). A point no nearby member holds is
-//! put to the exact closest-point solve against all of them. Both ways round, so a face or edge
+//! put to the exact closest-point solve against all of them. An edge between two faces that meet
+//! almost flat may have slid a little along both of them. Both ways round, so a face or edge
 //! held another way (a plane by another of its points) still matches while a moved hole, a mirrored
 //! feature or a body turned in place does not. Members are found near a point through a grid of
 //! their sample points, so the comparison stays near linear in the number of faces. Last, the faces
@@ -38,6 +39,9 @@ use std::sync::{Arc, Condvar, Mutex};
 const LABEL: &str = "Keep Saved Model";
 /// The least distance two vertices may be apart and still be one (mm), whatever their tolerances.
 const BASE_TOL: f64 = 1e-6;
+/// How far (mm) an edge may have slid along the two faces it joins and still be the same edge. Where
+/// two faces meet almost flat, their tolerance leaves that much room for where they meet.
+const SLIDE: f64 = 1e-3;
 /// How many rim points of a face its inside points are spread towards.
 const MAX_SPREAD: usize = 4;
 /// How many nearby members a point is put to the exact solve against, one at a time, before all.
@@ -284,6 +288,25 @@ thread_local! {
     pub(crate) static PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// Whether `p`, a point of an edge of one body off all the edges of the other (`to`), is on an edge
+/// of the other that only slid along the faces it joins: one within [`SLIDE`], with `p` still on the
+/// surfaces of both its faces within `tol`. The faces of a chamfer in several pieces can meet almost
+/// flat, and there two builds put the edge between them in places a little apart, on the same faces.
+/// A hole's edge moved along the face it opens in is off the hole's wall. The faces themselves are
+/// compared next.
+fn slid(to: &Target, p: [f64; 3], tol: f64) -> bool {
+    to.near(p).into_iter().any(|m| {
+        let close = matches!(to.body.closest_to_point(&[], &[m], p), Ok(Some(c)) if c.distance <= SLIDE);
+        let faces = if close { to.query.edge_faces(m) } else { Vec::new() };
+        let [f, g] = faces[..] else { return false };
+        f != g
+            && [f, g].into_iter().all(|f| {
+                solidcraft_kernel::query::face_surface_points(to.body, f, &[p])
+                    .is_ok_and(|on| matches!(on[..], [Some(q)] if dist(p, q) <= tol + BASE_TOL))
+            })
+    })
+}
+
 /// An edge of either body held otherwise than the other's in its place, with a point off all the
 /// other's edges, said in plain words: a straight edge that became an arc between the same
 /// corners, a hole edge moved along its face.
@@ -313,7 +336,7 @@ fn moved_edge(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body, tol: f64
             if elsewhere {
                 continue;
             }
-            if let Some(p) = points.into_iter().find(|p| !to.holds(*p, tol)) {
+            if let Some(p) = points.into_iter().find(|p| !to.holds(*p, tol) && !slid(to, *p, tol)) {
                 return Some(format!("its edge through ({:.3}, {:.3}, {:.3}) moved or changed shape", p[0], p[1], p[2]));
             }
         }
