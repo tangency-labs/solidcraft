@@ -9,6 +9,7 @@
 //!
 //! | Rust          | What                                                              |
 //! |---------------|-------------------------------------------------------------------|
+//! | [`store_exact_iso_edges`] | edges that are iso curves of a surface stored as B-splines |
 //! | [`turn_seam`] | the face's seam edges out, the turned surface in, its seam made   |
 //! | [`join_split_ends`] | a face's vertices a seam split taken out, its edges joined   |
 //! | [`join_across_seam`] | two faces a seam splits apart turned and joined into one    |
@@ -71,6 +72,48 @@ pub fn store_exact_seam_curves(k: &mut Kernel, b: &mut Brep) -> Result<()> {
         }
         Ok(())
     })
+}
+
+/// Stores every edge left as a curve on a surface along a constant-u or constant-v line as that
+/// iso curve, a B-spline the B-rep record can carry. Seam insertion makes such edges: a seam
+/// with one face on both sides, and, where the seam runs right across a face and divides it, an
+/// edge between two faces of one surface ([`face1::split_at_seam`]). The points of the edge, its
+/// interval, its trims and its attributes stay as they are.
+///
+/// An edge with no such form (its net's bound past the edge's tolerance), or whose form cannot be
+/// made, keeps its curve: the body is as good as it was. The edits notify through `env`, or
+/// through a store of their own without one.
+///
+/// # Errors
+/// A cancellation ([`SolidError::is_unported_or_cancelled`]), and those of the body's queries
+/// and of the replacement itself.
+pub(crate) fn store_exact_iso_edges(
+    k: &mut Kernel,
+    b: &mut Brep,
+    mut env: Option<&mut NotifyEnv<'_>>,
+) -> Result<()> {
+    for e in b.edge_list().to_vec() {
+        let record = b.edge(e)?;
+        if !matches!(
+            record.curve.as_ref().map(crate::curve::curve::Curve::kind),
+            Some(CurveKind::CrvOnSurf(_))
+        ) {
+            continue;
+        }
+        let tolerance = edge::tolerance(b, e)?;
+        let form = match face1::exact_iso_form(k, b, e, tolerance) {
+            Ok(Some(form)) => form,
+            Err(err) if err.is_unported_or_cancelled() => return Err(err),
+            Ok(None) | Err(_) => continue,
+        };
+        match env.as_deref_mut() {
+            Some(env) => face1::store_iso_form(b, e, form, env)?,
+            None => p3::edit_brep(k, b, |_, b, scope| {
+                face1::store_iso_form(b, e, form, scope.env)
+            })?,
+        }
+    }
+    Ok(())
 }
 
 /// Gives face `f` the surface `turned`, which is `f`'s own surface placed again about its axis
