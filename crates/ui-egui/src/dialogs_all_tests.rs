@@ -935,6 +935,7 @@ fn pick_boxes_open_under_the_control_that_shows_them() {
                 *to_object = true;
             }
         }),
+        ("surface.extrude", "dialog:row:Start", FROM_OBJECT, |d| set_object(&mut d.inputs, &mut d.active, FROM_OBJECT, true)),
         ("construct.plane.at_angle", "dialog:plane_axis_relation", "Pivot", |d| {
             if let Kind::AnglePlane { direction_only, through_axis, .. } = &mut d.kind {
                 (*direction_only, *through_axis) = (true, false);

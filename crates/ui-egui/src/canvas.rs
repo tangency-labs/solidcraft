@@ -253,7 +253,12 @@ pub fn anchor(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Option<Vec3>)> {
         // The arrow starts where the walls do, at the start offset.
         Kind::Surface(crate::dialogs_surface::Surf::Extrude { start, .. }) => {
             let offset = if start.trim().is_empty() { 0.0 } else { crate::length_input::eval(&app.session.doc, start, ValueKind::Length).ok()? };
-            (normal.map_or(at, |n| at + n * offset), normal)
+            // From Object starts them at the object's level first.
+            let from = normal
+                .and_then(|n| cad_values::Plane::from_normal(at, n))
+                .and_then(|plane| reference_height(app, d, ObjectEnd::From, &plane, at))
+                .unwrap_or(0.0);
+            (normal.map_or(at, |n| at + n * (from + offset)), normal)
         }
         // The way the first copy goes: Flip turns the arrow round (#8523).
         // A reopened pattern whose first direction is no origin axis keeps it only in `dir1`,

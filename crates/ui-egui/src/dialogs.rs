@@ -3406,9 +3406,15 @@ impl Dialog {
     fn extrude_target(&self, s: &Session, h: &Hit) -> Option<Sel> {
         let to_active = self.active_input().is_some_and(|i| i.label == TO_OBJECT || i.label == TO_OBJECT2);
         let from_active = self.active_input().is_some_and(|i| i.label == FROM_OBJECT);
-        let Kind::Extrude { thin, smart, .. } = &self.kind else { return None };
-        if !to_active && !from_active && (*thin || self.active != 0 || !smart.auto_to_object || smart.profiles_chosen) {
-            return None;
+        match &self.kind {
+            Kind::Extrude { thin, smart, .. } => {
+                if !to_active && !from_active && (*thin || self.active != 0 || !smart.auto_to_object || smart.profiles_chosen) {
+                    return None;
+                }
+            }
+            // Surface Extrude takes From Object as Extrude does; its To Object takes no plane.
+            Kind::Surface(crate::dialogs_surface::Surf::Extrude { .. }) if from_active => {}
+            _ => return None,
         }
         let reference = profile_plane(s, self.inputs.first()?.items.first()?)?;
         let sel = match h {
@@ -9204,6 +9210,8 @@ fn recall(app: &SolveApp, dialog: &mut Dialog) {
             *offset_start |= !start.is_empty();
         }
         (Kind::Revolve { axis, .. }, Kind::Revolve { axis: fresh, .. }) => *axis = fresh.clone(),
+        // As above, for Surface Extrude's Start.
+        (Kind::Surface(crate::dialogs_surface::Surf::Extrude { start, offset_start, .. }), _) => *offset_start |= !start.is_empty(),
         (Kind::PathPlane { sketch, .. }, Kind::PathPlane { sketch: fresh, .. }) => *sketch = *fresh,
         // The sizes come back; which ends an edit could not find belonged to that edit.
         (Kind::EndCap(c), Kind::EndCap(_)) => c.unresolved.clear(),
@@ -9529,7 +9537,7 @@ pub(crate) fn roll_marker(app: &mut SolveApp, marker: Option<usize>) -> Result<(
 pub(crate) const TO_OBJECT: &str = "To Object";
 /// `Dialog::extra` key: an edited Revolve's To Object shown as a point, and the `to` that keeps it.
 const REVOLVE_TO_FACE: &str = "revolve_to_face";
-const FROM_OBJECT: &str = "From Object";
+pub(crate) const FROM_OBJECT: &str = "From Object";
 /// The pick input the second side of Two Sides adds when its extent is To Object.
 pub(crate) const TO_OBJECT2: &str = "ui.extrude_to_object_2";
 
@@ -9794,6 +9802,7 @@ pub(crate) fn followed_pick(app: &SolveApp, sel: Sel) -> Sel {
         d.active_input().is_some_and(|i| match d.kind {
             Kind::Extrude { .. } => [TO_OBJECT, FROM_OBJECT, TO_OBJECT2].contains(&i.label),
             Kind::Hole { .. } => i.label == TO_OBJECT,
+            Kind::Surface(crate::dialogs_surface::Surf::Extrude { .. }) => i.label == FROM_OBJECT,
             _ => false,
         })
     });
@@ -9855,7 +9864,7 @@ pub(crate) fn object_place(s: &Session, inputs: &[SelInput], label: &str) -> Opt
 /// The pick that stands for a stored To / From Object reference (#8527): an origin or
 /// construction plane, a construction point, or another sketch's point (#29553). `None` for one
 /// the dialog does not offer.
-fn reference_pick(s: &Session, r: &solidcraft_engine::doc::ObjectRef) -> Option<Sel> {
+pub(crate) fn reference_pick(s: &Session, r: &solidcraft_engine::doc::ObjectRef) -> Option<Sel> {
     use solidcraft_engine::doc::{PlaneRef, construct::GeoRef};
     match &r.0 {
         GeoRef::Plane { plane: PlaneRef::Origin { name } } => Some(Sel::Plane { name: name.clone(), feature: None }),

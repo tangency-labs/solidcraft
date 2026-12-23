@@ -16,7 +16,7 @@ use solidcraft_engine::kernel::{Builds as _, Construction, Continuity};
 use solidcraft_ui_intent::continuity::{self, Levels};
 
 use crate::SolveApp;
-use crate::dialogs::{Kind, OPS, op_index};
+use crate::dialogs::{FROM_OBJECT, Kind, OPS, object_on, object_point, op_index};
 use crate::loft_sections::SurfaceSection;
 use crate::selection::{
     AXES, AXIS_PICKS, BODIES, CURVES, EDGES, FACES, PLANES, POINTS, PROFILES, SKETCH_LINES, SNAP_POINTS, SelInput, SelectionExt as _, VERTICES,
@@ -845,14 +845,17 @@ pub(crate) fn rows(
             render(host, [Field::section("ruled_options", "Options", true, vec![Field::toggle("flip", "Flip", flip)])]);
         }
         Surf::Extrude { distance, direction, to_object, to_next, to_offset, taper, taper_present, start, offset_start } => {
-            let old_start = usize::from(*offset_start);
+            let old_start = if object_on(inputs, FROM_OBJECT) { 2 } else { usize::from(*offset_start) };
             let mut start_mode = old_start;
-            render(host, [Field::choice("se_start", "Start", &mut start_mode, &["Profile Plane", "Offset"])]);
+            render(host, [Field::choice("se_start", "Start", &mut start_mode, &["Profile Plane", "Offset", "From Object"]).reveals(&[FROM_OBJECT])]);
             if start_mode != old_start {
                 *offset_start = start_mode == 1;
+                // The From Object input, the same one Extrude picks its object in.
+                drafts.object(inputs, active, FROM_OBJECT, start_mode == 2);
                 drafts.start_changed(start, old_start, start_mode, opening_offset);
             }
-            if *offset_start {
+            // From Object takes an offset too, as Extrude's does.
+            if start_mode != 0 {
                 enter |= render(host, [Field::expr("start_offset", "Offset", start, "")]);
             }
             let mut extent = if *to_object {
@@ -1496,6 +1499,9 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
                 if extrude_tapers(*direction) && (*taper_present || tapered) {
                     p["taper"] = json!(taper);
                 }
+            }
+            if object_on(inputs, FROM_OBJECT) {
+                p["from"] = object_point(inputs, FROM_OBJECT).ok_or("select the object to extrude from")?;
             }
             ("surface.extrude", p)
         }
@@ -2285,7 +2291,7 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
                 taper: extent.taper.as_deref().map(str::to_string).unwrap_or_else(|| "0 deg".into()),
                 taper_present: extent.taper.is_some(),
                 start: extent.start_offset.as_deref().map(str::to_string).unwrap_or_default(),
-                offset_start: extent.start_offset.is_some(),
+                offset_start: extent.start_offset.is_some() && extent.from.is_none(),
             };
             let mut ins = inputs(&k);
             if let Some(input) = ins.first_mut() {
@@ -2296,6 +2302,17 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
                 crate::dialogs::set_to_object(&mut ins, &mut active, true);
                 if let Some(input) = ins.iter_mut().find(|i| i.label == "To Object") {
                     input.items = vec![crate::dialogs::face_sel(s, to.0).unwrap_or(Sel::Vertex { body: String::new(), point: to.0 })];
+                }
+            }
+            // From Object comes back as Extrude's does: a plane or construction point as itself,
+            // else the stored point, where it is shown.
+            if let Some(from) = extent.from {
+                let mut active = 0;
+                crate::dialogs::set_object(&mut ins, &mut active, FROM_OBJECT, true);
+                if let Some(input) = ins.iter_mut().find(|i| i.label == FROM_OBJECT) {
+                    let pick = extent.from_ref.as_ref().and_then(|r| crate::dialogs::reference_pick(s, r));
+                    input.items =
+                        vec![pick.unwrap_or(Sel::Vertex { body: String::new(), point: solidcraft_engine::doc::apply_point(frame, from.0) })];
                 }
             }
             // A symmetric extrude keeps the reading it was made with; a one-sided one made

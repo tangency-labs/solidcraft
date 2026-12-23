@@ -10373,7 +10373,8 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
         // body's placement, not every part's (#6325). Extrudes with captured `picked_placements`
         // (#16732) keep pinned foreign components rigid across assembly motion. Its tools meet
         // their targets as other joins and cuts do.
-        kind if has_object => {
+        // (A sheet To Next From Object also runs into whichever body is in its way: below.)
+        kind if has_object && !matches!(kind, FeatureKind::SurfaceExtrude { to_next: true, .. }) => {
             let picked_pins: &[crate::PickedPlacement] = match kind {
                 FeatureKind::Extrude { extent, .. } | FeatureKind::SurfaceExtrude { extent, .. } => &extent.picked_placements,
                 _ => &[],
@@ -23189,33 +23190,13 @@ fn feature_tools_with_constructor(
             // extent keeps it apart: a design built before it did (#8151), or a Join To Object
             // made since that body became one of its targets, joined only from there.
             to_body.extend(to_face.filter(|_| !extent.to_body_apart).and_then(|(bi, _)| tst.bodies.get(bi)).map(|b| b.name.clone()));
-            let centre = {
-                let pts: Vec<Vec2> = regions.iter().flat_map(|r| r.outer.polyline(1e-2)).collect();
-                let c = pts.iter().fold(Vec2::default(), |a, p| a + *p) * (1.0 / pts.len().max(1) as f64);
-                ss.plane.to_world(c)
-            };
+            let centre = profiles_middle(&ss.plane, &regions);
             // To / From Object on a construction plane or point is found where it is now (#8527):
             // its point stands for the level through it, and a slanted plane for the end itself.
             let ctx = crate::construct::Ctx { doc, vals, st: &tst, depth: 0, component: f.component };
             let to_at = extent.to_ref.as_ref().map(|r| reference_end(&ctx, r, &ss.plane, centre, &regions)).transpose()?;
-            let from_at = extent.from_ref.as_ref().map(|r| reference_end(&ctx, r, &ss.plane, centre, &regions)).transpose()?;
-            let from_face = extent.from.filter(|_| extent.from_ref.is_none()).and_then(|p| object_face_at_level(&tst, from_name, p.0, &ss.plane));
-            let from = match (&from_at, extent.from) {
-                (Some(ReferenceEnd::Level(h)), _) => *h,
-                (Some(ReferenceEnd::Slanted(pl)), _) => level_on(&ss.plane, centre, pl)?,
-                (None, Some(p)) => height_at(ObjectEnd::From, &tst, from_face, &ss.plane, centre, p.0),
-                (None, None) => 0.0,
-            };
-            // From Object on a flat face at a slant starts on the face, so both ends follow its
-            // slope, unless the design was built when it started at the face's level. With To
-            // Object on a curved face, through all or a taper, or on a face within 5 degrees of
-            // running along the extrusion (where the profile's shadow on it is long and thin), it
-            // still starts at that level, and the feature's warning says so. A slanted plane
-            // From Object starts on the plane the same way.
-            let slanted_from = match &from_at {
-                Some(end) => end.slanted(),
-                None => from_face.filter(|_| !extent.from_level).and_then(|face| slanted_plane(&tst, face, n)),
-            };
+            let FromObject { level: from, face: from_face, slanted: slanted_from } =
+                from_object(&ctx, from_name, extent, &ss.plane, centre, &regions)?;
             // A design kept on the level start with To Object still says why it starts at the
             // level: one saved before From + To on flat faces ran between them, or before format
             // 58, when every From started at the level.
@@ -33666,6 +33647,55 @@ fn reference_end(ctx: &crate::construct::Ctx, r: &crate::ObjectRef, plane: &Plan
             if hi - lo < 1e-9 { ReferenceEnd::Level(level) } else { ReferenceEnd::Slanted(pl) }
         }
     })
+}
+
+/// The middle of the profiles `regions` on `plane`, where a From or To Object is measured.
+fn profiles_middle(plane: &Plane, regions: &[Region2]) -> Vec3 {
+    let pts: Vec<Vec2> = regions.iter().flat_map(|r| r.outer.polyline(1e-2)).collect();
+    let c = pts.iter().fold(Vec2::default(), |a, p| a + *p) * (1.0 / pts.len().max(1) as f64);
+    plane.to_world(c)
+}
+
+/// Where an extrude's From Object (`extent.from`) starts it, for solid and surface extrudes.
+struct FromObject {
+    /// The level along the sketch's normal at the middle of the profiles; 0 without From Object.
+    level: f64,
+    /// The face picked, `(body, face)`: none for a point, or for a plane or construction point.
+    face: Option<(usize, usize)>,
+    /// The plane at a slant to the sketch that the extrude starts on: a flat face's, unless the
+    /// design keeps the start at its level (`from_level`), or a construction plane.
+    slanted: Option<Plane>,
+}
+
+/// [`FromObject`] of `extent` for profiles `regions` around `centre` on `plane`, the model
+/// `ctx.st` seen from the feature's component; `name` is the stored name of the picked face.
+fn from_object(
+    ctx: &crate::construct::Ctx,
+    name: Option<&str>,
+    extent: &crate::Extent,
+    plane: &Plane,
+    centre: Vec3,
+    regions: &[Region2],
+) -> Result<FromObject> {
+    let at = extent.from_ref.as_ref().map(|r| reference_end(ctx, r, plane, centre, regions)).transpose()?;
+    let face = extent.from.filter(|_| extent.from_ref.is_none()).and_then(|p| object_face_at_level(ctx.st, name, p.0, plane));
+    let level = match (&at, extent.from) {
+        (Some(ReferenceEnd::Level(h)), _) => *h,
+        (Some(ReferenceEnd::Slanted(pl)), _) => level_on(plane, centre, pl)?,
+        (None, Some(p)) => height_at(ObjectEnd::From, ctx.st, face, plane, centre, p.0),
+        (None, None) => 0.0,
+    };
+    // From Object on a flat face at a slant starts on the face, so both ends follow its
+    // slope, unless the design was built when it started at the face's level. With To
+    // Object on a curved face, through all or a taper, or on a face within 5 degrees of
+    // running along the extrusion (where the profile's shadow on it is long and thin), it
+    // still starts at that level, and the feature's warning says so. A slanted plane
+    // From Object starts on the plane the same way.
+    let slanted = match &at {
+        Some(end) => end.slanted(),
+        None => face.filter(|_| !extent.from_level).and_then(|face| slanted_plane(ctx.st, face, plane.normal())),
+    };
+    Ok(FromObject { level, face, slanted })
 }
 
 /// [`object_height`] of the point `p` on `face` (`(body index, face index)`, see [`object_face`]).
