@@ -1837,26 +1837,8 @@ impl<'s> SurfaceDropCurve<'s> {
                     self.base.curve_points.truncate(pending);
                     return Err(e);
                 }
-                // PROBE #38286, not for merge.
-                Err(e) => {
-                    #[allow(clippy::print_stderr)]
-                    {
-                        eprintln!("PROBE38286 direct drop failed: {e}");
-                    }
-                    None
-                }
+                Err(_) => None,
             };
-
-            // PROBE #38286, not for merge.
-            #[allow(clippy::print_stderr)]
-            if let Some((max_dist, deviation, uv_curves)) = &dropped {
-                if uv_curves.len() != 1 {
-                    eprintln!(
-                        "PROBE38286 direct drop gave {} curves, drop {max_dist:?}, deviation {deviation:?}",
-                        uv_curves.len()
-                    );
-                }
-            }
 
             let mut single = None;
             if let Some((max_dist, deviation, mut uv_curves)) = dropped {
@@ -1904,14 +1886,6 @@ impl<'s> SurfaceDropCurve<'s> {
                 // actual parameter: an empty list would reset it to zero.
                 self.base.curve_points.clear();
                 self.base.curve_points.push(start);
-                // PROBE #38286, not for merge.
-                #[allow(clippy::print_stderr)]
-                {
-                    eprintln!(
-                        "PROBE38286 fallback over {:?} in {:?}, tolerance {:?}",
-                        self.working_interval, self.working_uv_domain, self.base.approx_tol_3d
-                    );
-                }
                 match trace_curve_base(self, k, start, &out.curves_3d) {
                     Ok(()) => flush_curve_in(k, &mut self.base, out, Some(self.curve), true)?,
                     Err(e) if e.is_unported_or_cancelled() => return Err(e),

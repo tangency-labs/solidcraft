@@ -84,10 +84,12 @@ fn a_chamfer_0_70_0_filled_a_bore_with_says_so_when_opened() {
     assert!((rebuilt - before).abs() < 1e-5, "{rebuilt} against {before}");
 }
 
-/// PROBE #38286, not for merge: a G2 fillet beside a plain hole. The release before the
-/// regression gives 16338.9627 mm³. The kernel prints the refused curve.
+/// #38286: a G2 fillet of 1.656 along the foot of a leaning wall, beside a plain hole of radius
+/// 0.441 right through the floor and a larger one. It was refused while the fallback of a dropped
+/// curve had to stay inside its surface's domain. The volume is 0.70.0's, which is also what the
+/// fillet made first and the holes after it give.
 #[test]
-fn probe_38286() {
+fn a_g2_fillet_beside_a_plain_hole_is_built() {
     let mut s = Session::default();
     run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "S"}));
     run(&mut s, "sketch.line", json!({"points": [[-30, 0], [0, 0], [0, 22], [-8.95013603768891, 22], [-10, 10], [-30, 10]], "closed": true}));
@@ -100,5 +102,6 @@ fn probe_38286() {
     );
     run(&mut s, "solid.fillet", json!({"edges": [[3, -10, 10]], "radius": 1.6556407605483192, "type": "curvature"}));
     let v = volume(&mut s);
-    assert!((v - 16_338.962_7).abs() < 1e-3, "{v}");
+    assert!((v - 16_338.962_711).abs() < 1e-4, "{v}");
+    assert_eq!(run(&mut s, "inspect.measure", json!({}))["bodies"][0]["faces"], 11);
 }
