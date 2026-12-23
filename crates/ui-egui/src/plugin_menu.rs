@@ -2843,6 +2843,12 @@ impl EntryDialog {
         hook.pending.is_some() || hook.submitted != Some(hook.generation) || !fields.iter().map(|(_, input)| input).eq(&hook.observed)
     }
 
+    /// Whether the form's values are being checked in the background: [`Self::ready`] refuses until
+    /// the answer is in.
+    fn checking(&self) -> bool {
+        self.validation.lock().is_ok_and(|validation| validation.running.is_some())
+    }
+
     /// Running, or waiting to run.
     fn busy(&self) -> bool {
         self.running.is_some() || self.run_when_settled
@@ -3124,10 +3130,11 @@ pub(crate) fn run_dialog(app: &mut SolveApp, id: u64) -> Result<(), String> {
     Ok(())
 }
 
-/// Run the dialogs whose Run waited for their hook's answer and now have it.
+/// Run the dialogs whose Run waited for their hook's answer and now have it. The values it gave
+/// are checked first, as any change to the form is.
 fn run_settled(app: &mut SolveApp) {
     let session = app.session.uid;
-    let settled = |d: &&EntryDialog| d.run_when_settled && d.session == session && !d.hook_unsettled();
+    let settled = |d: &&EntryDialog| d.run_when_settled && d.session == session && !d.hook_unsettled() && (d.ready(app).is_ok() || !d.checking());
     let ids: Vec<u64> = app.plugin_menu.dialogs.iter().filter(settled).map(|d| d.id).collect();
     for id in ids {
         if let Err(error) = run_dialog(app, id)

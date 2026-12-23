@@ -2031,6 +2031,38 @@ fn run_waits_for_the_dialog_hooks_answer() {
     }
 }
 
+/// The values the hook gives are checked in the background before they can run: a waiting Run waits
+/// for that too, instead of taking "checking" for a refusal and never running.
+#[test]
+fn a_waiting_run_outlasts_the_check_of_the_hooks_values() {
+    let mut h = hook_dialog_harness();
+    let guard =
+        solidcraft_engine::schema::plugin::FormGuard { document_id: h.app.session.document_id.clone(), revision: h.app.session.design_revision() };
+    h.app.plugin_menu.dialogs.last_mut().unwrap().form_guard = Some(guard);
+    checked_prefill(&h.app);
+    let (send, receive) = std::sync::mpsc::channel();
+    let (release, wait) = std::sync::mpsc::channel();
+    let dialog = h.app.plugin_menu.dialogs.last_mut().unwrap();
+    let update = computed_hook_reply(dialog);
+    let hook = dialog.hook.as_mut().unwrap();
+    hook.submitted = Some(hook.generation);
+    hook.pending = Some((hook.generation, receive));
+    let id = dialog.id;
+    run_dialog(&mut h.app, id).unwrap();
+    h.app.plugin_menu.dialogs.last_mut().unwrap().validation_gate = Some(Arc::new(std::sync::Mutex::new(wait)));
+    send.send(Ok(update)).unwrap();
+    poll_hooks(&mut h.app, &h.ctx);
+    run_settled(&mut h.app);
+    let dialog = h.app.plugin_menu.dialogs.last_mut().unwrap();
+    assert!(dialog.checking() && dialog.run_when_settled && dialog.error.is_none(), "still waiting: {:?}", dialog.error);
+    assert!(h.app.control_held.is_empty());
+    release.send(()).unwrap();
+    checked_prefill(&h.app);
+    run_settled(&mut h.app);
+    let request = h.app.control_held.pop_back().expect("the run is sent once the values are checked");
+    assert_eq!(request.params["params"]["params"]["width"].as_f64(), Some(24.0), "{}", request.params);
+}
+
 /// A value typed right before Run is one the hook has not seen: Run waits for that answer too.
 #[test]
 fn run_waits_for_the_dialog_hook_to_see_the_last_edit() {
