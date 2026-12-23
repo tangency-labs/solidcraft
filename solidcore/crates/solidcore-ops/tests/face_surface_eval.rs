@@ -347,6 +347,15 @@ fn an_offset_sheets_curvature_is_its_definitions() {
             "x = {x}: {radius}, want {want}"
         );
         assert!(k1.abs().min(k2.abs()) <= TOL, "straight along z");
+        // the point read is the definition's, 2 in along the parabola's normal, not the net's
+        let slope = (1.0 + x * x / 100.0).sqrt();
+        let on = [
+            x - 2.0 * x / (10.0 * slope),
+            5.0 - x * x / 20.0 - 2.0 / slope,
+            6.0,
+        ];
+        let p = s.curvature_point(at(&s, a, 0.3)).unwrap();
+        assert!(length(sub(p, on)) <= 1e-9, "x = {x}: {p:?}, want {on:?}");
     }
 }
 

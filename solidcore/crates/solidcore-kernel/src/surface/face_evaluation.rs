@@ -102,6 +102,19 @@ pub fn point(k: &Kernel, f: &FaceSurface, uv: [f64; 2]) -> Result<Point3> {
     f.surface.evaluate_point(k, kernel_uv(f, uv))
 }
 
+/// The point [`principal_curvatures`] reads at the face's (u, v): [`point`], but for an offset
+/// sheet the point of its definition `S + d n`, which its net only comes within a distance of.
+///
+/// # Errors
+///
+/// Those of the evaluation.
+pub fn curvature_point(k: &Kernel, f: &FaceSurface, uv: [f64; 2]) -> Result<Point3> {
+    match f.surface.offset_definition() {
+        Some(offset) => offset.evaluate_definition(k, kernel_uv(f, uv)),
+        None => point(k, f, uv),
+    }
+}
+
 /// The unit normal of the face's surface at its (u, v): `∂S/∂u × ∂S/∂v` in the face's parameters,
 /// made unit.
 ///

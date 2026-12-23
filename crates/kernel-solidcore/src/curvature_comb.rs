@@ -405,7 +405,7 @@ pub fn face_min_radius(body: &Body, face: usize) -> Result<Option<(f64, Vec3)>> 
         let sharpness = |u: f64, v: f64| -> Option<(f64, Vec3)> {
             if let Some(exact) = &definition {
                 let [k1, k2] = exact.principal_curvatures([u, v]).ok()?;
-                let [x, y, z] = exact.point([u, v]).ok()?;
+                let [x, y, z] = exact.curvature_point([u, v]).ok()?;
                 let (k, at) = (k1.abs().max(k2.abs()), Vec3::new(x, y, z));
                 return (k.is_finite() && at.is_finite()).then_some((k, at));
             }
