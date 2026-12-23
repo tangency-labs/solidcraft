@@ -154,30 +154,32 @@ fn volume_of(s: &mut Session, name: &str) -> f64 {
     body["volume_mm3"].as_f64().unwrap()
 }
 
-/// `chamfers-lost-pin-and-hole-0.69.0.sc`, saved by SolidCraft 0.69.0 (`solidcraft-cli run
-/// --save`): "Pinned", whose chamfer removed its pin, and "Drilled", whose chamfer filled its hole,
+/// `chamfers-lost-pin-and-hole-0.69.0.sc` and `-0.70.0.sc`, the same two parts saved by SolidCraft
+/// 0.69.0 and by 0.70.0 (`solidcraft-cli run --save`): "Pinned", whose chamfer removed its pin, and "Drilled", whose chamfer filled its hole,
 /// both saved with no error as the block with its chamfer alone, `9000 + 62.5`. Opened, both are
 /// shown as saved. The rebuild says both came out differently and keeps the saved ones. Undo shows
 /// the rebuild: the one chamfer refused, the pin there, and the other with the hole through it.
 #[test]
-fn chamfers_0_69_0_lost_a_pin_and_a_hole_to_say_so_when_opened() {
+fn chamfers_0_69_0_and_0_70_0_lost_a_pin_and_a_hole_to_say_so_when_opened() {
     let lost = 9062.5;
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/chamfers-lost-pin-and-hole-0.69.0.sc");
-    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
-    run(&mut s, "doc.open", json!({"path": path}));
-    for name in ["Pinned", "Drilled"] {
-        assert!((volume_of(&mut s, name) - lost).abs() < 1e-5, "{name} as saved: {}", volume_of(&mut s, name));
+    for saved_by in ["0.69.0", "0.70.0"] {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("src/tests/fixtures/chamfers-lost-pin-and-hole-{saved_by}.sc"));
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path}));
+        for name in ["Pinned", "Drilled"] {
+            assert!((volume_of(&mut s, name) - lost).abs() < 1e-5, "{saved_by}, {name} as saved: {}", volume_of(&mut s, name));
+        }
+        let said = s.settle_recheck(true).join(" ");
+        assert!(said.contains("Pinned") && said.contains("Drilled") && said.contains("came out differently"), "{saved_by}: {said}");
+        for name in ["Pinned", "Drilled"] {
+            assert!((volume_of(&mut s, name) - lost).abs() < 1e-5, "{saved_by}, {name} kept: {}", volume_of(&mut s, name));
+        }
+        run(&mut s, "edit.undo", json!({}));
+        let errors: Vec<String> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+        assert!(errors.len() == 1 && errors[0].contains("boss inside its band"), "{saved_by}: {errors:?}");
+        let circle = std::f64::consts::PI * 0.25;
+        let (pinned, drilled) = (volume_of(&mut s, "Pinned"), volume_of(&mut s, "Drilled"));
+        assert!((pinned - (9000.0 + 6.0 * circle)).abs() < 1e-5, "{saved_by}: {pinned}");
+        assert!((drilled - (lost - 4.0 * circle - 1.5 * circle)).abs() < 1e-5, "{saved_by}: {drilled}");
     }
-    let said = s.settle_recheck(true).join(" ");
-    assert!(said.contains("Pinned") && said.contains("Drilled") && said.contains("came out differently"), "{said}");
-    for name in ["Pinned", "Drilled"] {
-        assert!((volume_of(&mut s, name) - lost).abs() < 1e-5, "{name} kept: {}", volume_of(&mut s, name));
-    }
-    run(&mut s, "edit.undo", json!({}));
-    let errors: Vec<String> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
-    assert!(errors.len() == 1 && errors[0].contains("boss inside its band"), "{errors:?}");
-    let circle = std::f64::consts::PI * 0.25;
-    let (pinned, drilled) = (volume_of(&mut s, "Pinned"), volume_of(&mut s, "Drilled"));
-    assert!((pinned - (9000.0 + 6.0 * circle)).abs() < 1e-5, "{pinned}");
-    assert!((drilled - (lost - 4.0 * circle - 1.5 * circle)).abs() < 1e-5, "{drilled}");
 }
