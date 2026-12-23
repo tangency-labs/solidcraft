@@ -106,18 +106,28 @@ impl HomeState {
     #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(crate) fn wait_for_existence_checks(&mut self) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        while self.recent.iter().any(|p| !self.present.contains_key(p)) && std::time::Instant::now() < deadline {
-            for rx in &self.present_rx {
-                while let Ok((p, generation, there, summary)) = rx.try_recv() {
-                    if self.generation.get(&p).copied().unwrap_or(0) != generation {
-                        continue;
-                    }
-                    self.present.insert(p.clone(), there);
-                    self.signed.insert(p, summary);
+        // A path asked about again keeps its old `present` answer: `signed` says the new one is in.
+        let waiting = |h: &Self, p: &String| !h.present.contains_key(p) || (h.present_asked.contains(p) && !h.signed.contains_key(p));
+        while self.recent.iter().any(|p| waiting(self, p)) && std::time::Instant::now() < deadline {
+            let answers: Vec<_> = self.present_rx.iter().flat_map(|rx| rx.try_iter()).collect();
+            for (p, generation, there, summary) in answers {
+                if self.generation.get(&p).copied().unwrap_or(0) == generation {
+                    self.answered(p, there, summary);
                 }
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
+    }
+
+    /// Keep the background check's answer for a recent design.
+    fn answered(&mut self, path: String, there: bool, summary: Option<solidcraft_engine::io::ProvenanceSummary>) {
+        // Back again: a picture that could not be made while it was away is made now. Cleared
+        // here, not when asked, so that a late failure of an earlier try cannot stay.
+        if self.present.insert(path.clone(), there) == Some(false) && there {
+            self.thumbs.remove(&path);
+            self.failed.remove(&path);
+        }
+        self.signed.insert(path, summary);
     }
     pub fn ready_recents(&self) -> usize {
         self.recent.iter().filter(|p| self.thumbs.get(*p).is_some_and(Option::is_some)).count()
@@ -148,8 +158,6 @@ impl HomeState {
             // Only an answered "not there" (its `signed` entry says it was answered), so a check
             // still under way is not started twice.
             if self.present.get(path) == Some(&false) && self.signed.remove(path).is_some() {
-                self.thumbs.remove(path);
-                self.failed.remove(path);
                 #[cfg(not(target_arch = "wasm32"))]
                 self.present_asked.remove(path);
             }
@@ -778,13 +786,10 @@ fn ask_present(h: &mut HomeState, ctx: &egui::Context, recent: &[String]) {
                 h.present_rx.push(rx);
             }
         }
-        for rx in &h.present_rx {
-            while let Ok((p, generation, there, summary)) = rx.try_recv() {
-                if h.generation.get(&p).copied().unwrap_or(0) != generation {
-                    continue;
-                }
-                h.present.insert(p.clone(), there);
-                h.signed.insert(p, summary);
+        let answers: Vec<_> = h.present_rx.iter().flat_map(|rx| rx.try_iter()).collect();
+        for (p, generation, there, summary) in answers {
+            if h.generation.get(&p).copied().unwrap_or(0) == generation {
+                h.answered(p, there, summary);
             }
         }
     }
@@ -797,9 +802,8 @@ fn ask_present(h: &mut HomeState, ctx: &egui::Context, recent: &[String]) {
                 continue;
             }
             let there = solidcraft_engine::io::vfs::exists(p);
-            h.present.insert(p.clone(), there);
             let summary = there.then(|| solidcraft_engine::io::read_design_provenance_summary_file(p)).flatten();
-            h.signed.insert(p.clone(), summary);
+            h.answered(p.clone(), there, summary);
         }
     }
 }
@@ -1614,6 +1618,29 @@ mod tests {
             assert!(available(&h.app, &key), "the file is back (by window: {by_window})");
             std::fs::remove_file(&path).unwrap();
         }
+    }
+
+    /// A picture job started while the file was away may fail after the user has come back: the
+    /// failure does not stay once the file is found.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_picture_that_failed_while_a_recent_design_was_away_is_tried_again() {
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!("solidcraft-late-{}-{nonce}.solidcraft", std::process::id()));
+        let key = path.to_string_lossy().into_owned();
+        std::fs::write(&path, b"not a design").unwrap();
+        let mut h = crate::scenario::Harness::new();
+        let ctx = egui::Context::default();
+        h.app.home.recent = vec![key.clone()];
+        let recent = h.app.home.recent.clone();
+        h.app.home.present.insert(key.clone(), false);
+        install(&mut h.app.home, &ctx, &key, None);
+        ask_present(&mut h.app.home, &ctx, &recent);
+        h.app.home.wait_for_existence_checks();
+        assert!(available(&h.app, &key));
+        assert!(!h.app.home.thumb_failed(&key), "the old failure is forgotten");
+        assert!(!h.app.home.thumbs.contains_key(&key), "and the picture is asked for again");
+        std::fs::remove_file(path).unwrap();
     }
 
     /// Rebuild the shipped pictures from the authoritative sample command scripts.
