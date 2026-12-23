@@ -980,21 +980,30 @@ fn advancing_control_lines(net: &ControlPointNet, interior: bool) -> Result<bool
 /// successive in u, and likewise in v. So where `(a x b) . d > 0` for every difference `a`
 /// in u and every difference `b` in v (seen along `d`), the same holds for every mean of the
 /// derivatives over the domain: the normal never turns across the plane, and no two
-/// parameter points project to the same point. `false` is no proof of a fold: a rational
-/// net, a knot that lets the surface jump, or differences spread over half a turn or more
-/// are not decided here.
+/// parameter points project to the same point. `false` is no proof of a fold: a knot that
+/// lets the surface jump, differences spread over half a turn or more, or weights too far
+/// apart for the bound below are not decided here.
+///
+/// A rational net whose weights are all `w (1 + e_ij)`, `|e_ij| <= D`, is held to the same
+/// condition with each difference widened by `2 D R`, `R` the diagonal of the net's box. With
+/// `B_ij` the basis functions, `'` the derivative in u and `S` the surface's point,
+///
+/// `S' (1 + sum B_ij e_ij) = sum B'_ij (1 + e_ij) (P_ij - S) = T' + E`,
+///
+/// where, `sum B'_ij` being 0, `T' = sum B'_ij P_ij` is the polynomial surface's derivative
+/// and `E = sum B'_ij e_ij (P_ij - S)`. Write `T' = sum c_k a_k`, `a_k` the net's differences
+/// in u weighted by the v basis and `c_k >= 0` from the lower degree basis in u. Each
+/// `B'_i` is `c_i - c_(i+1)`, so `sum |B'_i| <= 2 C`, `C = sum c_k`; and `S` lies among the
+/// control points, weights above 0, so `|P_ij - S| <= R`. Hence `|E| <= 2 D R C`, and
+/// `S' (1 + sum B_ij e_ij) / C` is a mean of `a_k + E / C`: differences each moved by at
+/// most `2 D R`. The factor on `S'` is above 0 and turns nothing, and likewise in v. `R`
+/// and the differences come from control points relative to each other, so a surface far
+/// from the origin is not refused for that.
 fn certify_over_plane(part: &BSplineSurface, net: &ControlPointNet) -> Result<bool> {
     // the least sine of the angle between the two directions that counts as a turn
     const MIN_SINE: f64 = 1e-9;
     let (nu, nv) = (net.u_count, net.v_count);
-    let first = net.weights.first().copied();
-    if nu < 2
-        || nv < 2
-        || net
-            .weights
-            .iter()
-            .any(|&w| Some(w) != first || !w.is_finite() || w <= 0.0)
-    {
+    if nu < 2 || nv < 2 || net.weights.iter().any(|w| !w.is_finite() || *w <= 0.0) {
         return Ok(false);
     }
     for direction in [SurfParamType::U, SurfParamType::V] {
@@ -1027,12 +1036,27 @@ fn certify_over_plane(part: &BSplineSurface, net: &ControlPointNet) -> Result<bo
         return Ok(false);
     }
     let d = area * (1.0 / length);
+    // `D` about the middle of the weights (none: a polynomial net), and `R`
+    let least = net.weights.iter().copied().reduce(min2).unwrap_or(1.0);
+    let most = net.weights.iter().copied().reduce(max2).unwrap_or(1.0);
+    let half = 0.5 * (most - least);
+    let Some(&corner) = net.points.first() else {
+        return Ok(false);
+    };
+    let (low_corner, high_corner) = net.points.iter().fold((corner, corner), |(low, high), p| {
+        (
+            Point3::new(min2(low.x, p.x), min2(low.y, p.y), min2(low.z, p.z)),
+            Point3::new(max2(high.x, p.x), max2(high.y, p.y), max2(high.z, p.z)),
+        )
+    });
+    let rational =
+        (1.0 + gamma(8)) * 2.0 * (half / (least + half)) * (high_corner - low_corner).length();
     // The differences seen along `d`, each with a bound on its rounding.
     let step = |p: Option<Point3>, q: Option<Point3>| {
         let (p, q) = p.zip(q)?;
         let s = q - p;
         let flat = s - d * s.dot(d);
-        let error = step_within_rounding(p, q) + gamma(8) * s.length();
+        let error = step_within_rounding(p, q) + gamma(8) * s.length() + rational;
         (flat.length() > error).then_some((flat, error))
     };
     let along_u: Option<Vec<(Vec3, f64)>> = (1..nu)
@@ -4538,6 +4562,42 @@ mod tests {
         pts[4 + 1] = [-1.0, 1.0, 20.0];
         let folded = bspline(3, 3, &BEZ3, &BEZ3, &pts);
         assert!(fails_net_fold_test(&k, &folded).unwrap());
+    }
+
+    /// tangency-labs/solidcraft#36482: Boundary Surface stores its crowned sheets as rational,
+    /// with weights that are 1 up to rounding. The bump of
+    /// `issue_36482_a_steep_bump_over_a_plane_is_not_a_fold`, moved 10000 mm from the origin,
+    /// with weights 1 - 2^-52, 1 and 1 + 2^-52: `D` = 2^-52 and the net's box has diagonal
+    /// sqrt(9 + 9 + 400) = 20.4, so a step is moved by 2 D R = 9e-15 at most against its
+    /// length of 1 mm: still proved to lie over the plane. With the raised point's weight 2,
+    /// `D` = 1/3 and 2 D R = 13.6 mm, more than the step: not decided here.
+    #[test]
+    fn issue_36482_weights_equal_up_to_rounding_are_proved_over_the_plane() {
+        let k = Kernel::default();
+        let surface = |weight: &dyn Fn(usize) -> f64| {
+            let net = (0..4_u32)
+                .map(|i| {
+                    (0..4_u32)
+                        .map(|j| {
+                            let w = weight((4 * i + j) as usize);
+                            let z = if (i, j) == (1, 1) { 20.0 } else { 0.0 };
+                            let (x, y) = (10_000.0 + f64::from(i), -10_000.0 + f64::from(j));
+                            CPoint::new(x * w, y * w, z * w, w)
+                        })
+                        .collect()
+                })
+                .collect();
+            let nurb = NlSurface::new(net, 3, 3, BEZ3.to_vec(), BEZ3.to_vec()).unwrap();
+            Surface::from(BSplineSurface::from_nurb(nurb, false))
+        };
+        let proved = |s: &Surface| {
+            let part = make_nurb(&k, s).unwrap().unwrap();
+            certify_over_plane(&part, &part.control_point_net().unwrap()).unwrap()
+        };
+        let rounded = surface(&|n| [1.0 - f64::EPSILON, 1.0, 1.0 + f64::EPSILON][n % 3]);
+        assert!(proved(&rounded));
+        assert!(!fails_net_fold_test(&k, &rounded).unwrap());
+        assert!(!proved(&surface(&|n| if n == 5 { 2.0 } else { 1.0 })));
     }
 
     /// tangency-labs/solidcraft#32234: the closed shell of a rounded block has a corner patch
