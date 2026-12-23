@@ -37,6 +37,7 @@ use crate::surface::offset_definition::OffsetDefinition;
 use crate::surface::procedural_blend::BlendRef;
 use crate::surface::surface::Surface;
 
+pub(crate) use exact_rat::cubic_at_least;
 use exact_rat::ExactRat;
 use exact_verify::{
     clamped_corner_intervals, dihedral_corner_mismatch, exact_bezier_identical_exact,
