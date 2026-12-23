@@ -1,0 +1,1 @@
+blend: a chamfer whose sheet ends in the plane of a face larger than the sheet is no longer cut along that face's line past the sheet's corner, so a chamfer at the foot of a wall with a dipping top builds again (#37609)

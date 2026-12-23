@@ -24,7 +24,7 @@ use solidcraft_doc::drawing::dimension::{
 use solidcraft_doc::drawing::flat_ref::{FlatFeatures, FlatKind, FlatRef};
 use solidcraft_doc::drawing::length_format::LengthFormat;
 use solidcraft_doc::drawing::line_maths::LineCoords;
-use solidcraft_doc::drawing::measure::{LinearDirection, Reading, SilhouetteSide};
+use solidcraft_doc::drawing::measure::{self, LinearDirection, Reading, SilhouetteSide};
 use solidcraft_doc::drawing::{ByNumber, Drawing, kept_by_number};
 use solidcraft_doc::ids;
 use solidcraft_geom::Aabb2;
@@ -80,7 +80,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&ADD_CONTRACT)
         .output(output_schema_for::<DimensionResult>)
         .params(
-            "view: a saved view's id; kind: {linear: {a, b: corners, direction?: aligned (default), horizontal, vertical or {along: [x, y]}, \
+            "view: a saved view's id or unambiguous saved Browser name, printed label text, or structural label (trimmed, case-sensitive; ids take priority); kind: {linear: {a, b: corners, direction?: aligned (default), horizontal, vertical or {along: [x, y]}, \
              reading?: projected (default) or true}}, {length: {edge, direction?, reading?}}, {angle: {a, b: lines, each an edge \
              (straight, or round and seen edge-on; also as {edge: an edge}) or {axis: a cylinder or cone face} for its axis; reading?, other_side?}}, \
              {radial: {edge: a circle or an arc the view sees face on, diameter?: by default for a whole circle or \
@@ -225,7 +225,7 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
 /// The dimension `request` asks for, added to the open drawing of `s`, and what inspect answers for it.
 fn added(s: &mut Session, request: AddParams) -> Result<Value> {
     let mut record = Drawing::clone(s.drawing(ADD)?);
-    let view = request.view.0;
+    let view = request.view.resolve(s, ADD)?;
     record.view(view).ok_or_else(|| bad(ADD, format!("the drawing has no view {}", ids::encode(view))))?;
     // Read on the session its view draws from, as the dimension is, so before the picks borrow `s`.
     let overall = match &request.kind {
@@ -2016,18 +2016,10 @@ impl Outline {
 
     /// The sides `drawing.dimension.add`'s `silhouettes` takes for this outline and `other`, an
     /// outline of another cylinder on the same view, as `between_silhouettes` reads them: near is
-    /// the silhouette toward the other cylinder's axis across the view. None when the axes are one
-    /// line across it; the add says why when the two make no distance otherwise.
+    /// the silhouette toward the other cylinder's axis across the view, named on one axis as
+    /// [`measure::toward_axis`] names it. The add says why when the two make no distance.
     pub fn sides(&self, other: &Outline) -> Option<[SilhouetteSide; 2]> {
-        let across = self.seen.way;
-        let gap = solidcraft_kernel::direction_cosine((other.seen.cylinder.origin - self.seen.cylinder.origin).into(), across.into())?;
-        let toward = if gap > 0.0 {
-            across
-        } else if gap < 0.0 {
-            -across
-        } else {
-            return None;
-        };
+        let toward = measure::toward_axis(self.seen.way, self.seen.cylinder.origin, other.seen.cylinder.origin);
         let side = |way: Vec3, toward: Vec3| match solidcraft_kernel::direction_cosine(way.into(), toward.into()) {
             Some(cos) if cos > 0.0 => Some(SilhouetteSide::Near),
             Some(_) => Some(SilhouetteSide::Far),
@@ -2055,6 +2047,30 @@ pub struct PickedOutline {
     /// design ([`solidcraft_doc::Document::face_round_ends`]): a whole cylinder's rims or a rounded
     /// corner's end arcs, between whose centres the outline's length runs. None unless it has two.
     pub ends: Option<[usize; 2]>,
+}
+
+/// Which ends of edge `edge` (its index among body `body`'s edges, placed through `path`) a linear
+/// dimension on view `view` can measure from, in the order to try them: 0 its start, 1 its end. A
+/// detail view measures only from points inside its region (#37054), so an end outside is left out
+/// when the other is inside. Both for any other view, and for one that draws the model in another
+/// state (exploded, posed, another configuration), where the edge can lie elsewhere.
+pub fn ends_to_measure(s: &Session, view: u64, body: &str, edge: usize, path: &[u64]) -> Vec<usize> {
+    let inside = || {
+        let d = s.drawing(ADD).ok()?;
+        let resolved = d.resolve_view(view).ok()?;
+        let region = resolved.detail.as_ref()?;
+        let mut sessions = crate::drawing_view::ViewSessions::new(s);
+        if !std::ptr::eq(sessions.of_view(d, view), s) {
+            return None;
+        }
+        let ends = s.doc.edge_ends(&s.model, &EdgePick::Index { body: body.to_owned(), index: edge }, path).ok()?;
+        Some(ends.map(|p| region.contains(resolved.basis.to_local(p))))
+    };
+    match inside() {
+        Some([true, false]) => vec![0],
+        Some([false, true]) => vec![1],
+        _ => vec![0, 1],
+    }
 }
 
 /// The outline of face `face` (its index among body `body`'s faces, placed through `path`) that view

@@ -26,7 +26,7 @@ const HELP: &str = concat!(
     "The kernel builds the swept volume exactly or refuses what it cannot sweep yet by name. \
 tool: body (the body carried; it stays as it is); motion?: path|slide|turn|screw (default path); \
 path: path_sketch: sketch; path: [curve ids in order] (the tool's points follow the path from where the tool is, without turning: a ball, \
-or a solid of revolution upright along a path in a plane square to its axis; a path that bends tighter than the tool or comes back \
+or a solid of revolution upright along a path in a plane square to its axis; along a path of one line, any body a slide takes; a path that bends tighter than the tool or comes back \
 within its size of itself is refused); slide: direction: [x,y,z]; distance: expr; turn: origin?: [x,y,z] (a point on the axis, \
 default the origin); axis?: [x,y,z] (default Z); angle: expr (right-handed about the axis, less than a whole turn); screw: as turn, \
 angle any number of turns, and pitch: expr (the rise along the axis per whole turn); a negative angle turns the other way; \
@@ -89,7 +89,7 @@ fn solid_sweep_body(s: &mut Session, p: &Value) -> Result<Value> {
             origin = point_param(s, p, "origin", cmd)?.unwrap_or(origin);
             let a = optional_expr(p, "angle", cmd)?.ok_or_else(|| bad(cmd, "a turn or a screw needs `angle`"))?;
             check_expr(s, &a, Kind::Angle, cmd, "angle")?;
-            let now = s.doc.eval(&a, Kind::Angle).map_err(|e| bad(cmd, format!("angle: {e}")))?;
+            let now = crate::cmd::features::typed_value(&s.doc, &a, Kind::Angle).map_err(|e| bad(cmd, format!("angle: {e}")))?;
             let whole = std::f64::consts::TAU;
             if motion == SolidSweepMotion::Turn && !(now.abs() < whole) {
                 return Err(bad(cmd, "a turn must be less than a whole turn; a screw takes more"));
