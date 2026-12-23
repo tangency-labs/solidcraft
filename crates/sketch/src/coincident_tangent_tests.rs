@@ -334,3 +334,38 @@ fn an_arc_tangent_at_an_end_held_on_a_fixed_circle_is_exact() {
     assert_eq!(rep.dof, 1, "{rep:?}");
     assert!(rep.redundant.is_empty(), "{rep:?}");
 }
+
+#[test]
+fn a_gap_far_from_the_origin_is_not_a_touch_point() {
+    // The line is y = 0 around x = 1e8. A start 1e-5 above it is not on it; one at y = 0 is.
+    for (y, held) in [(1e-5, false), (0.0, true)] {
+        let mut sk = Sketch::new();
+        let line = sk.add_line(v(1e8 - 10.0, 0.0), v(1e8 + 10.0, 0.0), None, None, None).unwrap();
+        sk.curves[line].fixed = true;
+        let start = sk.add_point(v(1e8, y), None).unwrap();
+        sk.add_constraint(ConstraintKind::Fix { p: start }, None).unwrap();
+        let arc = sk.add_arc(v(1e8, 1.0), v(1e8, y), v(1e8 + 1.0, 1.0), [None, Some(start), None], None).unwrap();
+        let on_curve = crate::solver::points_on_curves(&sk);
+        let k = ConstraintKind::Tangent { a: arc, b: line };
+        assert_eq!(crate::solver::touch_point(&sk, &k, &on_curve, &mut None), held.then_some(start), "y = {y}");
+    }
+}
+
+#[test]
+fn a_driven_point_on_curve_is_not_a_touch_point() {
+    // The fixed circle of radius 1 at (0, 10) is 9 clear of the fixed line y = 0. A driven
+    // point-on-curve holds nothing, so the fixed point (0, 0) is not on the circle.
+    let mut sk = Sketch::new();
+    let circle = sk.add_circle(v(0.0, 10.0), 1.0, None, None).unwrap();
+    let line = sk.add_line(v(-10.0, 0.0), v(10.0, 0.0), None, None, None).unwrap();
+    for c in [circle, line] {
+        sk.curves[c].fixed = true;
+    }
+    let p = sk.add_point(v(0.0, 0.0), None).unwrap();
+    sk.add_constraint(ConstraintKind::Fix { p }, None).unwrap();
+    sk.add_constraint(ConstraintKind::PointOnCurve { p, c: circle }, None).unwrap();
+    sk.constraints.last_mut().unwrap().driven = true;
+    sk.add_constraint(ConstraintKind::Tangent { a: line, b: circle }, None).unwrap();
+    let rep = solve(&mut sk);
+    assert!(!rep.ok(), "{rep:?}");
+}

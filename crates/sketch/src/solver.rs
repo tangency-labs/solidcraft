@@ -1386,11 +1386,13 @@ fn block_residuals(s: &State, b: &Block, out: &mut Vec<f64>) {
     }
 }
 
-/// Every (point, curve) pair of a point-on-curve constraint, sorted (for [`touch_point`]).
+/// Every (point, curve) pair of a point-on-curve constraint, sorted (for [`touch_point`]). A
+/// driven one holds nothing, so it is left out.
 pub(crate) fn points_on_curves(sk: &Sketch) -> Vec<(usize, usize)> {
     let mut on: Vec<(usize, usize)> = sk
         .constraints
         .iter()
+        .filter(|c| !c.driven)
         .filter_map(|c| match c.kind {
             ConstraintKind::PointOnCurve { p, c } => Some((p, c)),
             _ => None,
@@ -1497,16 +1499,16 @@ pub(crate) fn touch_point(sk: &Sketch, k: &ConstraintKind, on_curve: &[(usize, u
 /// touch there. Without this the distance form is left, and the touch point is its double root
 /// (see [`contact_through_coincident`]). Lines, circles and arcs only.
 fn contact_on_fixed_curve(sk: &Sketch, a: usize, ends: &[usize], b: usize, index: &TouchIndex) -> Option<usize> {
-    let plain = |c: usize| {
-        matches!(sk.curves.get(c).map(|c| &c.kind), Some(CurveKind::Line { .. } | CurveKind::Circle { .. } | CurveKind::Arc { .. }))
-    };
+    let plain =
+        |c: usize| matches!(sk.curves.get(c).map(|c| &c.kind), Some(CurveKind::Line { .. } | CurveKind::Circle { .. } | CurveKind::Arc { .. }));
     if !plain(a) || !plain(b) {
         return None;
     }
     let held = |p: usize| index.held_at(p);
     // What is left of rounding between a held point and a fixed curve it was placed on: a data
-    // test on constants, not a search for a point that is merely near.
-    let on = |gap: f64, at: Vec2| gap.abs() <= 1e-12 * (1.0 + at.x.abs().max(at.y.abs()));
+    // test on constants, not a search for a point that is merely near. Never more than the
+    // solver's own tolerance, however far from the origin.
+    let on = |gap: f64, at: Vec2| gap.abs() <= TOL.min(1e-12 * (1.0 + at.x.abs().max(at.y.abs())));
     let curve = sk.curves.get(b)?;
     let lies: Box<dyn Fn(Vec2) -> bool> = match curve.kind {
         CurveKind::Line { a: p, b: q } => {
@@ -4771,6 +4773,10 @@ fn turn(before: &ArcSense, after: &ArcSense) -> Turn {
             Some((l, is != Some(was)))
         })
         .collect();
+    // With no line's sense to go by, nothing shows that the corner mirrored.
+    if lines.is_empty() {
+        return Turn::Kept;
+    }
     let (all, any) = (lines.iter().all(|(_, f)| *f), lines.iter().any(|(_, f)| *f));
     match (jump, any, all) {
         (false, false, _) if flip => Turn::Swap,
@@ -6220,6 +6226,16 @@ mod lift_unit_tests {
 #[cfg(test)]
 mod touch_index_tests {
     use super::*;
+
+    /// An arc whose touch point ends no line has no sense to lose: a sweep that jumps by more
+    /// than half a turn (or by exactly half) is no mirrored corner.
+    #[test]
+    fn an_arc_with_no_line_sense_is_not_swapped() {
+        let arc = |sweep: f64| ArcSense { arc: 0, sweep, lines: vec![(1, 2, 0, None)] };
+        for (before, after) in [(5.8, 1.6), (4.0, 4.0 - std::f64::consts::PI)] {
+            assert!(matches!(turn(&arc(before), &arc(after)), Turn::Kept), "{before} -> {after}");
+        }
+    }
 
     /// Exact pre-optimization `touch_point` + `contact_through_coincident` reference logic.
     fn touch_point_reference(sk: &Sketch, k: &ConstraintKind, on_curve: &[(usize, usize)]) -> Option<usize> {
