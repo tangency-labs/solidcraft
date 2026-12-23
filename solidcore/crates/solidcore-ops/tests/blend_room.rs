@@ -2581,13 +2581,12 @@ fn a_strip_with_something_beside_it_is_not_cut_through_that() {
 /// Both edges of an uneven corner cut (`x` along one side of a 20 cube's corner, `y` along the
 /// other) rounded wider than the cut (#36478). The ball rolls off the cut onto the faces beyond,
 /// so the round is the whole corner's, `(1 - pi/4) r^2` a length, whichever side is the longer;
-/// the executives rounded one of the edges and left the other. With a boss on the cut the part
-/// stays one piece, its boss on it.
+/// the executives rounded one of the edges and left the other. With a boss on the cut they still
+/// did so, saying nothing, where the ball rolls under the boss: that is refused, the part as it was.
 #[test]
 #[allow(clippy::disallowed_methods)] // places a test part, not ops geometry
-fn both_edges_of_an_uneven_strip_are_rounded_and_a_boss_on_it_stays_on() {
+fn both_edges_of_an_uneven_strip_are_rounded_and_with_a_boss_on_it_refused() {
     all_fixes();
-    let mut with_boss = 0;
     for (x, y, r) in [
         (1.0_f64, 3.0_f64, 5.0),
         (3.0, 1.0, 5.0),
@@ -2626,19 +2625,9 @@ fn both_edges_of_an_uneven_strip_are_rounded_and_a_boss_on_it_stays_on() {
         let boss = make_cylinder([0.0; 3], 0.3 * n, 4.0).unwrap();
         let b = with_tool(part(), placed(boss, base, out), BooleanOp::Union);
         let before = b.volume(1e-12).unwrap();
-        if round(&b).is_ok() {
-            with_boss += 1;
-            let (record, _) = b.to_record().unwrap();
-            assert_eq!(
-                record.shells.len(),
-                1,
-                "{x} x {y}, {r}: the boss came loose"
-            );
-        } else {
-            assert_eq!(b.volume(1e-12).unwrap(), before, "{x} x {y}, {r}");
-        }
+        assert!(round(&b).is_err(), "{x} x {y}, {r}: a boss on the cut");
+        assert_eq!(b.volume(1e-12).unwrap(), before, "{x} x {y}, {r}");
     }
-    assert!(with_boss >= 4, "{with_boss} parts with a boss rounded");
 }
 
 /// What the two chamfers of 3 of [`strip_part`]'s strip take, each a bar past the part all round:
@@ -4022,5 +4011,212 @@ fn every_upright_of_a_prism_is_rounded_so_wide_that_the_rounds_meet() {
             "{n} sides, {r}: {got} vs {want}"
         );
         assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    }
+}
+
+/// What is left of the convex polygon `ring` (counter-clockwise) with its corner at `v` blended:
+/// clipped by the chamfer's line, or by the round's tangents, so many that the polygon they leave
+/// is the arc to a few millionths of its area.
+fn corner_blended(ring: &[[f64; 2]], v: usize, size: f64, chamfer: bool) -> Vec<[f64; 2]> {
+    let n = ring.len();
+    let (p, at, q) = (ring[(v + n - 1) % n], ring[v], ring[(v + 1) % n]);
+    let unit = |a: [f64; 2], b: [f64; 2]| {
+        let d = [b[0] - a[0], b[1] - a[1]];
+        let l = det::sqrt(d[0] * d[0] + d[1] * d[1]);
+        [d[0] / l, d[1] / l]
+    };
+    let (back, on) = (unit(at, p), unit(at, q));
+    if chamfer {
+        let (a, b) = (
+            [at[0] + back[0] * size, at[1] + back[1] * size],
+            [at[0] + on[0] * size, at[1] + on[1] * size],
+        );
+        let left = |c: [f64; 2]| (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+        return kept(ring, left);
+    }
+    // the outward normals of the two sides, and the ball's centre `size` inside both
+    let (m, k) = ([-back[1], back[0]], [on[1], -on[0]]);
+    let det = m[0] * k[1] - m[1] * k[0];
+    let centre = [
+        at[0] - size * (k[1] - m[1]) / det,
+        at[1] - size * (m[0] - k[0]) / det,
+    ];
+    let tangents = 2000_u32;
+    (0..=tangents).fold(ring.to_vec(), |left, i| {
+        let t = f64::from(i) / f64::from(tangents);
+        let d = [m[0] + (k[0] - m[0]) * t, m[1] + (k[1] - m[1]) * t];
+        let l = det::sqrt(d[0] * d[0] + d[1] * d[1]);
+        kept(&left, |c| {
+            size - ((c[0] - centre[0]) * d[0] + (c[1] - centre[1]) * d[1]) / l
+        })
+    })
+}
+
+/// The part of the polygon `ring` inside the convex polygon `other`, both counter-clockwise.
+fn within_ring(ring: &[[f64; 2]], other: &[[f64; 2]]) -> Vec<[f64; 2]> {
+    let next = other.iter().cycle().skip(1);
+    other.iter().zip(next).fold(ring.to_vec(), |left, (a, b)| {
+        kept(&left, |c| {
+            (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+        })
+    })
+}
+
+/// The area of the polygon `ring`.
+fn area_of(ring: &[[f64; 2]]) -> f64 {
+    let next = ring.iter().cycle().skip(1);
+    let twice: f64 = ring
+        .iter()
+        .zip(next)
+        .map(|(a, b)| a[0] * b[1] - a[1] * b[0])
+        .sum();
+    twice / 2.0
+}
+
+/// Two narrow strips side by side, all three of their edges blended, and a notch that takes the
+/// first edge away over part of its length, both of its pieces picked (tangency-labs/solidcraft#36478,
+/// found in review). A piece's blend runs on under the notch, mostly through what the middle edge's
+/// and the third edge's blends take there. It ends with the piece, as a plain notched edge's does:
+/// the three over the height clear of the notch, the other two beside it.
+#[test]
+fn strips_side_by_side_are_blended_past_a_notch_in_an_outer_edge() {
+    all_fixes();
+    // the strips' three edges, the notch in x, how deep it is in y and its height, the blend
+    #[allow(clippy::type_complexity)] // a table of cases
+    let cases: [([[f64; 2]; 3], [f64; 2], f64, [f64; 2], f64, bool); 3] = [
+        (
+            [
+                [1.0, 0.0],
+                [0.5031559439664747, 0.39769179354354006],
+                [0.0, 1.313],
+            ],
+            [0.637, 5.339],
+            0.536,
+            [11.13, 15.06],
+            0.812,
+            true,
+        ),
+        (
+            [
+                [3.0, 0.0],
+                [0.922476580205172, 1.2422500076175615],
+                [0.0, 3.0],
+            ],
+            [2.07, 5.616],
+            1.115,
+            [7.63, 9.24],
+            7.337,
+            false,
+        ),
+        (
+            [
+                [2.0, 0.0],
+                [0.5361866949283259, 0.7116451649656779],
+                [0.0, 2.539],
+            ],
+            [1.29, 6.149],
+            1.123,
+            [7.85, 9.45],
+            5.692,
+            false,
+        ),
+    ];
+    for ([p, q, r], across, deep, tall, size, chamfer) in cases {
+        let ring = [p, [20.0, 0.0], [20.0, 20.0], [0.0, 20.0], r, q];
+        let part = prism(&ring.map(|c| (c[0], c[1])), 20.0);
+        let notch = [across[1] - across[0], deep + 1.0, tall[1] - tall[0]];
+        let notch = make_box([across[0], -1.0, tall[0]], notch).unwrap();
+        let part = with_tool(part, notch, BooleanOp::Subtract);
+        let picks = [
+            [r[0], r[1], 10.0],
+            [p[0], p[1], (tall[1] + 20.0) / 2.0],
+            [p[0], p[1], tall[0] / 2.0],
+            [q[0], q[1], 10.0],
+        ];
+        // each blend is that of its own corner of the ring, whatever the others leave
+        let both =
+            |c: &[[f64; 2]], v: usize| within_ring(c, &corner_blended(&ring, v, size, chamfer));
+        let beside = both(&both(&ring, 5), 4);
+        let clear = both(&beside, 0);
+        let [from, to] = across;
+        let mouth = [[from, -1.0], [to, -1.0], [to, deep], [from, deep]];
+        let notched = within_ring(&beside, &mouth);
+        let high = tall[1] - tall[0];
+        let want = (20.0 - high) * area_of(&clear) + high * (area_of(&beside) - area_of(&notched));
+        let kind = if chamfer {
+            Blend::Chamfer
+        } else {
+            Blend::Round
+        };
+        for turned in 0..picks.len() {
+            let b = part.copy().unwrap();
+            let mut edges: Vec<usize> = picks.iter().map(|&at| edge_at(&b, at)).collect();
+            edges.rotate_left(turned);
+            blend(&b, kind, &edges, &[size; 4], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("{size}, from {turned}: {e:?}"));
+            assert!(b.check(CheckLevel::All).unwrap().is_valid());
+            let got = b.volume(1e-12).unwrap();
+            assert!(
+                (got - want).abs() < 5e-5,
+                "{size}, from {turned}: {got} vs {want}"
+            );
+        }
+    }
+}
+
+/// A strip's two edges rounded with a pocket in the floor of one of the faces beyond it, under the
+/// round's contact line (tangency-labs/solidcraft#36478, found in review): the ball has no face to
+/// roll on there. The round of one edge alone was built and the other left sharp; it is refused,
+/// the part as it was.
+#[test]
+fn a_strip_with_a_pocket_under_its_round_s_contact_is_refused_not_left_sharp() {
+    all_fixes();
+    let block = [
+        (1.0, 0.0),
+        (20.0, 0.0),
+        (20.0, 20.0),
+        (0.0, 20.0),
+        (0.0, 1.168),
+    ];
+    let pocket = make_box([3.188, -1.0, 4.86], [3.188, 3.168, 3.47]).unwrap();
+    let b = with_tool(prism(&block, 20.0), pocket, BooleanOp::Subtract);
+    let before = b.volume(1e-12).unwrap();
+    let mut edges = [
+        edge_at(&b, [1.0, 0.0, 10.0]),
+        edge_at(&b, [0.0, 1.168, 10.0]),
+    ];
+    for _ in 0..2 {
+        let made = blend(&b, Blend::Round, &edges, &[3.507; 2], &[], Corners::Filled);
+        assert!(made.is_err(), "{made:?}");
+        assert!(b.check(CheckLevel::All).unwrap().is_valid());
+        assert_eq!(b.volume(1e-12).unwrap(), before);
+        edges.reverse();
+    }
+}
+
+/// Three uprights in a row chamfered, the bands of the first two together wider than the face
+/// between them and the third's reaching the second's across the next (tangency-labs/solidcraft#36478, found
+/// in review): each takes its own corner off the part as it was.
+#[test]
+fn three_uprights_in_a_row_are_chamfered_wider_than_the_faces_between_them() {
+    all_fixes();
+    let ring = [
+        [0.0, 0.0],
+        [15.0, 0.0],
+        [16.0, 4.0],
+        [16.0, 9.0],
+        [0.0, 9.0],
+    ];
+    for d in [2.6, 3.0, 4.0] {
+        let b = prism(&ring.map(|c| (c[0], c[1])), 20.0);
+        let edges = [1, 2, 3].map(|i| edge_at(&b, [ring[i][0], ring[i][1], 10.0]));
+        blend(&b, Blend::Chamfer, &edges, &[d; 3], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("{d}: {e:?}"));
+        assert!(b.check(CheckLevel::All).unwrap().is_valid());
+        let left = [1, 2, 3].iter().fold(ring.to_vec(), |c, &v| {
+            within_ring(&c, &corner_blended(&ring, v, d, true))
+        });
+        let (got, want) = (b.volume(1e-12).unwrap(), 20.0 * area_of(&left));
+        assert!((got - want).abs() < 1e-9 * want, "{d}: {got} vs {want}");
     }
 }

@@ -732,7 +732,13 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   the refusal, as does one they cut back for a round, and for a chamfer that does not run on past
   the crease until it leaves the part (`volume_less_bars`). Chamfers refused so are cut together
   from the part as it was where each one's prism between the flat faces its edge ends on is known
-  in the same way (`blend::run_out::plan_past_swallowed_strips`, `bar_between_ends`).
+  in the same way (`blend::run_out::plan_past_swallowed_strips`, `bar_between_ends`). What is left
+  (strips side by side, a strip a notch splits) is cut together too, each blend no further than
+  the flat faces its own pick ends on (`plan_past_overlapping_strips`, `RunOut::pick_span`), as a
+  plain notched edge's blend ends at the notch.
+  The executives come after these and can still build one of a strip's two rounds and drop the
+  other pick, as with a boss on the strip or a pocket under the ball's contact. That is refused
+  where the dropped edge's round would take more or one ball fits both (`leaves_sharp`).
   Tests: `blend_room.rs` `both_edges_of_a_strip_blended_wider_than_it_swallow_it`,
   `an_uneven_strip_is_rounded_as_the_corner_beyond_at_every_radius_past_it`,
   `a_strip_s_edges_rounded_at_two_radii_each_get_their_own_round`,
@@ -742,6 +748,10 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   `a_closed_void_a_strip_s_blends_reach_is_opened`,
   `a_strip_with_something_beside_it_is_not_cut_through_that`,
   `a_strip_with_something_on_it_is_still_refused`,
+  `both_edges_of_an_uneven_strip_are_rounded_and_with_a_boss_on_it_refused`,
+  `a_strip_with_a_pocket_under_its_round_s_contact_is_refused_not_left_sharp`,
+  `strips_side_by_side_are_blended_past_a_notch_in_an_outer_edge`,
+  `three_uprights_in_a_row_are_chamfered_wider_than_the_faces_between_them`,
   `a_strip_s_edges_that_do_not_face_each_other_are_blended_each_to_its_own_ends`.
   A convex round refused where its bands swallow a small face bounded by picked edges (every
   vertex of the face ends a picked edge of it, two or more of its edges are picked, and its other

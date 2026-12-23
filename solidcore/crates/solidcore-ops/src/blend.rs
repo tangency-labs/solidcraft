@@ -2761,6 +2761,13 @@ fn overflow_first(
             }
         }
     }
+    if dropped.contains(&true)
+        && solidcore::blend::run_out::leaves_sharp(k, b, edges, sizes, dropped)?
+    {
+        return Ok(Err(Error::Unsupported(
+            "one edge of a narrow strip would be left sharp beside the round of the other",
+        )));
+    }
     if !rest_edges.is_empty() {
         // the second pass meets the first rounds as one blend: it is handed their faces
         let second = together(
@@ -8411,8 +8418,28 @@ fn blend_running_out(
             return Ok(None);
         }
         if which == RunOutPlan::PastOverlappingStrips {
+            let mut within = true;
             for piece in &pieces {
-                if !p.within_picks(&corners_of(piece)?) {
+                within &= p.within_picks(&corners_of(piece)?);
+            }
+            if !within {
+                // where the edge goes on past a notch, what it takes reaches under the notch
+                // through material the strip's other blends take there: this one ends with its
+                // edge, whatever they took of the part before it
+                let Some(span) = p.pick_span() else {
+                    return Ok(None);
+                };
+                [prism.from, prism.to] = span;
+                let short = crate::boolean::boolean(
+                    snapshot.copy()?,
+                    prism.body(p)?,
+                    crate::BooleanOp::Intersect,
+                )?;
+                let Some(short) = short else {
+                    return Ok(None);
+                };
+                pieces = blend_pieces(&short, p)?;
+                if pieces.is_empty() {
                     return Ok(None);
                 }
             }
@@ -8520,8 +8547,8 @@ fn blend_running_out(
 /// round whose edge they cut back is not built so, its corner with them being the executives'; a
 /// chamfer is where it runs on to leave the part ([`volume_less_bars`]). Chamfers that cannot be
 /// built so are cut together from the part as it was ([`RunOutPlan::PastSwallowedStrips`]). What is
-/// left, strips side by side round a prism or split by a notch, is cut together too where no
-/// piece reaches past the faces its picks end on ([`RunOutPlan::PastOverlappingStrips`]). `None`,
+/// left, strips side by side round a prism or split by a notch, is cut together too, no piece
+/// reaching past the faces its picks end on ([`RunOutPlan::PastOverlappingStrips`]). `None`,
 /// `body` and the kernel error noted so far as they were, where there is no such strip or a step
 /// is refused.
 ///

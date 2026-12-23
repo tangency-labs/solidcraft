@@ -287,6 +287,24 @@ impl RunOut {
             })
     }
 
+    /// Where this run-out's one pick starts and ends along the prism, if both the flat faces it
+    /// ends on are square to it. `None` for a round that carries two picks, or where the faces are
+    /// not known or slant.
+    #[must_use]
+    pub fn pick_span(&self) -> Option<[f64; 2]> {
+        let [Some(ends), None] = self.pick_ends else {
+            return None;
+        };
+        let along = self.x.cross(self.y);
+        let square = |n: Vec3| (n.dot(along).abs() - 1.0).abs() <= ONE_PRISM_ANGLE;
+        if !ends.iter().all(|&(_, n)| square(n)) {
+            return None;
+        }
+        let [a, z] = ends.map(|(e, _)| (e - self.origin).dot(along));
+        let (from, to) = (a.min(z).max(self.from), a.max(z).min(self.to));
+        (to - from > self.tolerance).then_some([from, to])
+    }
+
     /// The faces of the edge that hold the band ([`RunOut::bands`]), as planes.
     #[must_use]
     pub fn band_faces(&self) -> Vec<BandFace> {
@@ -832,6 +850,87 @@ pub fn swallowed_strips(
         }
     }
     Ok(pairs)
+}
+
+/// Whether one of `edges` that a round built without it (`dropped`) is left sharp: it is one of
+/// the two long edges of a narrow flat strip ([`swallowed_strips`]), and its own round would
+/// take off material the round of the other leaves, or one ball rounds both ([`rolls_off_one`]).
+/// An edge the other's round takes with all that its own would is gone; otherwise the other's
+/// round ends in a crease where the edge was (tangency-labs/solidcraft#36478).
+///
+/// # Errors
+/// The kernel's errors from the wedges and the bounding box.
+pub fn leaves_sharp(
+    k: &Kernel,
+    b: &mut Brep,
+    edges: &[EdgeId],
+    each: &[f64],
+    dropped: &[bool],
+) -> Result<bool> {
+    let kind = RunOutKind::Round;
+    let gone = |i: usize| dropped.get(i) == Some(&true);
+    let pairs = swallowed_strips(k, b, edges, kind, each)?;
+    if !pairs.iter().any(|&[i, j]| gone(i) != gone(j)) {
+        return Ok(false);
+    }
+    if rolls_off_one(k, b, edges, each)? {
+        return Ok(true);
+    }
+    let Some((wedges, tolerance)) = convex_bands(k, b, edges, kind, each)? else {
+        return Ok(false);
+    };
+    let band = |i: usize| wedges.iter().find(|(at, ..)| *at == i);
+    for [i, j] in pairs {
+        if gone(i) == gone(j) {
+            continue;
+        }
+        let (lost, kept) = if gone(i) { (i, j) } else { (j, i) };
+        let (Some((_, a, ta)), Some((_, c, tc))) = (band(lost), band(kept)) else {
+            continue;
+        };
+        let (Some(&ra), Some(&rc)) = (each.get(lost), each.get(kept)) else {
+            continue;
+        };
+        if !round_holds([c, a], [*tc, *ta], [rc, ra], tolerance) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether the round of radius `rc` of the convex edge `c`, its contact lines `tc` from the edge,
+/// takes off all that the round (`ra`, `ta`) of the edge `a` beside it on a strip would. That is so
+/// where nothing of `a`'s arc is in `c`'s ball: neither its contact line on the face beyond the
+/// strip nor, where that lies on the arc, its point nearest the ball's centre.
+fn round_holds(
+    [c, a]: [&StraightWedge; 2],
+    [tc, ta]: [f64; 2],
+    [rc, ra]: [f64; 2],
+    tolerance: f64,
+) -> bool {
+    let across = |v: Vec3| v - c.along * v.dot(c.along);
+    let centre = |w: &StraightWedge, t: f64, r: f64| {
+        let ([into, _], [normal, _]) = (w.into, w.normals);
+        w.start + into * t - normal * r
+    };
+    let before_contacts = |w: &StraightWedge, t: f64, p: Point3| {
+        let mut into = w.into.iter();
+        into.all(|&i| (p - w.start).dot(i) <= t + tolerance)
+    };
+    let (ball, own) = (centre(c, tc, rc), centre(a, ta, ra));
+    let taken =
+        |p: Point3| across(p - ball).length() >= rc - tolerance && before_contacts(c, tc, p);
+    let Some(beyond) = a.faces.iter().position(|f| !c.faces.contains(f)) else {
+        return false;
+    };
+    let Some(&into) = a.into.get(beyond) else {
+        return false;
+    };
+    let nearest = across(ball - own)
+        .length_and_unit()
+        .map(|(_, to)| own + to * ra)
+        .filter(|&p| before_contacts(a, ta, p));
+    taken(a.start + into * ta) && nearest.is_none_or(taken)
 }
 
 /// Whether a band of `edges` overlaps, on a face they share, the band of a parallel edge it is
