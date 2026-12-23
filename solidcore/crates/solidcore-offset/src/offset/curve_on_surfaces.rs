@@ -1641,6 +1641,40 @@ mod tests {
             assert!(!curve_on_surfaces(&k, &c, ivl, [&cyl, &cyl], 1.0).expect("check"));
         }
 
+        /// A cone of slope `T = 1e6` over heights `[0, 1]`, its frame's `X` and `Y` 1.0001 long:
+        /// every point of it is at least `1.0001 (1e6 + 1) = 1000101` from the axis. A line of
+        /// length 0.2 at height -1, 1 to 1.005 from the axis, is within 0.005 of the cone
+        /// continued there and at least 1000099 from the cone itself, so it is not proved within
+        /// 1000050. An allowance for the clamped height that took `X` and `Y` as unit long
+        /// gave 1000001 and proved it.
+        #[test]
+        fn a_line_below_a_stretched_cone_counts_the_stretch() {
+            let k = Kernel::default();
+            let r0 = 1e6 + 1.0;
+            let mut c = Cone::new_bounded(
+                Point3::ZERO,
+                X,
+                Y,
+                r0,
+                r0 + 1e6,
+                0.0,
+                360.0,
+                1.0,
+                false,
+                false,
+                false,
+            );
+            c.rev.position = Axis2Placement::from_stored(
+                Point3::ZERO,
+                Vec3::new(1.0001, 0.0, 0.0),
+                Vec3::new(0.0, 1.0001, 0.0),
+            );
+            let cone = Surface::from(c);
+            let (l, ivl) = line(Point3::new(1.0, -0.1, -1.0), Point3::new(1.0, 0.1, -1.0));
+            assert!(!curve_on_surfaces(&k, &l, ivl, [&cone, &cone], 1_000_050.0).expect("check"));
+            assert!(curve_on_surfaces(&k, &l, ivl, [&cone, &cone], 1_000_300.0).expect("check"));
+        }
+
         /// The circle at height 4 of a cone of semi-angle 30 degrees has radius
         /// `2 + 4 tan 30`.
         #[test]

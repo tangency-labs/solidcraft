@@ -38,8 +38,8 @@
 //! parameters to its domain, so a foot past the domain is not a surface point: the point
 //! at the clamped parameters is, at most `du su |X| + dv sv |Y|` from it on a plane (`du`,
 //! `dv` how far the box's coordinates reach past the domain, `su`, `sv` the scales) and
-//! `dv (|Z| + |T|)` on a cone (its height past the domain; the angular domain must be a
-//! whole turn, else nothing is proved).
+//! `dv (|Z| + |T| (1 + r))` on a cone (its height past the domain, `r` its frame's residual,
+//! below: the angular domain must be a whole turn, else nothing is proved).
 //!
 //! **Cone frames** (the slack). The cone is taken about its stored `Z` (its height
 //! `v = (x - O) . Z / |Z|^2`), its circles of radius `R(v)` across it. The placement's
@@ -60,6 +60,8 @@
 //!   `c_p(u) = lambda w`, `lambda > 0`. Then `|lambda^2 - 1| <= 2 r + 4 r^2 / (1 - r)` and
 //!   `|lambda - 1| <= |lambda^2 - 1|`, so `|c(u) - w| <= |c . Zh| + |lambda - 1| <=
 //!   (2 / sqrt(1 - r) + 2 + 4 r / (1 - r)) r < 5 r` for `r <= 1e-3`.
+//! - A height clamped `dv` away moves `P(u)` by `dv (Z + T c(u))`, and `|c| <= sqrt(1 + 2 r)
+//!   <= 1 + r`: at most `dv (|Z| + |T| (1 + r))`.
 //! - So `x` is within `|F(x)| + 5 r |R(v)|` of the surface, and `8 r (|R| + |v| + |x -
 //!   O|)` (with `|R|` enclosed over the box) is at least `5 r |R(v)|`.
 //!
@@ -294,10 +296,10 @@ impl Analytic {
                     Some(h) => past(v, *h)?,
                     None => 0.0,
                 };
-                // a clamped height moves the point `dv (|Z| + |T|)` at most; the frame's
+                // a clamped height moves the point `dv (|Z| + |T| (1 + r))` at most; the frame's
                 // residual `r` puts the surface within `5 r |R|` of the ideal cone's
                 // point, bounded above by `8 r (|R| + |v| + |x - O|)` (module docs)
-                let zt = round_up(zz.sqrt().hi + t.mag());
+                let zt = round_up(zz.sqrt().hi + round_up(t.mag() * round_up(1.0 + frame)));
                 let r = (*r0 + *t * v).mag();
                 let size = round_up(round_up(r + v.mag()) + norm_up(q));
                 round_up(round_up(dv * zt) + round_up(8.0 * frame * size))
