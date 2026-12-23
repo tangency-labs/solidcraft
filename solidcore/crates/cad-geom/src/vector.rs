@@ -15,8 +15,11 @@ pub enum EdgeCarrier {
     Line([[f64; 3]; 2]),
     /// A circle: its centre, another point on its axis and its radius.
     Circle {
+        /// Its centre.
         centre: [f64; 3],
+        /// Another point on its axis.
         on_axis: [f64; 3],
+        /// Its radius.
         radius: f64,
     },
 }
