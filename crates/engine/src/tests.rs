@@ -2262,6 +2262,7 @@ mod barrel_join;
 mod bent_rod_saved;
 mod blend_fit;
 mod blend_surface_seam_saved;
+mod boss_on_cut_corner_saved;
 mod chamfer_open_rim_saved;
 mod chamfer_slanted_rim_width_saved;
 mod chamfer_two_distance_saved;
