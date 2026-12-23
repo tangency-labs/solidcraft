@@ -4391,7 +4391,8 @@ impl OffsetExecutive {
         // (`eliminate_closed_bands`)
         if self.is_collapsed_face(id)
             && (self.operation() == OffsetOperation::LocalOperation
-                || self.eliminated_bands.iter().any(|&(f, _)| f == id))
+                || self.eliminated_bands.iter().any(|&(f, _)| f == id)
+                || self.eliminated_strips.contains_key(&id))
         {
             return Ok(());
         }
@@ -5629,6 +5630,25 @@ pub fn shell_brep_simple_reporting(
     if options.offset.distance >= 0.0 {
         return Err(refused);
     }
+    // (not upstream, solidcraft#34749) a strip whose inset closes along a part of its length is
+    // split there (`closing_strips`), and the shell tried again; where that is refused too, the
+    // first refusal stands
+    if options.offset.extend_convex_edges {
+        let tan_tol = tangency_tol_of(kernel, original, options, faces);
+        let wall = -options.offset.distance;
+        let closes = super::closing_strips::any(kernel, original, faces, wall, tan_tol);
+        let retried = closes.and_then(|closes| {
+            let splits = OpenSplits::JoinedStripsSplit;
+            closes
+                .then(|| shell_trying_clearances(kernel, original, options, faces, splits))
+                .transpose()
+        });
+        match retried {
+            Ok(Some(shell)) => return Ok(shell),
+            Err(e) if e.is_cancelled() => return Err(e),
+            Ok(None) | Err(_) => {}
+        }
+    }
     match super::open_splits::any(kernel, original, faces) {
         Ok(false) => return Err(refused),
         Err(e) if e.is_cancelled() => return Err(e),
@@ -5639,6 +5659,19 @@ pub fn shell_brep_simple_reporting(
         Err(e) if !e.is_cancelled() => Err(refused),
         r => r,
     }
+}
+
+/// The tangency tolerance, in degrees, the offset that shells `original` works with
+/// ([`OffsetExecutive::use_creator_tangency_tol`]): what `closing_strips` tells a smooth edge by.
+fn tangency_tol_of(
+    kernel: &Kernel,
+    original: &Brep,
+    options: ShellOptions,
+    faces: &[FaceId],
+) -> f64 {
+    let mut executive = configured_shell_executive(original, options, faces);
+    executive.use_creator_tangency_tol(kernel);
+    executive.tangency_tol_degrees()
 }
 
 /// [`shell_brep_simple_reporting`] with the open faces' pieces as `splits` says: the shell,
@@ -5991,7 +6024,15 @@ fn shell_cutting_necks(
     else {
         return Ok(None);
     };
-    match super::isolated::shell_offset(kernel, &mut source, options, &open, false, notifications) {
+    match super::isolated::shell_offset(
+        kernel,
+        &mut source,
+        options,
+        &open,
+        false,
+        &super::closing_strips::Splits::default(),
+        notifications,
+    ) {
         Ok(made) if brep_is_manifold_solid(&made)? => Ok(Some(made)),
         Err(e) if e.is_cancelled() => Err(e),
         _ => Ok(None),
@@ -6031,19 +6072,30 @@ fn run_shell_offset(
         let (mut source, mut open) = clipped.unwrap_or_else(|| (attributed, faces.to_vec()));
         // (not upstream, solidcraft#33991) an open face that ends before a wall's offset meets
         // its surface, at a split from the next open face on that surface
-        let joined = splits == OpenSplits::Joined
+        let joined = splits != OpenSplits::Apart
             && super::open_splits::join(kernel, &mut source, &mut open, t)?;
         let sharpened = super::cancel::privately(kernel, |kernel| {
             crate::offset::offset_faces::sharpen_inside_rounds(kernel, &mut source, &open, t)
         })?;
         let seams = super::spline_seams::clear_crossed_seams(kernel, &mut source, &open, t)?;
         let triangles = !open.is_empty() && chart_planar_triangles(kernel, &mut source, &open)?;
-        (was_clipped || joined || sharpened || seams || triangles)
-            .then_some((source, open, triangles))
+        // (not upstream, solidcraft#34749) a strip whose inset closes along a part of its length
+        // is split there, and its closed pieces are taken out; with nothing split the shell
+        // would be refused as it was at first, and that refusal is the one shown
+        let strips = if splits == OpenSplits::JoinedStripsSplit {
+            let tan_tol = tangency_tol_of(kernel, &source, options, &open);
+            let nothing = OffsetFailure::LoopGapUncertified { face: None };
+            super::closing_strips::split(kernel, &mut source, &open, t, tan_tol)?
+                .ok_or_else(|| Failure::new(OP_SHELL, nothing).into_error())?
+        } else {
+            super::closing_strips::Splits::default()
+        };
+        (was_clipped || joined || sharpened || seams || triangles || !strips.closed.is_empty())
+            .then_some((source, open, triangles, strips))
     } else {
         None
     };
-    let Some((mut source, open, triangles)) = regularized else {
+    let Some((mut source, open, triangles, strips)) = regularized else {
         let mut executive = configured_shell_executive(original, options, faces);
         // (not upstream) a runaway fit's offset is built to a coarser tolerance, which its
         // result states ([`super::p1::runaway_fit_tolerance`]); any other keeps the body's
@@ -6070,6 +6122,7 @@ fn run_shell_offset(
         options,
         &open,
         triangles,
+        &strips,
         notifications,
     )
 }
@@ -9901,6 +9954,51 @@ mod tests {
             (volume - expected).abs() < 1e-6 * expected,
             "volume {volume}"
         );
+    }
+
+    /// #34749: a shell whose strip is split where its inset closes has the cavity its planes give.
+    /// The block's chamfer widens along `x` (`closing_strips::tests::widening_chamfer`). Inset by
+    /// `t`, the block's other faces bound a box `x0..x1` by `30 - 2 t` square, whose edge
+    /// `y = z = t` the chamfer's inset cuts off from `c` on, where it closes: a section there is a
+    /// triangle with legs `(x - c) / 20`, so `(x1 - c)^3 / 2400` in all. The block itself is
+    /// 36,000 less the chamfer's `(4^3 - 2^3) / 0.3`. With the wide end open, 5 mm (closed up to
+    /// `x = 18.49`); with the narrow end open, 3.6 mm (up to `x = 2.11`).
+    ///
+    /// The split is asked for here; a shell of planes builds without it, to the same volume.
+    #[test]
+    fn a_shell_with_a_strip_split_has_the_volume_of_its_planes() {
+        use super::super::closing_strips::tests::{closes_at, end_face, widening_chamfer};
+        use crate::mass::integrator::properties::brep_volume_default;
+
+        for (t, open_at, x0, x1) in [(5.0, 40.0, 5.0, 40.0), (3.6, 0.0, 0.0, 36.4)] {
+            let mut k = Kernel::default();
+            let b = widening_chamfer(&mut k);
+            let open = [end_face(&b, open_at)];
+            let options = ShellOptions {
+                offset: OffsetOptions {
+                    distance: -t,
+                    extend_convex_edges: true,
+                    merge_results: true,
+                },
+                create_offset_solid: false,
+                merge_sheet_side_walls: false,
+            };
+            let left = 30.0 - 2.0 * t;
+            let open_part = x1 - closes_at(t);
+            let cavity = (x1 - x0) * left * left - open_part * open_part * open_part / 2400.0;
+            let want = 36_000.0 - (64.0 - 8.0) / 0.3 - cavity;
+            for splits in [OpenSplits::JoinedStripsSplit, OpenSplits::Joined] {
+                let mut made = shell_trying_clearances(&mut k, &b, options, &open, splits)
+                    .unwrap_or_else(|e| panic!("{t} {splits:?}: {e}"))
+                    .shell;
+                assert!(brep_is_manifold_solid(&made).unwrap(), "{t} {splits:?}");
+                let got = brep_volume_default(&k, &mut made, 1e-9).unwrap();
+                assert!(
+                    (got - want).abs() < 1e-7 * want,
+                    "{t} {splits:?}: {got} against {want}"
+                );
+            }
+        }
     }
 
     /// Adds to `b` the six faces of the box `lo..hi`, each a separate face of the infinite

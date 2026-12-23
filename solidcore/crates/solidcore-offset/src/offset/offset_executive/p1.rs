@@ -326,6 +326,9 @@ pub struct OffsetExecutive {
     /// strips whose inset is empty between their two rails (`eliminated_strip`), with the
     /// rails: the edges their neighbours' offsets are mated across.
     pub(super) eliminated_strips: BTreeMap<FaceId, [EdgeId; 2]>,
+    /// Not upstream (solidcraft#34749): the vertices of the original where a strip was split
+    /// (`closing_strips`), each with the corner of the three offsets beside it.
+    pub(super) strip_corners: BTreeMap<VertexId, crate::math::Point3>,
     /// Extra rail edges from seam-split rails on eliminated spherical strips (`#34026`),
     /// stored as `(kept_rail, extra_rail)` pairs in consecutive squeeze order so each
     /// redundant two-valent seam vertex on the unmated offset sheet is collapsed before mating.
@@ -469,6 +472,7 @@ impl OffsetExecutive {
             collapsed_displacements: Vec::new(),
             open_collapsed_faces: Vec::new(),
             eliminated_strips: BTreeMap::new(),
+            strip_corners: BTreeMap::new(),
             eliminated_strip_extras: Vec::new(),
             eliminated_bands: Vec::new(),
             band_opposites: BTreeMap::new(),
@@ -669,6 +673,20 @@ impl OffsetExecutive {
                 self.band_opposites.insert(b, a);
             }
         }
+    }
+
+    /// Not upstream (solidcraft#34749): the strips whose inset is closed along their whole
+    /// length (`closing_strips`), each with its rails: they join [`Self::collapsed_faces`],
+    /// get no offset face, and the faces beside them are mated across them.
+    /// The edges at a split's ends end at the corner worked out for it.
+    pub(super) fn set_closed_strips(&mut self, splits: &super::closing_strips::Splits) {
+        for &(face, rails) in &splits.closed {
+            if !self.collapsed_faces.contains(&face) {
+                self.collapsed_faces.push(face);
+            }
+            self.eliminated_strips.insert(face, rails);
+        }
+        self.strip_corners.extend(splits.corners.iter().copied());
     }
 
     /// Not upstream: in a local operation, records the edges of `original` that keep their

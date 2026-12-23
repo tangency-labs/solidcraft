@@ -13,6 +13,7 @@
 //! - in the overhang: `[7.5 + t, 22.5 − t] × [17.5 − t, 17.5 + o − t] × [35 + t, 42.5 − t]`
 //!
 //! The shell's volume is the solid's volume less those three boxes.
+use cad_geom::det::DetMath;
 use serde_json::json;
 use solidcraft_engine::Session;
 
@@ -1010,6 +1011,86 @@ fn a_lofted_shell_whose_edge_steps_sideways_builds() {
     let both = [(3.8, 53_470.958), (4.05, 56_724.951), (4.15, 58_017.429), (4.2, 58_661.714), (4.35, 60_586.752)];
     let round = round.map(|(t, whole)| (ROUND_END, t, whole));
     quarters_are_alike(&[&round[..], &both.map(|(t, whole)| (BOTH_ENDS, t, whole))].concat());
+}
+
+/// #34749: the dome of #25995, hollowed at walls about as thick as its foot is high. The dome is a
+/// loft through 15 arches, each a cosine from its ridge down to a straight foot 3 mm high. On the
+/// inset of that low strip the wall takes 3 mm at the bottom and less at the curved side, which
+/// leans: about a 3 mm wall the inset closes along one part of the strip and stays open along the
+/// rest, and its loop crossed itself where the two parts meet. From 2.999 mm up every wall was
+/// refused with the wide end or the narrow one open, and 2.999 and 4 mm with the bottom open. The
+/// strip is now split where its inset closes (`closing_strips`), and the closed part gets no face.
+///
+/// The walls stand for the measures behind that, each of which fails without its own: the split
+/// and its corner (3.5 mm, both ends), a closed part that ends in a sliver (2.999 mm, narrow end),
+/// one branch traced twice (2.9999 mm, wide end; 2.999 and 4 mm, bottom).
+///
+/// Each volume was checked against the area of the inner walls: from one wall to the next it grows
+/// by that area times the step, to 0.3 mm^3 over a step of 0.25 mm.
+#[test]
+fn the_dome_of_25995_shells_at_every_wall() {
+    // each arch's half width, foot, ridge and half width at the bottom, 13 mm apart
+    const ARCHES: [[f64; 4]; 15] = [
+        [19.0, -1.0, 5.0, 19.0],
+        [27.0, 0.0, 9.0, 26.0],
+        [34.0, 0.0, 13.0, 31.0],
+        [41.0, 1.0, 16.0, 37.0],
+        [47.0, 1.0, 19.0, 42.0],
+        [51.0, 2.0, 21.0, 45.0],
+        [54.0, 2.0, 22.0, 47.0],
+        [56.0, 2.0, 23.0, 49.0],
+        [57.0, 2.0, 23.0, 50.0],
+        [56.0, 2.0, 22.0, 49.0],
+        [54.0, 1.0, 21.0, 47.0],
+        [50.0, 1.0, 18.0, 44.0],
+        [46.0, 0.0, 16.0, 41.0],
+        [40.0, 0.0, 12.0, 36.0],
+        [33.0, -1.0, 9.0, 30.0],
+    ];
+    let rounded = |x: f64| (x * 1e4 + 0.5).floor() / 1e4;
+    let mut s = crate::session();
+    for (i, [half, foot, ridge, bottom]) in ARCHES.into_iter().enumerate() {
+        let arch: Vec<[f64; 2]> = (0..=40)
+            .map(|j| {
+                let y = half - f64::from(j) * half / 20.0;
+                let up = (ridge - foot) * (std::f64::consts::FRAC_PI_2 * y / half).det_cos();
+                [rounded(y), rounded(foot + up)]
+            })
+            .collect();
+        let base = json!([arch[40], [-bottom, -17], [-bottom, -20], [bottom, -20], [bottom, -17], arch[0]]);
+        run(&mut s, "sketch.create", json!({"plane": "YZ", "offset": 13 * i, "name": format!("S{i}")}));
+        run(&mut s, "sketch.spline.fit_point", json!({"points": arch}));
+        run(&mut s, "sketch.line", json!({"points": base}));
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    let sections: Vec<_> = (0..ARCHES.len()).map(|i| json!({"sketch": format!("S{i}")})).collect();
+    run(&mut s, "solid.loft", json!({"sections": sections, "body_name": "Dome"}));
+    let whole = volume(&s);
+    assert!((whole - 512_638.887).abs() < 0.001, "the dome holds {whole}");
+    let (wide, narrow, bottom) = ([182.0, 0.0, -7.87], [0.0, 0.0, -8.3], [168.27, 8.17, -20.0]);
+    let walls = [
+        (wide, 2.9999, 119_206.575),
+        (wide, 3.5, 137_643.329),
+        (narrow, 2.999, 120_940.448),
+        (narrow, 3.5, 139_618.578),
+        (bottom, 2.999, 82_459.756),
+        (bottom, 4.0, 107_989.483),
+    ];
+    let mut failures = Vec::new();
+    for (open, t, want) in walls {
+        let shell = json!({"body": "Dome", "faces": [open], "thickness": format!("{t} mm"), "direction": "inside", "tangent_chain": true});
+        if let Err(e) = s.execute("solid.shell", &shell) {
+            failures.push(format!("{t} mm open at {open:?}: refused: {e}"));
+            continue;
+        }
+        sound(&s);
+        let got = volume(&s);
+        if (got - want).abs() > 0.01 {
+            failures.push(format!("{t} mm open at {open:?}: {got:.3} mm^3, want {want:.3}"));
+        }
+        run(&mut s, "edit.undo", json!({}));
+    }
+    assert!(failures.is_empty(), "{} failures:\n{}", failures.len(), failures.join("\n"));
 }
 
 /// The end faces of #20595's loft that a shell opens.
