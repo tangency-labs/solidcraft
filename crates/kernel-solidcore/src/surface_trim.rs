@@ -8,10 +8,9 @@ use solidcore_record::{Plane, Seg2, Vec3};
 use solidcraft_geom::prelude::*;
 
 use crate::body::Body;
-use crate::seam_room::PickedBlend;
 use crate::splitface::{SplitTool, ToolSide};
 use crate::surface_extend::{ExtendLimit, ExtendMode, ExtendOptions};
-use crate::{KernelError, Result, SeamsToBlend, ShortSides};
+use crate::{FurtherSide, KernelError, Result, ShortSides};
 
 /// Most points one trim picks with.
 const MAX_PICKS: usize = 10_000;
@@ -581,45 +580,22 @@ fn pick_on_the_cut() -> KernelError {
 /// histories are over `[a]` and `[b]`: each face is the face it is a piece of, or an extension
 /// of.
 pub fn mutual_trim(a: &Body, b: &Body, keep_a: TrimKeep, keep_b: TrimKeep, extend: bool) -> Result<(Body, Body)> {
-    mutual_trim_noted(a, b, keep_a, keep_b, extend).map(|(ta, tb, _)| (ta, tb))
+    mutual_trim_noted(a, b, keep_a, keep_b, extend, ShortSides::Every).map(|(ta, tb, _)| (ta, tb))
 }
 
-/// [`mutual_trim`] with its note: where a surface grown to meet the other is grown at one side
-/// only, though another side of it stops short of a line the other is cut along too (that side
-/// can't be grown there, [`every_short_side`]), what it says about that side; `None` where every
-/// cut has an edge on it. A feature shows the note as its warning.
-pub fn mutual_trim_noted(a: &Body, b: &Body, keep_a: TrimKeep, keep_b: TrimKeep, extend: bool) -> Result<(Body, Body, Option<String>)> {
-    mutual_trim_for(a, b, keep_a, keep_b, extend, None)
-}
-
-/// [`mutual_trim_noted`] of two surfaces whose seams are to take `blend` (Surface Fillet and
-/// Chamfer). A surface is grown at a side besides the one nearest the other only where the blend
-/// has room along every seam that makes, leaves the points of `keep_a` and `keep_b` clear and, with
-/// `ends`, can be ended where a seam stops partway along an edge: measured on the two as trimmed,
-/// before anything is blended. A side without is left short, and the note says so. (`ends` false:
-/// the caller asks for whole edges, and takes more of the other's faces where the seam runs on past
-/// these.) With [`ShortSides::Nearest`] it is grown at the nearest side alone, and the note does not
-/// say what is left short.
-pub fn mutual_trim_to_blend(
+/// [`mutual_trim`] with a surface that stops short extended at `sides`, and what came of its
+/// sides besides the one nearest the other ([`every_short_side`]): one [`FurtherSide`] for each
+/// surface with such a side that a line the other is cut along faces, extended there or, where it
+/// can't be, left short, which a feature shows as its warning ([`FurtherSide::note`]). With
+/// [`ShortSides::Nearest`] none is looked for.
+pub fn mutual_trim_noted(
     a: &Body,
     b: &Body,
     keep_a: TrimKeep,
     keep_b: TrimKeep,
     extend: bool,
-    blend: SeamsToBlend,
-) -> Result<(Body, Body, Option<String>)> {
-    mutual_trim_for(a, b, keep_a, keep_b, extend, Some(blend))
-}
-
-/// [`mutual_trim_noted`], the seams to be blended by `blend` where there is one.
-fn mutual_trim_for(
-    a: &Body,
-    b: &Body,
-    keep_a: TrimKeep,
-    keep_b: TrimKeep,
-    extend: bool,
-    blend: Option<SeamsToBlend>,
-) -> Result<(Body, Body, Option<String>)> {
+    sides: ShortSides,
+) -> Result<(Body, Body, Vec<FurtherSide>)> {
     for (x, name) in [(a, "first"), (b, "second")] {
         x.require_brep("trim")?;
         if !x.is_surface() {
@@ -631,10 +607,8 @@ fn mutual_trim_for(
     if std::ptr::eq(a, b) {
         return Err(KernelError::Invalid("a surface cannot trim itself".into()));
     }
-    let picks: Vec<Vec3> = keep_a.points().iter().chain(keep_b.points()).copied().collect();
-    let blend = blend.map(|by| PickedBlend { by, picks: &picks });
     if a.face_count() == 1 && b.face_count() == 1 {
-        return mutual_trim_faces(a, b, keep_a, keep_b, extend, blend);
+        return mutual_trim_faces(a, b, keep_a, keep_b, extend, sides);
     }
     let (one_a, one_b) = (on_one_surface(a), on_one_surface(b));
     let (ma, mb) = (meet(a, b, one_b, keep_a, "first")?, meet(b, a, one_a, keep_b, "second")?);
@@ -671,19 +645,15 @@ fn mutual_trim_for(
     // elsewhere does not move, so it stands.
     let (sheet_a, sheet_b) = if a_first { (b, ea.as_ref().map_or(a, |g| &g.body)) } else { (eb.as_ref().map_or(b, |g| &g.body), a) };
     let (to_b, to_a) = (SplitTool::Face { body: b, face: 0 }, SplitTool::Face { body: a, face: 0 });
-    let (ta, tb, note_a) = match &ea {
-        Some(g) => every_short_side(a, g, &Target { one: one_b, tool: &to_b, sheet: sheet_a }, b, tb, None, blend, "first")?,
+    let (ta, tb, further_a) = match &ea {
+        Some(g) => every_short_side(a, g, &Target { one: one_b, tool: &to_b, sheet: sheet_a }, b, tb, None, sides, "first")?,
         None => (ta, tb, None),
     };
-    let (tb, ta, note_b) = match &eb {
-        Some(g) => every_short_side(b, g, &Target { one: one_a, tool: &to_a, sheet: sheet_b }, a, ta, None, blend, "second")?,
+    let (tb, ta, further_b) = match &eb {
+        Some(g) => every_short_side(b, g, &Target { one: one_a, tool: &to_a, sheet: sheet_b }, a, ta, None, sides, "second")?,
         None => (tb, ta, None),
     };
-    let note = match (note_a, note_b) {
-        (Some(x), Some(y)) => Some(format!("{x}; {y}")),
-        (x, y) => x.or(y),
-    };
-    Ok((ta, tb, note))
+    Ok((ta, tb, further_a.into_iter().chain(further_b).collect()))
 }
 
 /// [`mutual_trim`] of two one-face surfaces, by the rule the multi-face path keeps: a surface
@@ -698,8 +668,8 @@ fn mutual_trim_faces(
     keep_a: TrimKeep,
     keep_b: TrimKeep,
     extend: bool,
-    blend: Option<PickedBlend<'_>>,
-) -> Result<(Body, Body, Option<String>)> {
+    sides: ShortSides,
+) -> Result<(Body, Body, Vec<FurtherSide>)> {
     let on_a = SplitTool::Face { body: b, face: 0 };
     let on_b = SplitTool::Face { body: a, face: 0 };
     let ra = relation(a, &on_a)?;
@@ -707,17 +677,18 @@ fn mutual_trim_faces(
         let ga = grown(a, &on_a, extend, "first")?;
         let tb = cut_by(b, &SplitTool::Face { body: &ga.body, face: 0 }, keep_b, extend, "second")?;
         let recut = |g: &Body| cut_by(b, &SplitTool::Face { body: g, face: 0 }, keep_b, extend, "second");
-        return every_short_side(a, &ga, &Target { one: true, tool: &on_a, sheet: b }, b, tb, Some(&recut), blend, "first");
+        let (ga, tb, further) = every_short_side(a, &ga, &Target { one: true, tool: &on_a, sheet: b }, b, tb, Some(&recut), sides, "first")?;
+        return Ok((ga, tb, further.into_iter().collect()));
     }
     let rb = relation(b, &on_b)?;
     if matches!(rb, Relation::Short) {
         let gb = grown(b, &on_b, extend, "second")?;
         let ta = cut_by(a, &SplitTool::Face { body: &gb.body, face: 0 }, keep_a, extend, "first")?;
         let recut = |g: &Body| cut_by(a, &SplitTool::Face { body: g, face: 0 }, keep_a, extend, "first");
-        let (gb, ta, note) = every_short_side(b, &gb, &Target { one: true, tool: &on_b, sheet: a }, a, ta, Some(&recut), blend, "second")?;
-        return Ok((ta, gb, note));
+        let (gb, ta, further) = every_short_side(b, &gb, &Target { one: true, tool: &on_b, sheet: a }, a, ta, Some(&recut), sides, "second")?;
+        return Ok((ta, gb, further.into_iter().collect()));
     }
-    Ok((acted(a, &on_a, ra, keep_a, extend, "first")?, acted(b, &on_b, rb, keep_b, extend, "second")?, None))
+    Ok((acted(a, &on_a, ra, keep_a, extend, "first")?, acted(b, &on_b, rb, keep_b, extend, "second")?, Vec::new()))
 }
 
 /// Whether every face of surface `x` lies on the surface of its first face (one face, or
@@ -983,16 +954,16 @@ pub(crate) fn extended_to_face(x: &Body, face: &Body) -> Result<Option<Grown>> {
 /// Surface `x`, `grown` up to the one-face sheet `face` ([`extended_to_face`]), grown on at every
 /// other side that a mutual trim with `other` (faces of a solid, `face` among them), kept at
 /// `keep`, would grow it at ([`every_short_side`]): those facing a line `other` is cut along that
-/// `grown` doesn't reach. `None` where there is no such side, and where `other` isn't cut by it,
+/// `grown` doesn't reach; with the middle of the first of them. `None` where there is no such side, and where `other` isn't cut by it,
 /// or a side can't be continued, so that the mutual trim leaves it short as well.
-pub(crate) fn grown_on_for(x: &Body, grown: &Grown, face: &Body, other: &Body, keep: Vec3) -> Result<Option<Grown>> {
-    let read = || -> Result<Option<Grown>> {
+pub(crate) fn grown_on_for(x: &Body, grown: &Grown, face: &Body, other: &Body, keep: Vec3) -> Result<Option<(Grown, Vec3)>> {
+    let read = || -> Result<Option<(Grown, Vec3)>> {
         let Meet::Cut(cut) = meet(other, &grown.body, on_one_surface(&grown.body), TrimKeep::Side(keep), "second")? else { return Ok(None) };
         let tool = SplitTool::Face { body: face, face: 0 };
         let target = Target { one: true, tool: &tool, sheet: face };
-        let Some((_, _, _, at, _)) = other_short_sides(x, grown, &target, other, &cut)? else { return Ok(None) };
+        let Some((_, _, _, at, first)) = other_short_sides(x, grown, &target, other, &cut)? else { return Ok(None) };
         let body = crate::extend_surface(x, &at, &natural(target.limit()))?;
-        Ok(Some(Grown { body, at }))
+        Ok(Some((Grown { body, at }, first)))
     };
     match read() {
         Err(e) if !halted(&e) => Ok(None),
@@ -1033,11 +1004,9 @@ const STEP: f64 = 1e-3;
 /// line), or the lines and sides can't be measured, or the result cut again or checked, main's
 /// result stands as well, grown at its one side: a valid sheet, only incomplete, and a design
 /// that built on main (a Surface Fillet or Chamfer reaching here too) still builds. That is never
-/// silent: the note returned with it names the side not grown, where one was found, and why
-/// ([`one_side_only`]). Nor is a side taken where the seams are to be blended (`blend`) and the
-/// blend has no room along them, no end it could be given, or would cover a point picked on the
-/// surfaces ([`crate::seam_room::no_room`]), nor any with [`ShortSides::Nearest`]. Only a stop or a
-/// kernel failure inside ([`halted`]) is passed on.
+/// silent: the [`FurtherSide`] returned with it names the side not grown, where one was found, and
+/// why. With [`ShortSides::Nearest`] no other side is looked for. Only a stop or a kernel failure
+/// inside ([`halted`]) is passed on.
 fn every_short_side(
     x: &Body,
     grown: &Grown,
@@ -1045,23 +1014,24 @@ fn every_short_side(
     other: &Body,
     cut: Body,
     recut: Option<&dyn Fn(&Body) -> Result<Body>>,
-    blend: Option<PickedBlend<'_>>,
-    name: &str,
-) -> Result<(Body, Body, Option<String>)> {
-    if blend.is_some_and(|b| b.by.sides == ShortSides::Nearest) {
+    sides: ShortSides,
+    name: &'static str,
+) -> Result<(Body, Body, Option<FurtherSide>)> {
+    if sides == ShortSides::Nearest {
         return Ok((grown.body.clone(), cut, None));
     }
-    let main = |cut: Body, note: String| Ok((grown.body.clone(), cut, Some(note)));
+    let main =
+        |cut: Body, at: Option<Vec3>, why: String| Ok((grown.body.clone(), cut, Some(FurtherSide { surface: name, at, left_short: Some(why) })));
     let (rim, record, gap, at, first) = match other_short_sides(x, grown, target, other, &cut) {
         Ok(Some(found)) => found,
         Ok(None) => return Ok((grown.body.clone(), cut, None)),
         Err(e) if halted(&e) => return Err(e),
-        Err(e) => return main(cut, one_side_only(name, None, &format!("its other sides can't be measured against the other's cut lines: {e}"))),
+        Err(e) => return main(cut, None, format!("its other sides can't be measured against the other's cut lines: {e}")),
     };
     let regrown = match crate::extend_surface(x, &at, &natural(target.limit())) {
         Ok(regrown) => regrown,
         Err(e) if halted(&e) => return Err(e),
-        Err(e) => return main(cut, one_side_only(name, Some(first), &format!("it can't be continued to the other: {}", said(&e)))),
+        Err(e) => return main(cut, Some(first), format!("it can't be continued to the other: {}", said(&e))),
     };
     let recut = match recut {
         None => Ok(cut.clone()),
@@ -1069,32 +1039,14 @@ fn every_short_side(
     };
     let checked = recut.and_then(|again| {
         let missed = still_short(x, &rim, &record, &gap, grown, &regrown, other, &again)?;
-        let no_room = match (missed, blend) {
-            (None, Some(blend)) => crate::seam_room::no_room(&grown.body, &regrown, &again, blend)?,
-            _ => None,
-        };
-        Ok((missed, no_room, again))
+        Ok((missed, again))
     });
     match checked {
-        Ok((None, None, again)) => Ok((regrown, again, None)),
-        Ok((None, Some(why), _)) => main(cut, one_side_only(name, Some(first), &why)),
-        Ok((Some(side), _, _)) => {
-            main(cut, one_side_only(name, Some(side), "extended, it still doesn't reach the line the other is cut along there"))
-        }
+        Ok((None, again)) => Ok((regrown, again, Some(FurtherSide { surface: name, at: Some(first), left_short: None }))),
+        Ok((Some(side), _)) => main(cut, Some(side), "extended, it still doesn't reach the line the other is cut along there".into()),
         Err(e) if halted(&e) => Err(e),
-        Err(e) => main(cut, one_side_only(name, Some(first), &format!("grown there too, the result can't be cut again or checked: {}", said(&e)))),
+        Err(e) => main(cut, Some(first), format!("grown there too, the result can't be cut again or checked: {}", said(&e))),
     }
-}
-
-/// The note of a mutual trim whose `name` surface is grown at one side only, though the other is
-/// cut along a line another side of it (at `side`, where one was found) stops short of too
-/// ([`every_short_side`]), and `why` it wasn't grown there: the other's cut there is left with
-/// no edge of it on it, so the two don't meet (or sew) along that line.
-fn one_side_only(name: &str, side: Option<Vec3>, why: &str) -> String {
-    let at = side.map_or_else(|| "another side".to_string(), |p| format!("its side at {}", point_words(p)));
-    format!(
-        "the {name} surface is extended at one side only: {at} stops short of the other too, where the other is cut, but is left short: {why}; the other's cut there has no edge to meet"
-    )
 }
 
 /// A failure as a note says it: a refusal's reason alone, anything else as the kernel says it.
@@ -1169,11 +1121,6 @@ fn still_short(
 /// failed inside ([`KernelError::Internal`]: a defect, never a result to fall back from).
 fn halted(e: &KernelError) -> bool {
     matches!(e, KernelError::Stopped(_) | KernelError::Internal(_)) || crate::surface_extend::stopped()
-}
-
-/// A point as a refusal names it: to a thousandth of a millimetre.
-pub(crate) fn point_words(p: Vec3) -> String {
-    format!("({:.3}, {:.3}, {:.3})", p.x, p.y, p.z)
 }
 
 /// The exact distance from `p` to the members `to` of `body`.
@@ -2884,9 +2831,9 @@ mod tests {
         assert_eq!(unmet_cuts(&grown.body, &floor, &cut).unwrap().len(), 1, "the floor's cut under the −x end is unmet");
         let below = SplitTool::Plane(Plane::new(Vec3::new(0.0, 0.0, -4.5), Vec3::X, Vec3::Y).unwrap());
         let target = Target { one: true, tool: &below, sheet: &floor };
-        let (ta, tf, note) = every_short_side(&a, &grown, &target, &floor, cut.clone(), None, None, "second").unwrap();
+        let (ta, tf, note) = every_short_side(&a, &grown, &target, &floor, cut.clone(), None, ShortSides::Every, "second").unwrap();
         assert_eq!((area(&ta), area(&tf)), (area(&grown.body), area(&cut)), "main's result");
-        let note = note.unwrap();
+        let note = note.iter().find_map(FurtherSide::note).unwrap();
         assert!(
             note.contains("the second surface is extended at one side only: its side at (-5.000, 5.000, 1.000) stops short of the other too")
                 && note.contains("can't be continued to the other"),
@@ -2910,43 +2857,43 @@ mod tests {
     #[test]
     fn an_arch_whose_far_end_cant_be_brought_down_too_is_left_short_saying_so() {
         let (floor, a) = (floor_36215(), arch(4.0, &[(-50.0_f64.to_radians(), 200.0_f64.to_radians())]));
-        let (tf, ta, note) =
-            mutual_trim_noted(&floor, &a, TrimKeep::Side(Vec3::new(0.0, 5.0, 0.0)), TrimKeep::Side(Vec3::new(0.0, 5.0, 9.0)), true).unwrap();
+        let (tf, ta, note) = mutual_trim_noted(
+            &floor,
+            &a,
+            TrimKeep::Side(Vec3::new(0.0, 5.0, 0.0)),
+            TrimKeep::Side(Vec3::new(0.0, 5.0, 9.0)),
+            true,
+            ShortSides::Every,
+        )
+        .unwrap();
         assert!(rel(area(&tf), 60.0) < 1e-6, "floor {}", area(&tf));
         let want = 30.0 * (5.0 * PI / 6.0 + 0.8_f64.det_asin());
         assert!(rel(area(&ta), want) < 1e-6, "arch {} against {want}", area(&ta));
-        let note = note.unwrap();
+        let note = note.iter().find_map(FurtherSide::note).unwrap();
         assert!(note.contains("the second surface is extended at one side only: its side at (-4.330, 5.000, 6.500)"), "{note}");
     }
 
-    /// A further side is taken for a blend only where the blend has room there (#36215). The
-    /// trough (−3, 3), (0, −5), (9, −3), (11, 3) in x and z along y = 2…8, and a shelf z = −1 from
-    /// x = −1 to 8 short of it at both ends. Under the shelf the left wall, at x = −3/2, is
-    /// √73/2 ≈ 4.27 long, and the right one, at x = 29/3 and an angle b with cos b = 1/√10 to the
-    /// shelf, √40/3 ≈ 2.108. A round of 1 takes 1/tan(b/2) ≈ 1.387 of it and a bevel of 2 takes 2:
-    /// both ends come out, 67/6 × 6. A round of 2 takes 2.775 and a bevel of 3 takes 3: the shelf
-    /// comes out at the left alone, 19/2 × 6, with a note naming the other end.
+    /// The trim tells the further side it extends a surface at, and extends it at the nearest alone
+    /// where that is asked for (#36215). A shelf z = −1 from x = −1 to 8, y 2…8, between the walls
+    /// of the trough (−3, 3), (0, −5), (9, −3), (11, 3) in x and z: the left wall crosses z = −1
+    /// at x = −3/2, the right one at x = 29/3. So the shelf comes out to both, 67/6 × 6 = 67, and
+    /// the side at x = 8 is the further one (5/3 away, the other 1/2); at the nearest alone it is
+    /// 19/2 × 6 = 57, as before every side was, and nothing is told.
     #[test]
-    fn a_side_with_no_room_for_the_blend_is_left_short_saying_so() {
-        use crate::SeamSize::{Bevel, Round};
-        let blend = |size, sides| SeamsToBlend { size, ends: true, sides };
+    fn a_trim_tells_the_further_side_it_extends_at_and_takes_the_nearest_alone_when_asked() {
         let xz = Plane::new(Vec3::ZERO, Vec3::X, Vec3::Z).unwrap();
         let corners = [(-3.0, 3.0), (0.0, -5.0), (9.0, -3.0), (11.0, 3.0)].map(|(x, z)| Vec2::new(x, z));
         let chain: Vec<Seg2> = corners.windows(2).map(|w| Seg2::Line { a: w[0], b: w[1] }).collect();
         let trough = extrude_sheet(&xz, &[chain], -8.0, -2.0).unwrap();
         let shelf = rect(&Plane::new(Vec3::new(0.0, 0.0, -1.0), Vec3::X, Vec3::Y).unwrap(), -1.0, 2.0, 8.0, 8.0);
-        let bevel = |distance: f64| Bevel { distance, side: None, flip: false };
-        for (size, both) in [(Round(1.0), true), (Round(2.0), false), (bevel(2.0), true), (bevel(3.0), false)] {
-            let keeps = [TrimKeep::Side(Vec3::new(4.0, 5.0, -1.0)), TrimKeep::Side(Vec3::new(4.5, 5.0, -4.0))];
-            let (ts, _, note) = mutual_trim_to_blend(&shelf, &trough, keeps[0], keeps[1], true, blend(size, ShortSides::Every)).unwrap();
-            let want = if both { 67.0 } else { 57.0 };
-            assert!(rel(area(&ts), want) < 1e-6, "{size:?}: {} against {want}", area(&ts));
-            let named = note.as_deref().is_some_and(|n| n.contains("its side at (8.000, 5.000, -1.000)") && n.contains("has no room"));
-            assert_eq!((note.is_none(), named), (both, !both), "{size:?}: {note:?}");
-            // Asked for the nearest side alone, it is that one, and nothing is said.
-            let (ts, _, note) = mutual_trim_to_blend(&shelf, &trough, keeps[0], keeps[1], true, blend(size, ShortSides::Nearest)).unwrap();
-            assert!(rel(area(&ts), 57.0) < 1e-6 && note.is_none(), "{size:?}: {} {note:?}", area(&ts));
-        }
+        let (on_shelf, under) = (TrimKeep::Side(Vec3::new(4.0, 5.0, -1.0)), TrimKeep::Side(Vec3::new(4.5, 5.0, -4.0)));
+        let (ts, _, further) = mutual_trim_noted(&shelf, &trough, on_shelf, under, true, ShortSides::Every).unwrap();
+        assert!(rel(area(&ts), 67.0) < 1e-6, "{}", area(&ts));
+        let [side] = further.as_slice() else { panic!("{further:?}") };
+        assert_eq!((side.surface, &side.left_short), ("first", &None));
+        assert!((side.at.unwrap() - Vec3::new(8.0, 5.0, -1.0)).len() < 1e-9, "{side:?}");
+        let (ts, _, further) = mutual_trim_noted(&shelf, &trough, on_shelf, under, true, ShortSides::Nearest).unwrap();
+        assert!(rel(area(&ts), 57.0) < 1e-6 && further.is_empty(), "{} {further:?}", area(&ts));
     }
 
     /// An end a hair above its target still heads toward it (#36215's review): the half arch of

@@ -26209,7 +26209,7 @@ fn grown_cut_tools(
 /// copy is named as a copy of what `f` built ([`crate::lineage::Operand::CopiedTool`]).
 fn surface_sheet_tools(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &ModelState) -> Result<Vec<Traced>> {
     let mut scratch = st.clone();
-    surface::eval(doc, vals, f, &mut scratch, &mut None)?;
+    surface::eval(doc, vals, f, &mut scratch, &mut None, &surface::SeamSides::new(kernel::ShortSides::Every))?;
     let made = scratch.bodies.split_off(st.bodies.len().min(scratch.bodies.len()));
     Ok(made
         .into_iter()
@@ -33099,6 +33099,8 @@ pub(crate) mod solid_sweep;
 pub use shaft_spline::{shaft_radius_at, spline_start_at};
 #[path = "eval_surface.rs"]
 mod surface;
+#[cfg(test)]
+pub(crate) use surface::SEAM_BLENDS;
 pub use surface::refined_symmetric_uses_half_walls;
 pub use surface::surface_edge_names;
 #[path = "eval_tab_slot.rs"]
@@ -34832,15 +34834,6 @@ fn fit_left_to_certified_run() -> bool {
     kernel::rigor::certified_retry_follows()
 }
 
-/// The second side of a chamfer (`distance2`, else `angle`); `None` for an equal one.
-fn chamfer_side(vals: &BTreeMap<String, Value>, distance2: &Option<crate::Expr>, angle: &Option<crate::Expr>) -> Result<Option<kernel::ChamferSide>> {
-    Ok(match (distance2, angle) {
-        (Some(e), _) => Some(kernel::ChamferSide::Distance(val(vals, e, Kind::Length)?)),
-        (None, Some(e)) => Some(kernel::ChamferSide::Angle(val(vals, e, Kind::Angle)?)),
-        (None, None) => None,
-    })
-}
-
 /// A chamfer, equal or by its second distance or angle.
 fn chamfer_with(
     vals: &BTreeMap<String, Value>,
@@ -34851,7 +34844,12 @@ fn chamfer_with(
     angle: &Option<crate::Expr>,
     flip: bool,
 ) -> Result<kernel::Body> {
-    Ok(match chamfer_side(vals, distance2, angle)? {
+    let side = match (distance2, angle) {
+        (Some(e), _) => Some(kernel::ChamferSide::Distance(val(vals, e, Kind::Length)?)),
+        (None, Some(e)) => Some(kernel::ChamferSide::Angle(val(vals, e, Kind::Angle)?)),
+        (None, None) => None,
+    };
+    Ok(match side {
         Some(s) => match kernel::chamfer_sides_carrying_face(b, edges, d, s, flip) {
             // SMLib can fail a two-sided chamfer too large for the faces beside its edges inside
             // the blend (status 1001, `SM_ERR`) instead of refusing it as too large (#18545):
@@ -35436,10 +35434,34 @@ fn eval_feature(
     // fillets beside 400 bodies time the same with and without it, within the run's noise).
     let before_keeping = keeping_edges.then(|| (st.clone(), warning.clone()));
     let forced = keeping_edges && keep_edges_forced_to_fail();
+    // A Surface Fillet or Chamfer extends a surface that stops short of the other at every side the
+    // other is cut along. Whether the seams of them all can be blended is known only once they
+    // are, so where that is refused the feature is evaluated with the side nearest the other
+    // alone, as it was before it took them all, saying which it left short and why: what built
+    // then still builds, and what is refused is refused as it was (#36215). (The snapshot is
+    // shallow, as the one above.)
+    let extending = matches!(&f.kind, FeatureKind::SurfaceFillet { extend: true, .. } | FeatureKind::SurfaceChamfer { extend: true, .. });
+    let before_every_side = extending.then(|| (st.clone(), warning.clone()));
+    let sides = surface::SeamSides::new(kernel::ShortSides::Every);
     let mut result = if forced {
         Err(DocError::Invalid("keeping the edge failed (forced by a test)".into()))
     } else {
-        eval_feature_kind(doc, vals, f, st, warning, import_report, repair, heal, prepared_meshes, prepared_import, previous_import, history, sources)
+        eval_feature_kind(
+            doc,
+            vals,
+            f,
+            st,
+            warning,
+            import_report,
+            repair,
+            heal,
+            prepared_meshes,
+            prepared_import,
+            previous_import,
+            history,
+            sources,
+            &sides,
+        )
     };
     // Rolled past only where keeping the edges changed what the kernel did: where none of its
     // blends kept edges (a round of several edges rolls past whatever is asked), the blends
@@ -35477,6 +35499,7 @@ fn eval_feature(
             previous_import,
             history,
             sources,
+            &sides,
         );
         if rolled.is_ok() {
             *st = rolled_st;
@@ -35484,6 +35507,34 @@ fn eval_feature(
             append_warning(warning, note.to_string());
             result = rolled;
         }
+    }
+    let mut left_short = sides.notes();
+    if let (Err(refused), Some((st0, warning0))) = (&result, before_every_side)
+        && let Some(short) = sides.left_short_for(refused)
+    {
+        (*st, *warning) = (st0, warning0);
+        kernel::failure::clear();
+        let nearest = surface::SeamSides::new(kernel::ShortSides::Nearest);
+        result = eval_feature_kind(
+            doc,
+            vals,
+            f,
+            st,
+            warning,
+            import_report,
+            repair,
+            heal,
+            prepared_meshes,
+            prepared_import,
+            previous_import,
+            history,
+            sources,
+            &nearest,
+        );
+        left_short = short;
+    }
+    if result.is_ok() {
+        left_short.into_iter().for_each(|note| append_warning(warning, note));
     }
     for note in JOINED_TARGETS.with(|n| std::mem::take(&mut *n.borrow_mut())) {
         append_warning(warning, note);
@@ -35753,6 +35804,7 @@ fn eval_feature_kind(
     previous_import: Option<(&ImportLayout, &FeatureResult)>,
     history: &ReplayHistory<'_>,
     sources: Option<&SourceStates>,
+    sides: &surface::SeamSides,
 ) -> Result<()> {
     // Its tools meet bodies in other placements where those are shown (#3383).
     let _frames = ToolFrames::install(doc, f, st);
@@ -35896,7 +35948,7 @@ fn eval_feature_kind(
         | FeatureKind::SurfaceOffset { .. }
         | FeatureKind::SurfaceMidsurface { .. }
         | FeatureKind::SurfaceRuled { .. }
-        | FeatureKind::SurfaceUntrim { .. } => surface::eval(doc, vals, f, st, warning),
+        | FeatureKind::SurfaceUntrim { .. } => surface::eval(doc, vals, f, st, warning, sides),
         FeatureKind::SurfaceRebuild { .. } => net_edit::eval(vals, f, st, warning),
         FeatureKind::SurfaceFromNet { .. } => net_edit::eval_from_net(f, st),
         FeatureKind::EditFace { .. } => edit_face::eval(f, st, warning),

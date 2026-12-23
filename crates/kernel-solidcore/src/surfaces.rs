@@ -28,7 +28,7 @@ use solidcraft_kernel_api::refusals::NoCroppedSlab;
 use crate::body::Body;
 use crate::history::{Change, EdgeOrigin, EdgeProv, FaceOrigin, FaceProv, History};
 use crate::loft_shape::{self, LoftPoint, LoftShape, LoftShown, Pins};
-use crate::{KernelError, OffsetKeptApart, Result, ShortSides, record};
+use crate::{FurtherSide, KernelError, OffsetKeptApart, Result, ShortSides, record};
 
 impl Body {
     /// A surface body: some shell does not close (an edge bounds a face on one side only),
@@ -1139,22 +1139,17 @@ pub fn sewn_along_whole_edges(sewn: &Body) -> Result<bool> {
 /// With `extend`, a sheet that stops short of the picked face is first extended to it, as
 /// [`crate::mutual_trim`] extends it: a face its extension ends on or cuts through is crossed. An
 /// arch short of the faces at both its ends comes down to them at both, so the faces under each
-/// foot are crossed, not only those under the nearer one.
-pub fn faces_crossed_from(solid: &Body, sheet: &Body, at: Vec3, kept: Vec3, extend: bool) -> Result<Option<Body>> {
-    crossed_from(solid, sheet, at, kept, extend, ShortSides::Every)
-}
-
-/// [`faces_crossed_from`] with a sheet that stops short extended at the side nearest the picked
-/// face alone: the faces under that side's seam, for a trim that grows it there alone.
-///
-/// # Errors
-/// As [`faces_crossed_from`].
-pub fn faces_crossed_from_nearest(solid: &Body, sheet: &Body, at: Vec3, kept: Vec3, extend: bool) -> Result<Option<Body>> {
-    crossed_from(solid, sheet, at, kept, extend, ShortSides::Nearest)
-}
-
-/// [`faces_crossed_from`], the sheet extended at `sides`.
-fn crossed_from(solid: &Body, sheet: &Body, at: Vec3, kept: Vec3, extend: bool, sides: ShortSides) -> Result<Option<Body>> {
+/// foot are crossed, not only those under the nearer one, and the first side it is extended at
+/// besides the nearest is told with them. With [`ShortSides::Nearest`] it is extended at the
+/// nearest alone, for a trim that does so.
+pub fn faces_crossed_from(
+    solid: &Body,
+    sheet: &Body,
+    at: Vec3,
+    kept: Vec3,
+    extend: bool,
+    sides: ShortSides,
+) -> Result<Option<(Body, Option<FurtherSide>)>> {
     solid.require_brep("faces a seam crosses")?;
     sheet.require_brep("faces a seam crosses")?;
     let start = picked_face(solid, at)?;
@@ -1165,19 +1160,21 @@ fn crossed_from(solid: &Body, sheet: &Body, at: Vec3, kept: Vec3, extend: bool, 
     let clear = Rim { sheet, edges: &rim };
     let picked = face_sheet(solid, start)?;
     let mut grown = if extend { crate::surface_trim::extended_to_face(sheet, &picked)? } else { None };
+    let mut further = None;
     // Which other sides of the sheet come down depends on the faces cut, and which faces are
     // crossed on the sides that came down: each side is grown once, so this ends.
     let faces = loop {
         let faces = crossed_by(solid, grown.as_ref().map_or(sheet, |g| &g.body), &clear, start, kept, touch)?;
         let Some(g) = grown.as_ref().filter(|_| sides == ShortSides::Every) else { break faces };
         let taken = if faces.len() < 2 { picked.clone() } else { copied(solid, &faces)? };
-        let Some(on) = crate::surface_trim::grown_on_for(sheet, g, &picked, &taken, at)? else { break faces };
+        let Some((on, first)) = crate::surface_trim::grown_on_for(sheet, g, &picked, &taken, at)? else { break faces };
         grown = Some(on);
+        further = further.or(Some(FurtherSide { surface: "first", at: Some(first), left_short: None }));
     };
     if faces.len() < 2 {
         return Ok(None);
     }
-    copied(solid, &faces).map(Some)
+    Ok(Some((copied(solid, &faces)?, further)))
 }
 
 /// The faces `faces` of `solid`, in face order, as one surface body, its history over `[solid]`.
@@ -6427,16 +6424,16 @@ mod tests {
         let top = Vec3::new(0.0, 3.5, 0.0);
         let slab = box_solid(Vec3::new(-15.0, -1.0, -15.0), Vec3::new(15.0, 0.0, 5.0)).unwrap();
         let ring = face_sheet(&slab, nearest_face(&slab, Vec3::new(0.0, 0.0, -5.0)).unwrap()).unwrap();
-        let taken = faces_crossed_from(&bx, &ring, top, Vec3::new(0.0, 0.0, 3.0), false).unwrap().expect("four faces");
+        let taken = faces_crossed_from(&bx, &ring, top, Vec3::new(0.0, 0.0, 3.0), false, ShortSides::Every).unwrap().expect("four faces").0;
         assert!(taken.is_surface() && taken.face_count() == 4, "{}", taken.face_count());
         let b = taken.outline_bounds();
         let near = |a: Vec3, w: Vec3| a.dist(w) < 1e-9;
         assert!(near(b.min, Vec3::new(-10.0, -5.0, -10.0)) && near(b.max, Vec3::new(10.0, 5.0, 0.0)), "{b:?}");
         let wall = box_solid(Vec3::new(-1.0, -5.0, -5.0), Vec3::new(0.0, 5.0, 5.0)).unwrap();
         let wall = face_sheet(&wall, nearest_face(&wall, Vec3::new(0.0, 0.0, 0.0)).unwrap()).unwrap();
-        assert!(faces_crossed_from(&bx, &wall, top, Vec3::new(0.0, 0.0, 4.0), false).unwrap().is_none());
+        assert!(faces_crossed_from(&bx, &wall, top, Vec3::new(0.0, 0.0, 4.0), false, ShortSides::Every).unwrap().is_none());
         // Nor with `extend`, which it does not need.
-        assert!(faces_crossed_from(&bx, &wall, top, Vec3::new(0.0, 0.0, 4.0), true).unwrap().is_none());
+        assert!(faces_crossed_from(&bx, &wall, top, Vec3::new(0.0, 0.0, 4.0), true, ShortSides::Every).unwrap().is_none());
     }
 
     /// A sheet that stops 3 above the top of a box split in two at y = 0 crosses neither half as
@@ -6450,8 +6447,9 @@ mod tests {
         let wall = box_solid(Vec3::new(-1.0, -5.0, 3.0), Vec3::new(0.0, 5.0, 8.0)).unwrap();
         let wall = face_sheet(&wall, nearest_face(&wall, Vec3::new(0.0, 0.0, 5.0)).unwrap()).unwrap();
         let pick = Vec3::new(5.0, -3.0, 0.0);
-        assert!(faces_crossed_from(&bx, &wall, pick, Vec3::new(0.0, 0.0, 4.0), false).unwrap().is_none());
-        let taken = faces_crossed_from(&bx, &wall, pick, Vec3::new(0.0, 0.0, 4.0), true).unwrap().expect("both halves of the top");
+        assert!(faces_crossed_from(&bx, &wall, pick, Vec3::new(0.0, 0.0, 4.0), false, ShortSides::Every).unwrap().is_none());
+        let taken =
+            faces_crossed_from(&bx, &wall, pick, Vec3::new(0.0, 0.0, 4.0), true, ShortSides::Every).unwrap().expect("both halves of the top").0;
         assert_eq!(taken.face_count(), 2);
         let area = crate::measure(&taken).unwrap().area;
         assert!((area - 200.0).abs() < 1e-9, "{area}");
@@ -6477,17 +6475,20 @@ mod tests {
         let strip = split(&bx, Vec3::ZERO, across_y);
         let three = split(&strip, Vec3::new(1.0, 2.0, 0.0), across_x);
         for pick in [Vec3::new(0.0, -2.0, 0.0), Vec3::new(-2.0, 2.0, 0.0), Vec3::new(2.0, 2.0, 0.0)] {
-            let taken = faces_crossed_from(&three, &arch, pick, top, true).unwrap().expect("the faces under both feet");
+            let (taken, further) = faces_crossed_from(&three, &arch, pick, top, true, ShortSides::Every).unwrap().expect("the faces under both feet");
+            assert!((further.unwrap().at.unwrap() - Vec3::new(5.0, 0.0, 1.0)).len() < 1e-9, "the foot at x > 0");
             assert_eq!(taken.face_count(), 3, "{pick:?}");
             let area = crate::measure(&taken).unwrap().area;
             assert!((area - 128.0).abs() < 1e-9, "{pick:?}: {area}");
         }
         // The nearest side alone (x < 0): the strip and the half behind it under that foot, 64 + 32.
-        let near = faces_crossed_from_nearest(&three, &arch, Vec3::new(0.0, -2.0, 0.0), top, true).unwrap().expect("two faces");
+        let (near, further) =
+            faces_crossed_from(&three, &arch, Vec3::new(0.0, -2.0, 0.0), top, true, ShortSides::Nearest).unwrap().expect("two faces");
+        assert_eq!(further, None);
         assert_eq!(near.face_count(), 2);
         assert!((crate::measure(&near).unwrap().area - 96.0).abs() < 1e-9);
         let halves = split(&bx, Vec3::ZERO, across_x);
-        assert!(faces_crossed_from(&halves, &arch, Vec3::new(-2.0, 1.0, 0.0), top, true).unwrap().is_none());
+        assert!(faces_crossed_from(&halves, &arch, Vec3::new(-2.0, 1.0, 0.0), top, true, ShortSides::Every).unwrap().is_none());
     }
 
     /// The faces of a 10 mm box at `points`, each alone, sewn into one surface body.

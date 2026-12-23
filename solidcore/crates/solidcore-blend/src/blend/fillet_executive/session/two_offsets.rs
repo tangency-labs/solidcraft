@@ -157,7 +157,7 @@ struct Prepared {
 /// to the edge at parameter `t` (1/length, [`crate::blend::chamfer_section`]): its normal
 /// curvature along the direction into the face, signed towards the other face. `None` where a
 /// face has no curvature there (a pole), which leaves the section straight.
-pub(crate) fn section_bends(
+fn section_bends(
     k: &Kernel,
     b: &mut crate::Brep,
     u0: EdgeuseId,
@@ -307,7 +307,7 @@ fn face_holds(
 /// Whether the section across edge `id`, between the faces of its edge uses `u0`, `u1`, is
 /// exactly a circle or a line on each face and the same all along it ([`exact_section`], from
 /// the faces' kinds, at the edge's middle over its span).
-pub(crate) fn section_is_exact(
+fn section_is_exact(
     k: &Kernel,
     target: &mut crate::Brep,
     id: EdgeId,

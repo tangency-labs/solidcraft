@@ -76,25 +76,6 @@ pub enum ChamferSide {
     Angle(f64),
 }
 
-/// The round or bevel a trim's seams are to be blended by: Surface Fillet's or Surface Chamfer's
-/// size, one for every seam.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum SeamSize {
-    /// A round of this radius, in millimetres.
-    Round(f64),
-    /// A bevel, as a chamfer of an edge reads its sizes: `distance` back along both faces, or
-    /// along the first face (the one facing up most, the other with `flip`) with `side` for the
-    /// other.
-    Bevel {
-        /// The setback, in millimetres.
-        distance: f64,
-        /// The second side of an unequal bevel.
-        side: Option<ChamferSide>,
-        /// The first face is the one facing down most.
-        flip: bool,
-    },
-}
-
 /// Which sides of a surface that stops short of another it is extended at.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShortSides {
@@ -104,13 +85,33 @@ pub enum ShortSides {
     Nearest,
 }
 
-/// What a trim is told of the blend its seams are to take.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct SeamsToBlend {
-    pub size: SeamSize,
-    /// Whether a seam may end partway along an edge, as the blend then ends there too.
-    pub ends: bool,
-    pub sides: ShortSides,
+/// A side of a surface besides the one nearest another ([`ShortSides::Nearest`]) that stops short
+/// of a line the other is cut along: what a trim that extends every side made of it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FurtherSide {
+    /// Which of the two surfaces it is a side of, as the trim's messages name it (`first`,
+    /// `second`).
+    pub surface: &'static str,
+    /// The middle of the side (of the first, where there are several); `None` where they couldn't
+    /// be told.
+    pub at: Option<Vec3>,
+    /// Why the surface is not extended there; `None` where it is.
+    pub left_short: Option<String>,
+}
+
+impl FurtherSide {
+    /// What a feature says where the surface is left short at this side: which side, why, and that
+    /// the two don't meet there. `None` where it is extended.
+    #[must_use]
+    pub fn note(&self) -> Option<String> {
+        let why = self.left_short.as_ref()?;
+        let at = self.at.map_or_else(|| "another side".to_string(), |p| format!("its side at ({:.3}, {:.3}, {:.3})", p.x, p.y, p.z));
+        Some(format!(
+            "the {} surface is extended at one side only: {at} stops short of the other too, where the other is cut, but is left short: {why}; \
+             the other's cut there has no edge to meet",
+            self.surface
+        ))
+    }
 }
 
 /// The chamfer of a thread's end, as the thread knows it: the cone through the circle

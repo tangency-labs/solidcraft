@@ -234,7 +234,6 @@ mod seam_ends;
 mod seam_ends_tests;
 #[cfg(test)]
 mod seam_faces_tests;
-mod seam_room;
 pub mod services;
 mod sew;
 mod smlib_boolean;
@@ -681,8 +680,7 @@ pub use rigor::with_rigor;
 pub use seam_ends::{SeamEndsSetApart, seam_ends_rejoined, seam_ends_set_apart};
 pub use solidcraft_kernel_api::OffsetCorners;
 pub use solidcraft_kernel_api::OffsetKeptApart;
-pub use solidcraft_kernel_api::SeamSize;
-pub use solidcraft_kernel_api::{SeamsToBlend, ShortSides};
+pub use solidcraft_kernel_api::{FurtherSide, ShortSides};
 /// [`solidcraft_smlib::profiled`]: each solidcore-ops call's kernel profile, scoped per call
 /// (feature `solidcore-profile`).
 #[cfg(feature = "solidcore-profile")]
@@ -840,7 +838,6 @@ pub use surface_trim::TrimKeep;
 pub use surface_trim::extrude_to_next;
 pub use surface_trim::mutual_trim;
 pub use surface_trim::mutual_trim_noted;
-pub use surface_trim::mutual_trim_to_blend;
 pub use surface_trim::split_sheet_where_it_cuts;
 pub use surface_trim::stop_at_bodies;
 pub use surface_trim::trim;
@@ -887,7 +884,7 @@ pub use surfaces::sweep_sheet_whole_curves;
 pub use surfaces::sweep_sheet_with;
 pub use surfaces::thicken_opposite_sides;
 pub use surfaces::unstitch;
-pub use surfaces::{check_round_picks, faces_crossed_from, faces_crossed_from_nearest, rounded_parts, sewn_along_whole_edges, sewn_seams};
+pub use surfaces::{check_round_picks, faces_crossed_from, rounded_parts, sewn_along_whole_edges, sewn_seams};
 pub use sweep_path::RailFit;
 pub use sweep_path::SweepOptions;
 pub use sweep_path::SweepOrientation;

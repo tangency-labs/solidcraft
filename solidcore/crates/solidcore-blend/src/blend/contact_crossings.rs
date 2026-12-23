@@ -566,7 +566,7 @@ pub(crate) fn void_faceuse(b: &Brep, face: FaceId) -> Result<Option<FaceuseId>> 
 
 /// The solution of the 3x3 system with rows `rows` and right side `rhs` (Cramer's rule), as a
 /// point; `None` where it is singular.
-pub(crate) fn solve3(rows: [Vec3; 3], rhs: [f64; 3]) -> Option<Point3> {
+fn solve3(rows: [Vec3; 3], rhs: [f64; 3]) -> Option<Point3> {
     let [a, b, c] = rows;
     let det = a.dot(b.cross(c));
     if !det.is_finite() || det.abs() <= EFF_ZERO {

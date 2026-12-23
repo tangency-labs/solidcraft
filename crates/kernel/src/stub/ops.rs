@@ -8,7 +8,7 @@ use solidcraft_kernel_api::body_values::Penetration;
 use solidcraft_kernel_api::history::History;
 use solidcraft_kernel_api::op_values::{Boundary, Frame, LoftEndFrame, LoftPoint, LoftShape, LoftShown, RadiusSpline, SpaceLoftSection, Taper};
 use solidcraft_kernel_api::record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
-use solidcraft_kernel_api::{BoolOp, ChamferSide, Continuity, DomeShape, DraftCorner, FilletTurn, Mesh, RailFit, SeamsToBlend, TrimKeep};
+use solidcraft_kernel_api::{BoolOp, ChamferSide, Continuity, DomeShape, DraftCorner, FilletTurn, FurtherSide, Mesh, RailFit, ShortSides, TrimKeep};
 
 use super::body::{Body, SplitTool, refused};
 use super::unanswered;
@@ -1330,27 +1330,19 @@ pub fn mutual_trim(_a: &Body, _b: &Body, _keep_a: TrimKeep, _keep_b: TrimKeep, _
     refused("mutual trim")
 }
 
-/// [`mutual_trim`] with its note where a surface grown to meet the other is grown at one side
-/// only.
+/// [`mutual_trim`] with a surface that stops short extended at `sides`, and what came of its
+/// further sides.
 ///
 /// # Errors
 /// Always, in the stub build.
-pub fn mutual_trim_noted(_a: &Body, _b: &Body, _keep_a: TrimKeep, _keep_b: TrimKeep, _extend: bool) -> Result<(Body, Body, Option<String>)> {
-    refused("mutual trim")
-}
-
-/// [`mutual_trim_noted`] of two surfaces whose seams are to take `blend`.
-///
-/// # Errors
-/// Always, in the stub build.
-pub fn mutual_trim_to_blend(
+pub fn mutual_trim_noted(
     _a: &Body,
     _b: &Body,
     _keep_a: TrimKeep,
     _keep_b: TrimKeep,
     _extend: bool,
-    _blend: SeamsToBlend,
-) -> Result<(Body, Body, Option<String>)> {
+    _sides: ShortSides,
+) -> Result<(Body, Body, Vec<FurtherSide>)> {
     refused("mutual trim")
 }
 
@@ -2495,15 +2487,14 @@ pub fn sewn_along_whole_edges(_sewn: &Body) -> Result<bool> {
 ///
 /// # Errors
 /// Always, in the stub build.
-pub fn faces_crossed_from(_solid: &Body, _sheet: &Body, _at: Vec3, _kept: Vec3, _extend: bool) -> Result<Option<Body>> {
-    refused("the faces a seam crosses")
-}
-
-/// [`faces_crossed_from`] with the sheet extended at the side nearest the picked face alone.
-///
-/// # Errors
-/// Always, in the stub build.
-pub fn faces_crossed_from_nearest(_solid: &Body, _sheet: &Body, _at: Vec3, _kept: Vec3, _extend: bool) -> Result<Option<Body>> {
+pub fn faces_crossed_from(
+    _solid: &Body,
+    _sheet: &Body,
+    _at: Vec3,
+    _kept: Vec3,
+    _extend: bool,
+    _sides: ShortSides,
+) -> Result<Option<(Body, Option<FurtherSide>)>> {
     refused("the faces a seam crosses")
 }
 
