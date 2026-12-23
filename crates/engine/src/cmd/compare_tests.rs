@@ -1,3 +1,4 @@
+use cad_geom::det::DetMath;
 use std::time::Duration;
 
 use serde_json::Value;
@@ -154,7 +155,7 @@ fn a_hole_moved_2_mm_leaves_two_crescents() {
     // Each is a disk of 2.5 mm radius less its overlap with the other, centres 2 mm apart, through
     // the 2.5 mm sheet: (π r² − 2 r² acos(d / 2r) + (d / 2) √(4 r² − d²)) · t.
     let (rr, d, t) = (2.5f64, 2.0f64, 2.5);
-    let crescent = (std::f64::consts::PI * rr * rr - 2.0 * rr * rr * (d / (2.0 * rr)).acos() + d / 2.0 * (4.0 * rr * rr - d * d).sqrt()) * t;
+    let crescent = (std::f64::consts::PI * rr * rr - 2.0 * rr * rr * (d / (2.0 * rr)).det_acos() + d / 2.0 * (4.0 * rr * rr - d * d).sqrt()) * t;
     assert!((crescent - 24.316_34).abs() < 1e-4);
     for g in &rs {
         assert_eq!(g["measured_by"], "boolean", "{g}");
@@ -177,7 +178,7 @@ fn a_hole_moved_2_mm_leaves_two_crescents() {
     let looks = &s.doc.appearances.faces;
     assert_eq!(looks.len(), n);
     for l in looks {
-        assert!(((l.point.x - 51.0).powi(2) + (l.point.y - 40.0).powi(2)).sqrt() < 4.0, "{:?}", l.point);
+        assert!(((l.point.x - 51.0).det_powi(2) + (l.point.y - 40.0).det_powi(2)).sqrt() < 4.0, "{:?}", l.point);
     }
 }
 
@@ -266,7 +267,7 @@ fn bad_parameters_are_refused() {
 /// `a_hole_moved_2_mm_leaves_two_crescents` works it out).
 fn crescent() -> f64 {
     let (rr, d, t) = (2.5f64, 2.0f64, 2.5);
-    (std::f64::consts::PI * rr * rr - 2.0 * rr * rr * (d / (2.0 * rr)).acos() + d / 2.0 * (4.0 * rr * rr - d * d).sqrt()) * t
+    (std::f64::consts::PI * rr * rr - 2.0 * rr * rr * (d / (2.0 * rr)).det_acos() + d / 2.0 * (4.0 * rr * rr - d * d).sqrt()) * t
 }
 
 /// Two brackets whose holes are 2 mm apart: one region only in each.
@@ -277,13 +278,13 @@ fn moved_hole() -> Session {
     s
 }
 
-/// #24537: a cut that runs past its work budget (two sweeps of one path a tenth of a millimetre
-/// apart kept the kernel busy for minutes, then often failed) is stopped. Its regions are still
-/// listed with their deviations and say why their volumes are not measured; the other side's
-/// cut, within its budget, still measures its own. A budget of one check stops a cut at its first,
-/// the same on every machine, so the test needs no slow geometry.
+/// #22140 / #24537: a cut that runs past its work budget (two sweeps of one path a tenth of a
+/// millimetre apart kept the kernel busy for minutes, then often failed) is stopped and falls back
+/// to the mesh line-sampled volume estimate (`measured_by: "sampled"`). The other side's cut,
+/// within its budget, still measures its own exactly (`measured_by: "boolean"`). A budget of one
+/// check stops a cut at its first, the same on every machine, so the test needs no slow geometry.
 #[test]
-fn a_cut_past_its_work_budget_is_stopped_and_its_regions_are_not_measured() {
+fn a_cut_past_its_work_budget_falls_back_to_sampled_volume() {
     let mut s = moved_hole();
     let r = super::with_cut_budgets([Some(1), None], || run(&mut s, "inspect.compare", json!({"a": "Before", "b": "After"})));
     let rs = regions(&r);
@@ -293,10 +294,11 @@ fn a_cut_past_its_work_budget_is_stopped_and_its_regions_are_not_measured() {
         assert!(f(&g["max_deviation_mm"]) > 0.01 && f(&g["area_mm2"]) > 0.0, "{g}");
         match g["side"].as_str() {
             Some("only_in_a") => {
-                assert_eq!(g["measured_by"], "not measured", "{g}");
-                assert!(g["volume_mm3"].is_null() && g["center"].is_null(), "{g}");
-                let why = g["not_measured"].as_str().unwrap_or_default();
-                assert!(why.starts_with("the cut a − b was stopped at its work budget of 1 kernel check "), "{g}");
+                assert_eq!(g["measured_by"], "sampled", "{g}");
+                assert!(close(f(&g["volume_mm3"]), crescent(), 0.05), "{g}");
+                assert!(g["center"].is_array() && g["not_measured"].is_null(), "{g}");
+                let c = &g["center"];
+                assert!(f(&c[0]) > 51.5 && (f(&c[1]) - 40.0).abs() < 0.2 && (f(&c[2]) - 1.25).abs() < 0.2, "{g}");
             }
             Some("only_in_b") => {
                 assert_eq!(g["measured_by"], "boolean", "{g}");
@@ -305,22 +307,23 @@ fn a_cut_past_its_work_budget_is_stopped_and_its_regions_are_not_measured() {
             _ => panic!("{g}"),
         }
     }
-    assert!(r["only_in_a"]["volume_mm3"].is_null(), "{r}");
+    assert!(close(f(&r["only_in_a"]["volume_mm3"]), crescent(), 0.05), "{r}");
     assert!(close(f(&r["only_in_b"]["volume_mm3"]), crescent(), 1e-6), "{r}");
     let warned = |r: &Value, what: &str| r["warnings"].as_array().is_some_and(|w| w.iter().any(|w| w.as_str().is_some_and(|w| w.contains(what))));
     assert!(warned(&r, "the cut a − b was stopped at its work budget"), "{r}");
+    assert!(warned(&r, "estimated by sampling"), "{r}");
     assert!(!warned(&r, "the cut b − a"), "{r}");
-    assert!(r["verdict"].as_str().is_some_and(|v| v.contains("volume not measured")), "{r}");
+    assert!(r["verdict"].as_str().is_some_and(|v| v.contains("(sampled)")), "{r}");
 
-    // Both cuts stopped: every region listed, none measured.
+    // Both cuts stopped: every region listed, both measured via sampled fallback.
     let r = super::with_cut_budgets([Some(1), Some(1)], || run(&mut s, "inspect.compare", json!({"a": "Before", "b": "After"})));
     let rs = regions(&r);
     assert_eq!(rs.len(), 2, "{r}");
-    assert!(rs.iter().all(|g| g["measured_by"] == "not measured" && g["volume_mm3"].is_null()), "{r}");
+    assert!(rs.iter().all(|g| g["measured_by"] == "sampled" && close(f(&g["volume_mm3"]), crescent(), 0.05)), "{r}");
     assert!(warned(&r, "the cut a − b was stopped") && warned(&r, "the cut b − a was stopped"), "{r}");
 
     // The stopped cuts left the bodies and the kernel as they were: with the budgets it has, the
-    // same comparison measures both crescents.
+    // same comparison measures both crescents exactly.
     let r = run(&mut s, "inspect.compare", json!({"a": "Before", "b": "After"}));
     let rs = regions(&r);
     assert_eq!(rs.len(), 2, "{r}");
@@ -378,25 +381,25 @@ fn a_cancelled_cut_says_so_and_the_bodies_cut_again() {
     assert!(close(volume, crescent(), 1e-6), "{pieces:?}");
 }
 
-/// A cut past its time limit is stopped and says after how long; its regions are listed with
-/// their deviations, not measured, while the comparison still answers. A zero limit stops each
-/// cut before it starts, so the test waits for no clock.
+/// A cut past its time limit is stopped and says after how long; its regions fall back to
+/// sampled volumes (`measured_by: "sampled"`), while the comparison still warns that the exact
+/// cut was stopped. A zero limit stops each cut before it starts, so the test waits for no clock.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn a_cut_past_its_time_limit_is_stopped_and_says_so() {
+fn a_cut_past_its_time_limit_falls_back_to_sampled_volume() {
     let mut s = moved_hole();
     let r = super::with_cut_time_limit(Duration::ZERO, || run(&mut s, "inspect.compare", json!({"a": "Before", "b": "After"})));
     let rs = regions(&r);
     assert_eq!(rs.len(), 2, "{r}");
     assert!(f(&r["deviation"]["max_mm"]) > 0.5, "{}", r["deviation"]);
     for g in &rs {
-        assert_eq!(g["measured_by"], "not measured", "{g}");
-        assert!(g["volume_mm3"].is_null() && g["center"].is_null() && f(&g["max_deviation_mm"]) > 0.01, "{g}");
-        let (from, tool) = if g["side"] == "only_in_a" { ("a", "b") } else { ("b", "a") };
-        let why = g["not_measured"].as_str().unwrap_or_default();
-        assert!(why.starts_with(&format!("the cut {from} − {tool} was stopped after 0 s")), "{g}");
+        assert_eq!(g["measured_by"], "sampled", "{g}");
+        assert!(close(f(&g["volume_mm3"]), crescent(), 0.05), "{g}");
+        assert!(g["center"].is_array() && g["not_measured"].is_null() && f(&g["max_deviation_mm"]) > 0.01, "{g}");
     }
-    let warnings = r["warnings"].as_array().map_or(0, |w| w.iter().filter(|w| w.as_str().is_some_and(|w| w.contains("was stopped after"))).count());
+    let warnings = r["warnings"].as_array().map_or(0, |w| {
+        w.iter().filter(|w| w.as_str().is_some_and(|w| w.contains("was stopped after 0 s") && w.contains("estimated by sampling"))).count()
+    });
     assert_eq!(warnings, 2, "{r}");
     // The default limit leaves the same cuts to measure both crescents.
     let r = run(&mut s, "inspect.compare", json!({"a": "Before", "b": "After"}));
@@ -445,4 +448,151 @@ fn regions_not_asked_for_are_not_measured() {
     // true, the default, measures them.
     let r = run(&mut s, "inspect.compare", json!({"a": "Before", "b": "After", "measure_regions": true}));
     assert!(regions(&r).iter().all(|g| g["measured_by"] == "boolean" && close(f(&g["volume_mm3"]), crescent(), 1e-6)), "{r}");
+}
+
+/// #22140: when a boolean cut fails (e.g. `certified_vertex_gaps`), closed bodies fall back to
+/// the sampled mesh-containment volume (`measured_by: "sampled"`) with a warning instead of
+/// returning `volume_mm3: null`, while any succeeding side still uses exact `boolean` volumes and
+/// normal comparisons remain unaffected.
+#[test]
+fn a_failed_cut_falls_back_to_sampled_volume() {
+    let mut s = two_boxes();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 8, "height": 0.5, "corner": [10, 10, 9.5], "operation": "cut", "targets": ["A (2)"]}));
+    let r = super::with_cut_failures(
+        [Some("SMLib boolean: boolean::topology_intersector::p1::certified_vertex_gaps: imprinting on a face failed"), None],
+        || run(&mut s, "inspect.compare", json!({"a": "A", "b": "A (2)"})),
+    );
+    let schema = crate::schema::output_schema_for::<crate::schema::compare::Comparison>();
+    let schema = schema.as_value();
+    assert!(crate::schema::tests::conforms(schema, schema, &r), "{r} doesn't match {schema}");
+    let rs = regions(&r);
+    assert_eq!(rs.len(), 1, "{r}");
+    let g = &rs[0];
+    assert_eq!(g["side"], "only_in_a", "{g}");
+    assert_eq!(g["measured_by"], "sampled", "{g}");
+    assert!(g["not_measured"].is_null(), "{g}");
+    assert!(close(f(&g["volume_mm3"]), 40.0, 0.05), "{g}");
+    let c = &g["center"];
+    assert!((f(&c[0]) - 15.0).abs() < 0.2 && (f(&c[1]) - 14.0).abs() < 0.2 && (f(&c[2]) - 9.75).abs() < 0.1, "{g}");
+    assert!(close(f(&r["only_in_a"]["volume_mm3"]), 40.0, 0.05), "{r}");
+    assert!(
+        r["warnings"].as_array().is_some_and(|w| w
+            .iter()
+            .any(|w| w.as_str().is_some_and(|w| w.contains("certified_vertex_gaps") && w.contains("estimated by sampling")))),
+        "{r}"
+    );
+    assert!(r["verdict"].as_str().is_some_and(|v| v.contains("(sampled)") && v.contains("1 warning")), "{r}");
+
+    // One side fails, the other succeeds: mixed `sampled` and `boolean` in one comparison.
+    let mut m = moved_hole();
+    let r = super::with_cut_failures([Some("certified_vertex_gaps"), None], || run(&mut m, "inspect.compare", json!({"a": "Before", "b": "After"})));
+    assert!(crate::schema::tests::conforms(schema, schema, &r), "{r} doesn't match {schema}");
+    for g in &regions(&r) {
+        match g["side"].as_str() {
+            Some("only_in_a") => {
+                assert_eq!(g["measured_by"], "sampled", "{g}");
+                assert!(close(f(&g["volume_mm3"]), crescent(), 0.05), "{g}");
+            }
+            Some("only_in_b") => {
+                assert_eq!(g["measured_by"], "boolean", "{g}");
+                assert!(close(f(&g["volume_mm3"]), crescent(), 1e-6), "{g}");
+            }
+            _ => panic!("{g}"),
+        }
+    }
+    // Without a forced failure, exact B-rep behavior is preserved.
+    let r = run(&mut m, "inspect.compare", json!({"a": "Before", "b": "After"}));
+    assert!(regions(&r).iter().all(|g| g["measured_by"] == "boolean" && close(f(&g["volume_mm3"]), crescent(), 1e-6)), "{r}");
+}
+
+/// A cancelled cut stays `Unmeasured` (never falling back to `Sampled`).
+#[test]
+fn a_cancelled_cut_does_not_fall_back_to_sampled() {
+    let s = moved_hole();
+    let st = match s.world_state() {
+        Ok(st) => st,
+        Err(e) => panic!("{e}"),
+    };
+    let (Some(a), Some(b)) = (st.body("Before"), st.body("After")) else { panic!("the brackets are missing") };
+    let mesh_tol = solidcraft_kernel::MeshTolerance::chord(0.0025);
+    let mesh_a = a.body.mesh(&mesh_tol).unwrap();
+    let mesh_b = b.body.mesh(&mesh_tol).unwrap();
+    let c =
+        solidcraft_geom::compare::compare(&mesh_a, &mesh_b, &solidcraft_geom::compare::CompareOptions::default(), &solidcraft_geom::compare::serial);
+    assert_eq!(c.regions.len(), 2, "{:?}", c.regions);
+    let stop = solidcraft_kernel::Stop::new();
+    stop.stop();
+    let (measures, notes) = stop.within(|| super::exact_regions(&a.body, &b.body, &c, c.spacing.max(0.01)));
+    assert_eq!(measures.len(), 2);
+    assert!(measures.iter().all(|m| matches!(m, super::RegionMeasure::Unmeasured)), "{measures:?}");
+    assert_eq!(notes.iter().filter(|n| n.contains("was cancelled: its regions' volumes are not measured")).count(), 2, "{notes:?}");
+}
+
+/// A rod 5 m long and 1 mm across, compared with its copy at the finest tolerance (0.001 mm): a
+/// closed body every face of which meshes, so nothing makes its measures less certain and there
+/// is no warning. The rod's volume is π r² h = π × 0.5² × 5000 mm³; its faces are the wall and
+/// the two ends, its edges the two rims and the wall's seam, its vertices one on each rim. The
+/// kernel meshes no finer than a millionth of a body's size, so the rod's triangles lie further
+/// from its wall than the quarter of the tolerance asked for (0.00025 mm): a sum of their volume
+/// (3901.653 mm³) fell 25.3 mm³ short of the rod's, more than chord × area (3.93 mm³), and the
+/// comparison called the rod open.
+#[test]
+fn a_closed_rod_compared_at_the_finest_tolerance_has_no_warning() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 0.5, "height": 5000, "axis": "Z", "body_name": "Rod"}));
+    run(&mut s, "solid.move", json!({"bodies": ["Rod"], "translate": [0, 0, 0], "copy": true}));
+    let r = run(&mut s, "inspect.compare", json!({"a": "Rod", "b": "Rod (2)", "tolerance": 0.001}));
+    for side in ["a", "b"] {
+        let m = &r[side];
+        assert_eq!(m["closed"], true, "{m}");
+        assert_eq!((m["faces"].as_i64(), m["edges"].as_i64(), m["vertices"].as_i64()), (Some(3), Some(3), Some(2)), "{m}");
+        assert!(close(f(&m["volume_mm3"]), std::f64::consts::PI * 0.25 * 5000.0, 1e-9), "{m}");
+    }
+    assert_eq!(r["identical"], true, "{r}");
+    assert_eq!(r["warnings"], json!([]), "{r}");
+}
+
+/// A body whose comparison mesh leaves faces out (as a mesher that cannot mesh them does) is
+/// read without them: a warning names it and how many faces, in words for one. The two boxes'
+/// meshes, made as `inspect.compare` makes them, hold all six faces each and give no warning;
+/// with the top of `A` and the top and an end of `A (2)` taken out, each box gets its own count.
+#[test]
+fn faces_the_comparison_mesh_leaves_out_make_a_warning() {
+    let s = two_boxes();
+    let st = s.model.state();
+    let (Some(a), Some(b)) = (st.body("A"), st.body("A (2)")) else { panic!("the boxes are missing") };
+    let chord = solidcraft_kernel::MeshTolerance::chord(0.0025);
+    let (Ok(mesh_a), Ok(mesh_b)) = (a.body.mesh(&chord), b.body.mesh(&chord)) else { panic!("the boxes do not mesh") };
+    assert_eq!((a.body.face_count(), b.body.face_count()), (6, 6));
+    assert!(super::warnings([("A", a, &mesh_a), ("A (2)", b, &mesh_b)]).is_empty());
+    let face_at = |body: &solidcraft_doc::ModelBody, at: [f64; 3]| match body.body.face_at_point(cad_values::Vec3::new(at[0], at[1], at[2])) {
+        Ok(Some(f)) => u32::try_from(f).unwrap_or(u32::MAX),
+        other => panic!("no face of {} at {at:?}: {other:?}", body.name),
+    };
+    let without = |mesh: &solidcraft_geom::Mesh, faces: &[u32]| {
+        let mut kept = mesh.clone();
+        let _ = kept.remap_faces(|f| Ok::<_, ()>((!faces.contains(&f)).then_some(f)));
+        kept
+    };
+    let top = [20.0, 15.0, 10.0];
+    let end = [40.0, 15.0, 5.0];
+    let a_left = without(&mesh_a, &[face_at(a, top)]);
+    let b_left = without(&mesh_b, &[face_at(b, top), face_at(b, end)]);
+    assert_eq!(
+        super::warnings([("A", a, &a_left), ("A (2)", b, &b_left)]),
+        [
+            "`A`: one of its faces does not mesh, so the comparison reads its surface without them and the regions near them are unreliable",
+            "`A (2)`: 2 of its faces do not mesh, so the comparison reads its surface without them and the regions near them are unreliable",
+        ]
+    );
+    assert_eq!(super::warnings([("A", a, &mesh_a), ("A (2)", b, &b_left)]).len(), 1);
+}
+
+#[test]
+fn inspect_compare_stops_when_cancelled() {
+    let mut s = moved_hole();
+    let stop = solidcraft_kernel::Stop::new();
+    stop.stop();
+    let err = stop.within(|| s.execute("inspect.compare", &json!({"a": "Before", "b": "After"}))).unwrap_err();
+    assert!(matches!(err, crate::EngineError::Cancelled(_)), "{err:?}");
 }

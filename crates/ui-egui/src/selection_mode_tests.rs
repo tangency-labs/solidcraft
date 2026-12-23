@@ -1,6 +1,6 @@
+use cad_values::Vec3;
 use serde_json::json;
 use solidcraft_engine::{PickMode, Sel};
-use solidcraft_kernel::api::record::Vec3;
 
 use crate::scenario::Harness;
 use crate::viewport::Hit;
@@ -136,8 +136,10 @@ fn the_filter_narrows_the_mode() {
     set_mode(&mut h, PickMode::Sketch);
     assert!(!allowed(&h, &top) && !allowed(&h, &edge) && allowed(&h, &curve));
     // Sketch geometry is a sketch's own: no plane, axis or construction point.
-    let plane = Hit::Plane { name: "XY".into(), point: Vec3::ZERO };
-    for construction in [plane.clone(), Hit::Axis { name: "Z".into() }, Hit::ConstructionPoint { name: "Point1".into() }] {
+    let plane = Hit::Plane { name: "XY".into(), point: Vec3::ZERO, feature: None };
+    for construction in
+        [plane.clone(), Hit::Axis { name: "Z".into(), feature: None }, Hit::ConstructionPoint { name: "Point1".into(), feature: None }]
+    {
         assert!(!allowed(&h, &construction), "{construction:?}");
     }
     set_mode(&mut h, PickMode::Faces);
@@ -199,7 +201,7 @@ fn the_mode_through_commands_ui_set_and_saved_preferences() {
 }
 
 /// The navigation bar's selection-mode slot (#6585): a menu row runs `select.mode`, and the slot
-/// shows the mode's icon and name. The menu lists the five modes that pick from the model, then
+/// shows the mode's icon, a small button like its neighbours (owner, 12-09). The menu lists the five modes that pick from the model, then
 /// sketch geometry.
 #[test]
 fn the_bar_slot_switches_the_mode_and_shows_it() {
@@ -221,7 +223,8 @@ fn the_bar_slot_switches_the_mode_and_shows_it() {
         assert!(h.app.session.log.iter().skip(log).any(|line| line == &echo), "{mode:?}: select.mode was not run");
         let icon = crate::navigation_slots::selection_mode_icons().find(|(m, _)| *m == mode).unwrap().1;
         assert_eq!(slot.current_icon(crate::navigation_slots::value(&h.app.ui, slot)), icon);
-        assert_eq!(crate::navigation_bar_view::slot_text(&h.app, slot), h.app.tr_by_id(crate::selection_mode::label_id(mode)));
+        // Icon only by default: the button's text is the slot's name, which its tooltip shows with the mode's.
+        assert_eq!(crate::navigation_bar_view::slot_text(&h.app, slot), h.app.tr_by_id(slot.label));
     }
     // Render picks through its own filter, and an open sketch its own geometry: the slot leaves
     // the bar in both.
@@ -246,6 +249,7 @@ fn hover_lights_what_a_click_would_pick() {
     let (_, cube) = stacked(&mut h);
     let top = face(&h, "Base", true);
     set_mode(&mut h, PickMode::Features);
+    name_under(&mut h, &top);
     let shown = |h: &Harness, sel: Sel| crate::viewport::displayed_selection(&h.app, &sel);
     let lit = crate::selection_mode::hovered(&h.app, Some(&top));
     assert!(!lit.is_empty() && lit.iter().all(|s| matches!(s, Sel::Face { .. })), "{lit:?}");
@@ -259,6 +263,68 @@ fn hover_lights_what_a_click_would_pick() {
     h.frames(1);
     assert!(h.app.dialog.is_some());
     assert!(crate::selection_mode::hovered(&h.app, Some(&top)).is_empty());
+}
+
+/// Puts the pointer on `hit` and has the face names its light needs worked out, as the frames after
+/// do.
+fn name_under(h: &mut Harness, hit: &Hit) {
+    crate::timeline::finish_naming();
+    h.app.viewport.hover = Some(hit.clone());
+    crate::timeline::name_followed(&h.app);
+    crate::timeline::finish_naming();
+}
+
+/// In the Features mode the pointer over a body nobody named, as after a command, works out no
+/// face names: nothing lights at first, then the faces of the face's own feature once a thread has
+/// worked the names out, the pointer holding still. A click does not settle for less meanwhile: it
+/// takes the face's own feature, not the one that made the body.
+#[test]
+fn hovering_in_the_features_mode_does_not_name_a_body_nobody_named() {
+    use solidcraft_engine::doc::naming::{face_names, face_names_ready};
+    let plate = || {
+        let mut h = Harness::new();
+        set_mode(&mut h, PickMode::Features);
+        h.app.run("solid.box", json!({"length": 60, "width": 40, "height": 10, "corner": [0, 0, 0], "body_name": "Base"})).unwrap();
+        h.app.run("solid.hole", json!({"position": [30, 20, 10], "diameter": 8, "depth": "10 mm"})).unwrap();
+        // Exact names of the cut can already be resolved when its evaluation is cached. An in-place
+        // Move keeps its naming history instead of detaching it for the cache, so the hover meets a
+        // genuinely unnamed body while the hole stays the wall's maker.
+        h.app.run("solid.move", json!({"bodies": ["Base"], "translate": [1, 0, 0]})).unwrap();
+        let ids: Vec<u64> = h.app.session.doc.features.iter().map(|f| f.id).collect();
+        crate::timeline::finish_naming();
+        // The body's own feature is the one that last changed it; the hole still made the wall.
+        let block = crate::open_meshing::session_world(&h.app.session).body("Base").unwrap().feature;
+        (h, block, ids[1])
+    };
+    // The hole's wall, found on another plate, so nobody asks these for their names.
+    let (twin, _, made) = plate();
+    let twin = crate::open_meshing::session_world(&twin.app.session);
+    let index = face_names(twin.body("Base").unwrap())
+        .iter()
+        .position(|name| solidcraft_engine::doc::persistent_name::made_by(name) == Some(made))
+        .expect("the hole's wall");
+    let wall = Hit::Face { body: "Base".into(), index, point: Vec3::new(35.0, 20.0, 5.0) };
+    let named = |h: &Harness| face_names_ready(crate::open_meshing::session_world(&h.app.session).body("Base").unwrap()).is_some();
+
+    let (mut h, _, hole) = plate();
+    h.app.viewport.hover = Some(wall.clone());
+    assert!(!named(&h), "nobody named the body");
+    assert!(crate::selection_mode::hovered(&h.app, Some(&wall)).is_empty(), "nothing lights while the feature is not known");
+    let known = crate::viewport::followed_names_known(&h.app);
+    assert!(!named(&h), "the hover worked the names out");
+    assert!(crate::timeline::name_followed(&h.app), "a thread works them out, and the window keeps drawing");
+    crate::timeline::finish_naming();
+    assert!(named(&h));
+    assert_ne!(crate::viewport::followed_names_known(&h.app), known, "the highlight is made again");
+    let lit = crate::selection_mode::hovered(&h.app, Some(&wall));
+    assert!(!lit.is_empty(), "the feature's faces light");
+    assert_eq!(lit, crate::viewport::displayed_selection(&h.app, &Sel::Feature { id: hole }));
+
+    let (h, block, hole) = plate();
+    let hover = crate::selection_mode::whole_pick(&h.app, "Base", index, crate::selection_mode::For::Hover);
+    assert_eq!(hover, Some(Sel::Feature { id: block }), "the body's feature stands in under the pointer");
+    assert!(!named(&h));
+    assert_eq!(picks(&h, &wall), Some(Sel::Feature { id: hole }), "a click takes the face's own");
 }
 
 /// A real click on the model selects the mode's object; Select Other offers a body behind a face
@@ -312,4 +378,143 @@ fn pick_filters_count_toggle_and_reset_without_changing_the_mode() {
     app.ui.lasso_select = true;
     super::reset_filters(&mut app);
     assert_eq!((super::filters_off(&app), app.ui.lasso_select, app.ui.pick_mode), (0, false, PickMode::Bodies));
+}
+
+/// Pick only in this sketch (#29459): off, every pick is as before; on, a pick in the edited sketch
+/// keeps only its own curves, points and profiles and an origin axis that is its own x or y. Tools
+/// that reach into the model and dialogs other than the sketch's own still pick everything.
+#[test]
+fn pick_only_in_this_sketch_keeps_picks_to_the_edited_sketch() {
+    use crate::sketch_pick_scope::{applies, keep_inside};
+    use cad_values::Vec2;
+    let mut h = Harness::new();
+    stacked(&mut h);
+    let other = h.app.run("sketch.create", json!({"plane": "XZ"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.line", json!({"points": [[0, 0], [10, 10]]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let own = h.app.run("sketch.create", json!({"plane": "XY"})).unwrap()["sketch"].as_u64().unwrap();
+    h.frames(1);
+    assert_eq!(crate::sketch_view::active_sketch(&h.app), Some(own));
+    let curve = |sketch| Hit::SketchCurve { sketch, id: "l1".into(), straight: true, point: Vec3::ZERO, ink_frame: None };
+    let axis = |name: &str| Hit::Axis { name: name.into(), feature: None };
+    let top = face(&h, "Base", true);
+    let all = vec![
+        curve(own),
+        Hit::SketchPoint { sketch: own, id: "origin".into(), at: Vec2::ZERO },
+        Hit::Profile { sketch: own, index: 0 },
+        axis("X"),
+        axis("Z"),
+        Hit::Axis { name: "X".into(), feature: Some(1) },
+        curve(other),
+        top.clone(),
+        Hit::Edge { body: "Base".into(), index: 0, mid: Vec3::ZERO, point: Vec3::ZERO },
+        Hit::Vertex { body: "Base".into(), point: Vec3::ZERO },
+        Hit::Plane { name: "XZ".into(), point: Vec3::ZERO, feature: None },
+    ];
+    assert_eq!(keep_inside(&h.app, None, all.clone()), all, "off by default");
+    h.app.preferences.sketch_picks_inside_only = true;
+    assert_eq!(keep_inside(&h.app, None, all.clone()), all[..4].to_vec());
+
+    // A real pick over the box's top face finds the face only with the option off.
+    h.call("ui.view", json!({"view": "fit"}));
+    h.frames(2);
+    let at = h.at(&json!({"world": [30, 20, 20]})).unwrap();
+    let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+    let pos = egui::pos2(at[0] as f32, at[1] as f32);
+    assert!(!crate::viewport::pick(&h.app, &proj, pos).iter().any(|hit| matches!(hit, Hit::Face { .. })));
+    h.app.preferences.sketch_picks_inside_only = false;
+    assert!(crate::viewport::pick(&h.app, &proj, pos).iter().any(|hit| matches!(hit, Hit::Face { .. })));
+    h.app.preferences.sketch_picks_inside_only = true;
+
+    // Drawing tools stay inside; tools and dialogs that take model geometry reach it.
+    h.app.start("sketch.line");
+    h.frames(1);
+    assert!(applies(&h.app, h.app.tool.as_ref()));
+    h.app.start("sketch.include_3d");
+    h.frames(1);
+    assert!(!applies(&h.app, h.app.tool.as_ref()));
+    h.app.tool = None;
+    h.app.start("sketch.project");
+    h.frames(1);
+    assert!(h.app.dialog.is_some());
+    assert!(!applies(&h.app, None));
+    h.app.dialog = None;
+
+    // In a sketch on the box's top face the model's X axis isn't the sketch's own.
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("sketch.create", json!({"plane": {"face": [30, 20, 20]}, "project_edges": false})).unwrap();
+    h.frames(1);
+    assert_eq!(keep_inside(&h.app, None, vec![axis("X"), top]), Vec::<Hit>::new());
+}
+
+/// Pick only in this sketch (#29459): Include 3D Geometry still picks another sketch's point when
+/// its click is handled (the tool is then out of `app.tool`), and an idle click takes the edited
+/// sketch's own point even where another sketch's point lies nearer.
+#[test]
+fn pick_only_in_this_sketch_lets_include_3d_reach_out_and_keeps_the_own_point() {
+    let mut h = Harness::new();
+    let src = h.app.run("sketch.create", json!({"plane": "XY"})).unwrap()["sketch"].as_u64().unwrap();
+    let theirs = h.app.run("sketch.point", json!({"point": [25, 15]})).unwrap()["point"].as_str().unwrap().to_string();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let dst = h.app.run("sketch.create", json!({"plane": "XY", "offset": 60})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.preferences.sketch_picks_inside_only = true;
+    h.app.cam.yaw = 0.6;
+    h.app.cam.pitch = 0.5;
+    h.app.cam.target = Vec3::new(25.0, 15.0, 30.0);
+    h.app.cam.distance = 180.0;
+    h.app.start("sketch.include_3d");
+    h.frames(2);
+    let at = h.at(&json!({"world": [25, 15, 0]})).unwrap();
+    h.call("ui.click", json!({"x": at[0], "y": at[1]}));
+    h.frames(2);
+    let wires = |h: &Harness| crate::open_meshing::session_world(&h.app.session).sketch(dst).unwrap().sketch.wires.len();
+    assert_eq!(wires(&h), 1, "Include 3D Geometry takes the other sketch's point with the option on");
+    h.app.tool = None;
+
+    // Another sketch's point nearer the pointer than the edited sketch's own one.
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let own_sketch = h.app.run("sketch.create", json!({"plane": "XY"})).unwrap()["sketch"].as_u64().unwrap();
+    let own = h.app.run("sketch.point", json!({"point": [25.8, 15]})).unwrap()["point"].as_str().unwrap().to_string();
+    h.frames(2);
+    let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+    let screen = |p: Vec3| proj.to_screen(p).unwrap();
+    let (s_theirs, s_own) = (screen(Vec3::new(25.0, 15.0, 0.0)), screen(Vec3::new(25.8, 15.0, 0.0)));
+    let apart = s_theirs.distance(s_own);
+    assert!((3.0..6.0).contains(&apart), "the two points are {apart} px apart");
+    let pos = s_theirs + (s_theirs - s_own).normalized() * 1.0;
+    let first = |h: &Harness| {
+        crate::viewport::pick(&h.app, &proj, pos).into_iter().find_map(|hit| match hit {
+            Hit::SketchPoint { sketch, id, .. } => Some((sketch, id)),
+            _ => None,
+        })
+    };
+    h.app.preferences.sketch_picks_inside_only = false;
+    assert_eq!(first(&h), Some((src, theirs)), "off: the nearer point of the other sketch");
+    h.app.preferences.sketch_picks_inside_only = true;
+    assert_eq!(first(&h), Some((own_sketch, own)), "on: the sketch's own point");
+}
+
+/// Pick only in this sketch (#29459): a click inside the edited sketch's profile takes it, though
+/// another sketch's smaller profile there would otherwise win.
+#[test]
+fn pick_only_in_this_sketch_takes_its_own_profile_under_a_smaller_one() {
+    let mut h = Harness::new();
+    let other = h.app.run("sketch.create", json!({"plane": "XY"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.circle.center", json!({"center": [25, 15], "radius": 3})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let own = h.app.run("sketch.create", json!({"plane": "XY"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.circle.center", json!({"center": [25, 15], "radius": 10})).unwrap();
+    h.call("ui.view", json!({"view": "fit"}));
+    h.frames(2);
+    let at = h.at(&json!({"world": [26.5, 15, 0]})).unwrap();
+    let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+    let profile = |h: &Harness| {
+        crate::viewport::pick(&h.app, &proj, egui::pos2(at[0] as f32, at[1] as f32)).into_iter().find_map(|hit| match hit {
+            Hit::Profile { sketch, .. } => Some(sketch),
+            _ => None,
+        })
+    };
+    assert_eq!(profile(&h), Some(other), "off: the smaller profile of the other sketch");
+    h.app.preferences.sketch_picks_inside_only = true;
+    assert_eq!(profile(&h), Some(own), "on: the sketch's own profile");
 }

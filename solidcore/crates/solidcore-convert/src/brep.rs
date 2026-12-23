@@ -209,12 +209,45 @@ fn undefined(t: &mut TopologyData) {
 /// # Errors
 ///
 /// [`Unsupported::Invalid`] for a record that fails its validation or a tolerance past the
-/// kernel's limit; [`Unsupported::NotYet`] for wire and vertex shells, wire edges and traced
+/// kernel's limit; [`Unsupported::NotYet`] for wire edges embedded in a face shell and traced
 /// intersection curves, and for an untrusted record whose topology the healer changed (its
 /// record order is then not known: [`to_kernel_body`] gives the body alone);
 /// [`Unsupported::Kernel`] for a step the kernel refuses.
 pub fn to_kernel(k: &mut Kernel, record: &r::Brep, trusted: bool) -> R<(Brep, Order)> {
     to_kernel_with_bare_uses(k, record, trusted, &[])
+}
+
+/// Like [`to_kernel`], keeping each region's shell order as `record` lists it without running
+/// [`solidcore::topology::brep::enclosing::put_enclosing_shells_first`] ray-cast containment
+/// tests.
+///
+/// The record's regions are taken to list their enclosing shell first, as the record defines it
+/// (`Region::shells[0]`) and as [`to_record`] writes it. A record whose first shell does not
+/// geometrically enclose the others gives a body that fails `AssertValid` test 12, so a caller
+/// that checks validity, casts rays, or passes the body on without knowing the shell order should
+/// use [`to_kernel`]. For an untrusted record (`trusted == false`), the healer may still change
+/// the body.
+///
+/// # Errors
+///
+/// As [`to_kernel`], except containment-test errors from
+/// [`solidcore::topology::brep::enclosing::put_enclosing_shells_first`] (such as
+/// `MAX_CONTAINMENT_TESTS` or ray-classification failures) are not produced.
+pub fn to_kernel_enclosing_first(
+    k: &mut Kernel,
+    record: &r::Brep,
+    trusted: bool,
+) -> R<(Brep, Order)> {
+    ordered(build(k, record, trusted, &[], &[], false)?)
+}
+
+fn ordered((b, order): (Brep, Option<Order>)) -> R<(Brep, Order)> {
+    match order {
+        Some(order) => Ok((b, order)),
+        None => Err(Unsupported::NotYet(
+            "the healer changed the record's topology, so its record order is not known",
+        )),
+    }
 }
 
 /// The record built as the kernel's body, as [`to_kernel`], without its record order: an
@@ -224,7 +257,7 @@ pub fn to_kernel(k: &mut Kernel, record: &r::Brep, trusted: bool) -> R<(Brep, Or
 ///
 /// As [`to_kernel`], except for the healer's changes.
 pub fn to_kernel_body(k: &mut Kernel, record: &r::Brep, trusted: bool) -> R<Brep> {
-    build(k, record, trusted, &[], &[]).map(|(b, _)| b)
+    build(k, record, trusted, &[], &[], true).map(|(b, _)| b)
 }
 
 /// [`to_kernel`] of a record whose blend faces `unchecked` (record face indices, sorted) were
@@ -241,12 +274,7 @@ pub fn to_kernel_unchecked(
     trusted: bool,
     unchecked: &[usize],
 ) -> R<(Brep, Order)> {
-    match build(k, record, trusted, &[], unchecked)? {
-        (b, Some(order)) => Ok((b, order)),
-        (_, None) => Err(Unsupported::NotYet(
-            "the healer changed the record's topology, so its record order is not known",
-        )),
-    }
+    ordered(build(k, record, trusted, &[], unchecked, true)?)
 }
 
 /// [`to_kernel`], the uses `bare` names (each `(face, loop, position)`, sorted) going without
@@ -264,12 +292,7 @@ pub fn to_kernel_with_bare_uses(
     trusted: bool,
     bare: &[(u32, u32, u32)],
 ) -> R<(Brep, Order)> {
-    match build(k, record, trusted, bare, &[])? {
-        (b, Some(order)) => Ok((b, order)),
-        (_, None) => Err(Unsupported::NotYet(
-            "the healer changed the record's topology, so its record order is not known",
-        )),
-    }
+    ordered(build(k, record, trusted, bare, &[], true)?)
 }
 
 /// The body, and its record order unless the healer changed its topology. The kernel makes
@@ -284,6 +307,7 @@ fn build(
     trusted: bool,
     bare: &[(u32, u32, u32)],
     unchecked: &[usize],
+    order_shells: bool,
 ) -> R<(Brep, Option<Order>)> {
     record
         .validate_built()
@@ -348,7 +372,9 @@ fn build(
             && b.edge_list() == order.edges.as_slice()
             && b.vertex_list() == order.vertices.as_slice()
     };
-    put_enclosing_shells_first(k, &mut b)?;
+    if order_shells {
+        put_enclosing_shells_first(k, &mut b)?;
+    }
     // the body is assembled field by field, so its cached topology (each face's shell, each
     // loop's edges) was never derived; rebuilt last, as `Body::from_smb` does before handing out
     b.refresh_cached_topology();
@@ -453,16 +479,22 @@ fn data(k: &Kernel, rec: &r::Brep, bare: &[(u32, u32, u32)]) -> R<BrepData> {
     };
 
     // Regions and shells: each region gets its own copy of each shell it lists.
-    let enclosed_by = |s: u32| {
+    let outside_of = |s: u32| {
         rec.regions
             .iter()
             .enumerate()
-            .skip(1)
-            .find(|(_, g)| g.shells.first() == Some(&s))
+            .find(|(ri, g)| {
+                g.shells
+                    .iter()
+                    .enumerate()
+                    .any(|(pos, &x)| x == s && (*ri == 0 || pos > 0))
+            })
             .map(|(i, _)| i)
     };
     let listed = |s: u32| rec.regions.iter().filter(|g| g.shells.contains(&s)).count();
     let mut start_shell = 0u64;
+    // Each wire shell's data index and record edges, their edgeuses made after the faces'.
+    let mut wire_shells: Vec<(u64, &[u32])> = Vec::new();
     for (ri, region) in rec.regions.iter().enumerate() {
         let mut rd = RegionData::default();
         rd.start_shell = start_shell;
@@ -473,23 +505,47 @@ fn data(k: &Kernel, rec: &r::Brep, bare: &[(u32, u32, u32)]) -> R<BrepData> {
         start_shell += rd.num_shells;
         d.regions.push(rd);
         for (pos, &s) in region.shells.iter().enumerate() {
-            let r::Shell::Faces { faces, wires } = at(&rec.shells, s)? else {
-                return Err(Unsupported::NotYet("wire and vertex shells"));
+            let faces = match at(&rec.shells, s)? {
+                r::Shell::Faces { faces, wires } => {
+                    if !wires.is_empty() {
+                        return Err(Unsupported::NotYet("wire edges embedded in a shell"));
+                    }
+                    faces
+                }
+                r::Shell::Wire { edges } => {
+                    let mut sd = ShellData::default();
+                    sd.shell_type = 1;
+                    sd.edge = u64::from(
+                        *edges
+                            .first()
+                            .ok_or(Unsupported::Invalid("an empty wire shell"))?,
+                    );
+                    undefined(&mut sd.topology);
+                    wire_shells.push((int(d.shells.len())?, edges.as_slice()));
+                    d.shells.push(sd);
+                    continue;
+                }
+                r::Shell::Vertex { vertex } => {
+                    let mut sd = ShellData::default();
+                    sd.shell_type = 2;
+                    sd.vertex = u64::from(*vertex);
+                    undefined(&mut sd.topology);
+                    d.shells.push(sd);
+                    continue;
+                }
             };
-            if !wires.is_empty() {
-                return Err(Unsupported::NotYet("wire edges embedded in a shell"));
-            }
             let uses: Vec<(u32, bool)> = if listed(s) == 2 {
-                // A closed shell: its normals (out of the material) point into the region that
-                // is not material. As the outer shell of region ri the shell encloses ri; as an
-                // inner shell ri lies outside it.
-                let inside = enclosed_by(s)
-                    .ok_or(Unsupported::Invalid("a closed shell encloses no region"))?;
-                let inside_is_void = rec.regions.get(inside).is_some_and(|g| g.void);
+                // A closed shell: its normals (out of the enclosed region, or into a cavity in
+                // material) point into the outside region unless it is material. As the outer
+                // shell of region ri the shell encloses ri; as an inner shell ri lies outside it.
+                let outside = outside_of(s)
+                    .ok_or(Unsupported::Invalid("a closed shell has no outside region"))?;
+                let cavity_in_material =
+                    outside > 0 && rec.regions.get(outside).is_some_and(|g| !g.void);
                 let normals_into_this = if pos == 0 && ri > 0 {
-                    inside_is_void
+                    cavity_in_material
                 } else {
-                    !inside_is_void
+                    !cavity_in_material
                 };
                 faces
                     .iter()
@@ -724,6 +780,34 @@ fn data(k: &Kernel, rec: &r::Brep, bare: &[(u32, u32, u32)]) -> R<BrepData> {
                 }
             }
             d.loops.push(ld);
+        }
+    }
+
+    // Wire edges after the faces' edgeuses: one edgeuse each on its wire shell, the edge's
+    // only use, its radial cycle the edgeuse's two sides.
+    for (shell, edges) in wire_shells {
+        for &e in edges {
+            let here = i64::try_from(eu).map_err(|_| Unsupported::Invalid("count"))?;
+            let ed = d
+                .edges
+                .get_mut(e as usize)
+                .ok_or(Unsupported::Invalid("edge"))?;
+            if ed.prim_eu != NO_OBJECT as i64 {
+                return Err(Unsupported::Invalid("a wire edge listed twice"));
+            }
+            ed.prim_eu = here;
+            let mut ud = EuData::default();
+            ud.eu_type = 2;
+            ud.edge = u64::from(e);
+            ud.shell = shell;
+            ud.orientation = 1;
+            ud.downward_lu = false;
+            undefined(&mut ud.topology);
+            ud.next_eu = -here - 1;
+            ud.mate_next_eu = here;
+            ud.uv_curve = NO_OBJECT;
+            d.edgeuses.push(ud);
+            eu += 1;
         }
     }
 

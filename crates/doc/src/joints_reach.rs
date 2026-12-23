@@ -2,12 +2,13 @@
 //! point of it reaches a target (and an axis of it points a given way), every value within its
 //! limits, motion links followed, and the closed loops those values are in kept closed.
 
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::f64::consts::{PI, TAU};
 
-use solidcraft_kernel::api::record::Vec3;
+use cad_values::Vec3;
 use solidcraft_sketch::linalg;
 
 use super::{
@@ -37,6 +38,24 @@ pub struct Reach {
     /// component shows in: an occurrence inside a linked subassembly is the same in every
     /// occurrence of that subassembly. Empty: the first occurrence of each component above it.
     pub path: Vec<u64>,
+    /// Which joints of its chain may move (with `joints`, only those of them given).
+    pub scope: ReachScope,
+}
+
+/// Which joints of an occurrence's chain a reach moves: `joint.reach`'s `scope`, and what a drag
+/// in Assemble mode moves (its Drag choice).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ReachScope {
+    /// Every joint on its chain.
+    #[default]
+    Chain,
+    /// Only the joints of its chain with both ends inside the sub-assembly it sits in (the
+    /// component that places it): the sub-assembly stays where it is in the assembly. An
+    /// occurrence at the top of the assembly moves its whole chain.
+    Subassembly,
+    /// Only its own joint: the nearest joint up its chain that moves (one fixed rigidly to a
+    /// moving part moves that part's joint).
+    Joint,
 }
 
 /// How a reach ended.
@@ -137,6 +156,7 @@ fn reach_with(doc: &Document, st: &ModelState, r: &Reach, frame: Option<&mut Fra
     // moves for an occurrence inside a subassembly: the copy a flexible occurrence's joints
     // move, or the subassembly's occurrence, with the point carried to that one's frame.
     let expanded = super::placed::expand(doc, st);
+    let asked = r.occurrence;
     let (occurrence, carried) = super::placed::stand_in(doc, expanded.as_ref(), r.occurrence, &r.path);
     let stood;
     let r = if occurrence == r.occurrence {
@@ -148,8 +168,12 @@ fn reach_with(doc: &Document, st: &ModelState, r: &Reach, frame: Option<&mut Fra
     };
     let asm = expanded.as_ref().map_or(&doc.assembly, |x| &x.assembly);
     let start = expanded.as_ref().map(|x| x.start()).unwrap_or_default();
+    let held_contents = doc.held_joints(st);
+    // As the solve takes them: two occurrences several joints lock together are one rigid joint,
+    // which adds no values to the chain or its loops.
+    let collapsed = super::rigid_pairs::collapse(doc, asm, st, &Held::new(), &held_contents);
+    let asm = collapsed.as_ref().map_or(asm, |c| &c.assembly);
     let vals = joint_values(asm);
-    let held_contents = doc.rigid_group_joints();
     let built = build(doc, asm, st, &held_contents, &vals, &mut Solution::default(), start);
     let tree = &built.tree;
     if tree.fixed.contains_key(&r.occurrence) {
@@ -158,28 +182,65 @@ fn reach_with(doc: &Document, st: &ModelState, r: &Reach, frame: Option<&mut Fra
     if !tree.parent.contains_key(&r.occurrence) {
         return Err("no joint places it: it is not connected to anything grounded (ground a part, or join it to a grounded part)".into());
     }
+    // The solve places it through a hold of its own joined group, which nothing fixed reaches: a
+    // drive of that group moves nothing (#26373), so a drag that would move it says the same.
+    if built.afloat.contains(&r.occurrence) {
+        return Err("it is not connected to anything grounded (ground a part, or join it to a grounded part)".into());
+    }
     let linked: BTreeSet<(u64, usize)> = asm.links.iter().map(|l| (l.b, l.ib)).collect();
     let allowed = |id: &u64| r.joints.as_ref().is_none_or(|js| js.contains(id));
-    let path: BTreeSet<u64> = tree.path(r.occurrence).1.iter().map(|(k, _)| *k).collect();
+    let up = tree.path(r.occurrence).1;
+    // Under `Subassembly`: the component that places what was asked for (before a stand-in took
+    // its place), 0 at the top of the assembly. A joint is inside it when both its sides sit in
+    // it: a side is on the part its `inside` path ends at, and a side on a copy (in a flexible
+    // linked subassembly) on the design's occurrence the copy stands for.
+    let within = doc.occurrences.iter().find(|o| o.id == asked).map_or(0, |o| o.parent);
+    let part_of = |side: &super::JointOrigin| {
+        let part = side.part();
+        expanded.as_ref().and_then(|x| x.copied(part)).unwrap_or(part)
+    };
+    let sits_in = |o: u64| doc.occurrences.iter().any(|x| x.id == o && doc.inside_component(x.parent, within));
+    let inside = |id: &u64| within == 0 || asm.joints.iter().find(|j| j.id == *id).is_some_and(|j| sits_in(part_of(&j.a)) && sits_in(part_of(&j.b)));
+    let path: BTreeSet<u64> = match r.scope {
+        ReachScope::Chain => up.iter().map(|(k, _)| *k).collect(),
+        // The joints of the chain inside the subassembly. At the top: the whole chain.
+        ReachScope::Subassembly => up.iter().map(|(k, _)| *k).filter(|k| inside(k)).collect(),
+        ReachScope::Joint => up
+            .iter()
+            .map(|(k, _)| *k)
+            .find(|k| tree.joints.get(k).is_some_and(|j| (0..j.kind.dofs().len()).any(|i| !linked.contains(&(*k, i)))))
+            .into_iter()
+            .collect(),
+    };
     // The values that move it: those of the joints on its chain (the ones given), a linked one
     // through the start of its link chain (given or not), and the starts given of the chain's
     // other linked values.
     let chosen: BTreeSet<u64> = path.iter().copied().filter(allowed).collect();
+    // A motion link can carry a value in from a joint outside the scope (the joint driving it):
+    // under a scope only the joints in it move toward the point.
+    let in_scope = |id: &u64| match r.scope {
+        ReachScope::Chain => true,
+        ReachScope::Subassembly => inside(id),
+        ReachScope::Joint => path.contains(id),
+    };
     let mut drive: Vec<(u64, usize)> = Vec::new();
     for j in chosen.iter().filter_map(|id| tree.joints.get(id)) {
         drive.extend((0..j.kind.dofs().len()).map(|i| (j.id, i)).filter(|v| !linked.contains(v)));
     }
     let starts = link_chains(asm, tree, &path, &linked).1.into_iter().filter(|v| allowed(&v.0));
-    for v in link_chains(asm, tree, &chosen, &linked).1.into_iter().chain(starts) {
+    for v in link_chains(asm, tree, &chosen, &linked).1.into_iter().chain(starts).filter(|v| in_scope(&v.0)) {
         if !drive.contains(&v) {
             drive.push(v);
         }
     }
     if drive.is_empty() {
-        return Err(if r.joints.is_some() {
-            "none of the joints given moves it"
-        } else {
-            "no joint on its chain moves (rigid, or set by motion links)"
+        return Err(match (r.scope, r.joints.is_some()) {
+            (ReachScope::Chain, true) => "none of the joints given moves it",
+            (ReachScope::Chain, false) => "no joint on its chain moves (rigid, or set by motion links)",
+            // The scope has joints that move, but `joints` leaves them all out.
+            (_, true) if !path.is_empty() && chosen.is_empty() => "none of the joints given is in the scope asked for",
+            (ReachScope::Subassembly, _) => "no joint inside its subassembly moves it",
+            (ReachScope::Joint, _) => "its own joint doesn't move (rigid, or set by a motion link)",
         }
         .into());
     }
@@ -310,7 +371,7 @@ fn reach_with(doc: &Document, st: &ModelState, r: &Reach, frame: Option<&mut Fra
             for (k, (((id, i), v), (lo, hi))) in vars.iter().zip(&x).zip(&bounds).enumerate() {
                 let column = |row: usize| jac.get(row * n + k).copied().unwrap_or(0.0);
                 let pull: f64 = -(0..mt).map(|row| column(row) * res.get(row).copied().unwrap_or(0.0)).sum::<f64>();
-                let eps = 1e-6 * (0..mt).map(|row| column(row).powi(2)).sum::<f64>().sqrt() * miss(&res);
+                let eps = 1e-6 * (0..mt).map(|row| column(row).det_powi(2)).sum::<f64>().sqrt() * miss(&res);
                 let at = |b: f64| b.is_finite() && (v - b).abs() <= 1e-9 * b.abs().max(1.0);
                 if at(*hi) && pull > eps {
                     out.limits.push((*id, *i, true));
@@ -351,7 +412,7 @@ fn reach_with(doc: &Document, st: &ModelState, r: &Reach, frame: Option<&mut Fra
                 };
                 let (Some(up), Some(down)) = (nudged(1e-6), nudged(-1e-6)) else { continue };
                 let pull: f64 = -up.iter().zip(&down).zip(&res).map(|((a, b), r)| (a - b) / 2e-6 * r).sum::<f64>();
-                let eps = 1e-6 * up.iter().zip(&down).map(|(a, b)| ((a - b) / 2e-6).powi(2)).sum::<f64>().sqrt() * miss(&res);
+                let eps = 1e-6 * up.iter().zip(&down).map(|(a, b)| ((a - b) / 2e-6).det_powi(2)).sum::<f64>().sqrt() * miss(&res);
                 if at(hi) && pull > eps {
                     out.limits.push((*id, *i, true));
                 } else if at(lo) && pull < -eps {
@@ -421,16 +482,16 @@ impl Quat {
     /// The turn by the rotation vector `w`: |w| radians about its direction.
     fn exp([x, y, z]: [f64; 3]) -> Quat {
         let t = (x * x + y * y + z * z).sqrt();
-        let (s, c) = (t / 2.0).sin_cos();
+        let (s, c) = (t / 2.0).det_sin_cos();
         let k = if t < 1e-12 { 0.5 } else { s / t };
         Quat([c, x * k, y * k, z * k])
     }
 
     /// A ball joint's turn for its (yaw, pitch, roll): about z, then y, then z (`motion`).
     fn zyz([a, b, c]: [f64; 3]) -> Quat {
-        let (sa, ca) = (a / 2.0).sin_cos();
-        let (sb, cb) = (b / 2.0).sin_cos();
-        let (sc, cc) = (c / 2.0).sin_cos();
+        let (sa, ca) = (a / 2.0).det_sin_cos();
+        let (sb, cb) = (b / 2.0).det_sin_cos();
+        let (sc, cc) = (c / 2.0).det_sin_cos();
         Quat([ca, 0.0, 0.0, sa]).mul(Quat([cb, 0.0, sb, 0.0])).mul(Quat([cc, 0.0, 0.0, sc]))
     }
 
@@ -446,20 +507,20 @@ impl Quat {
         let (r00, r10) = (1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y + w * z));
         // Not acos(r22): that rounds a turn under about 1e-8 to none, and a finite difference
         // there sees nothing tilt.
-        let sin_b = r02.hypot(r12);
-        let b = sin_b.atan2(r22);
+        let sin_b = r02.det_hypot(r12);
+        let b = sin_b.det_atan2(r22);
         if sin_b > 1e-12 {
-            let (a, c) = (r12.atan2(r02), r21.atan2(-r20));
+            let (a, c) = (r12.det_atan2(r02), r21.det_atan2(-r20));
             let one = [wrap(a, a0), wrap(b, b0), wrap(c, c0)];
             let two = [wrap(a + PI, a0), wrap(-b, b0), wrap(c + PI, c0)];
             let off = |v: &[f64; 3]| (v[0] - a0).abs() + (v[1] - b0).abs() + (v[2] - c0).abs();
             if off(&two) < off(&one) { two } else { one }
         } else if r22 > 0.0 {
             // Pitch 0: only yaw + roll is known; yaw stays.
-            [a0, wrap(0.0, b0), wrap(r10.atan2(r00) - a0, c0)]
+            [a0, wrap(0.0, b0), wrap(r10.det_atan2(r00) - a0, c0)]
         } else {
             // Pitch 180°: only roll − yaw is known; yaw stays.
-            [a0, wrap(PI, b0), wrap(a0 + r10.atan2(-r00), c0)]
+            [a0, wrap(PI, b0), wrap(a0 + r10.det_atan2(-r00), c0)]
         }
     }
 }
@@ -479,7 +540,7 @@ pub fn ball_values_from_rotation_vector(turn: Vec3, near: [f64; 3]) -> Option<[f
 /// small turn changes its yaw and roll a lot.
 pub(super) fn ball_turn_between(a: [f64; 3], b: [f64; 3]) -> f64 {
     let [w, x, y, z] = Quat::zyz(a).conj().mul(Quat::zyz(b)).0;
-    2.0 * (x * x + y * y + z * z).sqrt().atan2(w.abs())
+    2.0 * (x * x + y * y + z * z).sqrt().det_atan2(w.abs())
 }
 
 /// `t` moved by whole turns to lie nearest `near`.
@@ -792,6 +853,7 @@ fn approach(
 mod tests {
     use super::super::tests::{PLACEMENT_INSERTS, PLACEMENT_STEPS, chain, placement_tree};
     use super::*;
+    use cad_geom::det::DetMath;
 
     /// A ball joint's quaternion is the turn `motion` places it by, and its angles come back
     /// from it: the nearer of the two sets, and at pitch 0 the yaw it had.
@@ -841,8 +903,8 @@ mod tests {
                 q = q.map(|v| -v);
             }
             let [w, x, y, z] = q;
-            let sine = x.hypot(y).hypot(z);
-            let scale = if sine < 1e-12 { 2.0 } else { 2.0 * sine.atan2(w) / sine };
+            let sine = x.det_hypot(y).det_hypot(z);
+            let scale = if sine < 1e-12 { 2.0 } else { 2.0 * sine.det_atan2(w) / sine };
             let values = ball_values_from_rotation_vector(Vec3::new(x, y, z) * scale, near).unwrap();
             assert!(values.iter().zip(near).all(|(a, b)| (a - b).abs() < 1e-9), "{degrees:?}: {values:?}");
         }
@@ -864,7 +926,15 @@ mod tests {
         let mut workspace = super::super::PlacementWorkspace::new(&tree);
         let mut cold = true;
         for axis in [None, Some((Vec3::Y, Vec3::Z))] {
-            let r = Reach { occurrence: 3, point: Vec3::new(1.0, 2.0, 3.0), to: Vec3::new(7.0, 11.0, 13.0), axis, joints: None, path: Vec::new() };
+            let r = Reach {
+                occurrence: 3,
+                point: Vec3::new(1.0, 2.0, 3.0),
+                to: Vec3::new(7.0, 11.0, 13.0),
+                axis,
+                joints: None,
+                path: Vec::new(),
+                scope: ReachScope::Chain,
+            };
             for x in [0.2, 0.2 + 1e-6, 0.2 - 1e-6, 1.3] {
                 let mut reference = base.clone();
                 reference.get_mut(&1).unwrap()[0] = x;

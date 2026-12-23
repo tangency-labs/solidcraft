@@ -674,8 +674,9 @@ fn add_fillet_geom(ops: &mut dyn FilletSolverOps, id: FilletGeomId) {
 /// the section solve seeded there, where the longitude is undetermined, finds no section).
 /// There the step is taken to the surface in 3D, as the point of `base0` nearest the
 /// binormal's point stepped along it, solved from its UV point (as
-/// `FilletBrep::calc_join_section` finds a join's feet, #18826). Elsewhere the step is the
-/// fork's, as it is where the predicate cannot evaluate.
+/// `FilletBrep::calc_join_section` finds a join's feet, #18826), over `within` (the
+/// trace's extended domain of `base0`; its natural domain for `None`). Elsewhere the step
+/// is the fork's, as it is where the predicate cannot evaluate.
 ///
 /// # Errors
 ///
@@ -687,6 +688,7 @@ fn binormal_guess_point(
     base0: &Surface,
     t: f64,
     half: bool,
+    within: Option<&Extent2d>,
 ) -> Result<(Point3, Vec3)> {
     let eu0 = ops
         .solver()
@@ -707,7 +709,10 @@ fn binormal_guess_point(
         Err(_) => false,
     };
     let uv = if singular {
-        let domain = base0.natural_uv_domain_with_nurb(cx.k)?;
+        let domain = match within {
+            Some(domain) => *domain,
+            None => base0.natural_uv_domain_with_nurb(cx.k)?,
+        };
         let dropped = base0.drop_point::<NoObject>(
             cx.k,
             b.point + bin_vec,
@@ -906,7 +911,7 @@ fn c1_collect_points(
 
         // guess point: GetSurface(0) point nearest to the end of the binormal (half
         // the second offset) dropped onto pBaseSrf1; tangent in edgeuse direction
-        let (pnt, tangent) = binormal_guess_point(ops, cx, &st.base_surfaces[0], knot, true)?;
+        let (pnt, tangent) = binormal_guess_point(ops, cx, &st.base_surfaces[0], knot, true, None)?;
 
         // Build a SmTsectPnt for each to-be-filleted curve g1 points.
         let mut new_pnt = TsectPnt::new();
@@ -1866,13 +1871,6 @@ fn c2_edge_end_section(
 
     let end_param = if end == 0 { st.ivl.min() } else { st.ivl.max() };
     let base0 = st.base_surfaces[0].clone();
-    let (pnt, tangent) = binormal_guess_point(ops, cx, &base0, end_param, true)?;
-    // The section at the edge's end is in the plane through that end, square to the edge. The
-    // guess is a first-order step in the face's parameters: on a twisted patch (a loft's side,
-    // its rows fanning out) it lands far along the edge, and a plane through it is another
-    // section altogether.
-    let on_edge = st.edge_curve.evaluate_point(cx.k, end_param)?;
-    let pnt = pnt - tangent * ((pnt - on_edge).dot(tangent) / tangent.length_squared());
     // solved where the trace itself runs (its base surfaces' extended domains), or on the
     // faces' own surfaces
     let mut domain1 = st.base_surfaces[0].natural_uv_domain_if_built();
@@ -1883,6 +1881,16 @@ fn c2_edge_end_section(
         ops.solver()
             .setup_offset_extension(cx.k, &st.base_surfaces[1], &mut domain2)?;
     }
+    // at a pole the guess is dropped where the section is solved (#7859: the section square to
+    // an edge ending at a pole holds the meridian a quarter turn round, past a narrow face)
+    let within = on_extended.then_some(&domain1);
+    let (pnt, tangent) = binormal_guess_point(ops, cx, &base0, end_param, true, within)?;
+    // The section at the edge's end is in the plane through that end, square to the edge. The
+    // guess is a first-order step in the face's parameters: on a twisted patch (a loft's side,
+    // its rows fanning out) it lands far along the edge, and a plane through it is another
+    // section altogether.
+    let on_edge = st.edge_curve.evaluate_point(cx.k, end_param)?;
+    let pnt = pnt - tangent * ((pnt - on_edge).dot(tangent) / tangent.length_squared());
     let mut end_tsect = TsectPnt::new();
     match super::p3::find_fillet_tsect_pnt_in(
         ops,
@@ -2279,7 +2287,9 @@ fn c3_try_analytic(
     // WR-420 (fork addition): where the centre line collapses to a point, the corner
     // ball's patch
     let tsects = st.store.snapshot(cx.fillets, &st.tsect_pnts)?;
-    match FilletSolver::calc_sphere_fillet_geom(ops, cx.k, cx.target, cx.fillets, &tsects, None) {
+    match FilletSolver::calc_sphere_fillet_geom(
+        ops, cx.k, cx.target, cx.fillets, &tsects, None, None,
+    ) {
         Ok(()) => Ok(true),
         Err(e) if e.is_unported_or_cancelled() => Err(e),
         Err(_) => Ok(false),
@@ -2503,7 +2513,14 @@ fn c3_trace_start(
         }
     }
     if let Some(&end) = start_from {
-        if st.store.get(cx.fillets, end)?.point_type == IntersectionPointType::TangentPoint {
+        // Not upstream (#31207): the merged point of a degenerate corner, which
+        // `check_and_fix_degeneracy` marks SM_IP_SINGULARITY, is such a tangency too: the
+        // rails meet at the vertex there, so the offsets touch at the ball's centre and a
+        // trace toward it runs past it.
+        if matches!(
+            st.store.get(cx.fillets, end)?.point_type,
+            IntersectionPointType::TangentPoint | IntersectionPointType::Singularity
+        ) {
             st.tsect_pnts.reverse();
             st.trace.dir = -st.pv_end[1];
             st.trace.reverse_tracing = true;
@@ -2514,15 +2531,28 @@ fn c3_trace_start(
     // toward the next through point (the chord between their points on the first offset
     // surface): the offsets touch there and the edge's end tangent can be the line along
     // which they touch to second order.
+    //
+    // Not upstream (T-7758): where the next point is a tangent point too (a round that fades
+    // out at both ends of its edge, as along a chamfer that pinches out at each end where
+    // its faces meet tangentially), the chord joins the two ends where the offsets touch and
+    // can run square to the edge (the ends of a half loop round a pipe); a trace started
+    // along it leaves the offsets at once and nothing is traced. There the chord is taken
+    // only within 60 degrees of the edge's own tangent at the end; otherwise that tangent.
     if let (Some(&first), Some(&next)) = (st.tsect_pnts.first(), st.tsect_pnts.get(1)) {
         let first = st.store.get(cx.fillets, first)?;
         if first.point_type == IntersectionPointType::TangentPoint {
+            let next = st.store.get(cx.fillets, next)?;
+            let next_tangent = next.point_type == IntersectionPointType::TangentPoint;
             let uv_from = first.uv_pos(SrfIndex::First);
-            let uv_to = st.store.get(cx.fillets, next)?.uv_pos(SrfIndex::First);
+            let uv_to = next.uv_pos(SrfIndex::First);
             let from = offset_evaluate_point(cx.k, ops, 0, uv_from)?;
             let to = offset_evaluate_point(cx.k, ops, 0, uv_to)?;
             let chord = to - from;
-            if chord.length() > st.trace.approx_tol_3d {
+            let along_the_edge = || -> bool {
+                let (c, d) = (chord.length(), st.trace.dir.length());
+                d > 0.0 && chord.dot(st.trace.dir) >= 0.5 * c * d
+            };
+            if chord.length() > st.trace.approx_tol_3d && (!next_tangent || along_the_edge()) {
                 st.trace.dir = chord;
             }
         }
@@ -3178,7 +3208,7 @@ fn c4_cusp_recovery(
         // Cross-sectional guess point from the surface offset (no 0.5 here, unlike
         // the G1-knot points)
         let [base1, base2] = &st.base_surfaces;
-        let (pt, tangent) = binormal_guess_point(ops, cx, base1, next_t, false)?;
+        let (pt, tangent) = binormal_guess_point(ops, cx, base1, next_t, false, None)?;
 
         // Adjust tracing direction
         st.trace.dir = tangent;
@@ -4381,7 +4411,7 @@ fn c6_compute_point_values(
 ) -> Result<()> {
     use super::p1::compute_uv_vectors;
     use crate::intersect::surface_intersector::p1::{IntersectionPointType, SrfIndex};
-    use crate::math::EFF_ZERO_SQ;
+    use crate::math::{EFF_ZERO_RAD, EFF_ZERO_SQ};
 
     // :3557 set the surface positions, tangents, normals and the tangent plane angle
     FilletSolver::compute_surface_values(k, ops, uv_values, point)?;
@@ -4392,8 +4422,15 @@ fn c6_compute_point_values(
         .cross(point.srf_norm(SrfIndex::Second))
         * curve_trace_direction;
 
-    // :3571 surfaces tangent to within tolerance
-    if point.crv_deriv().length_squared() < 10000.0 * EFF_ZERO_SQ {
+    // :3571 surfaces tangent to within tolerance. Not upstream (#31466): with a previous
+    // point, normals parallel to within `EFF_ZERO_RAD` (1e-4 deg) count too. Their cross
+    // product there is rounding noise, not the tangent: at a node, such as the start of a
+    // trace on a vertex where two faces touch, its direction is any between the crossing
+    // branches. The previous point's tangent and the finite differences along it pick the
+    // branch.
+    let tangent_within_tolerance = point.crv_deriv().length_squared() < 10000.0 * EFF_ZERO_SQ
+        || (previous.is_some() && point.tangent_plane_angle_rad < EFF_ZERO_RAD);
+    if tangent_within_tolerance {
         point.point_type = IntersectionPointType::TangentPoint;
         match previous {
             // use the previous point's curve tangent
@@ -4458,13 +4495,80 @@ fn c6_compute_point_values(
         }
 
         // :3629 surface points before the next StepSolve changes the offsets
-        let forw_pts = if found_forw {
+        let mut forw_pts = if found_forw {
             let p0 = offset_evaluate_point(k, ops, 0, step_forw.uv_pos(SrfIndex::First))?;
             let p1 = offset_evaluate_point(k, ops, 1, step_forw.uv_pos(SrfIndex::Second))?;
             Some((p0, p1))
         } else {
             None
         };
+
+        // At a surface tangency where a NURBS face meets an analytic face within B-rep
+        // tolerance, a tiny gap of order `approx_tol_3d` opens a hyperbola gap of width
+        // `sqrt(2 R gap)` around the pinch vertex. A 1e-3 step smaller than that gap misses
+        // the real branch and can land on a linear surface extension past the boundary; grow
+        // the step until the stepped chord stays close to `step` along the seed direction.
+        if point.point_type == IntersectionPointType::TangentPoint {
+            let seed_dir = point.crv_deriv();
+            let on_branch = |pts: Option<(Point3, Point3)>, s: f64| -> bool {
+                let Some((p0, p1)) = pts else {
+                    return false;
+                };
+                if !s.is_finite() || s <= 0.0 {
+                    return false;
+                }
+                let d = (p0 + p1) / 2.0 - point.crv_pos();
+                let len = d.length();
+                len > 0.5 * s && len < 1.5 * s && d.dot(seed_dir) > 0.8 * len
+            };
+            if !on_branch(forw_pts, step) {
+                for try_step in [1.0e-2, 5.0e-2, 1.0e-1] {
+                    if try_step <= step {
+                        continue;
+                    }
+                    let mut s_try = try_step;
+                    let mut cand = TsectPnt::new();
+                    let mut cand_flags = StepSolveFlags::default();
+                    // Optional probes must not abort before remaining steps or the backward solve
+                    // run; only unported/cancellation errors propagate.
+                    match step_solve(
+                        ops,
+                        k,
+                        brep.as_deref_mut(),
+                        point,
+                        &mut s_try,
+                        uv_domain1,
+                        uv_domain2,
+                        &mut cand_flags,
+                        &mut cand,
+                    ) {
+                        Ok(()) if cand_flags.found_answer => {
+                            let eval_pair = (
+                                offset_evaluate_point(k, ops, 0, cand.uv_pos(SrfIndex::First)),
+                                offset_evaluate_point(k, ops, 1, cand.uv_pos(SrfIndex::Second)),
+                            );
+                            let (p0, p1) = match eval_pair {
+                                (Ok(p0), Ok(p1)) => (p0, p1),
+                                (Err(e), _) | (_, Err(e)) if e.is_unported_or_cancelled() => {
+                                    return Err(e);
+                                }
+                                _ => continue,
+                            };
+                            if on_branch(Some((p0, p1)), s_try) {
+                                step = s_try;
+                                step_forw = cand;
+                                flags = cand_flags;
+                                found_forw = true;
+                                forw_pts = Some((p0, p1));
+                                break;
+                            }
+                        }
+                        Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                        Ok(()) | Err(_) => {}
+                    }
+                }
+            }
+        }
 
         // :3640 backward step
         step = -step;
@@ -4525,11 +4629,21 @@ fn c6_compute_point_values(
             let norm2 = offset_evaluate_normal(k, ops, 1, uv1)?;
             let mut curve_direction = norm1.cross(norm2);
             if curve_direction.length_squared() < EFF_ZERO_SQ {
-                return Err(fail(SolverFailure::OffsetNormalsParallel));
-            }
-            curve_direction *= curve_trace_direction;
-            if curve_direction.dot(point.crv_deriv()) < 0.0 {
-                *point.crv_deriv_mut() = -point.crv_deriv();
+                // Not upstream (T-7758): at a degenerate corner where a face pinches out
+                // (its boundary collapsed to the corner point), the step off it stays on the
+                // collapsed boundary, so the offsets' normals there are the corner's own and
+                // parallel: they give no direction. The previous point's tangent, the trace's
+                // start direction (the edge's end tangent), does: the curve leaves along it.
+                let Some(prev) = previous else {
+                    return Err(fail(SolverFailure::OffsetNormalsParallel));
+                };
+                *point.crv_deriv_mut() = prev.crv_deriv();
+                c6_unitize(point.crv_deriv_mut())?;
+            } else {
+                curve_direction *= curve_trace_direction;
+                if curve_direction.dot(point.crv_deriv()) < 0.0 {
+                    *point.crv_deriv_mut() = -point.crv_deriv();
+                }
             }
         }
     }
@@ -5513,7 +5627,7 @@ impl crate::blend::fillet_intersector::FilletSolverOps for IntersectorSolver<'_>
             };
         // a chamfer's chord and sizes, for the linear generator's definition (#2486)
         let chord = if solver_type == crate::blend::fillet_solver::p1::FilletSolverType::ConstDist
-            && self.ops.solver().station_setback().is_none()
+            && self.ops.solver().station_setbacks().is_none()
         {
             self.ops.constant_distance().ok()
         } else {
@@ -5572,7 +5686,11 @@ impl crate::blend::fillet_intersector::FilletSolverOps for IntersectorSolver<'_>
             Some(crate::blend::fillet_solver::p1::FilletSurfaceGenerator::Circular(g))
                 if !g.approximate_arcs && !g.mirror
         );
-        Ok(exact_circles && self.ops.solver_type()?.ball_radius_varies())
+        // (a round square to its edge is the circles in the stations' planes: no ball's
+        // touch circle to hold the skin to)
+        Ok(exact_circles
+            && self.ops.solver_type()?.ball_radius_varies()
+            && self.ops.round_section() == crate::blend::fillet_law::RoundSection::RollingBall)
     }
 
     fn set_fillet_surface(

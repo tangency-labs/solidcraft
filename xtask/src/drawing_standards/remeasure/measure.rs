@@ -90,6 +90,9 @@ pub struct KernelSphere {
 #[derive(Clone, Copy, Debug, Default, Deserialize)]
 pub struct KernelCone {
     pub half_angle_deg: f64,
+    /// The cone's axis, which an angle to it reads (#33251).
+    #[serde(default)]
+    pub axis: Option<[f64; 3]>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -163,8 +166,8 @@ enum DimensionKind {
         reading: Reading,
     },
     Angle {
-        a: ModelEdge,
-        b: ModelEdge,
+        a: AngleArm,
+        b: AngleArm,
         reading: Reading,
         #[serde(default)]
         other_side: bool,
@@ -271,6 +274,14 @@ struct ModelEdge {
 struct ModelFace {
     body: String,
     name: String,
+}
+
+/// An angle's line (#33251): an edge, saved bare, or `{axis: face}`, a cylinder's or cone's axis.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(untagged)]
+enum AngleArm {
+    Edge(ModelEdge),
+    Axis { axis: ModelFace },
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -673,10 +684,8 @@ fn remeasure_kind(
             Ok(ExactMeasured::Single(measure_linear(basis, a, b, *direction, *reading)?))
         }
         DimensionKind::Angle { a, b, reading, other_side } => {
-            let ea = resolve_edge(a, bodies)?;
-            let eb = resolve_edge(b, bodies)?;
-            let va = edge_direction(ea)?;
-            let vb = edge_direction(eb)?;
+            let va = arm_direction(a, bodies)?;
+            let vb = arm_direction(b, bodies)?;
             let rad = measure_angle(basis, va, vb, *reading, *other_side)?;
             Ok(ExactMeasured::Single(rad.to_degrees()))
         }
@@ -748,6 +757,9 @@ fn remeasure_kind(
         DimensionKind::Faces { a, b, direction } => {
             let fa = resolve_face(a, bodies)?;
             let fb = resolve_face(b, bodies)?;
+            if fa.cylinder.is_some() || fb.cylinder.is_some() {
+                return faces_to_tangents(basis, (a, fa), (b, fb), *direction).map(ExactMeasured::Single);
+            }
             let (Some(na), Some(pa)) = (fa.plane_normal, fa.point) else {
                 return Err(format!("face '{}' on '{}' is not planar", a.name, a.body));
             };
@@ -964,6 +976,19 @@ fn from_origin_line_2d(basis: &ViewBasis, origin: [f64; 3], targets: &[[f64; 3]]
     direction_unit_2d(basis, origin, last, dir)
 }
 
+/// An angle's line's unit direction: its edge's, or its cylinder's or cone's axis.
+fn arm_direction(arm: &AngleArm, bodies: &BTreeMap<String, KernelBody>) -> Result<[f64; 3], String> {
+    match arm {
+        AngleArm::Edge(edge) => edge_direction(resolve_edge(edge, bodies)?),
+        AngleArm::Axis { axis: face } => {
+            let f = resolve_face(face, bodies)?;
+            let axis = f.cylinder.map(|cyl| cyl.axis).or_else(|| f.cone.and_then(|cone| cone.axis));
+            let axis = axis.ok_or_else(|| format!("face '{}' on '{}' has no cylinder or cone axis in the bundle", face.name, face.body))?;
+            norm3(axis).ok_or_else(|| "degenerate axis".to_string())
+        }
+    }
+}
+
 fn edge_direction(e: &KernelEdge) -> Result<[f64; 3], String> {
     let (Some(s), Some(t)) = (e.start, e.end) else {
         return Err("edge has no endpoints".to_string());
@@ -987,6 +1012,45 @@ fn measure_angle(basis: &ViewBasis, va: [f64; 3], vb: [f64; 3], reading: Reading
     };
     let acute = cos_val.acos();
     Ok(if other_side { PI - acute } else { acute })
+}
+
+/// A `faces` dimension where a face is a cylinder: the distance along the measured direction
+/// (aligned: a flat face's normal) between a flat face's plane and each cylinder's tangent square to
+/// it on the side away from the other face.
+fn faces_to_tangents(
+    basis: &ViewBasis,
+    a: (&ModelFace, &KernelFace),
+    b: (&ModelFace, &KernelFace),
+    direction: LinearDirection,
+) -> Result<f64, String> {
+    let planar = |f: &KernelFace| f.plane_normal.zip(f.point).filter(|_| f.cylinder.is_none());
+    let along = match direction {
+        LinearDirection::Horizontal => basis.x,
+        LinearDirection::Vertical => basis.y,
+        LinearDirection::Along(v) => add3(scale3(basis.x, v[0]), scale3(basis.y, v[1])),
+        LinearDirection::Aligned => planar(a.1).or_else(|| planar(b.1)).map(|(n, _)| n).ok_or("two cylinders measured aligned")?,
+    };
+    let along = norm3(along).ok_or("degenerate direction")?;
+    let anchor = |(r, f): (&ModelFace, &KernelFace)| match (planar(f), f.cylinder) {
+        (Some((_, p)), _) => Ok(p),
+        (None, Some(c)) => Ok(c.origin),
+        _ => Err(format!("face '{}' on '{}' is neither planar nor cylindrical", r.name, r.body)),
+    };
+    let bound = |(r, f): (&ModelFace, &KernelFace), other: [f64; 3]| -> Result<f64, String> {
+        match (planar(f), f.cylinder) {
+            (Some((_, p)), _) => Ok(dot3(p, along)),
+            (None, Some(c)) => {
+                let axis = norm3(c.axis).ok_or("degenerate cylinder axis")?;
+                if dot3(axis, along).abs() > 1e-9 {
+                    return Err(format!("face '{}': cylinder axis not square to the direction", r.name));
+                }
+                let centre = dot3(c.origin, along);
+                Ok(if dot3(other, along) > centre { centre - c.radius } else { centre + c.radius })
+            }
+            _ => Err(format!("face '{}' on '{}' is neither planar nor cylindrical", r.name, r.body)),
+        }
+    };
+    Ok((bound(b, anchor(a)?)? - bound(a, anchor(b)?)?).abs())
 }
 
 fn silhouette_points(

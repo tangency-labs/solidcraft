@@ -271,6 +271,7 @@ fn series_label(series: ThreadItem) -> &'static str {
         ThreadItem::Knuckle => "thread.series.knuckle",
         ThreadItem::StiInch => "thread.series.sti_inch",
         ThreadItem::StiMetric => "thread.series.sti_metric",
+        ThreadItem::CameraFilter => "thread.series.camera_filter",
         ThreadItem::Custom => "thread.series.custom",
     }
 }
@@ -428,6 +429,17 @@ pub(crate) fn tapped_size(doc: &Document, source: &str) -> Result<ScrewThread, S
     threads::read_thread(&name)
 }
 
+/// A new size goes back to its own drill: the drill typed for the size `before` is kept for it,
+/// and one typed earlier for the size now is restored. Nothing changes while the size is the same.
+pub(crate) fn switch_drill(opts: &mut HoleOpts, before: String) {
+    if opts.thread != before {
+        if let Some(value) = opts.drill.take() {
+            opts.drill_overrides.insert(before, value);
+        }
+        opts.drill = opts.drill_overrides.remove(&opts.thread);
+    }
+}
+
 /// A tapped hole's thread rows in the Hole dialog: the series (those with internal threads, Custom
 /// among them), the size, the diameter and pitch of a size off the series' lists, the designation,
 /// the class and the drill: the service's for the size, or one typed among those the service
@@ -443,6 +455,8 @@ pub(crate) fn hole_rows(host: &mut impl ToolBody, doc: &Document, opts: &mut Hol
     // now); while one is being typed, the series chosen last stays.
     if let Some(t) = thread(&evaluated_designation(doc, &opts.thread)) {
         opts.thread_series = t.series;
+    } else if CustomRows::of(&opts.thread).is_some() {
+        opts.thread_series = ThreadItem::Custom;
     }
     let mut series = opts.thread_series;
     if series_row(host, "hole_thread_series", &hole_series(), &mut series) {
@@ -505,13 +519,7 @@ pub(crate) fn hole_rows(host: &mut impl ToolBody, doc: &Document, opts: &mut Hol
         }
     }
     // The drill: the service's for the size, or one the user types among those the class accepts.
-    // A new size goes back to its own drill.
-    if opts.thread != before {
-        if let Some(value) = opts.drill.take() {
-            opts.drill_overrides.insert(before, value);
-        }
-        opts.drill = opts.drill_overrides.remove(&opts.thread);
-    }
+    switch_drill(opts, before);
     let mut drill_enter = false;
     let drilled = hole.as_ref().and_then(|_| drill(&evaluated, class.as_deref()));
     let default = drilled.map(|d| drill_label(d.mm, d.inch));
@@ -737,12 +745,11 @@ const FULL: usize = 0;
 const LENGTH: usize = 1;
 const UP_TO_EXTENT: usize = 2;
 const EXTENTS: &[(&str, &str)] = &[("Full", "full"), ("Length", "length"), ("Up to", "up_to")];
-/// The thread's chamfered ends, the command's `tip`: none, the free end it starts from, or every
-/// free end it reaches (a shaft's tip, ISO 4753; a hole's countersunk entry).
-const CHAMFER_AT: &[(&str, ThreadTip)] = &[("None", ThreadTip::None), ("Start", ThreadTip::Start), ("Both", ThreadTip::Both)];
-/// The chamfered ends of a thread with an offset: its start lies inside the face, which no
-/// chamfer reaches, so none, or every free end it reaches.
-const CHAMFER_AT_OFFSET: &[(&str, ThreadTip)] = &[("None", ThreadTip::None), ("Both", ThreadTip::Both)];
+/// Start and End require the chosen end to be free. Both chamfers every free end.
+const CHAMFER_AT: &[(&str, ThreadTip)] =
+    &[("None", ThreadTip::None), ("Start", ThreadTip::Start), ("End", ThreadTip::End), ("Both", ThreadTip::Both)];
+/// An offset moves the start inside the face, where it cannot be chamfered.
+const CHAMFER_AT_OFFSET: &[(&str, ThreadTip)] = &[("None", ThreadTip::None), ("End", ThreadTip::End), ("Both", ThreadTip::Both)];
 /// The thread's inner end: a square stop (the groove ends in its own profile) or a fade
 /// (ISO 3508's runout).
 const ENDS_AT: &[&str] = &["thread.end_square", "ui.fade"];
@@ -812,6 +819,8 @@ pub struct Options {
     pub ease_out: Ease,
     /// A modelled internal thread runs down to a blind hole's bottom (#22616).
     pub to_bottom: bool,
+    /// A modelled thread's radial clearance, as typed (empty: none), #4087.
+    pub clearance: String,
     pub tip: ThreadTip,
     pub chamfer_angle: String,
     pub chamfer_depth: String,
@@ -833,6 +842,7 @@ impl Default for Options {
             offset: String::new(),
             ease_out: Ease::default(),
             to_bottom: false,
+            clearance: String::new(),
             tip: ThreadTip::default(),
             chamfer_angle: String::new(),
             chamfer_depth: String::new(),
@@ -843,10 +853,15 @@ impl Default for Options {
 }
 
 impl Options {
-    /// Does the thread start at one end of the face (a length or an Up To extent, an offset, a
-    /// runout or a tip)? Then the end to start from can be picked.
-    pub fn starts_at_an_end(&self, doc: &Document) -> bool {
-        self.extent != FULL || self.has_offset(doc) || self.ease_out.fade || self.tip != ThreadTip::None
+    /// A taper has a direction even at full length. Use the actual size, since a single
+    /// series can include both tapered and parallel threads (Rc and Rp).
+    pub fn starts_at_an_end(&self, doc: &Document, designation: &str) -> bool {
+        self.extent != FULL
+            || self.has_offset(doc)
+            || self.ease_out.fade
+            || self.tip != ThreadTip::None
+            || (!designation.trim().is_empty()
+                && thread(designation).or_else(|| thread(&evaluated_designation(doc, designation))).is_some_and(|t| t.taper.is_some()))
     }
 
     /// Is an offset given? Then the thread starts inside the face, not at its end. A blank one, or
@@ -912,6 +927,16 @@ pub struct CustomRows {
     /// The thread service's refusal of the designation the rows make (an angle off 20 to 90°, a
     /// pitch too coarse for the diameter), which the command gives too.
     pub(crate) refusal: Option<String>,
+    /// The Saved sizes section's size picked, name prompt and error ([`crate::thread_sizes`]),
+    /// kept when the rows are read again from a new designation.
+    pub(crate) saved: crate::tool_form::presets::PersonalState,
+    /// The designation of the saved size the rows were last filled from or saved as. The rows
+    /// differ from it only by an edit here, so only then is the size offered to be overwritten;
+    /// a change made to the size elsewhere (another tab) fills rows not edited here instead.
+    pub(crate) saved_as: Option<String>,
+    /// The stamp of the saved size `saved_as` came from: a size saved again under a deleted
+    /// size's name has another, and the rows never follow it without a new pick.
+    pub(crate) saved_stamp: u64,
 }
 
 impl CustomRows {
@@ -932,48 +957,67 @@ impl CustomRows {
             source: String::new(),
             error: None,
             refusal: None,
+            saved: Default::default(),
+            saved_as: None,
+            saved_stamp: 0,
         }
     }
 
-    /// The rows of a custom designation the thread service reads (`Custom Tr20x2.5`), its profile
-    /// and numbers as the service reads them ([`threads::custom_parts`]: the thread's custom
-    /// profile, a V at the angle read), each number to the service's six places ([`six_places`]),
-    /// so that changing one row keeps the others' numbers (`Custom Tr20x1.500001` keeps its pitch
-    /// through a new diameter); none for any other text. A 60° or a 55° V is its own choice, a V
-    /// of another angle a V at an angle.
-    fn of(designation: &str) -> Option<CustomRows> {
-        let (profile, diameter, pitch) = threads::custom_parts(designation)?;
-        let listed = |choice: &CustomProfile| match (*choice, profile) {
+    /// The rows of a custom designation the thread service reads (`Custom Tr20x2.5`) or of a
+    /// parametric custom designation expression (`threads::custom_expr_parts`), its profile and
+    /// numbers or parameter expressions, each literal number to the service's six places
+    /// ([`six_places`]), so that changing one row keeps the others' numbers or expressions
+    /// (`Custom Tr20x1.500001` keeps its pitch through a new diameter, and a parameter name in
+    /// Diameter stays a parameter name on reopen); none for any other text. A 60° or a 55° V is its
+    /// own choice, a V of another angle or angle expression a V at an angle.
+    pub(crate) fn of(designation: &str) -> Option<CustomRows> {
+        let parts = threads::custom_expr_parts(designation)?;
+        let listed = |choice: &CustomProfile| match (*choice, parts.profile) {
             (CustomProfile::V(a), CustomProfile::V(b)) => (a - b).abs() < 1e-9,
             (a, b) => a == b,
         };
-        let index = CUSTOM_PROFILES.iter().take(V_AT_AN_ANGLE).position(|(_, choice)| listed(choice)).unwrap_or(V_AT_AN_ANGLE);
-        let angle = match profile {
-            CustomProfile::V(a) if index == V_AT_AN_ANGLE => format!("{} deg", six_places(a)),
-            _ => V_ANGLE.into(),
+        let (index, angle) = match parts.angle {
+            Some(threads::CustomSlot::Expr(expr)) => (V_AT_AN_ANGLE, expr),
+            Some(threads::CustomSlot::Literal(a)) => {
+                let idx = CUSTOM_PROFILES.iter().take(V_AT_AN_ANGLE).position(|(_, choice)| listed(choice)).unwrap_or(V_AT_AN_ANGLE);
+                let text = if idx == V_AT_AN_ANGLE { format!("{} deg", six_places(a)) } else { V_ANGLE.into() };
+                (idx, text)
+            }
+            None => {
+                let idx = CUSTOM_PROFILES.iter().take(V_AT_AN_ANGLE).position(|(_, choice)| listed(choice)).unwrap_or(V_AT_AN_ANGLE);
+                (idx, V_ANGLE.into())
+            }
+        };
+        let format_length = |slot: threads::CustomSlot| match slot {
+            threads::CustomSlot::Literal(n) => format!("{} mm", six_places(n)),
+            threads::CustomSlot::Expr(expr) => expr,
         };
         Some(CustomRows {
             profile: index,
-            diameter: format!("{} mm", six_places(diameter)),
-            pitch: format!("{} mm", six_places(pitch)),
+            diameter: format_length(parts.diameter),
+            pitch: format_length(parts.pitch),
             angle,
             source: designation.to_string(),
             error: None,
             refusal: None,
+            saved: Default::default(),
+            saved_as: None,
+            saved_stamp: 0,
         })
     }
 
     /// Whether the thread the rows made last has a buttress profile, whose teeth have a steep
     /// flank: the kind of profile the thread service reads in its designation.
     fn buttress(&self) -> bool {
-        profile_of(&self.source) == Some(ThreadProfile::Buttress)
+        matches!(CUSTOM_PROFILES.get(self.profile).map(|(_, p)| *p), Some(CustomProfile::MetricButtress | CustomProfile::InchButtress))
+            || profile_of(&self.source) == Some(ThreadProfile::Buttress)
     }
 
-    /// The designation the rows make (`Custom 10x1.5x60`), as the thread service writes it
-    /// ([`threads::custom_designation`]) and, where it reads it, as it spells it, else as made, with
-    /// the service's refusal noted ([`CustomRows::refusal`]); none for a row that is no length or
-    /// angle, or numbers the service writes no designation of, which is noted
-    /// ([`CustomRows::error`]). A bare number is in the design's units, as a feature's length is.
+    /// The designation the rows make (`Custom 10x1.5x60`, or a words expression when a row
+    /// references a parameter), validated through [`threads::custom_expr_designation`] with any
+    /// service refusal noted ([`CustomRows::refusal`]); none for a row that is no length or angle,
+    /// or numbers the service writes no designation of, which is noted ([`CustomRows::error`]). A
+    /// bare number is in the design's units, as a feature's length is.
     fn compose(&mut self, doc: &Document) -> Option<String> {
         match self.made(doc) {
             Err(why) => {
@@ -981,32 +1025,74 @@ impl CustomRows {
                 self.refusal = None;
                 None
             }
-            Ok(made) => {
-                let read = thread(&made);
+            Ok((evaluated, authored)) => {
+                let read = thread(&evaluated);
                 self.error = None;
-                self.refusal = if read.is_some() { None } else { threads::read_thread(&made).err() };
-                let made = read.map_or(made, |t| t.designation);
-                self.source.clone_from(&made);
-                Some(made)
+                self.refusal = if read.is_some() { None } else { threads::read_thread(&evaluated).err() };
+                let designation = if authored == evaluated { read.map_or(evaluated, |t| t.designation) } else { authored };
+                self.source.clone_from(&designation);
+                Some(designation)
             }
         }
     }
 
-    /// The designation of the rows' numbers, as the thread service writes it, or why a row is no
-    /// length or angle, or why the service writes none of them.
-    fn made(&self, doc: &Document) -> Result<String, String> {
-        use solidcraft_engine::doc::expr::Kind as Quantity;
-        let value = |row: &str, text: &str, kind: Quantity| {
-            doc.eval(&doc.with_design_unit(text.trim(), kind), kind)
-                .map_err(|e| solidcraft_ui_text::format("thread.custom_row_error", &[("row", tr_by_id(row)), ("why", &e.to_string())]))
+    /// The designation of numbers of the thread the rows make (a row's parameter worked out to its
+    /// value now), as the thread service writes it; none when the rows make no custom thread the
+    /// service reads. A saved size keeps this, so it means the same thread in any design.
+    pub(crate) fn portable(&self, doc: &Document) -> Option<String> {
+        let (evaluated, _) = self.made(doc).ok()?;
+        let written = thread(&evaluated)?.designation;
+        custom_of_numbers(&written).then_some(written)
+    }
+
+    /// The authored designation the rows make (a words expression when a row references a
+    /// parameter, else the literal designation), `None` when they make none.
+    pub(crate) fn authored(&self, doc: &Document) -> Option<String> {
+        self.made(doc).ok().map(|(_, authored)| authored)
+    }
+
+    /// The evaluated literal designation and the authored designation (a words expression when any
+    /// active row references a parameter, else the literal designation) of the rows' values, or
+    /// why a row is no length or angle, or why the service writes none of them.
+    fn made(&self, doc: &Document) -> Result<(String, String), String> {
+        use solidcraft_engine::doc::expr::{self, Kind as Quantity};
+        let vals = doc.param_values().0;
+        let eval_row = |row: &str, text: &str, kind: Quantity| -> Result<(f64, Option<String>), String> {
+            let raw = text.trim();
+            let with_unit = doc.with_design_unit(raw, kind);
+            let value = expr::eval_with(&with_unit, &|n| {
+                vals.get(n).copied().ok_or_else(|| solidcraft_engine::doc::DocError::Expr(format!("unknown parameter `{n}`")))
+            })
+            .map_err(|e| solidcraft_ui_text::format("thread.custom_row_error", &[("row", tr_by_id(row)), ("why", &e.to_string())]))?;
+            let number = value
+                .to_kind(kind)
+                .map_err(|e| solidcraft_ui_text::format("thread.custom_row_error", &[("row", tr_by_id(row)), ("why", &e.to_string())]))?;
+            let param_expr = (!expr::references(&with_unit).is_empty()).then(|| raw.to_string());
+            Ok((number, param_expr))
         };
         let chosen = CUSTOM_PROFILES.get(self.profile).map_or(CustomProfile::V(60.0), |(_, profile)| *profile);
-        let profile =
-            if self.profile == V_AT_AN_ANGLE { CustomProfile::V(value("thread.angle", &self.angle, Quantity::Angle)?.to_degrees()) } else { chosen };
-        let diameter = value("thread.diameter", &self.diameter, Quantity::Length)?;
-        let pitch = value("thread.pitch", &self.pitch, Quantity::Length)?;
-        threads::custom_designation(profile, diameter, pitch)
+        let (profile, angle_expr) = if self.profile == V_AT_AN_ANGLE {
+            let (rad, expr) = eval_row("thread.angle", &self.angle, Quantity::Angle)?;
+            (CustomProfile::V(rad.to_degrees()), expr)
+        } else {
+            (chosen, None)
+        };
+        let (diameter, diameter_expr) = eval_row("thread.diameter", &self.diameter, Quantity::Length)?;
+        let (pitch, pitch_expr) = eval_row("thread.pitch", &self.pitch, Quantity::Length)?;
+        threads::custom_expr_designation(doc, profile, diameter, diameter_expr.as_deref(), pitch, pitch_expr.as_deref(), angle_expr.as_deref())
     }
+}
+
+/// The designation as the thread service writes it (`Custom 10x1.5x60` for `custom  10 x 1.5 x
+/// 60`), `None` for one it does not read (a words expression).
+pub(crate) fn canonical(designation: &str) -> Option<String> {
+    thread(designation).map(|t| t.designation)
+}
+
+/// Whether `designation` is a custom thread of numbers (`Custom 10x1.5x90`, no parameter in it)
+/// that the thread service reads.
+pub(crate) fn custom_of_numbers(designation: &str) -> bool {
+    threads::custom_parts(designation).is_some() && thread(designation).is_some()
 }
 
 /// A typical size of the series (a hole's, `internal`, as a hole lists them), for the Designation
@@ -1087,10 +1173,12 @@ pub(crate) fn rows(
     let mut reset = false;
     // A designation names its series: a size of another series typed, or one saved, shows it (a
     // text parameter or expression by the size it comes to now).
-    if let Some(t) = thread(&evaluated_designation(doc, designation))
-        && t.series != o.series
-    {
-        o.series = t.series;
+    if let Some(t) = thread(&evaluated_designation(doc, designation)) {
+        if t.series != o.series {
+            o.series = t.series;
+        }
+    } else if CustomRows::of(designation).is_some() {
+        o.series = ThreadItem::Custom;
     }
     let all: Vec<ThreadItem> = catalogue().iter().map(|c| c.item).collect();
     let mut series = o.series;
@@ -1131,6 +1219,9 @@ pub(crate) fn rows(
         *suggested = None;
         if automatic {
             designation.clear();
+            // A class is a class of a size, so the automatic size starts with none; choosing one
+            // keeps the size, as below.
+            o.class = None;
         }
     }
 
@@ -1192,9 +1283,8 @@ pub(crate) fn rows(
         }
         enter |= render(host, [Field::expr("length", "Length", length, "")]);
     }
-    // How far in from the end it starts at the thread starts: a plain stretch at that end. The end
-    // to start from, shown for an extent, an offset, a chamfer or a fade, stands under it: the last
-    // of those rows above the Ends.
+    // A plain stretch before the thread starts. When the start side matters, its optional
+    // picker goes just below the offset, above Ends.
     enter |= render(host, [Field::positive("offset", "Offset", &mut o.offset, "").reveals(&[START_END])]);
 
     // Cosmetic threads cannot cut a runout, even when the Ends section is closed.
@@ -1202,13 +1292,8 @@ pub(crate) fn rows(
         o.ease_out = Ease::default();
     }
     if host.expanded("thread_ends", "Ends", true) {
-        // The chamfered ends, the command's `tip`: none, the free end the thread starts from, or
-        // every free end it reaches (a stud's two ends); a shaft's tip (ISO 4753), a hole's
-        // countersunk entry, on a cosmetic or a modelled thread. An offset start lies inside the
-        // face, which no chamfer reaches: with an offset the row offers None and Both, and a
-        // Start chosen shows as the `tip: both` it is sent as (`sent_tip`), which chamfers the
-        // free far end the thread reaches. The choice kept is the user's own, so clearing the
-        // offset brings back what they chose.
+        // An offset still shows a previous Start as Both. Clearing it restores the user's
+        // choice, so an explicit End stays End even when both ends are free again.
         let choices = if o.has_offset(doc) { CHAMFER_AT_OFFSET } else { CHAMFER_AT };
         let labels: Vec<&str> = choices.iter().map(|c| c.0).collect();
         let shown = sent_tip(o, doc);
@@ -1234,6 +1319,11 @@ pub(crate) fn rows(
         // A square end of a modelled thread can run down to a blind hole's bottom (#22616).
         if *modeled && !o.ease_out.fade {
             render(host, [Field::toggle("to_bottom", "Run to the hole's bottom", &mut o.to_bottom)]);
+        }
+        // A modelled thread's clearance moves its profile away from the material, so printed
+        // parts fit (#4087).
+        if *modeled {
+            enter |= render(host, [Field::expr("clearance", "ui.thread_clearance", &mut o.clearance, "")]);
         }
     }
     data_section(host, doc, &evaluated_designation(doc, designation), internal.unwrap_or(false));
@@ -1314,7 +1404,15 @@ fn custom_rows(
     face: Option<f64>,
 ) -> bool {
     if rows.as_ref().is_none_or(|r| r.source != *designation) {
-        if let Some(read) = CustomRows::of(designation) {
+        if let Some(mut read) = CustomRows::of(designation) {
+            // New rows, the same Saved sizes section: its pick, prompt and error carry over.
+            read.saved = rows.as_mut().map(|r| std::mem::take(&mut r.saved)).unwrap_or_default();
+            read.saved_as = rows.as_mut().and_then(|r| r.saved_as.take());
+            read.saved_stamp = rows.as_ref().map_or(0, |r| r.saved_stamp);
+            let evaluated = evaluated_designation(doc, designation);
+            if thread(&evaluated).is_none() {
+                read.refusal = threads::read_thread(&evaluated).err();
+            }
             *rows = Some(Box::new(read));
         } else if rows.is_none() {
             let mut fresh = CustomRows::for_face(face);
@@ -1327,12 +1425,18 @@ fn custom_rows(
                 // A designation the service reads as no custom thread (a saved one its rules
                 // reject) stays as it is, its reason shown, until a row is changed.
                 fresh.source.clone_from(designation);
-                fresh.refusal = threads::read_thread(designation).err();
+                fresh.refusal = threads::read_thread(&evaluated_designation(doc, designation)).err();
             }
             *rows = Some(Box::new(fresh));
         }
     }
     let Some(r) = rows.as_mut() else { return false };
+    // Keep the thread-service refusal in step with the current parameter values even while the
+    // dialog stays open and the authored designation text has not changed.
+    if r.error.is_none() {
+        let evaluated = evaluated_designation(doc, designation);
+        r.refusal = if thread(&evaluated).is_some() { None } else { threads::read_thread(&evaluated).err() };
+    }
     let before = (r.profile, r.diameter.clone(), r.pitch.clone(), r.angle.clone());
     let labels: Vec<&str> = CUSTOM_PROFILES.iter().map(|(label, _)| *label).collect();
     render(host, [Field::choice("thread_custom_profile", "thread.profile", &mut r.profile, &labels)]);
@@ -1485,9 +1589,16 @@ fn picked_face(s: &Session, picks: &[Sel]) -> Option<(bool, f64)> {
 
 /// Add the picks the options use, and take away the others: the end to start from (optional,
 /// so it does not take the next click), and the Up To place (which does).
-pub(crate) fn sync_inputs(inputs: &mut Vec<SelInput>, active: &mut usize, o: &Options, doc: &Document, drafts: &mut crate::dialogs::ModeDrafts) {
+pub(crate) fn sync_inputs(
+    inputs: &mut Vec<SelInput>,
+    active: &mut usize,
+    o: &Options,
+    designation: &str,
+    doc: &Document,
+    drafts: &mut crate::dialogs::ModeDrafts,
+) {
     let was = *active;
-    drafts.pick(inputs, active, START_END, EDGES, o.starts_at_an_end(doc));
+    drafts.pick(inputs, active, START_END, EDGES, o.starts_at_an_end(doc, designation));
     *active = was.min(inputs.len().saturating_sub(1));
     drafts.pick(inputs, active, UP_TO, UP_TO_ACCEPT, o.extent == UP_TO_EXTENT);
 }
@@ -1495,7 +1606,7 @@ pub(crate) fn sync_inputs(inputs: &mut Vec<SelInput>, active: &mut usize, o: &Op
 /// Put the options into the command's parameters. Defaults are left out, so a thread without
 /// them means what it always did.
 /// The tip the command is sent: with an offset the start lies inside the face, so a chamfered
-/// start is the command's `tip: both`, the free far end (the refusal of `tip: start` advises it).
+/// start is the command's `tip: both`, which reaches only the free far end.
 pub(crate) fn sent_tip(o: &Options, doc: &Document) -> ThreadTip {
     if o.tip == ThreadTip::Start && o.has_offset(doc) { ThreadTip::Both } else { o.tip }
 }
@@ -1540,6 +1651,9 @@ pub(crate) fn put_params(p: &mut Value, length: &str, o: &Options, inputs: &[Sel
     if o.to_bottom && !o.ease_out.fade && p.get("modeled").and_then(Value::as_bool).unwrap_or(false) {
         p["to_bottom"] = json!(true);
     }
+    if p.get("modeled").and_then(Value::as_bool).unwrap_or(false) {
+        put(p, &[("clearance", o.clearance.as_str())]);
+    }
     if o.tip != ThreadTip::None {
         p["tip"] = json!(o.tip);
         put(p, &[("chamfer_angle", o.chamfer_angle.as_str()), ("chamfer_depth", o.chamfer_depth.as_str())]);
@@ -1552,7 +1666,7 @@ pub(crate) fn put_params(p: &mut Value, length: &str, o: &Options, inputs: &[Sel
 /// The picked Up To place: a plane's name, or a point on a face.
 fn up_to(inputs: &[SelInput]) -> Option<Value> {
     match inputs.iter().find(|i| i.label == UP_TO)?.items.first()? {
-        Sel::Plane { name } => Some(json!(name)),
+        Sel::Plane { name, feature } => Some(json!(Sel::pick_key(name, *feature))),
         _ => object_point(inputs, UP_TO),
     }
 }
@@ -1590,12 +1704,15 @@ pub(crate) fn reopen(d: &mut Dialog, s: &Session, feature: &Feature) {
         starts,
         ease_out,
         to_bottom,
+        clearance,
         tip,
         chamfer_angle,
         chamfer_depth,
         steep_flank,
-        // Kept by the edit itself (`timeline.redefine`), not a dialog option.
+        // Kept by the edit itself (`timeline.redefine`), not dialog options.
         old_auto_size: _,
+        cone_tip: _,
+        start_on_face: _,
         // Not a dialog option either, and dropped by the edit: the edited thread is made at the
         // thread's size.
         face_as_drawn: _,
@@ -1635,6 +1752,7 @@ pub(crate) fn reopen(d: &mut Dialog, s: &Session, feature: &Feature) {
         offset: offset.as_ref().map(expr).unwrap_or_default(),
         ease_out: Ease::of(ease_out),
         to_bottom: *to_bottom,
+        clearance: clearance.as_ref().map(expr).unwrap_or_default(),
         tip: *tip,
         chamfer_angle: chamfer_angle.as_ref().map(expr).unwrap_or_default(),
         chamfer_depth: chamfer_depth.as_ref().map(expr).unwrap_or_default(),
@@ -1673,7 +1791,10 @@ pub(crate) fn reopen(d: &mut Dialog, s: &Session, feature: &Feature) {
             .filter_map(|(slot, pick)| refill(slot, pick.0))
             .collect();
     }
-    sync_inputs(&mut d.inputs, &mut d.active, &options, &s.doc, &mut Default::default());
+    // Automatic sizes have no saved designation. Resolve the size before restoring the
+    // start edge so its input already exists when we refill the picks.
+    let size = designation.clone().or_else(|| d.inputs.first().and_then(|i| suggested(s, &i.items, &options)));
+    sync_inputs(&mut d.inputs, &mut d.active, &options, size.as_deref().unwrap_or_default(), &s.doc, &mut Default::default());
     // A place no pick finds again (the model changed) is still the place saved.
     let place = |sel: Option<Sel>, p| sel.unwrap_or(Sel::Vertex { body: String::new(), point: p });
     let set = |d: &mut Dialog, label: &str, sel: Sel| {
@@ -1716,8 +1837,9 @@ mod contribution_tests {
         Services, SolveApp,
         dialogs::{Dialog, Kind, apply_commands},
     };
+    use cad_geom::det::DetMath;
+    use cad_values::Vec3;
     use serde_json::json;
-    use solidcore_record::Vec3;
     use solidcraft_engine::geom::MeshGeom;
     use solidcraft_engine::{Sel, Session};
     fn hole() -> (SolveApp, Dialog) {
@@ -2075,7 +2197,7 @@ mod contribution_tests {
             let face = solidcraft_engine::kernel::cylinder_face_at(body, Vec3::new(10.0 + drill / 2.0, 10.0, 5.0)).unwrap();
             assert!(face.internal && (2.0 * face.radius - drill).abs() < 1e-8);
             let actual = body.mesh(&solidcraft_engine::kernel::MeshTolerance::chord(0.001)).unwrap().measure().volume;
-            let expected = 4000.0 - std::f64::consts::PI * (drill / 2.0).powi(2) * 10.0;
+            let expected = 4000.0 - std::f64::consts::PI * (drill / 2.0).det_powi(2) * 10.0;
             assert!((actual - expected).abs() < 0.5, "{name}: {actual} versus {expected}");
             // A saved explicit drill remains authoritative, including a legacy metric bore.
             let mut doc = Document::from_json(&saved).unwrap();
@@ -2245,7 +2367,7 @@ mod contribution_tests {
                 assert!(c.internal && (2.0 * c.radius - drill).abs() < 1e-8);
             }
             let actual = body.mesh(&solidcraft_engine::kernel::MeshTolerance::chord(0.001)).unwrap().measure().volume;
-            let removed = std::f64::consts::PI * (drill / 2.0).powi(2) * 10.0;
+            let removed = std::f64::consts::PI * (drill / 2.0).det_powi(2) * 10.0;
             assert!((actual - (96000.0 - removed)).abs() / removed < 0.002, "{designation}: {actual}");
             assert_eq!(reopened.doc.to_json(), saved);
             if designation.ends_with(" 1/4") {

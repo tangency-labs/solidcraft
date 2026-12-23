@@ -50,7 +50,7 @@ fn pending_and_reverted_moves_replace_cached_transforms() {
     h.app.run("occurrence.move", json!({"occurrence":occurrence,"translate":[20,0,0],"capture":false})).unwrap();
     let moved = super::model_placement(&mut h.app, &[occurrence]).unwrap();
     assert!(!Arc::ptr_eq(&first, &moved));
-    assert!((solidcraft_engine::doc::apply_point(&moved.world, solidcore_record::Vec3::ZERO).x - 20.0).abs() < 1e-9);
+    assert!((solidcraft_engine::doc::apply_point(&moved.world, cad_values::Vec3::ZERO).x - 20.0).abs() < 1e-9);
     rows_find_what_the_session_finds(&mut h);
     h.app.run("component.revert_position", json!({"occurrences":[occurrence]})).unwrap();
     let reverted = super::model_placement(&mut h.app, &[occurrence]).unwrap();
@@ -192,7 +192,7 @@ fn a_face_picked_in_the_viewport_opens_the_browser_to_its_placements_body() {
         !h.app.tree.content.owner(crate::semantic_content::ContentOwner::BROWSER).unwrap().order.contains(&format!("b:{second}")),
         "the body's row is closed away"
     );
-    let face = Sel::Face { body: second.clone(), index: 0, point: solidcore_record::Vec3::new(55.0, 5.0, 10.0) };
+    let face = Sel::Face { body: second.clone(), index: 0, point: cad_values::Vec3::new(55.0, 5.0, 10.0) };
     crate::viewport::select(&mut h.app, Some(face), false, false);
     assert_eq!(h.app.tree.reveal.as_deref(), Some(second.as_str()));
     h.frames(2);
@@ -237,42 +237,30 @@ fn browser_rows_start_closed_closes_placements_even_with_components_start_open()
     assert!(h.app.tree.content.owner(crate::semantic_content::ContentOwner::BROWSER).unwrap().order.contains(&row), "off again, it is open again");
 }
 
-/// #8768: while the Browser's rows start closed (Preferences › Layout), a pick in the 3D view
-/// opens, closes and scrolls nothing, and neither the pick nor a body under the pointer has its
-/// placement looked up to mark the rows above it: on a large assembly that lookup names every
-/// placement again after each edit. With the preference off again, the rows above the hovered
-/// body are marked (#3009); a picked face marks its feature's row, not its body's (#9848).
+/// #25420: enabling "Browser rows start closed" keeps initial rows collapsed without disabling 3D
+/// viewport selection reveal (`reveal_pick`) or ancestor highlighting (`Lit::of`).
 #[test]
-fn a_pick_in_the_viewport_leaves_the_browser_alone_while_its_rows_start_closed() {
+fn a_pick_in_the_viewport_reveals_its_body_even_while_rows_start_closed() {
     let (mut h, _, occurrence) = fixture();
     assert_eq!(h.call("ui.prefs", json!({"browser_rows_start_closed": true}))["ok"], true);
     let copy = h.app.run("occurrence.copy", json!({"occurrence":occurrence,"translate":[50,0,0]})).unwrap()["occurrence"].as_u64().unwrap();
+    let first = super::model_placement(&mut h.app, &[occurrence]).unwrap().bodies[0].world.clone();
     let second = super::model_placement(&mut h.app, &[copy]).unwrap().bodies[0].world.clone();
     h.app.ui.show_browser = true;
-    // Both placements open by hand, their Bodies folders closed as they start.
-    h.app.tree.expanded.extend([super::occurrence_key(&[occurrence]), super::occurrence_key(&[copy])]);
     h.frames(2);
-    let (collapsed, expanded, order) = (
-        h.app.tree.collapsed.clone(),
-        h.app.tree.expanded.clone(),
-        h.app.tree.content.owner(crate::semantic_content::ContentOwner::BROWSER).unwrap().order.clone(),
-    );
-    let point = solidcore_record::Vec3::new(55.0, 5.0, 10.0);
+    assert!(!super::is_open(&h.app, &super::occurrence_key(&[occurrence]), false), "first placement starts closed");
+    assert!(!super::is_open(&h.app, &super::occurrence_key(&[copy]), false), "second placement starts closed");
+
+    let point = cad_values::Vec3::new(55.0, 5.0, 10.0);
     crate::viewport::select(&mut h.app, Some(Sel::Face { body: second.clone(), index: 0, point }), false, false);
-    assert!(h.app.tree.reveal.is_none(), "nothing to scroll to");
+    assert_eq!(h.app.tree.reveal.as_deref(), Some(second.as_str()), "3D pick schedules reveal");
     h.frames(3);
-    assert!(!h.app.session.selection.is_empty(), "the face is picked");
-    assert_eq!((&h.app.tree.collapsed, &h.app.tree.expanded), (&collapsed, &expanded), "every row stays open or closed as it was");
-    assert_eq!(h.app.tree.content.owner(crate::semantic_content::ContentOwner::BROWSER).unwrap().order, order, "the same rows are drawn");
-    h.app.viewport.hover = Some(crate::viewport::Hit::Face { body: second.clone(), index: 0, point });
-    let lit = super::Lit::of(&mut h.app);
-    assert!(lit.paths.is_empty(), "no row above the picked or hovered body is marked: {:?}", lit.paths);
-    assert!(!h.app.tree.model.as_ref().unwrap().body_paths_walked(), "the placements were not walked for the pick or the pointer");
-    assert_eq!(h.call("ui.prefs", json!({"browser_rows_start_closed": false}))["ok"], true);
-    // The call's frames took the hover from the pointer, which is elsewhere.
-    h.app.viewport.hover = Some(crate::viewport::Hit::Face { body: second.clone(), index: 0, point });
-    let lit = super::Lit::of(&mut h.app);
-    assert_eq!(lit.paths, [vec![copy]], "the placement above the hovered body, which also holds the picked face, once");
+    assert!(h.app.tree.reveal.is_none(), "the revealed body row was drawn and scrolled to");
+    let order = &h.app.tree.content.owner(crate::semantic_content::ContentOwner::BROWSER).unwrap().order;
+    assert!(order.contains(&format!("b:{second}")), "picked body is revealed in the Browser");
+    assert!(!order.contains(&format!("b:{first}")), "other placements remain closed");
+    h.app.viewport.hover = None;
+    assert_eq!(super::Lit::of(&mut h.app).paths, [vec![copy]], "ancestor placement is marked");
 }
 
 /// #8768: while the Browser's rows start closed, a new design's Bodies and Sketches folders list
@@ -388,7 +376,7 @@ fn construction_rows_include_points_and_axes() {
     }
     let rows = super::entries(&h.app, 0, "construction");
     for row in &rows {
-        super::pick_from_browser(&mut h.app, row.sel.clone().unwrap());
+        super::pick_from_browser(&mut h.app, row.sel.clone().unwrap(), None);
         assert!(super::entries(&h.app, 0, "construction").iter().find(|r| r.label == row.label).unwrap().selected);
         let items = crate::context_menu::items(&h.app, row.target.as_ref().unwrap());
         for id in ["ui.rename", "ui.delete", "ui.editFeature", "ui.originPart"] {
@@ -424,7 +412,7 @@ fn render_browser_swatch_resolves_face_body_component_then_physical_material() {
     assert_eq!(swatch(&h).name, "ABS - Red");
     h.app.run("appearance.assign", json!({"bodies":["Body1"],"appearance":"ABS - Blue"})).unwrap();
     assert_eq!(swatch(&h).name, "ABS - Blue");
-    let point = solidcore_record::Vec3::new(0.0, 5.0, 5.0);
+    let point = cad_values::Vec3::new(0.0, 5.0, 5.0);
     h.app.run("appearance.assign", json!({"body":"Body1","faces":[point],"appearance":"ABS - Red"})).unwrap();
     let state = crate::open_meshing::session_world(&h.app.session);
     let body = state.body("Body1").unwrap();
@@ -597,6 +585,20 @@ fn browser_shift_click_adds_the_bodies_in_between_to_move_copy() {
     h.frames(1);
     let names = body_names(&h.app);
     assert!(names.contains(&"Left".into()) && names.contains(&"Right".into()) && names.contains(&"Far".into()), "{names:?}");
+}
+
+#[test]
+fn split_body_browser_adds_another_plane_only_with_the_add_key() {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Block"})).unwrap();
+    h.app.session.selection = vec![Sel::Body { name: "Block".into() }];
+    h.app.start("solid.split_body");
+    let plane = |name: &str| Sel::Plane { name: name.into(), feature: None };
+    super::pick_from_browser(&mut h.app, plane("XY"), Some(&super::How::Only));
+    super::pick_from_browser(&mut h.app, plane("XZ"), Some(&super::How::Only));
+    assert_eq!(h.app.dialog.as_ref().unwrap().inputs[1].items, [plane("XZ")]);
+    super::pick_from_browser(&mut h.app, plane("YZ"), Some(&super::How::Toggle));
+    assert_eq!(h.app.dialog.as_ref().unwrap().inputs[1].items, [plane("XZ"), plane("YZ")]);
 }
 
 /// #4452: Combine's active input takes the body, then the next one does. A browser click is the
@@ -779,6 +781,95 @@ fn a_design_saved_before_nested_groups_keeps_its_browser_order() {
     }
 }
 
+/// Both lists in the command reply exceed the old UI truncation point (#33144).
+#[test]
+fn expand_and_collapse_all_apply_every_key_in_a_large_reply() {
+    let mut h = Harness::new();
+    let doc = h.app.session.doc_mut();
+    let mut parent = 0;
+    for name in ["Room", "Rack", "Part"] {
+        let component = doc.add_component_unplaced(Some(name), parent).unwrap();
+        for _ in 0..22 {
+            doc.add_occurrence(component, parent, solidcraft_engine::doc::IDENTITY).unwrap();
+        }
+        parent = component;
+    }
+    for (command, open) in [("browser.expand_all", true), ("browser.collapse_all", false)] {
+        let reply = h.app.run(command, json!({})).unwrap();
+        for field in ["open_by_default", "closed_by_default"] {
+            let keys = reply[field].as_array().unwrap();
+            assert!(keys.len() > 10_000);
+            for key in keys {
+                let key = key.as_str().unwrap();
+                assert_eq!(h.app.tree.expanded.contains(key), open, "{command}: {key}");
+                assert_eq!(h.app.tree.collapsed.contains(key), !open, "{command}: {key}");
+            }
+        }
+        assert!(!h.app.tree.collapsed.contains("c0"));
+        // Saved and restored, the folds past the first 10,000 keys are the same too.
+        let folds = (h.app.tree.expanded.clone(), h.app.tree.collapsed.clone());
+        let prefs = h.app.prefs();
+        h.app.load_prefs(&prefs);
+        assert!((&h.app.tree.expanded, &h.app.tree.collapsed) == (&folds.0, &folds.1), "{command}: the saved folds differ");
+    }
+}
+
+/// The preferences keep the Browser's folds whole or not at all (#33144). The web app's storage
+/// refuses a value that is too large, and then no setting is saved: folds over the size that is
+/// saved are left out, the other settings are saved as ever, and the session keeps every fold.
+#[test]
+fn folds_over_the_saved_size_are_left_out_of_the_preferences_and_the_rest_is_saved() {
+    use super::SAVED_FOLD_BYTES;
+    let lists = |prefs: &serde_json::Value| prefs["browser_collapsed"].to_string().len() + prefs["browser_expanded"].to_string().len();
+    let restart = |prefs: &str, grid: bool| {
+        let mut next = Harness::new();
+        next.app.ui.show_grid = !grid;
+        next.app.tree.expanded.insert("namedviews".into());
+        next.app.load_prefs(prefs);
+        assert_eq!(next.app.ui.show_grid, grid, "the other settings are restored");
+        (std::mem::take(&mut next.app.tree.collapsed), std::mem::take(&mut next.app.tree.expanded))
+    };
+    let mut h = Harness::new();
+    let none: serde_json::Value = serde_json::from_str(&h.app.prefs()).unwrap();
+
+    // Thirteen characters, the quotes and the comma: 16 bytes a key, so 65,536 keys are the size.
+    let key = |i: usize| format!("o:{i:011}");
+    let count = SAVED_FOLD_BYTES / 16;
+    h.app.tree.collapsed = (0..count / 2).map(key).collect();
+    h.app.tree.expanded = (count / 2..count).map(key).collect();
+    let folds = (h.app.tree.collapsed.clone(), h.app.tree.expanded.clone());
+    let at = h.app.prefs();
+    // Two pairs of brackets, and no comma after the last key of each list.
+    assert_eq!(lists(&serde_json::from_str(&at).unwrap()), SAVED_FOLD_BYTES + 2);
+    assert!(restart(&at, h.app.ui.show_grid) == folds, "at the size every fold is saved and restored");
+
+    // One more row opened is over the size: no fold is saved, a setting changed since is.
+    h.app.tree.expanded.insert("c0/features".into());
+    h.app.ui.show_grid = !h.app.ui.show_grid;
+    let over = h.app.prefs();
+    let saved: serde_json::Value = serde_json::from_str(&over).unwrap();
+    let mut expected = none;
+    expected["grid"] = json!(h.app.ui.show_grid);
+    assert!(saved == expected, "the preferences of an app with no folds and the grid changed");
+    assert_eq!(h.app.tree.collapsed.len() + h.app.tree.expanded.len(), count + 1, "the session keeps its folds");
+    assert!(restart(&over, h.app.ui.show_grid) == Default::default(), "the next start shows the rows as they start");
+
+    // Lists over the size, as an earlier version saved them, restore no fold either.
+    let mut earlier = saved;
+    earlier["browser_collapsed"] = json!(h.app.tree.collapsed);
+    earlier["browser_expanded"] = json!(h.app.tree.expanded);
+    assert!(restart(&earlier.to_string(), h.app.ui.show_grid) == Default::default());
+
+    // A key counts as it is written: a control character takes six bytes, so these are 64 a key.
+    let key = |i: usize| format!("{}{i:07}", "\u{1}".repeat(9));
+    let count = SAVED_FOLD_BYTES / 64;
+    h.app.tree.collapsed = (0..count).map(key).collect();
+    h.app.tree.expanded.clear();
+    assert_eq!(lists(&serde_json::from_str(&h.app.prefs()).unwrap()), SAVED_FOLD_BYTES + 3);
+    h.app.tree.collapsed.insert(key(count));
+    assert_eq!(lists(&serde_json::from_str(&h.app.prefs()).unwrap()), 4, "two empty lists");
+}
+
 /// #9274: placements start closed, so a large assembly opens as a short list. Opening one shows
 /// its own placements still closed, and closing and reopening it leaves them as they were.
 /// Expand All opens them, and the "Components start open" preference opens every one as before.
@@ -847,7 +938,7 @@ fn find_in_browser_opens_placements_that_start_closed() {
 fn a_body_keeps_a_faint_bar_while_one_of_its_faces_is_selected() {
     let (mut h, component, occurrence) = fixture();
     let body = super::model_placement(&mut h.app, &[occurrence]).unwrap().bodies[0].world.clone();
-    let point = solidcore_record::Vec3::new(0.0, 5.0, 5.0);
+    let point = cad_values::Vec3::new(0.0, 5.0, 5.0);
     let state = crate::open_meshing::session_world(&h.app.session);
     let face = solidcraft_engine::doc::appearance::face_index_at(state.body(&body).unwrap(), point).unwrap();
     let row = |app: &mut crate::SolveApp| {
@@ -1173,7 +1264,7 @@ fn reveal_pick_follows_shared_panel_open_state_over_show_browser_flag() {
 }
 
 #[test]
-fn clicking_an_occurrence_leaves_the_browser_alone_while_rows_start_closed() {
+fn clicking_an_occurrence_reveals_its_ancestors_even_while_rows_start_closed() {
     let mut h = crate::scenario::Harness::new();
     assert_eq!(h.call("ui.prefs", json!({"browser_rows_start_closed": true}))["ok"], true);
     let outer = h.app.run("component.create", json!({"name": "Outer"})).unwrap()["occurrence"].as_u64().unwrap();
@@ -1182,21 +1273,15 @@ fn clicking_an_occurrence_leaves_the_browser_alone_while_rows_start_closed() {
     h.app.run("component.activate", json!({"component": 0})).unwrap();
     let path = vec![outer, inner];
     let outer_key = super::occurrence_key(&[outer]);
-    let body = h.app.session.occurrence_bodies(&path, false).unwrap()[0].clone();
     h.app.ui.show_browser = true;
     h.frames(2);
-    let (collapsed, expanded) = (h.app.tree.collapsed.clone(), h.app.tree.expanded.clone());
+    assert!(!super::is_open(&h.app, &outer_key, false));
 
     crate::viewport::select(&mut h.app, Some(Sel::Occurrence { path: path.clone() }), false, false);
-    assert!(h.app.tree.reveal_occurrence.is_none());
-    assert!(!super::is_open(&h.app, &outer_key, true));
-    assert_eq!((&h.app.tree.collapsed, &h.app.tree.expanded), (&collapsed, &expanded));
-    assert!(super::Lit::of(&mut h.app).paths.is_empty());
-
-    // Explicit Find in Browser still opens the path to the body and acknowledges it.
-    super::reveal_body(&mut h.app, &body);
+    assert_eq!(h.app.tree.reveal_occurrence.as_ref(), Some(&path));
+    assert!(super::is_open(&h.app, &outer_key, false));
+    assert!(!super::is_open(&h.app, &super::occurrence_key(&path), false));
+    assert_eq!(super::Lit::of(&mut h.app).paths, std::slice::from_ref(&path));
     h.frames(2);
-    assert!(h.app.tree.reveal.is_none());
-    assert!(super::is_open(&h.app, &outer_key, true));
-    assert!(super::is_open(&h.app, &super::occurrence_key(&path), true));
+    assert!(h.app.tree.reveal_occurrence.is_none());
 }

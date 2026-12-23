@@ -53,6 +53,11 @@ impl ToolBody for DesktopToolBody<'_> {
         }
     }
 
+    fn note<'a>(&mut self, fields: impl IntoIterator<Item = Field<'a>>) {
+        let rect = crate::tool_form::render_region(self.ui, fields);
+        reveal_new_note(self.ui, rect);
+    }
+
     fn hold_picks(&mut self, picks: PickSlots) -> Option<PickSlots> {
         self.picks = Some(picks);
         None
@@ -155,9 +160,19 @@ impl ToolBody for DesktopToolBody<'_> {
         crate::end_plate_canvas::show(app, self.ui, k);
     }
 
+    fn gdt_fields(
+        &mut self,
+        draft: &mut crate::drawing_workspace::gdt::Draft,
+        given: &crate::drawing_workspace::gdt::Given<'_>,
+    ) -> Option<&'static str> {
+        crate::drawing_workspace::gdt::fields(self.ui, draft, given)
+    }
+
     fn popup_visible(&mut self, id: &'static str) {
         let ctx = self.ui.ctx();
-        ctx.data_mut(|data| data.insert_temp(egui::Id::unique(id), ctx.cumulative_frame_nr()));
+        // Read the frame before locking the data: the context's lock is not re-entrant (#26708).
+        let frame = ctx.cumulative_frame_nr();
+        ctx.data_mut(|data| data.insert_temp(egui::Id::unique(id), frame));
     }
 
     fn start_drag<T: Send + Sync + 'static>(&mut self, value: T) {
@@ -185,6 +200,29 @@ fn paint_highlight<R>(ui: &mut egui::Ui, label: &str, show: impl FnOnce(&mut egu
     ui.painter().set(background, egui::Shape::rect_filled(rect, t.radius_sm, t.hover));
     solidcraft_ui_registry::publish_rect(&format!("dialog:lit:{label}"), rect);
     result
+}
+
+/// Where the frames a form first and last drew its note ([`ToolBody::note`]) are kept.
+const NOTE_SHOWN: &str = "sc_dialog_note_shown";
+
+/// A note at `rect` that was not drawn on the frame before is new: the form scrolls it into view
+/// as it does a refusal or a pick field's note (#10428), clear of the fade the form lays over the
+/// bottom of its view while more rows follow ([`crate::ui_kit::Panel::body_fade`]): inside the
+/// view but under the fade, its last line could not be read (#34433). It scrolls on every pass of
+/// the frame it appears and of the next, as a pass thrown away drops its scroll and a card that
+/// grows with it is placed for its new height a frame later. After that the note stays where the
+/// user scrolls it.
+fn reveal_new_note(ui: &mut egui::Ui, rect: egui::Rect) {
+    let id = egui::Id::unique(NOTE_SHOWN);
+    let frame = ui.ctx().cumulative_frame_nr();
+    let first = match ui.data(|m| m.get_temp::<(u64, u64)>(id)) {
+        Some((first, last)) if last.saturating_add(1) >= frame => first,
+        _ => frame,
+    };
+    if frame <= first.saturating_add(1) {
+        ui.scroll_to_rect(rect.with_max_y(rect.max.y + crate::ui_kit::Panel::body_fade()), None);
+    }
+    ui.data_mut(|m| m.insert_temp(id, (first, frame)));
 }
 
 pub(crate) fn desktop_fields<R>(ui: &mut egui::Ui, show: impl FnOnce(&mut DesktopToolBody<'_>) -> R) -> R {
@@ -242,5 +280,30 @@ impl ToolBody for egui::Ui {
 
     fn font_families(&self) -> Option<Arc<Vec<String>>> {
         crate::sketch_text::families(self.ctx())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ToolBody as _, desktop_fields};
+    use std::time::Duration;
+
+    /// #26708: a freeze fails the test instead of hanging it.
+    #[test]
+    fn noting_a_visible_popup_does_not_freeze_the_frame() {
+        let (done, wait) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let ctx = egui::Context::default();
+            let mut first = ctx.run_ui(egui::RawInput::default(), |_| {});
+            first.textures_delta.clear();
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                desktop_fields(ui, |host| host.popup_visible("sc_test_popup"));
+            });
+            out.textures_delta.clear();
+            let noted = ctx.data(|data| data.get_temp::<u64>(egui::Id::unique("sc_test_popup")));
+            let _ = done.send(noted);
+        });
+        let noted = wait.recv_timeout(Duration::from_secs(30)).expect("popup_visible froze: it locked the egui context inside its own write lock");
+        assert_eq!(noted, Some(1));
     }
 }

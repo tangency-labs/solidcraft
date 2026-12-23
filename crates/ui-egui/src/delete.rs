@@ -42,7 +42,8 @@ pub fn selection_params(app: &SolveApp) -> Value {
     }
     let occurrences: Vec<u64> = app.tree.picked_components.iter().filter_map(|c| app.session.doc.occurrence_of(*c).map(|o| o.id)).collect();
     // Undo can remove a canvas while its Browser selection survives.
-    let canvases: Vec<u64> = app.tree.picked_canvases.iter().copied().filter(|id| app.session.doc.canvases.iter().any(|c| c.id == *id)).collect();
+    let canvases: Vec<solidcraft_engine::doc::ids::ObjectId> =
+        app.tree.picked_canvases.iter().copied().filter(|id| app.session.doc.canvases.iter().any(|c| c.id == *id)).collect();
     // A whole-body selection is a scope: name it, not the 56,100 bodies it covers.
     let mut params = json!({
         "items": items,
@@ -86,10 +87,19 @@ pub fn delete_selection(app: &mut SolveApp) {
     if crate::dialogs_frame::remove_picked(app) {
         return;
     }
-    if crate::sketch3d::delete_selected(app) || crate::sketch_tools::delete_glyph(app) {
+    // A selected weld (its bead clicked in the view, or its row in the Welds folder) goes whole.
+    if crate::browser::delete_selected_weld(app) {
+        return;
+    }
+    if crate::sketch3d::delete_selected(app) || crate::sketch_tools::delete_glyph(app) || crate::model_notes::delete_selected(app) {
         return;
     }
     let mut params = selection_params(app);
+    // The keys reach here only while no field has the keyboard: with nothing else picked, a frame
+    // or datum open in its tool goes as a selected item does.
+    if is_empty(&params) && crate::model_gdt::delete_editing(app, false) {
+        return;
+    }
     // In Edit Joint with nothing else selected, Delete means the joint being edited (#3749).
     if is_empty(&params)
         && let Some(id) = edited_joint(app)
@@ -99,9 +109,13 @@ pub fn delete_selection(app: &mut SolveApp) {
     request(app, params);
 }
 
-/// Whether Delete has nothing to act on: nothing selected, and no joint open in Edit Joint.
+/// Whether Delete has nothing to act on: nothing selected, no weld selected, and no joint open in
+/// Edit Joint.
 pub fn nothing_to_delete(app: &SolveApp) -> bool {
-    is_empty(&selection_params(app)) && edited_joint(app).is_none()
+    is_empty(&selection_params(app))
+        && edited_joint(app).is_none()
+        && app.viewport.notes.selected.is_none()
+        && crate::browser::weld_to_delete(app).is_none()
 }
 
 /// The joint the open Edit Joint dialog edits.
@@ -132,7 +146,7 @@ fn joint_delete_blocked(app: &SolveApp) -> Option<&'static str> {
 /// after what is deleted, so it may compute off the window thread (#2678).
 pub fn request(app: &mut SolveApp, mut params: Value) {
     if let Some(params) = params.as_object_mut() {
-        params.entry("preserve_projection_link").or_insert(json!(app.ui.project_link_tools));
+        params.entry("preserve_projection_link").or_insert(json!(true));
     }
     let joints: Vec<u64> = params.get("joints").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_u64).collect();
     if !joints.is_empty() {

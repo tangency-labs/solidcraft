@@ -19,7 +19,7 @@
 //! | [`NurbsFailure::DerivativeOrder`], [`NurbsFailure::NoDerivativeRows`] | `NL_MXD_ERR` (20) |
 //! | [`NurbsFailure::Geometry`]            | `NL_GEO_ERR` (17)               |
 //! | [`NurbsFailure::Index`], [`NurbsFailure::IndexOutOfRange`] | `NL_IND_ERR` (7) |
-//! | [`NurbsFailure::Input`]               | `NL_INP_ERR` (14)               |
+//! | [`NurbsFailure::Input`], [`NurbsFailure::BentLinearTrajectory`] | `NL_INP_ERR` (14)               |
 //! | [`NurbsFailure::Knots`], [`NurbsFailure::KnotsDecrease`]  | `NL_KNT_ERR` (4) |
 //! | [`NurbsFailure::Memory`]              | `NL_MEM_ERR` (15)               |
 //! | [`NurbsFailure::NotConverged`]        | `NL_CON_ERR` (12)               |
@@ -55,50 +55,9 @@ use super::{ErrorKind, Failure, Reason, SM_ERR, SM_ERR_INVALID_INPUT, SM_ERR_NUL
 use crate::geom::geom_utility::p2::ContinuityType;
 use crate::nurbs::b_spline_surface::SurfParamType;
 
-/// A bounded ordered linear solve refusal, preserving its numerical stage.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LinearSolveFailure {
-    /// The bounded storage allocation failed.
-    Allocation,
-    /// The block reconstruction does not produce finite values.
-    BlocksNonFinite,
-    /// The banded fit does not produce finite values.
-    FitNonFinite,
-    /// The banded fit has no positive Cholesky pivot.
-    FitSingular,
-    /// Buffer or ownership dimensions disagree.
-    InvalidShape,
-    /// The dense patch does not produce finite values.
-    PatchNonFinite,
-    /// The dense patch has no positive finite Cholesky pivot.
-    PatchSingular,
-    /// More coordinates are shared than the bounded Schur solve permits.
-    SharedLimit {
-        /// Shared coordinate count.
-        given: usize,
-    },
-    /// A declared dimension exceeds the solver bound.
-    TooLarge,
-}
-
-impl core::fmt::Display for LinearSolveFailure {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match self {
-            Self::Allocation => f.write_str("the ordered solve storage cannot be allocated"),
-            Self::BlocksNonFinite => f.write_str("the patches' equations have no finite solution"),
-            Self::FitNonFinite => f.write_str("the fit is not finite"),
-            Self::FitSingular => f.write_str("the fit's equations are singular"),
-            Self::InvalidShape => f.write_str("the fit's equations are out of shape"),
-            Self::PatchNonFinite => f.write_str("the patch's equations have no finite solution"),
-            Self::PatchSingular => f.write_str("the patch's equations are singular"),
-            Self::SharedLimit { given } => write!(
-                f,
-                "{given} unknowns shared by the patches about the centre (at most 4000)"
-            ),
-            Self::TooLarge => f.write_str("the ordered solve dimension exceeds its limit"),
-        }
-    }
-}
+/// A bounded ordered linear solve refusal, preserving its numerical stage (the neutral
+/// `solidcore-nurbs`' ordered solve refuses with it; the kernel wraps it as `NurbsFailure::LinearSolve`).
+pub use solidcore_nurbs::ordered_solve::LinearSolveFailure;
 
 /// Why a NURBS routine fails.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -141,6 +100,8 @@ pub enum NurbsFailure {
     },
     /// The input data is not valid.
     Input,
+    /// A degree-one sweep path that does not lie along a straight segment.
+    BentLinearTrajectory,
     /// The knot vector is not valid here.
     Knots,
     /// The knot vector decreases at knot `index` (it is smaller than the knot before it).
@@ -575,6 +536,7 @@ impl BSplineFailure {
             | Self::ControlPointsShort { .. }
             | Self::CurvesNotCoplanar { .. }
             | Self::DegreeBelowCurrent { .. }
+            | Self::DegreeOutside { .. }
             | Self::DegreeTooLarge { .. }
             | Self::DegreeTooLowToReduce { .. }
             | Self::DerivativeCurvesMissing
@@ -612,8 +574,7 @@ impl BSplineFailure {
             | Self::NoFootWithinTolerance { .. }
             | Self::PointOffSurface { .. }
             | Self::SubdivisionCap { .. } => ErrorKind::NotWithinTolerance,
-            Self::DegreeOutside { .. }
-            | Self::EndsApart { .. }
+            Self::EndsApart { .. }
             | Self::EndsCoincide
             | Self::ExpansionChangesCounts
             | Self::Failed(_)
@@ -840,6 +801,10 @@ impl core::fmt::Display for BSplineFailure {
 }
 
 impl NurbsFailure {
+    /// The path requirement shared with callers that report this refusal.
+    pub const BENT_LINEAR_TRAJECTORY_REASON: &str =
+        "this sweep needs a straight path when following line segments. Round the corners or use a single line";
+
     /// The status the C++ reports for the failure (a comparison detail): the `Sm*`
     /// callers surface an NLib failure as `SER(SM_ERR)`; a B-spline method's failure
     /// has its own.
@@ -861,7 +826,7 @@ impl NurbsFailure {
             Self::DerivativeOrder { .. } | Self::NoDerivativeRows => 20,
             Self::Geometry => 17,
             Self::Index | Self::IndexOutOfRange { .. } => 7,
-            Self::Input => 14,
+            Self::Input | Self::BentLinearTrajectory => 14,
             Self::Knots | Self::KnotsDecrease { .. } => 4,
             Self::Memory => 15,
             Self::NotConverged => 12,
@@ -880,9 +845,29 @@ impl NurbsFailure {
     pub const fn kind(&self) -> ErrorKind {
         match self {
             Self::BSpline(b) => b.kind(),
+            Self::BentLinearTrajectory
+            | Self::CurveDefinition
+            | Self::Degree
+            | Self::DegreeTooHigh { .. }
+            | Self::DerivativeOrder { .. }
+            | Self::Index
+            | Self::IndexOutOfRange { .. }
+            | Self::Input
+            | Self::Knots
+            | Self::KnotsDecrease { .. }
+            | Self::NoDerivativeRows
+            | Self::Storage
+            | Self::SurfaceDefinition
+            | Self::Weight
+            | Self::WeightOutOfRange { .. } => ErrorKind::InvalidInput,
+            Self::Singular | Self::ZeroDerivative => ErrorKind::Degenerate,
             Self::NotConverged => ErrorKind::NotConverged,
             Self::Parameter | Self::ParameterOutside { .. } => ErrorKind::OutsideDomain,
-            _ => ErrorKind::Failed,
+            Self::CallFailed
+            | Self::Geometry
+            | Self::Memory
+            | Self::Numerical
+            | Self::LinearSolve(_) => ErrorKind::Failed,
         }
     }
 }
@@ -913,6 +898,7 @@ impl core::fmt::Display for NurbsFailure {
                 write!(f, "index {index} is out of range for {len} items")
             }
             Self::Input => f.write_str("the input data is not valid"),
+            Self::BentLinearTrajectory => f.write_str(Self::BENT_LINEAR_TRAJECTORY_REASON),
             Self::Knots => f.write_str("the knot vector is not valid here"),
             Self::KnotsDecrease { index } => {
                 write!(f, "the knot vector decreases at knot {index}")
@@ -1055,15 +1041,15 @@ mod tests {
     /// they are recorded with (#21871).
     #[test]
     fn b_spline_causes_have_their_class_whatever_their_status() {
+        crate::error::tests::assert_reviewed_class(&[(
+            NurbsFailure::BSpline(BSplineFailure::DegreeOutside {
+                given: 9,
+                min: 1,
+                max: 3,
+            }),
+            ErrorKind::InvalidInput,
+        )]);
         let cases = [
-            (
-                BSplineFailure::DegreeOutside {
-                    given: 9,
-                    min: 1,
-                    max: 3,
-                },
-                ErrorKind::Failed,
-            ),
             (BSplineFailure::EndsCoincide, ErrorKind::Failed),
             (BSplineFailure::ExpansionChangesCounts, ErrorKind::Failed),
             (BSplineFailure::Failed("x"), ErrorKind::Failed),

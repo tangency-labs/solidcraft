@@ -1,8 +1,9 @@
 //! Cases found by the robustness runs (`solidcraft-cli fuzz`, docs/robustness.md), cut down to
 //! the steps that matter, and a fixed set of seeds that must keep running clean.
 
+use cad_geom::det::DetMath;
+#[cfg(feature = "solidcore")]
 use solidcraft_geom::MeshGeom;
-use solidcraft_geom::tess::EvaluateMesh as _;
 use std::f64::consts::PI;
 
 use serde_json::Value;
@@ -111,6 +112,7 @@ fn hinge_barrel_joins_a_filleted_lid() {
     assert!((added - want).abs() < want * 1e-3, "the barrel added {added} mm³, not {want}");
 }
 
+#[cfg(feature = "solidcore")]
 /// #871: the fillet from the report (its feature as saved) on a plate with a block on top and
 /// a window through both. Radius 1 on the window's edges and on the block's sides overlaps in
 /// the 1.26 mm wall between them; the result had openings in its end faces and was accepted.
@@ -185,6 +187,47 @@ fn shell_thicker_than_half_a_step_keeps_the_step_solid() {
     assert_eq!(bodies.len(), 1);
     let v = solidcraft_kernel::validity(&bodies[0].body);
     assert!(v.ok() && matches!(v.smlib, Some(solidcraft_kernel::SmlibCheck::Valid)), "{v:?}");
+}
+
+/// `shell-slot-floor-past-round-0.69.0.sc`, saved by SolidCraft 0.69.0: a 60 x 40 x 12 tray with
+/// corners of radius 8 and its bottom loop rounded 3.5, a slot 15 wide cut 8 into the front down
+/// to z = 5.5, shelled 2.008 with the top open. The inside of the slot's floor is at z = 3.492,
+/// 0.008 below the axis of the inside round, so it crosses that round 2.1e-5 from the round's
+/// tangent line (#35124). Opened, the rebuild is taken with nothing said and keeps the volume
+/// 0.69.0 saved.
+///
+/// The volume in closed form, for a tray `l x w x h` with corners `c` and its bottom loop rounded
+/// `b`: `l w h - (4 - π) c² h - (1 - π/4) b² (2 (l - 2c) + 2 (w - 2c)) - π b² ((2 - π/2) c -
+/// (5/3 - π/2) b)`. The walls are the outside less its slot, minus the inside (every size inset by
+/// the wall) less the slot grown by the wall; the inside round has already taken the sliver of
+/// that slot under its axis, `A` in section. That is 8439.0382894519 mm³.
+#[test]
+fn a_shell_saved_by_0_69_0_with_a_slot_floor_just_past_the_inside_round_rebuilds_the_same() {
+    let tray = |l: f64, w: f64, h: f64, c: f64, b: f64| {
+        let straight = 2.0 * (l - 2.0 * c) + 2.0 * (w - 2.0 * c);
+        l * w * h - (4.0 - PI) * c * c * h - (1.0 - PI / 4.0) * b * b * straight - PI * b * b * ((2.0 - PI / 2.0) * c - (5.0 / 3.0 - PI / 2.0) * b)
+    };
+    let (t, floor) = (2.008_f64, 5.5_f64);
+    let (b, down) = (3.5 - t, 3.5 - (floor - t));
+    let sliver = b * down - 0.5 * (down * (b * b - down * down).sqrt() + b * b * (down / b).det_asin());
+    let outside = tray(60.0, 40.0, 12.0, 8.0, 3.5) - 15.0 * 8.0 * (12.0 - floor);
+    let slot = (15.0 + 2.0 * t) * (8.0 * (12.0 - (floor - t)) - sliver);
+    let want = outside - (tray(60.0 - 2.0 * t, 40.0 - 2.0 * t, 12.0 - t, 8.0 - t, b) - slot);
+
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/shell-slot-floor-past-round-0.69.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let saved = total_volume(&s);
+    assert!((saved - want).abs() < 1e-6, "as 0.69.0 saved it: {saved}, in closed form {want}");
+    let said = s.settle_recheck(true);
+    assert!(said.is_empty(), "the same shape: nothing to say: {said:?}");
+    assert!(s.undo.is_empty(), "nothing kept as saved, nothing to undo");
+    let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+    assert!(errors.is_empty(), "every feature builds: {errors:?}");
+    let rebuilt = total_volume(&s);
+    assert!((rebuilt - want).abs() < 1e-6, "rebuilt: {rebuilt}, in closed form {want}");
+    let bad = s.model.state().bodies[0].body.validity();
+    assert!(bad.is_empty(), "{bad:?}");
 }
 
 /// A shell thicker than a small chamfer can survive (#17130, robustness seeds 12 and 324): a
@@ -385,6 +428,33 @@ fn fixed_seeds_run_clean() {
 
 const FIXED_SEEDS: &[u64] = &[3, 5, 11, 16, 21, 29, 33, 35];
 
+/// #29713: a hollow cylinder (R20 × 60, closed 2.4 mm wall) with a square notch in its top rim
+/// exactly as deep as the wall, so the notch's flat side touches the hollow along a line. A small
+/// round or chamfer on an outer rim takes a few mm³ off; it came back with the hollow added, at
+/// 128888 mm³, more than the solid cylinder holds, and no error.
+#[test]
+fn a_rim_blend_beside_a_notch_touching_the_hollow_keeps_the_hollow() {
+    let base = json!([
+        {"command": "solid.cylinder", "params": {"radius": 20, "height": 60, "base": [0, 0, 0], "body_name": "Part"}},
+        {"command": "solid.shell", "params": {"faces": [], "thickness": 2.4, "body": "Part"}},
+        {"command": "solid.box", "params": {"length": 4.8, "width": 4.8, "height": 20, "corner": [-2.4, 17.6, 40], "operation": "cut", "targets": ["Part"]}}
+    ]);
+    let v0 = total_volume(&script(base.clone()));
+    // the notch reaches the hollow along a line only: the wall alone, less the notch's bite
+    assert!((21_000.0..22_000.0).contains(&v0), "{v0}");
+    // A 0.28 round on a rim of radius 20 removes (1 - π/4)·0.28²·2π·20 ≈ 2.1 mm³ at most; a
+    // 0.28 chamfer there 0.28²/2·2π·20 ≈ 4.9 mm³.
+    for (command, params, most) in [
+        ("solid.fillet", json!({"edges": [[0, -20, 60]], "radius": 0.28}), 2.2),
+        ("solid.chamfer", json!({"edges": [[0, -20, 0]], "distance": 0.28}), 5.0),
+    ] {
+        let mut steps = base.as_array().cloned().unwrap_or_default();
+        steps.push(json!({"command": command, "params": params}));
+        let v = total_volume(&script(Value::Array(steps)));
+        assert!(v < v0 && v > v0 - most, "{command}: {v} from {v0}");
+    }
+}
+
 /// A lip, a groove and an outside lip on the rim of a rounded, shelled enclosure (#29: the
 /// lip's walls continue the shell's walls, which a boolean join couldn't do).
 #[test]
@@ -433,16 +503,23 @@ fn knife_edge_part() -> Session {
     ]))
 }
 
+#[cfg(feature = "solidcore")]
 /// The volume of the session's bodies through the display plan.
 fn planned_volume(s: &Session) -> f64 {
     s.model
         .state()
         .bodies
         .iter()
-        .map(|b| b.body.mesh_plan(&solidcraft_kernel::MeshTolerance::chord(2e-4)).unwrap().evaluate_mesh().measure().volume)
+        .map(|b| {
+            solidcraft_kernel::evaluate::plan_mesh(&b.body.mesh_plan(&solidcraft_kernel::MeshTolerance::chord(2e-4)).unwrap())
+                .unwrap()
+                .measure()
+                .volume
+        })
         .sum()
 }
 
+#[cfg(feature = "solidcore")]
 /// #851: the arc's top edge runs out tangent to the back face at the knife edge's top. The blend
 /// is cut by that face along a curve that touches the wall's contact at the tip.
 #[test]
@@ -521,8 +598,8 @@ fn lens_volume(tube: f64, ball: f64) -> f64 {
         };
         let ring: f64 = (0..m)
             .map(|j| {
-                let rho = MAJOR + t * (std::f64::consts::TAU * f64::from(j) / f64::from(m)).cos();
-                rho * 2.0 * (1.0 + (t * t - ball * ball) / (2.0 * MAJOR * rho)).acos()
+                let rho = MAJOR + t * (std::f64::consts::TAU * f64::from(j) / f64::from(m)).det_cos();
+                rho * 2.0 * (1.0 + (t * t - ball * ball) / (2.0 * MAJOR * rho)).det_acos()
             })
             .sum::<f64>()
             * std::f64::consts::TAU

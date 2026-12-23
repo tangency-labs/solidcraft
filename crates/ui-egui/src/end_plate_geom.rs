@@ -3,6 +3,7 @@
 //! Edge Limit, Mirror holes and Centre plate. Plate mm: x across the section, y up it, from the
 //! profile's centre.
 use crate::dialogs_end_plate::{mm, set_field};
+use cad_geom::det::DetMath;
 use serde_json::{Value, json};
 use solidcraft_engine::doc::{Document, expr};
 use std::collections::BTreeMap;
@@ -148,7 +149,7 @@ pub(crate) fn slot_outline(h: &Hole, r: f64, slot: f64) -> Vec<[f64; 2]> {
     for (c, start) in [(b, turn - FRAC_PI_2), (a, turn + FRAC_PI_2)] {
         for k in 0..=16 {
             let t = start + PI * f64::from(k) / 16.0;
-            pts.push([c[0] + r * t.cos(), c[1] + r * t.sin()]);
+            pts.push([c[0] + r * t.det_cos(), c[1] + r * t.det_sin()]);
         }
     }
     pts
@@ -206,7 +207,7 @@ pub(crate) fn through(section: &[Vec<[f64; 2]>], a: [f64; 2], b: [f64; 2]) -> bo
 /// kernel's queries ([`solidcraft_kernel::affine::segment_crossings`],
 /// [`solidcraft_kernel::points::polyline_2d_closest_point`]).
 fn closest(a: [[f64; 2]; 2], b: [[f64; 2]; 2]) -> ([f64; 2], [f64; 2], f64) {
-    use solidcraft_kernel::api::record::{Seg2, Vec2};
+    use cad_values::{Seg2, Vec2};
     use solidcraft_kernel::{affine, points};
     let near = |p: [f64; 2], s: [[f64; 2]; 2]| points::polyline_2d_closest_point(p, &s).ok().flatten();
     let line = |[s, e]: [[f64; 2]; 2]| Seg2::Line { a: Vec2::new(s[0], s[1]), b: Vec2::new(e[0], e[1]) };

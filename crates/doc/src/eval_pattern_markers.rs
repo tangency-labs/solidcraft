@@ -4,8 +4,8 @@ use solidcraft_geom::{Aabb3, PlaneGeom as _};
 use solidcraft_kernel::{affine::distance_along, api::Vec3, points};
 
 use super::{
-    Body, DocError, Document, Feature, FeatureKind, ModelState, Operation, Result, constructor_profile_in_frame, hole_drill_scope, hole_on_surface,
-    kernel, line_meets_box, miss_scope,
+    Body, Document, Feature, FeatureKind, ModelState, Operation, Result, constructor_profile_in_frame, hole_drill_scope, hole_on_surface, kernel,
+    line_meets_box, miss_scope,
 };
 
 /// Both directions are unit length, so their perpendicular separation is the sine of their tilt.
@@ -20,7 +20,7 @@ pub(super) fn tool_positions(doc: &Document, st: &ModelState, src: &Feature, too
     let bounds = tool.exact_bounds()?;
     let centre = bounds.center();
     let FeatureKind::Extrude { sketch, .. } = &src.kind else { return Ok([centre; 2]) };
-    let sketch = st.sketch(sketch.0).ok_or_else(|| DocError::Unknown(format!("sketch {sketch}")))?;
+    let sketch = super::require_sketch(doc, st, sketch.0, "sketch")?;
     let direction = constructor_profile_in_frame(doc, sketch, src)?.plane.normal();
     let reach = bounds.diagonal().max(1.0);
     // A round profile has an exact centre on its cylindrical wall's axis. For other profiles,

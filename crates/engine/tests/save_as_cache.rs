@@ -6,7 +6,7 @@ use solidcraft_doc::Document;
 use solidcraft_engine::Session;
 
 fn assembly() -> Session {
-    let mut session = Session::new(Document::new("Untitled"));
+    let mut session = crate::session_new(Document::new("Untitled"));
     session.execute("component.create", &json!({"name":"PlacedPart"})).unwrap();
     session.execute("solid.box", &json!({"length":2,"width":3,"height":4})).unwrap();
     session
@@ -50,7 +50,7 @@ fn a_filename_rename_preserves_opted_in_warm_assembly_caches() {
 #[test]
 fn naming_a_design_does_not_warm_cold_or_revalidate_stale_placements() {
     let original = assembly();
-    let mut cold = Session::new((*original.doc).clone());
+    let mut cold = crate::session_new((*original.doc).clone());
     let bytes = save(&mut cold, "cold");
     assert!(solidcraft_io::read_design_geometry(&bytes).is_some(), "the model needs no warm display");
     assert!(!saved_display(&bytes));

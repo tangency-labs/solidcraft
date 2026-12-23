@@ -54,6 +54,35 @@ fn horizontal_history_selects_a_feature_at_its_lower_edge() {
 }
 
 #[test]
+fn horizontal_history_scrollbar_is_grabbable_in_the_lane_below_chips() {
+    use serde_json::json;
+
+    let mut h = Harness::new();
+    h.step(&json!({"call":"ui.resize","params":{"width":1280,"height":720}})).unwrap();
+    // Create a component so the "All components" toggle renders, then overflow the History strip.
+    h.app.run("component.create", json!({"name":"Part"})).unwrap();
+    for i in 0..52 {
+        h.app.run("sketch.create", json!({"plane":"XY","name":format!("Sketch{i}")})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+    }
+    h.app.run("select.clear", json!({})).unwrap();
+    h.frames(3);
+    let strip = solidcraft_ui_egui::scenario::rect_of("history:strip").expect("history strip rect");
+    assert!((strip.height() - 44.0).abs() < 0.5, "expected 44-point History strip, got {}", strip.height());
+    // "All components" stays vertically centred in the strip.
+    let [_, toggle_y] = h.at(&json!({"handle":"timeline:components"})).unwrap();
+    assert!((toggle_y - f64::from(strip.center().y)).abs() < 0.5, "toggle y {toggle_y} != strip center {}", strip.center().y);
+    let [before_x, _] = h.at(&json!({"handle":"timeline:Sketch2"})).unwrap();
+    // Two points of inset plus three inside the four-point target, beyond the old two-point target.
+    let bar_y = strip.bottom() - 5.0;
+    h.step(&json!({"drag":[[before_x, bar_y], [before_x + 120.0, bar_y]]})).unwrap();
+    h.frames(2);
+    let [after_x, _] = h.at(&json!({"handle":"timeline:Sketch2"})).unwrap();
+    assert!(after_x < before_x - 20.0, "dragging the scrollbar lane scrolled the strip ({before_x} -> {after_x})");
+    assert!(h.app.session.selection.is_empty(), "dragging the scrollbar must not select a feature");
+}
+
+#[test]
 fn two_distance_fillet_applies_both_fields_and_flips_the_faces() {
     use serde_json::json;
     use solidcraft_engine::doc::{Document, FeatureKind, FilletStyle};
@@ -173,7 +202,7 @@ fn dragging_a_conic_after_the_tool_sets_rho_and_its_apex_stays_separately_dragga
         .expect("the three clicks created a conic");
     assert!((rho - 0.5).abs() < 1e-6, "default rho {rho}");
     let apex_before = sk.point(apex_idx).expect("apex point resolves");
-    assert!(apex_before.dist(solidcraft_kernel::api::record::Vec2::new(20.0, 20.0)) < 1e-6);
+    assert!(apex_before.dist(cad_values::Vec2::new(20.0, 20.0)) < 1e-6);
 
     // Grabbed on the curve itself, at its default-rho midpoint (20, 10): the chord's midpoint
     // is (20, 0), the apex (20, 20), so (20, 14) is 0.7 of the way from one to the other.

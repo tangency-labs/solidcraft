@@ -124,8 +124,8 @@ use crate::topology::face::p3 as face3;
 use crate::topology::topology as topo;
 use crate::topology::vertexuse as vu1;
 use crate::topology::{
-    Brep, EdgeId, EdgeuseId, EdgeuseOwner, FaceId, FaceuseId, LoopId, LoopuseId, LoopuseStart,
-    ShellId, VertexId, VertexuseId, VertexuseOwner,
+    Brep, BrepEdit, EdgeId, EdgeuseId, EdgeuseOwner, FaceId, FaceuseId, LoopId, LoopuseId,
+    LoopuseStart, ShellId, VertexId, VertexuseId, VertexuseOwner,
 };
 
 const OP: &str = "topology::loopuse";
@@ -133,8 +133,9 @@ const OP: &str = "topology::loopuse";
 /// Topology access shared by mutable queries and queries over prepared UV trims.
 /// Only the mutable view may create a missing trim, at the original lazy call site.
 pub(crate) enum QueryTopology<'a> {
-    /// The ordinary query path, which may attach missing UV trim curves lazily.
-    Mutable(&'a mut Brep),
+    /// The ordinary query path, which may attach missing UV trim curves lazily: written only
+    /// through [`BrepEdit::edit`] (copy on write under [`Brep::with_rollback_on_write`]).
+    Mutable(BrepEdit<'a>),
     /// A read-only query; missing trims are reported only when actually needed.
     Prepared(&'a Brep),
     /// A read-only solve that can ask its caller to create an actually visited trim.
@@ -159,6 +160,13 @@ impl QueryTopology<'_> {
     pub(crate) fn ensure_trim_curve(&mut self, k: &Kernel, eu: EdgeuseId) -> Result<bool> {
         match self {
             Self::Mutable(b) => {
+                // an existing trim is read: the fetch writes only to make a missing one
+                if let Ok(Some(fetch)) =
+                    crate::topology::edgeuse::p3::existing_uv_trim_curve(b, eu, false)
+                {
+                    return Ok(fetch.status.is_ok());
+                }
+                let b = b.edit()?;
                 let fetch = crate::topology::edgeuse::p3::get_or_create_uv_trim_curve(
                     k, b, eu, false, false, true,
                 )?;
@@ -194,7 +202,7 @@ fn prepared_trim(
     Ok(b.edgeuse(eu)?
         .drop_curve_fail
         .as_deref()
-        .is_none_or(|f| f.fail_status == crate::error::SM_SUCCESS))
+        .is_none_or(|f| f.outcome == crate::surface::surface::p2::DropOutcome::Dropped))
 }
 
 /// `SmLoopuse_TYPE` (`TOPO_BASE_TYPE + 4`).
@@ -1493,7 +1501,7 @@ pub fn uv_corner_boundaries(
     uv_domain: &Extent2d,
     tol: f64,
 ) -> Result<UvCorners> {
-    uv_corner_boundaries_with_topology(k, &mut QueryTopology::Mutable(b), l, uv_domain, tol)
+    uv_corner_boundaries_with_topology(k, &mut QueryTopology::Mutable(b.into()), l, uv_domain, tol)
 }
 
 /// Shared corner walk; prepared topology rejects missing trims only when visited.
@@ -2396,7 +2404,9 @@ mod tests {
         }
         b.edgeuse_mut(eu(0)).unwrap().drop_curve_fail =
             Some(Box::new(crate::surface::surface::p2::DropCurveFail {
-                fail_status: crate::error::SM_ERR,
+                outcome: crate::surface::surface::p2::DropOutcome::Stopped(
+                    crate::error::topology::DropStop::Step(crate::error::SM_ERR),
+                ),
                 ..crate::surface::surface::p2::DropCurveFail::default()
             }));
         // This use's recorded failure is observed; its mate uses the same trim
@@ -2417,7 +2427,7 @@ mod tests {
                 expected,
             );
             assert_eq!(
-                QueryTopology::Mutable(&mut b)
+                QueryTopology::Mutable((&mut b).into())
                     .ensure_trim_curve(&k, edgeuse)
                     .unwrap(),
                 expected,

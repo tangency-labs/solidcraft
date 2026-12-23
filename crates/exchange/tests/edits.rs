@@ -6,7 +6,7 @@ use std::f64::consts::PI;
 
 use common::*;
 use solidcraft_exchange::{
-    AppliedEdit, BodyName, Curve, Direction, Edit, Error, FeatureId, FeatureKind, Mm, Operation, Plane, Point, Surface, open, to_json,
+    AppliedEdit, BodyName, Curve, Direction, Edit, Error, FeatureId, FeatureKind, Mm, Operation, Options, Plane, Point, Surface, open, to_json,
 };
 
 fn plane(point: [f64; 3], normal: [f64; 3]) -> Plane {
@@ -45,16 +45,55 @@ fn features_list_their_kinds_dimensions_and_faces() {
     assert_eq!((made(block.id), made(hole.id)), (6, 1));
 }
 
+/// An extrude of a sliver on a spline, picked span by span, after a parameter changed how many
+/// pieces of the spline bound it (`fixtures/spline-sliver.json`, built at `cal` = 6.08 mm, saved at
+/// 6.83 mm): the snapshot lists the one profile the extrude builds, the sliver, found by the order
+/// of its curves as the rebuild finds it, not every profile of the sketch. Its body is 2 mm of it.
+#[test]
+fn an_extrude_lists_the_profile_its_rebuild_finds() {
+    let s = open(include_bytes!("fixtures/spline-sliver.json")).unwrap().snapshot(&Options::default().with_mass(true)).unwrap();
+    let extrude = s.features.iter().find(|f| f.name == "E").unwrap();
+    let FeatureKind::Extrude { sketch: Some(sketch), distance: Some(Mm(distance)), .. } = &extrude.kind else { panic!("{:?}", extrude.kind) };
+    assert_eq!(sketch.profiles.len(), 1, "{:?}", sketch.profiles.iter().map(|p| (p.index, p.area)).collect::<Vec<_>>());
+    let sliver = &sketch.profiles[0];
+    let volume = s.bodies[0].mass.unwrap().volume;
+    assert!((volume - distance * sliver.area).abs() < 1e-3 * volume, "{volume} mm³ from {} mm² by {distance} mm", sliver.area);
+}
+
 /// A cylinder's axis is its expressions evaluated and normalized, as the model builds it (#18836).
 #[test]
 fn a_cylinder_axis_is_its_expressions_evaluated() {
     let mut doc = holed_doc();
     let Some(solidcraft_doc::FeatureKind::Cylinder { base, axis, .. }) = doc.features.get_mut(1).map(|f| &mut f.kind) else { panic!("the cylinder") };
-    *base = solidcraft_doc::point_expr(solidcraft_kernel::api::record::Vec3::new(10.0, 10.0, 11.0));
+    *base = solidcraft_doc::point_expr(cad_values::Vec3::new(10.0, 10.0, 11.0));
     *axis = ["0".into(), "1 - 1".into(), "-2 * 3".into()];
     let s = snap_with(&doc, Vec::new()).unwrap();
     let FeatureKind::Cylinder { axis, .. } = &s.features[1].kind else { panic!("{:?}", s.features[1].kind) };
     assert_eq!(*axis, Direction::new([0.0, 0.0, -1.0]));
+}
+
+/// A mirror across the box's bottom face (a plane through z = 0, normal −Z) gives the reflection
+/// with no translation, and the JSON writes that 0 as 0, not -0 (docs/formats/exchange-snapshot.md).
+#[test]
+fn a_mirror_through_the_origin_writes_no_negative_zero() {
+    let mut doc = box_doc("20 mm");
+    let bottom = cad_values::Plane { origin: cad_values::Vec3::new(5.0, 5.0, 0.0), x: cad_values::Vec3::X, y: cad_values::Vec3::new(0.0, -1.0, 0.0) };
+    doc.add_feature(
+        solidcraft_doc::FeatureKind::Mirror {
+            features: Vec::new(),
+            plane: solidcraft_doc::PlaneRef::Custom { plane: bottom },
+            bodies: vec![solidcraft_doc::BodyName("Body1".into())],
+            combine: false,
+            placements: Vec::new(),
+        },
+        None,
+    )
+    .unwrap();
+    let s = snap_with(&doc, Vec::new()).unwrap();
+    let FeatureKind::Mirror { transform: Some(t), .. } = &s.features[1].kind else { panic!("{:?}", s.features[1].kind) };
+    assert_eq!(t.0, [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, -1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]);
+    let json = to_json(&s).unwrap();
+    assert!(!json.contains("-0.0"), "a -0 in {}", serde_json::to_string(&s.features[1].kind).unwrap());
 }
 
 /// Suppressing the hole fills it: six planes, the full volume; the design itself keeps it.

@@ -1,0 +1,502 @@
+{
+  "id": "material-mil-hdbk-5j-ti-6al-4v-annealed-sheet",
+  "look": "appearance-titanium",
+  "card": {
+    "schema_version": 3,
+    "designation": "Ti-6Al-4V annealed sheet, up to 0.1875 in. (MIL-HDBK-5J)",
+    "family": "metal",
+    "description": "Titanium alloy Ti-6Al-4V, annealed sheet up to 0.1875 in. thick, to AMS 4911 or AMS-T-9046 composition AB-1.\nThe strengths are the handbook's room-temperature design values, each in the grain direction it names. Section 9.1.6 defines the bases: at least 99 % (A-basis) or 90 % (B-basis) of material equals or exceeds the value, with 95 % confidence, and S-basis is the specification minimum. By section 9.1.6 (7), the elastic constants and the density are typical values. The handbook prints US units: each value is converted exactly, and its state gives the printed number.\nMIL-HDBK-5J was the last edition of this handbook. The FAA's MMPDS handbook replaced it in 2004, and some design values have changed since, so check a design against the current specification. The thermal values are curves against temperature in the handbook, and are left off.\nThe bearing values are for a dry pin (section 1.4.7.1). The elongation is 8 % for sheet 0.025 to 0.062 in. thick and 10 % from 0.063 in.; the card holds the 8 % with its thickness range. The table marks the A-basis bearing yield value at e/D = 1.5 with a footnote about tensile strength rather than the dry-pin one; the value is kept as printed.",
+    "designations": [
+      "Ti-6Al-4V",
+      "AMS 4911",
+      "AMS-T-9046 AB-1"
+    ],
+    "sources": [
+      {
+        "id": "MIL-HDBK-5J",
+        "title": "US Department of Defense, \"MIL-HDBK-5J, Metallic Materials and Elements for Aerospace Vehicle Structures\", 31 January 2003",
+        "kind": "public_reference",
+        "license": "US federal government work, not under US copyright (17 U.S.C. 105); facts cited.",
+        "reference": "https://everyspec.com/MIL-HDBK/MIL-HDBK-0001-0099/MIL_HDBK_5J_139/"
+      }
+    ],
+    "properties": [
+      {
+        "data": {
+          "kind": "tensile_strength",
+          "pa": 923897477.28456
+        },
+        "source_id": "MIL-HDBK-5J",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "Table 5.4.1.0(b), page 5-53, Ftu (L) row, A-basis column; printed 134 ksi",
+          "direction": "longitudinal",
+          "product_form": "sheet",
+          "thickness_max_m": 0.0047625
+        },
+        "basis": "a_basis"
+      },
+      {
+        "data": {
+          "kind": "tensile_strength",
+          "pa": 958371263.750402
+        },
+        "source_id": "MIL-HDBK-5J",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "Table 5.4.1.0(b), page 5-53, Ftu (L) row, B-basis column; printed 139 ksi",
+          "direction": "longitudinal",
+          "product_form": "sheet",
+          "thickness_max_m": 0.0047625
+        },
+        "basis": "b_basis"
+      },
+      {
+        "data": {
+          "kind": "tensile_strength",
+          "pa": 923897477.28456
+        },
+        "source_id": "MIL-HDBK-5J",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "Table 5.4.1.0(b), page 5-53, Ftu (LT) row, A-basis column; printed 134 ksi",
+          "direction": "long_transverse",
+          "product_form": "sheet",
+          "thickness_max_m": 0.0047625
+        },
+        "basis": "a_basis"
+      },
+      {
+        "data": {
+          "kind": "tensile_strength",
+          "pa": 958371263.750402
+        },
+        "source_id": "MIL-HDBK-5J",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "Table 5.4.1.0(b), page 5-53, Ftu (LT) row, B-basis column; printed 139 ksi",
+          "direction": "long_transverse",
+          "product_form": "sheet",
+          "thickness_max_m": 0.0047625
+        },
+        "basis": "b_basis"
+      },
+      {
+        "data": {
+          "kind": "yield_strength",
+          "pa": 868739418.939214
+        },
+        "source_id": "MIL-HDBK-5J",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "Table 5.4.1.0(b), page 5-53, Fty (L) row, A-basis column; printed 126 ksi",
+          "direction": "longitudinal",
+          "product_form": "sheet",
+          "thickness_max_m": 0.0047625
+        },
+        "basis": "a_basis"
+      },
+      {
+        "data": {
+          "kind": "yield_strength",
+          "pa": 903213205.405055
+        },
+        "source_id": "MIL-HDBK-5J",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "Table 5.4.1.0(b), page 5-53, Fty (L) row, B-basis column; printed 131 ksi",
+          "direction": "longitudinal",
+          "product_form": "sheet",
+          "thickness_max_m": 0.0047625
+        },
+        "basis": "b_basis"
+      },
+      {
+        "data": {
+          "kind": "yield_strength",
+          "pa": 868739418.939214
+        },
+        "source_id": "MIL-HDBK-5J",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "Table 5.4.1.0(b), page 5-53, Fty (LT) row, A-basis column; printed 126 ksi",
+          "direction": "long_transverse",
+          "product_form": "sheet",
+          "thickness_max_m": 0.0047625
+        },
+        "basis": "a_basis"
+      },
+      {
+        "data": {
+          "kind": "yield_strength",
+          "pa": 903213205.405055
+        },
+        "source_id": "MIL-HDBK-5J",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "Table 5.4.1.0(b), page 5-53, Fty (LT) row, B-basis column; printed 131 ksi",
+          "direction": "long_transverse",
+          "product_form": "sheet",
+          "thickness_max_m": 0.0047625
+        },
+        "basis": "b_basis"
+      },
+      {
+        "data": {
+          "kind": "compressive_yield_strength",
+          "pa": 917002719.991392
+        },
+        "source_id": "MIL-HDBK-5J",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "Table 5.4.1.0(b), page 5-53, Fcy (L) row, A-basis column; printed 133 ksi",
+          "direction": "longitudinal",
+          "product_form": "sheet",
+          "thickness_max_m": 0.0047625
+        },
+        "basis": "a_basis"
+      },
+      {
+        "data": {
+          "kind": "compressive_yield_strength",
+          "pa": 951476506.457234
+        },
+        "source_id": "MIL-HDBK-5J",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "Table 5.4.1.0(b), page 5-53, Fcy (L) row, B-basis column; printed 138 ksi",
+          "direction": "longitudinal",
+          "product_form": "sheet",
+          "thickness_max_m": 0.0047625
+        },
+        "basis": "b_basis"
+      },
+      {
+        "data": {
+          "kind": "compressive_yield_strength",
+          "pa": 930792234.577729
+        },
+        "source_id": "MIL-HDBK-5J",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "Table 5.4.1.0(b), page 5-53, Fcy (LT) row, A-basis column; printed 135 ksi",
+          "direction": "long_transverse",
+          "product_form": "sheet",
+          "thickness_max_m": 0.0047625
+        },
+        "basis": "a_basis"
+      },
+      {
+        "data": {
+          "kind": "compressive_yield_strength",
+          "pa": 972160778.336739
+        },
+        "source_id": "MIL-HDBK-5J",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "Table 5.4.1.0(b), page 5-53, Fcy (LT) row, B-basis column; printed 141 ksi",
+          "direction": "long_transverse",
+          "product_form": "sheet",
+          "thickness_max_m": 0.0047625
+        },
+        "basis": "b_basis"
+      },
+      {
+        "data": {
+          "kind": "shear_strength",
+          "pa": 599843884.505647
+        },
+        "source_id": "MIL-HDBK-5J",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "Table 5.4.1.0(b), page 5-53, Fsu row, A-basis column; printed 87 ksi",
+          "product_form": "sheet",
+          "thickness_max_m": 0.0047625
+        },
+        "basis": "a_basis"
+      },
+      {
+        "data": {
+          "kind": "shear_strength",
+          "pa": 620528156.385152
+        },
+        "source_id": "MIL-HDBK-5J",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "Table 5.4.1.0(b), page 5-53, Fsu row, B-basis column; printed 90 ksi",
+          "product_form": "sheet",
+          "thickness_max_m": 0.0047625
+        },
+        "basis": "b_basis"
+      },
+      {
+        "data": {
+          "kind": "bearing_ultimate_strength",
+          "pa": 1468583303.44486,
+          "edge_distance_ratio": 1.5
+        },
+        "source_id": "MIL-HDBK-5J",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "Table 5.4.1.0(b), page 5-53, Fbru row at e/D = 1.5, A-basis column; printed 213 ksi",
+          "product_form": "sheet",
+          "thickness_max_m": 0.0047625
+        },
+        "basis": "a_basis"
+      },
+      {
+        "data": {
+          "kind": "bearing_ultimate_strength",
+          "pa": 1523741361.79021,
+          "edge_distance_ratio": 1.5
+        },
+        "source_id": "MIL-HDBK-5J",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "Table 5.4.1.0(b), page 5-53, Fbru row at e/D = 1.5, B-basis column; printed 221 ksi",
+          "product_form": "sheet",
+          "thickness_max_m": 0.0047625
+        },
+        "basis": "b_basis"
+      },
+      {
+        "data": {
+          "kind": "bearing_ultimate_strength",
+          "pa": 1875373983.74179,
+          "edge_distance_ratio": 2.0
+        },
+        "source_id": "MIL-HDBK-5J",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "Table 5.4.1.0(b), page 5-53, Fbru row at e/D = 2.0, A-basis column; printed 272 ksi",
+          "product_form": "sheet",
+          "thickness_max_m": 0.0047625
+        },
+        "basis": "a_basis"
+      },
+      {
+        "data": {
+          "kind": "bearing_ultimate_strength",
+          "pa": 1951216313.96665,
+          "edge_distance_ratio": 2.0
+        },
+        "source_id": "MIL-HDBK-5J",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "Table 5.4.1.0(b), page 5-53, Fbru row at e/D = 2.0, B-basis column; printed 283 ksi",
+          "product_form": "sheet",
+          "thickness_max_m": 0.0047625
+        },
+        "basis": "b_basis"
+      },
+      {
+        "data": {
+          "kind": "bearing_yield_strength",
+          "pa": 1179003497.13179,
+          "edge_distance_ratio": 1.5
+        },
+        "source_id": "MIL-HDBK-5J",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "Table 5.4.1.0(b), page 5-53, Fbry row at e/D = 1.5, A-basis column; printed 171 ksi",
+          "product_form": "sheet",
+          "thickness_max_m": 0.0047625
+        },
+        "basis": "a_basis"
+      },
+      {
+        "data": {
+          "kind": "bearing_yield_strength",
+          "pa": 1227266798.18397,
+          "edge_distance_ratio": 1.5
+        },
+        "source_id": "MIL-HDBK-5J",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "Table 5.4.1.0(b), page 5-53, Fbry row at e/D = 1.5, B-basis column; printed 178 ksi",
+          "product_form": "sheet",
+          "thickness_max_m": 0.0047625
+        },
+        "basis": "b_basis"
+      },
+      {
+        "data": {
+          "kind": "bearing_yield_strength",
+          "pa": 1434109516.97902,
+          "edge_distance_ratio": 2.0
+        },
+        "source_id": "MIL-HDBK-5J",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "Table 5.4.1.0(b), page 5-53, Fbry row at e/D = 2.0, A-basis column; printed 208 ksi",
+          "product_form": "sheet",
+          "thickness_max_m": 0.0047625
+        },
+        "basis": "a_basis"
+      },
+      {
+        "data": {
+          "kind": "bearing_yield_strength",
+          "pa": 1496162332.61753,
+          "edge_distance_ratio": 2.0
+        },
+        "source_id": "MIL-HDBK-5J",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "Table 5.4.1.0(b), page 5-53, Fbry row at e/D = 2.0, B-basis column; printed 217 ksi",
+          "product_form": "sheet",
+          "thickness_max_m": 0.0047625
+        },
+        "basis": "b_basis"
+      },
+      {
+        "data": {
+          "kind": "elongation_break",
+          "ratio": 0.08
+        },
+        "source_id": "MIL-HDBK-5J",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "Table 5.4.1.0(b), page 5-53, e (L) row, S-basis column, footnote e; printed 8 percent for 0.025 to 0.062 in.",
+          "direction": "longitudinal",
+          "product_form": "sheet",
+          "thickness_min_m": 0.000635,
+          "thickness_max_m": 0.0015748
+        },
+        "basis": "minimum"
+      },
+      {
+        "data": {
+          "kind": "elongation_break",
+          "ratio": 0.08
+        },
+        "source_id": "MIL-HDBK-5J",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "Table 5.4.1.0(b), page 5-53, e (LT) row, S-basis column, footnote e; printed 8 percent for 0.025 to 0.062 in.",
+          "direction": "long_transverse",
+          "product_form": "sheet",
+          "thickness_min_m": 0.000635,
+          "thickness_max_m": 0.0015748
+        },
+        "basis": "minimum"
+      },
+      {
+        "data": {
+          "kind": "elasticity",
+          "model": {
+            "symmetry": "isotropic",
+            "young_modulus_pa": 110316116690.694,
+            "poisson_ratio": 0.31
+          }
+        },
+        "source_id": "MIL-HDBK-5J",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "Table 5.4.1.0(b), page 5-53, E and µ rows; printed 16 x 10^3 ksi and 0.31",
+          "product_form": "sheet",
+          "thickness_max_m": 0.0047625
+        },
+        "basis": "typical"
+      },
+      {
+        "data": {
+          "kind": "compression_modulus",
+          "pa": 113074019607.961
+        },
+        "source_id": "MIL-HDBK-5J",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "Table 5.4.1.0(b), page 5-53, Ec row; printed 16.4 x 10^3 ksi",
+          "product_form": "sheet",
+          "thickness_max_m": 0.0047625
+        },
+        "basis": "typical"
+      },
+      {
+        "data": {
+          "kind": "shear_modulus",
+          "pa": 42747495217.6438
+        },
+        "source_id": "MIL-HDBK-5J",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "Table 5.4.1.0(b), page 5-53, G row; printed 6.2 x 10^3 ksi",
+          "product_form": "sheet",
+          "thickness_max_m": 0.0047625
+        },
+        "basis": "typical"
+      },
+      {
+        "data": {
+          "kind": "density",
+          "kg_m3": 4428.7847536325
+        },
+        "source_id": "MIL-HDBK-5J",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "Table 5.4.1.0(b), page 5-53, density row; printed 0.16 lb/in.^3",
+          "product_form": "sheet",
+          "thickness_max_m": 0.0047625
+        },
+        "basis": "typical"
+      }
+    ]
+  }
+}

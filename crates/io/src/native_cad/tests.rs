@@ -1,4 +1,5 @@
 use super::*;
+use cad_geom::det::DetMath;
 
 /// A 10 × 20 × 30 mm box called "Block", saved by FreeCAD 1.1.4 (`fixtures/make_block_fcstd.py`).
 const BLOCK_FCSTD: &[u8] = include_bytes!("fixtures/block.FCStd");
@@ -13,6 +14,11 @@ const EDGED_BLOCK_FCSTD: &[u8] = include_bytes!("fixtures/edged_block.FCStd");
 /// One object holding a compound of the same box, a wire of 4 of the box's own edges, a line and a
 /// point clear of the box (`fixtures/make_loose_block_fcstd.py`, FreeCAD 26.3).
 const LOOSE_BLOCK_FCSTD: &[u8] = include_bytes!("fixtures/loose_block.FCStd");
+/// A PartDesign body holding one sketch and no solid, its internal faces off, so the file holds
+/// the sketch's edges and no face; and a body with nothing in it (`fixtures/make_sketch_only_fcstd.py`,
+/// FreeCAD 26.3).
+const SKETCH_ONLY_FCSTD: &[u8] = include_bytes!("fixtures/sketch_only.FCStd");
+const EMPTY_BODY_FCSTD: &[u8] = include_bytes!("fixtures/empty_body.FCStd");
 
 /// The same box as a Rhino 7 file, written with McNeel's MIT-licensed rhino3dm package
 /// (`fixtures/make_block_3dm.py`).
@@ -86,6 +92,100 @@ fn extensions() {
         assert!(!is_native_cad_path(other), "{other}");
     }
     assert!(crate::is_step_path("c.FCStd") && crate::is_step_path("c.3dm"), "read as an Import feature like STEP and IGES");
+    // Creo: parts and assemblies, each version saved as a file of its own.
+    for creo in ["a/Part.PRT", "top.asm", "part.prt.3", "TOP.ASM.12"] {
+        assert!(is_native_cad_path(creo) && crate::is_creo_path(creo) && crate::is_step_path(creo), "{creo}");
+    }
+    for other in ["part.3", "part.step.2", "c.prt.x", "prt"] {
+        assert!(!crate::is_creo_path(other), "{other}");
+    }
+    assert_eq!(crate::creo_unversioned("dir/part.prt.3"), "dir/part.prt");
+    assert_eq!(crate::creo_unversioned("model.step.2"), "model.step.2");
+}
+
+/// cadmpeg's synthetic Creo test files (Apache-2.0, `crates/cadmpeg/src/fixtures/creo`): a solid
+/// tetrahedron of volume 1 × 0.5 × 0.5 / 6 mm³, an assembly placing the part `BRACKET` twice and
+/// the subassembly `SUBASM` once, and a part with no geometry.
+const TETRA_PRT: &[u8] = include_bytes!("../../../cadmpeg/src/fixtures/creo/closed_plane_intersection_brep.prt");
+const MEMBERS_ASM: &[u8] = include_bytes!("../../../cadmpeg/src/fixtures/creo/assembly_member_table.prt");
+const EMPTY_PRT: &[u8] = include_bytes!("../../../cadmpeg/src/fixtures/creo/empty_part.prt");
+
+/// A Creo assembly opened from a folder reads the part it places from the file beside it, the
+/// latest version of it (version 10 holds the tetrahedron, the others nothing), whichever reader is
+/// chosen: two placements of one solid, a component for each.
+#[test]
+fn a_creo_assembly_reads_its_parts_from_its_folder() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-creo-assembly-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("top.asm.4"), MEMBERS_ASM).unwrap();
+    for older in ["bracket.prt", "bracket.prt.1", "bracket.prt.9"] {
+        std::fs::write(dir.join(older), EMPTY_PRT).unwrap();
+    }
+    std::fs::write(dir.join("Bracket.PRT.10"), TETRA_PRT).unwrap();
+    let file = dir.join("top.asm.4").to_string_lossy().to_string();
+    for reader in [crate::StepReader::SolidCraft, crate::StepReader::Cadmpeg] {
+        let sf =
+            crate::step_import_feature_read(MEMBERS_ASM, &file, crate::StepNames::default(), reader).unwrap_or_else(|e| panic!("{reader:?}: {e}"));
+        assert_eq!(sf.import.bodies.len(), 2, "{reader:?}: {:?}", sf.warnings);
+        for b in &sf.import.bodies {
+            let v = solidcraft_kernel::measure(&b.body).unwrap().volume;
+            assert!((v - 1.0 * 0.5 * 0.5 / 6.0).abs() < 1e-9, "{reader:?}: volume {v}");
+            assert_eq!(b.body.face_count(), 4);
+        }
+        assert!(matches!(&sf.kind, solidcraft_doc::FeatureKind::Import { file, records: Some(_), .. } if file == "top.asm"), "{reader:?}");
+        assert!(sf.warnings.iter().any(|w| w.contains("SUBASM.asm") && w.contains("not found")), "{:?}", sf.warnings);
+    }
+    // A folder that is not there holds nothing to read, and the message says so.
+    let e = native_cad_records(MEMBERS_ASM, &dir.join("gone/top.asm").to_string_lossy()).expect_err("no folder");
+    assert!(e.starts_with("top.asm") && e.contains("no files beside the assembly"), "{e}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An assembly named without a folder is in the current one, and so are its parts: `top.asm`
+/// reads what `./top.asm` does.
+#[test]
+fn a_bare_creo_assembly_name_is_in_the_current_folder() {
+    let folder = |file: &str| creo_folder(file).map(|d| d.to_string_lossy().to_string());
+    assert_eq!(folder("top.asm").as_deref(), Some("."));
+    assert_eq!(folder("./top.asm.3").as_deref(), Some("."));
+    assert_eq!(folder("jobs/top.asm").as_deref(), Some("jobs"));
+    // The parts are looked for there, not refused for want of a folder.
+    let e = native_cad_records(MEMBERS_ASM, "top.asm").expect_err("no parts in this crate's folder");
+    assert!(e.contains("was not found beside the assembly"), "{e}");
+}
+
+/// A caller confined to some folders gets no part from outside them, not even through a link in
+/// the assembly's own folder.
+#[cfg(unix)]
+#[test]
+fn a_creo_assembly_reads_no_part_outside_the_callers_folders() {
+    let root = std::env::temp_dir().join(format!("solidcraft-creo-scope-{}", std::process::id()));
+    let (inside, outside) = (root.join("inside"), root.join("outside"));
+    std::fs::create_dir_all(&inside).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("bracket.prt"), TETRA_PRT).unwrap();
+    std::os::unix::fs::symlink(outside.join("bracket.prt"), inside.join("bracket.prt")).unwrap();
+    let file = inside.join("top.asm").to_string_lossy().to_string();
+    assert_eq!(native_cad_records(MEMBERS_ASM, &file).unwrap().records.bodies.len(), 2, "with no limit the link is followed");
+    let scope = crate::vfs::PathScope::new([inside.clone()]);
+    let e = crate::vfs::scoped(Some(scope), || native_cad_records(MEMBERS_ASM, &file)).expect_err("the part is outside");
+    assert!(e.contains("was not found beside the assembly"), "{e}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A Creo part is read whatever its version number, and a cut one is refused naming the file.
+#[test]
+fn a_creo_part_imports_and_a_cut_one_is_refused() {
+    let sf = crate::step_import_feature_read(TETRA_PRT, "tetra.prt.7", crate::StepNames::default(), crate::StepReader::SolidCraft).unwrap();
+    assert_eq!(sf.import.bodies.len(), 1);
+    assert_eq!(sf.name, "tetra");
+    let e = native_cad_records(&TETRA_PRT[..TETRA_PRT.len() / 2], "cut.prt").expect_err("cut");
+    assert!(e.starts_with("cut.prt"), "{e}");
+    // Another program's `.prt` says what it is not.
+    for other in [&b"UGII part file of another program"[..], b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1\0\0\0\0", b""] {
+        let e = native_cad_records(other, "other.prt").expect_err("not Creo");
+        assert_eq!(e, "other.prt: not a Creo file, though it is named like one");
+    }
 }
 
 #[test]
@@ -116,15 +216,18 @@ fn surfaces_of_revolution_and_extrusion_keep_their_faces() {
     }
 }
 
-/// cadmpeg reads the compound's loose edges and points as shells beside the box's faces, which
-/// its own check refuses; they are left out with a warning, and the box imports alone.
-/// Left out with the box's own edges, the compound's other loose edges and points go too, with
-/// the edges and points only they held, so the box imports alone; the warning counts each edge
-/// and point, not the shells cadmpeg holds them in (a wire's edges share one).
+/// cadmpeg reads the compound's loose edges and points as shells beside the box's faces; they are
+/// left out with a warning, and the box imports alone, written to STEP as a solid. The compound
+/// lists a wire of four of the box's own edges, a line and a point: cadmpeg 0.7.1 gives the box's
+/// edges to its faces, so the line and the point are what is left out, counted as edges and
+/// points, not as the shells cadmpeg holds them in; what cadmpeg says of the wire's edges goes
+/// with it.
 #[test]
 fn a_compound_with_other_loose_edges_and_points_imports_the_solid() {
-    let (_, warnings) = native_cad_to_step(LOOSE_BLOCK_FCSTD, "loose.FCStd").unwrap_or_else(|e| panic!("{e}"));
-    assert!(warnings.iter().any(|w| w.contains("6 loose edges and points")), "{warnings:?}");
+    let (step, warnings) = native_cad_to_step(LOOSE_BLOCK_FCSTD, "loose.FCStd").unwrap_or_else(|e| panic!("{e}"));
+    assert!(step.contains("MANIFOLD_SOLID_BREP"), "no solid in the restated STEP");
+    assert!(warnings.iter().any(|w| w.contains("2 loose edges and points")), "{warnings:?}");
+    assert!(!warnings.iter().any(|w| w.contains("wire-ownership")), "{warnings:?}");
     for reader in READERS {
         let sf = read(LOOSE_BLOCK_FCSTD, "dir/loose.FCStd", reader);
         assert_eq!(sf.import.bodies.len(), 1, "{reader:?}");
@@ -133,11 +236,14 @@ fn a_compound_with_other_loose_edges_and_points_imports_the_solid() {
     }
 }
 
+/// A compound that lists the box's twelve edges again beside the box: cadmpeg 0.7.1 gives each to
+/// the box's faces, leaving its wire shell empty, so the box imports alone, a solid, and nothing
+/// it holds is said to be left out.
 #[test]
 fn a_compound_listing_its_solids_edges_again_imports_the_solid() {
     let (step, warnings) = native_cad_to_step(EDGED_BLOCK_FCSTD, "edged.FCStd").unwrap_or_else(|e| panic!("{e}"));
     assert!(step.contains("MANIFOLD_SOLID_BREP"), "no solid in the restated STEP");
-    assert!(warnings.iter().any(|w| w.contains("12 loose edges and points")), "{warnings:?}");
+    assert!(!warnings.iter().any(|w| w.contains("loose edges and points") || w.contains("wire-ownership")), "{warnings:?}");
     for reader in READERS {
         let sf = read(EDGED_BLOCK_FCSTD, "dir/edged.FCStd", reader);
         assert_eq!(sf.import.bodies.len(), 1, "{reader:?}");
@@ -330,6 +436,49 @@ fn freecad_primitives_rebuild_and_rhino_has_no_history() {
     assert!(e.contains("no feature history"), "{e}");
 }
 
+/// #32612: the hole refers to a face, not a sketch. Keep the bracket's saved
+/// shapes, changing only the history of the through hole in Document.xml.
+#[test]
+fn freecad_hole_on_a_face_keeps_the_saved_solid() {
+    use std::io::{Cursor, Read, Write};
+
+    let mut source = zip::ZipArchive::new(Cursor::new(BRACKET_FCSTD)).unwrap();
+    let mut out = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    for i in 0..source.len() {
+        let mut entry = source.by_index(i).unwrap();
+        if entry.name().unwrap() != "Document.xml" {
+            out.raw_copy_file(entry).unwrap();
+            continue;
+        }
+        let mut xml = String::new();
+        entry.read_to_string(&mut xml).unwrap();
+        let xml = xml
+            .replace("PartDesign::Pocket", "PartDesign::Hole")
+            .replace(r#"<LinkSub value="HoleSketch" count="0">"#, r#"<LinkSub value="Pad" count="1"><Sub value="Face3"/>"#);
+        let (before, pocket) = xml.split_once(r#"<Object name="Pocket" "#).unwrap();
+        let pocket = pocket.replacen(
+            r#"<Properties Count="39" TransientCount="3">"#,
+            r#"<Properties Count="42" TransientCount="3">
+               <Property name="Diameter" type="App::PropertyLength"><Float value="6"/></Property>
+               <Property name="DepthType" type="App::PropertyEnumeration"><Integer value="1"/></Property>
+               <Property name="DrillPoint" type="App::PropertyEnumeration"><Integer value="0"/></Property>"#,
+            1,
+        );
+        out.start_file("Document.xml", zip::write::SimpleFileOptions::default()).unwrap();
+        write!(out, r#"{before}<Object name="Pocket" {pocket}"#).unwrap();
+    }
+    let bytes = out.finish().unwrap().into_inner();
+    for reader in READERS {
+        let sf = read(&bytes, "face-hole.FCStd", reader);
+        assert_eq!(sf.import.bodies.len(), 1);
+        assert!(sf.import.bodies[0].refused.is_none());
+        let volume = solidcraft_kernel::measure(&sf.import.bodies[0].body).unwrap().volume;
+        assert!((volume - (7840.0 - 50.0 * std::f64::consts::PI)).abs() < 0.05, "{reader:?}: volume {volume}");
+    }
+    let history = convert::history("face-hole.FCStd", &bytes).unwrap();
+    assert!(history.features.iter().any(|f| f.pointer("/definition/operation/kind").is_some_and(|k| k == "hole")));
+}
+
 /// A PartDesign file's solids are its bodies' own shapes: FreeCAD keeps each pad's, pocket's and
 /// tool's shape hidden in the file, and those are not imported (they were before).
 #[test]
@@ -350,6 +499,9 @@ fn freecad_hidden_intermediate_shapes_are_not_imported() {
 /// The hidden-shape skip follows the format detected in the file's contents, not its name: a
 /// FreeCAD file called .3dm is still a FreeCAD file, so its hidden intermediate shapes are left
 /// out; a Rhino file called .FCStd is still a Rhino file, whose hidden objects would import.
+/// cadmpeg 0.7.0 keeps a FreeCAD body's intermediate shapes in its design (each feature's stored
+/// state), not as bodies of the model, so neither route has any to leave out: the file comes in
+/// as its one solid, whatever its name.
 #[test]
 fn hidden_items_follow_the_detected_format_not_the_file_name() {
     // The STEP route, on the INVISIBILITY the STEP writer writes.
@@ -364,8 +516,23 @@ fn hidden_items_follow_the_detected_format_not_the_file_name() {
             solidcraft_doc::FeatureKind::Import { skip, .. } => skip.len(),
             _ => panic!("not an Import feature"),
         };
-        assert_eq!(skipped(BRACKET_FCSTD, "bracket.FCStd"), 7, "{reader:?}: a FreeCAD body's hidden shapes are left out");
-        assert_eq!(skipped(BRACKET_FCSTD, "renamed.3dm"), 7, "{reader:?}: the contents say FreeCAD, not the name");
+        // Its one body is the finished bracket, 7840 − 50π mm³, not the pad-and-pocket shape
+        // before the fillet (8000 − 90π).
+        let bodies = |bytes: &[u8], file: &str| {
+            let sf = read(bytes, file, reader);
+            let finished = 7840.0 - 50.0 * std::f64::consts::PI;
+            for b in &sf.import.bodies {
+                let v = solidcraft_kernel::measure(&b.body).unwrap().volume;
+                assert!((v - finished).abs() < 0.05, "{reader:?} {file}: a body of {v} mm³");
+            }
+            sf.import.bodies.len()
+        };
+        assert_eq!((skipped(BRACKET_FCSTD, "bracket.FCStd"), bodies(BRACKET_FCSTD, "bracket.FCStd")), (0, 1), "{reader:?}: the body's shape alone");
+        assert_eq!(
+            (skipped(BRACKET_FCSTD, "renamed.3dm"), bodies(BRACKET_FCSTD, "renamed.3dm")),
+            (0, 1),
+            "{reader:?}: the contents say FreeCAD, not the name"
+        );
         assert_eq!(skipped(BLOCK_3DM, "renamed.FCStd"), 0, "{reader:?}: a Rhino file leaves nothing out");
     }
 }
@@ -510,7 +677,7 @@ struct KnownSolid {
 /// requires and SolidCraft's export does not yet write: its status a definition (use flag 02),
 /// and its empty name left out rather than written as a zero-length Hollerith string (`0H`).
 fn known_solids_iges() -> (String, [KnownSolid; 3]) {
-    use solidcraft_kernel::api::record::Vec3;
+    use cad_values::Vec3;
     use std::f64::consts::PI;
     let block = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 20.0, 30.0)).unwrap();
     let pin = solidcraft_kernel::cylinder(Vec3::new(30.0, 0.0, 0.0), Vec3::Z, 5.0, 12.0).unwrap();
@@ -584,7 +751,7 @@ const IGES_CASES: [&str; 7] = [
 ];
 
 /// Each IGES kernel case read by SolidCraft's reader builds what the case expects (its bodies,
-/// faces, area, volume and, where given, box). cadmpeg's IGES decoder (0.6.12) projects none of
+/// faces, area, volume and, where given, box). cadmpeg's IGES decoder (0.7.0) projects none of
 /// these hand-written trimmed surfaces (144): it takes a composite curve's pieces and a trimmed
 /// surface's carrier only when their directory entries mark them physically dependent, and does
 /// not sew trimmed surfaces into a solid, so with the cadmpeg reader the file is refused with a
@@ -665,8 +832,7 @@ fn the_cadmpeg_iges_reader_refuses_what_is_not_iges() {
 /// `description` (FILE_DESCRIPTION), `preprocessor` and `system` (FILE_NAME's preprocessor version
 /// and originating system), each written as it stands between the quotes.
 fn box_step(description: &str, preprocessor: &str, system: &str) -> String {
-    let block = solidcraft_kernel::box_solid(solidcraft_kernel::api::record::Vec3::ZERO, solidcraft_kernel::api::record::Vec3::new(10.0, 20.0, 30.0))
-        .unwrap();
+    let block = solidcraft_kernel::box_solid(cad_values::Vec3::ZERO, cad_values::Vec3::new(10.0, 20.0, 30.0)).unwrap();
     let text = solidcraft_kernel::step_export(&[&block], "").unwrap();
     let (described, named) = ("FILE_DESCRIPTION(('SolidCraft model')", "'SolidCraft','SolidCraft'");
     assert!(text.contains(described) && text.contains(named), "{text}");
@@ -674,8 +840,7 @@ fn box_step(description: &str, preprocessor: &str, system: &str) -> String {
 }
 
 fn named_box_iges(name: &str) -> String {
-    let block = solidcraft_kernel::box_solid(solidcraft_kernel::api::record::Vec3::ZERO, solidcraft_kernel::api::record::Vec3::new(10.0, 20.0, 30.0))
-        .unwrap();
+    let block = solidcraft_kernel::box_solid(cad_values::Vec3::ZERO, cad_values::Vec3::new(10.0, 20.0, 30.0)).unwrap();
     let body = solidcraft_kernel::ExportBody { name: name.into(), body: &block, color: None };
     let header = solidcraft_kernel::StepHeader { file_name: "box.igs".into(), ..Default::default() };
     solidcraft_kernel::iges_export_bodies(&[body], &header).unwrap()
@@ -945,7 +1110,7 @@ fn a_placed_parts_centre_is_checked_in_its_own_coordinates() {
     let p = [m.centroid.x - t[3][0], m.centroid.y - t[3][1], m.centroid.z - t[3][2]];
     let own: [f64; 3] = std::array::from_fn(|i| (0..3).map(|j| t[i][j] * p[j]).sum());
     let world = [m.centroid.x, m.centroid.y, m.centroid.z];
-    assert!((0..3).map(|i| (own[i] - world[i]).powi(2)).sum::<f64>().sqrt() > 1.0, "the part is placed away from where it is defined");
+    assert!((0..3).map(|i| (own[i] - world[i]).det_powi(2)).sum::<f64>().sqrt() > 1.0, "the part is placed away from where it is defined");
     let stating = |c: [f64; 3]| {
         let [x, y, z] = c;
         let props = format!(
@@ -977,7 +1142,7 @@ fn a_placed_parts_centre_is_checked_in_its_own_coordinates() {
 // own dimensions and looks; nothing is taken from SolidCraft's output.
 
 /// A box `size` with its corner at `at`, as a new body in component `component`.
-fn add_box(doc: &mut solidcraft_doc::Document, at: solidcraft_kernel::api::record::Vec3, size: [f64; 3], component: u64) {
+fn add_box(doc: &mut solidcraft_doc::Document, at: cad_values::Vec3, size: [f64; 3], component: u64) {
     let id = doc
         .add_feature(
             solidcraft_doc::FeatureKind::Box {
@@ -999,12 +1164,25 @@ fn add_box(doc: &mut solidcraft_doc::Document, at: solidcraft_kernel::api::recor
 fn add_cylinder(doc: &mut solidcraft_doc::Document) {
     doc.add_feature(
         solidcraft_doc::FeatureKind::Cylinder {
-            base: solidcraft_doc::point_expr(solidcraft_kernel::api::record::Vec3::new(80.0, 0.0, 0.0)),
-            axis: solidcraft_doc::dir_expr(solidcraft_kernel::api::record::Vec3::Z),
+            base: solidcraft_doc::point_expr(cad_values::Vec3::new(80.0, 0.0, 0.0)),
+            axis: solidcraft_doc::dir_expr(cad_values::Vec3::Z),
             radius: "6".into(),
             height: "15".into(),
             operation: solidcraft_doc::Operation::NewBody,
             references: Vec::new(),
+        },
+        None,
+    )
+    .unwrap();
+}
+
+/// A sphere of radius 6 mm at x = 80 mm.
+fn add_sphere(doc: &mut solidcraft_doc::Document) {
+    doc.add_feature(
+        solidcraft_doc::FeatureKind::Sphere {
+            center: solidcraft_doc::point_expr(cad_values::Vec3::new(80.0, 0.0, 0.0)),
+            radius: "6".into(),
+            operation: solidcraft_doc::Operation::NewBody,
         },
         None,
     )
@@ -1054,7 +1232,7 @@ fn body_box(b: &solidcraft_kernel::ImportedBody) -> [i64; 6] {
 /// 100 mm along X, the second moved 50 mm along Y. Each box is 10 × 20 × 30 mm; the needle's
 /// corner is at x = 5 mm in its component.
 fn galvanometer() -> solidcraft_doc::Document {
-    use solidcraft_kernel::api::record::Vec3;
+    use cad_values::Vec3;
     let mut doc = solidcraft_doc::Document::new("Galvanometer");
     let frame = doc.add_component(Some("Frame"), 0).unwrap();
     let needle = doc.add_component(Some("Needle"), frame).unwrap();
@@ -1083,7 +1261,7 @@ fn galvanometer_solids() -> Vec<(i64, [i64; 6])> {
 #[test]
 fn a_box_exports_to_rhino_and_reads_back() {
     let mut doc = solidcraft_doc::Document::new("Block");
-    add_box(&mut doc, solidcraft_kernel::api::record::Vec3::ZERO, [10.0, 20.0, 30.0], 0);
+    add_box(&mut doc, cad_values::Vec3::ZERO, [10.0, 20.0, 30.0], 0);
     let (bytes, warnings) = exported(&doc, "block.3dm", crate::Format::Rhino).unwrap();
     assert!(bytes.starts_with(b"3D Geometry File Format "), "{:?}", bytes.get(..32));
     assert!(warnings.is_empty(), "{warnings:?}");
@@ -1102,23 +1280,23 @@ fn a_box_exports_to_rhino_and_reads_back() {
 }
 
 /// A body's look is its colour in the Rhino file, sRGB as SolidCraft keeps it (a Rhino colour is
-/// the bytes themselves); a cylinder, whose round faces cadmpeg's Rhino writer cannot write
+/// the bytes themselves); a sphere, whose round faces cadmpeg's Rhino writer cannot write
 /// exactly yet, is written as its mesh, with warnings naming it, and that mesh spans the
-/// cylinder: radius 6 mm, 15 mm high, at x = 80 mm.
+/// sphere: radius 6 mm, at x = 80 mm.
 #[test]
-fn rhino_export_keeps_colours_and_writes_a_cylinder_as_its_mesh() {
+fn rhino_export_keeps_colours_and_writes_a_sphere_as_its_mesh() {
     let mut doc = solidcraft_doc::Document::new("Parts");
-    add_box(&mut doc, solidcraft_kernel::api::record::Vec3::ZERO, [10.0, 20.0, 30.0], 0);
-    add_cylinder(&mut doc);
+    add_box(&mut doc, cad_values::Vec3::ZERO, [10.0, 20.0, 30.0], 0);
+    add_sphere(&mut doc);
     let names: Vec<String> = evaluated(&doc).state().bodies.iter().map(|b| b.name.clone()).collect();
     doc.appearances.bodies.insert(names[0].clone(), solidcraft_doc::appearance::Look::custom([255, 128, 0], 1.0));
     doc.appearances.bodies.insert(names[1].clone(), solidcraft_doc::appearance::Look::custom([0, 64, 255], 1.0));
     let (bytes, warnings) = exported(&doc, "parts.3dm", crate::Format::Rhino).unwrap();
-    let cylinder = &names[1];
-    assert!(warnings.iter().any(|w| w.starts_with(&format!("{cylinder}: written as its mesh only"))), "{warnings:?}");
-    assert!(warnings.iter().any(|w| w.starts_with(&format!("{cylinder}: written as a mesh without its name or colour"))), "{warnings:?}");
+    let sphere = &names[1];
+    assert!(warnings.iter().any(|w| w.starts_with(&format!("{sphere}: written as its mesh only"))), "{warnings:?}");
+    assert!(warnings.iter().any(|w| w.starts_with(&format!("{sphere}: written as a mesh without its name or colour"))), "{warnings:?}");
     // The box reads back through SolidCraft's readers. The mesh is not a solid: SolidCraft's own
-    // Rhino reader leaves it out, and cadmpeg's brings it in as a mesh body spanning the cylinder.
+    // Rhino reader leaves it out, and cadmpeg's brings it in as a mesh body spanning the sphere.
     for reader in READERS {
         let sf = read(&bytes, "parts.3dm", reader);
         let mut got = solids(&sf);
@@ -1126,7 +1304,7 @@ fn rhino_export_keeps_colours_and_writes_a_cylinder_as_its_mesh() {
             let mesh = sf.import.bodies.iter().position(|b| b.body.is_mesh()).unwrap_or_else(|| panic!("no mesh body: {got:?}"));
             let m = solidcraft_kernel::measure(&sf.import.bodies[mesh].body).unwrap();
             let bb = [m.bbox.min.x, m.bbox.min.y, m.bbox.min.z, m.bbox.max.x, m.bbox.max.y, m.bbox.max.z];
-            for (got, want) in bb.iter().zip([74.0, -6.0, 0.0, 86.0, 6.0, 15.0]) {
+            for (got, want) in bb.iter().zip([74.0, -6.0, -6.0, 86.0, 6.0, 6.0]) {
                 assert!((got - want).abs() < 0.01, "{bb:?}");
             }
             got.retain(|s| s.1 != bb.map(|v| (v * 1e3).round() as i64));
@@ -1135,13 +1313,13 @@ fn rhino_export_keeps_colours_and_writes_a_cylinder_as_its_mesh() {
     }
 }
 
-/// A hidden body Rhino writes as its exact shape is hidden in the file; a hidden cylinder, which
+/// A hidden body Rhino writes as its exact shape is hidden in the file; a hidden sphere, which
 /// cadmpeg's Rhino writer writes as a mesh with no visibility, is said to be written shown.
 #[test]
 fn a_hidden_body_rhino_writes_as_a_mesh_is_said_to_be_shown() {
     let mut doc = solidcraft_doc::Document::new("Parts");
-    add_box(&mut doc, solidcraft_kernel::api::record::Vec3::ZERO, [10.0, 20.0, 30.0], 0);
-    add_cylinder(&mut doc);
+    add_box(&mut doc, cad_values::Vec3::ZERO, [10.0, 20.0, 30.0], 0);
+    add_sphere(&mut doc);
     let model = evaluated(&doc);
     let names: Vec<String> = model.state().bodies.iter().map(|b| b.name.clone()).collect();
     let world = solidcraft_doc::world_state(&doc, &model.state()).unwrap();
@@ -1166,13 +1344,13 @@ fn an_assembly_exports_to_rhino_where_the_design_shows_it() {
     }
 }
 
-/// FreeCAD is refused with why: cadmpeg 0.6.12 only writes back a FreeCAD file it read. A design
+/// FreeCAD is refused with why: cadmpeg 0.7.0 only writes back a FreeCAD file it read. A design
 /// with nothing to write, an unknown body and a format cadmpeg does not write here are refused;
 /// odd names and placements never panic.
 #[test]
 fn cadmpeg_export_refuses_what_it_cannot_write() {
     let mut doc = solidcraft_doc::Document::new("Block");
-    add_box(&mut doc, solidcraft_kernel::api::record::Vec3::ZERO, [10.0, 20.0, 30.0], 0);
+    add_box(&mut doc, cad_values::Vec3::ZERO, [10.0, 20.0, 30.0], 0);
     let e = exported(&doc, "block.FCStd", crate::Format::FreeCad).unwrap_err();
     assert!(e.contains("FreeCAD files cannot be exported yet"), "{e}");
     let e = exported(&doc, "block.obj", crate::Format::Obj).unwrap_err();
@@ -1201,7 +1379,7 @@ fn cadmpeg_export_refuses_what_it_cannot_write() {
         .is_err()
     );
     let mut odd = solidcraft_doc::Document::new("\0\u{7}  ");
-    add_box(&mut odd, solidcraft_kernel::api::record::Vec3::new(1e9, -1e9, 0.0), [1e-3, 1e6, 1.0], 0);
+    add_box(&mut odd, cad_values::Vec3::new(1e9, -1e9, 0.0), [1e-3, 1e6, 1.0], 0);
     let r = std::panic::catch_unwind(|| exported(&odd, "\0.3dm", crate::Format::Rhino));
     assert!(r.is_ok(), "an odd design panicked");
 }
@@ -1226,7 +1404,7 @@ fn colour_of(b: &solidcraft_kernel::ImportedBody) -> Option<[f32; 3]> {
 /// π·36·15), coloured #0040FF.
 fn box_and_cylinder() -> (solidcraft_doc::Document, Vec<(i64, [i64; 6])>) {
     let mut doc = solidcraft_doc::Document::new("Parts");
-    add_box(&mut doc, solidcraft_kernel::api::record::Vec3::ZERO, [10.0, 20.0, 30.0], 0);
+    add_box(&mut doc, cad_values::Vec3::ZERO, [10.0, 20.0, 30.0], 0);
     add_cylinder(&mut doc);
     let names: Vec<String> = evaluated(&doc).state().bodies.iter().map(|b| b.name.clone()).collect();
     doc.appearances.bodies.insert(names[1].clone(), solidcraft_doc::appearance::Look::custom([0, 64, 255], 1.0));
@@ -1301,12 +1479,12 @@ fn cadmpeg_writes_step_and_iges_that_both_readers_read_back() {
 #[test]
 fn cadmpeg_step_keeps_a_faces_own_colour() {
     let mut doc = solidcraft_doc::Document::new("Block");
-    add_box(&mut doc, solidcraft_kernel::api::record::Vec3::ZERO, [10.0, 20.0, 30.0], 0);
+    add_box(&mut doc, cad_values::Vec3::ZERO, [10.0, 20.0, 30.0], 0);
     let body = evaluated(&doc).state().bodies[0].name.clone();
     doc.appearances.bodies.insert(body.clone(), solidcraft_doc::appearance::Look::custom([128, 128, 128], 1.0));
     doc.appearances.faces.push(solidcraft_doc::appearance::FaceLook {
         body,
-        point: solidcraft_kernel::api::record::Vec3::new(5.0, 10.0, 30.0),
+        point: cad_values::Vec3::new(5.0, 10.0, 30.0),
         look: solidcraft_doc::appearance::Look::custom([255, 0, 0], 1.0),
         name: None,
         strict_name: false,
@@ -1493,4 +1671,49 @@ fn step_file_schema_normalization_leaves_valid_headers_and_data_untouched() {
     ] {
         assert!(matches!(super::normalize_step_file_schema(hostile), std::borrow::Cow::Borrowed(_)));
     }
+}
+
+/// A FreeCAD file that holds no face, only a sketch (#26882), gives its sketches for the import to
+/// bring alone; one with no sketch either says none can be read. A file that holds a face (a
+/// solid) gives none, so its import's own result stands, as does a Rhino file's.
+#[test]
+fn a_file_with_no_face_gives_its_sketches_alone() {
+    let design = native_cad_shapeless_sketches(SKETCH_ONLY_FCSTD, "dir/sketch_only.FCStd").expect("no face").unwrap_or_else(|e| panic!("{e}"));
+    let sketches: Vec<&str> =
+        design.doc.features.iter().filter(|f| matches!(f.kind, solidcraft_doc::FeatureKind::Sketch { .. })).map(|f| f.name.as_str()).collect();
+    assert_eq!((sketches, design.doc.features.len()), (vec!["Outline"], 1));
+    let Some(Err(e)) = native_cad_shapeless_sketches(EMPTY_BODY_FCSTD, "empty_body.FCStd") else { panic!("no face and no sketch") };
+    assert!(e.contains("no sketch"), "{e}");
+    assert!(native_cad_shapeless_sketches(BLOCK_FCSTD, "block.FCStd").is_none());
+    assert!(native_cad_shapeless_sketches(BLOCK_3DM, "block.3dm").is_none());
+}
+
+/// A polar pattern's pitch becomes our angle only where it means the same: four copies 90° apart
+/// are a whole turn, four 30° apart the 90° from the first to the last; four 120° apart, or a hair
+/// under (which the written angle's rounding takes to a whole turn, spread 90° apart), have none.
+#[test]
+fn a_polar_pitch_becomes_an_angle_only_where_it_means_the_same() {
+    let deg = |d: f64| d.to_radians();
+    let turn = std::f64::consts::TAU;
+    assert_eq!(design::polar_angle(deg(90.0), 4.0), Some(turn));
+    assert!(design::polar_angle(deg(30.0), 4.0).is_some_and(|a| (a - deg(90.0)).abs() < 1e-12));
+    assert_eq!(design::polar_angle(deg(120.0), 4.0), None);
+    assert_eq!(design::polar_angle(deg(119.999_999_980_866_68), 4.0), None);
+    assert_eq!(design::polar_angle(deg(150.0), 4.0), None);
+}
+
+/// macOS's file dialog goes by a name's last extension, which for `plate.prt.12` is the version.
+#[test]
+fn a_dialog_that_goes_by_the_last_extension_lists_creo_versions() {
+    let listed = |name: &str| {
+        let last = std::path::Path::new(name).extension().and_then(|e| e.to_str()).unwrap_or_default().to_string();
+        dialog_last_extensions("prt").contains(&last)
+    };
+    for name in ["plate.prt", "plate.prt.1", "plate.prt.12", "plate.prt.99"] {
+        assert!(listed(name), "{name}");
+    }
+    for name in ["plate.prt.bak", "notes.txt", "plate.prt.0"] {
+        assert!(!listed(name), "{name}");
+    }
+    assert_eq!(dialog_last_extensions("step"), ["step"]);
 }

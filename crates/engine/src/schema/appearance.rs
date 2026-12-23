@@ -36,6 +36,10 @@ pub struct AppearanceAssignParams {
     /// Components, by name or id, or a placement's name (`K:2`).
     #[serde(default)]
     pub components: Option<StringList>,
+    /// A library appearance entry's id (`library.entry.list`), in place of the look keys: its
+    /// look, copied into the design with a receipt (`library.entry.status`).
+    #[serde(default)]
+    pub entry: Option<String>,
     /// A library appearance's name or a starter recipe's name or stable `starter.*` id (see
     /// `appearance.library`). In the app, also a look's name or entry ID in the local library
     /// the Appearance panel keeps; a name several of its looks share is refused. With `color`
@@ -250,6 +254,9 @@ pub struct AppearanceAssignResult {
     /// The components, by id.
     pub components: Vec<u64>,
     pub appearance: Option<LookReply>,
+    /// The library entry the look was copied from, when `entry` gave it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry: Option<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -351,15 +358,48 @@ pub struct AppearanceListResult {
     pub param_warnings: Vec<String>,
 }
 
-/// A look the design uses, and the bodies, faces and components it is given to.
+/// A look the design shows: the bodies, faces and components it is given to, and the bodies and
+/// faces that show it without being given it (a physical material's look, an imported colour).
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct LookInDesign {
     #[serde(flatten)]
     pub look: LookReply,
+    /// Where the look comes from, each source once, in this order: `assigned` (given in this
+    /// design: `bodies`, `faces`, `components`), `material`, `imported`.
+    pub sources: Vec<LookSourceReply>,
+    /// Bodies the look is given to.
     pub bodies: Vec<String>,
+    /// Faces the look is given to.
     pub faces: Vec<FaceSpot>,
-    /// Components, by id.
+    /// Components the look is given to, by id.
     pub components: Vec<u64>,
+    /// Bodies with no look of their own, nor their component's, that show their physical
+    /// material's look.
+    pub material_bodies: Vec<String>,
+    /// Bodies with no look in this design that show the colour they were imported with.
+    pub imported_bodies: Vec<String>,
+    /// Faces that show the colour the file gave them.
+    pub imported_faces: Vec<ImportedFace>,
+}
+
+/// Where a look in the design comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum LookSourceReply {
+    /// Given to bodies, faces or components in this design.
+    Assigned,
+    /// A body's physical material.
+    Material,
+    /// The file a body was imported from.
+    Imported,
+}
+
+/// A face that shows the colour its file gave it.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ImportedFace {
+    pub body: String,
+    /// The face's zero-based index, as `model.faces` counts them.
+    pub face: usize,
 }
 
 /// A face's own look.
@@ -830,7 +870,3 @@ pub struct AppearancePasteParams {
     #[serde(default)]
     pub components: Option<StringList>,
 }
-
-#[cfg(test)]
-#[path = "appearance_tests.rs"]
-mod tests;

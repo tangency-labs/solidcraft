@@ -5,6 +5,62 @@ use egui::Ui;
 use solidcraft_ui_registry as registry;
 
 #[test]
+fn text_pair_stacks_named_endpoints_and_keeps_keyboard_focus_across_resize() {
+    registry::isolated(|| {
+        let ctx = context();
+        let mut start = String::new();
+        let mut end = String::new();
+        let names = std::cell::Cell::new(["Segment 2 start", "Segment 2 end"]);
+        let mut draw = |width: f32, events| {
+            let mut bounds = egui::Rect::NOTHING;
+            let output = raw_frame(&ctx, egui::RawInput { events, ..Default::default() }, |ui| {
+                scope(ui, |ui| {
+                    ui.set_width(width);
+                    bounds = ui.max_rect();
+                    text_pair(ui, "Range", [&mut start, &mut end], ["From", "To"], names.get(), ["0", "1"]);
+                })
+            });
+            let rects = names.get().map(|name| registry::rect_of(&format!("dialog:widget:{name}")).unwrap());
+            for rect in rects {
+                assert!(rect.is_positive() && bounds.contains_rect(rect), "{rect:?} outside {bounds:?}");
+            }
+            (rects, output)
+        };
+        let (wide, _) = draw(198.0, vec![]);
+        assert_eq!(wide[0].top(), wide[1].top());
+        assert!(wide[0].right() < wide[1].left());
+        draw(198.0, pointer(wide[0].center(), true));
+        draw(198.0, pointer(wide[0].center(), false));
+        let first = ctx.memory(|m| m.focused()).unwrap();
+        names.set(["Segment 1 start", "Segment 1 end"]);
+        let (compact, output) = draw(180.0, vec![egui::Event::Text("0.25".into())]);
+        assert_eq!(ctx.memory(|m| m.focused()), Some(first));
+        assert!(compact[0].bottom() <= compact[1].top());
+        assert_eq!(compact[0].left(), compact[1].left());
+        for caption in ["From", "To"] {
+            let mut shown = false;
+            for clipped in &output.shapes {
+                each_shape(&clipped.shape, &mut |shape| {
+                    if let egui::Shape::Text(t) = shape
+                        && t.galley.text() == solidcraft_ui_text::tr_label(caption)
+                    {
+                        shown |= clipped.clip_rect.contains_rect(t.galley.rect.translate(t.pos.to_vec2()));
+                    }
+                });
+            }
+            assert!(shown, "missing visible endpoint caption {caption}");
+        }
+        draw(180.0, pointer(compact[1].center(), true));
+        draw(180.0, pointer(compact[1].center(), false));
+        let second = ctx.memory(|m| m.focused()).unwrap();
+        assert_ne!(first, second);
+        draw(198.0, vec![egui::Event::Text("0.75".into())]);
+        assert_eq!(ctx.memory(|m| m.focused()), Some(second));
+        assert_eq!((start.as_str(), end.as_str()), ("0.25", "0.75"));
+    });
+}
+
+#[test]
 fn table_cell_borders_are_single_inside_rings_for_hover_focus_and_errors() {
     for dark in [false, true] {
         let t = solidcraft_theme::Tokens::themed(dark, solidcraft_theme::ColorVision::default());
@@ -2101,6 +2157,37 @@ fn a_track_number_adds_up_and_a_sign_adds_to_the_value_now() {
     assert_eq!(typed("0-5", 100.0), Some(-5.0));
     assert_eq!(typed("1e-3+1", 0.0), Some(1.001));
     assert_eq!(typed("abc", 1.0), None);
+    // A fraction or mixed number is one term: its space is not dropped ("11/2" would be 5.5).
+    assert_eq!(typed("1 1/2", 7.0), Some(1.5));
+    assert_eq!(typed("3/4", 7.0), Some(0.75));
+    assert_eq!(typed("+1 1/2", 1.0), Some(2.5));
+    assert_eq!(typed("- 1/2", 1.0), Some(0.5));
+    assert_eq!(typed("1 1/2 + 1/4", 0.0), Some(1.75));
+    assert_eq!(typed("2 -1 1/2", 0.0), Some(0.5));
+    assert_eq!(typed("1 000", 0.0), Some(1000.0));
+    assert_eq!(typed("1 1 1/2", 0.0), None);
+}
+
+#[test]
+fn a_mixed_number_typed_into_a_track_field_is_stored_as_its_value() {
+    for (typed, expected) in [("1 1/2", 1.5), ("3/4", 0.75), ("1 000", 1000.0)] {
+        let ctx = context();
+        let value = std::cell::Cell::new(7.0);
+        let rect = std::cell::Cell::new(egui::Rect::NOTHING);
+        let mut draw = |ui: &mut Ui| {
+            let mut v = value.get();
+            rect.set(super::track_number(ui, &mut v, 0.1, 2).rect);
+            value.set(v);
+        };
+        frame(&ctx, vec![], &mut draw);
+        // A click (no drag) focuses the field with its text selected, so typing replaces it.
+        frame(&ctx, pointer(rect.get().center(), true), &mut draw);
+        frame(&ctx, pointer(rect.get().center(), false), &mut draw);
+        frame(&ctx, vec![egui::Event::Text(typed.into())], &mut draw);
+        frame(&ctx, key(egui::Key::Enter), &mut draw);
+        frame(&ctx, vec![], &mut draw);
+        assert_eq!(value.get(), expected, "{typed}");
+    }
 }
 
 #[test]
@@ -2151,6 +2238,23 @@ fn dropdown_marks_response_changed_only_when_selection_changes() {
         frame(&ctx, vec![], &mut draw);
         assert!(!changed.get(), "{variant}: subsequent idle frame clears changed");
     }
+}
+
+#[test]
+fn a_typed_fraction_or_mixed_number_is_its_value() {
+    use super::parse_number;
+    assert_eq!(parse_number("3/4"), Some(0.75));
+    assert_eq!(parse_number(" 3 / 4 "), None, "a fraction is written together");
+    assert_eq!(parse_number("1 1/2"), Some(1.5));
+    assert_eq!(parse_number("-1 1/2"), Some(-1.5));
+    assert_eq!(parse_number("\u{2212}3/8"), Some(-0.375));
+    assert_eq!(parse_number("0,5/2"), Some(0.25), "a decimal comma still works in a part");
+    for bad in ["3/0", "3/", "/4", "1/2/3", "1 1 1/2", "1/2 1", "1 -1/2", "a/b"] {
+        assert_eq!(parse_number(bad), None, "{bad}");
+    }
+    // Plain numbers are as before.
+    assert_eq!(parse_number("1 000"), Some(1000.0));
+    assert_eq!(parse_number("2,5"), Some(2.5));
 }
 
 /// Lengths shown in a design unit as SolidCraft shows them: `scale` units per millimetre,

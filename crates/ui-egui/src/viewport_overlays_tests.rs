@@ -1,5 +1,30 @@
 use super::*;
 use crate::{scenario::Harness, ui_kit::LayoutMode};
+use solidcraft_engine::doc::ids::ObjectId;
+
+use crate::ui_kit::toast::{
+    self, Action as ToastKind, Lead as ToastLead, action_spots as toast_action_spots, action_spots_trailing as toast_action_spots_trailing,
+    countdown_arc,
+};
+
+fn paint_toast(ui: &egui::Ui, free: Rect, text: String, error: bool, computing: bool) -> Option<Rect> {
+    let lead = if computing { ToastLead::Spinner } else { ToastLead::Dot(error) };
+    paint_toast_with(ui, free, text, lead, &[]).map(|(rect, _, _)| rect)
+}
+
+fn paint_toast_with(
+    ui: &egui::Ui,
+    free: Rect,
+    text: String,
+    lead: ToastLead,
+    actions: &[(&str, ToastKind)],
+) -> Option<(Rect, Option<usize>, Vec<Rect>)> {
+    let place = match ToastPlace::current(ui.ctx()) {
+        ToastPlace::Corner => toast::Place::Corner,
+        ToastPlace::Centre => toast::Place::Centre,
+    };
+    toast::show(ui, free, place, text, lead, actions, Default::default()).map(|shown| (shown.rect, shown.clicked, shown.buttons))
+}
 
 fn any_popup_open(ctx: &egui::Context) -> bool {
     egui::Popup::is_any_open(ctx) || crate::ui_kit::Menu::any_open(ctx)
@@ -54,8 +79,9 @@ fn thickness_details_edit_each_limit_in_mm() {
     h.app.run("inspect.thickness", json!({"min":2})).unwrap();
     let effect = h.app.session.status_items().remove(0);
     let details = crate::viewport_details::description(&h.app, &effect);
-    assert_eq!(details.settings.len(), 3);
-    assert_eq!(details.key.len(), 3);
+    assert_eq!(details.settings.len(), 6);
+    assert_eq!(details.key.len(), 4);
+    assert!(details.key[0].pattern, "below-min legend row is hatched");
     // Without a thickest wall the card shows where the colours end: twice the thinnest.
     assert!(matches!(details.settings[1].value, V::Check(false)));
     assert!(matches!(details.settings[2].value, V::Length { value, .. } if value == 4.0));
@@ -65,16 +91,37 @@ fn thickness_details_edit_each_limit_in_mm() {
     let params = crate::viewport_details::edit_params(&h.app, &effect, "max", &inch).unwrap();
     assert_eq!(params, json!({"min": "2 mm", "max": "25.4 mm"}));
     h.app.run(&effect.command, params).unwrap();
-    assert_eq!(h.app.session.analysis, Some(solidcraft_engine::SurfaceAnalysis::Thickness { min: 2.0, max: Some(25.4) }));
+    assert_eq!(
+        h.app.session.analysis,
+        Some(solidcraft_engine::SurfaceAnalysis::Thickness {
+            min: 2.0,
+            max: Some(25.4),
+            method: solidcraft_engine::ThicknessMethod::Ray,
+            focus: false,
+            edge_margin: 0.0,
+        })
+    );
     let effect = h.app.session.status_items().remove(0);
+    let with_max = crate::viewport_details::description(&h.app, &effect);
+    assert_eq!(with_max.key.len(), 5, "above-max hatched row appears when max is set");
+    assert!(with_max.key[4].pattern, "above-max legend row is hatched");
     let params = crate::viewport_details::edit_params(&h.app, &effect, "min", &V::Length { value: 1.5, units: "mm".into(), decimals: 2 }).unwrap();
     assert_eq!(params, json!({"min": "1.5 mm", "max": "25.4 mm"}));
     // Unchecking the limit takes the thickest wall away and keeps the thinnest.
-    assert!(matches!(crate::viewport_details::description(&h.app, &effect).settings[1].value, V::Check(true)));
+    assert!(matches!(with_max.settings[1].value, V::Check(true)));
     let params = crate::viewport_details::edit_params(&h.app, &effect, "limit", &V::Check(false)).unwrap();
     assert_eq!(params, json!({"min": "2 mm"}));
     h.app.run(&effect.command, params).unwrap();
-    assert_eq!(h.app.session.analysis, Some(solidcraft_engine::SurfaceAnalysis::Thickness { min: 2.0, max: None }));
+    assert_eq!(
+        h.app.session.analysis,
+        Some(solidcraft_engine::SurfaceAnalysis::Thickness {
+            min: 2.0,
+            max: None,
+            method: solidcraft_engine::ThicknessMethod::Ray,
+            focus: false,
+            edge_margin: 0.0,
+        })
+    );
 }
 
 #[test]
@@ -326,6 +373,42 @@ fn section_details_offset_steps_with_the_wheel_when_value_stepping_is_on() {
             assert_eq!(h.app.cam, cam, "the view did not zoom");
         } else {
             assert_eq!(offset(&h), 4.0, "stepping off leaves the Offset");
+        }
+    }
+}
+
+#[test]
+fn section_details_offset_hover_steps_without_focus_when_value_stepping_is_on() {
+    let offset = |h: &Harness| match h.app.session.status_items()[0].setting {
+        solidcraft_engine::status_items::StatusSetting::Section { origin_mm, .. } => origin_mm[2],
+        _ => panic!("a section setting"),
+    };
+    for on in [false, true] {
+        let mut h = Harness::new();
+        h.app.preferences.step_values = on;
+        h.app.run("inspect.section", json!({"plane":"XY","at":4})).unwrap();
+        h.frames(3);
+        let owner = crate::viewport_status::identity(&h.app.session.status_items()[0]);
+        h.step(&json!({"click":{"handle":format!("viewport_status:{owner}:setting")}})).unwrap();
+        h.frames(3);
+        // Surrender focus from the Offset field so we test unfocused hover-scrolling.
+        if let Some(focused) = h.ctx.memory(|m| m.focused()) {
+            h.ctx.memory_mut(|m| m.surrender_focus(focused));
+        }
+        h.frames(2);
+        let rect = crate::scenario::rect_of("details:field:offset").unwrap();
+        let (x, y) = (rect.center().x, rect.center().y);
+        let cam = h.app.cam;
+        h.call("ui.scroll", json!({"x": x, "y": y, "delta": 40.0}));
+        h.frames(3);
+        if on {
+            assert!((offset(&h) - 4.5).abs() < 1e-6, "hover notch up steps unfocused Offset by 0.5, got {}", offset(&h));
+            h.call("ui.scroll", json!({"x": x, "y": y, "delta": -80.0}));
+            h.frames(3);
+            assert!((offset(&h) - 3.5).abs() < 1e-6, "two hover notches down step by 1.0, got {}", offset(&h));
+            assert_eq!(h.app.cam, cam, "the view did not zoom");
+        } else {
+            assert_eq!(offset(&h), 4.0, "stepping off leaves unfocused Offset unchanged");
         }
     }
 }
@@ -962,14 +1045,17 @@ fn toast_stays_in_free_content_above_history_and_navigation() {
                         view.max.y = (view.bottom() - clearance).max(view.top());
                     }
                     let free = corner_free(view, &obstacles);
+                    // Under a tool's window that ends above the corner, the corner itself where
+                    // the toast fits there (#27918).
+                    let band = super::corner_band(view, &obstacles);
                     if let Some(toast) = crate::scenario::rect_of("toast") {
                         assert!(toast.is_finite() && toast.is_positive());
                         assert!(content.contains_rect(toast), "{mode:?}, {scale}, {width}x{height}: {toast:?}");
-                        for obstacle in obstacles {
-                            assert!(!toast.intersect(obstacle).is_positive(), "{toast:?} intersects {obstacle:?}");
+                        for obstacle in &obstacles {
+                            assert!(!toast.intersect(*obstacle).is_positive(), "{toast:?} intersects {obstacle:?}");
                         }
-                        assert!((toast.right() - free.right()).abs() < 0.01, "against the column's right: {toast:?} {free:?}");
-                        assert!((toast.bottom() - free.bottom()).abs() < 0.01);
+                        let at = |f: Rect| (toast.right() - f.right()).abs() < 0.01 && (toast.bottom() - f.bottom()).abs() < 0.01;
+                        assert!(at(free) || band.is_some_and(at), "against the column's right and bottom: {toast:?} {free:?} {band:?}");
                     } else {
                         assert!(free.width() < 200.0 || free.height() < 40.0, "toast unexpectedly absent: {free:?}");
                     }
@@ -1021,6 +1107,65 @@ fn toast_card_uses_shell_tokens_wraps_and_rejects_hostile_rects() {
                     .any(|s| matches!(&s.shape, Shape::Circle(c) if c.radius == 3.0 && c.fill == if error { t.error } else { t.text }))
             );
         }
+    }
+}
+
+/// A 3D line's end picked for a constraint is ringed where it stands in the world, as a planar
+/// sketch point is.
+#[test]
+fn a_3d_point_picked_for_a_constraint_is_ringed() {
+    let mut h = Harness::new();
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    h.app.run("sketch.options", json!({"sketch_3d":true})).unwrap();
+    let line = h.app.run("sketch.line3d", json!({"points":[[0, 5, 3],[8, 6, 7]]})).unwrap()["curves"][0].as_str().unwrap().to_string();
+    h.call("ui.view", json!({"view":"home"}));
+    h.settle();
+    let proj = display_proj(&h.app);
+    for cmd in ["sketch.constraint.coincident", "sketch.constraint.perpendicular"] {
+        let mut tool = crate::tools::Tool::for_command(cmd).unwrap();
+        tool.picks = vec![format!("{line}@1")];
+        let at = proj.to_screen(Vec3::new(8.0, 6.0, 7.0)).unwrap();
+        let output = draw(&h.ctx, |ui| crate::tools::preview(&h.app, &tool, ui.painter(), &proj));
+        assert!(
+            output.shapes.iter().any(|s| matches!(&s.shape, Shape::Circle(c) if c.radius == 6.0 && c.center.distance(at) < 0.5)),
+            "{cmd}: the picked 3D point has no ring"
+        );
+    }
+}
+
+#[test]
+fn a_3d_point_picked_by_click_for_a_constraint_is_ringed() {
+    for cmd in ["sketch.constraint.coincident", "sketch.constraint.perpendicular"] {
+        let mut h = Harness::new();
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        h.app.run("sketch.options", json!({"sketch_3d":true})).unwrap();
+        let line = h.app.run("sketch.line3d", json!({"points":[[0,5,3],[8,6,7]]})).unwrap()["curves"][0].as_str().unwrap().to_string();
+        h.call("ui.view", json!({"view":"home"}));
+        h.app.start(cmd);
+        h.settle();
+        let proj = display_proj(&h.app);
+        // Away from the ends Perpendicular still takes the line itself.
+        if cmd == "sketch.constraint.perpendicular" {
+            let middle = proj.to_screen(Vec3::new(4.0, 5.5, 5.0)).unwrap();
+            h.step(&json!({"move":[middle.x,middle.y]})).unwrap();
+            h.step(&json!({"click":[middle.x,middle.y]})).unwrap();
+            assert_eq!(h.app.tool.as_ref().unwrap().picks, vec![line.clone()]);
+            h.app.tool.as_mut().unwrap().picks.clear();
+            h.settle();
+        }
+        let at = proj.to_screen(Vec3::new(0.0, 5.0, 3.0)).unwrap();
+        h.step(&json!({"move":[at.x,at.y]})).unwrap();
+        h.step(&json!({"click":[at.x,at.y]})).unwrap();
+        h.step(&json!({"move":[at.x + 60.0,at.y + 60.0]})).unwrap();
+        let tool = h.app.tool.as_ref().unwrap();
+        assert_eq!(tool.picks, vec![format!("{line}@0")], "{cmd}");
+        let proj = display_proj(&h.app);
+        let at = proj.to_screen(Vec3::new(0.0, 5.0, 3.0)).unwrap();
+        let output = draw(&h.ctx, |ui| crate::tools::preview(&h.app, tool, ui.painter(), &proj));
+        assert!(
+            output.shapes.iter().any(|s| matches!(&s.shape, Shape::Circle(c) if c.radius == 6.0 && c.center.distance(at) < 0.5)),
+            "{cmd}: clicked endpoint has no ring"
+        );
     }
 }
 
@@ -1475,7 +1620,7 @@ fn comb_options_draw_the_combs_shown_again() {
     let combs = shown_combs(&h.app);
     assert_eq!(combs.len(), 1, "{:?}", h.app.status);
     assert_eq!(combs[0].len(), 40);
-    let tooth = |c: &[[solidcore_record::Vec3; 2]]| c[0][0].dist(c[0][1]);
+    let tooth = |c: &[[cad_values::Vec3; 2]]| c[0][0].dist(c[0][1]);
     let auto = tooth(&combs[0]);
     assert!(auto > 0.0);
     let slider = |name: &str| crate::scenario::rect_of(&format!("dialog:slider_track:{name}")).unwrap_or_else(|| panic!("no slider {name}"));
@@ -1531,7 +1676,7 @@ fn combs_shown_together_share_one_scale() {
     let ratio = |h: &Harness| {
         let combs = shown_combs(&h.app);
         assert_eq!(combs.len(), 2, "{:?}", h.app.status);
-        let tooth = |c: &[[solidcore_record::Vec3; 2]]| c[0][0].dist(c[0][1]);
+        let tooth = |c: &[[cad_values::Vec3; 2]]| c[0][0].dist(c[0][1]);
         tooth(&combs[0]) / tooth(&combs[1])
     };
     assert!((ratio(&h) - 2.0).abs() < 1e-9, "{}", ratio(&h));
@@ -2248,7 +2393,7 @@ fn idle_escape_after_section_ok_keeps_the_section_unless_the_preference_is_on() 
         h.app.preferences.escape_closes_analyses = escape_closes;
         h.app.home.open = false;
         h.app.run("solid.box", json!({"length":10,"width":10,"height":10})).unwrap();
-        h.app.session.selection = vec![solidcraft_engine::Sel::Plane { name: "XY".into() }];
+        h.app.session.selection = vec![solidcraft_engine::Sel::Plane { name: "XY".into(), feature: None }];
         h.app.start("inspect.section");
         h.frames(3);
         assert!(h.app.dialog.is_some(), "Section Analysis opens its dialog");
@@ -2348,7 +2493,7 @@ fn analysis_status_escape_owner_survives_egui_layout_repasses() {
         // One tap, like ui.key, rather than a held Escape that makes the next press a repeat.
         let mut escape = crate::test_support::key(egui::Key::Escape);
         escape.push(egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: false, repeat: false, modifiers: Default::default() });
-        let _output = h.ctx.run_ui(
+        let mut output = h.ctx.run_ui(
             egui::RawInput {
                 screen_rect: Some(h.ctx.content_rect()),
                 time: Some(h.ctx.input(|input| input.time) + 1.0 / 60.0),
@@ -2365,6 +2510,7 @@ fn analysis_status_escape_owner_survives_egui_layout_repasses() {
                 }
             },
         );
+        output.textures_delta.clear();
         assert!(passes >= 2, "the frame must actually repeat its layout");
         assert_eq!(h.app.session.status_items(), before, "{owner} owns one Escape over every pass");
         assert!(!h.app.prefs_window.shell.open && h.app.dialog.is_none() && h.app.tool.is_none() && !h.app.ui.palette_open);
@@ -2487,7 +2633,7 @@ fn analysis_escape_relayout_frame(h: &mut Harness, mut first_pass: impl FnMut(&c
     let mut tap = crate::test_support::key(egui::Key::Escape);
     tap.push(egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: false, repeat: false, modifiers: Default::default() });
     let mut passes = 0;
-    let _output = ctx.run_ui(
+    let mut output = ctx.run_ui(
         egui::RawInput {
             screen_rect: Some(ctx.content_rect()),
             time: Some(ctx.input(|input| input.time) + 1.0 / 60.0),
@@ -2505,6 +2651,7 @@ fn analysis_escape_relayout_frame(h: &mut Harness, mut first_pass: impl FnMut(&c
             }
         },
     );
+    output.textures_delta.clear();
     assert!(passes >= 2, "the policy transition must actually cross a layout re-pass");
 }
 
@@ -3395,6 +3542,167 @@ fn a_long_note_wraps_inside_its_box() {
     assert!(note.text_rect.expand(0.5).contains_rect(drawn), "painted text {drawn:?} inside box {:?}", note.text_rect);
 }
 
+/// The notes on the design, as `note.list` reads them back: (id, anchor, text, hidden).
+fn listed_notes(h: &mut Harness) -> Vec<(ObjectId, [f64; 3], String, bool)> {
+    let list = h.app.session.execute("note.list", &json!({})).unwrap();
+    list["notes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|n| {
+            let a = |i: usize| n["anchor"][i].as_f64().unwrap_or(f64::NAN);
+            (
+                ObjectId::from_json(&n["id"]).unwrap_or(ObjectId::numbered(0)),
+                [a(0), a(1), a(2)],
+                n["text"].as_str().unwrap_or("").to_string(),
+                n["hidden"].as_bool().unwrap_or(false),
+            )
+        })
+        .collect()
+}
+
+/// A 40 x 30 x 10 block, its top face at z = 10, seen from the iso view at 1280 x 720.
+fn notes_block() -> Harness {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Block"})).unwrap();
+    h.run(&json!([{"call": "ui.resize", "params": {"width": 1280, "height": 720}}, {"call": "ui.view", "params": {"view": "iso"}}])).unwrap();
+    h.settle();
+    h
+}
+
+/// Add Note (#1631): a click on a face places the anchor at the point clicked, the text is typed
+/// in the box at the callout (Shift+Enter for a new line), and Enter adds the note with
+/// `note.add`, one undo step.
+#[test]
+fn add_note_pins_the_typed_text_where_the_face_was_clicked() {
+    let mut h = notes_block();
+    let undo = h.app.session.undo.len();
+    h.run(&json!([
+        {"start": "note.add"},
+        {"expect": {"dialog": "Note("}},
+        {"click": {"world": [15, 10, 10]}},
+        {"text": "Check clearance"},
+        {"key": "Enter", "shift": true},
+        {"text": "with the lid"},
+        {"key": "Enter"},
+    ]))
+    .unwrap();
+    h.settle();
+    assert!(h.app.dialog.is_none(), "Enter adds the note and leaves the tool");
+    let notes = listed_notes(&mut h);
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    let (_, at, text, hidden) = &notes[0];
+    assert_eq!(text, "Check clearance\nwith the lid");
+    assert!(!hidden);
+    // On the top face, under the click: z is the face's, x and y the clicked point to within a pixel.
+    assert!((at[2] - 10.0).abs() < 1e-6, "{at:?}");
+    assert!((at[0] - 15.0).abs() < 0.5 && (at[1] - 10.0).abs() < 0.5, "{at:?}");
+    assert_eq!(h.app.session.undo.len(), undo + 1, "one undo step");
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert!(listed_notes(&mut h).is_empty());
+}
+
+/// Esc leaves Add Note and nothing behind, even with text typed.
+#[test]
+fn esc_cancels_add_note_and_leaves_nothing() {
+    let mut h = notes_block();
+    let undo = h.app.session.undo.len();
+    h.run(&json!([
+        {"start": "note.add"},
+        {"click": {"world": [15, 10, 10]}},
+        {"text": "Not this one"},
+        {"key": "Escape"},
+    ]))
+    .unwrap();
+    h.settle();
+    assert!(h.app.dialog.is_none(), "Esc leaves the tool");
+    assert!(listed_notes(&mut h).is_empty());
+    assert_eq!(h.app.session.undo.len(), undo, "no undo step");
+}
+
+/// Add Note from the command search or a key, without a pick, waits for one instead of failing,
+/// and a programmatic `note.add` still opens nothing.
+#[test]
+fn add_note_from_search_waits_for_a_point_and_scripts_open_nothing() {
+    let mut h = notes_block();
+    h.app.start("note.add");
+    h.settle();
+    assert!(h.app.dialog.as_ref().is_some_and(|d| matches!(d.kind, crate::dialogs::Kind::Note(_))), "the tool waits for its point");
+    assert!(h.app.status.as_ref().is_none_or(|(_, _, error)| !error), "no error: {:?}", h.app.status);
+    crate::dialogs::cancel(&mut h.app);
+    let reply = h.call("engine.execute", json!({"command": "note.add", "params": {"anchor": [1, 2, 3], "text": "From a script"}}));
+    assert!(reply["result"]["note"].is_u64(), "{reply}");
+    h.settle();
+    assert!(h.app.dialog.is_none(), "a programmatic call opens no tool");
+}
+
+/// A note's callout: a double-click edits its text in place (`note.update`); selected, Delete
+/// removes it (`note.delete`); undo brings it back; its right-click menu offers Edit, Hide and
+/// Delete, and Hide keeps it saved but undrawn.
+#[test]
+fn a_note_callout_edits_deletes_and_hides_like_the_rest_of_the_model() {
+    let mut h = notes_block();
+    h.app.run("note.add", json!({"anchor": [20.0, 15.0, 10.0], "text": "Old text"})).unwrap();
+    h.settle();
+    let id = listed_notes(&mut h)[0].0;
+    let callout = json!({"handle": format!("note:{id}")});
+
+    // Double-click: the text is edited at the callout, Enter saves it, one undo step.
+    let undo = h.app.session.undo.len();
+    h.run(&json!([{"click": callout.clone()}, {"click": callout.clone(), "double": true}])).unwrap();
+    assert!(
+        h.app.dialog.as_ref().is_some_and(|d| matches!(&d.kind, crate::dialogs::Kind::Note(k) if k.note == Some(id))),
+        "a double-click edits the note"
+    );
+    h.run(&json!([{"key": "A", "cmd": true}, {"text": "New text"}, {"key": "Enter"}])).unwrap();
+    h.settle();
+    assert!(h.app.dialog.is_none());
+    let notes = listed_notes(&mut h);
+    assert_eq!((notes.len(), notes[0].2.as_str(), notes[0].1), (1, "New text", [20.0, 15.0, 10.0]), "the text changes, the anchor stays");
+    assert_eq!(h.app.session.undo.len(), undo + 1);
+
+    // A click selects the note on its own; Delete removes it; undo brings it back.
+    h.run(&json!([{"click": callout.clone()}])).unwrap();
+    assert_eq!(h.app.viewport.notes.selected, Some(id));
+    assert!(h.app.session.selection.is_empty(), "the face under the callout is not picked");
+    h.run(&json!([{"key": "Delete"}])).unwrap();
+    h.settle();
+    assert!(listed_notes(&mut h).is_empty(), "Delete removes the selected note");
+    h.app.run("edit.undo", json!({})).unwrap();
+    h.settle();
+    assert_eq!(listed_notes(&mut h).len(), 1, "undo restores it");
+
+    // The right-click menu: Edit Note, Hide and Delete.
+    let items: Vec<String> =
+        crate::context_menu::items(&h.app, &crate::context_menu::Target::Note { id }).into_iter().map(|i| i.id).filter(|i| i != "-").collect();
+    assert_eq!(items, ["ui.editNote", "ui.hideNote", "ui.deleteNote"]);
+    let hide = crate::context_menu::items(&h.app, &crate::context_menu::Target::Note { id }).remove(1);
+    crate::context_menu::run_item(&mut h.app, &hide, egui::Pos2::ZERO);
+    h.settle();
+    assert!(listed_notes(&mut h)[0].3, "Hide keeps the note, hidden");
+    assert!(h.at(&callout).is_err(), "a hidden note has no callout");
+}
+
+/// Add Note Here, in the view's right-click menu over the model, starts the tool with its point
+/// at the exact place right-clicked, so typing and Enter add the note there.
+#[test]
+fn add_note_here_anchors_at_the_right_clicked_point() {
+    let mut h = notes_block();
+    let [x, y] = h.at(&json!({"world": [10, 20, 10]})).unwrap();
+    h.run(&json!([{"move": [x, y]}, {"click": [x, y], "button": "right"}])).unwrap();
+    let items = crate::context_menu::items(&h.app, &crate::context_menu::Target::Viewport);
+    assert!(items.iter().any(|i| i.id == "ui.addNoteHere"), "Add Note Here over the model");
+    let picked = h.call("ui.menuPick", json!({"item": "ui.addNoteHere"}));
+    assert!(picked["ok"].as_bool().unwrap_or(false), "{picked}");
+    h.run(&json!([{"text": "Here"}, {"key": "Enter"}])).unwrap();
+    h.settle();
+    let notes = listed_notes(&mut h);
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    let at = notes[0].1;
+    assert!((at[2] - 10.0).abs() < 1e-6 && (at[0] - 10.0).abs() < 0.5 && (at[1] - 20.0).abs() < 0.5, "{at:?}");
+    assert_eq!(notes[0].2, "Here");
+}
+
 /// #8120: while isolating, with no Isolate slot on the navigation bar, a status pill names the
 /// Isolation and how much it hid; its close exits the isolation, and Escape never does.
 #[test]
@@ -3511,4 +3819,179 @@ fn a_status_on_a_swapped_app_before_its_first_frame_ages_on_the_harness_clock_fa
     h.app.set_status("Posted on a fresh app", false);
     h.frame();
     assert_eq!(h.app.status.as_ref().map(|s| s.0.as_str()), Some("Posted on a fresh app"));
+}
+
+/// Project to Surface keeps a curve picked from another sketch lit in the selection colour, as it
+/// does a curve of the open sketch, through the right-click that ends the picks (#15083).
+#[test]
+fn a_curve_picked_from_another_sketch_stays_lit() {
+    let mut h = Harness::new();
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    h.app.run("sketch.circle.center", json!({"center": [0, 0], "diameter": 40})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("solid.extrude", json!({"distance": 50})).unwrap();
+    // On XZ the sketch's y runs along world -Z: l0 runs x -8..8 at z 10, y 40.
+    let src = h.app.run("sketch.create", json!({"plane": "XZ", "offset": 40})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.line", json!({"points": [[-8, -10], [8, -10], [8, -30], [-8, -30]], "closed": true, "ids": ["l0", "l1", "l2", "l3"]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    h.call("ui.view", json!({"view": "iso"}));
+    h.step(&json!({"start": "sketch.project_to_surface"})).unwrap();
+    h.settle();
+    h.app.viewport.hover = None;
+    let proj = display_proj(&h.app);
+    let sel = Tokens::view().sel_edge;
+    let middle = proj.to_screen(cad_values::Vec3::new(0.0, 40.0, 10.0)).unwrap();
+    fn lit(shape: &Shape, sel: Color32, at: Pos2) -> bool {
+        let near =
+            |pts: &[Pos2]| pts.windows(2).any(|w| ((w[0].x + w[1].x) / 2.0 - at.x).abs() < 20.0 && ((w[0].y + w[1].y) / 2.0 - at.y).abs() < 20.0);
+        match shape {
+            Shape::LineSegment { points, stroke } => stroke.color == sel && stroke.width >= 3.0 && near(points),
+            Shape::Path(p) => matches!(p.stroke.color, egui::epaint::ColorMode::Solid(c) if c == sel) && p.stroke.width >= 3.0 && near(&p.points),
+            Shape::Vec(shapes) => shapes.iter().any(|s| lit(s, sel, at)),
+            _ => false,
+        }
+    }
+    let paint = |h: &Harness| {
+        let tool = h.app.tool.clone().unwrap();
+        draw(&h.ctx, |ui| crate::tools::preview(&h.app, &tool, ui.painter(), &proj))
+    };
+    assert!(!paint(&h).shapes.iter().any(|s| lit(&s.shape, sel, middle)), "nothing is picked yet");
+    h.app.tool.as_mut().unwrap().picks.push(json!({"sketch": src, "curve": "l0"}).to_string());
+    assert!(paint(&h).shapes.iter().any(|s| lit(&s.shape, sel, middle)), "the picked curve is lit");
+    h.app.tool.as_mut().unwrap().picks.push("|".into());
+    assert!(paint(&h).shapes.iter().any(|s| lit(&s.shape, sel, middle)), "and stays lit after the right-click");
+}
+
+#[test]
+fn notices_stack_status_above_safe_graphics_in_both_placements() {
+    for place in [ToastPlace::Corner, ToastPlace::Centre] {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.toast_place = place;
+        h.app.safe_graphics = true;
+        h.frames(3);
+        let alone = crate::scenario::rect_of("toast:safe_graphics").unwrap();
+        h.app.set_status("Opened", false);
+        h.frames(2);
+        let bottom = crate::scenario::rect_of("toast:safe_graphics").unwrap();
+        let top = crate::scenario::rect_of("toast").unwrap();
+        assert_eq!(alone, bottom);
+        assert!((bottom.top() - top.bottom() - Tokens::get().space_8).abs() < 0.01);
+        let alignment = match place {
+            ToastPlace::Corner => bottom.right() - top.right(),
+            ToastPlace::Centre => bottom.center().x - top.center().x,
+        };
+        assert!(alignment.abs() < 0.01);
+    }
+}
+
+#[test]
+fn viewport_overlay_describes_the_anchored_status_fixture_and_render_message() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.preferences.viewport_analysis_status = true;
+    h.app.run("inspect.zebra", json!({"stripes":14.5})).unwrap();
+    crate::viewport_status_fixture::control(&mut h.app, &json!({"preset":"row"})).unwrap();
+    h.app.viewport.gpu_preparing = true;
+    let reply = h.call("ui.describe", json!({"module":"viewport_overlay"}));
+    let module = &reply["result"]["modules"][0];
+    assert_eq!(module["role"], "viewport_overlay");
+    let children = module["root"]["kind"]["group"]["children"].as_array().unwrap();
+    let zebra = children.iter().find(|n| n["id"].as_str().unwrap().starts_with("viewport_overlay/status/")).unwrap();
+    assert_eq!(zebra["kind"]["status_item"]["value"]["msg"]["id"], "ui.viewport_status_stripes");
+    assert_eq!(zebra["hints"]["anchor"], json!({"viewport":"top_centre"}));
+    let statuses: Vec<_> = children.iter().filter(|n| n["id"].as_str().unwrap().starts_with("viewport_overlay/fixture/")).collect();
+    assert_eq!(statuses.len(), 2);
+    assert_eq!(statuses[0]["id"], "viewport_overlay/fixture/zebra");
+    assert_eq!(statuses[1]["kind"]["status_item"]["value"]["user"], "Z 20 mm");
+    assert!(statuses.iter().all(|n| n["hints"]["anchor"] == json!({"viewport":"top_centre"})));
+    let preparing = children.iter().find(|n| n["id"] == "viewport_overlay/preparing").unwrap();
+    assert_eq!(preparing["kind"]["text"]["text"]["msg"]["id"], "starting.view");
+    assert_eq!(preparing["hints"]["anchor"], json!({"viewport":"centre"}));
+}
+
+/// #29997 review: two windows share one egui context, and the agent's chip with its Stop button
+/// is kept per window. A chip drawn in a narrow window at the place where a wider window has a
+/// dimension's value takes no press of the wider window, and still takes those of its own.
+#[test]
+fn the_agent_chip_takes_presses_only_in_the_window_it_was_drawn_in() {
+    let ctx = egui::Context::default();
+    let (wide, narrow) = (egui::ViewportId::ROOT, egui::ViewportId::from_hash_of("narrow window"));
+    let chip = Rect::from_min_size(pos2(380.0, 20.0), vec2(120.0, 28.0));
+    remember_agent_chip(&ctx, narrow, chip);
+    let p = chip.center();
+    assert!(agent_chip_at(&ctx, narrow, p), "its own window's press is the chip's");
+    assert!(!agent_chip_at(&ctx, wide, p), "the other window's press stays the value's");
+    remember_agent_chip(&ctx, wide, Rect::from_min_size(pos2(900.0, 20.0), vec2(120.0, 28.0)));
+    assert!(agent_chip_at(&ctx, narrow, p), "a chip drawn in the other window leaves this one's");
+}
+
+/// #7961: an edge's highlight looked up the normals beside it with one pass over every vertex of
+/// the body's mesh per edge (a thread's edge of 296 pieces held a hover 7.6 s). With the mesh's
+/// lookup kept ([`edge_normals_of`]), every edge of a box costs no further pass, and each gets
+/// the normals the one-edge lookup finds, bit for bit.
+#[test]
+fn a_kept_lookup_lights_every_edge_of_a_mesh_from_one_pass() {
+    let mut s = solidcraft_engine_app::session();
+    s.execute("solid.box", &serde_json::json!({"length": 40, "width": 20, "height": 10})).unwrap();
+    let m = s.world_state().unwrap().bodies[0].mesh();
+    assert!(m.edges.len() >= 12, "a box's edges");
+    let fresh: Vec<_> = m.edges.iter().map(|e| edge_normal_lookup(&m, [e.as_slice()])(e)).collect();
+    MESH_PASSES.with(|c| c.set(0));
+    edge_normals_of(&m);
+    edge_normals_of(&m);
+    let kept: Vec<_> = m.edges.iter().map(|e| edge_normals(&m, e)).collect();
+    assert_eq!(MESH_PASSES.with(std::cell::Cell::get), 1, "one pass for every edge");
+    assert_eq!(kept, fresh, "the same normals as the one-edge lookup");
+}
+
+/// A tool's window at the right edge that ends above the corner leaves the toasts in the corner,
+/// under it, as without the window (#27918): the strip beside the window is the column's largest
+/// free part, but too narrow for a toast, which then moved left of the window.
+#[test]
+fn corner_toasts_stay_in_the_corner_under_a_window_that_ends_above_it() {
+    let t = Tokens::get();
+    let view = Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 886.0));
+    let axis = Rect::from_min_max(pos2(1600.0 - 8.0 - 110.0, 8.0), pos2(1592.0, 118.0));
+    let window = Rect::from_min_max(pos2(1330.0, 278.0), pos2(1592.0, 795.0));
+    let free = super::corner_band(view, &[axis, window]).unwrap_or(Rect::NOTHING);
+    assert!((free.right() - (view.right() - t.space_8)).abs() < 0.01, "{free:?}");
+    assert!((free.bottom() - (view.bottom() - t.space_8)).abs() < 0.01, "{free:?}");
+    assert!(free.width() >= TOAST_WIDTH - 0.5 && !free.intersects(window), "{free:?}");
+    // In the window: a toast opened with a tool's window lies where it lay without one.
+    use crate::ui_kit::NavigationEdge;
+    for edge in [NavigationEdge::Top, NavigationEdge::Bottom] {
+        for mode in [LayoutMode::Floating, LayoutMode::Docked] {
+            let mut h = Harness::new();
+            h.app.home.open = false;
+            h.call("ui.set", json!({"layout": mode}));
+            h.app.preferences.navigation_bar.edge = edge;
+            h.call("ui.resize", json!({"width":1600,"height":1000}));
+            h.app.run("solid.box", json!({"length":40,"width":30,"height":20})).unwrap();
+            let mut toasts = Vec::new();
+            for dialog in [false, true] {
+                if dialog {
+                    h.app.start("solid.fillet");
+                }
+                h.app.status = Some(("Viewport message".into(), h.app.status_now_ms(), false));
+                h.frames(3);
+                assert_eq!(h.app.dialog.is_some(), dialog);
+                toasts.push(crate::scenario::rect_of("toast").unwrap_or(Rect::NOTHING));
+            }
+            assert!(toasts[0].is_positive() && toasts[0] == toasts[1], "{edge:?} {mode:?}: {toasts:?}");
+            // A stack too tall for the room under the window is all shown, beside the window as
+            // before, never cut down to what fits under it.
+            let long = "A message long enough to wrap onto several lines of the toast, so that it needs more room than the corner under the window has left for it, which is only a line or two.";
+            h.app.status = Some((long.repeat(4), h.app.status_now_ms(), false));
+            h.frames(3);
+            let toast = crate::scenario::rect_of("toast").unwrap_or(Rect::NOTHING);
+            let window = crate::shell::covered_rects(&h.app)
+                .into_iter()
+                .find(|r| r.left() > 1000.0 && r.top() > 200.0 && r.bottom() < 900.0)
+                .unwrap_or(Rect::NOTHING);
+            assert!(window.is_positive(), "{edge:?} {mode:?}: the tool's window");
+            assert!(toast.is_positive() && !toast.intersects(window) && toast.right() <= window.left(), "{edge:?} {mode:?}: {toast:?} {window:?}");
+        }
+    }
 }
