@@ -3396,6 +3396,8 @@ fn design_images(part: &Session, shown: &str) -> LinkedImages {
                 image.plane = solidcraft_doc::PlaneRef::Custom { plane };
                 image.width = width;
                 image.angle = 0.0;
+                // the fitted width at the image's own aspect: no stretch of its own
+                image.height = None;
                 let height = image.height();
                 image.center = Vec2::new(image.width / 2.0, height / 2.0);
                 if stretched {

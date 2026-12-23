@@ -417,6 +417,49 @@ fn a_fixed_face_revolve_from_the_top_level_cuts_the_picked_faces_body() {
     assert!((body_volume(&s, "Base") - 2000.0).abs() < 1e-6);
 }
 
+/// A revolve's `direction` is `symmetric` or `positive`, in any case, or nothing (#33324). With
+/// the parameter check off, any other text or a number is refused by name and adds no feature.
+/// `symmetric` splits the angle; `positive`, `null` and no `direction` turn one way.
+#[test]
+fn a_revolve_refuses_a_direction_it_does_not_know() {
+    let mut s = Session { param_check: crate::schema::ParamCheck::Off, ..Default::default() };
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [10, 0], "p1": [20, 10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let base = json!({"axis": "y", "angle": "90 deg"});
+    for cmd in ["solid.revolve", "surface.revolve"] {
+        for (direction, shown) in [(json!("negative"), "`negative`"), (json!(1), "`1`")] {
+            let mut p = base.clone();
+            p["direction"] = direction;
+            let features = s.doc.features.len();
+            let refused = s.execute(cmd, &p).unwrap_err().to_string();
+            assert!(refused.contains(shown) && refused.contains("symmetric or positive"), "{cmd}: {refused}");
+            assert_eq!(s.doc.features.len(), features, "{cmd}");
+        }
+        for (direction, want) in [
+            (Some(json!("symmetric")), true),
+            (Some(json!("SYMMETRIC")), true),
+            (Some(json!("positive")), false),
+            (Some(json!("Positive")), false),
+            (Some(Value::Null), false),
+            (None, false),
+        ] {
+            let mut t = s.scratch();
+            t.param_check = crate::schema::ParamCheck::Off;
+            let mut p = base.clone();
+            if let Some(d) = direction {
+                p["direction"] = d;
+            }
+            let made = run(&mut t, cmd, p.clone());
+            let symmetric = match &t.doc.feature(made["feature"].as_u64().unwrap()).unwrap().kind {
+                solidcraft_doc::FeatureKind::Revolve { symmetric, .. } | solidcraft_doc::FeatureKind::SurfaceRevolve { symmetric, .. } => *symmetric,
+                other => panic!("{cmd} {p}: {other:?}"),
+            };
+            assert_eq!(symmetric, want, "{cmd} {p}");
+        }
+    }
+}
+
 /// #5679 for Loft (and Sweep, through the same join target): with the top level active, a loft
 /// from a circle on the turned part's top face to one 5 mm above joins the part, in one piece.
 #[test]
