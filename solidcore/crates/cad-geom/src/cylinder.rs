@@ -275,6 +275,32 @@ pub fn hull_round_axis(
     (b[1] - b[0] < std::f64::consts::PI && b.iter().all(|v| v.is_finite())).then_some(b)
 }
 
+/// Whether the plane through `point` with normal `normal` is made, where it cuts a cylinder's
+/// wall, of lines that run square through that wall: the plane is square to the axis (its normal
+/// runs along `axis`), or it holds the axis (its normal is square to `axis`, and `origin`, a
+/// point of the axis, lies within `near` of it). Directions are read within `angle` radians.
+/// False for a normal or an axis of no length, and for numbers that are not finite.
+#[must_use]
+pub fn plane_square_through_wall(
+    point: [f64; 3],
+    normal: [f64; 3],
+    origin: [f64; 3],
+    axis: [f64; 3],
+    angle: f64,
+    near: f64,
+) -> bool {
+    let (Some((_, n)), Some((_, a))) = (length_and_unit(normal), length_and_unit(axis)) else {
+        return false;
+    };
+    // The cosine and the sine of the angle between the normal and the axis.
+    let (along, off) = (
+        dot(n, a).abs(),
+        length_and_unit(cross(n, a)).map_or(0.0, |x| x.0),
+    );
+    let slack = angle.det_sin();
+    off <= slack || (along <= slack && dot(sub(origin, point), n).abs() <= near)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -307,6 +333,24 @@ mod tests {
         for x in [3.0, 4.0] {
             assert!(!band(Z, 3.0, 4.0).excludes_box([x, 0.0, 0.0], [x, 0.0, 0.0]));
         }
+    }
+
+    #[test]
+    fn a_plane_square_to_the_axis_or_holding_it_runs_square_through_the_wall() {
+        let square = |point, normal| {
+            plane_square_through_wall(point, normal, [1.0, 2.0, 3.0], Z, 1e-4, 1e-6)
+        };
+        // Square to the axis, wherever it lies, its normal either way and of any length.
+        assert!(square([9.0, 9.0, 9.0], [0.0, 0.0, -2.0]));
+        // Holding the axis: x = 1, and the plane x - y = -1 through (1, 2, z).
+        assert!(square([1.0, 0.0, 0.0], [1.0, 0.0, 0.0]));
+        assert!(square([0.0, 1.0, 0.0], [1.0, -1.0, 0.0]));
+        // Along the axis but 1 beside it, and leaning between the two.
+        assert!(!square([2.0, 2.0, 0.0], [1.0, 0.0, 0.0]));
+        assert!(!square([1.0, 2.0, 3.0], [1.0, 0.0, 1.0]));
+        // Nothing to read.
+        assert!(!square([0.0; 3], [0.0; 3]));
+        assert!(!square([f64::NAN; 3], [1.0, 0.0, 0.0]));
     }
 
     #[test]
