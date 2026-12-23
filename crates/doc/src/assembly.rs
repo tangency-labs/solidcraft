@@ -266,13 +266,19 @@ fn inverse3(a: &[[f64; 3]; 3]) -> Option<[[f64; 3]; 3]> {
 }
 
 const TURN_MESSAGE: &str =
-    "a box's `turn` must be a rotation: a 4 x 4 matrix of numbers with orthonormal axes, determinant +1, no scale, mirror, shear or translation";
+    "a feature's `turn` must be a rotation: a 4 x 4 matrix of numbers with orthonormal axes, determinant +1, no scale, mirror, shear or translation";
 
-/// Takes a box's `turn` where a feature enters the document: a rotation within the tolerance is
-/// replaced by the nearest exact one; anything else (a scale, a mirror, a shear, NaN, a
-/// translation) is refused in words that name `turn`.
+/// Takes the `turn` of a box, a wedge or a scale where a feature enters the document: a rotation
+/// within the tolerance is replaced by the nearest exact one; anything else (a scale, a mirror, a
+/// shear, NaN, a translation) is refused in words that name `turn`.
 pub fn normalise_box_turn(kind: &mut FeatureKind) -> Result<()> {
-    let (FeatureKind::Box { turn: Some(t), .. } | FeatureKind::Wedge { turn: Some(t), .. }) = kind else { return Ok(()) };
+    // A uniform scale has no directions to keep.
+    if let FeatureKind::Scale { factors: None, turn, .. } = kind {
+        *turn = None;
+    }
+    let (FeatureKind::Box { turn: Some(t), .. } | FeatureKind::Wedge { turn: Some(t), .. } | FeatureKind::Scale { turn: Some(t), .. }) = kind else {
+        return Ok(());
+    };
     if !is_turn(t) {
         return Err(DocError::Invalid(TURN_MESSAGE.into()));
     }
@@ -283,6 +289,32 @@ pub fn normalise_box_turn(kind: &mut FeatureKind) -> Result<()> {
 /// Refuses a box whose `turn` is not a rotation, without changing it (see [`normalise_box_turn`]).
 pub fn check_box_turn(kind: &FeatureKind) -> Result<()> {
     normalise_box_turn(&mut kind.clone())
+}
+
+/// The `turn` of a scale by `factors`, turned by `turn`, after its bodies move by `m`: its three
+/// directions turned with them. `None` when they are the component's own axes, and for the same
+/// factor on every axis, which has no directions. A direction scales the same both ways along it,
+/// so a half turn about an axis needs no `turn`, and a reflection is stored as the rotation with
+/// one direction reversed.
+fn moved_scale_turn(factors: Option<&[crate::Expr; 3]>, turn: Option<Mat>, m: &Mat) -> Option<Mat> {
+    let [x, y, z] = factors?;
+    if x.trim() == y.trim() && y.trim() == z.trim() {
+        return None;
+    }
+    if m[..3] == IDENTITY[..3] {
+        return turn;
+    }
+    let mut rotation = *m;
+    rotation[3] = IDENTITY[3];
+    let product = mat_mul(&rotation, &turn.unwrap_or(IDENTITY));
+    let mut turned = nearest_rotation(&product).unwrap_or(product);
+    if linear_determinant(&turned) < 0.0 {
+        for v in turned[0].iter_mut() {
+            *v = -*v;
+        }
+    }
+    let along_the_axes = turned.iter().enumerate().take(3).all(|(i, row)| row.iter().enumerate().all(|(j, v)| i == j || v.abs() < 1e-12));
+    (!along_the_axes).then_some(turned)
 }
 
 /// Capture a sketch's foreign construction plane in its author's frame. A new choice replaces
@@ -791,6 +823,23 @@ impl FeatureKind {
         }
     }
 
+    /// As [`Self::transform_geometry`], for a feature that moves by `m` while the bodies it works
+    /// on move by `bodies`. A Scale's saved point and its directions are in its bodies' frame,
+    /// whichever component the Scale itself is in, so they go where the bodies go.
+    pub fn transform_geometry_on_bodies(&mut self, m: &Mat, bodies: &Mat) {
+        let kept = match self {
+            FeatureKind::Scale { origin, turn, .. } => Some((origin.0, *turn)),
+            _ => None,
+        };
+        if !is_identity(m) {
+            self.transform_geometry(m);
+        }
+        if let (Some((point, saved)), FeatureKind::Scale { origin, factors, turn, .. }) = (kept, self) {
+            origin.0 = apply_point(bodies, point);
+            *turn = moved_scale_turn(factors.as_ref(), saved, bodies);
+        }
+    }
+
     /// Map the feature's world geometry (points, directions, explicit planes) by `m`.
     pub fn transform_geometry(&mut self, m: &Mat) {
         if matches!(self, FeatureKind::CapturePosition { .. }) {
@@ -900,6 +949,10 @@ impl FeatureKind {
                 flipped[0] = [-turned[0][0], -turned[0][1], -turned[0][2], 0.0];
                 *turn = if is_identity(&flipped) { None } else { Some(flipped) };
             }
+        }
+        // A scale by different factors turns its three directions with the frame.
+        if let FeatureKind::Scale { factors, turn, .. } = self {
+            *turn = moved_scale_turn(factors.as_ref(), *turn, m);
         }
         // A transform copied or transferred with its body carries its displacement as a
         // vector, not a position. Reflecting its rotation reverses the sense of its axis.

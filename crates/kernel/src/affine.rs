@@ -26,6 +26,12 @@ pub fn linear_determinant(matrix: &Matrix) -> f64 {
     cad_geom::affine::linear_determinant(matrix)
 }
 
+/// The scale by `factors` that keeps `fixed`, along X, Y and Z or, with `turn`, along the
+/// directions that rotation gives them.
+pub fn scaling(fixed: [f64; 3], factors: [f64; 3], turn: Option<&Matrix>) -> Matrix {
+    cad_geom::affine::scaling(fixed, factors, turn)
+}
+
 /// Unit direction with the input's sense.
 pub fn directed_unit(axis: [f64; 3]) -> Option<[f64; 3]> {
     cad_geom::affine::directed_unit(axis)

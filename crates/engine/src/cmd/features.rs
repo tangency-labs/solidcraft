@@ -10467,6 +10467,7 @@ fn scale(s: &mut Session, p: &Value) -> Result<Value> {
             about,
             factor,
             factors,
+            turn: None,
             keeps_thread_records: false,
         },
     )
