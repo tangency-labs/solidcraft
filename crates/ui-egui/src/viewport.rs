@@ -101,6 +101,7 @@ pub enum NavMode {
 pub(crate) struct ViewScenes {
     retired: bool,
     ss_view: (u64, f64),
+    ao_still_pace: AoStillPace,
     slot: SceneSlot,
     key: u64,
     key_base: u64,
@@ -174,6 +175,7 @@ impl ViewScenes {
     pub(crate) fn swap(&mut self, vp: &mut ViewportState) {
         self.retired = false;
         std::mem::swap(&mut self.ss_view, &mut vp.ss_view);
+        std::mem::swap(&mut self.ao_still_pace, &mut vp.ao_still_pace);
         std::mem::swap(&mut self.slot, &mut vp.slot);
         std::mem::swap(&mut self.key, &mut vp.key);
         std::mem::swap(&mut self.key_base, &mut vp.key_base);
@@ -672,7 +674,8 @@ pub struct ViewportState {
     pub(crate) ss_view: (u64, f64),
     /// How fast frames with ambient occlusion come while the view moves ([`shades_contacts`]).
     pub(crate) ao_pace: AoPace,
-    /// The same while the view holds still and the pointer moves over it.
+    /// The same while the view holds still and the pointer moves over it, for this view alone:
+    /// another view's highlight has another key.
     pub(crate) ao_still_pace: AoStillPace,
     /// The right-click menu, open at this screen position.
     pub context_menu: Option<Pos2>,
@@ -21110,6 +21113,37 @@ mod tests {
         second.swap(&mut app.viewport);
         assert_eq!(sample(&mut app, 1.32, 2.0), AO_SAMPLES);
     }
+
+    /// Two views of a design at different zooms, side by side: their highlights have different
+    /// keys, and that is no redraw. At rest no further frame is asked for.
+    #[test]
+    fn neighbouring_views_at_different_zooms_come_to_rest() {
+        let mut app = pole_revolve_app();
+        let ctx = egui::Context::default();
+        assert!(ao_radius(&app) > 0.0);
+        let rect = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0));
+        let zooms = [1.0, 2.5].map(|zoom| app.cam.distance * zoom);
+        let mut views = [ViewScenes::default(), ViewScenes::default()];
+        let mut keys = [0; 2];
+        let mut at_once = Vec::new();
+        for k in 0..60u8 {
+            let time = 1.0 + 0.016 * f64::from(k);
+            let mut out = ctx.run_ui(egui::RawInput { time: Some(time), ..Default::default() }, |ui| {
+                for ((view, zoom), lit) in views.iter_mut().zip(zooms).zip(&mut keys) {
+                    app.cam.distance = zoom;
+                    view.swap(&mut app.viewport);
+                    *lit = highlight_key_with_projection_and_scene(&app, 1, &[], || projection(&app, rect));
+                    assert!(shades_contacts(&mut app, ui.ctx(), false, (1, *lit), false, time));
+                    view.swap(&mut app.viewport);
+                }
+            });
+            at_once.push(out.viewport_output[&egui::ViewportId::ROOT].repaint_delay.is_zero());
+            out.textures_delta.clear();
+        }
+        assert_ne!(keys[0], keys[1], "the zoom is in the highlight's key");
+        assert!(at_once[20..].iter().all(|&on| !on), "still asking for frames at rest: {at_once:?}");
+    }
+
     /// Supersampling (#1288): the sample design drawn at 2× and filtered down shows the same
     /// model (the same pixels covered, give or take its outline) with smoothed edges: pixels part
     /// model, part background, which a single-sampled frame does not have. Skipped without a GPU

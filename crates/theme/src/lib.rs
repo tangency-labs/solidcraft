@@ -2033,8 +2033,6 @@ pub fn panel_motion_ease(progress: f32) -> f32 {
 mod tests {
     use super::*;
 
-    /// A surface's isoparms show on its faces less than its edges do, and stay visible against the
-    /// view's background (seen at the sheet's silhouette), on both bases.
     #[test]
     fn the_classic_view_has_the_dark_themes_earlier_colours_only() {
         use super::{ColorVision, Tokens, set_classic_view};
@@ -2052,6 +2050,8 @@ mod tests {
         assert_eq!(Tokens::themed(true, ColorVision::Off), dark);
     }
 
+    /// A surface's isoparms show on its faces less than its edges do, and stay visible against the
+    /// view's background (seen at the sheet's silhouette), on both bases.
     #[test]
     fn isoparms_are_lighter_than_edges_and_visible_on_the_background() {
         for t in [Tokens::light(), Tokens::dark()] {
