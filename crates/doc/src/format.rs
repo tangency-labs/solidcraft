@@ -3401,7 +3401,13 @@ mod tests {
         let at = || ["0".into(), "0".into(), "0".into()];
         let sketch = crate::FeatureKind::Sketch { plane: crate::PlaneRef::Origin { name: "XY".into() }, sketch: solidcraft_sketch::Sketch::new() };
         let sphere = crate::FeatureKind::Sphere { center: at(), radius: "5".into(), operation: crate::Operation::NewBody };
-        let torus = crate::FeatureKind::Torus { center: at(), major: "10".into(), minor: "2".into(), operation: crate::Operation::NewBody };
+        let torus = crate::FeatureKind::Torus {
+            center: at(),
+            axis: ["0".into(), "0".into(), "1".into()],
+            major: "10".into(),
+            minor: "2".into(),
+            operation: crate::Operation::NewBody,
+        };
         for kind in [sketch, sphere, torus, input_repair_box()] {
             kinds_doc.add_feature(kind, None).unwrap();
         }

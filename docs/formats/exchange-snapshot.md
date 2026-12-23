@@ -178,7 +178,7 @@ objects (`{"type": "cylinder", …}`), each with an `other` for kinds the reader
   their key dimensions: `extrude` (`operation`, `sketch` with its `frame` and profiles of
   `line`/`arc`/`circle`/`other` curves, `direction`, `distance`, `two_sided`, `targets`),
   `revolve` (`angle`), `sweep`, `loft`, `box` (`corner`, `size`), `cylinder` (`base`, `axis`,
-  `radius`, `height`), `sphere`, `torus`, `hole` (`position`, `direction`, `diameter`, `depth`),
+  `radius`, `height`), `sphere`, `torus` (`center`, `axis`), `hole` (`position`, `direction`, `diameter`, `depth`),
   `combine` (`target`, `tools`), `fillet` (`radius`), `chamfer` (`distance`), `shell`
   (`thickness`), `split`, `pattern` (copy `transforms`), `mirror` (`transform`); any other kind
   is `other`, named by `kind_name`. `inputs` lists every numeric input with its label and typed

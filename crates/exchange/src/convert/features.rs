@@ -210,7 +210,9 @@ pub(crate) fn features(doc: &Document, state: &ModelState, bodies: &[Body]) -> V
                 DocKind::Sphere { center, operation: op, .. } => {
                     FeatureKind::Sphere { operation: operation(*op), center: at(center), radius: length("Radius") }
                 }
-                DocKind::Torus { center, operation: op, .. } => FeatureKind::Torus { operation: operation(*op), center: at(center) },
+                DocKind::Torus { center, axis, operation: op, .. } => {
+                    FeatureKind::Torus { operation: operation(*op), center: at(center), axis: axis_of(axis) }
+                }
                 DocKind::Hole { position, direction: d, .. } => {
                     FeatureKind::Hole { position: point(**position), direction: axis_of(d), diameter: length("Diameter"), depth: length("Depth") }
                 }

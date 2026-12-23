@@ -24973,8 +24973,9 @@ fn feature_tools_with_constructor(
             let b = kernel::sphere(point(vals, center)?, val(vals, radius, Kind::Length)?)?;
             Ok(vec![crate::lineage::sphere_tool(b)])
         }
-        FeatureKind::Torus { center, major, minor, .. } => {
-            Ok(unnamed(vec![kernel::torus(point(vals, center)?, val(vals, major, Kind::Length)?, val(vals, minor, Kind::Length)?)?]))
+        FeatureKind::Torus { center, axis, major, minor, .. } => {
+            let (center, axis) = (point(vals, center)?, direction(vals, axis, "axis")?);
+            Ok(unnamed(vec![kernel::torus_along(center, axis, val(vals, major, Kind::Length)?, val(vals, minor, Kind::Length)?)?]))
         }
         FeatureKind::Wedge { corner, length, width, height, top_x_min, top_x_max, top_z_min, top_z_max, turn, .. } => {
             let b = wedge_body(vals, corner, [length, width, height], [top_x_min, top_x_max, top_z_min, top_z_max])?;
@@ -38245,8 +38246,9 @@ fn eval_feature_kind(
             let b = kernel::sphere(point(vals, center)?, val(vals, radius, Kind::Length)?)?;
             warn_empty_cut(st, f, *operation, "a body", warning, |st| apply_traced(doc, st, f, vec![crate::lineage::sphere_tool(b)], *operation, &[]))
         }
-        FeatureKind::Torus { center, major, minor, operation } => {
-            let b = kernel::torus(point(vals, center)?, val(vals, major, Kind::Length)?, val(vals, minor, Kind::Length)?)?;
+        FeatureKind::Torus { center, axis, major, minor, operation } => {
+            let (center, axis) = (point(vals, center)?, direction(vals, axis, "axis")?);
+            let b = kernel::torus_along(center, axis, val(vals, major, Kind::Length)?, val(vals, minor, Kind::Length)?)?;
             warn_empty_cut(st, f, *operation, "a body", warning, |st| apply_op(doc, st, f, vec![b], *operation, &[]))
         }
         FeatureKind::Wedge { corner, length, width, height, top_x_min, top_x_max, top_z_min, top_z_max, operation, turn } => {
@@ -43027,6 +43029,7 @@ mod cache_retention_tests {
         doc.add_feature(
             FeatureKind::Torus {
                 center: crate::point_expr(Vec3::ZERO),
+                axis: crate::dir_expr(Vec3::Z),
                 major: "12".into(),
                 minor: format!("{minor}").into(),
                 operation: Operation::NewBody,
@@ -43119,6 +43122,7 @@ mod cache_retention_tests {
         doc.add_feature(
             FeatureKind::Torus {
                 center: crate::point_expr(Vec3::new(40.0, 0.0, 0.0)),
+                axis: crate::dir_expr(Vec3::Z),
                 major: "12".into(),
                 minor: "1".into(),
                 operation: Operation::NewBody,

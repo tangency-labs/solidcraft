@@ -472,6 +472,14 @@ pub fn torus(_center: Vec3, _major: f64, _minor: f64) -> Result<Body> {
     refused("torus")
 }
 
+/// A ring torus about `axis` through `center`; needs `major > minor > 0`.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn torus_along(_center: Vec3, _axis: Vec3, _major: f64, _minor: f64) -> Result<Body> {
+    refused("torus")
+}
+
 /// Rotate one face's support about `axis` through `origin` by `angle` radians, then translate
 /// it. The neighbouring faces extend or trim to meet it.
 ///

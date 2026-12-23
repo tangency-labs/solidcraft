@@ -59,7 +59,7 @@ sphere
   moves: center[0], center[1], center[2]
   placement: sph.x, sph.y, sph.z
 torus
-  moves: center[0], center[1], center[2]
+  moves: axis[0], axis[1], axis[2], center[0], center[1], center[2]
   placement: tor.x, tor.y, tor.z
 cone
   moves: axis[0], axis[2], base[0], base[1], base[2]

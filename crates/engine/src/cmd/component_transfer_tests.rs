@@ -712,6 +712,67 @@ fn move_features_turns_a_moves_distance_into_a_turned_component() {
     assert_eq!(world_corners(&s), [[10.0, 0.0, 0.0]], "the cube is where it was in the world");
 }
 
+/// The world bounds of body `Ring`, in µm.
+fn ring_bounds(s: &Session) -> [i64; 6] {
+    world_bodies(s)["Ring"].2
+}
+
+/// Whether the torus feature `Ring1` is saved with an axis: along Z it is left out.
+fn saves_an_axis(s: &Session) -> bool {
+    let saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    let feature = saved["features"].as_array().unwrap().iter().find(|f| f["name"] == "Ring1").unwrap().clone();
+    feature.to_string().contains("\"axis\"")
+}
+
+/// A torus moved into a turned component keeps its place (#37841): its ring turned with the
+/// component. Radii 6 and 2 about Z at (10, 0, 0) span x 2 to 18, y -8 to 8 and z -2 to 2.
+/// Turned about Z the ring still goes round Z and nothing new is saved; turned about X or Y it
+/// saves the axis. Undo, redo, reopening, Edit Feature and the move back keep the ring there.
+#[test]
+fn move_features_keeps_a_torus_in_place_in_a_turned_component() {
+    let flat = [2_000, -8_000, -2_000, 18_000, 8_000, 2_000];
+    for (turn, tilts) in [([1, 0, 0], true), ([0, 1, 0], true), ([0, 0, 1], false)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.torus", json!({"major": 6, "minor": 2, "center": [10, 0, 0], "name": "Ring1", "body_name": "Ring"}));
+        assert_eq!((ring_bounds(&s), saves_an_axis(&s)), (flat, false), "{turn:?}: as made");
+        let dest = run(&mut s, "component.create", json!({"name": "Dest", "activate": false}));
+        let turned = json!({"occurrence": dest["occurrence"], "axis": turn, "angle": "90 deg", "capture": true, "move_grounded": true});
+        run(&mut s, "occurrence.move", turned);
+        assert_eq!(ring_bounds(&s), flat, "{turn:?}: the empty component turned");
+
+        run(&mut s, "component.move_features", json!({"features": ["Ring1"], "component": dest["component"]}));
+        assert_eq!((ring_bounds(&s), saves_an_axis(&s)), (flat, tilts), "{turn:?}: moved");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!((ring_bounds(&s), saves_an_axis(&s)), (flat, false), "{turn:?}: undone");
+        run(&mut s, "edit.redo", json!({}));
+        let mut reopened = Session { doc: solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap().into(), ..Session::default() };
+        reopened.refresh();
+        assert_eq!((ring_bounds(&reopened), saves_an_axis(&reopened)), (flat, tilts), "{turn:?}: reopened");
+
+        // Edit Feature gives the saved placement back with the sizes.
+        let saved = run(&mut s, "timeline.inspect", json!({"feature": "Ring1"}))["definition"].clone();
+        let mut params = json!({"major": 6, "minor": 2, "center": saved["center"], "body_name": "Ring"});
+        if tilts {
+            params["axis"] = saved["axis"].clone();
+        }
+        run(&mut s, "timeline.redefine", json!({"feature": "Ring1", "command": "solid.torus", "params": params}));
+        assert_eq!((ring_bounds(&s), saves_an_axis(&s)), (flat, tilts), "{turn:?}: edited");
+
+        run(&mut s, "component.move_features", json!({"features": ["Ring1"], "component": 0}));
+        assert_eq!(ring_bounds(&s), flat, "{turn:?}: moved back");
+    }
+}
+
+/// `solid.torus` takes the axis its ring goes round: about X, radii 6 and 2 at the origin span
+/// x -2 to 2, and y and z -8 to 8. A zero axis is refused.
+#[test]
+fn a_torus_goes_round_the_axis_it_is_given() {
+    let mut s = Session::default();
+    run(&mut s, "solid.torus", json!({"major": 6, "minor": 2, "axis": "X", "name": "Ring1", "body_name": "Ring"}));
+    assert_eq!((ring_bounds(&s), saves_an_axis(&s)), ([-2_000, -8_000, -8_000, 2_000, 8_000, 8_000], true));
+    assert!(s.execute("solid.torus", &json!({"major": 6, "minor": 2, "axis": [0, 0, 0]})).is_err());
+}
+
 /// Every body in the world, by name: its component, volume and exact world bounds (rounded to µm).
 fn world_bodies(s: &Session) -> std::collections::BTreeMap<String, (u64, i64, [i64; 6])> {
     let um = |v: f64| (v * 1000.0).round() as i64;

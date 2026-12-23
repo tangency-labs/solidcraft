@@ -200,7 +200,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("torus")
         .contract(&TORUS_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params(concat!("major, minor: expr (radii); center?: [x,y,z] (numbers in mm or length expressions; default: the origin); operation?: new|join|cut|intersect|new_component (new_component: the new body in a new component under the active one, which stays active; the feature belongs to that component), component_name?: string (with new_component: the component's name; default Component1, Component2…), new_component?: bool (true: as operation new_component; false, in timeline.redefine: take the feature out of the component it started), touching?, keep_removed?: bool (as solid.extrude's), targets?: [body]", feature_common_doc!(all_bodies_touched))),
+        .params(concat!("major, minor: expr (radii); center?: [x,y,z] (numbers in mm or length expressions; default: the origin); axis?: X|Y|Z or [x,y,z] (numbers or unitless expressions; what the ring goes round; default Z); operation?: new|join|cut|intersect|new_component (new_component: the new body in a new component under the active one, which stays active; the feature belongs to that component), component_name?: string (with new_component: the component's name; default Component1, Component2…), new_component?: bool (true: as operation new_component; false, in timeline.redefine: take the feature out of the component it started), touching?, keep_removed?: bool (as solid.extrude's), targets?: [body]", feature_common_doc!(all_bodies_touched))),
     CommandSpec::new("solid.wedge", "Wedge", crate::checked!("solid.wedge", prim_wedge)).begins_edit()
         .at("SOLID", "CREATE")
         .icon("wedge")
@@ -3503,7 +3503,8 @@ fn prim_torus_body(s: &mut Session, p: &Value) -> Result<Value> {
     check_expr(s, &major, Kind::Length, cmd, "major")?;
     check_expr(s, &minor, Kind::Length, cmd, "minor")?;
     let center = point_param(s, p, "center", cmd)?.unwrap_or_else(|| point_expr(Vec3::ZERO));
-    add_feature(s, p, FeatureKind::Torus { center, major, minor, operation: operation(p, cmd)? })
+    let (axis, _) = axis_expr_param(s, p, cmd)?;
+    add_feature(s, p, FeatureKind::Torus { center, axis, major, minor, operation: operation(p, cmd)? })
 }
 
 /// A wedge (#23228): a box from its corner whose face at y = `width` spans the given x and z

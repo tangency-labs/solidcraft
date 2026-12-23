@@ -535,6 +535,7 @@ impl Builder {
             }
             Some("torus") if near(z, Vec3::Z) && latitudes(-PI, PI) && whole(solid.get("longitude"), TAU) => FeatureKind::Torus {
                 center: corner,
+                axis: solidcraft_doc::dir_expr(Vec3::Z),
                 major: mm(radius(solid.get("radii").and_then(|r| r.get(0)))?),
                 minor: mm(radius(solid.get("radii").and_then(|r| r.get(1)))?),
                 operation: op,

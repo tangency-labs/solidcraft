@@ -615,7 +615,7 @@ pub struct WedgeParams {
     pub common: FeatureCommon,
 }
 
-/// Add a torus primitive, around the Z axis.
+/// Add a torus primitive, around `axis`.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct TorusParams {
@@ -627,6 +627,11 @@ pub struct TorusParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "PointExpr3")]
     pub center: Option<PointExpr3>,
+    /// What the ring goes round: X, Y, Z or `[x, y, z]`, each a number or an expression with no
+    /// unit, as a cylinder's `axis`. Default: Z.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "AxisDirExpr")]
+    pub axis: Option<AxisDirExpr>,
     /// How the torus combines with existing bodies. Default: new.
     #[serde(default)]
     pub operation: Option<OperationParam>,

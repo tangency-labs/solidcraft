@@ -121,7 +121,7 @@ pub(super) fn local_geometry(f: &Feature, components: &HashMap<u64, u64>) -> boo
         FeatureKind::Box { corner: _, length: _, width: _, height: _, operation: Operation::NewBody, centred: _, turn: _ }
         | FeatureKind::Cylinder { base: _, axis: _, radius: _, height: _, operation: Operation::NewBody, references: _ }
         | FeatureKind::Sphere { center: _, radius: _, operation: Operation::NewBody }
-        | FeatureKind::Torus { center: _, major: _, minor: _, operation: Operation::NewBody }
+        | FeatureKind::Torus { center: _, axis: _, major: _, minor: _, operation: Operation::NewBody }
         | FeatureKind::Wedge {
             corner: _,
             length: _,
@@ -605,7 +605,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
         }
         FeatureKind::Box { corner: _, length: _, width: _, height: _, operation, centred: _, turn: _ }
         | FeatureKind::Sphere { center: _, radius: _, operation }
-        | FeatureKind::Torus { center: _, major: _, minor: _, operation }
+        | FeatureKind::Torus { center: _, axis: _, major: _, minor: _, operation }
         | FeatureKind::Wedge {
             corner: _,
             length: _,

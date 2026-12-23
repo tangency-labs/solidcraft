@@ -3,7 +3,8 @@
 //! the router asks a registered kernel first ([`crate::held_kernel`]) and has the adapter adopt
 //! what it made (`solidcraft_kernel_solidcore::adopt`), else runs the kernel [`which`] names.
 //!
-//! The primitives: [`box_solid`], [`cylinder`], [`sphere`], [`torus`], [`wedge`]. Extrusions:
+//! The primitives: [`box_solid`], [`cylinder`], [`sphere`], [`torus`] (and [`torus_along`]),
+//! [`wedge`]. Extrusions:
 //! [`extrude`], [`extrude_whole_sides`], [`extrude_planar_regions`], [`extrude_tapered`],
 //! [`extrude_tapered_between`]. Revolutions: [`revolve`], [`revolve_whole`],
 //! [`revolve_joining_arcs`], [`revolve_whole_sides`]. The [`boolean`]. Fillets and chamfers:
@@ -17,13 +18,14 @@
 //! [`sweep_helix`], [`sweep_helix_radial`], [`swept_volume`], [`loft`], [`loft_with_rails`],
 //! [`loft_regions`], [`loft_to_point`], [`loft_to_point_tangent`], [`loft_to_point_with_rails`].
 
+use cad_geom::prelude::*;
 use solidcraft_kernel_api::record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_kernel_api::{
     Axis2, BoolOp, ChamferSide, DraftCorner, EndChamfer, ExtrudeSides, FilletTurn, HeldBody, HeldKernel, Helix, Modelling, OpKind, Primitive,
     RailFit, RevolveSides, Taper, ThickWall, TrimKeep,
 };
 
-use crate::{Body, FaceSetRefusal, FaceSetTool, PathSeg, PointPath, Result, SplitTool, SweepOptions, Which, which};
+use crate::{Body, FaceSetRefusal, FaceSetTool, KernelError, PathSeg, PointPath, Result, SplitTool, SweepOptions, Which, which};
 use solidcraft_kernel_solidcore::adopt;
 use solidcraft_kernel_solidcore::backend::Solidcore;
 
@@ -57,6 +59,21 @@ pub fn sphere(center: Vec3, radius: f64) -> Result<Body> {
 /// The kernel's refusal (radii out of that order).
 pub fn torus(center: Vec3, major: f64, minor: f64) -> Result<Body> {
     primitive(&Primitive::Torus { center, major, minor })
+}
+
+/// A ring torus about `axis` through `center`, as [`torus`]. Along Z, either way, it is that
+/// torus itself (a ring is the same from both sides); else the ring made about Z is stood on
+/// `axis`.
+///
+/// # Errors
+/// As [`torus`]'s, and a zero axis.
+pub fn torus_along(center: Vec3, axis: Vec3, major: f64, minor: f64) -> Result<Body> {
+    let frame = Plane::from_normal(center, axis).ok_or_else(|| KernelError::Invalid("torus axis".into()))?;
+    let n = frame.normal();
+    if n.x.abs() <= 1e-12 && n.y.abs() <= 1e-12 {
+        return torus(center, major, minor);
+    }
+    solidcraft_kernel_solidcore::stand_torus(&torus(Vec3::ZERO, major, minor)?, &frame)
 }
 
 /// The wedge of the axis-aligned box `size` from `corner`. Its face at y = `size.y` spans x in
