@@ -15922,9 +15922,9 @@ fn a_mitred_edge_flange_overhang_saved_by_0_69_0_says_it_came_out_differently() 
 }
 
 /// A Combine that keeps only the sliver of a plate lying past the end of an edge flange's bend, a
-/// tear relief beside it, keeps that sliver. All of it lies within the bend's band, so nothing of
-/// the plate is left outside the band, and taking the sliver for an overhang the bend would sever
-/// (#34871) took the last of the plate: "a solid needs 4…200000 faces".
+/// tear relief beside it, keeps that sliver (#37295). Nothing of the plate is left beyond the
+/// bend's band, and trimming the sliver as an overhang the bend would sever (#34871) took the last
+/// of the plate: "a solid needs 4…200000 faces".
 ///
 /// The plate is 500 x 78 x 2 with its top at z = 0, and the flange leaves 50 mm at each end of its
 /// edge y = -39. Each volume is the tool's outline clipped to the plate, by its corners, times how

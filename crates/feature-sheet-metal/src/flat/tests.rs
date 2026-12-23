@@ -65,6 +65,7 @@ fn bend(angle: f64, datum: Datum, span: (f64, f64)) -> Bend {
         tails: (Tail::Keep, Tail::Trim),
         relief: (Relief::None, Relief::None),
         k_factor: None,
+        keeps_overhang: [[false; 2]; 2],
     }
 }
 
@@ -1792,6 +1793,7 @@ fn slanted_overhang_unsupported_outside_band_is_trimmed_without_relief_slot() {
             tails: (Tail::Keep, Tail::Keep),
             relief: (Relief::Outline, Relief::Slot { width: 2.5, depth: 1.25 }),
             k_factor: None,
+            keeps_overhang: [[false; 2]; 2],
         };
         let sheet = Sheet {
             thickness: 2.5,
