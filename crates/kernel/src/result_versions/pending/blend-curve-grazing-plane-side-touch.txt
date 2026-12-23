@@ -1,0 +1,1 @@
+blend: a fillet or chamfer whose sheet meets a bounded planar face (its own face intersections and the boolean that inserts it): a sphere, cylinder or other analytic section that touches a side of a bounded plane from outside keeps its touch point instead of dropping it (#33610)
