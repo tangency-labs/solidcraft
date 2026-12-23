@@ -191,7 +191,10 @@ fn case(name: &str) -> Case {
                     vec![[10.0 - d, 5.0 + d, 20.0], [10.0 + d, 5.0 - d, 20.0], [5.0, 0.0, 20.0], [15.0, 0.0, 20.0]],
                     3.0,
                 ),
-                Expect::Fails(Error::FaceClosesToPoint { at: Some([10.0, 0.0, 20.0]) }),
+                // the hole's wall touches the face y = 0 along the line x = 10: the top narrows
+                // between them, widest beside the chamfer at the front edge's far end (20, 0, 20),
+                // sqrt(10^2 + 5^2) - 5 from the rim
+                Expect::Fails(Error::FaceClosesToPoint { at: Some([10.0, 0.0, 20.0]), walls_gap: Some(nine_places(125f64.sqrt() - 5.0)) }),
             )
         }
         // √3 from all three edges at the corner (0, 0, 10).
@@ -255,11 +258,18 @@ fn timed<T: Send + 'static>(name: &str, f: impl FnOnce() -> T + Send + 'static) 
 
 type Got = std::result::Result<Measured, Error>;
 
+/// `x` rounded to nine decimal places.
+fn nine_places(x: f64) -> f64 {
+    (x * 1e9).round() / 1e9
+}
+
 /// `e` without the size solidcore names for a blend too large ([`Error::TooLarge`]): the C++
 /// kernel's [`Error::NoRoom`], which the capi here does not size.
 fn without_size(e: Error) -> Error {
     match e {
         Error::TooLarge { .. } => Error::NoRoom,
+        // the width is a closest-point solve's: compared to nine places
+        Error::FaceClosesToPoint { at, walls_gap } => Error::FaceClosesToPoint { at, walls_gap: walls_gap.map(nine_places) },
         Error::CornerUnsupported { .. } => Error::CornerUnsupported { why: None, at: None },
         e => e,
     }
