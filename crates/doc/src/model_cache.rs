@@ -2036,6 +2036,11 @@ impl Model {
     /// rebuild's to find out, not the fingerprint's. Refused unless the features are the same
     /// ones, in the same order, and every record is well formed.
     pub fn adopt_from_another_build(doc: &Document, saved: &SavedModel) -> Result<Model> {
+        // A perforation field with no start for its rows is given the one they have
+        // ([`Document::with_perforation_starts`]), read off this build's sheet: the other build's has no rows.
+        if doc.features.iter().any(|f| matches!(f.kind, FeatureKind::SheetPerforate { start: None, .. })) {
+            return Err(bad("saved model: a perforation's rows need reevaluation"));
+        }
         Self::adopt_inner(doc, saved, false, false)
     }
 
