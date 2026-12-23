@@ -449,6 +449,13 @@ pub(crate) fn clear_picks(app: &mut SolveApp) -> bool {
     dimension::clear_picks(app) || balloon::clear_picks(app) || centre_line::clear_picks(app)
 }
 
+/// Whether a command works on a drawing's sheet: the drawing's own commands, and the design
+/// windows its ribbon also opens (Bill of Materials, Flat Pattern, Design Properties). The command
+/// search offers these on a sheet, and their shortcut keys run there.
+pub(crate) fn runs_on_sheet(id: &str) -> bool {
+    id.starts_with("drawing.") || matches!(id, "assembly.bom" | "sheet.flat_pattern" | "document.metadata")
+}
+
 /// The Drawing tool that does on a sheet what the sketch tool `command` does in a sketch, if
 /// there is one: it starts from that tool's key, so the key learnt in a sketch works here.
 pub(crate) fn counterpart(command: &'static str) -> Option<&'static str> {
@@ -509,21 +516,12 @@ fn run_for_the_sheet(app: &mut SolveApp, id: &str) {
         return;
     };
     let reply = match id {
+        "drawing.check.planned" => return crate::drawing_check_job::start(app),
         "drawing.update.planned" => app.run("drawing.update", serde_json::json!({})),
-        "drawing.check.planned" => app.run("drawing.check", serde_json::json!({})),
         _ => app.run("drawing.table.add", serde_json::json!({"sheet": encode(sheet), "kind": "revision"})),
     };
-    match reply {
-        Err(why) => app.set_status(why, true),
-        Ok(answer) if id == "drawing.check.planned" => {
-            let found = answer["findings"].as_array().map_or(0, Vec::len);
-            let text = match found {
-                0 => app.tr("ui.drawing_ribbon.check_clean").to_string(),
-                n => app.tr("ui.drawing_ribbon.check_found").replace("{count}", &n.to_string()),
-            };
-            app.set_status(text, false);
-        }
-        Ok(_) => {}
+    if let Err(why) = reply {
+        app.set_status(why, true);
     }
 }
 
@@ -683,10 +681,12 @@ pub fn start_from(app: &mut SolveApp, id: &str, opener: Option<Rect>) -> bool {
         }
         return true;
     }
-    // Revision Table puts the drawing's revision table on the sheet shown.
+    // Revision Table puts the drawing's revision table on the sheet shown, and a drawing with no
+    // revision yet gets its first: First Issue, dated today, Drawn the name last given.
     if id == "drawing.revision_table" && active(app) && app.session.open_drawing.is_some() {
         let sheet = active_sheet(app).map(solidcraft_engine::doc::ids::encode);
-        if let Err(error) = app.run(id, serde_json::json!({"sheet": sheet})) {
+        let first = crate::revision_dialog::first_row(app);
+        if let Err(error) = app.run(id, serde_json::json!({"sheet": sheet, "first": first})) {
             app.set_status(error, true);
         }
         return true;
@@ -939,7 +939,8 @@ pub(crate) fn title_cell_at(
 ) -> Option<&solidcraft_engine::geom::title_block::Cell> {
     use solidcraft_engine::geom::title_block::CellKind;
     let record = drawing.sheets.iter().find(|record| record.id == sheet)?;
-    let placed = record.title_block_layout().ok()??;
+    // The block where it is drawn: on an explicit-ASME sheet the zones move it (#26830).
+    let placed = drawing.sheet_title_block_layout(record).ok()??;
     let block = record.title_block.as_ref()?;
     let (cell, _) = block.cells.iter().zip(&placed.cells).find(|(_, placed)| placed.rect.contains(point))?;
     matches!(cell.kind, CellKind::Text(_)).then_some(cell)
@@ -1414,9 +1415,9 @@ fn paint_sheet_thumbnail(
     painter.rect_filled(page, t.radius_sm, t.paper_white);
     let at = |mm: Vec2| pos2(page.left() + (mm.x * scale) as f32, page.bottom() - (mm.y * scale) as f32);
     let stroke = Stroke::new(t.space_2 * 0.5, t.paper_ink);
-    if let Some(border) = &sheet.border
-        && let Ok(layout) = border.layout(&sheet.sheet)
-    {
+    let resolved = drawing.resolved_sheet(sheet).ok();
+    let sheet = resolved.as_deref().unwrap_or(sheet);
+    if let Ok(Some(layout)) = sheet.border_layout() {
         painter.rect_stroke(Rect::from_two_pos(at(layout.drawing_border.min), at(layout.drawing_border.max)), 0.0, stroke, egui::StrokeKind::Inside);
     }
     if let Ok(Some(block)) = sheet.title_block_outline() {
@@ -1925,6 +1926,39 @@ fn panel_fields(app: &mut SolveApp, ui: &mut egui::Ui) {
 mod tests {
     use super::*;
     use crate::scenario::Harness;
+
+    /// A key bound to a command the sheet has runs it on the sheet, as in the model: Design
+    /// Properties on a plain key, the Bill of Materials on a Ctrl chord. A model command's key
+    /// still runs nothing there, so it can't change the design behind the drawing.
+    #[test]
+    fn a_key_bound_to_a_sheet_command_runs_it_on_the_sheet() {
+        use serde_json::json;
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length":40,"width":20,"height":3})).unwrap();
+        enter(&mut h.app, true).unwrap();
+        h.frames(4);
+        h.app.run("drawing.create", json!({})).unwrap();
+        h.frames(4);
+        crate::keymap::bind(&mut h.app, "document.metadata", "F9", false).unwrap();
+        crate::keymap::bind(&mut h.app, "assembly.bom", "Ctrl+Shift+K", false).unwrap();
+        crate::keymap::bind(&mut h.app, "solid.extrude", "F8", false).unwrap();
+        assert!(active(&h.app) && h.app.session.open_drawing.is_some(), "on the sheet");
+
+        h.step(&json!({"key": "F8"})).unwrap();
+        h.frames(3);
+        assert!(h.app.tool.is_none() && h.app.dialog.is_none(), "a model command's key runs nothing on the sheet");
+
+        h.step(&json!({"key": "F9"})).unwrap();
+        h.frames(3);
+        assert!(h.app.design_properties.is_some(), "Design Properties opens from its key on the sheet");
+        h.app.design_properties = None;
+        h.frames(3);
+
+        h.step(&json!({"key": "K", "cmd": true, "shift": true})).unwrap();
+        h.frames(3);
+        assert!(h.app.bom.is_some(), "the Bill of Materials opens from its chord on the sheet");
+    }
 
     #[test]
     fn inline_sheet_object_editors_finish_the_previous_sketch_at_entry() {
@@ -3896,12 +3930,26 @@ mod tests {
 
         h.app.ui.tab = "DRAWING PARTS".into();
         h.frames(2);
+        h.app.preferences.revision_drawn_last = "R. Brown".into();
         crate::test_support::click(&mut h, "button:drawing.revision_table");
         assert_eq!(tables(&h), 1, "a revision table on the open sheet");
         let sheet = drawing(&h).sheets[0].id;
         assert!(drawing(&h).tables.iter().all(|t| t.sheet == sheet));
+        // Its first row comes with it: revision 1, First Issue, dated today, Drawn the last name given.
+        let rows = |h: &Harness| drawing(h).revisions.rows().to_vec();
+        let first = rows(&h);
+        let texts: Vec<_> =
+            ["revision", "description", "designer", "date"].iter().map(|k| first[0].field(k).unwrap_or_default().to_string()).collect();
+        assert_eq!(first.len(), 1);
+        assert_eq!(texts, ["1", crate::tr!(h.app, "revision.first_issue"), "R. Brown", &crate::revision_dialog::today_text()]);
         h.app.run("edit.undo", json!({})).unwrap();
-        assert_eq!(tables(&h), 0, "in one undo step");
+        assert_eq!((tables(&h), rows(&h).len()), (0, 0), "in one undo step");
+        // A drawing that has its revisions keeps them as they are.
+        h.app.run("drawing.revision.add", json!({"set": {"description": "Made earlier"}})).unwrap();
+        crate::test_support::click(&mut h, "button:drawing.revision_table");
+        assert_eq!(rows(&h).iter().map(|r| r.field("description").unwrap_or_default().to_string()).collect::<Vec<_>>(), ["Made earlier"]);
+        h.app.run("edit.undo", json!({})).unwrap();
+        h.app.run("edit.undo", json!({})).unwrap();
 
         h.app.ui.tab = "DRAWING REVIEW".into();
         h.frames(2);
@@ -3925,6 +3973,122 @@ mod tests {
         for id in buttons {
             assert!(h.app.run(id, json!({})).is_err(), "{id}");
         }
+    }
+
+    /// The Check Drawing button checks beside the window (#33686): the click answers nothing yet
+    /// and the check is an operations row, its answer said once it is in. A drawing changed
+    /// meanwhile is checked again; closing it, or the row's X, drops the check.
+    #[test]
+    fn check_drawing_runs_beside_the_window() {
+        use serde_json::json;
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length":40,"width":20,"height":3})).unwrap();
+        crate::workspace::enter(&mut h.app, "drawing").unwrap();
+        h.app.run("drawing.create", json!({})).unwrap();
+        let view = json!({"sheet":"Sheet 1","scale":"1:1","position_mm":[150,150]});
+        h.app.run("drawing.view.base", view.clone()).unwrap();
+        h.frames(3);
+        h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+        let label = crate::agent_label::name("drawing.check");
+        let running = |h: &Harness| crate::operations::current(&h.app).into_iter().filter(|r| r.label == label).collect::<Vec<_>>();
+        let settle = |h: &mut Harness| {
+            for _ in 0..10_000 {
+                h.frames(1);
+                if running(h).is_empty() {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            panic!("the check never finished");
+        };
+        let said = |h: &Harness| h.app.status.as_ref().map(|(text, _, _)| text.clone());
+        // What a check of the drawing as it is now says.
+        let expected = |h: &mut Harness| {
+            let found = h.app.run("drawing.check", json!({})).unwrap()["findings"].as_array().map_or(0, Vec::len);
+            assert!(found > 0, "the title block has empty fields");
+            tr!(h.app, "ui.drawing_ribbon.check_found", count = &found.to_string())
+        };
+        let click = |h: &mut Harness| {
+            h.app.status = None;
+            assert!(start(&mut h.app, "drawing.check.planned"));
+        };
+
+        click(&mut h);
+        assert_eq!(said(&h), None, "nothing is checked on the window's thread");
+        let row = running(&h);
+        assert!(row.len() == 1 && row[0].cancellable(), "{row:?}");
+        assert!(start(&mut h.app, "drawing.check.planned"));
+        assert_eq!(running(&h)[0].key, row[0].key, "asked again of the same drawing: the one running is kept");
+        settle(&mut h);
+        let first = expected(&mut h);
+        assert_eq!(said(&h), Some(first.clone()));
+
+        // A view added while it checks: the answer is of the drawing with that view.
+        click(&mut h);
+        h.app.run("drawing.view.base", view).unwrap();
+        settle(&mut h);
+        let second = expected(&mut h);
+        assert_ne!(first, second, "the views overlap");
+        assert_eq!(said(&h).as_ref(), Some(&second));
+
+        // The row's X drops it.
+        click(&mut h);
+        let key = running(&h)[0].key.clone();
+        h.call("ui.operations", json!({"cancel": key}));
+        settle(&mut h);
+        assert_ne!(said(&h).as_ref(), Some(&second), "a cancelled check gives no answer");
+
+        // So does leaving the drawing.
+        click(&mut h);
+        h.app.run("drawing.close", json!({})).unwrap();
+        settle(&mut h);
+        assert_eq!(said(&h), None, "nor does one whose drawing closed");
+    }
+
+    /// On the sheet page a check is a row drawn in the view, whose X drops it. A dropped check's
+    /// worker runs on, so the next one is queued, its row shown, until that worker answers.
+    #[test]
+    fn a_drawing_check_has_its_row_on_the_sheet_and_waits_for_a_dropped_one() {
+        use serde_json::json;
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length":40,"width":20,"height":3})).unwrap();
+        crate::workspace::enter(&mut h.app, "drawing").unwrap();
+        h.app.run("drawing.create", json!({})).unwrap();
+        h.app.run("drawing.view.base", json!({"sheet":"Sheet 1","scale":"1:1","position_mm":[150,150]})).unwrap();
+        h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+        h.frames(3);
+        let row = |h: &Harness| {
+            let label = crate::agent_label::name("drawing.check");
+            crate::operations::current(&h.app).into_iter().find(|r| r.label == label)
+        };
+        let drawn = |key: &str| crate::scenario::rect_of(&format!("operations:row:{key}")).is_some();
+
+        let worker = crate::drawing_check_job::held(&mut h.app);
+        h.frames(2);
+        let first = row(&h).unwrap().key;
+        assert!(drawn(&first), "the row is drawn on the sheet");
+        crate::test_support::click(&mut h, &format!("operations:cancel:{first}"));
+        assert!(row(&h).is_none(), "its X drops it");
+
+        h.app.status = None;
+        assert!(start(&mut h.app, "drawing.check.planned"));
+        h.frames(3);
+        let waiting = row(&h).unwrap();
+        assert!(waiting.queued && drawn(&waiting.key), "queued behind the dropped worker: {waiting:?}");
+        assert!(h.app.status.is_none(), "nothing is checked meanwhile");
+
+        drop(worker);
+        for _ in 0..10_000 {
+            h.frames(1);
+            if row(&h).is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let said = h.app.status.as_ref().map(|(text, _, _)| text.clone()).unwrap_or_default();
+        assert!(said.starts_with("Check Drawing found"), "{said}");
     }
 
     fn app_width(h: &Harness) -> f32 {

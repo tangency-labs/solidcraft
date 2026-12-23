@@ -51,6 +51,11 @@ pub(super) fn named(r: &Row) -> bool {
     r.unnamed.is_none() && (r.source == "user" || !auto_name(&r.name))
 }
 
+/// Naming a driving dimension keeps it in its sketch as well as in Named.
+pub(super) fn in_dimensions(r: &Row) -> bool {
+    r.source == "sketch" || !named(r)
+}
+
 /// A user parameter nothing reads: the "Used by" column shows 0 for it (#34311).
 pub(super) fn unused(r: &Row) -> bool {
     r.source == "user" && r.unnamed.is_none() && !r.read_only && r.readers.is_empty()
@@ -214,11 +219,12 @@ pub(super) fn toolbar(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialo
     }
     let filter = d.filter.to_ascii_lowercase();
     let counts = all.iter().filter(|r| d.lists(r, &filter)).fold([0usize; 2], |mut counts, r| {
-        counts[usize::from(!named(r))] += 1;
+        counts[0] += usize::from(named(r));
+        counts[1] += usize::from(in_dimensions(r));
         counts
     });
     let mut selected = usize::from(d.redesign.view == View::Dimensions);
-    let changed = header(app, ui, d, all, &counts, &mut selected);
+    let changed = pinned(ui, |ui| header(app, ui, d, all, &counts, &mut selected));
     if changed && finish_view_edit(app, ui.ctx(), d, all) {
         d.redesign.view = if selected == 0 { View::Named } else { View::Dimensions };
         d.reset_scroll = true;
@@ -255,6 +261,40 @@ pub(super) fn toolbar(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialo
             });
         }
     }
+}
+
+/// Draws the dialog's bar where it belongs, or at the top of the body once that has scrolled past
+/// it, and clips what follows to below the bar (#28574). A body too short for the bar and two rows
+/// scrolls the bar away instead, so the rows can still be reached.
+fn pinned<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let view = ui.clip_rect();
+    let natural = ui.cursor().min;
+    let width = ui.available_width();
+    let (last, _) = ui.data(|d| d.get_temp::<(f32, f32)>(bar_id())).unwrap_or_default();
+    let pin = view.height() >= last + 2.0 * ui.spacing().interact_size.y;
+    let at = egui::pos2(natural.x, if pin { natural.y.max(view.top()) } else { natural.y });
+    let space = egui::Rect::from_min_size(at, egui::vec2(width, ui.available_height()));
+    let mut bar = ui.new_child(egui::UiBuilder::new().max_rect(space));
+    let result = add(&mut bar);
+    let height = bar.min_rect().height();
+    ui.allocate_space(egui::vec2(width, height));
+    ui.data_mut(|d| d.insert_temp(bar_id(), (height, if pin { height } else { 0.0 })));
+    if at.y > natural.y {
+        let mut below = view;
+        below.min.y = (at.y + height).min(view.max.y);
+        ui.set_clip_rect(below);
+    }
+    result
+}
+
+/// Holds the bar's height, and how much of the top of the body it covers.
+fn bar_id() -> egui::Id {
+    egui::Id::unique("params_pinned_bar")
+}
+
+/// How much of the top of the body the pinned bar covers.
+pub(super) fn bar_cover(ui: &egui::Ui) -> f32 {
+    ui.data(|d| d.get_temp::<(f32, f32)>(bar_id())).unwrap_or_default().1
 }
 
 fn header(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog, all: &[Row], counts: &[usize], selected: &mut usize) -> bool {
@@ -1188,7 +1228,10 @@ fn name_prefix(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog, sele
 }
 
 pub(super) fn states(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog, all: &[Row], filtered: &[&Row]) {
-    let visible = filtered.iter().any(|r| named(r) == (d.redesign.view == View::Named));
+    let visible = filtered.iter().any(|r| match d.redesign.view {
+        View::Named => named(r),
+        View::Dimensions => in_dimensions(r),
+    });
     if !visible {
         let key = match (d.redesign.view, d.filter.is_empty() && !d.redesign.unused_only) {
             (View::Named, true) => "parameters.redesign.empty_named",
