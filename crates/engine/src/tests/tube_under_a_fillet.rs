@@ -25,6 +25,37 @@ fn a_fillet_over_a_tube_leaves_nothing_in_its_bores() {
     assert!((volume(&mut s) - before).abs() < 1e-9, "the part is as it was");
 }
 
+/// A wall leaning 50° over a floor, and a hole right through the floor whose cut ends 1 above it,
+/// so it nicks the wall too. A chamfer of 2 along the wall's foot runs over the hole and keeps it
+/// open: the chamfer adds its own triangle less the hole's column through it. While it is built,
+/// material reaches below the floor and is trimmed off again, which is no reason to refuse it.
+#[test]
+fn a_chamfer_over_a_hole_that_nicks_the_wall_is_built() {
+    let mut s = Session::default();
+    let lean = 50_f64.to_radians();
+    let top = [-10.0 * lean.cos(), 10.0 * lean.sin()];
+    run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "S"}));
+    run(&mut s, "sketch.line", json!({"points": [[-25, -12], [25, -12], [25, top[1]], top, [0, 0], [-25, 0]], "closed": true}));
+    run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 30, "body_name": "B"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 0.5, "height": 15, "base": [12, -1.25, -14], "axis": [0, 0, 1], "operation": "cut"}));
+    let before = volume(&mut s);
+    run(&mut s, "solid.chamfer", json!({"edges": [[3, 0, 0]], "distance": 2}));
+    // the hole's column in strips across it, each `y` from the foot: up to the wall, or to the
+    // chamfer, whichever is lower
+    let strips = 20_000_u32;
+    let column: f64 = (0..strips)
+        .map(|i| {
+            let across = (f64::from(i) + 0.5) / f64::from(strips) - 0.5;
+            let y = 1.25 - across;
+            let height = (y * lean.tan()).min((2.0 - y) * lean.sin() / (1.0 - lean.cos()));
+            2.0 * (0.25 - across * across).sqrt() * height / f64::from(strips)
+        })
+        .sum();
+    let added = volume(&mut s) - before;
+    let expected = 0.5 * 2.0 * 2.0 * lean.sin() * 30.0 - column;
+    assert!((added - expected).abs() < 1e-4, "{added} against {expected}");
+}
+
 /// `chamfer-filled-tube-bore-0.70.0.sc`, saved by SolidCraft 0.70.0 (`solidcraft-cli run --save`):
 /// the block under a wall that leans over its floor, with a tube of radius 0.5 standing 0.2 above
 /// the floor, a bore of radius 0.25 from 5 below the floor up through the wall, and a chamfer of
