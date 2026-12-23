@@ -2866,15 +2866,19 @@ impl OffsetExecutive {
         }
         for polygon in polygons {
             if !polygon.pinched {
-                let mut tries: Vec<(usize, EdgeId)> = Vec::new();
                 let n = polygon.corners.len();
+                // (side, offset edge along it, whether it runs the whole edge)
+                let mut tries: Vec<(usize, EdgeId, bool)> = Vec::new();
                 if let Some(e) = polygon.along {
-                    tries.push((n.saturating_sub(1), e));
+                    tries.push((n.saturating_sub(1), e, false));
                 }
-                {
+                // A chain closed along an edge it found keeps that route; only a chain
+                // that is already closed can take a side running the whole length of an
+                // existing offset edge.
+                if polygon.along.is_none() {
                     let b = self.offset_brep().ok_or_else(|| null("no offset B-rep"))?;
                     for i in 0..n {
-                        if tries.iter().any(|&(j, _)| j == i) {
+                        if tries.iter().any(|&(j, _, _)| j == i) {
                             continue;
                         }
                         let Some(&p) = polygon.corners.get(i) else {
@@ -2892,14 +2896,27 @@ impl OffsetExecutive {
                                 Some(c) => side_on_straight_edge(kernel, b, e, c, polygon.tol)?,
                                 None => true,
                             };
-                            if on {
-                                tries.push((i, e));
+                            // This route is only for a polygon that spans the whole edge: a
+                            // polygon already closed beside part of it keeps the face it
+                            // built as before.
+                            let spans = {
+                                let ends = crate::query::edge::edge_vertices(b, e)?;
+                                let [v0, v1] = ends[..] else {
+                                    continue;
+                                };
+                                let (a, c) = (b.vertex(v0)?.point, b.vertex(v1)?.point);
+                                (p.distance(a) <= polygon.tol && q.distance(c) <= polygon.tol)
+                                    || (p.distance(c) <= polygon.tol
+                                        && q.distance(a) <= polygon.tol)
+                            };
+                            if on && spans {
+                                tries.push((i, e, true));
                             }
                         }
                     }
                 }
                 let mut absorbed = false;
-                for (i, e) in tries {
+                for (i, e, whole_edge) in tries {
                     let mut rotated = polygon.clone();
                     if n > 0 {
                         let shift = (i + 1) % n;
@@ -2910,8 +2927,14 @@ impl OffsetExecutive {
                     let mut b = self
                         .take_offset_brep()
                         .ok_or_else(|| null("no offset B-rep"))?;
-                    let r =
-                        Self::widen_face_over_polygon(kernel, &mut b, &rotated, e, notifications);
+                    let r = Self::widen_face_over_polygon(
+                        kernel,
+                        &mut b,
+                        &rotated,
+                        e,
+                        whole_edge,
+                        notifications,
+                    );
                     self.set_offset_brep(b);
                     if r? {
                         absorbed = true;
@@ -2941,7 +2964,8 @@ impl OffsetExecutive {
     /// plane face of its own there would meet the face across a stretch where the polygon's
     /// curved side runs tangent into `along` (the section of a round's offset by the plane,
     /// where the round is tangent to a plane that crosses it along `along`), which the
-    /// merge cannot join.
+    /// merge cannot join. Only `whole_edge` allows the closing stretch to be the whole
+    /// edge; a polygon already closed along an edge keeps the one-end-inside route.
     ///
     /// Returns whether the face took the polygon; `false` leaves the polygon to its own face.
     ///
@@ -2955,6 +2979,7 @@ impl OffsetExecutive {
         b: &mut Brep,
         polygon: &CapPolygon,
         along: EdgeId,
+        whole_edge: bool,
         notifications: &mut OffsetNotifications<'_>,
     ) -> Result<bool> {
         let CapPolygon {
@@ -3052,7 +3077,7 @@ impl OffsetExecutive {
                 let (path, joints) = path_from_end()?;
                 (w, start, path, joints, false)
             }
-            (Some(w), Some(other)) if w != other => {
+            (Some(w), Some(other)) if whole_edge && w != other => {
                 let (path, joints) = path_from_start()?;
                 (w, end, path, joints, true)
             }
