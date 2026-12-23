@@ -149,6 +149,24 @@ pub(crate) fn quad(boundary: &[[f64; 2]]) -> Option<Quad> {
     Some(Quad { sides, bbox })
 }
 
+/// A face straight along direction `1 − d` (an extruded side, the spline along `d`) as its
+/// columns: each node of one side along `d` joined straight to the node at the same parameter on
+/// the other, so no triangle reaches past one segment of the edges. Returns the interior
+/// parameters (none unless the sides across have nodes of their own) and the triangles, `None`
+/// where the boundary is no such box or its two sides along `d` differ.
+pub(crate) fn columns(boundary: &[[f64; 2]], d: usize) -> Option<(Vec<[f64; 2]>, Vec<[u32; 3]>)> {
+    let q = quad(boundary)?;
+    let along = aligned_lines(boundary, &q, d)?;
+    if let Some(t) = strip(boundary, &q, d) {
+        return Some((Vec::new(), t));
+    }
+    let e = 1 - d;
+    let across = aligned_lines(boundary, &q, e).unwrap_or_default();
+    let (along, across) = (interior(along, *q.bbox.get(d)?), interior(across, *q.bbox.get(e)?));
+    let (us, vs) = if d == 0 { (along, across) } else { (across, along) };
+    structured(boundary, &q, &us, &vs)
+}
+
 /// Lines along direction `d` taken from the boundary, when the two sides running along `d`
 /// carry the same parameters (as opposite iso-lines of one surface sampled alike do): the grid
 /// then meets both sides node for node. Interior values only.

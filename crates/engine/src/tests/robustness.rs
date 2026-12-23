@@ -807,3 +807,127 @@ fn a_narrow_bump_in_a_spline_side_is_in_the_display_mesh() {
     let bumped = mesh.edges.iter().filter(|e| e.iter().any(|p| (p.y - 0.2).abs() < 0.02)).count();
     assert_eq!(bumped, 2, "the side's top and bottom edges");
 }
+
+/// The triangles of the STL at Finest of a side extruded `height` high from the control point
+/// spline through `points`, closed by three lines 4 below it.
+#[cfg(feature = "solidcore")]
+fn spline_side_stl(points: &[[f64; 2]], height: f64) -> Vec<[[f64; 3]; 3]> {
+    let length = points.last().map_or(0.0, |p| p[0]);
+    let mut s = script(json!([
+        {"command": "sketch.create", "params": {"plane": "XY"}},
+        {"command": "sketch.spline.control_point", "params": {"points": points}},
+        {"command": "sketch.line", "params": {"points": [[length, 0], [length, -4], [0, -4], [0, 0]]}},
+        {"command": "sketch.finish", "params": {}},
+        {"command": "solid.extrude", "params": {"distance": height}},
+    ]));
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("side.stl");
+    s.execute("file.export_stl", &json!({"path": path.to_string_lossy(), "quality": "finest", "ascii": true})).unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    let corners: Vec<[f64; 3]> = text
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("vertex "))
+        .map(|l| {
+            let mut n = l.split_whitespace().map(|x| x.parse::<f64>().unwrap());
+            [n.next().unwrap(), n.next().unwrap(), n.next().unwrap()]
+        })
+        .collect();
+    corners.chunks_exact(3).map(|t| [t[0], t[1], t[2]]).collect()
+}
+
+/// The volume a closed mesh encloses; panics if a side has no neighbour running it back.
+#[cfg(feature = "solidcore")]
+fn closed_volume(mesh: &[[[f64; 3]; 3]]) -> f64 {
+    let key = |p: [f64; 3]| p.map(f64::to_bits);
+    let mut sides = std::collections::HashMap::new();
+    let mut volume = 0.0;
+    for [a, b, c] in mesh {
+        for (p, q) in [(a, b), (b, c), (c, a)] {
+            *sides.entry((key(*p), key(*q))).or_insert(0) += 1;
+        }
+        volume += (a[0] * (b[1] * c[2] - b[2] * c[1]) + a[1] * (b[2] * c[0] - b[0] * c[2]) + a[2] * (b[0] * c[1] - b[1] * c[0])) / 6.0;
+    }
+    assert!(sides.iter().all(|((p, q), n)| *n == 1 && sides.contains_key(&(*q, *p))), "the mesh is closed");
+    volume
+}
+
+/// #38082: a side straight but for one or two raised control points of 300 has a bump between any
+/// few points of it. The exported wall follows it over the whole height.
+#[cfg(feature = "solidcore")]
+#[test]
+fn a_narrow_bump_in_a_spline_side_is_exported_over_the_whole_height() {
+    for (length, height, raised, by) in [(20.0, 3.0, &[134][..], 0.45), (40.0, 2.0, &[131, 132][..], 0.5)] {
+        let points: Vec<[f64; 2]> = (0..300).map(|i| [length * f64::from(i) / 299.0, if raised.contains(&i) { by } else { 0.0 }]).collect();
+        let mesh = spline_side_stl(&points, height);
+        // Away from the ends the spline's x runs evenly, so it is the raised points' basis
+        // functions on even knots `length / 299` apart: 2/3 high at the point, gone two on.
+        let step = length / 299.0;
+        let spline = |x: f64| {
+            raised
+                .iter()
+                .map(|&i| {
+                    let t = (x / step - f64::from(i)).abs();
+                    let basis = if t < 1.0 {
+                        2.0 / 3.0 - t * t + 0.5 * t * t * t
+                    } else {
+                        (2.0 - t).max(0.0) * (2.0 - t).max(0.0) * (2.0 - t).max(0.0) / 6.0
+                    };
+                    by * basis
+                })
+                .sum::<f64>()
+        };
+        let (from, to) = (step * f64::from(raised[0] - 6), step * f64::from(raised[0] + 7));
+        for cut in 1..20 {
+            let z = height * f64::from(cut) / 20.0;
+            // The mesh's section at z, the wall's side of it (above y = -1).
+            let section: Vec<[[f64; 2]; 2]> = mesh
+                .iter()
+                .filter_map(|t| {
+                    let ends: Vec<[f64; 2]> = (0..3)
+                        .filter_map(|k| {
+                            let (p, q) = (t[k], t[(k + 1) % 3]);
+                            ((p[2] > z) != (q[2] > z)).then(|| {
+                                let s = (z - p[2]) / (q[2] - p[2]);
+                                [p[0] + (q[0] - p[0]) * s, p[1] + (q[1] - p[1]) * s]
+                            })
+                        })
+                        .collect();
+                    (ends.len() == 2 && ends.iter().all(|p| p[1] > -1.0)).then(|| [ends[0], ends[1]])
+                })
+                .collect();
+            for i in 0..=1300 {
+                let x = from + (to - from) * f64::from(i) / 1300.0;
+                let y = spline(x);
+                let off = section
+                    .iter()
+                    .map(|[a, b]| {
+                        let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+                        let s = (((x - a[0]) * dx + (y - a[1]) * dy) / (dx * dx + dy * dy).max(1e-30)).clamp(0.0, 1.0);
+                        (x - a[0] - s * dx).det_hypot(y - a[1] - s * dy)
+                    })
+                    .fold(f64::INFINITY, f64::min);
+                assert!(off <= 1e-3, "{length}: {off} mm off the spline at x {x}, z {z}");
+            }
+        }
+        // The body: the prism 4 deep and the bump, whose area is `by` times a knot spacing of
+        // x (`length / 299`) for each raised point.
+        let exact = height * (4.0 * length + by * step * raised.len() as f64);
+        let volume = closed_volume(&mesh);
+        assert!((volume - exact).abs() < 0.03, "{length}: {volume} mm3, not {exact}");
+    }
+}
+
+/// An ordinary spline side keeps the mesh shaped for it: points inside the wall, not only its
+/// edges' own columns.
+#[cfg(feature = "solidcore")]
+#[test]
+fn an_ordinary_spline_side_keeps_its_shaped_triangles() {
+    let mesh = spline_side_stl(&[[0.0, 0.0], [5.0, 4.0], [10.0, -3.0], [15.0, 4.0], [20.0, 0.0]], 10.0);
+    closed_volume(&mesh);
+    let wall = || mesh.iter().flatten().filter(|p| p[1] > -3.5 && p[0] > 0.0 && p[0] < 20.0);
+    let rail: Vec<f64> = wall().filter(|p| p[2] == 0.0).map(|p| p[0]).collect();
+    assert!(
+        wall().any(|p| p[2] > 0.0 && p[2] < 10.0 && rail.iter().all(|x| (x - p[0]).abs() > 1e-4)),
+        "a point inside the wall off the edges' columns"
+    );
+}

@@ -4860,7 +4860,7 @@ fn plan_face_split(
         };
         // Shaped whole: the fans kept as they are, the rings split in the face where they must,
         // the face's own boundary sides on their edges.
-        match shape::shape(
+        let shaped = shape::shape(
             &mut nodes,
             &mut pos,
             &mut tris,
@@ -4868,9 +4868,20 @@ fn plan_face_split(
             (ring_sides.as_slice(), fans, &pole_ids),
             &point,
             &shaping,
-        ) {
+        );
+        // An extruded spline side whose triangles still cut across it, as past a bump far
+        // narrower than the side is high, where points added inside run out before they follow
+        // it (#38082): its columns instead, on the edges' own nodes, where those keep to it.
+        let columns = knots::straight_side(s).filter(|_| ranges.len() == 1 && !seamed && !bare).and_then(|(spline, d)| {
+            let cuts = |uv: &[[f64; 2]], tris: &[[u32; 3]]| knots::cuts_across(&spline, d, uv, tris, edges::BETWEEN * tol);
+            if !cuts(&nodes, &tris) {
+                return None;
+            }
+            grid::columns(&uvs, d).filter(|(inner, t)| !cuts(&[uvs.as_slice(), inner.as_slice()].concat(), t))
+        });
+        match shaped {
             // The sides its shaping would split go on their edges first ([`plan_at`]).
-            shape::Shaped::Split(split) => {
+            shape::Shaped::Split(split) if columns.is_none() => {
                 let sides = split
                     .into_iter()
                     .filter_map(|(i, j, at)| {
@@ -4883,6 +4894,7 @@ fn plan_face_split(
                     .collect();
                 return Ok(Planned::Split(sides));
             }
+            shape::Shaped::Split(_) => {}
             shape::Shaped::Done(more) => {
                 for l in more {
                     if !limits.contains(&l) {
@@ -4891,7 +4903,14 @@ fn plan_face_split(
                 }
             }
         }
-        unshaped = Some(limits);
+        // Columns are not shaped, so no limit of the shaping is theirs to name.
+        if let Some((inner, columns)) = columns {
+            nodes.truncate(nb);
+            nodes.extend(inner);
+            tris = columns;
+        } else {
+            unshaped = Some(limits);
+        }
         (nodes.split_off(nb), tris)
     } else if lenient == Lenient::Yes {
         delaunay()?
