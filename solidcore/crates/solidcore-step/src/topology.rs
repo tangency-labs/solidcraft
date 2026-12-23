@@ -615,6 +615,7 @@ fn read_with<'a>(
                             *budget = before;
                             match read_at(ex, reader, item, finer, stated, budget, trims, left_out, sheets, edge_partners) {
                                 Ok(again) if fine_read_holds(&again.brep, smallest) => (solid, read) = (again, finer),
+                                Err(why) if solidcore_ops::cancel::is_cancelled() => return Err(why),
                                 _ => *budget = spent,
                             }
                         }
