@@ -1,0 +1,1 @@
+sketch: an included or projected straight edge that had moved to another edge when a sheet's proportions changed goes back to the edge picked (#37144)

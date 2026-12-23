@@ -3367,6 +3367,25 @@ fn an_included_sheet_edge_saved_by_0_70_0_stays_on_it_when_the_sheet_grows_tall(
     }
 }
 
+/// `included-sheet-top-edge-moved-0.70.0.sc` is the design above with H changed to 140 and saved
+/// by SolidCraft 0.70.0, whose link had moved to the right edge, x = W. The sketch feature still
+/// holds the picked line along X, so rebuilt here the link is on the top edge again: from
+/// (0, 0, H) to (W, 0, H).
+#[test]
+fn an_included_sheet_edge_that_had_moved_in_0_70_0_goes_back_when_rebuilt() {
+    use solidcraft_kernel::api::Vec3;
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/included-sheet-top-edge-moved-0.70.0.sc");
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path}));
+    run(&mut s, "parameters.change", json!({"name": "H", "expression": "141 mm"}));
+    let st = s.model.state();
+    let sk = &st.sketches.iter().find(|k| k.name == "K").unwrap().sketch;
+    assert_eq!(sk.wires.len(), 1);
+    let (a, b) = (*sk.wires[0].pts.first().unwrap(), *sk.wires[0].pts.last().unwrap());
+    let (a, b) = if a.x <= b.x { (a, b) } else { (b, a) };
+    assert!(a.dist(Vec3::new(0.0, 0.0, 141.0)) < 1e-6 && b.dist(Vec3::new(100.0, 0.0, 141.0)) < 1e-6, "{a:?} to {b:?}");
+}
+
 /// Project to Surface of a fitted spline across a sphere's top: SMLib gives its projection as a
 /// fitted curve of many knot spans, whose part across the projection is fit noise, not the zero
 /// an exact circle's is. The search for where it turns back (it never does: it stays on the
