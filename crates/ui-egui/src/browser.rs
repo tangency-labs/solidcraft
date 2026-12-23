@@ -536,6 +536,51 @@ struct BodyRevealSource {
     creator: u64,
 }
 
+/// What is picked in the browser (parts, canvases, joints, motion links, timeline folders) and the
+/// timeline's Shift-click range start, parked with their design in its tab slot while another
+/// design is shown (#6990). They name things by numbers every design reuses, so another design
+/// must never see them; and a design shown only to draw its view window gives them back as they
+/// were.
+#[derive(Default)]
+pub(crate) struct BrowserPicks {
+    session: Option<u64>,
+    components: Vec<u64>,
+    canvases: Vec<ObjectId>,
+    joints: Vec<u64>,
+    links: Vec<usize>,
+    timeline_groups: Vec<ObjectId>,
+    timeline_anchor: Option<String>,
+}
+
+/// The picks of the design shown until now, leaving none.
+pub(crate) fn take_picks(app: &mut SolveApp) -> BrowserPicks {
+    let t = &mut app.tree;
+    BrowserPicks {
+        session: Some(app.session.uid),
+        components: std::mem::take(&mut t.picked_components),
+        canvases: std::mem::take(&mut t.picked_canvases),
+        joints: std::mem::take(&mut t.picked_joints),
+        links: std::mem::take(&mut t.picked_links),
+        timeline_groups: std::mem::take(&mut t.picked_timeline_groups),
+        timeline_anchor: t.timeline_anchor.take(),
+    }
+}
+
+/// Puts back the picks parked with the design now shown; picks parked with another session (the
+/// slot's design was replaced meanwhile) are dropped.
+pub(crate) fn restore_picks(app: &mut SolveApp, picks: BrowserPicks) {
+    if picks.session != Some(app.session.uid) {
+        return;
+    }
+    let t = &mut app.tree;
+    t.picked_components = picks.components;
+    t.picked_canvases = picks.canvases;
+    t.picked_joints = picks.joints;
+    t.picked_links = picks.links;
+    t.picked_timeline_groups = picks.timeline_groups;
+    t.timeline_anchor = picks.timeline_anchor;
+}
+
 /// Pending presentation requests parked alongside their session in a bounded document slot.
 /// Pointer input (`view_pick`) deliberately never travels with the slot.
 #[derive(Default)]
@@ -1581,7 +1626,10 @@ fn placement_drag(dragged: &Dragged) -> Option<&PlacementDrag> {
 
 /// A click on a selectable row, as the panel read its modifiers: the row alone, toggled, or the
 /// rows from the anchor (Shift), added with Ctrl.
-fn click_select(app: &mut SolveApp, how: Option<&How>, sel: Option<Sel>) {
+///
+/// Returns `true` when the click changed ordinary selection, or `false` when it was consumed by
+/// an open dialog's body picker or had nothing to select.
+fn click_select(app: &mut SolveApp, how: Option<&How>, sel: Option<Sel>) -> bool {
     if let Some(How::Range(ids) | How::RangeAdd(ids)) = how {
         let items: Vec<Sel> = ids.iter().filter_map(|id| app.tree.node_keys.get(id)).filter_map(|key| sel_of_key(key)).collect();
         // Move/Copy (and any open command whose active input takes bodies) gets every body
@@ -1594,12 +1642,12 @@ fn click_select(app: &mut SolveApp, how: Option<&How>, sel: Option<Sel>) {
             })
             .collect();
         if offer_bodies(app, &names, Take::Add) {
-            return;
+            return false;
         }
         let _ = app.run("select.set", json!({ "items": items, "add": matches!(how, Some(How::RangeAdd(_))) }));
-        return;
+        return true;
     }
-    let Some(sel) = sel else { return };
+    let Some(sel) = sel else { return false };
     if matches!(how, Some(How::Toggle)) {
         if app.session.selection.contains(&sel) {
             let rest: Vec<Sel> = app.session.selection.iter().filter(|x| **x != sel).cloned().collect();
@@ -1617,6 +1665,7 @@ fn click_select(app: &mut SolveApp, how: Option<&How>, sel: Option<Sel>) {
             crate::feature_dims::clicked(app, Some(&sel), None);
         }
     }
+    true
 }
 
 fn sel_of_key(k: &str) -> Option<Sel> {
@@ -3318,8 +3367,8 @@ fn occurrence_rows_inner(
         let offered = crate::dialogs_assembly::row_picks_bodies(app, path, &names, |app, bodies, add| {
             offer_bodies(app, bodies, if add { Take::Add } else { Take::Toggle })
         });
-        if !offered {
-            click_select(app, r.how.as_ref(), Some(Sel::Occurrence { path: path.to_vec() }));
+        if !offered && click_select(app, r.how.as_ref(), Some(Sel::Occurrence { path: path.to_vec() })) {
+            release_dialog_value_focus(app, rows.ui().ctx());
         }
     }
     if rename_here {
@@ -3694,7 +3743,7 @@ fn origin_rows_at(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &
                     pick_from_browser(app, x, r.how.as_ref());
                 }
             } else {
-                click_select(app, r.how.as_ref(), sel);
+                let _ = click_select(app, r.how.as_ref(), sel);
             }
         }
     }
@@ -3735,7 +3784,9 @@ pub(crate) fn joint_origin_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: 
                 app.tree.picked_timeline_groups.clear();
                 app.tree.timeline_anchor = None;
             }
-            click_select(app, r.how.as_ref(), Some(sel));
+            if click_select(app, r.how.as_ref(), Some(sel)) {
+                release_dialog_value_focus(app, rows.ui().ctx());
+            }
         }
         if let Some(at) = r.secondary {
             crate::context_menu::open_for(app, at, Target::JointOrigin { name });
@@ -5024,7 +5075,15 @@ pub(crate) enum CanvasGripKind {
 #[derive(Clone, Debug)]
 pub(crate) struct CanvasEditDrag {
     pub(crate) kind: CanvasGripKind,
-    pub(crate) depth: usize,
+    /// The design when the grip was pressed: the drag's one undo step holds it, so the step is
+    /// found by this, not by the undo stack's length (which stays at its limit when full).
+    pub(crate) start: std::sync::Arc<Document>,
+    /// The history's length once the drag has made its undo step. The step is the drag's only
+    /// while the history has this length and its newest step holds `start`: an earlier edit that
+    /// left the design as it was (hiding a body) holds `start` too, one step further down.
+    pub(crate) step: Option<usize>,
+    /// The redo steps at the press, put back when Esc cancels the drag.
+    pub(crate) redo: Vec<solidcraft_engine::Snapshot>,
     pub(crate) pointer: [f64; 2],
     pub(crate) center: [f64; 2],
     pub(crate) width: f64,
@@ -5149,6 +5208,19 @@ pub(crate) fn pick_sketch_into_dialog(app: &mut SolveApp, id: u64) -> bool {
     let taken = d.pick_sketch(&app.session, id);
     app.dialog = Some(d);
     taken
+}
+
+/// Selecting an item in the Browser while a dialog is open gives the keyboard back from any
+/// dialog value field so shortcuts such as Show/Hide (`V`) act on the selection instead of
+/// typing into that field (#35034).
+fn release_dialog_value_focus(app: &mut SolveApp, ctx: &egui::Context) {
+    if let Some(d) = app.dialog.as_mut() {
+        d.focus = false;
+        d.restore_value_focus = false;
+        if let Some(id) = ctx.memory(|m| m.focused()) {
+            ctx.memory_mut(|m| m.surrender_focus(id));
+        }
+    }
 }
 
 /// Browser picks go only into compatible active dialog inputs. Outside a dialog, planes and
@@ -6037,8 +6109,8 @@ fn entry_row(
         {
             // The open form took the sketch.
             dialog_pick = true;
-        } else {
-            click_select(app, r.how.as_ref(), e.sel.clone());
+        } else if click_select(app, r.how.as_ref(), e.sel.clone()) {
+            release_dialog_value_focus(app, rows.ui().ctx());
         }
         // A double-click on a construction plane, axis or point opens its editor, as its row in
         // the Features folder does (#30163): an open sketch or tool ends first, and inside a

@@ -1,0 +1,1 @@
+offset: two edges that cross just inside each other, about 0.00001 mm deep, meet the same way whichever way the scene is turned, where the result was refused or depended on the turn (#29806)
