@@ -6336,6 +6336,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         profile_frame,
         plate_face_history,
         closed_surface_models,
+        curves_name_sides,
         kind,
     } = a;
     let (
@@ -6375,6 +6376,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         && *profile_frame == b.profile_frame
         && *plate_face_history == b.plate_face_history
         && *closed_surface_models == b.closed_surface_models
+        && *curves_name_sides == b.curves_name_sides
         && file == file_b
         && components == components_b
         && skip == skip_b

@@ -2369,17 +2369,23 @@ pub(super) fn sheet_eval(
                     }
                 }
             }
-            for (k, region) in regions.into_iter().enumerate() {
+            for (k, drawn) in regions.into_iter().enumerate() {
                 let (plane, region) = if *flip {
-                    (Plane { origin: ss.plane.origin, x: ss.plane.x, y: ss.plane.y * -1.0 }, mirror_y(&region))
+                    (Plane { origin: ss.plane.origin, x: ss.plane.x, y: ss.plane.y * -1.0 }, mirror_y(&drawn))
                 } else {
-                    (ss.plane, region)
+                    (ss.plane, drawn.clone())
                 };
                 let name = new_name(st, f, k);
                 // A sheet made from surfaces (#6748): one flat panel, the profile, every later
                 // feature building on it.
                 let region = Region2 { outer: region.outer.ccw(), holes: region.holes.iter().map(|h| h.ccw().reversed()).collect() };
-                let (sheet, solid) = crate::SurfaceSheet::base(&name, &r.name, &rule, plane, region, &curves, f.id)?;
+                // The panel's chart runs y against its plane's, so a flipped sheet's is the sketch's own.
+                let chart = |p: Vec2| if *flip { p } else { Vec2::new(p.x, -p.y) };
+                let (sheet, solid) = crate::SurfaceSheet::base_named(&name, &r.name, &rule, plane, region, &curves, f.id, |sheet| {
+                    if f.curves_name_sides {
+                        sheet.name_profile(f.id, &ss, &drawn, &chart);
+                    }
+                })?;
                 st.bodies.push(new_sheet_body(name, &sheet, solid, f.id));
                 st.surface_sheets.push(sheet);
             }

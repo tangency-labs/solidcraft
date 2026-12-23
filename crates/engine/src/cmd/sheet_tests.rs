@@ -16513,3 +16513,113 @@ fn a_corner_whose_side_bows_into_the_plate_goes_with_the_bend() {
         assert!((got - expected).abs() < 1e-5, "{got}, expected {expected}");
     }
 }
+
+/// A 1 mm plate on XY ("Plate"), 40 x 20 with a half circle of radius 10 on its x = 40 end, a round
+/// hole and a square one, folded along x = 25 by `angle`, the plain end staying. `older`: its base
+/// flange is one of a design saved before #29827.
+fn folded_plate_with_curved_sides(angle: &str, older: bool) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Plate"}));
+    run(&mut s, "occurrence.ground", json!({"occurrence": "Plate:1", "grounded": true}));
+    run(&mut s, "sheet.manage_rules", json!({"name": "Thin", "thickness": "1 mm", "k_factor": 0.5, "bend_radius": "1 mm", "active": true}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Outline"}));
+    run(&mut s, "sketch.line", json!({"points": [[40, 20], [0, 20], [0, 0], [40, 0]]}));
+    run(&mut s, "sketch.arc.three_point", json!({"start": [40, 0], "end": [40, 20], "through": [50, 10]}));
+    run(&mut s, "sketch.circle.center", json!({"center": [44, 10], "radius": 2}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [30, 7], "p1": [36, 13]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"sketch": "Outline", "profiles": [{"point": [5, 10]}], "name": "Base"}));
+    if older {
+        s.doc_mut().features.iter_mut().find(|f| f.name == "Base").unwrap().curves_name_sides = false;
+        s.refresh();
+    }
+    run(&mut s, "sheet.fold", json!({"points": [[25, 0, 1], [25, 20, 1]], "angle": angle, "fixed": [5, 10, 1], "name": "Fold"}));
+    s
+}
+
+/// The names of the plate's side faces, those with only a number among them.
+fn plate_sides(s: &Session) -> Vec<String> {
+    let state = s.model.state();
+    let body = state.bodies.iter().find(|b| b.name != "Chip").unwrap();
+    let mut names: Vec<String> =
+        solidcraft_doc::naming::face_names(body).iter().filter(|n| n.contains(":side:") || n.contains(":face:")).cloned().collect();
+    names.sort();
+    names
+}
+
+/// A box held by a rigid joint on an edge of the plate's top face, the one along the side face `side`.
+fn chip_on_the_edge_of(s: &mut Session, side: &str) {
+    let edges = run(s, "model.edges", json!({"body": s.model.state().bodies[0].name.clone()}))["edges"].as_array().cloned().unwrap_or_default();
+    let edge = edges
+        .iter()
+        .find(|e| e["name"].as_str().is_some_and(|n| n.contains(side) && n.contains(":top")))
+        .unwrap_or_else(|| panic!("{side}: {edges:?}"));
+    let at = edge["mid"].clone();
+    run(s, "component.create", json!({"name": "Chip"}));
+    run(s, "solid.box", json!({"length": 2, "width": 2, "height": 1, "corner": at, "name": "Chip", "body_name": "Chip"}));
+    run(s, "joint.as_built", json!({"type": "rigid", "a": "Plate:1", "b": "Chip:1", "at": {"occurrence": "Plate:1", "edge": at}, "name": "J"}));
+}
+
+/// Why each joint that can't be placed is left out.
+fn lost_joints(s: &mut Session) -> Vec<String> {
+    let solved = run(s, "joint.solve", json!({}));
+    solved["errors"].as_array().into_iter().flatten().map(|e| e["why"].as_str().unwrap_or_default().to_string()).collect()
+}
+
+/// #29827: the sides of a base flange on its sketch's arcs, and its holes' walls, are named
+/// after those curves whatever angle a fold tilts them by, as those on its lines are, so a
+/// joint on such an edge follows the fold.
+#[test]
+fn a_fold_keeps_the_names_of_a_base_flanges_curved_sides_and_a_joint_on_one() {
+    let flat = plate_sides(&folded_plate_with_curved_sides("0.01", false));
+    assert!(flat.iter().all(|n| n.contains(":side:")), "{flat:?}");
+    for curve in ["a1", "c1"] {
+        assert!(flat.iter().any(|n| n.contains(&format!(":side:{curve}"))), "{curve}: {flat:?}");
+    }
+    for side in [":side:a1", ":side:c1"] {
+        let mut s = folded_plate_with_curved_sides("0.01", false);
+        chip_on_the_edge_of(&mut s, side);
+        for angle in ["5", "45", "90"] {
+            run(&mut s, "timeline.edit", json!({"feature": "Fold", "set": {"angle": angle}}));
+            assert_eq!(plate_sides(&s), flat, "{angle} degrees");
+            assert_eq!(lost_joints(&mut s), [""; 0], "{side} at {angle} degrees");
+        }
+    }
+}
+
+/// #29827: a design saved before then keeps the numbers its tilted curved sides had, so a joint
+/// saved on one still finds it, also in a file whose format says it is newer, as an older build
+/// saves one it opened. Its replayed script, and a pasted copy of its base flange, name the sides
+/// as it does.
+#[test]
+fn an_older_base_flange_keeps_its_numbered_sides_and_the_joints_on_them() {
+    let mut s = folded_plate_with_curved_sides("45", true);
+    let sides = plate_sides(&s);
+    let numbered = sides.iter().find(|n| n.contains(":face:")).unwrap_or_else(|| panic!("{sides:?}")).clone();
+    // Its script, whose later steps can hold those numbers, makes the same names.
+    let script = run(&mut s, "timeline.export_script", json!({}));
+    let mut replayed = Session::default();
+    replayed.run_script(&script["script"]).unwrap();
+    assert_eq!(plate_sides(&replayed), sides);
+    chip_on_the_edge_of(&mut s, &numbered);
+    let marked = |s: &Session| s.doc.features.iter().filter(|f| f.curves_name_sides).count();
+    // The file with the change's name, as an older build keeps it, and as one saved before the change.
+    let mut file: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    assert!(!file.to_string().contains("curves_name_sides"), "{file}");
+    for newer_format in [true, false] {
+        if !newer_format {
+            file["format_pending"].as_array_mut().unwrap().retain(|n| n != "base-flange-curved-sides");
+        }
+        let mut opened = Session::new(solidcraft_doc::format::read(&file.to_string()).unwrap());
+        assert_eq!(plate_sides(&opened), sides);
+        assert_eq!(lost_joints(&mut opened), [""; 0]);
+        run(&mut opened, "timeline.copy", json!({"features": ["Outline", "Base"]}));
+        run(&mut opened, "timeline.paste", json!({}));
+        assert_eq!(marked(&opened), 0);
+    }
+    // One made now keeps its mark in a pasted copy.
+    let mut newer = folded_plate_with_curved_sides("45", false);
+    run(&mut newer, "timeline.copy", json!({"features": ["Outline", "Base"]}));
+    run(&mut newer, "timeline.paste", json!({}));
+    assert_eq!(marked(&newer), 2);
+}

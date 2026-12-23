@@ -337,6 +337,8 @@ pub(super) fn paste(s: &mut Session, p: &Value) -> Result<Value> {
             added.plate_face_history = feature.plate_face_history;
             // A copied Import keeps its original's closed-surface-model reading (#35269).
             added.closed_surface_models = feature.closed_surface_models;
+            // A copied base flange names its sides as its original does (#29827).
+            added.curves_name_sides = feature.curves_name_sides;
             // A pasted cut chooses anew which piece keeps a body's name (#29302).
             added.name_kept_by = solidcraft_doc::names_pieces_by_size(added).then(Vec::new);
             for name in &mut added.param_names {

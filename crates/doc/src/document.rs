@@ -7212,6 +7212,12 @@ pub struct Feature {
     /// `0.69.0`'s solid reading so downstream cuts and fillets rebuild unchanged.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub closed_surface_models: bool,
+    /// This base flange's side faces on its sketch's arcs, and its holes' walls, keep their curve's
+    /// name (`F4:side:a1`) whatever folds tilt them, as those on its lines do (#29827). A base flange
+    /// without it (made before then) names them by where they lie, so a tilted one has a number
+    /// (`F5:face:8`), which names stored with it can hold.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub curves_name_sides: bool,
     /// This body Pattern reads its stored `body_names` in the order it makes its copies, as builds
     /// before #12114 read them, instead of by source and copy number. Set on the Patterns of
     /// several bodies in designs saved before then, whose stored names mean that order. The
@@ -10400,6 +10406,7 @@ impl Document {
             section_face_order: false,
             plate_face_history: false,
             closed_surface_models,
+            curves_name_sides: false,
             pattern_names_in_order: false,
             pattern_names_by_place: false,
             made_component: None,
