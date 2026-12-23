@@ -1184,7 +1184,10 @@ pub(crate) fn export_command(app: &mut SolveApp, path: &str, command: &'static s
 fn say_export(app: &mut SolveApp, request: &Request, r: &Result<Value, String>) {
     let Kind::Export { status_error, .. } = request.kind else { return };
     match r {
-        Ok(result) => crate::toolbar::exported(app, &request.path, result),
+        Ok(result) => {
+            let visible_only = request.options.get("visible_only").and_then(Value::as_bool).unwrap_or(false);
+            crate::toolbar::exported(app, &request.path, result, visible_only)
+        }
         Err(e) if status_error => app.set_status(e.clone(), true),
         Err(_) => {}
     }
@@ -3154,6 +3157,7 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                             }
                         } else if let Some(summary) = crate::timeline::import_warning_status(app, &made.result) {
                             app.set_status(summary, false);
+                            crate::timeline::offer_rebuilt(app, &made.result);
                             if let Some(text) = left_out {
                                 crate::print_face_ui::say_left_out(app, text, false);
                             }
