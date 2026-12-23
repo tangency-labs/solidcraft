@@ -195,7 +195,7 @@ fn localized_tool_label<'a>(id: &str, label: &'a str) -> &'a str {
 fn reading_labels(ui: &egui::Ui) -> std::sync::Arc<BTreeMap<String, &'static str>> {
     let locale = solidcraft_ui_text::locale();
     let catalog = locale.catalog();
-    let key = egui::Id::new(("gesture_reading_labels", catalog.id));
+    let key = egui::Id::unique(("gesture_reading_labels", catalog.id));
     ui.data_mut(|data| {
         data.get_temp_mut_or_insert_with(key, || {
             let mut labels = BTreeMap::new();
