@@ -1148,6 +1148,63 @@ fn a_curve_through_points_keeps_to_them_as_well_at_its_ends() {
     }
 }
 
+/// How far `seg` runs back against its chord, in steps of 1/200.
+fn runs_back(seg: &Seg2) -> f64 {
+    let along = (seg.end() - seg.start()).normalized().unwrap_or_else(|| panic!("{seg:?}"));
+    let at: Vec<f64> = (0..=200).map(|k| (seg.point_at(f64::from(k) / 200.0) - seg.start()).dot(along)).collect();
+    at.windows(2).map(|w| (w[0] - w[1]).max(0.0)).sum()
+}
+
+/// The side of a hole drilled straight down through a flange and into its bend, as the reader
+/// steps along it: a millimetre at a time down the flange, one into the bend, then the rest of the
+/// way out of its outside face. In the flat it runs on at the same pace down to the tangent line
+/// and past it by r atan(s / d), r the neutral radius and d how far the drill stands from the
+/// bend's axis. The way at its end, read through five points across that change of pace, pointed
+/// back up the hole, and the curve ran 0.012 mm past its end and back. (Bend radius 1 mm, K 0.5
+/// and 0.44, holes 1.33, 1.34, 1.23 and 1.37 mm in: the drills #37189's review found.)
+#[test]
+fn a_curve_down_a_flange_into_its_bend_does_not_run_back_over_its_end() {
+    for (k, y) in [(0.5, 1.33), (0.44, 1.34), (0.5, 1.23), (0.44, 1.37)] {
+        let (neutral, d) = (1.0 + 2.0 * k, 3.0 - y);
+        let out = (9.0_f64 - d * d).sqrt();
+        let flat = |s: f64| if s <= 0.0 { s } else { neutral * (s / d).det_atan() };
+        // A hair off straight, as a followed wall is, so that it is not taken for a line.
+        let points: Vec<(f64, Vec2)> =
+            (-8..=1).map(f64::from).chain([out]).map(|s| (s, Vec2::new(if s == out { 1e-6 } else { 0.0 }, flat(s)))).collect();
+        let back: Vec<(f64, Vec2)> = points.iter().rev().map(|(s, p)| (-s, *p)).collect();
+        for points in [points, back] {
+            let curve = super::curve_through(&points);
+            assert_eq!(curve.len(), points.len() - 1);
+            for (seg, on) in curve.iter().zip(points.windows(2)) {
+                assert!(seg.start() == on[0].1 && seg.end() == on[1].1, "{seg:?}");
+                assert!(runs_back(seg) < 1e-12, "K {k}, {y} in: {} back in {seg:?}", runs_back(seg));
+            }
+        }
+    }
+}
+
+/// Points along a line whose places crowd and spread, so that the spline with no break in its
+/// curvature would overshoot between them: each span still runs one way, and the curve is smooth
+/// where they join.
+#[test]
+fn a_curve_through_points_at_an_uneven_pace_runs_one_way() {
+    let steps = [(1.0, 1.0), (1.0, 0.02), (1.0, 3.0), (0.1, 0.01), (2.0, 0.05), (0.3, 2.0), (1.0, 1.0)];
+    let mut at = (0.0, 0.0);
+    let mut points = vec![(0.0, Vec2::ZERO)];
+    for (place, x) in steps {
+        at = (at.0 + place, at.1 + x);
+        points.push((at.0, Vec2::new(at.1, 1e-6 * (points.len() % 2) as f64)));
+    }
+    let curve = super::curve_through(&points);
+    assert_eq!(curve.len(), steps.len());
+    for seg in &curve {
+        assert!(runs_back(seg) < 1e-12, "{} back in {seg:?}", runs_back(seg));
+    }
+    for pair in curve.windows(2) {
+        assert!(pair[0].end_tangent().dot(pair[1].start_tangent()) > 1.0 - 1e-9, "{pair:?}");
+    }
+}
+
 /// The sheet's rule is bounded as the rule's own check bounds it: a thickness of more than 0, and
 /// a K-factor from 0 to 1. Past that a bend's zone, as wide as angle x (R + K x T), is no number
 /// wide (a NaN thickness or K: the bracket's would be π/2 x (2 + NaN)), its neutral surface lies

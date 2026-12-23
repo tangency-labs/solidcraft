@@ -371,7 +371,12 @@ pub(crate) fn pieces(dev: &Development, seeds: &[RegionOrigins], rips: &[Option<
     // each piece's corner there part of the way to it, the panel's and the zone's to two places,
     // and the folded pieces would not meet (#37952).
     let lines: Vec<[Vec2; 2]> = dev.zones.iter().flat_map(|z| [z.near, z.far]).collect();
-    let onto = |l: &Loop2| Loop2 { segs: cad_geom::sketch::loop_corners_onto_lines(&l.segs, &lines, ON_LINE, ON_GRID) };
+    // An edge shorter than the planar booleans' vertices reach goes before that: they lost the
+    // panel or the bend it ran into (#37189).
+    let onto = |l: &Loop2| {
+        let segs = cad_geom::sketch::loop_without_short_pieces(&l.segs, ON_LINE);
+        Loop2 { segs: cad_geom::sketch::loop_corners_onto_lines(&segs, &lines, ON_LINE, ON_GRID) }
+    };
     let cuts: Vec<Region2> = dev
         .cuts
         .iter()

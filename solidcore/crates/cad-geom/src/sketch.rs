@@ -809,6 +809,58 @@ pub fn loop_corners_onto_lines(
     with_junctions_at(segs, moves, on_line, Vec2Geom::dist)
 }
 
+/// `segs`, a closed loop, without the segments no longer than `reach` (their ends, and a curve's
+/// controls, within it of where they start): the one before or after such a segment runs on to its
+/// other end instead. Two walls of a cut that all but meet leave such an edge in its outline, and
+/// planar booleans that take points `reach` apart for one lost a piece of the sheet beside it
+/// (#37189). A segment stays between two arcs, which can't run on and keep their circles, and where
+/// the one before would run on more than `reach` in all. A loop with fewer than two longer ones
+/// stays as it is.
+pub fn loop_without_short_pieces(segs: &[Seg2], reach: f64) -> Vec<Seg2> {
+    use crate::vec_geom::Vec2Geom;
+    let short = |s: &Seg2| {
+        let from = seg_start(s);
+        [0.25, 0.5, 0.75, 1.0]
+            .iter()
+            .all(|t| seg_point_at(s, *t).dist(from) <= reach)
+    };
+    if !segs.iter().any(short) || segs.iter().filter(|s| !short(s)).nth(1).is_none() {
+        return segs.to_vec();
+    }
+    // From a segment that stays, so that each short one has one before it.
+    let mut turned = segs.to_vec();
+    turned.rotate_left(segs.iter().position(|s| !short(s)).unwrap_or(0));
+    let arc = |s: &Seg2| matches!(s, Seg2::Arc { .. });
+    let mut out: Vec<Seg2> = Vec::with_capacity(turned.len());
+    let mut on_from: Option<Vec2> = None;
+    // Where the last segment laid ends as drawn.
+    let mut drawn_to = Vec2::ZERO;
+    let n = turned.len();
+    for (k, s) in turned.iter().enumerate() {
+        let from = on_from.take().unwrap_or_else(|| seg_start(s));
+        let next = turned.get((k + 1) % n);
+        if short(s) {
+            let near = drawn_to.dist(seg_end(s)) <= reach;
+            if let Some(before) = out.last_mut().filter(|b| near && !arc(b)) {
+                *before = seg_with_end_at(before, seg_end(s), false);
+                continue;
+            }
+            // The next runs on back from its start, unless it is the loop's first, already laid.
+            if k + 1 < n && next.is_some_and(|t| !arc(t) && !short(t)) {
+                on_from = Some(from);
+                continue;
+            }
+        }
+        drawn_to = seg_end(s);
+        out.push(if from == seg_start(s) {
+            *s
+        } else {
+            seg_with_end_at(s, from, true)
+        });
+    }
+    out
+}
+
 /// `segs`, a closed loop, with the junction at each segment's end where `moves` has it, until no
 /// segment ends more than `near` from where it should by `off` (given the junction's place and the
 /// segment's end), turns back or shrinks to nothing: a segment that would leaves the junctions at
@@ -1334,6 +1386,59 @@ mod tests {
         assert!((b.x - (1e6 + half)).abs() < 1e-9 && b.y == 0.0, "{b:?}");
         let [a, b] = line_meets_circle(o, Vec2::new(0.0, 1.0), Vec2::new(0.0, 5.0), 2.0).unwrap();
         assert_eq!((a, b), (Vec2::new(0.0, 3.0), Vec2::new(0.0, 7.0)));
+    }
+
+    /// A square with an edge 6e-7 long in a side loses it, the side before running on, wherever the
+    /// loop starts. One 3e-5 long stays. Of two of 1.5e-5 in a row the side before takes the first
+    /// and the one after the second, each running on 1.5e-5; of three, the middle one stays, with
+    /// the third in it. Between an arc and a line, the line runs back to the arc's end; between two
+    /// arcs, nothing changes.
+    #[test]
+    fn a_loops_shortest_pieces_go_and_their_neighbours_run_on() {
+        let v = Vec2::new;
+        let line = |a, b| Seg2::Line { a, b };
+        let polygon = |p: &[Vec2]| -> Vec<Seg2> {
+            (0..p.len())
+                .map(|i| line(p[i], p[(i + 1) % p.len()]))
+                .collect()
+        };
+        let bare = |segs: &[Seg2]| loop_without_short_pieces(segs, 2e-5);
+        let square = |notch: &[f64]| {
+            let mut p = vec![v(0.0, 0.0), v(4.0, 0.0), v(4.0, 4.0)];
+            p.extend(notch.iter().map(|x| v(4.0 - x, 4.0)));
+            p.push(v(0.0, 4.0));
+            polygon(&p)
+        };
+        let want = polygon(&[v(0.0, 0.0), v(4.0, 0.0), v(4.0 - 6e-7, 4.0), v(0.0, 4.0)]);
+        for turn in 0..5 {
+            let mut from = square(&[6e-7]);
+            from.rotate_left(turn);
+            let got = bare(&from);
+            assert_eq!(got.len(), 4);
+            assert!(got.iter().all(|s| want.contains(s)), "{turn}: {got:?}");
+        }
+        assert_eq!(bare(&square(&[3e-5])), square(&[3e-5]));
+        assert_eq!(bare(&square(&[1.5e-5, 3e-5])).len(), 4);
+        assert_eq!(bare(&square(&[1.5e-5, 3e-5, 4.5e-5])).len(), 5);
+        // A half disc whose chord starts with a piece 1e-6 long.
+        let arc = |start: f64, sweep: f64| Seg2::Arc {
+            center: Vec2::ZERO,
+            radius: 2.0,
+            start,
+            sweep,
+        };
+        let half = arc(0.0, std::f64::consts::PI);
+        let (from, to) = (seg_start(&half), seg_end(&half));
+        let on = to + v(1e-6, 0.0);
+        assert_eq!(
+            bare(&[half, line(to, on), line(on, from)]),
+            [half, line(to, from)]
+        );
+        // Two arcs of one circle with a piece between them.
+        let (a, b) = (arc(0.0, 3.0), arc(3.0 + 5e-7, 3.0));
+        let ends = [seg_end(&a), seg_start(&b), seg_end(&b), seg_start(&a)];
+        let arcs = [a, line(ends[0], ends[1]), b, line(ends[2], ends[3])];
+        assert_eq!(bare(&arcs), arcs);
     }
 
     /// A cut's corner a hair off a line goes onto it, whatever meets there: the foot of the line

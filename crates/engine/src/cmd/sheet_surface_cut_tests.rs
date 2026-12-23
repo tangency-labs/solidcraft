@@ -2694,6 +2694,60 @@ fn a_ball_that_touches_a_bends_tangent_lines_is_cut() {
     }
 }
 
+/// The metal a drill of radius `r` down through a flange, its bend of radius `bend` and the plate
+/// takes, its axis `y` in from the flange's outside face and its foot `foot` mm up the flange past
+/// the bend, worked out by hand. A cut's walls stand square to the sheet, so each strip of the drill,
+/// from `y - h` to `y + h`, takes the whole thickness wherever it meets it: of the flange all the
+/// way up, of the bend from the angle where it leaves the outside face to the angle where it leaves
+/// the inside one (from the bend's axis, `bend + T` in), and of the plate what lies past the bend.
+fn drilled(bend: f64, r: f64, y: f64, foot: f64) -> f64 {
+    let axis = bend + T;
+    let angle = |across: f64, radius: f64| (across / radius).clamp(0.0, 1.0).det_asin();
+    // Strips by angle round the drill, so that each is smooth to the drill's edge.
+    let strip = |t: f64| {
+        let h = r * t.det_sin();
+        let turned = (angle(axis - y + h, bend) - angle(axis - y - h, axis)).max(0.0);
+        let flange = if y - h < T { T * foot } else { 0.0 };
+        (turned * (axis * axis - bend * bend) / 2.0 + flange + T * (y + h - axis).max(0.0)) * h
+    };
+    simpson(strip, 0.0, PI, 20000)
+}
+
+/// A drill straight down through a flange and its bend, near where the flange's inner face runs
+/// into it, takes its own metal and no more. The outline's side ran on past its corner by up to
+/// 0.05 mm and back, and the bend on one side of the hole went with the hole, or on both sides (the
+/// fifth): 237 to 747 mm³ too much, without a word. The third and fourth were refused. The first
+/// four 0.70.0 cut right; the next three it did not. The last two have an edge under 1e-5 mm long
+/// in their outline: 0.70.0 refused the first, and lost the whole flange, 4867 mm³, for the second.
+#[test]
+fn a_drill_down_a_flange_through_its_bend_leaves_the_bend_beside_it() {
+    let drills = [
+        (1.0, 0.5, 2.5, 41.7, 1.33),
+        (1.0, 0.44, 3.0, 50.0, 1.34),
+        (1.0, 0.5, 3.0, 30.0, 1.23),
+        (1.0, 0.44, 2.5, 30.0, 1.28),
+        (1.5, 0.5, 2.5, 41.7, 2.04),
+        (2.0, 0.33, 2.5, 50.0, 2.05),
+        (1.0, 0.44, 4.0, 41.7, 1.37),
+        (1.2, 0.5, 4.55, 80.1, 1.443),
+        (3.0, 0.5, 3.33, 26.6, 1.998),
+    ];
+    for (bend, k, r, x, y) in drills {
+        let mut s = session();
+        rule(&mut s, "Wide", T, k, bend, 0.5);
+        run(&mut s, "solid.box", json!({"length": 100, "width": 60, "height": T, "body_name": "Plate"}));
+        run(&mut s, "sheet.convert", json!({"body": "Plate", "face": [50, 30, T]}));
+        run(&mut s, "sheet.flange", json!({"edges": [[50, 0, T]], "height": 30}));
+        let whole = exact_volume(&s);
+        // Its top 10 mm past the bend.
+        run(&mut s, "solid.cylinder", json!({"radius": r, "height": bend + T + 20.0, "base": [x, y, -10], "axis": "Z", "operation": "cut"}));
+        let (took, want) = (whole - exact_volume(&s), drilled(bend, r, y, 10.0));
+        assert!((took - want).abs() < 0.01, "R {bend}, K {k}, a drill of {r} at {x}, {y}: took {took}, not {want}");
+        let hooks = turned_back(&mut s);
+        assert!(hooks.is_empty(), "R {bend}, a drill of {r} at {x}, {y}: {hooks:?}");
+    }
+}
+
 /// Where two edges of one face of the folded plate leave a corner less than 60 degrees apart: a
 /// cut's outline that turns back on itself there.
 fn folded_hooks(s: &Session) -> Vec<Vec3> {

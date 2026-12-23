@@ -7,6 +7,7 @@
 //! ([`roots`], [`span_crossings`]) runs on an explicit stack with a budget.
 use cad_geom::det::DetMath;
 use cad_geom::sketch::{outline_bends, outline_turns, turns_in_within};
+use cad_geom::spline_rates::{first_rate, one_way};
 use std::collections::VecDeque;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
@@ -1336,7 +1337,9 @@ fn apart(qa: &[Vec2], qb: &[Vec2], margin: f64) -> bool {
 /// through every one of them, joined with no change of curvature. The places are the spline's own:
 /// read as evenly spaced instead, it would run on past a point much nearer the next than the others
 /// are (the first after a corner) and turn back to it. Points within [`EDGE_TOL`] of each other
-/// are one, whose way from one to the next is only rounding.
+/// are one, whose way from one to the next is only rounding. No span runs back over itself
+/// ([`one_way`]): a cut's outline that does so by a hair is no outline to the planar booleans, which
+/// left out a piece of the flat beside it.
 pub fn curve_through(points: &[(f64, Vec2)]) -> Vec<Seg2> {
     let (Some(&(first, a)), Some(&(last, b))) = (points.first(), points.last()) else {
         return Vec::new();
@@ -1358,12 +1361,12 @@ pub fn curve_through(points: &[(f64, Vec2)]) -> Vec<Seg2> {
     for (at, _) in &mut kept {
         *at = (*at - first).abs();
     }
-    // Its way at each end through the five points there, as near as the spline between them is.
-    let start = first_way(kept.iter().take(5));
-    let end = first_way(kept.iter().rev().take(5));
+    let start = first_rate(kept.iter().copied());
+    let end = first_rate(kept.iter().rev().copied());
     let (places, kept): (Vec<f64>, Vec<Vec2>) = kept.into_iter().unzip();
     let spans: Vec<f64> = places.iter().zip(places.iter().skip(1)).map(|(p, q)| q - p).collect();
-    let rates = clamped_rates(&kept, &spans, start, end);
+    let mut rates = clamped_rates(&kept, &spans, start, end);
+    one_way(&kept, &spans, &mut rates);
     kept.windows(2)
         .zip(rates.windows(2))
         .zip(&spans)
@@ -1372,22 +1375,6 @@ pub fn curve_through(points: &[(f64, Vec2)]) -> Vec<Seg2> {
             _ => None,
         })
         .collect()
-}
-
-/// How fast, and which way, the polynomial through `points` (each with its place) goes at the first:
-/// Newton's divided differences, each by how far the first is from the points already in it.
-fn first_way<'a>(points: impl Iterator<Item = &'a (f64, Vec2)>) -> Vec2 {
-    let (places, mut apart): (Vec<f64>, Vec<Vec2>) = points.copied().unzip();
-    let (mut way, mut by) = (Vec2::ZERO, 1.0);
-    for k in 1..places.len() {
-        let ends = places.iter().zip(places.iter().skip(k));
-        apart = apart.iter().zip(apart.iter().skip(1)).zip(ends).map(|((p, q), (a, b))| (*q - *p) * (1.0 / (b - a))).collect();
-        if let (Some(d), Some(first), Some(last)) = (apart.first(), places.first(), places.get(k)) {
-            way += *d * by;
-            by *= first - last;
-        }
-    }
-    way
 }
 
 /// The bend's zone, and what each panel loses to it.
