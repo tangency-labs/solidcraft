@@ -606,7 +606,8 @@ fn renumber(text: &str, applied: Option<&[String]>) -> crate::Result<Option<Stri
         }
     }
     drop(models);
-    if !saved.changed {
+    // A pick can keep its number and still have stopped short (`patch-slot-end-0.69.0.sc`).
+    if !saved.changed && shorts.is_empty() {
         return Ok(None);
     }
     if !shorts.is_empty() {
