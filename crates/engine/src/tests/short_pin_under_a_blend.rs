@@ -86,6 +86,62 @@ fn a_blend_beside_a_hole_leaves_another_hole_open() {
     assert!((added - want).abs() < 1e-5, "{added} against {want}");
 }
 
+/// A tube in the pin's place. Its bore runs down through the floor, so it stays open up through the
+/// chamfer or round, as another hole in the floor does. A bore that ends inside the tube is covered
+/// with it, but stays open where the tube stands out of the chamfer. A pin with a rounded foot is
+/// covered as one with a sharp foot.
+#[test]
+fn a_blend_beside_a_hole_keeps_a_tube_s_bore_open() {
+    let bore = |s: &mut Session, from: f64| {
+        run(s, "solid.cylinder", json!({"radius": 0.25, "height": 40.0 - from, "base": [10, -11.1, from], "axis": [0, 0, 1], "operation": "cut"}));
+    };
+    let chamfer = ("solid.chamfer", json!({"edges": [[3, -10, 10]], "distance": 4}));
+    let round = ("solid.fillet", json!({"edges": [[3, -10, 10]], "radius": 4}));
+    // the step with its hole and its whole chamfer, and nothing left of what stood on the floor
+    let covered = before(0.0) + 320.0 - 3.0 * 0.2 * 0.2 / 2.0;
+    // the chamfer's flat stands 4 - 1.1 over the floor at the bore's axis
+    let open = covered - PI * 0.0625 * (10.0 + 4.0 - 1.1);
+    for (what, from, want) in [("a bore through the part", -1.0, open), ("a bore that ends in the tube", 10.5, covered)] {
+        let mut s = Session::default();
+        step(&mut s, 0.0, "S", 1.5, true);
+        bore(&mut s, from);
+        run(&mut s, chamfer.0, chamfer.1.clone());
+        let made = volume(&mut s);
+        assert!((made - want).abs() < 1e-5, "{what}: {made} against {want}");
+    }
+    // a tube 3.5 high stands out of the chamfer (3.4 at its near side) with its blind bore as it was
+    let mut s = Session::default();
+    step(&mut s, 0.0, "S", 3.5, true);
+    bore(&mut s, 10.5);
+    let start = volume(&mut s);
+    run(&mut s, chamfer.0, chamfer.1.clone());
+    let (added, want) = (volume(&mut s) - start, 320.0 - 3.0 * 0.2 * 0.2 / 2.0 - PI * 0.25 * (4.0 - 1.1));
+    assert!((added - want).abs() < 1e-5, "a tube that stands out: {added} against {want}");
+    // the round against itself made first, with the tube and its bore after it
+    let made = [false, true].map(|round_first| {
+        let mut s = Session::default();
+        if round_first {
+            step(&mut s, 0.0, "S", 0.5, false);
+            run(&mut s, round.0, round.1.clone());
+            run(&mut s, "solid.box", json!({"corner": [25, -16.5, 6], "length": 3, "width": 2.7, "height": 40, "operation": "cut"}));
+        } else {
+            step(&mut s, 0.0, "S", 0.5, true);
+        }
+        bore(&mut s, -1.0);
+        if !round_first {
+            run(&mut s, round.0, round.1.clone());
+        }
+        volume(&mut s)
+    });
+    assert!((made[0] - made[1]).abs() < 1e-5, "{made:?}");
+    let mut s = Session::default();
+    step(&mut s, 0.0, "S", 1.5, true);
+    run(&mut s, "solid.fillet", json!({"edges": [[10.5, -11.1, 10]], "radius": 0.2}));
+    run(&mut s, chamfer.0, chamfer.1);
+    let made = volume(&mut s);
+    assert!((made - covered).abs() < 1e-5, "a pin with a rounded foot: {made} against {covered}");
+}
+
 /// `blends-over-a-short-pin-0.70.0.sc`, saved by SolidCraft 0.70.0 (`solidcraft-cli run --save`):
 /// "Chamfered" and "Rounded", the steps of the test above with their chamfer of 4 and round of 4,
 /// each saved with a shaft above its pin and no error. Opened, both are shown as saved. The rebuild

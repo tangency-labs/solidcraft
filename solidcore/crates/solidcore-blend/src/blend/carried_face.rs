@@ -21,9 +21,13 @@
 
 use crate::blend::chamfer_side::outward;
 use crate::blend::fillet_solver::p5::is_concave_edge;
+use crate::eval::Frame;
+use crate::geom::vector2d::Point2;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::knots::Side as KnotSide;
-use crate::query::api_queries::face_get_boundary_loops;
+use crate::prism::profile::{Loop2, Region2, Seg2};
+use crate::prism::section::plane_section_regions;
+use crate::query::api_queries::{face_get_boundary_loops, face_internal_point};
 use crate::query::brep::{calculate_bounding_box, BoundingBoxOptions};
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
@@ -386,33 +390,144 @@ pub fn carried_faces(k: &Kernel, b: &mut Brep, e: EdgeId, radius: f64) -> Result
     Ok(out)
 }
 
-/// The rims of what stands up on `face`: the edges of its inner loops whose every edge is
-/// concave (a pin's or a boss's foot; a hole's rim is convex), but not of a loop that holds
-/// `picked`, the edge the round is of. The part has material over the face inside such a rim, so
-/// a round that covers a pin fills the space above it too: the material kept over the face's
-/// outline is kept over the pin's foot as well.
+/// What stands up on a carried face ([`raised`]).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Raised {
+    /// The edges of its feet on the face.
+    pub rims: Vec<EdgeId>,
+    /// Its feet's outlines, in the frame of the face's slab ([`CarriedFace::origin`], `along`,
+    /// `across`), each through points of its edges.
+    pub feet: Vec<Region2>,
+    /// The bores that run down through it past the face, in that frame, each an outline of its own.
+    pub bores: Vec<Region2>,
+}
+
+/// How far below the face, as a share of the round's reach, a bore must run to count as one of the
+/// part's holes there and not as a pocket in what stands on the face.
+const BORE_BELOW: f64 = 1e-3;
+
+/// How many points of an edge the outline of a foot is read at.
+const FOOT_SAMPLES: usize = 32;
+
+/// What stands up on the face of `c`: the inner loops whose every edge rises from it (a pin's or a
+/// boss's foot, sharp or rounded; a hole's rim falls away), but not a loop that holds `picked`,
+/// the edge the round is of. The part has material over the face inside such a foot, so a round
+/// that covers a pin fills the space above it too: the material kept over the face's outline is
+/// kept over the pin's foot as well. Not over a bore that runs down through the pin past the face
+/// ([`BORE_BELOW`]): that is a hole in the face as any other, and stays open. One that ends higher
+/// is a pocket in the pin, covered where the round covers its mouth.
 ///
 /// # Errors
-/// Those of [`face_get_boundary_loops`] and [`is_concave_edge`].
-pub fn raised_rims(k: &Kernel, b: &mut Brep, face: FaceId, picked: EdgeId) -> Result<Vec<EdgeId>> {
-    let loops = face_get_boundary_loops(b, face)?;
-    let mut edges = loops.edges.into_iter();
-    let mut raised = Vec::new();
+/// Those of [`face_get_boundary_loops`], [`is_concave_edge`] and [`plane_section_regions`].
+pub fn raised(k: &Kernel, b: &mut Brep, c: &CarriedFace, picked: EdgeId) -> Result<Raised> {
+    let up = c.along.cross(c.across);
+    let loops = face_get_boundary_loops(b, c.face)?;
+    let mut uses = loops.edges.into_iter().zip(loops.orientations);
+    let mut out = Raised::default();
+    let mut feet: Vec<Loop2> = Vec::new();
     // the first loop is the face's outer one
     for (i, &count) in loops.edge_counts.iter().enumerate() {
-        let rim: Vec<EdgeId> = edges.by_ref().take(count).collect();
-        if i == 0 || rim.is_empty() || rim.contains(&picked) {
+        let rim: Vec<(EdgeId, OrientType)> = uses.by_ref().take(count).collect();
+        if i == 0 || rim.is_empty() || rim.iter().any(|&(e, _)| e == picked) {
             continue;
         }
-        let mut concave = true;
-        for &e in &rim {
-            concave = concave && is_concave_edge(k, b, e)?;
+        let mut rises = true;
+        for &(e, _) in &rim {
+            rises = rises && (is_concave_edge(k, b, e)? || foot_rises(k, b, c, e, up)?);
         }
-        if concave {
-            raised.extend(rim);
+        if rises {
+            feet.push(foot_outline(k, b, c, &rim)?);
+            out.rims.extend(rim.into_iter().map(|(e, _)| e));
         }
     }
-    Ok(raised)
+    if feet.is_empty() {
+        return Ok(out);
+    }
+    let at = c.origin - up * (c.reach * BORE_BELOW);
+    let below = Frame {
+        origin: [at.x, at.y, at.z],
+        x_axis: [c.along.x, c.along.y, c.along.z],
+        y_axis: [c.across.x, c.across.y, c.across.z],
+    };
+    let tol = b.tolerance().max(MIN_SECTION_TOL);
+    for region in plane_section_regions(k, b, &below, tol)? {
+        for hole in region.holes {
+            // most of its corners: one may lie within a sampled outline's own error of the foot
+            let inside = |foot: &Loop2| {
+                let held = hole
+                    .segs
+                    .iter()
+                    .filter(|s| foot.holds(s.point_at(0.5)) == Some(true))
+                    .count();
+                2 * held > hole.segs.len()
+            };
+            if feet.iter().any(inside) {
+                out.bores.push(Region2 {
+                    outer: hole.reversed(),
+                    holes: Vec::new(),
+                });
+            }
+        }
+    }
+    for foot in feet {
+        let outer = if foot.signed_area()?.sign() == Some(false) {
+            foot.reversed()
+        } else {
+            foot
+        };
+        out.feet.push(Region2 {
+            outer,
+            holes: Vec::new(),
+        });
+    }
+    Ok(out)
+}
+
+/// The least tolerance a section's pieces are joined within.
+const MIN_SECTION_TOL: f64 = 1e-7;
+
+/// Whether the face across `e` from the face of `c` lies above it along `up`: a foot that rises
+/// smoothly out of the face, whose edge is no corner.
+fn foot_rises(k: &Kernel, b: &mut Brep, c: &CarriedFace, e: EdgeId, up: Vec3) -> Result<bool> {
+    for f in edge::faces(b, e, None)? {
+        if f != c.face {
+            let p = face_internal_point(k, b, f)?;
+            return Ok((p - c.origin).dot(up) > b.tolerance());
+        }
+    }
+    Ok(false)
+}
+
+/// The loop `rim` of the face of `c` in the frame of its slab, as a polygon through
+/// [`FOOT_SAMPLES`] points of each edge.
+fn foot_outline(
+    k: &Kernel,
+    b: &Brep,
+    c: &CarriedFace,
+    rim: &[(EdgeId, OrientType)],
+) -> Result<Loop2> {
+    let mut points: Vec<Point2> = Vec::new();
+    for &(e, way) in rim {
+        let Some(curve) = b.edge(e)?.curve.as_ref() else {
+            continue;
+        };
+        let span = edge::interval(b, e)?;
+        for i in 0..FOOT_SAMPLES {
+            #[allow(clippy::cast_precision_loss)]
+            let t = i as f64 / FOOT_SAMPLES as f64;
+            let t = if way == OrientType::Same { t } else { 1.0 - t };
+            let d = curve.evaluate_point(k, span.evaluate(t))? - c.origin;
+            points.push(Point2::new(d.dot(c.along), d.dot(c.across)));
+        }
+    }
+    let next = points.iter().skip(1).chain(points.first());
+    Ok(Loop2 {
+        segs: points
+            .iter()
+            .zip(next)
+            .map(|(&a, &b)| Seg2::Line { a, b })
+            .collect(),
+    })
 }
 
 /// A closed loop of concave edges round a boss's foot on a flat face, and the slab that carries
