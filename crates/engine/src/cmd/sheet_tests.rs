@@ -2284,28 +2284,37 @@ fn a_flat_cut_across_the_curved_bend_end_of_a_slanted_flange_refolds() {
 /// cut's triangle 100 x 20 / 2: 8600 + 75π = 8835.619449. The slanted edge is L = √10400 =
 /// 101.980390 long. Inside, the bend starts R + T in from the edge, so a strip L x 2 of the wall
 /// goes and the new leg is 20 − 2: + L(3π/4 + 16) = 10707.591327. Outside, the wall keeps its
-/// material: + L(3π/4 + 18) = 10911.552108. (Kernel cases until main closed tests/kernel-cases/.)
+/// material: + L(3π/4 + 18) = 10911.552108. A wall set back by next to nothing at either end has
+/// the same sides, and the new flange the same area. (Kernel cases until main closed
+/// tests/kernel-cases/.)
 #[test]
 fn an_edge_flange_runs_along_the_slanted_edge_a_cut_left() {
     let l = 10400f64.sqrt();
     let before = 8600.0 + 75.0 * PI;
-    for (position, area) in [("inside", before + l * (0.75 * PI + 16.0)), ("outside", before + l * (0.75 * PI + 18.0))] {
+    for (position, area, set_back) in [("inside", before + l * (0.75 * PI + 16.0)), ("outside", before + l * (0.75 * PI + 18.0))]
+        .into_iter()
+        .flat_map(|(position, area)| [None, Some("start_setback"), Some("end_setback")].map(|set_back| (position, area, set_back)))
+    {
         let mut s = Session::default();
         run(&mut s, "sheet.manage_rules", json!({"name": "T", "thickness": "1.0 mm", "active": true, "bend_radius": "1.0 mm", "k_factor": 0.5}));
         run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
         run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]}));
         run(&mut s, "sketch.finish", json!({}));
         run(&mut s, "sheet.flange", json!({"type": "base", "sketch": "Base"}));
-        run(&mut s, "sheet.flange", json!({"type": "edge", "height": 40, "angle": 90, "position": "inside", "edges": [[50, 0, 1.0]]}));
+        let mut wall = json!({"type": "edge", "height": 40, "angle": 90, "position": "inside", "edges": [[50, 0, 1.0]]});
+        if let Some(key) = set_back {
+            wall[key] = json!("1e-7 mm");
+        }
+        run(&mut s, "sheet.flange", wall);
         run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "Slant"}));
         run(&mut s, "sketch.line", json!({"points": [[-10, 42], [110, 18], [110, 50], [-10, 50]], "closed": true}));
         run(&mut s, "sketch.finish", json!({}));
         run(&mut s, "solid.extrude", json!({"sketch": "Slant", "through_all": true, "direction": "symmetric", "operation": "cut"}));
         run(&mut s, "sheet.flange", json!({"type": "edge", "height": 20, "angle": 90, "position": position, "edges": [[50, 1, 30]]}));
         let got = flat_area(&flat(&mut s));
-        assert!(rel(got, area) < 1e-9, "{position}: the flat is {got} mm², not {area}");
+        assert!(rel(got, area) < if set_back.is_some() { 1e-7 } else { 1e-9 }, "{position}, {set_back:?}: the flat is {got} mm², not {area}");
         let v = volume(&mut s);
-        assert!(rel(v, area) < 1e-6, "{position}: the folded sheet holds {v} mm³, not {area}");
+        assert!(rel(v, area) < 1e-6, "{position}, {set_back:?}: the folded sheet holds {v} mm³, not {area}");
     }
 }
 
@@ -9501,10 +9510,10 @@ fn a_flange_beside_a_set_back_flange_at_a_wide_corner_ends_square() {
     for deg in [120.0_f64, 135.0, 150.0] {
         let turn = (180.0 - deg).to_radians();
         // 45 long, longer than the 22k the other end leans in.
-        let (x, y) = (60.0 - 45.0 * turn.sin(), 40.0 + 45.0 * turn.cos());
+        let (x, y) = (60.0 - 45.0 * turn.det_sin(), 40.0 + 45.0 * turn.det_cos());
         let pts = [[0.0, 0.0], [60.0, 0.0], [60.0, 40.0], [x, y], [0.0, y]];
         let plate = 60.0 * 40.0 + (60.0 + x) / 2.0 * (y - 40.0);
-        let lean = turn.tan();
+        let lean = turn.det_tan();
         let lost = 2.0 * lean * FRAC_PI_2 * 1.5 + 13.0 * lean * 18.0;
         let want = plate + (40.0 + 45.0) * FLANGE_PER_MM - lost;
         let (_, v) = flanges_one_by_one(&pts, Some("0 mm"), &[(1, [None, Some("1e-7 mm")]), (2, [None, None])]);
@@ -9527,8 +9536,8 @@ fn full_length_flanges_round_a_wide_cornered_plate_cut_no_relief_into_each_other
         assert!(rel(v, want) < 1e-4, "{on:?}: {v} vs {want}");
     }
     let (side, eighth) = (41.0, FRAC_PI_2 / 2.0);
-    let round = side / 2.0 / (eighth / 2.0).sin();
-    let octagon: Vec<[f64; 2]> = (0..8).map(|i| (i as f64 + 0.5) * eighth).map(|a| [round * a.cos(), round * a.sin()]).collect();
+    let round = side / 2.0 / (eighth / 2.0).det_sin();
+    let octagon: Vec<[f64; 2]> = (0..8).map(|i| (i as f64 + 0.5) * eighth).map(|a| [round * a.det_cos(), round * a.det_sin()]).collect();
     let (mut s, v) = flanges_one_by_one(&octagon, None, &std::array::from_fn::<_, 8, _>(|i| (i, whole)));
     let want = 2.0 * side * side * (1.0 + 2.0_f64.sqrt()) + 8.0 * side * FLANGE_PER_MM;
     assert!(rel(v, want) < 1e-4, "{v} vs {want}");

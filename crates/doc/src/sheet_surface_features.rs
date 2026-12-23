@@ -1273,20 +1273,22 @@ impl SurfaceSheet {
     }
 
     /// Whether the edge `x`–`y` of panel `i` is the end of the strip an earlier flange's edge moved
-    /// out by, where that flange is set back: square across its bend, starting at an end of the
-    /// bend's sharp that keeps its place (see `kept_ends`).
+    /// out by, where that flange is set back: on the panel the flange stands on, square across its
+    /// bend, starting at an end of the bend's sharp that keeps its place (see `kept_ends`), and no
+    /// longer than the bend's band is deep. The flange's own panel has its free side there, which
+    /// is a side to carry on.
     fn is_set_back_end(&self, i: usize, x: Vec2, y: Vec2) -> bool {
         self.kept_ends.iter().any(|&(joint, at_end)| {
-            let Some(Joint { a, b, kind: JointKind::Bend(bend) }) = self.sheet.joints.get(joint) else { return false };
-            [a, b].into_iter().filter(|an| an.panel == i).any(|an| {
-                let end = an.origin + an.dir * if at_end { bend.length } else { 0.0 };
-                (end.dist(x) <= AT_SET_BACK || end.dist(y) <= AT_SET_BACK)
-                    && cad_geom::affine::directions_parallel(
-                        an.dir.perp().extend(0.0).into(),
-                        (y - x).extend(0.0).into(),
-                        cad_geom::affine::PARALLEL_ANGLE,
-                    )
-            })
+            let Some(Joint { a: on, kind: JointKind::Bend(bend), .. }) = self.sheet.joints.get(joint) else { return false };
+            let end = on.origin + on.dir * if at_end { bend.length } else { 0.0 };
+            on.panel == i
+                && (end.dist(x) <= AT_SET_BACK || end.dist(y) <= AT_SET_BACK)
+                && x.dist(y) <= bend.setback(self.sheet.thickness) + self.sheet.thickness
+                && cad_geom::affine::directions_parallel(
+                    on.dir.perp().extend(0.0).into(),
+                    (y - x).extend(0.0).into(),
+                    cad_geom::affine::PARALLEL_ANGLE,
+                )
         })
     }
 
