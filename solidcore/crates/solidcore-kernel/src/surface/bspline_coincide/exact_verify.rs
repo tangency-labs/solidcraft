@@ -1866,7 +1866,7 @@ type Box2 = [(f64, f64); 2];
 /// product of two boxes holds that of every pair in them, so a sure sign of the boxes is that
 /// sign for every pair. Only a pair of groups with no sure sign is split, down to the vectors
 /// themselves. The answer is the one of asking every pair, whose number grows with the square of
-/// the nets' (an offset loft's extension: 57 s of 58 s).
+/// the nets' size.
 fn one_turn_throughout(us: Vec<Box2>, vs: Vec<Box2>) -> bool {
     let finite = |all: &[Box2]| {
         all.iter()
