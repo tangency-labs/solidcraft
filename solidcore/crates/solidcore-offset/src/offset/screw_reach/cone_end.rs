@@ -67,7 +67,7 @@ struct Graph {
 }
 
 /// The unit axis along which `cone` widens, its apex and the tangent of its semi-angle.
-fn axis_and_apex(cone: &Cone) -> Option<(Box3, Box3, Ivl)> {
+pub(super) fn axis_and_apex(cone: &Cone) -> Option<(Box3, Box3, Ivl)> {
     let canonical = cone.canonical();
     let degrees = canonical.semi_angle_deg;
     if degrees == 0.0 || !degrees.is_finite() || degrees.abs() >= 89.0 {

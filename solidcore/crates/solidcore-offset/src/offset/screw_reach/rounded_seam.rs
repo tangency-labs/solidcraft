@@ -1,6 +1,7 @@
 //! The chart split of a circular thread end can disappear when its rail
 //! crosses the old seam. Rechart the selected pieces on the same supports
 //! before building the offset so the vanished piece need not be offset.
+//! A thread ending on a chamfer's cone has the same trouble with its lands ([`cone_rail`]).
 
 use super::{boxed, dot, subtract, Box3};
 use crate::error::{Result, SolidError};
@@ -28,6 +29,7 @@ pub(in crate::offset) struct SplitRound {
     turn: f64,
 }
 
+mod cone_rail;
 mod inner_rail;
 
 pub(in crate::offset) enum RoundedSeam {
@@ -38,6 +40,7 @@ pub(in crate::offset) enum RoundedSeam {
         rounds: Vec<FaceId>,
         frame: Axis2Placement,
     },
+    ConeRail(Vec<cone_rail::ConeSeam>),
 }
 
 impl RoundedSeam {
@@ -50,7 +53,11 @@ impl RoundedSeam {
         if let Some(split) = SplitRound::crossed(k, body, moved, replacements)? {
             return Ok(Some(Self::Join(split)));
         }
-        inner_rail::crossed(k, body, moved, replacements)
+        if let Some(inner) = inner_rail::crossed(k, body, moved, replacements)? {
+            return Ok(Some(inner));
+        }
+        let seams = cone_rail::crossed(k, body, moved, replacements)?;
+        Ok((!seams.is_empty()).then_some(Self::ConeRail(seams)))
     }
 
     pub(in crate::offset) fn joins_charts(&self) -> bool {
@@ -60,6 +67,10 @@ impl RoundedSeam {
     pub(in crate::offset) fn rechart(self, k: &mut Kernel, body: &mut Brep) -> Result<bool> {
         match self {
             Self::Join(split) => split.join(k, body).map(|()| true),
+            // where the pieces do not join, the offset goes on with the body as it was
+            Self::ConeRail(seams) => {
+                Ok(crate::error::ignored(cone_rail::join(k, body, &seams))?.unwrap_or(false))
+            }
             Self::Turn {
                 seam,
                 owner,

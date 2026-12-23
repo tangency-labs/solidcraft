@@ -3792,7 +3792,8 @@ fn chamfered_thread_faces(s: &Session, body: &str, major: f64, top: f64) -> Vec<
 #[cfg(feature = "solidcore")]
 /// Offset every face of a blind threaded hole whose thread ends in a chamfer `chamfer` deep, cut by
 /// an M12 rod 10 mm long, and compare the sleeve with its closed-form volume, reopened too.
-fn check_chamfered_hole_offset(chamfer: f64, distance: f64) {
+/// Gives the sleeve's face names, sorted, before and after the offset.
+fn check_chamfered_hole_offset(chamfer: f64, distance: f64) -> [Vec<String>; 2] {
     let mut s = chamfered_threaded_hole(chamfer);
     let blank = PI * 100.0 * 12.0;
     let hole = |moved: f64| moved_chamfered_thread_volume((6.0, 1.75), 10.0, chamfer, moved);
@@ -3800,7 +3801,14 @@ fn check_chamfered_hole_offset(chamfer: f64, distance: f64) {
     assert!((before - (blank - hole(0.0))).abs() <= 1e-6 * before, "{before}, {} expected", blank - hole(0.0));
 
     // The sleeve grows into the hole, so the hole's own faces move the other way.
+    let names = |s: &Session| {
+        let mut names = solidcraft_doc::naming::face_names(s.model.state().body("Sleeve").unwrap()).to_vec();
+        names.sort();
+        names
+    };
+    let unmoved = names(&s);
     check_chamfered_offset(&mut s, "Sleeve", distance, blank - hole(-distance));
+    [unmoved, names(&s)]
 }
 
 #[cfg(feature = "solidcore")]
@@ -3840,11 +3848,13 @@ fn chamfered_threaded_hole(chamfer: f64) -> Session {
 
 /// #16866: every face of a threaded hole moved 0.1 mm so that the hole grows, its thread ending
 /// on a chamfer deeper than the thread, was refused because how far the flanks run on to the
-/// chamfer had no bound. Not every such hole builds yet: see the refusals below.
+/// chamfer had no bound. No corner passes a seam here, so every face keeps its name. Not every
+/// such hole builds yet: see the refusal below.
 #[cfg(feature = "solidcore")]
 #[test]
 fn a_chamfered_threaded_hole_offsets_outwards_to_its_exact_volume() {
-    check_chamfered_hole_offset(1.25, -0.1);
+    let [before, after] = check_chamfered_hole_offset(1.25, -0.1);
+    assert_eq!(after, before);
 }
 
 #[cfg(feature = "solidcore")]
@@ -3862,15 +3872,39 @@ fn check_chamfered_hole_offset_refused(chamfer: f64, distance: f64, reason: &str
     assert!((exact_volume(&s, "Sleeve") - before).abs() <= 1e-9 * before, "a refused offset leaves the sleeve as it was");
 }
 
-/// Still refused. The root land is in cylinder pieces that meet on a seam at the azimuth -90
-/// degrees. Where the root meets the chamfer's cone, one piece's arc runs from -99.6 degrees to
-/// that seam. The move takes the flank's corner at -99.6 on by 11.9 degrees as the groove
-/// narrows and by 8.5 degrees as the cone rises, to -79.2: past the seam, so the arc closes to
-/// nothing. Building it needs the two pieces joined across the seam before they are offset.
+/// The root land is in cylinder pieces that meet on a seam at the azimuth -90 degrees. Where
+/// the root meets the chamfer's cone, one piece's arc runs from -99.6 degrees to that seam. The
+/// move takes the flank's corner at -99.6 on by 11.9 degrees as the groove narrows and by 8.5
+/// degrees as the cone rises, to -79.2: past the seam. The two pieces are joined across the seam
+/// before they are offset.
 #[cfg(feature = "solidcore")]
 #[test]
-fn a_chamfered_threaded_hole_whose_flank_would_pass_a_seam_is_refused() {
-    check_chamfered_hole_offset_refused(1.15, -0.1, "closes to nothing");
+fn a_chamfered_threaded_hole_whose_flank_passes_a_seam_offsets_to_its_exact_volume() {
+    check_chamfered_hole_offset(1.15, -0.1);
+}
+
+/// SolidCraft 0.69.0 saved `chamfered-threaded-hole-offset-past-a-seam-0.69.0.sc` from the hole
+/// above, chamfered 1.15, with its Offset Face of -0.1 refused. This build builds that step, so
+/// opened, the design is shown as saved, the rebuild says the sleeve came out differently and
+/// keeps it, and Undo shows it offset.
+#[cfg(feature = "solidcore")]
+#[test]
+fn a_refused_chamfered_thread_offset_saved_by_0_69_0_says_it_came_out_differently() {
+    let blank = PI * 100.0 * 12.0;
+    let hole = |moved: f64| moved_chamfered_thread_volume((6.0, 1.75), 10.0, 1.15, moved);
+    let (saved, offset) = (blank - hole(0.0), blank - hole(0.1));
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/chamfered-threaded-hole-offset-past-a-seam-0.69.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let shown = exact_volume(&opened, "Sleeve");
+    assert!((shown - saved).abs() <= 1e-6 * saved, "shown as 0.69.0 saved it: {shown}, {saved} expected");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Sleeve came out differently"), "{said}");
+    let kept = exact_volume(&opened, "Sleeve");
+    assert!((kept - saved).abs() <= 1e-6 * saved, "kept as saved: {kept}, {saved} expected");
+    run(&mut opened, "edit.undo", json!({}));
+    let rebuilt = exact_volume(&opened, "Sleeve");
+    assert!((rebuilt - offset).abs() <= 1e-6 * offset, "offset: {rebuilt}, {offset} expected");
 }
 
 /// Still refused: the check of the built body reports a gap between an edge and its vertex, where
