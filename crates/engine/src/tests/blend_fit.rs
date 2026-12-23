@@ -1958,3 +1958,51 @@ fn distance_angle_chamfer_builds_around_a_slanted_rounded_pocket_mouth() {
         assert!(after > 0.0 && after < before, "{what}: {before} -> {after}");
     }
 }
+
+/// `chamfer-slanted-hole-mouth-0.69.0.sc` was saved by the 0.69.0 release: a 40 x 40 x 20 block
+/// with a radius 6 hole through it, tilted 30 degrees, and a 0.5 mm, 45 degree chamfer round the
+/// hole's oval mouth. No wall there is a plane, so the angle is measured where the wall is
+/// narrowest, wherever the oval's vertices lie (#25530), and is not held along the edge as
+/// beside flat walls (#29740): the design rebuilds as it was saved.
+#[cfg(feature = "solidcore")]
+#[test]
+fn a_distance_angle_chamfer_on_an_oval_mouth_saved_by_0_69_0_rebuilds_as_saved() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/chamfer-slanted-hole-mouth-0.69.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let saved = volume(&mut opened);
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(!said.contains("came out differently"), "{said}");
+    // The same mouth chamfered afresh, so the comparison does not rest on the saved result.
+    run(&mut opened, "timeline.delete", json!({"feature": "Chamfer1"}));
+    let point = [3.0, 6.0, 0.0];
+    let reply = run(&mut opened, "solid.chamfer", json!({"edges": [point], "distance": 0.5, "angle": "45 deg", "body": "Block"}));
+    assert!(reply["warning"].is_null(), "{reply}");
+    let fresh = volume(&mut opened);
+    assert!((fresh - saved).abs() <= saved * 1e-9, "{fresh} vs {saved}");
+}
+
+/// A radius 10 ball cut flat at z = 6, its rim (radius 8) chamfered 8 mm at 70 degrees: the chamfer
+/// runs to the middle of the flat, a cone with its apex at (0, 0, 6). It is built a way of its own,
+/// apart from the chamfer held along its edge (#29740), and is kept as 0.69.0 builds it.
+///
+/// The cone z = 6 - r tan 70 meets the ball at r^2 + (6 - r tan 70)^2 = 100. What is left is the
+/// cone above that circle, pi r^2 (r tan 70) / 3, and the ball's cap below it, of height
+/// h = 16 - r tan 70: pi h^2 (30 - h) / 3. Together 490.0767 mm^3.
+#[cfg(feature = "solidcore")]
+#[test]
+fn a_distance_angle_chamfer_that_runs_to_an_apex_is_kept() {
+    let mut s = Session::default();
+    run(&mut s, "solid.sphere", json!({"center": [0, 0, 0], "radius": 10, "operation": "new", "body_name": "B"}));
+    run(&mut s, "solid.box", json!({"corner": [-20, -20, 6], "length": 40, "width": 40, "height": 20, "operation": "cut", "targets": ["B"]}));
+    let reply = run(&mut s, "solid.chamfer", json!({"edges": [[8, 0, 6]], "distance": 8, "angle": "70 deg", "body": "B"}));
+    assert!(reply["warning"].is_null(), "{reply}");
+    assert_eq!(chamfer_error(&s), None);
+    let slope = 70.0_f64.to_radians().det_tan();
+    let r = (6.0 * slope + (36.0 * slope * slope + 64.0 * (1.0 + slope * slope)).sqrt()) / (1.0 + slope * slope);
+    let deep = r * slope;
+    let h = 16.0 - deep;
+    let expected = std::f64::consts::PI * (r * r * deep + h * h * (30.0 - h)) / 3.0;
+    let got = volume(&mut s);
+    assert!((got - expected).abs() < 1e-5, "{got}, expected {expected}");
+}
