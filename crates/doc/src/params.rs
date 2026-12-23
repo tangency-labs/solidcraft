@@ -1559,7 +1559,8 @@ impl UserParameterGroups {
         Ok(out)
     }
 
-    fn namespaces(&self) -> Result<BTreeMap<String, u64>> {
+    /// Every namespace's full path (`pcb.holes`) and its id.
+    pub(crate) fn namespaces(&self) -> Result<BTreeMap<String, u64>> {
         Ok(self.tree()?.into_iter().filter(|(g, ..)| g.namespace).map(|(g, path, _)| (path, g.id)).collect())
     }
 

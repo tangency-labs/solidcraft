@@ -35,6 +35,12 @@ pub struct ValueChange {
     pub to: String,
 }
 
+/// The namespaces a qualified name lies in, outermost first: `pcb` and `pcb.holes` for
+/// `pcb.holes.width`, none for a plain name.
+fn namespaces_of(name: &str) -> impl Iterator<Item = &str> {
+    name.match_indices('.').filter_map(|(i, _)| name.get(..i))
+}
+
 impl Document {
     /// What a design file holds that linking would have refused, as it can come from a merge or
     /// a hand edit: a name this design owns and a linked design has too, a name two linked
@@ -69,7 +75,8 @@ impl Document {
 
     /// What giving linked design `index` (`None`: a new one) the parameters `params` changes, or
     /// why it can't: two parameters with one name, a name this design already uses for something
-    /// else, a parameter that would go while something here still uses it, or too many.
+    /// else (a parameter, or a namespace: `pcb` can't be both a parameter and the namespace of
+    /// `pcb.width`), a parameter that would go while something here still uses it, or too many.
     /// Values are compared in their text form, so float noise is never a change.
     pub fn linked_change(&self, index: Option<usize>, params: &[LinkedParam]) -> Result<LinkedChange> {
         let current = match index {
@@ -88,20 +95,29 @@ impl Document {
         if others.saturating_add(params.len()) > MAX_PARAMS {
             return Err(DocError::Invalid("too many linked parameters".into()));
         }
-        let mut clash = Vec::new();
-        for p in params {
-            match self.owner(&p.name) {
-                None => {}
-                Some(Owner::Linked { design, .. }) if current.is_some_and(|c| std::ptr::eq(c, design)) => {}
-                Some(Owner::User(_) | Owner::Model(_) | Owner::Text(_) | Owner::Input { .. } | Owner::Linked { .. } | Owner::Driven) => {
-                    clash.push(p.name.as_str())
-                }
+        // Whether something other than the linked design being changed has the parameter `name`.
+        let taken = |name: &str| match self.owner(name) {
+            None => false,
+            Some(Owner::Linked { design, .. }) => !current.is_some_and(|c| std::ptr::eq(c, design)),
+            Some(Owner::User(_) | Owner::Model(_) | Owner::Text(_) | Owner::Input { .. } | Owner::Driven) => true,
+        };
+        // The namespaces here, and those the other linked designs' names lie in.
+        let own = self.user_parameter_groups.namespaces()?;
+        let mut spaces: BTreeSet<&str> = own.keys().map(String::as_str).collect();
+        let others = self.linked_params().filter(|(d, _)| !current.is_some_and(|c| std::ptr::eq(c, *d)));
+        spaces.extend(others.flat_map(|(_, p)| namespaces_of(&p.name)));
+        let mut clash = BTreeSet::new();
+        for name in names.iter().copied() {
+            if spaces.contains(name) || taken(name) {
+                clash.insert(name);
             }
         }
+        let prefixes: BTreeSet<&str> = names.iter().copied().flat_map(namespaces_of).collect();
+        clash.extend(prefixes.into_iter().filter(|space| taken(space)));
         if !clash.is_empty() {
             return Err(DocError::Invalid(format!(
                 "this design already uses the names {}; rename them here or in the linked design first",
-                clash.join(", ")
+                clash.into_iter().collect::<Vec<_>>().join(", ")
             )));
         }
         let removed: Vec<String> = old.iter().filter(|o| !names.contains(o.name.as_str())).map(|o| o.name.clone()).collect();
@@ -145,7 +161,9 @@ impl Document {
     /// design's own user parameters with the values last read, and the file is forgotten.
     /// Returns their names. A name this design or an earlier linked design already answers for
     /// (a clash, see [`Document::linked_clashes`]) is not taken over: it keeps the value it
-    /// evaluates to now.
+    /// evaluates to now. The namespaces of qualified names (`pcb` for `pcb.width`) are created
+    /// where this design doesn't have them; where one is a parameter here, or a name is a
+    /// namespace here, the break is refused and nothing changes.
     pub fn break_linked(&mut self, index: usize) -> Result<Vec<String>> {
         let this = self.linked_designs.get(index).ok_or_else(|| DocError::Unknown("linked design".into()))?;
         let used: std::collections::BTreeSet<&str> =
@@ -154,11 +172,41 @@ impl Document {
         if self.params.len().saturating_add(kept.len()) > MAX_PARAMS {
             return Err(DocError::Invalid("too many parameters".into()));
         }
-        if index < self.linked_designs.len() {
-            self.linked_designs.remove(index);
+        let mut next = self.clone();
+        if index < next.linked_designs.len() {
+            next.linked_designs.remove(index);
         }
-        let names = kept.iter().map(|p| p.name.clone()).collect();
-        self.params.extend(kept.into_iter().map(|p| crate::Param { name: p.name, expr: p.expr, unit: p.unit, comment: p.comment, model: false }));
+        let mut spaces = next.user_parameter_groups.namespaces()?;
+        for p in &kept {
+            let mut parent = None;
+            for space in namespaces_of(&p.name) {
+                if let Some(id) = spaces.get(space) {
+                    parent = Some(*id);
+                    continue;
+                }
+                if next.has_parameter(space) {
+                    return Err(DocError::Invalid(format!(
+                        "`{space}` is a parameter here, so `{}` can't become this design's own; rename `{space}` first",
+                        p.name
+                    )));
+                }
+                let label = space.rsplit('.').next().unwrap_or(space);
+                let id = next.create_parameter_group(label, parent, true)?.id;
+                spaces.insert(space.to_string(), id);
+                parent = Some(id);
+            }
+        }
+        let mut names = Vec::with_capacity(kept.len());
+        for p in kept {
+            if spaces.contains_key(&p.name) {
+                return Err(DocError::Invalid(format!("`{0}` names a namespace here; rename the namespace `{0}` first", p.name)));
+            }
+            let namespace = next.user_parameter_namespace(&p.name)?;
+            next.user_parameter_groups.bind(&p.name, namespace);
+            names.push(p.name.clone());
+            next.params.push(crate::Param { name: p.name, expr: p.expr, unit: p.unit, comment: p.comment, model: false });
+        }
+        *self = next;
         Ok(names)
     }
 }
@@ -208,6 +256,47 @@ mod tests {
         assert!(e.contains("hole"), "{e}");
         assert_eq!(d, before);
         assert!(d.set_linked(Some(7), design(vec![])).is_err());
+        // A linked name may not equal a namespace here, at any level...
+        let pcb = d.create_parameter_group("pcb", None, true).unwrap();
+        d.create_parameter_group("holes", Some(pcb.id), true).unwrap();
+        let before = d.clone();
+        for name in ["pcb", "pcb.holes"] {
+            let e = d.set_linked(None, design(vec![p(name, "8 mm")])).unwrap_err().to_string();
+            assert!(e.contains(&format!("names {name};")), "{e}");
+        }
+        // ...nor lie in a namespace that is a parameter here, this design's own or a linked one.
+        for (name, root) in [("wall.width", "wall"), ("hole.width", "hole")] {
+            let e = d.set_linked(None, design(vec![p(name, "8 mm")])).unwrap_err().to_string();
+            assert!(e.contains(&format!("names {root};")), "{e}");
+        }
+        assert_eq!(d, before);
+        // A namespace both have is no clash; its name is then taken for the next linked design.
+        d.set_linked(None, design(vec![p("pcb.width", "8 mm"), p("board.width", "9 mm")])).unwrap();
+        let e = d.set_linked(None, design(vec![p("board", "8 mm")])).unwrap_err().to_string();
+        assert!(e.contains("names board;"), "{e}");
+    }
+
+    #[test]
+    fn break_creates_the_namespaces_its_names_lie_in() {
+        let mut d = Document::default();
+        let pcb = d.create_parameter_group("pcb", None, true).unwrap();
+        d.set_linked(None, design(vec![p("pcb.width", "20 mm"), p("pcb.holes.bore", "3 mm"), p("ax.len", "5 mm")])).unwrap();
+        // `ax` became a parameter here after linking: refused with its name, nothing changes.
+        let mut clash = d.clone();
+        clash.add_user_param("ax", "1 mm", None, None).unwrap();
+        let before = clash.clone();
+        let e = clash.break_linked(0).unwrap_err().to_string();
+        assert!(e.contains("`ax`") && e.contains("ax.len"), "{e}");
+        assert_eq!(clash, before);
+        assert_eq!(d.break_linked(0).unwrap(), ["pcb.width", "pcb.holes.bore", "ax.len"]);
+        assert_eq!(d.user_parameter_groups.membership("pcb.width"), Some(pcb.id), "the namespace here is used");
+        for (name, value) in [("pcb.width", 30.0), ("pcb.holes.bore", 4.0), ("ax.len", 6.0)] {
+            d.change_param(name, &format!("{value} mm"), None, None).unwrap();
+            assert_eq!(d.eval(name, crate::expr::Kind::Length).unwrap(), value);
+        }
+        let opened = Document::from_json(&d.to_json_checked().unwrap()).unwrap();
+        assert!(opened.load_warnings.is_empty(), "{:?}", opened.load_warnings);
+        assert_eq!(opened.user_parameter_groups, d.user_parameter_groups);
     }
 
     /// A merged or hand-made file can hold what linking refuses. It still evaluates, by the same

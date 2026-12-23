@@ -500,6 +500,68 @@ fn break_link_keeps_the_values_as_user_parameters() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Break Link on an inserted part brings its history in, so the parameters the part takes from
+/// its linked design come along as the assembly's own, renamed where the name is taken.
+#[test]
+fn breaking_a_component_link_brings_the_linked_parameters_its_features_use() {
+    let dir = folder("component-break");
+    let std_file = dir.join("std").join("standard.sc");
+    standard(&std_file);
+    let part_file = dir.join("parts").join("insert.sc");
+    let mut part = linked_part(&std_file);
+    run(&mut part, "file.save", json!({"path": part_file}));
+    for (own, name) in [(None, "Q_InsHole"), (Some("20 mm"), "Q_InsHole_2")] {
+        let mut asm = Session::default();
+        if let Some(own) = own {
+            run(&mut asm, "parameters.add", json!({"name": "Q_InsHole", "expression": own}));
+        }
+        let component = run(&mut asm, "component.insert_design", json!({"path": part_file}))["component"].clone();
+        let before = volume(&mut asm);
+        assert!(near(before, insert_volume(8.2, 10.9)), "{before}");
+        let broken = run(&mut asm, "component.break_link", json!({"component": component}));
+        assert!(broken["features"].as_array().is_some_and(|f| !f.is_empty()), "its history comes in: {broken}");
+        assert!(!broken.to_string().contains("couldn't be brought in"), "{broken}");
+        let names = broken["parameters"].as_array().cloned().unwrap_or_default();
+        assert!(names.len() == 2 && names.contains(&json!(name)) && names.contains(&json!("Q_InsDepth")), "only the ones it uses: {broken}");
+        assert!(close(volume(&mut asm), before), "{} {before}", volume(&mut asm));
+        let r = row(&mut asm, name);
+        assert_eq!(
+            (r["source"].as_str(), r["expression"].as_str(), r["comment"].as_str()),
+            (Some("user"), Some("8.2 mm"), Some("1/4-20 insert hole diameter"))
+        );
+        // The features follow it, as they followed the standard in the part.
+        run(&mut asm, "parameters.change", json!({"name": name, "expression": "6 mm"}));
+        assert!(near(volume(&mut asm), insert_volume(6.0, 10.9)), "{}", volume(&mut asm));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Breaking the link to a standard whose parameters lie in a namespace brings the namespace too,
+/// so they can be edited and the design opens without a warning.
+#[test]
+fn break_link_brings_the_namespace_of_a_qualified_parameter() {
+    let dir = folder("break-namespace");
+    let std_file = dir.join("std").join("standard.sc");
+    let mut std = Session::default();
+    run(&mut std, "parameters.group.create", json!({"name": "pcb", "namespace": true}));
+    run(&mut std, "parameters.add", json!({"name": "pcb.width", "expression": "20 mm"}));
+    run(&mut std, "file.save", json!({"path": std_file}));
+    let mut part = Session::default();
+    run(&mut part, "parameters.link_design", json!({"path": std_file}));
+    run(&mut part, "solid.cylinder", json!({"diameter": "pcb.width", "height": "10 mm"}));
+    assert!(near(volume(&mut part), insert_volume(20.0, 10.0)));
+    assert_eq!(run(&mut part, "parameters.break_link", json!({}))["parameters"], json!(["pcb.width"]));
+    run(&mut part, "parameters.change", json!({"name": "pcb.width", "expression": "30 mm"}));
+    let file = dir.join("parts").join("part.sc");
+    run(&mut part, "file.save", json!({"path": file}));
+    let mut again = Session::default();
+    let opened = run(&mut again, "doc.open", json!({"path": file}));
+    assert!(opened.get("warnings").is_none(), "{opened}");
+    assert!(near(volume(&mut again), insert_volume(30.0, 10.0)), "{}", volume(&mut again));
+    run(&mut again, "parameters.change", json!({"name": "pcb.width", "expression": "25 mm"}));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn an_exported_script_links_the_same_design_first() {
     let dir = folder("script");
