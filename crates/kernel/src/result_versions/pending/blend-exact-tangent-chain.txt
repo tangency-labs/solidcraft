@@ -1,0 +1,1 @@
+blend: a tangent chain of lines and arcs round a plane cap is rounded in closed form, ahead of the fillet sessions (#34646)

@@ -2735,3 +2735,21 @@ fn a_cones_pole_ring_on_its_circles_pcurve_splits_the_seam() {
     let (area, exact, least) = cone_area_band(&tris, [apex.x, apex.y, apex.z], axis, r, l, 1.0);
     assert!(area <= exact * (1.0 + 1e-9) && area >= least, "area {area}, the cone's {exact}, at least {least}");
 }
+
+/// A cone clipped by a square must stay inside the four planes, even where an
+/// almost straight cut crosses a large angle in the cone's parameter space.
+#[test]
+fn shallow_cone_stays_inside_its_side_planes() {
+    let cone = solidcore_ops::make_cone([0.; 3], 22., 37., 1.5).expect("cone");
+    let block = make_box([-28., -28., -1.], [56., 56., 4.]).expect("block");
+    let body = record(&boolean(cone, block, BooleanOp::Intersect).expect("clip").expect("solid"));
+    for chord in [0.4, 0.08, 0.02] {
+        let tol = crate::MeshTolerance { chord, angle: Some(crate::DISPLAY_ANGLE) };
+        let (plan, _) = crate::plan(&body, &tol, 80.).expect("display plan");
+        let (mesh, missing) = plan.welded().expect("welded mesh");
+        assert!(missing.is_empty() && !mesh.triangles.is_empty());
+        assert_closed(&mesh, "clipped cone");
+        let extent = mesh.positions.iter().map(|p| p.x.abs().max(p.y.abs())).fold(0., f64::max);
+        assert!((extent - 28.).abs() < 0.01, "chord {chord}: extent {extent}");
+    }
+}

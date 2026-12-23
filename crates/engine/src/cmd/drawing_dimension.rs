@@ -24,7 +24,7 @@ use solidcraft_doc::drawing::dimension::{
 use solidcraft_doc::drawing::flat_ref::{FlatFeatures, FlatKind, FlatRef};
 use solidcraft_doc::drawing::length_format::LengthFormat;
 use solidcraft_doc::drawing::line_maths::LineCoords;
-use solidcraft_doc::drawing::measure::{LinearDirection, Reading, SilhouetteSide};
+use solidcraft_doc::drawing::measure::{self, LinearDirection, Reading, SilhouetteSide};
 use solidcraft_doc::drawing::{ByNumber, Drawing, kept_by_number};
 use solidcraft_doc::ids;
 use solidcraft_geom::Aabb2;
@@ -2016,18 +2016,10 @@ impl Outline {
 
     /// The sides `drawing.dimension.add`'s `silhouettes` takes for this outline and `other`, an
     /// outline of another cylinder on the same view, as `between_silhouettes` reads them: near is
-    /// the silhouette toward the other cylinder's axis across the view. None when the axes are one
-    /// line across it; the add says why when the two make no distance otherwise.
+    /// the silhouette toward the other cylinder's axis across the view, named on one axis as
+    /// [`measure::toward_axis`] names it. The add says why when the two make no distance.
     pub fn sides(&self, other: &Outline) -> Option<[SilhouetteSide; 2]> {
-        let across = self.seen.way;
-        let gap = solidcraft_kernel::direction_cosine((other.seen.cylinder.origin - self.seen.cylinder.origin).into(), across.into())?;
-        let toward = if gap > 0.0 {
-            across
-        } else if gap < 0.0 {
-            -across
-        } else {
-            return None;
-        };
+        let toward = measure::toward_axis(self.seen.way, self.seen.cylinder.origin, other.seen.cylinder.origin);
         let side = |way: Vec3, toward: Vec3| match solidcraft_kernel::direction_cosine(way.into(), toward.into()) {
             Some(cos) if cos > 0.0 => Some(SilhouetteSide::Near),
             Some(_) => Some(SilhouetteSide::Far),
