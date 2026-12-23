@@ -1,0 +1,1 @@
+blend: the chamfer corner option builds facets at planar and cylindrical step feet (#35976)

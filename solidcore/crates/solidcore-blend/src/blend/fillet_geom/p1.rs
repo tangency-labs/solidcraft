@@ -1174,6 +1174,8 @@ pub struct FilletGeom {
     /// Read only by the check that every blend face is a definition
     /// ([`crate::blend::definition_check`]).
     pub exact_class: bool,
+    /// The support extended across its original rails for a curved chamfer mitre.
+    pub(crate) curved_mitre_surface: Option<Box<(f64, Surface)>>,
 }
 
 impl FilletGeom {
@@ -1225,6 +1227,7 @@ impl FilletGeom {
             ref_eus: Vec::new(),
             side_eus: Vec::new(),
             exact_class: false,
+            curved_mitre_surface: None,
         })
     }
 

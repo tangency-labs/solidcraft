@@ -48,6 +48,7 @@ pub use end_sections_fit::MixedEndRun;
 
 #[path = "p5/rails_fit.rs"]
 mod rails_fit;
+pub(crate) use rails_fit::is_concave_edge_at;
 #[cfg(test)]
 pub(crate) use rails_fit::PassedCrossing;
 pub use rails_fit::{
