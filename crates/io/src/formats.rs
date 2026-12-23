@@ -596,6 +596,23 @@ pub fn import_extensions(native: bool) -> Vec<&'static str> {
     extensions_where(native, |target| matches!(target, ImportTarget::Brep | ImportTarget::Kicad | ImportTarget::Mesh | ImportTarget::PointCloud))
 }
 
+/// The extensions of the files that can be read as `target`, each once, in table order.
+pub fn extensions_read_as(target: ImportTarget) -> Vec<&'static str> {
+    let mut exts: Vec<&'static str> = Vec::new();
+    for e in importable(true).filter(|f| f.reads_as(target)).flat_map(|f| f.extensions) {
+        if !exts.contains(e) {
+            exts.push(e);
+        }
+    }
+    exts
+}
+
+/// The extensions of the CAD files and meshes, what bodies come from: no designs, boards, scans
+/// or sketch drawings. Each once, in table order.
+pub fn part_extensions(native: bool) -> Vec<&'static str> {
+    extensions_where(native, |target| matches!(target, ImportTarget::Brep | ImportTarget::Mesh))
+}
+
 /// The extensions of the importing rows whose target `keep` takes, each once, in table order.
 fn extensions_where(native: bool, keep: impl Fn(ImportTarget) -> bool) -> Vec<&'static str> {
     let mut exts = Vec::new();
@@ -611,17 +628,21 @@ fn extensions_where(native: bool, keep: impl Fn(ImportTarget) -> bool) -> Vec<&'
 
 /// The Open dialog's filter groups beyond the leading "everything importable" one:
 /// (English label, lower-case extensions). Hosts add the case variants their dialogs need.
-pub fn import_filters(native: bool) -> Vec<(&'static str, Vec<&'static str>)> {
-    let mut groups: Vec<(&'static str, Vec<&'static str>)> = Vec::new();
-    let mut add = |label: &'static str, exts: &[&'static str]| {
-        if let Some((_, g)) = groups.iter_mut().find(|(l, _)| *l == label) {
+pub fn import_filters(native: bool) -> Vec<(String, Vec<&'static str>)> {
+    // An OpenUSD scene is read as meshes, but it is its own kind of file to most people.
+    let is_mesh = |f: &FormatSpec| f.id != "usd" && f.import.as_ref().is_some_and(|i| i.target == ImportTarget::Mesh);
+    let meshes = importable(native).filter(|f| is_mesh(f)).map(|f| f.label).collect::<Vec<_>>().join(", ");
+    let meshes = format!("Mesh ({meshes})");
+    let mut groups: Vec<(String, Vec<&'static str>)> = Vec::new();
+    let mut add = |label: &str, exts: &[&'static str]| {
+        if let Some((_, g)) = groups.iter_mut().find(|(l, _)| l == label) {
             for e in exts {
                 if !g.contains(e) {
                     g.push(e);
                 }
             }
         } else {
-            groups.push((label, exts.to_vec()));
+            groups.push((label.to_string(), exts.to_vec()));
         }
     };
     for f in importable(native) {
@@ -633,9 +654,8 @@ pub fn import_filters(native: bool) -> Vec<(&'static str, Vec<&'static str>)> {
             ImportTarget::Brep if import.native_only => add("FreeCAD and Rhino", f.extensions),
             ImportTarget::Brep => add(f.label, f.extensions),
             ImportTarget::Kicad => add(f.label, f.extensions),
-            // An OpenUSD scene is read as meshes, but it is its own kind of file to most people.
-            ImportTarget::Mesh if f.id == "usd" => add(f.label, f.extensions),
-            ImportTarget::Mesh => add("Mesh (3MF, STL, OBJ, glTF)", f.extensions),
+            ImportTarget::Mesh if is_mesh(f) => add(&meshes, f.extensions),
+            ImportTarget::Mesh => add(f.label, f.extensions),
             ImportTarget::PointCloud => add("Point cloud (PLY, PCD, E57, XYZ, PTS, ASC)", f.extensions),
             ImportTarget::Sketch => add("Sketch drawings (DXF, SVG)", f.extensions),
         }
@@ -866,7 +886,7 @@ mod tests {
         assert_eq!(find("IGES"), vec!["igs", "iges"]);
         assert_eq!(find("FreeCAD and Rhino"), vec!["fcstd", "3dm"]);
         assert_eq!(find("Creo"), vec!["prt", "asm"]);
-        assert_eq!(find("Mesh (3MF, STL, OBJ, glTF)"), vec!["stl", "3mf", "obj", "osd", "glb", "gltf"]);
+        assert_eq!(find("Mesh (STL, 3MF, OBJ, SprutCAM OSD, glTF)"), vec!["stl", "3mf", "obj", "osd", "glb", "gltf"]);
         assert_eq!(find("OpenUSD"), vec!["usd", "usda", "usdc", "usdz"]);
         assert_eq!(find("Point cloud (PLY, PCD, E57, XYZ, PTS, ASC)"), vec!["ply", "pcd", "e57", "xyz", "pts", "asc"]);
         assert_eq!(find("Sketch drawings (DXF, SVG)"), vec!["dxf", "svg"]);
