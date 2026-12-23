@@ -200,8 +200,38 @@ fn blended_within<O: CarryOnOps>(
     ops.boolean(rounded, &waste, CarryOnBool::Cut).ok()?
 }
 
-/// A concave blend on one straight edge whose contact line runs off the flat face it rolls on,
-/// built with that face carried on, for each of `found` (the edge's carried faces, as
+fn support_plane(c: &CarriedFace) -> Plane {
+    Plane {
+        origin: v(c.origin),
+        x: v(c.along),
+        y: v(c.across),
+    }
+}
+
+fn support_slab<O: CarryOnOps>(ops: &O, c: &CarriedFace) -> Result<O::Body, StepFailure<O::Error>> {
+    let what = "building the slab that carries the face on";
+    ops.extrude(
+        &support_plane(c),
+        &[Region2 {
+            outer: polygon(&c.outline),
+            holes: vec![],
+        }],
+        c.depth[0],
+        c.depth[1],
+    )
+    .map_err(failed(what))?
+    .into_iter()
+    .next()
+    .ok_or_else(nothing(what))
+}
+
+/// A concave blend on one straight edge whose contact line runs off the flat face it rolls on.
+/// Where the two contact lines of a round leave their faces on separate stretches
+/// ([`CarriedFace::together`]), carry both faces at once. Keep only the material
+/// over both original outlines. The single-face box and alternate cut below
+/// would each extend the round across a gap in the other face.
+///
+/// Otherwise build with one face carried on, for each of `found` (the edge's carried faces, as
 /// [`super::carried_faces`] gives them) in turn until one builds: `blend` of the edge on `body`
 /// with the face carried on as a slab, and of the material that adds, what stands over the
 /// face's outline (its sheet thickened along its normal) and what stands past the edge's line (a
@@ -228,42 +258,33 @@ pub fn carry_on<O: CarryOnOps>(
     blend: impl Fn(&O::Body) -> Result<O::Body, O::Error>,
 ) -> Result<Option<Carried<O::Body>>, StepFailure<O::Error>> {
     // `Err(None)`: the face does not apply.
-    let carry = |c: &CarriedFace| -> Result<Carried<O::Body>, Option<StepFailure<O::Error>>> {
-        let plane = Plane {
-            origin: v(c.origin),
-            x: v(c.along),
-            y: v(c.across),
+    let carry = |c: &CarriedFace,
+                 second: Option<&CarriedFace>|
+     -> Result<Carried<O::Body>, Option<StepFailure<O::Error>>> {
+        let slab = support_slab(ops, c)?;
+        let slab = if let Some(other) = second {
+            let what = "joining the two supporting slabs";
+            ops.boolean(&slab, &support_slab(ops, other)?, CarryOnBool::Union)
+                .map_err(failed(what))?
+                .ok_or_else(nothing(what))?
+        } else {
+            slab
         };
-        let what = "building the slab that carries the face on";
-        let slab = ops
-            .extrude(
-                &plane,
-                &[Region2 {
-                    outer: polygon(&c.outline),
-                    holes: vec![],
-                }],
-                c.depth[0],
-                c.depth[1],
-            )
-            .map_err(failed(what))?;
-        let slab = slab.into_iter().next().ok_or_else(nothing(what))?;
         let what = "joining the slab to the body";
         let carried = ops
             .boolean(body, &slab, CarryOnBool::Union)
             .map_err(failed(what))?
             .ok_or_else(nothing(what))?;
         let rounded = blend(&carried).map_err(|_| None)?;
-        let rolled_onto_other = ops
-            .rolled_off_other_face(c, &carried, &rounded)
-            .map_err(failed("checking the rolled face"))?;
+        let rolled_onto_other = second.is_none()
+            && ops
+                .rolled_off_other_face(c, &carried, &rounded)
+                .map_err(failed("checking the rolled face"))?;
         let what = "cutting the carried-on body from the blended one";
         let fill = ops
             .boolean(&rounded, &carried, CarryOnBool::Cut)
             .map_err(failed(what))?
             .ok_or_else(nothing(what))?;
-        let sheet = ops
-            .face_sheet(c.face)
-            .map_err(failed("taking the flat face's sheet"))?;
         // The fill touches the edge, so it stands no further off the face's plane or the edge's
         // line than its own box is across.
         let bounds = ops
@@ -274,33 +295,51 @@ pub fn carry_on<O: CarryOnOps>(
             [bounds.max.x, bounds.max.y, bounds.max.z],
             size,
         );
-        let prism = ops
-            .thicken_both_sides(&sheet, room.thickness)
-            .map_err(failed("thickening the flat face's sheet"))?;
-        // Past the edge's line the fill stands over the other face, not over the flat face's
-        // outline, and is kept whole: between the slab's two ends, as far as the slab reaches.
-        let what = "building the box past the edge's line";
-        let beyond = c.past_edge(room.room).map_err(|e| StepFailure {
-            what,
-            cause: StepCause::Kernel(e),
-        })?;
-        let beyond = ops
-            .extrude(
-                &plane,
-                &[Region2 {
-                    outer: polygon(&beyond),
-                    holes: vec![],
-                }],
-                room.below,
-                room.room,
-            )
-            .map_err(failed(what))?;
-        let beyond = beyond.into_iter().next().ok_or_else(nothing(what))?;
-        let what = "joining the face's prism and the box past the edge's line";
-        let keep = ops
-            .boolean(&prism, &beyond, CarryOnBool::Union)
-            .map_err(failed(what))?
-            .ok_or_else(nothing(what))?;
+        let project = |face: &CarriedFace| {
+            let sheet = ops
+                .face_sheet(face.face)
+                .map_err(failed("taking the flat face's sheet"))?;
+            ops.thicken_both_sides(&sheet, room.thickness)
+                .map_err(failed("thickening the flat face's sheet"))
+        };
+        let prism = project(c)?;
+        let (fill, keep) = if let Some(other) = second {
+            // At a right angle the added material projects onto the inside of both
+            // planes. Each face's outline limits it independently along the edge.
+            let what = "keeping the added material within the second face";
+            let clipped = ops
+                .boolean(&fill, &project(other)?, CarryOnBool::Intersect)
+                .map_err(failed(what))?
+                .ok_or_else(nothing(what))?;
+            (clipped, prism)
+        } else {
+            let plane = support_plane(c);
+            // Past the edge's line the fill stands over the other face, not over the flat face's
+            // outline, and is kept whole: between the slab's two ends, as far as the slab reaches.
+            let what = "building the box past the edge's line";
+            let beyond = c.past_edge(room.room).map_err(|e| StepFailure {
+                what,
+                cause: StepCause::Kernel(e),
+            })?;
+            let beyond = ops
+                .extrude(
+                    &plane,
+                    &[Region2 {
+                        outer: polygon(&beyond),
+                        holes: vec![],
+                    }],
+                    room.below,
+                    room.room,
+                )
+                .map_err(failed(what))?;
+            let beyond = beyond.into_iter().next().ok_or_else(nothing(what))?;
+            let what = "joining the face's prism and the box past the edge's line";
+            let keep = ops
+                .boolean(&prism, &beyond, CarryOnBool::Union)
+                .map_err(failed(what))?
+                .ok_or_else(nothing(what))?;
+            (fill, keep)
+        };
         let joined_direct = ops
             .boolean(&fill, &keep, CarryOnBool::Intersect)
             .map_err(failed(
@@ -319,6 +358,7 @@ pub fn carry_on<O: CarryOnOps>(
             });
         let (joined, history) = match joined_direct {
             Ok(joined) => (joined, true),
+            Err(first) if second.is_some() => return Err(Some(first)),
             Err(first) => (
                 blended_within(ops, body, &slab, &rounded, &keep, room.block).ok_or(first)?,
                 false,
@@ -347,9 +387,18 @@ pub fn carry_on<O: CarryOnOps>(
             }))
         }
     };
+    if let [a, b] = found {
+        if a.together && b.together {
+            return match carry(a, Some(b)) {
+                Ok(c) => Ok(Some(c)),
+                Err(None) => Ok(None),
+                Err(Some(f)) => Err(f),
+            };
+        }
+    }
     let mut first = None;
     for c in found {
-        match carry(c) {
+        match carry(c, None) {
             Ok(b) => return Ok(Some(b)),
             Err(None) => {}
             Err(Some(f)) => {

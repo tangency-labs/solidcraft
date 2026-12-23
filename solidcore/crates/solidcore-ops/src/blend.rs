@@ -8429,6 +8429,8 @@ fn faces_along_indices(
 /// by index).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CarriedFace {
+    /// Both faces must be carried together for a round with interrupted contact on each.
+    pub together: bool,
     /// The flat face's index.
     pub face: usize,
     /// The edge's start vertex: the origin of the slab's frame.
@@ -8491,7 +8493,7 @@ impl CarriedFace {
 /// [`Error::Argument`] for an index past the edges or a radius not finite, positive and at
 /// most [`MAX_SIZE`]; the kernel's refusals.
 pub fn carried_faces(body: &Body, edge: usize, radius: f64) -> Result<Vec<CarriedFace>> {
-    carried_faces_impl(body, None, edge, radius)
+    carried_faces_impl(body, None, edge, radius, false)
 }
 
 /// [`carried_faces`] with the edge and the returned faces indexed by `order`.
@@ -8504,7 +8506,21 @@ pub fn carried_faces_ordered(
     edge: usize,
     radius: f64,
 ) -> Result<Vec<CarriedFace>> {
-    carried_faces_impl(body, Some(order), edge, radius)
+    carried_faces_impl(body, Some(order), edge, radius, false)
+}
+
+/// As [`carried_faces_ordered`], with the contact lines of a constant-radius
+/// round classified to decide whether the two faces must be carried together.
+///
+/// # Errors
+/// As [`carried_faces_ordered`], plus errors classifying the contact lines.
+pub fn carried_round_faces_ordered(
+    body: &Body,
+    order: &crate::Order,
+    edge: usize,
+    radius: f64,
+) -> Result<Vec<CarriedFace>> {
+    carried_faces_impl(body, Some(order), edge, radius, true)
 }
 
 fn carried_faces_impl(
@@ -8512,6 +8528,7 @@ fn carried_faces_impl(
     order: Option<&crate::Order>,
     edge: usize,
     radius: f64,
+    constant_round: bool,
 ) -> Result<Vec<CarriedFace>> {
     if !size_ok(radius) {
         return Err(Error::Argument);
@@ -8519,11 +8536,11 @@ fn carried_faces_impl(
     if let Some(order) = order {
         let (copy, mapped) = body.copy_with_order(order)?;
         return with_body("carried_faces", &copy, |k, b| {
-            carried_face_indices(k, b, Some(&mapped), edge, radius)
+            carried_face_indices(k, b, Some(&mapped), edge, radius, constant_round)
         })?;
     }
     measure_body("carried_faces", body, |k, b| {
-        carried_face_indices(k, b, None, edge, radius)
+        carried_face_indices(k, b, None, edge, radius, constant_round)
     })?
 }
 
@@ -8533,6 +8550,7 @@ fn carried_face_indices(
     order: Option<&crate::Order>,
     edge: usize,
     radius: f64,
+    constant_round: bool,
 ) -> solidcore::Result<Result<Vec<CarriedFace>>> {
     let edges = order.map_or_else(|| b.edge_list(), |o| o.edges.as_slice());
     let Some(&e) = edges.get(edge) else {
@@ -8542,6 +8560,15 @@ fn carried_face_indices(
         return Ok(Err(Error::Argument));
     }
     let found = solidcore::blend::carried_face::carried_faces(k, b, e, radius)?;
+    // Only a proven interruption on each side calls for a joint carry. An
+    // inconclusive classification leaves the individual faces available.
+    let together = constant_round
+        && match solidcore::blend::carried_face::CarriedFace::both_interrupted(k, b, &found, radius)
+        {
+            Ok(pair) => pair,
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Err(_) => false,
+        };
     // The supplied order is mapped through the measurement copy.
     let face_order = order.map_or_else(|| b.face_list(), |o| o.faces.as_slice());
     let mut out = Vec::new();
@@ -8550,6 +8577,7 @@ fn carried_face_indices(
             return Ok(Err(Error::Exception));
         };
         out.push(CarriedFace {
+            together,
             face,
             origin: [c.origin.x, c.origin.y, c.origin.z],
             along: [c.along.x, c.along.y, c.along.z],

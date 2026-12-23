@@ -236,6 +236,63 @@ pub fn keep_room(fill_min: [f64; 3], fill_max: [f64; 3], size: f64) -> KeepRoom 
 }
 
 impl CarriedFace {
+    /// A right-angle inside round with square ends has two straight contact lines,
+    /// each a radius inside its plane. Carry both planes only if each line leaves
+    /// its face, at least one stays on at every section, and they share a stretch
+    /// of ordinary two-face contact. A round wider than both legs cannot qualify.
+    ///
+    /// # Errors
+    /// Errors building or classifying a contact line.
+    pub fn both_interrupted(k: &Kernel, b: &mut Brep, faces: &[Self], radius: f64) -> Result<bool> {
+        use crate::curve::curve::Curve;
+        use crate::curve::line::Line;
+        use crate::intersect::point_class::PointClassType::{Face, Unknown};
+        use crate::topology::face::p2::classify_free_curve_on_face;
+
+        let [a, z] = faces else { return Ok(false) };
+        if a.ends != [0.0; 2] || z.ends != [0.0; 2] || a.across.dot(z.across).abs() > SQUARE {
+            return Ok(false);
+        }
+        let tol = b.tolerance();
+        let mut contacts = |f: &Self| {
+            let start = f.origin - f.across * (f.other_side * radius);
+            let end = start + f.along * f.length;
+            let rail = Curve::from(Line::create_line_segment(3, start, end, None)?);
+            classify_free_curve_on_face(k, b, f.face, &rail, rail.natural_interval(), tol, true)
+        };
+        let left = contacts(a)?;
+        let right = contacts(z)?;
+        // Both lines run from the same end of the edge on [0, 1].
+        for runs in [&left, &right] {
+            if !runs
+                .iter()
+                .any(|r| r.mid == Unknown && r.interval.length() * a.length > tol)
+            {
+                return Ok(false);
+            }
+        }
+        // The runs are in parameter order. Split at the nearer of the two
+        // ends, so each rim crossing is visited once even on a perforated wall.
+        let (mut left, mut right) = (left.iter().peekable(), right.iter().peekable());
+        let mut shared = false;
+        while let (Some(&x), Some(&y)) = (left.peek(), right.peek()) {
+            let from = x.interval.min().max(y.interval.min());
+            let to = x.interval.max().min(y.interval.max());
+            if to > from {
+                if x.mid != Face && y.mid != Face {
+                    return Ok(false);
+                }
+                shared |= x.mid == Face && y.mid == Face && (to - from) * a.length > tol;
+            }
+            if x.interval.max() <= y.interval.max() {
+                left.next();
+            } else {
+                right.next();
+            }
+        }
+        Ok(shared)
+    }
+
     /// The outline of the region past the edge's line on the other face's side of it, out
     /// to `room` from the line ([`past_edge_outline`]).
     ///
