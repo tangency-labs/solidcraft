@@ -2069,6 +2069,87 @@ fn a_notched_cylinder_with_a_small_bottom_round_shells_alike_at_every_angle() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// solidcraft#38034, the angles of the notch at which the shell turns the side's seam clear of it
+/// (those of #18285): the same cup and the same closed form as above, and a cone's cup (radius 8 at
+/// the bottom, 10 at the top) that is the same solid at 0 and at 45 degrees.
+///
+/// Before, the shell was refused: the turned seam cut the round's upper circle at one more place
+/// than the lower one, and the insets of the side and the bottom are mated across the round
+/// piece by piece.
+///
+/// The sharp shell has the 9 faces, 18 edges and 12 vertices counted above (a notch wall that its
+/// seam cuts in two is joined before the shell). The round adds a face, a circle, a seam and a
+/// vertex, and each of its two circles keeps the cut at the turned seam: an edge and a vertex.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle and face picks, not ops geometry
+fn a_small_bottom_round_shells_where_the_seam_is_turned_clear_of_the_notch() {
+    crate::test_corpus::rig_fixes();
+    let rounded = |body: &Body, on: [f64; 3], round: f64| {
+        if round > 0.0 {
+            let rim = edge_at(body, on);
+            blend(body, Blend::Round, &[rim], &[round], &[], Corners::Filled).unwrap();
+        }
+    };
+    // the volume of the cup shelled 1 in and open at its top
+    let hollowed = |body: &Body, round: f64, counts: [usize; 3], case: &str| -> f64 {
+        let o = order(body);
+        let top = face(body, &o, |bx| {
+            (bx.min().z - 50.0).abs() < 1e-9 && (bx.max().z - 50.0).abs() < 1e-9
+        });
+        shell(body, &o, &[top], -1.0).unwrap_or_else(|e| panic!("{case}: {e:?}"));
+        let report = body.check(crate::CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{case}: {}", report.text);
+        assert!(body.is_manifold_solid().unwrap(), "{case}");
+        assert_eq!(body.to_record().unwrap().0.shells.len(), 1, "{case}");
+        assert_eq!(body.counts().unwrap(), counts, "{case}");
+        let radii = round_radii(body);
+        assert!(
+            same_radii(&radii, &[round][..usize::from(round > 0.0)]),
+            "{case}: {radii:?}"
+        );
+        volume(body)
+    };
+    let sharp = PI * 100.0 * 50.0
+        - 10.0 * discs_overlap(10.0, 1.2, 10.0)
+        - (PI * 81.0 * 49.0 - 11.0 * discs_overlap(9.0, 2.2, 10.0));
+    for at in [25.0, 45.0, 280.0] {
+        for round in [0.0, 0.5, 0.9, 1.0_f64] {
+            let case = format!("cylinder, round {round}, notch at {at}");
+            let counts = if round > 0.0 {
+                [10, 22, 15]
+            } else {
+                [9, 18, 12]
+            };
+            let body = notched_cylinder(at, 0.6131);
+            rounded(&body, [-6.0, -8.0, 0.0], round);
+            let got = hollowed(&body, round, counts, &case);
+            let want = sharp - ring_off_a_rim(10.0, round);
+            assert!(rel(got, want) < 1e-9, "{case}: {got:.10} want {want:.10}");
+        }
+    }
+    // at 0 degrees the first attempt builds, with no seam turned
+    let cone = |at: f64, counts: [usize; 3]| {
+        let (sa, ca) = det::sin_cos(at.to_radians());
+        let (s, c) = det::sin_cos(0.6131_f64);
+        let cup = crate::make_cone([0.0; 3], 8.0, 10.0, 50.0).unwrap();
+        cup.transform(&[
+            [c, s, 0.0, 0.0],
+            [-s, c, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ])
+        .unwrap();
+        let notch = make_cylinder([10.0 * ca, 10.0 * sa, 40.0], 1.2, 20.0).unwrap();
+        let cup = crate::boolean::boolean(cup, notch, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        rounded(&cup, [-4.8, -6.4, 0.0], 0.5);
+        hollowed(&cup, 0.5, counts, &format!("cone, notch at {at}"))
+    };
+    let (want, got) = (cone(0.0, [10, 20, 13]), cone(45.0, [10, 22, 15]));
+    assert!(rel(got, want) < 1e-9, "cone: {got:.10} want {want:.10}");
+}
+
 /// solidcraft#38034 on a hollow side: a 40 x 40 x 30 block with a Ø12 bore through it, a Ø2.4 x 6
 /// notch in the bore's bottom rim and the bore's top rim rounded 0.5 or 1, hollowed closed with
 /// a wall of 1. The round has no inset, and the bore's seam ends on it. The hollow is the block
