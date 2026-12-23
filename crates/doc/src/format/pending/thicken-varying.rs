@@ -12,5 +12,7 @@
 //! where it isn't the root. An older build writes both back as they came, whatever it did to the
 //! feature; where the thickness, the sheets or the component are not the same any more, this build
 //! drops them with a warning, and the sheet is `thickness` thick everywhere, as that build showed.
+//! Where they are the same, the model that build saved with the design (the sheet `thickness` thick
+//! everywhere) is not taken for the feature's, nor kept as the saved body: the design is evaluated.
 //! So it does with a feature given to `timeline.add` as a file has it, always: the ids don't say
 //! which design they are of.

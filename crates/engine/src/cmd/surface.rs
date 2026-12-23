@@ -11506,30 +11506,69 @@ mod tests {
     /// (1 outward: (11² − 10²)·π/4·20 = 105π, on which a thickness can't vary yet). `Other`, given
     /// a flat sheet 100 mm further along x at the same 1: 400, where the saved places would make
     /// it 11 thick rising to 13. Kept: `Left`, not touched, and `Renamed`, its sheet only given a new name.
+    /// The model in the file is 0.69.2's, which has those two 1 thick everywhere (400): it is no result
+    /// of theirs, so no body of it is kept in the design as saved, in a window or without one.
     #[test]
     fn a_varying_thickness_0_69_2_edited_around_is_dropped() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/thicken-varying-changed-0.69.2.sc");
-        let mut s = Session::default();
-        let opened = run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
-        let said = opened["warnings"].to_string();
-        // Built from its features: the file's own bodies are what 0.69.2 built.
-        let cold = Session::new((*s.doc).clone());
-        assert!(cold.model.results.iter().all(|r| r.error.is_none()), "{:?}", cold.model.results);
-        for (name, want, kept) in [
-            ("Changed", 800.0, false),
-            ("Curved", 105.0 * std::f64::consts::PI, false),
-            ("Other", 400.0, false),
-            ("Left", 800.0, true),
-            ("Renamed", 800.0, true),
-        ] {
-            let got = volume(&cold, &format!("{name} slab"));
-            assert!((got - want).abs() < want * 1e-6, "{name}: {got} for {want}");
-            let f = feature_in_file(&cold, name);
-            assert_eq!((f.get("varying").is_some(), f.get("distances_saved_with").is_some()), (kept, kept), "{f}");
-            let warned = said.contains(&format!("{name}: changed in an older SolidCraft"));
-            assert_eq!(warned, !kept, "{name}: {opened}");
+        for windowed in [false, true] {
+            let mut s = Session::default();
+            if windowed {
+                s.open_stale = Some(Box::new(|_| {}));
+            }
+            let opened = run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+            let said = opened["warnings"].to_string();
+            let rebuilt = s.settle_recheck(true).join(" ");
+            assert!(!said.contains("came out differently") && rebuilt.is_empty(), "windowed: {windowed}: {opened} {rebuilt}");
+            // 7 sketches, the 6 patches and the wall on them, and 5 Thickens: none added to keep a body
+            assert_eq!(s.doc.features.len(), 19, "windowed: {windowed}");
+            let cold = Session::new((*s.doc).clone());
+            for shown in [&s, &cold] {
+                assert!(shown.model.results.iter().all(|r| r.error.is_none()), "{:?}", shown.model.results);
+                for (name, want, kept) in [
+                    ("Changed", 800.0, false),
+                    ("Curved", 105.0 * std::f64::consts::PI, false),
+                    ("Other", 400.0, false),
+                    ("Left", 800.0, true),
+                    ("Renamed", 800.0, true),
+                ] {
+                    let got = volume(shown, &format!("{name} slab"));
+                    assert!((got - want).abs() < want * 1e-6, "{name}, windowed: {windowed}: {got} for {want}");
+                    let f = feature_in_file(shown, name);
+                    assert_eq!((f.get("varying").is_some(), f.get("distances_saved_with").is_some()), (kept, kept), "{f}");
+                    let warned = said.contains(&format!("{name}: changed in an older SolidCraft"));
+                    assert_eq!(warned, !kept, "{name}: {opened}");
+                }
+            }
+            assert!(said.contains("(1 mm, 3 mm)"), "{opened}");
         }
-        assert!(said.contains("(1 mm, 3 mm)"), "{opened}");
+    }
+
+    /// The model saved with a varying thickness says so, also in its format, which an older build
+    /// (one that builds the sheet 1 thick everywhere) then doesn't read: it would keep the 800 one
+    /// as a body of its own. Without the mark it is such a build's, and is not adopted. One thickness
+    /// is saved as before.
+    #[test]
+    fn a_saved_model_says_that_its_thickness_varies() {
+        for (thickness, format) in
+            [(along_x(0.0, 1.0, 20.0, 3.0), "solidcraft-model-cache/10+thicken-varying"), (json!(2), "solidcraft-model-cache/10")]
+        {
+            let mut s = Session::default();
+            square_sheet_20(&mut s);
+            let mut p = rising_1_to_3();
+            p["thickness"] = thickness;
+            run(&mut s, "surface.thicken", p);
+            let varies = format.ends_with("varying");
+            let mut saved = s.model.saved(&s.doc).unwrap();
+            assert!(solidcraft_doc::Model::adopt(&s.doc, &saved).is_ok(), "{format}");
+            let bytes = solidcraft_io::write_design_container_with_cache(&s.doc, solidcraft_io::DesignCompression::Fast, None, Some(&saved)).unwrap();
+            let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+            let manifest: Value = serde_json::from_reader(archive.by_name("cache/model.json").unwrap()).unwrap();
+            assert_eq!(manifest["format"], format);
+            assert_eq!(saved.records.as_object_mut().unwrap().remove("thicken_varying_records").is_some(), varies);
+            assert_eq!(saved.supports_thicken_varying(&s.doc), !varies);
+            assert_eq!(solidcraft_doc::Model::adopt_from_another_build(&s.doc, &saved).is_err(), varies, "{format}");
+        }
     }
 
     /// A Thicken saved by a later build with a third place (#34045) says so and builds nothing: this

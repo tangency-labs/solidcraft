@@ -8,17 +8,16 @@ use sha2::{Digest, Sha256};
 use solidcraft_doc::{ModelState, SavedModel};
 
 const FORMAT: &str = "solidcraft-model-cache/10";
-// Only caches with drafted or separate walls need a reader that understands them. A reader
-// that sees the old format could turn the difference into permanent base features. A design
-// with both names both, so a reader that knows only one of them evaluates it again.
-fn model_format(records: &Value) -> &'static str {
+// Only caches with drafted or separate walls, or a Thicken whose thickness varies, need a reader
+// that understands them. A reader that sees the old format could turn the difference into
+// permanent base features. A design with several names each, in this order, so a reader that
+// doesn't know one of them evaluates it again.
+const NAMED_RECORDS: [(&str, &str); 3] =
+    [("rib_draft_records", "+rib-draft"), ("rib_new_body_records", "+rib-new-body"), ("thicken_varying_records", "+thicken-varying")];
+
+fn model_format(records: &Value) -> String {
     let has = |key: &str| records.get(key).and_then(Value::as_u64) == Some(1);
-    match (has("rib_draft_records"), has("rib_new_body_records")) {
-        (true, true) => "solidcraft-model-cache/10+rib-draft+rib-new-body",
-        (true, false) => "solidcraft-model-cache/10+rib-draft",
-        (false, true) => "solidcraft-model-cache/10+rib-new-body",
-        (false, false) => FORMAT,
-    }
+    NAMED_RECORDS.iter().filter(|(key, _)| has(key)).fold(FORMAT.to_string(), |format, (_, name)| format + name)
 }
 
 const PRODUCER: &str = "solidcraft-truck-adapter/4";
@@ -792,7 +791,7 @@ impl Encoded {
             } else {
                 evaluation()
             },
-            format: model_format(records),
+            format: &model_format(records),
             kernel: &kernel,
             model: records,
             payload: digest(&data),
@@ -854,8 +853,8 @@ pub enum CacheStanding {
 fn standing(manifest: &Value, document: &[u8]) -> Option<CacheStanding> {
     let kernel = solidcraft_kernel::persistent_cache_kernel()?;
     let is = |key: &str, value: &str| manifest.get(key).and_then(Value::as_str) == Some(value);
-    if !(is("format", model_format(manifest.get("model")?)) && is("producer", PRODUCER) && is("kernel", &kernel) && is("document", &digest(document)))
-    {
+    let format = model_format(manifest.get("model")?);
+    if !(is("format", &format) && is("producer", PRODUCER) && is("kernel", &kernel) && is("document", &digest(document))) {
         return None;
     }
     let ours =
