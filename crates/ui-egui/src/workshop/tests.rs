@@ -644,7 +644,7 @@ fn hostile_library_indexes_are_refused_without_panicking() {
 fn library_artwork_verifies_before_display() {
     let (art, bytes) = super::browser::fixture_artwork().unwrap();
     let picture = super::browser::decode_artwork(&art, &bytes).unwrap();
-    assert_eq!(picture.size(), [128, 64]);
+    assert_eq!(picture.resolution(), [128, 64]);
     let mut bad = art.clone();
     bad.size += 1;
     assert!(super::browser::decode_artwork(&bad, &bytes).is_none());
