@@ -435,6 +435,22 @@ fn a_chamfer_or_round_in_an_inside_corner_of_a_notch_adds_its_material() {
     }
 }
 
+/// Beside the end of a bend, in a corner a cut of the flat left right on the bend's tangent line, a
+/// chamfer would fill in metal that neither the panel nor the bend can fold: refused with the
+/// reason, and the sheet stays as it was (#37307).
+#[test]
+fn a_chamfer_beside_the_end_of_a_bend_is_refused_not_dropped() {
+    let mut s = plate();
+    run(&mut s, "sheet.flange", json!({"type": "edge", "edges": [[50, 60, T]], "height": 20}));
+    run(&mut s, "sheet.unfold", json!({}));
+    // The bend's tangent line lies its radius and the thickness in from the flange's outer face.
+    engrave(&mut s, "Corner", T, [60.0, 56.0], [120.0, 120.0], T, true);
+    let v = exact_volume(&s);
+    let e = s.execute("solid.chamfer", &json!({"edges": [[60, 56, 1]], "distance": 3})).err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(e.contains("can't be kept in the sheet yet: it reaches a bend or a seam"), "{e}");
+    assert!((exact_volume(&s) - v).abs() < 1e-9 * v, "the sheet changed");
+}
+
 /// Through-thickness rounds in a cutout ending on the bend's tangent line stay in the flat
 /// panel. Each round puts back the part of a square outside a quarter circle (#27298).
 #[test]

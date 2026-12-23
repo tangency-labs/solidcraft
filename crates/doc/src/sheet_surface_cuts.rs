@@ -43,6 +43,7 @@
 //! chart: each piece folds and lies flat where the panel does. A cut that leaves the sheet in
 //! several pieces says nothing of it: every piece is as much the sheet as any other.
 
+use cad_geom::circle_points::off_line;
 use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::topology::TopoLoop;
@@ -2729,9 +2730,15 @@ fn given_back(
             (zone.panels.get(1) == Some(&p)).then_some((zone.far, zone.near))
         };
         let Some(([a, b], [c, _])) = line else { return Ok(None) };
-        let Some(d) = (b - a).normalized() else { return Ok(None) };
-        let toward = if (c - a).dot(d.perp()) > 0.0 { d.perp() } else { -d.perp() };
-        if flat.iter().flat_map(|g| &g.outer.segs).flat_map(|s| extremes(s, &[toward])).any(|x| (x - a).dot(toward) > near) {
+        // How far a point lies past the tangent line, on the bend's side.
+        let length = a.dist(b);
+        if length <= tol {
+            return Ok(None);
+        }
+        let along = (b - a) / length;
+        let bend_side = off_line(a, along, c).signum();
+        let past = |x: Vec2| off_line(a, along, x) * bend_side;
+        if flat.iter().flat_map(|g| &g.outer.segs).flat_map(|s| extremes(s, &[along.perp()])).any(|x| past(x) > near) {
             return Ok(None);
         }
     }
