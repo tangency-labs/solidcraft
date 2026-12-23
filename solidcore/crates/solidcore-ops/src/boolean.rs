@@ -712,6 +712,36 @@ pub fn union_all(bodies: Vec<Body>) -> Result<Body> {
     union_all_with(bodies, Contract::Closed)
 }
 
+/// Fit every tool outside all supports before uniting the survivors. The difference
+/// distributes over the union, but only in this order can we name a tool that would
+/// disappear entirely. A single tool keeps its own history without an extra union.
+/// No tools give `None`.
+/// The routed operations carry the caller's body handles and history through each step.
+///
+/// # Errors
+/// The first failed operation, or `consumed` with the zero-based tool index and the
+/// support whose subtraction left it empty.
+pub fn trim_and_union<T, S, E>(
+    mut tools: Vec<T>,
+    supports: &[S],
+    mut cut: impl FnMut(&T, &S) -> std::result::Result<Option<T>, E>,
+    consumed: impl FnOnce(usize, &S) -> E,
+    unite: impl FnOnce(&[&T]) -> std::result::Result<T, E>,
+) -> std::result::Result<Option<T>, E> {
+    for (index, tool) in tools.iter_mut().enumerate() {
+        for support in supports {
+            let Some(remainder) = cut(tool, support)? else {
+                return Err(consumed(index, support));
+            };
+            *tool = remainder;
+        }
+    }
+    if tools.len() < 2 {
+        return Ok(tools.pop());
+    }
+    unite(&tools.iter().collect::<Vec<_>>()).map(Some)
+}
+
 /// Whether the kernel's certified cusp heal ([`kernel_heal_curve_cusps`]) changed `b`: it trims,
 /// splits or refits B-spline edge curves and UV trims that fail `SmBSplineCurve` tests 13 and
 /// 14, within the tolerances `b` already has and raising none.
@@ -1055,6 +1085,22 @@ mod tests {
 
     fn all_fixes() {
         session::set_thread_fixes(solidcore::kernel::UpstreamFixes::NAMES.iter().copied()).unwrap();
+    }
+
+    #[test]
+    fn trim_and_union_reports_a_tool_consumed_by_successive_cuts() {
+        // A bit for each region. Only the second tool disappears, on the second cut.
+        let result = trim_and_union(
+            vec![0b111u8, 0b110],
+            &[0b010u8, 0b100],
+            |tool, support| {
+                let rest = *tool & !*support;
+                Ok((rest != 0).then_some(rest))
+            },
+            |index, support| (index, *support),
+            |_| panic!("a lost tool must be reported before the union"),
+        );
+        assert_eq!(result, Err((1, 0b100)));
     }
 
     #[test]

@@ -790,3 +790,32 @@ fn a_ring_torus_step_import_saved_by_0_67_1_opens_closed_with_nothing_to_say() {
     let got = measured["total"]["volume_mm3"].as_f64().unwrap();
     assert!((got - want).abs() < 1e-6, "{got} against {want}");
 }
+
+/// `tiny-rounds-stepped-bar-0.70.0.sc`, saved by SolidCraft 0.70.0, is the import of
+/// `tests/step-regressions/tiny_rounds_stepped_bar.step`: a stepped bar 1 mm deep with two of its
+/// edges rounded 0.008 mm, in a file stating 0.01 mm. 0.70.0 left the two rounds out, so the
+/// design holds 9 flat faces and no volume.
+///
+/// The design is first shown as saved, then read again from the STEP text it carries as the closed
+/// solid of 11 faces: `8 + 3.5 u - u^2` with sharp corners, where `u = r (sqrt 2 - 1)`, less
+/// `r^2 (tan(pi / 8) - pi / 8)` for each round.
+#[test]
+fn a_bar_with_tiny_rounds_saved_open_by_0_70_0_becomes_a_solid() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/tiny-rounds-stepped-bar-0.70.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let m = run(&mut s, "inspect.measure", json!({}));
+    let bar = &m["bodies"][0];
+    assert!(bar["closed"] == false && bar["faces"] == 9 && bar["volume_mm3"].is_null(), "shown as saved: {m}");
+    s.settle_recheck(true);
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    let m = run(&mut s, "inspect.measure", json!({}));
+    let bar = &m["bodies"][0];
+    assert!(m["bodies"].as_array().unwrap().len() == 1 && bar["closed"] == true && bar["faces"] == 11, "{m}");
+    let r = 0.008;
+    let t = std::f64::consts::SQRT_2 - 1.0;
+    let u = r * t;
+    let volume = 8.0 + 3.5 * u - u * u - 2.0 * r * r * (t - std::f64::consts::FRAC_PI_8);
+    let got = bar["volume_mm3"].as_f64().unwrap();
+    assert!((got - volume).abs() < 1e-8, "{got} against {volume}");
+}
