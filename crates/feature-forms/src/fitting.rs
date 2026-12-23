@@ -676,14 +676,8 @@ mod tests {
             assert!(fit.sampled_deviation <= 0.05 && fit.patches.len() == cage.faces.len(), "{}", fit.sampled_deviation);
             for charts in cage.edge_charts_many(&cage.edges().unwrap()).unwrap() {
                 let [a, b] = charts.as_slice() else { panic!("a closed cage has two charts at each edge") };
-                let point = |chart: &super::EdgeChart, t: f64| {
-                    let [u, v] = std::array::from_fn(|axis| chart.uv[0][axis] * (1.0 - t) + chart.uv[1][axis] * t);
-                    fit.patches[chart.face].eval(u, v).unwrap()
-                };
-                for i in 0..=32 {
-                    let t = i as f64 / 32.0;
-                    assert!(point(a, t).dist(point(b, t)) < 1e-10);
-                }
+                let gap = fit.patches[a.face].widest_gap_along(a.uv, &fit.patches[b.face], b.uv, 32).unwrap();
+                assert!(gap < 1e-10, "{gap}");
             }
         }
     }
@@ -910,14 +904,8 @@ mod tests {
         }
         for charts in cage.edge_charts_many(&cage.edges().unwrap()).unwrap() {
             let [a, b] = charts.as_slice() else { panic!("closed Sphere needs both source charts") };
-            let point = |chart: &super::EdgeChart, t: f64| {
-                let [u, v] = std::array::from_fn(|axis| chart.uv[0][axis] * (1.0 - t) + chart.uv[1][axis] * t);
-                fit.patches[chart.face].eval(u, v).unwrap()
-            };
-            for i in 0..=32 {
-                let t = i as f64 / 32.0;
-                assert!(point(a, t).dist(point(b, t)) < 1e-10);
-            }
+            let gap = fit.patches[a.face].widest_gap_along(a.uv, &fit.patches[b.face], b.uv, 32).unwrap();
+            assert!(gap < 1e-10, "{gap}");
         }
     }
     #[test]

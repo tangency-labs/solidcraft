@@ -143,9 +143,9 @@ pub(crate) fn fit(
                     if let Some((domain, starts, surface)) = &across
                         && deviation > worst
                         && deviation <= LOOSEST_TOLERANCE
-                        && let Some([u, v]) = uv::project_with(surface, domain, starts, target, Some(at_uv), tolerance)
+                        && let Some(nearest) = uv::distance_with(surface, domain, starts, target, Some(at_uv), tolerance)
                     {
-                        deviation = patch.eval(u, v).map_err(|e| bad(&e.to_string()))?.dist(target);
+                        deviation = nearest;
                     }
                     if deviation > worst {
                         worst = deviation;

@@ -3688,16 +3688,9 @@ mod tests {
         let rim = open.boundary_loops().unwrap().remove(0);
         for mode in [FillMode::Automatic, FillMode::Minimal] {
             let cage = open.fill_boundaries(&[[rim[0], rim[1]]], mode).unwrap();
-            // The volume inside the limit surface, by the divergence theorem over its fine mesh.
+            // The limit surface's own volume, from its fine mesh.
             let mesh = cage.mesh(3).unwrap();
-            let volume: f64 = mesh
-                .triangles
-                .iter()
-                .map(|t| {
-                    let [a, b, c] = t.map(|v| mesh.positions[v as usize]);
-                    a.dot(b.cross(c)) / 6.0
-                })
-                .sum();
+            let (volume, _) = cad_geom::mass::closed_surface_volume(&mesh.positions, mesh.triangle_indices()).unwrap();
             let definition = Definition {
                 placement: Default::default(),
                 cage,
