@@ -2003,9 +2003,9 @@ impl Marks {
         let paint = |(texture, area): (egui::TextureId, Rect), part: Rect| {
             let part = part.intersect(area);
             if part.is_positive() {
-                let uv = |p: Pos2| Pos2::new((p.x - area.min.x) / area.width(), (p.y - area.min.y) / area.height());
+                let picture = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
                 let mut mesh = egui::Mesh::with_texture(texture);
-                mesh.add_rect_with_uv(part, Rect::from_min_max(uv(part.min), uv(part.max)), WHITE);
+                mesh.add_rect_with_uv(part, egui::emath::RectTransform::from_to(area, picture).transform_rect(part), WHITE);
                 painter.add(egui::Shape::mesh(mesh));
             }
         };
