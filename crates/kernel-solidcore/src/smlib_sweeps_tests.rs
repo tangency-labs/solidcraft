@@ -722,6 +722,93 @@ fn a_twisted_sweep_builds_circles_about_its_path_as_exact_cylinders() {
     close(volume(&b), PI * 1.25, 1e-6, "twisted circle off the axis");
 }
 
+/// A section between radii 5 and 5.2 about the origin and the lines y = ±1.5, right of the
+/// origin, and its area.
+fn groove_section() -> (Region2, f64) {
+    let (r0, r1, h) = (5.0f64, 5.2f64, 1.5f64);
+    let at = |r: f64| (r * r - h * h).sqrt();
+    let half = |r: f64| (h / r).det_asin();
+    let outline = Loop2 {
+        segs: vec![
+            Seg2::Line { a: Vec2::new(at(r0), -h), b: Vec2::new(at(r1), -h) },
+            Seg2::Arc { center: Vec2::ZERO, radius: r1, start: -half(r1), sweep: 2.0 * half(r1) },
+            Seg2::Line { a: Vec2::new(at(r1), h), b: Vec2::new(at(r0), h) },
+            Seg2::Arc { center: Vec2::ZERO, radius: r0, start: half(r0), sweep: -2.0 * half(r0) },
+        ],
+    };
+    // the area under each arc out to the axis less the other's
+    let under = |r: f64| h * at(r) + r * r * half(r);
+    (region(outline), under(r1) - under(r0))
+}
+
+/// A groove along a bore whose inner arc lies on the bore, twisted up the bore by up to three
+/// turns either way: past a whole turn less the arc no one cylinder face can carry the wall swept
+/// from an arc, and left a spline within nanometres of the bore the cut or its copies failed. The
+/// walls from both arcs are cylinders however far the groove turns, every wall keeps its profile
+/// segment, and six of them cut from the tube leave its volume less six section areas times the
+/// length (a twist keeps the area).
+#[test]
+fn a_groove_twisted_past_a_whole_turn_cuts_a_bore_it_lies_on() {
+    let (section, area) = groove_section();
+    let length = 40.0;
+    let up = [crate::PathSeg::Line { a: Vec3::ZERO, b: Vec3::new(0.0, 0.0, length) }];
+    let tube = crate::extrude(&Plane::XY, &[ring(10.0, 5.0)], 0.0, length).unwrap().pop().unwrap();
+    for (deg, pieces) in [(300.0f64, 1), (360.0, 2), (-540.0, 3), (1080.0, 5)] {
+        let ctl = crate::SweepOptions { twist: deg.to_radians(), ..Default::default() };
+        let tool = crate::sweep_with(&Plane::XY, &section, &up, &ctl).unwrap();
+        close(volume(&tool), area * length, 1e-6, &format!("{deg} deg tool"));
+        assert_eq!((z_cylinders(&tool, 5.0), z_cylinders(&tool, 5.2)), (pieces, pieces), "{deg} deg");
+        let mut want = vec![cap(false), cap(true), profile(0), profile(2)];
+        for _ in 0..pieces {
+            want.extend([profile(1), profile(3)]);
+        }
+        want.sort();
+        assert_eq!(origins(&tool), want, "{deg} deg");
+        let mut grooved = tube.clone();
+        for i in 0..6 {
+            let (sin, cos) = (f64::from(i) * PI / 3.0).det_sin_cos();
+            let turned = Plane::new(Vec3::ZERO, Vec3::new(cos, sin, 0.0), Vec3::new(-sin, cos, 0.0)).unwrap();
+            let tool = crate::sweep_with(&turned, &section, &up, &ctl).unwrap();
+            grooved = crate::boolean(&grooved, &tool, crate::BoolOp::Cut).unwrap().unwrap();
+        }
+        assert_eq!((grooved.shell_count(), grooved.validity()), (1, Vec::<String>::new()), "{deg} deg");
+        close(volume(&grooved), (75.0 * PI - 6.0 * area) * length, 1e-8, &format!("{deg} deg grooved"));
+    }
+}
+
+/// The wall of an arc about a straight path that turns further than one cylinder face may is
+/// several faces, and each keeps the arc as its profile segment: a wide arc's wall, cut across the
+/// arc as well as along the twist, a surface swept from the arc alone, and the run of a
+/// path up to a corner.
+#[test]
+fn every_face_of_a_far_twisted_round_wall_keeps_its_profile_segment() {
+    let up = [crate::PathSeg::Line { a: Vec3::ZERO, b: Vec3::new(0.0, 0.0, 40.0) }];
+    let arc = Seg2::Arc { center: Vec2::ZERO, radius: 5.0, start: 30f64.to_radians(), sweep: 300f64.to_radians() };
+    let chord = Seg2::Line { a: arc.end(), b: arc.start() };
+    let ctl = crate::SweepOptions { twist: 400f64.to_radians(), ..Default::default() };
+    let count = |b: &Body, want: &str| origins(b).iter().filter(|o| *o == want).count();
+
+    let solid = crate::sweep_with(&Plane::XY, &region(Loop2 { segs: vec![arc, chord] }), &up, &ctl).unwrap();
+    // the segment's area: the sector's, and the triangle's between its ends and the centre
+    let area = 0.5 * 25.0 * (300f64.to_radians() + 60f64.to_radians().det_sin());
+    close(volume(&solid), area * 40.0, 1e-6, "wide arc");
+    let round = z_cylinders(&solid, 5.0);
+    assert!(round > 2, "cut across the arc too: {round}");
+    assert_eq!((count(&solid, &profile(0)), count(&solid, "[]")), (round, 0), "{:?}", origins(&solid));
+
+    let sheet = crate::sweep_sheet_with(&Plane::XY, &[vec![arc]], &up, &ctl).unwrap();
+    assert_eq!((sheet.face_count(), count(&sheet, &profile(0))), (round, round), "{:?}", origins(&sheet));
+
+    let (section, _) = groove_section();
+    let corner = [up[0], crate::PathSeg::Line { a: Vec3::new(0.0, 0.0, 40.0), b: Vec3::new(40.0, 0.0, 40.0) }];
+    let ctl = crate::SweepOptions { twist: 1080f64.to_radians(), ..Default::default() };
+    let bent = crate::sweep_with(&Plane::XY, &section, &corner, &ctl).unwrap();
+    // 540 degrees up to the corner, in three faces an arc; the run past the corner is skinned
+    // whole, one wall an arc.
+    assert_eq!((z_cylinders(&bent, 5.0), z_cylinders(&bent, 5.2)), (3, 3));
+    assert_eq!((count(&bent, &profile(1)), count(&bent, &profile(3))), (4, 4), "{:?}", origins(&bent));
+}
+
 #[test]
 fn a_sweep_follows_the_whole_path_from_a_profile_drawn_part_way_along_it() {
     // A line up the left side of a rounded rectangle, then its corner arc (radius 5), with a

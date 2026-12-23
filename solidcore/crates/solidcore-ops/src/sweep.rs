@@ -3800,8 +3800,9 @@ pub fn sweep_stations(profile: &[Curve], stations: &[Affine], end: Ends) -> Resu
 /// The skin through `curves` (`counts[i]` curves a section, interpolated across the sections at
 /// `degree`, the ends capped when `cap`: `SmApiCreateSkinPrimitive`), the sections the profile
 /// placed by each of `stations`, each side wall swept from profile arcs that every station
-/// carries onto one cylinder made that cylinder where it is proved to lie on it. `arcs` names,
-/// per profile curve (a section's curves in order), the arc it is (`(centre, axis, radius)`),
+/// carries onto one cylinder made that cylinder where it is proved to lie on it (in several faces
+/// where it turns too far about the axis for one). `arcs` names, per profile curve (a section's
+/// curves in order), the arc it is (`(centre, axis, radius)`),
 /// `None` for any other curve; which arcs the stations carry onto a cylinder is the kernel's
 /// test (`arc_round_wall`), and a wall that is not proved on its cylinder, or whose replacement
 /// fails, stays the skin's B-spline (`solidcore::sweep::skin_round_walls`). With no such arc,
