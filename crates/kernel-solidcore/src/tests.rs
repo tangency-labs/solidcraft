@@ -3276,6 +3276,41 @@ fn a_cut_by_a_screwed_disc_touching_a_groove_is_refused_not_returned_unchanged()
     }
 }
 
+/// Issue #37611: a round wire, sketched square to the axis, coiled 1e-7 to 4e-6 past touching a
+/// rod or a bore on its axis. These sizes were refused as a screw wall lying along the other
+/// body's ("the two bodies meet along an edge of a screw-swept wall"). What the wire shares with
+/// the ring, or puts past it, is a crescent at most `d` wide and about `2 sqrt(2 d r)` long times
+/// its rise, under 1e-7 of the ring: so a wire inside a rod adds nothing to it, and one outside
+/// it, or in a ring's bore, takes nothing away.
+#[test]
+fn a_round_coil_a_hair_past_touching_a_rod_or_a_bore_is_combined_with_it() {
+    let xy = Plane { origin: Vec3::new(0.0, 0.0, 1.0), x: Vec3::X, y: Vec3::Y };
+    // the operation; the ring's outer radius, bore and height; the wire's centre and radius, its
+    // pitch and turns
+    for (op, outer, bore, height, centre, wire, pitch, turns) in [
+        (BoolOp::Union, 8.489, 0.0, 14.772515540633739, [-0.4528829998893538, -6.776759662317002], 1.6971253730177434, 4.689132397299126, 2.0),
+        (BoolOp::Cut, 10.973, 0.0, 7.196237321685958, [-10.500124078920473, -6.007583080072946], 1.1242584727348839, 2.9477203762161905, 1.0),
+        (BoolOp::Cut, 5.444, 0.0, 9.670071132658626, [5.669761890128191, 3.866211815014913], 1.4184927988519964, 4.833085534954633, 1.0),
+        (BoolOp::Cut, 14.589, 6.589, 11.079510349639206, [2.9728390703789416e-16, 4.855014641688931], 1.7339893583110688, 5.47466500782153, 1.025),
+    ] {
+        let case = format!("wire {wire}, ring {outer} with bore {bore}, {op:?}");
+        let mut ring = cylinder(Vec3::ZERO, Vec3::Z, outer, height).unwrap();
+        if bore > 0.0 {
+            let hole = cylinder(Vec3::new(0.0, 0.0, -1.0), Vec3::Z, bore, height + 2.0).unwrap();
+            ring = boolean(&ring, &hole, BoolOp::Cut).unwrap().unwrap();
+        }
+        let section = Region2 { outer: Loop2::circle(Vec2::new(centre[0], centre[1]), wire), holes: Vec::new() };
+        let coil = sweep_helix(&xy, &section, Vec3::ZERO, Vec3::Z, pitch, turns).unwrap();
+        // square to the axis the section keeps its area: it holds that times its rise
+        let held = measure(&coil).unwrap().volume;
+        assert!(rel(held, PI * wire * wire * pitch * turns) < 1e-6, "{case}: the wire holds {held}");
+        let made = boolean(&ring, &coil, op).unwrap_or_else(|e| panic!("{case}: {e}")).unwrap();
+        crate::validation::check_kept(&made).unwrap_or_else(|e| panic!("{case}: {e}"));
+        let v = measure(&made).unwrap().volume;
+        assert!(rel(v, PI * (outer * outer - bore * bore) * height) < 1e-7, "{case}: {v}");
+    }
+}
+
 /// Issue #23809: a coil whose section has an edge on the axis (a 4 x 2 rectangle from the axis
 /// out, pitch 8, 3 turns) was refused with "SMLib failed (status 1001)". It builds, its walls
 /// meeting along the axis, with Pappus' volume `2 pi * 3 * 8 * 2 = 96 pi` (the geometry is
