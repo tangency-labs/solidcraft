@@ -100,10 +100,25 @@ fn invalid(e: solidcore_record::brep::Invalid) -> Error {
 /// - those of [`split_faces`], [`Body::to_record`], [`Body::from_record_bare`], the body's
 ///   transform and [`crate::boolean::union_all`].
 pub fn swept_volume(body: &Body, motion: &Motion) -> Result<Body> {
+    swept(body, motion, true)
+}
+
+/// [`swept_volume`] where the body's own faces make it, without [`another_way`] round where they
+/// do not join. For a caller that can use [`swept_parts`] as well as the solid: the other ways take
+/// several unions each, the parts none.
+///
+/// # Errors
+/// Those of [`swept_volume`].
+pub fn swept_volume_direct(body: &Body, motion: &Motion) -> Result<Body> {
+    swept(body, motion, false)
+}
+
+/// [`swept_volume`], with the other ways round to it (`other_ways`) or without.
+fn swept(body: &Body, motion: &Motion, other_ways: bool) -> Result<Body> {
     let motion = motion.checked().map_err(refused)?;
     let (cut, traced) = cut_at_characteristics(body, &motion)?;
     let swept = swept_from_cut(&cut, &motion).or_else(|e| {
-        if !unjoined(&e) {
+        if !other_ways || !unjoined(&e) {
             return Err(e);
         }
         match another_way(body, &cut, &motion) {
