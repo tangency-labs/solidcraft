@@ -5117,7 +5117,13 @@ fn a_boss_foot_round_a_hair_wider_than_its_ledge_is_refused() {
     let b = boss_on_a_disc();
     let p = 2.5 * std::f64::consts::FRAC_1_SQRT_2;
     let e = edge_at(&b, [p, p, 5.0]);
-    assert!(blend(&b, Blend::Round, &[e], &[2.51], &[], Corners::Filled).is_err());
+    match blend(&b, Blend::Round, &[e], &[2.51], &[], Corners::Filled) {
+        Err(Error::TooLarge { size, .. }) => assert!(
+            size > 0.0 && size <= 2.5,
+            "a size that fits the ledge of 2.5: {size}"
+        ),
+        other => panic!("{other:?}"),
+    }
 }
 
 /// The step of [`a_round_wider_than_a_step_rolls_on_the_step_s_sharp_rim`] built from cylinders
