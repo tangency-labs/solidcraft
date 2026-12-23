@@ -287,9 +287,11 @@ fn a_lug_saved_with_its_tip_left_behind_keeps_its_shape() {
 }
 
 /// A lug's round tip made by joining a cylinder can't always be taken off to follow a side: with
-/// sides nearly parallel they meet far away, and a bore cuts it. The side moved in cuts the tip
-/// then, as up to 0.70.0, and isn't refused. Moved out it would leave a step there: refused. The
-/// last lug, its numbers rounded, gives 5032.6115 mm³ in 0.69.0 and 0.70.0.
+/// sides nearly parallel they meet far away. The side moved in cuts the tip then, as up to 0.70.0,
+/// and isn't refused. Moved out it would leave a step there: refused. With sides at 5 degrees the
+/// tip follows, 8.6 mm for a move of 1.5: past the lug's own bore, which would be gone, so the side
+/// cuts the tip there too, and a move of 0.3 keeps the bore and takes the tip along. The last lug,
+/// its numbers rounded, gives 5032.6115 mm³ in 0.69.0 and 0.70.0.
 #[test]
 fn a_side_whose_round_tip_cannot_follow_cuts_the_tip() {
     let lug = |base: f64, x: f64, y: f64, l: f64, r: f64| {
@@ -300,22 +302,25 @@ fn a_side_whose_round_tip_cannot_follow_cuts_the_tip() {
         run(&mut s, "solid.cylinder", json!({"base": [l, 0, 0], "axis": [0, 0, 1], "radius": r, "height": 8, "operation": "join"}));
         s
     };
-    for degrees in [1.0_f64, 2.0] {
-        let (r, l, d, h) = (5.0, 56.0, 1.5, degrees.to_radians());
+    for (degrees, d) in [(1.0_f64, 1.5), (2.0, 1.5), (5.0, 1.5), (5.0, 0.3)] {
+        let (r, l, h) = (5.0, 56.0, degrees.to_radians());
         let (base, x, y) = ((h.det_sin() * l + r) / h.det_cos(), l + r * h.det_sin(), r * h.det_cos());
-        let (_, stays, _) = lug_volumes(r, l, h, d);
+        let (_, stays, follows) = lug_volumes(r, l, h, d);
         let on = json!([[x / 2.0, (base + y) / 2.0, 4]]);
         for bore in [0.0, 2.0] {
             let mut s = lug(base, x, y, l, r);
             if bore > 0.0 {
                 run(&mut s, "solid.cylinder", json!({"base": [l, 0, 0], "axis": [0, 0, 1], "radius": bore, "height": 8, "operation": "cut"}));
             }
-            let whole = sheet(&mut s).0;
-            let out = s.execute("solid.offset_face", &json!({"faces": on, "distance": d}));
-            assert!(out.is_err() && rel(sheet(&mut s).0, whole) < 1e-9, "{degrees} {bore}: moved out");
+            let (whole, faces) = sheet(&mut s);
+            if degrees == 2.0 {
+                let out = s.execute("solid.offset_face", &json!({"faces": on, "distance": d}));
+                assert!(out.is_err() && rel(sheet(&mut s).0, whole) < 1e-9, "{degrees} {bore}: moved out");
+            }
             run(&mut s, "solid.offset_face", json!({"faces": on, "distance": -d}));
-            let (volume, want) = (sheet(&mut s).0, stays - std::f64::consts::PI * bore * bore * 8.0);
-            assert!(rel(volume, want) < 1e-6, "{degrees} {bore}: {volume} against {want}");
+            let ((volume, now), can_follow) = (sheet(&mut s), degrees == 5.0 && (bore == 0.0 || d < 1.0));
+            let want = if can_follow { follows } else { stays } - std::f64::consts::PI * bore * bore * 8.0;
+            assert!(rel(volume, want) < 1e-6 && now == faces, "{degrees} {d} {bore}: {volume} with {now} faces, against {want}");
         }
     }
     let mut s = lug(6.932, 56.765663, 5.0813, 56.6, 5.084);
