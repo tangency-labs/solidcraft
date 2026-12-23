@@ -3738,6 +3738,7 @@ impl CircularCrossSectionFsg {
             deriv_surfs: Some([d0.as_ref(), d1.as_ref()]),
             degree: 3,
             section_params: None,
+            homogeneous_spacing: false,
         };
         let fillet_surface = BSplineSurface::create_skinned_surface(k, &sections, opts)?;
 
