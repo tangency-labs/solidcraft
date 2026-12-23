@@ -1,1 +1,1 @@
-offset: a stop of the surface intersector on a C0 knot line within the tolerance of the last stop is passed over (#36654)
+offset: the surface intersector, stopped on one surface's C0 knot line, passes over the other surface's within the tolerance of it (#36654)
