@@ -103,7 +103,8 @@ fn pin_through_a_sleeve(s: &mut Session, hexagonal: bool) {
 /// takes as touching: one body A of two separate pieces. This build proves the gap (the boolean
 /// family's pending `boolean-contact-trim-hulls-piece-normals.txt`), so the pin joins the block
 /// alone and the sleeve stays its own body. Opened, the design is shown as saved, the rebuild
-/// says it came out differently and keeps it, and Undo shows it rebuilt as built fresh here.
+/// says it came out differently and keeps it (the sleeve in A, as saved, and not once more as the
+/// body the rebuild makes of it), and Undo shows it rebuilt as built fresh here.
 ///
 /// By hand: the sleeve is `pi (8^2 - 5.05^2) 20`; the block's body is 4000 and the pin above
 /// z = 0, `29 * 75 sqrt(3) / 2` for the hexagon and `25 pi (30 - sqrt(1 + 1 / 1200^2))` for the

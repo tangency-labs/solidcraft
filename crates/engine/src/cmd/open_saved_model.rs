@@ -671,13 +671,20 @@ fn edited_before_known(body: &str, why: &str) -> String {
     )
 }
 
-/// The body `name` and the pieces `rebuilt` separated from it that `saved` does not have.
+/// The body `name` and the bodies of `rebuilt` that `saved` has in it and not on their own: the
+/// pieces separated from it, and a body a join made part of it when the design was saved and no
+/// longer does (#34448), which lies wholly in the saved `name`.
 fn with_pieces(saved: &ModelState, rebuilt: &ModelState, name: &str) -> std::collections::BTreeSet<String> {
     let mut names = std::collections::BTreeSet::from([name.to_string()]);
+    let whole = saved.body(name);
     for _ in 0..rebuilt.bodies.len() {
         let mut changed = false;
         for piece in &rebuilt.bodies {
-            if saved.body(&piece.name).is_none() && piece.split_from.as_ref().is_some_and(|parent| names.contains(parent)) {
+            if saved.body(&piece.name).is_none()
+                && !names.contains(&piece.name)
+                && (piece.split_from.as_ref().is_some_and(|parent| names.contains(parent))
+                    || whole.is_some_and(|whole| lies_in(&piece.body, &whole.body)))
+            {
                 changed |= names.insert(piece.name.clone());
             }
         }
