@@ -19,7 +19,8 @@ use solidcore::geom::tol::{
 use solidcore::heal::gap::GapFunction;
 use solidcore::intersect::point_class::{PointClassType, PointClassification};
 use solidcore::mass::integrator::properties::{
-    brep_area_about, brep_area_about_prepared, brep_mass_properties_estimated,
+    brep_area_about, brep_area_about_prepared, brep_clearly_encloses_volume,
+    brep_clearly_encloses_volume_prepared, brep_mass_properties_estimated,
     brep_mass_properties_estimated_prepared, edge_length, face_area, face_area_prepared,
     face_centroid, face_centroid_prepared, face_centroids_prepared, region_material, AreaAbout,
     EstimatedMassProperties, MassPropertyRequest, PropertyAttributes,
@@ -1127,6 +1128,22 @@ impl Body {
             products: array(r.products),
             tensor: r.inertia_tensor(),
         })
+    }
+
+    /// Whether the body surely encloses a positive volume, decided at a fraction of
+    /// [`Body::mass_properties`]' work ([`brep_clearly_encloses_volume`]) and leaving on the body
+    /// what that leaves. `false` says nothing (a thin shell, a body turned inside out, one with
+    /// loose edges): [`Body::mass_properties`] then decides.
+    ///
+    /// # Errors
+    /// [`Error::UnsureRegion`] for a region the kernel is unsure is material; the kernel's error.
+    pub fn clearly_encloses_volume(&self) -> Result<bool> {
+        read_else_make(
+            "clearly_encloses_volume",
+            self,
+            |k, b| brep_clearly_encloses_volume_prepared(k, b),
+            |k, b| brep_clearly_encloses_volume(k, b),
+        )?
     }
 
     /// Every face's area, each counted once (sheets, open shells and partitions between two

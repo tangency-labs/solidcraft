@@ -399,6 +399,14 @@ pub fn swept_volume(_b: &Body, _motion: &solidcraft_kernel_api::sweep::SolidMoti
     refused("swept volume")
 }
 
+/// [`swept_volume`] where the kernel joins it directly.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn swept_volume_direct(_b: &Body, _motion: &solidcraft_kernel_api::sweep::SolidMotion) -> Result<Body> {
+    refused("swept volume")
+}
+
 /// Bodies that together are [`swept_volume`], not joined.
 ///
 /// # Errors
@@ -604,6 +612,14 @@ pub fn as_surface(_body: &Body) -> Result<Body> {
     refused("as surface")
 }
 
+/// The closed shells of a surface body round material again.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn fill_closed_shells(_body: &Body) -> Result<Body> {
+    refused("fill closed shells")
+}
+
 /// Faces of a body, picked by points on them, copied out as a surface body.
 ///
 /// # Errors
@@ -698,6 +714,21 @@ pub fn blend_edges(_body: &Body, _picks: &[Vec3]) -> Result<Vec<usize>> {
 /// Always, in the stub build.
 pub fn fillet_max_each(_body: &Body, _edges: &[Vec3], _radius: f64, _turn: FilletTurn, _hint: Option<f64>) -> Result<Option<(Vec<f64>, Body)>> {
     refused("fillet max each")
+}
+
+/// Two equal rounds on the edges of a step that use up its riser, built as a pair where
+/// [`fillet_removing`] refuses them.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn paired_riser_rounds(
+    _refused: crate::KernelError,
+    _body: &Body,
+    _edges: &[Vec3],
+    _radius: f64,
+    _turn: FilletTurn,
+) -> Result<(Body, Vec<Vec3>)> {
+    refused("paired riser rounds")
 }
 
 /// Whether each pick takes a smooth edge, as a blend takes it (`blend_edges`): its faces meet

@@ -4276,16 +4276,19 @@ impl Session {
         // is the one it had at the geometry the design opened with, before an edit moves it.
         whole.pin_dropped_link_names();
         let link_pins = self.dropped_link_pins(&whole);
-        let pins: Vec<(u64, Vec<String>, Vec<String>, bool)> = whole
+        let pins: Vec<(u64, Vec<String>, Vec<String>, [bool; 2])> = whole
             .doc
             .features
             .iter()
             .filter(|f| {
                 self.doc.feature(f.id).is_some_and(|mine| {
-                    mine.body_names != f.body_names || mine.kept_names != f.kept_names || mine.pattern_names_in_order != f.pattern_names_in_order
+                    mine.body_names != f.body_names
+                        || mine.kept_names != f.kept_names
+                        || mine.pattern_names_in_order != f.pattern_names_in_order
+                        || mine.pattern_names_by_place != f.pattern_names_by_place
                 })
             })
-            .map(|f| (f.id, f.body_names.clone(), f.kept_names.clone(), f.pattern_names_in_order))
+            .map(|f| (f.id, f.body_names.clone(), f.kept_names.clone(), [f.pattern_names_in_order, f.pattern_names_by_place]))
             .collect();
         // What a cut past the marker decided the first time it split bodies (#29302), the piece
         // that kept the name or the face order (`None`), stored only in a record still empty here.
@@ -4307,11 +4310,12 @@ impl Session {
             pins.iter().map(|(id, ..)| *id).chain(piece_pins.iter().map(|(id, _)| *id)).chain(link_pins.iter().map(|(id, ..)| *id)).collect();
         let keep = self.model.pinned_prefix(&self.doc, &renamed);
         let doc = self.doc_mut();
-        for (id, names, kept, in_order) in pins {
+        for (id, names, kept, [in_order, by_place]) in pins {
             if let Some(f) = doc.feature_mut(id) {
                 f.body_names = names;
                 f.kept_names = kept;
                 f.pattern_names_in_order = in_order;
+                f.pattern_names_by_place = by_place;
             }
         }
         for (id, kept_by) in piece_pins {
