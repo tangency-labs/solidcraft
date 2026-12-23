@@ -120,6 +120,11 @@ pub struct WallColumn {
     /// The box below's outline in the face's plane, a rectangle around the loop grown by the
     /// blend's size, corner to corner.
     pub box_corners: [Point3; 4],
+    /// Not the fork's: for an open run of walls all square to the face, a second outline to
+    /// try where the first gives nothing: only [`BESIDE`] of the size past the walls' feet, so
+    /// that another opening close beside the walls lies outside it ([`Self::drawn_in`]).
+    /// `None` for any other column.
+    pub beside: Option<[Point3; 4]>,
     /// A point of the loop, for messages.
     pub at: Point3,
     /// How near an edge of the part without the walls is to a picked edge's middle point to be
@@ -146,7 +151,61 @@ pub struct WallColumn {
 /// cosine of the angle between the slope and the face's inward normal): about 0.08 degrees.
 pub const LEANS: f64 = 1e-6;
 
+/// How far past the feet of walls square to their face the outline [`WallColumn::beside`]
+/// reaches, in blend sizes. A blend between such walls ends on them, so any reach past them
+/// will do; another opening nearer than this is not told apart.
+pub const BESIDE: f64 = 0.125;
+
 impl WallColumn {
+    /// The column with its nearer outline ([`Self::beside`]), where it has one.
+    pub fn drawn_in(&self) -> Option<WallColumn> {
+        self.beside.map(|box_corners| WallColumn {
+            box_corners,
+            beside: None,
+            ..self.clone()
+        })
+    }
+
+    /// Whether `p` lies within the column's outline grown by `by`, seen along [`Self::up`]. A
+    /// NaN counts as within.
+    fn covers(&self, p: Point3, by: f64) -> bool {
+        let [c0, c1, _, c3] = self.box_corners;
+        [c1 - c0, c3 - c0].iter().all(|side| {
+            let long = side.length();
+            let along = (p - c0).dot(*side) / long;
+            !(along < -by || along > long + by)
+        })
+    }
+
+    /// Whether the column of an open run of square walls holds part of an edge of `picked` that
+    /// is not on its face, within the blend's `size` of its outline: the body's material given
+    /// back in the column would undo that edge's blend.
+    ///
+    /// # Errors
+    /// The kernel's errors reading the edges.
+    pub fn holds_another(
+        &self,
+        k: &Kernel,
+        b: &Brep,
+        picked: &[EdgeId],
+        size: f64,
+    ) -> Result<bool> {
+        if self.half_spaces.is_empty() || self.leans() {
+            return Ok(false);
+        }
+        for &e in picked {
+            if edge::faces(b, e, None)?.contains(&self.face) {
+                continue;
+            }
+            for i in 0..=2 * SAMPLES {
+                let p = edge_point(k, b, e, f64::from(i) / f64::from(2 * SAMPLES))?;
+                if self.covers(p, size) {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
     /// Whether a wall of the column leans over its face: a half-space whose slope is more than
     /// [`LEANS`] off square to the face. A column of walls all square to the face (a boss, a
     /// cavity's sides) does not.
@@ -630,6 +689,57 @@ fn runs(b: &Brep, feet: &[Foot]) -> Result<Vec<Vec<Foot>>> {
     Ok(groups.into_iter().map(|(_, es)| es).collect())
 }
 
+/// Whether a foot of `run` meets an edge of `picked` on face `f` at a vertex: the blend runs
+/// into the walls at its edge's end, where the walls are carried on to cut it off. A run of
+/// walls beside the edge only (the face narrowing along it) is a tapered blend's, not this.
+fn run_meets_picked(b: &Brep, run: &[Foot], f: FaceId, picked: &[EdgeId]) -> Result<bool> {
+    for &q in picked {
+        if !edge::faces(b, q, None)?.contains(&f) {
+            continue;
+        }
+        let Some(qs) = ends(b, q)? else {
+            continue;
+        };
+        for &(g, _) in run {
+            if let Some(gs) = ends(b, g)? {
+                if gs.iter().any(|v| qs.contains(v)) {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Whether every edge of `picked` on face `f` is straight: every control point of its curve
+/// over its interval on the chord between its ends, to 1e-9 of the chord. The curve lies in the
+/// hull of its control points, so none between them is further off; an edge that waves about
+/// its chord and crosses it in the middle is not straight.
+fn picked_edges_straight(k: &Kernel, b: &Brep, f: FaceId, picked: &[EdgeId]) -> Result<bool> {
+    for &q in picked {
+        if !edge::faces(b, q, None)?.contains(&f) {
+            continue;
+        }
+        let a = edge_point(k, b, q, 0.0)?;
+        let z = edge_point(k, b, q, 1.0)?;
+        let chord = (z - a).length();
+        let Ok(d) = (z - a).unitize() else {
+            return Ok(false);
+        };
+        let Some(WallPiece::Nurbs { points, .. }) = nurbs_of(k, b, q, false)? else {
+            return Ok(false);
+        };
+        let on_chord = points.iter().all(|&[x, y, z, w]| {
+            let v = Point3::new(x, y, z) - a;
+            w > 0.0 && (v - d * v.dot(d)).length() <= 1e-9 * chord.max(1.0)
+        });
+        if !on_chord {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// Not the fork's (T-7242): the column of an open run of planar walls standing on face `f`
 /// (outward normal `up`) at any slope, each carried on through `f` along its own slope: a
 /// [`WallColumn`] with [`WallColumn::half_spaces`]. The box cut above the face goes round the
@@ -652,6 +762,7 @@ fn half_space_column(
     let mut walls = Vec::new();
     let mut near = f64::INFINITY;
     let mut outline = Vec::new();
+    let mut feet = Vec::new();
     for &(g, w) in run {
         let Ok((_, out)) = outward_plane(k, b, w) else {
             return Ok(None);
@@ -689,6 +800,7 @@ fn half_space_column(
         // the wall's material lies against its outward normal
         let into = -out;
         outline.push(WallPiece::Line { a, b: z });
+        feet.push(WallPiece::Line { a, b: z });
         outline.push(WallPiece::Line {
             a: a + into * width,
             b: z + into * width,
@@ -727,6 +839,14 @@ fn half_space_column(
     };
     let Some(box_corners) = box_around(&outline, at, up, size) else {
         return Ok(None);
+    };
+    let square = walls
+        .iter()
+        .all(|&(_, _, _, _, through, _)| through >= 1.0 - LEANS);
+    let beside = if square {
+        box_around(&feet, at, up, BESIDE * size)
+    } else {
+        None
     };
     // every half-space reaches well past the box, so their common part within the slab is
     // cut by the walls' planes alone
@@ -771,6 +891,7 @@ fn half_space_column(
         below,
         above: ABOVE * size,
         box_corners,
+        beside,
         at,
         tolerance: vertex::corner::xsect_tol_3d_of_brep(k, b).max(1e-6 * size.max(1.0)),
         outside: false,
@@ -779,13 +900,60 @@ fn half_space_column(
     }))
 }
 
+/// The end points of the edges `picked`.
+///
+/// # Errors
+/// The kernel's errors reading the vertices.
+pub fn end_points(b: &Brep, picked: &[EdgeId]) -> Result<Vec<Point3>> {
+    let mut points = Vec::new();
+    for &e in picked {
+        for v in ends(b, e)?.into_iter().flatten() {
+            points.push(vertex::point(b, v)?);
+        }
+    }
+    Ok(points)
+}
+
+/// Whether the edges `found` of the body without the walls of `columns` run no further than the
+/// picked edges did, whose end points are `picked` ([`end_points`]), but within the columns'
+/// outlines, where the body's material is given back: an end elsewhere is that of an edge that
+/// was not picked, joined to a picked one where the wall between them was taken away (the next
+/// window's, at the same height), and its blend would stay on the body.
+///
+/// # Errors
+/// The kernel's errors reading the vertices.
+pub fn run_no_further(
+    b: &Brep,
+    found: &[EdgeId],
+    columns: &[WallColumn],
+    picked: &[Point3],
+) -> Result<bool> {
+    let tolerance = columns.iter().map(|c| c.tolerance).fold(0.0_f64, f64::max);
+    Ok(end_points(b, found)?.iter().all(|&p| {
+        columns.iter().any(|c| c.covers(p, tolerance))
+            || picked.iter().any(|&q| (p - q).length() <= tolerance)
+    }))
+}
+
 /// Each wall loop a blend of `size` on the edges `picked` runs into, as the column the
 /// application sweeps from it (the module docs). Empty where there is none.
+///
+/// `square_runs`: also open runs of walls all square to the face that a straight picked edge
+/// runs into at its end; without it only open runs with a wall leaning over the face are
+/// planned. The
+/// application asks for those last, after its other answers to the refusal: they would take
+/// the place of a different result there (a tapered blend, the corners of later edges).
 ///
 /// # Errors
 /// [`SolidError::InvalidInput`] for no edges or a size not finite and positive; the kernel's
 /// errors reading the faces, edges and surfaces.
-pub fn plan(k: &Kernel, b: &mut Brep, picked: &[EdgeId], size: f64) -> Result<Vec<WallColumn>> {
+pub fn plan(
+    k: &Kernel,
+    b: &mut Brep,
+    picked: &[EdgeId],
+    size: f64,
+    square_runs: bool,
+) -> Result<Vec<WallColumn>> {
     if picked.is_empty() || !(size.is_finite() && size > 0.0) {
         return Err(invalid("no edges, or a size not finite and positive"));
     }
@@ -839,9 +1007,12 @@ pub fn plan(k: &Kernel, b: &mut Brep, picked: &[EdgeId], size: f64) -> Result<Ve
                 loops(b, &feet)?
             };
             // feet that close no loop: those on planes are carried on as half-spaces (open
-            // runs), the rest are not planned. Only a run with a wall leaning over the face is
-            // planned: a run of walls all square to it keeps the executive's answer
+            // runs), the rest are not planned. A run of walls all square to the face is planned
+            // only for straight picked edges on it: a curved edge's blend there ends square to
+            // the edge, short of the walls (tangency-labs/solidcore#3763), so it keeps the
+            // executive's answer
             let leaning = slanted.clone();
+            let square_runs = square_runs && picked_edges_straight(k, b, f, picked)?;
             let mut open = slanted;
             if found.is_none() {
                 open.extend(planar);
@@ -856,7 +1027,8 @@ pub fn plan(k: &Kernel, b: &mut Brep, picked: &[EdgeId], size: f64) -> Result<Ve
                 .fold(0.0_f64, f64::max)
                 + size;
             for run in runs(b, &open)? {
-                if !run.iter().any(|foot| leaning.contains(foot)) {
+                let leans = run.iter().any(|foot| leaning.contains(foot));
+                if !(leans || (square_runs && run_meets_picked(b, &run, f, picked)?)) {
                     continue;
                 }
                 if let Some(column) = half_space_column(k, b, f, up, &run, picked, size, below)? {
@@ -945,6 +1117,7 @@ pub fn plan(k: &Kernel, b: &mut Brep, picked: &[EdgeId], size: f64) -> Result<Ve
                     below,
                     above,
                     box_corners,
+                    beside: None,
                     at,
                     tolerance: vertex::corner::xsect_tol_3d_of_brep(k, b).max(1e-6 * size.max(1.0)),
                     outside,

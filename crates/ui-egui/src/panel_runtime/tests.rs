@@ -15541,6 +15541,27 @@ fn plugin_panels_unknown_widgets_draw_a_newer_host_placeholder() {
     assert!(crate::test_support::text_shapes(&output).any(|shape| shape.galley.job.text == tr!("ui.plugin_panel_newer")));
 }
 
+/// `ui_version` 3 isn't offered yet: none of such a panel's entries would run (#36013). Its panel says
+/// it needs a newer app, as 0.69.1 says, and has nothing to press. The same button in a `ui_version` 2
+/// panel is drawn.
+#[test]
+fn a_version_3_controls_panel_says_it_needs_a_newer_app() {
+    use solidcraft_engine::plugin::ui::*;
+    let button = |version: u32, more: serde_json::Value| {
+        let mut root = serde_json::json!({"control": "button", "id": "post", "label": "Post", "on_press": "show"});
+        root.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        let mut panel = plugin_table_snapshot();
+        panel.ui_version = version;
+        panel.panel.layout = Layout { root: 0, nodes: vec![Node { widget: Widget::Controls(ControlsSpec { root }) }] };
+        let output = crate::test_support::frame(&crate::fonts::test_context(), Default::default(), |ui| {
+            super::plugin::draw(ui, &panel, 0, &mut Vec::new(), "in", 0);
+        });
+        crate::test_support::text_shapes(&output).map(|shape| shape.galley.job.text.clone()).collect::<Vec<_>>()
+    };
+    assert_eq!(button(3, serde_json::json!({"options": "primary"})), [tr!("ui.plugin_panel_newer")]);
+    assert_eq!(button(2, serde_json::json!({"tone": "primary"})), ["Post"]);
+}
+
 #[test]
 fn production_browser_and_history_mount_existing_content_once_and_preserve_combined_history() {
     for combined in [false, true] {
@@ -17703,6 +17724,8 @@ fn plugin_controls_panel_sends_presses_and_changes_by_node_id() {
         {"control": "checkbox", "id": "coolant", "label": "Coolant", "value": {"bind": "/coolant"}, "on_change": "choose"},
         {"control": "button", "id": "post", "label": "Post", "tone": "primary", "on_press": "show"}
     ]});
+    // A tree in the version 2 vocabulary (`label`, `tone`), as a `ui_version` 2 plugin sends it.
+    panel.ui_version = 2;
     panel.panel.layout = Layout { root: 0, nodes: vec![Node { widget: Widget::Controls(ControlsSpec { root }) }] };
     let ctx = crate::fonts::test_context();
     let mut actions = Vec::new();
@@ -17737,6 +17760,139 @@ fn plugin_controls_panel_sends_presses_and_changes_by_node_id() {
                 "choose".into(),
                 UiEvent { panel: "tools".into(), event: EventKind::Change, path: "coolant".into(), row: None, value: Some(UiValue::Flag(false)) }
             ),
+        ]
+    );
+}
+
+/// Old plugins keep working: a `ui_version` 2 package (crates/ui-kit/plugin-ui/v2-plugin.json, every
+/// version 2 control), a `ui_version` 1 package (RFC 0015 widgets) and a package with no UI all
+/// install from disk as before, and the version 2 panel draws and sends the same events, with the
+/// same values, to the entries its tree names.
+#[test]
+fn old_plugin_manifests_install_and_a_version_2_controls_panel_sends_its_events() {
+    use solidcraft_engine::plugin::ui::*;
+    solidcraft_look::install_tables();
+    let root = std::env::temp_dir().join(format!("solidcraft-plugin-ui-v2-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let v1 = serde_json::json!({
+        "id": "jobs", "name": "Jobs", "version": "1", "capabilities": ["commands@0.2", "ui@0.1"],
+        "runtime": {"module": "plugin.wasm", "commands": [], "entries": ["refresh"], "ui": {"ui_version": 1, "panels": [{
+            "id": "list", "title": "Jobs", "zones": ["bottom"],
+            "layout": {"root": 0, "nodes": [{"widget": {"toolbar": [{"label": "Refresh", "entry": "refresh"}]}}]}
+        }]}}
+    });
+    let no_ui = serde_json::json!({
+        "id": "quiet", "name": "Quiet", "version": "1", "capabilities": ["commands@0.2"],
+        "runtime": {"module": "plugin.wasm", "commands": [], "entries": ["run"]}
+    });
+    let packages =
+        [("drill", include_str!("../../../ui-kit/plugin-ui/v2-plugin.json").to_owned()), ("jobs", v1.to_string()), ("quiet", no_ui.to_string())];
+    let mut app = crate::SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+    for (id, manifest) in &packages {
+        let dir = root.join(id);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("plugin.json"), manifest).unwrap();
+        std::fs::write(dir.join("plugin.wasm"), []).unwrap();
+        app.session.plugin_state.packages.insert((*id).into(), dir.to_string_lossy().into_owned());
+    }
+    app.plugin_menu.listed = crate::plugin_menu::list(&app, None);
+    let listed = |id: &str| app.plugin_menu.listed.iter().find(|listed| listed.id == id).unwrap_or_else(|| panic!("{id} installs"));
+    assert_eq!(listed("drill").declarations.ui_version, 2);
+    assert_eq!(listed("jobs").declarations.ui_version, 1);
+    assert!(listed("quiet").declarations.panels.is_empty());
+
+    let snapshot = |id: &str, data: PanelData| {
+        let listed = listed(id);
+        solidcraft_engine::plugin::PanelSnapshot {
+            plugin: listed.id.clone(),
+            units: "mm".into(),
+            plugin_name: listed.id.clone(),
+            approval: listed.approval.clone(),
+            ui_version: listed.declarations.ui_version,
+            panel: listed.declarations.panels[0].clone(),
+            data,
+            visible: true,
+            visibility_revision: 0,
+        }
+    };
+    let mut data = PanelData::default();
+    data.set_data(&[
+        Datum { path: "/count".into(), value: UiValue::Number(3.0) },
+        Datum { path: "/peck".into(), value: UiValue::Flag(false) },
+        Datum { path: "/depth".into(), value: UiValue::Number(2.0) },
+        Datum { path: "/ready".into(), value: UiValue::Flag(false) },
+        Datum { path: "/coolant-label".into(), value: UiValue::Text("Coolant".into()) },
+    ])
+    .unwrap();
+    data.merge_frame();
+    let (drill, jobs) = (snapshot("drill", data), snapshot("jobs", PanelData::default()));
+    let ctx = crate::fonts::test_context();
+    let mut actions = Vec::new();
+    {
+        let mut frame = |events: Vec<egui::Event>| {
+            crate::test_support::frame(
+                &ctx,
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(500.0, 700.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    super::plugin::draw(ui, &drill, 0, &mut actions, "mm", 0);
+                    super::plugin::draw(ui, &jobs, 0, &mut actions, "mm", 0);
+                },
+            );
+        };
+        frame(Vec::new());
+        let rect = |id: &str| crate::scenario::rect_of(&format!("plugin-panel:drill:main:{id}")).unwrap_or_else(|| panic!("{id} is drawn"));
+        for id in ["title", "count", "status", "peck", "coolant", "depth", "feed", "hint", "preview", "post"] {
+            rect(id);
+        }
+        assert!(crate::scenario::rect_of("plugin-panel:jobs:list:button:refresh").is_some(), "the version 1 panel is drawn");
+        let click = |frame: &mut dyn FnMut(Vec<egui::Event>), at: egui::Pos2| {
+            frame(crate::test_support::pointer(at, true));
+            frame(crate::test_support::pointer(at, false));
+            frame(Vec::new());
+        };
+        click(&mut frame, rect("preview").center());
+        click(&mut frame, rect("post").center());
+        click(&mut frame, rect("peck").left_center() + egui::vec2(6.0, 0.0));
+        click(&mut frame, rect("coolant").left_center() + egui::vec2(6.0, 0.0));
+        let track = rect("depth");
+        let (y, from, to) = (track.center().y, track.left() + track.width() * (1.5 / 9.5), track.right() - 4.0);
+        frame(vec![egui::Event::PointerMoved(egui::pos2(from, y))]);
+        frame(vec![egui::Event::PointerButton {
+            pos: egui::pos2(from, y),
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: Default::default(),
+        }]);
+        let mut x = from;
+        while x < to {
+            x = (x + 10.0).min(to);
+            frame(vec![egui::Event::PointerMoved(egui::pos2(x, y))]);
+        }
+        frame(vec![egui::Event::PointerButton {
+            pos: egui::pos2(to, y),
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: Default::default(),
+        }]);
+        frame(Vec::new());
+    }
+    let _ = std::fs::remove_dir_all(&root);
+    let event = |kind, path: &str, value| UiEvent { panel: "main".into(), event: kind, path: path.into(), row: None, value };
+    let Some((depth_entry, depth)) = actions.pop() else { panic!("the drag sent a change") };
+    assert_eq!(depth_entry, "set-depth");
+    let Some(UiValue::Number(value)) = depth.value else { panic!("{depth:?}") };
+    assert!(value > 9.0 && value <= 10.0 && (value * 2.0).fract() == 0.0, "{value}");
+    assert_eq!(depth, event(EventKind::Change, "depth", Some(UiValue::Number(value))));
+    assert_eq!(
+        actions,
+        vec![
+            ("post".into(), event(EventKind::Press, "post", None)),
+            ("set-peck".into(), event(EventKind::Change, "peck", Some(UiValue::Flag(true)))),
+            ("set-coolant".into(), event(EventKind::Change, "coolant", Some(UiValue::Flag(true)))),
         ]
     );
 }

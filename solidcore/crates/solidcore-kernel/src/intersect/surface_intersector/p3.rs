@@ -139,7 +139,7 @@ use crate::surface::surface::p2::surface_cache;
 use crate::surface::surface::p2::TsectCurveType;
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::surface::surface_cache::face_context::FaceQueries;
-use crate::surface::surface_cache::p1::SurfaceCacheState;
+use crate::surface::surface_cache::p1::{read_caches, CacheReader, SurfaceCacheState};
 use crate::surface::surface_cache::{SolveModes, SurfaceCache};
 use crate::topology::ObjectHandle;
 use std::sync::Arc;
@@ -881,19 +881,22 @@ impl SurfaceIntersector<'_> {
             boundary_on,
         );
         let second = caches.get(1).map_or(first, boundary_on);
-        self.find_boundary_start_points_under(
-            k,
-            caches,
-            [first, second],
-            intersection_box,
-            out,
-            queries,
-        )
+        read_caches(caches, |caches| {
+            self.find_boundary_start_points_under(
+                k,
+                caches,
+                [first, second],
+                intersection_box,
+                out,
+                queries,
+            )
+        })
     }
 
     /// [`SurfaceIntersector::find_boundary_start_points_with_queries`] whose solves
     /// on `caches[i]` run in `modes[i]` (indexed as the caches are), not in the
-    /// caches' own modes; the caches keep their flags.
+    /// caches' own modes; the caches are only read, their iso boundary curves kept by
+    /// their readers.
     ///
     /// # Errors
     ///
@@ -902,7 +905,7 @@ impl SurfaceIntersector<'_> {
     pub(crate) fn find_boundary_start_points_under<O: Copy + PartialEq>(
         &mut self,
         k: &Kernel,
-        caches: &mut [SurfaceCache<O>],
+        caches: &mut [CacheReader<'_, O>],
         modes: [SolveModes; 2],
         intersection_box: &Extent3d,
         out: &mut TsectCurves,
@@ -1495,7 +1498,7 @@ impl SurfaceIntersector<'_> {
     fn add_boundary_curve<O: Copy + PartialEq>(
         &mut self,
         k: &Kernel,
-        caches: &[SurfaceCache<O>],
+        caches: &[CacheReader<'_, O>],
         tgt: &Curve,
         sol: &Solution<()>,
         l_side: usize,
@@ -4368,7 +4371,7 @@ impl<O: Copy + PartialEq> FaceQueries<SolveObject> for TrimmedFaceContext<'_, O>
 }
 
 /// `surface.GlobalCurveIntersect(domain, curve, interval, tol, solutions)`, which
-/// upstream runs on the surface's one cache: here on a copy of `cache` (the
+/// upstream runs on the surface's one cache: here on a copy of the cache of `reader` (the
 /// intersector's cache of `surface`; its handles, which name only the surface, become
 /// the [`SolveObject`] of the surface; a cache naming no surface cannot serve the leaf
 /// solves, so the solve then builds its own, in its own modes). The solve on the copy
@@ -4376,7 +4379,7 @@ impl<O: Copy + PartialEq> FaceQueries<SolveObject> for TrimmedFaceContext<'_, O>
 /// kept).
 ///
 /// `lent` is the copy the solves of one surface's boundary curves share (not upstream,
-/// #26359; the caller starts it empty for each surface and does not change `cache`
+/// #26359; the caller starts it empty for each surface and does not change `reader`
 /// meanwhile). Each solve took two copies of its own, each a pass over the surface's
 /// whole decomposition, where it only reads: the tree, line and point solves read the
 /// cache, and only the trace of a curve lying on the surface changes one. So when the
@@ -4392,7 +4395,7 @@ impl<O: Copy + PartialEq> FaceQueries<SolveObject> for TrimmedFaceContext<'_, O>
 fn surface_global_curve_intersect<O: Copy + PartialEq>(
     k: &Kernel,
     surface: &Surface,
-    cache: &SurfaceCache<O>,
+    reader: &CacheReader<'_, O>,
     modes: SolveModes,
     domain: &Extent2d,
     curve: &Curve,
@@ -4401,11 +4404,12 @@ fn surface_global_curve_intersect<O: Copy + PartialEq>(
     queries: Option<&dyn FaceQueries<O>>,
     lent: &mut Option<Arc<SurfaceCache<SolveObject>>>,
 ) -> Result<Vec<Solution<()>>> {
+    let cache = reader.cache();
     let surface_object = SolveObject::Surface(surface.natural_uv_domain_with_nurb(k)?);
     let curve_object = SolveObject::Curve(curve.natural_interval());
     let copy = || -> Result<SurfaceCache<SolveObject>> {
         k.work_counters.add_boundary_solve_cache_copy();
-        cache.map_handles(|_| Ok(surface_object))
+        reader.map_handles(|_| Ok(surface_object))
     };
     // a trimmed cache of a face's surface: the solve's point solves classify their
     // fast-drop solutions on that face (GlobalPointSolve -> pFace->PointClassify)
@@ -4419,7 +4423,7 @@ fn surface_global_curve_intersect<O: Copy + PartialEq>(
         let lends = cache.tree().is_some()
             && !matches!(surface.kind(), SurfaceKind::Plane(_))
             && surface.face()?.is_some()
-            && cache.reads_leave_unchanged()?;
+            && reader.reads_leave_unchanged()?;
         if lends {
             let shared = if let Some(shared) = lent {
                 Arc::clone(shared)
@@ -4520,14 +4524,14 @@ struct DropAndTrim {
 fn surface_drop_and_trim_curve<O: Copy + PartialEq>(
     k: &Kernel,
     surface: &Surface,
-    cache: Option<&SurfaceCache<O>>,
+    cache: Option<&CacheReader<'_, O>>,
     domain: &Extent2d,
     curve: &Curve,
     interval: &Extent1d,
     tol: f64,
 ) -> Result<DropAndTrim> {
     let r = match cache {
-        Some(c) if c.surface_handle().is_some() => {
+        Some(c) if c.cache().surface_handle().is_some() => {
             let surface_object = SolveObject::Surface(surface.natural_uv_domain_with_nurb(k)?);
             let mut trace_cache = c.map_handles(|_| Ok(surface_object))?;
             surface.drop_and_trim_curve_in::<ObjectHandle, SolveObject>(
@@ -5296,8 +5300,10 @@ mod tests {
         let mut caches = caches_with(built);
         let mut si = intersector(&k, &a, &b);
         let mut out = TsectCurves::default();
-        si.find_boundary_start_points_under(&k, &mut caches, [boundary; 2], &all, &mut out, None)
-            .expect("boundary start points");
+        read_caches(&mut caches, |caches| {
+            si.find_boundary_start_points_under(&k, caches, [boundary; 2], &all, &mut out, None)
+        })
+        .expect("boundary start points");
         assert!(caches.iter().all(|c| c.solve_modes() == built));
         let overridden = found(&si, &out);
         assert!(!overridden.0.is_empty());
@@ -5318,6 +5324,80 @@ mod tests {
         si.find_boundary_start_points_with_caches(&k, &mut caches, &all, &mut out)
             .expect("boundary start points");
         assert!(caches.iter().all(|c| c.solve_modes() == built));
+    }
+
+    /// The boundary search on the caches themselves finds what it finds on exact copies of
+    /// them, to the last bit (`{:?}` prints a number so that it reads back the same), and
+    /// leaves the caches as they were. A wavy spline sheet meets a plane, and a level one
+    /// that carries one of its edges, whose drop onto the sheets reads the kept edge curves.
+    #[test]
+    fn boundary_solves_read_the_caches_as_they_read_copies_of_them() {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::srf_basic::Surface as NurbSurface;
+        let k = Kernel::default();
+        let sheet = |lift: fn(f64, f64) -> f64| {
+            let net = (0..6_i32)
+                .map(|i| {
+                    (0..6_i32)
+                        .map(|j| {
+                            let (x, y) = (f64::from(i) / 5.0, f64::from(j) / 5.0);
+                            CPoint::new(x, y, lift(x, y), NOW)
+                        })
+                        .collect()
+                })
+                .collect();
+            let knots = vec![0.0, 0.0, 0.0, 0.0, 0.4, 0.7, 1.0, 1.0, 1.0, 1.0];
+            let nurb = NurbSurface::new(net, 3, 3, knots.clone(), knots).unwrap();
+            Surface::from(BSplineSurface::from_nurb(nurb, false))
+        };
+        let wavy = sheet(|x, y| 0.3 * (x - 0.5) + 0.4 * y * (y - 0.45) * (1.0 - y));
+        let level = sheet(|x, y| 0.2 * (x - 0.3) * y);
+        let flat = plane([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+        let all = Extent3d::from_bounds(-10.0, -10.0, -10.0, 10.0, 10.0, 10.0);
+        let modes = SolveModes {
+            point_test_enabled: false,
+            process_boundary_curves: true,
+        };
+        for (a, b) in [
+            (&wavy, &flat),
+            (&flat, &wavy),
+            (&level, &flat),
+            (&wavy, &level),
+        ] {
+            let caches: Vec<_> = [(a, SrfIndex::First), (b, SrfIndex::Second)]
+                .map(|(s, i)| surface_cache::<SrfIndex>(&k, s, Some(i)).expect("cache"))
+                .into();
+            let before = format!("{caches:?}");
+            let found = |readers: &mut [CacheReader<'_, SrfIndex>]| {
+                let mut si = intersector(&k, a, b);
+                let mut out = TsectCurves::default();
+                si.find_boundary_start_points_under(&k, readers, [modes; 2], &all, &mut out, None)
+                    .expect("boundary start points");
+                let points: Vec<String> = si
+                    .start_points()
+                    .iter()
+                    .map(|&id| format!("{:?}", si.point(id).expect("point")))
+                    .collect();
+                assert!(!points.is_empty() || !out.curves_3d.is_empty());
+                format!("{points:?} {out:?}")
+            };
+            let mut in_place: Vec<_> = caches
+                .iter()
+                .map(|c| {
+                    CacheReader::in_place_of_a_copy(c)
+                        .unwrap()
+                        .expect("no copy")
+                })
+                .collect();
+            let read = found(&mut in_place);
+            let copies: Vec<_> = caches
+                .iter()
+                .map(|c| c.clone_for_evaluation().unwrap())
+                .collect();
+            let mut on_copies: Vec<_> = copies.iter().map(CacheReader::of).collect();
+            assert_eq!(read, found(&mut on_copies));
+            assert_eq!(before, format!("{caches:?}"));
+        }
     }
 
     /// A boundary curve whose trim to the domain ends at a knot just inside it is
@@ -5765,6 +5845,129 @@ mod tests {
                     "C1 double knot should keep smooth UV tangents at knot {knot}, got dot={}",
                     left.dot(right)
                 );
+            }
+        }
+    }
+
+    /// #37162: two `C0` knot lines so close together that the curve between them would be a point.
+    /// Where the strip between them is as fast as the sheet after it, the curve turns one corner
+    /// there, not two with a span of coincident control points between them. Where it is not, the
+    /// one corner would be a kink of the trim's image on the sheet, and the two stay. The trim
+    /// follows the locus on both sides either way. The sheet is flat, `x = u`, with
+    /// `y = 2 v` before the first line and `y = y_2 + 10 (v - v_2)` after the second, so the plane
+    /// `x = y` meets it in `u = y(v)`.
+    #[test]
+    fn two_c0_knot_lines_a_hair_apart_turn_one_corner_unless_it_kinks() {
+        use crate::curve::curve::CurveKind;
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::math::CPoint;
+        use crate::nurbs::srf_basic::Surface as NlSurface;
+        use crate::surface::plane::Plane;
+
+        let k = Kernel::default();
+        let plane = Surface::from(Plane::new(
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 1.0, 0.0).unitize().expect("u"),
+            Vec3::new(0.0, 0.0, 1.0),
+            Vec2::new(1.0, 1.0),
+            &Extent2d::from_bounds(-2.0, -5.0, 20.0, 5.0),
+        ));
+        // the lines are farther apart than the parameter zero (2.4e-8 here), as an import leaves
+        // them. `y` rises by `rise / gap` per `v` between them: 10 as after them, 2 as before them
+        // (the sheet does not turn at the first line, so there is only the second's corner), and
+        // speeds that are neither
+        for (gap, rise, one) in [
+            (3e-8, 3e-7, true),
+            (6e-8, 6e-7, true),
+            (2e-7, 4e-7, true),
+            (6e-8, 6e-8, false),
+            (1e-7, 2e-8, false),
+            (2e-7, 2e-7, false),
+        ] {
+            let (v2, y2) = (1.0 + gap, 2.0 + rise);
+            let y_vals = [0.0, 1.0, 2.0, 2.0 + 0.5 * rise, y2, 0.5 * (y2 + 12.0), 12.0];
+            let rows: Vec<Vec<CPoint>> = [0.0, 5.0, 10.0]
+                .iter()
+                .map(|&x| {
+                    y_vals
+                        .iter()
+                        .map(|&y| CPoint::new(x, y, 0.0, 1.0))
+                        .collect()
+                })
+                .collect();
+            let net = NlSurface::new(
+                rows,
+                2,
+                2,
+                vec![0.0, 0.0, 0.0, 10.0, 10.0, 10.0],
+                vec![0.0, 0.0, 0.0, 1.0, 1.0, v2, v2, 2.0, 2.0, 2.0],
+            )
+            .expect("sheet net");
+            let sheet = Surface::from(BSplineSurface::from_nurb(net, false));
+            let d0 = sheet.natural_uv_domain_with_nurb(&k).expect("d0");
+            let d1 = plane.natural_uv_domain_with_nurb(&k).expect("d1");
+            assert_eq!(
+                KnotLines::of_trace(&k, &sheet, &d0)
+                    .expect("lines")
+                    .crossed_sorted(Point2::new(1.0, 0.5), Point2::new(3.0, 1.5))
+                    .len(),
+                2
+            );
+            for swapped in [false, true] {
+                let sols = if swapped {
+                    plane.global_surface_intersect(
+                        &k,
+                        &d1,
+                        &sheet,
+                        &d0,
+                        [true, true],
+                        Some(1e-5),
+                        None,
+                    )
+                } else {
+                    sheet.global_surface_intersect(
+                        &k,
+                        &d0,
+                        &plane,
+                        &d1,
+                        [true, true],
+                        Some(1e-5),
+                        None,
+                    )
+                }
+                .expect("intersect");
+                assert_eq!(sols.curves_3d.len(), 1, "gap {gap}");
+                let CurveKind::BSpline(curve) = sols.curves_3d[0].kind() else {
+                    panic!("expected a B-spline curve");
+                };
+                assert_eq!(
+                    curve
+                        .has_internal_pole(&k, ZONE_TOL_3D / 10.0)
+                        .expect("pole"),
+                    !one,
+                    "gap {gap}, rise {rise}: control points coincide between the two lines"
+                );
+                let trims = if swapped {
+                    &sols.surface2_uv_curves
+                } else {
+                    &sols.surface1_uv_curves
+                };
+                let CurveKind::BSpline(trim) = trims[0].as_ref().expect("trim").kind() else {
+                    panic!("expected a B-spline trim");
+                };
+                let ivl = trim.natural_interval();
+                for i in 0..=400 {
+                    let t = ivl.min() + f64::from(i) / 400.0 * ivl.length();
+                    let uv = trim.evaluate_point(t).expect("trim point");
+                    let at = curve.evaluate_point(t).expect("curve point");
+                    let y = if uv.y <= 1.0 {
+                        2.0 * uv.y
+                    } else {
+                        y2 + 10.0 * (uv.y - v2)
+                    };
+                    assert!((uv.x - y).abs() < 1e-5, "gap {gap}, t {t}: {uv:?}");
+                    assert!((at.x - uv.x).abs() < 1e-5 && (at.y - y).abs() < 1e-5);
+                }
             }
         }
     }
