@@ -1207,6 +1207,77 @@ fn a_rim_round_that_lost_a_hole_saved_by_0_67_1_reopens_to_its_refusal() {
     assert!((volume(&mut s) - unrounded).abs() < 1e-6 * unrounded, "the rebuild keeps the hole: {}", volume(&mut s));
 }
 
+/// The two rounds meet at the end of the bar, removing two square corners less
+/// their quarter circles. Moving a wall changes both radii, even after reopening.
+#[test]
+fn full_round_tracks_the_spacing_of_the_picked_walls() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":40,"width":6,"height":10,"name":"Bar"}));
+    let out = run(&mut s, "solid.fillet", json!({"type":"full_round","faces":[[20,0,5],[40,3,5],[20,6,5]],"name":"End"}));
+    let expected = |width: f64| (40.0 * width - 2.0 * (1.0 - PI / 4.0) * (width / 2.0).det_powi(2)) * 10.0;
+    assert_eq!(out["radius_applied"], 3.0, "{out}");
+    assert!(rel(volume(&mut s), expected(6.0)) < 1e-8);
+    let feature = s.doc.find_feature("End").unwrap();
+    assert_eq!(feature.face_names.len(), 3);
+    assert!(feature.kind.inputs().is_empty(), "the walls set the radius");
+    let mut s = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    run(&mut s, "timeline.edit", json!({"feature":"Bar","set":{"width":"8 mm"}}));
+    assert!(rel(volume(&mut s), expected(8.0)) < 1e-8);
+    run(&mut s, "edit.undo", json!({}));
+    assert!(rel(volume(&mut s), expected(6.0)) < 1e-8);
+}
+
+/// A feature mirror only has edge picks at the destination. It cannot verify
+/// that the walls survive and the selected end disappears there.
+#[test]
+fn full_round_refuses_edge_only_feature_replay() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":40,"width":6,"height":10,"corner":[0,10,0]}));
+    run(&mut s, "solid.fillet", json!({"type":"full_round","faces":[[20,10,5],[40,13,5],[20,16,5]],"name":"End"}));
+    let before = s.doc.to_json();
+    let err = s.execute("solid.mirror", &json!({"features":["End"],"plane":"XZ"})).unwrap_err().to_string();
+    assert!(err.contains("a full round needs its three faces"), "{err}");
+    assert_eq!(s.doc.to_json(), before);
+}
+
+/// The sloping end is 10 mm wide, but the sides are 6 mm apart. Their midplane
+/// x = 3 meets the inward offset of 3y - 4x = 48 at y = 15. What remains is
+/// the 6 x 15 rectangle and a semicircle of radius 3, extruded 10.
+#[test]
+fn full_round_is_tangent_to_a_sloping_end_in_either_side_order() {
+    for sides in [[0, 6], [6, 0]] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane":"XY"}));
+        run(&mut s, "sketch.line", json!({"points":[[0,0],[6,0],[6,24],[0,16]],"closed":true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance":10}));
+        let out = run(&mut s, "solid.fillet", json!({"type":"full_round","faces":[[sides[0],8,5],[3,20,5],[sides[1],8,5]]}));
+        assert_eq!(out["radius_applied"], 3.0, "{out}");
+        assert!(rel(volume(&mut s), (90.0 + 4.5 * PI) * 10.0) < 1e-8);
+        assert!(s.model.state().bodies[0].body.validity().is_empty());
+    }
+}
+
+#[test]
+fn full_round_refuses_ambiguous_faces_or_a_manual_size_without_changing_the_bar() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":40,"width":6,"height":10}));
+    let faces = [[20, 0, 5], [40, 3, 5], [20, 6, 5]];
+    for params in [
+        json!({"type":"full_round","faces":[faces[0],faces[1]]}),
+        json!({"type":"full_round","faces":[faces[0],faces[1],faces[0]]}),
+        json!({"type":"full_round","faces":[faces[0],faces[1],[20,3,10]]}),
+        json!({"type":"full_round","faces":faces,"radius":3}),
+        json!({"type":"full_round","faces":faces,"edges":[[40,0,5]]}),
+        json!({"type":"full_round","faces":faces,"fit":"reduce"}),
+    ] {
+        let error = s.execute("solid.fillet", &params).unwrap_err().to_string();
+        assert!(error.contains("full round"), "{error}");
+        assert_eq!(s.doc.features.len(), 1);
+        assert!(rel(volume(&mut s), 2400.0) < 1e-8);
+    }
+}
+
 /// #4782 (the rig's `4782-fillet-two-end-verticals-past-a-full-round-reduce-fit`): both vertical
 /// edges of an 80 x 15 x 20 box's end rounded 10 with fit reduce. The faces beyond the 15 wide
 /// end are the box's parallel sides, so the end is not swallowed (no corner past it for a ball to
@@ -1256,6 +1327,56 @@ fn slot_mouth_rounds_0_69_0_refused_build_when_opened_and_keep_the_saved_plate()
     assert!((rounded - 279971.766).abs() < 5e-3, "the rebuild's rounds: {rounded} against 279971.766 ({saved} saved)");
     run(&mut s, "timeline.roll_to", json!({"position": 1}));
     assert!(rel(volume(&mut s), saved) < 1e-9, "the plate before the rounds is as saved: {}", volume(&mut s));
+}
+
+/// What a round of radius `r` along the foot of a square-walled boss adds, the walls `perimeter`
+/// long and meeting at `corners` equal turns: at a distance x from the wall it stands
+/// `h = r - sqrt(r² - (r - x)²)` high along `perimeter + 2 x corners tan(turn / 2)`, so
+/// `(1 - π/4) r² perimeter + 2 corners tan(turn / 2) (5/6 - π/4) r³`.
+fn round_at_a_boss_foot(r: f64, perimeter: f64, corners: f64) -> f64 {
+    let turn = 2.0 * PI / corners;
+    (1.0 - PI / 4.0) * r * r * perimeter + 2.0 * corners * (turn / 2.0).det_tan() * (5.0 / 6.0 - PI / 4.0) * r * r * r
+}
+
+/// A chord round goes round the outside corners of a square boss on a plate at any size: the
+/// walls stand square to the plate, so a chord of `r` sqrt 2 is the round of radius `r`.
+#[test]
+fn a_chord_round_goes_round_the_foot_of_a_square_boss() {
+    for r in [0.2, 0.5, 1.0, 2.0, 2.5, 5.0] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [-30, -30, 0], "length": 60, "width": 60, "height": 10, "body_name": "Plate"}));
+        run(&mut s, "solid.box", json!({"corner": [-10, -10, 10], "length": 20, "width": 20, "height": 10, "operation": "join"}));
+        let before = volume(&mut s);
+        assert!((before - 40_000.0).abs() < 1e-6, "{before}");
+        let foot = [[10, 0, 10], [0, 10, 10], [-10, 0, 10], [0, -10, 10]];
+        run(&mut s, "solid.fillet", json!({"edges": foot, "radius": r * 2f64.sqrt(), "type": "chord"}));
+        let (added, want) = (volume(&mut s) - before, round_at_a_boss_foot(r, 80.0, 4.0));
+        assert!((added - want).abs() < 1e-4 * want, "radius {r}: {added} against {want}");
+    }
+}
+
+/// `chord-round-hexagon-boss-0.69.0.sc` was saved by SolidCraft 0.69.0 (`solidcraft-cli run --save
+/// --allow-errors`): a hexagonal boss, 10 on a side and 10 high, on a 60 x 60 x 10 plate, with a
+/// chord round ("Base round") round its foot whose width is a parameter. At 2 sqrt 2 the release
+/// builds it; at 0.5 sqrt 2, as saved, it refused the corners and kept the body without the round.
+/// The round builds now, so the body is said to have come out differently and is kept as saved,
+/// and Undo shows it with the round.
+#[test]
+fn a_chord_round_saved_refused_by_0_69_0_builds_when_opened() {
+    let bare = 36_000.0 + 1500.0 * 3f64.sqrt();
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/chord-round-hexagon-boss-0.69.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let refused = feature_error(&s, "Base round");
+    assert!(refused.as_deref().is_some_and(|e| e.contains("Fillet Corner Error")), "0.69.0 refused it: {refused:?}");
+    assert!(rel(volume(&mut s), bare) < 1e-9, "shown as saved: {}", volume(&mut s));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said}");
+    assert_eq!(feature_error(&s, "Base round"), None, "the round builds now");
+    assert!(rel(volume(&mut s), bare) < 1e-9, "kept as saved: {}", volume(&mut s));
+    run(&mut s, "edit.undo", json!({}));
+    let (added, want) = (volume(&mut s) - bare, round_at_a_boss_foot(0.5, 60.0, 6.0));
+    assert!((added - want).abs() < 1e-3 * want, "{added} against {want}");
 }
 
 /// The design of `cut-corner-top-round-reduce-0.67.1.sc`: a 20 cube whose front-right upright
@@ -2019,6 +2140,72 @@ fn a_round_at_a_spheres_pole_saved_by_0_69_0_rebuilds_as_saved() {
     assert!((volume(&mut fresh) - saved).abs() < 1e-3, "built fresh: {}", volume(&mut fresh));
 }
 
+/// The design of `top-round-ridge-reduce-0.69.0.sc` (at 10, half the width) and of
+/// `top-round-just-under-ridge-reduce-0.69.0.sc` (at 9.999999): a 30 x 20 x 15 block's four top
+/// edges rounded, with fit reduce.
+fn top_round_ridge(s: &mut Session, radius: f64) {
+    run(s, "solid.box", json!({"corner": [0, 0, 0], "length": 30, "width": 20, "height": 15, "body_name": "Block"}));
+    run(
+        s,
+        "solid.fillet",
+        json!({"edges": [[15, 0, 15], [15, 20, 15], [0, 10, 15], [30, 10, 15]], "radius": radius, "fit": "reduce", "name": "Top round"}),
+    );
+}
+
+/// SolidCraft 0.69.0 saved both files of the design above. It refused the rounds (each long side's
+/// round takes the top whole) and reduced 10 to 9.99 (the block then 7240.603590157383) and
+/// 9.999999 to 9.999 (7237.777142770156). This build builds the limit, and a radius within the
+/// part's tolerance of it as the limit (the blend family's pending result versions,
+/// `blend-exact-fit-limit.txt` and `blend-exact-fit-just-under.txt`): the top is gone, the long
+/// rounds meet along a ridge and the end rounds mitre into it, nothing reduced. Above z = 5 the
+/// section across the length is a half disc of 10 over the middle 10 and, at each end, the common
+/// part of two crossed cylinders, 2 (100 - t^2) at height t: 600 x 5 + 50 pi x 10 + 2 x 4000 / 3.
+/// The saved rounds keep their size until they are given another.
+#[test]
+fn a_reduced_top_round_at_half_the_width_saved_by_0_69_0_keeps_its_size() {
+    let ridge = 30.0 * 20.0 * 5.0 + 50.0 * PI * 10.0 + 2.0 * 4000.0 / 3.0;
+    for (file, radius, reduced, saved_volume) in [
+        ("top-round-ridge-reduce-0.69.0.sc", 10.0, 9.99, 7240.603590157383),
+        ("top-round-just-under-ridge-reduce-0.69.0.sc", 9.999999, 9.999, 7237.777142770156),
+    ] {
+        let mut fresh = Session::default();
+        top_round_ridge(&mut fresh, radius);
+        let now = volume(&mut fresh);
+        assert!((now - ridge).abs() < 1e-6 * ridge, "{file}, the ridge: {now} vs {ridge}");
+        let round = fresh.model.results.iter().find(|r| r.name == "Top round").expect("the round");
+        assert!(round.error.is_none() && round.warning.is_none(), "{file}, nothing reduced: {:?}", round.warning);
+
+        stays_as_saved_until_its_size_changes(file, "Top round", reduced, saved_volume, now);
+    }
+}
+
+/// `top-round-ridge-reduce-then-*-0.69.0.sc`, saved by SolidCraft 0.69.0: the design of
+/// `top-round-ridge-reduce-0.69.0.sc` with one more step on its reduced round, none of which
+/// builds on the ridge: Delete Face on all four rounds (the plain block again), Offset Face 0.2
+/// on one long round (0.69.0's volume), and Offset Face 0.5 on the strip of top 0.02 wide that
+/// the ridge has not (the block 0.5 higher, 30 x 20 x 0.5 more). The round keeps its size, so
+/// each builds as saved: opened, from the design alone, and after an edit elsewhere.
+#[test]
+fn the_steps_after_a_reduced_top_round_saved_by_0_69_0_still_build() {
+    for (then, want) in [("delete", 9000.0), ("long", 7260.3491761701725), ("strip", 7240.603590157383 + 300.0)] {
+        let (mut s, said) = opened_as_saved(&format!("top-round-ridge-reduce-then-{then}-0.69.0.sc"));
+        assert!(!said.contains("differently"), "{then}: {said}");
+        let is = |s: &mut Session, when: &str, want: f64| {
+            let failed: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+            assert!(failed.is_empty(), "{then}, {when}: {failed:?}");
+            assert!((volume(s) - want).abs() < 1e-6, "{then}, {when}: {} vs {want}", volume(s));
+        };
+        is(&mut s, "opened", want);
+        let mut again = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        is(&mut again, "from the design alone", want);
+        run(&mut s, "timeline.roll_to", json!({"position": 1}));
+        run(&mut s, "solid.box", json!({"corner": [500, 0, 0], "length": 1, "width": 1, "height": 1, "body_name": "Beside"}));
+        let end = s.doc.features.len();
+        run(&mut s, "timeline.roll_to", json!({"position": end}));
+        is(&mut s, "after an edit elsewhere", want + 1.0);
+    }
+}
+
 fn drafted_tray_fixture(name: &str) -> String {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(name).to_string_lossy().into_owned()
 }
@@ -2107,6 +2294,70 @@ fn a_bottom_offset_beside_a_chamfer_round_saved_by_0_69_0_opens_unchanged() {
     assert!((saved - want).abs() < 1e-6, "{saved} vs {want}");
     let got = volume(&mut opened);
     assert!((got - want).abs() < 1e-6, "{got} vs {want}");
+}
+
+/// Two blocks 10 wide and 10 high, saved by SolidCraft 0.69.0 (`solidcraft-cli run --save
+/// --allow-errors`), their upright edge at the origin and top edge along x = 0 chamfered 0.8 and
+/// then the long top edge along y = 0 by the parameter `bevel`, raised from 0.3 to 2, which the
+/// release refused as too large for the faces beside it, keeping the block without it:
+/// - `chamfer-under-a-post-refused-0.69.0.sc`: 20 long, a 0.3 mm square post 5 high on the band;
+/// - `chamfer-across-a-slot-refused-0.69.0.sc`: 30 long, a slot 3 wide and 0.5 deep across it from
+///   x = 20, past the edge's end.
+///
+/// Cutting the chamfer's plane right through would leave the post floating, or take the edge past
+/// the slot too. The rebuild refuses both as the release did: nothing came out differently, and
+/// the block is as saved. The two earlier chamfers take 3.2 each, less the 0.8^3 / 3 they share.
+#[test]
+fn a_chamfer_0_69_0_refused_under_a_post_or_across_a_slot_stays_refused_when_opened() {
+    let corner = 6.4 - 0.512 / 3.0;
+    for (file, saved) in
+        [("chamfer-under-a-post-refused-0.69.0.sc", 2000.0 - corner + 0.45), ("chamfer-across-a-slot-refused-0.69.0.sc", 3000.0 - corner - 15.0)]
+    {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(file);
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path}));
+        let refused = |s: &Session| feature_error(s, "Front bevel").is_some_and(|e| e.contains("larger than the faces beside its edges"));
+        assert!(refused(&s), "{file}: 0.69.0 refused it: {:?}", feature_error(&s, "Front bevel"));
+        assert!(rel(volume(&mut s), saved) < 1e-9, "{file}: shown as saved: {}", volume(&mut s));
+        let said = s.settle_recheck(true).join(" ");
+        assert!(!said.contains("came out differently"), "{file}: {said}");
+        run(&mut s, "parameters.change", json!({"name": "bevel", "expression": "1.9 mm"}));
+        assert!(refused(&s), "{file}: still refused: {:?}", feature_error(&s, "Front bevel"));
+        assert!(rel(volume(&mut s), saved) < 1e-9, "{file}: the same at 1.9, built afresh: {}", volume(&mut s));
+    }
+}
+
+/// The two chamfers reported on tangency-labs/solidcraft#35074, on a 60 x 20 x 20 block whose
+/// earlier chamfers run into the picked edge's end, both refused by SolidCraft 0.69.0: of 5 under a
+/// pin of radius 0.8 on the band, which came loose from the block, and of 5 before a slot 2 deep
+/// from x = 40 to 48, past the edge's end, which also cut the edge beyond the slot (22410.58 mm³).
+/// Both are refused and leave the block as it was.
+#[test]
+fn a_chamfer_that_would_free_a_pin_or_cut_past_a_slot_is_refused() {
+    let pin = ("solid.cylinder", json!({"radius": 0.8, "height": 6, "base": [30, 18, 20], "axis": [0, 0, 1], "operation": "join"}));
+    let slot = ("solid.box", json!({"corner": [40, -1, 18], "length": 8, "width": 22, "height": 4, "operation": "cut"}));
+    for (what, (command, params), earlier, last) in [
+        ("pin", pin, vec![json!({"edges": [[0, 20, 10]], "distance": 3})], json!({"edges": [[40, 20, 20]], "distance": 5})),
+        (
+            "slot",
+            slot,
+            vec![json!({"edges": [[0, 20, 10]], "distance": 6}), json!({"edges": [[0, 8, 20]], "distance": 6})],
+            json!({"edges": [[25, 20, 20]], "distance": 5, "tangent_chain": false}),
+        ),
+    ] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 60, "width": 20, "height": 20}));
+        run(&mut s, command, params);
+        for c in earlier {
+            run(&mut s, "solid.chamfer", c);
+        }
+        let before = volume(&mut s);
+        let made = s.execute("solid.chamfer", &last);
+        let after = volume(&mut s);
+        let e = made.expect_err(&format!("{what}: built, {before} to {after}")).to_string();
+        assert!(e.contains("larger than the faces beside its edges"), "{what}: {e}");
+        assert!(rel(after, before) < 1e-12, "{what}: {after} vs {before}");
+    }
 }
 
 /// `fillet-pin-on-low-step-0.69.0.sc` was saved by SolidCraft 0.69.0 (#36291): a step 10 x 10 and

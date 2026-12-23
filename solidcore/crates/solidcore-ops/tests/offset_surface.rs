@@ -694,6 +694,52 @@ fn issue_32235_shell_fully_rounded_block_far_from_origin() {
     );
 }
 
+/// The 60 x 40 x 25 block of [`issue_32235_shell_fully_rounded_block_far_from_origin`], round 5
+/// wall 3, hollowed far from the origin at `(100000, -200000, 50000)`, at full size and at a
+/// hundredth: the rows that test leaves out. The volumes are its hand values,
+/// `16200 + 2151 pi` and a millionth of it, each met to 1e-9 of itself.
+///
+/// The integrals are asked to 1e-8, as the applications ask them. The small block's did not
+/// converge there while its cavity's rounds were kept on their extension for trims that pass
+/// their surface by up to 7e-10 of a parameter, which is the rounding of a coordinate at 2e5.
+#[test]
+fn issue_32235_shell_rounded_oblong_block_far_from_origin() {
+    use solidcore_ops::{blend, pick, shell, Blend, CheckLevel, Corners};
+    all_fixes();
+    let rt = |b: &Body| -> Body {
+        Body::from_record(&b.to_record().unwrap().0, true)
+            .unwrap()
+            .0
+    };
+    let [x, y, z] = [100_000.0, -200_000.0, 50_000.0];
+    for s in [1.0, 0.01] {
+        let [a, b, c] = [60.0 * s, 40.0 * s, 25.0 * s];
+        let (r, t, want) = (5.0 * s, 3.0 * s, (16200.0 + 2151.0 * PI) * s * s * s);
+        let body = make_box([x, y, z], [a, b, c]).unwrap();
+        // the middle of each edge: along x, y and z, at each corner of the other two
+        let mut middles = Vec::new();
+        for (i, j) in [(0.0, 0.0), (0.0, 1.0), (1.0, 0.0), (1.0, 1.0)] {
+            middles.push([x + 0.5 * a, y + i * b, z + j * c]);
+            middles.push([x + i * a, y + 0.5 * b, z + j * c]);
+            middles.push([x + i * a, y + j * b, z + 0.5 * c]);
+        }
+        let edges = pick::edges(&body, &middles, 1e-3 * r).unwrap().unwrap();
+        blend(&body, Blend::Round, &edges, &[r; 12], &[], Corners::Filled).unwrap();
+        let body = rt(&body);
+        let order = body.own_order();
+        let hollowed = shell(&body, &order, &[], -t);
+        assert!(hollowed.is_ok(), "{a} x {b} x {c}: {hollowed:?}");
+        let body = rt(&body);
+        let report = body.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{a} x {b} x {c}: {}", report.text);
+        let got = body.volume(1e-8).unwrap();
+        assert!(
+            (got - want).abs() <= 1e-9 * want,
+            "{a} x {b} x {c}: vol={got:.12} vs want={want:.12}"
+        );
+    }
+}
+
 /// A wall just below the chamfer's collapse leaves a narrow conical band: its radial
 /// width is (6000 - 5999.99) / 2 = 0.005 mm. Moving the part far from the origin must keep
 /// that face (seven faces, as at the origin), a valid body, and the volume of the outer
