@@ -2696,13 +2696,99 @@ fn do_point_intersection_body<'s, V: IntersectorVirtuals<'s> + ?Sized>(
     Ok(res)
 }
 
+/// Whether the cubic Hermite span `(a, b)` has consecutive 3D Bezier control points within
+/// `pole_tol` (`SmBSplineCurve::Test #15`, `Bad Repeated CPts`).
+fn span_has_coincident_cpts(a: &TsectPnt, b: &TsectPnt, pole_tol: f64) -> bool {
+    let scale = b.curve_parameter - a.curve_parameter;
+    if !scale.is_finite() || scale <= 0.0 {
+        return true;
+    }
+    let p1 = a.crv_pos();
+    let p4 = b.crv_pos();
+    let p2 = p1 + a.crv_deriv() * (scale / 3.0);
+    let p3 = p4 - b.crv_deriv() * (scale / 3.0);
+    p1.closer_than(pole_tol, p2) || p2.closer_than(pole_tol, p3) || p3.closer_than(pole_tol, p4)
+}
+
+/// Minimum 3D radius of curvature sampled across the cubic Hermite span `(p0, m0) -> (p1, m1)`.
+fn hermite_3d_min_radius(p0: Vec3, m0: Vec3, p1: Vec3, m1: Vec3) -> f64 {
+    let chord = p1 - p0;
+    let mut min_r = f64::INFINITY;
+    for i in 0_u8..=8 {
+        let u = f64::from(i) / 8.0;
+        let u2 = u * u;
+        let h1 = chord * (6.0 * u * (1.0 - u))
+            + m0 * (3.0 * u2 - 4.0 * u + 1.0)
+            + m1 * (3.0 * u2 - 2.0 * u);
+        let h2 = chord * (6.0 - 12.0 * u) + m0 * (6.0 * u - 4.0) + m1 * (6.0 * u - 2.0);
+        let speed = h1.length();
+        if !speed.is_finite() || speed <= EFF_ZERO {
+            return 0.0;
+        }
+        let cross = h1.cross(h2).length();
+        if !cross.is_finite() {
+            return 0.0;
+        }
+        if cross > EFF_ZERO * speed * speed {
+            let r = (speed * speed * speed) / cross;
+            if r < min_r {
+                min_r = r;
+            }
+        }
+    }
+    min_r
+}
+
+/// Minimum 3D radius of curvature of the closing span `(anchor, closing)` vs the
+/// `SmBSplineCurve::Test #14` threshold `(diag_3d / max(1, total_t)) / 10_000` with a 25%
+/// safety margin (`8_000`) to account for between-sample curvature peaks and UV metric scaling.
+fn span_has_tight_3d_curvature(
+    si: &SurfaceIntersector<'_>,
+    anchor_idx: usize,
+    anchor: &TsectPnt,
+    closing: &TsectPnt,
+) -> Result<bool> {
+    const CUSP_GUARD_DIVISOR: f64 = 8_000.0;
+    let step = closing.curve_parameter - anchor.curve_parameter;
+    if !step.is_finite() || step <= 0.0 {
+        return Ok(true);
+    }
+    let Some(&first_id) = si.curve_points.first() else {
+        return Ok(true);
+    };
+    let first_param = si.point(first_id)?.curve_parameter;
+    let total_t = (closing.curve_parameter - first_param).max(1.0);
+
+    let mut min3 = closing.crv_pos();
+    let mut max3 = min3;
+    for &id in si.curve_points.iter().take(anchor_idx + 1) {
+        let q = si.point(id)?.crv_pos();
+        min3 = Vec3::new(min3.x.min(q.x), min3.y.min(q.y), min3.z.min(q.z));
+        max3 = Vec3::new(max3.x.max(q.x), max3.y.max(q.y), max3.z.max(q.z));
+    }
+    let min_allowed = ((max3 - min3).length() / total_t) / CUSP_GUARD_DIVISOR;
+    let min_r3 = hermite_3d_min_radius(
+        anchor.crv_pos(),
+        anchor.crv_deriv() * step,
+        closing.crv_pos(),
+        closing.crv_deriv() * step,
+    );
+    Ok(min_r3.is_nan() || min_r3 < min_allowed)
+}
+
 /// Not upstream (#36057): when a bounded trace stops just short of an explicit boundary
 /// `end_point` without snapping (for example because `end_direction` aligned the end
 /// point's tangent along the arriving trace so `is_point_on_tsect_curve`'s inward-tangent
 /// check rejected it, and shrinking steps approaching a near-tangent boundary left the
 /// final span's UV box smaller than the remaining gap), close the trace onto `end_point`
-/// with one final span when that span lies ahead of the trace's end, within the
-/// angle-scaled intersection tolerance, and passes `test_span_accuracy`.
+/// with one final span when that span lies forward along the trace's end, exceeds
+/// `ZONE_TOL_3D` and stays within the angle-scaled intersection tolerance, avoids
+/// coincident control points and tight-curvature kinks (`SmBSplineCurve::Test #13/#14/#15`),
+/// and passes `test_span_accuracy`.
+///
+/// Any trailing sub-pole shrinking steps immediately before `last` (which would otherwise
+/// become internal `Bad Repeated CPts` spans) are folded into the closing span by stepping
+/// the anchor back when the resulting span passes the guards and `test_span_accuracy`.
 fn close_to_boundary_end_point<'s, V: IntersectorVirtuals<'s> + ?Sized>(
     v: &mut V,
     k: &Kernel,
@@ -2710,7 +2796,8 @@ fn close_to_boundary_end_point<'s, V: IntersectorVirtuals<'s> + ?Sized>(
     let Some(ep) = v.intersector().end_point else {
         return Ok(());
     };
-    if v.intersector().curve_is_closed || v.intersector().curve_points.len() < 2 {
+    let n_pts = v.intersector().curve_points.len();
+    if v.intersector().curve_is_closed || n_pts < 2 {
         return Ok(());
     }
     let ep_tsp = v.intersector().point(ep)?.clone();
@@ -2726,10 +2813,14 @@ fn close_to_boundary_end_point<'s, V: IntersectorVirtuals<'s> + ?Sized>(
     let last_tsp = v.intersector().point(last_id)?.clone();
     let delta = ep_tsp.crv_pos() - last_tsp.crv_pos();
     let gap = delta.length();
-    if !gap.is_finite() || gap <= EFF_ZERO {
+    if !gap.is_finite() || gap <= crate::geom::tol::ZONE_TOL_3D {
         return Ok(());
     }
-    if delta.dot(last_tsp.crv_deriv()) <= 0.0 {
+    let last_deriv_len = last_tsp.crv_deriv().length();
+    if !last_deriv_len.is_finite()
+        || last_deriv_len <= EFF_ZERO
+        || delta.dot(last_tsp.crv_deriv()) <= 0.5 * gap * last_deriv_len
+    {
         return Ok(());
     }
     // Same angle-scaled tolerance band as `is_point_on_tsect_curve`.
@@ -2766,30 +2857,66 @@ fn close_to_boundary_end_point<'s, V: IntersectorVirtuals<'s> + ?Sized>(
     {
         return Ok(());
     }
-    let step = last_tsp.crv_pos().distance(closing.crv_pos());
-    if !step.is_finite() || step <= EFF_ZERO {
-        return Ok(());
-    }
-    let next_param = last_tsp.curve_parameter + step;
-    closing.curve_parameter = next_param;
 
+    let pole_tol = crate::geom::tol::ZONE_TOL_3D / 10.0;
     let closing_id = v.intersector_mut().alloc_point(closing);
-    let span_ok = match v.test_span_accuracy(k, last_id, closing_id, None) {
-        Ok(acc) => {
-            if let Some(dev) = acc.deviation_found {
-                let pt = v.intersector_mut().point_mut(closing_id)?;
-                pt.deviation = pt.deviation.max(dev);
+    let min_anchor = (n_pts - 1).saturating_sub(6).max(1);
+    for anchor_idx in (min_anchor..n_pts).rev() {
+        let Some(&anchor_id) = v.intersector().curve_points.get(anchor_idx) else {
+            break;
+        };
+        let anchor_tsp = v.intersector().point(anchor_id)?.clone();
+        // Do not leave an immediately preceding sub-pole shrinking span inside the curve,
+        // because appending `closing_id` turns it into an interior `Bad Repeated CPts` span.
+        if anchor_idx > 0 {
+            if let Some(&prev_id) = v.intersector().curve_points.get(anchor_idx - 1) {
+                let prev_tsp = v.intersector().point(prev_id)?;
+                if !anchor_tsp.corner && span_has_coincident_cpts(prev_tsp, &anchor_tsp, pole_tol) {
+                    continue;
+                }
             }
-            acc.found_good_point
         }
-        Err(e) if e.is_unported_or_cancelled() => return Err(e),
-        Err(_) => false,
-    };
-    if !span_ok {
+        let closing_pos = v.intersector().point(closing_id)?.crv_pos();
+        let a_delta = closing_pos - anchor_tsp.crv_pos();
+        let step = a_delta.length();
+        if !step.is_finite() || step <= EFF_ZERO || step > tol {
+            continue;
+        }
+        let a_deriv_len = anchor_tsp.crv_deriv().length();
+        if !a_deriv_len.is_finite()
+            || a_deriv_len <= EFF_ZERO
+            || a_delta.dot(anchor_tsp.crv_deriv()) <= 0.5 * step * a_deriv_len
+        {
+            continue;
+        }
+        let next_param = anchor_tsp.curve_parameter + step;
+        v.intersector_mut().point_mut(closing_id)?.curve_parameter = next_param;
+        let closing_now = v.intersector().point(closing_id)?.clone();
+        if span_has_coincident_cpts(&anchor_tsp, &closing_now, pole_tol) {
+            continue;
+        }
+        if span_has_tight_3d_curvature(v.intersector(), anchor_idx, &anchor_tsp, &closing_now)? {
+            continue;
+        }
+        let span_ok = match v.test_span_accuracy(k, anchor_id, closing_id, None) {
+            Ok(acc) => {
+                if let Some(dev) = acc.deviation_found {
+                    let pt = v.intersector_mut().point_mut(closing_id)?;
+                    pt.deviation = pt.deviation.max(dev);
+                }
+                acc.found_good_point
+            }
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Err(_) => false,
+        };
+        if !span_ok {
+            continue;
+        }
+        v.intersector_mut().curve_points.truncate(anchor_idx + 1);
+        v.intersector_mut().add_point_to_curve(closing_id)?;
+        v.intersector_mut().point_mut(ep)?.curve_parameter = next_param;
         return Ok(());
     }
-    v.intersector_mut().add_point_to_curve(closing_id)?;
-    v.intersector_mut().point_mut(ep)?.curve_parameter = next_param;
     Ok(())
 }
 
@@ -4039,8 +4166,9 @@ mod tests {
             p
         };
 
-        // Ahead on boundary within tolerance: appends the closing span onto x = 1.0.
+        // Ahead on boundary past ZONE_TOL_3D and within tolerance: appends the closing span onto x = 1.0.
         let mut si = SurfaceIntersector::new(k, &a, &unit(), &b, &unit(), false).unwrap();
+        si.this_approx_tol_3d = 1.0e-4;
         let tol = si.this_approx_tol_3d;
         let p0 = si.alloc_point(make_pt(&si, 0.5, 0.0));
         let p1 = si.alloc_point(make_pt(&si, 1.0 - 0.5 * tol, 0.5 - 0.5 * tol));
@@ -4056,6 +4184,7 @@ mod tests {
 
         // Behind the trace's end: must not append.
         let mut si_behind = SurfaceIntersector::new(k, &a, &unit(), &b, &unit(), false).unwrap();
+        si_behind.this_approx_tol_3d = tol;
         let bp0 = si_behind.alloc_point(make_pt(&si_behind, 0.5, 0.0));
         let bp1 = si_behind.alloc_point(make_pt(&si_behind, 0.0 + 0.5 * tol, 0.5));
         let bep = si_behind.alloc_point(make_pt(&si_behind, 0.0, -1.0));
@@ -4068,6 +4197,7 @@ mod tests {
 
         // Beyond tolerance band: must not append.
         let mut si_far = SurfaceIntersector::new(k, &a, &unit(), &b, &unit(), false).unwrap();
+        si_far.this_approx_tol_3d = tol;
         let fp0 = si_far.alloc_point(make_pt(&si_far, 0.5, 0.0));
         let fp1 = si_far.alloc_point(make_pt(&si_far, 0.9, 0.4));
         let fep = si_far.alloc_point(make_pt(&si_far, 1.0, -1.0));
@@ -4092,5 +4222,42 @@ mod tests {
         close_to_boundary_end_point(&mut si_oob, k).unwrap();
         assert_eq!(si_oob.curve_points().len(), 2);
         assert!(si_oob.point(oep).unwrap().curve_parameter < 0.0);
+
+        // Micro-gap already within ZONE_TOL_3D (1e-5): must not append a tiny end span.
+        let mut si_tiny = SurfaceIntersector::new(k, &a, &unit(), &b, &unit(), false).unwrap();
+        si_tiny.this_approx_tol_3d = tol;
+        let tp0 = si_tiny.alloc_point(make_pt(&si_tiny, 0.5, 0.0));
+        let tp1 = si_tiny.alloc_point(make_pt(&si_tiny, 1.0 - 5.0e-6, 0.5 - 5.0e-6));
+        let tep = si_tiny.alloc_point(make_pt(&si_tiny, 1.0, -1.0));
+        si_tiny.add_point_to_curve(tp0).unwrap();
+        si_tiny.add_point_to_curve(tp1).unwrap();
+        si_tiny.end_point = Some(tep);
+        close_to_boundary_end_point(&mut si_tiny, k).unwrap();
+        assert_eq!(si_tiny.curve_points().len(), 2);
+        assert!(si_tiny.point(tep).unwrap().curve_parameter < 0.0);
+
+        // Trailing sub-pole shrinking span immediately before `last`: must fold `last`
+        // into the closing span so no interior `Bad Repeated CPts` span is left behind.
+        let mut si_fold = SurfaceIntersector::new(k, &a, &unit(), &b, &unit(), false).unwrap();
+        si_fold.this_approx_tol_3d = tol;
+        let lp0 = si_fold.alloc_point(make_pt(&si_fold, 0.5, 0.0));
+        let lp1 = si_fold.alloc_point(make_pt(
+            &si_fold,
+            1.0 - 0.5 * tol - 1.0e-6,
+            0.5 - 0.5 * tol - 1.0e-6,
+        ));
+        let lp2 = si_fold.alloc_point(make_pt(&si_fold, 1.0 - 0.5 * tol, 0.5 - 0.5 * tol));
+        let lep = si_fold.alloc_point(make_pt(&si_fold, 1.0, -1.0));
+        si_fold.add_point_to_curve(lp0).unwrap();
+        si_fold.add_point_to_curve(lp1).unwrap();
+        si_fold.add_point_to_curve(lp2).unwrap();
+        si_fold.end_point = Some(lep);
+        close_to_boundary_end_point(&mut si_fold, k).unwrap();
+        assert_eq!(si_fold.curve_points().len(), 3);
+        let fold_last = si_fold
+            .point(*si_fold.curve_points().last().unwrap())
+            .unwrap();
+        assert!((fold_last.crv_pos().x - 1.0).abs() < 1e-12);
+        assert!(si_fold.point(lep).unwrap().curve_parameter >= 0.0);
     }
 }
