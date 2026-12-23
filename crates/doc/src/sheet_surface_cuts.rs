@@ -1877,7 +1877,8 @@ pub(crate) fn absorb(before: &ModelState, after: &ModelState, f: &Feature, weigh
         }
         // An end face moved across a bend stays on the body, one face as it was picked: built again
         // from the sheet, the end is in pieces, one per panel and bend, and later picks of it are lost.
-        if solidcraft_kernel::extended_a_round(&now.body) {
+        // A rounded corner of the outline is no bend: the sheet takes a side moved beside it.
+        if solidcraft_kernel::extended_a_round(&now.body) && moved_a_bends_end(sk, &was.body, &now.body) {
             out.push((i, Absorbed::Refused(format!("`{}`: {} moved the end of a bend", sk.body, f.name))));
             continue;
         }
@@ -1901,6 +1902,40 @@ pub(crate) fn absorb(before: &ModelState, after: &ModelState, f: &Feature, weigh
         }
     }
     Ok(out)
+}
+
+/// Whether a face of `now` about the axis of a bend or a roll of the folded sheet `sk` has an edge
+/// whose middle lies on no edge of such a face of `was`, the sheet's body before.
+fn moved_a_bends_end(sk: &SurfaceSheet, was: &Body, now: &Body) -> bool {
+    if sk.unfolded {
+        return false;
+    }
+    let Ok(dev) = sk.develop() else { return false };
+    let Ok(fold) = crate::sheet_surface_convert::fold_onto(&sk.sheet, &dev, &sk.places) else { return false };
+    let rolls = (0..sk.sheet.panels.len()).filter_map(|i| fold.axis(i));
+    let axes: Vec<(Vec3, Vec3)> = fold.bends.iter().flatten().map(|b| b.axis()).chain(rolls).collect();
+    let tol = 10.0 * tolerance(was);
+    let edges = |b: &Body| -> BTreeSet<usize> {
+        let q = Query::of(b);
+        (0..b.face_count())
+            .filter(|&f| match face_surface(b, f) {
+                Some(FaceSurface::Cylinder { origin: at, axis, .. } | FaceSurface::Cone { apex: at, axis, .. }) => {
+                    axes.iter().any(|&(o, d)| axis.vec().cross(d).len() <= 1e-6 && (at - o).cross(d).len() <= tol)
+                }
+                _ => false,
+            })
+            .flat_map(|f| q.face_loops(f).unwrap_or_default())
+            .flat_map(|l| match l {
+                TopoLoop::Edges(edges) => edges.iter().map(|&(e, _)| e as usize).collect(),
+                TopoLoop::Vertex(_) => Vec::new(),
+            })
+            .collect()
+    };
+    let had = edges(was);
+    edges(now).into_iter().any(|e| {
+        let Ok(Some(middle)) = solidcraft_kernel::picks::edge_middle(now, e) else { return false };
+        !had.iter().any(|&o| solidcraft_kernel::picks::edge_distance(was, o, middle).is_ok_and(|d| d.is_some_and(|d| d <= tol)))
+    })
 }
 
 /// The sheet `sk` with what was cut from its body, `was` before and `now` after, read onto its
