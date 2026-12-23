@@ -249,6 +249,22 @@ impl Trim {
             .map(|(c, _)| &c.curve)
     }
 
+    /// The new curves as the new face has them: those that are one edge there as that edge.
+    fn built(&self) -> Vec<&Curve> {
+        let joined = |i: usize| {
+            self.one
+                .iter()
+                .any(|(first, count, _)| (*first..first + count).contains(&i))
+        };
+        self.outer
+            .iter()
+            .enumerate()
+            .filter(|(i, (_, new))| *new && !joined(*i))
+            .map(|(_, (c, _))| &c.curve)
+            .chain(self.one.iter().map(|(_, _, edge)| &edge.curve))
+            .collect()
+    }
+
     /// Whether a neighbour is carried on along its parameter line.
     fn on_a_line(&self) -> bool {
         self.ways.iter().any(|way| way.is_line())
@@ -418,7 +434,7 @@ pub fn extend_trim_keeping_on_surface(
         let uses = loops.iter().flatten().filter(|u| u.edge == e).count();
         Ok(uses > 1 || beside.kept.contains(&e) || faces_of(b, e)?.iter().any(|g| *g != f))
     };
-    let ways = ways_of(k, &asked, stays)?;
+    let mut ways = ways_of(k, &asked, stays)?;
 
     // the sides the grown trim crosses, found on the surface continued as itself
     let probe = grown(
@@ -428,63 +444,26 @@ pub fn extend_trim_keeping_on_surface(
         Continuity::Natural,
         GROWTH * distance,
     )?;
-    // on the surface continued past the sides it is needed past; where that is refused and a side
-    // read as crossed was left out, past them all
-    let mut spare = true;
-    let made = grown_face(k, &loops, &asked, &probe, how, ways, old_same, &mut spare);
-    if !spare {
-        return made;
-    }
-    if let Some(made) = native_failure(made)? {
-        return Ok(made);
-    }
-    grown_face(k, &loops, &asked, &probe, how, ways, old_same, &mut false)
-}
-
-/// The face of [`extend_trim_keeping_on_surface`]: the trim that `asked` says, of the face with
-/// the loops `loops`, grown on its surface continued as `how` says. `probe`: the surface continued
-/// as itself past every side; `ways`: how the neighbours are to be carried on; `old_same`: the
-/// face's side. `spare`: whether a side read as crossed may be left out where the surface is not
-/// needed past it ([`sides_needed`]); on return, whether one was.
-#[allow(clippy::too_many_arguments)]
-fn grown_face(
-    k: &mut Kernel,
-    loops: &[Vec<Use>],
-    asked: &Asked<'_>,
-    probe: &Surface,
-    how: Continuity,
-    mut ways: [Way; 2],
-    old_same: bool,
-    spare: &mut bool,
-) -> Result<TrimExtension> {
-    let &Asked {
-        own,
-        whole,
-        outer,
-        at,
-        distance,
-        tol,
-        ..
-    } = asked;
-    let may_spare = std::mem::take(spare);
     // a neighbour follows its line where that makes a corner both on the surface continued as
     // itself, which says which sides are crossed, and on the surface continued as asked, which the
-    // trim is built on: one more round for each found not to on the second (two at most)
+    // trim is built on: one more round for each found not to on the second (two at most). A side
+    // read as crossed is left out where the surface past the others holds the trim: as itself, and
+    // as asked, where it bends otherwise (one more round, with every side, where it does not)
+    let mut every = false;
     let (on, trim, continued) = loop {
-        let trial = trimmed(k, probe, None, asked, ways)?;
-        let read = sides_crossed(k, own, whole, trial.fresh(), tol)?;
+        let trial = trimmed(k, &probe, None, &asked, ways)?;
+        let read = sides_crossed(k, &own, &whole, trial.fresh(), tol)?;
         if read.is_empty() {
             // within the box the continued surface is the face's own, bit for bit
             break (own.clone(), trial, false);
         }
-        let crossed = if may_spare {
-            sides_needed(k, own, &read, &trial, distance, tol)?
-        } else {
+        let crossed = if every {
             read.clone()
+        } else {
+            sides_needed(k, &own, &read, &trial.built(), distance, tol)?
         };
-        *spare = crossed.len() < read.len();
         // each side crossed continued as far as the probe's
-        let on = grown(k, own, &crossed, how, GROWTH * distance)?;
+        let on = grown(k, &own, &crossed, how, GROWTH * distance)?;
         if how == Continuity::Natural {
             // continued as itself, the surface past them is the probe's
             break (on, trial, true);
@@ -498,16 +477,18 @@ fn grown_face(
             Continuity::Natural,
             GROWTH * distance,
         )?;
-        let trim = trimmed(k, &work, Some(&on), asked, trial.ways)?;
-        if trim.ways == trial.ways {
+        let trim = trimmed(k, &work, Some(&on), &asked, trial.ways)?;
+        let same = trim.ways == trial.ways;
+        if crossed.len() < read.len() && !(same && holds(k, &on, &trim.built(), tol)?) {
+            every = true;
+            continue;
+        }
+        if same {
             break (on, trim, true);
         }
         ways = trim.ways;
     };
-    // (as near as `sides_needed` asks where a side was left out: continued as asked the surface
-    // bends otherwise than as itself, and the trim may run past that side there)
-    let near = if *spare { ON_SIDE * tol } else { tol };
-    if continued && !within(k, &on, trim.fresh(), near)? {
+    if continued && !within(k, &on, trim.fresh(), tol)? {
         return Err(too_long(ExtendRefusal::PastContinuation));
     }
     // (one that follows a line crosses nothing: `trimmed`)
@@ -519,18 +500,18 @@ fn grown_face(
     // normal, as the old face's was against the old surface's
     let middle = middle_of(k, outer.get(at))?;
     let flip = normal_at(k, &on, &on.natural_uv_domain_with_nurb(k)?, middle)?
-        .dot(normal_at(k, own, whole, middle)?)
+        .dot(normal_at(k, &own, &whole, middle)?)
         < 0.0;
 
     let mut curves = trim.into_edges();
     let mut counts = vec![curves.len()];
-    for l in loops.iter().skip(1) {
+    for l in loops.into_iter().skip(1) {
         counts.push(l.len());
         for u in l {
             curves.push(NewCurve {
                 from: Some(u.edge),
                 orientation: u.orientation(),
-                curve: u.curve.copy(k)?,
+                curve: u.curve,
             });
         }
     }
@@ -740,28 +721,58 @@ fn sides_crossed<'a>(
     Ok(crossed)
 }
 
-/// How near, in tolerances, the trim stays to a side its surface is not continued past
-/// ([`sides_needed`]). A body is valid only with its vertices within half the tolerance of their
-/// faces, and a corner is within a tenth of the curves that meet at it ([`brought`]), each within
-/// a tenth of the surface: a fifth leaves room for both.
-const ON_SIDE: f64 = 0.2;
+/// How near, in tolerances, the trim is to a surface that holds it ([`holds`]). A body is valid
+/// only with its vertices within half the tolerance of their faces; a vertex stands at the end of a
+/// curve measured, and a tenth is left for the points between those measured. The curves stay
+/// within it: each is within a tenth of the surface, and one joined on ([`continuing`]) is moved by
+/// at most 4/9 of half the tolerance (a cubic by its second control point).
+const HELD: f64 = 0.4;
 
-/// Of the sides `read` of `s`'s box that `trim`, grown on `s` continued as itself past every side,
-/// was read to cross ([`sides_crossed`]), those `s` has to be continued past to hold it.
+/// Whether surface `s`, not continued any further, holds `curves`: every point measured is within
+/// [`HELD`] of it. Measured at the ends and at [`SAMPLES`] steps between them, and at each knot and
+/// the quarters between knots, as closely as an offset is fitted ([`offset_by_pieces`]), so that no
+/// bend of the curve lies between two points. A point without a foot is not held.
+fn holds(k: &Kernel, s: &Surface, curves: &[&Curve], tol: f64) -> Result<bool> {
+    let whole = s.natural_uv_domain_with_nurb(k)?;
+    for c in curves {
+        let ivl = c.natural_interval();
+        let steps = (0..=SAMPLES).map(|i| ivl.evaluate(f64::from(i) / f64::from(SAMPLES)));
+        let mut at: Vec<f64> = steps.collect();
+        let (knots, _) = c.knots(k, Some(&ivl))?;
+        for span in knots.windows(2) {
+            let [a, z] = span else { continue };
+            at.extend([0.0, 0.25, 0.5, 0.75].map(|x| a + x * (z - a)));
+        }
+        for t in at {
+            let p = c.evaluate_point(k, t)?;
+            let d = s.drop_point::<NoObject>(k, p, &whole, &DropPointOptions::default())?;
+            #[allow(clippy::neg_cmp_op_on_partial_ord)] // NaN is not held
+            if !d.success || !(d.gap <= HELD * tol) {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// Of the sides `read` of `s`'s box that `trim`, the new edges grown on `s` continued as itself
+/// past every side, was read to cross ([`sides_crossed`]), those `s` has to be continued past to
+/// hold it. Decided before anything is built, from where the edges run.
 ///
 /// A point past one side is read against the sides beside it from the corner of the box, along
 /// the surface's directions there. Where the surface bends on past the first side, a point of the
 /// second side's own line, continued, reads as out across that one: by `b l^2 / 2`, `l` how far on
 /// it is and `b` how the line bends there within the surface's tangent plane, square to itself.
-/// So a side is left out where the surface continued past the others already holds the trim, as
-/// near as [`ON_SIDE`] says. One continued without need costs more than its size: a Tangent or Curvature continuation mirrors
-/// each row of the net by itself, so past two sides that meet the surface is creased between them,
-/// and one continued as itself far past a side can turn back.
+/// So a side is left out where the surface continued past the others already holds the trim
+/// ([`holds`]), and stays where that is not shown. One continued without need costs more than its
+/// size: a Tangent or Curvature continuation mirrors each row of the net by itself, so past two
+/// sides that meet the surface is creased between them, and one continued as itself far past a
+/// side can turn back.
 fn sides_needed(
     k: &Kernel,
     s: &Surface,
     read: &[BoxSide],
-    trim: &Trim,
+    trim: &[&Curve],
     distance: f64,
     tol: f64,
 ) -> Result<Vec<BoxSide>> {
@@ -772,9 +783,8 @@ fn sides_needed(
             continue;
         }
         let rest: Vec<BoxSide> = needed.iter().filter(|x| *x != side).copied().collect();
-        let over = grown(k, s, &rest, Continuity::Natural, GROWTH * distance);
-        let holds = |over: Surface| within(k, &over, trim.fresh(), ON_SIDE * tol);
-        if native_failure(over.and_then(holds))? == Some(true) {
+        let over = grown(k, s, &rest, Continuity::Natural, GROWTH * distance)?;
+        if holds(k, &over, trim, tol)? {
             needed = rest;
         }
     }
