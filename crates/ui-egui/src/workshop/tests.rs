@@ -465,6 +465,37 @@ fn a_parts_library_unpacks_only_parts() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Installs of one library at once (the panel's and the `workshop.library.install` command's) each
+/// give the same folder with every file in it.
+#[test]
+fn a_library_installed_twice_at_once_is_complete() {
+    const FILES: usize = 200;
+    let dir = std::env::temp_dir().join(std::format!("sc-workshop-lib-twice-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let zip = dir.join("good.zip");
+    let names: Vec<String> = (0..FILES).map(|i| std::format!("Fasteners/M{i}/bolt.sc")).collect();
+    let entries: Vec<(&str, &[u8])> = names.iter().map(|name| (name.as_str(), &b"{}"[..])).collect();
+    zip_with(&zip, &entries, None);
+    for round in 0..5 {
+        let root = dir.join(std::format!("libraries-{round}"));
+        let start = std::sync::Barrier::new(4);
+        let install = || {
+            start.wait();
+            library::install(&zip, &root, "tangency-labs.fasteners", "1.2.0")
+        };
+        let results: Vec<_> = std::thread::scope(|s| {
+            let runs: Vec<_> = (0..4).map(|_| s.spawn(install)).collect();
+            runs.into_iter().map(|run| run.join().unwrap()).collect()
+        });
+        let shown = root.join("tangency-labs.fasteners/1.2.0/Fasteners");
+        let there = names.iter().filter(|name| root.join("tangency-labs.fasteners/1.2.0").join(name).is_file()).count();
+        assert_eq!(there, FILES, "round {round}: files in the installed copy; {results:?}");
+        assert!(results.iter().all(|result| result.as_ref().is_ok_and(|folder| *folder == shown)), "round {round}: {results:?}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn a_link_from_the_browser_build_or_while_busy_opens_nothing() {
     let mut h = crate::scenario::Harness::new();

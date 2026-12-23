@@ -9,6 +9,7 @@
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 
 use super::index::Refusal;
 
@@ -21,6 +22,10 @@ const REFUSED: &[&str] = &[
     "app", "bat", "bin", "cmd", "com", "cpl", "dll", "dylib", "elf", "exe", "jar", "js", "lnk", "mjs", "msi", "pkg", "ps1", "py", "pyc", "pyw", "rb",
     "scr", "sh", "so", "vbs", "wasm", "ws", "wsf",
 ];
+
+/// One install at a time in this process: two of the same version would share the folder they
+/// unpack into, and one would delete what the other has written.
+static INSTALLING: Mutex<()> = Mutex::new(());
 
 /// Where libraries are installed: `<data>/parts-libraries`.
 pub fn root() -> Option<PathBuf> {
@@ -40,6 +45,8 @@ pub fn install_file(file: std::fs::File, root: &Path, id: &str, version: &str) -
     if !super::link::segment(id) || !version.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
         return Err(Refusal::BadItem(format!("library id {id} {version}")));
     }
+    // Held across the check for an installed copy too, so the second install finds the first's.
+    let _one_at_a_time = INSTALLING.lock().unwrap_or_else(PoisonError::into_inner);
     let dest = root.join(id).join(version);
     if dest.is_dir() {
         return Ok(shown_folder(&dest));
