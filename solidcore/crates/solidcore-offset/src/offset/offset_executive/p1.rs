@@ -653,6 +653,8 @@ impl OffsetExecutive {
     /// Those of [`super::reach::carries_round`].
     pub fn find_carries_round(&mut self, kernel: &Kernel, original: &mut Brep) -> Result<()> {
         self.carries_round = super::reach::carries_round(kernel, original, &self.moved_faces)?;
+        // TEMPORARY (#38230), to be removed after one run
+        eprintln!("38230 a move: carries round {}", self.carries_round);
         Ok(())
     }
 

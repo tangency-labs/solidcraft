@@ -156,3 +156,33 @@ fn an_end_moved_in_below_a_wall_that_reaches_past_it_keeps_the_lip() {
         assert!(rel(volume(&mut s), lipped) < 1e-9, "{d}: {} against {lipped}", volume(&mut s));
     }
 }
+
+/// TEMPORARY (#38230), to be removed after one run: it fails on purpose. The kernel prints what
+/// each move carries the wall on to; this gives the volumes after each move, for the end moved in
+/// by 1.51 at once and by 0.302 and then 1.208.
+///
+/// By hand, as above with half the turn in place of `pi`: 1467.047 before, 1405.340 at 0.302, and
+/// at 1.51 1194.441 with the lip and 982.110 without. The wall's circle, centre `(12.017, -2.224)`
+/// and radius 2.324, crosses the end moved by 1.51 at x 9.805 (the lip's inside) and 14.229.
+#[test]
+fn probe_an_end_moved_in_twice() {
+    let mut found = Vec::new();
+    for steps in [vec![1.51], vec![0.302, 1.208]] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "S"}));
+        run(&mut s, "sketch.arc.three_point", json!({"start": [11.342, 0], "through": [14.341, -2.23], "end": [11.384, -4.46]}));
+        run(&mut s, "sketch.line", json!({"points": [[11.384, -4.46], [0, -4.46]]}));
+        run(&mut s, "sketch.line", json!({"points": [[0, -4.46], [0, 0]]}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [11.342, 0]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.revolve", json!({"sketch": "S", "axis": "Z", "angle": "193.98 deg"}));
+        let mut z = 0.0;
+        for d in &steps {
+            let at = [-0.414_083_182_411_344_56, 3.377_309_858_162_868, z];
+            let answer = s.execute("solid.transform_face", &json!({"face": at, "translate": [0, 0, d]}));
+            z += d;
+            found.push(format!("{steps:?} at {z}: {} ({:?})", volume(&mut s), answer.err().map(|e| e.to_string())));
+        }
+    }
+    panic!("{found:#?}");
+}

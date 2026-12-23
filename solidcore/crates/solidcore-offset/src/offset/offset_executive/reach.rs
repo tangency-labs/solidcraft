@@ -312,9 +312,12 @@ pub(super) fn carried_on_by_margin(
     if margin == 0.0 || !round {
         return extended_by_margin(k, base, margin);
     }
+    probe_surface(k, "base", base);
     let Some(torus) = as_torus(k, base)? else {
+        eprintln!("38230 not a torus, carried on straight by {margin}");
         return extended_by_margin(k, base, margin);
     };
+    probe_surface(k, "taken as", &torus);
     let share = match torus_of(&torus) {
         Some((carrier, minor)) => {
             let tube = carrier.step_uv_domain().v_interval().length().to_radians();
@@ -322,6 +325,10 @@ pub(super) fn carried_on_by_margin(
         }
         None => margin,
     };
+    eprintln!(
+        "38230 margin {margin}, share {share}, labelled {}",
+        torus_of(&torus).is_some()
+    );
     if margin <= share {
         return carried_round(k, &torus, &BoxSide::ALL, margin);
     }
@@ -481,6 +488,29 @@ fn meet_at_an_angle(
     Ok(true)
 }
 
+/// TEMPORARY (#38230), to be removed after one run: prints `surface`'s kind, its box, and the
+/// middle of each of its sides as its distance from the z axis and its height.
+fn probe_surface(k: &Kernel, what: &str, surface: &Surface) {
+    let kind = match surface.kind() {
+        SurfaceKind::Torus(_) => "torus",
+        SurfaceKind::SurfOfRevolution(_) => "revolution",
+        SurfaceKind::BSpline(_) => "B-spline",
+        SurfaceKind::OffsetSurface(_) => "offset",
+        _ => "other",
+    };
+    let Ok(domain) = surface.natural_uv_domain_with_nurb(k) else {
+        eprintln!("38230 {what}: {kind}, no box");
+        return;
+    };
+    eprintln!("38230 {what}: {kind}, box {domain:?}");
+    for side in BoxSide::ALL {
+        if let Ok(p) = surface.evaluate_point(k, side.point(&domain, 0.5)) {
+            let (rho, turn) = (det::hypot(p.x, p.y), det::atan2(p.y, p.x).to_degrees());
+            eprintln!("38230   {side:?}: rho {rho}, z {}, turn {turn}", p.z);
+        }
+    }
+}
+
 /// The torus `surface` is, or is the offset of, and its minor radius; `None` where it is held as
 /// anything else.
 fn torus_of(surface: &Surface) -> Option<(&Surface, f64)> {
@@ -506,12 +536,20 @@ fn torus_of(surface: &Surface) -> Option<(&Surface, f64)> {
 fn carried_round(k: &Kernel, torus: &Surface, sides: &[BoxSide], margin: f64) -> Result<Surface> {
     let mut asked = margin;
     for _ in 0..ROUND_TRIES {
-        match torus.extended_sides_keeping_parameters(
+        let tried = torus.extended_sides_keeping_parameters(
             k,
             sides,
             crate::surface::extend::Continuity::Natural,
             asked,
-        ) {
+        );
+        match &tried {
+            Ok(made) => {
+                eprintln!("38230 asked {asked} of {sides:?}: {:?}", made.sides);
+                probe_surface(k, "carried on", &made.surface);
+            }
+            Err(e) => eprintln!("38230 asked {asked} of {sides:?}: refused, {e}"),
+        }
+        match tried {
             Err(SolidError::ExtendRefused { distance, .. }) => {
                 // as far as the refusal says it goes, else half as far
                 asked = distance
