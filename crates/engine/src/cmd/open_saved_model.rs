@@ -54,9 +54,11 @@ const SMOOTH: f64 = 1.0;
 
 /// What a body whose flat side came back curved between the points looked at is said to differ by.
 const FOLLOWS_ITS_CURVE: &str = "a flat side now follows the curve it was drawn with";
-/// How the difference starts that [`changed_size`] finds in the area, and the one in the volume.
+/// How the difference starts that [`changed_size`] finds in the area, the one in the volume and the
+/// one in the centre of mass.
 const CHANGED_AREA: &str = "its changed faces have an area of ";
 const CHANGED_VOLUME: &str = "volume ";
+const CHANGED_CENTRE: &str = "its centre of mass is at ";
 /// How many rim points of a face its inside points are spread towards.
 const MAX_SPREAD: usize = 4;
 /// How many nearby members a point is put to the exact solve against, one at a time, before all.
@@ -110,7 +112,7 @@ fn changed_volume(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) -> O
     ((ma.volume - mb.volume).abs() > volume_tol).then(|| format!("{CHANGED_VOLUME}{:.3} mm³ saved, {:.3} mm³ rebuilt", ma.volume, mb.volume))
 }
 
-/// The area or volume that differs between bodies `a` and `b` whose corners, edges and faces lie in
+/// The area, volume or centre of mass that differs between bodies `a` and `b` whose corners, edges and faces lie in
 /// the same places, said in plain words. Only the faces that are not the same surface in the same
 /// place in the order are measured, and none where all of those are planes, cylinders, cones,
 /// spheres and tori, which cannot fold between the same edges. A body that cannot be measured is
@@ -123,6 +125,13 @@ fn changed_volume(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) -> O
 /// integral, have the hundred-thousandth [`same_area`] allows. Moving the whole boundary by `tol`
 /// changes the volume by up to `tol` times its area, with a millionth for the rounding, as in
 /// [`with_volume`].
+///
+/// A crowned patch on three equal sides, turned by a third of a turn, has the same area and volume,
+/// and where its crown is steep the points looked at on it all land on its rim, which did not move
+/// (#37866). Its centre of mass is elsewhere. That centre moves by at most the moment of what may
+/// differ over the whole: for a solid the volume that may differ, for a sheet the area, each times
+/// the body's reach (no point of it is farther from its centre than its box's diagonal). A sheet's
+/// centre also moves with its faces, by up to `tol`.
 fn changed_size(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body, tol: f64) -> Option<String> {
     let surface_tol = body_tolerance(a);
     let same = |i: usize| a.face_exact(i).zip(b.face_exact(i)).is_some_and(|(x, y)| solidcraft_kernel::same_exact_surface(&x, &y, surface_tol));
@@ -137,12 +146,24 @@ fn changed_size(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body, tol: f
     let length = |e: &usize| edge_points(a, *e).windows(2).map(|w| if let [p, q] = w { 2.0 * dist(*p, *q) } else { 0.0 }).sum::<f64>();
     let edges = face_edges(a);
     let around: f64 = of_a.iter().filter_map(|i| edges.get(*i)).flatten().map(length).sum();
-    if (area_a - area_b).abs() > tol * (1.0 + std::f64::consts::PI) * around + 1e-5 * area_a.max(area_b) {
+    let area_tol = tol * (1.0 + std::f64::consts::PI) * around + 1e-5 * area_a.max(area_b);
+    if (area_a - area_b).abs() > area_tol {
         return Some(format!("{CHANGED_AREA}{area_a:.3} mm² saved, {area_b:.3} mm² rebuilt"));
     }
     let (ma, mb) = (solidcraft_kernel::measure_mass(a).ok()?, solidcraft_kernel::measure_mass(b).ok()?);
     let volume_tol = tol * ma.area.max(mb.area) + 1e-6 * ma.volume.abs().max(mb.volume.abs()).max(1.0);
-    ((ma.volume - mb.volume).abs() > volume_tol).then(|| format!("{CHANGED_VOLUME}{:.3} mm³ saved, {:.3} mm³ rebuilt", ma.volume, mb.volume))
+    if (ma.volume - mb.volume).abs() > volume_tol {
+        return Some(format!("{CHANGED_VOLUME}{:.3} mm³ saved, {:.3} mm³ rebuilt", ma.volume, mb.volume));
+    }
+    let reach = ma.bbox.min.dist(ma.bbox.max).max(mb.bbox.min.dist(mb.bbox.max));
+    let least = |x: f64, y: f64| x.abs().min(y.abs());
+    // (a sheet has no volume, and its centre is its area's)
+    let centre_tol = match least(ma.volume, mb.volume) {
+        volume if volume > 0.0 => volume_tol / volume * reach,
+        _ => tol + area_tol / least(ma.area, mb.area) * reach,
+    };
+    let at = |p: solidcraft_kernel::api::record::Vec3| format!("({:.3}, {:.3}, {:.3})", p.x, p.y, p.z);
+    (ma.centroid.dist(mb.centroid) > centre_tol + BASE_TOL).then(|| format!("{CHANGED_CENTRE}{} saved, {} rebuilt", at(ma.centroid), at(mb.centroid)))
 }
 
 /// The vertices of `body` that only split one curve in two: two edges end there, each once, and
@@ -955,7 +976,7 @@ fn keep_bodies(
         let mut joined = false;
         for then in &before.bodies {
             let Some(under) = difference(then, now.body(&then.name)) else { continue };
-            let reshaped = [FOLLOWS_ITS_CURVE, CHANGED_AREA, CHANGED_VOLUME].iter().any(|what| under.starts_with(what));
+            let reshaped = [FOLLOWS_ITS_CURVE, CHANGED_AREA, CHANGED_VOLUME, CHANGED_CENTRE].iter().any(|what| under.starts_with(what));
             if !reshaped && lost.is_empty() {
                 continue;
             }
@@ -1916,6 +1937,54 @@ mod tests {
         assert!(said.contains("B is left out: Combine2 had used it up"), "{said}");
         assert!(said.contains("C is left out: Combine1 had used it up"), "{said}");
         assert_eq!(s.model.state().bodies.iter().map(|b| b.name.clone()).collect::<Vec<_>>(), ["A"]);
+    }
+
+    /// A 10 mm three-sided prism, equal sides bowed out by `bow`, its top a crowned patch whose edges were picked from the
+    /// one at `first` on, stitched to it when `stitch`.
+    fn capped(first: usize, bow: f64, crown: f64, stitch: bool) -> Session {
+        let mut s = Session::default();
+        let top = 5.0 * 3.0_f64.sqrt();
+        let corners = [[0.0, 0.0], [10.0, 0.0], [5.0, top]];
+        s.execute("sketch.create", &json!({"plane": "XY", "name": "S"})).unwrap();
+        let mut mids = Vec::new();
+        for k in 0..3 {
+            let (a, b): ([f64; 2], [f64; 2]) = (corners[k], corners[(k + 1) % 3]);
+            let out = [(b[1] - a[1]) / 10.0 * bow, (a[0] - b[0]) / 10.0 * bow];
+            let mid = [(a[0] + b[0]) / 2.0 + out[0], (a[1] + b[1]) / 2.0 + out[1]];
+            if bow > 0.0 {
+                s.execute("sketch.arc.three_point", &json!({"start": a, "end": b, "through": mid})).unwrap();
+            } else {
+                s.execute("sketch.line", &json!({"points": [a, b]})).unwrap();
+            }
+            mids.push([mid[0], mid[1], 2.0]);
+        }
+        s.execute("sketch.finish", &json!({})).unwrap();
+        s.execute("solid.extrude", &json!({"sketch": "S", "distance": 2, "body_name": "A"})).unwrap();
+        s.execute("face.delete", &json!({"faces": [[5.0, top / 3.0, 2.0]], "heal": false})).unwrap();
+        mids.rotate_left(first);
+        s.execute("surface.patch", &json!({"body": "A", "edges": mids, "body_name": "P", "continuity": "g1", "crown": crown})).unwrap();
+        if stitch {
+            s.execute("surface.stitch", &json!({"bodies": ["A", "P"], "body_name": "J"})).unwrap();
+        }
+        s
+    }
+
+    /// The patch's edges picked from another one on: the same corners, edges, area and volume, with the
+    /// crown turned by a third of a turn. That is another shape, alone and stitched to its prism, and
+    /// where the crown is steep only the centre of mass tells.
+    #[test]
+    fn a_crowned_patch_turned_by_a_third_of_a_turn_is_another_shape() {
+        for (bow, crown) in [(0.0, 0.25), (1.0, 0.2)] {
+            for (stitch, name) in [(false, "P"), (true, "J")] {
+                let [as_picked, again, second, third] = [0, 0, 1, 2].map(|first| capped(first, bow, crown, stitch));
+                let differs = |to: &Session| difference(as_picked.model.state().body(name).unwrap(), to.model.state().body(name));
+                assert_eq!(differs(&again), None, "sides bowed by {bow}, {name}");
+                for turned in [&second, &third] {
+                    let said = differs(turned).unwrap_or_default();
+                    assert!(said.starts_with(super::CHANGED_CENTRE), "sides bowed by {bow}, {name}: {said}");
+                }
+            }
+        }
     }
 
     /// A plate with `n` x `n` holes cut by a pattern, from one corner or from the other: the same
