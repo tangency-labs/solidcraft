@@ -593,13 +593,10 @@ mod tests {
     /// The light this studio had when it was the only one: the values its test pinned.
     #[test]
     fn the_classic_studio_keeps_its_light() {
-        let started = std::time::Instant::now();
         let (_, diffuse) = prefilter(studio(Light::Classic));
-        eprintln!("CLASSIC built in {:?}", started.elapsed());
         let at = |d: [f32; 3]| diffuse.sample(normalized(d))[0];
         let up = at([0.0, 1.0, 0.0]);
         let sides = [[0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [-1.0, 0.0, 0.0]].map(at);
-        eprintln!("CLASSIC up {up} sides {sides:?}");
         assert!((0.9..1.1).contains(&up), "{up}");
         assert!(sides.iter().all(|s| (0.25..0.6).contains(s)), "{sides:?}");
         assert!(at([0.0, -1.0, 0.0]) < 0.4);
