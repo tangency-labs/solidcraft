@@ -1161,6 +1161,70 @@ fn the_pieces_of_a_split_edge_join_only_into_the_curve_they_lie_on() {
     assert_eq!(joined_pieces(&[first, last]), None);
 }
 
+/// #36831 review: a piece of a split arc can be shorter than the gap its ends are compared within
+/// (0.014 µm here, against 0.02 µm). Its start then lies on its own end too, and the half circle it
+/// belongs to was read as closed, a whole circle in the sketch. The pieces are one arc in any order,
+/// the short one first, last or between the others, and one circle only where they go all round.
+#[test]
+fn a_short_piece_never_closes_the_open_arc_it_belongs_to() {
+    use crate::project::joined_pieces;
+    let on = |degrees: f64| Vec2::new(degrees.to_radians().det_cos(), degrees.to_radians().det_sin()) * 40.;
+    let c = Vec2::new(0., 0.);
+    let arc = |from: f64, to: f64| LinkGeom::Arc { c, a: on(from), b: on(to) };
+    let short = 0.00002;
+    assert!(on(0.).dist(on(short)) < 2e-5, "within the gap");
+    for (pieces, from, to) in [
+        ([arc(0., short), arc(short, 90.), arc(90., 180.)], 0., 180.),
+        ([arc(0., 90.), arc(90., 180. - short), arc(180. - short, 180.)], 0., 180.),
+        ([arc(0., 90.), arc(90., 90. + short), arc(90. + short, 180.)], 0., 180.),
+    ] {
+        for order in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
+            let shuffled = order.map(|i| pieces[i].clone());
+            let Some(LinkGeom::Arc { a, b, .. }) = joined_pieces(&shuffled) else {
+                panic!("{order:?} of {pieces:?}: {:?}", joined_pieces(&shuffled))
+            };
+            assert!(a.dist(on(from)) < 1e-9 && b.dist(on(to)) < 1e-9, "{order:?} of {pieces:?}: {a:?} to {b:?}");
+        }
+    }
+    let round = joined_pieces(&[arc(10., 10. + short), arc(10. + short, 10.)]);
+    assert!(matches!(round, Some(LinkGeom::Circle(_, r)) if (r - 40.).abs() < 1e-9), "{round:?}");
+}
+
+/// #36831 review: two splines that only meet at the vertex, at a corner, are not the pieces of one.
+/// Joined end to end they make a valid curve with the corner in it, which the sketch would have
+/// taken for the lost edge. A circle's arc seen at a slant and cut at its quarter is one: as a
+/// quadratic it has a knot of its own there with a copy for each degree, as a corner would, and
+/// yet runs straight on.
+#[test]
+fn splines_that_meet_at_a_corner_are_not_the_pieces_of_one_edge() {
+    use crate::project::joined_pieces;
+    let spline = |degree: u8, points: &[[f64; 2]], weights: &[f64]| LinkGeom::Spline {
+        pts: points.iter().map(|&[x, y]| Vec2::new(x, y)).collect(),
+        control: true,
+        degree,
+        periodic: false,
+        nurbs: Some(solidcraft_sketch::Nurbs {
+            knots: [0., 1.].iter().flat_map(|&t| std::iter::repeat_n(t, usize::from(degree) + 1)).collect(),
+            weights: weights.to_vec(),
+        }),
+    };
+    let first = spline(3, &[[0., 0.], [1., 1.], [2., 1.], [3., 0.]], &[]);
+    let turned = spline(3, &[[3., 0.], [3., 1.], [4., 2.], [5., 2.]], &[]);
+    assert_eq!(joined_pieces(&[first.clone(), turned.clone()]), None, "a corner of 135°");
+    assert_eq!(joined_pieces(&[turned, first.clone()]), None, "in either order");
+    assert_eq!(joined_pieces(&[first, spline(3, &[[3., 0.], [2., 1.], [1., 3.], [0., 4.]], &[])]), None, "straight back");
+    // Two quarters of the ellipse 40 by 20, from its right end over its top to its left end.
+    let half = std::f64::consts::FRAC_1_SQRT_2;
+    let quarters =
+        [spline(2, &[[40., 0.], [40., 20.], [0., 20.]], &[1., half, 1.]), spline(2, &[[0., 20.], [-40., 20.], [-40., 0.]], &[1., half, 1.])];
+    let Some(LinkGeom::Spline { pts, degree: 2, nurbs: Some(nurbs), .. }) = joined_pieces(&quarters) else { panic!("one half of the ellipse") };
+    for i in 0..=64 {
+        let p = solidcraft_sketch::spline_point_mode(&pts, true, 2, false, Some(&nurbs), f64::from(i) / 64.);
+        let (x, y) = (p.x / 40., p.y / 20.);
+        assert!((x * x + y * y - 1.).abs() < 1e-9 && y > -1e-9, "{p:?} is off the ellipse");
+    }
+}
+
 /// #13464: a mesh's flat patch outline drops a corner part way along a side, even when single
 /// precision has moved it off the line (as an STL's corners are), and when the loop starts there.
 #[test]

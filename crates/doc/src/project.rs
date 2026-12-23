@@ -11,6 +11,7 @@
 //! conics. Unsupported native curves fail explicitly; mesh bodies retain polyline fitting.
 
 use cad_geom::det::DetMath;
+use cad_geom::split_curve::{self, ArcPiece, JoinedArcs};
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::eval::{CurveEval as _, RecordEval as _};
 use std::collections::BTreeMap;
@@ -2756,79 +2757,25 @@ pub(crate) fn joined_pieces(pieces: &[LinkGeom]) -> Option<LinkGeom> {
     }
 }
 
-/// Whether two ends of a split edge's projected pieces are the same point: the vertex they meet
-/// at. Each piece ends within the body's tolerance (1e-5 mm) of that vertex, not on it: where a
-/// tool only touches a side, its line is found to a few millionths of a millimetre along the
-/// edge, so the pieces overlap or part by as much.
-fn piece_ends_meet(p: Vec2, q: Vec2) -> bool {
-    p.dist(q) <= PIECE_END_TOL + 1e-9 * p.len().max(q.len())
-}
-const PIECE_END_TOL: f64 = 2e-5;
-
-/// The order in which pieces from `ends[i].0` to `ends[i].1` run end to end, and whether the last
-/// runs into the first. `None` where they do not make one such chain.
-fn end_to_end(ends: &[(Vec2, Vec2)]) -> Option<(Vec<usize>, bool)> {
-    let start = ends.iter().position(|(a, _)| !ends.iter().any(|(_, b)| piece_ends_meet(*a, *b)));
-    let mut order = vec![start.unwrap_or(0)];
-    while order.len() < ends.len() {
-        let (_, end) = ends.get(*order.last()?)?;
-        let next = ends.iter().enumerate().position(|(i, (a, _))| !order.contains(&i) && piece_ends_meet(*a, *end))?;
-        order.push(next);
-    }
-    Some((order, start.is_none()))
-}
-
 /// [`joined_pieces`] of straight pieces: the line they cover together, the way the first one runs.
-/// They may overlap: an arc seen edge on folds back over itself where it turns.
 fn joined_lines(pieces: &[LinkGeom]) -> Option<LinkGeom> {
-    let &LinkGeom::Line(from, to) = pieces.first()? else { return None };
-    let along = (to - from).normalized()?;
-    let mut spans = Vec::with_capacity(pieces.len());
-    for piece in pieces {
-        let &LinkGeom::Line(a, b) = piece else { return None };
-        let [s, t] = [a, b].map(|p| (p - from).dot(along));
-        if !piece_ends_meet(a, from + along * s) || !piece_ends_meet(b, from + along * t) {
-            return None;
-        }
-        spans.push(if s <= t { ((s, a), (t, b)) } else { ((t, b), (s, a)) });
-    }
-    spans.sort_by(|(p, _), (q, _)| p.0.total_cmp(&q.0));
-    let mut spans = spans.into_iter();
-    let (low, mut high) = spans.next()?;
-    for (start, end) in spans {
-        if start.0 > high.0 && !piece_ends_meet(start.1, high.1) {
-            return None;
-        }
-        if end.0 > high.0 {
-            high = end;
-        }
-    }
-    Some(LinkGeom::Line(low.1, high.1))
+    let ends = pieces.iter().map(|piece| if let LinkGeom::Line(a, b) = piece { Some((*a, *b)) } else { None }).collect::<Option<Vec<_>>>()?;
+    split_curve::joined_segments(&ends).map(|(a, b)| LinkGeom::Line(a, b))
 }
 
 /// [`joined_pieces`] of arcs of one circle: the arc they make, or the whole circle.
 fn joined_arcs(pieces: &[LinkGeom]) -> Option<LinkGeom> {
-    let &LinkGeom::Arc { c, a, .. } = pieces.first()? else { return None };
-    let radius = a.dist(c);
-    let ends = pieces
-        .iter()
-        .map(|piece| match *piece {
-            LinkGeom::Arc { c: center, a, b } if piece_ends_meet(center, c) && (a.dist(center) - radius).abs() <= PIECE_END_TOL + 1e-9 * radius => {
-                Some((a, b))
-            }
-            _ => None,
-        })
-        .collect::<Option<Vec<_>>>()?;
-    let (order, closed) = end_to_end(&ends)?;
-    if closed {
-        return Some(LinkGeom::Circle(c, radius));
-    }
-    Some(LinkGeom::Arc { c, a: ends.get(*order.first()?)?.0, b: ends.get(*order.last()?)?.1 })
+    let arc = |piece: &LinkGeom| if let &LinkGeom::Arc { c, a, b } = piece { Some(ArcPiece { centre: c, from: a, to: b }) } else { None };
+    Some(match split_curve::joined_arcs(&pieces.iter().map(arc).collect::<Option<Vec<_>>>()?)? {
+        JoinedArcs::Arc(ArcPiece { centre: c, from: a, to: b }) => LinkGeom::Arc { c, a, b },
+        JoinedArcs::Circle { centre, radius } => LinkGeom::Circle(centre, radius),
+    })
 }
 
 /// [`joined_pieces`] of an open spline cut at the vertex, such as a slanted circle's arc: the
 /// kernel joins the pieces and takes the joints out again where the spline runs on through them,
 /// so it comes back on as many control points as it had, each within the gap at the vertex.
+/// Pieces that turn at the vertex are not one spline.
 fn joined_splines(pieces: &[LinkGeom]) -> Option<LinkGeom> {
     use solidcraft_kernel::api::record::brep::Curve;
     let mut ends = Vec::with_capacity(pieces.len());
@@ -2840,17 +2787,22 @@ fn joined_splines(pieces: &[LinkGeom]) -> Option<LinkGeom> {
         weighted |= !nurbs.weights.is_empty();
         let weights = nurbs.weights.iter().copied().chain(std::iter::repeat(1.0));
         let homogeneous = pts.iter().zip(weights).map(|(p, w)| [p.x * w, p.y * w, 0.0, w]).collect();
-        curves.push(Curve::RationalSpline { knots: nurbs.knots.clone(), homogeneous });
+        curves.push((pts, Curve::RationalSpline { knots: nurbs.knots.clone(), homogeneous }));
     }
-    let (order, closed) = end_to_end(&ends)?;
+    let (order, closed) = split_curve::end_to_end(&ends)?;
     if closed {
         return None;
     }
-    let near = PIECE_END_TOL + 1e-9 * ends.iter().flat_map(|(a, b)| [a.len(), b.len()]).fold(0.0, f64::max);
+    let near = split_curve::end_gap(ends.iter().flat_map(|(a, b)| [a.len(), b.len()]).fold(0.0, f64::max));
     let mut order = order.into_iter().filter_map(|i| curves.get(i));
-    let mut whole = order.next()?.clone();
+    let mut last = order.next()?;
+    let mut whole = last.1.clone();
     for next in order {
-        whole = solidcraft_kernel::curves::join_curves(&whole, next, near).ok()?;
+        if !split_curve::runs_on(last.0, next.0) {
+            return None;
+        }
+        whole = solidcraft_kernel::curves::join_curves(&whole, &next.1, near).ok()?;
+        last = next;
     }
     let Curve::RationalSpline { knots, homogeneous } = crate::project3d::without_smooth_joints(&whole, near) else { return None };
     let degree = u8::try_from(knots.len().checked_sub(homogeneous.len() + 1)?).ok()?;
