@@ -1356,6 +1356,8 @@ struct Pass<'a> {
 /// Its sessions also report here whether an Auto turn was built other than as the Mitre
 /// ([`FilletSession::auto_turn_asked`]).
 struct ConcaveTrim {
+    /// Only after the ordinary construction has refused the blend.
+    retry_foot: bool,
     /// The trim is on.
     on: bool,
     /// A session of the blend took the trim (what its sessions reported).
@@ -1369,7 +1371,7 @@ struct ConcaveTrim {
     /// ([`PolygonLimit`]).
     limit: std::cell::Cell<PolygonLimit>,
     /// Lone rounds keep the far edges of faces they are bigger than ([`EdgeOverflow`]).
-    keep_edges: bool,
+    overflow: EdgeOverflow,
     /// Its sessions build an End across a notch split along the notch's line
     /// ([`FilletSession::set_split_ends_at_notches`], #34108): only a round's second try
     /// ([`SplitEnds`]).
@@ -1414,18 +1416,19 @@ impl ConcaveTrim {
     fn with(on: bool) -> Self {
         Self {
             on,
+            retry_foot: false,
             taken: std::cell::Cell::new(false),
             auto_turn_asked: std::cell::Cell::new(false),
             met_a_turn: std::cell::Cell::new(false),
             limit: std::cell::Cell::new(PolygonLimit::default()),
-            keep_edges: true,
+            overflow: EdgeOverflow::KeepEdges,
             split_ends_at_notches: false,
         }
     }
 
     /// This trim, its rounds keeping edges as `overflow` says.
     fn overflowing(mut self, overflow: EdgeOverflow) -> Self {
-        self.keep_edges = overflow == EdgeOverflow::KeepEdges;
+        self.overflow = overflow;
         self
     }
 
@@ -1933,7 +1936,7 @@ fn pass_on(
     let done = {
         let mut s = FilletSession::new(k, b)?;
         // read as the corners are made: a lone round's rims (#30466)
-        s.set_keep_edges(p.trim.keep_edges);
+        s.set_keep_edges(p.trim.overflow == EdgeOverflow::KeepEdges);
         // read as the corners are made: an End split at a notch, only on a round's second try
         // (#34108, [`SplitEnds`])
         s.set_split_ends_at_notches(p.trim.split_ends_at_notches);
@@ -1995,6 +1998,9 @@ fn pass_on(
         let mut step = prepared
             .and_then(|()| s.create_corners(k, None))
             .map(|()| Ok(Vec::new()));
+        if step.is_ok() && p.trim.retry_foot {
+            s.enable_smooth_foot_turns(k, p.section.chamfer())?;
+        }
         // a swept turn the corners step refused, with the kernel's reason
         let pass_has_swept =
             p.turn == Turn::Swept || p.edge_turns.iter().any(|(_, et)| et.has_swept());
@@ -5080,6 +5086,46 @@ fn blend_routes(
         other => other,
     };
     match blended {
+        // Only after the ordinary constructions failed to intersect a
+        // side face. A bridge needs a gap: if there is none, retain the
+        // original mitre's refusal and diagnostic on the untouched body.
+        Err(refused)
+            if side_face_across_seam(&refused)
+                && met_a_turn.get()
+                && in_turn == InTurn::No
+                && edges.len() >= 2 =>
+        {
+            let note = crate::session::note();
+            let mut trim = ConcaveTrim::on().overflowing(EdgeOverflow::RollPast);
+            trim.retry_foot = true;
+            match crate::attempts::run("ops.blend.smooth_foot", || {
+                with_body("blend", body, |k, b| {
+                    blend_session_on(
+                        k,
+                        b,
+                        order,
+                        kind,
+                        edges,
+                        &each,
+                        edge_turns,
+                        setbacks,
+                        corners,
+                        options,
+                        &mut Vec::new(),
+                        &trim,
+                    )
+                })?
+            }) {
+                Ok(made) => Ok(made),
+                Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
+                    Err(e)
+                }
+                Err(_) => {
+                    crate::session::note_back(note);
+                    Err(refused)
+                }
+            }
+        }
         // (not upstream, solidcore#3742) a planar face's whole rim rounded with smaller rounds
         // on the walls between cylinders square to it, refused for a corner no route builds (the
         // setback corner, its setback cut off by a neighbouring mitre of the rim): the rim

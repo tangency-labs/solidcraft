@@ -3990,6 +3990,18 @@ impl<'target> FilletSession<'target> {
         self.objects.met_a_turn
     }
 
+    /// On a retry after a side intersection failed, allow the smooth
+    /// concave turns to extend the walls or bridge the chamfer feet.
+    ///
+    /// # Errors
+    /// Propagates failure to read the corner's edges or their tangents.
+    pub fn enable_smooth_foot_turns(&mut self, k: &Kernel, chamfer: bool) -> Result<()> {
+        for corner in &mut self.objects.corners {
+            corner.enable_smooth_foot(k, self.objects.target, chamfer)?;
+        }
+        Ok(())
+    }
+
     /// Not upstream (#10876): the Roll-over corners noted by the corners step
     /// ([`Self::set_roll_over_classify`]), in vertex order. Empty if collection stopped
     /// before every vertex was checked or a corner had no classification, so a partial list
@@ -4751,13 +4763,11 @@ impl CornerEdgeAccess<FilletObject> for SessionObjects<'_> {
                 k, target, pseudo, corner, &lookup,
             )?;
         }
-        // The fork's (WR-697, e647dac): a Swept turn's torus and its arc A-B
+        // A chamfer bridge's bilinear face and line A-B, or the fork's
+        // (WR-697, e647dac) Swept turn's torus and its arc A-B
         // (SmBlendCorner::BuildSweptSurface, CalcCornerEdgeGeom), before the edges' own
         // kinds compute the rest
-        if corner
-            .blend
-            .is_some_and(crate::blend::blend_corner::BlendCorner::is_swept)
-        {
+        if corner.swept.is_some() {
             let lookup = SweptSessionSolvers {
                 solvers: solvers.as_slice(),
                 executive: None,
@@ -7183,12 +7193,9 @@ impl FaceConstructionAccess<FilletObject> for SessionObjects<'_> {
                         corner, &mut env,
                     );
                 }
-                // The fork's (WR-697, e647dac): a Swept turn's patch is its torus
+                // A chamfer bridge or a Swept turn's torus (WR-697, e647dac)
                 // (SmBlendCorner::CreateSweptPatch)
-                if corner
-                    .blend
-                    .is_some_and(crate::blend::blend_corner::BlendCorner::is_swept)
-                {
+                if corner.swept.is_some() {
                     let mut no_note = |_: &FilletCorner| {};
                     let mut env = CornerPatchEnv {
                         k,
@@ -7386,6 +7393,7 @@ impl FaceConstructionAccess<FilletObject> for SessionObjects<'_> {
         k: &Kernel,
         corners: &[FilletObject],
     ) -> Result<Option<f64>> {
+        use crate::blend::fillet_geom::p1::FilletEdgeType;
         let mut min_len: Option<f64> = None;
         for corner in corners {
             let FilletObject::Corner(id) = corner else {
@@ -7401,7 +7409,12 @@ impl FaceConstructionAccess<FilletObject> for SessionObjects<'_> {
                 let Ok(fe) = self.pseudo.fillet_edge(edge) else {
                     continue;
                 };
-                if fe.fillet_edge_type() != crate::blend::fillet_geom::p1::FilletEdgeType::OnEdge {
+                // At a smooth rim the extension can be shorter than the
+                // span between contacts. Keep its two ends distinct too.
+                if fe.fillet_edge_type() != FilletEdgeType::OnEdge
+                    && !(corner.smooth_round_turn
+                        && fe.fillet_edge_type() == FilletEdgeType::RailExtension)
+                {
                     continue;
                 }
                 let edge_rec = self.pseudo.brep().edge(edge)?;

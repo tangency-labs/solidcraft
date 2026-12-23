@@ -362,6 +362,7 @@ impl FilletCorner {
         corner: Option<FilletCornerId>,
         extended_surfaces: &mut BTreeMap<FaceId, Surface>,
     ) -> Result<()> {
+        use crate::surface::extend::Continuity;
         // Find the fillet vertex to be adjusted, pAdjustVert.
         // It's the only SM_FV_RAIL_X_EDGEUSE.
         let mut found = None;
@@ -455,8 +456,19 @@ impl FilletCorner {
         // of revolution whose generator is not a circle arc, `extended_sides` leaves the
         // sides around the axis untouched (`SideExtension::AroundAxis`), so widen its
         // angular sweep around the axis before extending along the generator.
+        // At a smooth turn the contacts can be very close together yet
+        // far from the original rim. Continue the generators at least
+        // as far as the outer contact lies from the original vertex.
+        let (distance, continuity) = if self.smooth_round_turn {
+            (
+                (10.0 * gap_dist).max(pnt_l.distance(vert_pnt)),
+                Continuity::Ruled,
+            )
+        } else {
+            (10.0 * gap_dist, Continuity::Tangent)
+        };
         let new_analytic_surface =
-            extend_concave_side_surface(k, side_surface, [pnt_l, pnt_s], 10.0 * gap_dist)?;
+            extend_concave_side_surface(k, side_surface, [pnt_l, pnt_s], distance, continuity)?;
 
         // pAdjustVert comes in with two mates, in the common face: the other ends of its
         // SM_FE_CROSS_SECTION FilletEdges. Each cross section's fillet geometry (its edge
@@ -581,14 +593,11 @@ fn extend_concave_side_surface(
     side_surface: &Surface,
     corner_points: [Point3; 2],
     distance: f64,
+    continuity: crate::surface::extend::Continuity,
 ) -> Result<Surface> {
     let analytic = side_surface.copy_and_add_analytics(k)?;
-    let extended = analytic.extended_sides(
-        k,
-        &crate::surface::side::BoxSide::ALL,
-        crate::surface::extend::Continuity::Tangent,
-        distance,
-    )?;
+    let extended =
+        analytic.extended_sides(k, &crate::surface::side::BoxSide::ALL, continuity, distance)?;
     if !extended
         .sides
         .contains(&crate::surface::extend::SideExtension::AroundAxis)

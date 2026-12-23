@@ -12808,6 +12808,193 @@ fn slot_section(x: f64, z: f64) -> Vec<Curve> {
     ]
 }
 
+/// A smooth concave foot already handled by the ordinary construction.
+#[test]
+fn stadium_boss_foot() {
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+    all_fixes();
+    for (kind, d) in [(Blend::Round, 2.), (Blend::Round, 4.), (Blend::Chamfer, 2.)] {
+        let post = swept(
+            &[
+                segment((-10., -5.), (10., -5.)),
+                arc_deg((10., 0.), 5., -90., 90.),
+                segment((10., 5.), (-10., 5.)),
+                arc_deg((-10., 0.), 5., 90., 270.),
+            ],
+            10.,
+        );
+        let plate = make_box([-30., -20., -6.], [60., 40., 6.]).unwrap();
+        let body = boolean(plate, post, BooleanOp::Union).unwrap().unwrap();
+        let edges =
+            [[0., 5., 0.], [0., -5., 0.], [15., 0., 0.], [-15., 0., 0.]].map(|p| edge_at(&body, p));
+        let result = blend(&body, kind, &edges, &[d], &[], Corners::Filled).unwrap();
+        assert_eq!(result.dropped, vec![false; edges.len()]);
+        assert!(body.check(CheckLevel::All).unwrap().is_valid());
+        // At offset x the perimeter is 40 + 2 pi (5 + x). Integrate over
+        // a triangle or a square less a quarter disc, using its first moment.
+        let (area, moment) = if matches!(kind, Blend::Chamfer) {
+            (d * d / 2., d * d * d / 6.)
+        } else {
+            (d * d * (1. - PI / 4.), d * d * d * (5. / 6. - PI / 4.))
+        };
+        let expected =
+            60. * 40. * 6. + 10. * (200. + 25. * PI) + (40. + 10. * PI) * area + 2. * PI * moment;
+        let actual = body.volume(1e-10).unwrap();
+        assert!((actual - expected).abs() < 1e-5, "{actual} vs {expected}");
+    }
+}
+
+/// A ruled loft from a slot to a hexagon. The two halves of each straight
+/// side meet smoothly at the plate, but the faces above them have a crease.
+fn blend_at_slot_to_hexagon_foot(kind: Blend) {
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+    all_fixes();
+    let line = |start, end| Curve::Line { start, end };
+    let arc = |x, start| Curve::Arc {
+        center: [x, 0.0, 0.0],
+        axis: [0.0, 0.0, 1.0],
+        reference: [1.0, 0.0, 0.0],
+        radius: 6.0,
+        start,
+        end: start + PI,
+    };
+    let slot = vec![
+        arc(16.0, -PI / 2.0),
+        line([16.0, 6.0, 0.0], [0.0, 6.0, 0.0]),
+        line([0.0, 6.0, 0.0], [-16.0, 6.0, 0.0]),
+        arc(-16.0, PI / 2.0),
+        line([-16.0, -6.0, 0.0], [0.0, -6.0, 0.0]),
+        line([0.0, -6.0, 0.0], [16.0, -6.0, 0.0]),
+    ];
+    let hex = [
+        [10., -6., 20.],
+        [10., 6., 20.],
+        [0., 12., 20.],
+        [-10., 6., 20.],
+        [-10., -6., 20.],
+        [0., -12., 20.],
+    ];
+    let top = (0..6).map(|i| line(hex[i], hex[(i + 1) % 6])).collect();
+    let post = solidcore_ops::sweep::loft_leaving(
+        &[slot, top],
+        1,
+        true,
+        [solidcore_ops::sweep::LoftLeave::default(); 2],
+        false,
+    )
+    .unwrap();
+    let plate = make_box([-40., -25., -10.], [80., 50., 10.]).unwrap();
+    let body = boolean(plate, post, BooleanOp::Union).unwrap().unwrap();
+    let order = body.own_order();
+    let samples = body.edge_samples(&order, &[0.0, 0.5, 1.0]).unwrap();
+    let edges: Vec<_> = samples
+        .iter()
+        .enumerate()
+        .filter_map(|(i, points)| {
+            (!points.is_empty()
+                && points
+                    .iter()
+                    .all(|p| p[2].abs() < 1e-9 && p[0].abs() < 30.0 && p[1].abs() < 20.0))
+            .then_some(i)
+        })
+        .collect();
+    // The skin splits each semicircle in two.
+    assert_eq!(edges.len(), 8);
+    let before = volume(&body);
+    let result = blend(&body, kind, &edges, &[2.0], &[], Corners::Filled).unwrap();
+    if matches!(kind, Blend::Round) {
+        use solidcore_ops::{face_surface::FaceSurface, query::Query};
+        // Halfway along a flat, clear of the seam. The wall is ruled:
+        // x = u(16 - 0.3z), y = 6 + 0.3z(1-u). A 2 mm ball touching
+        // the plate has centre height 2. Solve the wall offset there.
+        let (record, _) = body.to_record().unwrap();
+        let query = Query::new(&record);
+        let contact = |z: f64| {
+            let width = 16. - 0.3 * z;
+            let u = 8. / width;
+            let wall = Vec3::new(8., 6. + 0.3 * z * (1. - u), z);
+            let n = Vec3::new(0.3 * z / width, 1., -0.3 * (1. - 16. * u / width));
+            (wall, wall + n * (2. / n.distance(Vec3::ZERO)))
+        };
+        let (mut lo, mut hi) = (2., 3.);
+        for _ in 0..50 {
+            let z = (lo + hi) * 0.5;
+            if contact(z).1.z < 2. {
+                lo = z;
+            } else {
+                hi = z;
+            }
+        }
+        let (wall, centre) = contact(lo);
+        let plate = Vec3::new(centre.x, centre.y, 0.);
+        let rail = |p: Vec3| {
+            let at = solidcore_record::Vec3::new(p.x, p.y, p.z);
+            (0..record.edges.len())
+                .find(|&e| {
+                    query
+                        .edge_distance(e, at, 0.01)
+                        .is_some_and(|gap| gap < 1e-6)
+                })
+                .unwrap()
+        };
+        let (a, b) = (rail(wall), rail(plate));
+        let f = query
+            .edge_faces(a)
+            .into_iter()
+            .find(|f| query.edge_faces(b).contains(f))
+            .unwrap();
+        let round = FaceSurface::of(&record, f).unwrap();
+        for t in [0.25, 0.5, 0.75] {
+            let v = (plate - centre) * t + (wall - centre) * (1. - t);
+            let p = centre + v * (2. / v.distance(Vec3::ZERO));
+            let hit = round.closest_point_from_middle([p.x, p.y, p.z]).unwrap();
+            let [x, y, z] = hit.point;
+            let radius = centre.distance(Vec3::new(x, y, z));
+            assert!(
+                (radius - 2.).abs() < 1e-6 && hit.distance < 1e-6,
+                "radius {radius} gap {}",
+                hit.distance
+            );
+        }
+    }
+    if matches!(kind, Blend::Chamfer) {
+        // At each straight side's midpoint the symmetric wall sections
+        // meet on the seam. The bridge joins their feet on the plate
+        // about 2 mm out from the straight side at y = +/-6.
+        let after = body
+            .edge_samples(&body.own_order(), &[0.0, 0.5, 1.0])
+            .unwrap();
+        for y in [-8.0, 8.0] {
+            assert!(after.iter().any(|edge| matches!(edge.as_slice(), [a,m,b]
+                if a[0]*b[0]<0.0 && m[0].abs()<1e-6 && (m[1]-y).abs()<1e-3 && m[2].abs()<1e-7)));
+            // At x=0 the sloping seam rises 20 mm for 6 mm of run.
+            // Its trimmed end must be 2 mm along it from the old foot.
+            let side = y.signum();
+            let start = Vec3::new(0., 6. * side, 0.);
+            let direction = Vec3::new(0., 6. * side, 20.);
+            let contact = start + direction * (2. / direction.distance(Vec3::ZERO));
+            assert!(after.iter().any(|edge| matches!(edge.as_slice(), [a,_,b]
+                if [a,b].iter().any(|p| p[2] == 20. && p[0].abs()<1e-7)
+                && [a,b].iter().any(|p| contact.distance(Vec3::new(p[0],p[1],p[2])) < 1e-3))));
+        }
+    }
+    assert_eq!(result.dropped, vec![false; edges.len()]);
+    assert!(body.check(CheckLevel::All).unwrap().is_valid());
+    let (_, brep) = kernel_copy(&body);
+    assert!(solidcore::topology::brep::p2::is_manifold_solid(&brep).unwrap());
+    assert!(volume(&body) > before);
+}
+
+#[test]
+fn round_at_slot_to_hexagon_foot() {
+    blend_at_slot_to_hexagon_foot(Blend::Round);
+}
+
+#[test]
+fn chamfer_at_slot_to_hexagon_foot() {
+    blend_at_slot_to_hexagon_foot(Blend::Chamfer);
+}
+
 /// #12030: a round on the end arc of a leaning slot. The loft runs from a slot of width 9 at
 /// z = 0 to the same slot 98.67 along x at z = 40, so each end wall is an oblique cylinder whose
 /// rulings rise atan(40 / 98.67) from the top. Square to its rulings the wall is a half ellipse,
