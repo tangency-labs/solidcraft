@@ -913,6 +913,7 @@ view.top                          the view: camera, layout, display
 view.visual_style                 the view: camera, layout, display
 view.wireframe                    display only: crates/ui-egui/src/keymap.rs::tests::wireframe_shortcut_restores_the_shaded_style
 view.zoom_mode                    the view: camera only: crates/ui-egui/src/nav_mode_tests.rs
+weld.copy                         a weld record moved or mirrored onto other parts, built by the weld builders: crates/engine/src/schema/weld.rs::tests::weld_copy_mirrors_or_moves_a_weld_onto_other_parts
 weld.create                       a weld record; its beads are built by the weld builders, graded in crates/feature-weld/src/weld_*_tests.rs, and shown apart from the model's bodies in crates/engine/src/tests.rs
 weld.delete                       removes a weld graphic record: crates/engine/src/tests.rs
 weld.edit                         sets the manufacturing data of weld records, no geometry: crates/engine/src/schema/weld.rs::tests::weld_edit_sets_the_data_of_several_welds_at_once

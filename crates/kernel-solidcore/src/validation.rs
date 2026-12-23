@@ -1019,6 +1019,8 @@ pub(crate) struct Tried {
     pub(crate) cusps: Option<Heal>,
     /// The periodic-seam heal.
     pub(crate) seams: Option<Heal>,
+    /// The face-loop heal (`crate::tolerance_heal::heal_face_loops`).
+    pub(crate) loops: Option<Heal>,
     /// Repair Part's turn of a closed solid that faces inward (it was not turned).
     pub(crate) outward: bool,
 }
