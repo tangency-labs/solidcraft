@@ -1,1 +1,0 @@
-blend: a round along the crease of two larger rounds is no longer refused as breaking through the part where the check found the ball between those rounds' far extensions instead of the one beside the edge (#36776)
