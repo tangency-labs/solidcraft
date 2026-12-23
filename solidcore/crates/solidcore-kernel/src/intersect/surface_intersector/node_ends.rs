@@ -333,6 +333,32 @@ fn clear_of(
     }
 }
 
+/// Whether the curve `c` leaves `node`: one of its stations lies [`CLEAR_OF_NODE`] times as far
+/// from it as its end `start` names does. The marcher also leaves crumbs that start in a near
+/// node and stop beside it (4.6e-5 mm long for a gap of 1e-8 mm): no branch, and nothing to
+/// make an end span from.
+fn leaves(c: &Curve, start: bool, node: Point3) -> Result<bool> {
+    let Some(p) = pieces(c)? else {
+        return Ok(false);
+    };
+    let end = if start {
+        p.points.first()
+    } else {
+        p.points.last()
+    };
+    let crawl = crawl_start(&p.knots, start);
+    Ok(end.is_some_and(|e| {
+        clear_of(&p, start, crawl, node, CLEAR_OF_NODE * e.distance(node)).is_some()
+    }))
+}
+
+/// Puts the items of `from` in the places of `to`'s.
+fn put<T>(to: &mut [T], from: Vec<T>) {
+    for (old, new) in to.iter_mut().zip(from) {
+        *old = new;
+    }
+}
+
 /// The near node the end at `t` of a crossing curve (its UV curves `u1` and `u2`) turns off
 /// beside: the singular point solved from the end ([`singular_point`], within `reach`), where
 /// the surfaces are no more than `tol_3d` apart, two branches cross ([`branch_lines`]: a point
@@ -531,9 +557,9 @@ fn replace_end(
 }
 
 /// See the module docs: the ends that turn off beside one near node ([`near_node`]) end on it,
-/// all of them or none, since an end left as traced would lie apart from the ones moved. One
-/// end alone stays, and so does an end another one meets: that is a node, [`end_at_nodes`]'
-/// own case.
+/// all of them or none, since an end left as traced would lie apart from the ones moved. A
+/// curve that never [`leaves`] the node is no branch and does not count. One end alone stays,
+/// and so does an end another one meets: that is a node, [`end_at_nodes`]' own case.
 ///
 /// # Errors
 ///
@@ -565,7 +591,9 @@ fn end_at_near_nodes(
         if another(tol_3d) || !another(2.0 * reach) {
             continue;
         }
-        let (Some(u1), Some(u2)) = (uv1_curves.get(ii), uv2_curves.get(ii)) else {
+        let (Some(c), Some(u1), Some(u2)) =
+            (curves_3d.get(ii), uv1_curves.get(ii), uv2_curves.get(ii))
+        else {
             continue;
         };
         let ivl = u1.natural_interval();
@@ -578,7 +606,10 @@ fn end_at_near_nodes(
             if start { ivl.min() } else { ivl.max() },
             (tol_3d, reach),
         );
-        if let Some(node) = soft(node)?.flatten() {
+        let Some(node) = soft(node)?.flatten() else {
+            continue;
+        };
+        if soft(leaves(c, start, node.p))?.unwrap_or(false) {
             near.push((ii, start, node));
         }
     }
@@ -615,10 +646,10 @@ fn end_at_near_nodes(
                 )?;
         }
         if all {
-            curves_3d.clone_from_slice(&c);
-            uv1_curves.clone_from_slice(&u1);
-            uv2_curves.clone_from_slice(&u2);
-            deviations.copy_from_slice(&d);
+            put(curves_3d, c);
+            put(uv1_curves, u1);
+            put(uv2_curves, u2);
+            put(deviations, d);
         }
     }
     Ok(())

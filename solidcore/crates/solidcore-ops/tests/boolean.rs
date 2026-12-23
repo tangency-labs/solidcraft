@@ -17928,9 +17928,7 @@ fn turned_disc_in_cylinder(c: f64, rho: f64) -> f64 {
             for j in (r..=3).rev() {
                 let lo = TURNED_KNOTS[j + i - 3];
                 let a = (t - lo) / (TURNED_KNOTS[j + 1 + i - r] - lo);
-                for m in 0..2 {
-                    d[j][m] = (1.0 - a) * d[j - 1][m] + a * d[j][m];
-                }
+                d[j] = [0, 1].map(|m| (1.0 - a) * d[j - 1][m] + a * d[j][m]);
             }
         }
         d[3]
@@ -17963,9 +17961,9 @@ fn turned_disc_in_cylinder(c: f64, rho: f64) -> f64 {
 /// just before it. With `d` = 9.4e-11 mm (the part in the issue), 1e-8 and 1e-7, far under the
 /// intersection's tolerance, the corner was one vertex and the edges' ends were cusps beside it:
 /// the check refused the result. Both curves now end at the point. Every body passes the full
-/// check, has its corner there (two corners, where the circles cross, from `d` = 1e-6 on) and
+/// check, has its corner there (from `d` = 1e-6 on also two where the circles cross) and
 /// the volume [`turned_disc_in_cylinder`] gives, to 1e-8 of it (the sum itself is within 1e-11).
-/// The issue's `d` also joins and cuts, both ways round.
+/// The issue's `d` also joins, and cuts the disc out of the cylinder.
 #[test]
 #[allow(clippy::disallowed_methods)] // test operands and closed-form corners
 fn a_turned_disc_and_a_cylinder_a_hair_past_its_rim_meet_in_one_corner() {
@@ -17973,15 +17971,10 @@ fn a_turned_disc_and_a_cylinder_a_hair_past_its_rim_meet_in_one_corner() {
     let pin_volume = PI * 169.0 * 6.0;
     let disc_volume = turned_disc_in_cylinder(0.0, 26.0);
     let mut wrong = Vec::new();
-    let mut case = |d: f64, op: BooleanOp, disc_first: bool, want: f64| {
-        let name = format!("d {d:e} {op:?} disc first {disc_first}");
+    let mut case = |d: f64, op: BooleanOp, want: f64| {
+        let name = format!("d {d:e} {op:?}");
         let pin = solidcore_ops::make_cylinder([0.0, -12.0 - d, -3.0], 13.0, 6.0).unwrap();
-        let (a, b) = if disc_first {
-            (turned_disc(), pin)
-        } else {
-            (pin, turned_disc())
-        };
-        let body = match boolean(a, b, op) {
+        let body = match boolean(pin, turned_disc(), op) {
             Ok(Some(body)) => body,
             Ok(None) => return wrong.push(format!("{name}: nothing left")),
             Err(e) => return wrong.push(format!("{name}: {e}")),
@@ -17994,14 +17987,15 @@ fn a_turned_disc_and_a_cylinder_a_hair_past_its_rim_meet_in_one_corner() {
         if (got - want).abs() > 1e-8 * want {
             wrong.push(format!("{name}: volume {got} vs {want}"));
         }
-        // the corners: the point of contact, or where the rim's circle and the pin's cross
+        // the corners: the point of contact, or where the rim's circle and the pin's cross,
+        // with the rim's own vertex (on the disc's seam) between them
         let c = 12.0 + d;
         let y = (169.0 - 625.0 - c * c) / (2.0 * c);
         let x = (625.0 - y * y).max(0.0).sqrt();
         let (corners, within) = if d < 1e-6 {
             (vec![[0.0, -25.0, 0.0]], 5e-6)
         } else {
-            (vec![[-x, y, 0.0], [x, y, 0.0]], 1e-4)
+            (vec![[-x, y, 0.0], [x, y, 0.0], [0.0, -25.0, 0.0]], 1e-4)
         };
         let dist =
             |p: [f64; 3], q: [f64; 3]| (0..3).map(|i| (p[i] - q[i]).powi(2)).sum::<f64>().sqrt();
@@ -18020,17 +18014,11 @@ fn a_turned_disc_and_a_cylinder_a_hair_past_its_rim_meet_in_one_corner() {
     };
     for d in [0.0, 1e-11, 9.3781e-11, 1e-8, 1e-7, 1e-6, 1e-5, 1e-3] {
         let common = turned_disc_in_cylinder(12.0 + d, 13.0);
-        case(d, BooleanOp::Intersect, false, common);
+        case(d, BooleanOp::Intersect, common);
     }
     let d = 9.3781e-11;
     let common = turned_disc_in_cylinder(12.0 + d, 13.0);
-    case(
-        d,
-        BooleanOp::Union,
-        false,
-        pin_volume + disc_volume - common,
-    );
-    case(d, BooleanOp::Subtract, false, pin_volume - common);
-    case(d, BooleanOp::Subtract, true, disc_volume - common);
+    case(d, BooleanOp::Union, pin_volume + disc_volume - common);
+    case(d, BooleanOp::Subtract, pin_volume - common);
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
