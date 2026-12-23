@@ -17,6 +17,7 @@ use solidcraft_ui_intent::continuity::{self, Levels};
 
 use crate::SolveApp;
 use crate::dialogs::{Kind, OPS, op_index};
+use crate::loft_sections::SurfaceSection;
 use crate::selection::{
     AXES, AXIS_PICKS, BODIES, CURVES, EDGES, FACES, PLANES, POINTS, PROFILES, SKETCH_LINES, SNAP_POINTS, SelInput, SelectionExt as _, VERTICES,
     items, point_value as pt,
@@ -186,10 +187,14 @@ crate::dialog_descriptor::dialog_descriptors! {
             },
             /// `continuity`: how a patch on edges meets the faces
             /// beside its loop); `edges`: the edges of the loop that meet theirs with a continuity
-            /// of their own.
+            /// of their own; `loops`: the 3D loops of the patch being edited, each with its sketch and
+            /// the curves that stand for it among the picks (`patch_3d_loops`); `lost`: its sketch and the
+            /// picks it opened with, when the sketch no longer has one of those loops.
             Patch {
                 continuity: Continuity,
                 edges: Vec<PatchEdge>,
+                loops: Vec<(u64, usize, Vec<String>)>,
+                lost: Option<(u64, Vec<Sel>)>,
             },
             RefinedWeld,
             Unstitch,
@@ -362,9 +367,9 @@ pub struct PatchEdge {
 /// back as it was (#36436): a whole sketch, every profile of one, or several profiles as one section.
 #[derive(Clone, Debug, PartialEq)]
 pub struct StoredSection {
-    sketch: u64,
+    pub(crate) sketch: u64,
     /// The profiles the Sections field shows for it, one pick after another.
-    picks: Vec<usize>,
+    pub(crate) picks: Vec<usize>,
     /// The section as `surface.loft` takes it.
     section: Value,
 }
@@ -388,7 +393,7 @@ impl StoredSection {
     }
 
     /// Whether `picks` start with all of this section's own.
-    fn starts(&self, picks: &[Sel]) -> bool {
+    pub(crate) fn starts(&self, picks: &[Sel]) -> bool {
         picks.len() >= self.picks.len()
             && self.picks.iter().zip(picks).all(|(own, x)| matches!(x, Sel::Profile { sketch, index } if *sketch == self.sketch && index == own))
     }
@@ -683,7 +688,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
         "surface.midsurface" => Surf::Midsurface(crate::dialogs_midsurface::MidOpts::default()),
         "surface.blend" => Surf::Blend { continuity: [Continuity::G1; 2], bulge: [0.0, 0.0], stitch: false },
         "surface.boundary" => Surf::Boundary { continuity: Continuity::G1, join: false, curves: Vec::new() },
-        "surface.patch" => Surf::Patch { continuity: Continuity::G0, edges: Vec::new() },
+        "surface.patch" => Surf::Patch { continuity: Continuity::G0, edges: Vec::new(), loops: Vec::new(), lost: None },
         "form.refined_weld" => Surf::RefinedWeld,
         "surface.unstitch" => Surf::Unstitch,
         "surface.reverse_normal" => Surf::ReverseNormal,
@@ -898,7 +903,11 @@ pub(crate) fn rows(
                 )],
             );
         }
-        Surf::Patch { continuity, edges } => {
+        Surf::Patch { continuity, edges, lost, .. } => {
+            // Once the picks change, what is picked is what is wanted, also the same ones again.
+            if lost.as_ref().is_some_and(|(_, opened)| opened != items(inputs, 0)) {
+                *lost = None;
+            }
             continuity_row_noted(host, "Continuity", "pa_cont", continuity, &patch_orders(), Some(&patch_corner_note()));
             patch_edge_rows(host, *continuity, edges, items(inputs, 0));
         }
@@ -1241,7 +1250,10 @@ fn sheet_sels(app: &SolveApp, sketch: u64, profiles: Option<&ProfileSel>, curves
 /// The planar 3D loops of a sketch that the picked curves bound (#16186). A curve of a 3D sketch
 /// that closes a loop in a plane of its own is the boundary of a patch in that plane, so the loop
 /// is what the patch takes, not the one curve picked. Nothing when the picks are no curves.
-fn patch_3d_loops(app: &SolveApp, picks: &[Sel]) -> Result<Option<(u64, Vec<usize>)>, String> {
+///
+/// A curve can bound two loops: the edge of a hole bounds the plate and the plug that fits it. A curve that stands
+/// for a loop the edited patch was made on (`kept`) means that loop alone; any other means every loop it bounds.
+fn patch_3d_loops(app: &SolveApp, picks: &[Sel], kept: &[(u64, usize, Vec<String>)]) -> Result<Option<(u64, Vec<usize>)>, String> {
     let ids = picks.curve_ids();
     if ids.is_empty() {
         return Ok(None);
@@ -1249,13 +1261,38 @@ fn patch_3d_loops(app: &SolveApp, picks: &[Sel]) -> Result<Option<(u64, Vec<usiz
     let sk = crate::dialogs::picks_sketch(app, picks, None).ok_or("the curves must be in one sketch")?;
     let st = crate::open_meshing::session_world(&app.session);
     let Some(ss) = st.sketch(sk) else { return Err("the curves are not in a sketch any more".into()) };
-    let loops: Vec<usize> = ss
-        .profiles_3d
-        .iter()
-        .enumerate()
-        .filter(|(_, p)| ids.iter().any(|id| p.outer_curves.contains(id) || p.hole_curves.iter().any(|h| h.contains(id))))
-        .map(|(i, _)| i)
-        .collect();
+    // In the order the curves were picked, not the sketch's: a Patch taken back into the dialog lists
+    // its loops as stored, and confirming it unchanged must store them as they were (#35243).
+    let distinct = |ids: &mut dyn Iterator<Item = &String>| {
+        let mut seen: Vec<String> = Vec::new();
+        for id in ids {
+            if !seen.contains(id) {
+                seen.push(id.clone());
+            }
+        }
+        seen
+    };
+    // A curve can stand for two of them (neighbouring sides of a pyramid), so their order can't be read from the picks.
+    if kept.iter().all(|(sketch, ..)| *sketch == sk) && distinct(&mut ids.iter()) == distinct(&mut kept.iter().flat_map(|(_, _, curves)| curves)) {
+        return Ok(Some((sk, kept.iter().map(|(_, i, _)| *i).collect())));
+    }
+    let mut loops: Vec<usize> = Vec::new();
+    for id in &ids {
+        let mut own = kept.iter().filter(|(sketch, _, curves)| *sketch == sk && curves.contains(id)).map(|(_, i, _)| *i).peekable();
+        if own.peek().is_some() {
+            for i in own {
+                if !loops.contains(&i) {
+                    loops.push(i);
+                }
+            }
+            continue;
+        }
+        for (i, p) in ss.profiles_3d.iter().enumerate() {
+            if (p.outer_curves.contains(id) || p.hole_curves.iter().any(|h| h.contains(id))) && !loops.contains(&i) {
+                loops.push(i);
+            }
+        }
+    }
     if loops.is_empty() {
         return Err("the curve must bound a loop of 3D curves".into());
     }
@@ -1303,12 +1340,8 @@ pub(crate) enum Chain {
 }
 
 /// The picks grouped into curves: picks of one sketch (or one body) whose ends meet run on into
-/// one chain, in the order they were first picked; anything else is a curve of its own.
-fn chains(s: &solidcraft_engine::Session, picks: &[Sel]) -> Result<Vec<Chain>, String> {
-    Ok(grouped(s, picks)?.into_iter().map(|(c, _)| c).collect())
-}
-
-/// [`chains`], each with the picks it holds (indices into `picks`, in pick order), so a list of
+/// one chain, in the order they were first picked; anything else is a curve of its own. Each
+/// chain comes with the picks it holds (indices into `picks`, in pick order), so a list of
 /// curves and the command group the picks alike.
 pub(crate) fn grouped(s: &solidcraft_engine::Session, picks: &[Sel]) -> Result<Vec<(Chain, Vec<usize>)>, String> {
     let st = crate::open_meshing::session_world(s);
@@ -1320,14 +1353,17 @@ pub(crate) fn grouped(s: &solidcraft_engine::Session, picks: &[Sel]) -> Result<V
                 let sketch = crate::dialogs::picks_sketch_in(s, std::slice::from_ref(x), None).ok_or("a picked curve is no longer in a sketch")?;
                 let ss = st.sketch(sketch).ok_or("a picked curve's sketch has not been solved")?;
                 let ends = if let Some(ci) = ss.sketch.curve_index(id) {
-                    let segs = ss.sketch.segs(ci);
+                    let segs = ss.sketch.exact_pieces(ci);
                     match (segs.first(), segs.last()) {
                         (Some(a), Some(b)) => [ss.plane.to_world(a.start()), ss.plane.to_world(b.end())],
                         _ => return Err(format!("curve `{id}` has no geometry")),
                     }
                 } else {
                     let w = ss.sketch.wire_index(id).and_then(|wi| ss.sketch.wires.get(wi)).ok_or("a picked curve is no longer in a sketch")?;
-                    match (w.pts.first(), w.pts.last()) {
+                    // A drawn line, arc or spline passes through its first and last defining
+                    // points. Included wires store their ends in the placed polyline.
+                    let ends = if w.fit.is_empty() { &w.pts } else { &w.fit };
+                    match (ends.first(), ends.last()) {
                         (Some(a), Some(b)) => [*a, *b],
                         _ => return Err(format!("curve `{id}` has no geometry")),
                     }
@@ -1477,40 +1513,18 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
             // Each picked profile is a section, and so is each chain of picked curves (those of
             // one sketch that meet end to end), in the order of their first pick: two sections
             // can come from one sketch (#8221). Body edge chains are also sections. The picks a
-            // stored section came back as are that section again, as it is stored (#36436).
-            let picks = items(inputs, 0);
-            let curves_and_edges: Vec<Sel> = picks.iter().filter(|x| matches!(x, Sel::SketchCurve { .. } | Sel::Edge { .. })).cloned().collect();
-            let mut chained: Vec<Option<Chain>> = chains(&app.session, &curves_and_edges)?.into_iter().map(Some).collect();
+            // stored section came back as are that section again, as it is stored (#36436). The
+            // dialog lists them so (#34781).
             let mut sections: Vec<Value> = Vec::new();
-            let mut stored: Vec<&StoredSection> = stored.iter().collect();
-            let mut rest = picks;
-            while let Some((x, after)) = rest.split_first() {
-                if let Some(at) = stored.iter().position(|own| own.starts(rest)) {
-                    let own = stored.remove(at);
-                    sections.push(own.section.clone());
-                    rest = rest.get(own.picks.len()..).unwrap_or_default();
-                    continue;
-                }
-                rest = after;
-                match x {
-                    Sel::Profile { sketch, index } => {
-                        sections.push(json!({"sketch": sketch, "profiles": [index]}));
+            for (section, _) in crate::loft_sections::surface(&app.session, items(inputs, 0), stored)? {
+                sections.push(match section {
+                    SurfaceSection::Stored(own) => own.section.clone(),
+                    SurfaceSection::Profile { sketch, index } => json!({"sketch": sketch, "profiles": [index]}),
+                    SurfaceSection::Chain(Chain::Sketch { sketch, ids }) => json!({"sketch": sketch, "curves": ids}),
+                    SurfaceSection::Chain(Chain::Edges { body, points }) => {
+                        json!({"body": body, "edges": points.into_iter().map(pt).collect::<Vec<_>>()})
                     }
-                    Sel::SketchCurve { id, .. } => {
-                        let sk = crate::dialogs::picks_sketch(app, std::slice::from_ref(x), None).ok_or("a picked curve is no longer in a sketch")?;
-                        let holds = |c: &Option<Chain>| matches!(c, Some(Chain::Sketch { sketch, ids }) if *sketch == sk && ids.contains(id));
-                        if let Some(Some(Chain::Sketch { sketch, ids })) = chained.iter_mut().find(|c| holds(c)).map(Option::take) {
-                            sections.push(json!({"sketch": sketch, "curves": ids}));
-                        }
-                    }
-                    Sel::Edge { body, point, .. } => {
-                        let holds = |c: &Option<Chain>| matches!(c, Some(Chain::Edges { body: b, points }) if b == body && points.contains(point));
-                        if let Some(Some(Chain::Edges { body, points })) = chained.iter_mut().find(|c| holds(c)).map(Option::take) {
-                            sections.push(json!({"body": body, "edges": points.into_iter().map(pt).collect::<Vec<_>>()}));
-                        }
-                    }
-                    _ => {}
-                }
+                });
             }
             if sections.len() < 2 {
                 return Err("pick at least two sections".into());
@@ -1599,14 +1613,27 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
                 }
             }
         }
-        Surf::Patch { continuity, edges: own } => {
+        Surf::Patch { continuity, edges: own, loops: kept, lost } => {
             need(0, "a boundary (sketch profiles, a loop of 3D curves or a loop of edges)")?;
             let picks = items(inputs, 0);
+            // Left as it opened, it would be saved without the loop that is gone.
+            if let Some((sketch, _)) = lost.as_ref().filter(|(_, opened)| opened == picks) {
+                let sketch = app.session.doc.feature(*sketch).map(|f| f.name.clone()).unwrap_or_default();
+                return Err(format!("a 3D loop of this patch is no longer in sketch `{sketch}`: clear Boundary and pick what the patch should fill"));
+            }
             let profiles: Vec<(u64, usize)> = picks.profiles();
             if let Some((sk, _)) = profiles.first() {
                 let idx: Vec<usize> = profiles.iter().filter(|(s, _)| s == sk).map(|(_, i)| *i).collect();
-                ("surface.patch", json!({"sketch": sk, "profiles": idx}))
-            } else if let Some((sk, loops)) = patch_3d_loops(app, picks)? {
+                let mut p = json!({"sketch": sk, "profiles": idx});
+                // A Patch with sketch-plane profiles and 3D loops keeps both (#35243).
+                if let Some((loops_sketch, loops)) = patch_3d_loops(app, picks, kept)? {
+                    if loops_sketch != *sk {
+                        return Err("the profiles and the 3D curves must be in one sketch".into());
+                    }
+                    p["profiles_3d"] = json!(loops);
+                }
+                ("surface.patch", p)
+            } else if let Some((sk, loops)) = patch_3d_loops(app, picks, kept)? {
                 ("surface.patch", json!({"sketch": sk, "profiles_3d": loops}))
             } else {
                 let edges: Vec<Value> = picks.edge_points().into_iter().map(pt).collect();
@@ -2242,20 +2269,21 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
             }
             return Some((Kind::Surface(k), ins, extra));
         }
-        FeatureKind::Patch { sketch, profiles_3d, edges, crown, continuity, points, .. } => {
+        FeatureKind::Patch { sketch, profiles, profiles_3d, edges, crown, continuity, points, .. } => {
             let mut sels: Vec<Sel> = edges.iter().filter_map(edge).collect();
+            let mut loops = Vec::new();
+            let mut loop_gone = None;
             if let Some(sk) = sketch {
                 let st = crate::open_meshing::session_world(s);
                 if let Some(ss) = st.sketch(sk.0) {
-                    if profiles_3d.is_empty() {
-                        sels.extend((0..ss.profiles.len()).map(|index| Sel::Profile { sketch: sk.0, index }));
-                    } else {
-                        // A patch on 3D loops shows the curves of those loops (#16186): the loops
-                        // are what it took, and the sketch's own profiles took no part in it.
-                        for &i in profiles_3d {
-                            if let Some(p) = ss.profiles_3d.get(i) {
-                                sels.extend(p.outer_curves.iter().map(|id| crate::selection::curve_pick(id, sk.0, s.active_sketch)));
-                            }
+                    // The sketch-plane profiles it took (#35243), then the curves of its 3D loops (#16186).
+                    sels.extend(crate::dialogs::profile_indices(ss, profiles).into_iter().map(|index| Sel::Profile { sketch: sk.0, index }));
+                    for &i in profiles_3d {
+                        if let Some(p) = ss.profiles_3d.get(i) {
+                            sels.extend(p.outer_curves.iter().map(|id| crate::selection::curve_pick(id, sk.0, s.active_sketch)));
+                            loops.push((sk.0, i, p.outer_curves.clone()));
+                        } else {
+                            loop_gone = Some(sk.0);
                         }
                     }
                 }
@@ -2291,7 +2319,7 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
             if through.len() != points.len() {
                 extra.insert("points".into(), json!(points.iter().map(&shown).collect::<Vec<_>>()));
             }
-            let k = Surf::Patch { continuity: continuity.all, edges: own };
+            let k = Surf::Patch { continuity: continuity.all, edges: own, loops, lost: loop_gone.map(|sketch| (sketch, sels.clone())) };
             let mut ins = inputs(&k);
             for (input, picks) in ins.iter_mut().zip([sels, through]) {
                 input.items = picks;
