@@ -1,4 +1,5 @@
 {
+  "document.link_check_incomplete": "Kontrola propojení pro {name} dosáhla svého limitu. V prověřených propojeních nebyl nalezen žádný cyklus. S návrhem můžete dál pracovat.",
   "policy.set_by_organization": "Nastaveno vaší organizací",
   "prefs.anti_aliasing_amd_dx12": "Vyhlazování hran používá 1×, protože při úvodní kontrole se s multisamplingem nevykreslilo nic, zatímco při 1× kontrola prošla. Výše můžete zvolit jiné nastavení; pokud kontrola projde, použije se po restartu.",
   "prefs.appearance.colour": "Barva",
@@ -34,6 +35,7 @@
   "prefs.context_menu_ring": "Kontextová nabídka · podržením otevřete kruhovou nabídku",
   "prefs.cpu": "CPU (softwarově)",
   "prefs.curved_surfaces": "Zakřivené plochy",
+  "prefs.cut_preview_tint_help": "Náhled kreslí plochy, které prvek vyřízne, červeně a nástroj řezu jako červený průhledný obrys. Když je volba vypnutá, tyto plochy červené nejsou a nástroj je zcela průhledný, kreslí se jen jeho obrys.",
   "prefs.dark_parts_shading_help": "Stínuje pohled v lineárním světle s jemným světlem oblohy, takže tmavé plochy zachovají přechod a nezčernají",
   "prefs.design_reopen_views": "Při dalším otevření návrhu znovu otevřít jeho pohledy",
   "prefs.design_reopen_views_note": "Návrh se otevře s pohledy, které měl při zavření. Vypnuto: otevře se jen s pohledem Model.",
@@ -259,6 +261,9 @@
   "prefs.zoom_stop_at_model": "Zastavit přiblížení u modelu",
   "prefs.zoom_stop_at_model_tip": "3D myš a aplikace zařízení přibližují k povrchu uprostřed pohledu; přiblížení tažením drží bod, kde tažení začalo. Vypnuto: přiblížení může projít modelem. Kolečko a sevření prstů se řídí zvlášť volbou Přibližovat ke kurzoru",
   "prefs.zoom_toward_cursor": "Přiblížení směrem ke kurzoru",
+  "sketch.symmetry_lines_mirrored": "Konce obou úseček nelze zrcadlit, proto se zrcadlí úsečky a jejich konce se po nich mohou volně posouvat",
+  "sketch.tangent_handles_needed": "Chcete-li ohnout dvoubodový splajn `{spline}`, vyberte ho a táhněte za tečný úchyt, nebo spusťte `sketch.spline.handles`. Pak znovu použijte vazbu Tečnost.",
+  "timeline.redefine_missing_transfer_body": "Úprava prvku `{feature}` by odebrala těleso `{body}`, které potřebuje přenos tělesa `{transfer}`. Nejdřív přenos potlačte nebo odstraňte, nebo těleso při úpravě ponechte.",
   "ui.axes": "Osy",
   "ui.colour_vision": "Barevné vidění",
   "ui.colour_vision_bends": "Ohyby",
