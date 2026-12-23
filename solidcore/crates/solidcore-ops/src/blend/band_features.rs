@@ -112,24 +112,41 @@ pub(super) fn round_over(
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
         Ok(None) | Err(_) => return Ok(None),
     };
-    // each island watched by its probes: a hole's in its void, a boss's in its material
+    // each island watched by its probes: a hole's in its void, a boss's in its material. All are
+    // read in one call: the body is prepared for classifying once, not once a probe
+    let asked: Vec<[f64; 3]> = islands
+        .iter()
+        .flat_map(|i| std::iter::once(&i.probe).chain(&i.around))
+        .map(|p| [p.x, p.y, p.z])
+        .collect();
+    let mut read = match copy.classify_points(&asked) {
+        Ok(read) => read.into_iter(),
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+        Err(_) => return Ok(None),
+    };
     let mut watched = Vec::new();
+    let mut probes: Vec<[f64; 3]> = Vec::new();
     for island in islands {
-        let kind = match copy.classify_point([island.probe.x, island.probe.y, island.probe.z]) {
-            Ok(PointClass::Outside) => BandFeatureKind::Hole,
-            Ok(PointClass::Inside) => BandFeatureKind::Boss,
+        let first = read.next();
+        let around: Vec<_> = read.by_ref().take(island.around.len()).collect();
+        let kind = match first {
+            Some(Ok(PointClass::Outside)) => BandFeatureKind::Hole,
+            Some(Ok(PointClass::Inside)) => BandFeatureKind::Boss,
+            Some(Err(e @ (Error::Cancelled | Error::OutOfFuel { .. }))) => return Err(e),
             _ => continue,
         };
-        watched.push((kind, island.at, island.probe));
-        for probe in island.around {
-            let same = match copy.classify_point([probe.x, probe.y, probe.z]) {
+        watched.push((kind, island.at));
+        probes.push([island.probe.x, island.probe.y, island.probe.z]);
+        for (probe, side) in island.around.iter().zip(around) {
+            let same = match side {
                 Ok(PointClass::Outside) => kind == BandFeatureKind::Hole,
                 Ok(PointClass::Inside) => kind == BandFeatureKind::Boss,
                 Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
                 Ok(_) | Err(_) => false,
             };
             if same {
-                watched.push((kind, island.at, probe));
+                watched.push((kind, island.at));
+                probes.push([probe.x, probe.y, probe.z]);
             }
         }
     }
@@ -140,10 +157,15 @@ pub(super) fn round_over(
     // and how often the body had been opened to change when it was taken
     let (plain, plain_order, seen) = body.copy_counted_with_order(&order)?;
     let made = normal(&plain, &plain_order)?;
-    for (kind, at, probe) in &watched {
-        // only a probe read on the other side is a loss: one read On, or not read at all
-        // (a classification that fails), keeps the round as main makes it
-        let now = match plain.classify_point([probe.x, probe.y, probe.z]) {
+    // only a probe read on the other side is a loss: one read On, or not read at all (a
+    // classification that fails), keeps the round as main makes it
+    let read = match plain.classify_points(&probes) {
+        Ok(read) => read,
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+        Err(_) => Vec::new(),
+    };
+    for ((kind, at), now) in watched.iter().zip(read) {
+        let now = match now {
             Ok(now) => now,
             Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
             Err(_) => continue,
