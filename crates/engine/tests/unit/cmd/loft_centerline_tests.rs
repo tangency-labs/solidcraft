@@ -345,15 +345,32 @@ fn a_saved_surface_loft_with_a_centerline_and_a_connector_is_not_built_without_t
         }
     }
     let mut s = setup();
-    surface_loft(&mut s, ["Start", "End"], "Duct", json!({"connectors": [[{"curve": "c", "at": 0.25}, {"curve": "c", "at": 0.25}]]})).unwrap();
+    // Two open lines in 3D sketches, which take a connector too (#34055).
+    let mut lines = vec![];
+    for (name, x) in [("Low", 0), ("High", 10)] {
+        run(&mut s, "sketch.create3d", json!({"name": name}));
+        let line = run(&mut s, "sketch.line3d", json!({"points": [[x, 0, 0], [x, 5, 3]]}))["curves"][0].clone();
+        run(&mut s, "sketch.finish", json!({}));
+        lines.push(line);
+    }
+    let (low, high) = (&lines[0], &lines[1]);
+    let of_circles = json!([{"sketch": "Start", "curves": ["c"]}, {"sketch": "End", "curves": ["c"]}]);
+    let of_lines = json!([{"sketch": "Low", "curves": [low]}, {"sketch": "High", "curves": [high]}]);
     let path = s.doc.find_feature("Path").unwrap().id;
-    let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
-    assert_eq!(add_centerline(&mut saved, &json!({"sketch": path, "curves": ["quarter"]})), 1);
-    let reopened = crate::session_new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
-    assert!(reopened.world_state().unwrap().body("Duct").is_none(), "nothing is built in its place");
-    let said: Vec<&str> = reopened.model.results.iter().filter_map(|r| r.error.as_deref()).collect();
-    let said = said.join("; ");
-    assert!(said.contains("takes no connectors"), "{said}");
+    for (sections, connector) in [
+        (of_circles, json!([{"curve": "c", "at": 0.25}, {"curve": "c", "at": 0.25}])),
+        (of_lines, json!([{"curve": low, "at": 0.5}, {"curve": high, "at": 0.5}])),
+    ] {
+        let mut s = crate::session_new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        run(&mut s, "surface.loft", json!({"sections": sections.clone(), "connectors": [connector], "body_name": "Duct"}));
+        let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+        assert_eq!(add_centerline(&mut saved, &json!({"sketch": path, "curves": ["quarter"]})), 1);
+        let reopened = crate::session_new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
+        assert!(reopened.world_state().unwrap().body("Duct").is_none(), "nothing is built in its place");
+        let said: Vec<&str> = reopened.model.results.iter().filter_map(|r| r.error.as_deref()).collect();
+        let said = said.join("; ");
+        assert!(said.contains("takes no connectors"), "{sections}: {said}");
+    }
 }
 
 /// The quarter circle drawn instead as a 3D arc in a 3D sketch (`Space`), through the same three
