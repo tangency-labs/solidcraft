@@ -7460,10 +7460,15 @@ fn pick_with_sketch_points(app: &SolveApp, proj: &Proj, pos: Pos2, other_sketch_
     picks_with_feedback(app, proj, pos, other_sketch_points, None).unwrap_or_default()
 }
 
+/// Whether `pos` is on the Render workspace's gray canvas, outside the rendered image. Gray canvas
+/// can navigate but cannot supply an invisible surface for selection, cursor orbit or surface zoom
+/// beyond the rendered image's captured camera frame.
+pub(crate) fn off_render_image(app: &SolveApp, proj: &Proj, pos: Pos2) -> bool {
+    crate::render_workspace::active(app) && !app.preferences.render_legacy_image_defaults && !proj.rect.contains(pos)
+}
+
 fn picks_with_feedback(app: &SolveApp, proj: &Proj, pos: Pos2, other_sketch_points: bool, feedback: Option<&egui::Context>) -> Option<Vec<Hit>> {
-    // Gray canvas can navigate but cannot supply an invisible surface for selection,
-    // cursor orbit or surface zoom beyond the rendered image's captured camera frame.
-    if crate::render_workspace::active(app) && !app.preferences.render_legacy_image_defaults && !proj.rect.contains(pos) {
+    if off_render_image(app, proj, pos) {
         return Some(Vec::new());
     }
     let mut hits = scoped_hits(app, proj, pos, PickOptions { other_sketch_points, include_midpoints: true, feedback, ..PickOptions::default() })?;
@@ -9086,6 +9091,12 @@ fn selected_sketches(app: &SolveApp, items: &[Sel]) -> Vec<u64> {
 }
 
 pub(crate) fn displayed_selection(app: &SolveApp, item: &Sel) -> Vec<Sel> {
+    displayed_selection_in(app, item, &mut solidcraft_engine::pick_pieces::Grouping::default())
+}
+
+/// [`displayed_selection`] of one of many items in one pass: each body's whole-edge table and
+/// seam links are read once for all of them, not once for each (#34268).
+pub(crate) fn displayed_selection_in(app: &SolveApp, item: &Sel, grouping: &mut solidcraft_engine::pick_pieces::Grouping) -> Vec<Sel> {
     if app.preview.active && !app.preview.rolled_back && app.preview.interaction.is_some() && matches!(item, Sel::Face { .. } | Sel::Edge { .. }) {
         return vec![item.clone()];
     }
@@ -9122,7 +9133,7 @@ pub(crate) fn displayed_selection(app: &SolveApp, item: &Sel) -> Vec<Sel> {
             .filter(|name| app.body_visible(name))
             .map(|name| Sel::Body { name })
             .collect(),
-        _ => grouped_selection_in(&crate::open_meshing::still_world(app), item),
+        _ => grouping.group(&crate::open_meshing::still_world(app), item),
     }
 }
 
@@ -10077,7 +10088,25 @@ pub(crate) fn dialog_pick(app: &mut SolveApp, hit: &Hit, sel: Sel) {
 /// The edge a selection refers to now: by index if it still passes through the stored point,
 /// otherwise the edge nearest the point.
 fn edge_of(m: &solidcraft_engine::geom::Mesh, index: usize, point: Vec3) -> Option<&Vec<Vec3>> {
-    let tol = m.bounds().diagonal().max(1.0) * 1e-6;
+    edge_of_within(m, index, point, edge_tolerance(m))
+}
+
+/// How near its stored point an edge of `m` must pass to be the one a selection refers to: a
+/// pass over every point of `m`, so a selection of many edges of one body measures it once.
+fn edge_tolerance(m: &solidcraft_engine::geom::Mesh) -> f64 {
+    #[cfg(test)]
+    EDGE_TOLERANCES.with(|c| c.set(c.get() + 1));
+    m.bounds().diagonal().max(1.0) * 1e-6
+}
+
+#[cfg(test)]
+std::thread_local! {
+    /// The meshes [`edge_tolerance`] measured on this thread (a test's).
+    pub(crate) static EDGE_TOLERANCES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// [`edge_of`] with the mesh's [`edge_tolerance`] `tol`.
+fn edge_of_within(m: &solidcraft_engine::geom::Mesh, index: usize, point: Vec3, tol: f64) -> Option<&Vec<Vec3>> {
     let near = |e: &Vec<Vec3>| e.windows(2).map(|w| point.dist_to_segment(w[0], w[1])).fold(f64::INFINITY, f64::min);
     if let Some(e) = m.edges.get(index)
         && near(e) < tol
@@ -11365,13 +11394,17 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
     let sketches = selected_sketches(app, &items);
     let mut sel = Vec::new();
     let mut seen_bodies: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut seen_faces: std::collections::HashSet<(String, usize)> = std::collections::HashSet::new();
+    // Faces and edges by body and index, the rest by `same_item`: a selection of every edge of a
+    // faceted mesh compared each with all before it, a minute a frame (#34268).
+    let mut seen = crate::selection::ItemSet::default();
+    let mut grouping = solidcraft_engine::pick_pieces::Grouping::default();
     for item in &items {
-        for piece in displayed_selection(app, item).into_iter().filter(|s| !product || matches!(s, Sel::Body { .. } | Sel::Face { .. })) {
+        for piece in
+            displayed_selection_in(app, item, &mut grouping).into_iter().filter(|s| !product || matches!(s, Sel::Body { .. } | Sel::Face { .. }))
+        {
             let unique = match &piece {
                 Sel::Body { name } => seen_bodies.insert(name.clone()),
-                Sel::Face { body, index, .. } => seen_faces.insert((body.clone(), *index)),
-                _ => !sel.iter().any(|x| crate::selection::same_item(x, &piece)),
+                _ => seen.insert(&piece),
             };
             if unique {
                 sel.push(piece);
@@ -11852,6 +11885,7 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
     let has_picked_profile = sel.iter().any(|item| matches!(item, Sel::Profile { .. })) || matches!(list_hover, Some(Sel::Profile { .. }));
     let profiles_can_be_covered = has_picked_profile && app.ui.visual_style != 2 && st.bodies.iter().any(|b| app.body_drawn(&b.name));
     let mut selected_curve_segments = Vec::new();
+    let mut edge_tols: std::collections::HashMap<&str, f64> = std::collections::HashMap::new();
     for x in &sel {
         match x {
             Sel::Face { body, index, .. } => {
@@ -11976,7 +12010,10 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
                     if let Some(e) = if (app.preview.active && !app.preview.rolled_back) && app.preview.interaction.is_some() {
                         m.edges.get(*index)
                     } else {
-                        edge_of(&m, *index, point)
+                        // Measured once a body: measuring the whole mesh for each of its picked
+                        // edges made a selection of every edge quadratic (#34268).
+                        let tol = *edge_tols.entry(body.as_str()).or_insert_with(|| edge_tolerance(&m));
+                        edge_of_within(&m, *index, point, tol)
                     } {
                         let cols = weld_colour(x).map_or(selected_edge, |c| EdgeColours::new(&mut feedback, c, c.gamma_multiply(0.5)));
                         edge_lines(&mut feedback, e, cols, 3.0, &edge_normals(&m, e));
@@ -12266,6 +12303,9 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
         if faces.is_empty() {
             continue;
         }
+        // Looked up for each triangle and each edge: a list made a feature's or row's thousands
+        // of faces cost faces x edges (#34268).
+        let lit_faces: std::collections::HashSet<usize> = faces.iter().copied().collect();
         if stood_in {
             for m in stand_ins {
                 for (ei, e) in m.edges.iter().enumerate() {
@@ -12294,10 +12334,9 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
             } else {
                 let lit = shown(b);
                 let selected_faces = selected_faces.get(b.name.as_str());
-                let hovered_faces: std::collections::HashSet<usize> = faces.iter().copied().collect();
                 let keeps = |f: u32| {
                     let f = f as usize;
-                    hovered_faces.contains(&f) && selected_faces.is_none_or(|s| !s.contains(&f))
+                    lit_faces.contains(&f) && selected_faces.is_none_or(|s| !s.contains(&f))
                 };
                 // (a lit bead's process texture is the model's picture over it: it shows on top)
                 mesh_tris(&mut feedback, &lit, hover_col, true, keeps);
@@ -12331,7 +12370,7 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
             }
             if whole {
                 whole_body_edge_lines(&mut feedback, e, hover_edge, 1.5);
-            } else if m.edge_faces.get(ei).is_some_and(|fs| fs.iter().any(|f| faces.contains(&(*f as usize)))) {
+            } else if m.edge_faces.get(ei).is_some_and(|fs| fs.iter().any(|f| lit_faces.contains(&(*f as usize)))) {
                 edge_lines(&mut feedback, e, hover_edge, 1.5, &[]);
             }
         }
@@ -15584,7 +15623,7 @@ pub(crate) fn picked_selection(s: &solidcraft_engine::Session, sel: &Sel) -> Vec
     grouped_selection(s, sel)
 }
 
-pub(crate) use solidcraft_engine::pick_pieces::{edge_pieces, edge_pieces_from, grouped_selection, grouped_selection_in, polyline_mid};
+pub(crate) use solidcraft_engine::pick_pieces::{edge_pieces, edge_pieces_from, grouped_selection, polyline_mid};
 
 /// Measure keeps one entry per visible item, rather than using its two slots for kernel halves.
 /// A whole circle's pieces are one entry; a piece of an open edge a seam splits stays itself, as
