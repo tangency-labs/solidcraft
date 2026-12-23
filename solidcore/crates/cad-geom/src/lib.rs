@@ -41,6 +41,7 @@ pub mod exact;
 pub mod expected_measure;
 pub mod extrude;
 pub mod facing;
+pub mod flat_loop;
 pub mod forms;
 pub mod frame;
 pub mod hash;

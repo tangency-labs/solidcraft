@@ -135,8 +135,8 @@ env:
   # The build jobs keep their target/ on a Blacksmith sticky disk, one per job:
   # <repository>-target-<job>-<this>. Main writes them (a warm build after every push, see
   # `warm`); every other run mounts a clone of main's latest and never writes back.
-  # scripts/ci/warm_target.py marks the files that differ from the tree the disk was built from,
-  # so Cargo rebuilds only those crates and their dependents. Change this to start every disk afresh.
+  # scripts/ci/warm_target.py gives every file the time its content reached the disk, so Cargo rebuilds
+  # only what was built before that, and its dependents. Change this to start every disk afresh.
   # rust-cache cleans the target directory it knows before it saves, even with cache-targets off, which
   # deleted our crates and the index from the disk after every change of dependencies: each of these
   # jobs points it at target/not-cached, which does not exist.
@@ -873,8 +873,12 @@ jobs:
           cargo xtask web-offline-test || echo "::warning title=Web app offline test failed (non-blocking, #14591)::cargo xtask web-offline-test failed; see this step's log. Tracked in #14591."
       - name: Affected-package selection self-test
         run: python3 -I scripts/ci/test_affected.py
+      - name: Build disk file times self-test
+        run: python3 -I scripts/ci/test_warm_target.py
       - name: Merge-of-main detection self-test
         run: python3 -I scripts/ci/test_main_merge.py
+      - name: Early start of the tests
+        run: python3 -I scripts/ci/test_early_tests.py
       - name: Release version PR detection self-test
         run: python3 -I scripts/ci/test_release_pr.py
       - name: macOS change detection self-test
@@ -1359,8 +1363,15 @@ jobs:
           # Test targets only (--lib --bins --tests): no example has tests, and building the
           # workspace's ~100 examples (85 in solidcraft-gpu) only linked binaries nothing runs.
           # Clippy (--all-targets) still checks that every example compiles.
-          cargo nextest run "${scope[@]}" "${kinds[@]}" --cargo-profile ci --locked --profile "$profile" --no-tests=pass \
-            --ignore-default-filter -E "($base) & not ($excluded)" || status=$?
+          filter="($base) & not ($excluded)"
+          if [ "$profile" = ci-merge ] && [ "$WARM_DISK" = true ]; then
+            # A batch runs the whole workspace: start the tests of the finished binaries while the
+            # last two crates still compile (about 3 minutes less, same tests).
+            python3 -I scripts/ci/early_tests.py run --profile "$profile" --filter "$filter" --junit "$junit" || status=$?
+          else
+            cargo nextest run "${scope[@]}" "${kinds[@]}" --cargo-profile ci --locked --profile "$profile" --no-tests=pass \
+              --ignore-default-filter -E "$filter" || status=$?
+          fi
           if [ "$status" -ne 0 ] && [ "$status" -ne 100 ]; then exit "$status"; fi
           # The timings are uploaded from the `ci` profile's place, whichever profile ran.
           if [ "$profile" != ci ] && [ -f "$junit" ]; then
@@ -1419,6 +1430,11 @@ jobs:
       - name: Compiler cache statistics
         if: always()
         run: if command -v sccache >/dev/null; then sccache --show-stats; else echo "sccache was not set up; built without it"; fi
+      # What early_tests.py starts from in the next runs. Without it they only start later.
+      - name: Save the list of test binaries
+        if: success() && github.ref == 'refs/heads/main'
+        continue-on-error: true
+        run: python3 -I scripts/ci/early_tests.py save
       - name: Seal the build directory
         if: success() && github.ref == 'refs/heads/main'
         run: python3 -I scripts/ci/warm_target.py seal --target target
@@ -1889,6 +1905,9 @@ jobs:
       # On Windows a reset loses the reply sent before it, so only here does this test see one (#10967).
       - name: Control channel refusals on Windows
         run: cargo test -p solidcraft-control --profile ci --locked -- server::tests::a_connection_past_the_limit_reads_why
+      # Only Windows hides `AppData` and opens a folder under other spellings of its name.
+      - name: Hidden folders on Windows
+        run: cargo test -p solidcraft-io --lib --profile ci --locked -- vfs::tests::hidden_beneath
       # With the feature its tests turn on (the app's dev-dependency on solidcraft-ui-kit enables
       # `test-support`, which only adds test helpers), so this reuses the test step's build instead
       # of compiling solidcraft-ui-kit, solidcraft-look, solidcraft-ui-egui and the app again

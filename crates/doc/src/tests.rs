@@ -4260,6 +4260,38 @@ fn feature_inserted_at_a_marker_inside_a_timeline_folder_joins_it() {
     assert!(Document::from_json(&doc.to_json()).is_ok(), "the inserted feature must leave a reopenable design");
 }
 
+/// Folder 1 holds feature 10 and folders 2 (20) and 3 (30); folder 4 (40) stands alone, 5 and 6 are
+/// each other's parent and 7's parent is missing.
+#[test]
+fn the_common_timeline_folder_is_the_innermost_that_holds_everything() {
+    let id = ObjectId::numbered;
+    let folder =
+        |n: u64, parent: Option<u64>| TimelineGroup { id: id(n), name: "f".into(), parent: parent.map(id), features: vec![n * 10], joints: vec![] };
+    let groups =
+        [folder(1, None), folder(2, Some(1)), folder(3, Some(1)), folder(4, None), folder(5, Some(6)), folder(6, Some(5)), folder(7, Some(99))];
+    for (features, inner, expected) in [
+        (vec![20], vec![], Some(2)),
+        (vec![20, 30], vec![], Some(1)),
+        (vec![10, 20, 30], vec![], Some(1)),
+        (vec![], vec![2], Some(1)),
+        (vec![], vec![2, 3], Some(1)),
+        (vec![20], vec![2], Some(1)),
+        (vec![20, 40], vec![], None),
+        (vec![20, 99], vec![], None),
+        (vec![20], vec![4], None),
+        (vec![], vec![1], None),
+        (vec![], vec![], None),
+        (vec![50], vec![], None),
+        (vec![20, 50], vec![], None),
+        (vec![70], vec![], Some(7)),
+        (vec![70, 20], vec![], None),
+        (vec![], vec![7], None),
+    ] {
+        let inner: Vec<ObjectId> = inner.into_iter().map(id).collect();
+        assert_eq!(common_timeline_group(&groups, &features, &inner), expected.map(id), "{features:?} {inner:?}");
+    }
+}
+
 /// #9373: a timeline folder that names a feature or joint the design doesn't have, or a feature
 /// a folder already lists, no longer stops the design opening. Those entries are dropped and
 /// everything else is kept. Editing a feature inside a folder used to save such entries.
@@ -10055,6 +10087,7 @@ fn normal_rib_to_next_face_stops_at_shelled_rounded_cavity() {
     let (mut doc, sk_id) = make_tub();
     doc.add_feature(
         FeatureKind::Rib {
+            new_body: false,
             sketch: crate::SketchId(sk_id),
             curves: vec!["l1".into()],
             thickness: "2 mm".into(),
@@ -10112,6 +10145,7 @@ fn normal_rib_to_next_face_stops_at_shelled_rounded_cavity() {
     doc_legacy
         .add_feature(
             FeatureKind::Rib {
+                new_body: false,
                 sketch: crate::SketchId(sk_legacy),
                 curves: vec!["l1".into()],
                 thickness: "2 mm".into(),
@@ -10146,6 +10180,7 @@ fn normal_rib_to_next_face_stops_at_shelled_rounded_cavity() {
     doc_web
         .add_feature(
             FeatureKind::Rib {
+                new_body: false,
                 sketch: crate::SketchId(sk_web),
                 curves: vec!["l1".into(), "l2".into()],
                 thickness: "2 mm".into(),
@@ -10177,6 +10212,7 @@ fn normal_rib_to_next_face_stops_at_shelled_rounded_cavity() {
     doc_depth
         .add_feature(
             FeatureKind::Rib {
+                new_body: false,
                 sketch: crate::SketchId(sk_depth),
                 curves: vec!["l1".into()],
                 thickness: "2 mm".into(),
@@ -10603,5 +10639,43 @@ fn a_knife_chamfer_saved_before_rebuilds_by_the_ball() {
         } else {
             assert!(m.results[2].error.is_some(), "d {d}: along the faces built past the wall's end");
         }
+    }
+}
+
+/// When the exact solve behind the copied-edge check fails, the mirrored chamfer is still blended,
+/// with a warning. The 40 x 20 x 10 box lies evenly about the mirror plane, so the copy lands on
+/// its opposite top edge. Volume: 8000, less two 40 mm chamfers of 1 x 1 / 2 section (20 each).
+#[test]
+fn a_mirrored_chamfer_whose_edge_check_fails_is_blended_and_warns() {
+    let mut doc = Document::new("unchecked copy");
+    let add = |doc: &mut Document, name: &str, json: serde_json::Value| doc.add_feature(serde_json::from_value(json).unwrap(), Some(name)).unwrap();
+    add(
+        &mut doc,
+        "Block",
+        serde_json::json!({"type": "box", "corner": ["0", "-10", "0"], "length": "40", "width": "20", "height": "10", "operation": "new_body"}),
+    );
+    let lip = add(&mut doc, "Lip", serde_json::json!({"type": "chamfer", "edges": [[20.0, -10.0, 10.0]], "distance": "1"}));
+    let mirror = doc
+        .add_feature(
+            FeatureKind::Mirror {
+                features: vec![FeatureId(lip)],
+                plane: PlaneRef::Origin { name: "XZ".into() },
+                bodies: Vec::new(),
+                combine: false,
+                placements: Vec::new(),
+            },
+            Some("Mirrored"),
+        )
+        .unwrap();
+    for fails in [false, true] {
+        crate::eval::FAIL_PATTERN_EDGE_SOLVES.with(|f| f.set(fails));
+        let mut m = Model::new();
+        m.evaluate(&doc);
+        crate::eval::FAIL_PATTERN_EDGE_SOLVES.with(|f| f.set(false));
+        assert!(m.results.iter().all(|r| r.error.is_none()), "{:?}", m.results.iter().map(|r| &r.error).collect::<Vec<_>>());
+        let warning = m.result(mirror).and_then(|r| r.warning.clone()).unwrap_or_default();
+        assert_eq!(warning.contains("Lip copy") && warning.contains("its edges could not be checked"), fails, "{warning}");
+        assert!(!warning.contains("skipped"), "{warning}");
+        assert!((measure(&m.state().bodies[0].body).unwrap().volume - 7960.0).abs() < 1e-8, "both 40 mm chamfers are blended");
     }
 }
