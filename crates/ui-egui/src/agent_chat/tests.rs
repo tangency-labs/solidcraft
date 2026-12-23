@@ -12363,6 +12363,7 @@ fn linked_assembly_hierarchy_reservation_protects_open_linked_tabs() {
 
     let mut assy = solidcraft_engine_app::session();
     assy.execute("component.insert_design", &json!({"path": plate_path})).unwrap();
+    let assy_feature_id = assy.doc.features.first().expect("insert_design adds a timeline feature").id;
     assy.doc_mut().name = "MasterAssy".into();
     assy.execute("file.save_as", &json!({"path": assy_path})).unwrap();
     let assy_doc_id = assy.document_id.clone();
@@ -12404,9 +12405,21 @@ fn linked_assembly_hierarchy_reservation_protects_open_linked_tabs() {
     assert_eq!(refused["ok"], false, "{refused}");
     assert!(refused["error"].as_str().unwrap_or_default().contains("Linked design"), "{refused}");
 
-    // Read-only inspection of MasterAssy still succeeds while reserved.
+    // Read-only inspection of MasterAssy still succeeds while reserved (including #35341:
+    // `timeline.inspect` and the other pure record-read engine commands).
     let read_ok = pump(&mut app, ask(&mcp_tx, "document.inspect", json!({"document": assy_doc_id, "measure": false})));
     assert_eq!(read_ok["ok"], true, "{read_ok}");
+    for (command, params) in [
+        ("timeline.inspect", json!({"feature": assy_feature_id})),
+        ("parameters.list", json!({})),
+        ("material.inspect", json!({"material": "Steel"})),
+        ("browser.find", json!({"text": "plate"})),
+        ("model.body_features", json!({})),
+        ("model.threads", json!({})),
+    ] {
+        let ok = pump(&mut app, ask(&mcp_tx, "engine.execute", json!({"document": assy_doc_id, "command": command, "params": params})));
+        assert_eq!(ok["ok"], true, "{command}: {ok}");
+    }
 
     // Finish the sketch; MasterAssy is now unreserved and mutating succeeds.
     app.run("sketch.finish", json!({})).unwrap();

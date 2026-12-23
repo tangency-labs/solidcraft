@@ -1776,3 +1776,57 @@ fn measure_and_document_inspect_count_and_page() {
         ("document.inspect", json!({"offset": 1.5})),
     ]);
 }
+
+/// The JSON paths of every negative zero in a reply.
+fn negative_zeros(v: &Value, at: &str, out: &mut Vec<String>) {
+    match v {
+        Value::Number(n) => {
+            if n.as_f64().is_some_and(|f| f == 0.0 && f.is_sign_negative()) {
+                out.push(at.to_string());
+            }
+        }
+        Value::Array(a) => a.iter().enumerate().for_each(|(i, x)| negative_zeros(x, &format!("{at}[{i}]"), out)),
+        Value::Object(m) => m.iter().for_each(|(k, x)| negative_zeros(x, &format!("{at}.{k}"), out)),
+        _ => {}
+    }
+}
+
+#[test]
+fn totals_over_no_bodies_read_plain_zeros_not_negative_zero() {
+    // An empty sum of floats is -0.0: a design with no bodies, or a placement holding none, totalled
+    // area, volume and mass as "-0.0".
+    let mut s = Session::default();
+    let mut found = Vec::new();
+    for (id, params) in [("inspect.measure", json!({})), ("inspect.overhang.report", json!({}))] {
+        let reply = run(&mut s, id, params);
+        negative_zeros(&reply, id, &mut found);
+    }
+    // The same when the design's bodies are all rolled out of the timeline.
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
+    run(&mut s, "timeline.roll_to_start", json!({}));
+    for id in ["inspect.measure", "inspect.overhang.report"] {
+        let reply = run(&mut s, id, json!({}));
+        negative_zeros(&reply, &format!("rolled back: {id}"), &mut found);
+    }
+    // A placement that holds no bodies, measured together with one that does.
+    let mut s = Session::default();
+    for (name, boxed) in [("Plate", true), ("Empty", false)] {
+        run(&mut s, "component.create", json!({"name": name}));
+        if boxed {
+            run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
+        }
+        run(&mut s, "component.activate", json!({"component": "root"}));
+    }
+    let occurrence = |s: &Session, name: &str| s.doc.find_component(name).and_then(|c| s.doc.occurrence_of(c)).map(|o| o.id).unwrap_or(0);
+    let (plate, empty) = (occurrence(&s, "Plate"), occurrence(&s, "Empty"));
+    let reply = run(&mut s, "occurrence.properties", json!({"occurrence": plate, "with": [[empty]]}));
+    assert!(reply["placements"].as_array().is_some_and(|rows| rows.len() == 2), "{reply}");
+    negative_zeros(&reply, "occurrence.properties", &mut found);
+    assert!(found.is_empty(), "negative zero in: {found:?}");
+    // Nothing else changes: a design with a body still totals its real figures.
+    let mut full = Session::default();
+    run(&mut full, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
+    let total = &run(&mut full, "inspect.measure", json!({}))["total"];
+    assert_eq!(total["volume_mm3"].as_f64().map(f64::round), Some(1000.0), "{total}");
+    assert_eq!(total["area_mm2"].as_f64().map(f64::round), Some(600.0), "{total}");
+}

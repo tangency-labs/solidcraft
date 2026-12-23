@@ -763,6 +763,160 @@ fn rib_draft_tapers_both_sides_of_sampled_normal_curves() {
     }
 }
 
+/// Between a plate topped at z = 5 and one starting at z = 25: a wall 20 long and 2 thick, drawn at
+/// height `z`, with a 2° draft. `normal`: drawn from above and grown along the sketch's normal,
+/// else drawn from the front and grown in the sketch plane.
+fn wall_between_plates(command: &str, normal: bool, z: f64, more: &Value) -> Session {
+    let mut s = Session::default();
+    for (name, bottom) in [("Low", 0), ("High", 25)] {
+        run(
+            &mut s,
+            "solid.box",
+            json!({"length": 200, "width": 200, "height": 5, "corner": [-100, -100, bottom], "operation": "new", "body_name": name}),
+        );
+    }
+    let up = if normal { json!([0, 1, 0]) } else { json!([0, 0, 1]) };
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 20, z], "x_dir": [1, 0, 0], "y_dir": up}, "name": "W"}));
+    run(&mut s, "sketch.line", json!({"points": [[20, 0], [40, 0]], "ids": ["l1"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let mut params = json!({"sketch": "W", "curves": ["l1"], "thickness": 2, "draft": "2 deg", "name": "Wall"});
+    if normal {
+        params["direction"] = json!("normal");
+    }
+    for (key, value) in more.as_object().unwrap() {
+        params[key.as_str()] = value.clone();
+    }
+    run(&mut s, command, params);
+    s
+}
+
+/// The volume of such a wall between the plates: `with` its height from the sketch along the pull
+/// and `against` its height the other way. Its width is 2 at the sketch, 2 tan(2°) less for each
+/// mm along the pull and as much more against it.
+fn drafted_wall(with: f64, against: f64) -> f64 {
+    20.0 * (2.0 * (with + against) + 2.0_f64.to_radians().det_tan() * (against * against - with * with))
+}
+
+/// Every copy of a drafted wall narrows the way the wall does: mirrored (which turns the sketch's
+/// normal over), patterned, turned half round, or nearer to the other plate. With both sides, one
+/// side and a pull direction, along the normal and in the sketch plane.
+#[test]
+fn a_copied_ribs_draft_narrows_the_way_the_rib_does() {
+    const PLATES: f64 = 2.0 * 200.0 * 200.0 * 5.0;
+    let step = 1616.0_f64.sqrt();
+    // Each copy with the height of its sketch, and whether it turned the wall upside down.
+    let copies = |z: f64| {
+        [
+            ("solid.mirror", json!({"plane": "YZ"}), z, false),
+            ("solid.mirror", json!({"plane": "XZ"}), z, false),
+            ("solid.pattern.rectangular", json!({"dir1": [1, 0, 0], "count1": 2, "spacing1": 30}), z, false),
+            ("solid.pattern.circular", json!({"axis": "Z", "count": 2}), z, false),
+            // 4 mm higher, 40 mm along: nearer to the high plate than to the low one.
+            ("solid.pattern.rectangular", json!({"dir1": [40, 0, 4], "count1": 2, "spacing1": step}), z + 4.0, false),
+            // Half round about a line halfway between the plates.
+            ("solid.pattern.circular", json!({"axis": {"origin": [0, 0, 15], "dir": [1, 0, 0]}, "count": 2}), 30.0 - z, true),
+        ]
+    };
+    let mut wrong = Vec::new();
+    let mut checked = 0;
+    for command in ["solid.rib", "solid.web"] {
+        for normal in [false, true] {
+            // The wall's options, and whether it narrows upwards.
+            for (more, up) in [
+                (json!({"symmetric": true}), true),
+                (json!({"symmetric": true, "flip": true}), true),
+                (json!({"symmetric": true, "pull": [0, 0, 1]}), true),
+                (json!({"symmetric": true, "pull": [0, 0, -1]}), false),
+                (json!({"symmetric": true, "depth": 15}), true),
+            ] {
+                let z = 13.0;
+                let heights = |z: f64, up: bool| if up { (25.0 - z, z - 5.0) } else { (z - 5.0, 25.0 - z) };
+                let wall = |z: f64, up: bool| {
+                    let (with, against) = heights(z, up);
+                    drafted_wall(with, against)
+                };
+                let mut first = wall_between_plates(command, normal, z, &more);
+                if more.get("depth").is_some() {
+                    // A depth runs the wall on past the low plate: what is below it is the wall's too.
+                    let (mut other, mut mirrored) = (first.scratch(), first.scratch());
+                    let one = volume(&mut other) - PLATES;
+                    run(&mut mirrored, "solid.mirror", json!({"plane": "YZ", "features": ["Wall"]}));
+                    let two = volume(&mut mirrored) - PLATES;
+                    if rel(two, 2.0 * one) > 1e-7 {
+                        wrong.push(format!("{command} normal {normal} {more} mirrored: {two} for two walls of {one}"));
+                    }
+                    checked += 1;
+                    continue;
+                }
+                let alone = PLATES + wall(z, up);
+                assert!(rel(volume(&mut first), alone) < 1e-7, "{command} normal {normal} {more}: {} vs {alone}", volume(&mut first));
+                for (copy, mut params, at, turned) in copies(z) {
+                    let mut s = first.scratch();
+                    params["features"] = json!(["Wall"]);
+                    run(&mut s, copy, params.clone());
+                    let expected = alone + wall(at, up != turned);
+                    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+                    for actual in [volume(&mut s), volume(&mut reopened)] {
+                        if (actual - expected).abs() > 1e-3 {
+                            wrong.push(format!("{command} normal {normal} {more} {copy} {params}: {} vs {}", actual - alone, expected - alone));
+                        }
+                    }
+                    checked += 1;
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} of {checked}:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// A drafted wall on one side of its sketch narrows against its growth, or along its pull
+/// direction, in every copy of it; and copies of the whole body or component keep its shape.
+#[test]
+fn copies_of_a_one_sided_drafted_rib_and_of_its_body_keep_its_taper() {
+    for normal in [false, true] {
+        for (more, up) in [(json!({}), true), (json!({"pull": [0, 0, 1]}), true), (json!({"pull": [0, 0, -1]}), false)] {
+            let mut s = Session::default();
+            run(&mut s, "component.create", json!({"name": "Part"}));
+            run(&mut s, "solid.box", json!({"length": 200, "width": 200, "height": 5, "corner": [-100, -100, 0], "body_name": "Low"}));
+            let y = if normal { json!([0, 1, 0]) } else { json!([0, 0, 1]) };
+            run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 20, 15], "x_dir": [1, 0, 0], "y_dir": y}, "name": "W"}));
+            run(&mut s, "sketch.line", json!({"points": [[20, 0], [40, 0]], "ids": ["l1"]}));
+            run(&mut s, "sketch.finish", json!({}));
+            let mut params = json!({"sketch": "W", "curves": ["l1"], "thickness": 2, "draft": "2 deg", "name": "Wall"});
+            if normal {
+                params["direction"] = json!("normal");
+            }
+            if let Some(pull) = more.get("pull") {
+                params["pull"] = pull.clone();
+            }
+            run(&mut s, "solid.rib", params);
+            let wall = if up { drafted_wall(0.0, 10.0) } else { drafted_wall(10.0, 0.0) };
+            let plate = 200.0 * 200.0 * 5.0;
+            assert!(rel(volume(&mut s), plate + wall) < 1e-9, "normal {normal} {more}: {}", volume(&mut s));
+            for (copy, mut params) in [
+                ("solid.mirror", json!({"plane": "YZ"})),
+                ("solid.mirror", json!({"plane": "XZ"})),
+                ("solid.pattern.rectangular", json!({"dir1": [1, 0, 0], "count1": 2, "spacing1": 30})),
+                ("solid.pattern.circular", json!({"axis": "Z", "count": 2})),
+            ] {
+                let mut s = s.scratch();
+                params["features"] = json!(["Wall"]);
+                run(&mut s, copy, params);
+                assert!((volume(&mut s) - plate - 2.0 * wall).abs() < 1e-3, "normal {normal} {more} {copy}: {}", volume(&mut s) - plate);
+            }
+            for (copy, params) in [
+                ("solid.mirror", json!({"bodies": ["Low"], "plane": {"origin": [0, 0, 50], "normal": [0, 0, 1]}, "combine": false})),
+                ("solid.move", json!({"bodies": ["Low"], "axis": [1, 0, 0], "origin": [0, 0, 50], "angle": "180 deg", "copy": true})),
+                ("component.mirror", json!({"components": ["Part"], "plane": {"origin": [0, 0, 50], "normal": [0, 0, 1]}, "as": "opposite_hand"})),
+            ] {
+                let mut s = s.scratch();
+                run(&mut s, copy, params);
+                assert!(rel(volume(&mut s), 2.0 * (plate + wall)) < 1e-9, "normal {normal} {more} {copy}: {}", volume(&mut s));
+            }
+        }
+    }
+}
+
 #[test]
 fn rib_draft_refuses_bad_angles_and_directions_without_adding_a_wall() {
     let mut s = bracket();

@@ -13,12 +13,12 @@ mod parallel;
 mod pmi;
 pub mod records;
 mod store;
-mod tessellated;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use solidcore_step::read::R;
+use solidcore_step::tessellated;
 
 use crate::body::Body;
 use crate::{KernelError, Result};
@@ -46,9 +46,9 @@ fn body_item(rep: u64, name: &str) -> bool {
 
 /// Whether the file declares `item` a surface: a surface model read as its open shells (a model
 /// with closed shells beside open ones is read as one item per shell, and its open part is the
-/// model item), an open shell, or a face on its own. Such an item is open by definition, so its
-/// open body is no defect. A solid, a closed shell, and a model of closed shells only are
-/// declared closed, and an open body made of one is.
+/// model item), an open shell, a tessellated shell, or a face on its own. Such an item is open by
+/// definition, so its open body is no defect. A solid, a closed shell, and a model of closed
+/// shells only are declared closed, and an open body made of one is.
 fn declared_open(ex: &Exchange, item: u64) -> bool {
     let open_shell = |id: u64| ex.get(id).is_some_and(|e| matches!(e.name(), "OPEN_SHELL" | "ORIENTED_OPEN_SHELL"));
     let Some(e) = ex.get(item) else { return false };
@@ -56,7 +56,7 @@ fn declared_open(ex: &Exchange, item: u64) -> bool {
         "SHELL_BASED_SURFACE_MODEL" => {
             e.params().get(1).and_then(Param::as_list).is_some_and(|shells| shells.iter().filter_map(Param::as_ref_id).any(open_shell))
         }
-        "OPEN_SHELL" | "ORIENTED_OPEN_SHELL" | "ADVANCED_FACE" | "FACE_SURFACE" | "FACE" | "ORIENTED_FACE" => true,
+        "OPEN_SHELL" | "ORIENTED_OPEN_SHELL" | "TESSELLATED_SHELL" | "ADVANCED_FACE" | "FACE_SURFACE" | "FACE" | "ORIENTED_FACE" => true,
         _ => false,
     }
 }
@@ -377,6 +377,14 @@ struct Reader {
     /// Items that gave no part: reported once when the file could not be read, else (the
     /// body could not be made) at every instance, as the message says.
     unreadable: HashMap<u64, Option<String>>,
+    /// The tessellated solids and shells that only show an exact body the file gives too: they
+    /// keep their place among the part's bodies, as an unreadable one does, and are not imported
+    /// a second time as a mesh. Each with the items that body may be read as: once every other
+    /// solid is converted and none of them gave a body, the triangles come in after all
+    /// ([`Reader::plan_fallbacks`]).
+    shown_exactly: HashMap<u64, Vec<u64>>,
+    /// The planned solid each one planned again stands for: its body goes in that one's place.
+    again: HashMap<usize, usize>,
     /// Items the file converts exactly once (see `index`): keeping their parts would hold a
     /// second copy of the whole import for nothing.
     once: HashSet<u64>,
@@ -470,6 +478,8 @@ impl Reader {
             rep_owner: HashMap::new(),
             walk_owner: None,
             unreadable: HashMap::new(),
+            shown_exactly: HashMap::new(),
+            again: HashMap::new(),
             once: HashSet::new(),
             shown: HashMap::new(),
             uses: HashMap::new(),
@@ -558,10 +568,14 @@ impl Reader {
         // component makes the reader convert the component's items again.
         let mut repeated = false;
         let mut solid_items = 0;
+        let mut faced: Vec<u64> = Vec::new(); // tessellated solids and shells
         // The entity map is ordered by id: one walk visits each entity once, in id order.
         for (&id, e) in &ex.entities {
-            if solidcore_step::topology::is_solid_item(e.name()) || tessellated::is_item(e) {
+            if solidcore_step::topology::is_solid_item(e.name()) || (tessellated::is_item(e) && !tessellated::is_piece(e)) {
                 solid_items += 1;
+            }
+            if tessellated::is_faced(e) {
+                faced.push(id);
             }
             if let Some(r) = representation(e) {
                 for item in &r.0 {
@@ -646,6 +660,8 @@ impl Reader {
             }
         }
         self.solid_items = solid_items;
+        self.shown_exactly = tessellated::shown_exactly(ex, &faced, item_reps.keys().copied()).into_iter().collect();
+        self.unreadable.extend(self.shown_exactly.keys().map(|item| (*item, None)));
         // An INVISIBILITY record names styled items, representations or layers; a representation
         // hides every item it lists, including the representations it is linked to, and a layer
         // (PRESENTATION_LAYER_ASSIGNMENT) every item assigned to it.
@@ -1242,8 +1258,31 @@ impl Reader {
         self.convert_window(single, None)
     }
 
+    /// Plan the tessellations whose exact body gave none, each instance of them again: the
+    /// triangles are then all there is of the part. Whether there is any; only once for each.
+    fn plan_fallbacks(&mut self) -> bool {
+        let read: HashSet<u64> = self.bodies.iter().map(|b| b.source_item).collect();
+        let lost: HashSet<u64> =
+            self.shown_exactly.iter().filter(|(_, by)| !by.iter().any(|item| read.contains(item))).map(|(item, _)| *item).collect();
+        self.shown_exactly.retain(|item, _| !lost.contains(item));
+        self.unreadable.retain(|item, _| !lost.contains(item));
+        let again: Vec<(usize, Planned)> = self
+            .plan
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| lost.contains(&p.item))
+            .map(|(i, p)| (i, Planned { item: p.item, units: p.units, batch: p.batch }))
+            .collect();
+        let any = !again.is_empty();
+        for (i, planned) in again {
+            self.again.insert(self.plan.len(), i);
+            self.plan.push(planned);
+        }
+        any
+    }
+
     fn convert_window(&mut self, single: bool, mut queue: Option<&mut parallel::Queue>) -> bool {
-        if self.converted >= self.plan.len() {
+        if self.converted >= self.plan.len() && !self.plan_fallbacks() {
             return false;
         }
         if self.stop() {
@@ -1324,7 +1363,8 @@ impl Reader {
                 }
             };
             let Some(e) = ex.get(item) else { continue };
-            let Some(batch) = self.plan.get(i).and_then(|p| self.batches.get(p.batch)) else { continue };
+            let Some(at) = self.plan.get(i).map(|p| p.batch) else { continue };
+            let Some(batch) = self.batches.get(at) else { continue };
             let (m, path, product, instance) = (batch.m, batch.path.clone(), batch.product.clone(), batch.instance.clone());
             let material = self.material_of(item, batch);
             match made {
@@ -1332,7 +1372,7 @@ impl Reader {
                     // What the read of the item found, reported once.
                     if let Some(failed) = read {
                         self.split_edges += part.split_edges;
-                        let label = self.label(item);
+                        let label = self.failure_label(item, at);
                         if let Some(why) = &part.refused {
                             self.note(IssueKind::ImportedAsSurfaces, Some(item), 0, format!("{label}: imported as surfaces: {why}"));
                         }
@@ -1370,7 +1410,7 @@ impl Reader {
                             format!("solid '{name}': {missing} face(s) could not be meshed and are not shown"),
                         );
                     }
-                    if let Some(slot) = self.made.get_mut(i) {
+                    if let Some(slot) = self.made.get_mut(self.again.get(&i).copied().unwrap_or(i)) {
                         *slot = Some(self.bodies.len());
                     }
                     let color = self.colors.get(&item).copied();
@@ -1445,7 +1485,7 @@ impl Reader {
                     });
                 }
                 Err(parallel::Failure { read, msg }) => {
-                    let label = if tessellated::is_item(e) { format!("product '{product}', tessellated item #{item}") } else { self.label(item) };
+                    let label = self.failure_label(item, at);
                     let kind = if read { IssueKind::NotImported } else { IssueKind::Refused };
                     self.note(kind, Some(item), 0, format!("{label}: not imported: {msg}"));
                     // Later instances don't read the item again.
@@ -1461,7 +1501,7 @@ impl Reader {
     /// The warnings (worded as `warnings`, in their order) by kind and part, and how many of the
     /// file's parts came in as closed solids.
     fn report(&self, warnings: &[String], single_root: bool) -> ImportReport {
-        let parts = self.plan.iter().map(|p| p.item).collect::<HashSet<_>>().len();
+        let parts = self.plan.iter().map(|p| p.item).filter(|i| !self.shown_exactly.contains_key(i)).collect::<HashSet<_>>().len();
         let solids = self.bodies.iter().filter(|b| b.closed && b.refused.is_none()).map(|b| b.source_item).collect::<HashSet<_>>().len();
         // The products holding each part, at every place the file puts it (each once, in order).
         let mut paths: HashMap<u64, Vec<&[String]>> = HashMap::new();
@@ -1728,7 +1768,8 @@ impl Reader {
                     .zip(items)
                     .filter(|(b, _)| !self.bodies.get(**b).is_some_and(|b| b.hidden))
                     .map(|(b, item)| PartItem { item, body: Some(*b) });
-                let items = shown.chain(left_out.iter().map(|l| PartItem { item: l.item, body: None })).collect();
+                let left_out = left_out.iter().filter(|l| !self.shown_exactly.contains_key(&l.item));
+                let items = shown.chain(left_out.map(|l| PartItem { item: l.item, body: None })).collect();
                 Part { definition: *pd, name: self.given_product_name(*pd).unwrap_or_default(), assembly: *assembly, items }
             })
             .collect();

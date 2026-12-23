@@ -915,6 +915,8 @@ fn drive_with_contact_within(
             // even spacing's first position is checked first, and where it passes in too the drive stops there
             // at once (closing in would measure them again and not advance).
             let mut rest_at: Option<f64> = None;
+            // Whether the pairs `bad` holds are the ones found at rest at `rest_at`: they are not measured again.
+            let mut rest_known = false;
             let grid = required.max(1) as f64;
             // Where the bodies stand: the last position checked.
             let mut stands = 0.0;
@@ -931,7 +933,7 @@ fn drive_with_contact_within(
                     }
                     // At rest only where the pairs the bracket closes on are: narrowing can find others
                     // there than the ones first found at rest, still some way off.
-                    let rest = rest_at == Some(lo) && cache.at_rest(&at, &cache.frames(s)?, &hits)?;
+                    let rest = rest_at == Some(lo) && (rest_known || cache.at_rest(&at, &cache.frames(s)?, &hits)?);
                     bracket = Some((lo, b, hits, rest));
                     break;
                 }
@@ -1005,7 +1007,8 @@ fn drive_with_contact_within(
                     // Pairs already at rest at `lo`, as on a held contact: the even spacing's next position is
                     // narrowed to first. Where it is clear, the part runs on along what it rests on, as it does
                     // with every position checked.
-                    if bad.is_none() && cache.at_rest(&at, &frames, &hits)? {
+                    rest_known = bad.is_none() && cache.at_rest(&at, &frames, &hits)?;
+                    if rest_known {
                         rest_at = Some(lo);
                     }
                     bad = Some((hi, hits));
