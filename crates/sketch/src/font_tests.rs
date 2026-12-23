@@ -875,6 +875,54 @@ fn saved_text_and_complex_fallback_report_only_unresolved_missing_glyphs() {
     assert!(seq_missing.is_empty());
 }
 
+/// #33849: a character the font lacks is named once, with the installed fonts that have it; the outlines stay as they were.
+#[test]
+fn missing_characters_are_named_with_the_installed_fonts_that_have_them() {
+    use crate::text::sketch_text_missing_characters_in;
+    let folder = Folder::new("missing-characters");
+    let square = || vec![block(100, 0, 600, 700)];
+    let glyph = |ch: char| Glyph { ch, advance: 700, contours: square() };
+    std::fs::write(folder.0.join("a.ttf"), build_font("Test Arrows", &[glyph('\u{25B6}'), glyph('\u{2713}')])).unwrap();
+    std::fs::write(folder.0.join("b.ttf"), build_font("Test Numerals", &[glyph('\u{2161}')])).unwrap();
+    let dirs = std::slice::from_ref(&folder.0);
+    // The search runs on a thread of its own: asked again until it's done, as the window does.
+    let searched = |text: &str| {
+        for _ in 0..1000 {
+            match sketch_text_missing_characters_in(dirs, None, text, false, false) {
+                Some(missing) if missing.fonts.is_none() => std::thread::sleep(std::time::Duration::from_millis(10)),
+                answer => return answer,
+            }
+        }
+        panic!("the font search didn't finish");
+    };
+    let named = |characters: &[char], fonts: &[(&str, &[char])]| {
+        let fonts = fonts.iter().map(|(family, has)| (family.to_string(), has.to_vec())).collect();
+        Some(MissingCharacters { characters: characters.to_vec(), more: false, fonts: Some(fonts) })
+    };
+
+    assert_eq!(searched("AB"), None);
+    assert_eq!(searched("A\u{25B6}B\n\u{25B6}"), named(&['\u{25B6}'], &[("Test Arrows", &['\u{25B6}'])]));
+    // One font is named for all it has, another for the rest, and none for a character no font has.
+    assert_eq!(
+        searched("\u{25B6}\u{2161}\u{2713}\u{E123}"),
+        named(&['\u{25B6}', '\u{2161}', '\u{2713}', '\u{E123}'], &[("Test Arrows", &['\u{25B6}', '\u{2713}']), ("Test Numerals", &['\u{2161}'])])
+    );
+    assert_eq!(searched("\u{E123}"), named(&['\u{E123}'], &[]));
+    // Characters that print nothing aren't named, and a complex script has its own note.
+    assert_eq!(searched("A\u{200B}\u{FE0F}\tB"), None);
+    assert_eq!(searched("A\u{0915}B"), None);
+    // Without font folders (the browser) there is nothing to wait for.
+    assert_eq!(sketch_text_missing_characters_in(&[], None, "\u{25B6}", false, false), named(&['\u{25B6}'], &[]));
+    // A text that lacks many names the first few.
+    let many: String = ('\u{E100}'..'\u{E110}').collect();
+    let few = sketch_text_missing_characters_in(&[], None, &many, false, false).unwrap();
+    let first: Vec<char> = ('\u{E100}'..'\u{E108}').collect();
+    assert_eq!((few.characters, few.more), (first, true));
+
+    let drawn = crate::text::text_geometry_styled_in(dirs, None, "A\u{25B6}B", Vec2::ZERO, 10.0, 0.0, &TextStyle::default(), None).unwrap();
+    assert_eq!(drawn, text_geometry("A?B", Vec2::ZERO, 10.0, 0.0).unwrap(), "the note changes no outline");
+}
+
 #[test]
 fn shaping_controls_hidden_by_harfrust_are_not_reported_as_missing_while_plain_layout_still_warns() {
     let folder = Folder::new("shaping-controls");

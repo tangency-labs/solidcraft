@@ -959,6 +959,78 @@ pub(crate) fn sketch_text_font_note_in(dirs: &[PathBuf], font: Option<&str>, tex
     Some(SketchTextFontNote { fallback_families, missing_scripts })
 }
 
+/// Most characters [`sketch_text_missing_characters`] names, and looks for a font for: a text can lack a whole script.
+const MAX_NAMED_CHARACTERS: usize = 8;
+
+/// The characters of a sketch text its font lacks and no other font stands in for (the text's outlines have a `?` or the
+/// font's box there), and the installed fonts that have them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MissingCharacters {
+    /// Each once, in order of first appearance: the first few of them.
+    pub characters: Vec<char>,
+    /// The text lacks others too.
+    pub more: bool,
+    /// Families that have them, each with those of `characters` it is named for: a character comes with one family, or
+    /// with none when no installed font has it. None while the fonts are still being searched.
+    pub fonts: Option<Vec<(String, Vec<char>)>>,
+}
+
+/// What [`MissingCharacters`] says of `text` in `font`; None when the font has every character (or can't be loaded).
+/// Complex scripts are left to [`sketch_text_font_note`], and characters that print nothing are not named. It never
+/// waits for the search for fonts, which reads font files on a thread of its own: ask again until `fonts` is there.
+pub fn sketch_text_missing_characters(font: Option<&str>, text: &str, bold: bool, italic: bool) -> Option<MissingCharacters> {
+    sketch_text_missing_characters_in(&font_dirs(), font, text, bold, italic)
+}
+
+pub(crate) fn sketch_text_missing_characters_in(
+    dirs: &[PathBuf],
+    font: Option<&str>,
+    text: &str,
+    bold: bool,
+    italic: bool,
+) -> Option<MissingCharacters> {
+    let style = TextStyle { bold, italic, ..TextStyle::default() };
+    let (data, _) = font_data_styled(font, bold, italic).ok()?;
+    let metrics = TextMetrics::new(&data, &style).ok()?;
+    let text = clean_text(text);
+    let mut seen = HashSet::new();
+    let mut characters: Vec<char> = text
+        .split('\n')
+        .flat_map(|line| metrics.missing(line))
+        .filter(|ch| !is_complex_script(*ch) && !ch.is_control() && !is_harfrust_default_ignorable(*ch) && seen.insert(*ch))
+        .collect();
+    if characters.is_empty() {
+        return None;
+    }
+    let more = characters.len() > MAX_NAMED_CHARACTERS;
+    characters.truncate(MAX_NAMED_CHARACTERS);
+    if dirs.is_empty() {
+        // The browser has no installed fonts to name, and asking would fetch the web app's.
+        return Some(MissingCharacters { characters, more, fonts: Some(Vec::new()) });
+    }
+    let han = Han::of("", &text);
+    let queries: Vec<Query> = characters.iter().map(|ch| Query::new(dirs, han, bold, italic, *ch)).collect();
+    let fonts = fallback::answers(&queries, false).map(|answers| {
+        let mut left = characters.clone();
+        let mut fonts: Vec<(String, Vec<char>)> = Vec::new();
+        for (ch, answer) in characters.iter().zip(answers) {
+            // A font named for an earlier character is named for all it has, so few fonts are named.
+            if !left.contains(ch) {
+                continue;
+            }
+            let Some(face) = answer.and_then(|(path, index)| face_at(&path, index)) else { continue };
+            let (Some(name), Ok(metrics)) = (face_family(&face), TextMetrics::new(&face, &style)) else { continue };
+            let (has, lacks): (Vec<char>, Vec<char>) = left.iter().copied().partition(|ch| !metrics.is_missing(*ch));
+            if !has.is_empty() {
+                left = lacks;
+                fonts.push((name, has));
+            }
+        }
+        fonts
+    });
+    Some(MissingCharacters { characters, more, fonts })
+}
+
 /// The numbers of a text, checked before its font is looked for: finding an installed font can
 /// mean reading its folders.
 fn check_text(text: &str, at: Vec2, height: f64, angle: f64, style: &TextStyle) -> Result<()> {
