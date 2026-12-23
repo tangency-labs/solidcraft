@@ -1597,6 +1597,9 @@ fn a_cones_side_broken_through_by_a_hole_past_its_seam_shells_to_its_closed_form
 /// of the tube and the tube; the hole and the tube have three faces in all with their seam at
 /// +X: 15 faces, 36 edges, 24 vertices (V - E + F - (L - F) = 0 with the two faces of more
 /// than one loop, genus 1), as at an overlap of 0.0004, crossed at 0.57°, which builds.
+///
+/// solidcraft#32231: at `s` = 0.01 the two crossings are 0.0036 (g 2e-5) to 0.018 (g 5e-4) apart,
+/// nearer than the boolean looks for a point's vertex (0.01, 0.02 here), and it made them one.
 #[test]
 #[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
 fn a_holes_wall_crossing_the_side_wall_at_a_shallow_angle_shells_to_its_closed_form() {
@@ -1619,6 +1622,10 @@ fn a_holes_wall_crossing_the_side_wall_at_a_shallow_angle_shells_to_its_closed_f
     ];
 
     for (s, g) in [
+        (0.01, 2e-5),
+        (0.01, 3e-5),
+        (0.01, 1e-4),
+        (0.01, 5e-4),
         (1.0, 2e-5),
         (1.0, 1e-4),
         (1000.0, 2e-5),

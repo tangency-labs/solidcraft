@@ -118,6 +118,7 @@ use crate::{Error, FitKind, Result, RoomReason, Unblendable};
 
 mod apex_cone;
 mod attempt_features;
+mod ball_filled;
 mod band_features;
 mod bore_cone;
 mod carry_on;
@@ -5179,6 +5180,39 @@ fn blend_routes(
                     Ok(Some(made)) => return Ok(made),
                     Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
                     Ok(None) | Err(_) => {}
+                }
+            }
+            // (not upstream) every edge of a convex part of planes rounded where the ball fills
+            // it across (a cube at half its side, a square bar at half its width): the ball or
+            // the capsule the rounds leave ([`ball_filled::ball_filled`])
+            let filled = in_turn == InTurn::No
+                && kind == Blend::Round
+                && corners == Corners::Filled
+                && edge_turns.is_empty()
+                && !any_swept(turn, edge_turns)
+                && matches!(
+                    refused,
+                    Error::TooLarge {
+                        why: Some(RoomReason::FaceConsumed),
+                        ..
+                    }
+                );
+            if filled {
+                let note = crate::session::note();
+                match crate::attempts::run_opt("ops.blend.ball_filled", || {
+                    ball_filled::ball_filled(body, order, kind, edges, &each, options)
+                }) {
+                    Ok(Some(made)) => {
+                        return Ok(Blended {
+                            dropped: vec![false; edges.len()],
+                            holes: Vec::new(),
+                            made,
+                        });
+                    }
+                    Err(
+                        e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile),
+                    ) => return Err(e),
+                    Ok(None) | Err(_) => crate::session::note_back(note),
                 }
             }
             // (tangency-labs/solidcore#3466) last, a blend running into an open run of walls
