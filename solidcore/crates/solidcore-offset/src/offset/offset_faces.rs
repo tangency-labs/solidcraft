@@ -31,6 +31,11 @@
 //!   gives them ([`OffsetFacesExecutive::move_onto`]), the blends on them following through
 //!   steps 1 to 6 as a face offset's do; each moved face carries a [`MARK_ONTO`] code naming
 //!   its surface, so a piece of it the removals leave goes onto the same one.
+//!   A plane a face goes onto is continued, before step 4, over the extent the face's own
+//!   plane has once its blends are off, or once a feature the move passes whole is off
+//!   (`continued_as_far`): the surface given was made from the face before, and a plane made
+//!   only as far as its face (an extruded profile's side) would stop short of where the face
+//!   grew to.
 //! - **Scope.** The marks, the collection of the followed blends, the
 //!   kept attributes and their restoring (steps 1, 2 and 6 of `OffsetFaces`), the move
 //!   (step 4), the re-blend (step 5), taking the blends off (step 3) and `OffsetFaces`.
@@ -118,6 +123,7 @@
 //!   ([`OffsetFacesExecutive::move_faces`]); at most the body's face count of passes.
 //! - No recursion.
 
+use crate::blend::band_islands::{holds_more, lost_island, watch_islands, WatchedIsland};
 use crate::blend::feature_executive::{
     defeature_and_rebuild, is_open_base_refusal, remove_patch_rims, FeatureExecutive,
     RebuildBrepType,
@@ -138,6 +144,7 @@ use crate::error::offset::OffsetFailure;
 use crate::error::{
     EntityRef, Failure, Result, SolidError, SM_ERR, SM_ERR_INVALID_INPUT, SM_ERR_NULL_POINTER,
 };
+use crate::query::api_queries::face_get_boundary_loops;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::geom::attribute::{
@@ -3902,14 +3909,69 @@ impl OffsetFacesExecutive {
         for f in crate::topology::brep::p1::faces(b, None)? {
             FollowedBlendMark::add(b, Some(EntityRef::Face(f)), MARK_BEFORE)?;
         }
-        let (status, code, comment) = {
+        // (not in the fork, tangency-labs/solidcraft#36960) A pin or a hole the
+        // blends now roll over is watched. Where they lose it, or cannot be put back beside it,
+        // they are put back again round it; a blend that still loses it is refused.
+        let picked: Vec<(EdgeId, f64)> = edges.iter().copied().zip(sizes.iter().copied()).collect();
+        let (mut beside, mut open) = (false, false);
+        for &e in &edges {
+            for f in edge::faces(b, e, None)? {
+                let loops = face_get_boundary_loops(b, f)?;
+                beside |= holds_more(&loops);
+                // a hole right through is no island: put back round it where it is in the way
+                open |= loops.edge_counts.len() > 1;
+            }
+        }
+        let watched = if beside {
+            match watch_islands(k, b, &picked) {
+                Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                r => r.unwrap_or_default(),
+            }
+        } else {
+            Vec::new()
+        };
+        let blend = |k: &mut Kernel, b: &mut Brep, keep: bool| -> Result<PutBack> {
             let mut session = FilletSession::new(k, b)?;
             let status = session
                 .prepare_per_edge_solvers(k, &edges, &sizes, &sections, &solvers, 1, 1.0)
-                .and_then(|()| session.do_fillet(k));
+                .and_then(|()| {
+                    session.set_keep_features_in_fills(keep);
+                    session.do_fillet(k)
+                });
             let info = session.error_info();
-            (status, info.code, info.comment.clone())
+            let (code, comment) = (info.code, info.comment.clone());
+            drop(session);
+            if status.is_ok() {
+                stitch_and_orient(k, b, &StitchAndOrientOptions::default())?;
+            }
+            Ok(PutBack {
+                status,
+                code,
+                comment,
+                lost: None,
+            })
         };
+        let made = if watched.is_empty() && !open {
+            blend(k, b, false)?
+        } else {
+            put_back_round(k, b, closed, &watched, blend)?
+        };
+        let PutBack {
+            status,
+            code,
+            comment,
+            lost,
+        } = made;
+        if let Some((what, at)) = lost {
+            return Err(self.refuse(
+                OffsetFacesRefusal::NotPutBack,
+                &format!(
+                    "a fillet that follows the moved face would remove the {what} at ({:.3}, {:.3}, {:.3}) and cannot be built round it yet: move the face less, or make the {what} after moving it",
+                    at.x, at.y, at.z
+                ),
+                None,
+            ));
+        }
         if let Err(e) = status {
             if e.is_unported_or_cancelled() {
                 return Err(e);
@@ -3926,14 +3988,22 @@ impl OffsetFacesExecutive {
             // deviations)
             // (not in the fork: a typed refusal, the fillet's status kept)
             self.refusal = OffsetFacesRefusal::NotPutBack;
-            self.reason = if comment.is_empty() {
-                "putting back a blend that follows a moved face failed".to_string()
-            } else {
-                format!("putting back a blend that follows a moved face: {comment}")
+            let what = watched.first().map_or_else(
+                || "putting back a blend that follows a moved face".to_string(),
+                |i| {
+                    format!(
+                        "a fillet that follows the moved face runs over the {} at ({:.3}, {:.3}, {:.3}) and cannot be built round it yet",
+                        i.what(), i.at.x, i.at.y, i.at.z
+                    )
+                },
+            );
+            self.reason = match (comment.is_empty(), watched.is_empty()) {
+                (true, true) => format!("{what} failed"),
+                (true, false) => what,
+                (false, _) => format!("{what}: {comment}"),
             };
             return Err(e);
         }
-        stitch_and_orient(k, b, &StitchAndOrientOptions::default())?;
         if closed && !crate::topology::brep::p2::is_closed_manifold(b)? {
             return Err(self.refuse(
                 OffsetFacesRefusal::NotPutBack,
@@ -3943,6 +4013,59 @@ impl OffsetFacesExecutive {
         }
         Ok(())
     }
+}
+
+/// What one put-back of the followed blends came to ([`OffsetFacesExecutive::reblend`]).
+struct PutBack {
+    /// The fillet session's result; the body is stitched where it made the blends.
+    status: Result<()>,
+    /// The session's error code.
+    code: i32,
+    /// The session's error comment.
+    comment: String,
+    /// The pin or hole the blends took out ("boss" or "hole", the middle of its rim).
+    lost: Option<(&'static str, crate::math::Point3)>,
+}
+
+/// (not in the fork) The followed blends put back on `b` by `blend` with none of `watched`
+/// lost: as without them, where that keeps them all; else round them (`blend`'s last argument),
+/// from `b` as it came in. Neither doing so, what the first came to, a body it left open or with
+/// one of them lost as it left it.
+fn put_back_round(
+    k: &mut Kernel,
+    b: &mut Brep,
+    closed: bool,
+    watched: &[WatchedIsland],
+    blend: impl Fn(&mut Kernel, &mut Brep, bool) -> Result<PutBack>,
+) -> Result<PutBack> {
+    let kept = |k: &mut Kernel, b: &mut Brep, keep: bool| -> Result<(PutBack, bool)> {
+        let mut made = blend(k, b, keep)?;
+        if let Err(e) = &made.status {
+            let stop = e.is_unported_or_cancelled();
+            return Ok((made, stop));
+        }
+        if closed && !crate::topology::brep::p2::is_closed_manifold(b)? {
+            return Ok((made, false));
+        }
+        made.lost = lost_island(k, b, watched)?.map(|i| (i.what(), i.at));
+        let good = made.lost.is_none();
+        Ok((made, good))
+    };
+    let before = b.snapshot()?;
+    let first = match kept(k, b, false) {
+        Ok((made, true)) => return Ok(made),
+        Err(e) if e.is_unported_or_cancelled() => return Err(e),
+        first => first.map(|(made, _)| made),
+    };
+    let after = std::mem::take(b);
+    b.restore(before);
+    match kept(k, b, true) {
+        Ok((made, true)) => return Ok(made),
+        Err(e) if e.is_unported_or_cancelled() => return Err(e),
+        _ => {}
+    }
+    *b = after;
+    first
 }
 
 /// Step 4 of a face move whose blends follow: along the normals
@@ -3960,6 +4083,62 @@ enum Move<'s> {
 }
 
 // ---- step 3 and OffsetFaces ------------------------------------------------------------
+
+/// (not in the fork) `onto`, the plane the moved faces `faces` go onto (the pieces of one
+/// moved face, which name the same surface), continued over the natural domains their own
+/// planes have now, which may reach past the faces (after a passed feature comes off, a
+/// face's plane can be the removal's patch, widened on every side). Taking a blend off grows
+/// a face over the blend's place, and its plane with it
+/// ([`FilletRemoval`] continues a plane past its domain, which is the same plane); so does
+/// taking off a feature the move passes whole (a ledge drawn in the profile). But `onto`
+/// was made from the face before (a draft turns a copy of the face's plane), so it ends where
+/// the face ended. A plane is made only as far as its face where the face was made at that
+/// size (an extruded profile's side ends where the profile's arc begins), and the local
+/// operation works within each surface's natural domain: a wall moved onto a plane that stops
+/// short of the corner it grew to was refused (its offset's loops cross, or the body built is
+/// no manifold solid). The draft's plane is the face's plane turned, so the two share their
+/// parameters, and a plane continued is the same plane: any other surface, a face on another
+/// kind of surface, or a domain that could not be read (degenerate) is left as it is. One
+/// continued plane serves every piece, so the pieces still go onto the same surface. A
+/// definition `onto` carries (a draft's) is re-certified on the continued plane.
+///
+/// # Errors
+///
+/// Those of the domains, the copy and the re-certification.
+fn continued_as_far(k: &Kernel, b: &Brep, faces: &[FaceId], onto: &Surface) -> Result<Surface> {
+    let planes = |s: &Surface| matches!(s.kind(), SurfaceKind::Plane(_));
+    if !planes(onto) {
+        return Ok(onto.clone());
+    }
+    let had = onto.natural_uv_domain_with_nurb(k)?;
+    if had.is_degenerate(0.0) {
+        return Ok(onto.clone());
+    }
+    let mut wanted = had;
+    for &f in faces {
+        let Some(own) = crate::topology::face::p2::surface(b, f)? else {
+            continue;
+        };
+        if !planes(own) {
+            continue;
+        }
+        let grown = own.natural_uv_domain_with_nurb(k)?;
+        if !grown.is_degenerate(0.0) {
+            wanted = wanted.union(&grown);
+        }
+    }
+    if wanted == had {
+        return Ok(onto.clone());
+    }
+    let mut continued = onto.copy(k)?;
+    if let SurfaceKind::Plane(p) = continued.kind_mut() {
+        p.update_analytical_domain(&wanted);
+    }
+    if let Some(definition) = continued.procedural_blend() {
+        definition.recertify(k)?;
+    }
+    Ok(continued)
+}
 
 /// Whether a face on `s` can grow to wherever a group of blends beside it comes off without
 /// its surface being continued inexactly: a plane (continued, the same plane), or a sphere
@@ -4369,7 +4548,10 @@ impl OffsetFacesExecutive {
     /// blend to follow, the move is the local operation alone. Each surface is that of the
     /// face as it stands, extended or trimmed by the local operation, so it is the same
     /// surface for the face once its blends are off (their removal extends the face on its
-    /// own surface). A boss or pad standing on a plane that stays, across the contact line of
+    /// own surface). A plane given for a face on a plane must share that plane's parameters
+    /// (a draft's is the face's plane turned): it is continued over the face's own plane's
+    /// natural domain before the move, as that domain stands once the blends, or a feature
+    /// the move passes whole, are off. A boss or pad standing on a plane that stays, across the contact line of
     /// a round between that plane and a moved face (#24990), comes off first and goes back on
     /// where it was after (`standing_features` with `StandsOn::Stays`): the body as
     /// modelled with the round before the feature. On failure the B-rep is left in an
@@ -4474,6 +4656,13 @@ impl OffsetFacesExecutive {
         // 1. The blends that follow.
         let blends = self.collect(k, b, faces, tol)?;
         if blends.is_empty() {
+            // a face a passed feature's removal grew (`move_onto_past`) goes onto its plane
+            // continued as far, as after its blends come off (`move_marked_onto`)
+            let surfaces = faces
+                .iter()
+                .zip(surfaces)
+                .map(|(&f, s)| continued_as_far(k, b, &[f], &s))
+                .collect::<Result<Vec<_>>>()?;
             return local_operation_simple(k, b, faces, surfaces);
         }
         for (i, &f) in faces.iter().enumerate() {
@@ -4722,21 +4911,38 @@ impl OffsetFacesExecutive {
     /// A defect for a moved face that names no surface; those of the local operation.
     fn move_marked_onto(k: &mut Kernel, b: &mut Brep, surfaces: &[Surface]) -> Result<()> {
         let mut faces = Vec::new();
-        let mut onto = Vec::new();
+        let mut codes = Vec::new();
         for f in crate::topology::brep::p1::faces(b, None)? {
             let e = Some(EntityRef::Face(f));
             if !FollowedBlendMark::has(b, e, MARK_MOVED) {
                 continue;
             }
-            let surface = surfaces
-                .iter()
-                .enumerate()
-                .find(|(i, _)| FollowedBlendMark::has(b, e, onto_code(*i)))
-                .map(|(_, s)| s.clone())
+            let i = (0..surfaces.len())
+                .find(|&i| FollowedBlendMark::has(b, e, onto_code(i)))
                 .ok_or_else(|| defect(MOVED_FACE_WITHOUT_SURFACE, SM_ERR))?;
             faces.push(f);
-            onto.push(surface);
+            codes.push(i);
         }
+        // each surface continued over all the pieces that go onto it
+        let mut continued = Vec::new();
+        for (i, s) in surfaces.iter().enumerate() {
+            let pieces: Vec<FaceId> = faces
+                .iter()
+                .zip(&codes)
+                .filter(|&(_, &c)| c == i)
+                .map(|(&f, _)| f)
+                .collect();
+            continued.push(continued_as_far(k, b, &pieces, s)?);
+        }
+        let onto = codes
+            .iter()
+            .map(|&i| {
+                continued
+                    .get(i)
+                    .cloned()
+                    .ok_or_else(|| defect(MOVED_FACE_WITHOUT_SURFACE, SM_ERR))
+            })
+            .collect::<Result<Vec<_>>>()?;
         local_operation_simple(k, b, &faces, onto)
     }
 
