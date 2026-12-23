@@ -359,9 +359,8 @@ pub fn read(path: &str, kind: Kind) -> std::io::Result<Vec<u8>> {
 /// A read error from [`crate::vfs`] at this kind's limit, with the refusal of a file over it
 /// saying how to raise the limit.
 pub fn explain(kind: Kind, error: std::io::Error) -> std::io::Error {
-    if error.kind() == std::io::ErrorKind::InvalidData && error.to_string() == "file too large" {
-        let message = format!("file too large (over the {} limit for {}). {}", describe(kind.limit()), kind.what(), file_guidance(kind, None));
-        std::io::Error::new(std::io::ErrorKind::InvalidData, message)
+    if let Some(size) = error.get_ref().and_then(|e| e.downcast_ref::<crate::vfs::FileTooLarge>()) {
+        std::io::Error::new(std::io::ErrorKind::InvalidData, too_large(kind, size.0))
     } else {
         error
     }
@@ -553,6 +552,18 @@ mod tests {
         let overridden = import_guidance(GB, None, Some(GB));
         assert!(import_limit_detail(overridden).is_none());
         assert!(overridden.contains("--max-file-size") || !ADJUSTABLE);
+    }
+
+    #[test]
+    fn point_cloud_reload_only_offers_settings_within_the_supported_size() {
+        let refusal = |size| {
+            let error = std::io::Error::new(std::io::ErrorKind::InvalidData, crate::vfs::FileTooLarge(size));
+            explain(Kind::PointCloud, error).to_string()
+        };
+        assert_eq!(import_limit_detail(&refusal(ceiling())).is_some(), ADJUSTABLE);
+        let beyond = refusal(ceiling() + 1);
+        assert!(import_limit_detail(&beyond).is_none());
+        assert!(!ADJUSTABLE || beyond.contains("maximum supported limit"));
     }
 
     #[test]

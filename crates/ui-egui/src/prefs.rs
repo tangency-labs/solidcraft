@@ -17645,6 +17645,27 @@ mod settings_search_tests {
     }
 
     #[test]
+    fn import_limit_search_keeps_the_former_german_heading_and_field_names() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.language = "de".into();
+        crate::prefs::open_at(&mut h.app, crate::prefs::PAGE_GENERAL);
+        for (query, step, design) in [
+            ("größte", true, true),
+            ("Größte zu öffnende Datei", true, true),
+            ("Maximale Dateigröße zum Öffnen", true, true),
+            ("Größte zu öffnende Datei: STEP und Import", true, false),
+            ("Größte zu öffnende Datei: Entwurf", false, true),
+        ] {
+            h.app.prefs_window.shell.filter = query.into();
+            h.frames(4);
+            let (_, _, hits) = nav(&h.ctx);
+            assert_eq!(hits.iter().any(|hit| hit.label == "Dateigrößenlimits: STEP und Import"), step, "{query}");
+            assert_eq!(hits.iter().any(|hit| hit.label == "Dateigrößenlimits: Entwurf"), design, "{query}");
+        }
+    }
+
+    #[test]
     fn general_redesigned_controls_remain_searchable_without_duplicate_settings() {
         use egui::accesskit::Role;
         let mut h = crate::scenario::Harness::new();

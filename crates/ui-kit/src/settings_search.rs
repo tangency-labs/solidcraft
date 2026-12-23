@@ -653,10 +653,17 @@ fn keywords(text: &str) -> &'static [&'static str] {
     }
     match fold(text).as_str() {
         "file size limits" => &["largest file to open"],
-        "file size limits: step and import" => {
-            &["largest file to open: step and import", "import limit", "import size", "step limit", "import memory limit", "fcstd", "freecad"]
-        }
-        "file size limits: design" => &["largest file to open: design"],
+        "file size limits: step and import" => &[
+            "largest file to open",
+            "largest file to open: step and import",
+            "import limit",
+            "import size",
+            "step limit",
+            "import memory limit",
+            "fcstd",
+            "freecad",
+        ],
+        "file size limits: design" => &["largest file to open", "largest file to open: design"],
         "design" => &["design defaults"],
         "step values with arrows and wheel" => &["step values with the arrow keys and the wheel"],
         "show values beside their handles" => &["show values beside their handles in the view"],

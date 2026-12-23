@@ -955,6 +955,17 @@ fn import_limit_actions_reveal_the_field_from_home_and_the_view_without_changing
     use solidcraft_engine::io::limits;
     for (home, handle) in [(true, "home:error_action"), (false, "toast:import_settings")] {
         let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.language = "en".into();
+        crate::prefs::open_at(&mut h.app, crate::prefs::PAGE_GENERAL);
+        h.frames(5);
+        crate::prefs::reveal_preference(&mut h, "dialog:section:FILES");
+        h.step(&json!({"click": {"handle": "dialog:section:FILES"}})).unwrap();
+        h.frames(3);
+        assert!(crate::scenario::rect_of("prefs:max_step_file_mb").is_none());
+        h.step(&json!({"click": {"handle": "prefs:cancel"}})).unwrap();
+        h.frames(3);
+        assert!(!h.app.prefs_window.shell.open);
         h.app.home.open = home;
         let old = h.app.preferences.max_step_file_mb;
         let error = format!("part.step: {}", limits::too_large(limits::Kind::Step, 600 * limits::MB));
