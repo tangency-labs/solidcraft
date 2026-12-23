@@ -2273,6 +2273,7 @@ mod curvature_radius;
 mod curved_seam_round;
 mod delete_face_cone_saved;
 mod drafted_off_xy_saved;
+mod elliptic_shell_far_out_saved;
 mod fillet_cone_run_out_saved;
 mod fillet_inside_out_saved;
 mod flush_join_loft;
@@ -2292,6 +2293,7 @@ mod match_surface_gap_saved;
 mod midsurface_blend_pairs_saved;
 mod mirror_placed;
 mod mirror_planes;
+mod narrow_bevelled_end_chamfer_saved;
 #[cfg(not(target_arch = "wasm32"))]
 mod native_cad_import;
 mod nudge_slivers;
@@ -2299,6 +2301,7 @@ mod offset_blunt_rounds_saved;
 mod offset_two_bosses_saved;
 #[cfg(not(target_arch = "wasm32"))]
 mod openusd;
+mod patch_half_discs_saved;
 mod patch_plate_plug_saved;
 mod path_scope;
 mod patterned_cut_saved;
@@ -14267,14 +14270,14 @@ fn a_round_as_large_as_the_round_it_runs_along_is_refused_not_failed() {
     }
 }
 
-/// #17224: a sphere of radius 25 with a cylinder of radius 15 cut through it along Y, its axis 10.1
-/// above the centre, so the cylinder comes out at the top and meets the sphere in one loop of three
-/// edges (split where the cylinder's seam, at +X, crosses it). Rounding the loop, the two rounds
-/// that meet at a seam vertex end on one section where their contact lines cross the seam. The
-/// ball touching the cylinder on the seam (x = 15, z = 10.1) and the sphere inside has radius
-/// (297.99 - y^2) / 80, at most 3.725: a larger round's contact line never reaches the seam, and
-/// it failed there with "Unable to Compute Geometry". It is refused naming the largest radius
-/// that fits (297.99 / 80 less the fit margin, 3.724 mm, which builds); 2 mm builds as before.
+/// #17224 / #34107: a sphere of radius 25 cut by a cylinder of radius 15 along y at z = 10.1 (0.1
+/// above the centre) comes out at the top and meets the sphere in one loop of three edges (split
+/// where the cylinder's arbitrary seam at +X crosses it). Previously, rounding past
+/// r = 297.99 / 80 = 3.724875 failed/refused because the rolling ball's contact line lies below
+/// z = 10.1 and never reaches that seam, even though geometrically a rolling ball of radius r fits
+/// around the entire loop up to r < 10.05. Turning the swallowed cylinder seam out of the blend
+/// zone lets both r = 2 (36554.03) and r = 6 (29812.24781, matching the seam-free geometry) build
+/// as valid solids.
 fn sphere_with_a_cylindrical_cut() -> Session {
     let mut s = Session::default();
     run(&mut s, "sketch.create", json!({"plane": "XZ", "flip": true}));
@@ -14299,28 +14302,46 @@ fn a_round_whose_contact_line_misses_the_seam_it_joins_across_names_the_radius_t
     let mut s = sphere_with_a_cylindrical_cut();
     run(&mut s, "solid.fillet", json!({"edges": loop_edges, "radius": 2}));
     assert!(rel(volume(&mut s), 36554.03) < 1e-5, "{}", volume(&mut s));
-    // The kernel's own refusal: without the search that builds candidates to confirm the size.
+
+    // Past the old cylinder-seam bound (297.99 / 80 = 3.725 mm): turning the swallowed seam builds
+    // the exact valid solid at r = 6 (truth 29812.24781 mm^3).
     let mut s = sphere_with_a_cylindrical_cut();
-    s.set_validation(solidcraft_kernel::Validation::Off);
-    let e = s.execute("solid.fillet", &json!({"edges": loop_edges, "radius": 6})).unwrap_err().to_string();
-    assert!(!e.contains("Unable to Compute Geometry"), "{e}");
-    assert!(e.contains("larger than the faces beside its edges allow"), "{e}");
-    // The size named: the largest ball touching the seam, 297.99 / 80 at y = 0, less the fit
-    // margin (a thousand of the edge's tolerances, about 1.2e-5 here: 0.012).
-    let named: f64 = e
-        .split_once("it builds at a radius of ")
-        .and_then(|(_, rest)| rest.split_once(" mm"))
-        .and_then(|(n, _)| n.parse().ok())
-        .unwrap_or_else(|| panic!("no radius named: {e}"));
-    let bound = 297.99 / 80.0;
-    assert!(named < bound && bound - named < 0.02, "named {named}, bound {bound}: {e}");
-    // The size named builds: its contact line crosses the seam just inside the bound.
-    let mut s = sphere_with_a_cylindrical_cut();
-    if let Err(e) = s.execute("solid.fillet", &json!({"edges": loop_edges, "radius": named})) {
-        panic!("the named radius {named} does not build: {e}");
-    }
+    run(&mut s, "solid.fillet", json!({"edges": loop_edges, "radius": 6}));
     let v = volume(&mut s);
-    assert!(v > 0.0 && v < 36554.03, "{v}");
+    assert!(rel(v, 29812.24781) < 1e-5, "r=6 volume {v}");
+    for b in &s.model.state().bodies {
+        assert!(b.body.validity().is_empty(), "{}: {:?}", b.name, b.body.validity());
+    }
+}
+
+/// #26811 / #34107: the slanted flat (cylinder r 100, h 100, seam at 35.128°, cut by y + 0.4 z = 60)
+/// with its +X edge rounded at 3.5, 4.91 and 10, saved with the 0.67.1 release CLI alongside its
+/// seam-free (180°) twins: reopens cleanly at this head, each round's volume matches its twin to
+/// 1e-9, and settling the background recheck emits no "came out differently" note.
+#[test]
+fn a_slanted_flat_round_saved_by_0_67_1_reopens_matching_its_twin() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/fillet-slanted-flat-seam-0.67.1.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(!said.contains("came out differently"), "unexpected recheck note: {said}");
+    let measure = run(&mut opened, "inspect.measure", json!({}));
+    let vol_of = |name: &str| {
+        measure["bodies"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|b| b["name"].as_str() == Some(name))
+            .and_then(|b| b["volume_mm3"].as_f64())
+            .unwrap_or_else(|| panic!("missing body {name} in {measure}"))
+    };
+    for (seam, twin) in [("Seam3_5", "Twin3_5"), ("Seam4_91", "Twin4_91"), ("Seam10", "Twin10")] {
+        let (v_seam, v_twin) = (vol_of(seam), vol_of(twin));
+        assert!(rel(v_seam, v_twin) < 1e-9, "{seam} ({v_seam}) vs {twin} ({v_twin})");
+    }
+    for b in &opened.model.state().bodies {
+        assert!(b.body.validity().is_empty(), "{}: {:?}", b.name, b.body.validity());
+    }
 }
 
 fn block_with_a_square_notch() -> Session {
@@ -16720,6 +16741,25 @@ fn repeating_a_setting_command_with_the_same_values_adds_no_undo_step() {
     let tab = s.doc.features.last().unwrap().name.clone();
     run(&mut s, "component.create", json!({"name": "Part"}));
     run(&mut s, "component.activate", json!({"component": "root"}));
+    // A hinge and an extrusion, for the commands that edit a joint or a feature.
+    for (name, y) in [("BasePlate", -40), ("LidPlate", 0)] {
+        run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 3, "corner": [-20, y, 0], "body_name": name}));
+    }
+    for (component, body) in [("Base", "BasePlate"), ("Lid", "LidPlate")] {
+        run(&mut s, "component.create", json!({"name": component, "parent": "root", "activate": false}));
+        run(&mut s, "component.move_bodies", json!({"bodies": [body], "component": component}));
+    }
+    run(&mut s, "occurrence.ground", json!({"occurrence": "Base:1", "grounded": true}));
+    let side = |occurrence: &str| json!({"occurrence": occurrence, "point": [0, 0, 3], "z": [1, 0, 0]});
+    run(
+        &mut s,
+        "joint.create",
+        json!({"type": "revolute", "name": "Hinge", "flip": true, "limits": [[0, 270]], "a": side("Base"), "b": side("Lid")}),
+    );
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Outline"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 30]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Outline", "distance": 10, "name": "Slab"}));
     run(&mut s, "config.configure", json!({"params": ["w"]}));
     let rule = json!({"id": "span", "name": "Width range", "condition": {"type": "always"},
         "effect": {"type": "parameter_range", "parameter": "w", "minimum": "5 mm", "maximum": "100 mm"}});
@@ -16734,7 +16774,32 @@ fn repeating_a_setting_command_with_the_same_values_adds_no_undo_step() {
         ("body.print_face", json!({"body": "Block", "point": [5, 5, 10]})),
         ("contact.enable_sets", json!({"enabled": false})),
         ("component.rename", json!({"component": "Part", "name": "Part"})),
+        ("joint.drive", json!({"joint": "Hinge", "value": 90})),
+        ("joint.limits", json!({"joint": "Hinge", "min": 10, "max": 200})),
+        ("joint.edit", json!({"joint": "Hinge", "flip": false})),
+        ("timeline.edit", json!({"feature": "Slab", "set": {"extent": {"distance": "14"}}})),
+        ("parameters.comment", json!({"name": "w", "comment": "width"})),
+        ("component.set_color", json!({"component": "Base", "color": "#ff0000"})),
     ];
+    // What a first call already finds in place: it changes nothing either.
+    let held = [
+        ("joint.drive", json!({"joint": "Hinge", "value": 0})),
+        ("joint.limits", json!({"joint": "Hinge", "min": 0, "max": 270})),
+        ("joint.edit", json!({"joint": "Hinge", "flip": true})),
+        ("timeline.edit", json!({"feature": "Slab", "set": {"extent": {"distance": "10"}}})),
+        ("parameters.rename", json!({"name": "w", "new_name": "w"})),
+        ("parameters.comment", json!({"name": "w", "comment": ""})),
+        ("component.set_color", json!({"component": "Base"})),
+    ];
+    let (undo, redo, doc) = (s.undo.len(), s.redo.len(), s.doc.clone());
+    let mut steps = Vec::new();
+    for (command, params) in held {
+        run(&mut s, command, params);
+        if (s.undo.len(), s.redo.len()) != (undo, redo) || !std::sync::Arc::ptr_eq(&s.doc, &doc) {
+            steps.push(command);
+        }
+    }
+    assert!(steps.is_empty(), "these made an undo step on the first call, with nothing to change: {steps:?}");
     // Once to give each its value; the second time changes nothing.
     for (command, params) in &settings {
         run(&mut s, command, params.clone());
@@ -16776,6 +16841,26 @@ fn a_face_look_given_again_wins_over_a_later_one_on_the_same_face() {
     run(&mut green, "appearance.assign", json!({"faces": [[5, 5, 10]], "color": "#00ff00"}));
     run(&mut s, "appearance.assign", json!({"faces": [[5, 5, 10]], "color": "#00ff00"}));
     assert_eq!(shown(&s), shown(&green));
+}
+
+/// Undoing a command that gave out ids leaves the design with an older id counter, and the next
+/// edit raises it again (#28014). A setting repeated then still changes nothing: no undo step, and
+/// what was undone can still be redone.
+#[test]
+fn repeating_a_setting_after_undoing_a_box_adds_no_undo_step_and_keeps_redo() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Part"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let set = json!({"component": "Part", "color": "#ff0000"});
+    run(&mut s, "component.set_color", set.clone());
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Block"}));
+    run(&mut s, "edit.undo", json!({}));
+    let (undo, redo) = (s.undo.len(), s.redo.len());
+    assert!(redo > 0, "the box can be redone");
+    run(&mut s, "component.set_color", set);
+    assert_eq!((s.undo.len(), s.redo.len()), (undo, redo), "the repeated colour changed nothing");
+    run(&mut s, "edit.redo", json!({}));
+    assert!(s.model.state().body("Block").is_some());
 }
 
 /// `tetrahedron-pocket-0.67.1.sc`, saved by SolidCraft 0.67.1: a 20 mm block about the origin
