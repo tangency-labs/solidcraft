@@ -605,7 +605,10 @@ fn run_on_edges(
 /// Where the End at an end found the rail's end past its side edge, on the edge across which the
 /// end face runs on (`run_on`, [`run_on_edges`]), that edge is the end's as its side edge is: the
 /// End trims the rail there. It can dip below the end's cross section, so that the rail leaves
-/// its face there before that section, beside the filleted edge: that is no cliff.
+/// its face there before that section, beside the filleted edge: that is no cliff. So only for a
+/// rail that ends off its face past that edge. One that comes back onto the face has only crossed
+/// a gap in it (a rounded edge cut in two by a groove whose seam lies just below the edge): the End
+/// there keeps no rib, so a round taken to end at the gap would run on over the face beyond it.
 fn side_edge_ends(
     target: &Brep,
     fil_edge: EdgeId,
@@ -689,9 +692,8 @@ fn past_end_through_side_edge(
     rail_param: f64,
     at: &PointClassification<FilletClassObject>,
     leaving: bool,
-    run_on: &[RunOnEdge],
 ) -> Result<Option<usize>> {
-    let ends = side_edge_ends(target, fil_edge, face, at, run_on)?;
+    let ends = side_edge_ends(target, fil_edge, face, at, &[])?;
     if ends.is_empty() {
         return Ok(None);
     }
@@ -743,12 +745,9 @@ fn run_end_past(
     rail_param: f64,
     at: &PointClassification<FilletClassObject>,
     leaving: bool,
-    run_on: &[RunOnEdge],
 ) -> Result<Option<usize>> {
     let fil_edge = filleted_edge(solver, target)?;
-    match past_end_through_side_edge(
-        k, target, fil_edge, face, rail, rail_param, at, leaving, run_on,
-    )? {
+    match past_end_through_side_edge(k, target, fil_edge, face, rail, rail_param, at, leaving)? {
         Some(end) => Ok(Some(end)),
         None => beyond_end_section(solver, k, target, rail, rail_param),
     }
@@ -1281,7 +1280,6 @@ impl FilletSolver {
                                     d,
                                     at,
                                     leaving,
-                                    &run_on,
                                 )? == Some(end)
                                 {
                                     passed = true;
@@ -1346,7 +1344,6 @@ impl FilletSolver {
                         d_leave,
                         leave,
                         true,
-                        &run_on,
                     )? {
                         // A run between two stretches on the face that lies wholly past an
                         // end (it leaves and comes back past that end: through the face's
@@ -1367,7 +1364,6 @@ impl FilletSolver {
                             last.interval.max(),
                             &last.end,
                             false,
-                            &run_on,
                         )?;
                         if back == Some(end) {
                             continue;
@@ -1399,8 +1395,8 @@ impl FilletSolver {
                         // the next edge of the loop is, and is judged.
                         if back.is_some() {
                             let fil_edge = filleted_edge(solver.solver(), target)?;
-                            let left = side_edge_ends(target, fil_edge, face, leave, &run_on)?;
-                            let came = side_edge_ends(target, fil_edge, face, &last.end, &run_on)?;
+                            let left = side_edge_ends(target, fil_edge, face, leave, &[])?;
+                            let came = side_edge_ends(target, fil_edge, face, &last.end, &[])?;
                             // the side edges it crosses leaving and coming back stand at the two
                             // ends between them: the side edge joining both (a loop of the edge
                             // and one other), or the side edges of the gap between the ends (a
@@ -1456,11 +1452,10 @@ impl FilletSolver {
                             // wall to it), and with no stretch in span between the crossings
                             // the rail never came back alongside the edge to reach it.
                             let out_past = past_end_through_side_edge(
-                                k, target, fil_edge, face, &curve, d_leave, leave, true, &run_on,
+                                k, target, fil_edge, face, &curve, d_leave, leave, true,
                             )?;
                             let in_past = past_end_through_side_edge(
                                 k, target, fil_edge, face, &curve, d_back, &last.end, false,
-                                &run_on,
                             )?;
                             let past_one_end = (out_past.is_some() && came.is_empty())
                                 || (in_past.is_some() && left.is_empty());
