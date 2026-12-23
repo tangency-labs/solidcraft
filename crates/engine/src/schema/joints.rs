@@ -184,7 +184,8 @@ pub struct EditJointParams {
     #[serde(default, deserialize_with = "present")]
     pub suppressed: Option<bool>,
     /// The joint's new name, at most 128 characters once surrounding spaces are cut (the joint's
-    /// own name is taken whatever its length). Blank text changes nothing.
+    /// own name is taken whatever its length). Left out or blank, the joint keeps its name, but an
+    /// automatic one (`Rigid Joint1`) follows a changed `type`.
     #[serde(default, deserialize_with = "present")]
     pub name: Option<String>,
     /// Leave out the degrees of freedom and the fixed occurrences in the reply.
@@ -300,6 +301,9 @@ pub struct OccurrenceDof {
 pub struct EditJointResult {
     /// The edited joint, by id.
     pub joint: u64,
+    /// The joint's new name, when its automatic name followed its new type.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     pub conflicts: Vec<JointProblem>,
     pub errors: Vec<JointProblem>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

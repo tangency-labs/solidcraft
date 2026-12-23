@@ -1087,6 +1087,16 @@ pub const FACE_AREA_ACCURACY: f64 = 1e-8;
 /// 4.9 s for all of them); 1e-5 to 1e-3 were no faster (#34711).
 pub const FACE_CENTROID_ACCURACY: f64 = 1e-6;
 
+/// solidcore's answer for a face's area and centroid as [`Body::face_centroid`] gives it: `None`
+/// for a face of no area or one the kernel refuses to measure.
+fn read_centroid(found: solidcore_ops::Result<solidcore_ops::FaceCentroid>) -> Result<Option<(f64, Vec3)>> {
+    match found {
+        Ok(c) if c.area > 0.0 => Ok(Some((c.area, Vec3::new(c.centroid[0], c.centroid[1], c.centroid[2])))),
+        Ok(_) | Err(solidcore_ops::Error::Argument | solidcore_ops::Error::Refused { .. }) => Ok(None),
+        Err(e) => Err(ops_failure("face centroid", e)),
+    }
+}
+
 impl Body {
     /// Whether this body's lazily placed record has been moved: a placement's geometry was
     /// needed exactly ([`crate::ops::transform_matrix`]). Derived from the move's own state, so
@@ -4638,13 +4648,15 @@ impl Body {
         let (ops, order) = &*form;
         guard("faces", || {
             crate::watch::under_stop(|| {
-                (0..body.record.faces.len())
-                    .map(|index| {
+                body.face_centroids(&form)
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, measured)| {
                         if crate::watch::stopped() {
                             return Err(KernelError::Stopped("face measurement cancelled".into()));
                         }
                         let unmeasured = FaceInfo { index, area: 0.0, centroid: Vec3::ZERO, plane_normal: None };
-                        let (area, centroid) = match body.face_centroid(index) {
+                        let (area, centroid) = match measured.unwrap_or_else(|| body.face_centroid(index)) {
                             Ok(Some(measured)) => measured,
                             Err(error @ KernelError::Stopped(_)) => return Err(error),
                             Ok(None) | Err(_) => return Ok(unmeasured),
@@ -4987,22 +4999,48 @@ impl Body {
         if face_index >= self.record.faces.len() {
             return Ok(None);
         }
-        let found = guard("face centroid", || match body.face_centroid(order, face_index, FACE_CENTROID_ACCURACY) {
-            Ok(c) if c.area > 0.0 => Ok(Some((c.area, Vec3::new(c.centroid[0], c.centroid[1], c.centroid[2])))),
-            Ok(_) | Err(solidcore_ops::Error::Argument | solidcore_ops::Error::Refused { .. }) => Ok(None),
-            Err(e) => Err(ops_failure("face centroid", e)),
-        })?;
-        if let Some(c) = found
-            && let Ok(mut kept) = self.faces_measured.centroids.lock()
-        {
+        let found = guard("face centroid", || read_centroid(body.face_centroid(order, face_index, FACE_CENTROID_ACCURACY)))?;
+        if let Some(c) = found {
+            self.keep_centroid(face_index, c);
+        }
+        Ok(found)
+    }
+
+    /// [`Body::face_centroid`] of every face, in face order: those already kept, and the rest
+    /// measured together ([`solidcore_ops::Body::face_centroids`]: side by side on the kernel's
+    /// threads, each the same to the bit as measured alone) and kept. `None` for a face that call
+    /// gave no answer for (it was stopped, or a face's measurement panicked): ask for it alone.
+    fn face_centroids(&self, form: &OpsForm) -> Vec<Option<Result<Option<(f64, Vec3)>>>> {
+        let (body, order) = &**form;
+        let kept = self.faces_measured.centroids.lock().map(|kept| kept.clone()).unwrap_or_default();
+        let mut found: Vec<_> = (0..self.record.faces.len()).map(|i| kept.get(i).copied().flatten().map(|c| Ok(Some(c)))).collect();
+        let missing: Vec<usize> = found.iter().enumerate().filter(|(_, c)| c.is_none()).map(|(i, _)| i).collect();
+        if missing.is_empty() {
+            return found;
+        }
+        let Ok(measured) = body.face_centroids(order, &missing, FACE_CENTROID_ACCURACY) else { return found };
+        for (index, measured) in missing.into_iter().zip(measured) {
+            let measured = read_centroid(measured);
+            if let Ok(Some(c)) = measured {
+                self.keep_centroid(index, c);
+            }
+            if let Some(slot) = found.get_mut(index) {
+                *slot = Some(measured);
+            }
+        }
+        found
+    }
+
+    /// Keeps face `face_index`'s area and centroid for the next time it is asked for.
+    fn keep_centroid(&self, face_index: usize, centroid: (f64, Vec3)) {
+        if let Ok(mut kept) = self.faces_measured.centroids.lock() {
             if kept.len() <= face_index {
                 kept.resize(face_index + 1, None);
             }
             if let Some(slot) = kept.get_mut(face_index) {
-                *slot = Some(c);
+                *slot = Some(centroid);
             }
         }
-        Ok(found)
     }
 
     /// The area of face `face_index` from its exact surface and trim (#22556): solidcore's
@@ -5692,6 +5730,20 @@ impl Body {
         let form = self.exact_form("closest to points")?;
         let (body, order) = &*form;
         let found = crate::watch::under_stop(|| body.closest_to_points(order, faces, points)).map_err(|e| ops_failure("closest to points", e))?;
+        Ok(found.into_iter().map(|c| c.map(members_closest)).collect())
+    }
+
+    /// [`Body::closest_to_point`] of each pair of `pairs`, its point against its one face, in
+    /// order, in one kernel call ([`solidcore_ops::Body::closest_on_faces`]): the search
+    /// structures over the whole body are made once, not once a face. `None` and stops as in
+    /// [`Body::closest_to_points`].
+    ///
+    /// # Errors
+    /// As [`Body::closest_to_points`].
+    pub fn closest_on_faces(&self, pairs: &[(usize, [f64; 3])]) -> Result<Vec<Option<solidcraft_kernel_api::MembersClosest>>> {
+        let form = self.exact_form("closest on faces")?;
+        let (body, order) = &*form;
+        let found = crate::watch::under_stop(|| body.closest_on_faces(order, pairs)).map_err(|e| ops_failure("closest on faces", e))?;
         Ok(found.into_iter().map(|c| c.map(members_closest)).collect())
     }
 
@@ -6620,8 +6672,21 @@ thread_local! {
     pub(crate) static EDGE_POINTS_EVALUATED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Points of an edge's curve over its interval, within `chord` of it: lines by their ends, the
-/// rest at the evaluator's points (capped).
+/// An edge's curve as a spline's knots and homogeneous control points, when it is one.
+pub(crate) fn edge_spline(c: &Curve) -> Option<(&[f64], Vec<solidcraft_geom::bspline::HPoint>)> {
+    use solidcraft_geom::bspline::HPoint;
+    match c {
+        Curve::Spline { knots, points } => Some((knots, points.iter().map(|p| HPoint::weighted(v3(*p), 1.0)).collect())),
+        Curve::RationalSpline { knots, homogeneous } => {
+            Some((knots, homogeneous.iter().map(|h| HPoint { x: h[0], y: h[1], z: h[2], w: h[3] }).collect()))
+        }
+        _ => None,
+    }
+}
+
+/// Points of an edge's curve over its interval: lines by their ends, the rest at the evaluator's
+/// points (capped). A spline lies within `chord` of the polyline all along it
+/// ([`solidcraft_geom::bspline::strays`]); another curve is judged at each segment's middle.
 pub(crate) fn edge_points(e: &brep::Edge, chord: f64) -> Result<Vec<Vec3>> {
     const MAX_POINTS: usize = 4096;
     let curve = solidcore_ops::eval_curve::ExactCurve::read(e.parameters()).map_err(|err| KernelError::Invalid(err.to_string()))?;
@@ -6637,6 +6702,9 @@ pub(crate) fn edge_points(e: &brep::Edge, chord: f64) -> Result<Vec<Vec3>> {
     // Halve until every chord's midpoint is within `chord` of the curve, and no segment spans more
     // of its turn than a display facet may (#25524): `chord` follows the part's size, so a small
     // round on a large part would be left as one straight segment. Below a micron, only `chord`.
+    // A segment those accept is still halved where a spline leaves it by more than `chord`
+    // elsewhere: an S-shaped stretch crosses its own chord at the middle (#37225).
+    let spline = edge_spline(e.parameters());
     let half_turn = (DISPLAY_ANGLE * 0.5).det_cos();
     // Depth first, the left half first. `done` holds the points from `t0` up to the start of the
     // segment looked at, `ahead` the points after it, the nearest last: the segment runs from the
@@ -6653,7 +6721,8 @@ pub(crate) fn edge_points(e: &brep::Edge, chord: f64) -> Result<Vec<Vec3>> {
         // The turn between the two half chords, by the law of cosines: half the segment's own.
         let across = pa.dist(pb);
         let turns = first.min(second) > 1e-3 && (across * across - first * first - second * second) / (2.0 * first * second) < half_turn;
-        if turns || pm.dist(pa.lerp(pb, 0.5)) > chord {
+        let strays = || spline.as_ref().is_some_and(|(knots, ctrl)| solidcraft_geom::bspline::strays(knots, ctrl, [a, b], [pa, pb], chord));
+        if turns || pm.dist(pa.lerp(pb, 0.5)) > chord || strays() {
             ahead.push((m, pm));
         } else if let Some(next) = ahead.pop() {
             done.push(next);
