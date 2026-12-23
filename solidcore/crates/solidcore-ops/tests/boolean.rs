@@ -16221,6 +16221,201 @@ fn cone_united_with_tangent_rod_cut_keeps_both_solids() {
     }
 }
 
+/// #33520: a boolean with a body that has two solid regions (a 20 x 20 x 20 box with a 5 x 5 x 5
+/// box merged inside it via `boolean_merge`, volume 8000, `solid_count` 2) and a cylinder of
+/// radius 5 at (14, 14) from z = -1 to z = 21 must keep all material in the inner solid region
+/// rather than flipping it to a void cavity:
+/// - Union (both operand orders): total volume 20^3 + 2 * 25 * pi = 8157.07963268 mm^3,
+///   [7.5, 7.5, 7.5] Inside.
+/// - Difference: total volume 20^3 - 20 * 25 * pi = 6429.20367321 mm^3, [7.5, 7.5, 7.5] Inside.
+/// - Control with a genuine void cavity (5 x 5 x 5 subtracted instead of merged):
+///   Union keeps the cavity hollow, volume 7875 + 2 * 25 * pi = 8032.07963268 mm^3,
+///   [7.5, 7.5, 7.5] Outside.
+#[test]
+fn issue_33520_union_with_multi_region_body_keeps_all_material() {
+    use solidcore::boolean::api_brep::boolean_merge;
+    use solidcore::math::Point3;
+    use solidcore::primitive::api_primitives::create_box;
+
+    all_fixes();
+    let make_regions = || {
+        common::built(|k| {
+            let outer = create_box(k, Point3::new(0.0, 0.0, 0.0), 20.0, 20.0, 20.0)?;
+            let inner = create_box(k, Point3::new(5.0, 5.0, 5.0), 5.0, 5.0, 5.0)?;
+            boolean_merge(k, outer, inner)
+        })
+    };
+    let want_union = 8000.0 + 2.0 * 25.0 * PI;
+    let want_diff = 8000.0 - 20.0 * 25.0 * PI;
+    // Closed-form topology:
+    // - outer box (6 F, 12 E, 8 V) + inner box (6 F, 12 E, 8 V)
+    // - Union adds two protruding cylinder ends (+4 F, +6 E, +4 V) => [16, 30, 20]
+    // - Difference adds one through-hole cylinder wall (+1 F, +3 E, +2 V) => [13, 27, 18]
+    // Every vertex must lie on the outer box corners, the inner box corners, or the cylinder
+    // seam at z in {-1, 0, 20, 21} within 1e-9.
+    let assert_vertices_on_surfaces = |label: &str, body: &Body| {
+        let g = body.lock();
+        for (idx, &vid) in g.vertex_list().iter().enumerate() {
+            let p = g.vertex(vid).unwrap().point;
+            let (x, y, z) = (p.x, p.y, p.z);
+            let on_outer_corner = (x.abs() < 1e-9 || (x - 20.0).abs() < 1e-9)
+                && (y.abs() < 1e-9 || (y - 20.0).abs() < 1e-9)
+                && (z.abs() < 1e-9 || (z - 20.0).abs() < 1e-9);
+            let on_inner_corner = ((x - 5.0).abs() < 1e-9 || (x - 10.0).abs() < 1e-9)
+                && ((y - 5.0).abs() < 1e-9 || (y - 10.0).abs() < 1e-9)
+                && ((z - 5.0).abs() < 1e-9 || (z - 10.0).abs() < 1e-9);
+            let cyl_r2_err = ((x - 14.0) * (x - 14.0) + (y - 14.0) * (y - 14.0) - 25.0).abs();
+            let on_cyl_rim = cyl_r2_err < 1e-8
+                && [-1.0, 0.0, 20.0, 21.0]
+                    .iter()
+                    .any(|&zr| (z - zr).abs() < 1e-9);
+            assert!(
+                on_outer_corner || on_inner_corner || on_cyl_rim,
+                "{label}: vertex {idx} ({x}, {y}, {z}) off exact surfaces (cyl_r2_err={cyl_r2_err})"
+            );
+        }
+    };
+
+    for (label, first_is_regions) in [("regions_first", true), ("regions_second", false)] {
+        let regions = make_regions();
+        assert!(near(volume(&regions), 8000.0), "{label}: regions volume");
+        assert_eq!(regions.solid_count().unwrap(), 2, "{label}: solid_count");
+        let tool = solidcore_ops::make_cylinder([14.0, 14.0, -1.0], 5.0, 22.0).unwrap();
+        let r = if first_is_regions {
+            boolean(regions, tool, BooleanOp::Union).unwrap().unwrap()
+        } else {
+            boolean(tool, regions, BooleanOp::Union).unwrap().unwrap()
+        };
+        let report = r.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{label}: invalid: {}", report.text);
+        assert_eq!(r.solid_count().unwrap(), 2, "{label}: result solid_count");
+        assert_eq!(r.counts().unwrap(), [16, 30, 20], "{label}: [F, E, V]");
+        assert_vertices_on_surfaces(label, &r);
+        let got = volume(&r);
+        assert!(
+            near(got, want_union),
+            "{label}: volume {got:.6} != expected {want_union:.6} (lost {:.3} mm^3)",
+            want_union - got
+        );
+        assert_eq!(
+            r.classify_point([7.5, 7.5, 7.5]).unwrap(),
+            PointClass::Inside,
+            "{label}: inner region center should be Inside"
+        );
+    }
+
+    // Difference on the multi-region body must also keep the inner solid region.
+    let regions = make_regions();
+    let tool = solidcore_ops::make_cylinder([14.0, 14.0, -1.0], 5.0, 22.0).unwrap();
+    let diff = boolean(regions, tool, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let report = diff.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "difference invalid: {}", report.text);
+    assert_eq!(diff.solid_count().unwrap(), 2, "difference solid_count");
+    assert_eq!(diff.counts().unwrap(), [13, 27, 18], "difference [F, E, V]");
+    assert_vertices_on_surfaces("difference", &diff);
+    let got_diff = volume(&diff);
+    assert!(
+        near(got_diff, want_diff),
+        "difference: volume {got_diff:.6} != expected {want_diff:.6}"
+    );
+    assert_eq!(
+        diff.classify_point([7.5, 7.5, 7.5]).unwrap(),
+        PointClass::Inside,
+        "difference: inner region center should be Inside"
+    );
+
+    // Control: a genuine subtracted cavity stays hollow after union.
+    let outer = make_box([0.0, 0.0, 0.0], [20.0, 20.0, 20.0]).unwrap();
+    let cavity = make_box([5.0, 5.0, 5.0], [5.0, 5.0, 5.0]).unwrap();
+    let hollow = boolean(outer, cavity, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let tool = solidcore_ops::make_cylinder([14.0, 14.0, -1.0], 5.0, 22.0).unwrap();
+    let hollow_union = boolean(hollow, tool, BooleanOp::Union).unwrap().unwrap();
+    let report = hollow_union.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "hollow union invalid: {}", report.text);
+    assert_eq!(
+        hollow_union.solid_count().unwrap(),
+        1,
+        "hollow union solid_count"
+    );
+    assert_eq!(
+        hollow_union.counts().unwrap(),
+        [16, 30, 20],
+        "hollow union [F, E, V]"
+    );
+    assert_vertices_on_surfaces("hollow_union", &hollow_union);
+    let want_hollow = 7875.0 + 2.0 * 25.0 * PI;
+    let got_hollow = volume(&hollow_union);
+    assert!(
+        near(got_hollow, want_hollow),
+        "hollow union: volume {got_hollow:.6} != expected {want_hollow:.6}"
+    );
+    assert_eq!(
+        hollow_union.classify_point([7.5, 7.5, 7.5]).unwrap(),
+        PointClass::Outside,
+        "hollow union: genuine cavity center must stay Outside"
+    );
+
+    // Intersect with the multi-region body as the second operand keeps the inner solid region.
+    let regions = make_regions();
+    let cover = make_box([0.0, 0.0, 0.0], [20.0, 20.0, 20.0]).unwrap();
+    let inter = boolean(cover, regions, BooleanOp::Intersect)
+        .unwrap()
+        .unwrap();
+    let report = inter.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "intersect invalid: {}", report.text);
+    assert_eq!(inter.solid_count().unwrap(), 2, "intersect solid_count");
+    assert!(
+        near(volume(&inter), 8000.0),
+        "intersect volume {}",
+        volume(&inter)
+    );
+    assert_eq!(
+        inter.classify_point([7.5, 7.5, 7.5]).unwrap(),
+        PointClass::Inside,
+        "intersect: inner region center must stay Inside"
+    );
+
+    // #33558 review regression: joining a bar flush with a closed cavity wall on a hollow
+    // box (T1 = [5,5,3] + (5,2,6) joined with P = [1,1,1] + (8,8,11) minus T0 = [4,3,3] +
+    // (2,4,1)) must build one solid with one cavity (volume 710 mm^3), relying on the nesting
+    // reset for non-multi-region operands.
+    let p_box = make_box([1.0, 1.0, 1.0], [8.0, 8.0, 11.0]).unwrap();
+    let t0 = make_box([4.0, 3.0, 3.0], [2.0, 4.0, 1.0]).unwrap();
+    let p_hollow = boolean(p_box, t0, BooleanOp::Subtract).unwrap().unwrap();
+    let t1 = make_box([5.0, 5.0, 3.0], [5.0, 2.0, 6.0]).unwrap();
+    let joined = boolean(t1, p_hollow, BooleanOp::Union).unwrap().unwrap();
+    let report = joined.check(CheckLevel::All).unwrap();
+    assert!(
+        report.is_valid(),
+        "flush cavity join invalid: {}",
+        report.text
+    );
+    assert_eq!(
+        joined.solid_count().unwrap(),
+        1,
+        "flush cavity join solid_count"
+    );
+    let got_joined = volume(&joined);
+    assert!(
+        near(got_joined, 710.0),
+        "flush cavity join volume {got_joined:.6} != 710.0"
+    );
+    assert_eq!(
+        joined.classify_point([4.5, 4.0, 3.5]).unwrap(),
+        PointClass::Outside,
+        "flush cavity join: remaining cavity must stay Outside"
+    );
+    assert_eq!(
+        joined.classify_point([5.5, 6.0, 3.5]).unwrap(),
+        PointClass::Inside,
+        "flush cavity join: bar fill inside old cavity must be Inside"
+    );
+}
+
 /// #32800: inward Viviani cylinder cut from a sphere at scale 1000 (`R = 10_000`, `r = 5_000`,
 /// cylinder centred at `(r + g, 0, 0)` with `g = -0.00002`). Both sphere poles lie `|g|` inside
 /// the cylinder, and the intersection curve passes `|g|` from each pole on the `-x` side.
