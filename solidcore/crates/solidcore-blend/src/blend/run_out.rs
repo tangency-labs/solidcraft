@@ -429,7 +429,8 @@ pub fn plan_past_narrow_ends(
 /// own face) crossing each other. Each blend built on its own would pass through the other, and
 /// the overlap be taken off twice; the right shape is what their prisms take off together
 /// ([`plan_past_swallowed_edges`]). `each` holds the distance or radius of each edge; edges
-/// that are not straight and convex between flat faces are not judged.
+/// that are not straight and convex between flat faces are not judged, nor is a pair with a
+/// blend too large for its face away from that edge.
 ///
 /// # Errors
 /// The kernel's errors from the wedges, the topology walks and the bounding box.
@@ -460,7 +461,42 @@ pub fn cross_over_unpicked_edge(
             plans.push(p);
         }
     }
-    Ok(!crossed_pairs(k, b, edges, &wedges, &plans, tolerance)?.is_empty())
+    for (i, j, meeting) in crossed_pairs(k, b, edges, &wedges, &plans, tolerance)? {
+        let mut fits = true;
+        for x in [i, j] {
+            if let (Some(w), Some(p)) = (wedges.get(x), plans.get(x)) {
+                fits = fits && holds_beside(k, b, w, p.reach, tolerance, meeting)?;
+            }
+        }
+        if fits {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether the face of `w` that is not one of `meeting` is wide enough for its blend, which runs
+/// `reach` in from the edge. A blend too large for that face is refused as too large, crossing
+/// another or not.
+fn holds_beside(
+    k: &Kernel,
+    b: &mut Brep,
+    w: &StraightWedge,
+    reach: f64,
+    tolerance: f64,
+    meeting: [FaceId; 2],
+) -> Result<bool> {
+    let length = (w.end - w.start).length();
+    let inset = reach.min(length * 0.5);
+    for (&face, &into) in w.faces.iter().zip(&w.into) {
+        let along = [inset, length - inset];
+        if !meeting.contains(&face)
+            && !holds_contact_line(k, b, w, face, into, along, reach, tolerance)?
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// The pairs of `wedges` (planned as `plans`) whose blends cross over an edge not among `picked`
