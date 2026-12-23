@@ -30,6 +30,7 @@
 
 use super::*;
 use crate::prefs::{DIMENSION_STEP_DEG, DIMENSION_STEP_MM, DimensionInput};
+use cad_geom::det::DetMath;
 use solidcraft_engine::doc::expr::{Kind, unit_info};
 
 /// The window's area.
@@ -92,7 +93,7 @@ fn places(amount: f64) -> usize {
     let a = amount.abs();
     (0..6)
         .find(|p| {
-            let scale = 10f64.powi(*p);
+            let scale = 10f64.det_powi(*p);
             ((a * scale).round() / scale - a).abs() <= a * 1e-9
         })
         .map_or(6, |p| p as usize)
@@ -483,7 +484,7 @@ pub(super) fn show(app: &mut SolveApp, ctx: &egui::Context, e: &mut Edit, at: Po
                     None
                 } else if e.live.is_none() && lost_or_outside_press && left_click_outside {
                     if !ui.input(|i| i.pointer.primary_clicked()) {
-                        super::CONSUMED_OUTSIDE_PRESS.set(true);
+                        super::CONSUMED_OUTSIDE_PRESS.set(Some(ui.ctx().viewport_id()));
                     }
                     Some(true)
                 } else if left && !r.has_focus() {

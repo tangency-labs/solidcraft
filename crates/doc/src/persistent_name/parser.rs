@@ -3,8 +3,16 @@
 use super::lexer::*;
 use super::*;
 
+#[cfg(test)]
+thread_local! {
+    /// How many times [`FaceName::parse`] has run on this thread.
+    pub(crate) static FACE_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl FaceName {
     pub fn parse(s: &str) -> Result<FaceName, NameError> {
+        #[cfg(test)]
+        FACE_PARSES.with(|c| c.set(c.get() + 1));
         Self::parse_at(s, 0)
     }
 

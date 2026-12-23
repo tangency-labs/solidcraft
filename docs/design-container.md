@@ -91,9 +91,23 @@ its manifest is at most 64 KiB. Body names/colours and contiguous binary mesh sl
 use the same lossless encoding as imported meshes. Extra cache size is optional;
 it is omitted if it would put the container near the file-size cap.
 
+A part placed more than once keeps one mesh. When a body's display mesh is an earlier
+body's moved by the placement between their two frames, vertices and shading normals
+alike (the further occurrences of a component, such as a patterned screw), its slice
+is not a mesh but a placed copy:
+`SCCOPY01`, the index of the earlier manifest entry (u64) and the placement's sixteen
+numbers, row by row (f64, a point is a row vector on the left), 144 bytes, little-endian.
+The entry it names is an earlier one stored in full, never another copy. A reader gives
+back every body's whole mesh. The bounds above count each copy as the mesh it shows, for
+writers and readers alike, so a copy never lets a cache hold, or a small file unfold into,
+more than a cache of whole meshes may; a damaged copy is a cache miss like any other.
+Bodies whose meshes differ are each stored in full, and so is a copy of a mesh smaller
+than those 144 bytes, so the stored payload never passes the bytes it unfolds to.
+
 The manifest includes SHA-256 of the exact document metadata (whose blob references
-contain content hashes), the preview payload, `solidcraft-preview/1` and the application
-package version. A version mismatch invalidates the display cache. Development builds
+contain content hashes), the preview payload, `solidcraft-preview/2` and the application
+package version. A version mismatch invalidates the display cache. The file browser extensions
+also show a `solidcraft-preview/1` cache, the tag before placed copies. Development builds
 with the same package version may briefly show an older picture before the authoritative
 rebuild replaces it; previews never supply model state. Earlier draft containers using
 `solvecraft-container/1` remain readable, with their obsolete previews treated as misses.
@@ -409,6 +423,10 @@ the container format, the PNG header and size and every mesh blob, but not the c
 build: a stale picture or mesh there only shows an older look. Core Graphics scales the PNG, and
 Metal draws the meshes only when the view changes; nothing evaluates or tessellates the model.
 A design with neither cache keeps the generic icon and card.
+
+`solidcraft-cli thumbnail part.sc --out part.png` writes this picture to a file through the same
+`crates/design-preview` reader, with the same checks. An older design may hold the 240 x 150 picture
+of `solidcraft-thumbnail/1`; the command writes it as it is, and its reply gives the picture's real size.
 
 Desktop thumbnail reads seek within the file. The browser VFS supplies a bounded
 in-memory buffer instead; it avoids geometry reconstruction but does not provide

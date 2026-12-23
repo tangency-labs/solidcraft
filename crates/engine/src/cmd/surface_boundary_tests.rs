@@ -2,6 +2,7 @@
 //! (#763): analytic areas and shapes, G1 and G2 measured across the edge a surface shares with a
 //! body (`inspect.continuity`), and refusals of hostile networks that never panic.
 
+use cad_geom::det::DetMath;
 use serde_json::Value;
 use solidcraft_derive::json;
 
@@ -115,7 +116,7 @@ fn a_network_of_3d_lines_is_a_hyperbolic_paraboloid() {
     let b = line3d(&mut s, [10.0, 0.0, 0.0], [10.0, 10.0, 10.0]);
     let r = run(&mut s, "surface.boundary", json!({"u": [a, c], "v": [d, b]}));
     let body = first(&r["created_bodies"]);
-    let want = simpson2(|x, y| (1.0 + (x / 10.0).powi(2) + (y / 10.0).powi(2)).sqrt(), 10.0, 200);
+    let want = simpson2(|x, y| (1.0 + (x / 10.0).det_powi(2) + (y / 10.0).det_powi(2)).sqrt(), 10.0, 200);
     let (face, total) = areas(&mut s, &body);
     // The face's own area comes from the coarse reference mesh (a chord of a fiftieth of a per
     // cent of the body); the measuring mesh is refined onto the surface.
@@ -142,6 +143,35 @@ fn a_network_takes_curves_from_several_sketches() {
     let (face, _) = areas(&mut s, &first(&r["created_bodies"]));
     let want = 10.0 * 125f64.sqrt();
     assert!((face - want).abs() < 1e-6 * want, "{face} vs {want}");
+}
+
+/// A wall extruded up from a line along x to a parameter's height, and a boundary surface from
+/// its top edge to a line at (y, z) = (3, 12) (#33103). The surface kept only the point picked on
+/// the edge, so a wall of another height left it on no edge ("no edge at [5, 0, 5]"). It keeps the
+/// edge's name now: the surface is the flat strip from the edge where it is, 10 x √(9 + (12 − H)²).
+#[test]
+fn a_boundary_through_a_picked_edge_follows_it_through_a_parameter_change() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "H", "expression": "5 mm"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Foot"}));
+    let foot = line(&mut s, [0.0, 0.0], [10.0, 0.0]);
+    run(&mut s, "sketch.finish", json!({}));
+    let wall = first(&run(&mut s, "surface.extrude", json!({"sketch": "Foot", "curves": [foot], "distance": "H"}))["created_bodies"]);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Top"}));
+    run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+    let top = line3d(&mut s, [0.0, 3.0, 12.0], [10.0, 3.0, 12.0]);
+    run(&mut s, "sketch.finish", json!({}));
+    let r = run(&mut s, "surface.boundary", json!({"u": [{"body": wall, "edges": [[5.0, 0.0, 5.0]]}, {"sketch": "Top", "curves": [top]}]}));
+    let strip = first(&r["created_bodies"]);
+    let want = |h: f64| 10.0 * (9.0 + (12.0 - h) * (12.0 - h)).sqrt();
+    let (face, _) = areas(&mut s, &strip);
+    assert!((face - want(5.0)).abs() < 1e-6 * want(5.0), "{face} vs {}", want(5.0));
+    for h in [8.0, 2.0, 5.0] {
+        let r = run(&mut s, "parameters.change", json!({"name": "H", "expression": format!("{h} mm")}));
+        assert_eq!(r["errors"], json!([]), "H = {h}: {r}");
+        let (face, _) = areas(&mut s, &strip);
+        assert!((face - want(h)).abs() < 1e-6 * want(h), "H = {h}: {face} vs {}", want(h));
+    }
 }
 
 /// A quarter cylinder sheet (R = 10, axis along x, its straight top edge at y = 10, z = 0 open)
@@ -304,7 +334,7 @@ fn hostile_networks_are_refused() {
     let bodies = s.world_state().unwrap().bodies.len();
     let edge = |g: &str| json!({"body": sheet, "edges": [[5.0, 10.0, 0.0]], "continuity": g});
     let strong = |strength: Value| json!({"body": sheet, "edges": [[5.0, 10.0, 0.0]], "continuity": "g1", "strength": strength});
-    let many: Vec<Value> = (0..33).map(|_| json!(a)).collect();
+    let many: Vec<Value> = (0..=crate::schema::surface_boundary::MAX_NETWORK_CURVES).map(|_| json!(a)).collect();
     let cases: Vec<(Value, &str)> = vec![
         (json!({"u": "l1"}), "list"),
         (json!({"u": [42, a]}), "curve id"),
@@ -416,7 +446,7 @@ fn a_boundary_surface_and_a_loft_surface_on_one_curve_stitch() {
     // The issue's back arc: centre (1.5255, 0.9839), through both ends and its point farthest out.
     let (centre, start, end): ([f64; 2], [f64; 2], [f64; 2]) =
         ([1.5254923566139873, 0.9839315653407356], [0.0, -8.888970788629825], [0.0, 10.856833919298804]);
-    let r = (centre[0] - start[0]).hypot(centre[1] - start[1]);
+    let r = (centre[0] - start[0]).det_hypot(centre[1] - start[1]);
     arc("Back", -9.0, start, end, [centre[0] - r, centre[1]]);
     // The two rails in the XZ plane (a sketch point (u, v) is the model point (u, 0, -v)).
     run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Rails"}));
@@ -536,9 +566,9 @@ fn two_curves_meeting_at_a_corner_bound_their_distance_from_the_surface() {
     let q = std::f64::consts::FRAC_PI_2;
     for r in [15.0, 7.3] {
         for t0 in [0.1f64, 0.37, 1.0, 5.5] {
-            let at = |t: f64| [r * t.cos(), r * t.sin()];
-            let corner = [r * t0.cos(), r * t0.sin(), 0.0];
-            let far = [2.0 * r * (t0 - 0.4).cos(), 2.0 * r * (t0 - 0.4).sin(), 3.3 * r];
+            let at = |t: f64| [r * t.det_cos(), r * t.det_sin()];
+            let corner = [r * t0.det_cos(), r * t0.det_sin(), 0.0];
+            let far = [2.0 * r * (t0 - 0.4).det_cos(), 2.0 * r * (t0 - 0.4).det_sin(), 3.3 * r];
             for (start, end) in [(at(t0), at(t0 + q)), (at(t0 + q), at(t0))] {
                 for (a, b) in [(corner, far), (far, corner)] {
                     let mut s = Session::default();
@@ -619,6 +649,7 @@ fn a_bow_that_turns_tightly_into_the_keel_lofts() {
     assert_eq!(faces["faces"].as_array().map(Vec::len), Some(1), "{faces}");
 }
 
+#[cfg(feature = "solidcore")]
 /// #26358: a network through drawn 3D splines states how far its sides are from the splines. Each
 /// side was proved against the straight lines between the spline's display points (24 a span,
 /// one kernel proof each, which made the command take tens of seconds), so its edges carried
@@ -638,7 +669,7 @@ fn a_network_of_drawn_3d_splines_states_its_distance_from_the_splines() {
     let mut s = Session::default();
     run(&mut s, "sketch.create3d", json!({"name": "Net"}));
     let (xs, ys) = ([0.0, 20.0, 40.0, 60.0, 80.0, 100.0], [0.0, 20.0, 40.0]);
-    let at = |x: f64, y: f64| [x, y, 12.0 * (PI * x / 100.0).sin()];
+    let at = |x: f64, y: f64| [x, y, 12.0 * (PI * x / 100.0).det_sin()];
     let mut spline = |points: Vec<[f64; 3]>| first(&run(&mut s, "sketch.spline3d", json!({"points": points}))["curves"]);
     let across: Vec<String> = ys.iter().map(|&y| spline(xs.iter().map(|&x| at(x, y)).collect())).collect();
     let along: Vec<String> = xs.iter().map(|&x| spline(ys.iter().map(|&y| at(x, y)).collect())).collect();
@@ -649,12 +680,26 @@ fn a_network_of_drawn_3d_splines_states_its_distance_from_the_splines() {
     let (face, total) = areas(&mut s, &body);
     let n = 2000;
     let arch: f64 =
-        (0..n).map(|k| (1.0 + (0.12 * PI * (PI * (f64::from(k) + 0.5) / f64::from(n)).cos()).powi(2)).sqrt() * 100.0 / f64::from(n)).sum();
+        (0..n).map(|k| (1.0 + (0.12 * PI * (PI * (f64::from(k) + 0.5) / f64::from(n)).det_cos()).det_powi(2)).sqrt() * 100.0 / f64::from(n)).sum();
     let want = 40.0 * arch;
     assert!((face - want).abs() < 1e-2 * want && (total - want).abs() < 5e-3 * want, "{face} / {total} vs {want}");
     let st = s.world_state().unwrap();
     let tolerances: Vec<f64> = st.body(&body).map(|b| b.body.record().edges.iter().map(|e| e.tolerance).collect()).unwrap_or_default();
     assert_eq!(tolerances.len(), 4, "four sides: {tolerances:?}");
-    let sag = (20.0_f64 / 24.0).powi(2) * 12.0 * (PI / 100.0).powi(2) / 8.0;
+    let sag = (20.0_f64 / 24.0).det_powi(2) * 12.0 * (PI / 100.0).det_powi(2) / 8.0;
     assert!(tolerances.iter().all(|t| *t < sag), "a side's tolerance is under one sag ({sag}): {tolerances:?}");
+}
+
+/// #34253 (#32443): two sections crossed by a short S-shaped guide spline whose fit points at
+/// the crossings are linked to the sections. The fit of the network's spline space fails inside
+/// the kernel, and that failure was reported only as "solidcore failed (status 1001)": no curve,
+/// no cause. The refusal keeps what failed and why.
+#[test]
+fn a_failed_spline_fit_keeps_its_cause() {
+    let script: Value = serde_json::from_str(include_str!("../../../../tests/fixtures/boundary-s-guide/script.json")).unwrap();
+    let mut s = Session::default();
+    s.run_script(&script).unwrap();
+    let errors: Vec<String> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+    assert!(!errors.is_empty(), "the fixture is refused");
+    assert!(errors.iter().all(|e| e.starts_with("boundary surface: the fit of") && !e.contains("status")), "{errors:?}");
 }

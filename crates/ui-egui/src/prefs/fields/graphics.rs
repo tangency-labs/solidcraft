@@ -8,10 +8,10 @@
 macro_rules! graphics_preferences {
     ($next:ident $(, $rest:ident)* ; $($fields:tt)*) => {
         $next! { $($rest),* ; $($fields)*
+            /// Allow simpler display meshes during navigation. The settled view keeps its selected detail.
+            adaptive_mesh_detail: bool = true, PAGE_GRAPHICS => check_tr("prefs.graphics_page.adaptive_mesh_detail");
             /// Soft contact shading in the GPU viewport; optional and applied immediately.
             ambient_occlusion: bool = false, PAGE_GRAPHICS;
-            /// Optional schematic markings on threaded cylindrical walls; off for new and older preferences.
-            cosmetic_threads: bool = false, PAGE_GRAPHICS;
             /// A preview that removes material shows the removed shape as a red see-through ghost. Off:
             /// the ghost is fully transparent and only its outline is drawn (`preview::Colors::cut_tint`).
             /// A Combine's preview always shows its ghosts.
@@ -64,6 +64,8 @@ macro_rules! graphics_preferences {
             /// colour, working out face by face which surface that is. Off: the body is drawn as itself
             /// and nothing is worked out (`preview::Colors::tint_new`).
             preview_tint_new_faces: bool = true, PAGE_GRAPHICS => check_id("prefs.preview_tint_new_faces");
+            /// Weld beads show their process's texture (W73, Q95): ripples and colour, never a shape.
+            process_textures: bool = true, PAGE_GRAPHICS => check_id_help("prefs.process_textures", "prefs.process_textures_help");
             /// Record where the time goes (SMLib's calls, kernel operations, features, commands, imports)
             /// for `diagnostics.profile` (docs/perf.md). Off by default: nothing is recorded.
             profile_operations: bool = false, PAGE_GRAPHICS => check_tr("prefs.profile_operations");
@@ -102,12 +104,12 @@ macro_rules! graphics_preferences {
             /// Share shading and Continuity; false preserves their independent legacy behavior.
             single_surface_analysis: bool = true, PAGE_GRAPHICS => check_id("prefs.graphics_page.single_surface_analysis");
             /// Draw a wider rim under finished sketch curves to improve contrast on shaded faces.
-            sketch_halo: bool = false, PAGE_GRAPHICS => check("Halo under sketch curves");
+            sketch_halo: bool = false, PAGE_GRAPHICS => check_label_help("Halo under sketch curves", "prefs.sketch_halo_tip");
             /// Supersampling (#1288): the view drawn at this many times its pixels each way and filtered
             /// down (1, 1.5 or 2; 1 is off).
             supersampling: f32 = 1.0, PAGE_GRAPHICS;
             /// Supersample only while the view holds still (full speed while orbiting).
-            supersampling_adaptive: bool = true, PAGE_GRAPHICS => check_tr("prefs.graphics_page.supersampling_adaptive");
+            supersampling_adaptive: bool = true, PAGE_GRAPHICS => check_id_help("prefs.graphics_page.supersampling_adaptive", "prefs.graphics_page.supersampling_adaptive_tip");
             viewport_analysis_status: bool = true, PAGE_GRAPHICS;
             /// Opaque bodies are lit by a soft studio in the viewport: metal and glossy appearances (PBR)
             /// reflect it, other bodies get a satin finish. Off: shaded flat in their colour, as before.

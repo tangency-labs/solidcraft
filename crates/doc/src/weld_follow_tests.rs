@@ -2,16 +2,25 @@
 //! changed, and evaluated again; the weld saved and read back between.
 
 use serde_json::{Value, json};
+use solidcraft_geom::Vec3Geom;
 
 use super::{WeldStatus, follow_document, follow_picks, follow_weld, size_that_fits};
 use crate::weld::{WeldPick, WeldRecord, WeldSettings};
 use crate::weld_build::WeldBuildRefusal;
 use crate::weld_fusion::FusionRefusal;
-use crate::weld_motion_tests::{UP, face_at};
 use crate::weld_seam::SeamRefusal;
 use crate::weld_spot::SpotRefusal;
 use crate::weld_stake::StakeRefusal;
 use crate::{Model, ModelBody, ModelState};
+
+const UP: [f64; 3] = [0.0, 0.0, 1.0];
+
+/// The record face of `b` that is a plane square to `n` through `p`.
+fn face_at(b: &solidcraft_kernel::Body, n: [f64; 3], p: [f64; 3]) -> usize {
+    (0..b.face_count())
+        .find(|&f| b.face_square_level(f, n.into(), p.into()).unwrap().is_some_and(|l| l.level.abs() < 1e-9))
+        .unwrap_or_else(|| panic!("no face square to {n:?} through {p:?}"))
+}
 
 /// The design of `features`, evaluated.
 fn evaluated(features: Vec<Value>) -> Model {
@@ -46,12 +55,13 @@ fn tee(web: f64, plate: f64) -> Vec<Value> {
 
 /// A face pick: face `index` of `part`, picked at `p`, not named.
 fn face(part: &ModelBody, index: usize, p: [f64; 3]) -> WeldPick {
-    WeldPick { point: None, edge: None, face: Some(p), body: Some(part.name.clone()), index: Some(index), name: None, from_edges: None }
+    WeldPick { point: None, edge: None, face: Some(p), body: Some(part.name.clone()), index: Some(index), name: None, from_edges: None, source: None }
 }
 
 /// `s` saved as a weld and read back.
 fn saved(s: WeldSettings) -> WeldSettings {
-    let record = WeldRecord { id: 1, number: 1, label: None, settings: s, symbol: None, symbol_place: None };
+    let record =
+        WeldRecord { id: 1, number: 1, label: None, settings: s, symbol: None, symbol_place: None, suppressed: false, symbol_deleted: false };
     serde_json::from_value::<WeldRecord>(serde_json::to_value(&record).unwrap()).unwrap().settings
 }
 
@@ -149,6 +159,63 @@ fn a_weld_whose_face_or_part_is_gone_is_lost() {
     assert!(matches!(&f.status, WeldStatus::Lost(why) if why.contains(&part(&before, 2).name)), "{:?}", f.status);
 }
 
+/// `features` and a move feature 3 that moves the parts named `bodies` by `translate`, turned
+/// `angle`° about `axis` through the origin when an angle is given.
+fn with_move(mut features: Vec<Value>, bodies: &[&str], translate: [&str; 3], turn: Option<([f64; 3], &str)>) -> Vec<Value> {
+    let mut m = json!({"id": 3, "name": "Move", "type": "move", "bodies": bodies, "translate": translate});
+    if let Some((axis, angle)) = turn {
+        m["rotate_axis"] = json!(axis);
+        m["angle"] = json!(angle);
+    }
+    features.push(m);
+    features
+}
+
+/// T216 by names (T80): the tee moved and turned by a move feature later in the timeline. The
+/// weld picked before it is found again by its picks' names, not moved by hand: it builds where
+/// the parts are now, as many bodies of the same volume, inside the moved tee and away from
+/// where it was.
+#[test]
+fn a_fillet_follows_its_parts_moved_and_turned_by_a_feature() {
+    let before = evaluated(tee(-4.0, 60.0)).state();
+    let (named, here) = built(&fillet(&before, -4.0), &before);
+    let named = saved(named);
+    let names = [part(&before, 1).name.clone(), part(&before, 2).name.clone()];
+    let bodies = [names[0].as_str(), names[1].as_str()];
+    let moved = evaluated(with_move(tee(-4.0, 60.0), &bodies, ["10", "-20", "5"], Some(([0.0, 0.6, 0.8], "37")))).state();
+    let f = follow_weld(&named, &parts(&moved));
+    assert_eq!(f.status, WeldStatus::Built);
+    let there = f.built.map(|b| b.bodies).unwrap_or_default();
+    assert_eq!(there.len(), here.len());
+    // the moved tee's box, which holds the bead (it lies in the tee's corner)
+    let tee_box = parts(&moved).iter().map(|p| p.body.exact_bounds().unwrap()).reduce(|a, b| a.union(&b)).unwrap();
+    for (t, h) in there.iter().zip(&here) {
+        let (vt, vh) = (t.volume_at(1e-9).unwrap(), h.volume_at(1e-9).unwrap());
+        assert!((vt - vh).abs() <= 1e-6 * vh, "volume {vt} followed, {vh} before the move");
+        let (a, b) = (t.exact_bounds().unwrap(), h.exact_bounds().unwrap());
+        let room = tee_box.inflated(1e-6);
+        assert!(room.contains(a.min) && room.contains(a.max), "bead {a:?} outside the moved tee {tee_box:?}");
+        assert!((a.center() - b.center()).len() > 1.0, "bead {a:?} left where it was {b:?}");
+    }
+}
+
+/// T216: a move later in the timeline that lifts the web 10 mm off the plate drives the welded
+/// parts apart: its picks are all found by their names, but the weld is not built (no bead left
+/// in the old place, none across the gap) and says why.
+#[test]
+fn a_fillet_whose_web_is_moved_off_its_plate_is_not_built() {
+    let before = evaluated(tee(-4.0, 60.0)).state();
+    let (named, _) = built(&fillet(&before, -4.0), &before);
+    let named = saved(named);
+    let web = part(&before, 2).name.clone();
+    let apart = evaluated(with_move(tee(-4.0, 60.0), &[web.as_str()], ["0", "0", "10"], None)).state();
+    // the move keeps the web's face names: found, not lost
+    assert!(follow_picks(&named, &parts(&apart)).is_ok());
+    let f = follow_weld(&named, &parts(&apart));
+    assert!(matches!(f.status, WeldStatus::Failed(_) | WeldStatus::NoLongerFits { .. }), "{:?}", f.status);
+    assert!(f.built.is_none());
+}
+
 #[test]
 fn a_weld_whose_face_is_split_offers_the_pieces() {
     let before = evaluated(tee(-4.0, 60.0)).state();
@@ -229,6 +296,7 @@ fn an_edge_pick_follows_its_named_edge() {
         index: Some(edge_at(plate, 30.0)),
         name: None,
         from_edges: None,
+        source: None,
     };
     let s = WeldSettings { weld_type: "butt".into(), picks: [("groove".to_owned(), vec![pick])].into_iter().collect(), ..WeldSettings::default() };
     let named = follow_picks(&s, &parts(&before)).unwrap();
@@ -303,6 +371,7 @@ fn a_pick_saved_without_a_name_whose_index_names_another_edge_or_face_is_lost() 
         index: Some(right),
         name: None,
         from_edges: None,
+        source: None,
     };
     let s = WeldSettings { weld_type: "butt".into(), picks: [("groove".to_owned(), vec![edge])].into_iter().collect(), ..WeldSettings::default() };
     let f = follow_weld(&s, &parts(&st));
@@ -405,6 +474,8 @@ fn a_face_or_layer_refused_names_the_height_or_thickness_that_fits() {
     assert_eq!(size_that_fits(&WeldBuildRefusal::Groove(groove(None))), None);
     // surfacing laid as one layer: the thickness of all the layers is the weld's `t`
     assert_eq!(size_that_fits(&WeldBuildRefusal::Surfacing(SurfacingRefusal::TooThick { fits: 2.5 })), Some(("t", 2.5)));
+    // a fillet's leg or throat running off its face (FG11): that size's own key
+    assert_eq!(size_that_fits(&WeldBuildRefusal::TooLarge { key: "z", asked: 15.0, fits: 7.8 }), Some(("z", 7.8)));
 }
 
 /// A design of `features`, rolled back at `marker`, with a weld of each of `welds` (ids 1, 2, …),
@@ -413,7 +484,16 @@ fn design(features: Vec<Value>, marker: Option<usize>, welds: Vec<WeldSettings>)
     let welds = welds
         .into_iter()
         .zip(1u32..)
-        .map(|(settings, n)| WeldRecord { id: u64::from(n), number: n, label: None, settings, symbol: None, symbol_place: None })
+        .map(|(settings, n)| WeldRecord {
+            id: u64::from(n),
+            number: n,
+            label: None,
+            settings,
+            symbol: None,
+            symbol_place: None,
+            suppressed: false,
+            symbol_deleted: false,
+        })
         .collect();
     let doc = crate::Document { features: serde_json::from_value(Value::Array(features)).unwrap(), marker, welds, ..crate::Document::default() };
     let doc = crate::format::read(&doc.to_json()).unwrap();

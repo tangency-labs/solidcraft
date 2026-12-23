@@ -30,16 +30,17 @@ pub struct ChamfersParams {
     /// The four corners, 45°.
     #[serde(default)]
     pub corner: Option<LengthExpr>,
-    /// The outline's edges on the outer face.
+    /// The Bottom Chamfer: the outline's edges on the face away from the member, towards the beam
+    /// it bolts to (named `top` in older files).
     #[serde(default)]
     pub top: Option<LengthExpr>,
-    /// The outline's edges on the face against the member.
+    /// The Top Chamfer: the outline's edges on the member side, the face welded to the member.
     #[serde(default)]
     pub bottom: Option<LengthExpr>,
-    /// The holes' edges on the outer face.
+    /// The Hole Bottom Chamfer: the holes' edges on the face away from the member.
     #[serde(default)]
     pub hole_top: Option<LengthExpr>,
-    /// The holes' edges on the face against the member.
+    /// The Hole Top Chamfer: the holes' edges on the member side.
     #[serde(default)]
     pub hole_bottom: Option<LengthExpr>,
 }
@@ -88,6 +89,25 @@ pub struct FacePlateParams {
     pub slot: Option<LengthExpr>,
 }
 
+/// The Mating Surface: holes cut through the member face each end plate bolts to, at the plate's
+/// hole positions.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MatingParams {
+    /// The hole diameter; default (or null): the end plate's.
+    #[serde(default)]
+    pub hole: Option<LengthExpr>,
+    /// The slot length, centre to centre (default 0: round holes).
+    #[serde(default)]
+    pub slot: Option<LengthExpr>,
+    /// The chamfer on the face against the end plate (default 0).
+    #[serde(default)]
+    pub hole_top: Option<LengthExpr>,
+    /// The chamfer where the hole leaves the member (default 0).
+    #[serde(default)]
+    pub hole_bottom: Option<LengthExpr>,
+}
+
 /// A hole's centre on the plates, and whether its slot runs along y.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -123,6 +143,9 @@ pub struct EndPlateParams {
     /// Default: none.
     #[serde(default)]
     pub face_plate: Option<FacePlateParams>,
+    /// Default none; a redefine that leaves it out keeps the type's, unless it gives a face plate.
+    #[serde(default)]
+    pub mating: Option<MatingParams>,
     /// Default inward: the member is cut back by the plates' thickness.
     #[serde(default)]
     pub direction: Option<Direction>,
@@ -149,6 +172,10 @@ pub struct EndPlateResult {
 #[serde(deny_unknown_fields)]
 pub struct InspectParams {
     pub feature: FeatureRef,
+    /// The kind of mating face (its place in the reply's `mating`) to give scan lines and hole
+    /// clearances for; none: no kind's.
+    #[serde(default)]
+    pub mating_kind: Option<usize>,
 }
 
 /// One end of the type: its number, the end plate's body (none while the end is skipped) and
@@ -165,6 +192,12 @@ pub struct InspectEnd {
 pub struct InspectCheck {
     pub level: String,
     pub text: String,
+    /// A line of the Mating Surface's (not the plates' own).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub mating: bool,
+    /// A Mating Surface line about one kind of mating face: its place in the reply's `mating`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<usize>,
 }
 
 /// A member end face that would fit the type and no Endplate Connector has yet: its body, face
@@ -184,8 +217,85 @@ pub struct InspectResult {
     pub variant: String,
     /// The section on the end face in plate mm: the outline first, then its holes.
     pub section: Vec<Vec<[f64; 2]>>,
+    /// The faces facing the first end's plates of the nearest body in front of them (up to the
+    /// plates' larger side away, at most 2000 mm), in plate mm: each region's outline, then its
+    /// holes. The editor draws them beside the plate.
+    pub beside: Vec<Vec<[f64; 2]>>,
     pub ends: Vec<InspectEnd>,
     pub checks: Vec<InspectCheck>,
     /// The member ends that would fit and are free (at most 256): the editor lights them.
     pub fitting: Vec<InspectFit>,
+    /// The kinds of mating face, most ends first (none without a Mating Surface).
+    pub mating: Vec<InspectMating>,
+}
+
+/// One kind of mating face, in plate mm. Verdicts: flat, root_radius, corner_radius, behind, off,
+/// open or proud.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct InspectMating {
+    /// The mating body's profile and the face's role (`I-Beam 200x200x8 flange`), else `face of <body>`.
+    pub label: String,
+    /// The ends' numbers.
+    pub ends: Vec<u32>,
+    /// The first wall's thickness.
+    pub thickness: f64,
+    /// A closed section: the holes go through both walls.
+    pub tube: bool,
+    /// A tapered flange: taper washers needed.
+    pub taper: bool,
+    /// How far the plate stands off the face.
+    pub gap: f64,
+    /// The face's loops, outer first then its holes, per region.
+    pub outline: Vec<Vec<[f64; 2]>>,
+    /// The scan lines across the face, each way: only for the kind asked for (`mating_kind`).
+    pub lines: Vec<InspectScanLine>,
+    /// One per hole of the type.
+    pub holes: Vec<InspectMatingHole>,
+    /// The verdicts at a grid of points over the plate.
+    pub plate: Vec<String>,
+    /// The holes that aren't clear or shared, and what the plate runs onto.
+    pub conflicts: usize,
+}
+
+/// A scan line from `from` to `to`, and its runs.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct InspectScanLine {
+    pub from: [f64; 2],
+    pub to: [f64; 2],
+    pub runs: Vec<InspectRun>,
+}
+
+/// A run along a scan line: where it starts (0 at the line's `from`, 1 at its `to`) and its
+/// verdict up to the next run.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct InspectRun {
+    pub at: f64,
+    pub verdict: String,
+}
+
+/// A mating hole: its state (clear, shared, on_root, on_corner, behind, off, no_partner or
+/// overlap) and, when clear on the kind asked for (`mating_kind`), its clearance to the nearest
+/// area that isn't flat plate.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct InspectMatingHole {
+    pub state: String,
+    pub clearance: Option<f64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SplitParams {
+    pub feature: FeatureRef,
+    /// The numbers of the ends to move to the new type.
+    #[schemars(length(min = 1, max = 256))]
+    pub ends: Vec<u32>,
+}
+
+/// What `frame.end_plate.split` returns: the new Endplate Connector and its mark.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct SplitResult {
+    pub feature: u64,
+    pub mark: String,
+    /// The features that fail now because they used a moved plate's old name.
+    pub would_fail: Vec<String>,
 }

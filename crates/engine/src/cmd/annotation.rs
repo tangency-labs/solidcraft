@@ -33,6 +33,10 @@ use crate::schema::drawing_gdt::{ChoiceResult, DatumRefParam, PickKind, standard
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
 
+#[path = "annotation_import.rs"]
+mod import;
+pub(super) use import::add_step_pmi;
+
 const PLANE_ADD: &str = "annotation.plane.add";
 const PLANE_EDIT: &str = "annotation.plane.edit";
 const PLANE_DELETE: &str = "annotation.plane.delete";
@@ -459,6 +463,17 @@ fn references(controls: &ModelControls) -> Vec<ReferenceResult> {
     }
 }
 
+/// Where what `controls` names on `plane` stands with the model now. A frame on a size dimension
+/// is lost with what the dimension measures.
+pub(super) fn reference_status(s: &Session, plane: &AnnotationPlane, controls: &ModelControls) -> Status {
+    match s.doc.resolve_model_controls(&s.model, plane, controls).0 {
+        Status::Ok if matches!(controls, ModelControls::Dimension { constraint } if plane_now(s, plane).is_lost(constraint)) => {
+            Status::Lost("what its dimension measures is gone from the model".into(), Vec::new())
+        }
+        status => status,
+    }
+}
+
 /// Why record `id` needs attention, in sentences: its reference's status first, then the findings.
 fn attention(
     s: &Session,
@@ -468,13 +483,7 @@ fn attention(
     id: u64,
 ) -> (String, Vec<String>) {
     let mut out = Vec::new();
-    let status = match s.doc.resolve_model_controls(&s.model, plane, controls).0 {
-        // A frame on a size dimension is lost with what the dimension measures.
-        Status::Ok if matches!(controls, ModelControls::Dimension { constraint } if plane_now(s, plane).is_lost(constraint)) => {
-            Status::Lost("what its dimension measures is gone from the model".into(), Vec::new())
-        }
-        status => status,
-    };
+    let status = reference_status(s, plane, controls);
     let lost = !matches!(status, Status::Ok);
     let (word, why, _) = status_words(status);
     if lost {
@@ -680,6 +689,7 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
             let plane_status = status_words(s.doc.annotation_plane_status(&s.model, plane)).0;
             let now = plane_now(s, plane);
             let sketch = &now.sketch;
+            let scale = solidcraft_doc::display_units::unit_scale(&s.doc.units).0;
             for c in sketch.constraints.iter().filter(|c| c.kind.is_dimension()) {
                 let links = dimension_links(sketch, c);
                 let gone = now.is_lost(&c.id);
@@ -694,7 +704,7 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
                     plane: plane.id,
                     component: plane.component,
                     record: json(c)?,
-                    text: measured.map(|v| dimension_text(c, v)),
+                    text: measured.map(|v| dimension_text(c, v, scale)),
                     references: links.iter().filter_map(|l| link_reference(l)).collect(),
                     status: if gone { "lost".into() } else { plane_status.into() },
                     attention,
@@ -793,12 +803,13 @@ fn link_reference(link: &solidcraft_sketch::Link) -> Option<ReferenceResult> {
     Some(ReferenceResult { kind: kind.into(), body: body.clone(), name, path: Vec::new() }).filter(|r| !r.name.is_empty())
 }
 
-/// A plane dimension's text: its measured number (mm, or degrees for an angle; Ø for a diameter,
-/// R for a radius), then its tolerance as the view shows it.
-fn dimension_text(c: &solidcraft_sketch::Constraint, value: f64) -> String {
+/// A plane dimension's text: its measured number (in the design's length unit, `scale` per mm, as the
+/// window shows it, or degrees for an angle; Ø for a diameter, R for a radius), then its tolerance as
+/// the view shows it.
+fn dimension_text(c: &solidcraft_sketch::Constraint, value: f64, scale: f64) -> String {
     use solidcraft_sketch::ConstraintKind;
     let angle = c.kind.is_angle();
-    let deg = move |v: f64| if angle { v.to_degrees() } else { v };
+    let deg = move |v: f64| if angle { v.to_degrees() } else { v * scale };
     let number = format!("{}", (deg(value) * 1e4).round() / 1e4);
     let prefix = match c.kind {
         ConstraintKind::Diameter { .. } => "Ø",

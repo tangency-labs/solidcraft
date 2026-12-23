@@ -570,8 +570,12 @@ pub struct MultiTrimParams {
     /// none.
     #[serde(default)]
     pub gap: Option<MemberGap>,
-    /// Take the override of these members away (the corner goes back to the frame's own rules); no `kind`, `flip`
-    /// or `gap` with it.
+    /// Whether a butt at this corner copes the butting tube to the through tube's real shape. Default: the frame's
+    /// `coped`.
+    #[serde(default)]
+    pub coped: Option<bool>,
+    /// Take the override of these members away (the corner goes back to the frame's own rules); no `kind`, `flip`,
+    /// `gap` or `coped` with it.
     #[serde(default)]
     pub remove: Option<bool>,
 }
@@ -680,7 +684,8 @@ pub struct SketchSolve {
     pub solved: bool,
     /// The degrees of freedom left, a sketch's drawn 3D curves' included (#10608).
     pub dof: usize,
-    /// For a sketch with drawn 3D curves: the planar sketch's own degrees of freedom.
+    /// For a sketch with drawn 3D curves, or with infinite lines whose points slide along
+    /// them: the planar sketch's own degrees of freedom, each such point's slide counted (#28843).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub planar_dof: Option<usize>,
     /// For a sketch with drawn 3D curves: whether its 3D constraints hold.
@@ -737,7 +742,7 @@ impl JsonSchema for CornerParam {
 pub struct CornersParam(pub Vec<CornerOverride>);
 
 /// What a `corners` entry must be.
-pub const CORNER_ENTRY: &str = "`corners` entries must be {members: [2 to 1000 line or pair ids, or {line}], kind, gap?}";
+pub const CORNER_ENTRY: &str = "`corners` entries must be {members: [2 to 1000 line or pair ids, or {line}], kind, gap?, coped?}";
 
 /// A `corners` entry, either shape (`corner` for `kind`, members as bare ids), and its `flip` when it gives one (an
 /// older script's, or the dialog's: the handler saves it as an order). `None` for anything else.
@@ -777,7 +782,7 @@ impl JsonSchema for CornersParam {
     }
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
         json_schema!({
-            "description": "Corners, crossings and overlaps finished their own way: the 2 to 1000 members that meet there (lines' or pairs' ids), in order (the first runs through, or stays whole), and the corner type. An older script's `corner` reads as `kind`, and its `flip` is saved as today's order with the first two swapped.",
+            "description": "Corners, crossings and overlaps finished their own way: the 2 to 1000 members that meet there (lines' or pairs' ids), in order (the first runs through, or stays whole), and the corner type, with its own `gap` and `coped` (a butt there copes the butting tube; default: the frame's). An older script's `corner` reads as `kind`, and its `flip` is saved as today's order with the first two swapped.",
             "type": "array", "maxItems": MAX_MEMBERS,
             "items": {
                 "type": "object",
@@ -789,7 +794,8 @@ impl JsonSchema for CornersParam {
                     "kind": {"type": "string", "enum": ["auto", "none", "mitre", "butt"]},
                     "corner": {"type": "string", "enum": ["auto", "none", "mitre", "butt"]},
                     "flip": {"type": "boolean"},
-                    "gap": {"type": ["string", "number"]}
+                    "gap": {"type": ["string", "number"]},
+                    "coped": {"type": "boolean"}
                 },
                 // Its type as `kind` or an older `corner`, one of them, as the handler reads it.
                 "required": ["members"],
@@ -890,6 +896,45 @@ impl JsonSchema for MemberNames {
             "description": "Names to keep, by line id. A name is text that isn't blank, at most 128 characters once trimmed.",
             "type": "object",
             "additionalProperties": {"type": "string", "pattern": not_blank_pattern()},
+            "maxProperties": MAX_MEMBERS
+        })
+    }
+}
+
+/// The largest own turn a member takes, in degrees either way (ten whole turns).
+pub const MAX_TURN_DEGREES: f64 = 3600.0;
+
+/// `turns`: up to 1000 line or pair ids, each with its member's own turn in degrees.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MemberTurns(pub BTreeMap<String, f64>);
+
+impl<'de> Deserialize<'de> for MemberTurns {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        match Value::deserialize(d)? {
+            Value::Object(m) if m.len() <= MAX_MEMBERS => m
+                .into_iter()
+                .map(|(line, v)| match v.as_f64().filter(|t| t.is_finite() && t.abs() <= MAX_TURN_DEGREES) {
+                    Some(t) => Ok((line, t)),
+                    None => {
+                        Err(D::Error::custom(whole(format!("`turns`: the turn of `{line}` must be a number of degrees within ±{MAX_TURN_DEGREES}"))))
+                    }
+                })
+                .collect::<Result<_, _>>()
+                .map(MemberTurns),
+            _ => Err(D::Error::custom(whole(format!("`turns` must map up to {MAX_MEMBERS} line or pair ids to degrees")))),
+        }
+    }
+}
+
+impl JsonSchema for MemberTurns {
+    fn schema_name() -> Cow<'static, str> {
+        "MemberTurns".into()
+    }
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({
+            "description": "Each member's own turn about its line in degrees, by line or pair id, added to its group's angle.",
+            "type": "object",
+            "additionalProperties": {"type": "number", "minimum": -MAX_TURN_DEGREES, "maximum": MAX_TURN_DEGREES},
             "maxProperties": MAX_MEMBERS
         })
     }
@@ -1278,6 +1323,12 @@ pub struct FrameMemberKeys {
     /// `body_name`.
     #[serde(default)]
     pub names: Option<MemberNames>,
+    /// Each member's own turn about its line, in degrees, by line or pair id: turned further about the centre of the
+    /// profile's box, as Rotate Member turns it (it stays where it is), not about the anchor as `angle` turns the
+    /// group; its orientation adds to `angle`'s. Its corners, fits and later features meet it turned. Straight
+    /// members only. A whole turn is none. Default: none.
+    #[serde(default)]
+    pub turns: Option<MemberTurns>,
     /// The bodies taking part, which every feature records; each an existing body or `*`. Members
     /// are new bodies, whatever this lists.
     #[serde(default)]
@@ -1426,10 +1477,6 @@ pub struct TrimParams {
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
 }
-
-#[cfg(test)]
-#[path = "frame_tests.rs"]
-mod tests;
 
 /// Which end of the original ordered member path a cope treats: required, never chosen by
 /// proximity.

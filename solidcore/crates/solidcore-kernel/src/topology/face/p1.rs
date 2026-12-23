@@ -214,6 +214,7 @@ use crate::surface::surface::p7::drop_vectors_at;
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::brep::p2::{self as brep_p2, OldSurface};
 use crate::topology::brep::p3 as brep_p3;
+use crate::topology::brep::p4 as brep_p4;
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::edgeuse::p3 as eu3;
 use crate::topology::face::p2 as fp2;
@@ -349,7 +350,15 @@ fn normalized_evaluate_uv(
     t: f64,
 ) -> Result<Point3> {
     Ok(match b {
-        QueryTopology::Mutable(b) => eu3::normalized_evaluate(k, b, eu, t, true, false, true)?,
+        // an existing trim is read: `normalized_evaluate` writes only to make a missing one
+        QueryTopology::Mutable(b)
+            if matches!(eu3::existing_uv_trim_curve(b, eu, true), Ok(Some(_))) =>
+        {
+            eu3::normalized_evaluate_existing_uv(k, b, eu, t, false)?
+        }
+        QueryTopology::Mutable(b) => {
+            eu3::normalized_evaluate(k, b.edit()?, eu, t, true, false, true)?
+        }
         QueryTopology::Prepared(b) | QueryTopology::Requested(b, _) => {
             eu3::normalized_evaluate_existing_uv(k, b, eu, t, false)?
         }
@@ -368,9 +377,11 @@ fn fetch_uv_trim_curve(
     eu: EdgeuseId,
 ) -> Result<(std::result::Result<(), SolidError>, Option<Curve>)> {
     let fetch = match b {
-        QueryTopology::Mutable(b) => {
-            eu3::get_or_create_uv_trim_curve(k, b, eu, false, false, true)?
-        }
+        // an existing trim is read: the fetch writes only to make a missing one
+        QueryTopology::Mutable(b) => match eu3::existing_uv_trim_curve(b, eu, false) {
+            Ok(Some(fetch)) => fetch,
+            _ => eu3::get_or_create_uv_trim_curve(k, b.edit()?, eu, false, false, true)?,
+        },
         QueryTopology::Prepared(b) | QueryTopology::Requested(b, _) => {
             eu3::existing_uv_trim_curve(b, eu, false)?
                 .ok_or(SolidError::PreparationRequired { operation: OP })?
@@ -383,7 +394,7 @@ fn fetch_uv_trim_curve(
 /// `SER(pEU->GetOrCreateUVTrimCurve(rpUVCurve))`: the UV trim curve; a failing status
 /// returns, and a missing curve is the null dereference that follows upstream.
 fn get_or_create_uv_trim_curve(k: &Kernel, b: &mut Brep, eu: EdgeuseId) -> Result<Curve> {
-    uv_trim_curve_in(k, &mut QueryTopology::Mutable(b), eu)
+    uv_trim_curve_in(k, &mut QueryTopology::Mutable(b.into()), eu)
 }
 
 /// [`get_or_create_uv_trim_curve`] through `b`: read only ([`QueryTopology::Prepared`]),
@@ -822,7 +833,7 @@ pub fn create_oriented_trim_boundary(
 ) -> Result<OrientedTrimBoundary> {
     oriented_trim_boundary_in(
         k,
-        &mut QueryTopology::Mutable(b),
+        &mut QueryTopology::Mutable(b.into()),
         f,
         parameter_space,
         fill_singularities,
@@ -862,7 +873,7 @@ pub(crate) fn oriented_trim_boundary_in(
     // Create trimCurves for all Face->Edgeuses
     if !have_trimming_curves {
         match b {
-            QueryTopology::Mutable(b) => create_uv_trim_curves(k, b, f)?,
+            QueryTopology::Mutable(b) => create_uv_trim_curves(k, b.edit()?, f)?,
             QueryTopology::Prepared(_) | QueryTopology::Requested(..) => {
                 return Err(SolidError::PreparationRequired { operation: OP });
             }
@@ -1448,6 +1459,30 @@ pub fn set_surface(
     store_surface(k, b, f, this, surface, delete_current)
 }
 
+/// The face's surface replaced by `surface`, which is the face's surface at the same
+/// parameters over the face's box and only reaches further (a continuation keeping its
+/// parameters with a source bound of 0, `Surface::extended_sides_keeping_parameters`), with no
+/// notification: nothing the face's loops, edge uses and vertex uses keep about the surface
+/// (their UV trim curves, gaps and tolerances) changes, so nothing is dropped. The face's
+/// domain stays the box it had: the face covers what it covered, and a face marked
+/// rectangularly trimmed (its domain read as its bounds) stays true. Not upstream.
+///
+/// # Errors
+///
+/// [`SolidError::NotFound`] for a dangling id; [`SolidError::Unported`] from making the NURB.
+pub fn set_surface_continued(
+    k: &Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    this: ObjectRef,
+    surface: Surface,
+) -> Result<()> {
+    let domain = b.face(f)?.uv_domain;
+    store_surface(k, b, f, this, surface, true)?;
+    b.face_mut(f)?.uv_domain = domain;
+    Ok(())
+}
+
 /// [`set_surface`] notified through the caller's `env`: `SM_NO_CHANGE_GEOMETRY` carries
 /// `surface_refs` (the new and the old surface's identities, `None` for a surface
 /// without one) as its first and third data arguments; the second
@@ -2014,6 +2049,10 @@ fn shrink_geometry_notifying(
         }
     }
 
+    // Not upstream (solidcraft#32125): keep a valid support across a thin face, as
+    // in the B-rep's shrink. Its bounds can then extend beyond the rectangular trim.
+    let kept_bounds = brep_p4::keep_shrink_bounds(k, surface, &surf_domain, &mut min, &mut max)?;
+
     // set the (revised) face domain
     let mut new_domain = Extent2d::from_points(min, max);
     fp2::set_uv_domain(b, f, &new_domain)?;
@@ -2037,6 +2076,8 @@ fn shrink_geometry_notifying(
     // they did and are kept
     if !same_map {
         remove_uv_trim_curves_notifying(b, f, notify)?;
+    } else if kept_bounds {
+        notify(b, NotifyOperation::PreEdit)?;
     }
 
     // Now Trim all Curves to the face edges
@@ -3119,6 +3160,20 @@ fn complete_face_seams_edit(
             }
         }
         for &face in &faces {
+            // Closing the loop's UV gaps places vertices within this, not the old face's (#22638).
+            let mut trims_box: Option<Extent2d> = None;
+            for eu in super::p4::upward_edgeuses(b, face, false, None)? {
+                let trim = get_or_create_uv_trim_curve(k, b, eu)?;
+                let bx = Extent2d::from_extent3d(&uv_curve_box(k, &trim)?);
+                trims_box = Some(trims_box.map_or(bx, |d| d.union(&bx)));
+            }
+            if let Some(bx) = trims_box {
+                let surface_domain = surface_deref(b, face)?.natural_uv_domain_with_nurb(k)?;
+                // A trims' box that misses the surface's domain leaves the face as it was.
+                if !bx.are_disjoint(&surface_domain, 0.0) {
+                    fp2::set_uv_domain(b, face, &bx.intersect(&surface_domain)?)?;
+                }
+            }
             let domain =
                 calculate_uv_domain_from_uv_trim_curves(k, b, face, true, false, false)?.domain;
             fp2::set_uv_domain(b, face, &domain)?;
@@ -3162,9 +3217,9 @@ fn period_rounding(period: f64) -> f64 {
 /// parameter of the edge's interval (the same-parameter gap enclosed over the whole interval,
 /// [`eu3::trim_same_parameter_deviation_bound`]), which covers the reparametrisation's shift
 /// along the trim as well as the trim's new end. A cut not proved so is not made, and the
-/// translation that follows refuses the trim as before. So does a sliver narrower than
-/// `Curve::trim`'s snapping (`1e-10 (1 + |t|)` of a knot or of the trim's end), which is not
-/// cut, or is cut at the knot and then not proved.
+/// translation that follows refuses the trim as before. For B-splines the cut uses the
+/// exact NURBS trim rather than the general trimmer's knot snapping: snapping can retain
+/// precisely the sliver this repair must remove. The whole-edge proof still gates the cut.
 ///
 /// # Errors
 /// Those of the trim, its evaluation, hull, cut, reparametrisation and bound, and of the
@@ -3255,8 +3310,16 @@ fn end_trim_on_seam(k: &Kernel, b: &mut Brep, face: FaceId, eu: EdgeuseId) -> Re
         }
         let mut cut = trim.copy(k)?;
         let mut piece = Extent1d::from_min_max(lo, hi);
-        cut.trim(k, &mut piece, TrimMode::Notify)?;
-        cut.edit_parameterization(k, &whole)?;
+        if let CurveKind::BSpline(spline) = cut.kind() {
+            let net = crate::nurbs::nurbs_crv::crv_trim(spline.nurb_ref()?, lo, hi)?;
+            cut = Curve::from(BSplineCurve::from_nurb(net, 2, false));
+        } else {
+            cut.trim(k, &mut piece, TrimMode::Notify)?;
+        }
+        // The proof below covers the edge's interval, which need not have bit-identical
+        // endpoints to the imported trim's. Mapping back onto the trim's interval can
+        // leave an ulp-sized hole at the edge end and make that proof unavailable.
+        cut.edit_parameterization_exactly(k, &b.edge(e)?.interval)?;
         if on_edge_within(k, b, face, eu, &cut, tolerance)? {
             (keep_min, keep_max) = (lo, hi);
             kept = Some(cut);
@@ -3588,6 +3651,15 @@ fn split_at_seam_merges<O: LoopObject>(
     closes: (bool, bool),
 ) -> Result<SeamSplit> {
     use SurfParamType as Sp;
+    if vertex_only_closed_surface {
+        // Every loop on `f` is a vertex loop, so seam insertion replaces the entire
+        // boundary with the surface's natural outer boundary. Refresh the cached UV
+        // domain before merging so lazy seam-trim creation during `merge_intervals`
+        // and after `remove_uv_trim_curves` never clamps against a stale or shifted
+        // domain.
+        let domain = surface_deref(b, f)?.natural_uv_domain_with_nurb(k)?;
+        fp2::set_uv_domain(b, f, &domain)?;
+    }
     let mut out = SeamSplit::default();
     let mut this_new = SeamSplit::default();
     if merge_u {
@@ -4746,6 +4818,199 @@ mod seam_completion_fault_tests {
         (b, wall)
     }
 
+    #[test]
+    fn seam_endpoint_overshoot_within_edge_tolerance() {
+        use crate::eval::{Curve as RecordCurve, Surface as Record};
+        use crate::nurbs::b_spline_curve::p1::BSplineCurve;
+        use crate::nurbs::crv_basic::Curve as Net;
+        use crate::nurbs::math::{CPoint, NOW};
+        let mut k = Kernel::default();
+        let (mut b, face) = wall_of_a_cylinder(&mut k);
+        let record = Record::PlacedRevolution {
+            profile: Box::new(RecordCurve::Spline {
+                knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+                points: vec![[5.0, 0.0, 0.0], [6.0, 0.0, 1.5], [5.0, 0.0, 3.0]],
+            }),
+            origin: [0.0; 3],
+            axis: [0.0, 0.0, 1.0],
+            matrix: [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
+            forward: false,
+        };
+        let surface = crate::surface::face_surface::face_surface(
+            &k,
+            &record,
+            None,
+            [[0.0, core::f64::consts::TAU], [0.0, 1.0]],
+            &[],
+        )
+        .unwrap()
+        .surface;
+        let domain = surface.natural_uv_domain_with_nurb(&k).unwrap();
+        let range = domain.u_interval();
+        assert_eq!(range.length(), 4.0);
+        let hi = range.max();
+        let lo = hi - 0.4;
+        let eu = b
+            .edgeuses()
+            .ids()
+            .find(|&eu| eu1::face(&b, eu).unwrap() == Some(face))
+            .unwrap();
+        let e = eu1::edge(&b, eu).unwrap().unwrap();
+        let iso = surface
+            .create_iso_parametric_curve(
+                &k,
+                SurfParamType::V,
+                domain.v_interval().min(),
+                1e-7,
+                None,
+                false,
+            )
+            .unwrap();
+        let mut edge = iso.curve;
+        let mut ivl = Extent1d::from_min_max(lo, hi);
+        edge.trim(&k, &mut ivl, TrimMode::Notify).unwrap();
+        let ivl = Extent1d::from_min_max(2.0, 2.01);
+        edge.edit_parameterization(&k, &ivl).unwrap();
+        b.edge_mut(e).unwrap().curve = Some(edge);
+        b.edge_mut(e).unwrap().interval = ivl;
+        b.face_mut(face).unwrap().surface = Some(surface);
+        // A cubic straight pcurve with a short parameter interval: the geometric
+        // sliver is larger than period rounding but smaller than knot snapping.
+        let controls = (0..4)
+            .map(|i| CPoint::new(lo + (hi + 5e-9 - lo) * f64::from(i) / 3.0, 0.0, 0.0, NOW))
+            .collect();
+        let mut trim = Curve::from(BSplineCurve::from_nurb(
+            Net::new(controls, 3, vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0]).unwrap(),
+            2,
+            false,
+        ));
+        trim.edit_parameterization(&k, &ivl).unwrap();
+        eu1::set_uv_trim_curve(
+            &mut b,
+            eu,
+            eu1::UvTrimCurveArg::New(Box::new(trim)),
+            0.0,
+            true,
+            None,
+        )
+        .unwrap();
+        end_trim_on_seam(&k, &mut b, face, eu).unwrap();
+        let trim = get_or_create_uv_trim_curve(&k, &mut b, eu).unwrap();
+        assert!(
+            imported_trim_shift(&k, &b, face, &trim).unwrap().is_some(),
+            "seam edit left a trim crossing the base period"
+        );
+    }
+
+    #[test]
+    fn seam_endpoint_overshoot_with_sentinel_pcurve() {
+        use crate::eval::{Curve as RecordCurve, Surface as Record};
+        use crate::nurbs::b_spline_curve::p1::BSplineCurve;
+        use crate::nurbs::crv_basic::Curve as Net;
+        use crate::nurbs::math::{CPoint, NOW, NOZ};
+        let mut k = Kernel::default();
+        let (mut b, face) = wall_of_a_cylinder(&mut k);
+        let record = Record::PlacedRevolution {
+            profile: Box::new(RecordCurve::Spline {
+                knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+                points: vec![[5.0, 0.0, 0.0], [6.0, 0.0, 1.5], [5.0, 0.0, 3.0]],
+            }),
+            origin: [0.0; 3],
+            axis: [0.0, 0.0, 1.0],
+            matrix: [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
+            forward: false,
+        };
+        let surface = crate::surface::face_surface::face_surface(
+            &k,
+            &record,
+            None,
+            [[0.0, core::f64::consts::TAU], [0.0, 1.0]],
+            &[],
+        )
+        .unwrap()
+        .surface;
+        let domain = surface.natural_uv_domain_with_nurb(&k).unwrap();
+        let range = domain.u_interval();
+        assert_eq!(range.length(), 4.0);
+        let hi = range.max();
+        let lo = hi - 0.405;
+        let eu = b
+            .edgeuses()
+            .ids()
+            .find(|&eu| eu1::face(&b, eu).unwrap() == Some(face))
+            .unwrap();
+        let e = eu1::edge(&b, eu).unwrap().unwrap();
+        let iso = surface
+            .create_iso_parametric_curve(
+                &k,
+                SurfParamType::V,
+                domain.v_interval().min(),
+                1e-7,
+                None,
+                false,
+            )
+            .unwrap();
+        let mut edge = iso.curve;
+        let mut ivl = Extent1d::from_min_max(lo, hi);
+        edge.trim(&k, &mut ivl, TrimMode::Notify).unwrap();
+        let ivl = Extent1d::from_min_max(2.0, 2.405);
+        edge.edit_parameterization(&k, &ivl).unwrap();
+        b.edge_mut(e).unwrap().curve = Some(edge);
+        b.edge_mut(e).unwrap().interval = ivl;
+        b.face_mut(face).unwrap().surface = Some(surface);
+        // Greville abscissae reproduce an affine UV line exactly on ten cubic spans.
+        let mut knots = vec![0.0; 4];
+        knots.extend((1..10).map(|i| f64::from(i) / 10.0));
+        knots.extend([1.0; 4]);
+        let controls = (0..13)
+            .map(|i| {
+                let g = (knots[i + 1] + knots[i + 2] + knots[i + 3]) / 3.0;
+                CPoint::new(lo + (hi + 4.67e-9 - lo) * g, 0.0, NOZ, NOW)
+            })
+            .collect();
+        let mut trim = Curve::from(BSplineCurve::from_nurb(
+            Net::new(controls, 3, knots).unwrap(),
+            2,
+            false,
+        ));
+        // Imported pcurve bounds can differ from the edge by a few ulps.
+        let trim_start = f64::from_bits(2.0_f64.to_bits() + 6);
+        let trim_ivl = Extent1d::from_min_max(trim_start, ivl.max());
+        trim.edit_parameterization(&k, &trim_ivl).unwrap();
+        b.edge_mut(e).unwrap().tolerance = 5e-3;
+        eu1::set_uv_trim_curve(
+            &mut b,
+            eu,
+            eu1::UvTrimCurveArg::New(Box::new(trim)),
+            0.0,
+            true,
+            None,
+        )
+        .unwrap();
+        end_trim_on_seam(&k, &mut b, face, eu).unwrap();
+        let trim = get_or_create_uv_trim_curve(&k, &mut b, eu).unwrap();
+        assert!(
+            imported_trim_shift(&k, &b, face, &trim).unwrap().is_some(),
+            "seam edit left a trim crossing the base period"
+        );
+        // Reject the start-side sliver: the retained trim must still start at the
+        // original low u and cover the full edge parameter interval.
+        assert!((trim.evaluate_point(&k, ivl.min()).unwrap().x - lo).abs() < 1e-10);
+        assert!((trim.evaluate_point(&k, ivl.max()).unwrap().x - hi).abs() < 1e-10);
+        assert_eq!(trim.natural_interval(), ivl);
+        assert!(on_edge_within(&k, &b, face, eu, &trim, 5e-3).unwrap());
+    }
+
     /// #20575: the retained-seam attempt of the seam completion (the one made when deleting
     /// the marked seam would insert none) hands an error that is not the untranslatable-trim
     /// case to its caller, and the body is as it was. The error is injected after the attempt
@@ -4827,6 +5092,78 @@ mod seam_completion_fault_tests {
         );
         for e in b.edge_list().to_vec() {
             assert!(crate::topology::edge::is_manifold(&b, e).unwrap());
+        }
+    }
+
+    /// #28425: when all internal seams of a doubly-periodic face with a shifted imported UV
+    /// domain are replaced (leaving an oblique vertex on the V seam so V splits into two
+    /// sub-intervals), seam completion refreshes `face.uv_domain` before rebuilding trims so
+    /// every seam edge gets opposite seam sides rather than duplicating one side.
+    #[test]
+    fn complete_imported_face_seams_with_shifted_uv_domain_assigns_opposite_seam_sides() {
+        let mut k = Kernel::default();
+        let mut b = crate::primitive::api_primitives::create_torus(&mut k, Point3::ZERO, 10.0, 3.0)
+            .unwrap();
+        let face = b.face_list()[0];
+        let surface = surface_deref(&b, face).unwrap().clone();
+        let natural = surface.natural_uv_domain_with_nurb(&k).unwrap();
+        let u_period = natural.u_interval().length();
+        // Move the torus's single seam vertex to u = 0.5 (45° on the outer equator) and shift
+        // the cached face UV domain to [0.5, 4.5] x [0, 4], reproducing an imported face with
+        // an oblique meridian seam.
+        let v = b.vertex_list()[0];
+        let oblique_pt = surface
+            .evaluate_point(&k, Point2::new(natural.u_min() + 0.5, natural.v_min()))
+            .unwrap();
+        b.vertex_mut(v).unwrap().point = oblique_pt;
+        let shifted = Extent2d::from_bounds(
+            natural.u_min() + 0.5,
+            natural.v_min(),
+            natural.u_max() + 0.5,
+            natural.v_max(),
+        );
+        fp2::set_uv_domain(&mut b, face, &shifted).unwrap();
+
+        FAULTS.set(SeamFaults {
+            force_redundant: true,
+            first_inserts_nothing: false,
+            retained_cancelled: false,
+        });
+        let r = complete_imported_face_seams(&mut k, &mut b, face);
+        FAULTS.set(SeamFaults::default());
+        assert_eq!(r.unwrap(), Some(vec![face]));
+        assert!(fp2::uv_domain(&b, face).unwrap().are_equal(&natural, 1e-6));
+
+        // Every upward seam edge pair on `face` must lie on opposite sides of the seam.
+        let eus = crate::topology::face::p4::upward_edgeuses(&b, face, false, None).unwrap();
+        assert_eq!(
+            eus.len(),
+            6,
+            "expected 1 U seam + 2 V seam segments (6 uses)"
+        );
+        for e in b.edge_list().to_vec() {
+            let pair: Vec<EdgeuseId> = eus
+                .iter()
+                .copied()
+                .filter(|&eu| eu1::edge(&b, eu).unwrap() == Some(e))
+                .collect();
+            assert_eq!(
+                pair.len(),
+                2,
+                "edge {e:?} should have 2 upward uses on face"
+            );
+            let mut mid_uv = |eu: EdgeuseId| {
+                let trim = get_or_create_uv_trim_curve(&k, &mut b, eu).unwrap();
+                let ivl = trim.natural_interval();
+                trim.evaluate_point(&k, ivl.evaluate(0.5)).unwrap()
+            };
+            let p0 = mid_uv(pair[0]);
+            let p1 = mid_uv(pair[1]);
+            let sep = (p0.x - p1.x).abs().max((p0.y - p1.y).abs());
+            assert!(
+                (sep - u_period).abs() < 1e-6,
+                "seam edge {e:?} uses lie on the same side: {p0:?} vs {p1:?}"
+            );
         }
     }
 }

@@ -4,30 +4,7 @@
 
 use crate::{Body, brep_record};
 
-/// What the validity checks found for one body. `Err` holds why a check failed.
-#[derive(Clone, Debug)]
-pub struct Validity {
-    /// The record: structure, then geometry against topology within tolerances.
-    pub record: Result<(), String>,
-    /// SMLib's `check(All)` of the record.
-    pub smlib: Option<SmlibCheck>,
-}
-
-/// SMLib's verdict on a body.
-#[derive(Clone, Debug)]
-pub enum SmlibCheck {
-    Valid,
-    Invalid(String),
-    /// The record can't be built in SMLib yet (a geometry kind the conversion doesn't take): no
-    /// verdict, and no fault of the body's.
-    NotSupported(String),
-}
-
-impl Validity {
-    pub fn ok(&self) -> bool {
-        self.record.is_ok() && !matches!(self.smlib, Some(SmlibCheck::Invalid(_)))
-    }
-}
+pub use solidcraft_kernel_api::validation::{SmlibCheck, Validity};
 
 /// Runs every validity check this build has on `body`.
 pub fn validity(body: &Body) -> Validity {
@@ -54,6 +31,23 @@ pub fn largest_gap(body: &Body) -> Result<Option<f64>, String> {
     solidcore_ops::record_check::largest_gap(&record).map(|g| g.map(|g| g.gap)).map_err(|e| e.to_string())
 }
 
+/// The first edge of `body` that runs through the inside of one of its faces
+/// ([`solidcore_ops::Body::first_crossing`] on the body's record as SMLib imports it), with the
+/// record's indices.
+///
+/// # Errors
+/// The record cannot be made or imported; the test could not run.
+pub fn crossing(body: &Body) -> Result<Option<solidcraft_kernel_api::validation::Crossing>, String> {
+    // a mesh body has no B-rep faces to cross
+    if body.is_mesh() {
+        return Ok(None);
+    }
+    let record = brep_record(body).map_err(|e| e.to_string())?;
+    let (decoded, order) = solidcore_ops::Body::from_record(&record, true).map_err(|e| e.to_string())?;
+    let found = decoded.first_crossing(&order).map_err(|e| e.to_string())?;
+    Ok(found.map(|c| solidcraft_kernel_api::validation::Crossing { edge: c.edge, face: c.face, at: c.at }))
+}
+
 fn smlib_validity(body: &Body) -> Option<SmlibCheck> {
     let b = match crate::smlib_body(body) {
         Ok(b) => b,
@@ -74,4 +68,11 @@ fn smlib_validity(body: &Body) -> Option<SmlibCheck> {
 /// `None` stops it.
 pub fn smlib_dump_dir(dir: Option<&std::path::Path>) {
     solidcraft_smlib::set_dump_dir(dir);
+}
+
+/// The construction paths the blends tried since the last call, as JSON Lines
+/// (`solidcore::attempts`; empty unless the feature `solidcore-attempts` is on), and a fresh log.
+#[must_use]
+pub fn blend_attempts_jsonl() -> String {
+    solidcore_ops::attempts::take_jsonl()
 }

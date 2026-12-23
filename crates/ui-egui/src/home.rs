@@ -164,6 +164,22 @@ impl HomeState {
         self.failed.remove(path);
     }
 
+    /// Ask again whether each recent design's file is there. A host whose files arrive after the
+    /// page first draws (the web build reads its browser storage, which takes a moment after
+    /// each reload) calls this once they are in: until then the answers were "missing", and
+    /// they were kept, so a design stored in the browser stayed marked missing and got no picture.
+    pub fn recheck_recent(&mut self) {
+        for path in &self.recent {
+            self.present.remove(path);
+            self.signed.remove(path);
+            self.thumbs.remove(path);
+            self.failed.remove(path);
+            *self.generation.entry(path.clone()).or_default() += 1;
+            #[cfg(not(target_arch = "wasm32"))]
+            self.present_asked.remove(path);
+        }
+    }
+
     /// Drop a design from the recent list and remember that the user did so, so a host that
     /// rebuilds the list from its stored designs (the web build) does not add it back.
     pub fn forget(&mut self, path: &str) {
@@ -275,22 +291,34 @@ fn cached(key: &str) -> Option<PreviewImage> {
 const MAX_PICTURE_BYTES: usize = 512 * 1024;
 
 fn decode_thumbnail(bytes: Vec<u8>) -> Option<PreviewImage> {
+    checked_thumbnail(bytes).ok()
+}
+
+/// Decode a picture with the bounds every card uses, or say why it can't be shown.
+fn checked_thumbnail(bytes: Vec<u8>) -> Result<PreviewImage, String> {
     if bytes.len() > MAX_PICTURE_BYTES {
-        return None;
+        return Err(format!("{} KiB, over the {} KiB limit", bytes.len().div_ceil(1024), MAX_PICTURE_BYTES / 1024));
     }
-    let mut reader = image::ImageReader::with_format(std::io::Cursor::new(&bytes), image::ImageFormat::Png);
+    let png = || image::ImageReader::with_format(std::io::Cursor::new(&bytes), image::ImageFormat::Png);
+    let (width, height) = png().into_dimensions().map_err(|_| "not a readable PNG".to_string())?;
+    if [width as usize, height as usize] != THUMB {
+        return Err(format!("{width} x {height} pixels, not {} x {}", THUMB[0], THUMB[1]));
+    }
+    let mut reader = png();
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(THUMB[0] as u32);
     limits.max_image_height = Some(THUMB[1] as u32);
     limits.max_alloc = Some((THUMB[0] * THUMB[1] * 8) as u64);
     reader.limits(limits);
-    let image = reader.decode().ok()?.to_rgba8();
+    let image = reader.decode().map_err(|_| "not a readable PNG".to_string())?.to_rgba8();
     // A capture with no visible pixels is unusable: try the portable picture or rebuild it.
-    (image.width() as usize == THUMB[0] && image.height() as usize == THUMB[1] && image.as_raw().iter().skip(3).step_by(4).any(|alpha| *alpha != 0))
-        .then(|| PreviewImage {
-            picture: egui::ColorImage::from_rgba_unmultiplied(THUMB, image.as_raw()),
-            shadow: solidcraft_engine::thumbnail::shadow(&bytes).map(footprint),
-        })
+    if !image.as_raw().iter().skip(3).step_by(4).any(|alpha| *alpha != 0) {
+        return Err("every pixel is transparent".into());
+    }
+    Ok(PreviewImage {
+        picture: egui::ColorImage::from_rgba_unmultiplied(THUMB, image.as_raw()),
+        shadow: solidcraft_engine::thumbnail::shadow(&bytes).map(footprint),
+    })
 }
 
 /// Imported STEP/mesh files open as unsaved designs, with no session path. Cache their
@@ -428,9 +456,15 @@ fn picture(key: &str) -> Option<PreviewImage> {
     solidcraft_engine::io::read_design_thumbnail_file(key).and_then(decode_thumbnail)
 }
 
-/// A sample's shipped picture. Its model is built only when the sample is selected.
+/// A sample's shipped picture. Its model is built only when the sample is selected. A picture
+/// the card can't use is logged with the reason: the card shows its placeholder instead.
 fn sample_picture(i: usize) -> Option<PreviewImage> {
-    decode_thumbnail(SAMPLE_PICTURES.get(i)?.to_vec())
+    checked_thumbnail(SAMPLE_PICTURES.get(i)?.to_vec())
+        .map_err(|why| {
+            let name = solidcraft_engine::sample::samples().get(i).map_or("?", |s| s.name);
+            log::warn!("Start page: the picture of sample {i} ({name}) is not shown: {why}. See assets/samples/README.md.");
+        })
+        .ok()
 }
 
 /// Build what a key stands for (on the web, which has no threads; elsewhere [`make_watched`]).
@@ -470,6 +504,9 @@ fn make_unless(key: &str, stopped: &dyn Fn() -> bool) -> Made {
             s.mark_saved();
             ok
         }),
+        // A recent STEP file that may need more memory than the machine can spare is not imported
+        // for its picture: Home's card shows its placeholder, and opening it stays the person's choice (#28021).
+        None if too_big_for_a_picture(key) => false,
         None => s.execute("doc.open", &serde_json::json!({ "path": key })).is_ok(),
     };
     if !built || stopped() {
@@ -484,6 +521,12 @@ fn make_unless(key: &str, stopped: &dyn Fn() -> bool) -> Made {
         None => remember_file(&s, key),
     };
     (key.to_string(), img, sample.map(|_| s))
+}
+
+/// A file Home must not import just to draw its card: a STEP file the machine may not have the
+/// memory to read ([`solidcraft_engine::io::limits::memory_short`]). The same file still opens when asked for.
+fn too_big_for_a_picture(key: &str) -> bool {
+    solidcraft_engine::io::vfs::len(key).ok().and_then(|size| solidcraft_engine::io::limits::memory_short(key, size)).is_some()
 }
 
 /// Send every readable picture before starting any cold model work. A portable picture in a
@@ -1094,8 +1137,12 @@ fn texture(textures: Option<&PreviewTextures>) -> Option<crate::ui_kit::PreviewA
 /// Abbreviate only an actual home-directory ancestor; the source path is kept for actions.
 pub(crate) fn friendly_path(path: &str) -> String {
     let shown = crate::display_user_path(path);
-    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
-    abbreviated_path(shown, home.as_deref().map(std::path::Path::new))
+    abbreviated_path(shown, home_folder().as_deref())
+}
+
+/// The user's home folder, as the environment names it.
+pub(crate) fn home_folder() -> Option<std::path::PathBuf> {
+    std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(std::path::PathBuf::from)
 }
 
 fn abbreviated_path(path: &str, home: Option<&std::path::Path>) -> String {
@@ -1108,7 +1155,9 @@ fn abbreviated_path(path: &str, home: Option<&std::path::Path>) -> String {
 
 /// Kind column for a recent file: Design for `.sc`/legacy, else STEP, STL, … (#9081).
 fn recent_kind(app: &SolveApp, path: &str) -> String {
-    let ext = std::path::Path::new(path).extension().and_then(|e| e.to_str()).unwrap_or("");
+    // A Creo version number (`plate.prt.3`) is not the extension.
+    let ext = solidcraft_engine::io::cad_extension(path).unwrap_or_default();
+    let ext = ext.as_str();
     // The Linked design file types say which they are; each is a design all the same.
     if ext.eq_ignore_ascii_case(solidcraft_engine::io::PART_EXT) {
         return tr!(app, "home.kind_part").to_string();
@@ -1122,20 +1171,12 @@ fn recent_kind(app: &SolveApp, path: &str) -> String {
     if solidcraft_engine::io::is_design_ext(ext) || ext.eq_ignore_ascii_case("json") {
         return tr!(app, "home.design_workspace").to_string();
     }
-    let label = match ext.to_ascii_lowercase().as_str() {
-        "step" | "stp" => "STEP",
-        "igs" | "iges" => "IGES",
-        "stl" => "STL",
-        "3mf" => "3MF",
-        "obj" => "OBJ",
-        "glb" | "gltf" => "glTF",
-        "fcstd" => "FreeCAD",
-        "3dm" => "Rhino",
-        "usd" | "usda" | "usdc" | "usdz" => "OpenUSD",
-        other if !other.is_empty() => return other.to_ascii_uppercase(),
-        _ => return tr!(app, "home.design_workspace").to_string(),
-    };
-    label.to_string()
+    // A CAD or mesh format by its name; any other file by its extension.
+    match solidcraft_engine::io::formats::import_for_path(path) {
+        Some(format) if solidcraft_engine::io::is_step_path(path) || solidcraft_engine::io::is_mesh_path(path) => format.label.to_string(),
+        _ if !ext.is_empty() => ext.to_ascii_uppercase(),
+        _ => tr!(app, "home.design_workspace").to_string(),
+    }
 }
 
 fn recent_time(app: &SolveApp, path: &str) -> String {
@@ -1191,6 +1232,7 @@ fn recovery_body(app: &SolveApp) -> start_page::Reviews<'_, FileAction> {
 fn export_tiles(app: &SolveApp) -> start_page::Tiles<'_, FileAction> {
     let formats = [
         ("step", "STEP", Some("home.export_step_hint"), FileAction::Export("step")),
+        ("igs", "IGES", None, FileAction::Export("igs")),
         ("mesh", "Mesh", Some("home.export_mesh_hint"), FileAction::Mesh),
         ("view_dxf", "DXF", None, FileAction::ViewDxf),
         ("obj", "OBJ", None, FileAction::Export("obj")),
@@ -1335,7 +1377,7 @@ mod tests {
     /// the design's own. Past [`PICTURE_MAX_BODIES`] no picture is made.
     #[test]
     fn a_designs_picture_is_left_out_past_a_count_of_its_placed_bodies() {
-        let mut s = Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("solid.box", &serde_json::json!({"length": 5, "width": 5, "height": 5, "body_name": "Own"})).unwrap();
         let c = s.execute("component.create", &serde_json::json!({"name": "Part", "grounded": false})).unwrap();
         for k in 0..10 {
@@ -1426,6 +1468,8 @@ mod tests {
         assert_eq!(recent_kind(&app, "/tmp/plate.STL"), "STL");
         assert_eq!(recent_kind(&app, "/tmp/plate.3mf"), "3MF");
         assert_eq!(recent_kind(&app, "/tmp/plate.obj"), "OBJ");
+        assert_eq!(recent_kind(&app, "/tmp/plate.prt"), "Creo");
+        assert_eq!(recent_kind(&app, "/tmp/plate.prt.3"), "Creo");
     }
 
     #[test]
@@ -1464,7 +1508,10 @@ mod tests {
         for (i, sample) in samples.iter().enumerate() {
             let script = serde_json::to_vec(&(sample.script)()).unwrap();
             assert_eq!(hashes.get(i).unwrap(), &format!("{:x}", Sha256::digest(script)), "regenerate the preview for {}", sample.name);
-            assert_eq!(sample_picture(i).unwrap().picture.size, THUMB);
+            let picture = SAMPLE_PICTURES.get(i).unwrap().to_vec();
+            if let Err(why) = checked_thumbnail(picture) {
+                panic!("the picture of sample {i} ({}) can't be shown: {why}; see assets/samples/README.md", sample.name);
+            }
         }
         assert!(sample_picture(samples.len()).is_none());
     }
@@ -1492,6 +1539,33 @@ mod tests {
         assert!(h.app.status.as_ref().is_some_and(|(text, _, error)| *error && text.contains("no longer there")));
     }
 
+    /// The web build draws the start page before its browser storage has loaded, so a stored
+    /// design is first answered "missing"; once the files are in, asking again says it is there.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_recent_design_marked_missing_before_its_files_loaded_is_found_by_asking_again() {
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!("solidcraft-recheck-{}-{nonce}.solidcraft", std::process::id()));
+        let key = path.to_string_lossy().into_owned();
+        let mut h = crate::scenario::Harness::new();
+        let ctx = egui::Context::default();
+        h.app.home.recent = vec![key.clone()];
+        let recent = h.app.home.recent.clone();
+        ask_present(&mut h.app.home, &ctx, &recent);
+        h.app.home.wait_for_existence_checks();
+        assert!(!available(&h.app, &key), "the file is not there yet");
+        std::fs::write(&path, b"not a design").unwrap();
+        // Nothing asks again by itself: the answer was kept.
+        ask_present(&mut h.app.home, &ctx, &recent);
+        h.app.home.wait_for_existence_checks();
+        assert!(!available(&h.app, &key));
+        h.app.home.recheck_recent();
+        ask_present(&mut h.app.home, &ctx, &recent);
+        h.app.home.wait_for_existence_checks();
+        assert!(available(&h.app, &key), "asked again, the file is found");
+        std::fs::remove_file(path).unwrap();
+    }
+
     /// Rebuild the shipped pictures from the authoritative sample command scripts.
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
@@ -1507,7 +1581,7 @@ mod tests {
         for (i, sample) in solidcraft_engine::sample::samples().into_iter().enumerate() {
             let began = std::time::Instant::now();
             let script = (sample.script)();
-            let mut session = Session::default();
+            let mut session = solidcraft_engine_app::session();
             session.run_script(&script).unwrap();
             let png = solidcraft_engine::thumbnail::encode(&render(&session).unwrap()).unwrap();
             std::fs::write(dir.join(format!("{i}.png")), &png).unwrap();
@@ -1532,7 +1606,7 @@ mod tests {
         let bytes = b"{\"thumbnail_test\":true}";
         std::fs::write(&path, bytes).unwrap();
         let key = path.to_string_lossy().to_string();
-        let mut s = Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("solid.box", &serde_json::json!({"length":10,"width":10,"height":10})).unwrap();
         s.path = Some(key.clone());
         let image = remember_file(&s, &key).unwrap();
@@ -1553,7 +1627,7 @@ mod tests {
         if !crate::gpu::test_picture_renderer() {
             return;
         }
-        let mut session = Session::default();
+        let mut session = solidcraft_engine_app::session();
         session.execute("solid.box", &serde_json::json!({"length":10,"width":20,"height":30})).unwrap();
         for body in &session.world_state().unwrap().bodies {
             body.mesh();
@@ -1561,7 +1635,7 @@ mod tests {
         let bytes = session.design_container(solidcraft_engine::io::DesignCompression::Fast, false, true).unwrap();
         let png = solidcraft_engine::io::read_design_thumbnail(&bytes).unwrap();
         let image = decode_thumbnail(png).unwrap();
-        assert_eq!(image.picture.size, THUMB);
+        assert_eq!(image.picture.resolution(), THUMB);
         let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
         let path = std::env::temp_dir().join(format!("solidcraft-portable-thumb-{}-{nonce}.solidcraft", std::process::id()));
         std::fs::write(&path, bytes).unwrap();
@@ -1573,6 +1647,17 @@ mod tests {
         assert!(!cache_path(&key).unwrap().exists(), "fallback rebuilding would create a local picture");
         std::fs::remove_file(path).unwrap();
         assert!(decode_thumbnail(vec![0; 600_000]).is_none());
+        // A picture the card can't use says why, with the size it found.
+        let mut wide = Vec::new();
+        image::RgbaImage::from_pixel(640, 400, image::Rgba([90, 90, 90, 255]))
+            .write_to(&mut std::io::Cursor::new(&mut wide), image::ImageFormat::Png)
+            .unwrap();
+        assert_eq!(checked_thumbnail(wide).err().unwrap(), "640 x 400 pixels, not 512 x 384");
+        assert_eq!(checked_thumbnail(vec![0; 600_000]).err().unwrap(), "586 KiB, over the 512 KiB limit");
+        assert_eq!(checked_thumbnail(vec![0; 24]).err().unwrap(), "not a readable PNG");
+        let mut clear = Vec::new();
+        image::RgbaImage::new(512, 384).write_to(&mut std::io::Cursor::new(&mut clear), image::ImageFormat::Png).unwrap();
+        assert_eq!(checked_thumbnail(clear).err().unwrap(), "every pixel is transparent");
         assert!(decode_thumbnail(vec![0; 24]).is_none());
     }
 
@@ -1602,7 +1687,7 @@ mod tests {
         std::fs::create_dir_all(&own).unwrap();
         let blank = solidcraft_viewport::png(THUMB[0], THUMB[1], vec![0; THUMB[0] * THUMB[1] * 4]).unwrap();
         let visible = solidcraft_viewport::png(THUMB[0], THUMB[1], vec![128; THUMB[0] * THUMB[1] * 4]).unwrap();
-        let mut session = Session::default();
+        let mut session = solidcraft_engine_app::session();
         session.execute("solid.box", &serde_json::json!({"length":10,"width":20,"height":30})).unwrap();
         for (name, embedded) in [("visible", &visible), ("blank", &blank)] {
             let bytes = solidcraft_engine::io::write_design_container_with_thumbnail(
@@ -1621,7 +1706,7 @@ mod tests {
             std::fs::write(&cache, &blank).unwrap();
             let (_, image, _) = make(&key);
             let image = image.unwrap();
-            assert!(image.picture.pixels.iter().any(|pixel| pixel.a() != 0), "{name}: Home must show visible pixels");
+            assert!(image.picture.pixels().iter().any(|pixel| pixel.a() != 0), "{name}: Home must show visible pixels");
             assert_eq!(std::fs::read(&path).unwrap(), bytes, "recovering a picture must not change the design");
             if name == "visible" {
                 assert_eq!(image, decode_thumbnail(visible.clone()).unwrap());
@@ -1705,7 +1790,7 @@ mod tests {
     #[test]
     fn pictures_of_designs_opened_one_after_another_are_all_kept() {
         let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-        let mut session = Session::default();
+        let mut session = solidcraft_engine_app::session();
         session.execute("solid.box", &serde_json::json!({"length":10,"width":20,"height":30})).unwrap();
         let keys: Vec<String> = (0..3)
             .map(|i| {
@@ -1743,11 +1828,11 @@ mod tests {
         let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
         let path = std::env::temp_dir().join(format!("solidcraft-import-thumb-{}-{nonce}.step", std::process::id()));
         let key = path.to_string_lossy().into_owned();
-        let mut part = Session::default();
+        let mut part = solidcraft_engine_app::session();
         part.execute("solid.box", &serde_json::json!({"length":10,"width":20,"height":30})).unwrap();
         part.execute("file.export", &serde_json::json!({"path":key})).unwrap();
         let original = std::fs::read(&path).unwrap();
-        let mut opened = Session::default();
+        let mut opened = solidcraft_engine_app::session();
         opened.execute("doc.open", &serde_json::json!({"path":key})).unwrap();
         assert!(opened.path.is_none(), "an imported file is an unsaved design");
         let mut home = HomeState::default();
@@ -1769,6 +1854,26 @@ mod tests {
         std::fs::remove_file(png).unwrap();
     }
 
+    /// #28021: a recent STEP file that may need more memory than there is for it is not imported
+    /// at startup to draw its card; its card settles on the placeholder.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_recent_step_file_too_big_for_the_memory_is_not_imported_for_its_picture() {
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!("solidcraft-too-big-{}-{nonce}.step", std::process::id()));
+        let key = path.to_string_lossy().into_owned();
+        let mut part = Session::default();
+        part.execute("solid.box", &serde_json::json!({"length":10,"width":20,"height":30})).unwrap();
+        part.execute("file.export", &serde_json::json!({"path":key})).unwrap();
+        let stop = std::sync::Arc::new(solidcraft_engine::doc::progress::Progress::default());
+        // As if the machine could spare 1 MB: the file is over it.
+        let (made, _, rebuilt) = solidcraft_kernel::step_with_memory_to_spare(1, || make_watched(&key, &stop));
+        assert_eq!(made, key);
+        assert!(rebuilt.is_none());
+        assert_eq!(stop.features().1, 0, "the file was imported for its picture");
+        std::fs::remove_file(path).unwrap();
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn portable_pictures_are_sent_before_any_cold_recent_is_built() {
@@ -1778,7 +1883,7 @@ mod tests {
         let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
         let path = std::env::temp_dir().join(format!("solidcraft-fast-thumb-{}-{nonce}.solidcraft", std::process::id()));
         let key = path.to_string_lossy().into_owned();
-        let mut s = Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("solid.box", &serde_json::json!({"length":10,"width":20,"height":30})).unwrap();
         for b in &s.world_state().unwrap().bodies {
             b.mesh();
@@ -1802,7 +1907,7 @@ mod tests {
     #[test]
     fn closing_stops_the_cold_recent_pictures_instead_of_waiting_for_them() {
         let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-        let mut part = Session::default();
+        let mut part = solidcraft_engine_app::session();
         part.execute("solid.box", &serde_json::json!({"length":10,"width":20,"height":30})).unwrap();
         let keys: Vec<String> = (0..4)
             .map(|n| {
@@ -1871,7 +1976,7 @@ mod tests {
         assert!(!h.app.agent_chat.open);
 
         // Deliver a ready sample during Home's paint, after the panel services' frame tick.
-        h.app.home.samples.insert(0, Session::default());
+        h.app.home.samples.insert(0, solidcraft_engine_app::session());
         h.app.home.wanted = Some(0);
         h.frames(3);
         assert!(!h.app.home.open);
@@ -1983,13 +2088,14 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn sample_card_makes_a_picture_and_opens() {
+        solidcraft_engine_app::install();
         if !crate::gpu::test_picture_renderer() {
             return;
         }
         let (key, img, session) = make("sample:0");
         assert_eq!(key, "sample:0");
         let img = img.unwrap();
-        assert_eq!(img.picture.size, THUMB);
+        assert_eq!(img.picture.resolution(), THUMB);
         let s = session.unwrap();
         assert_eq!(s.doc.name, "Sample Plate");
         assert!(!s.is_dirty() && s.undo.is_empty());
@@ -2116,6 +2222,15 @@ mod tests {
         let glb = std::fs::read(h.dir.join(format!("{}.glb", h.app.session.doc.name))).unwrap_or_default();
         assert!(glb.starts_with(b"glTF"), "{} bytes", glb.len());
         assert_eq!(h.app.session.doc.to_json(), original, "export leaves the design unchanged");
+        // The IGES tile (#29685) writes an IGES file: column 73 of its first line is the Start
+        // section's `S`.
+        h.app.home.show(0);
+        click_file(&mut h, "home:export");
+        click_file(&mut h, "home:export:igs");
+        h.settle();
+        let iges = std::fs::read_to_string(h.dir.join(format!("{}.igs", h.app.session.doc.name))).unwrap_or_default();
+        assert_eq!(iges.lines().next().and_then(|line| line.chars().nth(72)), Some('S'), "{iges}");
+        assert_eq!(h.app.session.doc.to_json(), original, "export leaves the design unchanged");
     }
 
     /// #5296: the GLB tile writes an assembly's occurrences as named nodes; with the
@@ -2146,6 +2261,32 @@ mod tests {
         let flat = nodes(&mut h);
         assert_eq!(flat.len(), 3, "the root and the two placed bodies");
         assert!(flat.iter().all(|n| n.get("matrix").is_none() && n["name"] != "Bracket:1"), "{flat:?}");
+    }
+
+    /// #31153: the STEP tile keeps `:1`, `:2` occurrence suffixes by default; with
+    /// `step_export_instance_suffix` off it writes clean base occurrence names.
+    #[test]
+    fn the_step_tile_follows_the_instance_suffix_preference() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("component.create", serde_json::json!({"name":"Bracket"})).unwrap();
+        h.app.run("solid.box", serde_json::json!({"length":10,"width":12,"height":14})).unwrap();
+        h.app.run("component.activate", serde_json::json!({"component":"root"})).unwrap();
+        h.app.run("occurrence.copy", serde_json::json!({"component":"Bracket","translate":[0,40,0]})).unwrap();
+        let export_step = |h: &mut crate::scenario::Harness| -> String {
+            h.app.home.show(0);
+            click_file(h, "home:export");
+            click_file(h, "home:export:step");
+            h.settle();
+            std::fs::read_to_string(h.dir.join(format!("{}.step", h.app.session.doc.name))).unwrap()
+        };
+        assert!(h.app.preferences.step_export_instance_suffix, "on by default");
+        let with_suffix = export_step(&mut h);
+        assert!(with_suffix.contains("NEXT_ASSEMBLY_USAGE_OCCURRENCE('Bracket:1','Bracket:1',"), "{with_suffix}");
+        assert!(with_suffix.contains("NEXT_ASSEMBLY_USAGE_OCCURRENCE('Bracket:2','Bracket:2',"), "{with_suffix}");
+        h.app.preferences.step_export_instance_suffix = false;
+        let clean = export_step(&mut h);
+        assert_eq!(clean.matches("NEXT_ASSEMBLY_USAGE_OCCURRENCE('Bracket','Bracket',").count(), 2, "{clean}");
+        assert!(!clean.contains("Bracket:1") && !clean.contains("Bracket:2"), "{clean}");
     }
 
     #[test]

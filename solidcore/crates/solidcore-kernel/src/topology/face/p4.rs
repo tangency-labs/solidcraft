@@ -157,7 +157,7 @@ use crate::query::face::p2::{
     CurveOnClassifyBrep, CurveOnClassifyCache, CurveOnClassifyObjects, FaceBrep, FaceSurfaceCache,
     PointClassifyOptions, SnapshotObjects,
 };
-use crate::surface::surface::p5::{SS_NONE, SS_UMAX, SS_UMIN, SS_VMAX, SS_VMIN};
+use crate::surface::surface::p5::{within_a_pole, SS_NONE, SS_UMAX, SS_UMIN, SS_VMAX, SS_VMIN};
 use crate::surface::surface::p8::{FaceSolveCache, HeldSolveCache};
 use crate::surface::surface::Surface;
 use crate::surface::surface_cache::SurfaceCache;
@@ -1391,6 +1391,10 @@ pub fn find_vertex_sector(
 
     // locals for no UVTrimCurve inputs
     let mut checked_poles = false;
+    // (not upstream): preserve the natural UV domain across candidate vertexuses once
+    // fetched alongside `checked_poles`, so later singular vertexuses without UV trim
+    // curves do not evaluate `eu1_uv` against an empty domain.
+    let mut surf_domain = Extent2d::new();
     let mut closure: Option<Closure> = None;
     let mut singularities = SS_NONE;
     let mut vertex_point = Point3::new(0.0, 0.0, 0.0);
@@ -1461,9 +1465,27 @@ pub fn find_vertex_sector(
                 }
             }
 
-            // remember when Surface is singular at pEU1EndPoint->SurfaceUVPOINT
+            // remember when Surface is singular at pEU1EndPoint->SurfaceUVPOINT. Not
+            // upstream (#32208): only where the vertex is at a pole, within the larger of
+            // the zone tolerance (the one the branch below compares pole distances with)
+            // and its own tolerance (`within_a_pole`); a vertex beside the pole has its
+            // own sectors.
             let surface = face_surface(b, f)?;
             (on_singularity, sing_dir) = surface_is_singularity(k, b, f, &surface, eu1_uv)?;
+            // (a point singular in no direction failed its evaluations and stays singular)
+            if on_singularity && sing_dir != SurfParamType::Neither {
+                if !checked_poles {
+                    checked_poles = true;
+                    (singularities, pole_points) = surface_singularities(k, b, f, &surface)?;
+                    vertex_point = vertex::point(b, v)?;
+                    surf_domain = surface.natural_uv_domain_with_nurb(k)?;
+                }
+                let tol = max_of(zone_tol_3d, vertex_zone_tol_3d);
+                if !within_a_pole(vertex_point, singularities, &pole_points, tol) {
+                    on_singularity = false;
+                    sing_dir = SurfParamType::Neither;
+                }
+            }
             if on_singularity {
                 out.possible_problem = true;
                 out.problem = ClassifyProblem::VertexOnSingularity;
@@ -1477,9 +1499,6 @@ pub fn find_vertex_sector(
         } else {
             // just find bIsOnSingularity and bIsOnSeam with 3d checks
             let mut min_pole_dist_sq = BIG_DOUBLE;
-            // `sSurfDomain` is declared in this block upstream: only the pass that fetches
-            // the poles sets it.
-            let mut surf_domain = Extent2d::new();
             let surface = face_surface(b, f)?;
 
             // just once - get pole and vertex positions
@@ -1588,8 +1607,13 @@ pub fn find_vertex_sector(
                 .as_ref()
                 .ok_or_else(|| null("FindVertexSector: closure state"))?;
 
-            // when the face has seams - it's possible to look at the wrong vertexuse
-            if c.closed_u || c.closed_v {
+            // When the face has seams, it is possible to look at a vertexuse on another part
+            // of the seam; skip vertexuses whose edgeuse tangent-binormal plane does not
+            // contain the 3D curve tangent. At a surface singularity such as a cone apex
+            // (`on_singularity`), there is no single tangent plane across azimuths — each
+            // generatrix has its own surface normal — so let `sector_classify_curve_on`
+            // classify the sector via its singularity projection instead.
+            if (c.closed_u || c.closed_v) && !on_singularity {
                 // get associated edgeuse/face plane orientation in the tangent and binormal vectors
                 let bn = eu3::evaluate_binormal(
                     k,
@@ -1819,6 +1843,9 @@ where
         object: O,
     ) -> Option<crate::intersect::curve_class::p6::MergeContextWithIdentity<'_, O>> {
         self.inner.merge_context_with_curve_identity(object)
+    }
+    fn growth_is_bounded(&self) -> bool {
+        self.inner.growth_is_bounded()
     }
 }
 
@@ -3125,6 +3152,11 @@ impl<'b, O: LoopObject> BrepSeamObjects<'b, O, &'b mut Brep> {
 /// attribute store or context callbacks), with a split edge's new curve named the
 /// same way.
 impl<O: LoopObject> MergeIntervalBrep<O> for BrepSeamObjects<'_, O, &mut Brep> {
+    fn growth_is_bounded(&self) -> bool {
+        // the seam merge copies the seam the body already carries; on imported data the gap
+        // is the data's own error, and growth is upstream's (§8, imported data)
+        false
+    }
     fn merge_context(&mut self, o: O) -> Option<MergeContext<'_, O>> {
         let target = self.entity(o)?;
         if !matches!(
@@ -3445,6 +3477,128 @@ mod tests {
         .unwrap();
 
         assert_eq!(result.vertexuse, Some(vertexuse));
+    }
+
+    #[test]
+    fn find_vertex_sector_handles_second_generatrix_at_cone_apex_without_uv_curve() -> Result<()> {
+        let mut k = Kernel::default();
+        let mut cone =
+            crate::primitive::api_primitives::create_cone(&mut k, Point3::ZERO, 5.0, 0.0, 25.0)?;
+        cone.set_editing_enabled(true);
+        let cone_face = cone
+            .faces()
+            .ids()
+            .find(|&f| {
+                cone.face(f)
+                    .ok()
+                    .and_then(|fc| fc.surface.as_ref())
+                    .is_some_and(|s| {
+                        matches!(s.kind(), crate::surface::surface::SurfaceKind::Cone(_))
+                    })
+            })
+            .expect("conical face");
+        let apex = cone
+            .vertices()
+            .ids()
+            .find(|&v| {
+                cone.vertex(v)
+                    .is_ok_and(|vt| (vt.point.z - 25.0).abs() < 1e-6)
+            })
+            .expect("cone apex vertex");
+        let p_apex = cone.vertex(apex)?.point;
+        let p_neg = Point3::new(0.0, -3.0, 10.0);
+        let p_pos = Point3::new(0.0, 3.0, 10.0);
+
+        let mut state = crate::topology::brep::p2::ArenaNotifyState::new(&cone);
+        let v_neg = {
+            let mut env = state.env(None);
+            crate::topology::brep::p9::make_vertex_loop(
+                &mut cone,
+                cone_face,
+                p_neg,
+                OrientType::Same,
+                &mut env,
+            )?
+            .1
+        };
+        let v_pos = {
+            let mut env = state.env(None);
+            crate::topology::brep::p9::make_vertex_loop(
+                &mut cone,
+                cone_face,
+                p_pos,
+                OrientType::Same,
+                &mut env,
+            )?
+            .1
+        };
+
+        let l1 = Curve::from(crate::curve::line::Line::create_line_segment(
+            3, p_apex, p_neg, None,
+        )?);
+        let l2 = Curve::from(crate::curve::line::Line::create_line_segment(
+            3, p_apex, p_pos, None,
+        )?);
+        let mut eo1 = crate::topology::brep::p5::EdgeInFace::default();
+        crate::topology::brep::p5::make_edge_in_face(
+            &mut k,
+            &mut cone,
+            true,
+            Some(cone_face),
+            Some(apex),
+            Some(v_neg),
+            l1.clone(),
+            None,
+            l1.natural_interval(),
+            OrientType::Same,
+            1e-5,
+            &mut eo1,
+            None,
+        )?;
+        assert!(eo1.edge.is_some(), "first slit from cone apex must imprint");
+
+        let sector = find_vertex_sector(
+            &k,
+            &mut cone,
+            cone_face,
+            FindVertexSectorArgs {
+                vertex: apex,
+                curve: &l2,
+                uv_curve: None,
+                param_at_vertex: l2.natural_interval().min(),
+                param_ivl_end: l2.natural_interval().max(),
+                orientation: OrientType::Same,
+                zone_tol_3d: 1e-5,
+                validate_sector: false,
+                uv_space_okay: true,
+            },
+        )?;
+        assert!(
+            sector.vertexuse.is_some(),
+            "second generatrix leaving cone apex must find its vertex sector without a UV curve"
+        );
+
+        let mut eo2 = crate::topology::brep::p5::EdgeInFace::default();
+        crate::topology::brep::p5::make_edge_in_face(
+            &mut k,
+            &mut cone,
+            true,
+            Some(cone_face),
+            Some(apex),
+            Some(v_pos),
+            l2.clone(),
+            None,
+            l2.natural_interval(),
+            OrientType::Same,
+            1e-5,
+            &mut eo2,
+            None,
+        )?;
+        assert!(
+            eo2.edge.is_some(),
+            "second slit from cone apex must imprint"
+        );
+        Ok(())
     }
 
     /// A stored edge may miss the 3D meridian while its boundary on the

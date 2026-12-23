@@ -31,8 +31,8 @@ fn a_finished_sketch_on_a_face_draws_a_halo_under_its_own_curves_only() {
                 let projection = super::projection(&app, rect);
                 let enabled_key = super::sketch_scene_key(&app, &projection);
                 let scene = super::build_sketch_scene(&app, &projection);
-                // The sketch being edited draws on top; a finished one is depth-tested.
-                let bytes = if finished { &scene.lines } else { &scene.overlay };
+                // The sketch being edited and a shown finished one both draw on top (x-ray).
+                let bytes = &scene.overlay;
                 let (lines, remainder) = bytes.as_chunks::<{ crate::gpu::LINE_SIZE }>();
                 assert!(remainder.is_empty());
                 let halo = super::c4(tokens.sketch_halo);
@@ -40,7 +40,7 @@ fn a_finished_sketch_on_a_face_draws_a_halo_under_its_own_curves_only() {
                 crate::prefs::set(&mut app, &json!({"sketch_halo": false, "dimension_rim": false})).unwrap();
                 assert_ne!(super::sketch_scene_key(&app, &projection), enabled_key, "changing the preference rebuilds the sketch scene");
                 let disabled = super::build_sketch_scene(&app, &projection);
-                let disabled_bytes = if finished { &disabled.lines } else { &disabled.overlay };
+                let disabled_bytes = &disabled.overlay;
                 let (without_halos, _) = disabled_bytes.as_chunks::<{ crate::gpu::LINE_SIZE }>();
                 let cores_only: Vec<&[u8]> = lines.iter().filter(|line| line_color(&scene, *line) != halo).map(|line| &line[..]).collect();
                 assert_eq!(cores_only.len(), without_halos.len(), "off draws only the original curves");
@@ -108,7 +108,7 @@ fn sketches_of_other_components_fade_while_a_component_is_active() {
     // Lines in the finished colour and in the faded one.
     let counts = |app: &SolveApp| {
         let scene = super::build_sketch_scene(app, &super::projection(app, rect));
-        let (lines, _) = scene.lines.as_chunks::<{ crate::gpu::LINE_SIZE }>();
+        let (lines, _) = scene.overlay.as_chunks::<{ crate::gpu::LINE_SIZE }>();
         let count = |c: [u8; 4]| lines.iter().filter(|line| line_color(&scene, *line) == c).count();
         (count(finished), count(greyed))
     };
@@ -170,9 +170,11 @@ fn standalone_points_of_other_components_fade_while_a_component_is_active() {
     assert_eq!((colour(&app, sketch_a), colour(&app, sketch_b)), (super::c4(full), super::c4(full)));
 }
 
-/// Drawing on another component's body keeps that body lit: while a sketch of the active
-/// component is edited on a face of B's box, the box is not faded, though it lies outside the
-/// active component; once the sketch is finished, it fades again (#12896).
+/// Drawing on another component's body keeps that body lit (#12896, #27654). While a sketch of
+/// the active component is edited on a face of B's box, the box is not faded, though it lies
+/// outside the active component. After the sketch is finished it stays lit while that sketch is
+/// still drawn: the sketch fill is see-through, so a faded face under it would make the sketch
+/// look faded. Hiding the sketch lets the box fade with the rest of B.
 #[test]
 fn the_body_a_sketch_is_drawn_on_stays_lit_while_the_sketch_is_edited() {
     let mut app = SolveApp::new(Session::default(), Services::default());
@@ -195,10 +197,22 @@ fn the_body_a_sketch_is_drawn_on_stays_lit_while_the_sketch_is_edited() {
     assert!(!base(&app), "the body being drawn on stays lit");
     assert!(!super::outside_work(&app, super::WorkItem::Sketch(sketch)), "and so does the sketch being edited");
 
-    app.run("sketch.line", json!({"points": [[2, 2], [8, 2]]})).unwrap();
+    app.run("sketch.rectangle.two_point", json!({"p0": [2, 2], "p1": [8, 8]})).unwrap();
     app.run("sketch.finish", json!({})).unwrap();
-    assert!(base(&app), "finished, the box fades with the rest of B");
+    assert!(!base(&app), "finished, the box the sketch sits on stays lit so the profile does not look faded");
     assert!(!super::outside_work(&app, super::WorkItem::Sketch(sketch)), "A's own sketch never fades while A is active");
+    let body = app.session.world_state().unwrap().bodies.iter().find(|b| b.name == "Base").cloned().expect("B's box");
+    assert!(
+        super::body_out_of_scope(&app, &body, &super::active_body_names(&app)),
+        "a click or a drag still leaves the other part's box out of the selection"
+    );
+    let index = app.session.doc.feature_index(sketch).expect("the sketch is in the history");
+    app.run("timeline.roll_to", json!({"position": index})).unwrap();
+    assert!(base(&app), "rolled back before the sketch, the box fades because the sketch is not drawn");
+    app.run("timeline.roll_to", json!({})).unwrap();
+    assert!(!base(&app), "moving the history forward shows the sketch and lights the box again");
+    app.session.visibility.hidden_sketches.push(sketch);
+    assert!(base(&app), "hiding the sketch lets B's box fade again");
 }
 
 /// With two placements of B, drawing on the second one's box keeps that box lit and leaves the
@@ -229,6 +243,9 @@ fn only_the_placement_a_sketch_is_drawn_on_stays_lit() {
 
     app.run("sketch.create", json!({"plane": {"face": [50, 10, 10]}, "name": "On the copy", "project_edges": false})).unwrap();
     assert_eq!(boxes(&app), [true, false], "only the copy being drawn on is lit");
+    app.run("sketch.rectangle.two_point", json!({"p0": [2, 2], "p1": [8, 8]})).unwrap();
+    app.run("sketch.finish", json!({})).unwrap();
+    assert_eq!(boxes(&app), [true, false], "the finished sketch keeps only its own copy lit");
 }
 
 #[test]
@@ -256,7 +273,7 @@ fn placed_step_body_uses_imported_opacity_until_a_design_look_overrides_it() {
         )
         .unwrap();
     document.features.iter_mut().find(|f| f.id == feature).unwrap().component = component;
-    let mut session = Session::new(document);
+    let mut session = solidcraft_engine_app::session_new(document);
     let source = session.model.state().bodies[0].name.clone();
     assert!((session.doc.model_body_opacity(&session.model.state().bodies[0]) - 0.4).abs() < 1e-6);
     session.execute("occurrence.copy", &json!({"component":component,"translate":[30,0,0]})).unwrap();
@@ -449,11 +466,36 @@ fn an_appearance_edit_resolves_only_the_bodies_it_changes() {
     app.run("solid.box", json!({"length": 20, "width": 15, "height": 10, "body_name": "A"})).unwrap();
     app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [40, 0, 0], "body_name": "B"})).unwrap();
     let _ = build_scene(&app);
-    let before = app.viewport.appearance.lock().unwrap().resolved;
+    let before = app.viewport.appearance_resolves.load(std::sync::atomic::Ordering::Relaxed);
     app.run("appearance.assign", json!({"bodies": ["A"], "color": "#336699"})).unwrap();
     let _ = build_scene(&app);
-    let after = app.viewport.appearance.lock().unwrap().resolved;
+    let after = app.viewport.appearance_resolves.load(std::sync::atomic::Ordering::Relaxed);
     assert_eq!(after.saturating_sub(before), 1, "only the body whose look changed is resolved again");
+}
+
+#[test]
+fn hovering_and_clearing_selection_reuses_the_cached_face_appearances() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    app.ui.ground_shadow = false;
+    app.set_origin_shown(false);
+    app.run("solid.box", json!({"length": 20, "width": 15, "height": 10, "body_name": "Part"})).unwrap();
+    app.run("appearance.assign", json!({"faces": [[10, 7.5, 10]], "color": "#cc3344"})).unwrap();
+    let _ = build_scene(&app);
+    let resolved = app.viewport.appearance_resolves.load(std::sync::atomic::Ordering::Relaxed);
+    for index in 0..6 {
+        app.viewport.hover = Some(super::Hit::Face { body: "Part".into(), index, point: Vec3::new(10.0, 7.5, 10.0) });
+        let _ = super::build_highlight(&app);
+    }
+    app.run("select.set", json!({"items": [{"type": "face", "body": "Part", "index": 0}]})).unwrap();
+    let _ = super::build_highlight(&app);
+    app.run("select.clear", json!({})).unwrap();
+    app.viewport.hover = None;
+    let _ = super::build_highlight(&app);
+    assert_eq!(
+        app.viewport.appearance_resolves.load(std::sync::atomic::Ordering::Relaxed),
+        resolved,
+        "hovering faces and clearing selection must not resolve appearances again",
+    );
 }
 
 #[test]
@@ -800,7 +842,7 @@ fn inspect_menu_toggles_component_colors_without_a_dialog_and_refreshes_scene() 
     let mut h = crate::scenario::Harness::new();
     h.app.preferences.language = "en".into();
     h.frames(3);
-    let command = solidcraft_engine::find_command("inspect.colored_components").unwrap();
+    let command = solidcraft_engine_app::find_command("inspect.colored_components").unwrap();
     let info = command.info(&h.app.session);
     assert_eq!((info.label, info.icon), ("Component Colors", "colored_components"));
     h.step(&json!({"click": {"handle": "tab:INSPECT"}})).unwrap();
@@ -846,7 +888,7 @@ fn painted_in(shapes: &[egui::epaint::ClippedShape], colour: egui::Color32) -> u
 }
 
 #[test]
-fn projected_and_lost_point_colours_require_the_project_option() {
+fn projected_and_lost_point_colours_need_no_option() {
     fn points_in(shapes: &[egui::epaint::ClippedShape], colour: egui::Color32) -> usize {
         fn walk(shape: &egui::Shape, colour: egui::Color32) -> usize {
             match shape {
@@ -876,22 +918,19 @@ fn projected_and_lost_point_colours_require_the_project_option() {
             h.app.run("timeline.suppress", json!({"feature":source,"suppressed":true})).unwrap();
             h.app.edit_sketch(sketch);
         }
-        for enhanced in [false, true, false] {
-            h.call("ui.set", json!({"projectLinkTools":enhanced}));
-            h.settle();
-            let projected = egui::Color32::from_rgb(0x12, 0xab, 0x34);
-            let missing = egui::Color32::from_rgb(0xef, 0x12, 0x56);
-            if enhanced {
-                let expected = if lost { missing } else { projected };
-                assert!(points_in(&h.shapes, expected) >= 4, "lost={lost}: projected corners show their reference status");
-            } else {
-                assert_eq!(points_in(&h.shapes, projected), 0, "projected point colours are opt-in");
-                assert_eq!(points_in(&h.shapes, missing), 0, "lost point colours are opt-in");
-                let determined = egui::Color32::from_rgb(0xab, 0x34, 0x12);
-                let free = egui::Color32::from_rgb(0x34, 0x12, 0xab);
-                assert!(points_in(&h.shapes, determined) + points_in(&h.shapes, free) >= 4, "lost={lost}: main's point colours remain visible");
-            }
-        }
+        h.settle();
+        let projected = egui::Color32::from_rgb(0x12, 0xab, 0x34);
+        let missing = egui::Color32::from_rgb(0xef, 0x12, 0x56);
+        let expected = if lost { missing } else { projected };
+        assert!(points_in(&h.shapes, expected) >= 4, "lost={lost}: projected corners show their reference status");
+        assert_eq!(points_in(&h.shapes, if lost { projected } else { missing }), 0, "lost={lost}: only the current status colour shows");
+        let determined = egui::Color32::from_rgb(0xab, 0x34, 0x12);
+        let free = egui::Color32::from_rgb(0x34, 0x12, 0xab);
+        assert_eq!(
+            points_in(&h.shapes, determined) + points_in(&h.shapes, free),
+            0,
+            "lost={lost}: linked points no longer use the determined or free colours"
+        );
     }
 }
 
@@ -1023,7 +1062,8 @@ fn vertex_markers_follow_the_edges_display_mode() {
 /// #18508: a ball cut through by a slot with walls at x = ±7 and its roof at z = 4.5 is marked at
 /// the roof's four corners alone, two on each wall: not where the ball's seam ends on the +7
 /// wall's rim, which is one edge to the user though the record holds it in two pieces, nor where
-/// the roof's rims run on through a vertex of their own.
+/// the roof's rims run on through a vertex of their own. The ball's pole, where its seam ends,
+/// is a vertex too.
 #[test]
 fn vertex_markers_leave_out_where_a_seam_splits_a_rim() {
     let mut app = SolveApp::new(Session::default(), Services::default());
@@ -1037,7 +1077,8 @@ fn vertex_markers_leave_out_where_a_seam_splits_a_rim() {
     let (records, _) = scene.lines.as_chunks::<{ crate::gpu::LINE_SIZE }>();
     let xs: Vec<f32> =
         records.iter().filter(|r| r[..12] == r[12..24] && r[31] & 0x80 != 0).map(|r| f32::from_le_bytes([r[0], r[1], r[2], r[3]])).collect();
-    assert_eq!(xs.len(), 4, "{xs:?}");
+    assert_eq!(xs.len(), 5, "{xs:?}");
+    assert_eq!(xs.iter().filter(|m| m.abs() < 1e-4).count(), 1, "the pole: {xs:?}");
     for x in [7.0f32, -7.0] {
         assert_eq!(xs.iter().filter(|m| (**m - x).abs() < 1e-4).count(), 2, "x = {x}: {xs:?}");
     }
@@ -1094,6 +1135,22 @@ fn a_pbr_appearance_reaches_the_model_palette_and_the_finish_preference_the_shad
     assert_eq!(sky(&app), [0.0, 0.0, 1.0, 2.0]);
     crate::prefs::set(&mut app, &json!({"viewport_material_finish": false})).unwrap();
     assert_eq!(sky(&app), [0.0, 0.0, 1.0, 0.0], "off: shaded flat, as before");
+}
+
+/// #29067: a satin sphere has a turn axis like a cylinder or cone does. Without one the shader
+/// picks a world axis for the grooves per pixel, and they jump along curves of the sphere.
+#[test]
+fn a_satin_sphere_is_brushed_about_an_axis() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    app.run("solid.sphere", json!({"center": [0, 0, 0], "diameter": 40, "body_name": "Ball"})).unwrap();
+    app.run("appearance.assign", json!({"bodies": ["Ball"], "appearance": "Steel - Satin PBR"})).unwrap();
+    let scene = build_scene(&app);
+    let slot = app.viewport.palette.lock().unwrap().slots("Ball").unwrap().face(0);
+    let m = scene.palette.materials().get(slot.0 as usize).copied().unwrap_or_default();
+    assert!(m.pbr, "the sphere has the satin finish: {m:?}");
+    let [centre, _] = m.turn.expect("a brushed sphere has a turn axis");
+    assert!(centre.iter().all(|c| c.abs() < 1e-3), "about the sphere's centre: {centre:?}");
+    assert!(m.sphere, "the shader runs its grooves as latitudes, not a cylinder's or a flat face's rule");
 }
 
 /// A part holding 40 x 20 x 10 blocks `Block` (from rectangle `Base`) and `Block2` (at x = 60),
@@ -1193,6 +1250,139 @@ fn a_lost_projection_marks_where_its_face_was_on_the_model() {
     h.frames(2);
     assert_eq!(h.app.session.active_sketch, Some(outline));
     check(&marked(&h), Vec3::new(20.0, 0.0, 55.0));
+}
+
+/// A lost projection is seen as the red ring where its source was: in the sketch open for editing
+/// a click on the ring selects the projection, and Delete removes it, so the sketch no longer
+/// fails (#27398). Before, the click went through to the face under the ring.
+#[test]
+fn a_click_on_a_lost_projections_ring_selects_it_for_delete() {
+    let (mut h, sketches) = lost_without_components(30.0, 1);
+    let outline = sketches[0];
+    h.app.edit_sketch(outline);
+    h.app.fit_view();
+    h.frames(3);
+    let [source] = &super::lost_sources(&h.app)[..] else { panic!("one lost projection marked") };
+    let at = source.at;
+    let projected = |h: &crate::scenario::Harness| -> Vec<String> {
+        let sk = h.app.session.doc.sketch(outline).unwrap();
+        sk.curves.iter().filter(|c| c.link.is_some()).map(|c| c.id.clone()).collect()
+    };
+    let before = projected(&h);
+    h.step(&json!({"click": {"world": [at.x, at.y, at.z]}})).unwrap();
+    h.frames(2);
+    let picked = match &h.app.session.selection[..] {
+        [solidcraft_engine::Sel::SketchCurve { id, .. }] => id.clone(),
+        other => panic!("the ring picks the lost projection, not what is under it: {other:?}"),
+    };
+    assert!(before.contains(&picked), "{picked} is one of {before:?}");
+    h.step(&json!({"key": "Delete"})).unwrap();
+    h.frames(4);
+    assert!(projected(&h).is_empty(), "the lost projection is gone: {:?}", projected(&h));
+    assert!(h.app.session.doc.sketch(outline).unwrap().links.iter().all(|l| l.kind == solidcraft_engine::sketch::LinkKind::Text));
+    h.app.finish_sketch();
+    h.frames(3);
+    assert_eq!(h.app.session.model.result(outline).and_then(|r| r.error.clone()), None, "the sketch builds again");
+    assert!(super::lost_sources(&h.app).is_empty());
+}
+
+/// A lost projected vertex has a point and no curve. Its red ring took a click only for a
+/// projection with a curve (`LostSource::curve`), so a click on a lost vertex's ring went
+/// through to whatever lay under it and the error's advice to delete it could not be followed
+/// (#34707). The ring now picks the vertex's point, and Delete removes it, so the sketch builds.
+#[test]
+fn a_click_on_a_lost_vertexs_ring_selects_its_point_for_delete() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    // A tall box beside the one projected from keeps the ring in the middle of the fitted view.
+    h.app.run("solid.box", json!({"length":20,"width":20,"height":80,"corner":[60,0,0],"body_name":"Keep"})).unwrap();
+    h.app.run("solid.box", json!({"length":40,"width":30,"height":40,"body_name":"Old","name":"OldBox"})).unwrap();
+    let outline = h.app.run("sketch.create", json!({"plane":"XY","name":"Outline"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.project", json!({"refs":[{"vertex":[40,30,40],"body":"Old"}]})).unwrap();
+    h.app.run("sketch.circle.center", json!({"center":[-30,40],"radius":3})).unwrap();
+    h.app.finish_sketch();
+    h.app.run("timeline.delete", json!({"features":["OldBox"]})).unwrap();
+    h.frames(3);
+    let error = h.app.session.model.result(outline).and_then(|r| r.error.clone()).unwrap_or_default();
+    assert!(error.contains("projected vertex"), "premise: the vertex is lost: {error}");
+    let linked = |h: &crate::scenario::Harness| -> Vec<String> {
+        let sk = h.app.session.doc.sketch(outline).unwrap();
+        let vertex = |l: &str| sk.link(l).is_some_and(|l| matches!(l.source, solidcraft_engine::sketch::LinkSource::Vertex { .. }));
+        sk.points.iter().filter(|p| p.link.as_deref().is_some_and(vertex)).map(|p| p.id.clone()).collect()
+    };
+    let [point] = &linked(&h)[..] else { panic!("one projected point: {:?}", linked(&h)) };
+    let point = point.clone();
+    h.app.edit_sketch(outline);
+    // From the front the ring, 40 above the sketch, is apart on screen from the point in the
+    // sketch's plane under it, so only the ring can take the click.
+    h.call("ui.view", json!({"view":"front"}));
+    h.app.fit_view();
+    h.frames(3);
+    let [source] = &super::lost_sources(&h.app)[..] else { panic!("one lost projection marked") };
+    assert_eq!(source.curve, None, "a vertex projects no curve");
+    let at = source.at;
+    h.step(&json!({"click": {"world": [at.x, at.y, at.z]}})).unwrap();
+    h.frames(2);
+    assert_eq!(h.app.session.selection, vec![solidcraft_engine::Sel::SketchPoint { id: point.clone() }], "the ring picks the lost vertex's point");
+    h.step(&json!({"key": "Delete"})).unwrap();
+    h.frames(4);
+    assert!(linked(&h).is_empty(), "the lost projection is gone: {:?}", linked(&h));
+    h.app.finish_sketch();
+    h.frames(3);
+    assert_eq!(h.app.session.model.result(outline).and_then(|r| r.error.clone()), None, "the sketch builds again");
+    assert!(super::lost_sources(&h.app).is_empty());
+}
+
+/// With Sketch points off in the selection filter, a lost vertex's ring can't be picked, so it
+/// doesn't compete with a construction point beside it: before, the ring, nearer the click, took
+/// the construction point's place among the points and was then dropped by the filter, so the
+/// construction point couldn't be selected (#34707 review).
+#[test]
+fn a_filtered_out_lost_vertex_ring_leaves_a_construction_point_beside_it_to_pick() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length":20,"width":20,"height":80,"corner":[60,0,0],"body_name":"Keep"})).unwrap();
+    h.app.run("solid.box", json!({"length":40,"width":30,"height":40,"body_name":"Old","name":"OldBox"})).unwrap();
+    // Half a millimetre beside where the lost vertex was, a few pixels from its ring; made before
+    // the sketch, as editing the sketch shows the model as it was then.
+    h.app.run("construct.point.vertex", json!({"point":{"point":[40.5,30,40]},"name":"Mark"})).unwrap();
+    let outline = h.app.run("sketch.create", json!({"plane":"XY","name":"Outline"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.project", json!({"refs":[{"vertex":[40,30,40],"body":"Old"}]})).unwrap();
+    h.app.run("sketch.circle.center", json!({"center":[-30,40],"radius":3})).unwrap();
+    h.app.finish_sketch();
+    h.app.run("timeline.delete", json!({"features":["OldBox"]})).unwrap();
+    h.frames(3);
+    h.app.edit_sketch(outline);
+    h.call("ui.view", json!({"view":"front"}));
+    h.app.fit_view();
+    h.frames(3);
+    let [source] = &super::lost_sources(&h.app)[..] else { panic!("one lost projection marked") };
+    assert!(source.curve.is_none() && source.point.is_some(), "a lost vertex: {source:?}");
+    let at = source.at;
+    let projection = super::projection(&h.app, h.app.viewport.rect.unwrap());
+    let ring = projection.to_screen(at).unwrap();
+    let mark = projection.to_screen(Vec3::new(at.x + 0.5, at.y, at.z)).unwrap();
+    let apart = ring.distance(mark);
+    assert!(apart > 0.5 && apart < 7.0, "premise: the construction point is within a point's reach of the ring: {apart} px");
+    let click = |h: &mut crate::scenario::Harness| {
+        h.app.session.selection.clear();
+        h.step(&json!({"click": [ring.x, ring.y]})).unwrap();
+        // Long enough apart that two clicks are not a double click.
+        h.frames(30);
+    };
+    click(&mut h);
+    assert!(
+        matches!(&h.app.session.selection[..], [solidcraft_engine::Sel::SketchPoint { .. }]),
+        "premise: the ring, nearer, wins with every filter on: {:?}",
+        h.app.session.selection
+    );
+    h.app.ui.pick_off.push("sketch_points".into());
+    click(&mut h);
+    assert!(
+        matches!(&h.app.session.selection[..], [solidcraft_engine::Sel::ConstructionPoint { name, .. }] if name == "Mark"),
+        "the construction point is picked, not nothing: {:?}",
+        h.app.session.selection
+    );
 }
 
 /// A 40 x 20 x 10 block and, in the same design (no components), `copies` sketches (Outline,
@@ -1407,26 +1597,25 @@ fn editing_a_sketch_fades_other_sketch_geometry_on_the_same_plane() {
         solidcraft_theme::set_dark(dark);
         let t = solidcraft_theme::Tokens::get();
         let scene = super::build_sketch_scene(&app, &super::projection(&app, rect));
-        let (lines, rest) = scene.lines.as_chunks::<{ crate::gpu::LINE_SIZE }>();
+        // Both sketches are shown, so both are drawn on top (x-ray); told apart by their rows.
+        let (lines, rest) = scene.overlay.as_chunks::<{ crate::gpu::LINE_SIZE }>();
         assert!(rest.is_empty());
+        let on_row = |line: &[u8], y: f32| {
+            let a = f32::from_le_bytes(line[4..8].try_into().unwrap());
+            let b = f32::from_le_bytes(line[16..20].try_into().unwrap());
+            (a - y).abs() < 1e-5 && (b - y).abs() < 1e-5
+        };
         for (y, colour) in [(0.0, t.sketch_fixed), (10.0, t.sketch_construction), (20.0, t.sketch_centerline)] {
-            let row: Vec<_> = lines
-                .iter()
-                .filter(|line| {
-                    let a = f32::from_le_bytes(line[4..8].try_into().unwrap());
-                    let b = f32::from_le_bytes(line[16..20].try_into().unwrap());
-                    (a - y).abs() < 1e-5 && (b - y).abs() < 1e-5
-                })
-                .collect();
+            let row: Vec<_> = lines.iter().filter(|line| on_row(&line[..], y)).collect();
             assert!(!row.is_empty(), "the reference line at y={y} is actually drawn");
             assert!(
                 row.iter().all(|line| line_color(&scene, *line) == super::faded_colour(super::c4(colour))),
                 "reference line at y={y} stays in its line-type colour, faded"
             );
         }
-        let (active, _) = scene.overlay.as_chunks::<{ crate::gpu::LINE_SIZE }>();
+        let active: Vec<_> = lines.iter().filter(|line| on_row(&line[..], 40.0)).collect();
         assert!(!active.is_empty(), "the working sketch is drawn on top");
-        assert!(active.iter().all(|line| line_color(&scene, line) == super::c4(t.sketch)), "the working sketch stays in its own colour");
+        assert!(active.iter().all(|line| line_color(&scene, *line) == super::c4(t.sketch)), "the working sketch stays in its own colour");
         assert_eq!(super::standalone_point_colour(&app, reference), super::faded_colour(super::c4(t.sketch)));
         assert_eq!(super::standalone_point_colour(&app, working), super::c4(t.sketch));
         assert_eq!(serde_json::to_value(&app.session.doc).unwrap(), saved, "display does not edit either sketch");
@@ -1708,4 +1897,190 @@ fn rectangle_snap_to_an_inactive_line_marks_the_actual_reference_point() {
         h.frames(2);
         assert!(crate::sketch_tools::current_snap_labels().is_empty(), "{tool} uses the raw piece under the cursor");
     }
+}
+
+/// A moving camera keeps the thin-edge mask until it has rested: a body crossing the thin-edge
+/// size mid-orbit would otherwise change the scene key, and the whole model scene would be built
+/// again on every frame of the orbit.
+#[test]
+fn a_moving_camera_keeps_the_thin_edge_mask_until_it_rests() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    app.set_origin_shown(false);
+    app.ui.ground_shadow = false;
+    app.run("solid.box", json!({"length": 55, "width": 25, "height": 1.6, "body_name": "Board", "operation": "new"})).unwrap();
+    app.run("solid.box", json!({"length": 20, "width": 0.1, "height": 0.01, "corner": [15,12,1.6], "body_name": "Ink", "operation": "new"})).unwrap();
+    app.viewport.rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0)));
+    app.cam.target = Vec3::new(25.0, 12.05, 1.61);
+    app.cam.pitch = std::f64::consts::FRAC_PI_2;
+    app.cam.roll = std::f64::consts::FRAC_PI_4;
+    app.cam.distance = 75.0;
+    let world = crate::open_meshing::shown_world(&app);
+    let (far, masked) = super::thin_edges(&app, &world);
+    assert!(masked.contains("Ink"), "far off, the stroke is too thin for edges");
+    // The camera comes close while it moves (as the refinement notes each frame's camera).
+    app.viewport.lod_rest.moved_at = crate::now_ms();
+    app.cam.distance = 7.5;
+    let (moving, masked) = super::thin_edges(&app, &world);
+    assert_eq!(moving, far, "the mask, and with it the scene key, stays while the camera moves");
+    assert!(masked.contains("Ink"));
+    // It has stood still long enough: the mask follows the view.
+    app.viewport.lod_rest.moved_at -= super::REFINE_STILL_MS + 1.0;
+    let (rested, masked) = super::thin_edges(&app, &world);
+    assert_ne!(rested, far, "the rested view has its own mask");
+    assert!(!masked.contains("Ink"), "up close the stroke has its edges");
+}
+
+/// The edge overlay leaves a 1.2-pixel white stroke shaded at board scale.
+/// The same stroke still draws lines up close and in explicit wireframe.
+#[test]
+fn a_thin_stroke_keeps_its_shaded_colour_at_board_scale() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    app.set_origin_shown(false);
+    app.ui.ground_shadow = false;
+    app.run("solid.box", json!({"length": 55, "width": 25, "height": 1.6, "body_name": "Board", "operation": "new"})).unwrap();
+    app.run("solid.box", json!({"length": 20, "width": 0.1, "height": 0.01, "corner": [15,12,1.6], "body_name": "Ink", "operation": "new"})).unwrap();
+    app.run("appearance.assign", json!({"bodies": ["Board"], "color": "#17563a"})).unwrap();
+    app.run("appearance.assign", json!({"bodies": ["Ink"], "color": "#ffffff"})).unwrap();
+    app.viewport.rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0)));
+    app.cam.target = Vec3::new(25.0, 12.05, 1.61);
+    app.cam.pitch = std::f64::consts::FRAC_PI_2;
+    app.cam.roll = std::f64::consts::FRAC_PI_4;
+    for (distance, style, scale, ink_edge, markers) in [
+        (75.0, 0, 1.0, false, false),
+        (7.5, 0, 1.0, true, false),
+        (75.0, 2, 1.0, true, false),
+        (75.0, 0, 2.0, true, false),
+        (75.0, 0, 1.0, false, true),
+    ] {
+        app.preferences.vertex_markers = markers;
+        app.cam.distance = distance;
+        app.ui.visual_style = style;
+        app.viewport.set_pixels_per_point(scale);
+        let scene = build_scene(&app).merged();
+        let lines = scene.lines.as_chunks::<{ crate::gpu::LINE_SIZE }>().0;
+        let ink = |line: &[u8]| {
+            [4, 16].into_iter().all(|at| {
+                let y = f32::from_le_bytes(line[at..at + 4].try_into().unwrap());
+                (11.999..12.101).contains(&y)
+            })
+        };
+        assert!(lines.iter().any(|line| !ink(line) && line_color(&scene, line)[3] != 0), "the board keeps its edges");
+        assert_eq!(
+            lines.iter().any(|line| ink(line) && line[..12] != line[12..24] && line_color(&scene, line)[3] != 0),
+            ink_edge,
+            "distance {distance}, style {style}, scale {scale}"
+        );
+        assert_eq!(
+            lines.iter().any(|line| ink(line) && line[..12] == line[12..24] && line_color(&scene, line)[3] != 0),
+            markers,
+            "vertex markers follow their setting even when a body's ordinary edges are suppressed"
+        );
+        if style == 0 {
+            let vertices = scene.tris.as_chunks::<{ crate::gpu::TRI_SIZE }>().0;
+            assert!(vertices.iter().any(|vertex| vertex_color(&scene, vertex) == [255; 4]), "the stroke keeps its white faces");
+        }
+    }
+    app.cam.roll = 0.0;
+    app.run(
+        "solid.move",
+        json!({
+            "bodies": ["Ink"], "axis": [0,0,1], "origin": [25,12.05,0], "angle": "45 deg"
+        }),
+    )
+    .unwrap();
+    let world = crate::open_meshing::shown_world(&app);
+    let (_, masked) = super::thin_edges(&app, &world);
+    assert!(masked.contains("Ink"), "a model-space turn keeps the stroke thin");
+    assert!(!masked.contains("Board"), "the board keeps its edges");
+
+    app.viewport.lod_rest.moved_at = crate::now_ms();
+    let before_rename = super::base_scene_key(&app, &world);
+    app.run("body.rename", json!({"body": "Ink", "name": "Lettering"})).unwrap();
+    let previous_names = std::collections::BTreeMap::from([("Lettering", "Ink")]);
+    let renamed = crate::open_meshing::shown_world(&app);
+    assert!(super::thin_edges(&app, &renamed).1.contains("Lettering"));
+    assert_eq!(super::base_scene_key_with_names(&app, &renamed, Some(&previous_names)), before_rename);
+
+    // A different world invalidated the held mask. Within that world an orbit or zoom
+    // can keep the uploaded blocks until the camera settles.
+    let held = super::base_scene_key(&app, &renamed);
+    app.viewport.lod_rest.moved_at = crate::now_ms();
+    app.cam.distance = 7.5;
+    assert_eq!(super::base_scene_key(&app, &renamed), held);
+    app.viewport.lod_rest.moved_at -= super::REFINE_STILL_MS + 1.0;
+    assert!(!super::thin_edges(&app, &renamed).1.contains("Lettering"));
+    assert_ne!(super::base_scene_key(&app, &renamed), held);
+}
+
+#[test]
+fn thin_edges_rebuilds_when_a_cold_hidden_body_becomes_shown() {
+    let mut setup = SolveApp::new(Session::default(), Services::default());
+    setup.run("solid.box", json!({"length": 55, "width": 25, "height": 1.6, "body_name": "Board", "operation": "new"})).unwrap();
+    setup
+        .run("solid.box", json!({"length": 20, "width": 0.1, "height": 0.01, "corner": [15, 12, 1.6], "body_name": "Ink", "operation": "new"}))
+        .unwrap();
+    setup.run("solid.move", json!({"bodies": ["Ink"], "axis": [0, 0, 1], "origin": [25, 12.05, 0], "angle": "45 deg"})).unwrap();
+
+    // Fresh session clone leaves `Ink` cold while hidden.
+    let mut app = SolveApp::new(Session::new((*setup.session.doc).clone()), Services::default());
+    // What is hidden belongs to the session, not to the document it was made from.
+    app.session.visibility.hidden_bodies = vec!["Ink".into()];
+    app.viewport.rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0)));
+    app.cam.target = Vec3::new(25.0, 12.05, 1.61);
+    app.cam.pitch = std::f64::consts::FRAC_PI_2;
+    app.cam.distance = 75.0;
+
+    let world = crate::open_meshing::session_world(&app.session);
+    assert!(!app.body_drawn("Ink"));
+    assert!(!world.bodies.iter().find(|b| b.name == "Ink").unwrap().mesh_in_place_made());
+    let _ = super::thin_edges(&app, &world);
+
+    // Showing `Ink` does not change the `ModelState` Arc, so `thin_edges` must invalidate the outline entry.
+    app.run("browser.visibility", json!({"items": ["Ink"], "visible": true})).unwrap();
+    let shown = crate::open_meshing::session_world(&app.session);
+    assert!(std::sync::Arc::ptr_eq(&world, &shown), "visibility does not allocate a new world");
+    let (_, masked) = super::thin_edges(&app, &shown);
+    assert!(masked.contains("Ink"), "rotated thin stroke must be masked once shown");
+}
+
+/// A curve that blends into the coloured part its sketch is drawn on gets the halo and keeps its
+/// state colour (#28149); over an uncoloured or a hidden part nothing changes.
+#[test]
+fn a_sketch_curve_blending_into_its_coloured_host_gets_a_halo_and_keeps_its_colour() {
+    let original_dark = solidcraft_theme::is_dark();
+    for dark in [false, true] {
+        solidcraft_theme::set_dark(dark);
+        let tokens = solidcraft_theme::Tokens::get();
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let halo = super::c4(tokens.sketch_halo);
+        let ink = super::c4(tokens.sketch_fixed);
+        // (halo lines, lines in the finished-sketch colour) of a sketch on the top face.
+        let drawn = |colour: Option<[u8; 3]>, hidden: bool| {
+            let mut app = SolveApp::new(Session::default(), Services::default());
+            app.run("solid.box", json!({"length":40,"width":30,"height":20})).unwrap();
+            if let Some(c) = colour {
+                app.run("appearance.assign", json!({"bodies":["Body1"],"color":c})).unwrap();
+            }
+            if hidden {
+                app.run("browser.visibility", json!({"items":["Body1"],"visible":false})).unwrap();
+                assert!(!super::body_shown(&app, "Body1"));
+            }
+            app.run("sketch.create", json!({"plane":{"face":[20,15,20]}})).unwrap();
+            app.run("sketch.line", json!({"points":[[-4,0],[4,0]]})).unwrap();
+            app.run("sketch.finish", json!({})).unwrap();
+            crate::prefs::set(&mut app, &json!({"sketch_halo": false, "dimension_rim": false})).unwrap();
+            let scene = super::build_sketch_scene(&app, &super::projection(&app, rect));
+            let (lines, _) = scene.overlay.as_chunks::<{ crate::gpu::LINE_SIZE }>();
+            let count = |c: [u8; 4]| lines.iter().filter(|line| line_color(&scene, *line) == c).count();
+            (count(halo), count(ink))
+        };
+        let on_ink = [ink[0], ink[1], ink[2]];
+        let (halos, cores) = drawn(Some(on_ink), false);
+        assert!(halos > 0 && cores > 0, "dark {dark}: a curve over its own colour gets a halo and keeps its colour ({halos}, {cores})");
+        let far = if dark { [10, 10, 10] } else { [250, 250, 250] };
+        assert_eq!(drawn(Some(far), false).0, 0, "dark {dark}: a curve that reads gets none");
+        assert_eq!(drawn(None, false).0, 0, "dark {dark}: an uncoloured host changes nothing");
+        assert_eq!(drawn(Some(on_ink), true).0, 0, "dark {dark}: a hidden host changes nothing");
+    }
+    solidcraft_theme::set_dark(original_dark);
 }

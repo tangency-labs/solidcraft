@@ -2,6 +2,7 @@
 //! from each other join without any intersection work, their records side by side.
 
 use crate::placement::Rigid;
+use cad_geom::det::DetMath;
 use solidcore_record::Vec3;
 use solidcore_record::brep::part;
 use solidcraft_geom::prelude::*;
@@ -67,9 +68,34 @@ pub fn union_all(bodies: &[&Body]) -> Result<Body> {
         if bodies.is_empty() {
             return Err(KernelError::Invalid("a union of no bodies".into()));
         }
-        let body = guard("SMLib union", || crate::smlib_boolean::smlib_union_all(bodies))?.inherit_split_lines(bodies);
-        carry_imported_sources(body, bodies, |_| true).with_preserved_union_planar_sources(bodies)
+        let body = guard("SMLib union", || crate::smlib_boolean::smlib_union_all(bodies))?;
+        with_union_roles(body, bodies)
     })
+}
+
+/// `body`, the union of `bodies`, with what solidcore's union keeps on its result beside the
+/// shape, read from the operands and the result's history: the lines their faces were split
+/// along on purpose, imported faces' identities and the planar construction roles on supports
+/// the result kept.
+pub(crate) fn with_union_roles(body: Body, bodies: &[&Body]) -> Result<Body> {
+    carry_imported_sources(body.inherit_split_lines(bodies), bodies, |_| true).with_preserved_union_planar_sources(bodies)
+}
+
+/// Whether the material of the B-rep solids `parts`, already placed in one frame, is its own
+/// mirror image in the plane through `origin` square to `normal`
+/// ([`solidcore_ops::symmetry::mirror_symmetric`]). A mesh body is refused.
+pub fn mirror_symmetric(parts: &[&Body], origin: Vec3, normal: Vec3) -> Result<bool> {
+    const WHAT: &str = "mirror symmetry";
+    let failed = |e| crate::body::ops_failure(WHAT, e);
+    let copies = parts
+        .iter()
+        .map(|b| {
+            let form = b.ops_body_result(WHAT, || KernelError::Invalid("a mesh body has no exact symmetry".into()))?;
+            form.0.copy().map_err(failed)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    solidcraft_smlib::start();
+    solidcore_ops::symmetry::mirror_symmetric(copies, [origin.x, origin.y, origin.z], [normal.x, normal.y, normal.z]).map_err(failed)
 }
 
 /// Whether B-rep bodies `a` and `b` are apart: their exact boxes, each grown by twice its
@@ -174,6 +200,12 @@ fn carry_imported_sources(body: Body, operands: &[&Body], allowed: impl Fn(usize
 /// apart (their exact boxes, grown by the bodies' tolerances, overlap; two bodies whose vertex
 /// boxes overlap are not apart without measuring the exact boxes).
 pub fn union_apart(bodies: &[Body]) -> Result<Option<Body>> {
+    union_apart_with(bodies, join_apart)
+}
+
+/// [`union_apart`], the bodies found apart joined by `join` (solidcore's is [`join_apart`]; the
+/// router asks a registered kernel first).
+pub fn union_apart_with(bodies: &[Body], join: impl FnOnce(&[Body]) -> Result<Option<Body>>) -> Result<Option<Body>> {
     crate::profile::timed(crate::profile::Kind::Boolean, "union_apart", || {
         if bodies.len() < 2 || bodies.len() > 10_000 || bodies.iter().any(Body::is_mesh) {
             return Ok(None);
@@ -185,28 +217,7 @@ pub fn union_apart(bodies: &[Body]) -> Result<Option<Body>> {
         if any_two_meet(&inner_boxes) {
             return Ok(None);
         }
-        // Copies of one template share a single `source_bounds` cell; only fan out on threads when
-        // more than one distinct bounds cell still needs SMLib measurement.
-        let distinct_cold = {
-            let mut seen = std::collections::HashSet::new();
-            for b in bodies {
-                if let Some(k) = b.cold_bounds_key() {
-                    seen.insert(k);
-                    if seen.len() > 1 {
-                        break;
-                    }
-                }
-            }
-            seen.len()
-        };
-        let mut entries: Vec<(solidcraft_geom::Aabb3, bool)> = if distinct_cold > 1 {
-            crate::par::map_on_threads(bodies, 16, |b| b.conservative_bounds().map(|(bb, exact)| (bb.inflated(2.0 * b.tolerance()), exact)))
-                .into_iter()
-                .map(|r| r.unwrap_or_else(|| Err(KernelError::Internal("parallel bounds worker failed".into()))))
-                .collect::<Result<Vec<_>>>()?
-        } else {
-            bodies.iter().map(|b| b.conservative_bounds().map(|(bb, exact)| (bb.inflated(2.0 * b.tolerance()), exact))).collect::<Result<Vec<_>>>()?
-        };
+        let mut entries = grown_bounds(bodies)?;
         let mut candidates: Vec<(usize, usize)> = Vec::new();
         if any_two_meet_pairs(&entries, &mut candidates) {
             return Ok(None);
@@ -246,8 +257,43 @@ pub fn union_apart(bodies: &[Body]) -> Result<Option<Body>> {
                 return Ok(None);
             }
         }
-        join_apart(bodies)
+        join(bodies)
     })
+}
+
+/// Each body's [`Body::conservative_bounds`] grown by twice its tolerance, in body order, as
+/// [`union_apart`] compares them; the first error in body order. Copies of one template share
+/// one bounds cell, so they go on threads only when more than one cell is still to measure, in
+/// the order of [`cold_cells_first`].
+pub(crate) fn grown_bounds(bodies: &[Body]) -> Result<Vec<(solidcraft_geom::Aabb3, bool)>> {
+    let grown = |b: &Body| b.conservative_bounds().map(|(bb, exact)| (bb.inflated(2.0 * b.tolerance()), exact));
+    let (order, cells) = cold_cells_first(bodies);
+    if cells < 2 {
+        return bodies.iter().map(grown).collect();
+    }
+    let measured = crate::par::map_on_threads(&order, 16, |&i| bodies.get(i).map(grown));
+    let mut done: Vec<(usize, Option<Option<Result<_>>>)> = order.into_iter().zip(measured).collect();
+    done.sort_unstable_by_key(|(i, _)| *i);
+    done.into_iter().map(|(_, r)| r.flatten().unwrap_or_else(|| Err(KernelError::Internal("parallel bounds worker failed".into())))).collect()
+}
+
+/// The order in which threads that pull items in turn measure `bodies`' boxes: first one body
+/// per bounds cell still to measure, then the rest, each part in body order; and the number of
+/// such cells. Copies of one template share its cell (#28853): in body order every thread took a
+/// copy of the first template and waited on its cell, so the templates were measured one after
+/// another. The order changes only who waits: each body's box is the same.
+pub(crate) fn cold_cells_first(bodies: &[Body]) -> (Vec<usize>, usize) {
+    let mut seen = std::collections::BTreeSet::new();
+    let (mut first, mut rest) = (Vec::new(), Vec::new());
+    for (i, b) in bodies.iter().enumerate() {
+        match b.cold_bounds_key() {
+            Some(cell) if seen.insert(cell) => first.push(i),
+            _ => rest.push(i),
+        }
+    }
+    let cells = first.len();
+    first.extend(rest);
+    (first, cells)
 }
 
 /// A box of points guaranteed to lie on B-rep body `x`: its vertices, exact world-space extrema
@@ -301,7 +347,7 @@ pub(crate) fn inner_box(x: &Body) -> Option<solidcraft_geom::Aabb3> {
                 add_full_conic_extrema(&mut b, map_point(frame.origin), map_dir(frame.x_axis) * radii[0], map_dir(frame.y_axis) * radii[1]);
             }
             curve => {
-                if let Ok(eval) = solidcraft_kernel_services::brep::eval::CurveEval::new(curve) {
+                if let Ok(eval) = solidcore_ops::eval_curve::ExactCurve::read(curve) {
                     for i in 1..samples {
                         if let Some(p) = eval.point(t0 + (t1 - t0) * f64::from(i) / f64::from(samples)) {
                             let p = map_point([p.x, p.y, p.z]);
@@ -493,7 +539,18 @@ pub fn transform_matrix(body: &Body, m: [[f64; 4]; 4]) -> Result<Body> {
     {
         return Ok(lazy.with_face_sources(sources).with_split_lines(splits).inherit_regularization_protection(body));
     }
+    // Another kernel's body (not solidcore's own form behind the loopback): mapped by that
+    // kernel, when it gives the result, so no record of it is made.
+    let held = if body.own().is_none()
+        && let Some(h) = body.held_body()
+        && let Some(made) = h.transformed(m)
+    {
+        Some(crate::adopt::made_of(made.map_err(KernelError::from)?, &[body])?)
+    } else {
+        None
+    };
     let exact = match Rigid::of_matrix(&m) {
+        _ if held.is_some() => None,
         // (a body with a blend by its definition is moved by the kernel, the definition with it)
         Some(motion) => crate::placement::moved(body.kernel_record(), &motion),
         None => crate::placement::mapped(body.kernel_record(), &m),
@@ -510,8 +567,9 @@ pub fn transform_matrix(body: &Body, m: [[f64; 4]; 4]) -> Result<Body> {
             // the paint stays as it was). A mirror image of planes and splines is the record
             // reflected, numbered again in canonical order: no SMLib body, and no trim curve of
             // any face made again (which took minutes for a sheet of a few thousand faces).
-            let placed = match crate::placement::reflected(body.kernel_record(), &m) {
-                Some(part) => {
+            let placed = match held.map_or_else(|| crate::placement::reflected(body.kernel_record(), &m).map(Err), |h| Some(Ok(h))) {
+                Some(Ok(held)) => held,
+                Some(Err(part)) => {
                     let history = crate::history::of_part(&part, &[(body.face_count(), body.edge_count())]);
                     Body::from_record(part.brep)?.with_history(history, &[body])?
                 }
@@ -548,8 +606,8 @@ fn moved_from(history: Option<&History>, f: usize) -> Option<usize> {
 
 /// `body` moved by a matrix that is not a rigid motion, in SMLib, its history from SMLib's tags.
 fn transformed(body: &Body, m: &[[f64; 4]; 4]) -> Result<Body> {
-    let failed = |what: &str, e: solidcraft_smlib::Error| KernelError::smlib(format!("SMLib transform: {what}"), e);
-    let (handle, order) = crate::native::smlib_body_ordered(body)?;
+    let failed = |what: &str, e: solidcraft_smlib::Error| crate::smlib_error(format!("SMLib transform: {what}"), e);
+    let (handle, order) = crate::native::smlib_operand_ordered(body)?;
     let moved = handle.tagged(0).map_err(|e| failed("tag", e))?.transformed(m).map_err(|e| failed("operation", e))?;
     let (result, result_order) = crate::native::body_from_smlib_ordered(&moved)?;
     let history = match (order, result_order) {
@@ -571,7 +629,7 @@ pub fn transform(body: &Body, translate: Vec3, origin: Vec3, axis: Vec3, angle: 
     }
     // Same motion as a matrix: rotate about the line through `origin`, then translate.
     let ax = if angle.abs() > 1e-12 { axis.normalized().ok_or_else(|| KernelError::Invalid("rotation axis".into()))? } else { Vec3::Z };
-    let (c, s) = (angle.cos(), angle.sin());
+    let (c, s) = (angle.det_cos(), angle.det_sin());
     let t = 1.0 - c;
     let r = [
         [t * ax.x * ax.x + c, t * ax.x * ax.y + s * ax.z, t * ax.x * ax.z - s * ax.y],
@@ -594,9 +652,29 @@ pub fn split_by_plane(body: &Body, plane: &solidcore_record::Plane) -> Result<Ve
     let _span = solidcraft_profile::span("kernel", "split_by_plane");
     let mut out = Vec::new();
     for positive in [true, false] {
-        out.extend(half_space(body, plane, positive)?.0);
+        out.extend(half_space_part(body, plane, positive)?);
     }
     Ok(out)
+}
+
+/// The part of a body on one side of a plane (`None` when nothing is there), without returning the
+/// auxiliary half-space box. A body whose box lies wholly on one side skips building that box
+/// while keeping the same input checks and identity history as [`half_space`].
+pub fn half_space_part(body: &Body, plane: &solidcore_record::Plane, positive: bool) -> Result<Option<Body>> {
+    half_space_part_with(body, plane, positive, |body, tool| boolean(body, tool, BoolOp::Intersect))
+}
+
+/// [`half_space_part`], the body's intersection with the box made by `intersect` (the router's
+/// boolean, for a body another kernel holds: that kernel makes it).
+pub fn half_space_part_with(
+    body: &Body,
+    plane: &solidcore_record::Plane,
+    positive: bool,
+    intersect: impl FnOnce(&Body, &Body) -> Result<Option<Body>>,
+) -> Result<Option<Body>> {
+    let _span = solidcraft_profile::span("kernel", "half_space_part");
+    let plan = half_box_plan(body, plane, positive)?;
+    half_space_cut_part(body, plane, positive, plan, intersect)
 }
 
 /// The part of a body on one side of a plane (`None` when nothing is there), and the tool it is
@@ -604,9 +682,77 @@ pub fn split_by_plane(body: &Body, plane: &solidcore_record::Plane) -> Result<Ve
 /// carries, over the body and the box. The box's face in the plane, the part's cut face, is its
 /// start cap on the positive side and its end cap on the negative side.
 pub fn half_space(body: &Body, plane: &solidcore_record::Plane, positive: bool) -> Result<(Option<Body>, Body)> {
+    half_space_with(body, plane, positive, |body, tool| boolean(body, tool, BoolOp::Intersect))
+}
+
+/// [`half_space`], the body's intersection with the box made by `intersect` (the router's
+/// boolean, for a body another kernel holds: that kernel makes it).
+pub fn half_space_with(
+    body: &Body,
+    plane: &solidcore_record::Plane,
+    positive: bool,
+    intersect: impl FnOnce(&Body, &Body) -> Result<Option<Body>>,
+) -> Result<(Option<Body>, Body)> {
     let _span = solidcraft_profile::span("kernel", "half_space");
+    half_space_cut(body, plane, positive, half_box(body, plane, positive)?, intersect)
+}
+
+/// [`half_space`] with a box sized from the body alone: its square covers the body around the
+/// body's own centre and its depth reaches past the body's farthest point, so where the plane's
+/// origin sits does not matter. A box beyond the build limit is refused with
+/// [`KernelError::HalfSpaceOutOfRange`]. Revolve to a plane cuts with it; [`half_space`] keeps its
+/// box, so a split's result does not change.
+pub fn half_space_body_sized(body: &Body, plane: &solidcore_record::Plane, positive: bool) -> Result<(Option<Body>, Body)> {
+    half_space_body_sized_with(body, plane, positive, |body, tool| boolean(body, tool, BoolOp::Intersect))
+}
+
+/// [`half_space_body_sized`], the body's intersection with the box made by `intersect` (the
+/// router's boolean, for a body another kernel holds: that kernel makes it).
+pub fn half_space_body_sized_with(
+    body: &Body,
+    plane: &solidcore_record::Plane,
+    positive: bool,
+    intersect: impl FnOnce(&Body, &Body) -> Result<Option<Body>>,
+) -> Result<(Option<Body>, Body)> {
+    let _span = solidcraft_profile::span("kernel", "half_space_body_sized");
+    half_space_cut(body, plane, positive, body_sized_half_box(body, plane, positive)?, intersect)
+}
+
+/// The kept side when `body` lies wholly on one side of `plane`, carrying the same 2-operand
+/// identity provenance over operand 0 as [`half_space_cut`] without needing the box body.
+fn half_space_wholly_on_kept_side(body: &Body) -> Result<Body> {
+    let mut kept = <crate::history::History as crate::history::BodyHistory>::identity(body);
+    kept.operands = 2;
+    body.clone().with_history_counts(kept, &[(body.face_count(), body.edge_count()), (0, 0)])
+}
+
+/// [`half_space_cut`] when the caller discards the auxiliary box: validates `plan` inputs up front
+/// and skips sweeping the box when `body`'s bounds lie wholly on one side of `plane`.
+fn half_space_cut_part(
+    body: &Body,
+    plane: &solidcore_record::Plane,
+    positive: bool,
+    plan: HalfBoxPlan,
+    intersect: impl FnOnce(&Body, &Body) -> Result<Option<Body>>,
+) -> Result<Option<Body>> {
+    if let Some(on_kept_side) = wholly_on_one_side(body, plane, positive)? {
+        return if on_kept_side { Ok(Some(half_space_wholly_on_kept_side(body)?)) } else { Ok(None) };
+    }
+    let tool = plan.build()?.with_face_sources(None);
+    intersect(body, &tool)
+}
+
+/// The part of `body` on one side of `plane`, cut with `tool`, a box from [`half_box`] or
+/// [`body_sized_half_box`], intersected by `intersect`.
+fn half_space_cut(
+    body: &Body,
+    plane: &solidcore_record::Plane,
+    positive: bool,
+    tool: Body,
+    intersect: impl FnOnce(&Body, &Body) -> Result<Option<Body>>,
+) -> Result<(Option<Body>, Body)> {
     // The box's own construction roles describe no face of the design: the cut face has none.
-    let tool = half_box(body, plane, positive)?.with_face_sources(None);
+    let tool = tool.with_face_sources(None);
     // A body whose box lies wholly on one side needs no boolean: all of it, or none, is kept.
     if let Some(on_kept_side) = wholly_on_one_side(body, plane, positive)? {
         if !on_kept_side {
@@ -614,13 +760,9 @@ pub fn half_space(body: &Body, plane: &solidcore_record::Plane, positive: bool) 
         }
         // Its history is the intersection's, over the body and the box: every face and edge the body's own, kept,
         // and none of the box's (its own history describes the step that built it, not this one).
-        let mut kept = <crate::history::History as crate::history::BodyHistory>::identity(body);
-        kept.operands = 2;
-        return Ok((Some(body.clone().with_history(kept, &[body, &tool])?), tool));
+        return Ok((Some(half_space_wholly_on_kept_side(body)?), tool));
     }
-    // Through the router, so a second kernel in the build makes the cut too (solidcore's own
-    // boolean otherwise, as before).
-    Ok((crate::route::boolean(body, &tool, BoolOp::Intersect)?, tool))
+    Ok((intersect(body, &tool)?, tool))
 }
 
 /// The part of `body` inside the extruded section region. The prism is an auxiliary tool, so its
@@ -644,6 +786,17 @@ pub fn intersect_prism(
 /// cutting plane by plane would be one each. Planes its box lies wholly behind are passed over, and none left is no
 /// boolean. Also the region cut with (`None` when no plane cut).
 pub fn behind_planes(body: &Body, planes: &[solidcore_record::Plane]) -> Result<(Option<Body>, Option<Body>)> {
+    behind_planes_with(body, planes, |body, region| boolean(body, region, BoolOp::Intersect))
+}
+
+/// [`behind_planes`], the body's intersection with the region made by `intersect` (the router's
+/// boolean, for a body another kernel holds: that kernel makes it). The region's boxes are
+/// solidcore's, intersected with each other by solidcore.
+pub fn behind_planes_with(
+    body: &Body,
+    planes: &[solidcore_record::Plane],
+    intersect: impl FnOnce(&Body, &Body) -> Result<Option<Body>>,
+) -> Result<(Option<Body>, Option<Body>)> {
     let _span = solidcraft_profile::span("kernel", "behind_planes");
     let mut region: Option<Body> = None;
     for plane in planes {
@@ -655,14 +808,12 @@ pub fn behind_planes(body: &Body, planes: &[solidcore_record::Plane]) -> Result<
         let side = half_box(body, plane, false)?;
         region = Some(match region {
             None => side,
-            Some(r) => {
-                crate::route::boolean(&r, &side, BoolOp::Intersect)?.ok_or_else(|| KernelError::Failed("the planes keep nothing in common".into()))?
-            }
+            Some(r) => boolean(&r, &side, BoolOp::Intersect)?.ok_or_else(|| KernelError::Failed("the planes keep nothing in common".into()))?,
         });
     }
     let Some(region) = region else { return Ok((Some(body.clone()), None)) };
     let region = region.with_face_sources(None);
-    Ok((crate::route::boolean(body, &region, BoolOp::Intersect)?, Some(region)))
+    Ok((intersect(body, &region)?, Some(region)))
 }
 
 /// Whether `body`'s box lies wholly on the kept side of `plane` (`Some(true)`, the side its normal points to when
@@ -670,36 +821,102 @@ pub fn behind_planes(body: &Body, planes: &[solidcore_record::Plane]) -> Result<
 /// the plane counts as on it: a body touching the plane is wholly on one side, as the boolean finds.
 fn wholly_on_one_side(body: &Body, plane: &solidcore_record::Plane, positive: bool) -> Result<Option<bool>> {
     let b = body.exact_bounds()?;
-    let [lo, hi] = crate::measure::box_levels(body, plane)?;
-    let tol = 1e-9 * (1.0 + b.diagonal());
-    if !(lo.is_finite() && hi.is_finite()) {
-        return Ok(None);
+    let levels = crate::measure::box_levels(body, plane)?;
+    Ok(b.half_space_side(levels, None).map(|above| above == positive))
+}
+
+/// Validated extrusion parameters for a half-space box so [`half_space_part`] rejects invalid
+/// frames, out-of-range dimensions, and zero extents before skipping the sweep.
+struct HalfBoxPlan {
+    plane: solidcore_record::Plane,
+    sq: solidcore_record::Region2,
+    lo: f64,
+    hi: f64,
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static HALF_BOX_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn half_box_builds_during<R>(f: impl FnOnce() -> R) -> (R, usize) {
+    let before = HALF_BOX_BUILDS.with(|c| {
+        let v = c.get();
+        c.set(0);
+        v
+    });
+    let out = f();
+    let count = HALF_BOX_BUILDS.with(|c| {
+        let n = c.get();
+        c.set(before);
+        n
+    });
+    (out, count)
+}
+
+impl HalfBoxPlan {
+    fn new(plane: solidcore_record::Plane, c: solidcore_record::Vec2, side: f64, reach: f64, positive: bool) -> Result<Self> {
+        let sq = solidcore_record::Region2 {
+            outer: solidcore_record::Loop2::polygon(&[
+                solidcore_record::Vec2::new(c.x - side, c.y - side),
+                solidcore_record::Vec2::new(c.x + side, c.y - side),
+                solidcore_record::Vec2::new(c.x + side, c.y + side),
+                solidcore_record::Vec2::new(c.x - side, c.y + side),
+            ]),
+            holes: vec![],
+        };
+        let (lo, hi) = if positive { (0.0, reach) } else { (-reach, 0.0) };
+        crate::build::check_extrude_inputs(&plane, std::slice::from_ref(&sq), lo, hi)?;
+        crate::build::region_ok(&sq)?;
+        Ok(Self { plane, sq, lo, hi })
     }
-    let (above, below) = (lo >= -tol, hi <= tol);
-    Ok(match (above, below) {
-        (true, false) => Some(positive),
-        (false, true) => Some(!positive),
-        _ => None,
-    })
+
+    fn build(&self) -> Result<Body> {
+        let _span = solidcraft_profile::span("kernel", "half_box");
+        #[cfg(test)]
+        HALF_BOX_BUILDS.with(|c| c.set(c.get() + 1));
+        crate::build::extrude(&self.plane, std::slice::from_ref(&self.sq), self.lo, self.hi)?
+            .pop()
+            .ok_or_else(|| KernelError::Failed("half space".into()))
+    }
+}
+
+fn half_box_plan(body: &Body, plane: &solidcore_record::Plane, positive: bool) -> Result<HalfBoxPlan> {
+    // A body another kernel holds is checked without making its record: only its box is read
+    // here (its kernel's), and the boolean that cuts it asks for what else it needs.
+    if body.held_body().is_some() {
+        body.require_brep_query("split")?;
+    } else {
+        body.require_brep("split")?;
+    }
+    let bb = body.exact_bounds()?;
+    let reach = (bb.diagonal() + plane.origin.dist(bb.center())) * 2.0 + body.size();
+    let c = plane.to_local(bb.center());
+    HalfBoxPlan::new(*plane, c, reach, reach, positive)
 }
 
 /// A box covering everything of `body` on one side of a plane, its start cap in the plane.
 pub(crate) fn half_box(body: &Body, plane: &solidcore_record::Plane, positive: bool) -> Result<Body> {
+    half_box_plan(body, plane, positive)?.build()
+}
+
+/// A box covering everything of `body` on one side of a plane, its start cap in the plane, sized
+/// from the body alone (see [`half_space_body_sized`]).
+fn body_sized_half_box(body: &Body, plane: &solidcore_record::Plane, positive: bool) -> Result<Body> {
     body.require_brep("split")?;
     let bb = body.exact_bounds()?;
-    let reach = (bb.diagonal() + plane.origin.dist(bb.center())) * 2.0 + body.size();
-    let c = plane.to_local(bb.center());
-    let sq = solidcore_record::Region2 {
-        outer: solidcore_record::Loop2::polygon(&[
-            solidcore_record::Vec2::new(c.x - reach, c.y - reach),
-            solidcore_record::Vec2::new(c.x + reach, c.y - reach),
-            solidcore_record::Vec2::new(c.x + reach, c.y + reach),
-            solidcore_record::Vec2::new(c.x - reach, c.y + reach),
-        ]),
-        holes: vec![],
-    };
-    let (lo, hi) = if positive { (0.0, reach) } else { (-reach, 0.0) };
-    crate::build::extrude(plane, std::slice::from_ref(&sq), lo, hi)?.pop().ok_or_else(|| KernelError::Failed("half space".into()))
+    // The same plane, its origin moved to the body's centre seen along the normal: the square
+    // only has to cover the body around that point, and along the normal the box has to reach
+    // past the body's farthest point. Neither depends on where the plane's origin sits, in the
+    // plane or not, so a body or a plane origin far from the world origin is not refused for that.
+    let frame = solidcore_record::Plane { origin: plane.to_world(plane.to_local(bb.center())), ..*plane };
+    let side = bb.diagonal() * 2.0;
+    let reach = (bb.diagonal() + plane.height(bb.center()).abs()) * 2.0;
+    if ![side, reach].iter().all(|&x| crate::build::build_parameter_in_range(x)) {
+        return Err(KernelError::HalfSpaceOutOfRange);
+    }
+    HalfBoxPlan::new(frame, solidcore_record::Vec2::new(0.0, 0.0), side, reach, positive)?.build()
 }
 
 #[cfg(test)]
