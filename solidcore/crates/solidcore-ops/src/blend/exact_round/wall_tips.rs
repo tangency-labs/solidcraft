@@ -24,6 +24,7 @@ use solidcore_convert::record_surface;
 use solidcore_record::brep::{
     self as r, Curve2, Edge, Face, Loop, OrientedEdge, OrientedFace, Shell, Vertex,
 };
+use std::sync::{Mutex, PoisonError};
 
 /// A use's pcurve over its edge's `interval` for the kernel to make ([`Rounded::bare`]).
 fn bare_over(interval: [f64; 2]) -> Curve2 {
@@ -123,6 +124,25 @@ fn whole<'a>(input: &'a Input<'_>, rim: &'a Rim) -> Option<Vec<EdgeShape<'a>>> {
     Some(out)
 }
 
+/// Whether the rounds of `rims` have room beside each other.
+fn clear_of_each_other(input: &Input<'_>, rims: &[Rim], radius: f64) -> Option<bool> {
+    let rec = input.rec;
+    for (i, a) in rims.iter().enumerate() {
+        for b in rims.iter().skip(i + 1) {
+            // rounds on two caps (the top and the bottom of one wall): both balls' reach
+            let clear = if a.cap == b.cap {
+                contacts_apart(&contact(a)?, &contact(b)?, radius, rec.tolerance)
+            } else {
+                rims_apart(&whole(input, a)?, &whole(input, b)?, radius, rec.tolerance)
+            };
+            if !clear {
+                return Some(false);
+            }
+        }
+    }
+    Some(true)
+}
+
 /// Whether nothing else of the body comes within `radius` of the rims, nor of the rims carried
 /// on where their rounds run on past an end, and no two rounds meet: each covers its cap from
 /// its rim to its contact there and nothing more, so two on one cap are apart where those
@@ -163,19 +183,6 @@ fn clear(input: &Input<'_>, rims: &[Rim], radius: f64) -> Option<bool> {
             })
         })
         .collect::<Option<_>>()?;
-    for (i, a) in rims.iter().enumerate() {
-        for b in rims.iter().skip(i + 1) {
-            // rounds on two caps (the top and the bottom of one wall): both balls' reach
-            let clear = if a.cap == b.cap {
-                contacts_apart(&contact(a)?, &contact(b)?, radius, rec.tolerance)
-            } else {
-                rims_apart(&whole(input, a)?, &whole(input, b)?, radius, rec.tolerance)
-            };
-            if !clear {
-                return Some(false);
-            }
-        }
-    }
     let mut reach: Vec<(usize, f64)> = Vec::new();
     for rim in rims {
         reach.push((rim.edge as usize, radius));
@@ -364,7 +371,7 @@ fn rims_with_room(input: &Input<'_>, picked: &[u32], radius: f64) -> Option<Vec<
     }
     // with no tip the ball fits: whatever refused the round is not this module's to answer
     let tipped = |r: &Rim| r.round.pieces.iter().any(|p| p.tip);
-    if !rims.iter().any(tipped) || !clear(input, &rims, radius)? {
+    if !rims.iter().any(tipped) || !clear_of_each_other(input, &rims, radius)? {
         return None;
     }
     Some(rims)
@@ -375,6 +382,9 @@ fn rims_with_room(input: &Input<'_>, picked: &[u32], radius: f64) -> Option<Vec<
 fn round_rims(input: &Input<'_>, picked: &[u32], radius: f64) -> Option<Rounded> {
     let rec = input.rec;
     let rims = rims_with_room(input, picked, radius)?;
+    if !clear(input, &rims, radius)? {
+        return None;
+    }
     let mut out = rec.clone();
     let (mut made, mut touched) = (Vec::new(), Vec::new());
     for rim in &rims {
@@ -481,6 +491,17 @@ pub(crate) fn may_be_rims(
     })
 }
 
+/// What [`largest`] found last: an application asks for one refused round several times over,
+/// turning its corners another way each time, and its rims have the same room every time.
+struct Last {
+    body: r::Brep,
+    picked: Vec<u32>,
+    sizes: [u64; 2],
+    largest: Option<f64>,
+}
+
+static LAST: Mutex<Option<Last>> = Mutex::new(None);
+
 /// The largest radius under `asked`, and over `fits`, whose round of `edges` has room here, by
 /// the geometry alone: the sizes a search for the largest that fits takes
 /// ([`crate::fit_step`]), halved between one with room and one without. `None` where none is
@@ -525,9 +546,30 @@ pub(crate) fn largest(
         let (Some(at), Some(input)) = (at, read(&rec)) else {
             return Ok(None);
         };
-        Ok(largest_with_room(asked, fits, |r| {
-            round_rims(&input, &at, r).is_some()
-        }))
+        let sizes = [asked.to_bits(), fits.to_bits()];
+        // not held while the search runs: another thread's fillet does not wait for this one's
+        let known = LAST
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .filter(|l| l.sizes == sizes && l.picked == at && l.body == rec)
+            .map(|l| l.largest);
+        if let Some(largest) = known {
+            return Ok(largest);
+        }
+        let largest = largest_with_room(
+            asked,
+            fits,
+            |r| rims_with_room(&input, &at, r).is_some(),
+            |r| round_rims(&input, &at, r).is_some(),
+        );
+        *LAST.lock().unwrap_or_else(PoisonError::into_inner) = Some(Last {
+            body: rec.clone(),
+            picked: at,
+            sizes,
+            largest,
+        });
+        Ok(largest)
     })
 }
 

@@ -3855,8 +3855,8 @@ fn blend_impl_tried(
 }
 
 /// `refused`, a constant round's refusal as too large at `asked`, naming the largest radius that
-/// has room past its wall's tips ([`exact_round::wall_tips`]) where one larger than it names has
-/// and builds: the ball's own limit in the wall's bends is no limit there. Else `refused`.
+/// has room past its wall's tips ([`exact_round::wall_tips`]) where one larger than it names
+/// has: the ball's own limit in the wall's bends is no limit there. Else `refused`.
 ///
 /// # Errors
 /// A stop.
@@ -3865,10 +3865,8 @@ fn room_past_wall_tips(
     order: Option<&crate::Order>,
     edges: &[usize],
     asked: f64,
-    options: BlendOptions,
     refused: Error,
 ) -> Result<Error> {
-    use exact_round::wall_tips::{largest, try_wall_tips};
     let Error::TooLarge {
         size: fits,
         kind,
@@ -3881,33 +3879,12 @@ fn room_past_wall_tips(
         return Ok(refused);
     };
     let stop = |e: &Error| matches!(e, Error::Cancelled | Error::OutOfFuel { .. });
-    let size = match largest(body, order, edges, asked, fits) {
+    let size = match exact_round::wall_tips::largest(body, order, edges, asked, fits) {
         Ok(Some(size)) => size,
         Err(e) if stop(&e) => return Err(e),
         Ok(None) | Err(_) => return Ok(refused),
     };
-    // a search builds the size named itself; any other caller is named one that builds
-    if !estimated_sizes() {
-        let copied = match order {
-            Some(o) => body.copy_with_order(o).map(|(c, m)| (c, Some(m))),
-            None => body.copy().map(|c| (c, None)),
-        };
-        let Ok((copy, mapped)) = copied else {
-            return Ok(refused);
-        };
-        match try_wall_tips(
-            &copy,
-            mapped.as_ref(),
-            edges,
-            size,
-            options.contract,
-            options.judge,
-        ) {
-            Ok(Some(_)) => {}
-            Err(e) if stop(&e) => return Err(e),
-            Ok(None) | Err(_) => return Ok(refused),
-        }
-    }
+    // not built here: the blend builds a size before it names it as one that builds
     Ok(Error::TooLarge {
         size,
         kind,
@@ -4899,9 +4876,7 @@ fn blend_routes(
                 }
                 Ok(None) | Err(_) => {
                     crate::session::note_back(note);
-                    Err(room_past_wall_tips(
-                        body, order, edges, radius, options, refused,
-                    )?)
+                    Err(room_past_wall_tips(body, order, edges, radius, refused)?)
                 }
             }
         }

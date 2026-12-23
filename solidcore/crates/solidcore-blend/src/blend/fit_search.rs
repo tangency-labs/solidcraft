@@ -79,7 +79,24 @@ pub fn candidate_under(bound: f64, size: f64, past: f64) -> Option<f64> {
 /// [`largest_that_fits`] takes: one is looked for a fifth smaller each time, then the steps
 /// between it and the one refused before it are halved. For a test that builds nothing. `None`
 /// where none is found.
-pub fn largest_with_room(size: f64, past: f64, mut room: impl FnMut(f64) -> bool) -> Option<f64> {
+///
+/// `likely` is a quicker test that holds wherever `room` does: the search is made on it, and on
+/// `room` only where that does not hold for the size found.
+pub fn largest_with_room(
+    size: f64,
+    past: f64,
+    likely: impl FnMut(f64) -> bool,
+    mut room: impl FnMut(f64) -> bool,
+) -> Option<f64> {
+    let found = search_room(size, past, likely)?;
+    if room(found) {
+        return Some(found);
+    }
+    search_room(size, past, room)
+}
+
+/// [`largest_with_room`] on one test.
+fn search_room(size: f64, past: f64, mut room: impl FnMut(f64) -> bool) -> Option<f64> {
     if !(size.is_finite() && size > 1e-6) {
         return None;
     }
