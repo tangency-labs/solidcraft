@@ -3256,6 +3256,10 @@ impl Surface {
             if let (SurfaceKind::Plane(plane), Some(nurb)) = (self.kind(), nurb) {
                 let (origin, normal, _) = plane.is_planar();
                 let answers = gap_sols.as_slice();
+                let on_face = |p: Point3| {
+                    uv_domain
+                        .contains_point(plane.project_point_to_uv_domain(p), distance_tolerance)
+                };
                 let left_out = super::plane_crossings::crossings_left_out(
                     k,
                     curve,
@@ -3263,6 +3267,7 @@ impl Surface {
                     gap,
                     (origin, normal),
                     distance_tolerance,
+                    on_face,
                     |crossing| {
                         answers.iter().any(|sol| {
                             let [start, ..] = sol.start.parameters;
@@ -3277,8 +3282,7 @@ impl Surface {
                     },
                 )?;
                 for crossing in left_out {
-                    let at = plane.project_point_to_uv_domain(curve.evaluate_point(k, crossing.t)?);
-                    if !uv_domain.contains_point(at, distance_tolerance) {
+                    if !on_face(curve.evaluate_point(k, crossing.t)?) {
                         continue;
                     }
                     let reach = 0.25 * crossing.alone;

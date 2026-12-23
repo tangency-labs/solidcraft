@@ -99,14 +99,31 @@ fn bernstein_over(own: &[f64], knots: &[f64], lo: f64, hi: f64) -> Option<Vec<f6
         .collect()
 }
 
+/// A stretch of a curve between two places where it meets a plane, on one side of it and farther
+/// from it than the tolerance somewhere.
+struct Excursion {
+    /// The parameters of the two places (or an end of the interval looked at).
+    between: [f64; 2],
+    /// Whether it is on the side the plane's normal points to.
+    above: bool,
+}
+
 /// Where `curve`, whose control points are `nurb`'s, goes through the plane through `origin`
-/// with unit normal `normal` inside `interval`, and is farther than `tolerance` from it on both
-/// sides before it meets the plane again: at each of these there is a crossing, whatever else is
-/// near. `known` tells which of them are already found; those are left out.
+/// with unit normal `normal` inside `interval`, and is farther than four times `tolerance` from it
+/// on both sides before it meets the plane again: at each of these there is a crossing, whatever
+/// else is near. A side that rises less than that lies on the plane as far as the bodies' own
+/// tolerances tell, and the vertices and faces such a crossing makes are too close to its
+/// neighbours to stand. `known` tells which crossings are already found; those are left out.
+///
+/// None at all where the curve changes sides along a stretch that lies on the plane, at a place
+/// `on_face` accepts (it is given the ends of the stretch). The faces are not split along such a
+/// stretch, so their pieces lie on both sides of each other there; that is refused while the split
+/// is not made anywhere, and with the other crossings made it could pass for a sound body.
 ///
 /// # Errors
 ///
 /// Those of the curve's evaluation.
+#[allow(clippy::too_many_arguments)] // the solve's own values, each used once
 pub(super) fn crossings_left_out(
     k: &Kernel,
     curve: &Curve,
@@ -114,6 +131,7 @@ pub(super) fn crossings_left_out(
     interval: &Extent1d,
     (origin, normal): (Point3, Vec3),
     tolerance: f64,
+    on_face: impl Fn(Point3) -> bool,
     known: impl Fn(&Crossing) -> bool,
 ) -> Result<Vec<Crossing>> {
     let Ok(normal) = normal.unitize() else {
@@ -122,8 +140,25 @@ pub(super) fn crossings_left_out(
     let Some(at) = meetings(nurb, interval, origin, normal) else {
         return Ok(Vec::new());
     };
-    // the height farthest from the plane between `a` and `b`
-    let farthest = |a: f64, b: f64| -> Result<f64> {
+    // nothing to look at where the solve has an answer at every place
+    let place = |t: f64, before: Option<f64>, after: Option<f64>| Crossing {
+        t,
+        alone: (t - before.unwrap_or_else(|| interval.min()))
+            .min(after.unwrap_or_else(|| interval.max()) - t),
+    };
+    if at.iter().enumerate().all(|(i, &t)| {
+        let before = i.checked_sub(1).and_then(|i| at.get(i).copied());
+        known(&place(t, before, at.get(i + 1).copied()))
+    }) {
+        return Ok(Vec::new());
+    }
+    let mut ends = vec![interval.min()];
+    ends.extend(at);
+    ends.push(interval.max());
+    let mut excursions = Vec::new();
+    for pair in ends.windows(2) {
+        let &[a, b] = pair else { continue };
+        // the height farthest from the plane between the two
         let mut far = 0.0_f64;
         for i in 1..SAMPLES {
             let s = f64::from(i) / f64::from(SAMPLES);
@@ -132,25 +167,32 @@ pub(super) fn crossings_left_out(
                 far = h;
             }
         }
-        Ok(far)
-    };
+        if far.abs() > 4.0 * tolerance {
+            excursions.push(Excursion {
+                between: [a, b],
+                above: far > 0.0,
+            });
+        }
+    }
     let mut left_out = Vec::new();
-    for (i, &t) in at.iter().enumerate() {
-        let before = i
-            .checked_sub(1)
-            .and_then(|i| at.get(i).copied())
-            .unwrap_or_else(|| interval.min());
-        let after = at.get(i + 1).copied().unwrap_or_else(|| interval.max());
-        let crossing = Crossing {
-            t,
-            alone: (t - before).min(after - t),
-        };
-        if crossing.alone.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) || known(&crossing)
-        {
+    for pair in excursions.windows(2) {
+        let [before, after] = pair else { continue };
+        if before.above == after.above {
             continue;
         }
-        let (a, b) = (farthest(before, t)?, farthest(t, after)?);
-        if a.abs() > tolerance && b.abs() > tolerance && (a > 0.0) != (b > 0.0) {
+        let ([start, from], [to, end]) = (before.between, after.between);
+        if to > from {
+            let (p, q) = (curve.evaluate_point(k, from)?, curve.evaluate_point(k, to)?);
+            // (a crossing at a knot is a root of both its spans, a rounding apart)
+            if p.distance(q) > tolerance {
+                if on_face(p) || on_face(q) {
+                    return Ok(Vec::new());
+                }
+                continue;
+            }
+        }
+        let crossing = place(from, Some(start), Some(end));
+        if !known(&crossing) {
             left_out.push(crossing);
         }
     }
