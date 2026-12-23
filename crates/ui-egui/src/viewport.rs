@@ -9742,7 +9742,7 @@ fn dialog_missed(app: &mut SolveApp, proj: &Proj, p: Pos2, hits: &[Hit]) {
 /// dialog took over) ends here, so the model does not stay behind its sketch until the next command.
 /// Not while CAD input is held back (an issue report's capture): a release then belongs to the
 /// report, and the drag continues afterwards.
-fn end_lost_sketch_drag(app: &mut SolveApp, ui: &egui::Ui) {
+pub(crate) fn end_lost_sketch_drag(app: &mut SolveApp, ui: &egui::Ui) {
     if crate::ui_kit::input_blocked() || ui.input(|i| i.pointer.primary_down()) {
         return;
     }

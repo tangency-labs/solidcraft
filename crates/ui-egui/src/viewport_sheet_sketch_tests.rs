@@ -103,6 +103,103 @@ fn a_point_dragged_on_a_sheet_is_one_step_to_undo() {
     }
 }
 
+/// Presses the sketch's point `from` and moves to `to` in five frames, the button still down.
+fn press_and_move(h: &mut Harness, from: [f64; 2], to: [f64; 2]) {
+    let mut screen = |point: [f64; 2]| h.at(&at(point)).map(|[x, y]| pos2(x as f32, y as f32)).unwrap();
+    let (a, b) = (screen(from), screen(to));
+    let press = egui::Event::PointerButton { pos: a, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() };
+    h.frame_with(vec![egui::Event::PointerMoved(a)]);
+    h.frame_with(vec![press]);
+    for step in 1..=5 {
+        h.frame_with(vec![egui::Event::PointerMoved(a + (b - a) * (step as f32 / 5.0))]);
+    }
+}
+
+fn release(h: &mut Harness, at_point: egui::Pos2) {
+    let up = egui::Event::PointerButton { pos: at_point, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() };
+    h.frame_with(vec![up]);
+    h.frames(3);
+}
+
+/// While a point is dragged on a sheet the design isn't touched and nothing is rebuilt: only the sketch
+/// in hand is solved. Letting go saves the drag in one step, still without rebuilding the model.
+#[test]
+fn a_drag_on_a_sheet_rebuilds_nothing() {
+    for place in PLACES {
+        let mut h = sketching(place);
+        h.app.run("sketch.line", json!({"points": [[10, 10], [30, 25]]})).unwrap();
+        h.frames(3);
+        let (doc, steps, built) = (h.app.session.doc.clone(), h.app.session.undo.len(), h.app.session.evaluation_count());
+        press_and_move(&mut h, [30.0, 25.0], [40.0, 12.0]);
+        assert!(crate::viewport::sketch_dragging(&h.app), "{place:?}: the point is held");
+        let live = h.app.session.sheet_sketch_drag().unwrap_or_else(|| panic!("{place:?}: no working copy")).clone();
+        assert!(live.sketch.points.iter().any(|p| close([p.pos.x, p.pos.y], [40.0, 12.0], 1.0)), "{place:?}: the line follows the pointer");
+        assert!(std::sync::Arc::ptr_eq(&doc, &h.app.session.doc), "{place:?}: the design is saved to while dragging");
+        assert_eq!((h.app.session.undo.len(), h.app.session.evaluation_count()), (steps, built), "{place:?}");
+        let [x, y] = h.at(&at([40.0, 12.0])).unwrap();
+        release(&mut h, pos2(x as f32, y as f32));
+        assert!(!crate::viewport::sketch_dragging(&h.app) && h.app.session.sheet_sketch_drag().is_none(), "{place:?}");
+        assert!(close(lines(&h)[0][1], [40.0, 12.0], 1.0), "{place:?}: {:?}", lines(&h));
+        assert_eq!((h.app.session.undo.len(), h.app.session.evaluation_count()), (steps + 1, built), "{place:?}");
+    }
+}
+
+/// A sketch closed under a drag, by a script or an agent, ends the drag at the button's release. The
+/// next sketch opens with nothing held, and the model has no new step.
+#[test]
+fn a_sketch_closed_under_a_drag_lets_go_of_it() {
+    for close_with in ["sketch.finish", "sketch.cancel"] {
+        let mut h = sketching(Place::Sheet);
+        h.app.run("sketch.line", json!({"points": [[10, 10], [30, 25]]})).unwrap();
+        h.frames(3);
+        let features = h.app.session.doc.features.len();
+        press_and_move(&mut h, [30.0, 25.0], [40.0, 12.0]);
+        assert!(crate::viewport::sketch_dragging(&h.app), "{close_with}: the point is held");
+        h.app.run(close_with, json!({})).unwrap();
+        h.frames(2);
+        release(&mut h, pos2(400.0, 300.0));
+        assert!(!crate::viewport::sketch_dragging(&h.app), "{close_with}: the drag is over");
+        assert!(h.app.session.sheet_sketch_drag().is_none() && h.app.session.active_sheet_sketch.is_none(), "{close_with}");
+        assert_eq!(h.app.session.doc.features.len(), features, "{close_with}");
+    }
+}
+
+/// A line drawn with the mouse is where the printed one is, to a hundredth of a millimetre, however
+/// near the sheet is seen.
+#[test]
+fn a_line_is_drawn_where_it_prints_at_every_zoom() {
+    for place in PLACES {
+        let mut h = sketching(place);
+        h.app.run("sketch.line", json!({"points": [[5, 2], [35, 20]], "infer": false})).unwrap();
+        h.frames(3);
+        for zoom in [0.25, 1.0, 4.0] {
+            crate::drawing_sheet_page::set_navigation_zoom(&mut h.app, zoom);
+            h.frames(3);
+            let percent = crate::drawing_sheet_page::navigation_percent(&h.app);
+            assert!((f64::from(percent) - zoom * 100.0).abs() < 0.5, "{place:?}: seen at {percent} %, not {zoom}");
+            let mut on_paper = |point: [f64; 2]| {
+                let [x, y] = h.at(&at(point)).unwrap();
+                let (sheet, p) = crate::drawing_sheet_page::paper_under(&h.app, pos2(x as f32, y as f32)).unwrap();
+                (sheet, [p.x, p.y])
+            };
+            let ((sheet, a), (_, b)) = (on_paper([5.0, 2.0]), on_paper([35.0, 20.0]));
+            let shown = solidcraft_engine::drawing_scene::extract(&mut h.app.session, sheet).unwrap();
+            let printed = shown.scene.groups.iter().flat_map(|group| &group.items).any(|item| match item {
+                solidcraft_engine::geom::paper::Item::Stroke { path, .. } => match path.as_slice() {
+                    [segment] => {
+                        let (from, to) = (segment.start(), segment.end());
+                        let is = |one: [f64; 2], other: [f64; 2]| close([from.x, from.y], one, 0.01) && close([to.x, to.y], other, 0.01);
+                        is(a, b) || is(b, a)
+                    }
+                    _ => false,
+                },
+                _ => false,
+            });
+            assert!(printed, "{place:?} at {zoom}: no printed line from {a:?} to {b:?}");
+        }
+    }
+}
+
 /// A view's sketch is seen where it prints: half size and turned with its view.
 #[test]
 fn a_views_sketch_is_seen_at_its_views_scale_and_turn() {

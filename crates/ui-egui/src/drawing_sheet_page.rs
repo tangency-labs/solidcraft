@@ -1154,8 +1154,14 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
             let canvas = crate::viewport::sheet_sketch::Canvas { resp: &response, painter: &painter, input: sketch_input.as_ref() };
             crate::viewport::sheet_sketch::show(app, ui, &canvas);
         });
-    } else if sketching && !working {
-        hint(&painter, free_area(app, canvas), &tr!(app, "sketch_sheet.view_not_drawn"));
+    } else {
+        // The sketch was closed, or its view went, under a drag: the button's release ends the drag.
+        if owns_tools {
+            crate::viewport::end_lost_sketch_drag(app, ui);
+        }
+        if sketching && !working {
+            hint(&painter, free_area(app, canvas), &tr!(app, "sketch_sheet.view_not_drawn"));
+        }
     }
     let first_lines = waiting_views(&painter, &at, &drawing, &view);
     // Views a deferred drawing holds stay out of date without being worked on: their words say so.
