@@ -4514,7 +4514,7 @@ mod tests {
         let two = Some(StationRule::EqualSetback([0.4, 0.25]));
         let angle = Some(StationRule::HeldAngle(HeldAngle {
             distance: 0.4,
-            angle: 0.5,
+            angle: 0.05,
             second: true,
         }));
         let shared = Some(StationRule::SharedProfile(SharedProfile::sample()));
