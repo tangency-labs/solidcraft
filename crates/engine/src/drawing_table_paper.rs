@@ -223,6 +223,7 @@ fn rows_of(s: &Session, d: &Drawing, record: &SheetTable) -> std::result::Result
     let reading = d.balloons_by_list();
     let counts: HashMap<String, usize> = balloons_by_row(reading.get(&record.id).map_or(&[], Vec::as_slice), &listed, &tree).into_iter().collect();
     names_in(d.words_language(), &mut listed.rows);
+    materials_in(d, &mut listed.rows, &mut HashMap::new());
     let hardware = if list.hardware { tree.press_in_hardware(&listed) } else { Vec::new() };
     let mut rows = list.rows_with(&listed, s.doc.drawing_units(d), d.decimal_marker(), &hardware, &|kind| {
         crate::paper_words::hardware_name(d.words_language(), kind).to_string()
@@ -249,6 +250,24 @@ fn names_in(language: &str, rows: &mut [bom::Row]) {
             *name = printed;
         }
         names_in(language, &mut row.children);
+    }
+}
+
+/// `rows` and the rows under them, each material and finish as drawing `d` prints it
+/// ([`crate::paper_words::material_name`], [`crate::paper_words::finish`]), as its title block does.
+/// `finishes` holds the ones met so far, as many rows share a few.
+fn materials_in(d: &Drawing, rows: &mut [bom::Row], finishes: &mut HashMap<String, String>) {
+    for row in rows {
+        for material in &mut row.materials {
+            *material = crate::paper_words::material_name(d, material).into_owned();
+        }
+        if !finishes.contains_key(&row.finish) {
+            finishes.insert(row.finish.clone(), crate::paper_words::finish(d, &row.finish).into_owned());
+        }
+        if let Some(printed) = finishes.get(&row.finish) {
+            row.finish.clone_from(printed);
+        }
+        materials_in(d, &mut row.children, finishes);
     }
 }
 

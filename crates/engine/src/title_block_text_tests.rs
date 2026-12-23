@@ -298,6 +298,81 @@ fn the_material_and_finish_cells_read_the_part_and_a_single_part_designs_own() {
     assert_eq!(text(&mut s, "finish"), json!("Zinc plate"), "the free property still shows");
 }
 
+/// SolidCraft's own materials and finishes print in the drawing's language wherever a sheet shows them
+/// (#22084): in the title block, in a parts list and in a note, whichever language the finish was picked
+/// in, while the design keeps what it has. A material the design defines and a finish someone typed
+/// print as they are, and no design can define a material by one of SolidCraft's names.
+#[test]
+fn library_materials_and_common_finishes_print_in_the_drawings_language_all_over_the_sheet() {
+    crate::paper_words::install_test_catalogs();
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 50, "height": 20, "body_name": "Block"}));
+    assert!(s.execute("material.create", &json!({"name": "Steel", "density_g_cm3": 1})).is_err(), "one of SolidCraft's names");
+    run(&mut s, "material.create", json!({"name": "Steel 4140", "density_g_cm3": 7.85}));
+    let shown = |s: &mut Session, language: &str| {
+        run(s, "drawing.set", json!({"language": language}));
+        let d = s.drawing("test").unwrap().clone();
+        let scene = build(s, &d, d.sheets[0].id).unwrap().scene;
+        let words = |kind: ObjectKind| {
+            let items = scene.groups.iter().filter(move |g| g.kind == kind).flat_map(|g| &g.items);
+            items.filter_map(|item| if let Item::Text(run) = item { Some(run.text.clone()) } else { None }).collect::<Vec<_>>()
+        };
+        [words(ObjectKind::TitleBlock), words(ObjectKind::Table), words(ObjectKind::Note)]
+    };
+    for (material, finish, in_french, in_german) in [
+        ("Steel", "Eloxiert, schwarz", ["Acier", "Anodisation, noire"], ["Stahl", "Eloxiert, schwarz"]),
+        ("Steel 4140", "Anodised 15 µm, black", ["Steel 4140", "Anodised 15 µm, black"], ["Steel 4140", "Anodised 15 µm, black"]),
+    ] {
+        run(&mut s, "material.assign", json!({"bodies": ["Block"], "material": material}));
+        run(&mut s, "document.metadata.set", json!({"values": {"finish": finish}}));
+        run(&mut s, "drawing.create", json!({"name": material}));
+        let sheet = solidcraft_doc::ids::encode(s.drawing("test").unwrap().sheets[0].id);
+        let list = run(&mut s, "drawing.table.add", json!({"sheet": sheet, "kind": "parts_list"}))["table"].clone();
+        let id = solidcraft_doc::ids::decode(list.as_str().unwrap()).unwrap();
+        let columns = s.drawing("test").unwrap().tables.by_id(id).unwrap().table.columns.clone();
+        let mut columns = serde_json::to_value(&columns).unwrap();
+        let mut added = columns.as_array().unwrap().iter().find(|c| c["name"] == "material").unwrap().clone();
+        added["name"] = json!("finish");
+        added["content"] = serde_json::from_str(&added["content"].to_string().replace("material", "finish")).unwrap();
+        columns.as_array_mut().unwrap().push(added);
+        run(&mut s, "drawing.table.edit", json!({"table": list, "set": {"columns": columns}}));
+        for (key, y) in [("material", 200.0), ("finish", 220.0)] {
+            let content = json!([{"field": {"source": "component", "key": key}}]);
+            run(&mut s, "drawing.note.add", json!({"anchor": {"sheet": sheet}, "at": [60.0, y], "content": content}));
+        }
+        for (language, words) in [("fr", in_french), ("de", in_german)] {
+            for (place, printed) in ["title block", "parts list", "notes"].iter().zip(shown(&mut s, language)) {
+                for word in words {
+                    assert!(printed.iter().any(|text| text == word), "{word} in the {place} in {language}: {printed:?}");
+                }
+            }
+        }
+        assert_eq!((s.doc.body_material("Block").as_str(), s.doc.metadata.finish()), (material, Some(finish)), "the design keeps its own");
+        run(&mut s, "drawing.close", json!({}));
+    }
+}
+
+/// A drawing saved by 0.69.0 prints its material and finish as that release did, letter for letter, until
+/// its language is set (#22084).
+#[test]
+fn a_drawing_saved_by_0_69_0_keeps_its_material_and_finish_until_its_language_is_set() {
+    crate::paper_words::install_test_catalogs();
+    let (mut s, ..) = saved_by_0_69_0(|design| {
+        design["metadata"] = json!({"material": "Steel", "finish": "Eloxiert, schwarz"});
+        design["drawings"][0]["language"] = json!("fr");
+    });
+    let shown = |s: &mut Session| {
+        let cells = cells(s);
+        ["material", "finish"].map(|name| cells.iter().find(|cell| cell["name"] == name).unwrap()["text"].as_str().unwrap().to_string())
+    };
+    // The file's sheet may document nothing: the design, then.
+    let source = solidcraft_doc::ids::encode(s.drawing("test").unwrap().sources[0].id);
+    run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "documents": {"source": source, "component": 0}}));
+    assert_eq!(shown(&mut s), ["Steel", "Eloxiert, schwarz"]);
+    run(&mut s, "drawing.set", json!({"language": "fr"}));
+    assert_eq!(shown(&mut s), ["Acier", "Anodisation, noire"]);
+}
+
 /// A cell that shows a logo shows it in place of its value: its label stays, nothing typed over the
 /// cell or read by its field is drawn over the picture, and `drawing.inspect` lists no text for it.
 /// The typed text is kept, not drawn: with the logo taken off, it shows again.

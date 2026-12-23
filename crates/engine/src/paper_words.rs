@@ -15,10 +15,14 @@
 //!   (`Untitled`, `Sketch1`, `Body2`, `Component3`), which the screen and paper both ask: the
 //!   screen in its display order, paper ([`given_name`]) in reading order. So a design never named
 //!   prints "Sans titre" in a French drawing's Title cell and parts list, as its tab says.
+//! - [`material_name`] and [`finish`] are the one rule for SolidCraft's own materials and the finishes
+//!   its list offers, in a title block, a parts list and a note alike (#22084): the whole text, exactly
+//!   one of them, prints in the drawing's language, and what the design saves never changes.
 //!
 //! **Cost:** a message is a search of the installed catalogs' list (about 40) and a map lookup, about
 //! 40 a sheet, each time a sheet's text is laid out, never per frame. A name is three prefix checks,
-//! and a lookup only when it is a default name.
+//! and a lookup only when it is a default name. A finish is nine lookups in each catalog, once for each
+//! finish a sheet shows.
 
 use std::borrow::Cow;
 use std::sync::LazyLock;
@@ -97,6 +101,65 @@ pub fn default_name<'m>(text: &str, message: impl FnOnce(&'static str) -> Option
         }
     }
     None
+}
+
+/// SolidCraft's own materials, each by the name its library gives it, which the design saves, and the
+/// message that says it in a language (#22084).
+const MATERIAL_NAMES: [(&str, &str); 13] = [
+    ("Steel", "drawing.paper.material.steel"),
+    ("Stainless Steel", "drawing.paper.material.stainless_steel"),
+    ("Aluminum", "drawing.paper.material.aluminum"),
+    ("Brass", "drawing.paper.material.brass"),
+    ("Copper", "drawing.paper.material.copper"),
+    ("Titanium", "drawing.paper.material.titanium"),
+    ("Cast Iron", "drawing.paper.material.cast_iron"),
+    ("ABS Plastic", "drawing.paper.material.abs"),
+    ("PLA", "drawing.paper.material.pla"),
+    ("Nylon", "drawing.paper.material.nylon"),
+    ("Polycarbonate", "drawing.paper.material.polycarbonate"),
+    ("Oak", "drawing.paper.material.oak"),
+    ("Glass", "drawing.paper.material.glass"),
+];
+
+/// The common finishes the finish field offers, in its order: the messages that say each in a
+/// language. A design saves the words picked, in the language SolidCraft showed then, so one reworded
+/// here prints as saved in a design that has the old words.
+pub const COMMON_FINISHES: [&str; 9] = [
+    "ui.finish.common.powder_coat_matt",
+    "ui.finish.common.powder_coat_gloss",
+    "ui.finish.common.zinc_plate",
+    "ui.finish.common.galvanized",
+    "ui.finish.common.anodized_clear",
+    "ui.finish.common.anodized_black",
+    "ui.finish.common.passivated",
+    "ui.finish.common.brushed",
+    "ui.finish.common.mill",
+];
+
+/// Material `name` as drawing `d` prints it (#22084): one of SolidCraft's own in the drawing's language,
+/// or as its library names it where that language has no word for it; any other name as given. Only the
+/// whole name, as the library spells it: a design can't have a material of its own by such a name.
+/// "Default", of a body with no material chosen, is none of them.
+pub(crate) fn material_name<'t>(d: &Drawing, name: &'t str) -> Cow<'t, str> {
+    let own = MATERIAL_NAMES.iter().find(|(own, _)| *own == name).filter(|_| !d.prints_as_saved);
+    Cow::Borrowed(own.and_then(|(_, id)| translated(&d.language, id)).unwrap_or(name))
+}
+
+/// Finish `text` as drawing `d` prints it (#22084): one of [`COMMON_FINISHES`], in whichever language it
+/// was picked, in the drawing's language, or in English where that has no word for it; any other text
+/// as typed.
+pub(crate) fn finish<'t>(d: &Drawing, text: &'t str) -> Cow<'t, str> {
+    let common = if d.prints_as_saved { None } else { common_finish(text) };
+    Cow::Borrowed(common.and_then(|id| translated(&d.language, id).or_else(|| translated("en", id))).unwrap_or(text))
+}
+
+/// The one common finish that reads exactly `text` in an installed language; none when two do, as
+/// nothing says which was picked.
+fn common_finish(text: &str) -> Option<&'static str> {
+    let reads = |id: &&str| solidcraft_ui_text::locales().iter().any(|catalog| solidcraft_ui_text::Locale::new(catalog).reading(id) == Some(text));
+    let mut found = COMMON_FINISHES.into_iter().filter(reads);
+    let id = found.next()?;
+    found.next().is_none().then_some(id)
 }
 
 /// What a parts list in `language` calls press-in hardware of `kind`.
@@ -192,7 +255,8 @@ pub(crate) const PSEUDO_OPEN: char = '‹';
 pub(crate) const PSEUDO_CLOSE: char = '›';
 
 /// Catalogs for the engine's tests, which no host installs: English; French and German with the
-/// paper words and default names they read (French a through hole's word too); Chinese with the
+/// paper words and default names they read (French a through hole's word too), a few materials and
+/// finishes, two German finishes with the same words; Chinese with the
 /// words a zh-CN drawing printed in English in 0.57.0 (#19884) and a through hole's word, and Traditional Chinese with a paper word;
 /// Hebrew, right to left, with one name; and [`PSEUDO`] with every one of [`MESSAGES`] and the
 /// default names, made from them. One list, installed once per process, so tests running side by side agree; the system
@@ -203,7 +267,8 @@ pub(crate) fn install_test_catalogs() {
     use std::sync::OnceLock;
 
     use solidcraft_ui_text::Catalog;
-    static ENGLISH: Catalog = Catalog::new("en", "English", "{}");
+    static ENGLISH: Catalog =
+        Catalog::new("en", "English", r#"{"ui.finish.common.anodized_black": "Anodized, black", "ui.finish.common.brushed": "Brushed"}"#);
     static FRENCH: Catalog = Catalog::new(
         "fr",
         "Français",
@@ -215,6 +280,8 @@ pub(crate) fn install_test_catalogs() {
             "drawing.paper.template.part_type": "Plan de pièce", "drawing.paper.template.assembly_type": "Assemblage",
             "drawing.paper.template.part_note": "Sauf indication contraire : linéaire ±0.2 mm, angles ±0.5°. Casser les arêtes vives 0.2 mm.",
             "drawing.paper.template.assembly_note": "Sauf indication contraire : positions d'assemblage ±0.5 mm, angles ±1°. Les tolérances des pièces figurent sur les plans de pièces.",
+            "drawing.paper.material.steel": "Acier", "drawing.paper.material.brass": "Laiton",
+            "ui.finish.common.anodized_black": "Anodisation, noire",
             "drawing.paper.callout.through": "DÉBOUCHANT"}"#,
     );
     static GERMAN: Catalog = Catalog::new(
@@ -223,7 +290,9 @@ pub(crate) fn install_test_catalogs() {
         r#"{"drawing.paper.cell.title": "Titel", "drawing.paper.cell.legal_owner": "Rechtlicher Eigentümer",
             "drawing.paper.heading.item": "POS.", "drawing.paper.heading.quantity": "MENGE",
             "drawing.paper.view_label.view": "ANSICHT", "drawing.paper.view_label.detail": "EINZELHEIT",
-            "drawing.paper.view_label.scale": "MASSSTAB", "ui.untitled": "Ohne Titel"}"#,
+            "drawing.paper.view_label.scale": "MASSSTAB", "ui.untitled": "Ohne Titel",
+            "drawing.paper.material.steel": "Stahl", "ui.finish.common.anodized_black": "Eloxiert, schwarz",
+            "ui.finish.common.passivated": "Zweimal", "ui.finish.common.mill": "Zweimal", "ui.finish.common.brushed": "Gebürstet"}"#,
     );
     static HEBREW: Catalog = Catalog::new("he", "עברית", r#"{"ui.untitled": "ללא שם"}"#);
     static CHINESE: Catalog = Catalog::new(
@@ -352,6 +421,62 @@ mod tests {
         assert_eq!(given_name("iw", "Untitled"), given_name("he", "Untitled"));
         for language in ["zh-TW", "zh-HK"] {
             assert_eq!(resolve(language, &PaperText::built_in("drawing.paper.view_label.scale")), "SCALE", "{language}: not Simplified");
+        }
+    }
+
+    /// A new drawing written in `language`.
+    fn written_in(language: &str) -> Drawing {
+        let mut d = built_in("iso-a3-part").unwrap().unwrap();
+        d.language = language.into();
+        d
+    }
+
+    /// Every material of SolidCraft's library but the one a body has by default has its message (#22084).
+    #[test]
+    fn every_library_material_has_its_message() {
+        use solidcraft_doc::{DEFAULT_MATERIAL, MATERIALS};
+        let library: Vec<&str> = MATERIALS.iter().map(|(name, ..)| *name).filter(|name| *name != DEFAULT_MATERIAL).collect();
+        assert_eq!(MATERIAL_NAMES.map(|(name, _)| name).as_slice(), library);
+        let ids: std::collections::BTreeSet<&str> = MATERIAL_NAMES.iter().map(|(_, id)| *id).collect();
+        assert_eq!(ids.len(), MATERIAL_NAMES.len());
+    }
+
+    /// One of the library's materials prints in the drawing's language (#22084), and in English where that
+    /// has no word for it. "Default", and any name that isn't exactly one of them, prints as it is, and
+    /// all of them do in a drawing that prints as saved.
+    #[test]
+    fn a_library_material_prints_in_the_drawings_language_and_any_other_as_named() {
+        install_test_catalogs();
+        for (language, name, printed) in
+            [("fr", "Steel", "Acier"), ("fr-CA", "Brass", "Laiton"), ("de", "Steel", "Stahl"), ("de", "Brass", "Brass"), ("en", "Steel", "Steel")]
+        {
+            assert_eq!(material_name(&written_in(language), name), printed, "{language}");
+        }
+        for name in ["Default", "steel", "Steel ", "Steel 4140", "Stahl", "5052-H32", ""] {
+            assert_eq!(material_name(&written_in("fr"), name), name);
+        }
+        let saved = Drawing { prints_as_saved: true, ..written_in("fr") };
+        assert_eq!(material_name(&saved, "Steel"), "Steel");
+    }
+
+    /// A finish of the list, picked in any language, prints in the drawing's (#22084), and in English where
+    /// that has no word for it. Words two finishes share, and text that isn't exactly one of them, print as
+    /// they are, and all of them do in a drawing that prints as saved.
+    #[test]
+    fn a_common_finish_prints_in_the_drawings_language_and_a_typed_one_as_typed() {
+        install_test_catalogs();
+        let black = ["Anodized, black", "Anodisation, noire", "Eloxiert, schwarz"];
+        for picked in black {
+            for (language, printed) in [("en", black[0]), ("fr", black[1]), ("de", black[2]), ("he", black[0])] {
+                assert_eq!(finish(&written_in(language), picked), printed, "{picked} in {language}");
+            }
+            assert_eq!(finish(&Drawing { prints_as_saved: true, ..written_in("fr") }, picked), picked);
+        }
+        assert_eq!(finish(&written_in("fr"), "Gebürstet"), "Brushed", "French has no word for it");
+        for typed in ["Zweimal", "Anodised 15 µm, black", "anodized, black", "Anodized, black ", "Anodized", ""] {
+            for language in ["en", "fr", "de"] {
+                assert_eq!(finish(&written_in(language), typed), typed, "{language}");
+            }
         }
     }
 

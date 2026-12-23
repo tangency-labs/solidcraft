@@ -190,7 +190,8 @@ impl<'a> SheetValues<'a> {
         let weighed = id.filter(|_| weighs && matches!(design, Some(Some(design)) if std::ptr::eq(design, s)));
         let (mass, materials) = weighed.and_then(|id| tree.component(id).ok()).unzip();
         let grams = mass.and_then(|mass| if let Mass::Grams(grams) = mass { Some(grams) } else { None });
-        let material = materials.filter(|m| !m.is_empty()).map(|m| m.join("; "));
+        let named = |m: Vec<String>| m.iter().map(|name| crate::paper_words::material_name(d, name)).collect::<Vec<_>>().join("; ");
+        let material = materials.filter(|m| !m.is_empty()).map(named);
         let sheet = match (design, id) {
             (Some(Some(design)), Some(id)) if sheets => Some(sheet_metal(design, d, id)),
             _ => None,
@@ -207,14 +208,19 @@ impl<'a> SheetValues<'a> {
             (Some(None), _) => Documented::Gone,
             _ => Documented::Nothing,
         };
-        // Its name as the drawing prints it: a default name in the drawing's language, as the screen
-        // shows it (#19884), so an untitled design's Title cell reads "Sans titre" in French.
-        let name = match component {
-            Documented::Present(component) => Some(crate::paper_words::given_name(self.drawing.words_language(), component.name)),
-            Documented::Gone | Documented::Nothing => None,
-        };
-        let component = match (component, name.as_deref()) {
-            (Documented::Present(component), Some(name)) => Documented::Present(Component { name, ..component }),
+        // What it says of itself as the drawing prints it: a default name in the drawing's language, as
+        // the screen shows it (#19884), so an untitled design's Title cell reads "Sans titre" in French, and
+        // SolidCraft's own materials and finishes too (#22084). A material its bodies have was named in `new`.
+        let d = self.drawing;
+        let printed = component.component().map(|c| {
+            let material = c.metadata.text(solidcraft_doc::metadata::MATERIAL).filter(|_| c.material.is_none());
+            let name = crate::paper_words::given_name(d.words_language(), c.name);
+            (name, material.map(|m| crate::paper_words::material_name(d, m)), c.own_finish().map(|finish| crate::paper_words::finish(d, finish)))
+        });
+        let component = match (component, &printed) {
+            (Documented::Present(c), Some((name, material, finish))) => {
+                Documented::Present(Component { name, material: c.material.or(material.as_deref()), finish: finish.as_deref(), ..c })
+            }
             (other, _) => other,
         };
         let file_name = self.file_name.as_deref();
@@ -232,7 +238,16 @@ fn documented<'a>(
     sheet_metal: Option<&'a SheetMetal>,
 ) -> Option<Component<'a>> {
     if id == 0 {
-        return Some(Component { name: &doc.name, metadata: &doc.metadata, properties: None, name_split: None, material, mass, sheet_metal });
+        return Some(Component {
+            name: &doc.name,
+            metadata: &doc.metadata,
+            properties: None,
+            name_split: None,
+            material,
+            finish: None,
+            mass,
+            sheet_metal,
+        });
     }
     let c = doc.components.iter().find(|c| c.id == id)?;
     Some(Component {
@@ -241,6 +256,7 @@ fn documented<'a>(
         properties: Some(&c.properties),
         name_split: c.name_split.as_ref(),
         material,
+        finish: None,
         mass,
         sheet_metal,
     })

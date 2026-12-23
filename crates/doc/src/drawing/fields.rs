@@ -67,6 +67,8 @@ pub struct Component<'a> {
     pub name_split: Option<&'a ComponentNameSplit>,
     /// What it is made of, as its bill of materials row would say: none when nothing is assigned.
     pub material: Option<&'a str>,
+    /// Its finish as the drawing prints it: none for the one its properties name.
+    pub finish: Option<&'a str>,
     /// What one of it weighs, written for the sheet: none when it can't be weighed.
     pub mass: Option<&'a str>,
     /// What its sheet metal bodies agree on: none when no field asked, or it has none.
@@ -167,8 +169,16 @@ pub enum Documented<'a> {
     Present(Component<'a>),
 }
 
+impl<'a> Component<'a> {
+    /// The finish its properties name: its part property, else its free property of that name.
+    pub fn own_finish(&self) -> Option<&'a str> {
+        self.metadata.finish().or_else(|| self.properties?.get("finish").map(String::as_str))
+    }
+}
+
 impl<'a> Documented<'a> {
-    fn component(self) -> Option<Component<'a>> {
+    /// The component it documents, while the design has it.
+    pub fn component(self) -> Option<Component<'a>> {
         match self {
             Documented::Present(component) => Some(component),
             Documented::Nothing | Documented::Gone => None,
@@ -352,7 +362,7 @@ impl Values<'_> {
                     "mass" => c.mass.map(str::to_string),
                     "part_number" | "description" | "revision" => c.metadata.text(key).map(str::to_string),
                     _ if SHEET_METAL.contains(&key) => c.sheet_metal?.get(key).map(str::to_string),
-                    "finish" => c.metadata.finish().or_else(|| c.properties?.get(key).map(String::as_str)).map(str::to_string),
+                    "finish" => c.finish.or_else(|| c.own_finish()).map(str::to_string),
                     _ => {
                         let property = key.strip_prefix(PROPERTIES)?;
                         c.properties

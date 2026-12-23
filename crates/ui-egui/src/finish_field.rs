@@ -4,25 +4,12 @@
 //! panel both edit a finish through [`editor`].
 
 use crate::ui_kit;
+use solidcraft_engine::paper_words::COMMON_FINISHES;
 use solidcraft_ui_text::tr_by_id;
-
-/// The message ids of the common finishes, in the order the list shows them. Each message is the
-/// finish as it is written into the design (a colour or grade stays in the text).
-const COMMON: [&str; 9] = [
-    "ui.finish.common.powder_coat_matt",
-    "ui.finish.common.powder_coat_gloss",
-    "ui.finish.common.zinc_plate",
-    "ui.finish.common.galvanized",
-    "ui.finish.common.anodized_clear",
-    "ui.finish.common.anodized_black",
-    "ui.finish.common.passivated",
-    "ui.finish.common.brushed",
-    "ui.finish.common.mill",
-];
 
 /// The common finishes in the current language, in the order the list shows them.
 pub fn common() -> impl Iterator<Item = &'static str> {
-    COMMON.iter().map(|id| tr_by_id(id))
+    COMMON_FINISHES.iter().map(|id| tr_by_id(id))
 }
 
 /// The common finishes as they are written into a design (what a pick stores), in the list's order:
@@ -38,7 +25,7 @@ pub fn common_values() -> Vec<String> {
 /// release build leaves out for every language but English and the right-to-left ones.
 fn common_values_in(locale: solidcraft_ui_text::Locale) -> Vec<String> {
     let english = solidcraft_ui_text::Locale::for_language("en");
-    COMMON.iter().map(|id| locale.reading(id).or_else(|| english.reading(id)).unwrap_or(id).to_string()).collect()
+    COMMON_FINISHES.iter().map(|id| locale.reading(id).or_else(|| english.reading(id)).unwrap_or(id).to_string()).collect()
 }
 
 /// The finish's text field with its pick list at the right. Returns whether the text changed.
@@ -95,6 +82,25 @@ mod tests {
         assert_eq!(german.get(zinc + 1).map(String::as_str), Some("Feuerverzinkt"));
     }
 
+    /// No two finishes have the same words, in one language or in two, so a drawing always knows which one a
+    /// design has (`paper_words::finish`). Each pair that shares them is named.
+    #[test]
+    fn no_two_common_finishes_share_their_words_in_any_language() {
+        crate::i18n::install();
+        let mut said = std::collections::BTreeMap::new();
+        let mut shared = Vec::new();
+        for catalog in crate::i18n::LOCALES {
+            for id in COMMON_FINISHES {
+                let Some(words) = solidcraft_ui_text::Locale::new(catalog).reading(id) else { continue };
+                let (other, language) = *said.entry(words).or_insert((id, catalog.id));
+                if other != id {
+                    shared.push(format!("{words}: {other} in {language} and {id} in {}", catalog.id));
+                }
+            }
+        }
+        assert!(said.len() > 150 && shared.is_empty(), "{} words; {shared:#?}", said.len());
+    }
+
     /// A pick stores the finish in reading order, as a catalog holds it, not as the window draws it
     /// (right-to-left lines are drawn in display order, as egui has no bidirectional layout): a
     /// design opened in another language, or printed, must read right. Hebrew and Arabic have the
@@ -107,9 +113,9 @@ mod tests {
             let catalog = solidcraft_ui_text::locale().catalog();
             let english = solidcraft_ui_text::Locale::for_language("en").catalog();
             let stored = common_values();
-            assert_eq!(stored.len(), COMMON.len());
+            assert_eq!(stored.len(), COMMON_FINISHES.len());
             let mut shown_differs = false;
-            for (id, value) in COMMON.iter().zip(&stored) {
+            for (id, value) in COMMON_FINISHES.iter().zip(&stored) {
                 let reading = catalog.messages().get(*id).or_else(|| english.messages().get(*id)).unwrap();
                 assert_eq!(value, reading, "{language} {id}");
                 shown_differs |= tr_by_id(id) != reading;

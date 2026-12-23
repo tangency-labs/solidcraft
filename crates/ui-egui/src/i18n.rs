@@ -1742,6 +1742,19 @@ mod tests {
         }
     }
 
+    /// SolidCraft's materials print in English by the name its library gives them, which is the US
+    /// spelling, and as Aluminium in the UK's (#22084).
+    #[test]
+    fn a_materials_english_word_is_its_library_name() {
+        install();
+        let (english, uk) = (Locale::for_language("en"), Locale::for_language("en-GB"));
+        let read: std::collections::BTreeSet<&str> =
+            english.catalog().messages().iter().filter(|(id, _)| id.starts_with("drawing.paper.material.")).map(|(_, text)| text.as_str()).collect();
+        let library = solidcraft_engine::doc::MATERIALS.iter().map(|(name, ..)| *name).filter(|name| *name != "Default").collect();
+        assert_eq!(read, library);
+        assert_eq!(uk.catalog().messages().get("drawing.paper.material.aluminum").map(String::as_str), Some("Aluminium"));
+    }
+
     /// English first, then by id, so adding a locale edits only its own line.
     #[test]
     fn locales_are_listed_english_first_then_by_id() {
