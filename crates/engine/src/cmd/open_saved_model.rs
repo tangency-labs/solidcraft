@@ -26,16 +26,19 @@
 //!
 //! Where the face, edge or vertex counts differ, a solid may still be the same shape with its
 //! surface divided into other faces ([`divided_otherwise`]); it is then shown as rebuilt, unless
-//! a feature fails in the rebuild or a face's appearance would be lost with it.
+//! a feature fails in the rebuild, a face's appearance would be lost with it, or a face that a joint,
+//! a joint origin, a colour, the print face or a configured face names is not the same there.
 
 use cad_geom::det::DetMath;
+use solidcraft_doc::config::Column;
 use solidcraft_doc::display_quality::DisplayQuality;
+use solidcraft_doc::naming::{face_names, strip_piece};
 use solidcraft_doc::{BodyName, Document, FeatureKind, ModelBody, ModelState, SavedModel};
 use solidcraft_geom::Vec3Geom as _;
 
 use super::remove_history::{Frozen, FrozenPayload, freeze, moved};
 use crate::{Session, Snapshot};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Condvar, Mutex};
 
 /// The undo step's label: Undo gives the rebuilt bodies back.
@@ -100,7 +103,9 @@ pub(crate) fn divided_otherwise(a: &solidcraft_kernel::Body, b: &solidcraft_kern
         return Err("a body can't be measured".to_owned());
     };
     let close = |x: f64, y: f64| (x - y).abs() <= 1e-6 * x.abs().max(y.abs()).max(1.0);
-    let tol = body_tolerance(a).max(body_tolerance(b));
+    // A saved body's vertex tolerance can be hundredths of a millimetre, and a body moved that far
+    // is not the same one: no more than a micrometre is allowed for it here.
+    let tol = body_tolerance(a).max(body_tolerance(b)).min(1e-3);
     let size = ma.bbox.min.dist(ma.bbox.max).max(1.0);
     if !(close(ma.volume, mb.volume) && close(ma.area, mb.area) && ma.centroid.dist(mb.centroid) <= tol + 1e-6 * size) {
         return Err(format!(
@@ -654,12 +659,77 @@ pub(super) fn lies_in(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) 
     !points.is_empty() && b.classify_points(&points).is_ok_and(|at| at.iter().all(|c| !matches!(c, solidcraft_kernel::PointClass::Outside)))
 }
 
+/// The strings anywhere in `value`.
+fn strings<'a>(value: &'a serde_json::Value, out: &mut BTreeSet<&'a str>) {
+    match value {
+        serde_json::Value::String(text) => {
+            out.insert(text);
+        }
+        serde_json::Value::Array(items) => items.iter().for_each(|item| strings(item, out)),
+        serde_json::Value::Object(map) => map.values().for_each(|item| strings(item, out)),
+        serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {}
+    }
+}
+
+/// Whether every area of `was` is also one of `is`, each used once. A hundred-thousandth apart
+/// is the same, as in [`same_area`]: the exact integral of one face held two ways agrees far closer,
+/// and a neighbour merged into a face adds far more to it.
+fn areas_among(was: &[Option<f64>], is: &[Option<f64>]) -> bool {
+    let mut left = is.to_vec();
+    was.iter().all(|x| {
+        let same = |y: &Option<f64>| x.zip(*y).is_some_and(|(x, y)| (x - y).abs() <= 1e-5 * x.abs().max(y.abs()).max(1e-9));
+        left.iter().position(same).map(|at| left.swap_remove(at)).is_some()
+    })
+}
+
+/// Whether each face of `saved` that a joint, a joint origin, a colour, the print face or a
+/// configured face of `doc` names is in `rebuilt` under that name with the same area, and each
+/// painted face with its area. A face merged into a neighbour would take these with it: a joint
+/// to the middle of the larger face, a colour over all of it. What the features pick is not
+/// asked about: a feature that loses its face fails.
+fn keeps_named_faces(doc: &Document, saved: &ModelBody, rebuilt: &ModelBody) -> bool {
+    if saved.body.is_mesh() || rebuilt.body.is_mesh() {
+        return true;
+    }
+    let painted = |body: &ModelBody| -> Vec<Option<f64>> {
+        doc.authored_face_colors(body).iter().map(|(face, _)| body.body.face_area(*face).ok().flatten()).collect()
+    };
+    if !areas_among(&painted(saved), &painted(rebuilt)) {
+        return false;
+    }
+    let body = saved.definition_name();
+    let joints = serde_json::to_value((&doc.assembly.joints, &doc.assembly.origins));
+    let Ok(joints) = joints else { return false };
+    let mut wanted = BTreeSet::new();
+    strings(&joints, &mut wanted);
+    wanted.extend(doc.appearances.faces.iter().filter(|face| face.body == body).filter_map(|face| face.name.as_deref()));
+    wanted.extend(doc.print_faces.get(body).map(|target| target.name.as_str()));
+    wanted.extend(doc.configs.columns.iter().filter_map(|column| match column {
+        Column::FaceAppearance(target) if target.body == body => Some(target.name.as_str()),
+        _ => None,
+    }));
+    // The areas of the face called `name`, or else of the pieces it was cut into.
+    let areas = |of: &ModelBody, names: &[String], name: &str| -> Vec<Option<f64>> {
+        let mut faces: Vec<usize> = (0..names.len()).filter(|i| names.get(*i).is_some_and(|n| n == name)).collect();
+        if faces.is_empty() {
+            faces = (0..names.len()).filter(|i| names.get(*i).is_some_and(|n| strip_piece(n) == name)).collect();
+        }
+        faces.into_iter().map(|i| of.body.face_area(i).ok().flatten()).collect()
+    };
+    let (was, is) = (face_names(saved), face_names(rebuilt));
+    wanted.into_iter().all(|name| {
+        let (old, new) = (areas(saved, &was, name), areas(rebuilt, &is, name));
+        old.len() == new.len() && areas_among(&old, &new)
+    })
+}
+
 /// The bodies a design's saved model has, each with how the rebuild in `rebuilt` differs from it:
 /// those that differ only, in the saved model's order.
 ///
 /// A body of the same shape divided into other faces is one of them where showing it as rebuilt
 /// would lose something: a feature of `doc` fails in the rebuild `model` (a Split Face that no
-/// longer divides leaves the shape as it was), or a face's appearance finds no face on it.
+/// longer divides leaves the shape as it was), a face's appearance finds no face on it, or a face
+/// that something else in the design names is not the same there ([`keeps_named_faces`]).
 fn differing<'a>(saved: &'a ModelState, model: &solidcraft_doc::Model, doc: &Document) -> Vec<(&'a ModelBody, Option<String>, bool)> {
     let rebuilt = model.state();
     let failed = model.results.iter().any(|r| r.error.is_some());
@@ -669,8 +739,10 @@ fn differing<'a>(saved: &'a ModelState, model: &solidcraft_doc::Model, doc: &Doc
         .filter_map(|body| {
             let now = rebuilt.body(&body.name);
             let lost = |now: &ModelBody| {
-                let (was, is) = (body.body.face_count(), now.body.face_count());
-                (was != is && (failed || doc.painted_faces_found(now) < doc.painted_faces_found(body)))
+                let counts = |x: &solidcraft_kernel::Body| (x.face_count(), x.edge_count(), x.vertex_count());
+                let ((was, ..), (is, ..)) = (counts(&body.body), counts(&now.body));
+                let fails = was != is && (failed || doc.painted_faces_found(now) < doc.painted_faces_found(body));
+                (fails || (counts(&body.body) != counts(&now.body) && !keeps_named_faces(doc, body, now)))
                     .then(|| format!("{was} faces saved, {is} rebuilt"))
             };
             difference(body, now).or_else(|| now.and_then(lost)).map(|why| (body, Some(why), now.is_some()))

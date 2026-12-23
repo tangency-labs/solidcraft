@@ -1,5 +1,6 @@
 //! Tests for the models `doc.open` keeps for designs opened here (`OpenedEvaluation`).
 
+use cad_values::Vec3;
 use serde_json::{Value, json};
 
 use super::super::Session;
@@ -969,4 +970,70 @@ fn a_look_is_lost_only_with_its_face() {
     assert_eq!(super::remove_history::lost_looks((&painted.doc, was.body("Part").unwrap()), (&painted.doc, was.body("Part").unwrap())), None);
     assert_eq!(said(&boxed(0., 1)), None, "the same faces, found by their place");
     assert_eq!(said(&boxed(500., 1)).as_deref(), Some("the appearance of 2 faces could not be kept"));
+}
+
+/// Opens `rib-symmetric-open-side-0.64.0.sc` as another build's design, with `attach` done to it
+/// first, and returns the faces of the body shown and what the open said. 0.64.0 saved the wall's
+/// free side as 152 slivers (162 faces), and the rebuild makes it one face (11 faces).
+fn open_rib_with(dir: &std::path::Path, name: &str, attach: impl FnOnce(&mut solidcraft_doc::Document, &str)) -> (usize, String) {
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/rib-symmetric-open-side-0.64.0.sc");
+    let mut reader = solidcraft_io::DesignContainerReader::new(std::io::Cursor::new(std::fs::read(fixture).unwrap())).unwrap();
+    let (saved, _) = reader.geometry_any_build().unwrap();
+    let mut doc = reader.read_document().unwrap();
+    let state = saved.final_state().unwrap();
+    let body = &state.bodies[0];
+    let names = solidcraft_doc::naming::face_names(body);
+    for small in ["F5:face:9", "F5:face:11"] {
+        assert!(names.iter().any(|n| n == small), "{small} is one of the saved slivers: {names:?}");
+    }
+    attach(&mut doc, body.definition_name());
+    let path = with_stale_model(dir, name, &doc, &saved);
+    let mut s = Session::default();
+    let reply = s.execute("doc.open", &json!({"path": path})).unwrap();
+    (s.model.state().bodies[0].body.face_count(), warnings(&reply))
+}
+
+/// #37506: a joint on a sliver the rebuild merges into its neighbours keeps the saved body. On
+/// `F5:face:11` the joint would be left with no face, on `F5:face:9` it would move to the middle
+/// of the whole side.
+#[test]
+fn a_joint_on_a_merged_face_keeps_the_saved_body() {
+    use solidcraft_doc::joints::{Joint, JointOrigin, Snap};
+    let dir = tempfile::tempdir().unwrap();
+    let (faces, said) = open_rib_with(dir.path(), "plain.sc", |_, _| {});
+    assert_eq!(faces, 11, "{said}");
+    assert!(!said.contains("came out differently"), "{said}");
+
+    for (face, at) in [("F5:face:11", [32.25, 20.0, 3.2]), ("F5:face:9", [32.42, 20.0, 3.06])] {
+        let snap = Snap::FaceCenter { pick: Vec3::new(at[0], at[1], at[2]), face: Some(face.into()), x: None };
+        let other = Snap::Point { point: Vec3::new(0.0, 0.0, 0.0), z: None, x: None };
+        let (a, b) = (JointOrigin::new(0, snap), JointOrigin::new(0, other));
+        let (faces, said) = open_rib_with(dir.path(), "joint.sc", |doc, _| {
+            let joint: Joint = serde_json::from_value(json!({"id": doc.next_id, "name": "Hold", "kind": "rigid", "a": a, "b": b})).unwrap();
+            doc.next_id += 1;
+            doc.assembly.joints.push(joint);
+        });
+        assert_eq!(faces, 162, "{face}: {said}");
+        assert!(said.contains("came out differently"), "{face}: {said}");
+    }
+}
+
+/// #37506: a colour on a sliver the rebuild merges would spread over the whole side.
+#[test]
+fn a_colour_on_a_merged_face_keeps_the_saved_body() {
+    let dir = tempfile::tempdir().unwrap();
+    for (face, at) in [("F5:face:11", [32.25, 20.0, 3.2]), ("F5:face:9", [32.42, 20.0, 3.06])] {
+        let (faces, said) = open_rib_with(dir.path(), "colour.sc", |doc, body| {
+            doc.appearances.faces.push(solidcraft_doc::appearance::FaceLook {
+                body: body.into(),
+                point: Vec3::new(at[0], at[1], at[2]),
+                look: solidcraft_doc::appearance::Look::imported([204, 51, 0], 1.0, None),
+                name: Some(face.into()),
+                strict_name: false,
+                certificate: None,
+            });
+        });
+        assert_eq!(faces, 162, "{face}: {said}");
+        assert!(said.contains("came out differently"), "{face}: {said}");
+    }
 }
