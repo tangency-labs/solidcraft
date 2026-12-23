@@ -2829,6 +2829,16 @@ impl SurfaceIntersector<'_> {
     /// lines of either surface across which a first derivative jumps, solves for the crossing
     /// point on the earliest such line and returns its UV positions and arriving evaluation
     /// sides.
+    ///
+    /// Where `prev_tsp` is on a line of one surface, a line of the other met within the tolerance
+    /// of it is passed over: two surfaces can have lines a rounding error apart (the offsets of
+    /// two walls of one loft, 3e-7 in the parameter), and a stop on the second right after the
+    /// first's leaves a span shorter than the tolerance, which no edge can be built on
+    /// (tangency-labs/solidcraft#36654). The next span is held to the tolerance as any other. Two
+    /// lines of one surface are each stopped on: the curve leaves the first as the strip between
+    /// them runs, not as the surface does past the second, and corners too near for a span are
+    /// joined afterwards ([`Self::collapse_pole_spans`]). So are two such lines of the other
+    /// surface right after `prev_tsp`, and a line near enough for that joining.
     fn cross_knot_line(
         &mut self,
         k: &Kernel,
@@ -2846,6 +2856,11 @@ impl SurfaceIntersector<'_> {
             prev_tsp.uv_pos(SrfIndex::First),
             prev_tsp.uv_pos(SrfIndex::Second),
         ];
+        let prev_on_line = [0, 1].map(|i: usize| {
+            matches!((lines.get(i), prev_uvs.get(i)), (Some(l), Some(&uv)) if l.within_zero(uv) != [None; 2])
+        });
+        // corners this near are joined after the trace
+        let joined_gap = ZONE_TOL_3D / 10.0;
         let mut target_uvs = next_uvs;
         let mut solved_pos = None;
         // At most a few retries if curving onto one knot line reveals an earlier crossing on
@@ -2865,7 +2880,7 @@ impl SurfaceIntersector<'_> {
             }
             candidates.sort_by(|(fa, _, _), (fb, _, _)| fa.total_cmp(fb));
             let mut solved_this_round = None;
-            for (frac, srf, line) in candidates {
+            for &(frac, srf, line) in &candidates {
                 let (p_uv, t_uv) = match srf {
                     SrfIndex::First => (prev_uvs[0], target_uvs[0]),
                     SrfIndex::Second => (prev_uvs[1], target_uvs[1]),
@@ -2877,11 +2892,30 @@ impl SurfaceIntersector<'_> {
                 if let Some((on_uvs, on_pos)) =
                     self.solve_knot_line_crossing(k, prev_tsp, target_uvs, srf, line, frac)?
                 {
-                    let on_uv = match srf {
-                        SrfIndex::First => on_uvs[0],
-                        SrfIndex::Second => on_uvs[1],
+                    let (on_uv, same_corner) = match srf {
+                        SrfIndex::First => (on_uvs[0], prev_on_line[1] && !prev_on_line[0]),
+                        SrfIndex::Second => (on_uvs[1], prev_on_line[0] && !prev_on_line[1]),
                     };
-                    if line.jumps_at(k, self.surface(srf), on_uv)? {
+                    let gap = on_pos.distance(prev_tsp.crv_pos());
+                    let mut passed_over =
+                        same_corner && gap > joined_gap && gap <= self.this_approx_tol_3d;
+                    if passed_over {
+                        for &(other_frac, other_srf, other) in &candidates {
+                            if other_srf != srf || other == line {
+                                continue;
+                            }
+                            let next = self.solve_knot_line_crossing(
+                                k, prev_tsp, target_uvs, srf, other, other_frac,
+                            )?;
+                            if next.is_some_and(|(_, pos)| {
+                                pos.distance(prev_tsp.crv_pos()) <= self.this_approx_tol_3d
+                            }) {
+                                passed_over = false;
+                                break;
+                            }
+                        }
+                    }
+                    if !passed_over && line.jumps_at(k, self.surface(srf), on_uv)? {
                         solved_this_round = Some((on_uvs, on_pos));
                         break;
                     }

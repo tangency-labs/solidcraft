@@ -336,6 +336,104 @@ fn draft_tilts_faces() {
     assert_eq!(with(h, &[face(face_at(&l, wall))]).len(), 1);
 }
 
+/// One turn of a square-section spring about Z, right-handed: the section r 9 to 11, 2 high about
+/// z = 0 at the start (+X), pitch 8. Its four helical walls are each stored as two faces that meet at
+/// the half turn (-X), where the section's centre is at z = 4 (#11377).
+fn square_section_spring() -> Body {
+    let xz = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z };
+    let section = Region2 {
+        outer: Loop2::polygon(&[Vec2::new(9.0, -1.0), Vec2::new(11.0, -1.0), Vec2::new(11.0, 1.0), Vec2::new(9.0, 1.0)]),
+        holes: Vec::new(),
+    };
+    crate::sweep_helix(&xz, &section, Vec3::ZERO, Vec3::Z, 8.0, 1.0).unwrap()
+}
+
+/// A square-section spring's outer cylindrical wall must move radially outwards (#11377).
+#[test]
+fn offset_outer_wall_of_square_section_spring() {
+    let spring = square_section_spring();
+    // Halfway round the turn, the section centre is at z = pitch / 2.
+    let pick = Vec3::new(-11.0, 0.0, 4.0);
+    assert!(spring.face_within(pick, 1e-3).unwrap().is_some(), "outer wall selection");
+    for distance in [1.0, 2.0, 3.0, 6.6] {
+        let moved = crate::offset_faces(&spring, &[pick], distance).unwrap();
+        crate::validation::check_kept(&moved).unwrap();
+        // Integrating the 2 mm high radial section over one turn gives
+        // V = 2 * pi * (R^2 - r^2), independently of pitch; R = 11 + distance.
+        let radius = 11.0 + distance;
+        let want = 2.0 * std::f64::consts::PI * (radius * radius - 9.0 * 9.0);
+        // Keep the original 2 mm regression's bound unchanged. For the added
+        // sizes, boundary area is at most 2*pi*(R²-r²) + 16*(R-r)
+        // + 4*pi*(R+r) + 4*(R-r) < 2000 mm², using
+        // sqrt(r² + (pitch/TAU)²) <= r + pitch/TAU on each helicoid.
+        // The construction's 8e-4 mm surface certificate then permits 1.6 mm³.
+        let bound = if distance == 2.0 { 0.8 } else { 1.6 };
+        assert!((volume(&moved) - want).abs() < bound, "volume {}, expected {want}", volume(&moved));
+    }
+}
+
+/// The spring's inner cylindrical wall moves in towards the axis (#11377).
+#[test]
+fn offset_inner_wall_of_square_section_spring() {
+    let spring = square_section_spring();
+    let pick = Vec3::new(-9.0, 0.0, 4.0);
+    assert!(spring.face_within(pick, 1e-3).unwrap().is_some(), "inner wall selection");
+    for distance in [1.0, 3.0] {
+        let moved = crate::offset_faces(&spring, &[pick], distance).unwrap();
+        crate::validation::check_kept(&moved).unwrap();
+        // The section 2 mm high from r = 9 - distance to 11, over one turn: V = 2 * pi * (11² - r²).
+        let radius = 9.0 - distance;
+        let want = 2.0 * std::f64::consts::PI * (11.0 * 11.0 - radius * radius);
+        // The boundary area is under the 2000 mm² the outer wall's test allows (the body is inside
+        // its largest), so the 8e-4 mm surface certificate permits 1.6 mm³ here too.
+        assert!((volume(&moved) - want).abs() < 1.6, "volume {}, expected {want}", volume(&moved));
+    }
+}
+
+/// The spring's upper flank, a helicoid in two half-turn faces, moves along its normal (#11377).
+#[test]
+fn offset_upper_flank_of_square_section_spring() {
+    let spring = square_section_spring();
+    // A quarter and three quarters round, 1 mm over the section's centre: one point on each half.
+    let picks = [Vec3::new(0.0, 10.0, 3.0), Vec3::new(0.0, -10.0, 7.0)];
+    for pick in picks {
+        assert!(spring.face_within(pick, 1e-3).unwrap().is_some(), "flank selection");
+    }
+    let distance = 1.0;
+    let moved = crate::offset_faces(&spring, &picks, distance).unwrap();
+    crate::validation::check_kept(&moved).unwrap();
+    // The flank is z = c φ + 1, c = pitch / 2π. Its unit normal at radius r is (-c, r) / s along φ
+    // and z, s = √(r² + c²), so the point `distance` d along it is at R² = r² + (d c / s)², turned
+    // back by atan(d c / (r s)) and up by d r / s. It stands h(R) = d r / s + c atan(d c / (r s))
+    // over the old flank at its own radius and angle, whatever that angle, and the ends stay on
+    // their radial planes. V = 2π ∫ (2 + h(R)) R dR over 9 <= R <= 11, by Simpson's rule (h is
+    // smooth: 200 steps leave far less than the bound below).
+    let c = 8.0 / std::f64::consts::TAU;
+    let height = |outer: f64| {
+        let mut r = outer;
+        for _ in 0..60 {
+            r = (outer * outer - distance * distance * c * c / (r * r + c * c)).sqrt();
+        }
+        let s = (r * r + c * c).sqrt();
+        2.0 + distance * r / s + c * (distance * c / (r * s)).det_atan()
+    };
+    let step = 2.0 / 200.0;
+    let sum: f64 = (0..=200)
+        .map(|i| {
+            let r = 9.0 + step * f64::from(i);
+            let weight = match i {
+                0 | 200 => 1.0,
+                i if i % 2 == 1 => 4.0,
+                _ => 2.0,
+            };
+            weight * height(r) * r
+        })
+        .sum();
+    let want = std::f64::consts::TAU * sum * step / 3.0;
+    // The 8e-4 mm surface certificate over the under 2000 mm² of boundary, as for the outer wall.
+    assert!((volume(&moved) - want).abs() < 1.6, "volume {}, expected {want}", volume(&moved));
+}
+
 #[test]
 fn offset_moves_a_face() {
     let b = ell();
