@@ -492,3 +492,63 @@ fn faces_stitched_again_in_groups_keep_their_marks() {
         }
     }
 }
+
+/// A 100 × 60 × 4 block's top (z = 4, facing up) and bottom (z = 0, facing down) and a dome 200
+/// away, one body of three sheets, moved by -2: both planes land on z = 2, one exactly on the
+/// other, so the stitch of all the faces is refused and each sheet is offset on its own and put
+/// side by side (#34218). Each plane comes out whole, 100 · 60 = 6000 mm² round z = 2, and the
+/// dome's offset is what `record` asks for all the same: its definition (the dome's 4 × 4 net, 2
+/// off), unchecked exactly where Certify geometry is off, or the net fitted to it as before #32919,
+/// named so. Both corner modes give it.
+#[test]
+fn faces_offset_apart_after_a_refused_stitch_keep_their_definition() {
+    use crate::history::FaceOrigin;
+    let block = crate::box_solid(Vec3::ZERO, Vec3::new(100.0, 60.0, 4.0)).unwrap();
+    let planes = crate::copy_faces(&block, &[Vec3::new(50.0, 30.0, 4.0), Vec3::new(50.0, 30.0, 0.0)]).unwrap();
+    let far = crate::transform_matrix(&dome(), [[1., 0., 0., 200.], [0., 1., 0., 0.], [0., 0., 1., 0.], [0., 0., 0., 1.]]).unwrap();
+    let base = crate::surfaces::stitch(&[&planes, &far], 0.01).unwrap();
+    assert_eq!((base.face_count(), base.shell_count()), (3, 3));
+    let domed = (0..3).find(|&f| face_debug(&base, f).unwrap().net.is_some_and(|n| n.points == [4, 4])).expect("the dome");
+    assert!(crate::surfaces::offset_faces_as_stitched(&base, &[0, 1, 2], -2.0, 0.01).is_err(), "one stitch of all refuses the planes");
+    for rigor in [Rigor::Certified, Rigor::Fast] {
+        for corners in [OffsetCorners::Apart, OffsetCorners::Extended] {
+            for record in [OffsetRecord::Definition, OffsetRecord::Net] {
+                let what = format!("{rigor:?} {corners:?} {record:?}");
+                let made = with_rigor(rigor, || offset_surface_with(&base, &[0, 1, 2], -2.0, 0.01, corners, record));
+                let (out, apart) = made.unwrap_or_else(|e| panic!("{what}: {e}"));
+                assert!(apart.is_empty(), "{what}: {apart:?}");
+                assert_eq!((out.face_count(), out.shell_count()), (3, 3), "{what}");
+                let sources: Vec<usize> = out
+                    .history()
+                    .expect("a history")
+                    .faces
+                    .iter()
+                    .map(|f| match f.origins.as_slice() {
+                        [FaceOrigin::Offset { operand: 0, face }] => *face,
+                        o => panic!("{what}: not one offset face: {o:?}"),
+                    })
+                    .collect();
+                for (f, &source) in sources.iter().enumerate() {
+                    if source == domed {
+                        let info = face_debug(&out, f).unwrap();
+                        let kept = info.offset.map(|o| (o.distance.abs(), o.base.points));
+                        assert_eq!(kept, (record == OffsetRecord::Definition).then_some((2.0, [4, 4])), "{what}");
+                        if record == OffsetRecord::Definition {
+                            assert_eq!(out.unchecked_faces().contains(&f), rigor == Rigor::Fast, "{what}: {:?}", out.unchecked_faces());
+                        }
+                    } else {
+                        let (area, at) = out.face_centroid(f).unwrap().expect("a plane's area");
+                        assert!((area - 6000.0).abs() < 1e-6 && (at.z - 2.0).abs() < 1e-9, "{what}: {area} mm2 at {at:?}");
+                    }
+                }
+                // the plain net is fitted and says so, the mark on the dome's own face
+                let fitted: Vec<usize> = out.fitted_faces().into_iter().map(|(f, _)| f).collect();
+                let want: Vec<usize> = (0..3).filter(|&f| record == OffsetRecord::Net && sources[f] == domed).collect();
+                assert_eq!(fitted, want, "{what}");
+                let mut each = sources;
+                each.sort_unstable();
+                assert_eq!(each, [0, 1, 2], "{what}: every face once");
+            }
+        }
+    }
+}
