@@ -708,7 +708,7 @@ crates/engine/src/cmd/view_dxf_arcs.rs:circle components=2
 crates/engine/src/cmd/view_navigation.rs:navigate normalized=1
 crates/engine/src/cmd/view_navigation.rs:normal_to dot=1
 crates/engine/src/cmd/view_pick.rs:kept_material_from dot=2,normalized=1
-crates/engine/src/cosmetic_threads.rs:segments_with_budget components=1,cross=2,dot=6,normalized=1,triangles=1
+crates/engine/src/cosmetic_threads.rs:segments_with_budget cross=2,dot=4,normalized=1,triangles=1
 crates/engine/src/cosmetic_threads.rs:trim dot=2
 crates/engine/src/drawing_balloon_paper.rs:leader normalized=1
 crates/engine/src/drawing_dimension_paper.rs:Turn::on components=2
