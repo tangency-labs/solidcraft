@@ -620,8 +620,8 @@ fn moved(
 fn spaced(tracks: &[Vec<Vec3>], per: usize, tol: f64, follow: f64, at: impl Fn(usize) -> f64) -> Vec<usize> {
     let steps = TRACK_STEPS * (per + 1);
     // Whether the cubic through every rail's points at each `step`-th step strays from its track
-    // by more than `tol` at a step between.
-    let strays = |step: usize, tol: f64| {
+    // by more than `tol` at an `every`-th step between.
+    let strays = |step: usize, every: usize, tol: f64| {
         let fits: Vec<usize> = (0..=steps).step_by(step).collect();
         let params: Vec<f64> = fits.iter().map(|&s| at(s)).collect();
         tracks.iter().any(|track| {
@@ -632,7 +632,9 @@ fn spaced(tracks: &[Vec<Vec3>], per: usize, tol: f64, follow: f64, at: impl Fn(u
             // hold; the even stations then stay alone.
             let Ok(cubic) = CurveN::interpolate(&params, &pts, pts.len().saturating_sub(1).min(3)) else { return false };
             fits.windows(2).any(|w| {
-                (w[0] + 1..w[1])
+                (w[0]..w[1])
+                    .step_by(every)
+                    .skip(1)
                     .any(|s| cubic.eval(at(s)).zip(track.get(s)).is_some_and(|(([x, y, z, h], _), q)| q.dist(Vec3::new(x / h, y / h, z / h)) > tol))
             })
         })
@@ -643,11 +645,13 @@ fn spaced(tracks: &[Vec<Vec3>], per: usize, tol: f64, follow: f64, at: impl Fn(u
     let moves =
         |step: usize| tracks.iter().all(|t| (0..steps).step_by(step).all(|s| t.get(s).zip(t.get(s + step)).is_some_and(|(a, b)| a.dist(*b) > tol)));
     let half = TRACK_STEPS / 2;
-    let coarse = if strays(TRACK_STEPS, tol) && moves(half) { half } else { TRACK_STEPS };
+    // Looked for at every other step, so that lofts which only hold `tol` (three or more rails to
+    // a point) keep the stations they always had.
+    let coarse = if strays(TRACK_STEPS, 2, tol) && moves(half) { half } else { TRACK_STEPS };
     // The fewest stations that hold the loft on its rails, where even stations can.
     let holds = std::iter::successors(Some(coarse), |step| Some(step / 2))
         .take_while(|&step| step >= CLOSEST_STATIONS && (step == coarse || moves(step)))
-        .find(|&step| !strays(step, follow));
+        .find(|&step| !strays(step, 1, follow));
     let step = holds.unwrap_or(coarse);
     (1..steps / step).map(|q| q * step).collect()
 }

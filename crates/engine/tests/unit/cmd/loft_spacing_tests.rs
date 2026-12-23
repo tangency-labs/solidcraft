@@ -51,14 +51,18 @@ fn fixture() -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/lofts-through-curved-sections-0.69.0.sc")
 }
 
-/// The fixture opened, and what the check of its saved bodies said. The bodies along guide rails
-/// come out nearer their rails than 0.69.0 made them, so they are kept as saved, in one step:
-/// undone, every body is the one its loft makes.
+/// The fixture opened, and what the check of its bodies after that said. The two bodies along guide
+/// rails come out nearer their rails than 0.69.0 made them, so the open keeps them as saved, says so
+/// of them alone, and does it in one step: undone, every body is the one its loft makes.
 fn opened() -> (Session, String) {
     let mut s = crate::session();
-    run(&mut s, "doc.open", json!({"path": fixture()}));
+    let reply = run(&mut s, "doc.open", json!({"path": fixture()}));
+    let kept: Vec<&str> = reply["warnings"].as_array().unwrap().iter().map(|line| line.as_str().unwrap()).collect();
+    assert!(
+        matches!(kept[..], [one, two] if one.starts_with("One rail came out differently") && two.starts_with("Two rails came out differently")),
+        "{kept:?}"
+    );
     let said = s.settle_recheck(true);
-    assert!(said.iter().all(|line| line.contains("One rail") || line.contains("Two rails")), "{said:?}");
     run(&mut s, "edit.undo", json!({}));
     (s, said.join(" "))
 }
@@ -82,8 +86,8 @@ fn close(got: f64, want: f64, what: &str) {
     assert!((got - want).abs() < within * want, "{what}: {got}, wanted {want}");
 }
 
-/// Every one of them rebuilds to what 0.69.0 made, with nothing said of it and nothing kept as a
-/// fixed saved body: a change to `mid` moves the lofts through it to what 0.69.0 makes of that
+/// Every one of them rebuilds to what 0.69.0 made, (those along rails to the solids their rails turn
+/// into), with nothing more said once they are undone to the rebuilt ones ([`opened`]): a change to `mid` moves the lofts through it to what 0.69.0 makes of that
 /// change, and so does the design saved and opened again.
 #[test]
 fn lofts_saved_by_0_69_0_rebuild_as_they_were_and_follow_edits() {
