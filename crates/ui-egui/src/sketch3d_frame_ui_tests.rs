@@ -2097,10 +2097,11 @@ fn tab_overrides_the_plane_facing_the_view_until_the_tool_starts_again() {
 #[test]
 fn line_restarted_in_a_3d_sketch_is_3d_line_with_its_plane_and_tab() {
     let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
     h.call("ui.view", json!({"view":"top"}));
     h.frames(3);
     h.app.start("sketch.create3d");
-    h.frames(3);
+    h.settle();
     let running = |h: &crate::scenario::Harness| h.app.tool.as_ref().map(|t| t.cmd);
     let named = |h: &crate::scenario::Harness, plane: &str| Some(tr!(h.app, "sketch.hint.line3d_plane", plane = plane).to_string());
     for restart in [json!({"click": {"handle": "button:sketch.line"}}), json!({"key": "L"})] {
