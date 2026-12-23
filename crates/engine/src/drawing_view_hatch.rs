@@ -18,7 +18,7 @@
 //!   closed polygon. Thin-section strokes can also use the hatcher's exact circular boundaries. A body the hatcher
 //!   refuses (a budget, an uncertain contact) is drawn unhatched, and the view says which and why.
 //! - A cut face narrower than its spacing everywhere would get one line at most, so it is painted
-//!   solid instead, as drafting does for thin parts.
+//!   solid by default. A section can opt into clipped lines on these faces.
 
 use std::collections::BTreeMap;
 use std::f64::consts::FRAC_PI_4;
@@ -137,16 +137,13 @@ impl CoplanarFace {
 /// `group`: each body whose cut faces read exactly, in the shown set's order. A body is hatched
 /// whole or not at all.
 pub fn hatches(set: &ShownSet, cut: &Cut, frame: &ViewFrame, group: LineGroup) -> Hatching {
-    let thin_lines = !cfg!(target_arch = "wasm32") && std::env::var("SOLIDCRAFT_THIN_SECTION_HATCH").as_deref() == Ok("1");
-    hatches_with_mode(set, cut, frame, group, thin_lines)
-}
-
-fn hatches_with_mode(set: &ShownSet, cut: &Cut, frame: &ViewFrame, group: LineGroup, thin_lines: bool) -> Hatching {
     let Ok(planes) = cut.line.planes(&cut.parent) else {
         return Hatching::default();
     };
     let (basis, map) = (frame.basis(), frame.paper_map());
     let offset = cut.line.kind().cuts_by_region();
+    // A half section also cuts by region. Only an offset section needs a common phase across legs.
+    let thin_lines = cut.hatch_thin_faces && cut.line.kind() != solidcraft_doc::drawing::cutting_line::SectionKind::Offset;
     let mut out = Hatching::default();
     let mut candidates: Vec<(usize, &solidcraft_doc::ModelBody, &CutFaces)> = Vec::new();
     for (at, shown) in set.bodies.iter().enumerate() {
@@ -206,8 +203,7 @@ fn hatches_with_mode(set: &ShownSet, cut: &Cut, frame: &ViewFrame, group: LineGr
         })
         .collect();
     let hatched = solidcraft_kernel::map_on_threads(&jobs, crate::mesh_lines::WORKERS, |(_, regions, angle, spacing_mm, tolerance_mm)| {
-        // Offset legs must keep their common pattern phase.
-        if thin_lines && !offset && regions.iter().any(|region| thin(region, *spacing_mm)) {
+        if thin_lines && regions.iter().any(|region| thin(region, *spacing_mm)) {
             return (false, thin_face_lines(regions, *angle, *spacing_mm, *tolerance_mm));
         }
         let filled = regions.iter().all(|r| thin(r, *spacing_mm));
@@ -219,7 +215,7 @@ fn hatches_with_mode(set: &ShownSet, cut: &Cut, frame: &ViewFrame, group: LineGr
             Some((filled, Ok(strokes))) => {
                 // Keep the projected source loops closed for callers inspecting the original
                 // cut faces, even when the paper renderer receives only clipped strokes.
-                if filled || (thin_lines && !offset) {
+                if filled || thin_lines {
                     for region in &mut regions {
                         for ring in std::iter::once(&mut region.outer).chain(&mut region.holes) {
                             close_fill_loop(ring, tolerance_mm);
@@ -945,7 +941,7 @@ mod tests {
 
         let parent = NamedView::Front.basis();
         let line = CuttingLine::new(SectionKind::Full, vec![Vec2::new(-10.0, 10.0), Vec2::new(320.0, 10.0)], ArrowSide::Left).unwrap();
-        let cut = Cut { parent, line };
+        let mut cut = Cut { parent, line, hatch_thin_faces: false };
         let plane = cut.line.planes(&cut.parent).unwrap().into_iter().next().unwrap();
 
         let mut model_bodies = Vec::new();
@@ -970,7 +966,7 @@ mod tests {
         let set = ShownSet { state, bodies: shown_bodies, uncut: None, closed: None, cut: cut_map, section_edges: BTreeMap::new() };
         let frame = ViewFrame::new(plane, "1:1".parse().unwrap(), Vec2::new(150.0, 10.0), Vec2::new(200.0, 150.0)).unwrap();
 
-        let parallel = hatches_with_mode(&set, &cut, &frame, LineGroup::DEFAULT, false);
+        let parallel = hatches(&set, &cut, &frame, LineGroup::DEFAULT);
 
         // Serial reference matching the exact single-threaded algorithm.
         let (basis, map) = (frame.basis(), frame.paper_map());
@@ -1015,7 +1011,8 @@ mod tests {
             body.strokes = lines_across(&body.regions, body.angle, body.spacing_mm, false).unwrap();
             assert!(!body.strokes.is_empty());
         }
-        let opted_in = hatches_with_mode(&set, &cut, &frame, LineGroup::DEFAULT, true);
+        cut.hatch_thin_faces = true;
+        let opted_in = hatches(&set, &cut, &frame, LineGroup::DEFAULT);
         assert_eq!(opted_in, serial);
         assert!(opted_in.bodies.iter().all(|b| !b.filled && !b.strokes.is_empty()));
     }
