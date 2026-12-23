@@ -14057,6 +14057,12 @@ pub(crate) fn face_sel_shown(s: &Session, p0: Vec3) -> Option<Sel> {
     face_sel(s, p0)
 }
 
+/// [`face_sel_shown`], on the body called `body` only.
+pub(crate) fn face_sel_shown_on(s: &Session, body: &str, p0: Vec3) -> Option<Sel> {
+    let _world = WorldRefill::start();
+    face_sel_on(s, Some(body), p0)
+}
+
 /// [`face_sel`], searching only the body called `only` when given (a pick saved on that body).
 pub(crate) fn face_sel_on(s: &Session, only: Option<&str>, p0: Vec3) -> Option<Sel> {
     use solidcraft_engine::kernel::{self, FaceSurface};

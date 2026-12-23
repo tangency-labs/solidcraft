@@ -5299,6 +5299,17 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
     }
     if matches!(
         f.kind,
+        FeatureKind::SurfaceFillet { trim: crate::FilletTrim::None, picks_on_bodies: false, .. }
+            | FeatureKind::SurfaceChamfer { trim: crate::FilletTrim::None, picks_on_bodies: false, .. }
+    ) && !(doc.occurrences.is_empty() && doc.body_offsets.is_empty())
+    {
+        // Saved rounds and bevels made alone, in a design with placed bodies, were left in the
+        // frame of the surface they were built in rather than put where it is shown (#37978):
+        // they rebuild once.
+        "seam-round-alone-shown-37978".hash(&mut h);
+    }
+    if matches!(
+        f.kind,
         FeatureKind::Unstitch { .. }
             | FeatureKind::ReverseNormal { .. }
             | FeatureKind::SurfaceRuled { face: Some(_), .. }
@@ -10714,10 +10725,21 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
                 reads.placed_body(st, other);
             }
         }
-        FeatureKind::SurfaceFillet { a, b, .. } | FeatureKind::SurfaceChamfer { a, b, .. } => {
+        FeatureKind::SurfaceFillet { a, b, trim, .. } | FeatureKind::SurfaceChamfer { a, b, trim, .. } => {
             frame = st.and_then(|st| st.body(&a.body)).map(|b| body_world(doc, b));
             reads.placed_body(st, &a.body);
             reads.placed_body(st, &b.body);
+            // A round made alone is put from there into the feature's own component (#37978):
+            // the two bodies moved together, relative to that component, move it.
+            if *trim == crate::FilletTrim::None
+                && let Some(first) = frame
+                && let Some(inverse) = crate::mat_inverse(&doc.component_transform(f.component))
+            {
+                let shown = crate::mat_mul(&inverse, &first);
+                if !crate::is_identity(&shown) {
+                    hash_placement(&shown, &mut h);
+                }
+            }
         }
         // A Stitch sews each body where it is shown from its first body's frame.
         FeatureKind::Stitch { bodies, body_features, form_seam: None, .. } => {

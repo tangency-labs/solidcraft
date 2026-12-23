@@ -1214,6 +1214,8 @@ fn surface_chamfer(s: &mut Session, p: &Value) -> Result<Value> {
             flip: optional_flag(p, "flip", false, cmd)?,
             trim,
             extend: optional_flag(p, "extend", false, cmd)?,
+            // `frames` put the picks on their bodies (its `surface.fillet` row).
+            picks_on_bodies: true,
         },
     )
 }
@@ -1235,7 +1237,9 @@ fn surface_fillet(s: &mut Session, p: &Value) -> Result<Value> {
         },
         Some(_) => return Err(bad(cmd, "`type` must be constant, chord or curvature")),
     };
-    add_feature(s, p, FeatureKind::SurfaceFillet { a, b, radius, trim, extend: optional_flag(p, "extend", false, cmd)?, section })
+    // `frames` put the picks on their bodies (its `surface.fillet` row).
+    let extend = optional_flag(p, "extend", false, cmd)?;
+    add_feature(s, p, FeatureKind::SurfaceFillet { a, b, radius, trim, extend, section, picks_on_bodies: true })
 }
 
 fn ruled(s: &mut Session, p: &Value) -> Result<Value> {
@@ -2965,6 +2969,200 @@ mod tests {
         let bb = bbox(&s, "S");
         assert!(bb.min.x.abs() < 1e-6 && (bb.max.x - 2.0).abs() < 1e-6 && bb.min.z.abs() < 1e-6 && (bb.max.z - 10.0).abs() < 1e-6, "{bb:?}");
         assert!((volume(&s, "Box") - 2000.0).abs() < 1e-9, "the box is not changed");
+    }
+
+    /// Where part P goes in the tests below: moved (0, -20, -15), as in #37978; and turned a
+    /// quarter turn about z, then moved (37, -12, 5).
+    const MOVED: solidcraft_doc::Mat = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, -20.0, -15.0, 1.0]];
+    const TURNED: solidcraft_doc::Mat = [[0.0, 1.0, 0.0, 0.0], [-1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [37.0, -12.0, 5.0, 1.0]];
+    /// A body as it is shown: its name, its area, and its ends along y and along z.
+    type Shown = (&'static str, f64, [f64; 2], [f64; 2]);
+
+    /// A 40 x `height` sheet along world x from `origin`, rising along `up`, drawn in part P where
+    /// `in_part`, so that it is shown there once P is placed by `placed`.
+    fn sheet_shown_at(s: &mut Session, in_part: bool, placed: &solidcraft_doc::Mat, name: &str, origin: [f64; 3], up: [f64; 3], height: f64) {
+        let m = if in_part { solidcraft_doc::mat_inverse(placed).unwrap() } else { solidcraft_doc::IDENTITY };
+        let dir = |v: [f64; 3]| {
+            let d = solidcraft_doc::apply_vector(&m, cad_values::Vec3::new(v[0], v[1], v[2]));
+            json!([d.x, d.y, d.z])
+        };
+        run(s, "component.activate", json!({"component": if in_part { "P" } else { "root" }}));
+        let plane = json!({"origin": shown_at(&m, origin), "x_dir": dir([1.0, 0.0, 0.0]), "y_dir": dir(up)});
+        let sketch = format!("{name} sketch");
+        run(s, "sketch.create", json!({"plane": plane, "name": sketch}));
+        run(s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, height]}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "surface.patch", json!({"sketch": sketch, "body_name": name}));
+    }
+
+    /// Part P placed by `placed`, then the root active.
+    fn place_p(s: &mut Session, placed: &solidcraft_doc::Mat) {
+        let rows: Vec<Vec<f64>> = (0..3).map(|r| placed.iter().map(|column| column[r]).collect()).collect();
+        run(s, "component.activate", json!({"component": "root"}));
+        run(s, "occurrence.move", json!({"occurrence": "P:1", "space": "world", "matrix": rows}));
+    }
+
+    /// The two sheets of #37978 where they are shown: Floor (x 0..40, y 0..30, z = 0) and Wall
+    /// (x 0..40, y = 15, z -10..20) crossing it, each in part P or in the root.
+    fn floor_and_wall(in_part: [bool; 2], placed: &solidcraft_doc::Mat) -> Session {
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "P", "grounded": false}));
+        sheet_shown_at(&mut s, in_part[0], placed, "Floor", [0.0, 0.0, 0.0], [0.0, 1.0, 0.0], 30.0);
+        sheet_shown_at(&mut s, in_part[1], placed, "Wall", [0.0, 15.0, -10.0], [0.0, 0.0, 1.0], 30.0);
+        place_p(&mut s, placed);
+        s
+    }
+
+    /// The corner above Floor and behind Wall, rounded by radius `r` or bevelled by `r`.
+    fn corner(cmd: &str, trim: &str, r: f64) -> Value {
+        let size = if cmd == "surface.fillet" { "radius" } else { "distance" };
+        json!({"a": {"body": "Floor", "point": [20, 25, 0]}, "b": {"body": "Wall", "point": [20, 15, 8]}, size: r, "trim": trim})
+    }
+
+    /// What [`corner`] makes with Floor shown at z = `f` and Wall `w` higher than drawn: each body
+    /// (`""` the new one), its area, and its box along y and z (x is 0..40). Floor keeps y 15..30
+    /// and Wall z f..20 + w, each less `r` along the seam; the round is a quarter of a cylinder,
+    /// pi/2 r wide, the bevel sqrt(2) r. At r = 2 in place: 520 + 720 + 40 pi = 1365.66.
+    fn corner_made(cmd: &str, trim: &str, r: f64, [f, w]: [f64; 2]) -> Vec<Shown> {
+        let strip = 40.0 * r * if cmd == "surface.fillet" { std::f64::consts::FRAC_PI_2 } else { std::f64::consts::SQRT_2 };
+        let floor = 40.0 * (15.0 - r);
+        let wall = ("Wall", 1200.0, [15.0, 15.0], [w - 10.0, w + 20.0]);
+        match trim {
+            "both" => vec![("Floor", floor + 40.0 * (20.0 + w - f - r) + strip, [15.0, 30.0], [f, w + 20.0])],
+            "first" => vec![("Floor", floor + strip, [15.0, 30.0], [f, f + r]), wall],
+            _ => vec![("Floor", 1200.0, [0.0, 30.0], [f, f]), wall, ("", strip, [15.0, 15.0 + r], [f, f + r])],
+        }
+    }
+
+    /// The bodies shown are `want`, and no others.
+    fn check_corner(s: &Session, want: &[Shown], when: &str) {
+        assert_eq!(s.world_state().unwrap().bodies.len(), want.len(), "{when}");
+        for (name, size, y, z) in want {
+            let name = if name.is_empty() { made_beside(s, &["Floor", "Wall"]).remove(0) } else { name.to_string() };
+            let (got, b) = (area(s, &name), bbox(s, &name));
+            assert!((got - size).abs() < 1e-3 * size, "{when}, {name}: {got} vs {size}");
+            let ends = [b.min.x, b.max.x - 40.0, b.min.y - y[0], b.max.y - y[1], b.min.z - z[0], b.max.z - z[1]];
+            assert!(ends.iter().all(|d| d.abs() < 1e-6), "{when}, {name}: {b:?} vs y {y:?}, z {z:?}");
+        }
+    }
+
+    /// #37978: Surface Fillet and Chamfer round the corner picked where the surfaces are shown,
+    /// whichever of them, or of the feature, is in a placed part, and a round made alone is where
+    /// they are shown: when made, reopened and redefined, when the part moves on (1 up), and when
+    /// the feature moves into the part.
+    #[test]
+    fn surface_fillet_and_chamfer_round_the_picked_corner_in_a_placed_part() {
+        for (in_part, placed, active) in
+            [([true, false], MOVED, "root"), ([false, true], TURNED, "root"), ([true, true], TURNED, "root"), ([false, false], TURNED, "P")]
+        {
+            for (cmd, trim) in [
+                ("surface.fillet", "both"),
+                ("surface.fillet", "first"),
+                ("surface.fillet", "none"),
+                ("surface.chamfer", "both"),
+                ("surface.chamfer", "none"),
+            ] {
+                let case = format!("{cmd} {trim}, in the part {in_part:?}, {active} active");
+                let mut s = floor_and_wall(in_part, &placed);
+                run(&mut s, "component.activate", json!({"component": active}));
+                let id = run(&mut s, cmd, corner(cmd, trim, 2.0))["feature"].clone();
+                let want = corner_made(cmd, trim, 2.0, [0.0, 0.0]);
+                check_corner(&s, &want, &format!("{case}: made"));
+                check_corner(&Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap()), &want, &format!("{case}: reopened"));
+                run(&mut s, "timeline.redefine", json!({"feature": id, "command": cmd, "params": corner(cmd, trim, 3.0)}));
+                check_corner(&s, &corner_made(cmd, trim, 3.0, [0.0, 0.0]), &format!("{case}: redefined"));
+                run(&mut s, "component.activate", json!({"component": "root"}));
+                run(&mut s, "occurrence.move", json!({"occurrence": "P:1", "space": "world", "translate": [0, 0, 1]}));
+                let want = corner_made(cmd, trim, 3.0, in_part.map(|p| if p { 1.0 } else { 0.0 }));
+                check_corner(&s, &want, &format!("{case}: the part moved on"));
+                if active == "root" {
+                    run(&mut s, "component.move_features", json!({"features": [id], "component": "P"}));
+                    check_corner(&s, &want, &format!("{case}: moved into the part"));
+                }
+            }
+        }
+        // A further placement of the part would be read at its first one: refused.
+        let mut s = floor_and_wall([true, false], &MOVED);
+        run(&mut s, "occurrence.copy", json!({"component": "P"}));
+        let mut p = corner("surface.fillet", "both", 2.0);
+        p["a"]["body"] = json!("Floor (P:2)");
+        let e = s.execute("surface.fillet", &p).unwrap_err().to_string();
+        assert!(e.contains("first placements"), "{e}");
+    }
+
+    /// A Surface Fillet saved before #37978 (no `picks_on_bodies`) reads both points in the first
+    /// surface's frame, as it did. With #37978's own points, saved in the root's frame, Floor's
+    /// (20, 25) is shown at y = 5 and Wall's z = 8 at z = -7: the corner below Floor and before
+    /// Wall, 40 x 13 + 40 x 8 + 40 pi = 965.66. With both sheets in the part and the points made
+    /// before it was placed, the corner picked; a round made alone is now shown there too, and
+    /// follows the part.
+    #[test]
+    fn a_surface_fillet_saved_with_its_points_in_one_frame_reads_them_there() {
+        fn saved_before(v: &mut Value, points: Option<[[f64; 3]; 2]>) -> bool {
+            match v {
+                Value::Object(o) => {
+                    if o.remove("picks_on_bodies").is_none() {
+                        return o.values_mut().any(|x| saved_before(x, points));
+                    }
+                    if let Some([a, b]) = points {
+                        o["a"]["point"] = json!(a);
+                        o["b"]["point"] = json!(b);
+                    }
+                    true
+                }
+                Value::Array(a) => a.iter_mut().any(|x| saved_before(x, points)),
+                _ => false,
+            }
+        }
+        let old = |in_part: [bool; 2], placed: &solidcraft_doc::Mat, trim: &str, points: Option<[[f64; 3]; 2]>| {
+            let mut s = floor_and_wall(in_part, placed);
+            run(&mut s, "surface.fillet", corner("surface.fillet", trim, 2.0));
+            let mut v: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+            assert!(saved_before(&mut v, points), "no fillet saved with its points on their bodies");
+            Session::new(solidcraft_doc::Document::from_json(&v.to_string()).unwrap())
+        };
+        let s = old([true, false], &MOVED, "both", Some([[20.0, 25.0, 0.0], [20.0, 15.0, 8.0]]));
+        check_corner(&s, &[("Floor", 840.0 + 40.0 * std::f64::consts::PI, [0.0, 15.0], [-10.0, 0.0])], "the points of #37978");
+        for trim in ["both", "none"] {
+            let mut s = old([true, true], &TURNED, trim, None);
+            check_corner(&s, &corner_made("surface.fillet", trim, 2.0, [0.0, 0.0]), &format!("{trim}, both in the part"));
+            run(&mut s, "occurrence.move", json!({"occurrence": "P:1", "space": "world", "translate": [0, 0, 1]}));
+            check_corner(&s, &corner_made("surface.fillet", trim, 2.0, [1.0, 1.0]), &format!("{trim}, the part moved on"));
+        }
+    }
+
+    /// #37978 with a solid as one of the two: Slab (x 0..40, y 0..30, z -10..0) for Floor, whose
+    /// top face is rounded to, and Wall through that face from z = -5, either of them in the part
+    /// and either given first. Wall is cut back to z 2..20 and sewn to the round,
+    /// 40 x 18 + 40 pi = 845.66 at y 15..17, z 0..20; alone the round is 40 pi at z 0..2.
+    #[test]
+    fn surface_fillet_meets_a_solid_face_in_a_placed_part_on_the_picked_side() {
+        let round = 40.0 * std::f64::consts::PI;
+        for (wall_in_part, solid_first) in [(true, false), (true, true), (false, true)] {
+            for trim in ["both", "none"] {
+                let case = format!("wall in the part {wall_in_part}, solid first {solid_first}, {trim}");
+                let mut s = Session::default();
+                run(&mut s, "component.create", json!({"name": "P", "grounded": false}));
+                // Slab's corner in its own part's frame.
+                let corner = if wall_in_part { [0, 0, -10] } else { [0, 20, 5] };
+                run(&mut s, "component.activate", json!({"component": if wall_in_part { "root" } else { "P" }}));
+                run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "corner": corner, "body_name": "Slab"}));
+                sheet_shown_at(&mut s, wall_in_part, &MOVED, "Wall", [0.0, 15.0, -5.0], [0.0, 0.0, 1.0], 25.0);
+                place_p(&mut s, &MOVED);
+                let (wall, slab) = (json!({"body": "Wall", "point": [20, 15, 8]}), json!({"body": "Slab", "point": [20, 25, 0]}));
+                let (a, b) = if solid_first { (slab, wall) } else { (wall, slab) };
+                run(&mut s, "surface.fillet", json!({"a": a, "b": b, "radius": 2, "trim": trim}));
+                let (name, want, top) = match trim {
+                    "both" => ("Wall".to_string(), 720.0 + round, 20.0),
+                    _ => (made_beside(&s, &["Slab", "Wall"]).remove(0), round, 2.0),
+                };
+                let (got, b) = (area(&s, &name), bbox(&s, &name));
+                assert!((got - want).abs() < 1e-3 * want, "{case}: {got} vs {want}");
+                let ends = [b.min.x, b.max.x - 40.0, b.min.y - 15.0, b.max.y - 17.0, b.min.z, b.max.z - top];
+                assert!(ends.iter().all(|d| d.abs() < 1e-6), "{case}: {b:?}");
+                assert!((volume(&s, "Slab") - 12000.0).abs() < 1e-6, "{case}: the solid is not changed");
+            }
+        }
     }
 
     /// A sheet crossing the box's top face at 45 degrees: the box x -10..10, y -5..5, z -10..0;

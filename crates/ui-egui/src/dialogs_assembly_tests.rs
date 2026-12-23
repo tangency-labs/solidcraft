@@ -6990,6 +6990,7 @@ fn edit_surface_change_made_from_the_root_on_a_moved_part_keeps_its_points() {
         ("surface.extend", json!({"body": "Sheet", "edges": [[120, 5, 0]], "distance": 5})),
         ("surface.untrim", json!({"face": {"body": "Sheet", "point": [102, 2, 0]}, "holes": [[112, 5, 0]], "in_place": true})),
         ("surface.match", json!({"body": "Next", "faces": [[140, 5, 0]], "target": "Sheet", "edges": [[120, 5, 0]], "order": "g1"})),
+        ("surface.fillet", json!({"a": {"body": "Sheet", "point": [117, 8, 0]}, "b": {"body": "Wall", "point": [117, 0, -5]}, "radius": "2 mm"})),
     ];
     for (command, params) in cases {
         let mut h = crate::scenario::Harness::new();
@@ -7002,6 +7003,13 @@ fn edit_surface_change_made_from_the_root_on_a_moved_part_keeps_its_points() {
             }
             h.app.run("sketch.finish", json!({})).unwrap();
             h.app.run("surface.patch", json!({"sketch": name, "profiles": [0], "body_name": name})).unwrap();
+        }
+        if command == "surface.fillet" {
+            // Down from Sheet's edge at y = 0.
+            h.app.run("sketch.create", json!({"plane": "XZ", "name": "Wall"})).unwrap();
+            h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 10]})).unwrap();
+            h.app.run("sketch.finish", json!({})).unwrap();
+            h.app.run("surface.patch", json!({"sketch": "Wall", "body_name": "Wall"})).unwrap();
         }
         h.app.run("component.activate", json!({"component": "root"})).unwrap();
         h.app.run("occurrence.move", json!({"occurrence": occ(&h.app, "Part"), "space": "world", "translate": [100, 0, 0]})).unwrap();

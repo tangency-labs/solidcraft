@@ -77,6 +77,10 @@ enum K {
     /// own name, neither of them a further placement of its part (refused: it would be read at
     /// the first). `"bounds"` and `"each_other"` stay: they are no plane names.
     UpTo,
+    /// A face `{body, point}` a surface fillet or chamfer rounds to (#37978): the point into that
+    /// body's own frame, where the feature keeps it, the body by its own name. A further placement
+    /// of a part is refused: it would be read at the first.
+    BlendFace,
     /// A body name, or a list of them.
     Body,
     /// Points on a combine's tools (one, or a list): into the frame of the body `target` names
@@ -270,6 +274,9 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
         // An extension grows its sheet in the sheet's own frame, as a trim cuts it (#32918): the
         // edges go there, and what it runs up to is read from there (`K::UpTo`).
         "surface.extend" => &[("edges", Picks), ("body", Body), ("up_to", UpTo)],
+        // Each of the two faces is kept on its own body, which the feature takes from there to
+        // where it is shown from the other (#37978).
+        "surface.fillet" | "surface.chamfer" => &[("a", BlendFace), ("b", BlendFace)],
         // A mirror keeps the placement its bodies were picked at (`cmd::features::placed_bodies`);
         // its plane is in the active component, where the copies go.
         "solid.mirror" => &[("plane", HerePlane)],
@@ -351,8 +358,6 @@ pub(crate) fn picks_stay_world(id: &str) -> bool {
             | "surface.untrim"
             | "surface.blend"
             | "surface.patch"
-            | "surface.fillet"
-            | "surface.chamfer"
             | "surface.unstitch"
             | "surface.reverse_normal"
             | "solid.pipe"
@@ -1224,8 +1229,7 @@ impl Mapper<'_> {
         // The extension reads the target where it is shown from the sheet, through their
         // components' placements: a further placement of either (`Stop (Part:2)`) would be read
         // at its component's first one.
-        let further = |m: &Self, name: &str| m.f.bodies(m.s).iter().any(|(world, own, _)| world == name && own != name);
-        if further(self, &target) || body.is_some_and(|sheet| further(self, sheet)) {
+        if self.further_placement(&target) || body.is_some_and(|sheet| self.further_placement(sheet)) {
             refuse(
                 "a surface extends up to a body or face only between the first placements of their parts: pick the sheet and the target on those, or extend by a distance or up to a plane",
             );
@@ -1239,6 +1243,23 @@ impl Mapper<'_> {
         let mut out = o.clone();
         out.insert("body".into(), Value::String(own));
         Some(Value::Object(out))
+    }
+
+    /// Whether `name` is a further placement of a part's body (`Stop (Part:2)`).
+    fn further_placement(&self, name: &str) -> bool {
+        self.f.bodies(self.s).iter().any(|(world, own, _)| world == name && own != name)
+    }
+
+    /// [`K::BlendFace`]: a face a surface fillet or chamfer rounds to.
+    fn blend_face(&mut self, v: &Value) -> Option<Value> {
+        let body = v.get("body").and_then(Value::as_str)?;
+        // The feature reads the two bodies through their components' placements, as an extension
+        // reads what it runs up to ([`Self::up_to`]).
+        if self.further_placement(body) {
+            refuse("a surface fillet or chamfer rounds only between the first placements of its two parts: pick both faces on those");
+            return None;
+        }
+        self.picks(v, Some(body))
     }
 
     fn plane(&mut self, v: &Value) -> Option<Value> {
@@ -1783,7 +1804,7 @@ fn kept_picks<'a>(id: &str, params: &'a Value, out: &mut Vec<KeptPick<'a>>) {
     let body = given.get("body").and_then(Value::as_str);
     for (key, value) in given {
         match keys.iter().find(|(k, _)| *k == key.as_str()).map(|(_, kind)| *kind) {
-            Some(Pick | Picks | ToolFace | Plane | UpTo | Body | HerePlane | HerePlanes) => {}
+            Some(Pick | Picks | ToolFace | Plane | UpTo | BlendFace | Body | HerePlane | HerePlanes) => {}
             Some(Here) if id.starts_with("sketch.") => match vec3(value) {
                 // A bare point is the pick itself, on the body the command names beside it.
                 Some(p) => out.push((p, body)),
@@ -2516,7 +2537,7 @@ fn map_local_with_input(
             if id == "solid.split_face" && *k == "plane" && obj.get("tool").is_some_and(|t| !t.is_null()) {
                 continue;
             }
-            let is_pick = matches!(kind, Pick | Picks | ToolPicks | ToolFace | Plane | UpTo | Here | HerePlane | ActivePicks);
+            let is_pick = matches!(kind, Pick | Picks | ToolPicks | ToolFace | Plane | UpTo | BlendFace | Here | HerePlane | ActivePicks);
             if is_pick != pass {
                 continue;
             }
@@ -2646,6 +2667,7 @@ fn map_local_with_input(
                 }
                 Plane => m.limit(v, body.as_deref()),
                 UpTo => m.up_to(v, body.as_deref()),
+                BlendFace => m.blend_face(v),
                 ToolFace => m.tool_face(v, body.as_deref()),
                 Body => m.body(v),
                 TargetPoints => {

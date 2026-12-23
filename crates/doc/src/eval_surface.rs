@@ -348,7 +348,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             }
             warn_empty_cut(st, f, *operation, "a body", warning, |st| apply_traced(doc, st, f, tools, *operation, &resolved_targets))
         }
-        FeatureKind::SurfaceFillet { a, b, radius, trim, extend, section } => {
+        FeatureKind::SurfaceFillet { a, b, radius, trim, extend, section, picks_on_bodies } => {
             let r = val(vals, radius, Kind::Length)?;
             if !(r.is_finite() && r > 0.0) {
                 return Err(DocError::Invalid("Surface Fillet: the radius must be positive".into()));
@@ -366,9 +366,9 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     crate::SurfaceFilletType::Curvature => kernel::fillet_g2(body, &edges, r)?,
                 })
             };
-            round_seam(doc, st, f, [a, b], *trim, *extend, &round)
+            round_seam(doc, st, f, [a, b], *picks_on_bodies, *trim, *extend, &round)
         }
-        FeatureKind::SurfaceChamfer { a, b, distance, distance2, angle, flip, trim, extend } => {
+        FeatureKind::SurfaceChamfer { a, b, distance, distance2, angle, flip, trim, extend, picks_on_bodies } => {
             let d = val(vals, distance, Kind::Length)?;
             if !(d.is_finite() && d > 0.0) {
                 return Err(DocError::Invalid("Surface Chamfer: the distance must be positive".into()));
@@ -380,7 +380,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 }
                 super::chamfer_with(vals, body, &seams.concat(), d, distance2, angle, *flip)
             };
-            round_seam(doc, st, f, [a, b], *trim, *extend, &bevel)
+            round_seam(doc, st, f, [a, b], *picks_on_bodies, *trim, *extend, &bevel)
         }
         FeatureKind::SurfaceTrim {
             body,
@@ -418,15 +418,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             // feature's component, so the sheet is cut there too (with its points to keep), and
             // its piece goes back to the frame it is kept in. A cutting plane is already in the
             // sheet's own frame.
-            let placed = if tool_body.is_some() || tool.is_some() || curves.is_some() {
-                let frame = doc.component_transform(f.component);
-                let inv =
-                    crate::mat_inverse(&frame).ok_or_else(|| DocError::Invalid(format!("component {}'s frame cannot be inverted", f.component)))?;
-                let m = crate::eval::body_frame_in(doc, f.component, &frame, &inv, &[], &mb);
-                (!crate::is_identity(&m)).then_some(m)
-            } else {
-                None
-            };
+            let placed = if tool_body.is_some() || tool.is_some() || curves.is_some() { shown_in_component(doc, f, &mb)? } else { None };
             let shown_picks: Vec<Vec3> = match placed {
                 Some(m) => picks.iter().map(|p| crate::apply_point(&m, *p)).collect(),
                 None => picks.clone(),
@@ -2046,26 +2038,37 @@ fn boundary_frames(
 /// `first`, `a`'s body is the cut-back `a` sewn to every round and `b`'s is as it was; with
 /// `none`, both are as they were and each round alone is a new surface body. When one of the two is a solid, its face at the point stands in
 /// for the second surface and the solid is left as it was ([`round_to_solid_face`]); two solids
-/// are refused.
+/// are refused. Everything is built in the frame the first surface (`a`'s body, `b`'s where `a` is
+/// a solid) is kept in: with `on_bodies` the other point, kept on its own body, is taken there as
+/// that body is ([`shown_from`]); without it both points are read there as they are (#37978).
 fn round_seam(
     doc: &Document,
     st: &mut ModelState,
     f: &Feature,
     [a, b]: [&FaceAt; 2],
+    on_bodies: bool,
     trim: FilletTrim,
     extend: bool,
     round: SeamBlend<'_>,
 ) -> Result<()> {
     let solid = |x: &FaceAt| st.bodies.iter().find(|m| m.name == x.body.0).is_some_and(|m| !m.body.is_surface());
-    match (solid(a), solid(b)) {
+    let (a, b, to_solid) = match (solid(a), solid(b)) {
         (true, true) => {
             return Err(DocError::Invalid(
                 "Surface Fillet and Chamfer: both bodies are solids: one of the two must be a surface body (use Fillet for a solid's edges)".into(),
             ));
         }
-        (true, false) => return round_to_solid_face(doc, st, f, b, a, trim, extend, round),
-        (false, true) => return round_to_solid_face(doc, st, f, a, b, trim, extend, round),
-        (false, false) => {}
+        (true, false) => (b, a, true),
+        (false, to_solid) => (a, b, to_solid),
+    };
+    let placed = match (st.body(&a.body), st.body(&b.body)) {
+        (Some(first), Some(other)) if on_bodies => shown_from(doc, first, other, false)?,
+        _ => None,
+    };
+    let shown = placed.map(|m| FaceAt { body: b.body.clone(), point: crate::Position(crate::apply_point(&m, b.point.0)) });
+    let b = shown.as_ref().unwrap_or(b);
+    if to_solid {
+        return round_to_solid_face(doc, st, f, a, b, trim, extend, round);
     }
     let i = st.bodies.iter().position(|x| x.name == a.body.0).ok_or_else(|| DocError::Unknown(format!("body `{}`", a.body)))?;
     let before = (trim != FilletTrim::Both).then(|| st.clone());
@@ -2087,15 +2090,15 @@ fn round_seam(
     let (piece_a, rounds) = kernel::rounded_parts(&rounded.body, a.point.0, b.point.0)?;
     let piece_a = rounded.then(piece_a);
     *st = before;
+    let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
     if trim == FilletTrim::First {
         let rounds: Vec<Traced> = rounds.into_iter().map(|r| rounded.then(r)).collect();
         let sewn = sewn_to_rounds(&piece_a, &rounds)?;
-        let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
         if let Some(slot) = st.bodies.get_mut(i) {
             *slot = ModelBody::traced_new(mb.name, sewn, mb.feature);
         }
     } else {
-        push_rounds(st, f, &rounded, rounds);
+        push_rounds(doc, st, f, &mb, &rounded, rounds)?;
     }
     Ok(())
 }
@@ -2108,11 +2111,14 @@ fn sewn_to_rounds(piece: &Traced, rounds: &[Traced]) -> Result<Traced> {
     Ok(Traced::step(sewn, &parts))
 }
 
-/// Each of `rounds` (pieces of `rounded`) alone a new surface body of feature `f` (`trim` none).
+/// Each of `rounds` (pieces of `rounded`) alone a new surface body of feature `f` (`trim` none),
+/// taken from the frame of `sheet`, where it was built, to where it is shown from `f`'s component,
+/// which keeps it (#37978).
 /// Several are named as the pieces of one body are (`Lineage::lumps`): when the feature is
 /// stamped, `order_lumps` hands out its body names in the order of the rounds' face names, which
 /// follow history, not in the order the kernel listed them, which an upstream edit can change.
-fn push_rounds(st: &mut ModelState, f: &Feature, rounded: &Traced, rounds: Vec<kernel::Body>) {
+fn push_rounds(doc: &Document, st: &mut ModelState, f: &Feature, sheet: &ModelBody, rounded: &Traced, rounds: Vec<kernel::Body>) -> Result<()> {
+    let placed = shown_in_component(doc, f, sheet)?;
     let rounds: Vec<Traced> = if rounds.len() < 2 {
         rounds.into_iter().map(|r| rounded.then(r)).collect()
     } else {
@@ -2120,9 +2126,14 @@ fn push_rounds(st: &mut ModelState, f: &Feature, rounded: &Traced, rounds: Vec<k
         rounds.into_iter().zip(lineages).map(|(body, lineage)| Traced { body, lineage, recipe: None }).collect()
     };
     for (k, round) in rounds.into_iter().enumerate() {
+        let round = match placed {
+            Some(m) => Traced::step(kernel::transform_matrix(&round.body, m)?, &[&round]),
+            None => round,
+        };
         let name = new_name(st, f, k);
         st.bodies.push(ModelBody::traced_new(name, round, f.id));
     }
+    Ok(())
 }
 
 /// A blend of the seams of a body sewn from two surfaces: the body, and each seam's edges, each
@@ -2344,7 +2355,7 @@ fn round_to_solid_face(
         kernel::copy_faces(&solid_shown.body, &[solid.point.0])?
     };
     let face = Traced::step(face, &[&solid_shown]);
-    let one_face = match round_to_faces(st, f, i, &sb, sheet, solid, &face, trim, extend, false, round) {
+    let one_face = match round_to_faces(doc, st, f, i, &sb, sheet, solid, &face, trim, extend, false, round) {
         Ok(true) => return Ok(()),
         Ok(false) => None,
         Err(e) if stopped(&e) => return Err(e),
@@ -2378,7 +2389,7 @@ fn round_to_solid_face(
         (None, Some(e)) => return Err(e),
         (None, None) => face,
     };
-    round_to_faces(st, f, i, &sb, sheet, solid, &faces, trim, extend, true, round).map(|_| ())
+    round_to_faces(doc, st, f, i, &sb, sheet, solid, &faces, trim, extend, true, round).map(|_| ())
 }
 
 /// [`round_to_solid_face`] with `faces` (copied out of the solid, the face at `solid`'s point
@@ -2387,6 +2398,7 @@ fn round_to_solid_face(
 /// written where it is refused). `false`, and nothing written, where they are not sewn along whole
 /// edges and `partway` does not let the round end there.
 fn round_to_faces(
+    doc: &Document,
     st: &mut ModelState,
     f: &Feature,
     i: usize,
@@ -2431,7 +2443,7 @@ fn round_to_faces(
     let (piece, blends) = kernel::rounded_parts(&rounded.body, sheet.point.0, solid.point.0)?;
     let piece = rounded.then(piece);
     if trim == FilletTrim::None {
-        push_rounds(st, f, &rounded, blends);
+        push_rounds(doc, st, f, sb, &rounded, blends)?;
         return Ok(true);
     }
     let blends: Vec<Traced> = blends.into_iter().map(|b| rounded.then(b)).collect();
@@ -2722,6 +2734,14 @@ pub(super) fn shown_from(doc: &Document, first: &ModelBody, body: &ModelBody, co
         let back = crate::mat_inverse(&own).ok_or_else(|| DocError::Invalid(format!("body `{}`'s offset cannot be inverted", first.name)))?;
         crate::mat_mul(&back, &shown)
     };
+    Ok((!crate::is_identity(&m)).then_some(m))
+}
+
+/// How `body` is placed to be shown from `f`'s component. `None` where it is shown as it is kept.
+fn shown_in_component(doc: &Document, f: &Feature, body: &ModelBody) -> Result<Option<crate::Mat>> {
+    let frame = doc.component_transform(f.component);
+    let inv = crate::mat_inverse(&frame).ok_or_else(|| DocError::Invalid(format!("component {}'s frame cannot be inverted", f.component)))?;
+    let m = crate::eval::body_frame_in(doc, f.component, &frame, &inv, &[], body);
     Ok((!crate::is_identity(&m)).then_some(m))
 }
 
