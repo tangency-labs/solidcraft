@@ -431,6 +431,32 @@ fn damaged_box() -> Session {
     Session::new(doc)
 }
 
+/// T-3005: a lone flat sheet (a 10 x 10 mm square of two facets) is refused as open, but Repair
+/// mesh cannot close it either, so the refusal does not send the user to that option: it is
+/// refused unchanged, and the repair on is refused too.
+#[cfg(feature = "mesh-convert")]
+#[test]
+fn an_open_sheet_the_repair_cannot_close_gets_no_repair_hint() {
+    let mut doc = Document::default();
+    let positions = vec![0., 0., 0., 10., 0., 0., 10., 10., 0., 0., 10., 0.];
+    let triangles = vec![0, 1, 2, 0, 2, 3];
+    let mesh = MeshData {
+        name: "Sheet".into(),
+        positions: positions.into(),
+        triangles: triangles.into(),
+        color: None,
+        corner_normals: Default::default(),
+        fan_diagonals: Default::default(),
+    };
+    doc.add_feature(FeatureKind::MeshImport { file: "public-safe-sheet.stl".into(), meshes: vec![mesh] }, Some("Imported mesh")).unwrap();
+    let mut s = Session::new(doc);
+    for method in ["standard", "reconstruct"] {
+        let refused = s.execute("mesh.convert", &json!({"body": "Sheet", "method": method})).unwrap_err().to_string();
+        assert!(!refused.contains("Repair mesh"), "{method}: no hint the repair cannot follow: {refused}");
+    }
+    assert!(s.execute("mesh.convert", &json!({"body": "Sheet", "repair": true})).is_err(), "the repair leaves the sheet open");
+}
+
 /// The `repair` field the Convert Mesh feature is saved with, if any.
 fn saved_repair(s: &Session) -> Option<serde_json::Value> {
     let feature = s.doc.features.iter().find(|f| matches!(&f.kind, FeatureKind::MeshConvert { .. })).unwrap();
@@ -480,6 +506,37 @@ fn repair_mesh_first_converts_a_damaged_mesh_that_is_refused_without_it() {
     check(&mut cold);
     run(&mut s, "edit.undo", json!({}));
     assert!(s.model.state().body("Mesh").unwrap().body.is_mesh());
+}
+
+/// T-3005: an open mesh refused with Repair mesh first off names that option, by either method,
+/// since it is what closes the mesh and drops repeated facets; the refusal itself is kept. With the option on
+/// the same mesh converts, so the hint points at a step that works.
+#[cfg(feature = "mesh-convert")]
+#[test]
+fn an_open_mesh_refused_without_repair_names_repair_mesh_first() {
+    let mut s = damaged_box();
+    for method in ["standard", "reconstruct"] {
+        let refused = s.execute("mesh.convert", &json!({"body": "Mesh", "method": method})).unwrap_err().to_string();
+        let hint =
+            "; Repair mesh first (under Options) closes this mesh, filling its holes and dropping repeated facets: turn it on and convert again";
+        let why = refused.strip_suffix(hint).unwrap_or_else(|| panic!("{method}: the hint ends the refusal: {refused}"));
+        assert!(why.contains("edge"), "the refusal's own reason is kept, {method}: {refused}");
+    }
+    run(&mut s, "mesh.convert", json!({"body": "Mesh", "repair": true}));
+    assert!(!s.model.state().body("Mesh").unwrap().body.is_mesh(), "the hint's step converts the mesh");
+}
+
+/// T-3005: the hint is only for a refusal about the mesh's edges. The same open mesh refused for
+/// a zero tolerance, which Repair mesh cannot fix, keeps its message as it was, by either method.
+#[cfg(feature = "mesh-convert")]
+#[test]
+fn an_open_mesh_refused_for_its_tolerance_does_not_name_repair_mesh_first() {
+    let mut s = damaged_box();
+    for method in ["standard", "reconstruct"] {
+        let refused = s.execute("mesh.convert", &json!({"body": "Mesh", "method": method, "tolerance": 0})).unwrap_err().to_string();
+        assert!(refused.contains("tolerance"), "refused for the tolerance, {method}: {refused}");
+        assert!(!refused.contains("Repair mesh first"), "no hint for a tolerance refusal, {method}: {refused}");
+    }
 }
 
 /// Repair mesh first and the Reconstruct method together: the damaged box is repaired, then
@@ -611,6 +668,41 @@ fn convert_without_body_or_selection_is_refused() {
     assert!(s.execute("mesh.convert", &json!({"tolerance":"0.01 mm"})).is_err());
     assert_eq!(s.doc.to_json(), before);
     assert!(s.model.state().body("Mesh").unwrap().body.is_mesh());
+}
+
+/// #34127: Convert Mesh on a body that is not a mesh names it and what it is, and changes
+/// nothing: a body it has already converted (which keeps the mesh body's name), a solid, a
+/// surface, and a full turn of a closed profile, which closes and is still a surface. Reduce Mesh
+/// names it the same way.
+#[test]
+fn convert_of_a_body_that_is_not_a_mesh_names_it_and_what_it_is() {
+    let mut s = imported_box();
+    run(&mut s, "mesh.convert", json!({"body": "Mesh", "tolerance": "0.01 mm"}));
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [50, 0, 0], "body_name": "Block"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Sheet sketch"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [100, 0], "p1": [110, 10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.patch", json!({"sketch": "Sheet sketch", "body_name": "Sheet"}));
+    // A full turn of a closed profile: its shells close, and it is still a surface body.
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Ring sketch"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [200, 0], "p1": [210, 10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.revolve", json!({"sketch": "Ring sketch", "axis": "Z", "body_name": "Ring"}));
+    assert!(s.model.state().body("Ring").is_some_and(|b| b.is_closed_sheet()), "the full turn is a closed surface body");
+    let before = s.doc.to_json();
+    for (command, body, says) in [
+        ("mesh.convert", "Mesh", "`Mesh` is already a solid body: there is nothing to convert"),
+        ("mesh.convert", "Block", "`Block` is already a solid body: there is nothing to convert"),
+        ("mesh.convert", "Sheet", "`Sheet` is already a surface body: there is nothing to convert"),
+        ("mesh.convert", "Ring", "`Ring` is already a surface body: there is nothing to convert"),
+        ("mesh.reduce", "Block", "`Block` is a solid body, not a mesh body"),
+        ("mesh.reduce", "Ring", "`Ring` is a surface body, not a mesh body"),
+    ] {
+        let params = if command == "mesh.reduce" { json!({"body": body, "percentage": 50}) } else { json!({"body": body}) };
+        let error = s.execute(command, &params).unwrap_err().to_string();
+        assert!(error.contains(says), "{command} {body}: {error}");
+        assert_eq!(s.doc.to_json(), before, "{command} {body}");
+    }
 }
 
 #[test]
@@ -1643,6 +1735,51 @@ fn open_names_the_design_a_lock_file_belongs_to() {
     std::fs::write(&other, b"someone").unwrap();
     let error = Session::default().execute("doc.open", &json!({"path": other.to_string_lossy()})).unwrap_err().to_string();
     assert!(error.contains("can't open .lock files"), "{error}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// #34300: opening the material library an OBJ export writes beside the mesh says what it is and
+/// that the `.obj` is the file to open, naming the one beside it, not to export STEP elsewhere.
+#[test]
+fn open_points_a_material_library_at_its_obj() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-open-mtl-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mtl = dir.join("plane.MTL");
+    std::fs::write(&mtl, b"# material library\nnewmtl Body1\nKd 0.8 0.2 0.2\n").unwrap();
+    let open = || {
+        let error = Session::default().execute("doc.open", &json!({"path": mtl.to_string_lossy()})).unwrap_err().to_string();
+        assert!(error.contains("material library") && error.contains("OBJ model"), "{error}");
+        assert!(!error.contains("export STEP") && !error.contains("importer plugin"), "{error}");
+        error
+    };
+    let error = open();
+    assert!(error.contains("Open the .obj file it goes with instead"), "{error}");
+    // A folder named like the model is not it.
+    let folder = dir.join("plane.obj");
+    std::fs::create_dir_all(&folder).unwrap();
+    let error = open();
+    assert!(error.contains("Open the .obj file it goes with instead"), "{error}");
+    // Past such a folder, the model under the other case is found (where the file system tells
+    // the two names apart).
+    let upper = dir.join("plane.OBJ");
+    if !upper.exists() {
+        std::fs::write(&upper, b"mtllib plane.MTL\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n").unwrap();
+        let error = open();
+        assert!(error.contains("Open plane.OBJ beside it instead"), "{error}");
+        std::fs::remove_file(&upper).unwrap();
+    }
+    std::fs::remove_dir_all(&folder).unwrap();
+    let obj = dir.join("plane.obj");
+    std::fs::write(&obj, b"mtllib plane.MTL\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n").unwrap();
+    let error = open();
+    assert!(error.contains("Open plane.obj beside it instead"), "{error}");
+    // Outside the folders the caller may use, the scope's refusal stands and nothing is said of
+    // what lies beside it.
+    let refused = solidcraft_io::vfs::scoped(Some(Default::default()), || {
+        Session::default().execute("doc.open", &json!({"path": mtl.to_string_lossy()})).unwrap_err().to_string()
+    });
+    assert!(refused.contains("outside the folders this agent may use") && refused.contains("--allow-path"), "{refused}");
+    assert!(!refused.contains("plane.obj") && !refused.contains("material library"), "{refused}");
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

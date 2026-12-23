@@ -1,0 +1,26 @@
+{
+  "en": {
+    "ui.drawing_dimension_tool.prefer_hidden": "Prefer hidden lines"
+  },
+  "ar": {
+    "ui.drawing_dimension_tool.prefer_hidden": "تفضيل الخطوط المخفية"
+  },
+  "de": {
+    "ui.drawing_dimension_tool.prefer_hidden": "Verdeckte Kanten bevorzugen"
+  },
+  "he": {
+    "ui.drawing_dimension_tool.prefer_hidden": "העדפת קווים מוסתרים"
+  },
+  "ja": {
+    "ui.drawing_dimension_tool.prefer_hidden": "隠れ線を優先"
+  },
+  "ko": {
+    "ui.drawing_dimension_tool.prefer_hidden": "숨은선 우선"
+  },
+  "vi": {
+    "ui.drawing_dimension_tool.prefer_hidden": "Ưu tiên nét khuất"
+  },
+  "zh": {
+    "ui.drawing_dimension_tool.prefer_hidden": "优先选择隐藏线"
+  }
+}
