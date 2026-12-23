@@ -4549,8 +4549,11 @@ pub fn sector_classify_curve_on(
         // edge onto a cone's apex, where the samples say nothing about the crossing. A
         // block's underside cut a cone 1.05e-4 under its apex in a circle 1.575e-4 wide;
         // the step of 1.6e-4 put the circle's end in the other sector, and the tip lost its
-        // seam.
-        let at_crossing = !input.on_singularity && first_max_dist < curve_zone_tol_3d / 1000.0;
+        // seam. One point is judged at the default tolerance where the curve's is looser: a
+        // tolerance as wide as the face calls points across the whole face one, and the
+        // tangents at them bound no sector.
+        let one_point = curve_zone_tol_3d.min(crate::geom::tol::ZONE_TOL_3D) / 1000.0;
+        let at_crossing = !input.on_singularity && first_max_dist < one_point;
         if (count == 0 && !at_crossing)
             || ang_eu1_eu2 < ten_deg
             || ang_eu1_curve < ten_deg
