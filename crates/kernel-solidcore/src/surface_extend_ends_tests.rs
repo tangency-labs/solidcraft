@@ -126,15 +126,18 @@ fn ell(x: f64) -> Body {
 
 /// The L's step moved up 3 cuts the wall beside it back to 13…25, and then the wall, picked at
 /// y = 11 where the step now ends nearer than it runs, moves out 3 too: 20 by 3 and 12 by 3 more.
-/// Moved up 15 the step takes the whole wall away: the wall picked after it is refused, not the
-/// step's own new edge moved again.
+/// So it does picked beside it at (20.5, 13.4), nearest to a part that is left, but nearer to the
+/// step's new edge (0.4, not 0.5). Moved up 15 the step takes the whole wall away: the wall picked
+/// after it is refused, not the step's own new edge moved again.
 #[test]
 fn a_side_cut_back_by_one_extended_before_it_is_still_the_one_picked() {
-    let (step, wall) = (Vec3::new(30.0, 10.0, 0.0), Vec3::new(20.0, 11.0, 0.0));
+    let step = Vec3::new(30.0, 10.0, 0.0);
     let s = ell(0.0);
-    let out = extended(&s, &[step, wall], ExtendLimit::Distance(3.0)).unwrap();
-    assert_area(&out, measure(&s).unwrap().area + 60.0 + 36.0);
-    assert_eq!((out.face_count(), out.edge_count()), (1, 6));
+    for wall in [Vec3::new(20.0, 11.0, 0.0), Vec3::new(20.5, 13.4, 0.0)] {
+        let out = extended(&s, &[step, wall], ExtendLimit::Distance(3.0)).unwrap();
+        assert_area(&out, measure(&s).unwrap().area + 60.0 + 36.0);
+        assert_eq!((out.face_count(), out.edge_count()), (1, 6));
+    }
     let gone = extended(&s, &[step, Vec3::new(20.0, 24.0, 0.0)], ExtendLimit::Distance(15.0)).unwrap_err().to_string();
     assert!(gone.contains("is gone"), "{gone}");
 }
