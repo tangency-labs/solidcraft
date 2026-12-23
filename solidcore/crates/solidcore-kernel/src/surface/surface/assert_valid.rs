@@ -1019,7 +1019,7 @@ fn certify_over_plane(part: &BSplineSurface, net: &ControlPointNet) -> Result<bo
             else {
                 return Ok(false);
             };
-            area = area + (p11 - p00).cross(p01 - p10);
+            area += (p11 - p00).cross(p01 - p10);
         }
     }
     let length = area.length();
