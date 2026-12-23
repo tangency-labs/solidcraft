@@ -2288,6 +2288,7 @@ mod graze_side_saved;
 mod hole_across_two_breaks_saved;
 mod hollow_ball_trimmed_block_saved;
 mod import_component;
+mod import_kept;
 mod import_loose_edge_saved;
 mod imported_band_rims_wind_alike_saved;
 mod imported_face_with_branched_slit_saved;
