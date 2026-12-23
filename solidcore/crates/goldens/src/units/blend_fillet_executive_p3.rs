@@ -900,6 +900,7 @@ fn rust_with_fixes(
         global_merge: *global != 0.0,
         trimming: *trimming != 0.0,
         classification: *classification != 0.0,
+        keep_in_fills: false,
     };
     executive.error = ErrorInfo {
         code: *seed_code as i32,
