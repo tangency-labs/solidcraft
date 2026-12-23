@@ -10624,7 +10624,8 @@ mod tests {
         assert_eq!(s.world_state().unwrap().body("T").unwrap().body.face_count(), 6);
         // the other way the offset folds at the tip: still refused
         let mut s = cone("90 deg");
-        assert!(s.execute("surface.thicken", &json!({"bodies": ["Cone"], "thickness": -1, "body_name": "T"})).is_err());
+        let e = s.execute("surface.thicken", &json!({"bodies": ["Cone"], "thickness": -1, "body_name": "T"})).unwrap_err().to_string();
+        assert!(e.contains("not a closed solid"), "{e}");
 
         let mut s = cone("360 deg");
         run(&mut s, "surface.thicken", json!({"bodies": ["Cone"], "thickness": 1, "body_name": "T"}));

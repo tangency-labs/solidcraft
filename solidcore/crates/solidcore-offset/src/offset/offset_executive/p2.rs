@@ -3302,6 +3302,8 @@ impl OffsetExecutive {
                 }
             }
             for (curve, interval) in arcs {
+                // As for the rim walls, only a defect is passed on: without this wall the
+                // arc stays open, and a caller that needs a closed solid refuses the result.
                 let mut stores = NotificationStores {
                     records: &mut *notifications.records,
                     attributes: &mut *notifications.attributes,
