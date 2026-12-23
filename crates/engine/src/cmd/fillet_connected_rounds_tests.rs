@@ -2419,6 +2419,52 @@ fn a_g2_round_at_two_close_bosses_saved_by_0_69_0_reopens_as_saved_and_takes_ano
     }
 }
 
+/// #37891: a curvature-continuous round along the rim of a cylinder (or of a bore) and round the
+/// edge of one of its round notches. 0.70.0 builds these; since #34501 they were refused with
+/// "zero-length vector".
+///
+/// The volumes are a closed form, not a build's. Both edges are circles between the flat top and
+/// an upright wall, so each round has one section all along: the order-2 section of
+/// `docs/generic-blend.md` 2.2 whose area is the circle's, `(1 - PI/4) r^2`. What is taken off
+/// under a point of the top is the larger of the two rounds' depths at its distances from the two
+/// walls. That depth, integrated over the top, comes off the notched body's exact volume.
+/// 0.70.0's volumes agree with it to 3e-5 mm^3.
+#[test]
+fn a_curvature_round_along_a_notched_rim_and_round_a_notch_takes_its_section_off() {
+    // bore?, radius, height, notch radius, notch foot, notches, edges, round, volume
+    #[rustfmt::skip]
+    let rims = [
+        (false, 26.038, 14.766, 8.863, -2.953000000000001, vec![[-15.752022619902958, -20.73285381663763], [1.4771836046573308, -25.996064559816194]], json!([[7.607108784523349, 24.901994698024247, 14.766], [-10.390236903634431, -13.675657281694113, 14.766]]), 3.424, 27_703.486_3),
+        (false, 15.275, 18.028, 6.241, 9.014, vec![[-7.605852926091698, -13.246759085401319], [5.522385210533002, -14.241800679214915]], json!([[1.154442018378839, 15.231312767657338, 18.028], [-4.4982831642757715, -7.834449857775157, 18.028]]), 3.76, 11_960.800_8),
+        (false, 23.403, 27.205, 8.4, 6.412999999999997, vec![[-16.976761301668265, -16.108692830462033], [0.43657467733077254, -23.39892757267122], [17.565844955866552, -15.464200593191276]], json!([[-0.4365746773307697, 23.39892757267122, 27.205], [-10.883320506299576, -10.32682641265743, 27.205]]), 3.644, 40_107.518_7),
+        (true, 29.301, 14.897, 11.452, -2.979000000000001, vec![[26.065974469081404, -13.383332020733718], [26.09061276713509, 13.33523627220033], [4.420926699233032, 28.965565903672733], [-20.92475650477638, 20.51104985649975], [-28.871520835363466, -4.998388305561423], [-12.811637888972788, -26.351670451829744]], json!([[9.27166705401797, -27.795409531781278, 14.897], [36.253597404132094, -18.614072210537568, 14.897]]), 6.225, 143_950.319_5),
+    ];
+    for (bore, radius, height, notch, foot, notches, edges, round, want) in rims {
+        let mut s = Session::default();
+        if bore {
+            let side = 4.0 * radius;
+            run(
+                &mut s,
+                "solid.box",
+                json!({"corner":[-0.5 * side, -0.5 * side, 0], "length":side, "width":side, "height":height, "body_name":"Block"}),
+            );
+            run(&mut s, "solid.cylinder", json!({"base":[0, 0, -1], "radius":radius, "height":height + 2.0, "operation":"cut", "targets":["Block"]}));
+        } else {
+            run(&mut s, "solid.cylinder", json!({"base":[0, 0, 0], "radius":radius, "height":height, "body_name":"Block"}));
+        }
+        for [x, y] in notches {
+            run(
+                &mut s,
+                "solid.cylinder",
+                json!({"base":[x, y, foot], "radius":notch, "height":height - foot + 1.0, "operation":"cut", "targets":["Block"]}),
+            );
+        }
+        run(&mut s, "solid.fillet", json!({"edges":edges, "radius":round, "type":"curvature"}));
+        let built = volume(&mut s);
+        assert!((built - want).abs() < 1e-3, "radius {radius}, round {round}: {built}, closed form {want}");
+    }
+}
+
 /// #37479: a cylinder's rim with two round notches side by side, a variable fillet of one radius
 /// all along what is left of it. The round touches the cylinder's side along its rail and meets
 /// the same side at an angle where it ends, past the notch, and slivers of the side along the

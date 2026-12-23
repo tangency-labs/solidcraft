@@ -1655,7 +1655,7 @@ fn expressed_plane(s: &Session, v: &Value, cmd: &str) -> Result<PlaneRef> {
     let origin = super::features::point_param(s, v, "origin", cmd)?.unwrap_or_default();
     let mut at = [0.0; 3];
     for (slot, e) in at.iter_mut().zip(&origin) {
-        *slot = s.doc.eval(e, Kind::Length).map_err(|err| bad(cmd, format!("plane origin: {err}")))?;
+        *slot = crate::cmd::features::typed_value(&s.doc, e, Kind::Length).map_err(|err| bad(cmd, format!("plane origin: {err}")))?;
     }
     let mut numbers = v.clone();
     numbers["origin"] = json!(at);
@@ -3135,7 +3135,9 @@ pub(super) fn drawn_unit(doc: &solidcraft_doc::Document, e: &str) -> String {
 /// the expression when it names a parameter (then a dimension driven by them). A bare number
 /// reads in the design's unit, and an expression naming no parameter is just the number.
 pub(super) fn length_expr(s: &Session, p: &Value, key: &str, cmd: &str) -> Result<(f64, Option<String>)> {
-    let e = s.doc.with_design_unit(req_expr(cmd, p, key)?.as_str(), Kind::Length);
+    let given = req_expr(cmd, p, key)?;
+    crate::cmd::features::typed(given.as_str()).map_err(|e| bad(cmd, format!("{key}: {e}")))?;
+    let e = s.doc.with_design_unit(given.as_str(), Kind::Length);
     let v = drawn_value(&s.doc, &e, Kind::Length, s.sheet_sketching()).map_err(|e| bad(cmd, format!("{key}: {e}")))?;
     let driven = !solidcraft_doc::expr::references(&e).is_empty();
     Ok((v, driven.then_some(e)))
@@ -3149,7 +3151,9 @@ pub(super) fn length_expr(s: &Session, p: &Value, key: &str, cmd: &str) -> Resul
 pub(super) fn slot_width(s: &Session, p: &Value, cmd: &str) -> Result<(f64, Option<String>)> {
     let (w, driven) = match p.get("width") {
         Some(Value::String(_)) => {
-            let e = s.doc.with_design_unit(req_expr(cmd, p, "width")?.as_str(), Kind::Length);
+            let given = req_expr(cmd, p, "width")?;
+            crate::cmd::features::typed(given.as_str()).map_err(|e| bad(cmd, format!("width: {e}")))?;
+            let e = s.doc.with_design_unit(given.as_str(), Kind::Length);
             let w = drawn_value(&s.doc, &e, Kind::Length, s.sheet_sketching()).map_err(|e| bad(cmd, format!("width: {e}")))?;
             let driven = !solidcraft_doc::expr::references(&e).is_empty();
             (w, driven.then_some(e))
@@ -3207,7 +3211,7 @@ fn size_dimension(
     if solidcraft_doc::expr::definition(e).is_some() {
         return Err(bad(cmd, "a sheet dimension cannot define source parameters; use a paper expression or a read-only source parameter"));
     }
-    let wanted = doc.eval(e, Kind::Length).map_err(|err| bad(cmd, format!("value: {err}")))?;
+    let wanted = crate::cmd::features::typed_value(doc, e, Kind::Length).map_err(|err| bad(cmd, format!("value: {err}")))?;
     Ok(sk.add_constraint(mk(wanted), Some(e.to_string()))?)
 }
 
@@ -3517,7 +3521,7 @@ fn sides_expr(s: &Session, p: &Value, cmd: &str) -> Result<usize> {
         return sides(p, cmd);
     }
     let e = req_expr(cmd, p, "sides")?;
-    let n = s.doc.eval(&e, Kind::Unitless).map_err(|e| bad(cmd, format!("sides: {e}")))?;
+    let n = crate::cmd::features::typed_value(&s.doc, &e, Kind::Unitless).map_err(|e| bad(cmd, format!("sides: {e}")))?;
     sides_count(n, cmd)
 }
 
@@ -5652,6 +5656,9 @@ fn dimension_result(s: &mut Session, p: &Value) -> Result<DimensionResult> {
     // when explicitly supplied, must parse: an overlong/invalid expression must
     // not silently become an omitted value and drive the current measurement.
     let value = if s.sheet_sketching() && p.get("value").is_some() { Some(crate::params::req_expr(cmd, p, "value")?) } else { expr(p, "value") };
+    if let Some(e) = &value {
+        crate::cmd::features::typed(e.as_str()).map_err(|why| bad(cmd, format!("value: {why}")))?;
+    }
     let text_at = p.get("text_at").and_then(vec2);
     // An explicit offset that does not parse is refused, never read as left out.
     let text_offset = crate::params::opt_vec2(cmd, p, "text_offset")?;
@@ -6129,7 +6136,7 @@ fn dimension_result(s: &mut Session, p: &Value) -> Result<DimensionResult> {
             // eval uses paper-mm / degree defaults, not the model's display units.
             // Source names are read-only; the same authored expression is persisted
             // on the sheet dimension and re-resolved whenever the drawing is read.
-            let wanted = doc.eval(&authored, kind).map_err(|e| bad(cmd, format!("value: {e}")))?;
+            let wanted = crate::cmd::features::typed_value(doc, &authored, kind).map_err(|e| bad(cmd, format!("value: {e}")))?;
             if let Some((alternate, alternate_value)) = alt
                 && (wanted - alternate_value).abs() < (wanted - cur).abs()
             {

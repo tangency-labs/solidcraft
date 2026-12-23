@@ -46,8 +46,9 @@ use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::edgeuse::p3::{evaluate_binormal, BinormalOptions};
 use crate::topology::face::{
     p1::certified_uv_trim_domain,
-    p2::{interior_line_samples, outer_faceuse},
+    p2::{calculate_an_internal_point, interior_line_samples, outer_faceuse},
 };
+use crate::topology::topology_traverser::face_edges;
 use crate::topology::trimming_tools::create_uv_trim_curves;
 use crate::topology::{edge, loopuse, Brep, BrepId, EdgeId, EdgeuseId, FaceId};
 use crate::{Result, SolidError};
@@ -743,6 +744,91 @@ pub(crate) fn opening_lost(
         }
     }
     Ok(false)
+}
+
+/// (not upstream, solidcraft#37233) Whether the inward shell `made` of the solid `b`, the faces
+/// `open` open, has a hollow, and one that nowhere comes nearer than `wall` to a face of `b` that
+/// is not open. A hollow has sharp corners, so each of its points is the wall or more from all
+/// of them. Where a wall of it is cut in the wrong place, the piece too many ends nearer.
+///
+/// Tested from both sides at the ends, the middle and the quarters of the edges: of every face
+/// of `made` that is not on `b` (and at a point inside it) to the faces of `b`, and of those to
+/// the hollow's. `false` where one of them cannot be measured.
+///
+/// # Errors
+/// Those of the evaluations and closest-point solves but operation failures.
+pub(crate) fn wall_kept(
+    k: &mut Kernel,
+    b: &Brep,
+    made: &Brep,
+    open: &[FaceId],
+    wall: f64,
+) -> Result<bool> {
+    let (mut all, mut walls) = (FaceSet::new(), FaceSet::new());
+    for f in brep_p1::faces(b, None)? {
+        if !all.add(k, b, f)? || !open.contains(&f) && !walls.add(k, b, f)? {
+            return Ok(false);
+        }
+    }
+    let mut read = b.clone_standing_for_self_keeping_definitions()?;
+    let query = BrepQuery::of_brep(&read);
+    let identity = query.effective_identity();
+    let objects = LiveBrepObjects::new(&mut read, &identity, None)?;
+    let mut result = made.clone_standing_for_self_keeping_definitions()?;
+    let on = RESOLUTION * made.tolerance().max(b.tolerance());
+    let mut hollow = FaceSet::new();
+    for f in brep_p1::faces(made, None)? {
+        k.check_cancelled(OP)?;
+        let inside = match calculate_an_internal_point(k, &mut result, f) {
+            Ok(p) => p,
+            Err(e) if e.is_operation_failure() => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        if !all.clear_of(k, &objects, inside, on, usize::MAX)? {
+            continue;
+        }
+        let mut points = edge_points(k, made, f)?;
+        points.push(inside);
+        for p in points {
+            if !walls.clear_of(k, &objects, p, wall - on, usize::MAX)? {
+                return Ok(false);
+            }
+        }
+        if !hollow.add(k, made, f)? {
+            return Ok(false);
+        }
+    }
+    if hollow.faces.is_empty() {
+        return Ok(false);
+    }
+    let result_query = BrepQuery::of_brep(&result);
+    let result_identity = result_query.effective_identity();
+    let result_objects = LiveBrepObjects::new(&mut result, &result_identity, None)?;
+    for &f in &walls.faces {
+        for p in edge_points(k, b, f)? {
+            k.check_cancelled(OP)?;
+            // (a point of an edge the opening shares is a point of the wall like any other)
+            if !hollow.clear_of(k, &result_objects, p, wall - on, usize::MAX)? {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// The ends, the middle and the quarters of every edge of face `f` that has a curve.
+fn edge_points(k: &Kernel, b: &Brep, f: FaceId) -> Result<Vec<Point3>> {
+    let mut points = Vec::new();
+    for e in face_edges(b, f)? {
+        let Some(curve) = edge::curve(b, e)? else {
+            continue;
+        };
+        let span = edge::interval(b, e)?;
+        for part in [0.0, 0.25, 0.5, 0.75, 1.0] {
+            points.push(curve.evaluate_point(k, span.evaluate(part))?);
+        }
+    }
+    Ok(points)
 }
 
 /// A wall a shell left thicker than asked, under a feature it kept solid
