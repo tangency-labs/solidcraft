@@ -140,12 +140,13 @@ pub fn paper_pdf(scene: &Prepared, options: &PdfOptions) -> Result<(Vec<u8>, Pdf
     Ok((bytes, report))
 }
 
-/// Where a PDF's pictures get their pixels: one source for each page, in page order, and the
-/// resolution they are embedded at, in dots per inch ([`PICTURE_DPI`]).
+/// Where a PDF's pictures get their pixels: one source for each page, in page order, and for each
+/// page the resolution its pictures are embedded at, in dots per inch ([`PICTURE_DPI`]), so each
+/// sheet keeps its own.
 #[derive(Clone, Copy)]
 pub struct PdfPictures<'a> {
     pub pages: &'a [&'a dyn Pictures],
-    pub dpi: f64,
+    pub dpi: &'a [f64],
 }
 
 /// Scenes as the pages of one PDF document, in order, each page its scene's size, and what
@@ -200,11 +201,11 @@ pub fn paper_pdf_pages_with_metadata(
         return Err(IoError::Invalid(format!("a sheet PDF has 1 to {MAX_PAGES} pages")));
     }
     if let Some(pictures) = pictures {
-        if pictures.pages.len() != scenes.len() {
-            return Err(IoError::Invalid("a sheet PDF needs one picture source for each page".into()));
+        if pictures.pages.len() != scenes.len() || pictures.dpi.len() != scenes.len() {
+            return Err(IoError::Invalid("a sheet PDF needs one picture source and one resolution for each page".into()));
         }
-        if !PICTURE_DPI.contains(&pictures.dpi) {
-            return Err(IoError::Invalid(format!("a PDF's pictures are 25 to 1200 dpi, not {}", pictures.dpi)));
+        if let Some(dpi) = pictures.dpi.iter().find(|dpi| !PICTURE_DPI.contains(*dpi)) {
+            return Err(IoError::Invalid(format!("a PDF's pictures are 25 to 1200 dpi, not {dpi}")));
         }
     }
     let draws_pictures = pictures.is_some();
@@ -276,7 +277,7 @@ pub fn paper_pdf_pages_with_metadata(
             return Err(IoError::Invalid("the sheet PDF: a page's groups changed on the grid".into()));
         }
         let groups = scene.groups().iter().zip(&on.groups).filter(|(group, _)| painted(group, draws_pictures)).map(|(_, on)| on);
-        let source = pictures.and_then(|p| p.pages.get(index).map(|page| (*page, p.dpi)));
+        let source = pictures.and_then(|p| Some((*p.pages.get(index)?, *p.dpi.get(index)?)));
         let mut page_fonts = PageFonts::new();
         let mut runs = BTreeMap::new();
         if options.text == PdfText::Text {
