@@ -1,0 +1,9 @@
+{
+  "en": { "cmd.weld.standard": "Weld Standard" },
+  "ar": { "cmd.weld.standard": "معيار اللحام" },
+  "de": { "cmd.weld.standard": "Schweißnorm" },
+  "he": { "cmd.weld.standard": "תקן ריתוך" },
+  "ja": { "cmd.weld.standard": "溶接規格" },
+  "vi": { "cmd.weld.standard": "Tiêu chuẩn hàn" },
+  "zh": { "cmd.weld.standard": "焊接标准" }
+}
