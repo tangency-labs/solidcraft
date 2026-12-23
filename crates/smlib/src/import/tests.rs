@@ -391,6 +391,20 @@ fn a_narrow_far_cylinder_comes_back_as_the_cylinder_written() {
     assert_eq!(cylinder(&again), Some(wall));
 }
 
+/// #32254: a hole of radius 0.0001 through a box at (5000, 30000). Its edges read 0.000015 off
+/// the cylinder written, past their tolerance, so the wall read from its record stays on its
+/// NURBS form, and the body passes the whole check.
+#[test]
+fn a_very_thin_far_hole_keeps_the_form_its_edges_lie_on() {
+    let block = crate::Brep::make_box([4997.0, 29997.0, 0.0], [6.0, 6.0, 6.8]).unwrap();
+    let tool = crate::Brep::make_cylinder([5000.0, 30000.0, -1.0], 0.0001, 8.8).unwrap();
+    let holed = block.boolean(&tool, crate::BooleanOp::Subtract).unwrap().expect("the box keeps its material");
+    let (written, _) = holed.to_native_ordered().unwrap();
+    let read = crate::Brep::from_record(&written, true).unwrap();
+    let report = read.check(crate::CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{report:?}");
+}
+
 /// A 6 mm wide patch of an extruded circle of radius 3000 whose trims straddle the knot where
 /// the profile's seam lies (u = 4 of a half circle in two quarter spans): the cylinder takes the
 /// patch's own range, 0.002 rad round and 7 high, on the circle exactly. Fitted on the patch's

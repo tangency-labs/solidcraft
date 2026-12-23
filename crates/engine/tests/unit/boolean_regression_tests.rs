@@ -206,8 +206,8 @@ fn ordinary_round_features_far_from_the_origin_still_build() {
 /// axis, so by Pappus its volume is 4 pi r^3 / 3 + pi^2 r^2 gap, wherever it is made. At
 /// (100000, -200000, 50000) the 0.00002 row was refused by the check (SmFace tests 29, 31 and
 /// 36 on the wall round the axis); the others built. At (25000, 0, 0) the 0.00002 row is the
-/// other way round: its wall passes as its NURBS form and fails "Face crosses Seam" as the
-/// cylinder written.
+/// other way round: its wall fails "Face crosses Seam" as the cylinder written, and passes as
+/// the cylinder the reader finds in its NURBS form.
 #[test]
 fn a_half_disc_revolved_close_to_a_far_axis_is_a_checked_solid() {
     let r = 15.0;
@@ -230,6 +230,26 @@ fn a_half_disc_revolved_close_to_a_far_axis_is_a_checked_solid() {
             assert!((got - want).abs() <= 1e-10 * want, "gap {gap} at {at:?}: volume {got}, want {want}");
         }
     }
+}
+
+/// #32254: a hole of radius r = 0.0001 through a 6 x 6 x 6.8 box at (4997, 29997, 0), far from
+/// the origin. Its volume is 6 x 6 x 6.8 - pi r^2 x 6.8 = 244.8 - pi x 1e-8 x 6.8. The hole's
+/// edges read 0.000015 off the cylinder written, past their tolerance, so its wall stays as its
+/// NURBS form.
+#[test]
+fn a_very_thin_hole_far_from_the_origin_is_a_checked_solid() {
+    let script = json!({"commands": [
+        {"command": "solid.box", "params": {"corner": [4997.0, 29997.0, 0.0], "length": 6.0, "width": 6.0, "height": 6.8, "operation": "new", "body_name": "A"}},
+        {"command": "solid.cylinder", "params": {"base": [5000.0, 30000.0, -1.0], "radius": 0.0001, "height": 8.8, "operation": "cut", "targets": ["A"]}}
+    ]});
+    let s = replay(&script.to_string());
+    let state = s.model.state();
+    let body = &state.body("A").unwrap().body;
+    assert!(body.validity().is_empty(), "{:?}", body.validity());
+    let want = 244.8 - std::f64::consts::PI * 1e-8 * 6.8;
+    let got = solidcraft_kernel::measure(body).unwrap().volume;
+    // the hole takes 2.1e-7 away, about ninety times this bound
+    assert!((got - want).abs() <= 1e-11 * want, "volume {got}, want {want}");
 }
 
 /// `half-disc-revolve-far-refused-0.69.0.sc` was saved by the SolidCraft 0.69.0 release CLI: the
