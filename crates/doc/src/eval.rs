@@ -1435,13 +1435,11 @@ fn fillet_as_fitted(
         Err(e @ (kernel::KernelError::TooLarge(_) | kernel::KernelError::Failed(_) | kernel::KernelError::Wrapper { .. }))
             if fit == crate::FilletFit::Exact && edges.len() > 1 =>
         {
-            if let Some((b, gone)) = kernel::paired_riser_rounds(body, edges, r, turn)? {
-                return Ok((b, None, gone));
+            match kernel::paired_riser_rounds(e, body, edges, r, turn) {
+                Ok((b, gone)) => Ok((b, None, gone)),
+                Err(kernel::KernelError::TooLarge(why)) => Err(kernel::KernelError::TooLarge(without_unusable_fit(&why, r))),
+                Err(e) => Err(e),
             }
-            Err(match e {
-                kernel::KernelError::TooLarge(why) => kernel::KernelError::TooLarge(without_unusable_fit(&why, r)),
-                e => e,
-            })
         }
         // SMLib's refusal already computes the largest fitting radius from the cause's own
         // geometry (never by retrying builds): return it directly instead of running a search,

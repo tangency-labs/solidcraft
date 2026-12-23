@@ -324,24 +324,22 @@ pub fn fillet_removing(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTur
 /// Two equal rounds on the edges of a step that use up its riser and meet along one edge
 /// ([`solidcore_ops::BlendOptions::paired_riser`]). The pair places a round elsewhere than the
 /// rounds made one at a time do, so it is for a caller that wants exactly this radius and that
-/// [`fillet_removing`] has refused: one that would take a smaller radius searches for it instead.
-/// `Ok(None)` where the picks are no such step.
+/// [`fillet_removing`] has refused, with `refused`: one that would take a smaller radius searches
+/// for it instead.
 ///
 /// # Errors
-/// Only where the work was stopped.
-pub fn paired_riser_rounds(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) -> Result<Option<(Body, Vec<Vec3>)>> {
+/// `refused`, with the code it had, where the picks are no such step; or that the work was stopped.
+pub fn paired_riser_rounds(refused: KernelError, body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) -> Result<(Body, Vec<Vec3>)> {
     if cancelled() {
         return Err(crate::watch::cancelled_error("fillet"));
     }
-    let made = {
-        let _pair = solidcraft_smlib::paired_riser_scope();
-        crate::blend_smlib::fillet_removing(body, edges, radius, turn)
-    };
-    match made.and_then(|(b, gone)| Ok((closed(body, b)?, gone))) {
-        Ok(built) => Ok(Some(built)),
-        Err(_) if cancelled() => Err(crate::watch::cancelled_error("fillet")),
-        Err(_) => Ok(None),
-    }
+    or_refused(refused, || {
+        let made = {
+            let _pair = solidcraft_smlib::paired_riser_scope();
+            crate::blend_smlib::fillet_removing(body, edges, radius, turn)
+        };
+        Ok(made.and_then(|(b, gone)| Ok((closed(body, b)?, gone))).ok())
+    })
 }
 
 /// [`fillet_removing`] in one go: SMLib's rounds of `edges`, or where it refuses them, the round

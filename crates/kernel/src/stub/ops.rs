@@ -671,11 +671,17 @@ pub fn fillet_max_each(_body: &Body, _edges: &[Vec3], _radius: f64, _turn: Fille
 }
 
 /// Two equal rounds on the edges of a step that use up its riser, built as a pair where
-/// [`fillet_removing`] refuses them. `Ok(None)` where the picks are no such step.
+/// [`fillet_removing`] refuses them.
 ///
 /// # Errors
 /// Always, in the stub build.
-pub fn paired_riser_rounds(_body: &Body, _edges: &[Vec3], _radius: f64, _turn: FilletTurn) -> Result<Option<(Body, Vec<Vec3>)>> {
+pub fn paired_riser_rounds(
+    _refused: crate::KernelError,
+    _body: &Body,
+    _edges: &[Vec3],
+    _radius: f64,
+    _turn: FilletTurn,
+) -> Result<(Body, Vec<Vec3>)> {
     refused("paired riser rounds")
 }
 
