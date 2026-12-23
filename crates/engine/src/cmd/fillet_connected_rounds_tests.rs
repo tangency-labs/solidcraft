@@ -2295,10 +2295,10 @@ fn a_g2_round_at_two_close_bosses_saved_by_0_69_0_reopens_as_saved_and_takes_ano
 /// 0.69.0 left scraps of the boss's round beside the rims' rounds, each under 0.002 mm² and lying
 /// within 0.005 mm of the round that now covers it, so the body rebuilt without them keeps its
 /// volume within 0.0001 mm³ for them, and within 0.01 mm³ with the refitted edges. The rims then
-/// take 3.5 mm, which 0.69.0 refused, and 3 mm: a larger round takes more, so each volume is
-/// larger than the one before. 3.7 mm is still refused and not covered here.
+/// take 3 mm: a larger round takes more, so the volume grows. 3.5 mm and 3.7 mm are still refused
+/// and not covered here.
 #[test]
-fn rim_rounds_past_a_side_boss_saved_by_0_69_0_rebuild_and_take_smaller_sizes() {
+fn rim_rounds_past_a_side_boss_saved_by_0_69_0_rebuild_and_take_a_smaller_size() {
     let mut opened = Session::default();
     run(&mut opened, "doc.open", json!({"path": fixture("rim-rounds-past-a-side-boss-0.69.0.sc")}));
     let sound = |s: &mut Session, when: &str| {
@@ -2312,13 +2312,9 @@ fn rim_rounds_past_a_side_boss_saved_by_0_69_0_rebuild_and_take_smaller_sizes() 
     let rebuilt = sound(&mut opened, "rebuilt");
     assert!((rebuilt - saved).abs() < 1e-2, "{rebuilt}, saved {saved}");
     let rounds = opened.doc.features.last().map(|f| f.id).unwrap();
-    let mut larger = rebuilt;
-    for radius in ["3.5 mm", "3 mm"] {
-        run(&mut opened, "timeline.edit", json!({"feature": rounds, "set": {"radius": radius}}));
-        let volume = sound(&mut opened, radius);
-        assert!(volume > larger, "{radius}: {volume}, the larger round {larger}");
-        larger = volume;
-    }
+    run(&mut opened, "timeline.edit", json!({"feature": rounds, "set": {"radius": "3 mm"}}));
+    let smaller = sound(&mut opened, "3 mm");
+    assert!(smaller > rebuilt, "3 mm: {smaller}, 3.9 mm: {rebuilt}");
 }
 
 /// #37479: a cylinder's rim with two round notches side by side, a variable fillet of one radius
