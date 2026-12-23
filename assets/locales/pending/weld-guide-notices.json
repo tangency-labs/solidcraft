@@ -16,7 +16,7 @@
   "he": {
     "ui.weld.notice.angle_outside_preparation": "הפאות נפגשות ב־{degrees}°, מחוץ לטווח {least}° עד {most}° המומלץ לחיבור T המרותך מצד אחד ({source}). התפר נבנה על הפאות כפי שהן.",
     "ui.weld.notice.angle_outside_standard": "הפאות נפגשות ב־{degrees}°, מחוץ לטווח {least}° עד {most}° שריתוך פינה מיועד לו ({source}). התפר נבנה על הפאות כפי שהן; מעבר לטווח, ריתוך חריץ מתאים לחיבור יותר.",
-    "ui.weld.notice.around_ends_flush": "מסביב: קצות הבסיס במישור אחד עם החלק שעליו הוא עומד, לכן דבר אינו מרותך סביבם. תפר נמשך לאורך כל צד.",
+    "ui.weld.notice.around_ends_flush": "מסביב: קצות הבסיס במישור אחד עם החלק שעליו הוא עומד, כך שדבר אינו מרותך סביבם. תפר נמשך לאורך כל צד.",
     "ui.weld.notice.convex_built_flat": "פאה קמורה עדיין אינה נבנית בצד הפנימי של פאה מעוקלת: התפר הזה נבנה שטוח.",
     "ui.weld.notice.row_past_joint": "{built} מתוך {saved} האורכים נכנסים בחיבור (באורך {length} מ\"מ): האחרים היו מתחילים אחרי סופו."
   },
@@ -29,8 +29,8 @@
   },
   "vi": {
     "ui.weld.notice.angle_outside_preparation": "Các mặt gặp nhau ở {degrees}°, ngoài khoảng {least}° đến {most}° khuyến nghị cho mối nối chữ T hàn từ một phía ({source}). Đường hàn được dựng trên các mặt như hiện có.",
-    "ui.weld.notice.angle_outside_standard": "Các mặt gặp nhau ở {degrees}°, ngoài khoảng {least}° đến {most}° mà mối hàn góc được tạo ra ({source}). Đường hàn được dựng trên các mặt như hiện có; ngoài khoảng này, mối hàn rãnh phù hợp với mối nối hơn.",
-    "ui.weld.notice.around_ends_flush": "Hàn quanh: hai đầu chân tiếp xúc bằng phẳng với chi tiết mà nó đứng trên, nên không có gì được hàn quanh chúng. Mỗi cạnh có một đường hàn chạy dọc.",
+    "ui.weld.notice.angle_outside_standard": "Các mặt gặp nhau ở {degrees}°, ngoài khoảng {least}° đến {most}° dành cho mối hàn góc ({source}). Đường hàn được dựng trên các mặt như hiện có; ngoài khoảng này, mối hàn rãnh hợp với mối nối hơn.",
+    "ui.weld.notice.around_ends_flush": "Hàn quanh: hai đầu chân bằng phẳng với chi tiết nó đứng trên, nên không hàn gì quanh chúng. Mỗi cạnh có một đường hàn chạy dọc.",
     "ui.weld.notice.convex_built_flat": "Chưa dựng được mặt lồi ở phía trong của một mặt cong: đường hàn này được dựng phẳng.",
     "ui.weld.notice.row_past_joint": "{built} trong {saved} đoạn vừa trên mối nối (dài {length} mm): các đoạn còn lại sẽ bắt đầu quá đầu mút của nó."
   },
@@ -38,7 +38,7 @@
     "ui.weld.notice.angle_outside_preparation": "各面以 {degrees}° 相交，超出单面焊T形接头推荐的 {least}° 至 {most}° 范围（{source}）。焊道按面的实际情况建立。",
     "ui.weld.notice.angle_outside_standard": "各面以 {degrees}° 相交，超出角焊缝适用的 {least}° 至 {most}° 范围（{source}）。焊道按面的实际情况建立；超出该范围时，坡口焊更适合此接头。",
     "ui.weld.notice.around_ends_flush": "周围焊：底脚两端与其所立零件齐平，因此不在两端周围施焊。每一侧各沿一条焊道。",
-    "ui.weld.notice.convex_built_flat": "尚不能在曲面内侧创建凸面：此焊道以平面建立。",
+    "ui.weld.notice.convex_built_flat": "尚不能在曲面内侧建立凸面：此焊道按平面建立。",
     "ui.weld.notice.row_past_joint": "{saved} 段长度中有 {built} 段可放在接头上（长 {length} mm）：其余各段会从接头末端之外开始。"
   },
   "de": {
