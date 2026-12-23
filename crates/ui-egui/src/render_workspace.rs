@@ -4056,7 +4056,7 @@ fn paint_product_kind(app: &mut SolveApp, ui: &mut egui::Ui, rect: egui::Rect, c
             motions: Default::default(),
             ground: None,
         };
-        match (feedback, app.viewport.scene_slot()) {
+        match (feedback, crate::view_tiles::paint_slot(app)) {
             (true, tile) => {
                 ui.painter().add(solidcraft_viewport_egui::paint_callback(rect, solidcraft_viewport_egui::ProductHighlightCallback(frame, tile)));
             }

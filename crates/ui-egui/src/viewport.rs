@@ -13426,7 +13426,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             motions: joint_motions::motions(app),
             ground: joint_motions::ground(app),
         };
-        match app.viewport.scene_slot() {
+        match crate::view_tiles::paint_slot(app) {
             // A tile is its own paint callback: it does not go through the blur's source.
             Some(slot) => {
                 painter.add(solidcraft_viewport_egui::paint_callback(paint, solidcraft_viewport_egui::TileCallback(slot, frame)));

@@ -120,6 +120,14 @@ pub(crate) fn show_selection_preview(app: &mut SolveApp, ctx: &egui::Context) {
     }
 }
 
+/// A preview and a redrawn main view share GPU camera buffers. Submit both as tiles so
+/// the preview cannot overwrite the main camera before its draw runs. Keep the main
+/// picture in slot zero, including when opening or closing the preview.
+pub(crate) fn paint_slot(app: &mut SolveApp) -> Option<u64> {
+    let preview = app.docs.selection_preview.as_ref().is_some_and(|p| p.window == app.view_windows.current_window());
+    app.viewport.scene_slot().or(preview.then_some(0))
+}
+
 /// The window shows more than one view of the design.
 pub(crate) fn shown(app: &SolveApp) -> bool {
     app.docs.views.is_tiled()
@@ -1413,10 +1421,13 @@ mod tests {
         let undo = h.app.session.undo.len();
         let views = h.app.docs.views.views().len();
         assert!(visibility.before_isolate.is_some() && !h.app.session.body_visible("B"));
+        assert_eq!(paint_slot(&mut h.app), None);
         h.app.run(cmd, json!({"bodies":["B"]})).unwrap();
         h.frames(5);
+        assert_eq!(paint_slot(&mut h.app), Some(0));
         let card = h.app.docs.selection_preview.as_ref().unwrap();
         let slot = card.slot;
+        assert_ne!(slot, 0);
         let at = card.viewport.rect.unwrap().center();
         let fit = card.camera;
         assert!((fit.target.x - 85.0).abs() < 1e-6);
@@ -1439,6 +1450,7 @@ mod tests {
         assert_eq!(h.app.docs.selection_preview.as_ref().unwrap().slot, slot);
         h.call("ui.key", json!({"key":"Escape"}));
         assert!(h.app.docs.selection_preview.is_none());
+        assert_eq!(paint_slot(&mut h.app), None);
         assert!(!crate::documents::live_view_picture_slots(&mut h.app).contains(&slot));
         assert_eq!(h.app.docs.views.views().len(), views);
         assert_eq!(h.app.cam, camera);
