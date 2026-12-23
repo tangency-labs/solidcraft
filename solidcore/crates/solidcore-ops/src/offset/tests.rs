@@ -21231,8 +21231,8 @@ fn shells_to_cavities(
         assert!(b.is_manifold_solid().unwrap(), "wall {t}");
         let shells = b.to_record().unwrap().0.shells.len();
         assert_eq!(shells, if open.is_empty() { 2 } else { 1 }, "wall {t}");
-        let hollow = whole - volume(&b);
-        assert!(rel(hollow, cavity) < 1e-5, "wall {t}: {hollow} {cavity}");
+        let walls = volume(&b);
+        assert!(rel(walls, solid - cavity) < 1e-5, "wall {t}: {walls}");
     }
 }
 
@@ -21305,6 +21305,99 @@ fn a_block_lofted_to_a_cylinder_about_its_middle_shells_closed() {
         None,
         308_797.471,
         &[(1.0, 282_345.201), (1.01, 282_088.358), (1.3, 274_705.244)],
+    );
+}
+
+/// solidcore#3776, from its second review: closed, the circle as wide as the rectangle's short
+/// side, so that two of the loft's walls run on flat from the block's along a line. The offset
+/// rules for a curved wall at a corner refuse these, and the shell without them builds: it is
+/// the first tried. The walls' volumes are main's (704e84bfe8c); the integral of
+/// [`shells_to_cavities`] (60 panels round) gives 4708.280, 870.114 and 488.603, within 3e-6 of
+/// the cavity.
+#[test]
+fn a_block_lofted_to_a_circle_two_of_its_sides_touch_shells_closed() {
+    all_fixes();
+    // the review's example turned a quarter about x, its long side along y
+    let low = [
+        [-13.010_020_627_534_642, -8.440_226_731_025_838, 1.0],
+        [
+            -11.971_259_670_726_191,
+            -10.041_404_271_135_953,
+            0.969_676_598_498_372_5,
+        ],
+        [
+            -10.660_495_020_118_143,
+            -11.494_613_277_925_765,
+            0.953_901_891_961_806_1,
+        ],
+        [
+            -9.090_425_390_025_016,
+            -12.727_267_773_345_63,
+            0.953_135_634_729_615_4,
+        ],
+        [-3.877_854_376_012_056_3, -15.508, 0.997_931_105_473_085_2],
+        [0.0, -16.089_191_565_714_778, 1.013_402_706_598_963],
+    ];
+    let circle = (46.051, [23.904, 15.508], 15.508, 0.575_494_677_515_451_7);
+    shells_to_cavities(
+        || block_lofted_to_a_circle([47.809, 31.016], circle, low, 0.0),
+        None,
+        65_767.034,
+        &[(0.5, 65_767.034 - 4_708.418)],
+    );
+    let low = [
+        [-8.919_499_430_545_985, -3.877_835_209_042_520_3, 1.0],
+        [
+            -8.365_247_249_093_084,
+            -5.152_683_610_367_099,
+            0.959_068_478_874_732_1,
+        ],
+        [
+            -7.562_578_597_747_745,
+            -6.347_009_133_831_749,
+            0.937_485_792_031_012_7,
+        ],
+        [
+            -6.509_108_673_657_716,
+            -7.383_209_612_698_096,
+            0.936_089_634_179_655_8,
+        ],
+        [-2.840_861_965_724_542_4, -9.726, 0.996_230_373_801_336_5],
+        [0.0, -10.203_956_501_985_525, 1.019_647_319_135_924],
+    ];
+    let circle = (12.44, [22.371, 9.726], 9.726, 0.410_107_726_064_047_6);
+    shells_to_cavities(
+        || block_lofted_to_a_circle([44.742, 19.452], circle, low, 10.0),
+        None,
+        18_707.897_3,
+        &[(0.2, 18_707.897_3 - 870.137)],
+    );
+    let low = [
+        [-7.771_780_625_901_602, -6.221_049_019_487_027, 1.0],
+        [
+            -7.081_229_659_204_069,
+            -7.083_734_815_301_581,
+            0.975_341_201_610_004_4,
+        ],
+        [
+            -6.257_730_504_771_533_5,
+            -7.853_874_644_010_826,
+            0.962_606_431_522_980_9,
+        ],
+        [
+            -5.311_135_544_477_224,
+            -8.499_608_639_178_154,
+            0.962_099_717_907_948_9,
+        ],
+        [-2.238_351_747_207_003_6, -9.955, 0.998_631_873_239_413_3],
+        [0.0, -10.262_960_266_728_117, 1.010_398_468_007_97],
+    ];
+    let circle = (10.11, [12.436_5, 9.955], 9.955, 0.675_025_248_973_079_6);
+    shells_to_cavities(
+        || block_lofted_to_a_circle([24.873, 19.91], circle, low, 0.0),
+        None,
+        9_014.981_4,
+        &[(0.2, 9_014.981_4 - 488.606)],
     );
 }
 
