@@ -496,11 +496,33 @@ fn secondary_drive_design_refusal(dir: &std::path::Path, home: Option<&std::path
     None
 }
 
-/// A folder or file name an agent never reaches by default: hidden on Unix (`.ssh`, `.env`),
-/// and on Windows also the per-user `AppData` folder.
-fn hidden(name: &std::ffi::OsStr) -> bool {
+/// A folder or file name an agent or a plugin never reaches by default: hidden on Unix (`.ssh`,
+/// `.env`), and on Windows also the per-user `AppData` folder.
+pub fn hidden(name: &std::ffi::OsStr) -> bool {
     let n = name.to_string_lossy();
     n.starts_with('.') || (cfg!(windows) && n.eq_ignore_ascii_case("AppData"))
+}
+
+/// Whether `relative`, a path inside `folder`, passes through a [`hidden`] name. `folder` itself may
+/// lie anywhere. Windows opens a folder under other spellings too (a short name such as `APPDAT~1`,
+/// or dots and spaces at the end), so there the names the disk gives count as well as the ones typed,
+/// and a `:` (a stream, never part of a file's name) counts as hidden. Reading those names follows
+/// links, even to a network share, so the caller refuses links in `relative` first.
+pub fn hidden_beneath(folder: &std::path::Path, relative: &std::path::Path) -> bool {
+    let through = |p: &std::path::Path| p.components().any(|c| hidden(c.as_os_str()));
+    if through(relative) {
+        return true;
+    }
+    if !cfg!(windows) {
+        return false;
+    }
+    if relative.to_string_lossy().contains(':') {
+        return true;
+    }
+    let Some(root) = canonical(folder) else { return false };
+    // The longest part that exists: a missing file may still name a hidden folder.
+    let existing = relative.ancestors().filter(|p| !p.as_os_str().is_empty()).find_map(|p| canonical(&folder.join(p)));
+    existing.is_some_and(|full| full.strip_prefix(&root).map_or(true, through))
 }
 
 /// Why `dir` (an open design's folder) can't be one of an agent's folders by default, or `None`
@@ -2302,6 +2324,47 @@ mod tests {
         let approved_intersection = explicit_approved.intersect(&visible);
         check(&approved_intersection, approved.join("new.sc"), true);
         check(&approved_intersection, approved.join(".private/new.sc"), false);
+    }
+
+    /// The files beside an import and a caller's folders leave out the same names. CI runs this one
+    /// on Windows too, where `AppData` is among them.
+    #[test]
+    fn hidden_beneath_a_folder_is_what_a_scope_without_hidden_names_refuses() {
+        use std::path::Path;
+        let base = super::temp_dir().join(format!("solidcraft-vfs-hidden-beneath-{}", std::process::id()));
+        // The folder itself may lie in a hidden one.
+        let folder = base.join(".settings/AppData/project");
+        for dir in ["parts", ".private", "AppData/Local", "parts/appdata", "AppData2"] {
+            std::fs::create_dir_all(folder.join(dir)).unwrap();
+            std::fs::write(folder.join(dir).join("part.bin"), b"x").unwrap();
+        }
+        let scope = super::PathScope::new([folder.clone()]).without_hidden();
+        for (path, hidden) in [
+            ("parts/part.bin", false),
+            ("AppData2/part.bin", false),
+            (".private/part.bin", true),
+            ("AppData/Local/part.bin", cfg!(windows)),
+            ("parts/appdata/part.bin", cfg!(windows)),
+        ] {
+            assert_eq!(super::hidden_beneath(&folder, Path::new(path)), hidden, "{path}");
+            assert_eq!(scope.check(&folder.join(path).to_string_lossy()).is_err(), hidden, "{path}");
+        }
+        assert!(!super::hidden_beneath(&folder, Path::new("parts/missing.bin")));
+        assert_eq!(super::hidden_beneath(&folder, Path::new("AppData/missing.bin")), cfg!(windows));
+        // Other spellings that open the same folder on Windows.
+        #[cfg(windows)]
+        {
+            for path in ["AppData./Local/part.bin", "AppData /Local/part.bin", "AppData./missing.bin", "AppData::$INDEX_ALLOCATION/Local/part.bin"] {
+                assert!(super::hidden_beneath(&folder, Path::new(path)), "{path}");
+            }
+            // Only where the drive makes short names.
+            if folder.join("APPDAT~1/Local/part.bin").is_file() {
+                assert!(super::hidden_beneath(&folder, Path::new("APPDAT~1/Local/part.bin")));
+            }
+            std::fs::write(folder.join("part~1.bin"), b"x").unwrap();
+            assert!(!super::hidden_beneath(&folder, Path::new("part~1.bin")), "a file really named so is read");
+        }
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     #[test]

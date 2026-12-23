@@ -1118,7 +1118,7 @@ fn instance_styles_follow_source_identity_after_collision_rename_and_pending_mov
     let body = painted.body(&secondname).unwrap();
     assert_eq!(body.body.color(), Some([1.0, 0.0, 0.0]));
     assert!(body.body.paint().unwrap().faces.iter().any(|f| f.color == [0.0, 1.0, 0.0]));
-    let bytes = solidcraft_io::export(&painted, &[secondname], solidcraft_io::Format::Step, "InstanceStyles").unwrap();
+    let bytes = solidcraft_io::export(&painted, &[secondname], solidcraft_io::Format::STEP, "InstanceStyles").unwrap();
     let imported = solidcraft_kernel::step_import(&String::from_utf8(bytes).unwrap()).unwrap();
     assert_eq!(imported.bodies.len(), 1);
     assert_eq!(imported.bodies[0].body.color(), Some([1.0, 0.0, 0.0]));
@@ -2258,7 +2258,15 @@ fn a_component_placed_in_another_cannot_then_hold_it() {
     let b = run(&mut s, "component.create", json!({"name": "B", "activate": false}));
     let (b, b_occurrence) = (b["component"].as_u64().unwrap(), b["occurrence"].as_u64().unwrap());
     run(&mut s, "occurrence.copy", json!({"component": a, "parent": b}));
-    assert!(s.execute("occurrence.copy", &json!({"component": b, "parent": a})).is_err(), "B inside A inside B");
+    let before = s.doc.to_json();
+    let refused = s.execute("occurrence.copy", &json!({"component": b, "parent": a})).unwrap_err().to_string();
+    assert!(
+        refused.contains("occurrence.copy") && refused.contains("copy of B") && refused.contains("inside itself"),
+        "B inside A inside B: {refused}"
+    );
+    let itself = s.execute("occurrence.copy", &json!({"component": a, "parent": a})).unwrap_err().to_string();
+    assert!(itself.contains("copy of A") && itself.contains("inside itself"), "A inside A: {itself}");
+    assert_eq!(s.doc.to_json(), before, "a refused copy changes nothing");
     assert!(s.execute("occurrence.reparent", &json!({"occurrence": b_occurrence, "parent": a})).is_err(), "moved, too");
 }
 
