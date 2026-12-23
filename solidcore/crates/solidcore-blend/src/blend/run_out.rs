@@ -888,7 +888,10 @@ pub fn plan_past_overlapping_strips(
         return Ok(Some(plans));
     }
     if plans.len() != ends.len()
-        || (kind == RunOutKind::Round && rolls_off_one(k, b, edges, each, |_| true)?)
+        || (kind == RunOutKind::Round
+            && rolls_off_one(k, b, edges, each, |pair| {
+                over_one_length(&ends, pair, on_end)
+            })?)
     {
         return Ok(None);
     }
@@ -897,6 +900,20 @@ pub fn plan_past_overlapping_strips(
         p.on_end = on_end.max(p.tolerance);
     }
     Ok(Some(plans))
+}
+
+/// Whether the two picks `pair` (by place in `ends`, the faces each one ends on) run over the same
+/// length: along the first, each of its ends is level with an end of the other, within `on`. Where
+/// a notch cuts one of them short, no one ball rounds both, and each keeps its own round.
+fn over_one_length(ends: &[[PickEnd; 2]], [i, j]: [usize; 2], on: f64) -> bool {
+    let (Some([a0, a1]), Some([c0, c1])) = (ends.get(i), ends.get(j)) else {
+        return true;
+    };
+    let Some((_, along)) = (a1.at() - a0.at()).length_and_unit() else {
+        return true;
+    };
+    let level = |p: &PickEnd, q: &PickEnd| (p.at() - q.at()).dot(along).abs() <= on;
+    (level(a0, c0) && level(a1, c1)) || (level(a0, c1) && level(a1, c0))
 }
 
 /// Whether two of `edges`, a pair (by place) that `of` holds for, rounded at one radius overlap on a strip between them whose corner has
@@ -1721,6 +1738,14 @@ impl PickEnd {
             && line_distance(origin, axis, q, a) <= tolerance
             && o.dot(out) < 0.0
             && (p - at).dot(out) > 0.0
+    }
+
+    /// The edge's end on it.
+    fn at(&self) -> Point3 {
+        match *self {
+            Self::Flat((e, _)) => e,
+            Self::Hole { at, .. } => at,
+        }
     }
 
     /// Out of the part, away from the edge.

@@ -5372,3 +5372,45 @@ fn a_rim_chamfer_near_the_short_face_s_height_is_the_executives_until_they_refus
         }
     }
 }
+
+/// A strip with a notch in one of its long edges, that edge's upper piece and the whole other edge
+/// rounded at one radius (tangency-labs/solidcraft#36568, found in review): the two do not run over
+/// one length, so each gets its own round and they meet in a crease, as where all three pieces are
+/// picked. Above the notch's middle the part is the one with all three rounded, below it the one
+/// with the whole edge alone.
+#[test]
+fn a_notched_strip_s_edges_are_rounded_with_one_piece_left_out() {
+    all_fixes();
+    let part = || {
+        let ring = [
+            (1.0, 0.0),
+            (20.0, 0.0),
+            (20.0, 20.0),
+            (0.0, 20.0),
+            (0.0, 1.0),
+        ];
+        let notch = make_box([-1.0, 0.642, 11.1], [1.46, 5.734, 3.55]).unwrap();
+        with_tool(prism(&ring, 20.0), notch, BooleanOp::Subtract)
+    };
+    let whole = [1.0, 0.0, 10.0];
+    let (upper, lower) = ([0.0, 1.0, 17.0], [0.0, 1.0, 5.0]);
+    let rounded = |picks: &[[f64; 3]]| {
+        let b = part();
+        let edges: Vec<usize> = picks.iter().map(|&p| edge_at(&b, p)).collect();
+        let sizes = vec![3.55; edges.len()];
+        blend(&b, Blend::Round, &edges, &sizes, &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("{picks:?}: {e:?}"));
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{picks:?}");
+        b
+    };
+    let half = |b: Body, from: f64| {
+        let slab = make_box([-5.0, -5.0, from], [40.0, 40.0, 30.0]).unwrap();
+        let cut = with_tool(b, slab, BooleanOp::Intersect);
+        cut.volume(1e-12).unwrap()
+    };
+    let got = rounded(&[whole, upper]).volume(1e-12).unwrap();
+    let above = half(rounded(&[whole, upper, lower]), 12.875);
+    let below = half(rounded(&[whole]), 12.875 - 30.0);
+    let want = above + below;
+    assert!((got - want).abs() < 1e-9 * want, "{got} vs {want}");
+}
