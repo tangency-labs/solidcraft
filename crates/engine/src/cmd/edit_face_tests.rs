@@ -584,7 +584,10 @@ fn a_refused_wall_edit_saved_by_0_69_0_says_it_came_out_differently() {
     assert!((saved - 200.0).abs() <= 1e-6, "shown as 0.69.0 saved it at first: {saved}");
     let said = opened.settle_recheck(true).join(" ");
     assert!(said.contains("Wall came out differently"), "{said}");
-    let kept = face_area(&mut opened, "Wall", "F4:side:l1");
+    // Kept as saved, the wall is a base feature's body, whose one face has that feature's name.
+    let faces = run(&mut opened, "model.faces", json!({"body": "Wall"}));
+    assert_eq!(faces["faces"].as_array().map(Vec::len), Some(1), "{faces}");
+    let kept = faces["faces"][0]["area"].as_f64().unwrap();
     assert!((kept - 200.0).abs() <= 1e-6, "kept as saved: {kept}");
     run(&mut opened, "edit.undo", json!({}));
     let rebuilt = face_area(&mut opened, "Wall", "F4:side:l1");
