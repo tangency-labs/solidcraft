@@ -36,8 +36,6 @@
 #![deny(clippy::disallowed_methods)]
 #![cfg_attr(not(test), deny(clippy::float_arithmetic))]
 
-/// Recover shapes from faceted models.
-pub use solidcore_facet_recovery as facet_recovery;
 pub mod affine;
 pub mod axial_section;
 pub mod bead;
@@ -147,6 +145,7 @@ pub mod record_check;
 pub mod revolve_plane;
 pub mod round_end;
 pub mod ruled_strip;
+pub mod seam_ends;
 pub mod section_corners;
 pub mod section_nearest;
 pub mod session;
@@ -216,6 +215,7 @@ pub use blend::rolled_off_other_face;
 pub use blend::tangent_chain;
 pub use blend::tangent_chain_with;
 pub use blend::with_estimated_sizes;
+pub use blend::with_voids_kept;
 pub use blend::BandRoom;
 pub use blend::Blend;
 pub use blend::BlendOptions;
@@ -249,9 +249,11 @@ pub use body::backward_sheet_faces;
 pub use body::make_box;
 pub use body::make_cone;
 pub use body::make_cylinder;
+pub use body::make_point;
 pub use body::make_sphere;
 pub use body::make_torus;
 pub use body::make_wedge;
+pub use body::make_wire;
 pub use body::Body;
 pub use body::Contract;
 pub use body::TurnedOver;

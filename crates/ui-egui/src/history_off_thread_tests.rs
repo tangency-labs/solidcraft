@@ -375,6 +375,56 @@ fn switching_sketches_keeps_the_original_marker_with_background_rebuilds() {
     }
 }
 
+/// #35580: Edit Feature from its key while a Cancel Sketch is still rebuilding the history waits
+/// and says so, rather than opening the editor on the sketch as it was: the sketch's changes stay
+/// cancelled.
+#[test]
+fn an_edit_feature_key_waits_for_a_pending_sketch_cancel() {
+    let (mut h, sketches) = sketches_with_later_bodies();
+    let curves = h.app.session.doc.sketch(sketches[0]).unwrap().curves.len();
+    let last = h.app.session.doc.features.last().unwrap().id;
+    h.app.edit_sketch(sketches[0]);
+    h.app.run("sketch.line", json!({"points": [[0, 2], [10, 2]]})).unwrap();
+    h.app.cancel_sketch();
+    assert!(h.app.deferred.is_some());
+    h.app.session.selection = vec![solidcraft_engine::Sel::Feature { id: last }];
+    h.app.start("timeline.edit");
+    assert!(h.app.dialog.is_none(), "no editor opens while the cancel is pending");
+    let (text, _, error) = h.app.status.clone().expect("a status line says to wait");
+    assert!(error && text == h.app.tr_by_id("ui.edit_in_place_wait"), "{text}");
+    until_settled(&mut h);
+    assert_eq!(h.app.session.active_sketch, None);
+    assert_eq!(h.app.session.doc.sketch(sketches[0]).unwrap().curves.len(), curves, "the cancelled line is gone");
+    // the rebuild ends the selection; picking the feature again opens it
+    h.app.session.selection = vec![solidcraft_engine::Sel::Feature { id: last }];
+    h.app.start("timeline.edit");
+    h.frames(2);
+    assert_eq!(h.app.dialog.as_ref().and_then(|d| d.editing).map(|(f, _)| f), Some(last), "once settled, the key edits it");
+}
+
+/// #35580: Edit Feature from the History bar (or any caller of `edit_feature`) while a Cancel
+/// Sketch is still rebuilding waits too, so the cancelled line never comes back.
+#[test]
+fn a_history_bar_edit_waits_for_a_pending_sketch_cancel() {
+    let (mut h, sketches) = sketches_with_later_bodies();
+    let curves = h.app.session.doc.sketch(sketches[0]).unwrap().curves.len();
+    let last = h.app.session.doc.features.last().unwrap().id;
+    h.app.edit_sketch(sketches[0]);
+    h.app.run("sketch.line", json!({"points": [[0, 2], [10, 2]]})).unwrap();
+    h.app.cancel_sketch();
+    assert!(h.app.deferred.is_some());
+    h.app.edit_feature(last);
+    assert!(h.app.dialog.is_none(), "no editor opens while the cancel is pending");
+    let (text, _, error) = h.app.status.clone().expect("a status line says to wait");
+    assert!(error && text == h.app.tr_by_id("ui.edit_in_place_wait"), "{text}");
+    until_settled(&mut h);
+    assert_eq!(h.app.session.active_sketch, None);
+    assert_eq!(h.app.session.doc.sketch(sketches[0]).unwrap().curves.len(), curves, "the cancelled line is gone");
+    h.app.edit_feature(last);
+    h.frames(2);
+    assert_eq!(h.app.dialog.as_ref().and_then(|d| d.editing).map(|(f, _)| f), Some(last), "once settled, it edits");
+}
+
 #[test]
 fn finishing_a_sketch_in_the_background_restores_the_design_and_its_undo_snapshot() {
     let (mut h, sketches) = sketches_with_later_bodies();

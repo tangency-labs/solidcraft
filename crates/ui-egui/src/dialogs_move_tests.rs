@@ -1516,6 +1516,55 @@ fn press_ok(h: &mut crate::scenario::Harness) {
     h.settle();
 }
 
+/// #32956: switching move types builds one transform. Apply must not carry it
+/// over to the next move, even when the same body is picked again.
+#[test]
+fn apply_keeps_move_open_and_starts_a_separate_move() {
+    let mut h = translated_box();
+    let left = |h: &crate::scenario::Harness| h.app.session.world_state().unwrap().body("Body1").unwrap().body.exact_bounds().unwrap().min.x;
+    let start = left(&h);
+    let mut d = h.app.dialog.take().unwrap();
+    // Translate to Free Move carries the 10 mm in X. By way of Rotate it is folded into the
+    // move so far, so the 5 mm typed below is added to it.
+    switch_type(&h.app, &mut d, ROTATE);
+    switch_type(&h.app, &mut d, FREE);
+    h.app.dialog = Some(d);
+    type_x(&mut h, "5 mm");
+    h.settle();
+    h.step(&json!({"click":{"handle":"dialog:apply"}})).unwrap();
+    h.settle();
+    assert!((left(&h) - start - 15.0).abs() < 1e-6);
+    let d = h.app.dialog.as_mut().unwrap();
+    assert!(matches!(d.kind, Kind::Move { mode: FREE, .. }));
+    assert_eq!(d.active, 0);
+    assert!(d.inputs.iter().all(|input| input.items.is_empty()));
+    d.inputs[0].items.push(body("Body1"));
+    type_x(&mut h, "3 mm");
+    press_ok(&mut h);
+    assert!(h.app.dialog.is_none());
+    assert!((left(&h) - start - 18.0).abs() < 1e-6);
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert!((left(&h) - start - 15.0).abs() < 1e-6);
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert!((left(&h) - start).abs() < 1e-6);
+}
+
+#[test]
+fn apply_keeps_create_copy_and_cancel_leaves_the_copy_in_place() {
+    let mut h = translated_box();
+    h.app.dialog.as_mut().unwrap().extra.insert("copy".into(), json!(true));
+    h.settle();
+    h.step(&json!({"click":{"handle":"dialog:apply"}})).unwrap();
+    h.settle();
+    assert!(copies(h.app.dialog.as_ref().unwrap()));
+    h.step(&json!({"click":{"handle":"dialog:cancel"}})).unwrap();
+    h.settle();
+    assert!(h.app.dialog.is_none());
+    assert_eq!(h.app.session.world_state().unwrap().bodies.len(), 2);
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(h.app.session.world_state().unwrap().bodies.len(), 1);
+}
+
 /// Where the placement of `occurrence` is along X: the pending one while it is not captured.
 fn placement_x(h: &crate::scenario::Harness, occurrence: u64) -> f64 {
     let captured = h.app.session.doc.occurrences.iter().find(|o| o.id == occurrence).map(|o| o.transform).unwrap();
@@ -3559,7 +3608,7 @@ fn slider_joint_limits_triad_drag_and_drives_joint() {
 
     let cmds = commands(&h.app, &d).unwrap();
     assert!(
-        cmds.iter().any(|(id, p)| id == "joint.drive" && p["joint"] == json!(joint_id) && p["values"] == json!([25.0])),
+        cmds.iter().any(|(id, p)| id == "joint.drive" && p["joint"] == json!(joint_id) && p["index"] == json!(0) && p["value"] == json!(25.0)),
         "expected joint.drive: {cmds:?}"
     );
     assert!(!cmds.iter().any(|(id, _)| id == "occurrence.move"), "must not emit occurrence.move: {cmds:?}");
@@ -3590,8 +3639,65 @@ fn revolute_joint_limits_triad_to_z_ring_and_drives_angle() {
     let cmds = commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
     let drive = cmds.iter().find(|(id, _)| id == "joint.drive").expect("expected joint.drive");
     assert_eq!(drive.1["joint"], json!(joint_id));
-    let deg_val = drive.1["values"][0].as_f64().unwrap();
+    assert_eq!(drive.1["index"], json!(0));
+    let deg_val = drive.1["value"].as_f64().unwrap();
     assert!((deg_val - 45.0).abs() < 1e-6, "only Z angle (45 deg) should drive revolute, got {deg_val}");
+}
+
+/// A joint value that follows a parameter is not Move's to change: a cylindrical joint whose
+/// angle follows `MoveAngle` slides in Move/Copy and its angle keeps the expression; a revolute
+/// joint whose only value follows one is fully constrained and OK changes nothing.
+#[test]
+fn move_leaves_joint_values_that_follow_a_parameter_alone() {
+    let (mut h, base, part, joint_id) = jointed_pair_harness("cylindrical", [0.0, 0.0, 1.0]);
+    h.app.run("parameters.add", json!({"name": "MoveAngle", "expression": "0 deg"})).unwrap();
+    h.app.run("joint.delete", json!({"joint": joint_id})).unwrap();
+    let at = |occ: u64| json!({"occurrence": occ, "point": [0, 0, 0], "z": [0, 0, 1]});
+    let create = |h: &mut crate::scenario::Harness, kind: &str, values: Value| {
+        h.app.run("joint.create", json!({"name": "J2", "type": kind, "a": at(base), "b": at(part), "flip": true, "values": values})).unwrap()["joint"]
+            .as_u64()
+            .unwrap()
+    };
+    let joint_id = create(&mut h, "cylindrical", json!(["MoveAngle", 0]));
+    h.settle();
+    open_on_occurrence(&mut h.app, vec![part], false);
+    {
+        let d = h.app.dialog.as_ref().unwrap();
+        let MoveConstraint::SingleJoint(j) = constraint(&h.app, d) else { panic!("expected SingleJoint") };
+        assert_eq!(j.free_translate, [None, None, Some(1)], "the slide stays free");
+        assert_eq!(j.free_rotate, [None; 3], "the angle follows MoveAngle");
+        let t = triad(&h.app, d).expect("the slide's arrow shows");
+        assert_eq!((t.axes, t.rings), ([false, false, true], [false; 3]));
+    }
+    if let Some(Kind::Move { z, rz, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+        (*z, *rz) = ("5 mm".into(), "30 deg".into());
+    }
+    let cmds = commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    let drives: Vec<&Value> = cmds.iter().filter(|(id, _)| id == "joint.drive").map(|(_, p)| p).collect();
+    assert_eq!(drives.len(), 1, "only the slide is driven: {cmds:?}");
+    assert_eq!((drives[0]["joint"].clone(), drives[0]["index"].clone()), (json!(joint_id), json!(1)), "{cmds:?}");
+    assert!(drives[0].get("values").is_none(), "no value it didn't change is given: {cmds:?}");
+    for (id, p) in cmds {
+        h.app.run(&id, p).unwrap();
+    }
+    let joint = h.app.session.doc.assembly.joints.iter().find(|j| j.id == joint_id).unwrap();
+    assert_eq!(joint.exprs.value(0), Some("MoveAngle"), "the angle still follows the parameter");
+    assert!((joint.values[1].abs() - 5.0).abs() < 1e-6, "the slide moved 5 mm: {:?}", joint.values);
+
+    h.app.dialog = None;
+    h.app.run("joint.delete", json!({"joint": joint_id})).unwrap();
+    let joint_id = create(&mut h, "revolute", json!(["MoveAngle"]));
+    h.settle();
+    open_on_occurrence(&mut h.app, vec![part], false);
+    if let Some(Kind::Move { rz, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+        *rz = "30 deg".into();
+    }
+    let d = h.app.dialog.as_ref().unwrap();
+    assert!(matches!(constraint(&h.app, d), MoveConstraint::FullyConstrained { .. }), "nothing is left for Move");
+    assert!(triad(&h.app, d).is_none());
+    assert!(commands(&h.app, d).unwrap().is_empty());
+    let joint = h.app.session.doc.assembly.joints.iter().find(|j| j.id == joint_id).unwrap();
+    assert_eq!(joint.exprs.value(0), Some("MoveAngle"));
 }
 
 #[test]
@@ -3660,7 +3766,7 @@ fn slider_joint_clamps_triad_drag_and_commands_to_limits() {
     }
     let cmds = commands(&h.app, &d).unwrap();
     assert!(
-        cmds.iter().any(|(id, p)| id == "joint.drive" && p["joint"] == json!(joint_id) && p["values"] == json!([15.0])),
+        cmds.iter().any(|(id, p)| id == "joint.drive" && p["joint"] == json!(joint_id) && p["index"] == json!(0) && p["value"] == json!(15.0)),
         "commands should clamp to 15 mm limit: {cmds:?}"
     );
     let mut prev = Vec::new();

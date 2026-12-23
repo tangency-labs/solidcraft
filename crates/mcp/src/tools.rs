@@ -473,7 +473,7 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
                     "view": string(
                         "Standard view (iso, home, front, back, top, bottom, left, right, fit) or the name of a saved named view (default: keep the current one; headless starts at iso)"
                     ),
-                    "camera": {"type": "object", "description": "Look from this camera instead: {target: [x,y,z], yaw, pitch, distance, fov?} (radians, mm; as view.save and view.apply)"},
+                    "camera": screenshot_camera_schema(),
                     "fit": {"type": "boolean", "description": "true: frame the whole model, keeping the direction (after `camera`, a saved view or home; as view \"fit\"). A standard view already frames it, and a headless render starts framed"},
                     "path": string("Also keep the PNG at this path"),
                     "width": {"type": "integer", "description": "Render width in pixels (model renders; default 960)"},
@@ -582,7 +582,7 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
         tool(
             "export",
             "Export",
-            "Export bodies to SprutCAM OSD (.osd), STEP (.step/.stp), IGES (.iges/.igs), 3MF (.3mf), binary STL (.stl), ASCII STL (format stla), OBJ or GLB (.glb: binary glTF \
+            "Export bodies to STEP (.step/.stp), IGES (.iges/.igs), 3MF (.3mf), binary STL (.stl), ASCII STL (format stla), OBJ or GLB (.glb: binary glTF \
              in metres with Y up, with each body's colours, metallic, roughness and opacity, render-setup Glass as glTF transmission, and each \
              occurrence a named node holding its part's bodies) or OpenUSD (.usda text, .usdc or .usd binary, .usdz package: in metres with Z up, \
              each body, named, as its exact B-rep and its mesh, with its looks' colour, opacity, metallic and roughness, \
@@ -602,7 +602,7 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
             object(
                 json!({
                     "path": string("Output file"),
-                    "format": {"type": "string", "enum": ["step", "stp", "iges", "igs", "3mf", "3mf-tagged", "stl", "stla", "obj", "osd", "glb", "usd", "usda", "usdc", "usdz", "3dm", "urdf", "mjcf", "sdf"]},
+                    "format": {"type": "string", "enum": ["step", "stp", "iges", "igs", "3mf", "3mf-tagged", "stl", "stla", "obj", "glb", "usd", "usda", "usdc", "usdz", "3dm", "urdf", "mjcf", "sdf"]},
                     "bodies": {"type": "array", "items": {"type": "string"}, "description": "Body names (default: all; not with urdf or mjcf)"},
                     "writer": {"type": "string", "enum": ["solidcraft", "cadmpeg"], "description": "STEP and IGES only: SolidCraft's own writer (default), or cadmpeg's, which writes STEP AP242 with the components and colours but no solid names, and IGES 5.3 with each body where the design shows it; refused for other formats"},
                     "quality": {"type": "string", "enum": ["standard", "fine", "finest"], "description": "stl, stla, obj, 3mf, glb, usd, 3dm, urdf and sdf: how closely the mesh follows curved faces, a chord tolerance of 2e-4, 5e-5 or 1e-5 of each body's size (default standard)"},
@@ -995,7 +995,6 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
              so it is turned by default (`up: \"z\"` keeps its axes). `names` picks what the bodies are named after when the solids' own names say nothing useful. \
              An OpenUSD file (.usd/.usda/.usdc/.usdz) opens as meshes, turned to Z up when the stage says Y is up; `geometry: \"exact\"` brings its exact B-rep \
              where it has one (as SolidCraft's own OpenUSD exports carry) as B-rep bodies of an Import feature instead. \
-             SprutCAM OSD (.osd) opens as editable geometry where possible. Use `osd_geometry` to keep the original mesh. \
              When the desktop app reuses an open tab, the reply includes `already_open: true`, `reloaded: false` and `dirty` (unsaved changes). \
              The counts describe the tab, which can differ from the file on disk even when clean. \
              A file of another kind opens with an installed importer plugin that claims its extension (the `<plugin>.<entry>` tools \
@@ -1006,9 +1005,8 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
              folders is refused with the folder named, and the user allows it with `--allow-path`.",
             object(
                 open_properties(json!({
-                    "path": string("Path to a .sc (or .solidcraft), .step/.stp, .3mf, .stl, .obj, .glb, .gltf, .osd, OpenUSD (.usd, .usda, .usdc, .usdz) or KiCad board (.kicad_pcb, or the project's .kicad_pro) file"),
+                    "path": string("Path to a .sc (or .solidcraft), .step/.stp, .3mf, .stl, .obj, .glb, .gltf, OpenUSD (.usd, .usda, .usdc, .usdz) or KiCad board (.kicad_pcb, or the project's .kicad_pro) file"),
                     "up": {"type": "string", "enum": ["z", "y"], "description": "STEP, glTF and OpenUSD only. z keeps the file's axes; y: the file has Y up, so its bodies are turned to stand Z up. Default: z for STEP, y for glTF, the stage's own up axis for OpenUSD"},
-                    "osd_geometry": {"type": "string", "enum": ["solid", "mesh"], "description": "SprutCAM OSD only. Reconstruct editable geometry (solid, the default) or keep the source triangles (mesh)."},
                     "geometry": {"type": "string", "enum": ["meshes", "exact"], "description": "OpenUSD only. meshes (default): its meshes as mesh bodies; exact: its exact B-rep where it has one as B-rep bodies of an Import feature, and only its meshes with no B-rep as mesh bodies"},
                     "new_tab": {"type": "boolean", "description": "Open the file in a tab of its own, after the active one, and show it, even when the active design is empty, so the design that was open stays open. Desktop app only. Default: false: a design that is not empty is kept in its tab and the file gets one, an empty one is replaced"},
                     "names": {"type": "string", "enum": ["auto", "solid", "product", "instance"], "description": "STEP, IGES, FreeCAD and Rhino. auto (default): keep meaningful solid names, replace placeholders with the nearest named product, else instance; solid: the solid's own name; product: the part's name; instance: the occurrence's name, else the product's"},
@@ -2296,6 +2294,24 @@ fn command_distance(a: &str, b: &str) -> usize {
     row.last().copied().unwrap_or(a.len())
 }
 
+/// The `camera` of `screenshot`: the keys of `view.apply`'s camera (the engine's
+/// `apply_camera_schema`, which `find_commands` gives in full), described in one sentence, as
+/// the tool listing has room for. `view.apply` checks the camera.
+fn screenshot_camera_schema() -> Value {
+    let point = json!({"type": "array", "items": {"type": "number"}});
+    let number = json!({"type": "number"});
+    json!({
+        "type": "object",
+        "description": "Look from this camera instead of `view`: {eye, target, up?} in world mm, \
+            or {target, yaw, pitch, distance} in radians, not degrees (yaw 0 looks along +Y, π/2 along +X; pitch π/2 is Top); \
+            fov? radians, 0 orthographic",
+        "properties": {"eye": {"description": "The point the camera looks from in world mm."}, "target": point, "up": point,
+            "yaw": number, "pitch": number, "distance": number, "fov": number, "roll": number},
+        "if": {"required": ["target", "yaw", "pitch", "distance"]},
+        "else": {"properties": {"eye": point}},
+    })
+}
+
 /// The properties of the `open` tool: `own`, and the KiCad board options, which are `doc.open`'s
 /// own (the engine's `kicad_open_properties`, not a copy).
 fn open_properties(mut own: Value) -> Value {
@@ -2307,7 +2323,7 @@ fn open_properties(mut own: Value) -> Value {
 
 /// The arguments of `open` that `doc.open` takes.
 fn open_params(a: &Map<String, Value>) -> Value {
-    let keys: Vec<&str> = ["path", "new_tab", "up", "names", "geometry", "osd_geometry"]
+    let keys: Vec<&str> = ["path", "new_tab", "up", "names", "geometry"]
         .into_iter()
         .chain(solidcraft_engine::schema::file::KICAD_OPEN_OPTIONS.iter().copied())
         .collect();
@@ -3279,7 +3295,7 @@ fn script_file(a: &Map<String, Value>) -> Result<Option<Vec<Value>>, String> {
     let steps = match script {
         Value::Array(steps) => steps,
         Value::Object(mut o) => match o.remove("commands") {
-            Some(Value::Array(steps)) => steps,
+            Some(Value::Array(steps)) => as_the_script_runs(&o, steps),
             _ => return Err(format!("script file `{path}`: no `commands` array")),
         },
         _ => return Err(format!("script file `{path}`: steps must be an array or {{\"commands\": [...]}}")),
@@ -3288,6 +3304,27 @@ fn script_file(a: &Map<String, Value>) -> Result<Option<Vec<Value>>, String> {
         return Err(format!("script file `{path}` has no steps"));
     }
     Ok(Some(steps))
+}
+
+/// A script file's steps as the script runs them: a `timeline.add` step gets the design format the
+/// script's `about` names (`solidcraft_engine::script_step_params`, #34235), as it does when
+/// `solidcraft-cli run` or `engine.script` replays the file. Every other step is left as written.
+fn as_the_script_runs(script: &Map<String, Value>, steps: Vec<Value>) -> Vec<Value> {
+    let Some(about) = script.get("about") else { return steps };
+    let script = json!({"about": about});
+    steps
+        .into_iter()
+        .map(|mut step| {
+            if let Ok(params) = solidcraft_engine::script_step_params(&script, &step)
+                && !params.is_null()
+                && step.get("params") != Some(&params)
+                && let Some(o) = step.as_object_mut()
+            {
+                o.insert("params".into(), params);
+            }
+            step
+        })
+        .collect()
 }
 
 /// `set_parameter`'s new value: `value` or `expression` (the parameters.change name), one of
@@ -3435,6 +3472,7 @@ pub(crate) fn dry_run_refusal(id: &str, params: Option<&Value>) -> Option<String
             | "plugin.install"
             | "plugin.remove"
             | "plugin.revoke"
+            | "view.quick_measure"
             | "settings.profile.save"
             | "settings.profile.apply"
             | "settings.profile.rename"
@@ -4915,7 +4953,9 @@ fn capture(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<(Vec<u8>, Valu
     if let Some(fov) = a.get("camera").and_then(|c| c.get("fov")).and_then(Value::as_f64)
         && (!fov.is_finite() || !(0.0..std::f64::consts::PI).contains(&fov))
     {
-        return Err("screenshot: camera `fov` must be in radians between 0 (orthographic) and π (e.g. 0.56 rad ≈ 32°), not degrees".into());
+        return Err(format!(
+            "screenshot: camera `fov` is {fov}, but must be a number of radians from 0 up to, but not including, π (0 is orthographic; e.g. 0.56 rad ≈ 32°), not degrees"
+        ));
     }
     // Guides and labels shape a model render; the window shows what it shows.
     let guides: Vec<(&str, bool)> = ["grid", "axes"].into_iter().filter_map(|k| a.get(k).and_then(Value::as_bool).map(|v| (k, v))).collect();
