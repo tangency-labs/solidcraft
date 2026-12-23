@@ -740,8 +740,9 @@ fn a_second_shell_both_ways_builds_or_names_the_wall_that_fits() {
         assert_eq!(s.doc.to_json(), before, "a refused shell must preserve the design");
     }
     let error = s.execute("solid.shell", &shell(ring, 2.0, "both")).unwrap_err().to_string();
-    assert!(error.contains("a wall there must be thinner than 1 mm"), "{error}");
-    assert!(error.contains("for Both, enter twice as much"), "{error}");
+    // 1 mm is exactly half the pillar's 2 mm wall, which the kernel names as such.
+    assert!(error.contains("exactly half the width between two opposite faces") && error.contains("than 1 mm"), "{error}");
+    assert!(error.contains("for Both, enter twice as much, and go thinner, not thicker"), "{error}");
     assert_eq!(s.doc.to_json(), before, "a refused shell must preserve the design");
 
     for (shelled, at, thickness, want) in [(true, ring, 1.0, vec![2699.25, 44052.75]), (false, mouth, 2.0, vec![88111.5])] {

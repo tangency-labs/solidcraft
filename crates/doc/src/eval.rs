@@ -17657,6 +17657,8 @@ fn shell_picks_have_faces(b: &ModelBody, picks: &[Vec3]) -> Result<()> {
 /// faces in gives `error`, which knows no wall; an Inside shell of that half is refused for the
 /// same reason and names the limit, so its words are the ones said (#14741). Where Inside builds
 /// that wall, or fails without a reason in the walls, `error` stays. The failure's code is kept.
+/// At exactly half the width between two faces those words also offer a slightly thicker wall.
+/// Inside builds it, Both did not on any shape tried, so the refusal says to go thinner.
 fn both_shell_refusal(b: &ModelBody, open: &[Vec3], half: f64, error: kernel::KernelError) -> kernel::KernelError {
     let code = kernel::failure::code_for(&error);
     let why = match kernel::shell(&b.body, open, half) {
@@ -17666,7 +17668,7 @@ fn both_shell_refusal(b: &ModelBody, open: &[Vec3], half: f64, error: kernel::Ke
     };
     let said = format!(
         "direction Both puts half the thickness inside the body, and an inside shell of that half is refused: {why} \
-         (a wall named here is an inside wall: for Both, enter twice as much)"
+         (a wall named here is an inside wall: for Both, enter twice as much, and go thinner, not thicker)"
     );
     kernel::failure::with_code(kernel::KernelError::Invalid(said), code)
 }
