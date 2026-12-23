@@ -18,10 +18,10 @@ use solidcore::boolean::api_brep::{boolean_difference, boolean_intersection, boo
 use solidcore::math::Point3;
 use solidcore::primitive::api_primitives::{create_box, create_cone, create_cylinder};
 use solidcore_ops::session;
-use solidcore_ops::sweep::{extrude, loft_to_point, Curve, DraftCorner};
+use solidcore_ops::sweep::{extrude, loft_to_point, revolve, Curve, DraftCorner};
 use solidcore_ops::{
-    blend, blend_ordered, blend_with, chamfer_sides_facing, make_box, Blend, BlendOptions, Body,
-    ChamferCorner, ChamferSecond, CheckLevel, Corners, Error, FitKind, Order,
+    blend, blend_ordered, blend_with, chamfer_sides_facing, make_box, shell, Blend, BlendOptions,
+    Body, ChamferCorner, ChamferSecond, CheckLevel, Corners, Error, FitKind, Order,
 };
 
 /// The record's edge indices (the order `blend_ordered` reads) of the edges from `a` to `b`, each
@@ -1792,6 +1792,290 @@ fn chamfers_of_a_notch_through_a_rounded_straight_rim_take_the_closed_form() {
         let (removed, _) = chamfer_notch(&b, &picks);
         assert!((removed - want).abs() <= 1e-7, "{removed} vs {want}");
     }
+}
+
+/// #33634: chamfering the three bottom edges of a slot-ended tab whose 45-degree bevel step
+/// (`w = 3`) is narrower than the chamfer size (`d = 8`) must stop at the bevel's far edge
+/// (`x = -63`) rather than extending the bevel plane past it into `x < -63` (which took an
+/// extra `2 * (d - w)^3 / 6 = 2 * 125/6 = 41.6667 mm^3`).
+///
+/// Closed-form removed volume for chamfer size `d` on the `L = 60` straight legs, `R = 10`
+/// half-disc, and `w = 3` 45-degree end bevels:
+/// - two straight legs: `60 * d^2`
+/// - half-disc: `(pi / 2) * d^2 * (R - d / 3)`
+/// - two end bevels:
+///   - for `d <= w`: `2 * d^3 / 6 = d^3 / 3`
+///   - for `d > w`: `2 * (w * d^2 / 2 - w^2 * d / 2 + w^3 / 6)` (bevel triangle plus
+///     rectangular prism stopped at `x = -63`)
+#[test]
+fn issue_33634_chamfer_past_narrow_end_face_caps_at_end_edge() {
+    use solidcore_ops::sweep::{extrude, Curve, DraftCorner};
+    use std::f64::consts::FRAC_PI_2;
+
+    all_fixes();
+
+    let closed_form_removed = |d: f64| -> f64 {
+        let straight = 60.0 * d * d;
+        let half_disc = FRAC_PI_2 * d * d * (10.0 - d / 3.0);
+        let w = 3.0_f64;
+        let ends = if d <= w {
+            d * d * d / 3.0
+        } else {
+            w * d * d - w * w * d + w * w * w / 3.0
+        };
+        straight + half_disc + ends
+    };
+
+    let profile = [
+        Curve::Line {
+            start: [-73.0, -7.0, 0.0],
+            end: [-63.0, -7.0, 0.0],
+        },
+        Curve::Line {
+            start: [-63.0, -7.0, 0.0],
+            end: [-60.0, -10.0, 0.0],
+        },
+        Curve::Line {
+            start: [-60.0, -10.0, 0.0],
+            end: [0.0, -10.0, 0.0],
+        },
+        Curve::Arc {
+            center: [0.0, 0.0, 0.0],
+            axis: [0.0, 0.0, 1.0],
+            reference: [1.0, 0.0, 0.0],
+            radius: 10.0,
+            start: -FRAC_PI_2,
+            end: FRAC_PI_2,
+        },
+        Curve::Line {
+            start: [0.0, 10.0, 0.0],
+            end: [-60.0, 10.0, 0.0],
+        },
+        Curve::Line {
+            start: [-60.0, 10.0, 0.0],
+            end: [-63.0, 7.0, 0.0],
+        },
+        Curve::Line {
+            start: [-63.0, 7.0, 0.0],
+            end: [-73.0, 7.0, 0.0],
+        },
+        Curve::Line {
+            start: [-73.0, 7.0, 0.0],
+            end: [-73.0, -7.0, 0.0],
+        },
+    ];
+
+    for d in [2.0, 3.0, 5.0, 8.0] {
+        let body = extrude(
+            &profile,
+            [0.0, 0.0, 1.0],
+            20.0,
+            0.0,
+            DraftCorner::Curvature,
+            true,
+        )
+        .unwrap();
+        let v0 = common::volume(&body);
+        let edges = [
+            edge_at(&body, [-30.0, -10.0, 0.0]),
+            edge_at(&body, [10.0, 0.0, 0.0]),
+            edge_at(&body, [-30.0, 10.0, 0.0]),
+        ];
+        blend(
+            &body,
+            Blend::Chamfer,
+            &edges,
+            &[d, d, d],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+        let report = body.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "d={d}: {}", report.text);
+        let removed = v0 - common::volume(&body);
+        let want = closed_form_removed(d);
+        assert!(
+            (removed - want).abs() <= 1e-4,
+            "d={d}: removed={removed:.6} want={want:.6} diff={:.6}",
+            removed - want
+        );
+    }
+
+    // Without the shank behind x = -63 (convex back corners at (-63, +-7)), the back wall
+    // x = -63 clips the chamfer at the same plane and must remove the identical closed-form
+    // volume at d = 5 and d = 8.
+    let no_shank = [
+        Curve::Line {
+            start: [-63.0, -7.0, 0.0],
+            end: [-60.0, -10.0, 0.0],
+        },
+        Curve::Line {
+            start: [-60.0, -10.0, 0.0],
+            end: [0.0, -10.0, 0.0],
+        },
+        Curve::Arc {
+            center: [0.0, 0.0, 0.0],
+            axis: [0.0, 0.0, 1.0],
+            reference: [1.0, 0.0, 0.0],
+            radius: 10.0,
+            start: -FRAC_PI_2,
+            end: FRAC_PI_2,
+        },
+        Curve::Line {
+            start: [0.0, 10.0, 0.0],
+            end: [-60.0, 10.0, 0.0],
+        },
+        Curve::Line {
+            start: [-60.0, 10.0, 0.0],
+            end: [-63.0, 7.0, 0.0],
+        },
+        Curve::Line {
+            start: [-63.0, 7.0, 0.0],
+            end: [-63.0, -7.0, 0.0],
+        },
+    ];
+    for d in [5.0, 8.0] {
+        let body = extrude(
+            &no_shank,
+            [0.0, 0.0, 1.0],
+            20.0,
+            0.0,
+            DraftCorner::Curvature,
+            true,
+        )
+        .unwrap();
+        let v0 = common::volume(&body);
+        let edges = [
+            edge_at(&body, [-30.0, -10.0, 0.0]),
+            edge_at(&body, [10.0, 0.0, 0.0]),
+            edge_at(&body, [-30.0, 10.0, 0.0]),
+        ];
+        blend(
+            &body,
+            Blend::Chamfer,
+            &edges,
+            &[d, d, d],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+        let report = body.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "no_shank d={d}: {}", report.text);
+        let removed = v0 - common::volume(&body);
+        let want = closed_form_removed(d);
+        assert!(
+            (removed - want).abs() <= 1e-4,
+            "no_shank d={d}: removed={removed:.6} want={want:.6} diff={:.6}",
+            removed - want
+        );
+    }
+}
+
+/// #35737's part: the quarter cylinder (radius 30, z from -27.5 to 0, x and y positive)
+/// hollowed 2 with its end on the plane y = 0 opened.
+fn hollow_quarter_cylinder() -> Body {
+    let p = [
+        [0.0, 0.0, 0.0],
+        [30.0, 0.0, 0.0],
+        [30.0, 0.0, -27.5],
+        [0.0, 0.0, -27.5],
+    ];
+    let profile: Vec<Curve> = (0..4)
+        .map(|i| Curve::Line {
+            start: p[i],
+            end: p[(i + 1) % 4],
+        })
+        .collect();
+    let b = revolve(
+        &profile,
+        [0.0; 3],
+        [0.0, 0.0, 1.0],
+        std::f64::consts::FRAC_PI_2,
+        true,
+    )
+    .unwrap();
+    let (record, order) = b.to_record().unwrap();
+    let open = (0..record.faces.len())
+        .find(|&f| solidcore_ops::pick::stored_face(&record, f, [15.0, 0.0, -14.25]).unwrap())
+        .unwrap();
+    shell(&b, &order, &[open], -2.0).unwrap();
+    b
+}
+
+/// #35737's edges at the inner corner (28, 0, -2): the concave arc of the cavity's wall with
+/// its ceiling, the convex upright line of the wall with the open end's rim, and the convex
+/// line of the ceiling with the rim.
+const HOLLOW_ARC: [f64; 3] = [19.798_989_873_223_33, 19.798_989_873_223_33, -2.0];
+const HOLLOW_UPRIGHT: [f64; 3] = [28.0, 0.0, -13.75];
+const HOLLOW_CEILING_LINE: [f64; 3] = [15.0, 0.0, -2.0];
+
+/// Chamfers the edges at `picks` of #35737's part 0.5 in one blend; the result, the volume the
+/// body gained, its counts and whether it checks.
+fn chamfer_hollow(picks: &[[f64; 3]]) -> (Result<(), Error>, f64, [usize; 3], bool) {
+    let b = hollow_quarter_cylinder();
+    let before = b.volume(1e-10).unwrap();
+    let edges: Vec<_> = picks.iter().map(|&p| edge_at(&b, p)).collect();
+    let r = blend(&b, Blend::Chamfer, &edges, &[0.5], &[], Corners::Filled).map(|_| ());
+    (
+        r,
+        b.volume(1e-10).unwrap() - before,
+        b.counts().unwrap(),
+        b.check(CheckLevel::All).unwrap().is_valid(),
+    )
+}
+
+/// What the chamfer 0.5 of the cavity's arc (radius 28, concave, from the rim y = 0 to the
+/// wall x = 2) adds, `ARC_ADDS`: the triangle with the corners (28, -2), (27.5, -2) and
+/// (28, -2.5) in (r, z), swept at the radius r through the angle acos(2 / r), which is the
+/// integral of (r - 27.5) r acos(2 / r) over r from 27.5 to 28.
+/// What the upright's chamfer (convex, from z = -25.5 to -2) takes, `UPRIGHT_TAKES`: 23.5
+/// times its section in (x, y), the triangle with the corners (28, 0), (28.5, 0) and
+/// (27.995535714285715, 0.4999800697558466) less the segment of the circle on its chord.
+const ARC_ADDS: f64 = 5.214_846_568_607_018;
+const UPRIGHT_TAKES: f64 = 2.928_640_141_197_417_4;
+/// Both together, their corner closed by the plane through (27.5, 0, -2), (28.5, 0, -2) and
+/// (27.995535714285715, 0.4999800697558466, -2.5), where the rails cross on the wall: the
+/// arc's wedge above that plane less the upright's prism below it.
+/// A numeric integration of the three forms gives the three values within 1e-13.
+const ARC_AND_UPRIGHT_ADD: f64 = 2.286_113_083_610_301_6;
+
+/// #35737: each of the two edges alone is chamfered, with the volumes above.
+#[test]
+fn a_hollow_quarter_cylinder_s_arc_and_upright_are_chamfered_alone() {
+    all_fixes();
+    let (r, dv, counts, valid) = chamfer_hollow(&[HOLLOW_ARC]);
+    assert!(r.is_ok() && valid, "{r:?}");
+    assert!((dv - ARC_ADDS).abs() <= 1e-9, "{dv}");
+    assert_eq!(counts, [10, 21, 14]);
+    let (r, dv, counts, valid) = chamfer_hollow(&[HOLLOW_UPRIGHT]);
+    assert!(r.is_ok() && valid, "{r:?}");
+    assert!((dv + UPRIGHT_TAKES).abs() <= 1e-9, "{dv}");
+    assert_eq!(counts, [10, 21, 14]);
+}
+
+/// #35737: the concave arc and the convex upright, chamfered together, failed where they meet
+/// (`NotFound`): the wall between them is a cylinder, and the corner's face was made between
+/// planes only. The other two faces at the corner are planes; the volume gained is
+/// `ARC_AND_UPRIGHT_ADD` within 1e-9.
+#[test]
+fn a_concave_arc_and_a_convex_line_are_chamfered_together_across_a_cylinder() {
+    all_fixes();
+    for picks in [[HOLLOW_ARC, HOLLOW_UPRIGHT], [HOLLOW_UPRIGHT, HOLLOW_ARC]] {
+        let (r, dv, counts, valid) = chamfer_hollow(&picks);
+        assert!(r.is_ok() && valid, "{r:?}");
+        assert_eq!(counts, [12, 26, 17]);
+        assert!((dv - ARC_AND_UPRIGHT_ADD).abs() <= 1e-9, "{dv}");
+    }
+}
+
+/// The same corner's arc and its ceiling's line with the rim: the sharp edge is then the
+/// upright, on the cylinder, and the corner is refused as before, the body left as it was.
+#[test]
+fn a_mixed_chamfer_corner_whose_sharp_edge_lies_on_a_cylinder_is_still_refused() {
+    all_fixes();
+    let (r, dv, counts, valid) = chamfer_hollow(&[HOLLOW_ARC, HOLLOW_CEILING_LINE]);
+    assert!(r.is_err() && valid, "{r:?}");
+    assert_eq!((dv, counts), (0.0, [9, 18, 12]));
 }
 
 /// Part of tangency-labs/solidcraft#33620: picking an existing round's end arc explicitly (either

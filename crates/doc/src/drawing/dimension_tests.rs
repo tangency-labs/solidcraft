@@ -27,6 +27,7 @@ fn body_corner(edges: &[&str]) -> BodyPoint {
         centre: false,
         end_of_first: None,
         extreme: None,
+        extreme_along: None,
         path: Vec::new(),
     }
 }
@@ -369,10 +370,23 @@ fn the_dimensions_rules_are_kept_on_reading() {
             match also {
                 "centre" => b["centre"] = json!(true),
                 "end" => b["end_of_first"] = json!("start"),
+                "unit" => b["extreme_along"] = json!([0.6, 0.8, 0]),
+                "long" => b["extreme_along"] = json!([3, 4, 0]),
+                "no side" => {
+                    b["extreme_along"] = json!([1, 0, 0]);
+                    b["extreme"] = Value::Null;
+                }
                 _ => {}
             }
         })
     };
+    // The direction it was picked along (#36404) is a unit direction, of an outermost point only.
+    let long = rule(&linear_id, "the direction an outermost point was picked along is a unit direction");
+    let no_side = rule(&linear_id, "only an outermost point has a direction it was picked along");
+    assert_eq!(
+        [outermost(1, "unit", "horizontal"), outermost(1, "long", "horizontal"), outermost(1, "no side", "horizontal")],
+        ["read".to_string(), long, no_side]
+    );
     let one = rule(&linear_id, "an outermost point is of one named circle or arc");
     let aligned =
         rule(&linear_id, "an outermost point of a circle or an arc is on a dimension measured horizontally, vertically or along a direction");
