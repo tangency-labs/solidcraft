@@ -513,6 +513,9 @@ impl Sketch {
 
     /// Validate persisted association roles without solving or certifying geometry.
     pub fn validate_freeform_offsets(&self) -> Result<()> {
+        if self.clear_offsets.len() > 2 * MAX_ASSOCIATIONS || self.clear_offsets.iter().any(|id| id.is_empty() || id.len() > 512) {
+            return Err(bad("invalid list of offsets kept clear of their sources"));
+        }
         if self.freeform_offsets.is_empty() {
             return Ok(());
         }
@@ -727,6 +730,9 @@ impl Sketch {
                 }
                 divisions = (record.divisions / ratio).max(1);
             }
+            if candidate.keeps_clear(&record.output) && !trim::keeps_distance(&candidate, source, record.forward, record.distance)? {
+                return Err(bad("the offset comes nearer to its source than its distance; break the offset and make it again"));
+            }
             let (points, pieces, closed) = loop {
                 match geometry(
                     &candidate,
@@ -804,6 +810,32 @@ impl Sketch {
         }
         *self = candidate;
         Ok(())
+    }
+
+    /// Whether the free-form offset that made curve `output` first is kept clear of its whole
+    /// source ([`Sketch::clear_offsets`]).
+    fn keeps_clear(&self, output: &str) -> bool {
+        self.clear_offsets.iter().any(|id| id == output)
+    }
+
+    /// Keep the free-form offset that made curve `output` clear of its whole source from now on:
+    /// its distance was edited, so it is no longer the offset an older design saved. The next
+    /// rebuild trims it, or refuses where that takes other curves than the offset has.
+    pub fn keep_offset_clear(&mut self, output: &str) {
+        let chain = self.freeform_chain_offsets.iter().find(|o| o.outputs.iter().any(|id| id == output));
+        let first = chain.and_then(|o| o.outputs.first()).or_else(|| self.freeform_offsets.iter().map(|o| &o.output).find(|id| *id == output));
+        if let Some(first) = first.cloned()
+            && !self.keeps_clear(&first)
+        {
+            self.push_clear(first);
+        }
+    }
+
+    /// Add to [`Sketch::clear_offsets`], without the offsets that are gone.
+    fn push_clear(&mut self, id: String) {
+        let (linked, chains) = (&self.freeform_offsets, &self.freeform_chain_offsets);
+        self.clear_offsets.retain(|id| linked.iter().any(|o| o.output == *id) || chains.iter().any(|o| o.outputs.first() == Some(id)));
+        self.clear_offsets.push(id);
     }
 
     /// Give every other curve that took a generated offset node (a line drawn from an open

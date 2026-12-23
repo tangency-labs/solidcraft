@@ -14,6 +14,8 @@ pub struct CopiedOffsets {
     analytic: Vec<OffsetChain>,
     freeform: Vec<FreeformOffset>,
     freeform_chains: Vec<FreeformChainOffset>,
+    /// Which of the free-form ones keep clear of their whole source ([`Sketch::clear_offsets`]).
+    clear: Vec<String>,
 }
 
 impl CopiedOffsets {
@@ -36,6 +38,7 @@ impl Sketch {
             analytic: self.offsets.iter().filter(|o| all(&o.sources, &o.outputs)).cloned().collect(),
             freeform: self.freeform_offsets.iter().filter(|o| has(&o.source) && has(&o.output)).cloned().collect(),
             freeform_chains: self.freeform_chain_offsets.iter().filter(|o| all(&o.sources, &o.outputs)).cloned().collect(),
+            clear: self.clear_offsets.iter().filter(|id| has(id)).cloned().collect(),
         }
     }
 
@@ -78,6 +81,12 @@ impl Sketch {
             let mut offset = offset.clone();
             offset.sources.iter_mut().map(|(id, _)| id).chain(&mut offset.outputs).try_for_each(|id| rename(id, ids))?;
             self.freeform_chain_offsets.push(offset);
+        }
+        for id in &copied.clear {
+            let mut id = id.clone();
+            if rename(&mut id, ids).is_ok() {
+                self.clear_offsets.push(id);
+            }
         }
         if placed.is_empty() && splines.is_empty() {
             return Ok(());

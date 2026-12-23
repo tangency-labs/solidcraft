@@ -1207,6 +1207,11 @@ pub struct Sketch {
     /// from their sources when the distance that drives them changes (#12294).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub freeform_chain_offsets: Vec<crate::freeform_offset::FreeformChainOffset>,
+    /// The open free-form offsets kept no nearer to their whole source than their distance
+    /// (#36504), each by the id of its first curve. One saved before that was looked at is not
+    /// here, and rebuilds as it was until its distance is edited.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub clear_offsets: Vec<String>,
     /// 3D curves (world coordinates) carried by the sketch.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub wires: Vec<crate::wire::Wire>,
@@ -1250,6 +1255,7 @@ impl Sketch {
             offsets,
             freeform_offsets,
             freeform_chain_offsets,
+            clear_offsets,
             wires,
             wire_constraints,
             wires_joined,
@@ -1259,7 +1265,7 @@ impl Sketch {
             frame,
         } = self;
         format!(
-            "{points:?}{curves:?}{patterns:?}{groups:?}{links:?}{offsets:?}{freeform_offsets:?}{freeform_chain_offsets:?}{wires:?}{wire_constraints:?}{wires_joined:?}{equations:?}{frame:?}"
+            "{points:?}{curves:?}{patterns:?}{groups:?}{links:?}{offsets:?}{freeform_offsets:?}{freeform_chain_offsets:?}{clear_offsets:?}{wires:?}{wire_constraints:?}{wires_joined:?}{equations:?}{frame:?}"
         )
     }
 }
@@ -1305,6 +1311,7 @@ impl Sketch {
             offsets: Vec::new(),
             freeform_offsets: Vec::new(),
             freeform_chain_offsets: Vec::new(),
+            clear_offsets: Vec::new(),
             wires: Vec::new(),
             wire_constraints: Vec::new(),
             wires_joined: false,

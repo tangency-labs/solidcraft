@@ -5994,6 +5994,36 @@ fn offset_refuses_the_combinations_that_would_be_guesswork() {
     assert_eq!(o["sides"].as_array().map(Vec::len), Some(2), "{o}");
 }
 
+/// #36504: the splines whose one end curls back over the middle. Their offsets came nearer to that
+/// end than the distance with no message; each is cut there into two curves now. At a distance the
+/// whole offset keeps it is one curve, as before.
+#[test]
+fn an_offset_is_cut_where_its_splines_end_comes_nearer_than_the_distance() {
+    let curl = json!([[-20, 0], [-10, 0], [0, 0], [10, 0], [20, 0], [20, 10], [10, 14], [0, 12], [0, 8], [0, 3]]);
+    let hook = json!([[-15, 0], [-5, 0], [0, 0], [5, 0], [9, 0], [10, -5], [6, -8], [1, -6], [1, -5], [0, -2]]);
+    for (points, distance, curves) in [(&curl, "2", 2), (&curl, "2.5", 2), (&hook, "-1.5", 2), (&hook, "-1", 1)] {
+        let mut s = new_sketch();
+        run(&mut s, "sketch.spline.control_point", json!({"points": points}));
+        let o = run(&mut s, "sketch.offset", json!({"curves": ["s1"], "distance": distance, "chain": false}));
+        assert_eq!(o["curves"].as_array().map(Vec::len), Some(curves), "{distance}: {o}");
+        assert_eq!(sketch(&s).clear_offsets.len(), 1);
+    }
+
+    // An offset of an older design is not looked at until its distance is edited. This one holds
+    // at 0.9 mm; at 1.5 mm it would be two curves, so the edit is refused and says what to do.
+    let mut s = new_sketch();
+    run(&mut s, "sketch.spline.control_point", json!({"points": hook}));
+    let o = run(&mut s, "sketch.offset", json!({"curves": ["s1"], "distance": "-1", "chain": false}));
+    let param = o["param"].as_str().unwrap().to_string();
+    let id = s.active_sketch.unwrap();
+    s.doc_mut().sketch_mut(id).unwrap().clear_offsets.clear();
+    let e = s.execute("parameters.change", &json!({"name": param, "expression": "1.5 mm"})).unwrap_err().to_string();
+    assert!(e.contains("break the offset and make it again"), "{e}");
+    assert!(s.doc.sketch(id).unwrap().clear_offsets.is_empty(), "a refused edit leaves the sketch alone");
+    run(&mut s, "parameters.change", json!({"name": param, "expression": "0.9 mm"}));
+    assert_eq!(s.doc.sketch(id).unwrap().clear_offsets.len(), 1);
+}
+
 /// #32535: a 62 x 48 rectangle with one corner cut off by 0.8 mm, offset inward by 4.5 mm. The
 /// cut's 1.13 mm line has no copy at that distance: the copies of the sides beside it meet at
 /// (57.5, 43.5) before it starts. The whole offset was refused as "larger than the shape allows",

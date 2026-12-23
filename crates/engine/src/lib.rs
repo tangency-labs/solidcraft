@@ -5694,6 +5694,39 @@ impl Session {
         Ok(())
     }
 
+    /// An offset an older design saved too near to its source keeps that shape until its distance is
+    /// edited (#36504): the free-form offsets whose distance this edit changed are looked at now.
+    fn keep_edited_offsets_clear(&mut self, solved_before: &SketchValues) -> Result<()> {
+        let vals = self.doc.evaluation_values();
+        let mut edited = Vec::new();
+        for f in &self.doc.features {
+            let solidcraft_doc::FeatureKind::Sketch { sketch, .. } = &f.kind else { continue };
+            let Some(before) = solved_before.get(&f.id).filter(|_| sketch.has_freeform_offsets()) else { continue };
+            let mut trial = sketch.clone();
+            // A value it cannot take is refused by the solve that follows.
+            if self.doc.apply_dimension_values(&vals, &mut trial).is_err() {
+                continue;
+            }
+            let now = own_values(&trial);
+            let mut kept = sketch.clone();
+            for c in &trial.constraints {
+                if let solidcraft_sketch::ConstraintKind::OffsetDistance { output, .. } = &c.kind
+                    && now.get(&c.id) != before.get(&c.id)
+                {
+                    kept.keep_offset_clear(output);
+                }
+            }
+            if kept.clear_offsets != sketch.clear_offsets {
+                edited.push((f.id, kept));
+            }
+        }
+        for (id, sketch) in edited {
+            // design-only: a parameter edit marks the design's offsets it drives.
+            *self.doc_mut().sketch_mut(id)? = sketch;
+        }
+        Ok(())
+    }
+
     /// [`Session::settle_value_edit_with_joints`], with `unsolvable` saying what to do with a
     /// sketch whose constraints the new values make conflict.
     pub(crate) fn settle_value_edit_as(
@@ -5748,6 +5781,7 @@ impl Session {
             }
         }
         if unsolvable == Unsolvable::Refuse {
+            self.keep_edited_offsets_clear(solved_before)?;
             self.refuse_conflicting_sketches_before_refresh(solved_before, &solved_geometry)?;
         }
         self.sketch_finish_pending = false;
