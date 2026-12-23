@@ -5083,6 +5083,7 @@ fn off_the_rim(rim: f64, theta: f64, r2: f64, r3: f64) -> f64 {
 /// bottom rim starts its law, is the vertex at (20, 0, 0).
 #[test]
 fn a_variable_round_of_a_rim_whose_law_turns_where_it_closes_builds() {
+    type Case<'a> = (&'a dyn Fn() -> Body, f64, f64, Option<f64>, [f64; 2]);
     use solidcore_ops::{boolean::boolean, make_torus, BooleanOp};
     all_fixes();
     let middle = [0.0, 0.0, 0.5, 1.0, 1.0];
@@ -5097,7 +5098,6 @@ fn a_variable_round_of_a_rim_whose_law_turns_where_it_closes_builds() {
     // the cone's wall leaves its top at the angle whose cosine is -15 / sqrt(15^2 + 50^2)
     let leaning = PI - det::atan2(50.0, 15.0);
     // the body, the rim's radius and height, the wall's angle where it is straight, the radii
-    type Case<'a> = (&'a dyn Fn() -> Body, f64, f64, Option<f64>, [f64; 2]);
     let cases: [Case<'_>; 5] = [
         (&cylinder, 20.0, 60.0, Some(PI / 2.0), [1.0, 2.0]),
         (&cylinder, 20.0, 60.0, Some(PI / 2.0), [2.0, 4.0]),
