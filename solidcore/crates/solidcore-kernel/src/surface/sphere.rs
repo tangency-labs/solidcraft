@@ -2990,7 +2990,16 @@ impl Sphere {
         // itself; off the poles the two agree to a few ulps.
         // Get Spherical Coordinates (degrees)
         let d_u = det::atan2(d_y, d_x) * 180.0 / PI; //  dU range:[-180 to 180]
-        let d_v = det::atan2(d_z, det::hypot(d_x, d_y)) * 180.0 / PI; //  dV range:[-90 to 90]
+
+        // A point as near a pole as the kernel reads zero is the pole, its latitude 90 degrees to
+        // the bit as `asin` gave it: a vertex on the pole of a turned ball is a rounding off the
+        // axis, and 1.4e-14 of a degree short it lay off the domain's own side.
+        let off_axis = det::hypot(d_x, d_y);
+        let d_v = if off_axis <= scaled_zero.max(EFF_ZERO * self.radius) {
+            90f64.copysign(d_z)
+        } else {
+            det::atan2(d_z, off_axis) * 180.0 / PI //  dV range:[-90 to 90]
+        };
 
         // set output
         let mut uv = Point2::new(d_u, d_v);
@@ -3931,6 +3940,29 @@ mod tests {
                     back.distance(p) < 1e-9,
                     "g {g}, side {side}: {back:?} for {p:?}"
                 );
+            }
+        }
+    }
+
+    /// A point a rounding off the axis, as a pole of a turned ball is stored, inverts to the
+    /// pole's own latitude, 90 degrees to the bit, whatever its longitude comes to.
+    #[test]
+    fn a_pole_a_rounding_off_the_axis_keeps_the_poles_latitude() {
+        let k = Kernel::default();
+        let o = frame().origin();
+        for r in [2.0, 6.0, 1e4] {
+            let s = canonical(&k, r);
+            for off in [0.25 * f64::EPSILON * r, 4.0 * f64::EPSILON * r] {
+                for side in [1.0, -1.0] {
+                    let p = o + Vec3::new(0.6 * off, -0.8 * off, side * r);
+                    let inv = s.step_inversion(&s.base.anal_uv_domain, p, 1e-5, None);
+                    assert_eq!(
+                        inv.location,
+                        LocationType::Pole,
+                        "r {r} off {off:e}: {inv:?}"
+                    );
+                    assert_eq!(inv.uv.y, side * 90.0, "r {r} off {off:e}: {inv:?}");
+                }
             }
         }
     }
