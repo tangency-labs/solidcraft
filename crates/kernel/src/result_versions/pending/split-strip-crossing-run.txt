@@ -1,1 +1,0 @@
-split: a surface/surface curve that touches a face's edge within the tolerance on its way across a strip within the tolerance of the other face is dropped as one crossing, so the G2 round at the boss foot joins whatever the boss radius's last bits (#35485)

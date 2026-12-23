@@ -93,6 +93,21 @@ fn a_blend_on_a_side_of_a_slot_saved_by_0_69_0_stays_on_that_side() {
     assert!(rel(got, want) < 1e-6, "{got} against {want}");
 }
 
+/// `patch-slot-end-0.69.0.sc`: a slot of two sides 30 long and two half circles of radius 5, patched and thickened by 2,
+/// with a round of 0.5 on the top edge of its left end. 0.69.0 rounded that end alone. It saved the end as edge 1, and
+/// the exact end is edge 1 too: the round still has to be kept from running on along the sides.
+///
+/// Volume: 2·(300 + 25π) less the round along a half circle, π·(5·`ROUND` − 0.125·(5/6 − π/4)) by Pappus.
+#[test]
+fn a_round_on_an_end_whose_number_does_not_change_stays_on_that_end() {
+    let got = rebuilt("patch-slot-end-0.69.0.sc");
+    let pi = std::f64::consts::PI;
+    let want = 2.0 * (300.0 + 25.0 * pi) - pi * (5.0 * ROUND - 0.125 * (5.0 / 6.0 - pi / 4.0));
+    assert!(rel(got, want) < 1e-6, "{got} against {want}");
+    let doc = solidcraft_doc::format::read(&fixture_text("patch-slot-end-0.69.0.sc")).unwrap();
+    assert_eq!(picks(&serde_json::to_string(&doc).unwrap()), picks(&fixture_text("patch-slot-end-0.69.0.sc")), "the same number");
+}
+
 /// `patch-two-loops-0.69.0.sc`: a 40 mm square and the circle of radius 5 inside it, patched in one step as a plate
 /// with a hole and a disc; the plate thickened by 2 and one side of its top rounded by 0.5. Both sheets have an edge
 /// of the saved number, and the one Thicken was given is meant.
@@ -147,7 +162,7 @@ fn a_round_on_a_smooth_side_picked_as_a_face_stays_on_that_side() {
 #[test]
 fn a_chamfer_that_cannot_keep_to_its_edges_asks_for_them() {
     let (_, errors) = reopened("patch-boss-two-0.69.0.sc");
-    assert!(matches!(errors.as_slice(), [e] if e.contains("no longer exists")), "{errors:?}");
+    assert!(matches!(errors.as_slice(), [e] if e.contains("a side of `Patch1`") && e.contains("select the rest of those outlines")), "{errors:?}");
 }
 
 /// `patch-two-slots-0.69.0.sc`: two such slots, each patched and thickened in steps of its own, and one round of 0.5
@@ -228,6 +243,174 @@ fn a_joint_on_the_straight_side_of_a_patch_saved_by_0_69_0_finds_it() {
 fn a_pick_saved_on_an_exact_patch_is_left_alone() {
     let mut s = Session::default();
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/patch-half-disc-nightly-20261222.sc");
+    run(&mut s, "doc.open", json!({"path": path}));
+    s.settle_recheck(true);
+    let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+    assert!(errors.is_empty(), "{errors:?}");
+    let got = volume_of(&mut s, "Body1");
+    assert!(rel(got, 313.086_370_272_342_55) < 1e-7, "{got}");
+}
+
+/// The text of `design`, a file in the fixtures, as its reader gets it.
+fn saved_text(design: &std::path::Path) -> String {
+    let mut container = zip::ZipArchive::new(std::fs::File::open(design).unwrap()).unwrap();
+    std::io::read_to_string(container.by_name("document.json").unwrap()).unwrap()
+}
+
+/// Every patch design in the fixtures 0.69.0 or the nightly of 2026-12-22 saved.
+fn saved_patches() -> Vec<(String, String)> {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures");
+    let mut found: Vec<(String, String)> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter_map(|path| Some((path.file_name()?.to_str()?.to_owned(), path)))
+        .filter(|(name, _)| name.contains("patch") && (name.ends_with("-0.69.0.sc") || name.ends_with("-nightly-20261222.sc")))
+        .map(|(name, path)| (name, saved_text(&path)))
+        .collect();
+    found.sort();
+    found
+}
+
+/// A design 0.69.0 saved is upgraded a feature at a time, without the whole of it as JSON values: that gives the
+/// design the upgrade of the whole gives, for every patch it saved.
+#[test]
+fn a_saved_patch_upgraded_feature_by_feature_is_the_one_upgraded_whole() {
+    use solidcraft_doc::format::{DESIGN, read};
+    let current: serde_json::Value = serde_json::from_str(&solidcraft_doc::Document::new("Now").to_json()).unwrap();
+    let patches = saved_patches();
+    assert!(patches.len() >= 14, "{}", patches.len());
+    for (name, text) in patches {
+        let mut whole: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let (version, applied) = DESIGN.take_version(&mut whole).unwrap();
+        assert!(DESIGN.each_feature_steps(version, applied.as_deref()).is_some_and(|steps| !steps.is_empty()), "{name}");
+        DESIGN.upgrade(&mut whole, version, applied.as_deref()).unwrap();
+        for key in ["format", "format_pending"] {
+            if let Some(header) = current.get(key) {
+                whole[key] = header.clone();
+            }
+        }
+        assert_eq!(read(&text).unwrap(), read(&whole.to_string()).unwrap(), "{name}");
+    }
+}
+
+/// `text`, a design's, with 18 sketches of 5,000 lines after its own features.
+fn with_large_sketches(text: &str) -> String {
+    const LINES: usize = 5_000;
+    let mut points = vec![r#"{"id":"origin","pos":[0.0,0.0],"fixed":true}"#.to_string()];
+    let mut curves = Vec::new();
+    for i in 0..LINES {
+        let (x, y) = ((i % 100) as f64 * 2.0, (i / 100) as f64 * 2.0);
+        points.push(format!(r#"{{"id":"p{}","pos":[{x:?},{y:?}],"fixed":false}}"#, 2 * i + 1));
+        points.push(format!(r#"{{"id":"p{}","pos":[{:?},{:?}],"fixed":false}}"#, 2 * i + 2, x + 1.234567, y + 0.5));
+        curves.push(format!(r#"{{"id":"l{}","type":"line","a":{},"b":{},"construction":false}}"#, i + 1, 2 * i + 1, 2 * i + 2));
+    }
+    let (points, curves) = (points.join(","), curves.join(","));
+    let counters = format!(r#"{{"l":{LINES},"p":{}}}"#, 2 * LINES);
+    let mut design: serde_json::Value = serde_json::from_str(text).unwrap();
+    let mut features: Vec<String> = design["features"].as_array().unwrap().iter().map(ToString::to_string).collect();
+    features.extend((100..118).map(|id| {
+        format!(
+            r#"{{"id":{id},"name":"Large{id}","suppressed":false,"type":"sketch","plane":{{"type":"origin","name":"XY"}},"sketch":{{"points":[{points}],"curves":[{curves}],"constraints":[],"counters":{counters}}}}}"#
+        )
+    }));
+    design["next_id"] = json!(200);
+    design["features"] = json!("HERE");
+    design.to_string().replace(r#""HERE""#, &format!("[{}]", features.join(",")))
+}
+
+/// The numbers of the edges picked on a patch in a design's text, in order.
+fn picks(design: &str) -> Vec<String> {
+    design.split(":face:0~").skip(1).map(|p| p.chars().take_while(char::is_ascii_digit).collect()).collect()
+}
+
+fn fixture_text(name: &str) -> String {
+    saved_text(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(name))
+}
+
+/// A design 0.69.0 saved with a patch in it opens however large it is, and its picks on the patch are found as in a
+/// small one: 18 sketches of 5,000 lines take more memory as JSON values than an older design may.
+#[test]
+fn a_large_design_with_a_patch_saved_by_0_69_0_opens() {
+    use solidcraft_doc::{format::read, json_budget};
+    // Picks on the patch in later features, and in a joint, outside the timeline.
+    for name in ["patch-slot-0.69.0.sc", "patch-joint-0.69.0.sc"] {
+        let text = fixture_text(name);
+        let large = with_large_sketches(&text);
+        assert!(json_budget::from_str_bounded(&large, json_budget::MAX_VALUE_MEMORY_BYTES).is_err(), "{name}: larger than an older design may be");
+        let (small, opened) = (read(&text).unwrap(), read(&large).unwrap());
+        let own = small.features.len();
+        assert_eq!(opened.features.len(), own + 18, "{name}");
+        assert_eq!(opened.features[..own], small.features[..], "{name}");
+        assert_eq!((&opened.assembly, opened.faces_renumbered), (&small.assembly, small.faces_renumbered), "{name}");
+        assert!(!picks(&text).is_empty() && picks(&text) != picks(&serde_json::to_string(&small).unwrap()), "{name}: renumbered");
+    }
+}
+
+/// One design that several changes since 0.69.0 rewrite gets all of them: the patch's edges are worked out while a
+/// curve projected on a surface is still as 0.69.0 saved it, and its mark is not lost by that.
+#[test]
+fn a_patch_among_features_other_changes_rewrite_gets_every_change() {
+    let text = fixture_text("patch-half-discs-0.69.0.sc");
+    let mut design: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let link = json!({"id": "j1", "source": {"type": "on_surface", "sketch": 1, "curve": "w1", "body": "Body1", "at": [0.0, 0.0, 1.0]}});
+    let sketch = json!({"points": [{"id": "origin", "pos": [0.0, 0.0], "fixed": true}], "curves": [], "constraints": [], "links": [link]});
+    let rail = json!({"sketch": 20, "curves": ["l1"]});
+    let section = json!({"sketch": 20, "profiles": {"type": "indices", "indices": [0]}});
+    let features = design["features"].as_array_mut().unwrap();
+    // Before the last patch, so the design worked out for its edges holds them too.
+    let at = features.iter().position(|f| f["id"] == 10).unwrap();
+    let plane = json!({"type": "origin", "name": "XY"});
+    features.insert(at, json!({"id": 20, "name": "Projected", "type": "sketch", "plane": plane, "sketch": sketch}));
+    features.insert(at + 1, json!({"id": 21, "name": "Railed", "type": "loft", "sections": [section, section], "rails": [rail, rail, rail]}));
+    design["next_id"] = json!(30);
+
+    let saved = |text: &str| serde_json::to_value(solidcraft_doc::format::read(text).unwrap()).unwrap();
+    let (alone, among) = (saved(&text), saved(&design.to_string()));
+    let of = |design: &serde_json::Value, id: u64| design["features"].as_array().unwrap().iter().find(|f| f["id"] == id).unwrap().clone();
+    assert_eq!(of(&among, 20)["sketch"]["links"][0]["source"]["whole"], true);
+    assert_eq!(of(&among, 21)["rails_leaning"], true);
+    assert_eq!(of(&among, 12)["piece_face_names"], true);
+    for id in 1..=12 {
+        assert_eq!(of(&among, id), of(&alone, id), "feature {id}");
+    }
+    assert_ne!(picks(&text), picks(&alone.to_string()), "renumbered");
+
+    // The mark that faces have new numbers is the upgrade's to give, not the file's.
+    let own = format!(r#"{{"faces_renumbered":true,{}"#, text.trim_start().strip_prefix('{').unwrap());
+    assert!(!solidcraft_doc::format::read(&own).unwrap().faces_renumbered);
+}
+
+/// Where the edges can't be worked out, here for a field too large to look through, the design opens with its picks
+/// as saved, and the steps that lose their edge say so.
+#[test]
+fn a_patch_whose_edges_cannot_be_worked_out_still_opens() {
+    let text = fixture_text("patch-half-discs-0.69.0.sc");
+    // An escape can spell a name, so the field has to be looked at; as JSON values it takes 80 times its length.
+    let padding = vec![r#"{"":0}"#; 450_000].join(",");
+    let crafted = format!(r#"{{"x":["\u0041",{padding}],{}"#, text.trim_start().strip_prefix('{').unwrap());
+    let doc = solidcraft_doc::format::read(&crafted).unwrap();
+    assert_eq!(picks(&serde_json::to_string(&doc).unwrap()), picks(&text), "as saved");
+    assert!(matches!(doc.load_warnings.as_slice(), [w] if w.contains("could not be matched")), "{:?}", doc.load_warnings);
+    let fine = solidcraft_doc::format::read(&text).unwrap();
+    assert!(fine.load_warnings.is_empty(), "{:?}", fine.load_warnings);
+    let mut model = solidcraft_doc::Model::new();
+    model.evaluate(&doc);
+    let errors: Vec<String> = model.results.iter().filter_map(|r| r.error.as_ref().map(ToString::to_string)).collect();
+    assert_eq!(errors.len(), 3, "{errors:?}");
+}
+
+/// `patch-half-disc-0.70.0.sc`: the half disc with its round, saved by the published 0.70.0, whose edges have their
+/// new numbers already: the design opens unchanged, and the round finds its side.
+#[test]
+fn a_pick_on_a_patch_saved_by_0_70_0_is_left_alone() {
+    let text = fixture_text("patch-half-disc-0.70.0.sc");
+    let doc = solidcraft_doc::format::read(&text).unwrap();
+    let saved: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(picks(&text), ["1"], "the pick as 0.70.0 saved it");
+    let opened: serde_json::Value = serde_json::from_str(&doc.to_json()).unwrap();
+    assert_eq!(opened["features"], saved["features"]);
+    let mut s = Session::default();
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/patch-half-disc-0.70.0.sc");
     run(&mut s, "doc.open", json!({"path": path}));
     s.settle_recheck(true);
     let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
