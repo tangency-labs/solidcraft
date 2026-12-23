@@ -1,4 +1,5 @@
-//! Offset Face on a plate where two bosses stand close together, rounded at their feet (#36575).
+//! Offset Face on a plate where two bosses stand close together, rounded at their feet (#36575), and
+//! the offset of a short side between a corner and a hole (#37004).
 
 use super::*;
 use cad_geom::det::DetMath;
@@ -64,4 +65,72 @@ fn two_close_bosses_offset_by_0_69_0_rebuild_the_same() {
     let rebuilt = plate(&mut s);
     assert!(rel(rebuilt.0, saved.0) < 1e-9, "{} against {}", rebuilt.0, saved.0);
     assert_eq!(rebuilt.1, saved.1);
+}
+
+/// #11377: `spring-outer-wall-offset-refused-0.69.0.sc`, saved by SolidCraft 0.69.0, is a spring
+/// (`Spring`) of a 2 x 2 section between radii 9 and 11, pitch 8, its outer wall moved out 1 (`Move
+/// wall`). The parameter Turns took it from 0.4 of a turn to a whole one, whose walls are each two
+/// faces that meet at the half turn; 0.69.0 then refused the move and saved the spring as swept.
+///
+/// A 2 high section between radii r and R sweeps `2 pi (R² - r²)` in one turn, whatever the pitch:
+/// `80 pi` as saved and `126 pi` with R = 12. The moved walls lie within 8e-4 mm of the exact ones, over
+/// less than 2000 mm² of boundary: 1.6 mm³. The design opens as saved, the note says the spring came
+/// out differently, and Undo shows its whole outer wall moved.
+#[test]
+fn a_springs_wall_offset_refused_by_0_69_0_builds_when_its_design_is_opened() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/spring-outer-wall-offset-refused-0.69.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    let refused = |s: &Session| s.model.results.iter().find(|r| r.name == "Move wall").unwrap().error.is_some();
+    run(&mut s, "doc.open", json!({"path": path}));
+    let saved = volume(&mut s);
+    assert!(rel(saved, 80.0 * PI) < 1e-6, "shown as saved: {saved}");
+    assert!(refused(&s), "0.69.0 refused it");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(!refused(&s), "it builds now: {:?}", s.model.results);
+    assert!(said.contains("Spring came out differently"), "{said}");
+    assert!(rel(volume(&mut s), saved) < 1e-9, "kept as saved: {}", volume(&mut s));
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    assert_eq!(s.model.state().bodies.len(), 1, "one body");
+    let rebuilt = volume(&mut s);
+    assert!((rebuilt - 126.0 * PI).abs() < 1.6, "rebuilt: {rebuilt} against {}", 126.0 * PI);
+}
+
+/// `shell-short-side-by-a-hole-0.69.0.sc`, saved by SolidCraft 0.69.0: a 60 x 60 x 12 plate with a
+/// hole of radius 8 about (-0.3, 3.7) and a rectangular one, x 7.1 to 14.1 and y 0 to 13.1, that
+/// runs into it and leaves 0.66 of its left side below it; shelled 3.6 with the top open, then an
+/// outer edge chamfered 2. 0.69.0 kept that short side's offset, turned round, and cut 96.137 mm³
+/// too much out of the wall beside the hole, down to 0.23 thick (#37004).
+///
+/// Right is the plate less both holes, less the cavity, less the chamfer's `2 * 2 / 2 * 12`. The
+/// cavity is 8.4 high on the 52.8 square less the holes grown by the wall: the disc of radius
+/// 11.6 and the 14.2 x 20.3 rectangle, less what they share. Shared is the part of a disc of
+/// radius `r` past `a` along x from its axis and above `b` below it: `F(c) - F(a) + b (c - a)`
+/// with `c = sqrt(r² - b²)` and `F` the area under the circle, and the segment past `c`.
+#[test]
+fn a_shell_beside_a_short_side_saved_by_0_69_0_says_it_came_out_differently() {
+    let shared = |r: f64, a: f64, b: f64| {
+        let under = |x: f64| (x * (r * r - x * x).sqrt() + r * r * (x / r).det_asin()) / 2.0;
+        let c = (r * r - b * b).sqrt();
+        under(c) - under(a) + b * (c - a) + r * r * (c / r).det_acos() - c * b
+    };
+    // the disc of radius 8 reaches the rectangle's left side only, from y 0.66 to 6.74
+    let half = (64.0_f64 - 7.4 * 7.4).sqrt();
+    let bite = 64.0 * (7.4_f64 / 8.0).det_acos() - 7.4 * half;
+    let plate = 12.0 * (3600.0 - PI * 64.0 - 7.0 * 13.1 + bite);
+    let grown = PI * 11.6 * 11.6 + 14.2 * 20.3 - shared(11.6, 3.8, 7.3);
+    let right = plate - 8.4 * (52.8 * 52.8 - grown) - 24.0;
+
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/shell-short-side-by-a-hole-0.69.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let saved = 21_198.347_031_516_57;
+    assert!((right - saved - 96.137).abs() < 1e-3, "{right}");
+    assert!(rel(volume(&mut s), saved) < 1e-9, "as saved: {}", volume(&mut s));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said}");
+    assert!(rel(volume(&mut s), saved) < 1e-9, "kept as saved: {}", volume(&mut s));
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    assert!(rel(volume(&mut s), right) < 1e-9, "rebuilt: {} against {right}", volume(&mut s));
 }
