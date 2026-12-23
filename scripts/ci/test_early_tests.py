@@ -18,8 +18,10 @@ log = lambda x: open("log", "a").write(x + "\n")
 if a[0] == "metadata":
     print("{}")
 elif a[0] == "test":
-    for x in plan["built"]:
-        print(json.dumps({"reason": "compiler-artifact", "executable": x}), flush=True)
+    for x in plan.get("scripts", []):
+        print(json.dumps({"reason": "build-script-executed", "package_id": x, "out_dir": f"/t/ci/build/{x}-1/out", "env": plan["scripts"][x]}), flush=True)
+    for package, kind, name, test, path in plan["built"]:
+        print(json.dumps({"reason": "compiler-artifact", "package_id": package, "target": {"kind": [kind], "name": name}, "profile": {"test": test}, "executable": path}), flush=True)
     end = time.time() + 40
     while plan.get("wait") and time.time() < end and "run early" not in (open("log").read() if os.path.exists("log") else ""):
         time.sleep(0.02)
@@ -31,7 +33,10 @@ elif a[:2] == ["nextest", "list"]:
     print(json.dumps({"rust-suites": {i: {"testcases": {"t": {"filter-match": {"status": "matches"}}, "u": {"filter-match": {"status": "matches"}}, "skipped": {"filter-match": {"status": "mismatch"}}}} for i in ids}}))
 else:
     data = json.load(open(a[a.index("--binaries-metadata") + 1])); config = a[a.index("--config-file") + 1]
-    name = os.path.basename(config)[:-5]; log("run " + name + " " + " ".join(sorted(data["rust-binaries"])))
+    name = os.path.basename(config)[:-5]; stamps = data["rust-build-meta"].get("build-script-info")
+    if plan.get("paths"): log("paths " + name + " " + " ".join(sorted(b["binary-path"] for b in data["rust-binaries"].values())))
+    if stamps: log("stamps " + name + " " + json.dumps(stamps))
+    log("run " + name + " " + " ".join(sorted(data["rust-binaries"])))
     if name == "early" and plan.get("hang"): time.sleep(60)
     out = os.path.join(config[:-5], a[a.index("--profile") + 1]); os.makedirs(out)
     open(os.path.join(out, "junit.xml"), "w").write('<testsuites tests="2" failures="1">' + "".join('<testsuite name="%%s">%%s</testsuite>' %% (i, "".join('<testcase name="%%s"/>' %% t for t in "tu" if [i, t] not in plan.get("lost", []))) for i in data["rust-binaries"]) + "</testsuites>"); sys.exit(plan.get(name, 0))
@@ -40,7 +45,7 @@ else:
 
 def listing(*names, meta="a"):
     return {"rust-build-meta": {"target-directory": "/t", "note": meta, "non-test-binaries": {"p": [{"name": "cli", "kind": "bin-exe", "path": "ci/cli"}]}},
-            "rust-binaries": {n: {"binary-id": n, "binary-path": f"/t/{n}-1"} for n in names}}
+            "rust-binaries": {n: {"binary-id": n, "package-id": f"{n} 1", "kind": "lib", "binary-name": n, "binary-path": f"/t/{n}-1"} for n in names}}
 
 
 def read(path):
@@ -53,7 +58,7 @@ def read(path):
 
 
 ALL = ("solidcraft-doc", "solidcraft-cli::integration", "solidcraft-engine", "solidcraft-ui-egui")
-BUILT = ["/t/ci/cli", *(f"/t/{n}-1" for n in ALL)]
+BUILT = [("cli 1", "bin", "cli", False, "/t/ci/cli"), *((f"{n} 1", "rlib", n, True, f"/t/{n}-1") for n in ALL)]
 
 
 class EarlyTests(unittest.TestCase):
@@ -93,6 +98,11 @@ class EarlyTests(unittest.TestCase):
         for programs in ([], {"p": [{"kind": "bin-exe"}]}, {"p": ["cli"]}, {"p": None}):
             odd.append(listing(*ALL))
             odd[-1]["rust-build-meta"]["non-test-binaries"] = programs
+        for scripts in ({"cli 1": None}, {"cli 1": {}}, {"cli 1": {"envs": None}}, ["cli 1"], "cli 1"):
+            odd.append(listing(*ALL))
+            odd[-1]["rust-build-meta"]["build-script-info"] = scripts
+        odd.append(listing(*ALL))
+        odd[-1]["rust-build-meta"]["build-script-out-dirs"] = ["cli 1"]
         for saved in (None, "", "{", "[]", "{}", listing(), *odd):
             self.assertEqual(self.go(saved), (0, ["built", self.WHOLE], sorted(ALL)), saved)
 
@@ -117,11 +127,50 @@ class EarlyTests(unittest.TestCase):
                     self.assertEqual((code, want in self.out), (1, True), (program, tests, ends))
 
     def test_a_build_made_another_way_throws_the_early_results_away(self):
-        moved = listing(*ALL)
-        moved["rust-binaries"]["solidcraft-doc"]["binary-path"] = "/t/solidcraft-doc-2"
+        moved = self.moved()
         for real in (listing(*ALL, meta="b"), moved):
             code, log, reports = self.go(listing(*ALL), wait=True, hang=True, real=real)
             self.assertEqual((code, log[-1], reports), (0, self.WHOLE, sorted(ALL)))
+
+    def stamped(self, commit):
+        data = listing(*ALL)
+        data["rust-build-meta"]["build-script-info"] = {"cli 1": {"envs": {"COMMIT": commit}}, "sys 1": {"envs": {}}}
+        return data
+
+    def test_the_early_part_has_this_builds_commit_and_not_the_lists(self):
+        code, log, reports = self.go(self.stamped("old"), wait=True, real=self.stamped("new"), scripts={"sys 1": [], "other 1": [["A", "b"]], "cli 1": [["COMMIT", "new"]]})
+        stamps = json.dumps(self.stamped("new")["rust-build-meta"]["build-script-info"])
+        self.assertEqual((code, log, reports), (0, [f"stamps early {stamps}", self.EARLY, "built", f"stamps late {stamps}", self.LATE], sorted(ALL)))
+
+    def test_the_early_part_has_this_builds_script_folders(self):
+        old, new = listing(*ALL), listing(*ALL)
+        old["rust-build-meta"]["build-script-out-dirs"] = {"cli 1": "ci/build/cli 1-0/out"}
+        new["rust-build-meta"]["build-script-out-dirs"] = {"cli 1": "ci/build/cli 1-1/out"}
+        self.assertEqual(self.go(old, wait=True, real=new, scripts={"cli 1": []}), (0, [self.EARLY, "built", self.LATE], sorted(ALL)))
+
+    def test_nothing_starts_before_the_build_scripts_have_run(self):
+        code, log, reports = self.go(self.stamped("old"), real=self.stamped("new"))
+        self.assertEqual((code, log[0], log[-1], reports), (0, "built", self.WHOLE, sorted(ALL)))
+        self.assertIn("nothing started early: cli 1", self.out)
+
+    def moved(self):
+        data = listing(*ALL)
+        data["rust-binaries"]["solidcraft-doc"]["binary-path"] = "/t/solidcraft-doc-2"
+        return data
+
+    def test_a_binary_with_a_new_hash_runs_early_from_its_new_path(self):
+        new = [(*b[:4], "/t/solidcraft-doc-2") if b[2] == "solidcraft-doc" else b for b in BUILT]
+        code, log, reports = self.go(listing(*ALL), wait=True, built=new, real=self.moved(), paths=True)
+        self.assertEqual((code, log[:3], log[-1], reports), (
+            0, ["paths early /t/solidcraft-cli::integration-1 /t/solidcraft-doc-2", self.EARLY, "built"], self.LATE, sorted(ALL)))
+
+    def test_the_log_names_what_differs(self):
+        self.go(listing(*ALL), wait=True, hang=True, real=listing(*ALL, meta="b"))
+        self.assertIn("differs from the list at /rust-build-meta/note:", self.out)
+        self.go(self.stamped("a"), wait=True, hang=True, real=listing(*ALL), scripts={"sys 1": [], "cli 1": [["COMMIT", "a"]]})
+        self.assertIn("differs from the list at /rust-build-meta/build-script-info:", self.out)
+        self.go(listing(*ALL), wait=True, hang=True, real=self.stamped("a"))
+        self.assertIn("differs from the list at /rust-build-meta/build-script-info:", self.out)
 
     def test_a_failed_build_fails_and_runs_nothing_more(self):
         code, log, _ = self.go(listing(*ALL), wait=True, hang=True, build=101)
