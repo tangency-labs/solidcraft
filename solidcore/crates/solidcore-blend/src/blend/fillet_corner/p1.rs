@@ -1371,7 +1371,8 @@ fn opens_wall(is_wall: impl FnOnce() -> Result<bool>) -> Result<bool> {
     Ok(wall)
 }
 
-/// The points [`end_patch_surface`] takes along each boundary curve of an End's patch, less one.
+/// The points [`end_patch_surface`] takes along each boundary curve of an End's patch, and
+/// along each side of a wall copy's domain, less one.
 const END_PATCH_SAMPLES: usize = 8;
 
 /// Not upstream (tangency-labs/scx#79, SolidCraft ticket 7253): the surface of an End's patch,
@@ -1386,10 +1387,11 @@ const END_PATCH_SAMPLES: usize = 8;
 /// analytic, which takes the patch's edges' 3D curves as the copy does. A patch past the face
 /// (on its continuation) keeps the copy unless the face is a cylinder wall (`is_wall`,
 /// [`meets_neighbours_at_an_angle`]) and the copy is its certified continuation. That
-/// cylinder's turn is widened to the least one that holds both the face and the patch
-/// ([`turn_holding`]), as the copy's own domain is, before the boundary checks and the trim
-/// construction. Not to a full turn: a later blend solves on the whole of the domain, and
-/// finds other solutions on the part of a turn that neither takes (#31632). An earlier round,
+/// cylinder's turn is widened to the least one that holds both the face and the copy
+/// ([`wall_turn`]), before the boundary checks and the trim construction. It is read from the
+/// face and the copy, not from this End's patch, so that two Ends on one wall and one copy
+/// take the same turn. Not to a full turn: a later blend solves on the whole of the domain,
+/// and finds other solutions on the part of a turn that neither takes (#31632). An earlier round,
 /// tangent to its supports, keeps the copy, as does every face in a build that fell back to
 /// the copies
 /// ([`with_spline_end_walls_fallback`]). Anything else is `copy` as it came.
@@ -1459,28 +1461,37 @@ fn analytic_holding_patch(
         let u = own.u_interval();
         let v = own.v_interval();
         if let (true, SurfaceKind::Cone(c)) = (u.max() - u.min() < 360.0, analytic.kind()) {
-            // The face and the patch beside its end are one face again afterwards, so the
-            // turn holds both. The patch may lie before the face or past it, and reach more
-            // than half way round from the face's middle, so the boundary says where it ends.
             let frame = c.rev().position();
             let (origin, x, y) = (frame.origin(), frame.x_axis(), frame.y_axis());
-            let mut arcs = vec![(u.min(), u.max())];
-            for curve in boundary {
-                let ivl = curve.natural_interval();
-                let mut angles = [0.0; END_PATCH_SAMPLES + 1];
-                for (i, angle) in angles.iter_mut().enumerate() {
-                    let t = ivl.evaluate(i as f64 / END_PATCH_SAMPLES as f64);
-                    let from_axis = curve.evaluate_point(k, t)? - origin;
-                    *angle = rad_to_deg(det::atan2(from_axis.dot(y), from_axis.dot(x)));
+            let domain = copy.natural_uv_domain_with_nurb(k)?;
+            let (across, along) = (domain.u_interval(), domain.v_interval());
+            // round the edge of the copy's domain, one side after the other
+            let corners = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0), (0.0, 0.0)];
+            let mut angles = Vec::new();
+            let mut radius = 0.0;
+            for side in corners.windows(2) {
+                if let [(s0, t0), (s1, t1)] = *side {
+                    for i in 0..=END_PATCH_SAMPLES {
+                        let f = i as f64 / END_PATCH_SAMPLES as f64;
+                        let uv = Point2::new(
+                            across.evaluate(s0 + f * (s1 - s0)),
+                            along.evaluate(t0 + f * (t1 - t0)),
+                        );
+                        let from_axis = copy.evaluate_point(k, uv)? - origin;
+                        let (a, b) = (from_axis.dot(x), from_axis.dot(y));
+                        radius = (a * a + b * b).sqrt();
+                        angles.push(rad_to_deg(det::atan2(b, a)));
+                    }
                 }
-                arcs.extend(turned_arc(&angles));
             }
-            // No turn left free: the face's own domain holds what it holds.
-            let Some((low, high)) = turn_holding(&arcs, u.min()) else {
-                return Ok(None);
-            };
-            let domain = Extent2d::from_bounds(low, v.min(), high, v.max());
-            analytic.adjust_step_uv_domain(k, &domain)?;
+            let turn = turned_arc(&angles).and_then(|turn| wall_turn((u.min(), u.max()), turn));
+            // Ends no further apart than `tol` are a full turn: the face keeps its own domain.
+            if let Some((low, high)) =
+                turn.filter(|&(low, high)| radius * (360.0 - (high - low)).to_radians() > tol)
+            {
+                let domain = Extent2d::from_bounds(low, v.min(), high, v.max());
+                analytic.adjust_step_uv_domain(k, &domain)?;
+            }
         }
     }
     let domain = copy.natural_uv_domain_with_nurb(k)?;
@@ -1512,6 +1523,16 @@ fn turned_arc(angles: &[f64]) -> Option<(f64, f64)> {
         high = high.max(last);
     }
     Some((low, high))
+}
+
+/// The turn of a wall's cylinder that holds its face's, `face`, and its spline copy's, `copy`
+/// (degrees, each from its first to its second, not wrapped). `None` where the copy, or the two
+/// together, go all the way round.
+fn wall_turn(face: (f64, f64), copy: (f64, f64)) -> Option<(f64, f64)> {
+    if copy.1 - copy.0 >= 360.0 {
+        return None;
+    }
+    turn_holding(&[face, copy], face.0)
 }
 
 /// The least turn that holds every one of `arcs` (degrees, each from its first to its second,
@@ -4407,28 +4428,25 @@ pub enum EndRibDrop {
 mod tests {
     use super::*;
 
-    /// #31632 beside #33590: a wall's turn is widened to hold its face and the patch beside
-    /// its end, and no more. A face from 67.5 to 292.5 degrees with a patch from 292.5 on to
-    /// 337.5 takes 67.5 to 337.5; with one on to 382.5, past the opposite of its middle, 67.5
-    /// to 382.5. A patch before a face from 0 to 40, from -10, takes -10 to 40.
+    /// #31632 beside #33590: a wall's turn is widened to hold its face and its spline copy,
+    /// and no more. A face from 67.5 to 292.5 degrees with a copy on to 337.5 takes 67.5 to
+    /// 337.5; with one on to 382.5, past the opposite of its middle, 67.5 to 382.5; with one
+    /// past both ends, from 60 to 300, the copy's. A copy before a face from 0 to 40, from
+    /// -10, takes -10 to 40. A copy that with its face goes all the way round takes none.
     #[test]
-    fn a_walls_turn_holds_its_face_and_the_patch_beside_its_end() {
+    fn a_walls_turn_holds_its_face_and_its_spline_copy() {
         let face = (67.5, 292.5);
-        let near = turned_arc(&[-67.5, -45.0, -22.5]).unwrap();
-        assert_eq!(turn_holding(&[face, near], 67.5), Some((67.5, 337.5)));
-        let past = turned_arc(&[-67.5, 0.0, 22.5]).unwrap();
-        assert_eq!(past, (-67.5, 22.5));
-        assert_eq!(turn_holding(&[face, past], 67.5), Some((67.5, 382.5)));
-        let before = turned_arc(&[-10.0, 0.0]).unwrap();
-        assert_eq!(
-            turn_holding(&[(0.0, 40.0), before], 0.0),
-            Some((-10.0, 40.0))
-        );
+        let on = turned_arc(&[67.5, 180.0, -67.5, -22.5]).unwrap();
+        assert_eq!(on, (67.5, 337.5));
+        assert_eq!(wall_turn(face, on), Some((67.5, 337.5)));
+        assert_eq!(wall_turn(face, (67.5, 382.5)), Some((67.5, 382.5)));
+        assert_eq!(wall_turn(face, (60.0, 300.0)), Some((60.0, 300.0)));
+        assert_eq!(wall_turn((0.0, 40.0), (-10.0, 40.0)), Some((-10.0, 40.0)));
         // angles either side of the half turn are read the short way round
         assert_eq!(turned_arc(&[170.0, -170.0]), Some((170.0, 190.0)));
-        // a second arc on to the face's start leaves no turn free
-        let rest = (20.0, 70.0);
-        assert_eq!(turn_holding(&[face, past, rest], 67.5), None);
+        // the copy alone goes round; then the two together do
+        assert_eq!(wall_turn(face, (60.0, 420.0)), None);
+        assert_eq!(wall_turn((0.0, 300.0), (200.0, 400.0)), None);
     }
 
     /// #31632 beside #33590: a blend whose opened wall leaves no sound body is built once more
