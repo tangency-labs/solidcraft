@@ -26,7 +26,7 @@
 //! whose shapes in the flat overlap.
 
 use cad_geom::det::DetMath;
-use cad_geom::loop_close::{OpenChain, close_chains, orient_open_chain as orient_chain};
+use cad_geom::loop_close::{OpenChain, close_chains, drop_hooking_neighbours, orient_open_chain as orient_chain};
 use cad_geom::vector::square_or_parallel_to_any;
 use solidcraft_geom::prelude::*;
 use std::collections::BTreeSet;
@@ -1264,6 +1264,12 @@ fn cycle_to_segs(
                     p.y += shift;
                 }
             }
+        }
+    }
+    // A corner close to one of its edge's samples would hook the curve through them.
+    for run in &mut runs {
+        if let Run::Points(v) = run {
+            drop_hooking_neighbours(v);
         }
     }
     let runs: Vec<Run> = if closed {

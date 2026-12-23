@@ -8,6 +8,7 @@
 //! |---|---|
 //! | [`close_chains`] | the closed loops of some open chains, and where their ends landed on the boundary |
 //! | [`orient_open_chain`] | a chain turned to have the cut's hole on its left, and a point of the hole beside it |
+//! | [`drop_hooking_neighbours`] | a piece's points, without one so near an end that a spline through them hooks back there |
 //!
 //! The boundary is walked in one direction: an outer loop anticlockwise, a hole clockwise, which
 //! is the way that keeps the material on the left. A chain has the cut's hole on its left, so
@@ -23,6 +24,31 @@ use crate::vec_geom::Vec2Geom as _;
 /// How near a parameter of a segment must come to 0 or 1 to be its end, and how short a piece of
 /// one is no piece: rounding only.
 const FLUSH: f64 = 1e-12;
+
+/// Takes out the point next to either end of `points` where a spline through them would leave
+/// that end backwards. Such a spline takes its way at an end from the first three points, evenly
+/// spaced in its parameter: from `a`, `b`, `c` it leaves along `4 b - 3 a - c`, over 2. That points
+/// back, away from `b`, once `(b - a) . (c - b) >= 3 |b - a|^2`: in line, once the step from
+/// `b` to `c` is at least three times the step from `a` to `b`. The curve then runs past its end
+/// and doubles back. That happens where a corner a piece is cut at falls close to one of the
+/// edge's samples, and the sample says nothing the corner doesn't. At least three points stay.
+pub fn drop_hooking_neighbours(points: &mut Vec<Vec2>) {
+    for _ in 0..2 {
+        if points.len() > 3
+            && let Some(&[a, b, c]) = points.get(..3)
+            && (b - a).dot(c - b) >= 3.0 * (b - a).len2()
+        {
+            *points = points
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| *i != 1)
+                .map(|(_, p)| *p)
+                .collect();
+        }
+        // The other end next, and then the points are the way round they came.
+        points.reverse();
+    }
+}
 
 /// An open chain of segments to close along a region's boundary.
 #[derive(Clone, Debug, PartialEq)]
@@ -737,5 +763,35 @@ mod tests {
             "{}",
             area(l)
         );
+    }
+
+    /// A corner 1 from the first sample, the next 17 on: the sample goes, at either end.
+    /// Evenly spaced points, and a gap under three times the first, stay; three points stay.
+    #[test]
+    fn a_sample_beside_an_end_that_would_hook_the_spline_is_dropped() {
+        let at = |x: f64| Vec2::new(x, 0.0);
+        for (given, kept) in [
+            (
+                vec![0.0, 1.0, 18.0, 35.0, 52.0],
+                vec![0.0, 18.0, 35.0, 52.0],
+            ),
+            (
+                vec![0.0, 17.0, 34.0, 51.0, 52.0],
+                vec![0.0, 17.0, 34.0, 52.0],
+            ),
+            (
+                vec![0.0, 8.0, 28.0, 45.0, 62.0],
+                vec![0.0, 8.0, 28.0, 45.0, 62.0],
+            ),
+            (vec![0.0, 1.0, 18.0], vec![0.0, 1.0, 18.0]),
+        ] {
+            let mut points: Vec<Vec2> = given.iter().map(|&x| at(x)).collect();
+            drop_hooking_neighbours(&mut points);
+            assert_eq!(
+                points,
+                kept.iter().map(|&x| at(x)).collect::<Vec<_>>(),
+                "{given:?}"
+            );
+        }
     }
 }
