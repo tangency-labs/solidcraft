@@ -1488,6 +1488,7 @@ mod tests {
         use super::super::*;
         use crate::curve::ellipse::{Ellipse, EllipseOptions};
         use crate::curve::line::Line;
+        use crate::geom::axis2_placement::Axis2Placement;
         use crate::geom::vector2d::Vec2;
         use crate::math::det;
         use crate::math::Vec3;
@@ -1592,6 +1593,86 @@ mod tests {
             let side = plane(Point3::ZERO, X, Z);
             let (l, ivl) = line(Point3::new(5.0, 0.0, -3.0), Point3::new(5.0, 0.0, 7.0));
             assert!(curve_on_surfaces(&k, &l, ivl, [&cyl, &side], 1e-9).expect("check"));
+        }
+
+        /// The cylinder of radius 5 about the z axis, its frame's axes stored as given.
+        fn cylinder_on_frame(k: &Kernel, x: Vec3, y: Vec3) -> Surface {
+            let mut c =
+                Cone::new_unbounded(k, Point3::ZERO, X, Y, 5.0, 0.0, false, false).expect("cone");
+            c.rev.position = Axis2Placement::from_stored(Point3::ZERO, x, y);
+            Surface::from(c)
+        }
+
+        /// solidcraft#36774: a cylinder whose frame is off orthonormal by the rounding of the
+        /// points it was read from (5 to 1000 ulps) has its circle proved on it as one with an
+        /// exact frame has, and a circle of radius 1e-3 more is still not proved. A limit of 4
+        /// ulps proved nothing on such a cylinder.
+        #[test]
+        fn a_cylinders_circle_is_proved_whatever_the_rounding_of_its_frame() {
+            let k = Kernel::default();
+            for ulps in [0.0, 3.0, 5.0, 16.0, 1000.0] {
+                let cyl = cylinder_on_frame(&k, X, Vec3::new(ulps * f64::EPSILON, 1.0, 0.0));
+                let (c, ivl) = circle(&k, Point3::new(0.0, 0.0, 2.0), 5.0);
+                assert!(
+                    curve_on_surfaces(&k, &c, ivl, [&cyl, &cyl], 1e-9).expect("check"),
+                    "{ulps} ulps"
+                );
+                let (c, ivl) = circle(&k, Point3::new(0.0, 0.0, 2.0), 5.001);
+                assert!(
+                    !curve_on_surfaces(&k, &c, ivl, [&cyl, &cyl], 1e-6).expect("check"),
+                    "{ulps} ulps"
+                );
+            }
+        }
+
+        /// A frame skewed by `s = 1e-4` (`X . Y = s`) makes the surface an ellipse in section:
+        /// `|cos u X + sin u Y|^2 = 1 + s sin 2u`, so at `u = 45` degrees it lies about
+        /// `5 s / 2 = 2.5e-4` off the circle of radius 5. The allowance counts that: the circle
+        /// is not proved within 1e-4, and is within 1e-1. A frame off by more than the
+        /// allowance's derivation holds for (1e-3) proves nothing at any distance.
+        #[test]
+        fn a_skewed_cylinder_frame_is_counted_and_refused_past_the_derivations_limit() {
+            let k = Kernel::default();
+            let (c, ivl) = circle(&k, Point3::new(0.0, 0.0, 2.0), 5.0);
+            let cyl = cylinder_on_frame(&k, X, Vec3::new(1e-4, 1.0, 0.0));
+            assert!(!curve_on_surfaces(&k, &c, ivl, [&cyl, &cyl], 1e-4).expect("check"));
+            assert!(curve_on_surfaces(&k, &c, ivl, [&cyl, &cyl], 1e-1).expect("check"));
+            let cyl = cylinder_on_frame(&k, X, Vec3::new(2e-3, 1.0, 0.0));
+            assert!(!curve_on_surfaces(&k, &c, ivl, [&cyl, &cyl], 1.0).expect("check"));
+        }
+
+        /// A cone of slope `T = 1e6` over heights `[0, 1]`, its frame's `X` and `Y` 1.0001 long:
+        /// every point of it is at least `1.0001 (1e6 + 1) = 1000101` from the axis. A line of
+        /// length 0.2 at height -1, 1 to 1.005 from the axis, is within 0.005 of the cone
+        /// continued there and at least 1000099 from the cone itself, so it is not proved within
+        /// 1000050. An allowance for the clamped height that took `X` and `Y` as unit long
+        /// gave 1000001 and proved it.
+        #[test]
+        fn a_line_below_a_stretched_cone_counts_the_stretch() {
+            let k = Kernel::default();
+            let r0 = 1e6 + 1.0;
+            let mut c = Cone::new_bounded(
+                Point3::ZERO,
+                X,
+                Y,
+                r0,
+                r0 + 1e6,
+                0.0,
+                360.0,
+                1.0,
+                false,
+                false,
+                false,
+            );
+            c.rev.position = Axis2Placement::from_stored(
+                Point3::ZERO,
+                Vec3::new(1.0001, 0.0, 0.0),
+                Vec3::new(0.0, 1.0001, 0.0),
+            );
+            let cone = Surface::from(c);
+            let (l, ivl) = line(Point3::new(1.0, -0.1, -1.0), Point3::new(1.0, 0.1, -1.0));
+            assert!(!curve_on_surfaces(&k, &l, ivl, [&cone, &cone], 1_000_050.0).expect("check"));
+            assert!(curve_on_surfaces(&k, &l, ivl, [&cone, &cone], 1_000_300.0).expect("check"));
         }
 
         /// The circle at height 4 of a cone of semi-angle 30 degrees has radius
