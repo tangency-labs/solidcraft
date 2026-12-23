@@ -326,7 +326,7 @@ fn a_curve_that_needs_no_span_keeps_its_whole_sweep() {
         a: Vec3::new(a[0], a[1], a[2]),
         center: Vec3::new(0.0, 0.0, z),
         axis,
-        angle: 2.0 * 0.6f64.asin(),
+        angle: 2.0 * 0.6f64.det_asin(),
     };
     let ruling = |y: f64, a: f64, b: f64| PathSeg::Line { a: Vec3::new(32.0, y, a), b: Vec3::new(32.0, y, b) };
     let strip =
