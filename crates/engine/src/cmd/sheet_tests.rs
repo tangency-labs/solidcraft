@@ -9164,6 +9164,8 @@ fn chained_outward_bends_keep_tear_corner_relief_on_bend_two() {
         })
         .count();
     assert_eq!(torn_bends, 8, "all 8 bends (4 walls + 4 outward rims) should use Tear relief at their corners");
+    let v = volume(&mut s);
+    assert!((v - 72793.750).abs() < 0.05, "expected tray volume ~72793.750 mm³, got {v:.3}");
 }
 
 /// An equilateral triangle tray, 120 on a side, made as [`tray_with_returns`] makes its tray (2 mm

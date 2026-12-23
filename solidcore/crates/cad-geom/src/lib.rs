@@ -49,6 +49,7 @@ pub mod rigid;
 pub mod ring;
 pub mod rolling_circle;
 pub mod run;
+pub mod sheet_tear;
 pub mod simplify;
 pub mod sketch;
 pub mod surf;

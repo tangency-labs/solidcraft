@@ -905,11 +905,9 @@ fn tear(
         // wall.
         let (edge, back) = if joint.a.panel == wall.0.panel { (&rip.edges.0, cut.0) } else { (&rip.edges.1, -cut.1) };
         let Some((point, way)) = at_end(edge) else { return Err("a rip has no edge".into()) };
-        let Some(way) = way.normalized() else { return Err("a rip's edge has no length".into()) };
-        let Some(q) = crossing(b.tangent(wall), (point + way.perp() * back, way)) else {
+        let Some(wall_at) = cad_geom::sheet_tear::rip_tangent_at(wall.0.origin, wall.0.dir, b.tangent(wall).0, point, way, back) else {
             return Err("a bend runs along the rip".into());
         };
-        let wall_at = (q - wall.0.origin).dot(wall.0.dir);
         // The rip's plane through the corner, toward the bend's own wall, in the bend's frame
         // at its `a` anchor.
         let own = if joint.a.panel == wall.0.panel { m } else { -m };
@@ -928,6 +926,7 @@ fn tear(
 #[allow(clippy::too_many_arguments)]
 fn tear_rip(
     b: &BendEdge,
+    bend: &Bend,
     e: usize,
     joints: &[Joint],
     rips: &[RipEnds],
@@ -935,8 +934,7 @@ fn tear_rip(
     t: f64,
     near: impl Fn(Vec3, Vec3) -> bool,
 ) -> Option<(f64, f64, Relief)> {
-    let d = (b.ends[1] - b.ends[0]).normalized()?;
-    let (v, into) = if e == 0 { (b.ends[0], d) } else { (b.ends[1], -d) };
+    let v = if e == 0 { b.ends[0] } else { b.ends[1] };
     let at_end = |pts: &[Vec2], end: usize| {
         if end == 0 {
             pts.first().zip(pts.get(1)).map(|(p, q)| (*p, *q - *p))
@@ -947,7 +945,7 @@ fn tear_rip(
     let mut hits: [Option<(f64, Vec3)>; 2] = [None, None];
     for (r, ends, planes, ways) in rips {
         let Some(end) = ends.iter().position(|p| near(*p, v)) else { continue };
-        if ways.get(end).is_some_and(|w| w.dot(into).abs() > ALONGSIDE) {
+        if cad_geom::sheet_tear::bend_end_alongside(b.ends[0], b.ends[1], e == 1, ways.get(end).copied(), ALONGSIDE)? {
             continue;
         }
         let Some(m) = planes.get(end).copied().flatten() else { continue };
@@ -964,21 +962,23 @@ fn tear_rip(
                 continue;
             };
             let Some((point, way)) = at_end(edge, end) else { continue };
-            let Some(way) = way.normalized() else { continue };
-            let Some(q) = crossing(b.tangent((an, side)), (point + way.perp() * back, way)) else { continue };
-            let at = (q - an.origin).dot(an.dir);
+            let Some(at) = cad_geom::sheet_tear::rip_tangent_at(an.origin, an.dir, b.tangent((an, side)).0, point, way, back) else {
+                continue;
+            };
             if slot.is_none_or(|(prev, _)| if e == 0 { at > prev } else { at < prev }) {
                 *slot = Some((at, own));
             }
         }
     }
-    let (near_at, far_at, own) = match hits {
-        [Some((n, own)), Some((f, _))] => (n, f, own),
-        [Some((n, own)), None] => (n, n, own),
-        [None, Some((f, own))] => (f, f, own),
-        [None, None] => return None,
-    };
+    let own = hits[0].or(hits[1])?.1;
     let (normal, offset) = anchor_plane(places, b.a, own, v)?;
+    let (sin, cos) = bend.angle.det_sin_cos();
+    let sign = if b.toward { 1.0 } else { -1.0 };
+    let sheet = if b.toward { b.radius + t } else { b.radius };
+    let near_at = hits[0].map(|(n, _)| n).or_else(|| cad_geom::sheet_tear::plane_along_at(normal, offset, 0.0, -b.setback))?;
+    let far_at = hits[1]
+        .map(|(f, _)| f)
+        .or_else(|| cad_geom::sheet_tear::plane_along_at(normal, offset, sign * (sheet - sheet * cos), sheet * sin - b.setback))?;
     Some((near_at, far_at, Relief::Tear { normal, offset }))
 }
 
@@ -3543,7 +3543,8 @@ pub(crate) fn settle(
             };
             let corner_relief = chosen([b.joint, b.joint]).map_or(reliefs.corner, |(r, _)| r);
             if matches!(corner_relief, CornerRelief::Tear)
-                && let Some(torn_end) = tear_rip(b, e, &sheet.joints, &rips, places, t, near)
+                && let Some(Joint { kind: JointKind::Bend(bend), .. }) = sheet.joints.get(b.joint)
+                && let Some(torn_end) = tear_rip(b, bend, e, &sheet.joints, &rips, places, t, near)
             {
                 if let Some(slot) = ends.get_mut(i).and_then(|x| x.get_mut(e)) {
                     *slot = torn_end;
