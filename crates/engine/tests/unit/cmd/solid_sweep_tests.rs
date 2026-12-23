@@ -107,6 +107,43 @@ fn a_solid_sweep_refuses_what_it_cannot_take() {
     }
 }
 
+/// A ball round two arcs whose stretches the kernel does not join: what is refused is said in
+/// words, never as a status alone.
+#[test]
+fn a_path_whose_parts_do_not_join_says_so() {
+    let mut s = crate::session();
+    run(&mut s, "solid.sphere", json!({"center": [2.47, 0, 0], "radius": 2.91, "body_name": "Ball"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Path"}));
+    let mid = [3.4205291127384734, -3.38963377129872];
+    for (id, start, through, end) in [
+        ("c0", [0.0, 0.0], [6.609660232674198, 3.2492350905631575], mid),
+        ("c1", mid, [1.1987404063664249, -4.624936642708447], [-0.9725318377024434, -3.302856810772557]),
+    ] {
+        run(&mut s, "sketch.arc.three_point", json!({"start": start, "through": through, "end": end, "id": id}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    let swept = s.execute("solid.solid_sweep", &json!({"tool": "Ball", "path_sketch": "Path", "path": ["c0", "c1"], "body_name": "Swept"}));
+    // one that builds is as good
+    if let Err(e) = swept {
+        let e = e.to_string();
+        assert!(e.contains("could not be joined"), "{e}");
+    }
+}
+
+/// A tool that no turn takes says so at a whole turn too, not that less than one would do.
+#[test]
+fn a_whole_turn_is_refused_for_what_stops_any_turn() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 6, "width": 1, "height": 1, "body_name": "Bar"}));
+    let mut said = Vec::new();
+    for angle in ["359 deg", "360 deg"] {
+        let turn = json!({"tool": "Bar", "motion": "turn", "axis": [0, 0, 1], "angle": angle, "body_name": "Swept"});
+        said.push(s.execute("solid.solid_sweep", &turn).unwrap_err().to_string());
+    }
+    assert!(said[1].contains("corner on the axis"), "{said:?}");
+    assert_eq!(said[0], said[1]);
+}
+
 /// A ball turned a whole turn about an axis clear of it is a torus: `2π²Rr²`. A hair of rounding
 /// in the angle's degrees does not refuse it.
 #[test]

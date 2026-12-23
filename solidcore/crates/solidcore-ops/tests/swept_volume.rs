@@ -3342,7 +3342,8 @@ fn random_sweep(case: u32) -> (Tool, Vec<Step>, Option<Vec<Curve>>) {
 /// The random sweep `case` checked against the tool's own motion: every point taken lies in the
 /// body where the tool passes through it and outside where it does not ([`passes`]), and the
 /// share of the points spread evenly over a box that the tool passes through, times the box,
-/// is the body's volume within five standard deviations. `Ok(false)` where the sweep is refused.
+/// is the body's volume within five standard deviations. `Ok(false)` where the sweep is refused
+/// with a reason.
 fn follows_the_tool(case: u32) -> Result<bool, String> {
     let (tool, steps, path) = random_sweep(case);
     let name = format!("{case}: {tool:?} {steps:?}");
@@ -3371,8 +3372,11 @@ fn follows_the_tool(case: u32) -> Result<bool, String> {
             },
         )
     };
-    let Ok(swept) = swept else {
-        return Ok(false);
+    let swept = match swept {
+        Ok(swept) => swept,
+        Err(Error::Unsupported(_)) => return Ok(false),
+        // no reason in words: a status alone tells nobody what to change
+        Err(e) => return Err(format!("{name}: {e}")),
     };
     if !swept
         .check(solidcore_ops::CheckLevel::All)

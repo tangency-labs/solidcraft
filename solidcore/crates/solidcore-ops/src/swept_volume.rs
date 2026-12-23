@@ -113,33 +113,40 @@ pub fn swept_volume(body: &Body, motion: &Motion) -> Result<Body> {
     let read = rounds_read(body)?;
     let body = read.as_ref().unwrap_or(body);
     if let Some(why) = whole {
-        return in_parts(body, &checked, why);
+        return in_parts(body, &checked, why, true);
     }
     match swept_at_once(body, &checked) {
         // turns that overlap can also leave the union of the whole not a solid
-        Err(why) if !stops(&why) => in_parts(body, &checked, why),
+        Err(why) if !stops(&why) => in_parts(body, &checked, why, false),
         swept => swept,
     }
 }
 
 /// The swept volume under a motion of more than a half turn, one half turn or less at a time
 /// ([`Motion::half_turns`]), the parts united; `why`, the refusal of the whole, where a part or
-/// their union does not build.
-fn in_parts(body: &Body, motion: &Motion, why: Error) -> Result<Body> {
+/// their union does not build. With `by_the_part` a part that is refused says why itself: a whole
+/// turn is refused as one, and less than one is no way round what stops a half.
+fn in_parts(body: &Body, motion: &Motion, why: Error, by_the_part: bool) -> Result<Body> {
     let Some((part, count)) = motion.half_turns() else {
         return Err(why);
     };
-    let build = || -> Result<Body> {
+    let parts = || -> Result<Vec<Body>> {
         let at = body.copy()?;
         let mut placed = Vec::with_capacity(count);
         for _ in 0..count {
             placed.push(at.copy()?);
             carry(&at, &part)?;
         }
-        let swept = crate::session::map_parallel(placed, |b| swept_at_once(&b, &part))?;
-        whole_union(swept)
+        crate::session::map_parallel(placed, |b| swept_at_once(&b, &part))
     };
-    build().map_err(|e| if stops(&e) { e } else { why })
+    let parts = match parts() {
+        Err(e) if stops(&e) || (by_the_part && matches!(e, Error::Unsupported(_))) => {
+            return Err(e)
+        }
+        Err(_) => return Err(why),
+        Ok(parts) => parts,
+    };
+    whole_union(parts).map_err(|e| if stops(&e) { e } else { why })
 }
 
 /// `body` moved to the motion's end.
@@ -231,16 +238,17 @@ pub fn swept_volume_direct(body: &Body, motion: &Motion) -> Result<Body> {
 }
 
 /// The union of `parts`, refused where it lost one (a point under each face of each part has to be
-/// in it) or does not read back ([`read_back`]).
+/// in it), did not make a solid or does not read back ([`read_back`]).
 ///
 /// # Errors
-/// [`Error::Unsupported`] for such a union; those of [`crate::boolean::union_all`].
+/// [`Error::Unsupported`] ([`NOT_JOINED`]) for such a union; the others of
+/// [`crate::boolean::union_all`].
 fn whole_union(parts: Vec<Body>) -> Result<Body> {
     let mut within = Vec::new();
     for part in &parts {
         within.extend(part.material_points(usize::MAX)?);
     }
-    let whole = crate::boolean::union_all(parts)?;
+    let whole = crate::boolean::union_all(parts).map_err(named)?;
     if holds(&whole, &within)? {
         read_back(whole)
     } else {
@@ -278,8 +286,7 @@ fn swept_by_faces(body: &Body, motion: &Motion, other_ways: bool) -> Result<Body
         (e, _) if stops(&e) => e,
         (Error::Unsupported(why), _) if why.starts_with("swept volume") => Error::Unsupported(why),
         (_, Some(r)) => refused(r),
-        (e, None) if unjoined(&e) => Error::Unsupported(NOT_JOINED),
-        (e, None) => e,
+        (e, None) => named(e),
     })
 }
 
@@ -411,6 +418,16 @@ fn unjoined(e: &Error) -> bool {
         Error::Unsupported(why) => *why == NOT_JOINED,
         Error::NotSolid | Error::NotSolidBecause(_) | Error::Empty => true,
         e => e.is_generic_kernel_failure(),
+    }
+}
+
+/// `e` in words: [`NOT_JOINED`] where the parts did not join ([`unjoined`]), which a boolean may
+/// say with a status alone.
+fn named(e: Error) -> Error {
+    if unjoined(&e) {
+        Error::Unsupported(NOT_JOINED)
+    } else {
+        e
     }
 }
 
@@ -1855,7 +1872,7 @@ pub fn swept_volume_along_curve(body: &Body, path: &[crate::sweep::Curve]) -> Re
         Err(e @ Error::Unsupported(_)) => match along_pieces(body, path) {
             Err(stop) if stops(&stop) => Err(stop),
             // it is a slide the kernel takes, and what may build instead is another length
-            Err(lost) if unjoined(&lost) => Err(lost),
+            Err(lost) if unjoined(&lost) => Err(named(lost)),
             Ok(Some(swept)) => Ok(swept),
             Ok(None) | Err(_) => Err(e),
         },
