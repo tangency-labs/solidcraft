@@ -275,10 +275,11 @@ pub fn settling_contacts<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T) 
 ///   that turned it away from the curve it runs on into there: then with such ends as traced
 ///   ([`NodeEnds`], tangency-labs/solidcraft#36869);
 /// - an edge's offset was changed for being another crossing: then, last, with every edge's offset
-///   as traced, both ways of drawing those ends again, so that nothing which builds as traced is
-///   refused.
+///   as traced, both ways of drawing those ends again. What that answers is the answer, so
+///   nothing which builds as traced is refused, and a refusal says what it says as traced.
 ///
-/// Which answer is returned, and what `stands` is to be, are as for [`settling_contacts`].
+/// Which answer is returned otherwise, and what `stands` is to be, are as for
+/// [`settling_contacts`].
 pub fn settling_offset_crossings<T>(
     mut attempt: impl FnMut() -> T,
     stands: impl Fn(&T) -> bool,
@@ -287,14 +288,9 @@ pub fn settling_offset_crossings<T>(
     if !changed || stands(&first) {
         return first;
     }
-    let (words, code) = (take_failure_detail(), take_failure_code());
-    let (traced, _) = settling_node_ends(OffsetCrossings::AsTraced, &mut attempt, &stands);
-    if stands(&traced) {
-        return traced;
-    }
-    DETAIL.with(|d| d.replace(words));
-    CODE.with(|c| c.set(code));
-    first
+    // (its failure's words and code are not the next answer's)
+    let _ = (take_failure_detail(), take_failure_code());
+    settling_node_ends(OffsetCrossings::AsTraced, &mut attempt, &stands).0
 }
 
 /// The part of [`settling_offset_crossings`] on the ends at nodes, the offsets of edges taken by
