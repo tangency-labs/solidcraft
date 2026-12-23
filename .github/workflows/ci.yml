@@ -70,8 +70,8 @@
 # The release gate (release-gate.yml) calls this workflow (workflow_call) as a Run workflow with
 # cross-compilation on.
 # Every Linux job runs on Blacksmith's Ubuntu 24.04 runners (blacksmith-<N>vcpu-ubuntu-2404), sized
-# per job: 32 vCPU for the tests, 16 for Clippy, the GPU path tests, the archive build (nightly) and the merge queue's, 8 for compiles, doc and reference tests, 4 for the light checks, 2 for Select checks and ci.
-# The Windows shader job runs on Blacksmith's Windows Server 2025 runners (blacksmith-8vcpu-windows-2025);
+# per job: 32 vCPU for the tests, 16 for the GPU path tests, the archive build (nightly) and the merge queue's, 8 for Clippy (about 2 cores busy, but 20 GB of memory), compiles, the kernel's loopback tests, doc and reference tests, 4 for the light checks, 2 for Select checks and ci.
+# The Windows shader job runs on Blacksmith's Windows Server 2025 runners (blacksmith-16vcpu-windows-2025);
 # the Windows app is built there too, and only its startup smoke runs on windows-latest, which has a desktop session that presents frames.
 # Pull requests, forks included, the merge queue, pushes to main and the nightly run all use them:
 # the runners are ephemeral, fork runs get no secrets, and main saves the build caches that every
@@ -135,8 +135,8 @@ env:
   # The build jobs keep their target/ on a Blacksmith sticky disk, one per job:
   # <repository>-target-<job>-<this>. Main writes them (a warm build after every push, see
   # `warm`); every other run mounts a clone of main's latest and never writes back.
-  # scripts/ci/warm_target.py marks the files that differ from the tree the disk was built from,
-  # so Cargo rebuilds only those crates and their dependents. Change this to start every disk afresh.
+  # scripts/ci/warm_target.py gives every file the time its content reached the disk, so Cargo rebuilds
+  # only what was built before that, and its dependents. Change this to start every disk afresh.
   # rust-cache cleans the target directory it knows before it saves, even with cache-targets off, which
   # deleted our crates and the index from the disk after every change of dependencies: each of these
   # jobs points it at target/not-cached, which does not exist.
@@ -185,6 +185,8 @@ jobs:
       # The GPU path tests run (see the rule where it is computed). The job's `if` and the `ci` job's check both read this, so they cannot disagree.
       gpu: ${{ steps.paths.outputs.gpu }}
       full: ${{ steps.paths.outputs.full }}
+      # A kernel crate is tested: Kernel loopback tests.
+      loopback: ${{ steps.paths.outputs.loopback }}
       # Code changed on a pull request that has no approved-for-ci label yet: only Quick compile.
       quick: ${{ steps.paths.outputs.quick }}
       packages: ${{ steps.paths.outputs.packages }}
@@ -741,8 +743,16 @@ jobs:
               *) gpu=true ;;
             esac
           fi
+          # The kernel's loopback tests: when the native checks test a kernel crate.
+          loopback=false
+          if [ "$native" = true ]; then
+            case "$full $packages " in
+              true\ *|*" solidcraft-kernel "*|*" solidcraft-kernel-solidcore "*) loopback=true ;;
+            esac
+          fi
           {
             echo "native=$native"
+            echo "loopback=$loopback"
             echo "gpu=$gpu"
             echo "windows=$windows"
             echo "oracle=$oracle"
@@ -863,10 +873,14 @@ jobs:
           cargo xtask web-offline-test || echo "::warning title=Web app offline test failed (non-blocking, #14591)::cargo xtask web-offline-test failed; see this step's log. Tracked in #14591."
       - name: Affected-package selection self-test
         run: python3 -I scripts/ci/test_affected.py
+      - name: Build disk file times self-test
+        run: python3 -I scripts/ci/test_warm_target.py
       - name: Merge-of-main detection self-test
         run: python3 -I scripts/ci/test_main_merge.py
       - name: Release version PR detection self-test
         run: python3 -I scripts/ci/test_release_pr.py
+      - name: macOS change detection self-test
+        run: python3 -I scripts/ci/test_names_macos.py
       - name: SolidCore publish-list self-test
         run: python3 -I scripts/ci/test_solidcore_publish.py
       # Static acceptance recipes are checked on every non-draft CI run; tests/fixtures
@@ -935,7 +949,7 @@ jobs:
     name: Native Linux Clippy
     needs: changes
     if: github.event_name == 'pull_request' && (needs.changes.outputs.native == 'true' || needs.changes.outputs.warm == 'true')
-    runs-on: ${{ vars.CI_RUNNER || 'blacksmith-16vcpu-ubuntu-2404' }}
+    runs-on: ${{ vars.CI_RUNNER || 'blacksmith-8vcpu-ubuntu-2404' }}
     timeout-minutes: ${{ vars.CI_RUNNER && 90 || 40 }}
     steps: &clippy-steps
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -1000,7 +1014,7 @@ jobs:
     name: Native Linux Clippy (queue and main)
     needs: changes
     if: github.event_name != 'pull_request' && (needs.changes.outputs.native == 'true' || needs.changes.outputs.warm == 'true')
-    runs-on: ${{ vars.CI_RUNNER || 'blacksmith-16vcpu-ubuntu-2404' }}
+    runs-on: ${{ vars.CI_RUNNER || 'blacksmith-8vcpu-ubuntu-2404' }}
     timeout-minutes: ${{ vars.CI_RUNNER && 90 || 40 }}
     steps: *clippy-steps
 
@@ -1114,6 +1128,70 @@ jobs:
         if: always()
         run: if command -v sccache >/dev/null; then sccache --show-stats; else echo "sccache was not set up; built without it"; fi
 
+  # The kernel's tests of a registered kernel's path (`#[cfg(feature = "backend-loopback")]`, the
+  # router's and the adapter's) build only with that feature, so Native Linux tests never runs them.
+  # Only when a kernel crate is tested (Select checks' `loopback`): other pull requests pay nothing.
+  # A job of its own beside Native Linux tests: as a step at its end it added 7 minutes to every merge
+  # batch, most of them a build that keeps about 5 of that job's 32 vCPU busy. `-p` with the feature resolves
+  # other features than the workspace build, so nothing it builds could be shared with that job.
+  loopback-tests:
+    name: Kernel loopback tests
+    needs: [changes, checks, clippy]
+    # `warm`: as Native Linux tests, a push to main builds without running, to write the disk.
+    if: ${{ !cancelled() && needs.changes.result == 'success' && (github.event_name != 'pull_request' || (needs.checks.result == 'success' && contains(fromJSON('["success", "skipped"]'), needs.clippy.result))) && (needs.changes.outputs.loopback == 'true' || needs.changes.outputs.warm == 'true') }}
+    runs-on: ${{ vars.CI_RUNNER || 'blacksmith-8vcpu-ubuntu-2404' }}
+    timeout-minutes: ${{ vars.CI_RUNNER && 120 || 45 }}
+    env:
+      # As in Native Linux tests.
+      RUST_MIN_STACK: "8388608"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/merge-main
+      - name: Size parallel compiles to the job's memory
+        run: scripts/ci/build-jobs.sh
+      - uses: dtolnay/rust-toolchain@1.99.1
+      # target/ from main's last build (see WARM_TARGET); only main commits it.
+      - name: Mount the build directory
+        uses: useblacksmith/stickydisk@3f6be1451e3cad893b778bc93495c80452a5da26 # v1.7.2
+        if: vars.CI_RUNNER == ''
+        continue-on-error: true
+        with:
+          key: ${{ github.repository }}-${{ env.WARM_TARGET }}-loopback
+          path: ${{ github.workspace }}/target
+          commit: ${{ github.ref == 'refs/heads/main' && 'on-change' || 'false' }}
+      - name: Mark what changed since the build directory's tree
+        run: python3 -I scripts/ci/warm_target.py prepare --target target ${{ github.ref == 'refs/heads/main' && '--writer' || '' }}
+      # The registry and git checkouts only: target/ is on the disk above.
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          workspaces: ". -> target/not-cached"
+          key: loopback-tests
+          cache-targets: "false"
+          save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop' }}
+      - uses: taiki-e/install-action@1168f6810a3cb30a3514bf5756a3b7f0422c6df8 # v2.87.28
+        with:
+          tool: cargo-nextest
+      # Its own nextest profile (`ci-features`, the `ci` filter).
+      - name: Run the kernel's loopback tests
+        env:
+          WARM: ${{ needs.changes.outputs.warm }}
+        run: |
+          tests=(-p solidcraft-kernel -p solidcraft-kernel-solidcore --features backend-loopback --lib --cargo-profile ci --locked)
+          if [ "$WARM" = true ]; then
+            cargo nextest run "${tests[@]}" --no-run
+            exit 0
+          fi
+          junit=target/nextest/ci-features/junit.xml
+          rm -f "$junit"
+          status=0
+          cargo nextest run "${tests[@]}" --profile ci-features --no-tests=pass || status=$?
+          if [ "$status" -ne 0 ] && [ "$status" -ne 100 ]; then exit "$status"; fi
+          cargo xtask known-failing --junit "$junit" --nextest-exit "$status"
+      - name: Seal the build directory
+        if: success() && github.ref == 'refs/heads/main'
+        run: python3 -I scripts/ci/warm_target.py seal --target target
+
   tests:
     name: Native Linux tests
     needs: [changes, checks, clippy]
@@ -1216,13 +1294,7 @@ jobs:
           tool: cargo-nextest
       - name: Build the tests for the target/ disk (a push to main the queue already tested)
         if: needs.changes.outputs.warm == 'true'
-        run: |
-          cargo nextest run --workspace --lib --bins --tests --cargo-profile ci --locked --no-run
-          # The loopback step's build too (same flags and target directory as that step below): the
-          # disk's tree index claims everything on the disk was built from this tree, so a build the
-          # warm run skipped kept artefacts from an older tree that a later run took as fresh.
-          CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-target}/loopback" cargo nextest run -p solidcraft-kernel -p solidcraft-kernel-solidcore \
-            --features backend-loopback --lib --cargo-profile ci --locked --no-run
+        run: cargo nextest run --workspace --lib --bins --tests --cargo-profile ci --locked --no-run
       - name: Run tests
         if: needs.changes.outputs.warm != 'true'
         env:
@@ -1297,35 +1369,6 @@ jobs:
             mkdir -p "target/nextest/ci"
             cp "$junit" "target/nextest/ci/junit.xml"
           fi
-          cargo xtask known-failing --junit "$junit" --nextest-exit "$status"
-      # The kernel's tests of a registered kernel's path (`#[cfg(feature = "backend-loopback")]`, the
-      # router's and the adapter's) build only with that feature, so the step above never runs them.
-      # Only when a kernel crate is tested: other pull requests pay nothing. `-p` with the feature
-      # builds these two libraries again, not the workspace. Its own nextest profile (`ci-features`,
-      # the `ci` filter) keeps the step above's junit report, which the timings upload reads.
-      # It builds in its own directory on the target/ disk (target/loopback), which main's warm
-      # build above also builds: `-p` with the feature resolves other features than the workspace
-      # build, so these are other artefacts, and when only the workspace's were rebuilt the disk's
-      # tree index (scripts/ci/warm_target.py) made the older ones look fresh (batch/4598: solidcore-ops
-      # compiled against a solidcore-sweep from before #33205).
-      - name: Run the kernel's loopback tests
-        if: needs.changes.outputs.warm != 'true'
-        env:
-          FULL: ${{ needs.changes.outputs.full }}
-          PACKAGES: ${{ needs.changes.outputs.packages }}
-        run: |
-          if [ "$FULL" != true ]; then
-            case " $PACKAGES " in
-              *" solidcraft-kernel "*|*" solidcraft-kernel-solidcore "*) ;;
-              *) echo "No kernel crate is tested."; exit 0 ;;
-            esac
-          fi
-          junit=target/nextest/ci-features/junit.xml
-          rm -f "$junit"
-          status=0
-          CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-target}/loopback" cargo nextest run -p solidcraft-kernel -p solidcraft-kernel-solidcore \
-            --features backend-loopback --lib --cargo-profile ci --locked --profile ci-features --no-tests=pass || status=$?
-          if [ "$status" -ne 0 ] && [ "$status" -ne 100 ]; then exit "$status"; fi
           cargo xtask known-failing --junit "$junit" --nextest-exit "$status"
       # Every command label needs an English catalog entry (#8542). The label table is the CLI's
       # command registry, so this reads it from the CLI the test build made: the tests build the
@@ -1769,7 +1812,9 @@ jobs:
     name: Windows D3D12 FXC shaders
     needs: [changes, checks, clippy]
     if: ${{ !cancelled() && needs.changes.result == 'success' && (github.event_name != 'pull_request' || (needs.checks.result == 'success' && contains(fromJSON('["success", "skipped"]'), needs.clippy.result))) && (needs.changes.outputs.windows == 'true') }}
-    runs-on: ${{ vars.CI_RUNNER_WINDOWS || 'blacksmith-8vcpu-windows-2025' }}
+    # 16 vCPU: nearly all of this job is a compile from cold, which keeps 8 busy. On 8 it would be the last
+    # job of a merge batch to finish.
+    runs-on: ${{ vars.CI_RUNNER_WINDOWS || 'blacksmith-16vcpu-windows-2025' }}
     timeout-minutes: ${{ vars.CI_RUNNER_WINDOWS && 135 || 45 }}
     env:
       WGPU_BACKEND: dx12
@@ -1809,7 +1854,9 @@ jobs:
     name: Windows app build
     needs: [changes, checks, clippy]
     if: ${{ !cancelled() && needs.changes.result == 'success' && (github.event_name != 'pull_request' || (needs.checks.result == 'success' && contains(fromJSON('["success", "skipped"]'), needs.clippy.result))) && (needs.changes.outputs.windows == 'true') }}
-    runs-on: ${{ vars.CI_RUNNER_WINDOWS || 'blacksmith-8vcpu-windows-2025' }}
+    # 16 vCPU: this job compiles everything from cold and keeps 8 busy from start to end. On 8 it was the
+    # last job of a merge batch to finish.
+    runs-on: ${{ vars.CI_RUNNER_WINDOWS || 'blacksmith-16vcpu-windows-2025' }}
     # Every run of this job compiles from cold (see the rust-cache step), usually in 23-29 minutes,
     # but a slow runner once took 35 minutes for the test step alone and the job hit 45 in a merge
     # batch, which then failed for nothing. Merge batches (batch/* pushes) get 90 minutes; pull
@@ -2001,7 +2048,7 @@ jobs:
     # commit's real run instead: the merge queue reads `ci` from the newest run of a commit, so a
     # run without a passing `ci` would block a pull request that passed (#1850, #3182, #3252).
     name: ci
-    needs: [changes, checks, checks-queue, quick-compile, clippy, clippy-queue, shared-crates, build-tests, tests, gpu-path-tests, doc-tests, oracle, windows-fxc, windows-build, windows-startup, windows-check, dependency-advisories, wasm, solidcore, solidcore-tests, solidcore-standalone, kernel-rig, no-usage-stats, release-pr]
+    needs: [changes, checks, checks-queue, quick-compile, clippy, clippy-queue, shared-crates, build-tests, tests, loopback-tests, gpu-path-tests, doc-tests, oracle, windows-fxc, windows-build, windows-startup, windows-check, dependency-advisories, wasm, solidcore, solidcore-tests, solidcore-standalone, kernel-rig, no-usage-stats, release-pr]
     if: always() && (github.event_name != 'pull_request' || !github.event.pull_request.draft)
     runs-on: ${{ vars.CI_RUNNER || 'blacksmith-2vcpu-ubuntu-2404' }}
     permissions:
@@ -2097,6 +2144,8 @@ jobs:
           BUILD: ${{ needs.build-tests.result }}
           EVENT_NAME: ${{ github.event_name }}
           TESTS: ${{ needs.tests.result }}
+          LOOPBACK_RUN: ${{ needs.changes.outputs.loopback }}
+          LOOPBACK: ${{ needs.loopback-tests.result }}
           GPU_RUN: ${{ needs.changes.outputs.gpu }}
           GPU: ${{ needs.gpu-path-tests.result }}
           DOCS: ${{ needs.doc-tests.result }}
@@ -2142,6 +2191,9 @@ jobs:
             fi
             test "$TESTS" = success
             test "$WINDOWS_CHECK" = success
+          fi
+          if [ "$LOOPBACK_RUN" = true ]; then
+            test "$LOOPBACK" = success
           fi
           if [ "$SHARED_RUN" = true ]; then
             test "$SHARED" = success
@@ -2299,7 +2351,7 @@ jobs:
         include:
           - check: fmt and clippy
             key: lint
-            runner: ${{ vars.CI_RUNNER || 'blacksmith-8vcpu-ubuntu-2404' }}
+            runner: ${{ vars.CI_RUNNER || 'blacksmith-4vcpu-ubuntu-2404' }}
           - check: kernel rig
             key: rig
             runner: ${{ vars.CI_RUNNER || 'blacksmith-16vcpu-ubuntu-2404' }}
