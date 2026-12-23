@@ -419,6 +419,65 @@ fn a_hole_tangent_to_another_loop_projects_and_refreshes() {
     assert!(sk.link(&link).unwrap().lost);
 }
 
+/// A hole tangent to its face's edge where the model has a corner point (#38026): the edge's arc
+/// starts there, or the edge and the hole both end there. The link is current, for a round and a
+/// straight edge, with the hole a rounding error short of the touch or past it.
+#[test]
+fn a_hole_tangent_to_an_edge_at_a_corner_point_projects() {
+    let arc = |c: Vec2, a: Vec2, b: Vec2| LinkGeom::Arc { c, a, b };
+    let circle = |c: Vec2, r: f64, seam: Vec2| {
+        let far = c - (seam - c).normalized().unwrap() * r;
+        [arc(c, seam, far), arc(c, far, seam)]
+    };
+    let mut faces = Vec::new();
+    for turn in [0.0, 0.3, 2.0, 3.5] {
+        let d = Vec2::from_angle(turn);
+        for gap in [-5e-8, -1e-9, 0.0, 1e-9, 5e-8] {
+            let (o, hole) = (Vec2::new(3.0, -7.0), Vec2::new(3.0, -7.0) + d * (9.0 + gap));
+            let corner = o + d * 10.0;
+            // The hole is a whole circle, and the edge's first arc starts a hair past the touch.
+            let past = o + Vec2::from_angle(turn + 1e-10) * 10.0;
+            faces.push([circle(o, 10.0, past).to_vec(), vec![LinkGeom::Circle(hole, 1.0)]].concat());
+            // Both circles end at the corner.
+            faces.push([circle(o, 10.0, corner), circle(hole, 1.0, corner)].concat());
+            // A straight edge, split at the corner, that the hole ends at too.
+            let (side, foot) = (d.perp() * 20.0, corner - d * 30.0);
+            let p = [corner - side, corner, corner + side, foot + side, foot - side];
+            let plate = (0..5).map(|i| LinkGeom::Line(p[i], p[(i + 1) % 5])).collect::<Vec<_>>();
+            faces.push([plate, circle(hole, 1.0, corner).to_vec()].concat());
+        }
+    }
+    for (n, geom) in faces.iter().enumerate() {
+        let mut sk = Sketch::new();
+        let link = sk.add_link(LinkKind::Project, face(), geom).unwrap();
+        assert_eq!(sk.link_curves(&link).len(), geom.len(), "face {n}");
+        assert!(sk.update_link(&link, geom).is_ok(), "face {n}");
+        assert!(!sk.link(&link).unwrap().lost, "face {n}");
+    }
+}
+
+/// Loops that share a corner and also cross, or touch at another place, are still refused
+/// (#38026): only a tangency at the shared corner itself is a plain touch.
+#[test]
+fn loops_that_share_a_corner_and_meet_elsewhere_are_refused() {
+    let arc = |c: Vec2, a: Vec2, b: Vec2| LinkGeom::Arc { c, a, b };
+    let v = Vec2::new;
+    let edge =
+        [arc(Vec2::ZERO, v(10.0, 0.0), v(0.0, 10.0)), arc(Vec2::ZERO, v(0.0, 10.0), v(0.0, -10.0)), arc(Vec2::ZERO, v(0.0, -10.0), v(10.0, 0.0))];
+    // A circle through the corner (10, 0) that crosses the edge there and once more.
+    let crossing = [arc(v(10.0, 1.0), v(10.0, 0.0), v(10.0, 2.0)), arc(v(10.0, 1.0), v(10.0, 2.0), v(10.0, 0.0))];
+    // A hole from the corner to the far side of the edge, touching it at (-10, 0).
+    let touching =
+        [LinkGeom::Line(v(10.0, 0.0), v(-9.0, 1.0)), arc(v(-9.0, 0.0), v(-9.0, 1.0), v(-9.0, -1.0)), LinkGeom::Line(v(-9.0, -1.0), v(10.0, 0.0))];
+    for (name, hole) in [("crossing", &crossing[..]), ("touching elsewhere", &touching[..])] {
+        let geom = [&edge[..], hole].concat();
+        let mut sk = Sketch::new();
+        let link = sk.add_link(LinkKind::Project, face(), &geom).unwrap();
+        assert!(sk.update_link(&link, &geom).is_err(), "{name}");
+        assert!(sk.link(&link).unwrap().lost, "{name}");
+    }
+}
+
 /// A plate with a block and a pad joined on it: the pad's corner meets the block's corner
 /// (#20619). Both footprints are inner loops that share one vertex when `pad_x` is 30, and
 /// overlap the block's edge when it is 29.

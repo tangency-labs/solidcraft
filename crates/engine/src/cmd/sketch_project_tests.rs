@@ -574,6 +574,39 @@ fn a_face_whose_hole_touches_its_outer_edge_projects_with_a_current_link() {
     assert_eq!(st.sketch(sketch).unwrap().profiles.len(), 2, "the plate around the hole, and the hole");
 }
 
+/// A plate with a round hole, and a second hole that touches the first (#38026): the model has a
+/// corner point at the touch. A sketch on the plate's top face shows its border with a current
+/// link, and the link follows the plate when it gets thicker.
+#[test]
+fn a_face_whose_holes_touch_at_a_corner_point_projects_with_a_current_link() {
+    for (turn, shift) in [(0.0_f64, [0.0, 0.0]), (17.0, [123.4, -56.7])] {
+        let (sin, cos) = turn.to_radians().sin_cos();
+        let at = |x: f64, y: f64| [x * cos - y * sin + shift[0], x * sin + y * cos + shift[1]];
+        let top = |z: f64| json!({"plane": {"face": [at(1.0, 1.0)[0], at(1.0, 1.0)[1], z]}});
+        let mut s = Session::default();
+        run(&mut s, "parameters.change", json!({"name": "h", "expression": "4 mm"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        run(&mut s, "sketch.line", json!({"points": [at(0.0, 0.0), at(40.0, 0.0), at(40.0, 30.0), at(0.0, 30.0), at(0.0, 0.0)]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance": "h"}));
+        for (center, radius) in [(at(12.0, 15.0), 8.0), (at(23.0, 15.0), 3.0)] {
+            run(&mut s, "sketch.create", top(4.0));
+            run(&mut s, "sketch.circle.center", json!({"center": center, "radius": radius}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "solid.extrude", json!({"distance": -4, "operation": "cut"}));
+        }
+        let r = run(&mut s, "sketch.create", top(4.0));
+        let sketch = r["sketch"].as_u64().unwrap();
+        let link = r["projected"].as_str().unwrap().to_string();
+        let refs = run(&mut s, "sketch.references", json!({}));
+        assert_eq!(refs["references"][0]["status"], "current", "turned {turn}: {refs}");
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "parameters.change", json!({"name": "h", "expression": "6 mm"}));
+        let sk = evaluated(&s, sketch);
+        assert!(!sk.link(&link).unwrap().lost, "turned {turn}: {:?}", sk.link(&link));
+    }
+}
+
 /// A tab drawn from a corner of a projected face, with its side held on the face's edge,
 /// follows the face when the face changes shape (a second hole) and grows: the projection is
 /// rebuilt, and the tab keeps its corner and its edge instead of losing its lines or being left
