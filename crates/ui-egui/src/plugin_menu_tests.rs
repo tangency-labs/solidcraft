@@ -1995,6 +1995,126 @@ fn export_save_callback_queues_for_the_dialogs_original_session() {
     assert!(h.app.control_held.is_empty(), "a dismissed dialog cannot queue an export");
 }
 
+/// Run pressed before the dialog hook has answered waits for it and sends the values it gives, not
+/// those the form opened with (a plugin's 5 mm depth became 1.5 mm, with no message). A hook that
+/// fails stops the run with a message, and pressed again it uses the values shown. Cancel runs nothing.
+#[test]
+fn run_waits_for_the_dialog_hooks_answer() {
+    for (answer, width) in [(Some(true), Some(24.0)), (Some(false), Some(1.0)), (None, None)] {
+        let mut h = hook_dialog_harness();
+        let dialog = h.app.plugin_menu.dialogs.last_mut().unwrap();
+        let update = computed_hook_reply(dialog);
+        let (send, receive) = std::sync::mpsc::channel();
+        let hook = dialog.hook.as_mut().unwrap();
+        hook.submitted = Some(hook.generation);
+        hook.pending = Some((hook.generation, receive));
+        h.frames(2);
+        h.step(&json!({"click":{"handle":"plugin_dialog:run"}})).unwrap();
+        h.frames(2);
+        let dialog = h.app.plugin_menu.dialog().unwrap();
+        assert!(dialog.run_when_settled && dialog.running.is_none() && dialog.error.is_none());
+        assert!(h.app.control_held.is_empty(), "nothing runs before the hook answers");
+        let Some(answered) = answer else {
+            h.step(&json!({"click":{"handle":"plugin_dialog:cancel"}})).unwrap();
+            assert!(h.app.plugin_menu.dialogs.is_empty() && h.app.control_held.is_empty(), "Cancel gives up the waiting run");
+            continue;
+        };
+        send.send(if answered { Ok(update) } else { Err("the hook failed".into()) }).unwrap();
+        poll_hooks(&mut h.app, &h.ctx);
+        run_settled(&mut h.app);
+        if !answered {
+            let dialog = h.app.plugin_menu.dialog().unwrap();
+            assert_eq!(dialog.error.as_deref(), Some(tr!(h.app, "ui.plugin_hook_no_answer")), "the form says why nothing ran");
+            assert!(!dialog.busy() && h.app.control_held.is_empty(), "the values from before the hook are not used unseen");
+            run(&mut h.app).unwrap();
+        }
+        let request = h.app.control_held.pop_back().expect("the run is sent once the hook has answered");
+        assert_eq!(request.params["params"]["params"]["width"].as_f64(), width, "{}", request.params);
+        let dialog = h.app.plugin_menu.dialog().unwrap();
+        assert!(dialog.running.is_some() && !dialog.run_when_settled);
+        run_settled(&mut h.app);
+        assert!(h.app.control_held.is_empty(), "it runs once");
+    }
+}
+
+/// The values the hook gives are checked in the background before they can run: a waiting Run waits
+/// for that too, instead of taking "checking" for a refusal and never running.
+#[test]
+fn a_waiting_run_outlasts_the_check_of_the_hooks_values() {
+    let mut h = hook_dialog_harness();
+    let guard =
+        solidcraft_engine::schema::plugin::FormGuard { document_id: h.app.session.document_id.clone(), revision: h.app.session.design_revision() };
+    h.app.plugin_menu.dialogs.last_mut().unwrap().form_guard = Some(guard);
+    checked_prefill(&h.app);
+    let (send, receive) = std::sync::mpsc::channel();
+    let (release, wait) = std::sync::mpsc::channel();
+    let dialog = h.app.plugin_menu.dialogs.last_mut().unwrap();
+    let update = computed_hook_reply(dialog);
+    let hook = dialog.hook.as_mut().unwrap();
+    hook.submitted = Some(hook.generation);
+    hook.pending = Some((hook.generation, receive));
+    let id = dialog.id;
+    run_dialog(&mut h.app, id).unwrap();
+    h.app.plugin_menu.dialogs.last_mut().unwrap().validation_gate = Some(Arc::new(std::sync::Mutex::new(wait)));
+    send.send(Ok(update)).unwrap();
+    poll_hooks(&mut h.app, &h.ctx);
+    run_settled(&mut h.app);
+    let dialog = h.app.plugin_menu.dialogs.last_mut().unwrap();
+    assert!(dialog.checking() && dialog.run_when_settled && dialog.error.is_none(), "still waiting: {:?}", dialog.error);
+    assert!(h.app.control_held.is_empty());
+    release.send(()).unwrap();
+    checked_prefill(&h.app);
+    run_settled(&mut h.app);
+    let request = h.app.control_held.pop_back().expect("the run is sent once the values are checked");
+    assert_eq!(request.params["params"]["params"]["width"].as_f64(), Some(24.0), "{}", request.params);
+}
+
+/// Run waits with the picks it was pressed with: picking in the view stops at once, so a later click
+/// cannot change what runs.
+#[test]
+fn a_waiting_run_keeps_the_picks_it_was_pressed_with() {
+    let mut h = box_and_pick_plugin();
+    h.app.plugin_menu.listed[0].entries[0].dialog_hook = true;
+    h.app.plugin_menu.listed[0].entries[0].input_schema["required"] = json!(["edges"]);
+    open_dialog(&mut h);
+    let (_send, receive) = std::sync::mpsc::channel();
+    let hook = h.app.plugin_menu.dialogs.last_mut().unwrap().hook.as_mut().unwrap();
+    hook.submitted = Some(hook.generation);
+    hook.pending = Some((hook.generation, receive));
+    let id = h.app.plugin_menu.dialog().unwrap().id;
+    assert_eq!(picking(&h.app), Some(id));
+    h.step(&json!({"click":{"world":[10,0,10]}})).unwrap();
+    h.frames(2);
+    let picked = picks(&h);
+    assert_eq!(picked[0].len(), 1, "one edge is picked: {picked:?}");
+    run(&mut h.app).unwrap();
+    assert_eq!(picking(&h.app), None, "picking stops when Run is pressed");
+    h.step(&json!({"click":{"world":[20,10,10]}})).unwrap();
+    h.frames(2);
+    let dialog = h.app.plugin_menu.dialog().unwrap();
+    assert!(dialog.run_when_settled && dialog.error.is_none() && h.app.control_held.is_empty());
+    assert_eq!(picks(&h), picked, "a click while it waits is not a pick");
+    let hook = h.app.plugin_menu.dialogs.last_mut().unwrap().hook.as_mut().unwrap();
+    hook.pending = None;
+    hook.submitted = Some(hook.generation);
+    run_settled(&mut h.app);
+    let request = h.app.control_held.pop_back().expect("the run is sent once the hook has answered");
+    assert_eq!(request.params["params"]["params"]["edges"].as_array().map(Vec::len), Some(1), "{}", request.params);
+}
+
+/// A value typed right before Run is one the hook has not seen: Run waits for that answer too.
+#[test]
+fn run_waits_for_the_dialog_hook_to_see_the_last_edit() {
+    let mut h = hook_dialog_harness();
+    let dialog = h.app.plugin_menu.dialogs.last_mut().unwrap();
+    let update = computed_hook_reply(dialog);
+    assert!(apply_hook_reply(dialog, 0, update));
+    assert!(!dialog.hook_unsettled());
+    set_input(dialog.fields.as_mut().unwrap(), "width", Input::Number(42.0));
+    run(&mut h.app).unwrap();
+    assert!(h.app.plugin_menu.dialog().unwrap().run_when_settled && h.app.control_held.is_empty());
+}
+
 #[test]
 fn dialog_hook_drops_stale_generations_and_never_overwrites_user_edits() {
     let mut h = hook_dialog_harness();
@@ -2403,6 +2523,15 @@ fn dialog_hook_pending_rejects_invalid_current_inputs_instead_of_cached_paramete
     set_input(h.app.plugin_menu.dialogs.last_mut().unwrap().fields.as_mut().unwrap(), "width", Input::Number(18.0));
     assert_eq!(h.app.plugin_menu.dialog().unwrap().ready(&h.app).unwrap()["width"], 18.0);
     run_dialog(&mut h.app, id).unwrap();
+    assert_eq!(h.app.control_held.len(), queued, "the hook has not seen width 18 yet");
+    // The hook answers for the values shown, without a change of its own.
+    let hook = h.app.plugin_menu.dialogs.last_mut().unwrap().hook.as_mut().unwrap();
+    hook.pending = None;
+    poll_hooks(&mut h.app, &h.ctx);
+    let hook = h.app.plugin_menu.dialogs.last_mut().unwrap().hook.as_mut().unwrap();
+    hook.pending = None;
+    hook.submitted = Some(hook.generation);
+    run_settled(&mut h.app);
     assert_eq!(h.app.control_held.len(), queued + 1);
     assert_eq!(h.app.control_held.back().unwrap().params["params"]["params"]["width"], 18.0);
     assert!(h.app.plugin_menu.dialog().unwrap().running.is_some());
@@ -2623,7 +2752,7 @@ fn conditional_selection_fields_stop_picking_when_hidden_or_disabled() {
 
 #[test]
 fn annotated_and_reserved_lists_become_selection_fields() {
-    use crate::selection::{BODIES, EDGES, EXTERNAL_POINTS, FACES, PROFILES, SKETCH_LINES};
+    use crate::selection::{BODIES, EDGES, EXTERNAL_POINTS, FACES, PROFILES, SKETCH_LINES, SNAP_POINTS, VERTICES};
     let fields = form(&pick_schema()).expect("drawn");
     let kinds: Vec<(&str, &Kind)> = fields.iter().map(|(f, _)| (f.key.as_str(), &f.kind)).collect();
     assert_eq!(kinds[0], ("edges", &Kind::Selection { accept: EDGES, min: 1, max: None, names: false }));
@@ -2636,6 +2765,26 @@ fn annotated_and_reserved_lists_become_selection_fields() {
         matches!(form(&every).unwrap()[0].0.kind, Kind::Selection { accept, .. } if accept == PROFILES | EDGES | FACES | BODIES | EXTERNAL_POINTS | SKETCH_LINES),
         "each category is its pick kind"
     );
+    let points = json!({"type":"object","properties":{"corners":{"type":"array","minItems":2,
+        "x-solidcraft-selection":{"version":1,"accept":["vertex"]}}}});
+    assert_eq!(
+        form(&points).unwrap()[0].0.kind,
+        Kind::Selection { accept: VERTICES | SNAP_POINTS, min: 2, max: None, names: false },
+        "a vertex field takes vertices and the snap points hovering wakes (a hole's centre)"
+    );
+    // What the field's own picker takes is what the engine's check accepts: a point on no body
+    // (the origin, a sketch line's middle) as a vertex with an empty body, never a component's
+    // origin as a construction point.
+    let field = &form(&points).unwrap()[0].0;
+    let input = selection_input(field, &[]);
+    let loose = crate::viewport::Hit::Vertex { body: String::new(), point: cad_values::Vec3::new(5.0, 0.0, 0.0) };
+    assert_eq!(
+        input.accepts(&loose, None, |_, _| false),
+        Some(Sel::Vertex { body: String::new(), point: cad_values::Vec3::new(5.0, 0.0, 0.0) }),
+        "a point on no body is taken as a vertex"
+    );
+    let origin = crate::viewport::Hit::ConstructionPoint { name: solidcraft_engine::origins::key(&[1], "O"), feature: None };
+    assert_eq!(input.accepts(&origin, None, |_, _| false), None, "a component's origin is no vertex");
     // The lists the manifest reserves are selection fields without the annotation.
     let reserved = |key: &str, items: Value| {
         let mut property = json!({"type":"array"});
@@ -3604,6 +3753,9 @@ fn plugin_dialog_reopen_remembers_dragged_window_position() {
     h.app.plugin_menu.listed = vec![listed("gears", vec![entry("spur", "edit", json!([])), entry("hex", "edit", json!([]))])];
     h.app.plugin_menu.loaded = true;
     open_entry(&mut h.app, 0, 0);
+    // No preview: its answer (a refusal, the test's package has no folder) puts a status row over
+    // the fields on whichever frame it lands, on a loaded machine under the click on Cancel.
+    h.app.plugin_menu.dialogs.last_mut().unwrap().preview = false;
     h.frames(4);
     let dialog = h.app.plugin_menu.dialog().unwrap();
     let (first_serial, first_id) = (dialog.id, dialog_window_id(dialog, true));
@@ -5072,6 +5224,32 @@ mod native {
         h.step(&json!({"click":[at.x,at.y]})).unwrap();
         assert_eq!(h.app.session.doc, after, "Cancel leaves the design equal");
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// #35773: a prefilled form runs on its first Apply when the design is as it was when the form
+    /// opened, after an undo too.
+    #[test]
+    fn prefilled_form_runs_on_the_first_apply_with_and_without_an_undo_before_it() {
+        for undone in [false, true] {
+            let root = package(if undone { "prefill-undone" } else { "prefill-first" });
+            let mut h = crate::scenario::Harness::new();
+            h.app.plugin_menu.listed = list(&h.app, Some(&root));
+            h.app.plugin_menu.loaded = true;
+            h.app.run("solid.box", json!({"length":1,"width":1,"height":1})).unwrap();
+            if undone {
+                h.app.run("edit.undo", json!({})).unwrap();
+            }
+            let undo = h.app.session.undo.len();
+            open_form(&mut h.app, "boxes", "make", &json!({"length":30,"width":10,"height":3})).unwrap();
+            h.frames(3);
+            checked_prefill(&h.app);
+            assert!(!h.app.plugin_menu.dialog().unwrap().changed, "undone {undone}: nothing changed yet");
+            run(&mut h.app).unwrap();
+            settle(&mut h);
+            assert!(h.app.plugin_menu.dialog().is_none(), "undone {undone}: the first Apply runs the entry");
+            assert_eq!(h.app.session.undo.len(), undo + 1, "undone {undone}");
+            let _ = std::fs::remove_dir_all(root);
+        }
     }
 
     #[test]

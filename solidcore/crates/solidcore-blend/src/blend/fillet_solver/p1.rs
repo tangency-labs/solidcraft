@@ -742,6 +742,11 @@ pub struct FilletSolver {
     /// ([`crate::blend::chamfer_section::offsets`]), not the straight section's. A two-distance
     /// round's exact conic between faces that bend in the section is built only from those.
     pub chamfer_on_curves: bool,
+    /// Not upstream (#36730): whether the chamfer keeps its edge's own offset beside a curved face
+    /// where its chain's edges between planes have another. Where that face is flat under the
+    /// chamfer it is then built on the flat's plane, as between two planes: the chain's next
+    /// chamfer meets it at a slight angle, and a shell extends a plane across the gap there.
+    pub chamfer_keeps_own_offset: bool,
     /// Not upstream (T-7073): where the chamfer holds two different setbacks at every station
     /// ([`FilletSolver::station_setbacks`]), rail 1's offset over rail 0's at the station last
     /// solved or read; the solver's radius is rail 0's offset and [`FilletSolver::set_offsets`]
@@ -762,9 +767,17 @@ pub struct FilletSolver {
     /// surface before the trace ([`crate::blend::fillet_tangent_rollover`]); the rails are made
     /// on it.
     pub rolled_faces: [Option<FaceId>; 2],
+    /// Smooth seams, by rail, when a pair of contact stations reversed order.
+    pub(crate) crossed_seams: Option<[EdgeId; 2]>,
     /// The sharp edge each rail rolled onto, where its roll is onto an edge (`rolled_faces`
     /// then names the face beyond it).
     pub rolled_edges: [Option<RolledEdge>; 2],
+    /// Not upstream (solidcore-native): whether the solver's edge is a piece of an edge split
+    /// where its ball's contact crosses a tangent seam ([`crate::blend::contact_crossings`]),
+    /// in the session that builds those pieces (`FilletSession::set_seam_split`). Only there
+    /// do the roll-over and the corners take a piece's end on that seam
+    /// (`session/tangent_rollover.rs`, `fillet_corner::p3`, `fillet_corner::topology::join`).
+    pub seam_split: bool,
     /// Not upstream (solidcore-native, #18411): whether `rolled_faces` is proved after the
     /// trace or was decided in closed form ([`RolloverProof`]).
     pub rollover_proof: RolloverProof,
@@ -906,6 +919,7 @@ impl FilletSolver {
     pub fn new(approx_tol_3d: f64, ang_tol_rad: f64, tangency_tolerance: f64) -> Self {
         Self {
             rolled_edges: [None, None],
+            seam_split: false,
             edgeuses: [None, None],
             executive: None,
             executive_self_intersection_handler: None,
@@ -938,12 +952,14 @@ impl FilletSolver {
             g1_knots: Vec::new(),
             detached: Vec::new(),
             rolled_faces: [None, None],
+            crossed_seams: None,
             rollover_proof: RolloverProof::AfterTrace,
             seam_domain: SeamDomain::Extended,
             rail_end_names: RailEndNames::TrimCurveSide,
             end_plans: [None, None],
             chamfer: None,
             chamfer_on_curves: false,
+            chamfer_keeps_own_offset: false,
             station_ratio: 1.0,
             law_corner_pieces: Vec::new(),
         }
@@ -3954,6 +3970,7 @@ pub fn test_manifold_tangent_rollover(
     e: EdgeId,
     tangency_tol_rad: f64,
 ) -> Result<(bool, bool)> {
+    k.work_counters.add_tangent_rollover_test();
     let test_param = edge::interval(b, e)?.evaluate(0.34);
     test_manifold_tangent_rollover_at(k, b, e, test_param, tangency_tol_rad)
 }

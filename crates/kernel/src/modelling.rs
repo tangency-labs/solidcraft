@@ -20,7 +20,7 @@
 use solidcraft_kernel_api::record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_kernel_api::{
     Axis2, BoolOp, ChamferSide, DraftCorner, EndChamfer, ExtrudeSides, FilletTurn, HeldBody, HeldKernel, Helix, Modelling, OpKind, Primitive,
-    RailFit, RevolveSides, Taper, TrimKeep,
+    RailFit, RevolveSides, Taper, ThickWall, TrimKeep,
 };
 
 use crate::{Body, FaceSetRefusal, FaceSetTool, PathSeg, PointPath, Result, SplitTool, SweepOptions, Which, which};
@@ -545,15 +545,24 @@ pub fn chamfer_end(body: &Body, end: &EndChamfer) -> Result<Body> {
 /// # Errors
 /// The kernel's refusal (walls that cannot be offset that far).
 pub fn shell(b: &Body, open: &[Vec3], thickness: f64) -> Result<Body> {
+    shell_with_walls(b, open, thickness).map(|(made, _)| made)
+}
+
+/// [`shell`], with each place where a feature it left solid leaves the wall thicker than asked
+/// (solidcore's shell says so; another kernel's gives none).
+///
+/// # Errors
+/// Those of [`shell`].
+pub fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Result<(Body, Vec<ThickWall>)> {
     if let Some(made) = held_body_as(b, OpKind::Shell, |k, h| k.shell(h, open, thickness), |made| adopt::shell(b, open, thickness, made)) {
-        return made;
+        return made.map(|made| (made, Vec::new()));
     }
     #[cfg(feature = "backend-occt")]
     if let Some(made) = crate::foreign::asked(|| solidcraft_kernel_solidcore::occt_exchange::shell(b, open, thickness)) {
-        return made;
+        return made.map(|made| (made, Vec::new()));
     }
     match which(OpKind::Shell) {
-        Which::Solidcore => crate::held_kernel::reran(OpKind::Shell.name(), || Solidcore.shell(b, open, thickness)),
+        Which::Solidcore => crate::held_kernel::reran(OpKind::Shell.name(), || Solidcore.shell_with_walls(b, open, thickness)),
     }
 }
 
@@ -1028,6 +1037,39 @@ pub fn swept_volume(b: &Body, motion: &solidcraft_kernel_api::sweep::SolidMotion
     }
 }
 
+/// [`swept_volume`] where the kernel joins it directly, refused where only a slower way round
+/// would: for asking what the motion meets, with [`swept_parts`] where it is refused.
+///
+/// # Errors
+/// The kernel's refusal (a motion it cannot follow, parts that do not join directly).
+pub fn swept_volume_direct(b: &Body, motion: &solidcraft_kernel_api::sweep::SolidMotion) -> Result<Body> {
+    match which(OpKind::Sweep) {
+        Which::Solidcore => crate::held_kernel::reran(OpKind::Sweep.name(), || Solidcore.swept_volume_direct(b, motion)),
+    }
+}
+
+/// Bodies that together are [`swept_volume`], not joined: for asking what the motion meets where
+/// they do not join into one solid.
+///
+/// # Errors
+/// The kernel's refusal (a motion it cannot follow).
+pub fn swept_parts(b: &Body, motion: &solidcraft_kernel_api::sweep::SolidMotion) -> Result<Vec<Body>> {
+    match which(OpKind::Sweep) {
+        Which::Solidcore => Solidcore.swept_parts(b, motion),
+    }
+}
+
+/// Everything `b` passes through as it is carried along `path` without turning (its swept
+/// volume): a ball's canal, a solid of revolution upright along a planar path.
+///
+/// # Errors
+/// The kernel's refusal (a body or a path it cannot sweep, a path that comes back on itself).
+pub fn swept_volume_along(b: &Body, path: &[PathSeg]) -> Result<Body> {
+    match which(OpKind::Sweep) {
+        Which::Solidcore => crate::held_kernel::reran(OpKind::Sweep.name(), || Solidcore.swept_volume_along(b, path)),
+    }
+}
+
 /// A solid through closed planar sections in order.
 ///
 /// # Errors
@@ -1077,6 +1119,33 @@ pub fn loft_regions(sections: &[(Plane, Region2)]) -> Result<Body> {
 /// The kernel's refusal (an apex on the loop's plane).
 pub fn loft_to_point(plane: &Plane, lp: &Loop2, apex: Vec3) -> Result<Body> {
     loft_to_point_with_rails(plane, lp, apex, &[], RailFit::Scale)
+}
+
+/// A loft through two or more closed planar `sections`, in order, closing at `apex` past the
+/// last (#15860): the sections matched as [`loft`] matches them, each wall through its piece of
+/// every section on to the apex; `joins` (empty for none) say which segments go on with the drawn
+/// curve of the one before, as a joined loft's, so each drawn curve is one wall. With guide
+/// `rails` (polylines through every section on to the apex) the walls follow them, `fit` as
+/// [`loft_to_point_with_rails`] takes it.
+///
+/// # Errors
+/// As [`loft`] and [`loft_to_point`]: sections it cannot pair, an apex on the first section's
+/// plane, sections and the apex not apart from one another, and rails that miss a section.
+pub fn loft_sections_to_point(sections: &[(Plane, Loop2)], joins: &[bool], apex: Vec3, rails: &[Vec<Vec3>], fit: RailFit) -> Result<Body> {
+    let op = OpKind::Loft;
+    // Marked whoever makes it: a held kernel's loft is of the family too, so a saved design
+    // records it and a later change of the family's results reaches it (#34991 review).
+    crate::result_versions::mark(op);
+    // the route's kernel is asked first, as for every loft, so a strict route refuses solidcore's
+    // answer and a fallback is counted (#34991 review)
+    if let Some(made) = crate::held_kernel::ask(op.name(), |k| k.loft_sections_to_point(sections, joins, apex, rails, fit)) {
+        return made.and_then(adopt::made_from_nothing);
+    }
+    match which(op) {
+        Which::Solidcore => {
+            crate::held_kernel::reran(op.name(), || solidcraft_kernel_solidcore::loft_sections_to_point(sections, joins, apex, rails, fit))
+        }
+    }
 }
 
 /// [`loft_to_point`] with a tangent tip: the solid closes in a dome instead of a point, its walls
