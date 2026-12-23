@@ -449,17 +449,24 @@ pub fn offset_on_face_to(
                     if taken.contains(range) {
                         break;
                     }
-                    // whether a face still to come reads the whole of a part this short
-                    let elsewhere = |[a, b]: [f64; 2]| {
-                        let holds = |o: &OnFace<'_>| [a, 0.5 * (a + b), b].iter().all(|&t| c.point(t).is_some_and(|p| o.inside_near(p, near)));
-                        ons.iter().zip(&reads).skip(i + 1).any(|(o, _)| holds(o))
-                    };
                     let later: Vec<[f64; 2]> = reads.iter().skip(i + 1).flatten().copied().collect();
+                    // whether the faces still to come read all of a part
+                    let elsewhere = |part: [f64; 2]| -> Result<bool> {
+                        for left in without(&[part], &later) {
+                            if longer(curve, left, accept)? {
+                                return Ok(false);
+                            }
+                        }
+                        Ok(true)
+                    };
                     let squarely = |t: f64| c.point(t).is_some_and(|p| on_part.squarely(p, near, size * SQUARELY));
+                    let anywhere = |[a, b]: [f64; 2]| [a, 0.5 * (a + b), b].into_iter().any(squarely);
                     for run in without(runs, &taken) {
-                        // a part no longer than the reading only touches this face, and so does one
-                        // no longer than `reach` that a face still to come takes whole
-                        if run != *range && (!longer(curve, run, reading)? || (!longer(curve, run, reach)? && elsewhere(run))) {
+                        // a part that the faces still to come take whole only touches this one where
+                        // it is no longer than `reach`, or nowhere squarely on this face (a curve
+                        // that runs up beside the edge). One that no other face has is kept, unless
+                        // it is next to nothing
+                        if run != *range && (!longer(curve, run, accept)? || (elsewhere(run)? && (!longer(curve, run, reach)? || !anywhere(run)))) {
                             continue;
                         }
                         // the reading runs on past the smooth edge, over what is the next face's:
@@ -467,7 +474,7 @@ pub fn offset_on_face_to(
                         // (a curve that ends at the edge at a shallow angle) only touches it
                         let read = run;
                         let run = up_to_crossing(read, *range, &later, &squarely);
-                        if run != read && (run[1] <= run[0] || (!longer(curve, run, reading)? && elsewhere(run))) {
+                        if run != read && (run[1] <= run[0] || (!longer(curve, run, reading)? && elsewhere(run)?)) {
                             continue;
                         }
                         taken.push(run);
@@ -516,7 +523,7 @@ pub fn offset_on_face_to(
         let Runs { left, offsets } = match region.built(&s, distance, tolerance, &mut stayed) {
             Ok(made) => made,
             Err(e) if s.chained && !matches!(e, KernelError::Stopped(_)) => {
-                if longer(&s.curve, s.range, reading)? {
+                if longer(&s.curve, s.range, accept)? {
                     warnings.push(left_out(&e));
                 }
                 continue;
@@ -616,7 +623,7 @@ fn without(runs: &[[f64; 2]], taken: &[[f64; 2]]) -> Vec<[f64; 2]> {
 /// boundary, where its geodesics would all start from the boundary. Only an end inside `range` that
 /// lies in a run of `later` (what the faces still to come read) is moved, and only over that run, so
 /// one of them takes what is given up. An end is left where it is where the face holds it squarely,
-/// or none of the run they share.
+/// or holds neither the far end nor the middle of the run they share so.
 fn up_to_crossing(run: [f64; 2], range: [f64; 2], later: &[[f64; 2]], squarely: &impl Fn(f64) -> bool) -> [f64; 2] {
     let crossing = |mut out: f64, mut inn: f64| {
         for _ in 0..EDGE_STEPS {
@@ -625,16 +632,21 @@ fn up_to_crossing(run: [f64; 2], range: [f64; 2], later: &[[f64; 2]], squarely: 
         }
         inn
     };
+    // a parameter the face holds squarely in what a later run shares with it, from `end` toward `stop`
+    let held = |end: f64, stop: f64| {
+        let far = |r: &[f64; 2]| if stop < end { r[0].max(stop) } else { r[1].min(stop) };
+        later.iter().filter(|r| r[0] <= end && end <= r[1]).map(far).flat_map(|t| [t, 0.5 * (t + end)]).find(|&t| squarely(t))
+    };
     let [mut lo, mut hi] = run;
     if hi != range[1]
         && !squarely(hi)
-        && let Some(on) = later.iter().filter(|r| r[0] < hi && hi <= r[1]).map(|r| r[0].max(lo)).find(|&t| squarely(t))
+        && let Some(on) = held(hi, lo)
     {
         hi = crossing(hi, on);
     }
     if lo != range[0]
         && !squarely(lo)
-        && let Some(on) = later.iter().filter(|r| r[0] <= lo && lo < r[1]).map(|r| r[1].min(hi)).find(|&t| squarely(t))
+        && let Some(on) = held(lo, hi)
     {
         lo = crossing(lo, on);
     }
@@ -988,11 +1000,13 @@ mod region_tests {
         let read = [0.9, 2.1];
         assert!(is(up_to(read, [0.0, 3.0], &[[0.0, 1.1], [1.9, 3.0]]), [1.0, 2.0]));
         assert!(is(up_to(read, [0.0, 3.0], &[[1.9, 3.0]]), [0.9, 2.0]));
+        // a face narrower than its reading, or a curve that dips into it: a later one reads all of it
+        assert!(is(up_to(read, [0.0, 3.0], &[[0.0, 3.0]]), [1.0, 2.0]));
         // no later face, one that does not reach the end, and the curve's own ends: as read
         assert_eq!(up_to(read, [0.0, 3.0], &[]), read);
         assert_eq!(up_to(read, [0.0, 3.0], &[[1.2, 1.8]]), read);
         assert_eq!(up_to(read, read, &[[0.9, 2.1]]), read);
-        // nothing of the part shared is squarely the face's: as read
+        // neither end nor the middle of the part shared is squarely the face's: as read
         assert_eq!(up_to([2.05, 2.1], [0.0, 2.1], &[[0.0, 3.0]]), [2.05, 2.1]);
         // a curve that ends on the boundary: nothing but its end
         let got = up_to([0.9, 1.0], [0.0, 1.0], &[[0.0, 1.0]]);

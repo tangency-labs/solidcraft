@@ -785,22 +785,25 @@ fn a_source_that_touches_a_curved_face_for_the_reading_is_offset_whole() {
 
 /// A short part of a source that no other face has is offset, not taken for a touch. Two coplanar
 /// squares sewn along x = 20, 20 wide each, and the line y = 3 from x = 19.985 to 40, picked on the
-/// second and offset 2 up at the tolerance 0.01: 0.015 of it is on the first, longer than the
-/// reading there (0.01) and shorter than twice that. The offset is y = 5 over all of it, 20.015
-/// long, the second's part first, with nothing cut.
+/// second and offset 2 up at the tolerance 0.01: 0.015 of it is on the first, between one and two
+/// readings of a point as on a face (0.01) long. The offset is y = 5 over all of it, 20.015 long, the
+/// second's part first, with nothing cut. The same of a part shorter than one reading: the line from
+/// x = 10 to 20.008, picked on the first, has 0.008 on the second, and its offset is 10.008 long.
 #[test]
 fn a_short_part_of_a_source_on_a_joined_face_is_offset_too() {
     let a = flat(&[[0.0, 0.0], [20.0, 0.0], [20.0, 20.0], [0.0, 20.0]]);
     let b = flat(&[[20.0, 0.0], [40.0, 0.0], [40.0, 20.0], [20.0, 20.0]]);
     let body = stitch(&[&a, &b], 1e-6).unwrap();
     let (first, second) = (face_at(&body, Vec3::new(10.0, 10.0, 0.0)), face_at(&body, Vec3::new(30.0, 10.0, 0.0)));
-    let source = [(brep::Curve::Line { start: [19.985, 3.0, 0.0], end: [40.0, 3.0, 0.0] }, [0.0, 1.0])];
-    let o = offset_on_face(&body, second, OffsetFrom::Curves(&source), 2.0, Vec3::new(30.0, 10.0, 0.0), 0.01).unwrap();
-    assert_eq!(o.pieces, [OffsetPiece::Picked, OffsetPiece::Face(first)], "{o:?}");
-    assert!(!o.clipped && o.warnings.is_empty(), "{o:?}");
-    let total: f64 = o.curves.iter().map(length).sum();
-    assert!((total - 20.015).abs() < 1e-6, "{total} {o:?}");
-    assert!(o.curves.iter().all(|c| points(c, 4).iter().all(|p| (p.y - 5.0).abs() < 1e-6)), "{o:?}");
+    for (from, to, picked, other, x) in [(19.985, 40.0, second, first, 30.0), (10.0, 20.008, first, second, 10.0)] {
+        let source = [(brep::Curve::Line { start: [from, 3.0, 0.0], end: [to, 3.0, 0.0] }, [0.0, 1.0])];
+        let o = offset_on_face(&body, picked, OffsetFrom::Curves(&source), 2.0, Vec3::new(x, 10.0, 0.0), 0.01).unwrap();
+        assert_eq!(o.pieces, [OffsetPiece::Picked, OffsetPiece::Face(other)], "{o:?}");
+        assert!(!o.clipped && o.warnings.is_empty(), "{o:?}");
+        let total: f64 = o.curves.iter().map(length).sum();
+        assert!((total - (to - from)).abs() < 1e-6, "{total} {o:?}");
+        assert!(o.curves.iter().all(|c| points(c, 4).iter().all(|p| (p.y - 5.0).abs() < 1e-6)), "{o:?}");
+    }
 }
 
 /// A source curve is parted between two curved faces at their shared edge, not where the picked
@@ -841,7 +844,8 @@ fn a_source_over_two_curved_faces_is_parted_at_their_shared_edge() {
 /// and the quarter cylinder R10 tangent to it, and on the plane the line from (18, 0, 3) that meets
 /// the seam x = 20 at 10°, 2 / sin 10° long: read as on the cylinder for one reading over sin 10°,
 /// almost six. Picked on the cylinder and offset 2 toward it, the sheet unrolled gives the parallel
-/// line as long, from x = 18 + 2 cos 10° at z = 3 - 2 sin 10°: one curve, the plane's.
+/// line as long, from x = 18 + 2 cos 10° at z = 3 - 2 sin 10°: one curve, the plane's. The same where
+/// the line stops 1e-5 short of the seam, still read as on the cylinder, and is that much shorter.
 #[test]
 fn a_source_that_ends_at_a_smooth_edge_at_a_shallow_angle_is_offset_from_its_own_face() {
     let quarter = Seg2::Arc { center: Vec2::new(20.0, 10.0), radius: 10.0, start: -PI / 2.0, sweep: PI / 2.0 };
@@ -851,13 +855,15 @@ fn a_source_that_ends_at_a_smooth_edge_at_a_shallow_angle_is_offset_from_its_own
     let toward = round(5.0, 8.0);
     let (picked, plane) = (face_at(&body, toward), face_at(&body, Vec3::new(10.0, 0.0, 10.0)));
     let (sin, cos) = ((PI / 18.0).det_sin(), (PI / 18.0).det_cos());
-    let top = 3.0 + 2.0 * cos / sin;
-    let source = [(brep::Curve::Line { start: [18.0, 0.0, 3.0], end: [20.0, 0.0, top] }, [0.0, 1.0])];
-    let o = offset_on_face(&body, picked, OffsetFrom::Curves(&source), 2.0, toward, TOL).unwrap();
-    assert_eq!((o.curves.len(), &o.pieces[..]), (1, &[OffsetPiece::Face(plane)][..]), "{o:?}");
-    let (low, high) = (Vec3::new(18.0 + 2.0 * cos, 0.0, 3.0 - 2.0 * sin), round(2.0 * cos, top - 2.0 * sin));
-    assert!(same_ends(ends(&o.curves[0]), low, high, 1e-3), "{o:?}");
-    assert!((length(&o.curves[0]) - 2.0 / sin).abs() < 1e-3, "{} {o:?}", length(&o.curves[0]));
+    for x in [20.0, 19.99999] {
+        let (long, top) = ((x - 18.0) / sin, 3.0 + (x - 18.0) * cos / sin);
+        let source = [(brep::Curve::Line { start: [18.0, 0.0, 3.0], end: [x, 0.0, top] }, [0.0, 1.0])];
+        let o = offset_on_face(&body, picked, OffsetFrom::Curves(&source), 2.0, toward, TOL).unwrap();
+        assert_eq!((o.curves.len(), &o.pieces[..]), (1, &[OffsetPiece::Face(plane)][..]), "{x}: {o:?}");
+        let (low, high) = (Vec3::new(18.0 + 2.0 * cos, 0.0, 3.0 - 2.0 * sin), round(x - 20.0 + 2.0 * cos, top - 2.0 * sin));
+        assert!(same_ends(ends(&o.curves[0]), low, high, 1e-3), "{x}: {o:?}");
+        assert!((length(&o.curves[0]) - long).abs() < 1e-3, "{x}: {} {o:?}", length(&o.curves[0]));
+    }
 }
 
 /// Where the whole body cannot be read for the faces that carry on, the offset stays on the face
