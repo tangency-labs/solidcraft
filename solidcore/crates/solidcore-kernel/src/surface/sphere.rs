@@ -622,7 +622,8 @@ impl Sphere {
     /// latitude from its distance to the axis, the poles and the rest of the sphere alike. The
     /// two forms differ by roundings, and where edges of ball parts run on each other a boolean
     /// may build from one and not from the other: the operation that tries the second sets this
-    /// on its own copies of the operands and takes it off the result.
+    /// on its own copies of the operands and takes it off the result. Such a sphere is not grown
+    /// over another face up to its pole either (solidcraft#38337).
     pub const fn set_latitude_from_axis(&mut self, on: bool) {
         self.latitude_from_axis = on;
     }

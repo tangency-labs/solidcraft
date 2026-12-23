@@ -1771,7 +1771,27 @@ impl Surface {
                         update_domain.max().y
                     },
                 );
-                if clamped == update_domain {
+                // A pole the pad reached, within `tol` of the clamped domain, is still on the face:
+                // a sphere's domain ends a rounding short of its poles, and cutting the pad back
+                // by that much does not keep the pole out (solidcraft#38337). Some ball parts join
+                // only with the pole on the merged face and some only without it, so the pole is
+                // kept out on a boolean's second try alone ([`Sphere::set_latitude_from_axis`]).
+                let second_try =
+                    matches!(self.kind(), SurfaceKind::Sphere(s) if s.latitude_from_axis);
+                let keeps_pole = match &fold {
+                    ContinuationFold::Vanishes { uv, .. } if second_try => {
+                        let inside = Point2::new(
+                            uv.x.max(clamped.min().x).min(clamped.max().x),
+                            uv.y.max(clamped.min().y).min(clamped.max().y),
+                        );
+                        let pole = ignored(self.evaluate_step_point(k, *uv))?;
+                        let end = ignored(self.evaluate_step_point(k, inside))?;
+                        pole.zip(end)
+                            .is_some_and(|(pole, end)| pole.distance(end) <= tol)
+                    }
+                    _ => false,
+                };
+                if keeps_pole || clamped == update_domain {
                     return Ok(CoverCoincident {
                         fold: Some(fold),
                         ..failure
