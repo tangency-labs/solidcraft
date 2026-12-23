@@ -3952,25 +3952,33 @@ fn crossed_contacts(
         let domain = surface.natural_uv_domain_with_nurb(k)?;
         let drop =
             surface.drop_point::<NoObject>(k, point, &domain, &DropPointOptions::default())?;
-        if !drop.success || !offset_proved_regular(k, b, face, signed, drop.result_uv)? {
+        if !drop.success {
             return Ok(None);
         }
-        *slot = Some(Rollover {
+        let rollover = Rollover {
             edge: seam,
             face,
             opposite_normals,
             prismatic_beyond: false,
             onto_edge: false,
-        });
+        };
+        *slot = Some((rollover, signed, drop.result_uv));
     }
     let [Some(left), Some(right)] = plan else {
         return Ok(None);
     };
     let along = (section.ends[1] - section.ends[0]).dot(section.d).signum();
-    if left.face != right.face && (stations[0] - stations[1]) * along > b.tolerance() {
-        return Ok(Some([left, right]));
+    let reversed = (stations[0] - stations[1]) * along > b.tolerance();
+    if left.0.face == right.0.face || !reversed {
+        return Ok(None);
     }
-    Ok(None)
+    // Last, since it bounds the whole surface: most links keep the usual order and never need it.
+    for (rollover, signed, at) in [&left, &right] {
+        if !offset_proved_regular(k, b, rollover.face, *signed, *at)? {
+            return Ok(None);
+        }
+    }
+    Ok(Some([left.0, right.0]))
 }
 
 /// Bound the distance to the actual trim, since the unbounded tangent

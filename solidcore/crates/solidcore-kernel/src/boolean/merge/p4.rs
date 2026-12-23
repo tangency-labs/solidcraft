@@ -67,7 +67,7 @@
 //! within the intersection tolerance (`crate::boolean::wall_strips`), takes the class of the
 //! material just inside that wall (`strip_region`), at a common edge before the radial sector
 //! and among the remaining faces before the edge points (docs/booleans.md §6). So does the band
-//! between the two circles a cone and a ball centred on its axis cross in (#29896).
+//! between the two circles two coaxial surfaces of revolution cross in (#29896, #34750).
 //! Own design, not upstream: in step 6 a region that a deleted face joins to another, neither
 //! with merge data (no face of the other body was copied into them, as when a union fills a
 //! void exactly), takes the class a deleted face has on both sides ([`deleted_face_sides`]);
@@ -2407,8 +2407,8 @@ fn witness(
 /// it crosses by a hair past the contact tolerance, its distance from that wall proved within
 /// the tolerance ([`strip_witness`], docs/booleans.md §6), the region of `opposite` it lies in:
 /// the region of the point just inside that wall, classified with the boundary solve. `None`
-/// where `f` is no such strip, or the point finds no region. A band between the two circles a
-/// cone and a ball centred on its axis cross in is read the same way (#29896).
+/// where `f` is no such strip, or the point finds no region. A band between the two circles two
+/// coaxial surfaces of revolution cross in is read the same way (#29896, #34750).
 ///
 /// # Errors
 ///
