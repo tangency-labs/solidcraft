@@ -913,6 +913,34 @@ fn searchable_dropdown_with_painter_visits_only_visible_and_overscan_rows_and_fa
 }
 
 #[test]
+fn plain_searchable_dropdown_widens_popup_for_long_option_labels() {
+    let ctx = crate::test_support::context();
+    let mut filter = String::new();
+    let options = [
+        SearchOption { value: "short", label: "Short", handle: Some("plain:short") },
+        SearchOption { value: "long", label: "A much wider command label than the narrow combo control", handle: Some("plain:long") },
+    ];
+    let mut draw = |ui: &mut Ui| {
+        ui.set_width(180.0);
+        row(ui, "Action", |ui| {
+            searchable_dropdown(ui, "plain_wide_options", "Short", &mut filter, &options, None, None);
+        });
+    };
+    frame(&ctx, vec![], &mut draw);
+    let combo = registry::handle_at("dialog:Action").unwrap();
+    frame(&ctx, pointer(combo, true), &mut draw);
+    frame(&ctx, pointer(combo, false), &mut draw);
+    frame(&ctx, vec![], &mut draw);
+    let item = registry::handle_at("plain:short").unwrap();
+    assert!(
+        (item.x - combo.x).abs() > 1.0,
+        "plain searchable_dropdown should expand to fit wider option labels instead of pinning rows to the combo centre (item x={}, combo x={})",
+        item.x,
+        combo.x
+    );
+}
+
+#[test]
 fn search_picker_filters_focuses_picks_and_takes_custom_values() {
     let ctx = crate::test_support::context();
     let picked = std::cell::RefCell::new(Vec::new());

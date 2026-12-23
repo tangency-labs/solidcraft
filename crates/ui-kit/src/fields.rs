@@ -849,7 +849,7 @@ fn searchable_dropdown_with(
     options: &[SearchOption<'_>],
     menu: SearchMenu<'_>,
 ) -> Option<String> {
-    let SearchMenu { custom, pending, icon, fit_contents, keyboard_selection, mut painter } = menu;
+    let SearchMenu { custom, pending, icon, fit_contents, keyboard_selection, painter } = menu;
     super::settings_search::note_current(ui, current);
     let mut chosen = None;
     let row = label(ui).to_owned();
@@ -893,11 +893,9 @@ fn searchable_dropdown_with(
     }
     let popup = super::container::show_combo(ui, ui.make_persistent_id(egui::IdSalt::new(id)), combo, |ui| {
         let t = Tokens::get();
-        let most = (ui.ctx().content_rect().width() - t.space_24 * 2.0).max(0.0);
         let popup_min_width = if painter.is_some() {
+            let most = (ui.ctx().content_rect().width() - t.space_24 * 2.0).max(0.0);
             dimension(t.form_card_width.min(most))
-        } else if icon.is_some() {
-            dimension((t.space_24 * 8.0).min(most))
         } else {
             0.0
         };
@@ -984,20 +982,20 @@ fn searchable_dropdown_with(
             // Keep the chosen value when newly discovered options change the row order.
             ui.data_mut(|data| data.insert_temp(cursor_id, option.value.to_owned()));
         }
-        let item_h = t.space_24;
-        let spacing = ui.spacing().item_spacing.y;
-        let stride = item_h + spacing;
-        let trailing_pending = !fit_contents && pending.is_some();
-        let total_rows = visible.len() + usize::from(trailing_pending);
-        let total_height = if total_rows == 0 { 0.0 } else { (total_rows as f32 * stride - spacing).max(0.0) };
-        let min_list_width = popup_min_width;
-        egui::ScrollArea::vertical()
+        let scroll_area = egui::ScrollArea::vertical()
             .id_salt(format!("{id}_list"))
             .max_height(t.space_24 * 10.0)
             .min_scrolled_height(if fit_contents { 0.0 } else { t.space_24 * 10.0 })
-            .auto_shrink([false, fit_contents])
-            .show_viewport(ui, |ui, viewport| {
-                let list_width = dimension(ui.available_width().max(min_list_width));
+            .auto_shrink([false, fit_contents]);
+        if let Some(row_painter) = painter {
+            let item_h = t.space_24;
+            let spacing = ui.spacing().item_spacing.y;
+            let stride = item_h + spacing;
+            let trailing_pending = !fit_contents && pending.is_some();
+            let total_rows = visible.len() + usize::from(trailing_pending);
+            let total_height = if total_rows == 0 { 0.0 } else { (total_rows as f32 * stride - spacing).max(0.0) };
+            scroll_area.show_viewport(ui, |ui, viewport| {
+                let list_width = dimension(ui.available_width().max(popup_min_width));
                 ui.set_min_size(vec2(list_width, total_height));
                 let origin = ui.max_rect().min;
                 if (up || down)
@@ -1013,9 +1011,7 @@ fn searchable_dropdown_with(
                 let visible_start = first.min(visible_end);
                 let text_pad = ui.spacing().button_padding.x;
                 let text_width = (list_width - 2.0 * text_pad).max(0.0);
-                if let Some(row_painter) = painter.as_deref_mut() {
-                    row_painter.begin(ui, vec2(text_width, item_h));
-                }
+                row_painter.begin(ui, vec2(text_width, item_h));
                 let button_font = egui::TextStyle::Button.resolve(ui.style());
                 for index in visible_start..visible_end {
                     let Some(option) = visible.get(index) else { continue };
@@ -1033,9 +1029,7 @@ fn searchable_dropdown_with(
                         egui::pos2(row_rect.left() + text_pad, row_rect.top()),
                         egui::pos2((row_rect.right() - text_pad).max(row_rect.left() + text_pad), row_rect.bottom()),
                     );
-                    let paint_result =
-                        painter.as_deref_mut().map_or(SearchRowPaint::Fallback, |row_painter| row_painter.paint_row(ui, text_rect, option, ink));
-                    let truncated = match paint_result {
+                    let truncated = match row_painter.paint_row(ui, text_rect, option, ink) {
                         SearchRowPaint::Painted => false,
                         SearchRowPaint::PaintedTruncated => true,
                         SearchRowPaint::Fallback => super::text::paint_text_char_elided(ui, text_rect, option.label, button_font.clone(), ink),
@@ -1052,17 +1046,15 @@ fn searchable_dropdown_with(
                         ui.close();
                     }
                 }
-                if let Some(row_painter) = painter {
-                    const OVERSCAN: usize = 4;
-                    let pre_start = visible_start.saturating_sub(OVERSCAN);
-                    let post_end = (visible_end + OVERSCAN).min(visible.len());
-                    for index in (pre_start..visible_start).chain(visible_end..post_end) {
-                        if let Some(option) = visible.get(index) {
-                            row_painter.prefetch(option);
-                        }
+                const OVERSCAN: usize = 4;
+                let pre_start = visible_start.saturating_sub(OVERSCAN);
+                let post_end = (visible_end + OVERSCAN).min(visible.len());
+                for index in (pre_start..visible_start).chain(visible_end..post_end) {
+                    if let Some(option) = visible.get(index) {
+                        row_painter.prefetch(option);
                     }
-                    row_painter.end(ui.ctx());
                 }
+                row_painter.end(ui.ctx());
                 if trailing_pending
                     && let Some(pending) = pending
                     && (first..last).contains(&visible.len())
@@ -1072,6 +1064,26 @@ fn searchable_dropdown_with(
                     paint_text(ui, pending_rect, pending, egui::TextStyle::Body.resolve(ui.style()), t.form_dim, false);
                 }
             });
+        } else {
+            scroll_area.show(ui, |ui| {
+                for (index, option) in visible.iter().enumerate() {
+                    let response = ui.selectable_label(cursor.map_or(current == option.label, |cursor| cursor == index), option.label);
+                    if (up || down) && cursor == Some(index) {
+                        response.scroll_to_me(Some(egui::Align::Center));
+                    }
+                    if let Some(handle) = option.handle {
+                        solidcraft_ui_registry::publish_handle(handle, response.rect.center());
+                    }
+                    if response.clicked() {
+                        chosen = Some(option.value.to_owned());
+                        ui.close();
+                    }
+                }
+                if !fit_contents && let Some(pending) = pending {
+                    ui.label(pending);
+                }
+            });
+        }
         if fit_contents && let Some(pending) = pending {
             ui.label(pending);
         }
