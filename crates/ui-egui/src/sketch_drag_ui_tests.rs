@@ -684,6 +684,57 @@ fn a_point_released_over_a_panel_does_not_snap_to_hidden_geometry() {
     assert_eq!(constraints(&h), before, "no snap to the hidden line: (points, constraints)");
 }
 
+/// A point and a spline's end that are both fixed can't be aligned by the spline's preview handle:
+/// the refused click leaves no handle line and no undo step, also once the undo history is full and
+/// no longer grows (#37132).
+#[test]
+fn a_refused_alignment_with_a_preview_handle_leaves_nothing_with_any_history() {
+    for full in [false, true] {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        run(&mut h, "sketch.create", json!({"plane": "XY"}));
+        run(&mut h, "sketch.spline.fit_point", json!({"points": [[-40, 0], [-15, 8], [15, -4], [40, 6]]}));
+        run(&mut h, "sketch.line", json!({"points": [[-20, 25], [0, 32]], "infer": false}));
+        run(&mut h, "sketch.constraint.fix", json!({"entities": ["s1", "l1"]}));
+        run(&mut h, "sketch.options", json!({"snap": false, "show_dimensions": false, "show_constraints": false}));
+        let mut len = 0;
+        for i in 0..if full { 1000 } else { 0 } {
+            run(&mut h, "parameters.add", json!({"name": format!("fill{i}"), "expression": "1 mm"}));
+            if h.app.session.undo.len() == len {
+                break;
+            }
+            len = h.app.session.undo.len();
+        }
+        h.call("ui.view", json!({"view": "top"}));
+        h.call("ui.view", json!({"view": "fit"}));
+        let sid = h.app.session.active_sketch.unwrap();
+        let guide = {
+            let st = h.app.session.world_state().unwrap();
+            let sk = &st.sketch(sid).unwrap().sketch;
+            solidcraft_engine::view::spline_tangent_guides(sk, sk.curve_index("s1").unwrap()).remove(0)
+        };
+        h.app.session.selection = vec![Sel::SketchCurve { id: "s1".into(), sketch: None }];
+        h.settle();
+        let undo_before = h.app.session.undo.len();
+        let last = h.app.session.undo.last().unwrap().doc.clone();
+        h.app.start("sketch.constraint.horizontal_vertical");
+        h.settle();
+        let on_handle = guide.fit + (guide.mirror - guide.fit) * 0.6;
+        for at in [Vec2::new(-20.0, 25.0), on_handle] {
+            let at = screen(&mut h, at.x, at.y);
+            press_and_move(&mut h, &[at]);
+            release(&mut h, at);
+        }
+        assert_eq!(h.app.tool.as_ref().unwrap().point_picks.len(), 1, "full {full}: the point is picked, the alignment refused");
+        assert!(h.app.status.as_ref().is_some_and(|s| s.2), "full {full}");
+        let sk = h.app.session.doc.sketch(sid).unwrap();
+        assert!(sk.curves.iter().all(|c| c.spline_handle_of.is_none()), "full {full}: no handle line stays");
+        let undo = &h.app.session.undo;
+        assert!(std::sync::Arc::ptr_eq(&undo.last().unwrap().doc, &last), "full {full}: the last step is the one from before the click");
+        assert!(undo.len() == undo_before || full, "{undo_before} steps, then {}", undo.len());
+    }
+}
+
 /// #25717: Horizontal/Vertical accepts a fit-point spline's tangent handle whether picked after
 /// activating the tool (on stored or preview-only handles) or pre-selected alone or with Shift.
 #[test]
