@@ -664,7 +664,8 @@ fn cope(member: Traced, c: &Cope, offset_by: Option<f64>, out: Vec3, keep: Vec3,
 /// unless every face the piece holding `keep` is cut by gets exactly the gap that way.
 fn split_moved_back(member: &Body, target: &Body, out: Vec3, keep: Vec3, gap: f64) -> Option<Vec<Body>> {
     let planes = (0..target.face_count()).map(|f| target.planar_face(f)).collect::<Option<Vec<_>>>()?;
-    let mut cosines: Vec<f64> = planes.iter().map(|p| p.normal().dot(out).abs()).filter(|c| *c > 0.1).collect();
+    let cosine = |n: Vec3| kernel::direction_cosine(n.into(), out.into()).map_or(0.0, f64::abs);
+    let mut cosines: Vec<f64> = planes.iter().map(|p| cosine(p.normal())).filter(|c| *c > 0.1).collect();
     cosines.sort_by(|a, b| b.total_cmp(a));
     cosines.dedup_by(|a, b| (*a - *b).abs() < 1e-9);
     cosines.into_iter().find_map(|cos| {
@@ -676,8 +677,10 @@ fn split_moved_back(member: &Body, target: &Body, out: Vec3, keep: Vec3, gap: f6
         for face in (0..kept.face_count()).filter_map(|f| kept.planar_face(f)) {
             for p in &planes {
                 let n = p.normal();
-                if face.normal().cross(n).length() < 1e-6 && (face.origin - p.origin - back).dot(n).abs() < 1e-4 {
-                    if (gap / cos * n.dot(out).abs() - gap).abs() > 1e-4 {
+                if cad_geom::affine::directions_parallel(face.normal().into(), n.into(), 1e-6)
+                    && kernel::affine::distance_along((p.origin + back).into(), n.into(), face.origin.into()).abs() < 1e-4
+                {
+                    if (gap / cos * cosine(n) - gap).abs() > 1e-4 {
                         return None;
                     }
                     cut = true;

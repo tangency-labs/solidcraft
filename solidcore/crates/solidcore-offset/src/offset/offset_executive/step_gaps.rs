@@ -3857,6 +3857,11 @@ impl OffsetExecutive {
         let tol = 10.0 * max2(original.tolerance(), approx_tol);
         let mut corners: BTreeMap<VertexId, CornerSplit> = BTreeMap::new();
         for v0 in bp1::vertices(original, None)? {
+            // a corner no face moves at stays one point, and testing it extends its faces, which
+            // a corner patch may not allow (solidcraft#34784)
+            if self.keeps_vertex(original, v0)? {
+                continue;
+            }
             if let Some(split) = corner_split(original, b, v0, &sheet_of, tol)? {
                 corners.insert(v0, split);
             } else if let Some(split) =
