@@ -51,6 +51,6 @@
     "tangency-labs/solidcraft#37154"
   ],
   "ungraded": [],
-  "what": "a web trimmed at an arched sheet and thickened both ways, joined to the sheet thickened away from it. The web crosses the crest at a slant, so its foot meets the arch along two curves that nearly cross there, at under 2.3 degrees: the fitted foot stands 4e-6 mm under the arch at the crest, twice the gap a contact may have, and the curves pass 0.06 mm apart. The trace of one curve was snapped to the start of the other, 2 mm away, and another ran straight through the near miss onto the wrong curve; the join was refused with 'the merge put a face in the wrong sector there'.",
+  "what": "a web trimmed at an arched sheet and thickened both ways, joined to the sheet thickened away from it. The web crosses the crest at a slant, so its foot meets the arch along two curves that nearly cross there, at under 2.3 degrees: the fitted foot stands 4e-6 mm under the arch at the crest, seven times the gap a contact may have, and the curves pass 0.06 mm apart. The trace of one curve was snapped to the start of the other, 2 mm away, and another ran straight through the near miss onto the wrong curve; the join was refused with 'the merge put a face in the wrong sector there'.",
   "why_not": []
 }
