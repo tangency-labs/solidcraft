@@ -108,7 +108,7 @@ fn a_barrel_s_end_moved_out_stays_on_the_barrel() {
         let c = rho - middle;
         let up_to = |z: f64| {
             let w = (rho * rho - z * z).sqrt();
-            PI * ((rho * rho + c * c) * z - z.powi(3) / 3.0 - c * (z * w + rho * rho * (z / rho).det_asin()))
+            PI * ((rho * rho + c * c) * z - z * z * z / 3.0 - c * (z * w + rho * rho * (z / rho).det_asin()))
         };
         let barrel = || turned([[end, -half], [middle, 0.0], [end, half]], &[[end, half], [0.0, half], [0.0, -half], [end, -half]]);
         let tip = (rho * rho - c * c).sqrt();
@@ -159,7 +159,7 @@ fn a_ring_s_flat_with_a_filleted_pin_stays_on_the_ring() {
         run(&mut s, "solid.fillet", json!({"edges": [[-9.2, 0, 1.6]], "radius": r}));
         run(&mut s, "solid.transform_face", json!({"face": [0, 10, 1.6], "translate": [0, 0, -d]}));
         let z = 1.6 - d;
-        let want = ring(z) - PI * (0.8 + r).powi(2) * d + PI * 0.64 * 4.2 + fillet;
+        let want = ring(z) - PI * (0.8 + r) * (0.8 + r) * d + PI * 0.64 * 4.2 + fillet;
         assert!(s.model.results.iter().all(|r| r.error.is_none()), "{d}: {:?}", s.model.results);
         assert!(rel(volume(&mut s), want) < 1e-8, "{d}: {} against {want}", volume(&mut s));
     }
