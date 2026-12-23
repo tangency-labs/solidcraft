@@ -35,7 +35,7 @@ fn joined(s: &mut Session, when: &str) {
 }
 
 /// Joins that SolidCraft 0.70.0 refused, in both orders, by how far the walls run into each
-/// other. Crossings under 5 degrees are as before, so no join of one is here.
+/// other.
 #[test]
 fn two_rods_crossing_a_hair_into_each_other_join() {
     for gap in [1.5e-5, 2e-5] {
@@ -76,7 +76,8 @@ fn a_rod_cut_by_one_crossing_it_at_under_a_degree_still_builds() {
 }
 
 /// A cut 0.70.0 builds: two rods of radius 1 crossing at 70 degrees, 0.00001 mm into each other,
-/// which is the contact tolerance itself. They share less than 1e-9 mm^3, so the volume stays
+/// which is the contact tolerance itself, where the walls only touch. They share less than
+/// 1e-9 mm^3, so the volume stays
 /// `pi h`, 53.405412.
 #[test]
 fn a_rod_cut_by_one_that_overlaps_it_by_the_tolerance_itself_still_builds() {
@@ -94,6 +95,36 @@ fn a_rod_cut_by_one_that_overlaps_it_by_the_tolerance_itself_still_builds() {
     assert_eq!(m["body_count"], 1, "{m}");
     let got = m["bodies"][0]["volume_mm3"].as_f64().unwrap();
     assert!(m["bodies"][0]["closed"] == true && (got - PI * h).abs() < 1e-6, "{got} against {}: {m}", PI * h);
+}
+
+/// A cut 0.70.0 builds, which reading the crossing walls by a point inside refuses: rods of radius 2 and 5
+/// crossing at 8 degrees, 0.0000105 mm into each other. With `R` = 5, `r` = 2, that depth `δ` and
+/// `sin φ` 0.139, the bound above gives a shared part of about 1e-8 mm^3, so the cut leaves the
+/// whole of rod B, `pi 25 h`, 4135.9685, one solid of 3 faces.
+#[test]
+fn a_rod_cut_by_one_crossing_it_at_8_degrees_still_leaves_all_of_it() {
+    let h = 52.66078684890266;
+    let mut s = Session::default();
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"base": [63.89431519379662, 185.15219847411151, 236.39177460572745],
+            "axis": [0.0843763714291013, -0.9945320471083959, -0.061535641857720695], "radius": 2, "height": 91.40734300546141,
+            "operation": "new_body", "body_name": "A"}),
+    );
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"base": [70.9539838679288, 189.22506242341407, 241.38800153300636],
+            "axis": [-0.04659519313021501, -0.9988204283079601, -0.013661624056501745], "radius": 5, "height": h,
+            "operation": "new_body", "body_name": "B"}),
+    );
+    run(&mut s, "solid.combine", json!({"target": "B", "tools": ["A"], "operation": "cut"}));
+    let m = run(&mut s, "inspect.measure", json!({}));
+    assert_eq!(m["body_count"], 1, "{m}");
+    let got = m["bodies"][0]["volume_mm3"].as_f64().unwrap();
+    let want = PI * 25.0 * h;
+    assert!(m["bodies"][0]["closed"] == true && m["bodies"][0]["faces"] == 3 && rel(got, want) < 1e-8, "{got} against {want}: {m}");
 }
 
 /// SolidCraft 0.69.0 saved `crossed-rods-join-refused-0.69.0.sc`: the rods of radius 5 and 2

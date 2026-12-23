@@ -67,6 +67,7 @@ fn two_overlapping_boxes() {
 /// tangent planes at the common perpendicular bound, gap wide, and 2 √(2 r gap) at most along
 /// each axis, so it is at most 8 r gap²: under 4e-5 of 5.5e13 at the largest scale, below the
 /// volume's own tolerance. The result is one solid of eight faces: the block's six and the two walls.
+/// Both attempts must give it: as read at first, and with the walls' patches read by a point inside.
 #[test]
 fn shallow_band_two_crossing_holes_a_hair_into_each_other_open_into_one() {
     all_fixes();
@@ -101,17 +102,15 @@ fn shallow_band_two_crossing_holes_a_hair_into_each_other_open_into_one() {
                 .unwrap()
                 .unwrap();
                 let want = (60.0 * 40.0 * 25.0 - PI * 25.0 * 65.0) * scale * scale * scale;
-                shallow_band_judge(
-                    &format!("scale {scale}, x {x}, gap {gap}, side {side}"),
-                    boolean(
-                        round_tripped(&one),
-                        round_tripped(&second),
-                        BooleanOp::Subtract,
-                    ),
-                    (1, 8),
-                    want,
-                    &mut wrong,
-                );
+                for made in shallow_band_attempts(&one, &second, BooleanOp::Subtract) {
+                    shallow_band_judge(
+                        &format!("scale {scale}, x {x}, gap {gap}, side {side}"),
+                        made,
+                        (1, 8),
+                        want,
+                        &mut wrong,
+                    );
+                }
             }
         }
     }
@@ -124,7 +123,8 @@ fn shallow_band_two_crossing_holes_a_hair_into_each_other_open_into_one() {
 /// than a hundred intersection tolerances in: that point is in the bore, and the union would keep
 /// the patch. Both patches go. The volume is π 5² 25 + π (5² − 4.999²) 40 less what the two
 /// share, inside a box 2e-5 by 2 √(2 · 5 · 2e-5) each way: under 1.7e-8 of 1964.75, below the
-/// volume's own tolerance. One solid of seven faces: the rod's three and the tube's four.
+/// volume's own tolerance. One solid of seven faces: the rod's three and the tube's four, both
+/// as read at first and with the rod's patch read by a point inside the tube's wall.
 #[test]
 fn shallow_band_a_rod_a_hair_into_a_thin_tube_joins_it() {
     all_fixes();
@@ -150,16 +150,34 @@ fn shallow_band_a_rod_a_hair_into_a_thin_tube_joins_it() {
         ])
         .unwrap();
         for (what, a, b) in [("tube to rod", &post, &tube), ("rod to tube", &tube, &post)] {
-            shallow_band_judge(
-                &format!("{what}, side {side}"),
-                boolean(round_tripped(a), round_tripped(b), BooleanOp::Union),
-                (1, 7),
-                want,
-                &mut wrong,
+            let attempts = shallow_band_attempts(a, b, BooleanOp::Union);
+            assert!(
+                attempts.len() > 1,
+                "{what}: the walls' patches were not read"
             );
+            for made in attempts {
+                shallow_band_judge(
+                    &format!("{what}, side {side}"),
+                    made,
+                    (1, 7),
+                    want,
+                    &mut wrong,
+                );
+            }
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// `a` op `b` once for each way [`session::settling_contacts`] can read it, no answer taken to
+/// stand: the first as any boolean reads it, the last with crossing walls' patches read too.
+fn shallow_band_attempts(a: &Body, b: &Body, op: BooleanOp) -> Vec<Result<Option<Body>, Error>> {
+    let mut made = Vec::new();
+    session::settling_contacts(
+        || made.push(boolean(round_tripped(a), round_tripped(b), op)),
+        |()| false,
+    );
+    made
 }
 
 /// Adds what is wrong with `made` to `wrong`: a refusal, a body the check fails, other than

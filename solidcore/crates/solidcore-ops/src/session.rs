@@ -241,6 +241,9 @@ fn reading_contacts<R>(readings: ContactReadings, f: impl FnOnce() -> R) -> R {
 /// some contact was in doubt, the operation runs again with every such contact read the other
 /// way. The first answer that stands is returned, and the first of all where none does, with
 /// its failure's words and code for [`take_failure_detail`] and [`take_failure_code`].
+/// So too where two walls cross at an angle a hair into each other: only the second attempt
+/// reads their patches by a point inside the other wall (tangency-labs/solidcraft#31835), so
+/// whatever builds without that stays as it is.
 ///
 /// `stands` is asked of an answer only where a contact was in doubt. It is to be `true` for
 /// stopped work, which is then passed on and not tried again.

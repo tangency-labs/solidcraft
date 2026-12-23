@@ -1,1 +1,1 @@
-boolean: more rods crossing at 5 degrees or more, a hair into each other, join into one solid instead of a refusal; smaller angles are as before, and #37528 keeps them (#31835)
+boolean: more rods crossing at an angle, a hair into each other, join or cut instead of a refusal, by a second attempt made only where the first fails, so what built before builds as it did (#31835)

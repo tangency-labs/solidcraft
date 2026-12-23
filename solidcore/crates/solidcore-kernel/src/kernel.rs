@@ -143,6 +143,11 @@ pub enum ContactReading {
     Coincident,
     /// Each such contact is a line along which the surfaces touch.
     Touching,
+    /// Contacts as [`ContactReading::Measured`], and two walls crossing at an angle a hair into
+    /// each other give their patches the class of the material inside the other wall
+    /// (`boolean::wall_strips`, tangency-labs/solidcraft#31835). The other readings leave such a
+    /// patch to the radial sector.
+    CrossedStrips,
 }
 
 /// The [`ContactReading`] an operation's intersections use, and which readings
@@ -157,6 +162,7 @@ pub struct ContactReadings {
 impl ContactReadings {
     const COINCIDENT: u8 = 1;
     const TOUCHING: u8 = 2;
+    const CROSSED: u8 = 4;
 
     /// Readings by `reading`, with none given yet.
     #[must_use]
@@ -183,13 +189,19 @@ impl ContactReadings {
         self.given.fetch_or(given, Ordering::Relaxed);
     }
 
-    /// The readings that would have read some contact otherwise than it was measured: none where
-    /// no contact was in doubt.
+    /// Notes two walls that cross at an angle a hair into each other, left unread.
+    pub(crate) fn note_crossed_strips(&self) {
+        self.given.fetch_or(Self::CROSSED, Ordering::Relaxed);
+    }
+
+    /// The readings that would have read some contact otherwise: none where no contact was in
+    /// doubt and no walls crossed so.
     pub fn others(&self) -> impl Iterator<Item = ContactReading> {
         let given = self.given.load(Ordering::Relaxed);
         [
             (Self::TOUCHING, ContactReading::Coincident),
             (Self::COINCIDENT, ContactReading::Touching),
+            (Self::CROSSED, ContactReading::CrossedStrips),
         ]
         .into_iter()
         .filter(move |(bit, _)| given & bit != 0)

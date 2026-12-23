@@ -114,8 +114,13 @@
 //! this says what else the other operand has beyond `g`: a tube whose bore lies 0.001 inside its
 //! outer wall has no material a hundred tolerances in. So the witness steps no more than half the
 //! way to the nearest other face of that operand, and where that is under the intersection
-//! tolerance the patch is left to the radial sector ([`step_short_of_other_faces`]). So is every
-//! patch of axes that cross at under 5 degrees ([`CROSSING`]): the loop is long and thin there.
+//! tolerance the patch is left to the radial sector ([`step_short_of_other_faces`]).
+//!
+//! The witness is read only by [`ContactReading::CrossedStrips`], a second attempt: the radial
+//! sector builds some of these cuts that the witness loses, and which ones turns on the rounding.
+//! Any other reading leaves the patch as it is and notes that such walls were met, so where that
+//! answer does not stand the caller can run the operation again
+//! ([`crate::kernel::ContactReadings::others`]).
 //!
 //! | Rust | What |
 //! |------|------|
@@ -130,7 +135,7 @@ use crate::boolean::merge::p4::points_in_face;
 use crate::curve::curve::{Curve, CurveKind};
 use crate::error::Result;
 use crate::geom::tol::{contact_tol_3d, within_contact_tol, xsect_tol_3d, SmallTopoType};
-use crate::kernel::Kernel;
+use crate::kernel::{ContactReading, Kernel};
 use crate::math::{det, Point3, Vec3};
 use crate::nurbs::math::gamma;
 use crate::query::distance_bound::{
@@ -144,10 +149,6 @@ use crate::topology::{edge, Brep, FaceId, VertexId};
 /// The length of the cross product of two unit axes, or of a unit axis and a ruling's unit
 /// direction, within which they are parallel.
 const PARALLEL: f64 = 1.0e-9;
-
-/// The sine of 5 degrees, the least angle at which two axes count as crossing. At less, some
-/// cuts the radial sector builds were refused with the witness: measured, not derived.
-const CROSSING: f64 = 0.087_155_742_747_658_17;
 
 /// How far in from the strip the witness lies, in intersection tolerances.
 const WITNESS_STEP: f64 = 100.0;
@@ -543,17 +544,13 @@ fn band_witness(k: &Kernel, source: &Brep, f: FaceId, opposite: &Brep) -> Result
     Ok(None)
 }
 
-/// How many contact tolerances two crossing walls may run into each other and still be left as
-/// touching: an overlap of the tolerance itself comes out of the subtraction a rounding above or
-/// below it, and the rest of the boolean takes the walls as touching there.
-const TOUCHING: f64 = 1.02;
-
 /// Where face `f` of `source`, on the cylinder `own`, is the patch of its wall inside a wall of
 /// `opposite` whose axis runs at an angle to its own (the module's proof, "Two walls crossing at
 /// an angle"): the point whose class it takes, a hundred intersection tolerances inside that
 /// wall on the common perpendicular of the axes, or half the way to the nearest other face of
 /// `opposite` where that is less; `None` where it is not proved to be one, or that face is too
-/// near to step short of.
+/// near to step short of. `None` too by every reading but [`ContactReading::CrossedStrips`],
+/// which notes walls that cross so.
 ///
 /// # Errors
 ///
@@ -574,7 +571,7 @@ fn crossed_strip_witness(
         };
         let normal = own.axis.cross(wall.axis);
         let sine = normal.length();
-        if sine.is_nan() || sine < CROSSING {
+        if sine.is_nan() || sine <= PARALLEL {
             continue;
         }
         let between = wall.origin - own.origin;
@@ -590,10 +587,15 @@ fn crossed_strip_witness(
         let overlap = own.radius + wall.radius - distance;
         // (written so that a NaN overlap is no strip)
         if !(distance > 0.0 && overlap <= 2.0 * reach)
-            || within_contact_tol(overlap, TOUCHING * contact, size)
+            || within_contact_tol(overlap, contact, size)
             || overlap + reach > 0.25 * own.radius
         {
             continue;
+        }
+        let readings = k.contact_readings();
+        if readings.reading() != ContactReading::CrossedStrips {
+            readings.note_crossed_strips();
+            return Ok(None);
         }
         // every edge within the tolerance of the wall, by its hull
         let mut near = false;

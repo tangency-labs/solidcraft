@@ -1057,8 +1057,12 @@ What the port does today:
   axis form a disc. The patch must hold its point on the common perpendicular, and the other
   face its own. The point steps no more than half the way to the nearest other face of the other
   operand (in a tube 0.001 thick a hundred tolerances in is the bore, and a union kept the patch);
-  where that is under the intersection tolerance the patch is classified as any other face, as it is
-  where the axes cross at under 5 degrees.
+  where that is under the intersection tolerance the patch is classified as any other face.
+  This point is read only in a second attempt (`ContactReading::CrossedStrips`,
+  `session::settling_contacts`): the first classifies the patch as any other face and notes that
+  such walls were met, and only where its answer does not stand does the operation run again.
+  The radial sector builds some of these cuts that the point loses, and which ones turns on the
+  rounding, so no tolerance or angle separates them.
   Such a ball (#29896, `band_witness`) whose radius R is a hair δ more than its centre's
   distance from the wall crosses the wall in two circles about the axis, and the two bands
   between them took no class in the same way; up to 2.5e-5 past touching the cut and the union
