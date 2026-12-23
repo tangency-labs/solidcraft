@@ -86,6 +86,8 @@ use solidcraft_ui_text::tr;
 const MAX_ITEMS: usize = 2000;
 /// Longest message sent.
 const MAX_PROMPT: usize = 100_000;
+/// Said with each message while the open design keeps notes (`design_notes.record`, #33142).
+const NOTE_THE_REASON: &str = "[This design keeps notes of its changes. If you change it for this message, run design_notes.add once when you are done, with text: what you decided and why, in one or two sentences. What was asked and what changed is recorded without you.]";
 /// Room kept in a message for the files' names and the words around their text.
 const FILE_NAMES_ROOM: usize = 2_000;
 /// How long a request waits for Allow or Deny before it is declined (the agent's MCP server gives
@@ -419,6 +421,9 @@ struct Turn {
     /// name), for the design's notes: changes the user made by hand meanwhile are not the turn's.
     made_features: HashSet<u64>,
     made_params: HashSet<String>,
+    /// The notes the agent wrote in this turn (`design_notes.add`), by id: its reasons, which join
+    /// the turn's own entry when it ends.
+    made_notes: HashSet<u64>,
     /// When it was sent, and when the agent last said or did something (ms since the epoch).
     began: f64,
     heard: f64,
@@ -3533,7 +3538,9 @@ fn start_turn_with_on(
     } else {
         chat.seen.as_ref().and_then(Revision::get::<solidcraft_engine::doc::Document>).and_then(|seen| changed_note(&seen, &session.doc))
     };
-    let notes: Vec<&str> = note.into_iter().chain(changed.as_deref()).collect();
+    // With the design's notes on, the agent is asked for its reason; its changes are listed anyway.
+    let reason = session.doc.design_notes.record.then_some(NOTE_THE_REASON);
+    let notes: Vec<&str> = note.into_iter().chain(changed.as_deref()).chain(reason).collect();
     let lead = if notes.is_empty() { text.clone() } else { format!("{}\n\n{text}", notes.join("\n")) };
     // The whole message stays within the cap: the files' text gets what the words and the lines
     // naming files by their path leave.
@@ -3579,6 +3586,7 @@ fn start_turn_with_on(
         request: request.clone(),
         made_features: HashSet::new(),
         made_params: HashSet::new(),
+        made_notes: HashSet::new(),
         began: now,
         heard: now,
         current_stage: None,
@@ -4120,6 +4128,10 @@ fn finish_turn(chat: &mut AgentChat, session: &mut solidcraft_engine::Session) {
 /// from the turn's start to now, by id, of what the agent's own requests changed (an edit the user
 /// made by hand meanwhile is left out unless the agent changed the same thing).
 ///
+/// What the agent wrote with `design_notes.add` during the turn is the entry's reason: the two are
+/// one entry. With the notes off, an agent the user asked for a note still leaves it, with its name
+/// and without the request and the changes, which only the switch records.
+///
 /// The entry is added after the turn's steps, with no step of its own. When they were merged into
 /// one, that step's design is the one from before the turn, so undoing it takes the entry away too.
 /// When they were not (the turn changed the model and a drawing, whose steps undo in their own
@@ -4128,15 +4140,23 @@ fn finish_turn(chat: &mut AgentChat, session: &mut solidcraft_engine::Session) {
 /// changes. An entry never stays to describe model changes that were undone.
 fn record_design_note(agent: &str, session: &mut solidcraft_engine::Session, turn: &Turn) {
     use solidcraft_engine::doc::design_notes::DesignNote;
-    if !session.doc.design_notes.record || (turn.made_features.is_empty() && turn.made_params.is_empty()) {
+    let record = session.doc.design_notes.record;
+    let changed = record && !(turn.made_features.is_empty() && turn.made_params.is_empty());
+    // (a note the agent wrote and deleted again, or the user deleted meanwhile, stays deleted)
+    let wrote = session.doc.design_notes.entries.iter().any(|e| turn.made_notes.contains(&e.id));
+    if !changed && !wrote {
         return;
     }
-    let Some(before) = turn.start.get::<solidcraft_engine::doc::Document>() else { return };
-    let changes = DesignNote::changes(&before, &session.doc).only(&turn.made_features, &turn.made_params);
-    let at = crate::now_ms().max(0.0) as u64;
-    let note = DesignNote { at, agent: agent.to_owned(), request: turn.request.clone(), ..changes };
-    if let Some(note) = note.within_caps() {
-        session.doc_mut().design_notes.push(note);
+    let mut note = DesignNote::default();
+    if record {
+        let Some(before) = turn.start.get::<solidcraft_engine::doc::Document>() else { return };
+        note = DesignNote::changes(&before, &session.doc).only(&turn.made_features, &turn.made_params);
+        note.request = turn.request.clone();
+    }
+    note.at = crate::now_ms().max(0.0) as u64;
+    note.agent = agent.to_owned();
+    if wrote || note.has_changes() {
+        session.doc_mut().design_notes.finish_turn(&turn.made_notes, note);
     }
 }
 
@@ -4164,6 +4184,7 @@ fn record_feature_changes(turn: &mut Turn, document: &str, before_doc: &solidcra
         features.clear();
         turn.made_features.clear();
         turn.made_params.clear();
+        turn.made_notes.clear();
     }
     let before: HashMap<_, _> = before_doc.features.iter().map(|feature| (feature.id, feature)).collect();
     let present: HashSet<_> = after.features.iter().map(|feature| feature.id).collect();
@@ -4178,6 +4199,9 @@ fn record_feature_changes(turn: &mut Turn, document: &str, before_doc: &solidcra
     turn.made_features.extend(before.keys().filter(|id| !present.contains(*id)));
     let made = solidcraft_engine::doc::design_notes::parameter_changes(before_doc, after);
     turn.made_params.extend(made.into_iter().map(|p| p.name));
+    // The notes it wrote.
+    let had: HashSet<u64> = before_doc.design_notes.entries.iter().map(|e| e.id).collect();
+    turn.made_notes.extend(after.design_notes.entries.iter().map(|e| e.id).filter(|id| !had.contains(id)));
 }
 
 /// The card's model targets are still present and evaluated at the end of the message.

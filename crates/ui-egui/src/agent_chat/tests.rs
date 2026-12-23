@@ -644,6 +644,52 @@ fn each_turn_that_changes_the_design_records_one_design_note() {
     assert_eq!(app.session.doc.design_notes.entries.len(), 1);
 }
 
+/// #33142: with the notes on, the agent is asked for its reason with each message; what it writes
+/// (`design_notes.add`) and what the turn changed are one entry. With them off nothing is asked, and a
+/// note the user asked for is kept without the request and the changes.
+#[test]
+fn the_reason_an_agent_writes_joins_its_turns_design_note() {
+    let (mut app, script, ctx) = app_with_script();
+    let (tx, rx) = channel();
+    app.agent_chat.tools_rx = Some(rx);
+    app.agent_chat.agent = "Test agent".into();
+    let turn = |app: &mut SolveApp, words: &str, cad: Option<f64>, why: Option<&str>| {
+        send(app, &ctx, words.into());
+        let mut replies = Vec::new();
+        replies.extend(cad.map(|x| ask(&tx, "engine.execute", boxed(x))));
+        replies.extend(why.map(|text| ask(&tx, "engine.execute", json!({"command": "design_notes.add", "params": {"text": text}}))));
+        frame(app);
+        for r in replies {
+            let reply = r.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
+            assert_eq!(reply["ok"], true, "{reply}");
+        }
+        app.agent_chat.on_event(Event::TurnEnded { reason: String::new() });
+        end_turn(app);
+    };
+    turn(&mut app, "note that it is oak", None, Some("Oak, to match the table."));
+    assert!(!text_of(&script.prompts()[0]).contains("design_notes.add"), "nothing is asked while the notes are off");
+    let entries = app.session.doc.design_notes.entries.clone();
+    assert_eq!(entries.len(), 1);
+    assert_eq!((entries[0].text.as_str(), entries[0].agent.as_str()), ("Oak, to match the table.", "Test agent"));
+    assert!(entries[0].request.is_empty() && !entries[0].has_changes(), "only the switch records those: {entries:?}");
+
+    app.run("design_notes.record", json!({"on": true})).unwrap();
+    turn(&mut app, "a block for the rail", Some(0.0), Some("10 mm fits the rail's groove."));
+    assert!(text_of(&script.prompts()[1]).contains("design_notes.add"), "the agent is asked for its reason");
+    let entries = app.session.doc.design_notes.entries.clone();
+    assert_eq!(entries.len(), 2, "one entry for the turn: {entries:?}");
+    assert_eq!(entries[1].text, "10 mm fits the rail's groove.");
+    assert_eq!(entries[1].request, "a block for the rail", "the words asked, without the line to the agent");
+    assert_eq!(entries[1].added.len(), 1);
+    let n = app.agent_chat.items.iter().rposition(|i| matches!(i, Item::Changes { .. })).unwrap();
+    undo_changes(&mut app, n);
+    assert_eq!(app.session.doc.design_notes.entries.len(), 1, "undoing the turn takes the whole entry");
+
+    turn(&mut app, "another block", Some(30.0), None);
+    let last = app.session.doc.design_notes.entries.last().cloned().unwrap();
+    assert!(last.text.is_empty() && last.has_changes(), "an agent that writes no reason leaves the rest: {last:?}");
+}
+
 /// #33142 (review): the request a design note keeps is what the user typed, not the prompt: a long
 /// quote before the words is written out for the agent but left out of the request, for a message
 /// sent at once and for one queued until the agent is ready.

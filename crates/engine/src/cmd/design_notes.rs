@@ -2,28 +2,45 @@
 //! records them. `design_notes.record` is the per-design switch (the Assistant panel's Save notes
 //! checkbox); the Assistant adds the entries itself at the end of a turn
 //! (`solidcraft_doc::design_notes`). The entries hold the person's own requests and go with the
-//! file, so `design_notes.list` shows them and `design_notes.clear` deletes them all.
+//! file, so `design_notes.list` shows them, `design_notes.update` and `design_notes.delete` change
+//! and delete single ones, and `design_notes.clear` deletes them all. `design_notes.add` writes one:
+//! by hand, or by the agent during a turn, whose entry then holds it as the reason.
 
 use serde_json::{Value, json};
+use solidcraft_doc::design_notes::DesignNote;
 
 use super::CommandSpec;
 use crate::params::bad;
 use crate::schema::design_notes::{
-    DesignNotesClearParams, DesignNotesCleared, DesignNotesList, DesignNotesListParams, DesignNotesRecord, DesignNotesRecordParams,
+    DesignNotesAddParams, DesignNotesClearParams, DesignNotesCleared, DesignNotesDeleteParams, DesignNotesDeleted, DesignNotesList,
+    DesignNotesListParams, DesignNotesRecord, DesignNotesRecordParams, DesignNotesUpdateParams, DesignNotesWritten,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{Result, Session};
 
+const ADD: TypedContract<DesignNotesAddParams> = TypedContract::new();
 const CLEAR: TypedContract<DesignNotesClearParams> = TypedContract::new();
+const DELETE: TypedContract<DesignNotesDeleteParams> = TypedContract::new();
 const LIST: TypedContract<DesignNotesListParams> = TypedContract::new();
 const RECORD: TypedContract<DesignNotesRecordParams> = TypedContract::new();
+const UPDATE: TypedContract<DesignNotesUpdateParams> = TypedContract::new();
 
 pub static COMMANDS: &[CommandSpec] = &[
+    CommandSpec::new("design_notes.add", "Add Design Note", crate::checked!("design_notes.add", add))
+        .icon("drawing_note")
+        .contract(&ADD)
+        .output(output_schema_for::<DesignNotesWritten>)
+        .params("text: what was decided and why, features?: [feature ids it is about] → entry. While the Assistant answers a message, the text becomes the reason in that message's own entry"),
     CommandSpec::new("design_notes.clear", "Delete Saved Notes", crate::checked!("design_notes.clear", clear))
         .icon("delete")
         .contract(&CLEAR)
         .output(output_schema_for::<DesignNotesCleared>)
         .params("no parameters: deletes every entry of the design's notes as one undo step (none when there are none); recording stays on or off as it was → deleted: how many, on. The design's file keeps them until it is saved"),
+    CommandSpec::new("design_notes.delete", "Delete Design Note", crate::checked!("design_notes.delete", delete))
+        .icon("delete")
+        .contract(&DELETE)
+        .output(output_schema_for::<DesignNotesDeleted>)
+        .params("ids: [note ids, from design_notes.list] → deleted, entries: how many are left. One undo step; the design's file keeps them until it is saved"),
     CommandSpec::new("design_notes.list", "List Saved Notes", crate::checked!("design_notes.list", list))
         .icon("list")
         .contract(&LIST)
@@ -31,12 +48,17 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo()
         .read_only()
         .doc_only()
-        .params("no parameters → on, entries: [{id, at: ms since 1970 UTC, agent, request, text, added, edited, deleted: [feature ids], parameters: [{name, from?, from_unit?, to?, to_unit?}]}], oldest first"),
+        .params("no parameters → on, entries: [{id, at: ms since 1970 UTC, agent, request, text, added, edited, deleted: [feature ids], about: [feature ids it names without changing them], parameters: [{name, from?, from_unit?, to?, to_unit?}]}], oldest first"),
     CommandSpec::new("design_notes.record", "Save Notes", crate::checked!("design_notes.record", record))
         .icon("drawing_note")
         .contract(&RECORD)
         .output(output_schema_for::<DesignNotesRecord>)
         .params("on?: bool (true: each Assistant turn that changes the design adds an entry to the design's notes: the time, the request, the features and parameters it changed; false: stop; neither: reads it) → on, entries: how many the design keeps. Saved with the design; off by default"),
+    CommandSpec::new("design_notes.update", "Edit Design Note", crate::checked!("design_notes.update", update))
+        .icon("edit")
+        .contract(&UPDATE)
+        .output(output_schema_for::<DesignNotesWritten>)
+        .params("id, text?: what was decided and why, request?: what was asked, features?: [feature ids it is about] → entry. What is left out stays; the features and parameters the turn changed always stay"),
 ];
 
 /// Turn recording on or off, or read it. Setting what it already is changes nothing (no undo step).
@@ -67,6 +89,83 @@ fn clear(s: &mut Session, p: &Value) -> Result<Value> {
     let DesignNotesClearParams {} = none(CMD, p)?;
     let deleted = if s.doc.design_notes.entries.is_empty() { 0 } else { s.doc_mut().design_notes.clear() };
     serde_json::to_value(DesignNotesCleared { deleted, on: s.doc.design_notes.record }).map_err(|e| bad(CMD, e.to_string()))
+}
+
+/// Write a note, dated now. It names no agent: the Assistant puts its own name on what it wrote
+/// when its turn ends.
+fn add(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "design_notes.add";
+    let DesignNotesAddParams { text, features } = serde_json::from_value(p.clone()).map_err(|e| bad(CMD, e.to_string()))?;
+    let text = reason(CMD, &text)?;
+    let about = linked(CMD, s, features, &[])?;
+    let at = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+    let id = s.doc_mut().design_notes.push(DesignNote { at, text, about, ..DesignNote::default() });
+    written(CMD, s, id)
+}
+
+/// Change a note's reason, request or the features it is about. Without a change, no undo step.
+fn update(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "design_notes.update";
+    let DesignNotesUpdateParams { id, text, request, features } = serde_json::from_value(p.clone()).map_err(|e| bad(CMD, e.to_string()))?;
+    let Some(was) = s.doc.design_notes.entries.iter().find(|e| e.id == id).cloned() else {
+        return Err(bad(CMD, format!("there is no note {id}")));
+    };
+    let text = text.map(|t| reason(CMD, &t)).transpose()?;
+    let about = features.map(|f| linked(CMD, s, f, &was.about)).transpose()?;
+    let mut notes = s.doc.design_notes.clone();
+    notes.amend(id, |note| {
+        note.text = text.unwrap_or_else(|| std::mem::take(&mut note.text));
+        note.request = request.unwrap_or_else(|| std::mem::take(&mut note.request));
+        note.about = about.unwrap_or_else(|| std::mem::take(&mut note.about));
+    });
+    if notes != s.doc.design_notes {
+        s.doc_mut().design_notes = notes;
+    }
+    written(CMD, s, id)
+}
+
+/// Delete single notes; all of them must be there.
+fn delete(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "design_notes.delete";
+    let DesignNotesDeleteParams { ids } = serde_json::from_value(p.clone()).map_err(|e| bad(CMD, e.to_string()))?;
+    let ids: std::collections::HashSet<u64> = ids.into_iter().collect();
+    if ids.is_empty() {
+        return Err(bad(CMD, "ids names no note"));
+    }
+    if let Some(id) = ids.iter().filter(|id| !s.doc.design_notes.entries.iter().any(|e| e.id == **id)).min() {
+        return Err(bad(CMD, format!("there is no note {id}")));
+    }
+    let deleted = s.doc_mut().design_notes.delete(&ids);
+    serde_json::to_value(DesignNotesDeleted { deleted, entries: s.doc.design_notes.entries.len() }).map_err(|e| bad(CMD, e.to_string()))
+}
+
+/// A note's text, without the space around it: a note says something.
+fn reason(cmd: &str, text: &str) -> Result<String> {
+    let text = text.trim();
+    if text.is_empty() { Err(bad(cmd, "text is empty")) } else { Ok(text.to_owned()) }
+}
+
+/// The features a note is about, each once: ones the design has, or ones the note named already
+/// (`had`), which may have been deleted since.
+fn linked(cmd: &str, s: &Session, features: Vec<u64>, had: &[u64]) -> Result<Vec<u64>> {
+    let mut about = Vec::new();
+    for id in features {
+        if !had.contains(&id) && s.doc.feature(id).is_none() {
+            return Err(bad(cmd, format!("there is no feature {id}")));
+        }
+        if !about.contains(&id) {
+            about.push(id);
+        }
+    }
+    Ok(about)
+}
+
+/// The note `id` as it is now.
+fn written(cmd: &str, s: &Session, id: u64) -> Result<Value> {
+    let Some(entry) = s.doc.design_notes.entries.iter().find(|e| e.id == id) else {
+        return Err(bad(cmd, format!("there is no note {id}")));
+    };
+    serde_json::to_value(DesignNotesWritten { entry: entry.into() }).map_err(|e| bad(cmd, e.to_string()))
 }
 
 /// The parameters of a command that takes none: an empty object, or nothing at all.
