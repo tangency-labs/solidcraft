@@ -2624,15 +2624,7 @@ fn do_point_intersection_body<'s, V: IntersectorVirtuals<'s> + ?Sized>(
             // value comes back after the extension, so a later pass on this intersector clips
             // as before.
             let forward_last_through = v.intersector().last_through_parameter;
-            let forward_clipping = v.intersector().doing_extension_clipping;
-            // Not upstream (#29650): the only extension of a trace with an end point
-            let lone = !forward_clipping
-                && v.intersector().clips_lone_back_extension
-                && v.intersector().extension_distance > 0.0;
-            if lone {
-                v.intersector_mut().doing_extension_clipping = true;
-            }
-            if lone || (forward_clipping && forward_last_through != 0.0) {
+            if v.intersector().doing_extension_clipping && forward_last_through != 0.0 {
                 v.intersector_mut().last_through_parameter = start_param;
             }
             if v.intersector().extension_stops_on_closure {
@@ -2655,7 +2647,6 @@ fn do_point_intersection_body<'s, V: IntersectorVirtuals<'s> + ?Sized>(
             v.intersector_mut().extending_back = false;
             v.intersector_mut().extension_closes_at = None;
             v.intersector_mut().last_through_parameter = forward_last_through;
-            v.intersector_mut().doing_extension_clipping = forward_clipping;
             backward?;
             if v.intersector().extension_closed {
                 if forward_closed {

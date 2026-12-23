@@ -4816,8 +4816,9 @@ fn a_variable_round_of_a_closed_rim_builds() {
 /// along it builds the constant round of the same edges, which is the same balls rolled along
 /// the same edges, so to its volume; with a radius that grows along the edges and comes back it
 /// cuts more than the constant round of its least radius and less than that of its largest.
-/// Past the notch the rim's edge curve ran on over its own other end, where the round's
-/// stations took their feet, and the round failed with status 1001. As built, far from the
+/// On the cone, rounding the notch first and then the rim comes to the same.
+/// Just past an end of the rim, across the notch, the round's stations took the parameters of
+/// the rim's other end, and the round failed with status 1001. As built, far from the
 /// origin, and turned.
 #[test]
 fn a_variable_round_of_a_notched_rim_is_the_constant_round() {
@@ -4875,7 +4876,9 @@ fn a_variable_round_of_a_notched_rim_is_the_constant_round() {
         (b, vec![rim, vec![[r - wall, 0.0, top]]])
     };
     for (on_cone, radius) in [(true, 0.3), (true, 1.0), (false, 0.3), (false, 1.0)] {
-        for (n, place) in places.iter().enumerate() {
+        // (moved and turned with one radius of the two)
+        let moved = if radius < 1.0 { 1 } else { places.len() };
+        for (n, place) in places.iter().take(moved).enumerate() {
             let what = format!("cone {on_cone}, radius {radius}, place {n}");
             let at = |p: [f64; 3]| place.map_or(p, |map| apply_point(&map, p));
             let placed = || {
@@ -4907,6 +4910,18 @@ fn a_variable_round_of_a_notched_rim_is_the_constant_round() {
             let least = constant(radius);
             let v = variable(&[0.0, 0.0, 1.0, 1.0], &[radius; 2]);
             assert!(rel(v, least) < 1e-9, "{what}: {v} against {least}");
+            if on_cone && radius == 1.0 {
+                // the notch in a pass of its own, and then the rim, which runs onto its round
+                let (b, chains, start) = placed();
+                let one = |edge: usize| {
+                    fillet_variable_from(&b, edge, start, 1, &[0.0, 0.0, 1.0, 1.0], &[radius; 2])
+                        .unwrap_or_else(|e| panic!("{what}, in turn: {e:?}"));
+                };
+                one(chains[1][0]);
+                one(edge_at(&b, start));
+                let v = volume(&b);
+                assert!(rel(v, least) < 1e-9, "{what}, in turn: {v} against {least}");
+            }
             if on_cone && radius < 1.0 {
                 let most = constant(2.0 * radius);
                 let radii = [radius, 2.0 * radius, radius];

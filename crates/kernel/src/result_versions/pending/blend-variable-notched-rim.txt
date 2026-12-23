@@ -1,1 +1,1 @@
-blend: a variable round's trace and edge curve run on past an open edge's ends no farther than half of the way to where the two ends meet, and its stations there keep to their own end, so a variable round of a rim with a round notch, which failed, builds (#29650)
+blend: a variable round's station just past one end of an edge that nearly closes on itself is taken past that end, not past the other one, and its trace and edge curve stop half of the way to where the two ends meet, so a variable round of a rim with a round notch, which failed, builds (#29650)

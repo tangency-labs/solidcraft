@@ -4074,12 +4074,7 @@ pub fn test_point_with<'s, V: super::p4::IntersectorVirtuals<'s> + ?Sized>(
                 return Ok(Some(true));
             }
         }
-    }
-    // (#29650: back from the start the end point is behind the trace, and does not stop it)
-    let nothing_ahead = v.intersector().end_point.is_none()
-        || (v.intersector().extending_back && v.intersector().clips_lone_back_extension);
-    if nothing_ahead
-        && v.intersector().doing_extension_clipping
+    } else if v.intersector().doing_extension_clipping
         && v.intersector().last_through_parameter != 0.0
         && v.intersector().point(next)?.curve_parameter
             > v.intersector().last_through_parameter + v.intersector().extension_distance

@@ -2650,6 +2650,34 @@ impl VariableRadiusFs {
         self.curve_based.solver.rail_mut(rail)
     }
 
+    /// Not upstream (#29650): the station of `pnt`, whose foot `t` is on the edge curve's
+    /// extension past one end, where the point is nearer the edge's other end: the one past
+    /// that end. `None` where it is not, or the curve is not extended.
+    ///
+    /// The curve is extended past one end at a time. On an edge that nearly closes (a rim with
+    /// a notch) that extension runs on towards the other end, and a point just before the
+    /// start has its only foot there, past the end: the trace then gave the stations at the
+    /// start the parameters and the radii of the end.
+    fn nearer_other_end(&self, k: &Kernel, t: f64, pnt: Point3) -> Result<Option<f64>> {
+        let (Some(_), Some(original)) = (&self.curve_based.extended, &self.curve_based.original)
+        else {
+            return Ok(None);
+        };
+        let own = original.natural_interval();
+        let (this, other) = if t > own.max() {
+            (own.max(), own.min())
+        } else if t < own.min() {
+            (own.min(), own.max())
+        } else {
+            return Ok(None);
+        };
+        let gap = original.evaluate_point(k, this)?.distance(pnt);
+        if original.evaluate_point(k, other)?.distance(pnt) < gap {
+            return law_station(k, original, other, pnt).map(Some);
+        }
+        Ok(None)
+    }
+
     /// `SmVariableRadiusFS::LoadInitialValues(rbDoSurf2Calcs, lRailIndex, crSurface1,
     /// lSurface1Index, pSurface2, rlSurface2Index, rIntervals, rPeriodicities, rGuessT)`:
     /// the point of `surface1` (`None`: the solver's `GetSurface(lRailIndex)`) at the
@@ -2747,7 +2775,10 @@ impl VariableRadiusFs {
         // A foot on or past the curve's end moves along the tangent there (upstream's
         // `!ivl.contains_value(fillet_edge_t, -EFF_ZERO)` block, shared with `StepSolve`).
         let drop_t = sol.start.param(0)?;
-        let fillet_edge_t = law_station(k, &curve, drop_t, pnt)?;
+        let mut fillet_edge_t = law_station(k, &curve, drop_t, pnt)?;
+        if let Some(other) = self.nearer_other_end(k, drop_t, pnt)? {
+            fillet_edge_t = other;
+        }
 
         let mut tsect = TsectPnt::new();
         if let Some(slot) = tsect.user_doubles.first_mut() {

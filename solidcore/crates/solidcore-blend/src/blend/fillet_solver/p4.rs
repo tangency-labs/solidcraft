@@ -2423,19 +2423,15 @@ fn c3_make_intersector<'s>(
         // set max extension distance
         let offset = offset_surface(ops, 0)?.offset_distance();
         let mut distance = (5.0 * offset).abs();
-        // Not upstream (#29650): a variable round's trace, whose stations' law parameters are
-        // their feet on the edge's curve, stops half of the way to the edge's other end, back
-        // from its start too.
+        // Not upstream (#29650): a variable round's trace stops half of the way to where the
+        // edge's two ends meet, past which its law would be read for the other end.
         if let Some(vr) = ops.variable_radius_mut() {
             if let Some(curve) = vr.curve_based.original_curve() {
-                let room = crate::blend::fillet_standard_solver::p2::curve_room_to_run_on(
-                    k, curve, approx_tol,
-                )?;
-                if let Some(room) = room {
+                let room_of = crate::blend::fillet_standard_solver::p2::curve_room_to_run_on;
+                if let Some(room) = room_of(k, curve, approx_tol)? {
                     let length = curve.length(k, &curve.natural_interval(), approx_tol)?;
                     if length > 0.0 && length.is_finite() {
                         distance = distance.min(room * length);
-                        fi.base.base.clips_lone_back_extension = true;
                     }
                 }
             }
