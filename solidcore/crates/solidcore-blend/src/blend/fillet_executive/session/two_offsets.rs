@@ -1955,6 +1955,18 @@ impl FilletSession<'_> {
             if stationwise && matches!(size, ChamferSize::DistanceAngle { .. }) {
                 // refused, it is built as before
                 super::note_open_chain_stationwise();
+                // the angle fits the edge at its middle, but its wedge can be wider elsewhere on
+                // a round: past the other face at any station, no chamfer of the angle exists,
+                // which the trace takes a minute and more to find
+                let id = edges
+                    .get(index)
+                    .copied()
+                    .ok_or_else(|| defect(OP_ALONG, ONE_PER_EDGE))?;
+                if let Some(w) = widest_wedge(k, target, id, size)? {
+                    if ChamferDefinition::new(size, w).is_err() {
+                        return Err(refused_size(id, size, w));
+                    }
+                }
             }
             measured.push((wedge, stationwise));
         }
