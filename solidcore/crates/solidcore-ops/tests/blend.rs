@@ -29952,6 +29952,53 @@ fn variable_sphere_rim_closed_chain_endpoint_law() {
     assert!((volumes[0] - volumes[1]).abs() < volumes[0] * 1e-8);
 }
 
+/// The stadium has six faces and twelve edges. A positive round on one edge
+/// replaces it by two rails and adds two end ribs: F=7, E=12-1+2+2=15.
+/// Propagating a positive constant law round all four rim edges adds four
+/// faces, four rails and four cross-rib edges: F=10, E=20.
+#[test]
+fn variable_round_respects_explicit_tangent_propagation() {
+    use solidcore_ops::blend::fillet_variable_joined_from;
+    all_fixes();
+    for propagate in [false, true] {
+        let b = slot();
+        let e = edge_at(&b, [5.0, 0.0, 2.0]);
+        let chain = tangent_chain(&b, None, &[e], &[], HALF_DEGREE)
+            .unwrap()
+            .members;
+        assert_eq!(chain.len(), 4);
+        if propagate {
+            fillet_variable_joined_from(
+                &b,
+                &chain,
+                [0.0, 0.0, 2.0],
+                1,
+                &[0.0, 0.0, 1.0, 1.0],
+                &[0.25, 0.25],
+            )
+            .expect("propagated variable round");
+        } else {
+            // Without propagation only the selected edge is rounded: the same
+            // 0.25 law, here on that one edge, stops where its tangent neighbours begin.
+            fillet_variable_from(
+                &b,
+                e,
+                [0.0, 0.0, 2.0],
+                1,
+                &[0.0, 0.0, 1.0, 1.0],
+                &[0.25, 0.25],
+            )
+            .expect("unpropagated variable round");
+        }
+        b.check_solid().unwrap();
+        let (_, result) = kernel_copy(&b);
+        assert_eq!(result.face_list().len(), if propagate { 10 } else { 7 });
+        // Without propagation the round's two ends have their full 0.25 radius where the tangent
+        // neighbours begin, so each end is an edge across the round: 13 + 2.
+        assert_eq!(result.edge_list().len(), if propagate { 20 } else { 15 });
+    }
+}
+
 /// tangency-labs/solidcore#3314 (T-391): a block 100 x 100 x 50 with a slot cut from its top
 /// (x 40..60, 20 deep), whose front edge of the slot's floor has a 30 mm round down to the
 /// block's bottom, then a 5 mm round along the block's bottom front edge. That edge runs on
@@ -32109,51 +32156,4 @@ fn a_cancel_during_the_chamfer_through_a_bore_stands() {
     assert_eq!(r, Err(Error::Cancelled));
     assert_eq!(token.polls(), Some(m + 1), "polled after the cancel");
     assert_eq!(volume(&b), before, "cancelled, yet changed");
-}
-
-/// The stadium has six faces and twelve edges. A positive round on one edge
-/// replaces it by two rails and adds two end ribs: F=7, E=12-1+2+2=15.
-/// Propagating a positive constant law round all four rim edges adds four
-/// faces, four rails and four cross-rib edges: F=10, E=20.
-#[test]
-fn variable_round_respects_explicit_tangent_propagation() {
-    use solidcore_ops::blend::fillet_variable_joined_from;
-    all_fixes();
-    for propagate in [false, true] {
-        let b = slot();
-        let e = edge_at(&b, [5.0, 0.0, 2.0]);
-        let chain = tangent_chain(&b, None, &[e], &[], HALF_DEGREE)
-            .unwrap()
-            .members;
-        assert_eq!(chain.len(), 4);
-        if propagate {
-            fillet_variable_joined_from(
-                &b,
-                &chain,
-                [0.0, 0.0, 2.0],
-                1,
-                &[0.0, 0.0, 1.0, 1.0],
-                &[0.25, 0.25],
-            )
-            .expect("propagated variable round");
-        } else {
-            // Without propagation only the selected edge is rounded: the same
-            // 0.25 law, here on that one edge, stops where its tangent neighbours begin.
-            fillet_variable_from(
-                &b,
-                e,
-                [0.0, 0.0, 2.0],
-                1,
-                &[0.0, 0.0, 1.0, 1.0],
-                &[0.25, 0.25],
-            )
-            .expect("unpropagated variable round");
-        }
-        b.check_solid().unwrap();
-        let (_, result) = kernel_copy(&b);
-        assert_eq!(result.face_list().len(), if propagate { 10 } else { 7 });
-        // Without propagation the round's two ends have their full 0.25 radius where the tangent
-        // neighbours begin, so each end is an edge across the round: 13 + 2.
-        assert_eq!(result.edge_list().len(), if propagate { 20 } else { 15 });
-    }
 }
