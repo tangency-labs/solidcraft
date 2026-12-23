@@ -29,7 +29,8 @@ use crate::SolveApp;
 use crate::dialogs::Kind;
 use crate::dialogs_frame::Member;
 use crate::selection::{SelInput, SelectionExt as _};
-use crate::ui_kit::{self, Button, StatusTone, button, choice_chip, choice_row, list_picker, status_line};
+use crate::tool_form::{Control, Field, render};
+use crate::ui_kit::{self, list_picker};
 
 /// Where the Frame Member dialog gets its cross-section.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -528,13 +529,17 @@ pub fn show_window(app: &mut SolveApp, ctx: &egui::Context, m: &mut Member, inpu
         );
         ui.scope_builder(egui::UiBuilder::new().max_rect(inner_rect), |ui| {
             ui.set_width(inner_rect.width());
-            match m.section_source {
-                SectionSource::Sketch => show_design_sketch_sheet(app, ui, m, inputs, &t),
-                SectionSource::File => {
-                    pick_file_clicked = show_file_sheet(app, ui, m, &t);
-                }
-                SectionSource::Builtin => {}
-            }
+            // As a tool panel: its form styling (spacing, label column, control borders), and the
+            // whole sheet scrolls when the window is too short for it.
+            egui::ScrollArea::vertical().id_salt("frame_section_sheet").auto_shrink([false, false]).show(ui, |ui| {
+                ui_kit::scope(ui, |ui| match m.section_source {
+                    SectionSource::Sketch => show_design_sketch_sheet(app, ui, m, inputs, &t),
+                    SectionSource::File => {
+                        pick_file_clicked = show_file_sheet(app, ui, m, &t);
+                    }
+                    SectionSource::Builtin => {}
+                })
+            });
         });
     });
 
@@ -573,7 +578,7 @@ fn show_design_sketch_sheet(app: &mut SolveApp, ui: &mut egui::Ui, m: &mut Membe
     }
 
     if sketches.is_empty() || selectable.is_empty() {
-        status_line(ui, tr!(app, "ui.frame_section.no_sketches"), StatusTone::Warning);
+        render(ui, [Field::warning("frame_section_no_sketches", tr!(app, "ui.frame_section.no_sketches"))]);
         return;
     }
 
@@ -588,7 +593,7 @@ fn show_design_sketch_sheet(app: &mut SolveApp, ui: &mut egui::Ui, m: &mut Membe
     let label_refs: Vec<&str> = labels.iter().map(String::as_str).collect();
     let mut chosen = m.picker.design_sketch.and_then(|id| sketches.iter().position(|s| s.id == id)).unwrap_or(selectable[0]);
     let prev = chosen;
-    choice_row(ui, tr!(app, "ui.frame_section.design_sketch"), "frame_section_design_sketch", &mut chosen, &label_refs);
+    render(ui, [Field::choice("frame_section_design_sketch", tr!(app, "ui.frame_section.design_sketch"), &mut chosen, &label_refs)]);
     if chosen != prev
         && let Some(sk) = sketches.get(chosen)
         && sk.disabled_reason.is_none()
@@ -629,26 +634,19 @@ fn show_design_sketch_sheet(app: &mut SolveApp, ui: &mut egui::Ui, m: &mut Membe
 /// Returns `true` when the user clicked the file chooser button.
 fn show_file_sheet(app: &mut SolveApp, ui: &mut egui::Ui, m: &mut Member, t: &Tokens) -> bool {
     let mut pick_clicked = false;
-    let has_file = m.picker.loaded.is_some();
-    ui.horizontal(|ui| {
-        let btn_label = if has_file { tr!(app, "ui.frame_section.change_file") } else { tr!(app, "ui.frame_section.choose_file") };
-        if button(ui, btn_label, Button::Small).clicked() {
-            pick_clicked = true;
-        }
-        if let Some(loaded) = &m.picker.loaded {
-            ui_kit::text(ui, &loaded.file_name, ui_kit::Text::Inline);
-        } else {
-            status_line(ui, tr!(app, "ui.frame_section.no_file"), StatusTone::Dim);
-        }
-    });
-
+    let btn_label = if m.picker.loaded.is_some() { tr!(app, "ui.frame_section.change_file") } else { tr!(app, "ui.frame_section.choose_file") };
+    let file_name = m.picker.loaded.as_ref().map_or_else(|| tr!(app, "ui.frame_section.no_file").to_string(), |l| l.file_name.clone());
+    let mut fields = vec![
+        Field::labeled_action("frame_section_browse", &file_name, btn_label, true, &mut pick_clicked).target("dialog:frame_section:sheet_browse"),
+    ];
     if let Some(err) = &m.picker.error {
-        status_line(ui, err, StatusTone::Warning);
+        fields.push(Field::warning("frame_section_error", err));
     } else if m.picker.source_changed {
-        status_line(ui, tr!(app, "ui.frame_section.source_changed"), StatusTone::Warning);
+        fields.push(Field::warning("frame_section_source_changed", tr!(app, "ui.frame_section.source_changed")));
     } else if m.picker.source_missing {
-        status_line(ui, tr!(app, "ui.frame_section.source_unavailable"), StatusTone::Dim);
+        fields.push(Field::status("frame_section_source_missing", tr!(app, "ui.frame_section.source_unavailable")));
     }
+    render(ui, fields);
 
     let Some(format) = m.picker.loaded.as_ref().map(|l| l.format) else {
         return pick_clicked;
@@ -666,7 +664,7 @@ fn show_file_sheet(app: &mut SolveApp, ui: &mut egui::Ui, m: &mut Member, t: &To
                 ];
                 let mut u_idx = DxfUnitMode::ALL.iter().position(|u| *u == m.picker.dxf_units).unwrap_or(0);
                 let prev = u_idx;
-                choice_row(ui, tr!(app, "ui.frame_section.dxf_units"), "frame_section_dxf_units", &mut u_idx, &unit_labels);
+                render(ui, [Field::choice("frame_section_dxf_units", tr!(app, "ui.frame_section.dxf_units"), &mut u_idx, &unit_labels)]);
                 if u_idx != prev
                     && let Some(&mode) = DxfUnitMode::ALL.get(u_idx)
                     && let Some(path) = m.picker.file_path.clone()
@@ -677,17 +675,14 @@ fn show_file_sheet(app: &mut SolveApp, ui: &mut egui::Ui, m: &mut Member, t: &To
 
                 let layers: Vec<(String, usize)> = m.picker.loaded.as_ref().map(|l| l.layers.clone()).unwrap_or_default();
                 if layers.len() > 1 {
-                    let mut toggled = None;
-                    ui.horizontal_wrapped(|ui| {
-                        ui_kit::text(ui, tr!(app, "ui.frame_section.layers"), ui_kit::Text::Inline);
-                        for (name, count) in &layers {
-                            let on = m.picker.enabled_layers.as_ref().is_none_or(|set| set.contains(name));
-                            let chip_text = format!("{name} ({count})");
-                            if choice_chip(ui, &format!("dxf_layer_{name}"), &chip_text, on).clicked() {
-                                toggled = Some(name.clone());
-                            }
-                        }
-                    });
+                    let was: Vec<bool> =
+                        layers.iter().map(|(name, _)| m.picker.enabled_layers.as_ref().is_none_or(|set| set.contains(name))).collect();
+                    let mut on = was.clone();
+                    let ids: Vec<String> = layers.iter().map(|(name, _)| format!("dxf_layer_{name}")).collect();
+                    let texts: Vec<String> = layers.iter().map(|(name, count)| format!("{name} ({count})")).collect();
+                    let toggles = ids.iter().zip(&texts).zip(on.iter_mut()).map(|((id, text), on)| Field::toggle(id, text, on)).collect();
+                    render(ui, [Field::section("frame_section_layers", tr!(app, "ui.frame_section.layers"), true, toggles)]);
+                    let toggled = layers.iter().zip(was.iter().zip(&on)).find(|(_, (a, b))| a != b).map(|((name, _), _)| name.clone());
                     if let Some(name) = toggled
                         && let Some(path) = m.picker.file_path.clone()
                     {
@@ -712,7 +707,10 @@ fn show_file_sheet(app: &mut SolveApp, ui: &mut egui::Ui, m: &mut Member, t: &To
             if sketch_labels.len() > 1 {
                 let refs: Vec<&str> = sketch_labels.iter().map(String::as_str).collect();
                 let prev = m.picker.file_sketch_idx;
-                choice_row(ui, tr!(app, "ui.frame_section.file_sketch"), "frame_section_file_sketch", &mut m.picker.file_sketch_idx, &refs);
+                render(
+                    ui,
+                    [Field::choice("frame_section_file_sketch", tr!(app, "ui.frame_section.file_sketch"), &mut m.picker.file_sketch_idx, &refs)],
+                );
                 if m.picker.file_sketch_idx != prev {
                     m.picker.file_selected.clear();
                     m.picker.cam = None;
@@ -727,7 +725,7 @@ fn show_file_sheet(app: &mut SolveApp, ui: &mut egui::Ui, m: &mut Member, t: &To
     };
 
     if active_sk.profiles.is_empty() {
-        status_line(ui, tr!(app, "ui.frame_section.no_sketches"), StatusTone::Warning);
+        render(ui, [Field::warning("frame_section_no_sketches", tr!(app, "ui.frame_section.no_sketches"))]);
         return pick_clicked;
     }
 
@@ -758,32 +756,39 @@ fn show_sketch_canvas_and_list(
     }
 
     // Toolbar above the 2D canvas.
-    ui.horizontal_wrapped(|ui| {
-        if button(ui, tr!(app, "ui.fit"), Button::Small).clicked() {
-            picker.cam = None;
-        }
-        if button(ui, tr!(app, "ui.frame_section.outer_only"), Button::Small).clicked() {
-            selected.clear();
-            for (i, d) in sketch.depths.iter().enumerate() {
-                if *d % 2 == 0 {
-                    selected.insert(i);
-                }
-            }
-        }
-        if button(ui, tr!(app, "ui.frame_section.select_all"), Button::Small).clicked() {
-            *selected = (0..sketch.profiles.len()).collect();
-        }
-        if button(ui, tr!(app, "ui.frame_section.clear"), Button::Small).clicked() {
-            selected.clear();
-        }
-        if sketch.profiles.len() > 1 {
-            let show_all = !picker.show_selected_only;
-            if choice_chip(ui, "frame_section_all_sections", tr!(app, "ui.frame_section.all_sections"), show_all).clicked() {
-                picker.show_selected_only = !picker.show_selected_only;
-                picker.cam = None;
-            }
-        }
-    });
+    let (mut fit, mut outer, mut all, mut clear) = (false, false, false, false);
+    let mut show_all = !picker.show_selected_only;
+    let mut fields = vec![Field::control(
+        "frame_section_area_actions",
+        Control::Actions {
+            buttons: vec![
+                ("dialog:frame_section:fit", tr!(app, "ui.fit"), true, &mut fit),
+                ("dialog:frame_section:outer_only", tr!(app, "ui.frame_section.outer_only"), true, &mut outer),
+                ("dialog:frame_section:select_all", tr!(app, "ui.frame_section.select_all"), true, &mut all),
+                ("dialog:frame_section:clear", tr!(app, "ui.frame_section.clear"), true, &mut clear),
+            ],
+        },
+    )];
+    if sketch.profiles.len() > 1 {
+        fields.push(Field::toggle("frame_section_all_sections", tr!(app, "ui.frame_section.all_sections"), &mut show_all));
+    }
+    render(ui, fields);
+    if fit {
+        picker.cam = None;
+    }
+    if outer {
+        *selected = sketch.depths.iter().enumerate().filter(|(_, d)| *d % 2 == 0).map(|(i, _)| i).collect();
+    }
+    if all {
+        *selected = (0..sketch.profiles.len()).collect();
+    }
+    if clear {
+        selected.clear();
+    }
+    if show_all == picker.show_selected_only {
+        picker.show_selected_only = !show_all;
+        picker.cam = None;
+    }
 
     ui.add_space(t.space_4);
 
@@ -793,7 +798,7 @@ fn show_sketch_canvas_and_list(
 
     // 2D interactive enclosed-area canvas (proportioned to leave maximum room for the areas list).
     let canvas_w = ui.available_width().max(160.0);
-    let canvas_h = (ui.available_height() * 0.42).clamp(170.0, 270.0);
+    let canvas_h = (ui.clip_rect().height() * 0.42).clamp(170.0, 270.0);
     let (rect, response) = ui.allocate_exact_size(vec2(canvas_w, canvas_h), Sense::click_and_drag());
     crate::scenario::publish_rect("frame_section:canvas", rect);
 
@@ -867,45 +872,41 @@ fn show_sketch_canvas_and_list(
             tr!(app, "ui.frame_section.net_area"),
             crate::prefs::show_mm(app, net_area, 2)
         );
-        status_line(ui, &summary, StatusTone::Dim);
+        render(ui, [Field::hint("frame_section_overall", &summary)]);
     } else {
-        status_line(ui, tr!(app, "ui.frame_section.none_selected"), StatusTone::Warning);
+        render(ui, [Field::warning("frame_section_none_selected", tr!(app, "ui.frame_section.none_selected"))]);
     }
 
     ui.add_space(t.space_4);
 
-    // Enclosed Areas list: takes all remaining height above the bottom hint without overflowing the window.
+    // Enclosed Areas list: every row, scrolled with the rest of the sheet.
     let list_heading = tr!(app, "ui.frame_section.enclosed_areas", count = &visible_indices.len().to_string());
     ui_kit::text(ui, &list_heading, ui_kit::Text::Inline);
-    let footer_h = t.font_small + t.space_12 + t.space_4;
-    let list_h = (ui.available_height() - footer_h).max(80.0);
     let mut list_hover = None;
-    egui::ScrollArea::vertical().id_salt("frame_section_regions_scroll").max_height(list_h).auto_shrink([false, false]).show(ui, |ui| {
-        for &i in &visible_indices {
-            let Some(pr) = sketch.profiles.get(i) else { continue };
-            let is_sel = selected.contains(&i);
-            let depth = sketch.depths.get(i).copied().unwrap_or(0);
-            let kind = if depth % 2 == 1 {
-                tr!(app, "ui.frame_section.kind_cavity")
-            } else if !pr.region.holes.is_empty() {
-                tr!(app, "ui.frame_section.kind_wall")
-            } else {
-                tr!(app, "ui.frame_section.kind_face")
-            };
-            let title = tr!(app, "ui.frame_section.area_item", n = &(i + 1).to_string());
-            let row_text = format!("{title} — {kind}  ({})", crate::prefs::show_mm(app, pr.area, 2));
-            let resp = list_picker(ui, &format!("frame_section_region_{i}"), &row_text, is_sel);
-            if resp.hovered() {
-                list_hover = Some(i);
-            }
-            if resp.clicked() && picker.last_click_frame != Some(frame_nr) {
-                picker.last_click_frame = Some(frame_nr);
-                if !selected.remove(&i) {
-                    selected.insert(i);
-                }
+    for &i in &visible_indices {
+        let Some(pr) = sketch.profiles.get(i) else { continue };
+        let is_sel = selected.contains(&i);
+        let depth = sketch.depths.get(i).copied().unwrap_or(0);
+        let kind = if depth % 2 == 1 {
+            tr!(app, "ui.frame_section.kind_cavity")
+        } else if !pr.region.holes.is_empty() {
+            tr!(app, "ui.frame_section.kind_wall")
+        } else {
+            tr!(app, "ui.frame_section.kind_face")
+        };
+        let title = tr!(app, "ui.frame_section.area_item", n = &(i + 1).to_string());
+        let row_text = format!("{title} — {kind}  ({})", crate::prefs::show_mm(app, pr.area, 2));
+        let resp = list_picker(ui, &format!("frame_section_region_{i}"), &row_text, is_sel);
+        if resp.hovered() {
+            list_hover = Some(i);
+        }
+        if resp.clicked() && picker.last_click_frame != Some(frame_nr) {
+            picker.last_click_frame = Some(frame_nr);
+            if !selected.remove(&i) {
+                selected.insert(i);
             }
         }
-    });
+    }
     // Derive hover unconditionally from current canvas and list responses and request a repaint
     // whenever it changes so leaving both surfaces clears the canvas highlight immediately.
     let next_hover = active_canvas_hover.or(list_hover);
@@ -915,7 +916,7 @@ fn show_sketch_canvas_and_list(
     }
 
     ui.add_space(t.space_4);
-    ui_kit::text(ui, tr!(app, "ui.frame_section.hint"), ui_kit::Text::Hint("frame_section_hint"));
+    render(ui, [Field::hint("frame_section_hint", tr!(app, "ui.frame_section.hint"))]);
 }
 
 #[allow(clippy::too_many_arguments)]
