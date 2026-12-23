@@ -8927,8 +8927,17 @@ mod tests {
     /// `by` (at each one's edge through the points `edges`), without `extend`; then as they are,
     /// both short, with `extend`, `A` first and `B` first. All three stitched: one sheet of two
     /// faces, of one area. Both naturally extended surfaces are the same surface however far
-    /// they run, so where they meet is the same line. The one asked to extend, `A` first.
-    fn met_as_by_hand(build: impl Fn(&mut Session), edges: [[f64; 3]; 2], by: f64, [on_a, on_b]: [[f64; 3]; 2]) -> Session {
+    /// they run, so where they meet is the same line. An extension by a distance keeps it square
+    /// to the edge all along, so past an edge that isn't straight it can run out over the sheet's
+    /// own height, which one up to another surface doesn't: `heights`, where given, are the z the
+    /// result by hand is trimmed to. The one asked to extend, `A` first.
+    fn met_as_by_hand(
+        build: impl Fn(&mut Session),
+        edges: [[f64; 3]; 2],
+        by: f64,
+        [on_a, on_b]: [[f64; 3]; 2],
+        heights: Option<[f64; 2]>,
+    ) -> Session {
         let made = |hand: bool, [body, with]: [&str; 2], [keep, keep_with]: [[f64; 3]; 2]| {
             let mut s = Session::default();
             build(&mut s);
@@ -8940,6 +8949,9 @@ mod tests {
             let trim = json!({"body": body, "with": with, "keep": keep, "keep_with": keep_with, "extend": !hand, "stitch": true});
             let out = run(&mut s, "surface.trim", trim);
             assert!(out["warning"].is_null(), "{out}");
+            for z in heights.into_iter().flatten().filter(|_| hand) {
+                run(&mut s, "surface.trim", json!({"body": body, "plane": {"origin": [0, 0, z], "normal": [0, 0, 1]}, "keep": keep}));
+            }
             assert_eq!(s.world_state().unwrap().body(body).unwrap().body.face_count(), 2);
             let whole = area(&s, body);
             (s, whole)
@@ -8962,12 +8974,13 @@ mod tests {
             splined(s, "A", json!([[5, 0], [10, 0.5], [15, 0]]));
             splined(s, "B", json!([[0, 5], [0.5, 10], [0, 15]]));
         };
-        let s = met_as_by_hand(build, [[5.0, 0.0, 5.0], [0.0, 5.0, 5.0]], 8.0, [[10.0, 0.5, 5.0], [0.5, 10.0, 5.0]]);
+        let s = met_as_by_hand(build, [[5.0, 0.0, 5.0], [0.0, 5.0, 5.0]], 8.0, [[10.0, 0.5, 5.0], [0.5, 10.0, 5.0]], None);
         assert_eq!(s.world_state().unwrap().body("A").unwrap().body.edge_count(), 7);
     }
 
     /// #36989's second script: two sheets lofted through four splines each, curved both ways, each
-    /// 50 short of the corner. As when both are extended 80 by hand first.
+    /// 50 short of the corner. As when both are extended 80 by hand first and trimmed to the sheets'
+    /// own height, z = 0…100: by hand they run out to z = −1.69 and 101.69 at the corner.
     #[test]
     fn mutual_trim_extends_two_lofted_sheets_that_both_stop_short() {
         let build = |s: &mut Session| {
@@ -8986,7 +8999,7 @@ mod tests {
                 run(s, "surface.loft", json!({"sections": sections, "body_name": name}));
             }
         };
-        met_as_by_hand(build, [[50.0, 4.0, 50.0], [4.0, 50.0, 50.0]], 80.0, [[100.0, 14.0, 50.0], [14.0, 100.0, 50.0]]);
+        met_as_by_hand(build, [[50.0, 4.0, 50.0], [4.0, 50.0, 50.0]], 80.0, [[100.0, 14.0, 50.0], [14.0, 100.0, 50.0]], Some([0.0, 100.0]));
     }
 
     /// A floor (z = 0, x −10…10, y from `y0` to 10 − `y0`, as long as the arch with `y0` 2, else

@@ -1121,11 +1121,11 @@ fn joined_where(all: &(Body, Body), part: &(Body, Body)) -> Result<bool> {
     Ok(on(&all.0)? && on(&all.1)?)
 }
 
-/// How far a side is extended to tell whether it is left short ([`left_short`]): twice the size of
-/// the smaller surface. A side that would meet the other only farther off is not beside it, and
+/// How far a side is extended to tell whether it is left short ([`left_short`]): the size of the
+/// smaller surface. A side that would meet the other only farther off is not beside it, and
 /// however large the other is, telling costs no more than the smaller one's own extension.
 fn near_reach([a, b]: [&Body; 2]) -> f64 {
-    2.0 * a.size().min(b.size())
+    a.size().min(b.size())
 }
 
 /// What is left short of two surfaces, both of which stopped short of the other and both of which
