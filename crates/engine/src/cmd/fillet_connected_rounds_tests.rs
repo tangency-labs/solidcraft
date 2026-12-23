@@ -705,6 +705,82 @@ fn a_curvature_corner_of_a_drafted_block_saved_by_0_67_1_says_it_came_out_differ
     );
 }
 
+/// A block of 60 x 40 x 20 with a pocket of 30 x 20 x 10 in its top, and curvature rounds of 2 mm
+/// on the three edges at the pocket's bottom corner (45, 30, 10).
+fn pocket_corner_rounded() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 20, "corner": [0, 0, 0], "body_name": "Body1"}));
+    run(&mut s, "solid.box", json!({"length": 30, "width": 20, "height": 15, "corner": [15, 10, 10], "body_name": "Pocket"}));
+    run(&mut s, "solid.combine", json!({"target": "Body1", "tools": ["Pocket"], "operation": "cut"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[30, 30, 10], [45, 20, 10], [45, 30, 15]], "radius": 2, "type": "curvature"}));
+    s
+}
+
+/// #34784: after a curvature corner in a pocket, the outer wall at x = 0 still moves and drafts.
+/// Nothing at the corner moves, so each step adds or takes off its own slab or wedge exactly, as
+/// it does on the block without the rounds, and the corner stays the exact G2 fill:
+/// - Offset Face by 2 or -2, or Transform Face by 2 along -x: 2 x 40 x 20 = 1600 mm3 more or less;
+/// - Draft about the bottom, or Transform Face turned about the wall's bottom edge, 1 in 10: the
+///   wall is 2 further in at the top, 20 up, so a wedge of 2 x 20 / 2 x 40 = 800 mm3 less.
+///
+/// The filleted block's own volume: the block less its pocket, 48000 - 6000 = 42000. The rounds
+/// are set back 1.5 r = 3 along each edge, so past that they are prisms of the section's area,
+/// (1 - pi/4) r^2 (the section adds what the circle's does), over 27 + 17 + 7 = 51 mm of edge.
+/// What the corner's fill adds lies in the cube of side 3 at the corner: between 0 and 27 mm3.
+#[test]
+fn a_wall_moves_and_drafts_after_a_curvature_corner_in_a_pocket() {
+    let mut s = pocket_corner_rounded();
+    let whole = valid_volume(&mut s, "Body1");
+    let corner = whole - 42_000.0 - (4.0 - std::f64::consts::PI) * 51.0;
+    eprintln!("rounded pocket corner: {whole:.9} mm3, of it the corner's fill {corner:.6}");
+    assert!(corner > 0.0 && corner < 27.0, "the corner's fill adds {corner}");
+    let holds_g2 = |s: &mut Session, step: &str| {
+        assert_eq!(body1_faces(s), 20, "{step}: the block's 6 planes, the pocket's 5, 3 rounds and the fill's 6 faces");
+        let (all, clear, n) = body1_smooth_seam_jumps(s);
+        eprintln!("{step}: curvature jump {all:.3e} at most, {clear:.3e} clear of the corners ({n} stations)");
+        assert!(n > 0 && clear <= G2_CORNER_EXACT_JUMP && all <= G2_CORNER_JUMP_AT_R2, "{step}: G2: {all:.3e} at most, {clear:.3e} clear");
+    };
+    holds_g2(&mut s, "fillet");
+    let wall = json!([0, 20, 8]);
+    for (step, command, params, change) in [
+        ("offset 2", "solid.offset_face", json!({"body": "Body1", "faces": [wall], "distance": 2}), 1600.0),
+        ("offset -2", "solid.offset_face", json!({"body": "Body1", "faces": [wall], "distance": -2}), -1600.0),
+        ("draft", "solid.draft", json!({"body": "Body1", "faces": [wall], "neutral": "XY", "angle": "atan(0.1)"}), -800.0),
+        ("move", "solid.transform_face", json!({"body": "Body1", "face": wall, "translate": [-2, 0, 0]}), 1600.0),
+        ("turn", "solid.transform_face", json!({"body": "Body1", "face": wall, "axis": "Y", "angle": "atan(0.1)", "origin": [0, 20, 0]}), -800.0),
+    ] {
+        run(&mut s, command, params);
+        let moved = valid_volume(&mut s, "Body1");
+        assert!((moved - whole - change).abs() < 1e-5, "{step}: {moved} is not {whole} {change:+}");
+        holds_g2(&mut s, step);
+        run(&mut s, "edit.undo", json!({}));
+        assert!((valid_volume(&mut s, "Body1") - whole).abs() < 1e-9, "{step}: undone");
+    }
+}
+
+/// A face the curvature corner does touch, the pocket's floor or its wall at x = 45, cannot be
+/// moved: the rounds on it would have to be taken off and put back, and only a circular section
+/// is. Offset Face and Draft say so, Transform Face that the offset is refused, as 0.70.0 did
+/// with its fitted corner, and the design is left as it was.
+#[test]
+fn a_face_at_a_curvature_corner_is_refused_and_the_design_kept() {
+    let mut s = pocket_corner_rounded();
+    let (whole, features) = (valid_volume(&mut s, "Body1"), s.doc.features.len());
+    let (floor, wall) = (json!([25, 17, 10]), json!([45, 18, 15]));
+    for (command, params, why) in [
+        ("solid.offset_face", json!({"body": "Body1", "faces": [floor], "distance": -1}), "to put it back"),
+        ("solid.offset_face", json!({"body": "Body1", "faces": [wall], "distance": 1}), "to put it back"),
+        ("solid.draft", json!({"body": "Body1", "faces": [wall], "neutral": "XY", "angle": "atan(0.1)"}), "to put it back"),
+        ("solid.transform_face", json!({"body": "Body1", "face": wall, "translate": [1, 0, 0]}), "the offset is refused"),
+    ] {
+        let said = s.execute(command, &params).expect_err("a face the rounds roll on").to_string();
+        eprintln!("{command} {params}: {said}");
+        assert!(said.contains(why), "{command} {params}: {said}");
+        assert_eq!(s.doc.features.len(), features, "{command}: no feature is left");
+        assert!((valid_volume(&mut s, "Body1") - whole).abs() < 1e-9, "{command}: the body is kept");
+    }
+}
+
 /// Synthetic 3-edge notch corner case: a 16 mm thick block with a bottom notch (x = 0..16,
 /// height 6 mm, top corners R = 2.5) gets R = 1 outline fillets on both front (y = 0) and
 /// back (y = 16) faces, then R = 1 fillets on the two straight bottom notch edges along y.
