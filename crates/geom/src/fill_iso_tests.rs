@@ -751,3 +751,32 @@ fn the_fairing_energy_looks_at_every_pair_that_overlaps() {
         assert!(got.len() < (cu * cv).pow(2) && got.iter().any(|(a, b, _)| a != b));
     }
 }
+
+/// Opposite sides of one patch with breaks 2·10⁻⁵ apart (#37171): the side's break moves onto the
+/// other's with the same control points, so each of its pieces keeps its shape, and the map says
+/// where it went. A simple knot, whose move would bend the curve, and a break farther than
+/// [`NEAR_BREAK`] stay.
+#[test]
+fn a_near_break_of_the_opposite_side_moves_onto_it_without_changing_the_points() {
+    // A quadratic of two pieces broken at `x`, the break `m` times over.
+    let curve = |x: f64, m: usize| {
+        let mut knots = vec![0.0; 3];
+        knots.extend(std::iter::repeat_n(x, m));
+        knots.extend([1.0; 3]);
+        let points = (0..3 + m).map(|i| HPoint::weighted(Vec3::new(i as f64, 0.0, 0.0), 1.0)).collect();
+        super::Curve { space: Space::new(2, knots).unwrap(), points }
+    };
+    let (moved, map) = aligned(&curve(0.5, 2), &curve(0.50002, 2)).unwrap();
+    assert_eq!(moved.space.knots(), &[0.0, 0.0, 0.0, 0.5, 0.5, 1.0, 1.0, 1.0]);
+    assert_eq!(map, [[0.50002, 0.5]]);
+    let xs: Vec<f64> = moved.points.iter().map(|h| h.x).collect();
+    assert_eq!(xs, [0.0, 1.0, 2.0, 3.0, 4.0]);
+    // Half way along the first piece is half way along it still.
+    assert!((mapped(&map, 0.50002 / 2.0) - 0.25).abs() < 1e-15);
+    assert_eq!(mapped(&map, 1.0), 1.0);
+    for (other, own) in [(curve(0.5, 2), curve(0.50002, 1)), (curve(0.5, 2), curve(0.502, 2))] {
+        let (kept, map) = aligned(&other, &own).unwrap();
+        assert_eq!(kept.space.knots(), own.space.knots());
+        assert!(map.is_empty());
+    }
+}
