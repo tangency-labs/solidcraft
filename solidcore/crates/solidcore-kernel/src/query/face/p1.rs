@@ -605,7 +605,7 @@ fn gap_pieces(curve: &Curve, ivl: &Extent1d, level: &PlaneLevel) -> Result<Optio
     // of homogeneous coordinates no larger than the curve's
     let err = gamma(5 * (3 * held.degree() + 5)) * most;
     let mut pieces = Vec::new();
-    for bez in beziers.iter() {
+    for bez in &beziers {
         let (mut d, mut w, mut d_err) = (Vec::new(), Vec::new(), 0.0_f64);
         for cp in bez.cpts() {
             let wi = if cp.w == NOW { 1.0 } else { cp.w };
