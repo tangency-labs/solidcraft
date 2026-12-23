@@ -5073,6 +5073,12 @@ pub fn migrate(mut p: Prefs) -> Prefs {
     if !accepted::home_fit_size(&p) {
         p.home_fit_size = Prefs::default().home_fit_size;
     }
+    if !accepted::recent_files(&p) {
+        p.recent_files = Prefs::default().recent_files;
+    }
+    if !accepted::recent_files_in_grid(&p) {
+        p.recent_files_in_grid = Prefs::default().recent_files_in_grid;
+    }
     if !accepted::constraint_glyph_scale(&p) {
         p.constraint_glyph_scale = Prefs::default().constraint_glyph_scale;
     }
@@ -5490,6 +5496,12 @@ fn prepare_preferences(
     }
     if !accepted::home_fit_size(&new) {
         return Err("`home_fit_size` must be 0.1…1".into());
+    }
+    if !accepted::recent_files(&new) {
+        return Err(format!("`recent_files` must be 1…{}", crate::home::MAX_RECENT));
+    }
+    if !accepted::recent_files_in_grid(&new) {
+        return Err(format!("`recent_files_in_grid` must be 1…{}", crate::home::MAX_RECENT));
     }
     if !accepted::constraint_glyph_scale(&new) {
         return Err("`constraint_glyph_scale` must be 1…3".into());
@@ -6386,6 +6398,46 @@ mod tests {
             assert_eq!(h.app.preferences.show_home_on_startup, button == "cancel");
             h.call("ui.prefs", json!({"open": "General"}));
         }
+    }
+
+    #[test]
+    fn recent_files_scrolling_is_turned_on_and_sized_on_the_general_page() {
+        use serde_json::json;
+        let mut h = crate::scenario::Harness::new();
+        let click = |h: &mut crate::scenario::Harness, handle: &str| {
+            super::reveal_preference(h, handle);
+            h.step(&json!({"click": {"handle": handle}})).unwrap();
+            h.frames(2);
+        };
+        h.call("ui.prefs", json!({"open": "General"}));
+        super::reveal_preference(&mut h, "prefs:recent_files_scroll");
+        assert!(!h.app.preferences.recent_files_scroll, "off until asked for");
+        assert!(crate::scenario::handle_at("prefs:recent_files").is_none(), "no numbers while nothing scrolls");
+        click(&mut h, "prefs:recent_files_scroll");
+        assert!(h.app.preferences.recent_files_scroll);
+        click(&mut h, "prefs:recent_files");
+        h.step(&json!({"click": {"handle": "prefs:recent_files:100"}})).unwrap();
+        h.frames(2);
+        assert_eq!(h.app.preferences.recent_files, 100);
+        assert!(crate::scenario::handle_at("prefs:recent_files_in_grid").is_none(), "the grid goes by the same number");
+        click(&mut h, "prefs:recent_files_same");
+        assert!(!h.app.preferences.recent_files_same);
+        click(&mut h, "prefs:recent_files_in_grid");
+        h.step(&json!({"click": {"handle": "prefs:recent_files_in_grid:500"}})).unwrap();
+        assert_eq!(h.app.preferences.recent_files_in_grid, 500);
+        h.call("ui.prefs", json!({"button": "cancel"}));
+        let p = &h.app.preferences;
+        assert_eq!((p.recent_files_scroll, p.recent_files, p.recent_files_same, p.recent_files_in_grid), (false, 50, true, 200), "Cancel undoes it");
+        for key in ["recent_files", "recent_files_in_grid"] {
+            for refused in [0, crate::home::MAX_RECENT + 1] {
+                let reply = h.call("ui.prefs", json!({key: refused}));
+                assert_eq!(reply["ok"], json!(false), "{reply}");
+                assert!(reply["error"].as_str().is_some_and(|error| error.contains(&format!("`{key}`"))), "{reply}");
+                assert_eq!((h.app.preferences.recent_files, h.app.preferences.recent_files_in_grid), (50, 200), "nothing changes");
+            }
+        }
+        let read = super::lenient(&json!({"recent_files": 100_000, "recent_files_in_grid": 0}));
+        assert_eq!((read.recent_files, read.recent_files_in_grid), (50, 200), "a hand-edited number out of range reads as the default");
     }
 
     #[test]
@@ -8923,6 +8975,10 @@ mod tests {
             ("viewport_background_middle", json!([0, 0, 0]), PAGE_APPEARANCE),
             ("view_confirm_corner", json!(true), PAGE_LAYOUT),
             ("status_bar", json!(true), PAGE_LAYOUT),
+            ("recent_files", json!(200), PAGE_GENERAL),
+            ("recent_files_in_grid", json!(100), PAGE_GENERAL),
+            ("recent_files_same", json!(false), PAGE_GENERAL),
+            ("recent_files_scroll", json!(true), PAGE_GENERAL),
             ("show_donate_button", json!(false), PAGE_GENERAL),
             ("show_discord_button", json!(false), PAGE_GENERAL),
             ("browser_eye_left", json!(true), PAGE_LAYOUT),

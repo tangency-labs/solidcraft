@@ -11,8 +11,14 @@ use crate::SolveApp;
 use crate::start_page;
 use crate::ui_kit::{PreviewImage, PreviewShadow, PreviewTextures};
 
-/// Recent designs kept.
-pub const MAX_RECENT: usize = 12;
+/// The most recent designs kept. The start page lists as many as fit in the window, and scrolls to
+/// as many as the preferences say (`recent_files`).
+pub const MAX_RECENT: usize = 500;
+/// Recent designs in the File menu's Open Recent: a menu is no place for hundreds of files.
+pub const MENU_RECENT: usize = 12;
+/// Pictures of recent designs kept in memory while they are out of sight. Beyond it they are
+/// dropped and read again from their files when scrolled to: each takes about 0.8 MB.
+const KEEP_UNSEEN: usize = 96;
 const THUMB: [usize; 2] = solidcraft_engine::io::THUMBNAIL_SIZE;
 
 /// A design whose placed world holds more bodies than this gets no picture on Home (its card
@@ -53,7 +59,7 @@ type Made = (String, Option<PreviewImage>, Option<Session>);
 pub struct HomeState {
     section: Section,
     pub open: bool,
-    /// Recent design paths, newest first (kept in the preferences).
+    /// Recent design paths, newest first (kept in the preferences), at most [`MAX_RECENT`].
     pub recent: Vec<String>,
     pub opened_at: std::collections::BTreeMap<String, u64>,
     /// Designs the user removed from the list. Kept in the preferences so a host that rebuilds
@@ -639,8 +645,9 @@ fn poll(app: &mut SolveApp, ctx: &egui::Context) {
             loop {
                 match rx.try_recv() {
                     Ok(m) => {
-                        // A cold job started before a save/open cannot overwrite its fresh picture.
-                        if m.0.starts_with("sample:") || !app.home.thumbs.get(&m.0).is_some_and(Option::is_some) {
+                        // Only a picture still waited for: a cold job started before a save/open cannot
+                        // overwrite its fresh picture, nor stand in for it once that is dropped unseen.
+                        if m.0.starts_with("sample:") || matches!(app.home.thumbs.get(&m.0), Some(None)) {
                             done.push(m);
                         }
                     }
@@ -762,13 +769,22 @@ fn ask_present(h: &mut HomeState, ctx: &egui::Context, recent: &[String]) {
                 h.present_rx.push(rx);
             }
         }
-        for rx in &h.present_rx {
-            while let Ok((p, generation, there, summary)) = rx.try_recv() {
-                if h.generation.get(&p).copied().unwrap_or(0) != generation {
-                    continue;
+        // Scrolling through the list asks again and again: a thread that has answered is let go.
+        for rx in std::mem::take(&mut h.present_rx) {
+            loop {
+                match rx.try_recv() {
+                    Ok((p, generation, there, summary)) => {
+                        if h.generation.get(&p).copied().unwrap_or(0) == generation {
+                            h.present.insert(p.clone(), there);
+                            h.signed.insert(p, summary);
+                        }
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        h.present_rx.push(rx);
+                        break;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
                 }
-                h.present.insert(p.clone(), there);
-                h.signed.insert(p, summary);
             }
         }
     }
@@ -785,6 +801,49 @@ fn ask_present(h: &mut HomeState, ctx: &egui::Context, recent: &[String]) {
             let summary = there.then(|| solidcraft_engine::io::read_design_provenance_summary_file(p)).flatten();
             h.signed.insert(p.clone(), summary);
         }
+    }
+}
+
+/// How many recent designs the start page's list scrolls to by itself; none when it doesn't scroll.
+fn scroll_to(p: &crate::prefs::Prefs) -> Option<usize> {
+    let size = if p.recent_files_grid && !p.recent_files_same { p.recent_files_in_grid } else { p.recent_files };
+    p.recent_files_scroll.then_some(size as usize)
+}
+
+/// Ask for what the page shows of the recent designs in sight (`seen`, indices of
+/// [`HomeState::recent`]): whether their files are there, and their pictures. The others wait
+/// until they are scrolled to, so a long list neither reads every file nor holds every picture.
+fn ask_for_seen(app: &mut SolveApp, ctx: &egui::Context, seen: &[usize]) {
+    let listed = &app.home.recent;
+    let seen: Vec<String> = seen.iter().filter_map(|index| listed.get(*index).cloned()).collect();
+    // The File menu says which of its designs are missing, whatever the page shows.
+    let mut asked: Vec<String> = listed.iter().take(MENU_RECENT).cloned().collect();
+    asked.extend(seen.iter().filter(|path| !asked.contains(path)).cloned().collect::<Vec<_>>());
+    let h = &mut app.home;
+    #[cfg(not(target_arch = "wasm32"))]
+    for path in seen.iter().filter(|path| !h.present_asked.contains(*path)) {
+        // The Mac App Store build reads a file only through its bookmark. A no-op elsewhere.
+        solidcraft_bookmarks::restore(std::path::Path::new(path));
+    }
+    ask_present(h, ctx, &asked);
+    // Asked for, not begun, and scrolled past since: what is in sight now goes first.
+    let passed: Vec<String> = h.queued.iter().filter(|key| h.recent.contains(key) && !seen.contains(key)).cloned().collect();
+    h.queued.retain(|key| !passed.contains(key));
+    for key in &passed {
+        h.thumbs.remove(key);
+    }
+    for path in &seen {
+        if h.present.get(path).copied().unwrap_or(true) {
+            want(h, path);
+        }
+    }
+    if !h.queued.is_empty() {
+        // The jobs start with the next frame ([`poll`]).
+        ctx.request_repaint();
+    }
+    let unseen = |key: &String, picture: &Option<PreviewTextures>| picture.is_some() && !key.starts_with("sample:") && !seen.contains(key);
+    if h.thumbs.iter().filter(|(key, picture)| unseen(key, picture)).count() > KEEP_UNSEEN {
+        h.thumbs.retain(|key, picture| !unseen(key, picture));
     }
 }
 
@@ -829,6 +888,8 @@ enum FileAction {
     OpenRecent(usize),
     ForgetRecent(usize),
     ShowInFolder(usize),
+    /// Show the recent designs as cards (true) or as rows.
+    RecentGrid(bool),
     Sample(usize),
 }
 
@@ -900,13 +961,8 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
             install(&mut app.home, ui.ctx(), &key, sample_picture(i));
         }
     }
-    let recent = app.home.recent.clone();
-    ask_present(&mut app.home, ui.ctx(), &recent);
-    for path in &recent {
-        if app.home.present.get(path).copied().unwrap_or(true) {
-            want(&mut app.home, path);
-        }
-    }
+    // The recent designs the page draws this frame.
+    let seen = std::cell::RefCell::new(Vec::new());
     let page = start_page::Page {
         id: "home",
         name: tr!(app, "ui.start_page").into(),
@@ -934,12 +990,14 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
             .into(),
         error: app.status.as_ref().filter(|(_, _, error)| *error).map(|(message, _, _)| message.as_str().into()),
         body: match app.home.section {
-            Section::Start => start_page::Body::Start(Box::new(start_body(app))),
+            Section::Start => start_page::Body::Start(Box::new(start_body(app, &seen))),
             Section::Recovery => start_page::Body::Reviews(recovery_body(app)),
             Section::Export => start_page::Body::Tiles(export_tiles(app)),
         },
     };
-    if let Some(action) = start_page::show(ui, page) {
+    let action = start_page::show(ui, page);
+    ask_for_seen(app, ui.ctx(), &seen.into_inner());
+    if let Some(action) = action {
         dispatch(app, ui.ctx(), action);
     }
     // The first start usually opens on Home: the usage statistics notice shows here as in the view.
@@ -1005,7 +1063,7 @@ fn rail(app: &SolveApp) -> Vec<start_page::RailItem<'_, FileAction>> {
     rail
 }
 
-fn start_body(app: &SolveApp) -> start_page::Start<'_, FileAction> {
+fn start_body<'a>(app: &'a SolveApp, seen: &'a std::cell::RefCell<Vec<usize>>) -> start_page::Start<'a, FileAction> {
     let banner = app.recoverable.first().filter(|_| !app.home.recovery_banner_hidden).map(|entry| {
         let filename = entry
             .path
@@ -1059,7 +1117,26 @@ fn start_body(app: &SolveApp) -> start_page::Start<'_, FileAction> {
         chosen,
     })
     .collect();
-    let recent = app.home.recent.iter().enumerate().map(|(index, path)| recent_entry(app, index, path)).collect();
+    let listed = &app.home.recent;
+    let view = |grid, id: &'static str, icon, label: &'a str| start_page::RecentView {
+        id: id.into(),
+        icon,
+        label: label.into(),
+        chosen: FileAction::RecentGrid(grid),
+    };
+    let recent = start_page::Recents {
+        count: listed.len(),
+        entry: Box::new(move |index| {
+            seen.borrow_mut().push(index);
+            recent_entry(app, index, listed.get(index).map_or("", String::as_str))
+        }),
+        grid: app.preferences.recent_files_grid,
+        scroll: scroll_to(&app.preferences),
+        views: [
+            view(false, "home:recent_view:list", "list", tr!(app, "render.library_list")),
+            view(true, "home:recent_view:grid", "grid", tr!(app, "render.library_grid")),
+        ],
+    };
     let samples = solidcraft_engine::sample::samples()
         .iter()
         .enumerate()
@@ -1375,6 +1452,7 @@ fn dispatch(app: &mut SolveApp, ctx: &egui::Context, action: FileAction) {
                 show(path);
             }
         }
+        FileAction::RecentGrid(grid) => app.preferences.recent_files_grid = grid,
         FileAction::Sample(index) => open_sample(app, index),
     }
 }
@@ -2039,7 +2117,7 @@ mod tests {
     #[test]
     fn recent_list_is_newest_first_and_bounded() {
         let mut h = HomeState::default();
-        for i in 0..20 {
+        for i in 0..MAX_RECENT + 8 {
             h.add_recent(&format!("/d/{i}.solidcraft"));
         }
         h.add_recent("/d/5.solidcraft");
@@ -2054,10 +2132,50 @@ mod tests {
     fn saved_preferences_that_list_a_design_twice_show_it_once() {
         let mut app = crate::SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
         let mut listed: Vec<String> = vec!["/d/a.sc".into(), "/d/b.sc".into(), "/d/a.sc".into()];
-        listed.extend((0..20).map(|i| format!("/d/{i}.sc")));
+        listed.extend((0..2 * MAX_RECENT).map(|i| format!("/d/{i}.sc")));
         app.load_prefs(&serde_json::json!({ "recent": listed }).to_string());
         assert_eq!(app.home.recent[..3], ["/d/a.sc", "/d/b.sc", "/d/0.sc"]);
         assert_eq!(app.home.recent.len(), MAX_RECENT);
+    }
+
+    /// A long recent list on Home: only the designs in sight are asked for their pictures, the
+    /// page's switch shows them as cards and is remembered, and the preferences say how far it scrolls.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_long_recent_list_asks_only_for_what_is_in_sight_and_switches_to_a_grid() {
+        let mut h = crate::scenario::Harness::new();
+        h.call("ui.resize", serde_json::json!({"width":1600,"height":1100}));
+        h.app.home.recent = (0..80).map(|i| h.dir.join(format!("{i}.sc")).to_string_lossy().into_owned()).collect();
+        // Whether a file is there is found out on a thread: say so here, for every one.
+        h.app.home.present = h.app.home.recent.iter().map(|path| (path.clone(), true)).collect();
+        h.app.home.present_asked = h.app.home.recent.iter().cloned().collect();
+        h.app.home.show(0);
+        h.frames(4);
+        let asked = |h: &crate::scenario::Harness, i: usize| h.app.home.thumbs.contains_key(&h.app.home.recent[i]);
+        assert!(asked(&h, 0) && !asked(&h, 79), "a design out of sight is not read for its picture");
+        assert!(h.app.home.thumbs.keys().filter(|key| !key.starts_with("sample:")).count() < 20);
+        let (list, sample) = (crate::scenario::rect_of("home:recent").unwrap(), crate::scenario::rect_of("home:sample:5").unwrap());
+        let page = crate::scenario::rect_of("home:page").unwrap();
+        assert!(list.bottom() < sample.top() && sample.bottom() < page.bottom(), "the samples stay in sight under the list");
+
+        click_file(&mut h, "home:recent_view:grid");
+        assert!(h.app.preferences.recent_files_grid);
+        let card = |i: usize| crate::scenario::rect_of(&format!("home:recent:{i}")).unwrap();
+        assert!((card(0).top() - card(1).top()).abs() < 0.5, "cards share a row");
+        let mut again = crate::SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+        again.load_prefs(&h.app.prefs());
+        assert!(again.preferences.recent_files_grid, "the view is remembered");
+        click_file(&mut h, "home:recent_view:list");
+        assert!(!h.app.preferences.recent_files_grid);
+
+        let p = &mut h.app.preferences;
+        assert_eq!(scroll_to(p), None, "the list scrolls only when asked to");
+        p.recent_files_scroll = true;
+        assert_eq!(scroll_to(p), Some(50));
+        p.recent_files_grid = true;
+        assert_eq!(scroll_to(p), Some(50), "the grid goes by the same number");
+        p.recent_files_same = false;
+        assert_eq!(scroll_to(p), Some(200), "or by its own");
     }
 
     /// One file spelt two ways is one entry (#27583): saving it again moves its entry to the top,

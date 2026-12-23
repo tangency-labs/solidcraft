@@ -1,6 +1,10 @@
 //! General preferences, composed from shared settings form blocks.
 use super::*;
 
+/// The numbers offered for the start page's recent files (`recent_files`, `recent_files_in_grid`),
+/// which take any up to [`crate::home::MAX_RECENT`].
+const RECENT_FILES: [u32; 5] = [25, 50, 100, 200, 500];
+
 pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
     ui_kit::settings_page(ui, |ui| {
         // A long label takes the lines it needs, as on the Navigation, Pen & Touch, Sketch and
@@ -67,6 +71,7 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                     crate::scenario::publish_rect("prefs:startup", choice.rect);
                 });
                 ui_kit::text(ui, tr!(app, "ui.on_startup_note"), ui_kit::Text::Note("startup"));
+                recent_files_rows(app, ui);
             });
         });
         ui_kit::settings_section(ui, "saving", tr!(app, "prefs.saving"), |ui| {
@@ -248,6 +253,42 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                     crate::crash_ui::open(app);
                 }
             });
+        });
+    });
+}
+
+/// Preferences › General › On startup: whether the start page's recent files scroll and, while they
+/// do, how far: one number for the rows and the grid, or one each.
+fn recent_files_rows(app: &mut SolveApp, ui: &mut egui::Ui) {
+    let scroll = setting::recent_files_scroll(app, ui);
+    crate::scenario::publish_target("prefs:recent_files_scroll", scroll.rect);
+    if !app.preferences.recent_files_scroll {
+        return;
+    }
+    recent_files_number(ui, "recent_files", tr!(app, "prefs.recent_files"), tr!(app, "prefs.recent_files_tip"), &mut app.preferences.recent_files);
+    let same = setting::recent_files_same(app, ui);
+    crate::scenario::publish_target("prefs:recent_files_same", same.rect);
+    if !app.preferences.recent_files_same {
+        let (label, tip) = (tr!(app, "prefs.recent_files_in_grid"), tr!(app, "prefs.recent_files_in_grid_tip"));
+        recent_files_number(ui, "recent_files_in_grid", label, tip, &mut app.preferences.recent_files_in_grid);
+    }
+}
+
+fn recent_files_number(ui: &mut egui::Ui, key: &str, label: &str, tip: &str, value: &mut u32) {
+    ui_kit::settings_row_help(ui, label, tip, |ui| {
+        ui_kit::settings_control_width(ui, Tokens::get().space_24 * 5.0, |ui| {
+            let choice = ui_kit::dropdown_menu(ui, format!("pref_{key}"), &value.to_string(), |ui| {
+                for count in RECENT_FILES {
+                    let label = count.to_string();
+                    let response = ui_kit::list_picker(ui, &label, &label, *value == count);
+                    crate::scenario::publish_target(&format!("prefs:{key}:{count}"), response.rect);
+                    if response.clicked() {
+                        *value = count;
+                        ui.close();
+                    }
+                }
+            });
+            crate::scenario::publish_target(&format!("prefs:{key}"), choice.rect);
         });
     });
 }

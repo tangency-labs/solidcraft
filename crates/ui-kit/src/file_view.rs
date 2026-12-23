@@ -86,6 +86,39 @@ pub struct SampleCard<'a> {
     pub thumbnail: Option<crate::PreviewArt>,
 }
 
+/// How the recent files fill the room a page has for them ([`FileView::recent_files`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RecentLayout {
+    grid: bool,
+    columns: usize,
+    row_height: f32,
+    /// The box's height inside its border.
+    height: f32,
+    /// How many of the files are shown.
+    count: usize,
+}
+
+impl RecentLayout {
+    /// `count` files as rows, or with `grid` as cards, in `room` points of the page's height. As many
+    /// whole rows as fit are always shown, a little taller where that uses up the room.
+    ///
+    /// With `scroll` the box scrolls on to that many files. In a short window it shrinks to
+    /// [`RECENT_MIN_ROWS`] rows, and the page scrolls where even they are more than the room.
+    pub fn new(ui: &Ui, room: f32, count: usize, grid: bool, scroll: Option<usize>) -> Self {
+        let t = Tokens::get();
+        let (columns, natural) = if grid { (recent_columns(ui.available_width()), recent_card_height()) } else { (1, t.file_recent_height) };
+        let least = (natural * count.div_ceil(columns) as f32).min(t.file_recent_height * RECENT_MIN_ROWS);
+        let height = (room - t.tertiary_border(t.file_border).width * 2.0).max(least);
+        // A hair over, so that a box made for whole rows holds them all.
+        let fitting = ((height / natural + 0.01).floor() as usize).max(1);
+        let count = scroll.unwrap_or(0).max(fitting * columns).min(count);
+        // Whole rows that fill the box share what is left under them; a list that scrolls or ends
+        // early keeps its rows as they are.
+        let row_height = if count.div_ceil(columns) == fitting { (height / fitting as f32).max(natural) } else { natural };
+        Self { grid, columns, row_height, height, count }
+    }
+}
+
 /// Shared start-page surfaces. Every allocation is bounded by the caller's width.
 pub struct FileView;
 
@@ -170,6 +203,57 @@ impl FileView {
         )
     }
 
+    /// The recent files in a box laid out by [`RecentLayout::new`]: rows as wide as the box, or columns
+    /// of cards. `entry` draws one ([`Self::recent_row`], [`Self::recent_card`]) at the size given, and
+    /// is called only for those in sight, so a long list costs no more than a short one.
+    pub fn recent_files(ui: &mut Ui, id: &str, layout: RecentLayout, mut entry: impl FnMut(&mut Ui, usize, Vec2)) {
+        let RecentLayout { grid, columns, row_height, height, count } = layout;
+        Self::recent_list(ui, |ui| {
+            let index_key = ui.scope_id().with("file_recent_index");
+            // Each view keeps its own place: an offset in rows means nothing among cards. The height
+            // holds on a page that scrolls too, where less than that may be left.
+            let area = egui::ScrollArea::vertical().id_salt((id, grid)).max_height(height).min_scrolled_height(height).auto_shrink([false, false]);
+            area.show_viewport(ui, |ui, viewport| {
+                let total = count.div_ceil(columns);
+                ui.set_height(row_height * total as f32);
+                // The rows in sight and one more at either end, so that Tab and Shift+Tab find the next
+                // file: only what is drawn takes the focus, and taking it scrolls the file into sight.
+                let first = ((viewport.min.y / row_height).floor() as usize).saturating_sub(1).min(total);
+                let last = ((viewport.max.y / row_height).ceil() as usize).saturating_add(1).clamp(first, total);
+                let rows = first..last;
+                ui.add_space(row_height * first as f32);
+                if !grid {
+                    ui.ctx().data_mut(|data| data.insert_temp(index_key, rows.start));
+                }
+                let size = vec2(dimension(ui.available_width()) / columns as f32, row_height);
+                for row in rows {
+                    ui.horizontal_top(|ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        for index in (row * columns..(row + 1) * columns).take_while(|index| *index < count) {
+                            entry(ui, index, size);
+                        }
+                    });
+                }
+            });
+        });
+    }
+
+    /// Icon toggles at the right end of a section's `title` row ([`Self::section_title`]), over the
+    /// right edge of what the section holds: `(icon, label, on)` each.
+    pub fn section_toggles(ui: &mut Ui, title: Rect, toggles: &[(&str, &str, bool)]) -> Vec<Response> {
+        let t = Tokens::get();
+        let step = t.control_height + t.space_2;
+        let left = title.right() + t.space_2 - step * toggles.len() as f32;
+        toggles
+            .iter()
+            .enumerate()
+            .map(|(index, (icon, label, on))| {
+                let center = pos2(left + step * index as f32 + t.control_height / 2.0, title.center().y);
+                super::actions::icon_toggle_at(ui, Rect::from_center_size(center, Vec2::splat(t.control_height)), icon, label, *on)
+            })
+            .collect()
+    }
+
     pub fn title(ui: &mut Ui, title: &str) {
         let t = Tokens::get();
         let galley = ui.painter().layout_no_wrap(title.to_owned(), crate::type_face::semibold(t.font_start_title), t.form_ink);
@@ -177,11 +261,19 @@ impl FileView {
         ui.painter().with_clip_rect(ui.clip_rect().intersect(rect)).galley(rect.min, galley, t.form_ink);
     }
 
-    pub fn section_title(ui: &mut Ui, title: &str) {
+    /// The section's title row; returns its rect, as wide as the section.
+    pub fn section_title(ui: &mut Ui, title: &str) -> Rect {
         let t = Tokens::get();
         let galley = ui.painter().layout_no_wrap(title.to_owned(), crate::type_face::semibold(t.font_intro), t.form_ink);
         let (rect, _) = ui.allocate_exact_size(vec2(dimension(ui.available_width()), galley.size().y), Sense::hover());
         ui.painter().with_clip_rect(ui.clip_rect().intersect(rect)).galley(rect.min, galley, t.form_ink);
+        rect
+    }
+
+    /// How tall [`Self::section_title`] draws `title`.
+    pub fn section_title_height(ui: &Ui, title: &str) -> f32 {
+        let t = Tokens::get();
+        ui.painter().layout_no_wrap(title.to_owned(), crate::type_face::semibold(t.font_intro), t.form_ink).size().y
     }
 
     pub fn tile_min_width() -> f32 {
@@ -323,8 +415,13 @@ impl FileView {
     }
 
     pub fn recent_row(ui: &mut Ui, id: &str, row: RecentRow<'_>) -> Response {
+        Self::recent_row_tall(ui, id, Tokens::get().file_recent_height, row)
+    }
+
+    /// [`Self::recent_row`] at the height its list gives it.
+    pub fn recent_row_tall(ui: &mut Ui, id: &str, height: f32, row: RecentRow<'_>) -> Response {
         let t = Tokens::get();
-        let (rect, response) = allocate(ui, id, ui.available_width(), t.file_recent_height, row.title);
+        let (rect, response) = allocate(ui, id, ui.available_width(), height, row.title);
         if response.hovered() || response.has_focus() {
             ui.painter().rect_filled(rect, t.radius_lg, t.hover);
         }
@@ -340,20 +437,7 @@ impl FileView {
         }
         let inner = rect.shrink2(vec2(t.space_14, t.space_8));
         let preview = Rect::from_min_size(inner.min, vec2(t.space_24 * 2.0, inner.height()).min(inner.size()));
-        let lit = response.hovered() || response.has_focus();
-        crate::file_preview(ui, response.id.with("preview"), preview, row.thumbnail, lit, 1.0);
-        if row.thumbnail.is_none() {
-            // A design whose picture could not be made shows a fainter box, so it reads as "no
-            // preview" rather than as one still being drawn.
-            let opacity = if row.thumbnail_failed { 0.4 } else { 1.0 };
-            crate::icons::paint_accented(
-                ui.painter(),
-                Rect::from_center_size(preview.center(), Vec2::splat(t.space_24.min(preview.height()))),
-                "box",
-                None,
-                opacity,
-            );
-        }
+        recent_picture(ui, &response, preview, &row);
         let left = (preview.right() + t.space_14).min(inner.right());
         let content = Rect::from_min_max(pos2(left, inner.top()), inner.max);
         // At narrow widths the same row keeps title and path, leaving optional metadata out.
@@ -425,10 +509,36 @@ impl FileView {
         }
     }
 
+    /// A recent file as a card of [`Self::recent_files`]' grid: its picture over its file name,
+    /// which gives up its middle when it is too long, so `_v2.step` stays in sight. Hovering says
+    /// what the row's other columns do.
+    pub fn recent_card(ui: &mut Ui, id: &str, size: Vec2, row: RecentRow<'_>) -> Response {
+        let t = Tokens::get();
+        let (rect, response) = allocate(ui, id, size.x, size.y, row.title);
+        if response.hovered() || response.has_focus() {
+            ui.painter().rect_filled(rect.shrink(t.space_4), t.radius_lg, t.hover);
+        }
+        let inner = rect.shrink(t.space_10);
+        let picture = Rect::from_min_max(inner.min, pos2(inner.right(), (inner.bottom() - t.space_6 - t.space_16).max(inner.top())));
+        recent_picture(ui, &response, picture, &row);
+        let name = Rect::from_min_max(pos2(inner.left(), picture.bottom() + t.space_6), inner.max);
+        paint_text_aligned(ui, name, row.title, crate::type_face::medium(t.font_label), t.form_ink, false, true);
+        let mut tip = format!("{}\n{}", row.title, row.path);
+        for line in [row.when, row.workspace, row.security.unwrap_or_default()].into_iter().filter(|line| !line.is_empty()) {
+            tip.push('\n');
+            tip.push_str(line);
+        }
+        response.backing_on_hover_text(tip)
+    }
+
+    /// How tall [`Self::sample_grid`] draws `samples` at the width there is.
+    pub fn sample_grid_height(ui: &Ui, samples: &[SampleCard<'_>]) -> f32 {
+        let (_, heights) = sample_rows(ui, samples);
+        heights.iter().sum::<f32>() + Tokens::get().file_grid_gap * heights.len().saturating_sub(1) as f32
+    }
+
     pub fn sample_grid(ui: &mut Ui, id: &str, samples: &[SampleCard<'_>]) -> Vec<Response> {
-        let (columns, width) = grid_geometry(ui.available_width(), Self::sample_min_width(), samples.len());
-        let heights: Vec<f32> =
-            samples.chunks(columns).map(|row| row.iter().map(|sample| sample_height(ui, width, sample)).fold(0.0, f32::max)).collect();
+        let (columns, heights) = sample_rows(ui, samples);
         let mut responses = Vec::with_capacity(samples.len());
         Self::grid(ui, id, Self::sample_min_width(), samples.len(), |ui, index, width| {
             if let Some(sample) = samples.get(index) {
@@ -622,6 +732,41 @@ fn grid_geometry(available: f32, min_width: f32, count: usize) -> (usize, f32) {
     let columns = (((available + gap) / (dimension(min_width).max(1.0) + gap)).floor() as usize).max(1).min(count.max(1));
     let width = ((available - gap * columns.saturating_sub(1) as f32) / columns as f32).max(0.0);
     (columns, width)
+}
+
+/// The fewest rows of recent files the list shrinks to in a short window ([`RecentLayout::new`]).
+const RECENT_MIN_ROWS: f32 = 3.0;
+
+/// The columns of the recent files' grid. Unlike [`grid_geometry`]'s they don't widen for a few
+/// files: a card is a small picture with a name, however many there are.
+fn recent_columns(available: f32) -> usize {
+    ((dimension(available) / (Tokens::get().space_24 * 6.5)).floor() as usize).max(1)
+}
+
+fn recent_card_height() -> f32 {
+    let t = Tokens::get();
+    t.space_10 * 2.0 + t.file_sample_image_height + t.space_6 + t.space_16
+}
+
+/// A recent file's picture, or the box that stands for it.
+fn recent_picture(ui: &mut Ui, response: &Response, rect: Rect, row: &RecentRow<'_>) {
+    let t = Tokens::get();
+    let lit = response.hovered() || response.has_focus();
+    crate::file_preview(ui, response.id.with("preview"), rect, row.thumbnail, lit, 1.0);
+    if row.thumbnail.is_none() {
+        // A design whose picture could not be made shows a fainter box, so it reads as "no
+        // preview" rather than as one still being drawn.
+        let opacity = if row.thumbnail_failed { 0.4 } else { 1.0 };
+        let icon = Rect::from_center_size(rect.center(), Vec2::splat(t.space_24.min(rect.height())));
+        crate::icons::paint_accented(ui.painter(), icon, "box", None, opacity);
+    }
+}
+
+/// The columns of the sample grid and the height of each of its rows, its tallest card's.
+fn sample_rows(ui: &Ui, samples: &[SampleCard<'_>]) -> (usize, Vec<f32>) {
+    let (columns, width) = grid_geometry(ui.available_width(), FileView::sample_min_width(), samples.len());
+    let heights = samples.chunks(columns).map(|row| row.iter().map(|sample| sample_height(ui, width, sample)).fold(0.0, f32::max)).collect();
+    (columns, heights)
 }
 
 fn sample_height(ui: &Ui, width: f32, sample: &SampleCard<'_>) -> f32 {

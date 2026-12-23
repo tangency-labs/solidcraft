@@ -72,6 +72,15 @@ macro_rules! general_preferences {
             /// How strongly a print face stands out in the viewport (#8429): the share of the section
             /// colour in its tint, 0 to 1; its outline follows. 0 draws no highlight.
             print_face_highlight: f32 = 0.2, PAGE_GENERAL, accept(0.0..=1.0);
+            /// How many recently opened files the start page's list scrolls to (`recent_files_scroll`).
+            recent_files: u32 = 50, PAGE_GENERAL, accept(1..=crate::home::MAX_RECENT as u32);
+            /// The same for its grid, when `recent_files_same` is off.
+            recent_files_in_grid: u32 = 200, PAGE_GENERAL, accept(1..=crate::home::MAX_RECENT as u32);
+            /// The grid scrolls to as many files as the rows do.
+            recent_files_same: bool = true, PAGE_GENERAL => check_id_help("prefs.recent_files_same", "prefs.recent_files_same_tip");
+            /// The start page's recent list scrolls by itself. Off: it shows the files that fit in the
+            /// window.
+            recent_files_scroll: bool = false, PAGE_GENERAL => check_id_help("prefs.recent_files_scroll", "prefs.recent_files_scroll_tip");
             /// Keep offering the single autosave after browser departure; disabling it also affects exits without a prompt.
             recover_after_browser_leave: bool = true, PAGE_GENERAL => check_id_help("prefs.recover_after_browser_leave", "prefs.recover_after_browser_leave_tip");
             /// Reopen the saved designs that were open when the app was last closed (#5542).

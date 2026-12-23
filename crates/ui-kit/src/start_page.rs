@@ -77,7 +77,8 @@ pub struct Start<'a, A> {
     pub recent_title: Label<'a>,
     /// Shown when there are no recent files.
     pub recent_empty: Label<'a>,
-    pub recent: Vec<Recent<'a, A>>,
+    /// The recent files, over the samples.
+    pub recent: Recents<'a, A>,
     pub samples_title: Label<'a>,
     pub samples: Vec<Sample<'a, A>>,
 }
@@ -107,6 +108,29 @@ pub struct Banner<'a, A> {
     pub discard: Option<(Label<'a>, A)>,
     /// A close (×) after the buttons, with its hover text: hides the banner, keeps the designs.
     pub close: Option<(Label<'a>, A)>,
+}
+
+/// The recent files: how many there are, and each one made when the page draws it. They fill the
+/// page down to the samples, which end at its bottom margin. Only those in sight are asked for, so
+/// a host can also tell from the calls which pictures are wanted.
+pub struct Recents<'a, A> {
+    pub count: usize,
+    pub entry: Box<dyn Fn(usize) -> Recent<'a, A> + 'a>,
+    /// Cards with a picture and a file name instead of rows.
+    pub grid: bool,
+    /// How many files the list scrolls to by itself; it shows more where more fit. Left out, it shows
+    /// what fits and doesn't scroll.
+    pub scroll: Option<usize>,
+    /// The switch between the two, over the list's right end: rows, then the grid.
+    pub views: [RecentView<'a, A>; 2],
+}
+
+/// One side of the recent files' view switch. `label` is its hover text and accessible name.
+pub struct RecentView<'a, A> {
+    pub id: Label<'a>,
+    pub icon: &'a str,
+    pub label: Label<'a>,
+    pub chosen: A,
 }
 
 pub struct Recent<'a, A> {
@@ -242,8 +266,11 @@ fn content<A>(ui: &mut egui::Ui, id: &str, heading: (&str, &str, Option<&str>), 
     let (title, hint, error) = heading;
     let mut body = Some(body);
     FileView::content(ui, narrow, |ui| {
+        let page_height = ui.available_height();
         egui::ScrollArea::vertical().id_salt(format!("{id}_content")).auto_shrink([false, false]).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
+            // The start section ends as far from the window's bottom edge as from its right one.
+            let page_bottom = ui.cursor().top() + page_height - (t.file_content_inset_x - t.file_content_inset_y).max(0.0);
             FileView::title(ui, title);
             ui.add_space(t.space_6);
             FileView::subtitle(ui, hint);
@@ -252,7 +279,7 @@ fn content<A>(ui: &mut egui::Ui, id: &str, heading: (&str, &str, Option<&str>), 
                 crate::text(ui, message, crate::Text::Error(&format!("{id}_status")));
             }
             match body.take() {
-                Some(Body::Start(start)) => start_content(ui, id, *start, chosen),
+                Some(Body::Start(start)) => start_content(ui, id, *start, page_bottom, chosen),
                 Some(Body::Tiles(tiles)) => tile_grid(ui, tiles, chosen),
                 Some(Body::Reviews(reviews)) => review_list(ui, id, reviews, chosen),
                 None => {}
@@ -274,7 +301,7 @@ fn tile_grid<A>(ui: &mut egui::Ui, tiles: Tiles<'_, A>, chosen: &mut Option<A>) 
     });
 }
 
-fn start_content<A>(ui: &mut egui::Ui, id: &str, start: Start<'_, A>, chosen: &mut Option<A>) {
+fn start_content<A>(ui: &mut egui::Ui, id: &str, start: Start<'_, A>, page_bottom: f32, chosen: &mut Option<A>) {
     let t = Tokens::get();
     let Start { banner, actions_title, actions, recent_title, recent_empty, recent, samples_title, samples } = start;
     if let Some(banner) = banner {
@@ -315,52 +342,32 @@ fn start_content<A>(ui: &mut egui::Ui, id: &str, start: Start<'_, A>, chosen: &m
     }
     FileView::section(ui, &actions_title, t.space_12, |ui| tile_grid(ui, actions, chosen));
     ui.add_space(t.file_section_gap);
-    FileView::section(ui, &recent_title, t.space_10, |ui| {
-        if recent.is_empty() {
+    let (shown, picks): (Vec<_>, Vec<_>) =
+        samples.into_iter().map(|sample| ((sample.title, sample.description, sample.icon, sample.thumbnail), sample.chosen)).unzip();
+    let cards: Vec<_> = shown
+        .iter()
+        .map(|(title, description, icon, thumbnail)| crate::SampleCard { title, description, icon: *icon, thumbnail: *thumbnail })
+        .collect();
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        let title = FileView::section_title(ui, &recent_title);
+        if recent.count > 0 {
+            recent_views(ui, title, recent.grid, recent.views, chosen);
+        }
+        ui.add_space(t.space_10);
+        if recent.count == 0 {
             FileView::detail(ui, &recent_empty);
             return;
         }
-        FileView::recent_list(ui, |ui| {
-            for (index, row) in recent.into_iter().enumerate() {
-                let row_id = format!("{id}:recent:{index}");
-                let response = FileView::recent_row(
-                    ui,
-                    &row_id,
-                    crate::RecentRow {
-                        title: &row.title,
-                        path: &row.path,
-                        when: &row.when,
-                        workspace: &row.kind,
-                        thumbnail: row.thumbnail,
-                        thumbnail_failed: row.thumbnail_failed,
-                        security: row.security.as_deref(),
-                    },
-                );
-                publish(&row_id, &response);
-                if crate::Menu::context_active(&response) {
-                    let mut menu = row.menu.into_iter().map(Some).collect::<Vec<_>>();
-                    let entries = menu.iter().filter_map(|entry| entry.as_ref().map(|(item, _)| item.clone())).collect::<Vec<_>>();
-                    if let Some(picked) = crate::Menu::context_items(&response, &entries)
-                        && let Some(index) = menu.iter().position(|entry| entry.as_ref().is_some_and(|(item, _)| item.id == picked.id))
-                        && let Some((_, action)) = menu.get_mut(index).and_then(Option::take)
-                    {
-                        *chosen = Some(action);
-                    }
-                }
-                if response.clicked() {
-                    *chosen = Some(row.chosen);
-                }
-            }
-        });
+        // What the samples under the list take, so that they end at the page's bottom margin.
+        let below = t.file_section_gap + FileView::section_title_height(ui, &samples_title) + t.space_10 + FileView::sample_grid_height(ui, &cards);
+        // A whole point less than there is: a rounded-up height would give the page a scroll bar.
+        let room = (page_bottom - ui.cursor().top() - below - 1.0).floor();
+        let layout = crate::RecentLayout::new(ui, room, recent.count, recent.grid, recent.scroll);
+        recent_files(ui, id, layout, recent.grid, &recent.entry, chosen);
     });
     ui.add_space(t.file_section_gap);
     FileView::section(ui, &samples_title, t.space_10, |ui| {
-        let (shown, picks): (Vec<_>, Vec<_>) =
-            samples.into_iter().map(|sample| ((sample.title, sample.description, sample.icon, sample.thumbnail), sample.chosen)).unzip();
-        let cards: Vec<_> = shown
-            .iter()
-            .map(|(title, description, icon, thumbnail)| crate::SampleCard { title, description, icon: *icon, thumbnail: *thumbnail })
-            .collect();
         let sample_id = format!("{id}:sample");
         let responses = FileView::sample_grid(ui, &sample_id, &cards);
         for ((index, response), pick) in responses.into_iter().enumerate().zip(picks) {
@@ -370,6 +377,60 @@ fn start_content<A>(ui: &mut egui::Ui, id: &str, start: Start<'_, A>, chosen: &m
             }
         }
     });
+}
+
+/// The switch between the recent files' rows and their grid, at the right end of the `title` row.
+fn recent_views<A>(ui: &mut egui::Ui, title: egui::Rect, grid: bool, views: [RecentView<'_, A>; 2], chosen: &mut Option<A>) {
+    let [rows, cards] = &views;
+    let responses = FileView::section_toggles(ui, title, &[(rows.icon, &rows.label, !grid), (cards.icon, &cards.label, grid)]);
+    for (response, view) in responses.into_iter().zip(views) {
+        publish(&view.id, &response);
+        if response.clicked() {
+            *chosen = Some(view.chosen);
+        }
+    }
+}
+
+fn recent_files<'a, A>(
+    ui: &mut egui::Ui,
+    id: &str,
+    layout: crate::RecentLayout,
+    grid: bool,
+    entry: &dyn Fn(usize) -> Recent<'a, A>,
+    chosen: &mut Option<A>,
+) {
+    let list_id = format!("{id}:recent");
+    let top = ui.cursor().min;
+    let width = ui.available_width();
+    FileView::recent_files(ui, &list_id, layout, |ui, index, size| {
+        let row = entry(index);
+        let row_id = format!("{list_id}:{index}");
+        let shown = crate::RecentRow {
+            title: &row.title,
+            path: &row.path,
+            when: &row.when,
+            workspace: &row.kind,
+            thumbnail: row.thumbnail,
+            thumbnail_failed: row.thumbnail_failed,
+            security: row.security.as_deref(),
+        };
+        let response = if grid { FileView::recent_card(ui, &row_id, size, shown) } else { FileView::recent_row_tall(ui, &row_id, size.y, shown) };
+        publish(&row_id, &response);
+        if crate::Menu::context_active(&response) {
+            let mut menu = row.menu.into_iter().map(Some).collect::<Vec<_>>();
+            let entries = menu.iter().filter_map(|entry| entry.as_ref().map(|(item, _)| item.clone())).collect::<Vec<_>>();
+            if let Some(picked) = crate::Menu::context_items(&response, &entries)
+                && let Some(index) = menu.iter().position(|entry| entry.as_ref().is_some_and(|(item, _)| item.id == picked.id))
+                && let Some((_, action)) = menu.get_mut(index).and_then(Option::take)
+            {
+                *chosen = Some(action);
+            }
+        }
+        if response.clicked() {
+            *chosen = Some(row.chosen);
+        }
+    });
+    solidcraft_ui_registry::publish_rect(&list_id, egui::Rect::from_min_size(top, vec2(width, ui.cursor().top() - top.y)));
 }
 
 fn review_list<A>(ui: &mut egui::Ui, id: &str, reviews: Reviews<'_, A>, chosen: &mut Option<A>) {
@@ -407,6 +468,7 @@ mod tests {
         Recent(usize),
         Forget(usize),
         ShowInFolder(usize),
+        Grid(bool),
         Sample(usize),
     }
 
@@ -414,7 +476,7 @@ mod tests {
     const HOST_ICON: egui::TextureId = egui::TextureId::User(7);
 
     /// A start page of plain data: no app, no design, no engine.
-    fn page(recent: usize, back: bool) -> Page<'static, Picked> {
+    fn page(recent: usize, grid: bool, back: bool) -> Page<'static, Picked> {
         let tile = |id: &'static str, icon, primary| Tile {
             id: id.into(),
             icon,
@@ -460,8 +522,9 @@ mod tests {
                 },
                 recent_title: "Recent".into(),
                 recent_empty: "Nothing yet".into(),
-                recent: (0..recent)
-                    .map(|i| Recent {
+                recent: Recents {
+                    count: recent,
+                    entry: Box::new(|i| Recent {
                         title: format!("part {i}").into(),
                         path: "~/part".into(),
                         when: "Just now".into(),
@@ -474,8 +537,16 @@ mod tests {
                             (crate::Item::action("forget", "Remove from list", "delete"), Picked::Forget(i)),
                             (crate::Item::action("folder", "Show in folder", "folder"), Picked::ShowInFolder(i)),
                         ],
-                    })
-                    .collect(),
+                    }),
+                    grid,
+                    scroll: None,
+                    views: [("list", false), ("grid", true)].map(|(icon, grid)| RecentView {
+                        id: format!("start:recent_view:{icon}").into(),
+                        icon,
+                        label: icon.into(),
+                        chosen: Picked::Grid(grid),
+                    }),
+                },
                 samples_title: "Samples".into(),
                 samples: (0..3)
                     .map(|i| Sample {
@@ -495,6 +566,8 @@ mod tests {
         ctx: egui::Context,
         screen: egui::Rect,
         recent: usize,
+        grid: bool,
+        scroll: Option<usize>,
         back: bool,
         chosen: Vec<Picked>,
     }
@@ -505,6 +578,8 @@ mod tests {
                 ctx: crate::test_support::context(),
                 screen: egui::Rect::from_min_size(egui::Pos2::ZERO, size),
                 recent,
+                grid: false,
+                scroll: Some(200),
                 back: true,
                 chosen: Vec::new(),
             };
@@ -515,9 +590,15 @@ mod tests {
         fn frame(&mut self, events: Vec<egui::Event>) -> egui::FullOutput {
             solidcraft_ui_registry::clear_handles();
             let input = egui::RawInput { screen_rect: Some(self.screen), focused: true, events, ..Default::default() };
-            let (recent, back) = (self.recent, self.back);
+            let (recent, grid, scroll, back) = (self.recent, self.grid, self.scroll, self.back);
             let chosen = &mut self.chosen;
-            crate::test_support::raw_frame(&self.ctx, input, |ui| chosen.extend(show(ui, page(recent, back))))
+            crate::test_support::raw_frame(&self.ctx, input, |ui| {
+                let mut page = page(recent, grid, back);
+                if let Body::Start(start) = &mut page.body {
+                    start.recent.scroll = scroll;
+                }
+                chosen.extend(show(ui, page));
+            })
         }
 
         fn at(name: &str) -> egui::Pos2 {
@@ -581,6 +662,211 @@ mod tests {
         }
     }
 
+    fn rect(name: &str) -> egui::Rect {
+        solidcraft_ui_registry::rect_of(name).unwrap_or_else(|| panic!("{name} was not drawn"))
+    }
+
+    /// The recent files' box takes the height the window has over, and the samples under it end as
+    /// far from the window's bottom edge as from its right one.
+    #[test]
+    fn start_page_recent_files_fill_the_window_down_to_the_samples() {
+        let mut heights = Vec::new();
+        for size in [egui::vec2(1400.0, 900.0), egui::vec2(1400.0, 1200.0), egui::vec2(2200.0, 1500.0)] {
+            for (recent, grid) in [(3, false), (200, false), (3, true), (200, true)] {
+                let mut drive = Drive::new(size, recent);
+                drive.grid = grid;
+                drive.frame(Vec::new());
+                let (list, sample) = (rect("start:recent"), rect("start:sample:2"));
+                let (right, bottom) = (size.x - sample.right(), size.y - sample.bottom());
+                assert!((right - bottom).abs() <= 2.5, "{size:?}, {recent} files, grid {grid}: {right} right, {bottom} bottom");
+                assert!((list.right() - sample.right()).abs() < 1.0, "the list and the samples share their right edge");
+                assert!(list.bottom() < sample.top());
+                if recent == 200 && !grid {
+                    heights.push(list.height());
+                }
+            }
+        }
+        assert!((heights[1] - heights[0] - 300.0).abs() < 1.5, "300 points more window are 300 more of the list: {heights:?}");
+    }
+
+    /// Too short for the page: the list keeps a few rows and the page scrolls to the samples.
+    #[test]
+    fn start_page_recent_files_keep_some_rows_in_a_short_window() {
+        let _drive = Drive::new(egui::vec2(1280.0, 500.0), 200);
+        assert!(rect("start:recent").height() >= Tokens::get().file_recent_height * 3.0);
+        assert!(rect("start:sample:0").top() >= rect("start:recent").bottom());
+        let _drive = Drive::new(egui::vec2(1280.0, 500.0), 2);
+        assert!(rect("start:recent").height() < Tokens::get().file_recent_height * 2.5, "two files need no more than two rows");
+    }
+
+    /// Only the files in sight are drawn, and the wheel over the list brings the others.
+    #[test]
+    fn start_page_recent_files_scroll_in_their_box() {
+        for grid in [false, true] {
+            let mut drive = Drive::new(egui::vec2(1400.0, 900.0), 200);
+            drive.grid = grid;
+            drive.frame(Vec::new());
+            let sample = rect("start:sample:0");
+            assert!(solidcraft_ui_registry::handle_at("start:recent:199").is_none(), "grid {grid}: a file out of sight is not drawn");
+            let over = rect("start:recent").center();
+            for _ in 0..60 {
+                drive.frame(vec![
+                    egui::Event::PointerMoved(over),
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: egui::vec2(0.0, -1000.0),
+                        phase: egui::TouchPhase::Move,
+                        source: egui::MouseWheelSource::Unknown,
+                        modifiers: Default::default(),
+                    },
+                ]);
+            }
+            assert!(solidcraft_ui_registry::handle_at("start:recent:0").is_none(), "grid {grid}: scrolled past the first file");
+            assert_eq!(rect("start:sample:0"), sample, "grid {grid}: the page itself stays");
+            drive.click("start:recent:199");
+            assert_eq!(drive.chosen, [Picked::Recent(199)], "grid {grid}");
+        }
+    }
+
+    fn wheel(at: egui::Pos2) -> Vec<egui::Event> {
+        vec![
+            egui::Event::PointerMoved(at),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, -40.0),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
+                modifiers: Default::default(),
+            },
+        ]
+    }
+
+    /// A short window scrolls in two places: over the list the wheel moves the files, and beside
+    /// it the page.
+    #[test]
+    fn start_page_wheel_moves_the_list_or_the_page_by_where_the_pointer_is() {
+        let mut drive = Drive::new(egui::vec2(1400.0, 600.0), 200);
+        let (list, row, title) = (rect("start:recent"), rect("start:recent:0"), rect("start:first"));
+        for _ in 0..4 {
+            drive.frame(wheel(list.left_top() + egui::vec2(60.0, 60.0)));
+        }
+        assert_eq!((rect("start:recent"), rect("start:first")), (list, title), "over the list the page stays");
+        assert!(solidcraft_ui_registry::rect_of("start:recent:0").is_none_or(|now| now.top() < row.top()), "the files move");
+        for _ in 0..4 {
+            drive.frame(wheel(rect("start:first").center()));
+        }
+        assert!(rect("start:recent").top() < list.top(), "beside the list the page moves");
+    }
+
+    /// How many of the recent files are drawn.
+    fn drawn() -> usize {
+        (0..200).filter(|i| solidcraft_ui_registry::handle_at(&format!("start:recent:{i}")).is_some()).count()
+    }
+
+    /// Without its own scrolling the list still fills the window, with as many whole rows as fit.
+    #[test]
+    fn start_page_recent_files_that_do_not_scroll_fill_the_window_with_whole_rows() {
+        for grid in [false, true] {
+            let mut counts = Vec::new();
+            for height in [1000.0, 1300.0, 2000.0] {
+                let mut drive = Drive::new(egui::vec2(1400.0, height), 200);
+                (drive.grid, drive.scroll) = (grid, None);
+                drive.frame(Vec::new());
+                let (list, sample) = (rect("start:recent"), rect("start:sample:2"));
+                assert!((height - sample.bottom() - (1400.0 - sample.right())).abs() <= 2.5, "grid {grid}, {height}: the margins match");
+                let last = rect(&format!("start:recent:{}", drawn() - 1));
+                assert!((list.bottom() - last.bottom()).abs() <= 2.5, "grid {grid}, {height}: {last:?} ends the list {list:?}");
+                counts.push(drawn());
+                for _ in 0..4 {
+                    drive.frame(wheel(list.center()));
+                }
+                assert!(solidcraft_ui_registry::handle_at("start:recent:0").is_some(), "grid {grid}, {height}: nothing scrolls");
+                assert_eq!(rect("start:recent"), list);
+            }
+            assert!(counts[0] < counts[1] && counts[1] < counts[2], "grid {grid}: a taller window shows more: {counts:?}");
+        }
+    }
+
+    /// A list that doesn't scroll shrinks to a few rows in a short window too, and the wheel over it
+    /// moves the page.
+    #[test]
+    fn start_page_recent_files_that_do_not_scroll_shrink_in_a_short_window() {
+        let mut drive = Drive::new(egui::vec2(1400.0, 600.0), 200);
+        drive.scroll = None;
+        drive.frame(Vec::new());
+        let list = rect("start:recent");
+        assert_eq!(drawn(), 3);
+        for _ in 0..4 {
+            drive.frame(wheel(list.left_top() + egui::vec2(60.0, 60.0)));
+        }
+        assert!(rect("start:recent").top() < list.top(), "the page moves");
+    }
+
+    /// Shift+Tab goes back through the files that are scrolled out of sight, as Tab goes on.
+    #[test]
+    fn start_page_recent_files_take_the_focus_backwards_past_the_first_in_sight() {
+        for grid in [false, true] {
+            let mut drive = Drive::new(egui::vec2(1400.0, 900.0), 200);
+            drive.grid = grid;
+            drive.frame(Vec::new());
+            let over = rect("start:recent").center();
+            for _ in 0..30 {
+                drive.frame(wheel(over));
+            }
+            for _ in 0..60 {
+                drive.frame(Vec::new());
+            }
+            let list = rect("start:recent");
+            let inside = |i: usize| solidcraft_ui_registry::rect_of(&format!("start:recent:{i}")).is_some_and(|row| row.top() >= list.top() - 1.0);
+            let first = (0..200).find(|i| inside(*i)).unwrap();
+            assert!(first > 0, "grid {grid}: scrolled");
+            drive.click(&format!("start:recent:{first}"));
+            let focus = |drive: &Drive| drive.ctx.memory(|memory| memory.focused());
+            let before = focus(&drive);
+            let tab =
+                |pressed| egui::Event::Key { key: egui::Key::Tab, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::SHIFT };
+            drive.frame(vec![tab(true), tab(false)]);
+            for _ in 0..60 {
+                drive.frame(Vec::new());
+            }
+            assert_ne!(focus(&drive), before);
+            assert!(inside(first - 1), "grid {grid}: the file before {first} has come into sight");
+        }
+    }
+
+    /// The number to scroll to never leaves the window half empty.
+    #[test]
+    fn start_page_recent_files_fill_a_window_with_more_room_than_the_number_to_scroll_to() {
+        let mut drive = Drive::new(egui::vec2(1400.0, 2000.0), 200);
+        drive.scroll = Some(5);
+        drive.frame(Vec::new());
+        assert!(drawn() > 20, "{}", drawn());
+        drive.screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 600.0));
+        drive.frame(Vec::new());
+        for _ in 0..60 {
+            drive.frame(wheel(rect("start:recent").left_top() + egui::vec2(60.0, 60.0)));
+        }
+        assert!(solidcraft_ui_registry::handle_at("start:recent:4").is_some());
+        assert!(solidcraft_ui_registry::handle_at("start:recent:5").is_none(), "in a short one the number ends the list");
+    }
+
+    #[test]
+    fn start_page_recent_view_switch_sits_over_the_right_end_of_the_list() {
+        let mut drive = Drive::new(egui::vec2(1400.0, 900.0), 2);
+        let (list, switch) = (rect("start:recent"), rect("start:recent_view:grid"));
+        assert!((switch.right() - list.right()).abs() < 1.0 && switch.bottom() <= list.top(), "{switch:?} over {list:?}");
+        drive.click("start:recent_view:grid");
+        drive.grid = true;
+        drive.frame(Vec::new());
+        assert!((rect("start:recent:0").top() - rect("start:recent:1").top()).abs() < 0.5, "cards share a row");
+        drive.click("start:recent_view:list");
+        drive.click("start:recent:1");
+        assert_eq!(drive.chosen, [Picked::Grid(true), Picked::Grid(false), Picked::Recent(1)]);
+        drive.recent = 0;
+        drive.frame(Vec::new());
+        assert!(solidcraft_ui_registry::handle_at("start:recent_view:grid").is_none(), "nothing to switch without recent files");
+    }
+
     #[test]
     fn start_page_tile_draws_the_hosts_texture_icon() {
         let mut drive = Drive::new(egui::vec2(1400.0, 900.0), 0);
@@ -641,7 +927,7 @@ mod tests {
             let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 900.0));
             let input = egui::RawInput { screen_rect: Some(screen), focused: true, events, ..Default::default() };
             crate::test_support::raw_frame(&ctx, input, |ui| {
-                let mut page = page(0, true);
+                let mut page = page(0, false, true);
                 if let Some(back) = page.back.as_mut() {
                     back.escape = false;
                 }

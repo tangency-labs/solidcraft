@@ -792,6 +792,7 @@ pub(crate) fn file_rows(app: &SolveApp) -> Vec<crate::ui_kit::Item> {
         .home
         .recent
         .iter()
+        .take(crate::home::MENU_RECENT)
         .enumerate()
         .map(|(i, path)| {
             let missing = if crate::home::available(app, path) { "" } else { " (missing)" };
