@@ -1605,7 +1605,7 @@ fn along_curve_at_once(body: &Body, path: &[crate::sweep::Curve]) -> Result<Body
 ///   a ball or such a prism (its envelope under such a motion is not built yet), a motion that does not move a ball, a
 ///   path that does not fit, a section the kernel refuses, loops not shown to bound what the
 ///   section sweeps, a region the kernel does not extrude (a hole in it close to the
-///   tolerance), and those of [`swept_volume_along_curve`] (a prism the motion does not
+///   tolerance), a result the kernel cannot read back ([`read_back`]), and those of [`swept_volume_along_curve`] (a prism the motion does not
 ///   move sweeps only itself, and is returned as itself);
 /// - [`Error::Cancelled`] and [`Error::OutOfFuel`], asked for all the while the region is built;
 /// - those of [`Body::to_record`].
@@ -1717,7 +1717,7 @@ pub fn swept_volume_moved(body: &Body, moves: &Moves) -> Result<Body> {
     if on_ends != 2 * loops.len() {
         return Err(Error::Unsupported(NOT_EXTRUDED));
     }
-    Ok(swept)
+    read_back(swept)
 }
 
 fn unsupported_moved() -> Error {
