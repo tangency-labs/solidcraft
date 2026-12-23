@@ -21194,12 +21194,15 @@ fn a_block_lofted_to_a_cylinder_its_walls_touch_shells_closed_and_open() {
 /// rectangle to the circle of radius `r` about (`l`, `c[0]`, `c[1]`), cut at +-`turn` and their
 /// supplements, and the circle's cylinder on by `pipe` where that is not 0. The sides are as
 /// SolidCraft hands them over: the rectangle's and the circle's low and high ones quartics, the
-/// low one's first half `low` as (y, z, weight) from the circle's middle.
+/// low one's first half `low` as (y, z, weight) from the circle's middle. The body starts
+/// from the block and takes the loft, or with `loft_first` the other way round, which orders its
+/// faces.
 fn block_lofted_to_a_circle(
     rect: [f64; 2],
     (l, c, r, turn): (f64, [f64; 2], f64, f64),
     low: [[f64; 3]; 6],
     pipe: f64,
+    loft_first: bool,
 ) -> Body {
     use crate::sweep::{extrude, loft, Curve, DraftCorner};
     let arc = |start: f64, end: f64| Curve::Arc {
@@ -21238,13 +21241,18 @@ fn block_lofted_to_a_circle(
     ];
     let neck = loft(&[square, circle], 1, true).unwrap();
     let block = make_box([-10.0, 0.0, 0.0], [10.0, rect[0], rect[1]]).unwrap();
-    let mut tools = vec![block];
+    let (first, second) = if loft_first {
+        (neck, block)
+    } else {
+        (block, neck)
+    };
+    let mut tools = vec![second];
     if pipe > 0.0 {
         let round = [arc(0.0, 2.0 * PI)];
         let corner = DraftCorner::Curvature;
         tools.push(extrude(&round, [1.0, 0.0, 0.0], pipe, 0.0, corner, true).unwrap());
     }
-    tools.into_iter().fold(neck, |b, tool| {
+    tools.into_iter().fold(first, |b, tool| {
         crate::boolean::boolean(b, tool, crate::BooleanOp::Union)
             .unwrap()
             .unwrap()
@@ -21310,7 +21318,7 @@ fn a_block_lofted_to_a_circle_shells_where_its_walls_turn_out_beside_a_corner() 
     ];
     let circle = (8.949, [9.881, 12.08], 11.625, 0.719_259_563_182_629_5);
     shells_to_cavities(
-        || block_lofted_to_a_circle([23.559, 20.632], circle, low, 0.0),
+        || block_lofted_to_a_circle([23.559, 20.632], circle, low, 0.0, true),
         Some([8.949, 9.881, 12.08]),
         8_952.549,
         &[(2.7, 4_369.454), (3.0, 3_984.692), (3.15, 3_800.796)],
@@ -21346,7 +21354,7 @@ fn a_block_lofted_to_a_cylinder_about_its_middle_shells_closed() {
     ];
     let circle = (72.496, [26.688, 25.89], 29.413, 0.770_212_226_111_632_9);
     shells_to_cavities(
-        || block_lofted_to_a_circle([53.376, 51.779], circle, low, 30.0),
+        || block_lofted_to_a_circle([53.376, 51.779], circle, low, 30.0, true),
         None,
         308_797.471,
         &[(1.0, 282_345.201), (1.01, 282_088.358), (1.3, 274_705.244)],
@@ -21357,8 +21365,9 @@ fn a_block_lofted_to_a_cylinder_about_its_middle_shells_closed() {
 /// side, so that two of the loft's walls run on flat from the block's along a line. The offset
 /// rules for a curved wall at a corner refuse these, and the shell without them builds: it is
 /// the first tried. The walls' volumes are main's (704e84bfe8c); the integral of
-/// [`shells_to_cavities`] (60 panels round) gives 4708.280, 870.114 and 488.603, within 3e-6 of
-/// the cavity.
+/// [`shells_to_cavities`] (60 panels round) gives 4708.280 at 0.5, 488.603 and 2287.271, within
+/// 5e-6 of the cavity. The block is joined first, as in the reported designs: with the loft
+/// first the rules build these too.
 #[test]
 fn a_block_lofted_to_a_circle_two_of_its_sides_touch_shells_closed() {
     all_fixes();
@@ -21385,37 +21394,10 @@ fn a_block_lofted_to_a_circle_two_of_its_sides_touch_shells_closed() {
     ];
     let circle = (46.051, [23.904, 15.508], 15.508, 0.575_494_677_515_451_7);
     shells_to_cavities(
-        || block_lofted_to_a_circle([47.809, 31.016], circle, low, 0.0),
+        || block_lofted_to_a_circle([47.809, 31.016], circle, low, 0.0, false),
         None,
         65_767.034,
-        &[(0.5, 65_767.034 - 4_708.418)],
-    );
-    let low = [
-        [-8.919_499_430_545_985, -3.877_835_209_042_520_3, 1.0],
-        [
-            -8.365_247_249_093_084,
-            -5.152_683_610_367_099,
-            0.959_068_478_874_732_1,
-        ],
-        [
-            -7.562_578_597_747_745,
-            -6.347_009_133_831_749,
-            0.937_485_792_031_012_7,
-        ],
-        [
-            -6.509_108_673_657_716,
-            -7.383_209_612_698_096,
-            0.936_089_634_179_655_8,
-        ],
-        [-2.840_861_965_724_542_4, -9.726, 0.996_230_373_801_336_5],
-        [0.0, -10.203_956_501_985_525, 1.019_647_319_135_924],
-    ];
-    let circle = (12.44, [22.371, 9.726], 9.726, 0.410_107_726_064_047_6);
-    shells_to_cavities(
-        || block_lofted_to_a_circle([44.742, 19.452], circle, low, 10.0),
-        None,
-        18_707.897_3,
-        &[(0.2, 18_707.897_3 - 870.137)],
+        &[(0.2, 65_767.034 - 1_910.267), (0.5, 65_767.034 - 4_708.418)],
     );
     let low = [
         [-7.771_780_625_901_602, -6.221_049_019_487_027, 1.0],
@@ -21439,10 +21421,38 @@ fn a_block_lofted_to_a_circle_two_of_its_sides_touch_shells_closed() {
     ];
     let circle = (10.11, [12.436_5, 9.955], 9.955, 0.675_025_248_973_079_6);
     shells_to_cavities(
-        || block_lofted_to_a_circle([24.873, 19.91], circle, low, 0.0),
+        || block_lofted_to_a_circle([24.873, 19.91], circle, low, 0.0, false),
         None,
         9_014.981_4,
         &[(0.2, 9_014.981_4 - 488.606)],
+    );
+    let low = [
+        [-9.761_642_960_045_723, -5.822_051_418_580_031, 1.0],
+        [
+            -9.018_612_939_592_506,
+            -7.067_865_522_026_889,
+            0.967_387_469_464_604,
+        ],
+        [
+            -8.056_669_229_163_187,
+            -8.206_214_499_622_625,
+            0.950_372_152_764_957,
+        ],
+        [
+            -6.883_497_930_574_1,
+            -9.176_414_190_724_998,
+            0.949_485_838_475_022,
+        ],
+        [-2.950_875_116_628_438, -11.366, 0.997_606_951_417_175],
+        [0.0, -11.821_310_843_607_9, 1.014_681_994_958_52],
+    ];
+    // turned as the first
+    let circle = (22.936, [19.057, 11.366], 11.366, 0.537_783_920_554_245);
+    shells_to_cavities(
+        || block_lofted_to_a_circle([38.114, 22.732], circle, low, 0.0, false),
+        None,
+        23_028.190,
+        &[(0.5, 23_028.190 - 2_287.362)],
     );
 }
 
