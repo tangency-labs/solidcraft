@@ -148,6 +148,7 @@ pub use group::MAX_GROUP_NAME;
 pub use group::Released;
 pub use group::SketchGroup;
 pub use link::FACE_OFFSET_TOLERANCE;
+pub use link::FaceOffsetSide;
 pub use link::HelixDirection;
 pub use link::HelixEnd;
 pub use link::HelixInput;

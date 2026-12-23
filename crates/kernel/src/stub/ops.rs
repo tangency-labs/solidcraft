@@ -1655,7 +1655,8 @@ pub fn offset_on_face(
     refused("offset on face")
 }
 
-/// [`offset_on_face`], to the other side of curves lying on the face than `toward` when `flip`.
+/// [`offset_on_face`], to the side of curves lying on the face that `toward` gives, or to the
+/// other side when `flip`.
 ///
 /// # Errors
 /// Always, in the stub build.
@@ -1664,7 +1665,7 @@ pub fn offset_on_face_to(
     _face: usize,
     _from: solidcraft_kernel_api::op_values::OffsetFrom<'_>,
     _distance: f64,
-    _toward: Vec3,
+    _toward: impl Into<solidcraft_kernel_api::op_values::OffsetToward>,
     _tolerance: f64,
     _flip: bool,
 ) -> Result<solidcraft_kernel_api::op_values::FaceOffset> {

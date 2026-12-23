@@ -1700,8 +1700,9 @@ pub(super) fn one_link(s: &mut Session, cmd: &str, kind: LinkKind, src: LinkSour
 /// Change link `link` of the active sketch, a link that makes only 3D curves and whose source
 /// `is_kind` accepts, to read `src` instead, and report it: one undo step, the link and its 3D
 /// curves keep their ids (constraints and features naming them stay), as Edit Text keeps a text's.
-/// `check` reads `src` in the model it is resolved against first (its refusal refuses the change),
-/// and its answer comes back with the link.
+/// `check` reads `src` in the model it is resolved against first, beside the source the link has
+/// (from which it may carry over what `src` leaves out); its refusal refuses the change, and its
+/// answer comes back with the link.
 ///
 /// A source sketch the link already read is read where it was captured, as the link's refresh
 /// reads it: an edit of the distance alone must not re-pin it to where its component stands now,
@@ -1711,9 +1712,9 @@ pub(super) fn relink<T>(
     s: &mut Session,
     cmd: &str,
     link: &str,
-    src: LinkSource,
+    mut src: LinkSource,
     is_kind: impl Fn(&LinkSource) -> bool,
-    check: impl FnOnce(&solidcraft_doc::ModelState, &LinkSource) -> std::result::Result<T, solidcraft_doc::DocError>,
+    check: impl FnOnce(&solidcraft_doc::ModelState, &LinkSource, &mut LinkSource) -> std::result::Result<T, solidcraft_doc::DocError>,
 ) -> Result<(LinkMade, T)> {
     let id = sketch_store::active(s).ok_or_else(|| EngineError::Other("no sketch is being edited".into()))?;
     sketch_store::update(s, id, |s, doc, sk| {
@@ -1746,7 +1747,7 @@ pub(super) fn relink<T>(
         };
         let reading = solidcraft_sketch::Link { source: src.clone(), sketch_placements: sketch_placements.clone(), ..old.clone() };
         let st = solidcraft_doc::project::state_for_link(captured, &st, &reading, frame.as_ref()).map_err(|e| bad(cmd, format!("{what}: {e}")))?;
-        let checked = check(&st, &src).map_err(|e| bad(cmd, e.to_string()))?;
+        let checked = check(&st, &old.source, &mut src).map_err(|e| bad(cmd, e.to_string()))?;
         let r = resolve_at(&doc, &vals, &st, &plane, old.kind, &src, frame.as_ref()).map_err(|e| bad(cmd, format!("{what}: {e}")))?;
         if !r.geom.is_empty() {
             return Err(bad(cmd, format!("{what} makes sketch curves, which this change does not keep")));

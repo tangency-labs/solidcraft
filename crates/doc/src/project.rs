@@ -17,10 +17,11 @@ use std::collections::BTreeMap;
 
 use cad_values::{Plane, Seg2, Vec2, Vec3};
 use solidcraft_geom::Mesh;
-use solidcraft_sketch::{CurveKind, Link, LinkGeom, LinkKind, LinkPlacement, LinkSource, Sketch, SurfaceDirection, WireCurve};
+use solidcraft_sketch::{CurveKind, FaceOffsetSide, Link, LinkGeom, LinkKind, LinkPlacement, LinkSource, Sketch, SurfaceDirection, WireCurve};
 
 use crate::eval::ModelState;
 use crate::expr::Value;
+use crate::kernel::{CurveSide, OffsetToward};
 use crate::{DocError, Document, Mat, PlaneRef, Result};
 
 /// Half length of the line an axis or plane projects to.
@@ -922,7 +923,7 @@ fn cache_lookup<'a>(
         // An offset from a sketch curve changes with that sketch; one from an edge of the face's
         // own body changes only with that body. Flip is refused from an edge: never cached, so the
         // refusal is not hidden by an unflipped offset's cached curves.
-        LinkSource::FaceOffset { body, at, from, distance, tolerance, flip } => {
+        LinkSource::FaceOffset { body, at, from, distance, tolerance, flip, .. } => {
             let LinkSource::Edge { body: of, at: edge } = from.as_ref() else { return None };
             if *flip || (!of.is_empty() && of != body) {
                 return None;
@@ -1780,7 +1781,7 @@ fn reversed(c: &WireCurve) -> Option<WireCurve> {
 /// face's body, and the kernel's result: its curves, how far they may be from the true offset,
 /// whether they are exact and whether the face's boundary cut them.
 pub fn face_offset(st: &ModelState, src: &LinkSource) -> Result<(LinkSource, f64, crate::kernel::FaceOffset)> {
-    let LinkSource::FaceOffset { body, at, from, distance, tolerance, flip } = src else {
+    let LinkSource::FaceOffset { body, at, from, distance, tolerance, flip, side } = src else {
         return Err(DocError::Invalid("not an offset curve".into()));
     };
     let lost = |what: &str| DocError::Invalid(format!("{what} no longer exists"));
@@ -1822,14 +1823,52 @@ pub fn face_offset(st: &ModelState, src: &LinkSource) -> Result<(LinkSource, f64
                 return Err(DocError::Invalid(format!("sketch curve {curve} has no exact form to offset")));
             }
             let curves: Vec<(solidcraft_kernel::api::record::brep::Curve, [f64; 2])> = pieces.into_iter().map(|w| (w.curve, w.interval)).collect();
-            let r = crate::kernel::offset_on_face_to(&target.body, face, crate::kernel::OffsetFrom::Curves(&curves), *distance, q, tol, *flip)?;
+            // The side kept from when the point was picked; without one, the side it is on now.
+            let toward = match side {
+                Some(FaceOffsetSide::Left) => OffsetToward::Side(CurveSide::Left),
+                Some(FaceOffsetSide::Right) => OffsetToward::Side(CurveSide::Right),
+                None => OffsetToward::Point(q),
+            };
+            let r = crate::kernel::offset_on_face_to(&target.body, face, crate::kernel::OffsetFrom::Curves(&curves), *distance, toward, tol, *flip)?;
             (from.as_ref().clone(), r)
         }
         _ => return Err(DocError::Invalid("an offset curve is taken from an edge of the face or a curve of another sketch lying on it".into())),
     };
-    let found =
-        LinkSource::FaceOffset { body: target.name.clone(), at: q, from: Box::new(from), distance: *distance, tolerance: *tolerance, flip: *flip };
+    let side = offset.side.map(|side| match side {
+        CurveSide::Left => FaceOffsetSide::Left,
+        CurveSide::Right => FaceOffsetSide::Right,
+    });
+    let found = LinkSource::FaceOffset {
+        body: target.name.clone(),
+        at: q,
+        from: Box::new(from),
+        distance: *distance,
+        tolerance: *tolerance,
+        flip: *flip,
+        side,
+    };
     Ok((found, size, offset))
+}
+
+/// Give `src`, the new values of the offset curve `old`, the side `old` keeps, when both have the
+/// same face point and are taken from the same curve: a change of the distance alone must not
+/// pick the side again from a point the curve has since moved past (#37146). A face point picked
+/// elsewhere, or another curve, picks its own side.
+pub fn keep_offset_side(st: &ModelState, old: &LinkSource, src: &mut LinkSource) {
+    let LinkSource::FaceOffset { body: old_body, at: old_at, from: old_from, side: Some(kept), .. } = old else { return };
+    let LinkSource::FaceOffset { body, at, from, side, .. } = src else { return };
+    if from != old_from {
+        return;
+    }
+    let Ok((bi, mesh)) = body_mesh(st, body, *at) else { return };
+    if st.bodies.get(bi).is_none_or(|b| b.name != *old_body) {
+        return;
+    }
+    // The link holds its point moved onto the face, so the new one is compared there.
+    let same = nearest_face(&mesh, *at).is_some_and(|(_, q, _)| q.dist(*old_at) <= mesh.bounds().diagonal() * 1e-6);
+    if same {
+        *side = Some(*kept);
+    }
 }
 
 /// A helix a [`LinkSource::Helix`] gives in `st`: the source as found again (the face's point
