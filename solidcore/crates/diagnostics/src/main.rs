@@ -38,6 +38,9 @@ struct Options {
     height: usize,
     /// How faces and edges are drawn.
     style: render::Style,
+    /// The mesh's chord tolerance (mm) in place of the display's 1/1000 of the body: a body of
+    /// several parts is one large body here, and its round faces show their facets.
+    chord: Option<f64>,
     /// The file is binary, not ASCII.
     binary: bool,
     /// Rebuild the UV trim curves on read instead of checking and fixing them.
@@ -47,7 +50,8 @@ struct Options {
 }
 
 const USAGE: &str = "usage: solidcore-diag FILE.smb [--out DIR] [--view AZ,EL] [--size WxH] \
-[--highlight F,..] [--see-through F,..] [--edges-above TOL] [--binary] [--rebuild] [--wireframe]";
+[--highlight F,..] [--see-through F,..] [--edges-above TOL] [--smooth-highlight DEG] [--chord MM] \
+[--binary] [--rebuild] [--wireframe]";
 
 fn main() -> ExitCode {
     match parse(std::env::args().skip(1)).and_then(|o| run(&o)) {
@@ -67,7 +71,7 @@ fn run(o: &Options) -> Result<(), String> {
     let mesh = if o.wireframe {
         body::wireframe(&edges)
     } else {
-        body::mesh(&mut body, &edges)?
+        body::mesh(&mut body, &edges, o.chord)?
     };
     let (picture, frame) = render::draw(&mesh, &edges, o.view, &o.style, o.width, o.height);
     let stem = o
@@ -108,7 +112,9 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
             highlight: Vec::new(),
             see_through: Vec::new(),
             edges_above: 1e-4,
+            smooth_highlight: 0.0,
         },
+        chord: None,
         binary: false,
         rebuild: false,
         wireframe: false,
@@ -128,6 +134,8 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
             "--highlight" => o.style.highlight = list(&value()?)?,
             "--see-through" => o.style.see_through = list(&value()?)?,
             "--edges-above" => o.style.edges_above = number(&value()?)?,
+            "--smooth-highlight" => o.style.smooth_highlight = number(&value()?)?,
+            "--chord" => o.chord = Some(number(&value()?)?),
             "--binary" => o.binary = true,
             "--rebuild" => o.rebuild = true,
             "--wireframe" => o.wireframe = true,

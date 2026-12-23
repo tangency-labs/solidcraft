@@ -32,6 +32,22 @@ fn shortening_preserves_true_length_and_fixed_paper_gap_at_every_scale() {
     }
 }
 
+/// An angle's edge keeps its direction across a break when it lies on one side of every band, or
+/// runs along the shortening axis; a slanted edge across a band is turned, and an edge with an end
+/// in a removed span has no direction to show (#34337).
+#[test]
+fn a_line_keeps_its_direction_unless_it_crosses_a_break_at_a_slant() {
+    let m = map(0.5, &[band(60.0, 140.0, 5.0)]);
+    let keeps = |a: [f64; 2], b: [f64; 2]| m.geometry().keeps_direction(Vec2::from(a), Vec2::from(b)).unwrap();
+    assert!(keeps([160.0, 50.0], [200.0, 10.0]), "a mitre beyond the band");
+    assert!(keeps([0.0, 0.0], [40.0, 30.0]), "a slant before the band");
+    assert!(keeps([0.0, 50.0], [160.0, 50.0]), "a long edge along the shortening axis, across the band");
+    assert!(keeps([200.0, 50.0], [0.0, 50.0]), "the same edge, reversed");
+    assert!(!keeps([40.0, 0.0], [160.0, 50.0]), "a slant across the band");
+    assert!(!keeps([0.0, 0.0], [100.0, 0.0]), "an end inside the removed span");
+    assert!(!keeps([10.0, 10.0], [10.0, 10.0]), "coincident ends");
+}
+
 #[test]
 fn exact_line_clipping_retains_both_sides_and_reversed_paths() {
     let m = map(0.5, &[band(60.0, 140.0, 5.0)]);
