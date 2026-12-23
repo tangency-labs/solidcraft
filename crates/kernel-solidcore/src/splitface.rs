@@ -780,6 +780,14 @@ impl ToolSide {
         let tied = least + JOINT_GAP + least * 1e-12;
         near.iter().filter(|(far, _)| *far <= tied).map(|(_, side)| *side).reduce(|a, b| if b.abs() > a.abs() { b } else { a }).unwrap_or(f64::NAN)
     }
+
+    /// The side of `p` that names a piece of Split Face: the offset from the first of the patches
+    /// nearest `p`, a corner's walls not weighed against each other as [`ToolSide::at`] does. A
+    /// saved design finds a split's pieces again by these names, so they stay what they were made
+    /// with: past a sharp corner the name can be the other side's, but always the same one.
+    fn naming(&self, p: Vec3) -> f64 {
+        self.patches.iter().filter_map(|m| m.near(p, None)).min_by(|a, b| a.0.total_cmp(&b.0)).map_or(f64::NAN, |(_, side)| side)
+    }
 }
 
 /// Whether a sketch curve's chain of segments closes on itself (its end on its start).
@@ -793,10 +801,11 @@ fn chain_closed(segs: &[Seg2]) -> bool {
 pub use solidcraft_kernel_api::picks::{FieldKind, PieceSides};
 
 /// Which side of each field of `tool` each of the faces `faces` of `split` (a body `tool` split
-/// with [`split_faces`]) lies on: the tool's field at a point inside the face, on its surface and
-/// inside its trims (SMLib's `CalculateAnInternalPoint`). Each piece of a split face lies wholly
-/// on one side of every field, so one point says which; a face that lies on a field says nothing,
-/// and nor does any piece about a closed 3D curve that turns no one way about its sweep.
+/// with [`split_faces`]) lies on: the tool's field ([`ToolSide::naming`]) at a point inside the
+/// face, on its surface and inside its trims (SMLib's `CalculateAnInternalPoint`). Each piece of a
+/// split face lies wholly on one side of every field, so one point says which; a face that lies on
+/// a field says nothing, and nor does any piece about a closed 3D curve that turns no one way about
+/// its sweep.
 pub fn split_piece_sides(split: &Body, faces: &[usize], tool: &SplitTool) -> Result<PieceSides> {
     let fields = ToolSide::fields(tool, &cutters(tool, &reach_of(split), Against::Faces { body: split, faces, solid: false })?)?;
     // Each patch's positive side is a sketch curve's left: inside a counter-clockwise loop,
@@ -850,7 +859,7 @@ pub fn split_piece_sides(split: &Body, faces: &[usize], tool: &SplitTool) -> Res
                 .zip(&kinds)
                 .map(|(field, (_, ahead))| {
                     let ahead = (*ahead)?;
-                    let side = field.at(p?);
+                    let side = field.naming(p?);
                     (side.is_finite() && side.abs() > tol).then_some((side > 0.0) == ahead)
                 })
                 .collect()
@@ -2357,29 +2366,6 @@ mod tests {
             for h in [0.0, 7.0] {
                 let got = offsets(&triangle, Some(Vec3::new(1.0, 0.0, 1.0)), Vec3::new(x + h, y, h));
                 assert!(got.iter().all(|s| (*s > 0.0) == inside && s.abs() > 1.0), "({x}, {y}) up {h}: {got:?}");
-            }
-        }
-    }
-
-    /// Split Face names its pieces by the same side: a top 4 wide, x 73 to 77 and y 57 to 90, cut
-    /// by the triangle's corner (75, 60). At x = 73 its walls are at y = 60 - 8/3 and 60 - 4/5, so
-    /// the piece inside is 2 · (8/3 - 4/5) / 2 = 28/15 of the 132. The other lies mostly past the
-    /// corner, where the wall along (0.6, 0.8) has it inside too.
-    #[test]
-    fn a_split_piece_past_a_sharp_corner_is_outside_the_loop() {
-        let b = box_solid(Vec3::new(73.0, 57.0, 0.0), Vec3::new(77.0, 90.0, 10.0)).unwrap();
-        let t = top(&b, 10.0);
-        for c in begun_anywhere(&polygon(&[[25.0, 40.0], [60.0, 40.0], [75.0, 60.0]])) {
-            let tool = SplitTool::Curves { plane: Plane::XY, curves: vec![c], along: None };
-            let (s, map) = split_faces_with_map(&b, &[t], &tool).unwrap();
-            let pieces: Vec<usize> = (0..map.len()).filter(|f| map[*f] == t).collect();
-            assert_eq!(pieces.len(), 2);
-            let faces = s.faces(0.01).unwrap();
-            let sides = split_piece_sides(&s, &pieces, &tool).unwrap();
-            for (f, side) in pieces.iter().zip(&sides.sides) {
-                let tip = faces[*f].area < 2.0;
-                assert!(rel(faces[*f].area, if tip { 28.0 / 15.0 } else { 132.0 - 28.0 / 15.0 }) < 1e-6, "{}", faces[*f].area);
-                assert_eq!(side.as_slice(), [Some(tip)], "the piece of {}", faces[*f].area);
             }
         }
     }
