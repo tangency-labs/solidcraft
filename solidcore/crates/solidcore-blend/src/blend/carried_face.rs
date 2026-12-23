@@ -300,8 +300,9 @@ pub fn behind_other(
     outline.push(at(near + room, -room * up));
     if up < 0.0 {
         // counter-clockwise, from the same corner as the other way round
-        outline.reverse();
-        outline.rotate_left(2);
+        let n = outline.len();
+        let turned = outline.iter().rev().cycle().skip(n.saturating_sub(2));
+        outline = turned.take(n).copied().collect();
     }
     BehindOther {
         x: across,
