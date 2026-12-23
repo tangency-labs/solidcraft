@@ -33506,6 +33506,126 @@ fn issue_34107_round_cut_rim_through_sphere_past_seam() {
     }
 }
 
+/// tangency-labs/solidcraft#ISSUE: a pocket of radius `R` and depth `h` under half a turn of a
+/// plate, its rim rounded by `t` and then its floor's edge by `f`, the ball rolling on past what is
+/// left of the wall (`h - t < f`) onto the rim's round. The wall's seam lies inside the floor
+/// round's band, and no contact line crosses it; the round builds with the seam left where it is,
+/// and wherever it lies.
+///
+/// The volume is the plate's less half a turn of the pocket's section (Pappus): over the floor
+/// the section's radius is `q + sqrt(f^2 - (z - f)^2)` up to the height `zt` where the two rounds
+/// touch, then `a - sqrt(t^2 - (z - zc)^2)`, with `zc = h - t`, `a = R + t`, `q` from the ball's
+/// centre at `t + f` from the rim round's, and `zt` on the line between the two centres.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form reference
+fn a_half_pocket_s_floor_rounds_past_its_wall_onto_the_rim_round_wherever_the_seam_is() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::sweep::{extrude, Curve, DraftCorner};
+    use solidcore_ops::BooleanOp;
+    use std::f64::consts::{PI, TAU};
+
+    all_fixes();
+    let block = |x: [f64; 2], y: [f64; 2], z: [f64; 2]| {
+        let corners = [
+            [x[0], y[0], z[0]],
+            [x[1], y[0], z[0]],
+            [x[1], y[1], z[0]],
+            [x[0], y[1], z[0]],
+        ];
+        let lines: Vec<Curve> = (0..4)
+            .map(|i| Curve::Line {
+                start: corners[i],
+                end: corners[(i + 1) % 4],
+            })
+            .collect();
+        extrude(
+            &lines,
+            [0.0, 0.0, 1.0],
+            z[1] - z[0],
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap()
+    };
+    // the integral of (c + side * sqrt(r^2 - (z - z0)^2))^2 over z from lo to hi
+    let squared = |c: f64, side: f64, r: f64, z0: f64, lo: f64, hi: f64| {
+        let root = |z: f64| {
+            let u: f64 = (z - z0).clamp(-r, r);
+            (u * (r * r - u * u).sqrt() + r * r * (u / r).asin()) / 2.0
+        };
+        let cube = |z: f64| (z - z0).powi(3) / 3.0;
+        (c * c + r * r) * (hi - lo) + 2.0 * c * side * (root(hi) - root(lo))
+            - (cube(hi) - cube(lo))
+    };
+    for (r, h, t, f) in [
+        (10.0, 1.0, 0.8, 0.5),
+        (10.0, 1.0, 0.95, 0.6),
+        (10.0, 3.0, 2.7, 1.8),
+        (20.0, 2.0, 0.8372, 2.1883),
+        (6.0, 3.0, 2.2375, 1.476),
+    ] {
+        let (zc, a): (f64, f64) = (h - t, r + t);
+        let q = a - ((t + f) * (t + f) - (f - zc) * (f - zc)).sqrt();
+        let zt = zc + (f - zc) * t / (t + f);
+        let pocket = PI / 2.0
+            * (squared(q, 1.0, f, f, 0.0, zt) + squared(a, -1.0, t, zc, zt, h));
+        let w = r + 4.0;
+        let want = 4.0 * w * w * 8.0 - pocket;
+        for seam in [0.0_f64, 30.0, 90.0, 150.0, 270.0] {
+            let label = format!("R {r} h {h} t {t} f {f}, seam at {seam} degrees");
+            let turn = seam.to_radians();
+            let floor = 8.0 - h;
+            let tool = extrude(
+                &[Curve::Arc {
+                    center: [0.0, 0.0, floor],
+                    axis: [0.0, 0.0, 1.0],
+                    reference: [turn.cos(), turn.sin(), 0.0],
+                    radius: r,
+                    start: 0.0,
+                    end: TAU,
+                }],
+                [0.0, 0.0, 1.0],
+                h + 1.0,
+                0.0,
+                DraftCorner::default(),
+                true,
+            )
+            .unwrap();
+            let plate = block([-w, w], [-w, w], [0.0, 8.0]);
+            let cut = boolean(plate, tool, BooleanOp::Subtract).unwrap().unwrap();
+            let fill = block([-w, w], [-w, 0.0], [floor, 8.0]);
+            let body = boolean(cut, fill, BooleanOp::Union).unwrap().unwrap();
+            // the whole arc, in as many edges as the seam leaves it
+            for (z, size) in [(8.0, t), (floor, f)] {
+                let on = |deg: f64| {
+                    let at = deg.to_radians();
+                    [r * at.cos(), r * at.sin(), z]
+                };
+                let mut edges = solidcore_ops::pick::edges(
+                    &body,
+                    &[on(10.0), on(60.0), on(120.0), on(170.0)],
+                    1e-4,
+                )
+                .unwrap()
+                .unwrap();
+                edges.sort_unstable();
+                edges.dedup();
+                blend(&body, Blend::Round, &edges, &[size], &[], Corners::Filled)
+                    .unwrap_or_else(|e| panic!("{label}: round {size} refused: {e:?}"));
+            }
+            let report = body.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{label}: {}", report.text);
+            assert_eq!(body.solid_count().unwrap(), 1, "{label}");
+            let got = volume(&body);
+            assert!(
+                (got - want).abs() < 3e-7 * want,
+                "{label}: volume {got}, closed form {want}"
+            );
+        }
+    }
+}
+
 /// T-6526: a concave round where a cylinder R11 stands out of a block's front face, the
 /// cylinder's ends rounded R3 into the block's end faces. The round's chain runs along the
 /// cylinder, then on along each end's rim round (a torus) down to the end face x = -50 (and
