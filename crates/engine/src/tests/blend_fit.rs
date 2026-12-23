@@ -2000,6 +2000,33 @@ fn a_round_at_a_spheres_pole_saved_by_0_69_0_rebuilds_as_saved() {
     assert!((volume(&mut fresh) - saved).abs() < 1e-3, "built fresh: {}", volume(&mut fresh));
 }
 
+/// `pole-arcs-round-0.69.0.sc` was saved by SolidCraft 0.69.0 (#36945): the sphere of 50 joined
+/// with the box turned towards -X, the two arcs that meet at the pole rounded 4, which 0.69.0
+/// built 1.08 mm3 short. It opens as saved and is said to have come out differently; Undo shows
+/// the rebuilt body. The sphere is the same all round, so that body has the volume of the same
+/// corner turned towards +X, where the box's side lies on the sphere's seam.
+#[test]
+fn a_round_of_two_arcs_at_a_spheres_pole_saved_by_0_69_0_rebuilds_as_the_turned_one() {
+    let mut twin = Session::default();
+    run(&mut twin, "solid.sphere", json!({"radius": 50}));
+    run(&mut twin, "solid.box", json!({"length": 20, "width": 20, "height": 75, "operation": "join"}));
+    run(&mut twin, "solid.fillet", json!({"edges": [[8, 0, 49.35585071701227], [0, 8, 49.35585071701227]], "radius": 4}));
+    let want = volume(&mut twin);
+
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/pole-arcs-round-0.69.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path.to_string_lossy()}));
+    let saved = volume(&mut opened);
+    assert!(want - saved > 1.0, "0.69.0 saved it short: {saved} vs {want}");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Body1 came out differently"), "{said}");
+    assert!((volume(&mut opened) - saved).abs() < 1e-6, "kept as saved");
+    run(&mut opened, "edit.undo", json!({}));
+    assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
+    let got = volume(&mut opened);
+    assert!((got - want).abs() <= 1e-7 * want, "rebuilt: {got} vs {want}");
+}
+
 fn drafted_tray_fixture(name: &str) -> String {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(name).to_string_lossy().into_owned()
 }
