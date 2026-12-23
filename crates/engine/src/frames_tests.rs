@@ -1224,6 +1224,19 @@ fn refused(s: &mut Session, id: &str, p: Value) -> String {
     err
 }
 
+#[test]
+fn between_faces_requires_the_same_placement_before_mapping_to_the_definition() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name":"Part"}));
+    run(&mut s, "solid.box", json!({"length":40,"width":30,"height":10,"body_name":"Block"}));
+    let copy = run(&mut s, "occurrence.copy", json!({"component":"Part"}))["occurrence"].as_u64().unwrap();
+    run(&mut s, "occurrence.move", json!({"occurrence":copy,"space":"world","translate":[0,100,0]}));
+    let err = refused(&mut s, "solid.fillet", json!({"between_faces":[[20,15,10],[20,100,5]],"radius":2}));
+    assert!(err.contains("same placement"), "{err}");
+    run(&mut s, "solid.fillet", json!({"between_faces":[[20,115,10],[20,100,5]],"radius":2}));
+    assert_eq!(blend_edges(&s), vec![Vec3::new(20., 0., 10.)]);
+}
+
 /// A 1 mm chamfer of a 40 mm edge between square faces.
 const CUT: f64 = 20.0;
 /// A box 40 x 30 x 10.
