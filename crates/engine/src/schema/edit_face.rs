@@ -300,6 +300,9 @@ pub struct MoveInFormParams {
     /// `surface` (default) moves the points on the surface, as a drag does; `control` the cage's own.
     #[serde(default)]
     pub points: Option<MovedPoints>,
+    /// Where each point goes before the move, in the world: a turn or scale made in the same step.
+    #[serde(default)]
+    pub positions: Option<Vec<[f64; 3]>>,
 }
 
 /// Which points a move in Form mode is given for.

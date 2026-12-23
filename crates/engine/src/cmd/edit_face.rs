@@ -79,7 +79,8 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params(
             "vertices: [point numbers in the Form]; by: [x,y,z] numbers in mm or length expressions, along axes; weights?: 0..1 for each \
              point, how much of the move it takes (1); axes?: three unit directions at right angles, in the world (X, Y, Z); points?: \
-             surface (default: the points on the surface, as a drag moves them) | control. Only while Edit Face is open in Form \
+             surface (default: the points on the surface, as a drag moves them) | control; positions?: [[x,y,z]] where each point goes \
+             first, in the world (a turn or scale made in the same step). Only while Edit Face is open in Form \
              mode: Finish keeps the expressions in the Edit Face, so it follows the design's parameters. One Form undo step",
         ),
 ];
@@ -216,7 +217,7 @@ fn move_in_form(s: &mut Session, p: &Value) -> Result<Value> {
     let by = p.by.exprs(&s.doc);
     let form = s.forms_prototype.as_deref_mut().ok_or_else(|| bad(cmd, "no Form is being edited"))?;
     form.require_editable()?;
-    form.move_by_expressions(&s.doc, &p.vertices, &weights, by, axes, control)?;
+    form.move_by_expressions(&s.doc, &p.vertices, &weights, by, axes, control, p.positions.as_deref())?;
     Ok(form.inspect())
 }
 

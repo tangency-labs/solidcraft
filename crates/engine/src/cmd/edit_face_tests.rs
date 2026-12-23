@@ -639,3 +639,92 @@ fn an_edit_face_saved_by_a_release_opens_and_rebuilds_as_before() {
         box_is(&s, file, 1600.0);
     }
 }
+
+/// The open Edit Face of [`box_and_lift`]'s top, all its points up by `lift`.
+fn lift_in_form(s: &mut Session) -> Vec<usize> {
+    box_and_lift(s);
+    let opened = run(s, "form.edit_face", json!({"face": TOP, "body": "Box", "freeform": true}));
+    let ids: Vec<usize> = (0..opened["points"].as_array().unwrap().len()).collect();
+    run(s, "form.edit_face.move", json!({"vertices": ids, "by": [0, 0, "lift"], "points": "control"}));
+    ids
+}
+
+/// An autosave of an open Edit Face brings back the face it edits and its expressions, those Undo
+/// and Redo bring back too: Finish makes the Edit Face (100 mm² x 12 mm), which follows. A saved
+/// source whose net or moves don't fit its cage is refused.
+#[test]
+fn an_autosaved_edit_face_comes_back_with_its_expressions() {
+    let mut s = Session::default();
+    let ids = lift_in_form(&mut s);
+    run(&mut s, "form.edit_face.move", json!({"vertices": ids, "by": [0, 0, "2 * lift"], "points": "control"}));
+    run(&mut s, "form.prototype.undo", json!({}));
+    let bytes = crate::recovery::capture_bytes(&s).unwrap();
+    let mut back = crate::recovery::restore_bytes(&bytes, None).unwrap();
+    let kept = |s: &Session| s.forms_prototype.as_ref().unwrap().driven.clone();
+    assert_eq!(kept(&back), kept(&s));
+    assert_eq!(back.forms_prototype.as_ref().unwrap().edit_face, s.forms_prototype.as_ref().unwrap().edit_face);
+    run(&mut back, "form.prototype.redo", json!({}));
+    assert_eq!(kept(&back).len(), 2);
+    run(&mut back, "form.prototype.undo", json!({}));
+    run(&mut back, "form.prototype.commit", json!({}));
+    box_is(&back, "lift 2", 1200.0);
+    set_lift(&mut back, "5 mm");
+    box_is(&back, "lift 5", 1500.0);
+
+    use crate::forms_prototype::draft::Draft;
+    let draft = Draft::capture(s.forms_prototype.as_ref().unwrap(), false).encode().unwrap();
+    let draft: Value = serde_json::from_slice(&draft).unwrap();
+    assert!(Draft::restore(&s, &serde_json::to_vec(&draft).unwrap()).is_ok());
+    for (at, wrong) in [
+        ("/edit_face/count/0", json!(9)),
+        ("/edit_face/point_of/0", json!(999)),
+        ("/edit_face/start", json!([])),
+        ("/edit_face", Value::Null),
+        ("/source/driven/0/shares/0/0", json!(999)),
+        ("/source/driven/0/by/0", json!("1".repeat(5000))),
+    ] {
+        let mut bad = draft.clone();
+        *bad.pointer_mut(at).unwrap() = wrong;
+        assert!(Draft::restore(&s, &serde_json::to_vec(&bad).unwrap()).is_err(), "{at}");
+    }
+}
+
+/// A parameter renamed while Edit Face is open is renamed in its moves, undone ones too; a rename
+/// refused with the rest of its command is not; and it can't be deleted from under them.
+#[test]
+fn an_open_edit_face_follows_its_parameters_name() {
+    let mut s = Session::default();
+    lift_in_form(&mut s);
+    let named = |s: &Session| s.forms_prototype.as_ref().unwrap().driven[0].by[2].to_string();
+    let refused = s.execute("parameters.change", &json!({"name": "lift", "new_name": "up", "expression": "no_such_name + 1"}));
+    assert!(refused.is_err());
+    assert_eq!(named(&s), "lift");
+    let deleted = s.execute("parameters.delete", &json!({"name": "lift"}));
+    assert!(deleted.is_err_and(|e| e.to_string().contains("the open Edit Face")));
+    run(&mut s, "form.prototype.undo", json!({}));
+    run(&mut s, "parameters.rename", json!({"name": "lift", "new_name": "rise"}));
+    run(&mut s, "form.prototype.redo", json!({}));
+    assert_eq!(named(&s), "rise");
+    run(&mut s, "form.prototype.commit", json!({}));
+    box_is(&s, "rise 2", 1200.0);
+    run(&mut s, "parameters.change", json!({"name": "rise", "expression": "5 mm"}));
+    box_is(&s, "rise 5", 1500.0);
+}
+
+/// A cage point half a millimetre from the farthest place one may be still moves back in by an
+/// expression, and a move past it is refused.
+#[test]
+fn a_move_by_an_expression_is_limited_only_where_it_goes() {
+    for points in ["control", "surface"] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Box"}));
+        let opened = run(&mut s, "form.edit_face", json!({"face": TOP, "body": "Box", "freeform": true}));
+        let far = json!([99_999.5, 0, 0]);
+        assert!(opened["points"].as_array().unwrap().len() > 1);
+        run(&mut s, "form.prototype.set_vertices", json!({"vertices": [0], "positions": [far]}));
+        run(&mut s, "form.edit_face.move", json!({"vertices": [0], "by": ["-0.1 mm", 0, 0], "points": points}));
+        let x = s.forms_prototype.as_ref().unwrap().control_positions()[0].x;
+        assert!(x < 99_999.5, "{points}: {x}");
+        assert!(s.execute("form.edit_face.move", &json!({"vertices": [0], "by": ["9 mm", 0, 0], "points": points})).is_err());
+    }
+}

@@ -77,7 +77,8 @@ pub(crate) struct RepairContext {
 
 /// The face a Form-mode Edit Face edits, and its net as the cage started: Finish turns each cage
 /// point's move into the moves of the net points it stands for.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EditFaceSource {
     /// The body, by its model name.
     pub body: String,

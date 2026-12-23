@@ -384,15 +384,16 @@ fn keeps_expressions(app: &SolveApp) -> bool {
     combine_preview::edit_face(app)
         && app.forms_prototype.controls.translation.iter().any(|text| !solidcraft_engine::doc::expr::references(text).is_empty())
 }
-/// The exact move of an open Edit Face, kept as the expressions typed.
-fn move_by_expressions(app: &mut SolveApp, targets: soft_selection::Targets, dirs: [Vec3; 3]) {
+/// The exact move of an open Edit Face, kept as the expressions typed, with the points put at
+/// `first` before it (the turn or scale beside it) in the same step.
+fn move_by_expressions(app: &mut SolveApp, targets: soft_selection::Targets, dirs: [Vec3; 3], first: Option<Vec<[f64; 3]>>) {
     // A plain number is in mm here, as in the fields' other uses.
     let by = app.forms_prototype.controls.translation.clone().map(|text| match text.trim().parse::<f64>() {
         Ok(number) => json!(number),
         Err(_) => json!(text),
     });
     let points = if targets.control { "control" } else { "surface" };
-    let params = json!({"vertices": targets.indices, "weights": targets.weights, "by": by, "axes": dirs.map(|d| [d.x, d.y, d.z]), "points": points});
+    let params = json!({"vertices": targets.indices, "weights": targets.weights, "by": by, "axes": dirs.map(|d| [d.x, d.y, d.z]), "points": points, "positions": first});
     run(app, "form.edit_face.move", params);
 }
 pub(super) fn output(app: &mut SolveApp, ui: &mut egui::Ui) {
@@ -704,7 +705,7 @@ fn transform(app: &mut SolveApp, ctx: &egui::Context) {
     // the same centre, as one transform makes them.
     let kept = keeps_expressions(app);
     if kept && r.iter().all(|v| *v == 0.0) && s.iter().all(|v| *v == 1.0) {
-        move_by_expressions(app, targets, dirs);
+        move_by_expressions(app, targets, dirs, None);
         return;
     }
     let t = if kept { [0.0; 3] } else { t };
@@ -718,6 +719,10 @@ fn transform(app: &mut SolveApp, ctx: &egui::Context) {
         app.set_status(tr!(app, "forms.prototype.invalid_number").to_owned(), true);
         return;
     };
+    if kept {
+        move_by_expressions(app, targets, dirs, Some(positions));
+        return;
+    }
     let command = if targets.control { "form.prototype.set_vertices" } else { "form.prototype.set_surface_vertices" };
     let params = json!({"vertices":targets.indices,"positions":positions});
     if app.session.forms_prototype.as_ref().is_some_and(|form| form.needs_fitted_transform()) {
@@ -725,8 +730,8 @@ fn transform(app: &mut SolveApp, ctx: &egui::Context) {
         finish::command(app, ctx, command, params);
         #[cfg(target_arch = "wasm32")]
         transform_job::one_shot(app, ctx, if targets.control { FormTargetSpace::Control } else { FormTargetSpace::Surface }, params);
-    } else if run(app, command, params) && kept {
-        move_by_expressions(app, targets, dirs);
+    } else {
+        run(app, command, params);
     }
 }
 
@@ -876,11 +881,19 @@ mod tests {
             draw(crate::test_support::pointer(at, true));
             draw(crate::test_support::pointer(at, false));
             draw(Vec::new());
-            assert!(app.status.is_none(), "{by}: {:?}", app.status);
         };
         apply(&mut app, "1", "1");
+        assert!(app.status.is_none(), "{:?}", app.status);
         assert!(app.session.forms_prototype.as_ref().unwrap().driven.is_empty(), "a plain distance keeps no expression");
+        // Past the cage's reach: the scale beside the distance is refused with it.
+        app.run("parameters.change", json!({"name": "lean", "expression": "200000 mm"})).unwrap();
+        let before = app.session.forms_prototype.as_ref().unwrap().cage.clone();
         apply(&mut app, "lean", "1.5");
+        assert!(app.status.is_some(), "a move out of reach is refused");
+        assert_eq!(app.session.forms_prototype.as_ref().unwrap().cage, before);
+        app.run("parameters.change", json!({"name": "lean", "expression": "2 mm"})).unwrap();
+        apply(&mut app, "lean", "1.5");
+        assert!(app.status.is_none(), "{:?}", app.status);
         let driven = app.session.forms_prototype.as_ref().unwrap().driven.clone();
         assert_eq!(driven.iter().map(|d| d.by[0].as_str()).collect::<Vec<_>>(), ["lean"]);
         assert!(crate::scenario::handle_at("forms_kept_move").is_some(), "the kept move is listed");

@@ -6097,7 +6097,9 @@ impl Session {
         // checks them on the whole history, as a delete does (#3471).
         let rolled_back_before = (spec.id == "timeline.suppress" && self.doc.marker.is_some()).then(|| (self.doc.clone(), self.model.clone()));
         // Before anything changes: a refusal leaves the session exactly as it was.
-        let form_before = (spec.id.starts_with("form.")
+        // A parameter's rename also renames it in the open Edit Face's moves.
+        let renames_in_form = spec.id.starts_with("parameters.") && self.forms_prototype.as_ref().is_some_and(|form| form.keeps_expressions());
+        let form_before = ((spec.id.starts_with("form.") || renames_in_form)
             && !matches!(spec.id, "form.prototype.inspect" | "form.prototype.validate" | "form.blend.export"))
         .then(|| self.forms_prototype.clone());
         if let Some(form) = &form_before {
