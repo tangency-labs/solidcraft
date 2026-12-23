@@ -451,6 +451,40 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"deleted": ids::encode(id)}))
 }
 
+/// Resolve a view reference once, with ids taking priority over display labels.
+pub(crate) fn resolve_view_label(s: &Session, cmd: &str, given: &str) -> Result<u64> {
+    let given = given.trim();
+    let d = s.drawing(cmd)?;
+    if let Some(view) = ids::decode(given).and_then(|id| d.view(id)) {
+        return Ok(view.id);
+    }
+    // Check every text form together: a name must not hide another view's label.
+    let matches: Vec<_> = d
+        .views
+        .iter()
+        .filter(|view| {
+            view.saved_name().is_some_and(|name| name.trim() == given)
+                || view.called().is_some_and(|label| label.trim() == given)
+                || view_label(d, view).trim() == given
+        })
+        .collect();
+    if let [view] = matches.as_slice() {
+        return Ok(view.id);
+    }
+    // An unknown view keeps the refusal it always had; the labels follow it.
+    let reason = if matches.is_empty() { format!("the drawing has no view {given}") } else { format!("ambiguous view label `{given}`") };
+    let candidates: Vec<_> = if matches.is_empty() { d.views.iter().collect() } else { matches };
+    let labels: Vec<_> = candidates
+        .iter()
+        .take(8)
+        .map(|view| {
+            let label = view.saved_name().map(str::to_string).or_else(|| view.called()).unwrap_or_else(|| view_label(d, view));
+            format!("{label} ({})", ids::encode(view.id))
+        })
+        .collect();
+    Err(bad(cmd, format!("{reason}; candidate labels (up to 8): {}", labels.join(", "))))
+}
+
 /// What view `view` is called until views have saved names: which way it looks, where it sits of
 /// the view it is made from, or what it is a section of (`Front`, `Right of Front`, `Section of
 /// Front`, `Pictorial above right of Front`, `Auxiliary of Right of Front`).
@@ -703,7 +737,7 @@ fn title_block_cells(s: &Session, tree: &mut Tree<'_>, d: &Drawing, at: usize) -
     // Laid out for its notes only: nothing is placed on a sheet here.
     // `Drawing::validate` checks the layout, so an error here is a drawing that skipped it.
     let block = match d.sheets.get(at) {
-        Some(sheet) => sheet.title_block.as_ref().zip(sheet.title_block_layout()?),
+        Some(sheet) => sheet.title_block.as_ref().zip(d.sheet_title_block_layout(sheet)?),
         None => None,
     };
     let notes = block
@@ -736,6 +770,7 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
     s.edit_drawing(cmd, |d| {
         if let Some(profile) = request.profile {
             d.drafting_profile = Some(profile.0);
+            d.use_profile_zones();
         }
         if let Some(name) = request.name {
             d.name = name;
