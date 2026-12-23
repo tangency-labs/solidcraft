@@ -1995,6 +1995,55 @@ fn export_save_callback_queues_for_the_dialogs_original_session() {
     assert!(h.app.control_held.is_empty(), "a dismissed dialog cannot queue an export");
 }
 
+/// Run pressed before the dialog hook has answered waits for it and sends the values it gives, not
+/// those the form opened with (a plugin's 5 mm depth became 1.5 mm, with no message). A hook that
+/// fails lets the form's own values run, and Cancel runs nothing.
+#[test]
+fn run_waits_for_the_dialog_hooks_answer() {
+    for (answer, width) in [(Some(true), Some(24.0)), (Some(false), Some(1.0)), (None, None)] {
+        let mut h = hook_dialog_harness();
+        let dialog = h.app.plugin_menu.dialogs.last_mut().unwrap();
+        let update = computed_hook_reply(dialog);
+        let (send, receive) = std::sync::mpsc::channel();
+        let hook = dialog.hook.as_mut().unwrap();
+        hook.submitted = Some(hook.generation);
+        hook.pending = Some((hook.generation, receive));
+        h.frames(2);
+        h.step(&json!({"click":{"handle":"plugin_dialog:run"}})).unwrap();
+        h.frames(2);
+        let dialog = h.app.plugin_menu.dialog().unwrap();
+        assert!(dialog.run_when_settled && dialog.running.is_none() && dialog.error.is_none());
+        assert!(h.app.control_held.is_empty(), "nothing runs before the hook answers");
+        let Some(answered) = answer else {
+            h.step(&json!({"click":{"handle":"plugin_dialog:cancel"}})).unwrap();
+            assert!(h.app.plugin_menu.dialogs.is_empty() && h.app.control_held.is_empty(), "Cancel gives up the waiting run");
+            continue;
+        };
+        send.send(if answered { Ok(update) } else { Err("the hook failed".into()) }).unwrap();
+        poll_hooks(&mut h.app, &h.ctx);
+        run_settled(&mut h.app);
+        let request = h.app.control_held.pop_back().expect("the run is sent once the hook has answered");
+        assert_eq!(request.params["params"]["params"]["width"].as_f64(), width, "{}", request.params);
+        let dialog = h.app.plugin_menu.dialog().unwrap();
+        assert!(dialog.running.is_some() && !dialog.run_when_settled);
+        run_settled(&mut h.app);
+        assert!(h.app.control_held.is_empty(), "it runs once");
+    }
+}
+
+/// A value typed right before Run is one the hook has not seen: Run waits for that answer too.
+#[test]
+fn run_waits_for_the_dialog_hook_to_see_the_last_edit() {
+    let mut h = hook_dialog_harness();
+    let dialog = h.app.plugin_menu.dialogs.last_mut().unwrap();
+    let update = computed_hook_reply(dialog);
+    assert!(apply_hook_reply(dialog, 0, update));
+    assert!(!dialog.hook_unsettled());
+    set_input(dialog.fields.as_mut().unwrap(), "width", Input::Number(42.0));
+    run(&mut h.app).unwrap();
+    assert!(h.app.plugin_menu.dialog().unwrap().run_when_settled && h.app.control_held.is_empty());
+}
+
 #[test]
 fn dialog_hook_drops_stale_generations_and_never_overwrites_user_edits() {
     let mut h = hook_dialog_harness();

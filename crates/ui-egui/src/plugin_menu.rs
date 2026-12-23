@@ -1566,6 +1566,9 @@ pub(crate) struct EntryDialog {
     pub(crate) fields: Option<Vec<(Field, Input)>>,
     pub(crate) running: Option<Running>,
     hook: Option<HookState>,
+    /// Run was pressed while the dialog hook's values for the form were still to come: it runs
+    /// once they are in ([`run_settled`]).
+    run_when_settled: bool,
     pub(crate) error: Option<String>,
     /// A read entry's result, as indented JSON.
     pub(crate) result: Option<String>,
@@ -1981,6 +1984,7 @@ fn open_entry_at(app: &mut SolveApp, p: usize, e: usize, source: Option<String>,
         session: app.session.uid,
         running: None,
         hook,
+        run_when_settled: false,
         error: None,
         result: None,
         opens,
@@ -2827,6 +2831,23 @@ impl EntryDialog {
     }
 
     /// The parameters to run with, or why Run is off (in words for the dialog).
+    /// Whether the dialog hook still has to answer for the values shown: it has not been asked
+    /// yet, is computing, or a field or the design changed since. Its answer can change what Run
+    /// sends. A hook that failed has answered.
+    fn hook_unsettled(&self) -> bool {
+        let (Some(hook), Some(fields)) = (&self.hook, &self.fields) else { return false };
+        // Without its file the hook is not asked.
+        if self.source.is_some() && (self.file.is_none() || self.file_failed) {
+            return false;
+        }
+        hook.pending.is_some() || hook.submitted != Some(hook.generation) || !fields.iter().map(|(_, input)| input).eq(&hook.observed)
+    }
+
+    /// Running, or waiting to run.
+    fn busy(&self) -> bool {
+        self.running.is_some() || self.run_when_settled
+    }
+
     pub(crate) fn ready(&self, app: &SolveApp) -> Result<Value, String> {
         self.ready_with_font_preview(app, None)
     }
@@ -2966,7 +2987,7 @@ pub(crate) fn preview_commands(app: &SolveApp) -> Option<(u64, String, Vec<(Stri
 /// Why the preview of `dialog` failed: the error of the run for its current inputs, while the
 /// viewport previews this dialog and it is not running.
 pub(crate) fn preview_error<'a>(app: &'a SolveApp, dialog: &EntryDialog) -> Option<&'a str> {
-    let editable = dialog.running.is_none() && dialog.file_job.is_none();
+    let editable = !dialog.busy() && dialog.file_job.is_none();
     (dialog.preview && editable && app.plugin_menu.previewed == Some(dialog.id)).then_some(())?;
     app.preview.error.as_deref()
 }
@@ -3020,6 +3041,14 @@ pub(crate) fn run_dialog(app: &mut SolveApp, id: u64) -> Result<(), String> {
     }
     let params = dialog.ready(app)?;
     let consent = dialog.folder_consent()?;
+    // Run must send the values the form is about to show, not those from before the hook's answer.
+    let waits = dialog.hook_unsettled();
+    if let Some(dialog) = app.plugin_menu.dialogs.iter_mut().find(|d| d.id == id) {
+        dialog.run_when_settled = waits;
+    }
+    if waits {
+        return Ok(());
+    }
     // The picks are sent as they are now: picking stops while the entry runs.
     if picking(app) == Some(id)
         && let Some(d) = app.dialog.take()
@@ -3093,6 +3122,21 @@ pub(crate) fn run_dialog(app: &mut SolveApp, id: u64) -> Result<(), String> {
         "path": dialog.plugin.path, "approval": dialog.plugin.approval, "entry": dialog.entry, "params": params, "form_guard": dialog.form_guard}});
     queue(app, id, request, Some(consent));
     Ok(())
+}
+
+/// Run the dialogs whose Run waited for their hook's answer and now have it.
+fn run_settled(app: &mut SolveApp) {
+    let session = app.session.uid;
+    let settled = |d: &&EntryDialog| d.run_when_settled && d.session == session && !d.hook_unsettled();
+    let ids: Vec<u64> = app.plugin_menu.dialogs.iter().filter(settled).map(|d| d.id).collect();
+    for id in ids {
+        if let Err(error) = run_dialog(app, id)
+            && let Some(dialog) = app.plugin_menu.dialogs.iter_mut().find(|d| d.id == id)
+        {
+            dialog.run_when_settled = false;
+            dialog.error = Some(error);
+        }
+    }
 }
 
 /// Queue dialog `id`'s request on the control channel's worker, for the design it was opened on.
@@ -3413,6 +3457,7 @@ pub(crate) fn show(app: &mut SolveApp, ctx: &egui::Context) {
     poll(app);
     sync_picks(app);
     poll_hooks(app, ctx);
+    run_settled(app);
     app.plugin_menu.previewed = preview_commands(app).map(|(id, _, _)| id);
     // The first dialog takes the docked feature card, like a built-in tool, unless a built-in
     // tool's dialog holds it; any other open dialog floats.
@@ -3546,7 +3591,7 @@ fn show_dialog(app: &mut SolveApp, ctx: &egui::Context, dialog: &mut EntryDialog
         refresh_conditions(fields);
     }
     let ready = dialog.ready(app);
-    let running = dialog.running.is_some() || dialog.file_job.is_some();
+    let running = dialog.busy() || dialog.file_job.is_some();
     if dialog.running.as_ref().is_some_and(|running| running.received.is_none())
         || dialog.file_job.is_some()
         || dialog.validation.lock().ok().is_some_and(|v| v.running.is_some())
@@ -3825,7 +3870,7 @@ fn body(
         let asks = tr!("ui.plugin_dialog_needs_groups", groups = &missing.join(", "));
         render(ui, [ToolField::warning("missing_groups", &asks)]);
     }
-    let editable = dialog.running.is_none() && dialog.file_job.is_none();
+    let editable = !dialog.busy() && dialog.file_job.is_none();
     // A failed preview says why at the top, above the fields, where it is seen without scrolling.
     if let Some(error) = preview_error(app, dialog) {
         render(ui, [ToolField::error_status("preview_failed", &tr!("ui.plugin_dialog_preview_failed", error = error))]);
