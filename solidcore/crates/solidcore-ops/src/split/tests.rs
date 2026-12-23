@@ -237,10 +237,10 @@ fn a_contact_search_refuses_a_plane_that_is_none() {
         ([0.0, 0.0, 0.0], [f64::INFINITY, 0.0, 0.0]),
         ([0.0, 0.0, 0.0], [0.0, 0.0, 0.0]),
     ] {
-        assert_eq!(
-            touch_on_plane(&b, origin, normal).err(),
-            Some(Error::Argument),
-            "{origin:?} {normal:?}"
+        let refused = touch_on_plane(&b, origin, normal).err();
+        assert!(
+            matches!(refused, Some(Error::Refused { reason, .. }) if !reason.is_empty()),
+            "{origin:?} {normal:?}: {refused:?}"
         );
     }
     // a box touches itself nowhere
