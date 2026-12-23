@@ -2347,6 +2347,7 @@ mod split_openings_shelled_saved;
 mod step_ball_blind_hole_saved;
 mod step_import_options;
 mod surface_offset_apart_saved;
+mod surface_offset_far_saved;
 mod sweep_into_itself;
 mod tangent_split_refused_saved;
 mod thickened_loft_steps_saved;
