@@ -98,7 +98,8 @@ pub fn polyline_fraction_at(line: &[Vec3], at: Vec3) -> Option<f64> {
 /// `left` is how much of the path lies past `p`, and `step` the spacing of its stations there.
 /// The rail's end has to lie ahead of `p`, between the two planes through the path's end square
 /// to its end and to its start (one plane on a straight path, so a rail stopping short of it is
-/// refused), and closer to the end plane than to the path beside it; and the path left has to be
+/// refused) or short of the start's by at most a quarter of what it is short of the end's (a moved
+/// copy of a path that starts leaning toward its bend, as a drawn one does by a hair), and closer to the end plane than to the path beside it; and the path left has to be
 /// about as long as the rail's shortfall (`left <= 2 * short + step`), so a rail lost partway
 /// along is not stretched over the rest. `None` when a heading has no direction; any NaN refuses.
 pub fn rail_end_levels(
@@ -114,7 +115,8 @@ pub fn rail_end_levels(
     let d = end - last;
     let (short, back) = (d.dot(t_end), d.dot(t_start));
     let tol = 1e-9 * (1.0 + d.dot(d).sqrt() + left.abs());
-    let between = short.min(back) <= tol && short.max(back) >= -tol;
+    let leans = back <= 0.25 * short;
+    let between = (short.min(back) <= tol || leans) && short.max(back) >= -tol;
     let beside = d.dot(d) - short * short;
     let near = 3.0 * short * short <= beside;
     let ahead = (last - p).dot(t) >= 0.0;
@@ -182,6 +184,7 @@ mod tests {
 #[cfg(test)]
 mod rail_end_tests {
     use super::rail_end_levels;
+    use crate::det::DetMath;
     use cad_values::Vec3;
 
     /// A guide rail beside a path (#34925): on a straight path a rail stopping short of the end
@@ -221,5 +224,21 @@ mod rail_end_tests {
             Some(false)
         );
         assert_eq!(rail_end_levels(last, p, x, (end, o, z), 1.0, 1.0), None);
+        // A path that starts leaning toward its bend: a copy moved 10 along -x from a path that
+        // turns from `lean` to 23 deg off +z ends 10 sin(lean) short of the start's plane, and
+        // still levels off. One leaning most of the way there is nearly straight, and refused.
+        let heading = |deg: f64| {
+            let (sin, cos) = deg.to_radians().det_sin_cos();
+            Vec3::new(sin, 0.0, cos)
+        };
+        for (lean, levels) in [(1e-6, true), (0.001, true), (3.0, true), (15.0, false)] {
+            let ends = (end, heading(23.0), heading(lean));
+            let p = Vec3::new(9.0, 0.0, -3.0);
+            assert_eq!(
+                rail_end_levels(o, p, z, ends, 1.0, 1.0),
+                Some(levels),
+                "{lean}"
+            );
+        }
     }
 }

@@ -177,6 +177,35 @@ fn a_rail_ending_level_with_a_bending_path_is_followed_to_its_end() {
     assert!(e.contains("guide rail"), "{e}");
 }
 
+/// A moved copy of a path levels off when the path's start leans a hair toward its bend, as a
+/// drawn one does (#34925 review): the arc of radius 100 bending 20 deg with its points rounded to
+/// 6 digits, and a spline up (0, 0) (0.01, 30) (8, 60) (24, 90), each with its copy moved 10 toward
+/// −x as the rail. The swept body starts at the circle's edge, x = −10, and reaches past the
+/// path's end.
+#[test]
+fn a_moved_copy_of_a_path_that_starts_leaning_a_hair_is_followed_to_its_end() {
+    let mut s = setup();
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Lean"}));
+    for (id, dx) in [("arc", 0.0), ("arc_rail", -10.0)] {
+        run(
+            &mut s,
+            "sketch.arc.three_point",
+            json!({"start": [dx, 0], "through": [1.519225 + dx, -17.364818], "end": [6.030738 + dx, -34.202014], "id": id}),
+        );
+    }
+    let mut spline = |dx: f64| {
+        let r = run(&mut s, "sketch.spline.control_point", json!({"points": [[dx, 0], [0.01 + dx, -30], [8.0 + dx, -60], [24.0 + dx, -90]]}));
+        r["curves"][0].clone()
+    };
+    let (path, rail) = (spline(0.0), spline(-10.0));
+    run(&mut s, "sketch.finish", json!({}));
+    for (body, path, rail, top) in [("Arc", json!("arc"), json!("arc_rail"), 34.202014), ("Spline", path, rail, 90.0)] {
+        sweep(&mut s, body, json!({"path_sketch": "Lean", "path": [path], "rails": [{"sketch": "Lean", "curves": [rail]}]})).unwrap();
+        let m = measure(&s, body);
+        assert!(m.bbox.max.z > top && (m.bbox.min.x + 10.0).abs() < 2e-3, "{body}: {:?}", m.bbox);
+    }
+}
+
 /// A rail lost partway along a bending path is refused, not stretched over the rest of it
 /// (#34925 review): the circle `C` swept up 30, round a bend of radius 5 and 30 across, with a
 /// rail 10 beside it, (10, 0) up to (10, 25) and across to (35, 25), which ends level with the

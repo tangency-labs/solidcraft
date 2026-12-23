@@ -361,8 +361,9 @@ fn railed_stations(pts: &[Vec3], tangents: &[Vec3], mitre: &[Option<(Vec3, f64)>
 /// path ends meets the plane square to the path's end only when the path ends square to the line
 /// between them (a copy of the path moved sideways does not), so its end counts as level when
 /// [`cad_geom::polyline::rail_end_levels`] says so: between the planes through the path's end
-/// square to its end and to its start, near the end plane, and with no more of the path left
-/// than about twice its shortfall. A rail stopping short beside a straight path, lost partway
+/// square to its end and to its start (or a little short of the start's, for a path that starts
+/// leaning toward its bend), near the end plane, and with no more of the path left than about
+/// twice its shortfall. A rail stopping short beside a straight path, lost partway
 /// along, or turning back, has no tail.
 fn level_tail(rail: &[Vec3], cursor: (usize, f64), hit: Vec3, pts: &[Vec3], tangents: &[Vec3], run: &[f64], h: usize) -> Option<Vec<Vec3>> {
     let (p, t) = (*pts.get(h)?, *tangents.get(h)?);
