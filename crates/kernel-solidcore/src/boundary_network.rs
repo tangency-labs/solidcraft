@@ -182,18 +182,24 @@ fn describe(r: NetworkSurfaceRefusal, u: &[BoundaryCurve], v: &[BoundaryCurve]) 
         )),
         R::CrossTwice { a, b } => invalid(format!("{} and {} cross more than once", label(a), label(b))),
         R::NotFitted { what, off, joint } => {
+            let field = matches!(what, Fitted::CrossTangent(_));
             let name = match what {
                 Fitted::Curve(c) => label(c),
                 Fitted::CrossTangent(c) => format!("the cross-boundary tangent along {}", label(c)),
             };
             let what = format!("{name} (off by {off:.2e} at the best fit)");
-            unsupported(match joint {
-                Some((p, angle)) => format!(
+            unsupported(match (joint, field) {
+                (Some((p, angle)), _) => format!(
                     "{what} can't be fitted closely enough; its curves meet at {} turning by {:.1}°: a curve with a sharp corner, or one that turns very sharply, can't be part of a boundary surface",
                     point_text(Vec3::new(p[0], p[1], p[2])),
                     angle.to_degrees()
                 ),
-                None => format!("{what} can't be fitted closely enough: a curve that turns very sharply can't be part of a boundary surface"),
+                (None, false) => {
+                    format!("{what} can't be fitted closely enough: a curve that turns very sharply can't be part of a boundary surface")
+                }
+                (None, true) => {
+                    format!("{what} can't be fitted closely enough: the face beside that edge bends or twists too abruptly along it")
+                }
             })
         }
         R::CrossedOutOfOrder { curve } => invalid(format!("{} is crossed out of order", label(curve))),
