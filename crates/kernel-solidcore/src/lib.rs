@@ -991,7 +991,7 @@ fn offset_cause(refusal: &solidcore_ops::Error) -> Option<solidcraft_kernel_api:
         Why::FaceCloses { .. } => Cause::FaceCloses,
         Why::EdgeVanishes => Cause::EdgeVanishes,
         Why::LoopsCross { .. } => Cause::LoopsCross,
-        Why::LoopGapUncertified => Cause::LoopGap,
+        Why::LoopGapUncertified | Why::LoopGapOpen { .. } => Cause::LoopGap,
         Why::Unsound { what: Unsoundness::Check { .. } } => Cause::FailsCheck,
         Why::Unsound { what: Unsoundness::NotManifoldSolid } => Cause::NotManifold,
         _ => return None,

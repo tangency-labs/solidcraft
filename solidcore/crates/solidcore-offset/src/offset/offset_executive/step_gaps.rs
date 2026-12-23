@@ -318,6 +318,8 @@ impl OffsetExecutive {
     /// split at the joint (each a defect of the search, `SM_ERR`);
     /// [`crate::error::offset::OffsetFailure::LoopGapUncertified`] where the straight
     /// segment to the gap could not be established within tolerance;
+    /// [`crate::error::offset::OffsetFailure::LoopGapOpen`] where it was measured to miss the
+    /// face's surface (not in a local operation, whose faces' own moves explain a gap);
     /// [`crate::error::offset::OffsetFailure::EdgeVanishes`] where the vertex moved to or past the edge's other
     /// end; those of the evaluations, solves, curve edits
     /// and the split; [`SolidError::InvalidInput`] for missing topology.
@@ -1264,7 +1266,22 @@ impl OffsetExecutive {
                 }
                 None => {
                     // The bridge could not be established within tolerance. Refuse here,
-                    // before the result is judged.
+                    // before the result is judged; where the segment is measured to miss the
+                    // surface, by how much and beside which face (#37063).
+                    if self.operation() != OffsetOperation::LocalOperation {
+                        let off = farthest_quarter(kernel, &ext, &ext_domain, &chord, tol)?;
+                        if let Some(off) = off.filter(|off| *off > tol) {
+                            let across = eu::mate(b, u)?.map(|m| eu::faceuse_face(b, m));
+                            let beside = across.transpose()?.flatten();
+                            let why = OffsetFailure::LoopGapOpen {
+                                face: self.original_face(original, f),
+                                beside: beside.and_then(|g| self.original_face(original, g)),
+                                off,
+                                tolerance: tol,
+                            };
+                            return Err(Failure::new(OP, why).into_error());
+                        }
+                    }
                     return Err(self.loop_gap_uncertified(original, f));
                 }
             }
@@ -2767,6 +2784,40 @@ fn chord_on_surface(
         exact_offset,
     )?;
     Ok(bound.is_some_and(|g| g <= tol))
+}
+
+/// The largest distance from `ext` (its parameters `ext_domain`) of the three points at the
+/// quarters of `chord`, each from its nearest point found; `None` where one has none.
+///
+/// # Errors
+///
+/// Those of the evaluations and the solves.
+fn farthest_quarter(
+    kernel: &Kernel,
+    ext: &Surface,
+    ext_domain: &Extent2d,
+    chord: &BSplineCurve,
+    tol: f64,
+) -> Result<Option<f64>> {
+    let ivl = chord.natural_interval();
+    let mut farthest = 0.0_f64;
+    for quarter in [0.25, 0.5, 0.75] {
+        let point = chord.evaluate_point(ivl.evaluate(quarter))?;
+        let nearest = global_point_solve_starts(
+            kernel,
+            ext,
+            ext_domain,
+            SolverOperation::Minimize,
+            point,
+            tol,
+            SolutionRequested::Single,
+        )?;
+        let Some(nearest) = nearest.first() else {
+            return Ok(None);
+        };
+        farthest = farthest.max(nearest.solution_value);
+    }
+    Ok(farthest.is_finite().then_some(farthest))
 }
 
 /// Whether intersection error `e` is the typed empty result

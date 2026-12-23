@@ -374,6 +374,16 @@ fn offset_refused(
         }
         OffsetFailure::ReachUncertified { .. } => OffsetRefusal::ReachUncertified,
         OffsetFailure::LoopGapUncertified { .. } => OffsetRefusal::LoopGapUncertified,
+        OffsetFailure::LoopGapOpen {
+            beside,
+            off,
+            tolerance,
+            ..
+        } => OffsetRefusal::LoopGapOpen {
+            beside: beside.and_then(|f| face_index(index(EntityRef::Face(f)))),
+            off,
+            tolerance,
+        },
         OffsetFailure::SideMissesFace {
             side,
             vertex,
