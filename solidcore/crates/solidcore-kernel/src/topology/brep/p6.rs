@@ -1868,19 +1868,22 @@ fn split_closed(
             // region is neither half of the split. Every face merged after it then took the
             // material for the outside, and a separate piece of the body was lost in it. The
             // infinite region is one of the halves, so any other answer is asked again of the
-            // whole B-rep, whose first hit is on its outside.
+            // whole B-rep, whose first hit is on its outside. Where that search fails, the first
+            // answer stays.
             if !brep
                 .infinite_region()
                 .is_some_and(|region| [old_region, new_region].contains(&region))
             {
-                brep_p5::find_and_set_infinite_region(
-                    k,
-                    brep,
-                    &query,
-                    None,
-                    SetRegionVoidType::InfiniteRegionSwap,
-                    None,
-                )?;
+                match crate::topology::brep::p9::find_infinite_region(k, brep, &query, None, None) {
+                    Ok(Some(region)) => crate::topology::brep::p1::reset_infinite_region(
+                        k,
+                        brep,
+                        Some(region),
+                        SetRegionVoidType::InfiniteRegionSwap,
+                    )?,
+                    Err(e) if e.is_cancelled() => return Err(e),
+                    Ok(None) | Err(_) => {}
+                }
             }
         }
     }

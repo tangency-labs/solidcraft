@@ -2981,6 +2981,23 @@ fn revolve(s: &mut Session, p: &Value) -> Result<Value> {
     super::extrude_component::construct(s, p, "solid.revolve", revolve_body)
 }
 
+/// Whether a revolve's `direction` splits the angle: `symmetric`, in any case. `positive`, in
+/// any case, is the one way a revolve turns anyway, so it is false, as no `direction` or `null`
+/// is (`symmetric: true` may still split the angle). Every other text, and any value that is not
+/// text, is refused whatever the parameter check, as `solid.extrude` refuses a direction text it
+/// does not know.
+pub(super) fn revolve_direction_symmetric(p: &Value, cmd: &str) -> Result<bool> {
+    match p.get("direction") {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::String(d)) if d.eq_ignore_ascii_case("symmetric") => Ok(true),
+        Some(Value::String(d)) if d.eq_ignore_ascii_case("positive") => Ok(false),
+        Some(other) => {
+            let shown = other.as_str().map_or_else(|| other.to_string(), str::to_string);
+            Err(bad(cmd, format!("unknown direction `{shown}`: a revolve takes symmetric or positive")))
+        }
+    }
+}
+
 /// The revolve `p` asks for, in the active component.
 fn revolve_body(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "solid.revolve";
@@ -3035,8 +3052,7 @@ fn revolve_body(s: &mut Session, p: &Value) -> Result<Value> {
             (to, to_ref) => (to, to_ref, None),
         },
     };
-    let symmetric =
-        matches!(str_(p, "direction").map(str::to_ascii_lowercase).as_deref(), Some("symmetric")) || bool_(p, "symmetric").unwrap_or(false);
+    let symmetric = revolve_direction_symmetric(p, cmd)? || bool_(p, "symmetric").unwrap_or(false);
     let convention = match p.get("convention") {
         None => solidcraft_doc::RevolveConvention::SketchNormal,
         Some(value) => serde_json::from_value(value.clone()).map_err(|_| bad(cmd, "`convention` must be sketch_normal or legacy_axis_start"))?,
@@ -4318,12 +4334,7 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
     };
     // What a round bigger than a face beside its edge does at that face's far edge: a new
     // fillet keeps it (#30466); `roll_past` rolls past it and swallows it, as before.
-    let overflow = match str_(p, "overflow").map(str::to_ascii_lowercase).as_deref() {
-        None => solidcraft_doc::FilletOverflow::NEW,
-        Some("keep_edges") => solidcraft_doc::FilletOverflow::KeepEdges,
-        Some("roll_past") => solidcraft_doc::FilletOverflow::RollPast,
-        Some(o) => return Err(bad(cmd, format!("unknown overflow `{o}` (keep_edges or roll_past)"))),
-    };
+    let overflow = overflow_param(p, cmd)?.unwrap_or(solidcraft_doc::FilletOverflow::NEW);
     let tangent_chain = bool_(p, "tangent_chain").unwrap_or(true);
     if !edge_radii.is_empty()
         && (!style.is_constant() || !fit.is_exact() || !corner.is_rolling() || !setbacks.is_empty() || !turn.takes_edge_radii() || tangent_chain)
@@ -4362,6 +4373,16 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(out)
 }
 
+/// The `overflow` a fillet or a chamfer asks for, `None` when it is not given.
+fn overflow_param(p: &Value, cmd: &str) -> Result<Option<solidcraft_doc::FilletOverflow>> {
+    match str_(p, "overflow").map(str::to_ascii_lowercase).as_deref() {
+        None => Ok(None),
+        Some("keep_edges") => Ok(Some(solidcraft_doc::FilletOverflow::KeepEdges)),
+        Some("roll_past") => Ok(Some(solidcraft_doc::FilletOverflow::RollPast)),
+        Some(o) => Err(bad(cmd, format!("unknown overflow `{o}` (keep_edges or roll_past)"))),
+    }
+}
+
 fn chamfer(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "solid.chamfer";
     let picks = edge_points(s, p, cmd)?;
@@ -4385,6 +4406,8 @@ fn chamfer(s: &mut Session, p: &Value) -> Result<Value> {
         Some("chamfer") => solidcraft_doc::ChamferCorner::Chamfer,
         Some(o) => return Err(bad(cmd, format!("unknown corner `{o}` (mitre or chamfer)"))),
     };
+    // What a chamfer bigger than a face beside its edge does at that face's far edge (#36390).
+    let overflow = overflow_param(p, cmd)?.unwrap_or(solidcraft_doc::FilletOverflow::NEW_CHAMFER);
     if corner == solidcraft_doc::ChamferCorner::Chamfer && (distance2.is_some() || angle.is_some()) {
         return Err(bad(cmd, solidcraft_doc::CHAMFER_CORNER_EQUAL_ONLY));
     }
@@ -4401,6 +4424,7 @@ fn chamfer(s: &mut Session, p: &Value) -> Result<Value> {
             tangent_chain: bool_(p, "tangent_chain").unwrap_or(true),
             measure: solidcraft_doc::ChamferMeasure::NEW,
             corner,
+            overflow,
         },
     )
 }
