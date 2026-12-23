@@ -7771,3 +7771,53 @@ fn a_hole_across_two_knots_with_a_fast_strip_between_them_is_still_cut() {
     let (volume, _) = imported_wall_drilled("fast-strip", wall, 17.254, 1.097);
     assert!((volume - 7913.565900279562).abs() < 1e-4, "{volume}");
 }
+
+/// #29866: a block that leans over a cone's tip and takes 1e-5 to 2e-5 mm of it, at 17 and at 20
+/// degrees. The section is an ellipse with one side nearer the apex. Read with the reach of a
+/// section square to the axis, that side was taken onto the apex, and both were refused ("relating
+/// the operands' entities failed", "too large U Dir gap"). The tip itself is below the volumes'
+/// rounding: the cut leaves the cone's `pi / 3 r^2 h`, the join adds the block's.
+#[test]
+fn a_block_leaning_over_a_cone_s_tip_cuts_and_joins() {
+    let shallow = json!([
+        [-0.2, 0.04532137519518839],
+        [0.8, 0.35465762480481167],
+        [0.8, 0.6546576248048117],
+        [-0.2, 0.6546576248048117],
+        [-0.2, 0.04532137519518839]
+    ]);
+    let steep = json!([
+        [-2.45, -0.507644930342912],
+        [2.45, 1.3034411572530422],
+        [2.45, 3.753441157253042],
+        [-2.45, 3.753441157253042],
+        [-2.45, -0.507644930342912]
+    ]);
+    // (the block's outline and depth, the area of the outline, the cone's base, radius and height)
+    let (shallow_area, steep_area) = ((0.6093362496048116 + 0.3) / 2.0, 4.9 * (4.261086087595954 + 2.45) / 2.0);
+    for (outline, depth, area, base, r, h) in
+        [(shallow, 1.0, shallow_area, [0.3, 0.0, 0.5], 0.4, 0.2), (steep, 4.9, steep_area, [0.0, 0.0, 2.45], 0.15, 0.39791462713267234)]
+    {
+        let cone = std::f64::consts::PI / 3.0 * r * r * h;
+        for (op, want) in [("cut", cone), ("join", cone + area * depth)] {
+            let mut s = crate::session();
+            let mut run = |name: &str, params: Value| {
+                if let Err(e) = s.execute(name, &params) {
+                    panic!("{op}, radius {r}: {name}: {e}");
+                }
+            };
+            run("solid.cone", json!({"base": base, "radius": r, "top_radius": 0, "height": h, "axis": "Y", "operation": "new", "body_name": "C"}));
+            run("sketch.create", json!({"plane": "XY", "name": "S"}));
+            run("sketch.line", json!({"points": outline}));
+            run("sketch.finish", json!({}));
+            run("solid.extrude", json!({"sketch": "S", "distance": depth, "operation": "new", "body_name": "B"}));
+            run("solid.combine", json!({"operation": op, "target": "C", "tools": ["B"]}));
+            let state = s.model.state();
+            assert_eq!(state.bodies.len(), 1, "{op}, radius {r}");
+            let body = &state.bodies[0].body;
+            assert!(body.validity().is_empty(), "{op}, radius {r}: {:?}", body.validity());
+            let got = solidcraft_kernel::measure(body).unwrap().volume;
+            assert!((got - want).abs() < 1e-9 * want.max(1.0), "{op}, radius {r}: {got} expected {want}");
+        }
+    }
+}

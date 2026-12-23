@@ -17344,6 +17344,75 @@ fn a_cone_tip_deeper_than_the_tolerance_is_kept_by_an_intersect_and_taken_by_a_c
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+/// #29866: a block over a cone's tip that leans a little, by 6e-5 to 2.7e-2 radians: the section
+/// is an ellipse, whose points lie nearer the apex on one side. These build without a reach. With
+/// the reach of a square section, part of the loop was taken onto the apex and they were refused
+/// or came out wrong. The cut keeps the cone (three faces), the join is one body of the block's
+/// six faces and the cone's two, and the intersect is the tip (two).
+#[test]
+#[allow(clippy::disallowed_methods)] // the block's turn
+fn a_cone_tip_under_a_leaning_face_is_cut_joined_and_kept() {
+    all_fixes();
+    let h = 0.2;
+    let mut failures = Vec::new();
+    for (r, depth, lean) in [
+        (0.4, 1.05e-5, 1e-4),
+        (0.2, 1.968e-5, 2.271e-3),
+        (0.2, 1.929e-5, 5.475e-3),
+        (0.15, 2.607e-5, 3.994e-3),
+        (0.15, 2.103e-5, 6.184e-5),
+        (0.3, 1.345e-5, 2.664e-2),
+        (0.3, 1.325e-5, 1.187e-2),
+    ] {
+        // the cone's apex at the origin, the block turned about it, both moved then
+        let (s, c) = (det::sin(lean), det::cos(lean));
+        let turn = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, c, s, 0.0],
+            [0.0, -s, c, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        for (moved, at) in [(false, [0.0; 3]), (true, [0.3, 0.2, 0.7])] {
+            let home = [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [at[0], at[1], at[2], 1.0],
+            ];
+            let (of_cone, of_block) = (PI / 3.0 * r * r * h, 2.0 * 2.0 * 1.0);
+            for (op, faces, volume) in [
+                (BooleanOp::Subtract, 3, of_cone),
+                (BooleanOp::Union, 8, of_cone + of_block),
+                (BooleanOp::Intersect, 2, 0.0),
+            ] {
+                let label = format!("r {r}, depth {depth:e}, lean {lean:e}, moved {moved}, {op:?}");
+                let cone = make_cone([0.0, 0.0, -h], r, 0.0, h).unwrap();
+                let block = make_box([-1.0, -1.0, -depth], [2.0, 2.0, 1.0]).unwrap();
+                block.transform(&turn).unwrap();
+                cone.transform(&home).unwrap();
+                block.transform(&home).unwrap();
+                let got = match boolean(cone, block, op) {
+                    Ok(Some(body)) => body,
+                    other => {
+                        failures.push(format!("{label}: {:?}", other.err()));
+                        continue;
+                    }
+                };
+                let (count, solids) = (got.counts().unwrap()[0], got.solid_count().unwrap());
+                let valid = got.check(CheckLevel::All).unwrap().is_valid();
+                // (the tip itself, 1e-14 at most, is below the volumes' own rounding)
+                let v = got.volume(1e-9).unwrap();
+                if (count, solids, valid) != (faces, 1, true) || (v - volume).abs() > 1e-9 {
+                    failures.push(format!(
+                        "{label}: {count} faces, {solids} solids, valid {valid}, volume {v}"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
 /// #29866: a cone whose apex is at most the body tolerance, 1e-5, inside the block only
 /// touches it: the plane, known to that tolerance, passes the apex. The intersect is empty and
 /// the cut leaves the cone (two faces, two edges, two vertices), at both sizes. Past 8e-6 the

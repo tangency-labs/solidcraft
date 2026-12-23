@@ -106,17 +106,20 @@
 //! most [`MAX_PIECES`] pieces in all. Where a piece no larger than `rho` proves no angle
 //! (the surfaces tangent there, or a kind without a closed form), nothing is proved.
 //!
-//! **A plane across a cylinder or cone.** Every normal of a cylinder or cone about the axis
+//! **A plane square to a cylinder or cone.** Every normal of a cylinder or cone about the axis
 //! `a`, of the slope `t` (zero for a cylinder), makes the angle `atan(1 / t)` with `a` as
 //! lines, on both nappes and as near the apex as one likes. So a plane whose normal `n`
 //! leans by `lean` from `a` crosses it everywhere at no less than `atan(1 / t) - lean` (the
-//! triangle inequality): one bound for the whole of both surfaces, with no pieces. Where the
-//! plane is square to the axis within [`FINE`] (a hole drilled square to a face, the common
-//! case) it is taken as the least angle: the pieces could prove no more than the exact least
-//! angle, and along a curve all round the axis that is this bound. Any other plane takes it
-//! where the pieces prove nothing: a small section round a cone's tip, whose balls all reach
-//! the apex, has no piece with a normal cone, though the two surfaces cross there as steeply
-//! as they do anywhere.
+//! triangle inequality): one bound for the whole of both surfaces, with no pieces. It is taken
+//! as the least angle where the plane is square to the axis (a hole drilled square to a face,
+//! the common case): within [`FINE`] for a cylinder, where the pieces could prove no more than
+//! the exact least angle, and along a curve all round the axis that is this bound. A cone's
+//! plane has to be square to rounding ([`SQUARE`]): the section is then a circle about the
+//! axis, all of it as far from the apex, so the reach takes the whole of it onto the apex or
+//! none of it. Its balls all reach the apex near a cone's tip, so the pieces prove nothing
+//! there. A section that leans has points nearer the apex than others, and a reach between the
+//! two took part of the loop onto the apex, which lost cuts that build without one (#29866): it
+//! is left to the pieces.
 //!
 //! Deviations: not a port. Surfaces of other kinds (B-spline, extrusion, offset, blend,
 //! a torus without a hole, a ball patch whose net is not certified on its sphere) have no
@@ -152,6 +155,11 @@ pub const MAX_PIECES: usize = 4096;
 /// The two cones' half angles together (radians) below which a piece is not halved
 /// further: the angle read is then within this of the least angle over the piece.
 pub const FINE: f64 = 0.02;
+
+/// The lean (radians) of a plane's normal from a cone's axis up to which the plane is square to
+/// it: far above the rounding of a turned cone's axis, and far below a lean that moves the
+/// section (by the lean times its radius) by a tolerance.
+const SQUARE: f64 = 1e-9;
 
 /// The most curve pieces the normal cone of a linear sweep reads (module docs).
 pub const EXTRUSION_PIECES: usize = 256;
@@ -772,7 +780,7 @@ pub fn crossing_line_in_ball(
 }
 
 /// The angles between a plane and a cylinder or cone, over the whole of both surfaces
-/// (module docs, "A plane across a cylinder or cone").
+/// (module docs, "A plane square to a cylinder or cone").
 #[derive(Clone, Copy, Debug)]
 struct AcrossAxis {
     /// A lower bound of the angle at every point of both (radians, rounding included);
@@ -780,6 +788,9 @@ struct AcrossAxis {
     theta: f64,
     /// An upper bound of the angle between the plane's normal and the axis, as lines.
     lean: f64,
+    /// The lean up to which the plane is square to the axis: [`FINE`] for a cylinder,
+    /// [`SQUARE`] for a cone.
+    square: f64,
 }
 
 /// Not upstream: [`AcrossAxis`] of a plane and a cylinder or cone; `None` for any other
@@ -802,7 +813,16 @@ fn plane_across_axis([s1, s2]: [&ConeSource<'_>; 2]) -> Option<AcrossAxis> {
     // a cone's normal is its radial direction less the slope times the axis
     let of_normals = det::atan2(1.0, c.tan_semi_angle().abs()) * (1.0 - gamma(8));
     let theta = of_normals - lean;
-    theta.is_finite().then_some(AcrossAxis { theta, lean })
+    let square = if c.tan_semi_angle() == 0.0 {
+        FINE
+    } else {
+        SQUARE
+    };
+    theta.is_finite().then_some(AcrossAxis {
+        theta,
+        lean,
+        square,
+    })
 }
 
 /// A lower bound of the sine of the angle between `s1` and `s2` wherever both have a
@@ -814,12 +834,11 @@ fn least_crossing_sine(
     surfaces: [&ConeSource<'_>; 2],
     rho: f64,
 ) -> Result<Option<f64>> {
-    let across = plane_across_axis(surfaces).filter(|a| a.theta > 0.0);
-    let whole = across.map(|a| det::sin(a.theta) * (1.0 - gamma(4)));
-    if across.is_some_and(|a| a.lean <= FINE) {
-        return Ok(whole);
+    let square = plane_across_axis(surfaces).filter(|a| a.theta > 0.0 && a.lean <= a.square);
+    if let Some(across) = square {
+        return Ok(Some(det::sin(across.theta) * (1.0 - gamma(4))));
     }
-    Ok(pieces_least_crossing_sine_prep(k, prep, surfaces, rho)?.or(whole))
+    pieces_least_crossing_sine_prep(k, prep, surfaces, rho)
 }
 
 /// [`least_crossing_sine`] read from the curve's pieces alone.
@@ -1583,7 +1602,8 @@ mod tests {
     /// sine is 4/5, so the reach is 5/4 of the tolerance, at a circle 1.5 tolerances from the
     /// apex as at one half way up. No ball about the small circle stays clear of the apex, so
     /// the pieces prove nothing there. A plane leaning by 20 degrees crosses it at no less than
-    /// that angle less 20 degrees.
+    /// that angle less 20 degrees, but has no reach: only a plane square to the axis takes the
+    /// closed form of a cone.
     #[test]
     #[allow(clippy::disallowed_methods)] // the closed form's angle
     fn a_plane_across_a_cone_has_a_reach_as_near_the_apex_as_one_likes() {
@@ -1650,10 +1670,14 @@ mod tests {
             "{} against {exact}",
             across.theta
         );
-        let reach = intersection_reach(&k, &small, &ivl, &tilted, &cone, tol)
-            .unwrap()
-            .expect("the closed form stands where the pieces prove nothing");
-        assert!(reach >= tol / exact.sin() && reach <= tol / exact.sin() * (1.0 + 1e-9));
+        for lean in [lean, 1e-3, 1e-6] {
+            assert!(
+                intersection_reach(&k, &small, &ivl, &plane(lean), &cone, tol)
+                    .unwrap()
+                    .is_none(),
+                "a plane leaning by {lean} is left to the pieces, which prove nothing"
+            );
+        }
     }
 
     /// #19680: the parabola `y = x^2`, `x` in `[-1, 1]` (a quadratic Bezier), extruded
