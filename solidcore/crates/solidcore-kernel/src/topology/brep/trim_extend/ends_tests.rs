@@ -579,3 +579,23 @@ fn a_near_miss_of_two_sides_is_no_crossing() {
     assert!(!crossed(5e-4));
     assert!(crossed(-1.0));
 }
+
+/// An arc of radius 20 whose lowest point is `gap` above a line, met a few tenths beside it, where
+/// the intersector starts a stretch of the two a thousandth apart: 5e-7 is within the tolerance of
+/// 1e-6, though they have no point in common to settle on, and 5e-5 is not.
+#[test]
+fn curves_that_touch_within_the_tolerance_are_held() {
+    let k = Kernel::default();
+    for (gap, touch) in [(5e-7, true), (5e-5, false)] {
+        let line = create_line_segment(at([-10.0, 0.0]), at([10.0, 0.0])).expect("line");
+        let line = Curve::from(line);
+        let c = [0.0, 20.0 + gap];
+        let round = arc(c, 20.0, [-10.0, c[1] - 10.0], [10.0, c[1] - 10.0]);
+        let on_round = round.natural_interval().evaluate(0.512);
+        let p = round.evaluate_point(&k, on_round).expect("read");
+        assert!(p.x > 0.1 && p.x < 0.5 && p.y > 5e-4, "{p:?}");
+        let on_line = line.natural_interval().evaluate(0.5 + p.x / 20.0);
+        let met = held(&k, &round, &line, (p, on_line, on_round), 1e-6).expect("read");
+        assert_eq!(met.is_some(), touch, "{gap}: {met:?}");
+    }
+}
