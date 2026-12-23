@@ -2261,6 +2261,9 @@ fn onto_panels(
         let fold =
             if sk.unfolded { None } else { Some(crate::sheet_surface_convert::fold_onto(&sk.sheet, &dev, &sk.places).map_err(|e| e.to_string())?) };
         let pieces = crate::sheet_surface::pieces(&dev, &[], &[], &mut FlatWork::new()).map_err(|e| e.to_string())?.geometry;
+        if sk.unfolded && floor_in_a_bend(sk, now, &qb, walls, &pieces, tol)? {
+            return Err("can't be kept in the sheet yet: it reaches a bend or a seam".into());
+        }
         let flat = if sk.unfolded { flat_gone(sk, (was, &qa), (now, &qb), walls, tol)? } else { None };
         if let Some(gone) = &flat {
             for g in gone {
@@ -2811,6 +2814,50 @@ fn spans_joint(pieces: &[(Piece, Region2)], g: &Region2, tol: f64) -> std::resul
         }
     }
     Ok(panels.len() > 1)
+}
+
+/// Unfolded, whether a floor the cut made (one of its `walls`, parallel to the flat within the
+/// thickness) lies on bends alone, on none of the flat's `pieces` that stay flat when it is folded
+/// (#37942). A panel's region runs on under its bend to the sharp, R tan(angle / 2) past its tangent
+/// line, so a sharp or wide bend's middle lies in it too: read as that panel's, the recess would be
+/// cut square to the panel, where the folded sheet has bent away from it, and be lost.
+fn floor_in_a_bend(
+    sk: &SurfaceSheet,
+    now: &Body,
+    qb: &Query,
+    walls: &[usize],
+    pieces: &[(Piece, Region2)],
+    tol: f64,
+) -> std::result::Result<bool, String> {
+    let t = sk.sheet.thickness;
+    for &f in walls {
+        let Lean::Parallel(depth) = lean(now, f, &sk.flat, t, tol) else { continue };
+        if depth <= tol || depth >= t - tol {
+            continue;
+        }
+        let floor = crate::sheet_surface_convert::planar_face(now, qb, f, tol).and_then(|(_, out)| {
+            let at = Plane::new(sk.flat.shift + sk.flat.z * depth, sk.flat.x, sk.flat.y)?;
+            crate::sheet_surface_convert::face_region(now, qb, &at, out, f, tol)
+        });
+        let Some(floor) = floor else { return Err(format!("a face of the sheet's body at depth {depth:.3} can't be read")) };
+        // A zero test on a computed area, not a geometric tolerance.
+        let slack = tol * 10.0 * perimeter(std::slice::from_ref(&floor)).max(1.0);
+        let (mut bent, mut flat) = (false, false);
+        for (piece, region) in pieces {
+            let shared = planar_regions_boolean(std::slice::from_ref(&floor), std::slice::from_ref(region), BoolOp::Intersect, tol)
+                .map_err(|e| e.to_string())?;
+            if area(&shared) > slack {
+                match piece {
+                    Piece::Zone(_) => bent = true,
+                    Piece::Panel(_) | Piece::Tab(..) => flat = true,
+                }
+            }
+        }
+        if bent && !flat {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Unfolded, what went through the sheet, read over the whole flat at once in its chart (see

@@ -609,7 +609,7 @@ pocket of the panel round it, as deep as its floor lies behind that panel's face
 than the sheet is thick is refused. A recess not picked may be a pocket the design means: its
 faces are panels, or, where only the face it is cut into is picked, its opening is a hole of
 that panel. A bend across a pocket is refused as for any pocket, so fold or flange clear of an
-engraving.
+engraving. A pocket cut inside a bend while the sheet is unfolded is refused too.
 
 The `face` can also be the name `model.faces` lists for it (`"face":"F1:+z"`), which saves
 computing a point on a face with holes or a curved outline: `model.faces` gives every face a

@@ -14999,11 +14999,11 @@ fn a_hole_beside_a_sharply_folded_bend_cuts_no_slit_in_it() {
 
 /// The 100 x 60 x 2 flange (R 4, K = 0.5) with a 60 high edge flange folded 150°, unfolded. The
 /// bend is (4 + 1) · 150° = 13.09 wide in the flat from x 100, its middle at x 106.545. A cut
-/// there lies on the bend alone, on neither panel, and is not another panel's (#37412): a Ø10
-/// recess 1 deep takes π 5² 1 = 25π, and a hole flared from Ø6 to Ø10 is refused, a countersink
-/// having no place in a bend.
+/// there lies on the bend alone, on neither panel, and is not another panel's (#37412): a hole
+/// flared from Ø6 to Ø10 is refused, a countersink having no place in a bend, and so is a Ø10
+/// recess 1 deep (#37942), which folded with 29.2 mm³ missing of its π 5² 1 = 78.5.
 #[test]
-fn a_recess_or_flared_hole_wholly_inside_a_sharp_bend_is_read_as_the_bends() {
+fn a_recess_or_flared_hole_wholly_inside_a_sharp_bend_is_refused() {
     let mut s = Session::default();
     run(&mut s, "sheet.manage_rules", json!({"name": "r", "thickness": 2, "k_factor": 0.5, "bend_radius": 4, "active": true}));
     base(&mut s, 100.0, 60.0);
@@ -15017,9 +15017,55 @@ fn a_recess_or_flared_hole_wholly_inside_a_sharp_bend_is_read_as_the_bends() {
     assert!(error.contains("a countersink reaches into a bend zone"), "{error}");
     assert!((exact_volume(&s) - flat).abs() < 0.01, "refused, yet {} became {}", flat, exact_volume(&s));
 
-    run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 30, "base": [middle, 30, 1], "axis": "Z", "operation": "cut"}));
-    let taken = flat - exact_volume(&s);
-    assert!((taken - PI * 25.0).abs() < 0.01, "the recess took {taken}");
+    let recess = json!({"radius": 5, "height": 30, "base": [middle, 30, 1], "axis": "Z", "operation": "cut"});
+    let error = s.execute("solid.cylinder", &recess).unwrap_err().to_string();
+    assert!(error.contains("it reaches a bend or a seam"), "{error}");
+    assert!((exact_volume(&s) - flat).abs() < 0.01, "refused, yet {} became {}", flat, exact_volume(&s));
+}
+
+/// A 100 x 60 x 2 flange (K = 0.5) with a 60 high edge flange, unfolded. The bend starts at x 100
+/// and is (R + 1) angle wide; the plate's chart runs on under it to the sharp, R tan(angle / 2) past
+/// x 100. A recess in the bend's middle that ended short of the sharp was read as the plate's, cut
+/// square to the plate, and lost where the bend had turned away from it (#37942): at 120° and R 10
+/// the bend is 23.04 wide, so a Ø10 recess ends at 11.52 + 5 = 16.52 against 17.32; at 150° and R 4,
+/// 6.54 + 5 = 11.54 against 14.93; at 90° and R 4 a Ø1 one centred at 2 ends at 2.5 against 4. Each
+/// is refused, from either face. In the plate and in the flange a recess 1 deep still takes
+/// π 5² 1 = 25π, flat and folded, and a hole through the bend's middle π 5² 2 = 50π: with the neutral
+/// surface midway the bend weighs as it does flat.
+#[test]
+fn a_recess_inside_an_unfolded_bend_is_refused_whatever_the_bends_angle() {
+    for (radius, degrees) in [(10.0, 120.0_f64), (4.0, 150.0), (4.0, 120.0), (4.0, 90.0), (10.0, 90.0)] {
+        let width = (radius + 1.0) * degrees.to_radians();
+        let middle = 100.0 + width / 2.0;
+        let unfolded = || {
+            let mut s = Session::default();
+            run(&mut s, "sheet.manage_rules", json!({"name": "r", "thickness": 2, "k_factor": 0.5, "bend_radius": radius, "active": true}));
+            base(&mut s, 100.0, 60.0);
+            run(&mut s, "sheet.flange", json!({"edges": [[100, 30, 2]], "height": 60, "angle": format!("{degrees} deg"), "position": "outside"}));
+            let folded = exact_volume(&s);
+            run(&mut s, "sheet.unfold", json!({}));
+            (s, folded)
+        };
+        let cut = |x: f64, r: f64, z: f64| json!({"radius": r, "height": 30, "base": [x, 30, z], "axis": "Z", "operation": "cut"});
+        let (mut s, _) = unfolded();
+        let flat = exact_volume(&s);
+        for (x, r) in [(middle, 2.0), (102.0, 0.5), (middle, (width * 0.45).min(5.0))] {
+            for z in [1.0, -29.0] {
+                let case = format!("R {radius}, {degrees}°, Ø{} at x {x} from z {z}", 2.0 * r);
+                let error = s.execute("solid.cylinder", &cut(x, r, z)).err().map(|e| e.to_string()).unwrap_or_default();
+                assert!(error.contains("it reaches a bend or a seam"), "{case}: {error:?}");
+                assert!((exact_volume(&s) - flat).abs() < 0.01, "{case}: the sheet changed");
+            }
+        }
+        for (x, z, taken) in [(50.0, 1.0, PI * 25.0), (100.0 + width + 10.0, 1.0, PI * 25.0), (middle, -10.0, PI * 50.0)] {
+            let case = format!("R {radius}, {degrees}°, cut at x {x} from z {z}");
+            let (mut s, folded) = unfolded();
+            run(&mut s, "solid.cylinder", cut(x, 5.0, z));
+            assert!((flat - exact_volume(&s) - taken).abs() < 0.01, "{case}: the flat lost {}", flat - exact_volume(&s));
+            run(&mut s, "sheet.refold", json!({}));
+            assert!((folded - exact_volume(&s) - taken).abs() < 0.01, "{case}: folded again it lost {}", folded - exact_volume(&s));
+        }
+    }
 }
 
 /// `sheet-hole-beside-sharp-bend-0.70.0.sc` is the 100 x 60 x 2 flange (R 4, K = 0.5) with a 70
