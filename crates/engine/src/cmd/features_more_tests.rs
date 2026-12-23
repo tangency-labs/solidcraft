@@ -417,6 +417,49 @@ fn a_fixed_face_revolve_from_the_top_level_cuts_the_picked_faces_body() {
     assert!((body_volume(&s, "Base") - 2000.0).abs() < 1e-6);
 }
 
+/// A revolve's `direction` is `symmetric` or `positive`, in any case, or nothing (#33324). With
+/// the parameter check off, any other text or a number is refused by name and adds no feature.
+/// `symmetric` splits the angle; `positive`, `null` and no `direction` turn one way.
+#[test]
+fn a_revolve_refuses_a_direction_it_does_not_know() {
+    let mut s = Session { param_check: crate::schema::ParamCheck::Off, ..Default::default() };
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [10, 0], "p1": [20, 10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let base = json!({"axis": "y", "angle": "90 deg"});
+    for cmd in ["solid.revolve", "surface.revolve"] {
+        for (direction, shown) in [(json!("negative"), "`negative`"), (json!(1), "`1`")] {
+            let mut p = base.clone();
+            p["direction"] = direction;
+            let features = s.doc.features.len();
+            let refused = s.execute(cmd, &p).unwrap_err().to_string();
+            assert!(refused.contains(shown) && refused.contains("symmetric or positive"), "{cmd}: {refused}");
+            assert_eq!(s.doc.features.len(), features, "{cmd}");
+        }
+        for (direction, want) in [
+            (Some(json!("symmetric")), true),
+            (Some(json!("SYMMETRIC")), true),
+            (Some(json!("positive")), false),
+            (Some(json!("Positive")), false),
+            (Some(Value::Null), false),
+            (None, false),
+        ] {
+            let mut t = s.scratch();
+            t.param_check = crate::schema::ParamCheck::Off;
+            let mut p = base.clone();
+            if let Some(d) = direction {
+                p["direction"] = d;
+            }
+            let made = run(&mut t, cmd, p.clone());
+            let symmetric = match &t.doc.feature(made["feature"].as_u64().unwrap()).unwrap().kind {
+                solidcraft_doc::FeatureKind::Revolve { symmetric, .. } | solidcraft_doc::FeatureKind::SurfaceRevolve { symmetric, .. } => *symmetric,
+                other => panic!("{cmd} {p}: {other:?}"),
+            };
+            assert_eq!(symmetric, want, "{cmd} {p}");
+        }
+    }
+}
+
 /// #5679 for Loft (and Sweep, through the same join target): with the top level active, a loft
 /// from a circle on the turned part's top face to one 5 mm above joins the part, in one piece.
 #[test]
@@ -491,6 +534,43 @@ fn a_sketch_on_a_top_level_body_beside_a_turned_part_cuts_only_that_body() {
     let hole = std::f64::consts::PI * 4.0 * 2.0;
     assert!((body_volume(&s, "Base") - (2000.0 - hole)).abs() < 1e-3 * hole, "{}", body_volume(&s, "Base"));
     assert!((body_volume(&s, "Stock") - 1000.0).abs() < 1e-6);
+}
+
+/// A box given both `corner` and `center` that are not the same box, and a scale given `factor`
+/// beside `factors`: one was used and the other dropped without a word.
+#[test]
+fn a_box_or_scale_given_two_ways_that_disagree_is_refused() {
+    let mut s = Session::default();
+    let box_at = |extra: Value| {
+        let mut p = json!({"length": 4, "width": 4, "height": 4});
+        p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        p
+    };
+    let e = s.execute("solid.box", &box_at(json!({"corner": [20, 20, 20], "center": [0, 0, 0]}))).unwrap_err().to_string();
+    assert!(e.contains("corner") && e.contains("center") && e.contains("22"), "{e}");
+    assert!(s.doc.features.is_empty());
+    // The same box said both ways builds.
+    run(&mut s, "solid.box", box_at(json!({"corner": [-2, -2, -2], "center": [0, 0, 0]})));
+    let e = s.execute("solid.scale", &json!({"bodies": ["Body1"], "factor": 2, "factors": [1, 1, 3]})).unwrap_err().to_string();
+    assert!(e.contains("factor") && e.contains("factors") && e.contains('3'), "{e}");
+    let before = s.doc.features.len();
+    run(&mut s, "solid.scale", json!({"bodies": ["Body1"], "factor": 1, "factors": [1, 1, 3]}));
+    assert_eq!(s.doc.features.len(), before + 1);
+    // Agreeing to everyday rounding is the same: a centre given to four decimals places the same
+    // box, and a `factor` of 2 beside `factors` [2.0001, 2, 2] is the same scale. 0.1 % off is not.
+    run(&mut s, "solid.box", box_at(json!({"corner": [-2, -2, -2], "center": [0.0001, 0, -0.0001]})));
+    let e = s.execute("solid.box", &box_at(json!({"corner": [-2, -2, -2], "center": [0.01, 0, 0]}))).unwrap_err().to_string();
+    assert!(e.contains("corner") && e.contains("center"), "{e}");
+    // The tolerance is the box's size along each axis, not its longest: a centre a whole thin side
+    // away from the box at `corner` is a different box however long the box is.
+    let long = |center: [f64; 3]| box_at(json!({"length": 100000, "width": 1, "height": 1, "corner": [0, 0, 0], "center": center}));
+    let e = s.execute("solid.box", &long([50000.0, 1.5, 0.5])).unwrap_err().to_string();
+    assert!(e.contains("corner") && e.contains("center"), "{e}");
+    let before = s.doc.features.len();
+    run(&mut s, "solid.scale", json!({"bodies": ["Body1"], "factor": 2, "factors": [2.0001, 2, 2]}));
+    assert_eq!(s.doc.features.len(), before + 1);
+    let e = s.execute("solid.scale", &json!({"bodies": ["Body1"], "factor": 2, "factors": [2.01, 2, 2]})).unwrap_err().to_string();
+    assert!(e.contains("factor") && e.contains("factors"), "{e}");
 }
 
 fn run(s: &mut Session, id: &str, p: Value) -> Value {

@@ -935,6 +935,14 @@ impl Mapper<'_> {
                 out.insert((*k).to_string(), s.clone());
             }
         }
+        // A centre given beside the corner goes into the component with it, so the command
+        // compares the two in one frame.
+        if key == "corner"
+            && let Some(centre) = obj.get("center")
+            && let Some(centre) = self.make(centre)
+        {
+            out.insert("center".to_string(), centre);
+        }
         out.insert(key.to_string(), Value::Array(point));
         true
     }
