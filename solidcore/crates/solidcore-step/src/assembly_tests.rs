@@ -1874,6 +1874,21 @@ fn a_sphere_face_bounded_by_its_pole_and_holes_gets_the_spheres_seam() {
     assert!(det::acos(up.dot(Vec3::from(x)).min(1.0)) < reach, "the pole is in the first rim's patch: {up:?}");
 }
 
+/// #38243: a vertex loop off the poles takes nothing from a sphere's face. Two holes' rims, each
+/// clockwise with the other on its left, bound the sphere less both patches with the point or
+/// without it: the face is completed the same way, and the point is gone.
+#[test]
+fn a_point_off_the_poles_changes_nothing_about_a_sphere_face_between_rims() {
+    let shells = vec![vec![(0, true)]];
+    let rims = [([1.0, 0.0, 0.0], true), ([0.0, -1.0, 0.0], true)];
+    let (mut with, _) = ball_with_pole_loop([0.0, 6.3, 8.4], &rims);
+    let (mut without, _) = ball_with_pole_loop([0.0, 6.3, 8.4], &rims);
+    without.faces[0].loops.remove(0);
+    assert_eq!((with.complete_outsides(&shells), without.complete_outsides(&shells)), (Ok(1), Ok(1)));
+    let (with, without) = (&with.faces[0], &without.faces[0]);
+    assert_eq!((&with.surface, &with.loops, with.outer), (&without.surface, &without.loops, without.outer));
+}
+
 /// #34295: a slit among the bounds of a sphere face, beside holes' rims. One that runs from pole to
 /// pole along a meridian is the sphere's seam, made the face's outer bound whichever bound was
 /// marked; it is left as read where a rim crosses it or goes round the axis. Any other slit loses
