@@ -3429,22 +3429,24 @@ pub(crate) fn store_imported_seam_curve(
             },
         )
     };
-    let stored = exact_iso_form(k, b, e, 0.0)?.ok_or_else(no_form)?;
+    let stored = exact_iso_form(k, b, e, 0.0, false)?.ok_or_else(no_form)?;
     store_iso_form(b, e, stored, env)
 }
 
 /// An edge's curve on a surface as the iso curve it is, and the edge uses' UV trims as they
 /// were with it ([`exact_iso_form`]).
 pub(crate) struct IsoForm {
-    curve: Curve,
-    trims: Vec<(EdgeuseId, Curve)>,
+    pub(crate) curve: Curve,
+    pub(crate) trims: Vec<(EdgeuseId, Curve)>,
 }
 
 /// The B-spline an edge's curve is on the edge's own interval, where it is one: a B-spline
 /// kind, or a curve on a surface along a constant-u or constant-v UV line
 /// ([`crate::topology::brep::p5::exact_bspline_of_edge`], a procedural blend's only while its
 /// net's bound is within `tolerance`), with the UV trims of its uses, made where missing.
-/// `None` for any other curve. The edge is not edited.
+/// `None` for any other curve. The edge is not edited. With `keep_conic` a circle or an ellipse
+/// is kept as one, its NURBS mapped onto the interval: its drop onto its own surface is exact at
+/// the seam, where the drop of the bare B-spline can change sides.
 ///
 /// # Errors
 /// Those of the iso curve, its parameterisation and the trims.
@@ -3453,9 +3455,10 @@ pub(crate) fn exact_iso_form(
     b: &mut Brep,
     e: EdgeId,
     tolerance: f64,
+    keep_conic: bool,
 ) -> Result<Option<IsoForm>> {
     let interval = b.edge(e)?.interval;
-    let Some(curve) =
+    let Some(mut curve) =
         crate::topology::brep::p5::exact_bspline_of_edge(k, b, e, interval, tolerance)?
     else {
         return Ok(None);
@@ -3463,10 +3466,12 @@ pub(crate) fn exact_iso_form(
     // An exact iso curve may still be an analytic Line or Ellipse with a NURBS
     // base. Store that base explicitly: exporting the analytic kind can omit the
     // form (Line) or convert the edge interval to its analytic parameter.
-    let Some(base) = crate::curve::from_parameters::b_spline_part(k, &curve)? else {
-        return Ok(None);
-    };
-    let mut curve = Curve::from(base.into_owned());
+    if !(keep_conic && matches!(curve.kind(), CurveKind::Ellipse(_))) {
+        let Some(base) = crate::curve::from_parameters::b_spline_part(k, &curve)? else {
+            return Ok(None);
+        };
+        curve = Curve::from(base.into_owned());
+    }
     curve.edit_parameterization_exactly(k, &interval)?;
     let mut trims = Vec::new();
     for eu in crate::topology::edge::edgeuses(b, e, None, None)? {

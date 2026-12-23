@@ -24,7 +24,7 @@
 //!
 //! Deviations: none (not a port). No recursion.
 
-use crate::curve::curve::CurveKind;
+use crate::curve::curve::{Curve, CurveKind};
 use crate::error::{EntityRef, Result, SolidError};
 use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::extent2d::Extent2d;
@@ -80,8 +80,8 @@ pub fn store_exact_seam_curves(k: &mut Kernel, b: &mut Brep) -> Result<()> {
 /// edge between two faces of one surface ([`face1::split_at_seam`]). The points of the edge, its
 /// interval, its trims and its attributes stay as they are.
 ///
-/// An edge with no such form (its net's bound past the edge's tolerance), or whose form cannot be
-/// made, keeps its curve: the body is as good as it was. The edits notify through `env`, or
+/// An edge with no such form (its net's bound past the edge's tolerance), whose form cannot be
+/// made, or whose trims do not come back from it ([`trims_come_back`]), keeps its curve: the body is as good as it was. The edits notify through `env`, or
 /// through a store of their own without one.
 ///
 /// # Errors
@@ -101,19 +101,80 @@ pub(crate) fn store_exact_iso_edges(
             continue;
         }
         let tolerance = edge::tolerance(b, e)?;
-        let form = match face1::exact_iso_form(k, b, e, tolerance) {
+        let old = b.edge(e)?.curve.clone();
+        let form = match face1::exact_iso_form(k, b, e, tolerance, true) {
             Ok(Some(form)) => form,
             Err(err) if err.is_unported_or_cancelled() => return Err(err),
             Ok(None) | Err(_) => continue,
         };
-        match env.as_deref_mut() {
-            Some(env) => face1::store_iso_form(b, e, form, env)?,
-            None => p3::edit_brep(k, b, |_, b, scope| {
-                face1::store_iso_form(b, e, form, scope.env)
-            })?,
+        let trims = form.trims.clone();
+        store(k, b, e, form, env.as_deref_mut())?;
+        if !trims_come_back(k, b, e, &trims)? {
+            if let Some(curve) = old {
+                let form = face1::IsoForm { curve, trims };
+                store(k, b, e, form, env.as_deref_mut())?;
+            }
         }
     }
     Ok(())
+}
+
+/// [`face1::store_iso_form`], notified through `env` or through a store of its own.
+fn store(
+    k: &mut Kernel,
+    b: &mut Brep,
+    e: EdgeId,
+    form: face1::IsoForm,
+    env: Option<&mut NotifyEnv<'_>>,
+) -> Result<()> {
+    match env {
+        Some(env) => face1::store_iso_form(b, e, form, env),
+        None => p3::edit_brep(k, b, |_, b, scope| {
+            face1::store_iso_form(b, e, form, scope.env)
+        }),
+    }
+}
+
+/// Whether the UV trims of `e`, made afresh from its curve, run where `trims` do: on the same
+/// side of the seam and over the same stretch, to a thousandth of the face's domain. The body's
+/// trims are made again whenever a face is rebuilt, and a seam whose trims then change sides
+/// leaves the face's outline open. Nothing is edited.
+///
+/// # Errors
+/// A cancellation, and those of the body's queries.
+fn trims_come_back(
+    k: &Kernel,
+    b: &mut Brep,
+    e: EdgeId,
+    trims: &[(crate::topology::EdgeuseId, Curve)],
+) -> Result<bool> {
+    let interval = b.edge(e)?.interval;
+    for (eu, trim) in trims {
+        let Some(f) = crate::topology::edgeuse::p1::face(b, *eu)? else {
+            continue;
+        };
+        let domain = b.face(f)?.uv_domain;
+        let made = match crate::topology::edgeuse::p3::create_uv_trim_curve(k, b, *eu, false, None)
+        {
+            Ok(made) => made.curve,
+            Err(err) if err.is_unported_or_cancelled() => return Err(err),
+            Err(_) => return Ok(false),
+        };
+        // (inside the edge: at a pole, its end, any u is the pole's)
+        for at in [0.25, 0.5, 0.75] {
+            let t = interval.evaluate(at);
+            let off = made.evaluate_point(k, t)? - trim.evaluate_point(k, t)?;
+            let near = |off: f64, length: f64| {
+                (off.abs()).partial_cmp(&(1e-3 * length)) == Some(core::cmp::Ordering::Less)
+            };
+            if !near(off.x, domain.u_interval().length())
+                || !near(off.y, domain.v_interval().length())
+            {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
 }
 
 /// Gives face `f` the surface `turned`, which is `f`'s own surface placed again about its axis
