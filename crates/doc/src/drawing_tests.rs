@@ -1477,6 +1477,30 @@ fn sheet_sketch_records_round_trip_in_paper_millimetres() {
 }
 
 #[test]
+fn sheet_sketch_load_reports_a_retired_polygon() {
+    let mut input = paper_sketch_file();
+    input["sketches"][0]["sketch"]["polygons"] = json!([{
+        "id": "pg1", "sides": 4, "mode": "inscribed", "rotation": 0,
+        "support_circle": "missing", "curves": ["l0", "l1", "l2", "l3"], "constraints": []
+    }]);
+    let loaded = read(&input).unwrap();
+    let sketch = &loaded.sketches[0].sketch;
+    assert!(sketch.polygons.is_empty());
+    let saved = file(&loaded);
+    for field in ["points", "curves", "constraints"] {
+        assert_eq!(saved["sketches"][0]["sketch"][field], input["sketches"][0]["sketch"][field], "{field}");
+    }
+    let expected = "Sketch \"Detail outline\": polygon pg1 no longer matched its lines, so it is plain lines and relations now";
+    assert_eq!(loaded.load_warnings, [expected]);
+    assert!(read(&saved).unwrap().load_warnings.is_empty());
+
+    let mut design = serde_json::to_value(crate::Document::new("Retired sheet polygon")).unwrap();
+    design["drawings"] = json!([input]);
+    let design = crate::format::read(&design.to_string()).unwrap();
+    assert_eq!(design.load_warnings, [expected]);
+}
+
+#[test]
 fn sheet_sketch_load_restores_a_missing_spline_tangent_line() {
     use solidcraft_sketch::{CurveKind, Sketch};
     let mut sketch = Sketch::new();

@@ -1310,6 +1310,7 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         weld_touches: _,
         body_name_log: _,
         newer_file: _,
+        read_notes: _,
         render,
         format,
         format_pending,

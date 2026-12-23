@@ -846,6 +846,18 @@ impl Drawing {
         d.patterns.sort_by_key(|record| record.id);
         d.symbols.put_in_order();
         d.placed_symbols.put_in_order();
+        // A polygon association an older build broke by editing its lines is retired, not
+        // refused: the lines and relations stay (#24100).
+        for record in &mut d.sketches {
+            if !record.sketch.polygons.is_empty() {
+                for id in Arc::make_mut(record).sketch.prune_polygons() {
+                    d.load_warnings.push(format!(
+                        "Sketch \"{}\": polygon {id} no longer matched its lines, so it is plain lines and relations now",
+                        record.name
+                    ));
+                }
+            }
+        }
         d.feature_frames.put_in_order();
         d.datum_features.put_in_order();
         d.validate().map_err(damaged)?;

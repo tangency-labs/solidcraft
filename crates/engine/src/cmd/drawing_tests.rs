@@ -5668,6 +5668,54 @@ fn sheet_circumscribed_polygon_keeps_a_parameter_named_size_as_a_sheet_expressio
     }
 }
 
+/// Source dimensions are solved lazily for paper. Shrinking a polygon's source radius
+/// must not compare the edited loop against the much larger, stale stored outline and
+/// refuse the neighboring polygon's rotation as a collapsed profile. The neighbor's free
+/// corners make it a watched loop; the edited polygon's own corners are all held.
+#[test]
+fn sheet_polygon_edit_checks_profiles_at_the_current_source_size() {
+    use solidcraft_sketch::PolygonMode;
+
+    let (mut s, drawing, sketch, _) = sheet_editor();
+    s.doc_mut().set_param("SheetR", "10 mm", Some("mm"), None).unwrap();
+    let made = run(&mut s, "sketch.polygon.circumscribed", json!({"center":[60,45],"radius":"SheetR","sides":6,"angle":0,"connect":false}));
+    let support = made["support_circle"].as_str().unwrap();
+    let polygon = made["created"]["polygons"][0].as_str().unwrap();
+    let stored = &s.doc.drawing(drawing).unwrap().sheet_sketch(sketch).unwrap().sketch;
+    let first = made["curves"][0].as_str().unwrap();
+    let solidcraft_sketch::CurveKind::Line { a, b } = stored.curves[stored.curve_index(first).unwrap()].kind else { panic!("polygon side") };
+    let (a, b) = (stored.point(a).unwrap(), stored.point(b).unwrap());
+    let neighbor = run(&mut s, "sketch.polygon.edge", json!({"p0":[b.x,b.y],"p1":[a.x,a.y],"sides":6,"connect":false}));
+    let neighbor_side = neighbor["curves"][0].as_str().unwrap();
+    run(&mut s, "sketch.constraint.coincident", json!({"a":format!("{neighbor_side}.start"),"b":format!("{first}.end")}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a":format!("{neighbor_side}.end"),"b":format!("{first}.start")}));
+    // A source parameter can change while the drawing still holds positions from its
+    // previous solve. A read resolves that source without modifying the stored drawing.
+    s.doc_mut().set_param("SheetR", "0.001 mm", Some("mm"), None).unwrap();
+    let stored = &s.doc.drawing(drawing).unwrap().sheet_sketch(sketch).unwrap().sketch;
+    assert!((stored.radius(stored.curve_index(support).unwrap()).unwrap() - 10.0).abs() < 1e-6);
+    let solved = s.doc.solve_sheet_sketch(drawing, sketch).unwrap();
+    assert!((solved.sketch.radius(solved.sketch.curve_index(support).unwrap()).unwrap() - 0.001).abs() < 1e-6);
+    let source = s.doc.clone();
+    let model = s.model.state();
+    let evaluations = s.evaluations;
+
+    let edited = run(&mut s, "sketch.polygon.edit", json!({"polygon":polygon,"rotation":0.4}));
+    assert_eq!(edited["sketch"]["solved"], true, "{edited}");
+    let solved = s.doc.solve_sheet_sketch(drawing, sketch).unwrap();
+    let sk = &solved.sketch;
+    let record = sk.polygons.iter().find(|record| record.id == polygon).unwrap();
+    assert_eq!(record.mode, PolygonMode::Circumscribed);
+    assert!((sk.radius(sk.curve_index(support).unwrap()).unwrap() - 0.001).abs() < 1e-6);
+    assert_eq!(record.turned_as_recorded(sk, 1e-6), Some(true));
+    assert!((record.rotation - 0.4).abs() < 1e-12);
+    assert_eq!((&s.doc.params, &s.doc.features), (&source.params, &source.features));
+    assert!(Arc::ptr_eq(&s.model.state(), &model));
+    assert_eq!(s.evaluations, evaluations);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.to_json(), source.to_json());
+}
+
 /// A drawing kept in a drawing file of its own (`.scdwg`, a Linked design): `drawing.save_file`
 /// writes it beside the part it draws, which it names relative to its folder, and the part's own
 /// file leaves it out from its next save. `doc.open` of the drawing file opens the part with the

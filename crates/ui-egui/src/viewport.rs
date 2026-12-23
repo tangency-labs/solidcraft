@@ -14199,7 +14199,8 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             && !crate::dim_view::editing()
             && app.tool.is_none()
             && app.dialog.is_none()
-            && (crate::sketch_modify_ui::double_click_pattern(app, p)
+            && (crate::sketch_polygon_ui::double_click(app, &proj, p)
+                || crate::sketch_modify_ui::double_click_pattern(app, p)
                 || crate::dim_view::double_click(app, p)
                 || crate::sketch_group_canvas::double_click(app, p)
                 // A feature's value: its first click opened the box to type in, and the second
