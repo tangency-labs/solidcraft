@@ -111,7 +111,7 @@ pub(super) fn eval_refined_weld(
         return Err(invalid("refined Weld could not retain both source body lineages"));
     }
     let result = a.remade(traced);
-    let slot = state.bodies.iter_mut().find(|body| body.name == name).ok_or_else(|| invalid("missing first refined Weld body"))?;
+    let slot = state.bodies.find_mut(|body| body.name == name).ok_or_else(|| invalid("missing first refined Weld body"))?;
     *slot = result;
     state.bodies.retain(|body| body.name != second_name.0);
     Ok(())

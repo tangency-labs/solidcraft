@@ -20,6 +20,43 @@ use crate::eval::{
 };
 use crate::*;
 
+/// What the passes beside the features of an evaluation, the release after it and the measuring of
+/// the undo steps read. Each follows the bodies the features made or changed, never every body of
+/// every state: read whole, the states of n features on n bodies come to n x n (#27041).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Reads {
+    /// Bodies noted in the cache for their kernel forms ([`super::release`]).
+    pub noted: usize,
+    /// Bodies read to know what the state built so far holds ([`super::release::StateSolids`]).
+    pub built: usize,
+    /// Bodies read for the rows a feature asks about all of them ([`super::along::Along`]).
+    pub along: usize,
+    /// Solids whose forms [`Model::release_left`] let go.
+    pub let_go: usize,
+    /// States and bodies read to measure what the undo steps keep ([`super::step_ledger`]).
+    pub step_states: usize,
+    pub step_bodies: usize,
+}
+
+thread_local! {
+    static READS: Cell<Reads> = const { Cell::new(Reads { noted: 0, built: 0, along: 0, let_go: 0, step_states: 0, step_bodies: 0 }) };
+}
+
+pub(crate) fn count_reads(f: impl FnOnce(&mut Reads)) {
+    READS.with(|c| {
+        let mut n = c.get();
+        f(&mut n);
+        c.set(n);
+    });
+}
+
+/// What the passes read on this thread while `f` runs.
+pub(crate) fn reads_in(f: impl FnOnce()) -> Reads {
+    READS.with(|c| c.set(Reads::default()));
+    f();
+    READS.with(Cell::get)
+}
+
 /// Work counted on this thread: bodies moved, STEP/mesh contents digested, joint faces and bodies
 /// measured, bodies searched for by name, features searched for by id, bodies a cut (or
 /// intersect) ran its booleans on, bodies searched for the cylinder a tap marking lies on,
@@ -101,8 +138,6 @@ pub(crate) struct Counts {
     /// Features whose change worked out ahead of the timeline ([`super::parallel::prefetch_components`])
     /// the timeline took.
     pub prefetched_taken: usize,
-    /// Historical states whose bodies `Model::release_left` had to scan.
-    pub release_states_scanned: usize,
     /// Bodies whose display units `Model::release_left` read to tell which meshes the design
     /// holds, before charging the cache for the others (#34467).
     pub release_display_bodies_read: usize,
@@ -177,7 +212,6 @@ thread_local! {
             step_joint_solves: 0,
             driven_step_evals: 0,
             prefetched_taken: 0,
-            release_states_scanned: 0,
             release_display_bodies_read: 0,
             feature_maps: 0,
             held_states_read: 0,
@@ -405,7 +439,6 @@ pub(crate) fn add(delta: Counts) {
         step_joint_solves,
         driven_step_evals,
         prefetched_taken,
-        release_states_scanned,
         release_display_bodies_read,
         feature_maps,
         held_states_read,
@@ -463,7 +496,6 @@ pub(crate) fn add(delta: Counts) {
         c.step_joint_solves += step_joint_solves;
         c.driven_step_evals += driven_step_evals;
         c.prefetched_taken += prefetched_taken;
-        c.release_states_scanned += release_states_scanned;
         c.release_display_bodies_read += release_display_bodies_read;
         c.feature_maps += feature_maps;
         c.held_states_read += held_states_read;
@@ -976,7 +1008,7 @@ fn placements_of_a_mesh_measure_themselves() {
     assert!(super::placed_mesh::PlacedMeasure::new(&source, &placed, &turn).is_none());
 }
 
-fn assert_measures_match_kernel(bodies: &[ModelBody]) -> usize {
+fn assert_measures_match_kernel(bodies: &crate::BodySlice) -> usize {
     let (measured, work) = measure(|| bodies.iter().map(|b| b.measure().unwrap()).collect::<Vec<_>>());
     for (b, m) in bodies.iter().zip(&measured) {
         let own = kernel::measure(&b.body).unwrap();
@@ -1260,7 +1292,7 @@ fn body_pattern_measure_isolates_edits_nesting_placements_saved_and_nonrigid_cop
         let mut moved = ModelBody::new("Moved".into(), moved_body, 3);
         moved.measure_placement = super::placed_mesh::PlacedMeasure::new(&holder, &moved.body, &move_tf).map(Arc::new);
         assert!(moved.measure_placement.is_some(), "stale source link behaves like an unlinked source");
-        let stale_pair = [holder, moved];
+        let stale_pair: crate::BodyList = [holder, moved].into_iter().collect();
         assert_eq!(assert_measures_match_kernel(&stale_pair), 1, "stale source and its placement share one measure of the new geometry");
         assert!((stale_pair[1].measure().unwrap().volume - 343.0).abs() < 1e-6);
 
@@ -9862,8 +9894,9 @@ fn pinned_sketch_under_face_offset_is_not_read_through_its_live_component() {
 }
 
 /// Appending features to a growing multi-body timeline must not make `Model::release_left`
-/// rescan every historical state's bodies on each command; editing an earlier feature so a body
-/// actually leaves the model still scans and releases departed forms.
+/// rescan every historical state's bodies on each command: the evaluation notes the one body the
+/// feature made, and nothing is let go. Editing an earlier feature so a body actually leaves the
+/// model lets go of that body's forms and of no other's.
 #[test]
 fn release_left_skips_historical_state_scans_while_appending_and_releases_departed_solids() {
     let mut doc = Document::new("release witness");
@@ -9884,7 +9917,7 @@ fn release_left_skips_historical_state_scans_while_appending_and_releases_depart
     let mut model = Model::new();
     model.evaluate(&doc);
     model.release_left();
-    let mut display_reads = Vec::new();
+    let (mut display_reads, mut noted) = (Vec::new(), Vec::new());
     for k in 1..20 {
         doc.add_feature(
             FeatureKind::Box {
@@ -9899,12 +9932,16 @@ fn release_left_skips_historical_state_scans_while_appending_and_releases_depart
             None,
         )
         .unwrap();
-        model.evaluate(&doc);
-        let work = counted(|| model.release_left());
-        assert_eq!(work.release_states_scanned, 0, "step {k}: appending must prove every noted solid held via its witness");
+        noted.push(reads_in(|| model.evaluate(&doc)).noted);
+        let mut let_go = 0;
+        let work = counted(|| let_go = reads_in(|| model.release_left()).let_go);
+        assert_eq!(let_go, 0, "step {k}: every noted solid is held");
         let again = counted(|| model.release_left());
         display_reads.push((model.state().bodies.len(), work.release_display_bodies_read, again.release_display_bodies_read));
     }
+    // The state a feature adds shares every other body with the one before it, so a step looks at
+    // the body made and at most one more, however many the design has (#27041).
+    assert!(noted.iter().all(|&looked| looked <= 2), "bodies looked at per appended box: {noted:?}");
     // Charging the cache for the meshes the design does not hold reads the bodies of the one
     // state the feature added, not every body of every earlier state, and none when nothing
     // changed (#34467).
@@ -9912,14 +9949,18 @@ fn release_left_skips_historical_state_scans_while_appending_and_releases_depart
         display_reads.iter().all(|&(bodies, read, again)| read <= bodies && again == 0),
         "per step (bodies in the new state, bodies read, bodies read again with nothing changed): {display_reads:?}"
     );
-    assert_eq!(model.state().bodies.len(), 20);
-    // Editing the first feature replaces every historical state, so old solids actually depart.
+    let shown = model.state();
+    assert_eq!(shown.bodies.len(), 20);
+    assert!(shown.bodies.iter().all(|b| b.body.smlib_refusal().is_none()), "each body is used, so it keeps a form");
+    // Editing the first feature replaces every historical state, so its old solid actually departs.
     let FeatureKind::Box { length, .. } = &mut doc.feature_mut(first).unwrap().kind else { panic!("box") };
     *length = "14".into();
     model.evaluate(&doc);
     let passes_before = model.cache.lock().unwrap().release_passes;
-    let work = counted(|| model.release_left());
-    assert!(work.release_states_scanned > 0, "departed solids must be verified against held states");
+    let work = reads_in(|| model.release_left());
+    assert!(work.let_go > 0, "the old first body left the model");
+    let keeps: Vec<bool> = shown.bodies.iter().map(|b| b.body.holds_kernel_form()).collect();
+    assert!(!keeps[0] && keeps[1..].iter().all(|kept| *kept), "only the body that left lets its forms go: {keeps:?}");
     assert_eq!(model.cache.lock().unwrap().release_passes, passes_before + 1);
     assert!((kernel::measure(&model.state().bodies[0].body).unwrap().volume - 1400.0).abs() < 1e-6);
 }
@@ -10022,7 +10063,7 @@ fn shape_index_matches_same_shape_for_lazy_moved_and_ready_bodies() {
     assert!(!moved_a.same_shape(&moved_other));
     assert!(!moved_a.lazy_move_made() && !moved_b.lazy_move_made());
 
-    let state_of = |body: kernel::Body| ModelState { bodies: vec![ModelBody::new("A".into(), body, 1)], ..ModelState::default() };
+    let state_of = |body: kernel::Body| ModelState { bodies: vec![ModelBody::new("A".into(), body, 1)].into(), ..ModelState::default() };
     let before_lazy = state_of(moved_a.clone());
     let after_lazy = state_of(moved_b.clone());
     let after_other = state_of(moved_other.clone());
@@ -10259,7 +10300,7 @@ fn eval_key_distinguishes_threads_components_and_body_names() {
         let f = doc.feature(cut_id).unwrap();
         let fp = super::chain_fingerprint(doc, &vals, f, 0, false, &steps, Some(st), &constructions, &super::FeatureComponents::new(doc));
         let k = super::EvalKey::new(doc, &vals, f, fp, 11, 22, st, &steps, &constructions, &comps);
-        (k.reads.map(|(h, _)| h).unwrap(), k.relative.unwrap())
+        (k.reads_key(doc, f, st).unwrap(), k.relative.unwrap())
     };
 
     let base = eval_key(&doc, &before);
@@ -16182,7 +16223,8 @@ fn cached_feature_replay_clones_carried_bodies_once() {
     assert_eq!(next_model.body_counter, CARRIED + 1);
     assert_eq!(c_model, CARRIED + 1, "with_change(Change::Model) should clone each carried body once (got {c_model} for {CARRIED} carried + 1 made)",);
 
-    let (next_rel, c_rel) = body_clones(|| base.with_relative(&model_change, 100).unwrap());
+    let along = super::along::Along::of(&base, &BTreeMap::new());
+    let (next_rel, c_rel) = body_clones(|| base.with_relative(&along, &model_change, 100).unwrap());
     assert_eq!(next_rel.bodies.len(), CARRIED + 1);
     assert_eq!(next_rel.body_counter, CARRIED + 1);
     assert_eq!(c_rel, CARRIED + 1, "with_relative should clone each carried body once (got {c_rel} for {CARRIED} carried + 1 made)",);
@@ -17491,6 +17533,196 @@ mod chain_order_tests {
             println!("[#27233] eval::chain_order N={n}: before={before_ms:.3} ms, after={after_ms:.3} ms, speedup={speedup:.1}x");
         }
     }
+}
+
+/// Every body and sketch of some states, and of the states their names come from, read whole: what
+/// the ledgers that read the states by their differences have to come to.
+#[derive(Default)]
+struct ReadWhole {
+    states: BTreeMap<usize, Arc<super::ModelState>>,
+    bodies: BTreeMap<usize, Arc<super::ModelBody>>,
+    sketches: BTreeMap<usize, Arc<super::SolvedSketch>>,
+}
+
+impl ReadWhole {
+    fn of<'a>(states: impl IntoIterator<Item = &'a Arc<super::ModelState>>) -> Self {
+        let mut whole = ReadWhole::default();
+        whole.read(states);
+        whole
+    }
+
+    fn read<'a>(&mut self, states: impl IntoIterator<Item = &'a Arc<super::ModelState>>) {
+        let mut next: Vec<Arc<super::ModelState>> = states.into_iter().cloned().collect();
+        while let Some(state) = next.pop() {
+            if self.states.insert(Arc::as_ptr(&state) as usize, state.clone()).is_some() {
+                continue;
+            }
+            self.sketches.extend(state.sketches.iter().map(|s| (Arc::as_ptr(s) as usize, s.clone())));
+            for body in state.bodies.as_slice() {
+                let mut copied = Some(body.clone());
+                while let Some(body) = copied {
+                    next.extend(body.names.origin_before().cloned());
+                    copied = body.names.copy_source().cloned();
+                    self.bodies.insert(Arc::as_ptr(&body) as usize, body);
+                }
+            }
+        }
+    }
+
+    fn solids(&self) -> std::collections::BTreeSet<usize> {
+        self.bodies.values().map(|b| b.body.solid_id()).collect()
+    }
+
+    /// The bytes of what is held here and not in `known`, a record two bodies share once.
+    fn bytes_beside(&self, known: &ReadWhole) -> usize {
+        let states = self.states.iter().filter(|(at, _)| !known.states.contains_key(at)).map(|(_, s)| s.container_bytes());
+        let sketches = self.sketches.iter().filter(|(at, _)| !known.sketches.contains_key(at)).map(|(_, s)| s.retained_bytes());
+        let bodies = self.bodies.keys().filter(|at| !known.bodies.contains_key(at)).map(|_| super::ModelBody::OWN_BYTES);
+        let known: std::collections::BTreeSet<_> = known.bodies.values().map(|b| b.body.shape_keys()).collect();
+        let records: BTreeMap<_, usize> = self.bodies.values().map(|b| (b.body.shape_keys(), b.body.retained_bytes())).collect();
+        let records = records.into_iter().filter(|(key, _)| !known.contains(key)).map(|(_, bytes)| bytes);
+        states.chain(sketches).chain(bodies).chain(records).sum()
+    }
+}
+
+/// What the states of a timeline hold is read from what each does not share with the one before it
+/// (#27041): the solids and the display units counted as held, the forms a release lets go, the
+/// solids of the state built so far and the bytes an undo step keeps. After each of 300 random edits
+/// of a timeline each is what every body of every state read whole gives. The edits add a state,
+/// take one out, put one in another's place, repeat one, mark one stale, hide the last ones behind
+/// the history marker and put the whole timeline back to an earlier one; the states add, drop and
+/// reorder bodies and sketches, and hold two bodies of one solid.
+#[test]
+fn what_a_timeline_holds_is_what_every_state_read_whole_holds() {
+    let mut doc = Document::new("a pool of bodies");
+    for k in 0..10_u8 {
+        block(&mut doc, &format!("B{k}"), Vec3::new(30.0 * f64::from(k), 0.0, 0.0), [10.0, 10.0, 10.0]);
+    }
+    for k in 1..4_u8 {
+        doc.add_feature(line_sketch(PlaneRef::Origin { name: "XY".into() }, Vec2::new(f64::from(k), 1.0)), None).unwrap();
+    }
+    let mut made = Model::new();
+    made.evaluate(&doc);
+    let (row, all) = (made.results[0].clone(), made.state());
+    let mut pool: Vec<Arc<super::ModelBody>> = all.bodies.as_slice().to_vec();
+    pool.extend([1, 4].map(|k| Arc::new((*pool[k]).clone())));
+    pool.iter().step_by(3).for_each(|b| drop(b.mesh()));
+    let units_of = |bodies: &mut dyn Iterator<Item = &Arc<super::ModelBody>>| {
+        let mut units = std::collections::BTreeSet::new();
+        bodies.for_each(|b| b.display_held_ids(|id| drop(units.insert(id))));
+        units
+    };
+    let every_unit = units_of(&mut pool.iter());
+    let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut below = move |n: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        usize::try_from(seed % n as u64).unwrap()
+    };
+
+    let mut model = Model::new();
+    let mut timeline: Vec<(Arc<super::ModelState>, bool)> = Vec::new();
+    let mut steps: Vec<(Vec<(Arc<super::ModelState>, bool)>, super::KeptEvaluation)> = Vec::new();
+    let mut noted = ReadWhole::default();
+    let (mut solids, mut built, mut units) =
+        (super::release::HeldSolids::default(), super::release::StateSolids::default(), super::release::HeldDisplay::default());
+    let mut units_before = std::collections::BTreeSet::new();
+    let (mut let_go, mut charged) = (0, 0);
+    for round in 0..300 {
+        let at = below(timeline.len() + 1);
+        let from = if below(2) == 0 { timeline.len() } else { at };
+        let mut next = from.checked_sub(1).map(|k| (*timeline[k].0).clone()).unwrap_or_default();
+        for _ in 0..=below(3) {
+            let (len, body) = (next.bodies.len(), &pool[below(pool.len())]);
+            match below(5) {
+                0 if len > 0 => drop(next.bodies.remove(below(len))),
+                1 if len > 1 => next.bodies.swap(below(len), below(len)),
+                2 if !next.sketches.is_empty() => drop(next.sketches.pop()),
+                3 => next.sketches.push(all.sketches[below(all.sketches.len())].clone()),
+                _ if !next.bodies.as_slice().iter().any(|b| Arc::ptr_eq(b, body)) => next.bodies.push_shared(body.clone()),
+                _ => (),
+            }
+        }
+        let next = (Arc::new(next), below(6) == 0);
+        match below(10) {
+            0 if at < timeline.len() => drop(timeline.remove(at)),
+            1 if at < timeline.len() => timeline[at] = next,
+            2 if at < timeline.len() => timeline.push((timeline[at].0.clone(), false)),
+            3 if at < timeline.len() => timeline[at].1 = !timeline[at].1,
+            4 if !steps.is_empty() => timeline.clone_from(&steps[below(steps.len())].0),
+            5 => timeline.insert(at, next),
+            _ => timeline.insert(from, next),
+        }
+        timeline.truncate(14);
+
+        // The model of that timeline, its last features hidden behind the marker now and then.
+        let shown = timeline.len().saturating_sub(below(8).saturating_sub(4));
+        let last_shown = shown.checked_sub(1).map(|k| timeline[k].0.clone()).unwrap_or_default();
+        let row_of = |k: usize, state: &Arc<super::ModelState>| super::FeatureResult { id: k as u64 + 1, state: state.clone(), ..row.clone() };
+        model.results = timeline
+            .iter()
+            .enumerate()
+            .map(|(k, (state, stale))| match k < shown {
+                true => super::FeatureResult { stale: *stale, ..row_of(k, state) },
+                false => super::FeatureResult { skipped: true, ..row_of(k, &last_shown) },
+            })
+            .collect();
+        model.rolled_results = timeline.iter().enumerate().skip(shown).map(|(k, (state, _))| (k as u64 + 1, (0, None, row_of(k, state)))).collect();
+
+        // A use here and there gives bodies their forms again, those off the model too.
+        for _ in 0..3 {
+            assert!(pool[below(pool.len())].body.smlib_refusal().is_none());
+        }
+        let warm: Vec<bool> = pool.iter().map(|b| b.body.holds_kernel_form()).collect();
+        model.note_states();
+        let_go += reads_in(|| model.release_left()).let_go;
+        noted.read(model.all_states());
+        let shown_now = model.state();
+        let in_use: std::collections::BTreeSet<usize> =
+            std::iter::once(&shown_now).chain(model.rolled().map(|r| &r.state)).flat_map(|s| s.bodies.iter().map(|b| b.body.solid_id())).collect();
+        assert_eq!(model.held_solid_ids().into_iter().collect::<std::collections::BTreeSet<_>>(), in_use, "round {round}: solids of the model shown");
+        let off = noted.solids();
+        for (k, (b, warm)) in pool.iter().zip(warm).enumerate() {
+            let id = b.body.solid_id();
+            let keeps = warm && (in_use.contains(&id) || !off.contains(&id));
+            assert_eq!(b.body.holds_kernel_form(), keeps, "round {round}: body {k} (warm {warm}, in use {})", in_use.contains(&id));
+        }
+
+        // The solids and the display units its states hold.
+        let whole: Vec<&Arc<super::ModelBody>> = model.all_states().flat_map(|s| s.bodies.as_slice()).collect();
+        let held: std::collections::BTreeSet<usize> = whole.iter().map(|b| b.body.solid_id()).collect();
+        solids.sync(model.all_states());
+        assert!(pool.iter().map(|b| b.body.solid_id()).all(|id| solids.holds(id) == held.contains(&id)), "round {round}: solids held");
+        for (k, state) in model.all_states().enumerate() {
+            let has: std::collections::BTreeSet<usize> = state.bodies.iter().map(|b| b.body.solid_id()).collect();
+            let counted = built.at(state);
+            assert!(pool.iter().map(|b| b.body.solid_id()).all(|id| counted.holds(id) == has.contains(&id)), "round {round}: solids of state {k}");
+        }
+        let units_now = units_of(&mut whole.into_iter());
+        let moved = units.sync(model.results.iter().chain(model.rolled()).map(|r| (&r.state, r.stale)));
+        assert!(every_unit.iter().all(|id| units.holds(*id) == units_now.contains(id)), "round {round}: display units held");
+        let turned: std::collections::BTreeSet<usize> = units_before.symmetric_difference(&units_now).copied().collect();
+        assert_eq!(moved.into_iter().collect::<std::collections::BTreeSet<_>>(), turned, "round {round}: display units that joined or left");
+        units_before = units_now;
+
+        // The bytes each undo step keeps beside the model and the steps counted before it.
+        steps.extend(model.kept_evaluation().map(|kept| (timeline.clone(), kept)));
+        let first = steps.len().saturating_sub(5);
+        steps.drain(..first);
+        let mut ledger = model.step_evaluation_ledger();
+        let mut known = ReadWhole::of(model.all_states());
+        for (k, (_, kept)) in steps.iter().enumerate().rev() {
+            let states = || kept.0.results.list.iter().map(|r| &r.state);
+            let bytes = kept.0.own_bytes() + ReadWhole::of(states()).bytes_beside(&known);
+            assert_eq!(ledger.try_charge(kept, bytes - 1), None, "round {round}: step {k} does not fit in a byte less");
+            assert_eq!(ledger.try_charge(kept, bytes), Some(bytes), "round {round}: step {k}");
+            assert_eq!(ledger.try_charge(kept, 0), Some(0), "round {round}: step {k} is counted once");
+            charged += bytes - kept.0.own_bytes();
+            known.read(states());
+        }
+    }
+    assert!(let_go > 100 && charged > 0, "the rounds let forms go ({let_go}) and undo steps held states of their own ({charged} bytes)");
 }
 
 /// Moving one body again and again reads only the states that changed to know which solids the
@@ -22326,4 +22558,293 @@ fn an_adopted_row_a_later_row_pushes_out_is_not_charged() {
     c.keep_rows_still_held(&mut rows, |i| states.get(i));
     assert!(rows.is_empty(), "a row the cache no longer holds is not charged: {rows:?}");
     assert!(c.holds_state(10, &states[0]), "the state worth more stays held");
+}
+
+// What a long design may cost (#27041): the guards of its speed and of its memory.
+//
+// Each builds its designs at three sizes and counts, so it gives one answer on every machine. A
+// count that grows with the design where it should not is a step back to the quadratic cost #27041
+// reports: a command that passes over the whole design costs little on a small one, and nobody sees
+// it until a design of a thousand features takes minutes. A failure names the measure that was lost
+// (S1, S2, ...); `docs/perf.md` lists them under "Recompute performance", each with what it gave
+// and how to measure it again.
+
+/// The sizes a guard builds its designs at.
+const LONG: [usize; 3] = [16, 32, 64];
+
+/// A design and its evaluation, as an undo or redo step keeps them.
+type LongStep = (Document, Option<super::KeptEvaluation>);
+
+/// A design built one command at a time, as a session builds it: each command is evaluated on its
+/// own and leaves an undo step.
+struct LongDesign {
+    kind: &'static str,
+    doc: Document,
+    model: Model,
+    undo: Vec<LongStep>,
+    redo: Vec<LongStep>,
+}
+
+/// What a command cost: the features walked and those built again, the bodies its passes read, and
+/// the features of the design it copied.
+#[derive(Clone, Copy, Debug, Default)]
+struct Spent {
+    walked: usize,
+    built: usize,
+    read: usize,
+    copied: usize,
+}
+
+/// What a session holds, each thing counted once by its address: the states of the model, of its
+/// cache and of the undo and redo steps, the bodies and the per-feature records in them, and the
+/// features of all these designs.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Holds {
+    states: usize,
+    bodies: usize,
+    records: usize,
+    features: usize,
+}
+
+impl LongDesign {
+    /// Boxes, each moved after; components with a box each, moved after; parameters, each read by a
+    /// box; sketches, each extruded.
+    const KINDS: [&'static str; 4] = ["boxes", "components", "parameters", "sketches"];
+
+    fn of(kind: &'static str, n: usize) -> Self {
+        let mut d = LongDesign { kind, doc: Document::new(kind), model: Model::new(), undo: Vec::new(), redo: Vec::new() };
+        (0..n).for_each(|k| drop(d.add(k)));
+        if ["boxes", "components"].contains(&kind) {
+            (0..n).for_each(|k| drop(d.shift(k)));
+        }
+        d
+    }
+
+    /// Adds part `k`.
+    fn add(&mut self, k: usize) -> Spent {
+        let (kind, x) = (self.kind, 20.0 * k as f64);
+        self.command(|doc| {
+            let comp = if kind == "components" { doc.add_component(Some(&format!("Part {k}")), 0).unwrap() } else { 0 };
+            let width = if kind == "parameters" { format!("w{k}") } else { "10".into() };
+            if kind == "parameters" {
+                doc.set_param(&width, "10 mm", None, None).unwrap();
+            }
+            let part = if kind == "sketches" {
+                let outline = rect_sketch(PlaneRef::Origin { name: "XY".into() }, Vec2::new(x, 0.0), Vec2::new(x + 10.0, 10.0));
+                let sketch = doc.add_feature(outline, None).unwrap();
+                serde_json::json!({"type": "extrude", "sketch": sketch, "extent": {"distance": "5"}, "operation": "new_body"})
+            } else {
+                serde_json::json!({"type": "box", "corner": [x, 0.0, 0.0], "length": "10", "width": width, "height": "5", "operation": "new_body"})
+            };
+            let id = doc.add_feature(serde_json::from_value(part).unwrap(), None).unwrap();
+            doc.feature_mut(id).unwrap().component = comp;
+        })
+    }
+
+    /// Moves body `k` by a millimetre, in place.
+    fn shift(&mut self, k: usize) -> Spent {
+        let body = self.model.state().bodies[k].name.clone();
+        let shift = serde_json::json!({"type": "move", "bodies": [body], "translate": ["0", "0", "1"]});
+        self.command(|doc| drop(doc.add_feature(serde_json::from_value(shift).unwrap(), None).unwrap()))
+    }
+
+    /// Makes the first part `size` mm high, or wide where a parameter gives its width.
+    fn edit_first(&mut self, size: usize) -> Spent {
+        let kind = self.kind;
+        self.command(|doc| {
+            if kind == "parameters" {
+                doc.set_param("w0", &format!("{size} mm"), None, None).unwrap();
+                return;
+            }
+            let id = doc.features[usize::from(kind == "sketches")].id;
+            match &mut doc.feature_mut(id).unwrap().kind {
+                FeatureKind::Box { height, .. } => *height = size.to_string().into(),
+                FeatureKind::Extrude { extent, .. } => *extent = serde_json::from_value(serde_json::json!({"distance": size.to_string()})).unwrap(),
+                other => panic!("the first part is made by {other:?}"),
+            }
+        })
+    }
+
+    fn command(&mut self, change: impl FnOnce(&mut Document)) -> Spent {
+        let before = self.doc.clone();
+        self.undo.push((before.clone(), self.model.kept_evaluation()));
+        self.redo.clear();
+        change(&mut self.doc);
+        let (is, was) = (&self.doc.features, &before.features);
+        let copied = (0..was.len()).filter(|&i| !is.shares(i, was, i)).count();
+        Spent { copied, ..self.evaluate(None) }
+    }
+
+    /// Takes the last undo step, or the last redo step.
+    fn step(&mut self, back: bool) -> Spent {
+        let (from, to) = if back { (&mut self.undo, &mut self.redo) } else { (&mut self.redo, &mut self.undo) };
+        let (doc, kept) = from.pop().unwrap();
+        to.push((std::mem::replace(&mut self.doc, doc), self.model.kept_evaluation()));
+        self.evaluate(kept.as_ref())
+    }
+
+    /// Eight steps back and eight forward: what they cost together.
+    fn back_and_forth(&mut self) -> Spent {
+        let mut all = Spent::default();
+        for back in [true, false] {
+            for _ in 0..8 {
+                let one = self.step(back);
+                (all.walked, all.built, all.read) = (all.walked + one.walked, all.built + one.built, all.read + one.read);
+            }
+        }
+        all
+    }
+
+    fn evaluate(&mut self, kept: Option<&super::KeptEvaluation>) -> Spent {
+        let offered = kept.map(|kept| self.model.offer(kept));
+        let read = reads_in(|| self.model.evaluate(&self.doc));
+        if let Some(before) = offered {
+            self.model.unprime_after(before);
+        }
+        let failed: Vec<_> = self.model.results.iter().filter_map(|r| r.error.as_ref()).collect();
+        assert!(failed.is_empty(), "{}: {failed:?}", self.kind);
+        Spent { walked: self.model.last_walked, built: self.model.last_recomputed, read: read.noted + read.built + read.along, copied: 0 }
+    }
+
+    fn holds(&self) -> Holds {
+        let cache = self.model.cache.lock().unwrap();
+        let steps = || self.undo.iter().chain(&self.redo);
+        let kept = steps().filter_map(|(_, kept)| kept.as_ref()).flat_map(|kept| kept.0.results.list.iter().map(|r| &r.state));
+        let whole = ReadWhole::of(self.model.all_states().chain(cache.states.map.values().map(|s| &s.value.state)).chain(kept));
+        let mut blocks = std::collections::BTreeSet::new();
+        let records = whole.states.values().map(|s| s.moved.entries_beside(&mut blocks) + s.feature_bodies.entries_beside(&mut blocks)).sum();
+        let designs = steps().map(|(doc, _)| doc).chain([&self.doc]);
+        let features: std::collections::BTreeSet<_> = designs.flat_map(|doc| doc.features.as_slice()).map(|f| Arc::as_ptr(f) as usize).collect();
+        Holds { states: whole.states.len(), bodies: whole.bodies.len(), records, features: features.len() }
+    }
+
+    /// The features that make or change a body.
+    fn makers(&self) -> usize {
+        self.doc.features.iter().filter(|f| !matches!(f.kind, FeatureKind::Sketch { .. })).count()
+    }
+}
+
+/// A command at the end of a design costs what it adds, however long the design is: it walks its own
+/// feature, its passes read the body it made, and no feature of the design is copied.
+#[test]
+fn speed_27041_a_command_at_the_end_costs_what_it_adds() {
+    for kind in ["boxes", "components", "parameters"] {
+        for n in LONG {
+            let mut d = LongDesign::of(kind, n);
+            let spent = if kind == "parameters" { d.add(n) } else { d.shift(0) };
+            let at = format!("{kind}, {n} of each, one command at the end");
+            assert_eq!((spent.walked, spent.built), (1, 1), "Speed #27041 (S1): {at}: features walked and built");
+            assert!(spent.read <= 6, "Speed #27041 (S5, S6): {at}: its passes read {} bodies", spent.read);
+            assert_eq!(spent.copied, 0, "Speed #27041 (S4): {at}: features copied");
+        }
+    }
+}
+
+/// An edit of the first part builds that part again, and costs every later feature a few reads and
+/// not one for each body of the design.
+#[test]
+fn speed_27041_an_early_edit_costs_each_feature_a_few_reads() {
+    for kind in LongDesign::KINDS {
+        for n in LONG {
+            let mut d = LongDesign::of(kind, n);
+            let (spent, features) = (d.edit_first(7), d.doc.features.len());
+            let at = format!("{kind}, {n} of each, the first one edited");
+            assert!(spent.built <= 2, "{at}: {} features built again", spent.built);
+            assert!(spent.read <= 6 * features, "Speed #27041 (S5, S6): {at}: its passes read {} bodies for {features} features", spent.read);
+            assert!(spent.copied <= 1, "Speed #27041 (S4): {at}: {} features copied", spent.copied);
+        }
+    }
+}
+
+/// Undo and redo build nothing, and the passes after them read a few bodies for each feature. To
+/// measure what all the steps keep takes a few reads for each feature too, not for each step.
+#[test]
+fn speed_27041_undo_and_redo_cost_each_feature_a_few_reads() {
+    for kind in LongDesign::KINDS {
+        for n in LONG {
+            let mut d = LongDesign::of(kind, n);
+            d.edit_first(7);
+            let (spent, features) = (d.back_and_forth(), d.doc.features.len());
+            let at = format!("{kind}, {n} of each, 8 steps back and 8 forward");
+            assert_eq!(spent.built, 0, "{at}: features built again");
+            assert!(spent.read <= 16 * 6 * features, "Speed #27041 (S5, S6): {at}: the passes read {} bodies for {features} features", spent.read);
+            let measured = reads_in(|| {
+                let mut ledger = d.model.step_evaluation_ledger();
+                let kept: Vec<_> = d.undo.iter().filter_map(|(_, kept)| kept.as_ref()).collect();
+                assert!(kept.iter().rev().all(|kept| ledger.try_charge(kept, usize::MAX).is_some()));
+            });
+            let read = measured.step_states + measured.step_bodies;
+            assert!(read <= 8 * features, "Speed #27041 (S7): {at}: measuring the steps read {read} states and bodies for {features} features");
+        }
+    }
+}
+
+/// A session holds each body it made once, and once more as the features after it start from it. The
+/// records of the features lie in blocks the states share, and the undo steps share the features.
+/// Held by every state, `n` bodies come to `n * n / 2`.
+#[test]
+fn memory_27041_a_session_holds_each_body_and_each_feature_once() {
+    for kind in LongDesign::KINDS {
+        for n in LONG {
+            let d = LongDesign::of(kind, n);
+            let (holds, features) = (d.holds(), d.doc.features.len());
+            let at = format!("{kind}, {n} of each: {holds:?}");
+            assert!(holds.bodies <= 2 * d.makers(), "Speed #27041 (S3): {at}: bodies held for {} features that make one", d.makers());
+            assert!(holds.records <= 2 * 17 * features, "Speed #27041 (S2): {at}: records held for {features} features");
+            assert_eq!(holds.features, features, "Speed #27041 (S4): {at}: features held");
+        }
+    }
+}
+
+/// Going back and forth holds nothing new, and each edit of the first part holds the bodies it made
+/// and not one body of the rest of the design.
+#[test]
+fn memory_27041_edits_undo_and_redo_hold_only_what_they_make() {
+    for kind in LongDesign::KINDS {
+        for n in LONG {
+            let mut d = LongDesign::of(kind, n);
+            d.back_and_forth();
+            let once = d.holds();
+            (0..3).for_each(|_| drop(d.back_and_forth()));
+            assert_eq!(d.holds(), once, "Speed #27041 (S3, S4): {kind}, {n} of each: undo and redo again");
+            for size in 6..12 {
+                let (before, spent) = (d.holds(), d.edit_first(size));
+                let (after, at) = (d.holds(), format!("{kind}, {n} of each, the first one edited to {size}"));
+                assert!(after.bodies <= before.bodies + 2 * spent.built, "Speed #27041 (S3): {at}: {before:?} to {after:?}");
+                assert!(after.features <= before.features + 1, "Speed #27041 (S4): {at}: {before:?} to {after:?}");
+            }
+        }
+    }
+}
+
+/// A design saved and opened again, and one whose evaluation was cancelled, hold no more bodies than
+/// the session that built it. With no room in the cache, the bodies held are the model's.
+#[test]
+fn memory_27041_an_opened_a_cancelled_and_an_uncached_design_hold_no_more() {
+    for kind in LongDesign::KINDS {
+        for n in LONG {
+            let mut d = LongDesign::of(kind, n);
+            let (built, at) = (d.holds(), format!("{kind}, {n} of each"));
+            let opened = Model::adopt(&d.doc, &d.model.saved(&d.doc).unwrap()).unwrap();
+            let opened = LongDesign { kind, doc: d.doc.clone(), model: opened, undo: Vec::new(), redo: Vec::new() }.holds();
+            assert!(opened.bodies <= built.bodies, "Speed #27041 (S3): {at}: opened again it holds {opened:?}, built {built:?}");
+
+            let progress = Arc::new(crate::progress::Progress::default());
+            progress.cancel();
+            crate::progress::watch(progress, || drop(d.edit_first(7)));
+            d.step(true);
+            let after = d.holds();
+            assert!(after.bodies <= built.bodies + 4, "Speed #27041 (S3): {at}: after a cancelled edit {after:?}, before {built:?}");
+
+            (d.undo, d.redo) = (Vec::new(), Vec::new());
+            {
+                let mut cache = d.model.cache.lock().unwrap();
+                (cache.states, cache.changes) = (super::Store::new(0), super::Store::new(0));
+            }
+            d.edit_first(9);
+            (d.undo, d.redo) = (Vec::new(), Vec::new());
+            let model = ReadWhole::of(d.model.all_states()).bodies.len();
+            assert_eq!(d.holds().bodies, model, "{at}: a cache with no room holds bodies");
+        }
+    }
 }

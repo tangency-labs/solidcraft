@@ -605,7 +605,7 @@ pub(crate) fn apply(
         append_warning(warning, note);
     }
     for ((name, made), traced) in names.iter().zip(plates).zip(traced) {
-        if let Some(mb) = st.bodies.iter_mut().find(|b| &b.name == name)
+        if let Some(mb) = st.bodies.find_mut(|b| &b.name == name)
             && !mb.body.same(&made)
         {
             // A plate whose history could not be followed is named from geometry, as before.

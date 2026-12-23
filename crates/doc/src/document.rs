@@ -9395,7 +9395,8 @@ impl Document {
         let owners = self.model_body_components(state);
         let face_overrides = authored_faces.then(|| self.face_overrides_by_body());
         let creators = BodyCreators::indexed(self);
-        for (b, owner) in st.bodies.iter_mut().zip(owners) {
+        for (i, owner) in owners.into_iter().enumerate() {
+            let Some(b) = state.bodies.get(i) else { break };
             let look = self.model_body_look_in(b, owner, &creators);
             let c = look.as_ref().map(|l| l.rgb()).or_else(|| b.body.color()).or_else(|| b.imported.as_ref().and_then(|i| i.color));
             let face_colors = match &face_overrides {
@@ -9415,9 +9416,7 @@ impl Document {
             // The browser folder it sits in goes as its layer (a STEP layer), so it comes back as a folder.
             let layer = self.model_body_folder(b);
             let paint = solidcraft_kernel::Paint { opacity, faces, name, layer };
-            if c != b.body.color() || b.body.paint() != Some(&paint) {
-                b.body = b.body.clone().with_color(c).with_paint(Some(paint));
-            }
+            let mut painted = (c != b.body.color() || b.body.paint() != Some(&paint)).then(|| b.body.clone().with_color(c).with_paint(Some(paint)));
             // Its physical material, unless it is the default, goes as a STEP material property, so
             // it comes back on import and another program can weigh the part (#25169). A body with
             // an assignment (or a copy's inherited one) under its own name has that; a placed copy
@@ -9429,7 +9428,12 @@ impl Document {
                 .then(|| self.material_density(&material).map(|density| solidcraft_kernel::PhysicalMaterial { name: material, density }))
                 .flatten();
             if b.body.material() != material.as_ref() {
-                b.body = b.body.clone().with_material(material);
+                painted = Some(painted.unwrap_or_else(|| b.body.clone()).with_material(material));
+            }
+            if let Some(body) = painted
+                && let Some(b) = st.bodies.get_mut(i)
+            {
+                b.body = body;
             }
         }
         st

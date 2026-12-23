@@ -425,7 +425,7 @@ mod weld_tests {
     fn one_bead(s: &Session) -> ([f64; 3], [f64; 3]) {
         let world = s.world_state().unwrap();
         let shown = s.with_weld_beads(world.clone());
-        let [bead] = &shown.bodies[world.bodies.len()..] else { panic!("{} beads", shown.bodies.len() - world.bodies.len()) };
+        let [bead] = &shown.bodies.as_slice()[world.bodies.len()..] else { panic!("{} beads", shown.bodies.len() - world.bodies.len()) };
         let b = bead.body.exact_bounds().unwrap();
         ([b.min.x, b.min.y, b.min.z], [b.max.x, b.max.y, b.max.z])
     }

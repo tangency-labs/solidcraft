@@ -3994,7 +3994,7 @@ mod tests {
         let names = ["A", "B", "C"];
         let (one, two) = (boxes(&names), boxes(&names));
         let (was, now) = (one.model.state(), two.model.state());
-        let (was, mut now): (Vec<ModelBody>, Vec<ModelBody>) = (was.bodies.clone(), now.bodies.clone());
+        let (was, mut now): (Vec<ModelBody>, Vec<ModelBody>) = (was.bodies.to_vec(), now.bodies.to_vec());
         assert!(!was[0].body.same(&now[0].body) && same_record(&was[0].body, &now[0].body));
         fn refs(v: &[ModelBody]) -> Vec<&ModelBody> {
             v.iter().collect()
@@ -4026,7 +4026,7 @@ mod tests {
         };
         let (one, two, more) = (row(70), row(70), row(72));
         let (was, now, more) = (one.model.state(), two.model.state(), more.model.state());
-        let (was, mut now): (Vec<ModelBody>, Vec<ModelBody>) = (was.bodies.clone(), now.bodies.clone());
+        let (was, mut now): (Vec<ModelBody>, Vec<ModelBody>) = (was.bodies.to_vec(), now.bodies.to_vec());
         fn refs(v: &[ModelBody]) -> Vec<&ModelBody> {
             v.iter().collect()
         }

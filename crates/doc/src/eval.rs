@@ -30,6 +30,8 @@ use solidcraft_sketch::{CurveKind, Profile, SolveReport, find_profiles};
 use crate::drawing::cutting_line::CuttingLine;
 use crate::expr::{self, Kind, Value};
 use crate::lineage::Traced;
+use crate::shared_list::{SharedList, SharedSlice};
+use crate::shared_map::SharedMap;
 use crate::{
     AxisRef, DocError, Document, Feature, FeatureId, FeatureKind, HoleKind, Operation, PatternAddress, PatternKind, PatternMarker, PatternMember,
     PatternMemberIdentity, PatternMemberKey, PatternStep, PlaneRef, PlaneTrimPiece, ProfileSel, Result, ScaleAbout,
@@ -101,6 +103,16 @@ impl PlacementCell {
 }
 
 type CamCurves = Vec<Vec<Vec3>>;
+
+/// The bodies of a model state: a state shares each body its feature left as it was with the state
+/// before it, so a feature costs the bodies it makes or changes, not all the design holds (#27041).
+///
+/// Speed #27041 (S3): without it every state, and every undo step, holds a copy of every body.
+/// Pinned by `memory_27041_a_session_holds_each_body_and_each_feature_once`.
+pub type BodyList = SharedList<ModelBody>;
+
+/// A run of a state's bodies, read and changed as a slice of bodies is.
+pub type BodySlice = SharedSlice<ModelBody>;
 
 /// A body in the evaluated model.
 #[derive(Clone, Debug)]
@@ -414,6 +426,10 @@ const CUTS_KEPT: usize = 2;
 const SECTIONS_KEPT: usize = 2;
 
 impl ModelBody {
+    /// Roughly what a body holds beside its geometry and what is worked out from it: its record
+    /// and its name.
+    const OWN_BYTES: usize = std::mem::size_of::<ModelBody>() + 32;
+
     /// This body, an operand of the feature being evaluated, cut (`bop`) by `tools` in turn;
     /// `None` when nothing is left. A body of the model before the feature, cut by tools that all
     /// have a recipe, remembers what that gave: a later
@@ -564,6 +580,15 @@ impl ModelBody {
             sections.truncate(SECTIONS_KEPT);
         }
         Ok(section)
+    }
+
+    /// This body as the next feature finds it ([`crate::lineage::Made::Before`]): the shared one, or
+    /// a copy where the feature before made or changed it.
+    fn as_before(body: &Arc<ModelBody>) -> Arc<ModelBody> {
+        match body.made {
+            crate::lineage::Made::Before => body.clone(),
+            _ => Arc::new(ModelBody { made: crate::lineage::Made::Before, ..(**body).clone() }),
+        }
     }
 
     /// A newly evaluated body with empty caches; a constructor adds its provenance afterward.
@@ -2148,7 +2173,7 @@ pub struct ModelState {
     /// Modelled threads (a Thread cut into the body), by feature. They are the body's groove, not
     /// a cosmetic marking, and `model.threads` lists them beside the cosmetic ones (#26387).
     pub modelled_threads: BTreeMap<u64, Vec<ThreadInfo>>,
-    pub bodies: Vec<ModelBody>,
+    pub bodies: BodyList,
     /// Shared between states: a feature that does not change a sketch keeps it as it was.
     pub sketches: Vec<Arc<SolvedSketch>>,
     /// The other placements of each component sketch (by sketch feature id), in a world state:
@@ -2221,7 +2246,7 @@ pub struct ModelState {
     /// empty ([`crate::Feature::body_name_slots_left_out`]).
     pub(crate) pattern_left_out: BTreeMap<u64, Vec<usize>>,
     /// The in-place Moves so far, by feature id ([`MoveRecord`]).
-    pub(crate) moved: BTreeMap<u64, MoveRecord>,
+    pub(crate) moved: SharedMap<u64, MoveRecord>,
     /// The original slots of the bodies a pattern made when individual copies were omitted.
     pattern_body_layouts: BTreeMap<u64, PatternBodyLayout>,
     /// How each Frame Member feature finished its members' ends (by feature id, #4003): each body it made with its
@@ -2243,7 +2268,7 @@ pub struct ModelState {
     /// feature id), in model order. Populated by [`ModelState::stamp`] so dynamic feature-body
     /// selection works for every body-creating or body-modifying feature (Combine, Shell, Fillet,
     /// Move, Pattern, etc.).
-    pub(crate) feature_bodies: BTreeMap<u64, Vec<String>>,
+    pub(crate) feature_bodies: SharedMap<u64, Vec<String>>,
     /// How far each Hole feature moved its start along the axis onto the first face ahead of the
     /// position it was given (by feature id): absent when the start stayed.
     hole_start_moved: BTreeMap<u64, f64>,
@@ -2401,7 +2426,7 @@ impl ModelState {
     /// This state with `bodies` in place of its own, the rest copied: a picture of some of a
     /// model's bodies (the bodies of a design being opened that are meshed so far) without
     /// copying every body of the model first and then dropping them.
-    pub fn with_bodies(&self, bodies: Vec<ModelBody>) -> ModelState {
+    pub fn with_bodies(&self, bodies: impl Into<BodyList>) -> ModelState {
         // Every field named, so a new one is not left out.
         let ModelState {
             first_box_pick,
@@ -2457,7 +2482,7 @@ impl ModelState {
             origin_failures: OriginFailures::default(),
             threads: threads.clone(),
             modelled_threads: modelled_threads.clone(),
-            bodies,
+            bodies: bodies.into(),
             sketches: sketches.clone(),
             sketch_copies: sketch_copies.clone(),
             body_counter: *body_counter,
@@ -2559,17 +2584,17 @@ impl ModelState {
 
     /// A digest of everything later features can read: bodies (by content identity), sketches,
     /// the body counter, threads, sheet bodies and construction geometry.
+    #[cfg(test)]
     fn digest(&self) -> u64 {
+        self.digest_along(&along::Along::of(self, &BTreeMap::new()))
+    }
+
+    /// [`ModelState::digest`] with the rows of its bodies at hand.
+    fn digest_along(&self, along: &along::Along) -> u64 {
         #[cfg(test)]
         cost_tests::count_state_digest();
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        for b in &self.bodies {
-            b.name.hash(&mut h);
-            b.key.hash(&mut h);
-            b.feature.hash(&mut h);
-            b.component.hash(&mut h);
-            b.transferred.hash(&mut h);
-        }
+        along.digests().hash(&mut h);
         for s in &self.sketches {
             s.feature.hash(&mut h);
             self.sketch_keys.get(&s.feature).hash(&mut h);
@@ -2622,9 +2647,10 @@ impl ModelState {
     /// made or changed take that key, sketches it made a digest of their solved geometry (see
     /// [`quantize`]); the rest keep theirs.
     /// `f` must have gone through [`naming_feature`]: face naming reads no parameter values.
-    fn stamp(&mut self, doc: &Document, before: &Arc<ModelState>, f: &Feature, key: u64, mats: Vec<Mat>) {
+    /// `along` holds the rows of `before`.
+    fn stamp(&mut self, doc: &Document, before: &Arc<ModelState>, along: &along::Along, f: &Feature, key: u64, mats: Vec<Mat>) {
         let feature = f.id;
-        let depth = crate::naming::depth_after(before);
+        let depth = along.depth_after();
         let origin = Arc::new(crate::naming::NamingOrigin { feature: f.clone(), before: before.clone(), depth, mats });
         // An explicitly named split piece already owns the original body slot. Other cuts
         // order their pieces by face names or, in older designs, the saved shell order.
@@ -2651,24 +2677,30 @@ impl ModelState {
             0 => self.legacy_picks.remove(&f.id),
             d => self.legacy_picks.insert(f.id, d),
         };
-        // The bodies before the feature by name, in their order (names repeat only in damaged
-        // states): every lookup below is the first match of a linear search, without walking
-        // every earlier body for every body, after every feature. Chained, so a feature costs
-        // two allocations rather than one per body: the first place of each name, and from each
-        // place the next one with that name.
-        let mut first: std::collections::HashMap<&str, usize> = std::collections::HashMap::with_capacity(before.bodies.len());
-        let mut next = vec![usize::MAX; before.bodies.len()];
-        for (i, old) in before.bodies.iter().enumerate().rev() {
-            if let Some(later) = first.insert(old.name.as_str(), i)
-                && let Some(slot) = next.get_mut(i)
-            {
-                *slot = later;
-            }
-        }
+        // A body the feature left as it was is shared with the state before it, stamped there: only
+        // the others are looked at, and looked up by name among the bodies before, and only they are
+        // written (a shared body would be copied to be). Every body is, where one before was never
+        // measured or carries this feature's id already. Every lookup below is the first match of a
+        // linear search (names repeat only in damaged states).
+        let places: Vec<usize> = if along.counted() && !along.made_by(feature) {
+            self.bodies.apart_from(&before.bodies).map(|(i, _)| i).collect()
+        } else {
+            (0..self.bodies.len()).collect()
+        };
         let mut touched: Vec<String> = Vec::new();
-        for b in &mut self.bodies {
-            let start = first.get(b.name.as_str()).copied();
-            let olds = || std::iter::successors(start, |&i| next.get(i).copied().filter(|&j| j != usize::MAX)).filter_map(|i| before.bodies.get(i));
+        for i in places {
+            let Some(b) = self.bodies.get(i) else { break };
+            let olds: Vec<(usize, &ModelBody)> =
+                along.places(&before.bodies, &b.name).filter_map(|at| before.bodies.get(at).map(|old| (at, old))).collect();
+            let shared = self.bodies.shares_place(i, &before.bodies) || olds.iter().any(|&(at, _)| self.bodies.shares(i, &before.bodies, at));
+            if shared && b.bytes > 0 {
+                if b.feature == feature && !b.envelope && !touched.contains(&b.name) {
+                    touched.push(b.name.clone());
+                }
+                continue;
+            }
+            let olds = || olds.iter().map(|&(_, old)| old);
+            let Some(b) = self.bodies.get_mut(i) else { break };
             if !matches!(f.kind, FeatureKind::BodyTransfer { .. })
                 && let Some(old) = olds().find(|old| old.transferred)
             {
@@ -2713,7 +2745,7 @@ impl ModelState {
                     }
                     if !saved && !matches!(f.kind, FeatureKind::BodyTransfer { .. }) {
                         let mut cell = crate::naming::NameCell::traced(Some(origin.clone()), b.lineage());
-                        if f.id == b.feature && crate::naming::makes_body_alone(&f.kind) && start.is_none() {
+                        if f.id == b.feature && crate::naming::makes_body_alone(&f.kind) && olds().next().is_none() {
                             cell.cached_construction = Some(f.id);
                         }
                         b.names = cell;
@@ -2753,6 +2785,43 @@ impl ModelState {
         // quantum), so a value set back that solves to the same geometry reuses their results.
         if let Some(s) = self.sketches.iter().find(|s| s.feature == feature) {
             self.sketch_keys.insert(feature, s.key());
+        }
+    }
+}
+
+impl ModelState {
+    /// Mark each body as a component envelope's or not (`envelopes`: the features that make those),
+    /// and with the component it belongs to ([`stamped_component`]). Those of `marked`, the bodies of
+    /// a state marked so in this evaluation, carry both: only the others are read.
+    fn mark_owners(
+        &mut self,
+        marked: &BodySlice,
+        envelopes: &std::collections::HashSet<u64>,
+        records: &BTreeMap<String, u64>,
+        features: &std::collections::HashMap<u64, u64>,
+    ) {
+        self.bodies.change_apart(
+            marked,
+            |b| (envelopes.contains(&b.feature), if b.transferred { b.component } else { stamped_component(records, features, b) }),
+            |b| (b.envelope, b.component),
+            |b, (envelope, component)| (b.envelope, b.component) = (envelope, component),
+        );
+    }
+}
+
+impl ModelState {
+    /// Give each body feature `feature` made on `before` the meshes the body of its name it made in
+    /// `old`, the state it left when it was evaluated last, still holds, where the two are one shape.
+    fn keep_meshes_of(&mut self, before: &ModelState, old: &ModelState, feature: u64) {
+        let made: Vec<usize> = self.bodies.apart_from(&before.bodies).filter(|(_, b)| b.feature == feature).map(|(i, _)| i).collect();
+        for i in made {
+            let Some(b) = self.bodies.get(i) else { continue };
+            // Most often at the same place there.
+            let same = |old: &&ModelBody| old.feature == feature && old.name == b.name;
+            let old = old.bodies.get(i).filter(same).or_else(|| old.bodies.iter().find(same));
+            if let (Some(old), Some(b)) = (old, self.bodies.get_mut(i)) {
+                b.keep_meshes_of(old);
+            }
         }
     }
 }
@@ -2997,6 +3066,8 @@ pub struct EvalCache {
     ancestry: ancestry::Ancestry,
     /// The digest of each state a feature's cache key started from, worked out once per state.
     digests: StateDigests,
+    /// The copies `states` holds of the bodies of the last state put there.
+    copies: CacheCopies,
     /// The bytes of whole states the budget check refused, by the refused state: a whole state
     /// stored that was charged from it pays them ([`take_owed`], [`whole_charge`], #34422
     /// review). A debt goes with its state: a state charged from another base leaves it, and
@@ -3020,6 +3091,7 @@ impl Default for EvalCache {
             release_passes: 0,
             ancestry: ancestry::Ancestry::default(),
             digests: StateDigests::default(),
+            copies: CacheCopies::default(),
             owed: Vec::new(),
             display_held: Some(release::HeldDisplay::default()),
         }
@@ -3058,12 +3130,12 @@ impl StateDigests {
 
 /// [`ModelState::digest`] of `state`, kept in `cache` for the evaluations to come: the same value,
 /// worked out once for each state.
-fn state_digest(cache: &std::sync::Mutex<EvalCache>, state: &Arc<ModelState>) -> u64 {
+fn state_digest(cache: &std::sync::Mutex<EvalCache>, state: &Arc<ModelState>, along: &along::Along) -> u64 {
     if let Some(digest) = cache.lock().ok().and_then(|c| c.digests.get(state)) {
         return digest;
     }
     // Not held while it is worked out: copies of the model share the cache.
-    let digest = state.digest();
+    let digest = state.digest_along(along);
     if let Ok(mut c) = cache.lock() {
         c.digests.keep(state, digest);
     }
@@ -3127,11 +3199,11 @@ enum StampedBy {
 }
 
 impl StampedBy {
-    /// The key of `key` it names, `None` when `key` has none.
-    fn of(self, key: &EvalKey) -> Option<u64> {
+    /// The key of `key`, feature `f`'s on `start`, it names, `None` when `key` has none.
+    fn of(self, key: &EvalKey, f: &Feature, start: Start<'_>) -> Option<u64> {
         match self {
             StampedBy::Whole => Some(key.whole),
-            StampedBy::Reads => key.reads.as_ref().map(|(k, _)| *k),
+            StampedBy::Reads => key.reads.as_ref().map(|reads| reads.key(f, start)),
             StampedBy::Relative => key.relative,
         }
     }
@@ -3217,7 +3289,7 @@ impl EvalCache {
     /// that are filled and that no state of the design holds ([`Store::charge_display`]), and
     /// drops what no longer fits. `held` counts the units the design's states hold now, and
     /// `moved` are those that left it or joined it since the last call: the ones to charge again.
-    fn charge_display(&mut self, held: release::HeldDisplay, moved: Vec<usize>) {
+    fn charge_display(&mut self, held: release::HeldDisplay, moved: Addresses) {
         let live = |id| held.holds(id);
         self.states.charge_display(live, moved.iter().copied());
         self.changes.charge_display(live, moved);
@@ -3422,270 +3494,6 @@ impl KeptResults {
 #[derive(Clone, Debug)]
 pub struct KeptEvaluation(Arc<Primed>);
 
-/// Deduplicates unshared heap retained by [`KeptEvaluation`]s against a live [`Model`] and
-/// against newer kept evaluations already admitted within a byte budget.
-pub struct StepEvaluationLedger<'a> {
-    model: &'a Model,
-    seen_primed: std::collections::HashSet<usize>,
-    seen_states: std::collections::HashSet<usize>,
-    seen_copy_bodies: std::collections::HashSet<usize>,
-    ancestors_seeded: bool,
-    payloads_seeded: bool,
-    seen_ready: std::collections::HashSet<usize>,
-    seen_moved: std::collections::HashSet<u64>,
-    seen_sketches: std::collections::HashSet<usize>,
-}
-
-impl StepEvaluationLedger<'_> {
-    fn seed_live_ancestors(&mut self) {
-        if self.ancestors_seeded {
-            return;
-        }
-        self.ancestors_seeded = true;
-        let live_state = self.model.state();
-        let mut pending_states: Vec<Arc<ModelState>> = Vec::with_capacity(self.model.results.len().saturating_add(1));
-        let mut pending_bodies: Vec<Arc<ModelBody>> = Vec::new();
-        let mut visited_states = std::collections::HashSet::with_capacity(self.model.results.len().saturating_add(1));
-        for state in std::iter::once(&live_state).chain(self.model.results.iter().map(|r| &r.state)) {
-            if visited_states.insert(Arc::as_ptr(state) as usize) {
-                pending_states.push(Arc::clone(state));
-            }
-        }
-        while !pending_states.is_empty() || !pending_bodies.is_empty() {
-            while let Some(state) = pending_states.pop() {
-                for body in &state.bodies {
-                    if let Some(before) = body.names.origin_before() {
-                        let ptr = Arc::as_ptr(before) as usize;
-                        self.seen_states.insert(ptr);
-                        if visited_states.insert(ptr) {
-                            pending_states.push(Arc::clone(before));
-                        }
-                    }
-                    if let Some(source) = body.names.copy_source()
-                        && self.seen_copy_bodies.insert(Arc::as_ptr(source) as usize)
-                    {
-                        pending_bodies.push(Arc::clone(source));
-                    }
-                }
-            }
-            while let Some(body) = pending_bodies.pop() {
-                if let Some(before) = body.names.origin_before() {
-                    let ptr = Arc::as_ptr(before) as usize;
-                    self.seen_states.insert(ptr);
-                    if visited_states.insert(ptr) {
-                        pending_states.push(Arc::clone(before));
-                    }
-                }
-                if let Some(source) = body.names.copy_source()
-                    && self.seen_copy_bodies.insert(Arc::as_ptr(source) as usize)
-                {
-                    pending_bodies.push(Arc::clone(source));
-                }
-            }
-        }
-    }
-
-    fn seed_payloads(&mut self) {
-        if self.payloads_seeded {
-            return;
-        }
-        self.payloads_seeded = true;
-        let live_state = self.model.state();
-        let mut visited = std::collections::HashSet::with_capacity(self.model.results.len().saturating_add(1));
-        let mut visited_bodies = std::collections::HashSet::new();
-        let mut pending_states: Vec<Arc<ModelState>> = Vec::with_capacity(self.model.results.len().saturating_add(1));
-        let mut pending_bodies: Vec<Arc<ModelBody>> = Vec::new();
-        for state in std::iter::once(&live_state).chain(self.model.results.iter().map(|r| &r.state)) {
-            if visited.insert(Arc::as_ptr(state) as usize) {
-                pending_states.push(Arc::clone(state));
-            }
-        }
-        while !pending_states.is_empty() || !pending_bodies.is_empty() {
-            while let Some(state) = pending_states.pop() {
-                for b in &state.bodies {
-                    let (ready, moved) = b.body.shape_keys();
-                    if let Some(k) = ready {
-                        self.seen_ready.insert(k);
-                    }
-                    if let Some(k) = moved {
-                        self.seen_moved.insert(k);
-                    }
-                    if let Some(before) = b.names.origin_before()
-                        && visited.insert(Arc::as_ptr(before) as usize)
-                    {
-                        pending_states.push(Arc::clone(before));
-                    }
-                    if let Some(source) = b.names.copy_source()
-                        && visited_bodies.insert(Arc::as_ptr(source) as usize)
-                    {
-                        pending_bodies.push(Arc::clone(source));
-                    }
-                }
-                for s in &state.sketches {
-                    self.seen_sketches.insert(Arc::as_ptr(s) as usize);
-                }
-            }
-            while let Some(b) = pending_bodies.pop() {
-                let (ready, moved) = b.body.shape_keys();
-                if let Some(k) = ready {
-                    self.seen_ready.insert(k);
-                }
-                if let Some(k) = moved {
-                    self.seen_moved.insert(k);
-                }
-                if let Some(before) = b.names.origin_before()
-                    && visited.insert(Arc::as_ptr(before) as usize)
-                {
-                    pending_states.push(Arc::clone(before));
-                }
-                if let Some(source) = b.names.copy_source()
-                    && visited_bodies.insert(Arc::as_ptr(source) as usize)
-                {
-                    pending_bodies.push(Arc::clone(source));
-                }
-            }
-        }
-    }
-
-    /// Measures the unshared bytes `kept` would add beyond the live model (including states
-    /// reachable through `NamingOrigin::before` and `NameCell::copy_source`) and any previously
-    /// admitted evaluations. Returns `Some(added_bytes)` and records `kept` when it fits within
-    /// `remaining_budget`; returns `None` without mutating the ledger when it exceeds the budget.
-    pub fn try_charge(&mut self, kept: &KeptEvaluation, remaining_budget: usize) -> Option<usize> {
-        let primed_ptr = Arc::as_ptr(&kept.0) as usize;
-        if self.seen_primed.contains(&primed_ptr) {
-            return Some(0);
-        }
-        let mut bytes = std::mem::size_of::<Primed>()
-            .saturating_add(kept.0.results.capacity().saturating_mul(std::mem::size_of::<(u64, FeatureResult)>()))
-            .saturating_add(kept.0.poses.capacity().saturating_mul(std::mem::size_of::<(u64, u64)>()))
-            .saturating_add(kept.0.component_keys.capacity().saturating_mul(std::mem::size_of::<(u64, u64)>()));
-        if bytes > remaining_budget {
-            return None;
-        }
-        // Fast path: if every direct result state is already live, all of its naming ancestors
-        // are already live too, so no state or payload heap is unshared.
-        if kept.0.results.values().all(|r| self.seen_states.contains(&(Arc::as_ptr(&r.state) as usize))) {
-            self.seen_primed.insert(primed_ptr);
-            return Some(bytes);
-        }
-        // Seed live naming ancestors once so ancestor states still pinned by the live model are
-        // deduplicated, while unshared ancestors retained only by `kept` are charged accurately.
-        self.seed_live_ancestors();
-        let mut new_state_ptrs = std::collections::HashSet::new();
-        let mut new_copy_body_ptrs = std::collections::HashSet::new();
-        let mut new_states: Vec<Arc<ModelState>> = Vec::new();
-        let mut pending_states: Vec<Arc<ModelState>> = Vec::new();
-        let mut pending_bodies: Vec<Arc<ModelBody>> = Vec::new();
-        for r in kept.0.results.values() {
-            let ptr = Arc::as_ptr(&r.state) as usize;
-            if self.seen_states.contains(&ptr) || !new_state_ptrs.insert(ptr) {
-                continue;
-            }
-            bytes = bytes.saturating_add(r.state.container_bytes());
-            if bytes > remaining_budget {
-                return None;
-            }
-            pending_states.push(Arc::clone(&r.state));
-        }
-        while !pending_states.is_empty() || !pending_bodies.is_empty() {
-            while let Some(state) = pending_states.pop() {
-                for body in &state.bodies {
-                    if let Some(before) = body.names.origin_before() {
-                        let ptr = Arc::as_ptr(before) as usize;
-                        if !self.seen_states.contains(&ptr) && new_state_ptrs.insert(ptr) {
-                            bytes = bytes.saturating_add(before.container_bytes());
-                            if bytes > remaining_budget {
-                                return None;
-                            }
-                            pending_states.push(Arc::clone(before));
-                        }
-                    }
-                    if let Some(source) = body.names.copy_source() {
-                        let ptr = Arc::as_ptr(source) as usize;
-                        if !self.seen_copy_bodies.contains(&ptr) && new_copy_body_ptrs.insert(ptr) {
-                            bytes = bytes.saturating_add(std::mem::size_of::<ModelBody>().saturating_add(32));
-                            if bytes > remaining_budget {
-                                return None;
-                            }
-                            pending_bodies.push(Arc::clone(source));
-                        }
-                    }
-                }
-                new_states.push(state);
-            }
-            while let Some(body) = pending_bodies.pop() {
-                if let Some(before) = body.names.origin_before() {
-                    let ptr = Arc::as_ptr(before) as usize;
-                    if !self.seen_states.contains(&ptr) && new_state_ptrs.insert(ptr) {
-                        bytes = bytes.saturating_add(before.container_bytes());
-                        if bytes > remaining_budget {
-                            return None;
-                        }
-                        pending_states.push(Arc::clone(before));
-                    }
-                }
-                if let Some(source) = body.names.copy_source() {
-                    let ptr = Arc::as_ptr(source) as usize;
-                    if !self.seen_copy_bodies.contains(&ptr) && new_copy_body_ptrs.insert(ptr) {
-                        bytes = bytes.saturating_add(std::mem::size_of::<ModelBody>().saturating_add(32));
-                        if bytes > remaining_budget {
-                            return None;
-                        }
-                        pending_bodies.push(Arc::clone(source));
-                    }
-                }
-            }
-        }
-        if new_states.is_empty() {
-            self.seen_primed.insert(primed_ptr);
-            self.seen_copy_bodies.extend(new_copy_body_ptrs);
-            return Some(bytes);
-        }
-        // Pass 2: charge unshared B-rep and sketch payloads retained by the new states.
-        self.seed_payloads();
-        let mut new_ready = std::collections::HashSet::new();
-        let mut new_moved = std::collections::HashSet::new();
-        let mut new_sketches = std::collections::HashSet::new();
-        for state in &new_states {
-            for b in &state.bodies {
-                let (ready, moved) = b.body.shape_keys();
-                let seen = ready.is_some_and(|k| self.seen_ready.contains(&k) || new_ready.contains(&k))
-                    || moved.is_some_and(|k| self.seen_moved.contains(&k) || new_moved.contains(&k));
-                if !seen {
-                    if let Some(k) = ready {
-                        new_ready.insert(k);
-                    }
-                    if let Some(k) = moved {
-                        new_moved.insert(k);
-                    }
-                    let payload = if b.bytes > 0 { b.bytes } else { b.body.retained_bytes() };
-                    bytes = bytes.saturating_add(payload);
-                    if bytes > remaining_budget {
-                        return None;
-                    }
-                }
-            }
-            for s in &state.sketches {
-                let ptr = Arc::as_ptr(s) as usize;
-                if !self.seen_sketches.contains(&ptr) && new_sketches.insert(ptr) {
-                    bytes = bytes.saturating_add(s.retained_bytes());
-                    if bytes > remaining_budget {
-                        return None;
-                    }
-                }
-            }
-        }
-        self.seen_primed.insert(primed_ptr);
-        self.seen_states.extend(new_state_ptrs);
-        self.seen_copy_bodies.extend(new_copy_body_ptrs);
-        self.seen_ready.extend(new_ready);
-        self.seen_moved.extend(new_moved);
-        self.seen_sketches.extend(new_sketches);
-        Some(bytes)
-    }
-}
-
 /// The results of another copy of a model offered to its evaluation ([`Model::prime_also`]).
 #[derive(Clone, Debug)]
 struct Primed {
@@ -3694,11 +3502,46 @@ struct Primed {
     /// The validation that copy evaluated under: a preview's builds under `Validation::Off` are
     /// taken by an `each_feature` evaluation only where it recorded them ([`UncheckedBuild`]).
     validation: kernel::Validation,
-    results: Arc<std::collections::HashMap<u64, FeatureResult>>,
+    results: Arc<ResultsByFeature>,
     /// The pose each of its pose-only features was evaluated at.
     poses: Arc<std::collections::HashMap<u64, u64>>,
     /// The reached-component digest each feature was evaluated at.
     component_keys: Arc<std::collections::HashMap<u64, u64>>,
+}
+
+impl Primed {
+    /// The heap it takes beside the states its results share.
+    fn own_bytes(&self) -> usize {
+        let pairs = self.poses.capacity().saturating_add(self.component_keys.capacity());
+        std::mem::size_of::<Primed>()
+            .saturating_add(self.results.list.capacity().saturating_mul(std::mem::size_of::<FeatureResult>()))
+            .saturating_add(
+                pairs.saturating_add(self.results.at.get().map_or(0, |at| at.capacity())).saturating_mul(std::mem::size_of::<(u64, u64)>()),
+            )
+    }
+}
+
+/// A model's results in the order of its timeline, each found by its feature.
+#[derive(Debug)]
+struct ResultsByFeature {
+    list: Vec<FeatureResult>,
+    /// Where each feature's lies, worked out when one is first asked for: every command keeps the
+    /// results with its undo step, and few steps are taken back.
+    at: OnceLock<std::collections::HashMap<u64, usize, KeyHasher>>,
+}
+
+impl ResultsByFeature {
+    /// The results of `all` that `keep` holds for.
+    fn of(all: &[FeatureResult], keep: impl Fn(&FeatureResult) -> bool) -> Self {
+        let mut list = Vec::with_capacity(all.len());
+        list.extend(all.iter().filter(|r| keep(r)).cloned());
+        ResultsByFeature { list, at: OnceLock::new() }
+    }
+
+    fn get(&self, feature: u64) -> Option<&FeatureResult> {
+        let at = self.at.get_or_init(|| self.list.iter().enumerate().map(|(i, r)| (r.id, i)).collect());
+        at.get(&feature).and_then(|&i| self.list.get(i))
+    }
 }
 
 /// Where a model keeps its results besides the cache ([`Model::keep`]). A copy of the model
@@ -3790,7 +3633,7 @@ struct Store<V> {
 /// The hash of an address: one multiplication. Results are put and let go of with every body of
 /// their state, and SipHash of each body's units is most of that.
 #[derive(Debug, Default)]
-struct AddressHasher(u64);
+pub struct AddressHasher(u64);
 
 impl std::hash::Hasher for AddressHasher {
     fn finish(&self) -> u64 {
@@ -3814,9 +3657,11 @@ impl std::hash::Hasher for AddressHasher {
     }
 }
 
-/// A map and a set by address.
-type ByAddress<V> = std::collections::HashMap<usize, V, std::hash::BuildHasherDefault<AddressHasher>>;
-type Addresses = std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHasher>>;
+/// The hasher of a map or a set by address, or by a key as well spread as an address.
+type KeyHasher = std::hash::BuildHasherDefault<AddressHasher>;
+type ByAddress<V> = std::collections::HashMap<usize, V, KeyHasher>;
+/// A set by address, such as the solids a model holds ([`Model::held_solid_ids`]).
+pub type Addresses = std::collections::HashSet<usize, KeyHasher>;
 
 #[derive(Debug)]
 struct Stored<V> {
@@ -4153,9 +3998,7 @@ fn start_from(
     next.reserved_body_names.clone_from(reserved);
     next.frame_bodies = Arc::downgrade(frame_bodies);
     next.fingerprint_texts = Arc::downgrade(&steps.texts);
-    for b in &mut next.bodies {
-        b.made = crate::lineage::Made::Before;
-    }
+    next.bodies_as_before();
     next
 }
 
@@ -4172,31 +4015,62 @@ fn exact_size(state: &mut ModelState) {
     state.frame_members.shrink_to_fit();
 }
 
+/// The bodies of the last whole state the cache copied ([`detach_state_for_cache`]), each beside its
+/// copy. The next state shares all but a few of those bodies, and so shares their copies: a
+/// timeline's cached states hold one copy of each body a feature made, not one for every state it
+/// is in (#27041). Both are held weakly, so this keeps no body alive, and a body is told by its
+/// address: while a `Weak` points to a body it is never written in place (`Arc::make_mut` moves it)
+/// and its address goes to no other.
+#[derive(Debug, Default)]
+struct CacheCopies(Vec<(std::sync::Weak<ModelBody>, std::sync::Weak<ModelBody>)>);
+
+impl CacheCopies {
+    /// The copy of the body at `index` of `bodies`, looked for at its place from the start and from
+    /// the end ([`BodySlice::shares_place`]).
+    fn of(&self, bodies: &BodySlice, index: usize) -> Option<Arc<ModelBody>> {
+        let body = Arc::as_ptr(bodies.as_slice().get(index)?);
+        let from_end = (index + self.0.len()).checked_sub(bodies.len());
+        let mut at = [Some(index), from_end].into_iter().flatten().filter_map(|i| self.0.get(i));
+        at.find(|(live, _)| std::ptr::eq(live.as_ptr(), body))?.1.upgrade()
+    }
+}
+
 /// Returns a cache-safe copy of `state` whose bodies detach `NamingOrigin` / `copy_of` chains
 /// whenever exact face names can be materialized without meshing. What the bodies that could not
-/// be detached still pin of earlier `ModelState`s is [`ancestry::Ancestry::pinned`].
-fn detach_state_for_cache(state: &Arc<ModelState>) -> Arc<ModelState> {
-    let needs_copy = state
-        .bodies
-        .iter()
-        .any(|b| b.names.retains_ancestors() || b.cuts.try_lock().is_ok_and(|c| !c.is_empty()) || b.sections.try_lock().is_ok_and(|s| !s.is_empty()));
-    if needs_copy {
-        let mut detached = (**state).clone();
-        for b in &mut detached.bodies {
-            b.cuts = Arc::default();
-            b.sections = Arc::default();
-            let keep_made = b.names.origin.as_ref().is_some_and(|o| o.feature.shell_piece_order);
-            if let Some(cell) = crate::naming::try_detach_for_cache(b) {
-                b.names = cell;
-                if !keep_made {
-                    b.made = crate::lineage::Made::Before;
+/// be detached still pin of earlier `ModelState`s is [`ancestry::Ancestry::pinned`]. A body copied
+/// for the state cached before this one keeps that copy (`copies`), unless its names could not be
+/// detached then: they may have been worked out since.
+fn detach_state_for_cache(state: &Arc<ModelState>, copies: &mut CacheCopies) -> Arc<ModelState> {
+    let held = |b: &ModelBody| b.cuts.try_lock().is_ok_and(|c| !c.is_empty()) || b.sections.try_lock().is_ok_and(|s| !s.is_empty());
+    if !state.bodies.iter().any(|b| b.names.retains_ancestors() || held(b)) {
+        return state.clone();
+    }
+    let copy_of = |(i, b): (usize, &ModelBody)| {
+        let known = copies.of(&state.bodies, i);
+        if let Some(copy) = known.as_ref().filter(|copy| !copy.names.retains_ancestors()) {
+            return copy.clone();
+        }
+        match (crate::naming::try_detach_for_cache(b), known) {
+            (None, Some(copy)) => copy,
+            (names, _) => {
+                let mut copy = b.clone();
+                copy.cuts = Arc::default();
+                copy.sections = Arc::default();
+                if let Some(cell) = names {
+                    copy.names = cell;
+                    if !b.names.origin.as_ref().is_some_and(|o| o.feature.shell_piece_order) {
+                        copy.made = crate::lineage::Made::Before;
+                    }
                 }
+                Arc::new(copy)
             }
         }
-        Arc::new(detached)
-    } else {
-        state.clone()
-    }
+    };
+    let bodies: BodyList = state.bodies.iter().enumerate().map(copy_of).collect();
+    copies.0 = state.bodies.as_slice().iter().zip(bodies.as_slice()).map(|(live, copy)| (Arc::downgrade(live), Arc::downgrade(copy))).collect();
+    let mut detached = (**state).clone();
+    detached.bodies = bodies;
+    Arc::new(detached)
 }
 
 /// Retained body bytes of earlier `ModelState`s still reachable through un-detached `NameCell`
@@ -4250,6 +4124,9 @@ fn pinned_ancestor_bytes(state: &ModelState) -> usize {
 }
 
 /// In a pass resumed after a tail, a whole state is cached once per this many features (#27041).
+///
+/// Speed #27041 (S8): without it every command puts the whole model in the cache. Pinned by
+/// `features_added_one_by_one_keep_a_whole_model_once_per_checkpoint`.
 const RESUMED_CHECKPOINT: usize = 32;
 
 /// What a whole state put in the shared cache is charged, and the bytes still owed after it
@@ -4289,9 +4166,10 @@ impl CacheEntry {
         // The whole result holds every body of its state, those earlier features made too: it
         // pays for one's display once no other kept result that holds it does.
         let whole = self.cache_whole.then(|| {
-            let whole = self.whole.with(detach_state_for_cache(&self.whole.state));
+            let mut copies = cache.lock().map(|mut m| std::mem::take(&mut m.copies)).unwrap_or_default();
+            let whole = self.whole.with(detach_state_for_cache(&self.whole.state, &mut copies));
             let display = whole.state.display_units();
-            (whole, display)
+            (whole, display, copies)
         });
         if let Ok(mut m) = cache.lock() {
             let ms = self.whole.ms;
@@ -4304,9 +4182,10 @@ impl CacheEntry {
                     m.changes.put_with_display(k, change, bytes, ms, &display);
                 }
             }
-            let Some((whole, display)) = whole else {
+            let Some((whole, display, copies)) = whole else {
                 return;
             };
+            m.copies = copies;
             let pinned_bytes = m.ancestry.pinned(&whole.state);
             let owed = take_owed(&mut m.owed, &self.charged_from);
             let charge = self.bytes.saturating_add(owed);
@@ -4554,13 +4433,13 @@ impl ChainGrid2 {
 }
 
 impl ModelState {
-    /// Rough heap footprint of this state's own containers (`ModelBody` slots and metadata
+    /// Rough heap footprint of this state's own containers (the slots of its bodies and metadata
     /// collections, the Rebuild Surface and Surface from Net reports among them: each state holds
-    /// its own copy of those maps), excluding shared `Body` geometry and `SolvedSketch` payloads.
+    /// its own copy of those maps), excluding what states share: its bodies ([`ModelBody::OWN_BYTES`]
+    /// each, with their geometry) and `SolvedSketch` payloads.
     fn container_bytes(&self) -> usize {
         std::mem::size_of::<Self>()
-            .saturating_add(self.bodies.capacity().saturating_mul(std::mem::size_of::<ModelBody>()))
-            .saturating_add(self.bodies.len().saturating_mul(32))
+            .saturating_add(self.bodies.capacity().saturating_mul(std::mem::size_of::<Arc<ModelBody>>()))
             .saturating_add(self.sketches.capacity().saturating_mul(std::mem::size_of::<Arc<SolvedSketch>>()))
             .saturating_add(self.reserved_body_names.len().saturating_mul(48))
             .saturating_add(self.surface_sheets.len().saturating_mul(4096))
@@ -4568,6 +4447,8 @@ impl ModelState {
             .saturating_add(self.modelled_threads.values().map(Vec::len).sum::<usize>().saturating_mul(192))
             .saturating_add(self.construct.len().saturating_mul(192))
             .saturating_add(self.frame_members.capacity().saturating_mul(std::mem::size_of::<crate::frame::MemberRecord>()))
+            .saturating_add(self.feature_bodies.own_bytes())
+            .saturating_add(self.moved.own_bytes())
             .saturating_add(self.net_edits_bytes())
             .saturating_add(self.net_sheets_bytes())
     }
@@ -4628,12 +4509,10 @@ impl ModelState {
     /// to the budget keep only its last few states, so setting a parameter back recomputed what
     /// had dropped out.
     fn added_bytes(&self, before: &ModelState) -> usize {
-        // `before`'s bodies by shape keys, and its sketches by address: looked up per body and
-        // sketch, not searched (every feature's result is charged, so searching was bodies² per
-        // feature). Bodies sharing a key are still told apart by `same_shape` (the mesh as well).
-        let solids = ShapeIndex::new(&before.bodies);
+        // Its sketches are looked up by address, not searched, and its bodies compared only where
+        // the two states do not share them ([`shapes_not_in`]): every feature's result is charged.
         let bodies: usize =
-            self.bodies.iter().filter(|b| !solids.contains(&b.body)).map(|b| if b.bytes > 0 { b.bytes } else { b.body.retained_bytes() }).sum();
+            shapes_not_in(&self.bodies, &before.bodies).into_iter().map(|b| if b.bytes > 0 { b.bytes } else { b.body.retained_bytes() }).sum();
         let kept: std::collections::HashSet<*const SolvedSketch> = before.sketches.iter().map(Arc::as_ptr).collect();
         let sketches: usize = self.sketches.iter().filter(|s| !kept.contains(&Arc::as_ptr(s))).map(|s| s.retained_bytes()).sum();
         // Its sheets made from surfaces are shared as its sketches are: those `before` holds are
@@ -4675,10 +4554,18 @@ impl ModelState {
         by_name
     }
 
+    /// Mark every body as made before the feature that starts from this state. Only the bodies the
+    /// feature before it made or changed are not marked yet; the others stay shared.
+    pub(crate) fn bodies_as_before(&mut self) {
+        for b in self.bodies.filter_mut(|b| !matches!(b.made, crate::lineage::Made::Before)) {
+            b.made = crate::lineage::Made::Before;
+        }
+    }
+
     /// Update the names of an already placed body's copies after a name-only edit. The caller
     /// has checked that the placement and geometry still agree with the renamed definition.
     pub fn follow_body_rename(&mut self, names: &BTreeMap<String, String>, definition: &ModelBody) {
-        for body in &mut self.bodies {
+        for body in self.bodies.filter_mut(|body| names.contains_key(&body.name)) {
             if let Some(name) = names.get(&body.name) {
                 body.name.clone_from(name);
                 body.source_name = Some(definition.definition_name().to_owned());
@@ -5046,6 +4933,9 @@ pub struct Model {
     /// The solids the results an evaluation starts from hold, counted once per state: a
     /// superseded body keeps its kernel forms while one of them holds it.
     held_solids: release::HeldSolids,
+    /// The rows of the bodies of the state the last evaluation asked about last ([`along::Along`]),
+    /// from which the next one goes on.
+    along: along::Along,
 }
 
 /// A failed sketch built for its editor (#12085): `shown` is the final state `base` with that
@@ -6608,6 +6498,9 @@ fn construction_indices(doc: &Document) -> Vec<usize> {
 ///
 /// A copy of the model shares the tail; whichever evaluates or repins it first takes a copy of it
 /// (its features and keys; the states are shared), so neither walks the whole design for it.
+///
+/// Speed #27041 (S1): without it every command walks every feature of the design. Pinned by
+/// `speed_27041_a_command_at_the_end_costs_what_it_adds`.
 #[derive(Clone)]
 struct Tail {
     features: crate::feature_list::FeatureList,
@@ -7360,21 +7253,15 @@ impl ComponentDigests {
     /// any source/destination components named by a `BodyTransfer`, and every component owning a
     /// body, sketch or construction in `st`. Components created later or holding nothing in `st`
     /// are excluded.
-    fn reachable_digest(&self, doc: &Document, f: &Feature, st: &ModelState) -> u64 {
+    /// `along` holds the rows of `st`'s bodies.
+    fn reachable_digest(&self, f: &Feature, st: &ModelState, along: &along::Along) -> u64 {
         let mut ids = std::collections::BTreeSet::new();
         ids.insert(f.component);
         if let FeatureKind::BodyTransfer { from, to, .. } = &f.kind {
             ids.insert(*from);
             ids.insert(*to);
         }
-        for b in &st.bodies {
-            ids.insert(b.component);
-            if !b.transferred
-                && let Some(&c) = doc.body_components.get(&b.name)
-            {
-                ids.insert(c);
-            }
-        }
+        ids.extend(along.components());
         for s in &st.sketches {
             if let Some(&c) = self.feature_component.get(&s.feature) {
                 ids.insert(c);
@@ -7471,6 +7358,20 @@ pub(crate) fn heal_digest(heal: bool) -> u64 {
     h.finish()
 }
 
+/// The bodies of `these` whose shape ([`Body::same_shape`]) no body of `others` has. One the two
+/// share is told by its pointer, so between the states before and after a feature this costs the
+/// bodies it made or changed and, for each, a look at the others' records.
+fn shapes_not_in<'a>(these: &'a BodySlice, others: &'a BodySlice) -> Vec<&'a ModelBody> {
+    let mut left: Vec<&ModelBody> = these.apart_from(others).map(|(_, b)| b).collect();
+    // A few are compared with each body; an index of them all pays only for many.
+    let index = (left.len() > 8).then(|| ShapeIndex::new(others));
+    left.retain(|b| match &index {
+        Some(index) => !index.contains(&b.body),
+        None => !others.iter().any(|o| o.body.same_shape(&b.body)),
+    });
+    left
+}
+
 /// Index bodies by the shape keys implied by [`Body::same_shape`] so shape-membership checks
 /// stay O(1) in the common case while remaining equivalent to `Body::same_shape` across ready
 /// records, lazily moved records sharing a source and motion, and a materialized lazy move
@@ -7481,7 +7382,7 @@ pub(super) struct ShapeIndex<'a> {
 }
 
 impl<'a> ShapeIndex<'a> {
-    pub(super) fn new(bodies: &'a [ModelBody]) -> Self {
+    pub(super) fn new(bodies: &'a BodySlice) -> Self {
         let mut by_ready: std::collections::HashMap<usize, Vec<&'a Body>> = std::collections::HashMap::with_capacity(bodies.len());
         let mut by_moved: std::collections::HashMap<u64, Vec<&'a Body>> = std::collections::HashMap::new();
         for b in bodies {
@@ -7507,11 +7408,7 @@ impl<'a> ShapeIndex<'a> {
 /// state it started from), once its steps left their checks to its end: the first that fails is
 /// the feature's error, naming the body.
 fn check_kept(before: &ModelState, after: &ModelState) -> kernel::Result<()> {
-    let prior = ShapeIndex::new(&before.bodies);
-    for b in &after.bodies {
-        if prior.contains(&b.body) {
-            continue;
-        }
+    for b in shapes_not_in(&after.bodies, &before.bodies) {
         // A thread output already checked (only successful checks are recorded) passed.
         if checked_thread_output(&b.body) {
             #[cfg(test)]
@@ -7596,9 +7493,12 @@ thread_local! {
 /// one result is blamed on its own former self or on bodies it consumed, never on another body
 /// the same feature changed beside it.
 fn replaced(before: &ModelState, after: &ModelState) -> Vec<(ModelBody, bool)> {
-    let kept = ShapeIndex::new(&after.bodies);
+    let gone = shapes_not_in(&before.bodies, &after.bodies);
+    if gone.is_empty() {
+        return Vec::new();
+    }
     let after_names: std::collections::HashSet<&str> = after.bodies.iter().map(|b| b.name.as_str()).collect();
-    before.bodies.iter().filter(|old| !kept.contains(&old.body)).map(|old| (old.clone(), !after_names.contains(old.name.as_str()))).collect()
+    gone.into_iter().map(|old| (old.clone(), !after_names.contains(old.name.as_str()))).collect()
 }
 
 fn kept_refused_with_faces(name: &str, error: kernel::KernelError, inputs: &[(ModelBody, bool)]) -> kernel::KernelError {
@@ -7984,13 +7884,97 @@ struct EvalKey {
     reached: u64,
     /// From what it reads alone, with that ([`Feature::reads`]); `None` when it may read
     /// anything.
-    reads: Option<(u64, Reads)>,
+    reads: Option<ReadsKey>,
     /// From what it reads alone, without the names of the bodies it does not read: the key of a
     /// change that holds whatever those bodies are ([`Relative`]). Set with `reads`.
     relative: Option<u64>,
     /// What `whole` was made of besides the context: its chain fingerprint, local digest,
     /// reached components and input state ([`EvalKey::whole_in`]).
     parts: (u64, u64, u64, u64),
+}
+
+/// The model a feature starts from, as its cache keys ask for it.
+#[derive(Clone, Copy)]
+struct Start<'a> {
+    state: &'a ModelState,
+    /// The rows of its bodies.
+    along: &'a along::Along,
+    /// Its [`ModelState::digest`].
+    digest: u64,
+}
+
+/// What a feature reads, with the key of its change from that alone. The key takes the name of every
+/// body before the feature, so it is worked out when first asked for: a feature made again by its
+/// relative key, as nearly all are, never needs it (#27041).
+struct ReadsKey {
+    read: Reads,
+    /// The hash of the feature's own inputs, which what it reads goes after.
+    own: std::collections::hash_map::DefaultHasher,
+    key: std::cell::OnceCell<u64>,
+}
+
+impl ReadsKey {
+    /// The key: `f` is the feature it is of, and `start` the model that starts from.
+    fn key(&self, f: &Feature, start: Start<'_>) -> u64 {
+        *self.key.get_or_init(|| {
+            let (st, read) = (start.state, &self.read);
+            let mut h = self.own.clone();
+            // An import reads only the file or records it holds, the context without the design's
+            // components (units, rules, validation and heal mode), and its feature id, all in its
+            // own inputs. Unrelated earlier features, components, the body counter and threads do
+            // not invalidate it; body-name collisions with `st` are checked when replaying
+            // [`ImportChange`].
+            if read.import {
+                return h.finish();
+            }
+            // Every body's name and component: new names avoid the names, a cut's pieces are
+            // numbered past them, a tool's default targets are its component's bodies.
+            for b in &st.bodies {
+                b.name.hash(&mut h);
+                b.component.hash(&mut h);
+                b.transferred.hash(&mut h);
+            }
+            for &i in &read.bodies {
+                i.hash(&mut h);
+                st.bodies.get(i).map(|b| (b.key, b.feature)).hash(&mut h);
+            }
+            hash_sketches_read(f, st, read, &mut h);
+            st.body_counter.hash(&mut h);
+            read.extra.hash(&mut h);
+            // A body numbered from the counter skips the numbers reserved past it.
+            let has_body = names_taken(f, start);
+            if f.body_names.is_empty() || f.body_names.iter().any(|n| n.is_empty() || has_body(n)) {
+                for n in st.reserved_body_names.iter().filter(|n| crate::is_counted_body_name(n)) {
+                    n.hash(&mut h);
+                }
+            }
+            // A cut drops the threads of bodies it removes.
+            st.threads.len().hash(&mut h);
+            for t in &st.threads {
+                hash_thread_info(t, &mut h);
+            }
+            h.finish()
+        })
+    }
+}
+
+/// The sketches `f` reads (`read`) of `st`, for its keys: each by its solved geometry
+/// ([`ModelState::stamp`]), or by the regions alone where the whole boundary is extruded.
+fn hash_sketches_read(f: &Feature, st: &ModelState, read: &Reads, h: &mut impl Hasher) {
+    let profile_key = whole_extrude_sketch_key(f, st);
+    for id in &read.sketches {
+        id.hash(h);
+        let whole = profile_key.filter(|(s, _)| s == id).map(|(_, key)| key);
+        whole.or_else(|| st.sketch_keys.get(id).copied()).hash(h);
+    }
+}
+
+/// Whether a body `f` starts from is called a name, for the names it stores for its own bodies: a few
+/// are looked for among the rows, many in a set.
+fn names_taken<'a>(f: &Feature, start: Start<'a>) -> impl Fn(&str) -> bool + 'a {
+    let bodies = &start.state.bodies;
+    let many: Option<std::collections::HashSet<&str>> = (f.body_names.len() > 64).then(|| bodies.iter().map(|b| b.name.as_str()).collect());
+    move |name| many.as_ref().map_or_else(|| start.along.has(bodies, name), |set| set.contains(name))
 }
 
 /// A straight extrusion of an exact whole boundary uses the selected regions for its solid,
@@ -8086,6 +8070,7 @@ fn hole_start_digest(doc: &Document, f: &Feature) -> u64 {
 }
 
 impl EvalKey {
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     fn new(
         doc: &Document,
@@ -8105,6 +8090,7 @@ impl EvalKey {
     /// [`EvalKey::new`] with the pass's [`FeatureComponents`], built once rather than for each
     /// feature. A key of another document than the set's (the capture stepper's copy of the
     /// design) maps that document's timeline itself, as [`EvalKey::new`] does.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     fn with_components(
         doc: &Document,
@@ -8119,21 +8105,22 @@ impl EvalKey {
         components: &ComponentDigests,
         feature_components: &FeatureComponents,
     ) -> EvalKey {
-        Self::with_state_digest(doc, vals, f, fp, ctx, shared, st, st.digest(), steps, constructions, components, feature_components)
+        let along = along::Along::of(st, &doc.body_components);
+        let start = Start { state: st, along: &along, digest: st.digest_along(&along) };
+        Self::from_start(doc, vals, f, fp, ctx, shared, start, steps, constructions, components, feature_components)
     }
 
-    /// [`EvalKey::with_components`] with `st`'s [`ModelState::digest`] already worked out
-    /// ([`state_digest`]).
+    /// The keys of `f` evaluated on `start`. `feature_components` is the pass's one map of the
+    /// timeline.
     #[allow(clippy::too_many_arguments)]
-    fn with_state_digest(
+    fn from_start(
         doc: &Document,
         vals: &BTreeMap<String, Value>,
         f: &Feature,
         fp: u64,
         ctx: u64,
         shared: u64,
-        st: &ModelState,
-        st_digest: u64,
+        start: Start<'_>,
         steps: &ImportDigests,
         constructions: &[usize],
         components: &ComponentDigests,
@@ -8141,6 +8128,7 @@ impl EvalKey {
     ) -> EvalKey {
         #[cfg(test)]
         cost_tests::count_eval_key();
+        let Start { state: st, along, digest: st_digest } = start;
         // The set of another document would search this one's timeline for each body read: a
         // join reading many bodies would cost its timeline for each of them.
         let own;
@@ -8156,69 +8144,27 @@ impl EvalKey {
             ^ construct_digest(doc, vals, f, Some(st), constructions, steps)
             ^ turns_digest(doc, vals, f).unwrap_or(0)
             ^ blend_suppressed_makers_digest(doc, f).unwrap_or(0)
-            ^ depth_digest(st)
+            ^ depth_digest(along.past_limit())
             ^ missing_sketches_digest(doc, f, st)
             ^ hole_start_digest(doc, f);
-        let reached = components.reachable_digest(doc, f, st);
+        let reached = components.reachable_digest(f, st, along);
         let whole = cache_key(f, fp, local, ctx ^ reached, st_digest);
         let parts = (fp, local, reached, st_digest);
         let read = f.reads(doc, vals, st).or_else(|| hole_reads(vals, f, st));
-        let profile_key = read.as_ref().and_then(|_| whole_extrude_sketch_key(f, st));
-        let sketch_key = |id: &u64| profile_key.filter(|(s, _)| s == id).map(|(_, key)| key).or_else(|| st.sketch_keys.get(id).copied());
-        let body_names_set: Option<std::collections::HashSet<&str>> =
-            (read.as_ref().is_some_and(|r| !r.import) && f.body_names.len() > 4 && !st.bodies.is_empty())
-                .then(|| st.bodies.iter().map(|b| b.name.as_str()).collect());
-        let has_body = |n: &str| match &body_names_set {
-            Some(set) => set.contains(n),
-            None => st.body(n).is_some(),
-        };
         let reads = read.map(|read| {
-            let mut h = std::collections::hash_map::DefaultHasher::new();
+            let mut own = std::collections::hash_map::DefaultHasher::new();
             if read.import {
-                // An import reads only the file or records it holds (`local`), the context
-                // without the design's components (`shared`: units, rules, validation and heal
-                // mode), and its feature id. Unrelated earlier features, components, the body
-                // counter and threads do not invalidate it; body-name collisions with `st` are
-                // checked when replaying [`ImportChange`].
-                "import-reads".hash(&mut h);
-                own_inputs(doc, vals, f, local, shared, steps, &mut h);
-                return (h.finish(), read);
+                "import-reads".hash(&mut own);
+                own_inputs(doc, vals, f, local, shared, steps, &mut own);
+            } else {
+                "reads".hash(&mut own);
+                own_inputs(doc, vals, f, local, ctx ^ components.reads_digest(doc, f, st, &read), steps, &mut own);
             }
-            "reads".hash(&mut h);
-            own_inputs(doc, vals, f, local, ctx ^ components.reads_digest(doc, f, st, &read), steps, &mut h);
-            // Every body's name and component: new names avoid the names, a cut's pieces are
-            // numbered past them, a tool's default targets are its component's bodies.
-            for b in &st.bodies {
-                b.name.hash(&mut h);
-                b.component.hash(&mut h);
-                b.transferred.hash(&mut h);
-            }
-            for &i in &read.bodies {
-                i.hash(&mut h);
-                st.bodies.get(i).map(|b| (b.key, b.feature)).hash(&mut h);
-            }
-            for id in &read.sketches {
-                id.hash(&mut h);
-                sketch_key(id).hash(&mut h);
-            }
-            st.body_counter.hash(&mut h);
-            read.extra.hash(&mut h);
-            // A body numbered from the counter skips the numbers reserved past it.
-            if f.body_names.is_empty() || f.body_names.iter().any(|n| n.is_empty() || has_body(n)) {
-                for n in st.reserved_body_names.iter().filter(|n| crate::is_counted_body_name(n)) {
-                    n.hash(&mut h);
-                }
-            }
-            // A cut drops the threads of bodies it removes.
-            st.threads.len().hash(&mut h);
-            for t in &st.threads {
-                hash_thread_info(t, &mut h);
-            }
-            (h.finish(), read)
+            ReadsKey { read, own, key: std::cell::OnceCell::new() }
         });
         // An import's key of what it reads holds whatever bodies come before it already
         // ([`ImportChange`]): it has no relative form of its own.
-        let relative = reads.as_ref().filter(|(_, read)| !read.import && !matches!(&f.kind, FeatureKind::Pattern { pattern: crate::PatternKind::Rectangular { distance1, distance2, .. }, .. } if *distance1 == crate::PatternDistance::CountTotal || *distance2 == crate::PatternDistance::CountTotal)).map(|(_, read)| {
+        let relative = reads.as_ref().map(|reads| &reads.read).filter(|read| !read.import && !matches!(&f.kind, FeatureKind::Pattern { pattern: crate::PatternKind::Rectangular { distance1, distance2, .. }, .. } if *distance1 == crate::PatternDistance::CountTotal || *distance2 == crate::PatternDistance::CountTotal)).map(|read| {
             let mut h = std::collections::hash_map::DefaultHasher::new();
             "relative".hash(&mut h);
             own_inputs(doc, vals, f, local, shared, steps, &mut h);
@@ -8240,11 +8186,9 @@ impl EvalKey {
                 }
                 names.extend(b.map(|b| b.name.as_str()));
             }
-            for id in &read.sketches {
-                id.hash(&mut h);
-                sketch_key(id).hash(&mut h);
-            }
+            hash_sketches_read(f, st, read, &mut h);
             // A body takes the name the feature stores for it only while no other body has it.
+            let has_body = names_taken(f, start);
             for n in &f.body_names {
                 (n, has_body(n)).hash(&mut h);
             }
@@ -8265,6 +8209,13 @@ impl EvalKey {
         EvalKey { whole, reached, reads, relative, parts }
     }
 
+    /// The key by what `f` reads ([`ReadsKey::key`]), of the design and state this key was made for.
+    #[cfg(test)]
+    fn reads_key(&self, doc: &Document, f: &Feature, st: &ModelState) -> Option<u64> {
+        let along = along::Along::of(st, &doc.body_components);
+        self.reads.as_ref().map(|reads| reads.key(f, Start { state: st, along: &along, digest: 0 }))
+    }
+
     /// [`EvalKey::whole`] of the same feature on the same inputs in context `ctx` instead.
     fn whole_in(&self, f: &Feature, ctx: u64) -> u64 {
         let (fp, local, reached, st_digest) = self.parts;
@@ -8276,8 +8227,9 @@ impl EvalKey {
 /// it makes name their faces by position. Every body before it counts, so features it reads
 /// nothing of put it past the limit: a result named one way is not kept where the design
 /// evaluated afresh names it the other, and the references to it find other faces or none (#20956).
-fn depth_digest(st: &ModelState) -> u64 {
-    if !crate::naming::past_limit(st) {
+/// `past_limit` is [`along::Along::past_limit`] of the state before it.
+fn depth_digest(past_limit: bool) -> u64 {
+    if !past_limit {
         return 0;
     }
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -9152,7 +9104,7 @@ fn split_unique_suffix(name: &str) -> Option<(&str, usize)> {
 /// Names in `before.bodies` that are strict predecessors (`base` or `base (2)`..`base (i-1)`) of
 /// any body name `base (i)` (`i >= 2`) in `made` that did not take its stored name (`stored`, by
 /// index: see [`import_names_stored`]).
-fn import_blocked_names(before: &ModelState, made: &[ModelBody], stored: &[bool]) -> Arc<[String]> {
+fn import_blocked_names(before: &ModelState, made: &BodySlice, stored: &[bool]) -> Arc<[String]> {
     let mut max_suffix: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
     for (k, b) in made.iter().enumerate() {
         if stored.get(k).copied().unwrap_or(false) {
@@ -9187,7 +9139,7 @@ fn import_blocked_names(before: &ModelState, made: &[ModelBody], stored: &[bool]
 /// imports were read stores every name, so deleting a part whose name a later import's names were
 /// numbered after no longer reads that import's file again. A body whose stored name was taken,
 /// and so was numbered, still needs the names numbered before it.
-fn import_names_stored(f: &Feature, made: &[ModelBody]) -> Vec<bool> {
+fn import_names_stored(f: &Feature, made: &BodySlice) -> Vec<bool> {
     let FeatureKind::Import { skip, .. } = &f.kind else {
         return vec![false; made.len()];
     };
@@ -9528,11 +9480,11 @@ impl ModelState {
             && others_same(&self.mating, &before.mating, feature)
             && others_same(&self.plane_trim_pieces, &before.plane_trim_pieces, feature)
             && others_same(&self.pattern_left_out, &before.pattern_left_out, feature)
-            && others_same(&self.moved, &before.moved, feature)
+            && self.moved.same_but(&before.moved, &feature)
             && others_same(&self.pattern_body_layouts, &before.pattern_body_layouts, feature)
             && others_same(&self.member_ends, &before.member_ends, feature)
             && others_same(&self.named_faces, &before.named_faces, feature)
-            && others_same(&self.feature_bodies, &before.feature_bodies, feature)
+            && self.feature_bodies.same_but(&before.feature_bodies, &feature)
             && others_same(&self.modelled_threads, &before.modelled_threads, feature);
         if !same_rest {
             return None;
@@ -9631,10 +9583,8 @@ impl ModelState {
                 } else if !imp.blocked.is_empty() {
                     return None;
                 }
-                let mut bodies = Vec::with_capacity(self.bodies.len() + imp.bodies.len());
-                bodies.extend(self.bodies.iter().map(|b| ModelBody { made: crate::lineage::Made::Before, ..b.clone() }));
+                let mut bodies: BodyList = self.bodies.as_slice().iter().map(ModelBody::as_before).collect();
                 bodies.extend(imp.bodies.iter().cloned());
-                // Copy the rest of the state once instead of cloning every body a second time only to drop them.
                 let mut next = self.with_bodies(bodies);
                 next.threads.extend(imp.threads.iter().cloned());
                 return Some(next);
@@ -9653,66 +9603,55 @@ impl ModelState {
             .bodies
             .iter()
             .map(|b| match b {
-                Changed::Kept(j) => self.bodies.get(*j).map(|b| ModelBody { made: crate::lineage::Made::Before, ..b.clone() }),
-                Changed::Made(b) => Some((**b).clone()),
+                Changed::Kept(j) => self.bodies.as_slice().get(*j).map(ModelBody::as_before),
+                Changed::Made(b) => Some(Arc::new((**b).clone())),
             })
-            .collect::<Option<Vec<_>>>()?;
+            .collect::<Option<BodyList>>()?;
         Some(self.with_changed_bodies(change, feature, bodies, change.body_counter))
     }
 
     /// This state with `change`'s relative form ([`Relative`]) made to it: the bodies it read,
     /// found by name, as it left them, every other body where it stands, and the bodies it made
     /// after them; `None` when it has none, or this state lacks a body it read or holds a name it
-    /// made.
-    fn with_relative(&self, change: &Change, feature: u64) -> Option<ModelState> {
+    /// made. `along` holds the rows of this state's bodies.
+    fn with_relative(&self, along: &along::Along, change: &Change, feature: u64) -> Option<ModelState> {
         // An import's change holds whatever bodies come before it already ([`ImportChange`]).
         let Change::Model(change) = change else {
             return None;
         };
         let relative = change.relative.as_deref()?;
-        let fates: std::collections::HashMap<&str, &Fate> = relative.read.iter().map(|(n, fate)| (n.as_str(), fate)).collect();
-        if !change.clear_of.is_empty() && !unread_bodies_clear(self.bodies.iter().filter(|b| !fates.contains_key(b.name.as_str())), &change.clear_of)
+        // Each body it read once, and no body under a name it made.
+        let read = relative.read.iter().map(|(name, fate)| Some((along.only(&self.bodies, name)?, fate)));
+        let mut read = read.collect::<Option<Vec<(usize, &Fate)>>>()?;
+        if relative.made.iter().any(|b| along.has(&self.bodies, &b.name)) {
+            return None;
+        }
+        read.sort_unstable_by_key(|(i, _)| *i);
+        let unread = |i: usize| read.binary_search_by_key(&i, |(at, _)| *at).is_err();
+        if !change.clear_of.is_empty()
+            && !unread_bodies_clear(self.bodies.iter().enumerate().filter(|&(i, _)| unread(i)).map(|(_, b)| b), &change.clear_of)
         {
             return None;
         }
-        let single_made = match relative.made.as_slice() {
-            [only] => Some(only.name.as_str()),
-            _ => None,
-        };
-        let made_names: Option<std::collections::HashSet<&str>> =
-            (relative.made.len() > 1).then(|| relative.made.iter().map(|m| m.name.as_str()).collect());
-        let mut seen = std::collections::HashSet::with_capacity(relative.read.len());
-        let mut bodies = Vec::with_capacity(self.bodies.len() + relative.made.len());
-        for b in &self.bodies {
-            if single_made.is_some_and(|n| b.name == n) || made_names.as_ref().is_some_and(|m| m.contains(b.name.as_str())) {
-                return None;
-            }
-            let before = || ModelBody { made: crate::lineage::Made::Before, ..b.clone() };
-            match fates.get(b.name.as_str()) {
-                None => bodies.push(before()),
-                Some(fate) => {
-                    if !seen.insert(b.name.as_str()) {
-                        return None;
-                    }
-                    match fate {
-                        Fate::Kept => bodies.push(before()),
-                        Fate::Changed(c) => bodies.push((**c).clone()),
-                        Fate::Removed => {}
-                    }
+        let mut bodies = self.bodies.clone();
+        for (i, b) in along.made().filter_map(|i| Some((i, self.bodies.as_slice().get(i)?))) {
+            bodies.set_shared(i, ModelBody::as_before(b));
+        }
+        for (i, fate) in read.into_iter().rev() {
+            match fate {
+                Fate::Kept => {}
+                Fate::Changed(c) => bodies.set_shared(i, Arc::new((**c).clone())),
+                Fate::Removed => {
+                    bodies.remove(i);
                 }
             }
-        }
-        // Each body it read once, and no body under a name it made.
-        if seen.len() != relative.read.len() {
-            return None;
         }
         bodies.extend(relative.made.iter().cloned());
         Some(self.with_changed_bodies(change, feature, bodies, self.body_counter.max(relative.counter)))
     }
 
     /// This state with `bodies` and the rest of `change` (feature `feature`'s) made to it.
-    fn with_changed_bodies(&self, change: &ModelChange, feature: u64, bodies: Vec<ModelBody>, body_counter: usize) -> ModelState {
-        // Copy the rest of the state once via `with_bodies` so carried bodies and sketches are not cloned twice.
+    fn with_changed_bodies(&self, change: &ModelChange, feature: u64, bodies: BodyList, body_counter: usize) -> ModelState {
         let mut next = self.with_bodies(bodies);
         if let Some(s) = &change.sketch {
             next.sketches.retain(|s| s.feature != feature);
@@ -9993,9 +9932,10 @@ fn pose_moved(old: Option<&FeatureResult>, f: &Feature, fp: u64, state: &ModelSt
 /// `old` (a result after the moved pose-only features) with their new bodies in place of theirs.
 fn with_moved(old: &Arc<ModelState>, moved: &[(u64, Vec<ModelBody>)]) -> Arc<ModelState> {
     let mut st = (**old).clone();
-    for b in &mut st.bodies {
-        if let Some(new) = moved.iter().filter(|(id, _)| *id == b.feature).flat_map(|(_, bodies)| bodies).find(|n| n.name == b.name) {
-            *b = new.clone();
+    let new_of = |b: &ModelBody| moved.iter().filter(|(id, _)| *id == b.feature).flat_map(|(_, bodies)| bodies).find(|n| n.name == b.name);
+    for i in 0..st.bodies.len() {
+        if let Some(new) = st.bodies.get(i).and_then(new_of) {
+            st.bodies.set(i, new.clone());
         }
     }
     Arc::new(st)
@@ -10031,10 +9971,15 @@ impl<'a> Stamps<'a> {
         Self { records, changed }
     }
 
+    /// Whether the records are the ones the results were stamped with.
+    fn as_recorded(&self) -> bool {
+        self.changed.as_ref().is_some_and(|c| c.is_empty())
+    }
+
     /// Whether every body of `st` carries the component an evaluation would stamp on it now.
     fn hold(&self, st: &ModelState, features: &std::collections::HashMap<u64, u64>) -> bool {
         let changed = self.changed.as_ref();
-        changed.is_some_and(|c| c.is_empty())
+        self.as_recorded()
             || st.bodies.iter().all(|b| {
                 b.transferred || changed.is_some_and(|c| !c.contains(&b.name)) || b.component == stamped_component(self.records, features, b)
             })
@@ -12572,7 +12517,7 @@ impl Model {
     /// fingerprint leaves the placement out, and `ahead` may be a model built before the bodies
     /// it places moved (another configuration row's).
     pub fn prime_also(&mut self, ahead: &Model) {
-        let results = ahead.results.iter().filter(|r| !r.skipped && !r.stale && !r.unkept).map(|r| (r.id, r.clone())).collect();
+        let results = ResultsByFeature::of(&ahead.results, |r| !r.skipped && !r.stale && !r.unkept);
         self.primed.push(Primed {
             context: ahead.context,
             validation: ahead.validation,
@@ -12591,7 +12536,7 @@ impl Model {
         if self.results.is_empty() || self.shown_only || self.is_stale() || self.checking_features() || self.checking_imports() {
             return None;
         }
-        let results = self.results.iter().filter(|r| !r.skipped && !r.stale && !r.unkept && !r.internal).map(|r| (r.id, r.clone())).collect();
+        let results = ResultsByFeature::of(&self.results, |r| !r.skipped && !r.stale && !r.unkept && !r.internal);
         Some(KeptEvaluation(Arc::new(Primed {
             context: self.context,
             validation: self.validation,
@@ -12604,23 +12549,7 @@ impl Model {
     /// A deduplicating byte ledger seeded from this model's live states, for bounding the
     /// unshared memory retained by [`KeptEvaluation`]s on the undo and redo stacks.
     pub fn step_evaluation_ledger(&self) -> StepEvaluationLedger<'_> {
-        let mut seen_states = std::collections::HashSet::with_capacity(self.results.len().saturating_add(1));
-        let live_state = self.state();
-        seen_states.insert(Arc::as_ptr(&live_state) as usize);
-        for r in &self.results {
-            seen_states.insert(Arc::as_ptr(&r.state) as usize);
-        }
-        StepEvaluationLedger {
-            model: self,
-            seen_primed: std::collections::HashSet::new(),
-            seen_states,
-            seen_copy_bodies: std::collections::HashSet::new(),
-            ancestors_seeded: false,
-            payloads_seeded: false,
-            seen_ready: std::collections::HashSet::new(),
-            seen_moved: std::collections::HashSet::new(),
-            seen_sketches: std::collections::HashSet::new(),
-        }
+        StepEvaluationLedger::new(self)
     }
 
     /// Offer `kept` to the evaluations from now on, as [`Model::prime_also`] offers a model's
@@ -12635,7 +12564,8 @@ impl Model {
         let lacks = kept
             .0
             .results
-            .values()
+            .list
+            .iter()
             .any(|k| held.get(&k.id).is_none_or(|r| r.fingerprint != k.fingerprint || r.error != k.error || !Arc::ptr_eq(&r.state, &k.state)));
         if lacks {
             self.primed.push((*kept.0).clone());
@@ -12744,14 +12674,20 @@ impl Model {
         // The context the results already on the model were built at, before this pass replaces it.
         // A feature rolled behind the history marker keeps that context with its result.
         let previous_context = self.context;
-        let mut rolled_results = std::mem::take(&mut self.rolled_results);
         // Bodies already held by the session before this evaluation keep their kernel forms
         // untouched while a scratch copy evaluates (#19629). The solids they hold are brought up
         // to date only when a feature actually supersedes a body in this pass (#24011), and then
         // only for the states that changed since the last count (the last evaluation that needed
         // it), not every body of every state (#27041).
-        let rolled_states: Vec<Arc<ModelState>> = rolled_results.values().map(|(_, _, r)| r.state.clone()).collect();
+        let rolled_states: Vec<Arc<ModelState>> = self.rolled().map(|r| r.state.clone()).collect();
+        let mut rolled_results = std::mem::take(&mut self.rolled_results);
         let mut held_synced = false;
+        // The solids of the state built so far, asked for after each feature that replaces a body.
+        let mut held_now = release::StateSolids::default();
+        // The rows of its bodies, asked for by every feature evaluated, and the bodies of the last
+        // state whose owners were marked in this pass.
+        let mut along = std::mem::take(&mut self.along);
+        let mut marked = BodyList::new();
         self.context = base_ctx;
         // Certify geometry is not part of a feature's fingerprint. Reusing the results after it
         // changes would keep a fast blend's unchecked faces once it is on, and would skip naming
@@ -12763,6 +12699,10 @@ impl Model {
         // Components are stamped on bodies as they are built; kept results built before the design
         // recorded a body elsewhere do not stand.
         let stamps = Stamps::since(self.stamped_records.as_ref(), &doc.body_components);
+        // (the rows hold what the last evaluation's design recorded)
+        if !stamps.as_recorded() {
+            along.forget();
+        }
         let prev_import_digests = std::mem::take(&mut self.import_digests);
         self.import_digests = ImportDigests::of(doc, &prev_import_digests, heal);
         let mut import_layouts: BTreeMap<_, _> = doc
@@ -13051,7 +12991,9 @@ impl Model {
                         // (`empty_boolean_targets`): it stands only while they are as they were, as
                         // a cached, rolled back or primed result does.
                         .filter(|old| {
-                            old.error.is_none() || self.component_keys.get(&f.id) == Some(&component_digests.reachable_digest(eval_doc, f, &state))
+                            old.error.is_none()
+                                || self.component_keys.get(&f.id)
+                                    == Some(&component_digests.reachable_digest(f, &state, along.at(&state, &eval_doc.body_components)))
                         })
                 {
                     let before_reuse = stepper.is_some().then(|| state.clone());
@@ -13166,16 +13108,17 @@ impl Model {
                     continue;
                 }
                 // The same feature on the same inputs: its earlier result.
-                let state_digest = state_digest(&self.cache, &state);
-                let mut key = EvalKey::with_state_digest(
+                let along = along.at(&state, &eval_doc.body_components);
+                let start = Start { state: &state, along, digest: state_digest(&self.cache, &state, along) };
+                let state_digest = start.digest;
+                let mut key = EvalKey::from_start(
                     eval_doc,
                     vals,
                     f,
                     fp,
                     ctx,
                     shared_ctx,
-                    &state,
-                    state_digest,
+                    start,
                     &self.import_digests,
                     &constructions,
                     &component_digests,
@@ -13203,7 +13146,7 @@ impl Model {
                                 // posed where that model evaluated it, not only here
                                 let posed_there = pose.is_none_or(|pose| p.poses.get(&f.id) == Some(&pose));
                                 let comp_ok = p.component_keys.get(&f.id) == Some(&key.reached);
-                                p.results.get(&f.id).filter(current).filter(|_| posed_there && comp_ok)
+                                p.results.get(f.id).filter(current).filter(|_| posed_there && comp_ok)
                             })
                         })
                         .filter(|r| r.error.is_some() || legacy_current(eval_doc, f, &state, &r.state))
@@ -13342,21 +13285,18 @@ impl Model {
                     primed_unchecked.iter().find_map(|p| {
                         let posed_there = pose.is_none_or(|pose| p.poses.get(&f.id) == Some(&pose));
                         let comp_ok = p.component_keys.get(&f.id) == Some(&key.reached);
-                        let r = p.results.get(&f.id).filter(current).filter(|r| posed_there && comp_ok && r.error.is_none())?;
+                        let r = p.results.get(f.id).filter(current).filter(|r| posed_there && comp_ok && r.error.is_none())?;
                         let build = r.unchecked.as_ref().filter(|b| b.input == input)?;
-                        let stamp = build.stamped_by.of(&key)?;
+                        let stamp = build.stamped_by.of(&key, f, start)?;
                         // Its steps' operands not taken by another check of it yet.
-                        let before = ShapeIndex::new(&state.bodies);
-                        let intact = r.state.bodies.iter().filter(|b| !before.contains(&b.body)).all(|b| kernel::kept_check_intact(&b.body));
+                        let intact = shapes_not_in(&r.state.bodies, &state.bodies).into_iter().all(|b| kernel::kept_check_intact(&b.body));
                         (intact && legacy_current(eval_doc, f, &state, &r.state)).then(|| (r.clone(), build.clone(), stamp))
                     })
                 };
                 if let Some((r, build, stamp)) = offered {
                     let mut next = (*r.state).clone();
-                    for b in &mut next.bodies {
-                        if b.key == made_body_key(build.stamped, &b.name) {
-                            b.key = made_body_key(stamp, &b.name);
-                        }
+                    for b in next.bodies.filter_mut(|b| b.key == made_body_key(build.stamped, &b.name)) {
+                        b.key = made_body_key(stamp, &b.name);
                     }
                     let next = Arc::new(next);
                     let detached = if build.deferred { checks.detach(&state, &next).map(|after| (after, replaced(&state, &next))) } else { None };
@@ -13473,10 +13413,11 @@ impl Model {
                         .filter(|_| !self.no_cache && checks.refused_at(i).is_none() && param_names(f).iter().all(|n| !perr.contains_key(n)));
                     let relative = reads.and(key.relative);
                     let change_at = |k: u64| self.cache.lock().ok().and_then(|mut m| m.change(k));
-                    let by_relative = relative.and_then(change_at).and_then(|c| state.with_relative(&c.state, f.id).map(|next| (next, c)));
+                    let by_relative = relative.and_then(change_at).and_then(|c| state.with_relative(along, &c.state, f.id).map(|next| (next, c)));
                     let hit_relative = by_relative.is_some();
-                    let reused = by_relative
-                        .or_else(|| reads.and_then(|(k, _)| change_at(*k)).and_then(|c| state.with_change(&c.state, f.id).map(|next| (next, c))));
+                    let by_reads =
+                        |reads: &ReadsKey| change_at(reads.key(f, start)).and_then(|c| state.with_change(&c.state, f.id).map(|next| (next, c)));
+                    let reused = by_relative.or_else(|| reads.and_then(by_reads));
                     (hit_relative, reused)
                 };
                 // An import restored from a saved model cache carries only its heal digest, not
@@ -13496,15 +13437,14 @@ impl Model {
                         &components,
                     );
                     prev_fp = fp;
-                    key = EvalKey::with_state_digest(
+                    key = EvalKey::from_start(
                         eval_doc,
                         vals,
                         f,
                         fp,
                         ctx,
                         shared_ctx,
-                        &state,
-                        state_digest,
+                        start,
                         &self.import_digests,
                         &constructions,
                         &component_digests,
@@ -13517,7 +13457,9 @@ impl Model {
                     .filter(|_| !self.no_cache && checks.refused_at(i).is_none() && param_names(f).iter().all(|n| !perr.contains_key(n)));
                 let relative = reads.and(key.relative);
                 let prefetched_use = if reused.is_none() {
-                    relative.and_then(|k| prefetched.get(f.id, k)).and_then(|p| state.with_relative(&p.cached.state, f.id).map(|next| (next, p)))
+                    relative
+                        .and_then(|k| prefetched.get(f.id, k))
+                        .and_then(|p| state.with_relative(along, &p.cached.state, f.id).map(|next| (next, p)))
                 } else {
                     None
                 };
@@ -13528,6 +13470,9 @@ impl Model {
                 // name: the spans it runs (a STEP import's) are inside it on this thread (#22473).
                 let _feature_span = solidcraft_profile::span("feature", f.kind.type_name()).arg("feature", f.id).arg("name", &f.name);
                 let before = state.clone();
+                // Its key by what it reads, still asked for below, is of the feature as it was keyed.
+                let keyed = f;
+                let reads_key = |reads: &ReadsKey| reads.key(keyed, Start { state: &before, along, digest: state_digest });
                 // A kernel call that failed before this feature is not its failure.
                 kernel::failure::clear();
                 let _ = kernel::result_versions::take_used();
@@ -13838,7 +13783,7 @@ impl Model {
                 // What it changed, when that is only what it read: kept for whatever the rest of the
                 // model holds, and its bodies are known by what it read.
                 let change = prefetched_change.or_else(|| match (&cached, reads) {
-                    (None, Some((_, read))) if r.is_ok() => next.change_from(&state, f, read),
+                    (None, Some(reads)) if r.is_ok() => next.change_from(&state, f, &reads.read),
                     _ => None,
                 });
                 // A change that holds whatever the bodies it did not read is known by the key
@@ -13846,7 +13791,7 @@ impl Model {
                 let relative = relative.filter(|_| hit_relative || change.as_ref().is_some_and(|c| c.relative().is_some()));
                 let (stamp_key, stamped_by) = match (reads, relative) {
                     (Some(_), Some(k)) => (k, StampedBy::Relative),
-                    (Some((k, _)), None) if cached.is_some() || change.is_some() => (*k, StampedBy::Reads),
+                    (Some(reads), None) if cached.is_some() || change.is_some() => (reads_key(reads), StampedBy::Reads),
                     _ => (key.whole, StampedBy::Whole),
                 };
                 // Built on its own and recorded whole: an `each_feature` evaluation may take it.
@@ -13859,7 +13804,7 @@ impl Model {
                     .filter(|steps| records && kept_as_checked && !steps.diverged && r.is_ok() && cached.is_none() && !was_refused)
                     .map(|steps| {
                         Arc::new(UncheckedBuild {
-                            input: before.digest(),
+                            input: state_digest,
                             deferred: steps.deferred,
                             stamped: stamp_key,
                             stamped_by,
@@ -13886,24 +13831,14 @@ impl Model {
                         };
                         // A revolve axis origin that follows parameters names its faces from its values.
                         let named = naming_feature(vals, f);
-                        next.stamp(eval_doc, &state, &named, stamp_key, mats);
+                        next.stamp(eval_doc, &state, along, &named, stamp_key, mats);
                         // Evaluated again only for what came before it (a mirror moved by a drag).
                         if let Some(old) = self.results.get(i).filter(|old| old.id == f.id) {
-                            let made = old.state.bodies.iter().filter(|b| b.feature == f.id).map(|b| (b.name.as_str(), b));
-                            let made: std::collections::HashMap<&str, &ModelBody> = made.collect();
-                            for b in next.bodies.iter_mut().filter(|b| b.feature == f.id) {
-                                if let Some(old) = made.get(b.name.as_str()) {
-                                    b.keep_meshes_of(old);
-                                }
-                            }
+                            next.keep_meshes_of(&state, &old.state, f.id);
                         }
-                        for b in &mut next.bodies {
-                            b.envelope = envelopes.contains(&b.feature);
-                            if !b.transferred {
-                                b.component = stamped_component(&eval_doc.body_components, feature_component, b);
-                            }
-                        }
+                        next.mark_owners(&marked, &envelopes, &eval_doc.body_components, feature_component);
                         exact_size(&mut next);
+                        marked.clone_from(&next.bodies);
                         state = Arc::new(next);
                         if let Some(s) = stepper.as_mut() {
                             s.advance(&mut resolved_joints, vals, f, &before, &state);
@@ -13912,16 +13847,19 @@ impl Model {
                         // kept by an earlier pass) so long timelines do not keep every intermediate
                         // SMLib/ops form live simultaneously.
                         // Nothing to release when this feature kept every earlier body in place.
-                        let unchanged_prefix = state.bodies.len() >= before.bodies.len()
-                            && before.bodies.iter().zip(&state.bodies).all(|(a, b)| a.body.solid_id() == b.body.solid_id());
-                        if !unchanged_prefix {
-                            // The solids the model holds now, gathered once, not searched for every earlier body.
-                            let held_now: std::collections::HashSet<usize> = state.bodies.iter().map(|b| b.body.solid_id()).collect();
-                            for prev in &before.bodies {
+                        let replaced: Vec<&ModelBody> = before
+                            .bodies
+                            .apart_from(&state.bodies)
+                            .filter(|&(i, old)| state.bodies.get(i).is_none_or(|b| b.body.solid_id() != old.body.solid_id()))
+                            .map(|(_, old)| old)
+                            .collect();
+                        if !replaced.is_empty() {
+                            let held_now = held_now.at(&state);
+                            for prev in replaced {
                                 let mut cur = Some(&prev.body);
                                 while let Some(body) = cur {
                                     let id = body.solid_id();
-                                    if !held_now.contains(&id) {
+                                    if !held_now.holds(id) {
                                         if !held_synced {
                                             held_synced = true;
                                             self.held_solids.sync(self.results.iter().map(|r| &r.state).chain(rolled_states.iter()));
@@ -13982,8 +13920,9 @@ impl Model {
                         results,
                     };
                     // (a change is made again on other bodies: never a build to take unchecked)
-                    let change =
-                        reads.zip(change).map(|((k, _), change)| (relative.unwrap_or(*k), CachedEval { unchecked: None, ..whole.with(change) }));
+                    let change = reads
+                        .zip(change)
+                        .map(|(reads, change)| (relative.unwrap_or_else(|| reads_key(reads)), CachedEval { unchecked: None, ..whole.with(change) }));
                     // Replay costs no whole-model store. An ahead run still keeps its result and
                     // charges the bodies it adds against that run's separate memory budget.
                     // A pass resumed after a tail (#27041) keeps a whole state only every
@@ -14082,12 +14021,8 @@ impl Model {
         // with them. Checks left running beside the caller are the session's to settle; its
         // `release_left` lets go of what they keep.
         if !checks.running() && !let_go.is_empty() {
-            let held: std::collections::HashSet<usize> = state.bodies.iter().map(|b| b.body.solid_id()).collect();
-            for (id, forms) in let_go {
-                if !held.contains(&id) {
-                    forms.release();
-                }
-            }
+            let held_now = held_now.at(&state);
+            let_go.iter().filter(|(id, _)| !held_now.holds(*id)).for_each(|(_, forms)| forms.release());
         }
         self.feature_checks = checks.running().then(|| overlap::Pending::new(checks));
         let eligible = !has_capture && out.iter().all(|r| !r.skipped && !r.stale && !r.unkept && r.error.is_none());
@@ -14151,6 +14086,7 @@ impl Model {
         self.poses = poses;
         self.component_keys = component_keys;
         self.results = out;
+        self.along = along;
         if self.stamped_records.as_ref() != Some(&doc.body_components) {
             self.stamped_records = Some(doc.body_components.clone());
         }
@@ -14784,7 +14720,7 @@ impl Model {
                 .entry(Arc::as_ptr(&r.state))
                 .or_insert_with(|| {
                     let mut st = (*r.state).clone();
-                    for b in st.bodies.iter_mut().filter(|b| b.name == old) {
+                    for b in st.bodies.filter_mut(|b| b.name == old) {
                         b.name = new.to_string();
                         b.names = b.names.renamed(old, new);
                     }
@@ -14792,8 +14728,8 @@ impl Model {
                         t.body = new.to_string();
                     }
                     // A Move's record names the bodies it moved (#32379).
-                    for b in st.moved.values_mut().flat_map(|r| r.bodies.iter_mut()).filter(|b| b.as_str() == old) {
-                        *b = new.to_string();
+                    for r in st.moved.filter_mut(|r| r.bodies.iter().any(|b| b == old)) {
+                        r.bodies.iter_mut().filter(|b| b.as_str() == old).for_each(|b| *b = new.to_string());
                     }
                     // The names the design must not use again travel with the state (#4957).
                     st.reserved_body_names = doc.reserved_body_names.clone();
@@ -15898,7 +15834,7 @@ fn absorb_sheet_cuts(
             (Some(mb), Some(old)) => crate::lineage::sheet_lineage(Some(crate::lineage::SheetBefore::found(mb, &old.parts)), &sk, &built),
             _ => None,
         };
-        if let Some(b) = after.bodies.iter_mut().find(|b| b.name == sk.body) {
+        if let Some(b) = after.bodies.find_mut(|b| b.name == sk.body) {
             more::replace_traced_sheet_body(b, built, lineage, &sk.frames);
         }
         after.surface_sheets.set(i, sk);
@@ -17441,8 +17377,15 @@ fn apply_traced_with(
             let mut extra = 0usize;
             // The kept bodies take their names from the feature's own list of them, in this order.
             let mut kept_slot = 0usize;
-            let mut split: Vec<ModelBody> = Vec::new();
-            for mb in std::mem::take(&mut state.bodies) {
+            let mut split = BodyList::new();
+            for body in std::mem::take(&mut state.bodies).into_shared() {
+                let sheet = state.surface_sheets.iter().any(|s| s.body == body.name);
+                let had = affected.get(&body.name).filter(|_| !sheet).copied();
+                if had.is_none() && !kept.contains_key(&body.name) {
+                    split.push_shared(body);
+                    continue;
+                }
+                let mb = Arc::unwrap_or_clone(body);
                 // The material kept from this body comes right after it, ahead of the pieces the
                 // cut split the body into, and takes the next of the feature's kept names.
                 let removed = kept
@@ -17451,9 +17394,8 @@ fn apply_traced_with(
                     .transpose()?;
                 // Sheet metal keeps its body whole: what the cut left of the sheet is read back
                 // onto it.
-                let sheet = state.surface_sheets.iter().any(|s| s.body == mb.name);
-                let mut made = match affected.get(&mb.name).filter(|_| !sheet) {
-                    Some(&had) => newly_separated_pieces(doc, mb, had, &mut taken, f, &mut extra)?,
+                let mut made = match had {
+                    Some(had) => newly_separated_pieces(doc, mb, had, &mut taken, f, &mut extra)?,
                     None => vec![mb],
                 };
                 // The body itself, the first piece, stays first.
@@ -17580,7 +17522,7 @@ fn flush_pending_join(state: &mut ModelState, batch: PendingJoin) -> Result<()> 
     let into_keep = tool_frame(&batch.keep);
     let placed = batch.tools.iter().map(|(tool, _)| tool_in(tool, into_keep)).collect::<Result<Vec<_>>>()?;
     let (acc, _) = join_union_batch(&base, &placed, batch.all_missed)?;
-    if let Some(mb) = state.bodies.iter_mut().find(|b| b.name == batch.keep) {
+    if let Some(mb) = state.bodies.find_mut(|b| b.name == batch.keep) {
         *mb = mb.remade(acc);
     }
     Ok(())
@@ -17616,7 +17558,7 @@ fn join(state: &mut ModelState, tools: Vec<Traced>, target_idx: &[usize]) -> Res
         let into_keep = tool_frame(keep);
         let placed = tools.iter().map(|tool| tool_in(tool, into_keep)).collect::<Result<Vec<_>>>()?;
         let (acc, all_apart) = join_union_batch(&base, &placed, placed.len() > 1)?;
-        if let Some(mb) = state.bodies.iter_mut().find(|b| b.name == *keep) {
+        if let Some(mb) = state.bodies.find_mut(|b| b.name == *keep) {
             *mb = mb.remade(acc);
         }
         record_grown(state, keep, base.body, &placed);
@@ -17644,7 +17586,7 @@ fn join(state: &mut ModelState, tools: Vec<Traced>, target_idx: &[usize]) -> Res
             let into_keep = tool_frame(keep);
             let placed = batch_tools.iter().map(|t| tool_in(t, into_keep)).collect::<Result<Vec<_>>>()?;
             let (acc, _) = join_union_batch(&base, &placed, placed.len() > 1)?;
-            if let Some(mb) = state.bodies.iter_mut().find(|b| b.name == *keep) {
+            if let Some(mb) = state.bodies.find_mut(|b| b.name == *keep) {
                 *mb = mb.remade(acc);
             }
             if !joined.contains(keep) {
@@ -17747,7 +17689,7 @@ fn join(state: &mut ModelState, tools: Vec<Traced>, target_idx: &[usize]) -> Res
         }
         let (acc, _) = join_union_batch(&base, &operands, false)?;
         let absorbed: std::collections::BTreeSet<String> = met.into_iter().skip(1).collect();
-        if let Some(mb) = state.bodies.iter_mut().find(|b| b.name == keep) {
+        if let Some(mb) = state.bodies.find_mut(|b| b.name == keep) {
             *mb = mb.remade(acc);
         }
         target_boxes.remove(&keep);
@@ -23357,7 +23299,7 @@ fn evaluate_form_surface(doc: &Document, vals: &BTreeMap<String, Value>, f: &Fea
     let mut changed = original.remade(combined);
     changed.transferred = original.transferred;
     changed.source_name = original.source_name.clone();
-    if let Some(slot) = st.bodies.iter_mut().find(|b| b.name == name) {
+    if let Some(slot) = st.bodies.find_mut(|b| b.name == name) {
         *slot = changed;
     }
     Ok(())
@@ -29267,7 +29209,7 @@ enum CopyCut {
 /// of several pieces, a copy beside another or not traced) is not known from it.
 fn copies_cut_by_history(
     st: &ModelState,
-    before: &[ModelBody],
+    before: &BodySlice,
     count: usize,
     src: u64,
     placements: &[PatternPlacement],
@@ -29825,7 +29767,7 @@ fn with_named_face_points(doc: &Document, vals: &BTreeMap<String, Value>, state:
         let from = if k == 0 { placed.unwrap_or(*p) } else { *p };
         let scoped;
         let input = if let Some(body) = f.kind.face_slot_body(k) {
-            scoped = ModelState { bodies: fst.bodies.iter().filter(|b| b.name == body).cloned().collect(), ..ModelState::default() };
+            scoped = ModelState { bodies: fst.bodies.only(|b| b.name == body), ..ModelState::default() };
             &scoped
         } else {
             &fst
@@ -32266,7 +32208,7 @@ fn replay_planned(
         let miss_check = match op {
             Operation::Cut => {
                 let into: Vec<String> = miss_scope(st, f, &scope_targets).map(|b| b.name.clone()).collect();
-                let before: Vec<ModelBody> = st.bodies.iter().filter(|b| into.contains(&b.name)).cloned().collect();
+                let before = st.bodies.only(|b| into.contains(&b.name));
                 Some((targets_as_shown(st, f, &into)?.into_owned(), before, st.bodies.len(), copies.clone()))
             }
             _ => None,
@@ -32341,7 +32283,7 @@ fn replay_planned(
         let (before, shown, count, all_copies, applied) = {
             let _frames = ToolFrames::install(doc, first_src, st);
             let into: Vec<String> = miss_scope(st, scoped, &batch.targets).map(|b| b.name.clone()).collect();
-            let before: Vec<ModelBody> = st.bodies.iter().filter(|b| into.contains(&b.name)).cloned().collect();
+            let before = st.bodies.only(|b| into.contains(&b.name));
             let shown = targets_as_shown(st, scoped, &into)?.into_owned();
             let count = st.bodies.len();
             let all_copies = batch.copies.clone();
@@ -33661,6 +33603,8 @@ mod more;
 pub use cable_body::{installation_now, solved_shape, swept_cable_body};
 pub use model_cache::{PendingChecks, SavedModel};
 pub use more::{align_motion, edge_flange_cut_salt};
+#[path = "eval_along.rs"]
+mod along;
 #[path = "eval_ancestry.rs"]
 mod ancestry;
 #[path = "eval_cell_grid.rs"]
@@ -33683,7 +33627,10 @@ mod release;
 mod shaft_spline;
 #[path = "eval_solid_sweep.rs"]
 pub(crate) mod solid_sweep;
+#[path = "eval_step_ledger.rs"]
+mod step_ledger;
 pub use shaft_spline::{shaft_radius_at, spline_start_at};
+pub use step_ledger::StepEvaluationLedger;
 #[path = "eval_surface.rs"]
 mod surface;
 pub use surface::refined_symmetric_uses_half_walls;
@@ -36385,7 +36332,7 @@ fn eval_feature_kind(
                         let mut changed = base.remade(result);
                         changed.transferred = base.transferred;
                         changed.source_name = base.source_name.clone();
-                        if let Some(slot) = st.bodies.iter_mut().find(|b| b.name == source) {
+                        if let Some(slot) = st.bodies.find_mut(|b| b.name == source) {
                             *slot = changed;
                             return Ok(());
                         }
@@ -37576,7 +37523,7 @@ fn eval_feature_kind(
                     replay_planned(doc, vals, f, st, features, plan, Some((&mut produced, mats.len())), history, warning, sources)?;
                     let mut counts = BTreeMap::<usize, usize>::new();
                     let mut renamed = BTreeMap::new();
-                    for body in &mut st.bodies {
+                    for body in st.bodies.filter_mut(|body| produced.contains_key(&body.name)) {
                         let Some(&(instance, member)) = produced.get(&body.name) else { continue };
                         let i = u64::try_from(instance)
                             .ok()
@@ -38471,7 +38418,7 @@ fn eval_feature_kind(
             Ok(())
         }
         FeatureKind::TransformFace { face, body, translate, rotate_axis, origin, angle } => {
-            let owner = st.bodies.iter_mut().find(|b| b.name == *body).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
+            let owner = st.bodies.find_mut(|b| b.name == *body).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
             FaceMotion::resolve(vals, face.0, translate, rotate_axis.0, origin.as_ref(), angle.as_ref())?.apply(owner)?;
             // Also record point-only picks from documents without a stored name: a copied
             // body can already carry this completed edit when its creator is replayed.
@@ -39906,7 +39853,7 @@ pub fn face_point_names(doc: &Document, st: &ModelState, kind: &FeatureKind, com
             let scoped = pick
                 .as_ref()
                 .and_then(|pick| shaft_spline::seat_body(st, comp, pick.0, inside))
-                .map(|name| ModelState { bodies: st.bodies.iter().filter(|b| b.name == name).cloned().collect(), ..ModelState::default() });
+                .map(|name| ModelState { bodies: st.bodies.only(|b| b.name == name), ..ModelState::default() });
             if let Some(pick) = pick {
                 names.push(at(scoped.as_ref().unwrap_or(st), &pick.0));
             }
@@ -39926,7 +39873,7 @@ pub fn face_point_names(doc: &Document, st: &ModelState, kind: &FeatureKind, com
         for (slot, point) in pts.iter().enumerate() {
             let scoped;
             let input = if let Some(body) = kind.face_slot_body(slot) {
-                scoped = ModelState { bodies: st.bodies.iter().filter(|b| b.name == body).cloned().collect(), ..ModelState::default() };
+                scoped = ModelState { bodies: st.bodies.only(|b| b.name == body), ..ModelState::default() };
                 &scoped
             } else {
                 st
@@ -39936,13 +39883,12 @@ pub fn face_point_names(doc: &Document, st: &ModelState, kind: &FeatureKind, com
         return Ok(names);
     }
     if !matches!(kind, FeatureKind::Extrude { .. } | FeatureKind::Revolve { .. }) {
-        let named =
-            kind.face_body().map(|n| ModelState { bodies: st.bodies.iter().filter(|b| b.name == n).cloned().collect(), ..ModelState::default() });
+        let named = kind.face_body().map(|n| ModelState { bodies: st.bodies.only(|b| b.name == n), ..ModelState::default() });
         let on_named: Vec<String> = match &named {
             Some(one) if !one.bodies.is_empty() => crate::naming::face_names_at(one, &pts),
             _ => vec![String::new(); pts.len()],
         };
-        let own = ModelState { bodies: st.bodies.iter().filter(|b| doc.model_body_component(b) == comp).cloned().collect(), ..ModelState::default() };
+        let own = ModelState { bodies: st.bodies.only(|b| doc.model_body_component(b) == comp), ..ModelState::default() };
         let mut names: Vec<String> = on_named
             .into_iter()
             .zip(&pts)
@@ -40065,10 +40011,10 @@ fn state_in_frame_pinned<'a>(
         return Ok(Cow::Borrowed(st));
     }
     let mut out = st.clone();
-    for (b, m) in out.bodies.iter_mut().zip(&body_m) {
+    for (i, (b, m)) in st.bodies.iter().zip(&body_m).enumerate() {
         if !crate::is_identity(m) {
             let moved = st.body_in_frame(b, m).map_err(|e| DocError::Invalid(format!("body `{}` cannot be moved into the frame: {e}", b.name)))?;
-            *b = moved;
+            out.bodies.set(i, moved);
         }
     }
     for (s, m) in out.sketches.iter_mut().zip(&sketch_m) {
@@ -40214,7 +40160,7 @@ impl PlacedBodies {
 
     /// Release kernel forms (`smlib`, `ops`) of every placed copy in this cache whose solid is not
     /// in `keep_ids` (e.g. superseded placements left behind after a rebuild or move).
-    pub fn release_superseded(&self, keep_ids: &std::collections::HashSet<usize>) {
+    pub fn release_superseded(&self, keep_ids: &Addresses) {
         for (_, placed) in self.by_source.values() {
             if !keep_ids.contains(&placed.body.solid_id()) {
                 placed.body.release_kernel_form();
@@ -40225,7 +40171,7 @@ impl PlacedBodies {
     /// Add the solid IDs of any placed copies whose source body is still in `held_sources`, so
     /// stale-cache sweeps do not strip kernel forms from placed copies the next `world_state()`
     /// call is about to reuse.
-    pub fn retain_reusable_ids(&self, held_sources: &std::collections::HashSet<usize>, keep_ids: &mut std::collections::HashSet<usize>) {
+    pub fn retain_reusable_ids(&self, held_sources: &Addresses, keep_ids: &mut Addresses) {
         for (source, placed) in self.by_source.values() {
             if held_sources.contains(&source.body.solid_id()) {
                 keep_ids.insert(placed.body.solid_id());
@@ -40284,7 +40230,7 @@ impl FrameBodies {
 
     /// Release kernel forms of superseded moved bodies while preserving any body referenced by
     /// `keep_ids` (the model's active and rolled-back states).
-    pub(crate) fn release_superseded(&self, keep_ids: &std::collections::HashSet<usize>) {
+    pub(crate) fn release_superseded(&self, keep_ids: &Addresses) {
         self.before.release_superseded(keep_ids);
         for (source, moved) in self.now.by_source.values().chain(self.designed.by_source.values()) {
             if !keep_ids.contains(&source.body.solid_id()) && !keep_ids.contains(&moved.body.solid_id()) {
@@ -40597,13 +40543,7 @@ fn world_state_placed(
         }
     }
     if release_superseded && !placed_before.by_source.is_empty() {
-        let mut keep_ids: std::collections::HashSet<usize> = std::collections::HashSet::with_capacity(out.bodies.len() + st.bodies.len());
-        for b in &out.bodies {
-            keep_ids.insert(b.body.solid_id());
-        }
-        for b in &st.bodies {
-            keep_ids.insert(b.body.solid_id());
-        }
+        let keep_ids: Addresses = out.bodies.iter().chain(&st.bodies).map(|b| b.body.solid_id()).collect();
         placed_before.release_superseded(&keep_ids);
     }
     *placed_before = placed_now;
@@ -40725,7 +40665,7 @@ mod display_preparation_tests {
 
     fn state() -> ModelState {
         let body = kernel::box_solid(Vec3::ZERO, Vec3::new(2.0, 3.0, 4.0)).unwrap();
-        ModelState { bodies: vec![ModelBody::new("Box".into(), body, 1)], ..Default::default() }
+        ModelState { bodies: vec![ModelBody::new("Box".into(), body, 1)].into(), ..Default::default() }
     }
 
     #[test]
@@ -40817,7 +40757,7 @@ mod display_preparation_tests {
             };
             bodies.push(ModelBody::new(format!("Simple{}", i + 1), body.unwrap(), 1));
         }
-        ModelState { bodies, ..Default::default() }
+        ModelState { bodies: bodies.into(), ..Default::default() }
     }
 
     /// [`ModelState::warm_display`] before the copies were spread: the cold bodies in body order.
@@ -42287,7 +42227,7 @@ mod named_face_lookup_tests {
         for pin_first in [false, true] {
             let mut st = ModelState::default();
             let (b, p) = (ModelBody::new("Block".into(), block.clone(), 1), ModelBody::new("Pin".into(), pin.clone(), 2));
-            st.bodies = if pin_first { vec![p, b] } else { vec![b, p] };
+            st.bodies = if pin_first { [p, b] } else { [b, p] }.into_iter().collect();
             for (at, want) in [(Vec3::new(13.0, 10.0, 5.0), "Pin"), (Vec3::new(15.0, 10.0, 5.0), "Block")] {
                 let i = body_at(&st, &None, &[at]).unwrap();
                 assert_eq!(st.bodies[i].name, want, "pick at {at:?}, pin first: {pin_first}");
@@ -42304,8 +42244,10 @@ mod named_face_lookup_tests {
         let edge = Vec3::new(20.0, 0.0, 20.0);
         let rounded = kernel::fillet(&block, &[edge], 1.0).unwrap();
         let other = kernel::box_solid(Vec3::new(15.0, -10.0, 15.0), Vec3::new(25.0, 10.0, 20.0)).unwrap();
-        let st =
-            ModelState { bodies: vec![ModelBody::new("Block".into(), rounded, 1), ModelBody::new("Other".into(), other, 2)], ..Default::default() };
+        let st = ModelState {
+            bodies: vec![ModelBody::new("Block".into(), rounded, 1), ModelBody::new("Other".into(), other, 2)].into(),
+            ..Default::default()
+        };
         let mut doc = Document::new("t");
         let kind = FeatureKind::Fillet {
             faces: Vec::new(),
