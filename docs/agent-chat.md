@@ -612,6 +612,12 @@ load servers you configured for them:
   package with history takes the design's own. Agents and scripts can also write, change and
   delete single notes: `design_notes.add`, `design_notes.update`, `design_notes.delete`.
 
+- **Design Notes:** the window that lists the notes, newest first. Open it from the menu (⋯) in the
+  panel's header. Each note shows when it was made and by whom, the request, the reason, and what
+  changed; a click on a feature's name selects the feature and brings it into view. **Show Notes**
+  in a feature's menu lists only the notes that name it. **Add Note** writes one about the features
+  selected in the History, and each note can be edited or deleted. Each is one undo step.
+
 ## Custom instructions
 
 Preferences → AI → **Custom instructions** holds your own text for the agent: how you like to

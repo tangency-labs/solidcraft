@@ -69,6 +69,7 @@ pub mod control_switch;
 pub mod crash_ui;
 pub mod deferred;
 pub mod delete;
+pub mod design_notes_window;
 pub mod design_properties;
 pub mod design_report;
 pub mod design_tab_prefs;
@@ -1167,6 +1168,8 @@ pub struct SolveApp {
     pub pending_drawing_file: Option<(String, String)>,
     /// The Sketch report window (`sketch.inspect` from the ribbon), when open.
     pub sketch_report: Option<sketch_report::SketchReport>,
+    /// The Design Notes window, when it is open (#33142).
+    pub design_notes_window: Option<design_notes_window::DesignNotesWindow>,
     /// The Inspect Design window, when it is open (#20662).
     pub design_report: Option<design_report::DesignReport>,
     /// The Bill of Materials window, when open.
@@ -1741,6 +1744,7 @@ impl SolveApp {
             existing_drawing: None,
             pending_drawing_file: None,
             sketch_report: None,
+            design_notes_window: None,
             design_report: None,
             bom: None,
             material_card_review: None,
@@ -4290,6 +4294,10 @@ impl SolveApp {
         }
         if id == "sketch.inspect" {
             sketch_report::open(self);
+            return;
+        }
+        if id == "design_notes.list" {
+            design_notes_window::open(self, None);
             return;
         }
         if id == "document.inspect" {
@@ -7115,6 +7123,7 @@ impl SolveApp {
         design_properties::show(self, ui.ctx());
         new_linked::show(self, ui.ctx());
         sketch_report::show(self, ui.ctx());
+        design_notes_window::show(self, ui.ctx());
         design_report::show(self, ui.ctx());
         material_card_review::show(self, ui.ctx());
         recovery_ui::show(self, ui.ctx());
