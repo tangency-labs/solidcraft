@@ -15,6 +15,7 @@
 use super::layout::loop_box;
 use super::prune;
 use super::{Joint, JointKind, Lap, Sheet, Zone};
+use cad_geom::loop_lines;
 use cad_values::Vec2;
 use cad_values::{Region2, Seg2};
 use solidcraft_math::prelude::*;
@@ -151,58 +152,13 @@ fn shared_edge_ways_of(mine: &[(Vec2, Vec2)], others: &[(Vec2, Vec2)], e: Vec2, 
 pub fn shared_sides(a: &Region2, b: &Region2, zone: &Zone) -> Vec<[Vec2; 2]> {
     let Some(e) = way(zone) else { return Vec::new() };
     let others = lines(b);
-    let mut out = Vec::new();
-    for (p, q) in lines(a) {
-        let Some(d) = (q - p).normalized() else { continue };
-        if d.dot(e).abs() >= SQUARE {
-            continue;
-        }
-        for &(u, v) in &others {
-            if d.cross(u - p).abs() > ON_LINE || d.cross(v - p).abs() > ON_LINE {
-                continue;
-            }
-            let (s, t) = ((u - p).dot(d), (v - p).dot(d));
-            let (from, to) = (s.min(t).max(0.0), s.max(t).min(p.dist(q)));
-            if to - from > ON_LINE {
-                out.push([p + d * from, p + d * to]);
-            }
-        }
-    }
-    out
+    loop_lines::shared_sides(&lines(a), &others, e, ON_LINE, SQUARE)
 }
 
 /// `stretches` with those that lie on one line and overlap or meet end to end made one.
 #[must_use]
-pub fn join_stretches(mut stretches: Vec<[Vec2; 2]>) -> Vec<[Vec2; 2]> {
-    let join = |[p, q]: [Vec2; 2], [u, v]: [Vec2; 2]| -> Option<[Vec2; 2]> {
-        let d = (q - p).normalized()?;
-        if d.cross(u - p).abs() > ON_LINE || d.cross(v - p).abs() > ON_LINE {
-            return None;
-        }
-        let (len, s, t) = (p.dist(q), (u - p).dot(d), (v - p).dot(d));
-        if s.max(t) < -ON_LINE || s.min(t) > len + ON_LINE {
-            return None;
-        }
-        Some([p + d * s.min(t).min(0.0), p + d * s.max(t).max(len)])
-    };
-    let mut out = Vec::new();
-    while let Some(mut stretch) = stretches.pop() {
-        loop {
-            let before = stretches.len();
-            stretches.retain(|&other| match join(stretch, other) {
-                Some(longer) => {
-                    stretch = longer;
-                    false
-                }
-                None => true,
-            });
-            if stretches.len() == before {
-                break;
-            }
-        }
-        out.push(stretch);
-    }
-    out
+pub fn join_stretches(stretches: Vec<[Vec2; 2]>) -> Vec<[Vec2; 2]> {
+    loop_lines::join_stretches(stretches, ON_LINE)
 }
 
 /// Widest mitre gap (mm) that a rip joint closing two straight-sided flanges can take without
