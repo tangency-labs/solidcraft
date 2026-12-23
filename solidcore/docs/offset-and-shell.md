@@ -606,14 +606,20 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   that has the input's face one wall behind it and none with it one wall ahead (a point solve
   along the normal). If all or none are cavity, every region is kept. This is a local test, not
   S4's winding number.
-- **A corner of four faces** opens in the offset into two corners and an edge between them. Which
-  two faces that edge joins, the offsets decide: each end is where three of them meet and lies
-  inside the fourth (`corner_split` for four planes, `curved_corner_split` where a face is
-  curved, `step_gaps.rs`). That reading holds where the edges are all convex, or all concave as in
-  a pocket: every edge then leaves the vertex on one side of, or along, the tangent plane of every
-  face (`corner_sides`). "Inside" is that side, not the one a surface's normal gives: a loft's
-  walls can stand reversed on their surfaces. At a corner with convex and concave edges the ends
-  the edges' own offsets have are kept.
+- **A corner of four faces** opens in the offset into two corners and an edge between them
+  (`corner_split` for four planes with their edges all convex, `curved_corner_split` where a face
+  is curved, `step_gaps.rs`). Which two faces that edge joins, the offsets decide: each end is
+  where three of them meet, and lies on the side of the fourth's that the corner's convex and
+  concave edges ask for (`side_of_other`). Two faces at a convex edge keep what is inside both,
+  two at a concave one what is inside either, so with all edges convex both ends lie inside the
+  fourth face's offset; with one concave, `(A or B) and C and D`, the end without `A` or `B` lies
+  outside it and the other inside; all concave, or all but one, the other way round. With two of
+  each the faces' sides do not decide, and the ends the edges' own offsets have are kept. The
+  edges are read where the ends are, not at the vertex: a loft wall can lean in at a rectangle's
+  corner and flare out of the block a wall's thickness beside it
+  (`a_block_lofted_to_a_circle_shells_where_its_walls_turn_out_beside_a_corner`,
+  `solidcore-ops/src/offset/tests.rs`). "Inside" is the body's side of the face, not the one its
+  surface's normal gives: a loft's walls can stand reversed on their surfaces.
 - **The loop gaps** (`offset_executive/step_gaps.rs`, `close_loop_gaps`): where an input vertex's
   faces' offsets do not meet in one point, a face's loop has a gap between its two edges at the
   vertex. Where the gap's end lies on the other edge, that edge is trimmed to it and the vertex
