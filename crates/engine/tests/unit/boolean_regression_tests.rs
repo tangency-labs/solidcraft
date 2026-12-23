@@ -7798,3 +7798,43 @@ fn a_ball_joined_of_two_parts_comes_back_from_its_step_file() {
         assert!((volume - 288.0 * std::f64::consts::PI).abs() < 1e-6, "{name}: {volume}");
     }
 }
+
+/// Two balls of radius 6 with one centre, the first turned about z, y and z, a quarter cut out of
+/// each along z from 0 and from the angle given. The quarters do not
+/// overlap, so the join is the whole ball, 288 pi. solidcore#3780: with the seam put in by the union
+/// stored as a curve of its own, these seven were refused.
+#[test]
+fn ball_parts_joined_with_an_edge_through_the_seam_still_build() {
+    for ([a, b, c], second) in [
+        ([270, 50, 40], 135),
+        ([30, 90, 200], 120),
+        ([210, 30, 40], 100),
+        ([60, 30, 200], 135),
+        ([120, 50, 200], 135),
+        ([300, 30, 40], 120),
+        ([60, 30, 200], 160),
+    ] {
+        let want = 288.0 * std::f64::consts::PI;
+        let mut s = crate::session();
+        let mut run = |command: &str, params: Value| {
+            s.execute(command, &params).unwrap_or_else(|e| panic!("{a} {b} {c}, {second}: {command}: {e}"));
+        };
+        for name in ["A", "B"] {
+            run("solid.sphere", json!({"center": [0, 0, 0], "radius": 6, "operation": "new", "body_name": name}));
+        }
+        for (axis, angle) in [([0, 0, 1], a), ([0, 1, 0], b), ([0, 0, 1], c)] {
+            run("solid.move", json!({"bodies": ["A"], "axis": axis, "origin": [0, 0, 0], "angle": format!("{angle} deg")}));
+        }
+        for (body, tool, angle) in [("A", "QA", 0), ("B", "QB", second)] {
+            run("solid.box", json!({"corner": [0, 0, -40], "length": 60, "width": 60, "height": 80, "operation": "new", "body_name": tool}));
+            run("solid.move", json!({"bodies": [tool], "axis": [0, 0, 1], "origin": [0, 0, 0], "angle": format!("{angle} deg")}));
+            run("solid.combine", json!({"target": body, "tools": [tool], "operation": "cut"}));
+        }
+        run("solid.combine", json!({"target": "A", "tools": ["B"], "operation": "join"}));
+        let state = s.model.state();
+        assert_eq!(state.bodies.len(), 1);
+        assert!(state.bodies[0].body.validity().is_empty(), "{a} {b} {c}, {second}: {:?}", state.bodies[0].body.validity());
+        let got = volume(&s, "A");
+        assert!((got - want).abs() < 1e-6 * want, "{a} {b} {c}, {second}: {got} expected {want}");
+    }
+}
