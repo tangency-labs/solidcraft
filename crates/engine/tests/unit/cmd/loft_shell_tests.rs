@@ -217,3 +217,23 @@ fn a_wall_built_beside_its_seam_by_0_70_0_is_right_when_rebuilt() {
         }
     }
 }
+
+/// Two lofts found beside #37584 and #37881 that 0.70.0 builds and must go on building. The first
+/// shell is refused with an edge's offset redrawn from its seam (the redrawn end is 0.067 mm off
+/// its neighbours'), and is then made as the intersection gave the edges. The second, a sheet
+/// thickened by 0.052866 mm, is refused with a crossing found twice counted once (it bends too
+/// tightly where the two halves join), so only a shell's edges are taken that way.
+#[test]
+fn a_shell_refused_with_a_redrawn_edge_is_made_as_before() {
+    for (file, want) in [("loft-shell-redrawn-edge-refused.json", 2199.9138), ("loft-sheet-thickened-0.0529.json", 41.2457)] {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(file);
+        let steps: Vec<Value> = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let mut s = crate::session();
+        for step in &steps {
+            run(&mut s, step["command"].as_str().unwrap(), step["params"].clone());
+        }
+        let said = run(&mut s, "inspect.measure", json!({}));
+        let got = said["total"]["volume_mm3"].as_f64().unwrap();
+        assert!((got - want).abs() < 2e-4, "{file}: {got} mm³, not {want}");
+    }
+}

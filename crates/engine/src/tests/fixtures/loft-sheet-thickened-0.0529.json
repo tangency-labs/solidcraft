@@ -1,0 +1,10 @@
+[
+  {"command": "sketch.create", "params": {"plane": {"origin": [0, 0, 0.0], "x_dir": [1.0, 0.0, 0], "y_dir": [-0.0, 1.0, 0]}, "name": "LB0"}},
+  {"command": "sketch.line", "params": {"points": [[9.224619061242933, 0.0], [6.522790692067563, 6.522790692067561], [5.64845010335241e-16, 9.224619061242933], [-6.522790692067561, 6.522790692067563], [-9.224619061242933, 1.129690020670482e-15], [-6.522790692067564, -6.522790692067561], [-1.694535031005723e-15, -9.224619061242933], [6.52279069206756, -6.522790692067564]], "closed": true}},
+  {"command": "sketch.finish", "params": {}},
+  {"command": "sketch.create", "params": {"plane": {"origin": [0, 0, 17.06714400449618], "x_dir": [0.9887144074702382, 0.14981261782899238, 0], "y_dir": [-0.14981261782899238, 0.9887144074702382, 0]}, "name": "LB1"}},
+  {"command": "sketch.circle.center", "params": {"center": [0, 0], "radius": 5.280907378702689}},
+  {"command": "sketch.finish", "params": {}},
+  {"command": "surface.loft", "params": {"sections": [{"sketch": "LB0"}, {"sketch": "LB1"}], "body_name": "W"}},
+  {"command": "surface.thicken", "params": {"bodies": ["W"], "thickness": 0.052866}}
+]

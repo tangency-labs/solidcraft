@@ -278,7 +278,7 @@ use crate::geom::global_solver::{ObjectZoneTol, SolutionRequested, SolverOperati
 use crate::geom::solution_array::{SolutionArray, SolutionObject, SolutionType};
 use crate::geom::tol::{approx_tol3d, are_same, within_contact_tol, zone_tol_3d_of_curve};
 use crate::intersect::point_class::{ClassGeometry, ClassObject};
-use crate::kernel::{Kernel, NodeEnds};
+use crate::kernel::{Kernel, NodeEnds, OffsetCrossings};
 use crate::math::det;
 use crate::math::{
     max2, min2, Point2, Point3, Vec3, BIG_DOUBLE, EFF_ZERO, EFF_ZERO_PARAM, EFF_ZERO_SQRT, PI,
@@ -3024,8 +3024,8 @@ fn continues_through_tangent_point(
 /// one curve comes out as two pieces; an edge whose end lies past the tangent point
 /// (its offset vertex on the far piece) found no trim on either. An end is joined only
 /// to the one other end that continues it ([`continues_through_tangent_point`]); an
-/// end with none, or more than one, is left. A piece the marching gave twice counts once
-/// (solidcraft#37584): where two ends that continue the same one are of pieces that are one
+/// end with none, or more than one, is left. By [`OffsetCrossings::BesideEdge`] a piece the
+/// marching gave twice counts once (solidcraft#37584): where two ends that continue the same one are of pieces that are one
 /// curve ([`is_repeated_piece`]), one is dropped ([`worse_copy`]). Left in, the two halves of an edge's
 /// offset stayed apart, and what closed the gap could take the other branch: a wall too
 /// thick, with nothing said. The three curves of the two pieces are
@@ -3054,6 +3054,7 @@ fn join_through_tangent_points(
     tangency_tol_radians: f64,
 ) -> Result<()> {
     let sine = det::sin(tangency_tol_radians.abs().min(PI / 2.0));
+    let once = k.contact_readings().crossings() == OffsetCrossings::BesideEdge;
     // each join, and each repeat, removes a piece: at most one fewer than the pieces
     for _ in 1..ssi.curves_3d.len() {
         let mut ends = Vec::new();
@@ -3069,7 +3070,7 @@ fn join_through_tangent_points(
             for b in ends.iter().filter(|b| b.piece != a.piece) {
                 if continues_through_tangent_point(k, surfaces, a, b, tol, sine)? {
                     if let Some(first) = found {
-                        if is_repeated_piece(k, ssi, &ends, first.piece, b.piece, tol)? {
+                        if once && is_repeated_piece(k, ssi, &ends, first.piece, b.piece, tol)? {
                             repeat = Some(worse_copy(k, ssi, surfaces, first.piece, b.piece)?);
                             break 'ends;
                         }
@@ -3087,7 +3088,7 @@ fn join_through_tangent_points(
                 .filter(|c| c.piece != b.piece && (c.piece, c.last) != (a.piece, a.last))
             {
                 if continues_through_tangent_point(k, surfaces, &b, c, tol, sine)? {
-                    if is_repeated_piece(k, ssi, &ends, a.piece, c.piece, tol)? {
+                    if once && is_repeated_piece(k, ssi, &ends, a.piece, c.piece, tol)? {
                         repeat = Some(worse_copy(k, ssi, surfaces, a.piece, c.piece)?);
                         break 'ends;
                     }
@@ -3098,6 +3099,7 @@ fn join_through_tangent_points(
             break;
         }
         if let Some(repeat) = repeat {
+            k.contact_readings().note_crossing_changed();
             drop_piece(ssi, repeat);
             continue;
         }
@@ -10396,7 +10398,7 @@ impl OffsetGeometryCreation {
 
         // (the found curves are removed from the arrays upstream so that they are not deleted)
 
-        // Not upstream (solidcraft#37881): the chosen curve may be another crossing than the one
+        // Not upstream (solidcraft#37881), by [`OffsetCrossings::BesideEdge`]: the chosen curve may be another crossing than the one
         // beside the edge, or stop short of it, where the intersection did not give that one
         // whole. It is then drawn from the edge and mated instead, if it can be; else the chosen
         // curve stands, as before. (Where a side is chosen, or a seam disappears, what chose the
@@ -10411,7 +10413,8 @@ impl OffsetGeometryCreation {
             ]
             .contains(&s.type_code())
         });
-        if !along_seam
+        if k.contact_readings().crossings() == OffsetCrossings::BesideEdge
+            && !along_seam
             && !claimed
             && !inverted
             && !analytic
@@ -10436,6 +10439,7 @@ impl OffsetGeometryCreation {
                 ))?
                 .flatten();
                 if let Some(drawn) = drawn {
+                    k.contact_readings().note_crossing_changed();
                     let mated = self.mate_edges_along(
                         k,
                         brep,
@@ -13793,7 +13797,10 @@ mod tests {
     /// way round, and count once.
     #[test]
     fn intersection_pieces_through_a_tangent_point_are_one_curve() {
-        let k = Kernel::default();
+        let mut k = Kernel::default();
+        k.set_contact_readings(
+            crate::kernel::ContactReadings::default().taking(OffsetCrossings::BesideEdge),
+        );
         let p = Point3::new;
         // u, v over [0, 1]: x = 2u − 1, y = 2v − 1
         let saddle = Surface::from(
@@ -13839,6 +13846,7 @@ mod tests {
         let tol = 1e-6;
         join_through_tangent_points(&k, &mut ssi, [&saddle, &plane], tol, 0.5_f64.to_radians())
             .unwrap();
+        assert!(k.contact_readings().changed_a_crossing());
         assert_eq!(ssi.curves_3d.len(), 2);
         let mut lines = Vec::new();
         for (i, c3) in ssi.curves_3d.iter().enumerate() {

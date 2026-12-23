@@ -49,7 +49,8 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use solidcore::blend::fillet_section::definition::StationMemo;
 use solidcore::kernel::{
-    CancelToken, ContactReading, ContactReadings, Kernel, KernelOptions, NodeEnds, UpstreamFixes,
+    CancelToken, ContactReading, ContactReadings, Kernel, KernelOptions, NodeEnds, OffsetCrossings,
+    UpstreamFixes,
 };
 use solidcore::topology::brep::p3::{brep_copy, brep_copy_mapped};
 use solidcore::topology::proto_topology::p1::CopyBrepMap;
@@ -266,18 +267,52 @@ pub fn settling_contacts<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T) 
     settling(first, others, attempt, stands)
 }
 
-/// Runs `attempt`, and once more where its answer does not stand (`stands`) and an intersection
-/// drew the end of a curve straight at a point where two surfaces touch, though that turned it
-/// away from the curve it runs on into there: then with such ends as traced
-/// ([`solidcore::kernel::NodeEnds`], tangency-labs/solidcraft#36869). Which answer is returned,
-/// and what `stands` is to be, are as for [`settling_contacts`].
-pub fn settling_node_ends<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T) -> bool) -> T {
-    let readings = ContactReadings::default();
-    let first = reading_contacts(readings.clone(), &mut attempt);
+/// Runs `attempt`, an operation that offsets faces, with each edge's offset the crossing beside
+/// the edge ([`OffsetCrossings::BesideEdge`], tangency-labs/solidcraft#37584, #37881), and again
+/// where its answer does not stand (`stands`) and one of these was in play:
+///
+/// - an intersection drew the end of a curve straight at a point where two surfaces touch, though
+///   that turned it away from the curve it runs on into there: then with such ends as traced
+///   ([`NodeEnds`], tangency-labs/solidcraft#36869);
+/// - an edge's offset was changed for being another crossing: then, last, with every edge's offset
+///   as traced, both ways of drawing those ends again, so that nothing which builds as traced is
+///   refused.
+///
+/// Which answer is returned, and what `stands` is to be, are as for [`settling_contacts`].
+pub fn settling_offset_crossings<T>(
+    mut attempt: impl FnMut() -> T,
+    stands: impl Fn(&T) -> bool,
+) -> T {
+    let (first, changed) = settling_node_ends(OffsetCrossings::BesideEdge, &mut attempt, &stands);
+    if !changed || stands(&first) {
+        return first;
+    }
+    let (words, code) = (take_failure_detail(), take_failure_code());
+    let (traced, _) = settling_node_ends(OffsetCrossings::AsTraced, &mut attempt, &stands);
+    if stands(&traced) {
+        return traced;
+    }
+    DETAIL.with(|d| d.replace(words));
+    CODE.with(|c| c.set(code));
+    first
+}
+
+/// The part of [`settling_offset_crossings`] on the ends at nodes, the offsets of edges taken by
+/// `crossings`; with the answer, whether that changed any.
+fn settling_node_ends<T>(
+    crossings: OffsetCrossings,
+    attempt: &mut impl FnMut() -> T,
+    stands: &impl Fn(&T) -> bool,
+) -> (T, bool) {
+    let readings = ContactReadings::default().taking(crossings);
+    let first = reading_contacts(readings.clone(), &mut *attempt);
     let paired = readings
         .turned_a_pair()
-        .then(|| ContactReadings::drawing(NodeEnds::Paired));
-    settling(first, paired.into_iter().collect(), attempt, stands)
+        .then(|| ContactReadings::drawing(NodeEnds::Paired).taking(crossings));
+    let others = paired.iter().cloned().collect();
+    let answer = settling(first, others, attempt, stands);
+    let changed = readings.changed_a_crossing() || paired.is_some_and(|p| p.changed_a_crossing());
+    (answer, changed)
 }
 
 /// `first`, or where it does not stand the first answer of `attempt` by the readings `others`
