@@ -176,6 +176,10 @@ pub enum EngineError {
     /// words it, and the call's stable code ([`solidcraft_kernel::failure`]).
     #[error("{}", .0.error)]
     Feature(Box<FeatureFailure>),
+    /// A feature that refused some faces of its body: its error, as the result words it, and
+    /// the faces, grouped by why ([`solidcraft_doc::DocError::RefusedFaces`]).
+    #[error("{}", .0.error)]
+    RefusedFaces(Box<RefusedFailure>),
     #[error("plugin: {0}")]
     Plugin(#[from] craft_plugin::HostError),
     /// A plugin failed while it ran or was refused before it ran: named, with its file.
@@ -236,6 +240,17 @@ impl EngineError {
             return EngineError::Internal(String::new(), error);
         }
         match &r.error_code {
+            _ if let Some(faces) = &r.refused_faces => {
+                if let Some(code) = &r.error_code {
+                    failure_codes::note(&error, code);
+                }
+                EngineError::RefusedFaces(Box::new(RefusedFailure {
+                    error,
+                    faces: faces.clone(),
+                    code: r.error_code.clone(),
+                    unretried: r.unretried,
+                }))
+            }
             Some(code) => {
                 failure_codes::note(&error, code);
                 EngineError::Feature(Box::new(FeatureFailure { error, code: Some(code.clone()), unretried: r.unretried }))
@@ -244,17 +259,29 @@ impl EngineError {
             None => EngineError::Other(error),
         }
     }
+    /// The faces a failed feature refused, grouped by why ([`EngineError::RefusedFaces`]).
+    pub fn refused_faces(&self) -> Option<&std::sync::Arc<solidcraft_doc::RefusedFaces>> {
+        match self {
+            EngineError::RefusedFaces(f) => Some(&f.faces),
+            _ => None,
+        }
+    }
     /// The stable code of the kernel call this error was made from, when it was made from one: a
     /// failed feature's ([`EngineError::Feature`]).
     pub fn error_code(&self) -> Option<&solidcraft_kernel::ErrorCode> {
         match self {
             EngineError::Feature(f) => f.code.as_ref(),
+            EngineError::RefusedFaces(f) => f.code.as_ref(),
             _ => None,
         }
     }
     /// Whether this failure came from a live preview's fast pass that was not retried certified (#29568).
     pub fn is_unretried(&self) -> bool {
-        matches!(self, EngineError::Feature(f) if f.unretried)
+        match self {
+            EngineError::Feature(f) => f.unretried,
+            EngineError::RefusedFaces(f) => f.unretried,
+            _ => false,
+        }
     }
     /// The largest fitting size reported by the kernel when a blend is refused as too large, if
     /// the backend reported one (#10849).
@@ -266,6 +293,18 @@ impl EngineError {
         };
         solidcraft_kernel::named_blend_fit(text)
     }
+}
+
+/// A feature that refused some faces of its body ([`EngineError::RefusedFaces`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RefusedFailure {
+    /// The feature's error, as its result words it.
+    pub error: String,
+    pub faces: std::sync::Arc<solidcraft_doc::RefusedFaces>,
+    /// The code of the kernel call that refused them, where one did.
+    pub code: Option<solidcraft_kernel::ErrorCode>,
+    /// Whether this refusal came from a fast preview run that was not retried certified (#29568).
+    pub unretried: bool,
 }
 
 /// A feature that failed with a kernel call's error or an unretried fast preview refusal ([`EngineError::Feature`]).
@@ -1701,6 +1740,8 @@ pub struct Session {
     /// window ([`Session::settle_recheck`]). Shared with its copies ([`Session::scratch`]), so a
     /// save on a copy waits for it.
     pub(crate) recheck: Option<Arc<cmd::open_saved_model::Recheck>>,
+    /// What the features before each body kept as saved build, to tell an edit it ignores.
+    kept_watch: cmd::kept_body::Watch,
     saved: Arc<Document>,
     /// Messages for the command line / log.
     pub log: Vec<String>,
@@ -1998,6 +2039,8 @@ pub struct Session {
     /// moves its viewport there and takes it; headless renders keep using it until a standard
     /// view is chosen.
     pub camera: Option<solidcraft_viewport::Camera>,
+    /// The host viewport's up axis, used for camera requests in world coordinates.
+    pub view_up_axis: solidcraft_viewport::UpAxis,
     /// The explicit render camera set by `render.camera.set`, `render.camera.fit`, or
     /// `render.settings.apply`, retained after the desktop viewport consumes `camera`.
     pub render_camera: Option<solidcraft_viewport::Camera>,
@@ -2686,13 +2729,13 @@ impl Session {
     /// to edit ([`solidcraft_doc::Model::adopt_from_another_build`]): nothing is evaluated. The
     /// window rebuilds it beside itself later ([`Session::settle_recheck`]). Gives `doc` back
     /// when the model cannot be taken (other features, another check mode or heal preference,
-    /// or `SOLIDCRAFT_NO_MODEL_CACHE`).
+    /// faces it has by other numbers, or `SOLIDCRAFT_NO_MODEL_CACHE`).
     pub(crate) fn opened_from_another_build(
         mut doc: Document,
         saved: &solidcraft_doc::SavedModel,
         validation: solidcraft_kernel::Validation,
     ) -> std::result::Result<Self, Box<Document>> {
-        if solidcraft_geom::env::var_os("NO_MODEL_CACHE").is_some() {
+        if solidcraft_geom::env::var_os("NO_MODEL_CACHE").is_some() || doc.faces_renumbered {
             return Err(Box::new(doc));
         }
         solidcraft_io::vfs::install_checks();
@@ -2867,6 +2910,7 @@ impl Session {
             open_preview: None,
             open_stale: None,
             recheck: None,
+            kept_watch: Default::default(),
             provisional: false,
             log: Vec::new(),
             revision: 1,
@@ -2971,6 +3015,7 @@ impl Session {
             opened_import: None,
             visibility,
             camera: None,
+            view_up_axis: Default::default(),
             render_camera: None,
             render_viewport: None,
             render_jobs: Default::default(),
@@ -6003,6 +6048,7 @@ impl Session {
                 // Evaluated for the command to read: its checks end before it reads.
                 let background = std::mem::replace(&mut self.background_checks, false);
                 self.refresh();
+                self.hide_split_pieces();
                 self.background_checks = background;
             }
         }
@@ -6087,6 +6133,9 @@ impl Session {
             frames::reset_inner_undoable();
             self.numbered_views.clear();
         }
+        if outermost && live.is_none() {
+            self.watch_kept_bodies(false);
+        }
         let world_picks = frames::take_host_world_picks() || outermost;
         let mut mapped = if world_picks { frames::prepare_world_picks(self, spec.id, params)? } else { None };
         let _copy_context = world_picks.then(|| frames::copy_context(spec.id, mapped.as_mut()));
@@ -6119,7 +6168,11 @@ impl Session {
             && !matches!(spec.id, "edit.undo" | "edit.redo" | "edit.restore_checkpoint")
             && self.doc.next_id < self.issued_ids
         {
+            // The raise is no change of the design: the copy shares the design's revision, given
+            // here if it had none yet, and the design keeps it when it is put back (#35773).
+            self.design_revision();
             self.doc_mut().next_id = self.issued_ids;
+            self.share_design_revision(Arc::as_ptr(&before.doc));
             Some(Arc::downgrade(&self.doc))
         } else {
             None
@@ -6359,6 +6412,10 @@ impl Session {
                     if drawing_step && let Some(step) = self.undo.last_mut() {
                         step.numbers = solidcraft_doc::bom::renumbered_views(&step.doc, &self.doc, &self.numbered_views);
                     }
+                    if pin && !matches!(spec.id, "edit.undo" | "edit.redo" | "edit.restore_checkpoint") {
+                        self.hide_split_pieces();
+                        cmd::kept_body::drop_mended_errors(&mut v, &self.doc, &self.model);
+                    }
                     if pin {
                         if !display_only
                             && self.replacements == replacements
@@ -6390,6 +6447,12 @@ impl Session {
                     let failing = cmd::newly_failing_features(self, &worked);
                     if !failing.is_empty() {
                         v["failing"] = serde_json::json!(failing);
+                    }
+                }
+                if outermost && live.is_none() && self.replacements == replacements {
+                    let ignored = self.watch_kept_bodies(matches!(spec.id, "edit.undo" | "edit.redo" | "edit.restore_checkpoint"));
+                    if !ignored.is_empty() {
+                        cmd::kept_body::warn(spec.id, &mut v, &self.doc, &ignored);
                     }
                 }
                 Ok(v)
@@ -6824,6 +6887,7 @@ impl Session {
             open_preview: None,
             open_stale: None,
             recheck: self.recheck.clone(),
+            kept_watch: self.kept_watch.clone(),
             provisional: self.provisional,
             saved: self.saved.clone(),
             log: Vec::new(),
@@ -6933,6 +6997,7 @@ impl Session {
             replacements: 0,
             visibility: self.visibility.clone(),
             camera: self.camera,
+            view_up_axis: self.view_up_axis,
             render_camera: self.render_camera,
             render_viewport: self.render_viewport.clone(),
             render_jobs: self.render_jobs.scratch(),
@@ -7111,6 +7176,7 @@ impl Session {
             open_preview: None,
             open_stale: None,
             recheck: None,
+            kept_watch: Default::default(),
             provisional: self.provisional,
             saved: Arc::clone(&self.doc),
             log: Vec::new(),
@@ -7216,6 +7282,7 @@ impl Session {
             replacements: 0,
             visibility: Default::default(),
             camera: None,
+            view_up_axis: Default::default(),
             render_camera: None,
             render_viewport: None,
             render_jobs: Default::default(),
@@ -7991,6 +8058,7 @@ impl Session {
         self.design_revision = computed.design_revision;
         self.ids = computed.ids;
         self.model = computed.model;
+        self.kept_watch.take_new(&computed.kept_watch);
         // A copy taken while the design was rebuilt beside the window, back after that rebuild
         // landed: its model is built on the other build's, so the design is rebuilt again.
         if computed.recheck.is_some() && self.recheck.is_none() {
@@ -8168,13 +8236,25 @@ impl Session {
     /// section ([`doc::LoftHandles`]), in the space the viewport draws: through the placement the
     /// loft's component is shown at. Read only: the work is done on a scratch copy.
     pub fn loft_handles(&self, command: &str, params: &serde_json::Value) -> Result<doc::LoftHandles> {
-        cmd::loft_handles(self, command, params, None)
+        cmd::loft_handles(self, command, params, None, None)
     }
 
     /// [`Session::loft_handles`] that also proposes a new connector through `at`, a point of one
     /// section ([`doc::LoftHandles::proposed`]).
     pub fn loft_handles_at(&self, command: &str, params: &serde_json::Value, at: Option<&doc::LoftHandleAt>) -> Result<doc::LoftHandles> {
-        cmd::loft_handles(self, command, params, at)
+        cmd::loft_handles(self, command, params, None, at)
+    }
+
+    /// [`Session::loft_handles_at`] of the existing loft `edited` as `params` would redefine it: a
+    /// loft an older version made keeps how its sections are spaced.
+    pub fn loft_handles_editing(
+        &self,
+        edited: Option<&str>,
+        command: &str,
+        params: &serde_json::Value,
+        at: Option<&doc::LoftHandleAt>,
+    ) -> Result<doc::LoftHandles> {
+        cmd::loft_handles(self, command, params, edited, at)
     }
 
     /// [`Session::loft_handles`] of the existing loft or surface loft named `feature`, as it is
@@ -8393,7 +8473,7 @@ impl Session {
                 failure = Some(StepFailure { index: i, command: None, error: EngineError::Other("missing `command`".into()) });
                 break;
             };
-            let mut run = || step_params(c).and_then(|p| self.execute(id, &p));
+            let mut run = || script_step_params(script, c).and_then(|p| self.execute(id, &p));
             let r = match profile {
                 Some(profile) => {
                     let (r, step) = timing::time(profile, run);
@@ -8468,6 +8548,19 @@ pub fn step_params(step: &Value) -> Result<Value> {
         Some(p @ Value::Object(_)) => Ok(p.clone()),
         Some(_) => Err(EngineError::Other("`params` must be an object".into())),
     }
+}
+
+/// Step `step` of `script`'s `params`, as [`step_params`] reads them, with what the script's
+/// `about` says about its steps: a `timeline.add` step that names no `format` gets the script's
+/// `about.format` (and `about.format_pending`), so its feature gets the format steps a design of
+/// that format gets as it opens (#34235). The engine's and the app's `engine.script` read their
+/// steps' parameters here; a batch has no `about`, so it reads them as [`step_params`] does.
+pub fn script_step_params(script: &Value, step: &Value) -> Result<Value> {
+    let mut params = step_params(step)?;
+    if let Some(id) = step.get("command").or_else(|| step.get("id")).and_then(Value::as_str) {
+        cmd::recorded_step_params(script, id, &mut params);
+    }
+    Ok(params)
 }
 
 /// A script's steps: the JSON array itself, or the `commands` array of an object; at most 100 000.
@@ -8835,6 +8928,7 @@ fn joint_solve_moved(before: &[solidcraft_doc::Occurrence], after: &[solidcraft_
 fn same_but_features(a: &Document, b: &Document) -> bool {
     let Document {
         load_warnings: _,
+        faces_renumbered: _,
         weld_touches: _,
         body_name_log: _,
         newer_file: _,

@@ -1551,6 +1551,83 @@ fn end_passing_over_end_face(
     Ok(failure.into_error())
 }
 
+/// The approximation tolerance of the live solver `id`.
+///
+/// # Errors
+/// [`SolidError::InvalidInput`] for a solver that is not live.
+fn approximation_tolerance(solvers: &[Option<SolverObject>], id: FilletSolverId) -> Result<f64> {
+    solvers
+        .get(id.0 as usize)
+        .and_then(Option::as_ref)
+        .map(|solver| solver.base().this_approx_tol_3d())
+        .ok_or_else(|| invalid("solver is not live in this session"))
+}
+
+/// Not upstream: the failure `error` of End `failed`'s vertices, where it is a rail that does not
+/// meet the end face's surface, and that rail meets the surface nowhere even closed round its
+/// axis ([`reach::a_rail_passes_over_the_closed_face`]): the blend refused as too large
+/// (`EndPassesOverEndFace`), noted at the End's vertex, with no size. Asked after
+/// [`end_passing_over_end_face`], which names the size where it can. `error` as it is otherwise,
+/// or where the test fails.
+///
+/// [`reach::a_rail_passes_over_the_closed_face`]: crate::blend::fillet_corner::topology::nx1_end::reach::a_rail_passes_over_the_closed_face
+///
+/// # Errors
+/// [`SolidError::Unported`] and a cancellation from the test.
+#[allow(clippy::too_many_arguments)] // the session's borrowed object stores
+fn end_missing_its_closed_end_face(
+    k: &Kernel,
+    target: &Brep,
+    pseudo: &FilletBrep,
+    solvers: &[Option<SolverObject>],
+    extended_surfaces: &BTreeMap<FaceId, Surface>,
+    corners: &[FilletCorner],
+    failed: usize,
+    executive: &mut FilletExecutive<FilletObject>,
+    error: SolidError,
+) -> Result<SolidError> {
+    use crate::blend::fillet_executive::NoRoomReason;
+    use crate::error::blend::BlendFailure;
+    let (Some(corner), Some(BlendFailure::RailMissesEndSurface { .. })) =
+        (corners.get(failed), error.root_cause().blend_failure())
+    else {
+        return Ok(error);
+    };
+    match crate::blend::fillet_corner::topology::nx1_end::reach::a_rail_passes_over_the_closed_face(
+        k,
+        target,
+        pseudo,
+        corner,
+        |id| approximation_tolerance(solvers, id),
+        extended_surfaces,
+    ) {
+        Ok(true) => {}
+        Err(e) if e.is_unported_or_cancelled() => return Err(e),
+        Ok(false) | Err(_) => return Ok(error),
+    }
+    let vertex = corner.filleted_vertex();
+    let location = match vertex {
+        Some(v) => crate::topology::vertex::point(target, v).ok(),
+        None => None,
+    };
+    executive.error.note_vertex_error(
+        vertex.map(|v| FilletObject::Topology(FilletBody::Target, EntityRef::Vertex(v))),
+        location,
+        crate::blend::fillet_geom::p1::FilStatus::Failure,
+        crate::blend::fillet_geom::p1::FilletErrorType::NoRoom,
+        Some("Fillet Error: the blend's contact line passes over the whole of the face the blend ends on, so no section of that face ends it (the blend is larger than the faces allow)"),
+    );
+    executive.error.no_room = Some(NoRoomReason::EndPassesOverEndFace);
+    let mut failure = crate::error::Failure::new(
+        error.operation(),
+        BlendFailure::NoRoom(NoRoomReason::EndPassesOverEndFace),
+    );
+    if let Some(v) = vertex {
+        failure = failure.at(EntityRef::Vertex(v));
+    }
+    Ok(failure.caused_by(error).into_error())
+}
+
 /// Not the fork's (#3465): the failure `error` of End `failed`'s edges, where it is no refusal
 /// already and a rail of the End runs past the end of its side edge onto the face its end face
 /// runs on into tangentially ([`end_face_runs_on_past_a_side_edge`]), as the refusal of a
@@ -4421,6 +4498,31 @@ impl<'target> FilletSession<'target> {
 const OP_NOTE_OPEN_END: &str = "blend::fillet_executive::session::note_open_end";
 
 impl CornerEdgeAccess<FilletObject> for SessionObjects<'_> {
+    fn edges_reach_rail_ends(&mut self, k: &Kernel) -> Result<bool> {
+        let Self {
+            target,
+            pseudo,
+            solvers,
+            corners,
+            extended_surfaces,
+            ..
+        } = self;
+        // A search that fails keeps the end faces as the topology continued them, as before this
+        // step, so it cannot refuse a blend that built without it: only a cancel or an unported
+        // path passes through. A blend too large for its end face (`false`) is still refused.
+        match crate::blend::fillet_corner::topology::nx1_end::reach::reach_rail_ends(
+            k,
+            target,
+            pseudo,
+            corners,
+            |id| approximation_tolerance(solvers, id),
+            extended_surfaces,
+        ) {
+            Err(e) if e.is_unported_or_cancelled() => Err(e),
+            Err(_) => Ok(true),
+            reached => reached,
+        }
+    }
     fn edges_adjust_tangent(
         &mut self,
         _k: &mut Kernel,
@@ -11634,7 +11736,7 @@ impl CornerVertexAccess<FilletObject> for SessionObjects<'_> {
                     extended_surfaces,
                     ..
                 } = self;
-                Err(end_passing_over_end_face(
+                let e = end_passing_over_end_face(
                     k,
                     target,
                     pseudo,
@@ -11643,6 +11745,17 @@ impl CornerVertexAccess<FilletObject> for SessionObjects<'_> {
                     corners.as_slice(),
                     id.0 as usize,
                     true,
+                    executive,
+                    e,
+                )?;
+                Err(end_missing_its_closed_end_face(
+                    k,
+                    target,
+                    pseudo,
+                    solvers.as_slice(),
+                    extended_surfaces,
+                    corners.as_slice(),
+                    id.0 as usize,
                     executive,
                     e,
                 )?)

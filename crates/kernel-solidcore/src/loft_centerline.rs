@@ -42,8 +42,8 @@ fn piece(seg: &PathSeg) -> Result<Piece> {
 
 /// A loft through `sections` (2…50 closed loops, in order) that follows `centerline`, a chain
 /// of lines, arcs and splines meeting tangent that crosses the plane of every section once, in the
-/// sections' order.
-pub fn loft_along_centerline(sections: &[(Plane, Loop2)], centerline: &[PathSeg]) -> Result<Body> {
+/// sections' order. `homogeneous_spacing` as [`crate::LoftShape::homogeneous_spacing`].
+pub fn loft_along_centerline(sections: &[(Plane, Loop2)], centerline: &[PathSeg], homogeneous_spacing: bool) -> Result<Body> {
     let _span = solidcraft_profile::span("kernel", "loft_along_centerline");
     if centerline.is_empty() || centerline.len() > 1000 {
         return Err(KernelError::Invalid("a loft's centerline needs 1…1000 curves".into()));
@@ -77,20 +77,21 @@ pub fn loft_along_centerline(sections: &[(Plane, Loop2)], centerline: &[PathSeg]
             planes.get(given).map(|p| (*p, section)).ok_or_else(|| KernelError::Invalid("loft sections".into()))
         })
         .collect::<Result<Vec<_>>>()?;
-    crate::smlib_sweeps::loft_centerline(&matched, first, &pieces)
+    crate::smlib_sweeps::loft_centerline(&matched, first, &pieces, homogeneous_spacing)
 }
 
 /// [`loft_along_centerline`] as a surface (#7754): the walls of the loft along `centerline`
 /// through `sections`, without its two ends. Each wall keeps the history the loft gives it (the
 /// section segments it runs between), so a surface loft names its walls as a solid loft does,
 /// and faces out of the region the sections bound, as the solid's walls do.
+/// `homogeneous_spacing` as [`crate::LoftShape::homogeneous_spacing`].
 ///
 /// # Errors
 /// What [`loft_along_centerline`] refuses; a loft whose history does not say which faces are its
 /// two ends.
-pub fn loft_sheet_along_centerline(sections: &[(Plane, Loop2)], centerline: &[PathSeg]) -> Result<Body> {
+pub fn loft_sheet_along_centerline(sections: &[(Plane, Loop2)], centerline: &[PathSeg], homogeneous_spacing: bool) -> Result<Body> {
     let _span = solidcraft_profile::span("kernel", "loft_sheet_along_centerline");
-    let solid = loft_along_centerline(sections, centerline)?;
+    let solid = loft_along_centerline(sections, centerline, homogeneous_spacing)?;
     let ends: Vec<usize> = solid
         .history()
         .filter(|h| h.faces.len() == solid.face_count())
