@@ -1485,7 +1485,7 @@ fn add_zone(
                 if !at {
                     continue;
                 }
-                if !overhang(u, out_dir, 0.0).by_rip {
+                if !overhang(u, out_dir, 0.0).closed {
                     out.trimmed_corners.push((j, panel, u));
                 }
                 out.overhangs.push((j, side_no, end));
@@ -2429,10 +2429,10 @@ struct Overhang {
     /// beside a cut-out next to the bend (#37295). A corner that widens towards the bend has none:
     /// its side runs on into the panel, or starts at the bend's end on the tangent line.
     strip: bool,
-    /// An edge that a rip gave the panel bounds it towards the panel: a corner closed against
-    /// another flange. Such a corner is no strip, whatever its edges further out are (a flange set
-    /// outside the edge carries the panel on square past the corner).
-    by_rip: bool,
+    /// It is a corner closed against another flange: an edge that a rip gave the panel bounds it
+    /// towards the panel, or its side starts at the bend's end, which the closing put there. What
+    /// goes with the bend there is the closing's, so nothing is said of it.
+    closed: bool,
 }
 
 impl Overhang {
@@ -2445,7 +2445,7 @@ impl Overhang {
         let inward = |v: f64| (v - band.1) * (band.0 - band.1).signum();
         let within = |d: f64| (-EDGE_TOL..=depth + EDGE_TOL).contains(&d);
         let past = |x: f64| (x - u) * out_dir > EDGE_TOL;
-        let mut ends = false;
+        let (mut ends, mut from_the_end) = (false, false);
         // How far in the panel's own edges reach, and those a rip made.
         let (mut own, mut rip) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
         for (k, s) in region.outer.segs.iter().enumerate() {
@@ -2456,13 +2456,20 @@ impl Overhang {
                 continue;
             }
             let (inner, inner_u) = if da > db { (da, ua) } else { (db, ub) };
-            let from_the_end = inner > inward(line) - EDGE_TOL && !past(inner_u);
-            ends |= (da - db).abs() > EDGE_TOL && within(da) && within(db) && !from_the_end;
+            if (da - db).abs() > EDGE_TOL && within(da) && within(db) {
+                if inner > inward(line) - EDGE_TOL && !past(inner_u) {
+                    from_the_end = true;
+                } else {
+                    ends = true;
+                }
+            }
             let reach = if matches!(origins.get(k), Some(EdgeFrom::Rip(_))) { &mut rip } else { &mut own };
             *reach = reach.max(da.max(db).min(depth));
         }
         let by_rip = rip > own + EDGE_TOL;
-        Self { strip: ends && !by_rip, by_rip }
+        // A corner is no strip, whatever its edges further out are (a flange set outside the edge
+        // carries the panel on square past the corner).
+        Self { strip: ends && !by_rip, closed: by_rip || (from_the_end && !ends) }
     }
 }
 
