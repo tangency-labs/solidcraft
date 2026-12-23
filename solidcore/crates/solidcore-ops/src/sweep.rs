@@ -50,7 +50,7 @@ use solidcore::prism::profile as kp;
 use solidcore::surface::surface::p4::NoObject;
 use solidcore::surface::surface::Surface;
 use solidcore::sweep::api_brep::{
-    create_curve_sweep_with_placements, create_linear_sweep, create_rotational_sweep,
+    create_curve_sweep_with_placements, create_rotational_sweep, CheckedLinearSweepProfile,
     CornerRefusal as KRefusal, OffsetCornerType, TaperExtrude,
 };
 use solidcore::sweep::api_surfaces::{
@@ -1379,7 +1379,9 @@ pub fn sweep_placed(
         let mut doubt: Option<PathDoubt> = None;
         match path::path_as_line(k, &lines, &PATH)? {
             PathShape::Is(l) => {
-                let r = match create_linear_sweep(k, &refs, l.direction, l.length, cap) {
+                let r = match CheckedLinearSweepProfile::check(k, &refs)
+                    .and_then(|checked| checked.sweep(k, &refs, l.direction, l.length, cap))
+                {
                     Ok(r) => r,
                     Err(e) => return Ok(Err(status(e))),
                 };
