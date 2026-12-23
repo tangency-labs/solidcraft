@@ -1545,9 +1545,44 @@ pub fn point_3d_classify_edit(
     pc: &mut PointClassification<EntityRef>,
     opts: Point3dClassifyOptions<'_>,
 ) -> Result<Option<Point2>> {
-    let uv_domain = fp2::uv_domain(&b, f)?;
     // HANG-29: refuse coordinates the point classification cannot handle
+    // (nothing below is read before it but the face's domain, whose lookup fails first)
+    fp2::uv_domain(&b, f)?;
     crate::query::face::p3::check_face_coordinates(k, &b, f, OP_POINT)?;
+    point_3d_classify_checked(
+        k,
+        b.reborrow(),
+        f,
+        point,
+        src_zone_tol_3d,
+        do_boundary_intersections,
+        pc,
+        opts,
+        None,
+    )
+}
+
+/// [`point_3d_classify_edit`] of a face whose coordinates the caller has checked
+/// ([`crate::query::face::p3::check_face_coordinates`]), with the caller's `index` of the
+/// loops `opts` asks for: for a run of classifications of one face, which the check and the
+/// loops' walks would each go over in full at every point.
+///
+/// # Errors
+///
+/// Those of [`point_3d_classify_edit`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn point_3d_classify_checked(
+    k: &Kernel,
+    mut b: BrepEdit<'_>,
+    f: FaceId,
+    point: Point3,
+    src_zone_tol_3d: f64,
+    do_boundary_intersections: bool,
+    pc: &mut PointClassification<EntityRef>,
+    opts: Point3dClassifyOptions<'_>,
+    index: Option<&super::p2::FaceClassifyIndex>,
+) -> Result<Option<Point2>> {
+    let uv_domain = fp2::uv_domain(&b, f)?;
 
     // init output - SM_PC_UNKNOWN is used for OUTSIDE the face's trim boundary
     pc.set_class_object(PointClassType::Unknown, None);
@@ -1625,7 +1660,7 @@ pub fn point_3d_classify_edit(
 
     // else pass the call along to PointClassify to classify the UVPoint (`point_classify`
     // on the lent B-rep: the same call, no kept face cache)
-    super::p2::point_classify_live(
+    super::p2::point_classify_by_index(
         k,
         b.reborrow(),
         f,
@@ -1643,7 +1678,7 @@ pub fn point_3d_classify_edit(
                 .as_mut()
                 .and_then(|l| l.trimmed.then_some(&mut l.cache)),
         },
-        None,
+        index,
     )?;
 
     // PointClassify set the gap to that of the surface point; use the distance between

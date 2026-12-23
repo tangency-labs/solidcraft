@@ -181,7 +181,9 @@ use crate::kernel::Kernel;
 use crate::math::{max2, Point2, Point3, Vec3, BIG_DOUBLE, EFF_ZERO, EFF_ZERO_SQRT};
 use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_surface::p1::SurfParamType;
-use crate::query::r#loop::{contains_uv_point_with_topology, UvContainment, WalkExclusion};
+use crate::query::r#loop::{
+    contains_uv_point_with_topology, FaceWalkIndex, NearWalk, UvContainment, WalkExclusion,
+};
 use crate::surface::surface::p1::{
     get_surface_cache_with_face, get_trim_surface_cache, make_surface_cache, make_trim_srf_cache,
     make_trim_srf_cache_with_face,
@@ -981,6 +983,7 @@ pub fn point_classify(
         opts,
         None,
         None,
+        None,
     )
 }
 
@@ -1012,6 +1015,7 @@ pub fn point_classify_prepared(
         opts,
         None,
         None,
+        None,
     )
 }
 
@@ -1031,6 +1035,7 @@ pub(crate) fn point_classify_requested(
         uv,
         pc,
         opts,
+        None,
         None,
         None,
     )
@@ -1054,6 +1059,7 @@ pub(crate) fn point_classify_live(
         opts,
         cache,
         None,
+        None,
     )
 }
 
@@ -1071,7 +1077,12 @@ impl FaceVertexIndex {
     /// The index of face `f`'s vertices; `None` when they cannot be listed (the
     /// classification then lists them itself, and fails as it would).
     pub(crate) fn new(b: &Brep, f: FaceId) -> Option<Self> {
-        let vertices = face_vertices(b, f, false, None).ok()?;
+        Self::of_loops(b, f, false)
+    }
+
+    /// [`FaceVertexIndex::new`] of all loops, or of the outer loop alone.
+    fn of_loops(b: &Brep, f: FaceId, outer_only: bool) -> Option<Self> {
+        let vertices = face_vertices(b, f, outer_only, None).ok()?;
         let mut points = Vec::new();
         let mut max_vertex_tol = f64::NEG_INFINITY;
         for &v in &vertices {
@@ -1126,6 +1137,60 @@ pub(crate) fn point_classify_indexed(
         opts,
         None,
         vertex_index,
+        None,
+    )
+}
+
+/// The vertices and the loops' edge uses of one face with box searches over them, for a run
+/// of point classifications of the face between which its topology and geometry stay as they
+/// are ([`FaceVertexIndex`], [`FaceWalkIndex`]). Not upstream: a boolean that splits a face
+/// along a detailed outline classifies every crossing left on it at every split, each of
+/// them over every vertex and edge use of the face.
+pub struct FaceClassifyIndex {
+    vertices: FaceVertexIndex,
+    walk: FaceWalkIndex,
+}
+
+impl FaceClassifyIndex {
+    /// The index of face `f` by all its loops, or by its outer loop alone (`outer_only`: for
+    /// classifications with `tgt_loops_only` and no loops named). `None` where one cannot be
+    /// kept ([`FaceWalkIndex::new`]); each point is then classified without.
+    pub(crate) fn new(k: &Kernel, b: &Brep, f: FaceId, outer_only: bool) -> Option<Self> {
+        if !k.memoize_curve_caches {
+            return None;
+        }
+        Some(Self {
+            walk: FaceWalkIndex::new(k, b, f, outer_only)?,
+            vertices: FaceVertexIndex::of_loops(b, f, outer_only)?,
+        })
+    }
+}
+
+/// [`point_classify`] with the face's `index`: the same classification, looking only at the vertices and edge uses near the point.
+///
+/// # Errors
+///
+/// Those of [`point_classify`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn point_classify_by_index(
+    k: &Kernel,
+    b: crate::topology::BrepEdit<'_>,
+    f: FaceId,
+    uv: Point2,
+    pc: &mut PointClassification<EntityRef>,
+    opts: PointClassifyOptions<'_>,
+    index: Option<&FaceClassifyIndex>,
+) -> Result<()> {
+    point_classify_with_topology(
+        k,
+        &mut QueryTopology::Mutable(b),
+        f,
+        uv,
+        pc,
+        opts,
+        None,
+        None,
+        index,
     )
 }
 
@@ -1244,6 +1309,7 @@ fn point_classify_with_topology(
     opts: PointClassifyOptions<'_>,
     prepared_cache: Option<&SurfaceCache<crate::topology::brep_cache::CacheObject>>,
     vertex_index: Option<&FaceVertexIndex>,
+    index: Option<&FaceClassifyIndex>,
 ) -> Result<()> {
     let PointClassifyOptions {
         tgt_loops_only,
@@ -1381,20 +1447,27 @@ fn point_classify_with_topology(
     let surf_pt = ignored(surface.evaluate_1st_derivatives(k, uv, false, false))?
         .map_or(Vec3::UNDEF, |(p, _, _)| p);
 
+    // the caller's index, when it is of the loops asked for
+    let index = index.filter(|index| {
+        tgt_loops.is_none_or(<[LoopId]>::is_empty) && index.walk.holds(f, tgt_loops_only)
+    });
+
     {
         // begin Scope for TargetPoint/Vertex intersection
         // (#431) with the caller's index of this face's vertices, those a box search
         // finds within the largest vertex tolerance of the point are tested first, in
         // GetVertices order, and all of them only when none of those is at the point
-        let index = vertex_index.filter(|index| !tgt_loops_only && index.face == f);
-        let mut verts = match index {
+        // (the face's own index is of the face as it is, so what its search leaves out is
+        // farther than every tolerance: there is no second look)
+        let vertex_index = vertex_index.filter(|index| !tgt_loops_only && index.face == f);
+        let mut verts = match index.map(|index| &index.vertices).or(vertex_index) {
             Some(index) => {
                 let pad = max2(max2(face_tolerance, index.max_vertex_tol), pc.tolerance());
                 index.near(surf_pt, pad)
             }
             None => face_vertices(b, f, tgt_loops_only, tgt_loops)?,
         };
-        let mut searched = index.is_some();
+        let mut searched = index.is_none() && vertex_index.is_some();
 
         loop {
             // see if the target point is on a vertex location
@@ -1426,8 +1499,26 @@ fn point_classify_with_topology(
     let mut type_inner = PointContainment::Unknown;
     let mut type_outer = PointContainment::Unknown;
     let mut checked_outer_loop = false;
-    let outer_loop = fp2::outer_loops(b, f)?.first().copied();
-    let loops = fp2::loops(b, f, tgt_loops_only, tgt_loops)?;
+
+    // (not upstream) what is needed to leave out walks or edge uses at this point
+    let exclusion = if (!tgt_loops_only || index.is_some()) && k.memoize_curve_caches {
+        WalkExclusion::at(k, b, f, surface, uv)
+    } else {
+        None
+    };
+    // with the caller's index: every loop with the edge uses its walk has to look at
+    let indexed = index
+        .zip(exclusion.as_ref())
+        .map(|(index, at)| (index.walk.outer(), index.walk.near(at)));
+    let (outer_loop, loops) = if let Some((outer, near)) = indexed {
+        let loops = near.into_iter();
+        let loops: Vec<_> = loops.map(|(l, eus, near)| (l, Some((eus, near)))).collect();
+        (outer, loops)
+    } else {
+        let outer = fp2::outer_loops(b, f)?.first().copied();
+        let loops = fp2::loops(b, f, tgt_loops_only, tgt_loops)?;
+        (outer, loops.into_iter().map(|l| (l, None)).collect())
+    };
 
     // no work - no loops to check
     if loops.is_empty() {
@@ -1442,18 +1533,23 @@ fn point_classify_with_topology(
     // whose walk provably answers neither, without failing or editing the B-rep, is not
     // walked (`WalkExclusion`): the same answer, where every inner loop was walked for
     // every point (each hole of a plate placed into it walking every hole placed before)
-    let exclusion = if !tgt_loops_only && k.memoize_curve_caches {
-        WalkExclusion::at(k, b, f, surface, uv)
-    } else {
-        None
-    };
+    let exclusion = exclusion.filter(|_| !tgt_loops_only);
 
     // For every loop: check containment
-    for l in loops {
+    for (l, near) in loops {
         let is_outer = Some(l) == outer_loop;
-        if !is_outer && exclusion.is_some_and(|x| x.excludes(k, b, l)) {
+        // (not upstream) outside a loop the index gives no edge use of (`FaceWalkIndex`)
+        if near.as_ref().is_some_and(|(_, near)| near.is_empty()) {
+            if is_outer {
+                return Ok(()); // outside the outer loop - outside the face
+            }
+            type_inner = PointContainment::Outside;
+            continue;
+        }
+        if !is_outer && near.is_none() && exclusion.is_some_and(|x| x.excludes(k, b, l)) {
             continue; // neither in nor on this InnerLoop
         }
+        let near = near.as_ref().map(|(eus, near)| NearWalk::new(eus, near));
 
         // check TargetPoint containment
         let UvContainment {
@@ -1461,7 +1557,7 @@ fn point_classify_with_topology(
             on_edge,
             edge_param,
             ..
-        } = contains_uv_point_with_topology(k, b, l, Some(surface), uv, tol_3d)?;
+        } = contains_uv_point_with_topology(k, b, l, Some(surface), uv, tol_3d, near)?;
         // when checking an outerloop
         if is_outer {
             type_outer = containment;

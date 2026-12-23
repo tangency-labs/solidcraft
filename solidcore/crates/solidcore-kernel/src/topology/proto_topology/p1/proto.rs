@@ -6146,7 +6146,8 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
     ///
     /// [`SolidError::InvalidInput`] for a deleted listed proto vertex.
     pub fn all_vertex_definitions(&self) -> Result<Vec<VertexDefId>> {
-        let mut out = Vec::new();
+        // (taken at every split of a face or an edge: the list is made at its size at once)
+        let mut out = Vec::with_capacity(self.vertex_def_store.len());
         for &pv in &self.pvs {
             out.extend_from_slice(&self.pv(Some(pv))?.vertex_defs);
         }
@@ -6160,7 +6161,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
     ///
     /// [`SolidError::InvalidInput`] for a deleted listed proto edge.
     pub fn all_edge_definitions(&self) -> Result<Vec<EdgeDefId>> {
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(self.edge_def_store.len());
         for &pe in &self.pes {
             out.extend_from_slice(&self.pe(Some(pe))?.edge_defs);
         }
