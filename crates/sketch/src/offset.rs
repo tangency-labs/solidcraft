@@ -1143,7 +1143,10 @@ pub fn hold_open_ends(along: &[Vec2], joints: &mut [(Vec2, Vec2)]) {
     if along.len() < 2 || joints.len() != along.len() + 1 {
         return;
     }
-    let room = |from: Vec2, to: Vec2, along: Vec2| along.normalized().map_or(0.0, |u| (to - from).dot(u));
+    let at = |p: Vec2| [p.x, p.y, 0.0];
+    let room = |from: Vec2, to: Vec2, along: Vec2| {
+        solidcraft_kernel::affine::directed_unit(at(along)).map_or(0.0, |u| solidcraft_kernel::affine::distance_along(at(from), u, at(to)))
+    };
     if let [start, (corner, _), ..] = joints
         && room(start.0, *corner, *first) <= END_ROOM
     {
