@@ -18019,14 +18019,14 @@ fn stacked_bspline_extrusions_with_short_end_leg_merge_without_spurious_continua
 }
 
 /// tangency-labs/solidcraft#37598: a tube with a 45° chamfer at both rims of one wall, and a box
-/// with one side a few 1e-6 inside that wall, which cuts the wall's circle in two points about
+/// with one side a few 1e-6 inside that wall, which cuts the wall's circle in two points 0.015 to
 /// 0.02 mm apart. The box ends inside the tube's length, so along the wall the two touch in one
 /// line that ends inside the box's side.
 ///
 /// The bore's wall (radius 5.54): the touching line's end counts as an open intersection loop,
 /// and the box's faces copied into the tube were not checked for the wrong side: they were built
 /// outside it, and the merge refused the result ("keeps faces that bound no material"). The
-/// outer wall (radius 10.95), joined: the line is drawn twice in the box's top face, and its
+/// outer wall (radius 8.95), joined: the line is drawn twice in the box's side, and its
 /// second use went between two faces that leave the line in the same direction, so the box's
 /// inside opened to the outside ("the solid it bounded merged into the outside").
 ///
@@ -18035,8 +18035,7 @@ fn stacked_bspline_extrusions_with_short_end_leg_merge_without_spurious_continua
 fn a_box_side_a_hair_inside_a_chamfered_wall_builds() {
     all_fixes();
     // a tube from z = -length to 0, both rims of its wall of radius `rim` chamfered
-    let tube = |outer: f64, bore: f64, length: f64, rim: f64, size: f64| -> Body {
-        let seam = 35.126_7;
+    let tube = |outer: f64, bore: f64, length: f64, rim: f64, size: f64, seam: f64| -> Body {
         let tube = boolean(
             cylinder_with_seam([0.0, 0.0, -length], outer, length, seam),
             cylinder_with_seam([0.0, 0.0, -length - 5.0], bore, length + 10.0, seam),
@@ -18065,25 +18064,25 @@ fn a_box_side_a_hair_inside_a_chamfered_wall_builds() {
     let sides = [33.456, 4.555_007_995_052_716, 38.8];
     for (body, corner, sides, op, want) in [
         (
-            tube(outer, bore, length, bore, size),
+            tube(outer, bore, length, bore, size, 35.0),
             corner,
             sides,
             BooleanOp::Intersect,
             common,
         ),
         (
-            tube(outer, bore, length, bore, size),
+            tube(outer, bore, length, bore, size, 35.0),
             corner,
             sides,
             BooleanOp::Subtract,
             whole - common,
         ),
         (
-            tube(10.95, 4.53, 39.6, 10.95, 1.34),
-            [-4.135, -1.891_072_375_487_963, -39.39],
-            [8.27, 12.841_069_434_190_37, 37.79],
+            tube(8.95, 4.42, 39.4, 8.95, 0.7, 90.0),
+            [-10.74, -8.949_996_860_942_552, -39.19],
+            [21.48, 10.981_900_519_503_808, 37.59],
             BooleanOp::Union,
-            14_105.816_125_29,
+            12_059.958_966_01,
         ),
     ] {
         // as the app hands its bodies over, without the primitives' own copies
