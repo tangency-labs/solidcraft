@@ -73,7 +73,8 @@
 //!   round. The fork's convexity test fails on it, and the fillet with it, however far the hole
 //!   is. It is no feature here, and the fillet is merged as before; one the band reaches is
 //!   refused ([`KeepStop::SheetOpeningInBand`]), as the merge would lose what of it lies in the
-//!   band.
+//!   band. What the band takes is found as step 4 finds it, on a copy of the target
+//!   (`openings_taken`).
 //! - **The side a boss rises to (#3741).** The fork takes it from a point inside the boss's
 //!   first wall; here from the support face's outward normal at the rim (`rising`), the side
 //!   a concave rim's walls leave it on. The interior point sampler crosses a face's stored UV
@@ -112,7 +113,7 @@ use crate::math::{Point3, Vec3, BIG_DOUBLE, EFF_ZERO_SQRT};
 use crate::nurbs::b_spline_curve_n_lib::TrimMode;
 use crate::nurbs::knots::Side;
 use crate::primitive::primitive_creation::p1::PrimitiveCreation;
-use crate::query::api_queries::{edge_bounding_box, edge_closest_point, face_bounding_box};
+use crate::query::api_queries::{edge_bounding_box, face_bounding_box};
 use crate::query::face::p1::point_on_face;
 use crate::query::face::p2::{curve_on_classify_cached, CurveOnClassifyCache};
 use crate::surface::surface::p2::TsectCurveType;
@@ -415,9 +416,9 @@ struct Feature {
 }
 
 /// Not the fork's (#26006): the footprint of a boss on a curved face, whose walls are not
-/// continued down.
+/// continued down, or the rim of a sheet's opening (#37539).
 struct Footprint<'a> {
-    /// The body the boss stands on.
+    /// The body it is on.
     target: &'a Brep,
     /// The face the footprint is an inner loop of.
     support: FaceId,
@@ -482,89 +483,208 @@ fn points_along(k: &Kernel, rim_curves: &[Curve]) -> Result<Vec<Point3>> {
     Ok(points)
 }
 
-/// The point of `edges` nearest `p`; `None` for no edges.
-fn nearest_on(k: &Kernel, b: &Brep, edges: &[EdgeId], p: Point3) -> Result<Option<Point3>> {
-    let mut nearest: Option<(f64, Point3)> = None;
-    for &e in edges {
-        let at = edge_closest_point(k, b, e, p)?.closest;
-        if nearest.is_none_or(|(d, _)| at.distance < d) {
-            nearest = Some((at.distance, at.point));
+/// The faces of `b` round the blended edges (along `blended_curves`), up to the edges `stops`:
+/// what the blends take off.
+fn taken_faces(
+    k: &Kernel,
+    b: &Brep,
+    stops: &BTreeSet<EdgeId>,
+    blended_curves: &[Curve],
+    tol: f64,
+) -> Result<BTreeSet<FaceId>> {
+    let mut gone: BTreeSet<FaceId> = BTreeSet::new();
+    let mut front: Vec<FaceId> = Vec::new();
+    for e in crate::topology::brep::p1::edges(b, None)? {
+        if stops.contains(&e) || !edge_along(k, b, e, blended_curves, tol)? {
+            continue;
+        }
+        for f in edge::faces(b, e, None)? {
+            if gone.insert(f) {
+                front.push(f);
+            }
         }
     }
-    Ok(nearest.map(|(_, point)| point))
+    while let Some(f) = front.pop() {
+        for e in face::p4::edges(b, f, None, false, None)? {
+            if stops.contains(&e) {
+                continue;
+            }
+            for other in edge::faces(b, e, None)? {
+                if gone.insert(other) {
+                    front.push(other);
+                }
+            }
+        }
+    }
+    Ok(gone)
 }
 
-/// Not the fork's (#37539): whether the band on `support` (the strip between the blended edges
-/// and the rails) reaches `rim`, an inner loop of it that bounds no material. The boxes first: a
-/// rim clear of the box of the rounds and the blended edges is out of the band. Then a round's
-/// face touches the rim or its rail crosses it ([`Footprint::reached_by`]); or the rim, which
-/// then lies on one side of the rails, is on the blended edge's side of the nearest one.
-#[allow(clippy::too_many_arguments)] // the sheet, the target and the rim of one question
-fn band_reaches_opening(
-    k: &Kernel,
-    target: &Brep,
+/// Not the fork's (#37539): an inner loop of a support face that bounds no material: a hole of
+/// a sheet, or the foot of a tube standing round one.
+struct Opening {
+    /// The face it is an inner loop of.
+    support: FaceId,
+    /// Its edges.
+    rim: Vec<EdgeId>,
+    /// Copies of them.
+    rim_curves: Vec<Curve>,
+}
+
+/// Per opening, whether the blends take any of the face beside its rim, read on `trial`, a copy
+/// of the target this edits: the rounds' boundary imprinted on the faces it lies on, as a kept
+/// round's is, and the pieces round the blended edges found up to it. So each round is judged
+/// by its own rail, on a support of any shape. `None` where that does not tell: no piece of
+/// the support is taken, or every piece is (a rail that stops short of the face's boundary
+/// divides nothing).
+#[allow(clippy::too_many_arguments)] // the target, the sheet and the openings of one question
+fn openings_taken(
+    k: &mut Kernel,
+    trial: &mut Brep,
+    sheet: &Brep,
+    sheet_faces: &[FaceId],
+    blended_edges: &[EdgeId],
+    openings: &[Opening],
+    tol: f64,
+    on_tol: f64,
+) -> Result<Vec<Option<bool>>> {
+    trial.set_editing_enabled(true);
+    let mut blended_curves = Vec::new();
+    for &e in blended_edges {
+        blended_curves.push(edge_curve(k, trial, e)?);
+    }
+    let mut boundary: BTreeSet<EdgeId> = BTreeSet::new();
+    for &f in sheet_faces {
+        for e in face::p4::edges(sheet, f, None, false, None)? {
+            if eu1::edge_is_lamina(sheet, e)? {
+                boundary.insert(e);
+            }
+        }
+    }
+    let mut stops: BTreeSet<EdgeId> = BTreeSet::new();
+    let mut pieces: BTreeMap<FaceId, Vec<FaceId>> = BTreeMap::new();
+    for f in crate::topology::brep::p1::faces(trial, None)? {
+        let mut on = Vec::new();
+        for &e in &boundary {
+            if edge_on_surface(k, sheet, e, trial, f, on_tol)? {
+                on.push(edge_curve(k, sheet, e)?);
+            }
+        }
+        let mut of_face = vec![f];
+        if !on.is_empty() {
+            let (new_faces, on_edges) = merge_on_face(k, trial, f, tol, &on, None)?;
+            of_face.extend(new_faces);
+            stops.extend(on_edges);
+        }
+        pieces.insert(f, of_face);
+    }
+    let gone = taken_faces(k, trial, &stops, &blended_curves, tol)?;
+    let mut taken = Vec::new();
+    for opening in openings {
+        let (strip, left): (Vec<FaceId>, Vec<FaceId>) = pieces
+            .get(&opening.support)
+            .into_iter()
+            .flatten()
+            .copied()
+            .partition(|f| gone.contains(f));
+        if strip.is_empty() || left.is_empty() {
+            taken.push(None);
+            continue;
+        }
+        let mut reached = false;
+        for f in strip {
+            for e in face::p4::edges(trial, f, None, false, None)? {
+                reached = reached || edge_along(k, trial, e, &opening.rim_curves, on_tol)?;
+            }
+        }
+        taken.push(Some(reached));
+    }
+    Ok(taken)
+}
+
+/// Not the fork's (#37539): whether a band (the strip of a support between a blended edge and
+/// its round's rail) reaches one of `openings`: the blends take some of the face beside its rim
+/// ([`openings_taken`]), or a round touches it ([`Footprint::reached_by`]). Where the first does
+/// not tell, only an opening of a planar support clear of the box of the support's blended edges
+/// and rounds is out of the band (on a curved one the strip can bulge out of that box); any other
+/// counts as reached, so none is lost unsaid.
+#[allow(clippy::too_many_arguments)] // the target, the sheet and the openings of one question
+fn band_reaches_an_opening(
+    k: &mut Kernel,
+    target: &mut Brep,
     sheet: &mut Brep,
     sheet_faces: &[FaceId],
     reach: &BTreeMap<FaceId, Vec<FaceId>>,
     blended_edges: &[EdgeId],
-    support: FaceId,
-    rim: &[EdgeId],
+    openings: &[Opening],
     tol: f64,
+    on_tol: f64,
 ) -> Result<bool> {
-    let mut rim_box = Extent3d::default();
-    let mut rim_curves = Vec::new();
-    for &e in rim {
-        rim_box = rim_box.union(&edge_bounding_box(k, target, e, false)?);
-        rim_curves.push(edge_curve(k, target, e)?);
-    }
-    let mut band_box = Extent3d::default();
-    let mut blended = Vec::new();
-    for &e in blended_edges {
-        if edge::faces(target, e, None)?.contains(&support) {
-            band_box = band_box.union(&edge_bounding_box(k, target, e, false)?);
-            blended.push(e);
-        }
-    }
-    let mut rounds = Vec::new();
-    for &f in sheet_faces {
-        if reaches(reach, f, support) {
-            let face_box = face_bounding_box(k, sheet, f, false)?;
-            band_box = band_box.union(&face_box);
-            rounds.push((f, face_box));
-        }
-    }
-    if band_box.are_disjoint(&rim_box, tol) {
-        return Ok(false);
-    }
-    let rim_points = points_along(k, &rim_curves)?;
-    let footprint = Footprint {
-        target,
-        support,
-        rim_curves: &rim_curves,
-        rim_points: &rim_points,
+    let trial = target.with_rollback_untouched(
+        |trial| {
+            openings_taken(
+                k,
+                trial,
+                sheet,
+                sheet_faces,
+                blended_edges,
+                openings,
+                tol,
+                on_tol,
+            )
+        },
+        |_| false,
+    );
+    let taken = match trial {
+        Ok(taken) => taken,
+        Err(error) if error.is_unported_or_cancelled() => return Err(error),
+        // not told: the boxes below judge
+        Err(_) => Vec::new(),
     };
-    let mut rails = Vec::new();
-    for (f, face_box) in rounds {
-        if !face_box.are_disjoint(&rim_box, tol) && footprint.reached_by(k, sheet, f, tol)? {
+    for (i, opening) in openings.iter().enumerate() {
+        let told = taken.get(i).copied().flatten();
+        if told == Some(true) {
             return Ok(true);
         }
-        for e in face::p4::edges(sheet, f, None, false, None)? {
-            if edge_on_surface(k, sheet, e, target, support, tol)? {
-                rails.push(e);
+        let support = opening.support;
+        let mut rim_box = Extent3d::default();
+        for &e in &opening.rim {
+            rim_box = rim_box.union(&edge_bounding_box(k, target, e, false)?);
+        }
+        let rim_points = points_along(k, &opening.rim_curves)?;
+        let mut band_box = Extent3d::default();
+        for &f in sheet_faces {
+            if !reaches(reach, f, support) {
+                continue;
+            }
+            let face_box = face_bounding_box(k, sheet, f, false)?;
+            band_box = band_box.union(&face_box);
+            let footprint = Footprint {
+                target: &*target,
+                support,
+                rim_curves: &opening.rim_curves,
+                rim_points: &rim_points,
+            };
+            if !face_box.are_disjoint(&rim_box, on_tol)
+                && footprint.reached_by(k, sheet, f, on_tol)?
+            {
+                return Ok(true);
             }
         }
+        if told.is_some() {
+            continue;
+        }
+        for &e in blended_edges {
+            if edge::faces(target, e, None)?.contains(&support) {
+                band_box = band_box.union(&edge_bounding_box(k, target, e, false)?);
+            }
+        }
+        let surface = face::p2::surface(target, support)?
+            .ok_or_else(|| input_missing(OverflowInput::FaceSurface))?;
+        if plane_of(k, surface)?.is_none() || !band_box.are_disjoint(&rim_box, on_tol) {
+            return Ok(true);
+        }
     }
-    let Some(&p) = rim_points.first() else {
-        return Ok(false);
-    };
-    // with no rail or blended edge on the support to judge by, the overlapping boxes stand
-    let Some(on_rail) = nearest_on(k, sheet, &rails, p)? else {
-        return Ok(true);
-    };
-    let Some(on_edge) = nearest_on(k, target, &blended, on_rail)? else {
-        return Ok(true);
-    };
-    Ok((p - on_rail).dot(on_edge - on_rail) > 0.0)
+    Ok(false)
 }
 
 /// Not the fork's (#22144): per sheet face, the faces its round rolls on. A round is the
@@ -1008,6 +1128,7 @@ impl FilletSession<'_> {
 
         // 1: the features, each footprint an inner loop of a support face, and their walls
         let mut features: Vec<Feature> = Vec::new();
+        let mut openings: Vec<Opening> = Vec::new();
         for &support in supports {
             for l in face::p2::loops(self.objects.target, support, false, None)? {
                 if loopuse::is_outer_loop(self.objects.target, l)? {
@@ -1045,19 +1166,15 @@ impl FilletSession<'_> {
                     }
                 }
                 if opening {
-                    if band_reaches_opening(
-                        k,
-                        &*self.objects.target,
-                        sheet,
-                        &sheet_faces,
-                        reach,
-                        blended_edges,
-                        support,
-                        &rim,
-                        on_tol,
-                    )? {
-                        return Err(self.sheet_opening_in_band());
+                    let mut rim_curves = Vec::new();
+                    for &e in &rim {
+                        rim_curves.push(edge_curve(k, self.objects.target, e)?);
                     }
+                    openings.push(Opening {
+                        support,
+                        rim,
+                        rim_curves,
+                    });
                     continue;
                 }
                 // a footprint whose rim is all of one kind: a boss's, or a cut's
@@ -1151,6 +1268,21 @@ impl FilletSession<'_> {
                     upright_by_angle: most <= ang_tol,
                 });
             }
+        }
+        if !openings.is_empty()
+            && band_reaches_an_opening(
+                k,
+                self.objects.target,
+                sheet,
+                &sheet_faces,
+                reach,
+                blended_edges,
+                &openings,
+                tol,
+                on_tol,
+            )?
+        {
+            return Err(self.sheet_opening_in_band());
         }
         if features.is_empty() {
             return Ok(false);
@@ -1450,30 +1582,7 @@ impl FilletSession<'_> {
         for &e in blended_edges {
             blended_curves.push(edge_curve(k, self.objects.target, e)?);
         }
-        let mut gone: BTreeSet<FaceId> = BTreeSet::new();
-        let mut front: Vec<FaceId> = Vec::new();
-        for e in crate::topology::brep::p1::edges(self.objects.target, None)? {
-            if stops.contains(&e) || !edge_along(k, self.objects.target, e, &blended_curves, tol)? {
-                continue;
-            }
-            for f in edge::faces(self.objects.target, e, None)? {
-                if gone.insert(f) {
-                    front.push(f);
-                }
-            }
-        }
-        while let Some(f) = front.pop() {
-            for e in face::p4::edges(self.objects.target, f, None, false, None)? {
-                if stops.contains(&e) {
-                    continue;
-                }
-                for other in edge::faces(self.objects.target, e, None)? {
-                    if gone.insert(other) {
-                        front.push(other);
-                    }
-                }
-            }
-        }
+        let gone = taken_faces(k, self.objects.target, &stops, &blended_curves, tol)?;
         let target_faces = crate::topology::brep::p1::faces(self.objects.target, None)?.len();
         if gone.is_empty() || gone.len() >= target_faces {
             self.note_keep_refusal(FilletErrorType::BadMerge, NOT_CLOSED);

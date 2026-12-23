@@ -2051,6 +2051,56 @@ mod tests {
         one_surface(&s, "L", 5, 320.0 + 324.0 - pi + 2.0 * (18.0 * pi + 4.0), "L round a hole");
     }
 
+    /// Surface Chamfer beside a hole in a curved surface (#37539): a cylinder of radius 100 about Z
+    /// from -10 to 80 degrees, 10 high, and a wall running 50 in from its edge at -10 degrees. A
+    /// chamfer of 35 reaches a chord of 35 along the cylinder, 2 asin(35 / 200) = 20.2 degrees, so
+    /// to 10.2 degrees. A hole of radius 3 (1.7 degrees each way) at 0 degrees is in the middle of
+    /// what it takes, though outside the box round the seam and the bevel, and is refused; at 14
+    /// and at 60 degrees it is clear and stays: the area is that of the chamfer without a hole
+    /// less what the hole took off the cylinder.
+    #[test]
+    fn surface_chamfer_beside_a_hole_in_a_curved_surface() {
+        let at = |r: f64, deg: f64, z: f64| {
+            let a = deg.to_radians();
+            [r * a.det_cos(), r * a.det_sin(), z]
+        };
+        let flat = |p: [f64; 3]| [p[0], p[1]];
+        let model = |hole: Option<f64>| {
+            let mut s = Session::default();
+            polyline_wall(&mut s, "Wall", &[flat(at(50.0, -10.0, 0.0)), flat(at(100.0, -10.0, 0.0))], 0.0, 10.0);
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Arc"}));
+            let (start, end, through) = (flat(at(100.0, -10.0, 0.0)), flat(at(100.0, 80.0, 0.0)), flat(at(100.0, 35.0, 0.0)));
+            let arc = run(&mut s, "sketch.arc.three_point", json!({"start": start, "end": end, "through": through}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.extrude", json!({"sketch": "Arc", "curves": arc["created"]["curves"], "distance": 10, "body_name": "Round"}));
+            if let Some(deg) = hole {
+                // Drawn square to the radius at `deg`: x along the arc, y up.
+                let plane = json!({"origin": [0, 0, 0], "x_dir": at(1.0, deg + 90.0, 0.0), "y_dir": [0, 0, 1]});
+                run(&mut s, "sketch.create", json!({"plane": plane, "name": "Hole"}));
+                run(&mut s, "sketch.circle.center", json!({"center": [0, 5], "radius": 3}));
+                run(&mut s, "sketch.finish", json!({}));
+                run(&mut s, "surface.trim", json!({"body": "Round", "curves": {"sketch": "Hole"}, "keep": at(100.0, 75.0, 1.0)}));
+            }
+            s
+        };
+        let chamfer =
+            json!({"a": {"body": "Wall", "point": at(55.0, -10.0, 5.0)}, "b": {"body": "Round", "point": at(100.0, 75.0, 5.0)}, "distance": 35});
+        let mut plain = model(None);
+        let whole = area(&plain, "Round");
+        run(&mut plain, "surface.chamfer", chamfer.clone());
+        let chamfered = area(&plain, "Wall");
+        for deg in [14.0, 60.0] {
+            let mut s = model(Some(deg));
+            let lost = whole - area(&s, "Round");
+            // The flat disc's area, and a little more on the curve.
+            assert!(lost > 9.0 * std::f64::consts::PI && lost < 28.4, "{deg}: {lost}");
+            run(&mut s, "surface.chamfer", chamfer.clone());
+            one_surface(&s, "Wall", 3, chamfered - lost, &format!("hole at {deg} degrees"));
+        }
+        let e = model(Some(0.0)).execute("surface.chamfer", &chamfer).expect_err("a hole in the band").to_string();
+        assert!(e.contains("a hole in a surface reaches into the blend's band"), "{e}");
+    }
+
     /// The bodies beside `kept`, by name.
     fn made_beside(s: &Session, kept: &[&str]) -> Vec<String> {
         s.world_state().unwrap().bodies.iter().filter(|b| !kept.contains(&b.name.as_str())).map(|b| b.name.clone()).collect()

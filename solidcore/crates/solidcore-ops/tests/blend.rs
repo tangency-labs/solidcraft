@@ -21849,19 +21849,14 @@ fn a_one_shell_sheet_with_an_arc_rim_chamfers() {
     }
 }
 
-/// The sheet of a 20 x 10 flat (z = 10) and a 10 x 10 wall (x = 0) meeting along x = 0, with a
-/// hole of radius `r` through the flat at (`x`, 5); with `tube`, the hole's own wall (10 deep)
-/// stands on it too, so that its rim has a face on each side. Left of a drilled block.
-fn holed_l_sheet(x: f64, r: f64, tube: bool) -> Body {
+/// The faces through `points` of a `width` x 10 x 10 block drilled along z at (`x`, 5) with
+/// radius `r`, as a sheet.
+fn drilled_block_sheet(width: f64, x: f64, r: f64, points: &[[f64; 3]]) -> Body {
     use solidcore_ops::boolean::{boolean, BooleanOp};
     let drill = make_cylinder([x, 5.0, -1.0], r, 12.0).unwrap();
-    let block = make_box([0.0; 3], [20.0, 10.0, 10.0]).unwrap();
+    let block = make_box([0.0; 3], [width, 10.0, 10.0]).unwrap();
     let block = boolean(block, drill, BooleanOp::Subtract).unwrap().unwrap();
-    let mut points = vec![[19.0, 1.0, 10.0], [0.0, 5.0, 5.0]];
-    if tube {
-        points.push([x - r, 5.0, 5.0]);
-    }
-    let keep = solidcore_ops::pick::faces(&block, &points, 1e-6)
+    let keep = solidcore_ops::pick::faces(&block, points, 1e-6)
         .unwrap()
         .unwrap();
     let order = block.own_order();
@@ -21869,6 +21864,30 @@ fn holed_l_sheet(x: f64, r: f64, tube: bool) -> Body {
         .filter(|i| !keep.contains(i))
         .collect();
     solidcore_ops::trim::remove_faces(&block, &order, &away).unwrap()
+}
+
+/// The sheet of a 20 x 10 flat (z = 10) and a 10 x 10 wall (x = 0) meeting along x = 0, with a
+/// hole of radius `r` through the flat at (`x`, 5); with `tube`, the hole's own wall (10 deep)
+/// stands on it too, so that its rim has a face on each side.
+fn holed_l_sheet(x: f64, r: f64, tube: bool) -> Body {
+    let mut points = vec![[19.0, 1.0, 10.0], [0.0, 5.0, 5.0]];
+    if tube {
+        points.push([x - r, 5.0, 5.0]);
+    }
+    drilled_block_sheet(20.0, x, r, &points)
+}
+
+/// The sheet of a `width` x 10 flat (z = 10) with a hole at (`x`, 5) and a wall 10 deep on both
+/// sides, x = 0 and x = `width`, those two edges rounded together at `radii`.
+fn holed_channel_rounded(width: f64, x: f64, r: f64, radii: [f64; 2]) -> Result<Body, Error> {
+    let points = [[x, 0.1, 10.0], [0.0, 5.0, 5.0], [width, 5.0, 5.0]];
+    let b = drilled_block_sheet(width, x, r, &points);
+    let edges = [
+        edge_at(&b, [0.0, 5.0, 10.0]),
+        edge_at(&b, [width, 5.0, 10.0]),
+    ];
+    blend(&b, Blend::Round, &edges, &radii, &[], Corners::Filled)?;
+    Ok(b)
 }
 
 /// solidcraft#37539: a hole in a sheet's face beside the blended edge bounds no material, so its
@@ -21913,6 +21932,40 @@ fn a_sheet_with_a_hole_in_the_band_is_refused_naming_the_hole() {
                 "{kind:?}, hole at {x}: {error}"
             );
         }
+    }
+}
+
+/// solidcraft#37539: two rounds of different radii on one flat, each judged by its own edge and
+/// rail. On a flat 8 wide, radii 5 and 2 take x 0..5 and 6..8 (or, the other way round, 0..2 and
+/// 3..8): a hole of radius 1 at x = 3 (or 5) is wholly in the wider band, its nearest rail
+/// nearer the other edge than its own.
+#[test]
+fn a_hole_in_the_wider_of_two_bands_on_a_sheet_is_refused() {
+    for (x, radii) in [(3.0, [5.0, 2.0]), (5.0, [2.0, 5.0])] {
+        let error = holed_channel_rounded(8.0, x, 1.0, radii)
+            .expect_err("a hole in a band")
+            .to_string();
+        assert!(
+            error.contains("a hole in a surface reaches into the blend's band"),
+            "{radii:?}: {error}"
+        );
+    }
+}
+
+/// solidcraft#37539: on a flat 9 wide the same radii leave x 5..7 (or 2..4) between the rails,
+/// and a hole of radius 0.7 in the middle of it is in neither band. The flats keep 2 x 10 less
+/// the hole, 10 x (10 - 5) and 10 x (10 - 2): 150 - 0.49 pi; the quarter cylinders are
+/// pi / 2 x (5 + 2) x 10 = 35 pi.
+#[test]
+fn a_hole_between_two_bands_on_a_sheet_is_kept() {
+    for (x, radii) in [(6.0, [5.0, 2.0]), (3.0, [2.0, 5.0])] {
+        let b = holed_channel_rounded(9.0, x, 0.7, radii)
+            .unwrap_or_else(|error| panic!("{radii:?}: {error}"));
+        assert_eq!(tube_faces(&b), 5, "{radii:?}");
+        tube_level2_clean(&b);
+        let want = 150.0 - 0.49 * PI + 35.0 * PI;
+        let area = b.area(1e-8).unwrap();
+        assert!(rel(area, want) < 1e-6, "{radii:?}: {area} vs {want}");
     }
 }
 
