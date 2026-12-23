@@ -463,15 +463,7 @@ pub(crate) fn browser_rows(
     // Weld symbols are the root's: welds belong to the design.
     let welds = if component == 0 { crate::model_weld_symbols::worked(app) } else { std::sync::Arc::default() };
     // Bend notes are the root's too: they are saved with the design.
-    let bends: Vec<(ObjectId, String, bool)> = if component == 0 {
-        // A note already lost when its design opened has no text this session: named as lost.
-        crate::model_bend_notes::worked(app)
-            .iter()
-            .map(|b| (b.id, b.text.clone().unwrap_or_else(|| tr!("ui.bend_note_lost").to_string()), b.lost))
-            .collect()
-    } else {
-        Vec::new()
-    };
+    let bends = if component == 0 { crate::model_bend_notes::worked(app) } else { std::sync::Arc::default() };
     if (planes.is_empty() && notes.is_empty() && welds.is_empty() && bends.is_empty()) || app.tree.search.on() {
         return None;
     }
@@ -582,9 +574,15 @@ pub(crate) fn browser_rows(
 }
 
 /// The Bend Notes group after Weld Symbols (RFC 0025, §4.6): a row per bend note, its bend's text,
-/// marked when its bend is lost; the group's eye shows or hides them all, as the folder menu's Bend
-/// Notes item does.
-fn bend_rows(app: &mut SolveApp, rows: &mut crate::ui_kit::browser::Rows<'_>, bends: &[(ObjectId, String, bool)], depth: usize, folder_shown: bool) {
+/// marked when its bend is lost and faded when it is not drawn; the group's eye shows or hides
+/// them all, as the folder menu's Bend Notes item does.
+fn bend_rows(
+    app: &mut SolveApp,
+    rows: &mut crate::ui_kit::browser::Rows<'_>,
+    bends: &[crate::model_bend_notes::Shown],
+    depth: usize,
+    folder_shown: bool,
+) {
     use crate::browser::{Row, Spec, is_open, node_row, toggle};
     if bends.is_empty() {
         return;
@@ -613,13 +611,17 @@ fn bend_rows(app: &mut SolveApp, rows: &mut crate::ui_kit::browser::Rows<'_>, be
     if !open {
         return;
     }
-    for (id, label, lost) in bends {
-        let row_key = format!("bend_note:{id}");
-        let status = lost.then_some(crate::ui_kit::Status::Warning);
+    for note in bends {
+        let row_key = format!("bend_note:{}", note.id);
+        let status = note.lost.then_some(crate::ui_kit::Status::Warning);
+        // One not found since its design opened has no text this session.
+        let unread = if note.lost { tr!("ui.bend_note_lost") } else { tr!("ui.bend_note") };
+        let label = note.text.as_deref().unwrap_or(unread);
+        let dim = !shown || !folder_shown || note.faded();
         node_row(
             rows,
             Spec { key: &row_key, ..Default::default() },
-            Row { depth: depth + 1, icon: "drawing_note", label, name: true, status, dim: !shown || !folder_shown, ..Default::default() },
+            Row { depth: depth + 1, icon: "drawing_note", label, name: true, status, dim, ..Default::default() },
         );
     }
 }

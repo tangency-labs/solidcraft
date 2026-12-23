@@ -4615,6 +4615,44 @@ fn bend_notes_are_added_once_per_bend_and_read_their_text_from_the_bend() {
     assert_eq!(run(&mut included, "bend_note.list", json!({}))["notes"][0]["text"], "B1 UP 122° R1");
 }
 
+/// Flanges on stretches of one edge bent by one angle bend round one axis: each note reads its own
+/// bend and points to the middle of it, and the flat gets every text. On the 100 mm edge: two 90°
+/// bends with a 45° one between them (middles at x 20, 50 and 80), then two that meet, 20 and 30
+/// high (middles at x 20 and 70).
+#[test]
+fn notes_on_two_flanges_of_one_edge_each_read_their_own_bend() {
+    for (case, segments, middles) in [
+        ("apart", json!([{"from": 0, "to": 0.4}, {"from": 0.4, "to": 0.6, "angle": "45 deg"}, {"from": 0.6, "to": 1}]), &[20.0, 50.0, 80.0][..]),
+        ("meeting", json!([{"from": 0, "to": 0.4}, {"from": 0.4, "to": 1, "height": "30 mm"}]), &[20.0, 70.0][..]),
+    ] {
+        let mut s = Session::default();
+        let rule = json!({"name": "Shop", "thickness": "2 mm", "k_factor": 0.5, "bend_radius": "1 mm", "active": true});
+        run(&mut s, "sheet.manage_rules", rule);
+        base(&mut s, 100.0, 60.0);
+        run(&mut s, "sheet.flange", json!({"edges": [{"point": [50, 0, 2], "segments": segments}], "height": 20, "angle": "90 deg"}));
+        run(&mut s, "sheet.bend_notes.add", json!({}));
+        let list = run(&mut s, "bend_note.list", json!({}));
+        let bends = s.model.state().surface_sheets[0].folded_bends().expect("the sheet folds");
+        let notes = list["notes"].as_array().cloned().unwrap_or_default();
+        assert_eq!((bends.len(), notes.len()), (middles.len(), middles.len()), "{case}: {list}");
+        let (first, last) = (bends[0].axis, bends[bends.len() - 1].axis);
+        assert!((last.0 - first.0).cross(first.1).len() < 1e-6 && last.1.cross(first.1).len() < 1e-9, "{case}, one axis: {bends:?}");
+        let mut found = Vec::new();
+        for bend in &bends {
+            let text = bend.info.note(solidcraft_doc::sheet::AngleDisplay::Bend, 1.0, 3);
+            let note = notes.iter().find(|n| n["text"] == text.as_str()).unwrap_or_else(|| panic!("{case}: no note reads {text}: {list}"));
+            let x = note["anchor"][0].as_f64().unwrap_or(f64::NAN);
+            assert!((x - bend.at.x).abs() < 1e-6, "{case}, {text}: {note}, its bend at {:?}", bend.at);
+            found.push(x);
+        }
+        found.sort_by(f64::total_cmp);
+        assert!(found.iter().zip(middles).all(|(a, b)| (a - b).abs() < 1.5), "{case}: {found:?}");
+        let body = s.model.state().surface_sheets[0].body.clone();
+        let flat: Vec<usize> = s.doc.flat_bend_notes(&s.model, &body, "mm").into_iter().map(|(index, _)| index).collect();
+        assert_eq!(flat, (1..=middles.len()).collect::<Vec<_>>(), "{case}");
+    }
+}
+
 #[test]
 fn a_bend_note_lies_on_the_annotation_plane_that_sees_its_bend_end_on() {
     // `shop_bend`'s bend runs along x. The top plane's normal (z) is square to it, so a note

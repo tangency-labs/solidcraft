@@ -3,42 +3,49 @@
     "ui.annotations_bends": "Bend Notes",
     "ui.annotations_hide_bends": "Hide Bend Notes",
     "ui.annotations_show_bends": "Show Bend Notes",
+    "ui.bend_note": "Bend note",
     "ui.bend_note_lost": "Bend note (its bend was not found)"
   },
   "ar": {
     "ui.annotations_bends": "ملاحظات الثني",
     "ui.annotations_hide_bends": "إخفاء ملاحظات الثني",
     "ui.annotations_show_bends": "إظهار ملاحظات الثني",
+    "ui.bend_note": "ملاحظة ثني",
     "ui.bend_note_lost": "ملاحظة ثني (لم يُعثر على الثني)"
   },
   "de": {
     "ui.annotations_bends": "Biegehinweise",
     "ui.annotations_hide_bends": "Biegehinweise ausblenden",
     "ui.annotations_show_bends": "Biegehinweise einblenden",
+    "ui.bend_note": "Biegehinweis",
     "ui.bend_note_lost": "Biegehinweis (Biegung nicht gefunden)"
   },
   "he": {
     "ui.annotations_bends": "הערות כיפוף",
     "ui.annotations_hide_bends": "הסתרת הערות כיפוף",
     "ui.annotations_show_bends": "הצגת הערות כיפוף",
+    "ui.bend_note": "הערת כיפוף",
     "ui.bend_note_lost": "הערת כיפוף (הכיפוף לא נמצא)"
   },
   "ja": {
     "ui.annotations_bends": "曲げ注記",
     "ui.annotations_hide_bends": "曲げ注記を非表示",
     "ui.annotations_show_bends": "曲げ注記を表示",
+    "ui.bend_note": "曲げ注記",
     "ui.bend_note_lost": "曲げ注記（曲げが見つかりません）"
   },
   "vi": {
     "ui.annotations_bends": "Ghi chú uốn",
     "ui.annotations_hide_bends": "Ẩn ghi chú uốn",
     "ui.annotations_show_bends": "Hiện ghi chú uốn",
+    "ui.bend_note": "Ghi chú uốn",
     "ui.bend_note_lost": "Ghi chú uốn (không tìm thấy chỗ uốn)"
   },
   "zh": {
     "ui.annotations_bends": "折弯注释",
     "ui.annotations_hide_bends": "隐藏折弯注释",
     "ui.annotations_show_bends": "显示折弯注释",
+    "ui.bend_note": "折弯注释",
     "ui.bend_note_lost": "折弯注释（未找到折弯）"
   }
 }

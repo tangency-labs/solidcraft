@@ -8,6 +8,8 @@
 //! - A note whose bend is gone stays where it was last drawn in this design, marked lost (✕).
 //!   One already lost when its design opened has never been drawn, so it has no place to stay:
 //!   it is not drawn, and its browser row names it as a lost bend note.
+//! - A note whose bend's flange is suppressed is listed faded and not drawn, as a suppressed
+//!   weld's symbol is, and comes back with it.
 //! - The Annotations folder's Bend Notes kind (its menu, and the group's eye) shows or hides them
 //!   all; a note's own `hidden` hides it alone, and a note on an annotation plane (the one that
 //!   sees its bend end-on, `Document::bend_note_plane`) hides with that plane. They stay out of
@@ -15,11 +17,13 @@
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use cad_values::Vec3;
 use egui::{Align2, FontId, Stroke, vec2};
 use solidcraft_engine::doc::ids::ObjectId;
+use solidcraft_engine::doc::model_ref::Status;
+use solidcraft_engine::doc::{Document, ModelState};
 use solidcraft_theme::Tokens;
 
 use crate::SolveApp;
@@ -40,16 +44,27 @@ pub(crate) struct Shown {
     pub(crate) text: Option<String>,
     /// Its bend is no longer found: drawn where it last was, marked ✕.
     pub(crate) lost: bool,
+    /// Its bend is suppressed: listed, not drawn.
+    pub(crate) suppressed: bool,
     /// Where it points (design coordinates): the bend now, else where it last was.
     anchor: Option<Vec3>,
     /// The label's offset from the anchor (mm), when the user placed it.
     at: Option<Vec3>,
-    hidden: bool,
+    /// It is hidden itself, or with its annotation plane.
+    pub(crate) hidden: bool,
+}
+
+impl Shown {
+    /// It is not drawn whatever the group's eye says: its row reads faded.
+    pub(crate) fn faded(&self) -> bool {
+        self.hidden || self.suppressed
+    }
 }
 
 thread_local! {
-    /// The notes as last worked out, keyed by the design and the model they were worked out on.
-    static WORKED: RefCell<Option<(usize, usize, Arc<Vec<Shown>>)>> = const { RefCell::new(None) };
+    /// The notes as last worked out, keyed by the design and the model they were worked out on
+    /// (held weakly so that no other takes their place in memory).
+    static WORKED: RefCell<Option<(Weak<Document>, Weak<ModelState>, Arc<Vec<Shown>>)>> = const { RefCell::new(None) };
     /// Where each note's bend last was and what it said, by its design (session uid; note ids
     /// are per design) and note id, so a note whose bend goes stays there, lost.
     static LAST: RefCell<BTreeMap<(u64, ObjectId), (Vec3, String)>> = const { RefCell::new(BTreeMap::new()) };
@@ -61,20 +76,21 @@ thread_local! {
 pub(crate) fn worked(app: &SolveApp) -> Arc<Vec<Shown>> {
     let doc = &app.session.doc;
     let state = app.session.model.state();
-    let key = (Arc::as_ptr(doc) as usize, Arc::as_ptr(&state) as usize);
-    if let Some(hit) = WORKED.with(|c| c.borrow().as_ref().filter(|(d, s, _)| (*d, *s) == key).map(|(_, _, w)| w.clone())) {
+    let key = (Arc::downgrade(doc), Arc::downgrade(&state));
+    if let Some(hit) = WORKED.with(|c| c.borrow().as_ref().filter(|(d, s, _)| d.ptr_eq(&key.0) && s.ptr_eq(&key.1)).map(|(_, _, w)| w.clone())) {
         return hit;
     }
     let shown: Vec<Shown> = doc
         .bend_notes
         .iter()
         .map(|note| {
-            let now = doc.bend_note_shown(&app.session.model, note).ok();
-            let lost = now.is_none();
+            let now = doc.bend_note_shown(&app.session.model, note);
+            let lost = matches!(now, Err(Status::Lost(..)));
+            let suppressed = matches!(now, Err(Status::Suppressed));
             let key = (app.session.uid, note.id);
             let last = LAST.with(|last| {
                 let mut last = last.borrow_mut();
-                if let Some(b) = now {
+                if let Ok(b) = now {
                     last.insert(key, (b.anchor, b.text));
                 }
                 last.get(&key).cloned()
@@ -82,7 +98,7 @@ pub(crate) fn worked(app: &SolveApp) -> Arc<Vec<Shown>> {
             let (anchor, text) = last.map_or((None, None), |(a, t)| (Some(a), Some(t)));
             // A note on an annotation plane hides with its plane.
             let plane_hidden = note.plane.is_some_and(|p| doc.annotations.planes.iter().any(|a| a.id == p && a.hidden));
-            Shown { id: note.id, text, lost, anchor, at: note.at, hidden: note.hidden || plane_hidden }
+            Shown { id: note.id, text, lost, suppressed, anchor, at: note.at, hidden: note.hidden || plane_hidden }
         })
         .collect();
     let shown = Arc::new(shown);
@@ -112,7 +128,7 @@ pub(crate) fn draw(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
     }
     let t = Tokens::get();
     let font = FontId::proportional(t.font_body);
-    for note in worked(app).iter().filter(|n| !n.hidden) {
+    for note in worked(app).iter().filter(|n| !n.faded()) {
         let Some(anchor) = note.anchor else { continue };
         let Some(bend) = proj.to_screen(anchor) else { continue };
         let at = match note.at {

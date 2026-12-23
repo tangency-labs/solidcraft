@@ -1919,10 +1919,39 @@ fn sheet_with_a_bend_note(h: &mut Harness) -> u64 {
     h.app.run("sheet.bend_notes.add", json!({})).unwrap()["notes"][0].as_u64().unwrap()
 }
 
-/// Takes the bend away: the sheet's last feature, its edge flange, suppressed.
+/// Takes the bend away: the sheet's last feature, its edge flange, deleted.
 fn lose_the_bend(h: &mut Harness) {
     let flange = h.app.session.doc.features.last().map(|f| f.name.clone()).unwrap();
-    h.app.run("timeline.suppress", json!({"feature": flange, "suppressed": true})).unwrap();
+    h.app.run("timeline.delete", json!({"feature": flange})).unwrap();
+}
+
+/// A note whose flange is suppressed is not lost, as `bend_note.list` says: it is not drawn, its
+/// row fades without a warning, and both come back with the flange. A note hidden with its
+/// annotation plane fades its row too.
+#[test]
+fn a_suppressed_or_plane_hidden_bend_note_fades_its_row_and_is_not_lost() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.ui.show_browser = true;
+    let right = h.app.run("annotation.plane.add", json!({"on": {"view": "right"}})).unwrap()["plane"].as_u64().unwrap();
+    let id = sheet_with_a_bend_note(&mut h);
+    h.frames(3);
+    let note = |h: &Harness| crate::model_bend_notes::worked(&h.app)[0].clone();
+    let drawn = || crate::model_bend_notes::drawn_rect(id).is_some();
+    assert!(drawn() && !note(&h).faded());
+    let flange = h.app.session.doc.features.last().map(|f| f.name.clone()).unwrap();
+    for suppressed in [true, false] {
+        h.app.run("timeline.suppress", json!({"feature": flange, "suppressed": suppressed})).unwrap();
+        h.frames(3);
+        let status = h.app.run("bend_note.list", json!({})).unwrap()["notes"][0]["status"].clone();
+        assert_eq!(status, if suppressed { "suppressed" } else { "ok" });
+        assert!(!note(&h).lost && note(&h).faded() == suppressed, "{:?}", note(&h));
+        assert_eq!(drawn(), !suppressed);
+        assert!(crate::scenario::handle_at("row:B1 UP 90° R1").is_some(), "{:?}", crate::browser::drawn_rows());
+    }
+    h.app.run("annotation.plane.edit", json!({"plane": right, "set": {"hidden": true}})).unwrap();
+    h.frames(3);
+    assert!(note(&h).faded() && !note(&h).lost && !drawn(), "{:?}", note(&h));
 }
 
 /// A note whose bend goes stays where it was last drawn, with its text, marked lost, in its own

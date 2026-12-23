@@ -78,7 +78,7 @@ impl Document {
         let state = model.state();
         let sheet = noted_sheet(&state, note)?;
         let bends = self.placed_bends(&state, sheet).map_err(|e| Status::Failed(e.to_string()))?;
-        let (bend, radius) = self.noted_bend(model, note, &bends)?;
+        let (bend, radius) = self.noted_bend(model, &state, sheet, note, &bends)?;
         // The bend's middle, moved across the sheet onto the named face.
         let anchor = round_axis(bend.at, bend.axis, radius).unwrap_or(bend.at);
         Ok(ShownBendNote { text: self.bend_text(sheet, &bend.info, 1.0, 3), anchor, axis: bend.axis })
@@ -98,7 +98,7 @@ impl Document {
         let digits = if scale == crate::display_units::unit_scale("in").0 { 4 } else { 3 };
         let mut texts: Vec<(usize, String)> = notes
             .iter()
-            .filter_map(|note| self.noted_bend(model, note, &bends).ok())
+            .filter_map(|note| self.noted_bend(model, &state, sheet, note, &bends).ok())
             .map(|(bend, _)| (bend.info.index, self.bend_text(sheet, &bend.info, scale, digits)))
             .collect();
         texts.sort_by_key(|(index, _)| *index);
@@ -106,11 +106,24 @@ impl Document {
         texts
     }
 
-    /// The one of `bends` `note`'s face lies round, and the face's radius.
-    fn noted_bend<'a>(&self, model: &Model, note: &BendNote, bends: &'a [FoldedBend]) -> std::result::Result<(&'a FoldedBend, f64), Status> {
+    /// The one of `sheet`'s `bends` that `note`'s face lies round, and the face's radius. Flanges on
+    /// stretches of one edge bend round one axis: there it is the bend the sheet made the face for.
+    fn noted_bend<'a>(
+        &self,
+        model: &Model,
+        state: &ModelState,
+        sheet: &crate::SurfaceSheet,
+        note: &BendNote,
+        bends: &'a [FoldedBend],
+    ) -> std::result::Result<(&'a FoldedBend, f64), Status> {
         let cylinder = self.face_cylinder(model, &note.face)?;
         let tol = 1e-4 * cylinder.radius.max(1.0);
-        let bend = bends.iter().find(|b| same_axis(b.axis, (cylinder.origin, cylinder.axis), tol));
+        let round: Vec<&FoldedBend> = bends.iter().filter(|b| same_axis(b.axis, (cylinder.origin, cylinder.axis), tol)).collect();
+        let own = || {
+            let joint = sheet.bend_joint_for_face(&note.face.name, state.body(&sheet.body)?)?;
+            round.iter().find(|b| b.info.index.checked_sub(1).and_then(|i| sheet.bends.get(i)).is_some_and(|line| line.joint == joint)).copied()
+        };
+        let bend = if round.len() > 1 { own().or_else(|| round.first().copied()) } else { round.first().copied() };
         let bend = bend.ok_or_else(|| Status::lost(format!("face `{}` is no longer round a bend", note.face.name)))?;
         Ok((bend, cylinder.radius))
     }
