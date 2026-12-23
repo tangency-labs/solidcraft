@@ -157,6 +157,7 @@ fn move_objects(s: &mut Session, p: &Value) -> Result<Value> {
                 table.place = match table.place {
                     Place::At(at) => Place::At(shifted(at, by)),
                     Place::Anchor { corner, offset_mm } => Place::Anchor { corner, offset_mm: shifted(offset_mm, by) },
+                    Place::OnTitleBlock { point, corner, offset_mm } => Place::OnTitleBlock { point, corner, offset_mm: shifted(offset_mm, by) },
                 }
             })
         } else if original.sheet_images.by_id(id).is_some() {

@@ -85,6 +85,10 @@ fn is_unbound(of: &SheetComponent) -> bool {
     *of == SheetComponent::UNBOUND
 }
 
+fn bottom_right() -> Corner {
+    Corner::BottomRight
+}
+
 /// How a parts list shows a mass.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -119,6 +123,27 @@ pub enum Place {
     },
     /// Its outline's top left, in millimetres from the sheet's lower-left corner.
     At([f64; 2]),
+    /// Its `corner` on a corner `point` of the sheet's title block (#3874), moved by `offset_mm`.
+    /// Its bottom right on the block's top right stands it on the block, growing up as rows are
+    /// added; on the block's bottom left, beside it. On a sheet without a block, it is anchored to
+    /// that corner of the drawing space.
+    OnTitleBlock {
+        #[serde(default)]
+        point: BlockPoint,
+        #[serde(default = "bottom_right")]
+        corner: Corner,
+        #[serde(default)]
+        offset_mm: [f64; 2],
+    },
+}
+
+/// The corners of a title block a table can be placed on: those that face the drawing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BlockPoint {
+    #[default]
+    TopRight,
+    BottomLeft,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -279,8 +304,9 @@ impl Kind {
         }
     }
 
-    /// Where a new table of this kind goes: a parts list at the top right, a revision table at the
-    /// bottom left.
+    /// Where a new table of this kind goes without a title block: a parts list at the top right, a
+    /// revision table at the bottom left. A new parts list stands on its sheet's block when it has
+    /// one (`drawing.table.add`).
     pub fn default_place(&self) -> Place {
         let corner = match self {
             Kind::PartsList(_) => Corner::TopRight,
@@ -323,7 +349,7 @@ impl Drawing {
             require(t.table.filter.ballooned.is_none(), || "only a parts list has rows a balloon reads".to_string())?;
         }
         let [x, y] = match t.place {
-            Place::Anchor { offset_mm, .. } => offset_mm,
+            Place::Anchor { offset_mm, .. } | Place::OnTitleBlock { offset_mm, .. } => offset_mm,
             Place::At(at) => at,
         };
         require(is_paper_coordinate(x) && is_paper_coordinate(y), || format!("its place is at most {MAX_SIDE_MM} mm on paper"))

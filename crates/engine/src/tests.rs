@@ -16539,7 +16539,7 @@ pub(crate) fn w23_add_parts_list(s: &mut Session, sheet: Value) -> Value {
 /// Check the fixture's hand-counted fields and the actual words placed in their cells.
 /// The W23 parts list explicitly prints its part-number column.
 pub(crate) fn w23_assert_table_on_paper(s: &Session, table: u64, columns: &[&str], expected: &[Vec<String>]) {
-    use crate::drawing_table_paper::{drawing_space, place};
+    use crate::drawing_table_paper::{place, room};
     use solidcraft_geom::cell::HAlign;
     use solidcraft_geom::paper::Item;
     use solidcraft_sketch::PaperFonts;
@@ -16550,7 +16550,7 @@ pub(crate) fn w23_assert_table_on_paper(s: &Session, table: u64, columns: &[&str
     assert!(state.drawn && !state.failed && state.why.is_none(), "{state:?}");
     let record = d.tables.by_id(table).unwrap();
     let lettering = PaperFonts::new(&d.font, &d.language, true);
-    let placed = place(s, &d, record, drawing_space(&d.sheets[0]), &lettering).ok().unwrap();
+    let placed = place(s, &d, record, room(&d.sheets[0]), &lettering).ok().unwrap();
     let printed: Vec<_> = record.table.columns.iter().filter(|c| c.printed).collect();
     let default_columns: &[&str] = if columns.contains(&"part_number") {
         &["item", "quantity", "part_number", "name", "description", "material", "mass"]

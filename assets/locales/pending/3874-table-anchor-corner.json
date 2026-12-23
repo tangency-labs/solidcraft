@@ -1,0 +1,16 @@
+{
+  "en": {
+    "ui.drawing_panel.anchor_corner": "Anchor corner",
+    "ui.top_left": "Top left",
+    "ui.top_right": "Top right",
+    "ui.bottom_left": "Bottom left",
+    "ui.bottom_right": "Bottom right"
+  },
+  "de": {
+    "ui.drawing_panel.anchor_corner": "Ankerecke",
+    "ui.top_left": "Oben links",
+    "ui.top_right": "Oben rechts",
+    "ui.bottom_left": "Unten links",
+    "ui.bottom_right": "Unten rechts"
+  }
+}

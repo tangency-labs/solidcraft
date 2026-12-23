@@ -103,7 +103,9 @@ pub struct TableSet {
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     pub overrides: Option<Value>,
     /// `{anchor: {corner: top_left | top_right | bottom_left | bottom_right, offset_mm?: [x, y]}}`,
-    /// or `{at: [x, y]}`, its outline's top left from the sheet's lower-left corner.
+    /// `{on_title_block: {point?: top_right (default) | bottom_left, corner?: bottom_right (default) | ...,
+    /// offset_mm?}}`, its `corner` on that corner of the title block, or
+    /// `{at: [x, y]}`, its outline's top left from the sheet's lower-left corner.
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     pub place: Option<Value>,
 }
