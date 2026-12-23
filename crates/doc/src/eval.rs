@@ -13144,8 +13144,9 @@ impl Model {
                                 import_report: r.import_report.clone(),
                                 repair: r.repair.clone(),
                                 ms: r.ms,
-                                // Refused, it is run again certified, as this evaluation's own build.
-                                retry: self.preview == PreviewRigor::Off,
+                                // Refused, it is run again certified, as this evaluation's own
+                                // fast build is; one certified from the start is not.
+                                retry: self.preview == PreviewRigor::Off && feature_rigor(doc, f) == kernel::rigor::Rigor::Fast,
                                 first: None,
                             };
                             let name = f.name.clone();
