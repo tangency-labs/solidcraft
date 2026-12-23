@@ -1703,6 +1703,13 @@ fn sides_wholly_off(
     let mut wholly_off = candidates.each_ref().map(|found| !found.is_empty());
     let mut first_section: Option<TsectPnt> = None;
     let mut previous: Option<TsectPnt> = None;
+    // a side of a round that meets no other that may roll over a smooth edge: where the default
+    // domains (each half as far again past its own ends) hold no ball, they are made to reach
+    // the round's rails, as for a roll onto an edge. A ball more than one and a half times as
+    // large as a boss is high touches the boss's wall past that reach
+    let mut may_reach = alone
+        && k.fixes.fillet_trace_reaches_rails
+        && candidates.iter().flatten().any(|r| !r.onto_edge);
     let last = ts.len().saturating_sub(1);
     for (index, &t) in ts.iter().enumerate() {
         k.check_cancelled(OP)?;
@@ -1710,19 +1717,6 @@ fn sides_wholly_off(
             &mut *target
         } else {
             copy_of(&mut copy, target)?
-        };
-        // on the trace's domain, as in [`sections`]
-        let Some(section) = ball_section_at(
-            k,
-            on,
-            solver,
-            &curve,
-            t,
-            previous.as_ref(),
-            SeamDomain::Extended,
-        )?
-        else {
-            return Ok(None);
         };
         let mut past = read_past(solver, inputs, onto)?;
         // a side of a round that meets no other (`alone`) that may roll over a smooth edge,
@@ -1739,9 +1733,28 @@ fn sides_wholly_off(
                 }
             }
         }
-        if !is_ball_at(k, on, solver, &inputs.offsets, past, &curve, t, &section)? {
-            return Ok(None);
-        }
+        // on the trace's domain, as in [`sections`]
+        let section = loop {
+            let found = ball_section_at(
+                k,
+                on,
+                solver,
+                &curve,
+                t,
+                previous.as_ref(),
+                SeamDomain::Extended,
+            )?;
+            if let Some(found) = found {
+                if is_ball_at(k, on, solver, &inputs.offsets, past, &curve, t, &found)? {
+                    break found;
+                }
+            }
+            if !may_reach {
+                return Ok(None);
+            }
+            may_reach = false;
+            super::trace_reach::extend_trace_to_its_rails(k, on, solver)?;
+        };
         for (rail, (off_face, &face)) in wholly_off.iter_mut().zip(&inputs.faces).enumerate() {
             if *off_face {
                 let on: &mut Brep = if onto.get(rail) == Some(&true) {
