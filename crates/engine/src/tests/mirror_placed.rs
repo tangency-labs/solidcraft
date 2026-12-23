@@ -826,3 +826,29 @@ fn a_thicken_of_a_mirrored_sheet_follows_a_joint_drive() {
         assert_model_as_evaluated_afresh(&s);
     }
 }
+
+/// A saved model that leaves out the Move of a mirrored copy: the Move is evaluated again, and the
+/// features after it that have nothing to do with the copy must not take the copy from before it.
+/// Before, they showed it where it was before the Move, and the model counted as current (#37136).
+#[test]
+fn a_thinned_model_without_the_move_of_a_mirrored_copy_keeps_the_copy_moved() {
+    let mut s = Session::default();
+    moved_arm(&mut s);
+    run(
+        &mut s,
+        "joint.as_built",
+        json!({"type": "revolute", "name": "Pan", "a": 0, "b": "Arm", "at": {"occurrence": 0, "point": [0, 0, 0], "z": [0, 0, 1]}}),
+    );
+    let copy = created(&run(&mut s, "solid.mirror", json!({"name": "Mirror1", "bodies": ["ArmBody"], "plane": "YZ"})));
+    run(&mut s, "solid.move", json!({"name": "Lift", "bodies": [copy.clone()], "translate": [0, 0, 5]}));
+    run(&mut s, "solid.box", json!({"name": "Gap", "corner": [0, -200, 0], "length": 5, "width": 5, "height": 5, "body_name": "Gap"}));
+    run(&mut s, "solid.box", json!({"name": "Later", "corner": [0, -100, 0], "length": 10, "width": 10, "height": 10, "body_name": "Later"}));
+    let mut saved = s.model.saved(&s.doc).unwrap();
+    let lift = s.doc.feature_index(s.doc.find_feature("Lift").unwrap().id).unwrap();
+    assert!(saved.records["features"][lift].as_object_mut().unwrap().remove("state").is_some());
+    run(&mut s, "joint.drive", json!({"joint": "Pan", "value": 40, "quiet": true}));
+    s.model = solidcraft_doc::Model::adopt(&s.doc, &saved).unwrap();
+    let (lo, hi) = mirrored_yz(&s, "ArmBody");
+    let up = Vec3::new(0., 0., 5.);
+    assert_box(world_box(&s, &copy), (lo + up, hi + up));
+}
