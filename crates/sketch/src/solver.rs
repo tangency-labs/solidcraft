@@ -1411,6 +1411,8 @@ pub(crate) struct TouchIndex {
     /// Non-driven `Midpoint` points with `p < sk.points.len()`, grouped by line index in exact
     /// constraint order.
     midpoints_by_line: std::collections::HashMap<usize, Vec<usize>>,
+    /// Where a `Coincident` root is held: the position of a fixed point of its class.
+    held: std::collections::HashMap<usize, Vec2>,
 }
 
 impl TouchIndex {
@@ -1441,7 +1443,13 @@ impl TouchIndex {
                 on_curve_by_curve.entry(c).or_default().push(p);
             }
         }
-        Self { roots: parent, on_curve_by_curve, midpoints_by_line }
+        let mut held = std::collections::HashMap::new();
+        for ((point, root), fixed) in sk.points.iter().zip(&parent).zip(sk.fixed_points()) {
+            if fixed {
+                held.entry(*root).or_insert(point.pos);
+            }
+        }
+        Self { roots: parent, on_curve_by_curve, midpoints_by_line, held }
     }
 
     fn root(&self, p: usize) -> usize {
@@ -1455,10 +1463,16 @@ impl TouchIndex {
     fn midpoints(&self, c: usize) -> &[usize] {
         self.midpoints_by_line.get(&c).map_or(&[], Vec::as_slice)
     }
+
+    /// Where point `p` is held: fixed, or tied by `Coincident` to a fixed point.
+    fn held_at(&self, p: usize) -> Option<Vec2> {
+        self.held.get(&self.root(p)).copied()
+    }
 }
 
-/// A point where a tangency must happen: an end point shared by the two curves, or a line end
-/// point constrained onto the round curve (`on_curve` from [`points_on_curves`]).
+/// A point where a tangency must happen: an end point shared by the two curves, a line end
+/// point constrained onto the round curve (`on_curve` from [`points_on_curves`]), one reached
+/// through `Coincident` constraints, or a point of one curve held on the other, fixed, curve.
 pub(crate) fn touch_point(sk: &Sketch, k: &ConstraintKind, on_curve: &[(usize, usize)], index: &mut Option<TouchIndex>) -> Option<usize> {
     let ConstraintKind::Tangent { a, b } = *k else { return None };
     let ends = |c: usize| sk.curves.get(c).and_then(|c| c.kind.ends()).map(|(p, q)| [p, q]);
@@ -1474,6 +1488,47 @@ pub(crate) fn touch_point(sk: &Sketch, k: &ConstraintKind, on_curve: &[(usize, u
     }
     let index = index.get_or_insert_with(|| TouchIndex::build(sk, on_curve));
     contact_through_coincident(sk, a, b, ea, eb, index)
+        .or_else(|| contact_on_fixed_curve(sk, a, ea, b, index))
+        .or_else(|| contact_on_fixed_curve(sk, b, eb, a, index))
+}
+
+/// A point of curve `a` (an end in `ends`, a point-on-curve or a line's middle) that is held
+/// where it lies on the fixed curve `b`. The two curves then meet there, so a tangency can only
+/// touch there. Without this the distance form is left, and the touch point is its double root
+/// (see [`contact_through_coincident`]). Lines, circles and arcs only.
+fn contact_on_fixed_curve(sk: &Sketch, a: usize, ends: &[usize], b: usize, index: &TouchIndex) -> Option<usize> {
+    let plain = |c: usize| {
+        matches!(sk.curves.get(c).map(|c| &c.kind), Some(CurveKind::Line { .. } | CurveKind::Circle { .. } | CurveKind::Arc { .. }))
+    };
+    if !plain(a) || !plain(b) {
+        return None;
+    }
+    let held = |p: usize| index.held_at(p);
+    // What is left of rounding between a held point and a fixed curve it was placed on: a data
+    // test on constants, not a search for a point that is merely near.
+    let on = |gap: f64, at: Vec2| gap.abs() <= 1e-12 * (1.0 + at.x.abs().max(at.y.abs()));
+    let curve = sk.curves.get(b)?;
+    let lies: Box<dyn Fn(Vec2) -> bool> = match curve.kind {
+        CurveKind::Line { a: p, b: q } => {
+            let (p, q) = (held(p)?, held(q)?);
+            if p.dist(q) <= TOL {
+                return None;
+            }
+            Box::new(move |at| on(line_dist(at, p, q), at))
+        }
+        CurveKind::Circle { c, r } if curve.fixed || curve.link.is_some() => {
+            let c = held(c)?;
+            Box::new(move |at| on(at.dist(c) - r, at))
+        }
+        CurveKind::Arc { c, a: p, b: q } => {
+            let (c, p, _) = (held(c)?, held(p)?, held(q)?);
+            let r = c.dist(p);
+            Box::new(move |at| on(at.dist(c) - r, at))
+        }
+        _ => return None,
+    };
+    let n = sk.points.len();
+    ends.iter().chain(index.on_curve(a)).chain(index.midpoints(a)).copied().find(|&p| p < n && held(p).is_some_and(&lies))
 }
 
 /// Whether curve `c` is a straight line.
