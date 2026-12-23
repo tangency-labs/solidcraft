@@ -3234,6 +3234,10 @@ impl SurfaceIntersector<'_> {
     /// them runs, not as the surface does past the second, and corners too near for a span are
     /// joined afterwards ([`Self::collapse_pole_spans`]). So are two such lines of the other
     /// surface right after `prev_tsp`, and a line near enough for that joining.
+    ///
+    /// Where `prev_tsp` is on no line of either surface, every line within the tolerance of it is
+    /// passed over: it is where a trace starts, a touch just beside a line, and a corner there
+    /// would leave the same span too short for an edge.
     fn cross_knot_line(
         &mut self,
         k: &Kernel,
@@ -3254,6 +3258,7 @@ impl SurfaceIntersector<'_> {
         let prev_on_line = [0, 1].map(|i: usize| {
             matches!((lines.get(i), prev_uvs.get(i)), (Some(l), Some(&uv)) if l.within_zero(uv) != [None; 2])
         });
+        let prev_on_none = prev_on_line == [false; 2];
         // corners this near are joined after the trace
         let joined_gap = ZONE_TOL_3D / 10.0;
         let mut target_uvs = next_uvs;
@@ -3292,9 +3297,10 @@ impl SurfaceIntersector<'_> {
                         SrfIndex::Second => (on_uvs[1], prev_on_line[0] && !prev_on_line[1]),
                     };
                     let gap = on_pos.distance(prev_tsp.crv_pos());
+                    let near = gap <= self.this_approx_tol_3d;
                     let mut passed_over =
-                        same_corner && gap > joined_gap && gap <= self.this_approx_tol_3d;
-                    if passed_over {
+                        near && (prev_on_none || (same_corner && gap > joined_gap));
+                    if passed_over && !prev_on_none {
                         for &(other_frac, other_srf, other) in &candidates {
                             if other_srf != srf || other == line {
                                 continue;

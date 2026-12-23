@@ -123,3 +123,12 @@ fn a_tall_narrowing_loft_is_shelled() {
 fn a_far_leaning_low_loft_is_shelled_with_a_thin_wall() {
     builds(5.0, 10.0, 3.0, 5.0, 0.1);
 }
+
+/// The trace starts at a touch just beside a knot line, on no line of either surface: a stop on
+/// that line right after it leaves a span too short for an edge.
+#[test]
+fn a_tall_leaning_loft_is_shelled_with_walls_of_many_thicknesses() {
+    for t in [3.245, 3.525, 3.605, 4.005] {
+        builds(34.25, 12.04, 54.94, 14.47, t);
+    }
+}
