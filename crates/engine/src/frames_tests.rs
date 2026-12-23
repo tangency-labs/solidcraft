@@ -742,8 +742,14 @@ fn a_revolve_about_a_world_axis_by_name_turns_about_it_in_a_placed_component() {
 fn a_revolve_saved_about_a_named_axis_keeps_it_when_its_component_moves() {
     for command in ["solid.revolve", "surface.revolve"] {
         let mut s = part_with_a_ring_profile(None);
-        let params = |axis: Value, angle: &str| json!({"sketch": "Ring", "profiles": [0], "axis": axis, "angle": angle, "name": "Turn", "body_name": "Turned"});
-        run(&mut s, command, params(json!("Z"), "360 deg"));
+        let params = |axis: Value| {
+            let mut p = json!({"sketch": "Ring", "profiles": [0], "axis": axis, "angle": "360 deg", "name": "Turn", "body_name": "Turned"});
+            if command == "solid.revolve" {
+                p["operation"] = json!("new");
+            }
+            p
+        };
+        run(&mut s, command, params(json!("Z")));
         let saved = |s: &mut Session| run(s, "timeline.inspect", json!({"feature": "Turn"}))["definition"]["axis"].clone();
         let named = json!({"type": "world", "axis": "Z"});
         assert_eq!(saved(&mut s), named, "{command}: a component in place saves the axis by name");
@@ -755,15 +761,30 @@ fn a_revolve_saved_about_a_named_axis_keeps_it_when_its_component_moves() {
         assert!(moved(&s), "{command}: the revolve moves with its component");
         // The saved form, and the line it is in the world, as Edit Feature gives it.
         for axis in [named.clone(), json!({"origin": [20, 0, 0], "dir": [0, 0, 1]})] {
-            run(&mut s, "timeline.redefine", json!({"feature": "Turn", "command": command, "params": params(axis.clone(), "360 deg")}));
+            run(&mut s, "timeline.redefine", json!({"feature": "Turn", "command": command, "params": params(axis.clone())}));
             assert_eq!(saved(&mut s), named, "{command}: {axis}");
             assert!(moved(&s), "{command}: {axis} moved the revolve");
         }
         // By name: the world's Z, 20 mm from the component's. The profile now stands at x 22 to 25.
-        run(&mut s, "timeline.redefine", json!({"feature": "Turn", "command": command, "params": params(json!("Z"), "360 deg")}));
+        run(&mut s, "timeline.redefine", json!({"feature": "Turn", "command": command, "params": params(json!("Z"))}));
         let (lo, hi) = world_bbox(&s, "Turned");
         assert!(lo.dist(Vec3::new(-25.0, -25.0, 10.0)) < 0.2 && hi.dist(Vec3::new(25.0, 25.0, 16.0)) < 0.2, "{command} by name: {lo:?} {hi:?}");
     }
+}
+
+/// A revolve in the root about Z, of a sketch in a part moved since and not captured: Edit Feature
+/// gives its axis back by name, and changing only the angle leaves the axis as saved (#37646).
+#[test]
+fn a_root_revolve_about_a_named_axis_keeps_it_while_its_sketchs_part_is_moved() {
+    let mut s = part_with_a_ring_profile(None);
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let params = |angle: &str| json!({"sketch": "Ring", "profiles": [0], "axis": "Z", "angle": angle, "operation": "new", "name": "Turn", "body_name": "Turned"});
+    run(&mut s, "solid.revolve", params("90 deg"));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [20, 0, 0], "capture": false}));
+    assert!(!s.pending_moves.is_empty(), "the move is not captured");
+    run(&mut s, "timeline.redefine", json!({"feature": "Turn", "command": "solid.revolve", "params": params("180 deg")}));
+    let definition = run(&mut s, "timeline.inspect", json!({"feature": "Turn"}))["definition"].clone();
+    assert_eq!(definition["axis"], json!({"type": "world", "axis": "Z"}));
 }
 
 /// A surface revolve about a picked edge of a moved component turns about that edge where it is
