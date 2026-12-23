@@ -147,3 +147,66 @@ fn offsets_0_69_0_lost_a_pin_and_a_hole_to_say_so_when_opened() {
         assert!((got - with(feature, 1.0)).abs() < 1e-4, "{name} rebuilt: {got}");
     }
 }
+
+/// #37977: a tube in front of a wall, inside the width of the 6 mm fillet at the wall's foot, is
+/// kept: its outside trims the fillet and its bore stays open. 0.70.0 refused it.
+///
+/// The floor and the wall are 45 x 40 x 5 + 5 x 40 x 20 = 13000, the fillet adds
+/// (1 - pi/4) 36 x 40 = 309.027, the bore takes 0.64 pi x 5 = 10.053 of the floor, and the tube
+/// 12 tall adds (2.25 - 0.64) pi x 12 = 60.696, less what of the fillet stands over its whole foot,
+/// 6.208 ([`under_foot`]): 13353.461.
+#[test]
+fn a_fillet_at_a_walls_foot_keeps_a_tube_within_its_width() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [-5, -20, -5], "length": 45, "width": 40, "height": 5, "body_name": "A"}));
+    run(&mut s, "solid.box", json!({"corner": [-5, -20, 0], "length": 5, "width": 40, "height": 20, "operation": "join", "targets": ["A"]}));
+    run(&mut s, "solid.cylinder", json!({"base": [3, 0, 0], "axis": "Z", "radius": 1.5, "height": 12, "operation": "join", "targets": ["A"]}));
+    run(&mut s, "solid.cylinder", json!({"base": [3, 0, -8], "axis": "Z", "radius": 0.8, "height": 21, "operation": "cut", "targets": ["A"]}));
+    run(&mut s, "solid.fillet", json!({"edges": [[0, 15, 0]], "radius": 6}));
+    let want = 13_000.0 + (1.0 - PI / 4.0) * 1_440.0 - 0.64 * PI * 5.0 + 1.61 * PI * 12.0 - under_foot(1.5);
+    assert!((want - 13_353.461).abs() < 1e-3, "{want}");
+    let got = volume(&mut s);
+    assert!((got - want).abs() < 1e-4, "{got} against {want}");
+}
+
+/// What of a 6 mm fillet at a wall's foot stands over a circle of radius `r` whose middle is 3 from
+/// the wall: `6 - sqrt(36 - (6 - x)^2)` high at `x` from it, over the circle's chord there, summed
+/// over its half angle.
+fn under_foot(r: f64) -> f64 {
+    let n = 20_000;
+    let step = PI / f64::from(n);
+    (0..n)
+        .map(|i| {
+            let a = (f64::from(i) + 0.5) * step;
+            let in_from_rail = 3.0 + r * a.det_cos();
+            let height = 6.0 - (36.0 - in_from_rail * in_from_rail).sqrt();
+            2.0 * r * r * a.det_sin() * a.det_sin() * height * step
+        })
+        .sum()
+}
+
+/// `fillet-over-a-low-tube-0.69.0.sc`, saved by SolidCraft 0.69.0 (`solidcraft-cli run --save`): the
+/// part of the test above with its tube only 0.15 tall, lower than the fillet all over it (0.19 at
+/// its far side). 0.69.0 left a pit in the fillet over the whole tube, down to the tube's top, with
+/// no message: 13293.525, which is 13309.027 less the bore in the floor and the tube
+/// (0.64 pi x 5.15 = 10.355 and what of the fillet stands over the foot's 2.25 pi circle past 0.15,
+/// 5.147). The tube is inside the fillet, and only its bore goes on up through it:
+/// 13309.027 - 10.053 - 1.658 = 13297.316. Opened, the part is shown as saved; the rebuild says that
+/// it came out differently, and Undo shows it.
+#[test]
+fn a_fillet_0_69_0_left_open_over_a_low_tube_closes_when_opened() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/fillet-over-a-low-tube-0.69.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let filled = 13_000.0 + (1.0 - PI / 4.0) * 1_440.0;
+    // a pit down to the tube's top, and its bore: never the part's volume
+    let saved = filled - (under_foot(1.5) - 0.15 * 2.25 * PI) - 0.64 * PI * 5.15;
+    assert!((volume(&mut s) - saved).abs() < 1e-4, "shown as saved: {} against {saved}", volume(&mut s));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("A came out differently"), "{said}");
+    assert!((volume(&mut s) - saved).abs() < 1e-4, "kept as saved: {}", volume(&mut s));
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    let want = filled - 0.64 * PI * 5.0 - under_foot(0.8);
+    assert!((volume(&mut s) - want).abs() < 1e-4, "rebuilt: {} against {want}", volume(&mut s));
+}
