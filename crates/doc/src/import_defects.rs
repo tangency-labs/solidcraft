@@ -61,6 +61,15 @@ pub fn body_kind(kind: IssueKind) -> bool {
     !lost_kind(kind) && !matches!(kind, IssueKind::File | IssueKind::UnitAssumed | IssueKind::PositionUnitAssumed)
 }
 
+/// What the note of a body that stayed as it was says: its file, read again, gave nothing usable.
+pub(crate) const KEPT_SHAPE: &str = "keeps the shape it had";
+
+/// Whether a note leaves something to look at: every kind but [`IssueKind::Repaired`], and of
+/// those a body that keeps an older shape than its file gives.
+pub fn needs_attention(issue: &ImportIssue) -> bool {
+    issue.kind != IssueKind::Repaired || issue.detail.contains(KEPT_SHAPE)
+}
+
 /// A note about a part that is not in the design.
 pub fn lost_kind(kind: IssueKind) -> bool {
     matches!(kind, IssueKind::NotImported | IssueKind::Refused)

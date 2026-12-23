@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use solidcraft_engine::doc::import_defects;
-use solidcraft_engine::doc::kernel::{ImportIssue, IssueKind};
+use solidcraft_engine::doc::kernel::ImportIssue;
 use solidcraft_engine::doc::{Document, Model, ModelBody};
 
 use crate::ui_kit::StatusTip;
@@ -17,7 +17,7 @@ pub(crate) fn body_tip(model: &Model, body: &ModelBody) -> Option<StatusTip> {
     if issues.is_empty() {
         return None;
     }
-    if issues.iter().any(|i| i.kind != IssueKind::Repaired) || crate::refused_part::needs_repair(model, body) {
+    if issues.iter().any(|i| import_defects::needs_attention(i)) || crate::refused_part::needs_repair(model, body) {
         return Some(tip(&body.name, tr!("browser.defect_body").to_string(), &issues));
     }
     let noted = tip(&body.name, String::new(), &issues);
@@ -52,6 +52,7 @@ fn tip(head: &str, warning: String, issues: &[&ImportIssue]) -> StatusTip {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use solidcraft_engine::doc::kernel::IssueKind;
 
     /// #37669: a part whose flaws the import repaired had the mark and the sentence of one that
     /// still needs repair.
@@ -81,7 +82,7 @@ mod tests {
         let tip = |name: &str| body_tip(&h.app.session.model, st.body(name).expect(name)).expect("the import noted something");
         let (repaired, flawed) = (tip("cylinder_spline_rims"), tip("Bloco"));
         assert_eq!(repaired.warning, None);
-        assert!(repaired.tail.starts_with("The import noted something about this part, but it can be modeled on as usual."), "{}", repaired.tail);
+        assert!(repaired.tail.starts_with("The import repaired small flaws in this part."), "{}", repaired.tail);
         assert!(repaired.tail.contains("1 seam edges added"), "{}", repaired.tail);
         assert_eq!(flawed.warning.as_deref(), Some("The import found problems with this part's geometry."));
 

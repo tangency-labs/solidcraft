@@ -1,17 +1,14 @@
 {
   "en": {
-    "browser.defect_repaired": "The import noted something about this part, but it can be modeled on as usual."
+    "browser.defect_repaired": "The import repaired small flaws in this part."
   },
   "de": {
-    "browser.defect_repaired": "Der Import hat zu diesem Teil etwas vermerkt, es kann aber wie gewohnt weiterbearbeitet werden."
-  },
-  "en-GB": {
-    "browser.defect_repaired": "The import noted something about this part, but it can be modelled on as usual."
+    "browser.defect_repaired": "Der Import hat kleine Fehler in diesem Teil repariert."
   },
   "es": {
-    "browser.defect_repaired": "La importación anotó algo sobre esta pieza, pero se puede seguir modelando sobre ella como siempre."
+    "browser.defect_repaired": "La importación reparó pequeños defectos en esta pieza."
   },
   "fr": {
-    "browser.defect_repaired": "L'import a noté quelque chose sur cette pièce, mais on peut continuer à modéliser dessus normalement."
+    "browser.defect_repaired": "L’importation a réparé de petits défauts dans cette pièce."
   }
 }
