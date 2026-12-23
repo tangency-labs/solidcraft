@@ -643,6 +643,75 @@ fn two_bodies_measure_the_distance_between_the_bodies() {
     assert!(r.get("closest_exact").is_none(), "{r}");
 }
 
+/// A point and a whole body measure to the body's exact faces, not to its display mesh (#34560).
+/// The point (20, 10, 20) is 30 from the centre of a ball of radius 10, so 20 from the ball at a
+/// third of the way out; the mesh puts it at 20.0139. It is (30, 40) across from the axis of a post
+/// of radius 10, so 50 - 10 = 40 from its side. A corner inside the ball, 5 from its centre, is 5
+/// from its surface. Each reads the same from either end, for a construction point and a vertex.
+#[test]
+fn a_point_measures_to_the_exact_faces_of_a_whole_body() {
+    let mut s = Session::default();
+    run(&mut s, "solid.sphere", json!({"radius": 10, "center": [0, 0, 0], "operation": "new", "body_name": "Ball"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 40, "base": [50, 50, 0], "operation": "new", "body_name": "Post"}));
+    run(&mut s, "solid.box", json!({"corner": [20, 10, 20], "length": 1, "width": 1, "height": 1, "operation": "new", "body_name": "Block"}));
+    run(&mut s, "solid.box", json!({"corner": [0, 3, 4], "length": 1, "width": 1, "height": 1, "operation": "new", "body_name": "Inner"}));
+    run(&mut s, "construct.plane.offset", json!({"base": "YZ", "offset": 20, "name": "PX"}));
+    run(&mut s, "construct.plane.offset", json!({"base": "XZ", "offset": 10, "name": "PY"}));
+    run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 20, "name": "PZ"}));
+    run(&mut s, "construct.point.three_planes", json!({"a": "PX", "b": "PY", "c": "PZ", "name": "Q"}));
+    let body = |name: &str| json!({"type": "body", "name": name});
+    let construction = json!({"type": "construction_point", "name": "Q"});
+    let vertex = json!({"type": "vertex", "body": "Block", "point": [20, 10, 20]});
+    let inner = json!({"type": "vertex", "body": "Inner", "point": [0, 3, 4]});
+    let ball_face = json!({"type": "face", "body": "Ball", "point": [0, 0, 10]});
+    let q = Vec3::new(20.0, 10.0, 20.0);
+    let on_post = Vec3::new(44.0, 42.0, 20.0);
+    for (point, at, other, want, nearest) in [
+        (&construction, q, body("Ball"), 20.0, q * (1.0 / 3.0)),
+        (&vertex, q, body("Ball"), 20.0, q * (1.0 / 3.0)),
+        (&construction, q, body("Post"), 40.0, on_post),
+        (&vertex, q, body("Post"), 40.0, on_post),
+        (&inner, Vec3::new(0.0, 3.0, 4.0), body("Ball"), 5.0, Vec3::new(0.0, 6.0, 8.0)),
+        // A construction point reads one face exactly too, as a vertex does.
+        (&construction, q, ball_face, 20.0, q * (1.0 / 3.0)),
+    ] {
+        for (items, from, to) in [(vec![point.clone(), other.clone()], at, nearest), (vec![other.clone(), point.clone()], nearest, at)] {
+            let r = measure(&mut s, items);
+            assert!(close(&r["distance_mm"], want, 1e-9) && close(&r["min"], want, 1e-9), "{r}");
+            assert!(r.get("closest_exact").is_none(), "{r}");
+            let end = |key: &str| serde_json::from_value::<Vec3>(r[key].clone()).unwrap();
+            assert!(end("from").dist(from) < 1e-6 && end("to").dist(to) < 1e-6, "{r}");
+        }
+    }
+    // Where the kernel's solve can't answer, the mesh does, and the reply says so.
+    let r = {
+        let _failing = crate::cmd::measure_sel::forced::fail();
+        measure(&mut s, vec![construction.clone(), body("Ball")])
+    };
+    assert!(close(&r["distance_mm"], 20.0, 0.05) && r["closest_exact"] == false, "{r}");
+}
+
+/// A mesh body's triangles are its geometry, so a point measures to them: the corner (20, 10, 20)
+/// comes nearest a 10 mm cube inserted from an STL at its corner (10, 10, 10), √(10² + 10²) away
+/// (#34560).
+#[test]
+fn a_point_measures_to_a_mesh_bodys_triangles() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-measure-point-mesh-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let stl = dir.join("cube.stl");
+    let mut cube = Session::default();
+    run(&mut cube, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 0]}));
+    run(&mut cube, "file.export", json!({"path": stl.to_string_lossy()}));
+    let mut s = Session::default();
+    run(&mut s, "file.insert_mesh", json!({"path": stl.to_string_lossy()}));
+    let _ = std::fs::remove_dir_all(&dir);
+    run(&mut s, "solid.box", json!({"corner": [20, 10, 20], "length": 1, "width": 1, "height": 1, "operation": "new", "body_name": "Block"}));
+    let name = s.model.state().bodies.iter().find(|b| b.body.is_mesh()).map(|b| b.name.clone()).unwrap();
+    let vertex = json!({"type": "vertex", "body": "Block", "point": [20, 10, 20]});
+    let r = measure(&mut s, vec![vertex, json!({"type": "body", "name": name})]);
+    assert!(close(&r["distance_mm"], 200f64.sqrt(), 1e-5) && r.get("closest_exact").is_none(), "{r}");
+}
+
 /// A cylinder's top circle is as long as its circumference, in the same reply: the length
 /// comes from the exact circle, not from the polyline drawn for it, which runs inside it
 /// (#9086, the report's own cylinder).
@@ -912,6 +981,52 @@ fn volume_totals_skip_open_surfaces_and_keep_closed_box_properties() {
     for (axis, expected) in [5.0, 10.0, 15.0].into_iter().enumerate() {
         assert!(close(&com["center"][axis], expected, 1e-9), "{com}");
     }
+}
+
+/// #35999: a closed surface body in a part is still a surface once the part is moved: no
+/// volume, no mass, the same area (the can's 600π: its bottom 100π, its side 400π, its top 100π).
+/// A solid in a moved part still measures as a solid (2000π).
+#[test]
+fn a_closed_surface_in_a_moved_part_stays_a_surface() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "S"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0], [10, 20], [0, 20]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.revolve", json!({"sketch": "S", "axis": "Z", "curves": ["l1", "l2", "l3"], "body_name": "Can"}));
+    run(&mut s, "solid.cylinder", json!({"base": [50, 0, 0], "radius": 10, "height": 20, "body_name": "Rod"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let check = |s: &mut Session| {
+        let r = run(s, "inspect.measure", json!({"bodies": ["Can"]}));
+        let can = &r["bodies"][0];
+        assert_eq!(can["closed"], false, "{r}");
+        for key in ["volume_mm3", "mass_g", "center_of_mass"] {
+            assert!(can[key].is_null(), "{key}: {r}");
+        }
+        assert!(close(&can["area_mm2"], 600.0 * PI, 1e-6), "{r}");
+        assert_eq!(r["total"]["open_bodies_skipped"], 1, "{r}");
+        assert_eq!(r["total"]["mass_g"], 0.0, "{r}");
+        let rod = run(s, "inspect.measure", json!({"bodies": ["Rod"]}));
+        assert_eq!(rod["bodies"][0]["closed"], true, "{rod}");
+        assert!(close(&rod["bodies"][0]["volume_mm3"], 2000.0 * PI, 1e-6), "{rod}");
+        assert!(rod["bodies"][0]["mass_g"].as_f64().is_some_and(|m| m > 0.0), "{rod}");
+        let props = run(s, "component.properties", json!({"component": "root"}));
+        assert_eq!(props["total"]["open_bodies_skipped"], 1, "{props}");
+        assert!(close(&props["total"]["volume_mm3"], 2000.0 * PI, 1e-6), "{props}");
+    };
+    check(&mut s);
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "space": "world", "translate": [40, 0, 0]}));
+    check(&mut s);
+    // Interference reads the same placed body: a block through the moved can's wall (x = 50) is
+    // an open-body pair, not checked, as for a can that was never moved; no volume is counted.
+    run(&mut s, "solid.box", json!({"corner": [45, -5, -15], "length": 10, "width": 10, "height": 5, "body_name": "Block"}));
+    let i = run(&mut s, "inspect.interference", json!({}));
+    assert_eq!(i["count"], 0, "{i}");
+    let unchecked = i["unchecked"].as_array().cloned().unwrap_or_default();
+    assert!(
+        unchecked.iter().any(|u| u["reason"].as_str().is_some_and(|r| r.starts_with("open body")) && (u["a"] == "Can" || u["b"] == "Can")),
+        "{i}"
+    );
 }
 
 /// #6173: Center of Mass reports the volume and centre Measure does. It measured the display

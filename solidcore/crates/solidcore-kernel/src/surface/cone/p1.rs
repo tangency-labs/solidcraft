@@ -296,38 +296,45 @@ pub(crate) fn cone_convert_uv_from_nurbs_to_step_exact(
     k: &Kernel,
     nurbs_uv: Point2,
 ) -> Result<(Point2, bool)> {
-    // swap NurbPoint when needed
-    let step_ivl = rev.anal_uv_domain.v_interval();
-    let nurb_domain = rev.base.natural_uv_domain();
-    let (nurb_uv, nurb_ivl) = if rev.swap_uv {
-        (
-            Point2::new(nurbs_uv.y, nurbs_uv.x),
-            nurb_domain.u_interval(),
-        )
+    let (sweep, height) = if rev.swap_uv {
+        (nurbs_uv.y, nurbs_uv.x)
     } else {
-        (nurbs_uv, nurb_domain.v_interval())
+        (nurbs_uv.x, nurbs_uv.y)
     };
 
     // convert sweep coordinate
     let circle = rev
         .polar_curve()
         .ok_or_else(|| SolidError::surface(OP_TO_STEP, SurfaceFailure::NoPolarConverter))?;
-    let (x, exact) = rev.polar.convert_to_polar_parameter(k, circle, nurb_uv.x)?;
+    let (x, exact) = rev.polar.convert_to_polar_parameter(k, circle, sweep)?;
+    let y = cone_height_from_nurbs(rev, inside_out, height)?;
+    Ok((Point2::new(x, y), exact))
+}
 
-    // convert linear coordinate
-    // (WR-713: see `unbounded_maps_linearly`)
-    let y = if rev.is_bounded()? || unbounded_maps_linearly(inside_out, &step_ivl, &nurb_ivl) {
+/// The affine height map, shared by trimming and the generator check before a shrink.
+fn cone_height_from_nurbs(rev: &SurfOfRevolution, inside_out: bool, height: f64) -> Result<f64> {
+    let step_ivl = rev.anal_uv_domain.v_interval();
+    let nurb_domain = rev.base.natural_uv_domain();
+    let nurb_ivl = if rev.swap_uv {
+        nurb_domain.u_interval()
+    } else {
+        nurb_domain.v_interval()
+    };
+    // WR-713: see `unbounded_maps_linearly`.
+    let step_height = if rev.is_bounded()?
+        || unbounded_maps_linearly(inside_out, &step_ivl, &nurb_ivl)
+    {
         if inside_out {
-            step_ivl.min() + ((nurb_uv.y - nurb_ivl.max()) / -nurb_ivl.length() * step_ivl.length())
+            step_ivl.min() + ((height - nurb_ivl.max()) / -nurb_ivl.length() * step_ivl.length())
         } else {
-            step_ivl.min() + ((nurb_uv.y - nurb_ivl.min()) / nurb_ivl.length() * step_ivl.length())
+            step_ivl.min() + ((height - nurb_ivl.min()) / nurb_ivl.length() * step_ivl.length())
         }
     } else if inside_out {
-        -nurb_uv.y
+        -height
     } else {
-        nurb_uv.y
+        height
     };
-    Ok((Point2::new(x, y), exact))
+    Ok(step_height)
 }
 
 /// The cone's `CreateIsoParametricCurve` on its base parts (the virtual the
@@ -1842,6 +1849,22 @@ impl Cone {
     /// `SM_ERR_NULL_POINTER` without polar curve; those of the polar conversion.
     pub fn convert_uv_from_nurbs_to_step(&self, k: &Kernel, nurbs_uv: Point2) -> Result<Point2> {
         cone_convert_uv_from_nurbs_to_step(&self.rev, self.inside_out, k, nurbs_uv)
+    }
+
+    /// The STEP interval covered by a proposed trim along the generator's NURB axis.
+    pub(crate) fn step_height_interval(&self, axial: &Extent1d) -> Result<Extent1d> {
+        let mut step = Extent1d::new();
+        step.add_value(cone_height_from_nurbs(
+            &self.rev,
+            self.inside_out,
+            axial.min(),
+        )?);
+        step.add_value(cone_height_from_nurbs(
+            &self.rev,
+            self.inside_out,
+            axial.max(),
+        )?);
+        Ok(step)
     }
 
     /// [`Self::convert_uv_from_nurbs_to_step`] with the polar converter's exactness.
