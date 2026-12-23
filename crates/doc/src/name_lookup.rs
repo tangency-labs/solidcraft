@@ -3435,6 +3435,15 @@ pub fn face_has_name(b: &ModelBody, index: usize, name: &str) -> bool {
     }
 }
 
+/// The one face of a body whose name now is `name` to the letter. The faces of pieces that only a
+/// number tells apart (`…#1`, `…#2`) each match the others' names as well ([`face_has_name`]).
+pub(crate) fn very_face(b: &ModelBody, name: &str) -> Option<usize> {
+    let names = naming::face_names(b);
+    let mut faces = names.iter().enumerate().filter(|(_, face)| face.as_str() == name);
+    let (face, _) = faces.next()?;
+    faces.next().is_none().then_some(face)
+}
+
 /// Whether some face of a body matches the stored name directly (without neighbour-overlap
 /// fallback).
 fn body_has_exact_face_named(b: &ModelBody, name: &str) -> bool {

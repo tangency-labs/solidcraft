@@ -3122,15 +3122,18 @@ impl<'a> Lookup<'a> {
         let curved = self.curved.entry(i).or_insert_with(|| curved_of(b));
         let on = |f: &usize| curved.get(*f).copied().flatten();
         let isnt = || Status::Unmeasurable(format!("face `{}` isn't a {noun}", face.name));
-        let first = match found.first() {
+        let mut first = match found.first() {
             None => return Err(self.lost_face(i, &face.name)),
             Some(f) => on(f).ok_or_else(isnt)?,
         };
-        let wanted = kind(&first).ok_or_else(isnt)?;
         let tol = surface_tolerance(b);
         if !found.iter().all(|f| on(f).is_some_and(|c| first.same(&c, tol))) {
-            return Err(Status::Ambiguous(face_candidates(b, &found)));
+            // The numbered faces of flanges on stretches of one edge (`…#1`, `…#2`) find each
+            // other as pieces of one face: then it is the one that carries the very name.
+            let very = crate::name_lookup::very_face(b, &face.name).ok_or_else(|| Status::Ambiguous(face_candidates(b, &found)))?;
+            first = on(&very).ok_or_else(isnt)?;
         }
+        let wanted = kind(&first).ok_or_else(isnt)?;
         let faces = (0..curved.len()).filter(|f| on(f).is_some_and(|c| first.same(&c, tol))).collect();
         Ok((OnSurface { body: i, frame, faces, tol, exact }, wanted))
     }
