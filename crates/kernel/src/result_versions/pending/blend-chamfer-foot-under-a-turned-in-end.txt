@@ -1,1 +1,0 @@
-blend: a chamfer at the foot of a wall whose end turns in (a V-shaped top) keeps the material past each slope's plane, where a part of it was missing (#37903)
