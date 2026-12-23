@@ -3684,10 +3684,7 @@ fn a_strip_s_chamfers_under_a_whole_boss_are_refused_and_say_so() {
     let before = b.volume(1e-12).unwrap();
     let refused = chamfer(&b).unwrap_err();
     assert!(
-        matches!(
-            refused,
-            solidcore_ops::Error::ChamferUnderBoss { at: Some(_) }
-        ),
+        matches!(refused, Error::ChamferUnderBoss { at: Some(_) }),
         "{refused:?}"
     );
     assert_eq!(b.volume(1e-12).unwrap(), before);
