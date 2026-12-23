@@ -478,8 +478,9 @@ pub fn cut_cylinder_wall(
     let Some([lo, hi]) = ends else {
         return Ok(None);
     };
-    // Round the wall from cut to cut: each stretch lies in a hole or on one of `faces`, so no
-    // other arc of the wall is left standing where it was.
+    // Round the wall from cut to cut: each stretch lies in one hole, from where its circle enters
+    // the wall's to where it leaves it, or on one of `faces`, so no other arc of the wall is left
+    // standing where it was.
     let (x, y) = (frame.x_axis(), frame.y_axis());
     let mut turns: Vec<f64> = cuts
         .iter()
@@ -490,12 +491,16 @@ pub fn cut_cylinder_wall(
     next.extend(turns.first().map(|t| t + core::f64::consts::TAU));
     let mut arcs = 0_usize;
     for (from, to) in turns.iter().zip(&next) {
-        let (sin, cos) = det::sin_cos(0.5 * (from + to));
-        let on = (x * cos + y * sin) * old;
-        if holes
-            .iter()
-            .any(|(c, r)| (on - across(*c)).length() < r - tol)
-        {
+        let wall_at = |turn: f64| {
+            let (sin, cos) = det::sin_cos(turn);
+            (x * cos + y * sin) * old
+        };
+        let on = wall_at(0.5 * (from + to));
+        let one_hole = holes.iter().any(|(c, r)| {
+            let off = |turn: f64| (wall_at(turn) - across(*c)).length() - r;
+            off(*from).abs() <= tol && off(*to).abs() <= tol && off(0.5 * (from + to)) < -tol
+        });
+        if one_hole {
             continue;
         }
         let p = origin + on + axis * (0.5 * (lo + hi));
@@ -537,7 +542,9 @@ impl CutCylinderWall {
     /// Those of building the ring and of the Booleans (the body rolled back).
     pub fn offset(&self, k: &mut Kernel, b: &mut Brep) -> Result<()> {
         use crate::boolean::api_brep::boolean_difference;
-        use crate::primitive::api_primitives::create_cylinder_on;
+        use crate::geom::tol::USE_DEFAULT;
+        use crate::primitive::primitive_creation::p1::PrimitiveCreation;
+        use crate::topology::brep::p3::new_brep;
         let (x, y, axis) = (
             self.frame.x_axis(),
             self.frame.y_axis(),
@@ -545,12 +552,22 @@ impl CutCylinderWall {
         );
         // what is cut from the ring runs past both its ends
         let past = self.height;
+        // at the body's own tolerance, as the ring of a whole wall is ([`radial_sweep`])
+        let tol = b.tolerance();
+        let round = |k: &mut Kernel, frame: &Axis2Placement, radius: f64, height: f64| {
+            let mut made = new_brep(k, USE_DEFAULT, USE_DEFAULT)?;
+            made.set_tolerance(tol);
+            PrimitiveCreation::new(made.infinite_region(), 0, true)
+                .create_cylinder(k, &mut made, height, radius, frame)?;
+            made.refresh_cached_topology();
+            Ok::<Brep, SolidError>(made)
+        };
         let through = |k: &mut Kernel, at: Point3, radius: f64| {
             let frame = Axis2Placement::from_stored(at - axis * past, x, y);
-            create_cylinder_on(k, &frame, radius, self.height + 2.0 * past)
+            round(k, &frame, radius, self.height + 2.0 * past)
         };
         let [old, new] = self.radii;
-        let outer = create_cylinder_on(k, &self.frame, old.max(new), self.height)?;
+        let outer = round(k, &self.frame, old.max(new), self.height)?;
         let inner = through(k, self.frame.origin(), old.min(new))?;
         let mut tool = boolean_difference(k, outer, inner)?;
         if self.adds {
@@ -567,7 +584,6 @@ impl CutCylinderWall {
                 };
                 let away = at.origin() - self.frame.origin();
                 let off = (away - axis * away.dot(axis)).length();
-                let tol = b.tolerance();
                 if off <= tol && (r - new).abs() <= tol {
                     pairs.push((EntityRef::Face(from), EntityRef::Face(f)));
                 }
