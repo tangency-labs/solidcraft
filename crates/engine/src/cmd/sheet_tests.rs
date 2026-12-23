@@ -9066,7 +9066,36 @@ const FOUR_HEIGHTS: [f64; 4] = [38.6, 38.6, 30.0, 25.0];
 /// x(w) = ((g/2)·√(2 − 2·cosθ·cosφ) + T·(1 − cosθ·cosφ) − w·sinθ·cosφ) / sinφ along its edge from
 /// that corner, w up its outer face from the virtual sharp. In the flat that point lies
 /// s0 − BA − (w − s0) into the base from the edge, with s0 = (R + T)·tan(θ/2) the setback and
-/// BA = θ·(R + K·T) the bend allowance; the panel spans w = s0 … the flange's height.
+/// BA = θ·(R + K·T) the bend allowance; the panel spans w = s0 … the flange's height H.
+///
+/// A flange that reaches past its neighbour follows x(w) only round the neighbour's top
+/// (#19758), then steps out to the end it had, at any angle. With c = cosθ·cosφ (the cosine of
+/// the turn between the two) and S = √(1 − c²):
+/// - the inside faces meet on the line x_m(w) = (T·(1 − c) − w·sinθ·cosφ) / sinφ, in (x, w)
+///   along (−sinθ·cosφ, sinφ)/S with (sinφ, sinθ·cosφ)/S square to it into the flange; x(w) is
+///   that line moved p = g/√(2 + 2c) into the flange (g/(2·cos(turn/2)); p·S/sinφ along the edge
+///   is x(w)'s first term);
+/// - a flange's inside face tops out Z = H·sinθ − T·(1 − cosθ) above the base's top face:
+///   35.802375, 36.6, 26.460137 and 18.650635 here. At a corner the flange of the greater Z
+///   reaches past: here the 90° one past both its neighbours, and the 75° and the 105° one past
+///   the 120° one;
+/// - the neighbour's top face, H′ up its outer face, is a plane square to it: over this flange's
+///   outer face the line w·sinθ·sinφ − x·cosφ = H′, and T·cosθ·sinφ further that way over its
+///   inside face. The flange keeps k clear of that plane through its whole thickness: it stays
+///   past the line w·sinθ·sinφ − x·cosφ = B, with B = H′ + k − min(0, T·cosθ·sinφ). A leaning
+///   flange passes over the neighbour's top, so k is the gap g. At 90° that top lies square to
+///   the line the two meet on and the neighbour, set back p = g/√2, stands that far off beside
+///   it: k = √(g² − p²) = g/√2 leaves the gap between them;
+/// - that line crosses x_m at w_s = (B·sinφ + T·(1 − c)·cosφ)/sinθ and x(w) at
+///   w_f = w_s + (g/2)·√(2 − 2c)·cosφ/sinθ. (Were w_s past H, the cut would run to the tip.)
+/// - from x(w_f) the end steps along that line to the flange's own end x = 0, at
+///   w_o = B/(sinθ·sinφ), and follows that to the tip. Where the line meets that end only above
+///   the tip (w_o ≥ H), the step stops on x_m at w_s and x_m runs to the tip.
+///
+/// So: 75° beside 120°, w_f 21.498929 at x 15.031590, own end from w_o 30.483566; 90° beside
+/// 75°, w_f 38.235388 at x −7.808563, the line from w_s 38.143881 (w_o 40.327686); 90° beside
+/// 105°, w_f 28.710137, own end from w_o 31.424311; 105° beside 120°, w_f 22.192536 at x
+/// 14.767739, the line from w_s 22.363297 (w_o 31.019464).
 fn hand_panels() -> Vec<Vec<(f64, f64)>> {
     // Each edge's start corner, its direction, the direction into the base, and its length.
     let frames: [((f64, f64), (f64, f64), (f64, f64), f64); 4] = [
@@ -9075,21 +9104,40 @@ fn hand_panels() -> Vec<Vec<(f64, f64)>> {
         ((120.0, 90.0), (-1.0, 0.0), (0.0, -1.0), 120.0),
         ((0.0, 90.0), (0.0, -1.0), (1.0, 0.0), 90.0),
     ];
+    // Z: a flange's inside face's top above the base's top face.
+    let top = |i: usize| {
+        let th = FOUR_ANGLES[i].to_radians();
+        FOUR_HEIGHTS[i] * th.det_sin() - 2.0 * (1.0 - th.det_cos())
+    };
     (0..4)
         .map(|i| {
             let (o, d, v, len) = frames[i];
             let (th, h) = (FOUR_ANGLES[i].to_radians(), FOUR_HEIGHTS[i]);
             let (s0, ba) = (3.0 * (th / 2.0).det_tan(), th * 2.0);
-            let x_end = |phi: f64, w: f64| {
+            // The end beside flange `j`, from the bend to the tip: (x from the corner, w).
+            let end = |j: usize| -> Vec<(f64, f64)> {
+                let phi = FOUR_ANGLES[j].to_radians();
                 let c = th.det_cos() * phi.det_cos();
-                (0.25 * (2.0 - 2.0 * c).sqrt() + 2.0 * (1.0 - c) - w * th.det_sin() * phi.det_cos()) / phi.det_sin()
+                let x_m = |w: f64| (2.0 * (1.0 - c) - w * th.det_sin() * phi.det_cos()) / phi.det_sin();
+                let back = 0.25 * (2.0 - 2.0 * c).sqrt() / phi.det_sin();
+                let x_end = |w: f64| x_m(w) + back;
+                let k = if FOUR_ANGLES[i] == 90.0 { 0.5 * FRAC_1_SQRT_2 } else { 0.5 };
+                let b = FOUR_HEIGHTS[j] + k - (2.0 * th.det_cos() * phi.det_sin()).min(0.0);
+                let w_s = (b * phi.det_sin() + 2.0 * (1.0 - c) * phi.det_cos()) / th.det_sin();
+                if top(i) <= top(j) || w_s >= h {
+                    return vec![(x_end(s0), s0), (x_end(h), h)];
+                }
+                let w_f = w_s + back * phi.det_cos() * phi.det_sin() / th.det_sin();
+                let w_o = b / (th.det_sin() * phi.det_sin());
+                let out = if w_o < h { [(0.0, w_o), (0.0, h)] } else { [(x_m(w_s), w_s), (x_m(h), h)] };
+                vec![(x_end(s0), s0), (x_end(w_f), w_f), out[0], out[1]]
             };
-            let (prev, next) = (FOUR_ANGLES[(i + 3) % 4].to_radians(), FOUR_ANGLES[(i + 1) % 4].to_radians());
             let at = |u: f64, w: f64| {
                 let into = s0 - ba - (w - s0);
                 (o.0 + d.0 * u + v.0 * into, o.1 + d.1 * u + v.1 * into)
             };
-            vec![at(x_end(prev, s0), s0), at(x_end(prev, h), h), at(len - x_end(next, h), h), at(len - x_end(next, s0), s0)]
+            let (near, far) = (end((i + 3) % 4), end((i + 1) % 4));
+            near.iter().map(|&(x, w)| at(x, w)).chain(far.iter().rev().map(|&(x, w)| at(len - x, w))).collect()
         })
         .collect()
 }
@@ -9368,7 +9416,9 @@ fn floor_web_and_set_back_wall(floor: f64, right: bool, wall: bool, ends: Value)
 /// T − (g/2)·√2 = 0.732233 below the base's bottom edge, and the wall's bend along its free edge
 /// is L = 81.732233 long. The wall adds its bend, a ring sector L·(π/2)·(R + T/2)·T, and its leg,
 /// 33.5 − (R + T) = 28.5 out from the bend, L·28.5·T: 85.976216·L = 7027.028087, whatever the
-/// floor reaches under it. The part has the same faces, edges and vertices with either floor,
+/// floor reaches under it. The floor 92 deep reaches past the web's 15, so its side is set back
+/// only beside the web and steps out again past the web's far edge (#19758): two more corners in
+/// its outline than the floor 14.9 deep has, each a face, three edges and two vertices of the part,
 /// with the wall and without it, on either side.
 #[test]
 fn a_wall_on_a_web_mitred_to_a_floor_builds_whatever_the_floor_reaches_under_it() {
@@ -9386,8 +9436,9 @@ fn a_wall_on_a_web_mitred_to_a_floor_builds_whatever_the_floor_reaches_under_it(
         let (added, added_shallow) = (deep - deep_without, shallow - shallow_without);
         assert!(rel(added, want) < 1e-4, "right {right}: {added} vs {want}");
         assert!(rel(added, added_shallow) < 1e-9, "right {right}: {added} vs {added_shallow}");
-        assert_eq!(deep_counts, shallow_counts, "right {right}");
-        assert_eq!(deep_without_counts, shallow_without_counts, "right {right}");
+        let stepped = |[faces, edges, vertices]: [u64; 3]| [faces + 2, edges + 6, vertices + 4];
+        assert_eq!(deep_counts, stepped(shallow_counts), "right {right}");
+        assert_eq!(deep_without_counts, stepped(shallow_without_counts), "right {right}");
     }
 }
 
@@ -9506,6 +9557,31 @@ fn returns_on_a_tray_close_at_its_corners() {
     assert!(no_errors_or_warnings(&again), "{:?}", again.model.results);
     assert!(rel(volume(&mut again), v) < 1e-9);
     assert!(same_points(&outline_points(&flat(&mut again)), &outline));
+}
+
+/// Level returns of unequal height on two walls at a corner meet on the line halving the corner,
+/// and the taller one keeps that line to its tip: beside it there is nothing of the shorter one
+/// to step out past (#19758 leaves these as they were). In either order no return's metal lies
+/// in the other's, and the folded part holds its flat area times the thickness (K 0.5).
+#[test]
+fn level_returns_of_unequal_height_keep_the_corners_bisector_to_the_taller_ones_tip() {
+    let (bottom, right) = (json!({"edges": [[60, 2, 20]], "height": 12}), json!({"edges": [[118, 45, 20]], "height": 20}));
+    for (what, order) in [("shorter first", [&bottom, &right]), ("taller first", [&right, &bottom])] {
+        let mut s = tray_with_returns(120.0, 90.0, "0.5 mm", &[]);
+        for flange in order {
+            run(&mut s, "sheet.flange", flange.clone());
+        }
+        assert!(no_errors_or_warnings(&s), "{what}: {:?}", s.model.results);
+        assert!(one_valid_shell(&s), "{what}: one valid shell");
+        let overlaps = panel_overlaps(&s, &[[120.0, 0.0, 20.0]], 30.0, 0.25);
+        assert!(overlaps.is_empty(), "{what}: {} points, first {:?}", overlaps.len(), overlaps.first());
+        let folded = volume(&mut s);
+        run(&mut s, "sheet.unfold", json!({}));
+        let area: f64 = s.model.state().surface_sheets[0].shown().regions.iter().map(|r| r.area()).sum();
+        assert!(rel(folded, area * 2.0) < 1e-9, "{what}: folded {folded} vs flat {}", area * 2.0);
+        run(&mut s, "sheet.refold", json!({}));
+        assert!(rel(volume(&mut s), folded) < 1e-9, "{what}: refolds");
+    }
 }
 
 #[test]
@@ -15455,6 +15531,371 @@ fn symmetric_double_return_flanges_close_both_corners_across_positions_and_pick_
             run(&mut s, "sheet.refold", json!({}));
         }
     }
+}
+
+/// What `inspect.classify_points` says of each of `points` in the one body.
+fn classes(s: &mut Session, points: &Value) -> Vec<String> {
+    let body = s.model.state().bodies[0].name.clone();
+    let got = run(s, "inspect.classify_points", json!({"body": body, "points": points}));
+    got["results"].as_array().into_iter().flatten().map(|r| r["class"].as_str().unwrap_or_default().to_string()).collect()
+}
+
+/// #19758's rule: 1 mm sheet, bends of inside radius 1, K 0.5, with the flange gap `gap`.
+fn rule_19758(s: &mut Session, gap: f64) {
+    run(
+        s,
+        "sheet.manage_rules",
+        json!({"name": "T1", "thickness": "1 mm", "bend_radius": "1 mm", "k_factor": "0.5", "gap": format!("{gap} mm"), "active": true}),
+    );
+}
+
+/// #19758's channel, a contour flange: side walls 100 long at y = 0 and y = 60, the web between
+/// them at x = 100, 50 high, the sheet on the inside of the lines.
+fn contour_channel(gap: f64) -> Session {
+    let mut s = Session::default();
+    rule_19758(&mut s, gap);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "U"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 60], [100, 60], [100, 0], [0, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"sketch": "U", "curves": ["l1", "l2", "l3"], "distance": "50"}));
+    s
+}
+
+/// The volume of [`contour_channel`] with a return 10 high turned in along each side wall's top,
+/// by hand. A quarter bend is π/2 · 1.5 mm² across, and flat parts stop 2 mm (R + T) short of the
+/// corner each side of one. Each side wall is 98 x 48, its bend to the web 48 long and the
+/// return's bend 98. The corner of a return and the web is a mitre as far as the return reaches:
+/// with c = gap/√2, the return's panel, 8 high, ends c off the web's inner face at x = 99, and the
+/// web, 56 x 50, is cut 1 + c down from its top beside the return and for c past the return's
+/// side, 8 + c in all.
+fn channel_with_returns_volume(gap: f64) -> f64 {
+    let (bend, c) = (FRAC_PI_2 * 1.5, gap / 2.0_f64.sqrt());
+    56.0 * 50.0 - 2.0 * (8.0 + c) * (1.0 + c) + 2.0 * (98.0 * 48.0 + 48.0 * bend + 98.0 * bend + 8.0 * (99.0 - c))
+}
+
+/// The volume of [`contour_channel`] with a return 10 high at `angle` degrees turned in along
+/// each side wall's top, by hand: the flat pattern's area times the thickness (K 0.5). With a
+/// the angle, s = 2·tan(a/2) the setback of the return's bend and c = gap/√2:
+/// - each side wall is 98 x (50 − s) and its bend to the web as long, π/2 · 1.5 across; the
+///   return's bend is 98 long and a · 1.5 across; its panel, 10 − s high, ends c off the web's
+///   inner face at x = 99, as at 90°;
+/// - the web, 56 x 50, follows the line its inside face meets the return's on, set back c from
+///   it: x(w) = (1 + c − w·cos a)/sin a below its top, w out from the side wall's outer face
+///   (the web's panel starts at w = 2). The return's top face is the plane w·sin a − x·cos a =
+///   10 over the web, which keeps c from it (the return stands c off beside, so the two are the
+///   gap apart): the cut leaves x(w) at w_f = (10 + c)·sin a + (1 + c)·cos a and runs along that
+///   plane's line to the web's top at w_o = (10 + c)/sin a. The web loses the four-sided
+///   (2, 0), (2, x(2)), (w_f, x(w_f)), (w_o, 0), less what of it lies above its top (beside a
+///   return leaning out the web rises with the line there).
+///
+/// At 90° that is [`channel_with_returns_volume`].
+fn channel_with_leaning_returns_volume(angle: f64, gap: f64) -> f64 {
+    let (a, c) = (angle.to_radians(), gap / 2.0_f64.sqrt());
+    let (sin, cos) = if angle == 90.0 { (1.0, 0.0) } else { (a.det_sin(), a.det_cos()) };
+    let s = 2.0 * (a / 2.0).det_tan();
+    let x = |w: f64| (1.0 + c - w * cos) / sin;
+    let (w_f, w_o) = ((10.0 + c) * sin + (1.0 + c) * cos, (10.0 + c) / sin);
+    let cut = [(2.0, 0.0), (2.0, x(2.0)), (w_f, x(w_f)), (w_o, 0.0)];
+    let lost = (0..4).map(|i| cut[(i + 1) % 4].0 * cut[i].1 - cut[i].0 * cut[(i + 1) % 4].1).sum::<f64>() / 2.0;
+    56.0 * 50.0 - 2.0 * lost + 2.0 * ((98.0 + FRAC_PI_2 * 1.5) * (50.0 - s) + 98.0 * a * 1.5 + (10.0 - s) * (99.0 - c))
+}
+
+/// #19758 at other angles: a leaning return moved the web's whole top onto the line the two meet
+/// on (returns at 60° stretched the web up to z 81.5, ones at 120° cut it on a slant from corner
+/// to corner), and a second leaning return beside the same web closed no corner at all. The web
+/// is mitred with each return only as far as the return reaches, at both corners, at any angle
+/// and in whatever order the returns are picked, in one feature or two.
+#[test]
+fn leaning_returns_beside_a_channels_web_move_it_only_beside_them() {
+    let (a, b) = (json!([50, 0, 50]), json!([50, 60, 50]));
+    let orders = [vec![json!([a, b])], vec![json!([b, a])], vec![json!([a]), json!([b])], vec![json!([b]), json!([a])]];
+    for angle in [45.0, 60.0, 75.0, 90.0, 105.0, 120.0, 135.0] {
+        for gap in [0.2, 1.0] {
+            for features in &orders {
+                let what = format!("returns at {angle}°, gap {gap}, {features:?}");
+                let mut s = contour_channel(gap);
+                for edges in features {
+                    run(&mut s, "sheet.flange", json!({"edges": edges, "height": 10, "flip": true, "angle": format!("{angle} deg")}));
+                }
+                assert!(no_errors_or_warnings(&s), "{what}: {:?}", s.model.results);
+                let body = &s.model.state().bodies[0].body;
+                assert!(body.validity().is_empty() && body.shell_count() == 1, "{what}");
+                let rips = s.model.state().surface_sheets[0]
+                    .sheet
+                    .joints
+                    .iter()
+                    .filter(|j| matches!(j.kind, solidcraft_feature_sheet_metal::JointKind::Rip(_)))
+                    .count();
+                assert_eq!(rips, 2, "{what}: each corner is a rip");
+                let (got, want) = (volume(&mut s), channel_with_leaning_returns_volume(angle, gap));
+                assert!(rel(got, want) < 1e-9, "{what}: {got} mm³, not {want}");
+                // The web keeps its top between the returns.
+                let got = classes(&mut s, &json!([[99.5, 30, 49.9], [99.5, 30, 50.1]]));
+                assert_eq!(got, ["inside", "outside"], "{what}");
+            }
+        }
+    }
+    assert!(rel(channel_with_leaning_returns_volume(90.0, 1.0), channel_with_returns_volume(1.0)) < 1e-12);
+}
+
+/// #19758: returns on a channel's side walls cut the top of its web down over its whole width, to
+/// 48.29 of its 50 mm. The web is mitred with each return only as far as the return reaches, and
+/// keeps its height between them, in whatever order the returns are picked, in one feature or two.
+#[test]
+fn returns_beside_a_channels_web_cut_it_only_beside_them() {
+    let (a, b) = (json!([50, 0, 50]), json!([50, 60, 50]));
+    let orders = [vec![json!([a, b])], vec![json!([b, a])], vec![json!([a]), json!([b])], vec![json!([b]), json!([a])]];
+    for gap in [0.2, 1.0, 3.0] {
+        for features in &orders {
+            let what = format!("gap {gap}, {features:?}");
+            let mut s = contour_channel(gap);
+            for edges in features {
+                run(&mut s, "sheet.flange", json!({"edges": edges, "height": 10, "flip": true}));
+            }
+            assert!(no_errors_or_warnings(&s), "{what}: {:?}", s.model.results);
+            let body = &s.model.state().bodies[0].body;
+            assert!(body.validity().is_empty() && body.shell_count() == 1, "{what}");
+            let rips = s.model.state().surface_sheets[0]
+                .sheet
+                .joints
+                .iter()
+                .filter(|j| matches!(j.kind, solidcraft_feature_sheet_metal::JointKind::Rip(_)))
+                .count();
+            assert_eq!(rips, 2, "{what}: each corner stays a rip");
+            let (got, want) = (volume(&mut s), channel_with_returns_volume(gap));
+            assert!(rel(got, want) < 1e-9, "{what}: {got} mm³, not {want}");
+            // The web's top in its middle; then, by either return, the cut's floor, where the cut
+            // stops, and the return's end.
+            let c = gap / 2.0_f64.sqrt();
+            let (floor, stop, end) = (49.0 - c, 10.0 + c, 99.0 - c);
+            let mut points = vec![json!([99.5, 30, 49.9]), json!([99.5, 30, 50.1])];
+            let mut want = vec!["inside", "outside"];
+            for y in [|y: f64| y, |y: f64| 60.0 - y] {
+                points.extend([
+                    json!([99.5, y(5.0), floor - 0.05]),
+                    json!([99.5, y(5.0), floor + 0.05]),
+                    json!([99.5, y(stop + 0.05), 49.9]),
+                    json!([99.5, y(stop - 0.05), 49.9]),
+                    json!([end - 0.05, y(5.0), 49.5]),
+                    json!([end + 0.05, y(5.0), 49.5]),
+                ]);
+                want.extend(["inside", "outside", "inside", "outside", "inside", "outside"]);
+            }
+            assert_eq!(classes(&mut s, &json!(points)), want, "{what}");
+            let folded = volume(&mut s);
+            run(&mut s, "sheet.unfold", json!({}));
+            run(&mut s, "sheet.refold", json!({}));
+            assert!(rel(volume(&mut s), folded) < 1e-9, "{what}: refolded");
+        }
+    }
+}
+
+/// #19758, #34161: the corner is read from the shape alone, so the same channel is the same part
+/// with its web the base plate, built out from a side wall, or converted from a box.
+#[test]
+fn a_channel_with_returns_is_the_same_part_however_it_was_made() {
+    let web_first = |s: &mut Session| {
+        base(s, 50.0, 60.0);
+        run(s, "sheet.flange", json!({"edges": [[25, 0, 1], [25, 60, 1]], "height": 100}));
+        run(s, "sheet.flange", json!({"edges": [[50, 1, 50], [50, 59, 50]], "height": 10}));
+    };
+    let wall_first = |s: &mut Session| {
+        base(s, 100.0, 50.0);
+        run(s, "sheet.flange", json!({"edges": [[100, 25, 1]], "height": 60}));
+        run(s, "sheet.flange", json!({"edges": [[99, 25, 60]], "height": 100}));
+        run(s, "sheet.flange", json!({"edges": [[50, 50, 1], [50, 50, 59]], "height": 10}));
+    };
+    let wall_first_far_return_first = |s: &mut Session| {
+        base(s, 100.0, 50.0);
+        run(s, "sheet.flange", json!({"edges": [[100, 25, 1]], "height": 60}));
+        run(s, "sheet.flange", json!({"edges": [[99, 25, 60]], "height": 100}));
+        run(s, "sheet.flange", json!({"edges": [[50, 50, 59], [50, 50, 1]], "height": 10}));
+    };
+    let converted = |s: &mut Session| {
+        run(s, "solid.box", json!({"corner": [0, 0, 0], "length": 100, "width": 60, "height": 50, "body_name": "channel"}));
+        run(s, "sheet.convert", json!({"body": "channel", "skip": [[0, 30, 25], [50, 30, 50], [50, 30, 0]], "bends": [[100, 0, 25], [100, 60, 25]]}));
+        run(s, "sheet.flange", json!({"body": "channel", "edges": [[50, 0, 50], [50, 60, 50]], "height": 10, "flip": true}));
+    };
+    let builds: [(&str, &dyn Fn(&mut Session)); 4] = [
+        ("web first", &web_first),
+        ("side wall first", &wall_first),
+        ("side wall first, far return first", &wall_first_far_return_first),
+        ("converted", &converted),
+    ];
+    for (what, build) in builds {
+        let mut s = Session::default();
+        rule_19758(&mut s, 1.0);
+        build(&mut s);
+        assert!(no_errors_or_warnings(&s), "{what}: {:?}", s.model.results);
+        let (got, want) = (volume(&mut s), channel_with_returns_volume(1.0));
+        assert!(rel(got, want) < 1e-9, "{what}: {got} mm³, not {want}");
+    }
+}
+
+/// #34161: Corner Join on both corners of a channel's web, in either order. The channel of #19758
+/// built out from a side wall, where the web meets the far wall's return at its bend to that wall
+/// and not at the bend that made it, and the same channel converted from a box. With c = 1/√2,
+/// the mitre at the rule's gap of 1 cuts the web (8 + c)(1 + c) beside each return, whose panel,
+/// 8 high, ends at 99 − c. Joined:
+/// - the web covering: the web is whole and the return ends the gap off its inner face, at 98;
+/// - the return covering, at gap g: the return runs to the web's outer face, at 100, and the web
+///   is cut 1 + g beside it and for g past its side, (8 + g)(1 + g);
+/// - butt at gap g, with k = g/√2: the mitre again, the web cut (8 + k)(1 + k) and the return
+///   ending at 99 − k.
+///
+/// One corner joined is half way between; butt at the rule's gap again is the channel as made.
+#[test]
+fn corner_join_joins_both_corners_of_a_channels_web_in_either_order() {
+    let wall_first = |s: &mut Session| {
+        base(s, 100.0, 50.0);
+        run(s, "sheet.flange", json!({"edges": [[100, 25, 1]], "height": 60}));
+        run(s, "sheet.flange", json!({"edges": [[99, 25, 60]], "height": 100}));
+        run(s, "sheet.flange", json!({"edges": [[50, 50, 1], [50, 50, 59]], "height": 10}));
+    };
+    let converted = |s: &mut Session| {
+        run(s, "solid.box", json!({"corner": [0, 0, 0], "length": 100, "width": 60, "height": 50, "body_name": "channel"}));
+        run(s, "sheet.convert", json!({"body": "channel", "skip": [[0, 30, 25], [50, 30, 50], [50, 30, 0]], "bends": [[100, 0, 25], [100, 60, 25]]}));
+        run(s, "sheet.flange", json!({"body": "channel", "edges": [[50, 0, 50], [50, 60, 50]], "height": 10, "flip": true}));
+    };
+    // A point on the web's outer face, and one on each return's.
+    type Picks = [Vec3; 3];
+    let builds: [(&str, &dyn Fn(&mut Session), Picks); 2] = [
+        ("side wall first", &wall_first, [Vec3::new(100.0, 25.0, 30.0), Vec3::new(50.0, 50.0, 6.0), Vec3::new(50.0, 50.0, 54.0)]),
+        ("converted", &converted, [Vec3::new(100.0, 30.0, 25.0), Vec3::new(50.0, 6.0, 50.0), Vec3::new(50.0, 54.0, 50.0)]),
+    ];
+    let join = |s: &mut Session, what: &str, picks: [Vec3; 2], kind: &str, gap: Option<f64>| {
+        let names = {
+            let state = s.model.state();
+            let (Some(sheet), Some(body)) = (state.surface_sheets.first(), state.bodies.first()) else { panic!("{what}: no sheet") };
+            let [first, second] = sheet.corner_joints_at(&body.body, picks, 1e-6).unwrap_or_else(|e| panic!("{what}: {e}"));
+            [sheet.bend_source_edge(first, body).unwrap().to_string(), sheet.bend_source_edge(second, body).unwrap().to_string()]
+        };
+        let mut params = json!({"covering": names[0], "covered": names[1], "kind": kind});
+        if let Some(gap) = gap {
+            params["gap"] = json!(format!("{gap} mm"));
+        }
+        run(s, "sheet.corner_join", params);
+        assert!(no_errors_or_warnings(s) && one_valid_shell(s), "{what}: {:?}", s.model.results);
+    };
+    let c = FRAC_1_SQRT_2;
+    let mitre = |k: f64| -(8.0 + k) * (1.0 + k) + 8.0 * (99.0 - k);
+    // What one corner adds to the channel as made, by hand.
+    let joins: [(&str, &str, bool, Option<f64>, f64); 4] = [
+        ("the web covering", "full_overlap", true, None, 8.0 * 98.0 - mitre(c)),
+        ("the return covering", "full_overlap", false, None, -9.0 * 2.0 + 8.0 * 100.0 - mitre(c)),
+        ("the return covering at gap 2", "full_overlap", false, Some(2.0), -10.0 * 3.0 + 8.0 * 100.0 - mitre(c)),
+        ("butt at gap 2", "butt", true, Some(2.0), mitre(2.0_f64.sqrt()) - mitre(c)),
+    ];
+    for (how, build, [web, near, far]) in builds {
+        for (which, kind, web_covers, gap, adds) in joins {
+            for (order, returns) in [("near corner first", [near, far]), ("far corner first", [far, near])] {
+                let what = format!("{how}, {which}, {order}");
+                let mut s = Session::default();
+                rule_19758(&mut s, 1.0);
+                build(&mut s);
+                let open = volume(&mut s);
+                assert!(rel(open, channel_with_returns_volume(1.0)) < 1e-9, "{what}: {open}");
+                for (joined, at) in returns.into_iter().enumerate() {
+                    join(&mut s, &what, if web_covers { [web, at] } else { [at, web] }, kind, gap);
+                    let (got, want) = (volume(&mut s), open + adds * (joined + 1) as f64);
+                    assert!(rel(got, want) < 1e-9, "{what}, corner {}: {got} mm³, not {want}", joined + 1);
+                }
+                let folded = volume(&mut s);
+                run(&mut s, "sheet.unfold", json!({}));
+                run(&mut s, "sheet.refold", json!({}));
+                assert!(rel(volume(&mut s), folded) < 1e-9, "{what}: refolded");
+                for (undone, at) in returns.into_iter().enumerate() {
+                    join(&mut s, &what, [web, at], "butt", None);
+                    let (got, want) = (volume(&mut s), open + adds * (1 - undone) as f64);
+                    assert!(rel(got, want) < 1e-9, "{what}, butt again at corner {}: {got} mm³, not {want}", undone + 1);
+                }
+            }
+        }
+    }
+}
+
+/// Two walls on one base are mitred only as far up as the shorter one reaches (#19758), whether
+/// the taller one's lip was made before the shorter one or after it, or the shorter one before
+/// them both. With c = gap/√2, each ends 1 + c = 1.707 from the other's outer face up to
+/// z = 10 + c, where the tall wall steps out to its own end at x = 100, flush with its lip. By
+/// hand at gap 1: the base 98 x 58 and its two bends, the tall wall 46 x 100 less the cut
+/// (8 + c)(1 + c), the short wall 8 x (59 − c), the lip 8 x 100 and its bend. At gap 2 the cut
+/// reaches past the bends' ends (c > R), and the three orders are still one part.
+#[test]
+fn a_tall_wall_with_a_lip_is_mitred_with_a_short_one_only_beside_it() {
+    let tall = json!({"edges": [[50, 0, 1]], "height": 50});
+    let lip = json!({"edges": [[50, 1, 50]], "height": 10});
+    let short = json!({"edges": [[100, 30, 1]], "height": 10});
+    for gap in [1.0, 2.0] {
+        let mut volumes = Vec::new();
+        for (what, order) in [("lip first", [&tall, &lip, &short]), ("lip last", [&tall, &short, &lip]), ("short first", [&short, &tall, &lip])] {
+            let what = format!("gap {gap}, {what}");
+            let mut s = Session::default();
+            rule_19758(&mut s, gap);
+            base(&mut s, 100.0, 60.0);
+            for flange in order {
+                run(&mut s, "sheet.flange", flange.clone());
+            }
+            assert!(no_errors_or_warnings(&s), "{what}: {:?}", s.model.results);
+            assert!(one_valid_shell(&s), "{what}");
+            let (bend, c) = (FRAC_PI_2 * 1.5, gap / 2.0_f64.sqrt());
+            let got = volume(&mut s);
+            if gap == 1.0 {
+                let want = 98.0 * 58.0 + (98.0 + 58.0) * bend + 46.0 * 100.0 - (8.0 + c) * (1.0 + c) + 8.0 * (59.0 - c) + 8.0 * 100.0 + 100.0 * bend;
+                assert!(rel(got, want) < 1e-9, "{what}: {got} mm³, not {want}");
+            }
+            volumes.push(got);
+            // The tall wall's end beside the short one, where its cut stops, its end above that
+            // and at the lip, and the short wall's end.
+            let points = json!([
+                [98.9 - c, 0.5, 8],
+                [99.1 - c, 0.5, 8],
+                [99.9, 0.5, 10.1 + c],
+                [99.9, 0.5, 9.9 + c],
+                [99.9, 0.5, 30],
+                [100.1, 0.5, 30],
+                [99.9, 5, 49.5],
+                [100.1, 5, 49.5],
+                [99.5, 1.1 + c, 8],
+                [99.5, 0.9 + c, 8]
+            ]);
+            let ends = ["inside", "outside", "inside", "outside", "inside", "outside", "inside", "outside", "inside", "outside"];
+            assert_eq!(classes(&mut s, &points), ends, "{what}");
+        }
+        assert!(volumes.iter().all(|v| rel(*v, volumes[0]) < 1e-9), "gap {gap}: {volumes:?}");
+    }
+}
+
+/// #19758: between the returns the web's top is its own edge again, on the line the two corners'
+/// rips lie on. It is a free edge, and a flange stands on it.
+#[test]
+fn a_flange_stands_on_the_webs_top_between_the_returns() {
+    let mut s = contour_channel(1.0);
+    run(&mut s, "sheet.flange", json!({"edges": [[50, 0, 50], [50, 60, 50]], "height": 10, "flip": true}));
+    run(&mut s, "sheet.flange", json!({"edges": [[100, 30, 50]], "height": 10, "flip": true}));
+    assert!(no_errors_or_warnings(&s), "{:?}", s.model.results);
+    let body = &s.model.state().bodies[0].body;
+    assert!(body.validity().is_empty() && body.shell_count() == 1);
+    assert_eq!(classes(&mut s, &json!([[95, 30, 49.5], [95, 30, 48.5]])), ["inside", "outside"]);
+}
+
+/// #19758: `sheet-return-beside-web-before-19758.sc`, the reported channel saved by a build of main
+/// from just before the change, opens as it was saved and says it came out differently; Undo shows
+/// the rebuilt one, its web at its height between the returns.
+#[test]
+fn a_saved_return_that_cut_the_web_opens_as_saved_and_says_it_rebuilds_differently() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("channel.sc");
+    std::fs::write(&path, include_bytes!("../tests/fixtures/sheet-return-beside-web-before-19758.sc")).unwrap();
+    let mut s = Session::default();
+    let opened = run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+    assert!(opened.to_string().contains("came out differently"), "{opened}");
+    let top = json!([[99.5, 30, 49.9]]);
+    assert_eq!(classes(&mut s, &top), ["outside"], "kept as it was saved");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(classes(&mut s, &top), ["inside"], "rebuilt, the web keeps its height between the returns");
+    let (got, want) = (volume(&mut s), channel_with_returns_volume(1.0));
+    assert!(rel(got, want) < 1e-9, "{got} mm³, not {want}");
 }
 
 /// Redefining an unfold that named no body with its one sheet named keeps the fixed point.

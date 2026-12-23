@@ -1,13 +1,13 @@
 {
   "source": "analytic",
-  "method": "base x 0..75, y 5..40, z 0..2.5 (trimmed 5 by each flange's setback); bend 1 (R 2.5..5 about y 5, z 5) x 0..75 and bend 2 (R 2.5..5 about x 75, z 5) y 5..40, both ending at the trimmed base corner (75, 5); the panels mitred by the rule's gap: each runs on past its bend by ext = (R+t) - (t + gap/sqrt2) = 0.732233047, so flange 1 y 0..2.5, z 5..30, x 0..75.732233047 and flange 2 x 77.5..80, z 5..15, y 4.267766953..40 (each t + gap/sqrt2 short of the other's outer face); minus two d6 through holes at (25,20), (55,20) in the base. A = sum of prism areas - 2 x 4 joint areas (75t, 75t, 35t, 35t) + hole walls - hole discs",
+  "method": "base x 0..75, y 5..40, z 0..2.5 (trimmed 5 by each flange's setback); bend 1 (R 2.5..5 about y 5, z 5) x 0..75 and bend 2 (R 2.5..5 about x 75, z 5) y 5..40, both ending at the trimmed base corner (75, 5); the panels mitred by the rule's gap: each runs on past its bend by ext = (R+t) - (t + gap/sqrt2) = 0.732233047, so flange 1 y 0..2.5, z 5..30, x 0..75.732233047 and flange 2 x 77.5..80, z 5..15, y 4.267766953..40 (each t + gap/sqrt2 short of the other's outer face); the mitre runs only as far as flange 2 reaches, so from gap/sqrt2 above its top, z 16.767766953, flange 1 runs out to x 80; minus two d6 through holes at (25,20), (55,20) in the base. A = sum of prism areas - 2 x 5 joint areas (75t, 75t, 35t, 35t, (30 - 16.767766953)t) + hole walls - hole discs",
   "body_count": 1,
-  "volume_mm3": 13667.58243421114,
-  "area_mm2": 11819.540919701749,
+  "volume_mm3": 13808.762651491337,
+  "area_mm2": 11953.823928290742,
   "center_of_mass": [
-    41.80453318288181,
-    13.528550192899141,
-    7.6005102558250845
+    42.17322531699921,
+    13.403014804402034,
+    7.761878809760388
   ],
   "bbox": {
     "min": [

@@ -66,6 +66,8 @@ pub use crate::route::HoleBend;
 pub use crate::route::HoleRefusal;
 pub use crate::route::MIN_BEAD_RADIUS;
 pub use crate::route::ProfileFrame;
+pub use crate::route::SideRun;
+pub use crate::route::SideRuns;
 pub use crate::route::anchor_past_outer_sharp;
 pub use crate::route::bead_against;
 pub use crate::route::bead_flank_angle;
