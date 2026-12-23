@@ -2483,9 +2483,10 @@ fn sweeps_across(k: &Kernel, b: &Brep, faces2: [FaceId; 2]) -> Result<bool> {
 /// `None`, with both surfaces as they were, where that finds no cover, fails, or closes the turn
 /// with no edge for its seam to run along ([`whole_turn_seam`]).
 ///
-/// Each face is tried as the covering one: a piece cut from a half turn still has that half turn's
-/// surface, which grown over 235 degrees beside the piece is a whole turn, while the surface of those
-/// 235 degrees takes in the piece's 54 and leaves the turn open.
+/// Where the turn closes so, each face is tried as the covering one, on the faces' own trims: a piece
+/// cut from a half turn still has that half turn's surface and domain, which with the 235 degrees
+/// beside the piece make a whole turn, while the surface of those 235 degrees takes in the piece's
+/// own 54 and leaves the turn open.
 ///
 /// The cover grows the surfaces it is given, so it is tried on copies standing in the faces, and
 /// done on the surfaces themselves once it is known to hold: an evaluation copy has not all a
@@ -2502,16 +2503,28 @@ fn cover_across_sweeps(
     tol: f64,
 ) -> Result<Option<(f64, Option<FaceId>, Extent2d)>> {
     let [f, g] = faces2;
-    for order in [[f, g], [g, f]] {
-        if let Some(cover) = cover_across_sweeps_by(k, b, e, order, tol)? {
-            return Ok(Some(cover));
+    for (order, refine) in [([f, g], false), ([f, g], true), ([g, f], true)] {
+        match cover_across_sweeps_by(k, b, e, order, tol, refine)? {
+            Across::Cover(cover) => return Ok(Some(cover)),
+            Across::ClosesWithoutSeam => {}
+            Across::No => return Ok(None),
         }
     }
     Ok(None)
 }
 
-/// [`cover_across_sweeps`] with the faces asked in the order given: the first covers the second
-/// where it can.
+/// What [`cover_across_sweeps_by`] finds.
+enum Across {
+    /// The cover, as [`cover_other_coincident_face`] gives it.
+    Cover((f64, Option<FaceId>, Extent2d)),
+    /// A cover that closes the turn with no edge for its seam to run along ([`whole_turn_seam`]).
+    ClosesWithoutSeam,
+    /// No cover.
+    No,
+}
+
+/// [`cover_across_sweeps`] with the faces asked in the order given, the first covering the second
+/// where it can, on their stored domains or, with `refine`, those of their trims.
 ///
 /// # Errors
 ///
@@ -2522,13 +2535,15 @@ fn cover_across_sweeps_by(
     e: EdgeId,
     faces2: [FaceId; 2],
     tol: f64,
-) -> Result<Option<(f64, Option<FaceId>, Extent2d)>> {
+    refine: bool,
+) -> Result<Across> {
     let cover = |b: &mut Brep| {
-        let cover = cover_other_coincident_face(k, b, faces2[0], faces2[1], tol, false)?;
-        match cover.1 {
-            Some(kept) => Ok(whole_turn_seam(k, b, e, faces2, kept)?.then_some(cover)),
-            None => Ok(None),
-        }
+        let cover = cover_other_coincident_face(k, b, faces2[0], faces2[1], tol, refine)?;
+        Ok(match cover.1 {
+            Some(kept) if whole_turn_seam(k, b, e, faces2, kept)? => Across::Cover(cover),
+            Some(_) => Across::ClosesWithoutSeam,
+            None => Across::No,
+        })
     };
     let mut copies = Vec::new();
     for f in faces2 {
@@ -2547,13 +2562,12 @@ fn cover_across_sweeps_by(
         b.sync_face_surface_tolerance(f)?;
     }
     let done = match tried {
-        Ok(Some(_)) => cover(b),
+        Ok(Across::Cover(_)) => cover(b),
         other => other,
     };
     match done {
-        Ok(Some(cover)) => Ok(Some(cover)),
-        Err(err) if is_stop(&err) => Err(err),
-        Ok(None) | Err(_) => Ok(None),
+        Err(err) if !is_stop(&err) => Ok(Across::No),
+        done => done,
     }
 }
 
