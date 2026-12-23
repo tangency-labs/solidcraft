@@ -2483,18 +2483,15 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
                 // A chord of a free-form curve that ends on a line or arc and crosses it again
                 // further on, where the curve itself only touches it (a spline tangent to an arc at
                 // their shared end), crosses it from sampling alone: no cut.
-                let sampled = |c: usize, other: &Shape| {
-                    let chord = shapes.get(c).map(|s| s.1);
-                    let tag = tags.get(c).copied().flatten();
-                    match (chord, tag) {
-                        (Some(chord), Some((ci, k, _, _))) => {
-                            exact.get(&ci).and_then(|ex| ex.get(k)).and_then(|seg| chord_crossing_from_sampling(&chord, seg, other, tol))
-                        }
-                        _ => None,
-                    }
+                // An end on any piece of a path is on the path.
+                let sampled = |c: usize, path: usize| {
+                    let chord = shapes.get(c).map(|s| s.1)?;
+                    let (ci, k, _, _) = tags.get(c).copied().flatten()?;
+                    let seg = exact.get(&ci)?.get(k)?;
+                    paths.get(&path)?.iter().find_map(|&m| chord_crossing_from_sampling(&chord, seg, &shapes.get(m)?.1, tol))
                 };
                 let unsampled = |c: usize| tags.get(c).copied().flatten().is_none();
-                let touch = if unsampled(gj) { sampled(i, gy) } else { None }.or_else(|| if unsampled(gi) { sampled(j, gx) } else { None });
+                let touch = if unsampled(gj) { sampled(i, gj) } else { None }.or_else(|| if unsampled(gi) { sampled(j, gi) } else { None });
                 let mut pts = intersections_within(gx, gy, tol);
                 if let Some(on) = touch {
                     pts.retain(|p| p.dist(on) <= tol * 100.0);
