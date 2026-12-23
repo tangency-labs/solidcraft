@@ -340,6 +340,82 @@ fn a_step_file_can_be_inserted_at_a_matrix() {
     assert!(d.doc.features.is_empty() && d.doc.occurrences.is_empty());
 }
 
+/// `translate` moves the inserted file's component, after `up`, in the same command (one undo
+/// step) and with `split_to_files`; combining it with `matrix` or passing a malformed value is
+/// refused before anything is added.
+#[test]
+fn a_step_file_can_be_inserted_with_translate() {
+    let path = frame_file("translate");
+    let mut s = Session::default();
+    let r = run(&mut s, "file.insert_step", json!({"path": path, "translate": [100.0, -25.0, 10.0]}));
+    // The frame (0..40, 0..34, 0..20) shifted by [100, -25, 10].
+    let (lo, hi) = extent(&s);
+    assert!(near(lo, [100.0, -25.0, 10.0]) && near(hi, [140.0, 9.0, 30.0]), "{lo:?} {hi:?} {r}");
+    assert_eq!(r["transform"][3], json!([100.0, -25.0, 10.0, 1.0]), "{r}");
+    assert_eq!(s.undo.len(), 1);
+
+    // Stood up first ((0..40, -20..0, 0..34)), then translated.
+    let mut d = Session::default();
+    let r = run(&mut d, "file.insert_step", json!({"path": path, "up": "y", "translate": [10.0, 20.0, 30.0]}));
+    let (lo, hi) = extent(&d);
+    assert!(near(lo, [10.0, 0.0, 30.0]) && near(hi, [50.0, 20.0, 64.0]), "{lo:?} {hi:?} {r}");
+    assert_eq!(r["transform"][3], json!([10.0, 20.0, 30.0, 1.0]), "{r}");
+
+    // Object form `{x, y, z}` works as `component.insert_design` accepts it.
+    let mut obj = Session::default();
+    run(&mut obj, "file.insert_step", json!({"path": path, "translate": {"x": 5, "y": -3, "z": 2}}));
+    let (lo, hi) = extent(&obj);
+    assert!(near(lo, [5.0, -3.0, 2.0]) && near(hi, [45.0, 31.0, 22.0]), "{lo:?} {hi:?}");
+
+    // Explicit `null` for the other placement parameter is treated as omitted.
+    let mut m_null = Session::default();
+    run(&mut m_null, "file.insert_step", json!({"path": path, "matrix": null, "translate": [10.0, 0.0, 0.0]}));
+    let (lo, hi) = extent(&m_null);
+    assert!(near(lo, [10.0, 0.0, 0.0]) && near(hi, [50.0, 34.0, 20.0]), "{lo:?} {hi:?}");
+
+    let mut t_null = Session::default();
+    run(&mut t_null, "file.insert_step", json!({"path": path, "matrix": [1, 0, 0, 10, 0, 1, 0, 0, 0, 0, 1, 0], "translate": null}));
+    let (lo, hi) = extent(&t_null);
+    assert!(near(lo, [10.0, 0.0, 0.0]) && near(hi, [50.0, 34.0, 20.0]), "{lo:?} {hi:?}");
+
+    // `split_to_files` forwards the translation placement to `component.insert_design`.
+    let parts = std::path::Path::new(&path).parent().unwrap().join("parts");
+    let _ = std::fs::remove_dir_all(&parts);
+    std::fs::create_dir_all(&parts).unwrap();
+    let mut sp = Session::default();
+    run(
+        &mut sp,
+        "file.insert_step",
+        json!({
+            "path": path,
+            "split_to_files": true,
+            "split_folder": parts.to_string_lossy(),
+            "overwrite": true,
+            "translate": [10.0, 20.0, 30.0],
+        }),
+    );
+    let (lo, hi) = extent(&sp);
+    assert!(near(lo, [10.0, 20.0, 30.0]) && near(hi, [50.0, 54.0, 50.0]), "{lo:?} {hi:?}");
+    let _ = std::fs::remove_dir_all(&parts);
+
+    // Combining `translate` and `matrix` is refused before anything is added.
+    let mut both = Session::default();
+    let e = both
+        .execute("file.insert_step", &json!({"path": path, "matrix": [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0], "translate": [10, 0, 0]}))
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("give either matrix or translate, not both"), "{e}");
+    assert!(both.doc.features.is_empty() && both.doc.occurrences.is_empty());
+
+    // Malformed `translate` values are refused cleanly before anything is added.
+    for bad in [json!([1, 2]), json!("shift"), json!([1, "a", 2]), json!([1e9, 0, 0]), json!([7e8, 7e8, 7e8])] {
+        let mut s = Session::default();
+        let e = s.execute("file.insert_step", &json!({"path": path, "translate": bad})).unwrap_err().to_string();
+        assert!(e.contains("`translate` must be [x, y, z] in mm"), "{bad}: {e}");
+        assert!(s.doc.features.is_empty() && s.doc.occurrences.is_empty(), "{bad}");
+    }
+}
+
 /// Generated body labels become part names, and the saved assembly retains its components
 /// and repeated placements without needing the source file.
 #[test]

@@ -307,7 +307,21 @@ fn schemas_and_the_key_check_agree() {
     );
     assert_keys(
         input_schema_for::<ChamferParams>(),
-        &["angle", "body", "body_name", "body_names", "corner", "distance", "distance2", "edges", "flip", "name", "participants", "tangent_chain"],
+        &[
+            "angle",
+            "body",
+            "body_name",
+            "body_names",
+            "corner",
+            "distance",
+            "distance2",
+            "edges",
+            "flip",
+            "name",
+            "overflow",
+            "participants",
+            "tangent_chain",
+        ],
     );
 }
 
@@ -1195,6 +1209,8 @@ fn chamfer_check_takes_what_the_schema_allows() {
         (json!({"edges": [[0, 0, 0]], "distance": 1, "distance2": null, "angle": null, "flip": null, "body": null, "tangent_chain": null}), true),
         (json!({"edges": [[0, 0, 0]], "distance": 1, "distance2": 1, "angle": 30}), true),
         (json!({"edges": [[0, 0, 0]], "distance": 1, "corner": "chamfer"}), true),
+        (json!({"edges": [[0, 0, 0]], "distance": 1, "overflow": "keep_edges"}), true),
+        (json!({"edges": [[0, 0, 0]], "distance": 1, "overflow": "keep"}), false),
         (json!({"edges": [[0, 0, 0]], "distance": 1, "corner": null}), true),
         (json!({"edges": [[0, 0, 0]], "distance": 1, "corner": "round"}), false),
         (json!({"edges": [[0, 0, 0]], "distance": 1, "corner": 1}), false),
@@ -1492,8 +1508,6 @@ fn revolve_reply_keeps_its_old_shape_whatever_the_check() {
 #[test]
 fn revolve_wrong_typed_keys_are_reported() {
     for (key, value) in [
-        ("direction", json!("negative")),
-        ("direction", json!(true)),
         ("symmetric", json!("yes")),
         ("exact_regions", json!(1)),
         ("angle", json!("  ")),
@@ -1516,12 +1530,13 @@ fn revolve_wrong_typed_keys_are_reported() {
         let mut strict = revolve_rig(ParamCheck::Strict);
         assert!(strict.execute("solid.revolve", &p).is_err(), "{p}");
     }
-    // An angle of the wrong kind is refused by the handler too, never read as left out.
-    for (key, value) in [("angle", json!(true)), ("angle2", json!([]))] {
+    // An angle of the wrong kind, or a direction it does not know, is refused by the handler
+    // too, never read as left out.
+    for (key, value) in [("angle", json!(true)), ("angle2", json!([])), ("direction", json!("negative")), ("direction", json!(true))] {
         let p = json!({"axis": "y", "angle": 30, key: value});
         for level in [ParamCheck::Off, ParamCheck::Warn, ParamCheck::Strict] {
             let e = revolve_rig(level).execute("solid.revolve", &p).err().map(|e| e.to_string()).unwrap_or_default();
-            assert!(e.contains(&format!("`{key}`")), "{p}: {e}");
+            assert!(e.contains(&format!("`{key}`")) || e.contains(&format!("unknown {key} `")), "{p}: {e}");
         }
     }
 }
