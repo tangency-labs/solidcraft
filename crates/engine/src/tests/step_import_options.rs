@@ -722,7 +722,9 @@ fn a_loose_rim_inserted_by_0_69_0_says_it_came_out_differently() {
 /// height 70 with its top rim rounded 10. One rim vertex at a time is moved 0.9 mm: 0.824 mm along
 /// or across the axis and the rest round the rim. Such a part must never be refused as a whole: it
 /// comes in closed, within 1 mm of the part (its area is about 36 300 mm^2, so its volume within
-/// 36 500 mm^3), or as surfaces with a warning.
+/// 36 500 mm^3), or as surfaces with a warning. The vertex where the cylinder meets the rounding
+/// leaves the part's surfaces as they are, so there it also comes in closed with the part's own
+/// volume, `pi (2500*60 + 1600*10 + 80*25 pi + 100*10 - 1000/3)` = 543 337.98 mm^3.
 #[test]
 fn a_rounded_cylinder_with_a_rim_vertex_0_9_mm_off_is_never_refused() {
     use std::f64::consts::PI;
@@ -732,6 +734,7 @@ fn a_rounded_cylinder_with_a_rim_vertex_0_9_mm_off_is_never_refused() {
     std::fs::create_dir_all(&dir).unwrap();
     let (c, s) = (0.8178681931579773, 0.5754056122601738);
     let (along, round) = (0.824, (0.81_f64 - 0.824 * 0.824).sqrt());
+    let mut nearest = f64::INFINITY;
     // The rim vertices where the cylinder meets the rounding, the rounding the top, and the bottom
     // the cylinder: the vertex, its point's line and its height.
     for (vertex, point, z) in [(25, 24, 60.0), (73, 72, 70.0), (32, 31, 0.0)] {
@@ -751,12 +754,16 @@ fn a_rounded_cylinder_with_a_rim_vertex_0_9_mm_off_is_never_refused() {
             if body["closed"] == json!(true) {
                 let volume = body["volume_mm3"].as_f64().unwrap();
                 assert!((volume - exact).abs() < 36_500.0, "#{vertex} {out} {up}: {volume} vs {exact}");
+                if vertex == 25 {
+                    nearest = nearest.min((volume - exact).abs());
+                }
             } else {
                 let warned = reply["warnings"].as_array().is_some_and(|w| w.iter().any(|w| w.as_str().is_some_and(|w| w.contains("surfaces"))));
                 assert!(warned, "#{vertex} {out} {up}: {reply}");
             }
         }
     }
+    assert!(nearest < 0.1, "{nearest} mm^3 off {exact}");
     std::fs::remove_dir_all(dir).unwrap();
 }
 

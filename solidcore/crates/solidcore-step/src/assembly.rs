@@ -1929,7 +1929,14 @@ impl<'t> Assembly<'t> {
             // leave a reader to find that its round faces were not tidied along their seams.
             notes.push(format!("the seams of faces on closed surfaces were not completed, the body keeps its imported trims ({why})"));
         }
-        if let Some((completed, from)) = completion {
+        if let Some((mut completed, from)) = completion {
+            // The completion raises a vertex to several times its gap, past what a record may
+            // carry. The most it may carry covers every gap up to [`MAX_TOLERANCE`]; the record
+            // check below names a larger one.
+            let raised = completed.vertices.iter_mut().map(|v| &mut v.tolerance).chain(completed.edges.iter_mut().map(|e| &mut e.tolerance));
+            for tolerance in raised {
+                *tolerance = tolerance.min(MAX_TOLERANCE);
+            }
             face_origin = from
                 .iter()
                 .map(|&i| face_origin.get(i).copied().ok_or_else(|| pcurve::PeriodicSeamError::InputFaceLost(i).to_string()))
