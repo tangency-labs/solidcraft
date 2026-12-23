@@ -3238,20 +3238,35 @@ pub(crate) fn whole_split_face_points(st: &ModelState, name: &str, p: Vec3, list
     if crate::history_names::whole_name(name) != name {
         return None;
     }
-    let (bi, pieces) = split_face_pieces(st, name)?;
-    let b = st.bodies.get(bi)?;
-    let names = naming::names(b);
+    if !whole_face_name(name) {
+        return None;
+    }
     let is_listed = |part: &String| listed.contains(part) || listed.contains(&crate::history_names::whole_name(part));
-    let mut pieces = pieces;
+    // The faces that are the named one or a piece of it, and those that have it joined into them.
+    let mut found: Option<(usize, Vec<usize>)> = None;
     let mut of_turn: Vec<usize> = Vec::new();
     let mut all_parts = true;
-    for (face, info) in names.info.iter().enumerate().filter(|(_, info)| info.part_of_turn(name)) {
-        all_parts &= info.parts.iter().all(is_listed);
-        of_turn.push(face);
-        if !pieces.contains(&face) {
+    for (bi, b) in st.bodies.iter().enumerate().filter(|(_, b)| !b.body.is_mesh()) {
+        let names = naming::names(b);
+        for (face, info) in names.info.iter().enumerate() {
+            let part = info.part_of_turn(name);
+            if !part && !crate::history_names::matches(&names, face, name).is_some_and(exactly) {
+                continue;
+            }
+            if part {
+                all_parts &= info.parts.iter().all(is_listed);
+                of_turn.push(face);
+            }
+            let (body, pieces) = found.get_or_insert_with(|| (bi, Vec::new()));
+            if *body != bi {
+                return None;
+            }
             pieces.push(face);
         }
     }
+    let (bi, mut pieces) = found.filter(|(_, pieces)| pieces.len() > 1)?;
+    let b = st.bodies.get(bi)?;
+    let names = naming::names(b);
     if !all_parts {
         // Named once a pick, the part was picked piece by piece, all of them. A pick an edit has left on
         // none of them stands for the pieces that are the part's alone, not joined into the wall.
