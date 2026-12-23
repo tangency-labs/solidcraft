@@ -3750,6 +3750,7 @@ impl OffsetExecutive {
         }
         let surfaces = &self.local_surfaces;
         let faces = &self.local_faces;
+        let round = self.carries_round;
         let mut moves = |k: &Kernel, b: &Brep, f: FaceId, v: VertexId| -> Result<f64> {
             let Some(surface) = faces
                 .iter()
@@ -3800,7 +3801,8 @@ impl OffsetExecutive {
                             None => return Ok(false),
                         },
                     };
-                    let extended = match super::reach::extended_by_margin(k, wall, margin) {
+                    let extended = match super::reach::carried_on_by_margin(k, wall, margin, round)
+                    {
                         Ok(extended) => extended,
                         Err(e) if e.is_unported_or_cancelled() => return Err(e),
                         Err(_) => return Ok(false),

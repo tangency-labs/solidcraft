@@ -8757,6 +8757,7 @@
   "ui.plugin_edit_revalidated": "Der Entwurf wurde geändert. Prüfen Sie die Felder und klicken Sie dann erneut auf Anwenden.",
   "ui.plugin_edit_unknown": "Dieser Plugin-Befehl ist nicht verfügbar.",
   "ui.plugin_edit_unset": "Nicht angeben",
+  "ui.plugin_hook_no_answer": "Das Plugin hat seine eigenen Werte nicht gesendet. Prüfen Sie die angezeigten Werte und drücken Sie die Schaltfläche erneut, um sie zu verwenden.",
   "ui.plugin_hook_unavailable": "Plugin-Felder können nicht aktualisiert werden. Die deklarierten Felder werden verwendet.",
   "ui.plugin_hook_waiting": "Plugin-Felder werden aktualisiert…",
   "ui.plugin_importer_remember": "Diese Optionen merken",

@@ -936,6 +936,66 @@ struct IsoLine<'a> {
     /// whether every iso-u integrand is a polynomial of degree 3 at most in v
     /// ([`polynomial_iso_lines`]), integrated by one 3-point Gauss piece ([`gauss3_integrate`])
     polynomial: bool,
+    /// the v range over which every iso-u line is straight between the surface's v knots
+    /// ([`straight_iso_lines`]), each piece then read off its two ends
+    straight_v: Option<(f64, f64)>,
+}
+
+impl<'a> IsoLine<'a> {
+    /// The integrand up the iso-u line at `u` over its piece `v0..v1`, which has no v knot
+    /// of the surface inside it.
+    fn piece(&self, k: &'a Kernel, u: f64, v0: f64, v1: f64) -> Result<OdeIsoCurveLength<'a>> {
+        let (surface, layout) = (self.surface, self.layout);
+        let eval = OdeIsoCurveLength::new(k, surface, u, self.origin, self.thickness, layout);
+        match self.straight_v {
+            Some((lo, hi)) if lo <= v0 && v0 < v1 && v1 <= hi => eval.with_straight_piece(v0, v1),
+            _ => Ok(eval),
+        }
+    }
+}
+
+/// Not upstream: the v range over which `surface`'s iso-u lines are straight between its v
+/// knots, as the face integrand evaluates them, `S_u` being linear in v there too; `None`
+/// where that is not known, or the face has a `thickness` (its integrand reads the offset
+/// surfaces).
+///
+/// It is so where the surface's NURB has degree 1 in v and each row of its control net along
+/// v carries one weight (cylinders, cones, extrusions, ruled thread flanks): the rational
+/// form's denominator `sum N_i(u) w_i` is then a function of u alone, and the numerator,
+/// linear in v, stays linear divided by it. The same holds for the u derivative of both.
+///
+/// The evaluation clamps a v outside the natural domain unless the surface is continued
+/// past it ([`Unclamped`]), so the range is that domain, or every v when it is continued.
+fn straight_iso_lines(k: &Kernel, surface: &Surface, thickness: f64) -> Result<Option<(f64, f64)>> {
+    use crate::nurbs::b_spline_surface::BSplineSurfaceForm;
+    use crate::surface::surface::SurfaceKind;
+    // (written so a NaN thickness is not taken as none)
+    if thickness.partial_cmp(&EFF_ZERO) != Some(core::cmp::Ordering::Less) {
+        return Ok(None);
+    }
+    let base = match surface.kind() {
+        SurfaceKind::BSpline(s) => s,
+        SurfaceKind::Cone(_)
+        | SurfaceKind::SurfOfRevolution(_)
+        | SurfaceKind::SurfOfExtrusion(_) => surface.analytic_base_with_nurb(k)?,
+        _ => return Ok(None),
+    };
+    let Some(net) = base.gw_nurb() else {
+        return Ok(None);
+    };
+    let one_weight = |row: &[crate::nurbs::math::CPoint]| {
+        row.first()
+            .is_some_and(|a| row.iter().all(|c| c.w.to_bits() == a.w.to_bits()))
+    };
+    if net.q() != 1 || base.form() == BSplineSurfaceForm::Polynomial || !net.rows().all(one_weight)
+    {
+        return Ok(None);
+    }
+    if base.continues_past_domain() {
+        return Ok(Some((f64::NEG_INFINITY, f64::INFINITY)));
+    }
+    let domain = base.natural_uv_domain();
+    Ok(Some((domain.v_min(), domain.v_max())))
 }
 
 /// Not upstream (tangency-labs/solidcore#3325): whether every iso-u integrand of a face on
@@ -1033,25 +1093,26 @@ fn trim_integrand(
     if lo == hi {
         return Ok(());
     }
-    let eval = OdeIsoCurveLength::new(k, iso.surface, p0.x, iso.origin, iso.thickness, iso.layout);
     let mut v0 = lo;
-    let mut integrand = |v: f64, g: &mut [f64]| -> Result<()> {
-        eval.evaluate(v, scratch)?;
-        for (d, x) in g.iter_mut().zip(scratch.iter().skip(1)) {
-            *d = *x;
-        }
-        Ok(())
-    };
     // the 15-point rule: an iso-u line up a smooth surface that is no polynomial (a sphere's
     // rational form, a cylinder's quarter turn) takes the 7-point rule's pieces about as
     // often as upstream's Runge-Kutta steps; the 15-point rule, exact to degree 22, a fifth
     // of the evaluations on a sphere at the app's accuracy. A polynomial line of degree 3 at
-    // most (a plane's, `polynomial_iso_lines`) one 3-point Gauss piece, exact to degree 5.
+    // most (a plane's, `polynomial_iso_lines`), or of degree 4 up a cylinder or a cone, one
+    // 3-point Gauss piece, exact to degree 5.
     for v1 in surface_knots_inside(k, iso.surface, SurfParamType::V, lo, hi)?
         .into_iter()
         .chain(core::iter::once(hi))
     {
-        if iso.polynomial {
+        let eval = iso.piece(k, p0.x, v0, v1)?;
+        let mut integrand = |v: f64, g: &mut [f64]| -> Result<()> {
+            eval.evaluate(v, scratch)?;
+            for (d, x) in g.iter_mut().zip(scratch.iter().skip(1)) {
+                *d = *x;
+            }
+            Ok(())
+        };
+        if iso.polynomial || eval.is_polynomial() {
             gauss3_integrate(k, (v0, v1), dy, &mut integrand)?;
         } else {
             kronrod15_integrate(k, v0, v1, iso.accuracy, iso.scale, dy, &mut integrand)?;
@@ -1493,6 +1554,7 @@ pub fn boundary_properties(
         accuracy: accuracy / 10.0,
         scale: &scale,
         polynomial: polynomial_iso_lines(surface, trims, base_v, thickness),
+        straight_v: straight_iso_lines(k, surface, thickness)?,
     };
 
     let bands = Bands {
@@ -1667,24 +1729,22 @@ fn integrate_piece(
             // cell, the 7-point rule 49 (#14460). Its nodes are inside each piece, so neither
             // level reads an integrand on the far side of a knot.
             kronrod_integrate(k, *a, *b, iso.accuracy, iso.scale, out, |u, dy| {
-                let eval = OdeIsoCurveLength::new(
-                    k,
-                    iso.surface,
-                    u,
-                    iso.origin,
-                    iso.thickness,
-                    iso.layout,
-                );
                 // (the band's height, piece by piece between any v knots inside it)
                 let mut v0 = *lo;
                 for v1 in v_knots.iter().copied().chain(core::iter::once(*hi)) {
-                    kronrod_integrate(k, v0, v1, iso.accuracy, iso.scale, dy, |v, g| {
+                    let eval = iso.piece(k, u, v0, v1)?;
+                    let integrand = |v: f64, g: &mut [f64]| {
                         eval.evaluate(v, &mut scratch)?;
                         for (d, x) in g.iter_mut().zip(scratch.iter().skip(1)) {
                             *d = *x;
                         }
                         Ok(())
-                    })?;
+                    };
+                    if eval.is_polynomial() {
+                        gauss3_integrate(k, (v0, v1), dy, integrand)?;
+                    } else {
+                        kronrod_integrate(k, v0, v1, iso.accuracy, iso.scale, dy, integrand)?;
+                    }
                     v0 = v1;
                 }
                 Ok(())
@@ -4833,6 +4893,156 @@ mod tests {
         }
         assert_eq!(caps, 2);
     }
+    /// A surface of degree 2 in u and 1 in v over `[0, 1] x [0, 2]` with a v knot at 1, its
+    /// rulings twisted; `weights` along u, times `end` on the last v row.
+    fn twisted(weights: [f64; 3], end: f64) -> Surface {
+        use crate::nurbs::b_spline_curve::p1::KnotType;
+        use crate::nurbs::b_spline_surface::{
+            BSplineSurface, BSplineSurfaceForm, CanonicalSurfaceData,
+        };
+        let mut points = Vec::new();
+        let mut w = Vec::new();
+        for (i, wi) in weights.into_iter().enumerate() {
+            let x = i as f64;
+            for (j, wj) in [1.0, 1.0, end].into_iter().enumerate() {
+                let v = j as f64;
+                points.push(Point3::new(
+                    x + 0.3 * v,
+                    x * x * (1.0 - v),
+                    2.0 * v + 0.4 * x * v * v,
+                ));
+                w.push(wi * wj);
+            }
+        }
+        BSplineSurface::create_canonical(&CanonicalSurfaceData {
+            u_degree: 2,
+            v_degree: 1,
+            control_points: &points,
+            form: BSplineSurfaceForm::default(),
+            u_multiplicities: &[3, 3],
+            v_multiplicities: &[2, 1, 2],
+            u_knots: &[0.0, 1.0],
+            v_knots: &[0.0, 1.0, 2.0],
+            knot_type: KnotType::default(),
+            weights: Some(&w),
+            uv_domain: None,
+        })
+        .unwrap()
+        .into()
+    }
+
+    /// An iso-u line read off its piece's two ends has the integrand the surface's own
+    /// evaluation gives, to rounding, all along the piece and in every component: on a
+    /// cylinder, a cone and a ruled surface that twists, up to a v knot from below and on
+    /// from it. Lines that are not straight, or run past the domain the evaluation clamps
+    /// to, or belong to a thick face, are not read so.
+    #[test]
+    fn a_straight_iso_line_is_read_off_its_ends() {
+        let mut k = Kernel::default();
+        let mut surfaces = vec![twisted([1.0, 0.6, 1.7], 1.0)];
+        for b in curved_bodies(&mut k) {
+            for f in faces(&b).unwrap() {
+                surfaces.push(
+                    crate::topology::face::p2::surface(&b, f)
+                        .unwrap()
+                        .unwrap()
+                        .clone(),
+                );
+            }
+        }
+        let layout = PrecisePropertyLayout::new(PPF_ALL);
+        let mut straight_surfaces = 0;
+        let mut polynomial_pieces = 0;
+        for surface in &surfaces {
+            let Some((lo, hi)) = straight_iso_lines(&k, surface, 0.0).unwrap() else {
+                continue;
+            };
+            straight_surfaces += 1;
+            assert_eq!(straight_iso_lines(&k, surface, 0.1).unwrap(), None);
+            assert_eq!(straight_iso_lines(&k, surface, f64::NAN).unwrap(), None);
+            let iso = IsoLine {
+                surface,
+                origin: Point3::new(0.2, -0.7, 0.4),
+                thickness: 0.0,
+                layout: &layout,
+                accuracy: 1e-10,
+                scale: &[],
+                polynomial: false,
+                straight_v: Some((lo, hi)),
+            };
+            let domain = surface.natural_uv_domain_with_nurb(&k).unwrap();
+            let mut breaks = vec![lo];
+            breaks.extend(surface_knots_inside(&k, surface, SurfParamType::V, lo, hi).unwrap());
+            breaks.push(hi);
+            for iu in 0..=8 {
+                let u = domain.u_min() + (domain.u_max() - domain.u_min()) * f64::from(iu) / 8.0;
+                let plain =
+                    OdeIsoCurveLength::new(&k, surface, u, iso.origin, iso.thickness, &layout);
+                for ends in breaks.windows(2) {
+                    let (v0, v1) = (ends[0], ends[1]);
+                    let line = iso.piece(&k, u, v0, v1).unwrap();
+                    if line.is_polynomial() {
+                        polynomial_pieces += 1;
+                        // one 3-point Gauss piece of it is the surface's own integral
+                        let n = layout.num_components;
+                        let mut one = vec![0.0; n];
+                        let mut many = vec![0.0; n];
+                        let mut row = vec![0.0; n + 1];
+                        gauss3_integrate(&k, (v0, v1), &mut one, |v, g| {
+                            line.evaluate(v, &mut row)?;
+                            g.copy_from_slice(&row[1..]);
+                            Ok(())
+                        })
+                        .unwrap();
+                        let scale = vec![1.0; n];
+                        kronrod15_integrate(&k, v0, v1, 1e-12, &scale, &mut many, |v, g| {
+                            plain.evaluate(v, &mut row)?;
+                            g.copy_from_slice(&row[1..]);
+                            Ok(())
+                        })
+                        .unwrap();
+                        let size = many.iter().fold(1.0_f64, |m, x| m.max(x.abs()));
+                        for (a, b) in one.iter().zip(&many) {
+                            assert!((a - b).abs() <= 1e-13 * size, "u {u}: {a} vs {b}");
+                        }
+                    }
+                    for iv in 1..8 {
+                        let v = v0 + (v1 - v0) * f64::from(iv) / 8.0;
+                        let mut want = vec![0.0; layout.num_components + 1];
+                        let mut got = want.clone();
+                        plain.evaluate(v, &mut want).unwrap();
+                        line.evaluate(v, &mut got).unwrap();
+                        let size = want.iter().fold(1.0_f64, |m, x| m.max(x.abs()));
+                        for (g, w) in got.iter().zip(&want) {
+                            assert!((g - w).abs() <= 1e-13 * size, "u {u} v {v}: {g} vs {w}");
+                        }
+                    }
+                }
+            }
+            // a piece that leaves the range is evaluated on the surface, clamped
+            let past = iso.piece(&k, domain.u_min(), lo, hi + 1.0).unwrap();
+            let plain = OdeIsoCurveLength::new(
+                &k,
+                surface,
+                domain.u_min(),
+                iso.origin,
+                iso.thickness,
+                &layout,
+            );
+            let mut want = vec![0.0; layout.num_components + 1];
+            let mut got = want.clone();
+            plain.evaluate(hi + 0.5, &mut want).unwrap();
+            past.evaluate(hi + 0.5, &mut got).unwrap();
+            assert_eq!(got, want);
+        }
+        // the ruled surface, the cylinder's wall and the cone's
+        assert_eq!(straight_surfaces, 3);
+        // the last two at each of the nine u, and nowhere on the twisted one
+        assert_eq!(polynomial_pieces, 18);
+        // weights that change along v bend the parameter along the ruling
+        let uneven = twisted([1.0, 0.6, 1.7], 2.0);
+        assert_eq!(straight_iso_lines(&k, &uneven, 0.0).unwrap(), None);
+    }
     /// A strip's correspondence keeps its ends and the points where it bends: a line keeps
     /// only its ends, one kink only it, a curve every point, and a table of no width in the
     /// trim's parameter every point.
@@ -5052,6 +5262,7 @@ mod tests {
             accuracy: 1e-10,
             scale: &scale,
             polynomial: false,
+            straight_v: None,
         };
         let trim = Curve::from(crate::curve::line::Line::from_points(
             Point3::new(0.5, f64::NAN, 0.0),
