@@ -2759,6 +2759,7 @@ fn insert(s: &mut Session, p: &Value) -> Result<Value> {
         Some(_) => Some(super::component::component(s, p, "parent", cmd)?),
     };
     let mut seats = Vec::new();
+    let into_hole = goes_into_hole(&sh);
     if has_picks {
         let picks = structured_picks(p, cmd)?;
         let world = s.world_state()?;
@@ -2766,7 +2767,7 @@ fn insert(s: &mut Session, p: &Value) -> Result<Value> {
         let placed = s.placed_document();
         let placements = placed.body_frames_with_source(&st);
         for (i, pick) in picks.iter().enumerate() {
-            let (wall, host, origin) = resolve_insert_pick(s, &world, &st, &placed, &placements, pick, i, cmd)?;
+            let (wall, host, origin) = resolve_insert_pick(s, &world, &st, &placed, &placements, pick, i, into_hole, cmd)?;
             add_seat(&mut seats, i, host, wall, origin);
         }
     } else {
@@ -2780,11 +2781,12 @@ fn insert(s: &mut Session, p: &Value) -> Result<Value> {
                 None => hole_wall_in(scene.as_ref(), a)?,
             };
             let (wall, host, flat) = match found {
+                Some((wall, path)) if into_hole => (shank_seat(wall, i, cmd)?, path, None),
                 Some((wall, path)) => (wall, path, None),
                 None => {
                     let path = super::joints::placement_at(s, a).ok_or_else(|| bad(cmd, "no body at `at` (pick a hole's rim or wall)"))?;
                     let flat = outward_normal(s, &path, a);
-                    (HoleWall { at: a, seat: a, axis: None, ends: None, open: true, radius: 0.0 }, path, flat)
+                    (HoleWall::flat(a), path, flat)
                 }
             };
             add_seat(&mut seats, i, host, wall, SeatOrigin::At(flat));
@@ -3249,11 +3251,27 @@ struct HoleWall {
     ends: Option<[Vec3; 2]>,
     /// The picked rim opens onto air, not onto the floor of a blind hole.
     open: bool,
+    /// Where `at` and `seat` lie seen from the hole's other end, when the picked end is a blind
+    /// floor and that other end opens onto air: as far in from it as they are from the floor.
+    mouth: Option<(Vec3, Vec3)>,
+    /// The material lies outside the wall: a hole, not a boss or a shaft.
+    internal: bool,
     /// The wall's radius (0 when the pick is not on a hole).
     radius: f64,
 }
 
 impl HoleWall {
+    /// A seat on a flat face at `at`, not on a hole.
+    fn flat(at: Vec3) -> HoleWall {
+        HoleWall { at, seat: at, axis: None, ends: None, open: true, mouth: None, internal: false, radius: 0.0 }
+    }
+
+    /// The same wall seen from its open end, when the picked end is a blind floor ([`Self::mouth`]).
+    fn at_mouth(&self) -> Option<HoleWall> {
+        let (at, seat) = self.mouth.filter(|_| !self.open)?;
+        Some(HoleWall { at, seat, open: true, mouth: None, ..*self })
+    }
+
     fn origin(&self, path: &[u64], flat: Option<Vec3>) -> Value {
         let occurrence = path.last().copied().unwrap_or(0);
         let mut o = match flat {
@@ -3310,8 +3328,27 @@ enum SeatOrigin {
     At(Option<Vec3>),
 }
 
+/// A part with a shank (a screw, a shoulder screw, a set screw or a pin) goes into a hole. A nut,
+/// a washer or a bearing can also go onto a shaft or a boss.
+fn goes_into_hole(sh: &Shape) -> bool {
+    matches!(sh, Shape::Screw { .. } | Shape::Shoulder { .. } | Shape::Rod { .. })
+}
+
+/// For a part that [`goes_into_hole`], the seat a picked cylinder gives: a boss or a shaft is
+/// refused, since the shank would go into its material, and a blind hole's floor gives way to the
+/// hole's open end, where the head comes to rest (#35664).
+fn shank_seat(wall: HoleWall, index: usize, cmd: &str) -> Result<HoleWall> {
+    if wall.axis.is_some() && !wall.internal {
+        return Err(bad(
+            cmd,
+            format!("pick {} is on a boss or a shaft, not in a hole: a screw or a pin goes into a hole (pick the hole's wall or rim)", index + 1),
+        ));
+    }
+    Ok(wall.at_mouth().unwrap_or(wall))
+}
+
 /// Resolve a structured face or edge pick to a bore seat (binding directly to its named face when
-/// available) or a flat-face seat.
+/// available) or a flat-face seat. `into_hole`: the part [`goes_into_hole`].
 #[allow(clippy::too_many_arguments)]
 fn resolve_insert_pick(
     s: &Session,
@@ -3321,12 +3358,14 @@ fn resolve_insert_pick(
     placements: &[(String, String, u64, Vec<u64>, solidcraft_doc::Mat)],
     pick: &BorePick,
     index: usize,
+    into_hole: bool,
     cmd: &str,
 ) -> Result<(HoleWall, Vec<u64>, SeatOrigin)> {
     let body = world.body(&pick.body).ok_or_else(|| bad(cmd, format!("no body `{}`", pick.body)))?;
     let (_, source, component, path, _) =
         placements.iter().find(|(name, ..)| name == &pick.body).ok_or_else(|| bad(cmd, "the picked placement is missing"))?;
     if let Some((wall, face)) = picked_wall(body, pick, false) {
+        let wall = if into_hole { shank_seat(wall, index, cmd)? } else { wall };
         let origin = named_bore_origin(s, placed, st, source, *component, path, &wall, face, cmd).map_or(SeatOrigin::At(None), SeatOrigin::Named);
         return Ok((wall, path.clone(), origin));
     }
@@ -3347,7 +3386,7 @@ fn resolve_insert_pick(
         if let Some(solidcraft_kernel::FaceSurface::Plane { normal, .. }) = solidcraft_kernel::face_surface(&body.body, face)
             && let Some(on) = body.body.point_lies_on_face(face, pick.point.0, tol).ok().flatten()
         {
-            let wall = HoleWall { at: on, seat: on, axis: None, ends: None, open: true, radius: 0.0 };
+            let wall = HoleWall::flat(on);
             return Ok((wall, path.clone(), SeatOrigin::At(Some(normal.vec()))));
         }
     }
@@ -3569,17 +3608,15 @@ fn add_seat<K: PartialEq, T>(seats: &mut Vec<(usize, K, HoleWall, T)>, index: us
 fn wall_from_cylinder(body: &solidcraft_kernel::Body, c: solidcraft_kernel::CylinderFace, q: Vec3) -> HoleWall {
     let axis = Vec3::from(c.axis);
     let along = (q - c.axis_point).dot(axis);
-    let end = if along - c.start < c.end - along { c.start } else { c.end };
+    let nearer = usize::from(along - c.start >= c.end - along);
+    let ends = [c.axis_point + axis * c.start, c.axis_point + axis * c.end];
     // At an open rim the centre lies in free space; at a blind floor it lies on the face.
-    let rim_center = c.axis_point + axis * end;
-    HoleWall {
-        at: q,
-        seat: c.axis_point + axis * along,
-        axis: Some(axis),
-        ends: Some([c.axis_point + axis * c.start, c.axis_point + axis * c.end]),
-        open: matches!(body.classify_point(rim_center), Ok(solidcraft_kernel::PointClass::Outside)),
-        radius: c.radius,
-    }
+    let opens = |rim_center| matches!(body.classify_point(rim_center), Ok(solidcraft_kernel::PointClass::Outside));
+    let open = opens(ends[nearer]);
+    // The station as far in from the other end as `along` is from the nearer one.
+    let mirrored = c.start + c.end - along;
+    let mouth = (!open && opens(ends[1 - nearer])).then(|| (q + axis * (mirrored - along), c.axis_point + axis * mirrored));
+    HoleWall { at: q, seat: c.axis_point + axis * along, axis: Some(axis), ends: Some(ends), open, mouth, internal: c.internal, radius: c.radius }
 }
 
 /// Follow the narrow rim of an internal cone to the bore that shares it.
@@ -3705,7 +3742,7 @@ fn curved_mouth(body: &solidcraft_doc::ModelBody, pick: &BorePick) -> Option<(Ho
             .min_by(|a, b| (a.0 - along).abs().total_cmp(&(b.0 - along).abs()))?;
         let seat = origin + axis * end_at;
         let ends = Some([origin + axis * start, origin + axis * end]);
-        Some((HoleWall { at: seat, seat, axis: Some(axis), ends, open: true, radius }, outward))
+        Some((HoleWall { at: seat, seat, axis: Some(axis), ends, open: true, mouth: None, internal: true, radius }, outward))
     })
 }
 

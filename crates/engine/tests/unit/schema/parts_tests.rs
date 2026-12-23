@@ -326,3 +326,70 @@ fn every_pick_of_a_curved_mouth_seats_the_head_at_the_mouth() {
         assert!((bounds.min.z - 9.0).abs() < 0.05 && (bounds.max.z - 30.0).abs() < 0.05, "{rim}: {bounds:?}");
     }
 }
+
+/// #35664: a screw is not put into a boss or into the outside of a solid cylinder, picked as a
+/// face or as a point, and a blind hole's floor rim seats its head on the hole's mouth, not on the
+/// floor with the head in the material. A washer still goes onto the boss.
+#[test]
+fn a_screw_keeps_out_of_a_boss_and_seats_on_a_blind_holes_mouth_from_its_floor() {
+    use solidcraft_engine::geom::prelude::*;
+    let screw = |picks: Value| json!({"family": "socket_head_cap_screw", "size": "M5", "length": 16, "picks": picks});
+    let screw_at = |at: [f64; 3]| json!({"family": "socket_head_cap_screw", "size": "M5", "length": 16, "at": [at]});
+    let cylinder_face = |s: &Session, radius_below: f64| {
+        let world = s.world_state().unwrap();
+        let body = &world.bodies[0];
+        let face = (0..64)
+            .find(|f| matches!(solidcraft_kernel::face_surface(&body.body, *f), Some(solidcraft_kernel::FaceSurface::Cylinder { radius, .. }) if radius < radius_below))
+            .unwrap();
+        (body.name.clone(), face)
+    };
+    let refused = |s: &mut Session, p: Value| {
+        let error = s.execute("parts.fastener", &p).unwrap_err().to_string();
+        assert!(error.contains("is on a boss or a shaft"), "{p}: {error}");
+    };
+
+    // A Ø6 boss 10 high on a 10 mm plate.
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"corner": [-25, -25, 0], "length": 50, "width": 50, "height": 10}));
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 10], "radius": 3, "height": 10, "axis": "Z", "operation": "join"}));
+    let (body, face) = cylinder_face(&s, 4.0);
+    refused(&mut s, screw(json!([{"body": body, "type": "face", "index": face, "point": [3, 0, 15]}])));
+    refused(&mut s, screw_at([3.0, 0.0, 15.0]));
+    let washer = run(
+        &mut s,
+        "parts.fastener",
+        json!({"family": "washer", "size": "M6", "picks": [{"body": body, "type": "face", "index": face, "point": [3, 0, 15]}]}),
+    );
+    assert!(washer["joint"].is_u64(), "{washer}");
+
+    // The outside of a solid cylinder R 25 along Y.
+    let mut s = crate::session();
+    run(&mut s, "solid.cylinder", json!({"radius": 25, "height": 60, "axis": "Y"}));
+    let (body, face) = cylinder_face(&s, 30.0);
+    refused(&mut s, screw(json!([{"body": body, "type": "face", "index": face, "point": [25, 30, 0]}])));
+
+    // A Ø6 x 20 blind hole from the top of a 30 mm block: the floor at z = 10, the mouth at 30.
+    let block = || {
+        let mut s = crate::session();
+        run(&mut s, "solid.box", json!({"corner": [-25, -25, 0], "length": 50, "width": 50, "height": 30}));
+        run(&mut s, "solid.hole", json!({"position": [0, 0, 30], "diameter": 6, "depth": 20}));
+        s
+    };
+    let floor_rim = |s: &Session| {
+        let world = s.world_state().unwrap();
+        let body = &world.bodies[0];
+        let edge = (0..64).find(|e| solidcraft_kernel::edge_circle(&body.body, *e).is_some_and(|c| (c.center.z - 10.0).abs() < 1e-6)).unwrap();
+        (body.name.clone(), edge)
+    };
+    let mut picked = block();
+    let (body, edge) = floor_rim(&picked);
+    run(&mut picked, "parts.fastener", screw(json!([{"body": body, "type": "edge", "index": edge, "point": [3, 0, 10]}])));
+    let mut at = block();
+    run(&mut at, "parts.fastener", screw_at([3.0, 0.0, 10.0]));
+    for s in [&picked, &at] {
+        let world = s.world_state().unwrap();
+        let placed = world.bodies.iter().find(|b| b.name != body).unwrap().mesh().bounds();
+        // The head is 5 mm high and the shank 16 mm long, from the mouth at z = 30.
+        assert!((placed.min.z - 14.0).abs() < 0.05 && (placed.max.z - 35.0).abs() < 0.05, "{placed:?}");
+    }
+}
