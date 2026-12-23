@@ -2002,6 +2002,14 @@ fn body_frame(s: &solidcraft_engine::Session, name: &str, frame: &Mat) -> Mat {
     s.doc.body_frames(&st).into_iter().find(|(world, ..)| world == name).map_or(*frame, |(.., m)| m)
 }
 
+/// The name the sheet a feature calls `body` is shown under, and the frame it is shown in, with the
+/// moves not captured yet; `body` and the feature's own `frame` where the model has no such sheet.
+fn sheet_frame(s: &solidcraft_engine::Session, body: &str, frame: &Mat) -> (String, Mat) {
+    let frames = s.placed_document().body_frames_with_source(&s.model.state());
+    let sheet = frames.iter().find(|(world, ..)| world == body).or_else(|| frames.iter().find(|(_, source, ..)| source == body));
+    sheet.map_or_else(|| (body.to_string(), *frame), |(world, .., m)| (world.clone(), *m))
+}
+
 /// The dialog for editing a surface feature.
 /// `frame` maps the feature's component frame to the world, for an axis stored as a line.
 pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: &[String]) -> Option<(Kind, Vec<SelInput>, Map<String, Value>)> {
@@ -2316,8 +2324,13 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
             (Surf::simple_restore(kind)?, fill)
         }
         FeatureKind::SurfaceInset { body, keep, .. } => {
-            // Each keep point comes back as a place on the face, as Trim's do.
-            let places = keep.iter().filter_map(|p| crate::dialogs::face_sel(s, p.0)).collect();
+            // Each keep point comes back as a place on the inset sheet, as Trim's do: saved in that
+            // sheet's frame, it is looked up where the sheet is shown, and on no other body.
+            let (shown, placed) = sheet_frame(s, body, frame);
+            let places = keep
+                .iter()
+                .filter_map(|p| crate::dialogs::face_sel_shown_on(s, Some(&shown), solidcraft_engine::doc::apply_point(&placed, p.0)))
+                .collect();
             (Surf::simple_restore(kind)?, vec![vec![Sel::Body { name: body.to_string() }], places])
         }
         FeatureKind::SurfaceFillet { a, b, .. } | FeatureKind::SurfaceChamfer { a, b, .. } => {
@@ -2465,11 +2478,7 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
             // The frame the trimmed sheet is shown in, with the moves not captured yet: Surface
             // Trim saves its fixed plane and its points to keep in the sheet's own frame (#32940),
             // and `surface.trim` takes what the dialog sends back out of this frame again.
-            let sheet_frame = || {
-                let frames = s.placed_document().body_frames_with_source(&s.model.state());
-                let sheet = frames.iter().find(|(world, ..)| world == body).or_else(|| frames.iter().find(|(_, source, ..)| source == body));
-                sheet.map_or(*frame, |(.., m)| *m)
-            };
+            let sheet_frame = || sheet_frame(s, body, frame).1;
             // The points to keep, of the trimmed sheet and of a mutual trim's other sheets, are
             // saved in the trimmed sheet's frame: they are looked up where that frame shows them,
             // a move not captured yet included. Placed by each body's saved frame instead, a point

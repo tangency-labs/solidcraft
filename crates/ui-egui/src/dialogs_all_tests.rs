@@ -2935,6 +2935,53 @@ fn trim_editor_keeps_a_fixed_plane_on_a_sheet_in_another_component() {
     }
 }
 
+/// Edit Feature, from the root, of an inset of a sheet in a moved part: the keep point comes back on
+/// the sheet, a move not captured yet included, also where a box in the root has its top face where
+/// the sheet lay before the move. OK without a change keeps the 40 x 30 sheet inset by 5, 600.
+#[test]
+fn inset_editor_keeps_its_point_on_a_sheet_in_a_moved_part() {
+    use solidcraft_engine::doc::apply_point;
+
+    for case in 0..8 {
+        let (turned, nudged, boxed) = (case & 1 != 0, case & 2 != 0, case & 4 != 0);
+        let what = format!("turned {turned}, nudged {nudged}, a box where it lay {boxed}");
+        let mut h = Harness::new();
+        if boxed {
+            h.app.run("solid.box", json!({"length":40,"width":30,"height":25,"corner":[0,0,0],"body_name":"Other"})).unwrap();
+        }
+        h.app.run("component.create", json!({"name":"Part","grounded":false})).unwrap();
+        h.app.run("solid.box", json!({"length":40,"width":30,"height":20,"corner":[0,0,0],"body_name":"Block"})).unwrap();
+        h.app.run("surface.offset", json!({"faces":[[20,15,20]],"body":"Block","distance":5,"body_name":"Sheet"})).unwrap();
+        h.app.run("occurrence.move", json!({"occurrence":"Part:1","translate":[50,0,0],"capture":true})).unwrap();
+        if turned {
+            h.app.run("occurrence.move", json!({"occurrence":"Part:1","axis":[0,0,1],"angle":"90 deg","capture":true})).unwrap();
+        }
+        if nudged {
+            h.app.run("occurrence.move", json!({"occurrence":"Part:1","translate":[4,4,3],"capture":false})).unwrap();
+        }
+        let frame = h.app.session.active_component_frame();
+        h.app.run("component.activate", json!({"component":"root"})).unwrap();
+        let keep = apply_point(&frame, Vec3::new(20.0, 15.0, 25.0));
+        let id = h.app.run("surface.inset", json!({"body":"Sheet","keep":[pt(keep)],"distance":5})).unwrap()["feature"].as_u64().unwrap();
+        let area = |h: &mut Harness| {
+            let measured = h.app.run("inspect.measure", json!({})).unwrap();
+            let sheet = measured["bodies"].as_array().unwrap().iter().find(|b| b["name"] == "Sheet").unwrap();
+            sheet["area_mm2"].as_f64().unwrap()
+        };
+        assert!((area(&mut h) - 600.0).abs() < 1e-5, "new inset: {what}");
+        h.app.edit_feature(id);
+        let picks = &h.app.dialog.as_ref().unwrap().inputs[1].items;
+        assert!(matches!(picks.as_slice(), [Sel::Face { body, point, .. }] if body == "Sheet" && point.dist(keep) < 1e-6), "{what}: {picks:?}");
+        let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+        crate::dialogs::roll_marker(&mut h.app, None).unwrap();
+        for (name, sent) in commands {
+            h.app.run(&name, sent.clone()).unwrap_or_else(|e| panic!("{what}: {name} {sent}: {e:?}"));
+        }
+        let after = area(&mut h);
+        assert!((after - 600.0).abs() < 1e-5, "{what}: {after} mm2 after OK");
+    }
+}
+
 /// Edit Feature, from the root, of a trim of three sheets (#34049) that sit in a moved part:
 /// the third sheet's point to keep is saved in the trimmed sheet's frame, as the first other
 /// sheet's is, and the window sends it back where it is shown. OK without a change keeps the
