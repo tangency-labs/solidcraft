@@ -214,7 +214,7 @@ impl ShapingContext {
     }
 }
 
-/// SolidCraft: the one face that draws the Chinese and Japanese text of a paragraph.
+/// `SolidCraft`: the one face that draws the Chinese and Japanese text of a paragraph.
 ///
 /// Chosen char by char, a Chinese word would mix faces: a Japanese font earlier in the
 /// fallback chain has some of its chars, and a Chinese font the rest.
@@ -254,7 +254,7 @@ impl HanFace {
         let chars = job.text[paragraph.clone()]
             .chars()
             .filter(|c| is_han_or_kana_text(*c));
-        let face = fonts.resolve_shared_face(family, chars);
+        let face = fonts.resolve_shared_face(family, &chars);
         *last = Some(Self {
             paragraph,
             family,
@@ -573,6 +573,7 @@ fn emit_continuation_glyphs(
 }
 
 // Ignores the Y coordinate.
+#[expect(clippy::too_many_arguments)] // SolidCraft: `han_face`
 fn layout_section(
     fonts: &mut FontsImpl,
     shape_buffer: &mut harfrust::Buffer,
@@ -1636,7 +1637,7 @@ impl RowBreakCandidates {
 /// This is acceptable for scripts with similar shaping rules, but would
 /// need script-aware splitting once RTL/bidi support is added.
 ///
-/// SolidCraft: `han_face`, if any, draws the Chinese and Japanese text (see [`HanFace`]).
+/// `SolidCraft`: `han_face`, if any, draws the Chinese and Japanese text (see [`HanFace`]).
 ///
 /// Results are appended to `out` (which is cleared first) to allow
 /// the caller to reuse the allocation across calls.

@@ -188,14 +188,14 @@ impl Family {
         })
     }
 
-    /// SolidCraft: the first face in the fallback chain that has every one of `chars`, if any.
+    /// `SolidCraft`: the first face in the fallback chain that has every one of `chars`, if any.
     ///
     /// `None` when `chars` is empty.
     pub fn resolve_shared(
         &mut self,
         faces: &mut FaceStore,
         providers: &mut FontProviders,
-        chars: impl Iterator<Item = char> + Clone,
+        chars: &(impl Iterator<Item = char> + Clone),
     ) -> Option<FontFaceKey> {
         // Asks the providers for the chars that no face has yet, so the chain is complete below.
         let mut first = None;

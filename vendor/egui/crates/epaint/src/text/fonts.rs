@@ -638,11 +638,11 @@ impl FontsImpl {
         self.families[family.0].resolve_cluster(&mut self.faces, &mut self.font_providers, cluster)
     }
 
-    /// SolidCraft: the first face of `family` that has every one of `chars`, if any.
+    /// `SolidCraft`: the first face of `family` that has every one of `chars`, if any.
     pub fn resolve_shared_face(
         &mut self,
         family: FamilyKey,
-        chars: impl Iterator<Item = char> + Clone,
+        chars: &(impl Iterator<Item = char> + Clone),
     ) -> Option<FontFaceKey> {
         self.families[family.0].resolve_shared(&mut self.faces, &mut self.font_providers, chars)
     }

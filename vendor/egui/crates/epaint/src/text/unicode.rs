@@ -78,7 +78,7 @@ pub(super) fn is_cjk(c: char) -> bool {
     is_cjk_ideograph(c) || is_kana(c)
 }
 
-/// SolidCraft: text that Chinese and Japanese fonts share: ideographs, kana,
+/// `SolidCraft`: text that Chinese and Japanese fonts share: ideographs, kana,
 /// CJK punctuation and full-width forms.
 #[inline]
 pub(super) fn is_han_or_kana_text(c: char) -> bool {
