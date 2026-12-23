@@ -175,7 +175,7 @@ enum Of {
 
 /// An operand of a step left unchecked: its record, or the body another kernel holds, whose
 /// record is read only should the step's result fail its check.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 enum Operand {
     Record(Arc<Record>),
     Held(Arc<crate::held::HeldCell>),
@@ -209,15 +209,26 @@ impl Unchecked {
 
     /// The step's operands, taken (once), when this is `record`'s.
     fn take(&self, record: &crate::body::RecordCell) -> Option<Vec<Operand>> {
-        let mine = match (&self.of, record) {
-            (Of::Held(w), crate::body::RecordCell::Held(h)) => std::ptr::eq(w.as_ptr(), Arc::as_ptr(h)),
-            (Of::Held(_), _) | (Of::Record(_), crate::body::RecordCell::Held(_)) => false,
-            (Of::Record(w), r) => std::ptr::eq(w.as_ptr(), Arc::as_ptr(r.arc())),
-        };
-        if !mine {
+        if !self.is_of(record) {
             return None;
         }
         self.operands.lock().ok().and_then(|mut r| r.take())
+    }
+
+    /// The step's operands, when this is `record`'s and no check has taken them.
+    fn operands(&self, record: &crate::body::RecordCell) -> Option<Vec<Operand>> {
+        if !self.is_of(record) {
+            return None;
+        }
+        self.operands.lock().ok().and_then(|r| r.clone())
+    }
+
+    fn is_of(&self, record: &crate::body::RecordCell) -> bool {
+        match (&self.of, record) {
+            (Of::Held(w), crate::body::RecordCell::Held(h)) => std::ptr::eq(w.as_ptr(), Arc::as_ptr(h)),
+            (Of::Held(_), _) | (Of::Record(_), crate::body::RecordCell::Held(_)) => false,
+            (Of::Record(w), r) => std::ptr::eq(w.as_ptr(), Arc::as_ptr(r.arc())),
+        }
     }
 }
 
@@ -854,6 +865,14 @@ pub fn check_kept(body: &Body) -> Result<()> {
             None,
         ),
     }
+}
+
+/// What [`check_kept`] would say of `body`, just made by a step that left its check to the end of
+/// the feature, asked while the step can still be done another way: the check stays left.
+pub(crate) fn check_ahead(body: &Body) -> Result<()> {
+    let left = body.unchecked.as_deref().and_then(|u| u.operands(&body.record).map(|o| (u, o)));
+    let (what, operands, cut_target) = left.map_or(("SMLib", Vec::new(), None), |(u, o)| (u.what.as_str(), o, u.cut_target));
+    verdict(what, Some(body), check_decoded(what, body.record()), &operands, cut_target)
 }
 
 /// Whether [`check_kept`] of `body` would still judge it as the step that made it left it: no

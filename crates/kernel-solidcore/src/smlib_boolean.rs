@@ -43,16 +43,15 @@ mod smlib {
         solidcore_ops::session::settling_contacts(|| boolean_as_read(a, b, op), |r| stands(r.as_ref().map(Option::as_ref)))
     }
 
-    /// Whether the answer of a boolean stands, asked where a contact in it was in doubt: a body
-    /// the full check accepts, an empty result, or stopped work. A step that leaves its check to
-    /// the end of the feature is checked here, while the operation can still be done another way.
+    /// Whether the answer of a boolean stands, asked where a contact or a corner in it was in
+    /// doubt: a body the end of the feature will keep (one the full check accepts, or refuses only
+    /// for what the operands brought in), an empty result, or stopped work. A step that leaves its
+    /// check to the end of the feature is checked here, while the operation can still be done
+    /// another way.
     fn stands(r: std::result::Result<Option<&Body>, &KernelError>) -> bool {
         match r {
             // (at [`Step::Check`] the operation has checked its result already)
-            Ok(Some(body)) if crate::validation::step() == Step::Defer => match crate::validation::check_decoded("SMLib boolean", body.record()) {
-                Ok(check) => matches!(check, crate::validation::DecodedCheck::Valid),
-                Err(e) => stopped(&e),
-            },
+            Ok(Some(body)) if crate::validation::step() == Step::Defer => crate::validation::check_ahead(body).err().is_none_or(|e| stopped(&e)),
             Ok(_) => true,
             Err(e) => stopped(e),
         }
