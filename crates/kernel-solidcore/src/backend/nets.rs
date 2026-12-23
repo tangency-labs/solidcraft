@@ -6,15 +6,16 @@
 use solidcore_ops::continuity::ContinuityTolerances as OpsTolerances;
 use solidcore_ops::net_sheet::{NetSheet as OpsNetSheet, NetSheetRefusal as OpsSheetRefusal, Side as OpsSide};
 use solidcore_ops::surface_cvs::{
-    CreaseRun as OpsRun, Direction, EdgeKind, EditLimits as OpsLimits, EditRefusal, EditReport, FaceNet as OpsNet, FaceRebuild, FieldLock as OpsLock,
-    FieldLocks as OpsLocks, GapTrend as OpsTrend, KnotCheck as OpsKnots, KnotSkip as OpsSkip, NetCheck as OpsCheck, NetRefusal, NetShape as OpsShape,
-    OffsetField, RemovedKnot as OpsRemoved, edit_faces, face_edit_net, face_net_check, face_surface_net, field_face as ops_field_face,
-    field_of_moves, field_plus as ops_field_plus, offset_field,
+    CreaseRun as OpsRun, Direction, EdgeKind, EditLimits as OpsLimits, EditRefusal, EditReport, FaceNet as OpsNet, FaceRebuild,
+    Falloff as OpsFalloff, FieldLock as OpsLock, FieldLocks as OpsLocks, GapTrend as OpsTrend, KnotCheck as OpsKnots, KnotSkip as OpsSkip,
+    NetCheck as OpsCheck, NetRefusal, NetShape as OpsShape, OffsetField, RemovedKnot as OpsRemoved, Shape as OpsFalloffShape, edit_faces,
+    face_edit_net, face_net_check, face_surface_net, field_face as ops_field_face, field_of_moves, field_plus as ops_field_plus, offset_field,
+    soft_points,
 };
 use solidcraft_kernel_api::nets::{
-    BoxSide, Continuity, CreaseRun, EdgeEdit, EdgeEdited, EditLimits, FaceEdit, FaceEdited, FaceField, FieldLock, FieldLocks, GapLaw, GapOutlier,
-    GapTrend, KnotCheck, KnotSkip, NearPair, NetCheck, NetCrease, NetDirection, NetEdit, NetEditRefused, NetEdited, NetInput, NetShape, NetSheet,
-    NetSheetRefused, PointMove, RemovedKnot, RunGap, WeightedMove,
+    BoxSide, Continuity, CreaseRun, EdgeEdit, EdgeEdited, EditLimits, FaceEdit, FaceEdited, FaceField, Falloff, FalloffShape, FieldLock, FieldLocks,
+    GapLaw, GapOutlier, GapTrend, KnotCheck, KnotSkip, NearPair, NetCheck, NetCrease, NetDirection, NetEdit, NetEditRefused, NetEdited, NetInput,
+    NetShape, NetSheet, NetSheetRefused, PointMove, RemovedKnot, RunGap, WeightedMove,
 };
 use solidcraft_kernel_api::{ControlNets, FaceNet, NetRefused};
 
@@ -369,12 +370,17 @@ fn ops_lock(l: FieldLock) -> OpsLock {
     }
 }
 
+/// The interface's locks as solidcore's.
+fn ops_locks(locks: FieldLocks) -> OpsLocks {
+    OpsLocks { u_min: ops_lock(locks.u_min), u_max: ops_lock(locks.u_max), v_min: ops_lock(locks.v_min), v_max: ops_lock(locks.v_max) }
+}
+
 /// The field of face `face` of `body` with `moves` made (Edit Face), in the interface's words.
 fn moves_field(body: &Body, face: usize, moves: &[PointMove], locks: FieldLocks) -> Result<FaceField, NetEditRefused> {
     if body.is_mesh() {
         return Err(NetEditRefused::Net { face, why: NetRefused::NoRecord });
     }
-    let locks = OpsLocks { u_min: ops_lock(locks.u_min), u_max: ops_lock(locks.u_max), v_min: ops_lock(locks.v_min), v_max: ops_lock(locks.v_max) };
+    let locks = ops_locks(locks);
     let asked: Vec<((usize, usize), [f64; 3])> = moves.iter().map(|m| ((m.at[0], m.at[1]), m.by)).collect();
     let made = crate::guard("edit face field", || Ok(field_of_moves(body.record(), face, &asked, locks)))
         .map_err(|e| NetEditRefused::Failed(e.to_string()))?;
@@ -424,6 +430,28 @@ impl ControlNets for Solidcore {
 
     fn field_plus(&self, field: &FaceField, moves: &[WeightedMove]) -> Result<FaceField, NetEditRefused> {
         moves_added(field, moves)
+    }
+
+    fn soft_points(
+        &self,
+        count: [usize; 2],
+        ties: &[Vec<[usize; 2]>],
+        picks: &[[usize; 2]],
+        falloff: Falloff,
+        locks: FieldLocks,
+    ) -> Result<Vec<([usize; 2], f64)>, NetEditRefused> {
+        let pairs = |points: &[[usize; 2]]| points.iter().map(|&[i, j]| (i, j)).collect::<Vec<_>>();
+        let ties: Vec<Vec<(usize, usize)>> = ties.iter().map(|group| pairs(group)).collect();
+        let falloff = OpsFalloff {
+            radius: falloff.radius,
+            shape: match falloff.shape {
+                FalloffShape::Smooth => OpsFalloffShape::Smooth,
+                FalloffShape::Linear => OpsFalloffShape::Linear,
+            },
+        };
+        let points = soft_points(count, &ties, &pairs(picks), falloff, ops_locks(locks))
+            .map_err(|_| NetEditRefused::Argument("the picked points are not on the face's net"))?;
+        Ok(points.into_iter().map(|((i, j), weight)| ([i, j], weight)).collect())
     }
 
     fn edit_nets(&self, body: &Body, edits: &[FaceEdit], limits: &EditLimits) -> Result<(Body, NetEdited), NetEditRefused> {

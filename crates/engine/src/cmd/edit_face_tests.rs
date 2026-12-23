@@ -800,3 +800,59 @@ fn a_line_round_a_closed_face_moves_as_one() {
     let cylinder = std::f64::consts::PI * 100.0 * 20.0;
     assert!((mass.volume - cylinder).abs() <= 1e-6 * cylinder && (mass.centroid.x - 1.5).abs() < 1e-5, "{} {}", mass.volume, mass.centroid.x);
 }
+
+/// A falloff on a cylinder's side, from the line round its top: the net has two points down the
+/// side, so with a linear radius of 1 the base goes half as far as the top. Pushed 4 mm over at
+/// the top and 2 at the base, every section stays the circle: the volume is pi r^2 h, and the
+/// centroid is over by their mean. Given as an expression, it follows the parameter.
+#[test]
+fn a_falloff_moves_the_next_line_by_its_weight() {
+    for by in [json!([4, 0, 0]), json!(["push", 0, 0])] {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "push", "expression": "4 mm"}));
+        run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 20, "base": [0, 0, 0], "axis": "Z", "body_name": "Can"}));
+        let points = edit_points(&mut s, "Can", [10.0, 0.0, 10.0]);
+        let top: Vec<[usize; 2]> = points.iter().filter(|(_, p)| (p[2] - 20.0).abs() < 1e-9).map(|(at, _)| *at).collect();
+        let mut pick = json!({"by": by, "falloff": {"radius": 1, "shape": "linear"}});
+        if top.iter().all(|at| at[0] == top[0][0]) {
+            pick["row"] = json!(top[0][0]);
+        } else {
+            pick["column"] = json!(top[0][1]);
+        }
+        run(&mut s, "surface.edit_face", json!({"face": [10, 0, 10], "body": "Can", "freeform": true, "moves": [pick]}));
+        let over = |s: &Session, want: f64| {
+            let state = s.model.state();
+            let mass = solidcraft_kernel::measure(&state.body("Can").unwrap().body).unwrap();
+            let cylinder = std::f64::consts::PI * 100.0 * 20.0;
+            assert!((mass.volume - cylinder).abs() <= 1e-6 * cylinder, "{by}: {}", mass.volume);
+            assert!((mass.centroid.x - want).abs() < 1e-5, "{by}: {}, want {want}", mass.centroid.x);
+        };
+        over(&s, 3.0);
+        run(&mut s, "parameters.change", json!({"name": "push", "expression": "8 mm"}));
+        over(&s, if by[0] == "push" { 6.0 } else { 3.0 });
+    }
+}
+
+/// A falloff leaves a locked side where it is, though it reaches it; a wrong one is refused.
+#[test]
+fn a_falloff_stops_at_a_locked_side_and_a_wrong_one_is_refused() {
+    let mut s = Session::default();
+    panel(&mut s);
+    let locks = json!({"u_min": "g0", "u_max": "g0", "v_min": "g0", "v_max": "g0"});
+    let lift = |falloff: Value| json!({"face": ON_PANEL, "locks": locks, "moves": [{"at": [1, 1], "by": [0, 0, 3], "falloff": falloff}]});
+    let before = world_net(&s);
+    run(&mut s, "surface.edit_face", lift(json!({"radius": 5})));
+    // Inside its sides the panel's net has two points: the picked one goes all the way, the next
+    // one by the smooth weight one step out of a radius of 5, 1 - (3 / 36 - 2 / 216).
+    let after = world_net(&s);
+    let mut moved: Vec<f64> = after.iter().filter(|p| !before.iter().any(|q| near(**p, *q))).map(|p| p[2]).collect();
+    moved.sort_by(f64::total_cmp);
+    assert_eq!(moved.len(), 2, "{moved:?}");
+    let weight = 1.0 - (3.0 / 36.0 - 2.0 / 216.0);
+    assert!((moved[1] - 13.0).abs() < 1e-9 && (moved[0] - (10.0 + 3.0 * weight)).abs() < 1e-9, "{moved:?}");
+    for wrong in
+        [json!({}), json!({"radius": -1}), json!({"radius": 4097}), json!({"radius": 1, "shape": "sharp"}), json!({"radius": 1, "x": 1}), json!(2)]
+    {
+        assert!(refused(&mut s, lift(wrong.clone())).contains("`moves` must list"), "{wrong}");
+    }
+}
