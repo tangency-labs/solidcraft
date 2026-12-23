@@ -146,6 +146,10 @@ pub struct RunOptions {
     pub window_settings: Option<egui_winit::WindowSettings>,
     /// Optional platform surface host (e.g. Windows OpenGL borderless child `HWND`).
     pub surface_host: Option<Arc<dyn crate::SurfaceHost>>,
+    /// egui's memory from the last run, in the context before the main window opens: its zoom
+    /// (the app's interface scale) turns `window_settings`' points into the window's size, as
+    /// it turned the window's size into them when they were saved (#33467).
+    pub memory: Option<egui::Memory>,
 }
 
 /// An error running the window.
@@ -195,8 +199,7 @@ pub fn run<'a>(mut options: RunOptions, create: impl FnOnce(Created) -> Box<dyn 
     {
         setup.display_handle = Some(Box::new(event_loop.owned_display_handle()));
     }
-    let ctx = egui::Context::default();
-    ctx.set_embed_viewports(false);
+    let ctx = new_context(options.memory.take());
     let proxy = event_loop.create_proxy();
     let waker = Waker(proxy.clone());
     let accesskit_proxy = proxy.clone();
@@ -212,6 +215,7 @@ pub fn run<'a>(mut options: RunOptions, create: impl FnOnce(Created) -> Box<dyn 
     viewports.insert(ViewportId::ROOT, Viewport::new(ViewportIdPair::ROOT, ViewportClass::Root, options.viewport, None));
     let shared = Rc::new(RefCell::new(Shared {
         ctx: ctx.clone(),
+        began: Instant::now(),
         painter,
         viewports,
         by_window: HashMap::new(),
@@ -324,6 +328,8 @@ impl Viewport {
 /// What the loop and the immediate viewport renderer share.
 struct Shared {
     ctx: egui::Context,
+    /// When the run began: the one clock of every window ([`on_clock`]).
+    began: Instant,
     painter: Painter,
     viewports: ViewportIdMap<Viewport>,
     by_window: HashMap<WindowId, ViewportId>,
@@ -507,7 +513,7 @@ impl Shared {
         let window = viewport.window.clone()?;
         egui_winit::update_viewport_info(&mut viewport.info, &self.ctx, &window, false);
         let state = viewport.state.as_mut()?;
-        let mut input = state.take_egui_input(&window);
+        let mut input = on_clock(state.take_egui_input(&window), self.began);
         input.viewports = infos;
         if let Some(info) = input.viewports.get_mut(&id) {
             *info = viewport.info.clone();
@@ -654,14 +660,14 @@ fn render_immediate(shared: &Rc<RefCell<Shared>>, immediate: ImmediateViewport<'
     let Some((input, _window)) = input else {
         // Nothing to paint into yet: only the output's texture changes are kept, for the
         // window's first paint.
-        let output = ctx.run_ui(windowless_input(ids.this), |ui| viewport_ui_cb(ui));
+        let output = ctx.run_ui(at_running_pass(&ctx, windowless_input(ids.this)), |ui| viewport_ui_cb(ui));
         match shared.try_borrow_mut() {
             Ok(mut shared) => set_aside(output, shared.viewports.get_mut(&ids.this).map(|v| &mut v.pending_delta)),
             Err(_) => set_aside(output, None),
         }
         return;
     };
-    let output = ctx.run_ui(input, |ui| viewport_ui_cb(ui));
+    let output = ctx.run_ui(at_running_pass(&ctx, input), |ui| viewport_ui_cb(ui));
     match shared.try_borrow_mut() {
         Ok(mut shared) => shared.finish(ids.this, output, [0.0; 4], None),
         Err(_) => log::warn!("An immediate viewport's frame was dropped: the windows were busy"),
@@ -691,6 +697,23 @@ fn set_aside(mut output: egui::FullOutput, pending: Option<&mut egui::TexturesDe
 /// on its own it would run the app's whole UI, which shows it again inside its own pass (#24651).
 fn shown_class(id: ViewportId, class: ViewportClass, callback: bool) -> ViewportClass {
     if id != ViewportId::ROOT && !callback { ViewportClass::Immediate } else { class }
+}
+
+/// `input` on the clock all windows share. `egui_winit` keeps a clock for each window, and a newer
+/// window's runs behind by the time it took to open. The windows share one egui context and its
+/// animations, so its passes went back in time, and an animation both windows show ran the wrong
+/// way.
+fn on_clock(mut input: egui::RawInput, began: Instant) -> egui::RawInput {
+    input.time = Some(began.elapsed().as_secs_f64());
+    input
+}
+
+/// `input` at the time of the pass `ctx` is running, for an immediate viewport's pass inside it.
+/// egui may lay the parent out again after it (`Context::request_discard`), at the parent's time:
+/// had the inner pass read the clock itself, that would go back in time.
+fn at_running_pass(ctx: &egui::Context, mut input: egui::RawInput) -> egui::RawInput {
+    input.time = Some(ctx.input(|i| i.time));
+    input
 }
 
 /// The input of a pass for viewport `id`, which has no window yet: no events, and default info
@@ -763,15 +786,21 @@ impl Runner<'_> {
     }
 
     /// The app's logic alone, without painting: no input is taken or hooked, so the next pass
-    /// still has it.
+    /// still has it. A close of the main window the app does not cancel ends the loop here, as in
+    /// a painted pass: a window the compositor gives no frames (Wayland: covered, on another
+    /// workspace) is closed by its logic passes alone, by a stop signal for one (#35638).
     fn run_logic(&mut self, event_loop: &ActiveEventLoop) {
         let Some(app) = self.app.as_mut() else { return };
         let (ctx, render_state, viewports) = {
             let shared = self.shared.borrow();
-            let viewports = shared.viewports.iter().map(|(id, v)| (*id, v.info.clone())).collect();
+            let viewports: ViewportIdMap<ViewportInfo> = shared.viewports.iter().map(|(id, v)| (*id, v.info.clone())).collect();
             (shared.ctx.clone(), shared.painter.render_state(), viewports)
         };
+        let close_requested = viewports.get(&ViewportId::ROOT).is_some_and(ViewportInfo::close_requested);
         let output = logic_pass(app.as_mut(), &ctx, render_state.as_ref(), viewports);
+        if close_goes_ahead(close_requested, output.viewport_commands.get(&ViewportId::ROOT).map(Vec::as_slice)) {
+            event_loop.exit();
+        }
         let mut shared = self.shared.borrow_mut();
         if let Some(viewport) = shared.viewports.get_mut(&ViewportId::ROOT)
             && let (Some(window), Some(state)) = (viewport.window.clone(), viewport.state.as_mut())
@@ -866,10 +895,10 @@ impl Runner<'_> {
             }),
         };
         // The app answers a close with `ViewportCommand::CancelClose` in the same pass.
-        let canceled = output.viewport_output.get(&ViewportId::ROOT).is_some_and(|root| root.commands.contains(&egui::ViewportCommand::CancelClose));
+        let closes = close_goes_ahead(close_requested, output.viewport_output.get(&ViewportId::ROOT).map(|root| root.commands.as_slice()));
         let clear = if root { app.clear_color(&ctx.global_style().visuals) } else { [0.0; 4] };
         self.shared.borrow_mut().finish(id, output, clear, Some(event_loop));
-        if close_requested && !canceled {
+        if closes {
             event_loop.exit();
         } else if root {
             self.maybe_save();
@@ -1057,6 +1086,13 @@ fn repaint_still_wanted(current: u64, asked_in: u64) -> bool {
     current == asked_in || asked_in.checked_add(1) == Some(current)
 }
 
+/// Whether a pass ends the app: the main window was asked to close (`close_requested`, in the
+/// input the pass ran with) and the app did not answer with `ViewportCommand::CancelClose` among
+/// the main window's commands of that pass (`root_commands`).
+fn close_goes_ahead(close_requested: bool, root_commands: Option<&[ViewportCommand]>) -> bool {
+    close_requested && !root_commands.is_some_and(|commands| commands.contains(&ViewportCommand::CancelClose))
+}
+
 /// Whether a window in these states gets no `RedrawRequested` from the window system, so the loop
 /// must paint it itself. A hidden or minimized window gets no such event on Windows.
 fn paints_without_redraw_request(visible: Option<bool>, minimized: Option<bool>) -> bool {
@@ -1115,6 +1151,24 @@ fn new_surface(main: bool, ready: bool) -> NewSurface {
         (true, false) => NewSurface::NoDevice,
         (false, false) => NewSurface::Reopen,
     }
+}
+
+/// The context the windows open with: egui's `memory` from the last run in it already, so the
+/// main window is sized with the zoom its saved size was measured in (#33467). Without it the
+/// window opened at zoom 1, and at an interface scale above 100% it came back smaller by that
+/// scale on every start. A saved zoom that is not a positive number (a damaged settings file)
+/// is taken as 1: winit refuses such a scale when the window is sized.
+fn new_context(memory: Option<egui::Memory>) -> egui::Context {
+    let ctx = egui::Context::default();
+    if let Some(mut memory) = memory {
+        let zoom = memory.options.zoom_factor;
+        if !(zoom.is_finite() && zoom > 0.0) {
+            memory.options.zoom_factor = 1.0;
+        }
+        ctx.memory_mut(|m| *m = memory);
+    }
+    ctx.set_embed_viewports(false);
+    ctx
 }
 
 /// The viewport commands its window takes now: all of them when the viewport `has_window`; else
@@ -1210,6 +1264,56 @@ mod tests {
         assert_eq!(new_surface(false, true), NewSurface::Drawn);
         assert_eq!(new_surface(true, false), NewSurface::NoDevice, "the main window still needs its surface");
         assert_eq!(new_surface(true, true), NewSurface::Drawn);
+    }
+
+    /// Two windows show the same closed animation (the command search's list): it stays closed in
+    /// the window opened later. On its own clock, which runs behind, each of that window's passes
+    /// went back in time and opened it.
+    #[test]
+    fn an_animation_both_windows_show_stays_closed_in_the_newer_one() {
+        let ctx = egui::Context::default();
+        let began = Instant::now();
+        let second = egui::ViewportId::from_hash_of("a view in its own window");
+        // The later window's own clock is behind the main window's.
+        for (id, open_for) in [(egui::ViewportId::ROOT, 20.0), (second, 0.1), (egui::ViewportId::ROOT, 20.1), (second, 0.2)] {
+            let mut input = super::windowless_input(id);
+            input.time = Some(open_for);
+            let mut shown = None;
+            let mut output = ctx.run_ui(super::on_clock(input, began), |ui| {
+                shown = Some(ui.ctx().animate_bool_with_time(egui::Id::unique("list"), false, 0.12));
+            });
+            output.textures_delta.clear();
+            assert_eq!(shown, Some(0.0), "the closed list shows in {id:?}, open for {open_for} s");
+        }
+    }
+
+    /// The main window lays a frame out twice, and draws a second window inside each layout: the
+    /// closed animation both show stays closed. When the second window's pass read the clock
+    /// itself, the main window's second layout went back in time and opened it a little.
+    #[test]
+    fn a_frame_laid_out_twice_keeps_a_closed_animation_closed_in_both_windows() {
+        let ctx = egui::Context::default();
+        let began = Instant::now();
+        let second = egui::ViewportId::from_hash_of("a view in its own window");
+        let list = |ctx: &egui::Context| ctx.animate_bool_with_time(egui::Id::unique("list"), false, 0.12);
+        let mut shown = Vec::new();
+        for _ in 0..2 {
+            let mut layouts = 0;
+            let mut output = ctx.run_ui(super::on_clock(super::windowless_input(egui::ViewportId::ROOT), began), |ui| {
+                layouts += 1;
+                shown.push(("main", list(ui.ctx())));
+                std::thread::sleep(Duration::from_millis(10));
+                let inner = super::on_clock(super::windowless_input(second), began);
+                let mut output = ui.ctx().run_ui(super::at_running_pass(ui.ctx(), inner), |ui| shown.push(("second", list(ui.ctx()))));
+                output.textures_delta.clear();
+                if layouts == 1 {
+                    ui.ctx().request_discard("the frame is laid out twice");
+                }
+            });
+            output.textures_delta.clear();
+            assert_eq!(layouts, 2, "the main window laid the frame out twice");
+        }
+        assert!(shown.iter().all(|(_, open)| *open == 0.0), "the closed list shows: {shown:?}");
     }
 
     #[test]
@@ -1353,6 +1457,98 @@ mod tests {
         let now = super::commands_now(false, commands, &mut deferred);
         assert!(now.is_empty(), "no window to show yet");
         assert_eq!(deferred, vec![ViewportCommand::Visible(true)], "the window shows once it opens");
+    }
+
+    /// #33467: the main window's saved size is in points, measured at the app's zoom (its
+    /// interface scale). The context the window opens with holds the last run's memory, zoom
+    /// included, so the saved points give back the size the window closed at. A context at zoom 1
+    /// opened it smaller by the scale on every start (1200 wide at 110 %, then 1091, then 992).
+    #[test]
+    fn the_main_window_opens_at_the_size_it_closed_at_with_an_interface_scale() {
+        use egui::ViewportBuilder;
+        use winit::dpi::Size;
+        let mut memory = egui::Memory::default();
+        memory.options.zoom_factor = 1.1;
+        // A window 1200 x 800 at zoom 1.1, as `WindowSettings::from_window` saves it.
+        let saved = egui::vec2(1200.0, 800.0) / 1.1;
+        let opens_at = |ctx: &egui::Context| match egui_winit::create_winit_window_attributes(ctx, ViewportBuilder::default().with_inner_size(saved))
+            .inner_size
+        {
+            Some(Size::Logical(size)) => (size.width, size.height),
+            other => panic!("a logical size is asked for, got {other:?}"),
+        };
+        let near = |(w, h): (f64, f64), (ew, eh): (f64, f64)| (w - ew).abs() < 0.01 && (h - eh).abs() < 0.01;
+
+        let ctx = super::new_context(Some(memory));
+        assert!((ctx.zoom_factor() - 1.1).abs() < f32::EPSILON, "the saved zoom is in place before a window opens");
+        let size = opens_at(&ctx);
+        assert!(near(size, (1200.0, 800.0)), "opens at the size it closed at, got {size:?}");
+
+        // No saved memory (a first start): zoom 1, the points are the size.
+        let first = opens_at(&super::new_context(None));
+        assert!(near(first, (f64::from(saved.x), f64::from(saved.y))), "got {first:?}");
+        assert!(!ctx.embed_viewports(), "pop-outs open as windows of their own, memory or not");
+
+        // A damaged settings file: a zoom that is not a positive number is taken as 1.
+        for bad in [0.0, -1.1, f32::NAN, f32::INFINITY] {
+            let mut memory = egui::Memory::default();
+            memory.options.zoom_factor = bad;
+            let zoom = super::new_context(Some(memory)).zoom_factor();
+            assert!((zoom - 1.0).abs() < f32::EPSILON, "saved zoom {bad} opens at {zoom}");
+        }
+    }
+
+    /// An app that closes as SolidCraft's does: once it may quit it asks the main window to
+    /// close, and it cancels a close while it may not.
+    struct Quitting {
+        may_quit: bool,
+    }
+
+    impl super::App for Quitting {
+        fn logic(&mut self, ctx: &egui::Context, _frame: &super::Frame<'_>) {
+            if ctx.input(|i| i.viewport().close_requested()) && !self.may_quit {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            }
+            if self.may_quit {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        }
+        fn ui(&mut self, _ui: &mut egui::Ui, _frame: &super::Frame<'_>) {}
+    }
+
+    /// Whether a logic pass of `app`, with the main window asked to close or not, ends the loop.
+    fn logic_pass_closes(app: &mut Quitting, ctx: &egui::Context, close_requested: bool) -> (bool, Vec<egui::ViewportCommand>) {
+        use egui::ViewportId;
+        let mut info = egui::ViewportInfo::default();
+        if close_requested {
+            info.events.push(egui::ViewportEvent::Close);
+        }
+        let viewports = std::iter::once((ViewportId::ROOT, info)).collect();
+        let output = super::logic_pass(app, ctx, None, viewports);
+        let commands = output.viewport_commands.get(&ViewportId::ROOT).cloned().unwrap_or_default();
+        (super::close_goes_ahead(close_requested, Some(&commands)), commands)
+    }
+
+    /// #35638: a stop signal closes the app through logic passes alone when the compositor gives
+    /// the window no frames (Wayland: a covered window). The pass that sees the stop asks the main
+    /// window to close; the next logic pass sees the close and, not cancelled, ends the loop as a
+    /// painted pass does. Before, only a painted pass ended it, and the app stayed open.
+    #[test]
+    fn a_logic_pass_closes_the_main_window_unless_the_app_cancels() {
+        let ctx = egui::Context::default();
+        let mut app = Quitting { may_quit: true };
+        let (closes, commands) = logic_pass_closes(&mut app, &ctx, false);
+        assert!(!closes, "no close was asked for yet");
+        assert!(commands.contains(&egui::ViewportCommand::Close), "the app asks the window to close");
+        let (closes, _) = logic_pass_closes(&mut app, &ctx, true);
+        assert!(closes, "the next logic pass closes the window");
+
+        let mut unsaved = Quitting { may_quit: false };
+        let (closes, commands) = logic_pass_closes(&mut unsaved, &ctx, true);
+        assert!(commands.contains(&egui::ViewportCommand::CancelClose));
+        assert!(!closes, "a close the app cancels keeps the window open");
+        assert!(!super::close_goes_ahead(true, Some(&[egui::ViewportCommand::CancelClose])));
+        assert!(super::close_goes_ahead(true, None), "nothing said: the close goes ahead");
     }
 
     #[test]
