@@ -59,6 +59,13 @@ fn needs_symmetry_off(app: &SolveApp) -> bool {
     app.forms_prototype.tools.mode == Mode::Points && app.session.forms_prototype.as_ref().is_some_and(|form| form.symmetry.is_some())
 }
 
+/// Says that Insert Point needs symmetry off, and scrolls the card to the button that does it: the
+/// message there pushes it below the fold.
+fn refuse_symmetry(app: &mut SolveApp) {
+    app.set_status(tr!(app, "forms.insert.symmetry_on").to_owned(), true);
+    app.forms_prototype.tools.reveal_options = true;
+}
+
 /// The face click Insert Edge waits for. A loop at the cursor picks an edge instead.
 pub(super) fn edge_pick(app: &SolveApp) -> Option<EdgePick> {
     let state = &app.forms_prototype.tools;
@@ -112,6 +119,8 @@ pub(super) fn show_switches(app: &mut SolveApp, ui: &mut egui::Ui, compact: bool
             crate::scenario::publish_handle(handle, r.rect.center());
             if r.clicked() {
                 toggle(app, mode);
+                // In a low window the button that turns symmetry off is below the card's fold.
+                app.forms_prototype.tools.reveal_options = needs_symmetry_off(app);
             }
         }
         if compact && active(app) {
@@ -217,7 +226,7 @@ fn clear_selection(app: &mut SolveApp) {
 }
 fn commit_chain(app: &mut SolveApp, ctx: &egui::Context) {
     if needs_symmetry_off(app) {
-        app.set_status(tr!(app, "forms.insert.symmetry_on").to_owned(), true);
+        refuse_symmetry(app);
         return;
     }
     if curve::defer_commit(app) {
@@ -996,6 +1005,7 @@ mod tests {
         curve::point(&mut h.app, &egui::Context::default(), &proj, proj.to_screen(Vec3::new(-10.0, 10.0, 0.0)).unwrap(), true);
         assert!(curve::empty(&h.app));
         assert_eq!(h.app.status.take().unwrap().0, tr!("forms.insert.symmetry_on"));
+        assert!(h.app.forms_prototype.tools.reveal_options, "the card scrolls to the button");
         commit_chain(&mut h.app, &egui::Context::default());
         assert_eq!(h.app.status.take().unwrap().0, tr!("forms.insert.symmetry_on"));
         assert_eq!(h.app.session.forms_prototype.as_ref().unwrap().inspect(), before);

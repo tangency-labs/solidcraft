@@ -20,7 +20,7 @@ fn fail(app: &mut SolveApp, message: String) {
 pub(super) fn point(app: &mut SolveApp, ctx: &egui::Context, proj: &Proj, pos: Pos2, clicked: bool) -> Option<([usize; 2], f64, Vec3)> {
     if super::needs_symmetry_off(app) {
         if clicked {
-            app.set_status(tr!(app, "forms.insert.symmetry_on").to_owned(), true);
+            super::refuse_symmetry(app);
         }
         return None;
     }
