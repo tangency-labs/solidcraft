@@ -14,6 +14,9 @@ use crate::eval_curve::ExactCurve;
 /// the cosine of its angle to the seam, below which the two are square to each other.
 const RUNS_BACK: f64 = -1e-6;
 
+/// The same cosine for an edge that leaves straight back along the seam, within 5e-5 rad.
+const STRAIGHT_BACK: f64 = -0.999_999_999;
+
 /// A face that runs on past an end of a seam.
 #[derive(Clone, Debug)]
 pub struct RunsOn {
@@ -23,6 +26,9 @@ pub struct RunsOn {
     pub edge: usize,
     /// The plane through the seam's end, square to the seam there.
     pub square: Plane,
+    /// Whether the face's free edge goes straight on along the seam there, rather than leaning
+    /// back from it as an oblique side does.
+    pub straight: bool,
 }
 
 /// The unit direction of the seam of two surfaces at a point where their normals are `a` and
@@ -88,13 +94,16 @@ pub fn faces_running_on(r: &Brep, seams: &BTreeSet<usize>) -> Vec<RunsOn> {
             };
             let end = Vec3::new(p.point[0], p.point[1], p.point[2]);
             for f in edge.uses.iter().map(|u| u.face) {
-                let runs_on = r.edges.iter().enumerate().any(|(g, x)| {
-                    g != e
+                let free = r.edges.iter().enumerate().filter(|(g, x)| {
+                    *g != e
                         && x.vertices.contains(&v)
                         && matches!(x.uses.as_slice(), [u] if u.face == f)
-                        && leaving(r, g, v).is_some_and(|d| d.dot(along) < RUNS_BACK)
                 });
-                if !runs_on {
+                let back = free
+                    .filter_map(|(g, _)| leaving(r, g, v))
+                    .map(|d| d.dot(along))
+                    .fold(0.0, f64::min);
+                if back >= RUNS_BACK {
                     continue;
                 }
                 if let Some(square) = Plane::from_normal(end, along) {
@@ -102,6 +111,7 @@ pub fn faces_running_on(r: &Brep, seams: &BTreeSet<usize>) -> Vec<RunsOn> {
                         face: f as usize,
                         edge: e,
                         square,
+                        straight: back <= STRAIGHT_BACK,
                     });
                 }
             }
@@ -214,6 +224,16 @@ mod tests {
         let found = faces_running_on(&r, &BTreeSet::from([0]));
         assert_eq!(found.len(), 1, "{found:?}");
         assert_eq!((found[0].face, found[0].edge), (1, 0));
+        assert!(found[0].straight);
+        // Leaning 45 degrees out from the seam, it runs on, but not straight.
+        let mut oblique = r.clone();
+        oblique.edges[1].curve = Curve::Line {
+            start: [30.0, 10.0, 0.0],
+            end: points[1],
+        };
+        let found_oblique = faces_running_on(&oblique, &BTreeSet::from([0]));
+        assert_eq!(found_oblique.len(), 1);
+        assert!(!found_oblique[0].straight);
         let (o, n) = (found[0].square.origin, found[0].square.normal());
         assert!((o - Vec3::new(20.0, 0.0, 0.0)).len() < 1e-12, "{o:?}");
         assert!(n.cross(Vec3::X).len() < 1e-12, "{n:?}");
