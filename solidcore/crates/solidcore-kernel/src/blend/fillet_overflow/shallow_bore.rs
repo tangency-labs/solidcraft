@@ -90,6 +90,7 @@ pub fn shallow_bore_creases(
             radius: r,
             tan_angle: 0.0,
             material_inside: false,
+            ..
         },
     ) = (*round, *wall)
     else {
@@ -267,6 +268,7 @@ mod tests {
             radius: BORE,
             tan_angle: 0.0,
             material_inside: false,
+            sector: None,
         };
         // inside its two rails and its two end arcs
         let edges = [

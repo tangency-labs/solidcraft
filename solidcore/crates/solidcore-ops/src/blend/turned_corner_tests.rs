@@ -100,6 +100,7 @@ fn leave_behind(k: &mut Kernel, stopped: &mut Stopped, trim: &ConcaveTrim) {
         log.sessions.push(Vec::new());
     }
     trim.taken.set(true);
+    trim.took_partial_cone.set(true);
     trim.auto_turn_asked.set(true);
     trim.met_a_turn.set(true);
     stopped.overflow = Some(Vec::new());
@@ -107,7 +108,7 @@ fn leave_behind(k: &mut Kernel, stopped: &mut Stopped, trim: &ConcaveTrim) {
 }
 
 /// What `kept_or_put_back` left: (sessions logged, the trim's notes, overflow stopped, a note).
-fn left(k: &Kernel, stopped: &Stopped, trim: &ConcaveTrim) -> (usize, [bool; 3], bool, bool) {
+fn left(k: &Kernel, stopped: &Stopped, trim: &ConcaveTrim) -> (usize, [bool; 4], bool, bool) {
     (
         k.blend_face_log.as_ref().unwrap().sessions.len(),
         trim.noted(),
@@ -141,9 +142,9 @@ fn a_discarded_turned_pass_puts_back_what_it_left_behind() {
         .unwrap();
         assert_eq!(r.is_some(), kept);
         let expected = if kept {
-            (1, [true; 3], true, true)
+            (1, [true; 4], true, true)
         } else {
-            (0, [false; 3], false, false)
+            (0, [false; 4], false, false)
         };
         assert_eq!(left(&k, &stopped, &trim), expected, "kept {kept}");
     }

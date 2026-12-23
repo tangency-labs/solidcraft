@@ -4291,6 +4291,13 @@ impl<'target> FilletSession<'target> {
         self.executive.concave_overflow_trim = on;
     }
 
+    /// Whether concave overflow onto a partial cylinder or cone wall uses the angular-sector
+    /// trim checks and straddling straight-end continuation. On by default; callers turn it off
+    /// on retry if the new path fails so no blend `main` builds becomes a refusal.
+    pub fn set_partial_cone_overflow(&mut self, on: bool) {
+        self.executive.partial_cone_overflow = on;
+    }
+
     /// Whether a lone round bigger than a face beside its edge keeps that face's far edge
     /// (`true`: the ball touches the edge and stays tangent to the other face,
     /// [`crate::blend::fillet_outline`]) or rolls past it on the face continued and is trimmed
@@ -4346,6 +4353,13 @@ impl<'target> FilletSession<'target> {
     #[must_use]
     pub fn took_concave_overflow_trim(&self) -> bool {
         self.executive.took_concave_overflow_trim
+    }
+
+    /// Whether this session's blends took the partial-cone concave-overflow path
+    /// ([`Self::set_partial_cone_overflow`]), whatever the session's outcome.
+    #[must_use]
+    pub fn took_partial_cone_overflow(&self) -> bool {
+        self.executive.took_partial_cone_overflow
     }
 
     /// How chamfers meeting at a vertex where every edge is chamfered close the corner
@@ -5115,6 +5129,7 @@ impl CornerEdgeAccess<FilletObject> for SessionObjects<'_> {
             }
         }
         corner.place_run_into_end_face(target, pseudo)?;
+        pseudo.set_continue_straddling_line(executive.took_partial_cone_overflow);
         let mut context = SessionCornerEdgeContext {
             k: &mut *k,
             target,
@@ -10914,6 +10929,7 @@ impl SessionObjects<'_> {
                 this: Some((Some(id), corner)),
                 exec: None,
             };
+            pseudo.set_continue_straddling_line(executive.took_partial_cone_overflow);
             let mut note = ErrorInfo::default();
             let result = pseudo.calc_corner_edge_geom_with_context_and_error_info(
                 k,

@@ -282,7 +282,9 @@ fn first_uv<O: SolutionObject>(solutions: &SolutionArray<O>, op: &'static str) -
 /// Not the fork's: the segment from `start` to `end` when `curve`
 /// (the side edge's) is a line, both points lie on its line within the edge's tolerance,
 /// and both lie at or past the same end of the edge, one past it, where their drops would
-/// both clamp to that end; `None` otherwise (the points drop onto the edge as upstream does).
+/// both clamp to that end — or, when `allow_straddling` is set (concave overflow onto a
+/// partial cylinder or cone), when at least one lies strictly past an end of the edge;
+/// `None` otherwise (the points drop onto the edge as upstream does).
 fn continued_line_segment(
     k: &Kernel,
     target: &Brep,
@@ -290,6 +292,7 @@ fn continued_line_segment(
     curve: &Curve,
     start: Point3,
     end: Point3,
+    allow_straddling: bool,
 ) -> Result<Option<Curve>> {
     // every test below accepts only on a positive, finite result
     if ![start.x, start.y, start.z, end.x, end.y, end.z]
@@ -313,8 +316,6 @@ fn continued_line_segment(
     if len2 <= tol * tol {
         return Ok(None);
     }
-    // both points at or past the same end, one of them past it: their drops would both clamp
-    // to that end
     let reach = tol / len2.sqrt();
     let mut ts = [0.0f64; 2];
     for (slot, p) in ts.iter_mut().zip([start, end]) {
@@ -326,10 +327,17 @@ fn continued_line_segment(
         }
         *slot = t;
     }
-    let past_high = ts.iter().all(|&t| t >= 1.0 - reach) && ts.iter().any(|&t| t > 1.0 + reach);
-    let past_low = ts.iter().all(|&t| t <= reach) && ts.iter().any(|&t| t < -reach);
+    let continued = if allow_straddling {
+        ts.iter().any(|&t| t > 1.0 + reach || t < -reach)
+    } else {
+        // both points at or past the same end, one of them past it: their drops would both
+        // clamp to that end
+        let past_high = ts.iter().all(|&t| t >= 1.0 - reach) && ts.iter().any(|&t| t > 1.0 + reach);
+        let past_low = ts.iter().all(|&t| t <= reach) && ts.iter().any(|&t| t < -reach);
+        past_high || past_low
+    };
     let span = (end - start).length();
-    if !(past_high || past_low) || !span.is_finite() || span <= tol {
+    if !continued || !span.is_finite() || span <= tol {
         return Ok(None);
     }
     Ok(Some(Curve::from(Line::from_points(start, end, 3))))
@@ -1382,6 +1390,7 @@ impl FilletBrep {
                 &new_3d_curve,
                 self.vertex_point(start_fv)?,
                 self.vertex_point(end_fv)?,
+                self.continue_straddling_line(),
             )? {
                 set_rail_curve(self.brep_mut(), e, line)?;
                 return Ok(());

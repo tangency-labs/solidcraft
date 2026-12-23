@@ -1363,11 +1363,25 @@ struct Pass<'a> {
 /// build a blend that took it and failed again with it off on the untouched body.
 /// Its sessions also report here whether an Auto turn was built other than as the Mitre
 /// ([`FilletSession::auto_turn_asked`]).
+/// Concave-overflow trim mode tried by a blend session.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ConcaveTrimMode {
+    /// Concave-overflow trim disabled (pre-trim fallback).
+    Off,
+    /// Concave-overflow trim enabled without the partial-cone path (`main` behaviour).
+    Main,
+    /// Concave-overflow trim enabled with the partial-cone sector checks and straddling end line.
+    WithPartialCone,
+}
+
 struct ConcaveTrim {
-    /// The trim is on.
-    on: bool,
+    /// Active concave-overflow trim mode.
+    mode: ConcaveTrimMode,
     /// A session of the blend took the trim (what its sessions reported).
     taken: std::cell::Cell<bool>,
+    /// A session of the blend took the partial-cone concave-overflow path
+    /// (`FilletSession::took_partial_cone_overflow`).
+    took_partial_cone: std::cell::Cell<bool>,
     /// A session of the blend built a Turn corner whose choice was Auto other than as the
     /// Mitre (T-5606).
     auto_turn_asked: std::cell::Cell<bool>,
@@ -1399,18 +1413,21 @@ struct PolygonLimit {
 }
 
 impl ConcaveTrim {
-    /// What the blend's sessions have noted so far: taken, auto turn asked, met a turn.
-    fn noted(&self) -> [bool; 3] {
+    /// What the blend's sessions have noted so far: taken, took partial cone, auto turn asked,
+    /// met a turn.
+    fn noted(&self) -> [bool; 4] {
         [
             self.taken.get(),
+            self.took_partial_cone.get(),
             self.auto_turn_asked.get(),
             self.met_a_turn.get(),
         ]
     }
 
     /// Puts back what [`Self::noted`] gave, after a pass whose result was discarded.
-    fn note_back(&self, [taken, auto_turn_asked, met_a_turn]: [bool; 3]) {
+    fn note_back(&self, [taken, took_partial_cone, auto_turn_asked, met_a_turn]: [bool; 4]) {
         self.taken.set(taken);
+        self.took_partial_cone.set(took_partial_cone);
         self.auto_turn_asked.set(auto_turn_asked);
         self.met_a_turn.set(met_a_turn);
     }
@@ -1423,8 +1440,13 @@ impl ConcaveTrim {
     /// The trim `on` or off, not taken yet.
     fn with(on: bool) -> Self {
         Self {
-            on,
+            mode: if on {
+                ConcaveTrimMode::WithPartialCone
+            } else {
+                ConcaveTrimMode::Off
+            },
             taken: std::cell::Cell::new(false),
+            took_partial_cone: std::cell::Cell::new(false),
             auto_turn_asked: std::cell::Cell::new(false),
             met_a_turn: std::cell::Cell::new(false),
             limit: std::cell::Cell::new(PolygonLimit::default()),
@@ -1432,6 +1454,28 @@ impl ConcaveTrim {
             pieces: PieceLength::Short,
             split_ends_at_notches: false,
         }
+    }
+
+    /// This trim with the partial-cone concave-overflow path enabled or disabled.
+    fn with_partial_cone(mut self, partial_cone: bool) -> Self {
+        if self.mode != ConcaveTrimMode::Off {
+            self.mode = if partial_cone {
+                ConcaveTrimMode::WithPartialCone
+            } else {
+                ConcaveTrimMode::Main
+            };
+        }
+        self
+    }
+
+    /// Whether the concave-overflow trim is on.
+    const fn is_on(&self) -> bool {
+        !matches!(self.mode, ConcaveTrimMode::Off)
+    }
+
+    /// Whether the partial-cone concave-overflow path is on.
+    const fn partial_cone_on(&self) -> bool {
+        matches!(self.mode, ConcaveTrimMode::WithPartialCone)
     }
 
     /// This trim, its rounds keeping edges as `overflow` says.
@@ -1452,15 +1496,33 @@ impl ConcaveTrim {
         self
     }
 
-    /// Runs `f` with the concave-overflow trim on; if a session took that trim and then failed
-    /// (other than cancellation or fuel exhaustion), runs `f` again with the trim off on the
-    /// untouched body so the caller gets the pre-trim refusal (a named size, not a bare corner
+    /// Runs `f` with the concave-overflow trim (and partial-cone path) on; if a session took
+    /// the partial-cone path and then failed (other than cancellation or fuel exhaustion), runs
+    /// `f` again with only the partial-cone path off on the untouched body (what `main` does);
+    /// if a session took the concave-overflow trim and still failed, runs `f` again with the
+    /// trim off so the caller gets the pre-trim refusal (a named size, not a bare corner
     /// failure). All of it once more at a looser tolerance where that is what is left to try
     /// ([`or_at_a_looser_tolerance`]).
     fn run_or_retry<T>(f: impl Fn(&Self) -> Result<T>) -> Result<T> {
         or_at_a_looser_tolerance(|| {
             let trim = Self::on();
-            match f(&trim) {
+            let first = f(&trim);
+            match first {
+                Err(e)
+                    if trim.took_partial_cone.get()
+                        && !matches!(e, Error::Cancelled | Error::OutOfFuel { .. }) =>
+                {
+                    let without_partial = Self::on().with_partial_cone(false);
+                    match f(&without_partial) {
+                        Err(e2)
+                            if without_partial.taken.get()
+                                && !matches!(e2, Error::Cancelled | Error::OutOfFuel { .. }) =>
+                        {
+                            f(&Self::with(false))
+                        }
+                        other => other,
+                    }
+                }
                 Err(e)
                     if trim.taken.get()
                         && !matches!(e, Error::Cancelled | Error::OutOfFuel { .. }) =>
@@ -2046,7 +2108,8 @@ fn pass_on(
             step = corners(&mut s, p.section, p.setbacks);
         }
         s.set_mark_corner_patches(p.patches);
-        s.set_concave_overflow_trim(p.trim.on);
+        s.set_concave_overflow_trim(p.trim.is_on());
+        s.set_partial_cone_overflow(p.trim.partial_cone_on());
         let call = SessionCall {
             corner,
             patches: p.patches,
@@ -2101,6 +2164,9 @@ fn pass_on(
         // [`blend_session`]'s retry
         if s.took_concave_overflow_trim() {
             p.trim.taken.set(true);
+        }
+        if s.took_partial_cone_overflow() {
+            p.trim.took_partial_cone.set(true);
         }
         if s.auto_turn_asked() {
             p.trim.auto_turn_asked.set(true);
@@ -6704,10 +6770,25 @@ fn blend_session(
     if overflow == EdgeOverflow::KeepEdges {
         EDGES_KEPT.with(|n| n.set(n.get().wrapping_add(1)));
     }
-    let trim = ConcaveTrim::on().overflowing(overflow).splitting(split);
+    let mut trim = ConcaveTrim::on().overflowing(overflow).splitting(split);
     let tried = crate::attempts::begin("ops.session.run");
-    let built = run(crossing, &trim);
+    let mut built = run(crossing, &trim);
     tried.end(&built);
+    // A concave round that took the partial-cone overflow path and then failed: `main`'s
+    // concave-overflow path on the untouched `body` instead, and all that follows as for it, so
+    // no blend `main` builds becomes a refusal and refusals keep their named size.
+    let past_a_cone = |built: &Result<Blended>, trim: &ConcaveTrim| {
+        trim.took_partial_cone.get()
+            && matches!(built, Err(e) if !matches!(e, Error::Cancelled | Error::OutOfFuel { .. }))
+    };
+    if past_a_cone(&built, &trim) {
+        crossing.clear();
+        trim = ConcaveTrim::on()
+            .with_partial_cone(false)
+            .overflowing(overflow)
+            .splitting(split);
+        built = crate::attempts::run("ops.session.partial_cone_retry", || run(crossing, &trim));
+    }
     // A blend whose rail leaves its face where a seam splits its concave edge: built once more
     // with the edge whole, since the walls past the face trim one blend, not two joined there
     // (solidcraft#32172). Refused too, the larger of the two sizes is named.
@@ -6723,7 +6804,20 @@ fn blend_session(
                 .overflowing(overflow)
                 .splitting(split)
                 .off_seams();
-            match crate::attempts::run("ops.session.edge_whole", || run(&mut crossed, &trim)) {
+            let mut again =
+                crate::attempts::run("ops.session.edge_whole", || run(&mut crossed, &trim));
+            if past_a_cone(&again, &trim) {
+                crossed.clear();
+                let trim = ConcaveTrim::on()
+                    .with_partial_cone(false)
+                    .overflowing(overflow)
+                    .splitting(split)
+                    .off_seams();
+                again = crate::attempts::run("ops.session.partial_cone_retry", || {
+                    run(&mut crossed, &trim)
+                });
+            }
+            match again {
                 Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
                 Err(e) => whole = Some(e),
                 made => {

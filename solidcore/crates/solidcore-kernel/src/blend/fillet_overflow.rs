@@ -184,6 +184,20 @@ pub fn outward_plane(k: &Kernel, body: &Brep, f: FaceId) -> Result<(Point3, Vec3
     ))
 }
 
+/// Angular span of a partial cone or cylinder face about its axis, measured from `ref_dir`
+/// (the radial unit vector at the face's UV midpoint, angle `0`) in the right-handed basis
+/// `(ref_dir, axis × ref_dir)`. `min_angle <= 0.0 <= max_angle` with
+/// `max_angle - min_angle < 2π`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ConeSector {
+    /// Radial unit vector at the face's UV midpoint.
+    pub ref_dir: Vec3,
+    /// Minimum signed angle from `ref_dir` (radians, `<= 0`).
+    pub min_angle: f64,
+    /// Maximum signed angle from `ref_dir` (radians, `>= 0`).
+    pub max_angle: f64,
+}
+
 /// The exact analytic surface of a wall continued past a rim (a plane, or a cylinder or
 /// cone), with its outward side facing the exterior of the body.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -209,6 +223,9 @@ pub enum ContinuedWall {
         tan_angle: f64,
         /// Whether the body's material lies inside the cone.
         material_inside: bool,
+        /// Angular sector of the face when it does not wrap a full `2π` turn; `None` for a
+        /// full cone or cylinder.
+        sector: Option<ConeSector>,
     },
 }
 
@@ -271,12 +288,14 @@ impl ContinuedWall {
         if !(here.is_finite() && here > 0.0) || dot.abs() <= EFF_ZERO {
             return Ok(None);
         }
+        let sector = cone_angular_sector(k, surface, &domain, origin, axis, radial);
         Ok(Some(Self::Cone {
             origin,
             axis,
             radius,
             tan_angle,
             material_inside: dot > 0.0,
+            sector,
         }))
     }
 
@@ -292,6 +311,7 @@ impl ContinuedWall {
                 radius,
                 tan_angle,
                 material_inside,
+                ..
             } => {
                 let v = point - origin;
                 let s = v.dot(axis);
@@ -304,6 +324,48 @@ impl ContinuedWall {
                 }
             }
         }
+    }
+
+    /// Whether `point` lies within the angular sector of a partial cone/cylinder wall (within
+    /// `tol` arc length at the local radius). Always `true` for planes and full `2π` cones.
+    #[must_use]
+    pub fn in_angular_sector(&self, point: Point3, tol: f64) -> bool {
+        let Self::Cone {
+            origin,
+            axis,
+            radius,
+            tan_angle,
+            sector: Some(sector),
+            ..
+        } = *self
+        else {
+            return true;
+        };
+        let v = point - origin;
+        let s = v.dot(axis);
+        let radial = v - axis * s;
+        let r = radial.length();
+        let here = radius + tan_angle * s;
+        let scale = smos_max(r, here);
+        if !scale.is_finite() || scale <= EFF_ZERO {
+            return true;
+        }
+        let x = radial.dot(sector.ref_dir);
+        let y = radial.dot(axis.cross(sector.ref_dir));
+        let theta = crate::math::det::atan2(y, x);
+        let ang_tol = tol / scale;
+        let lo = sector.min_angle - ang_tol;
+        let hi = sector.max_angle + ang_tol;
+        (theta >= lo && theta <= hi)
+            || (theta + core::f64::consts::TAU >= lo && theta + core::f64::consts::TAU <= hi)
+            || (theta - core::f64::consts::TAU >= lo && theta - core::f64::consts::TAU <= hi)
+    }
+
+    /// Whether `point` lies strictly beyond this continued wall on the exterior side (more
+    /// than `tol` outward, and inside the wall's angular sector for a partial cone/cylinder).
+    #[must_use]
+    pub fn is_beyond(&self, point: Point3, tol: f64) -> bool {
+        self.signed_outward_distance(point) > tol && self.in_angular_sector(point, tol)
     }
 
     /// The unit normal facing away from the material at the point of the continued wall
@@ -352,6 +414,7 @@ impl ContinuedWall {
                     radius,
                     tan_angle,
                     material_inside,
+                    ..
                 },
                 Self::Cone {
                     origin: o2,
@@ -359,6 +422,7 @@ impl ContinuedWall {
                     radius: r2,
                     tan_angle: t2,
                     material_inside: m2,
+                    ..
                 },
             ) => {
                 if material_inside != m2 || axis.cross(a2).length() > tol {
@@ -384,6 +448,87 @@ impl ContinuedWall {
     }
 }
 
+/// Measures the angular sector covered by a cone or cylinder face over its UV domain `domain`.
+/// Returns `None` if the face wraps a full `2π` revolution (within [`EFF_ZERO`] rad), if its
+/// radial basis is degenerate, or if surface evaluation fails anywhere on the sweep.
+fn cone_angular_sector(
+    k: &Kernel,
+    surface: &Surface,
+    domain: &Extent2d,
+    origin: Point3,
+    axis: Vec3,
+    mid_radial: Vec3,
+) -> Option<ConeSector> {
+    let ref_dir = mid_radial.unitize().ok()?;
+    let ref_y = axis.cross(ref_dir);
+    let angle_at = |u_frac: f64, v_frac: f64| -> Option<f64> {
+        let p = surface
+            .evaluate_point(k, domain.evaluate(u_frac, v_frac))
+            .ok()?;
+        let v = p - origin;
+        let radial = v - axis * v.dot(axis);
+        if radial.length() <= EFF_ZERO {
+            return None;
+        }
+        Some(crate::math::det::atan2(
+            radial.dot(ref_y),
+            radial.dot(ref_dir),
+        ))
+    };
+    let sweep_param = |vary_u: bool| -> Option<(f64, f64)> {
+        const HALF_STEPS: u32 = 8;
+        let unwrap_half = |sign: f64| -> Option<(f64, f64)> {
+            let mut prev = 0.0_f64;
+            let mut acc = 0.0_f64;
+            let mut lo = 0.0_f64;
+            let mut hi = 0.0_f64;
+            for step in 1..=HALF_STEPS {
+                let frac = 0.5 + sign * 0.5 * (f64::from(step) / f64::from(HALF_STEPS));
+                let (uf, vf) = if vary_u { (frac, 0.5) } else { (0.5, frac) };
+                let a = angle_at(uf, vf)?;
+                let mut da = a - prev;
+                while da > core::f64::consts::PI {
+                    da -= core::f64::consts::TAU;
+                }
+                while da < -core::f64::consts::PI {
+                    da += core::f64::consts::TAU;
+                }
+                acc += da;
+                prev = a;
+                lo = smos_min(lo, acc);
+                hi = smos_max(hi, acc);
+            }
+            Some((lo, hi))
+        };
+        let (lo_pos, hi_pos) = unwrap_half(1.0)?;
+        let (lo_neg, hi_neg) = unwrap_half(-1.0)?;
+        Some((smos_min(lo_pos, lo_neg), smos_max(hi_pos, hi_neg)))
+    };
+    let u_span = sweep_param(true);
+    let v_span = sweep_param(false);
+    let (min_angle, max_angle) = match (u_span, v_span) {
+        (Some(u), Some(v)) => {
+            if (u.1 - u.0) >= (v.1 - v.0) {
+                u
+            } else {
+                v
+            }
+        }
+        (Some(u), None) => u,
+        (None, Some(v)) => v,
+        (None, None) => return None,
+    };
+    let span = max_angle - min_angle;
+    if !(span.is_finite() && span > EFF_ZERO) || span >= core::f64::consts::TAU - EFF_ZERO {
+        return None;
+    }
+    Some(ConeSector {
+        ref_dir,
+        min_angle,
+        max_angle,
+    })
+}
+
 /// Whether edge `e` of `eb` lies on the infinite continued wall `wall` within `tol`, checked
 /// at five points along the edge (as [`edge_on_surface`] checks a face's surface).
 ///
@@ -404,6 +549,33 @@ pub fn edge_on_continued_wall(
         let p = curve.evaluate_point(k, ivl.evaluate(f64::from(i) / 4.0))?;
         i += 1;
         on = wall.distance(p) <= tol;
+    }
+    Ok(on)
+}
+
+/// Whether edge `e` of `eb` lies on the continued wall `wall` within `tol` and inside `wall`'s
+/// angular sector (for partial cones and cylinders), checked at five points along the edge.
+///
+/// Unlike [`edge_on_continued_wall`], this rejects edges on an adjacent tangent face that kiss
+/// a partial cylinder or cone past its angular seam.
+///
+/// # Errors
+/// [`BlendFailure::OverflowInputMissing`] for an edge without a curve; those of evaluation.
+pub fn edge_on_continued_wall_in_sector(
+    k: &Kernel,
+    eb: &Brep,
+    e: EdgeId,
+    wall: &ContinuedWall,
+    tol: f64,
+) -> Result<bool> {
+    let curve = edge::curve(eb, e)?.ok_or_else(|| input_missing(OverflowInput::EdgeCurve))?;
+    let ivl = edge::interval(eb, e)?;
+    let mut on = true;
+    let mut i = 0_u32;
+    while i <= 4 && on {
+        let p = curve.evaluate_point(k, ivl.evaluate(f64::from(i) / 4.0))?;
+        i += 1;
+        on = wall.distance(p) <= tol && wall.in_angular_sector(p, tol);
     }
     Ok(on)
 }
@@ -2671,6 +2843,117 @@ mod tests {
             !loop_wraps_periodic(&kernel, &surface, &natural, &patch_loop, tol)?,
             "contractible patch loop clear of the apex must not wrap"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn continued_cone_sector_excludes_points_past_partial_arc() -> Result<()> {
+        let mut kernel = Kernel::default();
+        // 90° sector in the first quadrant (+X to +Y), outer radius 9, inner radius 4.
+        let sector = create_cylindrical_box(&mut kernel, Point3::ZERO, 10.0, 4.0, 9.0, 0.0, 90.0)?;
+        let outer = sector
+            .faces()
+            .ids()
+            .filter_map(|f| ContinuedWall::of(&kernel, &sector, f).ok().flatten())
+            .find(|w| {
+                matches!(
+                    w,
+                    ContinuedWall::Cone {
+                        radius,
+                        material_inside: true,
+                        ..
+                    } if (*radius - 9.0).abs() < 1e-6
+                )
+            })
+            .expect("outer 90° cylindrical wall");
+        let tol = 1e-4;
+        // Inside the 90° angular sector and beyond radius 9: strictly beyond the wall.
+        assert!(outer.in_angular_sector(Point3::new(8.0, 8.0, 5.0), tol));
+        assert!(outer.is_beyond(Point3::new(8.0, 8.0, 5.0), tol));
+        // On the tangent continuation past the θ = 0 seam (y < 0, x = 9): radius > 9, yet outside
+        // the partial cylinder's angular sector so not beyond this wall.
+        assert!(!outer.in_angular_sector(Point3::new(9.0, -2.0, 5.0), tol));
+        assert!(!outer.is_beyond(Point3::new(9.0, -2.0, 5.0), tol));
+        assert!(outer.signed_outward_distance(Point3::new(9.0, -2.0, 5.0)) > tol);
+
+        // Full 360° cylinder has no sector restriction.
+        let full = crate::primitive::api_primitives::create_cylinder(
+            &mut kernel,
+            Point3::ZERO,
+            9.0,
+            10.0,
+        )?;
+        let full_wall = full
+            .faces()
+            .ids()
+            .filter_map(|f| ContinuedWall::of(&kernel, &full, f).ok().flatten())
+            .find(|w| matches!(w, ContinuedWall::Cone { .. }))
+            .expect("full cylindrical wall");
+        assert!(matches!(
+            full_wall,
+            ContinuedWall::Cone { sector: None, .. }
+        ));
+        assert!(full_wall.is_beyond(Point3::new(9.0, -2.0, 5.0), tol));
+
+        // Large-radius near-full sector (R = 1000, span = TAU - 5e-5 rad -> ~0.05 mm arc gap):
+        // must retain its angular sector so the resolvable gap midpoint is excluded at tol = 1e-4.
+        let full_large = crate::primitive::api_primitives::create_cylinder(
+            &mut kernel,
+            Point3::ZERO,
+            1000.0,
+            10.0,
+        )?;
+        let cyl_face = full_large
+            .faces()
+            .ids()
+            .find(|&f| {
+                matches!(
+                    ContinuedWall::of(&kernel, &full_large, f).ok().flatten(),
+                    Some(ContinuedWall::Cone { .. })
+                )
+            })
+            .expect("large full cylindrical face");
+        let surface = face::p2::surface(&full_large, cyl_face)?.expect("cylinder surface");
+        let full_dom = face::p2::uv_domain(&full_large, cyl_face)?;
+        let gap_rad = 5.0e-5_f64;
+        let keep_frac = 1.0 - gap_rad / core::f64::consts::TAU;
+        // Trim the angular parameter (whichever of u/v varies radially) to TAU - 5e-5 rad.
+        let p_u0 = surface.evaluate_point(&kernel, full_dom.evaluate(0.0, 0.5))?;
+        let p_u1 = surface.evaluate_point(&kernel, full_dom.evaluate(0.25, 0.5))?;
+        let u_is_angle = crate::math::det::hypot(p_u1.x - p_u0.x, p_u1.y - p_u0.y) > 1.0;
+        let mut trimmed_dom = full_dom;
+        if u_is_angle {
+            trimmed_dom.max.x = full_dom.min.x + (full_dom.max.x - full_dom.min.x) * keep_frac;
+        } else {
+            trimmed_dom.max.y = full_dom.min.y + (full_dom.max.y - full_dom.min.y) * keep_frac;
+        }
+        let p_mid = surface.evaluate_point(&kernel, trimmed_dom.evaluate(0.5, 0.5))?;
+        let mid_radial = Vec3::new(p_mid.x, p_mid.y, 0.0);
+        let sector = cone_angular_sector(
+            &kernel,
+            surface,
+            &trimmed_dom,
+            Point3::ZERO,
+            Vec3::Z,
+            mid_radial,
+        )
+        .expect("near-full sector at R=1000 with 5e-5 rad gap must stay bounded");
+        let near_full_wall = ContinuedWall::Cone {
+            origin: Point3::ZERO,
+            axis: Vec3::Z,
+            radius: 1000.0,
+            tan_angle: 0.0,
+            material_inside: true,
+            sector: Some(sector),
+        };
+        // Opposite the UV midpoint lies the midpoint of the omitted 5e-5 rad gap (~0.025 mm from
+        // either boundary), which must be excluded at tol = 1e-4.
+        let opp_dir = -sector.ref_dir;
+        let gap_probe = Point3::ZERO + opp_dir * 1001.0 + Vec3::Z * 5.0;
+        let in_probe = Point3::ZERO + sector.ref_dir * 1001.0 + Vec3::Z * 5.0;
+        assert!(!near_full_wall.in_angular_sector(gap_probe, tol));
+        assert!(!near_full_wall.is_beyond(gap_probe, tol));
+        assert!(near_full_wall.is_beyond(in_probe, tol));
         Ok(())
     }
 }

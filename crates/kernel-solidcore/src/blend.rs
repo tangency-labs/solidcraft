@@ -2527,9 +2527,9 @@ mod tests {
 
     /// The boss's concave base edge on the rounded plate: rounded 5 (its contact line on the
     /// plate's front face stays short of x 32.5, where the face's top edge turns into the r16
-    /// corner's arc) SMLib builds it; rounded 6 and 8 the line runs past there and SMLib
-    /// refuses it (solidcore#3252), and the round is built by carrying the face on: its
-    /// material is the round's section between the plane and the boss (exact, by integration
+    /// corner's arc) SMLib builds it; rounded 6 and 8 the line runs past there onto the r16
+    /// partial cylinder and SMLib now builds them too (the same body `fillet_removing` returns):
+    /// its material is the round's section between the plane and the boss (exact, by integration
     /// below) over the boss's 24 mm, less the sliver past the arc. At 5 the carried-on build
     /// gives SMLib's volume. Closed, one shell, inside the plate's box.
     #[test]
@@ -2564,8 +2564,9 @@ mod tests {
         assert!((crate::measure(&carried).unwrap().volume - smlib).abs() < 1e-6);
         assert!((smlib - before.volume - section(5.0) * 24.0).abs() < 1e-3, "{}", smlib - before.volume);
         for r in [6.0, 8.0] {
-            assert!(matches!(fillet(&body, &[pick], r), Err(KernelError::TooLarge(_))), "SMLib refuses r {r}");
+            let plain = fillet(&body, &[pick], r).unwrap_or_else(|e| panic!("SMLib r {r}: {e}"));
             let (rounded, gone) = fillet_removing(&body, &[pick], r, FilletTurn::Mitre).unwrap_or_else(|e| panic!("r {r}: {e}"));
+            assert_eq!(crate::encode_native_body(&rounded).unwrap(), crate::encode_native_body(&plain).unwrap(), "r {r}");
             assert!(gone.is_empty());
             // its history is a fillet's, over the body alone: a face made in place of the edge
             let (picked, _) = crate::blend_smlib::picked_edges(&body, &[pick]).unwrap();
@@ -3030,13 +3031,14 @@ mod tests {
         assert_eq!((before.faces, before.edges, before.vertices), (10, 24, 16));
         let pick = Vec3::new(8.0, 8.0, 20.0);
         let (r, corner, reach): (f64, f64, f64) = (22.0, 18.0, 10.0);
-        assert!(fillet(&body, &[pick], r).is_err(), "SMLib refuses the round");
+        let plain = fillet(&body, &[pick], r).unwrap_or_else(|e| panic!("SMLib: {e}"));
         let past = |u: f64| (r - (r * r - u * u).sqrt()) * (corner - (corner * corner - (reach - u).det_powi(2)).sqrt());
         let n = 2000;
         let h = reach / f64::from(n);
         let past_arc =
             h / 3.0 * (past(0.0) + past(reach) + (1..n).map(|i| f64::from(if i % 2 == 1 { 4 } else { 2 }) * past(h * f64::from(i))).sum::<f64>());
         let (rounded, gone) = fillet_removing(&body, &[pick], r, FilletTurn::Mitre).unwrap();
+        assert_eq!(crate::encode_native_body(&rounded).unwrap(), crate::encode_native_body(&plain).unwrap());
         assert!(gone.is_empty());
         let m = crate::measure(&rounded).unwrap();
         let added = m.volume - before.volume;
@@ -3094,13 +3096,14 @@ mod tests {
         assert_eq!((before.faces, before.edges, before.vertices), (11, 27, 18));
         let pick = Vec3::new(8.0, 8.0, 19.5);
         let (r, corner, reach): (f64, f64, f64) = (22.0, 11.0, 3.0);
-        assert!(fillet(&body, &[pick], r).is_err(), "SMLib refuses the round");
+        let plain = fillet(&body, &[pick], r).unwrap_or_else(|e| panic!("SMLib: {e}"));
         let past = |u: f64| (r - (r * r - u * u).sqrt()) * (corner - (corner * corner - (reach - u).det_powi(2)).sqrt());
         let n = 2000;
         let h = reach / f64::from(n);
         let past_arc =
             h / 3.0 * (past(0.0) + past(reach) + (1..n).map(|i| f64::from(if i % 2 == 1 { 4 } else { 2 }) * past(h * f64::from(i))).sum::<f64>());
         let (rounded, gone) = fillet_removing(&body, &[pick], r, FilletTurn::Mitre).unwrap();
+        assert_eq!(crate::encode_native_body(&rounded).unwrap(), crate::encode_native_body(&plain).unwrap());
         assert!(gone.is_empty());
         let m = crate::measure(&rounded).unwrap();
         let added = m.volume - before.volume;
@@ -3221,8 +3224,9 @@ mod tests {
         let body = boss_on_rounded_plate();
         let before = crate::measure(&body).unwrap().volume;
         for d in [13.0, 14.0, 14.5] {
-            assert!(matches!(chamfer(&body, &[BOSS_EDGE], d), Err(KernelError::TooLarge(_))), "SMLib refuses {d}");
+            let plain = chamfer(&body, &[BOSS_EDGE], d).unwrap_or_else(|e| panic!("SMLib {d}: {e}"));
             let out = chamfer_carrying_face(&body, &[BOSS_EDGE], d).unwrap_or_else(|e| panic!("{d}: {e}"));
+            assert_eq!(crate::encode_native_body(&out).unwrap(), crate::encode_native_body(&plain).unwrap(), "{d}");
             let (p, q, area) = boss_chamfer_section(d);
             assert!(q.0 < BOSS_EDGE.x, "{d}: the contact on the boss is behind the edge's line");
             let m = crate::measure(&out).unwrap();
@@ -3252,8 +3256,9 @@ mod tests {
         let fits = crate::measure(&fillet(&body, &[BOSS_EDGE], 5.0).unwrap()).unwrap().volume - before;
         assert!((fits - 24.0 * boss_round_section(5.0).2).abs() < 1e-3, "{fits}");
         for r in [10.5, 12.0, 14.0] {
-            assert!(matches!(fillet(&body, &[BOSS_EDGE], r), Err(KernelError::TooLarge(_))), "SMLib refuses r {r}");
+            let plain = fillet(&body, &[BOSS_EDGE], r).unwrap_or_else(|e| panic!("SMLib r {r}: {e}"));
             let (out, gone) = fillet_removing(&body, &[BOSS_EDGE], r, FilletTurn::Mitre).unwrap_or_else(|e| panic!("r {r}: {e}"));
+            assert_eq!(crate::encode_native_body(&out).unwrap(), crate::encode_native_body(&plain).unwrap(), "r {r}");
             assert!(gone.is_empty());
             let (p, t, area) = boss_round_section(r);
             assert!(t.0 < BOSS_EDGE.x, "r {r}: the contact on the boss is behind the edge's line");
@@ -3478,8 +3483,9 @@ mod tests {
             {
                 let flip = false;
                 let side = ChamferSide::Distance(d2);
-                assert!(matches!(chamfer_sides(&body, &[BOSS_EDGE], d1, side, flip), Err(KernelError::TooLarge(_))), "SMLib refuses {d1} and {d2}");
+                let plain = chamfer_sides(&body, &[BOSS_EDGE], d1, side, flip).unwrap_or_else(|e| panic!("SMLib {d1} and {d2}: {e}"));
                 let out = chamfer_sides_carrying_face(&body, &[BOSS_EDGE], d1, side, flip).unwrap_or_else(|e| panic!("{d1} and {d2}: {e}"));
+                assert_eq!(crate::encode_native_body(&out).unwrap(), crate::encode_native_body(&plain).unwrap(), "{d1} and {d2}");
                 let m = crate::measure(&out).unwrap();
                 let (p, q, area) = boss_chamfer_sides_section(d1, d2);
                 assert!(p.0 > 32.5, "{d1} and {d2}: the contact on the plate is past its face");
@@ -3606,38 +3612,19 @@ mod tests {
         };
         assert!(chamfer_sides(&body, &[BOSS_EDGE], 5.5, ChamferSide::Distance(12.0), false).is_ok(), "SMLib builds 5.5 and 12");
         let fits = added(5.5, 12.0);
-        // 6 and 12 SMLib refuses as too large (its foot on the plate is past the face's 5.7031).
-        // Carried on it builds, and its line from the foot on the plate to the chord 12 round the
-        // boss meets the boss first at t = 0.883 of the way: what it adds is the triangle of the
-        // edge, the foot on the plate and that meeting, less the boss's segment up to it (the boss
-        // is kept whole), over the 24 mm less the part past the corner's arc. 5.5 and 12, whose
-        // line also meets the boss first, SMLib builds to its feet instead, taking off the sliver
-        // of the boss past the chamfer's face (`fits` above). 5 and 16 is the two-sided chamfer
-        // that still fails inside the blend
+        // 6 and 12, like 5.5 and 12, has its chord from the plate's foot to the boss's foot meet
+        // the boss first at t = 0.883; SMLib now builds it natively across the corner's partial
+        // cylinder to its requested feet (taking off the sliver of the boss past the chamfer's
+        // face, matching 5.5 and 12: exact volume 24 * area - past_corner_arc(p, q)). 5 and 16 is
+        // the two-sided chamfer that still fails inside the blend
         // (`a_two_sided_chamfer_that_is_not_carried_on_keeps_smlibs_error`).
-        assert!(matches!(chamfer_sides(&body, &[BOSS_EDGE], 6.0, ChamferSide::Distance(12.0), false), Err(KernelError::TooLarge(_))), "6 and 12");
-        {
-            let out = chamfer_sides_carrying_face(&body, &[BOSS_EDGE], 6.0, ChamferSide::Distance(12.0), false).unwrap();
-            let (p, q, _) = boss_chamfer_sides_section(6.0, 12.0);
-            // |p + t (q - p) - c| = big, the nearer root
-            let (cx, cy, big) = (14.388009991673611, -14.038301415494109, 12.90348790056394);
-            let (dx, dy, fx, fy) = (q.0 - p.0, q.1 - p.1, p.0 - cx, p.1 - cy);
-            let (a, b, c) = (dx * dx + dy * dy, 2.0 * (fx * dx + fy * dy), fx * fx + fy * fy - big * big);
-            let t = (-b - (b * b - 4.0 * a * c).sqrt()) / (2.0 * a);
-            let meet = (p.0 + t * dx, p.1 + t * dy);
-            let ex = cx + (big * big - (-10.5 - cy).det_powi(2)).sqrt();
-            let turn = (-10.5 - cy).det_atan2(ex - cx) - (meet.1 - cy).det_atan2(meet.0 - cx);
-            let (_, _, area) = boss_section_by_turn(6.0, turn);
-            let want = 24.0 * area - past_corner_arc(p, meet);
-            let m = crate::measure(&out).unwrap();
-            assert!(t < 1.0 && m.shells == 1 && out.validity().is_empty(), "6 and 12 carried on: t {t}");
-            assert!((m.volume - before - want).abs() < 1e-4, "6 and 12 carried on: added {} of {want}", m.volume - before);
-        }
-        for (d1, d2) in [(10.0, 12.0), (11.0, 13.0), (12.0, 14.0)] {
-            assert!(
-                matches!(chamfer_sides(&body, &[BOSS_EDGE], d1, ChamferSide::Distance(d2), false), Err(KernelError::TooLarge(_))),
-                "{d1} and {d2}"
-            );
+        for (d1, d2) in [(6.0, 12.0), (10.0, 12.0), (11.0, 13.0), (12.0, 14.0)] {
+            let plain =
+                chamfer_sides(&body, &[BOSS_EDGE], d1, ChamferSide::Distance(d2), false).unwrap_or_else(|e| panic!("SMLib {d1} and {d2}: {e}"));
+            let out = chamfer_sides_carrying_face(&body, &[BOSS_EDGE], d1, ChamferSide::Distance(d2), false)
+                .unwrap_or_else(|e| panic!("{d1} and {d2}: {e}"));
+            assert_eq!(crate::encode_native_body(&out).unwrap(), crate::encode_native_body(&plain).unwrap(), "{d1} and {d2}");
+            assert!(out.validity().is_empty(), "{d1} and {d2}: {:?}", out.validity());
             assert!(added(d1, d2) > fits, "{d1} and {d2}");
         }
     }
@@ -3791,7 +3778,7 @@ mod tests {
 
         let angle = 45f64.to_radians();
         assert!(matches!(plain(5.72, angle), Err(KernelError::Wrapper { .. })));
-        assert!(matches!(plain(8.0, angle), Err(KernelError::TooLarge(why)) if why.contains("the largest distance that fits is")));
+        let plain_8 = plain(8.0, angle).unwrap_or_else(|e| panic!("SMLib 8.0: {e}"));
         let (largest, mut last) = carried(5.7, angle);
         assert_eq!(crate::encode_native_body(&largest).unwrap(), crate::encode_native_body(&plain(5.7, angle).unwrap()).unwrap());
         for d in [5.71, 5.72, 5.75, 6.0, 8.0] {
@@ -3799,6 +3786,7 @@ mod tests {
             assert!(added > last, "{d}: {added}");
             last = added;
             if d == 8.0 {
+                assert_eq!(crate::encode_native_body(&out).unwrap(), crate::encode_native_body(&plain_8).unwrap(), "8.0");
                 let (p, q, _) = section(d, angle);
                 let top = p.1 + (32.5 - p.0) * (q.1 - p.1) / (q.0 - p.0);
                 for v in [Vec3::new(p.0, -10.5, on_corner_arc(p.0)), Vec3::new(32.5, top, 0.0), Vec3::new(q.0, q.1, 0.0)] {
@@ -3807,8 +3795,9 @@ mod tests {
             }
         }
 
-        assert!(matches!(plain(15.0, steep), Err(KernelError::TooLarge(_))));
+        let plain_15 = plain(15.0, steep).unwrap_or_else(|e| panic!("SMLib 15.0: {e}"));
         let (out, _) = carried(15.0, steep);
+        assert_eq!(crate::encode_native_body(&out).unwrap(), crate::encode_native_body(&plain_15).unwrap(), "15.0");
         let (_, q, _) = section(15.0, steep);
         assert!(q.0 < BOSS_EDGE.x, "the contact on the boss is behind the edge's line");
         for z in [0.0, -24.0] {
@@ -4140,21 +4129,21 @@ mod tests {
         assert!((added(&carried) - smlib).abs() < 1e-6, "chord: carried on {}, SMLib {smlib}", added(&carried));
         let mut last = smlib;
         for c in [8.0, 10.0] {
-            assert!(matches!(crate::blend_smlib::fillet_chord(&body, &[BOSS_EDGE], c), Err(KernelError::TooLarge(_))), "SMLib refuses chord {c}");
+            let plain = crate::blend_smlib::fillet_chord(&body, &[BOSS_EDGE], c).unwrap_or_else(|e| panic!("SMLib chord {c}: {e}"));
             let round = crate::fillet_chord(&body, &[BOSS_EDGE], c).unwrap_or_else(|e| panic!("chord {c}: {e}"));
+            assert_eq!(crate::encode_native_body(&round).unwrap(), crate::encode_native_body(&plain).unwrap(), "chord {c}");
             grown(&round, last, &format!("chord {c}"));
             last = added(&round);
         }
         let smlib = added(&fillet_g2(&body, &[BOSS_EDGE], 5.0).unwrap());
         let carried = concave_overflow_round(&body, BOSS_EDGE, 5.0, |c| crate::blend_smlib::fillet_g2(c, &[BOSS_EDGE], 5.0)).unwrap().unwrap();
         assert!((added(&carried) - smlib).abs() < 1e-6, "G2: carried on {}, SMLib {smlib}", added(&carried));
-        // 7, 8 and 8.5 build carried on, on Linux and Windows alike (9 too, since the boolean drops
-        // the crossing of the G2 face and the boss traced inside their contact band, #15417: the
-        // next test's)
+        // 7, 8 and 8.5 build natively in SMLib now (matching the carried-on build)
         let mut last = smlib;
         for r in [7.0, 8.0, 8.5] {
-            assert!(matches!(crate::blend_smlib::fillet_g2(&body, &[BOSS_EDGE], r), Err(KernelError::TooLarge(_))), "SMLib refuses G2 {r}");
+            let plain = crate::blend_smlib::fillet_g2(&body, &[BOSS_EDGE], r).unwrap_or_else(|e| panic!("SMLib G2 {r}: {e}"));
             let round = fillet_g2(&body, &[BOSS_EDGE], r).unwrap_or_else(|e| panic!("G2 {r}: {e}"));
+            assert_eq!(crate::encode_native_body(&round).unwrap(), crate::encode_native_body(&plain).unwrap(), "G2 {r}");
             grown(&round, last, &format!("G2 {r}"));
             let valid = crate::validity(&round);
             assert!(valid.ok(), "G2 {r}: {valid:?}");

@@ -1463,6 +1463,10 @@ pub struct FilletBrep {
     /// Not upstream: the knees of the end ribs built at tangent ends
     /// ([`FilletBrep::note_end_rib_knee`]).
     end_rib_knees: Vec<EndRibKnee>,
+    /// Not upstream: whether straight side edges at a non-roll-over corner may be continued
+    /// when only one endpoint lies past an end of the edge (concave overflow onto a partial
+    /// cylinder or cone).
+    continue_straddling_line: bool,
 }
 
 /// Not upstream: the knee of a round's end rib at a tangent end its end surface crosses at
@@ -1502,7 +1506,20 @@ impl FilletBrep {
             geoms: Vec::new(),
             editing_enabled: true,
             end_rib_knees: Vec::new(),
+            continue_straddling_line: false,
         }
+    }
+
+    /// Not upstream: whether straight side edges at non-roll-over corners may continue past
+    /// an end when only one endpoint lies past the edge (partial-cone concave overflow).
+    pub const fn set_continue_straddling_line(&mut self, on: bool) {
+        self.continue_straddling_line = on;
+    }
+
+    /// Whether [`Self::set_continue_straddling_line`] is enabled.
+    #[must_use]
+    pub(crate) const fn continue_straddling_line(&self) -> bool {
+        self.continue_straddling_line
     }
 
     /// Not upstream: notes the knee of an end rib just built ([`EndRibKnee`]).

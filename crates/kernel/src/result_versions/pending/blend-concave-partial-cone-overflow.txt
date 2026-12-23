@@ -1,0 +1,1 @@
+blend: concave open-rail rounds overflowing past a straight end-face side edge onto a partial tangent cylindrical/conical wall extend the cap edge across the corner vertex, bound continued-cone exterior tests to the face's angular sector, and break within-tolerance split-piece ties from boundary samples

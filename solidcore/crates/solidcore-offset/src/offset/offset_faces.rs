@@ -4126,16 +4126,36 @@ impl OffsetFacesExecutive {
             Vec::new()
         };
         let blend = |k: &mut Kernel, b: &mut Brep, keep: bool| -> Result<PutBack> {
-            let mut session = FilletSession::new(k, b)?;
-            let status = session
-                .prepare_per_edge_solvers(k, &edges, &sizes, &sections, &solvers, 1, 1.0)
-                .and_then(|()| {
-                    session.set_keep_features_in_fills(keep);
-                    session.do_fillet(k)
-                });
-            let info = session.error_info();
-            let (code, comment) = (info.code, info.comment.clone());
-            drop(session);
+            let mut run_once = |target: &mut Brep,
+                                partial_cone: bool|
+             -> Result<(Result<()>, i32, String, bool)> {
+                let mut session = FilletSession::new(k, target)?;
+                session.set_partial_cone_overflow(partial_cone);
+                let status = session
+                    .prepare_per_edge_solvers(k, &edges, &sizes, &sections, &solvers, 1, 1.0)
+                    .and_then(|()| {
+                        session.set_keep_features_in_fills(keep);
+                        session.do_fillet(k)
+                    });
+                let info = session.error_info();
+                Ok((
+                    status,
+                    info.code,
+                    info.comment.clone(),
+                    session.took_partial_cone_overflow(),
+                ))
+            };
+            let first = b.with_rollback(
+                |target| run_once(target, true),
+                |res| matches!(res, Ok((Ok(()), ..))),
+            )?;
+            let (status, code, comment) = match first {
+                (Err(ref e), _, _, true) if !e.is_unported_or_cancelled() => {
+                    let (status, code, comment, _) = run_once(b, false)?;
+                    (status, code, comment)
+                }
+                (status, code, comment, _) => (status, code, comment),
+            };
             if status.is_ok() {
                 stitch_and_orient(k, b, &StitchAndOrientOptions::default())?;
             }
