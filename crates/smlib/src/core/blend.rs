@@ -185,7 +185,9 @@ pub(super) fn refused(call: &'static str, e: solidcore_ops::Error, detail: Optio
         | Ops::RoundTooSmall { .. }
         | Ops::LawCornerWhereItCloses { .. }
         | Ops::ChamferAngleTooLarge { .. }
-        | Ops::RoundsCross { .. }) => Error::Refused(e),
+        | Ops::RoundsCross { .. }
+        // a generic failure named by ops (`generic_status` keeps its 1001 for the status readers)
+        | Ops::NoSectorForNewEdgeuse) => Error::Refused(e),
         e => super::call::error(call, e, detail),
     }
 }
@@ -479,6 +481,12 @@ fn blend_call(
         edge_overflow: match crate::overflow() {
             crate::Overflow::KeepEdges => solidcore_ops::EdgeOverflow::KeepEdges,
             crate::Overflow::RollPast => solidcore_ops::EdgeOverflow::RollPast,
+        },
+        // How chamfers close a corner where every edge is chamfered (#14244); a round takes the
+        // mitre, which ops asks of every blend that is not a chamfer.
+        chamfer_corner: match crate::chamfer_corner() {
+            crate::ChamferCorner::Facet if kind == solidcore_ops::Blend::Chamfer => solidcore_ops::ChamferCorner::Facet,
+            _ => solidcore_ops::ChamferCorner::Mitre,
         },
         ..solidcore_ops::BlendOptions::default()
     };
