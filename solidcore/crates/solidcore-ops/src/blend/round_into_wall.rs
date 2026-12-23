@@ -249,7 +249,7 @@ pub(super) fn separate_square_runs(
     edges: &[usize],
     size: f64,
 ) -> Result<Option<Vec<usize>>> {
-    with_body("separate_square_runs", body, |k, b| {
+    crate::session::ask_body("separate_square_runs", body, |k, b| {
         let edge_order = order.map_or_else(|| b.edge_list().to_vec(), |o| o.edges.clone());
         let mut picked = Vec::with_capacity(edges.len());
         for &i in edges {
