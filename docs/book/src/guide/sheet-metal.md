@@ -532,7 +532,13 @@ open with a warning. Side-edge setbacks on curved panels or on only part of an e
 a cut-out are not supported yet. The edge connecting a panel to its existing bend is not a
 free edge. See `examples/regressions/sheet-side-flange-corner.json` for a small reproduction.
 
-**Picked faces** (Convert's `face` and `faces`; Faces in the dialog): pick a face of the sheet
+Convert to Sheet Metal has three buttons at the top, each with its own boxes. **Convert** takes a
+body, and every face of it but the ones in Skip Faces. **Thicken** is the other way round: it builds
+the sheet up from the faces you pick, and has no box for a body. **Recognize** is for a body that is
+sheet metal already. Faces selected before the command open it on Thicken. Edit Feature can change a
+feature from one to another.
+
+**Picked faces** (Convert's `face` and `faces`; Thicken in the dialog): pick a face of the sheet
 and the sharp edges that become bends (`bends`; Bend Edges in the dialog). The faces reached
 from the picked faces across those edges become the sheet. They are surfaces, whatever the body
 is: a solid's faces become the outside of the sheet, with the rule's thickness taken into the

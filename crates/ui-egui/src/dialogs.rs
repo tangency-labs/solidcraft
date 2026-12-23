@@ -5631,12 +5631,56 @@ fn align_object_type_row(d: &mut Dialog, host: &mut impl tool_body::ToolBody) {
     }
 }
 
-/// Rows above the selection inputs: the pattern type and object type, the Hole placement (one
-/// face point, or sketch points).
+/// Convert to Sheet Metal's three modes at the top of its dialog, and what the one shown does.
+fn sheet_from_body_row(d: &mut Dialog, host: &mut impl tool_body::ToolBody) {
+    use crate::dialogs_sheet::FROM_BODY;
+    let Kind::Sheet(k) = &d.kind else { return };
+    let Some(cur) = crate::dialogs_sheet::from_body_mode(k) else { return };
+    let mut mode = cur;
+    let labels = FROM_BODY.map(|(label, ..)| label);
+    let targets = FROM_BODY.map(|(.., target)| target);
+    tool_body::render(host, [crate::tool_form::Field::segments("sm_from_body", "Type", &mut mode, &labels, &targets)]);
+    if mode != cur {
+        show_sheet_from_body(d, cur, mode);
+    }
+    let what = FROM_BODY.get(mode).map_or("", |(_, hint, _)| *hint);
+    host.show([
+        crate::tool_form::Field::hint("sm_from_body_hint", tr(what)),
+        crate::tool_form::Field::hint("sm_from_body_rule", tr!("sheet.convert.mode_rule_hint")),
+    ]);
+}
+
+/// Shows mode `mode` of the sheet from a body in place of `cur`, each with its own inputs as they
+/// were left.
+fn show_sheet_from_body(d: &mut Dialog, cur: usize, mode: usize) {
+    let mut next = d.pattern_drafts.remove(&mode).unwrap_or_else(|| {
+        let (kind, inputs) = crate::dialogs_sheet::from_body_form(mode);
+        PatternDraft { kind: Kind::Sheet(kind), inputs, extra: d.extra.clone() }
+    });
+    if let (Kind::Sheet(from), Kind::Sheet(to)) = (&d.kind, &mut next.kind) {
+        crate::dialogs_sheet::carry_from_body(from, &d.inputs, to, &mut next.inputs);
+    }
+    let last = PatternDraft {
+        kind: std::mem::replace(&mut d.kind, next.kind),
+        inputs: std::mem::replace(&mut d.inputs, next.inputs),
+        extra: std::mem::replace(&mut d.extra, next.extra),
+    };
+    d.pattern_drafts.insert(cur, last);
+    d.active = 0;
+    d.error = None;
+    d.advance();
+}
+
+/// Rows above the selection inputs: the pattern type and object type, Convert to Sheet Metal's
+/// mode, the Hole placement (one face point, or sketch points).
 fn placement_row(d: &mut Dialog, host: &mut impl tool_body::ToolBody, app: &SolveApp) {
     let session = &app.session;
     if let Kind::Appearance(k) = &mut d.kind {
         crate::dialogs_appearance::apply_to_row(host, k, &mut d.inputs, &mut d.mode_drafts);
+        return;
+    }
+    if matches!(d.kind, Kind::Sheet(_)) {
+        sheet_from_body_row(d, host);
         return;
     }
     if matches!(d.kind, Kind::Mirror) {
@@ -8553,7 +8597,9 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         dense::command(&d.kind).and_then(solidcraft_engine::find_command)
     };
     let icon = spec.as_ref().map_or("", |s| s.icon);
-    let label = spec.as_ref().map_or(heading.as_str(), |s| tr(s.label));
+    let thicken = matches!(d.kind, Kind::Sheet(crate::dialogs_sheet::Sm::Convert { thicken: true, .. }));
+    // Thicken is a mode of Convert to Sheet Metal's command, under its own name.
+    let label = spec.as_ref().map_or(heading.as_str(), |s| tr(if thicken { crate::dialogs_sheet::THICKEN_TITLE } else { s.label }));
     let label = if d.editing.is_some() { heading.as_str() } else { label };
     let header = ToolHeader { icon, title: label };
     let host = ToolHost::new(panel, header, actions, drag_key, moved, docked);

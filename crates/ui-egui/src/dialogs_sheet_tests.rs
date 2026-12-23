@@ -1981,30 +1981,26 @@ fn flange_dialog_offers_material_outside_and_tangent_bend_positions() {
     assert_eq!(saved, "tangent");
 }
 
-/// Convert (#6748) takes the faces that make the sheet and the edges that bend more faces onto
-/// them, on the faces' body; the command refuses faces skipped beside faces picked. Edit Feature
-/// brings the body, the faces and the edges back.
+/// Thicken takes the faces that make the sheet and the edges that bend more faces onto them, on
+/// the faces' body: it has no box for a body or for faces to skip. Edit Feature opens on Thicken,
+/// with the faces and the edges back.
 #[test]
-fn convert_takes_the_faces_picked_and_the_bend_edges() {
+fn thicken_takes_the_faces_picked_and_the_bend_edges() {
     let mut s = solidcraft_engine_app::session();
     s.execute("solid.box", &json!({"length": 100, "width": 60, "height": 30, "body_name": "Tray"})).unwrap();
     s.execute("solid.shell", &json!({"faces": [[50, 30, 30]], "thickness": 2})).unwrap();
     let mut app = SolveApp::new(s, Services::default());
     app.start("sheet.convert");
     let mut d = app.dialog.clone().unwrap();
-    assert_eq!(d.inputs.iter().map(|i| i.label).collect::<Vec<_>>(), ["Body", "Bend Edges", "Skip Faces", "Faces", "Engrave Faces"]);
-    assert!(apply_commands(&app, &d).is_err(), "nothing to convert without a body");
+    let (form, inputs) = from_body_form(1);
+    (d.kind, d.inputs) = (Kind::Sheet(form), inputs);
+    assert_eq!(d.inputs.iter().map(|i| i.label).collect::<Vec<_>>(), ["Faces", "Bend Edges", "Engrave Faces"]);
+    assert_eq!(apply_commands(&app, &d).unwrap_err(), "select the faces to thicken first");
     // The floor alone: one face, its body, and no `bends`.
-    d.inputs[3].items = face_sel(&app.session, Vec3::new(50.0, 30.0, 0.0)).into_iter().collect();
+    d.inputs[0].items = face_sel(&app.session, Vec3::new(50.0, 30.0, 0.0)).into_iter().collect();
     let c = apply_commands(&app, &d).unwrap();
     assert!(c[0].1.get("bends").is_none() && c[0].1.get("faces").is_none() && c[0].1["body"] == json!("Tray"), "{}", c[0].1);
     assert_eq!(c[0].1["face"], json!([50.0, 30.0, 0.0]));
-    // A face skipped beside it goes to the command, which refuses it: the faces picked are the
-    // whole sheet.
-    d.inputs[2].items = face_sel(&app.session, Vec3::new(50.0, 0.0, 15.0)).into_iter().collect();
-    let c = apply_commands(&app, &d).unwrap();
-    assert!(c[0].1.get("face").is_some() && c[0].1.get("skip").is_some(), "{}", c[0].1);
-    d.inputs[2].items.clear();
     let edges: Vec<Sel> = [[50.0, 0.0, 0.0], [100.0, 30.0, 0.0], [50.0, 60.0, 0.0], [0.0, 30.0, 0.0]]
         .iter()
         .filter_map(|p| edge_sel(&app.session, Vec3::new(p[0], p[1], p[2])))
@@ -2020,8 +2016,8 @@ fn convert_takes_the_faces_picked_and_the_bend_edges() {
     // rebuilds the sheet.
     let f = app.session.doc.features.last().unwrap().clone();
     let e = edit_dialog(&app, f.id, None).unwrap();
-    assert!(matches!(&e.kind, Kind::Sheet(Sm::Convert { side: 0, .. })));
-    assert_eq!(e.inputs.iter().map(|i| i.items.len()).collect::<Vec<_>>(), [1, 4, 0, 1, 0]);
+    assert!(matches!(&e.kind, Kind::Sheet(Sm::Convert { thicken: true, side: 0, .. })));
+    assert_eq!(e.inputs.iter().map(|i| (i.label, i.items.len())).collect::<Vec<_>>(), [("Faces", 1), ("Bend Edges", 4), ("Engrave Faces", 0)]);
     let c = apply_commands(&app, &e).unwrap();
     assert_eq!(c[0].0, "timeline.redefine");
     assert_eq!(c[0].1["params"]["bends"].as_array().map(Vec::len), Some(4));
@@ -2040,6 +2036,8 @@ fn convert_takes_the_body_its_bends_and_the_faces_it_skips() {
     let mut app = SolveApp::new(s, Services::default());
     app.start("sheet.convert");
     let mut d = app.dialog.clone().unwrap();
+    assert_eq!(d.inputs.iter().map(|i| i.label).collect::<Vec<_>>(), ["Body", "Bend Edges", "Skip Faces", "Engrave Faces"]);
+    assert!(apply_commands(&app, &d).is_err(), "nothing to convert without a body");
     d.inputs[0].items = vec![Sel::Body { name: "Block".into() }];
     if let Kind::Sheet(Sm::Convert { side, .. }) = &mut d.kind {
         *side = 1;
@@ -2054,10 +2052,10 @@ fn convert_takes_the_body_its_bends_and_the_faces_it_skips() {
     assert!(p.get("face").is_none() && p.get("engrave").is_none() && p["direction"] == json!("outside"), "{p}");
     assert_eq!((p["bends"].as_array().map(Vec::len), p["skip"].as_array().map(Vec::len)), (Some(4), Some(1)));
     // Faces picked to engrave go to the command as `engrave`, which reads them; none here.
-    d.inputs[4].items = face_sel(&app.session, Vec3::new(50.0, 0.0, 15.0)).into_iter().collect();
+    d.inputs[3].items = face_sel(&app.session, Vec3::new(50.0, 0.0, 15.0)).into_iter().collect();
     let c = apply_commands(&app, &d).unwrap();
     assert_eq!(c[0].1["engrave"], json!([[50.0, 0.0, 15.0]]), "{}", c[0].1);
-    d.inputs[4].items.clear();
+    d.inputs[3].items.clear();
     // Inside is the default, and goes unsaid.
     if let Kind::Sheet(Sm::Convert { side, .. }) = &mut d.kind {
         *side = 0;
@@ -2081,8 +2079,118 @@ fn convert_takes_the_body_its_bends_and_the_faces_it_skips() {
     let f = app.session.doc.features.last().unwrap().clone();
     app.edit_feature(f.id);
     let e = app.dialog.clone().unwrap();
-    assert!(matches!(&e.kind, Kind::Sheet(Sm::Convert { side: 0, keep_body: true, .. })));
-    assert_eq!(e.inputs.iter().map(|i| i.items.len()).collect::<Vec<_>>(), [1, 4, 1, 0, 0]);
+    assert!(matches!(&e.kind, Kind::Sheet(Sm::Convert { thicken: false, side: 0, keep_body: true, .. })));
+    assert_eq!(e.inputs.iter().map(|i| i.items.len()).collect::<Vec<_>>(), [1, 4, 1, 0]);
+}
+
+/// A 100 x 60 x 30 `Block` and an `Other` beside it, under a rule 2 mm thick bent to 2 mm.
+fn two_blocks() -> Session {
+    let mut s = solidcraft_engine_app::session();
+    s.execute("sheet.manage_rules", &json!({"name": "Two", "thickness": 2, "bend_radius": 2, "k_factor": 0.44, "active": true})).unwrap();
+    s.execute("solid.box", &json!({"length": 100, "width": 60, "height": 30, "body_name": "Block"})).unwrap();
+    s.execute("solid.box", &json!({"corner": [200, 0, 0], "length": 100, "width": 60, "height": 30, "body_name": "Other"})).unwrap();
+    s
+}
+
+/// Two faces selected before the command are the two faces to thicken. They went to Skip Faces,
+/// so the sheet was every face of the block but those two. With a body selected it is Convert, of
+/// that body.
+#[test]
+fn faces_selected_first_are_the_ones_thickened() {
+    let mut app = SolveApp::new(two_blocks(), Services::default());
+    let (top, front) = (Vec3::new(50.0, 30.0, 30.0), Vec3::new(50.0, 0.0, 15.0));
+    app.session.selection = [top, front].iter().filter_map(|p| face_sel(&app.session, *p)).collect();
+    app.start("sheet.convert");
+    let mut d = app.dialog.clone().unwrap();
+    assert!(matches!(&d.kind, Kind::Sheet(Sm::Convert { thicken: true, .. })));
+    assert_eq!(d.inputs.iter().map(|i| (i.label, i.items.len())).collect::<Vec<_>>(), [("Faces", 2), ("Bend Edges", 0), ("Engrave Faces", 0)]);
+    assert_eq!(d.active, 1, "the bend edges are next");
+    // Faces of two bodies are two sheets.
+    let mut both = d.clone();
+    both.inputs[0].items.extend(face_sel(&app.session, Vec3::new(250.0, 30.0, 30.0)));
+    assert!(apply_commands(&app, &both).unwrap_err().starts_with("Pick faces of one body"));
+    d.inputs[1].items = edge_sel(&app.session, Vec3::new(50.0, 0.0, 30.0)).into_iter().collect();
+    let c = apply_commands(&app, &d).unwrap();
+    run_all(&mut app, c);
+    // Two panels, 60 and 30 to their sharp corner, less twice the 4 mm from it to where the bend
+    // starts, and the bend's quarter round at 2 + 0.44 x 2 mm.
+    let flat = app.session.execute("sheet.flat_pattern", &json!({"body": "Block"})).unwrap();
+    assert_eq!(flat["bends"].as_array().map(Vec::len), Some(1), "{flat}");
+    let across = 60.0 + 30.0 - 2.0 * 4.0 + std::f64::consts::FRAC_PI_2 * 2.88;
+    let size: Vec<f64> = flat["blank_size_mm"].as_array().unwrap().iter().filter_map(Value::as_f64).collect();
+    assert!((size[0] - 100.0).abs() < 1e-6 && (size[1] - across).abs() < 1e-6, "{size:?}, not 100 x {across}");
+
+    let mut app = SolveApp::new(two_blocks(), Services::default());
+    app.session.selection = vec![Sel::Body { name: "Other".into() }];
+    app.start("sheet.convert");
+    let d = app.dialog.as_ref().unwrap();
+    assert!(matches!(&d.kind, Kind::Sheet(Sm::Convert { thicken: false, .. })));
+    assert_eq!(d.inputs.iter().map(|i| (i.label, i.items.len())).collect::<Vec<_>>()[..2], [("Body", 1), ("Bend Edges", 0)]);
+}
+
+/// The three buttons at the top show each mode's own boxes. The body and the bend edges go along
+/// to a mode that has none yet, and going back finds the picks as they were left.
+#[test]
+fn convert_thicken_and_recognize_each_have_their_own_boxes() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.session = two_blocks();
+    h.app.home.open = false;
+    h.app.start("sheet.convert");
+    h.frames(3);
+    let boxes = |h: &crate::scenario::Harness| h.app.dialog.as_ref().unwrap().inputs.iter().map(|i| (i.label, i.items.len())).collect::<Vec<_>>();
+    let show = |h: &mut crate::scenario::Harness, mode: &str| {
+        h.step(&json!({"click": {"handle": format!("dialog:sheet_from:{mode}")}})).unwrap();
+        h.frames(2);
+    };
+    let edge = edge_sel(&h.app.session, Vec3::new(50.0, 0.0, 30.0)).unwrap();
+    let face = face_sel(&h.app.session, Vec3::new(50.0, 30.0, 30.0)).unwrap();
+    let d = h.app.dialog.as_mut().unwrap();
+    d.inputs[0].items = vec![Sel::Body { name: "Block".into() }];
+    d.inputs[1].items = vec![edge];
+    h.frames(2);
+    show(&mut h, "thicken");
+    assert_eq!(boxes(&h), [("Faces", 0), ("Bend Edges", 1), ("Engrave Faces", 0)]);
+    assert_eq!(h.app.dialog.as_ref().unwrap().active, 0, "the faces take the next pick");
+    let title = |h: &crate::scenario::Harness| match &h.app.dialog.as_ref().unwrap().kind {
+        Kind::Sheet(k) => solidcraft_ui_text::tr_label(k.title()).to_string(),
+        _ => String::new(),
+    };
+    assert_eq!(title(&h), "Thicken to Sheet Metal");
+    h.app.dialog.as_mut().unwrap().inputs[0].items = vec![face.clone()];
+    show(&mut h, "recognize");
+    assert_eq!(boxes(&h), [("Body", 1), ("Surface Face", 0), ("Skip Faces", 0), ("Bend Edges", 1)]);
+    show(&mut h, "convert");
+    assert_eq!(boxes(&h), [("Body", 1), ("Bend Edges", 1), ("Skip Faces", 0), ("Engrave Faces", 0)]);
+    show(&mut h, "thicken");
+    assert_eq!(boxes(&h), [("Faces", 1), ("Bend Edges", 1), ("Engrave Faces", 0)]);
+
+    // Applied as Thicken, it opens on Thicken again and can be made a Convert.
+    let c = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    run_all(&mut h.app, c);
+    let made = h.app.session.doc.features.last().unwrap().id;
+    h.app.edit_feature(made);
+    h.frames(3);
+    assert_eq!(boxes(&h), [("Faces", 1), ("Bend Edges", 1), ("Engrave Faces", 0)]);
+    show(&mut h, "convert");
+    assert_eq!(boxes(&h), [("Body", 1), ("Bend Edges", 1), ("Skip Faces", 0), ("Engrave Faces", 0)]);
+    let c = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!((c[0].0.as_str(), &c[0].1["command"], c[0].1["params"].get("face")), ("timeline.redefine", &json!("sheet.convert"), None));
+    run_all(&mut h.app, c);
+    assert!(matches!(h.app.session.doc.feature(made).unwrap().kind, FeatureKind::SheetSurfaceConvert { .. }));
+    assert!(h.app.session.model.results.iter().all(|r| r.error.is_none()), "{:?}", h.app.session.model.results);
+}
+
+/// One button opens the three modes: Recognize has none of its own, and the command search still
+/// finds it, opening the dialog on it.
+#[test]
+fn convert_and_recognize_share_one_button() {
+    let specs = solidcraft_engine_app::command_specs();
+    let (create, _) = crate::workspace::layout("SHEET METAL", "CREATE", &specs).unwrap();
+    assert!(create.iter().any(|c| c.id == "sheet.convert") && !create.iter().any(|c| c.id == "sheet.recognize"));
+    let mut app = SolveApp::new(two_blocks(), Services::default());
+    app.start("sheet.recognize");
+    let Kind::Sheet(k) = &app.dialog.as_ref().unwrap().kind else { panic!("the sheet's dialog") };
+    assert_eq!(from_body_mode(k), Some(2));
 }
 
 /// Recognize (#6748) takes a body that is sheet metal already, here a tray shelled 2 thick: it
