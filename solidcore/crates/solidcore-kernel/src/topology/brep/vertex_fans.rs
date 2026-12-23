@@ -11,6 +11,7 @@
 //! | [`split_pinched_loops`] | none (not in the fork) |
 //! | [`split_moved_face_pinches`] | none (not in the fork) |
 //! | [`split_kept_face_pinches`] | none (not in the fork) |
+//! | [`join_faces_at_corner`] | none (not in the fork) |
 //!
 //! Deviations: the new vertices come back as a `Vec` rather than an out-array. A fan is
 //! a `BTreeSet` of edge ids where the fork has a `std::set` of edge pointers; only
@@ -33,7 +34,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::topology::TopologyFailure;
-use crate::error::{Failure, Result, SolidError, SM_ERR_NULL_POINTER};
+use crate::error::{EntityRef, Failure, Result, SolidError, SM_ERR_NULL_POINTER};
 use crate::kernel::Kernel;
 use crate::math::Vec3;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
@@ -436,6 +437,180 @@ pub fn split_moved_face_pinches(
         }
     }
     Ok(made)
+}
+
+/// The one loop of face `f`, an outer one that passes `v` once: its loop use on the face's
+/// upward face use and its edge uses from `v` round to `v`. `None` for any other face.
+fn only_loop_from(b: &Brep, f: FaceId, v: VertexId) -> Result<Option<(LoopuseId, Vec<EdgeuseId>)>> {
+    let Some(fu) = b.face(f)?.faceuse else {
+        return Ok(None);
+    };
+    let &[lu] = eu1::faceuse_loopuses(b, fu, false, None)?.as_slice() else {
+        return Ok(None);
+    };
+    let record = b.loopuse(lu)?;
+    if record.orientation != OrientType::Same || !matches!(record.start, LoopuseStart::Edgeuse(_)) {
+        return Ok(None);
+    }
+    let edgeuses = eu1::loopuse_edgeuses(b, lu)?;
+    let mut at = Vec::new();
+    for (i, &eu) in edgeuses.iter().enumerate() {
+        let Some(vu) = eu1::vertexuse(b, eu)? else {
+            return Ok(None);
+        };
+        if b.vertexuse(vu)?.vertex == Some(v) {
+            at.push(i);
+        }
+    }
+    let &[i] = at.as_slice() else {
+        return Ok(None);
+    };
+    let (Some(tail), Some(head)) = (edgeuses.get(i..), edgeuses.get(..i)) else {
+        return Ok(None);
+    };
+    Ok(Some((lu, tail.iter().chain(head).copied().collect())))
+}
+
+/// (not upstream) Two faces on one plane that meet only at vertex `v`, made one face, and `v`
+/// split into one vertex per fan of faces, both at its point; whether it was done. `keep`
+/// takes `gone`'s outline: the two loops are spliced at `v`, so that the one loop made passes
+/// `v` once between their edges on one side of the splice and once between those on the other
+/// ([`split_vertex_by_fans`] parts the two). The body is the same point set.
+///
+/// A local operation needs it where a moved face takes its corner off such a vertex: the
+/// boundary of the face beyond the corner becomes one piece, with an edge's worth of room
+/// between the corner and the vertex that stays (a boss's side moved in from a corner that
+/// lies on the rim of the face it stands on).
+///
+/// The caller vouches that the two faces lie on one plane, face the same way and share no edge
+/// at `v`. Nothing is done (`false`) unless each face has one loop, an outer one passing `v`
+/// once, both lie in the same shells, and `keep`'s surface reaches `gone`'s corners.
+///
+/// # Errors
+///
+/// [`SolidError::NotFound`] for a dangling id; a [`TopologyFailure::Defect`] for a loop or edge
+/// use without mate where the kernel links them; those of the surface's point drops, the face's
+/// removal, the UV domain and [`split_vertex_by_fans`].
+pub fn join_faces_at_corner(
+    k: &Kernel,
+    b: &mut Brep,
+    v: VertexId,
+    keep: FaceId,
+    gone: FaceId,
+) -> Result<bool> {
+    if keep == gone {
+        return Ok(false);
+    }
+    let (Some((lu, kept)), Some((lg, taken))) =
+        (only_loop_from(b, keep, v)?, only_loop_from(b, gone, v)?)
+    else {
+        return Ok(false);
+    };
+    let no_mate = || pinch_defect("a face's loop use has no mate");
+    let lm = b.loopuse(lu)?.mate.ok_or_else(no_mate)?;
+    let lgm = b.loopuse(lg)?.mate.ok_or_else(no_mate)?;
+    // the two faces' sides face the same regions, side for side
+    for (one, other) in [(lu, lg), (lm, lgm)] {
+        let shell = |b: &Brep, l: LoopuseId| -> Result<_> {
+            let fu = b.loopuse(l)?.faceuse.ok_or_else(no_mate)?;
+            Ok(b.faceuse(fu)?.shell)
+        };
+        if shell(b, one)? != shell(b, other)? {
+            return Ok(false);
+        }
+    }
+    let Some(surface) = crate::topology::face::p2::surface(b, keep)? else {
+        return Ok(false);
+    };
+    let whole = surface.natural_uv_domain_with_nurb(k)?;
+    for &eu in &taken {
+        let Some(vu) = eu1::vertexuse(b, eu)? else {
+            return Ok(false);
+        };
+        let Some(w) = b.vertexuse(vu)?.vertex else {
+            return Ok(false);
+        };
+        let dropped = surface.drop_point::<crate::surface::surface::p4::NoObject>(
+            k,
+            vertex::point(b, w)?,
+            &whole,
+            &Default::default(),
+        )?;
+        if !dropped.success || dropped.gap > vertex::tolerance(b, w)? {
+            return Ok(false);
+        }
+    }
+
+    let mate_of = |b: &Brep, eu: &EdgeuseId| -> Result<EdgeuseId> {
+        eu1::mate(b, *eu)?.ok_or_else(|| pinch_defect("a loop edge use has no mate"))
+    };
+    let joined: Vec<EdgeuseId> = kept.iter().chain(&taken).copied().collect();
+    let mates: Vec<EdgeuseId> = joined
+        .iter()
+        .rev()
+        .map(|eu| mate_of(b, eu))
+        .collect::<Result<_>>()?;
+    // the taken uses' trim curves are on the other face's surface: made again on demand
+    for &eu in &taken {
+        match eu1::set_uv_trim_curve(b, eu, eu1::UvTrimCurveArg::Null, 0.0, true, None) {
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Ok(_) | Err(_) => {}
+        }
+    }
+    let taken_mates: Vec<EdgeuseId> = taken
+        .iter()
+        .map(|eu| mate_of(b, eu))
+        .collect::<Result<_>>()?;
+    link_cycle(b, &joined)?;
+    link_cycle(b, &mates)?;
+    for &eu in &taken {
+        b.edgeuse_mut(eu)?.owner = EdgeuseOwner::Loopuse(Some(lu));
+    }
+    for &eu in &taken_mates {
+        b.edgeuse_mut(eu)?.owner = EdgeuseOwner::Loopuse(Some(lm));
+    }
+
+    // `gone`, left without a loop, goes with its attributes and its two face uses
+    let empty = b.loopuse(lg)?.loop_;
+    for l in [lg, lgm] {
+        let fu = b.loopuse(l)?.faceuse.ok_or_else(no_mate)?;
+        b.faceuse_mut(fu)?.loopuses.retain(|&x| x != l);
+    }
+    b.face_mut(gone)?.loops.clear();
+    if let Some(empty) = empty {
+        b.remove_loop_record(empty)?;
+    }
+    b.remove_loopuse_record(lg)?;
+    b.remove_loopuse_record(lgm)?;
+    b.clear_attributes(EntityRef::Face(gone))?;
+    let fu = b
+        .face(gone)?
+        .faceuse
+        .ok_or_else(|| pinch_defect("a face has no face use"))?;
+    let other = b
+        .faceuse(fu)?
+        .mate
+        .ok_or_else(|| pinch_defect("a face use has no mate"))?;
+    for side in [fu, other] {
+        if let Some(shell) = b.faceuse(side)?.shell {
+            crate::topology::shell::shell_remove_faceuse(b, shell, side)?;
+        }
+    }
+    crate::topology::face::p2::set_faceuse(b, gone, None)?;
+    b.remove_faceuse_record(fu)?;
+    b.remove_faceuse_record(other)?;
+    b.remove_face_record(gone)?;
+
+    // `keep`'s parameter box covers the outline it has now
+    b.face_mut(keep)?.uv_domain = whole;
+    let trimmed = crate::topology::face::p1::calculate_uv_domain_from_uv_trim_curves(
+        k, b, keep, true, false, false,
+    )?;
+    b.face_mut(keep)?.uv_domain = trimmed.domain;
+    b.refresh_cached_topology();
+    split_vertex_by_fans(b, v)?;
+    b.refresh_cached_topology();
+    Ok(true)
 }
 
 /// The vertices two loops of face use `fu` pass through, each with those loops' edge uses from
