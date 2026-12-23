@@ -6454,30 +6454,64 @@ fn crossing_loops_of_a_large_simple_polygon_search_for_no_curve() {
     assert_eq!(ID_SEARCHES.with(std::cell::Cell::get), 0, "id searches in the crossing check");
 }
 
+/// The areas of the regions of a 110 x 130 rectangle round the origin with an ellipse from
+/// `center` to its axis end `major`, `minor` wide, and `lines`, smallest first.
+fn areas_round_a_touching_ellipse(center: Vec2, major: Vec2, minor: f64, lines: &[[Vec2; 2]]) -> Vec<f64> {
+    let mut sk = Sketch::new();
+    let c = sk.add_point(center, None).unwrap();
+    let m = sk.add_point(major, None).unwrap();
+    sk.add_curve(CurveKind::Ellipse { c, m, r: minor }, None).unwrap();
+    for [a, b] in lines {
+        sk.add_line(*a, *b, None, None, None).unwrap();
+    }
+    let corners = [v(-55.0, -65.0), v(55.0, -65.0), v(55.0, 65.0), v(-55.0, 65.0)].map(|p| sk.add_point(p, None).unwrap());
+    for i in 0..4 {
+        sk.add_line_pts(corners[i], corners[(i + 1) % 4], None).unwrap();
+    }
+    let mut areas: Vec<f64> = find_profiles(&sk).iter().map(|p| p.area).collect();
+    areas.sort_by(f64::total_cmp);
+    areas
+}
+
 /// #36009: an ellipse as wide and high as the rectangle around it touches the four sides. Its axis a
 /// little off square, it rises a few 1e-9 mm above a side for about 1e-3 mm, which the search does
-/// not cut, and the regions at that side were all lost: one of 0.02 mm2 was left of 14300. They are
-/// the ellipse and the four corners.
+/// not cut, and the regions at that side were all lost: 0.02 mm2 was left of 14300.
 #[test]
 fn an_ellipse_touching_a_rectangle_keeps_every_region_when_its_axis_is_a_little_off() {
     let (w, h) = (55.0, 65.0);
     for off in [0.0, 1e-6, 1e-4, 5e-4, 9e-4, 2e-3, 5e-3, 1e-2] {
         for off in [off, -off] {
-            let mut sk = Sketch::new();
-            let corners = [v(-w, -h), v(w, -h), v(w, h), v(-w, h)].map(|p| sk.add_point(p, None).unwrap());
-            for i in 0..4 {
-                sk.add_line_pts(corners[i], corners[(i + 1) % 4], None).unwrap();
-            }
-            let c = sk.add_point(v(0.0, 0.0), None).unwrap();
-            let m = sk.add_point(v(off, h), None).unwrap();
-            sk.add_curve(CurveKind::Ellipse { c, m, r: w }, None).unwrap();
-            let mut areas: Vec<f64> = find_profiles(&sk).iter().map(|p| p.area).collect();
-            areas.sort_by(f64::total_cmp);
+            let areas = areas_round_a_touching_ellipse(v(0.0, 0.0), v(off, h), w, &[]);
             assert_eq!(areas.len(), 5, "axis off by {off}: {areas:?}");
-            // The ellipse sticks out of the rectangle by less than 1e-6 mm.
-            let (ellipse, corner) = (PI * w * h, (4.0 - PI) * w * h / 4.0);
-            assert!((areas[4] - ellipse).abs() < 0.05, "axis off by {off}: {areas:?}, the ellipse is {ellipse}");
-            assert!(areas[..4].iter().all(|a| (a - corner).abs() < 0.05), "axis off by {off}: {areas:?}, a corner is {corner}");
+            // An ellipse turned by a small angle a = off / h touches the top (h^2 - w^2) a / h
+            // beside the middle and the right side (h^2 - w^2) a / w above it, so two opposite
+            // corners grow by (h^2 - w^2) a / 2 and the other two shrink by as much.
+            let shift = (h * h - w * w) * off.abs() / h / 2.0;
+            let corner = (4.0 - PI) * w * h / 4.0;
+            let want = [corner - shift, corner - shift, corner + shift, corner + shift, PI * w * h];
+            assert!(areas.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-3), "axis off by {off}: {areas:?}, not {want:?}");
         }
+    }
+}
+
+/// #36009, the reporter's sketch: a line lies on the rectangle's top side where the ellipse touches
+/// it, each a few 1e-6 mm off. The ellipse comes out above the side by 1.4e-5 mm, and the sliver
+/// there took the ellipse and both upper corners with it: only the two lower corners were found.
+#[test]
+fn a_sliver_where_an_ellipse_crosses_a_side_does_not_take_the_regions_beside_it() {
+    let (ellipse, corner) = (PI * 55.0 * 65.0, (4.0 - PI) * 55.0 * 65.0 / 4.0);
+    let top = [v(-19.99999148936695, 65.00000091667256), v(19.999993169235257, 65.00000648065762)];
+    let areas = areas_round_a_touching_ellipse(v(0.0, 0.0), v(-1.3785974051599573e-6, 65.0000139505306), 55.0, &[top]);
+    let want = [corner, corner, corner, corner, ellipse];
+    assert!(areas.len() == 5 && areas.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-2), "{areas:?}, not {want:?}");
+
+    // The same sliver in a rectangle beside this one, which was lost with it.
+    let beside = [[v(-55.0, -25.0), v(-75.0, -25.0)], [v(-75.0, -25.0), v(-75.0, 25.0)], [v(-75.0, 25.0), v(-55.0, 25.0)]];
+    for out in [2e-5, 1.8e-4, 1.2e-3, 2e-3] {
+        let areas = areas_round_a_touching_ellipse(v(0.0, 0.0), v(0.0, 65.0), 55.0 + out, &beside);
+        assert!(areas.iter().any(|a| (a - 1000.0).abs() < 0.1), "out by {out}: {areas:?}");
+        let total: f64 = areas.iter().sum();
+        // The ellipse also comes out of the right side: by under `out` over 65 * (2 * out / 55)^0.5.
+        assert!((total - 15300.0).abs() < 1.0, "out by {out}: {total}, {areas:?}");
     }
 }

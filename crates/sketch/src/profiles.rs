@@ -2982,6 +2982,9 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
                     *a = false;
                 }
             }
+            // The rest of a sliver's chords now end in the open: a walk that takes one gets no
+            // further, and the region the sliver joins was lost with it (#36009).
+            prune_dangling_edges(n, &edges, &mut alive);
             pass = 1;
             continue;
         }
