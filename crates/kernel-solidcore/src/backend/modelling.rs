@@ -161,6 +161,10 @@ impl Modelling for Solidcore {
         crate::swept_volume::swept_volume(body, motion)
     }
 
+    fn swept_parts(&self, body: &Body, motion: &solidcraft_kernel_api::sweep::SolidMotion) -> Result<Vec<Body>> {
+        crate::swept_volume::swept_parts(body, motion)
+    }
+
     fn swept_volume_along(&self, body: &Body, path: &[PathSpan]) -> Result<Body> {
         crate::swept_volume::swept_volume_along(body, path)
     }
