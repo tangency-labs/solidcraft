@@ -15629,7 +15629,8 @@ pub fn names_pieces_by_size(f: &Feature) -> bool {
 /// pattern, or a mirror, which can keep pieces that only touch as bodies of their own (#37253).
 pub fn records_kept_piece(f: &Feature) -> bool {
     names_pieces_by_size(f)
-        || matches!(&f.kind, FeatureKind::Pattern { .. } | FeatureKind::Mirror { .. })
+        // `feature_operation` leaves a Combine's operation out.
+        || matches!(&f.kind, FeatureKind::Pattern { .. } | FeatureKind::Mirror { .. } | FeatureKind::Combine { operation: Operation::Join, .. })
         || feature_operation(f).unwrap_or_else(|| feature_op(f).0) == Operation::Join
 }
 
