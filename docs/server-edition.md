@@ -35,6 +35,33 @@ modelling only for agents.
 
 Docker is the second way to run it, for a long-running service with a volume ("Docker" below).
 
+## What `serve` covers, and what it leaves to a PDM
+
+`serve` is one folder of ordinary design files, one token, the browser app and MCP. It covers:
+
+- one place for your designs that every browser and agent you trust can open and save
+  ([#14063](https://github.com/tangency-labs/solidcraft/issues/14063));
+- no silent loss: a save over a version you haven't seen is refused, and so is one over a file marked
+  read-only on disk ([#35308](https://github.com/tangency-labs/solidcraft/issues/35308));
+- a design of its own for each agent's MCP session.
+
+Anything that needs to know *who* is asking, or what a file was before, is a job for a PDM (product
+data management). Those requirements are being collected in
+[#24799](https://github.com/tangency-labs/solidcraft/issues/24799) (RFC 0022), and none of it is here:
+
+- users, teams, roles and permissions;
+- versions, revisions, release states and pinned references
+  ([#2869](https://github.com/tangency-labs/solidcraft/issues/2869),
+  [#2995](https://github.com/tangency-labs/solidcraft/issues/2995),
+  [#3002](https://github.com/tangency-labs/solidcraft/issues/3002));
+- check-out, locks and approvals;
+- part numbers, and where-used across projects.
+
+Git is the history for now: the folder can be a checkout, and saves show up in `git status`. Saving to
+a Git host from the app itself is
+[#4838](https://github.com/tangency-labs/solidcraft/issues/4838), and an agent driving an open browser
+tab is [#33067](https://github.com/tangency-labs/solidcraft/issues/33067).
+
 ## Quick start
 
 1. Get `solidcraft-cli` (it is in every desktop release package, and `cargo install --path
@@ -162,16 +189,21 @@ name starting with a dot) are never listed, read or written; links are not liste
 | `DELETE /api/v1/files/{path}` | Delete the file (`If-Match` as for `PUT`). Folders are never deleted. |
 
 Errors are `{"error": "<what went wrong, in words>"}` with `400` (a bad path or request), `401`,
-`403` (an origin not allowed), `404`, `409` (a folder where a file was named, or the other way),
+`403` (an origin not allowed, a file marked read-only on disk, or a folder the server can't write),
+`404`, `409` (a folder where a file was named, or the other way),
 `411` (no `Content-Length`), `412`, `413` (too large), `415` (not a design file's extension), `503`
-(too many connections or sessions).
+(too many connections or sessions, or the folder itself can't be read, for example because its disk
+isn't mounted).
 
 **Saves are in place and atomic.** The body goes to a new hidden temporary file in the same folder
-(`.<name>.upload-…`), is flushed to disk, then renamed over the file. A crash or a dropped
+(`.<name>.upload-…`), is flushed to disk, then renamed over the file, which keeps its permissions. A crash or a dropped
 connection mid-upload leaves the old file as it was, and a failed save removes its temporary file.
-The result is the same file name with new contents, so git sees an ordinary change.
+The result is the same file name with new contents, so git sees an ordinary change. A file marked
+read-only on disk (mode `444`, or the read-only attribute on Windows) is never replaced or deleted
+through the API, and an MCP `save` refuses it too.
 
-Only design and model files are served and saved: `.sc` (and the older design extension), STEP
+Only design and model files are served and saved: `.sc`, `.scprt`, `.scasm` (and the older design
+extension), STEP
 (`.step`, `.stp`), `.stl`, `.3mf`, `.obj`, `.gltf`/`.glb`, `.dxf`, `.svg`, `.fcstd`, `.3dm`.
 Anything else answers `415`, so a repository's code, keys or notes are never served.
 
@@ -285,6 +317,10 @@ doesn't ship one, and doesn't run agents itself.
 
 ## Docker
 
+The image isn't in this repository yet: it is
+[#19265](https://github.com/tangency-labs/solidcraft/pull/19265), which builds on `serve`. This is what
+it does.
+
 For a long-running service rather than a folder you serve on demand. The image builds from the
 same `packaging/docker/Dockerfile` with `--target server`: the CLI built for Linux, the web app
 baked in at `/srv/solidcraft`, running as an unprivileged user (uid 10001) as
@@ -371,7 +407,14 @@ temporary folder and checks, over real HTTP:
 - `--no-token` serves loopback, refuses another `Host` and a foreign `Origin`, and won't start on
   `0.0.0.0`;
 - a save and load round trip: `PUT`, `GET` the same bytes, `If-Match` with a stale ETag refused;
-  an upload over `--max-upload` (`413`) and a chunked body (`411`) write nothing.
+  an upload over `--max-upload` (`413`) and a chunked body (`411`) write nothing;
+- a container's setup: `0.0.0.0`, the token from a file, `health` without it, `--max-sessions`, and a
+  `screenshot` with no GPU;
+- a reverse proxy that passes `Host` on, and one that rewrites it, with and without `--allow-origin`;
+- a file marked read-only on disk is not replaced or deleted, by the API or by an MCP `save`, and a
+  folder that is read-only or gone gives an error that says so.
+
+`--session-idle` is a unit test in `apps/solidcraft-cli/src/serve/mcp.rs`.
 
 The Docker image gets `packaging/docker/smoke-test-server.sh`: it runs read-only, the app and its
 caching headers are served, `health` answers, the API and MCP refuse a request without the token,
@@ -392,10 +435,16 @@ and a design saved with it is listed and reads back.
 
 ## Open questions for the owner
 
+These are still the maintainers' to answer. Where someone who would run `serve` has told us what they
+need, it's noted as user input, not as a decision.
+
 1. **Several users.** One token means one shared identity. Do we want users (each with their own
    token, and a name on each save) in a first release, or is one token per server enough for now?
+   *User input:* one token per server is fine for a small home server with a few agents
+   ([l3gitpanda](https://github.com/tangency-labs/solidcraft/pull/28982#pullrequestreview-6404824533)).
 2. **Auth beyond one token.** Leave SSO and OIDC to the reverse proxy (`tailscale serve` already
    knows who is on the tailnet; oauth2-proxy, Authelia), or build some of it into `serve`?
+   *User input:* leaving SSO to the reverse proxy is fine for the same setup (l3gitpanda, same review).
 3. **Read-only tokens.** A second, read-only token (browse and open only, MCP sessions that can't
    save) would cover viewers. Worth it in the first cut?
 4. **Git.** Saves are plain files, so git sees them. Should the server ever commit, or show what
@@ -405,5 +454,7 @@ and a design saved with it is listed and reads back.
    "open elsewhere" lock does, is a possible next step.
 6. **Image name and channel.** `ghcr.io/tangency-labs/solidcraft-server`, published with each
    release like `solidcraft-web`, or built from source only until it is out of draft?
+   *User input:* a published image, released with `solidcraft-web`, would matter most to them
+   (l3gitpanda, same review).
 7. **TODO (your message was cut off):** "we'd need a way to do the…": to be filled in with the
    rest of what you asked for.

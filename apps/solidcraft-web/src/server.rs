@@ -101,6 +101,8 @@ pub fn status_text(status: u16, rel: &str, server_said: &str) -> String {
         412 => format!("{rel} was saved on the server by someone else since you opened it. Save As under another name to keep your changes."),
         413 => format!("{rel} is larger than the server accepts."),
         _ if server_said.is_empty() => format!("{rel}: the server answered {status}."),
+        // The server's own words name the file already.
+        _ if server_said.starts_with(rel) => server_said.to_string(),
         _ => format!("{rel}: {server_said}"),
     }
 }
@@ -515,5 +517,7 @@ mod tests {
         assert_eq!(clean_name("v2/"), None);
         assert_eq!(clean_name("New folder. "), Some("New folder".into()));
         assert!(status_text(412, "a.sc", "").contains("someone else"));
+        assert_eq!(status_text(403, "a.sc", "a.sc: read-only"), "a.sc: read-only");
+        assert_eq!(status_text(503, "The folder", "it is gone"), "The folder: it is gone");
     }
 }

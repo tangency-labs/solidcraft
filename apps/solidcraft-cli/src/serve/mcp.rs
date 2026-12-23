@@ -164,6 +164,9 @@ impl solidcraft_mcp::Backend for ServeBackend {
         }
         self.inner.call(method, params)
     }
+    fn call_batch(&mut self, params: Value) -> Result<Value, solidcraft_mcp::BatchCallError> {
+        self.call("engine.batch", params).map_err(solidcraft_mcp::BatchCallError::AppRefused)
+    }
     fn supports_plugin_tools(&mut self) -> bool {
         self.plugins && self.inner.supports_plugin_tools()
     }
@@ -185,6 +188,21 @@ impl solidcraft_mcp::Backend for ServeBackend {
     fn param_check(&self) -> ParamCheck {
         self.inner.param_check()
     }
+    fn design_state(&mut self) -> Option<solidcraft_mcp::DesignState> {
+        self.inner.design_state()
+    }
+    fn step_state(&mut self) -> Option<Arc<solidcraft_engine::step_delta::StepState>> {
+        self.inner.step_state()
+    }
+    fn take_internal_checkpoint(&mut self) -> Option<u64> {
+        self.inner.take_internal_checkpoint()
+    }
+    fn save_camera(&mut self) -> Option<Value> {
+        self.inner.save_camera()
+    }
+    fn restore_camera(&mut self, saved: Option<Value>) {
+        self.inner.restore_camera(saved);
+    }
 }
 
 /// The `info` reply's MCP part.
@@ -195,6 +213,26 @@ pub fn info(config: &SessionConfig) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_idle_session_ends_and_frees_its_place() {
+        let sessions = Sessions::new(SessionConfig {
+            scope: PathScope::new([std::env::temp_dir()]),
+            options: solidcraft_mcp::Options::default(),
+            param_check: ParamCheck::Off,
+            plugins: false,
+            idle: Duration::from_millis(20),
+            max_sessions: 1,
+            open: None,
+        });
+        let (id, _tx) = sessions.start().map_err(|e| e.status).unwrap();
+        let until = std::time::Instant::now() + Duration::from_secs(30);
+        while sessions.lookup(&id).is_some() {
+            assert!(std::time::Instant::now() < until, "the idle session is still open");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(sessions.start().is_ok(), "its place is free again");
+    }
 
     #[test]
     fn plugin_commands_are_found_wherever_a_call_names_them() {

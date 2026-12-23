@@ -15,7 +15,8 @@ use super::http::{Body, Head, HttpError, Response};
 
 /// The extensions the file API serves and saves (lower case): designs and the model formats
 /// SolidCraft opens. Anything else is refused, so the data folder is not a general file drop.
-pub const EXTENSIONS: &[&str] = &["3dm", "3mf", "dxf", "fcstd", "glb", "gltf", "obj", "sc", "solidcraft", "step", "stl", "stp", "svg"];
+pub const EXTENSIONS: &[&str] =
+    &["3dm", "3mf", "dxf", "fcstd", "glb", "gltf", "obj", "sc", "scasm", "scprt", "solidcraft", "step", "stl", "stp", "svg"];
 /// The longest relative path, in bytes.
 const MAX_PATH: usize = 1024;
 /// The longest name of one file or folder, in bytes.
@@ -38,9 +39,9 @@ pub struct Store {
 impl Store {
     /// The store over `root`, which must be an existing folder.
     pub fn new(root: &Path) -> Result<Store, String> {
-        let root = std::fs::canonicalize(root).map_err(|e| format!("--data {}: {e}", root.display()))?;
+        let root = std::fs::canonicalize(root).map_err(|e| format!("--dir {}: {e}", root.display()))?;
         if !root.is_dir() {
-            return Err(format!("--data {}: not a folder", root.display()));
+            return Err(format!("--dir {}: not a folder", root.display()));
         }
         let scope = PathScope::new([root.clone()]);
         Ok(Store { root, scope })
@@ -50,9 +51,16 @@ impl Store {
         &self.root
     }
 
+    /// Refuses when the data folder itself can't be read (deleted, or its disk is gone), so that
+    /// it never looks empty and a save never makes it anew somewhere else.
+    fn check_root(&self) -> Result<(), HttpError> {
+        std::fs::read_dir(&self.root).map(|_| ()).map_err(|e| HttpError::new(503, format!("the server can't read its folder: {e}")))
+    }
+
     /// The file `rel` names, judged as text and as resolved; `new`: it may not exist yet.
     pub fn resolve(&self, rel: &str, new: bool) -> Result<PathBuf, HttpError> {
         let path = self.root.join(check_relative(rel)?);
+        self.check_root()?;
         let text = path.to_string_lossy();
         // Where it would lead first (existing folders resolved through links), so a path out of
         // the folder is refused the same way whether or not its file exists.
@@ -65,20 +73,22 @@ impl Store {
     }
 
     /// `GET /api/v1/files`: every design file, sorted by path.
-    pub fn list(&self) -> Response {
+    pub fn list(&self) -> Result<Response, HttpError> {
+        self.check_root()?;
         let mut out = Vec::new();
         walk(&self.root, "", 0, &mut out);
         out.sort_by(|a, b| a.0.cmp(&b.0));
         let truncated = out.len() > MAX_LISTED;
         out.truncate(MAX_LISTED);
         let files: Vec<Value> = out.into_iter().map(|(path, meta)| describe(&path, &meta)).collect();
-        Response::json(200, &json!({"files": files, "truncated": truncated}))
+        Ok(Response::json(200, &json!({"files": files, "truncated": truncated})))
     }
 
     /// The folder `rel` names, judged as text and as resolved (`""`: the data folder);
     /// `new`: it may not exist yet.
     fn resolve_folder(&self, rel: &str, new: bool) -> Result<PathBuf, HttpError> {
         let path = self.root.join(check_folder(rel)?);
+        self.check_root()?;
         let text = path.to_string_lossy();
         let checked = self.scope.check_new(&text).and_then(|()| if new { Ok(()) } else { self.scope.check(&text) });
         match checked {
@@ -94,6 +104,7 @@ impl Store {
         let dir = self.resolve_folder(rel, false)?;
         let entries = std::fs::read_dir(&dir).map_err(|e| match e.kind() {
             std::io::ErrorKind::NotFound => HttpError::new(404, format!("{rel}: no such folder")),
+            std::io::ErrorKind::PermissionDenied => HttpError::new(403, format!("{rel}: the server has no permission to read this folder")),
             _ => HttpError::new(409, format!("{rel}: not a folder")),
         })?;
         let join = |name: &str| if rel.is_empty() { name.to_string() } else { format!("{rel}/{name}") };
@@ -131,7 +142,7 @@ impl Store {
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && dir.is_dir() => Ok(Response::json(200, &json!({"path": rel}))),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(HttpError::new(409, format!("{rel}: a file has that name"))),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(HttpError::new(404, format!("{rel}: its folder does not exist"))),
-            Err(e) => Err(HttpError::new(500, format!("{rel}: could not make it: {e}"))),
+            Err(e) => Err(write_error(rel, "make it", &e)),
         }
     }
 
@@ -153,21 +164,28 @@ impl Store {
     pub fn put(&self, rel: &str, head: &Head, body: &mut impl std::io::Read, max: u64) -> Result<Response, HttpError> {
         let path = self.resolve(rel, true)?;
         let dir = path.parent().ok_or_else(|| HttpError::new(400, "no folder"))?.to_path_buf();
-        std::fs::create_dir_all(&dir).map_err(|e| HttpError::new(500, format!("{rel}: could not make its folder: {e}")))?;
+        std::fs::create_dir_all(&dir).map_err(|e| write_error(rel, "make its folder", &e))?;
         // Resolved again now the folders exist: one made meanwhile through a link is caught here.
         let path = self.resolve(rel, true)?;
         if path.is_dir() {
             return Err(HttpError::new(409, format!("{rel}: a folder, not a file")));
         }
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let (tmp, mut file) = temp_file(&dir, &name).map_err(|e| HttpError::new(500, format!("{rel}: could not save: {e}")))?;
+        let (tmp, mut file) = temp_file(&dir, &name).map_err(|e| write_error(rel, "save", &e))?;
         let written = (|| {
             head.copy_body(body, max, &mut file)?;
             file.sync_all().map_err(|e| HttpError::new(500, format!("{rel}: could not save: {e}")))?;
             drop(file);
             let _held = REPLACE.lock().map_err(|_| HttpError::new(500, "the save lock is broken"))?;
-            precondition(head, std::fs::metadata(&path).ok().filter(std::fs::Metadata::is_file).as_ref())?;
-            std::fs::rename(&tmp, &path).map_err(|e| HttpError::new(500, format!("{rel}: could not save: {e}")))
+            let current = std::fs::metadata(&path).ok().filter(std::fs::Metadata::is_file);
+            precondition(head, current.as_ref())?;
+            refuse_read_only(rel, &path)?;
+            if let Some(meta) = current {
+                // The file keeps its permissions, as a save in the desktop app does.
+                // A share without them (SMB) may refuse; the save still goes on.
+                let _ = std::fs::set_permissions(&tmp, meta.permissions());
+            }
+            std::fs::rename(&tmp, &path).map_err(|e| write_error(rel, "save", &e))
         })();
         if let Err(e) = written {
             let _ = std::fs::remove_file(&tmp);
@@ -186,7 +204,8 @@ impl Store {
             return Err(HttpError::new(409, format!("{rel}: a folder; only files are deleted")));
         }
         precondition(head, std::fs::metadata(&path).ok().as_ref())?;
-        std::fs::remove_file(&path).map_err(|e| HttpError::new(500, format!("{rel}: could not delete: {e}")))?;
+        refuse_read_only(rel, &path)?;
+        std::fs::remove_file(&path).map_err(|e| write_error(rel, "delete it", &e))?;
         Ok(Response::empty(204))
     }
 }
@@ -248,6 +267,25 @@ fn not_found(rel: &str, e: &std::io::Error) -> HttpError {
     } else {
         HttpError::new(500, format!("{rel}: {e}"))
     }
+}
+
+/// A write the disk refused: 403 when the folder is read-only or not the server's to write.
+fn write_error(rel: &str, what: &str, e: &std::io::Error) -> HttpError {
+    match e.kind() {
+        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem => {
+            HttpError::new(403, format!("{rel}: could not {what}: the folder is read-only for the server"))
+        }
+        _ => HttpError::new(500, format!("{rel}: could not {what}: {e}")),
+    }
+}
+
+/// A file marked read-only on disk is never replaced or deleted, as `file.save` never replaces
+/// one: the rename and the delete ask only the folder's permissions on Unix.
+fn refuse_read_only(rel: &str, path: &Path) -> Result<(), HttpError> {
+    if solidcraft_engine::io::safe_write::is_read_only_on_disk(path) {
+        return Err(HttpError::new(403, format!("{rel}: the file is read-only on the server; save under another name to keep your changes")));
+    }
+    Ok(())
 }
 
 /// A file's version as an HTTP entity tag: its size and modification time.
@@ -323,6 +361,9 @@ mod tests {
 
     #[test]
     fn paths_are_judged_before_the_disk_is_asked() {
+        for ext in solidcraft_engine::io::DESIGN_EXTS {
+            assert!(EXTENSIONS.contains(&ext), "a design saved as .{ext} is served");
+        }
         for ok in ["a.sc", "Parts/bracket v2.SC", "x/y/z.step"] {
             assert!(check_relative(ok).is_ok(), "{ok}");
         }

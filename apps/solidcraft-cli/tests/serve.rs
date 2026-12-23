@@ -54,7 +54,10 @@ fn start_with(tag: &str, extra: &[&str], prepare: impl FnOnce(&std::path::Path) 
     std::fs::create_dir_all(&data).unwrap();
     let target = prepare(&data).unwrap_or_else(|| data.clone());
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_solidcraft-cli"));
-    cmd.args(["serve", "--listen", "127.0.0.1:0", "--dir"]).arg(&target).args(extra);
+    cmd.args(["serve", "--dir"]).arg(&target).args(extra);
+    if !extra.contains(&"--listen") {
+        cmd.args(["--listen", "127.0.0.1:0"]);
+    }
     match token {
         Some(t) => cmd.env("SOLIDCRAFT_SERVE_TOKEN", t),
         None => cmd.env_remove("SOLIDCRAFT_SERVE_TOKEN"),
@@ -494,4 +497,97 @@ fn a_reverse_proxy_may_serve_it_under_several_names() {
         assert_eq!(get(&allowed.addr, &allowed.addr, origin), 200, "{origin} allowed by --allow-origin");
     }
     assert_eq!(get(&allowed.addr, &allowed.addr, "https://evil.example"), 403, "an origin not named is still refused");
+}
+
+/// A container behind a reverse proxy: every address, the token from a file, a health check
+/// without it, a cap on sessions, and pictures without a GPU.
+#[test]
+fn a_container_setup_serves_agents() {
+    let secrets = TempDir::new("secrets");
+    let token_file = secrets.0.join("token");
+    std::fs::write(&token_file, format!("{TOKEN}\n")).unwrap();
+    let args = ["--listen", "0.0.0.0:0", "--token-file", token_file.to_str().unwrap(), "--max-sessions", "2"];
+    let s = start_with("container", &args, |_| None, None);
+    let addr = s.addr.replace("0.0.0.0", "127.0.0.1");
+    assert_eq!(request(&addr, "GET", "/api/v1/health", &[], b"").status, 200);
+    assert_eq!(request(&addr, "GET", "/api/v1/files", &[], b"").status, 401);
+
+    let session = initialize(&addr);
+    initialize(&addr);
+    let init = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+        "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}}});
+    assert_eq!(mcp(&addr, None, &init).status, 503, "a third session is one too many");
+
+    let made = tool(&addr, &session, "execute", json!({"command": "solid.box", "params": {"length": 30, "width": 20, "height": 10}, "delta": true}));
+    assert!(tool_text(&made).contains("\"delta\""), "{made}");
+    let shot = tool(&addr, &session, "screenshot", json!({"path": "shot.png", "width": 160, "height": 120}));
+    assert_ne!(shot["isError"], true, "{shot}");
+    assert!(std::fs::read(s.data.join("shot.png")).unwrap().starts_with(b"\x89PNG"), "drawn into the data folder without a GPU");
+}
+
+fn set_read_only(path: &std::path::Path, on: bool) {
+    let mut permissions = std::fs::metadata(path).unwrap().permissions();
+    permissions.set_readonly(on);
+    std::fs::set_permissions(path, permissions).unwrap();
+}
+
+/// A file marked read-only on disk stays as it is, whoever asks: the HTTP API or an agent's save.
+#[test]
+fn a_file_read_only_on_disk_is_never_replaced() {
+    let s = start("read-only", &[]);
+    let session = initialize(&s.addr);
+    tool(&s.addr, &session, "execute", json!({"command": "solid.box", "params": {"length": 5, "width": 5, "height": 5}}));
+    let saved = tool(&s.addr, &session, "save", json!({"path": "released.scprt"}));
+    assert_ne!(saved["isError"], true, "{saved}");
+    let file = s.data.join("released.scprt");
+    let before = std::fs::read(&file).unwrap();
+    set_read_only(&file, true);
+
+    let url = "/api/v1/files/released.scprt";
+    let etag = authed(&s.addr, "GET", url, &[], b"").header("ETag").unwrap().to_string();
+    for (method, extra) in [("PUT", vec![("If-Match", etag.as_str())]), ("PUT", vec![]), ("DELETE", vec![])] {
+        let r = authed(&s.addr, method, url, &extra, b"replaced");
+        assert_eq!(r.status, 403, "{method}");
+        assert!(r.json()["error"].as_str().unwrap().contains("read-only on the server"), "{}", r.json());
+    }
+    tool(&s.addr, &session, "execute", json!({"command": "solid.sphere", "params": {"diameter": 4}}));
+    let again = tool(&s.addr, &session, "save", json!({"path": "released.scprt"}));
+    assert!(again["isError"] == true && tool_text(&again).contains("read-only on disk"), "{again}");
+    assert_eq!(std::fs::read(&file).unwrap(), before);
+    let names: Vec<_> = std::fs::read_dir(&s.data).unwrap().flatten().map(|e| e.file_name()).collect();
+    assert_eq!(names, ["released.scprt"], "no upload or backup is left beside it");
+
+    // Writable again, it saves as before, and keeps its permissions.
+    set_read_only(&file, false);
+    #[cfg(unix)]
+    std::fs::set_permissions(&file, std::os::unix::fs::PermissionsExt::from_mode(0o640)).unwrap();
+    assert_eq!(authed(&s.addr, "PUT", url, &[], b"replaced").status, 200);
+    #[cfg(unix)]
+    assert_eq!(std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&file).unwrap().permissions()) & 0o777, 0o640);
+}
+
+/// The data folder read-only, then gone: each says so, and neither looks like an empty folder.
+#[cfg(unix)]
+#[test]
+fn a_read_only_or_missing_data_folder_says_so() {
+    let s = start("folder", &[]);
+    set_read_only(&s.data, true);
+    // Root writes anywhere, so there is nothing to refuse.
+    if std::fs::write(s.data.join("probe"), b"").is_err() {
+        for path in ["/api/v1/files/a.sc", "/api/v1/files/Parts/a.sc", "/api/v1/folder/Parts"] {
+            let r = authed(&s.addr, "PUT", path, &[], b"x");
+            assert_eq!(r.status, 403, "{path}");
+            assert!(r.json()["error"].as_str().unwrap().contains("the folder is read-only"), "{}", r.json());
+        }
+        assert_eq!(authed(&s.addr, "GET", "/api/v1/folder", &[], b"").status, 200, "it still lists");
+    }
+    set_read_only(&s.data, false);
+
+    std::fs::remove_dir_all(&s.data).unwrap();
+    for (method, path) in [("GET", "/api/v1/files"), ("GET", "/api/v1/folder"), ("GET", "/api/v1/files/a.sc"), ("PUT", "/api/v1/files/a.sc")] {
+        let r = authed(&s.addr, method, path, &[], b"x");
+        assert_eq!(r.status, 503, "{method} {path}");
+        assert!(r.json()["error"].as_str().unwrap().contains("can't read its folder"), "{}", r.json());
+    }
+    assert!(!s.data.exists(), "a save does not make the folder anew");
 }

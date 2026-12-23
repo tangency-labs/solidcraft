@@ -317,7 +317,7 @@ fn route(config: &Config, head: &Head, stream: &mut TcpStream) -> Result<Respons
                 "extensions": files::EXTENSIONS,
             }),
         )),
-        ("GET" | "HEAD", "/api/v1/files") => Ok(config.store.list()),
+        ("GET" | "HEAD", "/api/v1/files") => config.store.list(),
         (_, p) if p == "/api/v1/folder" || p.starts_with("/api/v1/folder/") => {
             let rel = p.strip_prefix("/api/v1/folder").unwrap_or("").trim_start_matches('/');
             match method {
