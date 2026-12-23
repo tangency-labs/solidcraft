@@ -634,27 +634,49 @@ impl SurfaceSheet {
     pub(crate) fn rim_part_along(&self, panel: usize, origin: Vec2, dir: Vec2, band: f64) -> Option<SheetPart> {
         let r = root(&self.sheet, &self.recipes, panel);
         let key = self.sheet.panels.get(r)?.name.clone();
-        let small = (self.thickness * 1e-3).max(1e-6);
-        let region = &self.sheet.panels.get(panel)?.region;
-        let outline: Vec<(Vec2, Vec2)> = region
-            .outer
-            .segs
-            .iter()
-            .filter_map(|s| match *s {
-                Seg2::Line { a, b } if a.dist(b) > 1e-9 => Some((a, b)),
-                _ => None,
-            })
-            .collect();
-        let off = |p: Vec2| (p - origin).cross(dir);
-        let &(a, b) = outline
-            .iter()
-            .filter(|(a, b)| (off(*a) - off(*b)).abs() <= small && off(*a).abs() <= band + small)
-            .min_by(|x, y| off(x.0).abs().total_cmp(&off(y.0).abs()))?;
+        let (outline, (_, a, b)) = self.outline_along(panel, origin, dir, band)?;
+        let outline: Vec<(Vec2, Vec2)> = outline.into_iter().map(|(_, a, b)| (a, b)).collect();
         let edge = match bend_making(&self.sheet, r).or_else(|| contour_bend(&self.sheet, &self.recipes, r)) {
             None => sketch_line(&self.sheet, &self.sketch_curves, r, a, b),
             Some((an, span)) => edge_of_bend(&self.sheet, &outline, an, span, a, b),
         }?;
         Some(SheetPart::Rim { panel: key, edge })
+    }
+
+    /// The rim [`Self::rim_part_along`] looks for, where it is on one edge of the body the sheet was
+    /// converted from and nothing cut it since: as the sheet reports it, by that edge.
+    pub(crate) fn converted_rim_along(&self, panel: usize, origin: Vec2, dir: Vec2, band: f64) -> Option<SheetPart> {
+        let (_, (at, _, _)) = self.outline_along(panel, origin, dir, band)?;
+        let origins = self.panel_origins(panel);
+        let [source] = origins.outer.get(at)?.as_deref()? else { return None };
+        let key = self.sheet.panels.get(root(&self.sheet, &self.recipes, panel))?.name.clone();
+        Some(SheetPart::Rim { panel: key, edge: RimEdge::Converted { edge: source.edge, faces: source.faces } })
+    }
+
+    /// The straight edges of panel `panel`'s outline (its chart), each with its place in it, and the
+    /// one along the line through `origin` along the unit `dir`, or the nearest beside it within
+    /// `band`.
+    #[allow(clippy::type_complexity)]
+    fn outline_along(&self, panel: usize, origin: Vec2, dir: Vec2, band: f64) -> Option<(Vec<(usize, Vec2, Vec2)>, (usize, Vec2, Vec2))> {
+        let small = (self.thickness * 1e-3).max(1e-6);
+        let region = &self.sheet.panels.get(panel)?.region;
+        let outline: Vec<(usize, Vec2, Vec2)> = region
+            .outer
+            .segs
+            .iter()
+            .enumerate()
+            .filter_map(|(k, s)| match *s {
+                Seg2::Line { a, b } if a.dist(b) > 1e-9 => Some((k, a, b)),
+                _ => None,
+            })
+            .collect();
+        let off = |p: Vec2| (p - origin).cross(dir);
+        let along = outline
+            .iter()
+            .filter(|(_, a, b)| (off(*a) - off(*b)).abs() <= small && off(*a).abs() <= band + small)
+            .min_by(|x, y| off(x.1).abs().total_cmp(&off(y.1).abs()))
+            .copied()?;
+        Some((outline, along))
     }
 
     /// Keeps what names the walls of a hole the cut `feature` makes in the panel with key `panel`

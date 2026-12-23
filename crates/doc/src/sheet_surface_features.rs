@@ -6126,6 +6126,7 @@ mod tests {
                 PanelMade::Bend {
                     feature: makers[0],
                     on: Some(SheetPart::Rim { panel: "support".into(), edge: RimEdge::Sketch { curve: "l1".into() } }),
+                    edge: None,
                 },
             ),
             (
@@ -6133,6 +6134,7 @@ mod tests {
                 PanelMade::Bend {
                     feature: makers[1],
                     on: Some(SheetPart::Rim { panel: "support".into(), edge: RimEdge::Sketch { curve: "l2".into() } }),
+                    edge: None,
                 },
             ),
         ];

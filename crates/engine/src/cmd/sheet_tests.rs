@@ -10851,6 +10851,108 @@ fn a_reference_saved_under_a_numbered_piece_of_a_folded_round_cap_finds_that_pie
     }
 }
 
+/// A plate `length` (100) x 60 x 2.5 extruded and turned into a sheet by Recognize Sheet Metal, with
+/// one flange 20 mm down each of its two ends `x = 0` and `x = length`. Returns the flange.
+fn recognized_u(s: &mut Session) -> u64 {
+    run(s, "sketch.create", json!({"plane": "XY"}));
+    run(s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]}));
+    run(s, "sketch.dimension", json!({"entities": ["l1"], "value": "length = 100"}));
+    run(s, "sketch.finish", json!({}));
+    run(s, "solid.extrude", json!({"sketch": 1, "distance": 2.5, "body_name": "U"}));
+    run(s, "sheet.recognize", json!({"body": "U"}));
+    run(s, "sheet.flange", json!({"edges": [[0, 30, 0], [100, 30, 0]], "height": 20}))["feature"].as_u64().unwrap()
+}
+
+/// Whether the sketch `id` is attached to its face, and where its plane is.
+fn attached_at(s: &Session, id: u64) -> Option<(cad_values::Vec3, cad_values::Vec3)> {
+    match s.placed_document().sketch_face_attachment(id, &s.model) {
+        solidcraft_doc::FaceAttachmentStatus::Healthy { plane, .. } => Some((plane.origin, plane.normal())),
+        _ => None,
+    }
+}
+
+/// #38345: the wings one flange bends up from two edges of a recognized plate shared their names
+/// (`F4:top`) and were told apart by a number, so no sketch could be attached to them. Each is named
+/// by the edge it was bent up from: every flat face of the U takes a sketch, and when the plate
+/// grows from 100 to 120 mm the sketches on the wing at its far end move by those 20 mm and the
+/// others stay.
+#[test]
+fn both_wings_of_one_flange_on_a_recognized_plate_take_sketches_that_follow_them() {
+    let mut s = Session::default();
+    recognized_u(&mut s);
+    let mut on = Vec::new();
+    for (index, point, normal) in flat_face_points(&s) {
+        let made = run(&mut s, "sketch.create", json!({"plane": {"face": point, "body": "U", "index": index}}));
+        run(&mut s, "sketch.finish", json!({}));
+        assert_eq!(made["attachment"], "exact_face", "face {index} at {point:?}");
+        let id = made["sketch"].as_u64().unwrap();
+        let (origin, _) = attached_at(&s, id).unwrap_or_else(|| panic!("face {index} at {point:?}"));
+        on.push((id, point, normal, origin));
+    }
+    let across = |x: f64| on.iter().filter(|(_, p, n, _)| n.x.abs() > 0.5 && (p.x - x).abs() < 10.0).count();
+    assert_eq!((across(0.0), across(100.0)), (2, 2), "the two sides of each wing: {on:?}");
+
+    run(&mut s, "parameters.change", json!({"name": "length", "expression": "120"}));
+    for (id, point, normal, before) in &on {
+        let (origin, way) = attached_at(&s, *id).unwrap_or_else(|| panic!("the sketch at {point:?}"));
+        assert!(way.dot(*normal) > 1.0 - 1e-9, "{point:?}: {way:?}");
+        if normal.x.abs() > 0.5 {
+            let moved = if point.x > 50.0 { 20.0 } else { 0.0 };
+            assert!((origin.x - before.x - moved).abs() < 1e-9, "{point:?} moved from {before:?} to {origin:?}");
+        }
+    }
+}
+
+/// #38345: with one of the two wings taken out of the flange, a sketch on the other stays on it, and
+/// the sketch that was on the lost wing says so and never moves to the one left. Its edge put back,
+/// it is on its wing again.
+#[test]
+fn a_sketch_on_a_wing_of_a_recognized_plate_never_moves_to_the_other_wing() {
+    let mut s = Session::default();
+    let flange = recognized_u(&mut s);
+    let [near, far] = [0, 100].map(|x| {
+        let made = run(&mut s, "sketch.create", json!({"plane": {"face": [x, 30, -10]}}));
+        run(&mut s, "sketch.finish", json!({}));
+        made["sketch"].as_u64().unwrap()
+    });
+    let (at_near, at_far) = (attached_at(&s, near).unwrap(), attached_at(&s, far).unwrap());
+    let edges = |s: &Session| s.doc.feature(flange).map(|f| serde_json::to_value(&f.kind).unwrap()["edges"].clone()).unwrap();
+    let both = edges(&s);
+    run(&mut s, "timeline.edit", json!({"feature": flange, "set": {"edges": [both[0]]}}));
+    assert_eq!(attached_at(&s, near), Some(at_near), "the wing left keeps its sketch");
+    assert_eq!(attached_at(&s, far), None, "its wing is gone");
+    run(&mut s, "timeline.edit", json!({"feature": flange, "set": {"edges": both}}));
+    assert_eq!((attached_at(&s, near), attached_at(&s, far)), (Some(at_near), Some(at_far)));
+}
+
+/// #38345: a design saved before held the faces of such wings by their numbers (`F4:top#1` on the
+/// wing at `x = 0`, `F4:top#2` on the one at `x = 100`). Each still finds its own wing, wherever the
+/// saved point lies now.
+#[test]
+fn a_reference_saved_under_a_numbered_wing_of_a_recognized_plate_finds_that_wing() {
+    let mut s = Session::default();
+    let flange = recognized_u(&mut s);
+    let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    let state = reopened.model.state();
+    let names = solidcraft_doc::naming::face_names(&state.bodies[0]);
+    let (left, right) = (cad_values::Vec3::new(0.0, 30.0, -10.0), cad_values::Vec3::new(100.0, 30.0, -10.0));
+    let mut found = Vec::new();
+    for (role, places) in [("top", [1, 2]), ("bottom", [1, 2]), ("far", [1, 2]), ("end0", [1, 2]), ("end1", [1, 2])] {
+        for (place, x) in places.into_iter().zip([0.0, 100.0]) {
+            let saved = format!("F{flange}:{role}#{place}");
+            let hits =
+                [left, right].map(|at| solidcraft_doc::naming::locate_face(&state, &saved, at).unwrap_or_else(|| panic!("{saved}: {names:?}")).face);
+            assert_eq!(hits[0], hits[1], "{saved} is one face: {names:?}");
+            let b = state.bodies[0].body.face_boxes().unwrap()[hits[0]];
+            assert!((b.min.x - x).abs() < 10.0 && (b.max.x - x).abs() < 10.0, "{saved} is on the wing at {x}: {b:?}");
+            found.push(hits[0]);
+        }
+    }
+    found.sort_unstable();
+    found.dedup();
+    assert_eq!(found.len(), 10, "{names:?}");
+}
+
 /// A 60 x 40 base with a 30 mm flange up its far long edge (y = 40); its thickness.
 fn l_bracket(s: &mut Session) -> f64 {
     base(s, 60.0, 40.0);

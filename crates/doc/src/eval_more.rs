@@ -4620,7 +4620,11 @@ fn tag_panels(sk: &mut crate::SurfaceSheet, before: Option<&crate::SurfaceSheet>
                     Some(SheetPart::Rim { panel, edge }) => format!("F{feature}/{panel}/{}", edge.role().replace(':', ".")),
                     _ => format!("F{feature}/{on_key}/?"),
                 };
-                made.push((p, PanelMade::Bend { feature, on }, key, stands));
+                let edge = match &on {
+                    None => before.and_then(|b| b.converted_rim_along(j.a.panel, j.a.origin, j.a.dir, band)),
+                    Some(_) => None,
+                };
+                made.push((p, PanelMade::Bend { feature, on, edge }, key, stands));
             }
         }
     }
