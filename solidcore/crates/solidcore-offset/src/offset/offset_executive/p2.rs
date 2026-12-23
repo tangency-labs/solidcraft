@@ -4921,12 +4921,7 @@ impl OffsetExecutive {
                 let closer = if fits(&trim_domain) {
                     None
                 } else {
-                    crate::topology::face::p1::certified_uv_trim_domain_in_parts(
-                        kernel,
-                        &temporary,
-                        id,
-                        TRIM_STRETCHES,
-                    )?
+                    tight_trim_domain(kernel, &temporary, id)?
                 };
                 let trim_domain = closer.filter(fits).unwrap_or(trim_domain);
                 let original_surface =
@@ -6531,8 +6526,23 @@ enum ExtendedDomainChoice {
     Extension,
 }
 
-/// The stretches each trim is boxed in where the box of its control points is not in its surface.
-const TRIM_STRETCHES: u32 = 16;
+/// The box of face `f`'s UV trims as the curves themselves run
+/// ([`crate::curve::curve::Curve::calculate_tight_bounding_box`]); `None` where the face has no loop
+/// or an edge use no trim.
+fn tight_trim_domain(kernel: &Kernel, b: &Brep, f: FaceId) -> Result<Option<Extent2d>> {
+    let mut domain: Option<Extent2d> = None;
+    for loopuse in crate::topology::face::p4::upward_loopuses(b, f, false, None)? {
+        for edgeuse in eu::loopuse_edgeuses(b, loopuse)? {
+            let Some(trim) = eu::uv_trim_curve(b, edgeuse)?.0 else {
+                return Ok(None);
+            };
+            let tight = trim.calculate_tight_bounding_box(kernel, &trim.natural_interval())?;
+            let tight = Extent2d::from_extent3d(&tight);
+            domain = Some(domain.map_or(tight, |d| d.union(&tight)));
+        }
+    }
+    Ok(domain)
+}
 
 fn choose_extended_domain(
     trim: &Extent2d,
