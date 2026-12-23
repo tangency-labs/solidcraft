@@ -228,6 +228,20 @@ pub fn cross_turn(ends: [Vec2; 2], tol: f64) -> Option<Vec2> {
     .find(|v| v.x > 0.0 && v.y < v.x && v.y >= -v.x)
 }
 
+/// `basis` turned in its own plane so its x runs as the +x arm of a mark that lies along the
+/// straight edge with `ends` ([`cross_turn`]); `basis` itself where the edge has no length on it.
+#[must_use]
+pub fn turned_plane(basis: &Plane, ends: [Vec3; 2]) -> Plane {
+    let Some(way) = cross_turn(ends.map(|p| basis.to_local(p)), 0.0) else {
+        return *basis;
+    };
+    Plane {
+        origin: basis.origin,
+        x: basis.x * way.x + basis.y * way.y,
+        y: basis.y * way.x - basis.x * way.y,
+    }
+}
+
 /// `p` turned about `centre` by the turn that takes the plane's +x to the unit `x`: a centre mark
 /// laid out on the sheet's axes, turned to lie along its edge ([`cross_turn`]).
 #[must_use]
@@ -551,6 +565,26 @@ mod tests {
                 [Vec2::new(0.0, -9.0), Vec2::new(0.0, 7.0)],
             ])
         );
+    }
+
+    /// An edge rising 3 for 4 along the plane turns x onto it, about the plane's own origin and
+    /// normal, however far the edge stands off the plane; an edge seen end on turns nothing.
+    #[test]
+    fn a_plane_turns_its_x_along_an_edge() {
+        let basis = Plane {
+            origin: Vec3::new(1.0, 2.0, 3.0),
+            x: Vec3::Y,
+            y: Vec3::Z,
+        };
+        let from = Vec3::new(7.0, 2.0, 3.0);
+        let turned = turned_plane(&basis, [from, from + Vec3::new(5.0, 8.0, 6.0)]);
+        let near = |a: Vec3, b: Vec3| (a - b).len() < 1e-12;
+        assert_eq!(turned.origin, basis.origin);
+        assert!(near(turned.x, Vec3::new(0.0, 0.8, 0.6)), "{turned:?}");
+        assert!(near(turned.y, Vec3::new(0.0, -0.6, 0.8)), "{turned:?}");
+        assert!(near(turned.normal(), basis.normal()), "{turned:?}");
+        let end_on = turned_plane(&basis, [from, from + Vec3::X]);
+        assert_eq!([end_on.x, end_on.y], [basis.x, basis.y]);
     }
 
     /// The left of a line is positive, its right negative, and a point on it is nothing.
