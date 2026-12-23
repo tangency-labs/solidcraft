@@ -1218,8 +1218,8 @@ fn distance_angle_chamfer_builds_around_a_slanted_rounded_pocket_mouth() {
             let setback = formatted(distance * factor);
             let angle = formatted(degrees);
             let member = warning.split("; Shared reference section:").find(|part| part.contains(&format!("wall `{name}`"))).expect(warning);
-            assert!(member.contains(&format!("setback {setback}–{setback} mm")), "{warning}");
-            assert!(member.contains(&format!("angle {angle}–{angle}°")), "{warning}");
+            assert!(member.contains(&format!("setback {setback} mm,")), "{warning}");
+            assert!(member.contains(&format!("angle {angle}°")), "{warning}");
         }
         assert_eq!(chamfer_error(&s), None, "distance {distance}, flip {flip}");
         {
@@ -1320,6 +1320,31 @@ fn a_distance_angle_chamfer_on_an_oval_mouth_saved_by_0_69_0_rebuilds_as_saved()
     assert!(reply["warning"].is_null(), "{reply}");
     let fresh = volume(&mut opened);
     assert!((fresh - saved).abs() <= saved * 1e-9, "{fresh} vs {saved}");
+}
+
+/// A radius 10 ball cut flat at z = 6, its rim (radius 8) chamfered 8 mm at 70 degrees: the chamfer
+/// runs to the middle of the flat, a cone with its apex at (0, 0, 6). It is built a way of its own,
+/// which the measuring of flat walls (#29740) does not know, and it is kept as 0.69.0 builds it.
+///
+/// The cone z = 6 - r tan 70 meets the ball at r^2 + (6 - r tan 70)^2 = 100. What is left is the
+/// cone above that circle, pi r^2 (r tan 70) / 3, and the ball's cap below it, of height
+/// h = 16 - r tan 70: pi h^2 (30 - h) / 3. Together 490.0767 mm^3.
+#[cfg(feature = "solidcore")]
+#[test]
+fn a_distance_angle_chamfer_that_runs_to_an_apex_is_kept() {
+    let mut s = Session::default();
+    run(&mut s, "solid.sphere", json!({"center": [0, 0, 0], "radius": 10, "operation": "new", "body_name": "B"}));
+    run(&mut s, "solid.box", json!({"corner": [-20, -20, 6], "length": 40, "width": 40, "height": 20, "operation": "cut", "targets": ["B"]}));
+    let reply = run(&mut s, "solid.chamfer", json!({"edges": [[8, 0, 6]], "distance": 8, "angle": "70 deg", "body": "B"}));
+    assert!(reply["warning"].is_null(), "{reply}");
+    assert_eq!(chamfer_error(&s), None);
+    let slope = 70.0_f64.to_radians().tan();
+    let r = (6.0 * slope + (36.0 * slope * slope + 64.0 * (1.0 + slope * slope)).sqrt()) / (1.0 + slope * slope);
+    let deep = r * slope;
+    let h = 16.0 - deep;
+    let expected = std::f64::consts::PI * (r * r * deep + h * h * (30.0 - h)) / 3.0;
+    let got = volume(&mut s);
+    assert!((got - expected).abs() < 1e-5, "{got}, expected {expected}");
 }
 
 /// The design of `rounded-rim-over-a-hole-0.67.1.sc` (#33635): a disc of radius 20, 10 thick,

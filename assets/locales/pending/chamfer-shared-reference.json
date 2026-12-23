@@ -1,26 +1,26 @@
 {
   "en": {
-    "warning.chamfer.shared_reference": "Shared reference section: wall `{name}` differs from the requested chamfer; actual setback {setback_min}–{setback_max} mm, angle {angle_min}–{angle_max}°"
+    "warning.chamfer.shared_reference": "Shared reference section: wall `{name}` differs from the requested chamfer; actual setback {setback} mm, angle {angle}°"
   },
   "ar": {
-    "warning.chamfer.shared_reference": "مقطع مرجعي مشترك: يختلف الجدار `{name}` عن الشطف المطلوب؛ الإزاحة الفعلية {setback_min}–{setback_max} مم، والزاوية {angle_min}–{angle_max}°"
+    "warning.chamfer.shared_reference": "مقطع مرجعي مشترك: يختلف الجدار `{name}` عن الشطف المطلوب؛ الإزاحة الفعلية {setback} مم، والزاوية {angle}°"
   },
   "he": {
-    "warning.chamfer.shared_reference": "חתך ייחוס משותף: הקיר `{name}` שונה מהשיפוע המבוקש; ההיסט בפועל {setback_min}–{setback_max} מ״מ, זווית {angle_min}–{angle_max}°"
+    "warning.chamfer.shared_reference": "חתך ייחוס משותף: הקיר `{name}` שונה מהשיפוע המבוקש; ההיסט בפועל {setback} מ״מ, זווית {angle}°"
   },
   "ja": {
-    "warning.chamfer.shared_reference": "共通の基準断面：壁 `{name}` は指定された面取りと異なります。実際の距離 {setback_min}–{setback_max} mm、角度 {angle_min}–{angle_max}°"
+    "warning.chamfer.shared_reference": "共通の基準断面：壁 `{name}` は指定された面取りと異なります。実際の距離 {setback} mm、角度 {angle}°"
   },
   "vi": {
-    "warning.chamfer.shared_reference": "Mặt cắt tham chiếu chung: thành `{name}` khác với vát mép yêu cầu; khoảng lùi thực tế {setback_min}–{setback_max} mm, góc {angle_min}–{angle_max}°"
+    "warning.chamfer.shared_reference": "Mặt cắt tham chiếu chung: thành `{name}` khác với vát mép yêu cầu; khoảng lùi thực tế {setback} mm, góc {angle}°"
   },
   "zh": {
-    "warning.chamfer.shared_reference": "共用参考截面：壁面 `{name}` 与请求的倒角不同；实际退距 {setback_min}–{setback_max} mm，角度 {angle_min}–{angle_max}°"
+    "warning.chamfer.shared_reference": "共用参考截面：壁面 `{name}` 与请求的倒角不同；实际退距 {setback} mm，角度 {angle}°"
   },
   "de": {
-    "warning.chamfer.shared_reference": "Gemeinsamer Referenzquerschnitt: Wand `{name}` weicht von der angeforderten Fase ab; tatsächlicher Abstand {setback_min}–{setback_max} mm, Winkel {angle_min}–{angle_max}°"
+    "warning.chamfer.shared_reference": "Gemeinsamer Referenzquerschnitt: Wand `{name}` weicht von der angeforderten Fase ab; tatsächlicher Abstand {setback} mm, Winkel {angle}°"
   },
   "ko": {
-    "warning.chamfer.shared_reference": "공통 기준 단면: 벽 `{name}`의 모따기가 요청과 다릅니다. 실제 거리 {setback_min}–{setback_max} mm, 각도 {angle_min}–{angle_max}°"
+    "warning.chamfer.shared_reference": "공통 기준 단면: 벽 `{name}`의 모따기가 요청과 다릅니다. 실제 거리 {setback} mm, 각도 {angle}°"
   }
 }

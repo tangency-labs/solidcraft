@@ -36207,26 +36207,25 @@ fn eval_feature_kind(
                 let mut group_notes = Vec::new();
                 #[cfg(feature = "solidcore")]
                 if let FeatureKind::Chamfer { angle: Some(angle), distance2: None, flip, .. } = &f.kind {
+                    // The chamfer is built: a shape the measuring does not know (one that runs to an
+                    // apex, say) keeps it, without this warning. Only stopped work is passed on.
+                    let measured = match kernel::chamfer_planar_dimensions(&mb.body, &edges, r, val(vals, angle, Kind::Angle)?, *flip) {
+                        Ok(measured) => measured,
+                        Err(e) if matches!(e, kernel::KernelError::Stopped(_)) || kernel::watch::cancelled() => return Err(e.into()),
+                        Err(e) => {
+                            log::debug!("the walls of a distance-and-angle chamfer were not measured: {e}");
+                            Vec::new()
+                        }
+                    };
                     let names = crate::naming::face_names(mb);
-                    for (face, setback, actual_angle) in
-                        kernel::chamfer_planar_dimensions(&mb.body, &edges, r, val(vals, angle, Kind::Angle)?, *flip)?
-                    {
+                    for (face, setback, actual_angle) in measured {
                         let name = crate::name_lookup::quoted(names.get(face).map(String::as_str).unwrap_or("?"));
                         let setback = show_mm(setback);
                         let degrees = show_mm(actual_angle.to_degrees());
                         let id = "warning.chamfer.shared_reference";
-                        let translated = solidcraft_ui_text::format(
-                            id,
-                            &[
-                                ("name", &name),
-                                ("setback_min", &setback),
-                                ("setback_max", &setback),
-                                ("angle_min", &degrees),
-                                ("angle_max", &degrees),
-                            ],
-                        );
+                        let translated = solidcraft_ui_text::format(id, &[("name", &name), ("setback", &setback), ("angle", &degrees)]);
                         group_notes.push(if translated == id {
-                            format!("Shared reference section: wall `{name}` differs from the requested chamfer; actual setback {setback}–{setback} mm, angle {degrees}–{degrees}°")
+                            format!("Shared reference section: wall `{name}` differs from the requested chamfer; actual setback {setback} mm, angle {degrees}°")
                         } else {
                             translated
                         });
