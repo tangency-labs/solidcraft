@@ -1319,11 +1319,13 @@ pub(crate) struct OldStep {
     pub(crate) skip: Vec<u64>,
 }
 
-/// A placement the file last read gave: the component it was in, the product's name and where.
+/// A placement the file last read gave: the component it was in, the product's name, where and
+/// the file's name for it.
 struct FilePlace {
     parent: u64,
     product: String,
     at: Mat,
+    name: Option<String>,
 }
 
 /// The components below `top` that a linked STEP import made, and what its file said of them.
@@ -1343,6 +1345,80 @@ impl Made {
         self.products
             .get(&o.component)
             .is_some_and(|product| self.places.iter().any(|p| p.parent == o.parent && p.product == *product && same_placement(&p.at, &o.transform)))
+    }
+
+    /// The file's placements that none of `occurrences` stands for any more, by name or by
+    /// place: the design deleted them. `grouped` are those the import's rigid group still holds,
+    /// which have not moved by themselves: one stands for a placement even where the design an
+    /// earlier release updated has it elsewhere.
+    fn lost(&self, occurrences: &[solidcraft_doc::Occurrence], grouped: &BTreeSet<u64>) -> Vec<&FilePlace> {
+        let mut used: BTreeSet<u64> = BTreeSet::new();
+        let mut left: Vec<&FilePlace> = self.places.iter().collect();
+        for pass in 0..4 {
+            left.retain(|p| {
+                let found = occurrences.iter().find(|o| {
+                    let named = p.name.as_deref().is_some_and(|n| n.trim() == o.name);
+                    let there = same_placement(&p.at, &o.transform);
+                    o.parent == p.parent
+                        && !used.contains(&o.id)
+                        && self.products.get(&o.component) == Some(&p.product)
+                        && match pass {
+                            0 => named && there,
+                            1 => named,
+                            2 => there,
+                            _ => grouped.contains(&o.id),
+                        }
+                });
+                found.is_none_or(|o| !used.insert(o.id))
+            });
+        }
+        left
+    }
+
+    /// The places of `plan` that are placements the design deleted (`lost`), which are not made
+    /// again. `comps` are the plan's components and `at` the places that made theirs. A place is
+    /// known by the file's name for it, else by where it is, unless that name is another
+    /// placement's.
+    fn deleted(&self, mut lost: Vec<&FilePlace>, plan: &Plan, top: u64, comps: &[u64], at: &[Option<u64>]) -> BTreeSet<usize> {
+        let new: Vec<Option<(u64, &String)>> = plan
+            .places
+            .iter()
+            .map(|p| {
+                let parent = p.parent.and_then(|q| comps.get(q).copied()).unwrap_or(top);
+                comps.get(p.slot).and_then(|c| self.products.get(c)).map(|product| (parent, product))
+            })
+            .collect();
+        // How many placements of a product in a component each name has, before and now.
+        let mut was: BTreeMap<(u64, &String, Option<&String>), usize> = BTreeMap::new();
+        for p in &self.places {
+            *was.entry((p.parent, &p.product, p.name.as_ref())).or_default() += 1;
+        }
+        let mut now: BTreeMap<(u64, &String, Option<&String>), usize> = BTreeMap::new();
+        for (p, key) in plan.places.iter().zip(&new) {
+            if let Some((parent, product)) = *key {
+                *now.entry((parent, product, p.name.as_ref())).or_default() += 1;
+            }
+        }
+        let mut deleted: BTreeSet<usize> = BTreeSet::new();
+        for pass in 0..3 {
+            lost.retain(|d| {
+                let name = (d.parent, &d.product, d.name.as_ref());
+                let named_once = d.name.is_some() && was.get(&name) == Some(&1) && now.get(&name) == Some(&1);
+                let found = plan.places.iter().zip(&new).zip(at).enumerate().find(|(k, ((p, key), a))| {
+                    let there = same_placement(&d.at, &p.transform);
+                    a.is_none()
+                        && !deleted.contains(k)
+                        && **key == Some((d.parent, &d.product))
+                        && match pass {
+                            0 => p.name == d.name && there,
+                            1 => named_once && p.name == d.name,
+                            _ => there && (p.name.is_none() || !was.contains_key(&(d.parent, &d.product, p.name.as_ref()))),
+                        }
+                });
+                found.is_none_or(|(k, _)| !deleted.insert(k))
+            });
+        }
+        deleted
     }
 
     /// The component `node`'s product became: the one holding its bodies or, for a product with
@@ -1369,7 +1445,7 @@ impl Made {
             return;
         }
         let product = node.name.trim().to_string();
-        self.places.push(FilePlace { parent, product: product.clone(), at: node.transform });
+        self.places.push(FilePlace { parent, product: product.clone(), at: node.transform, name: node.occurrence.clone() });
         let Some(component) = Self::component(doc, top, old, node, depth) else { return };
         let names = node.bodies.iter().filter(|b| !old.skip.contains(&(**b as u64))).filter_map(|b| old.names.get(*b));
         self.bodies.entry(component).or_default().extend(names.cloned());
@@ -1439,7 +1515,8 @@ fn same_placement(a: &Mat, b: &Mat) -> bool {
 /// Make the components and placements a linked STEP import made under `top` those a new insert
 /// of the file read now (`imp`) would make, `built` being the feature's bodies now, by body
 /// index. A part the file still has keeps its component and placements (and so its joints and
-/// what the design says of it). Placements and parts the file no longer has are removed; a part
+/// what the design says of it). A placement the design deleted, of a part that still has its
+/// component, is not made again. Placements and parts the file no longer has are removed; a part
 /// where the design has features, components or placements of its own stays, placed. Returns
 /// what was removed or left, for warnings. A flattened import has no components and is left as
 /// it is.
@@ -1531,11 +1608,13 @@ pub(crate) fn sync_step_structure(
         taken.insert(component);
         comps.push(component);
     }
+    // What the design deleted stays deleted: no occurrence is matched with it or made for it.
+    let deleted = made.deleted(made.lost(&before, &grouped), &plan, top, &comps, &at);
     // The placements each place keeps: first those that are just where and what it says, then by
     // place alone, by name, and last any other the file had made.
     for pass in 0..4 {
-        for (place, a) in plan.places.iter().zip(at.iter_mut()) {
-            if a.is_some() {
+        for (k, (place, a)) in plan.places.iter().zip(at.iter_mut()).enumerate() {
+            if a.is_some() || deleted.contains(&k) {
                 continue;
             }
             let parent = place.parent.and_then(|p| comps.get(p).copied()).unwrap_or(top);
@@ -1613,7 +1692,10 @@ pub(crate) fn sync_step_structure(
     }
 
     let mut new_members: Vec<u64> = Vec::new();
-    for (place, a) in plan.places.iter().zip(&at) {
+    for (k, (place, a)) in plan.places.iter().zip(&at).enumerate() {
+        if deleted.contains(&k) {
+            continue;
+        }
         let parent = place.parent.and_then(|p| comps.get(p).copied()).unwrap_or(top);
         let Some(&component) = comps.get(place.slot) else { continue };
         match a {

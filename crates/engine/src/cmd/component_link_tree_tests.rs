@@ -3904,6 +3904,46 @@ fn update_links_keeps_step_bodies_with_their_parts_after_one_is_removed() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A placement the design deleted stays deleted through Update Links, when another part changed
+/// and when the file moved the part's placements and added one, and through a second update
+/// (#37184).
+///
+/// "B" is 4 x 2 x 1 at x = 20 and placed along Y. First it is placed at y = 0, 15 and 30, and the
+/// second placement is deleted: y = 0 and 30 stay. Where only "A" grows, B stays there. Where the
+/// file moves B's box to y = 5 and places it 0, 20, 40 and 60 further on (y = 5, 25, 45, 65), the
+/// deleted second placement (25) stays out: the first is at 5, the third at 45 and the new fourth
+/// at 65.
+#[test]
+fn update_links_keeps_a_deleted_step_placement_deleted() {
+    let file = |height: f64, y: f64, further: &'static [f64]| -> [StepPart; 3] {
+        [("A", [2.0, 2.0, height], [0.0, 0.0], &[]), ("B", [4.0, 2.0, 1.0], [20.0, y], further), ("D", [1.0, 1.0, 1.0], [40.0, 0.0], &[])]
+    };
+    let design = |height: i64, ys: &[i64]| {
+        let mut boxes = vec![[0, 0, 0, 2, 2, height], [40, 0, 0, 41, 1, 1]];
+        boxes.extend(ys.iter().map(|y| [20, *y, 0, 24, *y + 2, 1]));
+        mm(&boxes)
+    };
+    let cases: [(&str, f64, &'static [f64], &[i64]); 2] =
+        [("step-deleted-place", 0.0, &[15.0, 30.0], &[0, 30]), ("step-deleted-place-moved", 5.0, &[20.0, 40.0, 60.0], &[5, 45, 65])];
+    for (label, y, further, ys) in cases {
+        let dir = scratch(label);
+        let step = dir.join("board.step");
+        export_step_parts(&step, &file(3.0, 0.0, &[15.0, 30.0]));
+        let mut s = Session::default();
+        let comp = run(&mut s, "file.insert_step", json!({"path": step}))["component"].as_u64().unwrap();
+        run(&mut s, "component.unlock", json!({"component": comp}));
+        run(&mut s, "selection.delete", json!({"occurrences": ["B:2"]}));
+        assert_eq!(boxes(&s), design(3, &[0, 30]), "{label}");
+
+        for (height, grown) in [(4, 4.0), (5, 5.0)] {
+            export_step_parts(&step, &file(grown, y, further));
+            let reply = run(&mut s, "component.update_links", json!({}));
+            assert_eq!(boxes(&s), design(height, ys), "{label}: {reply}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 /// Parts whose components the design deleted come back, with their components, while the
 /// changed file still has them (#37184).
 #[test]
