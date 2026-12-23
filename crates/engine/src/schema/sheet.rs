@@ -654,8 +654,8 @@ pub struct FlangeParams {
     /// contour flange. Default: none.
     #[serde(default)]
     pub bend_allowance: Option<LengthExpr>,
-    /// Edge: the sheet metal body. Default: the sheet with an edge nearest the first point. Needed
-    /// where two are as near.
+    /// Edge: the sheet metal body. Default: the active component's sheet with an edge nearest the
+    /// first point, else one of a component inside it. Needed where two are as near.
     #[serde(default)]
     pub body: Option<String>,
     /// Edge: the shape of the relief cut where these flanges meet at a corner, in place of the
@@ -930,8 +930,8 @@ pub struct HemParams {
     /// Hem to the other side. Default: false.
     #[serde(default)]
     pub flip: Option<bool>,
-    /// The sheet metal body. Default: the sheet with an edge nearest the first point. Needed where
-    /// two are as near.
+    /// The sheet metal body. Default: the active component's sheet with an edge nearest the first
+    /// point, else one of a component inside it. Needed where two are as near.
     #[serde(default)]
     pub body: Option<String>,
     #[serde(flatten, deserialize_with = "feature_common")]

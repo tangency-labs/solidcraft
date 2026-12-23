@@ -1479,6 +1479,8 @@ struct SheetFit {
     whose: u8,
     /// How far off the sheet the pick lies.
     off: f64,
+    /// Whether the edge there is one a cut left inside a panel, and none of the sheet's outlines.
+    inside: bool,
     /// The sheet, among the model's.
     at: usize,
 }
@@ -1496,7 +1498,7 @@ fn whose(doc: &Document, st: &ModelState, s: &crate::SurfaceSheet, owner: u64) -
 /// lies on, and how far off, in the model's order.
 fn fits(doc: &Document, st: &ModelState, owner: u64, most: u8, off: impl Fn(&crate::SurfaceSheet) -> Option<f64>) -> Vec<SheetFit> {
     let sheets = st.surface_sheets.iter().enumerate().map(|(at, s)| (at, s, whose(doc, st, s, owner)));
-    sheets.filter(|x| x.2 <= most).filter_map(|(at, s, whose)| off(s).map(|off| SheetFit { whose, off, at })).collect()
+    sheets.filter(|x| x.2 <= most).filter_map(|(at, s, whose)| off(s).map(|off| SheetFit { whose, off, inside: false, at })).collect()
 }
 
 /// The sheets with an edge at the pick `p`: those the edge's saved `name` finds one on, wherever
@@ -1511,7 +1513,14 @@ fn edge_fits(doc: &Document, st: &ModelState, name: Option<&String>, p: Vec3, ow
         })
     };
     let on = name.filter(|n| !n.is_empty()).map(named).unwrap_or_default();
-    if on.is_empty() { fits(doc, st, owner, 1, |s| s.edge_off(p)) } else { on }
+    if !on.is_empty() {
+        return on;
+    }
+    let mut near = fits(doc, st, owner, 1, |s| s.edge_off(p));
+    for x in &mut near {
+        x.inside = st.surface_sheets.get(x.at).is_some_and(|s| !s.sheet.cuts.is_empty() && matches!(s.free_edge_at(p), Ok(None)));
+    }
+    near
 }
 
 /// The sheets that feature `kind`, made in component `owner`, may work on where it names no body:
@@ -1548,9 +1557,13 @@ fn sheet_fits(doc: &Document, st: &ModelState, kind: &FeatureKind, names: &[Stri
                 let ss = st.sketch(sk.0)?;
                 Some((ss.plane, select_profiles(ss, profiles.as_ref().unwrap_or(&ProfileSel::All)).ok()?))
             });
-            // An outline on a face's plane but off its material comes after one that holds holes.
+            // A sheet in the outline's plane with none of its material in it is not the one it is
+            // drawn on, whosever it is, while there is one with some.
             let on = drawn.map(|(plane, regions)| {
-                fits(doc, st, owner, 2, |s| s.perforation_outline(&plane, &regions).ok().map(|o| if o.is_empty() { 1.0 } else { 0.0 }))
+                let in_plane =
+                    fits(doc, st, owner, 2, |s| s.perforation_outline(&plane, &regions).ok().map(|o| if o.is_empty() { 1.0 } else { 0.0 }));
+                let (holds, empty): (Vec<_>, Vec<_>) = in_plane.into_iter().partition(|x| x.off == 0.0);
+                if holds.is_empty() { empty } else { holds }
             });
             or_every(on, &|_| true)
         }
@@ -1599,7 +1612,7 @@ fn sheet_of(doc: &Document, st: &ModelState, kind: &FeatureKind, names: &[String
         FeatureKind::SheetPerforate { .. } => st.surface_sheets.len().checked_sub(1),
         FeatureKind::SheetUnfold { refold, .. } => st.surface_sheets.iter().rposition(|s| s.unfolded == *refold),
         FeatureKind::SheetFold { .. } | FeatureKind::SheetJog { .. } => sheet_fits(doc, st, kind, names, owner).first().map(|x| x.at),
-        _ => sheet_fits(doc, st, kind, names, owner).iter().min_by_key(|x| (x.whose, x.at)).map(|x| x.at),
+        _ => sheet_fits(doc, st, kind, names, owner).iter().min_by_key(|x| (x.inside, x.whose, x.at)).map(|x| x.at),
     })
 }
 
@@ -2138,12 +2151,14 @@ impl Document {
     /// this design's evaluation, has the sheets before it: the feature names the body it took,
     /// where its pick alone would not find that one. With it, whether any names one now: where none
     /// does, `model` is this design's evaluation too. `None` where no feature is so marked but ones
-    /// that aren't evaluated (suppressed, or past the history marker), which stay as they are.
+    /// that stay as they are: one that isn't evaluated (suppressed, or past the history marker),
+    /// and one after a feature that failed, whose sheet may be the one it took.
     pub fn with_sheet_bodies(&self, model: &Model) -> Option<(Document, bool)> {
         let mut out: Option<Document> = None;
         let mut names = false;
         for f in self.features.iter().filter(|f| f.sheet_by_order) {
-            if !model.results.iter().any(|r| r.id == f.id && !r.skipped) {
+            let Some(own) = model.results.iter().position(|r| r.id == f.id && !r.skipped) else { continue };
+            if model.results.iter().take(own).any(|r| r.error.is_some()) {
                 continue;
             }
             let st = model.state_before(f.id);

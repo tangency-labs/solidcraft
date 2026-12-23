@@ -116,6 +116,96 @@ fn a_perforations_outline_and_an_unfolds_fixed_point_find_their_sheet() {
     assert_eq!(changed(&mut s, "sheet.unfold", json!({"fixed": [50, 30, 2]})), json!(["Near"]));
 }
 
+/// An outline says which sheet it is drawn on across components too: `Near`, a sheet of the
+/// active component itself, lies in the outline's plane, but `Far`, of a component inside it, is
+/// the one with metal in the outline.
+#[test]
+fn a_perforations_outline_finds_the_sheet_of_another_component_it_is_drawn_on() {
+    let mut s = design();
+    run(&mut s, "component.create", json!({"name": "Inner", "activate": true}));
+    plate(&mut s, "Far", 0.0, [150.0, 0.0], [250.0, 60.0]);
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    plate(&mut s, "Near", 0.0, [0.0, 0.0], [100.0, 60.0]);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 2, "name": "Field"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [170, 10], "p1": [230, 40]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let field = json!({"diameter": 5, "pitch": 10, "margin": 2, "cut": "model", "sketch": "Field"});
+    assert_eq!(changed(&mut s, "sheet.perforate", field), json!(["Far"]));
+}
+
+/// The design of `s` as a version before #24409 has it, with the feature `name` naming neither a
+/// body nor its edges and taking its sheet by the sheets' order, and that feature.
+fn by_order(s: &Session, name: &str) -> (solidcraft_doc::Document, u64) {
+    let mut doc = (*s.doc).clone();
+    let id = doc.find_feature(name).unwrap().id;
+    let f = doc.feature_mut(id).unwrap();
+    let mut kind = serde_json::to_value(&f.kind).unwrap();
+    kind.as_object_mut().unwrap().remove("body");
+    f.kind = serde_json::from_value(kind).unwrap();
+    f.edge_names.clear();
+    f.sheet_by_order = true;
+    (doc, id)
+}
+
+/// `doc` evaluated.
+fn evaluated(doc: &solidcraft_doc::Document) -> solidcraft_doc::Model {
+    let mut model = solidcraft_doc::Model::default();
+    model.evaluate(doc);
+    model
+}
+
+/// The body the feature `id` of `doc` names.
+fn names(doc: &solidcraft_doc::Document, id: u64) -> Value {
+    serde_json::to_value(&doc.feature(id).unwrap().kind).unwrap()["body"].clone()
+}
+
+/// The versions before #24409 looked at the edges of every sheet's outline before those a cut
+/// left inside a panel (#25042). `Plate`, with a wall along y = 100, is the older sheet, and a cut
+/// in the flat across the wall's bend left it an edge from (150, 80) to (200, 80). `Plug` lies in
+/// that corner, 1 mm off that edge. A saved flange picked on `Plug`'s edge took `Plug`, and stays
+/// on it.
+#[test]
+fn a_saved_flange_beside_an_edge_a_cut_left_in_an_older_sheet_stays_on_its_own() {
+    let mut s = design();
+    plate(&mut s, "Plate", 0.0, [0.0, 0.0], [200.0, 100.0]);
+    run(&mut s, "sheet.flange", json!({"type": "edge", "edges": [[100, 100, 2]], "height": 30}));
+    run(&mut s, "sheet.unfold", json!({}));
+    run(&mut s, "solid.box", json!({"corner": [150, 80, -1], "length": 51, "width": 80, "height": 4, "operation": "cut"}));
+    run(&mut s, "sheet.refold", json!({}));
+    plate(&mut s, "Plug", 0.0, [152.0, 81.0], [198.0, 95.0]);
+    run(&mut s, "sheet.flange", json!({"type": "edge", "edges": [[175, 81, 2]], "height": 15, "name": "Lip"}));
+    let (doc, lip) = by_order(&s, "Lip");
+    let model = evaluated(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+    let panels = |body: &str| model.state().surface_sheets.iter().find(|x| x.body == body).unwrap().sheet.panels.len();
+    assert_eq!([panels("Plate"), panels("Plug")], [2, 2]);
+    // `Plug`'s edge is the nearer, so the flange needs no body to stay there.
+    let (kept, named) = doc.with_sheet_bodies(&model).unwrap();
+    assert!(!named && !kept.feature(lip).unwrap().sheet_by_order);
+    assert_eq!(names(&kept, lip), Value::Null);
+}
+
+/// A saved perforation that took the newest sheet, `Far`, is not tied to `Near` where `Far`
+/// fails to build: it takes `Far` again once that is mended, and names it from then on.
+#[test]
+fn a_saved_feature_is_named_no_sheet_while_one_before_it_fails() {
+    let mut s = side_by_side();
+    run(&mut s, "sheet.perforate", json!({"diameter": 5, "pitch": 20, "margin": 10, "cut": "model", "body": "Far", "name": "Holes"}));
+    let (doc, holes) = by_order(&s, "Holes");
+    let mut broken = doc.clone();
+    let far = s.model.state().body("Far").unwrap().feature;
+    let plate = broken.feature_mut(far).unwrap();
+    let mut kind = serde_json::to_value(&plate.kind).unwrap();
+    kind["sketch"] = json!(9999);
+    plate.kind = serde_json::from_value(kind).unwrap();
+    let model = evaluated(&broken);
+    assert!(model.results.iter().any(|r| r.id == far && r.error.is_some()), "{:?}", model.results);
+    assert!(broken.with_sheet_bodies(&model).is_none());
+    let (kept, named) = doc.with_sheet_bodies(&evaluated(&doc)).unwrap();
+    assert!(named && !kept.feature(holes).unwrap().sheet_by_order);
+    assert_eq!(names(&kept, holes), json!("Far"));
+}
+
 /// A design saved by 0.69.1: a plate `Near`, then a plate `Far` with a flange, a perforation cut
 /// into the solid and an unfold, none of which names a body. The perforation took the newest
 /// sheet and the unfold the last, `Far` both times. It opens the same, whether its saved model
