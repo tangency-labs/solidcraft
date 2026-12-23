@@ -12366,9 +12366,8 @@ fn two_sided_revolve_cut_tangent_to_bore_matches_other_order() {
 /// bottom face z = 0 of a 2 mm extrusion of eight cubic Bézier pieces closed at (2, 0). Its
 /// floor's rim crosses the last piece at y ≈ -9.37e-3 and y ≈ -6.84e-4, at a sine of 0.027,
 /// so each crossing is known along the rim to about 1e-5 / 0.027 = 3.7e-4 (4.5e-4 enclosed):
-/// the two crossings and the corner (2, 0) are three points. In the bottom plane the outline
-/// and the rim are edges, and a run along one of them ending at the other was taken to reach
-/// the whole capture distance (1e-2), which made the three one point there and refused the cut.
+/// the two crossings and the corner (2, 0) are three points, and taking them for one refused
+/// the cut.
 ///
 /// Closed form of the volume removed, over 1 mm: the disc less the lens of it outside the
 /// outline, `π r² - lens`. The lens lies between the last piece and the circle from one

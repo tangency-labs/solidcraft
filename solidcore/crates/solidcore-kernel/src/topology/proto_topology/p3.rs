@@ -426,8 +426,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         pc1: &mut PointClassification<O>,
         pc2: &mut PointClassification<O>,
     ) -> Result<(Option<ProtoVertexId>, bool)> {
-        let along = [EdgeAtEnd::Crossed; 2];
-        self.find_or_create_proto_vertex_crossing(k, geometry, pc1, pc2, None, along)
+        self.find_or_create_proto_vertex_crossing(k, geometry, pc1, pc2, None, [false; 2])
     }
 
     /// [`ProtoTopologyManager::find_or_create_proto_vertex_pcs`] for an end of a curve
@@ -436,22 +435,22 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
     /// edge as far as the curve's crossing of the edge is known ([`crossing_region`]), and
     /// a proto vertex is found where the regions are not proved apart. With no `crossing`,
     /// two classifications onto edges are the crossing of those two edges; any other point
-    /// is known to its tolerance alone. Not upstream (tangency-labs/solidcore#3339, #19255):
-    /// `along` says, for `pc1` and `pc2`, how the interval meets the edge its end lies on
-    /// ([`edge_at_end`]): a curve that runs along an edge does not cross it there, so it
-    /// fixes no reach along it.
+    /// is known to its tolerance alone. Not upstream (tangency-labs/solidcore#3339): `along`
+    /// says, for `pc1` and `pc2`, whether the interval runs along the seam its end lies on
+    /// ([`runs_along_seam`]): the curve does not cross that seam there, so it fixes no reach
+    /// along it.
     ///
     /// # Errors
     ///
     /// As [`ProtoTopologyManager::find_or_create_proto_vertex_pcs`].
-    pub(crate) fn find_or_create_proto_vertex_crossing(
+    pub fn find_or_create_proto_vertex_crossing(
         &mut self,
         k: &Kernel,
         geometry: &impl ProtoBrep<O>,
         pc1: &mut PointClassification<O>,
         pc2: &mut PointClassification<O>,
         crossing: Option<(O, f64)>,
-        along: [EdgeAtEnd; 2],
+        along: [bool; 2],
     ) -> Result<(Option<ProtoVertexId>, bool)> {
         // Skip PtXSects that don't classify to Region, Face, Edge, or Vertex in both Breps
         if !can_imprint(pc1.point_class()) {
@@ -707,8 +706,8 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             // (the curve the interval lies on, and its parameter at this end)
             let crossing = classification1.curve().map(|c| (c, ci1.interval.min()));
             let along = [
-                edge_at_end(geometry, &ci1.start, &ci1.mid, &ci2.start, &ci2.mid)?,
-                edge_at_end(geometry, &ci2.start, &ci2.mid, &ci1.start, &ci1.mid)?,
+                runs_along_seam(geometry, &ci1.start, &ci1.mid, &ci2.start, &ci2.mid)?,
+                runs_along_seam(geometry, &ci2.start, &ci2.mid, &ci1.start, &ci1.mid)?,
             ];
             match split_soft(self.find_or_create_proto_vertex_crossing(
                 k,
@@ -740,8 +739,8 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             // (the curve the interval lies on, and its parameter at this end)
             let crossing = classification1.curve().map(|c| (c, ci1.interval.max()));
             let along = [
-                edge_at_end(geometry, &ci1.end, &ci1.mid, &ci2.end, &ci2.mid)?,
-                edge_at_end(geometry, &ci2.end, &ci2.mid, &ci1.end, &ci1.mid)?,
+                runs_along_seam(geometry, &ci1.end, &ci1.mid, &ci2.end, &ci2.mid)?,
+                runs_along_seam(geometry, &ci2.end, &ci2.mid, &ci1.end, &ci1.mid)?,
             ];
             match split_soft(self.find_or_create_proto_vertex_crossing(
                 k,
@@ -3539,19 +3538,15 @@ fn edge_direction<O: ClassObject>(
 /// here encloses: its reach is `limit` (an edge 1e-9 into a plane crosses it at 2.8e-5 rad,
 /// so its two crossings 1.4e-4 apart are one point with the end of the line the two touch
 /// along). Of several crossings the one known worst counts. Not upstream
-/// (tangency-labs/solidcore#3339): an edge `along` marks as [`EdgeAtEnd::Followed`] is not
-/// crossed there and gives no crossing. Not upstream (#19255): one it marks as
-/// [`EdgeAtEnd::FollowedToEdge`] is crossed by the other B-rep's edge, not by the interval's
-/// curve, so its reach is that of the two edges' crossing, with the gap between their two
-/// points there added to the tolerance (the interval may end where the edges leave each
-/// other's tolerance, which is that much farther from where they cross). Any other point has
-/// the ball of its tolerance.
+/// (tangency-labs/solidcore#3339): an edge `along` marks (the interval runs along that seam,
+/// [`runs_along_seam`]) is not crossed there and gives no crossing. Any other point has the ball
+/// of its tolerance.
 #[allow(clippy::too_many_arguments)] // the point, what fixes it and how well
 fn crossing_region<O: ClassObject>(
     k: &Kernel,
     geometry: &impl ProtoBrep<O>,
     crossing: Option<(O, f64)>,
-    along: [EdgeAtEnd; 2],
+    along: [bool; 2],
     pc1: &PointClassification<O>,
     pc2: &PointClassification<O>,
     position: Vec3,
@@ -3569,49 +3564,37 @@ fn crossing_region<O: ClassObject>(
     };
     let (edge1, edge2) = (edge_of(pc1), edge_of(pc2));
     // (the crossing curve and its parameter, `None` for a face's surface; the edge and its
-    // parameter, the edge's classification, how well the two are known across themselves)
+    // parameter, the edge's classification)
     let mut crossings = Vec::new();
     if let Some((curve, t)) = crossing.and_then(|(c, t)| geometry.curve(c).map(|c| (c, t))) {
-        let sides = [(edge1, edge2, pc1), (edge2, edge1, pc2)];
-        for ((edge, other, pc), along) in sides.into_iter().zip(along) {
-            let Some((e, s)) = edge else {
-                continue;
-            };
+        for ((edge, pc), along) in [(edge1, pc1), (edge2, pc2)].into_iter().zip(along) {
             // (not upstream, tangency-labs/solidcore#3339: an interval running along a seam
             // ends where it leaves it, not where it crosses it)
-            if along == EdgeAtEnd::Followed {
+            if along {
                 continue;
             }
-            // (not upstream, #19255: the two edges cross there; points that cannot be
-            // evaluated prove nothing, and the interval's curve is read as before)
-            if let (EdgeAtEnd::FollowedToEdge, Some((o, u))) = (along, other) {
-                let at = ignore_soft(e.evaluate_point(k, s))?;
-                let across = ignore_soft(o.evaluate_point(k, u))?;
-                if let (Some(at), Some(across)) = (at, across) {
-                    crossings.push((Some((o, u)), e, s, pc, tolerance + at.distance(across)));
-                    continue;
-                }
+            if let Some((e, s)) = edge {
+                crossings.push((Some((curve, t)), e, s, pc));
             }
-            crossings.push((Some((curve, t)), e, s, pc, tolerance));
         }
     } else {
         let on_face = |pc: &PointClassification<O>| pc.point_class() == PointClassType::Face;
         match (edge1, edge2) {
-            (Some((a, t)), Some((e, s))) => crossings.push((Some((a, t)), e, s, pc2, tolerance)),
-            (Some((e, s)), None) if on_face(pc2) => crossings.push((None, e, s, pc1, tolerance)),
-            (None, Some((e, s))) if on_face(pc1) => crossings.push((None, e, s, pc2, tolerance)),
+            (Some((a, t)), Some((e, s))) => crossings.push((Some((a, t)), e, s, pc2)),
+            (Some((e, s)), None) if on_face(pc2) => crossings.push((None, e, s, pc1)),
+            (None, Some((e, s))) if on_face(pc1) => crossings.push((None, e, s, pc2)),
             _ => {}
         }
     }
     // (the edge's direction, the reach along it, the edge and its parameter)
     let mut worst: Option<(Vec3, f64, &Curve, f64)> = None;
-    for (curve, edge, s, pc, known) in crossings {
+    for (curve, edge, s, pc) in crossings {
         let Some(along) = edge_direction(k, geometry, pc)? else {
             continue;
         };
         let reach = match curve {
             Some((curve, t)) => curve
-                .crossing_reach(k, t, edge, s, position, known)?
+                .crossing_reach(k, t, edge, s, position, tolerance)?
                 .map_or(limit, |reach| reach.min(limit)),
             None => limit,
         };
@@ -3630,50 +3613,6 @@ fn crossing_region<O: ClassObject>(
         stray.map(|stray| (reach, stray)),
         limit,
     ))
-}
-
-/// Not upstream: how a curve interval meets the edge one of its ends lies on
-/// ([`edge_at_end`]), and so what fixes that end along the edge ([`crossing_region`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum EdgeAtEnd {
-    /// The interval's curve crosses the edge there (or the end lies on no edge).
-    Crossed,
-    /// The interval runs along the edge, and where it ends is known to its own tolerance.
-    Followed,
-    /// The interval runs along the edge up to an edge of the other B-rep, whose crossing
-    /// with this edge fixes the end.
-    FollowedToEdge,
-}
-
-/// Not upstream (#19255): how an interval whose end classifies as `end` and middle as `mid`,
-/// in the other B-rep as `other_end` and `other_mid`, meets the edge that end lies on. An
-/// interval whose middle is on the same edge runs along it, and a curve crosses no edge it
-/// lies on: the angle between the two is zero and encloses no reach, whatever the angle at
-/// which the interval ends. Where the run ends on an edge of the other B-rep, the two edges'
-/// crossing is what fixes the end. Read as a crossing of its own edge, each end of the run
-/// reached the capture distance: a pocket whose floor lies in the part's bottom face, its rim
-/// crossing the outline twice near a corner, had both crossings and the corner, 9.4e-3
-/// apart, for one point there, while the same three were apart on the pocket's other rim.
-///
-/// # Errors
-///
-/// Those of [`runs_along_seam`].
-fn edge_at_end<O: ClassObject>(
-    geometry: &impl ProtoBrep<O>,
-    end: &PointClassification<O>,
-    mid: &PointClassification<O>,
-    other_end: &PointClassification<O>,
-    other_mid: &PointClassification<O>,
-) -> Result<EdgeAtEnd> {
-    if runs_along_seam(geometry, end, mid, other_end, other_mid)? {
-        return Ok(EdgeAtEnd::Followed);
-    }
-    let follows = end.edge_object().is_some() && mid.edge_object() == end.edge_object();
-    Ok(if follows && other_end.edge_object().is_some() {
-        EdgeAtEnd::FollowedToEdge
-    } else {
-        EdgeAtEnd::Crossed
-    })
 }
 
 /// Not upstream (tangency-labs/solidcore#3339): whether an interval whose end classifies as

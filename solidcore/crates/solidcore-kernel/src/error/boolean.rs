@@ -147,31 +147,6 @@ impl core::fmt::Display for PlacedEntity {
     }
 }
 
-/// The vertex a [`BooleanFailure::MergedVertexReaches`] ball would reach, for its message.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct ReachedVertex {
-    /// The point of the merged vertex that needs the tolerance.
-    pub from: Point3,
-    /// The point of the vertex its ball would reach.
-    pub at: Point3,
-    /// That vertex's tolerance, grown where it grows too.
-    pub tolerance: f64,
-}
-
-impl core::fmt::Display for ReachedVertex {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        let p = |p: &Point3| format!("({}, {}, {})", p.x, p.y, p.z);
-        write!(
-            f,
-            "the vertex at {} would reach the one at {}, {} apart, whose tolerance is {}",
-            p(&self.from),
-            p(&self.at),
-            self.from.distance(self.at),
-            self.tolerance
-        )
-    }
-}
-
 /// Why a Boolean operation fails.
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
@@ -284,9 +259,6 @@ pub enum BooleanFailure {
         needed: f64,
         /// The tolerance that fits: anything below it reaches no vertex it does not bound.
         fits_below: Option<f64>,
-        /// The vertex it would reach; `None` where a gap is not a number or a point cannot
-        /// be read.
-        reached: Option<ReachedVertex>,
     },
     /// The intersection curve lies along two partly coincident edges that have no common
     /// sub-interval.
@@ -746,27 +718,23 @@ impl core::fmt::Display for BooleanFailure {
             }
             Self::MergedVertexReaches {
                 needed,
-                fits_below,
-                reached,
-            } => {
-                write!(
-                    f,
-                    "{} failed: a merged vertex needs tolerance {needed} to cover its certified \
-                     gaps, which reaches a vertex it does not bound; ",
-                    BooleanStage::Imprint
-                )?;
-                match fits_below {
-                    Some(fits) => write!(f, "a tolerance below {fits} fits")?,
-                    None => f.write_str(
-                        "no tolerance fits (a vertex it would reach lies within its own \
-                         tolerance of it)",
-                    )?,
-                }
-                match reached {
-                    Some(reached) => write!(f, "; {reached}"),
-                    None => Ok(()),
-                }
-            }
+                fits_below: Some(fits),
+            } => write!(
+                f,
+                "{} failed: a merged vertex needs tolerance {needed} to cover its certified \
+                 gaps, which reaches a vertex it does not bound; a tolerance below {fits} fits",
+                BooleanStage::Imprint
+            ),
+            Self::MergedVertexReaches {
+                needed,
+                fits_below: None,
+            } => write!(
+                f,
+                "{} failed: a merged vertex needs tolerance {needed} to cover its certified \
+                 gaps, which reaches a vertex it does not bound; no tolerance fits (a vertex \
+                 it would reach lies within its own tolerance of it)",
+                BooleanStage::Imprint
+            ),
             Self::NoCommonSubinterval => {
                 f.write_str("the partly coincident edges have no common sub-interval")
             }
