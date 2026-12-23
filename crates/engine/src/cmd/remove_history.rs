@@ -36,8 +36,6 @@ const CMD: &str = "body.remove_history";
 const CONTRACT: TypedContract<RemoveHistoryParams> = TypedContract::new();
 /// How many places in the body's history are tried for the base feature: each is one evaluation.
 const MAX_TRIALS: usize = 32;
-/// The most face appearances a design holds, as `appearance.assign` limits them.
-const MAX_FACE_LOOKS: usize = 100_000;
 
 pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("body.remove_history", "Remove History", crate::checked!("body.remove_history", remove_history))
     .begins_edit()
@@ -103,7 +101,7 @@ pub(super) fn freeze(s: &Session, body: &ModelBody) -> Result<Frozen> {
     Ok(Frozen { payload: FrozenPayload::Step(step), faces, names, component })
 }
 
-/// The faces of the body a face appearance of the design shows on (by index), each with a point on it.
+/// The faces of the body that show a face appearance of the design (by index), each with a point on it.
 type LookPieces = Vec<(usize, Vec3)>;
 
 /// One way of removing the history: the document, its model and what changed.
@@ -350,7 +348,7 @@ fn remove_history(s: &mut Session, p: &Value) -> Result<Value> {
     // geometry.
     let at_last = s.model.result(last).and_then(|r| r.state.body(&name).cloned()).ok_or_else(|| bad(CMD, format!("{name} is not built")))?;
     let frozen = freeze(s, &at_last)?;
-    let looks: Vec<LookPieces> = s.doc.appearances.faces.iter().map(|face| s.doc.face_look_pieces(&at_last, face)).collect();
+    let looks: Vec<LookPieces> = s.doc.face_look_pieces(&at_last);
     // The other bodies as they are, each measured only if a trial gives back a different body
     // for it ([`trial`]): measuring every body of a large design was most of the command's time.
     let others: BTreeMap<String, (&ModelBody, u64)> =
@@ -641,10 +639,11 @@ fn trial(
 /// Put each face appearance of the body on every face of the base feature that shows it (`looks`, in
 /// the order of the design's face appearances): one appearance for each piece of a face that was
 /// cut after it was painted. The pieces take the place of the appearance they come from, so a later
-/// one still wins over an earlier one. One whose faces the base feature does not tell apart stays
-/// as the renaming left it.
+/// one still wins over an earlier one. One that no face shows, or whose faces the base feature does
+/// not tell apart, stays as the renaming left it.
 fn looks_on_base(doc: &mut Document, base: u64, frozen: &Frozen, looks: &[LookPieces]) -> Result<()> {
-    let mut faces = Vec::new();
+    let held = doc.appearances.faces.len();
+    let mut faces = Vec::with_capacity(held);
     for (k, face) in std::mem::take(&mut doc.appearances.faces).into_iter().enumerate() {
         let pieces = looks.get(k).map_or(&[][..], Vec::as_slice);
         let on_base = |&(index, point): &(usize, Vec3)| {
@@ -658,10 +657,12 @@ fn looks_on_base(doc: &mut Document, base: u64, frozen: &Frozen, looks: &[LookPi
             faces.extend(moved);
         }
     }
-    if faces.len() > MAX_FACE_LOOKS {
-        return Err(bad(CMD, "too many face appearances"));
-    }
+    let more = faces.len() > held;
     doc.appearances.faces = faces;
+    // Only a design this adds to is held to the limit of the other appearance commands.
+    if more {
+        doc.appearances.check_budget().map_err(|e| bad(CMD, e.to_string()))?;
+    }
     Ok(())
 }
 

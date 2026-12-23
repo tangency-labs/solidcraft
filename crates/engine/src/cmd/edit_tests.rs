@@ -5350,6 +5350,26 @@ fn remove_history_keeps_a_later_colour_on_one_piece_of_a_painted_face() {
     assert_eq!(face_colours_at(&s, "Block", &at), want, "after");
 }
 
+/// A face painted at three places before it was cut shows the last colour. Only that one is put on
+/// both pieces, so the design does not grow by every colour the pieces hide.
+#[test]
+fn remove_history_puts_only_the_shown_colour_on_the_pieces_of_a_repainted_face() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"body_name": "Block", "length": 60, "width": 20, "height": 10, "corner": [0, 0, 0]}));
+    for (x, colour) in [(5, "#cc3300"), (10, "#00cc33"), (50, "#0033cc")] {
+        run(&mut s, "appearance.assign", json!({"body": "Block", "faces": [[x, 10, 10]], "color": colour}));
+    }
+    run(&mut s, "solid.box", json!({"length": 10, "width": 40, "height": 5, "corner": [25, -10, 6], "operation": "cut", "targets": ["Block"]}));
+    let at = [[10.0, 10.0, 10.0], [50.0, 10.0, 10.0]];
+    let want = vec![Some("#0033cc".to_string()); 2];
+    assert_eq!(face_colours_at(&s, "Block", &at), want, "before");
+
+    let out = run(&mut s, "body.remove_history", json!({"body": "Block"}));
+    assert!(out.get("notes").is_none_or(|notes| *notes == json!([])), "no colour is lost: {out}");
+    assert_eq!(face_colours_at(&s, "Block", &at), want, "after");
+    assert_eq!(s.doc.appearances.faces.len(), 4, "one more, for the second piece: {:?}", s.doc.appearances.faces);
+}
+
 /// Remove History still rewrites an unsorted legacy multi-face edge name (`B|A`) when its faces
 /// move to the frozen base feature, rather than letting canonical re-sorting block the rename.
 #[test]
