@@ -839,6 +839,7 @@ pub use surface_trim::ToNextEnd;
 pub use surface_trim::TrimKeep;
 pub use surface_trim::extrude_to_next;
 pub use surface_trim::mutual_trim;
+pub use surface_trim::mutual_trim_noted;
 pub use surface_trim::split_sheet_where_it_cuts;
 pub use surface_trim::stop_at_bodies;
 pub use surface_trim::trim;

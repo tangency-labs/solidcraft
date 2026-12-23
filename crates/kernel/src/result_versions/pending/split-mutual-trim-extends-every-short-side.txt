@@ -1,0 +1,1 @@
+split: Mutual Trim with extend extends every side of a surface of several surfaces that heads toward the other and reaches it, not only the nearest (#37815)
