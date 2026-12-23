@@ -17609,15 +17609,19 @@ pub(crate) fn body_at(st: &ModelState, body: &Option<crate::BodyName>, points: &
     // A pick on the edge of its own body's box can lie a little outside that box, and inside the box
     // of a copy beside it (#37153): boxes as near within a pick's reach tie, and the surfaces decide.
     let near = |b: &ModelBody, gap: f64| gap <= least + (b.body.size() * 1e-3).max(1e-6);
-    let tied: Vec<usize> = st.bodies.iter().zip(&gaps).enumerate().filter(|(_, (b, gap))| near(b, **gap)).map(|(i, _)| i).collect();
+    let mut tied: Vec<(usize, f64)> =
+        st.bodies.iter().zip(&gaps).enumerate().filter(|(_, (b, gap))| near(b, **gap)).map(|(i, (_, gap))| (i, *gap)).collect();
+    // Of bodies whose surfaces are as near, the one with the nearest box stays, then the first.
+    tied.sort_by(|a, b| a.1.total_cmp(&b.1));
+    let tied: Vec<usize> = tied.into_iter().map(|(i, _)| i).collect();
     nearest_surface(st, &tied, *p, least).ok_or_else(|| DocError::Invalid("there is no body".into()))
 }
 
 /// Of the bodies `tied` (indices into the model's bodies), whose boxes lie as near `p` (by
 /// `box_gap`) within a pick's reach, the one whose exact surface lies nearest it; of those as
-/// near, the first. A box says only where a body may be: a pick on a pin that stands in a block's
-/// hole lies in the block's box as well, and the first of the two bodies was taken whichever the
-/// pick was on.
+/// near, the first in `tied`. A box says only where a body may be: a pick on a pin that stands in
+/// a block's hole lies in the block's box as well, and the first of the two bodies was taken
+/// whichever the pick was on.
 fn nearest_surface(st: &ModelState, tied: &[usize], p: Vec3, box_gap: f64) -> Option<usize> {
     let [first, rest @ ..] = tied else { return None };
     if rest.is_empty() {
@@ -41725,6 +41729,23 @@ mod named_face_lookup_tests {
             for (z, want) in [(10.0, "Part"), (10.0 + 1e-9, "Part"), (10.0 + 1e-6, "Part"), (14.0, "Around"), (15.0 + 1e-9, "Around")] {
                 let i = body_at(&st, &None, &[Vec3::new(5.0, 5.0, z)]).unwrap();
                 assert_eq!(st.bodies[i].name, want, "pick at z = {z}, part first: {part_first}");
+            }
+        }
+    }
+
+    /// Surfaces nearer each other than rounding do not tell two bodies apart: the body whose box
+    /// is nearest the pick stays, whichever is first.
+    #[test]
+    fn a_pick_between_two_bodies_a_rounding_error_apart_takes_the_one_whose_box_holds_it() {
+        let left = kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+        let right = kernel::box_solid(Vec3::new(10.0 + 5e-7, 0.0, 0.0), Vec3::new(20.0, 10.0, 10.0)).unwrap();
+        for left_first in [false, true] {
+            let mut st = ModelState::default();
+            let (l, r) = (ModelBody::new("Left".into(), left.clone(), 1), ModelBody::new("Right".into(), right.clone(), 2));
+            st.bodies = if left_first { vec![l, r] } else { vec![r, l] };
+            for (x, want) in [(10.0, "Left"), (10.0 + 5e-7, "Right")] {
+                let i = body_at(&st, &None, &[Vec3::new(x, 5.0, 5.0)]).unwrap();
+                assert_eq!(st.bodies[i].name, want, "pick at x = {x}, left first: {left_first}");
             }
         }
     }
