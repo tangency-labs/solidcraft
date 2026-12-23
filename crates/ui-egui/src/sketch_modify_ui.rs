@@ -283,11 +283,12 @@ fn inputs(k: &Mod) -> Vec<SelInput> {
         // AXES is the mask that takes a straight sketch curve (`selection::SelInput::accepts`).
         Mod::Mirror => vec![SelInput::new("Entities", CURVES | SKETCH_POINTS | PROFILES, true), SelInput::new("Mirror line", AXES, false)],
         // From and To (#21235): with both picked, the entities move by To - From (Point to Point).
+        // Several To points make a copy at each (#36933), as Move/Copy of bodies does.
         Mod::Move { .. } => vec![
             SelInput::new("Entities", CURVES | SKETCH_POINTS | PROFILES, true),
             SelInput::new("Center", SKETCH_POINTS, false),
             SelInput::new("From", SKETCH_POINTS, false),
-            SelInput::new("To", SKETCH_POINTS, false),
+            SelInput::new("To", SKETCH_POINTS, true),
         ],
         // Center: the point Scale and Angle work about (#11718); empty, the middle of the picks' box.
         Mod::Transform { .. } => {
@@ -1296,6 +1297,12 @@ pub(crate) fn point_to_point(app: &SolveApp, inputs: &[SelInput]) -> Option<Vec2
     Some(at(3)? - at(2)?)
 }
 
+/// The Move window's Point to Point with more than one To point, which copies the entities to each
+/// (#36933). The 3D window has no From and To.
+fn several_destinations(inputs: &[SelInput], extra: &Map<String, Value>) -> bool {
+    !crate::sketch_move_ui::enabled(extra) && !items(inputs, 2).is_empty() && items(inputs, 3).len() > 1
+}
+
 /// Keep the Move window's X and Y on To minus From while both are picked, so the rows, the value
 /// box and the preview show the step OK will make.
 pub fn refresh_move(app: &mut SolveApp) {
@@ -1306,9 +1313,12 @@ pub fn refresh_move(app: &mut SolveApp) {
     let Some(step) = point_to_point(app, &d.inputs) else { return };
     // Whole nanometres: a step of 40 reads "40 mm", not "40.00000000000001 mm".
     let mm = |v: f64| format!("{} mm", (v * 1e6).round() / 1e6 + 0.0);
-    if let Some(Kind::SketchModify(Mod::Move { x, y, .. })) = app.dialog.as_mut().map(|d| &mut d.kind) {
+    let several = several_destinations(&d.inputs, &d.extra);
+    if let Some(Kind::SketchModify(Mod::Move { x, y, copy, .. })) = app.dialog.as_mut().map(|d| &mut d.kind) {
         *x = mm(step.x);
         *y = mm(step.y);
+        // Several To points copy to each: Create Copy ticks itself.
+        *copy |= several;
     }
 }
 
@@ -1636,6 +1646,21 @@ pub fn commands(app: &SolveApp, k: &Mod, inputs: &[SelInput], extra: &Map<String
     }
     if inputs.iter().flat_map(|input| &input.items).any(|sel| from_other_sketch(&app.session, sel)) {
         return Err("Select curves of the sketch being edited".into());
+    }
+    if let Mod::Move { x, y, z, angle, three_d, .. } = k
+        && several_destinations(inputs, extra)
+    {
+        // One copy at each To point, each moved from From to it; the original stays (#36933).
+        let one = Mod::Move { x: x.clone(), y: y.clone(), z: z.clone(), angle: angle.clone(), copy: true, three_d: *three_d };
+        let mut each = inputs.to_vec();
+        let mut out = Vec::new();
+        for to in items(inputs, 3) {
+            if let Some(input) = each.get_mut(3) {
+                input.items = vec![to.clone()];
+            }
+            out.extend(commands(app, &one, &each, extra)?);
+        }
+        return Ok(out);
     }
     let (cmd, mut params) = match k {
         Mod::Scale { factor: text } => {
