@@ -255,6 +255,14 @@ pub fn loopuse_edgeuses(brep: &Brep, lu: LoopuseId) -> Result<Vec<EdgeuseId>> {
     crate::topology::loopuse::edgeuses(brep, lu, None, None)
 }
 
+/// First edge use of an edge loop use (`None` for a vertex or unbuilt loop use).
+pub(crate) fn loopuse_start_edgeuse(brep: &Brep, lu: LoopuseId) -> Result<Option<EdgeuseId>> {
+    Ok(match brep.loopuse(lu)?.start {
+        crate::topology::LoopuseStart::Edgeuse(eu) => eu,
+        _ => None,
+    })
+}
+
 /// `SmLoopuse::GetShell` (unit `topology.loopuse`): the shell of the owning face use.
 ///
 /// # Errors
