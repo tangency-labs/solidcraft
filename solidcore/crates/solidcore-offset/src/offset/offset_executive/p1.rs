@@ -294,9 +294,9 @@ pub struct OffsetExecutive {
     /// (the others keep theirs), for their neighbours' reach
     /// ([`super::reach::local_extension_reach`]).
     pub(super) moved_faces: Vec<FaceId>,
-    /// Not upstream (#36429): whether a local operation carries a torus that stays on round its
-    /// tube ([`super::reach::carries_round`]).
-    pub(super) carries_round: bool,
+    /// Not upstream (#36429, #37284): the tori and other revolved arcs that stay which a local
+    /// operation carries on round their tubes ([`super::reach::carries_round`]).
+    pub(super) carries_round: super::reach::Rounds,
     /// Not upstream: the original edges of a local operation that keep their geometry
     /// (their faces, and every face at their vertices, keep their surfaces), and their
     /// edge uses ([`Self::keep_unmoved_edges`]).
@@ -460,7 +460,7 @@ impl OffsetExecutive {
             edge_bounds: super::reach::EdgeBounds::default(),
             covered_recesses: Vec::new(),
             moved_faces: Vec::new(),
-            carries_round: false,
+            carries_round: super::reach::Rounds::default(),
             kept_edges: BTreeSet::new(),
             kept_edgeuses: BTreeSet::new(),
             kept_faceuses: BTreeSet::new(),
@@ -636,7 +636,7 @@ impl OffsetExecutive {
         self.local_faces = faces.to_vec();
         self.local_surfaces = surfaces;
         self.moved_faces = moved.to_vec();
-        self.carries_round = false;
+        self.carries_round = super::reach::Rounds::default();
         self.edge_bounds.clear();
     }
 
@@ -1117,7 +1117,7 @@ impl OffsetExecutive {
                 &bands,
                 self.tangency_tol_radians,
                 &mut self.edge_bounds,
-                self.carries_round,
+                &self.carries_round,
             )?;
             for &e in found.iter().flat_map(|r| &r.crossing) {
                 self.crossing_edgeuses
@@ -1460,7 +1460,7 @@ impl OffsetExecutive {
                 "the margin is negative or not finite",
             ));
         }
-        let round = self.carries_round;
+        let round = &self.carries_round;
         match self.extended_surfaces.entry(base_key) {
             std::collections::btree_map::Entry::Occupied(entry) => Ok(entry.into_mut()),
             std::collections::btree_map::Entry::Vacant(entry) => {
@@ -5883,7 +5883,7 @@ pub(super) fn extension_of(
     kernel: &Kernel,
     base: &Surface,
     margin: f64,
-    round: bool,
+    round: &super::reach::Rounds,
 ) -> Result<Surface> {
     if margin == 0.0 {
         return Ok(base.clone());

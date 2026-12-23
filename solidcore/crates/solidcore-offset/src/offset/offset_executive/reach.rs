@@ -58,7 +58,7 @@ use crate::nurbs::math::{CPoint, NOW, NOZ};
 use crate::nurbs::nurbs_crv::create_bez_segments;
 use crate::surface::extend::{round_the_axis, ExtendedSides, SideExtension};
 use crate::surface::implicit::{self, AnalyticSupport, Implicit};
-use crate::surface::recognise::analytic_of;
+use crate::surface::recognise::{analytic_of, revolved_arc_of};
 use crate::surface::side::BoxSide;
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::edgeuse::{p1 as eu, p3 as eu3};
@@ -297,8 +297,10 @@ const TUBE_SHARE: f64 = 0.49;
 /// ([`as_torus`]), which is what an earlier move leaves it as. Its two ends share the turn its
 /// tube leaves open ([`TUBE_SHARE`]): an end that ran past the other would lap it, and the face
 /// moved to it would be cut twice. Not for a shell's walls, whose rounds end straight (#32441),
-/// and not where a moved face runs on smoothly into a face beside it (`round` false,
-/// [`carries_round`]): then as [`extended_by_margin`].
+/// and not a wall that `round` leaves out, as one a moved face runs on into smoothly
+/// ([`carries_round`]): then as [`extended_by_margin`]. An arc turned about an axis that is not
+/// proved a torus to its last bits, or whose centre is past the axis (a barrel's wall), carries on
+/// round its arc too ([`arc_carried_on`], #37284).
 ///
 /// # Errors
 ///
@@ -307,13 +309,16 @@ pub(super) fn carried_on_by_margin(
     k: &Kernel,
     base: &Surface,
     margin: f64,
-    round: bool,
+    round: &Rounds,
 ) -> Result<Surface> {
-    if margin == 0.0 || !round {
+    if margin == 0.0 || !round.takes(k, base)? {
         return extended_by_margin(k, base, margin);
     }
     let Some(torus) = as_torus(k, base)? else {
-        return extended_by_margin(k, base, margin);
+        return match arc_of(k, base, 0.0)? {
+            Some(arc) => arc_carried_on(k, base, &arc, margin),
+            None => extended_by_margin(k, base, margin),
+        };
     };
     let share = match torus_of(&torus) {
         Some((carrier, minor)) => {
@@ -337,6 +342,187 @@ pub(super) fn carried_on_by_margin(
     }
 }
 
+/// How near two readings of one revolved arc are, and an arc carried on stays to its circle (mm).
+const ARC_TOL: f64 = 1e-6;
+
+/// How far toward the axis a revolved arc carries on, of the way there: short of the point where
+/// it would run through itself.
+const TO_AXIS: f64 = 0.98;
+
+/// The arc turned about an axis that `base`, or the surface it is the offset of, is
+/// ([`revolved_arc_of`], within `tol` of it). `None` for any other surface, and where the reading fails.
+///
+/// # Errors
+///
+/// Only a cancellation.
+fn arc_of(k: &Kernel, base: &Surface, tol: f64) -> Result<Option<Implicit>> {
+    let mut carrier = base;
+    while let SurfaceKind::OffsetSurface(o) = carrier.kind() {
+        carrier = o.base_surface();
+    }
+    if !matches!(
+        carrier.kind(),
+        SurfaceKind::Torus(_) | SurfaceKind::BSpline(_) | SurfaceKind::SurfOfRevolution(_)
+    ) {
+        return Ok(None);
+    }
+    match revolved_arc_of(k, carrier, tol) {
+        Err(e) if e.is_cancelled() => Err(e),
+        found => Ok(found.ok().flatten()),
+    }
+}
+
+/// Whether `a` and `b` are readings of one torus, whichever way their axes point.
+fn same_arc(a: &Implicit, b: &Implicit) -> bool {
+    let (
+        Implicit::Torus {
+            centre: c1,
+            axis: a1,
+            major: m1,
+            minor: r1,
+        },
+        Implicit::Torus {
+            centre: c2,
+            axis: a2,
+            major: m2,
+            minor: r2,
+        },
+    ) = (a, b)
+    else {
+        return false;
+    };
+    let tol = ARC_TOL.max(1e-6 * (m1.abs() + r1));
+    (*c1 - *c2).length() <= tol
+        && (m1 - m2).abs() <= tol
+        && (r1 - r2).abs() <= tol
+        && a1.cross(*a2).length() <= 1e-6
+}
+
+/// How far along its arc the side `side` of `base`, which is the revolved `arc`, may carry on: its
+/// share of the turn the arc leaves open ([`TUBE_SHARE`]), and never to the axis ([`TO_AXIS`]).
+/// `None` for a side round the axis.
+///
+/// # Errors
+///
+/// Those of the evaluations.
+fn arc_share(k: &Kernel, base: &Surface, arc: &Implicit, side: BoxSide) -> Result<Option<f64>> {
+    use core::f64::consts::{PI, TAU};
+    let &Implicit::Torus {
+        centre,
+        axis,
+        major,
+        minor,
+    } = arc
+    else {
+        return Ok(None);
+    };
+    let mut carrier = base;
+    while let SurfaceKind::OffsetSurface(o) = carrier.kind() {
+        carrier = o.base_surface();
+    }
+    let domain = carrier.natural_uv_domain_with_nurb(k)?;
+    // the place on the circle, from straight away from the axis, a fraction in from the side
+    let angle = |inward: f64| -> Result<f64> {
+        let t = match side {
+            BoxSide::UMin | BoxSide::VMin => inward,
+            BoxSide::UMax | BoxSide::VMax => 1.0 - inward,
+        };
+        let uv = if side.is_u() {
+            domain.evaluate(t, 0.5)
+        } else {
+            domain.evaluate(0.5, t)
+        };
+        let d = carrier.evaluate_point(k, uv)? - centre;
+        let h = d.dot(axis);
+        Ok(det::atan2(h, (d - axis * h).length() - major))
+    };
+    let turn = |from: f64, to: f64| (to - from + PI).rem_euclid(TAU) - PI;
+    let (at, middle, far) = (angle(0.0)?, angle(0.5)?, angle(1.0)?);
+    let out = turn(middle, at);
+    if out.abs() < 1e-9 {
+        return Ok(None);
+    }
+    let held = out.abs() + turn(far, middle).abs();
+    let mut share = TUBE_SHARE * (TAU - held).max(0.0);
+    if major.abs() < minor {
+        let axis_at = det::acos(-major / minor);
+        for meets in [axis_at, -axis_at] {
+            let way = (out.signum() * (meets - at)).rem_euclid(TAU);
+            // (an end on the axis already goes nowhere)
+            share = share.min(if TAU - way < 1e-6 { 0.0 } else { TO_AXIS * way });
+        }
+    }
+    Ok(Some(share * minor))
+}
+
+/// `base`, the revolved `arc`, carried on past its sides by `margin`, along the arc no farther than
+/// [`arc_share`]. `base` itself where it can't be carried on, or doesn't stay on the arc: straight
+/// on is never the arc.
+///
+/// # Errors
+///
+/// Those of [`arc_share`]; for the extension only a cancellation.
+fn arc_carried_on(k: &Kernel, base: &Surface, arc: &Implicit, margin: f64) -> Result<Surface> {
+    let mut grown = base.clone();
+    for side in BoxSide::ALL {
+        let Some(share) = arc_share(k, base, arc, side)? else {
+            grown = carried_round(k, &grown, &[side], margin)?;
+            continue;
+        };
+        // a step goes less than half a turn round (its weights), so on in steps
+        let mut left = share.min(margin);
+        for _ in 0..ROUND_TRIES {
+            if left <= ARC_TOL {
+                break;
+            }
+            let before = arc_share(k, &grown, arc, side)?.unwrap_or(0.0);
+            let next = carried_round(k, &grown, &[side], left)?;
+            let after = arc_share(k, &next, arc, side)?.unwrap_or(0.0);
+            grown = next;
+            // (at least this far: the share is a part of what is open)
+            let gone = before - after;
+            if gone <= ARC_TOL {
+                break;
+            }
+            left -= gone;
+        }
+    }
+    match arc_of(k, &grown, 0.1 * ARC_TOL)? {
+        Some(now) if same_arc(&now, arc) => Ok(grown),
+        _ => Ok(base.clone()),
+    }
+}
+
+/// Which of the walls that stay a local operation carries on round their arcs
+/// ([`carried_on_by_margin`]).
+#[derive(Debug, Clone, Default)]
+pub struct Rounds {
+    /// Every one of them.
+    all: bool,
+    /// Else those that are one of these.
+    only: Vec<Implicit>,
+}
+
+impl Rounds {
+    /// Every wall that stays carries on round its arc.
+    const ALL: Self = Self {
+        all: true,
+        only: Vec::new(),
+    };
+
+    /// Whether the wall `base` carries on round its arc.
+    ///
+    /// # Errors
+    ///
+    /// Only a cancellation.
+    fn takes(&self, k: &Kernel, base: &Surface) -> Result<bool> {
+        if self.all || self.only.is_empty() {
+            return Ok(self.all);
+        }
+        Ok(arc_of(k, base, 0.0)?.is_some_and(|arc| self.only.iter().any(|a| same_arc(a, &arc))))
+    }
+}
+
 /// The largest angle, in degrees, between a moved face and one beside it that counts as running
 /// on smoothly ([`carries_round`]): the angle Offset Face takes a blend beside it by.
 const SMOOTH_DEG: f64 = crate::offset::offset_faces::TANGENCY_TOL_DEG;
@@ -344,9 +530,10 @@ const SMOOTH_DEG: f64 = crate::offset::offset_faces::TANGENCY_TOL_DEG;
 /// Where along an edge the two faces' normals are compared ([`carries_round`]).
 const SMOOTH_AT: [f64; 3] = [0.25, 0.5, 0.75];
 
-/// Whether a local operation that moves the faces `moved` of `b` carries a torus that stays on
-/// round its tube ([`carried_on_by_margin`]): only where each moved face meets every face beside
-/// it that stays at an angle. A round that is tangent to the moved face turns back into the part
+/// Which tori and other revolved arcs that stay a local operation that moves the faces `moved` of
+/// `b` carries on round their tubes ([`carried_on_by_margin`]): all, where each moved face meets
+/// every face beside it that stays at an angle, else only those beside a moved face that meet
+/// every one at an angle (a ring's wall round a flat with a filleted boss on it, #37284). A round that is tangent to the moved face turns back into the part
 /// past their edge, so carried on it cuts the moved face's new surface a second time inside, and
 /// a wall is built there (a block's top moved in below the rounds round it, their corners quarter
 /// tori). An edge whose angle cannot be read counts as smooth.
@@ -354,7 +541,8 @@ const SMOOTH_AT: [f64; 3] = [0.25, 0.5, 0.75];
 /// # Errors
 ///
 /// Those of the topology's queries; a cancellation.
-pub(super) fn carries_round(k: &Kernel, b: &Brep, moved: &[FaceId]) -> Result<bool> {
+pub(super) fn carries_round(k: &Kernel, b: &Brep, moved: &[FaceId]) -> Result<Rounds> {
+    let (mut at_an_angle, mut smooth) = (Vec::new(), Vec::new());
     for &face in moved {
         for e in crate::topology::face::p4::edges(b, face, None, false, None)? {
             for beside in edge::faces(b, e, None)? {
@@ -362,14 +550,29 @@ pub(super) fn carries_round(k: &Kernel, b: &Brep, moved: &[FaceId]) -> Result<bo
                     continue;
                 }
                 match meet_at_an_angle(k, b, e, [face, beside]) {
-                    Ok(true) => {}
+                    Ok(true) => at_an_angle.push(beside),
                     Err(e) if e.is_cancelled() => return Err(e),
-                    Ok(false) | Err(_) => return Ok(false),
+                    Ok(false) | Err(_) => smooth.push(beside),
                 }
             }
         }
     }
-    Ok(true)
+    if smooth.is_empty() {
+        return Ok(Rounds::ALL);
+    }
+    let arcs = |faces: Vec<FaceId>| -> Result<Vec<Implicit>> {
+        let mut found: Vec<Implicit> = Vec::new();
+        for face in faces {
+            let Some(surface) = crate::topology::face::p2::surface(b, face)? else {
+                continue;
+            };
+            found.extend(arc_of(k, surface, 0.0)?);
+        }
+        Ok(found)
+    };
+    let (mut only, smooth) = (arcs(at_an_angle)?, arcs(smooth)?);
+    only.retain(|a| !smooth.iter().any(|s| same_arc(s, a)));
+    Ok(Rounds { all: false, only })
 }
 
 /// Whether the surfaces of the faces `faces` of edge `e` are more than [`SMOOTH_DEG`] apart at
@@ -4555,15 +4758,15 @@ pub fn local_extension_reach(
         &[],
         tangency_tol_radians,
         bounds,
-        true,
+        &Rounds::ALL,
     )
 }
 
 /// [`local_extension_reach`] where the move leaves out the faces `bands` (each with its two
 /// neighbours: a band the move closes, `set_eliminated_bands`): across an edge onto such a
 /// band, the surface met is the band's other neighbour's, which the face's new surface meets
-/// directly once the band is gone (solidcraft#19904). `round`: whether the operation carries
-/// tori on round their tubes ([`carries_round`]).
+/// directly once the band is gone (solidcraft#19904). `round`: the tori and other revolved arcs
+/// the operation carries on round their tubes ([`carries_round`]).
 ///
 /// # Errors
 ///
@@ -4578,7 +4781,7 @@ pub fn local_extension_reach_across(
     bands: &[(FaceId, [FaceId; 2])],
     tangency_tol_radians: f64,
     bounds: &mut EdgeBounds,
-    round: bool,
+    round: &Rounds,
 ) -> Result<Option<LocalReach>> {
     let tangent_sine = det::sin(tangency_tol_radians.abs().min(crate::math::PI / 2.0));
     let tolerance = b.tolerance();
@@ -5199,7 +5402,7 @@ fn extension_within(
     given: &[(FaceId, &Surface)],
     found: &LocalReach,
     tolerance: f64,
-    round: bool,
+    round: &Rounds,
 ) -> Result<Option<impl Fn(Vec3) -> f64>> {
     let Some(surface) = crate::topology::face::p2::surface(b, face)? else {
         return Ok(None);
@@ -9700,7 +9903,7 @@ mod tests {
             reach: 1.0,
             ..LocalReach::default()
         };
-        let within = extension_within(&k, &b, top, &[], &found, b.tolerance(), true)
+        let within = extension_within(&k, &b, top, &[], &found, b.tolerance(), &Rounds::ALL)
             .unwrap()
             .unwrap();
         let centre = Vec3::new(0.5, 1.0, 3.0);
