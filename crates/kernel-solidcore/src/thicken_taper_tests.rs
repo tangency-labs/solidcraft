@@ -168,7 +168,9 @@ fn a_taper_over_a_curved_or_bent_sheet_is_not_supported_yet() {
 
 /// Two squares side by side on XY (x 0…20 and 20…40, y 0…20), sewn into one sheet of two faces:
 /// 1 at x = 0 to 3 at x = 40, t = 1 + x/20, ∫ = 800 + 20·(1600/2)/20 = 1600. One plane cuts both,
-/// so the top is one face that is the offset of both.
+/// so the top is one face that is the offset of both. The walls along y = 0 and y = 20 are one face
+/// each over both squares' edges there, made in place of the two. Half each way is the same 1600,
+/// and the skin behind is one face that is both squares, moved.
 #[test]
 fn a_taper_over_two_faces_on_one_plane() {
     let a = square_sheet([0.0, 0.0], [20.0, 20.0], vec![]);
@@ -179,6 +181,15 @@ fn a_taper_over_two_faces_on_one_plane() {
     assert!(rel(measure(&wedge).unwrap().volume, 1600.0) < 1e-9);
     let both = [FaceOrigin::Offset { operand: 0, face: 0 }, FaceOrigin::Offset { operand: 0, face: 1 }];
     assert_eq!(faces_from(&wedge, &both), 1, "one top, both faces' offset");
+    let long_walls = |b: &Body| {
+        let on_edges = |f: &&crate::history::FaceProv| f.origins.iter().all(|o| matches!(o, FaceOrigin::Edge { operand: 0, .. }));
+        b.history().expect("a history").faces.iter().filter(on_edges).filter(|f| f.origins.len() == 2).count()
+    };
+    assert_eq!(long_walls(&wedge), 2, "each long wall in place of both squares' edges");
+    let halved = thicken_tapered(&sheet, v(0.0, 0.0, 0.0), 1.0, v(40.0, 0.0, 0.0), 3.0, true).unwrap();
+    assert!(rel(measure(&halved).unwrap().volume, 1600.0) < 1e-9);
+    let behind = [FaceOrigin::Face { operand: 0, face: 0 }, FaceOrigin::Face { operand: 0, face: 1 }];
+    assert_eq!((faces_from(&halved, &both), faces_from(&halved, &behind), long_walls(&halved)), (1, 1, 2));
 }
 
 /// The two squares of `a_taper_over_two_faces_on_one_plane` with the second turned over: each face

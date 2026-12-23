@@ -7,7 +7,9 @@
 //! `±½` half each way): each normal segment of the slab is cut exactly where the thickness asks.
 //! On a flat sheet that surface is a plane ([`ThicknessRamp::skin_plane`]), so the cut is exact.
 //! Every wall and the near skin are the constant slab's, and the cut face is recorded as the skin
-//! it replaces, so the faces carry the names a constant Thicken gives them.
+//! it replaces, so the faces carry the names a constant Thicken gives them. A wall over several of
+//! the sheet's edges on one line, which a constant Thicken leaves without an origin, is recorded
+//! as made in place of each: the cut's history could not be told through a face from nothing.
 
 use cad_geom::thickness_ramp::ThicknessRamp;
 use cad_geom::vector::parallel_sense;
@@ -56,7 +58,7 @@ pub fn thicken_tapered(body: &Body, from: Vec3, from_thickness: f64, to: Vec3, t
     let n = plane.normal();
     // Past the largest thickness by as much again, so that every cut crosses the walls between
     // the near skin and the far one, clear of both.
-    let slab = crate::thicken(body, 2.0 * largest, symmetric)?;
+    let slab = crate::surfaces::thicken_walls(body, 2.0 * largest, symmetric, true)?;
     let mut made = slab;
     let faces = body.face_count();
     let cuts: &[f64] = if symmetric { &[0.5, -0.5] } else { &[1.0] };
