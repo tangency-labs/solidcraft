@@ -15779,7 +15779,7 @@ fn an_edge_flange_picked_on_a_closed_part_of_an_end_a_cut_uncovers_is_refused() 
 fn without_open_picks(s: &Session) -> Session {
     let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
     let features = saved["features"].as_array_mut().unwrap();
-    let marked = features.iter_mut().filter(|f| f.as_object_mut().unwrap().remove("open_picks").is_some()).count();
+    let marked = features.iter_mut().filter_map(|f| f.as_object_mut().unwrap().remove("open_picks")).count();
     assert!(marked > 0, "no new pick is marked");
     Session::new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap())
 }
