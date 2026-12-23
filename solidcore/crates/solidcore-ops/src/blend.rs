@@ -85,7 +85,8 @@ use solidcore::blend::pinched_wall::{
 };
 use solidcore::blend::round_room::rounds_cross;
 use solidcore::blend::seam_pieces::{
-    chain_off_short_seam_pieces, short_seam_piece_faces, swept_walls, with_swept_walls,
+    chain_off_short_seam_pieces, seam_end_reach, short_seam_piece_faces, swept_walls,
+    with_seam_end_reach, with_swept_walls, SeamEndReach,
 };
 use solidcore::blend::touching_faces::{plan as touching_plan, round_face, TouchingRound};
 use solidcore::error::blend::BlendFailure;
@@ -3776,6 +3777,38 @@ fn or_with_swept_walls<T>(
     }
 }
 
+/// What `build` makes of a blend of `body`, and where it is refused with a seam moved off the
+/// chain only for the seam's own edge running acutely beside it ([`SeamEndReach`],
+/// solidcraft#35655), what it makes with that seam left where it is. Two rounds at a corner of a
+/// slot may cross a face's seam between them, and be built there, where the one round over the
+/// joined pieces finds no corner. A seam is only the surface's parameterisation: both are asked
+/// for the same blend of the same shape, and each result passes the same checks. Refused both
+/// times: the first refusal, or of two size refusals the one whose largest fit is larger. A
+/// refusal without such a seam is not built again.
+fn or_with_seams_left<T>(body: &Body, build: impl Fn() -> Result<T>) -> Result<T> {
+    if seam_end_reach() != SeamEndReach::Counted {
+        return build();
+    }
+    let edits = body.edits_now();
+    let refused = match with_seam_end_reach(SeamEndReach::Watched(false), &build) {
+        (Err(e), SeamEndReach::Watched(true))
+            if !matches!(
+                e,
+                Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile
+            ) =>
+        {
+            e
+        }
+        (made, _) => return made,
+    };
+    let again = || with_seam_end_reach(SeamEndReach::Left, &build).0;
+    match crate::body::expecting_unchanged(body, edits, again) {
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => Err(e),
+        Err(e) => Err(larger_fit(refused, e)),
+        made => made,
+    }
+}
+
 /// Whether an edge at an end of one of `edges` splits a wall whose two faces each have their own
 /// part of the turn ([`swept_ruling_split`]). `false` where the question cannot be asked: asked
 /// only of a blend that has been refused, it decides whether that is built once more, and the
@@ -3964,7 +3997,8 @@ fn with_seam_split<T>(state: SeamSplit, run: impl FnOnce() -> T) -> (T, SeamSpli
 /// route of [`blend_routes`] runs first as it does without the split; only where they all
 /// refuse and a session saw a round whose contact may cross a seam does the blend run again
 /// with the split as the last thing tried. Where that does not build either, the first
-/// refusal stands.
+/// refusal stands. All of it once more with a seam left where it is, where the blend is refused
+/// with that seam moved ([`or_with_seams_left`]).
 #[allow(clippy::too_many_arguments)]
 fn blend_impl_in(
     body: &Body,
@@ -3987,23 +4021,25 @@ fn blend_impl_in(
     if seam_split() != SeamSplit::Off {
         return run();
     }
-    match with_seam_split(SeamSplit::Watching(false), run) {
-        (Err(refused), SeamSplit::Watching(true))
-            if !matches!(
-                refused,
-                Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile
-            ) =>
-        {
-            match with_seam_split(SeamSplit::Armed, run).0 {
-                Ok(made) => Ok(made),
-                Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
-                    Err(e)
+    or_with_seams_left(body, || {
+        match with_seam_split(SeamSplit::Watching(false), run) {
+            (Err(refused), SeamSplit::Watching(true))
+                if !matches!(
+                    refused,
+                    Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile
+                ) =>
+            {
+                match with_seam_split(SeamSplit::Armed, run).0 {
+                    Ok(made) => Ok(made),
+                    Err(
+                        e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile),
+                    ) => Err(e),
+                    Err(_) => Err(refused),
                 }
-                Err(_) => Err(refused),
             }
+            (made, _) => made,
         }
-        (made, _) => made,
-    }
+    })
 }
 
 /// The routes of [`blend_impl_in`], without the split's last try.
@@ -9265,9 +9301,11 @@ fn chamfer_sides_impl_in(
     in_turn: InTurn,
 ) -> Result<()> {
     let once = || {
-        chamfer_sides_once(
-            body, order, edges, along, distance, second, contract, in_turn,
-        )
+        or_with_seams_left(body, || {
+            chamfer_sides_once(
+                body, order, edges, along, distance, second, contract, in_turn,
+            )
+        })
     };
     match in_turn {
         InTurn::No => held_or_one_offset(body, once),

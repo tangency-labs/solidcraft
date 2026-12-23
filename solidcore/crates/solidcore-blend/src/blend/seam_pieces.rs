@@ -814,6 +814,7 @@ fn pieces(
                     || within_corner_reach(k, b, n, at, edges, reach)?
                     || (along.is_empty()
                         && seam_inside_band(k, b, e, n, at, split.as_ref(), &seam_faces, reach)?)
+                    || within_seam_end_reach(k, b, [e, n], at, edges, reach)?
             };
             if !short {
                 continue;
@@ -1715,6 +1716,46 @@ pub fn with_swept_walls<T>(f: impl FnOnce() -> T) -> T {
     f()
 }
 
+/// What the seam's own edge running acutely beside a piece of the chain at the seam's vertex
+/// counts for ([`within_seam_end_reach`], solidcraft#35655), per thread.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SeamEndReach {
+    /// It makes the piece short: the seam is moved off the chain.
+    Counted,
+    /// As [`SeamEndReach::Counted`]; `true` once a piece was short by it alone.
+    Watched(bool),
+    /// Nothing: a seam that no other rule moves stays where it is.
+    Left,
+}
+
+std::thread_local! {
+    /// This thread's [`SeamEndReach`] ([`with_seam_end_reach`]).
+    static SEAM_END_REACH: std::cell::Cell<SeamEndReach> =
+        const { std::cell::Cell::new(SeamEndReach::Counted) };
+}
+
+/// This thread's [`SeamEndReach`].
+#[must_use]
+pub fn seam_end_reach() -> SeamEndReach {
+    SEAM_END_REACH.with(std::cell::Cell::get)
+}
+
+/// `f` with this thread's [`SeamEndReach`] `how`, put back as it was afterwards, and what `f`
+/// left it.
+pub fn with_seam_end_reach<T>(how: SeamEndReach, f: impl FnOnce() -> T) -> (T, SeamEndReach) {
+    struct Restore(SeamEndReach);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let before = self.0;
+            SEAM_END_REACH.with(|c| c.set(before));
+        }
+    }
+    let _restore = Restore(SEAM_END_REACH.with(|c| c.replace(how)));
+    let made = f();
+    let left = seam_end_reach();
+    (made, left)
+}
+
 /// [`split_of`] an edge the chain runs on across, where the two faces may also each have their own
 /// part of the turn for a surface ([`swept_ruling_split`], #32012), under [`with_swept_walls`]. Beside the chain such a pair is
 /// left: the quarter rounds over and under a wall's middle are one, and a blend that ends on them
@@ -1964,11 +2005,10 @@ fn no_longer_than(k: &Kernel, b: &Brep, e: EdgeId, limit: f64) -> Result<bool> {
 }
 
 /// Whether piece `piece` of the chain `edges`, one end at the seam's vertex `at`, is proved no
-/// longer than the blend reaches along it: `reach` (how far the blend reaches from its edge at
-/// a right wedge) times the larger factor ([`corner_reach_factor`]) of its two ends, the chain's
-/// corner at its other end and an edge running acutely beside it at the seam's vertex. A piece
-/// within that reach has the corner's blend run on past the seam, which the piece's solver does
-/// not reach (solidcraft#30374, solidcraft#35655).
+/// longer than the blend reaches along it from its other end: `reach` (how far the blend
+/// reaches from its edge at a right wedge) times the factor of the chain's corner there
+/// ([`corner_reach_factor`]). A piece within that reach has the corner's blend run on past the
+/// seam, which the piece's solver does not reach (solidcraft#30374).
 ///
 /// # Errors
 /// Those of the topology walks, the curve evaluation and the length enclosure.
@@ -1980,18 +2020,48 @@ fn within_corner_reach(
     edges: &[EdgeId],
     reach: f64,
 ) -> Result<bool> {
-    let ang_tol_deg = k.tolerances.ang_tol_deg;
     let (s, z) = edge::start_end_vertices(b, piece)?;
     let far = if s == Some(at) { z } else { s };
-    let far_factor = match far {
-        Some(far) if far != at => corner_reach_factor(k, b, piece, far, edges, ang_tol_deg)?,
+    let factor = match far {
+        Some(far) if far != at => {
+            corner_reach_factor(k, b, piece, far, edges, k.tolerances.ang_tol_deg)?
+        }
         _ => 1.0,
     };
-    // the seam's own edge running acutely beside the piece (a revolved face's generator meeting
-    // the chain where it crosses the seam) is counted as a side edge at the far end is
-    // (solidcraft#35655)
-    let at_factor = corner_reach_factor(k, b, piece, at, edges, ang_tol_deg)?;
-    no_longer_than(k, b, piece, reach * far_factor.max(at_factor))
+    no_longer_than(k, b, piece, reach * factor)
+}
+
+/// Whether one of the two `pieces` of the chain `edges` at the seam's vertex `at` is proved no
+/// longer than the blend reaches along it from there: [`within_corner_reach`] with the factor of
+/// the seam's own edge running acutely beside the piece (a revolved face's generator meeting the
+/// chain where it crosses the seam), counted as a side edge at the far end is
+/// (solidcraft#35655). Asked last, of a chain no other rule finds short there, so that
+/// [`with_seam_end_reach`] learns of the seams this rule alone moves. Under
+/// [`SeamEndReach::Left`], `false`.
+///
+/// # Errors
+/// Those of [`within_corner_reach`].
+fn within_seam_end_reach(
+    k: &Kernel,
+    b: &Brep,
+    pieces: [EdgeId; 2],
+    at: VertexId,
+    edges: &[EdgeId],
+    reach: f64,
+) -> Result<bool> {
+    if seam_end_reach() == SeamEndReach::Left {
+        return Ok(false);
+    }
+    for piece in pieces {
+        let factor = corner_reach_factor(k, b, piece, at, edges, k.tolerances.ang_tol_deg)?;
+        if no_longer_than(k, b, piece, reach * factor)? {
+            if seam_end_reach() == SeamEndReach::Watched(false) {
+                SEAM_END_REACH.with(|c| c.set(SeamEndReach::Watched(true)));
+            }
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// How far, in sizes, a blend reaches along edge `e` of the chain `edges` from its end `v`: the
