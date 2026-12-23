@@ -71,7 +71,7 @@
 //! one, into the face, and the hole gets larger ([`moved_within`]): the surface goes on under a
 //! hole, so the trim moves on it and nothing is continued.
 //!
-//! Refused rather than built: edges between two faces, edges of holes by a law or up to a target
+//! Refused rather than built: edges between two faces, edges of holes at an angle or up to a target
 //! (not supported yet), and a trimmed edge whose
 //! trim cannot grow, with solidcore's reason (an edge next to it carried along its tangent never
 //! meets the moved edge; the moved edge folds over itself, the distance past its radius of
@@ -394,7 +394,7 @@ fn picked_edges(record: &brep::Brep, size: f64, at: &[Vec3]) -> Result<Vec<(usiz
 fn outline_picks(picks: &[Pick]) -> Result<Vec<(usize, usize)>> {
     if picks.iter().any(|p| p.hole) {
         return Err(KernelError::Invalid(
-            "not supported yet: extending an edge of a hole by a law or up to a target (a distance moves it across the surface; Untrim takes holes away)".into(),
+            "not supported yet: extending an edge of a hole at an angle or up to a target (a distance moves it across the surface; Untrim takes holes away)".into(),
         ));
     }
     Ok(picks.iter().map(|p| (p.edge, p.face)).collect())
@@ -1589,7 +1589,7 @@ fn one_face(body: &Body, at: &[Vec3], distance: f64, mode: ExtendMode, measure: 
 
 /// The face of the one-face sheet `body` pulled back `distance` (positive) from the boundary
 /// edges the points `at` pick (an extension by `-distance`), its outline's or its holes' (a hole
-/// grows): [`moved_within`]. Refused: a law extension (it builds a strip off the edges, which has
+/// grows): [`moved_within`]. Refused: an Angle extension (it builds a strip off the edges, which has
 /// no inside to pull back into), and an edge between two faces ([`boundary_picks`]).
 fn pulled_back(body: &Body, record: &brep::Brep, at: &[Vec3], distance: f64, mode: ExtendMode) -> Result<Body> {
     if mode == ExtendMode::Law {
@@ -5821,7 +5821,7 @@ mod tests {
         // A solid's edges lie between two faces.
         let b = crate::box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
         assert!(extend_surface(&b, &[Vec3::new(10.0, 5.0, 10.0)], &natural(1.0)).is_err());
-        // A hole's edge: a distance moves it (radius 3 to 2: 400 less 4 pi), a law does not.
+        // A hole's edge: a distance moves it (radius 3 to 2: 400 less 4 pi), an angle does not.
         let r = Region2 {
             outer: Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(20.0, 0.0), Vec2::new(20.0, 20.0), Vec2::new(0.0, 20.0)]),
             holes: vec![Loop2::circle(Vec2::new(10.0, 10.0), 3.0).reversed()],
@@ -5831,7 +5831,7 @@ mod tests {
         let smaller = extend_surface(&holed, &rim, &with(ExtendMode::Tangent, ExtendLimit::Distance(1.0), true)).unwrap();
         assert!((area(&smaller) - (400.0 - 4.0 * std::f64::consts::PI)).abs() < 1e-6, "{}", area(&smaller));
         let e = extend_surface(&holed, &rim, &with(ExtendMode::Law, ExtendLimit::Distance(1.0), true)).unwrap_err();
-        assert!(e.to_string().contains("extending an edge of a hole by a law"), "{e}");
+        assert!(e.to_string().contains("extending an edge of a hole at an angle"), "{e}");
         // A target the extension never reaches (behind the edge).
         let behind = SplitTool::Plane(Plane::from_normal(Vec3::new(-5.0, 0.0, 0.0), Vec3::X).unwrap());
         assert!(extend_surface(&s, &at, &with(ExtendMode::Natural, ExtendLimit::UpTo(&behind), true)).is_err());
