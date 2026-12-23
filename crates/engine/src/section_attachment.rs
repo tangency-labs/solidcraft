@@ -129,7 +129,7 @@ impl Session {
         a.stale = true;
         let frame = self.section_support_frame(&a.support)?;
         let (base, _) = a.placed(&frame)?;
-        let depth = self.doc.eval(&a.offset.as_str().into(), Kind::Length).ok()?;
+        let depth = self.doc.eval(&a.offset, Kind::Length).ok()?;
         let cut = base.offset(-depth);
         if !cut.origin.is_finite() || !cut.normal().is_finite() {
             return None;
