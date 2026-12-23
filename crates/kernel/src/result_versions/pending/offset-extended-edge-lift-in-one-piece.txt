@@ -1,0 +1,1 @@
+offset: an extended edge lifted onto its offset surface is fitted in one piece again, not broken at the edge's own ends, so a chamfer or round on the rim of a thickened loft split along its sides builds again (#36577)
