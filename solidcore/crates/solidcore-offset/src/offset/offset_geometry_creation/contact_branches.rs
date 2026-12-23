@@ -27,8 +27,8 @@
 //! its span's is given the span, and the pieces are joined again by these tangents.
 
 use super::{
-    b_spline_part, contains, det, distance, ignore_soft, join_through_tangent_points, max2,
-    BSplineCurve, ClassObject, Curve, CurveKind, Extent1d, Extent2d, Kernel, NoObject, OffsetBrep,
+    b_spline_part, contains, det, distance, join_through_tangent_points, max2, BSplineCurve,
+    ClassObject, Curve, CurveKind, Extent1d, Extent2d, Kernel, NoObject, OffsetBrep,
     OffsetExecutive, OffsetGeometryCreation, Point3, Result, SolutionObject, SolverOperation,
     Surface, SurfaceIntersection, Vec3, OP_MATE, PI,
 };
@@ -385,7 +385,7 @@ fn half_to(
     let span = Curve::from(arc);
     let mut spans = vec![span.clone()];
     for (surface, domain) in supports {
-        let dropped = ignore_soft(surface.drop_curve::<NoObject>(
+        let dropped = as_found_unless_defect(surface.drop_curve::<NoObject>(
             k,
             domain,
             &span,
@@ -414,7 +414,8 @@ fn half_to(
             return Ok(None);
         };
         let mut segments = if at_start { [span, rest] } else { [rest, span] };
-        let Some(curve) = ignore_soft(BSplineCurve::create_by_joining(&mut segments, None))? else {
+        let curve = as_found_unless_defect(BSplineCurve::create_by_joining(&mut segments, None))?;
+        let Some(curve) = curve else {
             return Ok(None);
         };
         joined.push(Curve::from(curve));
