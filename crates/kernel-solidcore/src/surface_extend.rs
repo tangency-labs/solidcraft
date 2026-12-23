@@ -151,7 +151,7 @@ pub fn extend_surface(body: &Body, at: &[Vec3], opts: &ExtendOptions) -> Result<
 
 /// The refusal of a strip that stands alone where the caller takes only the body extended.
 fn stands_alone() -> KernelError {
-    KernelError::Invalid("a law strip off edges between two faces is a new body of its own: the body itself can't be extended there".into())
+    KernelError::Invalid("an Angle strip off edges between two faces is a new body of its own: the body itself can't be extended there".into())
 }
 
 /// [`extend_surface`], with what the caller may want to say about the extension: an extension by
@@ -239,7 +239,7 @@ fn extend_meeting(body: &Body, at: &[Vec3], opts: &ExtendOptions, notes: &mut Ve
         return Err(two_edges());
     }
     if opts.face.is_some() && opts.mode != ExtendMode::Law {
-        return Err(KernelError::Invalid("a reference face belongs to a law extension".into()));
+        return Err(KernelError::Invalid("a reference face belongs to an Angle extension".into()));
     }
     let record = crate::native::brep_record(body)?;
     let at = &off_seams(&record, body.size(), at)?;
@@ -2803,11 +2803,11 @@ fn law_picks(record: &brep::Brep, size: f64, at: &[Vec3]) -> Result<LawPicks> {
         return on_the_boundary(record, &edges).map(LawPicks::Boundary);
     }
     if faces_beside.contains(&0) {
-        return Err(KernelError::Invalid("a picked edge has no face beside it: a law strip leaves a face".into()));
+        return Err(KernelError::Invalid("a picked edge has no face beside it: an Angle strip leaves a face".into()));
     }
     if faces_beside.iter().any(|n| *n > 2) {
         return Err(KernelError::Invalid(
-            "a law extension takes edges with one face beside them or two, not an edge where three or more faces meet".into(),
+            "an Angle extension takes edges with one face beside them or two, not an edge where three or more faces meet".into(),
         ));
     }
     if faces_beside.contains(&1) {
@@ -2885,13 +2885,15 @@ fn law_between(body: &Body, at: &[Vec3], record: &brep::Brep, edges: &BTreeSet<u
             let first = first_length(body, record, edges.iter().copied(), toward_tool(tool), longest);
             law_up_to_tools(body, at, record, edges, opts.angle, opts.face, std::slice::from_ref(tool), first, longest)
         }
-        ExtendLimit::UpToBody(_) => {
-            Err(KernelError::Invalid("not supported yet: a law extension off edges between two faces up to a whole body (pick a face of it)".into()))
-        }
+        ExtendLimit::UpToBody(_) => Err(KernelError::Invalid(
+            "not supported yet: an Angle extension off edges between two faces up to a whole body (pick a face of it)".into(),
+        )),
         // Refused before the picks are read: a strip leaving the surface has no point of its
         // bounds to stop at, and law builds no faces at each other.
         ExtendLimit::Bounds => Err(KernelError::Invalid("only a natural extension goes back to the surface's bounds".into())),
-        ExtendLimit::EachOther => Err(KernelError::Invalid("a law extension builds a new strip off the edges, never two faces at each other".into())),
+        ExtendLimit::EachOther => {
+            Err(KernelError::Invalid("an Angle extension builds a new strip off the edges, never two faces at each other".into()))
+        }
     }
 }
 
@@ -2941,7 +2943,7 @@ fn off_the_body(body: &Body, at: &[Vec3], angle: f64, face: Option<Vec3>) -> Res
     }
     if on_the_body {
         return Err(KernelError::Invalid(
-            "the law strip would lie on a face of the body beside the picked edges: use another angle or reference face".into(),
+            "the Angle strip would lie on a face of the body beside the picked edges: use another angle or reference face".into(),
         ));
     }
     Ok(())
@@ -5374,14 +5376,14 @@ mod tests {
         let e = extend_surface_noted(&b, &at, &natural(5.0)).unwrap_err();
         assert!(e.to_string().contains("between two faces"), "{e}");
         let e = extend_surface_noted(&b, &at, &ExtendOptions { face: Some(Vec3::new(10.0, 10.0, 20.0)), ..natural(5.0) }).unwrap_err();
-        assert!(e.to_string().contains("belongs to a law"), "{e}");
+        assert!(e.to_string().contains("belongs to an Angle"), "{e}");
         let e = extend_surface(&b, &at, &law(0.0, ExtendLimit::Distance(5.0))).unwrap_err();
         assert!(e.to_string().contains("new body"), "{e}");
         // Up to each other too, whatever the edges.
         let two = [Vec3::new(10.0, 20.0, 0.0), Vec3::new(20.0, 10.0, 0.0)];
         let each = ExtendOptions { face: Some(Vec3::new(10.0, 10.0, 0.0)), ..with(ExtendMode::Natural, ExtendLimit::EachOther, true) };
         let e = extend_surface(&sheet, &two, &each).unwrap_err();
-        assert!(e.to_string().contains("belongs to a law"), "{e}");
+        assert!(e.to_string().contains("belongs to an Angle"), "{e}");
     }
 
     // ---- Two strips at a base's corner (#31078) ----------------------------------------------

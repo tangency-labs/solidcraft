@@ -658,7 +658,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 let component = doc.component_transform(doc.model_body_component(&mb));
                 if !crate::eval::placement_reads_as_identity(&crate::eval::keyed_placement(doc, &inverse, &component, &mb)) {
                     return Err(DocError::Invalid(
-                        "not supported yet: a law strip off edges between two faces of a body placed apart from this feature's component".into(),
+                        "not supported yet: an Angle strip off edges between two faces of a body placed apart from this feature's component".into(),
                     ));
                 }
                 // Never silent: which face the strip leaves, where the picks don't settle it.
