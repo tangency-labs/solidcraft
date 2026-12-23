@@ -219,6 +219,35 @@ fn a_target_that_jumps_in_curvature_supplies_only_g1() {
     assert!(match_surface(&sheet, &pick, &target, &plain_picks, Continuity::G3).is_ok());
 }
 
+/// A degree 2 sheet cut in two along its knot and sewn again is one surface, though its curvature
+/// jumps at that knot: the two parabolas meet at (11.5, 1) with r' = (5, 6) on both sides, but
+/// r'' = (0, 11) below it and (0, -10) above. Both faces must read their shared edge alike, or a
+/// G2 match to it is refused as one to a target whose surfaces part company (#36839).
+#[test]
+fn a_g2_match_to_an_edge_two_faces_share_at_a_knot_builds() {
+    let row = |points: &[(f64, f64)]| -> Vec<Vec3> {
+        [0.0, HEIGHT].iter().flat_map(|z| points.iter().map(|(x, y)| Vec3::new(*x, *y, *z)).collect::<Vec<_>>()).collect()
+    };
+    let up = vec![0.0, 0.0, 1.0, 1.0];
+    let controls = row(&[(6.5, 0.5), (9.0, -2.0), (14.0, 4.0), (16.5, 2.0)]);
+    let nurbs = solidcraft_geom::bspline::NurbsSurface::new([2, 1], [vec![0.0, 0.0, 0.0, 1.0, 2.0, 2.0, 2.0], up.clone()], &controls, &[1.0; 8]);
+    let whole = crate::surfaces::tensor_sheet(&nurbs.unwrap()).unwrap();
+    let plane = Plane { origin: Vec3::new(11.5, 0.0, 0.0), x: Vec3::Y, y: Vec3::Z };
+    let part = |x: f64, y: f64| crate::trim(&whole, &crate::SplitTool::Plane(plane), Vec3::new(x, y, 15.0)).unwrap();
+    let target = stitch(&[&part(6.5, 0.5), &part(16.5, 2.0)], 1e-6).unwrap();
+    let picks = [Vec3::new(11.5, 1.0, 15.0)];
+    let (edge, _) = bridge::chain(&target, &picks).unwrap()[0];
+    assert_eq!((target.face_count(), target.record().edges[edge].uses.len()), (2, 2), "two faces share the edge");
+    // A flat sheet that runs on from that edge along the tangent there.
+    let flat = row(&[(12.0, 1.6), (21.5, 13.0)]);
+    let nurbs = solidcraft_geom::bspline::NurbsSurface::new([1, 1], [up.clone(), up], &flat, &[1.0; 4]);
+    let sheet = crate::surfaces::tensor_sheet(&nurbs.unwrap()).unwrap();
+    let made = match_surface(&sheet, &[Vec3::new(16.5, 7.0, 15.0)], &target, &picks, Continuity::G2).unwrap();
+    let (gap, deg, order) = seam_continuity(&made, &target, &picks).unwrap();
+    assert!(gap < 1e-6 && deg < 0.01, "position {gap:e}, normal {deg}");
+    assert!(order.conditions() >= Continuity::G2.conditions(), "{order:?}");
+}
+
 // ---- Holes (#34058) -------------------------------------------------------------------------
 
 /// A rectangle in XY from `(x0, y0)` to `(x1, y1)`.

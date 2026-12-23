@@ -195,6 +195,15 @@ impl ExactSurface {
             .map(|d| d.map(record_vec3))
     }
 
+    /// The partial derivatives of a spline on the side of a knot a face keeps, where the face's
+    /// boundary runs along it in the direction `run`, for a shape read along the tangent `along`
+    /// ([`SurfaceEval::partials_kept`]); `None` elsewhere.
+    pub fn partials_kept(&self, uv: [f64; 2], run: Vec3, along: Vec3) -> Option<Partials> {
+        self.0
+            .partials_kept(uv, vec3(run), vec3(along))
+            .map(|d| record_table(&d))
+    }
+
     /// The parameters of `p`, a point within `accept` of the surface, from `near` when given.
     pub fn project(&self, p: Vec3, near: Option<[f64; 2]>, accept: f64) -> Option<[f64; 2]> {
         self.0.project(vec3(p), near, accept)
@@ -237,6 +246,14 @@ impl ExactSurface {
     pub fn pole_within(&self, uv: [f64; 2], reach: f64) -> Result<[bool; 2], EvalError> {
         self.0.pole_within(uv, reach)
     }
+}
+
+/// The first three derivatives of the parameter line along `direction` at the point of `d`
+/// ([`solidcore::eval::line_derivatives`]).
+#[must_use]
+pub fn line_derivatives(d: &Partials, direction: [f64; 2]) -> Option<[Vec3; 3]> {
+    solidcore::eval::line_derivatives(&solidcore_convert::table(d), direction)
+        .map(|d| d.map(record_vec3))
 }
 
 /// The two principal curvatures `[k1, k2]` (1/mm, `k1 >= k2`) at the point of `d`

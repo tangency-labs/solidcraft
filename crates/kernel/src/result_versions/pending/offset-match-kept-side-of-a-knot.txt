@@ -1,0 +1,1 @@
+offset: a Match Surface to a free edge that runs along a knot of its face's spline reads that face's tangent, curvature and change of curvature on the side of the knot the face kept, not from a mix of both sides; an edge two faces share is read as before (#36839)

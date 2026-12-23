@@ -50,6 +50,34 @@ pub(crate) fn tabulate(mut f: impl FnMut(usize, usize) -> Option<Vec3>) -> Optio
     Some(d)
 }
 
+/// The first three derivatives of the parameter line `uv + t * [u, v]` at the point whose partials
+/// are `d` (the chain rule along a straight line of parameters). `None` when one is not finite.
+#[must_use]
+pub fn line_derivatives(d: &Partials, [u, v]: [f64; 2]) -> Option<[Vec3; 3]> {
+    let d1 = d[1][0] * u + d[0][1] * v;
+    let d2 = d[2][0] * (u * u) + d[1][1] * (2.0 * u * v) + d[0][2] * (v * v);
+    let d3 = d[3][0] * (u * u * u)
+        + d[2][1] * (3.0 * u * u * v)
+        + d[1][2] * (3.0 * u * v * v)
+        + d[0][3] * (v * v * v);
+    [d1, d2, d3]
+        .iter()
+        .all(|v| v.is_finite())
+        .then_some([d1, d2, d3])
+}
+
+/// The parameter step `[du, dv]` that moves along the tangent `w`: `S_u du + S_v dv = w`. `None`
+/// where the partials `su` and `sv` span no plane.
+fn parameter_step(su: Vec3, sv: Vec3, w: Vec3) -> Option<[f64; 2]> {
+    let (a, b, c) = (su.dot(su), su.dot(sv), sv.dot(sv));
+    let det = a * c - b * b;
+    let scale = a.max(c);
+    (det > 1e-12 * scale * scale).then(|| {
+        let (p, q) = (w.dot(su), w.dot(sv));
+        [(c * p - b * q) / det, (a * q - b * p) / det]
+    })
+}
+
 /// The `k`-th derivatives of cos and sin at `t`: `cos(t + kπ/2)` and `sin(t + kπ/2)`.
 pub(crate) fn trig_derivative(t: f64, k: usize) -> (f64, f64) {
     let (sin, cos) = det::sin_cos(t);
@@ -347,6 +375,43 @@ impl Nurbs {
         let [k0, k1] = &self.knots;
         let ([p0, p1], [n0, n1]) = (self.degree, self.count);
         Some([onto_knots(k0, p0, n0, u)?, onto_knots(k1, p1, n1, v)?])
+    }
+
+    /// The partials at (u, v), each parameter at a knot read on its side's span.
+    fn partials(&self, [u, v]: [f64; 2], [side_u, side_v]: [Side; 2]) -> Option<Partials> {
+        let (surface, _) = self.nl.as_ref()?;
+        let d = surface
+            .derivs(
+                u,
+                v,
+                side_u,
+                side_v,
+                true,
+                MAX_PARTIAL_ORDER,
+                MAX_PARTIAL_ORDER,
+            )
+            .ok()?;
+        tabulate(|i, j| d.get(i)?.get(j).copied())
+    }
+
+    /// The knot of direction `d` that `t` (on its range) is at, to rounding
+    /// ([`BOUNDARY_ROUNDING`]): an interior knot, or where the spline closes along `d` the end of
+    /// the range that a step `into` runs into the range from. `None` at no knot and at an open end.
+    fn knot_at(&self, d: usize, t: f64, into: f64) -> Option<f64> {
+        let knots = self.knots.get(d)?;
+        let lo = *knots.get(*self.degree.get(d)?)?;
+        let hi = *knots.get(*self.count.get(d)?)?;
+        let slack = BOUNDARY_ROUNDING * (hi - lo).abs().max(lo.abs()).max(hi.abs()).max(1.0);
+        let at = |k: f64| (t - k).abs() <= slack;
+        if at(lo) || at(hi) {
+            let closed = *self.closed.get(d)?;
+            return closed.then_some(if into < 0.0 { hi } else { lo });
+        }
+        knots
+            .iter()
+            .copied()
+            .filter(|k| at(*k))
+            .min_by(|a, b| (t - a).abs().total_cmp(&(t - b).abs()))
     }
 
     /// NLib's surface on the net as it is (a non-rational net carries no weights), `None` when
@@ -694,18 +759,47 @@ impl EvalSurface {
                 return None;
             }
         }
-        let d = self.partials(uv[0], uv[1])?;
-        let [u, v] = direction;
-        let d1 = d[1][0] * u + d[0][1] * v;
-        let d2 = d[2][0] * (u * u) + d[1][1] * (2.0 * u * v) + d[0][2] * (v * v);
-        let d3 = d[3][0] * (u * u * u)
-            + d[2][1] * (3.0 * u * u * v)
-            + d[1][2] * (3.0 * u * v * v)
-            + d[0][3] * (v * v * v);
-        [d1, d2, d3]
-            .iter()
-            .all(|v| v.is_finite())
-            .then_some([d1, d2, d3])
+        line_derivatives(&self.partials(uv[0], uv[1])?, direction)
+    }
+
+    /// The [`Self::partials`] on the side of a knot a face keeps, for a face whose boundary runs
+    /// along the knot at `uv` in the direction `run`, the face on its left seen from the natural
+    /// normal `S_u × S_v`. The spans either side can bend differently, and the one past the
+    /// boundary is no part of the face. A knot that crosses the boundary has the face on both
+    /// sides: it is read on the side where the line along `along` (the tangent the caller reads
+    /// the shape along) is in the face. The ends of a direction the spline closes along are a knot
+    /// too. `None` where no knot runs along the boundary (to rounding, [`BOUNDARY_ROUNDING`]),
+    /// where `along` runs along the boundary, where the kept span has no tangent plane, and on any
+    /// other surface.
+    #[must_use]
+    pub fn partials_kept(&self, uv: [f64; 2], run: Vec3, along: Vec3) -> Option<Partials> {
+        /// The sine of the angle within which two tangents run along each other.
+        const PARALLEL: f64 = 1e-4;
+        let EvalSurface::Nurbs(n) = self else {
+            return None;
+        };
+        let (_, su, sv) = self.derivs(uv[0], uv[1])?;
+        let (run, along) = (run.normalized()?, along.normalized()?);
+        let inwards = su.cross(sv).normalized()?.cross(run).dot(along);
+        if inwards.abs() <= PARALLEL {
+            return None;
+        }
+        // The parameter step along the caller's line, turned to run into the face.
+        let into = parameter_step(su, sv, along)?.map(|x| x * inwards.signum());
+        let [u, v] = n.onto_knots(self.wrap(uv))?;
+        let at = [n.knot_at(0, u, into[0]), n.knot_at(1, v, into[1])];
+        // The boundary runs along a knot of u where it does not move in u, and the same for v.
+        let [ru, rv] = parameter_step(su, sv, run)?;
+        let kept = |knot: Option<f64>, moved: f64| knot.is_some() && moved.abs() <= PARALLEL;
+        if !(kept(at[0], ru * su.len()) || kept(at[1], rv * sv.len())) {
+            return None;
+        }
+        let side = |x: f64| if x < 0.0 { Side::Right } else { Side::Left };
+        n.partials(
+            [at[0].unwrap_or(u), at[1].unwrap_or(v)],
+            [side(into[0]), side(into[1])],
+        )
+        .filter(|d| parameter_step(d[1][0], d[0][1], along).is_some())
     }
 
     /// The partial derivatives at (u, v) up to the fourth order ([`Partials`]), exactly: a closed
@@ -726,21 +820,7 @@ impl EvalSurface {
                 })
             }),
             EvalSurface::Nurbs(n) => {
-                let [u, v] = n.onto_knots(self.wrap([u, v]))?;
-                let d =
-                    n.nl.as_ref()?
-                        .0
-                        .derivs(
-                            u,
-                            v,
-                            Side::Left,
-                            Side::Left,
-                            true,
-                            MAX_PARTIAL_ORDER,
-                            MAX_PARTIAL_ORDER,
-                        )
-                        .ok()?;
-                tabulate(|i, j| d.get(i)?.get(j).copied())
+                n.partials(n.onto_knots(self.wrap([u, v]))?, [Side::Left, Side::Left])
             }
             EvalSurface::Revolved {
                 profile,
