@@ -358,10 +358,48 @@ fn off_surfaces(
     Ok(worst)
 }
 
+/// A stretch of the crossing drawn without a break.
+#[derive(Debug)]
+struct Run {
+    stations: Vec<SeamCrossing>,
+    length: f64,
+    /// The most [`off_surfaces`] found between them.
+    deviation: f64,
+}
+
+impl Run {
+    fn from(first: SeamCrossing) -> Self {
+        Self {
+            stations: vec![first],
+            length: 0.0,
+            deviation: 0.0,
+        }
+    }
+
+    fn reach(&mut self, next: SeamCrossing, off: f64) {
+        self.length += self
+            .stations
+            .last()
+            .map_or(0.0, |s| distance(s.point, next.point));
+        self.deviation = self.deviation.max(off);
+        self.stations.push(next);
+    }
+}
+
+/// The longer of two stretches.
+fn longer(a: Option<Run>, b: Run) -> Run {
+    match a {
+        Some(a) if a.length >= b.length => a,
+        _ => b,
+    }
+}
+
 /// The crossing of `surfaces` beside the edge of `uses`, whole and run on `beyond` past both ends
 /// of the edge (or to a domain's side), as an intersection of one curve. Its three curves are
 /// within `tol` of each other at the points of [`off_surfaces`], the most found given as the
-/// curve's deviation: measured, not proved. `None` where it cannot be solved along the edge.
+/// curve's deviation: measured, not proved. Where it cannot be drawn across a node, the longest
+/// stretch is given: a node past the edge's trimmed end is not reached, and a stretch that ends
+/// short of one is refused by the trim. `None` where it cannot be solved along the edge.
 ///
 /// # Errors
 ///
@@ -442,19 +480,20 @@ pub(super) fn seam_intersection<O: ClassObject + Copy>(
     let Some(mut from) = ahead.pop() else {
         return Ok(None);
     };
-    let mut stations = vec![from.1];
-    let mut deviation = 0.0_f64;
+    let mut run = Run::from(from.1);
+    let mut longest: Option<Run> = None;
+    let mut made = 1_usize;
     while let Some(&to) = ahead.last() {
         k.check_cancelled(OP_MATE)?;
         let off = off_surfaces(k, surfaces, &from.1, &to.1)?;
         if off <= tol {
-            deviation = deviation.max(off);
-            stations.push(to.1);
+            run.reach(to.1, off);
             from = to;
             ahead.pop();
             continue;
         }
-        if stations.len() + ahead.len() > STATIONS {
+        made += 1;
+        if made > STATIONS {
             return Ok(None);
         }
         let mut between = None;
@@ -490,9 +529,20 @@ pub(super) fn seam_intersection<O: ClassObject + Copy>(
         }
         match between {
             Some(s) => ahead.push(s),
-            None => return Ok(None),
+            // a node the curves do not cross within the tolerance: the crossing ends there
+            None => {
+                let ended = core::mem::replace(&mut run, Run::from(to.1));
+                longest = Some(longer(longest, ended));
+                from = to;
+                ahead.pop();
+            }
         }
     }
+    let Run {
+        stations,
+        deviation,
+        ..
+    } = longer(longest, run);
     if stations.len() < 2 {
         return Ok(None);
     }
