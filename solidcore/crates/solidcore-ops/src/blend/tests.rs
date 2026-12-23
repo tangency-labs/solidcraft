@@ -294,3 +294,196 @@ fn a_roll_over_result_is_held_to_the_check_where_its_input_is_not_proved_outward
     let made = boxed(&mut k);
     assert!(finish(&mut k, made, proved).unwrap().is_ok());
 }
+
+/// A blend's input whose level-2 check its caller passed (`BlendOptions::input_checked`) is
+/// taken as checked once, for that body as it came in: the expectation is the one its own
+/// check gives (held to validity). The pass serves one check; a body written to since, and
+/// any other body (a nested blend's), runs its own level-2 check.
+#[test]
+fn an_input_checked_by_the_caller_is_taken_once_and_only_as_it_came_in() {
+    use crate::body::INPUT_CHECKS;
+    use solidcore::primitive::api_primitives::create_box;
+    use solidcore::topology::brep::SolidTest;
+    let boxed = |k: &mut Kernel| create_box(k, Vec3::ZERO, 10.0, 10.0, 10.0).unwrap();
+    let moved = |k: &mut Kernel| {
+        let mut b = boxed(k);
+        let v = b.vertex_list()[0];
+        b.vertex_mut(v).unwrap().point += Vec3::new(0.1, 0.1, 0.1);
+        b
+    };
+    let checks = || INPUT_CHECKS.with(std::cell::Cell::get);
+    let mut k = Kernel::default();
+    let mut input = boxed(&mut k);
+    let own = blend_expect(&mut k, &mut input, Contract::Closed).unwrap();
+
+    // taken as checked: no check, the same expectation, and a result failing the check refused
+    let mut input = boxed(&mut k);
+    let entry = EntryChecked::of(Some(input.write_stamps()));
+    let before = checks();
+    let expect = blend_expect(&mut k, &mut input, Contract::Closed).unwrap();
+    assert_eq!(checks(), before, "the caller's pass stands for the check");
+    assert_eq!(expect, own);
+    let mut made = moved(&mut k);
+    assert_eq!(
+        done(&mut k, &mut made, expect, Contract::Closed).unwrap(),
+        Err(Error::NotSolidBecause(SolidTest::PointersInvalid))
+    );
+    // once: the same body again is checked
+    blend_expect(&mut k, &mut input, Contract::Closed).unwrap();
+    assert_eq!(checks(), before + 1, "the pass serves one check");
+    drop(entry);
+
+    // a body written to since (a nested blend's, on a body a first pass changed) is checked
+    let mut input = boxed(&mut k);
+    let entry = EntryChecked::of(Some(input.write_stamps()));
+    let v = input.vertex_list()[0];
+    input.vertex_mut(v).unwrap().point += Vec3::new(0.1, 0.1, 0.1);
+    let before = checks();
+    let expect = blend_expect(&mut k, &mut input, Contract::Closed).unwrap();
+    assert_eq!(checks(), before + 1, "a changed body runs its own check");
+    drop(entry);
+    let mut same = moved(&mut k);
+    let unchecked = blend_expect(&mut k, &mut same, Contract::Closed).unwrap();
+    assert_eq!(expect, unchecked);
+
+    // another body, the same shape, is checked
+    let first = boxed(&mut k);
+    let _entry = EntryChecked::of(Some(first.write_stamps()));
+    let mut other = boxed(&mut k);
+    let before = checks();
+    blend_expect(&mut k, &mut other, Contract::Closed).unwrap();
+    assert_eq!(checks(), before + 1, "another body runs its own check");
+}
+
+/// A blend told its input passed its caller's check (`BlendOptions::input_checked`) builds
+/// the same result without checking that input again; told nothing, it checks it.
+#[test]
+fn a_blend_of_an_input_its_caller_checked_builds_the_same_without_checking_it() {
+    use crate::body::INPUT_CHECKS;
+    let checks = || INPUT_CHECKS.with(std::cell::Cell::get);
+    let round = |input_checked: bool| {
+        let b = crate::make_box([0.0; 3], [10.0, 20.0, 30.0]).unwrap();
+        let options = BlendOptions {
+            input_checked,
+            ..BlendOptions::default()
+        };
+        let before = checks();
+        blend_with_turns(
+            &b,
+            Blend::Round,
+            &[0],
+            &[2.0],
+            &[],
+            &[],
+            Corners::Filled,
+            options,
+        )
+        .unwrap();
+        (checks() - before, b.to_record().unwrap().0)
+    };
+    let (checked_here, made) = round(false);
+    let (checked_again, taken) = round(true);
+    assert_eq!(checked_here, 1, "told nothing, the blend checks its input");
+    assert_eq!(
+        checked_again, 0,
+        "told its input passed, the blend does not check it again"
+    );
+    assert_eq!(taken, made, "the same result");
+}
+
+/// A 0.5 mm riser below a tread from x = 11.03 to 12: the ordinary workflow refuses unit rounds.
+/// The coupled pair's tread contact, 13-sqrt(7)/2 = 11.677, lies on that tread.
+#[test]
+fn a_paired_riser_is_built_only_where_it_is_asked_for() {
+    use solidcore::eval::Frame;
+    use solidcore::math::Point2;
+    use solidcore::prism::extrude::extrude_region;
+    use solidcore::prism::profile::{Loop2, Region2, Seg2};
+    let mut k = Kernel::default();
+    let vertices: Vec<_> = [
+        (11.03, 0.0),
+        (20.0, 0.0),
+        (20.0, 3.0),
+        (12.0, 3.0),
+        (12.0, 3.5),
+        (11.03, 3.5),
+    ]
+    .into_iter()
+    .map(|(x, y)| Point2::new(x, y))
+    .collect();
+    let region = Region2 {
+        outer: Loop2 {
+            segs: vertices
+                .iter()
+                .zip(vertices.iter().cycle().skip(1))
+                .map(|(&a, &b)| Seg2::Line { a, b })
+                .collect(),
+        },
+        holes: Vec::new(),
+    };
+    let frame = Frame {
+        origin: [0.0; 3],
+        x_axis: [1.0, 0.0, 0.0],
+        y_axis: [0.0, 1.0, 0.0],
+    };
+    let brep = extrude_region(&mut k, &frame, &region, 0.0, 10.0).unwrap();
+    let picks: Vec<_> = brep
+        .edge_list()
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &edge)| {
+            let (Some(a), Some(b)) = edge::start_end_vertices(&brep, edge).unwrap() else {
+                return None;
+            };
+            let a = brep.vertex(a).unwrap().point;
+            let b = brep.vertex(b).unwrap().point;
+            ((a.x - 12.0).abs() < 1e-10
+                && (a.z - b.z).abs() > 9.0
+                && ((a.y - 3.0).abs() < 1e-10 || (a.y - 3.5).abs() < 1e-10))
+                .then_some(i)
+        })
+        .collect();
+    assert_eq!(picks.len(), 2);
+    let body = Body::new(brep);
+    let options = BlendOptions::default();
+    let invalid = blend_with(
+        &body,
+        Blend::Round,
+        &picks,
+        &[1.0],
+        &[],
+        Corners::Filled,
+        BlendOptions {
+            chamfer_corner: ChamferCorner::Facet,
+            ..options
+        },
+    );
+    assert!(matches!(invalid, Err(Error::Argument)), "{invalid:?}");
+    // The ordinary blend refuses by itself: the pair is never its answer.
+    let ordinary = blend_with(
+        &body,
+        Blend::Round,
+        &picks,
+        &[1.0],
+        &[],
+        Corners::Filled,
+        options,
+    );
+    assert!(
+        ordinary.is_err(),
+        "ordinary workflow unexpectedly built: {ordinary:?}"
+    );
+    let coupled = blend_with(
+        &body,
+        Blend::Round,
+        &picks,
+        &[1.0],
+        &[],
+        Corners::Filled,
+        BlendOptions {
+            paired_riser: true,
+            ..options
+        },
+    );
+    assert!(coupled.is_ok(), "{coupled:?}");
+}

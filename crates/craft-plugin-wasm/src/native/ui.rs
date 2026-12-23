@@ -23,7 +23,11 @@ pub(super) fn validate_manifest(manifest: &Manifest, runtime: &craft_plugin::Run
 pub(super) fn check_imports(engine: &Engine, component: &Component, runtime: &craft_plugin::RuntimeManifest) -> Result<()> {
     if !enabled(runtime) {
         let package = craft_plugin::API.split_once('@').map(|(package, _)| package).unwrap_or(craft_plugin::API);
-        if component.component_type().imports(engine).any(|(name, _)| name.starts_with(&format!("{package}/ui@"))) {
+        if component
+            .component_type()
+            .imports(engine)
+            .any(|(name, _)| name.starts_with(&format!("{package}/ui@")) || name.starts_with(&format!("{package}/ui-v2@")))
+        {
             return Err(HostError::PermissionDenied { permission: "ui capability and panel declarations are not granted".into() });
         }
     }
@@ -87,7 +91,7 @@ fn zone(value: wit::DockZone) -> model::DockZone {
     enum_from!(value, DockZone, DockZone, Left, Right, Bottom)
 }
 fn button(value: wit::ButtonSpec) -> model::ButtonSpec {
-    model::ButtonSpec { label: value.label, icon: value.icon, entry: value.entry }
+    model::ButtonSpec { label: value.label, icon: value.icon, entry: value.entry, enabled: None }
 }
 fn widget(value: wit::Widget) -> model::Widget {
     match value {
@@ -349,6 +353,7 @@ pub(crate) fn describe<H: PluginHost + 'static>(
         clock: false,
         forms: false,
         execution_limits: Limits::default(),
+        fuel_remaining: 0,
         limits: store_limits(limits, 10_000),
         failed: None,
         calls: 0,

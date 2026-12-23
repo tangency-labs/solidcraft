@@ -519,14 +519,14 @@ pub fn wire_edges(kernel: &mut Kernel, brep: &Brep, id: ShellId) -> Result<Vec<E
     }
     // GetBrep is required even when the edge list happens to be empty.
     let owner = shell_brep(brep, id)?.ok_or(invalid_members())?;
-    // SmBrep::GetEdges (unit topology.brep_p1, which replaced the co-port)
-    for edge in crate::topology::brep::p1::edges(owner, None)? {
-        if crate::topology::edge::is_wire(owner, edge)? {
-            let primary = crate::topology::edgeuse::p1::primary_edgeuse(owner, edge)?
-                .ok_or(invalid_members())?;
-            if owner.edgeuse(primary)?.owner == crate::topology::EdgeuseOwner::Shell(Some(id)) {
-                output.push(edge);
-            }
+    // Iterate the B-rep's edge list directly without cloning all edge ids; an edge is a
+    // wire edge of `id` iff its primary edge use is owned by `EdgeuseOwner::Shell(Some(id))`.
+    for &edge in owner.edge_list() {
+        let Some(&primary) = owner.edge(edge)?.edgeuses.first() else {
+            continue;
+        };
+        if owner.edgeuse(primary)?.owner == crate::topology::EdgeuseOwner::Shell(Some(id)) {
+            output.push(edge);
         }
     }
     Ok(output)
@@ -2103,7 +2103,8 @@ pub fn is_inner_shell_of_tri(
 /// sample points, the ray solve, the classification insert and the crossing face's
 /// evaluations. Here (fork 4038552, WR-497) it returns [`SM_UNSURE`] when the closure,
 /// the box, the sample points or a crossing face's point or normal cannot be computed,
-/// and goes on to the next ray when the ray cannot be solved or classified.
+/// and goes on to the next ray when the ray cannot be solved or classified. A face
+/// with no usable sampling iso line contributes no rays. The other faces may still decide.
 ///
 /// # Errors
 ///
@@ -2202,6 +2203,7 @@ pub fn is_inner_shell_of(
     let mut smp_pv: Vec<Vec3> = Vec::new();
     let mut ii = 0;
     while ii < cnt && !found_solution {
+        k.check_cancelled(OP_ISO)?;
         // sPV[0,2,4,...] = point to start ray for each SmpPoint,
         // sPV[1,3,5,...] = direction to run ray for each SmpPoint
         if is_fu_shell {
@@ -2216,6 +2218,16 @@ pub fn is_inner_shell_of(
             // SmFaceuse::GetPointsInFace (which resets its outputs first; a failure
             // here leaves them empty)
             let r = crate::topology::face::p2::points_in_face_drawing(k, b, f, smp_cnt, &mut rng);
+            if matches!(
+                &r,
+                Err(error) if error.failure().is_some_and(|failure| matches!(
+                    failure.reason,
+                    crate::error::Reason::Topology(TopologyFailure::NoIsoLineCrossesFace)
+                ))
+            ) {
+                ii += 1;
+                continue;
+            }
             match checked(r)? {
                 Checked::Value(points) => {
                     let mut pv = points.pv;

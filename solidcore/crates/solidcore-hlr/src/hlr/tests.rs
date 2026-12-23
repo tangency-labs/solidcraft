@@ -5764,7 +5764,7 @@ fn chords_only_near_each_other_still_meet_their_crossings() {
         track(&view, &line, [0., 1.], 0.),
     ];
     assert!(sag > 4.9 && ((a + out).dist(a) - 1.).abs() < 1e-12);
-    assert_eq!(crossings(&mut tracks, &ctx).unwrap().0, 2);
+    assert_eq!(crossings(&mut tracks, &ctx, &[]).unwrap().0, 2);
     assert!(
         tracks.iter().all(|t| t.splits.len() == 2),
         "{:?}",
@@ -7011,7 +7011,7 @@ fn long_items_poll_cancellation_inside_them() {
     .unwrap();
     let ctx = context(&[], &[], &view, &o, &never).unwrap();
     assert_eq!(
-        body_silhouettes(&two, view.d, &o, &ctx, false)
+        body_silhouettes(&two, view.d, None, &o, &ctx, false)
             .unwrap()
             .len(),
         2
@@ -7020,7 +7020,7 @@ fn long_items_poll_cancellation_inside_them() {
     let second = || polls.fetch_add(1, Ordering::Relaxed) >= 1;
     let ctx = context(&[], &[], &view, &o, &second).unwrap();
     assert!(matches!(
-        body_silhouettes(&two, view.d, &o, &ctx, false),
+        body_silhouettes(&two, view.d, None, &o, &ctx, false),
         Err(HlrError::Cancelled)
     ));
     // One surface in two faces: it asks again before each face its curves are trimmed to, and
@@ -7033,7 +7033,7 @@ fn long_items_poll_cancellation_inside_them() {
     };
     let ctx = context(&[], &[], &view, &o, &counting).unwrap();
     assert_eq!(
-        body_silhouettes(&halves, view.d, &o, &ctx, false)
+        body_silhouettes(&halves, view.d, None, &o, &ctx, false)
             .unwrap()
             .len(),
         1
@@ -7043,7 +7043,7 @@ fn long_items_poll_cancellation_inside_them() {
     let once = || polls.fetch_add(1, Ordering::Relaxed) == 1;
     let ctx = context(&[], &[], &view, &o, &once).unwrap();
     assert!(matches!(
-        body_silhouettes(&halves, view.d, &o, &ctx, false),
+        body_silhouettes(&halves, view.d, None, &o, &ctx, false),
         Err(HlrError::Cancelled)
     ));
     // Many faces: forming the sets asks too, before any surface is traced.
@@ -7057,7 +7057,7 @@ fn long_items_poll_cancellation_inside_them() {
     let boxes = prepare(&Brep { shells }, &o).unwrap();
     let ctx = context(&[], &[], &view, &o, &|| true).unwrap();
     assert!(matches!(
-        body_silhouettes(&boxes, view.d, &o, &ctx, false),
+        body_silhouettes(&boxes, view.d, None, &o, &ctx, false),
         Err(HlrError::Cancelled)
     ));
     // One chord across the boxes of many left-out faces: it asks every 1024 boxes.
@@ -7257,7 +7257,7 @@ fn a_ball_corner_is_its_labels_sphere_and_needs_its_form() {
 #[test]
 fn placement_grid_matches_linear_scan_on_many_body_scene() {
     // 81 small boxes on a 9x9 grid at two depths plus 1 large plate behind them (spanning all
-    // 10x10 = 100 grid cells > 64, exercising both `buckets` and `large` in `PlacementIndex`).
+    // 10x10 = 100 grid cells > 64, exercising both `buckets` and `large` in `ScreenGrid`).
     // Both solids are symmetric about the origin so `def.offset == Vec3::ZERO`.
     let unit = prepare(&cuboid([-3., -3., -2.], [3., 3., 2.]), &Options::default()).unwrap();
     let plate = prepare(
@@ -7289,7 +7289,7 @@ fn placement_grid_matches_linear_scan_on_many_body_scene() {
         for i in 0..12 {
             for j in 0..10 {
                 let p = Vec3::new(-95. + i as f64 * 17.5, -95. + j as f64 * 21.0, z);
-                let (mut t1, mut t2) = (0, 0);
+                let (mut t1, mut t2) = (RayTests::default(), RayTests::default());
                 let a =
                     classify_point_counted(&ctx_indexed, 81, &[], ctx_indexed.eps_own, p, &mut t1);
                 let b =
@@ -7580,7 +7580,7 @@ fn the_pair_budget_counts_the_places_listed() {
         })
         .collect();
     assert!(matches!(
-        crossings(&mut tracks, &ctx),
+        crossings(&mut tracks, &ctx, &[]),
         Err(HlrError::Budget("crossing pair"))
     ));
 }
@@ -8832,4 +8832,427 @@ fn a_crease_along_a_faces_own_seam_is_drawn() {
         });
         assert_eq!(seen, drawn, "starting at the corner: {start_at_corner}");
     }
+}
+
+/// A scene where bodies hide, cross and lie on each other's lines: two boxes sharing a face (their
+/// edges there coincide, so one covers the other's), a torus over a bar, a cylinder standing in
+/// front of the boxes, a sphere behind them, and a box far off to one side.
+fn overlapping_scene() -> (Vec<Prepared>, Vec<Placement>) {
+    let o = Options::default();
+    let defs = vec![
+        prepare(&cuboid([0.; 3], [10.; 3]), &o).unwrap(),
+        prepare(&cuboid([10., 0., 0.], [20., 10., 10.]), &o).unwrap(),
+        prepare(&torus(8., 2.), &o).unwrap(),
+        prepare(&cuboid([-20., -1., -12.], [30., 1., -10.]), &o).unwrap(),
+        prepare(&cylinder(3., 14.), &o).unwrap(),
+        prepare(&sphere(6.), &o).unwrap(),
+        prepare(&cuboid([200.; 3], [210.; 3]), &o).unwrap(),
+    ];
+    let scene = vec![
+        identity(0, [0.; 3]),
+        identity(1, [0.; 3]),
+        identity(2, [5., 5., 0.]),
+        identity(3, [0.; 3]),
+        identity(4, [10., -6., -2.]),
+        identity(5, [10., 16., 5.]),
+        identity(6, [0.; 3]),
+    ];
+    (defs, scene)
+}
+
+#[test]
+fn lines_drawn_for_some_bodies_are_those_of_the_whole_drawing() {
+    let (defs, scene) = overlapping_scene();
+    for d in [
+        Vec3::new(0., 1., 0.),
+        Vec3::new(0., 0., -1.),
+        Vec3::new(-1., 1.5, -0.7),
+        Vec3::new(1., 0., 0.),
+    ] {
+        let view = View::new(d, Vec3::new(0., 0., 1.))
+            .or_else(|_| View::new(d, Vec3::new(0., 1., 0.)))
+            .unwrap();
+        let opts = Options::default();
+        let whole = hidden_lines(&defs, &scene, &view, &opts, &never).unwrap();
+        assert!(
+            whole.stats.covered_pieces > 0,
+            "{d:?}: no line covers another"
+        );
+        // Every choice of the bodies whose lines are drawn.
+        for mask in 0u32..(1 << scene.len()) {
+            let lines_of: Vec<bool> = (0..scene.len()).map(|i| mask & (1 << i) != 0).collect();
+            let some = hidden_lines_of_on(&defs, &scene, &lines_of, &view, &opts, &never, &Threads)
+                .unwrap();
+            // The wanted lines, in order, are the whole drawing's; the others have no pieces,
+            // or are left out.
+            let drawn = |d: &Drawing| -> Vec<String> {
+                d.lines
+                    .iter()
+                    .filter(|l| lines_of[l.placement])
+                    .map(|l| format!("{l:?}"))
+                    .collect()
+            };
+            assert_eq!(drawn(&some), drawn(&whole), "{d:?}, mask {mask:b}");
+            for l in some.lines.iter().filter(|l| !lines_of[l.placement]) {
+                assert!(l.pieces.is_empty(), "{d:?}, mask {mask:b}: {l:?}");
+            }
+            // With no line wanted, nothing is crossed or classified. (Otherwise the tests
+            // counted need not fall: the grid is sized from the chords there are.)
+            if mask == 0 {
+                assert_eq!(
+                    (some.stats.crossing_tests, some.stats.pieces),
+                    (0, 0),
+                    "{d:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn lines_wanted_must_name_each_placement_or_none() {
+    let (defs, scene) = overlapping_scene();
+    let view = View::new(Vec3::new(0., 1., 0.), Vec3::new(0., 0., 1.)).unwrap();
+    let opts = Options::default();
+    let whole = hidden_lines(&defs, &scene, &view, &opts, &never).unwrap();
+    let all = hidden_lines_of_on(&defs, &scene, &[], &view, &opts, &never, &Threads).unwrap();
+    assert_eq!(format!("{:?}", all.lines), format!("{:?}", whole.lines));
+    assert!(matches!(
+        hidden_lines_of_on(&defs, &scene, &[true], &view, &opts, &never, &Threads),
+        Err(HlrError::Invalid(_))
+    ));
+}
+
+/// Two groups of 250 long thin boxes turned 45 degrees, seen along their stacking axis, the
+/// unwanted group a millimetre aside: every unwanted chord's screen box covers most of the
+/// wanted chords' grid, yet none is near one. Choosing the needed tracks is bounded, so the scene
+/// is refused by the crossing budget at once, as main refuses the whole drawing; unbounded, the
+/// choice tested about 3e9 pairs first (24 s in a debug build).
+#[test]
+fn choosing_the_needed_curves_of_crossed_thin_boxes_is_bounded() {
+    let o = Options::default();
+    let defs = vec![prepare(&cuboid([0.; 3], [100., 0.01, 0.01]), &o).unwrap()];
+    let angle = std::f64::consts::FRAC_PI_4;
+    let mut scene = Vec::new();
+    let mut lines_of = Vec::new();
+    for (group, shift) in [(true, 0.), (false, 1.)] {
+        for i in 0..250 {
+            scene.push(turned_about_z(0, angle, [0., shift, 0.02 * i as f64]));
+            lines_of.push(group);
+        }
+    }
+    let view = View::new(Vec3::new(0., 0., -1.), Vec3::new(0., 1., 0.)).unwrap();
+    let whole = hidden_lines(&defs, &scene, &view, &o, &never);
+    assert!(
+        matches!(whole, Err(HlrError::Budget("crossing pair"))),
+        "{:?}",
+        whole.err()
+    );
+    let start = std::time::Instant::now();
+    // A safety stop for a regression; the call answers long before it.
+    let cancel = || start.elapsed() > std::time::Duration::from_secs(60);
+    let got = hidden_lines_of_on(&defs, &scene, &lines_of, &view, &o, &cancel, &Threads);
+    let took = start.elapsed();
+    assert!(
+        matches!(got, Err(HlrError::Budget("crossing pair"))),
+        "{:?}",
+        got.err()
+    );
+    assert!(
+        took < std::time::Duration::from_secs(5),
+        "took {took:?} to refuse"
+    );
+}
+
+/// Past its work budget, choosing the needed curves gives up and needs them all: the drawing then
+/// classifies every unwanted curve too, and its wanted lines are still the whole drawing's.
+#[test]
+fn needed_curves_past_their_budget_still_draw_the_same_lines() {
+    let (defs, scene) = overlapping_scene();
+    let opts = Options::default();
+    let mut gave_up = 0;
+    for d in [Vec3::new(0., 1., 0.), Vec3::new(-1., 1.5, -0.7)] {
+        let view = View::new(d, Vec3::new(0., 0., 1.)).unwrap();
+        let whole = hidden_lines(&defs, &scene, &view, &opts, &never).unwrap();
+        for mask in 0u32..(1 << scene.len()) {
+            let lines_of: Vec<bool> = (0..scene.len()).map(|i| mask & (1 << i) != 0).collect();
+            let run = |budget| {
+                lines_of_within(
+                    &defs, &scene, &lines_of, &view, &opts, &never, &Threads, budget,
+                )
+                .unwrap()
+            };
+            let (chosen, all) = (run(NEEDED_WORK), run(0));
+            let drawn = |d: &Drawing| -> Vec<String> {
+                d.lines
+                    .iter()
+                    .filter(|l| lines_of[l.placement])
+                    .map(|l| format!("{l:?}"))
+                    .collect()
+            };
+            assert_eq!(drawn(&all), drawn(&whole), "{d:?}, mask {mask:b}");
+            assert_eq!(drawn(&chosen), drawn(&whole), "{d:?}, mask {mask:b}");
+            // With no budget, every unwanted curve that is traced is classified.
+            assert!(
+                all.stats.pieces >= chosen.stats.pieces,
+                "{d:?}, mask {mask:b}"
+            );
+            gave_up += usize::from(all.stats.pieces > chosen.stats.pieces);
+        }
+    }
+    assert!(gave_up > 0, "no choice ran past its budget");
+}
+
+/// Two curves seen nearly on each other cross again and again within their sag; when they stay
+/// together between every two consecutive crossings only the outermost two cut them, and when
+/// they part once, even three thousand crossings along, every crossing does.
+#[test]
+fn a_long_pair_of_crossings_thins_only_when_the_curves_stay_together() {
+    let def = prepare(&cuboid([0.; 3], [1.; 3]), &Options::default()).unwrap();
+    let scene = [identity(0, [0.; 3])];
+    let view = View::new(Vec3::new(0., 0., -1.), Vec3::new(0., 1., 0.)).unwrap();
+    let defs = [def];
+    let ctx = context(&defs, &scene, &view, &Options::default(), &never).unwrap();
+    let n = 3 * 1024;
+    // A zigzag 0.001 either side of a straight run, both sampled at every whole x.
+    let zigzag = |apart: Option<usize>| -> C3 {
+        C3::Polyline(
+            (0..=n)
+                .map(|i| {
+                    let y = if Some(i) == apart {
+                        1.
+                    } else if i % 2 == 0 {
+                        0.001
+                    } else {
+                        -0.001
+                    };
+                    Vec3::new(i as f64, y, 0.)
+                })
+                .collect(),
+        )
+    };
+    let straight = C3::Polyline((0..=n).map(|i| Vec3::new(i as f64, 0., 0.)).collect());
+    let splits_of = |zig: &C3| -> Vec<usize> {
+        let mut tracks: Vec<Track> = [zig, &straight]
+            .into_iter()
+            .map(|curve| Track {
+                placement: 0,
+                curve,
+                range: [0., n as f64],
+                source: Source::Edge {
+                    edge: 0,
+                    tangent: false,
+                },
+                acc: CurveAccuracy::Analytic,
+                own: Vec::new(),
+                bound: 0.,
+                own_eps: 1e-6,
+                samples: (0..=n)
+                    .map(|k| (k as f64, view.screen(curve.at(k as f64))))
+                    .collect(),
+                sags: vec![0.01; n],
+                splits: Vec::new(),
+            })
+            .collect();
+        crossings_past(&mut tracks, &ctx, CROWDED, false).unwrap();
+        tracks.iter().map(|t| t.splits.len()).collect()
+    };
+    // Together all the way: the outermost two.
+    assert_eq!(splits_of(&zigzag(None)), vec![2, 2]);
+    // Apart once, two long runs in: every crossing (about one per unit) cuts both.
+    let apart = splits_of(&zigzag(Some(2 * 1024 + 7)));
+    assert!(apart.iter().all(|&s| s + 10 >= n), "{apart:?}");
+}
+
+/// A strip 100 wide and 4 thick wound `turns` times round a 600 column, 2600 high, in `steps`
+/// steps whose sides are each two flat triangles: 8 `steps` + 2 plane faces.
+fn faceted_strip(steps: usize, turns: f64, start: f64) -> Brep {
+    let ring = |k: usize| {
+        let t = k as f64 / steps as f64;
+        let (sin, cos) = det::sin_cos(start + t * turns * std::f64::consts::TAU);
+        [(300., -50.), (300., 50.), (296., 50.), (296., -50.)]
+            .map(|(r, w)| [r * cos, r * sin, 50. + 2500. * t + w])
+    };
+    let vertices: Vec<[f64; 3]> = (0..=steps).flat_map(ring).collect();
+    let mut loops: Vec<Vec<usize>> =
+        vec![vec![3, 2, 1, 0], (0..4).map(|j| 4 * steps + j).collect()];
+    for k in 0..steps {
+        for j in 0..4 {
+            let (a, b) = (4 * k + j, 4 * k + (j + 1) % 4);
+            loops.extend([vec![a, b, b + 4], vec![a, b + 4, a + 4]]);
+        }
+    }
+    let mut edges = Vec::new();
+    let mut edge_of = std::collections::BTreeMap::new();
+    let faces = loops
+        .iter()
+        .map(|l| {
+            let uses = (0..l.len())
+                .map(|i| {
+                    let (a, b) = (l[i], l[(i + 1) % l.len()]);
+                    let edge = *edge_of.entry((a.min(b), a.max(b))).or_insert_with(|| {
+                        edges.push(Edge {
+                            vertices: [a as u32, b as u32],
+                            curve: Curve::Line {
+                                start: vertices[a],
+                                end: vertices[b],
+                            },
+                        });
+                        (edges.len() - 1, a)
+                    });
+                    EdgeUse {
+                        edge: edge.0 as u32,
+                        forward: edge.1 == a,
+                    }
+                })
+                .collect();
+            let [o, u, v] = [l[0], l[1], l[2]].map(|i| vertices[i]);
+            Face {
+                loops: vec![uses],
+                surface: Surface::Plane {
+                    origin: o,
+                    u_axis: [u[0] - o[0], u[1] - o[1], u[2] - o[2]],
+                    v_axis: [v[0] - o[0], v[1] - o[1], v[2] - o[2]],
+                },
+                forward: true,
+            }
+        })
+        .collect();
+    Brep {
+        shells: vec![Shell {
+            vertices,
+            edges,
+            faces,
+        }],
+    }
+}
+
+/// A visibility ray meets a few faces of a body however many it has. Two strips wound round a
+/// column as a double helix, each side in flat triangles, are drawn with twice and four times
+/// the facets: the rays grow with the facets, the faces each is tested against do not (13 to 43
+/// here). Before the faces had a grid a ray was tested against every face of a body it reached.
+/// Seen from the top, along the strips' sides, many points are left uncertain and are told
+/// inside their body or outside it by rays of their own.
+#[test]
+fn a_visibility_ray_does_not_test_every_face_of_a_faceted_body() {
+    let views = [
+        View::new(Vec3::new(0., 1., 0.), Vec3::new(0., 0., 1.)).unwrap(),
+        View::new(Vec3::new(1., 1., -1.), Vec3::new(0., 0., 1.)).unwrap(),
+        View::new(Vec3::new(0., 0., -1.), Vec3::new(0., 1., 0.)).unwrap(),
+    ];
+    for view in &views {
+        for steps in [25usize, 50, 100] {
+            let defs = [0., std::f64::consts::PI].map(|start| {
+                prepare(&faceted_strip(steps, 1.5, start), &Options::default()).unwrap()
+            });
+            let scene = [identity(0, [0.; 3]), identity(1, [0.; 3])];
+            let d = hidden_lines(&defs, &scene, view, &Options::default(), &never).unwrap();
+            assert!(d.unsupported.is_empty());
+            let faces = 2 * (8 * steps + 2);
+            let per_ray = d.stats.face_box_tests as f64 / d.stats.rays as f64;
+            assert!(
+                per_ray < 50.,
+                "{per_ray} of {faces} faces a ray: {:?}",
+                d.stats
+            );
+        }
+    }
+}
+
+/// A placement is accepted with a rotation up to 1e-9 from one, and the exact tests see a point
+/// that much, times its distance from the body's origin, from where the scene does. That is more
+/// than the box of a face a thousand times smaller than that distance is grown. The grid over a
+/// body's faces is asked where the exact tests look, so a ray at the side of such a face, there
+/// also the side of a cell, meets the faces a scan of every face finds. Nothing is gridded before
+/// a ray asks.
+#[test]
+fn the_face_grid_finds_what_testing_every_face_finds_under_a_rotation_at_its_tolerance() {
+    // Squares of 0.1 on a board of 2400: one at each corner, and six on the left side of each
+    // inner column of the grid's 6 by 6 cells, 4e-7 inside it.
+    let size = 0.1;
+    let mut corners = Vec::new();
+    for x in [-1200., 1200. - size] {
+        corners.extend([-1200., 1200. - size].map(|y| [x, y]));
+    }
+    let sides = [1, 2, 3, 4, 5].map(|k| -1200. + 400. * k as f64 + 4e-7);
+    let rows = [-1100., -700., -300., 300., 700., 1100.];
+    for x in sides {
+        corners.extend(rows.map(|y| [x, y]));
+    }
+    let shells = corners
+        .iter()
+        .map(|&[x, y]| {
+            let vertices = vec![
+                [x, y, 0.],
+                [x + size, y, 0.],
+                [x + size, y + size, 0.],
+                [x, y + size, 0.],
+            ];
+            let edges = (0..4usize)
+                .map(|a| Edge {
+                    vertices: [a as u32, ((a + 1) % 4) as u32],
+                    curve: Curve::Line {
+                        start: vertices[a],
+                        end: vertices[(a + 1) % 4],
+                    },
+                })
+                .collect();
+            let face = Face {
+                loops: vec![(0..4)
+                    .map(|edge| EdgeUse {
+                        edge,
+                        forward: true,
+                    })
+                    .collect()],
+                surface: Surface::Plane {
+                    origin: [x, y, 0.],
+                    u_axis: [1., 0., 0.],
+                    v_axis: [0., 1., 0.],
+                },
+                forward: true,
+            };
+            Shell {
+                vertices,
+                edges,
+                faces: vec![face],
+            }
+        })
+        .collect();
+    let defs = [prepare(&Brep { shells }, &Options::default()).unwrap()];
+    assert_eq!(defs[0].offset, Vec3::ZERO);
+    let e = 4.9e-10;
+    let turned = Placement {
+        body: 0,
+        rotation: [
+            Vec3::new(1., e, 0.),
+            Vec3::new(e, 1., 0.),
+            Vec3::new(0., 0., 1.),
+        ],
+        translation: Vec3::ZERO,
+    };
+    let scene = [turned];
+    let view = View::new(Vec3::new(0., 0., -1.), Vec3::new(0., 1., 0.)).unwrap();
+    let opts = Options::default();
+    let gridded = context(&defs, &scene, &view, &opts, &never).unwrap();
+    let scanned = context(&defs, &scene, &view, &opts, &never).unwrap();
+    assert!(gridded.face_grids.iter().all(|g| g.get().is_none()));
+    for g in &scanned.face_grids {
+        assert!(g.set(FaceGrid { seen: None }).is_ok());
+    }
+    let (mut met, mut all) = (RayTests::default(), RayTests::default());
+    let (mut hidden, mut visible) = (0, 0);
+    for x in sides {
+        for y in rows {
+            for step in -20..=20 {
+                let p = Vec3::new(x + 1e-7 * step as f64, y + 0.5 * size, -50.);
+                let a = classify_point_counted(&gridded, 0, &[], gridded.eps_own, p, &mut met);
+                let b = classify_point_counted(&scanned, 0, &[], scanned.eps_own, p, &mut all);
+                assert_eq!(a, b, "at {p:?}");
+                hidden += usize::from(b == Visibility::Hidden);
+                visible += usize::from(b == Visibility::Visible);
+            }
+        }
+    }
+    assert!(hidden > 100 && visible > 100, "{hidden}, {visible}");
+    assert!(met.boxes * 4 < all.boxes, "{} of {}", met.boxes, all.boxes);
 }

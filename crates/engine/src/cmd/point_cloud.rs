@@ -3,6 +3,7 @@
 
 use serde_json::Value;
 use solidcraft_doc::Mat;
+use solidcraft_doc::ids::ObjectId;
 use solidcraft_doc::point_cloud::{
     ColorBy, Colors, Complex, Filter, Keep, MAX_COORD, MAX_FILTERS, MAX_NAMES, MAX_POINTS, POINT_SIZE, PointCloud, Points, UNITS, Up, unit_scale,
 };
@@ -232,8 +233,7 @@ fn insert(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "only PLY, PCD, E57, XYZ, PTS and ASC files (.ply, .pcd, .e57, .xyz, .pts, .asc) can be inserted as point clouds"));
     }
     // An E57 file is always in metres; the others say nothing, so millimetres unless told.
-    let default_units = if path.to_ascii_lowercase().ends_with(".e57") { ("m", 1000.0) } else { ("mm", 1.0) };
-    let (units, scale) = units_of(p, cmd)?.unwrap_or(default_units);
+    let (units, scale) = units_of(p, cmd)?.unwrap_or(solidcraft_io::formats::default_unit(path));
     let max_points = match p.get("max_points") {
         None | Some(Value::Null) => solidcraft_io::DEFAULT_MAX_POINTS,
         Some(v) => v
@@ -258,7 +258,7 @@ fn insert(s: &mut Session, p: &Value) -> Result<Value> {
         if !taken(&base) { base } else { (2..=s.doc.point_clouds.len() + 2).map(|k| format!("{base} ({k})")).find(|n| !taken(n)).unwrap_or(base) }
     });
     let mut cloud = PointCloud {
-        id: 0,
+        id: ObjectId::NIL,
         name: name.clone(),
         file,
         origin: read.origin,
@@ -288,7 +288,7 @@ fn insert(s: &mut Session, p: &Value) -> Result<Value> {
     }
     cloud.check()?;
     let doc = s.doc_mut();
-    let id = doc.allocate_id()?;
+    let id = doc.new_object_id()?;
     cloud.id = id;
     let out = PointCloudInsertResult {
         cloud: id,

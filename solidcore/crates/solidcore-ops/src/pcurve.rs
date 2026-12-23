@@ -316,6 +316,158 @@ pub trait Trims {
     /// # Errors
     /// Why the face's pcurves could not be made.
     fn trims(&self, face: &TrimFace<'_>) -> std::result::Result<Vec<Vec<Curve2>>, String>;
+
+    /// Whether this maker is asked for the pcurve of a use, with no closed form, of an edge on
+    /// `curve` on a face of `surface`. A face with a use it does not take is refused as with no
+    /// maker at all.
+    fn takes(&self, _surface: &Surface, _curve: &Curve) -> bool {
+        true
+    }
+}
+
+/// Pcurves made by the kernel's existing bare-use trim construction.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct KernelTrims;
+
+impl Trims for KernelTrims {
+    fn trims(&self, face: &TrimFace<'_>) -> std::result::Result<Vec<Vec<Curve2>>, String> {
+        use solidcore_record::brep::Loop;
+        let (record, bare) = trim_sheet(face)?;
+        let (body, input) =
+            crate::Body::from_record_bare(&record, false, &bare).map_err(|e| e.to_string())?;
+        let (made, output) = body.to_record().map_err(|e| e.to_string())?;
+        let [made_face] = made.faces.as_slice() else {
+            return Err("trim construction did not keep one face".into());
+        };
+        let uses: Vec<_> = made_face
+            .loops
+            .iter()
+            .flat_map(|l| match l {
+                Loop::Edges { edges } => edges.as_slice(),
+                Loop::Vertex { .. } => &[],
+            })
+            .collect();
+        face.loops
+            .iter()
+            .map(|l| {
+                l.iter()
+                    .map(|u| {
+                        if let Some(pc) = &u.pcurve {
+                            return Ok(pc.clone());
+                        }
+                        let id = input
+                            .edges
+                            .get(u.edge as usize)
+                            .ok_or("input trim edge lost")?;
+                        let edge = output
+                            .edges
+                            .iter()
+                            .position(|e| e == id)
+                            .ok_or("output trim edge lost")?;
+                        uses.iter()
+                            .find(|m| m.edge as usize == edge && m.forward == u.forward)
+                            .map(|m| m.pcurve.clone())
+                            .ok_or_else(|| "trim use lost".into())
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+}
+
+#[allow(clippy::type_complexity)]
+fn trim_sheet(
+    face: &TrimFace<'_>,
+) -> std::result::Result<(solidcore_record::brep::Brep, Vec<(u32, u32, u32)>), String> {
+    use solidcore_record::brep::{
+        self as b, EdgeUseRef, Loop, OrientedEdge, OrientedFace, Region, Shell, Vertex,
+    };
+    let mut edges: Vec<b::Edge> = face
+        .edges
+        .iter()
+        .map(|e| b::Edge {
+            curve: e.curve.clone(),
+            nurbs: e.nurbs.cloned(),
+            interval: e.interval,
+            vertices: e.vertices,
+            tolerance: e.tolerance,
+            uses: Vec::new(),
+        })
+        .collect();
+    let mut bare = Vec::new();
+    let mut loops = Vec::new();
+    for (li, l) in face.loops.iter().enumerate() {
+        let li = u32::try_from(li).map_err(|_| "too many loops")?;
+        let mut uses = Vec::new();
+        for (p, u) in l.iter().enumerate() {
+            let p = u32::try_from(p).map_err(|_| "too many uses")?;
+            let edge = edges.get_mut(u.edge as usize).ok_or("edge reference")?;
+            edge.uses.push(EdgeUseRef {
+                face: 0,
+                r#loop: li,
+                position: p,
+                upper: !u.forward,
+            });
+            let pcurve = if let Some(pc) = &u.pcurve {
+                pc.clone()
+            } else {
+                bare.push((0, li, p));
+                // Not read: the use goes without a trim (`Body::from_record_bare`).
+                Curve2::Spline {
+                    knots: vec![
+                        edge.interval[0],
+                        edge.interval[0],
+                        edge.interval[1],
+                        edge.interval[1],
+                    ],
+                    points: vec![[0.0; 2]; 2],
+                }
+            };
+            uses.push(OrientedEdge {
+                edge: u.edge,
+                forward: u.forward,
+                pcurve,
+            });
+        }
+        loops.push(Loop::Edges { edges: uses });
+    }
+    let vertices = face
+        .vertices
+        .iter()
+        .enumerate()
+        .map(|(i, &point)| Vertex {
+            point,
+            tolerance: face
+                .vertex_tolerances
+                .get(i)
+                .copied()
+                .unwrap_or(face.tolerance),
+        })
+        .collect();
+    let record = b::Brep {
+        version: b::VERSION,
+        tolerance: face.tolerance,
+        regions: vec![Region {
+            shells: vec![0],
+            void: false,
+        }],
+        shells: vec![Shell::Faces {
+            faces: vec![OrientedFace {
+                face: 0,
+                forward: true,
+            }],
+            wires: Vec::new(),
+        }],
+        faces: vec![b::Face {
+            surface: face.surface.clone(),
+            nurbs: face.nurbs.cloned(),
+            domain: face.domain,
+            loops,
+        }],
+        edges,
+        vertices,
+    };
+    Ok((record, bare))
 }
 
 /// For each loop of a face on `surface`, the pcurve of each of its edge uses, in order, within
@@ -505,6 +657,22 @@ impl EdgePointEval {
     }
 }
 
+/// Whether every point of the lifted overhang is proved within `reach` of the
+/// face's point at `at`. A surface or span that cannot be enclosed is refused.
+#[must_use]
+pub fn trim_overhang_within(
+    trim: &Curve2,
+    surface: &Surface,
+    first: bool,
+    at: f64,
+    reach: f64,
+) -> bool {
+    let Ok(surface) = solidcore_convert::surface(surface) else {
+        return false;
+    };
+    k::trim_overhang_within(&solidcore_convert::curve2(trim), &surface, first, at, reach)
+}
+
 fn spline_domain(knots: &[f64], count: usize) -> Option<[f64; 2]> {
     let degree = knots.len().checked_sub(count.checked_add(1)?)?;
     Some([*knots.get(degree)?, *knots.get(count)?])
@@ -521,19 +689,31 @@ pub fn surface_points(surface: &Surface, uvs: &[[f64; 2]]) -> Option<Vec<[f64; 3
         .collect()
 }
 
-/// The point of pcurve `c` at `t` and its first derivative there (`None` outside its interval or
-/// for a malformed record) ([`solidcore::eval::pcurve::eval_d1`]).
-#[must_use]
-pub fn eval_d1(c: &Curve2, t: f64) -> Option<([f64; 2], [f64; 2])> {
-    k::eval_d1(&solidcore_convert::curve2(c), t)
-}
+/// A pcurve converted once, for the flux of a field through its face: the pieces it is
+/// integrated over and its points with their first derivatives, read many times each.
+pub struct FluxPcurve(solidcore::eval::Curve2);
 
-/// The pieces of pcurve `c`'s interval that the flux of a field through its face is integrated
-/// over, a Gauss rule on each: one or two to each knot span, at most 64 (`None` for a malformed
-/// record) ([`solidcore::eval::pcurve::flux_pieces`]).
-#[must_use]
-pub fn flux_pieces(c: &Curve2) -> Option<Vec<[f64; 2]>> {
-    k::flux_pieces(&solidcore_convert::curve2(c))
+impl FluxPcurve {
+    /// Pcurve `c` as the kernel's value.
+    #[must_use]
+    pub fn new(c: &Curve2) -> Self {
+        Self(solidcore_convert::curve2(c))
+    }
+
+    /// The pieces of the pcurve's interval that the flux of a field through its face is
+    /// integrated over, a Gauss rule on each: one or two to each knot span, at most 64 (`None`
+    /// for a malformed record) ([`solidcore::eval::pcurve::flux_pieces`]).
+    #[must_use]
+    pub fn pieces(&self) -> Option<Vec<[f64; 2]>> {
+        k::flux_pieces(&self.0)
+    }
+
+    /// The point of the pcurve at `t` and its first derivative there (`None` outside its
+    /// interval or for a malformed record) ([`solidcore::eval::pcurve::eval_d1`]).
+    #[must_use]
+    pub fn eval_d1(&self, t: f64) -> Option<([f64; 2], [f64; 2])> {
+        k::eval_d1(&self.0, t)
+    }
 }
 
 /// One use's records as the kernel's values.
