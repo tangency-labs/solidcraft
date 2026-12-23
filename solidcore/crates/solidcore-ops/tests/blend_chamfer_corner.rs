@@ -2460,23 +2460,32 @@ fn a_distance_and_angle_chamfer_into_a_leaning_end_keeps_its_size() {
 /// all: it was refused at every size. The size asked holds on each wall now: by the mm the
 /// chamfer takes `d^2 sin a sin w / (2 sin(w + a))` at the wedge `w`. So too for a boss of that
 /// section, and for an angle at the slant or below it, where at the sharpest wall the normals at
-/// the chamfer's two edges meet on the distance's face or behind it.
+/// the chamfer's two edges meet on the distance's face or behind it, and where the widest wedge
+/// leaves the angle little room.
 #[test]
 fn a_distance_and_angle_chamfer_round_a_slanted_pocket_s_mouth_keeps_its_size_on_every_wall() {
     use solidcore_ops::BooleanOp;
     all_fixes();
-    let (half_x, half_y, r, d) = (7.0, 6.0, 2.5, 0.4);
+    let (half_x, half_y, r) = (7.0, 6.0, 2.5);
     let right = std::f64::consts::FRAC_PI_2;
-    for (q, angle, boss) in [
-        (10.0_f64, 45.0_f64, false),
-        (30.0, 40.0, false),
-        (30.0, 40.0, true),
-        (30.0, 30.0, false),
-        (30.0, 30.0, true),
-        (30.0, 29.5, false),
-        (30.0, 25.0, false),
-        (30.0, 25.0, true),
-        (36.0, 10.0, false),
+    for (q, angle, d, boss) in [
+        (10.0_f64, 45.0_f64, 0.4_f64, false),
+        (30.0, 40.0, 0.4, false),
+        (30.0, 40.0, 0.4, true),
+        (30.0, 30.0, 0.4, false),
+        (30.0, 30.0, 0.4, true),
+        (30.0, 29.5, 0.4, false),
+        (30.0, 25.0, 0.4, false),
+        (30.0, 25.0, 0.4, true),
+        (36.0, 10.0, 0.4, false),
+        // small beside the slab: the flat walls' offsets are told from 0 by their sign alone
+        (30.0, 30.0, 0.02, false),
+        (30.0, 25.0, 0.02, true),
+        // the widest wedge leaves the angle 2 to 8 degrees, so the far setback is up to 22 times
+        // the distance there and changes fast along the corners
+        (35.4, 52.6, 0.1, false),
+        (42.0, 42.0, 0.8, false),
+        (40.0, 45.0, 0.2, true),
     ] {
         let (q, angle) = (q.to_radians(), angle.to_radians());
         let (sin, cos) = (det::sin(q), det::cos(q));
@@ -2514,7 +2523,7 @@ fn a_distance_and_angle_chamfer_round_a_slanted_pocket_s_mouth_keeps_its_size_on
             .unwrap()
             .unwrap();
         for facing in [[0.0, 0.0, 1.0], [0.0, 0.0, -1.0]] {
-            let what = format!("slant {q}, angle {angle}, boss {boss}, from {facing:?}");
+            let what = format!("slant {q}, angle {angle}, by {d}, boss {boss}, from {facing:?}");
             let after = before.copy().unwrap();
             let picked = edge_at(&after, [half_x, 0.0, 0.0]);
             let chain = solidcore_ops::tangent_chain(&after, None, &[picked], &[], 0.17).unwrap();

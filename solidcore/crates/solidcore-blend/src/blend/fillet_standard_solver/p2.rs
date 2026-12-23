@@ -4690,14 +4690,16 @@ fn chord_between_planes(
     // what the class is read with: the faces at the feet, the centre's signed offsets
     // along their own normals
     let mut signed = [0.0; 2];
-    for (((o, b), w), (f, r)) in signed
+    for (((o, b), w), (n, r)) in signed
         .iter_mut()
         .zip(bases)
         .zip(feet_uv)
-        .zip(feet.iter().zip(offsets))
+        .zip(inward.into_iter().zip(offsets))
     {
         let normal = b.evaluate_normal(k, w, Side::Left, Side::Left)?.unitize()?;
-        *o = (l0 - f[0]).dot(normal).signum() * r;
+        // by the inward direction, not by the centre's side: the offset of the face an angle
+        // is measured from is 0 or negative where the wall leans as far as the angle
+        *o = n.dot(normal).signum() * r;
     }
     let inputs = ClassInputs {
         uv: feet_uv,

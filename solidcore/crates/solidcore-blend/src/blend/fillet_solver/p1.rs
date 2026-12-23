@@ -754,6 +754,11 @@ pub struct FilletSolver {
     /// [`FilletSolver::set_offsets`] puts each rail at the radius times its weight. `1`
     /// otherwise.
     pub station_weights: [f64; 2],
+    /// Not upstream: how the first rail's offset point moves with each unknown of the last
+    /// Jacobian loaded (its column and the rate) beyond the offset surface's own derivatives
+    /// at a fixed offset, where the solver holds a distance and an angle at every station: that
+    /// offset is the radius times a weight that turns with the wedge. `None` elsewhere.
+    pub(crate) station_rates: Option<[(usize, Vec3); 5]>,
     /// The fork's `m_vLawCornerPieces` (7babe17; `AddLawCornerPieces`): the rounds this
     /// solver skinned piece by piece between their radius law's corners, as their exact
     /// pieces ([`crate::blend::law_corners::LawCornerPieces`]).
@@ -972,6 +977,7 @@ impl FilletSolver {
             chamfer_on_curves: false,
             chamfer_keeps_own_offset: false,
             station_weights: [1.0, 1.0],
+            station_rates: None,
             law_corner_pieces: Vec::new(),
         }
     }
@@ -3102,6 +3108,17 @@ impl<'a> FilletSphereSolveEnfo<'a> {
             if let Some((column, rate)) = self.solver.first_offset_rate(k, x, num_parameters)? {
                 let normal = sduf.cross(sdvf).unitize()?;
                 set_j(j, 0, column, self.plane_abc.dot(normal) * rate)?;
+            }
+            // (not upstream) a held distance and angle's first offset follows the radius and,
+            // through the wedge, both feet. Without these the Newton step converged linearly,
+            // slower the less room the wedge leaves the angle, and near none not at all.
+            if let Some(rates) = self.solver.solver().station_rates {
+                for (column, rate) in rates {
+                    let own = j
+                        .at(0, column)
+                        .map_err(|_| invalid("Jacobian index out of range"))?;
+                    set_j(j, 0, column, own + self.plane_abc.dot(rate))?;
+                }
             }
         }
 
