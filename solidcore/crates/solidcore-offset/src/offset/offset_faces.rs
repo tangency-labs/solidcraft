@@ -155,7 +155,6 @@ use crate::geom::extent1d::Extent1d;
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
 use crate::kernel::Kernel;
 use crate::math::det;
-use crate::math::{Point3, Vec3};
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::geom::Rectangle;
 use crate::nurbs::knots::Side;
@@ -621,7 +620,7 @@ pub struct OffsetFacesExecutive {
     /// (not in the fork, tangency-labs/solidcraft#33860) The axes of the cylinders, cones, spheres
     /// and tori the move extended that are on their own surface again at the end
     /// ([`local_operation::keep_analytic`]).
-    rounds_kept: Vec<(Point3, Vec3)>,
+    rounds_kept: Vec<(crate::math::Point3, crate::math::Vec3)>,
 }
 
 /// What a face `IdentifyFillet` found a fillet is to the face move
@@ -646,7 +645,7 @@ impl OffsetFacesExecutive {
     /// (not in the fork) The axes of the rounds the last move extended and gave their surface
     /// back, each a point on it and its direction.
     #[must_use]
-    pub fn rounds_kept(&self) -> &[(Point3, Vec3)] {
+    pub fn rounds_kept(&self) -> &[(crate::math::Point3, crate::math::Vec3)] {
         &self.rounds_kept
     }
 

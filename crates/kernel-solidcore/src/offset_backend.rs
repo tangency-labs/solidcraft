@@ -551,7 +551,7 @@ pub(crate) fn offset_faces(b: &Body, at: &[Vec3], distance: f64) -> Result<(Body
     let (r, extended) = tagged.offset_faces_by_index(&picked.smlib, distance).map_err(|e| refused(NAME, None, e))?;
     let (r, h) = finish_run(NAME, b, &sb, order, r)?;
     let mut moved = moved_faces(r, h, b, &picked.input);
-    moved.rounds_extended = extended;
+    moved.rounds_extended = (!extended.is_empty()).then(|| std::sync::Arc::new(extended));
     if let Some(settled) = crate::swept_face::settled(NAME, b, &picked.input, Some(distance), &moved)? {
         moved = settled;
     }

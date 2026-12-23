@@ -149,7 +149,7 @@ pub fn sweep_face_count(b: &Body) -> usize {
 /// not on one read from a file or changed since.
 #[must_use]
 pub fn extended_rounds(b: &Body) -> &[([f64; 3], [f64; 3])] {
-    &b.rounds_extended
+    b.rounds_extended.as_deref().map_or(&[], Vec::as_slice)
 }
 
 /// Whether `a` and `b` are one surface within `tol` inside `region`, the box of the faces
