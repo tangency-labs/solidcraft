@@ -275,6 +275,12 @@ pub struct OffsetExecutive {
     extension_reaches: BTreeMap<FaceId, f64>,
     thread_reach: Option<crate::offset::screw_reach::ThreadReach>,
     rounded_thread_seam_joined: bool,
+    /// Not upstream (tangency-labs/solidcraft#36673): whether a local operation ends a moved
+    /// edge on the kept edge of two faces that meet nearly tangentially
+    /// ([`Self::set_exact_blunt_ends`]).
+    exact_blunt_ends: bool,
+    /// Whether an edge was ended so.
+    blunt_end_made: bool,
     faceuse_extension_reaches: BTreeMap<FaceuseId, f64>,
     /// Not upstream: the edge bounds the local operation's reaches have found, each edge's
     /// taken again from here for its other face ([`super::reach::EdgeBounds`]); forgotten
@@ -288,6 +294,9 @@ pub struct OffsetExecutive {
     /// (the others keep theirs), for their neighbours' reach
     /// ([`super::reach::local_extension_reach`]).
     pub(super) moved_faces: Vec<FaceId>,
+    /// Not upstream (#36429): whether a local operation carries a torus that stays on round its
+    /// tube ([`super::reach::carries_round`]).
+    pub(super) carries_round: bool,
     /// Not upstream: the original edges of a local operation that keep their geometry
     /// (their faces, and every face at their vertices, keep their surfaces), and their
     /// edge uses ([`Self::keep_unmoved_edges`]).
@@ -317,6 +326,10 @@ pub struct OffsetExecutive {
     /// strips whose inset is empty between their two rails (`eliminated_strip`), with the
     /// rails: the edges their neighbours' offsets are mated across.
     pub(super) eliminated_strips: BTreeMap<FaceId, [EdgeId; 2]>,
+    /// Extra rail edges from seam-split rails on eliminated spherical strips (`#34026`),
+    /// stored as `(kept_rail, extra_rail)` pairs in consecutive squeeze order so each
+    /// redundant two-valent seam vertex on the unmated offset sheet is collapsed before mating.
+    pub(super) eliminated_strip_extras: Vec<(EdgeId, EdgeId)>,
     /// Not upstream (solidcraft#19904): in a local operation, the bands the move closes
     /// (`set_eliminated_bands`), each with its two neighbours, also among
     /// [`Self::collapsed_faces`].
@@ -441,10 +454,13 @@ impl OffsetExecutive {
             extension_reaches: BTreeMap::new(),
             thread_reach: None,
             rounded_thread_seam_joined: false,
+            exact_blunt_ends: false,
+            blunt_end_made: false,
             faceuse_extension_reaches: BTreeMap::new(),
             edge_bounds: super::reach::EdgeBounds::default(),
             covered_recesses: Vec::new(),
             moved_faces: Vec::new(),
+            carries_round: false,
             kept_edges: BTreeSet::new(),
             kept_edgeuses: BTreeSet::new(),
             kept_faceuses: BTreeSet::new(),
@@ -453,6 +469,7 @@ impl OffsetExecutive {
             collapsed_displacements: Vec::new(),
             open_collapsed_faces: Vec::new(),
             eliminated_strips: BTreeMap::new(),
+            eliminated_strip_extras: Vec::new(),
             eliminated_bands: Vec::new(),
             band_opposites: BTreeMap::new(),
             inverted_faces: BTreeSet::new(),
@@ -619,7 +636,20 @@ impl OffsetExecutive {
         self.local_faces = faces.to_vec();
         self.local_surfaces = surfaces;
         self.moved_faces = moved.to_vec();
+        self.carries_round = false;
         self.edge_bounds.clear();
+    }
+
+    /// Not upstream (#36429): reads off `original`, the body before the operation, whether the
+    /// tori that stay beside the faces [`Self::set_local_surfaces`] moves carry on round their
+    /// tubes ([`super::reach::carries_round`]).
+    ///
+    /// # Errors
+    ///
+    /// Those of [`super::reach::carries_round`].
+    pub fn find_carries_round(&mut self, kernel: &Kernel, original: &Brep) -> Result<()> {
+        self.carries_round = super::reach::carries_round(kernel, original, &self.moved_faces)?;
+        Ok(())
     }
 
     /// Not upstream (solidcraft#19904): in a local operation, the faces the move closes
@@ -663,21 +693,13 @@ impl OffsetExecutive {
         if self.operation != OffsetOperation::LocalOperation {
             return Ok(());
         }
-        let local_faces = &self.local_faces;
-        let moved_faces = &self.moved_faces;
-        // (solidcraft#19904) a band the move closes keeps nothing: its faces' neighbours
-        // are mated across it
-        let collapsed = &self.collapsed_faces;
-        let keeps_surface = |f: &FaceId| {
-            local_faces.contains(f) && !moved_faces.contains(f) && !collapsed.contains(f)
-        };
         for e in bp1::edges(original, None)? {
             let mut faces = edge::faces(original, e, None)?;
             let (start, end) = vertex::edge_vertex_pair(original, e)?;
             for v in [start, end].into_iter().flatten() {
                 faces.extend(vertex::faces(original, v)?);
             }
-            if faces.is_empty() || !faces.iter().all(keeps_surface) {
+            if faces.is_empty() || !faces.iter().all(|&f| self.keeps_surface(f)) {
                 continue;
             }
             self.kept_edges.insert(e);
@@ -685,7 +707,7 @@ impl OffsetExecutive {
                 .extend(edge::edgeuses(original, e, None, None)?);
         }
         for f in bp1::faces(original, None)? {
-            if !keeps_surface(&f) {
+            if !self.keeps_surface(f) {
                 continue;
             }
             if !face_edges(original, f)?
@@ -696,7 +718,7 @@ impl OffsetExecutive {
             }
             let mut all_vertices_kept = true;
             for v in face_vertices(original, f)? {
-                if !vertex::faces(original, v)?.iter().all(keeps_surface) {
+                if !self.keeps_vertex(original, v)? {
                     all_vertices_kept = false;
                     break;
                 }
@@ -709,6 +731,30 @@ impl OffsetExecutive {
                 .extend([primary, mate].into_iter().flatten());
         }
         Ok(())
+    }
+
+    /// Not upstream: whether every face at vertex `v` of `original` keeps its surface in a local
+    /// operation, as [`Self::keep_unmoved_edges`] reads it: the vertex stays where it is.
+    /// `false` for any other operation, and for a vertex with no face.
+    ///
+    /// # Errors
+    ///
+    /// [`SolidError::NotFound`] for a dangling id.
+    pub(super) fn keeps_vertex(&self, original: &Brep, v: VertexId) -> Result<bool> {
+        if self.operation != OffsetOperation::LocalOperation {
+            return Ok(false);
+        }
+        let faces = vertex::faces(original, v)?;
+        Ok(!faces.is_empty() && faces.iter().all(|&f| self.keeps_surface(f)))
+    }
+
+    /// Not upstream: whether original face `f` is given a copy of its own surface by
+    /// [`Self::set_local_surfaces`], neither moved nor collapsed. (solidcraft#19904) A band the
+    /// move closes keeps nothing: its faces' neighbours are mated across it.
+    fn keeps_surface(&self, f: FaceId) -> bool {
+        self.local_faces.contains(&f)
+            && !self.moved_faces.contains(&f)
+            && !self.collapsed_faces.contains(&f)
     }
 
     /// Not upstream (solidcraft#18252): whether offset face `face` of a local operation came
@@ -1087,6 +1133,7 @@ impl OffsetExecutive {
                 &bands,
                 self.tangency_tol_radians,
                 &mut self.edge_bounds,
+                self.carries_round,
             )?;
             for &e in found.iter().flat_map(|r| &r.crossing) {
                 self.crossing_edgeuses
@@ -1115,6 +1162,26 @@ impl OffsetExecutive {
     ) {
         self.thread_reach = Some(reach);
         self.rounded_thread_seam_joined = rounded_seam_joined;
+    }
+
+    /// Not upstream (tangency-labs/solidcraft#36673): a local operation's moved edges end on the
+    /// kept edge of two faces that meet nearly tangentially there, as they do where the two are
+    /// tangent (`OffsetGeometryCreation::end_on_kept_tangent_edge`).
+    pub(crate) fn set_exact_blunt_ends(&mut self) {
+        self.exact_blunt_ends = true;
+    }
+
+    pub(super) fn exact_blunt_ends(&self) -> bool {
+        self.exact_blunt_ends
+    }
+
+    pub(super) fn note_blunt_end(&mut self) {
+        self.blunt_end_made = true;
+    }
+
+    /// Whether [`Self::set_exact_blunt_ends`] gave an edge an end.
+    pub(crate) fn blunt_end_made(&self) -> bool {
+        self.blunt_end_made
     }
 
     pub(super) fn refined_rounded_thread_corners(&self) -> bool {
@@ -1177,58 +1244,33 @@ impl OffsetExecutive {
             };
             Ok(face::surface(offset_brep, *offset)?.cloned())
         };
-        let mut seen: BTreeSet<EdgeId> = BTreeSet::new();
         let mut found: Vec<(EdgeId, FaceId, f64)> = Vec::new();
         // the crossings held only by the walls beyond the edge's ends, and the open faces with
         // a crossing not held: such a face's edges are all mated, or all bridged
         let mut cut_off: Vec<(FaceId, (EdgeId, FaceId, f64))> = Vec::new();
         let mut unheld: BTreeSet<FaceId> = BTreeSet::new();
-        for &open in &self.shell_faces {
-            let (primary, mate) = face::faceuses(original, open)?;
-            for faceuse in [primary, mate].into_iter().flatten() {
-                for lu in eu::faceuse_loopuses(original, faceuse, false, None)? {
-                    for open_use in loopuse::edgeuses(original, lu, None, None)? {
-                        let Some(e) = eu::edge(original, open_use)? else {
-                            continue;
-                        };
-                        let wall = match eu::radial(original, open_use)? {
-                            Some(r) if r != open_use => eu::face(original, r)?,
-                            _ => None,
-                        };
-                        let Some(wall) = wall else {
-                            continue;
-                        };
-                        if wall == open || self.shell_faces.contains(&wall) || !seen.insert(e) {
-                            continue;
-                        }
-                        if !eu2::is_tangent_sector(
-                            kernel, original, open_use, tangency, false, true,
-                        )? {
-                            continue;
-                        }
-                        let Some(moved) = inset(original, wall)? else {
-                            continue;
-                        };
-                        // an edge whose decision fails is not decided: it keeps the
-                        // bridge, and the shell is refused for nothing the bridge needs
-                        let met = match super::reach::opening_crossing(
-                            kernel, original, open_use, &moved, &inset,
-                        ) {
-                            Ok(met) => met,
-                            Err(e) if e.is_cancelled() || e.is_unported() => return Err(e),
-                            Err(_) => None,
-                        };
-                        let Some(met) = met else {
-                            continue;
-                        };
-                        match met.held {
-                            Held::Clear => found.push((e, wall, met.reach)),
-                            Held::CutOff => cut_off.push((open, (e, wall, met.reach))),
-                            Held::No => {
-                                unheld.insert(open);
-                            }
-                        }
-                    }
+        for at in super::reach::smooth_openings(kernel, original, &self.shell_faces, tangency)? {
+            let Some(moved) = inset(original, at.wall)? else {
+                continue;
+            };
+            // an edge whose decision fails is not decided: it keeps the
+            // bridge, and the shell is refused for nothing the bridge needs
+            let met =
+                match super::reach::opening_crossing(kernel, original, at.open_use, &moved, &inset)
+                {
+                    Ok(met) => met,
+                    Err(e) if e.is_cancelled() || e.is_unported() => return Err(e),
+                    Err(_) => None,
+                };
+            let Some(met) = met else {
+                continue;
+            };
+            let found_at = (at.edge, at.wall, met.reach);
+            match met.held {
+                Held::Clear => found.push(found_at),
+                Held::CutOff => cut_off.push((at.open, found_at)),
+                Held::No => {
+                    unheld.insert(at.open);
                 }
             }
         }
@@ -1434,6 +1476,7 @@ impl OffsetExecutive {
                 "the margin is negative or not finite",
             ));
         }
+        let round = self.carries_round;
         match self.extended_surfaces.entry(base_key) {
             std::collections::btree_map::Entry::Occupied(entry) => Ok(entry.into_mut()),
             std::collections::btree_map::Entry::Vacant(entry) => {
@@ -1456,7 +1499,7 @@ impl OffsetExecutive {
                     )?
                 } else {
                     // (a margin of zero: the base itself)
-                    extension_of(kernel, base, margin)?
+                    extension_of(kernel, base, margin, round)?
                 };
                 Ok(entry.insert(extension))
             }
@@ -1530,7 +1573,7 @@ impl OffsetExecutive {
                 offset.offset_distance(),
                 brep.tolerance(),
             );
-            let (approximation, bound) = offset_sheet_surface(
+            let (approximation, bound, _) = offset_sheet_surface(
                 kernel,
                 offset,
                 approximation_tol_3d,
@@ -4536,7 +4579,10 @@ pub fn offset_fit_tolerance(asked: f64, distance: f64, body: f64) -> f64 {
 /// ([`crate::offset::construction::sheets::offset_fit_runs_away`]) needs more knots than its
 /// budget. Then the whole offset is built to [`offset_fit_tolerance`] (a ten-thousandth of
 /// the distance, up to 250 of the body's tolerances), its result stating that tolerance; `None`
-/// for any other body, which keeps its own.
+/// for any other body, which keeps its own. A face whose offset is a sheet proved to fold
+/// (`offset_proved_to_fold`) refuses the whole offset, so no net is fitted for it: a wall far
+/// thicker than a dense face curves was refused only after its net was fitted, most of the time
+/// the refusal took (#36794). `extended`: convex edges are extended.
 ///
 /// # Errors
 ///
@@ -4545,6 +4591,7 @@ pub fn runaway_fit_tolerance(
     kernel: &Kernel,
     original: &Brep,
     distance: f64,
+    extended: bool,
     open: &[FaceId],
 ) -> Result<Option<f64>> {
     let body = original.tolerance();
@@ -4568,6 +4615,9 @@ pub fn runaway_fit_tolerance(
         let Some(base) = nurb.gw_nurb() else {
             continue;
         };
+        if super::p2::offset_proved_to_fold(kernel, original, f, distance, extended)? {
+            continue;
+        }
         // at the body's tolerance, the one the build fits the same net to: it takes this one
         // again ([`crate::offset::construction::sheets::SampledNetMemo`])
         if crate::offset::construction::sheets::offset_fit_runs_away(kernel, base, distance, body)?
@@ -4603,6 +4653,28 @@ pub fn certified_offset_surface(
     // sheets are ([`offset_sheet_surface`]): an export of an imported degree-12 loft's offset spent
     // over a minute proving a net no one asked to be proved
     offset_sheet_surface(kernel, offset, tolerance, tolerance, kernel.uncertified())
+        .map(|(net, bound, _)| (net, bound))
+}
+
+/// [`certified_offset_surface`], and whether the net is its base's circles turned (#28775,
+/// `CertifiedOffset::circle_joints`): its every joint of full multiplicity, where the net is only
+/// `C0` in its parameter, is one of two kinds, and its normal turns across each exactly as the
+/// base's does. It is one of the base's circles, or a knot of the profile: a simple interior knot
+/// of a cubic profile becomes a full-multiplicity knot of the net along the profile, not an
+/// angular joint, and there the net holds the offset's one-sided derivatives (tangent continuous
+/// where the profile is, a crease only where the base's is). A general net's normal can turn at
+/// such a joint within its bound.
+///
+/// # Errors
+///
+/// Those of [`certified_offset_surface`].
+pub fn certified_offset_surface_with_joints(
+    kernel: &Kernel,
+    offset: &OffsetSurface,
+    tolerance: f64,
+) -> Result<(Surface, f64, bool)> {
+    // as [`certified_offset_surface`]: sampled with "Certify geometry" off
+    offset_sheet_surface(kernel, offset, tolerance, tolerance, kernel.uncertified())
 }
 
 /// [`certified_offset_surface`], or with `sampled` (a shell or a thicken with "Certify geometry"
@@ -4620,7 +4692,7 @@ fn offset_sheet_surface(
     tolerance: f64,
     coarsest: f64,
     sampled: bool,
-) -> Result<(Surface, f64)> {
+) -> Result<(Surface, f64, bool)> {
     // get SmOffsetSurface base (use extended surface if there is one)
     let base = offset
         .extended_base_surface()
@@ -4662,6 +4734,7 @@ fn offset_sheet_surface(
     let net =
         crate::nurbs::b_spline_surface::p1::BSplineSurface::from_nurb(made.surface.clone(), false);
     let distance = offset.offset_distance();
+    let circle_joints = made.circle_joints;
     if unproved {
         // the bound sampled, stated as it is: nothing proved to remember
         let sheet = crate::surface::offset_definition::sampled_sheet_surface(
@@ -4670,7 +4743,7 @@ fn offset_sheet_surface(
             distance,
             made.bound,
         )?;
-        return Ok((sheet, made.bound));
+        return Ok((sheet, made.bound, made.circle_joints));
     }
     // "Certify geometry" off (`Kernel::uncertified`): the bound the construction proved itself,
     // not proved again on the sheet. On: the bound the sheet's record states and its reader
@@ -4703,7 +4776,7 @@ fn offset_sheet_surface(
         distance,
         bound,
     )?;
-    Ok((sheet, bound))
+    Ok((sheet, bound, circle_joints))
 }
 
 /// The failure of p1 for `cause`, with the cause's status (that of the site it replaced).
@@ -5822,13 +5895,19 @@ fn held_uv_trims(brep: &Brep, f: FaceId) -> Result<Vec<(EdgeuseId, Curve)>> {
 /// The extension [`OffsetExecutive::get_create_extended_surface`] makes of `base` on a
 /// miss other than a thread's support: `base` itself for a margin of zero, else `base`
 /// (a blend as its net) extended `margin` past every side
-/// ([`super::reach::extended_by_margin`]). It reads nothing but its arguments, so a worker
-/// making a mate's intersection ahead makes the same one.
+/// ([`super::reach::carried_on_by_margin`], `round` its flag, the executive's
+/// `carries_round`). It reads nothing but its arguments, so a worker making a mate's
+/// intersection ahead makes the same one.
 ///
 /// # Errors
 ///
 /// Those of the extension.
-pub(super) fn extension_of(kernel: &Kernel, base: &Surface, margin: f64) -> Result<Surface> {
+pub(super) fn extension_of(
+    kernel: &Kernel,
+    base: &Surface,
+    margin: f64,
+    round: bool,
+) -> Result<Surface> {
     if margin == 0.0 {
         return Ok(base.clone());
     }
@@ -5841,7 +5920,7 @@ pub(super) fn extension_of(kernel: &Kernel, base: &Surface, margin: f64) -> Resu
         }
         _ => base,
     };
-    super::reach::extended_by_margin(kernel, base, margin)
+    super::reach::carried_on_by_margin(kernel, base, margin, round)
 }
 
 #[cfg(test)]
@@ -8815,7 +8894,9 @@ mod tests {
             .unwrap()
             .first_deriv
             .unwrap();
-        assert_eq!(stalled.length(), 0.0);
+        // no speed there: what is left is the direction the use leaves the point in, at the
+        // length a zero tangent is given (#33566)
+        assert!(stalled.length() < 1e-10, "{stalled:?}");
         keep_source_tolerances(&k, &original, u, e, &mut result, u, e, 1e-6).unwrap();
         assert_eq!(edge::tolerance(&result, e).unwrap(), 5e-4);
         assert_eq!(vertex::tolerance(&result, start).unwrap(), 1e-3);
@@ -9061,6 +9142,58 @@ mod tests {
             !rim_vertex_move_fits(&k, &cyl, side, seam, v, p_far).unwrap(),
             "B-spline neighbour outside tolerance must be refused"
         );
+    }
+
+    /// (#36794) No net is fitted for a face whose offset is proved to fold: the parabola
+    /// `(-10, 0), (0, 10), (10, 0)`, its apex radius 10, offset by 11 towards its centre. Away
+    /// from it the same distance does not fold, and its net is fitted and kept.
+    #[test]
+    fn a_folding_face_is_not_fitted_before_it_is_refused() {
+        use crate::nurbs::b_spline_surface::p1::BSplineSurface;
+        use crate::nurbs::math::CPoint;
+        use crate::nurbs::srf_basic::Surface as Nurb;
+        use crate::offset::construction::sheets::sampled_net_memo_stats;
+        use crate::offset::offset_executive::p2::{offset_brep_simple, OffsetOptions};
+        let rows = [(-10.0, 0.0), (0.0, 10.0), (10.0, 0.0)]
+            .map(|(x, y)| [0.0, 20.0].map(|z| CPoint::new(x, y, z, 1.0)).to_vec())
+            .to_vec();
+        let net = Nurb::new(
+            rows,
+            2,
+            1,
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            vec![0.0, 0.0, 1.0, 1.0],
+        )
+        .unwrap();
+        let surface = Surface::from(BSplineSurface::from_nurb(net, false));
+        // a sheet has no outside: which way a distance's sign goes is the offset's to say, so the
+        // offset itself is asked whether it folds
+        let mut folding = 0;
+        for distance in [11.0, -11.0, 9.0, -9.0] {
+            let mut k = Kernel::default();
+            let (mut sheet, _) =
+                crate::topology::brep::sheet::sheet_of(&mut k, surface.clone(), &[], &[], 1e-6)
+                    .unwrap();
+            let coarse = runaway_fit_tolerance(&k, &sheet, distance, true, &[]).unwrap();
+            assert_eq!(coarse, None);
+            let fitted = sampled_net_memo_stats(&k).0;
+            let options = OffsetOptions {
+                distance,
+                extend_convex_edges: true,
+                merge_results: true,
+            };
+            let made = offset_brep_simple(&mut k, &mut sheet, options);
+            let folds = made.is_err_and(|e| {
+                matches!(
+                    e.root_cause().failure().map(|f| &f.reason),
+                    Some(crate::error::Reason::Offset(OffsetFailure::Folds { largest, .. }))
+                        if (largest - 10.0).abs() < 1e-9
+                )
+            });
+            assert_eq!(fitted, usize::from(!folds), "an offset by {distance}");
+            folding += usize::from(folds);
+        }
+        assert_eq!(folding, 1, "only 11 towards the centre passes the radius");
     }
 
     /// "Certify geometry" off, the net standing in for an implicit offset is sampled, as a

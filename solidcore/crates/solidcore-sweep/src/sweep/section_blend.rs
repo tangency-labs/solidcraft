@@ -234,7 +234,12 @@ pub fn chain_frames_outward(
         let w = outward_in(k, lazy, e, f, near.parameter)?;
         let surf = face::p2::surface(lazy.get(), f)?
             .ok_or_else(|| invalid("the support face has no surface"))?;
-        frame_at(k, surf, point, w)
+        // Leaving outward, the shape read is the face's own, on its side of the edge.
+        let curve = edge::evaluation_curve(lazy.get(), e)?
+            .ok_or_else(|| invalid("a chain edge without a curve"))?;
+        let ivl = edge::interval(lazy.get(), e)?;
+        let along_in_edge = along_in_edge(k, &curve, &ivl, near.parameter);
+        frame_at(k, surf, point, w, SpanSide::Material { along_in_edge })
     };
 
     let mut out = Vec::new();
