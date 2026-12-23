@@ -1137,7 +1137,7 @@ pub(crate) fn lay_text_with_missing_in(
                 };
                 let up = Vec2::new(-dir.y, dir.x);
                 let noise = height * GLYPH_NOISE_FRACTION;
-                let outline = |origin: Vec2, rise: f64| {
+                let outline = |origin: Vec2, dir: Vec2, up: Vec2, rise: f64| {
                     let map = Box::new(move |gx: f32, gy: f32| {
                         let (gx, gy) = (f64::from(gx) * face_scale, f64::from(gy) * face_scale);
                         origin + dir * (gx + gy * face_shear) + up * (gy + rise)
@@ -1147,11 +1147,12 @@ pub(crate) fn lay_text_with_missing_in(
                     ob.finish();
                     ob.loops
                 };
-                let mut loops = outline(origin, rise);
-                // Asked of the glyph at the sketch's origin, so every copy of a letter gets the
-                // same answer and it is worked out once.
-                if let Some(how) = text_corners::corner_for(&outline(Vec2::ZERO, 0.0), noise, height)?
-                    && let Some(cut) = text_corners::cut(&loops, noise, how)
+                let mut loops = outline(origin, dir, up, rise);
+                // Asked of the glyph upright at the sketch's origin, so every copy of a letter gets
+                // the same answer, whatever way it faces, and it is worked out once.
+                let upright = outline(Vec2::ZERO, Vec2::X, Vec2::new(0.0, 1.0), 0.0);
+                if let Some(how) = text_corners::corner_for(&upright, noise, height)?
+                    && let Some(cut) = text_corners::cut_as(&upright, &loops, noise, how)
                 {
                     loops = cut;
                 }
@@ -1615,6 +1616,41 @@ mod tests {
                 assert_eq!(text_corners::cut(&loops, metrics.cap * GLYPH_NOISE_FRACTION, text_corners::Cut::shortest(corner)), None, "{letter}");
             }
         }
+    }
+
+    /// A letter's direction has no part in whether it needs a corner, so turned copies share the
+    /// upright letter's answer and are cut as it is.
+    #[test]
+    fn turned_copies_of_a_letter_share_one_answer() {
+        let font = concat!(env!("CARGO_MANIFEST_DIR"), "/../engine/src/tests/fixtures/text-tight-curves.otf");
+        let data = crate::fonts::font_data(Some(font)).unwrap();
+        let (height, style) = (5.0, TextStyle::default());
+        let lay = |degrees: f64| {
+            let (geom, ..) = lay_text_in(&[], &data, false, "M", Vec2::ZERO, height, degrees.to_radians(), &style, None).unwrap();
+            let source = LinkSource::Text {
+                text: String::new(),
+                at: Vec2::ZERO,
+                height,
+                angle: 0.0,
+                font: None,
+                style: Default::default(),
+                exprs: Default::default(),
+            };
+            let mut sketch = Sketch::default();
+            sketch.add_link(LinkKind::Text, source, &geom).unwrap();
+            let profiles = crate::profiles::without_text_counters(&sketch, crate::profiles::find_profiles(&sketch));
+            (geom.len(), profiles.iter().map(|p| p.region.area()).sum::<f64>())
+        };
+        let before = text_corners::WORKED_OUT.get();
+        let (curves, area) = lay(0.0);
+        // As drawn M has thirteen segments: corners add to them.
+        assert!(curves > 13, "{curves}");
+        for degrees in [17.0, 45.0, 90.0, 137.0, 180.0, -60.0] {
+            let (turned_curves, turned_area) = lay(degrees);
+            assert!(turned_curves > 13, "{degrees}: {turned_curves}");
+            assert!((turned_area - area).abs() < 1e-4 * area, "{degrees}: {turned_area} (upright {area})");
+        }
+        assert_eq!(text_corners::WORKED_OUT.get() - before, 1);
     }
 
     #[test]

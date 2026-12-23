@@ -51,7 +51,25 @@ const KEPT: usize = 4096;
 /// The outline `loops` of one glyph with its too tight curves cut to corners that stay within
 /// `noise` of them; `None` where no curve is cut.
 pub(crate) fn cut(loops: &[Vec<Seg2>], noise: f64, how: Cut) -> Option<Vec<Vec<Seg2>>> {
-    let mut any = false;
+    let (out, curves) = cut_curves(loops, noise, how);
+    (!curves.is_empty()).then_some(out)
+}
+
+/// [`cut`] of the glyph `turned` with the answer found for it `upright`: `None`, leaving the letter
+/// as drawn, unless the same curves, by contour and place in it, are cut in both. The boxes the cut
+/// is checked with turn with the letter, so a turned one can come out differently.
+pub(crate) fn cut_as(upright: &[Vec<Seg2>], turned: &[Vec<Seg2>], noise: f64, how: Cut) -> Option<Vec<Vec<Seg2>>> {
+    if !upright.iter().map(Vec::len).eq(turned.iter().map(Vec::len)) {
+        return None;
+    }
+    let (_, wanted) = cut_curves(upright, noise, how);
+    let (out, curves) = cut_curves(turned, noise, how);
+    (!curves.is_empty() && curves == wanted).then_some(out)
+}
+
+/// The outline with the cut made, and the curves it cut: each one's contour and place there.
+fn cut_curves(loops: &[Vec<Seg2>], noise: f64, how: Cut) -> (Vec<Vec<Seg2>>, Vec<(usize, usize)>) {
+    let mut curves = Vec::new();
     let mut out = Vec::with_capacity(loops.len());
     for (index, contour) in loops.iter().enumerate() {
         let mut others: Vec<Vec<Seg2>> = loops.iter().enumerate().filter(|(i, _)| *i != index).map(|(_, l)| l.clone()).collect();
@@ -70,7 +88,7 @@ pub(crate) fn cut(loops: &[Vec<Seg2>], noise: f64, how: Cut) -> Option<Vec<Vec<S
                 None
             };
             if let Some(pieces) = pieces {
-                any = true;
+                curves.push((index, at));
                 cleaned.extend(pieces);
             } else {
                 cleaned.push(*segment);
@@ -78,7 +96,13 @@ pub(crate) fn cut(loops: &[Vec<Seg2>], noise: f64, how: Cut) -> Option<Vec<Vec<S
         }
         out.push(cleaned);
     }
-    any.then_some(out)
+    (out, curves)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many answers [`corner_for`] has worked out, not found kept, on this thread.
+    pub(crate) static WORKED_OUT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The corners the glyph `loops`, `height` mm high, needs to extrude: `None` when the kernel
@@ -98,6 +122,8 @@ pub(crate) fn corner_for(loops: &[Vec<Seg2>], noise: f64, height: f64) -> Result
     if let Some(known) = answers.lock().ok().and_then(|a| a.get(&key).copied()) {
         return Ok(known);
     }
+    #[cfg(test)]
+    WORKED_OUT.set(WORKED_OUT.get() + 1);
     let answer = find_corner(loops, noise, height)?;
     if let Ok(mut answers) = answers.lock() {
         if answers.len() >= KEPT {
