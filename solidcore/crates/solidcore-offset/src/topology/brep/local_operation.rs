@@ -66,6 +66,7 @@
 //! lifts to one edge, where it was refused as a seam opened.
 
 use crate::math::det;
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::blend::fillet_section::interval::Ivl;
@@ -1592,15 +1593,33 @@ pub(crate) fn local_operation_for_thread(
                 .is_some_and(|s| matches!(s.kind(), SurfaceKind::Cone(_) | SurfaceKind::Torus(_)))
         })
         .then(|| surfaces.clone());
-    let refused = match attempted(
+    // (not upstream, tangency-labs/solidcraft#36673) moved edges end on the kept edge of two
+    // faces that meet nearly tangentially first; refused so, the operation is tried as it was
+    // before, and its result or refusal is the one given.
+    let blunt_end = Cell::new(false);
+    let before = surfaces.clone();
+    let first = attempted(
         k,
         b,
         faces,
         surfaces,
         notifications,
-        Attempt::AsGiven,
+        Attempt::BluntEndsExact(&blunt_end),
         rounded_seam_joined,
-    ) {
+    );
+    let first = match first {
+        Err(e) if blunt_end.get() && !e.is_cancelled() => attempted(
+            k,
+            b,
+            faces,
+            before,
+            notifications,
+            Attempt::AsGiven,
+            rounded_seam_joined,
+        ),
+        r => r,
+    };
+    let refused = match first {
         Ok(Some(())) => return Ok(()),
         Ok(None) => {
             return Err(broken(
@@ -1641,7 +1660,11 @@ pub(crate) fn local_operation_for_thread(
 
 /// How [`local_operation`] tries to build.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Attempt {
+enum Attempt<'a> {
+    /// As given, each moved edge ended on the kept edge of two faces that meet nearly
+    /// tangentially at its end ([`OffsetExecutive::set_exact_blunt_ends`]); the cell tells
+    /// whether one was.
+    BluntEndsExact(&'a Cell<bool>),
     /// The faces' surfaces and seams as they came in.
     AsGiven,
     /// Periodic cone and cylinder seams turned clear of features first ([`clear_cone_seams`]),
@@ -1663,7 +1686,7 @@ fn attempted(
     faces: &[FaceId],
     surfaces: Vec<Surface>,
     notifications: &mut OffsetNotifications<'_>,
-    attempt: Attempt,
+    attempt: Attempt<'_>,
     rounded_seam_joined: bool,
 ) -> Result<Option<()>> {
     use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
@@ -1744,7 +1767,7 @@ fn local_operation_on(
     faces: &[FaceId],
     surfaces: Vec<Surface>,
     notifications: &mut OffsetNotifications<'_>,
-    attempt: Attempt,
+    attempt: Attempt<'_>,
     rounded_seam_joined: bool,
 ) -> Result<Option<()>> {
     // (not upstream) the input as it was before anything changes, its standing measured only
@@ -1990,6 +2013,9 @@ fn local_operation_on(
     }
     executive.set_local_surfaces(&all_faces, new_list, &moved);
     executive.set_eliminated_bands(&bands);
+    if matches!(attempt, Attempt::BluntEndsExact(_)) {
+        executive.set_exact_blunt_ends();
+    }
     // the shell faces get copied without being offset: none
     executive.set_shell_faces(&[]);
     // extend/intersect to fill new convex edge gaps rather than adding a fillet
@@ -2013,6 +2039,9 @@ fn local_operation_on(
     // whose status is then `SM_ERR`) the offset's error is the operation's, with its own
     // status and reason, as the reach's and the final gate's refusals are
     let offset = executive.do_extended_offset(k, Some(&mut *b), notifications);
+    if let Attempt::BluntEndsExact(made) = attempt {
+        made.set(executive.blunt_end_made());
+    }
     drop(executive);
     let new_brep = offset.and_then(|mut new_brep| {
         // the offset B-rep's objects carry what the offset gave them

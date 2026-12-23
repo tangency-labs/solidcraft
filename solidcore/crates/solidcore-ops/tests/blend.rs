@@ -742,6 +742,56 @@ fn a_finish_judge_runs_as_the_blend_runs_and_never_refuses_a_valid_result() {
     assert_eq!(b.counts().unwrap()[0], 6, "the body as it was");
 }
 
+/// tangency-labs/solidcraft#31451: a refused round's size is judged as the caller keeps its build,
+/// and the refusal is the blend's still. A wall 30 x 2 x 10, both its top edges rounded 1.5: the
+/// two rounds overlap on the 2 wide top, where each has 1 by hand: the size named builds and is
+/// under the 1.5 asked (the kernel names 1 to within the part's tolerance). A judge that takes
+/// this thread's failure code, and one that panics, leave the code of the kernel's refusal, and
+/// cannot say, so the size that builds is named.
+#[test]
+fn a_judge_of_the_size_named_leaves_the_refusal_as_it_was() {
+    use solidcore_ops::body::FinishJudge;
+    use solidcore_ops::session::take_failure_code;
+    use solidcore_ops::FailureCode;
+
+    #[allow(clippy::needless_pass_by_value, clippy::unnecessary_wraps)]
+    fn takes_the_code(_: Body) -> Option<bool> {
+        let _ = take_failure_code();
+        None
+    }
+    #[allow(clippy::needless_pass_by_value, clippy::unnecessary_wraps)]
+    fn panics(_: Body) -> Option<bool> {
+        panic!("a judge that panics")
+    }
+    for judge in [takes_the_code as fn(Body) -> Option<bool>, panics] {
+        let wall = make_box([0.0; 3], [30.0, 2.0, 10.0]).unwrap();
+        let top = solidcore_ops::pick::edges(&wall, &[[15.0, 0.0, 10.0], [15.0, 2.0, 10.0]], 1e-3)
+            .unwrap()
+            .unwrap();
+        let options = BlendOptions {
+            judge: Some(FinishJudge(judge)),
+            ..BlendOptions::default()
+        };
+        let _ = take_failure_code();
+        let refused = blend_with(
+            &wall,
+            Blend::Round,
+            &top,
+            &[1.5; 2],
+            &[],
+            Corners::Filled,
+            options,
+        )
+        .unwrap_err();
+        let code = take_failure_code().unwrap();
+        assert_ne!(code.kind, FailureCode::OPS, "the kernel's refusal: {code}");
+        let Error::TooLarge { size, builds, .. } = refused else {
+            panic!("{refused:?}")
+        };
+        assert!(builds && size > 0.0 && size < 1.5, "{size}, {builds}");
+    }
+}
+
 #[test]
 fn unequal_upright_and_bottom_rounds_close_all_four_corners() {
     use solidcore_ops::continuity::ContinuityTolerances;
@@ -18089,6 +18139,55 @@ fn spandrel(r: f64) -> (f64, f64) {
     )
 }
 
+/// The top and front of a box share one edge. The app supplies that edge alone
+/// (#36397). The other six edges of the two faces remain sharp, though four
+/// shorten by the radius. Test interior points clear of those shortened ends.
+#[test]
+fn one_shared_edge_round_leaves_the_other_six_boundaries_sharp() {
+    all_fixes();
+    for ([x, y, z], radius) in [([30.0; 3], 3.0), ([40.0, 30.0, 10.0], 2.0)] {
+        let body = make_box([0.0; 3], [x, y, z]).unwrap();
+        let pick = [x / 2.0, 0.0, z];
+        let edge = edge_at(&body, pick);
+        blend(
+            &body,
+            Blend::Round,
+            &[edge],
+            &[radius],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+        body.check_solid().unwrap();
+        let expected = x * y * z - x * spandrel(radius).0;
+        assert!((volume(&body) - expected).abs() < 1e-6);
+        let (record, order) = body.to_record().unwrap();
+        assert_eq!(record.faces.len(), 7);
+        let planar = |face| body.face_plane_normal(&order, face).unwrap().is_some();
+        assert_eq!((0..7).filter(|&i| planar(i)).count(), 6);
+        let query = solidcore_ops::query::Query::new(&record);
+        let sharp = |[a, b, c]: [f64; 3]| {
+            let p = solidcore_record::Vec3::new(a, b, c);
+            (0..record.edges.len()).any(|i| {
+                query.edge_distance(i, p, 1e-8).is_some_and(|d| d < 1e-7)
+                    && solidcore_ops::datum::edge_line(&record, i).is_ok()
+                    && matches!(query.edge_faces(i).as_slice(), [f, g] if planar(*f) && planar(*g))
+            })
+        };
+        assert!(!sharp(pick));
+        for p in [
+            [0.0, y / 2.0, z],
+            [x, y / 2.0, z],
+            [x / 2.0, y, z],
+            [0.0, 0.0, z / 2.0],
+            [x, 0.0, z / 2.0],
+            [x / 2.0, 0.0, 0.0],
+        ] {
+            assert!(sharp(p), "expected a sharp edge at {p:?}");
+        }
+    }
+}
+
 /// Resize the round made at native faces `made` of `b` (the first picked) to `r`, checked as a
 /// closed valid solid: its volume, and how many faces the chain held.
 fn resized(b: &Body, made: &[usize], r: f64) -> (f64, usize, usize) {
@@ -33347,6 +33446,115 @@ mod pinched_floor {
     }
 }
 
+/// tangency-labs/solidcraft#34107: rounding the rim of an off-axis cylinder cut (`r = 15`,
+/// `z = 10.1`) through a sphere (`R = 25` at origin) must succeed at `r = 2`, `r = 6`, and
+/// `r = 8` (instead of refusing `r = 6` and `r = 8` with `TooLarge { size: 3.714875 }` where
+/// the cylinder's seam at `x = +15, z = 10.1` falls completely inside the blend band past
+/// `r = 297.99 / 80 = 3.724875`), and its volume must be invariant under placing the cylinder
+/// seam in the top gap or rotating the sphere's seam.
+#[test]
+#[allow(clippy::disallowed_methods)] // exact intersection-curve coordinates for edge picking
+fn issue_34107_round_cut_rim_through_sphere_past_seam() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::sweep::{extrude, Curve, DraftCorner};
+    use solidcore_ops::{make_sphere, BooleanOp};
+    use std::f64::consts::TAU;
+
+    all_fixes();
+
+    let make_body = |rotate_sphere_z: bool, cyl_ref: [f64; 3]| {
+        let sphere = make_sphere([0.0, 0.0, 0.0], 25.0).unwrap();
+        if rotate_sphere_z {
+            sphere
+                .transform(&[
+                    [0.0, -1.0, 0.0, 0.0],
+                    [1.0, 0.0, 0.0, 0.0],
+                    [0.0, 0.0, 1.0, 0.0],
+                    [0.0, 0.0, 0.0, 1.0],
+                ])
+                .unwrap();
+        }
+        let cyl = extrude(
+            &[Curve::Arc {
+                center: [0.0, -30.0, 10.1],
+                axis: [0.0, 1.0, 0.0],
+                reference: cyl_ref,
+                radius: 15.0,
+                start: 0.0,
+                end: TAU,
+            }],
+            [0.0, 1.0, 0.0],
+            60.0,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap();
+        boolean(sphere, cyl, BooleanOp::Subtract).unwrap().unwrap()
+    };
+
+    // Exact points on the sphere-cylinder intersection curve x^2+y^2+z^2=625, x^2+(z-10.1)^2=225:
+    let rim_pt = |z: f64, sx: f64, sy: f64| -> [f64; 3] {
+        let x = sx * (225.0 - (z - 10.1) * (z - 10.1)).sqrt();
+        let y = sy * (502.01 - 20.2 * z).sqrt();
+        [x, y, z]
+    };
+
+    let all_picks = [
+        rim_pt(20.0, 1.0, 1.0),
+        rim_pt(20.0, -1.0, 1.0),
+        rim_pt(10.1, -1.0, 1.0),
+        rim_pt(20.0, 1.0, -1.0),
+        rim_pt(20.0, -1.0, -1.0),
+    ];
+
+    let mut prev_vol = f64::INFINITY;
+    for r in [2.0_f64, 6.0, 8.0] {
+        let round_variant = |rotate_sphere: bool, cyl_ref: [f64; 3], label: &str| {
+            let body = make_body(rotate_sphere, cyl_ref);
+            let mut edges = solidcore_ops::pick::edges(&body, &all_picks, 1e-4)
+                .unwrap()
+                .unwrap();
+            edges.sort_unstable();
+            edges.dedup();
+            assert!(!edges.is_empty(), "r={r} ({label}): picked no rim edges");
+            blend(&body, Blend::Round, &edges, &[r], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("r={r} ({label}) failed: {e:?}"));
+            let report = body.check(CheckLevel::All).unwrap();
+            assert!(
+                report.is_valid(),
+                "r={r} ({label}): invalid body: {}",
+                report.text
+            );
+            assert_eq!(
+                body.solid_count().unwrap(),
+                1,
+                "r={r} ({label}): expected 1 solid"
+            );
+            volume(&body)
+        };
+
+        let v_default = round_variant(false, [1.0, 0.0, 0.0], "default");
+        // Seam-invariance oracles: cylinder seam placed in the top gap (+Z), and sphere rotated 90° about Z.
+        let v_cyl_gap = round_variant(false, [0.0, 0.0, 1.0], "cyl seam in gap");
+        let v_rot_sphere = round_variant(true, [1.0, 0.0, 0.0], "rotated sphere");
+
+        assert!(
+            (v_default - v_cyl_gap).abs() < 1e-3,
+            "r={r}: default volume {v_default:.6} vs cyl-in-gap {v_cyl_gap:.6}"
+        );
+        assert!(
+            (v_default - v_rot_sphere).abs() < 1e-3,
+            "r={r}: default volume {v_default:.6} vs rotated-sphere {v_rot_sphere:.6}"
+        );
+        assert!(
+            v_default > 0.0 && v_default < prev_vol,
+            "r={r}: expected strictly decreasing positive volume, got {v_default} vs prev {prev_vol}"
+        );
+        prev_vol = v_default;
+    }
+}
+
 /// T-6526: a concave round where a cylinder R11 stands out of a block's front face, the
 /// cylinder's ends rounded R3 into the block's end faces. The round's chain runs along the
 /// cylinder, then on along each end's rim round (a torus) down to the end face x = -50 (and
@@ -34679,4 +34887,261 @@ fn a_cancel_during_the_chamfer_through_a_bore_stands() {
     assert_eq!(r, Err(Error::Cancelled));
     assert_eq!(token.polls(), Some(m + 1), "polled after the cancel");
     assert_eq!(volume(&b), before, "cancelled, yet changed");
+}
+
+/// Asserts that `members` form a single connected closed cycle of at least two edges on `part`.
+fn assert_closed_edge_loop(part: &Body, members: &[usize], ctx: &str) {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    assert!(
+        members.len() >= 2,
+        "{ctx}: expected a closed chain of at least 2 edges, got {members:?}"
+    );
+    let (_k, brep) = kernel_copy(part);
+    let edges = brep.edge_list();
+    let mut adj: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+    for &idx in members {
+        let e = edges[idx];
+        let v0 = edge::start_vertex(&brep, e).unwrap().unwrap().index();
+        let v1 = edge::end_vertex(&brep, e).unwrap().unwrap().index();
+        assert_ne!(v0, v1, "{ctx}: edge {idx} is a self-loop");
+        adj.entry(v0).or_default().push(v1);
+        adj.entry(v1).or_default().push(v0);
+    }
+    assert!(
+        adj.values().all(|nbrs| nbrs.len() == 2),
+        "{ctx}: expected every vertex in {members:?} to have degree 2, got {adj:?}"
+    );
+    let start = *adj.keys().next().unwrap();
+    let mut visited = BTreeSet::new();
+    let mut stack = vec![start];
+    while let Some(v) = stack.pop() {
+        if visited.insert(v) {
+            for &nxt in &adj[&v] {
+                if !visited.contains(&nxt) {
+                    stack.push(nxt);
+                }
+            }
+        }
+    }
+    assert_eq!(
+        visited.len(),
+        adj.len(),
+        "{ctx}: chain {members:?} is not a single connected cycle ({adj:?})"
+    );
+}
+
+/// A concave R40 vertical wall meeting an R70 horizontal cylinder dome, rounded at R6, forms a
+/// double-curved NURBS blend tangent to the dome along x = 0, z = 30. A horizontal R13 cylinder
+/// boss along -Y whose top generatrix meets that NURBS blend within B-rep tolerance (perturbed by
+/// -1e-7 mm, 100x tighter than the 1e-5 mm model tolerance, matching typical NURBS fitting or
+/// sketch-solver residuals) opens a `sqrt(2 R gap)` hyperbola gap between the offset surfaces
+/// wider than `c6_compute_point_values`'s `1e-3` probe step. Rounding the boss's closed concave
+/// tangent chain at r = 1 and r = 2 must step past the gap onto the true branch, matching the
+/// exact-tangency body's volume.
+#[test]
+fn a_closed_tangent_chain_pinching_on_a_nurbs_blend_builds() {
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+    all_fixes();
+
+    let build_base = |boss_z: f64| -> Body {
+        let block = make_box([-24.0, -22.0, 0.0], [48.0, 27.0, 40.0]).unwrap();
+        let wall_cut = make_cylinder([0.0, -52.0, -1.0], 40.0, 42.0).unwrap();
+        let walled = boolean(block, wall_cut, BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+
+        let dome_circle = Curve::Arc {
+            center: [0.0, -25.0, -40.0],
+            axis: [0.0, 1.0, 0.0],
+            reference: [1.0, 0.0, 0.0],
+            radius: 70.0,
+            start: 0.0,
+            end: 2.0 * PI,
+        };
+        let dome = extrude(
+            &[dome_circle],
+            [0.0, 1.0, 0.0],
+            35.0,
+            0.0,
+            DraftCorner::Round,
+            true,
+        )
+        .unwrap();
+        let body = boolean(walled, dome, BooleanOp::Intersect)
+            .unwrap()
+            .unwrap();
+        let rim = nearest_edge(&body, [0.0, -12.0, 30.0]);
+        blend(&body, Blend::Round, &[rim], &[6.0], &[], Corners::Filled).unwrap();
+
+        let boss_circle = Curve::Arc {
+            center: [0.0, -2.0, boss_z],
+            axis: [0.0, 1.0, 0.0],
+            reference: [1.0, 0.0, 0.0],
+            radius: 13.0,
+            start: 0.0,
+            end: 2.0 * PI,
+        };
+        let boss = extrude(
+            &[boss_circle],
+            [0.0, -1.0, 0.0],
+            26.0,
+            0.0,
+            DraftCorner::Round,
+            true,
+        )
+        .unwrap();
+        boolean(body, boss, BooleanOp::Union).unwrap().unwrap()
+    };
+
+    let exact_base = build_base(17.0);
+    let exact_base_vol = volume(&exact_base);
+    let mut exact_added = Vec::new();
+    for r in [1.0_f64, 2.0] {
+        let part = exact_base.copy().unwrap();
+        let seed = nearest_edge(&part, [13.0, -14.17, 17.0]);
+        let chain = tangent_chain(&part, None, &[seed], &[], 10.0_f64.to_radians()).unwrap();
+        assert_closed_edge_loop(&part, &chain.members, &format!("exact r = {r}"));
+        let radii = vec![r; chain.members.len()];
+        blend(
+            &part,
+            Blend::Round,
+            &chain.members,
+            &radii,
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+        exact_added.push(volume(&part) - exact_base_vol);
+    }
+
+    let base = build_base(17.0 - 1.0e-7);
+    let base_vol = volume(&base);
+    for (idx, r) in [1.0_f64, 2.0].into_iter().enumerate() {
+        let part = base.copy().unwrap();
+        let seed = nearest_edge(&part, [13.0, -14.17, 17.0]);
+        let chain = tangent_chain(&part, None, &[seed], &[], 10.0_f64.to_radians()).unwrap();
+        assert_closed_edge_loop(&part, &chain.members, &format!("perturbed r = {r}"));
+        let radii = vec![r; chain.members.len()];
+        let made = blend(
+            &part,
+            Blend::Round,
+            &chain.members,
+            &radii,
+            &[],
+            Corners::Filled,
+        )
+        .unwrap_or_else(|e| panic!("r = {r}: {e:?}"));
+        assert!(
+            made.dropped.iter().all(|&d| !d),
+            "r = {r}: dropped {:?}",
+            made.dropped
+        );
+        let report = part.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "r = {r}: {}", report.text);
+        assert!(part.is_manifold_solid().unwrap(), "r = {r}");
+        part.check_solid().unwrap();
+        let added = volume(&part) - base_vol;
+        let want = exact_added[idx];
+        assert!(
+            (added - want).abs() < 1.0e-3,
+            "r = {r}: added {added} vs exact {want}"
+        );
+    }
+}
+
+/// A horizontal R13 cylinder boss whose axis is tilted by 1e-5 deg (50,000x smaller than
+/// `ANG_TOL_DEG`, 10x larger than `EFF_ZERO_SQRT`) meets a flat-topped block's R6 top-front round
+/// at a 4-edge tangent pinch vertex at (0, -6, 30). Because the side normals differ by 1e-5 deg >
+/// 1e-6 deg, `pinched_across_smooth_edges` previously rejected the pinch and refused the fillet;
+/// with the kernel angular tolerance bound (`ANG_TOL_DEG`), the pinch classifies cleanly and
+/// rounds at r = 1, 2, 3 match the untilted tangent boss's volume.
+#[test]
+fn a_tangent_pinch_across_a_slightly_off_normal_smooth_edge_builds() {
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+    all_fixes();
+
+    let build_base = |tilt_deg: f64| -> Body {
+        let block = make_box([-20.0, -12.0, 0.0], [40.0, 22.0, 30.0]).unwrap();
+        let rim = nearest_edge(&block, [0.0, -12.0, 30.0]);
+        blend(&block, Blend::Round, &[rim], &[6.0], &[], Corners::Filled).unwrap();
+
+        let alpha = tilt_deg.to_radians();
+        let (sa, ca) = (det::sin(alpha), det::cos(alpha));
+        // Point on the boss cylinder at angle +90 deg from +X is exactly (0, -6, 30); moving
+        // into +Y (back into the block) slopes downward below z = 30.
+        let axis = [0.0, -ca, sa];
+        let p_pinch_center = [0.0, -6.0 - 13.0 * sa, 30.0 - 13.0 * ca];
+        // Start 4 mm inside the block along -axis (+Y), extrude 22 mm along +axis (-Y).
+        let start_center = [
+            p_pinch_center[0] - 4.0 * axis[0],
+            p_pinch_center[1] - 4.0 * axis[1],
+            p_pinch_center[2] - 4.0 * axis[2],
+        ];
+        let boss_circle = Curve::Arc {
+            center: start_center,
+            axis,
+            reference: [1.0, 0.0, 0.0],
+            radius: 13.0,
+            start: 0.0,
+            end: 2.0 * PI,
+        };
+        let boss = extrude(&[boss_circle], axis, 22.0, 0.0, DraftCorner::Round, true).unwrap();
+        boolean(block, boss, BooleanOp::Union).unwrap().unwrap()
+    };
+
+    let exact_base = build_base(0.0);
+    let exact_base_vol = volume(&exact_base);
+    let mut exact_added = Vec::new();
+    for r in [1.0_f64, 2.0, 3.0] {
+        let part = exact_base.copy().unwrap();
+        let seed = nearest_edge(&part, [13.0, -12.0, 17.0]);
+        let chain = tangent_chain(&part, None, &[seed], &[], 10.0_f64.to_radians()).unwrap();
+        assert_closed_edge_loop(&part, &chain.members, &format!("untilted r = {r}"));
+        let radii = vec![r; chain.members.len()];
+        blend(
+            &part,
+            Blend::Round,
+            &chain.members,
+            &radii,
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+        exact_added.push(volume(&part) - exact_base_vol);
+    }
+
+    let base = build_base(1.0e-5);
+    let base_vol = volume(&base);
+    for (idx, r) in [1.0_f64, 2.0, 3.0].into_iter().enumerate() {
+        let part = base.copy().unwrap();
+        let seed = nearest_edge(&part, [13.0, -12.0, 17.0]);
+        let chain = tangent_chain(&part, None, &[seed], &[], 10.0_f64.to_radians()).unwrap();
+        assert_closed_edge_loop(&part, &chain.members, &format!("tilted r = {r}"));
+        let radii = vec![r; chain.members.len()];
+        let made = blend(
+            &part,
+            Blend::Round,
+            &chain.members,
+            &radii,
+            &[],
+            Corners::Filled,
+        )
+        .unwrap_or_else(|e| panic!("r = {r}: {e:?}"));
+        assert!(
+            made.dropped.iter().all(|&d| !d),
+            "r = {r}: dropped {:?}",
+            made.dropped
+        );
+        let report = part.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "r = {r}: {}", report.text);
+        assert!(part.is_manifold_solid().unwrap(), "r = {r}");
+        part.check_solid().unwrap();
+        let added = volume(&part) - base_vol;
+        let want = exact_added[idx];
+        assert!(
+            (added - want).abs() < 1.0e-1,
+            "r = {r}: added {added} vs exact {want}"
+        );
+    }
 }
