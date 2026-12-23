@@ -3221,6 +3221,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
             nf.sheet_walls = solidcraft_doc::sheet_walls(&s.doc, &before, &nf.kind, &nf.face_names, nf.component);
             nf.plain_face_names = false;
             nf.piece_face_names = false;
+            nf.exact_box_pick = false;
         }
     }
     // Hole edits refuse out-of-range drill tip angles (#9088), matching `solid.hole` while leaving
@@ -6891,6 +6892,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         slot.sheet_walls = new.sheet_walls;
         slot.plain_face_names = new.plain_face_names;
         slot.piece_face_names = new.piece_face_names;
+        slot.exact_box_pick = new.exact_box_pick;
         slot.param_names = param_names;
         if params.get("participants").is_some() || params.get("target_features").is_some() || targets_are_participants || all_touched {
             slot.participants = new.participants;

@@ -2254,6 +2254,9 @@ pub struct ModelState {
     /// The feature being built takes the first body whose box holds a pick that names no body
     /// (`Document::first_box_picks`).
     pub(crate) first_box_pick: bool,
+    /// The feature being built takes only a body whose box is the very nearest to such a pick
+    /// (`Feature::exact_box_pick`).
+    pub(crate) exact_box_pick: bool,
     /// Frame placements belong to the evaluator. A weak reference avoids a cycle through
     /// cached bodies' naming origins, which retain earlier model states.
     frame_bodies: std::sync::Weak<std::sync::Mutex<FrameBodies>>,
@@ -2531,6 +2534,7 @@ impl ModelState {
         // Every field named, so a new one is not left out.
         let ModelState {
             first_box_pick,
+            exact_box_pick,
             frame_bodies,
             fingerprint_texts,
             origin_frames,
@@ -2578,6 +2582,7 @@ impl ModelState {
         } = self;
         ModelState {
             first_box_pick: *first_box_pick,
+            exact_box_pick: *exact_box_pick,
             frame_bodies: frame_bodies.clone(),
             fingerprint_texts: fingerprint_texts.clone(),
             origin_frames: origin_frames.clone(),
@@ -6579,6 +6584,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         plain_face_names,
         piece_face_names,
         old_cap_names,
+        exact_box_pick,
         participants,
         participant_features,
         shell_piece_order,
@@ -6623,6 +6629,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         && *plain_face_names == b.plain_face_names
         && *piece_face_names == b.piece_face_names
         && *old_cap_names == b.old_cap_names
+        && *exact_box_pick == b.exact_box_pick
         && *participants == b.participants
         && *participant_features == b.participant_features
         && *shell_piece_order == b.shell_piece_order
@@ -18679,7 +18686,8 @@ pub(crate) fn body_at(st: &ModelState, body: &Option<crate::BodyName>, points: &
     }
     // A pick on the edge of its own body's box can lie a little outside that box, and inside the box
     // of a copy beside it (#37153): boxes as near within a pick's reach tie, and the surfaces decide.
-    let near = |b: &ModelBody, gap: f64| gap <= least + (b.body.size() * 1e-3).max(1e-6);
+    // A feature saved before that takes only a body whose box is the very nearest.
+    let near = |b: &ModelBody, gap: f64| gap <= least + if st.exact_box_pick { 0.0 } else { (b.body.size() * 1e-3).max(1e-6) };
     let mut tied: Vec<(usize, f64)> =
         st.bodies.iter().zip(&gaps).enumerate().filter(|(_, (b, gap))| near(b, **gap)).map(|(i, (_, gap))| (i, *gap)).collect();
     // Of bodies whose surfaces are as near, the one with the nearest box stays, then the first.
@@ -34494,6 +34502,8 @@ fn replay_planned(
         names
     };
     for (index, (src, mats, placement_count)) in plan.iter().enumerate() {
+        // The copies of a saved step are made on the body its pick was taken on, in a new pattern too.
+        st.exact_box_pick = src.exact_box_pick;
         if track_identity {
             record(&mut previous, &mut produced, st);
             if let Some(first) = mats.first() {
@@ -38166,6 +38176,7 @@ fn eval_feature(
     let _reported = kernel::held_kernel::feature_scope(&f.name);
     JOINED_TARGETS.with(|n| n.borrow_mut().clear());
     st.first_box_pick = doc.first_box_picks.contains(&f.id);
+    st.exact_box_pick = f.exact_box_pick;
     // A part scope (`*component:<id>`, T-6296) is read once, here, as the plain names every
     // other step takes ([`effective_participants`]).
     let scoped;

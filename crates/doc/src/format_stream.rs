@@ -3927,6 +3927,8 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
         #[serde(default)]
         require_sheet_faces: bool,
         #[serde(default)]
+        exact_box_pick: bool,
+        #[serde(default)]
         participants: Vec<String>,
         #[serde(default)]
         participant_features: Vec<crate::FeatureId>,
@@ -3971,6 +3973,7 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 piece_face_names: w.piece_face_names,
                 old_cap_names: w.old_cap_names,
                 require_sheet_faces: w.require_sheet_faces,
+                exact_box_pick: w.exact_box_pick,
                 participants: w.participants,
                 participant_features: w.participant_features,
                 shell_piece_order: w.shell_piece_order,
@@ -4028,6 +4031,8 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
         #[serde(default)]
         require_sheet_faces: bool,
         #[serde(default)]
+        exact_box_pick: bool,
+        #[serde(default)]
         participants: Vec<String>,
         #[serde(default)]
         participant_features: Vec<crate::FeatureId>,
@@ -4082,6 +4087,7 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 piece_face_names: w.piece_face_names,
                 old_cap_names: w.old_cap_names,
                 require_sheet_faces: w.require_sheet_faces,
+                exact_box_pick: w.exact_box_pick,
                 participants: w.participants,
                 participant_features: w.participant_features,
                 shell_piece_order: w.shell_piece_order,
@@ -4146,6 +4152,8 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
         #[serde(default)]
         require_sheet_faces: bool,
         #[serde(default)]
+        exact_box_pick: bool,
+        #[serde(default)]
         participants: Vec<String>,
         #[serde(default)]
         participant_features: Vec<crate::FeatureId>,
@@ -4190,6 +4198,7 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 piece_face_names: w.piece_face_names,
                 old_cap_names: w.old_cap_names,
                 require_sheet_faces: w.require_sheet_faces,
+                exact_box_pick: w.exact_box_pick,
                 participants: w.participants,
                 participant_features: w.participant_features,
                 shell_piece_order: w.shell_piece_order,

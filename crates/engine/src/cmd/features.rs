@@ -1791,6 +1791,7 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
         f.face_names = face_names;
         f.plain_face_names = false;
         f.piece_face_names = false;
+        f.exact_box_pick = false;
         f.profile_frame = profile_frame;
     }
     s.doc_mut().name_feature_inputs(id);
