@@ -564,6 +564,17 @@ pub fn runs_square_to(path: &[PathSpan], normal: Vec3, samples: usize, tol: f64)
         })
 }
 
+/// Whether `path` sets off square to `normal`, within `tol` (the sine of the angle): along a
+/// plane with that normal. `false` for an empty path, a zero normal, or a first span without a
+/// direction.
+#[must_use]
+pub fn starts_square_to(path: &[PathSpan], normal: Vec3, tol: f64) -> bool {
+    let start = path.first().and_then(PathSpan::tangents);
+    start
+        .zip(unit3(normal))
+        .is_some_and(|((t, _), n)| crate::vector::dot(n.into(), t.into()).abs() <= tol)
+}
+
 /// The closed `path`, some of whose spans lie in `plane`, begun instead at a joint where it
 /// leaves the plane: a profile on the plane, carried along a span lying in it, sweeps no volume,
 /// so its sweep starts where the path crosses the plane. Each run of spans in the plane has two
@@ -836,6 +847,10 @@ mod tests {
             1e-6
         ));
         assert!(!runs_square_to(&[], z, 16, 1e-6));
+        // At its start alone: the rising span sets off out of the plane, the circle in it.
+        assert!(starts_square_to(&[circle, rising], z, 1e-6));
+        assert!(!starts_square_to(&[rising, circle], z, 1e-6));
+        assert!(!starts_square_to(&[], z, 1e-6));
     }
 
     /// An arc of negative angle runs the other way round its axis, and its tangents say so:

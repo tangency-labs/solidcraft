@@ -1200,7 +1200,7 @@ mod imp {
     /// ([`from_where_it_leaves_the_plane`]), so which curve the path is given from does not matter.
     pub(crate) fn sweep(plane: &Plane, pieces: &[Piece], path: &[crate::PathSeg], translate: bool) -> Result<Body> {
         let carried = at_path_start(plane, pieces, path, translate)?;
-        let along = path.first().and_then(crate::PathSeg::tangents).is_some_and(|(t, _)| t.dot(carried.normal()).abs() <= 1e-6);
+        let along = cad_geom::path::starts_square_to(path, carried.normal(), 1e-6);
         if !translate
             && along
             && let Some(path) = from_where_it_leaves_the_plane(plane, pieces, path)?
