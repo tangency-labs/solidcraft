@@ -464,11 +464,15 @@ pub(crate) fn answer_cancelled_fronts(held: &mut std::collections::VecDeque<Cont
 /// ([`computes_ahead`]) other than a history step (a copy has none), a sketch step (the window
 /// picks its view) or playback, or a reading answered on a copy when sent alone
 /// ([`READ_ON_A_COPY`]) other than those that read the history, a drawing's live sheet or a
-/// plugin package. Nothing that writes a file, names one or follows the design's links: a copy
-/// has no file of its own, so it would resolve them elsewhere.
+/// plugin package. Break Link, which only reads files, from the design's folder as the copy knows
+/// it. Nothing else that writes a file, names one or follows the design's links: a copy has no file
+/// of its own, so it would resolve them elsewhere.
 fn runs_on_a_copy(command: &str, params: &Value) -> bool {
     let Some(id) = spec_id(command) else { return false };
-    if names_a_file(params) || matches!(id, "component.break_link" | "component.update_links" | "component.relink" | "component.insert_design") {
+    if id == "component.break_link" {
+        return true;
+    }
+    if names_a_file(params) || matches!(id, "component.update_links" | "component.relink" | "component.insert_design") {
         return false;
     }
     let changes = computes_ahead(command, params) && !id.starts_with("edit.") && !id.starts_with("sketch.") && id != "timeline.play";
@@ -5160,10 +5164,10 @@ mod tests {
     }
 
     #[test]
-    fn break_link_does_not_use_ahead_or_copy_dry_run() {
+    fn break_link_is_not_computed_ahead_and_runs_on_a_copy_in_a_dry_run() {
         let params = json!({"component": 2});
         assert!(!computes_ahead("component.break_link", &params));
-        assert!(!runs_on_a_copy("component.break_link", &params));
+        assert!(runs_on_a_copy("component.break_link", &params));
     }
 
     /// #35347: `component.break_link` with a relative linked `.sc` file executes whole on a worker
