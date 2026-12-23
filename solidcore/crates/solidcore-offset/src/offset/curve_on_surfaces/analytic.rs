@@ -412,7 +412,7 @@ impl Local {
             return None;
         }
         let o = pos.origin();
-        let mut pw = Vec::with_capacity(cn.pw.len());
+        let mut pw = Vec::new();
         let mut error: f64 = 0.0;
         for p in cn.pw.chunks_exact(4) {
             let &[px, py, pz, w] = p else { return None };
