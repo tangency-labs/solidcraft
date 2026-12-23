@@ -84,6 +84,13 @@ pub enum Error {
         /// The operand's vertex the result must hold.
         at: [f64; 3],
     },
+    /// A difference or intersection of solids that came back as its first operand whole, though
+    /// the vertex `at` of the second lies inside that material, where a boundary of the result
+    /// must run: an intersection of the operands was missed (tangency-labs/solidcraft#37976).
+    ToolMissed {
+        /// The second operand's vertex inside the result.
+        at: [f64; 3],
+    },
     /// The kernel reported success, but a solid input gave a result that is not a closed solid.
     NotSolid,
     /// A body that is not a closed solid facing out, and the test it fails (the kernel's
@@ -778,6 +785,7 @@ impl Error {
             Error::Empty => "Empty",
             Error::EmptyRefuted { .. } => "EmptyRefuted",
             Error::UnionLostMaterial { .. } => "UnionLostMaterial",
+            Error::ToolMissed { .. } => "ToolMissed",
             Error::NotSolid => "NotSolid",
             Error::NotSolidBecause(..) => "NotSolidBecause",
             // the same refusal as `NoRoom`, sized: its code stays the one a shell gave before
@@ -905,6 +913,7 @@ impl Error {
             // fault whatever its kind
             Error::EmptyRefuted { .. }
             | Error::UnionLostMaterial { .. }
+            | Error::ToolMissed { .. }
             | Error::ResultBoundsNoMaterial
             | Error::Internal(..)
             | Error::Invariant { defect: true, .. } => Some(Remedy::Report),
@@ -1910,6 +1919,10 @@ impl std::fmt::Display for Error {
             Error::UnionLostMaterial { at: [x, y, z] } => write!(
                 f,
                 "the union lost material: the operand's vertex ({x}, {y}, {z}) lies outside the result, though a union holds all of both operands: an intersection was missed"
+            ),
+            Error::ToolMissed { at: [x, y, z] } => write!(
+                f,
+                "the result is the first body unchanged, but the second body's vertex ({x}, {y}, {z}) lies inside it: an intersection was missed"
             ),
             Error::NotSolid => write!(f, "the result is not a closed solid"),
             Error::NotSolidBecause(test) => {
@@ -3381,6 +3394,8 @@ mod remedy_tests {
             (Error::EmptyRefuted { at: p }, REPORT),
             // an intersection was missed: the kernel's fault
             (Error::UnionLostMaterial { at: p }, REPORT),
+            // an intersection was missed: the kernel's fault
+            (Error::ToolMissed { at: p }, REPORT),
             (Error::NotSolid, None),
             (Error::NotSolidBecause(SolidTest::NotManifold), None),
             // a blend's "larger than its faces allow" and a bead's "no leg builds" alike
@@ -4029,7 +4044,7 @@ mod remedy_tests {
         }
     }
 
-    /// Each variant's remedy, as its doc comment says; the rows name all 77 variants.
+    /// Each variant's remedy, as its doc comment says; the rows name all 79 variants.
     #[test]
     fn every_variant_says_what_to_do_about_it() {
         let rows = rows();
@@ -4040,7 +4055,7 @@ mod remedy_tests {
             .iter()
             .map(|(e, _)| std::mem::discriminant(e))
             .collect();
-        assert_eq!(variants.len(), 78);
+        assert_eq!(variants.len(), 79);
     }
 
     /// A variant that carries the kernel's kind has that kind's remedy, whatever the kind.
