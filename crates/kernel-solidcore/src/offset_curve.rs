@@ -138,6 +138,17 @@ pub(crate) fn offset_edge_into_face(body: &Body, face: usize, edge: usize, forwa
     offset_sources(&on, &sheet, vec![s], distance, tolerance)
 }
 
+/// The parts of `curve` over `range`, a curve on the surface of face `face` of `body` within
+/// `tolerance`, that lie on the face, each cut where it crosses the face's boundary as an offset
+/// is. Inset Surface cuts its arcs round the corners so.
+pub(crate) fn parts_on_face(body: &Body, face: usize, curve: &brep::Curve, range: [f64; 2], tolerance: f64) -> Result<Vec<[f64; 2]>> {
+    let trims = FaceTrims::new(body, face)?;
+    let size = body.size().max(1e-9);
+    let accept = size * 1e-6 + 1e-6;
+    let on = OnFace { trims: &trims, accept, strays: accept.max(tolerance), eps: trims.widths(size * 1e-6 + 1e-7) };
+    Ok(on.cut(curve, range)?.0)
+}
+
 /// The offsets of `sources` by `distance` along the one-face `sheet`, cut to the face `on`
 /// reads: the runs whose geodesics stay on the surface where some leave it, each piece cut where
 /// it crosses the face's boundary. Empty where every piece lies off the face.

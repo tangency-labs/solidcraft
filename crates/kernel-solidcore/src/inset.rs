@@ -65,6 +65,8 @@ struct Offset {
     /// The vertices the use starts and ends at, in the loop's direction: two uses meet at a
     /// corner only where one ends at the vertex the next starts at (not across a seam left out).
     vertices: [u32; 2],
+    /// The use itself.
+    of: Use,
 }
 
 /// Face `face` of the one-face sheet `body` trimmed back from its edges by `distance` (mm, > 0)
@@ -117,7 +119,7 @@ fn inset_unless_stopped(body: &Body, face: usize, distance: f64, keep: &[Vec3], 
     keeps_inside(r, size, keep, distance, sheet.as_ref().map(Body::record), &seams)?;
     let cut_along = |chains: &[Vec<Curve>]| -> Result<Body> {
         let cut = crate::surface_trim::trim_dropped_curves(NAME, body, chains, keep, refusal)?;
-        reaches_no_edge(r, size, cut.record(), distance, &seams)?;
+        lies_the_distance_inside(r, size, cut.record(), distance, tolerance, &seams, sheet.as_ref().map(Body::record))?;
         Ok(cut)
     };
     let mut made = cut_along(&chains);
@@ -227,11 +229,8 @@ fn loop_chains(body: &Body, face: usize, planar: bool, offsets: &[Offset], dista
             runs.push(None);
         }
         // The corner at this use's end, shared with the next use in the loop.
-        if sharp(i)
-            && let (Some((corner, p)), Some(_)) = (o.end, offsets[next(i)].start)
-            && let Some(arc) = corner_arc(body, face, planar, corner, p, o.tangents[1], offsets[next(i)].tangents[0], distance, tolerance)?
-        {
-            chains.push(vec![arc]);
+        if sharp(i) {
+            chains.extend(corner_arc(body, face, planar, o, &offsets[next(i)], distance, tolerance)?.into_iter().map(|arc| vec![arc]));
         }
     }
     // A run goes on into the next use's across a smooth corner, both offsets whole.
@@ -320,7 +319,7 @@ fn offset_of(body: &Body, face: usize, u: Use, distance: f64, tolerance: f64) ->
     };
     let (start, end) = (spoke(first), spoke(last));
     let feet = [spoke_foot(body, face, u.edge, start, distance)?, spoke_foot(body, face, u.edge, end, distance)?];
-    Ok(Offset { start, end, feet, pieces: made.curves, tangents, forward: u.forward, vertices })
+    Ok(Offset { start, end, feet, pieces: made.curves, tangents, forward: u.forward, vertices, of: u })
 }
 
 /// How near the next edge, of the distance, an offset ends to be joined to that edge rather than to
@@ -347,38 +346,47 @@ fn spoke_foot(body: &Body, face: usize, edge: usize, spoke: Option<(Vec3, Vec3)>
     Ok((best.0 > 2.0 * (size * 1e-6 + 1e-7)).then_some(best.1))
 }
 
-/// The arc that closes the gap between two offsets at a corner where the face turns in, from
-/// `p` (the incoming edge's offset's end) to `q` (the outgoing edge's offset's start) about
-/// `corner`, `distance` from it along the face; none where the corner is convex (the offsets
-/// cross there) or smooth (they meet end to end).
-#[allow(clippy::too_many_arguments)]
-fn corner_arc(
-    body: &Body,
-    face: usize,
-    planar: bool,
-    corner: Vec3,
-    p: Vec3,
-    incoming: Vec3,
-    outgoing: Vec3,
-    distance: f64,
-    tolerance: f64,
-) -> Result<Option<Curve>> {
-    // Where the face turns in, the inset rounds about the corner: from the incoming edge's inset
-    // end to the outgoing one's, the short way. Where it turns out the offsets cross instead.
-    let Some(turn) = solidcore_ops::curve::reentrant_corner_turn(arr(corner), arr(p), arr(incoming), arr(outgoing), SMOOTH) else {
-        return Ok(None);
+/// The arc about the corner where edge use `a` ends and `b` starts, where the face turns in there,
+/// `distance` from the corner along the face: from the end of `a`'s offset to the start of `b`'s.
+/// Its parts on the face, each cut where it crosses the boundary: either offset may lie off the
+/// face there (the side of a notch near an edge) while the arc does not. None where the corner is
+/// convex (the offsets cross there) or smooth (they meet end to end).
+fn corner_arc(body: &Body, face: usize, planar: bool, a: &Offset, b: &Offset, distance: f64, tolerance: f64) -> Result<Vec<Curve>> {
+    let Some(corner) = body.record().vertices.get(a.vertices[1] as usize).map(|v| Vec3::from(v.point)) else { return Ok(Vec::new()) };
+    // A point on the face's side of one of the two edges by the corner says which way the loop runs.
+    let turn = |inward: Vec3, [incoming, outgoing]: [Vec3; 2]| {
+        solidcore_ops::curve::reentrant_corner_turn(arr(corner), arr(inward), arr(incoming), arr(outgoing), SMOOTH)
     };
+    let along = [a.tangents[1], b.tangents[0]];
+    let turn = match (a.end, b.start) {
+        (Some((_, p)), _) => turn(p, along),
+        // The loop run the other way, into the corner along `b`: the same arc from its other end.
+        (None, Some((_, q))) => turn(q, [-along[1], -along[0]]),
+        (None, None) => match just_inside(body, face, a, corner, distance)? {
+            Some(p) => turn(p, along),
+            None => None,
+        },
+    };
+    let Some(turn) = turn else { return Ok(Vec::new()) };
     let (n, from, to, sweep) = (turn.normal, turn.from, turn.to, turn.sweep);
     if planar {
-        return Ok(Some(Curve::Arc { center: arr(corner), axis: [-n[0], -n[1], -n[2]], reference: from, radius: distance, start: 0.0, end: sweep }));
+        let circle = brep::Curve::Circle { frame: brep::Frame { origin: arr(corner), x_axis: from, y_axis: turn.toward }, radius: distance };
+        let parts = crate::offset_curve::parts_on_face(body, face, &circle, [0.0, sweep], tolerance)?;
+        let axis = [-n[0], -n[1], -n[2]];
+        return Ok(parts
+            .into_iter()
+            .map(|[start, end]| Curve::Arc { center: arr(corner), axis, reference: from, radius: distance, start, end })
+            .collect());
     }
     let sheet = crate::surfaces::face_sheet(body, face)?;
-    let arc = solidcore_ops::curve::geodesic_arc_on(sheet.record(), arr(corner), from, to, distance, tolerance)
-        .map_err(|e| match e {
-            e if crate::body::ops_stopped(&e) => crate::body::ops_failure("inset surface", e),
-            e => KernelError::Invalid(format!("inset surface: the arc round a re-entrant corner: {e}")),
-        })?
-        .curve;
+    let arc = match solidcore_ops::curve::geodesic_arc_on(sheet.record(), arr(corner), from, to, distance, tolerance) {
+        Ok(arc) => arc.curve,
+        Err(e) if crate::body::ops_stopped(&e) => return Err(crate::body::ops_failure("inset surface", e)),
+        // An arc that runs off the surface where an offset beside it does: left out, and the cut
+        // is refused if it needed one ([`lies_the_distance_inside`]).
+        Err(_) if a.end.is_none() || b.start.is_none() => return Ok(Vec::new()),
+        Err(e) => return Err(KernelError::Invalid(format!("inset surface: the arc round a re-entrant corner: {e}"))),
+    };
     let range = match &arc {
         brep::Curve::Spline { knots, .. } | brep::Curve::RationalSpline { knots, .. } => [
             *knots.first().ok_or_else(|| KernelError::Failed("inset surface: an arc with no knots".into()))?,
@@ -386,27 +394,110 @@ fn corner_arc(
         ],
         _ => return Err(KernelError::Failed("inset surface: the arc round a corner is not a spline".into())),
     };
-    Ok(Some(crate::smlib_sweeps::edge_curve(&arc, range)?))
+    crate::offset_curve::parts_on_face(body, face, &arc, range, tolerance)?
+        .into_iter()
+        .map(|part| crate::smlib_sweeps::edge_curve(&arc, part))
+        .collect()
 }
 
-/// Refused when `cut` (what the inset kept of the sheet `r`, `size` across) still reaches one of
-/// `r`'s edges: an edge of it whose middle lies within half the distance of the original boundary
-/// (`seams`, no boundary, left out). The kept region's own boundary lies the distance from every
-/// edge along the face, and nearer than half of it in space only on a face folded tighter than
-/// any inset reaches. An edge that can't be measured fails the check ([`edge_distance`]).
-pub(crate) fn reaches_no_edge(r: &brep::Brep, size: f64, cut: &brep::Brep, distance: f64, seams: &[usize]) -> Result<()> {
-    for e in &cut.edges {
+/// A point on the face's side of edge use `a` by its end, `corner`, where the inset's own offset of
+/// it does not reach the corner: the end of an offset by a sliver. None where that has none either.
+fn just_inside(body: &Body, face: usize, a: &Offset, corner: Vec3, distance: f64) -> Result<Option<Vec3>> {
+    let sliver = (body.size() * 1e-3).min(0.1 * distance);
+    let made = match crate::offset_curve::offset_edge_into_face(body, face, a.of.edge, a.of.forward, sliver, sliver * 1e-2) {
+        Ok(made) => made,
+        Err(e @ KernelError::Stopped(_)) => return Err(e),
+        Err(_) => return Ok(None),
+    };
+    let mut best: Option<Vec3> = None;
+    for (c, [lo, hi]) in &made.curves {
+        let Ok(c) = solidcore_ops::eval_curve::ExactCurve::read(c) else { continue };
+        for p in [c.point(*lo), c.point(*hi)].into_iter().flatten() {
+            if best.is_none_or(|b| p.dist(corner) < b.dist(corner)) {
+                best = Some(p);
+            }
+        }
+    }
+    Ok(best.filter(|p| p.dist(corner) <= 2.0 * sliver))
+}
+
+/// How many spans of each edge of the cut [`lies_the_distance_inside`] measures the ends of.
+const SPANS: usize = 8;
+
+/// How far the cut's boundary may lie from where it belongs, in fits of the offsets and in sizes of
+/// the sheet.
+const STRAY: [f64; 2] = [3.0, 1e-5];
+
+/// Refused unless the boundary of `cut` (what the inset kept of the sheet `r`, `size` across) lies
+/// `distance` from the nearest of `r`'s edges (`seams`, no boundary, left out) all along, within a
+/// few times `fit`: no nearer to any (a cut line was missed) and no further from all of them (the
+/// cut went where no line belongs). Measured at points along each edge of the cut from every edge
+/// of `r`, and from the corners of `r` to every edge of the cut, which between straight edges finds
+/// the least distance there is.
+///
+/// In space, where the distance is never longer than along the face: too far there is too far. Too
+/// near there is so on a plane, within half the distance on any face (nearer only on one folded
+/// tighter than any inset reaches), and otherwise on the curved one-face `sheet` where a geodesic
+/// so short joins the two ([`along_face`]). An edge that can't be measured fails the check
+/// ([`nearest_on_edge`]).
+pub(crate) fn lies_the_distance_inside(
+    r: &brep::Brep,
+    size: f64,
+    cut: &brep::Brep,
+    distance: f64,
+    fit: f64,
+    seams: &[usize],
+    sheet: Option<&brep::Brep>,
+) -> Result<()> {
+    let stray = STRAY[0] * fit + STRAY[1] * size;
+    let least = (distance - stray).max(0.5 * distance);
+    let too_near = |e: &brep::Edge, p: Vec3, (apart, nearest): (f64, Vec3)| -> Result<bool> {
+        if apart >= least {
+            return Ok(false);
+        }
+        let Some(sheet) = sheet.filter(|_| apart >= 0.5 * distance) else { return Ok(true) };
+        match along_face(sheet, e, p, nearest, distance, size) {
+            Ok((along, met)) => Ok(met && along < least),
+            Err(e @ KernelError::Stopped(_)) => Err(e),
+            Err(_) => Ok(false),
+        }
+    };
+    let own_seams: Vec<usize> = cut.faces.iter().flat_map(self::seams).collect();
+    let outline: Vec<&brep::Edge> = r.edges.iter().enumerate().filter(|(i, _)| !seams.contains(i)).map(|(_, e)| e).collect();
+    let corners: Vec<Vec3> = outline.iter().flat_map(|e| &e.vertices).filter_map(|&v| r.vertices.get(v as usize)).map(|v| v.point.into()).collect();
+    for (_, e) in cut.edges.iter().enumerate().filter(|(i, _)| !own_seams.contains(i)) {
         let curve = solidcore_ops::eval_curve::ExactCurve::read(e.parameters()).map_err(|e| KernelError::Failed(format!("{UNMEASURED}: {e}")))?;
         let [a, b] = e.interval;
-        let mid =
-            curve.point(0.5 * (a + b)).ok_or_else(|| KernelError::Failed(format!("{UNMEASURED}: an edge of the cut has no point at its middle")))?;
-        for (_, o) in r.edges.iter().enumerate().filter(|(i, _)| !seams.contains(i)) {
-            if edge_distance(o, mid, size)? < 0.5 * distance {
-                return Err(too_far(distance));
+        for k in 0..=SPANS {
+            let p = curve
+                .point(a + (b - a) * k as f64 / SPANS as f64)
+                .ok_or_else(|| KernelError::Failed(format!("{UNMEASURED}: an edge of the cut has no point part way along")))?;
+            let mut nearest = f64::INFINITY;
+            for o in &outline {
+                let near = nearest_on_edge(o, p, size)?;
+                nearest = nearest.min(near.0);
+                if too_near(o, p, near)? {
+                    return Err(KernelError::Invalid(misplaced(distance)));
+                }
+            }
+            if nearest > distance + stray {
+                return Err(KernelError::Invalid(misplaced(distance)));
+            }
+        }
+        for &p in &corners {
+            if too_near(e, p, nearest_on_edge(e, p, size)?)? {
+                return Err(KernelError::Invalid(misplaced(distance)));
             }
         }
     }
     Ok(())
+}
+
+/// The refusal of a cut whose boundary is not the distance from the face's edges.
+fn misplaced(distance: f64) -> String {
+    format!(
+        "inset surface: not supported yet: this face at {distance} mm, the cut does not come out that far from its edges everywhere; try another distance"
+    )
 }
 
 /// Refused when a point to keep lies within `distance` of one of the edges of the sheet `r`,
@@ -417,7 +508,7 @@ pub(crate) fn reaches_no_edge(r: &brep::Brep, size: f64, cut: &brep::Brep, dista
 /// distance along it is never shorter, so a point at least `distance` away in space is clear; one
 /// up to a thousandth nearer (as far as the two differ where the surface turns about 0.15 rad
 /// along it) is measured along the face ([`along_face`]), and a nearer one is refused. An edge
-/// that can't be measured fails the check ([`edge_distance`]).
+/// that can't be measured fails the check ([`nearest_on_edge`]).
 pub(crate) fn keeps_inside(r: &brep::Brep, size: f64, keep: &[Vec3], distance: f64, curved: Option<&brep::Brep>, seams: &[usize]) -> Result<()> {
     let least = distance * (1.0 - 1e-9);
     for k in keep {
@@ -427,7 +518,7 @@ pub(crate) fn keeps_inside(r: &brep::Brep, size: f64, keep: &[Vec3], distance: f
                 continue;
             }
             let clear = match curved {
-                Some(sheet) if apart >= distance * (1.0 - 1e-3) => along_face(sheet, e, *k, nearest, distance, size)? >= least,
+                Some(sheet) if apart >= distance * (1.0 - 1e-3) => along_face(sheet, e, *k, nearest, distance, size)?.0 >= least,
                 _ => false,
             };
             if !clear {
@@ -444,12 +535,13 @@ const AIMS: usize = 8;
 /// How far the edge `e` lies from `p` along the one-face `sheet`, `nearest` its point nearest `p`
 /// in space: the length of the geodesic from `p` to where it meets the edge, aimed at `nearest`
 /// and then at the edge's point nearest to where it passed. Where the two distances differ by a
-/// thousandth at most, the geodesic so aimed is the shortest to within about a millionth.
-fn along_face(sheet: &brep::Brep, e: &brep::Edge, p: Vec3, nearest: Vec3, distance: f64, size: f64) -> Result<f64> {
+/// thousandth at most, the geodesic so aimed is the shortest to within about a millionth. Also
+/// whether the last one meets the edge, and so is a way there of that length.
+fn along_face(sheet: &brep::Brep, e: &brep::Edge, p: Vec3, nearest: Vec3, distance: f64, size: f64) -> Result<(f64, bool)> {
     let fine = size * 1e-9;
     let unmeasured = |e| crate::body::ops_failure(UNMEASURED, e);
     crate::watch::under_stop(|| {
-        let (mut aim, mut along) = (nearest, 0.0);
+        let (mut aim, mut along, mut met) = (nearest, 0.0, false);
         for _ in 0..AIMS {
             let line = solidcore_ops::curve::geodesic_toward(sheet, p.into(), aim.into(), 1.01 * distance, size * 1e-7).map_err(unmeasured)?;
             let passes = solidcore_ops::curve::closest_point(&line.curve, aim.into(), fine)
@@ -457,22 +549,18 @@ fn along_face(sheet: &brep::Brep, e: &brep::Edge, p: Vec3, nearest: Vec3, distan
                 .ok_or_else(|| KernelError::Failed(format!("{UNMEASURED}: no point of it is nearest")))?;
             along = passes.parameter;
             let (off, next) = nearest_on_edge(e, Vec3::from(passes.point), size)?;
-            if off <= size * 1e-7 {
+            met = off <= size * 1e-7;
+            if met {
                 break;
             }
             aim = next;
         }
-        Ok(along)
+        Ok((along, met))
     })
 }
 
 /// What the checks say of an edge they could not measure.
 const UNMEASURED: &str = "inset surface: could not measure the distance to an edge of the face";
-
-/// How far `p` lies from the edge `e` of a sheet `size` across ([`nearest_on_edge`]).
-fn edge_distance(e: &brep::Edge, p: Vec3, size: f64) -> Result<f64> {
-    Ok(nearest_on_edge(e, p, size)?.0)
-}
 
 /// How far `p` lies from the edge `e` of a sheet `size` across, and the edge's point nearest it.
 /// An edge the kernel does not measure is an error, never one far enough away, and a cancel is
@@ -485,22 +573,18 @@ fn nearest_on_edge(e: &brep::Edge, p: Vec3, size: f64) -> Result<(f64, Vec3)> {
 }
 
 fn too_far(distance: f64) -> KernelError {
-    KernelError::Invalid(too_far_why(distance))
-}
-
-fn too_far_why(distance: f64) -> String {
-    format!(
+    KernelError::Invalid(format!(
         "inset surface: at {distance} mm what is kept would reach the face's edges: pick a point at least that far inside the face, or use a smaller distance"
-    )
+    ))
 }
 
 /// The refusal of a cut whose lines divide nothing.
 const DIVIDES_NOTHING: &str = "inset surface: the offset of the face's edges doesn't divide the face; use a smaller distance";
 
 /// Whether `e` is the refusal of a cut at `distance` that missed one of its lines: it divided
-/// nothing, or what it kept still reaches an edge ([`reaches_no_edge`]).
+/// nothing, or its boundary is not that far from the edges ([`lies_the_distance_inside`]).
 fn misses(e: &KernelError, distance: f64) -> bool {
-    matches!(e, KernelError::Invalid(why) if why == DIVIDES_NOTHING || *why == too_far_why(distance))
+    matches!(e, KernelError::Invalid(why) if why == DIVIDES_NOTHING || *why == misplaced(distance))
 }
 
 /// A cut's refusal in the user's words.
