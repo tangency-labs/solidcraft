@@ -4119,7 +4119,7 @@ fn edges_written_twice_on_one_curve_record_are_one_edge() {
 
 /// A straight edge written as a cubic B-spline with four collinear, evenly spaced poles that run
 /// 0.75 mm off both its vertices, on a 40 x 25 x 12 block in a file stating 1e-5 mm (found while
-/// testing a synthetic part). 1.5 times the gap is over the 1 mm cap on a vertex's tolerance, so
+/// testing a synthetic part). 1.5 times the gap was over the 1 mm cap on a vertex's tolerance, so
 /// the edge was refused ("a vertex lies 0.75 mm off its curve"), both its faces were left out and
 /// the block came in open, while the same line written as a LINE is read as the segment between
 /// its vertices. The straight spline is read the same way: the block closes with its 6 faces and
@@ -4127,14 +4127,15 @@ fn edges_written_twice_on_one_curve_record_are_one_edge() {
 /// spline's span along its line is not the edge's: shorter, both vertices past its ends; past
 /// the same end, at either end, the spline written either way (both vertices then project to one
 /// end of the spline, which was refused as "a degenerate edge on a spline", while a LINE through
-/// the same points tells them apart). A spline that bows 0.5 mm further between the same ends is
-/// a curved edge, not a line: a vertex that far off it is still refused, and two vertices past
-/// one end of it are still a degenerate edge.
+/// the same points tells them apart). A spline 1.2 mm off that bows 0.5 mm further between the same
+/// ends is a curved edge, not a line: no tolerance a vertex may have (1 mm) covers 1.2 mm, so a
+/// vertex that far off it is still refused, and two vertices past one end of it are still a
+/// degenerate edge.
 #[test]
 fn a_straight_spline_edge_whose_vertices_lie_off_it_is_the_segment_between_them() {
-    let block = |bow: f64, span: [f64; 2]| {
+    let block = |off: f64, bow: f64, span: [f64; 2]| {
         let mut w = W::default();
-        let style = BoxStyle { spline_edge: Some((0.75, bow, span)), ..BoxStyle::default() };
+        let style = BoxStyle { spline_edge: Some((off, bow, span)), ..BoxStyle::default() };
         let faces = box_faces(&mut w, [0.0; 3], [40.0, 25.0, 12.0], style, &mut |_, _| Vec::new());
         assert_eq!(w.s.matches("B_SPLINE_CURVE_WITH_KNOTS(").count(), 1);
         let shell = closed_shell(&mut w, &faces);
@@ -4144,7 +4145,7 @@ fn a_straight_spline_edge_whose_vertices_lie_off_it_is_the_segment_between_them(
     // Include a vertex barely inside either end, where bounded projection can still snap it
     // to the same end as the other vertex. The edge runs 25 mm along the spline's support line.
     for span in [[0.0, 1.0], [0.2, 0.8], [1.2, 1.6], [1.6, 1.2], [-0.6, -0.2], [1.0 - 8e-8, 1.4], [1.0 - 8e-11, 1.4], [-0.4, 8e-11]] {
-        let r = block(0.0, span);
+        let r = block(0.75, 0.0, span);
         assert!(r.failures.is_empty(), "{span:?}: {:?}", r.failures);
         assert_eq!(r.solids.len(), 1, "{span:?}");
         let s = &r.solids[0];
@@ -4164,13 +4165,120 @@ fn a_straight_spline_edge_whose_vertices_lie_off_it_is_the_segment_between_them(
         assert!((mass.volume - 12000.0).abs() < 1e-6 * 12000.0, "{span:?}: volume {} vs 12000", mass.volume);
     }
 
-    for (span, refusal) in [([0.0, 1.0], "a vertex lies 0.75"), ([1.2, 1.6], "a degenerate edge on a spline")] {
-        let r = block(0.5, span);
+    for (span, refusal) in [([0.0, 1.0], "a vertex lies 1.2"), ([1.2, 1.6], "a degenerate edge on a spline")] {
+        let r = block(1.2, 0.5, span);
         let said = |m: &str| r.failures.iter().any(|f| f.message.contains(m)) || r.solids.iter().any(|s| s.notes.iter().any(|n| n.contains(m)));
         assert!(said(refusal), "{span:?}: {:?} {:?}", r.failures, r.solids.iter().map(|s| &s.notes).collect::<Vec<_>>());
         assert!(!said("straight B-spline edges"), "{span:?}");
         assert!(r.solids.iter().all(|s| s.sheet || s.brep.faces.len() < 6), "{span:?}");
     }
+}
+
+/// Two blocks, 12 x 12 x 5 below z = 0 and 8 x 8 x 5 above it, joined through a round hole of
+/// radius `r` in the faces where they meet, whose rim is loose: it keeps two opposite quarter arcs
+/// of its four, and each of their two vertices stands midway between the arc ends it joins,
+/// `(r, 0)` and `(0, -r)` at `(r/2, -r/2)`, so `r / sqrt(2)` mm off both.
+fn blocks_joined_by_a_loose_rim(r: f64) -> Solids {
+    let mut w = W::default();
+    let (a, z) = (w.vertex([0.5 * r, -0.5 * r, 0.0]), w.vertex([-0.5 * r, 0.5 * r, 0.0]));
+    let arc = |w: &mut W, from: u64, to: u64, side: f64| {
+        // A quarter circle as one cubic: only its ends matter here.
+        let k = 4.0 / 3.0 * (2f64.sqrt() - 1.0) * r;
+        let poles: Vec<u64> = [[r, 0.0], [r, k], [k, r], [0.0, r]].iter().map(|p| w.pt([side * p[0], side * p[1], 0.0])).collect();
+        let c = w.add(format!("B_SPLINE_CURVE_WITH_KNOTS('',3,({}),.UNSPECIFIED.,.F.,.F.,(4,4),(0.,1.),.UNSPECIFIED.)", list(&poles)));
+        w.add(format!("EDGE_CURVE('',#{from},#{to},#{c},.T.)"))
+    };
+    let arcs = [arc(&mut w, a, z, 1.0), arc(&mut w, z, a, -1.0)];
+    // The arcs run anticlockwise about +z: a hole's bound runs clockwise about its face's normal.
+    let rim = |w: &mut W, up: bool| {
+        let uses = if up { [w.oe(arcs[1], false), w.oe(arcs[0], false)] } else { [w.oe(arcs[0], true), w.oe(arcs[1], true)] };
+        vec![w.bound(&uses, false, true)]
+    };
+    let style = BoxStyle::default();
+    let mut faces = box_faces(&mut w, [-6.0, -6.0, -5.0], [6.0, 6.0, 0.0], style, &mut |w, n| if n > 0.0 { rim(w, true) } else { Vec::new() });
+    faces.extend(box_faces(&mut w, [-4.0, -4.0, 0.0], [4.0, 4.0, 5.0], style, &mut |w, n| if n < 0.0 { rim(w, false) } else { Vec::new() }));
+    let shell = closed_shell(&mut w, &faces);
+    let solid = w.add(format!("MANIFOLD_SOLID_BREP('necked',#{shell})"));
+    read_solids(&w.file_with_uncertainty(&[solid], 1e-5))
+}
+
+/// A linear guide's carriage, saved by its CAD system with vertices 0.919 mm off their curves and a
+/// tolerance of 0.919 mm on each, came in as surfaces with its faces there left out: the reader
+/// asked for a tolerance of 1.5 times the gap, 1.38 mm, over the 1 mm a vertex may have, though
+/// 1 mm covers the gap. The same loose rim on two joined blocks, 0.64 mm off (read before too) and
+/// `1.3 / sqrt(2)` = 0.919 mm off: one closed solid, whose volume is the two blocks',
+/// `12 * 12 * 5 + 8 * 8 * 5` = 1040 mm^3, whatever the rim, since the two faces it lies on are at
+/// z = 0. `1.5 / sqrt(2)` = 1.06 mm off is past what a tolerance may cover, and is still refused.
+#[test]
+fn a_vertex_off_its_curve_by_less_than_the_largest_tolerance_keeps_its_faces() {
+    for r in [0.9, 1.3] {
+        let gap = r / 2f64.sqrt();
+        let read = blocks_joined_by_a_loose_rim(r);
+        assert!(read.failures.is_empty(), "{r}: {:?}", read.failures);
+        assert_eq!(read.solids.len(), 1, "{r}");
+        let s = &read.solids[0];
+        assert!(!s.sheet, "{r}: {:?}", s.notes);
+        assert!(!s.notes.iter().any(|n| n.contains("left out") || n.contains("off its curve")), "{r}: {:?}", s.notes);
+        // Two blocks of 6 faces, 12 edges and 8 vertices, and the rim's two edges and vertices.
+        assert_eq!(counts(&s.brep)[2..], [12, 26, 18], "{r}");
+        let loose: Vec<f64> = s.brep.vertices.iter().map(|v| v.tolerance).filter(|t| *t > 0.1).collect();
+        assert_eq!(loose.len(), 2, "{r}: {loose:?}");
+        assert!(loose.iter().all(|t| (gap..=1.0).contains(t)), "{r}: {loose:?} covers {gap}");
+        let (body, _) = solidcore_ops::body::Body::from_record(&s.brep, true).unwrap();
+        assert!(body.is_manifold_solid().unwrap(), "{r}");
+        let mass = body.mass_properties(1e-8).unwrap();
+        assert!((mass.volume - 1040.0).abs() < 1e-6 * 1040.0, "{r}: volume {} vs 1040", mass.volume);
+    }
+    let far = blocks_joined_by_a_loose_rim(1.5);
+    let said = |m: &str| far.failures.iter().any(|f| f.message.contains(m)) || far.solids.iter().any(|s| s.notes.iter().any(|n| n.contains(m)));
+    assert!(said("a vertex lies 1.06"), "{:?} {:?}", far.failures, far.solids.iter().map(|s| &s.notes).collect::<Vec<_>>());
+    assert!(far.solids.iter().all(|s| s.sheet || s.brep.faces.len() < 12));
+}
+
+/// A cylinder of radius 50 and height 70 written with no seam, its top rim's vertex 0.9 mm above
+/// the rim and a hair (1e-7 rad) round from the bottom's. The seam's ruling runs through both
+/// vertices, so the top one is moved that hair onto it, and its tolerance then covers the rim's
+/// ends, 0.9 mm away: 1.5 times that is 1.35 mm, over the 1 mm a vertex may have, so the
+/// tolerance stops at 1 mm. The rim is within that of z = 70, so the volume is
+/// `pi * 50^2 * 70` to within `pi * 50^2 * 1`.
+#[test]
+fn a_seam_through_a_rim_vertex_0_9_mm_off_keeps_its_tolerance_within_the_limit() {
+    let (r, h, off, turn) = (50.0, 70.0, 0.9, 1e-7);
+    let mut w = W::default();
+    let v_low = w.vertex([r, 0.0, 0.0]);
+    let v_high = w.vertex([r * det::cos(turn), r * det::sin(turn), h + off]);
+    let rim = |w: &mut W, v: u64, z: f64| {
+        let k = w.circle([0.0, 0.0, z], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], r);
+        w.add(format!("EDGE_CURVE('',#{v},#{v},#{k},.T.)"))
+    };
+    let (low, high) = (rim(&mut w, v_low, 0.0), rim(&mut w, v_high, h));
+    let a = w.axis([0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+    let cylinder = w.add(format!("CYLINDRICAL_SURFACE('',#{a},{})", real(r)));
+    let (x, y) = (w.oe(low, true), w.oe(high, false));
+    let (bx, by) = (w.bound(&[x], true, true), w.bound(&[y], false, true));
+    let side = w.face(&[bx, by], cylinder, true);
+    let cap = |w: &mut W, edge: u64, z: f64, top: bool| {
+        let use_ = w.oe(edge, top);
+        let bound = w.bound(&[use_], true, true);
+        let plane = w.plane([0.0, 0.0, z], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+        w.face(&[bound], plane, top)
+    };
+    let (bottom, top) = (cap(&mut w, low, 0.0, false), cap(&mut w, high, h, true));
+    let shell = closed_shell(&mut w, &[bottom, side, top]);
+    let solid = w.add(format!("MANIFOLD_SOLID_BREP('',#{shell})"));
+    let read = read_solids(&w.file_with_uncertainty(&[solid], 1e-5));
+    assert!(read.failures.is_empty(), "{:?}", read.failures);
+    assert_eq!(read.solids.len(), 1);
+    let s = &read.solids[0];
+    assert!(!s.sheet, "{:?}", s.notes);
+    assert!(s.notes.iter().any(|n| n.contains("1 seam edges added")), "{:?}", s.notes);
+    let tolerances: Vec<f64> = s.brep.vertices.iter().map(|v| v.tolerance).collect();
+    assert!(tolerances.iter().all(|t| *t <= 1.0) && tolerances.iter().any(|t| *t >= off), "{tolerances:?}");
+    let (body, _) = solidcore_ops::body::Body::from_record(&s.brep, true).unwrap();
+    assert!(body.is_manifold_solid().unwrap());
+    let mass = body.mass_properties(1e-8).unwrap();
+    let exact = PI * r * r * h;
+    assert!((mass.volume - exact).abs() < PI * r * r, "volume {} vs {exact}", mass.volume);
 }
 
 /// Two edges on the same vertices whose curves are different records are not merged, however
