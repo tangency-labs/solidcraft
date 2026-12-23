@@ -270,7 +270,7 @@ pub fn create_loft_primitive(
             }
         }
     }
-    crate::sweep::skin_flat_walls::flat_walls_as_planes(k, &mut skin.brep, &skin.side_faces)?;
+    crate::sweep::skin_flat_walls::flat_walls_as_planes(k, &mut skin.brep, &skin.side_faces);
     let near = skin.brep.tolerance();
     // Flat walls too: a wall lying in one plane still reverses where its ends pass each other.
     for net in &nets {
@@ -280,7 +280,7 @@ pub fn create_loft_primitive(
         k,
         &mut skin.brep,
         &skin.side_faces,
-    )?;
+    );
     Ok(skin)
 }
 
@@ -563,7 +563,7 @@ fn skin_primitive(
         trace,
     )?;
     // Not upstream: the flat side walls are their planes (WR-782).
-    crate::sweep::skin_flat_walls::flat_walls_as_planes(k, &mut skin.brep, &skin.side_faces)?;
+    crate::sweep::skin_flat_walls::flat_walls_as_planes(k, &mut skin.brep, &skin.side_faces);
     Ok(skin)
 }
 

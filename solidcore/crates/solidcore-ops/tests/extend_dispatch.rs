@@ -24,6 +24,7 @@ use solidcore_ops::extend::{
 use solidcore_ops::sweep::{extrude, loft, planar_faces, Curve, DraftCorner};
 use solidcore_ops::trim::trim_sheet;
 use solidcore_ops::{Body, Error, Order};
+use solidcore_record::brep::Surface;
 
 /// How far each sheet is extended.
 const DISTANCE: f64 = 5.0;
@@ -890,6 +891,67 @@ fn a_side_one_step_extends_all_along_grows_its_surface_as_before() {
         &out,
         [23.388_225_855_808_73, 0.0, 13.675_227_717_058]
     ));
+}
+
+/// `250 pi`: the half cylinder of radius 10, 25 high.
+const HALF_CYLINDER_25: f64 = 785.398_163_397_448_3;
+/// `200 pi + 100`: the half cylinder of radius 10, 20 high, and a strip 5 round it.
+const HALF_CYLINDER_AND_STRIP: f64 = 728.318_530_717_958_6;
+
+/// The half circle of radius 10 lofted 20 up is the cylinder the same arc extruded makes, and
+/// extends as it does (#14421), measured all along or at the middle: its top moved up 5 makes it
+/// 25 high, pi 10 25 = 250 pi; its straight side at (10, 0) moved 5 round the axis adds a strip
+/// 5 by 20, 200 pi + 100. One face each time, still a cylinder.
+#[test]
+fn a_loft_between_equal_arcs_extends_as_the_extruded_arc_does() {
+    let (lofted, lofted_order) = skin(&[
+        vec![half_circle([0.0, 0.0, 0.0], 10.0)],
+        vec![half_circle([0.0, 0.0, 20.0], 10.0)],
+    ]);
+    let extruded = extrude(
+        &[half_circle([0.0, 0.0, 0.0], 10.0)],
+        [0.0, 0.0, 1.0],
+        20.0,
+        0.0,
+        DraftCorner::default(),
+        false,
+    )
+    .unwrap();
+    let (_, extruded_order) = extruded.to_record().unwrap();
+    for (name, sheet, order) in [
+        ("lofted", &lofted, &lofted_order),
+        ("extruded", &extruded, &extruded_order),
+    ] {
+        for (through, want) in [
+            ([0.0, 10.0, 20.0], HALF_CYLINDER_25),
+            ([10.0, 0.0, 10.0], HALF_CYLINDER_AND_STRIP),
+        ] {
+            let edge = edge_through(sheet, order, through);
+            for measure in [Measure::AllAlong, Measure::AtMiddle] {
+                let (out, note) = extend_sheet_measured(
+                    sheet,
+                    order,
+                    edge,
+                    DISTANCE,
+                    Continuation::Natural,
+                    measure,
+                )
+                .unwrap_or_else(|e| panic!("{name} {through:?} {measure:?}: {e:?}"));
+                assert_eq!(note, None, "{name} {through:?} {measure:?}");
+                assert_eq!(out.counts().unwrap(), [1, 4, 4], "{name} {through:?}");
+                let a = out.area(1e-9).unwrap();
+                assert!(
+                    rel(a, want) < 1e-6,
+                    "{name} {through:?} {measure:?}: {a} vs {want}"
+                );
+                let (record, _) = out.to_record().unwrap();
+                assert!(
+                    matches!(record.faces[0].surface, Surface::Cylinder { .. }),
+                    "{name} {through:?} {measure:?}"
+                );
+            }
+        }
+    }
 }
 
 /// Where the offset across the surface cannot be built, the surface grows as before, said so

@@ -129,6 +129,28 @@ fn the_arch_top_grows_whole_from_either_face() {
     }
 }
 
+/// `40 pi + 25`: the arch, (5 + 3) pi / 2 long and 10 high, and a strip 2.5 by 10.
+const ARCH_AND_STRIP: f64 = 150.663_706_143_591_72;
+/// `5 cos(1/2)` and `5 sin(1/2)`: 2.5 round the circle of radius 5 is half a radian.
+const HALF_RADIAN: [f64; 2] = [4.387_912_809_451_864, 2.397_127_693_021_015];
+
+/// The arch's straight end at (5, 0) moved 2.5 round the radius-5 arc, half a radian past it: that
+/// face grows by a strip 2.5 by 10, and the other, which touches no grown edge, stays as it was.
+#[test]
+fn an_end_of_the_arch_grows_round_its_own_arc() {
+    let (body, order) = arch();
+    let end = edge_through(&body, &order, [5.0, 0.0, 0.5 * HEIGHT]);
+    let out = extend_sheet(&body, &order, end, 2.5, Continuation::Natural).unwrap();
+    assert_eq!(out.counts().unwrap(), [2, 7, 6]);
+    for z in [0.0, HEIGHT] {
+        for p in [[HALF_RADIAN[0], -HALF_RADIAN[1]], [0.0, 5.0], [-3.0, 2.0]] {
+            assert!(has_vertex(&out, [p[0], p[1], z]), "{p:?} at {z}");
+        }
+    }
+    let a = out.area(1e-9).unwrap();
+    assert!((a - ARCH_AND_STRIP).abs() < 1e-6 * ARCH_AND_STRIP, "{a}");
+}
+
 #[test]
 fn a_sheet_whose_faces_are_not_one_surfaces_pieces_is_refused() {
     // two squares apart, each a plane face

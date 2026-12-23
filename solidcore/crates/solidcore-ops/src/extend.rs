@@ -6,8 +6,9 @@
 //! - several faces that are the pieces of one surface (the kernel's [`one_surface`]): that
 //!   surface, extended once and cut again where the faces were ([`sheet_of`]);
 //! - plane faces that merge into one plane face (the kernel's [`merged_faces`]): that face;
-//! - otherwise one side across a curved face and the plane faces beside it (the kernel's
-//!   [`extended_side`]), which refuses any other sheet with its reason.
+//! - otherwise one side across its curved faces (B-splines, cylinders and cones) and the plane
+//!   faces beside them (the kernel's [`extended_side`]), which refuses any other sheet with its
+//!   reason.
 //!
 //! Ops chooses the route and the side the edge is, checks each face is its surface's whole box,
 //! sequences the kernel's calls and carries the faces' and sides' attributes onto the new sheet;
@@ -373,9 +374,9 @@ fn extension(
 /// - A sheet of plane faces that merge into one plane face ([`merged_faces`]: a flat sheet the
 ///   skin split into faces): that face, the edge the one it is now part of, extended as a
 ///   one-face plane is.
-/// - Any other sheet: one side across a curved face and the plane faces beside it
-///   ([`extended_side`]: an arch on straight legs), the edge the curved face's or a plane's
-///   beside it; the seams stay one edge each.
+/// - Any other sheet: one side across its curved faces and the plane faces beside them
+///   ([`extended_side`]: an arch on straight legs, two arcs' cylinders), the edge a curved
+///   face's or a plane's beside it; the seams stay one edge each.
 ///
 /// # Errors
 /// - [`Error::Argument`]: a distance not finite and positive, an edge past the record's list or
@@ -385,10 +386,10 @@ fn extension(
 ///   exact extension; on a curved face trimmed within its surface, the trim refused
 ///   ([`extend_trim_on_surface`]: an outer loop of fewer than three edges, a neighbour that never
 ///   meets the moved edge, neighbours meeting it the wrong way round); on a plane, the trim refused ([`extend_trim`]: a neighbour that never meets the
-///   moved edge, neighbours that cross, a moved edge crossing the others); across a curved face
-///   and the planes beside it, the sheet not that ([`extended_side`]'s refusals: a plane's edge
-///   that does not run on into a curved face, faces beyond the curved face and the planes beside
-///   it, a curved face that is not a B-spline);
+///   moved edge, neighbours that cross, a moved edge crossing the others); across curved faces
+///   and the planes beside them, the sheet not that ([`extended_side`]'s refusals: a plane's edge
+///   that does not run on into a curved face, faces beyond the curved faces and the planes beside
+///   them, a curved face that is not a B-spline, a cylinder or a cone);
 /// - [`Error::TooFar`], with the kernel's reason: a weight would vanish, a pole, the apex or a
 ///   full turn be reached, or the length not be measurable to the kernel's stop within the
 ///   distance (with the longest that works, when the kernel names one); on a curved face trimmed
@@ -810,8 +811,8 @@ fn merged_extended(
     one_face(k, &merged.brep, *f, edge, how, distance, Measure::AllAlong)
 }
 
-/// [`extend_sheet`] on any other sheet of `faces`: one side across a curved face and the plane
-/// faces beside it ([`extended_side`]), each new face and edge standing for the one it continues.
+/// [`extend_sheet`] on any other sheet of `faces`: one side across its curved faces and the plane
+/// faces beside them ([`extended_side`]), each new face and edge standing for the one it continues.
 fn side_extended(
     k: &mut Kernel,
     b: &Brep,

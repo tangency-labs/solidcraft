@@ -65,11 +65,7 @@ fn wall_flatness(tol: f64) -> f64 {
 /// ([`walls_one_by_one`]), as before. Each replacement notifies through the kernel's
 /// reused records ([`with_reused_arena_env`]), not a record for every object of `b` made
 /// again for each face.
-///
-/// # Errors
-///
-/// Those of [`Brep::snapshot`] only.
-pub fn flat_walls_as_planes(k: &mut Kernel, b: &mut Brep, faces: &[FaceId]) -> Result<Vec<FaceId>> {
+pub fn flat_walls_as_planes(k: &mut Kernel, b: &mut Brep, faces: &[FaceId]) -> Vec<FaceId> {
     let flat = wall_flatness(b.tolerance());
     let planes: Vec<(FaceId, Surface)> = faces
         .iter()
@@ -79,18 +75,14 @@ pub fn flat_walls_as_planes(k: &mut Kernel, b: &mut Brep, faces: &[FaceId]) -> R
 }
 
 /// Each face of `walls` given its new surface, on one snapshot of `b`, or one at a time where
-/// that fails (see [`flat_walls_as_planes`]). Returns the faces that took theirs.
-///
-/// # Errors
-///
-/// Those of [`Brep::snapshot`] only.
+/// that fails (see [`flat_walls_as_planes`]). Returns the faces that took theirs: none fails.
 pub(super) fn walls_replaced(
     k: &mut Kernel,
     b: &mut Brep,
     walls: Vec<(FaceId, Surface)>,
-) -> Result<Vec<FaceId>> {
+) -> Vec<FaceId> {
     if walls.is_empty() {
-        return Ok(Vec::new());
+        return Vec::new();
     }
     k.work_counters.add_flat_wall_snapshot();
     let all = b.with_rollback(
@@ -105,8 +97,8 @@ pub(super) fn walls_replaced(
         Result::is_ok,
     );
     match all {
-        Ok(made) => Ok(made),
-        Err(_) => Ok(walls_one_by_one(k, b, walls)),
+        Ok(made) => made,
+        Err(_) => walls_one_by_one(k, b, walls),
     }
 }
 

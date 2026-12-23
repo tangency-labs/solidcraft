@@ -19,7 +19,10 @@
 //!   [`super::bound`]: with the plane, each arc is the circle there.
 //!
 //! All are held to [`ROUND_SHARE`] of the B-rep's tolerance, so the edges, which the walls and
-//! caps beside it share, stay as they are and lie on the new surface. A wall whose arcs are
+//! caps beside it share, stay as they are and lie on the new surface. That surface ends where the
+//! wall does, at its two arcs and its two rulings, as an extruded arc's does: the face is its
+//! surface's whole box, which an operation that continues or edits a whole surface needs
+//! ([`Surface::is_whole_box`]). A wall whose arcs are
 //! eccentric, turned or tilted against each other, any wall across more than two sections or
 //! curved across them, and one whose replacement fails stay the B-spline they were.
 
@@ -28,7 +31,6 @@ use std::f64::consts::{PI, TAU};
 use super::{bound, wrap, ROUND_SHARE};
 use crate::blend::fillet_section::certificate::NurbsCurve;
 use crate::blend::fillet_section::station::Nurbs;
-use crate::error::Result;
 use crate::kernel::Kernel;
 use crate::math::{circumcentre_2d, det, Point3, Vec3};
 use crate::nurbs::knots::Side;
@@ -52,11 +54,7 @@ const MOST_SLOPE: f64 = 100.0;
 
 /// Each of `faces` of `b` that is a ruled wall between two arcs of one cylinder or cone made that
 /// surface, its edges kept (see the module). Returns the faces made round.
-///
-/// # Errors
-///
-/// Those of [`Brep::snapshot`] only.
-pub fn ruled_walls_as_round(k: &mut Kernel, b: &mut Brep, faces: &[FaceId]) -> Result<Vec<FaceId>> {
+pub fn ruled_walls_as_round(k: &mut Kernel, b: &mut Brep, faces: &[FaceId]) -> Vec<FaceId> {
     let round = faces
         .iter()
         .filter_map(|&f| Some((f, round_surface(k, b, f)?)))
@@ -254,8 +252,8 @@ fn round_about(
     if (high.turn(origin, axis)? - turn).abs() > 1.0 || low.closed != high.closed {
         return None;
     }
-    // the seam: the ruling a closed wall starts and ends at, else the middle of what an open
-    // one leaves free
+    // the seam: the ruling a closed wall starts and ends at; an open one is held clear of the
+    // middle of what it leaves free
     let gap = TAU - turn.abs();
     let turns_right = if low.closed {
         gap.abs() <= LEAST_GAP
@@ -307,28 +305,24 @@ fn round_about(
     if side.is_nan() || side.abs() < 0.5 {
         return None;
     }
-    // past the wall each way by a margin, a cone's narrow end by no more than half its radius
-    let margin = 0.25 * height + 1e-3;
-    let room = |radius: f64, narrows: f64| {
-        if narrows > 0.0 {
-            margin.min(0.5 * radius / narrows)
-        } else {
-            margin
-        }
+    // the wall and no more: from the first ruling right-handed about the axis to the last
+    let (from, sweep) = if low.closed {
+        (x0, 360.0)
+    } else if turn > 0.0 {
+        (x0, turn.to_degrees())
+    } else {
+        let end = *low.points.last()? - origin;
+        (unit(end - axis * end.dot(axis))?, -turn.to_degrees())
     };
-    let (below, above) = (room(radius, slope), room(c1.radius, -slope));
-    let base = origin - axis * below;
-    let tall = below + height + above;
+    let across = axis.cross(from);
     let inside_out = side < 0.0;
     Some(Surface::from(if slope == 0.0 {
         Cone::new_cylinder_bounded(
-            base, x, y, radius, 0.0, 360.0, tall, false, inside_out, false,
+            origin, from, across, radius, 0.0, sweep, height, false, inside_out, false,
         )
     } else {
-        let bottom = radius - slope * below;
-        let top = bottom + slope * tall;
         Cone::new_bounded(
-            base, x, y, bottom, top, 0.0, 360.0, tall, false, inside_out, false,
+            origin, from, across, radius, c1.radius, 0.0, sweep, height, false, inside_out, false,
         )
     }))
 }
