@@ -2536,6 +2536,55 @@ fn a_round_past_a_ball_at_its_end_names_where_it_stays_on_its_faces() {
     assert!(limit - 0.011 < size && size < limit, "{size} vs {limit}");
 }
 
+/// #36093 review: the edge of a 32.3 x 2.24 x 9 box whose end a ball of radius 1.9936 hollows out,
+/// rounded 1.792. Past 1.6493, the hollow's depth on the front face, the front rail runs on under
+/// the hollow to the box's end. The ball's round builds there; the curvature-continuous one is
+/// refused, for its end and not for its size: its rails stay on their faces up to the box's
+/// thickness, 2.24, and the size under that was named as the largest that fits, to a round
+/// smaller than it. Whatever the refusal says, it names no size the round is already within. On
+/// the old code: "a round of 1.792 is told 2.2".
+#[test]
+fn a_round_within_the_size_its_rails_allow_is_not_told_that_size() {
+    use solidcore::boolean::api_brep::boolean_difference;
+    use solidcore::primitive::api_primitives::{create_box, create_sphere};
+    all_fixes();
+    let body = || {
+        built(|k| {
+            let block = create_box(k, Vec3::new(0.0, 0.0, 0.0), 32.3, 2.24, 9.0)?;
+            let ball = create_sphere(k, Vec3::new(32.3, 1.12, 9.0), 1.9936)?;
+            boolean_difference(k, block, ball)
+        })
+    };
+    let round = |b: &Body, kind: Blend, r: f64| {
+        let e = edge_at(b, [9.69, 0.0, 9.0]);
+        blend(b, kind, &[e], &[r], &[], Corners::Filled)
+    };
+    for r in [1.7, 1.792, 2.2] {
+        let b = body();
+        round(&b, Blend::Round, r).unwrap_or_else(|e| panic!("r {r}: {e:?}"));
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "r {r}");
+        let b = body();
+        match round(&b, Blend::Curvature, r) {
+            Ok(_) => assert!(b.check(CheckLevel::All).unwrap().is_valid(), "r {r}"),
+            Err(Error::TooLarge { size, below, .. }) => {
+                let told = below.unwrap_or(size).max(size);
+                assert!(told < r, "a round of {r} is told {told}");
+            }
+            Err(_) => {}
+        }
+    }
+    // past the thickness the size is the cause: the thickness is still named as its bound, though
+    // the round is refused right under it too, so no size is named as one that builds
+    match round(&body(), Blend::Curvature, 2.5) {
+        Err(Error::TooLarge {
+            size: 0.0,
+            below: Some(bound),
+            ..
+        }) => assert!((bound - 2.24).abs() < 1e-6, "{bound}"),
+        other => panic!("2.5 on a 2.24 strip: {other:?}"),
+    }
+}
+
 /// A 20 cube's top front and right edges and its front-right upright edge, that upright edge cut
 /// `c` back along both sides by a vertical face, rounded `r` all five (the top's three, the cut's
 /// two uprights): the corner of three rounds the executives refused (the corner not built, or

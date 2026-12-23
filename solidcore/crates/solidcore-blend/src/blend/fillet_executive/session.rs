@@ -5543,11 +5543,18 @@ impl BrepCreationAccess<FilletObject> for SessionObjects<'_> {
             (Some(a), Some(b)) => Some([a.surface.offset_distance(), b.surface.offset_distance()]),
             _ => None,
         };
+        let chord = match current {
+            SolverObject::ConstantDistance(s) if s.solver.station_setbacks().is_none() => {
+                Some(s.distance())
+            }
+            _ => None,
+        };
         Ok(Some(crate::blend::fillet_executive::p3::SolverFit {
             edge: FilletObject::Topology(FilletBody::Target, EntityRef::Edge(edge)),
             fit_margin,
             tolerance,
             offsets,
+            chord,
         }))
     }
 

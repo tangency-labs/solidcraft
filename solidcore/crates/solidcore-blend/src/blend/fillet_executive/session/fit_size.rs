@@ -1579,13 +1579,8 @@ pub fn largest_size_on_its_faces(
     };
     // not the fork's (#26589): whether the rail would roll over that edge (a smooth edge of
     // the face) rather than run off a cliff; an edge it cannot answer for (no radial mate, a
-    // sheet's free edge) counts as not smooth, so the fit still returns its size as before; a
-    // cancel is passed on, never taken for a bound that is not smooth (#36093 review)
-    let smooth_bound = match test_manifold_tangent_rollover(k, target, bound, tangency) {
-        Ok((rolls, _)) => rolls,
-        Err(e) if e.is_cancelled() => return Err(e),
-        Err(_) => false,
-    };
+    // sheet's free edge) counts as not smooth, so the fit still returns its size as before
+    let smooth_bound = smooth_bound_of(test_manifold_tangent_rollover(k, target, bound, tangency))?;
     Ok(Some(FaceFit {
         size,
         kind,
@@ -1593,6 +1588,15 @@ pub fn largest_size_on_its_faces(
         at,
         smooth_bound,
     }))
+}
+
+/// Whether the edge that bounds a rail is a smooth one, from the rollover test's answer
+/// (`(rolls, _)`): `false` where that test has none (an edge without a radial mate, a sheet's free
+/// edge), and its error where the caller must act on it ([`crate::error::ignored`]: a cancel, a
+/// preparation the kernel asks for, a call that is not ported), never taken for a bound that is not
+/// smooth (#36093 review).
+fn smooth_bound_of<T>(probe: Result<(bool, T)>) -> Result<bool> {
+    Ok(crate::error::ignored(probe)?.is_some_and(|(rolls, _)| rolls))
 }
 
 /// Not the fork's (solidcore-native, [`crate::blend::fillet_tangent_rollover`]): whether the
@@ -3162,7 +3166,8 @@ pub fn knife_chamfer_keeps_nothing(k: &Kernel, target: &Brep, e: EdgeId) -> Resu
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
-    use super::{knife_chamfer_distance_through, root_between, root_of_halvings};
+    use super::{knife_chamfer_distance_through, root_between, root_of_halvings, smooth_bound_of};
+    use crate::error::SolidError;
 
     /// The most points the replay of the halvings evaluates in these cases, inside a bracket
     /// of `4 EPSILON b`: one per halving that still splits its doubles, about `log2` of them.
@@ -3179,6 +3184,25 @@ mod tests {
             }
         }
         0.5 * (a + b)
+    }
+
+    /// #36093 review: an answer the rollover test does not have is a bound that is not smooth,
+    /// while a request to prepare a surface first, and a cancel, reach the caller. The code
+    /// before took the request for an edge that is not smooth: "assertion failed" on the second.
+    #[test]
+    fn a_rail_bound_passes_on_the_errors_the_caller_must_act_on() {
+        assert!(smooth_bound_of(Ok((true, ()))).unwrap());
+        assert!(!smooth_bound_of(Ok((false, ()))).unwrap());
+        let none: Result<(bool, ()), SolidError> = Err(SolidError::port_invariant(
+            "test",
+            "the edge has no radial mate",
+        ));
+        assert!(!smooth_bound_of(none).unwrap());
+        assert!(
+            smooth_bound_of::<()>(Err(SolidError::PreparationRequired { operation: "test" }))
+                .is_err()
+        );
+        assert!(smooth_bound_of::<()>(Err(SolidError::cancelled("test"))).is_err());
     }
 
     /// T-5606: the root of 40 halvings (`bands_meet_at`'s bisection) is that bisection's own,

@@ -2558,6 +2558,37 @@ pub struct SolverFit<O> {
     pub tolerance: f64,
     /// `GetSurface(i)->GetOffsetDistance()`, `None` without both offset surfaces.
     pub offsets: Option<[f64; 2]>,
+    /// The chord a chord-width chamfer was asked for (`None` for every other blend).
+    pub chord: Option<f64>,
+}
+
+impl<O> SolverFit<O> {
+    /// Whether the blend's own size, of `kind`, is past the open bound `limit` by more than the
+    /// edge's tolerance: its radius (or its larger offset), its chord, or 1 for a factor on its
+    /// two offsets. A refusal names a bound only for a blend past it (#36093 review):
+    /// one that is within the bound was refused for another reason, which the bound does not
+    /// cure. `false` where the blend has no size of that kind.
+    #[must_use]
+    pub fn is_past(&self, limit: f64, kind: FitKind) -> bool {
+        let own = match kind {
+            FitKind::Radius => self.offsets.map(|[a, b]| smos_max(a.abs(), b.abs())),
+            FitKind::Chord => self.chord,
+            FitKind::Scale => Some(1.0),
+        };
+        // the factor 1 is the edge's own size: its tolerance over the larger offset
+        let slack = match (kind, self.offsets) {
+            (FitKind::Scale, Some([a, b])) => {
+                let larger = smos_max(a.abs(), b.abs());
+                if larger > 0.0 {
+                    self.tolerance / larger
+                } else {
+                    return false;
+                }
+            }
+            _ => self.tolerance,
+        };
+        own.is_some_and(|own| own > limit + slack)
+    }
 }
 
 impl<O, A> BrepCreationAccess<O> for A

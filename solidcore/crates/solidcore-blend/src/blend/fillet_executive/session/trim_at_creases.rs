@@ -3652,13 +3652,18 @@ impl FilletSession<'_> {
                     // piece of a cap or corner face of the sheet, read here, where the piece is
                     // still there (#36093 review: not the rounds of what is left of `s` after the
                     // split, nor of a piece deleted above). That size (open) is named, as the
-                    // other refusals of an overflow name it, when each of those rounds has one;
-                    // otherwise the refusal stays as it was
+                    // other refusals of an overflow name it, when each of those rounds has one,
+                    // for those that are past it: a round within its size overflows for another
+                    // reason, which that size does not cure (#36093 review: 2.23 mm was named as
+                    // the largest that fits for a round of 1.792 mm). With none past, the refusal
+                    // stays as it was. Pinned by `blend_room`'s
+                    // `a_round_within_the_size_its_rails_allow_is_not_told_that_size`
                     let rounds = match round_of.get(&s) {
                         Some(&i) => vec![i],
                         None => rounds_beside(&sheet, p, &round_of, &piece_round)?,
                     };
-                    let mut fits = Vec::new();
+                    let mut past = Vec::new();
+                    let mut sized = 0_usize;
                     for &i in &rounds {
                         let Some(&solver) = solvers.get(i) else {
                             break;
@@ -3669,10 +3674,14 @@ impl FilletSession<'_> {
                         else {
                             break;
                         };
-                        fits.push((solver, fit));
+                        sized = sized.saturating_add(1);
+                        let own = self.objects.creation_solver_fit(solver)?;
+                        if own.is_some_and(|own| own.is_past(fit.size, fit.kind)) {
+                            past.push((solver, fit));
+                        }
                     }
-                    if !fits.is_empty() && fits.len() == rounds.len() {
-                        for (solver, fit) in fits {
+                    if !past.is_empty() && sized == rounds.len() {
+                        for (solver, fit) in past {
                             self.executive.note_open_fit(
                                 &self.objects,
                                 true,
