@@ -488,6 +488,33 @@ fn convert_refuses_no_faces_and_a_face_past_the_list() {
     assert_eq!(report.len(), 1);
 }
 
+/// Moves the plane of face `f` of `record` by `off` along the coordinate `axis`, its edges left where
+/// they are.
+fn move_plane(record: &mut Brep, f: usize, axis: usize, off: f64) {
+    match &mut record.faces[f].surface {
+        Surface::Plane { origin, .. } => origin[axis] += off,
+        Surface::PlaneThrough {
+            origin,
+            u_point,
+            v_point,
+        } => {
+            for p in [origin, u_point, v_point] {
+                p[axis] += off;
+            }
+        }
+        s => panic!("a plane, not {}", surface_kind(s)),
+    }
+}
+
+/// The normal of planar face `f` of the axis-parallel box `record`: the one coordinate the corners
+/// of its net share.
+fn box_face_axis(record: &Brep, f: usize) -> usize {
+    let points = face_edit_net(record, f, 1 << 16).unwrap().net.points;
+    (0..3)
+        .find(|&c| points.iter().all(|p| (p[c] - points[0][c]).abs() < 1e-9))
+        .unwrap()
+}
+
 /// A plane whose edges lie off it converts to that plane, not to the net of its edges, and still on
 /// the net Edit Face moves: each face of a 10 mm cube with its plane moved along its normal by a
 /// quarter of the tolerance, and by 0.6 of it (past the half the kernel holds a trim to), its edges
@@ -503,24 +530,9 @@ fn a_plane_whose_edges_lie_off_it_stays_where_it_was() {
         for &f in &faces {
             let off = part * exact.tolerance;
             let before = face_edit_net(&exact, f, 1 << 16).unwrap().net.points;
-            // the plane's normal: the one coordinate its four corners share
-            let axis = (0..3)
-                .find(|&c| before.iter().all(|p| (p[c] - before[0][c]).abs() < 1e-9))
-                .unwrap();
+            let axis = box_face_axis(&exact, f);
             let mut record = exact.clone();
-            match &mut record.faces[f].surface {
-                Surface::Plane { origin, .. } => origin[axis] += off,
-                Surface::PlaneThrough {
-                    origin,
-                    u_point,
-                    v_point,
-                } => {
-                    for p in [origin, u_point, v_point] {
-                        p[axis] += off;
-                    }
-                }
-                s => panic!("a cube's face is a plane, not {}", surface_kind(s)),
-            }
+            move_plane(&mut record, f, axis, off);
             let (after, _) = convert_faces(&record, &[f]).unwrap();
             let now = face_surface_net(&after, f, 1 << 16).unwrap();
             assert!(!now.trimmed, "face {f}, {part}: {now:?}");
@@ -534,6 +546,100 @@ fn a_plane_whose_edges_lie_off_it_stays_where_it_was() {
                     );
                 }
             }
+        }
+    }
+}
+
+/// Edge `edge` of `record`, a straight one, written as the rational line between its ends with weights
+/// 1 and 1 + `d`, and its pcurves with it: the same points at an uneven pace. At the fraction s of
+/// its interval it is L s(1 - s)d / (1 + s d) ahead of the even pace, L its length: L d / 4 at the
+/// middle, to first order in d.
+fn uneven(record: &mut Brep, edge: usize, d: f64) {
+    let w = 1.0 + d;
+    let e = &mut record.edges[edge];
+    let c = {
+        let curve = e.nurbs.as_ref().unwrap_or(&e.curve);
+        solidcore::eval::CurveEval::new(&solidcore_convert::curve(curve).unwrap()).unwrap()
+    };
+    let [t0, t1] = e.interval;
+    let (p, q) = (c.point(t0).unwrap(), c.point(t1).unwrap());
+    e.nurbs = None;
+    e.curve = Curve::RationalSpline {
+        knots: vec![t0, t0, t1, t1],
+        homogeneous: vec![[p.x, p.y, p.z, 1.0], [q.x * w, q.y * w, q.z * w, w]],
+    };
+    for l in record.faces.iter_mut().flat_map(|f| &mut f.loops) {
+        let Loop::Edges { edges } = l else { continue };
+        for u in edges.iter_mut().filter(|u| u.edge as usize == edge) {
+            let [a, b] = pcurve_ends(&u.pcurve).unwrap();
+            u.pcurve = Curve2::RationalSpline {
+                knots: vec![t0, t0, t1, t1],
+                homogeneous: vec![[a[0], a[1], 1.0], [b[0] * w, b[1] * w, w]],
+            };
+        }
+    }
+}
+
+/// An edge is held to the surface its converted face gets, not only to the net the edges make: each
+/// face of a 10 mm cube read at a tolerance of `body` nm, its edges and vertices at `edges` nm, its
+/// plane moved `e` nm off its edges and one of them `t` nm uneven in pace ([`uneven`]). The
+/// net runs every side at an even pace and is put on the plane, so on it that edge is
+/// sqrt(e² + t²) from its pcurve, and the kernel holds an edge to a face within both zones, half of
+/// `edges` and half of the face's tolerance (the least of its edges', its vertices' and the
+/// body's).
+///
+/// At 1000 throughout, that is 1000: 450 uneven is taken, and 950 off, and 600 off with 450
+/// uneven (750); 950 off with 450 uneven is 1051, so that face keeps its plane's own form, on
+/// which the edge is the 950 off it was. With the edges at 3000 and the body at 1000 it is 2000:
+/// 1900 off is taken, and with 900 uneven it is 2102, past that though not past the edge's own
+/// 3000. The pace alone is held to half the edge's own tolerance: with the edges at 1000 and the
+/// body at 3000, 600 uneven is past 500.
+#[test]
+fn an_edge_off_its_plane_and_uneven_is_held_to_the_face_it_gets() {
+    let (exact, faces) = faces_of(&make_box([0.0; 3], [10.0; 3]).unwrap(), "plane");
+    // a nanometre, in mm
+    let nm = 1e-6;
+    for (body, edges, e, t, on_net) in [
+        (1000.0, 1000.0, 0.0, 450.0, true),
+        (1000.0, 1000.0, 950.0, 0.0, true),
+        (1000.0, 1000.0, 600.0, 450.0, true),
+        (1000.0, 1000.0, 950.0, 450.0, false),
+        (1000.0, 3000.0, 1900.0, 0.0, true),
+        (1000.0, 3000.0, 1900.0, 900.0, false),
+        (3000.0, 1000.0, 0.0, 600.0, false),
+    ] {
+        for &f in &faces {
+            let what = format!("face {f}, {body} {edges} {e} {t}");
+            let mut record = exact.clone();
+            record.tolerance = body * nm;
+            for x in &mut record.edges {
+                x.tolerance = edges * nm;
+            }
+            for v in &mut record.vertices {
+                v.tolerance = edges * nm;
+            }
+            move_plane(&mut record, f, box_face_axis(&exact, f), e * nm);
+            let Loop::Edges { edges: uses } = &record.faces[f].loops[0] else {
+                panic!("a cube's face has edges")
+            };
+            let edge = uses[0].edge as usize;
+            uneven(&mut record, edge, 4.0 * t * nm / 10.0);
+            let was = edges_off(&record, f, &record.faces[f].surface);
+            assert!((was - e * nm).abs() <= 1e-9, "{what}: {was} before");
+            let (after, _) = convert_faces(&record, &[f]).unwrap();
+            let now = face_surface_net(&after, f, 1 << 16).unwrap();
+            let off = edges_off(&after, f, &after.faces[f].surface);
+            let want = if on_net { (e * e + t * t).sqrt() } else { e };
+            // (the pace is t to first order: 3e-4 of it less at the most)
+            assert!(
+                (off - want * nm).abs() <= 1e-3 * t * nm + 1e-9,
+                "{what}: {off}"
+            );
+            if t > 0.0 {
+                assert_eq!(!now.trimmed, on_net, "{what}: {now:?}");
+            }
+            let both_zones = (edges + edges.min(body)) / 2.0 * nm;
+            assert!(off <= both_zones, "{what}: {off}, past {both_zones}");
         }
     }
 }
