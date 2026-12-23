@@ -2271,6 +2271,7 @@ mod chamfer_two_distance_saved;
 mod chord_g2_band_features;
 mod coil_touches_rod_saved;
 mod component_frames;
+mod convert_mesh_crossing_cavity_saved;
 mod copied_hole_wall_piece_saved;
 mod countersink_seat_saved;
 mod curvature_mitre_saved;
