@@ -18,6 +18,6 @@
     "ui.weld.notice.joints_lost": "焊缝的 {count} 个接头已不存在并被略过（{why}）：其余部分照常建立。零件恢复后它们也会恢复。"
   },
   "de": {
-    "ui.weld.notice.joints_lost": "{count} der Verbindungen der Schweißnaht sind nicht mehr vorhanden und wurden ausgelassen ({why}); die übrigen werden erzeugt. Sie werden zusammen mit ihrem Bauteil wiederhergestellt."
+    "ui.weld.notice.joints_lost": "Nicht mehr vorhandene und ausgelassene Verbindungen der Schweißnaht: {count} ({why}). Die übrigen werden erzeugt. Sie werden zusammen mit ihrem Bauteil wiederhergestellt."
   }
 }
