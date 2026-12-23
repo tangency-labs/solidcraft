@@ -24,7 +24,7 @@ fn whole(s: &mut Session, when: &str) {
     assert!((volume - 11940.0).abs() < 1e-6, "{when}: {volume}, {m}");
     assert_eq!(m["total"]["faces"], json!(7), "{when}: {m}");
     let state = s.model.state();
-    let rim = state.bodies[0].body.record().edges.iter().filter(|e| (e.tolerance - 0.9).abs() < 1e-9).count();
+    let rim = state.bodies[0].body.try_record().unwrap().edges.iter().filter(|e| (e.tolerance - 0.9).abs() < 1e-9).count();
     assert_eq!(rim, 4, "{when}: the rim's edges keep the tolerance they were read with");
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{when}: {:?}", s.model.results);
 }
