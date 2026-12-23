@@ -6,7 +6,10 @@ use cad_values::{Seg2, Vec2};
 use serde_json::{Value, json};
 use solidcraft_engine::cmd::DrawingOutline;
 use solidcraft_engine::{
-    doc::drawing::dimension::{EdgePick, RoundFace},
+    doc::drawing::{
+        dimension::{EdgePick, ModelEdge, RoundFace},
+        flat_ref::FlatRef,
+    },
     drawing_dimension_paper::Turn,
     drawing_scene,
     geom::{Seg2Geom, Vec2Geom},
@@ -17,8 +20,8 @@ use solidcraft_theme::Tokens;
 use crate::{SolveApp, drawing_sheet_page::OnScreen};
 
 /// How far the pointer moves on paper, in screen points, before what is under it is looked up again
-/// (and the Dimension tool's preview laid out again).
-pub(super) const RELAYOUT_PX: f64 = 1.0;
+/// (and the Dimension tool's preview, or a dragged dimension, laid out again).
+pub(crate) const RELAYOUT_PX: f64 = 1.0;
 
 /// What a click would pick where the pointer is, looked up once for each place the pointer rests:
 /// it is shaded before the click, as a sketch shades the curve under the pointer.
@@ -29,6 +32,9 @@ pub(super) struct Hover {
     /// since, as Update draws a held drawing's, may show other lines there.
     drawn: u64,
     at: Vec2,
+    /// Whether places of a flat pattern view's flat were picked too ([`pick_with_flat`]).
+    flat: bool,
+    prefer_hidden: bool,
     hit: Option<(u64, Picked)>,
 }
 
@@ -63,11 +69,14 @@ pub(crate) struct Picked {
 }
 
 /// What drew a picked line: an edge of the body, or the outline (silhouette) of its curved face, by
-/// their index among the body's edges or faces. A cylinder seen side on shows two outline lines.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// their index among the body's edges or faces. A cylinder seen side on shows two outline lines. On
+/// a flat pattern view, for the Dimension tool only, a place of the body's flat: a straight edge, a
+/// bend line or a round cut-out (#19754).
+#[derive(Clone, Debug, PartialEq)]
 pub(super) enum Of {
     Edge(usize),
     Outline(usize),
+    Flat(FlatRef),
 }
 
 /// What a picked edge is on paper, read from the stroke the view draws for it.
@@ -124,6 +133,8 @@ impl Picked {
     fn index(&self) -> usize {
         match self.of {
             Of::Edge(index) | Of::Outline(index) => index,
+            // A flat's place is named by where it lies ([`Picked::flat_place`]), never by an index.
+            Of::Flat(_) => usize::MAX,
         }
     }
 
@@ -149,6 +160,13 @@ impl Picked {
         app.session.doc.edge_is_round(&app.session.model, &pick, &self.path)
     }
 
+    /// The edge as a drawing's record names it, found on the model now: `None` when it isn't found
+    /// as one edge.
+    pub(super) fn reference(&self, app: &SolveApp) -> Option<ModelEdge> {
+        let pick = EdgePick::Index { body: self.body.clone(), index: self.index() };
+        app.session.doc.edge_reference(&app.session.model, &pick, &self.path).ok()
+    }
+
     /// Its shape on the view's own axes, before the view's turn on the sheet: what
     /// `drawing.dimension.add` reads a dimension's direction on (#27445). [`Picked::shape`] is for
     /// painting on the sheet.
@@ -162,6 +180,12 @@ impl Picked {
 
     pub(crate) fn is_outline(&self) -> bool {
         matches!(self.of, Of::Outline(_))
+    }
+
+    /// Its place on a flat pattern view's flat, as `drawing.dimension.add`'s flat kinds take one.
+    pub(super) fn flat_place(&self) -> Option<Value> {
+        let Of::Flat(place) = &self.of else { return None };
+        Some(json!({ place.kind().name(): place.at() }))
     }
 
     /// Whether it is the outline of only part of a cylinder in its view, such as a fillet's
@@ -198,8 +222,18 @@ impl Picked {
 /// a hover reads the sheet as it shows, so moving the pointer never draws a view on the window's
 /// thread.
 pub(super) fn pick(app: &mut SolveApp, sheet: u64, point: Vec2, band: f64, draw: bool) -> Result<Option<(u64, Picked)>, String> {
-    let line = if draw { drawing_scene::line_at } else { drawing_scene::line_shown_at };
-    let Some(hit) = line(&mut app.session, sheet, point, band).map_err(|error| error.to_string())? else { return Ok(None) };
+    pick_line(app, sheet, point, band, draw, false)
+}
+
+fn pick_line(app: &mut SolveApp, sheet: u64, point: Vec2, band: f64, draw: bool, prefer_hidden: bool) -> Result<Option<(u64, Picked)>, String> {
+    let line = if prefer_hidden {
+        drawing_scene::line_preferring_hidden(&mut app.session, sheet, point, band, draw)
+    } else if draw {
+        drawing_scene::line_at(&mut app.session, sheet, point, band)
+    } else {
+        drawing_scene::line_shown_at(&mut app.session, sheet, point, band)
+    };
+    let Some(hit) = line.map_err(|error| error.to_string())? else { return Ok(None) };
     let of = match hit.source {
         Source::Edge { edge, .. } => Of::Edge(edge),
         Source::Silhouette { face } => Of::Outline(face),
@@ -218,6 +252,30 @@ pub(super) fn pick(app: &mut SolveApp, sheet: u64, point: Vec2, band: f64, draw:
             ends: None,
         },
     )))
+}
+
+/// [`pick`], and on a flat pattern view, which draws no model lines, a place of its body's flat
+/// (#19754): what the Dimension tool picks. The other tools never pick a flat's place.
+pub(super) fn pick_with_flat(app: &mut SolveApp, sheet: u64, point: Vec2, band: f64, draw: bool) -> Result<Option<(u64, Picked)>, String> {
+    let prefer_hidden = app.drawing_workspace.prefer_hidden_dimension;
+    if let Some(hit) = pick_line(app, sheet, point, band, draw, prefer_hidden)? {
+        return Ok(Some(hit));
+    }
+    let flat = drawing_scene::flat_line_at(&mut app.session, sheet, point, band, draw).map_err(|error| error.to_string())?;
+    Ok(flat.map(|hit| {
+        let picked = Picked {
+            body: hit.body,
+            of: Of::Flat(hit.place),
+            path: Vec::new(),
+            shape: shape_of(&hit.path),
+            stroke: hit.path,
+            turn: hit.turn,
+            outline: None,
+            round: None,
+            ends: None,
+        };
+        (hit.view, picked)
+    }))
 }
 
 /// `picked` with its outline read: for an outline, the surface its face lies on ([`Picked::round`])
@@ -247,12 +305,22 @@ pub(super) fn paint_pick(painter: &egui::Painter, at: OnScreen, shape: Shape, pa
 /// The edge a click at `point` would pick, kept while the pointer rests there. None when the tool
 /// picks nothing more (`more` false), where a click places what it picked instead.
 pub(super) fn hovered(app: &mut SolveApp, at: OnScreen, sheet: u64, point: Vec2, band: f64, more: bool) -> Option<(u64, Picked)> {
+    hovered_in(app, at, sheet, point, band, more, false)
+}
+
+/// [`hovered`], with a flat pattern view's places too ([`pick_with_flat`]): the Dimension tool's.
+pub(super) fn hovered_with_flat(app: &mut SolveApp, at: OnScreen, sheet: u64, point: Vec2, band: f64, more: bool) -> Option<(u64, Picked)> {
+    hovered_in(app, at, sheet, point, band, more, true)
+}
+
+fn hovered_in(app: &mut SolveApp, at: OnScreen, sheet: u64, point: Vec2, band: f64, more: bool, flat: bool) -> Option<(u64, Picked)> {
     if !more {
         app.drawing_workspace.edge_hover = None;
         return None;
     }
     let revision = app.session.revision;
     let drawn = drawing_scene::drawn_serial(&app.session);
+    let prefer_hidden = flat && app.drawing_workspace.prefer_hidden_dimension;
     let kept = app
         .drawing_workspace
         .edge_hover
@@ -261,9 +329,16 @@ pub(super) fn hovered(app: &mut SolveApp, at: OnScreen, sheet: u64, point: Vec2,
         // draws nothing ([`drawing_scene::line_shown_at`]). A line is kept only while the sheet is
         // as drawn when it was picked.
         .filter(|h| {
-            h.sheet == sheet && h.revision == revision && h.drawn == drawn && h.hit.is_some() && h.at.dist(point) * at_scale(at) <= RELAYOUT_PX
+            h.sheet == sheet
+                && h.revision == revision
+                && h.drawn == drawn
+                && h.flat == flat
+                && h.prefer_hidden == prefer_hidden
+                && h.hit.is_some()
+                && h.at.dist(point) * at_scale(at) <= RELAYOUT_PX
         });
-    let hover = kept.unwrap_or_else(|| Hover { sheet, revision, drawn, at: point, hit: pick(app, sheet, point, band, false).ok().flatten() });
+    let looked_up = |app: &mut SolveApp| if flat { pick_with_flat(app, sheet, point, band, false) } else { pick(app, sheet, point, band, false) };
+    let hover = kept.unwrap_or_else(|| Hover { sheet, revision, drawn, at: point, flat, prefer_hidden, hit: looked_up(app).ok().flatten() });
     let hit = hover.hit.clone();
     app.drawing_workspace.edge_hover = Some(hover);
     hit

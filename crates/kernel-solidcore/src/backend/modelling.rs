@@ -4,7 +4,7 @@
 use solidcore_record::brep::history::FaceProv;
 use solidcore_record::{Loop2, Plane, Region2, Vec3};
 use solidcraft_kernel_api::assembly::Assembly;
-use solidcraft_kernel_api::{Axis2, BoolOp, ChamferSide, ExtrudeSides, FilletTurn, Modelling, Primitive, RevolveSides, Taper, TrimKeep};
+use solidcraft_kernel_api::{Axis2, BoolOp, ChamferSide, ExtrudeSides, FilletTurn, Modelling, Primitive, RevolveSides, Taper, ThickWall, TrimKeep};
 use solidcraft_kernel_api::{Helix, PathSpan, PointPath, RailFit, SweepOptions};
 
 use crate::SplitTool;
@@ -98,6 +98,10 @@ impl Modelling for Solidcore {
         crate::polyhedron::shell(body, open, thickness)
     }
 
+    fn shell_with_walls(&self, body: &Body, open: &[Vec3], thickness: f64) -> Result<(Body, Vec<ThickWall>)> {
+        crate::polyhedron::shell_with_walls(body, open, thickness)
+    }
+
     fn thicken(&self, sheet: &Body, thickness: f64, symmetric: bool) -> Result<Body> {
         crate::surfaces::thicken(sheet, thickness, symmetric)
     }
@@ -135,15 +139,15 @@ impl Modelling for Solidcore {
     }
 
     fn sweep(&self, plane: &Plane, region: &Region2, path: &[PathSpan], options: &SweepOptions, sides: ExtrudeSides<'_>) -> Result<Body> {
-        let (path, ctl) = (crate::sweep_api::segs(path)?, crate::sweep_api::control(options));
+        let path = crate::sweep_api::segs(path)?;
         match sides {
-            ExtrudeSides::AsDrawn => crate::build::sweep_with(plane, region, &path, &ctl),
-            ExtrudeSides::Whole(one_curve) => crate::build::sweep_whole_sides(plane, region, &path, &ctl, one_curve),
+            ExtrudeSides::AsDrawn => crate::build::sweep_with(plane, region, &path, options),
+            ExtrudeSides::Whole(one_curve) => crate::build::sweep_whole_sides(plane, region, &path, options, one_curve),
         }
     }
 
     fn sweep_points(&self, plane: &Plane, region: &Region2, path: &PointPath, options: &SweepOptions) -> Result<Body> {
-        crate::point_path::sweep_point_path_with(plane, region, &crate::sweep_api::path_of_points(path)?, &crate::sweep_api::control(options))
+        crate::point_path::sweep_point_path_with(plane, region, &crate::sweep_api::path_of_points(path)?, options)
     }
 
     fn sweep_helix(&self, plane: &Plane, region: &Region2, h: &Helix<'_>) -> Result<Body> {
@@ -155,6 +159,14 @@ impl Modelling for Solidcore {
 
     fn swept_volume(&self, body: &Body, motion: &solidcraft_kernel_api::sweep::SolidMotion) -> Result<Body> {
         crate::swept_volume::swept_volume(body, motion)
+    }
+
+    fn swept_parts(&self, body: &Body, motion: &solidcraft_kernel_api::sweep::SolidMotion) -> Result<Vec<Body>> {
+        crate::swept_volume::swept_parts(body, motion)
+    }
+
+    fn swept_volume_along(&self, body: &Body, path: &[PathSpan]) -> Result<Body> {
+        crate::swept_volume::swept_volume_along(body, path)
     }
 
     fn loft(&self, sections: &[(Plane, Loop2)], rails: &[Vec<Vec3>], fit: RailFit) -> Result<Body> {
