@@ -16,6 +16,7 @@ use cad_geom::bezier::HPoint;
 use cad_geom::vec_geom::Vec3Geom;
 use cad_values::Vec3;
 
+use super::linkage::Jet;
 use crate::spline_space::Space;
 
 /// Samples per edge for the lengths the ring's sides are evened out by.
@@ -45,6 +46,57 @@ impl RingEdge<'_> {
             self.knots.get(self.points.len()).copied().unwrap_or(0.0),
         ]
     }
+
+    /// The unit tangent and the curvature vector at parameter `t`, `None` where the edge stops.
+    fn bending(&self, t: f64) -> Option<(Vec3, Vec3)> {
+        let space = Space::new(self.degree, self.knots.to_vec()).ok()?;
+        let at = |der: usize| -> Option<(Vec3, f64)> {
+            let [x, y, z, w] = space.eval(self.points, t, der).ok()?;
+            Some((Vec3::new(x, y, z), w))
+        };
+        let ((a, w), (da, dw), (dda, ddw)) = (at(0)?, at(1)?, at(2)?);
+        let p = HPoint {
+            x: a.x,
+            y: a.y,
+            z: a.z,
+            w,
+        }
+        .project()?;
+        let d = (da - p * dw) * (1.0 / w);
+        let dd = (dda - d * (2.0 * dw) - p * ddw) * (1.0 / w);
+        let tangent = d.normalized()?;
+        Some((tangent, (dd - tangent * dd.dot(tangent)) * (1.0 / d.dot(d))))
+    }
+
+    /// How the edge bends at parameter `t` beside a surface through its point there, with unit
+    /// `normal`, `leave` the unit tangent across the shared edge and the height `jet` in the
+    /// frame `(normal x leave, leave)`. `None` where the edge stops or the jet has no second
+    /// form.
+    #[must_use]
+    pub fn curvature_beside(
+        &self,
+        t: f64,
+        jet: &Jet,
+        normal: Vec3,
+        leave: Vec3,
+    ) -> Option<BesideSurface> {
+        let (d, curvature) = self.bending(t)?;
+        let form = jet.form(2, [d.dot(normal.cross(leave)), d.dot(leave)])?;
+        Some(BesideSurface {
+            out_of_plane: d.dot(normal).abs(),
+            excess: (normal.dot(curvature) - form).abs(),
+        })
+    }
+}
+
+/// How an edge bends at a point of a surface ([`RingEdge::curvature_beside`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BesideSurface {
+    /// The sine of the angle between the edge and the surface's tangent plane.
+    pub out_of_plane: f64,
+    /// How far the edge's normal curvature is from the surface's in the edge's direction: 0 for
+    /// a curve on the surface (Meusnier).
+    pub excess: f64,
 }
 
 /// A stretch of a loop edge on one side of the ring: edge `edge` over its parameters `range`
@@ -295,6 +347,42 @@ mod tests {
             [r * a1.det_cos(), r * a1.det_sin(), 0.0, 1.0],
         ];
         (vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0], points)
+    }
+
+    /// Halfway along a quarter circle of radius 2 about the origin, the curvature vector is
+    /// 1/2 towards the centre. Beside a surface with the outward normal there, its second form
+    /// along the arc is -1/2 when the arc lies on it, so a form of -1/5 is 3/10 off. With the
+    /// circle's axis as normal, the arc bends in the tangent plane: its normal curvature is 0.
+    #[test]
+    fn an_arc_beside_a_surface_is_off_by_the_difference_of_their_curvatures() {
+        let quarter = std::f64::consts::FRAC_PI_2;
+        let (knots, points) = arc(2.0, 0.0, quarter);
+        let edge = RingEdge {
+            degree: 2,
+            knots: &knots,
+            points: &points,
+        };
+        let (sin, cos) = ((0.5 * quarter).det_sin(), (0.5 * quarter).det_cos());
+        let (out, axis) = (Vec3::new(cos, sin, 0.0), Vec3::new(0.0, 0.0, 1.0));
+        let jet = |along: f64| {
+            let mut jet = Jet {
+                order: 2,
+                forms: Default::default(),
+            };
+            jet.forms[0][0] = along;
+            jet
+        };
+        for (along, normal, leave, excess) in [
+            (-0.5, out, axis, 0.0),
+            (-0.2, out, axis, 0.3),
+            (0.0, axis, out, 0.0),
+        ] {
+            let got = edge
+                .curvature_beside(0.5, &jet(along), normal, leave)
+                .unwrap();
+            assert!(got.out_of_plane < 1e-12, "{got:?}");
+            assert!((got.excess - excess).abs() < 1e-12, "{along}: {got:?}");
+        }
     }
 
     /// The point of `edge` at `t`, projected.

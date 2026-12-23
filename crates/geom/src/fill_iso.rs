@@ -211,16 +211,9 @@ impl IsoEdge {
         self.points.iter().enumerate().map(|(i, p)| HPoint::weighted(*p, w(i))).collect()
     }
 
-    /// The unit tangent and the curvature vector at parameter `t`, `None` where the edge stops.
-    fn bending(&self, t: f64) -> Option<(Vec3, Vec3)> {
-        let space = Space::new(self.degree, self.knots.clone()).ok()?;
-        let h = self.homogeneous();
-        let (a, da, dda) = (space.eval(&h, t, 0).ok()?, space.eval(&h, t, 1).ok()?, space.eval(&h, t, 2).ok()?);
-        let p = a.project()?;
-        let d = (da.xyz() - p * da.w) * (1.0 / a.w);
-        let dd = (dda.xyz() - d * (2.0 * da.w) - p * dda.w) * (1.0 / a.w);
-        let tangent = d.normalized()?;
-        Some((tangent, (dd - tangent * dd.dot(tangent)) * (1.0 / d.dot(d))))
+    /// The homogeneous control points as solidcore's [`RingEdge`] takes them.
+    fn ring_points(&self) -> Vec<[f64; 4]> {
+        self.homogeneous().into_iter().map(|h| [h.x, h.y, h.z, h.w]).collect()
     }
 }
 
@@ -506,7 +499,7 @@ fn loop_sides(edges: &[IsoEdge], corner_turn: f64) -> (Vec<Vec<SidePiece>>, bool
 /// `form_fill::ring::ring_sides` on the edges' homogeneous points. `None` when the loop has no
 /// length.
 fn ring_sides(edges: &[IsoEdge], corner: &[bool]) -> Option<Vec<Vec<SidePiece>>> {
-    let homogeneous: Vec<Vec<[f64; 4]>> = edges.iter().map(|e| e.homogeneous().into_iter().map(|h| [h.x, h.y, h.z, h.w]).collect()).collect();
+    let homogeneous: Vec<Vec<[f64; 4]>> = edges.iter().map(IsoEdge::ring_points).collect();
     let ring: Vec<RingEdge<'_>> = edges.iter().zip(&homogeneous).map(|(e, points)| RingEdge { degree: e.degree, knots: &e.knots, points }).collect();
     let sides = solidcore_nurbs::form_fill::ring::ring_sides(&ring, corner)?;
     Some(sides.into_iter().map(|side| side.into_iter().map(|p| SidePiece { edge: p.edge, range: p.range, at: p.at }).collect()).collect())
@@ -1433,16 +1426,14 @@ fn corner_orders(
 /// form at the corner, so a curve on it leaving along the unit tangent `d` has the normal
 /// curvature `n·κ = H₂(d, d)` (Meusnier): where the G0 edge's own curvature `κ` differs, once
 /// carried over half the loop's `size` ([`turn`]), no surface holding that edge is G2 there, and
-/// the answer is 1. No cap (`usize::MAX`) where they agree, the neighbour asks G1 only, or the
+/// the answer is 1 (solidcore's [`RingEdge::curvature_beside`] measures both). No cap (`usize::MAX`) where they agree, the neighbour asks G1 only, or the
 /// edge leaves the neighbour's tangent plane.
 fn edge_agreement(beside: &Across, edge: &IsoEdge, t: f64, size: f64, angle_tol: f64) -> usize {
-    let (Some(jet), Some((d, curvature))) = (beside.jet, edge.bending(t)) else { return usize::MAX };
-    if d.dot(beside.normal).abs() > angle_tol.det_sin() {
-        return usize::MAX;
-    }
-    let (along, leave) = (beside.normal.cross(beside.leave), beside.leave);
-    match jet.form(2, [d.dot(along), d.dot(leave)]) {
-        Some(h) if turn((beside.normal.dot(curvature) - h).abs(), 2, size) > angle_tol => 1,
+    let Some(jet) = beside.jet else { return usize::MAX };
+    let points = edge.ring_points();
+    let ring = RingEdge { degree: edge.degree, knots: &edge.knots, points: &points };
+    match ring.curvature_beside(t, &jet, beside.normal, beside.leave) {
+        Some(at) if at.out_of_plane <= angle_tol.det_sin() && turn(at.excess, 2, size) > angle_tol => 1,
         Some(_) | None => usize::MAX,
     }
 }
