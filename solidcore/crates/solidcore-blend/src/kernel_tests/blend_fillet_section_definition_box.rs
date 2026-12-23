@@ -772,6 +772,33 @@ fn a_g2_rounds_jets_hold_its_definition_over_a_box() {
     rows_hold_the_definition(&k, &def);
 }
 
+/// #13644: [`a_g2_rounds_jets_hold_its_definition_over_a_box`] at the equal-area
+/// thumbweight, the default of a curvature-continuous round, which the definition resolves at
+/// every station from the wedge there: on `wr698`'s root (a pipe 4 degrees off the plate) the
+/// wedge, and so the thumbweight, varies along the round. Its rows hold the partials its own
+/// station solve evaluates.
+#[test]
+fn an_equal_area_g2_rounds_jets_hold_its_definition_over_a_box() {
+    use crate::blend::fillet_section::section::GN_THUMBWEIGHT_EQUAL_AREA;
+    let (k, def) = wr698_root_with(2, GN_THUMBWEIGHT_EQUAL_AREA);
+    assert!(section_enclosable(&def) && !definition_enclosable(&def));
+    rows_hold_the_definition(&k, &def);
+}
+
+/// [`an_equal_area_g2_rounds_jets_hold_its_definition_over_a_box`] to total order 4, the
+/// most such a round's partials go to (its thumbweight's series hold 4 orders), at contact
+/// orders 2 and 3: the thumbweight's top coefficients and the form's rows of those orders
+/// along s are read too.
+#[test]
+fn an_equal_area_rounds_jets_hold_its_definition_to_order_4() {
+    use crate::blend::fillet_section::section::GN_THUMBWEIGHT_EQUAL_AREA;
+    for n in [2, 3] {
+        let (k, def) = wr698_root_with(n, GN_THUMBWEIGHT_EQUAL_AREA);
+        assert!(section_enclosable(&def) && !definition_enclosable(&def));
+        rows_hold_the_definition_to(&k, &def, 4);
+    }
+}
+
 /// [`a_g2_rounds_jets_hold_its_definition_over_a_box`] at contact order 3 (the most
 /// `fillet_edges` builds) and thumbweight 0.7: four jets of each foot.
 #[test]
@@ -814,15 +841,20 @@ fn a_round_whose_map_runs_past_its_leader_is_not_read_by_its_rows() {
 }
 
 /// The rows tests on the round `def`: boxes at the start, near the start, at the middle,
-/// near the end and at the end of a first, a middle and a last piece of its net along s.
-#[allow(clippy::unwrap_used, clippy::expect_used)]
+/// near the end and at the end of a first, a middle and a last piece of its net along s,
+/// to total order 2.
 fn rows_hold_the_definition(k: &Kernel, def: &Surface) {
+    rows_hold_the_definition_to(k, def, 2);
+}
+
+/// [`rows_hold_the_definition`] to total order `lk`.
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+fn rows_hold_the_definition_to(k: &Kernel, def: &Surface, lk: usize) {
     use crate::blend::fillet_section::definition_box::rows::{
         leader_cuts, on_the_leader, rows_partials, RowFace,
     };
     use crate::blend::fillet_section::interval::Ivl;
     use crate::surface::surface::SurfaceKind;
-    const LK: usize = 2;
     let net = Nurbs::of(&as_b_spline(k, def).unwrap().unwrap()).unwrap();
     let SurfaceKind::ProceduralBlend(blend) = def.kind() else {
         panic!("the round is not a procedural blend");
@@ -908,7 +940,7 @@ fn rows_hold_the_definition(k: &Kernel, def: &Surface) {
                 } else {
                     ((ks, kt), Ivl::new(pa, pb), Ivl::new(qa, qb))
                 };
-                let over = rows_partials(k, &mut face, &net, (ku, kv), u, v, LK, true)
+                let over = rows_partials(k, &mut face, &net, (ku, kv), u, v, lk, true)
                     .unwrap()
                     .unwrap_or_else(|| {
                         panic!("piece {ks}, box {from} + {wide}, arc part {third}: the rows do not enclose the box {u:?} x {v:?}")
@@ -927,13 +959,13 @@ fn rows_hold_the_definition(k: &Kernel, def: &Surface) {
                                 k,
                                 a[0] + b[0] * p,
                                 a[1] + b[1] * q,
-                                LK,
-                                LK,
+                                lk,
+                                lk,
                                 before,
                             )
                             .unwrap();
-                        for (ds, row) in exact.iter().enumerate().take(LK + 1) {
-                            for (dt, e) in row.iter().enumerate().take(LK + 1 - ds) {
+                        for (ds, row) in exact.iter().enumerate().take(lk + 1) {
+                            for (dt, e) in row.iter().enumerate().take(lk + 1 - ds) {
                                 // d^(ds + dt) / dp^ds dq^dt, from the definition's in (s, t)
                                 let scale = det::powi(b[0], ds as i32) * det::powi(b[1], dt as i32);
                                 let got = if swapped {

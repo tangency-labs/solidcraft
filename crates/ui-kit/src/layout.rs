@@ -220,6 +220,7 @@ pub(super) fn publish(ui: &Ui, response: &Response, kind: egui::Role) {
 }
 
 /// Aligned label/control row, 28 pt. Tokens: `control_height, form_label_width, font_label, dialog_label, space_8`.
+#[crate::plugin]
 pub fn row<R>(ui: &mut Ui, text: &str, control: impl FnOnce(&mut Ui) -> R) -> R {
     sized_row(ui, text, row_height(), control)
 }
@@ -361,6 +362,19 @@ pub fn checked_row(ui: &mut Ui, label: &str, value: &mut String, hint: &str, war
 /// Plain text row; the caller retains Enter/change ownership. Tokens: `row, text_field`.
 pub fn text_row(ui: &mut Ui, label: &str, value: &mut String, hint: &str) -> (bool, bool) {
     row(ui, label, |ui| super::text_field(ui, value, hint))
+}
+
+/// Labelled [`super::date_field`]: a date typed, or picked from the calendar under it. Returns the
+/// day picked this frame. Tokens: `row, field`; the calendar's.
+pub fn date_row(
+    ui: &mut Ui,
+    label: &str,
+    value: &mut String,
+    key: &str,
+    selected: Option<crate::calendar::Day>,
+    today: crate::calendar::Day,
+) -> Option<crate::calendar::Day> {
+    row(ui, label, |ui| super::date_field(ui, value, key, selected, today))
 }
 
 /// Indexed choice row with the caller's unchanged dropdown ID. Tokens: `row, dropdown`.
@@ -628,6 +642,8 @@ fn paint_section_heading(ui: &Ui, title: &str, rect: egui::Rect) {
     solidcraft_ui_registry::publish_rect(&format!("dialog:heading:{title}"), rect);
 }
 
+/// A titled group that folds open and shut, as in the built-in dialogs.
+#[crate::plugin]
 pub fn section<R>(ui: &mut Ui, id: impl egui::AsIdSalt, title: &str, default_open: bool, add: impl FnOnce(&mut Ui) -> R) -> Option<R> {
     section_count(ui, id, title, default_open, None::<usize>, add)
 }
@@ -1173,6 +1189,8 @@ pub fn text_lines(ui: &mut Ui, id: &str, text: &str) {
 }
 
 /// Read-only text variants retain their original wrapping, allocation and scenario identities.
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
 pub enum Text<'a> {
     Hint(&'a str),
     Note(&'a str),
@@ -1218,6 +1236,8 @@ enum CellTooltip<'a> {
     Exact(&'a str),
 }
 
+/// Read-only text in one of the kit's styles: a note wraps to the width it has, a heading heads a group.
+#[crate::plugin]
 pub fn text(ui: &mut Ui, text: &str, style: Text<'_>) -> Response {
     text_impl(ui, text, style, CellTooltip::Own)
 }
@@ -1366,4 +1386,34 @@ fn text_impl(ui: &mut Ui, text: &str, style: Text<'_>, hover_tooltip: CellToolti
         solidcraft_ui_registry::publish_handle(&id, response.rect.center());
     }
     response
+}
+
+/// Its children, one under the other.
+#[crate::plugin]
+pub fn column<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
+    ui.vertical(add).inner
+}
+
+/// Its children side by side, wrapping when the panel is narrow.
+#[crate::plugin]
+pub fn line<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
+    ui.horizontal_wrapped(add).inner
+}
+
+/// A still PNG picture, fitted to the width it has and keeping its proportions. `source` is the
+/// picture's path inside the plugin's package: folders and names of letters, digits, `.`, `_` and
+/// `-`, separated by `/`, ending in `.png`. At most 512 KiB and 1024 pixels on a side. `alt` shows
+/// in its place until the picture is read, and when it can't be.
+#[crate::plugin]
+pub fn image(ui: &mut Ui, source: &str, alt: &str) -> Response {
+    match crate::plugin_ui::package_picture(ui, source) {
+        Some(texture) => {
+            let size = texture.resolution_vec2();
+            let width = size.x.min(ui.available_width()).max(1.0);
+            let response = ui.add(egui::Image::new((texture.id(), size * (width / size.x.max(1.0)))));
+            response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, alt));
+            response
+        }
+        None => text(ui, alt, Text::Hint(source)),
+    }
 }
