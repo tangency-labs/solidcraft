@@ -332,7 +332,14 @@ pub fn chain_off_short_seam_pieces(
             .filter(|&e| b.edge(e).is_ok())
             .collect();
         let turned = if matches!(surface.kind(), SurfaceKind::Cone(_) | SurfaceKind::Torus(_)) {
-            turned_about_axis(k, b, f, &present)?
+            // where such seams are left, the gone piece is read too: the turn fails, and with it
+            // all of them, and the caller blends the body as it is
+            let read = if present.len() == live.len() || turns_seam() {
+                &present
+            } else {
+                &live
+            };
+            turned_about_axis(k, b, f, read)?
         } else if matches!(surface.kind(), SurfaceKind::Sphere(_)) {
             ball_turned_mid_chain(k, b, f, &present)?
         } else {
@@ -1742,43 +1749,56 @@ pub fn with_swept_walls<T>(f: impl FnOnce() -> T) -> T {
     f()
 }
 
-/// What the seam's own edge running acutely beside a piece of the chain at the seam's vertex
-/// counts for ([`within_seam_end_reach`], solidcraft#35655), per thread.
+/// What is done with the seams that only the rules of solidcraft#35655 move off a chain, per
+/// thread: one whose own edge runs acutely beside a piece of the chain at its vertex
+/// ([`within_seam_end_reach`]), and a cone's or a torus's where a turn before joined pieces of
+/// the chain on it ([`chain_off_short_seam_pieces`]; without that rule the turn fails there).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SeamEndReach {
-    /// It makes the piece short: the seam is moved off the chain.
-    Counted,
-    /// As [`SeamEndReach::Counted`]; `true` once a piece was short by it alone.
+pub enum SeamTurns {
+    /// They are moved.
+    Moved,
+    /// As [`SeamTurns::Moved`]; `true` once one was.
     Watched(bool),
-    /// Nothing: a seam that no other rule moves stays where it is.
+    /// They stay where they are.
     Left,
 }
 
 std::thread_local! {
-    /// This thread's [`SeamEndReach`] ([`with_seam_end_reach`]).
-    static SEAM_END_REACH: std::cell::Cell<SeamEndReach> =
-        const { std::cell::Cell::new(SeamEndReach::Counted) };
+    /// This thread's [`SeamTurns`] ([`with_seam_turns`]).
+    static SEAM_TURNS: std::cell::Cell<SeamTurns> =
+        const { std::cell::Cell::new(SeamTurns::Moved) };
 }
 
-/// This thread's [`SeamEndReach`].
+/// This thread's [`SeamTurns`].
 #[must_use]
-pub fn seam_end_reach() -> SeamEndReach {
-    SEAM_END_REACH.with(std::cell::Cell::get)
+pub fn seam_turns() -> SeamTurns {
+    SEAM_TURNS.with(std::cell::Cell::get)
 }
 
-/// `f` with this thread's [`SeamEndReach`] `how`, put back as it was afterwards, and what `f`
+/// Whether a seam that only the rules of [`SeamTurns`] move is moved, noting it where they are
+/// watched.
+fn turns_seam() -> bool {
+    match seam_turns() {
+        SeamTurns::Left => return false,
+        SeamTurns::Watched(_) => SEAM_TURNS.with(|c| c.set(SeamTurns::Watched(true))),
+        SeamTurns::Moved => {}
+    }
+    true
+}
+
+/// `f` with this thread's [`SeamTurns`] `how`, put back as it was afterwards, and what `f`
 /// left it.
-pub fn with_seam_end_reach<T>(how: SeamEndReach, f: impl FnOnce() -> T) -> (T, SeamEndReach) {
-    struct Restore(SeamEndReach);
+pub fn with_seam_turns<T>(how: SeamTurns, f: impl FnOnce() -> T) -> (T, SeamTurns) {
+    struct Restore(SeamTurns);
     impl Drop for Restore {
         fn drop(&mut self) {
             let before = self.0;
-            SEAM_END_REACH.with(|c| c.set(before));
+            SEAM_TURNS.with(|c| c.set(before));
         }
     }
-    let _restore = Restore(SEAM_END_REACH.with(|c| c.replace(how)));
+    let _restore = Restore(SEAM_TURNS.with(|c| c.replace(how)));
     let made = f();
-    let left = seam_end_reach();
+    let left = seam_turns();
     (made, left)
 }
 
@@ -2062,8 +2082,8 @@ fn within_corner_reach(
 /// the seam's own edge running acutely beside the piece (a revolved face's generator meeting the
 /// chain where it crosses the seam), counted as a side edge at the far end is
 /// (solidcraft#35655). Asked last, of a chain no other rule finds short there, so that
-/// [`with_seam_end_reach`] learns of the seams this rule alone moves. Under
-/// [`SeamEndReach::Left`], `false`.
+/// [`with_seam_turns`] learns of the seams this rule alone moves. Under
+/// [`SeamTurns::Left`], `false`.
 ///
 /// # Errors
 /// Those of [`within_corner_reach`].
@@ -2075,16 +2095,13 @@ fn within_seam_end_reach(
     edges: &[EdgeId],
     reach: f64,
 ) -> Result<bool> {
-    if seam_end_reach() == SeamEndReach::Left {
+    if seam_turns() == SeamTurns::Left {
         return Ok(false);
     }
     for piece in pieces {
         let factor = corner_reach_factor(k, b, piece, at, edges, k.tolerances.ang_tol_deg)?;
         if no_longer_than(k, b, piece, reach * factor)? {
-            if seam_end_reach() == SeamEndReach::Watched(false) {
-                SEAM_END_REACH.with(|c| c.set(SeamEndReach::Watched(true)));
-            }
-            return Ok(true);
+            return Ok(turns_seam());
         }
     }
     Ok(false)

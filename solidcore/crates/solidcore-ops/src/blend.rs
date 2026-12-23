@@ -86,8 +86,8 @@ use solidcore::blend::pinched_wall::{
 use solidcore::blend::round_room::rounds_cross;
 use solidcore::blend::rounds_run_into::rounds_run_into;
 use solidcore::blend::seam_pieces::{
-    chain_off_short_seam_pieces, seam_end_reach, short_seam_piece_faces, swept_walls,
-    with_seam_end_reach, with_swept_walls, PieceLength, SeamEndReach,
+    chain_off_short_seam_pieces, seam_turns, short_seam_piece_faces, swept_walls, with_seam_turns,
+    with_swept_walls, PieceLength, SeamTurns,
 };
 use solidcore::blend::touching_faces::{plan as touching_plan, round_face, TouchingRound};
 use solidcore::error::blend::BlendFailure;
@@ -3961,20 +3961,20 @@ fn or_with_swept_walls<T>(
 }
 
 /// What `build` makes of a blend of `body`, and where it is refused with a seam moved off the
-/// chain only for the seam's own edge running acutely beside it ([`SeamEndReach`],
-/// solidcraft#35655), what it makes with that seam left where it is. Two rounds at a corner of a
-/// slot may cross a face's seam between them, and be built there, where the one round over the
-/// joined pieces finds no corner. A seam is only the surface's parameterisation: both are asked
-/// for the same blend of the same shape, and each result passes the same checks. Refused both
-/// times: the first refusal, or of two size refusals the one whose largest fit is larger. A
-/// refusal without such a seam is not built again.
+/// chain that only the rules of solidcraft#35655 move ([`SeamTurns`]), what it makes with those
+/// seams left where they are. Two rounds at a corner of a slot may cross a face's seam between
+/// them, and be built there, where the one round over the joined pieces finds no corner. A seam
+/// is only the surface's parameterisation: both are asked for the same blend of the same shape,
+/// and each result passes the same checks. Refused both times: the first refusal, or of two size
+/// refusals the one whose largest fit is larger. A refusal without such a seam is not built
+/// again.
 fn or_with_seams_left<T>(body: &Body, build: impl Fn() -> Result<T>) -> Result<T> {
-    if seam_end_reach() != SeamEndReach::Counted {
+    if seam_turns() != SeamTurns::Moved {
         return build();
     }
     let edits = body.edits_now();
-    let refused = match with_seam_end_reach(SeamEndReach::Watched(false), &build) {
-        (Err(e), SeamEndReach::Watched(true))
+    let refused = match with_seam_turns(SeamTurns::Watched(false), &build) {
+        (Err(e), SeamTurns::Watched(true))
             if !matches!(
                 e,
                 Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile
@@ -3987,7 +3987,7 @@ fn or_with_seams_left<T>(body: &Body, build: impl Fn() -> Result<T>) -> Result<T
     let (note, failed) = (crate::session::note(), crate::session::failed_so_far());
     let again = || {
         crate::attempts::run("ops.blend.seams_left", || {
-            with_seam_end_reach(SeamEndReach::Left, &build).0
+            with_seam_turns(SeamTurns::Left, &build).0
         })
     };
     match crate::body::expecting_unchanged(body, edits, again) {

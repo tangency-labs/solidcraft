@@ -22331,13 +22331,15 @@ fn a_slot_round_across_a_revolved_cup_s_seam_builds_like_the_seam_turned_off() {
 }
 
 /// solidcraft#35892's review: a turned cup (outer radius 22.389, the inner wall a cone, its top
-/// at z 17.423) with a slot along +X whose sides lean, all eight edges of the slot rounded, the
-/// cup's seam through the slot. A side runs acutely beside the seam's ruling, so for the three
-/// larger rounds the seam is moved off the slot, and they find no corner there; with the seam
-/// left where it is they build, as before #35655. What each takes off is the reviewer's
-/// measurement on main.
+/// at z 17.423) with a slot along +X whose sides lean, all eight edges of the slot rounded or
+/// chamfered, the cup's seam through the slot. The seam cuts the slot's floor edges into pieces
+/// shorter than the blend. Before #35655 the outer wall's seam was moved off them, the inner
+/// wall's could not be, and the blend was built on the cup as it was; since, both are moved, and
+/// the three larger rounds and the chamfer are refused there. With the seams left where they are
+/// they build. What each round takes off is the reviewer's measurement on main, the chamfer's is
+/// measured on main too.
 #[test]
-fn a_leaning_slot_across_a_revolved_cup_s_seam_rounds_with_the_seam_left() {
+fn a_leaning_slot_across_a_revolved_cup_s_seam_blends_with_the_seam_left() {
     use solidcore_ops::boolean::{boolean, BooleanOp};
     all_fixes();
     let ring = |points: &[[f64; 3]]| -> Vec<Curve> {
@@ -22372,11 +22374,12 @@ fn a_leaning_slot_across_a_revolved_cup_s_seam_rounds_with_the_seam_left() {
         [17.93225, -0.37951, 9.185],
         [17.913074, 0.911799, 9.185],
     ];
-    for (r, taken) in [
-        (1.5255, 21.1614),
-        (1.6102, 23.7111),
-        (1.695, 26.4258),
-        (1.7289, 27.5571),
+    for (kind, size, taken) in [
+        (Blend::Round, 1.5255, 21.1614),
+        (Blend::Round, 1.6102, 23.7111),
+        (Blend::Round, 1.695, 26.4258),
+        (Blend::Round, 1.7289, 27.5571),
+        (Blend::Chamfer, 1.5, 47.6933),
     ] {
         let cup =
             solidcore_ops::sweep::revolve(&meridian, [0.0; 3], [0.0, 0.0, 1.0], 2.0 * PI, true)
@@ -22396,13 +22399,16 @@ fn a_leaning_slot_across_a_revolved_cup_s_seam_rounds_with_the_seam_left() {
         edges.dedup();
         assert_eq!(edges.len(), 8, "the slot's edges");
         let before = b.volume(1e-10).unwrap();
-        blend(&b, Blend::Round, &edges, &[r; 8], &[], Corners::Filled)
-            .unwrap_or_else(|e| panic!("r {r}: the slot does not round: {e:?}"));
-        assert!(b.is_manifold_solid().unwrap(), "r {r}");
+        blend(&b, kind, &edges, &[size; 8], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("{kind:?} {size}: the slot is refused: {e:?}"));
+        assert!(b.is_manifold_solid().unwrap(), "{kind:?} {size}");
         let report = b.check(CheckLevel::All).unwrap();
-        assert!(report.is_valid(), "r {r}: {report}");
+        assert!(report.is_valid(), "{kind:?} {size}: {report}");
         let got = before - b.volume(1e-10).unwrap();
-        assert!((got - taken).abs() < 1e-3, "r {r}: took {got}, not {taken}");
+        assert!(
+            (got - taken).abs() < 1e-3,
+            "{kind:?} {size}: took {got}, not {taken}"
+        );
     }
 }
 
