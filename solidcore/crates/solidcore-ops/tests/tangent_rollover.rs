@@ -5179,9 +5179,17 @@ const ROLLS_OVER_AT_A_JOINT: ChainPlate = ChainPlate {
 };
 
 /// solidcraft#20018: kept on its own face at the joint, this round is refused as larger than the
-/// faces beside its edges, so it is built again with that side rolled over. One face for each of
-/// the chain's 7 edges joins the plate's 11 (top, bottom, four walls, the chamfer's face, the
-/// bevel and three rounds).
+/// faces beside its edges, so it is built again with that side rolled over.
+///
+/// The body has the plate's 11 faces (top, bottom, four walls, the chamfer's face, the bevel and
+/// three rounds) and one for each pair of faces the ball touches on its way. In plan, moved in by
+/// r = 4.25, its centre leaves the side wall at y = 56.043, the side's round for the chamfer's
+/// face at 58.086, that face for the back's round at 64.876 and that round for the back wall at
+/// 65.750; moved down by r, it leaves the flat top for the top's round at 58.182 and that round
+/// for the bevel at 61.716. In that order: side wall and top, side's round and top, chamfer's
+/// face and top (0.112 long), chamfer's face and top's round, chamfer's face and bevel, back's
+/// round and bevel, back wall and bevel. These are 7, as many as the chain's edges, but not edge
+/// for face: the edge between the side's round and the top's round gets none.
 #[test]
 fn a_chain_round_that_has_to_roll_over_at_a_joint_builds() {
     use solidcore_ops::tangent_chain;
@@ -5197,13 +5205,32 @@ fn a_chain_round_that_has_to_roll_over_at_a_joint_builds() {
         .unwrap_or_else(|err| panic!("the round on the chain {chain:?}: {err:?}"));
     let report = b.check(CheckLevel::All).unwrap();
     assert!(report.is_valid(), "{report}");
-    assert_eq!(b.counts().unwrap()[0], 18);
+    // each face's kind, area and centre, made only where the count is wrong
+    let faces = || {
+        let order = b.to_record().unwrap().1;
+        (0..order.faces.len())
+            .map(|i| {
+                let kind = match b.face_plane_normal(&order, i) {
+                    Ok(Some(_)) => "plane",
+                    Ok(None) => "curved",
+                    Err(_) => "unknown",
+                };
+                match b.face_centroid(&order, i, 1e-10) {
+                    Ok(c) => format!("{i}: {kind}, area {}, centre {:?}\n", c.area, c.centroid),
+                    Err(e) => format!("{i}: {kind}, {e:?}\n"),
+                }
+            })
+            .collect::<String>()
+    };
     let removed = sharp - b.volume(1e-9).unwrap();
     let expected = chain_round_volume(&ROLLS_OVER_AT_A_JOINT, 4.25);
     assert!(
         (removed - expected).abs() < 1e-6,
-        "{removed} against {expected}"
+        "{removed} against {expected}; the faces:\n{}",
+        faces()
     );
+    let count = b.counts().unwrap()[0];
+    assert_eq!(count, 18, "the faces:\n{}", faces());
 }
 
 /// Lone curved-edge round (R = 3 mm) rolling wholly over a 1.5 mm narrow cylindrical band onto
