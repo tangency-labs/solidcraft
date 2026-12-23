@@ -49,6 +49,7 @@ use std::collections::BTreeSet;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
+use solidcraft_feature_holes::ops::bore_copies;
 use solidcraft_feature_sheet_metal::{Cut, Development, EdgeFrom, Fold, Joint, JointKind, Query, Rigid2, Rigid3, Surface, curve_through};
 use solidcraft_kernel::api::record::brep::Loop as Bounds;
 use solidcraft_kernel::{Body, BoolOp, FaceSurface, face_surface, planar_regions_boolean};
@@ -1919,9 +1920,9 @@ fn moved_a_bends_end(sk: &SurfaceSheet, was: &Body, now: &Body) -> bool {
         let q = Query::of(b);
         (0..b.face_count())
             .filter(|&f| match face_surface(b, f) {
-                Some(FaceSurface::Cylinder { origin: at, axis, .. } | FaceSurface::Cone { apex: at, axis, .. }) => {
-                    axes.iter().any(|&(o, d)| axis.vec().cross(d).len() <= 1e-6 && (at - o).cross(d).len() <= tol)
-                }
+                Some(FaceSurface::Cylinder { origin: at, axis, .. } | FaceSurface::Cone { apex: at, axis, .. }) => axes.iter().any(|&(o, d)| {
+                    bore_copies::along(axis.vec().into(), d.into()).is_some() && bore_copies::across(o.into(), d.into(), at.into()) <= tol
+                }),
                 _ => false,
             })
             .flat_map(|f| q.face_loops(f).unwrap_or_default())
