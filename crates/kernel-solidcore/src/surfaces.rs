@@ -858,6 +858,35 @@ pub fn as_surface(body: &Body) -> Result<Body> {
     with_history(result, same, h, &record::counts(&[body]))
 }
 
+/// [`as_surface`] undone: the same faces, edges, vertices, shells and regions in the same order,
+/// the space inside each closed shell material again, or empty where it lies in a shell around
+/// material (a cavity), as the kernel holds a closed surface. Open shells stay as they are. Its
+/// history is over `[body]`: each face and edge the body's, kept.
+pub fn fill_closed_shells(body: &Body) -> Result<Body> {
+    body.require_brep("fill closed shells")?;
+    let mut out = body.record().clone();
+    // A bounded region's first shell is its outer one; the region around it lists it further on
+    // (the infinite region lists it anywhere).
+    let around: Vec<Option<usize>> = out
+        .regions
+        .iter()
+        .enumerate()
+        .map(|(i, region)| {
+            let outer = region.shells.first().filter(|_| i > 0)?;
+            out.regions.iter().enumerate().position(|(j, r)| j != i && r.shells.iter().skip(usize::from(j > 0)).any(|s| s == outer))
+        })
+        .collect();
+    for (i, region) in out.regions.iter_mut().enumerate().skip(1) {
+        // No more shells lie round a region than there are regions.
+        let depth = std::iter::successors(around.get(i).copied().flatten(), |j| around.get(*j).copied().flatten()).take(around.len()).count();
+        region.void = depth % 2 == 0;
+    }
+    let faces = (0..out.faces.len()).map(|f| record::from_face(0, f, Change::Kept)).collect();
+    let h = record_history(&out, 1, faces, |e, _, _| vec![EdgeOrigin::Edge { operand: 0, edge: e }]);
+    let (result, same) = record_body(&out)?;
+    with_history(result, same, h, &record::counts(&[body]))
+}
+
 /// Face `face` of a body alone, as a surface body of one face (its edges and vertices only).
 pub(crate) fn face_sheet(body: &Body, face: usize) -> Result<Body> {
     body.require_brep("face sheet")?;

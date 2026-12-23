@@ -136,7 +136,7 @@ fn in_own_process(test: &str, f: impl FnOnce()) {
 }
 
 /// Entry points that ask no kernel, so have nothing to say here.
-const NO_KERNEL: [&str; 23] = [
+const NO_KERNEL: [&str; 26] = [
     "inertia_tensor",
     "is_valid",
     "failed_tests",
@@ -157,6 +157,9 @@ const NO_KERNEL: [&str; 23] = [
     // a thread's blend overflow (#30466): a setting the next blend reads, no kernel call
     "overflow_scope",
     "overflow",
+    // a thread's paired rounds on a step's riser: a setting the next blend reads, no kernel call
+    "paired_riser_scope",
+    "paired_riser",
     // a thread's chamfer corner type: a setting the next chamfer reads, no kernel call
     "chamfer_corner_scope",
     "chamfer_corner",
@@ -164,6 +167,8 @@ const NO_KERNEL: [&str; 23] = [
     "kept_edges",
     // the body told checked for the next blend of it (its stamp read under its lock), no kernel call
     "with_input_checked",
+    // how far a taper reached before its walls closed, from the profile: arithmetic, no kernel call
+    "from_profile",
 ];
 
 const ANSWERING: &[&str] = &[
