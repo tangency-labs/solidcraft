@@ -364,9 +364,10 @@ fn on_an_outline(e: &brep::Edge) -> bool {
     matches!(e.uses.as_slice(), [only] if only.r#loop == 0)
 }
 
-/// The picks `at`, one moved where [`picked_edges`] would take an edge that can't be extended at a
-/// point where an outline edge ends too (where a full cylinder's seam meets its rim, [r, 0, h]):
-/// to the middle of that outline edge, so that every later pick from the point finds it.
+/// The picks `at`, one moved where it is at a point where an edge that can't be extended and an
+/// outline edge both end (where a full cylinder's seam meets its rim, [r, 0, h]), and
+/// [`picked_edges`] would take the first of the two or a rim that closes on itself there: to the
+/// middle of that outline edge, so that every later pick from the point finds it.
 fn off_seams(record: &brep::Brep, size: f64, at: &[Vec3]) -> Result<Vec<Vec3>> {
     let on = size * 1e-9 + 1e-9;
     let curves = edge_curves(record)?;
@@ -374,9 +375,15 @@ fn off_seams(record: &brep::Brep, size: f64, at: &[Vec3]) -> Result<Vec<Vec3>> {
     for p in &mut out {
         let Some((d, taken)) = nearest_record_edge(record, *p, size * 0.05 + 1e-6) else { continue };
         let ends_here = |(e, c): (&brep::Edge, &ExactCurve)| e.interval.into_iter().filter_map(|t| c.point(t)).any(|q| q.dist(*p) <= on);
-        // Only a pick at an end of the unextendable edge moves: one along its middle is on it.
-        let at_its_end = record.edges.get(taken).zip(curves.get(taken)).is_some_and(|(e, c)| !on_an_outline(e) && ends_here((e, c)));
-        if d > on || !at_its_end {
+        // Only a pick at an end moves: one along an edge's middle is on it. A closed rim moves
+        // too where an edge that can't be extended ends on it: a later pick there can take that one.
+        let seam_ends_here = || record.edges.iter().zip(&curves).any(|(e, c)| !on_an_outline(e) && ends_here((e, c)));
+        let at_a_seam = record
+            .edges
+            .get(taken)
+            .zip(curves.get(taken))
+            .is_some_and(|(e, c)| ends_here((e, c)) && (!on_an_outline(e) || (e.vertices[0] == e.vertices[1] && seam_ends_here())));
+        if d > on || !at_a_seam {
             continue;
         }
         let rim = record.edges.iter().zip(&curves).position(|(e, c)| on_an_outline(e) && ends_here((e, c)));
@@ -3092,6 +3099,29 @@ mod tests {
         ));
         assert!(matches!(join_refusal(solidcore_ops::Error::Cancelled), Err(KernelError::Failed(_))));
         assert_eq!(join_refusal(solidcore_ops::Error::Unsupported("turns")), Ok(()));
+    }
+
+    /// Where a tube's seam meets its rim, (5, 0, 10), both edges are at no distance: the pick
+    /// takes the first of the two, whichever comes first (not the rim for being closed), and is
+    /// moved to the rim's middle, half a turn round at (-5, 0, 10).
+    #[test]
+    fn a_pick_where_a_seam_meets_its_rim_is_moved_onto_the_rim() {
+        let circle = vec![Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 5.0, start: 0.0, sweep: 2.0 * PI }];
+        let tube = crate::extrude_sheet(&Plane::XY, &[circle], 0.0, 10.0).unwrap();
+        let mut record = crate::native::brep_record(&tube).unwrap();
+        let corner = Vec3::new(5.0, 0.0, 10.0);
+        for _ in 0..2 {
+            let ends_there = |e: &brep::Edge| {
+                let c = ExactCurve::read(e.parameters()).unwrap();
+                e.interval.into_iter().any(|t| c.point(t).unwrap().dist(corner) < 1e-9)
+            };
+            let first = record.edges.iter().position(ends_there);
+            let taken = nearest_record_edge(&record, corner, tube.size() * 0.05 + 1e-6).map(|(_, i)| i);
+            assert_eq!(taken, first);
+            let moved = off_seams(&record, tube.size(), &[corner]).unwrap();
+            assert!(moved[0].dist(Vec3::new(-5.0, 0.0, 10.0)) < 1e-9, "{moved:?}");
+            record.edges.reverse();
+        }
     }
 
     /// A pick along the middle of a tube's seam stays there, though an outline edge ends at it.

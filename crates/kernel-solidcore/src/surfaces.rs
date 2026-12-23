@@ -532,16 +532,17 @@ pub(crate) fn edge_near(body: &Body, p: Vec3) -> Option<usize> {
 }
 
 /// How far the edge of `record` nearest `p` is, within `reach` (a twentieth of the body's size),
-/// and its index. The distance is to each edge's own curve over its interval, ends included. Of
-/// edges as near, as two are at a corner they share, one whose nearest point lies inside it comes
-/// before one whose nearest point is an end; else the first.
+/// and its index. The distance is to each edge's own curve over its interval, ends included. A
+/// point on several edges, as a corner they share is, takes the first of them. Of edges as near a
+/// point off them, one whose nearest point lies inside it comes before one whose nearest point is
+/// an end; else the first.
 pub(crate) fn nearest_record_edge(record: &Brep, p: Vec3, reach: f64) -> Option<(f64, usize)> {
     // As near: within a billionth of the body's size.
     let on = reach * 2e-8 + 1e-9;
     let mut best: Option<(f64, bool, usize)> = None;
     for (i, e) in record.edges.iter().enumerate() {
         let Some((d, inside)) = edge_from_point(e, p, on) else { continue };
-        if best.is_none_or(|(bd, was, _)| d < bd - on || (d <= bd + on && inside && !was)) {
+        if best.is_none_or(|(bd, was, _)| d < bd - on || (d > on && d <= bd + on && inside && !was)) {
             best = Some((d, inside, i));
         }
     }
