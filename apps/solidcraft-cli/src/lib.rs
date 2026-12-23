@@ -566,7 +566,8 @@ fn run_command(args: &[String]) -> Result<(), String> {
         Some("licences" | "licenses") => {
             // Written, not print!ed: a closed pipe (`| head`) is not a crash.
             use std::io::Write as _;
-            let _ = std::io::stdout().lock().write_all(solidcraft_engine::licences::all().as_bytes());
+            let text = solidcraft_engine::licences::all().map_err(|e| e.to_string())?;
+            let _ = std::io::stdout().lock().write_all(text.as_bytes());
             Ok(())
         }
         // Hidden, for the kill-mid-save test: save a large design over and over.
@@ -1726,7 +1727,7 @@ fn export_face_modes<'a>(cmd: &str, args: &'a [String]) -> Result<Vec<(&'static 
 /// files `flat_faces` and `curved_faces` apply to.
 fn writes_mesh(out: &str) -> bool {
     use solidcraft_engine::io::Format;
-    matches!(Format::from_name(out), Ok(Format::StlBinary | Format::StlAscii | Format::ThreeMf | Format::ThreeMfTagged | Format::Obj))
+    Format::from_name(out).is_ok_and(|f| f.takes("flat_faces"))
 }
 
 /// `--validation MODE` (`diagnostics.validation`): the default, each_feature, when not given.
