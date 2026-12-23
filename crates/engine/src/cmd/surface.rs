@@ -2512,6 +2512,11 @@ mod tests {
             assert!((area(s, "S") - want).abs() < 1e-3, "chord: {} vs {want}", area(s, "S"));
             reach(s, "chord");
         }
+        let sized = |s: &mut Session| {
+            let list = run(s, "parameters.list", json!({"filter": "feature"})).to_string();
+            (list.contains("Chord length"), list.contains("\"Radius\""))
+        };
+        assert_eq!(sized(&mut s), (true, false), "a chord's size is named as Fillet names it");
         let mut s = box_and_standing_sheet(-5.0);
         run(&mut s, "surface.fillet", json!({"a": sheet_at, "b": top_at, "radius": 2, "type": "G2"}));
         let saved = s.doc.to_json();

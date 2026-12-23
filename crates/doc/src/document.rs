@@ -635,6 +635,14 @@ impl SurfaceFilletType {
     pub fn is_default(&self) -> bool {
         *self == SurfaceFilletType::Constant
     }
+
+    /// What the feature's `radius` is in this type (the label of its parameter).
+    pub fn radius_label(&self) -> &'static str {
+        match self {
+            SurfaceFilletType::Constant | SurfaceFilletType::Curvature => "Radius",
+            SurfaceFilletType::Chord => "Chord length",
+        }
+    }
 }
 
 /// How a ruled surface's strips meet at sharp corners of its edge chain.
@@ -4534,7 +4542,7 @@ pub enum FeatureKind {
         a: FaceAt,
         #[walk(picks_faces)]
         b: FaceAt,
-        #[walk(length = "Radius")]
+        #[walk(length = section.radius_label())]
         radius: Expr,
         #[serde(default, skip_serializing_if = "FilletTrim::is_default")]
         trim: FilletTrim,
