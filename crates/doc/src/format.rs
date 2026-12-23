@@ -670,9 +670,9 @@ pub fn read(s: &str) -> Result<Document> {
         && header.version >= 10
         && !header.has_unit_word_params
     {
-        let marked = |s: &str| s.strip_prefix('{').is_some_and(|fields| fields.starts_with(FACES_RENUMBERED));
-        // The file's own field of that name, if it has one, says nothing.
-        let own_mark = marked(s);
+        let marked = |s: &str| [FACES_RENUMBERED, EDGES_KEPT].map(|mark| s.strip_prefix('{').is_some_and(|fields| fields.starts_with(mark)));
+        // The file's own fields of these names, if it has them, say nothing.
+        let own = marked(s);
         let s = &*upgrade_features(s, &steps, header.applied.as_deref())?;
         let drawings = match &parsed_drawings {
             None => Vec::new(),
@@ -691,7 +691,8 @@ pub fn read(s: &str) -> Result<Document> {
         };
         stream::validate_raw_streaming(s)?;
         let mut d = typed(s)?;
-        d.faces_renumbered = marked(s) && !own_mark;
+        let [renumbered, kept] = marked(s);
+        Told { faces_renumbered: renumbered && !own[0], edges_kept: kept && !own[1] }.tell(&mut d);
         return finish_decode(d, drawings, Vec::new(), &[], &[]);
     }
     let mut v = value_to_upgrade(s, crate::json_budget::MAX_VALUE_MEMORY_BYTES)?;
@@ -1005,13 +1006,37 @@ fn legacy_wire_spaces(value: &Value, version: u32) -> Vec<(usize, usize)> {
 /// Told by an upgrade step as the first field of the design it rewrote, never saved: see
 /// [`Document::faces_renumbered`].
 const FACES_RENUMBERED: &str = "\"faces_renumbered\":true,";
+/// Told the same way by a step that could not work out the new numbers of edges picked on a patch, and left them.
+const EDGES_KEPT: &str = "\"patch_edges_kept\":true,";
 
-/// Upgrade a design's JSON. Returns whether faces that something outside the timeline is on have other names now.
-pub(crate) fn upgrade(v: &mut Value, version: u32, applied: Option<&[String]>) -> Result<bool> {
-    let told = |v: &mut Value| v.as_object_mut().is_some_and(|design| design.remove("faces_renumbered").is_some());
-    told(v);
+/// What the upgrade steps say about a design, beside what they change in it.
+pub(crate) struct Told {
+    faces_renumbered: bool,
+    edges_kept: bool,
+}
+
+impl Told {
+    fn take(v: &mut Value) -> Told {
+        let mut has = |key: &str| v.as_object_mut().is_some_and(|design| design.remove(key).is_some());
+        Told { faces_renumbered: has("faces_renumbered"), edges_kept: has("patch_edges_kept") }
+    }
+
+    fn tell(&self, d: &mut Document) {
+        d.faces_renumbered = self.faces_renumbered;
+        if self.edges_kept {
+            d.load_warnings.push(
+                "The edges picked on a Patch by an older version could not be matched to its edges now. Check the features and joints on it, and pick their edges again where needed."
+                    .into(),
+            );
+        }
+    }
+}
+
+/// Upgrade a design's JSON.
+pub(crate) fn upgrade(v: &mut Value, version: u32, applied: Option<&[String]>) -> Result<Told> {
+    Told::take(v);
     DESIGN.upgrade(v, version, applied)?;
-    Ok(told(v))
+    Ok(Told::take(v))
 }
 
 /// The upgrade, the validator and the typed record alone: what a piece of a design must pass by
@@ -1035,12 +1060,12 @@ pub(crate) fn decode(
     // Each drawing is a record of its own family, read by its own rules, numbers and all.
     let drawings = take_drawings(&mut v, drawing_text)?;
     let legacy_wires = legacy_wire_spaces(&v, version);
-    let faces_renumbered = upgrade(&mut v, version, applied)?;
+    let told = upgrade(&mut v, version, applied)?;
     let unit_words = solidcraft_format::take_names(&mut v, UNIT_WORD_PARAMS, "design")?.unwrap_or_default();
     let recovered = solidcraft_format::take_names(&mut v, "recovered_unit_word_params", "design")?.unwrap_or_default();
     validate_design_value(&v)?;
     let mut d: Document = serde_json::from_value(v).map_err(|e| DocError::Invalid(format!("design file: {e}")))?;
-    d.faces_renumbered = faces_renumbered;
+    told.tell(&mut d);
     finish_decode(d, drawings, legacy_wires, &unit_words, &recovered)
 }
 

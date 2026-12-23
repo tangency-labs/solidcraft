@@ -471,8 +471,10 @@ fn renumbered(st: &ModelState, id: u64, sketch: u64, loops: &[usize], wanted: &[
 pub const TEXT_WORDS: &[&str] = &[":face:0~"];
 
 pub fn text_step(text: &str, applied: Option<&[String]>) -> crate::Result<Option<String>> {
-    // A design it can't work out opens as it is, and the features that lose their edge say so: this never refuses one.
-    Ok(renumber(text, applied).unwrap_or_default())
+    // A design it can't work out opens as it is, with a warning, and the features that lose their edge say so: this
+    // never refuses one.
+    Ok(renumber(text, applied)
+        .unwrap_or_else(|_| text.trim_start().strip_prefix('{').map(|fields| format!("{{{}{fields}", crate::format::EDGES_KEPT))))
 }
 
 fn renumber(text: &str, applied: Option<&[String]>) -> crate::Result<Option<String>> {
@@ -651,7 +653,9 @@ mod tests {
             )
         };
         assert!(crate::format::typed(&saved("[]")).is_err());
-        assert!(matches!(text_step(&saved("[]"), None), Ok(None)));
+        let kept = text_step(&saved("[]"), None).unwrap().unwrap();
+        assert_eq!(kept.replacen(crate::format::EDGES_KEPT, "", 1), saved("[]"), "marked, and otherwise as it was");
+        assert!(crate::format::read(&saved("[]").replacen('{', r#"{"format":"solidcraft/98","#, 1)).is_err());
         assert!(matches!(text_step("{", None), Ok(None)));
     }
 }

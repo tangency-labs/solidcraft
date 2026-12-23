@@ -375,6 +375,9 @@ fn a_patch_whose_edges_cannot_be_worked_out_still_opens() {
     let crafted = format!(r#"{{"x":["\u0041",{padding}],{}"#, text.trim_start().strip_prefix('{').unwrap());
     let doc = solidcraft_doc::format::read(&crafted).unwrap();
     assert_eq!(picks(&serde_json::to_string(&doc).unwrap()), picks(&text), "as saved");
+    assert!(matches!(doc.load_warnings.as_slice(), [w] if w.contains("could not be matched")), "{:?}", doc.load_warnings);
+    let fine = solidcraft_doc::format::read(&text).unwrap();
+    assert!(fine.load_warnings.is_empty(), "{:?}", fine.load_warnings);
     let mut model = solidcraft_doc::Model::new();
     model.evaluate(&doc);
     let errors: Vec<String> = model.results.iter().filter_map(|r| r.error.as_ref().map(ToString::to_string)).collect();
