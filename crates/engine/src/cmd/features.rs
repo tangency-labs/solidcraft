@@ -1357,6 +1357,20 @@ pub(super) fn check_count(s: &Session, e: &str, cmd: &str, what: &str) -> Result
     solidcraft_doc::expr::eval_count(e, &vals).map(|_| ()).map_err(|err| bad(cmd, format!("{what}: {err}")))
 }
 
+/// A pattern's spacing `what` of zero, with `count` asking for more than one copy, puts every copy
+/// on the original (#9088): refused when given. A negative spacing runs the other way and is kept.
+/// Checked here, where the command is given, so a design saved with such a pattern still builds
+/// as it did.
+fn refuse_zero_spacing(s: &Session, cmd: &str, count: &str, spacing: &str, what: &str) -> Result<()> {
+    let vals = s.doc.evaluation_values();
+    let copies = solidcraft_doc::expr::eval_count(count, &vals).unwrap_or(0.0);
+    let step = solidcraft_doc::Document::eval_as_features(&vals, spacing, Kind::Length).unwrap_or(f64::NAN);
+    if copies > 1.0 && step == 0.0 {
+        return Err(bad(cmd, format!("`{what}` must not be zero: every copy would sit on the original (a negative {what} runs the other way)")));
+    }
+    Ok(())
+}
+
 /// Transform of `consumer` relative to the lowest common ancestor of `consumer` and the profile
 /// sketch's component at authoring time, when the two components differ and `consumer` is not an
 /// ancestor of the sketch's component. For a Boundary Fill, the first tool or plane of another
@@ -1833,7 +1847,7 @@ pub(super) fn feature_reply(s: &mut Session, id: u64, before: &solidcraft_doc::M
         warning,
         component: None,
         notice,
-        note: [r.as_ref().and_then(solidcraft_doc::FeatureResult::hole_start_note), split].into_iter().flatten().reduce(|a, b| format!("{a} {b}")),
+        note: [r.as_ref().and_then(|r| r.hole_start_note_in(&s.doc)), split].into_iter().flatten().reduce(|a, b| format!("{a} {b}")),
         ms: r.map(|r| r.ms),
         param_warnings: Vec::new(),
         picks,
@@ -2967,6 +2981,23 @@ fn revolve(s: &mut Session, p: &Value) -> Result<Value> {
     super::extrude_component::construct(s, p, "solid.revolve", revolve_body)
 }
 
+/// Whether a revolve's `direction` splits the angle: `symmetric`, in any case. `positive`, in
+/// any case, is the one way a revolve turns anyway, so it is false, as no `direction` or `null`
+/// is (`symmetric: true` may still split the angle). Every other text, and any value that is not
+/// text, is refused whatever the parameter check, as `solid.extrude` refuses a direction text it
+/// does not know.
+pub(super) fn revolve_direction_symmetric(p: &Value, cmd: &str) -> Result<bool> {
+    match p.get("direction") {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::String(d)) if d.eq_ignore_ascii_case("symmetric") => Ok(true),
+        Some(Value::String(d)) if d.eq_ignore_ascii_case("positive") => Ok(false),
+        Some(other) => {
+            let shown = other.as_str().map_or_else(|| other.to_string(), str::to_string);
+            Err(bad(cmd, format!("unknown direction `{shown}`: a revolve takes symmetric or positive")))
+        }
+    }
+}
+
 /// The revolve `p` asks for, in the active component.
 fn revolve_body(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "solid.revolve";
@@ -3021,8 +3052,7 @@ fn revolve_body(s: &mut Session, p: &Value) -> Result<Value> {
             (to, to_ref) => (to, to_ref, None),
         },
     };
-    let symmetric =
-        matches!(str_(p, "direction").map(str::to_ascii_lowercase).as_deref(), Some("symmetric")) || bool_(p, "symmetric").unwrap_or(false);
+    let symmetric = revolve_direction_symmetric(p, cmd)? || bool_(p, "symmetric").unwrap_or(false);
     let convention = match p.get("convention") {
         None => solidcraft_doc::RevolveConvention::SketchNormal,
         Some(value) => serde_json::from_value(value.clone()).map_err(|_| bad(cmd, "`convention` must be sketch_normal or legacy_axis_start"))?,
@@ -4304,12 +4334,7 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
     };
     // What a round bigger than a face beside its edge does at that face's far edge: a new
     // fillet keeps it (#30466); `roll_past` rolls past it and swallows it, as before.
-    let overflow = match str_(p, "overflow").map(str::to_ascii_lowercase).as_deref() {
-        None => solidcraft_doc::FilletOverflow::NEW,
-        Some("keep_edges") => solidcraft_doc::FilletOverflow::KeepEdges,
-        Some("roll_past") => solidcraft_doc::FilletOverflow::RollPast,
-        Some(o) => return Err(bad(cmd, format!("unknown overflow `{o}` (keep_edges or roll_past)"))),
-    };
+    let overflow = overflow_param(p, cmd)?.unwrap_or(solidcraft_doc::FilletOverflow::NEW);
     let tangent_chain = bool_(p, "tangent_chain").unwrap_or(true);
     if !edge_radii.is_empty()
         && (!style.is_constant() || !fit.is_exact() || !corner.is_rolling() || !setbacks.is_empty() || !turn.takes_edge_radii() || tangent_chain)
@@ -4348,6 +4373,16 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(out)
 }
 
+/// The `overflow` a fillet or a chamfer asks for, `None` when it is not given.
+fn overflow_param(p: &Value, cmd: &str) -> Result<Option<solidcraft_doc::FilletOverflow>> {
+    match str_(p, "overflow").map(str::to_ascii_lowercase).as_deref() {
+        None => Ok(None),
+        Some("keep_edges") => Ok(Some(solidcraft_doc::FilletOverflow::KeepEdges)),
+        Some("roll_past") => Ok(Some(solidcraft_doc::FilletOverflow::RollPast)),
+        Some(o) => Err(bad(cmd, format!("unknown overflow `{o}` (keep_edges or roll_past)"))),
+    }
+}
+
 fn chamfer(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "solid.chamfer";
     let picks = edge_points(s, p, cmd)?;
@@ -4371,6 +4406,8 @@ fn chamfer(s: &mut Session, p: &Value) -> Result<Value> {
         Some("chamfer") => solidcraft_doc::ChamferCorner::Chamfer,
         Some(o) => return Err(bad(cmd, format!("unknown corner `{o}` (mitre or chamfer)"))),
     };
+    // What a chamfer bigger than a face beside its edge does at that face's far edge (#36390).
+    let overflow = overflow_param(p, cmd)?.unwrap_or(solidcraft_doc::FilletOverflow::NEW_CHAMFER);
     if corner == solidcraft_doc::ChamferCorner::Chamfer && (distance2.is_some() || angle.is_some()) {
         return Err(bad(cmd, solidcraft_doc::CHAMFER_CORNER_EQUAL_ONLY));
     }
@@ -4387,6 +4424,7 @@ fn chamfer(s: &mut Session, p: &Value) -> Result<Value> {
             tangent_chain: bool_(p, "tangent_chain").unwrap_or(true),
             measure: solidcraft_doc::ChamferMeasure::NEW,
             corner,
+            overflow,
         },
     )
 }
@@ -5637,8 +5675,9 @@ fn placed_occurrences(s: &Session, reply: &mut Value) {
 
 /// A pattern feature, or for `components`, a Pattern that places them again as occurrences.
 /// Named components keep a managed Pattern so count changes rebuild placements (#12116), and so
-/// do picked root-level placements, two of one component too (#29369, #34451): the Pattern copies
-/// each component from the placement picked. Other picked placements are placed once beside
+/// do picked root-level placements, two of one component too (#29369, #34451), and placements in
+/// one subassembly's first placement (#35218): the Pattern copies each component from the
+/// placement picked. Other picked placements are placed once beside
 /// themselves, and the reply says so.
 fn finish_pattern(
     s: &mut Session,
@@ -5768,7 +5807,7 @@ fn finish_pattern(
     }
     let cmd = "pattern (components)";
     // Placements picked for a new pattern that are each a root-level placement (two of one
-    // component included, #34451) are a pattern of those components, as the Pattern dialog sends
+    // component included, #34451), or all in one subassembly's first placement (#35218), are a pattern of those components, as the Pattern dialog sends
     // them (#22942): a timeline feature that keeps its name and places its copies from the
     // placements picked (its `seeds` name those that are not their component's first, and every
     // pick of a component picked twice), so they follow them when a joint moves them (#29369). A body or feature pattern redefined into one does too (#22942); an
@@ -5863,9 +5902,10 @@ fn finish_pattern(
 }
 
 /// Why a pattern of picked placements made free copies instead of a pattern feature.
-const PLACED_ONCE: &str = "the copies are placed once, as free placements: only a pattern of root-level placements, none a \
-     copy another pattern places, made with no component placed moved or turned active, is kept as a timeline feature, so no \
-     feature is made, `name` is not used, and the copies do not follow the placements they copy when those move";
+const PLACED_ONCE: &str = "the copies are placed once, as free placements: only a pattern of placements all in one \
+     component (at the root, or inside a subassembly's first placement), none a copy another pattern places, made with no \
+     component placed moved or turned active, is kept as a timeline feature, so no feature is made, `name` is not used, and \
+     the copies do not follow the placements they copy when those move";
 
 /// The components of `paths` when each is a root-level placement of its component and none is a
 /// copy a pattern places, with the picked placements that are not their component's first (a
@@ -5873,8 +5913,12 @@ const PLACED_ONCE: &str = "the copies are placed once, as free placements: only 
 /// (`reconcile_component_patterns`), places the same copies. A component picked twice (#34451) is
 /// listed once for each pick, and each of its picks is a seed, in the order picked
 /// ([`solidcraft_doc::Document::pattern_seed_at`]). A placement picked twice is copied once.
+/// Placements inside a subassembly count too (#35218), when all of them are in one component and
+/// are picked in its first placement, every occurrence on the way being its component's first:
+/// the pattern places its copies in that component, through its first placement, as a pattern
+/// of components does, and the copies picked in any other placement of it would differ.
 /// `None` otherwise, or when there are none.
-fn root_placements(doc: &solidcraft_doc::Document, paths: &[Vec<u64>]) -> Option<(Vec<u64>, Vec<u64>)> {
+pub fn root_placements(doc: &solidcraft_doc::Document, paths: &[Vec<u64>]) -> Option<(Vec<u64>, Vec<u64>)> {
     let copies: std::collections::HashSet<u64> = doc
         .features
         .iter()
@@ -5884,11 +5928,14 @@ fn root_placements(doc: &solidcraft_doc::Document, paths: &[Vec<u64>]) -> Option
         })
         .flatten()
         .collect();
+    let first = |id: &u64| doc.occurrences.iter().find(|o| o.id == *id).and_then(|o| doc.occurrence_of(o.component)).is_some_and(|o| o.id == *id);
     let mut picked: Vec<(u64, u64)> = Vec::new();
+    let mut holder = None;
     for path in paths {
-        let [id] = path.as_slice() else { return None };
-        let o = doc.occurrences.iter().find(|o| o.id == *id)?;
-        if o.parent != 0 || copies.contains(id) {
+        let (id, around) = path.split_last()?;
+        let (parent, _) = doc.path_placement(around)?;
+        let o = doc.occurrences.iter().find(|o| o.id == *id && o.parent == parent)?;
+        if path.iter().any(|id| copies.contains(id)) || !around.iter().all(first) || *holder.get_or_insert(parent) != parent {
             return None;
         }
         if !picked.iter().any(|(placement, _)| placement == id) {
@@ -6481,6 +6528,14 @@ fn pattern_direction(s: &Session, p: &Value, cmd: &str, k: &str, used: bool, ref
             check_length(e, &name)?;
         }
     }
+    // The extent forms refuse a zero spacing where the pattern is built; a count and a spacing
+    // are refused here.
+    if used
+        && distance.is_default()
+        && let (Some(c), Some(sp)) = (&count, &spacing)
+    {
+        refuse_zero_spacing(s, cmd, c, sp, &key("spacing"))?;
+    }
     let mut direction = PatternDirection {
         distance,
         count,
@@ -6632,6 +6687,7 @@ fn path_pattern_input(s: &Session, p: &Value) -> Result<PatternInput> {
         (None, None) => return Err(bad(cmd, "give `spacing` (between instances) or `distance` (first to last)")),
     };
     check_expr(s, &spacing, Kind::Length, cmd, "spacing")?;
+    refuse_zero_spacing(s, cmd, &count, &spacing, if extent { "distance" } else { "spacing" })?;
     let orient = match str_(p, "orientation") {
         None | Some("identical") => false,
         Some("path" | "path_direction" | "along_path") => true,
@@ -8760,8 +8816,10 @@ fn runout_param(s: &Session, p: &Value, cmd: &str, key: &str) -> Result<Option<s
 
 /// Where reference edges (#37) put a hole's (or a cylinder's or a cone's) centre picked at `at` on a flat
 /// face, `dir` into it: at their distances from the edges, which must be straight edges at the
-/// given points, and cross.
+/// given points, and cross. A bare distance or offset is in the design's unit, as the feature
+/// keeps it ([`in_design_units`]).
 fn referenced_centre(s: &Session, cmd: &str, references: &[solidcraft_doc::HoleReference], at: Vec3, dir: Vec3) -> Result<Vec3> {
+    let length = |e: &str| built_length(s, &s.doc.with_design_unit(e, Kind::Length)).map_err(|e| bad(cmd, format!("`references`: {e}")));
     let st = s.model.state();
     // A reference circle (#18047): on its centre, moved by the offset.
     if let [r] = references
@@ -8769,14 +8827,14 @@ fn referenced_centre(s: &Session, cmd: &str, references: &[solidcraft_doc::HoleR
     {
         let mut offset = [0.0; 2];
         for (v, e) in offset.iter_mut().zip([&o.x, &o.y]) {
-            *v = built_length(s, e).map_err(|e| bad(cmd, format!("`references`: {e}")))?;
+            *v = length(e)?;
         }
         let frame = solidcraft_doc::hole_reference::circle_frame(&st, at, dir, (r.edge.0, None), true).map_err(|e| bad(cmd, e.to_string()))?;
         return frame.place(offset).map_err(|e| bad(cmd, e.to_string()));
     }
     let mut distances = Vec::with_capacity(references.len());
     for r in references {
-        distances.push(built_length(s, &r.distance).map_err(|e| bad(cmd, format!("`references`: {e}")))?);
+        distances.push(length(&r.distance)?);
     }
     let edges: Vec<(Vec3, Option<&str>)> = references.iter().map(|r| (r.edge.0, None)).collect();
     let frame = solidcraft_doc::hole_reference::reference_frame(&st, at, dir, &edges, true).map_err(|e| bad(cmd, e.to_string()))?;

@@ -522,7 +522,7 @@ fn surface_revolve(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(a) = &angle2 {
         check_expr(s, a, Kind::Angle, cmd, "angle2")?;
     }
-    let symmetric = bool_(p, "symmetric").unwrap_or(false) || str_(p, "direction").is_some_and(|d| d.eq_ignore_ascii_case("symmetric"));
+    let symmetric = super::features::revolve_direction_symmetric(p, cmd)? || bool_(p, "symmetric").unwrap_or(false);
     let faced = match p.get("faced") {
         None | Some(Value::Null) => true,
         Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "`faced` must be true or false"))?,
@@ -7982,6 +7982,33 @@ mod tests {
             let back = json!({"body": "Strip", "edges": [top], "distance": "-2 mm", "mode": mode});
             let e = s.execute("surface.extend", &back).expect_err(mode).to_string();
             assert!(e.contains("the extension distance must be positive"), "{mode}: {e}");
+        }
+        assert_eq!(s.doc.features.len(), before);
+    }
+
+    /// A distance past the offset's limit is refused naming the limit, and the design is left as
+    /// it was. Before, Offset Face and an outward Shell said only "offset distance".
+    #[test]
+    fn offset_refuses_a_distance_past_its_limit_naming_the_limit() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "corner": [0, 0, 0]}));
+        let before = s.doc.features.len();
+        let top = json!([[20, 15, 20]]);
+        let opened = "with a face opened, a shell's walls outward or to both sides can be at most 499999.5 mm thick";
+        for (command, params, want) in [
+            ("solid.offset_face", json!({"faces": top, "distance": 2e6}), "the offset distance must be at most 1000000 mm either way"),
+            (
+                "solid.shell",
+                json!({"faces": [], "thickness": 2e6, "direction": "outside"}),
+                "the offset distance must be at most 1000000 mm either way",
+            ),
+            ("solid.shell", json!({"faces": top, "thickness": 600000, "direction": "outside"}), opened),
+            // Past the general limit too: the opened shell's own limit is the one that applies.
+            ("solid.shell", json!({"faces": top, "thickness": 1000001, "direction": "outside"}), opened),
+            ("solid.shell", json!({"faces": top, "thickness": 3e6, "direction": "both"}), opened),
+        ] {
+            let e = s.execute(command, &params).expect_err(command).to_string();
+            assert!(e.contains(want), "{command} {params}: {e}");
         }
         assert_eq!(s.doc.features.len(), before);
     }
