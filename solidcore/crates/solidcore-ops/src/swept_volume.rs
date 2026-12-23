@@ -17,6 +17,7 @@
 //! Ops sequences the kernel's calls and puts the record together; it computes nothing.
 
 use std::collections::BTreeMap;
+use std::sync::{Mutex, PoisonError};
 
 use solidcore::sweep::swept_volume::{self as kernel, Characteristic, Reach, Refusal, Side};
 use solidcore_record::brep::sweep::{SweepDefinition, SweepMap, SweepMotion};
@@ -290,6 +291,11 @@ fn unjoined(e: &Error) -> bool {
 /// behind that are swept: a torus with its seam on the one side has none on the other. Last, the
 /// slide as it is with one prism for the faces side by side on one surface ([`fronts_together`]).
 ///
+/// The halves build most of the slides that any of these does, so they go first and alone. The
+/// other three run side by side: each takes unions as long as the first, and a slide none of them
+/// builds is refused only after all of them. The solid is still that of the first way, in the
+/// order above, that builds ([`first_that_builds`]).
+///
 /// `cut` is `body` cut at its characteristics.
 ///
 /// # Errors
@@ -308,14 +314,58 @@ fn another_way(body: &Body, cut: &Body, motion: &Motion) -> Result<Body> {
         by: kernel::slide_onto(by, [0.0; 3]),
     };
     let (ended_cut, _) = cut_at_characteristics(&ended, &back)?;
-    match swept_from_cut(&ended_cut, &back, false) {
-        Err(e) if !stops(&e) => {}
-        swept => return swept,
+    first_that_builds(&[
+        &|| swept_from_cut(&ended_cut, &back, false),
+        &|| in_halves(&ended, &ended_cut, &back),
+        &|| with_fronts_together(cut, motion),
+    ])
+}
+
+/// One way to a swept volume, for [`first_that_builds`].
+type Way<'a> = &'a (dyn Fn() -> Result<Body> + Sync);
+
+/// What the first of `ways`, in their order, that builds makes, the ways run side by side
+/// ([`crate::session::map_parallel`]).
+///
+/// A way that builds, or that a cancel or spent fuel stops, stops the ways after it, begun or
+/// not: a union that will not end well can run far longer than one that builds. Ways start in
+/// their order and only a later one is stopped, so all before it run to their end, and the
+/// answer does not depend on how many threads there are or which way ends first.
+///
+/// # Errors
+/// A cancel and spent fuel; where no way builds, the last way's.
+fn first_that_builds(ways: &[Way]) -> Result<Body> {
+    use crate::cancel::{within, CancelToken};
+    /// How a way ended, and what stops it.
+    #[derive(Default)]
+    struct Run {
+        end: Mutex<Option<Result<Body>>>,
+        stop: CancelToken,
     }
-    match in_halves(&ended, &ended_cut, &back) {
-        Err(e) if !stops(&e) => with_fronts_together(cut, motion),
-        swept => swept,
+    let runs: Vec<Run> = ways.iter().map(|_| Run::default()).collect();
+    let begun = ways.iter().zip(&runs).enumerate().collect();
+    let ran = crate::session::map_parallel(begun, |(n, (way, run))| {
+        let swept = within(&run.stop, way);
+        let done = swept.as_ref().map_or_else(stops, |_| true);
+        *run.end.lock().unwrap_or_else(PoisonError::into_inner) = Some(swept);
+        if done {
+            runs.iter().skip(n + 1).for_each(|r| r.stop.cancel());
+            // an error is what keeps `map_parallel` from starting the rest
+            Err(Error::Exception)
+        } else {
+            Ok(())
+        }
+    });
+    let mut last = Err(Error::Unsupported(NOT_JOINED));
+    for run in runs {
+        match run.end.into_inner().unwrap_or_else(PoisonError::into_inner) {
+            Some(Err(e)) if !stops(&e) => last = Err(e),
+            Some(swept) => return swept,
+            // a way that panicked left no end: its error is `map_parallel`'s
+            None => {}
+        }
     }
+    ran.and(last)
 }
 
 /// The body united with one prism for each group of [`fronts_together`]: prisms that share a wall
@@ -2887,4 +2937,65 @@ fn shadow_curve(
         }
     }
     Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::make_box;
+    use std::time::Duration;
+
+    fn cube(size: f64) -> Result<Body> {
+        make_box([0.0; 3], [size; 3])
+    }
+
+    fn unbuilt() -> Result<Body> {
+        Err(Error::NotSolid)
+    }
+
+    /// The first in the order given is taken, though a later one ends long before it.
+    #[test]
+    fn the_first_way_that_builds_is_taken_however_long_it_runs() {
+        let slow = || {
+            std::thread::sleep(Duration::from_millis(200));
+            cube(2.0)
+        };
+        for _ in 0..20 {
+            let made = first_that_builds(&[&unbuilt, &slow, &|| cube(1.0)]).unwrap();
+            assert!((made.volume(1e-10).unwrap() - 8.0).abs() < 1e-9);
+        }
+    }
+
+    #[test]
+    fn where_no_way_builds_the_last_ways_error_is_given() {
+        let last = || Err(Error::Unsupported(NOT_JOINED));
+        let refused = first_that_builds(&[&unbuilt, &unbuilt, &last]).err();
+        assert!(matches!(refused, Some(Error::Unsupported(NOT_JOINED))));
+    }
+
+    /// Once a way builds, one after it that would never end is stopped, and does not count.
+    #[test]
+    fn a_way_that_builds_stops_the_ones_after_it() {
+        let endless = || {
+            while !crate::cancel::is_cancelled() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Err(Error::Cancelled)
+        };
+        let slow = || {
+            std::thread::sleep(Duration::from_millis(50));
+            cube(2.0)
+        };
+        let made = first_that_builds(&[&unbuilt, &slow, &endless]).unwrap();
+        assert!((made.volume(1e-10).unwrap() - 8.0).abs() < 1e-9);
+        assert!(!crate::cancel::is_cancelled());
+    }
+
+    /// A cancel is the answer, not a reason to give another way's solid or refusal.
+    #[test]
+    fn a_way_that_is_cancelled_ends_the_search() {
+        let cancelled = || Err(Error::Cancelled);
+        let stopped = first_that_builds(&[&unbuilt, &cancelled, &|| cube(1.0)]).err();
+        assert!(matches!(stopped, Some(Error::Cancelled)));
+    }
 }
