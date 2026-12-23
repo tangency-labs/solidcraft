@@ -814,8 +814,12 @@ fn a_short_part_of_a_source_on_a_joined_face_is_offset_too() {
 /// ruling at (30, 10, 5). The 0.015 is longer than the reading (0.01), so it is not lost.
 #[test]
 fn a_source_over_two_curved_faces_is_parted_at_their_shared_edge() {
-    let quarter = |start: f64| Seg2::Arc { center: Vec2::new(20.0, 10.0), radius: 10.0, start, sweep: PI / 2.0 };
-    let body = extrude_sheet(&Plane::XY, &[vec![quarter(-PI / 2.0), quarter(0.0)]], 0.0, 20.0).unwrap();
+    // Sewn from two sheets: extruded together, two arcs of one circle make one face.
+    let quarter = |start: f64| {
+        let arc = Seg2::Arc { center: Vec2::new(20.0, 10.0), radius: 10.0, start, sweep: PI / 2.0 };
+        extrude_sheet(&Plane::XY, &[vec![arc]], 0.0, 20.0).unwrap()
+    };
+    let body = stitch(&[&quarter(-PI / 2.0), &quarter(0.0)], 1e-6).unwrap();
     // the point at `t` round from the first face's far side, the ruling they share at π / 2
     let round = |t: f64, z: f64| Vec3::new(20.0 + 10.0 * t.det_sin(), 10.0 - 10.0 * t.det_cos(), z);
     let frame = brep::Frame { origin: [20.0, 10.0, 3.0], x_axis: [0.0, -1.0, 0.0], y_axis: [1.0, 0.0, 0.0] };
