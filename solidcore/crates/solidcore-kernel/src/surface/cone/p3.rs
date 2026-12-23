@@ -471,7 +471,12 @@ fn section_touching_a_rim(
     let (a, b) = (d / slope.abs(), d);
     // the touch: the foot of the axis on the plane at the rim
     let touch = rim - distance * normal;
-    let pieces = if touch_on_a_side(plane, other_domain, touch, contact_tol_3d(k), size) {
+    let on_a_side = touch_on_a_side(plane, other_domain, touch, contact_tol_3d(k), size);
+    // Moved by `lens / tan(a)` along its axis, the cone is `lens` narrower at every height, so
+    // no point of its section lies farther than that from this cone (`lens` is exact: the rim's
+    // radius less a distance within a factor 2 of it). The exact section lies on both.
+    let deviation = if on_a_side { lens } else { 0.0 };
+    let pieces = if on_a_side {
         // A line edge of the plane's face runs through the touch (#36333): the section
         // of the cone moved along its axis by `lens / tan(a)`, whose vertex is the touch,
         // the centre `a` from it.
@@ -564,6 +569,9 @@ fn section_touching_a_rim(
     let mut out = SurfaceIntersection::default();
     for (piece, kind) in pieces.into_iter().zip(kinds) {
         add(&mut out, piece, kind);
+        if let Some(d) = out.deviations.last_mut() {
+            *d = deviation;
+        }
     }
     Ok(Some(out))
 }
@@ -3471,6 +3479,18 @@ mod tests {
         ] {
             let out = section(y, (0.0, 1.5));
             assert_eq!(out.curve_types, vec![TsectCurveType::Crossing; want.len()]);
+            // the moved cone's section says how far it lies from this cone, and does
+            let lens = 1.0 - touch.x;
+            assert_eq!(out.deviations, vec![lens; want.len()]);
+            for curve in &out.curves_3d {
+                let ivl = curve.natural_interval();
+                for i in 0..=20 {
+                    let t = ivl.min() + f64::from(i) / 20.0 * (ivl.max() - ivl.min());
+                    let p = curve.evaluate_point(&k, t).unwrap();
+                    let gap = (det::hypot(p.x, p.y) - (1.0 + p.z)).abs();
+                    assert!(gap <= lens + 1e-13, "{y:?}: {p:?} is {gap} off");
+                }
+            }
             let mut far_ends = Vec::new();
             for curve in &out.curves_3d {
                 assert!(!curve.is_degenerate(&k, EFF_ZERO, None).unwrap());
