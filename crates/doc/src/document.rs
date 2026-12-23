@@ -637,6 +637,14 @@ pub enum SurfaceFilletType {
 }
 
 impl SurfaceFilletType {
+    /// The dimension stored in the radius field for this section.
+    pub fn radius_label(&self) -> &'static str {
+        match self {
+            Self::Chord => "Chord length",
+            Self::Constant | Self::Curvature => "Radius",
+        }
+    }
+
     pub fn is_default(&self) -> bool {
         *self == SurfaceFilletType::Constant
     }
@@ -4596,7 +4604,7 @@ pub enum FeatureKind {
         a: FaceAt,
         #[walk(picks_faces)]
         b: FaceAt,
-        #[walk(length = "Radius")]
+        #[walk(length = section.radius_label())]
         radius: Expr,
         #[serde(default, skip_serializing_if = "FilletTrim::is_default")]
         trim: FilletTrim,

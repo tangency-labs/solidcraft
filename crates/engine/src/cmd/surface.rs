@@ -2668,6 +2668,8 @@ mod tests {
         };
         let mut s = box_and_standing_sheet(-5.0);
         run(&mut s, "surface.fillet", json!({"a": sheet_at, "b": top_at, "radius": 2.0 * r2, "type": "chord"}));
+        let params = run(&mut s, "parameters.list", json!({"filter": "feature"}));
+        assert!(params["parameters"].as_array().unwrap().iter().any(|row| row["input"] == "Chord length"));
         let want = 80.0 + 10.0 * std::f64::consts::PI;
         for s in [&s, &Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap())] {
             assert!((area(s, "S") - want).abs() < 1e-3, "chord: {} vs {want}", area(s, "S"));
