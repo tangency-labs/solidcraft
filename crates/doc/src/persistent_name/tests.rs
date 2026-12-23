@@ -174,7 +174,8 @@ fn a_converted_rim_and_the_wing_on_it_are_copied_with_the_features_inside_them()
     let rim = "F3:side(F2:side:l2|F2:top)";
     assert_eq!(face(rim), made(3, other("side(F2:side:l2|F2:top)")));
     let wing = format!("F4:top#[F4:edge:{rim}]");
-    let [Suffix::Piece(q)] = face(&wing).suffixes.as_slice().to_vec().try_into().unwrap() else { panic!("{wing}") };
+    let read = face(&wing);
+    let [Suffix::Piece(q)] = read.suffixes.as_slice() else { panic!("{wing}") };
     assert_eq!(q.around, [made(4, other(&format!("edge:{rim}")))]);
     assert_eq!(edge(&format!("{wing}|{rim}#1")).faces.len(), 2);
     let ids = std::collections::BTreeMap::from([(2, 12), (3, 13), (4, 14)]);
