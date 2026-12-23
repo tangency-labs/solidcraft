@@ -2675,7 +2675,7 @@ mod tests {
                 vec![0., 0., 0., 1., 1., 1.],
             )
             .unwrap();
-            Surface::from(BSplineSurface::from_nurb(net))
+            Surface::from(BSplineSurface::from_nurb(net, false))
         };
         let a = wall(0., 1., 2., 4.);
         // half as wide, 3e-5 above a's y^2 at its far end
