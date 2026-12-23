@@ -38,6 +38,7 @@ pub mod past_axis;
 mod past_opening;
 mod periodic_boundary;
 pub mod reach;
+mod short_wall;
 mod spline_seams;
 mod spurs;
 mod step_gaps;

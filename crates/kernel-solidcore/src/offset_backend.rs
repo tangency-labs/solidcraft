@@ -118,6 +118,28 @@ pub(crate) fn refused(op: &str, wall: Option<f64>, e: SmError) -> KernelError {
                 },
             ..
         } if op == "offset faces" => KernelError::Invalid(format!("{op}: {why}; a smaller distance may work")),
+        // The faces beside the moved one could not be carried on to meet it, or not to make a sound
+        // solid: some of a ring's flat's moves after earlier ones (#36429).
+        SmError::Refused(solidcore_ops::Error::OffsetRefused {
+            why:
+                solidcore_ops::OffsetRefusal::LoopGapUncertified
+                | solidcore_ops::OffsetRefusal::ReachUncertified
+                | solidcore_ops::OffsetRefusal::Unsound { .. },
+            ..
+        })
+        | SmError::RefusedWithDiagnostic {
+            refusal:
+                solidcore_ops::Error::OffsetRefused {
+                    why:
+                        solidcore_ops::OffsetRefusal::LoopGapUncertified
+                        | solidcore_ops::OffsetRefusal::ReachUncertified
+                        | solidcore_ops::OffsetRefusal::Unsound { .. },
+                    ..
+                },
+            ..
+        } if matches!(op, "offset faces" | "transform face") => {
+            KernelError::Invalid(format!("{op}: the face can't be moved by this amount; another distance may work, or one move in place of several"))
+        }
         // A drafted cone or cylinder whose angle closes it within the face, or whose neutral plane
         // lies at or past its apex (#22807): a geometric refusal, not an unsupported feature.
         SmError::Refused(solidcore_ops::Error::OffsetRefused {
@@ -374,24 +396,27 @@ pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Resul
     let opened = picked_faces("shell", b, &sb, order.as_ref(), open, true)?.smlib;
     let tagged = sb.tagged(0).map_err(|e| failed("shell", "tag", e))?;
     let seen = std::cell::RefCell::new(None);
-    let own = std::cell::RefCell::new(None);
     // Each wall tried is checked as it is built, whatever the evaluation checks: a wall that
     // builds is one SMLib's check accepts, so the first wall stands or falls by it and a thinner
     // wall the refusal names does build. The kernel's shell gives its result by the topology test
     // alone (the plain call's contract), so this check is the one the result gets.
-    let run = |t: f64| {
-        // (what this wall's own offset said, not an earlier wall's: `seen` keeps the last one
-        // said, as the refusal's words read it)
-        *own.borrow_mut() = None;
-        crate::validation::validating(crate::Validation::EachStep, || {
+    let once = |t: f64| {
+        let mut failure = None;
+        let done = crate::validation::validating(crate::Validation::EachStep, || {
             let (result, walls) = tagged.shell_faces_with_walls(&opened, -t).map_err(|e| {
-                *own.borrow_mut() = Some(e.clone());
-                *seen.borrow_mut() = Some(e.clone());
+                failure = Some(e.clone());
                 refused("shell", Some(t), e)
             })?;
             finish_run("shell", b, &sb, order.clone(), result).map(|made| (made, walls))
         })
-        .0
+        .0;
+        (done, failure)
+    };
+    // A refused wall whose intersections could be drawn otherwise where two faces touch is tried
+    // with that drawing (#36869); the refusal shown is the first.
+    let settled = |t: f64| {
+        let stands = |(done, _): &(Result<_>, _)| done.as_ref().err().is_none_or(crate::smlib_boolean::stopped);
+        solidcore_ops::session::settling_node_ends(|| once(t), stands)
     };
     // (#34749) A wall whose edges the stitch left wider than the B-rep allows (SMLib's tests #59
     // and #82), or whose offset walls do not close into a solid (copies parted too far for the
@@ -399,23 +424,27 @@ pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Resul
     // part ([`solidcore_ops::session::mating_parted_tangent_edges`]); a wall that builds or is
     // refused for anything else stands as upstream's construction makes it. A body with no
     // such edge offsets the same way twice, only where the first wall was refused.
-    let attempt = |t: f64| match run(t) {
-        Err(e) if edges_too_wide(&e) || own.borrow().as_ref().is_some_and(|f| shell_refusal_cause(f) == NOT_SOLID) => {
-            // a second refusal leaves the first one's word, its SMLib error and its failure code
-            // as they were; a stop of the second try is the answer (#34749 review)
-            let first = seen.borrow().clone();
-            let code = crate::failure::code_for(&e);
-            match solidcore_ops::session::mating_parted_tangent_edges(true, || run(t)) {
-                // a stop or an internal failure of the second try is the answer
-                Err(e @ (crate::KernelError::Stopped(_) | crate::KernelError::Internal(_))) => Err(e),
-                Err(_) => {
-                    *seen.borrow_mut() = first;
-                    Err(crate::failure::remember(e, code))
-                }
-                made => made,
-            }
+    let attempt = |t: f64| {
+        let (done, failure) = settled(t);
+        // (what this wall's own offset said, not an earlier wall's: `seen` keeps the last one
+        // said, as the refusal's words read it)
+        let open_walls = failure.as_ref().is_some_and(|f| shell_refusal_cause(f) == NOT_SOLID);
+        if failure.is_some() {
+            *seen.borrow_mut() = failure;
         }
-        made => made,
+        let first = match done {
+            Err(e) if edges_too_wide(&e) || open_walls => e,
+            stands => return stands,
+        };
+        let code = crate::failure::code_for(&first);
+        match solidcore_ops::session::mating_parted_tangent_edges(true, || settled(t)).0 {
+            // a stop or an internal failure of the second try is the answer (#34749 review)
+            Err(stop @ (KernelError::Stopped(_) | KernelError::Internal(_))) => Err(stop),
+            // a second refusal leaves the first one's words, its SMLib error (`seen`) and its
+            // failure code as they were
+            Err(_) => Err(crate::failure::remember(first, code)),
+            made => made,
+        }
     };
     let ((r, h), walls) = match attempt(thickness) {
         Ok(done) => done,
