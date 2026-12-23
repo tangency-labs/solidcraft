@@ -3105,15 +3105,21 @@ impl Facing<'_> {
     /// - it crosses the surface as it was (its faces in the shells that grew, by the kernel's
     ///   imprint) off its outline: anywhere, not only at the points [`keeps_all_of`] asks about;
     /// - a line of the cut ([`crate::surface_trim::cut_lines`]) doesn't reach `end` at all, or has a
-    ///   point ([`curve_points`]) on `other` but off `end`: cut by a part of `other` that is itself
-    ///   cut away. Where this surface is the wider one, the line runs on past both, and may;
+    ///   point ([`curve_points`]) on `other` but off `end`, cut by a part of `other` that is itself
+    ///   cut away, on a face that ends on `end` too. Where this surface is the wider one, the line
+    ///   runs on past both, and may;
     /// - the cut has more such lines than the surface has sides that grew. One line parts all of a
     ///   side's far edge from it, so each other one is a hole, or a bite out of the extension's own
     ///   side, also where both ends have the same one. A line that nowhere leaves the outline of
     ///   the continued surface cuts nothing out.
     ///
+    /// Else the edges of `cut` with such points are told ([`Through::Behind`]), all on faces that
+    /// nowhere end on `end`. By itself that takes nothing: where this surface is folded, a face of
+    /// it can run on behind the end of `other`, and is free there wherever it stops
+    /// ([`bite_each_other`] tells the others).
+    ///
     /// What can't be measured is an error, so no meeting is told that wasn't checked.
-    fn run_through(&self, long: &Longer, cut: &Body, other: &Body, end: &Body) -> Result<bool> {
+    fn run_through(&self, long: &Longer, cut: &Body, other: &Body, end: &Body) -> Result<Through> {
         use crate::distance::Members;
         let to = |p: Vec3, body: &Body, members: Members| -> Result<f64> {
             Ok(crate::distance::point_closest(p, body, members)?
@@ -3133,30 +3139,65 @@ impl Facing<'_> {
             curve_points(&imprinted, made, &mut points)?;
             for p in points {
                 if rim.is_empty() || to(p, self.body, Members::Edges(&rim))? > near {
-                    return Ok(true);
+                    return Ok(Through::Cut);
                 }
             }
         }
         let (of_end, of_other, rim) = (all(end), all(other), outline(long.body.record()));
-        let mut lines = 0;
+        let (mut lines, mut behind, mut ending) = (0, Vec::new(), BTreeSet::new());
         for line in crate::surface_trim::cut_lines(&long.body, cut, touch)? {
             let reach = crate::distance::edges_closest(cut, &line, end, Members::Faces(&of_end))?;
             if reach.ok_or_else(|| failed("meet", "a cut can't be measured to the surface it ends on"))?.distance > near {
-                return Ok(true);
+                return Ok(Through::Cut);
             }
-            let mut points = Vec::new();
-            curve_points(cut, line, &mut points)?;
             let mut inside = rim.is_empty();
-            for p in points {
-                if to(p, end, Members::Faces(&of_end))? > near && to(p, other, Members::Faces(&of_other))? <= near {
-                    return Ok(true);
+            for edge in line {
+                let face = record_edge(cut.record(), edge)?.uses.first().map(|u| u.face);
+                let mut points = Vec::new();
+                curve_points(cut, vec![edge], &mut points)?;
+                let mut away = false;
+                for p in points {
+                    if to(p, end, Members::Faces(&of_end))? <= near {
+                        ending.insert(face);
+                    } else {
+                        away = away || to(p, other, Members::Faces(&of_other))? <= near;
+                    }
+                    inside = inside || to(p, &long.body, Members::Edges(&rim))? > near;
                 }
-                inside = inside || to(p, &long.body, Members::Edges(&rim))? > near;
+                if away {
+                    behind.push((edge, face));
+                }
             }
             lines += usize::from(inside);
         }
-        Ok(lines > long.sides)
+        if lines > long.sides || behind.iter().any(|(_, face)| ending.contains(face)) {
+            return Ok(Through::Cut);
+        }
+        Ok(Through::Behind(behind.into_iter().map(|(edge, _)| edge).collect()))
     }
+}
+
+/// What [`Facing::run_through`] finds of the other surface past where the two end on each other.
+enum Through {
+    /// It cuts a part out of this one.
+    Cut,
+    /// It cuts nothing out by itself; these edges of this one's cut, on faces that nowhere end on the
+    /// other, lie where the other is cut away.
+    Behind(Vec<usize>),
+}
+
+/// Whether two surfaces cut back at each other, `ea` and `eb`, have each lost a part to the part of
+/// the other that is cut away: edges of both cuts lie there (`behind_a`, `behind_b`,
+/// [`Through::Behind`]) and come within `near` of each other. Where a second crossing runs through
+/// the line two surfaces meet along, each ends at the one it comes to first, and from where these
+/// cross on there is a gap between them. Where only one of the two is cut so, or both are at
+/// different ends of the line, a face of it runs on behind the other's end.
+fn bite_each_other(ea: &Body, behind_a: &[usize], eb: &Body, behind_b: &[usize], near: f64) -> Result<bool> {
+    if behind_a.is_empty() || behind_b.is_empty() {
+        return Ok(false);
+    }
+    let apart = crate::distance::edges_closest(ea, behind_a, eb, crate::distance::Members::Edges(behind_b))?;
+    Ok(apart.ok_or_else(|| failed("meet", "two cuts can't be measured to each other"))?.distance <= near)
 }
 
 /// Whether `cut`, an extension of `body` cut back, still holds the outline of `body`: every corner
@@ -3194,7 +3235,14 @@ fn crossed([a, b]: [&Facing; 2], la: &Longer, lb: &Longer) -> Result<Crossed> {
     if gap > (ea.size() + eb.size()) * 1e-6 + 1e-9 {
         return Ok(Crossed::Twice);
     }
-    let over = [b.run_through(lb, &eb, &la.body, &ea)?, a.run_through(la, &ea, &lb.body, &eb)?];
+    // The one cut is cut by the other, which is the one too long.
+    let over = match (b.run_through(lb, &eb, &la.body, &ea)?, a.run_through(la, &ea, &lb.body, &eb)?) {
+        (Through::Behind(behind_b), Through::Behind(behind_a)) => {
+            let near = far_tolerance(a.body.size().max(b.body.size()), la.length.max(lb.length));
+            [bite_each_other(&ea, &behind_a, &eb, &behind_b, near)?; 2]
+        }
+        (of_b, of_a) => [matches!(of_b, Through::Cut), matches!(of_a, Through::Cut)],
+    };
     Ok(if over.contains(&true) { Crossed::Over(over) } else { Crossed::Met(Box::new((ea, eb))) })
 }
 

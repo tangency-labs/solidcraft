@@ -4283,6 +4283,40 @@ mod tests {
         }
     }
 
+    /// Two sheets that each fold away at one end of the line they meet along (#36989). `A` is z = 0
+    /// over x −20…0, y −5…5, and folds down at y = −5, to (−4, −3) in y and z. `B` stands on x = 3,
+    /// y −5…5, z 1…6, and folds back at y = 5, to (4, 2) in x and y. They meet along x = 3, z = 0,
+    /// over all of y −5…5. Each fold runs on behind the other sheet's end, where only the part of the
+    /// other that is cut away cuts it: at opposite ends of the line, so neither sheet has lost
+    /// anything, though each has such an edge, as two that bite each other have.
+    ///
+    /// Both sheets are 10 + √10 round their fold. `A` ends at x = 3, 23 long; `B` at z = 0, 6 high.
+    #[test]
+    fn faces_folded_away_behind_the_line_two_sheets_meet_along_are_no_bite() {
+        let bent = |plane: &Plane, points: [[f64; 2]; 3], from: f64, to: f64| {
+            let [p, q, r] = points.map(|[x, y]| Vec2::new(x, y));
+            let sheet = extrude_sheet(plane, &[vec![Seg2::Line { a: p, b: q }, Seg2::Line { a: q, b: r }]], from, to).unwrap();
+            assert_eq!(sheet.face_count(), 2);
+            sheet
+        };
+        let a = bent(&Plane::new(Vec3::ZERO, Vec3::Y, Vec3::Z).unwrap(), [[5.0, 0.0], [-5.0, 0.0], [-4.0, -3.0]], -20.0, 0.0);
+        let b = bent(&Plane::XY, [[3.0, -5.0], [3.0, 5.0], [4.0, 2.0]], 1.0, 6.0);
+        let (keep_a, keep_b) = (TrimKeep::Side(Vec3::new(-15.0, 0.0, 0.0)), TrimKeep::Side(Vec3::new(3.0, 0.0, 4.0)));
+        let trim = |x: &Body, y: &Body, kx, ky| mutual_trim_noted(x, y, kx, ky, true, ShortSides::Every, false).unwrap();
+        let (ta, tb, _, free) = trim(&a, &b, keep_a, keep_b);
+        let (ub, ua, _, also_free) = trim(&b, &a, keep_b, keep_a);
+        let round = 10.0 + 10.0_f64.sqrt();
+        for (ta, tb, free) in [(ta, tb, free), (ua, ub, also_free)] {
+            assert!(rel(area(&ta), 23.0 * round) < 1e-9, "{} against {}", area(&ta), 23.0 * round);
+            assert!(rel(area(&tb), 6.0 * round) < 1e-9, "{} against {}", area(&tb), 6.0 * round);
+            assert_eq!((ta.edge_count(), tb.edge_count(), stitch(&[&ta, &tb], 0.0).unwrap().edge_count()), (7, 7, 13));
+            // Where each fold ends free is told.
+            for end in ["(3.000, -4.000, -3.000)", "(4.000, 2.000, 0.000)"] {
+                assert!(free.iter().any(|note| note.contains(end)), "{end}: {free:?}");
+            }
+        }
+    }
+
     /// The order [`First::of`] asks in, and what a failure does. The first alone is asked until it
     /// has passed all of the other, then the second as far, then both; what reaches first in that
     /// order is taken. An extension that fails is asked no more and the others may still reach;
