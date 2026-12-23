@@ -153,7 +153,8 @@ fn a_ring_s_flat_with_a_filleted_boss_stays_on_the_ring() {
     };
     let half = (16.0_f64 - 1.6 * 1.6).sqrt();
     for d in [0.4, 1.6, 3.0] {
-        let mut plate = turned([[13.0, 0.0], [14.0, 2.0], [13.0, 4.0]], &[[13.0, 4.0], [0.0, 4.0], [0.0, 0.0], [13.0, 0.0]]);
+        let mut plate = Session::default();
+        run(&mut plate, "solid.box", json!({"corner": [-20, -20, -6], "length": 40, "width": 40, "height": 6}));
         let bare = volume(&mut plate);
         boss(&mut plate, 0.0, 0.0);
         run(&mut plate, "solid.transform_face", json!({"face": [8, 0, 0], "translate": [0, 0, -d]}));
