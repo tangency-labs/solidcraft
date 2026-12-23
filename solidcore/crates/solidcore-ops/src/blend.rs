@@ -2057,7 +2057,16 @@ fn pass_on(
             Ok(Ok(set_back)) => match s.do_filleting(k, None) {
                 Ok(()) => s.corner_patch_faces().map(|marked| Ok((set_back, marked))),
                 Err(e) => {
-if std::thread::current().name().is_some_and(|n| n.starts_with("P1 ") || n.starts_with("P2 ")) { eprintln!("PROBE {:?} fillet RAW {e:?} INFO {:?}", std::thread::current().name(), s.error_info()); }
+                    if std::thread::current()
+                        .name()
+                        .is_some_and(|n| n.starts_with("P1 ") || n.starts_with("P2 "))
+                    {
+                        eprintln!(
+                            "PROBE {:?} fillet RAW {e:?} INFO {:?}",
+                            std::thread::current().name(),
+                            s.error_info()
+                        );
+                    }
                     if p.overflow.is_some()
                         && s.error_info().code == FilletErrorType::OverflowFirst as i32
                     {
@@ -2088,7 +2097,16 @@ if std::thread::current().name().is_some_and(|n| n.starts_with("P1 ") || n.start
             },
             Ok(Err(refusal)) => Ok(Err(refusal)),
             Err(e) => {
-if std::thread::current().name().is_some_and(|n| n.starts_with("P1 ") || n.starts_with("P2 ")) { eprintln!("PROBE {:?} corners RAW {e:?} INFO {:?}", std::thread::current().name(), s.error_info()); }
+                if std::thread::current()
+                    .name()
+                    .is_some_and(|n| n.starts_with("P1 ") || n.starts_with("P2 "))
+                {
+                    eprintln!(
+                        "PROBE {:?} corners RAW {e:?} INFO {:?}",
+                        std::thread::current().name(),
+                        s.error_info()
+                    );
+                }
                 if let Some(why) = refused_turn {
                     Ok(Err(Refused::Error(crate::session::noted(&e, why))))
                 } else {
@@ -10220,8 +10238,15 @@ fn held_or_one_offset<T>(body: &Body, attempt: impl Fn() -> Result<T>) -> Result
     let again =
         || crate::body::expecting_unchanged(body, edits, || with_open_chains_one_offset(&attempt));
     let made = attempt();
-    if std::thread::current().name().is_some_and(|n| n.starts_with("P1 ") || n.starts_with("P2 ")) {
-        eprintln!("PROBE {:?} held {:?}", std::thread::current().name(), made.as_ref().map(|_| ()).err());
+    if std::thread::current()
+        .name()
+        .is_some_and(|n| n.starts_with("P1 ") || n.starts_with("P2 "))
+    {
+        eprintln!(
+            "PROBE {:?} held {:?}",
+            std::thread::current().name(),
+            made.as_ref().map(|_| ()).err()
+        );
     }
     match made {
         Err(Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile) | Ok(_) => made,
