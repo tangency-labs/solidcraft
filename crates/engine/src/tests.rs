@@ -1656,7 +1656,7 @@ fn spoked_wheel(s: &mut Session, count: u32) {
     run(s, "solid.move", json!({"bodies": ["Wheel"], "translate": [0, 10, 0], "name": "Lift"}));
 }
 
-fn body_volume(s: &mut Session, name: &str) -> f64 {
+fn named_body_volume(s: &mut Session, name: &str) -> f64 {
     run(s, "inspect.measure", json!({"bodies": [name]}))["total"]["volume_mm3"].as_f64().unwrap()
 }
 
@@ -1674,7 +1674,7 @@ fn the_largest_piece_a_join_keeps_apart_keeps_the_name() {
     for (count, spokes) in [(9, Some(9.0)), (19, Some(19.0)), (31, None)] {
         let mut s = Session::default();
         spoked_wheel(&mut s, count);
-        let (wheel, hub) = (body_volume(&mut s, "Wheel"), body_volume(&mut s, "Wheel (1)"));
+        let (wheel, hub) = (named_body_volume(&mut s, "Wheel"), named_body_volume(&mut s, "Wheel (1)"));
         assert!((hub - HUB).abs() < 1e-3, "{count} spokes: {wheel} {hub}");
         match spokes {
             Some(n) => assert!((wheel - (RING + n * 244.037)).abs() < 0.05, "{count} spokes: {wheel}"),
@@ -1692,10 +1692,10 @@ fn a_joins_kept_name_stays_on_its_piece_when_count_and_size_change() {
     let saved = s.doc.features.iter().find(|f| f.name == "Spokes").and_then(|f| f.name_kept_by.clone());
     assert_eq!(saved.map(|k| k.len()), Some(1), "the pattern saves the piece that kept the name");
     run(&mut s, "timeline.edit", json!({"feature": "Spokes", "set": {"pattern.count": 9}}));
-    let (wheel, hub) = (body_volume(&mut s, "Wheel"), body_volume(&mut s, "Wheel (1)"));
+    let (wheel, hub) = (named_body_volume(&mut s, "Wheel"), named_body_volume(&mut s, "Wheel (1)"));
     assert!((wheel - (RING + 9.0 * 244.037)).abs() < 0.05 && (hub - HUB).abs() < 1e-3, "9 spokes: {wheel} {hub}");
     run(&mut s, "timeline.edit", json!({"feature": "SpokeF", "set": {"corner": [12.0, 0.5, -1.2], "height": 2.4}}));
-    let (wheel, hub) = (body_volume(&mut s, "Wheel"), body_volume(&mut s, "Wheel (1)"));
+    let (wheel, hub) = (named_body_volume(&mut s, "Wheel"), named_body_volume(&mut s, "Wheel (1)"));
     assert!((wheel - (RING + 9.0 * 233.839)).abs() < 0.05 && (hub - HUB).abs() < 1e-3, "2.4 high: {wheel} {hub}");
 }
 
@@ -1708,12 +1708,12 @@ fn a_spoked_wheel_saved_by_0_69_0_is_shown_as_saved_and_then_names_pieces_by_the
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/spoked-wheel-31-0.69.0.sc");
     let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
     run(&mut opened, "doc.open", json!({"path": path}));
-    assert!((body_volume(&mut opened, "Wheel") - HUB).abs() < 1e-3, "shown as 0.69.0 saved it");
+    assert!((named_body_volume(&mut opened, "Wheel") - HUB).abs() < 1e-3, "shown as 0.69.0 saved it");
     let said = opened.settle_recheck(true).join(" ");
     assert!(said.contains("came out differently"), "{said}");
-    assert!((body_volume(&mut opened, "Wheel") - HUB).abs() < 1e-3, "kept as saved");
+    assert!((named_body_volume(&mut opened, "Wheel") - HUB).abs() < 1e-3, "kept as saved");
     run(&mut opened, "edit.undo", json!({}));
-    let (wheel, hub) = (body_volume(&mut opened, "Wheel"), body_volume(&mut opened, "Wheel (1)"));
+    let (wheel, hub) = (named_body_volume(&mut opened, "Wheel"), named_body_volume(&mut opened, "Wheel (1)"));
     assert!(wheel > 8285.0 && (hub - HUB).abs() < 1e-3, "rebuilt: {wheel} {hub}");
 }
 
