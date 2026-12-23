@@ -511,7 +511,9 @@ pub fn box_solid(a: Vec3, b: Vec3) -> Result<Body> {
         outer: Loop2::polygon(&[Vec2::new(lo.x, lo.y), Vec2::new(hi.x, lo.y), Vec2::new(hi.x, hi.y), Vec2::new(lo.x, hi.y)]),
         holes: vec![],
     };
-    let mut v = extrude(&Plane::XY, &[r], lo.z, hi.z)?;
+    let mut v = extrusion_plans(&Plane::XY, &[r], lo.z, hi.z, None, |x| {
+        crate::smlib_sweeps::extrude_box(&Plane::XY, &x.pieces, x.region, x.from, x.distance)
+    })?;
     let body = v.pop().ok_or_else(|| KernelError::Failed("box".into()))?;
     let sources = body.face_sources().ok_or_else(|| KernelError::Failed("box construction source".into()))?;
     let mut roles = std::collections::HashSet::new();

@@ -79,10 +79,11 @@ pub(crate) struct Draft {
 }
 
 pub(crate) use imp::{
-    body_from_record, curve, curve_tolerance, cylinder, edge_curve, extrude, extrude_drafted_with_holes, extrusion_sources, face_section, loft,
-    loft_centerline, loft_curves, loft_joined, loft_joined_end_frames, loft_many_rails, loft_sections_to_point, loft_sections_to_point_with_rails,
-    loft_to_point, loft_to_point_tangent, loft_to_point_with_rails, nearest_on_chain, path_curve, project_onto_face, rail_curves, railed_skin,
-    revolve, screw, screw_holds_axis, screw_radial, sheet_curves, skin_sections, sphere, sweep, sweep_controlled, torus,
+    body_from_record, curve, curve_tolerance, cylinder, edge_curve, extrude, extrude_box, extrude_drafted_with_holes, extrusion_sources,
+    face_section, loft, loft_centerline, loft_curves, loft_joined, loft_joined_end_frames, loft_many_rails, loft_sections_to_point,
+    loft_sections_to_point_with_rails, loft_to_point, loft_to_point_tangent, loft_to_point_with_rails, nearest_on_chain, path_curve,
+    project_onto_face, rail_curves, railed_skin, revolve, screw, screw_holds_axis, screw_radial, sheet_curves, skin_sections, sphere, sweep,
+    sweep_controlled, torus,
 };
 #[cfg(feature = "backend-occt")]
 pub(crate) use imp::{
@@ -574,10 +575,14 @@ mod imp {
     struct Seed {
         at: Vec3,
         piece: usize,
+        /// The point lies on its own edges but for rounding, and a neighbour closer than the usual
+        /// nearness is not its own (a box's sides). Extrusions keep the usual nearness: designs
+        /// have saved the names it gives the walls beside a very short side.
+        exact: bool,
     }
 
     fn seeds(plane: &Plane, pieces: &[Piece], to: impl Fn(Vec3) -> Vec3) -> Vec<Seed> {
-        pieces.iter().enumerate().map(|(piece, x)| Seed { at: to(plane.to_world(x.seg.point_at(0.5))), piece }).collect()
+        pieces.iter().enumerate().map(|(piece, x)| Seed { at: to(plane.to_world(x.seg.point_at(0.5))), piece, exact: false }).collect()
     }
 
     /// What a face of a swept body is.
@@ -681,13 +686,8 @@ mod imp {
                 })
                 .collect();
             let nearest = ds.iter().map(|(_, d, _)| *d).fold(f64::INFINITY, f64::min);
-            // A point on its edge but for rounding is on another line edge only where it is as near
-            // that one (SMLib split the line there): one farther off belongs to a neighbour, however
-            // close (a box 0.1 µm thin). The edges' own tolerances are wider than such a wall.
-            let rounding = ((size + s.at.len()) * 1e-12).min(tol);
-            let line = |i: usize| r.edges.get(i).is_some_and(|e| matches!(e.parameters(), RecordCurve::Line { .. }));
-            let tie = |i: usize| if nearest <= rounding && line(i) { rounding } else { tol };
-            matched.extend(ds.iter().filter(|(i, d, reach)| *d <= *reach && *d <= nearest + tie(*i)).map(|(i, ..)| (*i, s.piece)));
+            let tie = if s.exact { ((size + s.at.len()) * 1e-12).min(tol) } else { tol };
+            matched.extend(ds.iter().filter(|(_, d, reach)| *d <= *reach && *d <= nearest + tie).map(|(i, ..)| (*i, s.piece)));
         }
         let faces_on = |e: usize| r.edges.get(e).into_iter().flat_map(|e| e.uses.iter().map(|u| u.face as usize));
         let touched: BTreeSet<usize> = matched.iter().flat_map(|(e, _)| faces_on(*e)).collect();
@@ -830,6 +830,26 @@ mod imp {
         sign: f64,
         draft: Option<Draft>,
     ) -> Result<Body> {
+        extrude_seeded(plane, pieces, region, from, distance, sign, draft, false)
+    }
+
+    /// [`extrude`] of a box's rectangle, straight along the plane's normal, with each wall named by
+    /// its own side alone however thin the box is ([`Seed::exact`]).
+    pub(crate) fn extrude_box(plane: &Plane, pieces: &[Piece], region: &Region2, from: f64, distance: f64) -> Result<Body> {
+        extrude_seeded(plane, pieces, Some(region), from, distance, 1.0, None, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn extrude_seeded(
+        plane: &Plane,
+        pieces: &[Piece],
+        region: Option<&Region2>,
+        from: f64,
+        distance: f64,
+        sign: f64,
+        draft: Option<Draft>,
+        exact: bool,
+    ) -> Result<Body> {
         let base = plane.offset(from);
         let n = profile_normal(plane)?;
         let dir = n * sign.signum();
@@ -837,7 +857,7 @@ mod imp {
         let pieces = &broken_at_seams(&base, pieces)?;
         let c = curves(&base, pieces)?;
         let top = plane.offset(from + sign.signum() * distance);
-        let edges = seeds(&base, pieces, |q| q);
+        let edges: Vec<Seed> = seeds(&base, pieces, |q| q).into_iter().map(|x| Seed { exact, ..x }).collect();
         let foot = draft.map_or(0.0, |d| d.foot);
         if let Some(d) = draft.filter(|d| d.foot > 0.0) {
             // A straight foot, then the walls sloping from its top to the far end the taper gives
@@ -1883,7 +1903,7 @@ mod imp {
                     let q = from.to_world(x.seg.point_at(0.5));
                     let ahead = (q - origin).dot(t0);
                     let at = carried_along(&route, pre + 0.5 * run_length - ahead).map_or_else(|| apply(&middle, q), |m| apply(&m, q));
-                    Seed { at, piece }
+                    Seed { at, piece, exact: false }
                 }));
                 let lead = usize::from(pre > 0.0);
                 inside.extend(segment_seeds(&from, pieces, &route, lead..lead + segs.len(), false));
@@ -1939,7 +1959,7 @@ mod imp {
                 } else {
                     carried_along(route, middle - solidcore_ops::affine::distance_along(origin.into(), t0.into(), q.into()))
                 };
-                out.extend(motion.map(|m| Seed { at: apply(&m, q), piece }));
+                out.extend(motion.map(|m| Seed { at: apply(&m, q), piece, exact: false }));
             }
         }
         out
@@ -2544,7 +2564,7 @@ mod imp {
                 let ahead = (affine_apply(&first_map, q) - a0).dot(t0);
                 let share = if translate || !(length > 0.0) { 0.5 } else { (0.5 - ahead / length).clamp(0.0, 1.0) };
                 let station = ((share * last_station as f64).round() as usize).min(last_station);
-                Seed { at: affine_apply(maps.get(station).unwrap_or(&end_map), q), piece }
+                Seed { at: affine_apply(maps.get(station).unwrap_or(&end_map), q), piece, exact: false }
             }));
             let mut piece = Brep::sweep_stations(&c, &maps, Ends::Capped).map_err(|e| failed("sweep", e))?;
             let next = match runs.get(ri + 1).and_then(|r| path.get(r.start)) {
