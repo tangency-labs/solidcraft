@@ -181,10 +181,12 @@ fn result(d: Done, empty: Result<Option<Body>>) -> Result<Option<Body>> {
 /// `a` op `b` (`SmApiBoolean`) under [`Contract::Closed`]: `None` when the result is empty,
 /// [`Error::NotSolid`] when solid operands give a body that is not closed (solids touching
 /// along an edge or at a vertex are closed). An empty difference or intersection of solids is
-/// [`Error::EmptyRefuted`] where a vertex of an operand shows the result holds material.
+/// [`Error::EmptyRefuted`] where a vertex of an operand shows the result holds material, and an
+/// intersection with a vertex clear of an operand is [`Error::IntersectionOutsideOperand`].
 ///
 /// # Errors
-/// [`Error::NotSolid`]; [`Error::EmptyRefuted`]; the kernel's error.
+/// [`Error::NotSolid`]; [`Error::EmptyRefuted`]; [`Error::IntersectionOutsideOperand`]; the
+/// kernel's error.
 pub fn boolean(a: Body, b: Body, op: BooleanOp) -> Result<Option<Body>> {
     boolean_with(a, b, op, Contract::Closed)
 }
@@ -557,7 +559,10 @@ fn finish_or_refute_empty(
     };
     after_boolean(k, &mut r)?;
     match finish_under_or_keep(k, r, expect.touching(), contract)? {
-        Ok((b, outward)) => Ok(Done::Body(Box::new(b), outward)),
+        Ok((b, outward)) => Ok(match witnesses.excess(k, &b)? {
+            Some(at) => Done::Refused(Error::IntersectionOutsideOperand { at }),
+            None => Done::Body(Box::new(b), outward),
+        }),
         Err((Error::Empty, _)) => {
             let done = witnesses.refute(k);
             if let (Done::Refused(Error::EmptyRefuted { .. }), Some(crossing)) =
@@ -643,7 +648,8 @@ struct WitnessCheck {
     material: bool,
 }
 
-/// The witness checks held across a boolean so an empty answer can be verified.
+/// The witness checks held across a boolean so an empty answer, and an intersection's body
+/// ([`Witnesses::excess`]), can be verified.
 struct Witnesses(Vec<WitnessCheck>);
 
 impl Witnesses {
@@ -682,7 +688,55 @@ impl Witnesses {
         }
         Done::Empty
     }
+
+    /// Not upstream (#38144): a vertex of an intersection's `result` that lies clear of one of
+    /// the operands. An intersection lies in both, so each point of it is in each operand's
+    /// material or on its boundary. A vertex located in an operand's void at [`CLEAR_OF`] times
+    /// the largest of its own tolerance and the two bodies' is a point the result holds and
+    /// that operand does not: the result keeps material outside it, and an intersection of the
+    /// operands was missed (a cube met by a box turned 6e-5 rad came back whole). `None` for a
+    /// difference, whose witnesses stand for the void, and for operands that are not all solids.
+    ///
+    /// The vertex is located in the operand as it was given, never in the result, so nothing
+    /// the boolean built decides it but the point itself. A vertex the operands' faces fix
+    /// lies within the tolerances of both, and is no such point.
+    ///
+    /// # Errors
+    /// Those of the vertex walk.
+    fn excess(&self, k: &Kernel, result: &Brep) -> KernelResult<Option<[f64; 3]>> {
+        if !self.0.iter().any(|check| check.material) {
+            return Ok(None);
+        }
+        let held = vertices(k, result)?;
+        for check in self.0.iter().filter(|check| check.material) {
+            let zone = brep_zone_tol_3d(k, &check.against, SmallTopoType::NormalSize);
+            let points: Vec<([f64; 3], f64)> = held
+                .iter()
+                .map(|&(at, tol)| (at, CLEAR_OF * tol.max(zone)))
+                .collect();
+            let located = locate_points_with_tolerances(k, &check.against, &points);
+            let clear = points.iter().zip(located).find(|(_, l)| {
+                matches!(
+                    l,
+                    Ok(Located::InRegion {
+                        material: Some(false),
+                        ..
+                    })
+                )
+            });
+            if let Some((&(at, _), _)) = clear {
+                return Ok(Some(at));
+            }
+        }
+        Ok(None)
+    }
 }
+
+/// How many zone tolerances from an operand a vertex of an intersection lies before it proves
+/// the result wrong ([`Witnesses::excess`]). Two bodies meet within the sum of their two zone
+/// tolerances, so a vertex the kernel placed rightly is within two of both; twice that leaves
+/// the tolerance bands of a right result out of it.
+const CLEAR_OF: f64 = 4.0;
 
 /// Not upstream (#35905): the vertices of a union's solid operands, which its result must hold.
 /// A vertex lies on its operand's boundary, so it lies in the union's material or on its
@@ -1788,6 +1842,41 @@ mod tests {
         assert!((a.volume(1e-10).unwrap() - 1.0).abs() < 1e-9);
         assert!((overlap.volume(1e-10).unwrap() - 1.0).abs() < 1e-9);
         assert!((flush.volume(1e-10).unwrap() - 1.0).abs() < 1e-9);
+    }
+
+    /// #38144: an intersection lies in both operands, so a body with a vertex clear of one is
+    /// none. The operands are the cubes [0, 2]^3 and [1, 3]^3, which share [1, 2]^3. Either
+    /// operand whole has a corner sqrt(3) from the other. The shared cube has no such corner,
+    /// nor has one a zone tolerance (1e-5) larger on every side, which is the shared cube at
+    /// that tolerance. One 1e-3 larger is outside both. A difference's witnesses say nothing.
+    #[test]
+    fn an_intersection_with_a_vertex_clear_of_an_operand_is_refuted() {
+        all_fixes();
+        let a = make_box([0.0; 3], [2.0; 3]).unwrap();
+        let b = make_box([1.0; 3], [2.0; 3]).unwrap();
+        let excess = |result: &Body, op: BooleanOp| {
+            session::run("excess", |k| {
+                let (a, b, r) = (a.lock(), b.lock(), result.lock());
+                Witnesses::of(k, &a, &b, op, Expect::SOLID)?
+                    .excess(k, &r)
+                    .map(Some)
+            })
+            .unwrap()
+            .unwrap()
+        };
+        let grown = |by: f64| make_box([1.0 - by; 3], [1.0 + 2.0 * by; 3]).unwrap();
+        for (whole, other) in [([0.0; 3], &b), ([1.0; 3], &a)] {
+            let body = make_box(whole, [2.0; 3]).unwrap();
+            let at = excess(&body, BooleanOp::Intersect).unwrap();
+            assert_eq!(
+                other.classify_point(at).unwrap(),
+                crate::PointClass::Outside
+            );
+            assert_eq!(excess(&body, BooleanOp::Subtract), None);
+        }
+        assert_eq!(excess(&grown(0.0), BooleanOp::Intersect), None);
+        assert_eq!(excess(&grown(1e-5), BooleanOp::Intersect), None);
+        assert!(excess(&grown(1e-3), BooleanOp::Intersect).is_some());
     }
 
     /// solidcraft#28340: an empty-result witness vertex carries its own 3D zone tolerance.

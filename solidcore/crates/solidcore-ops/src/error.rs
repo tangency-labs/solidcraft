@@ -84,6 +84,13 @@ pub enum Error {
         /// The operand's vertex the result must hold.
         at: [f64; 3],
     },
+    /// An intersection of solids whose result has the vertex `at` clear of one of them, though
+    /// an intersection lies in both: the result holds material that operand does not, and an
+    /// intersection of the operands was missed (#38144).
+    IntersectionOutsideOperand {
+        /// The result's vertex that lies outside an operand.
+        at: [f64; 3],
+    },
     /// The kernel reported success, but a solid input gave a result that is not a closed solid.
     NotSolid,
     /// A body that is not a closed solid facing out, and the test it fails (the kernel's
@@ -814,6 +821,7 @@ impl Error {
             Error::Empty => "Empty",
             Error::EmptyRefuted { .. } => "EmptyRefuted",
             Error::UnionLostMaterial { .. } => "UnionLostMaterial",
+            Error::IntersectionOutsideOperand { .. } => "IntersectionOutsideOperand",
             Error::NotSolid => "NotSolid",
             Error::NotSolidBecause(..) => "NotSolidBecause",
             // the same refusal as `NoRoom`, sized: its code stays the one a shell gave before
@@ -942,6 +950,7 @@ impl Error {
             // fault whatever its kind
             Error::EmptyRefuted { .. }
             | Error::UnionLostMaterial { .. }
+            | Error::IntersectionOutsideOperand { .. }
             | Error::ResultBoundsNoMaterial
             | Error::Internal(..)
             | Error::Invariant { defect: true, .. } => Some(Remedy::Report),
@@ -1947,6 +1956,10 @@ impl std::fmt::Display for Error {
             Error::UnionLostMaterial { at: [x, y, z] } => write!(
                 f,
                 "the union lost material: the operand's vertex ({x}, {y}, {z}) lies outside the result, though a union holds all of both operands: an intersection was missed"
+            ),
+            Error::IntersectionOutsideOperand { at: [x, y, z] } => write!(
+                f,
+                "the intersection is too large: its vertex ({x}, {y}, {z}) lies outside one of the operands, though an intersection lies in both: an intersection was missed"
             ),
             Error::NotSolid => write!(f, "the result is not a closed solid"),
             Error::NotSolidBecause(test) => {
@@ -3432,6 +3445,8 @@ mod remedy_tests {
             (Error::EmptyRefuted { at: p }, REPORT),
             // an intersection was missed: the kernel's fault
             (Error::UnionLostMaterial { at: p }, REPORT),
+            // an intersection was missed: the kernel's fault
+            (Error::IntersectionOutsideOperand { at: p }, REPORT),
             (Error::NotSolid, None),
             (Error::NotSolidBecause(SolidTest::NotManifold), None),
             // a blend's "larger than its faces allow" and a bead's "no leg builds" alike
