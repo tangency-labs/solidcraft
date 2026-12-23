@@ -6807,6 +6807,27 @@ mod tests {
     }
 
     #[cfg(feature = "solidcore")]
+    /// The half disc of radius 10 on a 3D sketch's arc and line is a patch with two edges (#36941).
+    /// Its straight side 3 out adds a 20 x 3 strip, the arc carried straight on at both ends:
+    /// 50 pi + 60 = 217.080. Its arc 3 out, the straight side lengthened: the half disc of radius
+    /// 13, 84.5 pi = 265.465.
+    #[test]
+    fn surface_extend_moves_either_edge_of_a_half_disc() {
+        use std::f64::consts::PI;
+        for (at, want) in [([0, 0, 0], 50.0 * PI + 60.0), ([0, 10, 0], 84.5 * PI)] {
+            let mut s = Session::default();
+            run(&mut s, "sketch.create3d", json!({"name": "S"}));
+            run(&mut s, "sketch.arc3d", json!({"start": [-10, 0, 0], "through": [0, 10, 0], "end": [10, 0, 0]}));
+            run(&mut s, "sketch.line3d", json!({"points": [[10, 0, 0], [-10, 0, 0]]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.patch", json!({"sketch": "S", "profiles_3d": [0], "body_name": "P"}));
+            run(&mut s, "surface.extend", json!({"body": "P", "edges": [at], "distance": 3}));
+            let got = area(&s, "P");
+            assert!((got - want).abs() < 1e-6 * want, "{at:?}: {got}, not {want}");
+        }
+    }
+
+    #[cfg(feature = "solidcore")]
     /// #30988, the issue's script: a 20 × 20 floor and a wall 10 tall standing on its back edge
     /// over x 0…10, stitched into one body; the wall's free side x = 10 pushed 5 grows the wall
     /// along the floor's edge: 400 + 150 = 550, one body of two faces and eight edges, the wall's
