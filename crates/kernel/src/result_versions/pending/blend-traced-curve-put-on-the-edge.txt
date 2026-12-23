@@ -1,1 +1,0 @@
-blend: a traced curve that runs past a surface's edge by less than its own tolerance is put on that edge (#37900)
