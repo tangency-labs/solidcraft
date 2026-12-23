@@ -139,8 +139,8 @@ pub(super) fn crossings_left_out(
         let before = i
             .checked_sub(1)
             .and_then(|i| at.get(i).copied())
-            .unwrap_or(interval.min());
-        let after = at.get(i + 1).copied().unwrap_or(interval.max());
+            .unwrap_or_else(|| interval.min());
+        let after = at.get(i + 1).copied().unwrap_or_else(|| interval.max());
         let crossing = Crossing {
             t,
             alone: (t - before).min(after - t),
