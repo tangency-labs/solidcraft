@@ -12935,6 +12935,7 @@ fn a_notch_beside_a_half_torus_seam_keeps_its_boundary_on_the_seam() {
             0.608_288_556_901_989_6,
         ),
     ] {
+        let (base, h): ([f64; 3], f64) = (base, h);
         let c = base[0].hypot(base[1]);
         let (z0, z1) = (base[2], base[2] + h);
         let (lo, hi) = ((c - r).max(major - tube), (c + r).min(major + tube));
