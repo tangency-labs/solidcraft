@@ -40,6 +40,33 @@ fn remove_first_hole_point(plate: &mut Session) {
     run(plate, "sketch.finish", json!({}));
 }
 
+/// A component linked already is not replaced with another link: the refusal names Relink
+/// Source, which changes the file a link reads. Extract to File, which takes no link, does not.
+#[test]
+fn replace_with_link_on_a_linked_component_names_relink() {
+    let dir = folder("linked-target");
+    let file = dir.join("board.sc");
+    part(&file, 2);
+    let mut s = Session::default();
+    let first = run(&mut s, "component.insert_design", json!({"path": file}))["component"].as_u64().unwrap();
+    let second = run(&mut s, "component.insert_design", json!({"path": file}))["component"].as_u64().unwrap();
+    assert_ne!(first, second);
+    let before = s.doc.clone();
+    let err = s.execute("component.replace_with_link", &json!({"component": first, "with": second})).unwrap_err().to_string();
+    assert!(err.contains("is linked to a design file already: to point it at another file, use Relink Source (component.relink)"), "{err}");
+    assert_eq!(s.doc, before, "nothing changed");
+    let err = s.execute("component.extract", &json!({"component": first, "path": dir.join("again.sc")})).unwrap_err().to_string();
+    assert!(err.ends_with("is linked to a design file already"), "{err}");
+    // Relink Source refuses the link of an imported file, so its refusal does not name it.
+    let step = dir.join("block.step");
+    step_block(&step, 10);
+    run(&mut s, "file.insert_step", json!({"path": step}));
+    let imported = *s.doc.links.iter().find(|(_, link)| !link.is_design()).expect("the STEP file is linked").0;
+    let err = s.execute("component.replace_with_link", &json!({"component": imported, "with": second})).unwrap_err().to_string();
+    assert!(err.ends_with("is linked to a design file already"), "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn deleting_a_hole_point_keeps_surviving_linked_joints() {
     let dir = folder("hole-point-deletion");
@@ -360,6 +387,49 @@ fn linked_designs_bring_their_canvases_and_decals() {
     }
 }
 
+/// A square image stretched to twice its width (`canvas.edit` `height`) and then anchored to a
+/// frame sketch drawn round it comes in through Insert Design from the frame's bottom-left
+/// corner at its picture's own shape, square, as an anchored image does (told as stretched):
+/// the stretch set before the anchor gives it no other height in the assembly.
+#[test]
+fn a_stretched_image_anchored_to_a_frame_comes_in_at_its_own_shape() {
+    let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+    png.extend(10u32.to_be_bytes());
+    png.extend(10u32.to_be_bytes());
+    png.extend([8, 6, 0, 0, 0, 0, 0, 0, 0]);
+    let dir = folder("stretched-anchored-insert");
+    let file = dir.join("tag.sc");
+    let mut source = Session::default();
+    run(&mut source, "solid.box", json!({"length": 40, "width": 40, "height": 10, "corner": [0,0,0]}));
+    let tag = run(
+        &mut source,
+        "canvas.insert",
+        json!({"path": crate::tests::image_file(&png), "plane": "XY", "center": [20,20], "width": 8, "name": "Tag"}),
+    )["canvas"]
+        .as_u64()
+        .unwrap();
+    run(&mut source, "canvas.edit", json!({"canvas": tag, "height": 16}));
+    run(&mut source, "canvas.frame_sketch", json!({"canvas": tag}));
+    let corners = |s: &Session, name: &str| {
+        let (vals, _) = s.doc.param_values();
+        let c = s.doc.canvases.iter().find(|c| c.name == name).unwrap_or_else(|| panic!("no image `{name}`"));
+        s.doc.canvas_corners(&vals, c, &s.model.state()).unwrap()
+    };
+    let len = |v: cad_values::Vec3| (v.x * v.x + v.y * v.y + v.z * v.z).sqrt();
+    let frame = corners(&source, "Tag");
+    run(&mut source, "file.save", json!({"path": file}));
+    let mut s = Session::default();
+    let inserted = run(&mut s, "component.insert_design", json!({"path": file, "translate": [100,0,0]}));
+    let [bl, br, _, tl] = corners(&s, "Tag");
+    let (wide, high) = (len(br - bl), len(tl - bl));
+    assert!((wide - high).abs() < 1e-6, "square, as its picture: {wide} by {high}");
+    assert!((bl.x - frame[0].x - 100.0).abs() < 1e-6 && (bl.y - frame[0].y).abs() < 1e-6, "{bl:?} from {:?}", frame[0]);
+    if len(frame[3] - frame[0]) > len(frame[1] - frame[0]) + 1e-6 {
+        assert!(inserted["warnings"].to_string().contains("stretched"), "{inserted}");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// #29582: Update Links follows the linked design's canvases and decals, as Insert Design brings
 /// them: one the design no longer has leaves the assembly with it, one the design gained arrives,
 /// and a canvas added to the linked component by hand stays, since the link never brought it. A
@@ -414,6 +484,216 @@ fn update_links_follows_the_canvases_a_linked_design_brings() {
     let mut text = saved.clone();
     text["canvases"][0][0] = json!("00000000000000000000000034");
     assert!(serde_json::from_value::<solidcraft_doc::DesignLink>(text).is_err(), "a text canvas id in a link is refused");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A decal of a linked design stays part of its body's look: it is attached to the linked body's
+/// face, so it goes when the link's feature is suppressed (as a configuration does), follows the
+/// face through Update Links, and stays on it when the part moves into another component. An
+/// image a link brought on a fixed plane before is attached by Update Links, and a decal added
+/// here on the linked body follows its face too. A canvas on a plane stays on it.
+#[test]
+fn a_linked_designs_decals_stay_on_their_faces() {
+    let png = || {
+        let mut b = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        b.extend(20u32.to_be_bytes());
+        b.extend(10u32.to_be_bytes());
+        b.extend([8, 6, 0, 0, 0, 0, 0, 0, 0]);
+        crate::tests::image_file(&b)
+    };
+    let dir = folder("images-on-faces");
+    let file = dir.join("board.sc");
+    let save_board = |thickness: f64| {
+        let mut board = Session::default();
+        run(&mut board, "solid.box", json!({"length": 40, "width": 20, "height": thickness, "name": "Board"}));
+        run(&mut board, "canvas.decal", json!({"path": png(), "face": [20, 10, thickness], "width": 10, "name": "Top"}));
+        run(&mut board, "canvas.decal", json!({"path": png(), "face": [20, 10, 0], "width": 10, "flip": true, "name": "Bottom"}));
+        run(&mut board, "canvas.decal", json!({"path": png(), "face": [20, 10, thickness], "width": 10, "offset": 0.5, "name": "Lifted"}));
+        run(&mut board, "canvas.insert", json!({"path": png(), "plane": "XY", "width": 10, "name": "Reference"}));
+        run(&mut board, "file.save", json!({"path": file}));
+        board
+    };
+    // Each image's corners in the world, or nothing when it has no place to be drawn at.
+    let corners = |s: &Session, name: &str| {
+        let (vals, _) = s.doc.param_values();
+        let c = s.doc.canvases.iter().find(|c| c.name == name).unwrap_or_else(|| panic!("no image `{name}`"));
+        s.doc.canvas_corners(&vals, c, &s.model.state()).ok()
+    };
+    let same = |s: &Session, board: &Session, moved: [f64; 3], when: &str| {
+        for name in ["Top", "Bottom", "Lifted", "Reference"] {
+            let (got, want) = (corners(s, name).unwrap_or_else(|| panic!("{when}: `{name}` is lost")), corners(board, name).unwrap());
+            for (g, w) in got.iter().zip(want) {
+                let off = [g.x - w.x - moved[0], g.y - w.y - moved[1], g.z - w.z - moved[2]];
+                assert!(off.iter().all(|d| d.abs() < 1e-6), "{when}: {name}: {got:?} vs {want:?}");
+            }
+        }
+    };
+    let on_face = |s: &Session, name: &str| s.doc.canvases.iter().find(|c| c.name == name).unwrap().on_face();
+
+    let board = save_board(5.0);
+    let mut s = Session::default();
+    let inserted = run(&mut s, "component.insert_design", json!({"path": file, "translate": [100, 0, 0]}));
+    let (component, feature) = (inserted["component"].as_u64().unwrap(), inserted["feature"].as_u64().unwrap());
+    same(&s, &board, [100.0, 0.0, 0.0], "inserted");
+    assert!(on_face(&s, "Top") && on_face(&s, "Bottom") && !on_face(&s, "Lifted") && !on_face(&s, "Reference"));
+    run(&mut s, "canvas.decal", json!({"path": png(), "face": [120, 10, 5], "width": 4, "name": "By hand"}));
+
+    // Suppressed, the board has no faces: what was on them has no place, the reference keeps its.
+    run(&mut s, "timeline.suppress", json!({"feature": feature, "suppressed": true}));
+    assert!(["Top", "Bottom", "Lifted", "By hand"].iter().all(|name| corners(&s, name).is_none()));
+    assert!(corners(&s, "Reference").is_some());
+    run(&mut s, "timeline.suppress", json!({"feature": feature, "suppressed": false}));
+    same(&s, &board, [100.0, 0.0, 0.0], "unsuppressed");
+
+    // A thicker board: its images follow its faces, and so does the decal added here.
+    let board = save_board(8.0);
+    run(&mut s, "component.update_links", json!({}));
+    same(&s, &board, [100.0, 0.0, 0.0], "updated");
+    assert!(corners(&s, "By hand").unwrap().iter().all(|p| (p.z - 8.0).abs() < 1e-6), "the decal added here follows its face");
+
+    // Updated while a configuration leaves the board out, they are on its faces when it is back.
+    run(&mut s, "timeline.suppress", json!({"feature": feature, "suppressed": true}));
+    let board = save_board(7.0);
+    run(&mut s, "component.update_links", json!({}));
+    assert!(["Top", "Bottom", "Lifted", "By hand"].iter().all(|name| corners(&s, name).is_none()));
+    run(&mut s, "timeline.suppress", json!({"feature": feature, "suppressed": false}));
+    same(&s, &board, [100.0, 0.0, 0.0], "updated while suppressed");
+    assert!(corners(&s, "By hand").unwrap().iter().all(|p| (p.z - 7.0).abs() < 1e-6), "the decal added here, updated while suppressed");
+
+    // Saved and opened again, then moved into another component.
+    let assembly = dir.join("assembly.sc");
+    run(&mut s, "file.save", json!({"path": assembly}));
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": assembly}));
+    same(&s, &board, [100.0, 0.0, 0.0], "opened again");
+    let outer = run(&mut s, "component.create", json!({"name": "Outer", "activate": false}))["component"].as_u64().unwrap();
+    let occurrence = s.doc.occurrences.iter().find(|o| o.component == component).unwrap().id;
+    run(&mut s, "occurrence.reparent", json!({"occurrence": occurrence, "parent": outer}));
+    same(&s, &board, [100.0, 0.0, 0.0], "in another component");
+
+    // Relinked to a thinner copy, they follow its faces.
+    let board = save_board(3.0);
+    run(&mut s, "component.relink", json!({"component": component, "path": file}));
+    same(&s, &board, [100.0, 0.0, 0.0], "relinked");
+
+    // The images as a link brought them before: each on a fixed plane.
+    let mut old = Session::default();
+    run(&mut old, "component.insert_design", json!({"path": file}));
+    let fixed: Vec<_> = {
+        let (vals, _) = old.doc.param_values();
+        old.doc.canvases.iter().map(|c| old.doc.canvas_plane_local(&vals, c, &old.model.state()).unwrap()).collect()
+    };
+    for (c, plane) in old.doc_mut().canvases.iter_mut().zip(fixed) {
+        c.plane = solidcraft_doc::PlaneRef::Custom { plane };
+    }
+    // The link is updated while its feature is suppressed, where the images are seen to stay.
+    let board = save_board(6.0);
+    let feature = old.doc.links.values().next().unwrap().feature;
+    run(&mut old, "timeline.suppress", json!({"feature": feature, "suppressed": true}));
+    run(&mut old, "component.update_links", json!({}));
+    assert!(corners(&old, "Top").is_none() && corners(&old, "Reference").is_some());
+    run(&mut old, "timeline.suppress", json!({"feature": feature, "suppressed": false}));
+    same(&old, &board, [0.0; 3], "attached by Update Links");
+    assert!(on_face(&old, "Top") && on_face(&old, "Bottom") && !on_face(&old, "Reference"));
+
+    // The same with a design file that was read before and has not changed since.
+    let plane = {
+        let (vals, _) = old.doc.param_values();
+        let top = old.doc.canvases.iter().find(|c| c.name == "Top").unwrap();
+        old.doc.canvas_plane_local(&vals, top, &old.model.state()).unwrap()
+    };
+    old.doc_mut().canvases.iter_mut().find(|c| c.name == "Top").unwrap().plane = solidcraft_doc::PlaneRef::Custom { plane };
+    run(&mut old, "component.update_links", json!({}));
+    same(&old, &board, [0.0; 3], "attached without reading the design again");
+    assert!(on_face(&old, "Top"));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A linked design made again by a script gives its images the ids they had before, though they
+/// show other pictures: Update Links takes the picture, its name and its place from the design,
+/// also when the bodies are the same and another design read the file first.
+#[test]
+fn update_links_takes_another_picture_under_the_same_id() {
+    let png = |w: u32, h: u32| {
+        let mut b = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        b.extend(w.to_be_bytes());
+        b.extend(h.to_be_bytes());
+        b.extend([8, 6, 0, 0, 0, 0, 0, 0, 0]);
+        crate::tests::image_file(&b)
+    };
+    let dir = folder("images-same-id");
+    let file = dir.join("board.sc");
+    let save_board = |picture: String, name: &str, width: f64| {
+        let mut board = Session::default();
+        run(&mut board, "solid.box", json!({"length": 40, "width": 20, "height": 5, "name": "Board"}));
+        run(&mut board, "canvas.decal", json!({"path": picture, "face": [20, 10, 5], "width": width, "name": name}));
+        run(&mut board, "file.save", json!({"path": file}));
+        board.doc.canvases[0].clone()
+    };
+    let first = save_board(png(20, 10), "Copper", 10.0);
+    let mut s = Session::default();
+    run(&mut s, "component.insert_design", json!({"path": file}));
+    let here = s.doc.canvases[0].id;
+    run(&mut s, "canvas.edit", json!({"canvas": here, "visible": false}));
+
+    let second = save_board(png(30, 10), "All layers", 30.0);
+    assert_eq!(first.id, second.id, "the design made again gives its image the same id");
+    // Another design reads the file first, so this one could take it as read.
+    run(&mut Session::default(), "component.insert_design", json!({"path": file}));
+    let updated = run(&mut s, "component.update_links", json!({}));
+    assert_eq!(updated["updated"].as_array().map(Vec::len), Some(1), "{updated}");
+    let [image] = s.doc.canvases.as_slice() else { panic!("one image: {:?}", s.doc.canvases.len()) };
+    assert_eq!((image.id, image.name.as_str(), image.width, image.pixels), (here, "All layers", 30.0, [30, 10]));
+    assert!(image.data == second.data && image.on_face() && !image.visible, "the new picture, on its face, still hidden here");
+    let again = run(&mut s, "component.update_links", json!({}));
+    assert_eq!(again["updated"], json!([]), "{again}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A decal whose body is only suppressed in the linked design is still that design's: Update Links
+/// keeps it, not shown, and it is back as it was here, hidden and locked, when the body is.
+#[test]
+fn update_links_keeps_a_decal_whose_body_is_suppressed_in_the_linked_design() {
+    let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+    png.extend(20u32.to_be_bytes());
+    png.extend(10u32.to_be_bytes());
+    png.extend([8, 6, 0, 0, 0, 0, 0, 0, 0]);
+    let dir = folder("images-suppressed-between");
+    let (board, middle) = (dir.join("board.sc"), dir.join("middle.sc"));
+    let mut b = Session::default();
+    run(&mut b, "solid.box", json!({"length": 40, "width": 20, "height": 5, "name": "Board"}));
+    run(&mut b, "canvas.decal", json!({"path": crate::tests::image_file(&png), "face": [20, 10, 5], "width": 10, "name": "Top"}));
+    run(&mut b, "file.save", json!({"path": board}));
+    let mut m = Session::default();
+    run(&mut m, "solid.box", json!({"length": 10, "width": 10, "height": 10, "name": "Post"}));
+    let feature = run(&mut m, "component.insert_design", json!({"path": board, "translate": [100, 0, 0]}))["feature"].as_u64().unwrap();
+    run(&mut m, "file.save", json!({"path": middle}));
+
+    let mut s = Session::default();
+    run(&mut s, "component.insert_design", json!({"path": middle}));
+    let corners = |s: &Session| {
+        let [image] = s.doc.canvases.as_slice() else { panic!("one image: {}", s.doc.canvases.len()) };
+        let (vals, _) = s.doc.param_values();
+        (image.id, image.visible, image.locked, s.doc.canvas_corners(&vals, image, &s.model.state()).ok())
+    };
+    let (here, _, _, placed) = corners(&s);
+    let placed = placed.expect("the decal is on the board");
+    run(&mut s, "canvas.edit", json!({"canvas": here, "visible": false, "locked": true}));
+
+    run(&mut m, "timeline.suppress", json!({"feature": feature, "suppressed": true}));
+    run(&mut m, "file.save", json!({"path": middle}));
+    run(&mut s, "component.update_links", json!({}));
+    assert_eq!(corners(&s), (here, false, true, None), "kept, with no place while its board is out");
+    let again = run(&mut s, "component.update_links", json!({}));
+    assert_eq!(again["updated"], json!([]), "{again}");
+
+    run(&mut m, "timeline.suppress", json!({"feature": feature, "suppressed": false}));
+    run(&mut m, "file.save", json!({"path": middle}));
+    run(&mut s, "component.update_links", json!({}));
+    let (id, visible, locked, back) = corners(&s);
+    assert_eq!((id, visible, locked), (here, false, true), "the same image, as it was here");
+    let back = back.expect("the decal is back on the board");
+    assert!(back.iter().zip(placed).all(|(p, q)| [p.x - q.x, p.y - q.y, p.z - q.z].iter().all(|d| d.abs() < 1e-6)), "{back:?} vs {placed:?}");
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -475,7 +755,13 @@ fn properties_part(path: &Path, material: &str, density: Option<f64>, color: [u8
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Cube"}));
     if let Some(density) = density {
-        s.doc_mut().user_materials.push(solidcraft_doc::UserMaterial { name: material.into(), density, appearance: None, physical_card: None });
+        s.doc_mut().user_materials.push(solidcraft_doc::UserMaterial {
+            name: material.into(),
+            origin: None,
+            density,
+            appearance: None,
+            physical_card: None,
+        });
     }
     run(&mut s, "material.assign", json!({"bodies": ["Cube"], "material": material}));
     s.doc_mut().appearances.bodies.insert("Cube".into(), solidcraft_doc::appearance::Look::custom(color, 0.4));
@@ -549,6 +835,7 @@ fn linked_design_properties_do_not_replace_conflicting_custom_materials() {
     let mut s = Session::default();
     s.doc_mut().user_materials.push(solidcraft_doc::UserMaterial {
         name: "Custom alloy".into(),
+        origin: None,
         density: 9.0,
         appearance: None,
         physical_card: None,
@@ -573,6 +860,7 @@ fn linked_bodies_with_one_conflicting_material_share_its_copy() {
     let mut s = Session::default();
     s.doc_mut().user_materials.push(solidcraft_doc::UserMaterial {
         name: "Custom alloy".into(),
+        origin: None,
         density: 9.0,
         appearance: None,
         physical_card: None,
@@ -604,6 +892,7 @@ fn legacy_duplicate_linked_materials_consolidate_on_insert_and_keep_tracking_upd
     let mut s = Session::default();
     s.doc_mut().user_materials.push(solidcraft_doc::UserMaterial {
         name: "Custom alloy".into(),
+        origin: None,
         density: 9.0,
         appearance: None,
         physical_card: None,
@@ -661,6 +950,7 @@ fn update_links_consolidates_pinned_duplicates_and_remaps_configuration_cells() 
     let mut s = Session::default();
     s.doc_mut().user_materials.push(solidcraft_doc::UserMaterial {
         name: "Custom alloy".into(),
+        origin: None,
         density: 9.0,
         appearance: None,
         physical_card: None,
@@ -700,6 +990,7 @@ fn orphaned_linked_materials_are_pruned_on_update_and_component_delete() {
     let mut s = Session::default();
     s.doc_mut().user_materials.push(solidcraft_doc::UserMaterial {
         name: "Custom alloy".into(),
+        origin: None,
         density: 9.0,
         appearance: None,
         physical_card: None,
@@ -740,18 +1031,21 @@ fn user_created_material_with_linked_suffix_is_never_pruned_or_consolidated() {
     run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "LocalBox"}));
     s.doc_mut().user_materials.push(solidcraft_doc::UserMaterial {
         name: "Workshop alloy".into(),
+        origin: None,
         density: 4.2,
         appearance: None,
         physical_card: None,
     });
     s.doc_mut().user_materials.push(solidcraft_doc::UserMaterial {
         name: "Workshop alloy (linked 1)".into(),
+        origin: None,
         density: 4.2,
         appearance: None,
         physical_card: None,
     });
     s.doc_mut().user_materials.push(solidcraft_doc::UserMaterial {
         name: "Unused authored (linked 1)".into(),
+        origin: None,
         density: 2.5,
         appearance: None,
         physical_card: None,
@@ -788,8 +1082,20 @@ fn truncated_64_char_prefix_does_not_consolidate_unrelated_long_material_names()
     properties_part(&file, &name_pb, Some(4.2), [12, 34, 56]);
 
     let mut s = Session::default();
-    s.doc_mut().user_materials.push(solidcraft_doc::UserMaterial { name: name_pa.clone(), density: 4.2, appearance: None, physical_card: None });
-    s.doc_mut().user_materials.push(solidcraft_doc::UserMaterial { name: name_pb.clone(), density: 9.0, appearance: None, physical_card: None });
+    s.doc_mut().user_materials.push(solidcraft_doc::UserMaterial {
+        name: name_pa.clone(),
+        origin: None,
+        density: 4.2,
+        appearance: None,
+        physical_card: None,
+    });
+    s.doc_mut().user_materials.push(solidcraft_doc::UserMaterial {
+        name: name_pb.clone(),
+        origin: None,
+        density: 9.0,
+        appearance: None,
+        physical_card: None,
+    });
     let c = run(&mut s, "component.insert_design", json!({"path": file}))["component"].as_u64().unwrap();
     let p = run(&mut s, "component.properties", json!({"component": c}));
     let assigned = p["bodies"][0]["material"].as_str().unwrap().to_string();
@@ -817,6 +1123,7 @@ fn deleting_subcomponent_of_surviving_import_clears_its_material_and_prunes_link
     run(&mut part, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [20, 0, 0], "body_name": "Second"}));
     part.doc_mut().user_materials.push(solidcraft_doc::UserMaterial {
         name: "Custom alloy".into(),
+        origin: None,
         density: 4.2,
         appearance: None,
         physical_card: None,
@@ -828,6 +1135,7 @@ fn deleting_subcomponent_of_surviving_import_clears_its_material_and_prunes_link
     let mut s = Session::default();
     s.doc_mut().user_materials.push(solidcraft_doc::UserMaterial {
         name: "Custom alloy".into(),
+        origin: None,
         density: 9.0,
         appearance: None,
         physical_card: None,
@@ -859,6 +1167,7 @@ fn linked_design_properties_keep_distinct_names_for_equal_material_properties() 
     let mut s = Session::default();
     s.doc_mut().user_materials.push(solidcraft_doc::UserMaterial {
         name: "Different alloy".into(),
+        origin: None,
         density: 4.2,
         appearance: None,
         physical_card: None,
@@ -1474,6 +1783,63 @@ fn linked_part_with_large_float_design_metadata_saves_and_reopens_in_assembly() 
         let local_comp = cold.doc.components.iter().find(|comp| comp.id == local).unwrap();
         assert_eq!(local_comp.metadata.get("com.example.local"), Some(&json!({"resistivity": 1.0e12})), "{file}");
     }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// What a PDM keeps in a design goes with it (#35307). Its key under `document.metadata` reaches
+/// the component that links the design, follows the design through Update Links, and stays
+/// through Save As and through Package with and without history. Its `storage@0.1` files stay with
+/// the design that holds them: an assembly's own files are kept by Save As and Package with
+/// history, Package without history leaves them out and says so, and a linked design's files
+/// stay in that design's file rather than reaching the assembly.
+#[test]
+fn pdm_keys_and_plugin_files_go_with_the_design_through_insert_save_as_and_package() {
+    const KEY: &str = "com.example.pdm";
+    const FILE: &str = "example-pdm/item.json";
+    let dir = folder("pdm-keys");
+    let part_path = dir.join("part.sc");
+    let mut part = numbered_part(&part_path, json!({KEY: {"item": "P-1"}}));
+    part.doc_mut().plugin_data.insert(FILE.into(), br#"{"item":"P-1"}"#.as_slice().into());
+    run(&mut part, "file.save", json!({}));
+
+    let mut s = Session::default();
+    let c = run(&mut s, "component.insert_design", json!({"path": part_path}))["component"].as_u64().unwrap();
+    let key_of = |s: &Session| s.doc.components.iter().find(|comp| comp.id == c).and_then(|comp| comp.metadata.get(KEY).cloned());
+    assert_eq!(key_of(&s), Some(json!({"item": "P-1"})));
+    assert!(s.doc.plugin_data.is_empty(), "the part's plugin files stay in the part's file");
+
+    run(&mut part, "document.metadata.set", json!({"values": {KEY: {"item": "P-2"}}}));
+    run(&mut part, "file.save", json!({}));
+    run(&mut s, "component.update_links", json!({}));
+    assert_eq!(key_of(&s), Some(json!({"item": "P-2"})), "Update Links refreshes the key");
+
+    run(&mut s, "document.metadata.set", json!({"values": {KEY: {"item": "A-1"}}}));
+    s.doc_mut().plugin_data.insert(FILE.into(), br#"{"item":"A-1"}"#.as_slice().into());
+    run(&mut s, "file.save", json!({"path": dir.join("assembly.sc")}));
+    let check = |path: &Path, plugin_files: bool| {
+        let mut opened = Session::default();
+        run(&mut opened, "doc.open", json!({"path": path}));
+        let name = path.display();
+        assert_eq!(opened.doc.metadata.get(KEY), Some(&json!({"item": "A-1"})), "{name}");
+        let parts: Vec<_> = opened.doc.components.iter().filter_map(|comp| comp.metadata.get(KEY)).collect();
+        assert_eq!(parts, [&json!({"item": "P-2"})], "{name}: the component keeps the part's key");
+        let stored = opened.doc.plugin_data.get(FILE).map(|bytes| bytes.as_bytes().to_vec());
+        assert_eq!(stored, plugin_files.then(|| br#"{"item":"A-1"}"#.to_vec()), "{name}");
+    };
+
+    let copy = dir.join("assembly copy.sc");
+    run(&mut s, "file.save_as", json!({"path": copy}));
+    check(&copy, true);
+
+    let packaged = dir.join("packaged.sc");
+    run(&mut s, "file.package", json!({"path": packaged}));
+    check(&packaged, true);
+
+    let flat = dir.join("flat.sc");
+    let reply = run(&mut s, "file.package", json!({"path": flat, "keep_history": false}));
+    let said = reply["left_out"].to_string();
+    assert!(said.contains("plugin data (example-pdm)"), "{reply}");
+    check(&flat, false);
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -3608,8 +3974,20 @@ fn step_board(path: &Path, second: f64) {
     let at = |x: f64| [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [x, 0.0, 0.0, 1.0]];
     let pin = box_solid(cad_values::Vec3::ZERO, cad_values::Vec3::new(2.0, 2.0, 10.0)).unwrap();
     let products = vec![
-        ExportProduct { name: "Board".into(), bodies: Vec::new(), children: vec![(1, at(0.0), "U1".into()), (1, at(second), "U2".into())] },
-        ExportProduct { name: "Pin".into(), bodies: vec![ExportBody { name: "Pin".into(), body: &pin, color: None }], children: Vec::new() },
+        ExportProduct {
+            part_number: String::new(),
+            revision: String::new(),
+            name: "Board".into(),
+            bodies: Vec::new(),
+            children: vec![(1, at(0.0), "U1".into()), (1, at(second), "U2".into())],
+        },
+        ExportProduct {
+            part_number: String::new(),
+            revision: String::new(),
+            name: "Pin".into(),
+            bodies: vec![ExportBody { name: "Pin".into(), body: &pin, color: None }],
+            children: Vec::new(),
+        },
     ];
     std::fs::write(path, step_export_products(&products, 0, &StepHeader::default()).unwrap()).unwrap();
 }
@@ -5261,4 +5639,1020 @@ fn update_links_keeps_references_off_the_body_that_took_a_deleted_bodys_number()
         }
         let _ = std::fs::remove_dir_all(dir);
     }
+}
+
+/// A later Remove takes the link's bodies out of the model (as a frozen saved copy does): Relink
+/// and Update Links read the new source but show none of it, and each says so.
+#[test]
+fn relink_and_update_links_warn_when_a_later_feature_removes_the_linked_bodies() {
+    let dir = folder("masked-link");
+    let source = dir.join("source.sc");
+    let other = dir.join("other.sc");
+    let write = |path: &Path, height: u32| {
+        let mut p = Session::default();
+        run(&mut p, "solid.box", json!({"length": 10, "width": 10, "height": height, "body_name": "Bracket"}));
+        run(&mut p, "file.save", json!({"path": path}));
+    };
+    write(&source, 10);
+    write(&other, 20);
+
+    let mut s = Session::default();
+    let component = run(&mut s, "component.insert_design", json!({"path": source, "name": "Housing"}))["component"].as_u64().unwrap();
+    // Linked and not removed: nothing to say.
+    let plain = run(&mut s, "component.relink", json!({"component": component, "path": other}));
+    assert_eq!(plain["warnings"], json!([]), "{plain}");
+
+    run(&mut s, "component.activate", json!({"component": component}));
+    let remove = run(&mut s, "solid.remove", json!({"bodies": ["Bracket"]}))["feature"].as_u64().unwrap();
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let told = |reply: &Value| -> String {
+        reply["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).filter(|w| w.contains("not shown")).collect::<Vec<_>>().join(" ")
+    };
+
+    // A Remove that is suppressed, or past the timeline marker, hides nothing.
+    let link_feature = s.doc.links.get(&component).unwrap().feature;
+    run(&mut s, "timeline.suppress", json!({"feature": remove.to_string(), "suppressed": true}));
+    assert_eq!(told(&run(&mut s, "component.relink", json!({"component": component, "path": source}))), "");
+    run(&mut s, "timeline.suppress", json!({"feature": remove.to_string(), "suppressed": false}));
+    let at = s.doc.features.iter().position(|f| f.id == remove).unwrap();
+    assert!(super::masked_link_warning(&s, component, link_feature).is_some());
+    run(&mut s, "timeline.rollback", json!({"position": at}));
+    assert!(super::masked_link_warning(&s, component, link_feature).is_none(), "past the marker");
+    run(&mut s, "timeline.rollback", json!({"position": "end"}));
+
+    let relinked = run(&mut s, "component.relink", json!({"component": component, "path": source}));
+    let said = told(&relinked);
+    assert!(said.contains("Housing") && said.contains("Bracket") && said.contains("timeline.delete"), "{relinked}");
+    assert!(said.contains("all the linked bodies"), "the only body is removed: {relinked}");
+
+    write(&source, 30);
+    let updated = run(&mut s, "component.update_links", json!({}));
+    assert_eq!(updated["updated"], json!(["Housing"]), "{updated}");
+    assert!(told(&updated).contains("Bracket"), "{updated}");
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A STEP or IGES file given to Insert Design is not read as a design, whose reader answered
+/// only "HDR resource admission: expected value at line 1 column 1": the refusal names
+/// file.insert_step, which inserts it, and leaves the design as it was. A file of another kind
+/// keeps its own refusal, and `reuse` still places one more occurrence of the link
+/// file.insert_step keeps to a STEP file.
+#[test]
+fn insert_design_refuses_a_step_file_and_names_file_insert_step() {
+    let dir = folder("insert-design-step");
+    let mut part = Session::default();
+    run(&mut part, "solid.box", json!({"length": 10, "width": 20, "height": 5, "corner": [0, 0, 0]}));
+    let step = dir.join("bracket.step");
+    run(&mut part, "file.export", json!({"path": step}));
+    let bytes = std::fs::read(&step).unwrap();
+    for name in ["bracket.stp", "bracket.igs"] {
+        std::fs::write(dir.join(name), &bytes).unwrap();
+    }
+    std::fs::write(dir.join("bracket.dat"), &bytes).unwrap();
+
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [50, 0, 0]}));
+    let undo = s.undo.len();
+    let components = s.doc.components.len();
+    for (name, kind) in [("bracket.step", "a STEP file"), ("bracket.stp", "a STEP file"), ("bracket.igs", "an IGES file")] {
+        let path = dir.join(name);
+        let refused = s.execute("component.insert_design", &json!({"path": path, "translate": [0, 40, 0]})).unwrap_err().to_string();
+        assert!(refused.contains(&format!("{name} is {kind}")), "{name}: {refused}");
+        assert!(refused.contains("file.insert_step"), "{name}: {refused}");
+        assert!(!refused.contains("HDR"), "{name}: {refused}");
+        assert_eq!((s.undo.len(), s.doc.components.len(), s.doc.links.len()), (undo, components, 0), "{name}: nothing changed");
+    }
+    // Another kind of file keeps the refusal it had: it is no CAD file file.insert_step reads.
+    let other = s.execute("component.insert_design", &json!({"path": dir.join("bracket.dat")})).unwrap_err().to_string();
+    assert!(!other.contains("file.insert_step"), "{other}");
+    assert_eq!(s.undo.len(), undo);
+
+    // The command the refusal names inserts the same file, and Insert Design reuses its link.
+    let inserted = run(&mut s, "file.insert_step", json!({"path": step}));
+    let component = inserted["component"].as_u64().unwrap();
+    assert_eq!(s.doc.links.len(), 1, "file.insert_step keeps a link to the STEP file");
+    let reused = run(&mut s, "component.insert_design", json!({"path": step, "reuse": true, "translate": [0, 40, 0]}));
+    assert_eq!(reused["component"].as_u64(), Some(component), "{reused}");
+    assert!(reused["occurrence"].as_u64().is_some(), "{reused}");
+    // Without a link to reuse, the STEP file is refused as above.
+    let stp = s.execute("component.insert_design", &json!({"path": dir.join("bracket.stp"), "reuse": true})).unwrap_err().to_string();
+    assert!(stp.contains("file.insert_step"), "{stp}");
+    let with_cfg = s.execute("component.insert_design", &json!({"path": step, "reuse": true, "configuration": "Default"})).unwrap_err().to_string();
+    assert!(with_cfg.contains("file.insert_step"), "{with_cfg}");
+    assert!(!with_cfg.contains("HDR"), "{with_cfg}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+fn body_volume(s: &Session, name: &str) -> f64 {
+    let state = s.model.state();
+    let body = state.body(name).unwrap_or_else(|| panic!("missing body `{name}`"));
+    solidcraft_kernel::measure(&body.body).unwrap().volume
+}
+
+fn saved_distinct_boxes(path: &Path, specs: &[(&str, f64, &str)]) {
+    let mut s = Session::default();
+    for (i, &(name, side, material)) in specs.iter().enumerate() {
+        run(&mut s, "solid.box", json!({"length": side, "width": side, "height": side, "body_name": name, "corner": [i as f64 * 40.0, 0, 0]}));
+        run(&mut s, "material.assign", json!({"bodies": [name], "material": material}));
+    }
+    run(&mut s, "file.save", json!({"path": path}));
+}
+
+/// `component.relink` (`names: "sync"`) resolves a 2-cycle swap (`["Beta", "Alpha"] -> ["Alpha", "Beta"]`)
+/// in a single pass with zero collision warnings, preserving each body's geometry and material.
+#[test]
+fn relink_sync_names_resolves_2cycle_swap_in_one_pass() {
+    let dir = folder("relink-sync-2cycle");
+    let src = dir.join("sub.sc");
+    saved_distinct_boxes(&src, &[("Alpha", 10.0, "Steel"), ("Beta", 6.0, "Brass")]);
+
+    let mut s = Session::default();
+    let comp = run(&mut s, "component.insert_design", json!({"path": src}))["component"].as_u64().unwrap();
+    run(&mut s, "body.rename", json!({"body": "Alpha", "name": "SwapTmp"}));
+    run(&mut s, "body.rename", json!({"body": "Beta", "name": "Alpha"}));
+    run(&mut s, "body.rename", json!({"body": "SwapTmp", "name": "Beta"}));
+    assert_eq!(linked_names(&s, comp), ["Beta", "Alpha"]);
+
+    let out = run(&mut s, "component.relink", json!({"component": comp, "path": src, "names": "sync"}));
+    let warnings = out["warnings"].as_array().unwrap();
+    assert!(warnings.is_empty(), "expected zero warnings on 2-cycle sync: {warnings:?}");
+    assert_eq!(linked_names(&s, comp), ["Alpha", "Beta"]);
+    assert!((body_volume(&s, "Alpha") - 1000.0).abs() < 1e-3);
+    assert!((body_volume(&s, "Beta") - 216.0).abs() < 1e-3);
+    assert_eq!(s.doc.body_material("Alpha"), "Steel");
+    assert_eq!(s.doc.body_material("Beta"), "Brass");
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// `component.relink` (`names: "sync"`) resolves a 3-cycle rotation
+/// (`["Motor (2)", "Bracket", "Motor"] -> ["Motor", "Motor (2)", "Bracket"]`) in one pass with
+/// zero collision warnings and exact body volumes and materials.
+#[test]
+fn relink_sync_names_resolves_3cycle_rotation_in_one_pass() {
+    let dir = folder("relink-sync-3cycle");
+    let src = dir.join("subassembly.sc");
+    saved_distinct_boxes(&src, &[("Motor", 10.0, "Steel"), ("Motor (2)", 6.0, "Aluminum"), ("Bracket", 8.0, "Brass")]);
+
+    let mut s = Session::default();
+    let comp = run(&mut s, "component.insert_design", json!({"path": src}))["component"].as_u64().unwrap();
+    run(&mut s, "body.rename", json!({"body": "Motor", "name": "RotTmp"}));
+    run(&mut s, "body.rename", json!({"body": "Bracket", "name": "Motor"}));
+    run(&mut s, "body.rename", json!({"body": "Motor (2)", "name": "Bracket"}));
+    run(&mut s, "body.rename", json!({"body": "RotTmp", "name": "Motor (2)"}));
+    assert_eq!(linked_names(&s, comp), ["Motor (2)", "Bracket", "Motor"]);
+
+    let out = run(&mut s, "component.relink", json!({"component": comp, "path": src, "names": "sync"}));
+    let warnings = out["warnings"].as_array().unwrap();
+    assert!(warnings.is_empty(), "expected zero warnings on 3-cycle sync: {warnings:?}");
+    assert_eq!(linked_names(&s, comp), ["Motor", "Motor (2)", "Bracket"]);
+    assert!((body_volume(&s, "Motor") - 1000.0).abs() < 1e-3);
+    assert!((body_volume(&s, "Motor (2)") - 216.0).abs() < 1e-3);
+    assert!((body_volume(&s, "Bracket") - 512.0).abs() < 1e-3);
+    assert_eq!(s.doc.body_material("Motor"), "Steel");
+    assert_eq!(s.doc.body_material("Motor (2)"), "Aluminum");
+    assert_eq!(s.doc.body_material("Bracket"), "Brass");
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// An internal cycle (`Beta <-> Alpha`) resolves with no warning in the same batch as a genuine
+/// external collision (`LocalName -> Clash` against an outside body `Clash`), which keeps its
+/// numbered fallback and warning.
+#[test]
+fn relink_sync_names_resolves_cycle_alongside_external_collision() {
+    let dir = folder("relink-sync-cycle-ext-clash");
+    let src = dir.join("sub.sc");
+    saved_distinct_boxes(&src, &[("Alpha", 10.0, "Steel"), ("Beta", 6.0, "Aluminum"), ("Clash", 8.0, "Brass")]);
+
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [200, 0, 0], "body_name": "Clash"}));
+    run(&mut s, "material.assign", json!({"bodies": ["Clash"], "material": "Copper"}));
+    let comp = run(&mut s, "component.insert_design", json!({"path": src}))["component"].as_u64().unwrap();
+    assert_eq!(linked_names(&s, comp), ["Alpha", "Beta", "Clash (2)"]);
+
+    run(&mut s, "body.rename", json!({"body": "Alpha", "name": "SwapTmp"}));
+    run(&mut s, "body.rename", json!({"body": "Beta", "name": "Alpha"}));
+    run(&mut s, "body.rename", json!({"body": "SwapTmp", "name": "Beta"}));
+    run(&mut s, "body.rename", json!({"body": "Clash (2)", "name": "LocalName"}));
+    assert_eq!(linked_names(&s, comp), ["Beta", "Alpha", "LocalName"]);
+
+    let out = run(&mut s, "component.relink", json!({"component": comp, "path": src, "names": "sync"}));
+    let warnings: Vec<&str> = out["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    assert_eq!(warnings.len(), 1, "only the external collision should warn: {warnings:?}");
+    assert!(
+        warnings[0].contains("body LocalName is called Clash (2) instead of Clash") && warnings[0].contains("another body is called `Clash`"),
+        "unexpected warning text: {warnings:?}"
+    );
+    assert_eq!(linked_names(&s, comp), ["Alpha", "Beta", "Clash (2)"]);
+    assert!((body_volume(&s, "Alpha") - 1000.0).abs() < 1e-3);
+    assert!((body_volume(&s, "Beta") - 216.0).abs() < 1e-3);
+    assert!((body_volume(&s, "Clash (2)") - 512.0).abs() < 1e-3);
+    assert_eq!(s.doc.body_material("Alpha"), "Steel");
+    assert_eq!(s.doc.body_material("Beta"), "Aluminum");
+    assert_eq!(s.doc.body_material("Clash (2)"), "Brass");
+    assert_eq!(s.doc.body_material("Clash"), "Copper");
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Cyclical `names: "sync"` remaps per-body materials, body appearances, face appearances,
+/// visibility, and downstream feature references simultaneously so nothing swaps or breaks.
+#[test]
+fn relink_sync_names_cycle_preserves_materials_appearances_and_downstream_features() {
+    let dir = folder("relink-sync-cycle-refs");
+    let src = dir.join("sub.sc");
+    saved_distinct_boxes(&src, &[("Alpha", 10.0, "Steel"), ("Beta", 12.0, "Aluminum")]);
+
+    let mut s = Session::default();
+    let comp = run(&mut s, "component.insert_design", json!({"path": src}))["component"].as_u64().unwrap();
+    run(&mut s, "body.rename", json!({"body": "Alpha", "name": "SwapTmp"}));
+    run(&mut s, "body.rename", json!({"body": "Beta", "name": "Alpha"}));
+    run(&mut s, "body.rename", json!({"body": "SwapTmp", "name": "Beta"}));
+    assert_eq!(linked_names(&s, comp), ["Beta", "Alpha"]);
+
+    // Assign distinct local overrides (materials, body looks, face looks) and downstream cuts.
+    run(&mut s, "material.assign", json!({"bodies": ["Beta"], "material": "Brass"}));
+    run(&mut s, "material.assign", json!({"bodies": ["Alpha"], "material": "Copper"}));
+    run(&mut s, "appearance.assign", json!({"bodies": ["Beta"], "color": "#ff0000"}));
+    run(&mut s, "appearance.assign", json!({"bodies": ["Alpha"], "color": "#0000ff"}));
+    run(&mut s, "appearance.assign", json!({"faces": [[5, 5, 10]], "body": "Beta", "color": "#00ff00"}));
+    run(&mut s, "appearance.assign", json!({"faces": [[46, 6, 12]], "body": "Alpha", "color": "#ffff00"}));
+    run(&mut s, "browser.visibility", json!({"items": ["Beta"], "visible": false}));
+
+    run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 4, "corner": [2, 2, 6], "body_name": "CutTool0"}));
+    run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 4, "corner": [42, 2, 8], "body_name": "CutTool1"}));
+    let comb0 = run(&mut s, "solid.combine", json!({"target": "Beta", "tools": ["CutTool0"], "operation": "cut"}))["feature"].as_u64().unwrap();
+    let comb1 = run(&mut s, "solid.combine", json!({"target": "Alpha", "tools": ["CutTool1"], "operation": "cut"}))["feature"].as_u64().unwrap();
+
+    let red = s.doc.appearances.bodies.get("Beta").cloned().unwrap();
+    let blue = s.doc.appearances.bodies.get("Alpha").cloned().unwrap();
+    assert_ne!(red, blue);
+    let green = s.doc.appearances.faces.iter().find(|f| f.body == "Beta").unwrap().look.clone();
+    let yellow = s.doc.appearances.faces.iter().find(|f| f.body == "Alpha").unwrap().look.clone();
+    assert_ne!(green, yellow);
+
+    let out = run(&mut s, "component.relink", json!({"component": comp, "path": src, "names": "sync"}));
+    let warnings = out["warnings"].as_array().unwrap();
+    assert!(warnings.is_empty(), "expected zero warnings: {warnings:?}");
+    assert_eq!(linked_names(&s, comp), ["Alpha", "Beta"]);
+
+    // Local materials, body appearances, face appearances, and visibility all followed their bodies.
+    assert_eq!(s.doc.body_material("Alpha"), "Brass");
+    assert_eq!(s.doc.body_material("Beta"), "Copper");
+    assert_eq!(s.doc.appearances.bodies.get("Alpha"), Some(&red));
+    assert_eq!(s.doc.appearances.bodies.get("Beta"), Some(&blue));
+    assert_eq!(s.doc.appearances.faces.iter().find(|f| f.body == "Alpha").map(|f| &f.look), Some(&green));
+    assert_eq!(s.doc.appearances.faces.iter().find(|f| f.body == "Beta").map(|f| &f.look), Some(&yellow));
+    assert!(!s.body_visible("Alpha"), "hidden state should follow slot 0 (`Beta` -> `Alpha`)");
+    assert!(s.body_visible("Beta"), "visible state should follow slot 1 (`Alpha` -> `Beta`)");
+
+    // Downstream Combine features followed their bodies and rebuilt cleanly.
+    assert!(
+        matches!(&s.doc.feature(comb0).unwrap().kind, solidcraft_doc::FeatureKind::Combine { target, .. } if target == "Alpha"),
+        "comb0 should target Alpha: {:?}",
+        s.doc.feature(comb0).unwrap().kind
+    );
+    assert!(
+        matches!(&s.doc.feature(comb1).unwrap().kind, solidcraft_doc::FeatureKind::Combine { target, .. } if target == "Beta"),
+        "comb1 should target Beta: {:?}",
+        s.doc.feature(comb1).unwrap().kind
+    );
+    assert!(s.model.result(comb0).is_some_and(|r| r.error.is_none()), "comb0 should rebuild without error");
+    assert!(s.model.result(comb1).is_some_and(|r| r.error.is_none()), "comb1 should rebuild without error");
+    assert!((body_volume(&s, "Alpha") - (1000.0 - 64.0)).abs() < 1e-3);
+    assert!((body_volume(&s, "Beta") - (1728.0 - 64.0)).abs() < 1e-3);
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A single `edit.undo` after cyclical `component.relink` (`names: "sync"`) restores the exact
+/// original body names, materials, body/face appearances, and downstream feature targets.
+#[test]
+fn relink_sync_names_cycle_single_undo_restores_all_state() {
+    let dir = folder("relink-sync-cycle-undo");
+    let src = dir.join("sub.sc");
+    saved_distinct_boxes(&src, &[("Alpha", 10.0, "Steel"), ("Beta", 12.0, "Aluminum")]);
+
+    let mut s = Session::default();
+    let comp = run(&mut s, "component.insert_design", json!({"path": src}))["component"].as_u64().unwrap();
+    run(&mut s, "body.rename", json!({"body": "Alpha", "name": "SwapTmp"}));
+    run(&mut s, "body.rename", json!({"body": "Beta", "name": "Alpha"}));
+    run(&mut s, "body.rename", json!({"body": "SwapTmp", "name": "Beta"}));
+    run(&mut s, "material.assign", json!({"bodies": ["Beta"], "material": "Brass"}));
+    run(&mut s, "material.assign", json!({"bodies": ["Alpha"], "material": "Copper"}));
+    run(&mut s, "appearance.assign", json!({"bodies": ["Beta"], "color": "#ff0000"}));
+    run(&mut s, "appearance.assign", json!({"bodies": ["Alpha"], "color": "#0000ff"}));
+    run(&mut s, "appearance.assign", json!({"faces": [[5, 5, 10]], "body": "Beta", "color": "#00ff00"}));
+    run(&mut s, "appearance.assign", json!({"faces": [[46, 6, 12]], "body": "Alpha", "color": "#ffff00"}));
+    run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 4, "corner": [2, 2, 6], "body_name": "CutTool0"}));
+    run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 4, "corner": [42, 2, 8], "body_name": "CutTool1"}));
+    let comb0 = run(&mut s, "solid.combine", json!({"target": "Beta", "tools": ["CutTool0"], "operation": "cut"}))["feature"].as_u64().unwrap();
+    let comb1 = run(&mut s, "solid.combine", json!({"target": "Alpha", "tools": ["CutTool1"], "operation": "cut"}))["feature"].as_u64().unwrap();
+
+    let red = s.doc.appearances.bodies.get("Beta").cloned().unwrap();
+    let blue = s.doc.appearances.bodies.get("Alpha").cloned().unwrap();
+    let green = s.doc.appearances.faces.iter().find(|f| f.body == "Beta").unwrap().look.clone();
+    let yellow = s.doc.appearances.faces.iter().find(|f| f.body == "Alpha").unwrap().look.clone();
+
+    let out = run(&mut s, "component.relink", json!({"component": comp, "path": src, "names": "sync"}));
+    assert!(out["warnings"].as_array().unwrap().is_empty(), "expected zero warnings: {out}");
+    assert_eq!(linked_names(&s, comp), ["Alpha", "Beta"]);
+
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(linked_names(&s, comp), ["Beta", "Alpha"]);
+    assert_eq!(s.doc.body_material("Beta"), "Brass");
+    assert_eq!(s.doc.body_material("Alpha"), "Copper");
+    assert_eq!(s.doc.appearances.bodies.get("Beta"), Some(&red));
+    assert_eq!(s.doc.appearances.bodies.get("Alpha"), Some(&blue));
+    assert_eq!(s.doc.appearances.faces.iter().find(|f| f.body == "Beta").map(|f| &f.look), Some(&green));
+    assert_eq!(s.doc.appearances.faces.iter().find(|f| f.body == "Alpha").map(|f| &f.look), Some(&yellow));
+    assert!(matches!(&s.doc.feature(comb0).unwrap().kind, solidcraft_doc::FeatureKind::Combine { target, .. } if target == "Beta"));
+    assert!(matches!(&s.doc.feature(comb1).unwrap().kind, solidcraft_doc::FeatureKind::Combine { target, .. } if target == "Alpha"));
+    assert!(s.model.result(comb0).is_some_and(|r| r.error.is_none()));
+    assert!(s.model.result(comb1).is_some_and(|r| r.error.is_none()));
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Cyclical `component.relink` (`names: "sync"`) keeps drawing references consistent across
+/// model `edit.undo`/`edit.redo` (with and without intermediate drawing edits) and across
+/// drawing-local `edit.undo`/`edit.redo` spanning the relink step. Also verifies the pattern
+/// output-reordering guard stays intact on `Document::drawing_as_named_in`.
+#[test]
+fn relink_sync_names_cycle_undo_and_redo_preserve_drawing_references() {
+    use solidcraft_doc::drawing::balloon::Balloon;
+    use solidcraft_doc::drawing::dimension::ModelEdge;
+
+    let dir = folder("relink-sync-cycle-drawings");
+    let src = dir.join("sub.sc");
+    saved_distinct_boxes(&src, &[("Alpha", 10.0, "Steel"), ("Beta", 12.0, "Aluminum")]);
+
+    let mut s = Session::default();
+    let ins = run(&mut s, "component.insert_design", json!({"path": src}));
+    let comp = ins["component"].as_u64().unwrap();
+    let occ = ins["occurrence"].as_u64().unwrap();
+    run(&mut s, "body.rename", json!({"body": "Alpha", "name": "SwapTmp"}));
+    run(&mut s, "body.rename", json!({"body": "Beta", "name": "Alpha"}));
+    run(&mut s, "body.rename", json!({"body": "SwapTmp", "name": "Beta"}));
+
+    run(&mut s, "drawing.create", json!({"name": "D1"}));
+    let view = run(&mut s, "drawing.view.base", json!({"sheet": "Sheet 1", "view": "front", "scale": "1:1", "position_mm": [150, 150]}));
+    let view_id = solidcraft_doc::ids::decode(view["view"].as_str().unwrap()).unwrap();
+    run(&mut s, "drawing.close", json!({}));
+
+    let st = s.model.state();
+    let beta_body = st.body("Beta").unwrap();
+    let alpha_body = st.body("Alpha").unwrap();
+    let beta_edge = solidcraft_doc::naming::edge_names(beta_body)[0].clone();
+    let alpha_edge = solidcraft_doc::naming::edge_names(alpha_body)[0].clone();
+    let beta_feat = beta_body.feature;
+    let alpha_feat = alpha_body.feature;
+
+    let mut d = (*s.doc.drawings[0]).clone();
+    let b1_id = d.allocate_id(&mut solidcraft_doc::ids::IdSource::seeded(1)).unwrap();
+    d.balloons.add([std::sync::Arc::new(Balloon {
+        id: b1_id,
+        view: view_id,
+        edge: ModelEdge { body: "Beta".into(), origin_feature: beta_feat, name: beta_edge, path: vec![occ] },
+        at: [10.0, 10.0],
+        parts_list: None,
+        along: None,
+        tip: None,
+    })]);
+    let b2_id = d.allocate_id(&mut solidcraft_doc::ids::IdSource::seeded(2)).unwrap();
+    d.balloons.add([std::sync::Arc::new(Balloon {
+        id: b2_id,
+        view: view_id,
+        edge: ModelEdge { body: "Alpha".into(), origin_feature: alpha_feat, name: alpha_edge, path: vec![occ] },
+        at: [20.0, 10.0],
+        parts_list: None,
+        along: None,
+        tip: None,
+    })]);
+    s.doc_mut().put_drawing(std::sync::Arc::new(d));
+
+    // Pre-relink drawing undo step so drawing-local undo can jump back across the relink.
+    run(&mut s, "drawing.open", json!({"drawing": "D1"}));
+    run(&mut s, "drawing.sheet.add", json!({"name": "Sheet 2"}));
+    run(&mut s, "drawing.close", json!({}));
+
+    let balloon_bodies = |s: &Session| -> (String, String) {
+        let dr = &s.doc.drawings[0];
+        (dr.balloons.by_id(b1_id).unwrap().edge.body.clone(), dr.balloons.by_id(b2_id).unwrap().edge.body.clone())
+    };
+    assert_eq!(balloon_bodies(&s), ("Beta".into(), "Alpha".into()));
+
+    run(&mut s, "component.relink", json!({"component": comp, "path": src, "names": "sync"}));
+    assert_eq!(balloon_bodies(&s), ("Alpha".into(), "Beta".into()));
+
+    // Model undo/redo before any drawing edit restores and re-applies the swapped names.
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(balloon_bodies(&s), ("Beta".into(), "Alpha".into()));
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(balloon_bodies(&s), ("Alpha".into(), "Beta".into()));
+
+    // Post-relink drawing edit + model undo keeps the edited sheet and restores pre-relink names.
+    run(&mut s, "drawing.open", json!({"drawing": "D1"}));
+    run(&mut s, "drawing.sheet.add", json!({"name": "Sheet 3"}));
+    run(&mut s, "drawing.close", json!({}));
+    assert_eq!(s.doc.drawings[0].sheets.len(), 3);
+
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.drawings[0].sheets.len(), 3, "model undo keeps post-relink drawing edits");
+    assert_eq!(balloon_bodies(&s), ("Beta".into(), "Alpha".into()));
+
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(balloon_bodies(&s), ("Alpha".into(), "Beta".into()));
+
+    // Drawing-local undo across the relink step keeps body names matching the live model.
+    run(&mut s, "drawing.open", json!({"drawing": "D1"}));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.drawings[0].sheets.len(), 2);
+    assert_eq!(balloon_bodies(&s), ("Alpha".into(), "Beta".into()));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.drawings[0].sheets.len(), 1);
+    assert_eq!(balloon_bodies(&s), ("Alpha".into(), "Beta".into()));
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(s.doc.drawings[0].sheets.len(), 2);
+    assert_eq!(balloon_bodies(&s), ("Alpha".into(), "Beta".into()));
+
+    // Guard check: inferred `drawing_as_named_in` alone still ignores pattern slot reordering.
+    let d_now = s.doc.drawings[0].clone();
+    let mut reordered = (*s.doc).clone();
+    let mut pat_feat = reordered.features.iter().find(|f| !f.body_names.is_empty()).unwrap().clone();
+    pat_feat.id = 99_001;
+    pat_feat.body_names = vec!["Alpha".into(), "Beta".into()];
+    reordered.features.push(pat_feat);
+    let mut swapped_slots = reordered.clone();
+    swapped_slots.features.last_mut().unwrap().body_names = vec!["Beta".into(), "Alpha".into()];
+    assert!(reordered.drawing_as_named_in(&d_now, &swapped_slots).is_none());
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Accepting a background/scratch session that ran a cyclical `component.relink` (`names: "sync"`)
+/// remaps all renamed bodies simultaneously in visibility state instead of keeping only the first pair.
+#[test]
+fn relink_sync_names_cycle_in_computed_session_remaps_all_hidden_bodies() {
+    let dir = folder("relink-sync-cycle-computed");
+    let src = dir.join("sub.sc");
+    saved_distinct_boxes(&src, &[("Alpha", 10.0, "Steel"), ("Beta", 12.0, "Aluminum")]);
+
+    let mut s = Session::default();
+    let comp = run(&mut s, "component.insert_design", json!({"path": src}))["component"].as_u64().unwrap();
+    run(&mut s, "body.rename", json!({"body": "Alpha", "name": "SwapTmp"}));
+    run(&mut s, "body.rename", json!({"body": "Beta", "name": "Alpha"}));
+    run(&mut s, "body.rename", json!({"body": "SwapTmp", "name": "Beta"}));
+
+    run(&mut s, "browser.visibility", json!({"items": ["Beta"], "visible": false}));
+    let mut computed = s.scratch();
+    run(&mut computed, "component.relink", json!({"component": comp, "path": src, "names": "sync"}));
+
+    // User concurrently hides `Alpha` while the worker relinks `Beta <-> Alpha`.
+    run(&mut s, "browser.visibility", json!({"items": ["Alpha"], "visible": false}));
+    s.accept_computed(computed).unwrap();
+
+    assert!(!s.body_visible("Alpha"), "pre-relink hide on Beta must follow to Alpha");
+    assert!(!s.body_visible("Beta"), "concurrent hide on Alpha must follow to Beta");
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Cyclical `component.relink` (`names: "sync"`) updates pitch-circle hole references
+/// (`centre_circles[].holes`) cleanly and restores them on `edit.undo`.
+#[test]
+fn relink_sync_names_cycle_renames_drawing_centre_circles_and_undoes() {
+    use solidcraft_doc::drawing::centre_circle::CentreCircle;
+    use solidcraft_doc::drawing::dimension::ModelEdge;
+
+    let dir = folder("relink-sync-cycle-centre-circles");
+    let src = dir.join("sub.sc");
+    saved_distinct_boxes(&src, &[("Alpha", 10.0, "Steel"), ("Beta", 12.0, "Aluminum")]);
+
+    let mut s = Session::default();
+    let ins = run(&mut s, "component.insert_design", json!({"path": src}));
+    let comp = ins["component"].as_u64().unwrap();
+    let occ = ins["occurrence"].as_u64().unwrap();
+    run(&mut s, "body.rename", json!({"body": "Alpha", "name": "SwapTmp"}));
+    run(&mut s, "body.rename", json!({"body": "Beta", "name": "Alpha"}));
+    run(&mut s, "body.rename", json!({"body": "SwapTmp", "name": "Beta"}));
+
+    run(&mut s, "drawing.create", json!({"name": "D1"}));
+    let view = run(&mut s, "drawing.view.base", json!({"sheet": "Sheet 1", "view": "front", "scale": "1:1", "position_mm": [150, 150]}));
+    let view_id = solidcraft_doc::ids::decode(view["view"].as_str().unwrap()).unwrap();
+    run(&mut s, "drawing.close", json!({}));
+
+    let st = s.model.state();
+    let beta_body = st.body("Beta").unwrap();
+    let alpha_body = st.body("Alpha").unwrap();
+    let beta_edges = solidcraft_doc::naming::edge_names(beta_body);
+    let alpha_edges = solidcraft_doc::naming::edge_names(alpha_body);
+
+    let mut d = (*s.doc.drawings[0]).clone();
+    let cc_id = d.allocate_id(&mut solidcraft_doc::ids::IdSource::seeded(9)).unwrap();
+    d.add_centre_circles([std::sync::Arc::new(CentreCircle {
+        id: cc_id,
+        view: view_id,
+        holes: vec![
+            ModelEdge { body: "Beta".into(), origin_feature: beta_body.feature, name: beta_edges[0].clone(), path: vec![occ] },
+            ModelEdge { body: "Alpha".into(), origin_feature: alpha_body.feature, name: alpha_edges[0].clone(), path: vec![occ] },
+            ModelEdge { body: "Beta".into(), origin_feature: beta_body.feature, name: beta_edges[1].clone(), path: vec![occ] },
+        ],
+        overshoot_mm: 2.0,
+    })]);
+    s.doc_mut().put_drawing(std::sync::Arc::new(d));
+
+    let hole_bodies = |s: &Session| -> Vec<String> { s.doc.drawings[0].centre_circle(cc_id).unwrap().holes.iter().map(|h| h.body.clone()).collect() };
+    assert_eq!(hole_bodies(&s), ["Beta", "Alpha", "Beta"]);
+
+    run(&mut s, "component.relink", json!({"component": comp, "path": src, "names": "sync"}));
+    assert_eq!(hole_bodies(&s), ["Alpha", "Beta", "Alpha"]);
+
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(hole_bodies(&s), ["Beta", "Alpha", "Beta"]);
+
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(hole_bodies(&s), ["Alpha", "Beta", "Alpha"]);
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Cyclical `component.relink` (`names: "sync"`) remaps `locked_bodies` and `control_nets` by
+/// placed world name (`Beta (K:2)` <-> `Alpha (K:2)`) and restores `control_nets` on `edit.undo`.
+#[test]
+fn relink_sync_names_cycle_remaps_placed_locked_bodies_and_control_nets_and_undoes() {
+    let dir = folder("relink-sync-cycle-placed-locks-nets");
+    let src = dir.join("sub.sc");
+    {
+        let mut sub = Session::default();
+        run(&mut sub, "sketch.create", json!({"plane": "XY"}));
+        run(&mut sub, "sketch.spline.fit_point", json!({"points": [[0, 0], [20, 8], [40, 0]]}));
+        run(&mut sub, "sketch.line", json!({"points": [[40, 0], [0, 0]]}));
+        run(&mut sub, "sketch.finish", json!({}));
+        run(&mut sub, "solid.extrude", json!({"distance": 10, "body_name": "Alpha"}));
+
+        run(&mut sub, "sketch.create", json!({"plane": "XY"}));
+        run(&mut sub, "sketch.spline.fit_point", json!({"points": [[60, 0], [80, 10], [100, 0]]}));
+        run(&mut sub, "sketch.line", json!({"points": [[100, 0], [60, 0]]}));
+        run(&mut sub, "sketch.finish", json!({}));
+        run(&mut sub, "solid.extrude", json!({"distance": 12, "body_name": "Beta"}));
+        run(&mut sub, "file.save", json!({"path": src}));
+    }
+
+    let mut s = Session::default();
+    let ins1 = run(&mut s, "component.insert_design", json!({"path": src, "name": "K"}));
+    let comp = ins1["component"].as_u64().unwrap();
+    run(&mut s, "occurrence.copy", json!({"component": comp, "translate": [0, 40, 0]}));
+    run(&mut s, "body.rename", json!({"body": "Alpha", "name": "SwapTmp"}));
+    run(&mut s, "body.rename", json!({"body": "Beta", "name": "Alpha"}));
+    run(&mut s, "body.rename", json!({"body": "SwapTmp", "name": "Beta"}));
+
+    assert!(s.model.state().body("Beta").is_some());
+    assert!(s.world_state().unwrap().body("Beta (K:2)").is_some());
+    assert!(s.world_state().unwrap().body("Alpha (K:2)").is_some());
+
+    s.visibility.locked_bodies.push("Beta (K:2)".into());
+    // `[28, 6.7, 5]` lies on the first spline (`Alpha` in sub.sc, swapped to `Beta` here),
+    // translated by `[0, 40, 0]` in placement `K:2` -> `[28, 46.7, 5]` hits `Beta (K:2)`.
+    run(&mut s, "inspect.control_net", json!({"faces": [[28, 46.7, 5]]}));
+    assert_eq!(s.control_nets.iter().map(|k| k.body.as_str()).collect::<Vec<_>>(), ["Beta (K:2)"]);
+
+    run(&mut s, "component.relink", json!({"component": comp, "path": src, "names": "sync"}));
+    assert_eq!(s.visibility.locked_bodies, ["Alpha (K:2)"]);
+    assert_eq!(s.control_nets.iter().map(|k| k.body.as_str()).collect::<Vec<_>>(), ["Alpha (K:2)"]);
+    assert_eq!(s.control_net_overlay().len(), 1);
+
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.visibility.locked_bodies, ["Beta (K:2)"]);
+    assert_eq!(s.control_nets.iter().map(|k| k.body.as_str()).collect::<Vec<_>>(), ["Beta (K:2)"]);
+    assert_eq!(s.control_net_overlay().len(), 1);
+
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(s.visibility.locked_bodies, ["Alpha (K:2)"]);
+    assert_eq!(s.control_nets.iter().map(|k| k.body.as_str()).collect::<Vec<_>>(), ["Alpha (K:2)"]);
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Renaming a component, and so its occurrences, when no body itself is renamed keeps a hidden body hidden under its
+/// updated placed name in a second placement.
+#[test]
+fn component_rename_keeps_hidden_body_in_second_placement() {
+    let dir = folder("occurrence-rename-hidden-placed");
+    let src = dir.join("part.sc");
+    saved_distinct_boxes(&src, &[("Part", 10.0, "Steel")]);
+
+    let mut s = Session::default();
+    let ins = run(&mut s, "component.insert_design", json!({"path": src, "name": "K"}));
+    let comp = ins["component"].as_u64().unwrap();
+    run(&mut s, "occurrence.copy", json!({"component": comp, "translate": [40, 0, 0]}));
+
+    run(&mut s, "browser.visibility", json!({"items": ["Part (K:2)"], "visible": false}));
+    assert!(!s.body_visible("Part (K:2)"));
+    assert!(s.body_visible("Part"));
+
+    run(&mut s, "component.rename", json!({"component": comp, "name": "Spare"}));
+    assert!(!s.body_visible("Part (Spare:2)"), "renamed second placement must stay hidden");
+    assert_eq!(s.visibility.hidden_bodies, ["Part (Spare:2)"]);
+    assert!(s.body_visible("Part"));
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Checkpoint restoration (`edit.restore_checkpoint`) restores hidden bodies and remaps `control_nets`
+/// cleanly for both a cyclical relink (`Alpha <-> Beta`) and a simple single-body rename.
+#[test]
+fn relink_sync_names_cycle_and_single_restore_checkpoint_keep_hidden_and_control_nets() {
+    let dir = folder("relink-sync-checkpoint");
+    let src = dir.join("sub.sc");
+    {
+        let mut sub = Session::default();
+        run(&mut sub, "sketch.create", json!({"plane": "XY"}));
+        run(&mut sub, "sketch.spline.fit_point", json!({"points": [[0, 0], [20, 8], [40, 0]]}));
+        run(&mut sub, "sketch.line", json!({"points": [[40, 0], [0, 0]]}));
+        run(&mut sub, "sketch.finish", json!({}));
+        run(&mut sub, "solid.extrude", json!({"distance": 10, "body_name": "Alpha"}));
+
+        run(&mut sub, "sketch.create", json!({"plane": "XY"}));
+        run(&mut sub, "sketch.spline.fit_point", json!({"points": [[60, 0], [80, 10], [100, 0]]}));
+        run(&mut sub, "sketch.line", json!({"points": [[100, 0], [60, 0]]}));
+        run(&mut sub, "sketch.finish", json!({}));
+        run(&mut sub, "solid.extrude", json!({"distance": 12, "body_name": "Beta"}));
+        run(&mut sub, "file.save", json!({"path": src}));
+    }
+
+    let mut s = Session::default();
+    let comp = run(&mut s, "component.insert_design", json!({"path": src}))["component"].as_u64().unwrap();
+    run(&mut s, "body.rename", json!({"body": "Alpha", "name": "SwapTmp"}));
+    run(&mut s, "body.rename", json!({"body": "Beta", "name": "Alpha"}));
+    run(&mut s, "body.rename", json!({"body": "SwapTmp", "name": "Beta"}));
+
+    // `[28, 6.7, 5]` lies on the first spline (`Alpha` in sub.sc -> `Beta` here); pick before hiding.
+    run(&mut s, "inspect.control_net", json!({"faces": [[28, 6.7, 5]]}));
+    assert_eq!(s.control_nets.iter().map(|k| k.body.as_str()).collect::<Vec<_>>(), ["Beta"]);
+    run(&mut s, "browser.visibility", json!({"items": ["Beta"], "visible": false}));
+
+    let cp_cycle = run(&mut s, "edit.checkpoint", json!({}))["checkpoint"].as_u64().unwrap();
+    run(&mut s, "component.relink", json!({"component": comp, "path": src, "names": "sync"}));
+    assert!(!s.body_visible("Alpha"));
+    assert!(s.body_visible("Beta"));
+    assert_eq!(s.control_nets.iter().map(|k| k.body.as_str()).collect::<Vec<_>>(), ["Alpha"]);
+
+    run(&mut s, "edit.restore_checkpoint", json!({"checkpoint": cp_cycle}));
+    assert!(!s.body_visible("Beta"), "checkpoint restore must keep Beta hidden");
+    assert!(s.body_visible("Alpha"), "checkpoint restore must show Alpha again");
+    assert_eq!(s.control_nets.iter().map(|k| k.body.as_str()).collect::<Vec<_>>(), ["Beta"], "checkpoint restore must put the net back on Beta");
+    assert_eq!(s.control_net_face_count(), 1, "the hidden body's net is kept");
+
+    // Simple single-body rename across a checkpoint must remap control_nets once and not clobber visibility.
+    let cp_single = run(&mut s, "edit.checkpoint", json!({}))["checkpoint"].as_u64().unwrap();
+    run(&mut s, "body.rename", json!({"body": "Beta", "name": "Gamma"}));
+    assert!(!s.body_visible("Gamma"));
+    assert_eq!(s.control_nets.iter().map(|k| k.body.as_str()).collect::<Vec<_>>(), ["Gamma"]);
+
+    run(&mut s, "edit.restore_checkpoint", json!({"checkpoint": cp_single}));
+    assert!(!s.body_visible("Beta"));
+    assert_eq!(s.control_nets.iter().map(|k| k.body.as_str()).collect::<Vec<_>>(), ["Beta"]);
+    assert_eq!(s.control_net_face_count(), 1, "the hidden body's net is kept");
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Running `file.save_as` after a cyclical `component.relink` preserves drawing body renames
+/// across subsequent `edit.undo` / `edit.redo` even when document pointers change.
+#[test]
+fn relink_sync_names_cycle_save_as_and_undo_preserve_drawing_references() {
+    use solidcraft_doc::drawing::balloon::Balloon;
+    use solidcraft_doc::drawing::dimension::ModelEdge;
+
+    let dir = folder("relink-sync-save-as-drawings");
+    let src = dir.join("sub.sc");
+    let saved = dir.join("saved-copy.sc");
+    saved_distinct_boxes(&src, &[("Alpha", 10.0, "Steel"), ("Beta", 12.0, "Aluminum")]);
+
+    let mut s = Session::default();
+    let ins = run(&mut s, "component.insert_design", json!({"path": src}));
+    let comp = ins["component"].as_u64().unwrap();
+    let occ = ins["occurrence"].as_u64().unwrap();
+    run(&mut s, "body.rename", json!({"body": "Alpha", "name": "SwapTmp"}));
+    run(&mut s, "body.rename", json!({"body": "Beta", "name": "Alpha"}));
+    run(&mut s, "body.rename", json!({"body": "SwapTmp", "name": "Beta"}));
+
+    run(&mut s, "drawing.create", json!({"name": "D1"}));
+    let view = run(&mut s, "drawing.view.base", json!({"sheet": "Sheet 1", "view": "front", "scale": "1:1", "position_mm": [150, 150]}));
+    let view_id = solidcraft_doc::ids::decode(view["view"].as_str().unwrap()).unwrap();
+    run(&mut s, "drawing.close", json!({}));
+
+    let st = s.model.state();
+    let beta_body = st.body("Beta").unwrap();
+    let alpha_body = st.body("Alpha").unwrap();
+    let mut d = (*s.doc.drawings[0]).clone();
+    let b1_id = d.allocate_id(&mut solidcraft_doc::ids::IdSource::seeded(11)).unwrap();
+    d.balloons.add([std::sync::Arc::new(Balloon {
+        id: b1_id,
+        view: view_id,
+        edge: ModelEdge {
+            body: "Beta".into(),
+            origin_feature: beta_body.feature,
+            name: solidcraft_doc::naming::edge_names(beta_body)[0].clone(),
+            path: vec![occ],
+        },
+        at: [10.0, 10.0],
+        parts_list: None,
+        along: None,
+        tip: None,
+    })]);
+    let b2_id = d.allocate_id(&mut solidcraft_doc::ids::IdSource::seeded(12)).unwrap();
+    d.balloons.add([std::sync::Arc::new(Balloon {
+        id: b2_id,
+        view: view_id,
+        edge: ModelEdge {
+            body: "Alpha".into(),
+            origin_feature: alpha_body.feature,
+            name: solidcraft_doc::naming::edge_names(alpha_body)[0].clone(),
+            path: vec![occ],
+        },
+        at: [20.0, 10.0],
+        parts_list: None,
+        along: None,
+        tip: None,
+    })]);
+    s.doc_mut().put_drawing(std::sync::Arc::new(d));
+
+    run(&mut s, "component.relink", json!({"component": comp, "path": src, "names": "sync"}));
+    run(&mut s, "file.save_as", json!({"path": saved}));
+
+    let balloon_bodies = |s: &Session| -> (String, String) {
+        let dr = &s.doc.drawings[0];
+        (dr.balloons.by_id(b1_id).unwrap().edge.body.clone(), dr.balloons.by_id(b2_id).unwrap().edge.body.clone())
+    };
+    assert_eq!(balloon_bodies(&s), ("Alpha".into(), "Beta".into()));
+
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(balloon_bodies(&s), ("Beta".into(), "Alpha".into()), "undo after file.save_as must restore drawing balloon bodies");
+
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(balloon_bodies(&s), ("Alpha".into(), "Beta".into()), "redo after file.save_as must reapply drawing balloon bodies");
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Editing and finishing a sketch followed by later features after a cyclical `component.relink`
+/// keeps drawing balloon body references aligned across two undos and two redos.
+#[test]
+fn relink_sync_names_cycle_sketch_edit_with_later_features_undoes_and_redoes_drawings() {
+    use solidcraft_doc::drawing::balloon::Balloon;
+    use solidcraft_doc::drawing::dimension::ModelEdge;
+
+    let dir = folder("relink-sync-sketch-edit-drawings");
+    let src = dir.join("sub.sc");
+    saved_distinct_boxes(&src, &[("Alpha", 10.0, "Steel"), ("Beta", 12.0, "Aluminum")]);
+
+    let mut s = Session::default();
+    let ins = run(&mut s, "component.insert_design", json!({"path": src}));
+    let comp = ins["component"].as_u64().unwrap();
+    let occ = ins["occurrence"].as_u64().unwrap();
+    run(&mut s, "body.rename", json!({"body": "Alpha", "name": "SwapTmp"}));
+    run(&mut s, "body.rename", json!({"body": "Beta", "name": "Alpha"}));
+    run(&mut s, "body.rename", json!({"body": "SwapTmp", "name": "Beta"}));
+
+    // A sketch followed by later features so finishing the edit rebuilds downstream features and replaces `s.doc`.
+    let sk = run(&mut s, "sketch.create", json!({"plane": "XY", "name": "PostSketch"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [100, 0], "p1": [110, 10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 5, "body_name": "Post"}));
+    run(&mut s, "solid.move", json!({"bodies": ["Post"], "translate": [0, 0, 2]}));
+
+    run(&mut s, "drawing.create", json!({"name": "D1"}));
+    let view = run(&mut s, "drawing.view.base", json!({"sheet": "Sheet 1", "view": "front", "scale": "1:1", "position_mm": [150, 150]}));
+    let view_id = solidcraft_doc::ids::decode(view["view"].as_str().unwrap()).unwrap();
+    run(&mut s, "drawing.close", json!({}));
+
+    let st = s.model.state();
+    let beta_body = st.body("Beta").unwrap();
+    let alpha_body = st.body("Alpha").unwrap();
+    let mut d = (*s.doc.drawings[0]).clone();
+    let b1_id = d.allocate_id(&mut solidcraft_doc::ids::IdSource::seeded(21)).unwrap();
+    d.balloons.add([std::sync::Arc::new(Balloon {
+        id: b1_id,
+        view: view_id,
+        edge: ModelEdge {
+            body: "Beta".into(),
+            origin_feature: beta_body.feature,
+            name: solidcraft_doc::naming::edge_names(beta_body)[0].clone(),
+            path: vec![occ],
+        },
+        at: [10.0, 10.0],
+        parts_list: None,
+        along: None,
+        tip: None,
+    })]);
+    let b2_id = d.allocate_id(&mut solidcraft_doc::ids::IdSource::seeded(22)).unwrap();
+    d.balloons.add([std::sync::Arc::new(Balloon {
+        id: b2_id,
+        view: view_id,
+        edge: ModelEdge {
+            body: "Alpha".into(),
+            origin_feature: alpha_body.feature,
+            name: solidcraft_doc::naming::edge_names(alpha_body)[0].clone(),
+            path: vec![occ],
+        },
+        at: [20.0, 10.0],
+        parts_list: None,
+        along: None,
+        tip: None,
+    })]);
+    s.doc_mut().put_drawing(std::sync::Arc::new(d));
+
+    run(&mut s, "component.relink", json!({"component": comp, "path": src, "names": "sync"}));
+    run(&mut s, "sketch.edit", json!({"sketch": sk}));
+    run(&mut s, "sketch.line", json!({"points": [[100, 0], [105, 5]]}));
+    run(&mut s, "sketch.finish", json!({}));
+
+    let balloon_bodies = |s: &Session| -> (String, String) {
+        let dr = &s.doc.drawings[0];
+        (dr.balloons.by_id(b1_id).unwrap().edge.body.clone(), dr.balloons.by_id(b2_id).unwrap().edge.body.clone())
+    };
+    assert_eq!(balloon_bodies(&s), ("Alpha".into(), "Beta".into()));
+
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(balloon_bodies(&s), ("Alpha".into(), "Beta".into()), "undoing sketch edit stays post-relink");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(balloon_bodies(&s), ("Beta".into(), "Alpha".into()), "second undo restores pre-relink balloon bodies");
+
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(balloon_bodies(&s), ("Alpha".into(), "Beta".into()), "first redo reapplies relink balloon bodies");
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(balloon_bodies(&s), ("Alpha".into(), "Beta".into()), "second redo preserves relink balloon bodies");
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Editing a drawing after a cyclical `component.relink`, then undoing the model and the drawing in
+/// both orders, keeps drawing body references synchronized with the active model document.
+#[test]
+fn relink_sync_names_cycle_model_and_drawing_undo_in_both_orders() {
+    use solidcraft_doc::drawing::balloon::Balloon;
+    use solidcraft_doc::drawing::dimension::ModelEdge;
+
+    let dir = folder("relink-sync-both-undo-orders");
+    let src = dir.join("sub.sc");
+    saved_distinct_boxes(&src, &[("Alpha", 10.0, "Steel"), ("Beta", 12.0, "Aluminum")]);
+
+    let mut s = Session::default();
+    let ins = run(&mut s, "component.insert_design", json!({"path": src}));
+    let comp = ins["component"].as_u64().unwrap();
+    let occ = ins["occurrence"].as_u64().unwrap();
+    run(&mut s, "body.rename", json!({"body": "Alpha", "name": "SwapTmp"}));
+    run(&mut s, "body.rename", json!({"body": "Beta", "name": "Alpha"}));
+    run(&mut s, "body.rename", json!({"body": "SwapTmp", "name": "Beta"}));
+
+    run(&mut s, "drawing.create", json!({"name": "D1"}));
+    let view = run(&mut s, "drawing.view.base", json!({"sheet": "Sheet 1", "view": "front", "scale": "1:1", "position_mm": [150, 150]}));
+    let view_id = solidcraft_doc::ids::decode(view["view"].as_str().unwrap()).unwrap();
+    run(&mut s, "drawing.close", json!({}));
+
+    let st = s.model.state();
+    let beta_body = st.body("Beta").unwrap();
+    let alpha_body = st.body("Alpha").unwrap();
+    let mut d = (*s.doc.drawings[0]).clone();
+    let b1_id = d.allocate_id(&mut solidcraft_doc::ids::IdSource::seeded(31)).unwrap();
+    d.balloons.add([std::sync::Arc::new(Balloon {
+        id: b1_id,
+        view: view_id,
+        edge: ModelEdge {
+            body: "Beta".into(),
+            origin_feature: beta_body.feature,
+            name: solidcraft_doc::naming::edge_names(beta_body)[0].clone(),
+            path: vec![occ],
+        },
+        at: [10.0, 10.0],
+        parts_list: None,
+        along: None,
+        tip: None,
+    })]);
+    let b2_id = d.allocate_id(&mut solidcraft_doc::ids::IdSource::seeded(32)).unwrap();
+    d.balloons.add([std::sync::Arc::new(Balloon {
+        id: b2_id,
+        view: view_id,
+        edge: ModelEdge {
+            body: "Alpha".into(),
+            origin_feature: alpha_body.feature,
+            name: solidcraft_doc::naming::edge_names(alpha_body)[0].clone(),
+            path: vec![occ],
+        },
+        at: [20.0, 10.0],
+        parts_list: None,
+        along: None,
+        tip: None,
+    })]);
+    s.doc_mut().put_drawing(std::sync::Arc::new(d));
+
+    run(&mut s, "component.relink", json!({"component": comp, "path": src, "names": "sync"}));
+    run(&mut s, "drawing.open", json!({"drawing": "D1"}));
+    run(&mut s, "drawing.sheet.add", json!({"name": "Sheet 2"}));
+    run(&mut s, "drawing.close", json!({}));
+
+    let balloon_bodies = |s: &Session| -> (String, String) {
+        let dr = &s.doc.drawings[0];
+        (dr.balloons.by_id(b1_id).unwrap().edge.body.clone(), dr.balloons.by_id(b2_id).unwrap().edge.body.clone())
+    };
+    assert_eq!(balloon_bodies(&s), ("Alpha".into(), "Beta".into()));
+
+    // Order 1: undo model first, then undo drawing.
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.drawings[0].sheets.len(), 2);
+    assert_eq!(balloon_bodies(&s), ("Beta".into(), "Alpha".into()), "model undo after a drawing edit restores pre-relink names");
+    run(&mut s, "drawing.open", json!({"drawing": "D1"}));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.drawings[0].sheets.len(), 1);
+    assert_eq!(balloon_bodies(&s), ("Beta".into(), "Alpha".into()), "drawing undo while model is undone keeps pre-relink names");
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(s.doc.drawings[0].sheets.len(), 2);
+    assert_eq!(balloon_bodies(&s), ("Beta".into(), "Alpha".into()));
+    run(&mut s, "drawing.close", json!({}));
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(balloon_bodies(&s), ("Alpha".into(), "Beta".into()));
+
+    // Order 2: undo drawing first, then undo model.
+    run(&mut s, "drawing.open", json!({"drawing": "D1"}));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.drawings[0].sheets.len(), 1);
+    assert_eq!(balloon_bodies(&s), ("Alpha".into(), "Beta".into()));
+    run(&mut s, "drawing.close", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.drawings[0].sheets.len(), 1);
+    assert_eq!(balloon_bodies(&s), ("Beta".into(), "Alpha".into()), "model undo after drawing undo restores pre-relink names");
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Accepting a computed scratch session preserves `computed.selection` on the swapped body
+/// without `remap_hidden_bodies_map` remapping it back a second time.
+#[test]
+fn accept_computed_preserves_selected_body_across_cycle_relink() {
+    let dir = folder("relink-sync-accept-selected");
+    let src = dir.join("sub.sc");
+    saved_distinct_boxes(&src, &[("Alpha", 10.0, "Steel"), ("Beta", 12.0, "Aluminum")]);
+
+    let mut s = Session::default();
+    let comp = run(&mut s, "component.insert_design", json!({"path": src}))["component"].as_u64().unwrap();
+    run(&mut s, "body.rename", json!({"body": "Alpha", "name": "SwapTmp"}));
+    run(&mut s, "body.rename", json!({"body": "Beta", "name": "Alpha"}));
+    run(&mut s, "body.rename", json!({"body": "SwapTmp", "name": "Beta"}));
+
+    run(&mut s, "select.set", json!({"items": [{"type": "body", "name": "Beta"}]}));
+    assert_eq!(s.selection, vec![crate::Sel::Body { name: "Beta".into() }]);
+
+    let mut computed = s.scratch();
+    run(&mut computed, "component.relink", json!({"component": comp, "path": src, "names": "sync"}));
+    assert_eq!(computed.selection, vec![crate::Sel::Body { name: "Alpha".into() }]);
+
+    s.accept_computed(computed).unwrap();
+    assert_eq!(s.selection, vec![crate::Sel::Body { name: "Alpha".into() }], "selection must stay on the swapped body");
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Accepting a computed scratch session that renamed bodies (cyclical `component.relink`) also
+/// remaps this session's `control_nets` to the renamed body names.
+#[test]
+fn accept_computed_remaps_control_nets_across_cycle_relink() {
+    let dir = folder("relink-sync-accept-control-net");
+    let src = dir.join("sub.sc");
+    {
+        let mut sub = Session::default();
+        run(&mut sub, "sketch.create", json!({"plane": "XY"}));
+        run(&mut sub, "sketch.spline.fit_point", json!({"points": [[0, 0], [20, 8], [40, 0]]}));
+        run(&mut sub, "sketch.line", json!({"points": [[40, 0], [0, 0]]}));
+        run(&mut sub, "sketch.finish", json!({}));
+        run(&mut sub, "solid.extrude", json!({"distance": 10, "body_name": "Alpha"}));
+
+        run(&mut sub, "sketch.create", json!({"plane": "XY"}));
+        run(&mut sub, "sketch.spline.fit_point", json!({"points": [[60, 0], [80, 10], [100, 0]]}));
+        run(&mut sub, "sketch.line", json!({"points": [[100, 0], [60, 0]]}));
+        run(&mut sub, "sketch.finish", json!({}));
+        run(&mut sub, "solid.extrude", json!({"distance": 12, "body_name": "Beta"}));
+        run(&mut sub, "file.save", json!({"path": src}));
+    }
+
+    let mut s = Session::default();
+    let comp = run(&mut s, "component.insert_design", json!({"path": src}))["component"].as_u64().unwrap();
+    run(&mut s, "body.rename", json!({"body": "Alpha", "name": "SwapTmp"}));
+    run(&mut s, "body.rename", json!({"body": "Beta", "name": "Alpha"}));
+    run(&mut s, "body.rename", json!({"body": "SwapTmp", "name": "Beta"}));
+
+    run(&mut s, "inspect.control_net", json!({"faces": [[28, 6.7, 5]]}));
+    assert_eq!(s.control_nets.iter().map(|k| k.body.as_str()).collect::<Vec<_>>(), ["Beta"]);
+
+    let mut computed = s.scratch();
+    run(&mut computed, "component.relink", json!({"component": comp, "path": src, "names": "sync"}));
+    s.accept_computed(computed).unwrap();
+
+    assert_eq!(s.control_nets.iter().map(|k| k.body.as_str()).collect::<Vec<_>>(), ["Alpha"], "accept_computed must remap control_nets");
+    assert_eq!(s.control_net_face_count(), 1, "control net must remain active on renamed body");
+
+    let _ = std::fs::remove_dir_all(dir);
 }

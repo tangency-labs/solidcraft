@@ -1048,6 +1048,106 @@ impl ProceduralBlend {
         Ok(out)
     }
 
+    /// Not the fork's: the knots of a round's net (order 1 and up, not a chamfer) at which
+    /// one of its rails turns, as `(u, v)`, the one of them along its rails holding them.
+    /// A Hermite net's stations are knots of full multiplicity, so the net is only C0
+    /// there, and where the round runs over a tangent chain whose edges meet at a small
+    /// angle (a lofted face's arc continuing into a line at 1.6 degrees) its spine, and so
+    /// each rail, turns at the station of the chain's vertex. The rails are the round's
+    /// boundary edges: the check refuses an edge curve that turns at an interior knot
+    /// (`SmBSplineCurve` Test #7 and #8, "Kink at interior knot", judged at
+    /// [`crate::geom::tol::ANG_TOL_DEG`]), so a face in a body refused for
+    /// that alone is split there, each side a face of its own and each rail two edges meeting
+    /// at a vertex.
+    ///
+    /// At a clamped knot of full multiplicity the net's row is on the surface, and a rail's
+    /// tangent leaves it backwards along the row before and forwards along the row after it,
+    /// whatever the (positive) weights. The sine of the angle between those two differences,
+    /// of the control points as stored, is bounded with their rounding counted
+    /// ([`normal_turn_sine`] on constant vectors, PROVEN). A knot is listed where the bound
+    /// exceeds a lower bound on the sine of `ANG_TOL_DEG`, or where it is no bound (a
+    /// difference too short to bound, or a rail turning back): splitting at a knot where the
+    /// rails turn less only adds an edge between faces that meet smoothly. Nothing for a
+    /// chamfer ([`Self::chord_creases`]) or a net that is not clamped.
+    ///
+    /// # Errors
+    ///
+    /// Those of the net's knots and control points.
+    pub fn rail_creases(&self) -> Result<(Vec<f64>, Vec<f64>)> {
+        let mut out = (Vec::new(), Vec::new());
+        if self.def.order == 0 || self.def.chamfer.is_some() {
+            return Ok(out);
+        }
+        let net = &self.net;
+        let cpn = net.control_point_net()?;
+        // the direction along the rails is the one of more than one span: the section is
+        // one span across (a rational quadratic for the circle, degree n + 1 for Gn)
+        let (along, rows, across, count) = if net.knots(SurfParamType::V, None)?.0.len() == 2 {
+            (SurfParamType::U, cpn.u_count, false, cpn.v_count)
+        } else if net.knots(SurfParamType::U, None)?.0.len() == 2 {
+            (SurfParamType::V, cpn.v_count, true, cpn.u_count)
+        } else {
+            return Ok(out);
+        };
+        let Some(last_across) = count.checked_sub(1) else {
+            return Ok(out);
+        };
+        let at = |i: usize, j: usize| -> Option<Vec3> {
+            let index = if across {
+                j.checked_mul(cpn.v_count)?.checked_add(i)?
+            } else {
+                i.checked_mul(cpn.v_count)?.checked_add(j)?
+            };
+            cpn.points.get(index).copied()
+        };
+        let p = net.degree(along);
+        let (knots, mults) = net.knots(along, None)?;
+        let clamped = p.checked_add(1).is_some_and(|q| mults.first() == Some(&q));
+        if !clamped {
+            return Ok(out);
+        }
+        let sin_turn = sin_turn_lower();
+        let last = knots.len().saturating_sub(1);
+        let mut first = mults.first().copied().unwrap_or(0);
+        for (kk, (&u, &m)) in knots.iter().zip(&mults).enumerate() {
+            if kk == 0 || kk >= last {
+                continue;
+            }
+            // the knot's row: its first place in the full knot vector, less one
+            let i = first.checked_sub(1);
+            first = first.saturating_add(m);
+            if m < p {
+                continue; // G1 or better by its multiplicity
+            }
+            let turns = |j: usize| -> bool {
+                let rows_at = i.and_then(|i| {
+                    let (b, c, d) = (i.checked_sub(1)?, i, i.checked_add(1)?);
+                    if d >= rows {
+                        return None;
+                    }
+                    Some([at(b, j)?, at(c, j)?, at(d, j)?])
+                });
+                let Some([b, c, d]) = rows_at else {
+                    return true;
+                };
+                let (before, after) = (c - b, d - c);
+                // each difference within 1.5 γ_2 of its length of the exact one
+                let eb = up(1.5 * up(gamma_up(2) * before.length()));
+                let ea = up(1.5 * up(gamma_up(2) * after.length()));
+                normal_turn_sine([before, before], eb, [after, after], ea)
+                    .is_none_or(|sine| sine > sin_turn)
+            };
+            if turns(0) || turns(last_across) {
+                if across {
+                    out.1.push(u);
+                } else {
+                    out.0.push(u);
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// `GetSupport(i)`: the surface S1 (0) or S2 (1) the ball rolls on.
     #[must_use]
     pub fn support(&self, i: usize) -> Option<&Surface> {
@@ -1704,6 +1804,11 @@ impl ProceduralBlend {
             count_net_evaluation(k);
         }
         answers
+    }
+
+    /// The net when it answers the current [`NetScope`] (counted as an evaluation).
+    pub(crate) fn net_if_answers(&self, k: &Kernel) -> Option<&BSplineSurface> {
+        self.evaluated_by_net(k).then_some(&self.net)
     }
 
     /// Not upstream (#29960): the domain [`ProceduralBlend::evaluate`] clamps `uv` into:
@@ -3383,5 +3488,56 @@ mod tests {
             let low = segment_distance_lower(p, q);
             assert!(low <= d && low > d * (1.0 - 1e-14), "{p:?} {q:?} {low} {d}");
         }
+    }
+
+    /// A round's net bent at a station, its rails turning there: degree 1 along the rails,
+    /// so each interior knot is a C0 station. The knot is listed where the rails turn by
+    /// more than the check's [`crate::geom::tol::ANG_TOL_DEG`] (the 1.6 degrees of the arch
+    /// running into its leaning sides), and not where they run straight on or turn by less.
+    #[test]
+    fn a_round_is_split_where_its_rails_turn_past_the_checks_angle() {
+        use crate::nurbs::crv_basic::Curve as NlCurve;
+        use crate::nurbs::math::{CPoint, NOW};
+        let k = Kernel::default();
+        let net = |degrees: f64| {
+            let (s, c) = det::sin_cos(degrees.to_radians());
+            let rail = NlCurve::new(
+                vec![
+                    CPoint::new(0.0, 0.0, 0.0, NOW),
+                    CPoint::new(5.0, 0.0, 0.0, NOW),
+                    CPoint::new(5.0 + 5.0 * c, 5.0 * s, 0.0, NOW),
+                ],
+                1,
+                vec![0.0, 0.0, 0.5, 1.0, 1.0],
+            )
+            .unwrap();
+            let mut rail = BSplineCurve::from_gw_nurb(3, &rail);
+            BSplineSurface::create_linear_sweep(&mut rail, Vec3::new(0.0, 0.0, 1.0)).unwrap()
+        };
+        let creases = |degrees: f64| {
+            let s0 = Surface::from(square(0.0));
+            let s1 = Surface::from(square(1.0));
+            let (leader, seed0, seed1) = (line(), line(), line());
+            let input = BlendDefinitionInput {
+                supports: [&s0, &s1],
+                sides: [1.0, 1.0],
+                offsets: [2.0, 2.0],
+                law: None,
+                order: 1,
+                thumbweight: 0.0,
+                leader: &leader,
+                seeds: [&seed0, &seed1],
+                bound: 1e-6,
+                chamfer: None,
+            };
+            let pb = ProceduralBlend::create(&k, &net(degrees), &input, |_, w| w < 1.0).unwrap();
+            let (u, v) = pb.rail_creases().unwrap();
+            u.into_iter().chain(v).collect::<Vec<f64>>()
+        };
+        assert_eq!(creases(1.6), [0.5]);
+        assert_eq!(creases(-1.6), [0.5]);
+        assert_eq!(creases(20.0), [0.5]);
+        assert_eq!(creases(0.0), Vec::<f64>::new());
+        assert_eq!(creases(0.1), Vec::<f64>::new());
     }
 }
