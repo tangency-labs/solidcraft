@@ -236,13 +236,16 @@ fn offset_curve_stays_on_its_side_when_the_curve_moves_past_the_face_point() {
     // Only the distance changed, with the same face point: the side stays, and Flip is the other.
     let mut edit = call(22.0, 5.0);
     edit["link"] = json!(link);
-    is_at(&s, &run(&mut s, "surface.offset_curve", edit.clone()), 30.0);
+    let r = run(&mut s, "surface.offset_curve", edit.clone());
+    is_at(&s, &r, 30.0);
     edit["flip"] = json!(true);
-    is_at(&s, &run(&mut s, "surface.offset_curve", edit), 20.0);
+    let r = run(&mut s, "surface.offset_curve", edit);
+    is_at(&s, &r, 20.0);
     // A face point picked elsewhere picks its own side.
     let mut moved = call(10.0, 5.0);
     moved["link"] = json!(link);
-    is_at(&s, &run(&mut s, "surface.offset_curve", moved), 20.0);
+    let r = run(&mut s, "surface.offset_curve", moved);
+    is_at(&s, &r, 20.0);
 }
 
 /// `link`: an offset curve changed in place keeps its link and 3D curve ids, in one undo step.
