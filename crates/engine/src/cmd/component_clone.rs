@@ -658,6 +658,22 @@ fn flatten_frozen_faces(by_body: &BTreeMap<String, FrozenBodyInfo>) -> BTreeMap<
     flat
 }
 
+/// What the kernel's check refuses `body` for, as the import of its record says it.
+fn needs_repair(name: &str, body: &solidcraft_kernel::Body) -> Vec<solidcraft_kernel::ImportIssue> {
+    let Some(refusal) = body.smlib_refusal() else { return Vec::new() };
+    let kind = if body.is_surface() { "surface" } else { "solid" };
+    let at = refusal.face.map(|f| format!(" (face {})", f + 1)).unwrap_or_default();
+    vec![solidcraft_kernel::ImportIssue {
+        kind: solidcraft_kernel::IssueKind::NeedsRepair,
+        item: None,
+        part: name.to_string(),
+        paths: Vec::new(),
+        faces: usize::from(refusal.face.is_some()),
+        times: 1,
+        detail: format!("{kind} '{name}': needs repair before it can be modelled: {}{at}", refusal.why),
+    }]
+}
+
 #[allow(clippy::too_many_arguments)]
 fn freeze_body_snapshot(
     scratch: &mut Session,
@@ -676,9 +692,11 @@ fn freeze_body_snapshot(
     }
     let offset = source.model_body_offset(base).copied().unwrap_or(solidcraft_doc::IDENTITY);
     let geometry = solidcraft_kernel::transform_matrix(&base.body, offset)?;
-    let exported = solidcraft_kernel::step_export_with_face_ids(&[&geometry], "SolidCraft independent reassigned body")?;
-    let step: std::sync::Arc<str> = exported.text.into();
-    let imported = solidcraft_kernel::step_import_shared(&step)?;
+    // Kept as the kernel's own record, face for face: written to STEP and read back, an imported
+    // body that needs repair came back as another shape, and a large component took minutes
+    // (#35940, #27695).
+    let body = solidcraft_kernel::NativeRecordBody { name: base.name.clone(), body: &geometry, issues: needs_repair(&base.name, &geometry) };
+    let (records, _) = solidcraft_kernel::records_from_bodies(&base.name, &[body])?;
     // From another design it is named as what it is there, an imported body, numbered as
     // the timeline numbers its features ("BodyImport1").
     let feature_name = if origin.other_design {
@@ -691,10 +709,10 @@ fn freeze_body_snapshot(
     let id = scratch.doc_mut().add_feature_in(
         FeatureKind::Import {
             file: format!("{} independent base", base.name),
-            step,
+            step: "".into(),
             components: Vec::new(),
             skip: Vec::new(),
-            records: None,
+            records: Some(records),
             body_index: None,
         },
         Some(&feature_name),
@@ -703,26 +721,10 @@ fn freeze_body_snapshot(
     if let Some(f) = scratch.doc_mut().feature_mut(id) {
         f.body_names = vec![new_name];
     }
-    // The writer identifies each source B-rep face, and the reader retains that STEP
-    // entity on each imported face. No face order or display-mesh correspondence is assumed.
-    let written_faces = exported.face_ids.first().map_or(&[][..], Vec::as_slice);
-    let mut read_faces = BTreeMap::new();
-    if let [body] = imported.bodies.as_slice() {
-        for (index, entity) in body.face_origin.iter().enumerate() {
-            // A STEP face split at a seam does not identify just one imported face.
-            read_faces.entry(*entity).and_modify(|previous| *previous = None).or_insert(Some(index));
-        }
-    }
     let mut destinations = BTreeMap::new();
     for (index, history) in geometry.history().into_iter().flat_map(|h| &h.faces).enumerate() {
         if let [solidcraft_kernel::history::FaceOrigin::Face { operand: 0, face }] = history.origins.as_slice() {
-            let mapped = written_faces
-                .get(index)
-                .filter(|entity| **entity != 0)
-                .and_then(|entity| read_faces.get(entity))
-                .copied()
-                .flatten()
-                .map(|index| format!("F{id}:face:{index}"));
+            let mapped = Some(format!("F{id}:face:{index}"));
             destinations.entry(*face).and_modify(|previous| *previous = None).or_insert(mapped);
         }
     }
