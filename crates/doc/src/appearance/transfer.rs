@@ -94,6 +94,7 @@ struct Transfer<'a> {
     doc: &'a Document,
     origin: &'a NamingOrigin,
     target: &'a str,
+    output: &'a str,
     profile: Option<Look>,
 }
 
@@ -139,9 +140,9 @@ impl Transfer<'_> {
                 }
                 op => {
                     let source = sources.get(&operand)?;
-                    // A kept or trimmed target face continues to use its original appearance.
-                    // In particular a coplanar merge with a tool must not repaint the target.
-                    if matches!(op, Operand::Body(_) | Operand::Historical(_)) && source.body.definition_name() == self.target {
+                    // A face on the same body keeps its assignment. A new split piece
+                    // needs a copy of explicit face paint, but follows its own body look.
+                    if matches!(op, Operand::Body(_) | Operand::Historical(_)) && source.body.definition_name() == self.output {
                         return None;
                     }
                     source.face(face)
@@ -177,11 +178,12 @@ impl Document {
         {
             return Vec::new();
         }
+        let output = body.definition_name();
         let target = match &origin.feature.kind {
             FeatureKind::Combine { target, .. } => target.0.as_str(),
-            _ => body.definition_name(),
+            _ => body.split_from.as_deref().unwrap_or(output),
         };
-        let transfer = Transfer { doc: self, origin, target, profile: profile_look(self, origin, target) };
+        let transfer = Transfer { doc: self, origin, target, output, profile: profile_look(self, origin, target) };
         let mut colors = transfer.colors(lineage, 0);
         if colors.iter().all(Option::is_none) {
             return Vec::new();

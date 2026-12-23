@@ -9902,6 +9902,22 @@ fn face_count_in_color(s: &mut Session, body: &str, color: &str) -> usize {
 }
 
 #[test]
+fn a_split_piece_follows_its_body_repaint_but_keeps_explicit_face_paint() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 10, "body_name": "Plate"}));
+    run(&mut s, "appearance.assign", json!({"bodies": ["Plate"], "color": "#cc542e"}));
+    run(&mut s, "appearance.assign", json!({"body": "Plate", "faces": [[10, 10, 10]], "color": "#297acd"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Slot"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [19, -1], "p1": [21, 21]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Slot", "distance": 10, "operation": "cut", "targets": ["Plate"]}));
+    run(&mut s, "appearance.assign", json!({"bodies": ["Plate (1)"], "color": "#228833"}));
+    assert_eq!(face_count_in_color(&mut s, "Plate (1)", "#228833"), 5);
+    assert_eq!(face_count_in_color(&mut s, "Plate (1)", "#297acd"), 1);
+    assert_eq!(face_count_in_color(&mut s, "Plate", "#cc542e"), 5);
+}
+
+#[test]
 fn combine_transfers_only_the_tool_faces_in_the_same_undo_step() {
     for operation in ["join", "cut"] {
         let mut s = Session::default();
