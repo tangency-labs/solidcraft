@@ -2727,6 +2727,7 @@ struct GapSegment {
 /// A polygon of [`OffsetExecutive::cap_vertex_gaps`]: its corners in order, each side's
 /// curve where it is a curved segment (`None`: straight), its tolerance, its original
 /// vertex and the edge it is closed along.
+#[derive(Clone)]
 struct CapPolygon {
     corners: Vec<Point3>,
     sides: Vec<Option<BSplineCurve>>,
@@ -2886,6 +2887,9 @@ impl OffsetExecutive {
                     .vertex
                     .filter(|_| chain.iter().all(|c| c.vertex == s.vertex));
                 let pinched = chain.iter().any(|c| c.pinched);
+                // A closed chain can still lie along an existing edge of a coplanar face
+                // (a plane and a cylinder wrapping a corner: the cap is a second copy of
+                // the plane on the generator). Rotate that side to last so widen takes it.
                 if corners.len() >= 3 {
                     polygons.push(CapPolygon {
                         corners,
@@ -2899,13 +2903,83 @@ impl OffsetExecutive {
             }
         }
         for polygon in polygons {
-            if let Some(e) = polygon.along.filter(|_| !polygon.pinched) {
-                let mut b = self
-                    .take_offset_brep()
-                    .ok_or_else(|| null("no offset B-rep"))?;
-                let r = Self::widen_face_over_polygon(kernel, &mut b, &polygon, e, notifications);
-                self.set_offset_brep(b);
-                if r? {
+            if !polygon.pinched {
+                let n = polygon.corners.len();
+                // (side, offset edge along it, whether it runs the whole edge)
+                let mut tries: Vec<(usize, EdgeId, bool)> = Vec::new();
+                if let Some(e) = polygon.along {
+                    tries.push((n.saturating_sub(1), e, false));
+                }
+                // A chain closed along an edge it found keeps that route; only a chain
+                // that is already closed can take a side running the whole length of an
+                // existing offset edge.
+                if polygon.along.is_none() {
+                    let b = self.offset_brep().ok_or_else(|| null("no offset B-rep"))?;
+                    for i in 0..n {
+                        if tries.iter().any(|&(j, _, _)| j == i) {
+                            continue;
+                        }
+                        let Some(&p) = polygon.corners.get(i) else {
+                            break;
+                        };
+                        let Some(&q) = polygon.corners.get((i + 1) % n) else {
+                            break;
+                        };
+                        if let Some(e) = along_an_edge(kernel, b, p, q, polygon.tol)? {
+                            // Endpoints on a straight edge are not enough: a plane-section
+                            // bridge can bow away from the edge. The side is along it only
+                            // when it is the chord of that edge, or its control polygon
+                            // lies on the edge.
+                            let on = match polygon.sides.get(i).and_then(|s| s.as_ref()) {
+                                Some(c) => side_on_straight_edge(kernel, b, e, c, polygon.tol)?,
+                                None => true,
+                            };
+                            // This route is only for a polygon that spans the whole edge: a
+                            // polygon already closed beside part of it keeps the face it
+                            // built as before.
+                            let spans = {
+                                let ends = crate::query::edge::edge_vertices(b, e)?;
+                                let [v0, v1] = ends[..] else {
+                                    continue;
+                                };
+                                let (a, c) = (b.vertex(v0)?.point, b.vertex(v1)?.point);
+                                (p.distance(a) <= polygon.tol && q.distance(c) <= polygon.tol)
+                                    || (p.distance(c) <= polygon.tol
+                                        && q.distance(a) <= polygon.tol)
+                            };
+                            if on && spans {
+                                tries.push((i, e, true));
+                            }
+                        }
+                    }
+                }
+                let mut absorbed = false;
+                for (i, e, whole_edge) in tries {
+                    let mut rotated = polygon.clone();
+                    if n > 0 {
+                        let shift = (i + 1) % n;
+                        rotated.corners.rotate_left(shift);
+                        rotated.sides.rotate_left(shift);
+                    }
+                    rotated.along = Some(e);
+                    let mut b = self
+                        .take_offset_brep()
+                        .ok_or_else(|| null("no offset B-rep"))?;
+                    let r = Self::widen_face_over_polygon(
+                        kernel,
+                        &mut b,
+                        &rotated,
+                        e,
+                        whole_edge,
+                        notifications,
+                    );
+                    self.set_offset_brep(b);
+                    if r? {
+                        absorbed = true;
+                        break;
+                    }
+                }
+                if absorbed {
                     continue;
                 }
             }
@@ -2917,14 +2991,19 @@ impl OffsetExecutive {
     /// Not in the fork (#21215): a polygon of [`Self::cap_vertex_gaps`] closed along the
     /// straight edge `along` of an offset face whose plane holds the whole polygon, its
     /// corners and its curved sides' control polygons within its tolerance, with one end of
-    /// the closing stretch at an end vertex `w` of `along` and the other inside it. The
+    /// the closing stretch at an end vertex `w` of `along` and the other inside it, or with
+    /// both ends the two vertices of `along` (the polygon spans the whole edge: a plane and
+    /// a cylinder joined around a corner, the cap coplanar with the plane; a face of its
+    /// own there is a second copy of the plane on the same generator, a spine). The
     /// polygon is then part of that face: the stretch of its boundary along `along` gives
     /// way to the polygon's other sides. The face's other edge at `w` runs on through them
     /// (joined to them and split at each corner), `w` moves to the stretch's other end and
-    /// `along` is trimmed to it. A plane face of its own there would meet the face across a
-    /// stretch where the polygon's curved side runs tangent into `along` (the section of a
-    /// round's offset by the plane, where the round is tangent to a plane that crosses it
-    /// along `along`), which the merge cannot join.
+    /// `along` is trimmed to it, or squeezed out where the stretch was the whole edge. A
+    /// plane face of its own there would meet the face across a stretch where the polygon's
+    /// curved side runs tangent into `along` (the section of a round's offset by the plane,
+    /// where the round is tangent to a plane that crosses it along `along`), which the
+    /// merge cannot join. Only `whole_edge` allows the closing stretch to be the whole
+    /// edge; a polygon already closed along an edge keeps the one-end-inside route.
     ///
     /// Returns whether the face took the polygon; `false` leaves the polygon to its own face.
     ///
@@ -2938,6 +3017,7 @@ impl OffsetExecutive {
         b: &mut Brep,
         polygon: &CapPolygon,
         along: EdgeId,
+        whole_edge: bool,
         notifications: &mut OffsetNotifications<'_>,
     ) -> Result<bool> {
         let CapPolygon {
@@ -2976,7 +3056,9 @@ impl OffsetExecutive {
                 return Ok(false);
             }
         }
-        // the stretch's end at an end vertex of `along`, and its other end inside it
+        // the stretch's end at an end vertex of `along`, and its other end inside it; or
+        // both ends the two vertices of `along` (the polygon spans the whole edge: a plane
+        // and a cylinder that wrap a corner, the cap coplanar with the plane).
         let ends = crate::query::edge::edge_vertices(b, along)?;
         let [v0, v1] = ends[..] else {
             return Ok(false);
@@ -3006,29 +3088,40 @@ impl OffsetExecutive {
         };
         // the sides but the closing stretch, the last
         let sides_before_stretch = n.saturating_sub(1);
-        let (w, inside, path, joints) = match (at_end(start), at_end(end)) {
-            (Some(w), None) => {
-                let mut path = Vec::new();
-                for i in 0..sides_before_stretch {
-                    path.push(side(i)?);
+        let path_from_start = || -> Result<(Vec<BSplineCurve>, Vec<Point3>)> {
+            let mut path = Vec::new();
+            for i in 0..sides_before_stretch {
+                path.push(side(i)?);
+            }
+            let joints: Vec<Point3> = corners.iter().take(sides_before_stretch).copied().collect();
+            Ok((path, joints))
+        };
+        let path_from_end = || -> Result<(Vec<BSplineCurve>, Vec<Point3>)> {
+            let mut path = Vec::new();
+            for i in (0..sides_before_stretch).rev() {
+                if let Some(c) = reversed(Some(side(i)?))? {
+                    path.push(c);
                 }
-                let joints: Vec<Point3> =
-                    corners.iter().take(sides_before_stretch).copied().collect();
-                (w, end, path, joints)
+            }
+            let joints: Vec<Point3> = corners.iter().skip(1).rev().copied().collect();
+            Ok((path, joints))
+        };
+        let (w, inside, path, joints, collapse_along) = match (at_end(start), at_end(end)) {
+            (Some(w), None) => {
+                let (path, joints) = path_from_start()?;
+                (w, end, path, joints, false)
             }
             (None, Some(w)) => {
-                let mut path = Vec::new();
-                for i in (0..sides_before_stretch).rev() {
-                    if let Some(c) = reversed(Some(side(i)?))? {
-                        path.push(c);
-                    }
-                }
-                let joints: Vec<Point3> = corners.iter().skip(1).rev().copied().collect();
-                (w, start, path, joints)
+                let (path, joints) = path_from_end()?;
+                (w, start, path, joints, false)
+            }
+            (Some(w), Some(other)) if whole_edge && w != other => {
+                let (path, joints) = path_from_start()?;
+                (w, end, path, joints, true)
             }
             _ => return Ok(false),
         };
-        if inside.distance(p0) <= tol || inside.distance(p1) <= tol {
+        if !collapse_along && (inside.distance(p0) <= tol || inside.distance(p1) <= tol) {
             return Ok(false);
         }
         let w_point = b.vertex(w)?.point;
@@ -3075,7 +3168,9 @@ impl OffsetExecutive {
         } else {
             Extent1d::from_min_max(along_ivl.min(), at)
         };
-        if keep.length() <= EFF_ZERO * (1.0 + along_ivl.max_dimension()) {
+        let collapse =
+            collapse_along || keep.length() <= EFF_ZERO * (1.0 + along_ivl.max_dimension());
+        if !collapse_along && keep.length() <= EFF_ZERO * (1.0 + along_ivl.max_dimension()) {
             return Ok(false);
         }
         // the other edge runs on from `w` over the path
@@ -3090,10 +3185,12 @@ impl OffsetExecutive {
                 joined.join_with(kernel, false, &mut piece, true, Some(tol))?;
             }
         }
-        trimmed_along.trim(kernel, &mut keep, TrimMode::Notify)?;
-        let new_along = trimmed_along.natural_interval();
-        set_edge_curve(kernel, b, along, trimmed_along, notifications)?;
-        edge::set_interval(b, along, &new_along)?;
+        if !collapse {
+            trimmed_along.trim(kernel, &mut keep, TrimMode::Notify)?;
+            let new_along = trimmed_along.natural_interval();
+            set_edge_curve(kernel, b, along, trimmed_along, notifications)?;
+            edge::set_interval(b, along, &new_along)?;
+        }
         let new_t = joined.natural_interval();
         set_edge_curve(kernel, b, t, joined, notifications)?;
         edge::set_interval(b, t, &new_t)?;
@@ -3158,6 +3255,15 @@ impl OffsetExecutive {
                     Site::default(),
                 ));
             }
+        }
+        if collapse {
+            let mut stores = NotificationStores {
+                records: &mut *notifications.records,
+                attributes: &mut *notifications.attributes,
+                key_of: notifications.result_key_of,
+            };
+            NotifyState::from_kernel_stores(&mut stores)
+                .with_kernel_env(kernel, |kernel, env| squeeze_edge(kernel, b, env, along, w))?;
         }
         Ok(true)
     }
@@ -3613,6 +3719,26 @@ fn along_an_edge(k: &Kernel, b: &Brep, p: Point3, q: Point3, tol: f64) -> Result
         }
     }
     Ok(None)
+}
+
+/// Whether the control polygon of a cap side lies on the straight offset edge `e`.
+fn side_on_straight_edge(
+    k: &Kernel,
+    b: &Brep,
+    e: EdgeId,
+    c: &BSplineCurve,
+    tol: f64,
+) -> Result<bool> {
+    let (points, _) = c.control_polygon()?;
+    if points.is_empty() {
+        return Ok(false);
+    }
+    for &p in &points {
+        if !closest_point(k, b, e, p)?.is_some_and(|cp| cp.distance <= tol) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// One corner's planned edits (see [`OffsetExecutive::split_corner_vertices`]): the
