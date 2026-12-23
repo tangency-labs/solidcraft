@@ -523,7 +523,8 @@ fn a_freecad_file_with_a_drawing_of_its_body_opens() {
     let warned = |sf: &crate::StepFeature| sf.warnings.iter().any(|w| w.contains("drawings are not imported"));
     for reader in READERS {
         let plain = read(BRACKET_FCSTD, "bracket.FCStd", reader);
-        let drawn = read(&bytes, "drawn.FCStd", reader);
+        // Under the same file name: a lone body is named after its file.
+        let drawn = read(&bytes, "bracket.FCStd", reader);
         assert_eq!((plain.import.bodies.len(), drawn.import.bodies.len()), (1, 1), "{reader:?}");
         assert_eq!(drawn.import.bodies[0].name, plain.import.bodies[0].name, "{reader:?}");
         let volume = solidcraft_kernel::measure(&drawn.import.bodies[0].body).unwrap().volume;
