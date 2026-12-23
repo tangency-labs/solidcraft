@@ -27,6 +27,7 @@ fn body_corner(edges: &[&str]) -> BodyPoint {
         centre: false,
         end_of_first: None,
         extreme: None,
+        extreme_along: None,
         path: Vec::new(),
     }
 }
@@ -369,10 +370,23 @@ fn the_dimensions_rules_are_kept_on_reading() {
             match also {
                 "centre" => b["centre"] = json!(true),
                 "end" => b["end_of_first"] = json!("start"),
+                "unit" => b["extreme_along"] = json!([0.6, 0.8, 0]),
+                "long" => b["extreme_along"] = json!([3, 4, 0]),
+                "no side" => {
+                    b["extreme_along"] = json!([1, 0, 0]);
+                    b["extreme"] = Value::Null;
+                }
                 _ => {}
             }
         })
     };
+    // The direction it was picked along (#36404) is a unit direction, of an outermost point only.
+    let long = rule(&linear_id, "the direction an outermost point was picked along is a unit direction");
+    let no_side = rule(&linear_id, "only an outermost point has a direction it was picked along");
+    assert_eq!(
+        [outermost(1, "unit", "horizontal"), outermost(1, "long", "horizontal"), outermost(1, "no side", "horizontal")],
+        ["read".to_string(), long, no_side]
+    );
     let one = rule(&linear_id, "an outermost point is of one named circle or arc");
     let aligned =
         rule(&linear_id, "an outermost point of a circle or an arc is on a dimension measured horizontally, vertically or along a direction");
@@ -795,6 +809,18 @@ fn a_half_way_value_rounds_to_even_whatever_its_conversion_left() {
     }
     // What the shared formatter can't show is written as it always was.
     assert_eq!(reading_label(LabelKind::Length, 1e13, "mm", 1), "10000000000000.0");
+}
+
+#[test]
+fn a_profile_formats_half_way_dimensions_on_their_decimal_digits() {
+    use crate::display_units::DecimalMarker;
+
+    let number = NumberFormat { marker: DecimalMarker::Comma, trailing_zeros: false, ..NumberFormat::default() };
+    let label = |kind, value, places| profiled_label(kind, value, "in", places, LengthFormat::Decimal, number);
+    assert_eq!(label(LabelKind::Length, 9.525, 2), "0,38");
+    assert_eq!(label(LabelKind::Length, 12.7, 2), "0,5");
+    assert_eq!(label(LabelKind::Angle, 7.5_f64.to_radians(), 0), "8°");
+    assert_eq!(label(LabelKind::Angle, 22.5_f64.to_radians(), 2), "22,50°");
 }
 
 /// Fractional inches change a length only where the unit is the inch. The decimal format, and
