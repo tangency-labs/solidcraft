@@ -2380,7 +2380,7 @@ pub fn run() -> eframe::Result {
     // Automatic on Windows whose start-up test found no GPU on Direct3D 12 and passed on OpenGL's
     // (`gpu_probe::opengl_after_d3d12`) starts the window on OpenGL, this launch only; any other
     // launch starts the API it would have.
-    let mut opengl = if probe.software {
+    let opengl = if probe.software {
         None
     } else {
         gpu_probe::window_api(cfg!(target_os = "windows"), backend_launch.backend.as_deref(), probe.adapter.as_deref())
@@ -2388,22 +2388,18 @@ pub fn run() -> eframe::Result {
     if let Some(api) = opengl {
         log::info!("graphics: Direct3D 12 can't use the GPU here; starting {api} on {}", probe.adapter.as_deref().unwrap_or_default());
     }
-    let mut gl_auto_finish = probe.gl_auto_finish;
+    let mut start = gpu_probe::Start { software: cpu_renderer, tried_software: cpu_renderer, opengl, gl_auto_finish: probe.gl_auto_finish };
     // The 32-bit app: the software renderer is Direct3D 12 too, so test it before the window needs
     // it. OpenGL takes over when that draws instead; when neither does, say so rather than crash.
     if startup::PROGRAM_32_BIT && cpu_renderer && !backend_override {
-        match gpu_probe::run_software() {
-            gpu_probe::Outcome::Failed(why) => return no_window(eframe::Error::AppCreation(why.into()), true, settings.as_deref(), None),
-            outcome => {
-                if let Some(auto_finish) = gpu_probe::on_opengl(&outcome) {
-                    log::warn!("graphics: the software renderer can't draw in the 32-bit app; starting OpenGL");
-                    (cpu_renderer, opengl, gl_auto_finish) = (false, Some(gpu_probe::OPENGL), auto_finish);
-                }
-            }
-        }
+        start = match start.after_software_test(gpu_probe::run_software()) {
+            Ok(start) => start,
+            Err(why) => return no_window(eframe::Error::AppCreation(why.into()), true, settings.as_deref(), None),
+        };
     }
-    let mut wgpu_options = wgpu_options(cpu_renderer, opengl.or(backend_launch.backend.as_deref()));
-    if gl_auto_finish && !cpu_renderer {
+    let cpu_renderer = start.software;
+    let mut wgpu_options = wgpu_options(cpu_renderer, start.opengl.or(backend_launch.backend.as_deref()));
+    if start.gl_auto_finish && !cpu_renderer {
         log::info!("graphics: OpenGL fences timed out during start-up test; using AutoFinish fence behaviour");
         gpu_probe::apply_gl_auto_finish(&mut wgpu_options);
     }
@@ -2924,7 +2920,9 @@ pub fn run() -> eframe::Result {
         app.leave();
     }
     match result {
-        Err(e) if !created.load(std::sync::atomic::Ordering::SeqCst) => no_window(e, cpu_renderer, settings.as_deref(), backend_attempt.as_ref()),
+        Err(e) if !created.load(std::sync::atomic::Ordering::SeqCst) => {
+            no_window(e, start.tried_software, settings.as_deref(), backend_attempt.as_ref())
+        }
         r => r,
     }
 }

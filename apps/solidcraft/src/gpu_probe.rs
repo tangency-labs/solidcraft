@@ -35,7 +35,8 @@ use std::time::{Duration, Instant};
 pub const ARG: &str = "--gpu-probe";
 /// `off`: no test; `always`: test even when a result is kept.
 pub const ENV: &str = "SOLIDCRAFT_GPU_PROBE";
-/// Tests only: the child `crash`es, `hang`s, `fail`s or `pass`es without touching the GPU.
+/// Tests only: the child `crash`es, `hang`s, `fail`s or `pass`es (`pass-gl`: on OpenGL) without
+/// touching the GPU.
 pub const FAKE_ENV: &str = "SOLIDCRAFT_GPU_PROBE_FAKE";
 /// How long the child may take, in milliseconds ([`TIMEOUT`] when unset).
 pub const TIMEOUT_ENV: &str = "SOLIDCRAFT_GPU_PROBE_TIMEOUT_MS";
@@ -284,6 +285,9 @@ pub fn opengl_after_failure(program_32_bit: bool, backend: Option<&str>) -> bool
 /// The test of the software renderer, for the 32-bit Windows program ([`opengl_after_failure`]).
 /// Not kept: it runs only on the launches that would draw with it.
 pub fn run_software() -> Outcome {
+    if Mode::read(std::env::var(ENV).ok().as_deref()) == Mode::Off {
+        return Outcome::Unavailable("the start-up test is off".into());
+    }
     let timeout = timeout(std::env::var(TIMEOUT_ENV).ok().as_deref());
     match std::env::current_exe() {
         Ok(exe) => {
@@ -295,14 +299,34 @@ pub fn run_software() -> Outcome {
     }
 }
 
-/// `Some` when the test passed on OpenGL: whether it needs `GlFenceBehavior::AutoFinish`.
-pub fn on_opengl(outcome: &Outcome) -> Option<bool> {
-    let (adapter, auto_finish) = match outcome {
-        Outcome::Passed(adapter) => (adapter, false),
-        Outcome::PassedAutoFinish(adapter) => (adapter, true),
-        _ => return None,
-    };
-    window_api(true, None, Some(adapter)).map(|_| auto_finish)
+/// How the window starts, once the tests are done.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Start {
+    /// On the software renderer.
+    pub software: bool,
+    /// This launch is the software one, also when OpenGL then took its place: a window that fails
+    /// is reported (`no_window`), not started on software again, which would end up here without
+    /// end.
+    pub tried_software: bool,
+    /// The API in place of the chosen one ([`window_api`]).
+    pub opengl: Option<&'static str>,
+    pub gl_auto_finish: bool,
+}
+
+impl Start {
+    /// The 32-bit program's software launch after its test ([`run_software`]): on OpenGL when that
+    /// is what drew, else as it was. `Err`: nothing draws, and why.
+    pub fn after_software_test(self, outcome: Outcome) -> Result<Self, String> {
+        let (adapter, gl_auto_finish) = match outcome {
+            Outcome::Passed(adapter) => (adapter, false),
+            Outcome::PassedAutoFinish(adapter) => (adapter, true),
+            Outcome::Failed(why) => return Err(why),
+            Outcome::Hung(_) | Outcome::Unavailable(_) => return Ok(self),
+        };
+        let Some(api) = window_api(true, None, Some(&adapter)) else { return Ok(self) };
+        log::warn!("graphics: the software renderer can't draw in the 32-bit app; starting {api} on {adapter}");
+        Ok(Self { software: false, opengl: Some(api), gl_auto_finish, ..self })
+    }
 }
 
 /// The start-up test for this launch, before the window's graphics device: `backend` is the API
@@ -641,6 +665,10 @@ pub fn child(args: &[String], adapter: Option<&str>, options: impl Fn(Option<&st
         }
         Some("pass") => {
             say("ok fake adapter".into());
+            std::process::exit(0);
+        }
+        Some("pass-gl") => {
+            say("ok Gl fake adapter".into());
             std::process::exit(0);
         }
         _ => {}
@@ -1091,11 +1119,23 @@ mod tests {
         for chosen in ["dx12", "vulkan", "gl"] {
             assert!(!opengl_after_failure(true, Some(chosen)), "{chosen} was chosen");
         }
+    }
+
+    /// The 32-bit program's software launch: OpenGL when that drew, software as before when that
+    /// did, and the reason when nothing did.
+    #[test]
+    fn the_software_launch_starts_on_what_drew() {
+        let software = Start { software: true, tried_software: true, opengl: None, gl_auto_finish: false };
         let gl = "Gl Intel(R) HD Graphics 5500 [8086:1616] IntegratedGpu driver x".to_string();
-        assert_eq!(on_opengl(&Outcome::Passed(gl.clone())), Some(false));
-        assert_eq!(on_opengl(&Outcome::PassedAutoFinish(gl)), Some(true));
-        assert_eq!(on_opengl(&Outcome::Passed("Dx12 Microsoft Basic Render Driver [1414:008c] Cpu driver x".into())), None);
-        assert_eq!(on_opengl(&Outcome::Failed("Gl refused".into())), None);
+        let on_gl = Start { software: false, opengl: Some(OPENGL), ..software };
+        // The test draws without a window, so the window can still fail: that is reported, as
+        // another software launch would come back here without end.
+        assert!(on_gl.tried_software);
+        assert_eq!(software.after_software_test(Outcome::Passed(gl.clone())), Ok(on_gl));
+        assert_eq!(software.after_software_test(Outcome::PassedAutoFinish(gl)), Ok(Start { gl_auto_finish: true, ..on_gl }));
+        assert_eq!(software.after_software_test(Outcome::Passed(warp().summary())), Ok(software));
+        assert_eq!(software.after_software_test(Outcome::Unavailable("off".into())), Ok(software));
+        assert_eq!(software.after_software_test(Outcome::Failed("refused".into())), Err("refused".into()));
     }
 
     /// A chosen API (or the software renderer), and macOS and Linux, never take the OpenGL step:
