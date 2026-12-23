@@ -556,16 +556,15 @@ impl JsonSchema for SheetParam {
     }
 }
 
-/// A saved view, by its id as `drawing.inspect` lists it.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct ViewIdParam(pub u64);
+/// A view in the open drawing, by id, saved Browser name, printed label text, or structural label.
+/// Ids take priority; text is trimmed, case-sensitive, and unambiguous across all forms.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(transparent)]
+pub struct ViewIdParam(pub String);
 
-impl<'de> Deserialize<'de> for ViewIdParam {
-    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        match Value::deserialize(d)? {
-            Value::String(s) => solidcraft_doc::ids::decode(&s).map(ViewIdParam).ok_or_else(|| serde::de::Error::custom("must be a view's id")),
-            _ => Err(serde::de::Error::custom("must be a view's id")),
-        }
+impl ViewIdParam {
+    pub(crate) fn resolve(&self, s: &crate::Session, cmd: &str) -> crate::Result<u64> {
+        crate::cmd::resolve_view_label(s, cmd, &self.0)
     }
 }
 
@@ -574,7 +573,7 @@ impl JsonSchema for ViewIdParam {
         "DrawingViewId".into()
     }
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
-        json_schema!({"description": "A view's id: 13 characters of lowercase Crockford base32.", "type": "string", "pattern": "^[0-9a-hjkmnp-tv-z]{13}$"})
+        json_schema!({"description": "An existing view id (priority), saved Browser name, printed label text (e.g. B-B), or structural label (e.g. Section of Front) in the open drawing. Text is trimmed, case-sensitive, and must identify exactly one view across all forms.", "type": "string"})
     }
 }
 
@@ -608,6 +607,7 @@ impl JsonSchema for PlaceParam {
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct InspectParams {
+    /// An existing view id (priority), saved Browser name, printed label text, or structural label in the open drawing; text is trimmed, case-sensitive, and must identify exactly one view across all forms.
     pub view: ViewIdParam,
 }
 
@@ -616,6 +616,7 @@ pub struct InspectParams {
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct EditParams {
+    /// An existing view id (priority), saved Browser name, printed label text, or structural label in the open drawing; text is trimmed, case-sensitive, and must identify exactly one view across all forms.
     pub view: ViewIdParam,
     pub set: ViewSet,
 }
@@ -1082,6 +1083,7 @@ pub struct StandardResult {
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct MoveParams {
+    /// An existing view id (priority), saved Browser name, printed label text, or structural label in the open drawing; text is trimmed, case-sensitive, and must identify exactly one view across all forms.
     pub view: ViewIdParam,
     /// The sheet, by id or name.
     #[serde(deserialize_with = "super::drawing_sheet::sheet_ref")]
@@ -1100,6 +1102,7 @@ pub struct MoveParams {
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct ViewMoveParams {
+    /// An existing view id (priority), saved Browser name, printed label text, or structural label in the open drawing; text is trimmed, case-sensitive, and must identify exactly one view across all forms.
     pub view: ViewIdParam,
     /// Where its centre is dragged to, in paper millimetres from the sheet's lower-left corner.
     pub to_mm: Point2,
@@ -1129,6 +1132,7 @@ pub struct ViewMoveResult {
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct CopyParams {
+    /// An existing view id (priority), saved Browser name, printed label text, or structural label in the open drawing; text is trimmed, case-sensitive, and must identify exactly one view across all forms.
     pub view: ViewIdParam,
     /// The sheet, by id or name.
     #[serde(deserialize_with = "super::drawing_sheet::sheet_ref")]
@@ -1225,6 +1229,7 @@ pub struct BaseParams {
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct ProjectedParams {
+    /// An existing view id (priority), saved Browser name, printed label text, or structural label in the open drawing; text is trimmed, case-sensitive, and must identify exactly one view across all forms.
     pub parent: ViewIdParam,
     pub side: SideParam,
     /// Where it sits (when not given, lined up with its parent, a gap past the parent's boundary).
@@ -1253,6 +1258,7 @@ pub enum AuxiliaryMode {
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct AuxiliaryParams {
+    /// An existing view id (priority), saved Browser name, printed label text, or structural label in the open drawing; text is trimmed, case-sensitive, and must identify exactly one view across all forms.
     pub parent: ViewIdParam,
     /// `folded` (when not given): the view looks square to the edge or along the normal of an
     /// edge-on face, as its parent folds. `along_reference`: the view looks along the edge (seen
@@ -1411,6 +1417,7 @@ impl JsonSchema for AxonometryParam {
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct ProjectionForParams {
+    /// An existing view id (priority), saved Browser name, printed label text, or structural label in the open drawing; text is trimmed, case-sensitive, and must identify exactly one view across all forms.
     pub parent: ViewIdParam,
     /// The point, in paper millimetres from the parent's centre: `[dx, dy]`, each at most 10000
     /// either way.
@@ -1452,6 +1459,7 @@ pub struct ProjectionForResult {
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct DetailParams {
+    /// An existing view id (priority), saved Browser name, printed label text, or structural label in the open drawing; text is trimmed, case-sensitive, and must identify exactly one view across all forms.
     pub parent: ViewIdParam,
     /// The region on the parent's plane, in model millimetres from its origin (give this or
     /// `boundary_mm`).
@@ -1505,6 +1513,7 @@ impl From<DetailBoundary> for DetailBoundaryResult {
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct SectionParams {
+    /// An existing view id (priority), saved Browser name, printed label text, or structural label in the open drawing; text is trimmed, case-sensitive, and must identify exactly one view across all forms.
     pub parent: ViewIdParam,
     /// The cutting line on the parent's plane, in model millimetres from its origin (give this or
     /// `line_mm`).
