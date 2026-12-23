@@ -750,6 +750,95 @@ fn circular_body_pattern_direction_controls_preview_and_survive_reopening() {
     assert_eq!(params["params"]["reversed"], false, "the reopened body pattern can change direction again");
 }
 
+/// #36068: a Rectangular Pattern of bodies set by Quantity and Total Length takes no negative
+/// length, so each direction has Flip direction, as a pattern of features has. It is off until
+/// clicked, the preview goes where the applied copies do, and editing the pattern keeps it.
+#[test]
+fn rectangular_body_pattern_total_length_flips_each_direction_and_survives_reopening() {
+    use solidcraft_engine::doc::{FeatureKind, PatternDistance, PatternKind};
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"body_name":"Block"})).unwrap();
+    h.app.session.selection = vec![Sel::Body { name: "Block".into() }];
+    h.step(&json!({"start":"solid.pattern.rectangular"})).unwrap();
+    let d = h.app.dialog.as_mut().unwrap();
+    assert_eq!(d.inputs[0].accept, crate::selection::BODIES);
+    d.inputs[1].items = vec![Sel::Axis { name: "X".into(), feature: None }];
+    d.inputs[2].items = vec![Sel::Axis { name: "Y".into(), feature: None }];
+    d.extra.insert("distance1".into(), json!("count_total"));
+    d.extra.insert("distance2".into(), json!("count_total"));
+    let Kind::PatternRect { count, extent, count2, extent2, .. } = &mut d.kind else { panic!("rectangular pattern dialog") };
+    (*count, *extent, *count2, *extent2) = ("3".into(), "59.74 mm".into(), "2".into(), "40 mm".into());
+    let before = h.app.session.doc.to_json();
+    h.frames(3);
+    let (_, params) = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap().remove(0);
+    for key in ["reversed", "reversed2"] {
+        assert_ne!(params[key], true, "off until it is clicked: {params}");
+    }
+    for row in ["dialog:row:Alignment", "dialog:row:Alignment 2"] {
+        assert!(crate::scenario::rect_of(row).is_some(), "a pattern of bodies shows {row}");
+    }
+    for handle in ["dialog:Alignment:Flip direction", "dialog:Alignment 2:Flip direction"] {
+        h.step(&json!({"click":{"handle":handle}})).unwrap();
+    }
+    let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    let (command, params) = commands[0].clone();
+    assert_eq!(params["bodies"], json!(["Block"]));
+    assert_eq!((&params["distance1"], &params["extent1"], &params["reversed"]), (&json!("count_total"), &json!("59.74 mm"), &json!(true)));
+    assert_eq!((&params["distance2"], &params["extent2"], &params["reversed2"]), (&json!("count_total"), &json!("40 mm"), &json!(true)));
+    wait_feature_preview(&mut h);
+    // The seed fills 0 to 10 mm each way. The copies end 59.74 mm and 40 mm back from its far
+    // sides: at x = 10 - 59.74 and y = 10 - 40.
+    let low = |state: &solidcraft_engine::doc::ModelState| {
+        state.bodies.iter().map(|b| b.mesh().bounds().min).fold([f64::INFINITY; 2], |low, min| [low[0].min(min.x), low[1].min(min.y)])
+    };
+    let preview = h.app.session.preview_world(&commands).unwrap();
+    let previewed = low(&preview.after);
+    assert_eq!(preview.after.bodies.len(), 6);
+    assert!((previewed[0] + 49.74).abs() < 1e-6 && (previewed[1] + 30.0).abs() < 1e-6, "{previewed:?}");
+    h.step(&json!({"key":"Escape"})).unwrap();
+    h.frames(3);
+    assert_eq!(h.app.session.doc.to_json(), before, "Cancel keeps the source design");
+
+    h.app.run(&command, params).unwrap();
+    let applied = h.app.session.world_state().unwrap();
+    assert_eq!(applied.bodies.len(), 6);
+    assert_eq!(low(&applied), previewed, "the result is where the preview was");
+
+    // Reopened and redefined with nothing changed, both directions stay flipped.
+    let id = h.app.session.doc.features.last().unwrap().id;
+    h.app.dialog = crate::dialogs::for_feature(&h.app, id, None);
+    h.frames(3);
+    let (edit, params) = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap().remove(0);
+    assert_eq!(edit, "timeline.redefine");
+    h.app.dialog = None;
+    h.app.run(&edit, params).unwrap();
+    let kind = &h.app.session.doc.feature(id).unwrap().kind;
+    assert!(
+        matches!(
+            kind,
+            FeatureKind::Pattern {
+                pattern: PatternKind::Rectangular {
+                    distance1: PatternDistance::CountTotal,
+                    distance2: PatternDistance::CountTotal,
+                    reversed: true,
+                    reversed2: true,
+                    ..
+                },
+                ..
+            }
+        ),
+        "{kind:?}"
+    );
+    assert_eq!(low(&h.app.session.world_state().unwrap()), previewed);
+
+    // And one direction can be turned back on its own.
+    h.app.dialog = crate::dialogs::for_feature(&h.app, id, None);
+    h.frames(3);
+    h.step(&json!({"click":{"handle":"dialog:Alignment:Flip direction"}})).unwrap();
+    let (_, params) = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap().remove(0);
+    assert_eq!((&params["params"]["reversed"], &params["params"]["reversed2"]), (&json!(false), &json!(true)));
+}
+
 #[track_caller]
 fn wait_feature_preview(h: &mut crate::scenario::Harness) {
     // A large faceted thread can outlive 300 UI frames on a busy CI host. This checks
@@ -3751,7 +3840,14 @@ fn surface_fillet_and_chamfer_dialogs_pick_a_face_on_each_side() {
         let Kind::Surface(k) = kind else { panic!("expected a surface dialog") };
         (k.clone(), crate::dialogs_surface::commands(&app, &k, &inputs, &extra).unwrap().remove(0))
     };
-    let fillet = FeatureKind::SurfaceFillet { a: a.clone(), b: b.clone(), radius: "3 mm".into(), trim: FilletTrim::First, extend: true };
+    let fillet = FeatureKind::SurfaceFillet {
+        a: a.clone(),
+        b: b.clone(),
+        radius: "3 mm".into(),
+        trim: FilletTrim::First,
+        extend: true,
+        section: Default::default(),
+    };
     let (k, (id, p)) = edit(&fillet);
     assert!(matches!(k, Surf::Fillet { trim: 1, extend: true, .. }));
     assert_eq!(id, "surface.fillet");

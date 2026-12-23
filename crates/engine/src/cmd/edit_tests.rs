@@ -1668,6 +1668,60 @@ fn timeline_keys_prefer_exact_case_and_refuse_an_ambiguous_fallback() {
     assert_eq!(run(&mut s, "timeline.inspect", json!({"feature": "FIRST"}))["name"], "First");
 }
 
+/// `timeline.group` without `parent` makes the folder inside the innermost folder that holds all
+/// it is given; at the top level it would split that folder, and was refused (#35975). `null` is
+/// the top level, and a refusal names the folder that would be split.
+#[test]
+fn a_folder_of_features_inside_a_folder_nests_there() {
+    let mut s = four_boxes();
+    let ids: Vec<u64> = s.doc.features.iter().map(|feature| feature.id).collect();
+    let held = |s: &Session, id: ObjectId| {
+        let folder = s.doc.timeline_groups.iter().find(|folder| folder.id == id).unwrap();
+        (folder.parent, folder.features.clone())
+    };
+    let outer = new_folder(&mut s, json!({"name": "Outer", "features": ids}));
+    assert_eq!(held(&s, outer), (None, ids.clone()), "features in no folder: the top level");
+
+    let before = s.doc.clone();
+    let undo = s.undo.len();
+    let error = s.execute("timeline.group", &json!({"features": ["Second", "Third"], "parent": null})).unwrap_err().to_string();
+    assert!(error.contains("would split timeline folder `Outer`"), "{error}");
+    assert_eq!((&s.doc, s.undo.len()), (&before, undo), "a refused folder changes nothing");
+
+    let made = run(&mut s, "timeline.group", json!({"name": "Inner", "features": ["Second", "Third"]}));
+    let inner = ObjectId::from_json(&made["group"]).unwrap();
+    assert_eq!(made["parent"], json!(outer), "the reply names the folder it went in");
+    assert_eq!(held(&s, inner), (Some(outer), vec![ids[1], ids[2]]));
+    assert_eq!(held(&s, outer), (None, vec![ids[0], ids[3]]));
+    assert_eq!(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap().timeline_groups, s.doc.timeline_groups);
+
+    // One feature of the inner folder goes in that one; one of each folder, in the outer one.
+    let deepest = new_folder(&mut s, json!({"features": ["Third"]}));
+    assert_eq!(held(&s, deepest), (Some(inner), vec![ids[2]]));
+    run(&mut s, "edit.undo", json!({}));
+    let across = new_folder(&mut s, json!({"features": ["Third", "Fourth"]}));
+    assert_eq!(held(&s, across), (Some(outer), vec![ids[2], ids[3]]));
+    assert_eq!(held(&s, inner), (Some(outer), vec![ids[1]]));
+    run(&mut s, "edit.undo", json!({}));
+
+    // All a folder's features: a folder inside it that holds them. A folder: one around it, there.
+    let whole = new_folder(&mut s, json!({"features": ["Second", "Third"]}));
+    assert_eq!((held(&s, whole), held(&s, inner)), ((Some(inner), vec![ids[1], ids[2]]), (Some(outer), vec![])));
+    run(&mut s, "edit.undo", json!({}));
+    let around = new_folder(&mut s, json!({"groups": [inner]}));
+    assert_eq!((held(&s, around).0, held(&s, inner).0), (Some(outer), Some(around)));
+    run(&mut s, "edit.undo", json!({}));
+
+    // The features at a folder's end can still leave it for the top level.
+    let out = new_folder(&mut s, json!({"features": ["Fourth"], "parent": null}));
+    assert_eq!(held(&s, out), (None, vec![ids[3]]));
+    assert_eq!(held(&s, outer), (None, vec![ids[0]]));
+
+    // Features that are not next to each other are refused as before, not as a split.
+    let error = s.execute("timeline.group", &json!({"name": "Gap", "features": ["First", "Third"]})).unwrap_err().to_string();
+    assert!(error.contains("`Gap` must contain one contiguous run"), "{error}");
+}
+
 /// `timeline.delete {groups}` deletes a folder with its features and nested folders in one undo
 /// step; other folders and features stay, and `timeline.ungroup` still keeps the features (#7219).
 #[test]
@@ -2980,6 +3034,30 @@ fn a_fillet_on_a_spline_edge_fits_a_window_threads_stack() {
         .unwrap()
         .join();
     assert!(built.is_ok());
+}
+
+/// Deleting a timeline folder takes the joints in it, so it takes their motion study keys and
+/// hidden marks too (as Delete Joint does). A hidden mark left on the deleted joint's number is
+/// saved with the design and would hide a joint made later that is given the same number.
+#[test]
+fn deleting_a_folder_takes_its_joints_study_keys_and_hidden_marks() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name":"Part"}));
+    let joint = run(&mut s, "joint.as_built", json!({"type":"revolute", "a":0, "b":"Part", "name":"Hinge"}))["joint"].as_u64().unwrap();
+    run(&mut s, "motion.study", json!({"name":"Swing", "steps":10, "keys":[{"joint":"Hinge", "points":[[0, 0], [10, 90]]}]}));
+    run(&mut s, "browser.visibility", json!({"joints":["Hinge"], "visible":false}));
+    let folder = new_folder(&mut s, json!({"name":"Mech", "joints":["Hinge"]}));
+    assert!(s.visibility.hidden_joints.contains(&joint));
+    run(&mut s, "timeline.delete", json!({"groups":[folder]}));
+    assert!(s.doc.assembly.joints.is_empty(), "the folder's joint is deleted");
+    let keys = run(&mut s, "motion.list", json!({}))["studies"][0]["keys"].clone();
+    assert_eq!(keys, json!([]), "the study still keys the deleted joint");
+    assert!(!s.visibility.hidden_joints.contains(&joint), "the deleted joint is still marked hidden");
+    // One undo brings the joint back with its key and its hidden mark.
+    run(&mut s, "edit.undo", json!({}));
+    let keys = run(&mut s, "motion.list", json!({}))["studies"][0]["keys"].clone();
+    assert_eq!(keys[0]["joint_name"], "Hinge", "{keys}");
+    assert!(s.visibility.hidden_joints.contains(&joint), "undo keeps the hidden mark");
 }
 
 #[test]
