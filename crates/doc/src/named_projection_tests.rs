@@ -1897,7 +1897,14 @@ fn numbered_edges_and_corners_saved_past_the_naming_limit_are_found_as_they_were
         saved = saved.replace(&names[i], &edges[i]);
     }
     assert!(!saved.contains("F401:") && !saved.contains("F402:"), "{saved}");
-    let saved = serde_json::from_str(&saved).unwrap();
+    let mut saved: serde_json::Value = serde_json::from_str(&saved).unwrap();
+    // A saved end lists its edges in the order of their names.
+    for curve in saved["curves"].as_array_mut().unwrap() {
+        for end in ["start", "end"] {
+            curve[end].as_array_mut().unwrap().sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+        }
+    }
+    let saved = serde_json::from_value(saved).unwrap();
     let (again, _) = source.resolve_bound(&state, false, Some(&saved)).unwrap();
     for curve in 0..4 {
         let quarter = crate::forms::support::BoundaryCoordinate { curve, fraction: 0.25 };

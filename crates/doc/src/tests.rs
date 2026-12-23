@@ -2392,7 +2392,8 @@ fn a_numbered_body_is_not_kept_once_its_number_is_reserved() {
 }
 
 /// A body taken back from a saved model counts as deep in the chain of names as it is now, so one
-/// feature fewer before it brings the bodies after it back under the limit.
+/// feature fewer before it brings the bodies after it back under the limit. A coil shows it: with no
+/// exact history, its faces are named by position past the limit.
 #[test]
 fn a_reopened_body_counts_in_the_naming_depth_as_it_stands() {
     let mut doc = Document::new("reopened at the limit");
@@ -2402,7 +2403,10 @@ fn a_reopened_body_counts_in_the_naming_depth_as_it_stands() {
     }
     boxed(&mut doc, 0, "Near", 0.0, &["Near"]);
     boxed(&mut doc, 0, "Other", 40.0, &["Other"]);
-    boxed(&mut doc, 0, "Last", 80.0, &["Last"]);
+    let coil = serde_json::json!({"type": "coil", "base": [80.0, 0.0, 0.0], "axis": [0.0, 0.0, 1.0], "diameter": "6", "pitch": "4", "turns": "1", "section_size": "2", "section": "square", "operation": "new_body"});
+    add_in(&mut doc, 0, "Last", coil);
+    let last = doc.find_feature("Last").unwrap().id;
+    doc.feature_mut(last).unwrap().body_names = vec!["Last".into()];
     let mut m = Model::new();
     m.evaluate(&doc);
     no_errors(&m);
