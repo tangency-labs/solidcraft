@@ -156,7 +156,7 @@ offset moves the bend in.
 A Form edit that lays a band two faces wide along selected cage edges, so that the surface turns
 there in a tight round whose size the band's width sets.
 
-Every point keeps its place, and the new points stand beside the edge, on the edges that cross it.
+Every point keeps its place. Along a straight chain the new points stand beside the edge, on the edges that cross it; where selected edges meet in a corner, a new point can also lie inside a face.
 Compare a crease, which makes the edge sharp, and Chamfer and Fillet, which cut the edge of an
 exact solid.
 
