@@ -2366,7 +2366,8 @@ impl CancelToken {
     /// [`Self::after_polls`], [`Self::with_fuel`], or a proof observer), here or in a token
     /// it was joined with: work polled on several threads at once would count its polls in
     /// another order, so such work runs on one thread.
-    pub(crate) fn counts_polls(&self) -> bool {
+    #[must_use]
+    pub fn counts_polls(&self) -> bool {
         self.polls.is_some()
             || self.observer.is_some()
             || self.also.as_deref().is_some_and(CancelToken::counts_polls)
