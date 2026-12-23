@@ -2979,6 +2979,14 @@ fn read_only_inspection_requests_bypass_hold_while_file_load_waits() {
     let (faces_req, _) = crate::control::ControlRequest::new("engine.execute", json!({"command": "model.faces", "params": {"body": "Body1"}}));
     let (sketch_inspect, _) = crate::control::ControlRequest::new("engine.execute", json!({"command": "sketch.inspect", "params": {}}));
     let (joint_inspect, _) = crate::control::ControlRequest::new("engine.execute", json!({"command": "joint.inspect", "params": {}}));
+    let (timeline_inspect, _) =
+        crate::control::ControlRequest::new("engine.execute", json!({"command": "timeline.inspect", "params": {"feature": 1}}));
+    let (params_list, _) = crate::control::ControlRequest::new("engine.execute", json!({"command": "parameters.list", "params": {}}));
+    let (material_inspect, _) =
+        crate::control::ControlRequest::new("engine.execute", json!({"command": "material.inspect", "params": {"material": "Steel"}}));
+    let (browser_find, _) = crate::control::ControlRequest::new("engine.execute", json!({"command": "browser.find", "params": {"text": "plate"}}));
+    let (body_features, _) = crate::control::ControlRequest::new("engine.execute", json!({"command": "model.body_features", "params": {}}));
+    let (model_threads, _) = crate::control::ControlRequest::new("engine.execute", json!({"command": "model.threads", "params": {}}));
     let (mutate_box, _) = crate::control::ControlRequest::new("engine.execute", json!({"command": "solid.box", "params": {}}));
     let (open_req, _) = crate::control::ControlRequest::new("engine.execute", json!({"command": "doc.open", "params": {"path": "a.sc"}}));
     let (plugin_cmd, _) = crate::control::ControlRequest::new("engine.execute", json!({"command": "acme.gear", "params": {}}));
@@ -2995,6 +3003,16 @@ fn read_only_inspection_requests_bypass_hold_while_file_load_waits() {
     assert!(crate::control_job::is_read_only_request(&faces_req));
     assert!(crate::control_job::is_read_only_request(&sketch_inspect));
     assert!(crate::control_job::is_read_only_request(&joint_inspect));
+    for req in [&timeline_inspect, &params_list, &material_inspect, &browser_find, &body_features, &model_threads] {
+        assert!(crate::control_job::is_read_only_request(req));
+        assert!(crate::control_job::reads_design_contents(req));
+        assert!(!w.app.request_must_hold(req, true, false));
+    }
+    // Commands that mutate session or viewport state stay classified as non-read-only.
+    for cmd in ["inspect.interference", "inspect.thickness", "inspect.draft", "inspect.curvature_comb", "inspect.curvature_map"] {
+        let (req, _) = crate::control::ControlRequest::new("engine.execute", json!({"command": cmd, "params": {}}));
+        assert!(!crate::control_job::is_read_only_request(&req), "{cmd}");
+    }
     assert!(!crate::control_job::is_read_only_request(&mutate_box));
     assert!(!crate::control_job::is_read_only_request(&open_req));
     // A plugin command may change the design: it waits for the load like any change.

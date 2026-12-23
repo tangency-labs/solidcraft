@@ -104,6 +104,10 @@ pub struct FilletLaw {
     pub section: RoundSection,
     /// Not upstream: where the round's trace stops past the edge ([`RunOn::Held`] by default).
     pub run_on: RunOn,
+    /// Not upstream: the law stays on its edge's own parameter even where it has no corner
+    /// inside that edge ([`FilletLaw::along_arc_length`] declines it): a piece of a chain
+    /// whose law has a corner on some piece.
+    pub keeps_parameter: bool,
 }
 
 impl FilletLaw {
@@ -118,6 +122,7 @@ impl FilletLaw {
             extended: None,
             section: RoundSection::RollingBall,
             run_on: RunOn::Held,
+            keeps_parameter: false,
         }
     }
 
@@ -132,6 +137,13 @@ impl FilletLaw {
     #[must_use]
     pub const fn with_run_on(mut self, run_on: RunOn) -> Self {
         self.run_on = run_on;
+        self
+    }
+
+    /// This law staying on its edge's parameter ([`Self::keeps_parameter`]).
+    #[must_use]
+    pub fn keeping_parameter(mut self) -> Self {
+        self.keeps_parameter = true;
         self
     }
 

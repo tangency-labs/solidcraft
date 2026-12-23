@@ -65,11 +65,12 @@ impl ComponentTracks {
         }
         let f = &session.doc.features[i];
         let results = &session.model.results;
+        let before_state = self.states.get(&f.id).and_then(|&(before, _)| before.map(|b| results[b].state.as_ref()));
         let states = self
             .states
             .get(&f.id)
             .map(|&(before, after)| (before.map_or(&[][..], |b| results[b].state.bodies.as_slice()), results[after].state.bodies.as_slice()));
-        let affected = affected_components(&session.doc, f, states, Some(final_state));
+        let affected = affected_components(&session.doc, f, states, before_state, Some(final_state));
         for &cid in &affected {
             let first = self.first_use.entry(cid).or_insert(i);
             *first = (*first).min(i);
@@ -2195,7 +2196,7 @@ pub fn feature_affected_components(doc: &Document, model: Option<&Model>, f: &Fe
     let after = model.and_then(|m| m.result(f.id));
     let states = before.as_ref().zip(after).map(|(a, b)| (a.bodies.as_slice(), b.state.bodies.as_slice()));
     let final_state = model.map(Model::state);
-    affected_components(doc, f, states, final_state.as_deref())
+    affected_components(doc, f, states, before.as_deref(), final_state.as_deref())
 }
 
 #[cfg(test)]
@@ -2203,7 +2204,13 @@ thread_local! {
     pub(super) static FEATURES_CHECKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-fn affected_components(doc: &Document, f: &Feature, states: Option<(&[ModelBody], &[ModelBody])>, final_state: Option<&ModelState>) -> Vec<u64> {
+fn affected_components(
+    doc: &Document,
+    f: &Feature,
+    states: Option<(&[ModelBody], &[ModelBody])>,
+    before_state: Option<&ModelState>,
+    final_state: Option<&ModelState>,
+) -> Vec<u64> {
     #[cfg(test)]
     FEATURES_CHECKED.with(|n| n.set(n.get() + 1));
     let mut comps = BTreeSet::new();
@@ -2268,6 +2275,20 @@ fn affected_components(doc: &Document, f: &Feature, states: Option<(&[ModelBody]
     for p in &f.participants {
         if let Some(cid) = resolve_body(p) {
             comps.insert(cid);
+        }
+    }
+
+    for fid in f.kind.feature_body_ids() {
+        if let Some(state) = before_state {
+            for name in state.feature_body_names(fid.0) {
+                if let Some(mb) = state.bodies.iter().find(|body| body.name == name) {
+                    comps.insert(doc.model_body_component(mb));
+                }
+            }
+        } else if states.is_none()
+            && let Some(feat) = doc.feature(fid.0)
+        {
+            comps.insert(feat.component);
         }
     }
 
@@ -2425,6 +2446,33 @@ mod tests {
         let rows = [0, 10, 20, 30];
         assert_eq!(occupied_rows(&col, |&id| (id == 2).then_some(&[10][..]), &rows), Some(0..=3));
         assert_eq!(occupied_rows(&col, |&id| Some(if id == 2 { &[10] } else { &[30] }), &rows), Some(1..=3));
+    }
+
+    #[test]
+    fn feature_body_refs_report_upstream_components_even_without_model_states() {
+        let mut s = solidcraft_engine_app::session();
+        let comp = s.execute("component.create", &serde_json::json!({"name": "Sub", "activate": true})).unwrap()["component"].as_u64().unwrap();
+        s.execute("solid.box", &serde_json::json!({"length": 10, "width": 10, "height": 10, "body_name": "SubBox", "name": "SubMaker"})).unwrap();
+        s.execute("component.activate", &serde_json::json!({"component": 0})).unwrap();
+        s.execute("solid.move", &serde_json::json!({"body_features": ["SubMaker"], "translate": [5, 0, 0], "name": "RootMove"})).unwrap();
+        let mv = s.doc.find_feature("RootMove").unwrap();
+        let comps = affected_components(&s.doc, mv, None, None, None);
+        assert!(comps.contains(&0), "includes feature's own component: {comps:?}");
+        assert!(comps.contains(&comp), "includes component of referenced body_features: {comps:?}");
+    }
+
+    #[test]
+    fn feature_body_refs_keep_historical_component_before_later_body_transfer() {
+        let mut s = solidcraft_engine_app::session();
+        s.execute("solid.box", &serde_json::json!({"length": 10, "width": 10, "height": 10, "body_name": "RootBox", "name": "BoxMaker"})).unwrap();
+        s.execute("solid.move", &serde_json::json!({"body_features": ["BoxMaker"], "translate": [5, 0, 0], "name": "RootMove"})).unwrap();
+        let comp = s.execute("component.from_bodies", &serde_json::json!({"bodies": ["RootBox"], "name": "LaterComp"})).unwrap()["components"][0]
+            ["component"]
+            .as_u64()
+            .unwrap();
+        let mv = s.doc.find_feature("RootMove").unwrap();
+        let comps = feature_affected_components(&s.doc, Some(&s.model), mv);
+        assert_eq!(comps, vec![0], "earlier Move must stay on root track, not later transfer target {comp}: {comps:?}");
     }
 
     /// #24364: a folder moved into another belongs to it. Folded, the outer folder is one card

@@ -83,8 +83,38 @@ pub struct SurfaceFilletParams {
     /// with false such surfaces are refused.
     #[serde(default)]
     pub extend: Option<bool>,
+    /// The round's cross-section, as Fillet's `type` names it. `constant` (the default): a
+    /// circular arc of `radius`. `chord`: a circular arc whose chord, the width across the round
+    /// between where it meets the two surfaces, is `radius`. `curvature` (also `g2`): a
+    /// curvature-continuous (G2) round, meeting the surfaces where a circular one of `radius`
+    /// would and matching their curvature there.
+    #[serde(default, rename = "type")]
+    pub kind: Option<SurfaceFilletTypeParam>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
+}
+
+/// Surface Fillet's cross-section, as the handler spells it (any case; `g2` is `curvature`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum SurfaceFilletTypeParam {
+    Constant,
+    Chord,
+    Curvature,
+}
+
+impl<'de> Deserialize<'de> for SurfaceFilletTypeParam {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        match Value::deserialize(d)? {
+            Value::String(s) => match s.to_ascii_lowercase().as_str() {
+                "constant" => Ok(SurfaceFilletTypeParam::Constant),
+                "chord" => Ok(SurfaceFilletTypeParam::Chord),
+                "curvature" | "g2" => Ok(SurfaceFilletTypeParam::Curvature),
+                _ => Err(D::Error::custom(whole("`type` must be constant, chord or curvature"))),
+            },
+            _ => Err(D::Error::custom(whole("`type` must be constant, chord or curvature"))),
+        }
+    }
 }
 
 /// What Surface Fillet leaves of the two surfaces, as the handler spells it (any case).
