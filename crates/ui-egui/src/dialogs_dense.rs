@@ -3707,6 +3707,10 @@ mod tests {
                 h.frames(1);
             }
         };
+        let volume = |h: &Harness| -> f64 {
+            let state = h.app.session.world_state().unwrap();
+            state.bodies.iter().map(|b| solidcraft_engine::kernel::measure(&b.body).unwrap().volume).sum()
+        };
         let posts = json!(["Post", "Post (2)", "Post (3)", "Post (4)"]);
         let again = json!({"bodies": posts, "dir1": [0, 1, 0], "count1": 3, "spacing1": 30});
         for (command, params, total) in
