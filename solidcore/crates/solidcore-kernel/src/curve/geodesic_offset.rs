@@ -478,9 +478,15 @@ pub(crate) fn geodesic_leg(
         .map_err(|_| invalid("a geodesic with no direction at its end"))?;
     let mut along = Vec::new();
     let mut state = start.state;
-    let steps = end.steps.div_ceil(samples.max(1));
+    let parts = samples.max(1);
+    // the leg's steps shared among its parts, rounded up
+    let steps = end
+        .steps
+        .checked_add(parts.saturating_sub(1))
+        .and_then(|n| n.checked_div(parts))
+        .unwrap_or(end.steps);
     #[allow(clippy::cast_precision_loss)] // a leg's samples are few
-    let part = run / samples.max(1) as f64;
+    let part = run / parts as f64;
     for _ in 1..samples {
         let (at, (a, b), stopped) = shoot.integrate_over(state, steps, part)?;
         along.push(shoot.derivs(at, (-a, -b))?.p);
