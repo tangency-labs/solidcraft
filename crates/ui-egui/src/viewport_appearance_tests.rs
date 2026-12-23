@@ -466,11 +466,36 @@ fn an_appearance_edit_resolves_only_the_bodies_it_changes() {
     app.run("solid.box", json!({"length": 20, "width": 15, "height": 10, "body_name": "A"})).unwrap();
     app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [40, 0, 0], "body_name": "B"})).unwrap();
     let _ = build_scene(&app);
-    let before = app.viewport.appearance.lock().unwrap().resolved;
+    let before = app.viewport.appearance_resolves.load(std::sync::atomic::Ordering::Relaxed);
     app.run("appearance.assign", json!({"bodies": ["A"], "color": "#336699"})).unwrap();
     let _ = build_scene(&app);
-    let after = app.viewport.appearance.lock().unwrap().resolved;
+    let after = app.viewport.appearance_resolves.load(std::sync::atomic::Ordering::Relaxed);
     assert_eq!(after.saturating_sub(before), 1, "only the body whose look changed is resolved again");
+}
+
+#[test]
+fn hovering_and_clearing_selection_reuses_the_cached_face_appearances() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    app.ui.ground_shadow = false;
+    app.set_origin_shown(false);
+    app.run("solid.box", json!({"length": 20, "width": 15, "height": 10, "body_name": "Part"})).unwrap();
+    app.run("appearance.assign", json!({"faces": [[10, 7.5, 10]], "color": "#cc3344"})).unwrap();
+    let _ = build_scene(&app);
+    let resolved = app.viewport.appearance_resolves.load(std::sync::atomic::Ordering::Relaxed);
+    for index in 0..6 {
+        app.viewport.hover = Some(super::Hit::Face { body: "Part".into(), index, point: Vec3::new(10.0, 7.5, 10.0) });
+        let _ = super::build_highlight(&app);
+    }
+    app.run("select.set", json!({"items": [{"type": "face", "body": "Part", "index": 0}]})).unwrap();
+    let _ = super::build_highlight(&app);
+    app.run("select.clear", json!({})).unwrap();
+    app.viewport.hover = None;
+    let _ = super::build_highlight(&app);
+    assert_eq!(
+        app.viewport.appearance_resolves.load(std::sync::atomic::Ordering::Relaxed),
+        resolved,
+        "hovering faces and clearing selection must not resolve appearances again",
+    );
 }
 
 #[test]
@@ -1259,6 +1284,105 @@ fn a_click_on_a_lost_projections_ring_selects_it_for_delete() {
     h.frames(3);
     assert_eq!(h.app.session.model.result(outline).and_then(|r| r.error.clone()), None, "the sketch builds again");
     assert!(super::lost_sources(&h.app).is_empty());
+}
+
+/// A lost projected vertex has a point and no curve. Its red ring took a click only for a
+/// projection with a curve (`LostSource::curve`), so a click on a lost vertex's ring went
+/// through to whatever lay under it and the error's advice to delete it could not be followed
+/// (#34707). The ring now picks the vertex's point, and Delete removes it, so the sketch builds.
+#[test]
+fn a_click_on_a_lost_vertexs_ring_selects_its_point_for_delete() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    // A tall box beside the one projected from keeps the ring in the middle of the fitted view.
+    h.app.run("solid.box", json!({"length":20,"width":20,"height":80,"corner":[60,0,0],"body_name":"Keep"})).unwrap();
+    h.app.run("solid.box", json!({"length":40,"width":30,"height":40,"body_name":"Old","name":"OldBox"})).unwrap();
+    let outline = h.app.run("sketch.create", json!({"plane":"XY","name":"Outline"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.project", json!({"refs":[{"vertex":[40,30,40],"body":"Old"}]})).unwrap();
+    h.app.run("sketch.circle.center", json!({"center":[-30,40],"radius":3})).unwrap();
+    h.app.finish_sketch();
+    h.app.run("timeline.delete", json!({"features":["OldBox"]})).unwrap();
+    h.frames(3);
+    let error = h.app.session.model.result(outline).and_then(|r| r.error.clone()).unwrap_or_default();
+    assert!(error.contains("projected vertex"), "premise: the vertex is lost: {error}");
+    let linked = |h: &crate::scenario::Harness| -> Vec<String> {
+        let sk = h.app.session.doc.sketch(outline).unwrap();
+        let vertex = |l: &str| sk.link(l).is_some_and(|l| matches!(l.source, solidcraft_engine::sketch::LinkSource::Vertex { .. }));
+        sk.points.iter().filter(|p| p.link.as_deref().is_some_and(vertex)).map(|p| p.id.clone()).collect()
+    };
+    let [point] = &linked(&h)[..] else { panic!("one projected point: {:?}", linked(&h)) };
+    let point = point.clone();
+    h.app.edit_sketch(outline);
+    // From the front the ring, 40 above the sketch, is apart on screen from the point in the
+    // sketch's plane under it, so only the ring can take the click.
+    h.call("ui.view", json!({"view":"front"}));
+    h.app.fit_view();
+    h.frames(3);
+    let [source] = &super::lost_sources(&h.app)[..] else { panic!("one lost projection marked") };
+    assert_eq!(source.curve, None, "a vertex projects no curve");
+    let at = source.at;
+    h.step(&json!({"click": {"world": [at.x, at.y, at.z]}})).unwrap();
+    h.frames(2);
+    assert_eq!(h.app.session.selection, vec![solidcraft_engine::Sel::SketchPoint { id: point.clone() }], "the ring picks the lost vertex's point");
+    h.step(&json!({"key": "Delete"})).unwrap();
+    h.frames(4);
+    assert!(linked(&h).is_empty(), "the lost projection is gone: {:?}", linked(&h));
+    h.app.finish_sketch();
+    h.frames(3);
+    assert_eq!(h.app.session.model.result(outline).and_then(|r| r.error.clone()), None, "the sketch builds again");
+    assert!(super::lost_sources(&h.app).is_empty());
+}
+
+/// With Sketch points off in the selection filter, a lost vertex's ring can't be picked, so it
+/// doesn't compete with a construction point beside it: before, the ring, nearer the click, took
+/// the construction point's place among the points and was then dropped by the filter, so the
+/// construction point couldn't be selected (#34707 review).
+#[test]
+fn a_filtered_out_lost_vertex_ring_leaves_a_construction_point_beside_it_to_pick() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length":20,"width":20,"height":80,"corner":[60,0,0],"body_name":"Keep"})).unwrap();
+    h.app.run("solid.box", json!({"length":40,"width":30,"height":40,"body_name":"Old","name":"OldBox"})).unwrap();
+    // Half a millimetre beside where the lost vertex was, a few pixels from its ring; made before
+    // the sketch, as editing the sketch shows the model as it was then.
+    h.app.run("construct.point.vertex", json!({"point":{"point":[40.5,30,40]},"name":"Mark"})).unwrap();
+    let outline = h.app.run("sketch.create", json!({"plane":"XY","name":"Outline"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.project", json!({"refs":[{"vertex":[40,30,40],"body":"Old"}]})).unwrap();
+    h.app.run("sketch.circle.center", json!({"center":[-30,40],"radius":3})).unwrap();
+    h.app.finish_sketch();
+    h.app.run("timeline.delete", json!({"features":["OldBox"]})).unwrap();
+    h.frames(3);
+    h.app.edit_sketch(outline);
+    h.call("ui.view", json!({"view":"front"}));
+    h.app.fit_view();
+    h.frames(3);
+    let [source] = &super::lost_sources(&h.app)[..] else { panic!("one lost projection marked") };
+    assert!(source.curve.is_none() && source.point.is_some(), "a lost vertex: {source:?}");
+    let at = source.at;
+    let projection = super::projection(&h.app, h.app.viewport.rect.unwrap());
+    let ring = projection.to_screen(at).unwrap();
+    let mark = projection.to_screen(Vec3::new(at.x + 0.5, at.y, at.z)).unwrap();
+    let apart = ring.distance(mark);
+    assert!(apart > 0.5 && apart < 7.0, "premise: the construction point is within a point's reach of the ring: {apart} px");
+    let click = |h: &mut crate::scenario::Harness| {
+        h.app.session.selection.clear();
+        h.step(&json!({"click": [ring.x, ring.y]})).unwrap();
+        // Long enough apart that two clicks are not a double click.
+        h.frames(30);
+    };
+    click(&mut h);
+    assert!(
+        matches!(&h.app.session.selection[..], [solidcraft_engine::Sel::SketchPoint { .. }]),
+        "premise: the ring, nearer, wins with every filter on: {:?}",
+        h.app.session.selection
+    );
+    h.app.ui.pick_off.push("sketch_points".into());
+    click(&mut h);
+    assert!(
+        matches!(&h.app.session.selection[..], [solidcraft_engine::Sel::ConstructionPoint { name, .. }] if name == "Mark"),
+        "the construction point is picked, not nothing: {:?}",
+        h.app.session.selection
+    );
 }
 
 /// A 40 x 20 x 10 block and, in the same design (no components), `copies` sketches (Outline,

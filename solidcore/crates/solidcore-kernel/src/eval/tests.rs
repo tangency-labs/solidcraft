@@ -2667,3 +2667,80 @@ fn a_parameter_line_uses_the_end_span_and_leaves_an_interior_knot_to_its_caller(
     }
     assert!(s.spline_line_derivatives([0.0, 0.0], [1.0, -1.0]).is_none());
 }
+
+/// Spline knots retain their own domain when a trim window is unwrapped by a period.
+#[test]
+fn spline_revolution_trim_box_uses_the_retained_profile_domain() {
+    use std::f64::consts::PI;
+    let w = std::f64::consts::FRAC_1_SQRT_2;
+    let points = [
+        (9., 0.),
+        (9., 2.),
+        (7., 2.),
+        (5., 2.),
+        (5., 0.),
+        (5., -2.),
+        (7., -2.),
+        (9., -2.),
+        (9., 0.),
+    ];
+    // Independent closed rational quadratic circle on a deliberately nonangular domain.
+    let knots = vec![10., 10., 10., 11., 11., 12., 12., 13., 13., 14., 14., 14.];
+    let homogeneous: Vec<[f64; 4]> = points
+        .iter()
+        .enumerate()
+        .map(|(i, &(x, z))| {
+            let weight = if i % 2 == 0 { 1.0 } else { w };
+            [x * weight, 0.0, z * weight, weight]
+        })
+        .collect();
+    // Pin the producer's contract directly, independently of any importer fallback.
+    for forward in [false, true] {
+        let label = Surface::PlacedRevolution {
+            profile: Box::new(Curve::RationalSpline {
+                knots: knots.clone(),
+                homogeneous: homogeneous.clone(),
+            }),
+            origin: [0.; 3],
+            axis: [0., 0., 1.],
+            matrix: [
+                [1., 0., 0., 0.],
+                [0., 1., 0., 0.],
+                [0., 0., 1., 0.],
+                [0., 0., 0., 1.],
+            ],
+            forward,
+        };
+        let extent = if forward {
+            [[6., 10.], [0., 2. * PI]]
+        } else {
+            [[0., 2. * PI], [6., 10.]]
+        };
+        let (_, domain) = form::surface_within(&label, extent, 1e-5).unwrap();
+        assert_eq!(domain[usize::from(!forward)], [10., 14.]);
+    }
+}
+
+/// A point off a surface along its normal has its foot where it left it; one moved sideways as
+/// well (by 0.5, far past the 1e-9 reach) has not, so a projection clamped onto a boundary is
+/// told from a true foot. Read on a cylinder at a general (u, v): the normal there is
+/// ∂S/∂u × ∂S/∂v, and a step along ∂S/∂u made unit lies in the tangent plane.
+#[test]
+fn a_foot_is_where_the_point_lies_off_the_surface_along_its_normal() {
+    let cylinder = SurfaceEval::new(&Surface::Cylinder {
+        frame: a_frame(),
+        radius: 2.0,
+    })
+    .unwrap();
+    let uv = [0.7, 1.3];
+    let (q, su, sv) = cylinder.derivs(uv[0], uv[1]).unwrap();
+    let n = su.cross(sv);
+    let n = n * (1.0 / n.length());
+    let t = su * (1.0 / su.length());
+    assert_eq!(cylinder.is_foot(uv, q + n * 3.0, 1e-9), Some(true));
+    assert_eq!(cylinder.is_foot(uv, q - n * 0.5, 1e-9), Some(true));
+    assert_eq!(
+        cylinder.is_foot(uv, q + n * 3.0 + t * 0.5, 1e-9),
+        Some(false)
+    );
+}

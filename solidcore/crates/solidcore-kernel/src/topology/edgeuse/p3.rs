@@ -2961,8 +2961,16 @@ fn sampled_trim_raise_distance(
         Ok(lowered_covers_rounding(b, e, need, zone)?
             && sampled_other_trims_gap(k, b, eu)?.is_some_and(|gap| 2.0 * gap <= zone))
     };
+    let record_limit = crate::curve::from_parameters::MAX_TOLERANCE;
+    let record_zone_limit = crate::curve::from_parameters::zone_tolerance(record_limit);
     let distance = if seen > upstream {
-        if !within_edge_tolerance_limit(b, need) {
+        // (a raise the B-rep check refuses, or one that takes a recordable edge past what the
+        // record holds, is never taken on a sample: the proof decides, which keeps upstream's
+        // raise where it does not enclose the trim, as midway through an offset where a trim
+        // already lies on the moved face and its edge's curve does not yet)
+        if !within_edge_tolerance_limit(b, need)
+            || (tol <= record_zone_limit && need > record_zone_limit)
+        {
             return Ok(None);
         }
         seen
@@ -2971,8 +2979,6 @@ fn sampled_trim_raise_distance(
     } else {
         upstream
     };
-    let record_limit = crate::curve::from_parameters::MAX_TOLERANCE;
-    let record_zone_limit = crate::curve::from_parameters::zone_tolerance(record_limit);
     if tol > record_zone_limit || 2.0 * distance <= record_zone_limit {
         return Ok(Some(distance));
     }
@@ -4580,6 +4586,15 @@ pub fn raised_trim_bound(
     let reach = if within { tol } else { 0.0 };
     let over = [reach, f64::INFINITY];
     let CurveKind::Line(l) = trim.kind() else {
+        if within && !k.uncertified() && tol.is_finite() && tol >= 0.0 {
+            if let Some(bound) = plane_affine_trim_bound_ref(b, eu, trim, tol)? {
+                if bound <= tol {
+                    k.check_cancelled(OP)?;
+                    k.work_counters.add_trim_deviation_bound();
+                    return Ok(Some(bound));
+                }
+            }
+        }
         if !within {
             if let Some(at_once) = structured_trim_deviation_bound(k, b, eu, trim)? {
                 if at_once <= tol {
@@ -4602,6 +4617,15 @@ pub fn raised_trim_bound(
         // `tol` is alike to it, so the bisection may leap, [`trim_deviation_bound_with`])
         return trim_deviation_bound_with(k, b, eu, trim, tol, over, None, true, true);
     };
+    if within && tol.is_finite() && tol >= 0.0 {
+        if let Some(bound) = plane_affine_line_bound_ref(b, eu, l, tol)? {
+            if bound <= tol {
+                k.check_cancelled(OP)?;
+                k.work_counters.add_trim_deviation_bound();
+                return Ok(Some(bound));
+            }
+        }
+    }
     line_trim_bound(k, b, eu, l, tol, over)
 }
 
@@ -4625,6 +4649,15 @@ fn line_trim_bound(
     fit: f64,
     [enough, over]: [f64; 2],
 ) -> Result<Option<f64>> {
+    if fit.is_finite() && fit >= 0.0 && enough.is_finite() && enough > 0.0 {
+        if let Some(bound) = plane_affine_line_bound_ref(b, eu, l, enough.min(over))? {
+            if bound <= enough && bound <= over {
+                k.check_cancelled(OP)?;
+                k.work_counters.add_trim_deviation_bound();
+                return Ok(Some(bound));
+            }
+        }
+    }
     let Some((nurb, slack)) = line_trim_data(b, eu, l)? else {
         return Ok(None);
     };
@@ -5096,6 +5129,15 @@ pub(crate) fn trim_deviation_within(
     fit: f64,
     tol: f64,
 ) -> Result<bool> {
+    if fit.is_finite() && fit >= 0.0 && tol.is_finite() && tol >= 0.0 {
+        if let Some(bound) = plane_affine_trim_bound_ref(b, eu, trim, tol)? {
+            if bound <= tol {
+                k.check_cancelled(OP)?;
+                k.work_counters.add_trim_deviation_bound();
+                return Ok(true);
+            }
+        }
+    }
     let Some((e, surface)) = trim_pair_surface(b, eu)? else {
         return Ok(false);
     };
@@ -5138,6 +5180,15 @@ fn trim_deviation_bound_with(
     any_within_enough: bool,
     leap: bool,
 ) -> Result<Option<f64>> {
+    if any_within_enough && fit.is_finite() && fit >= 0.0 && enough.is_finite() && enough >= 0.0 {
+        if let Some(bound) = plane_affine_trim_bound_ref(b, eu, trim, enough.min(over))? {
+            if bound <= enough && bound <= over {
+                k.check_cancelled(OP)?;
+                k.work_counters.add_trim_deviation_bound();
+                return Ok(Some(bound));
+            }
+        }
+    }
     let Some((e, surface)) = trim_pair_surface(b, eu)? else {
         return Ok(None);
     };
@@ -5197,6 +5248,15 @@ pub(crate) fn trim_same_parameter_deviation_bound(
     [enough, over]: [f64; 2],
     budget: Option<usize>,
 ) -> Result<Option<f64>> {
+    if !k.uncertified() && fit.is_finite() && fit >= 0.0 && enough.is_finite() && enough >= 0.0 {
+        if let Some(bound) = analytic_affine_trim_bound_ref(b, eu, trim, enough.min(over))? {
+            if bound <= enough && bound <= over {
+                k.check_cancelled(OP)?;
+                k.work_counters.add_trim_deviation_bound();
+                return Ok(Some(bound));
+            }
+        }
+    }
     let Some((e, surface)) = trim_pair_surface(b, eu)? else {
         return Ok(None);
     };
@@ -5258,6 +5318,108 @@ pub fn structured_trim_deviation_bound(
         curve,
         trim,
         [ivl.min(), ivl.max()],
+    )
+}
+
+/// Zero-clone borrow counterpart of [`trim_pair_surface`] for read-only analytic plane checks
+/// that never evaluate trimmed face ownership.
+fn trim_pair_surface_ref(b: &Brep, eu: EdgeuseId) -> Result<Option<(EdgeId, &Surface)>> {
+    let (Some(e), Some(fu)) = (edge(b, eu)?, faceuse(b, eu)?) else {
+        return Ok(None);
+    };
+    let Some(f) = faceuse_face(b, fu)? else {
+        return Ok(None);
+    };
+    let (Some(_), Some(surface)) = (b.edge(e)?.curve.as_ref(), b.face(f)?.surface.as_ref()) else {
+        return Ok(None);
+    };
+    Ok(Some((e, surface)))
+}
+
+/// Zero-clone certified plane-affine bound for a [`CurveKind::BSpline`] UV trim on `eu`
+/// (planes only, avoiding `cone_net_residual_within` vs end-snap ruling asymmetry in
+/// before/after tolerance-raise checks such as `keep_trim_covered`).
+fn plane_affine_trim_bound_ref(
+    b: &Brep,
+    eu: EdgeuseId,
+    trim: &Curve,
+    target: f64,
+) -> Result<Option<f64>> {
+    if !matches!(trim.kind(), CurveKind::BSpline(_)) {
+        return Ok(None);
+    }
+    let Some((e, surface)) = trim_pair_surface_ref(b, eu)? else {
+        return Ok(None);
+    };
+    let edge_rec = b.edge(e)?;
+    let Some(curve) = edge_rec.curve.as_ref() else {
+        return Ok(None);
+    };
+    let ivl = edge_rec.interval;
+    Ok(
+        crate::query::curve_surface_gap::plane_affine_trim_gap_bound(
+            surface,
+            curve,
+            trim,
+            [ivl.min(), ivl.max()],
+            target,
+        ),
+    )
+}
+
+/// Zero-clone certified analytic-affine bound (planes and constant-sweep cone rulings) for a
+/// [`CurveKind::BSpline`] UV trim on `eu` in same-parameter checks.
+fn analytic_affine_trim_bound_ref(
+    b: &Brep,
+    eu: EdgeuseId,
+    trim: &Curve,
+    target: f64,
+) -> Result<Option<f64>> {
+    if !matches!(trim.kind(), CurveKind::BSpline(_)) {
+        return Ok(None);
+    }
+    let Some((e, surface)) = trim_pair_surface_ref(b, eu)? else {
+        return Ok(None);
+    };
+    let edge_rec = b.edge(e)?;
+    let Some(curve) = edge_rec.curve.as_ref() else {
+        return Ok(None);
+    };
+    let ivl = edge_rec.interval;
+    Ok(
+        crate::query::curve_surface_gap::analytic_affine_trim_gap_bound(
+            surface,
+            curve,
+            trim,
+            [ivl.min(), ivl.max()],
+            target,
+        ),
+    )
+}
+
+/// Zero-clone certified plane-affine bound for a UV [`Line`] trim on `eu`.
+fn plane_affine_line_bound_ref(
+    b: &Brep,
+    eu: EdgeuseId,
+    line: &crate::curve::line::Line,
+    target: f64,
+) -> Result<Option<f64>> {
+    let Some((e, surface)) = trim_pair_surface_ref(b, eu)? else {
+        return Ok(None);
+    };
+    let edge_rec = b.edge(e)?;
+    let Some(curve) = edge_rec.curve.as_ref() else {
+        return Ok(None);
+    };
+    let ivl = edge_rec.interval;
+    Ok(
+        crate::query::curve_surface_gap::plane_affine_line_trim_gap_bound(
+            surface,
+            curve,
+            line,
+            [ivl.min(), ivl.max()],
+            target,
+        ),
     )
 }
 
@@ -6476,12 +6638,58 @@ mod tests {
         );
     }
 
+    /// "Certify geometry" off: a raise the sample would take past the record's 1 mm limit
+    /// (twice the sampled gap past its zone limit, on an edge within it) is left to the proof,
+    /// which keeps upstream's raise where it does not enclose the trim. (NIST `ctc_01`'s face 0
+    /// offset by 2 mm: trims already on the moved face, 2 mm from their edges' curves, which
+    /// the offset moves later, raised the edges to 4 mm and the body could not be read back.)
+    #[test]
+    fn with_certify_off_a_raise_past_the_record_s_limit_is_left_to_the_proof() {
+        let (mut k, mut b, edges) = sphere_edges(Point3::new(0.0, 0.0, 0.0));
+        // a body tolerance of 1e-2 lets the B-rep check take raises up to 10, past the record's
+        // zone limit of 0.5
+        crate::topology::brep::p2::set_tolerance(&k, &mut b, 1e-2, true, true).unwrap();
+        let (e, eu, trim) = edges.first().cloned().expect("a sphere edge");
+        let tol = b.edge(e).unwrap().tolerance;
+        let zone_limit = crate::curve::from_parameters::zone_tolerance(
+            crate::curve::from_parameters::MAX_TOLERANCE,
+        );
+        assert!(tol <= zone_limit);
+        // (the smallest shift `2^i 1e-10` along u that leaves the trim more than half the zone
+        // limit away: twice that is past it, and within the check's limit)
+        let shifted = std::iter::successors(Some(1e-10_f64), |du| Some(2.0 * du))
+            .take(60)
+            .map(|du| {
+                let mut moved = trim.clone_for_evaluation().unwrap();
+                let mut p = Axis2Placement::IDENTITY;
+                p.translate(Vec3::new(du, 0.0, 0.0));
+                moved.transform(&k, &p, None).unwrap();
+                moved
+            })
+            .find(|moved| {
+                super::sampled_trim_gap(&k, &b, eu, moved)
+                    .unwrap()
+                    .is_some_and(|seen| 2.0 * seen > zone_limit)
+            })
+            .expect("a shift past half the record's zone limit");
+        let seen = super::sampled_trim_gap(&k, &b, eu, &shifted)
+            .unwrap()
+            .unwrap();
+        assert!(within_edge_tolerance_limit(&b, 2.0 * seen));
+        let proved = trim_raise_distance(&k, &mut b, eu, &shifted, 0.6 * tol).unwrap();
+        k.certify_geometry = false;
+        let raise = trim_raise_distance(&k, &mut b, eu, &shifted, 0.6 * tol).unwrap();
+        assert_eq!(
+            raise, proved,
+            "raised by {raise:e} where the proof raises by {proved:e} (seen {seen:e})"
+        );
+    }
+
     /// "Certify geometry" off: a trim whose image runs along its edge's curve but stops short of
     /// the curve's end (its parameters stretched over the edge's interval) is seen on the curve
     /// all along and off it only at that end. It raises the edge as the proof does, not by twice
     /// the end gap: the sampled raise is left to the proof there. (NIST `ctc_01`'s face 0 offset by
-    /// 2 mm raised sixteen edges to 4 mm this way, mid-offset, where the proof keeps upstream's
-    /// raise, and the body came back with an edge past the record's 1 mm.)
+    /// 2 mm raised edges by such slips, mid-offset, where the proof keeps upstream's raise.)
     #[test]
     fn with_certify_off_a_trim_short_of_its_edge_s_end_is_raised_as_the_proof_raises_it() {
         let (mut k, mut b, edges) = sphere_edges(Point3::new(0.0, 0.0, 0.0));
@@ -8399,5 +8607,74 @@ mod tests {
             let at = out.evaluate_point(0.0).unwrap();
             assert!((at.x - 0.25).abs() < 1e-12 && at.y.abs() < 1e-12, "{at:?}");
         }
+    }
+
+    #[test]
+    fn plane_affine_fast_path_matches_raised_and_line_trim_bounds_on_box() {
+        use crate::primitive::api_primitives::create_box;
+
+        // 1. Exact box planar edges: fast path certifies both UV Line and BSpline trims <= tol.
+        let mut k = Kernel::default();
+        let mut b = create_box(&mut k, Point3::ZERO, 2.0, 3.0, 4.0).unwrap();
+        let mut checked = 0usize;
+        let eus: Vec<EdgeuseId> = b.edgeuses().ids().collect();
+        for eu in eus {
+            let Some(e) = edge(&b, eu).unwrap() else {
+                continue;
+            };
+            let _ = get_or_create_uv_trim_curve(&k, &mut b, eu, false, false, true).unwrap();
+            let Some(trim) = b.edgeuse(eu).unwrap().uv_trim_curve.clone() else {
+                continue;
+            };
+            let tol = b.edge(e).unwrap().tolerance;
+            let b_within = raised_trim_bound(&k, &b, eu, &trim, tol, true)
+                .unwrap()
+                .unwrap();
+            let b_settle = raised_trim_bound(&k, &b, eu, &trim, tol, false)
+                .unwrap()
+                .unwrap();
+            assert!(
+                b_within <= tol,
+                "exact box edge within bound {b_within:e} > {tol:e}"
+            );
+            assert!(
+                b_settle <= tol,
+                "exact box edge settle bound {b_settle:e} > {tol:e}"
+            );
+            if let CurveKind::Line(l) = trim.kind() {
+                let b_line = line_trim_bound(&k, &b, eu, l, tol, [tol, f64::INFINITY])
+                    .unwrap()
+                    .unwrap();
+                assert!(b_line <= tol, "line_trim_bound {b_line:e} > {tol:e}");
+            } else {
+                assert!(trim_deviation_within(&k, &b, eu, &trim, tol, tol).unwrap());
+                let b_same = trim_same_parameter_deviation_bound(
+                    &k,
+                    &b,
+                    eu,
+                    &trim,
+                    tol,
+                    [tol, f64::INFINITY],
+                    None,
+                )
+                .unwrap()
+                .unwrap();
+                assert!(b_same <= tol, "same-param bound {b_same:e} > {tol:e}");
+            }
+            checked += 1;
+        }
+        assert!(checked > 0, "expected box edges with UV trims");
+
+        // 2. Moved trim (1e-4 off edge): fast path rejects (> tol) and falls back cleanly.
+        let (k, b, e, x) = box_with_moved_trim(1e-4);
+        let tol = b.edge(e).unwrap().tolerance;
+        let trim = b.edgeuse(x).unwrap().uv_trim_curve.clone().unwrap();
+        let moved_bound = raised_trim_bound(&k, &b, x, &trim, tol, true)
+            .unwrap()
+            .unwrap();
+        assert!(
+            (0.9e-4..=1.2e-4).contains(&moved_bound),
+            "moved trim bound must reflect 1e-4 offset, got {moved_bound:e}"
+        );
     }
 }
