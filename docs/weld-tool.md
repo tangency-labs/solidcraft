@@ -19,6 +19,12 @@ the Welds folder, `weld.status` marks it `last_good_shape: true`, and the folder
 shows the bead in the theme's error colour, the app's one error red in both themes.
 The keeping lasts only for the session: nothing new is saved. A weld is built again
 only when its settings or the parts its picks name change.
+
+A configuration can suppress welds too: `config.configure {"welds": [id, ...]}` (or
+`config.column {"weld": id}`) adds a column `suppress_weld:W1` (the weld's label when it has one),
+and each row's `true` or `false` turns that weld off or on when the row is activated. Deleting
+the weld removes its column.
+
 The panel builds the symbol from the same settings for fillet and butt welds.
 Other types save a null symbol until #14654 supports more symbol kinds.
 
