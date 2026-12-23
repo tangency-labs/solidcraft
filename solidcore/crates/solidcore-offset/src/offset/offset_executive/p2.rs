@@ -2499,7 +2499,9 @@ impl OffsetExecutive {
         // each side's walls in its own point (`split_moved_face_pinches`). The input here is
         // the local operation's own copy, which the built faces replace
         if self.operation() == OffsetOperation::LocalOperation {
-            self.join_faces_parted_at_moved_corners(kernel, original, notifications)?;
+            if self.join_parted_corners() {
+                self.join_faces_parted_at_moved_corners(kernel, original, notifications)?;
+            }
             self.split_moved_face_pinches(kernel, original)?;
         }
         // Not upstream (solidcraft#29963): the bands of revolution whose inset is empty
@@ -3682,6 +3684,7 @@ impl OffsetExecutive {
             let Some((keep, gone)) = self.faces_parted_at(kernel, original, moved, v)? else {
                 continue;
             };
+            self.note_parted_corner();
             if !crate::topology::brep::vertex_fans::join_faces_at_corner(
                 kernel, original, v, keep, gone,
             )? {

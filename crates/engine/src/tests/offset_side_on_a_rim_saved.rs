@@ -56,6 +56,48 @@ fn a_side_of_a_boss_with_its_corners_on_the_rim_moves_in() {
     }
 }
 
+/// A pentagon boss 1.65 high with its corners on the rim of the disc under it (radius R, 1.26
+/// thick), one side moved in d: SolidCraft 0.70.0 builds it, and it keeps building. The disc is
+/// π R² 1.26 and the boss 1.65 (A - L d + d² (cot β + cot γ) / 2): A is the pentagon's area
+/// (shoelace), L the moved side and β, γ the pentagon's angles at its ends, as the sides beside
+/// it keep their lines and the side left is L - d (cot β + cot γ) long. 7351.3350 mm³ at d = 3.
+#[test]
+fn a_five_sided_boss_on_the_rim_keeps_building_with_its_side_moved_in() {
+    let r = 31.01495054163403_f64;
+    let p: [[f64; 2]; 5] = [
+        [-2.5890455106869528, -30.906698310295077],
+        [25.61689757437296, -17.484327718390823],
+        [24.228669590752393, 19.36230169587684],
+        [-15.152978517986657, 27.061308156359324],
+        [-29.722039687939617, -8.861575135863106],
+    ];
+    let [a, b, c, d_, e] = p;
+    let area: f64 = [(a, b), (b, c), (c, d_), (d_, e), (e, a)].iter().map(|(u, v)| (u[0] * v[1] - v[0] * u[1]) / 2.0).sum();
+    // the cotangent of the angle at `at` between the lines to `one` and `other`
+    let cot = |at: [f64; 2], one: [f64; 2], other: [f64; 2]| {
+        let (u, v) = ([one[0] - at[0], one[1] - at[1]], [other[0] - at[0], other[1] - at[1]]);
+        (u[0] * v[0] + u[1] * v[1]) / (u[0] * v[1] - u[1] * v[0]).abs()
+    };
+    let length = (d_[0] - c[0]).hypot(d_[1] - c[1]);
+    let cots = cot(c, b, d_) + cot(d_, c, e);
+    for d in [2.0, 3.0, 4.0, 6.0] {
+        let mut s = Session::default();
+        run(
+            &mut s,
+            "solid.cylinder",
+            json!({"base": [0, 0, -1.26], "radius": r, "height": 1.26, "axis": [0, 0, 1], "operation": "new", "body_name": "P"}),
+        );
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        run(&mut s, "sketch.line", json!({"points": p, "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance": 1.65, "operation": "join", "targets": ["P"]}));
+        run(&mut s, "solid.offset_face", json!({"faces": [[4.537845536382868, 23.211804926118084, 0.825]], "distance": -d}));
+        let (volume, faces) = disc(&mut s);
+        let want = std::f64::consts::PI * r * r * 1.26 + 1.65 * (area - length * d + d * d / 2.0 * cots);
+        assert!(rel(volume, want) < 1e-6 && faces == 11, "moved in {d}: {volume} with {faces} faces, against {want}");
+    }
+}
+
 /// `offset-corner-on-the-rim-0.69.0.sc`, saved by SolidCraft 0.69.0: the disc under that boss was
 /// given radius 55, its side moved in 4, and the radius then set to 50, where 0.69.0 refused the
 /// Offset Face and kept the boss unmoved: π 50² + 3√3 50² / 2. This build moves the side, so the

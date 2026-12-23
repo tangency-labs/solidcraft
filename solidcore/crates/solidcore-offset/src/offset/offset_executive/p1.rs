@@ -281,6 +281,11 @@ pub struct OffsetExecutive {
     exact_blunt_ends: bool,
     /// Whether an edge was ended so.
     blunt_end_made: bool,
+    /// (not upstream, solidcraft#23150) Whether a local operation joins the faces parted at a
+    /// moved corner ([`Self::set_join_parted_corners`]).
+    join_parted_corners: bool,
+    /// (not upstream) Whether it found such faces to join.
+    parted_corner_found: bool,
     faceuse_extension_reaches: BTreeMap<FaceuseId, f64>,
     /// Not upstream: the edge bounds the local operation's reaches have found, each edge's
     /// taken again from here for its other face ([`super::reach::EdgeBounds`]); forgotten
@@ -453,6 +458,8 @@ impl OffsetExecutive {
             rounded_thread_seam_joined: false,
             exact_blunt_ends: false,
             blunt_end_made: false,
+            join_parted_corners: false,
+            parted_corner_found: false,
             faceuse_extension_reaches: BTreeMap::new(),
             edge_bounds: super::reach::EdgeBounds::default(),
             covered_recesses: Vec::new(),
@@ -1143,6 +1150,26 @@ impl OffsetExecutive {
 
     pub(super) fn note_blunt_end(&mut self) {
         self.blunt_end_made = true;
+    }
+
+    /// (not upstream, solidcraft#23150) Has a local operation join the two faces on one plane
+    /// that meet only at a corner a moved face takes into itself.
+    pub(crate) fn set_join_parted_corners(&mut self) {
+        self.join_parted_corners = true;
+    }
+
+    pub(super) fn join_parted_corners(&self) -> bool {
+        self.join_parted_corners
+    }
+
+    pub(super) fn note_parted_corner(&mut self) {
+        self.parted_corner_found = true;
+    }
+
+    /// Whether [`Self::set_join_parted_corners`] found faces to join: the body built is then
+    /// not the one built without it.
+    pub(crate) fn parted_corner_found(&self) -> bool {
+        self.parted_corner_found
     }
 
     /// Whether [`Self::set_exact_blunt_ends`] gave an edge an end.
