@@ -18499,6 +18499,16 @@ mod right_click_tests {
         h.frames(2);
     }
 
+    /// Frames until Mirror's preview has set its operation to Join (the copy touches the box). An OK
+    /// before that only shows the operation and waits for a second OK (#34433).
+    fn operation_set(h: &mut Harness) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while h.app.dialog.as_ref().and_then(|d| d.extra.get("combine")).and_then(Value::as_bool) != Some(true) {
+            assert!(std::time::Instant::now() < deadline, "the preview did not set the operation");
+            h.frames_after_preview(1);
+        }
+    }
+
     fn active(h: &Harness) -> Option<usize> {
         h.app.dialog.as_ref().map(|d| d.active)
     }
@@ -18537,6 +18547,7 @@ mod right_click_tests {
         assert_eq!(h.app.session.doc.features.len(), features);
         // The last input filled: OK.
         h.step(&json!({"click": {"world": [50, 15, 10]}})).unwrap();
+        operation_set(&mut h);
         right_click(&mut h, json!({"world": [25, 15, 20]}));
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         while h.app.dialog.is_some() {
@@ -18558,6 +18569,7 @@ mod right_click_tests {
         let d = h.app.dialog.as_mut().unwrap();
         d.active = 0;
         assert!(!d.inputs[0].items.is_empty() && !d.inputs[1].items.is_empty());
+        operation_set(&mut h);
         // Both filled, from the first: OK straight away (no empty input to go to).
         right_click(&mut h, json!({"world": [25, 15, 20]}));
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
@@ -18627,6 +18639,7 @@ mod right_click_tests {
         h.app.dialog.as_mut().unwrap().active = 1;
         h.step(&json!({"click": {"world": [50, 15, 10]}})).unwrap();
         assert!(h.app.dialog.as_ref().is_some_and(|d| d.inputs.iter().all(|i| !i.items.is_empty())));
+        operation_set(&mut h);
         let features = h.app.session.doc.features.len();
         h.step(&json!({"key": "F9"})).unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
