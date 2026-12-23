@@ -1,0 +1,1 @@
+blend: a cylinder seam or seam split proved in closed form to lie inside the rolling-ball band is moved off the chain before blending (#34107)

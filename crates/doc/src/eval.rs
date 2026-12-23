@@ -277,11 +277,11 @@ fn name_grazing_cut_face<'a>(error: kernel::KernelError, _inputs: impl IntoItera
 /// seems to be left out of the heal when it was deleted with it. Errors that are neither (a body
 /// too large, say) stay as they are.
 fn name_faces_taken_along(error: kernel::KernelError, took: &[usize]) -> kernel::KernelError {
-    let list = took.iter().map(usize::to_string).collect::<Vec<_>>().join(", ");
+    let list = crate::face_numbers::faces(took);
     let note = match took {
         [] => return error,
-        [_] => format!(" (the pick also takes face {list}, which joins it on the same surface)"),
-        _ => format!(" (the pick also takes faces {list}, which join it on the same surface)"),
+        [_] => format!(" (the pick also takes {list}, which joins it on the same surface)"),
+        _ => format!(" (the pick also takes {list}, which join it on the same surface)"),
     };
     match error {
         kernel::KernelError::Invalid(why) => kernel::KernelError::Invalid(why + &note),
@@ -344,6 +344,19 @@ mod grazing_cut_face_tests {
         let kept = kept_refused_with_faces("Body1", refusal(), &[(ambiguous, false)]).to_string();
         assert!(kept.contains(&original));
         assert!(!kept.contains("Near-tangent cut at face"));
+    }
+
+    /// A Delete Face message names the faces the pick took along as people count them, from 1,
+    /// as Select Other lists them, with the index a script gives back (#34670): the face at index
+    /// 7 is "face 8 (index 7)", never a bare "face 7", which Select Other calls a different face.
+    #[test]
+    fn faces_taken_along_are_numbered_from_one_with_their_index() {
+        let one = name_faces_taken_along(kernel::KernelError::Invalid("refused".into()), &[7]).to_string();
+        assert!(one.contains("the pick also takes face 8 (index 7), which joins it"), "{one}");
+        let two = name_faces_taken_along(kernel::KernelError::Invalid("refused".into()), &[7, 8]).to_string();
+        assert!(two.contains("the pick also takes faces 8, 9 (indices 7, 8), which join it"), "{two}");
+        let none = name_faces_taken_along(kernel::KernelError::Invalid("refused".into()), &[]).to_string();
+        assert!(!none.contains("also takes"), "{none}");
     }
 }
 
@@ -4704,6 +4717,11 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // design that comes out differently says so.
         "rib-end-fill-31260".hash(&mut h);
     }
+    if matches!(f.kind, FeatureKind::Rib { symmetric: true, .. }) {
+        // Saved symmetric ribs predating #32930 had a face for every sample along a side that
+        // faces no body: they rebuild once.
+        "rib-symmetric-open-side-32930".hash(&mut h);
+    }
     if matches!(&f.kind, FeatureKind::Dogbone { edges, .. } if !edges.is_empty()) {
         // Saved dogbones on picked edges predating #32693 could sit on an edge beside the one
         // picked (a pick at an edge's end, the body's box as it was): they rebuild once. A
@@ -5654,12 +5672,17 @@ fn quantize(sk: &mut solidcraft_sketch::Sketch) {
 
 /// The stored solve as a cache key: on the [`QUANTUM`] grid, without the editor state
 /// (see [`solidcraft_sketch::Sketch::clear_id_counters`]), and without the sketch's own colour
-/// (#18115), which only display reads, from the design (`Document::sketch_color`): a new colour
-/// rebuilds nothing.
+/// (#18115) and its texts' colours, which only display reads, from the design
+/// (`Document::sketch_color`): a new colour rebuilds nothing.
 fn fingerprint_sketch(sk: &mut solidcraft_sketch::Sketch) {
     quantize(sk);
     sk.clear_id_counters();
     sk.view.color = None;
+    for link in &mut sk.links {
+        if let solidcraft_sketch::LinkSource::Text { color, .. } = &mut link.source {
+            *color = None;
+        }
+    }
     sk.view.no_plane_chosen = false;
 }
 
@@ -10372,6 +10395,24 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
         }
         // A Boundary Fill makes its cells from its tools where they are placed.
         FeatureKind::BoundaryFill { tools, tool_features, operation, .. } => {
+            // With a captured frame they are read relative to it, not to the live placement: a
+            // move of the tools together with the fill's component changes the cells.
+            if f.profile_frame.is_some() {
+                match st {
+                    Some(st) => {
+                        let frames = crate::frame_source::FillFrames::of(doc, st, f);
+                        "captured fill frame".hash(&mut h);
+                        // A cut or join meets its targets where the component is now.
+                        if *operation != Operation::NewBody
+                            && let Some(inverse) = crate::mat_inverse(&frames.cells)
+                        {
+                            hash_placement(&crate::mat_mul(&inverse, &frames.live), &mut h);
+                        }
+                        frame = Some(frames.cells);
+                    }
+                    None => reads.unlisted = true,
+                }
+            }
             for tool in tools {
                 reads.placed_body(st, tool);
             }
@@ -33389,10 +33430,10 @@ fn extrude_to_next(
     extrude_within_reach([start, far])?;
     let along = ss.plane.normal() * toward;
     let face_name = |k: usize, face: usize| -> String {
-        let Some(b) = bodies.get(k) else { return format!("face {face}") };
+        let Some(b) = bodies.get(k) else { return crate::face_numbers::face(face) };
         match crate::naming::face_names(b).get(face).filter(|n| !n.is_empty()) {
             Some(name) => format!("face {name} of {}", b.name),
-            None => format!("face {} of {}", face + 1, b.name),
+            None => format!("{} of {}", crate::face_numbers::face(face), b.name),
         }
     };
     let mut out = Vec::new();
@@ -34814,6 +34855,19 @@ fn repaired_mesh(positions: &[Vec3], triangles: &[[u32; 3]]) -> Result<(Vec<Vec3
     Ok((positions, triangles))
 }
 
+/// Whether Repair mesh would close this mesh: the refusal of an open mesh names the option only
+/// when following that advice converts it (a lone flat sheet stays open after the repair).
+#[cfg(feature = "mesh-convert")]
+fn repair_closes(positions: &[Vec3], triangles: &[[u32; 3]]) -> bool {
+    repair_mesh(positions, triangles).is_ok_and(|repair| repair.report.closed())
+}
+
+/// A build without `mesh-convert` (the kernel stub build) has no mesh repair.
+#[cfg(not(feature = "mesh-convert"))]
+fn repair_closes(_: &[Vec3], _: &[[u32; 3]]) -> bool {
+    false
+}
+
 /// A build without `mesh-convert` (the kernel stub build) has no mesh repair.
 #[cfg(not(feature = "mesh-convert"))]
 fn repaired_mesh(_: &[Vec3], _: &[[u32; 3]]) -> Result<(Vec<Vec3>, Vec<[u32; 3]>)> {
@@ -35770,12 +35824,14 @@ fn eval_feature_kind(
                 picks
             };
             let input = mb.traced();
-            // The shell, and the operands of the operation that made it.
+            // The shell, the operands of the operation that made it, and where it left the wall
+            // thicker than asked.
             let build = || -> Result<_> {
                 Ok(match direction.as_str() {
                     "" | "inside" => {
                         let (mb, open, note) = form_offset::for_offset(doc, vals, mb.clone(), open)?;
-                        (kernel::shell(&mb.body, &open, t).map_err(|e| kernel::failure::and_said(e, &note))?, vec![mb.traced()])
+                        let (made, thick) = kernel::shell_with_walls(&mb.body, &open, t).map_err(|e| kernel::failure::and_said(e, &note))?;
+                        (made, vec![mb.traced()], thick)
                     }
                     "outside" | "both" => {
                         // Walls grown out of the faces (or half out, half in): an offset body less a
@@ -35803,13 +35859,13 @@ fn eval_feature_kind(
                         };
                         let cut = kernel::boolean(&outer.body, &cavity.body, BoolOp::Cut)?
                             .ok_or_else(|| DocError::Invalid("the shell removed everything".into()))?;
-                        (cut, vec![outer, cavity])
+                        (cut, vec![outer, cavity], Vec::new())
                     }
                     o => return Err(DocError::Invalid(format!("unknown shell direction `{o}` (inside, outside or both)"))),
                 })
             };
             // Picks on faces of other bodies fail as picks the body has no face at: name the bodies.
-            let (nb, operands) = build().map_err(|e| shell_picks_on_several_bodies(st, i, &crate::plain(faces)).unwrap_or(e))?;
+            let (nb, operands, thick) = build().map_err(|e| shell_picks_on_several_bodies(st, i, &crate::plain(faces)).unwrap_or(e))?;
             // Certifying may join faces; their history stays over the same operands.
             let nb = Traced::step(nb.with_shell_certificate(f.id)?, &operands.iter().collect::<Vec<_>>());
             // The walls must read back as SMLib reads them for measuring and every step after
@@ -35826,6 +35882,10 @@ fn eval_feature_kind(
             let mut taken = st.bodies.iter().map(|b| b.name.clone()).collect();
             let bodies = newly_separated_pieces(doc, remade, had, &mut taken, f, &mut 0)?;
             st.bodies.splice(i..i + 1, bodies);
+            // a wall left thicker than asked: never silently (#36479)
+            for wall in thick {
+                append_warning(warning, wall.to_string());
+            }
             Ok(())
         }
         FeatureKind::Dome { face, height, shape, reverse, body } => {
@@ -35946,9 +36006,18 @@ fn eval_feature_kind(
             }
             // The cell points are in the frame of the first tool, where they were picked, so they
             // move with that tool's part. The other tools and the planes are brought into it, and
-            // the cells come back to the feature's own frame.
-            let frame = doc.component_transform(f.component);
-            let base = resolved_tools.first().and_then(|t| st.body(t)).map_or(frame, |b| body_world(doc, b));
+            // the cells come back to the feature's own frame: the one captured when the fill was
+            // made of another component's tools or planes, so it moves with its component (#27764).
+            let frames = crate::frame_source::FillFrames::of(doc, st, f);
+            let frame = frames.cells;
+            let placed = |b: &ModelBody| {
+                if doc.model_body_component(b) == f.component {
+                    doc.model_body_offset(b).map_or(frames.own, |offset| crate::mat_mul(&frames.own, offset))
+                } else {
+                    body_world(doc, b)
+                }
+            };
+            let base = resolved_tools.first().and_then(|t| st.body(t)).map_or(frame, placed);
             let inverse = crate::mat_inverse(&base).ok_or_else(|| DocError::Invalid("the first tool's placement cannot be inverted".into()))?;
             let back = crate::mat_inverse(&frame)
                 .map(|m| crate::mat_mul(&m, &base))
@@ -35957,7 +36026,7 @@ fn eval_feature_kind(
                 .iter()
                 .map(|t| {
                     let b = st.body(t).ok_or_else(|| DocError::Unknown(format!("body `{t}`")))?;
-                    let world = body_world(doc, b);
+                    let world = placed(b);
                     let moved = if world == base { crate::IDENTITY } else { crate::mat_mul(&inverse, &world) };
                     st.body_in_frame(b, &moved).map_err(|e| DocError::Invalid(format!("body `{t}` cannot be moved into the frame: {e}")))
                 })
@@ -35975,7 +36044,8 @@ fn eval_feature_kind(
             for pr in planes {
                 // A construction plane of another component is stored in that component's frame.
                 let pl = doc.resolve_plane_in(vals, &*construction_planes_in_frame(doc, st, f.component, pr)?, 0, f.component, Some(&*st))?;
-                cut_planes.push(if base == frame { pl } else { placed_plane(&crate::mat_mul(&inverse, &frame), &pl)? });
+                let from = frames.plane(doc, f.component, pr);
+                cut_planes.push(if base == from { pl } else { placed_plane(&crate::mat_mul(&inverse, &from), &pl)? });
             }
             let universe = match cells.first() {
                 Some(first) if !cut_planes.is_empty() => {
@@ -37616,14 +37686,38 @@ fn eval_feature_kind(
                 Some((positions, triangles)) => (positions.as_slice(), triangles.as_slice()),
                 None => (positions, triangles),
             };
+            // An open mesh refused with the repair off names the option that closes it (T-3005):
+            // the refusal alone counted the open edges, and users converted the same mesh again.
+            // Only a refusal about the mesh's edges gets it (not closed, or facets that do not
+            // pair): Repair mesh cannot fix another refusal, such as a tolerance out of range.
+            // A build without mesh repair (no `mesh-convert`) refuses the option, so it gets none,
+            // and so does a mesh the repair would leave open (`repair_closes`, run only here, on
+            // the refusal).
+            let open_hint = |error: DocError| {
+                if *repair || source.body.is_closed_mesh() {
+                    return error;
+                }
+                // The repair is shown to close the mesh (`repair_closes`); whether the closed mesh then
+                // converts is not promised, so the hint names only what the repair does.
+                const HINT: &str = "; Repair mesh first (under Options) closes this mesh, filling its holes and dropping repeated facets: turn it on and convert again";
+                let about_edges = |why: &str| why.contains("must be closed") || why.contains("is not closed") || why.contains("is not manifold");
+                let closes = || repair_closes(positions, triangles);
+                match error {
+                    DocError::Invalid(why) if about_edges(&why) && closes() => DocError::Invalid(why + HINT),
+                    DocError::Kernel(kernel::KernelError::Invalid(why)) if about_edges(&why) && closes() => {
+                        DocError::Kernel(kernel::KernelError::Invalid(why + HINT))
+                    }
+                    other => other,
+                }
+            };
             let converted = match method {
                 crate::MeshConvertMethod::Standard => {
-                    let (converted, kind) = reconstruct_mesh(positions, triangles, tolerance)?;
+                    let (converted, kind) = reconstruct_mesh(positions, triangles, tolerance).map_err(open_hint)?;
                     let converted = converted.with_color(source.body.color());
                     crate::lineage::reconstructed_tool(converted, positions, triangles, tolerance, kind)
                 }
                 crate::MeshConvertMethod::Reconstruct => {
-                    let made = crate::mesh_reconstruct::reconstruct(positions, triangles, tolerance)?;
+                    let made = crate::mesh_reconstruct::reconstruct(positions, triangles, tolerance).map_err(DocError::from).map_err(open_hint)?;
                     if made.facet_faces > 0 {
                         *warning = Some(format!(
                             "{} faces on planes, cylinders, cones, spheres or tori; {} faces left as the mesh's facets, which no primitive holds within {} mm",
@@ -37876,7 +37970,7 @@ fn retarget_repair_issue(issue: &Arc<kernel::ImportIssue>, from_name: &str, to_n
 /// The feature warning and unresolved `NeedsRepair` body defect left after a [`FeatureKind::Repair`].
 fn repair_outcome_notes(name: &str, repaired: &Body, report: &kernel::RepairReport) -> (Option<String>, Option<Arc<kernel::ImportIssue>>) {
     let mut refusal_notes: Vec<String> =
-        report.refused.iter().map(|r| format!("SMLib still refuses face {} ({:?}): {}", r.face + 1, r.surface, r.why)).collect();
+        report.refused.iter().map(|r| format!("SMLib still refuses {} ({:?}): {}", crate::face_numbers::face(r.face), r.surface, r.why)).collect();
     if !report.modelling && refusal_notes.is_empty() {
         refusal_notes
             .push(repaired.native_refusal_why().map_or_else(|| "SMLib still refuses it".to_string(), |why| format!("SMLib still refuses it: {why}")));
