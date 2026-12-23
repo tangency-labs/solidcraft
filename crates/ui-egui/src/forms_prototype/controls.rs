@@ -384,14 +384,45 @@ fn keeps_expressions(app: &SolveApp) -> bool {
     combine_preview::edit_face(app)
         && app.forms_prototype.controls.translation.iter().any(|text| !solidcraft_engine::doc::expr::references(text).is_empty())
 }
+/// A distance typed for a move that keeps its expressions. A number without a unit is in mm here,
+/// as the field says and as it is in the field's other uses; a kept expression reads one in the
+/// design's unit, so in a design of another unit `lean + 1` is kept as `lean + 1 mm`. `None` when
+/// the unit can't be written in (`max(lean, 1)`).
+fn distance_in_mm(app: &SolveApp, text: &str) -> Option<serde_json::Value> {
+    use solidcraft_engine::doc::{DocError, expr};
+    if expr::references(text).is_empty() {
+        return number(app, text, Kind::Length).map(|mm| json!(mm));
+    }
+    let doc = &app.session.doc;
+    if matches!(doc.units.trim(), "" | "mm") {
+        return Some(json!(text));
+    }
+    let (values, _) = doc.param_values();
+    let look = |name: &str| values.get(name).copied().ok_or_else(|| DocError::Expr(format!("unknown parameter `{name}`")));
+    match expr::with_unit_on_added_numbers(text, "mm", 1.0, &look) {
+        Some(written) => Some(json!(written)),
+        None => {
+            // `max(lean, 1)` reads the same in mm and in inches while `lean` is long, and not when
+            // it gets shorter: tried with the parameters' lengths as they are and at others, so
+            // close together that one lies between any number and its double.
+            let mut lengths = std::iter::successors(Some(3e-4), |v| Some(v * 1.5)).take(60).flat_map(|v| [v, -v]);
+            let at = |v: f64| {
+                expr::reads_bare_length(text, &|name| {
+                    look(name).map(|was| if was.kind() == Some(Kind::Length) { expr::Value::length(v) } else { was })
+                })
+            };
+            (!expr::reads_bare_length(text, &look) && !lengths.any(at)).then(|| json!(text))
+        }
+    }
+}
 /// The exact move of an open Edit Face, kept as the expressions typed, with the points put at
 /// `first` before it (the turn or scale beside it) in the same step.
 fn move_by_expressions(app: &mut SolveApp, targets: soft_selection::Targets, dirs: [Vec3; 3], first: Option<Vec<[f64; 3]>>) {
-    // A plain number is in mm here, as in the fields' other uses.
-    let by = app.forms_prototype.controls.translation.clone().map(|text| match text.trim().parse::<f64>() {
-        Ok(number) => json!(number),
-        Err(_) => json!(text),
-    });
+    let texts = app.forms_prototype.controls.translation.clone();
+    let Some(by) = texts.iter().map(|text| distance_in_mm(app, text)).collect::<Option<Vec<_>>>() else {
+        app.set_status(tr!(app, "forms.edit_face.needs_unit").to_owned(), true);
+        return;
+    };
     let points = if targets.control { "control" } else { "surface" };
     let params = json!({"vertices": targets.indices, "weights": targets.weights, "by": by, "axes": dirs.map(|d| [d.x, d.y, d.z]), "points": points, "positions": first});
     run(app, "form.edit_face.move", params);
@@ -843,6 +874,41 @@ mod tests {
             app.run("form.prototype.undo", json!({})).unwrap();
             assert_eq!(app.session.forms_prototype.as_ref().unwrap().definition(), source);
         }
+    }
+
+    /// The Translation fields say mm, in an inch design too: beside a parameter of 1 in, a number
+    /// without a unit is that many mm, in the field that names it and in the others. Where the unit
+    /// can't be written in, the move is refused and nothing moves.
+    #[test]
+    fn a_number_beside_a_parameter_is_in_mm_in_an_inch_design() {
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        app.preferences.language = "en".into();
+        app.run("document.units", json!({"units": "in"})).unwrap();
+        app.run("parameters.add", json!({"name": "lean", "expression": "1 in"})).unwrap();
+        app.run("solid.cylinder", json!({"radius": "10 mm", "height": "20 mm", "base": [0, 0, 0], "axis": "Z", "body_name": "Can"})).unwrap();
+        app.run("form.edit_face", json!({"face": [10, 0, 10], "body": "Can", "freeform": true})).unwrap();
+        crate::forms_prototype::opened(&mut app);
+        let points = app.session.forms_prototype.as_ref().unwrap().control_positions();
+        app.forms_prototype.selected = (0..points.len()).filter(|&id| (points[id].z - 20.0).abs() < 1e-9).collect();
+        app.forms_prototype.elements = app.forms_prototype.selected.iter().copied().map(Element::Vertex).collect();
+        let ctx = egui::Context::default();
+        // Both read the same in mm and in inches while `lean` is 1 in, but not at every length.
+        for unclear in ["max(lean, 1)", "if(gt(lean, 3), lean, 0 mm)"] {
+            app.forms_prototype.controls.translation = [unclear.into(), "0".into(), "0".into()];
+            transform(&mut app, &ctx);
+            assert_eq!(app.status.as_ref().map(|s| s.0.as_str()), Some("Write a unit after each number, such as 1 mm."), "{unclear}");
+            assert!(app.session.forms_prototype.as_ref().unwrap().driven.is_empty());
+        }
+        for (x, y, z) in [("lean + 1", "1 + 1", "0"), ("2 * lean", "3", "0"), ("max(lean, 1 mm)", "pow(2, 2) * lean", "0")] {
+            app.forms_prototype.controls.translation = [x.into(), y.into(), z.into()];
+            transform(&mut app, &ctx);
+            assert!(app.status.is_none(), "{x}: {:?}", app.status);
+        }
+        let moved: Vec<[f64; 3]> = app.session.forms_prototype.as_ref().unwrap().driven.iter().map(|d| d.value.into()).collect();
+        for (got, want) in moved.iter().zip([[26.4, 2.0, 0.0], [50.8, 3.0, 0.0], [25.4, 101.6, 0.0]]) {
+            assert!(got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-9), "{got:?}, want {want:?}");
+        }
+        assert_eq!(moved.len(), 3);
     }
 
     /// Edit Face's card, a cylinder's side (radius 10, height 20) with the points round its top
