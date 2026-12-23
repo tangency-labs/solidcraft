@@ -624,6 +624,58 @@ fn an_offset_beside_many_smooth_edges_is_made_in_bounded_work() {
     }
 }
 
+/// An offset is not cut on a joined face that rises past its own edges, whose box by them doesn't
+/// hold it. A flat sheet, x from -20 to 0 and y from 0 to 40, joined smoothly along x = 0 to a spline
+/// face on to x = 40: cubic along x and straight along y between its knots, which are 1 apart where it
+/// rises from its flat sides y = 0 and y = 40, along a cubic step 3 t² - 2 t³, to a hill the same
+/// from y = 10 to 30. All four of its edges are straight, at z = 0. Of the hill's profile only the middle
+/// one of five control points is up, by 2.5, with a weight of 1/2 at x = 20: the hill is 1.25 high
+/// there and the same on either side. Offset by the sheet's 20 and half the profile's length, its
+/// edge at x = -20 gives one curve, over the hill's top at (20, 20, 1.25) and, along the straight
+/// sides, to x = 20.047 at both ends. By the edges' box, all of it more than a hundredth of the
+/// body's size (0.72) above z = 0 was cut out.
+#[test]
+fn an_offset_runs_over_a_joined_face_that_rises_past_its_edges() {
+    use crate::sew::{PartEdge, PartFace, PartUse, Parts, assemble};
+    let step = |t: f64| t * t * (3.0 - 2.0 * t);
+    // each row's y and how far up it is
+    let mut rows: Vec<(f64, f64)> = (0..=10).map(|j| f64::from(j) / 10.0).flat_map(|t| [(10.0 * t, step(t)), (40.0 - 10.0 * t, step(t))]).collect();
+    rows.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let u_knots = vec![0.0, 0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0, 1.0];
+    let v_knots: Vec<f64> = [0.0].into_iter().chain(rows.iter().map(|(y, _)| y / 40.0)).chain([1.0]).collect();
+    // at these x the five control points run evenly along it
+    let profile = [[0.0, 0.0], [20.0 / 3.0, 0.0], [20.0, 2.5], [100.0 / 3.0, 0.0], [40.0, 0.0]];
+    let net: Vec<Vec<[f64; 3]>> = profile.map(|[x, z]| rows.iter().map(|&(y, up)| [x, y, z * up]).collect()).to_vec();
+    let vertices: Vec<[f64; 3]> =
+        [[-20.0, 0.0], [0.0, 0.0], [0.0, 40.0], [-20.0, 40.0], [40.0, 0.0], [40.0, 40.0]].map(|[x, y]| [x, y, 0.0]).to_vec();
+    let edges = [[0, 1], [1, 2], [2, 3], [3, 0], [1, 4], [4, 5], [5, 2]]
+        .map(|[a, b]: [u32; 2]| PartEdge {
+            nurbs: None,
+            curve: brep::Curve::Line { start: vertices[a as usize], end: vertices[b as usize] },
+            interval: [0.0, 1.0],
+            vertices: [a, b],
+        })
+        .into_iter()
+        .collect();
+    let flat = brep::Surface::Plane { origin: [0.0; 3], u_axis: [1.0, 0.0, 0.0], v_axis: [0.0, 1.0, 0.0] };
+    let hill = brep::Surface::Spline { u_knots: u_knots.clone(), v_knots, points: net };
+    let around = |edges: [(u32, bool); 4]| vec![Vec::from(edges.map(|(edge, forward)| PartUse { edge, forward, given: None }))];
+    let faces = vec![
+        PartFace { surface: flat, forward: true, loops: around([(0, true), (1, true), (2, true), (3, true)]) },
+        PartFace { surface: hill, forward: true, loops: around([(4, true), (5, true), (6, true), (1, false)]) },
+    ];
+    let body = Body::from_record(assemble(Parts { vertices, edges, faces, tolerance: 1e-7 }, false).unwrap().brep).unwrap();
+    let profile = brep::Curve::Spline { knots: u_knots, points: profile.map(|[x, z]| [x, 0.0, z]).to_vec() };
+    let half = length(&(profile, [0.0, 0.5]));
+    assert!((half - 20.0468).abs() < 1e-4, "{half}");
+    let on = Vec3::new(-10.0, 20.0, 0.0);
+    let r = offset_on_face(&body, face_at(&body, on), OffsetFrom::Edge(Vec3::new(-20.0, 20.0, 0.0)), 20.0 + half, on, 1e-2).unwrap();
+    assert!(!r.clipped && r.curves.len() == 1 && r.warnings.is_empty(), "{r:?}");
+    assert!(same_ends(ends(&r.curves[0]), Vec3::new(half, 0.0, 0.0), Vec3::new(half, 40.0, 0.0), 1e-3), "{r:?}");
+    let top = Vec3::new(20.0, 20.0, 1.25);
+    assert!(points(&r.curves[0], 4000).iter().any(|p| p.dist(top) < 2e-2), "{r:?}");
+}
+
 /// The offset of what is picked is refused where none of its own is left, whatever runs on from it
 /// (#34046), as a face alone refuses it. Two coplanar sheets sewn along x = 20: A, x in [0, 20] and
 /// y in [0, 5], and B, x in [20, 40] and y in [0, 20], whose bottom edges run on into each other.
