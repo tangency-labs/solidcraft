@@ -100,7 +100,7 @@ time is in `timings`. A script whose steps all work prints the same JSON as befo
 
 Every step can work and still leave a body the kernel cannot measure. That body is left out of
 every total, so the totals are not the whole part: with no other body they read as an empty part
-(`total.volume_mm3` is `-0.0` and `total.faces` is 0), and with a body that does measure they hold
+(`total.volume_mm3` is `0.0` and `total.faces` is 0), and with a body that does measure they hold
 that body's share alone. `run` names the bodies on stderr and exits with 1, as it does for a
 failing feature; its measurement report is unchanged: the whole list is still in
 `unmeasured_bodies`, each entry with a `reason`, and each body that was left out still carries its
