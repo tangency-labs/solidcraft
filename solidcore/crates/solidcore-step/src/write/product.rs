@@ -111,6 +111,11 @@ pub struct Exported {
     pub vertex_ids: Vec<Vec<Vec<u64>>>,
 }
 
+/// The FILE_NAME preprocessor version SolidCraft's exports write. The reader knows its own files
+/// by it: a surface model of closed shells only, in such a file, is a closed surface
+/// (`crate::topology`), where in another system's file it is taken as the solid it encloses.
+pub const PREPROCESSOR: &str = "SolidCraft";
+
 /// Header fields. Each is written as given; an empty field is written as an empty string.
 #[derive(Clone, Debug, Default)]
 pub struct Header {
@@ -439,7 +444,7 @@ fn products_naming(
             if w.non_finite() != before {
                 return Err(ExportError::NotFinite { name: b.name.clone() });
             }
-            let items: Vec<u64> = written.solids.iter().copied().chain(written.sheets).collect();
+            let items: Vec<u64> = written.solids.iter().copied().chain(written.sheets).chain(written.closed_sheets).collect();
             if let Some(c) = &b.color {
                 for item in &items {
                     styled.push(style(&mut w, *item, c));
@@ -477,7 +482,8 @@ fn products_naming(
             if !items.is_empty() {
                 materials.push((b, items.clone(), body_ctx));
             }
-            for (runs, items) in [(&mut solid_runs, written.solids), (&mut sheet_runs, written.sheets.into_iter().collect())] {
+            let surface_items: Vec<u64> = written.sheets.into_iter().chain(written.closed_sheets).collect();
+            for (runs, items) in [(&mut solid_runs, written.solids), (&mut sheet_runs, surface_items)] {
                 if items.is_empty() {
                     continue;
                 }
@@ -1576,6 +1582,63 @@ mod tests {
         for density in [0.0, -1.0, f64::NAN, f64::INFINITY] {
             let bad = Material { name: "Bad".into(), density };
             assert_eq!(bodies(vec![made("A", Some(&bad))], &Header::default()), Err(ExportError::Material { name: "A".into() }), "{density}");
+        }
+    }
+
+    /// #35269: a closed surface body (a closed shell whose enclosed region is marked void rather
+    /// than solid) writes a `SHELL_BASED_SURFACE_MODEL` over a `CLOSED_SHELL` in a
+    /// `MANIFOLD_SURFACE_SHAPE_REPRESENTATION` (never a `MANIFOLD_SOLID_BREP`), and reading that
+    /// STEP text back gives a closed surface body (`sheet == true`, no material region).
+    #[test]
+    fn a_closed_surface_body_writes_a_closed_shell_surface_model_and_reads_back_as_a_surface() {
+        let mut record = box_record();
+        for region in record.regions.iter_mut().skip(1) {
+            region.void = true;
+        }
+        assert!(record.material_regions().is_empty());
+
+        let own_header = Header { preprocessor_version: PREPROCESSOR.into(), ..Default::default() };
+        let text = bodies(vec![body("ShellBox", &record)], &own_header).unwrap();
+        assert!(!text.contains("MANIFOLD_SOLID_BREP("), "closed surface must not write MANIFOLD_SOLID_BREP:\n{text}");
+        assert!(text.contains("SHELL_BASED_SURFACE_MODEL('ShellBox',"), "missing SHELL_BASED_SURFACE_MODEL:\n{text}");
+        assert!(text.contains("CLOSED_SHELL("), "closed surface must keep its CLOSED_SHELL:\n{text}");
+        assert!(text.contains("MANIFOLD_SURFACE_SHAPE_REPRESENTATION("), "missing MANIFOLD_SURFACE_SHAPE_REPRESENTATION:\n{text}");
+        assert!(!text.contains("OPEN_SHELL("), "closed surface must not downgrade to OPEN_SHELL:\n{text}");
+
+        let ex = p21::parse(&text).unwrap();
+        let model = ex.entities.iter().find(|(_, e)| e.name() == "SHELL_BASED_SURFACE_MODEL").map(|(id, _)| *id).expect("SHELL_BASED_SURFACE_MODEL");
+        let context = crate::units::Context::default();
+        let read = crate::topology::read_solid(&ex, model, context).unwrap();
+        assert!(read.sheet, "reading a SHELL_BASED_SURFACE_MODEL over a CLOSED_SHELL must produce a sheet");
+        assert!(
+            read.brep.material_regions().is_empty(),
+            "reading a closed-shell surface model must leave no material region: {:?}",
+            read.brep.regions
+        );
+        assert_eq!(read.brep.faces.len(), record.faces.len());
+
+        // A body containing both a closed void shell and an open shell emits two separate
+        // SHELL_BASED_SURFACE_MODEL items (never mixing CLOSED_SHELL and OPEN_SHELL in one),
+        // so both read back as surfaces rather than splitting the closed shell into a solid.
+        let mut mixed = record.clone();
+        let open_face = match &mixed.shells[0] {
+            solidcore_record::brep::Shell::Faces { faces, .. } => faces[0],
+            _ => panic!("expected face shell"),
+        };
+        let open_shell_idx = mixed.shells.len() as u32;
+        mixed.shells.push(solidcore_record::brep::Shell::Faces { faces: vec![open_face], wires: Vec::new() });
+        mixed.regions[0].shells.push(open_shell_idx);
+        let mixed_text = bodies(vec![body("MixedSurface", &mixed)], &own_header).unwrap();
+        assert!(!mixed_text.contains("MANIFOLD_SOLID_BREP("), "{mixed_text}");
+        let mixed_ex = p21::parse(&mixed_text).unwrap();
+        let models: Vec<u64> = mixed_ex.entities.iter().filter(|(_, e)| e.name() == "SHELL_BASED_SURFACE_MODEL").map(|(id, _)| *id).collect();
+        assert_eq!(models.len(), 2, "open and closed shells must be separate surface models:\n{mixed_text}");
+        for m in models {
+            for item in crate::topology::items(&mixed_ex, m) {
+                let s = crate::topology::read_solid(&mixed_ex, item, context).unwrap();
+                assert!(s.sheet, "item #{item} of mixed surface model must remain a sheet");
+                assert!(s.brep.material_regions().is_empty(), "item #{item} must have no material region");
+            }
         }
     }
 }
