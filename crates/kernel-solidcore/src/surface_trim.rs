@@ -1709,6 +1709,11 @@ pub(crate) fn halted(e: &KernelError) -> bool {
     matches!(e, KernelError::Stopped(_) | KernelError::Internal(_)) || crate::surface_extend::stopped()
 }
 
+/// A point as a note names it: to a thousandth of a millimetre.
+fn point_words(p: Vec3) -> String {
+    format!("({:.3}, {:.3}, {:.3})", p.x, p.y, p.z)
+}
+
 /// The exact distance from `p` to the members `to` of `body`.
 fn distance_to(p: Vec3, body: &Body, to: crate::distance::Members) -> Result<f64> {
     Ok(crate::distance::point_closest(p, body, to)?.ok_or_else(unmeasured)?.distance)
