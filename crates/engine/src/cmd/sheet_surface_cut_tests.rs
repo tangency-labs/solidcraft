@@ -2614,22 +2614,23 @@ fn cuts_by_a_bends_ends_are_made_without_hooks() {
 
 /// A ball that only touches a bend's tangent lines, or comes within a hundred-thousandth of a
 /// millimeter of them, cuts the bend up to the line and leaves the panels whole. The first ball
-/// touches both lines and parts the bend in two; the last touches one. Their volumes are 0.70.0's,
-/// where it made them, and the second, a hair larger than the first, lies within its share of it.
+/// touches both lines and parts the bend in two; the last touches one, and 0.70.0 took 35 mm³ too
+/// much for it. Each volume is worked out by hand: the bend's metal less, at each angle round it,
+/// as wide a strip as the ball is where it comes nearest its center within the thickness.
 #[test]
 fn a_ball_that_touches_a_bends_tangent_lines_is_cut() {
     let balls = [
-        (6.0, 7.0, 1.0, 16769.4877),
-        (6.0, 7.00001, 1.0, 16769.4877),
-        (6.0, 6.99999, 1.0, 16769.4885),
-        (10.0, 11.0, 1.0, 16096.2671),
-        (10.0, 10.99999, 1.0, 16096.2682),
-        (6.0, 5.0, 3.0, 16830.0741),
+        (6.0, 7.0, 1.0, 16769.484),
+        (6.0, 7.00001, 1.0, 16769.4833),
+        (6.0, 6.99999, 1.0, 16769.4848),
+        (10.0, 11.0, 1.0, 16096.2607),
+        (10.0, 10.99999, 1.0, 16096.2618),
+        (6.0, 5.0, 3.0, 16865.4806),
     ];
     for (bend, r, y, volume) in balls {
         let mut s = flanged(bend);
         run(&mut s, "solid.sphere", json!({"radius": r, "center": [50, y, 1], "operation": "cut"}));
-        assert!((exact_volume(&s) - volume).abs() < 0.01, "R {bend}, a ball of {r}: {} vs {volume}", exact_volume(&s));
+        assert!((exact_volume(&s) - volume).abs() < 0.002, "R {bend}, a ball of {r}: {} vs {volume}", exact_volume(&s));
         run(&mut s, "sheet.flat_pattern", json!({}));
     }
 }
