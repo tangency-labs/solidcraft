@@ -2190,15 +2190,12 @@ fn split_axial_sides(
     let mut curves = Vec::new();
     let mut sources = Vec::new();
     for (source, curve) in profile.into_iter().enumerate() {
-        match axial_side_pieces(k, &curve, m, tolerance)? {
-            Some(pieces) => {
-                sources.extend(std::iter::repeat_n(source, pieces.len()));
-                curves.extend(pieces);
-            }
-            None => {
-                sources.push(source);
-                curves.push(curve);
-            }
+        if let Some(pieces) = axial_side_pieces(k, &curve, m, tolerance)? {
+            sources.extend(std::iter::repeat_n(source, pieces.len()));
+            curves.extend(pieces);
+        } else {
+            sources.push(source);
+            curves.push(curve);
         }
     }
     Ok((curves, sources))
