@@ -23,7 +23,7 @@
 use cad_geom::det::DetMath;
 use solidcore_ops::eval_curve::ExactCurve;
 use solidcore_ops::eval_surface::ExactSurface;
-use solidcore_ops::eval_surface::{SectionJet, normal_section};
+use solidcore_ops::eval_surface::{SectionJet, natural_normal, normal_section};
 use solidcore_record::Vec3;
 use solidcore_record::brep::{self as b};
 use solidcraft_geom::prelude::*;
@@ -424,7 +424,7 @@ impl FaceSurface {
         let direction = across(normal, tangent);
         let run = self.forward.map(|forward| if forward { tangent } else { -tangent });
         if let Some(kept) = run.and_then(|run| self.surface.partials_kept(uv, run, direction)) {
-            let normal = (kept[1][0].cross(kept[0][1]) * self.side).normalized()?;
+            let normal = natural_normal(&kept)? * self.side;
             return Some((q, normal, normal_section(&kept, normal, across(normal, tangent))?));
         }
         Some((q, normal, normal_section(&self.surface.partials(uv[0], uv[1])?, normal, direction)?))

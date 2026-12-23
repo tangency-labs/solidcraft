@@ -263,6 +263,13 @@ pub fn principal_curvatures(d: &Partials) -> Option<[f64; 2]> {
     solidcore::eval::normal_section::principal_curvatures(&solidcore_convert::table(d))
 }
 
+/// The natural unit normal at the point of `d`
+/// ([`solidcore::eval::normal_section::natural_normal`]).
+#[must_use]
+pub fn natural_normal(d: &Partials) -> Option<Vec3> {
+    solidcore::eval::normal_section::natural_normal(&solidcore_convert::table(d)).map(record_vec3)
+}
+
 /// The normal section at the point of `d` with unit normal `normal`, along the unit tangent
 /// `direction` ([`solidcore::eval::normal_section::normal_section`]).
 pub fn normal_section(d: &Partials, normal: Vec3, direction: Vec3) -> Option<SectionJet> {
