@@ -3131,7 +3131,6 @@ mod tests {
         }
         enter(&mut h.app, true).unwrap();
         h.app.run("drawing.create", json!({})).unwrap();
-        h.app.ui.tab = "DRAWING ANNOTATE".into();
         h.frames(6);
         let shown = |h: &Harness| -> Vec<(u64, String)> {
             let drawing = h.app.session.drawing("drawing.inspect").unwrap();
