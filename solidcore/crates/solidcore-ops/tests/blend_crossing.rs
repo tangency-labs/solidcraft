@@ -1801,6 +1801,7 @@ fn chamfers_crossing_over_an_unpicked_edge_are_trimmed_where_they_cross() {
 /// triangle (0, 0), (T, 0), (x, x) less the arc's segment on its chord, r^2 (p - sin p) / 2
 /// for the angle p the chord subtends, and the mirror image of both.
 #[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
 fn rounds_crossing_over_an_unpicked_edge_are_trimmed_where_they_cross() {
     all_fixes();
     let c = 1.25 / det::sqrt(2.125);
