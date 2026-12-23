@@ -3886,7 +3886,7 @@ mod remedy_tests {
             .iter()
             .map(|(e, _)| std::mem::discriminant(e))
             .collect();
-        assert_eq!(variants.len(), 76);
+        assert_eq!(variants.len(), 77);
     }
 
     /// A variant that carries the kernel's kind has that kind's remedy, whatever the kind.

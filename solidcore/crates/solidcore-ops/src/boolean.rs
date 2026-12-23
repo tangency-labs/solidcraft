@@ -16,6 +16,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use cad_geom::zone_points::ZonePoints;
 use solidcore::boolean::apart::{union_if_apart, Apart};
 use solidcore::boolean::api_brep::{self as sm, Boolean2dOutcome};
 use solidcore::boolean::merge::MergeOptions;
@@ -643,61 +644,49 @@ fn probe_not_solid_operands(
 /// operand, which the boolean consumes, and the side of it (material or void) on which a
 /// vertex proves the result is not empty.
 struct WitnessCheck {
-    /// The face, edge and vertex counts of the operand `points` come from.
-    counts: [usize; 3],
+    /// The face count of the operand `points` come from.
+    faces: usize,
     points: Vec<([f64; 3], f64)>,
     against: Brep,
     material: bool,
 }
 
-/// What a union keeps of an operand, to know a result that is that operand unchanged: its face,
-/// edge and vertex counts and its vertices, in order of x.
+/// What a union keeps of an operand, to know a result that is that operand: its face count and
+/// its vertices.
 struct Shape {
-    counts: [usize; 3],
-    points: Vec<([f64; 3], f64)>,
+    faces: usize,
+    points: ZonePoints,
 }
 
 impl Shape {
     fn of(k: &Kernel, b: &Brep) -> KernelResult<Self> {
-        Ok(Self::new(counts(b), vertices(k, b)?))
+        Ok(Self::new(b.face_list().len(), vertices(k, b)?))
     }
 
-    fn new(counts: [usize; 3], mut points: Vec<([f64; 3], f64)>) -> Self {
-        points.sort_by(|a, b| a.0[0].total_cmp(&b.0[0]));
-        Self { counts, points }
+    fn new(faces: usize, points: Vec<([f64; 3], f64)>) -> Self {
+        Self {
+            faces,
+            points: ZonePoints::new(points),
+        }
     }
 
-    /// Whether `p`, of zone tolerance `tol`, is at one of these vertices. `reach` is at least
-    /// every tolerance here.
-    fn has(&self, p: [f64; 3], tol: f64, reach: f64) -> bool {
-        let reach = reach.max(tol);
-        let from = self.points.partition_point(|q| q.0[0] < p[0] - reach);
-        self.points
-            .iter()
-            .skip(from)
-            .take_while(|q| q.0[0] <= p[0] + reach)
-            .any(|&(q, t)| {
-                let near = tol.max(t);
-                p.iter().zip(q).all(|(a, b)| (a - b).abs() <= near)
-            })
-    }
-
-    fn reach(&self) -> f64 {
-        self.points.iter().fold(0.0, |m, q| m.max(q.1))
-    }
-
-    /// Whether `other` has these counts and each of its vertices is one of these.
-    fn is(&self, other: &Shape) -> bool {
-        let reach = self.reach();
-        self.counts == other.counts && other.points.iter().all(|&(p, t)| self.has(p, t, reach))
+    /// Whether `result` is this operand: as many faces, and all of its vertices. It may have
+    /// more: a missed crossing can leave an edge split at a vertex of the other operand
+    /// (solidcraft#37090).
+    fn kept_in(&self, result: &Shape) -> bool {
+        self.faces == result.faces
+            && self
+                .points
+                .points()
+                .iter()
+                .all(|&(p, t)| result.points.has(p, t))
     }
 
     /// The `points` at none of these vertices: those that can lie off a body with them.
     fn without(&self, points: &[([f64; 3], f64)]) -> Vec<([f64; 3], f64)> {
-        let reach = self.reach();
         points
             .iter()
-            .filter(|&&(p, t)| !self.has(p, t, reach))
+            .filter(|&&(p, t)| !self.points.has(p, t))
             .copied()
             .collect()
     }
@@ -734,22 +723,22 @@ fn first_outside(k: &Kernel, b: &Brep, points: &[([f64; 3], f64)]) -> Option<[f6
         .map(|(&(at, _), _)| at)
 }
 
-/// The vertex that shows a union's `result` wrong where it is one of `operands` unchanged: the
+/// The vertex that shows a union's `result` wrong where it is one of `operands`: the
 /// union holds every operand, so none of their vertices lies in its void.
 fn union_missed(k: &Kernel, result: &Brep, operands: &[Shape]) -> KernelResult<Option<[f64; 3]>> {
-    let now = counts(result);
-    if !operands.iter().any(|o| o.counts == now) {
+    let faces = result.face_list().len();
+    if !operands.iter().any(|o| o.faces == faces) {
         return Ok(None);
     }
     let result_shape = Shape::of(k, result)?;
-    let Some(kept) = operands.iter().position(|o| o.is(&result_shape)) else {
+    let Some(kept) = operands.iter().position(|o| o.kept_in(&result_shape)) else {
         return Ok(None);
     };
     let others: Vec<_> = operands
         .iter()
         .enumerate()
         .filter(|&(i, _)| i != kept)
-        .flat_map(|(_, o)| result_shape.without(&o.points))
+        .flat_map(|(_, o)| result_shape.without(o.points.points()))
         .collect();
     Ok(first_outside(k, result, &others))
 }
@@ -771,7 +760,7 @@ impl Witnesses {
         let mut held = Vec::new();
         for &(from, against, material) in pairs {
             held.push(WitnessCheck {
-                counts: counts(from),
+                faces: from.face_list().len(),
                 points: vertices(k, from)?,
                 against: against.clone_for_trial_keeping_definitions()?,
                 material,
@@ -792,21 +781,21 @@ impl Witnesses {
         if let Some(at) = union_missed(k, result, &self.1)? {
             return Ok(Some(Error::MissedIntersection { at }));
         }
-        let now = counts(result);
+        let faces = result.face_list().len();
         for (i, check) in self.0.iter().enumerate() {
             // an intersection's checks hold each operand's vertices and the other operand
-            if !check.material || check.counts != now {
+            if !check.material || check.faces != faces {
                 continue;
             }
             let Some((_, other)) = self.0.iter().enumerate().find(|&(j, _)| j != i) else {
                 continue;
             };
             let result_shape = Shape::of(k, result)?;
-            if !Shape::new(check.counts, check.points.clone()).is(&result_shape) {
+            if !Shape::new(check.faces, check.points.clone()).kept_in(&result_shape) {
                 continue;
             }
             // the result's vertices must be in the other operand too
-            let theirs = Shape::new(other.counts, other.points.clone());
+            let theirs = Shape::new(other.faces, other.points.clone());
             if let Some(at) = first_outside(k, &check.against, &theirs.without(&check.points)) {
                 return Ok(Some(Error::MissedIntersection { at }));
             }
