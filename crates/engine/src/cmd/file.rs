@@ -1631,8 +1631,11 @@ fn insert_step(s: &mut Session, p: &Value) -> Result<Value> {
     let (placement, placement_key) = match (p.get("matrix").filter(|v| !v.is_null()), p.get("translate").filter(|v| !v.is_null())) {
         (Some(_), Some(_)) => return Err(bad(cmd, "give either matrix or translate, not both")),
         (Some(m), None) => {
-            let (numbers, names) =
-                super::component::matrix::with_exprs(m, |e| s.doc.eval(e, solidcraft_doc::expr::Kind::Length).map_err(|err| err.to_string()), cmd)?;
+            let (numbers, names) = super::component::matrix::with_exprs(
+                m,
+                |e| crate::cmd::features::typed_value(&s.doc, e, solidcraft_doc::expr::Kind::Length).map_err(|err| err.to_string()),
+                cmd,
+            )?;
             kept = names;
             (Some(super::component::matrix::rigid(&numbers, super::component::matrix::tolerance(p, cmd)?, cmd)?), "matrix")
         }

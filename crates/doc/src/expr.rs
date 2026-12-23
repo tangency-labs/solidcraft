@@ -574,30 +574,6 @@ fn lex_spans(s: &str) -> Result<Vec<(Tok, usize, usize)>, DocError> {
             }
             let t: String = cs.get(st..i).map(|ds| ds.iter().map(|(_, c)| *c).collect()).unwrap_or_default();
             let v: f64 = t.replace(',', ".").parse().map_err(|_| DocError::Expr(format!("bad number `{t}`")))?;
-            // A second decimal mark right after the number (`1,000.5`, `1e3.5`) is no new number to
-            // multiply by: it would read as 0.5 and 500 with no word about it.
-            if cs.get(i).is_some_and(|(_, c)| *c == '.') && digit(i + 1) {
-                let mut k = i;
-                while cs.get(k).is_some_and(|(_, c)| c.is_ascii_digit() || matches!(*c, '.' | ',')) {
-                    k += 1;
-                }
-                let typed = s.get(at(st)..at(k)).unwrap_or_default();
-                return Err(DocError::Expr(format!("bad number `{typed}`: a number has one decimal mark, and no thousands separator")));
-            }
-            // A space inside the digits (`1 000`, `2 500`) is a product, as `2 3` is 6, so it reads
-            // 0 and 1000 where a thousands separator was meant. Refuse it, naming both readings.
-            if t.len() == 3
-                && t.chars().all(|c| c.is_ascii_digit())
-                && let Some(&(Tok::Num(before), ps, pe)) = out.last()
-                && let Some(prev) =
-                    s.get(ps..pe).filter(|p| (1..=3).contains(&p.chars().count()) && p.chars().all(|c| ascii_form(c).is_ascii_digit()))
-                && s.get(pe..at(st)).is_some_and(|gap| !gap.is_empty() && gap.chars().all(char::is_whitespace))
-            {
-                return Err(DocError::Expr(format!(
-                    "`{prev} {t}` multiplies {prev} by {t} ({}); for {prev}{t} write the digits without a space, and use `*` to multiply",
-                    before * v
-                )));
-            }
             // A mixed number, as imperial sizes are written (`2 1/8"` is 2.125 in, #1802): a whole
             // number, then a proper fraction of whole numbers, is one value, not `2 × 1/8`.
             if t.chars().all(|c| c.is_ascii_digit())
@@ -754,6 +730,40 @@ fn mixed_fraction(cs: &[(usize, char)], mut i: usize, in_call: bool) -> Option<(
 
 fn lex(s: &str) -> Result<Vec<Tok>, DocError> {
     Ok(lex_spans(s)?.into_iter().map(|(t, _, _)| t).collect())
+}
+
+/// Why `s`, as someone typed it, looks like a number with a thousands separator, naming what it
+/// would be read as: a space inside the digits is a product, as `2 3` is 6 (`1 000` is 0, `2 500`
+/// is 1000), and a second decimal mark starts a number to multiply by (`1,000.5` is 0.5).
+///
+/// Evaluating reads all of these as before, so that a saved design builds as it did. A command
+/// refuses them where the value is given.
+pub fn thousands_separator(s: &str) -> Option<String> {
+    let toks = lex_spans(s).ok()?;
+    let read = |a: usize, b: usize| -> String { s.get(a..b).unwrap_or_default().chars().map(ascii_form).collect() };
+    toks.windows(2).find_map(|pair| {
+        let [(Tok::Num(before), ps, pe), (Tok::Num(_), st, en)] = pair else { return None };
+        let second = read(*st, *en);
+        if pe == st && second.starts_with('.') {
+            let run: String = s.get(*ps..)?.chars().take_while(|c| matches!(ascii_form(*c), '0'..='9' | '.' | ',')).collect();
+            return Some(format!("bad number `{run}`: a number has one decimal mark, and no thousands separator"));
+        }
+        if !s.get(*pe..*st).is_some_and(|gap| !gap.is_empty() && gap.chars().all(char::is_whitespace)) {
+            return None;
+        }
+        let digits = |t: &str| t.chars().take_while(char::is_ascii_digit).count();
+        let first = read(*ps, *pe);
+        let group = second.split(char::is_whitespace).next().unwrap_or_default();
+        if !(1..=3).contains(&first.len()) || digits(&first) != first.len() || digits(group) != 3 {
+            return None;
+        }
+        let prev = s.get(*ps..*pe)?;
+        let by: f64 = group.replace(',', ".").parse().ok()?;
+        Some(format!(
+            "`{prev} {group}` multiplies {prev} by {group} ({}); for {prev}{group} write the digits without a space, and use `*` to multiply",
+            before * by
+        ))
+    })
 }
 
 /// Is the identifier token at `i` a function's name, called (followed by `(`)?
@@ -2074,17 +2084,23 @@ mod tests {
             "2 \u{ff15}\u{ff10}\u{ff10}",
             "\u{ff11}\u{ff12} 345",
         ] {
-            let why = ev(typed, Kind::Unitless).unwrap_err().to_string();
+            let why = thousands_separator(typed).unwrap_or_default();
             assert!(why.contains("multiplies") && why.contains("write the digits without a space"), "{typed}: {why}");
         }
-        let why = ev("1 000", Kind::Unitless).unwrap_err().to_string();
+        let why = thousands_separator("1 000").unwrap_or_default();
         assert!(why.contains("`1 000` multiplies 1 by 000 (0)"), "{why}");
-        let why = ev("2 500", Kind::Unitless).unwrap_err().to_string();
+        let why = thousands_separator("2 500").unwrap_or_default();
         assert!(why.contains("`2 500` multiplies 2 by 500 (1000)"), "{why}");
         for typed in ["1,000.5", "1,234.5", "1e3.5", "2,5.5 mm"] {
-            let why = ev(typed, Kind::Unitless).unwrap_err().to_string();
+            let why = thousands_separator(typed).unwrap_or_default();
             assert!(why.contains("one decimal mark"), "{typed}: {why}");
         }
+        // A saved design holds some of these: they evaluate as they always did.
+        for (saved, value) in [("1 000", 0.0), ("2 500", 1000.0), ("3 125", 375.0), ("1,000.5", 0.5)] {
+            assert_eq!(ev(saved, Kind::Unitless).ok(), Some(value), "{saved}");
+        }
+        let why = thousands_separator("2 500.5 mm").unwrap_or_default();
+        assert!(why.contains("for 2500.5"), "{why}");
         // What was a product on purpose stays one.
         for (typed, value) in [
             ("2 3", 6.0),
@@ -2098,6 +2114,7 @@ mod tests {
             ("1.000", 1.0),
         ] {
             assert_eq!(ev(typed, Kind::Unitless).ok(), Some(value), "{typed}");
+            assert_eq!(thousands_separator(typed), None, "{typed}");
         }
     }
 
