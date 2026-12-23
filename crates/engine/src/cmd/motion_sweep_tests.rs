@@ -228,6 +228,18 @@ fn a_block_sliding_over_a_hole_beside_a_wall_stops_at_it() {
     assert!(work < 12 * 65_536, "{work}");
 }
 
+/// With the hole's wall deleted the plate is an open shell of flat faces, whose round rims its mesh cuts
+/// short: it is not exact, however flat its faces.
+#[test]
+fn an_open_shell_of_flat_faces_with_round_rims_keeps_the_meshes_allowance() {
+    let mut s = block_on_a_walled_plate(25.0, [1.0, 0.0, 0.0], true);
+    run(&mut s, "component.activate", json!({"component": "Plate"}));
+    run(&mut s, "face.delete", json!({"faces": [[49, 20, 5]], "heal": false}));
+    assert!(s.model.state().bodies_by_name().values().any(|b| b.body.is_surface()), "the plate is open");
+    let r = run(&mut s, "joint.sweep", json!({"joint": "Rail", "from": 0, "to": 10, "step": 10}));
+    assert!(r["stopped_by"].is_null() && num(&r["gap_tolerance_mm"]) > 0.05, "{r}");
+}
+
 /// A plate of 156 flat faces and no wall: the plane between the two answers at once, before any search, so
 /// no volume is worked out however many faces there are.
 #[test]
