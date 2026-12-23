@@ -126,7 +126,8 @@ fn swept_from_cut(cut: &Body, motion: &Motion) -> Result<Body> {
         .front
         .iter()
         .enumerate()
-        .filter_map(|(fi, &front)| front.then(|| vec![fi]))
+        .filter(|&(_, &front)| front)
+        .map(|(fi, _)| vec![fi])
         .collect();
     let together = fronts_together(&sorted, motion);
     if together.len() < one_each.len() {
