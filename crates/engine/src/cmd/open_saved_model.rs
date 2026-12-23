@@ -102,7 +102,8 @@ pub(crate) fn difference(saved: &ModelBody, rebuilt: Option<&ModelBody>) -> Opti
 /// The volume, area and centre must agree first, which costs little and ends most comparisons.
 /// Then every face of the body with more faces must lie on one face of the other (the points of
 /// its edges and points inside it, on that face's surface and inside its loops), and the faces
-/// lying on each face must have its whole area together. So the one boundary lies in the other
+/// lying on each face must have its whole area together, and the edges between the faces on two
+/// faces the length of the edges between those two ([`edge_lengths`]). So the one boundary lies in the other
 /// and leaves none of it over, and they bound the same volume. A face no point inside can be
 /// found for, or that no face of the other holds, leaves the bodies different. The error says
 /// what told them apart.
@@ -152,6 +153,7 @@ pub(crate) fn divided_otherwise(a: &solidcraft_kernel::Body, b: &solidcraft_kern
         rims.near(*p).into_iter().filter(at_p).flat_map(|e| rims.query.edge_faces(e)).collect()
     };
     let mut covered = vec![0.0_f64; coarse.face_count()];
+    let mut lies_on = Vec::with_capacity(fine.face_count());
     for i in 0..fine.face_count() {
         // The inside points first: they are on one face only, where a rim point is on two.
         // Asked of one query kept for the body: `point_lies_on_face` copies the whole body each time.
@@ -167,19 +169,63 @@ pub(crate) fn divided_otherwise(a: &solidcraft_kernel::Body, b: &solidcraft_kern
         let inside = points.len();
         points.extend(edges.get(i).into_iter().flatten().flat_map(|e| edge_points(fine, *e)));
         let known: Vec<Vec<usize>> = points.iter().map(beside).collect();
-        let Some(on) = (0..coarse.face_count()).find(|m| points.iter().zip(&known).all(|(p, on)| on.contains(m) || holds(*m, p))) else {
+        // A side of a notch thinner than the tolerance is within it of both faces at a corner: it
+        // counts as the one it was cut along, which faces as it does (within 8 degrees, at a point
+        // inside it). A normal the kernel does not give tells nothing.
+        let faces_as = |m: usize| {
+            points.first().is_none_or(|p| {
+                let p = solidcraft_kernel::api::record::Vec3::new(p[0], p[1], p[2]);
+                let normal = |q: &solidcraft_kernel::query::Query, f: usize| q.face_uv(f, p, reach).and_then(|uv| q.face_normal(f, uv));
+                normal(&fine_query, i).zip(normal(&rims.query, m)).is_none_or(|(a, b)| a.x * b.x + a.y * b.y + a.z * b.z >= 0.99)
+            })
+        };
+        let holds_all = |m: &usize| points.iter().zip(&known).all(|(p, on)| on.contains(m) || holds(*m, p)) && faces_as(*m);
+        let Some(on) = (0..coarse.face_count()).find(holds_all) else {
             return Err(format!("no one face holds face {i}: {} points, {inside} of them inside it", points.len()));
         };
         let (Ok(Some(area)), Some(sum)) = (fine.face_area(i), covered.get_mut(on)) else {
             return Err(format!("face {i} has no area"));
         };
         *sum += area;
+        lies_on.push(on);
+    }
+    let (of_fine, of_coarse) = (edge_lengths(fine, &fine_query, |f| lies_on.get(f).copied()), edge_lengths(coarse, &rims.query, Some));
+    let (Some(of_fine), Some(of_coarse)) = (of_fine, of_coarse) else { return Err("an edge can't be measured".to_owned()) };
+    for pair in of_fine.keys().chain(of_coarse.keys()) {
+        let [x, y] = [&of_fine, &of_coarse].map(|of| of.get(pair).copied().unwrap_or(0.0));
+        if (x - y).abs() > 0.01 * x.max(y) + 10.0 * reach {
+            return Err(format!("the edges between faces {pair:?} are {x} mm long and {y} mm"));
+        }
     }
     let whole = |m: usize, sum: f64| matches!(coarse.face_area(m), Ok(Some(area)) if (area - sum).abs() <= 1e-5 * area.abs());
     match covered.iter().enumerate().find(|(m, sum)| !whole(*m, **sum)) {
         Some((m, sum)) => Err(format!("the faces on face {m} have an area of {sum}, the face {:?}", coarse.face_area(m).ok().flatten())),
         None => Ok(()),
     }
+}
+
+/// How long the edges of `body` between each two of its faces are together (mm), with `on` naming
+/// the face each face counts as; an edge between faces that count as one only divides it and is left
+/// out. A notch or a chamfer thinner than the tolerance lies on the faces it was cut from and leaves
+/// their areas as they were, but it has two or three edges where they had one. `None` when an edge
+/// cannot be measured.
+fn edge_lengths(
+    body: &solidcraft_kernel::Body,
+    query: &solidcraft_kernel::query::Query,
+    on: impl Fn(usize) -> Option<usize>,
+) -> Option<BTreeMap<[usize; 2], f64>> {
+    let topology = body.topology();
+    let mut lengths = BTreeMap::new();
+    for e in 0..body.edge_count() {
+        let Some([f, g]) = topology.edge_face_pair(e) else { continue };
+        let (f, g) = (on(usize::try_from(f).ok()?)?, on(usize::try_from(g).ok()?)?);
+        if f != g {
+            let points = query.edge_points(e, 1e-2)?;
+            let length: f64 = points.iter().zip(points.iter().skip(1)).map(|((_, p), (_, q))| dist([p.x, p.y, p.z], [q.x, q.y, q.z])).sum();
+            *lengths.entry([f.min(g), f.max(g)]).or_insert(0.0) += length;
+        }
+    }
+    Some(lengths)
 }
 
 /// The area or volume that differs between bodies `a` and `b` whose corners, edges and faces lie in
