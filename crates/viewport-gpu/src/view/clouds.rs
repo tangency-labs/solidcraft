@@ -221,7 +221,9 @@ impl CloudDraws {
         self.clouds.retain(|id, _| clouds.iter().any(|c| c.id == *id));
         if self.bead.is_none() && !clouds.is_empty() {
             let indices: Vec<u8> = bead_indices().iter().flat_map(|i| i.to_le_bytes()).collect();
-            self.bead = super::buffer_write(device, queue, "sc_cloud_bead", &indices, wgpu::BufferUsages::INDEX);
+            // Not the scene's `buffer_write`: a refusal there would refuse every cloud after it too.
+            // Without a bead only the segments are left out, and the next frame asks again.
+            self.bead = crate::buffer_write(device, queue, "sc_cloud_bead", &indices, wgpu::BufferUsages::INDEX).ok();
         }
         for c in clouds {
             if self.clouds.get(&c.id).is_none_or(|u| u.version != c.version) {
