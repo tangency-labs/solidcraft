@@ -4467,6 +4467,7 @@ fn a_ball_rolls_off_two_strips_below_a_gap_and_one_edge_is_rounded_above_it() {
 /// the pockets and the other below them, both chamfered 3.97: wide enough together to swallow the
 /// strip, but at no height do both run (tangency-labs/solidcraft#36478, found in review). Each takes its corner off
 /// the part over its own edge's length and no more.
+#[allow(clippy::disallowed_methods)] // derives the expected volume, not ops geometry
 #[test]
 fn strip_edges_at_different_heights_are_each_chamfered_over_their_own_length() {
     all_fixes();
@@ -4490,7 +4491,7 @@ fn strip_edges_at_different_heights_are_each_chamfered_over_their_own_length() {
     assert!(b.check(CheckLevel::All).unwrap().is_valid());
     // the triangle between the edge and the contacts 3.97 along each face, twice its area
     // d^2 sin(angle), the angle's sine a leg of the cut over its hypotenuse
-    let long = (3.0_f64 * 3.0 + 4.673 * 4.673).sqrt();
+    let long = Vec3::new(3.0, 4.673, 0.0).length();
     let corner = |sine: f64, length: f64| 0.5 * 3.97 * 3.97 * sine * length;
     let taken = corner(3.0 / long, 20.0 - 7.98) + corner(4.673 / long, 4.57);
     let left = b.volume(1e-12).unwrap();
@@ -4499,4 +4500,43 @@ fn strip_edges_at_different_heights_are_each_chamfered_over_their_own_length() {
         "{left} vs {}",
         before - taken
     );
+}
+
+/// Two strips side by side, 2.231 and 2.584 wide, the edge between them and the far edge of the wider
+/// one chamfered 4.136 (tangency-labs/solidcraft#36478, found in review). The first chamfer runs past the end of the
+/// narrower strip, over an edge not picked, which is not built. Taking the wider strip out gives one
+/// flat on the corner of the faces beside it, 7807.838703, where the two chamfers asked leave
+/// 7807.841838 (the section clipped by both): that is refused, the part as it was.
+#[test]
+fn chamfers_past_a_second_strip_are_not_made_one_flat() {
+    all_fixes();
+    let block = [
+        (3.0, 0.0),
+        (20.0, 0.0),
+        (20.0, 20.0),
+        (0.0, 20.0),
+        (0.0, 3.216),
+        (0.9172712183041608, 0.7998594619294236),
+    ];
+    let b = prism(&block, 20.0);
+    let before = b.volume(1e-12).unwrap();
+    let edges = [
+        edge_at(&b, [block[5].0, block[5].1, 10.0]),
+        edge_at(&b, [0.0, 3.216, 10.0]),
+    ];
+    let made = blend(
+        &b,
+        Blend::Chamfer,
+        &edges,
+        &[4.136; 2],
+        &[],
+        Corners::Filled,
+    );
+    let left = b.volume(1e-12).unwrap();
+    let want = if made.is_ok() {
+        7_807.841_837_903_571
+    } else {
+        before
+    };
+    assert!((left - want).abs() < 1e-6, "{left} vs {want}: {made:?}");
 }
