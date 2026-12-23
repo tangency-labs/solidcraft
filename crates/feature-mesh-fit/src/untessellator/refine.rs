@@ -273,6 +273,55 @@ pub fn simplest_types(mesh: &Mesh, groups: &mut [Group], watch: &Watch) -> usize
     changed
 }
 
+/// How far the middles of the sides of `tris` lie from `s`: the sum of the squares, and the farthest.
+fn between_vertices(tris: &[usize], mesh: &Mesh, s: &Surface) -> (f64, f64) {
+    let (mut squares, mut far) = (0.0, 0.0f64);
+    for &t in tris {
+        for k in 0..3 {
+            let d = s.distance(scale(add(mesh.corner(t, k), mesh.corner(t, (k + 1) % 3)), 0.5)).abs();
+            squares += d * d;
+            far = far.max(d);
+        }
+    }
+    (squares, far)
+}
+
+/// Every group on a sphere whose facets cut across it (the middle of a side further off than the tolerance
+/// (Mesh::exact)) takes the cylinder or cone that holds its vertices and lies much nearer between them. A band of
+/// facets between two circles round one axis (a frustum meshed with one row) has every vertex on a sphere as
+/// exactly as on the cone its straight sides run along; only between the vertices are the two apart. Two bands
+/// taken as spheres made a solid that failed the check. This may give a cone whose apex is far off
+/// (plausible_types keeps such a cone too, having no simpler type for it). Returns how many groups changed type.
+pub fn ruled_bands(mesh: &Mesh, groups: &mut [Group]) -> usize {
+    let tol = mesh.exact();
+    let found = par_map(groups.len(), |i| {
+        let g = &groups[i];
+        let round = g.fit?.surface;
+        if g.supergroup.is_some() || !matches!(round, Surface::Sphere { .. }) {
+            return None;
+        }
+        let (squares, far) = between_vertices(&g.tris, mesh, &round);
+        if far <= tol {
+            return None;
+        }
+        [Kind::Cylinder, Kind::Cone].into_iter().find_map(|k| {
+            let s = fit_region_as(k, &g.tris, mesh)?.surface;
+            (holds(&g.tris, mesh, &s, tol) && 2.0 * between_vertices(&g.tris, mesh, &s).0 < squares).then_some(s)
+        })
+    });
+    let mut changed = 0;
+    for (g, s) in groups.iter_mut().zip(found) {
+        let Some(s) = s else { continue };
+        let (fit, max_deviation) = fit_on(&g.tris, mesh, &s);
+        g.kind = Some(s.kind());
+        g.fit = Some(fit);
+        g.max_deviation = max_deviation;
+        g.typed_by = "ruled band: its facets lie along it, not across a sphere";
+        changed += 1;
+    }
+    changed
+}
+
 /// A surface no CAD face of the part is likely on: a radius past the part's diagonal (a cylinder, a sphere, either
 /// radius of a torus) or a cone's apex further than that from `at`. Fitted to a few facets or to a coarse mesh, a
 /// torus or cone can bend that little and hold them closely: 00002498_000's octagonal holes of radius 6.35, painted

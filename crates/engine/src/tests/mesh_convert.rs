@@ -2168,3 +2168,86 @@ fn transform_face_on_a_mesh_body_is_refused_naming_convert_mesh() {
     assert!(error.contains("the picked point is not on a body face"), "{error}");
     assert_eq!(s.doc.to_json(), before);
 }
+
+/// Two frusta on one axis as a closed mesh of 36 sides: radius 7 at z = 0, 8.5 at z = 2 and 10 at z = 10.
+fn two_cones() -> Session {
+    let (n, rings) = (36u32, [(0.0, 7.0), (2.0, 8.5), (10.0, 10.0)]);
+    let mut positions = Vec::new();
+    for (z, r) in rings {
+        for i in 0..n {
+            let (sin, cos) = (std::f64::consts::TAU * f64::from(i) / f64::from(n)).det_sin_cos();
+            positions.extend([r * cos, r * sin, z]);
+        }
+    }
+    positions.extend([0.0, 0.0, 0.0, 0.0, 0.0, 10.0]);
+    let (bottom, top) = (3 * n, 3 * n + 1);
+    let mut triangles = Vec::new();
+    for i in 0..n {
+        let k = (i + 1) % n;
+        for band in [0, n] {
+            let (a, b) = (band, band + n);
+            triangles.extend([a + i, a + k, b + k, a + i, b + k, b + i]);
+        }
+        triangles.extend([bottom, k, i, top, 2 * n + i, 2 * n + k]);
+    }
+    let mesh = MeshData {
+        name: "Mesh".into(),
+        positions: positions.into(),
+        triangles: triangles.into(),
+        color: None,
+        corner_normals: Default::default(),
+        fan_diagonals: Default::default(),
+    };
+    let mut doc = Document::default();
+    doc.add_feature(FeatureKind::MeshImport { file: "two-cones.stl".into(), meshes: vec![mesh] }, Some("Imported mesh")).unwrap();
+    Session::new(doc)
+}
+
+/// The exact volume of [`two_cones`]: each frustum is `π h (R² + R r + r²) / 3`.
+fn two_cones_volume() -> f64 {
+    let frustum = |h: f64, r: f64, big: f64| PI * h * (big * big + big * r + r * r) / 3.0;
+    frustum(2.0, 7.0, 8.5) + frustum(8.0, 8.5, 10.0)
+}
+
+/// #35873: the vertices of each band lie on a sphere as well as on its cone, and Reconstruct took
+/// both bands as spheres, a solid that failed the check.
+#[cfg(feature = "mesh-convert")]
+#[test]
+fn reconstruct_takes_stacked_frusta_as_cones() {
+    let mut s = two_cones();
+    run(&mut s, "mesh.convert", json!({"body": "Mesh", "method": "reconstruct", "tolerance": "0.05 mm"}));
+    assert_no_errors(&s);
+    {
+        let state = s.model.state();
+        let solid = &state.body("Mesh").unwrap().body;
+        assert!(!solid.is_mesh());
+        assert!(solid.validity().is_empty());
+        let measurement = solidcraft_kernel::measure(solid).unwrap();
+        let faces = &measurement.merged.face_types;
+        assert_eq!((faces.get("plane"), faces.get("cone"), faces.values().sum::<usize>()), (Some(&2), Some(&2), 4), "{faces:?}");
+    }
+    let got = volume(&mut s);
+    assert!((got - two_cones_volume()).abs() < 0.05, "{got} against {}", two_cones_volume());
+}
+
+/// `mesh-convert-two-cones-0.63.0.sc`, saved by SolidCraft 0.63.0, holds the same mesh converted
+/// with Reconstruct: its two bands are spheres, which bulge to 2817.75 mm³. Opened, it is shown
+/// as saved, and the rebuild says it came out differently (the exchange family's pending result
+/// version, `exchange-reconstruct-ruled-bands.txt`).
+#[cfg(feature = "mesh-convert")]
+#[test]
+fn two_cones_saved_as_spheres_by_0_63_0_are_rebuilt_as_cones() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/mesh-convert-two-cones-0.63.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let saved = 2817.746_754;
+    let got = volume(&mut opened);
+    assert!((got - saved).abs() < 1e-3, "shown as 0.63.0 saved it: {got}");
+    let said = opened.settle_recheck(true);
+    let line = said.iter().find(|line| line.starts_with("ab came out differently")).unwrap_or_else(|| panic!("{said:?}"));
+    if line.contains("Undo shows the rebuilt one") {
+        run(&mut opened, "edit.undo", json!({}));
+    }
+    let got = volume(&mut opened);
+    assert!((got - two_cones_volume()).abs() < 0.05, "rebuilt: {got} against {}", two_cones_volume());
+}

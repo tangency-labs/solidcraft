@@ -654,6 +654,9 @@ fn paint_watched(mesh: &Mesh, watch: &Watch, progress: &mut dyn FnMut(usize, usi
     // a group on a surface of no plausible size (a torus of a thousand on a small hole) takes a plausible type
     let mut out_groups = out_groups;
     super::refine::plausible_types(mesh, &mut out_groups);
+    // two rows of vertices round one axis lie on a sphere too: a band whose facets cut across that sphere is the
+    // cylinder or cone they lie along
+    super::refine::ruled_bands(mesh, &mut out_groups);
     pass(21)?;
     let unpainted = owner.iter().filter(|o| **o < 0).count();
     Ok(Painted { groups: out_groups, owner, fills, second_opinions: seconds, absorbed, unpainted, joined, supergroups })
