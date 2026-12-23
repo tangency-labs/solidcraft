@@ -63,6 +63,10 @@ pub(crate) struct FaceInfo {
     /// faces around it, see [`split_pieces`]): a reference a design saved then holds finds this very
     /// face by it.
     pub former: Option<String>,
+    /// The name builds before gave this face where another face has it now, so the face can't
+    /// keep it as [`FaceInfo::former`]. An edge name holding it can still say which edge was
+    /// meant (`name_lookup`); it never finds a face.
+    pub edge_former: Option<String>,
 }
 
 impl Names {
@@ -124,6 +128,8 @@ struct Named {
     ordinal: Option<usize>,
     /// See [`FaceInfo::former`].
     former: Option<String>,
+    /// See [`FaceInfo::edge_former`].
+    edge_former: Option<String>,
 }
 
 /// Names of a body (`b`, made by `o`'s feature) from its lineage; `None` when the lineage does
@@ -203,24 +209,31 @@ fn unnamed_before(lineage: &Lineage) -> &[usize] {
 
 /// `names` with the names builds before gave the faces (`then`, by face) kept as their
 /// [`FaceInfo::former`] names, so a saved reference finds the very face. Never a name a face has
-/// now, which stays that face's own. The faces `unnamed` take no other former name.
+/// now, which stays that face's own: such a name is kept for edge names only
+/// ([`FaceInfo::edge_former`]). The faces `unnamed` take no other former name.
 fn keep_earlier_names(mut names: Names, then: &[String], unnamed: &[usize]) -> Names {
     let taken: BTreeSet<&str> =
         names.faces.iter().chain(names.info.iter().flat_map(|i| i.synonyms.iter().chain(&i.aliases))).map(String::as_str).collect();
-    let formers: Vec<Option<Option<String>>> = names
+    // By face: its former name and its former name for edges, where either changes.
+    let formers: Vec<Option<(Option<String>, Option<String>)>> = names
         .faces
         .iter()
         .zip(then)
         .enumerate()
-        .map(
-            |(i, (now, then))| {
-                if now != then { Some((!taken.contains(then.as_str())).then(|| then.clone())) } else { unnamed.contains(&i).then_some(None) }
-            },
-        )
+        .map(|(i, (now, then))| {
+            if now == then {
+                unnamed.contains(&i).then_some((None, None))
+            } else if taken.contains(then.as_str()) {
+                Some((None, Some(then.clone())))
+            } else {
+                Some((Some(then.clone()), None))
+            }
+        })
         .collect();
     for (info, former) in names.info.iter_mut().zip(formers) {
-        if let Some(former) = former {
+        if let Some((former, edge_former)) = former {
             info.former = former;
+            info.edge_former = edge_former;
         }
     }
     names
@@ -619,6 +632,7 @@ impl<'a> OperandNames<'a> {
                 origins: None,
                 ordinal: None,
                 former: info.former.clone(),
+                edge_former: info.edge_former.clone(),
             })
         };
         match self.operand {
@@ -633,6 +647,7 @@ impl<'a> OperandNames<'a> {
                     origins: None,
                     ordinal: None,
                     former: n.former.as_ref().map(|f| format!("{f}@F{fid}.{instance}")),
+                    edge_former: n.edge_former.as_ref().map(|f| format!("{f}@F{fid}.{instance}")),
                 }
             }),
             Operand::Inner(_) => {
@@ -928,9 +943,9 @@ fn merged(names: Vec<Named>) -> Option<Named> {
     let name = common_piece(&names).or_else(|| common.map(str::to_string)).unwrap_or(first);
     let (mut aliases, mut synonyms): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
     // The former name of the face whose name it takes, when only one face has it (see `FaceInfo::former`).
-    let former = match names.as_slice() {
-        [one] => one.former.clone(),
-        _ => None,
+    let (former, edge_former) = match names.as_slice() {
+        [one] => (one.former.clone(), one.edge_former.clone()),
+        _ => (None, None),
     };
     for n in names {
         let (kept, merged) = if n.name == name { (n.synonyms, n.aliases) } else { (Vec::new(), [vec![n.name], n.synonyms, n.aliases].concat()) };
@@ -945,7 +960,7 @@ fn merged(names: Vec<Named>) -> Option<Named> {
             }
         }
     }
-    Some(Named { name, aliases, synonyms, verified, origins: None, ordinal, former })
+    Some(Named { name, aliases, synonyms, verified, origins: None, ordinal, former, edge_former })
 }
 
 /// The name the faces have in common: their stem, the faces their qualifiers share and the
@@ -1143,7 +1158,14 @@ fn qualify_at(named: Vec<Named>, adjacent: &[(usize, usize)], centres: Option<&d
         .into_iter()
         .zip(bounds)
         .zip(verified)
-        .map(|((x, bounds), verified)| FaceInfo { aliases: x.aliases, synonyms: x.synonyms, bounds, verified, former: x.former })
+        .map(|((x, bounds), verified)| FaceInfo {
+            aliases: x.aliases,
+            synonyms: x.synonyms,
+            bounds,
+            verified,
+            former: x.former,
+            edge_former: x.edge_former,
+        })
         .collect();
     Names::new(names, info)
 }
