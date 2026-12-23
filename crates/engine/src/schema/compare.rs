@@ -32,7 +32,8 @@ pub struct CompareParams {
     #[serde(default, deserialize_with = "spacing")]
     #[schemars(schema_with = "spacing_schema")]
     pub spacing: Option<f64>,
-    /// The most samples per body: 10 000 to 50 million (default 8 million).
+    /// About the most samples per body: 10 000 to 50 million (default 8 million). On a B-rep it
+    /// counts the samples that stand for an area; those of the faces' edges come on top.
     #[serde(default, deserialize_with = "max_points")]
     #[schemars(schema_with = "max_points_schema")]
     pub max_points: Option<f64>,
@@ -222,7 +223,8 @@ pub struct Deviation {
     pub at: [f64; 3],
     /// The area further than the tolerance (mm²).
     pub area_beyond_mm2: f64,
-    /// The area sampled (mm²).
+    /// The area sampled (mm²): the sum of what the samples stand for, an estimate of the surface's
+    /// area (`area_mm2` of `a` and `b` is the measured one).
     pub area_mm2: f64,
     /// How many samples.
     pub points: usize,
@@ -254,7 +256,7 @@ pub struct Region {
     /// Why it isn't measured (the cut was cancelled or wasn't asked for; a body encloses no volume;
     /// no piece fell here; or sampling found no volume after a cut failure); `null` when it is.
     pub not_measured: Option<String>,
-    /// Its surface on both bodies (mm²).
+    /// Its surface on both bodies (mm²), estimated from the samples in it.
     pub area_mm2: f64,
     pub area_a_mm2: f64,
     pub area_b_mm2: f64,

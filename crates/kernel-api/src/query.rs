@@ -82,8 +82,9 @@ pub struct AreaSample {
     pub face: usize,
     /// The point, on the face's own surface inside its trims, in model coordinates (mm).
     pub point: [f64; 3],
-    /// The area of the face it stands for (mm²); 0 for a point of the face's trims, read so
-    /// that the edges and vertices are too.
+    /// The area of the face it stands for (mm²), by the midpoint rule: a face's areas add up to
+    /// an estimate of its area, some percent off on a narrow face, not to its exact area. 0 for a
+    /// point of the face's trims, read so that the edges and vertices are too.
     pub area: f64,
 }
 
@@ -92,7 +93,8 @@ pub struct AreaSample {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct AreaSamples {
     /// The spacing the points were placed at (mm): the one asked for, or coarser, to keep to
-    /// about as many points as asked for at most.
+    /// about as many points with an area as asked for at most (the points of the trims come on
+    /// top).
     pub spacing: f64,
     /// The points, face by face.
     pub points: Vec<AreaSample>,

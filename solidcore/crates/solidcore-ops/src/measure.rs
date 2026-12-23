@@ -3869,7 +3869,8 @@ impl Body {
     }
 
     /// Points on every face, about `spacing` apart, each with the area of its face it stands
-    /// for, the spacing coarsened so that there are about `max` at most (the kernel's
+    /// for, the spacing coarsened so that about `max` at most stand for an area (the points of the
+    /// trims, which stand for none, come on top; the kernel's
     /// [`solidcore::query::api_queries::area_samples`]): points of the faces' own surfaces
     /// inside their trims, no mesh. Faces are record indices through `order`.
     ///

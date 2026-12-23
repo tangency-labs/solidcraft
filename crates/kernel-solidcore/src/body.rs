@@ -5933,9 +5933,10 @@ impl Body {
     }
 
     /// Points on every face, about `spacing` apart, each with the area of its face it stands for,
-    /// the spacing coarsened to keep to about `max` points at most
-    /// ([`solidcore_ops::Body::area_samples`]): points of the faces' own surfaces inside their
-    /// trims, exact, no mesh. A face the kernel cannot open, cut or evaluate gives none and is
+    /// the spacing coarsened to keep to about `max` points with an area at most (the points of the
+    /// trims, with none, come on top; [`solidcore_ops::Body::area_samples`]): points of the faces'
+    /// own surfaces inside their trims, exact, no mesh. The areas are the midpoint rule's, an
+    /// estimate on any one face. A face the kernel cannot open, cut or evaluate gives none and is
     /// listed as unsampled. Stops with the work over this thread.
     ///
     /// # Errors

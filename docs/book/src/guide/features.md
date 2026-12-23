@@ -738,7 +738,8 @@ for the area around it, and every sample measures its exact distance to the othe
 `deviation` gives the largest and the mean distance each way. (A mesh body's own triangles are its
 surface: they are sampled at their corners and at points at most `spacing` apart.) Samples further than `tolerance` (0.01 mm) form
 the **regions**: `only_in_a` where `a` has material and `b` has none, `only_in_b` the other way
-round. Each region gives its volume, the deviating surface area, the largest deviation and where
+round. Each region gives its volume, the deviating surface area (estimated from its samples, so
+less certain on a narrow face), the largest deviation and where
 it is, its centre and box, and the faces of each body it lies on (`faces_a`, `faces_b`, numbered
 as `model.faces` lists them), largest volume first. The volume, centre and box are exact
 (`measured_by: "boolean"`): the pieces of the cut a − b (or b − a) that lie in the region,
@@ -756,7 +757,8 @@ beyond the tolerance (a small change on a large face leaves the face alone), or,
 with none, the face with the largest share.
 That is one undo step; without `color` the command changes nothing.
 
-Large bodies are sampled more coarsely, at about `max_points` (eight million) points each;
+Large bodies are sampled more coarsely, at about `max_points` (eight million) points each, not
+counting the points on the edges of the faces, which come on top;
 `sampling.spacing_mm` says what was used and `sampling.points_a` and `points_b` how many points
 each surface was read at, and a larger `max_points` (up to 50 million) samples them finer, at the
 cost of time.
